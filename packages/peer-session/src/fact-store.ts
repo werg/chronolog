@@ -170,6 +170,10 @@ export class FactStore {
   readonly #deferred = new Map<string, KernelOperationOrder>()
   /** Stable deferred kernel inputs per op id. */
   readonly #deferredInputs = new Map<string, KernelOperationInput>()
+  /** Op id -> operation id of every deferred op (from the cache outcomes). */
+  readonly #deferredOperationIds = new Map<string, string>()
+  /** Op id -> digest of a deferred envelope holding it. */
+  readonly #deferredByOp = new Map<string, string>()
   /** Key candidates of the last `decryptPending` (what a deferred input decrypts with). */
   #candidates: ((group: string, epoch: number) => readonly Uint8Array[]) | null = null
   readonly #localPending = new Map<string, LocalPendingOp>()
@@ -288,20 +292,24 @@ export class FactStore {
   }
 
   /** Locate an op by op id, envelope digest or (own) operation id. */
-  lookup(idOrOperationId: string): { readonly opId: string; readonly core: OperationCore | null } | null {
+  /**
+   * Locate an op by op id, envelope digest or (own) operation id. A deferred op (held, folded from
+   * the local cache, still encrypted) is found too: its core is decoded on demand when this device
+   * holds its plaintext (own pending ops), otherwise `deferred` carries the cached order fields and
+   * operation id, so callers never see a held op as missing.
+   */
+  lookup(idOrOperationId: string): {
+    readonly opId: string
+    readonly core: OperationCore | null
+    readonly deferred?: { readonly order: KernelOperationOrder; readonly operationId: string }
+  } | null {
     const self = this.#identity.publicKey
     const pub = this.#publicOps.get(idOrOperationId)
     if (pub !== undefined) return { opId: idOrOperationId, core: pub.core }
     const known = this.#kernelInputs.get(idOrOperationId) ?? this.#kernelInputs.get(this.#ownOperationIds.get(idOrOperationId) ?? '')
     if (known !== undefined) return { opId: bytesToHex(known.opId), core: known.core }
-    // A deferred op (still encrypted, folded from the local cache): its id, but no core yet.
-    const deferredId = this.#deferredInputs.has(idOrOperationId) ? idOrOperationId : this.#ownOperationIds.get(idOrOperationId)
-    const deferred = deferredId === undefined ? undefined : this.#deferredInputs.get(deferredId)
-    if (deferred !== undefined) {
-      let core: OperationCore | null = null
-      try { core = deferred.core } catch { /* not loaded */ }
-      return { opId: bytesToHex(deferred.opId), core }
-    }
+    const deferredHit = this.#lookupDeferred(idOrOperationId)
+    if (deferredHit !== null) return deferredHit
     for (const [k, v] of this.#publicOps) {
       if (v.core.operationId === idOrOperationId && bytesToHex(v.core.author) === self) return { opId: k, core: v.core }
     }
@@ -395,6 +403,21 @@ export class FactStore {
     return input
   }
 
+  #lookupDeferred(idOrOperationId: string): { readonly opId: string; readonly core: OperationCore | null; readonly deferred: { readonly order: KernelOperationOrder; readonly operationId: string } } | null {
+    const byDigest = this.#deferred.has(idOrOperationId) ? this.#envelopes.get(idOrOperationId) : undefined
+    const opId = byDigest !== undefined ? bytesToHex(byDigest.envelope.opId)
+      : this.#deferredByOp.has(idOrOperationId) ? idOrOperationId : this.#ownOperationIds.get(idOrOperationId)
+    const digest = opId === undefined ? undefined : this.#deferredByOp.get(opId)
+    const order = digest === undefined ? undefined : this.#deferred.get(digest)
+    if (opId === undefined || order === undefined) return null
+    const operationId = this.#deferredOperationIds.get(opId) ?? ''
+    // Own pending op: its plaintext is held, so the core decodes synchronously.
+    const pending = this.#localPending.get(opId)
+    let core: OperationCore | null = null
+    if (pending !== undefined) { try { core = pending.core } catch { /* corrupt record */ } }
+    return { opId, core, deferred: { order, operationId } }
+  }
+
   /** Kernel inputs of every public op, in insertion order. */
   publicInputs(): KernelOperationInput[] {
     const out: KernelOperationInput[] = []
@@ -448,6 +471,8 @@ export class FactStore {
       if (known === undefined || !sameBytes(entry.envelope.author, known.order.author)) continue
       this.#undecrypted.delete(digest)
       this.#deferred.set(digest, known.order)
+      this.#deferredOperationIds.set(opId, known.operationId)
+      this.#deferredByOp.set(opId, digest)
       if (bytesToHex(known.order.author) === self) {
         this.#ownOperationIds.set(known.operationId, opId)
         this.#ownOpsByIdempotencyKey.set(`encrypted\0${known.operationId}`, opId)
@@ -485,6 +510,7 @@ export class FactStore {
         // The cache's order fields must be the op's own (it is this device's sealed artifact).
         if (core.authorTimestampMs !== order.authorTimestampMs || !sameBytes(core.author, order.author)) throw new Error('KERNEL_INPUT_ORDER_MISMATCH')
         this.#deferred.delete(entry.digest)
+        if (this.#deferredByOp.get(opId) === entry.digest) this.#deferredByOp.delete(opId)
       },
     }
     this.#deferredInputs.set(opId, input)

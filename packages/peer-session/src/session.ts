@@ -1364,6 +1364,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const found = this.#facts.lookup(idOrOperationId)
     const opIdHex = found?.opId ?? idOrOperationId
     const core = found?.core ?? null
+    // A held op whose envelope stays encrypted until a replay needs it (warm open): the cached
+    // order fields and operation id describe it, and it is stored like any other.
+    const deferred = core === null ? found?.deferred : undefined
+    const stored = core !== null || deferred !== undefined
     const outcome = this.#kernel.outcomeOf(opIdHex)
     const materialized: MaterializedOperation | null = outcome === undefined ? null : {
       opId: opIdHex,
@@ -1375,17 +1379,17 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     let pending: 'dependency' | 'key' | null = null
     if (materialized === null) {
       if (this.#kernel.pendingDependencies.length > 0) pending = 'dependency'
-      else if (core === null) pending = 'key'
+      else if (!stored) pending = 'key'
     }
     const decision = this.#admission.decision
     return {
       applicationId: this.applicationId,
-      author: core === null ? '' : bytesToHex(core.author),
-      authorTimestampMs: core === null ? null : core.authorTimestampMs.toString(),
+      author: core !== null ? bytesToHex(core.author) : deferred !== undefined ? bytesToHex(deferred.order.author) : '',
+      authorTimestampMs: core !== null ? core.authorTimestampMs.toString() : deferred !== undefined ? deferred.order.authorTimestampMs.toString() : null,
       opId: opIdHex,
-      operationId: core === null ? idOrOperationId : core.operationId,
-      visibility: core === null ? 'encrypted' : core.visibility,
-      stored: core !== null,
+      operationId: core !== null ? core.operationId : deferred !== undefined && deferred.operationId !== '' ? deferred.operationId : idOrOperationId,
+      visibility: core !== null ? core.visibility : 'encrypted',
+      stored,
       pending,
       materialized,
       retained: this.#facts.remoteRetentions(opIdHex),

@@ -58,7 +58,7 @@ describe('warm open of a private log', () => {
     for (let i = 1; i < 10; i++) await write(sa, i, 1_000 + 10 * i)
     const sb = await open(new MemoryBytesStore(), b)
     await sb.mergeFacts(await sa.exportFacts())
-    await write(sb, 100, 1_200)
+    const peerOp = await write(sb, 100, 1_200)
     await write(sb, 101, 1_210)
     await sa.mergeFacts(await sb.exportFacts())
     const digest = sa.revision().digest
@@ -75,6 +75,17 @@ describe('warm open of a private log', () => {
     const again = await reopened.submit({ visibility: 'encrypted', updates: [{ topic: 'counter', input: { v: 0 } }], operationId: 'a-first' })
     expect(again.id).toBe(first.id)
     expect(reopened.inspectOperation(first.id).materialized?.outcome).toBe('accepted')
+    // Deferral is invisible: held ops are stored, found by op id and (own) operation id, and keep
+    // their author, time and operation id, own ops (plaintext held) and peers' ops alike.
+    const own = reopened.inspectOperation('a-first')
+    expect(own).toMatchObject({ opId: first.id, operationId: 'a-first', stored: true, author: a.identity.publicKey, authorTimestampMs: '1000', pending: null })
+    expect(own.materialized?.outcome).toBe('accepted')
+    expect(reopened.operations.get('a-first')?.id).toBe(first.id)
+    expect((await reopened.operations.retry('a-first')).id).toBe(first.id)
+    const peer = reopened.inspectOperation(peerOp.id)
+    expect(peer).toMatchObject({ opId: peerOp.id, operationId: peerOp.operationId, stored: true, author: b.identity.publicKey, authorTimestampMs: '1200', visibility: 'encrypted', pending: null })
+    expect(reopened.operations.get(peerOp.id)?.operationId).toBe(peerOp.operationId)
+    expect(perfCounters()['envelope.decrypt'] ?? 0).toBe(0)
 
     // An op that sorts before folded history forces a replay: the deferred ops load then.
     await write(sb, 50, 1_055)
