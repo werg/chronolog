@@ -2,6 +2,7 @@ import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, type CborValue } 
 import { verifyEd25519Sync } from '@chronolog/protocol'
 import { assertSignalTopic, canonicalSignalPayload, type SignalPayload } from './payload.js'
 export { assertSignalTopic, canonicalSignalPayload, type SignalPayload } from './payload.js'
+export { firstMatchingSignalRule, signalRulesAllow, signalTopicMatches, type ResolvedSignalRule } from './rules.js'
 
 export const SIGNAL_DOMAIN = 'chronolog/signal/v1'
 export const SIGNAL_STREAM_DOMAIN = 'chronolog/signal/v2'

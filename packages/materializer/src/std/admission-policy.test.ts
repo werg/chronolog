@@ -1,0 +1,336 @@
+import { describe, expect, it } from 'vitest'
+import { bytesToHex, utf8 } from '@chronolog/canonical'
+import {
+  canonicalEventPayload,
+  generateEd25519KeyPair,
+  operationIdDigest,
+  type JsonValue,
+  type LogGenesis,
+  type OperationCore,
+  type TopicUpdate,
+} from '@chronolog/protocol'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { TopicKernel, type KernelOperationInput } from '../kernel.js'
+import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from '../quickjs-sandbox.js'
+import { seedStandardModules } from '../std-modules.js'
+
+const LIMITS = { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1_048_576, maxUpdatesPerOp: 16, maxFuel: 400_000 }
+const hex = (byte: number) => byte.toString(16).padStart(2, '0').repeat(32)
+
+interface Party { readonly pk: string; readonly bytes: Uint8Array; readonly privateKey: CryptoKey }
+async function party(): Promise<Party> {
+  const sig = await generateEd25519KeyPair()
+  return { pk: bytesToHex(sig.publicKeyBytes), bytes: sig.publicKeyBytes, privateKey: sig.privateKey }
+}
+
+type Roles = { reader?: boolean; writer?: boolean; administrator?: boolean; publisher?: boolean; subject?: string; scopes?: string[] }
+function member(p: Party, roles: Roles = {}): Record<string, JsonValue> {
+  return {
+    publicKey: p.pk,
+    reader: roles.reader ?? true,
+    writer: roles.writer ?? true,
+    administrator: roles.administrator ?? false,
+    publisher: roles.publisher ?? roles.administrator ?? false,
+    ...(roles.subject ? { subject: roles.subject } : {}),
+    ...(roles.scopes ? { scopes: roles.scopes } : {}),
+  }
+}
+
+let opCounter = 0
+function op(kernel: TopicKernel, author: Party, ts: number, updates: readonly TopicUpdate[]): KernelOperationInput {
+  const core: OperationCore = {
+    version: 1,
+    logId: kernel.logId,
+    author: author.bytes,
+    operationId: `op-${++opCounter}`,
+    authorTimestampMs: BigInt(ts),
+    nonce: crypto.getRandomValues(new Uint8Array(16)),
+    visibility: 'public',
+    updates,
+  }
+  return { opId: operationIdDigest(core), core }
+}
+const adm = (input: JsonValue): TopicUpdate[] => [{ topic: '$admission', input }]
+
+async function log(state: JsonValue, salt = 7) {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const imports = await seedStandardModules(cas)
+  const genesis: LogGenesis = {
+    version: 1,
+    privateLog: false,
+    initialTopics: {
+      $reducers: {
+        runtime: { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID } },
+        imports,
+        topics: { $admission: { module: 'chronolog/admission', export: 'attestedAdmission' } },
+      },
+      $admission: state,
+    },
+    limits: LIMITS,
+    salt: new Uint8Array(16).fill(salt),
+  }
+  const fresh = () => new TopicKernel({ genesis, cas })
+  const kernel = fresh()
+  const ops: KernelOperationInput[] = []
+  let ts = 1_000
+  const run = async (author: Party, updates: readonly TopicUpdate[]) => {
+    const o = op(kernel, author, (ts += 10), updates)
+    ops.push(o)
+    const res = await kernel.materialize(ops)
+    const out = res.outcomes.find(x => x.opId === bytesToHex(o.opId))
+    return { outcome: out?.outcome ?? 'pending', code: out?.rejectionCode ?? null }
+  }
+  return { kernel, fresh, run, logId: bytesToHex(kernel.logId) }
+}
+
+async function attest(host: Party, payload: Record<string, JsonValue>) {
+  const msg = utf8(canonicalEventPayload(['chronolog/host-attestation/v2', payload]))
+  return { payload, signature: bytesToHex(new Uint8Array(await crypto.subtle.sign('Ed25519', host.privateKey, Uint8Array.from(msg).buffer))) }
+}
+
+type Policy = Record<string, JsonValue>
+const policyOf = (k: TopicKernel) => (k.topic('$admission') as { admission: Policy }).admission
+
+describe('chronolog/admission item-level policy actions', () => {
+  it('merges concurrent offline administrators field by field, whatever the arrival order', async () => {
+    const a = await party(), b = await party(), carol = await party()
+    const genesisState = {
+      members: [member(a, { administrator: true }), member(b, { administrator: true }), member(carol)],
+      admission: { hostKey: hex(1), mode: 'attested', accounts: ['acct-1'], invites: [{ inviteId: 'inv-1', role: 'writer', revoked: false, uses: 0 }] },
+    }
+    const { fresh, logId } = await log(genesisState)
+    const k0 = fresh()
+    // Both administrators edit offline from the genesis state; neither has seen the other's ops.
+    const ops = [
+      op(k0, a, 100, adm({ action: 'setMode', mode: 'strict' })),
+      op(k0, b, 101, adm({ action: 'setOwnerGrant', grant: { reader: true, writer: true, administrator: false } })),
+      op(k0, a, 102, adm({ action: 'revokeInvite', inviteId: 'inv-1' })),
+      op(k0, b, 103, adm({ action: 'removeMember', publicKey: carol.pk })),
+      op(k0, a, 104, adm({ action: 'pinHostKey', hostKey: hex(2) })),
+      op(k0, b, 105, adm({ action: 'setAgentGrant', grant: { publisher: true, scopes: ['notes'] } })),
+      op(k0, a, 106, adm({ action: 'addAccount', account: 'acct-2' })),
+      op(k0, b, 107, adm({ action: 'removeAccount', account: 'acct-1' })),
+      op(k0, b, 108, adm({ action: 'createInvite', invite: { inviteId: 'inv-2', role: 'reader', maxUses: 3 } })),
+    ]
+    const states: string[] = []
+    for (const order of [ops, [...ops].reverse(), [ops[5]!, ops[1]!, ops[8]!, ops[3]!, ops[0]!, ops[7]!, ops[2]!, ops[6]!, ops[4]!]]) {
+      const k = fresh()
+      const res = await k.materialize(order)
+      expect(res.outcomes.every(o => o.outcome === 'accepted')).toBe(true)
+      states.push(JSON.stringify(k.topic('$admission')))
+      expect(bytesToHex(k.logId)).toBe(logId)
+    }
+    expect(new Set(states).size).toBe(1)
+    const merged = JSON.parse(states[0]!) as { members: { publicKey: string }[]; admission: Policy }
+    expect(merged.admission).toMatchObject({
+      mode: 'strict',
+      hostKey: hex(2),
+      accounts: ['acct-2'],
+      grant: { reader: true, writer: true, administrator: false, publisher: false },
+      agentGrant: { reader: true, writer: true, administrator: false, publisher: true, scopes: ['notes'] },
+      removed: [carol.pk],
+    })
+    expect(merged.admission.invites).toEqual([
+      { inviteId: 'inv-1', role: 'writer', revoked: true, uses: 0 },
+      { inviteId: 'inv-2', role: 'reader', maxUses: 3, revoked: false, uses: 0 },
+    ])
+    expect(merged.members.map(m => m.publicKey)).not.toContain(carol.pk)
+  })
+
+  it('resolves concurrent edits of one field last-writer-wins in canonical order', async () => {
+    const a = await party(), b = await party()
+    const { fresh } = await log({ members: [member(a, { administrator: true }), member(b, { administrator: true })], admission: { hostKey: hex(1) } })
+    const k0 = fresh()
+    const early = op(k0, b, 200, adm({ action: 'setMode', mode: 'attested' }))
+    const late = op(k0, a, 201, adm({ action: 'setMode', mode: 'strict' }))
+    for (const order of [[early, late], [late, early]]) {
+      const k = fresh()
+      await k.materialize(order)
+      expect(policyOf(k).mode).toBe('strict')
+    }
+  })
+
+  it('has no whole-policy replacement, never re-creates an invite id, and validates every field', async () => {
+    const a = await party(), bob = await party()
+    const { run } = await log({ members: [member(a, { administrator: true }), member(bob)], admission: { hostKey: hex(1), invites: [] } })
+    expect(await run(a, adm({ action: 'setAdmission', admission: { mode: 'strict' } }))).toMatchObject({ outcome: 'rejected', code: 'unknown_action' })
+    expect((await run(a, adm({ action: 'createInvite', invite: { inviteId: 'x', role: 'reader' } }))).outcome).toBe('accepted')
+    expect((await run(a, adm({ action: 'revokeInvite', inviteId: 'x' }))).outcome).toBe('accepted')
+    expect(await run(a, adm({ action: 'createInvite', invite: { inviteId: 'x', role: 'reader' } }))).toMatchObject({ outcome: 'rejected', code: 'invite_exists' })
+    expect(await run(a, adm({ action: 'createInvite', invite: { inviteId: 'y', role: 'owner' } }))).toMatchObject({ code: 'invalid_invite' })
+    expect(await run(a, adm({ action: 'createInvite', invite: { inviteId: 'y', maxUses: 0 } }))).toMatchObject({ code: 'invalid_invite' })
+    expect(await run(a, adm({ action: 'setMode', mode: 'open' }))).toMatchObject({ code: 'invalid_admission_mode' })
+    expect(await run(a, adm({ action: 'setOwnerGrant', grant: { administrator: 'yes' } }))).toMatchObject({ code: 'invalid_grant' })
+    expect(await run(a, adm({ action: 'setAgentGrant', grant: { owner: true } }))).toMatchObject({ code: 'invalid_grant' })
+    expect(await run(a, adm({ action: 'pinHostKey', hostKey: 'zz' }))).toMatchObject({ code: 'invalid_host_key' })
+    expect(await run(bob, adm({ action: 'setMode', mode: 'strict' }))).toMatchObject({ code: 'admin_required' })
+    expect(await run(bob, adm({ action: 'pinHostKey', hostKey: hex(9) }))).toMatchObject({ code: 'admin_required' })
+  })
+})
+
+describe('chronolog/admission attestation-backed admission', () => {
+  async function fixture(admission: Policy) {
+    const admin = await party(), bob = await party(), host = await party()
+    const l = await log({ members: [member(admin, { administrator: true }), member(bob)], admission: { hostKey: host.pk, accounts: ['acct-owner'], ...admission } })
+    const admitBy = async (author: Party, newcomer: Party, roles: Roles, payload: Record<string, JsonValue>) =>
+      l.run(author, adm({
+        action: 'setMember',
+        member: member(newcomer, roles),
+        attestation: await attest(host, { logId: l.logId, publicKey: newcomer.pk, expiresAtMs: 10_000_000, ...payload }),
+      }))
+    return { ...l, admin, bob, host, admitBy }
+  }
+
+  it('lets a non-administrator reader admit an owner device as administrator when the owner grant says so', async () => {
+    const { bob, admitBy, kernel, run } = await fixture({})
+    const owner = await party(), wrong = await party()
+    // Default owner grant: full administrator. Bob is only a writer.
+    expect(await admitBy(bob, wrong, { administrator: false }, { accountId: 'acct-owner' }))
+      .toMatchObject({ outcome: 'rejected', code: 'attestation_policy_mismatch' })
+    expect((await admitBy(bob, owner, { administrator: true }, { accountId: 'acct-owner' })).outcome).toBe('accepted')
+    expect(await kernel.query('$admission', { kind: 'can', capability: 'administrator', actor: owner.pk })).toBe(true)
+    // Without an attestation a non-administrator still cannot admit anyone.
+    const plain = await party()
+    expect(await run(bob, adm({ action: 'setMember', member: member(plain, { administrator: true }) }))).toMatchObject({ outcome: 'rejected', code: 'admin_required' })
+  })
+
+  it('grants an agent exactly the on-log agentGrant (administrator included) and binds the attested subject', async () => {
+    const { bob, admitBy, kernel, run, admin } = await fixture({ agentGrant: { administrator: true } })
+    const agent = await party(), human = await party(), impostor = await party()
+    // A human attestation cannot produce an agent member, nor an agent attestation a human one.
+    expect(await admitBy(bob, impostor, { administrator: true, subject: 'agent' }, { accountId: 'acct-owner', subject: 'device' }))
+      .toMatchObject({ outcome: 'rejected', code: 'attestation_subject_mismatch' })
+    expect(await admitBy(bob, impostor, { administrator: true }, { accountId: 'acct-owner', subject: 'agent' }))
+      .toMatchObject({ outcome: 'rejected', code: 'attestation_subject_mismatch' })
+    expect((await admitBy(bob, agent, { administrator: true, subject: 'agent' }, { accountId: 'acct-owner', subject: 'agent' })).outcome).toBe('accepted')
+    expect(await kernel.query('$admission', { kind: 'can', capability: 'agent', actor: agent.pk })).toBe(true)
+    expect(await kernel.query('$admission', { kind: 'can', capability: 'administrator', actor: agent.pk })).toBe(true)
+    // Narrow the agent grant: the next agent gets exactly that, not what its admitter asks for.
+    expect((await run(admin, adm({ action: 'setAgentGrant', grant: { publisher: true } }))).outcome).toBe('accepted')
+    const agent2 = await party()
+    expect(await admitBy(bob, agent2, { administrator: true, subject: 'agent' }, { accountId: 'acct-owner', subject: 'agent' }))
+      .toMatchObject({ code: 'attestation_policy_mismatch' })
+    expect((await admitBy(bob, agent2, { publisher: true, subject: 'agent' }, { accountId: 'acct-owner', subject: 'agent' })).outcome).toBe('accepted')
+    expect(await kernel.query('$admission', { kind: 'can', capability: 'agent', actor: human.pk })).toBe(false)
+    expect(await kernel.query('$admission', { kind: 'can', capability: 'agent', actor: admin.pk })).toBe(false)
+    // Strict mode turns policy admission off entirely.
+    expect((await run(admin, adm({ action: 'setMode', mode: 'strict' }))).outcome).toBe('accepted')
+    expect(await admitBy(bob, human, { administrator: true }, { accountId: 'acct-owner' })).toMatchObject({ code: 'attestation_policy_mismatch' })
+  })
+
+  it('enforces invite caps in canonical order: maxUses, single use, and concurrent redemptions', async () => {
+    const { bob, admin, admitBy, kernel, run } = await fixture({
+      invites: [
+        { inviteId: 'team', role: 'reader', maxUses: 2, revoked: false, uses: 0 },
+        { inviteId: 'once', role: 'writer', maxUses: 1, revoked: false, uses: 0 },
+        { inviteId: 'open', role: 'reader', revoked: false, uses: 0 },
+      ],
+    })
+    const reader = { writer: false }
+    const [n1, n2, n3, n4, n5] = await Promise.all([party(), party(), party(), party(), party()])
+    expect((await admitBy(bob, n1, reader, { accountId: 'acct-x', inviteId: 'team' })).outcome).toBe('accepted')
+    // An administrator's attested admission consumes a use too.
+    expect((await admitBy(admin, n2, reader, { accountId: 'acct-y', inviteId: 'team' })).outcome).toBe('accepted')
+    expect(await admitBy(bob, n3, reader, { accountId: 'acct-z', inviteId: 'team' })).toMatchObject({ outcome: 'rejected', code: 'invite_exhausted' })
+    expect((await admitBy(bob, n3, {}, { accountId: 'acct-z', inviteId: 'once' })).outcome).toBe('accepted')
+    expect(await admitBy(bob, n4, {}, { accountId: 'acct-w', inviteId: 'once' })).toMatchObject({ code: 'invite_exhausted' })
+    // Re-admitting an existing member never counts as a use; an uncapped invite has no limit.
+    expect((await run(admin, adm({ action: 'setMember', member: member(n3, { publisher: true }) }))).outcome).toBe('accepted')
+    expect((await admitBy(bob, n4, reader, { accountId: 'acct-w', inviteId: 'open' })).outcome).toBe('accepted')
+    expect((await admitBy(bob, n5, reader, { accountId: 'acct-v', inviteId: 'open' })).outcome).toBe('accepted')
+    const invites = Object.fromEntries((policyOf(kernel).invites as { inviteId: string; uses: number }[]).map(i => [i.inviteId, i.uses]))
+    expect(invites).toEqual({ team: 2, once: 1, open: 2 })
+  })
+
+  it('admits only the canonically first of two concurrent single-use redemptions, on every replica', async () => {
+    const admin = await party(), bob = await party(), carol = await party(), host = await party()
+    const { fresh, logId } = await log({
+      members: [member(admin, { administrator: true }), member(bob), member(carol)],
+      admission: { hostKey: host.pk, invites: [{ inviteId: 'once', role: 'writer', maxUses: 1, revoked: false, uses: 0 }] },
+    }, 11)
+    const k0 = fresh()
+    const x = await party(), y = await party()
+    const redeem = async (author: Party, newcomer: Party, ts: number) => op(k0, author, ts, adm({
+      action: 'setMember',
+      member: member(newcomer),
+      attestation: await attest(host, { logId, publicKey: newcomer.pk, accountId: `acct-${newcomer.pk.slice(0, 4)}`, inviteId: 'once', expiresAtMs: 10_000_000 }),
+    }))
+    const byBob = await redeem(bob, x, 500), byCarol = await redeem(carol, y, 501)
+    for (const order of [[byBob, byCarol], [byCarol, byBob]]) {
+      const k = fresh()
+      const res = await k.materialize(order)
+      const outcome = (o: KernelOperationInput) => res.outcomes.find(r => r.opId === bytesToHex(o.opId))
+      expect(outcome(byBob)).toMatchObject({ outcome: 'accepted' })
+      expect(outcome(byCarol)).toMatchObject({ outcome: 'rejected', rejectionCode: 'invite_exhausted' })
+    }
+  })
+})
+
+describe('chronolog/admission signal rules match roles and subjects', () => {
+  const RULES = [
+    { topicPattern: 'agent/*', effect: 'allow', authors: [['agent', 'writer']] },
+    { topicPattern: 'agent/*', effect: 'deny', authors: ['*'] },
+    { topicPattern: '*', effect: 'allow', authors: ['writer'], maxTtlMs: 5000 },
+  ]
+  const firstMatch = (rules: { topicPattern: string; effect: string }[], topic: string) => {
+    const rule = rules.find(r => r.topicPattern === '*' || r.topicPattern === topic || (r.topicPattern.endsWith('*') && topic.startsWith(r.topicPattern.slice(0, -1))))
+    return rule?.effect === 'allow'
+  }
+
+  it('resolves first-match rules per author: readers cannot publish, human writers cannot publish agent/*, agents can', async () => {
+    const admin = await party(), reader = await party(), writer = await party(), agent = await party(), outsider = await party()
+    const { kernel, run } = await log({
+      members: [member(admin, { administrator: true }), member(reader, { writer: false }), member(writer), member(agent, { subject: 'agent' })],
+      admission: { hostKey: hex(1) },
+    })
+    expect((await run(admin, adm({ action: 'setSignalPolicy', rules: RULES }))).outcome).toBe('accepted')
+    const resolved = async (p: Party) => (await kernel.query('$admission', { kind: 'signals', author: p.pk }) as { rules: { topicPattern: string; effect: string }[] }).rules
+    const may = async (p: Party, topic: string) => firstMatch(await resolved(p), topic)
+    expect(await may(reader, 'presence')).toBe(false)
+    expect(await may(reader, 'agent/stream')).toBe(false)
+    expect(await may(writer, 'presence')).toBe(true)
+    expect(await may(writer, 'agent/stream')).toBe(false)
+    expect(await may(agent, 'agent/stream')).toBe(true)
+    expect(await may(agent, 'presence')).toBe(true)
+    expect(await may(outsider, 'presence')).toBe(false)
+    // An administrator is a writer but not an agent.
+    expect(await may(admin, 'agent/stream')).toBe(false)
+    expect((await resolved(writer)).at(-1)).toEqual({ topicPattern: '*', effect: 'allow', maxTtlMs: 5000, allowRelay: true })
+    // A newly admitted writer can publish at once: no rule names keys, so nothing needs rewriting.
+    const late = await party()
+    expect((await run(writer, adm({ action: 'setMember', member: member(late) }))).code).toBe('admin_required')
+    expect((await run(admin, adm({ action: 'setMember', member: member(late) }))).outcome).toBe('accepted')
+    expect(await may(late, 'presence')).toBe(true)
+    // Explicit keys (subjects) and scopes match too.
+    expect((await run(admin, adm({ action: 'setSignalPolicy', rules: [
+      { topicPattern: 'cursor', effect: 'allow', authors: [reader.pk, 'scope:cursor'] },
+    ] }))).outcome).toBe('accepted')
+    expect(await may(reader, 'cursor')).toBe(true)
+    expect(await may(writer, 'cursor')).toBe(false)
+    expect(await may(admin, 'cursor')).toBe(true) // administrators hold every scope
+  })
+
+  it('validates rules, rejects key-list rules, and defaults to readers', async () => {
+    const admin = await party(), reader = await party()
+    const { kernel, run } = await log({ members: [member(admin, { administrator: true }), member(reader, { writer: false })], admission: null })
+    const signalsFor = async (p: Party) => (await kernel.query('$admission', { kind: 'signals', author: p.pk }) as { rules: unknown[] }).rules
+    expect(await signalsFor(reader)).toEqual([{ topicPattern: '*', effect: 'allow', maxTtlMs: 30000, allowRelay: true }])
+    for (const bad of [
+      [{ topicPattern: '*', allowedAuthors: ['*'] }],
+      [{ topicPattern: '*', effect: 'allow', authors: ['finalizer'] }],
+      [{ topicPattern: 'a*b', effect: 'allow', authors: ['*'] }],
+      [{ topicPattern: '*', effect: 'maybe', authors: ['*'] }],
+      [{ topicPattern: '*', effect: 'allow', authors: [[]] }],
+      'rules',
+    ]) {
+      expect(await run(admin, adm({ action: 'setSignalPolicy', rules: bad as JsonValue }))).toMatchObject({ outcome: 'rejected', code: 'invalid_signal_policy' })
+    }
+  })
+
+  it('fails closed on a malformed stored policy', async () => {
+    const admin = await party()
+    const { kernel } = await log({ members: [member(admin, { administrator: true })], admission: null, signals: { rules: [{ topicPattern: '*', allowedAuthors: ['*'] }] } })
+    expect(await kernel.query('$admission', { kind: 'signals', author: admin.pk })).toEqual({ rules: [] })
+    expect(await kernel.signalPolicy(admin.pk)).toEqual({ rules: [] })
+  })
+})

@@ -178,11 +178,18 @@ export interface CreateLogGenesisOptions {
   readonly topics?: Readonly<Record<string, LogTopicSeed>>
   /** Optional host public key for `chronolog/admission` Ed25519 admission attestations. */
   readonly hostPublicKey?: string
-  /** Optional full initial `$admission.admission` policy object (overrides `hostPublicKey` default). */
+  /**
+   * Optional full initial `$admission.admission` policy object (overrides `hostPublicKey` default):
+   * `{ hostKey, mode, accounts, grant, agentGrant, invites, groupPolicy }`. Genesis is the only
+   * whole-object write; afterwards each field has its own item-level `$admission` action.
+   */
   readonly admission?: JsonValue | null
   /** Initial `$admission.schedule` history-admission schedule (defaults to open CRDT `{ kind: 'open' }`). */
   readonly admissionSchedule?: readonly { readonly effectiveAfterMs: bigint | number; readonly policy: JsonValue }[]
-  /** Optional initial `$admission.signals` policy (`{ rules: [...] }`). */
+  /**
+   * Optional initial `$admission.signals` policy: `{ rules: [{ topicPattern, effect: 'allow' | 'deny',
+   * authors: ('*' | publicKey | capability | capability[])[], maxTtlMs?, allowRelay? }] }`, first match decides.
+   */
   readonly signalPolicy?: JsonValue
   /** Optional initial `$admission.topicAccess` map (explicit public-write or scoped topic rules). */
   readonly topicAccess?: Readonly<Record<string, { readonly allowPublicWrite?: boolean; readonly requiredCapability?: string; readonly requiredScope?: string }>>

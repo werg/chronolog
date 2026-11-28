@@ -25,6 +25,7 @@ import {
 } from '@chronolog/authority'
 import {
   STANDARD_MODULE_SOURCES,
+  type AuthorSignalRule,
   type DerivationEvalResult,
   type QuickJsSandboxOptions,
   type TopicKernel,
@@ -157,6 +158,9 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
  * - `StoreChangeFeed` (store-sync.ts): multi-tab store sync
  * The session owns the kernels and the materialization loop that ties them together.
  */
+const SIGNAL_POLICY_CACHE_MS = 30_000
+const SIGNAL_POLICY_CACHE_AUTHORS = 512
+
 export class ApplicationSession<D extends ApplicationDefinition = ApplicationDefinition> {
   readonly applicationId: string
   readonly logId: string
@@ -197,7 +201,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   #materializationError: string | null = null
   #lastLocalRevision: MaterializedRevision
   #lastFinalRevision: MaterializedRevision | null = null
-  #cachedSignalPolicy: { stateRoot: string; rules: readonly { readonly topicPattern: string; readonly allowedAuthors: readonly string[]; readonly maxTtlMs: number; readonly allowRelay: boolean }[] } | null = null
+  /** Signal rules resolved per author, valid for one stateRoot and at most SIGNAL_POLICY_CACHE_MS (member expiry). */
+  #cachedSignalPolicy: { stateRoot: string; byAuthor: Map<string, { readonly atMs: number; readonly rules: readonly AuthorSignalRule[] }> } | null = null
   #cachedDescription: { stateRoot: string; value: ApplicationDescription } | null = null
   #validationDescription: { readonly key: string; readonly value: ApplicationDescription | null } | null = null
   #visibilityCleanup: (() => void) | undefined
@@ -358,7 +363,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (options.materializedSnapshot !== undefined) this.#snapshots.stageBytes(options.materializedSnapshot)
     this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`])
 
-    this.signals = createSessionSignals(this.applicationId, this.device.identity, () => this.#resolveSignalPolicy())
+    this.signals = createSessionSignals(this.applicationId, this.device.identity, author => this.#resolveSignalPolicy(author))
   }
 
   static async open<D extends ApplicationDefinition = ApplicationDefinition>(
@@ -997,14 +1002,20 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     }
   }
 
-  async #resolveSignalPolicy() {
+  async #resolveSignalPolicy(author: string): Promise<{ readonly rules: readonly AuthorSignalRule[] }> {
     const stateRoot = this.#lastLocalRevision.stateRoot
-    if (this.#cachedSignalPolicy !== null && this.#cachedSignalPolicy.stateRoot === stateRoot) {
-      return this.#cachedSignalPolicy
+    if (this.#cachedSignalPolicy === null || this.#cachedSignalPolicy.stateRoot !== stateRoot) {
+      this.#cachedSignalPolicy = { stateRoot, byAuthor: new Map() }
     }
-    const policy = await this.#kernel.signalPolicy()
-    this.#cachedSignalPolicy = { stateRoot, rules: policy.rules }
-    return this.#cachedSignalPolicy
+    const cache = this.#cachedSignalPolicy.byAuthor
+    const now = Date.now()
+    const hit = cache.get(author)
+    if (hit !== undefined && now - hit.atMs < SIGNAL_POLICY_CACHE_MS) return hit
+    const policy = await this.#kernel.signalPolicy(author, now)
+    if (cache.size >= SIGNAL_POLICY_CACHE_AUTHORS) cache.clear()
+    const entry = { atMs: now, rules: policy.rules }
+    cache.set(author, entry)
+    return entry
   }
 
   // ---- authoring ----

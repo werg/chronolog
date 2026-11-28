@@ -1,5 +1,5 @@
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
-import { SignalChannel, type SignalAuthorization } from '@chronolog/signals'
+import { SignalChannel, signalRulesAllow, type ResolvedSignalRule, type SignalAuthorization } from '@chronolog/signals'
 import type { SigningIdentity } from '@chronolog/authority'
 
 /** Stop this owner's wait without claiming that an already started effect was cancelled. */
@@ -31,31 +31,24 @@ export function onPageHidden(flush: () => void): (() => void) | undefined {
   return () => { doc.removeEventListener?.('visibilitychange', onHidden); win.removeEventListener?.('pagehide', onHidden) }
 }
 
-function globMatches(pattern: string, topic: string): boolean {
-  if (pattern === '*' || pattern === topic) return true
-  if (pattern.endsWith('*')) return topic.startsWith(pattern.slice(0, -1))
-  return false
-}
-
-/** Signal rules of the log's `$admission` (`query('$admission', { kind: 'signals' })`). */
+/** The log's `$admission` signal rules resolved for one author (`query('$admission', { kind: 'signals', author })`). */
 export interface SignalPolicy {
-  readonly rules: readonly { readonly topicPattern: string; readonly allowedAuthors: readonly string[] }[]
+  readonly rules: readonly ResolvedSignalRule[]
 }
 
-/** The session's ephemeral signal lane, authorized by the log's current signal policy. */
-export function createSessionSignals(scope: string, identity: SigningIdentity, policy: () => Promise<SignalPolicy>): SignalChannel {
+/**
+ * The session's ephemeral signal lane, authorized by the log's signal policy: `$admission`
+ * resolves which rules apply to the signal's author (roles, scopes, `agent`, keys), and the
+ * first of those whose topic pattern matches decides; no match denies.
+ */
+export function createSessionSignals(scope: string, identity: SigningIdentity, policy: (author: string) => Promise<SignalPolicy>): SignalChannel {
   return new SignalChannel({
     scope,
     identity: { publicKeyBytes: hexToBytes(identity.publicKey), privateKey: identity.privateKey },
     localEcho: true,
     authorize: async (auth: SignalAuthorization) => {
       if (auth.scope !== scope) return false
-      const author = bytesToHex(auth.authorId)
-      for (const rule of (await policy()).rules) {
-        if (!globMatches(rule.topicPattern, auth.topic)) continue
-        if (rule.allowedAuthors.includes('*') || rule.allowedAuthors.includes(author)) return true
-      }
-      return false
+      return signalRulesAllow((await policy(bytesToHex(auth.authorId))).rules, auth.topic)
     },
   })
 }

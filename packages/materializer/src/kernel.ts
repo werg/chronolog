@@ -36,6 +36,14 @@ import {
   type ReducerInvocationResult,
 } from './quickjs-sandbox.js'
 
+/** One `$admission` signal rule resolved for a single author (first topic match decides). */
+export interface AuthorSignalRule {
+  readonly topicPattern: string
+  readonly effect: 'allow' | 'deny'
+  readonly maxTtlMs: number
+  readonly allowRelay: boolean
+}
+
 export interface KernelOperationInput {
   readonly opId: Uint8Array
   readonly core: OperationCore
@@ -2187,11 +2195,23 @@ export class TopicKernel {
     }
   }
 
-  /** Evaluate signal authorization policy from `$admission` for the current stateRoot. */
-  async signalPolicy(): Promise<{ readonly rules: readonly { readonly topicPattern: string; readonly allowedAuthors: readonly string[]; readonly maxTtlMs: number; readonly allowRelay: boolean }[] }> {
-    const val = await this.query('$admission', { kind: 'signals' }).catch(() => null)
+  /**
+   * The `$admission` signal rules that apply to `author` at the current stateRoot, in order
+   * (`query('$admission', { kind: 'signals', author, atMs })`). The verifier picks the first rule
+   * whose `topicPattern` matches a signal's topic; no match, or a failed query, denies.
+   */
+  async signalPolicy(author: string, atMs = 0): Promise<{ readonly rules: readonly AuthorSignalRule[] }> {
+    const val = await this.query('$admission', { kind: 'signals', author, atMs }).catch(() => null)
     if (val !== null && typeof val === 'object' && !Array.isArray(val) && Array.isArray((val as Readonly<Record<string, JsonValue>>).rules)) {
-      return val as { readonly rules: readonly { readonly topicPattern: string; readonly allowedAuthors: readonly string[]; readonly maxTtlMs: number; readonly allowRelay: boolean }[] }
+      const rules: AuthorSignalRule[] = []
+      for (const raw of (val as Readonly<Record<string, JsonValue>>).rules as readonly JsonValue[]) {
+        // A malformed rule could be a deny: the whole policy fails closed rather than skipping it.
+        if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { rules: [] }
+        const r = raw as Readonly<Record<string, JsonValue>>
+        if (typeof r.topicPattern !== 'string' || (r.effect !== 'allow' && r.effect !== 'deny')) return { rules: [] }
+        rules.push({ topicPattern: r.topicPattern, effect: r.effect, maxTtlMs: typeof r.maxTtlMs === 'number' ? r.maxTtlMs : 30_000, allowRelay: r.allowRelay !== false })
+      }
+      return { rules }
     }
     return { rules: [] }
   }
