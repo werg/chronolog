@@ -105,6 +105,12 @@ export {
   type DryRunReducerUpgradeResult,
 } from './blind-host.js'
 export {
+  planReducerSync,
+  type PlanReducerSyncOptions,
+  type ReducerSyncPlan,
+  type ReducersStateLike,
+} from './reducer-sync.js'
+export {
   collectCasRefsFromValue,
   exportLogBlueprint,
   validateLogBlueprint,

@@ -361,5 +361,6 @@ pnpm package:pack        # @chronolog/pack
 - [Unified CAS, Packages, Derivations & Registry](docs/PACKAGES_AND_DERIVATIONS.md): CAS formats, fuel and WASM instrumentation, mirrors, `$mounts`, `$builders`, `@chronolog/pack` and the registry log.
 - [Authored Operation-Set Guide](docs/authored-operation-set.md): operation lifecycle, offline authoring, rewrapping, retention, views and checkpoints.
 - [Browser Storage Architecture](docs/browser-storage.md): multi-tab IndexedDB, tab owners and capability probing.
+- [Log templates](docs/TEMPLATES.md): many logs from one pinned reducer set and `planReducerSync` upgrades.
 - [Performance](docs/PERFORMANCE.md): the sync-v3 protocol, kernel cost model and the `pnpm bench` harness.
 - [Documentation Index](docs/README.md).

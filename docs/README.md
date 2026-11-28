@@ -5,6 +5,7 @@
 - [Authored Operation-Set Guide](authored-operation-set.md): authoring, dry runs, idempotency, replication, reconnect rewrapping, retention, reactive views, snapshots and checkpoints.
 - [Browser Storage Architecture](browser-storage.md): multi-tab IndexedDB, tab-owner Workers, network leader election and capability probing.
 - [Sub-Linear Group Key Rotation](SUBLINEAR_GROUP_ROTATION.md): CRDT-native O(log N) Key-Tagged TreeKEM over structural-sharing CAS DAGs.
+- [Log templates](TEMPLATES.md): many logs from one pinned reducer set, cheap per-session genesis, and upgrading logs with `planReducerSync`.
 - [Performance](PERFORMANCE.md): the sync-v3 protocol, kernel cost model and the `pnpm bench` harness.
 
 ## Package Guides

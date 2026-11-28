@@ -17,6 +17,10 @@ Read [the Chronolog v2 CRDT contract](docs/CRDT_CONTRACT.md).
 - **Local-first browser profiles:** a profile owns `chronolog-metadata:`, `chronolog-data:` and `chronolog-views:<profileId>` IndexedDB databases (`browserProfileDatabases`); `wipeBrowserProfile` deletes all of them. Nothing requests persistent storage at boot: callers use `requestPersistentStorage()` on install or on the first undeliverable write (`HttpSyncLink.pendingDelivery` / `onPendingDelivery`), and `persistentStorageState()` never prompts.
 - **Zero native C/C++ builds:** Node durable storage uses Node 22+ built-in `node:sqlite` (`DatabaseSync`). No `better-sqlite3`, no `@dolthub/doltlite`, no `node-gyp`.
 
+## Templates: many logs of one kind
+
+Applications that create many logs of the same kind (one per agent session, project or customer) keep the reducers in a template: the sources, `chronolog-pkg/v1` packages or packed bundle passed to `createLogGenesis`, plus topic bindings. Genesis is cheap (in memory, no network), so one log per unit of work is normal. Upgrade existing logs with `planReducerSync` (`@chronolog/peer-session/kernel`) after `dryRunReducerUpgrade`, keep upgrades compatible with stored rows, and see [Log templates](docs/TEMPLATES.md).
+
 ## Quick Commands
 
 ```sh
