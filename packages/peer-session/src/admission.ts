@@ -5,7 +5,7 @@
  * the `$seals` readers.
  */
 import { bytesToHex } from '@chronolog/canonical'
-import { compareOperationOrder, privateSealsTopic, isControlTopic, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
+import { privateSealsTopic, isControlTopic, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
 import {
   check,
   computeAdmissionScopeId,
@@ -21,6 +21,7 @@ import {
   type SigningIdentity,
 } from '@chronolog/authority'
 import type { KernelOperationInput, TopicKernel } from '@chronolog/materializer'
+import { compareInputs, inputOrder } from './session-model.js'
 import type { BytesStore } from '@chronolog/records'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
 import { opFields } from './key-groups.js'
@@ -426,12 +427,9 @@ export class SessionAdmission {
     const included: KernelOperationInput[] = []
     for (const [opId, input] of this.#o.inputs()) {
       if (this.#decision.excludedOpIds.has(opId)) continue
-      if (input.core.authorTimestampMs <= throughMs) included.push(input)
+      if (inputOrder(input).authorTimestampMs <= throughMs) included.push(input)
     }
-    return included.sort((a, b) => compareOperationOrder(
-      { authorTimestampMs: a.core.authorTimestampMs, author: a.core.author, opId: a.opId },
-      { authorTimestampMs: b.core.authorTimestampMs, author: b.core.author, opId: b.opId },
-    ))
+    return included.sort(compareInputs)
   }
 
   readonly api = {
@@ -504,7 +502,7 @@ export class SessionAdmission {
       } finally {
         temp.dispose()
       }
-      const inclusions = included.map(i => ({ opId: bytesToHex(i.opId), authorTimestampMs: i.core.authorTimestampMs, author: bytesToHex(i.core.author) }))
+      const inclusions = included.map(i => ({ opId: bytesToHex(i.opId), authorTimestampMs: inputOrder(i).authorTimestampMs, author: bytesToHex(inputOrder(i).author) }))
       const payload: AdmissionCheckpointPayload = {
         logId: this.#o.logId,
         scopeId: options.scopeId ?? active.scopeId,

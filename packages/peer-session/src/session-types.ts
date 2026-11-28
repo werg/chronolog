@@ -7,6 +7,12 @@ export interface MaterializedRevision {
   readonly historyDigest: string
   readonly view: 'local' | 'final'
   readonly orderLength: number
+  /**
+   * Order position from which outcomes and events are readable (`readEvents`, history): ops before
+   * it are folded from a snapshot frontier, state only. It drops to 0 when the history replays,
+   * with the same `digest`; views over events must treat `(digest, eventsFrom)` as the revision.
+   */
+  readonly eventsFrom: number
 }
 
 export type QueryParameter = null | string | number | bigint | Uint8Array

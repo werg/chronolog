@@ -371,14 +371,20 @@ export class KeyGroups {
     if (!this.#o.privateLog || this.#o.blindHostMode) return false
     if (!this.#o.isWriter(this.#self)) return false
     let rewrapped = false
+    const newest = new Map<string, { readonly epoch: number; readonly key: Uint8Array; readonly commitment: string } | null>()
     for (const [opId, pending] of [...this.#o.facts.pendingLocalOps()]) {
-      // Topic group bindings are immutable, so the op's group never changes after authoring.
-      const group = this.topicGroup(pending.core.updates[0]?.topic ?? '', kernel)
-      const newestEpoch = this.currentGroupEpoch(group, KEYS_REGISTRY, kernel)
-      if (newestEpoch < 0) continue
-      const newestKey = this.groupKey(group, newestEpoch, kernel)
-      if (newestKey === undefined) continue
-      const newestCommitment = epochKeyCommitment(newestKey)
+      // Topic group bindings are immutable, so the op's group never changes after authoring: the
+      // current envelope's header names it (no need to decode the op).
+      const group = this.#o.facts.envelopeGroup(pending.currentEnvelopeDigest) ?? this.topicGroup(pending.core.updates[0]?.topic ?? '', kernel)
+      let head = newest.get(group)
+      if (head === undefined) {
+        const epoch = this.currentGroupEpoch(group, KEYS_REGISTRY, kernel)
+        const key = epoch < 0 ? undefined : this.groupKey(group, epoch, kernel)
+        head = key === undefined ? null : { epoch, key, commitment: epochKeyCommitment(key) }
+        newest.set(group, head)
+      }
+      if (head === null) continue
+      const { epoch: newestEpoch, key: newestKey, commitment: newestCommitment } = head
       if (pending.currentEpoch > newestEpoch) continue
       // Same epoch is only rewrapped when it was sealed under a key that lost a concurrent rotation.
       if (pending.currentEpoch === newestEpoch && (
@@ -391,7 +397,7 @@ export class KeyGroups {
         opBytes: pending.raw,
         logIdBytes: hexToBytes(this.#o.logId),
         opIdBytes: hexToBytes(opId),
-        authorBytes: pending.core.author,
+        authorBytes: hexToBytes(this.#self),
         group,
       })
       const envelopeBytes = encodeEncryptedEnvelope(env)

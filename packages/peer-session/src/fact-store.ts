@@ -8,7 +8,7 @@
  * offline, rewrapped on rotation, settled once a remote member retains the op) and envelope
  * decryption; it never touches kernels. `ApplicationSession` decides when to materialize.
  */
-import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes } from '@chronolog/canonical'
+import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, perfCount } from '@chronolog/canonical'
 import { decryptEpochPayload } from '@chronolog/crypto'
 import { writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import {
@@ -38,7 +38,7 @@ import {
   type AdmissionEvidence,
   type SigningIdentity,
 } from '@chronolog/authority'
-import type { KernelOperationInput } from '@chronolog/materializer'
+import type { KernelOperationInput, KernelOperationOrder } from '@chronolog/materializer'
 import { FactIdSet } from './reconcile.js'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
 import type { RetentionEvidence } from './operation.js'
@@ -162,6 +162,16 @@ export class FactStore {
   readonly #envelopes = new EnvelopeFactMap(this.#privateIds, (id, source) => this.#recordDelta('private', id, source))
   readonly #evidence = new FactMap<AdmissionEvidence>(this.#publicIds, (id, source) => this.#recordDelta('public', id, source))
   readonly #undecrypted = new Set<string>()
+  /**
+   * Envelopes re-read from this device's store whose ops the sealed local cache already folded:
+   * digest -> the op's order fields (from the cache). They stay encrypted until a replay needs
+   * them (`KernelOperationInput.load`), so a warm open neither decrypts nor decodes them.
+   */
+  readonly #deferred = new Map<string, KernelOperationOrder>()
+  /** Stable deferred kernel inputs per op id. */
+  readonly #deferredInputs = new Map<string, KernelOperationInput>()
+  /** Key candidates of the last `decryptPending` (what a deferred input decrypts with). */
+  #candidates: ((group: string, epoch: number) => readonly Uint8Array[]) | null = null
   readonly #localPending = new Map<string, LocalPendingOp>()
   readonly #retentions = new Map<string, Map<string, RetentionEvidence>>()
   /**
@@ -223,6 +233,8 @@ export class FactStore {
   get evidenceCount(): number { return this.#evidence.size }
   get localPendingCount(): number { return this.#localPending.size }
   get undecryptedCount(): number { return this.#undecrypted.size }
+  /** Held envelopes left encrypted until a replay needs them (see `deferCovered`). */
+  get deferredCount(): number { return this.#deferred.size }
 
   evidenceList(): AdmissionEvidence[] { return [...this.#evidence.values()] }
 
@@ -263,6 +275,8 @@ export class FactStore {
       for (const enc of this.#envelopes.values()) {
         const dec = enc.decrypted
         if (dec !== undefined && dec.opId === refId && dec.core.authorTimestampMs + 1n > floor) floor = dec.core.authorTimestampMs + 1n
+        const order = dec === undefined ? this.#deferred.get(enc.digest) : undefined
+        if (order !== undefined && bytesToHex(enc.envelope.opId) === refId && order.authorTimestampMs + 1n > floor) floor = order.authorTimestampMs + 1n
       }
     }
     return floor
@@ -274,12 +288,20 @@ export class FactStore {
   }
 
   /** Locate an op by op id, envelope digest or (own) operation id. */
-  lookup(idOrOperationId: string): { readonly opId: string; readonly core: OperationCore } | null {
+  lookup(idOrOperationId: string): { readonly opId: string; readonly core: OperationCore | null } | null {
     const self = this.#identity.publicKey
     const pub = this.#publicOps.get(idOrOperationId)
     if (pub !== undefined) return { opId: idOrOperationId, core: pub.core }
     const known = this.#kernelInputs.get(idOrOperationId) ?? this.#kernelInputs.get(this.#ownOperationIds.get(idOrOperationId) ?? '')
     if (known !== undefined) return { opId: bytesToHex(known.opId), core: known.core }
+    // A deferred op (still encrypted, folded from the local cache): its id, but no core yet.
+    const deferredId = this.#deferredInputs.has(idOrOperationId) ? idOrOperationId : this.#ownOperationIds.get(idOrOperationId)
+    const deferred = deferredId === undefined ? undefined : this.#deferredInputs.get(deferredId)
+    if (deferred !== undefined) {
+      let core: OperationCore | null = null
+      try { core = deferred.core } catch { /* not loaded */ }
+      return { opId: bytesToHex(deferred.opId), core }
+    }
     for (const [k, v] of this.#publicOps) {
       if (v.core.operationId === idOrOperationId && bytesToHex(v.core.author) === self) return { opId: k, core: v.core }
     }
@@ -322,7 +344,7 @@ export class FactStore {
     for (const id of ids) {
       if (scope === 'private') {
         const env = this.#envelopes.get(id)
-        if (env !== undefined) ops.push({ ts: env.decrypted?.core.authorTimestampMs ?? LAST, raw: env.raw })
+        if (env !== undefined) ops.push({ ts: env.decrypted?.core.authorTimestampMs ?? this.#deferred.get(id)?.authorTimestampMs ?? LAST, raw: env.raw })
         continue
       }
       const op = this.#publicOps.get(id)
@@ -387,18 +409,86 @@ export class FactStore {
     if (publicOnly) return byOpId
     // An op held under several envelopes (offline rewrap) counts against the lowest epoch it was
     // sealed under, so the group's `policy.maxOpsPerEpoch` input never depends on arrival order.
-    const chosen = new Map<string, { readonly core: OperationCore; readonly group: string; readonly epoch: number }>()
+    const chosen = new Map<string, { readonly entry: StoredEncryptedEnvelope; readonly group: string; readonly epoch: number }>()
     for (const entry of this.#envelopes.values()) {
-      if (entry.decrypted === undefined) continue
-      const opId = entry.decrypted.opId
-      if (byOpId.has(opId)) continue
+      const opId = entry.decrypted?.opId ?? (this.#deferred.has(entry.digest) ? bytesToHex(entry.envelope.opId) : undefined)
+      if (opId === undefined || byOpId.has(opId)) continue
       const prev = chosen.get(opId)
       if (prev === undefined || entry.envelope.epoch < prev.epoch) {
-        chosen.set(opId, { core: entry.decrypted.core, group: entry.envelope.group ?? DEFAULT_KEY_GROUP, epoch: entry.envelope.epoch })
+        chosen.set(opId, { entry, group: entry.envelope.group ?? DEFAULT_KEY_GROUP, epoch: entry.envelope.epoch })
       }
     }
-    for (const [opId, c] of chosen) byOpId.set(opId, this.#kernelInput(opId, c.core, { group: c.group, epoch: c.epoch }))
+    for (const [opId, c] of chosen) {
+      byOpId.set(opId, c.entry.decrypted !== undefined
+        ? this.#kernelInput(opId, c.entry.decrypted.core, { group: c.group, epoch: c.epoch })
+        : this.#deferredInput(opId, c.entry, c.group, c.epoch))
+    }
     return byOpId
+  }
+
+  /**
+   * Leave the store-read envelopes of ops the sealed local cache folded encrypted until a replay
+   * needs them. `covered` are the cache's outcomes: the order fields and operation id of every
+   * suffix op, so own ops keep their operation-id idempotency without being decrypted. Envelopes
+   * that hide their author are decrypted as before.
+   */
+  deferCovered(covered: readonly { readonly opId: string; readonly author: string; readonly operationId: string; readonly authorTimestampMs: bigint; readonly visibility: OperationVisibility }[]): void {
+    const byOpId = new Map<string, { readonly order: KernelOperationOrder; readonly operationId: string }>()
+    const logId = hexToBytes(this.#logId)
+    for (const o of covered) {
+      if (o.visibility !== 'encrypted' || !HEX32.test(o.author)) continue
+      byOpId.set(o.opId, { order: { logId, authorTimestampMs: o.authorTimestampMs, author: hexToBytes(o.author), visibility: 'encrypted' }, operationId: o.operationId })
+    }
+    const self = this.#identity.publicKey
+    for (const digest of [...this.#undecrypted]) {
+      const entry = this.#envelopes.get(digest)
+      if (entry === undefined || entry.fromStore !== true || entry.decrypted !== undefined) continue
+      const opId = bytesToHex(entry.envelope.opId)
+      const known = byOpId.get(opId)
+      if (known === undefined || !sameBytes(entry.envelope.author, known.order.author)) continue
+      this.#undecrypted.delete(digest)
+      this.#deferred.set(digest, known.order)
+      if (bytesToHex(known.order.author) === self) {
+        this.#ownOperationIds.set(known.operationId, opId)
+        this.#ownOpsByIdempotencyKey.set(`encrypted\0${known.operationId}`, opId)
+      }
+    }
+  }
+
+  /** A kernel input whose core is decrypted (and checked against `order`) on `load()`. */
+  #deferredInput(opId: string, entry: StoredEncryptedEnvelope, group: string, epoch: number): KernelOperationInput {
+    const known = this.#deferredInputs.get(opId)
+    if (known !== undefined && known.group === group && known.epoch === epoch) return known
+    const order = this.#deferred.get(entry.digest)!
+    const input: KernelOperationInput = {
+      opId: hexToBytes(opId),
+      get core(): OperationCore {
+        if (entry.decrypted === undefined) throw new Error('KERNEL_INPUT_NOT_LOADED')
+        return entry.decrypted.core
+      },
+      verified: true,
+      group,
+      epoch,
+      order,
+      load: async () => {
+        const pending = this.#localPending.get(opId)
+        if (entry.decrypted === undefined && pending !== undefined && pending.currentEnvelopeDigest === entry.digest) {
+          // Own pending op: the local-pending record holds the signed plaintext of this envelope.
+          entry.decrypted = { opId, signed: pending.signed, core: pending.core }
+        }
+        if (entry.decrypted === undefined) {
+          const keys = this.#candidates?.(group, epoch) ?? []
+          if (keys.length > 0) await this.#decryptOne(entry.digest, entry, group, keys)
+        }
+        const core = entry.decrypted?.core
+        if (core === undefined) throw new Error('KERNEL_INPUT_UNAVAILABLE')
+        // The cache's order fields must be the op's own (it is this device's sealed artifact).
+        if (core.authorTimestampMs !== order.authorTimestampMs || !sameBytes(core.author, order.author)) throw new Error('KERNEL_INPUT_ORDER_MISMATCH')
+        this.#deferred.delete(entry.digest)
+      },
+    }
+    this.#deferredInputs.set(opId, input)
+    return input
   }
 
   // ---- trusted op ids ----
@@ -446,6 +536,12 @@ export class FactStore {
       currentEpoch: input.epoch,
       currentCommitment: input.commitment,
     })
+  }
+
+  /** Key group named by a held envelope's header, or null when the envelope is unknown. */
+  envelopeGroup(digest: string): string | null {
+    const entry = this.#envelopes.get(digest)
+    return entry === undefined ? null : entry.envelope.group ?? DEFAULT_KEY_GROUP
   }
 
   /** Own encrypted ops no remote member has retained yet. */
@@ -696,13 +792,15 @@ export class FactStore {
       if (!HEX32.test(opId) || this.#localPending.has(opId)) return false
       try {
         const rec = decodeLocalPending(value)
-        const signed = decodeTrustedSignedOperation(rec.raw)
-        const core = decodeTrustedOperationCore(signed.coreBytes)
         this.#trustedOpIds.add(opId) // authored and signed by this device
+        // The signed op and its core are decoded on first use: a warm open whose local cache
+        // folded this op never needs them.
+        let signed: SignedOperation | undefined
+        let core: OperationCore | undefined
         this.#localPending.set(opId, {
           raw: rec.raw,
-          signed,
-          core,
+          get signed(): SignedOperation { return signed ??= decodeTrustedSignedOperation(rec.raw) },
+          get core(): OperationCore { return core ??= decodeTrustedOperationCore(this.signed.coreBytes) },
           currentEnvelopeDigest: rec.envelopeDigest,
           currentEpoch: rec.epoch,
           currentCommitment: rec.commitment,
@@ -745,6 +843,7 @@ export class FactStore {
    * on-log commitment first; AES-GCM authenticates the key, so trying several is safe).
    */
   async decryptPending(candidates: (group: string, epoch: number) => readonly Uint8Array[]): Promise<void> {
+    this.#candidates = candidates
     if (this.#undecrypted.size === 0) return
     const work: Promise<void>[] = []
     for (const digest of [...this.#undecrypted]) {
@@ -772,6 +871,7 @@ export class FactStore {
   }
 
   async #decryptOne(digest: string, entry: StoredEncryptedEnvelope, group: string, keys: readonly Uint8Array[]): Promise<void> {
+    perfCount('envelope.decrypt')
     try {
       const aad = envelopeAad(entry.envelope.logId, entry.envelope.opId, entry.envelope.author, group)
       let plaintext: Uint8Array | undefined

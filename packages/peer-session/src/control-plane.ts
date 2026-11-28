@@ -6,6 +6,7 @@ import {
   type PinnedFrontier,
 } from '@chronolog/authority'
 import type { KernelMaterializeResult, KernelOperationInput, TopicKernel } from '@chronolog/materializer'
+import { inputOrder } from './session-model.js'
 
 /** Operation facts used to apply the admission decision to a replica's local history. */
 export interface AdmissionOpRef {
@@ -18,9 +19,9 @@ export interface AdmissionOpRef {
 export function admissionOpRef(input: KernelOperationInput): AdmissionOpRef {
   return {
     opId: bytesToHex(input.opId),
-    author: bytesToHex(input.core.author),
-    authorTimestampMs: input.core.authorTimestampMs,
-    visibility: input.core.visibility,
+    author: bytesToHex(inputOrder(input).author),
+    authorTimestampMs: inputOrder(input).authorTimestampMs,
+    visibility: inputOrder(input).visibility,
   }
 }
 

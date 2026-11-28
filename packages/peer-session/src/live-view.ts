@@ -92,7 +92,10 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
           // stream. Derives run one at a time, so a later publish is always of a newer read; the
           // loop then derives the newer state.
           // A rederive of the revision already delivered changes nothing for observers.
-          const repeat = snapshot !== null && snapshot.stale !== true && snapshot.revision.digest === view.revision.digest
+          // Same digest is not enough: a frontier's history replaying to the same state fills in
+          // events a derive may read (`eventsFrom`), so that is a new readable revision.
+          const repeat = snapshot !== null && snapshot.stale !== true && snapshot.revision.digest === view.revision.digest &&
+            snapshot.revision.eventsFrom === view.revision.eventsFrom
           error = null; derived = true
           if (!repeat) {
             snapshot = { revision: view.revision, value }

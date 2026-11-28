@@ -197,7 +197,10 @@ events: size is the reachable state (SQLite pages, seen set) plus 32 bytes per c
 covered envelope). The same bytes serve the wire `snapshot` message, the host path
 (`exportMaterializedSnapshot()` / `importMaterializedSnapshot()` / `materializedSnapshot` open
 option), checkpoint bootstrap, and (with its suffix) the local cache. A snapshot-bootstrapped
-replica reports outcomes and events only for ops after its frontier. Only verified state is
+replica reports outcomes and events only for ops after its frontier; its revisions say so with
+`eventsFrom` (the frontier length). When the history replays to the same state the digest stays
+the same and `eventsFrom` drops to 0: the session emits a change and `createLiveView` re-derives,
+since a readable revision is `(digest, eventsFrom)` (tendriller#166). Only verified state is
 exported: the exporter ships the state at its latest verified checkpoint, or nothing.
 
 **HTTP sync, one new op = one request.** `connectHttpSync` pushes the facts created locally since
@@ -238,8 +241,29 @@ bundle adds the reachable SQLite pages and seen set to the history facts, so tot
 about 38%. Reopen without a cache is unchanged (full replay: ≈ 6 s at N=2000, 10–15 s at N=5000).
 Raw results: `bench/results/coldopen-before.json`, `bench/results/coldopen-after.json`.
 
-Remaining reopen cost is the structural CBOR decode of every op core (O(N), ≈ 0.1 ms per op);
-making cores lazy until a replay needs them is the next step.
+**Deferred cores (warm open).** Envelopes this device re-reads from its own store whose ops the
+sealed local cache folded stay encrypted and undecoded (`FactStore.deferCovered`): the cache's
+outcomes give the kernel each op's order fields (`KernelOperationInput.order`), and the kernel
+awaits `KernelOperationInput.load()` (decrypt, or the `local-pending` plaintext for own ops, then
+a check against the cached order fields) only when it evaluates the op: a late earlier op, a
+rebuild, a settlement replay. `local-pending` records decode their op on first use and rewrapping
+reads the group from the envelope header. Own-op idempotency comes from the cached operation ids.
+`envelope.decrypt` counts decryptions (0 on a warm open, `warm-open.test.ts`).
+
+Warm reopen (`coldopen.bench.ts --scenarios reopen --reps 5`, median, load ≈ 3;
+`bench/results/warm-open-{before,after}.json`):
+
+| N | 0 | 78 | 200 | 1000 |
+|---|---|---|---|---|
+| MemoryBytesStore before → after (ms) | 15 → 15 | 22 → 19 | 37 → 28 | 102 → 79 |
+| NativeBytesStore before → after (ms) | 13 → 12 | 20 → 17 | 41 → 30 | 131 → 105 |
+| cbor.decode calls before → after | 11 → 11 | 328 → 172 | 816 → 416 | 4,016 → 2,016 |
+
+The fixture's ops are this device's own pending ops, which were never decrypted, so in Node the gain
+is the skipped decodes; envelopes synced from other members also skip their WebCrypto decryption.
+What still scales with N is reading every store entry (values included), framing-decoding each
+envelope header and mapping the cache's op ids to inputs; a keys-only store scan with values read
+on demand is the remaining step toward an O(1) warm open.
 the fresh QuickJS context and module evaluation per reducer call (~1 ms, ~0.7 ms after the change below).
 
 ## QuickJS reducer invocation fixed cost

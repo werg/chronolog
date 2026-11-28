@@ -22,7 +22,13 @@ export function toMaterializedRevision(rev: ReturnType<TopicKernel['revision']>)
     historyDigest: rev.historyDigest,
     view: rev.view,
     orderLength: rev.orderLength,
+    eventsFrom: rev.eventsFrom,
   })
+}
+
+/** Same readable revision: equal digest and equal event coverage (`eventsFrom`). */
+export function sameReadableRevision(a: MaterializedRevision, b: MaterializedRevision): boolean {
+  return a.digest === b.digest && a.eventsFrom === b.eventsFrom
 }
 
 export function toApplicationEvent(ev: EmittedKernelEvent): ApplicationEvent {
@@ -211,7 +217,9 @@ export function revisedOutcomes(
     revisedOpIds.push(o.opId)
     if (prevKey !== undefined) { historyRevised = true; continue }
     if (o.outcome !== 'accepted') continue
-    for (const u of inputs.get(o.opId)?.core.updates ?? []) topics.add(u.topic)
+    // Topic hints are only precise for the same kernel, whose revised ops were all replayed (so
+    // loaded); a replaced or restored kernel may hold deferred inputs whose cores were never read.
+    if (sameKernel) for (const u of inputs.get(o.opId)?.core.updates ?? []) topics.add(u.topic)
     let hadTableEvent = false
     for (const ev of o.events) {
       if (ev.topic !== 'sql.tables_changed' || !ev.payload || typeof ev.payload !== 'object' || Array.isArray(ev.payload)) continue

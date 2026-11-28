@@ -18,7 +18,6 @@
  * Under `snapshotTrust: 'none'` another device's bundle is never adopted. A bundle a replay
  * disproved is discarded, reported (`SnapshotRejection`) and never adopted again.
  */
-import { compareOperationOrder } from '@chronolog/protocol'
 import {
   evaluateAdmission,
   evidenceDigest,
@@ -28,6 +27,7 @@ import {
   type SigningIdentity,
 } from '@chronolog/authority'
 import type { KernelMaterializedCache, KernelOperationInput, TopicKernel } from '@chronolog/materializer'
+import { compareInputs } from './session-model.js'
 import type { BytesStore, ContentAddressedStore } from '@chronolog/records'
 import type { FactStore } from './fact-store.js'
 import type { SessionContent } from './session-content.js'
@@ -159,6 +159,11 @@ export class SessionSnapshots {
    * Load the persisted local cache. It is used only when this device sealed it; its suffix op ids
    * were verified by this replica before they were folded in (frontier ids never become trusted).
    */
+  /** Outcomes of the hydrated (not yet restored) local cache: the order fields of every op it folded. */
+  get pendingLocalOutcomes(): KernelMaterializedCache['outcomes'] {
+    return this.#pendingCache?.outcomes ?? []
+  }
+
   async hydrateLocalCache(bytes: Uint8Array): Promise<void> {
     const opened = await this.#open(bytes, true)
     if (opened === null || opened.header.sealer !== this.#o.identity.publicKey) return
@@ -456,10 +461,7 @@ export class SessionSnapshots {
           if (input === undefined) return null
           inputs.push(input)
         }
-        inputs.sort((a, b) => compareOperationOrder(
-          { authorTimestampMs: a.core.authorTimestampMs, author: a.core.author, opId: a.opId },
-          { authorTimestampMs: b.core.authorTimestampMs, author: b.core.author, opId: b.opId },
-        ))
+        inputs.sort(compareInputs)
         const temp = this.#o.newKernel()
         try {
           const res = await temp.materialize(inputs)

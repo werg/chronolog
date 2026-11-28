@@ -5,7 +5,8 @@
  */
 import type { AdmissionEvidence } from '@chronolog/authority'
 import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
-import type { EncryptedOperationEnvelope, JsonValue, OperationCore, SignedOperation } from '@chronolog/protocol'
+import { compareOperationOrder, type EncryptedOperationEnvelope, type JsonValue, type OperationCore, type OperationVisibility, type SignedOperation } from '@chronolog/protocol'
+import type { KernelOperationInput } from '@chronolog/materializer'
 import type { CasPartition } from '@chronolog/records'
 import type { EpochKeyBox, KeysPolicy } from './genesis.js'
 import type { RetentionEvidence } from './operation.js'
@@ -208,4 +209,21 @@ export interface LocalPendingOp {
   currentEpoch: number
   /** Commitment of the epoch key the current envelope is encrypted under. */
   currentCommitment: string
+}
+
+/**
+ * Order fields of a kernel input without loading a deferred core (inputs whose envelopes stay
+ * encrypted until a replay needs them; see `FactStore.deferCovered`).
+ */
+export function inputOrder(input: KernelOperationInput): { readonly authorTimestampMs: bigint; readonly author: Uint8Array; readonly visibility: OperationVisibility } {
+  return input.order ?? input.core
+}
+
+/** Canonical-order comparator over kernel inputs (`inputOrder` fields). */
+export function compareInputs(a: KernelOperationInput, b: KernelOperationInput): number {
+  const x = inputOrder(a), y = inputOrder(b)
+  return compareOperationOrder(
+    { authorTimestampMs: x.authorTimestampMs, author: x.author, opId: a.opId },
+    { authorTimestampMs: y.authorTimestampMs, author: y.author, opId: b.opId },
+  )
 }

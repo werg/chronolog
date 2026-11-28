@@ -45,9 +45,25 @@ export interface AuthorSignalRule {
   readonly allowRelay: boolean
 }
 
+/** Canonical-order fields of an operation, known before its core is (see `KernelOperationInput.load`). */
+export interface KernelOperationOrder {
+  readonly logId: Uint8Array
+  readonly authorTimestampMs: bigint
+  readonly author: Uint8Array
+  readonly visibility: OperationVisibility
+}
+
 export interface KernelOperationInput {
   readonly opId: Uint8Array
+  /** The operation core. On a deferred input (`load` set), reading it before `load()` resolves throws. */
   readonly core: OperationCore
+  /**
+   * Deferred input: the caller knows the op's order fields (`order`) but materializes its core only
+   * on demand. The kernel sorts, diffs and restores caches with `order` alone and awaits `load()`
+   * before evaluating the op; a rejected `load()` suspends the op as a missing dependency.
+   */
+  readonly order?: KernelOperationOrder
+  readonly load?: () => Promise<void>
   /** Caller already verified opId === operationIdDigest(core); skips O(N) CBOR+SHA-256 re-verification on every materialize(). */
   readonly verified?: boolean
   /** Key group (`'default'` or opaque 64-hex id) whose envelope this encrypted operation came from. */
@@ -67,6 +83,12 @@ export interface KernelRevision {
   readonly digest: string
   readonly view: 'local' | 'final'
   readonly orderLength: number
+  /**
+   * Order position from which outcomes and events are held: ops before it were folded from a
+   * snapshot frontier (state only). A replica whose history replays to the same state reaches the
+   * same `digest` with `eventsFrom: 0`, so readers that depend on events compare both.
+   */
+  readonly eventsFrom: number
 }
 
 interface RecordedOpOutcome {
@@ -353,12 +375,26 @@ const ZERO_HASH = '0'.repeat(64)
 
 /** Per-input memo: hex op id and whether this input object already passed id/log validation. */
 const inputMeta = new WeakMap<KernelOperationInput, { readonly opIdHex: string; readonly logIdHex: string }>()
+/** Order fields of an input: its declared `order` (deferred inputs) or its core. */
+export function operationOrderOf(item: KernelOperationInput): KernelOperationOrder {
+  return item.order ?? item.core
+}
+
+/** Canonical-order comparison of two kernel inputs (never loads a deferred core). */
+export function compareInputOrder(a: KernelOperationInput, b: KernelOperationInput): number {
+  const x = operationOrderOf(a), y = operationOrderOf(b)
+  return compareOperationOrder(
+    { authorTimestampMs: x.authorTimestampMs, author: x.author, opId: a.opId },
+    { authorTimestampMs: y.authorTimestampMs, author: y.author, opId: b.opId },
+  )
+}
+
 function metaOf(item: KernelOperationInput): { readonly opIdHex: string; readonly logIdHex: string } {
   let meta = inputMeta.get(item)
   if (meta === undefined) {
     const opIdHex = bytesToHex(item.opId)
     if (item.verified !== true && bytesToHex(operationIdDigest(item.core)) !== opIdHex) throw new Error('KERNEL_OP_ID_MISMATCH')
-    meta = { opIdHex, logIdHex: bytesToHex(item.core.logId) }
+    meta = { opIdHex, logIdHex: bytesToHex(operationOrderOf(item).logId) }
     inputMeta.set(item, meta)
   }
   return meta
@@ -981,6 +1017,7 @@ export class TopicKernel {
       digest: computeRevisionDigest(historyDigest, this.#stateRoot, view, policyContextDigest),
       view,
       orderLength: this.#frontierOrderLength + this.#order.length,
+      eventsFrom: this.#frontierOrderLength,
     }
   }
 
@@ -1100,7 +1137,7 @@ export class TopicKernel {
     for (const item of inputs) {
       const meta = metaOf(item)
       if (meta.logIdHex !== this.logIdHex) continue
-      if (this.blindHostMode && this.genesis.privateLog && item.core.visibility !== 'public') continue
+      if (this.blindHostMode && this.genesis.privateLog && operationOrderOf(item).visibility !== 'public') continue
       byId.set(meta.opIdHex, item)
     }
     const prefixLen = cache.orderOpIds.length
@@ -1108,13 +1145,7 @@ export class TopicKernel {
     for (let i = 0; i < prefixLen; i++) {
       const item = byId.get(cache.orderOpIds[i]!)
       if (item === undefined) return false
-      if (i > 0) {
-        const prev = order[i - 1]!
-        if (compareOperationOrder(
-          { authorTimestampMs: prev.core.authorTimestampMs, author: prev.core.author, opId: prev.opId },
-          { authorTimestampMs: item.core.authorTimestampMs, author: item.core.author, opId: item.opId },
-        ) >= 0) return false
-      }
+      if (i > 0 && compareInputOrder(order[i - 1]!, item) >= 0) return false
       order[i] = item
     }
 
@@ -1259,17 +1290,14 @@ export class TopicKernel {
     for (const item of inputs) {
       const meta = metaOf(item)
       if (meta.logIdHex !== this.logIdHex) continue
-      if (this.blindHostMode && this.genesis.privateLog && item.core.visibility !== 'public') continue
+      if (this.blindHostMode && this.genesis.privateLog && operationOrderOf(item).visibility !== 'public') continue
       const opIdHex = meta.opIdHex
       if (this.#frontierOpIds.has(opIdHex)) continue
       if (seenIds.has(opIdHex)) continue
       seenIds.add(opIdHex)
       eligible.push(item)
     }
-    eligible.sort((a, b) => compareOperationOrder(
-      { authorTimestampMs: a.core.authorTimestampMs, author: a.core.author, opId: a.opId },
-      { authorTimestampMs: b.core.authorTimestampMs, author: b.core.author, opId: b.opId },
-    ))
+    eligible.sort(compareInputOrder)
 
     // Find first divergence point from current materialized prefix
     let diff = 0
@@ -1307,7 +1335,7 @@ export class TopicKernel {
     if (snapshotAt === undefined) throw new Error('KERNEL_FRONTIER_REWIND')
     if (this.#frontierOrderLength > 0) {
       for (let i = diff; i < eligible.length; i++) {
-        if (eligible[i]!.core.authorTimestampMs <= this.#frontierMaxTimestampMs) throw new Error('KERNEL_FRONTIER_REWIND')
+        if (operationOrderOf(eligible[i]!).authorTimestampMs <= this.#frontierMaxTimestampMs) throw new Error('KERNEL_FRONTIER_REWIND')
       }
     }
     const snap = snapshotAt
@@ -1354,7 +1382,7 @@ export class TopicKernel {
         }
         const entry = eligible[i]!
         const opIdHex = bytesToHex(entry.opId)
-        const authorHex = bytesToHex(entry.core.author)
+        const authorHex = bytesToHex(operationOrderOf(entry).author)
 
         const step = await this.#applyOne(work, entry, opIdHex, authorHex)
         if (step.kind === 'missing') {
@@ -1422,6 +1450,9 @@ export class TopicKernel {
     authorHex: string,
   ): Promise<ApplyStep> {
     const seenMark = work.seen.length
+    if (entry.load !== undefined) {
+      try { await entry.load() } catch { return { kind: 'missing', dependency: `op/${opIdHex}` } }
+    }
     try {
       return await this.#applyOneInner(work, entry, opIdHex, authorHex)
     } catch (err) {
@@ -2088,7 +2119,7 @@ export class TopicKernel {
       targetLen = idx + 1
     } else {
       for (let i = 0; i < this.#order.length; i++) {
-        if (this.#order[i]!.core.authorTimestampMs <= target.atTimestampMs) {
+        if (operationOrderOf(this.#order[i]!).authorTimestampMs <= target.atTimestampMs) {
           targetLen = i + 1
         } else {
           break
@@ -2121,7 +2152,7 @@ export class TopicKernel {
       for (let i = snapIndex; i < targetLen; i++) {
         const entry = this.#order[i]!
         const opIdHex = bytesToHex(entry.opId)
-        const authorHex = bytesToHex(entry.core.author)
+        const authorHex = bytesToHex(operationOrderOf(entry).author)
         const step = await this.#applyOne(work, entry, opIdHex, authorHex)
         if (step.kind === 'missing') {
           throw new MissingDependencyError(step.dependency.split('/')[1] ?? step.dependency, 'cas')
@@ -2140,6 +2171,7 @@ export class TopicKernel {
       digest: computeRevisionDigest(combineHistoryDigests(work.historyDigests), work.stateRoot, 'local', this.#policyContextDigest),
       view: 'local',
       orderLength: targetLen,
+      eventsFrom: this.#frontierOrderLength,
     }
     return {
       revision,

@@ -52,7 +52,7 @@ import { SessionSnapshots, type SnapshotRejection } from './snapshot.js'
 import { readAllStoreEntries, StoreChangeFeed, syncStoreChanges } from './store-sync.js'
 import { ReplicaKernels } from './replica-kernels.js'
 import { createSessionSignals, onPageHidden } from './lifetime.js'
-import { createReadView, describeReducers, kernelEvents, revisedOutcomes, routeNamed, sliceEvents, toApplicationEvent, toMaterializedRevision, waitUntil } from './session-views.js'
+import { createReadView, describeReducers, kernelEvents, revisedOutcomes, routeNamed, sameReadableRevision, sliceEvents, toApplicationEvent, toMaterializedRevision, waitUntil } from './session-views.js'
 import {
   applicationPeerDiagnostics,
   applicationPeerLinks,
@@ -424,6 +424,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       for (const [epoch, key] of options.epochKeys) await session.installEpochKey(epoch, key)
     }
     for (const entry of nonCasEntries) await session.#ingestStoreEntry(entry)
+    // Warm open: envelopes of ops the sealed local cache folded stay encrypted until a replay
+    // needs them (a late earlier op, a rebuild), so opening costs O(new ops), not O(history).
+    session.#facts.deferCovered(session.#snapshots.pendingLocalOutcomes)
     session.#facts.clearDelta() // facts loaded from local storage are not news to any peer
     await session.#rematerialize()
     await session.#facts.settleLocalPending(pk => session.isMember(pk))
@@ -1004,7 +1007,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   async #rematerializeNow(): Promise<void> {
-    const prevDigest = this.#lastLocalRevision.digest
+    const prevRevision = this.#lastLocalRevision
     const prevFinalDigest = this.#lastFinalRevision?.digest ?? null
     const prevKernel = this.#kernel
     const prevOutcomeList = this.#kernel.materializedOutcomes
@@ -1070,7 +1073,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       }
       this.#materializationError = null
       const revised = revisedOutcomes(localResult, allByOpId, prevOutcomeList, this.#kernel === prevKernel && this.#kernel.cacheRestores === prevRestores)
-      if (this.#lastLocalRevision.digest !== prevDigest) {
+      // Event coverage is part of what readers see: a frontier whose history replays to the same
+      // state (same digest, eventsFrom -> 0) is news for every view over events (tendriller#166).
+      if (!sameReadableRevision(this.#lastLocalRevision, prevRevision)) {
         this.#emitChange({ kind: localResult.pendingDependencies.length > 0 ? 'dependency' : 'materialized', revision: this.#lastLocalRevision, ...revised })
       }
       if (this.#lastFinalRevision !== null && this.#lastFinalRevision.digest !== prevFinalDigest) {
