@@ -1,0 +1,1207 @@
+/**
+ * Key-group glue of an `ApplicationSession` on top of `KeyStore` (key-store.ts): reading `$keys`
+ * and private group registries, opening lockboxes and TreeKEM epochs addressed to this device,
+ * building rotations, granting boxes, envelope encryption, reconnect rewrapping, selective
+ * sealing (`sealFor` / `unseal`) and the `session.groups` API.
+ *
+ * Keys are used only when their commitment matches the on-log `keyCommitment`; a losing
+ * concurrent rotation's key is never selected. Kernels are read through the session's views
+ * (`kernel()`, `controlView()`), never owned here.
+ */
+import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import {
+  buildTreeEpochUpdate,
+  decryptEpochPayload,
+  deriveEpochMailboxKeyPair,
+  encryptEpochPayload,
+  epochKeyCommitment,
+  KEY_BOX_SUITE_X25519,
+  KEY_BOX_SUITE_XWING,
+  KEY_TREE_SUITE_X25519,
+  KEY_TREE_SUITE_XWING,
+  openTreeEpoch,
+  readKeyTreeFromCas,
+  signEd25519Sync,
+  writeKeyTreeToCas,
+  type KeyBoxSuite,
+  type KeyTreeEpochPayload,
+  type KeyTreeSuite,
+} from '@chronolog/crypto'
+import { casRef, tryParseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
+import {
+  ANONYMOUS_AUTHOR,
+  canonicalJson,
+  encodeEncryptedEnvelope,
+  encryptedEnvelopeDigest,
+  envelopeAad,
+  envelopeMailboxSigningBytes,
+  isControlTopic,
+  normalizeJsonValue,
+  type EncryptedOperationEnvelope,
+  type JsonValue,
+  type TopicUpdate,
+} from '@chronolog/protocol'
+import { check } from '@chronolog/authority'
+import type { TopicKernel } from '@chronolog/materializer'
+import type { ApplicationDevice } from './device.js'
+import { hpkeOpenEpochKey, hpkeSealEpochKey, type EpochKeyBox, type KeysPolicy } from './genesis.js'
+import { DEFAULT_KEY_GROUP, KEYS_REGISTRY, KeyStore, keyGroupSlot, TREE_SEED_GROUP } from './key-store.js'
+import type { FactStore } from './fact-store.js'
+import type { ApplicationOperation, ApplicationSubmission } from './operation.js'
+import type {
+  AdmissionRoster,
+  GroupMemberKeys,
+  GroupSealedBox,
+  KeyGroupState,
+  KeysTopicState,
+  MemberRecord,
+  SealedRecipientBox,
+} from './session-model.js'
+
+/** AEAD associated data of a `chronolog-group-box/v1` payload: bound to the log, registry, group, epoch and encoding. */
+function groupBoxAad(logId: string, registry: string, group: string, epoch: number, encoding: 'json' | 'bytes'): Uint8Array {
+  return utf8(canonicalJson(['chronolog-group-box/v1', logId, registry, group, epoch, encoding]))
+}
+
+/** Holders (box recipients and tree leaves) of a key group's latest epoch. */
+/** The suite a flat epoch header names: X-Wing under an X-Wing floor or when every box is X-Wing. */
+function flatEpochSuite(minSuite: KeyBoxSuite, allBoxesPq: boolean): KeyBoxSuite {
+  return minSuite === KEY_BOX_SUITE_XWING || allBoxesPq ? KEY_BOX_SUITE_XWING : KEY_BOX_SUITE_X25519
+}
+
+export function latestEpochHolders(state: KeyGroupState | undefined): string[] {
+  const entry = state !== undefined && state.currentEpoch >= 0 ? state.epochs[String(state.currentEpoch)] : undefined
+  if (entry === undefined) return []
+  return [...new Set([...Object.keys(entry.boxes ?? {}), ...(entry.activeMembers ?? [])])].sort()
+}
+
+/** Effective policy (and distribution) of one envelope key group. */
+export type EffectiveKeysPolicy = Required<Pick<KeysPolicy, 'rotateOnRemove' | 'minSuite' | 'paddingBucketBytes' | 'hideEnvelopeAuthor' | 'distribution'>> & {
+  readonly maxOpsPerEpoch?: number
+}
+
+type OpOptions = { readonly operationId?: string; readonly authorTimestampMs?: bigint }
+
+export interface KeyGroupsOptions {
+  readonly logId: string
+  readonly privateLog: boolean
+  readonly blindHostMode: boolean
+  readonly device: ApplicationDevice
+  readonly store: BytesStore
+  /** Store key prefix of the log (`v2/<logId>`). */
+  readonly prefix: string
+  readonly cas: ContentAddressedStore
+  readonly facts: FactStore
+  /** The session's main kernel (private registries, topic bindings, `$keys` queries). */
+  readonly kernel: () => TopicKernel
+  /** Kernel whose `$*` state drives control decisions (`$keys` reads). */
+  readonly controlView: () => TopicKernel
+  readonly roster: () => AdmissionRoster
+  readonly member: (publicKey: string) => MemberRecord | null
+  readonly isAdministrator: (publicKey: string) => boolean
+  readonly isWriter: (publicKey: string) => boolean
+  readonly submit: (input: ApplicationSubmission) => Promise<ApplicationOperation>
+  /** Wait for queued materialization (reads below then see the latest state). */
+  readonly flush: () => Promise<void>
+}
+
+export class KeyGroups {
+  readonly #o: KeyGroupsOptions
+  readonly #self: string
+  /** Every key-group epoch key and TreeKEM seed this replica holds (commitment-keyed). */
+  readonly #keys: KeyStore
+  /** Topic hash last scanned for lockboxes, per key-bearing topic (unchanged topics are not rescanned). */
+  readonly #scannedKeyTopics = new Map<string, string>()
+  readonly #missingTreeCasHashes = new Set<string>()
+  #groupBindingsMemo: { readonly reducersHash: string; readonly bindings: ReadonlyMap<string, string> } | null = null
+  #privateRegistriesMemo: { readonly reducersHash: string; readonly topics: readonly string[] } | null = null
+
+  constructor(options: KeyGroupsOptions) {
+    this.#o = options
+    this.#self = options.device.identity.publicKey
+    this.#keys = new KeyStore(options.store, options.prefix)
+  }
+
+  // ---- key store ----
+
+  /** Load one persisted key entry (`rest` below `v2/<logId>/`); true when it was a key entry. */
+  hydrate(rest: string, value: Uint8Array): boolean {
+    return rest.startsWith(KeyStore.STORE_SEGMENT) && this.#keys.hydrate(rest, value)
+  }
+
+  isKeyEntry(rest: string): boolean { return rest.startsWith(KeyStore.STORE_SEGMENT) }
+
+  /** Held keys to try for an envelope of `(group, epoch)`, the on-log commitment first. */
+  candidates(group: string, epoch: number): Uint8Array[] {
+    return this.#keys.candidates(keyGroupSlot(group), epoch, this.#onLogCommitment(group, epoch))
+  }
+
+  /** Epochs of the default group this replica holds keys for. */
+  get heldDefaultEpochs(): number { return this.#keys.epochs(DEFAULT_KEY_GROUP).length }
+
+  /** TreeKEM nodes lockbox opening is blocked on (pulled with `cas-want` and from `casMirrors`). */
+  missingTreeHashes(): readonly string[] { return [...this.#missingTreeCasHashes] }
+
+  get missingTreeCount(): number { return this.#missingTreeCasHashes.size }
+
+  /** Install a key for `(group, epoch)` (default group unless given; `registry` for private groups). */
+  async installEpochKey(epoch: number, key: Uint8Array, group: string = DEFAULT_KEY_GROUP, registry: string = KEYS_REGISTRY): Promise<void> {
+    check(Number.isSafeInteger(epoch) && epoch >= 0 && key instanceof Uint8Array && key.length === 32, 'EPOCH_KEY_INVALID')
+    check(typeof group === 'string' && group.length > 0, 'GROUP_ID_INVALID')
+    await this.#keys.install(keyGroupSlot(group, registry), epoch, key)
+  }
+
+  /** Zero every held key; `purgeStore` also deletes the persisted copies. */
+  async wipe(purgeStore: boolean): Promise<void> {
+    this.#keys.wipe()
+    this.#scannedKeyTopics.clear()
+    if (purgeStore) await this.#keys.purgePersisted()
+  }
+
+  /** Every held key by key-store slot and epoch (on-log commitment preferred), for the recovery vault. */
+  heldGroupKeys(parseSlot: (slot: string) => { readonly registry: string; readonly group: string } | null): Record<string, Record<string, string>> {
+    const groups: Record<string, Record<string, string>> = {}
+    for (const slot of this.#keys.groups()) {
+      const parsed = parseSlot(slot)
+      if (parsed === null) continue
+      const byEpoch: Record<string, string> = {}
+      for (const ep of this.#keys.epochs(slot)) {
+        const key = this.groupKey(parsed.group, ep, undefined, parsed.registry) ?? this.#keys.get(slot, ep)
+        if (key !== undefined) byEpoch[String(ep)] = bytesToHex(key)
+      }
+      groups[slot] = byEpoch
+    }
+    return groups
+  }
+
+  // ---- registry reads ----
+
+  keysStateFrom(kernel: TopicKernel): KeysTopicState {
+    const raw = kernel.topic('$keys') as KeysTopicState | null
+    if (raw === null || typeof raw !== 'object' || raw.groups === null || typeof raw.groups !== 'object') return { groups: {} }
+    return raw
+  }
+
+  /** The public envelope-group registry `$keys` (`groups`, recovery vault). */
+  keysState(): KeysTopicState {
+    return this.keysStateFrom(this.#o.controlView())
+  }
+
+  keysPolicy(group: string = DEFAULT_KEY_GROUP): EffectiveKeysPolicy {
+    const state = this.keysState().groups[group]
+    const raw = state?.policy
+    return {
+      rotateOnRemove: raw?.rotateOnRemove !== false,
+      minSuite: raw?.minSuite === KEY_BOX_SUITE_XWING ? KEY_BOX_SUITE_XWING : KEY_BOX_SUITE_X25519,
+      paddingBucketBytes:
+        typeof raw?.paddingBucketBytes === 'number' && Number.isSafeInteger(raw.paddingBucketBytes) && raw.paddingBucketBytes >= 0
+          ? raw.paddingBucketBytes
+          : 0,
+      hideEnvelopeAuthor: raw?.hideEnvelopeAuthor === true,
+      distribution: state?.distribution === 'tree' ? 'tree' : 'flat',
+      ...(typeof raw?.maxOpsPerEpoch === 'number' && Number.isSafeInteger(raw.maxOpsPerEpoch) && raw.maxOpsPerEpoch >= 1
+        ? { maxOpsPerEpoch: raw.maxOpsPerEpoch }
+        : {}),
+    }
+  }
+
+  /** A key group's on-log state: `$keys.groups[group]`, or `<registry>.groups[group]` for private groups. */
+  keyGroupState(group: string, registry: string = KEYS_REGISTRY, kernel?: TopicKernel): KeyGroupState | undefined {
+    if (registry === KEYS_REGISTRY) return this.keysStateFrom(kernel ?? this.#o.controlView()).groups[group]
+    const raw = (kernel ?? this.#o.kernel()).topic(registry) as { readonly groups?: Record<string, KeyGroupState> } | null
+    const g = raw !== null && typeof raw === 'object' ? raw.groups?.[group] : undefined
+    return g !== null && typeof g === 'object' ? g : undefined
+  }
+
+  currentGroupEpoch(group: string, registry: string = KEYS_REGISTRY, kernel?: TopicKernel): number {
+    const ep = this.keyGroupState(group, registry, kernel)?.currentEpoch
+    if (typeof ep === 'number' && ep >= 0) return ep
+    const held = this.#keys.epochs(keyGroupSlot(group, registry))
+    return held.length > 0 ? held[held.length - 1]! : -1
+  }
+
+  /** Current epoch of envelope key group `group` (read from the main kernel). */
+  currentEpoch(group: string = DEFAULT_KEY_GROUP): number {
+    return this.currentGroupEpoch(group, KEYS_REGISTRY, this.#o.kernel())
+  }
+
+  /** On-log `keyCommitment` of `(group, epoch)` (undefined until that epoch materializes). */
+  #onLogCommitment(group: string, epoch: number, kernel?: TopicKernel, registry: string = KEYS_REGISTRY): string | undefined {
+    const entry = this.keyGroupState(group, registry, kernel)?.epochs?.[String(epoch)]
+    return typeof entry?.keyCommitment === 'string' ? entry.keyCommitment : undefined
+  }
+
+  /**
+   * The held key for `(group, epoch)` whose commitment matches the registry (before the epoch is on
+   * the log, the first installed candidate). A losing concurrent rotation's key is never selected.
+   */
+  groupKey(group: string, epoch: number, kernel?: TopicKernel, registry: string = KEYS_REGISTRY): Uint8Array | undefined {
+    return this.#keys.get(keyGroupSlot(group, registry), epoch, this.#onLogCommitment(group, epoch, kernel, registry))
+  }
+
+  /** Default-group epoch keys this replica holds (on-log commitment matches). */
+  exportEpochKeys(): ReadonlyMap<number, Uint8Array> {
+    const out = new Map<number, Uint8Array>()
+    for (const ep of this.#keys.epochs(DEFAULT_KEY_GROUP)) {
+      const key = this.groupKey(DEFAULT_KEY_GROUP, ep)
+      if (key !== undefined) out.set(ep, key.slice())
+    }
+    return out
+  }
+
+  /** Key group a topic is bound to (`$reducers.topics[t].group`; `default` when unbound). */
+  topicGroup(topic: string, kernel: TopicKernel = this.#o.kernel()): string {
+    return this.groupBindings(kernel).get(topic) ?? DEFAULT_KEY_GROUP
+  }
+
+  /** Topic -> non-default key group bindings (memoized per `$reducers` hash). */
+  groupBindings(kernel: TopicKernel = this.#o.kernel()): ReadonlyMap<string, string> {
+    const reducersHash = kernel.topicHash('$reducers') ?? ''
+    if (this.#groupBindingsMemo?.reducersHash === reducersHash) return this.#groupBindingsMemo.bindings
+    const reducers = kernel.topic('$reducers') as { readonly topics?: Record<string, { readonly group?: unknown }> } | null
+    const bindings = new Map<string, string>()
+    for (const [name, b] of Object.entries(reducers?.topics ?? {})) {
+      if (typeof b?.group === 'string') bindings.set(name, b.group)
+    }
+    this.#groupBindingsMemo = { reducersHash, bindings }
+    return bindings
+  }
+
+  /** Private key-group registry topics (bound to `chronolog/groups:privateGroups`), memoized per `$reducers` hash. */
+  #privateRegistries(kernel: TopicKernel): readonly string[] {
+    const reducersHash = kernel.topicHash('$reducers') ?? ''
+    if (this.#privateRegistriesMemo?.reducersHash === reducersHash) return this.#privateRegistriesMemo.topics
+    const reducers = kernel.topic('$reducers') as { readonly topics?: Record<string, { readonly module?: string; readonly export?: string }> } | null
+    const topics: string[] = []
+    for (const [topicName, binding] of Object.entries(reducers?.topics ?? {})) {
+      if (isControlTopic(topicName)) continue
+      if (binding?.module === 'chronolog/groups' && binding.export === 'privateGroups') topics.push(topicName)
+    }
+    this.#privateRegistriesMemo = { reducersHash, topics }
+    return topics
+  }
+
+  /**
+   * HPKE / TreeKEM scope of a key group: the log id for the default group, otherwise bound to the
+   * group (and its registry), so a box for one group never opens as another group's key.
+   */
+  #groupScope(group: string, registry: string = KEYS_REGISTRY): string {
+    if (registry === KEYS_REGISTRY) return group === DEFAULT_KEY_GROUP ? this.#o.logId : `${this.#o.logId}:group:${group}`
+    return `${this.#o.logId}:group:${registry}:${group}`
+  }
+
+  /** `minSuite` a group's lockboxes must meet (private groups follow the default envelope group). */
+  #groupMinSuite(group: string, registry: string): KeyBoxSuite {
+    return this.keysPolicy(registry === KEYS_REGISTRY ? group : DEFAULT_KEY_GROUP).minSuite
+  }
+
+  // ---- sealing & envelopes ----
+
+  async sealBoxForMember(
+    member: { readonly wrapKey?: string; readonly pqWrapKey?: string },
+    key: Uint8Array,
+    scope: string,
+    epoch: number,
+    requestedSuite?: KeyBoxSuite,
+    minSuite: KeyBoxSuite = this.keysPolicy().minSuite,
+  ): Promise<EpochKeyBox | null> {
+    const requirePq = requestedSuite === KEY_BOX_SUITE_XWING || minSuite === KEY_BOX_SUITE_XWING
+    if (requirePq) {
+      if (!member.pqWrapKey) return null
+      return hpkeSealEpochKey(member.pqWrapKey, key, scope, epoch, KEY_BOX_SUITE_XWING)
+    }
+    if (member.pqWrapKey && requestedSuite !== KEY_BOX_SUITE_X25519) {
+      return hpkeSealEpochKey(member.pqWrapKey, key, scope, epoch, KEY_BOX_SUITE_XWING)
+    }
+    if (member.wrapKey) {
+      return hpkeSealEpochKey(member.wrapKey, key, scope, epoch, KEY_BOX_SUITE_X25519)
+    }
+    return null
+  }
+
+  /** Open an HPKE box addressed to this device. */
+  openBox(box: EpochKeyBox, scope: string, epoch: number): Promise<Uint8Array> {
+    const device = this.#o.device
+    return hpkeOpenEpochKey(device.wrapKey.privateKey, device.wrapKey.publicKey, box, scope, epoch, device.pqWrapKey?.secretKey)
+  }
+
+  async encryptOperationEnvelope(options: {
+    readonly epochKey: Uint8Array
+    readonly epoch: number
+    readonly opBytes: Uint8Array
+    readonly logIdBytes: Uint8Array
+    readonly opIdBytes: Uint8Array
+    readonly authorBytes: Uint8Array
+    readonly group: string
+  }): Promise<EncryptedOperationEnvelope> {
+    const policy = this.keysPolicy(options.group)
+    const envAuthor = policy.hideEnvelopeAuthor ? ANONYMOUS_AUTHOR : options.authorBytes
+    const aad = envelopeAad(options.logIdBytes, options.opIdBytes, envAuthor, options.group)
+    const enc = await encryptEpochPayload(
+      options.epochKey,
+      BigInt(options.epoch),
+      options.opBytes,
+      aad,
+      undefined,
+      { paddingBucketBytes: policy.paddingBucketBytes },
+    )
+    const baseEnv: EncryptedOperationEnvelope = {
+      version: 1,
+      logId: options.logIdBytes,
+      opId: options.opIdBytes,
+      author: envAuthor,
+      epoch: options.epoch,
+      nonce: enc.nonce,
+      ciphertext: enc.ciphertext,
+      ...(options.group === DEFAULT_KEY_GROUP ? {} : { group: options.group }),
+    }
+    if (!policy.hideEnvelopeAuthor) return baseEnv
+    const mailboxKp = deriveEpochMailboxKeyPair(options.epochKey)
+    const mailboxTag = signEd25519Sync(mailboxKp.seed, envelopeMailboxSigningBytes(baseEnv))
+    return { ...baseEnv, mailboxTag }
+  }
+
+  /**
+   * Reconnect rewrapping: if this device authored offline encrypted ops under an older epoch of
+   * their key group and the group has since rotated to a newer epoch that we hold (and we are still
+   * a writer), re-encrypt the EXACT original SignedOperation bytes under the newest epoch so peers
+   * can decrypt them without changing opId, authorTimestampMs, or signature.
+   */
+  async rewrapPendingLocalOps(kernel: TopicKernel): Promise<boolean> {
+    if (!this.#o.privateLog || this.#o.blindHostMode) return false
+    if (!this.#o.isWriter(this.#self)) return false
+    let rewrapped = false
+    for (const [opId, pending] of [...this.#o.facts.pendingLocalOps()]) {
+      // Topic group bindings are immutable, so the op's group never changes after authoring.
+      const group = this.topicGroup(pending.core.updates[0]?.topic ?? '', kernel)
+      const newestEpoch = this.currentGroupEpoch(group, KEYS_REGISTRY, kernel)
+      if (newestEpoch < 0) continue
+      const newestKey = this.groupKey(group, newestEpoch, kernel)
+      if (newestKey === undefined) continue
+      const newestCommitment = epochKeyCommitment(newestKey)
+      if (pending.currentEpoch > newestEpoch) continue
+      // Same epoch is only rewrapped when it was sealed under a key that lost a concurrent rotation.
+      if (pending.currentEpoch === newestEpoch && (
+        pending.currentCommitment === newestCommitment ||
+        this.#onLogCommitment(group, pending.currentEpoch, kernel) === pending.currentCommitment
+      )) continue
+      const env = await this.encryptOperationEnvelope({
+        epochKey: newestKey,
+        epoch: newestEpoch,
+        opBytes: pending.raw,
+        logIdBytes: hexToBytes(this.#o.logId),
+        opIdBytes: hexToBytes(opId),
+        authorBytes: pending.core.author,
+        group,
+      })
+      const envelopeBytes = encodeEncryptedEnvelope(env)
+      await this.#o.facts.rewrapPending(opId, {
+        envelope: env,
+        envelopeBytes,
+        envelopeDigest: bytesToHex(encryptedEnvelopeDigest(envelopeBytes)),
+        epoch: newestEpoch,
+        commitment: newestCommitment,
+      })
+      rewrapped = true
+    }
+    return rewrapped
+  }
+
+  // ---- lockbox opening ----
+
+  async #storeTreeNodeSeeds(seeds: ReadonlyMap<string, Uint8Array>): Promise<void> {
+    for (const [pubKeyHash, seed] of seeds) await this.#keys.install(TREE_SEED_GROUP, 0, seed, pubKeyHash)
+  }
+
+  /** Open one HPKE lockbox for `(slot, epoch)` and install it if it matches `commitment`. */
+  async #openLockbox(slot: string, scope: string, epoch: number, commitment: string, box: EpochKeyBox): Promise<boolean> {
+    // A replaced lockbox (wrap-key rotation) is a new attempt; a failed one is never retried.
+    const attempt = `${commitment}:${box.suite}:${box.encapsulatedKey.slice(0, 64)}`
+    if (this.#keys.isFailed(slot, epoch, attempt)) return false
+    try {
+      const plainKey = await this.openBox(box, scope, epoch)
+      if (epochKeyCommitment(plainKey) !== commitment) { this.#keys.markFailed(slot, epoch, attempt); return false }
+      await this.#keys.install(slot, epoch, plainKey, commitment)
+      return true
+    } catch {
+      this.#keys.markFailed(slot, epoch, attempt) // wrong wrap key or corrupted lockbox
+      return false
+    }
+  }
+
+  /**
+   * Open every epoch of one key group addressed to this device (TreeKEM `treeRef` or flat box)
+   * whose on-log commitment it does not hold yet. Missing tree nodes are recorded for
+   * `missingTreeHashes()`.
+   */
+  async #openGroupEpochs(group: string, registry: string, state: KeyGroupState): Promise<boolean> {
+    const slot = keyGroupSlot(group, registry)
+    const scope = this.#groupScope(group, registry)
+    const device = this.#o.device
+    let unlockedAny = false
+    for (const entry of Object.values(state.epochs ?? {})) {
+      const commitment = entry.keyCommitment
+      if (typeof commitment !== 'string' || this.#keys.has(slot, entry.epoch, commitment)) continue
+      if (typeof entry.treeRef === 'string') {
+        const hash = tryParseCasRef(entry.treeRef)
+        if (hash !== null) {
+          const readRes = await readKeyTreeFromCas(hash, async h => (await this.#o.cas.get(h, 'public'))?.bytes ?? null)
+          if (!readRes.ok) {
+            for (const missing of readRes.missingHashes) this.#missingTreeCasHashes.add(missing)
+          } else if (!this.#keys.isFailed(slot, entry.epoch, `${commitment}:${entry.treeRef}`)) {
+            try {
+              const opened = await openTreeEpoch({
+                scope,
+                payload: readRes.payload,
+                keyCommitment: commitment,
+                wrapPrivateKey: device.wrapKey.privateKey,
+                wrapPublicKeyHex: device.wrapKey.publicKey,
+                ...(device.pqWrapKey === undefined ? {} : {
+                  pqSecretKey: device.pqWrapKey.secretKey,
+                  pqPublicKeyHex: device.pqWrapKey.publicKey,
+                }),
+                cachedNodeSeeds: this.#keys.view(TREE_SEED_GROUP, 0),
+              })
+              if (opened !== null && epochKeyCommitment(opened.epochKey) === commitment) {
+                await this.#keys.install(slot, entry.epoch, opened.epochKey, commitment)
+                await this.#storeTreeNodeSeeds(opened.derivedSeeds)
+                unlockedAny = true
+                continue
+              }
+              this.#keys.markFailed(slot, entry.epoch, `${commitment}:${entry.treeRef}`)
+            } catch {
+              // Corrupt tree node or not in the active tree; a flat box below may still open.
+              this.#keys.markFailed(slot, entry.epoch, `${commitment}:${entry.treeRef}`)
+            }
+          }
+        }
+      }
+      const box = entry.boxes?.[this.#self]
+      if (box === undefined) continue
+      if (await this.#openLockbox(slot, scope, entry.epoch, commitment, box)) unlockedAny = true
+    }
+    return unlockedAny
+  }
+
+  /**
+   * Open this device's lockboxes in every key group: the envelope groups of `$keys` (read from a
+   * blind control kernel) and the private groups of every `privateGroups` registry topic (read
+   * from a full replica kernel). A registry is rescanned only when its hash changed (or a TreeKEM
+   * node is still missing); a key is installed only when it matches the on-log `keyCommitment`,
+   * and a lockbox that failed to open is never retried.
+   */
+  async unsealAvailable(kernel: TopicKernel): Promise<boolean> {
+    if (!this.#o.privateLog || this.#o.blindHostMode) return false
+    let unlockedAny = false
+    const keysHash = kernel.topicHash('$keys') ?? ''
+    if (kernel.blindHostMode && (this.#scannedKeyTopics.get(KEYS_REGISTRY) !== keysHash || this.#missingTreeCasHashes.size > 0)) {
+      this.#scannedKeyTopics.set(KEYS_REGISTRY, keysHash)
+      this.#missingTreeCasHashes.clear()
+      for (const [group, state] of Object.entries(this.keysStateFrom(kernel).groups)) {
+        if (await this.#openGroupEpochs(group, KEYS_REGISTRY, state)) unlockedAny = true
+      }
+    }
+    // Private registries live in the encrypted partition (never in a blind control kernel).
+    for (const registry of kernel.blindHostMode ? [] : this.#privateRegistries(kernel)) {
+      const hash = kernel.topicHash(registry) ?? ''
+      if (this.#scannedKeyTopics.get(registry) === hash) continue
+      this.#scannedKeyTopics.set(registry, hash)
+      const raw = kernel.topic(registry) as { readonly groups?: Record<string, KeyGroupState> } | null
+      for (const [group, state] of Object.entries(raw?.groups ?? {})) {
+        if (state !== null && typeof state === 'object' && await this.#openGroupEpochs(group, registry, state)) unlockedAny = true
+      }
+    }
+    return unlockedAny
+  }
+
+  // ---- grants & rotation ----
+
+  /** Boxes sealing every held epoch `>= minEpoch` of a group to `member` (epochs it already holds are skipped). */
+  async sealHeldEpochs(group: string, registry: string, member: GroupMemberKeys, minEpoch: number): Promise<Record<string, EpochKeyBox>> {
+    const state = this.keyGroupState(group, registry)
+    const out: Record<string, EpochKeyBox> = {}
+    if (state === undefined) return out
+    const minSuite = this.#groupMinSuite(group, registry)
+    for (let ep = Math.max(0, minEpoch); ep <= state.currentEpoch; ep++) {
+      const entry = state.epochs[String(ep)]
+      if (entry?.boxes?.[member.publicKey] !== undefined) continue
+      const key = this.groupKey(group, ep, undefined, registry)
+      if (key === undefined) continue
+      const box = await this.sealBoxForMember(member, key, this.#groupScope(group, registry), ep, undefined, minSuite)
+      if (box !== null) out[String(ep)] = box
+    }
+    return out
+  }
+
+  /** Member records (with wrap keys) for the given public keys; self falls back to this device. */
+  memberKeys(publicKeys: Iterable<string>): GroupMemberKeys[] {
+    const device = this.#o.device
+    const out: GroupMemberKeys[] = []
+    for (const pk of publicKeys) {
+      const m = this.#o.member(pk)
+      const rec: GroupMemberKeys | null = m !== null && (m.wrapKey !== undefined || m.pqWrapKey !== undefined)
+        ? { publicKey: pk, ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}), ...(m.pqWrapKey ? { pqWrapKey: m.pqWrapKey } : {}) }
+        : pk === this.#self
+          ? { publicKey: pk, wrapKey: device.wrapKey.publicKey, ...(device.pqWrapKey ? { pqWrapKey: device.pqWrapKey.publicKey } : {}) }
+          : null
+      if (rec !== null) out.push(rec)
+    }
+    return out
+  }
+
+  /**
+   * The one key-group rotation builder, respecting the group's distribution (`flat` | `tree`) and
+   * `minSuite`. Recipients: every reader for the default group; for other envelope groups `members`
+   * when given, otherwise the holders of the latest epoch. Builds `createGroup` for a new envelope
+   * group, otherwise `rotateGroupEpoch`, and installs the new key before the op is submitted.
+   */
+  async buildRotationUpdate(group: string, options: {
+    readonly excludeMembers?: readonly string[]
+    readonly extraMembers?: readonly GroupMemberKeys[]
+    readonly members?: readonly GroupMemberKeys[]
+    readonly newEpochKey?: Uint8Array
+    readonly suite?: KeyBoxSuite | KeyTreeSuite
+    readonly mode?: 'flat' | 'tree'
+    readonly create?: { readonly distribution?: 'flat' | 'tree'; readonly policy?: KeysPolicy }
+  } = {}): Promise<{
+    readonly epoch: number
+    readonly treeRef?: string
+    readonly copathBoxes?: number
+    readonly update: TopicUpdate
+  }> {
+    const state = this.keysState().groups[group]
+    const policy = options.create !== undefined
+      ? { ...this.keysPolicy(), ...(options.create.policy ?? {}), distribution: options.create.distribution ?? 'flat' }
+      : this.keysPolicy(group)
+    const nextEpoch = (state?.currentEpoch ?? -1) + 1
+    const scope = this.#groupScope(group)
+    const mode: 'flat' | 'tree' = options.mode ?? (
+      options.suite?.startsWith('hpke-tree-')
+        ? 'tree'
+        : (options.suite !== undefined ? 'flat' : policy.distribution)
+    )
+    const exclude = new Set(options.excludeMembers ?? [])
+    const recipients = new Map<string, GroupMemberKeys>()
+    const base: readonly GroupMemberKeys[] = options.members ?? (group === DEFAULT_KEY_GROUP
+      ? this.#o.roster().members.filter(m => m.reader)
+      : this.memberKeys(latestEpochHolders(state)))
+    for (const m of [...base, ...(options.extraMembers ?? [])]) {
+      if ((!m.wrapKey && !m.pqWrapKey) || exclude.has(m.publicKey)) continue
+      recipients.set(m.publicKey, {
+        publicKey: m.publicKey,
+        ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}),
+        ...(m.pqWrapKey ? { pqWrapKey: m.pqWrapKey } : {}),
+      })
+    }
+    const header = (fields: Record<string, JsonValue>): TopicUpdate => ({
+      topic: '$keys',
+      input: options.create !== undefined
+        ? {
+            action: 'createGroup',
+            group,
+            ...(options.create.distribution === undefined ? {} : { distribution: options.create.distribution }),
+            ...(options.create.policy === undefined ? {} : { policy: options.create.policy as unknown as JsonValue }),
+            ...fields,
+          }
+        : { action: 'rotateGroupEpoch', ...(group === DEFAULT_KEY_GROUP ? {} : { group }), ...fields },
+    })
+    const mailboxVerifyKey = (key: Uint8Array): string => bytesToHex(deriveEpochMailboxKeyPair(key).publicKey)
+
+    if (mode === 'tree' && options.newEpochKey === undefined && recipients.size > 0) {
+      let previousTree: KeyTreeEpochPayload | null = null
+      const prevEntry = state !== undefined && state.currentEpoch >= 0 ? state.epochs[String(state.currentEpoch)] : undefined
+      if (prevEntry?.treeRef) {
+        const prevHash = tryParseCasRef(prevEntry.treeRef)
+        if (prevHash !== null) {
+          const readRes = await readKeyTreeFromCas(prevHash, async h => (await this.#o.cas.get(h, 'public'))?.bytes ?? null)
+          if (readRes.ok) previousTree = readRes.payload
+        }
+      }
+      const requestedSuite: KeyTreeSuite | undefined =
+        options.suite === KEY_TREE_SUITE_XWING || options.suite === KEY_BOX_SUITE_XWING
+          ? KEY_TREE_SUITE_XWING
+          : options.suite === KEY_TREE_SUITE_X25519 || options.suite === KEY_BOX_SUITE_X25519
+            ? KEY_TREE_SUITE_X25519
+            : (policy.minSuite === KEY_BOX_SUITE_XWING ? KEY_TREE_SUITE_XWING : undefined)
+      const built = await buildTreeEpochUpdate({
+        scope,
+        epoch: nextEpoch,
+        updaterPublicKey: this.#self,
+        activeMembers: [...recipients.values()],
+        previousTree,
+        ...(requestedSuite === undefined ? {} : { suite: requestedSuite }),
+      })
+      const treeHash = await writeKeyTreeToCas(built.payload, (bytes, links) => this.#o.cas.put(bytes, links, 'public'))
+      const treeRef = casRef(treeHash)
+      await this.installEpochKey(nextEpoch, built.epochKey, group)
+      await this.#storeTreeNodeSeeds(built.derivedSeeds)
+      return {
+        epoch: nextEpoch,
+        treeRef,
+        copathBoxes: built.payload.copathBoxes.length,
+        update: header({
+          epoch: nextEpoch,
+          suite: built.payload.suite,
+          keyCommitment: epochKeyCommitment(built.epochKey),
+          mailboxVerifyKey: mailboxVerifyKey(built.epochKey),
+          treeRef,
+        }),
+      }
+    }
+
+    const key = options.newEpochKey ?? crypto.getRandomValues(new Uint8Array(32))
+    await this.installEpochKey(nextEpoch, key, group)
+    const flatRequestedSuite: KeyBoxSuite | undefined =
+      options.suite === KEY_BOX_SUITE_XWING || options.suite === KEY_BOX_SUITE_X25519 ? options.suite : undefined
+    const boxes: Record<string, EpochKeyBox> = {}
+    let boxCount = 0
+    let allPq = true
+    for (const m of recipients.values()) {
+      const box = await this.sealBoxForMember(m, key, scope, nextEpoch, flatRequestedSuite, policy.minSuite)
+      if (box !== null) {
+        boxes[m.publicKey] = box
+        boxCount++
+        if (box.suite !== KEY_BOX_SUITE_XWING) allPq = false
+      }
+    }
+    const epochSuite = flatRequestedSuite ?? flatEpochSuite(policy.minSuite, boxCount > 0 && allPq)
+    return {
+      epoch: nextEpoch,
+      update: header({
+        epoch: nextEpoch,
+        suite: epochSuite,
+        keyCommitment: epochKeyCommitment(key),
+        mailboxVerifyKey: mailboxVerifyKey(key),
+        boxes: boxes as unknown as JsonValue,
+      }),
+    }
+  }
+
+  /** `$admission.setMember` companions for a new reader: an epoch-0 key, history boxes, and (tree logs) a tree join. */
+  async admissionKeyUpdates(target: GroupMemberKeys, minEpoch: number): Promise<TopicUpdate[]> {
+    const updates: TopicUpdate[] = []
+    const group = this.keysState().groups[DEFAULT_KEY_GROUP]
+    if (group === undefined || group.currentEpoch < 0) {
+      const existingEpoch0 = this.#keys.get(DEFAULT_KEY_GROUP, 0)
+      const built = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, {
+        extraMembers: [target],
+        ...(existingEpoch0 === undefined ? {} : { newEpochKey: existingEpoch0 }),
+      })
+      updates.push(built.update)
+      return updates
+    }
+    const epochBoxes = await this.sealHeldEpochs(DEFAULT_KEY_GROUP, KEYS_REGISTRY, target, minEpoch)
+    if (Object.keys(epochBoxes).length > 0) {
+      updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', member: target.publicKey, epochBoxes: epochBoxes as unknown as JsonValue } })
+    }
+    // `distribution: 'tree'`: retained epochs are granted as flat boxes above (history), and the
+    // new reader joins the key tree in the same atomic op via an O(log N) tree rotation, so the
+    // current epoch is again a TreeKEM epoch covering every reader. Only administrators may
+    // rotate; other admitting members leave the tree join to the next administrator rotation.
+    if (this.keysPolicy().distribution === 'tree' && this.#o.isAdministrator(this.#self)) {
+      const built = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { mode: 'tree', extraMembers: [target] })
+      if (built.treeRef !== undefined) updates.push(built.update)
+    }
+    return updates
+  }
+
+  /** Rotations a member removal must carry first (every group whose latest epoch the member holds). */
+  async removalRotations(publicKey: string, rotateEpoch: boolean | undefined): Promise<TopicUpdate[]> {
+    const updates: TopicUpdate[] = []
+    if (!this.#o.privateLog) return updates
+    for (const group of Object.keys(this.keysState().groups).sort()) {
+      const state = this.keysState().groups[group]
+      const holds = latestEpochHolders(state).includes(publicKey)
+      const shouldRotate = group === DEFAULT_KEY_GROUP
+        ? (rotateEpoch ?? this.keysPolicy(group).rotateOnRemove)
+        : holds && this.keysPolicy(group).rotateOnRemove && rotateEpoch !== false
+      if (!shouldRotate || (group === DEFAULT_KEY_GROUP && state !== undefined && state.currentEpoch < 0 && !holds)) continue
+      updates.push((await this.buildRotationUpdate(group, { excludeMembers: [publicKey] })).update)
+    }
+    return updates
+  }
+
+  /**
+   * Heal any admitted reader missing lockboxes for epochs we hold (concurrent admission + rotation,
+   * multisig approvals, late wrap keys). As an administrator for every reader, otherwise only for
+   * members this identity admitted (`admittedBy`).
+   */
+  async backfillMissingEpochBoxes(minEpoch = 0): Promise<number> {
+    if (!this.#o.privateLog || this.#o.blindHostMode) return 0
+    await this.#o.flush()
+    const group = this.keysState().groups[DEFAULT_KEY_GROUP]
+    if (group === undefined || group.currentEpoch < 0) return 0
+    const minEp = Math.max(0, minEpoch)
+    const roster = this.#o.roster()
+    const isAdmin = roster.administrators?.includes(this.#self) === true
+    let sealedMembers = 0
+    for (const member of roster.members) {
+      if (!member.reader || (!member.wrapKey && !member.pqWrapKey)) continue
+      if (!isAdmin && member.admittedBy !== this.#self) continue
+      const epochBoxes: Record<string, EpochKeyBox> = {}
+      for (let ep = minEp; ep <= group.currentEpoch; ep++) {
+        const epKey = this.groupKey(DEFAULT_KEY_GROUP, ep)
+        if (epKey === undefined) continue
+        const epEntry = group.epochs?.[String(ep)]
+        if (epEntry?.boxes?.[member.publicKey] !== undefined) continue
+        if (Array.isArray(epEntry?.activeMembers) && epEntry.activeMembers.includes(member.publicKey)) continue
+        const sealed = await this.sealBoxForMember(member, epKey, this.#o.logId, ep)
+        if (sealed !== null) epochBoxes[String(ep)] = sealed
+      }
+      if (Object.keys(epochBoxes).length === 0) continue
+      await this.#o.submit({
+        visibility: 'public',
+        awaitMaterialized: true,
+        updates: [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: member.publicKey, epochBoxes: epochBoxes as unknown as JsonValue } }],
+      })
+      sealedMembers++
+    }
+    return sealedMembers
+  }
+
+  async rotateEpoch(options: {
+    readonly group?: string
+    readonly excludeMembers?: readonly string[]
+    readonly members?: readonly GroupMemberKeys[]
+    readonly newEpochKey?: Uint8Array
+    readonly suite?: KeyBoxSuite | KeyTreeSuite
+    readonly mode?: 'flat' | 'tree'
+  } & OpOptions = {}): Promise<{ readonly epoch: number; readonly treeRef?: string; readonly copathBoxes?: number; readonly operation: ApplicationOperation }> {
+    check(this.#o.privateLog, 'EPOCH_ROTATION_PRIVATE_LOG_ONLY')
+    await this.#o.flush()
+    const group = options.group ?? DEFAULT_KEY_GROUP
+    check(group === DEFAULT_KEY_GROUP || this.keysState().groups[group] !== undefined, 'GROUP_NOT_FOUND')
+    const built = await this.buildRotationUpdate(group, options)
+    const operation = await this.#o.submit({
+      visibility: 'public',
+      awaitMaterialized: true,
+      ...opFields(options),
+      updates: [built.update],
+    })
+    return {
+      epoch: built.epoch,
+      ...(built.treeRef === undefined ? {} : { treeRef: built.treeRef, copathBoxes: built.copathBoxes ?? 0 }),
+      operation,
+    }
+  }
+
+  async keysNeedsRotation(): Promise<{
+    readonly needsRotation: boolean
+    readonly staleMembers: readonly string[]
+    readonly staleGroups: readonly string[]
+    readonly epochOpsCount: number
+    readonly maxOpsPerEpoch: number | null
+    readonly groups: Readonly<Record<string, { readonly needsRotation: boolean; readonly epochOpsCount: number; readonly maxOpsPerEpoch: number | null }>>
+  }> {
+    await this.#o.flush()
+    const res = await this.#o.kernel().query('$keys', { kind: 'needsRotation' }).catch(() => null) as {
+      readonly staleMembers?: unknown
+      readonly staleGroups?: unknown
+    } | null
+    const staleMembers = Array.isArray(res?.staleMembers) ? res.staleMembers.filter((s): s is string => typeof s === 'string') : []
+    const staleGroups = Array.isArray(res?.staleGroups) ? res.staleGroups.filter((s): s is string => typeof s === 'string') : []
+    const counts = this.#o.facts.envelopeEpochCounts()
+    const groups: Record<string, { readonly needsRotation: boolean; readonly epochOpsCount: number; readonly maxOpsPerEpoch: number | null }> = {}
+    for (const group of Object.keys(this.keysState().groups).sort()) {
+      const maxOpsPerEpoch = this.keysPolicy(group).maxOpsPerEpoch ?? null
+      const current = this.currentEpoch(group)
+      const epochOpsCount = current >= 0 ? (counts.get(`${group}\0${current}`) ?? 0) : 0
+      groups[group] = {
+        needsRotation: staleGroups.includes(group) || (maxOpsPerEpoch !== null && epochOpsCount >= maxOpsPerEpoch),
+        epochOpsCount,
+        maxOpsPerEpoch,
+      }
+    }
+    const def = groups[DEFAULT_KEY_GROUP] ?? { needsRotation: false, epochOpsCount: 0, maxOpsPerEpoch: null }
+    return {
+      needsRotation: staleMembers.length > 0 || Object.values(groups).some(g => g.needsRotation),
+      staleMembers,
+      staleGroups,
+      epochOpsCount: def.epochOpsCount,
+      maxOpsPerEpoch: def.maxOpsPerEpoch,
+      groups,
+    }
+  }
+
+  // ---- selective sealing ----
+
+  async sealFor(
+    recipients: readonly (string | { readonly publicKey: string; readonly wrapKey?: string; readonly pqWrapKey?: string })[],
+    payload: JsonValue | Uint8Array,
+  ): Promise<SealedRecipientBox> {
+    check(recipients.length > 0, 'SEAL_RECIPIENTS_REQUIRED')
+    const logId = this.#o.logId
+    const encoding: 'json' | 'bytes' = payload instanceof Uint8Array ? 'bytes' : 'json'
+    const plainBytes = payload instanceof Uint8Array ? payload : utf8(canonicalJson(normalizeJsonValue(payload)))
+    const dek = crypto.getRandomValues(new Uint8Array(32))
+    const enc = await encryptEpochPayload(dek, 0n, plainBytes, utf8(`chronolog-sealed/v1:${logId}:${encoding}`))
+    const boxes: Record<string, EpochKeyBox> = {}
+    for (const r of recipients) {
+      const target = typeof r === 'string' ? this.#o.member(r) : r
+      check(target !== null && (target.wrapKey !== undefined || target.pqWrapKey !== undefined), 'SEAL_RECIPIENT_WRAP_KEY_MISSING')
+      const box = await this.sealBoxForMember(target, dek, `${logId}:sealed`, 0)
+      check(box !== null, 'SEAL_RECIPIENT_WRAP_KEY_MISSING')
+      boxes[target.publicKey] = box
+    }
+    dek.fill(0)
+    return { format: 'chronolog-sealed/v1', encoding, nonce: bytesToHex(enc.nonce), ciphertext: bytesToHex(enc.ciphertext), boxes }
+  }
+
+  async unseal<T = JsonValue>(box: SealedRecipientBox | GroupSealedBox | string): Promise<T> {
+    const logId = this.#o.logId
+    const parsed: unknown = typeof box === 'string'
+      ? (() => { try { return JSON.parse(box) as unknown } catch { return null } })()
+      : box
+    check(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed), 'SEALED_BOX_INVALID')
+    const fmt = (parsed as { readonly format?: unknown }).format
+    if (fmt === 'chronolog-group-box/v1') {
+      const gb = parsed as GroupSealedBox
+      check(typeof gb.registry === 'string' && typeof gb.group === 'string' && Number.isSafeInteger(gb.epoch), 'SEALED_BOX_INVALID')
+      const key = this.groupKey(gb.group, gb.epoch, undefined, gb.registry)
+      check(key !== undefined, 'GROUP_KEY_MISSING')
+      const plainBytes = await decryptEpochPayload(key, {
+        epoch: BigInt(gb.epoch),
+        nonce: hexToBytes(gb.nonce),
+        ciphertext: hexToBytes(gb.ciphertext),
+      }, groupBoxAad(logId, gb.registry, gb.group, gb.epoch, gb.encoding))
+      if (gb.encoding === 'bytes') return plainBytes as unknown as T
+      return JSON.parse(new TextDecoder().decode(plainBytes)) as T
+    }
+    check(fmt === 'chronolog-sealed/v1', 'SEALED_BOX_INVALID')
+    const sb = parsed as SealedRecipientBox
+    const myBox = sb.boxes[this.#self]
+    check(myBox !== undefined, 'SEALED_BOX_NOT_A_RECIPIENT')
+    const dek = await this.openBox(myBox, `${logId}:sealed`, 0)
+    try {
+      const plainBytes = await decryptEpochPayload(dek, {
+        epoch: 0n,
+        nonce: hexToBytes(sb.nonce),
+        ciphertext: hexToBytes(sb.ciphertext),
+      }, utf8(`chronolog-sealed/v1:${logId}:${sb.encoding}`))
+      if (sb.encoding === 'bytes') return plainBytes as unknown as T
+      return JSON.parse(new TextDecoder().decode(plainBytes)) as T
+    } finally {
+      dek.fill(0)
+    }
+  }
+
+  // ---- session.groups ----
+
+  /** Submit a group op (public for `$keys`, encrypted for a private registry topic). */
+  #submitGroupOp(updates: readonly TopicUpdate[], options: OpOptions): Promise<ApplicationOperation> {
+    return this.#o.submit({
+      awaitMaterialized: true,
+      ...(updates.every(u => isControlTopic(u.topic)) ? { visibility: 'public' as const } : {}),
+      ...opFields(options),
+      updates,
+    })
+  }
+
+  /** Seal a fresh epoch key of a private group to `members` (flat lockboxes); the key is installed first. */
+  async #privateGroupEpoch(group: string, registry: string, epoch: number, members: readonly string[]): Promise<Record<string, JsonValue>> {
+    const key = crypto.getRandomValues(new Uint8Array(32))
+    await this.installEpochKey(epoch, key, group, registry)
+    const minSuite = this.#groupMinSuite(group, registry)
+    const boxes: Record<string, EpochKeyBox> = {}
+    const records = new Map(this.memberKeys(members).map(m => [m.publicKey, m]))
+    let allPq = members.length > 0
+    for (const pk of members) {
+      const m = records.get(pk)
+      check(m !== undefined, 'GROUP_MEMBER_WRAP_KEY_MISSING')
+      const box = await this.sealBoxForMember(m, key, this.#groupScope(group, registry), epoch, undefined, minSuite)
+      check(box !== null, 'GROUP_MEMBER_PQ_KEY_REQUIRED')
+      if (box.suite !== KEY_BOX_SUITE_XWING) allPq = false
+      boxes[pk] = box
+    }
+    return { epoch, suite: flatEpochSuite(minSuite, allPq), keyCommitment: epochKeyCommitment(key), boxes: boxes as unknown as JsonValue }
+  }
+
+  /**
+   * Key groups (`chronolog/groups`): the one model for every key this log distributes (the
+   * `session.groups` API).
+   *
+   * - Envelope groups (`registry: '$keys'`, the default): opaque 64-hex ids in public `$keys`.
+   *   Topics bound to a group (`create({ topics })`, recorded as `$reducers.topics[t].group`) are
+   *   encrypted under that group's epoch key and the kernel scopes them to the group fail-closed.
+   *   Membership is the set of lockbox holders; administrators create and rotate.
+   * - Private groups (`registry: <topic>` bound to `chronolog/groups:privateGroups`): existence,
+   *   admins and members are sealed in the encrypted partition (invisible to blind hosts), with O(1)
+   *   adds and forward-secret removals. Their keys seal row-level payloads (`seal`, `unsealRows`).
+   */
+  readonly api = {
+    /** Ids of the groups in a registry. */
+    list: (options: { readonly registry?: string } = {}): string[] => {
+      const registry = options.registry ?? KEYS_REGISTRY
+      if (registry === KEYS_REGISTRY) return Object.keys(this.keysState().groups).sort()
+      const raw = this.#o.kernel().topic(registry) as { readonly groups?: Record<string, unknown> } | null
+      return Object.keys(raw?.groups ?? {}).sort()
+    },
+
+    get: (group: string, options: { readonly registry?: string } = {}): KeyGroupState | null =>
+      this.keyGroupState(group, options.registry ?? KEYS_REGISTRY) ?? null,
+
+    /** Key group a topic is bound to (`default` when unbound). */
+    groupOf: (topic: string): string => this.topicGroup(topic),
+
+    hasKey: (group: string, epoch?: number, options: { readonly registry?: string } = {}): boolean => {
+      const registry = options.registry ?? KEYS_REGISTRY
+      if (epoch === undefined) return this.#keys.epochs(keyGroupSlot(group, registry)).length > 0
+      return this.groupKey(group, epoch, undefined, registry) !== undefined
+    },
+
+    currentEpoch: (group: string, options: { readonly registry?: string } = {}): number =>
+      this.currentGroupEpoch(group, options.registry ?? KEYS_REGISTRY),
+
+    /** The held epoch key matching the on-log commitment (a copy), or null. */
+    key: (group: string, epoch: number, options: { readonly registry?: string } = {}): Uint8Array | null =>
+      this.groupKey(group, epoch, undefined, options.registry ?? KEYS_REGISTRY)?.slice() ?? null,
+
+    installKey: (group: string, epoch: number, key: Uint8Array, options: { readonly registry?: string } = {}): Promise<void> =>
+      this.installEpochKey(epoch, key, group, options.registry ?? KEYS_REGISTRY),
+
+    /**
+     * Create a key group sealed to `members` (the author is always included). Envelope groups get a
+     * fresh opaque id unless `id` (64-hex) is given; `topics` binds NEW topics to the group in the
+     * same atomic op (bindings are immutable, so existing topics cannot move between groups).
+     */
+    create: async (options: {
+      readonly registry?: string
+      readonly id?: string
+      readonly members: readonly (string | GroupMemberKeys)[]
+      readonly admins?: readonly string[]
+      readonly topics?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue }>>
+      readonly suite?: KeyBoxSuite | KeyTreeSuite
+      readonly distribution?: 'flat' | 'tree'
+      readonly policy?: KeysPolicy
+    } & OpOptions): Promise<{ readonly groupId: string; readonly epoch: number; readonly operation: ApplicationOperation }> => {
+      check(this.#o.privateLog, 'GROUPS_PRIVATE_LOG_ONLY')
+      await this.#o.flush()
+      const registry = options.registry ?? KEYS_REGISTRY
+      const memberPks = options.members.map(m => typeof m === 'string' ? m : m.publicKey)
+      if (registry !== KEYS_REGISTRY) {
+        const group = options.id ?? bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
+        check(this.keyGroupState(group, registry) === undefined, 'GROUP_EXISTS')
+        check(options.topics === undefined, 'PRIVATE_GROUP_TOPICS_UNSUPPORTED')
+        const admins = [...new Set([this.#self, ...(options.admins ?? [])])].sort()
+        const members = [...new Set([...admins, ...memberPks])].sort()
+        const epoch = await this.#privateGroupEpoch(group, registry, 0, members)
+        const operation = await this.#submitGroupOp([{
+          topic: registry,
+          input: { action: 'createGroup', group, members, ...(options.admins ? { admins: [...options.admins] } : {}), ...epoch },
+        }], options)
+        return { groupId: group, epoch: 0, operation }
+      }
+      const group = options.id ?? bytesToHex(crypto.getRandomValues(new Uint8Array(32)))
+      check(/^[0-9a-f]{64}$/u.test(group), 'GROUP_ID_INVALID')
+      check(this.keysState().groups[group] === undefined, 'GROUP_EXISTS')
+      const explicit = options.members.filter((m): m is GroupMemberKeys => typeof m !== 'string')
+      const resolved = new Map(this.memberKeys([this.#self, ...memberPks]).map(m => [m.publicKey, m]))
+      for (const m of explicit) resolved.set(m.publicKey, m)
+      const built = await this.buildRotationUpdate(group, {
+        members: [...resolved.values()],
+        ...(options.suite === undefined ? {} : { suite: options.suite }),
+        create: {
+          ...(options.distribution === undefined ? {} : { distribution: options.distribution }),
+          ...(options.policy === undefined ? {} : { policy: options.policy }),
+        },
+      })
+      const updates: TopicUpdate[] = [built.update]
+      const topics = options.topics ?? {}
+      if (Object.keys(topics).length > 0) {
+        const reducers = this.#o.kernel().topic('$reducers') as { readonly topics?: Record<string, unknown> } | null
+        const bound = reducers?.topics ?? {}
+        const bindings: Record<string, JsonValue> = {}
+        for (const [name, b] of Object.entries(topics)) {
+          check(!isControlTopic(name) && !Object.hasOwn(bound, name), 'GROUP_TOPIC_ALREADY_BOUND')
+          bindings[name] = {
+            module: b.module,
+            ...(b.export === undefined ? {} : { export: b.export }),
+            ...(b.config === undefined ? {} : { config: b.config }),
+            group,
+          }
+        }
+        updates.push({ topic: '$reducers', input: { topics: bindings } })
+      }
+      const operation = await this.#submitGroupOp(updates, options)
+      return { groupId: group, epoch: built.epoch, operation }
+    },
+
+    /** Rotate a group to a fresh epoch (envelope groups: `members` replaces the recipient set). */
+    rotate: async (group: string, options: {
+      readonly registry?: string
+      readonly members?: readonly (string | GroupMemberKeys)[]
+      readonly excludeMembers?: readonly string[]
+      readonly mode?: 'flat' | 'tree'
+      readonly suite?: KeyBoxSuite | KeyTreeSuite
+    } & OpOptions = {}): Promise<{ readonly epoch: number; readonly operation: ApplicationOperation }> => {
+      await this.#o.flush()
+      const registry = options.registry ?? KEYS_REGISTRY
+      if (registry === KEYS_REGISTRY) {
+        const members = options.members === undefined ? undefined : [
+          ...this.memberKeys(options.members.filter((m): m is string => typeof m === 'string')),
+          ...options.members.filter((m): m is GroupMemberKeys => typeof m !== 'string'),
+        ]
+        const res = await this.rotateEpoch({
+          group,
+          ...(members === undefined ? {} : { members }),
+          ...(options.excludeMembers === undefined ? {} : { excludeMembers: options.excludeMembers }),
+          ...(options.mode === undefined ? {} : { mode: options.mode }),
+          ...(options.suite === undefined ? {} : { suite: options.suite }),
+          ...opFields(options),
+        })
+        return { epoch: res.epoch, operation: res.operation }
+      }
+      const state = this.keyGroupState(group, registry)
+      check(state !== undefined, 'GROUP_NOT_FOUND')
+      const exclude = new Set(options.excludeMembers ?? [])
+      const members = (state.members ?? []).filter(pk => !exclude.has(pk))
+      const nextEpoch = state.currentEpoch + 1
+      const epoch = await this.#privateGroupEpoch(group, registry, nextEpoch, members)
+      const operation = await this.#submitGroupOp([{ topic: registry, input: { action: 'rotateGroupEpoch', group, ...epoch } }], options)
+      return { epoch: nextEpoch, operation }
+    },
+
+    /**
+     * Add a member: O(1) lockboxes for every held epoch `>= minEpoch`. Private groups also record
+     * the member (optionally as `admin`); envelope groups grant `grantGroupBoxes` (and a tree group
+     * rotates the member into its tree when the author is an administrator).
+     */
+    addMember: async (group: string, memberPublicKey: string, options: {
+      readonly registry?: string
+      readonly minEpoch?: number
+      readonly admin?: boolean
+    } & OpOptions = {}): Promise<ApplicationOperation> => {
+      await this.#o.flush()
+      const registry = options.registry ?? KEYS_REGISTRY
+      const target = this.memberKeys([memberPublicKey])[0]
+      check(target !== undefined, 'GROUP_MEMBER_WRAP_KEY_MISSING')
+      const state = this.keyGroupState(group, registry)
+      check(state !== undefined && state.currentEpoch >= 0, 'GROUP_NOT_FOUND')
+      const epochBoxes = await this.sealHeldEpochs(group, registry, target, options.minEpoch ?? 0)
+      if (registry !== KEYS_REGISTRY) {
+        return this.#submitGroupOp([{
+          topic: registry,
+          input: { action: 'addMember', group, member: memberPublicKey, ...(options.admin === true ? { admin: true } : {}), epochBoxes: epochBoxes as unknown as JsonValue },
+        }], options)
+      }
+      const updates: TopicUpdate[] = []
+      if (Object.keys(epochBoxes).length > 0) {
+        updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: memberPublicKey, epochBoxes: epochBoxes as unknown as JsonValue } })
+      }
+      if (this.keysPolicy(group).distribution === 'tree' && this.#o.isAdministrator(this.#self)) {
+        const built = await this.buildRotationUpdate(group, { mode: 'tree', extraMembers: [target] })
+        if (built.treeRef !== undefined) updates.push(built.update)
+      }
+      check(updates.length > 0, 'GROUP_KEY_MISSING')
+      return this.#submitGroupOp(updates, options)
+    },
+
+    /** Remove a member and rotate (forward secrecy): the new epoch is sealed to the remaining members only. */
+    removeMember: async (group: string, memberPublicKey: string, options: {
+      readonly registry?: string
+    } & OpOptions = {}): Promise<{ readonly epoch: number; readonly operation: ApplicationOperation }> => {
+      await this.#o.flush()
+      const registry = options.registry ?? KEYS_REGISTRY
+      if (registry === KEYS_REGISTRY) {
+        check(group !== DEFAULT_KEY_GROUP, 'DEFAULT_GROUP_MEMBERSHIP_IS_ADMISSION')
+        return this.api.rotate(group, { ...options, excludeMembers: [memberPublicKey] })
+      }
+      const state = this.keyGroupState(group, registry)
+      check(state !== undefined, 'GROUP_NOT_FOUND')
+      const nextEpoch = state.currentEpoch + 1
+      const members = (state.members ?? []).filter(pk => pk !== memberPublicKey)
+      const epoch = await this.#privateGroupEpoch(group, registry, nextEpoch, members)
+      const operation = await this.#submitGroupOp([{ topic: registry, input: { action: 'removeMember', group, member: memberPublicKey, ...epoch } }], options)
+      return { epoch: nextEpoch, operation }
+    },
+
+    /** Seal a JSON value or bytes under the group's current epoch key (`chronolog-group-box/v1`). */
+    seal: async (group: string, payload: JsonValue | Uint8Array, options: { readonly registry?: string } = {}): Promise<GroupSealedBox> => {
+      const registry = options.registry ?? KEYS_REGISTRY
+      const state = this.keyGroupState(group, registry)
+      const epoch = state?.currentEpoch ?? -1
+      check(epoch >= 0, 'GROUP_NOT_FOUND')
+      // Seal only under the key the log commits to (never a losing concurrent rotation's key).
+      const commitment = state?.epochs?.[String(epoch)]?.keyCommitment
+      check(typeof commitment === 'string', 'GROUP_KEY_MISSING')
+      const key = this.#keys.get(keyGroupSlot(group, registry), epoch, commitment)
+      check(key !== undefined, 'GROUP_KEY_MISSING')
+      const encoding: 'json' | 'bytes' = payload instanceof Uint8Array ? 'bytes' : 'json'
+      const plainBytes = payload instanceof Uint8Array ? payload : utf8(canonicalJson(normalizeJsonValue(payload)))
+      const enc = await encryptEpochPayload(key, BigInt(epoch), plainBytes, groupBoxAad(this.#o.logId, registry, group, epoch, encoding))
+      return {
+        format: 'chronolog-group-box/v1',
+        registry,
+        group,
+        epoch,
+        encoding,
+        nonce: bytesToHex(enc.nonce),
+        ciphertext: bytesToHex(enc.ciphertext),
+      }
+    },
+
+    /** Non-throwing `unseal()` (null on failure unless `strict`). */
+    unseal: async <T = JsonValue>(
+      box: GroupSealedBox | SealedRecipientBox | string,
+      options: { readonly strict?: boolean } = {},
+    ): Promise<T | null> => {
+      try {
+        return await this.unseal<T>(box)
+      } catch (err) {
+        if (options.strict) throw err
+        return null
+      }
+    },
+
+    /** Replace every `chronolog-group-box/v1` / `chronolog-sealed/v1` cell of a row list or SQL result with its plaintext (null when not decryptable). */
+    unsealRows: async <T>(rowsOrResult: T): Promise<T> => {
+      const isBox = (v: unknown): boolean => {
+        const fmt = v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as { readonly format?: unknown }).format : undefined
+        return fmt === 'chronolog-group-box/v1' || fmt === 'chronolog-sealed/v1'
+      }
+      const unsealCell = async (val: unknown): Promise<unknown> => {
+        if (typeof val === 'string') {
+          const trimmed = val.trim()
+          if (trimmed.startsWith('{') && trimmed.endsWith('}') && (trimmed.includes('"chronolog-group-box/v1"') || trimmed.includes('"chronolog-sealed/v1"'))) {
+            let parsed: unknown
+            try { parsed = JSON.parse(trimmed) } catch { return val }
+            if (isBox(parsed)) return this.api.unseal(parsed as GroupSealedBox | SealedRecipientBox)
+          }
+          return val
+        }
+        return isBox(val) ? this.api.unseal(val as GroupSealedBox | SealedRecipientBox) : val
+      }
+      const unsealRowList = async (list: readonly unknown[]): Promise<unknown[]> => {
+        const out: unknown[] = []
+        for (const row of list) {
+          if (Array.isArray(row)) {
+            out.push(await Promise.all(row.map(unsealCell)))
+          } else if (row !== null && typeof row === 'object') {
+            const next: Record<string, unknown> = {}
+            for (const [k, v] of Object.entries(row)) next[k] = await unsealCell(v)
+            out.push(next)
+          } else {
+            out.push(row)
+          }
+        }
+        return out
+      }
+      if (Array.isArray(rowsOrResult)) {
+        return (await unsealRowList(rowsOrResult)) as unknown as T
+      }
+      if (rowsOrResult !== null && typeof rowsOrResult === 'object' && Array.isArray((rowsOrResult as { readonly rows?: unknown }).rows)) {
+        const resObj = rowsOrResult as Record<string, unknown> & { readonly rows: readonly unknown[] }
+        return { ...resObj, rows: await unsealRowList(resObj.rows) } as unknown as T
+      }
+      return rowsOrResult
+    },
+  }
+}
+
+/** `operationId` / `authorTimestampMs` submission fields, when given. */
+export function opFields(options: OpOptions): OpOptions {
+  return {
+    ...(options.operationId === undefined ? {} : { operationId: options.operationId }),
+    ...(options.authorTimestampMs === undefined ? {} : { authorTimestampMs: options.authorTimestampMs }),
+  }
+}

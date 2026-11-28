@@ -8,6 +8,8 @@ import {
 import {
   FactIdSet,
   reconcileRanges,
+  sameSummary,
+  type RangeSummary,
   type ReconcileRange,
 } from './reconcile.js'
 export { FactIdSet } from './reconcile.js'
@@ -40,6 +42,11 @@ export interface HttpSyncPayload {
   readonly rejected?: readonly HttpSyncRejection[]
   /** Reply only: pushed CAS nodes the store refused (absent hashes were stored). */
   readonly casRejected?: readonly HttpSyncCasRejection[]
+  /**
+   * Reply only: the store's root summary after applying the request's pushes. A client whose own
+   * root equals it has converged without another request.
+   */
+  readonly root?: RangeSummary
 }
 
 /** A pushed fact the store refused. `retryable` refusals (quota, transient) may succeed later. */
@@ -196,6 +203,7 @@ export function encodeHttpSyncPayload(payload: HttpSyncPayload): Uint8Array {
   if (payload.accepted !== undefined) map.set('accepted', BigInt(payload.accepted))
   if (payload.rejected !== undefined && payload.rejected.length > 0) map.set('rejected', encodeRejections(payload.rejected.map(r => [r.id, r.code, r.retryable === true])))
   if (payload.casRejected !== undefined && payload.casRejected.length > 0) map.set('casRejected', encodeRejections(payload.casRejected.map(r => [r.hash, r.code, r.retryable === true])))
+  if (payload.root !== undefined) map.set('root', [BigInt(payload.root.count), payload.root.fp])
   return encodeCanonicalCbor(map)
 }
 
@@ -216,6 +224,16 @@ export function decodeHttpSyncPayload(bytes: Uint8Array, maxBytes = 16 * 1024 * 
   if (accepted !== undefined && (typeof accepted !== 'bigint' || accepted < 0n || accepted > BigInt(HTTP_SYNC_MAX_ITEMS))) throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
   const rejected = decodeRejections(map.get('rejected'), HTTP_SYNC_MAX_ITEMS).map(([id, code, retryable]) => ({ id, code, ...(retryable ? { retryable: true } : {}) }))
   const casRejected = decodeRejections(map.get('casRejected'), 256).map(([hash, code, retryable]) => ({ hash, code, ...(retryable ? { retryable: true } : {}) }))
+  const rootRaw = map.get('root')
+  let root: RangeSummary | undefined
+  if (rootRaw !== undefined) {
+    if (!Array.isArray(rootRaw) || rootRaw.length !== 2) throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
+    const [count, fp] = rootRaw as readonly CborValue[]
+    if (typeof count !== 'bigint' || count < 0n || count > BigInt(Number.MAX_SAFE_INTEGER) || !(fp instanceof Uint8Array) || fp.byteLength !== 16) {
+      throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
+    }
+    root = { prefix: '', count: Number(count), fp: fp.slice() }
+  }
   return {
     format: 'chronolog-http-sync/v3',
     ranges,
@@ -228,6 +246,7 @@ export function decodeHttpSyncPayload(bytes: Uint8Array, maxBytes = 16 * 1024 * 
     ...(accepted === undefined ? {} : { accepted: Number(accepted) }),
     ...(rejected.length > 0 ? { rejected } : {}),
     ...(casRejected.length > 0 ? { casRejected } : {}),
+    ...(root === undefined ? {} : { root }),
   }
 }
 
@@ -383,6 +402,7 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
       ...(incoming.push.length > 0 ? { accepted } : {}),
       ...(rejected.length > 0 ? { rejected } : {}),
       ...(casRejected.length > 0 ? { casRejected } : {}),
+      root: localIds.summary(''),
     })
     const headers = new Headers(options.headers)
     headers.set('Content-Type', HTTP_SYNC_V3_MEDIA_TYPE)
@@ -417,6 +437,12 @@ export interface HttpSyncLocalFacts {
   readonly onReceive: (items: readonly HttpSyncFactItem[], casNodes: readonly MirrorCasNode[]) => Promise<readonly string[]>
   readonly casPush?: readonly MirrorCasNode[]
   readonly casWant?: readonly string[]
+  /**
+   * Ids known to be missing on the server (for example facts authored locally since the last
+   * completed round). They ride in the first request next to the root summary, so one new fact
+   * costs one request instead of a range descent.
+   */
+  readonly optimisticPush?: readonly string[]
   readonly signal?: AbortSignal
 }
 
@@ -445,6 +471,11 @@ export interface HttpSyncClient {
  * pushes and wants beyond the per-request limits are queued for the next request; a server
  * reply marked `more` (it held something back) starts another pass. A pass that moves nothing
  * new ends the call with `converged: false` instead of looping.
+ *
+ * One new fact on either side settles in a single request: the client sends facts it knows the
+ * server lacks (`optimisticPush`) with the root summary, the server pushes a sole surplus fact it
+ * can name from the fingerprints (`soleSurplus`), and every reply carries the server's root so
+ * matching roots end the call without a confirming request.
  */
 export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOptions = {}): HttpSyncClient {
   const base = baseUrl.replace(/\/+$/u, '')
@@ -465,6 +496,7 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
       let pendingCasPush: readonly MirrorCasNode[] = local.casPush ?? [], pendingCasWant = local.casWant ?? []
       const summaries: ReconcileRange[] = [], lists: ReconcileRange[] = []
       const pushQueue = new Set<string>(), wantQueue = new Set<string>()
+      for (const id of local.optimisticPush ?? []) if (local.ids.has(id)) pushQueue.add(id)
       // Retryable refusals wait here (with backoff) and are re-sent; permanent ones are reported.
       const retryFacts = new Set<string>()
       let retryCas: MirrorCasNode[] = []
@@ -565,6 +597,11 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
           for (const range of step.reply) ('ids' in range ? lists : summaries).push(range)
           for (const id of [...reply.want, ...step.push]) if (!rejected.has(id) && !retryFacts.has(id)) pushQueue.add(id)
           for (const id of step.want) if (!local.ids.has(id)) wantQueue.add(id)
+          // The server's post-request root equals ours and nothing is queued: converged, no confirming request.
+          if (reply.root !== undefined && sameSummary(reply.root, local.ids.summary('')) &&
+            summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length === 0) {
+            return finish(rejected.size === 0 && casRejected.size === 0)
+          }
         }
         if (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length > 0) break // budget exhausted mid-pass
         // A single round with nothing exchanged means the root fingerprints matched.

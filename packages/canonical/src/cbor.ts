@@ -1,4 +1,4 @@
-import { compareBytes, concatBytes, decodeUtf8, equalBytes, utf8 } from './bytes.js'
+import { bytesToHex, compareBytes, concatBytes, decodeUtf8, equalBytes, hexToBytes, utf8 } from './bytes.js'
 import { CanonicalError, canonicalInvariant } from './errors.js'
 import { perfCount } from './perf.js'
 
@@ -12,6 +12,7 @@ export interface DecodeLimits {
   readonly maxMapItems: number
   readonly maxTextBytes: number
   readonly maxBlobBytes: number
+  readonly maxBignumBytes?: number
 }
 
 export const DEFAULT_DECODE_LIMITS: Readonly<DecodeLimits> = Object.freeze({
@@ -21,11 +22,27 @@ export const DEFAULT_DECODE_LIMITS: Readonly<DecodeLimits> = Object.freeze({
   maxMapItems: 100_000,
   maxTextBytes: 4 * 1024 * 1024,
   maxBlobBytes: 16 * 1024 * 1024,
+  maxBignumBytes: 1024,
 })
 
+const DEFAULT_MAX_BIGNUM_BYTES = 1024
+const MAX_ENCODE_DEPTH = 256
 const MAX_UINT64 = (1n << 64n) - 1n
 const POSITIVE_BIGNUM_TAG = 2n
 const NEGATIVE_BIGNUM_TAG = 3n
+
+function concatByteList(parts: readonly Uint8Array[]): Uint8Array {
+  let total = 0
+  for (let i = 0; i < parts.length; i++) total += parts[i]!.length
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!
+    out.set(part, offset)
+    offset += part.length
+  }
+  return out
+}
 
 function encodeHead(major: number, value: bigint): Uint8Array {
   canonicalInvariant(value >= 0n && value <= MAX_UINT64, 'INTEGER_OUT_OF_RANGE', 'CBOR integer is outside uint64 range')
@@ -42,10 +59,8 @@ function encodeHead(major: number, value: bigint): Uint8Array {
 
 function magnitudeBytes(value: bigint): Uint8Array {
   canonicalInvariant(value > MAX_UINT64, 'INTEGER_OUT_OF_RANGE', 'CBOR bignum must exceed uint64 range')
-  const octets: number[] = []
-  for (let remaining = value; remaining > 0n; remaining >>= 8n) octets.push(Number(remaining & 0xffn))
-  octets.reverse()
-  return Uint8Array.from(octets)
+  const hex = value.toString(16)
+  return hexToBytes(hex.length % 2 === 1 ? `0${hex}` : hex)
 }
 
 function encodeBigint(value: bigint): Uint8Array {
@@ -64,22 +79,32 @@ function isMap(value: CborValue): value is ReadonlyMap<CborMapKey, CborValue> { 
 
 export function encodeCanonicalCbor(value: CborValue): Uint8Array {
   perfCount('cbor.encode')
-  return encodeValue(value)
+  return encodeValue(value, 0)
 }
 
-function encodeValue(value: CborValue): Uint8Array {
+function encodeValue(value: CborValue, depth: number): Uint8Array {
+  canonicalInvariant(depth <= MAX_ENCODE_DEPTH, 'CBOR_LIMIT_EXCEEDED', 'CBOR encoding nesting exceeds limit')
   if (value === null) return Uint8Array.of(0xf6)
   if (value === false) return Uint8Array.of(0xf4)
   if (value === true) return Uint8Array.of(0xf5)
   if (typeof value === 'bigint') return encodeBigint(value)
   if (typeof value === 'string') { const bytes = utf8(value); return concatBytes(encodeHead(3, BigInt(bytes.length)), bytes) }
   if (value instanceof Uint8Array) return concatBytes(encodeHead(2, BigInt(value.length)), value)
-  if (Array.isArray(value)) return concatBytes(encodeHead(4, BigInt(value.length)), ...value.map(encodeValue))
+  if (Array.isArray(value)) {
+    const arr = value as readonly CborValue[]
+    const parts: Uint8Array[] = [encodeHead(4, BigInt(arr.length))]
+    for (let i = 0; i < arr.length; i++) parts.push(encodeValue(arr[i]!, depth + 1))
+    return concatByteList(parts)
+  }
   if (isMap(value)) {
-    const entries = [...value].map(([key, item]) => ({ key: encodeValue(key), value: encodeValue(item) }))
+    const entries = [...value].map(([key, item]) => ({ key: encodeValue(key, depth + 1), value: encodeValue(item, depth + 1) }))
       .sort((a, b) => a.key.length === b.key.length ? compareBytes(a.key, b.key) : a.key.length - b.key.length)
     for (let index = 1; index < entries.length; index += 1) canonicalInvariant(!equalBytes(entries[index - 1]!.key, entries[index]!.key), 'CBOR_NON_CANONICAL', 'Duplicate canonical CBOR map key')
-    return concatBytes(encodeHead(5, BigInt(entries.length)), ...entries.flatMap((entry) => [entry.key, entry.value]))
+    const parts: Uint8Array[] = [encodeHead(5, BigInt(entries.length))]
+    for (let i = 0; i < entries.length; i++) {
+      parts.push(entries[i]!.key, entries[i]!.value)
+    }
+    return concatByteList(parts)
   }
   throw new CanonicalError('SCHEMA_INVALID', 'Value is not supported by the deterministic CBOR profile')
 }
@@ -117,11 +142,11 @@ class Decoder {
     const argument = this.argument(additional)
     canonicalInvariant(argument <= BigInt(Number.MAX_SAFE_INTEGER), 'CBOR_LIMIT_EXCEEDED', 'CBOR bignum is too large')
     const size = Number(argument)
-    canonicalInvariant(size <= this.limits.maxBlobBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR bignum exceeds blob limit')
+    const maxBignumBytes = Math.min(this.limits.maxBlobBytes, this.limits.maxBignumBytes ?? DEFAULT_MAX_BIGNUM_BYTES)
+    canonicalInvariant(size <= maxBignumBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR bignum exceeds byte limit')
     const bytes = this.bytes(size)
     canonicalInvariant(bytes.length > 8 && bytes[0] !== 0, 'CBOR_NON_CANONICAL', 'CBOR bignum is not minimally encoded')
-    let magnitude = 0n
-    for (const byte of bytes) magnitude = (magnitude << 8n) | BigInt(byte)
+    const magnitude = BigInt(`0x${bytesToHex(bytes)}`)
     canonicalInvariant(magnitude > MAX_UINT64, 'CBOR_NON_CANONICAL', 'CBOR bignum must use the ordinary integer representation')
     return tag === POSITIVE_BIGNUM_TAG ? magnitude : -1n - magnitude
   }
@@ -142,10 +167,14 @@ class Decoder {
     if (major === 3) { canonicalInvariant(size <= this.limits.maxTextBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR text exceeds limit'); return decodeUtf8(this.bytes(size)) }
     if (major === 4) {
       canonicalInvariant(size <= this.limits.maxArrayItems, 'CBOR_LIMIT_EXCEEDED', 'CBOR array exceeds item limit')
-      return Array.from({ length: size }, () => this.value(depth + 1))
+      canonicalInvariant(size <= this.input.length - this.offset, 'CBOR_INVALID', 'Truncated CBOR array')
+      const out: CborValue[] = []
+      for (let index = 0; index < size; index += 1) out.push(this.value(depth + 1))
+      return out
     }
     if (major === 5) {
       canonicalInvariant(size <= this.limits.maxMapItems, 'CBOR_LIMIT_EXCEEDED', 'CBOR map exceeds item limit')
+      canonicalInvariant(size * 2 <= this.input.length - this.offset, 'CBOR_INVALID', 'Truncated CBOR map')
       const map = new Map<CborMapKey, CborValue>(); let previous: Uint8Array | undefined
       for (let index = 0; index < size; index += 1) {
         const start = this.offset, key = this.value(depth + 1)

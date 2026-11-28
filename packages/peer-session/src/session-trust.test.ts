@@ -6,7 +6,7 @@ import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
 import { createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
-import { decodeSnapshotBundle, encodeSnapshotBundle } from './snapshot-codec.js'
+import { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage } from './snapshot-codec.js'
 import { replayBlindHostControl } from './kernel.js'
 import { runEphemeralHostedSession } from './hosted-runner.js'
 import type { ApplicationSession } from './session.js'
@@ -73,13 +73,16 @@ describe('snapshot trust (S1/S2)', () => {
     // different history but which claims to cover exactly A's ops.
     const scratch = await open(new MemoryBytesStore(), b)
     for (let i = 0; i < 20; i++) await set(scratch, `k${i % 3}`, 999, 2_000 + i)
-    const forgedSource = (await decodeSnapshotBundle((await scratch.exportMaterializedSnapshot())!, scratch.logId, () => undefined))!
+    const forgedSource = (await openSnapshotBundle((await scratch.exportMaterializedSnapshot())!, scratch.logId, false, () => undefined))!
     const facts = await sessA.exportFacts()
     const forged = await encodeSnapshotBundle({
       logId: sessA.logId,
       cache: { ...forgedSource.cache, frontierOpIds: facts.publicOps.map(opIdOf), frontierMaxTimestampMs: 1_019n },
       casNodes: forgedSource.casNodes,
-      identity: b.identity,
+      partitions: forgedSource.header.partitions,
+      envelopes: snapshotCoverage([]),
+      evidence: [],
+      sealer: b.identity,
     })
 
     const victim = await open(new MemoryBytesStore(), a, { snapshotBootstrap: false })

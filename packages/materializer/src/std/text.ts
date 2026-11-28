@@ -30,18 +30,22 @@ function linearize(nodes) {
     byParent[key].sort((a, b) => compareStamp(b, a));
   }
   const ordered = [];
-  const visited = {};
-  function walk(parent) {
-    const children = byParent[parent];
-    if (!children) return;
-    for (const child of children) {
-      if (visited[child.id]) continue;
-      visited[child.id] = true;
-      ordered.push(child);
-      walk(child.id);
+  const visited = Object.create(null);
+  const stack = [];
+  const rootChildren = byParent['__root__'];
+  if (rootChildren) {
+    for (let i = rootChildren.length - 1; i >= 0; i--) stack.push(rootChildren[i]);
+  }
+  while (stack.length > 0) {
+    const child = stack.pop();
+    if (visited[child.id]) continue;
+    visited[child.id] = true;
+    ordered.push(child);
+    const next = byParent[child.id];
+    if (next) {
+      for (let i = next.length - 1; i >= 0; i--) stack.push(next[i]);
     }
   }
-  walk('__root__');
   return ordered;
 }
 

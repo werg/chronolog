@@ -232,12 +232,13 @@ export const packageRegistry = {
       if (q === 'resolveByHash') {
         const pkgRef = typeof req.pkgRef === 'string' ? req.pkgRef : '';
         const res = db.query(
-          'SELECT name, version, pkg_ref, drv_ref, runtime, builtins_json, publisher, published_at, revoked FROM versions WHERE pkg_ref = ? LIMIT 1',
+          'SELECT name, version, pkg_ref, drv_ref, runtime, builtins_json, publisher, published_at, revoked FROM versions WHERE pkg_ref = ? ORDER BY revoked DESC, published_at ASC, name ASC LIMIT 1',
           [pkgRef],
         );
         if (res.rows.length === 0) return null;
         const r = res.rows[0];
         const att = db.query('SELECT kind, verdict, signer FROM attestations WHERE target_ref = ?', [pkgRef]);
+        const revokedByAudit = att.rows.some(a => a[0] === 'audit' && a[1] === 'revoked');
         return {
           name: r[0],
           version: r[1],
@@ -247,7 +248,7 @@ export const packageRegistry = {
           builtins: JSON.parse(r[5]),
           publisher: r[6],
           publishedAt: r[7],
-          revoked: Boolean(r[8]),
+          revoked: Boolean(r[8]) || revokedByAudit,
           buildAttestations: att.rows.filter(a => a[0] === 'build').length,
           approvedAudits: att.rows.filter(a => a[0] === 'audit' && a[1] === 'approved').length,
         };

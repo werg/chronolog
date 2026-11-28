@@ -1,44 +1,61 @@
 # Browser record storage
 
-Browser sessions keep protocol metadata separate from durable application records and support OPFS or IndexedDB behind one immutable per-device backend pin. Both event topics and `chronolog-db` (SQLite-CAS) topics persist their Merkle-paged CAS chunks inside that same pinned store.
+A browser device keeps two IndexedDB databases per device name: a small identity store and a record store. All Chronolog state (signed operations, encrypted envelopes, admission evidence, retention receipts, key-group keys, the materialized cache, and every CAS node including `chronolog-db` SQLite pages) lives in the record store. Several tabs of the same profile open the same databases at the same time without an exclusive storage lock.
 
-## Lazy activation and backend pinning
+## Databases
 
-1. Opening a browser device reads only `chronolog-metadata:<name>` (IndexedDB) for signer identity and verified authority. Status checks, live signals, and publication reads leave `status.database === 'idle'`.
-2. On first durable access, the owning Worker acquires the exclusive `chronolog:<name>` Web Lock and selects a backend once:
-   - Existing `peer-session/storage-backend/v1` pin: uses the pinned `opfs` or `indexeddb` store; never switches silently.
-   - New storage: probes OPFS `createWritable()` (write, close, read-back). If unsupported, probes `chronolog-data:<name>` IndexedDB. Pins the chosen backend before writing application records.
-3. Both backends wrap values in a bounded, SHA-256-verified CBOR envelope. IndexedDB commits with `durability: 'strict'`; OPFS commits on `writer.close()`.
+| Database | Contents | Opened by |
+| --- | --- | --- |
+| `chronolog-metadata:<name>` | Signer identity, wrap keys (X25519 and X-Wing), device binding, retirement marker | `openBrowserDevice({ name })` |
+| `chronolog-data:<name>` | `IndexedDbBytesStore`: values, an atomic delta changelog, and per-tab changelog cursors | First durable access (`device.openStorage()`) |
+
+`openBrowserDevice` must run inside a dedicated Worker (`BROWSER_PEER_WORKER_REQUIRED` otherwise) and accepts names matching `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`. Opening the device reads only the identity store. Status checks, live signals, and publication reads do not open the record store.
+
+Every value is wrapped in a bounded, checksummed record envelope. Writes default to `durability: 'relaxed'`; key material and other writes that must survive a crash pass `durability: 'strict'`.
+
+## Multi-tab operation
+
+Each tab runs its own dedicated Worker over the shared databases (`connectTabWorkerOwner` on the page, `serveTabWorkerOwner` in the Worker):
+
+1. A Worker that writes facts appends to the record store's changelog and broadcasts `facts-updated` on a `BroadcastChannel`. It does not rebroadcast facts it ingested from the store itself; those carry the source tag `FACTS_SOURCE_STORE`.
+2. Sibling Workers react by calling `session.syncFromStore()`, which reads changelog entries after their own cursor (`readChangesSince`) and merges them. Syncs coalesce: at most one runs and one is queued.
+3. The changelog is pruned on every read. Entries that every live tab has acknowledged are deleted, and at most `changelogWindow` entries (default 65,536) are kept behind the latest sequence number. A tab whose cursor fell below the pruned floor (window overflow, or a tab frozen longer than `cursorTtlMs`, default 24 h) receives `reset: true` and rescans the store.
+4. Networking is separate from storage. `coordinateNetworkLeader` elects one live tab with a stealable Web Lock plus `BroadcastChannel` liveness pings to hold peer and host connections. Follower tabs keep reading and writing locally. Visible tabs steal the role from hidden or frozen holders.
+
+`connectTabWorkerOwner` also requests persistent storage (`requestPersistentStorage()`, disable with `persistStorage: false`), starts optional tab-side services through `onWorker` before the Worker boots, and on a non-persisted `pagehide` closes those services and retires the Worker (`pagehide: 'retire'`, the default). See [peer-session tab owners](../packages/peer-session/README.md#browser-tab-owners).
 
 ## Capability probing
 
-Run an explicit scratch-only diagnostic inside the Worker before deciding whether to open durable state:
+Run the scratch-only diagnostic inside the Worker before opening durable state:
 
 ```ts
 import { probeBrowserCapabilities } from '@chronolog/peer-session/worker'
 
 const report = await probeBrowserCapabilities()
-// report.events: { supported, backend, reason }
+// report.indexedDb: { supported, writable }
+// report.crypto: { ed25519, x25519 }
+// report.events: { supported, backend: 'indexeddb' | null, reason? }
 // report.sql: { apiEligible, qualified, reason }
 ```
 
-Probing tests WebCrypto Ed25519/X25519, Web Locks, scratch IndexedDB, and scratch OPFS without touching the device's real databases or changing `status.database`.
+The probe checks for a secure context, a dedicated or shared Worker, native WebCrypto Ed25519 and X25519, Web Locks, WebAssembly, and a writable scratch IndexedDB database. It never touches the device's real databases.
 
 ## Browser matrix
 
-| Environment | Events backend | Notes |
-| --- | --- | --- |
-| Chromium desktop | OPFS (if writable probe passes), else IndexedDB | Covered by Playwright Worker tests |
-| Chrome for Android | OPFS (if writable probe passes), else IndexedDB | Physical-device verification separate |
-| Safari 18.4+ / iPadOS | OPFS or IndexedDB per runtime probe | Native X25519 required (absent in Safari 17) |
-| Missing Ed25519/X25519 or Web Locks | Unsupported | Fails closed with no fallback |
+| Environment | Notes |
+| --- | --- |
+| Chromium desktop | Covered by Playwright Worker tests |
+| Chrome for Android | Physical-device verification is separate |
+| Safari 18.4+ / iPadOS | Native X25519 is required (absent in Safari 17) |
+| Missing Ed25519/X25519, writable IndexedDB, or a Worker | Unsupported; fails closed with no fallback |
 
-## Key error codes
+## Error codes
 
-- `BROWSER_STORAGE_IN_USE`: another Worker holds the exclusive `chronolog:<name>` lock.
-- `BROWSER_STORAGE_BACKEND_UNSUPPORTED`: pinned or probed backend unavailable.
-- `BROWSER_STORAGE_BACKEND_AMBIGUOUS`: conflicting unpinned OPFS/IndexedDB state detected.
-- `BROWSER_STORAGE_BACKEND_PIN_INVALID`: corrupt backend pin metadata.
-- `APPLICATION_DATA_STORAGE_MISSING` / `APPLICATION_DATA_STORAGE_BINDING_INVALID`: record store missing or bound to a different device/application.
+- `BROWSER_PEER_WORKER_REQUIRED`: `openBrowserDevice` was called on a page instead of a Worker.
+- `BROWSER_STORAGE_NAME_INVALID`: the device name does not match the allowed pattern.
+- `BROWSER_IDENTITY_STORAGE_UNAVAILABLE` / `BROWSER_IDENTITY_STORAGE_BLOCKED`: the identity database cannot be opened, or an upgrade is blocked by another connection.
+- `BROWSER_STORAGE_BACKEND_UNSUPPORTED`: IndexedDB is unavailable.
+- `APPLICATION_DATA_STORAGE_MISSING` / `APPLICATION_DATA_STORAGE_BINDING_INVALID`: the record store is missing, or it is bound to a different device or application.
+- `INDEXEDDB_STORE_VERSION_CHANGED`: another connection upgraded the record store; reopen it.
 
 Verify with `pnpm exec tsx tools/test-browser-storage.ts`.

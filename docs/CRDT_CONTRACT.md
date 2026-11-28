@@ -55,6 +55,15 @@ State is partitioned: `public` holds the `$*` topics and is advanced by public o
 
 Checkpoints and snapshots carry `topics`, `seenOpsRoot`, `historyDigest` and the per-partition `historyDigests` (which must combine to `historyDigest`); restoring them and replaying the suffix produces the exact same `stateRoot` AND `revision.digest` as a cold replay from genesis. Per-operation cost is O(changed state), not O(history): no per-op seen-set node, no whole-state clone.
 
+### Snapshot trust
+
+A snapshot is a v4 bundle (`packages/peer-session/src/snapshot-codec.ts`) whose plaintext header states what it covers: `stateRoot`, `historyDigest`, `seenOpsRoot`, the per-partition `[stateRoot, historyDigest]` pairs (which must combine to the top-level roots exactly as above), the covered op ids and (private logs) covered envelope digests, each as `[count, computeIncludedSetDigest(ids), ids]`, and the admission evidence that attests it. A replica adopting a bundle decides trust from the bundle alone, with two outcomes only:
+
+- **Verified:** the last embedded evidence record is an admission checkpoint that the log's `$admission` policy (evaluated over the replica's control state, or genesis when it holds none) verifies, and its `stateRoot`, `historyDigest`, `seenOpsRoot`, partition roots and inclusion set equal the header's. The state is adopted as an attested frontier.
+- **Provisional:** anything else (no evidence, evidence for another frontier, a policy the replica cannot evaluate yet). The state is shown but not re-exported, and replay of the covered ops settles it: matching roots promote it, a mismatch drops it and replays from genesis.
+
+The seal (Ed25519 over the header and the body hash) binds the sealer and rejects tampering; it confers no trust by itself. A replica's local materialized cache is the same bundle sealed by its own device; it is trusted as the replica's own store (sealer must equal the device key). Blind hosts read the header (`readSnapshotBundleHeader`) without keys and can check the evidence against their public control replay, so mailbox compaction can be keyed to the covered envelope set.
+
 ## 5. Key Groups, Hybrid Post-Quantum HPKE, Key-Tagged TreeKEM & Anonymous Envelopes (`chronolog/groups`)
 
 - Each device holds a persistent Ed25519 signing identity, a persistent X25519 `wrapKey`, and a persistent hybrid post-quantum X-Wing (`ML-KEM-768 + X25519`) `pqWrapKey`.

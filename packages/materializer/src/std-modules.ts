@@ -462,8 +462,8 @@ function extractTouchedTables(sql) {
   return out;
 }
 
-function hasCapability(ctx, capability, actor, extra) {
-  return ctx.can(capability, actor, extra);
+function hasCapability(ctx, capability, actor) {
+  return ctx.can(capability, actor);
 }
 
 function normalizeSqlState(state, config) {
@@ -694,9 +694,8 @@ export const sqlDatabase = {
 
     const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
     const allowPublicWrite = cfg.allowPublicWrite === true;
-    const atMs = Number(tx.authorTimestampMs || 0);
-    const isAdmin = hasCapability(ctx, 'administrator', tx.author, { atMs });
-    const isWriter = allowPublicWrite || isAdmin || hasCapability(ctx, 'writer', tx.author, { atMs });
+    const isAdmin = hasCapability(ctx, 'administrator', tx.author);
+    const isWriter = allowPublicWrite || isAdmin || hasCapability(ctx, 'writer', tx.author);
     const action = typeof input.action === 'string' ? input.action : 'exec';
 
     if (action === 'setConfig') {
@@ -785,7 +784,7 @@ export const sqlDatabase = {
     if (action === 'exec') {
       if (!isWriter) return { ok: false, code: 'writer_required' };
       if (!isAdmin && typeof input.requiredScope === 'string' && input.requiredScope.length > 0) {
-        if (!hasCapability(ctx, 'scope', tx.author, { scope: input.requiredScope, atMs })) {
+        if (!hasCapability(ctx, 'scope:' + input.requiredScope, tx.author)) {
           return { ok: false, code: 'scope_required', detail: input.requiredScope };
         }
       }

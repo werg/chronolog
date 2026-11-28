@@ -255,6 +255,33 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
     }
   })
 
+  it('creates a private group under an X-Wing floor: every epoch record names its suite', async () => {
+    const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const alice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const created = await createLogGenesis({
+      creator: { publicKey: admin.identity.publicKey, wrapKey: admin.wrapKey.publicKey, pqWrapKey: admin.pqWrapKey!.publicKey, reader: true, writer: true, administrator: true },
+      privateLog: true,
+      keysPolicy: { minSuite: KEY_BOX_SUITE_XWING },
+      topics: { groups: { module: 'chronolog/groups', export: 'privateGroups' } },
+    })
+    const sAdmin = await createApplicationSession({ device: admin, genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, created.epoch0Key!]]) })
+    const sAlice = await createApplicationSession({ device: alice, genesis: created.genesisBytes, casNodes: created.casNodes })
+    try {
+      await (await sAdmin.admitMember({ publicKey: alice.identity.publicKey, wrapKey: alice.wrapKey.publicKey, pqWrapKey: alice.pqWrapKey!.publicKey })).materialized()
+      expect(sAdmin.keysState().groups.default!.epochs['0']?.suite).toBe(KEY_BOX_SUITE_XWING)
+      const made = await sAdmin.groups.create({ registry: 'groups', id: 'pq-deal', members: [alice.identity.publicKey] })
+      expect((await made.operation.materialized()).outcome).toBe('accepted')
+      expect(sAdmin.groups.get('pq-deal', { registry: 'groups' })?.epochs['0']?.suite).toBe(KEY_BOX_SUITE_XWING)
+      const sealed = await sAdmin.groups.seal('pq-deal', { secret: 1 }, { registry: 'groups' })
+      await sAlice.mergeFacts(await sAdmin.exportFacts())
+      expect(sAlice.groups.hasKey('pq-deal', 0, { registry: 'groups' })).toBe(true)
+      expect(await sAlice.groups.unseal(sealed)).toEqual({ secret: 1 })
+    } finally {
+      await sAdmin.close()
+      await sAlice.close()
+    }
+  })
+
   it('supports hybrid PQ X-Wing epochs, anonymous-author padded envelopes, blind-host mailbox verification, sealFor/unseal, write-once boxes, and kernel ring isolation', async () => {
     const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const bob = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
@@ -417,7 +444,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
         }],
       })
       expect((await setGp.materialized()).outcome).toBe('accepted')
-      expect((sAdmin.permissions().admission as { groupPolicy?: unknown } | null)?.groupPolicy).toEqual({
+      expect((sAdmin.admission.roster().admission as { groupPolicy?: unknown } | null)?.groupPolicy).toEqual({
         revision: 1,
         rules: [{ ruleId: 'eng', group: 'github-org:acme', role: 'writer' }],
       })

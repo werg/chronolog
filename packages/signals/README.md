@@ -11,7 +11,7 @@ for await (const msg of signals.subscribe({ topics: ['typing'], mode: 'latest', 
 
 ## Key properties
 
-- Every message carries `scope`, `authorId`, `sessionId`, `sequence`, `topic`, `payload`, `issuedAtMs`, and `expiresAtMs`, signed with Ed25519.
+- Every message carries `scope`, `authorId`, `sessionId`, `sequence`, `topic`, `payload`, `issuedAtMs`, and `expiresAtMs`, signed with Ed25519 (`chronolog/signal/v1`, or `chronolog/signal/v2` with stream context) and checked with the same strict `verifyEd25519Sync` that verifies operations.
 - Payloads are bounded canonical JSON (max 16 KiB frame, 32 depth, 4,096 nodes).
 - `mode: 'all'` delivers bounded FIFO; `mode: 'latest'` coalesces to the highest sequence per `(author, session, topic, stream)`. Overflow fails with `SIGNAL_SUBSCRIPTION_OVERFLOW`.
 - Busy routes return `false` immediately; if all routes refuse, `send()` rejects with `SIGNAL_BACKPRESSURE` without queuing retries.
@@ -77,13 +77,13 @@ signal nor an open peer route wakes an ended model conversation.
 When several local workers share the same signal topic, use stream context to
 keep their latest values independent before consumer-side filtering.
 
-## Stream context (`v2`)
+## Stream context
 
 When multiple local endpoints or runs share one signing identity, attach `stream: { streamId, endpointId, endpointIncarnation, target }` to `send()` and filter with `streams: [...]` in `subscribe()`. Coalescing and filtering apply per stream before queuing.
 
 ## Inside `ApplicationSession`
 
-`session.signals` uses the owned signing device, application scope and `$admission` signal authorization cached per `stateRoot`. Authenticated `session.connectPeer()` links attach the independent live lane; the session forwards application-scoped signals and allows local echo without opening a network route. The page facade provides bounded `send`/`subscribe` RPCs and owner-bound endpoint context, without receiving the private key. For other standalone dispatch policies, configure `SignalChannel` directly. See [the peer-session API](../peer-session/README.md#core-session-api).
+`session.signals` uses the owned signing device, the application scope, and the signal rules of `$admission` (`query('$admission', { kind: 'signals' })`: per topic pattern, the allowed authors, maximum TTL and whether relaying is allowed), cached per `stateRoot`. Authenticated `session.connectPeer()` links attach the independent live lane; the session forwards application-scoped signals and allows local echo without opening a network route. The page facade provides bounded `send`/`subscribe` RPCs and owner-bound endpoint context, without receiving the private key. For other standalone dispatch policies, configure `SignalChannel` directly. See [the peer-session API](../peer-session/README.md#core-session-api).
 
 ## Packaging
 

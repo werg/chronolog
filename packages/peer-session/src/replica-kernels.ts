@@ -1,0 +1,241 @@
+/**
+ * The kernel set of one replica and the history-admission (control) pass that feeds it:
+ * - `main`: folds every admitted op this replica holds (its local state);
+ * - `control` (private-log full replica): blind kernel folding every public op, the admission probe
+ *   that lockboxes are opened from;
+ * - `admittedControl` (private-log full replica): blind kernel folding only admitted public ops,
+ *   created when evidence excludes one;
+ * - `probe` (public log / blind host with evidence): judges history before `main` folds it;
+ * - `final`: the finalized view under a non-open history policy.
+ * Every kernel is built by `newKernel()`; the SQLite-CAS driver is loaded lazily, only when the
+ * reducers need it, and a kernel built before it loaded is swapped for one that has it.
+ */
+import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
+import { TopicKernel, type KernelOperationInput, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
+import { isControlTopic, type JsonValue } from '@chronolog/protocol'
+import type { ContentAddressedStore } from '@chronolog/records'
+import { admissionOpRef, finalizedInputs, materializeControl } from './control-plane.js'
+import type { FactStore } from './fact-store.js'
+import type { KeyGroups } from './key-groups.js'
+import type { AdmissionRosterView, SessionAdmission } from './admission.js'
+import { reducersNeedSqlite } from './sqlite-need.js'
+
+export interface ReplicaKernelsOptions {
+  readonly genesisBytes: Uint8Array
+  readonly privateLog: boolean
+  readonly cas: ContentAddressedStore
+  readonly blindHostMode: boolean
+  readonly sandboxOptions: QuickJsSandboxOptions
+  readonly sqliteDriver?: SqliteBuiltinDriver
+  readonly sqliteWasmModule?: WebAssembly.Module
+  readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>
+  /** Called whenever the main kernel is replaced (its snapshot frontier goes with it). */
+  readonly onReplace: () => void
+}
+
+/** Inputs of one control pass. */
+export interface ControlPassDeps {
+  readonly logId: string
+  readonly facts: FactStore
+  readonly keyGroups: KeyGroups
+  readonly admission: SessionAdmission
+  readonly roster: AdmissionRosterView
+  /** Pull missing CAS nodes from mirrors (0 when none configured or nothing arrived). */
+  readonly pullMissing: () => Promise<number>
+  readonly hasMirrors: boolean
+}
+
+export class ReplicaKernels {
+  readonly #o: ReplicaKernelsOptions
+  #driver: SqliteBuiltinDriver | undefined
+  #loading: Promise<SqliteBuiltinDriver> | undefined
+  /** `$reducers` / `$mounts` configurations already scanned and found not to need SQLite. */
+  readonly #negative = new Set<string>()
+  #main: TopicKernel
+  #mainHasSqlite: boolean
+  readonly #control: TopicKernel | null
+  #admittedControl: TopicKernel | null = null
+  #probe: TopicKernel | null = null
+  #probeHasSqlite = false
+  #final: TopicKernel | null = null
+
+  constructor(options: ReplicaKernelsOptions) {
+    this.#o = options
+    this.#driver = options.sqliteDriver
+    this.#mainHasSqlite = options.sqliteDriver !== undefined
+    this.#main = this.newKernel()
+    this.#control = options.privateLog && !options.blindHostMode ? this.newKernel({ blind: true }) : null
+  }
+
+  get main(): TopicKernel { return this.#main }
+  get control(): TopicKernel | null { return this.#control }
+  get final(): TopicKernel | null { return this.#final }
+  get sqliteDriver(): SqliteBuiltinDriver | undefined { return this.#driver }
+
+  /** Kernel whose `$*` state drives control decisions (the replica's own control replay while a snapshot is provisional). */
+  controlView(provisional: boolean): TopicKernel {
+    return provisional ? this.#admittedControl ?? this.#control ?? this.#main : this.#main
+  }
+
+  /** Every live kernel (main first). */
+  all(): TopicKernel[] {
+    return [this.#main, this.#control, this.#admittedControl, this.#probe, this.#final].filter((k): k is TopicKernel => k !== null)
+  }
+
+  /** A fresh kernel for this log (session blind mode unless `blind` is set; SQLite once loaded). */
+  newKernel(options: { readonly blind?: boolean } = {}): TopicKernel {
+    return new TopicKernel({
+      genesis: this.#o.genesisBytes,
+      cas: this.#o.cas,
+      blindHostMode: options.blind ?? this.#o.blindHostMode,
+      ...this.#o.sandboxOptions,
+      ...(this.#driver === undefined ? {} : { sqliteDriver: this.#driver }),
+    })
+  }
+
+  /** Swap the main kernel (frontier, final view and provisional snapshot state go with it). */
+  replace(next: TopicKernel): void {
+    if (next !== this.#main) this.#main.dispose()
+    this.#main = next
+    this.#mainHasSqlite = this.#driver !== undefined
+    this.#final?.dispose()
+    this.#final = null
+    this.#o.onReplace()
+  }
+
+  /** The one lazy SQLite-CAS driver load (a failed load is retried on the next call). */
+  async loadSqlite(): Promise<SqliteBuiltinDriver> {
+    if (this.#driver !== undefined) return this.#driver
+    const loader = this.#loading ??= (async () => {
+      const { createSqliteCasDriver } = await import('chronolog-db')
+      const wasmModule = this.#o.sqliteWasmModule ?? (this.#o.sqliteWasmLoader !== undefined ? await this.#o.sqliteWasmLoader() : undefined)
+      return createSqliteCasDriver({ ...(wasmModule === undefined ? {} : { wasmModule }) })
+    })()
+    try {
+      this.#driver = await loader
+    } catch (err) {
+      if (this.#loading === loader) this.#loading = undefined
+      throw err
+    }
+    return this.#driver
+  }
+
+  /** Load the driver when the reducers (default: the main kernel's) need it; true when the main kernel must be rebuilt. */
+  async ensureSqlite(reducersOverride?: JsonValue | null, mountsOverride?: JsonValue | null): Promise<boolean> {
+    if (this.#driver !== undefined) return !this.#mainHasSqlite
+    const main = this.#main
+    const memoKey = `${reducersOverride !== undefined ? JSON.stringify(reducersOverride) : `hash:${main.topicHash('$reducers') ?? ''}`}\0${mountsOverride !== undefined ? JSON.stringify(mountsOverride) : `mhash:${main.topicHash('$mounts') ?? ''}`}`
+    if (this.#negative.has(memoKey)) return false
+    const reducersRaw = reducersOverride !== undefined ? reducersOverride : main.topic('$reducers')
+    if (reducersRaw === null) return false
+    const mountsRaw = mountsOverride !== undefined ? mountsOverride : main.topic('$mounts')
+    const skip = (topic: string): boolean => this.#o.blindHostMode && this.#o.privateLog && !isControlTopic(topic)
+    const { needs, incomplete } = await reducersNeedSqlite(this.#o.cas, reducersRaw, mountsRaw, skip)
+    if (!needs) {
+      if (!incomplete) {
+        if (this.#negative.size > 64) this.#negative.clear()
+        this.#negative.add(memoKey)
+      }
+      return false
+    }
+    await this.loadSqlite()
+    return !this.#mainHasSqlite
+  }
+
+  /** Swap in a SQLite-capable main kernel when `reducers` need chronolog:sqlite. */
+  async upgradeForSqlite(reducers: JsonValue | undefined): Promise<void> {
+    if (this.#mainHasSqlite || !await this.ensureSqlite(reducers) || this.#driver === undefined) return
+    this.replace(this.newKernel())
+  }
+
+  /** True when the main kernel was built without the driver its reducers need (and now can be). */
+  async needsRebuild(reducers: JsonValue | null, mounts?: JsonValue | null): Promise<boolean> {
+    return !this.#mainHasSqlite && await this.ensureSqlite(reducers, mounts) && this.#driver !== undefined
+  }
+
+  /**
+   * The history-admission pass: fold public ops on the control kernel(s), open lockboxes, decrypt
+   * envelopes, decide admission, refresh the roster and rewrap pending own ops. Returns the kernel
+   * holding the admitted control state, every held op as kernel input, and whether anything was
+   * rewrapped.
+   */
+  async admitHistory(d: ControlPassDeps): Promise<{
+    readonly control: TopicKernel
+    readonly all: Map<string, KernelOperationInput>
+    readonly rewrapped: boolean
+  }> {
+    const publicOps = d.facts.publicInputs()
+    if (this.#control !== null) {
+      // Private log full replica: the public control pass runs on the isolated blind control
+      // kernel (the admission probe), so the main kernel never loses private ops or suffix
+      // snapshots mid-rematerialization. Lockboxes are opened from the probe state (a superset;
+      // keys are commitment-bound, so a key from an excluded rotation is never selected).
+      await this.#control.materialize(publicOps)
+      await d.keyGroups.unsealAvailable(this.#control)
+      for (let hop = 0; hop < 8 && d.keyGroups.missingTreeCount > 0 && d.hasMirrors; hop++) {
+        if (await d.pullMissing() === 0) break
+        await d.keyGroups.unsealAvailable(this.#control)
+      }
+      await d.facts.decryptPending((group, epoch) => d.keyGroups.candidates(group, epoch))
+      const all = d.facts.kernelInputs(this.#o.blindHostMode)
+      const pass = await materializeControl({
+        logId: d.logId,
+        probe: this.#control,
+        publicOps,
+        admissionOps: [...all.values()].map(admissionOpRef),
+        evidence: d.facts.evidenceList(),
+        pinnedFrontier: d.admission.pinnedFrontier,
+        admitted: () => this.#admittedControl ??= this.newKernel({ blind: true }),
+      })
+      d.admission.decision = pass.admission
+      await d.roster.refresh(pass.control)
+      return { control: pass.control, all, rewrapped: await d.keyGroups.rewrapPendingLocalOps(pass.control) }
+    }
+    // Public log or blind host: only public ops exist in the main kernel. With admission evidence
+    // or a pinned frontier, a persistent probe kernel judges history so the main kernel never
+    // transiently exposes excluded operations (it folds only the admitted ops).
+    const all = d.facts.kernelInputs(this.#o.blindHostMode)
+    if (d.facts.evidenceCount > 0 || d.admission.pinnedFrontier !== null) {
+      await this.ensureSqlite()
+      if (this.#probe !== null && this.#driver !== undefined && !this.#probeHasSqlite) {
+        this.#probe.dispose()
+        this.#probe = null
+      }
+      if (this.#probe === null) {
+        this.#probe = this.newKernel()
+        this.#probeHasSqlite = this.#driver !== undefined
+      }
+      const pass = await materializeControl({
+        logId: d.logId,
+        probe: this.#probe,
+        publicOps,
+        admissionOps: [...all.values()].map(admissionOpRef),
+        evidence: d.facts.evidenceList(),
+        pinnedFrontier: d.admission.pinnedFrontier,
+        admitted: 'caller',
+      })
+      d.admission.decision = pass.admission
+      return { control: pass.control, all, rewrapped: false }
+    }
+    d.admission.decision = await evaluateAdmission({
+      logId: d.logId,
+      ops: [...all.values()].map(admissionOpRef),
+      evidence: [],
+      pinnedFrontier: null,
+      evaluator: this.#main.createAdmissionEvaluator(),
+    })
+    return { control: this.#main, all, rewrapped: false }
+  }
+
+  /** Fold the finalized view under a closed history frontier (null clears it). */
+  async materializeFinal(all: Iterable<KernelOperationInput>, decision: AdmissionDecision): Promise<TopicKernel | null> {
+    if (decision.closedThroughMs === null) return null
+    this.#final ??= this.newKernel()
+    await this.#final.materialize(finalizedInputs(all, decision))
+    return this.#final
+  }
+
+  dispose(): void {
+    for (const kernel of this.all()) kernel.dispose()
+  }
+}

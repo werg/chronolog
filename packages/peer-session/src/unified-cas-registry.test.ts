@@ -37,10 +37,10 @@ describe('Unified CAS, subgraph peer pull, HTTP CAS mirrors, private app code, R
     try {
       // 1. Public blob in session.content lives directly in session.cas under chronolog-blob/v1!
       const bytes = new Uint8Array(140_000).map((_, i) => (i * 13) & 0xff)
-      const info = await session.content.putBlob(bytes)
+      const info = await session.content.put(bytes, { visibility: 'public' })
       expect(info.hash).toBe(computeBlobDagHash(bytes))
       expect(await session.cas.get(info.hash, 'public')).not.toBeNull()
-      expect(await session.content.getBlob(info.hash)).toEqual(bytes)
+      expect(await session.content.get(info.hash)).toEqual(bytes)
 
       // 2. publishRelease stores release files using the exact same CAS hash!
       const html = utf8('<h1>Unified CAS</h1>')
@@ -49,7 +49,7 @@ describe('Unified CAS, subgraph peer pull, HTTP CAS mirrors, private app code, R
         files: [{ path: 'index.html', bytes: html, type: 'text/html' }],
       })
       const pubHash = computeBlobDagHash(html)
-      expect(await session.content.getBlob(pubHash)).toEqual(html)
+      expect(await session.content.get(pubHash)).toEqual(html)
       expect(await session.cas.get(pubHash, 'public')).not.toBeNull()
 
       // 3. Private encrypted blob stores its encrypted chunks as CasNodes in session.cas!

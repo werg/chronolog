@@ -7,7 +7,9 @@
  * ranges are exchanged as explicit id lists, and large differing ranges split into 16 children.
  *
  * Cost: identical sets settle in one message each way; d differences in N ids cost
- * O(d · log16(N)) summaries. Fingerprints are not authenticated (a dishonest peer can only hide
+ * O(d · log16(N)) summaries. A differing summary range where one side holds exactly one more id
+ * settles immediately: the XOR of the fingerprints names that id (`soleSurplus`), so it is
+ * pushed without splitting. Fingerprints are not authenticated (a dishonest peer can only hide
  * facts it could equally withhold), and every fact is still verified on arrival.
  */
 
@@ -157,6 +159,10 @@ export function reconcileRanges(local: FactIdSet, ranges: readonly ReconcileRang
     const mine = local.summary(range.prefix)
     if (mine.count === range.count && sameFingerprint(mine.fp, range.fp)) continue
     if (range.count === 0) { push.push(...local.ids(range.prefix)); continue }
+    if (mine.count === range.count + 1) {
+      const surplus = soleSurplus(local, range.prefix, mine.fp, range.fp)
+      if (surplus !== null) { push.push(surplus); continue }
+    }
     if (mine.count <= RECONCILE_LIST_THRESHOLD || range.prefix.length >= RECONCILE_MAX_PREFIX) {
       reply.push({ prefix: range.prefix, ids: local.ids(range.prefix) })
       continue
@@ -164,6 +170,26 @@ export function reconcileRanges(local: FactIdSet, ranges: readonly ReconcileRang
     for (const nibble of CHILDREN) reply.push(local.summary(range.prefix + nibble))
   }
   return { reply, push, want }
+}
+
+/**
+ * When the local range holds exactly one id more than the peer's, and the peer's range is a subset
+ * of ours, the XOR of the two fingerprints is the first 16 bytes of that one id. Returns it when
+ * the local range holds an id with exactly that 16-byte head, else null. The answer is optimistic:
+ * a wrong guess only pushes a fact the peer already holds, and the next root comparison falls
+ * back to ordinary splitting.
+ */
+export function soleSurplus(local: FactIdSet, prefix: string, mine: Uint8Array, theirs: Uint8Array): string | null {
+  let head = ''
+  for (let i = 0; i < 16; i++) head += ((mine[i]! ^ theirs[i]!) & 0xff).toString(16).padStart(2, '0')
+  if (!head.startsWith(prefix)) return null
+  const candidates = local.ids(head)
+  return candidates.length === 1 ? candidates[0]! : null
+}
+
+/** Equal `(count, fingerprint)` summaries. */
+export function sameSummary(a: { readonly count: number; readonly fp: Uint8Array }, b: { readonly count: number; readonly fp: Uint8Array }): boolean {
+  return a.count === b.count && sameFingerprint(a.fp, b.fp)
 }
 
 /** Does a range list contain anything that needs the peer to answer? */

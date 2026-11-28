@@ -101,7 +101,7 @@ it('discard uses its upload handle and committed uploads no longer consume activ
   await upload.write(0, new Uint8Array(65536).fill(7))
   await upload.write(1, Uint8Array.of(8))
   const reference = await upload.commit()
-  expect((await f.client.content.readBytes(reference, { maxBytes: 65537 })).at(-1)).toBe(8)
+  expect((await f.client.content.get(reference, { maxBytes: 65537 }))!.at(-1)).toBe(8)
 })
 
 it('suspension releases views without closing the storage owner and owner-bound command context cannot be forged', async () => {
@@ -237,7 +237,7 @@ it('forwards every declared owner method and rebuilds operation handles', async 
     const remote = (tail === undefined ? f.client : (f.client as unknown as Record<string, unknown>)[head]) as Record<string, unknown>
     expect(typeof remote[tail ?? head], method).toBe('function')
   }
-  expect((await f.client.permissions()).members.length).toBeGreaterThan(0)
+  expect((await f.client.admission.roster()).members.length).toBeGreaterThan(0)
   expect(await f.client.keysNeedsRotation()).toMatchObject({ needsRotation: false })
   const rotated = await f.client.rotateEpoch()
   expect(typeof rotated.epoch).toBe('number')

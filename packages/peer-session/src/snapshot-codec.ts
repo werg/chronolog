@@ -1,24 +1,52 @@
 /**
- * Materialized snapshot bundle v3: the wire/host format a fresh replica adopts as its starting
- * state (sync-v3 `snapshot` message, host-cached `materializedSnapshot`).
+ * Snapshot bundle v4: the one self-verifying format a replica adopts as its starting state (the
+ * sync-v3 `snapshot` message, a host-cached `materializedSnapshot`, a checkpoint bootstrap) and
+ * persists as its own materialized cache.
  *
- *   outer  = CBOR [3, logId, 0, signer, signature, body]              (public log)
- *          | CBOR [3, logId, 1, epoch, nonce, AES-GCM(CBOR [signer, signature, body])]  (private log)
- *   body   = CBOR [logId, cache, casNodes]
- *   cache  = encodeMaterializedCache(frontier-only kernel cache)        (no outcomes or events)
- *   casNodes = [[hash, partition (0 public | 1 private), encoded node], ...]
+ *   bundle    = CBOR [4, logId, sealing, epoch, sealer, signature, header, body]
+ *   logId     = bstr(32)
+ *   sealing   = 0 (body is plaintext) | 1 (body is AES-256-GCM under the default key group's epoch key)
+ *   epoch     = uint (sealing 1) | null (sealing 0)
+ *   sealer    = bstr(32) Ed25519 public key of the device that produced the bundle
+ *   signature = bstr(64) Ed25519 over domain `chronolog/snapshot-bundle/v4` of
+ *               CBOR [logId, sealing, epoch, header, SHA-256(body)]
+ *   header    = bstr: canonical CBOR map, plaintext on every log (blind-readable):
+ *     "stateRoot" / "historyDigest" / "seenOpsRoot": bstr(32)
+ *     "partitions": { partition: [stateRoot bstr(32) | null, historyDigest bstr(32) | null] }
+ *     "ops":       [count, digest bstr(32), ids bstr(32·count)]   covered op ids, sorted ascending
+ *     "envelopes": [count, digest bstr(32), ids bstr(32·count)]   covered envelope digests (private logs)
+ *     "evidence":  [record bstr, ...]  admission evidence (`encodeRecord(AdmissionEvidence)`), oldest first;
+ *                  the last record is the checkpoint attesting exactly this frontier ([] = unattested)
+ *     digest = SHA-256(JSON.stringify(sorted lowercase-hex ids)) = `computeIncludedSetDigest(ids)`
+ *   body      = sealing 0: CBOR [cache bstr, casNodes]
+ *               sealing 1: CBOR [nonce bstr, ciphertext bstr] of that plaintext, with AAD
+ *               CBOR ["chronolog/snapshot-bundle/v4", logId, epoch, SHA-256(header)]
+ *   cache     = encodeMaterializedCache(...) (frontier only on the wire; a local cache keeps its suffix)
+ *   casNodes  = [[hash bstr(32), partition (0 public | 1 private), encoded node bstr], ...]
  *
- * The signature is Ed25519 over the body under domain `chronolog/materialized-snapshot/v3` by a
- * member device. Receivers verify it, check the signer is a member, and re-hash every CAS node.
- * Trust shortcut (documented in docs/PERFORMANCE.md): the receiver adopts the signed state as its
- * frontier without replaying the history it summarizes; facts it later receives are still
- * individually verified.
+ * Header invariants (checked by `readSnapshotBundleHeader`): the partition roots combine to
+ * `stateRoot` / `historyDigest` (CRDT contract §4), each coverage digest matches its sorted id
+ * list, and the seal verifies. `openSnapshotBundle` also checks that the body's state is exactly
+ * what the header claims. Trust is decided from the bundle alone (`snapshotEvidence`): verified
+ * when the embedded checkpoint evidence is verified by the log's `$admission` policy and attests
+ * exactly this header, otherwise provisional until replay settles it. The local cache is the same
+ * bundle sealed by this device.
  */
-import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, type CborValue } from '@chronolog/canonical'
+import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, sha256Sync, type CborMapKey, type CborValue } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
-import { DOMAINS, signDomain, utf8, verifyDomain } from '@chronolog/protocol'
+import { DOMAINS, signDomain, verifyDomain } from '@chronolog/protocol'
+import { computeIncludedSetDigest, decodeRecord, encodeRecord, evidenceDigest, type AdmissionCheckpointPayload, type AdmissionEvidence, type SigningIdentity } from '@chronolog/authority'
 import type { CasPartition } from '@chronolog/records'
-import { decodeMaterializedCache, encodeMaterializedCache, type KernelMaterializedCache } from '@chronolog/materializer'
+import {
+  combineHistoryDigests,
+  combineStateRoots,
+  computePartitionRoots,
+  decodeMaterializedCache,
+  encodeMaterializedCache,
+  type KernelMaterializedCache,
+} from '@chronolog/materializer'
+
+export const SNAPSHOT_BUNDLE_VERSION = 4
 
 export interface SnapshotCasNode {
   readonly hash: string
@@ -26,86 +54,243 @@ export interface SnapshotCasNode {
   readonly partition: CasPartition
 }
 
-export interface DecodedSnapshot {
-  readonly signer: string
+/** A covered id set: its size, its `computeIncludedSetDigest`, and the sorted ids. */
+export interface SnapshotCoverage {
+  readonly count: number
+  readonly digest: string
+  readonly ids: readonly string[]
+}
+
+/** The blind-readable part of a bundle (no key needed). */
+export interface SnapshotBundleHeader {
+  readonly logId: string
+  readonly sealing: 'plain' | 'epoch'
+  /** Epoch of the default key group the body is sealed under; -1 for a plaintext body. */
+  readonly epoch: number
+  readonly sealer: string
+  readonly stateRoot: string
+  readonly historyDigest: string
+  readonly seenOpsRoot: string
+  readonly partitions: Readonly<Record<string, { readonly stateRoot: string | null; readonly historyDigest: string | null }>>
+  /** Every operation folded into the bundle's state (public and encrypted). */
+  readonly ops: SnapshotCoverage
+  /** Encrypted envelopes of the covered ops (private logs; several when an op was rewrapped). */
+  readonly envelopes: SnapshotCoverage
+  /** Embedded admission evidence, oldest first; the last record attests this frontier. */
+  readonly evidence: readonly AdmissionEvidence[]
+}
+
+export interface OpenedSnapshotBundle {
+  readonly header: SnapshotBundleHeader
   readonly cache: KernelMaterializedCache
   readonly casNodes: readonly SnapshotCasNode[]
 }
 
 const SNAPSHOT_LIMITS = Object.freeze({ ...DEFAULT_DECODE_LIMITS, maxBytes: 256 * 1024 * 1024, maxBlobBytes: 256 * 1024 * 1024, maxArrayItems: 4_000_000 })
+const HEX32 = /^[0-9a-f]{64}$/u
 
-const aad = (logId: string, epoch: number): Uint8Array => utf8(`chronolog-v3-snapshot:${logId}:${epoch}`)
+function packIds(ids: readonly string[]): Uint8Array {
+  const out = new Uint8Array(ids.length * 32)
+  ids.forEach((id, i) => out.set(hexToBytes(id), i * 32))
+  return out
+}
+
+function unpackIds(bytes: Uint8Array, count: number): string[] | null {
+  if (bytes.length !== count * 32) return null
+  const out: string[] = []
+  for (let i = 0; i < count; i++) out.push(bytesToHex(bytes.subarray(i * 32, i * 32 + 32)))
+  for (let i = 1; i < out.length; i++) if (out[i - 1]! >= out[i]!) return null
+  return out
+}
+
+/** Coverage of an id set (deduplicated and sorted). */
+export function snapshotCoverage(ids: Iterable<string>): SnapshotCoverage {
+  const sorted = [...new Set(ids)].sort()
+  for (const id of sorted) if (!HEX32.test(id)) throw new Error('SNAPSHOT_COVERAGE_ID_INVALID')
+  return { count: sorted.length, digest: computeIncludedSetDigest(sorted), ids: sorted }
+}
+
+const nullableHex = (v: string | null): CborValue => (v === null ? null : hexToBytes(v))
+
+function encodeHeader(h: Omit<SnapshotBundleHeader, 'logId' | 'sealing' | 'epoch' | 'sealer'>): Uint8Array {
+  const coverage = (c: SnapshotCoverage): CborValue => [BigInt(c.count), hexToBytes(c.digest), packIds(c.ids)]
+  return encodeCanonicalCbor(new Map<CborMapKey, CborValue>([
+    ['envelopes', coverage(h.envelopes)],
+    ['evidence', h.evidence.map(ev => encodeRecord(ev))],
+    ['historyDigest', hexToBytes(h.historyDigest)],
+    ['ops', coverage(h.ops)],
+    ['partitions', new Map<CborMapKey, CborValue>(Object.entries(h.partitions).map(([p, r]) => [p, [nullableHex(r.stateRoot), nullableHex(r.historyDigest)]]))],
+    ['seenOpsRoot', hexToBytes(h.seenOpsRoot)],
+    ['stateRoot', hexToBytes(h.stateRoot)],
+  ]))
+}
+
+const hex32 = (v: CborValue | undefined): string | null => (v instanceof Uint8Array && v.length === 32 ? bytesToHex(v) : null)
+
+function decodeCoverage(v: CborValue | undefined): SnapshotCoverage | null {
+  if (!Array.isArray(v) || v.length !== 3) return null
+  const [count, digest, ids] = v as readonly CborValue[]
+  const d = hex32(digest)
+  if (typeof count !== 'bigint' || count < 0n || count > 4_000_000n || d === null || !(ids instanceof Uint8Array)) return null
+  const list = unpackIds(ids, Number(count))
+  if (list === null || computeIncludedSetDigest(list) !== d) return null
+  return { count: list.length, digest: d, ids: list }
+}
+
+function decodeHeaderBody(raw: Uint8Array): Omit<SnapshotBundleHeader, 'logId' | 'sealing' | 'epoch' | 'sealer'> | null {
+  const map = decodeCanonicalCbor(raw, SNAPSHOT_LIMITS)
+  if (!(map instanceof Map)) return null
+  const m = map as ReadonlyMap<CborMapKey, CborValue>
+  const stateRoot = hex32(m.get('stateRoot')), historyDigest = hex32(m.get('historyDigest')), seenOpsRoot = hex32(m.get('seenOpsRoot'))
+  const ops = decodeCoverage(m.get('ops')), envelopes = decodeCoverage(m.get('envelopes'))
+  const partsRaw = m.get('partitions'), evRaw = m.get('evidence')
+  if (stateRoot === null || historyDigest === null || seenOpsRoot === null || ops === null || envelopes === null) return null
+  if (!(partsRaw instanceof Map) || !Array.isArray(evRaw)) return null
+  const partitions: Record<string, { readonly stateRoot: string | null; readonly historyDigest: string | null }> = {}
+  for (const [p, r] of partsRaw as ReadonlyMap<CborMapKey, CborValue>) {
+    if (typeof p !== 'string' || !Array.isArray(r) || r.length !== 2) return null
+    const [s, h] = r as readonly CborValue[]
+    const sr = s === null ? null : hex32(s), hd = h === null ? null : hex32(h)
+    if ((s !== null && sr === null) || (h !== null && hd === null)) return null
+    partitions[p] = { stateRoot: sr, historyDigest: hd }
+  }
+  const evidence: AdmissionEvidence[] = []
+  for (const item of evRaw) {
+    if (!(item instanceof Uint8Array)) return null
+    evidence.push(decodeRecord<AdmissionEvidence>(item))
+  }
+  return { stateRoot, historyDigest, seenOpsRoot, partitions, ops, envelopes, evidence }
+}
+
+/** The partition roots must combine to the header's combined commitments (CRDT contract §4). */
+function partitionsCombine(h: Pick<SnapshotBundleHeader, 'partitions' | 'stateRoot' | 'historyDigest'>): boolean {
+  const states: Record<string, string> = {}, histories: Record<string, string> = {}
+  for (const [p, r] of Object.entries(h.partitions)) {
+    if (r.stateRoot !== null) states[p] = r.stateRoot
+    if (r.historyDigest !== null) histories[p] = r.historyDigest
+  }
+  return combineStateRoots(states) === h.stateRoot && combineHistoryDigests(histories) === h.historyDigest
+}
+
+const signedMessage = (logId: Uint8Array, sealing: bigint, epoch: CborValue, header: Uint8Array, body: Uint8Array): Uint8Array =>
+  encodeCanonicalCbor([logId, sealing, epoch, header, sha256Sync(body)])
+
+const bodyAad = (logId: Uint8Array, epoch: number, header: Uint8Array): Uint8Array =>
+  encodeCanonicalCbor(['chronolog/snapshot-bundle/v4', logId, BigInt(epoch), sha256Sync(header)])
 
 export async function encodeSnapshotBundle(input: {
   readonly logId: string
   readonly cache: KernelMaterializedCache
   readonly casNodes: readonly SnapshotCasNode[]
-  readonly identity: { readonly publicKey: string; readonly privateKey: CryptoKey }
+  readonly partitions: SnapshotBundleHeader['partitions']
+  readonly envelopes: SnapshotCoverage
+  readonly evidence: readonly AdmissionEvidence[]
+  readonly sealer: SigningIdentity
   readonly encryption?: { readonly epoch: number; readonly key: Uint8Array }
 }): Promise<Uint8Array> {
   const logIdBytes = hexToBytes(input.logId)
-  const body = encodeCanonicalCbor([
-    logIdBytes,
+  const header = encodeHeader({
+    stateRoot: input.cache.stateRoot,
+    historyDigest: input.cache.historyDigest,
+    seenOpsRoot: input.cache.seenOpsRoot,
+    partitions: input.partitions,
+    ops: snapshotCoverage([...input.cache.frontierOpIds, ...input.cache.orderOpIds]),
+    envelopes: input.envelopes,
+    evidence: input.evidence,
+  })
+  const plain = encodeCanonicalCbor([
     encodeMaterializedCache(input.cache),
     input.casNodes.map(node => [hexToBytes(node.hash), node.partition === 'public' ? 0n : 1n, node.bytes]),
   ])
-  const signature = await signDomain(DOMAINS.materializedSnapshot, body, input.identity.privateKey)
-  const signer = hexToBytes(input.identity.publicKey)
-  if (input.encryption === undefined) return encodeCanonicalCbor([3n, logIdBytes, 0n, signer, signature, body])
-  const plain = encodeCanonicalCbor([signer, signature, body])
-  const enc = await encryptEpochPayload(input.encryption.key, BigInt(input.encryption.epoch), plain, aad(input.logId, input.encryption.epoch))
-  return encodeCanonicalCbor([3n, logIdBytes, 1n, BigInt(input.encryption.epoch), enc.nonce, enc.ciphertext])
+  const sealing = input.encryption === undefined ? 0n : 1n
+  const epoch: CborValue = input.encryption === undefined ? null : BigInt(input.encryption.epoch)
+  let body = plain
+  if (input.encryption !== undefined) {
+    const enc = await encryptEpochPayload(input.encryption.key, BigInt(input.encryption.epoch), plain, bodyAad(logIdBytes, input.encryption.epoch, header))
+    body = encodeCanonicalCbor([enc.nonce, enc.ciphertext])
+  }
+  const signature = await signDomain(DOMAINS.snapshotBundle, signedMessage(logIdBytes, sealing, epoch, header, body), input.sealer.privateKey)
+  return encodeCanonicalCbor([BigInt(SNAPSHOT_BUNDLE_VERSION), logIdBytes, sealing, epoch, hexToBytes(input.sealer.publicKey), signature, header, body])
 }
 
-/** Peek at the outer envelope without decrypting (null when not a v3 bundle for `logId`). */
-export function snapshotEnvelope(bytes: Uint8Array, logId: string): { readonly private: boolean; readonly epoch: number } | null {
+interface ParsedOuter {
+  readonly header: SnapshotBundleHeader
+  readonly headerBytes: Uint8Array
+  readonly body: Uint8Array
+}
+
+async function parseOuter(bytes: Uint8Array, logId: string, verifySeal = true): Promise<ParsedOuter | null> {
+  const outer = decodeCanonicalCbor(bytes, SNAPSHOT_LIMITS)
+  if (!Array.isArray(outer) || outer.length !== 8 || outer[0] !== BigInt(SNAPSHOT_BUNDLE_VERSION)) return null
+  const [, logIdRaw, sealing, epochRaw, sealer, signature, headerBytes, body] = outer as readonly CborValue[]
+  if (!(logIdRaw instanceof Uint8Array) || bytesToHex(logIdRaw) !== logId) return null
+  if ((sealing !== 0n && sealing !== 1n) || (sealing === 0n ? epochRaw !== null : typeof epochRaw !== 'bigint' || epochRaw < 0n)) return null
+  if (!(sealer instanceof Uint8Array) || sealer.length !== 32 || !(signature instanceof Uint8Array) || signature.length !== 64) return null
+  if (!(headerBytes instanceof Uint8Array) || !(body instanceof Uint8Array)) return null
+  if (verifySeal && !await verifyDomain(DOMAINS.snapshotBundle, signedMessage(logIdRaw, sealing, epochRaw ?? null, headerBytes, body), signature, sealer)) return null
+  const fields = decodeHeaderBody(headerBytes)
+  if (fields === null || !partitionsCombine(fields)) return null
+  return {
+    header: {
+      logId,
+      sealing: sealing === 0n ? 'plain' : 'epoch',
+      epoch: typeof epochRaw === 'bigint' ? Number(epochRaw) : -1,
+      sealer: bytesToHex(sealer),
+      ...fields,
+    },
+    headerBytes,
+    body,
+  }
+}
+
+/**
+ * Read and verify a bundle's blind-readable header without any key: the seal (Ed25519 over the
+ * header and the body hash), the coverage digests, and that the partition roots combine to the
+ * combined roots. Null for anything malformed or for another log. Blind hosts use the coverage
+ * (`ops.ids`, `envelopes.ids`) of a bundle whose evidence they verified (`snapshotEvidence`) to
+ * compact their mailbox.
+ */
+export async function readSnapshotBundleHeader(bytes: Uint8Array, logId: string): Promise<SnapshotBundleHeader | null> {
   try {
-    const outer = decodeCanonicalCbor(bytes, SNAPSHOT_LIMITS)
-    if (!Array.isArray(outer) || outer[0] !== 3n || !(outer[1] instanceof Uint8Array) || bytesToHex(outer[1]) !== logId) return null
-    if (outer[2] === 0n) return { private: false, epoch: -1 }
-    if (outer[2] === 1n && typeof outer[3] === 'bigint') return { private: true, epoch: Number(outer[3]) }
-    return null
+    return (await parseOuter(bytes, logId))?.header ?? null
   } catch {
     return null
   }
 }
 
 /**
- * Decode, decrypt (private logs) and verify the signature of a v3 bundle. Returns null for
- * anything malformed, for the wrong log, or when the epoch key is unavailable.
+ * Read, decrypt (sealing 1, with the default group's key for `header.epoch`) and check a bundle:
+ * the body's state must be exactly the header's (roots, per-partition roots and history digests,
+ * seen-op root, covered op set). Null when malformed, for another log, or when the key is missing.
+ * `ownStore`: the bytes come from this device's own store (seal not re-verified).
  */
-export async function decodeSnapshotBundle(
+export async function openSnapshotBundle(
   bytes: Uint8Array,
   logId: string,
+  privateLog: boolean,
   epochKey: (epoch: number) => Uint8Array | undefined,
-): Promise<DecodedSnapshot | null> {
+  options: { readonly ownStore?: boolean } = {},
+): Promise<OpenedSnapshotBundle | null> {
   try {
-    const outer = decodeCanonicalCbor(bytes, SNAPSHOT_LIMITS)
-    if (!Array.isArray(outer) || outer[0] !== 3n || !(outer[1] instanceof Uint8Array) || bytesToHex(outer[1]) !== logId) return null
-    let signer: CborValue | undefined, signature: CborValue | undefined, body: CborValue | undefined
-    if (outer[2] === 0n && outer.length === 6) {
-      ;[, , , signer, signature, body] = outer as readonly CborValue[]
-    } else if (outer[2] === 1n && outer.length === 6) {
-      const [, , , epochRaw, nonce, ciphertext] = outer as readonly CborValue[]
-      if (typeof epochRaw !== 'bigint' || !(nonce instanceof Uint8Array) || !(ciphertext instanceof Uint8Array)) return null
-      const epoch = Number(epochRaw)
-      const key = epochKey(epoch)
+    // Own-store trust shortcut: a bundle this device wrote to its own store skips the seal check
+    // (like public ops, which are verified once at ingress). The caller still requires its sealer.
+    const parsed = await parseOuter(bytes, logId, options.ownStore !== true)
+    if (parsed === null) return null
+    const { header } = parsed
+    let plain = parsed.body
+    if (header.sealing === 'epoch') {
+      const key = epochKey(header.epoch)
       if (key === undefined) return null
-      const plain = await decryptEpochPayload(key, { epoch: epochRaw, nonce, ciphertext }, aad(logId, epoch))
-      const inner = decodeCanonicalCbor(plain, SNAPSHOT_LIMITS)
-      if (!Array.isArray(inner) || inner.length !== 3) return null
-      ;[signer, signature, body] = inner as readonly CborValue[]
-    } else {
-      return null
+      const sealed = decodeCanonicalCbor(parsed.body, SNAPSHOT_LIMITS)
+      if (!Array.isArray(sealed) || sealed.length !== 2 || !(sealed[0] instanceof Uint8Array) || !(sealed[1] instanceof Uint8Array)) return null
+      plain = await decryptEpochPayload(key, { epoch: BigInt(header.epoch), nonce: sealed[0], ciphertext: sealed[1] }, bodyAad(hexToBytes(logId), header.epoch, parsed.headerBytes))
     }
-    if (!(signer instanceof Uint8Array) || signer.length !== 32 || !(signature instanceof Uint8Array) || !(body instanceof Uint8Array)) return null
-    if (!await verifyDomain(DOMAINS.materializedSnapshot, body, signature, signer)) return null
-    const decodedBody = decodeCanonicalCbor(body, SNAPSHOT_LIMITS)
-    if (!Array.isArray(decodedBody) || decodedBody.length !== 3) return null
-    const [bodyLogId, cacheBytes, rawNodes] = decodedBody as readonly CborValue[]
-    if (!(bodyLogId instanceof Uint8Array) || bytesToHex(bodyLogId) !== logId || !(cacheBytes instanceof Uint8Array) || !Array.isArray(rawNodes)) return null
+    const decodedBody = decodeCanonicalCbor(plain, SNAPSHOT_LIMITS)
+    if (!Array.isArray(decodedBody) || decodedBody.length !== 2) return null
+    const [cacheBytes, rawNodes] = decodedBody as readonly CborValue[]
+    if (!(cacheBytes instanceof Uint8Array) || !Array.isArray(rawNodes)) return null
     const cache = decodeMaterializedCache(cacheBytes)
-    if (cache === null || cache.logId !== logId) return null
+    if (cache === null || cache.logId !== logId || !bodyMatchesHeader(cache, header, privateLog)) return null
     const casNodes: SnapshotCasNode[] = []
     for (const item of rawNodes) {
       if (!Array.isArray(item) || item.length !== 3) return null
@@ -113,8 +298,64 @@ export async function decodeSnapshotBundle(
       if (!(hash instanceof Uint8Array) || hash.length !== 32 || (partition !== 0n && partition !== 1n) || !(nodeBytes instanceof Uint8Array)) return null
       casNodes.push({ hash: bytesToHex(hash), bytes: nodeBytes, partition: partition === 0n ? 'public' : 'private' })
     }
-    return { signer: bytesToHex(signer), cache, casNodes }
+    return { header, cache, casNodes }
   } catch {
     return null
   }
+}
+
+function bodyMatchesHeader(cache: KernelMaterializedCache, header: SnapshotBundleHeader, privateLog: boolean): boolean {
+  if (cache.stateRoot !== header.stateRoot || cache.historyDigest !== header.historyDigest || cache.seenOpsRoot !== header.seenOpsRoot) return false
+  const covered = snapshotCoverage([...cache.frontierOpIds, ...cache.orderOpIds])
+  if (covered.digest !== header.ops.digest || covered.count !== cache.frontierOpIds.length + cache.orderOpIds.length) return false
+  // The body's per-partition state roots and history digests are exactly the header's (§4).
+  const roots = computePartitionRoots(cache.topics, privateLog)
+  for (const p of new Set([...Object.keys(roots), ...Object.keys(cache.historyDigests), ...Object.keys(header.partitions)])) {
+    const claimed = header.partitions[p]
+    if (claimed === undefined) return false
+    if ((roots[p] ?? null) !== claimed.stateRoot || (cache.historyDigests[p] ?? null) !== claimed.historyDigest) return false
+  }
+  return true
+}
+
+/**
+ * The checkpoint evidence that attests `header`, given the records the log's `$admission` policy
+ * verified out of `header.evidence` (e.g. `evaluateAdmission(...).verifiedEvidence`, or a blind
+ * host's `replayBlindHostControl({ evidence: header.evidence }).admission.verifiedEvidence`).
+ * Returns the attesting record when the last embedded record is verified and its checkpoint is
+ * exactly this frontier (`stateRoot`, `historyDigest`, `seenOpsRoot`, covered op set), else null.
+ */
+export async function snapshotEvidence(header: SnapshotBundleHeader, verified: readonly AdmissionEvidence[]): Promise<AdmissionEvidence | null> {
+  const target = header.evidence.at(-1)
+  if (target === undefined) return null
+  const targetDigest = await evidenceDigest(target)
+  let isVerified = false
+  for (const ev of verified) if (ev === target || await evidenceDigest(ev) === targetDigest) { isVerified = true; break }
+  if (!isVerified) return null
+  const p = target.payload as Partial<AdmissionCheckpointPayload> | null
+  if (p === null || typeof p !== 'object' || p.logId !== header.logId || !Array.isArray(p.inclusions)) return null
+  if (p.stateRoot !== header.stateRoot || p.historyDigest !== header.historyDigest || p.seenOpsRoot !== header.seenOpsRoot) return null
+  if (p.includedSetDigest !== header.ops.digest) return null
+  const ids: string[] = []
+  for (const item of p.inclusions) {
+    const opId = (item as { readonly opId?: unknown } | null)?.opId
+    if (typeof opId !== 'string') return null
+    ids.push(opId)
+  }
+  return computeIncludedSetDigest(ids) === header.ops.digest ? target : null
+}
+
+/** Op refs of a checkpoint's inclusions (the `ops` an admission evaluator receives). */
+export function checkpointInclusionRefs(evidence: AdmissionEvidence): { readonly opId: string; readonly author: string; readonly authorTimestampMs: bigint; readonly visibility: 'public' }[] {
+  const p = evidence.payload as Partial<AdmissionCheckpointPayload> | null
+  if (p === null || typeof p !== 'object' || !Array.isArray(p.inclusions)) return []
+  const out: { readonly opId: string; readonly author: string; readonly authorTimestampMs: bigint; readonly visibility: 'public' }[] = []
+  for (const item of p.inclusions as readonly unknown[]) {
+    const i = item as Partial<{ readonly opId: unknown; readonly author: unknown; readonly authorTimestampMs: unknown }> | null
+    if (i === null || typeof i.opId !== 'string' || typeof i.author !== 'string') continue
+    const ts = i.authorTimestampMs
+    if (typeof ts !== 'bigint' && typeof ts !== 'number') continue
+    out.push({ opId: i.opId, author: i.author, authorTimestampMs: BigInt(ts), visibility: 'public' })
+  }
+  return out
 }

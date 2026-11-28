@@ -1,5 +1,5 @@
 import { execNpmSync } from './lib/npm-cli.mjs';
-// Verify the Chronolog v2 zero-native-build archive as a normal npm consumer (including offline reopen + SQLite-CAS + native RTC).
+// Verify the Chronolog zero-native-build archive as a normal npm consumer (including offline reopen + SQLite-CAS + native RTC).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -41,7 +41,7 @@ for (const [file, digest] of Object.entries(proof.sha256)) {
 // Verify browser bundling of passive browser/worker/index entrypoints
 const bundle = await build({
   absWorkingDir: consumer,
-  entryPoints: ['browser', 'worker', 'webrtc', 'websocket', 'tendriller'].map(name => join(packageRoot, name + '.mjs')),
+  entryPoints: ['index', 'browser', 'worker', 'webrtc', 'websocket', 'kernel', 'mirror'].map(name => join(packageRoot, name + '.mjs')),
   outdir: join(output, 'browser'),
   platform: 'browser',
   bundle: true,

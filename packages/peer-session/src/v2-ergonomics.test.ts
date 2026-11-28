@@ -73,7 +73,7 @@ describe('Chronolog v2 ergonomics & platform upgrades', () => {
     }
   })
 
-  it('supports blockedAuthors moderation in openMembers and unified session.permissions() summary', async () => {
+  it('supports blockedAuthors moderation in openMembers and unified session.admission.roster() summary', async () => {
     const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const spammer = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const created = await createLogGenesis({
@@ -104,7 +104,7 @@ describe('Chronolog v2 ergonomics & platform upgrades', () => {
     const sAdmin = await createApplicationSession({ device: admin, genesis: created.genesisBytes, casNodes: created.casNodes })
     const sSpam = await createApplicationSession({ device: spammer, genesis: created.genesisBytes, casNodes: created.casNodes })
     try {
-      const p0 = sAdmin.permissions()
+      const p0 = sAdmin.admission.roster()
       expect(p0.mode).toBe('open')
       expect(p0.openReaders).toBe(true)
       expect(p0.openWriters).toBe(true)
@@ -118,7 +118,7 @@ describe('Chronolog v2 ergonomics & platform upgrades', () => {
         updates: [{ topic: '$admission', input: { action: 'blockAuthor', publicKey: spammer.identity.publicKey, reason: 'spam' } }],
       })
       expect((await blk.materialized()).outcome).toBe('accepted')
-      expect(sAdmin.permissions().blockedAuthors).toEqual([spammer.identity.publicKey])
+      expect(sAdmin.admission.roster().blockedAuthors).toEqual([spammer.identity.publicKey])
       expect(sAdmin.isBlockedAuthor(spammer.identity.publicKey)).toBe(true)
       expect(sAdmin.isWriter(spammer.identity.publicKey)).toBe(false)
 
@@ -240,13 +240,13 @@ describe('Chronolog v2 ergonomics & platform upgrades', () => {
           yield full.subarray(off, Math.min(total, off + 25_000))
         }
       }
-      const privRef = await session.content.putStream(chunkGen(), {
+      const privRef = await session.content.put(chunkGen(), {
         visibility: 'private',
         mediaType: 'application/octet-stream',
         totalBytes: total,
       })
       const streamedOut: Uint8Array[] = []
-      for await (const chunk of session.content.readStream(privRef)) streamedOut.push(chunk)
+      for await (const chunk of session.content.get(privRef, { stream: true })) streamedOut.push(chunk)
       const reassembled = new Uint8Array(streamedOut.reduce((s, c) => s + c.byteLength, 0))
       let pos = 0
       for (const c of streamedOut) { reassembled.set(c, pos); pos += c.byteLength }

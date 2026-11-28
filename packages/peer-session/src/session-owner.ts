@@ -17,7 +17,7 @@ import { APPLICATION_OWNER_PROTOCOL, type OwnerRequest } from './worker-applicat
 import { OWNER_FORWARDED_MAX_ARGS, OWNER_FORWARDED_METHODS, invokeForwardedOwnerMethod, isForwardedOwnerMethod, type OwnerMethodSpec } from './owner-methods.js'
 import type { ApplicationReadView } from './session-types.js'
 import type { ContentUpload } from './content.js'
-import { CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, type BlobGetOptions } from './content-bytes.js'
+import { CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, isPrivateContentReference, type BlobGetOptions } from './content-bytes.js'
 import type { ApplicationWorkerEndpoint } from './worker-transport.js'
 
 interface SignalStream { readonly iterator: AsyncIterator<EphemeralSignal>; readonly lifetime: AbortController; pending: Promise<IteratorResult<EphemeralSignal>> | null; busy: boolean }
@@ -156,10 +156,13 @@ export function createApplicationOwner(session: ApplicationSession, options: App
         if (method === 'upload.discard') { const id = String(args[0]), upload = uploads.get(id) ?? completedUploads.get(id); uploads.delete(id); completedUploads.delete(id); await upload?.discard(); return null }
         check(!suspended, 'ENDPOINT_SUSPENDED')
         const raw = (): void => check(effective.rawSubmit ?? effective.commands === undefined, 'ENDPOINT_RAW_SUBMIT_FORBIDDEN')
+        const rawSql = (): void => check(effective.rawSql ?? effective.queries === undefined, 'ENDPOINT_RAW_SQL_FORBIDDEN')
+        const rawQuery = (): void => check(effective.queries === undefined, 'ENDPOINT_QUERY_FORBIDDEN')
 
         if (isForwardedOwnerMethod(method)) {
           const spec: OwnerMethodSpec = OWNER_FORWARDED_METHODS[method]
           allow(spec.capability); if (spec.raw === true) raw()
+          if (method === 'topic' || method === 'queryAsOf' || method === 'simulate') rawQuery()
           check(args.length <= OWNER_FORWARDED_MAX_ARGS, 'ENDPOINT_REQUEST_INVALID')
           active(request)
           return invokeForwardedOwnerMethod(session, method, args)
@@ -185,14 +188,14 @@ export function createApplicationOwner(session: ApplicationSession, options: App
           return session.query(name, args[1], { signal: request.signal })
         }
         if (method === 'sqlBranch.open') {
-          allow('queries'); check(branches.size < 4, 'ENDPOINT_BRANCH_LIMIT')
+          allow('queries'); rawSql(); check(branches.size < 4, 'ENDPOINT_BRANCH_LIMIT')
           const branch = await session.forkSql(String(args[0]))
           const id = crypto.randomUUID()
           branches.set(id, branch)
           return { id, topic: branch.topic, baseRoot: branch.baseRoot }
         }
         if (method === 'sqlBranch.exec' || method === 'sqlBranch.query' || method === 'sqlBranch.commit' || method === 'sqlBranch.diff' || method === 'sqlBranch.toProposal') {
-          allow('queries')
+          allow('queries'); rawSql()
           const br = branches.get(String(args[0])); check(br !== undefined, 'SQL_BRANCH_CLOSED')
           if (method === 'sqlBranch.exec') return br.exec(String(args[1]), (args[2] ?? []) as readonly JsonValue[], args[3] as Parameters<SqlBranch['exec']>[2])
           if (method === 'sqlBranch.query') return br.query(String(args[1]), (args[2] ?? []) as readonly JsonValue[])
@@ -227,8 +230,13 @@ export function createApplicationOwner(session: ApplicationSession, options: App
         }
         if (method === 'view.topic' || method === 'view.query' || method === 'view.events') {
           const view = views.get(String(args[0])); check(view !== undefined, 'ENDPOINT_VIEW_STALE')
-          if (method === 'view.topic') { allow('queries'); return view.topic(String(args[1])) }
-          if (method === 'view.query') { allow('queries'); return view.query(String(args[1]), args[2] as JsonValue) }
+          if (method === 'view.topic') { allow('queries'); rawQuery(); return view.topic(String(args[1])) }
+          if (method === 'view.query') {
+            allow('queries')
+            const qName = String(args[1])
+            check(effective.queries === undefined || effective.queries.includes(qName), 'ENDPOINT_QUERY_FORBIDDEN')
+            return view.query(qName, args[2] as JsonValue)
+          }
           allow('events'); return view.readEvents(args[1] as Parameters<ApplicationReadView['readEvents']>[0])
         }
         if (method === 'operation.retry') { allow('operations'); const operation = await session.operations.retry(String(args[0])); return { id: operation.id, operationId: operation.operationId } }
@@ -269,7 +277,8 @@ export function createApplicationOwner(session: ApplicationSession, options: App
         if (method === 'content.openRead') {
           allow('content'); check(readers.size < 4, 'ENDPOINT_READER_LIMIT')
           const id = crypto.randomUUID(), owned = new AbortController()
-          const iterator = session.content.read(args[0] as Parameters<ApplicationSession['content']['read']>[0], { signal: AbortSignal.any([owned.signal, lifetime.signal]) })[Symbol.asyncIterator]()
+          check(isPrivateContentReference(args[0]), 'CONTENT_REFERENCE_INVALID')
+          const iterator = session.content.get(args[0], { stream: true, signal: AbortSignal.any([owned.signal, lifetime.signal]) })[Symbol.asyncIterator]()
           readers.set(id, { iterator, lifetime: owned, busy: false }); return id
         }
         if (method === 'content.next') {
@@ -283,8 +292,9 @@ export function createApplicationOwner(session: ApplicationSession, options: App
             check(next.value.length <= 65536, 'CONTENT_CHUNK_LIMIT'); return next.value
           } finally { request.signal.removeEventListener('abort', abort); reader.busy = false }
         }
-        if (method === 'content.hasBlob') { allow('content'); return session.content.hasBlob(String(args[0])) }
-        if (method === 'content.deleteBlob') { allow('content'); return session.content.deleteBlob(String(args[0])) }
+        if (method === 'content.has') { allow('content'); check(isPrivateContentReference(args[0]), 'CONTENT_REFERENCE_INVALID'); return session.content.has(args[0]) }
+        if (method === 'content.hasBlob') { allow('content'); return session.content.has(String(args[0])) }
+        if (method === 'content.deleteBlob') { allow('content'); return session.content.discard(String(args[0])) }
         if (method === 'content.blobOpenWrite') {
           allow('content'); check(blobWrites.size < 4, 'ENDPOINT_UPLOAD_LIMIT')
           const totalBytes = Number(args[0])
@@ -307,7 +317,8 @@ export function createApplicationOwner(session: ApplicationSession, options: App
             const chunk = write.chunks[index]; check(chunk !== undefined, 'CONTENT_INCOMPLETE')
             assembled.set(chunk, index * CONTENT_CHUNK_BYTES)
           }
-          return session.content.putBlob(assembled, { signal: request.signal })
+          const stored = await session.content.put(assembled, { visibility: 'public', signal: request.signal })
+          return { hash: stored.hash, bytes: stored.bytes }
         }
         if (method === 'content.blobCommitPrivate') {
           allow('content'); const id = String(args[0]), write = blobWrites.get(id); check(write !== undefined, 'CONTENT_UPLOAD_UNKNOWN')
@@ -328,7 +339,7 @@ export function createApplicationOwner(session: ApplicationSession, options: App
         if (method === 'content.blobOpenRead') {
           allow('content'); check(blobReads.size < 4, 'ENDPOINT_READER_LIMIT')
           const rawOptions = (args[1] ?? {}) as Omit<BlobGetOptions, 'signal'>
-          const bytes = await session.content.getBlob(String(args[0]), { ...rawOptions, signal: request.signal })
+          const bytes = await session.content.get(String(args[0]), { ...rawOptions, signal: request.signal })
           if (bytes === null) return null
           const id = crypto.randomUUID()
           blobReads.set(id, { bytes, offset: 0 })

@@ -50,6 +50,7 @@ export class MemoryBytesStore implements BytesStore {
   readonly #values = new Map<string, Uint8Array>()
   readonly #changelog: BytesStoreChange[] = []
   #seq = 0
+  #changelogFloor = 0
   readonly #quotaBytes: number
   readonly #maxValueBytes: number
   #usedBytes = 0
@@ -62,7 +63,10 @@ export class MemoryBytesStore implements BytesStore {
   }
   #recordChange(key: string, deleted: boolean): void {
     this.#changelog.push({ seq: ++this.#seq, key, deleted })
-    if (this.#changelog.length > 16_384) this.#changelog.splice(0, this.#changelog.length - 8_192)
+    if (this.#changelog.length > 16_384) {
+      const removed = this.#changelog.splice(0, this.#changelog.length - 8_192)
+      if (removed.length > 0) this.#changelogFloor = removed[removed.length - 1]!.seq
+    }
   }
   async get(key: string): Promise<Uint8Array | null> { return this.#values.get(key)?.slice() ?? null }
   async put(key: string, bytes: Uint8Array): Promise<void> {
@@ -129,7 +133,10 @@ export class MemoryBytesStore implements BytesStore {
     for (const [key, value] of snapshot) yield { key, value: value.slice() }
   }
   async latestChangeSeq(): Promise<number> { return this.#seq }
-  async readChangesSince(afterSeq: number): Promise<{ readonly latestSeq: number; readonly changes: readonly BytesStoreChange[] }> {
+  async readChangesSince(afterSeq: number): Promise<{ readonly latestSeq: number; readonly changes: readonly BytesStoreChange[]; readonly reset?: boolean }> {
+    if (afterSeq < this.#changelogFloor) {
+      return { latestSeq: this.#seq, changes: [], reset: true }
+    }
     return {
       latestSeq: this.#seq,
       changes: this.#changelog.filter(c => c.seq > afterSeq),

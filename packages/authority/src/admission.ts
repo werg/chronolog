@@ -28,7 +28,7 @@ export interface AdmissionCheckpointPayload {
  * Protocol-agnostic external admission evidence handed to the log's state-defined
  * `$admission.admit(state, { ops, evidence, pinnedFrontier }, ctx)` function.
  *
- * Chronolog does not hardcode consensus or finality kinds in the protocol:
+ * Chronolog does not hardcode consensus or history-admission kinds in the protocol:
  * `kind` and `data` are interpreted deterministically by the log's own `$admission` module.
  */
 export interface AdmissionEvidence {

@@ -13,10 +13,12 @@ import {
 import type { ApplicationChange, ApplicationEventOptions, ApplicationReadView, CommandOptions, MaterializedRevision, SessionStatus, WaitOptions } from './session-types.js'
 import type { ApplicationSubmission, MaterializedOperation, OperationInspection, RetentionEvidence } from './operation.js'
 import type { ContentReference, ContentUpload, ContentRetention } from './content.js'
+import type { ApplicationContent } from './content.js'
 import {
-  CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, isPrivateContentReference, isPublicBlobReference, putContentBytes, readContentBytes,
-  type BlobGetOptions, type BlobInfo, type BlobPutOptions, type BlobReference,
-  type ContentGetOptions, type ContentPutBytesOptions, type ContentPutOptions, type ContentReadBytesOptions,
+  CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_CONTENT_BYTES, collectContentChunks, isPrivateContentReference, isPublicBlobReference,
+  putContentBytes, putContentChunks, readContentBytes,
+  type BlobGetOptions, type BlobInfo, type BlobReference,
+  type ContentGetOptions, type ContentPutInput, type ContentPutOptions,
 } from './content-bytes.js'
 
 export interface WorkerSqlBranch {
@@ -271,109 +273,131 @@ export class WorkerApplicationSession {
         discard: () => this.request('upload.discard', [id]),
       }
     },
-    read: (reference: ContentReference, options: { readonly signal?: AbortSignal } = {}): AsyncIterable<Uint8Array> => {
-      const session = this
-      return {
-        async *[Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
-          const id = await session.request<string>('content.openRead', [reference], options)
-          try {
-            while (true) {
-              const chunk = await session.request<Uint8Array | null>('content.next', [id], options)
-              if (chunk === null) return
-              yield chunk
-            }
-          } finally { void session.request('content.cancel', [id]).catch(() => undefined) }
-        },
-      }
-    },
-    putBytes: (bytes: Uint8Array, options?: ContentPutBytesOptions): Promise<ContentReference> => putContentBytes(this.content, bytes, options),
-    readBytes: (reference: ContentReference, options: ContentReadBytesOptions): Promise<Uint8Array> => readContentBytes(this.content, reference, options),
     retain: (reference: ContentReference, options: { readonly signal?: AbortSignal } = {}): Promise<ContentRetention> => this.request('content.retain', [reference], options),
     retention: (reference: ContentReference, options: { readonly signal?: AbortSignal } = {}): Promise<readonly ContentRetention[]> => this.request('content.retention', [reference], options),
     retained: (reference: ContentReference): Promise<readonly ContentRetention[]> => this.request('content.retained', [reference]),
-    discard: (reference: ContentReference): Promise<void> => this.request('content.discard', [reference]),
-    putBlob: async (bytes: Uint8Array, options: BlobPutOptions = {}): Promise<BlobInfo> => {
-      if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_BLOB_BYTES) throw new Error('CONTENT_RANGE_INVALID')
-      const reqOptions = options.signal === undefined ? {} : { signal: options.signal }
-      const id = await this.request<string>('content.blobOpenWrite', [bytes.byteLength], reqOptions)
+    /** Same contract as `ApplicationContent.put`. */
+    put: ((input: ContentPutInput, options: ContentPutOptions = {}): Promise<BlobReference> => this.#putContent(input, options)) as ApplicationContent['put'],
+    /** Same contract as `ApplicationContent.get`. */
+    get: ((target: BlobReference | string, options: ContentGetOptions & { readonly stream?: boolean } = {}): Promise<Uint8Array | null> | AsyncIterable<Uint8Array> => {
+      const { stream, ...rest } = options
+      return stream === true ? this.#streamContent(target, rest) : this.#getContent(target, rest)
+    }) as ApplicationContent['get'],
+    has: (target: BlobReference | string): Promise<boolean> => isPrivateContentReference(target)
+      ? this.request('content.has', [target])
+      : this.request('content.hasBlob', [typeof target === 'string' ? target : target.hash]),
+    discard: (target: BlobReference | string): Promise<void> => isPrivateContentReference(target)
+      ? this.request('content.discard', [target])
+      : this.request('content.deleteBlob', [typeof target === 'string' ? target : target.hash]),
+  }
+
+  #readContent(reference: ContentReference, options: { readonly signal?: AbortSignal } = {}): AsyncIterable<Uint8Array> {
+    const session = this
+    return {
+      async *[Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+        const id = await session.request<string>('content.openRead', [reference], options)
+        try {
+          while (true) {
+            const chunk = await session.request<Uint8Array | null>('content.next', [id], options)
+            if (chunk === null) return
+            yield chunk
+          }
+        } finally { void session.request('content.cancel', [id]).catch(() => undefined) }
+      },
+    }
+  }
+
+  /** Upload bytes chunk by chunk to the owner, then commit them with `commit` (`content.blobCommitWrite` / `...Private`). */
+  async #uploadBlob<T>(bytes: Uint8Array, commit: (id: string) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_BLOB_BYTES) throw new Error('CONTENT_RANGE_INVALID')
+    const reqOptions = signal === undefined ? {} : { signal }
+    const id = await this.request<string>('content.blobOpenWrite', [bytes.byteLength], reqOptions)
+    try {
+      for (let offset = 0; offset < bytes.byteLength; offset += CONTENT_CHUNK_BYTES) {
+        const chunk = Uint8Array.from(bytes.subarray(offset, Math.min(bytes.byteLength, offset + CONTENT_CHUNK_BYTES)))
+        await this.request('content.blobWriteChunk', [id, offset / CONTENT_CHUNK_BYTES, chunk], reqOptions)
+      }
+      return await commit(id)
+    } catch (error) {
+      void this.request('content.blobAbortWrite', [id]).catch(() => undefined)
+      throw error
+    }
+  }
+
+  async #getBlob(hash: string, options: BlobGetOptions = {}): Promise<Uint8Array | null> {
+    const { signal, ...rest } = options
+    const reqOptions = signal === undefined ? {} : { signal }
+    const opened = await this.request<{ readonly id: string; readonly bytes: number } | null>('content.blobOpenRead', [hash, rest], reqOptions)
+    if (opened === null) return null
+    const result = new Uint8Array(opened.bytes)
+    let offset = 0
+    try {
+      while (offset < opened.bytes) {
+        const chunk = await this.request<Uint8Array | null>('content.blobNextChunk', [opened.id], reqOptions)
+        if (chunk === null) break
+        if (!(chunk instanceof Uint8Array) || chunk.byteLength === 0 || offset + chunk.byteLength > opened.bytes) throw new Error('CONTENT_CHUNK_SIZE_INVALID')
+        result.set(chunk, offset)
+        offset += chunk.byteLength
+      }
+      if (offset !== opened.bytes) throw new Error('CONTENT_INCOMPLETE')
+      return result
+    } finally {
+      void this.request('content.blobCloseRead', [opened.id]).catch(() => undefined)
+    }
+  }
+
+  async #putContent(input: ContentPutInput, options: ContentPutOptions): Promise<BlobReference> {
+    const visibility = options.visibility ?? 'private'
+    const mediaType = options.mediaType ?? 'application/octet-stream'
+    const signal = options.signal
+    let bytes: Uint8Array
+    if (input instanceof Uint8Array) {
+      bytes = input
+    } else if (visibility === 'private' && options.totalBytes !== undefined && options.deduplicate !== true) {
+      return putContentChunks(this.content, input, options.totalBytes, { mediaType, ...(signal === undefined ? {} : { signal }) })
+    } else {
+      bytes = await collectContentChunks(input, visibility === 'public' ? MAX_BLOB_BYTES : MAX_CONTENT_BYTES, signal)
+    }
+    if (visibility === 'public') {
+      const info = await this.#uploadBlob(bytes, id => this.request<BlobInfo>('content.blobCommitWrite', [id], signal === undefined ? {} : { signal }), signal)
+      return { profile: 'chronolog-blob-v2', visibility: 'public', hash: info.hash, bytes: info.bytes, mediaType }
+    }
+    if (options.deduplicate === true) {
+      return this.#uploadBlob(bytes, id => this.request<ContentReference>('content.blobCommitPrivate', [id, mediaType], signal === undefined ? {} : { signal }), signal)
+    }
+    return putContentBytes(this.content, bytes, { mediaType, ...(signal === undefined ? {} : { signal }) })
+  }
+
+  async #getContent(target: BlobReference | string, options: ContentGetOptions): Promise<Uint8Array | null> {
+    if (typeof target === 'string') return this.#getBlob(target, options)
+    if (isPublicBlobReference(target)) {
+      return this.#getBlob(target.hash, { ...options, expectedBytes: options.expectedBytes ?? target.bytes })
+    }
+    if (isPrivateContentReference(target)) {
       try {
-        for (let offset = 0; offset < bytes.byteLength; offset += CONTENT_CHUNK_BYTES) {
-          const chunk = Uint8Array.from(bytes.subarray(offset, Math.min(bytes.byteLength, offset + CONTENT_CHUNK_BYTES)))
-          await this.request('content.blobWriteChunk', [id, offset / CONTENT_CHUNK_BYTES, chunk], reqOptions)
-        }
-        return await this.request<BlobInfo>('content.blobCommitWrite', [id], reqOptions)
+        return await readContentBytes({ read: (ref, opts) => this.#readContent(ref, opts) }, target, {
+          maxBytes: options.maxBytes ?? target.bytes,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        })
       } catch (error) {
-        void this.request('content.blobAbortWrite', [id]).catch(() => undefined)
+        if (error instanceof Error && (error.message === 'CONTENT_MANIFEST_MISSING' || error.message === 'CONTENT_CHUNK_MISSING')) {
+          return null
+        }
         throw error
       }
-    },
-    getBlob: async (hash: string, options: BlobGetOptions = {}): Promise<Uint8Array | null> => {
-      const { signal, ...rest } = options
-      const reqOptions = signal === undefined ? {} : { signal }
-      const opened = await this.request<{ readonly id: string; readonly bytes: number } | null>('content.blobOpenRead', [hash, rest], reqOptions)
-      if (opened === null) return null
-      const result = new Uint8Array(opened.bytes)
-      let offset = 0
-      try {
-        while (offset < opened.bytes) {
-          const chunk = await this.request<Uint8Array | null>('content.blobNextChunk', [opened.id], reqOptions)
-          if (chunk === null) break
-          if (!(chunk instanceof Uint8Array) || chunk.byteLength === 0 || offset + chunk.byteLength > opened.bytes) throw new Error('CONTENT_CHUNK_SIZE_INVALID')
-          result.set(chunk, offset)
-          offset += chunk.byteLength
-        }
-        if (offset !== opened.bytes) throw new Error('CONTENT_INCOMPLETE')
-        return result
-      } finally {
-        void this.request('content.blobCloseRead', [opened.id]).catch(() => undefined)
-      }
-    },
-    hasBlob: (hash: string): Promise<boolean> => this.request('content.hasBlob', [hash]),
-    deleteBlob: (hash: string): Promise<void> => this.request('content.deleteBlob', [hash]),
-    put: async (bytes: Uint8Array, options: ContentPutOptions = {}): Promise<BlobReference> => {
-      const visibility = options.visibility ?? 'private'
-      const mediaType = options.mediaType ?? 'application/octet-stream'
-      if (visibility === 'public') {
-        const info = await this.content.putBlob(bytes, options.signal === undefined ? {} : { signal: options.signal })
-        return { profile: 'chronolog-blob-v2', visibility: 'public', hash: info.hash, bytes: info.bytes, mediaType }
-      }
-      if (options.deduplicate === true) {
-        if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_BLOB_BYTES) throw new Error('CONTENT_RANGE_INVALID')
-        const reqOptions = options.signal === undefined ? {} : { signal: options.signal }
-        const id = await this.request<string>('content.blobOpenWrite', [bytes.byteLength], reqOptions)
-        try {
-          for (let offset = 0; offset < bytes.byteLength; offset += CONTENT_CHUNK_BYTES) {
-            const chunk = Uint8Array.from(bytes.subarray(offset, Math.min(bytes.byteLength, offset + CONTENT_CHUNK_BYTES)))
-            await this.request('content.blobWriteChunk', [id, offset / CONTENT_CHUNK_BYTES, chunk], reqOptions)
-          }
-          return await this.request<ContentReference>('content.blobCommitPrivate', [id, mediaType], reqOptions)
-        } catch (error) {
-          void this.request('content.blobAbortWrite', [id]).catch(() => undefined)
-          throw error
-        }
-      }
-      return this.content.putBytes(bytes, { mediaType, ...(options.signal === undefined ? {} : { signal: options.signal }) })
-    },
-    get: async (target: BlobReference | string, options: ContentGetOptions = {}): Promise<Uint8Array | null> => {
-      if (typeof target === 'string') return this.content.getBlob(target, options)
-      if (isPublicBlobReference(target)) {
-        return this.content.getBlob(target.hash, { ...options, expectedBytes: options.expectedBytes ?? target.bytes })
-      }
-      if (isPrivateContentReference(target)) {
-        try {
-          return await this.content.readBytes(target, {
-            maxBytes: options.maxBytes ?? target.bytes,
-            ...(options.signal === undefined ? {} : { signal: options.signal }),
-          })
-        } catch (error) {
-          if (error instanceof Error && (error.message === 'CONTENT_MANIFEST_MISSING' || error.message === 'CONTENT_CHUNK_MISSING')) {
-            return null
-          }
-          throw error
-        }
-      }
-      throw new Error('CONTENT_REFERENCE_INVALID')
-    },
+    }
+    throw new Error('CONTENT_REFERENCE_INVALID')
+  }
+
+  async *#streamContent(target: BlobReference | string, options: ContentGetOptions): AsyncIterable<Uint8Array> {
+    if (isPrivateContentReference(target)) {
+      if (options.maxBytes !== undefined && target.bytes > options.maxBytes) throw new Error('CONTENT_READ_LIMIT_EXCEEDED')
+      yield* this.#readContent(target, options.signal === undefined ? {} : { signal: options.signal })
+      return
+    }
+    const bytes = await this.#getContent(target, options)
+    if (bytes === null) throw new Error('CONTENT_BLOB_MISSING')
+    for (let offset = 0; offset < bytes.byteLength; offset += CONTENT_CHUNK_BYTES) yield bytes.subarray(offset, Math.min(bytes.byteLength, offset + CONTENT_CHUNK_BYTES))
   }
 
   #detach(error: unknown): void {

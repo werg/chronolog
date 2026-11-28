@@ -371,6 +371,11 @@ export function computePartitionRoots(topics: Readonly<Record<string, JsonValue>
   return Object.fromEntries(partitionRootsOf(privateLog, topics, computeTopicHashes(topics)))
 }
 
+/** Combined state root over per-partition state roots (CRDT contract §4 `stateRoot`). */
+export function combineStateRoots(roots: Readonly<Record<string, string>> | ReadonlyMap<string, string>): string {
+  return combineRoots('state', roots instanceof Map ? roots : new Map(Object.entries(roots)))
+}
+
 /** Combined history digest over per-partition rolling digests (CRDT contract §4 `historyDigest`). */
 export function combineHistoryDigests(digests: Readonly<Record<string, string>> | ReadonlyMap<string, string>): string {
   return combineRoots('history', digests instanceof Map ? digests : new Map(Object.entries(digests)))
@@ -1056,7 +1061,7 @@ export class TopicKernel {
   }
 
   /**
-   * Bootstrap kernel state directly from a verified FinalityCheckpoint snapshot.
+   * Bootstrap kernel state directly from a verified admission checkpoint snapshot.
    * Restores topics, seenOpsRoot (consumed handles), and the per-partition rolling history digests
    * (which must combine to `historyDigest`) so subsequent suffix replay produces identical stateRoot
    * AND revision.digest.

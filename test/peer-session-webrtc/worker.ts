@@ -92,7 +92,7 @@ endpoint.addEventListener('message', event => {
       case 'content': {
         const reference = input.reference!, bytes = new Uint8Array(reference.bytes)
         let offset = 0
-        for await (const chunk of session!.content.read(reference, { signal: AbortSignal.timeout(30_000) })) {
+        for await (const chunk of session!.content.get(reference, { stream: true, signal: AbortSignal.timeout(30_000) })) {
           bytes.set(chunk, offset); offset += chunk.length
         }
         if (offset !== bytes.length) throw new Error('AUTHORED_RTC_CONTENT_LENGTH')

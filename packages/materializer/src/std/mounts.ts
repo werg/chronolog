@@ -45,7 +45,10 @@ export const verifiedMounts = {
     }
 
     if (action === 'update') {
-      const prev = cur.mounts[name] || null;
+      if (name === '__proto__' || name === 'constructor' || name === 'prototype') {
+        return { ok: false, code: 'invalid_mount_name' };
+      }
+      const prev = Object.prototype.hasOwnProperty.call(cur.mounts, name) ? cur.mounts[name] : null;
       const logId = typeof input.logId === 'string' ? input.logId : (prev ? prev.logId : '');
       const stateRoot = typeof input.stateRoot === 'string' ? input.stateRoot : '';
       const topics = input.topics && typeof input.topics === 'object' && !Array.isArray(input.topics) ? input.topics : null;
@@ -53,7 +56,8 @@ export const verifiedMounts = {
         return { ok: false, code: 'invalid_mount_snapshot' };
       }
       if (prev && prev.logId !== logId) return { ok: false, code: 'mount_log_id_mismatch' };
-      const trustedSigners = Array.isArray(input.trustedSigners) && isAdmin(ctx, tx.author)
+      const authorIsAdmin = isAdmin(ctx, tx.author);
+      const trustedSigners = Array.isArray(input.trustedSigners) && authorIsAdmin
         ? Array.from(new Set(input.trustedSigners.filter(k => typeof k === 'string' && HEX32.test(k)))).sort()
         : (prev && Array.isArray(prev.trustedSigners) ? prev.trustedSigners : []);
 
@@ -61,6 +65,9 @@ export const verifiedMounts = {
       if (typeof input.signer === 'string' && typeof input.signature === 'string') {
         if (!HEX32.test(input.signer) || !HEX64.test(input.signature)) {
           return { ok: false, code: 'invalid_mount_signature' };
+        }
+        if (!authorIsAdmin && (!prev || trustedSigners.length === 0 || !trustedSigners.includes(input.signer))) {
+          return { ok: false, code: 'untrusted_mount_signer' };
         }
         if (trustedSigners.length > 0 && !trustedSigners.includes(input.signer)) {
           return { ok: false, code: 'untrusted_mount_signer' };
@@ -70,7 +77,7 @@ export const verifiedMounts = {
           return { ok: false, code: 'mount_signature_failed' };
         }
         attestedBy = input.signer;
-      } else if (!isAdmin(ctx, tx.author)) {
+      } else if (!authorIsAdmin) {
         return { ok: false, code: 'mount_authorization_required' };
       }
 

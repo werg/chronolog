@@ -46,7 +46,7 @@ export function defineReducer(spec) {
         }
       }
       if (entry && typeof entry.requiredScope === 'string') {
-        if (!ctx.can('scope', tx.author, { scope: entry.requiredScope })) {
+        if (!ctx.can('scope:' + entry.requiredScope, tx.author)) {
           return { ok: false, code: 'scope_required', detail: entry.requiredScope };
         }
       }

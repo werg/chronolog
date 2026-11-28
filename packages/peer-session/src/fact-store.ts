@@ -1,0 +1,814 @@
+/**
+ * FactStore: the facts one replica holds for one log — public operations, encrypted envelopes,
+ * admission evidence, retention receipts and own `local-pending` operations — with their
+ * persistence under `v2/<logId>/`, the sync-v3 reconciliation id sets, the facts-delta feed and
+ * the trusted-op-id set (ops this replica verified or authored itself).
+ *
+ * It owns ingest (peer merges and store hydration), the `local-pending` lifecycle (authored
+ * offline, rewrapped on rotation, settled once a remote member retains the op) and envelope
+ * decryption; it never touches kernels. `ApplicationSession` decides when to materialize.
+ */
+import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes } from '@chronolog/canonical'
+import { decryptEpochPayload } from '@chronolog/crypto'
+import { writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
+import {
+  ANONYMOUS_AUTHOR,
+  decodeEncryptedEnvelope,
+  decodeSignedOperation,
+  decodeTrustedEncryptedEnvelope,
+  decodeTrustedOperationCore,
+  decodeTrustedSignedOperation,
+  encryptedEnvelopeDigest,
+  envelopeAad,
+  operationIdDigest,
+  verifySignedOperation,
+  type EncryptedOperationEnvelope,
+  type OperationCore,
+  type OperationVisibility,
+  type SignedOperation,
+} from '@chronolog/protocol'
+import {
+  check,
+  decodeRecord,
+  encodeRecord,
+  evidenceDigest,
+  recordDigest,
+  signRecord,
+  verifyRecord,
+  type AdmissionEvidence,
+  type SigningIdentity,
+} from '@chronolog/authority'
+import type { KernelOperationInput } from '@chronolog/materializer'
+import { FactIdSet } from './reconcile.js'
+import { DEFAULT_KEY_GROUP } from './key-store.js'
+import type { RetentionEvidence } from './operation.js'
+import type {
+  FactScope,
+  FactsDelta,
+  LocalPendingOp,
+  SessionFacts,
+  StoredEncryptedEnvelope,
+  StoredPublicOp,
+} from './session-model.js'
+
+/** Upper bound on op ids one retention receipt may cover (senders batch at most 1024). */
+const MAX_RETENTION_ITEMS = 4096
+const HEX32 = /^[0-9a-f]{64}$/u
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
+/** Map that mirrors its keys into a reconciliation id set and reports additions (with their source). */
+class FactMap<V> extends Map<string, V> {
+  #source: string | undefined
+  constructor(readonly ids: FactIdSet, readonly onAdd: (key: string, source: string | undefined) => void) { super() }
+  override set(key: string, value: V): this {
+    if (this.ids !== undefined && !super.has(key)) { this.ids.add(key); this.onAdd(key, this.#source) }
+    return super.set(key, value)
+  }
+  /** Insert a fact delivered by peer link `source` (synchronous, so concurrent local writes are never mis-tagged). */
+  setFrom(key: string, value: V, source: string | undefined): this {
+    this.#source = source
+    try { return this.set(key, value) } finally { this.#source = undefined }
+  }
+  override delete(key: string): boolean {
+    this.ids.delete(key)
+    return super.delete(key)
+  }
+  override clear(): void {
+    this.ids.clear()
+    super.clear()
+  }
+}
+
+/** Envelope map that also indexes the op ids it holds (an op can sit in several rewrapped envelopes). */
+class EnvelopeFactMap extends FactMap<StoredEncryptedEnvelope> {
+  readonly #opIds = new Map<string, number>()
+  holdsOp(opId: string): boolean { return this.#opIds.has(opId) }
+  override set(key: string, value: StoredEncryptedEnvelope): this {
+    if (!this.has(key)) {
+      const opId = bytesToHex(value.envelope.opId)
+      this.#opIds.set(opId, (this.#opIds.get(opId) ?? 0) + 1)
+    }
+    return super.set(key, value)
+  }
+  override delete(key: string): boolean {
+    const value = this.get(key)
+    if (value !== undefined) {
+      const opId = bytesToHex(value.envelope.opId)
+      const count = (this.#opIds.get(opId) ?? 1) - 1
+      if (count <= 0) this.#opIds.delete(opId)
+      else this.#opIds.set(opId, count)
+    }
+    return super.delete(key)
+  }
+  override clear(): void {
+    this.#opIds.clear()
+    super.clear()
+  }
+}
+
+/** Binary local-pending record: CBOR [1, signed op bytes, envelope digest, epoch, epoch-key commitment]. */
+function encodeLocalPending(raw: Uint8Array, envelopeDigest: string, epoch: number, commitment: string): Uint8Array {
+  return encodeCanonicalCbor([1n, raw, hexToBytes(envelopeDigest), BigInt(epoch), hexToBytes(commitment)])
+}
+
+function decodeLocalPending(bytes: Uint8Array): { readonly raw: Uint8Array; readonly envelopeDigest: string; readonly epoch: number; readonly commitment: string } {
+  const value = decodeCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
+  check(Array.isArray(value) && value.length === 5 && value[0] === 1n && value[1] instanceof Uint8Array &&
+    value[2] instanceof Uint8Array && value[2].length === 32 && typeof value[3] === 'bigint' &&
+    value[4] instanceof Uint8Array && value[4].length === 32, 'LOCAL_PENDING_INVALID')
+  const [, raw, digest, epoch, commitment] = value as unknown as readonly [bigint, Uint8Array, Uint8Array, bigint, Uint8Array]
+  return { raw, envelopeDigest: bytesToHex(digest), epoch: Number(epoch), commitment: bytesToHex(commitment) }
+}
+
+export interface FactStoreOptions {
+  readonly store: BytesStore
+  /** Store key prefix of the log (`v2/<logId>`). */
+  readonly prefix: string
+  readonly logId: string
+  readonly applicationId: string
+  readonly identity: SigningIdentity
+  readonly storageId: string
+  readonly maxOperations: number
+}
+
+/** Result of merging a batch of peer facts. */
+export interface FactIngestResult {
+  /** New ops or evidence: the replica must rematerialize. */
+  readonly materialize: boolean
+  /** Anything new (also retention receipts): listeners must hear about it. */
+  readonly changed: boolean
+  /** Own ops a remote member newly retained (candidates for `settleLocalPending`). */
+  readonly retainedOpIds: readonly string[]
+}
+
+export class FactStore {
+  readonly #store: BytesStore
+  readonly #prefix: string
+  readonly #logId: string
+  readonly #applicationId: string
+  readonly #identity: SigningIdentity
+  readonly #storageId: string
+  readonly #maxOperations: number
+
+  readonly #publicIds = new FactIdSet()
+  readonly #privateIds = new FactIdSet()
+  #pendingDelta: { scope: FactScope; id: string; source?: string }[] = []
+  readonly #publicOps = new FactMap<StoredPublicOp>(this.#publicIds, (id, source) => this.#recordDelta('public', id, source))
+  readonly #envelopes = new EnvelopeFactMap(this.#privateIds, (id, source) => this.#recordDelta('private', id, source))
+  readonly #evidence = new FactMap<AdmissionEvidence>(this.#publicIds, (id, source) => this.#recordDelta('public', id, source))
+  readonly #undecrypted = new Set<string>()
+  readonly #localPending = new Map<string, LocalPendingOp>()
+  readonly #retentions = new Map<string, Map<string, RetentionEvidence>>()
+  /**
+   * Op ids this replica already verified (signature + id) before folding them into a sealed local
+   * cache, plus ops it authored. Trust shortcut on cold open: an envelope re-read from the device's
+   * own store whose decrypted op id is in this set skips Ed25519 re-verification.
+   */
+  readonly #trustedOpIds = new Set<string>()
+  /** Stable kernel input objects per op (lets the kernel memoize id/validation work by identity). */
+  readonly #kernelInputs = new Map<string, KernelOperationInput>()
+  /** operationId -> opId for ops authored by this identity (O(1) inspect by caller-chosen id). */
+  readonly #ownOperationIds = new Map<string, string>()
+  /** `${visibility}\0${operationId}` -> opId for ops authored by this identity (submit idempotency). */
+  readonly #ownOpsByIdempotencyKey = new Map<string, string>()
+  readonly #listeners = new Set<(delta: FactsDelta) => void>()
+
+  constructor(options: FactStoreOptions) {
+    this.#store = options.store
+    this.#prefix = options.prefix
+    this.#logId = options.logId
+    this.#applicationId = options.applicationId
+    this.#identity = options.identity
+    this.#storageId = options.storageId
+    this.#maxOperations = options.maxOperations
+  }
+
+  // ---- delta feed ----
+
+  #recordDelta(scope: FactScope, id: string, source: string | undefined): void {
+    this.#pendingDelta.push(source === undefined ? { scope, id } : { scope, id, source })
+  }
+
+  /** Forget additions recorded so far (facts loaded from local storage are not news to any peer). */
+  clearDelta(): void { this.#pendingDelta = [] }
+
+  /** Notify listeners of every fact added since the last notification. */
+  emit(): void {
+    const delta: FactsDelta = { items: this.#pendingDelta }
+    this.#pendingDelta = []
+    for (const listener of this.#listeners) {
+      try { listener(delta) } catch { /* isolate observer */ }
+    }
+  }
+
+  onFacts(listener: (delta: FactsDelta) => void): () => void {
+    this.#listeners.add(listener)
+    return () => { this.#listeners.delete(listener) }
+  }
+
+  // ---- reads ----
+
+  /** Reconciliation id set for a sync-v3 scope (live view; do not mutate). */
+  ids(scope: FactScope): FactIdSet {
+    return scope === 'public' ? this.#publicIds : this.#privateIds
+  }
+
+  get publicOpCount(): number { return this.#publicOps.size }
+  get envelopeCount(): number { return this.#envelopes.size }
+  get evidenceCount(): number { return this.#evidence.size }
+  get localPendingCount(): number { return this.#localPending.size }
+  get undecryptedCount(): number { return this.#undecrypted.size }
+
+  evidenceList(): AdmissionEvidence[] { return [...this.#evidence.values()] }
+
+  publicOpsRaw(): Uint8Array[] { return [...this.#publicOps.values()].map(v => v.raw.slice()) }
+
+  envelopesRaw(): Uint8Array[] { return [...this.#envelopes.values()].map(v => v.raw.slice()) }
+
+  retentionList(): RetentionEvidence[] {
+    const out: RetentionEvidence[] = []
+    for (const byPeer of this.#retentions.values()) for (const ev of byPeer.values()) out.push(ev)
+    return out
+  }
+
+  /** Envelope digests this replica holds for each op of `opIds` (several when an op was rewrapped). */
+  envelopeDigestsOf(opIds: Iterable<string>): string[] {
+    const wanted = new Set(opIds)
+    const out: string[] = []
+    for (const [digest, entry] of this.#envelopes) if (wanted.has(bytesToHex(entry.envelope.opId))) out.push(digest)
+    return out.sort()
+  }
+
+  /** Accepted envelopes per `(group, epoch)` key `${group}\0${epoch}`. */
+  envelopeEpochCounts(): Map<string, number> {
+    const counts = new Map<string, number>()
+    for (const entry of this.#envelopes.values()) {
+      const key = `${entry.envelope.group ?? DEFAULT_KEY_GROUP}\0${entry.envelope.epoch}`
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
+    return counts
+  }
+
+  /** Earliest authoring time an op may take so it sorts after every referenced op this replica holds. */
+  causalFloorMs(referencedOpIds: Iterable<string>): bigint {
+    let floor = 0n
+    for (const refId of referencedOpIds) {
+      const pub = this.#publicOps.get(refId)
+      if (pub !== undefined && pub.core.authorTimestampMs + 1n > floor) floor = pub.core.authorTimestampMs + 1n
+      for (const enc of this.#envelopes.values()) {
+        const dec = enc.decrypted
+        if (dec !== undefined && dec.opId === refId && dec.core.authorTimestampMs + 1n > floor) floor = dec.core.authorTimestampMs + 1n
+      }
+    }
+    return floor
+  }
+
+  /** Op id of an op this identity authored with `(visibility, operationId)`, if any. */
+  ownOpId(visibility: OperationVisibility, operationId: string): string | undefined {
+    return this.#ownOpsByIdempotencyKey.get(`${visibility}\0${operationId}`)
+  }
+
+  /** Locate an op by op id, envelope digest or (own) operation id. */
+  lookup(idOrOperationId: string): { readonly opId: string; readonly core: OperationCore } | null {
+    const self = this.#identity.publicKey
+    const pub = this.#publicOps.get(idOrOperationId)
+    if (pub !== undefined) return { opId: idOrOperationId, core: pub.core }
+    const known = this.#kernelInputs.get(idOrOperationId) ?? this.#kernelInputs.get(this.#ownOperationIds.get(idOrOperationId) ?? '')
+    if (known !== undefined) return { opId: bytesToHex(known.opId), core: known.core }
+    for (const [k, v] of this.#publicOps) {
+      if (v.core.operationId === idOrOperationId && bytesToHex(v.core.author) === self) return { opId: k, core: v.core }
+    }
+    const byDigest = this.#envelopes.get(idOrOperationId)
+    if (byDigest?.decrypted !== undefined) return { opId: byDigest.decrypted.opId, core: byDigest.decrypted.core }
+    for (const entry of this.#envelopes.values()) {
+      if (entry.decrypted?.opId === idOrOperationId) return { opId: entry.decrypted.opId, core: entry.decrypted.core }
+      if (entry.decrypted?.core.operationId === idOrOperationId && bytesToHex(entry.decrypted.core.author) === self) {
+        return { opId: entry.decrypted.opId, core: entry.decrypted.core }
+      }
+    }
+    const pend = this.#localPending.get(idOrOperationId)
+    if (pend !== undefined) return { opId: idOrOperationId, core: pend.core }
+    for (const [k, v] of this.#localPending) if (v.core.operationId === idOrOperationId) return { opId: k, core: v.core }
+    return null
+  }
+
+  /** True when this replica durably holds the op (as a public op or inside an encrypted envelope). */
+  holdsOp(opId: string): boolean {
+    return this.#publicOps.has(opId) || this.#envelopes.holdsOp(opId)
+  }
+
+  /** Retention receipts other members signed for `opId` (this device's own excluded). */
+  remoteRetentions(opId: string): RetentionEvidence[] {
+    return [...(this.#retentions.get(opId)?.values() ?? [])]
+      .filter(r => r.signer !== this.#identity.publicKey && r.payload.storageId !== this.#storageId)
+  }
+
+  isRetained(opId: string): boolean {
+    const ret = this.#retentions.get(opId)
+    return ret !== undefined && ret.size > 0
+  }
+
+  /** Raw facts for the given ids of one scope (unknown ids are skipped), in canonical order. */
+  exportById(scope: FactScope, ids: readonly string[]): SessionFacts {
+    // Emit in canonical order (author timestamp first) so a receiver merging batch by batch appends
+    // at its tip instead of replaying a suffix per batch. Undecryptable envelopes go last.
+    const ops: { ts: bigint; raw: Uint8Array }[] = [], evidence: AdmissionEvidence[] = []
+    const LAST = 1n << 62n
+    for (const id of ids) {
+      if (scope === 'private') {
+        const env = this.#envelopes.get(id)
+        if (env !== undefined) ops.push({ ts: env.decrypted?.core.authorTimestampMs ?? LAST, raw: env.raw })
+        continue
+      }
+      const op = this.#publicOps.get(id)
+      if (op !== undefined) { ops.push({ ts: op.core.authorTimestampMs, raw: op.raw }); continue }
+      const ev = this.#evidence.get(id)
+      if (ev !== undefined) evidence.push(ev)
+    }
+    ops.sort((a, b) => a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0)
+    const raws = ops.map(op => op.raw)
+    return { publicOps: scope === 'public' ? raws : [], encryptedEnvelopes: scope === 'private' ? raws : [], casNodes: [], retentions: [], evidence }
+  }
+
+  /**
+   * Op ids authored by `author` that this replica holds durably and has not signed its own
+   * retention receipt for (used after reconciliation to attest ops received out-of-band).
+   */
+  unreceiptedOpIdsByAuthor(author: string, includePrivate: boolean): string[] {
+    const self = this.#identity.publicKey
+    const ids: string[] = []
+    for (const [opId, op] of this.#publicOps) {
+      if (bytesToHex(op.core.author) === author && this.#retentions.get(opId)?.get(self) === undefined) ids.push(opId)
+    }
+    if (includePrivate) {
+      for (const env of this.#envelopes.values()) {
+        const envAuthor = env.decrypted !== undefined ? bytesToHex(env.decrypted.core.author) : bytesToHex(env.envelope.author)
+        if (envAuthor !== author) continue
+        const opId = bytesToHex(env.envelope.opId)
+        if (this.#retentions.get(opId)?.get(self) === undefined) ids.push(opId)
+      }
+    }
+    return ids
+  }
+
+  // ---- kernel inputs ----
+
+  #kernelInput(opId: string, core: OperationCore, envelope?: { readonly group: string; readonly epoch: number }): KernelOperationInput {
+    let input = this.#kernelInputs.get(opId)
+    const group = envelope?.group
+    const epoch = envelope?.epoch
+    if (input === undefined || input.core !== core || input.group !== group || input.epoch !== epoch) {
+      input = { opId: hexToBytes(opId), core, verified: true, ...(envelope === undefined ? {} : { group: envelope.group, epoch: envelope.epoch }) }
+      this.#kernelInputs.set(opId, input)
+      if (bytesToHex(core.author) === this.#identity.publicKey) {
+        this.#ownOperationIds.set(core.operationId, opId)
+        this.#ownOpsByIdempotencyKey.set(`${core.visibility}\0${core.operationId}`, opId)
+      }
+    }
+    return input
+  }
+
+  /** Kernel inputs of every public op, in insertion order. */
+  publicInputs(): KernelOperationInput[] {
+    const out: KernelOperationInput[] = []
+    for (const [opId, entry] of this.#publicOps) out.push(this.#kernelInput(opId, entry.core))
+    return out
+  }
+
+  /** Kernel inputs of every public op plus (unless `publicOnly`) every decrypted encrypted op. */
+  kernelInputs(publicOnly: boolean): Map<string, KernelOperationInput> {
+    const byOpId = new Map<string, KernelOperationInput>()
+    for (const [opId, entry] of this.#publicOps) byOpId.set(opId, this.#kernelInput(opId, entry.core))
+    if (publicOnly) return byOpId
+    // An op held under several envelopes (offline rewrap) counts against the lowest epoch it was
+    // sealed under, so the group's `policy.maxOpsPerEpoch` input never depends on arrival order.
+    const chosen = new Map<string, { readonly core: OperationCore; readonly group: string; readonly epoch: number }>()
+    for (const entry of this.#envelopes.values()) {
+      if (entry.decrypted === undefined) continue
+      const opId = entry.decrypted.opId
+      if (byOpId.has(opId)) continue
+      const prev = chosen.get(opId)
+      if (prev === undefined || entry.envelope.epoch < prev.epoch) {
+        chosen.set(opId, { core: entry.decrypted.core, group: entry.envelope.group ?? DEFAULT_KEY_GROUP, epoch: entry.envelope.epoch })
+      }
+    }
+    for (const [opId, c] of chosen) byOpId.set(opId, this.#kernelInput(opId, c.core, { group: c.group, epoch: c.epoch }))
+    return byOpId
+  }
+
+  // ---- trusted op ids ----
+
+  trust(opIds: Iterable<string>): void { for (const id of opIds) this.#trustedOpIds.add(id) }
+
+  // ---- local authoring ----
+
+  /** Durably store a public op this identity authored. */
+  async addOwnPublicOp(opId: string, raw: Uint8Array, signed: SignedOperation, core: OperationCore): Promise<void> {
+    await this.#store.put(`${this.#prefix}/public-op/${opId}`, raw, { durability: 'strict' })
+    this.#publicOps.set(opId, { raw, signed, core })
+    this.#ownOpsByIdempotencyKey.set(`${core.visibility}\0${core.operationId}`, opId)
+  }
+
+  /** Durably store an encrypted op this identity authored: its envelope plus its `local-pending` record. */
+  async addOwnEncryptedOp(input: {
+    readonly opId: string
+    readonly raw: Uint8Array
+    readonly signed: SignedOperation
+    readonly core: OperationCore
+    readonly envelope: EncryptedOperationEnvelope
+    readonly envelopeBytes: Uint8Array
+    readonly envelopeDigest: string
+    readonly epoch: number
+    readonly commitment: string
+  }): Promise<void> {
+    // One atomic multi-key write: the envelope and its pending record land together.
+    await writeBytesMany(this.#store, [
+      { key: `${this.#prefix}/enc-env/${input.envelopeDigest}`, value: input.envelopeBytes },
+      { key: `${this.#prefix}/local-pending/${input.opId}`, value: encodeLocalPending(input.raw, input.envelopeDigest, input.epoch, input.commitment) },
+    ], { durability: 'strict' })
+    this.#ownOpsByIdempotencyKey.set(`${input.core.visibility}\0${input.core.operationId}`, input.opId)
+    this.#envelopes.set(input.envelopeDigest, {
+      digest: input.envelopeDigest,
+      raw: input.envelopeBytes,
+      envelope: input.envelope,
+      decrypted: { opId: input.opId, signed: input.signed, core: input.core },
+    })
+    this.#localPending.set(input.opId, {
+      raw: input.raw,
+      signed: input.signed,
+      core: input.core,
+      currentEnvelopeDigest: input.envelopeDigest,
+      currentEpoch: input.epoch,
+      currentCommitment: input.commitment,
+    })
+  }
+
+  /** Own encrypted ops no remote member has retained yet. */
+  pendingLocalOps(): IterableIterator<[string, Readonly<LocalPendingOp>]> {
+    return this.#localPending.entries()
+  }
+
+  /**
+   * Replace a pending op's envelope with one sealed under a newer epoch (reconnect rewrapping). The
+   * superseded envelope is dropped unless a remote member already retained the op.
+   */
+  async rewrapPending(opId: string, next: {
+    readonly envelope: EncryptedOperationEnvelope
+    readonly envelopeBytes: Uint8Array
+    readonly envelopeDigest: string
+    readonly epoch: number
+    readonly commitment: string
+  }): Promise<void> {
+    const pending = this.#localPending.get(opId)
+    if (pending === undefined) return
+    const oldRetentions = this.#retentions.get(opId)
+    const oldRetainedRemotely = oldRetentions !== undefined && [...oldRetentions.values()].some(r => r.signer !== this.#identity.publicKey)
+    if (!oldRetainedRemotely && this.#envelopes.has(pending.currentEnvelopeDigest)) {
+      this.#envelopes.delete(pending.currentEnvelopeDigest)
+      await this.#store.delete?.(`${this.#prefix}/enc-env/${pending.currentEnvelopeDigest}`)
+    }
+    await this.#store.put(`${this.#prefix}/enc-env/${next.envelopeDigest}`, next.envelopeBytes)
+    this.#envelopes.set(next.envelopeDigest, {
+      digest: next.envelopeDigest,
+      raw: next.envelopeBytes,
+      envelope: next.envelope,
+      decrypted: { opId, signed: pending.signed, core: pending.core },
+    })
+    pending.currentEpoch = next.epoch
+    pending.currentEnvelopeDigest = next.envelopeDigest
+    pending.currentCommitment = next.commitment
+    await this.#store.put(`${this.#prefix}/local-pending/${opId}`, encodeLocalPending(pending.raw, next.envelopeDigest, next.epoch, next.commitment))
+  }
+
+  /**
+   * Drop `local-pending` records of own ops that a remote member has retained: they are no longer
+   * pending, so they are neither rewrapped on later rotations nor kept as a second plaintext copy.
+   */
+  async settleLocalPending(isMember: (publicKey: string) => boolean, opIds: Iterable<string> = this.#localPending.keys()): Promise<void> {
+    const settled: string[] = []
+    for (const opId of opIds) {
+      if (!this.#localPending.has(opId)) continue
+      const byPeer = this.#retentions.get(opId)
+      if (byPeer === undefined) continue
+      for (const signer of byPeer.keys()) {
+        if (signer !== this.#identity.publicKey && isMember(signer)) { settled.push(opId); break }
+      }
+    }
+    if (settled.length === 0) return
+    for (const opId of settled) this.#localPending.delete(opId)
+    const keys = settled.map(opId => `${this.#prefix}/local-pending/${opId}`)
+    if (this.#store.deleteMany !== undefined) await this.#store.deleteMany(keys)
+    else for (const key of keys) await this.#store.delete?.(key)
+  }
+
+  // ---- evidence & retention ----
+
+  /** Durably add admission evidence (created locally or supplied by the caller). */
+  async addEvidence(evidence: AdmissionEvidence, extra: readonly BytesStoreEntry[] = []): Promise<string> {
+    const key = await evidenceDigest(evidence)
+    this.#evidence.set(key, evidence)
+    await writeBytesMany(this.#store, [{ key: `${this.#prefix}/evidence/${key}`, value: encodeRecord(evidence) }, ...extra], { durability: 'strict' })
+    return key
+  }
+
+  /** Index a (batch) retention receipt under every op it covers; true if anything was new. */
+  #indexRetention(ev: RetentionEvidence): boolean {
+    let added = false
+    for (const opId of ev.payload.items) {
+      if (typeof opId !== 'string') continue
+      let byPeer = this.#retentions.get(opId)
+      if (byPeer === undefined) { byPeer = new Map(); this.#retentions.set(opId, byPeer) }
+      if (!byPeer.has(ev.signer)) { byPeer.set(ev.signer, ev); added = true }
+    }
+    return added
+  }
+
+  /**
+   * Sign ONE retention receipt covering every newly retained item (sync v3), instead of one
+   * signature, store write and gossip fact per operation. Never signs for ops this replica does
+   * not hold.
+   */
+  async retainMany(opIds: Iterable<string>): Promise<readonly RetentionEvidence[]> {
+    const self = this.#identity.publicKey
+    const held = [...new Set(opIds)].filter(opId => this.holdsOp(opId))
+    const own = (): RetentionEvidence[] => [...new Set(held.map(opId => this.#retentions.get(opId)!.get(self)!))]
+    if (held.length === 0) return []
+    const fresh = held.filter(opId => this.#retentions.get(opId)?.get(self) === undefined)
+    if (fresh.length === 0) return own()
+    const evidence = await signRecord('operation-retention', {
+      applicationId: this.#applicationId,
+      peer: self,
+      storageId: this.#storageId,
+      items: fresh,
+    }, this.#identity)
+    for (const opId of fresh) {
+      let byPeer = this.#retentions.get(opId)
+      if (byPeer === undefined) { byPeer = new Map(); this.#retentions.set(opId, byPeer) }
+      byPeer.set(self, evidence)
+    }
+    await this.#store.put(`${this.#prefix}/retention/${await recordDigest(evidence.payload)}`, encodeRecord(evidence), { durability: 'relaxed' })
+    this.emit()
+    return own()
+  }
+
+  // ---- peer ingest ----
+
+  /**
+   * Verify, persist and index a batch of peer facts (CAS nodes are the caller's). Ops are verified
+   * (signature + id) before they count; envelopes are queued for decryption; retention receipts
+   * from non-members are ignored; evidence is stored for the history policy to judge.
+   */
+  async ingest(facts: SessionFacts, source: string | undefined, isMember: (publicKey: string) => boolean): Promise<FactIngestResult> {
+    const storeBatch: BytesStoreEntry[] = []
+    const stagedPublicOps: { readonly opId: string; readonly entry: StoredPublicOp }[] = []
+    const seenNewPublic = new Set<string>()
+    const stagedEnvelopes: { readonly digest: string; readonly entry: StoredEncryptedEnvelope }[] = []
+    const seenNewEnv = new Set<string>()
+    const stagedRetentions: RetentionEvidence[] = []
+    const stagedEvidence: { readonly key: string; readonly ev: AdmissionEvidence }[] = []
+    const seenNewEvidence = new Set<string>()
+    let projectedOpCount = this.#publicOps.size + this.#envelopes.size
+
+    for (const raw of facts.publicOps ?? []) {
+      const signed = decodeSignedOperation(raw)
+      // Dedupe on the content-derived id before paying for signature verification.
+      if (this.#publicOps.has(bytesToHex(operationIdDigest(signed.coreBytes)))) continue
+      const verified = await verifySignedOperation(signed)
+      if (bytesToHex(verified.core.logId) !== this.#logId) continue
+      if (verified.core.visibility !== 'public') continue
+      const opId = bytesToHex(verified.opId)
+      if (this.#publicOps.has(opId) || seenNewPublic.has(opId)) continue
+      check(projectedOpCount < this.#maxOperations, 'SESSION_OPERATION_LIMIT')
+      projectedOpCount++
+      seenNewPublic.add(opId)
+      const copy = raw.slice()
+      storeBatch.push({ key: `${this.#prefix}/public-op/${opId}`, value: copy })
+      stagedPublicOps.push({ opId, entry: { raw: copy, signed, core: verified.core } })
+    }
+
+    for (const raw of facts.encryptedEnvelopes ?? []) {
+      const digest = bytesToHex(encryptedEnvelopeDigest(raw))
+      if (this.#envelopes.has(digest) || seenNewEnv.has(digest)) continue
+      const envelope = decodeEncryptedEnvelope(raw)
+      if (bytesToHex(envelope.logId) !== this.#logId) continue
+      check(projectedOpCount < this.#maxOperations, 'SESSION_OPERATION_LIMIT')
+      projectedOpCount++
+      seenNewEnv.add(digest)
+      const copy = raw.slice()
+      storeBatch.push({ key: `${this.#prefix}/enc-env/${digest}`, value: copy })
+      stagedEnvelopes.push({ digest, entry: { digest, raw: copy, envelope } })
+    }
+
+    for (const ev of facts.retentions ?? []) {
+      if (ev.payload.applicationId !== this.#applicationId || !Array.isArray(ev.payload.items)) continue
+      if (ev.payload.items.length > MAX_RETENTION_ITEMS || ev.payload.peer !== ev.signer) continue
+      // Receipts from non-members are spam: never verified, persisted or regossiped.
+      if (!isMember(ev.signer)) continue
+      // Verify once per batch receipt, and only if it says something new.
+      if (ev.payload.items.every((opId: string) => this.#retentions.get(opId)?.has(ev.signer) === true)) continue
+      await verifyRecord('operation-retention', ev, ev.signer)
+      stagedRetentions.push(ev)
+      storeBatch.push({ key: `${this.#prefix}/retention/${await recordDigest(ev.payload)}`, value: encodeRecord(ev) })
+    }
+
+    let projectedEvidenceCount = this.#evidence.size
+    for (const ev of facts.evidence ?? []) {
+      if (ev === null || typeof ev !== 'object' || typeof ev.kind !== 'string') continue
+      const payloadLogId = (ev.payload as { readonly logId?: unknown } | null)?.logId
+      if (typeof payloadLogId === 'string' && payloadLogId !== this.#logId) continue
+      const key = await evidenceDigest(ev)
+      if (this.#evidence.has(key) || seenNewEvidence.has(key)) continue
+      check(projectedEvidenceCount < this.#maxOperations, 'SESSION_EVIDENCE_LIMIT')
+      projectedEvidenceCount++
+      seenNewEvidence.add(key)
+      stagedEvidence.push({ key, ev })
+      storeBatch.push({ key: `${this.#prefix}/evidence/${key}`, value: encodeRecord(ev) })
+    }
+
+    for (let i = 0; i < storeBatch.length; i += 128) {
+      await writeBytesMany(this.#store, storeBatch.slice(i, i + 128), { durability: 'relaxed' })
+    }
+
+    let materialize = false, changed = false
+    const retainedOpIds: string[] = []
+    for (const item of stagedPublicOps) {
+      this.#publicOps.setFrom(item.opId, item.entry, source)
+      materialize = changed = true
+    }
+    for (const item of stagedEnvelopes) {
+      this.#envelopes.setFrom(item.digest, item.entry, source)
+      this.#undecrypted.add(item.digest)
+      materialize = changed = true
+    }
+    for (const ev of stagedRetentions) {
+      if (!this.#indexRetention(ev)) continue
+      changed = true
+      if (ev.signer !== this.#identity.publicKey) {
+        for (const opId of ev.payload.items) if (typeof opId === 'string') retainedOpIds.push(opId)
+      }
+    }
+    for (const item of stagedEvidence) {
+      this.#evidence.setFrom(item.key, item.ev, source)
+      materialize = changed = true
+    }
+    return { materialize, changed, retainedOpIds }
+  }
+
+  // ---- store hydration (cold open and multi-tab sync) ----
+
+  /**
+   * Index one persisted fact entry (`rest` is the key below `v2/<logId>/`); `source` tags facts a
+   * sibling tab wrote. Returns true when the entry was new. Keys this store does not own return false.
+   */
+  async ingestStoreEntry(rest: string, value: Uint8Array, source?: string): Promise<boolean> {
+    if (rest.startsWith('public-op/')) {
+      const opId = rest.slice('public-op/'.length)
+      if (this.#publicOps.has(opId) || !HEX32.test(opId)) return false
+      try {
+        // Trust shortcut: public ops in this device's own store were Ed25519-verified and keyed by
+        // their verified op id at ingress, so cold open neither re-hashes nor re-verifies them.
+        const signed = decodeTrustedSignedOperation(value)
+        const core = decodeTrustedOperationCore(signed.coreBytes)
+        if (bytesToHex(core.logId) !== this.#logId || core.visibility !== 'public') return false
+        this.#publicOps.setFrom(opId, { raw: value.slice(), signed, core }, source)
+        return true
+      } catch { return false }
+    }
+    if (rest.startsWith('enc-env/')) {
+      // The store key is the envelope digest this replica computed when it stored the bytes.
+      const digest = rest.slice('enc-env/'.length)
+      if (this.#envelopes.has(digest) || !HEX32.test(digest)) return false
+      try {
+        const envelope = decodeTrustedEncryptedEnvelope(value)
+        if (bytesToHex(envelope.logId) !== this.#logId) return false
+        this.#envelopes.setFrom(digest, { digest, raw: value, envelope, fromStore: true }, source)
+        this.#undecrypted.add(digest)
+        return true
+      } catch { return false }
+    }
+    if (rest.startsWith('local-pending/')) {
+      const opId = rest.slice('local-pending/'.length)
+      if (!HEX32.test(opId) || this.#localPending.has(opId)) return false
+      try {
+        const rec = decodeLocalPending(value)
+        const signed = decodeTrustedSignedOperation(rec.raw)
+        const core = decodeTrustedOperationCore(signed.coreBytes)
+        this.#trustedOpIds.add(opId) // authored and signed by this device
+        this.#localPending.set(opId, {
+          raw: rec.raw,
+          signed,
+          core,
+          currentEnvelopeDigest: rec.envelopeDigest,
+          currentEpoch: rec.epoch,
+          currentCommitment: rec.commitment,
+        })
+        return true
+      } catch { return false }
+    }
+    if (rest.startsWith('retention/')) {
+      try {
+        const ev = decodeRecord<RetentionEvidence>(value)
+        return Array.isArray(ev.payload.items) && this.#indexRetention(ev)
+      } catch { return false }
+    }
+    if (rest.startsWith('evidence/')) {
+      if (this.#evidence.has(rest.slice('evidence/'.length))) return false
+      try {
+        const ev = decodeRecord<AdmissionEvidence>(value)
+        const key = await evidenceDigest(ev)
+        if (this.#evidence.has(key)) return false
+        this.#evidence.setFrom(key, ev, source)
+        return true
+      } catch { return false }
+    }
+    return false
+  }
+
+  /** True when the fact a store key holds (below `v2/<logId>/`) is already in memory. */
+  holdsStoreKey(rest: string): boolean {
+    if (rest.startsWith('public-op/')) return this.#publicOps.has(rest.slice('public-op/'.length))
+    if (rest.startsWith('enc-env/')) return this.#envelopes.has(rest.slice('enc-env/'.length))
+    if (rest.startsWith('local-pending/')) return this.#localPending.has(rest.slice('local-pending/'.length))
+    if (rest.startsWith('evidence/')) return this.#evidence.has(rest.slice('evidence/'.length))
+    return false
+  }
+
+  // ---- decryption ----
+
+  /**
+   * Decrypt and verify queued envelopes. `candidates(group, epoch)` yields the held keys to try (the
+   * on-log commitment first; AES-GCM authenticates the key, so trying several is safe).
+   */
+  async decryptPending(candidates: (group: string, epoch: number) => readonly Uint8Array[]): Promise<void> {
+    if (this.#undecrypted.size === 0) return
+    const work: Promise<void>[] = []
+    for (const digest of [...this.#undecrypted]) {
+      const entry = this.#envelopes.get(digest)
+      if (entry === undefined || entry.decrypted !== undefined) {
+        this.#undecrypted.delete(digest)
+        continue
+      }
+      const group = entry.envelope.group ?? DEFAULT_KEY_GROUP
+      // Own pending ops: the local-pending record already holds the signed plaintext for exactly
+      // this envelope, so there is nothing to decrypt or verify.
+      const pending = this.#localPending.get(bytesToHex(entry.envelope.opId))
+      if (pending !== undefined && pending.currentEnvelopeDigest === digest) {
+        entry.decrypted = { opId: bytesToHex(entry.envelope.opId), signed: pending.signed, core: pending.core }
+        this.#undecrypted.delete(digest)
+        continue
+      }
+      const keys = candidates(group, entry.envelope.epoch)
+      if (keys.length === 0) continue
+      // Decrypt + verify concurrently (WebCrypto runs these off the JS thread where available).
+      work.push(this.#decryptOne(digest, entry, group, keys))
+      if (work.length >= 64) await Promise.all(work.splice(0))
+    }
+    await Promise.all(work)
+  }
+
+  async #decryptOne(digest: string, entry: StoredEncryptedEnvelope, group: string, keys: readonly Uint8Array[]): Promise<void> {
+    try {
+      const aad = envelopeAad(entry.envelope.logId, entry.envelope.opId, entry.envelope.author, group)
+      let plaintext: Uint8Array | undefined
+      for (const epochKey of keys) {
+        try {
+          plaintext = await decryptEpochPayload(epochKey, {
+            epoch: BigInt(entry.envelope.epoch),
+            nonce: entry.envelope.nonce,
+            ciphertext: entry.envelope.ciphertext,
+          }, aad)
+          break
+        } catch { /* next candidate */ }
+      }
+      if (plaintext === undefined) return
+      let verified: { readonly core: OperationCore; readonly opId: Uint8Array }
+      let signed: SignedOperation
+      const trustedId = entry.fromStore === true ? bytesToHex(entry.envelope.opId) : null
+      if (trustedId !== null && this.#trustedOpIds.has(trustedId)) {
+        // Trust shortcut (cold open): this envelope came from our own store and its op id was
+        // verified before. Binding the plaintext to that id (op id = hash of the core bytes)
+        // is enough; the Ed25519 signature over identical core bytes was already checked.
+        signed = decodeTrustedSignedOperation(plaintext)
+        const opId = operationIdDigest(signed.coreBytes)
+        if (bytesToHex(opId) !== trustedId) return
+        verified = { core: decodeTrustedOperationCore(signed.coreBytes), opId }
+      } else {
+        signed = decodeSignedOperation(plaintext)
+        verified = await verifySignedOperation(signed)
+      }
+      if (bytesToHex(verified.core.logId) !== this.#logId) return
+      if (verified.core.visibility !== 'encrypted') return
+      if (!sameBytes(verified.opId, entry.envelope.opId)) return
+      if (!sameBytes(entry.envelope.author, ANONYMOUS_AUTHOR) && !sameBytes(verified.core.author, entry.envelope.author)) return
+      entry.decrypted = { opId: bytesToHex(verified.opId), signed, core: verified.core }
+      this.#undecrypted.delete(digest)
+    } catch {
+      // Cannot decrypt / forged ciphertext — stays undecryptable
+    }
+  }
+}

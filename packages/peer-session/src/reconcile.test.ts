@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { FactIdSet, rangesNeedReply, reconcileRanges, type ReconcileRange } from './reconcile.js'
+import { FactIdSet, rangesNeedReply, reconcileRanges, soleSurplus, type ReconcileRange } from './reconcile.js'
 
 const id = (n: number): string => bytesToHex(sha256Sync(utf8(`fact-${n}`)))
 
@@ -75,6 +75,19 @@ describe('range-fingerprint reconciliation', () => {
     const set = new FactIdSet()
     expect(() => reconcileRanges(set, [{ prefix: 'zz', count: 1, fp: new Uint8Array(16) }])).toThrow('RECONCILE_RANGE_INVALID')
     expect(() => reconcileRanges(set, [{ prefix: 'ab', ids: [id(1)] }])).toThrow('RECONCILE_RANGE_INVALID')
+  })
+
+  it('names a sole surplus id from the fingerprints instead of splitting', () => {
+    const mine = new FactIdSet(), theirs = new FactIdSet()
+    for (let n = 0; n < 5000; n++) { mine.add(id(n)); theirs.add(id(n)) }
+    mine.add(id(9999))
+    expect(soleSurplus(mine, '', mine.summary('').fp, theirs.summary('').fp)).toBe(id(9999))
+    const step = reconcileRanges(mine, [theirs.summary('')])
+    expect(step).toEqual({ reply: [], push: [id(9999)], want: [] })
+    // Two differences cannot be named: ordinary splitting.
+    mine.add(id(10_000))
+    expect(soleSurplus(mine, '', mine.summary('').fp, theirs.summary('').fp)).toBeNull()
+    expect(reconcileRanges(mine, [theirs.summary('')]).reply).toHaveLength(16)
   })
 })
 

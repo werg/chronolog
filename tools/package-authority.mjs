@@ -64,7 +64,7 @@ await writeFile(join(output, 'README.md'), await readFile(join(authorityRoot, 'R
 const files = [...names.flatMap(name => [`${name}.mjs`, `${name}.d.ts`]), 'README.md'];
 await writeFile(join(output, 'package.json'), JSON.stringify({
   name: '@chronolog/authority', version, type: 'module',
-  description: 'Portable Chronolog v2 signed records, application descriptions, and optional finality verification',
+  description: 'Portable Chronolog signed records, application descriptions, and admission-evidence verification',
   exports, files: [...files, 'provenance.json'],
 }, null, 2) + '\n');
 const digest = async name => createHash('sha256').update(await readFile(join(output, name))).digest('hex');

@@ -8,10 +8,9 @@ import { ProtocolError, protocolInvariant } from './errors.js'
 export const DOMAINS = {
   transaction: 'chronolog/transaction-core/v1',
   materializedLog: 'chronolog/materialized-log/v1',
-  celldApplicationInvitation: 'chronolog/celld/application-invitation/v1',
-  celldWorkspacePublication: 'chronolog/celld/workspace-publication/v1',
   publication: 'chronolog/publication/v1',
-  materializedSnapshot: 'chronolog/materialized-snapshot/v3',
+  /** Seal of a snapshot bundle (v4, see `@chronolog/peer-session` snapshot-codec.ts). */
+  snapshotBundle: 'chronolog/snapshot-bundle/v4',
 } as const
 
 export type ProtocolDomain = (typeof DOMAINS)[keyof typeof DOMAINS]

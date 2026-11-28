@@ -117,7 +117,7 @@ describe('actual encrypted content transport qualification', () => {
     const ws = transport === 'websocket-relay' ? await relay() : undefined
     if (ws !== undefined) cleanup.push(() => ws.close())
     const connection = () => ws === undefined ? rtc() : ws.pair()
-    const bytes = payload(CONTENT_CHUNK_BYTES * 3 + 37), reference = await a.content.putBytes(bytes), manifest = (await a.content.source().manifest(reference))!
+    const bytes = payload(CONTENT_CHUNK_BYTES * 3 + 37), reference = await a.content.put(bytes), manifest = (await a.content.source().manifest(reference))!
     const hashes = manifest.chunks.map(chunk => chunk.hash), counts = new Map<string, number>(), casGet = a.cas.get.bind(a.cas)
     const entered = deferred<void>(), gate = deferred<void>()
     let hold = true
@@ -149,7 +149,7 @@ describe('actual encrypted content transport qualification', () => {
     expect(links[0].stats.sentLiveBytes).toBe(sentLive.sentLiveBytes); expect(links[1].stats.receivedLiveBytes).toBe(receivedLive.receivedLiveBytes)
     expect(receivedLive.signalRejections).toEqual({ total: 0, clockSkew: 0, expired: 0, unauthorized: 0, duplicate: 0, capacity: 0 })
     Reflect.set(receivedLive.signalRejections!, 'total', 999); expect(b.diagnostics()[0]!.signalRejections!.total).toBe(0)
-    const read = b.content.read(reference)[Symbol.asyncIterator]()
+    const read = b.content.get(reference, { stream: true })[Symbol.asyncIterator]()
     expect((await read.next()).value).toEqual(bytes.subarray(0, CONTENT_CHUNK_BYTES))
     const interrupted = expect(read.next()).rejects.toThrow()
     await entered.promise
@@ -162,7 +162,7 @@ describe('actual encrypted content transport qualification', () => {
     expect(counts.get(hashes[0]!)).toBe(1)
     links = await connect()
     expect(a.diagnostics()[0]!.connectionId).not.toBe(firstDiagnostics[0]!.connectionId)
-    expect(await b.content.readBytes(reference, { maxBytes: bytes.length })).toEqual(bytes)
+    expect(await b.content.get(reference, { maxBytes: bytes.length })).toEqual(bytes)
     expect(counts.get(hashes[0]!)).toBe(1)
     expect(counts.get(hashes[1]!)).toBe(2)
     const receipts = await a.content.retention(reference)
@@ -172,7 +172,7 @@ describe('actual encrypted content transport qualification', () => {
     expect(await a.content.retained(reference)).toEqual(receipts)
     expect(links.every(link => link.stats.sentBytes > 0 && link.stats.receivedBytes > 0)).toBe(true)
     await Promise.all(links.map(link => link.close()))
-    expect(await b.content.readBytes(reference, { maxBytes: bytes.length })).toEqual(bytes)
+    expect(await b.content.get(reference, { maxBytes: bytes.length })).toEqual(bytes)
     expect(a.diagnostics()).toEqual([]); expect(a.status.connectionRevision).toBe(physicalRevision + 4); expect(a.revision().digest).toBe(applicationRevision)
     if (ws !== undefined) expect(ws.bytes).toBeGreaterThan(bytes.length)
   }, 90_000)

@@ -17,11 +17,11 @@ import { check, decodeRecord, encodeRecord, equalRecord, recordDigest, signRecor
 import {
   CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_CONTENT_BYTES,
   isPublicBlobReference, isPrivateContentReference,
-  putContentBytes, readContentBytes,
+  collectContentChunks, putContentBytes, putContentChunks, readContentBytes,
   type BlobGetOptions, type BlobInfo, type BlobPutOptions, type BlobReference,
   type ContentCacheStats, type ContentGetOptions, type ContentPruneResult,
   type ContentPutBytesOptions, type ContentPutOptions, type ContentReadBytesOptions,
-  type ContentStreamPutOptions,
+  type ContentPutInput, type PublicBlobReference,
 } from './content-bytes.js'
 import { awaitOwnedTask } from './lifetime.js'
 import { ChunkPuller, type ChunkSink, type RangeSource } from './content-pull.js'
@@ -29,8 +29,7 @@ export { CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_BLOB_CHUNKS, isPublicBlobRefer
 export type {
   BlobGetOptions, BlobInfo, BlobPutOptions, BlobReference,
   ContentCacheStats, ContentGetOptions, ContentPruneResult,
-  ContentPutBytesOptions, ContentPutOptions, ContentReadBytesOptions, ContentStreamPutOptions,
-  PublicBlobReference,
+  ContentPutInput, ContentPutOptions, PublicBlobReference,
 } from './content-bytes.js'
 
 export interface ContentAuthority {
@@ -474,7 +473,7 @@ export class ApplicationContent {
       close: () => puller?.close(),
     }
   }
-  async *read(input: ContentReference, options: ContentOptions = {}): AsyncIterable<Uint8Array> {
+  async *#read(input: ContentReference, options: ContentOptions = {}): AsyncIterable<Uint8Array> {
     const reference = this.#reference(input), scope = this.#readScope(reference, options)
     let chunks: ChunkReader | undefined
     try {
@@ -542,8 +541,10 @@ export class ApplicationContent {
     for (const receipt of receipts) await this.verifyRetention(reference, receipt)
     return receipts.filter(receipt => receipt.signer !== this.#options.identity.publicKey && receipt.payload.storageId !== this.#options.storageId)
   }
-  async discard(input: ContentReference): Promise<void> {
-    this.#reader(); const reference = this.#reference(input)
+  /** Drop local content (public blob by hash or reference, or private content) and abort its reads. */
+  async discard(target: BlobReference | string): Promise<void> {
+    if (!isPrivateContentReference(target)) return this.#deleteBlob(typeof target === 'string' ? target : isPublicBlobReference(target) ? target.hash : '')
+    this.#reader(); const reference = this.#reference(target)
     for (const read of this.#reads.get(reference.id) ?? []) read.abort(new Error('CONTENT_DISCARDED'))
     await this.#serial(async () => {
       const manifest = await this.#manifest(reference, this.#lifetime.signal, true)
@@ -621,7 +622,7 @@ export class ApplicationContent {
     return info
   }
   /** Store bytes into unified Merkle-DAG CAS (chronolog-blob/v1) so peers and reducers share one hash space. */
-  async putBlob(input: Uint8Array, options: BlobPutOptions = {}): Promise<BlobInfo> {
+  async #putBlob(input: Uint8Array, options: BlobPutOptions = {}): Promise<BlobInfo> {
     this.#reader()
     check(input instanceof Uint8Array && input.byteLength <= MAX_BLOB_BYTES, 'CONTENT_RANGE_INVALID')
     const signal = options.signal === undefined ? this.#lifetime.signal : AbortSignal.any([this.#lifetime.signal, options.signal])
@@ -629,7 +630,7 @@ export class ApplicationContent {
     const bytes = input.slice()
     return this.#storeLocalBlob(bytes, signal)
   }
-  async hasBlob(hash: string): Promise<boolean> {
+  async #hasBlob(hash: string): Promise<boolean> {
     this.#reader(); check(digest(hash), 'CONTENT_BLOB_INVALID')
     try {
       const data = await readBlobDag(this.#cas, hash, 'public', { maxBytes: MAX_BLOB_BYTES })
@@ -639,7 +640,7 @@ export class ApplicationContent {
     }
   }
   /** Retrieve a CAS chronolog-blob/v1 locally, falling back to connected peers and verifying the CAS root hash. */
-  async getBlob(hash: string, options: BlobGetOptions = {}): Promise<Uint8Array | null> {
+  async #getBlob(hash: string, options: BlobGetOptions = {}): Promise<Uint8Array | null> {
     check(digest(hash), 'CONTENT_BLOB_INVALID')
     const maxBytes = options.maxBytes ?? MAX_BLOB_BYTES
     check(Number.isSafeInteger(maxBytes) && maxBytes >= 0 && maxBytes <= MAX_BLOB_BYTES, 'CONTENT_READ_LIMIT_INVALID')
@@ -698,7 +699,7 @@ export class ApplicationContent {
       return null
     } finally { scope.release() }
   }
-  async deleteBlob(hash: string): Promise<void> {
+  async #deleteBlob(hash: string): Promise<void> {
     this.#reader(); check(digest(hash), 'CONTENT_BLOB_INVALID')
     for (const read of this.#reads.get(`blob:${hash}`) ?? []) read.abort(new Error('CONTENT_DISCARDED'))
     await this.#serial(async () => {
@@ -771,8 +772,10 @@ export class ApplicationContent {
       blobChunks,
     }
   }
-  putBytes(bytes: Uint8Array, options?: ContentPutBytesOptions): Promise<ContentReference> { return putContentBytes(this, bytes, options) }
-  readBytes(reference: ContentReference, options: ContentReadBytesOptions): Promise<Uint8Array> { return readContentBytes(this, reference, options) }
+  #putBytes(bytes: Uint8Array, options?: ContentPutBytesOptions): Promise<ContentReference> { return putContentBytes(this, bytes, options) }
+  #readBytes(reference: ContentReference, options: ContentReadBytesOptions): Promise<Uint8Array> {
+    return readContentBytes({ read: (ref, opts) => this.#read(ref, opts) }, reference, options)
+  }
   /**
    * Keyed-convergent deterministic encryption under the current epoch key:
    * identical plaintext uploaded by different readers in the same epoch produces
@@ -851,65 +854,24 @@ export class ApplicationContent {
     return reference
   }
   /** Stream an async iterable of Uint8Array chunks into private or public lazy-pull content without holding the entire file in memory. */
-  async putStream(
-    chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
-    options: ContentStreamPutOptions = {},
-  ): Promise<BlobReference> {
+  async #putStream(chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>, options: ContentPutOptions = {}): Promise<BlobReference> {
     const visibility = options.visibility ?? 'private'
     const mediaType = options.mediaType ?? 'application/octet-stream'
     const signal = options.signal === undefined ? this.#lifetime.signal : AbortSignal.any([this.#lifetime.signal, options.signal])
     signal.throwIfAborted()
     if (visibility === 'private' && options.totalBytes !== undefined) {
       this.#reader()
-      const total = options.totalBytes
-      check(Number.isSafeInteger(total) && total >= 0 && total <= MAX_CONTENT_BYTES, 'CONTENT_RANGE_INVALID')
-      const upload = await this.stage({ bytes: total, mediaType })
-      let written = 0
-      let chunkIndex = 0
-      let buffer: Uint8Array = new Uint8Array(0)
-      try {
-        for await (const part of chunks) {
-          signal.throwIfAborted()
-          check(part instanceof Uint8Array, 'CONTENT_CHUNK_SIZE_INVALID')
-          if (part.byteLength === 0) continue
-          buffer = buffer.byteLength === 0 ? part.slice() : concatBytes(buffer, part)
-          while (buffer.byteLength >= CONTENT_CHUNK_BYTES) {
-            const slice = buffer.subarray(0, CONTENT_CHUNK_BYTES)
-            await upload.write(chunkIndex++, slice)
-            written += slice.byteLength
-            buffer = buffer.subarray(CONTENT_CHUNK_BYTES)
-          }
-        }
-        if (buffer.byteLength > 0) {
-          await upload.write(chunkIndex++, buffer)
-          written += buffer.byteLength
-        }
-        check(written === total, 'CONTENT_INCOMPLETE')
-        return await upload.commit()
-      } catch (error) {
-        await upload.discard().catch(() => undefined)
-        throw error
-      }
+      return putContentChunks(this, chunks, options.totalBytes, { mediaType, signal })
     }
-    const maxAllowed = visibility === 'public' ? MAX_BLOB_BYTES : MAX_CONTENT_BYTES
-    const parts: Uint8Array[] = []
-    let total = 0
-    for await (const part of chunks) {
-      signal.throwIfAborted()
-      check(part instanceof Uint8Array, 'CONTENT_CHUNK_SIZE_INVALID')
-      total += part.byteLength
-      check(total <= maxAllowed, 'CONTENT_RANGE_INVALID')
-      if (part.byteLength > 0) parts.push(part.slice())
-    }
-    const assembled = parts.length === 0 ? new Uint8Array(0) : concatBytes(...parts)
-    return this.put(assembled, { visibility, mediaType, ...(options.signal === undefined ? {} : { signal: options.signal }) })
+    const assembled = await collectContentChunks(chunks, visibility === 'public' ? MAX_BLOB_BYTES : MAX_CONTENT_BYTES, signal)
+    return this.#putBuffer(assembled, { visibility, mediaType, ...(options.signal === undefined ? {} : { signal: options.signal }) })
   }
   /** Stream verified chunks for either a private ContentReference or a public PublicBlobReference / SHA-256 hash. */
-  async *readStream(target: BlobReference | string, options: ContentGetOptions = {}): AsyncIterable<Uint8Array> {
+  async *#readStream(target: BlobReference | string, options: ContentGetOptions = {}): AsyncIterable<Uint8Array> {
     if (isPrivateContentReference(target)) {
       const ref = this.#reference(target)
       if (options.maxBytes !== undefined) check(ref.bytes <= options.maxBytes, 'CONTENT_READ_LIMIT_EXCEEDED')
-      for await (const chunk of this.read(ref, options.signal === undefined ? {} : { signal: options.signal })) {
+      for await (const chunk of this.#read(ref, options.signal === undefined ? {} : { signal: options.signal })) {
         yield chunk
       }
       return
@@ -917,7 +879,7 @@ export class ApplicationContent {
     const hash = typeof target === 'string' ? target : isPublicBlobReference(target) ? target.hash : ''
     check(digest(hash), 'CONTENT_REFERENCE_INVALID')
     const expectedBytes = options.expectedBytes ?? (isPublicBlobReference(target) ? target.bytes : undefined)
-    const bytes = await this.getBlob(hash, { ...options, ...(expectedBytes === undefined ? {} : { expectedBytes }) })
+    const bytes = await this.#getBlob(hash, { ...options, ...(expectedBytes === undefined ? {} : { expectedBytes }) })
     if (bytes === null) throw new Error('CONTENT_BLOB_MISSING')
     for (let offset = 0; offset < bytes.byteLength; offset += CONTENT_CHUNK_BYTES) {
       yield bytes.subarray(offset, Math.min(bytes.byteLength, offset + CONTENT_CHUNK_BYTES))
@@ -1009,7 +971,7 @@ export class ApplicationContent {
     for (const entry of candidates) {
       if (totalBytes - evictedBytes <= limit) break
       if (entry.kind === 'public') {
-        await this.deleteBlob(entry.key)
+        await this.#deleteBlob(entry.key)
       } else if (entry.reference !== undefined) {
         await this.discard(entry.reference)
       } else {
@@ -1024,35 +986,59 @@ export class ApplicationContent {
       remainingBytes: Math.max(0, totalBytes - evictedBytes),
     }
   }
-  /** Unified lazy-pull blob write: supports both public raw-SHA-256 blobs and private epoch-encrypted blobs. */
-  async put(bytes: Uint8Array, options: ContentPutOptions = {}): Promise<BlobReference> {
+  /**
+   * Store content: a public `chronolog-blob/v1` DAG (`visibility: 'public'`, addressed by its hash)
+   * or private epoch-encrypted content (default; `deduplicate: true` for convergent encryption).
+   * `input` is the bytes, or an (async) iterable of chunks streamed without holding the whole
+   * object when private with `totalBytes`.
+   */
+  put(input: ContentPutInput, options: ContentPutOptions & { readonly visibility: 'public' }): Promise<PublicBlobReference>
+  put(input: ContentPutInput, options?: ContentPutOptions & { readonly visibility?: 'private' }): Promise<ContentReference>
+  put(input: ContentPutInput, options?: ContentPutOptions): Promise<BlobReference>
+  put(input: ContentPutInput, options: ContentPutOptions = {}): Promise<BlobReference> {
+    if (input instanceof Uint8Array) return this.#putBuffer(input, options)
+    check(options.deduplicate !== true || options.visibility === 'public', 'CONTENT_DEDUPLICATE_REQUIRES_BYTES')
+    return this.#putStream(input, options)
+  }
+  async #putBuffer(bytes: Uint8Array, options: ContentPutOptions): Promise<BlobReference> {
     const visibility = options.visibility ?? 'private'
     const mediaType = options.mediaType ?? 'application/octet-stream'
     if (visibility === 'public') {
       check(typeof mediaType === 'string' && mediaType.length > 0 && mediaType.length <= 256 && /^[\x20-\x7e]+$/u.test(mediaType), 'CONTENT_REFERENCE_INVALID')
-      const info = await this.putBlob(bytes, options.signal === undefined ? {} : { signal: options.signal })
+      const info = await this.#putBlob(bytes, options.signal === undefined ? {} : { signal: options.signal })
       return { profile: 'chronolog-blob-v2', visibility: 'public', hash: info.hash, bytes: info.bytes, mediaType }
     }
     const putOpts: ContentPutBytesOptions = {
       mediaType,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     }
-    return options.deduplicate === true ? this.#putPrivateConvergent(bytes, putOpts) : this.putBytes(bytes, putOpts)
+    return options.deduplicate === true ? this.#putPrivateConvergent(bytes, putOpts) : this.#putBytes(bytes, putOpts)
   }
-  /** Unified lazy-pull blob read: accepts a raw SHA-256 hex hash, a PublicBlobReference, or a private ContentReference. */
-  async get(target: BlobReference | string, options: ContentGetOptions = {}): Promise<Uint8Array | null> {
+  /**
+   * Read content by raw SHA-256 blob hash, `PublicBlobReference` or private `ContentReference`,
+   * locally or lazily from attached sources (verified). Resolves null when no source holds it;
+   * with `stream: true`, returns the verified chunks instead (and throws when missing).
+   */
+  get(target: BlobReference | string, options: ContentGetOptions & { readonly stream: true }): AsyncIterable<Uint8Array>
+  get(target: BlobReference | string, options?: ContentGetOptions & { readonly stream?: false }): Promise<Uint8Array | null>
+  get(target: BlobReference | string, options: ContentGetOptions & { readonly stream?: boolean } = {}): Promise<Uint8Array | null> | AsyncIterable<Uint8Array> {
+    const { stream, ...rest } = options
+    if (stream === true) return this.#readStream(target, rest)
+    return this.#getBuffer(target, rest)
+  }
+  async #getBuffer(target: BlobReference | string, options: ContentGetOptions): Promise<Uint8Array | null> {
     if (typeof target === 'string') {
-      return this.getBlob(target, options)
+      return this.#getBlob(target, options)
     }
     if (isPublicBlobReference(target)) {
-      return this.getBlob(target.hash, {
+      return this.#getBlob(target.hash, {
         ...options,
         expectedBytes: options.expectedBytes ?? target.bytes,
       })
     }
     if (isPrivateContentReference(target)) {
       try {
-        return await this.readBytes(target, {
+        return await this.#readBytes(target, {
           maxBytes: options.maxBytes ?? target.bytes,
           ...(options.signal === undefined ? {} : { signal: options.signal }),
         })
@@ -1064,6 +1050,14 @@ export class ApplicationContent {
       }
     }
     throw new Error('CONTENT_REFERENCE_INVALID')
+  }
+  /** True when the public blob (or private content manifest) is held locally. */
+  async has(target: BlobReference | string): Promise<boolean> {
+    if (isPrivateContentReference(target)) {
+      this.#reader()
+      return await this.#options.store.get(`${this.#prefix}/manifest/${this.#reference(target).id}`) !== null
+    }
+    return this.#hasBlob(typeof target === 'string' ? target : isPublicBlobReference(target) ? target.hash : '')
   }
   async close(): Promise<void> { this.#lifetime.abort(new Error('CONTENT_CLOSED')); this.#sources.clear(); await this.#tail }
 }

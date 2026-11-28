@@ -19,6 +19,7 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "test:fuzz": "vitest run packages/canonical/src/cbor.fuzz.test.ts",
+    "test:quickjs-stack": "node tools/test-quickjs-stack.mjs",
     "docs:check": "node tools/check-doc-links.mjs",
     "prepare": "husky",
     "package:signals": "node tools/package-signals.mjs",

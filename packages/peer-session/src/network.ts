@@ -139,7 +139,7 @@ type Message =
   | { readonly kind: 'rtc'; readonly message: RtcSignalMessage }
   /** A replica without history asks for the peer's latest signed (and, on private logs, encrypted) snapshot. */
   | { readonly kind: 'snapshot-want'; readonly requestId: string }
-  /** Snapshot bundle v3 (see snapshot-codec.ts), or null when the peer has none to offer. */
+  /** Snapshot bundle (opaque bytes; see snapshot-codec.ts), or null when the peer has none to offer. */
   | { readonly kind: 'snapshot'; readonly requestId: string; readonly bytes: Uint8Array | null }
 
 /** Physical feed counters only protect framing. Every operation authenticates its own immutable authored order. */
@@ -274,7 +274,9 @@ export async function connectApplicationPeer(session: ApplicationSession, option
     }
     const sendRtc = (rtcMessage: RtcSignalMessage): Promise<void> =>
       wire.send({ kind: 'rtc', message: rtcMessage } satisfies Message, authorizeReader)
-    const polite = session.device.identity.publicKey < peerId
+    const self = session.device.identity.publicKey
+    const peerNonce = hello.value.payload.nonce
+    const polite = self !== peerId ? self < peerId : localNonce < peerNonce
     const rtcSession = options.connection.session
     if (rtcSession !== undefined) {
       inBandRtc = rtcSession.attachInBandSignaling({ polite, send: sendRtc })
@@ -287,6 +289,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       const live = secure.connection.live
       signalRoute = session.signals.attachRoute({
         async trySend(frame: Uint8Array, input: { readonly signal: AbortSignal }) {
+          if (!session.isReader(peerId)) return false
           const accepted = await live.trySend(frame, input)
           if (accepted) sentLiveBytes = Math.min(Number.MAX_SAFE_INTEGER, sentLiveBytes + frame.length)
           return accepted
@@ -321,8 +324,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       },
     })
 
-    const self = session.device.identity.publicKey
-    const initiator = self < peerId
+    const initiator = self !== peerId ? self < peerId : localNonce < peerNonce
     // Ordered outbox: the receive loop never awaits transmission, so two peers bulk-pushing to each
     // other cannot deadlock on full transport buffers. Wire order == post order.
     let outTail: Promise<void> = Promise.resolve()
@@ -483,7 +485,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       if (allowed) void pushIds(scope, step.push)
       if (allowed && step.want.length > 0) {
         const requestId = crypto.randomUUID()
-        if (owner) { wantRequests.set(requestId, roundId); for (const want of step.want) rounds.get(roundId)?.wants.add(want) }
+        if (owner) { wantRequests.set(requestId, roundId); rounds.get(roundId)?.wants.add(requestId) }
         void post({ kind: 'want', requestId, scope, ids: step.want })
       }
       if (owner) {
@@ -512,7 +514,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
         })
         const local = scope === 'private' && !privateAllowed() ? undefined : session.factIds(scope)
         const root: ReconcileRange = local === undefined ? { prefix: '', count: 0, fp: new Uint8Array(16) } : local.summary('')
-        void wire.send({ kind: 'recon', round: id, scope, owner: false, ranges: [root] })
+        void post({ kind: 'recon', round: id, scope, owner: false, ranges: [root] })
           .catch(error => { rounds.get(id)?.reject(error) })
       })
     }
@@ -585,7 +587,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
                 const roundId = wantRequests.get(message.requestId)
                 wantRequests.delete(message.requestId)
                 const round = roundId === undefined ? undefined : rounds.get(roundId)
-                if (round !== undefined) { round.wants.clear(); await maybeFinishRound(roundId!) }
+                if (round !== undefined) { round.wants.delete(message.requestId); await maybeFinishRound(roundId!) }
               }
               if (session.missingCasDependencies().length > 0) void pullMissingCas().catch(() => undefined)
               break

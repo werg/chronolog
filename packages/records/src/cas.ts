@@ -90,10 +90,11 @@ export class ContentAddressedStore {
   readonly #maxChunkBytes: number
   /** `node` is decoded lazily: nodes preloaded on cold open are only decoded when first read. */
   readonly #cache = new Map<string, { readonly encoded: Uint8Array; node: CasNode | null; readonly partitions: Set<CasPartition> }>()
-  readonly #staged = new Map<string, { readonly encoded: Uint8Array; readonly node: CasNode; readonly partition: CasPartition }>()
+  readonly #staged = new Map<string, { readonly encoded: Uint8Array; readonly node: CasNode; readonly partitions: Set<CasPartition> }>()
   readonly #known = new Map<string, Set<CasPartition>>()
   readonly #pinned = new Set<string>()
   #inBatch = false
+  #gcInProgress = false
 
   constructor(options: CasOptions) {
     this.#store = options.store
@@ -191,8 +192,10 @@ export class ContentAddressedStore {
     for (const [hash, item] of this.#staged) {
       if (keepHashes !== undefined && !keepHashes.has(hash)) continue
       const known = this.#known.get(hash)
-      if (known?.has(item.partition)) continue
-      entries.push({ key: this.#key(item.partition, hash), value: item.encoded })
+      for (const partition of item.partitions) {
+        if (known?.has(partition)) continue
+        entries.push({ key: this.#key(partition, hash), value: item.encoded })
+      }
     }
     for (let i = 0; i < entries.length; i += 128) {
       await writeBytesMany(this.#store, entries.slice(i, i + 128), { durability: 'relaxed' })
@@ -200,22 +203,28 @@ export class ContentAddressedStore {
     for (const [hash, item] of this.#staged) {
       if (keepHashes !== undefined && !keepHashes.has(hash)) continue
       const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-      parts.add(item.partition)
+      for (const partition of item.partitions) {
+        parts.add(partition)
+        this.#touchCache(hash, item.encoded, item.node, partition)
+      }
       this.#known.set(hash, parts)
-      this.#touchCache(hash, item.encoded, item.node, item.partition)
     }
     this.#staged.clear()
     this.#inBatch = false
   }
 
-  /** Synchronous put into staged RAM (or cache) for deterministic reducer execution. */
+  /** Synchronous put into staged RAM for deterministic reducer execution (committed on flushBatch()). */
   putSync(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private'): string {
     if (bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
     const encoded = encodeCasNode(bytes, links)
     const hash = hashCasNode(encoded)
+    const existing = this.#staged.get(hash)
+    if (existing !== undefined) {
+      existing.partitions.add(partition)
+      return hash
+    }
     const node: CasNode = { bytes: bytes.slice(), links: [...new Set(links)].sort() }
-    this.#staged.set(hash, { encoded, node, partition })
-    this.#touchCache(hash, encoded, node, partition)
+    this.#staged.set(hash, { encoded, node, partitions: new Set([partition]) })
     return hash
   }
 
@@ -325,7 +334,7 @@ export class ContentAddressedStore {
   getSync(hash: string, allowedPartition: CasPartition | 'any' = 'any'): CasNode | null {
     assertHashHex(hash)
     const staged = this.#staged.get(hash)
-    if (staged !== undefined && (allowedPartition === 'any' || staged.partition === allowedPartition)) {
+    if (staged !== undefined && (allowedPartition === 'any' || staged.partitions.has(allowedPartition))) {
       return { bytes: staged.node.bytes.slice(), links: [...staged.node.links] }
     }
     const cached = this.#cache.get(hash)
@@ -363,7 +372,7 @@ export class ContentAddressedStore {
   async getRaw(hash: string, allowedPartition: CasPartition | 'any' = 'any'): Promise<Uint8Array | null> {
     assertHashHex(hash)
     const staged = this.#staged.get(hash)
-    if (staged !== undefined && (allowedPartition === 'any' || staged.partition === allowedPartition)) {
+    if (staged !== undefined && (allowedPartition === 'any' || staged.partitions.has(allowedPartition))) {
       return staged.encoded.slice()
     }
     const cached = this.#cache.get(hash)
@@ -373,7 +382,10 @@ export class ContentAddressedStore {
     const partitions: readonly CasPartition[] = allowedPartition === 'any' ? ['public', 'private'] : [allowedPartition]
     for (const partition of partitions) {
       const raw = await this.#store.get(this.#key(partition, hash))
-      if (raw !== null) return raw
+      if (raw !== null) {
+        if (hashCasNode(raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
+        return raw
+      }
     }
     return null
   }
@@ -381,7 +393,7 @@ export class ContentAddressedStore {
   hasSync(hash: string, allowedPartition: CasPartition | 'any' = 'any'): boolean {
     if (!HEX32.test(hash)) return false
     const staged = this.#staged.get(hash)
-    if (staged !== undefined && (allowedPartition === 'any' || staged.partition === allowedPartition)) return true
+    if (staged !== undefined && (allowedPartition === 'any' || staged.partitions.has(allowedPartition))) return true
     const cached = this.#cache.get(hash)
     if (cached !== undefined && (allowedPartition === 'any' || cached.partitions.has(allowedPartition))) return true
     const known = this.#known.get(hash)
@@ -398,7 +410,7 @@ export class ContentAddressedStore {
     }
     while (queue.length > 0) {
       const current = queue.pop()!
-      const node = await this.get(current, 'any')
+      const node = await this.get(current, 'any', { cache: false })
       if (node === null) continue
       for (const link of node.links) {
         if (!visited.has(link)) { visited.add(link); queue.push(link) }
@@ -482,61 +494,79 @@ export class ContentAddressedStore {
   /** Delete specific unpinned CAS nodes from a partition (used for lazy-bulk LRU cache eviction). */
   async deleteNodes(hashes: Iterable<string>, partition: CasPartition): Promise<number> {
     if (this.#inBatch) throw new Error('CAS_DELETE_DURING_BATCH')
-    const keys: string[] = []
-    const dropped: string[] = []
+    const toDrop: { readonly key: string; readonly hash: string }[] = []
     for (const hash of hashes) {
       if (!HEX32.test(hash) || this.#pinned.has(hash)) continue
       const parts = this.#known.get(hash)
       if (parts !== undefined && parts.has(partition)) {
-        keys.push(this.#key(partition, hash))
-        dropped.push(hash)
+        toDrop.push({ key: this.#key(partition, hash), hash })
       }
     }
-    if (keys.length === 0) return 0
-    for (let i = 0; i < keys.length; i += 32) {
-      await deleteBytesMany(this.#store, keys.slice(i, i + 32), { durability: 'relaxed' })
-    }
-    for (const hash of dropped) {
-      const parts = this.#known.get(hash)
-      if (parts !== undefined) {
-        parts.delete(partition)
-        if (parts.size === 0) this.#known.delete(hash)
+    if (toDrop.length === 0) return 0
+    let deleted = 0
+    for (let i = 0; i < toDrop.length; i += 32) {
+      const batch = toDrop.slice(i, i + 32)
+      await deleteBytesMany(this.#store, batch.map(b => b.key), { durability: 'relaxed' })
+      for (const item of batch) {
+        const parts = this.#known.get(item.hash)
+        if (parts !== undefined) {
+          parts.delete(partition)
+          if (parts.size === 0) this.#known.delete(item.hash)
+        }
+        const cached = this.#cache.get(item.hash)
+        if (cached !== undefined) {
+          cached.partitions.delete(partition)
+          if (cached.partitions.size === 0) this.#cache.delete(item.hash)
+        }
+        deleted++
       }
-      const cached = this.#cache.get(hash)
-      if (cached !== undefined) {
-        cached.partitions.delete(partition)
-        if (cached.partitions.size === 0) this.#cache.delete(hash)
-      }
     }
-    return dropped.length
+    return deleted
   }
 
   /** Exact local mark-and-sweep GC preserving everything reachable from rootHashes + pinned roots, deleting in yielding batches. */
   async collectGarbage(rootHashes: Iterable<string>): Promise<{ readonly kept: number; readonly deleted: number }> {
     if (this.#inBatch) throw new Error('CAS_GC_DURING_BATCH')
-    const allRoots = new Set<string>(this.#pinned)
-    for (const h of rootHashes) allRoots.add(h)
-    const keep = await this.reachable(allRoots)
-    const keysToDelete: string[] = []
-    const hashesToDrop: string[] = []
-    for (const [hash, partitions] of [...this.#known.entries()]) {
-      if (keep.has(hash)) continue
-      for (const partition of partitions) {
-        keysToDelete.push(this.#key(partition, hash))
+    if (this.#gcInProgress) throw new Error('CAS_GC_ALREADY_ACTIVE')
+    this.#gcInProgress = true
+    try {
+      const allRoots = new Set<string>(this.#pinned)
+      for (const h of rootHashes) allRoots.add(h)
+      const keep = await this.reachable(allRoots)
+      const toDelete: { readonly key: string; readonly hash: string; readonly partition: CasPartition }[] = []
+      for (const [hash, partitions] of [...this.#known.entries()]) {
+        if (keep.has(hash) || this.#pinned.has(hash)) continue
+        for (const partition of partitions) {
+          toDelete.push({ key: this.#key(partition, hash), hash, partition })
+        }
       }
-      hashesToDrop.push(hash)
-    }
-    for (let i = 0; i < keysToDelete.length; i += 32) {
-      await deleteBytesMany(this.#store, keysToDelete.slice(i, i + 32), { durability: 'relaxed' })
-      if (i + 32 < keysToDelete.length) {
-        await new Promise<void>(resolve => setTimeout(resolve, 0))
+      let deleted = 0
+      for (let i = 0; i < toDelete.length; i += 32) {
+        const batch = toDelete.slice(i, i + 32).filter(item => !this.#pinned.has(item.hash) && !this.#staged.has(item.hash))
+        if (batch.length > 0) {
+          await deleteBytesMany(this.#store, batch.map(b => b.key), { durability: 'relaxed' })
+          for (const item of batch) {
+            const parts = this.#known.get(item.hash)
+            if (parts !== undefined) {
+              parts.delete(item.partition)
+              if (parts.size === 0) this.#known.delete(item.hash)
+            }
+            const cached = this.#cache.get(item.hash)
+            if (cached !== undefined) {
+              cached.partitions.delete(item.partition)
+              if (cached.partitions.size === 0) this.#cache.delete(item.hash)
+            }
+            deleted++
+          }
+        }
+        if (i + 32 < toDelete.length) {
+          await new Promise<void>(resolve => setTimeout(resolve, 0))
+        }
       }
+      return { kept: keep.size, deleted }
+    } finally {
+      this.#gcInProgress = false
     }
-    for (const hash of hashesToDrop) {
-      this.#known.delete(hash)
-      this.#cache.delete(hash)
-    }
-    return { kept: keep.size, deleted: keysToDelete.length }
   }
 
   listKnownHashes(partition?: CasPartition): readonly string[] {
@@ -545,7 +575,7 @@ export class ContentAddressedStore {
       if (partition === undefined || parts.has(partition)) out.add(hash)
     }
     for (const [hash, item] of this.#staged) {
-      if (partition === undefined || item.partition === partition) out.add(hash)
+      if (partition === undefined || item.partitions.has(partition)) out.add(hash)
     }
     return [...out].sort()
   }

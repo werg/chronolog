@@ -17,7 +17,6 @@ export async function recordFilename(key: string): Promise<string> {
 }
 
 const RECORD_FORMAT = 2
-const keyEncoder = new TextEncoder()
 const keyDecoder = new TextDecoder('utf-8', { fatal: true })
 let crcTable: Uint32Array | undefined
 
@@ -47,7 +46,7 @@ export function crc32(bytes: Uint8Array): number {
 export function encodeRecordValueSync(key: string, bytes: Uint8Array): Uint8Array {
   assertRecordKey(key)
   if (bytes.length > MAX_RECORD_VALUE_BYTES) throw new Error('BYTES_STORE_VALUE_LIMIT')
-  const keyBytes = keyEncoder.encode(key)
+  const keyBytes = utf8(key)
   if (keyBytes.length > 0xffff) throw new Error('OPFS_KEY_INVALID')
   const raw = new Uint8Array(1 + 2 + keyBytes.length + 4 + bytes.length)
   const view = new DataView(raw.buffer)

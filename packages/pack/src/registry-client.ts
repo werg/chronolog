@@ -203,8 +203,11 @@ export class RegistryClient {
           signer: a.signer,
           signature: a.signature,
         }
-        if (verifyAuditAttestation(signed) && a.verdict === 'approved') {
+        if (verifyAuditAttestation(signed)) {
           if (options.trustedAuditors === undefined || options.trustedAuditors.includes(a.signer)) {
+            if (a.verdict === 'revoked') {
+              throw new Error(`REGISTRY_PACKAGE_REVOKED_BY_AUDITOR:${resolved.pkgRef}:${a.signer}`)
+            }
             auditSigners.add(a.signer)
             verifiedAttestations.push(signed as unknown as JsonValue)
           }

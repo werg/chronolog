@@ -84,16 +84,33 @@ function queryMembersList(members, role) {
   return [];
 }
 
-function checkMembersCapability(members, capability, actor, options) {
+/**
+ * The one capability grammar shared by reducers (\`ctx.can(capability, actor?)\`), SQL
+ * (\`chronolog_can(capability[, actor])\`), sessions (\`session.can\`) and the \`{ kind: 'can' }\`
+ * query: \`'reader' | 'writer' | 'administrator' | 'publisher' | 'member' | 'guardian' | 'scope:<name>'\`.
+ * Returns { capability, scope } or null for anything else.
+ */
+export function parseCapability(raw) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 134) return null;
+  if (raw.startsWith('scope:')) {
+    const scope = raw.slice(6);
+    return scope.length > 0 && scope.length <= 128 ? { capability: 'scope', scope } : null;
+  }
+  return { capability: raw, scope: null };
+}
+
+function checkMembersCapability(members, capabilityString, actor, options) {
+  const parsed = parseCapability(capabilityString);
+  if (!parsed) return false;
   const m = members.find(x => x.publicKey === actor);
   if (!m) return false;
   const atMs = options && Number.isSafeInteger(options.atMs) ? options.atMs : 0;
   if (isMemberExpired(m, atMs)) return false;
+  const capability = parsed.capability;
   if (capability === 'scope') {
     if (m.administrator === true) return true;
-    const scope = options && typeof options.scope === 'string' ? options.scope : '';
-    if (!scope || !Array.isArray(m.scopes)) return false;
-    return m.scopes.includes('*') || m.scopes.includes(scope);
+    if (!Array.isArray(m.scopes)) return false;
+    return m.scopes.includes('*') || m.scopes.includes(parsed.scope);
   }
   if (capability === 'reader') return m.reader === true;
   if (capability === 'writer') return m.writer === true || m.administrator === true;
@@ -204,7 +221,7 @@ function verifyEvidenceForRule(rule, ev, members) {
   if (rule.kind === 'member-quorum') {
     const eligible = new Set(
       typeof rule.scope === 'string'
-        ? members.filter(m => checkMembersCapability(members, 'scope', m.publicKey, { scope: rule.scope })).map(m => m.publicKey)
+        ? members.filter(m => checkMembersCapability(members, 'scope:' + rule.scope, m.publicKey, {})).map(m => m.publicKey)
         : queryMembersList(members, 'administrators'),
     );
     const sigs = Array.isArray(data.signatures) ? data.signatures : [];
@@ -536,7 +553,7 @@ function defaultAuthorizeOp(canFn, state, tx) {
       return { ok: false, code: 'writer_required' };
     }
     if (rule && typeof rule.requiredScope === 'string') {
-      if (!canFn('scope', actor, { atMs, scope: rule.requiredScope })) {
+      if (!canFn('scope:' + rule.requiredScope, actor, { atMs })) {
         return { ok: false, code: 'scope_required', detail: rule.requiredScope };
       }
     }
@@ -778,7 +795,7 @@ export function defineAdmission(model) {
       const cur = model.normalize(state);
       const members = model.members(cur);
       if (input && typeof input === 'object') {
-        if (input.kind === 'can') return canOf(cur, members, input.capability, input.actor, input);
+        if (input.kind === 'can') return canOf(cur, members, input.capability, input.actor, { atMs: input.atMs });
         if (input.kind === 'roster') {
           const roster = rosterOf(cur, members);
           if (typeof input.role === 'string') {

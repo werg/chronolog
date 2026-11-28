@@ -139,11 +139,14 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
     const mod = await factory(wasmConfig)
     let activeFile: MerklePageFile | null = null
     let activeIntrospection: SqliteIntrospectionHooks | undefined
-    /** Deterministic fuel of the open handle: 1 unit per 1000 VDBE opcodes and per 32 KiB of page reads. */
-    let activeFuel: { readonly meter: FuelMeter; readBytes: number; charged: number } | null = null
+    /** Deterministic fuel of the open handle: 1 unit per 1000 VDBE opcodes and per 32 KiB of page I/O. */
+    let activeFuel: { readonly meter: FuelMeter; ioBytes: number; charged: number } | null = null
+    let activeRestore: (() => void) | null = null
     let missingCasError: Error | null = null
     let activeDdl: {
       allow: SqliteDdlAllowlist
+      preExistingTables: Set<string>
+      preExistingViews: Set<string>
       createdTables: Set<string>
       droppedTables: Set<string>
       createdIndexes: Set<string>
@@ -151,17 +154,21 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       droppedViews: Set<string>
     } | null = null
 
+    const chargeIo = (amt: number): boolean => {
+      if (activeFuel === null || amt <= 0) return true
+      activeFuel.ioBytes += amt
+      const due = Math.floor(activeFuel.ioBytes / HOST_BYTES_PER_FUEL)
+      if (due > activeFuel.charged) {
+        try { activeFuel.meter.charge(due - activeFuel.charged) } catch { return false }
+        activeFuel.charged = due
+      }
+      return true
+    }
+
     mod._casHooks = {
       read(offset, bufPtr, amt) {
         if (activeFile === null) return SQLITE_IOERR
-        if (activeFuel !== null) {
-          activeFuel.readBytes += amt
-          const due = Math.floor(activeFuel.readBytes / HOST_BYTES_PER_FUEL)
-          if (due > activeFuel.charged) {
-            try { activeFuel.meter.charge(due - activeFuel.charged) } catch { return SQLITE_IOERR }
-            activeFuel.charged = due
-          }
-        }
+        if (!chargeIo(amt)) return SQLITE_IOERR
         try {
           const dest = mod.HEAPU8.subarray(bufPtr, bufPtr + amt)
           const full = activeFile.readInto(offset, dest)
@@ -173,6 +180,7 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       },
       write(offset, bufPtr, amt) {
         if (activeFile === null) return SQLITE_IOERR
+        if (!chargeIo(amt)) return SQLITE_IOERR
         const src = mod.HEAPU8.subarray(bufPtr, bufPtr + amt)
         activeFile.writeFrom(offset, src)
         return SQLITE_OK
@@ -187,10 +195,10 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       },
       ddlAuthorize(action, arg1, arg2) {
         if (activeDdl === null) return 0
-        const { allow, createdTables, droppedTables, createdIndexes, createdViews } = activeDdl
+        const { allow, preExistingTables, preExistingViews, createdTables, droppedTables, createdIndexes, createdViews } = activeDdl
         if (action === SQLITE_CREATE_TABLE || action === SQLITE_CREATE_VTABLE) {
           if (allow.createTable !== true) return 0
-          createdTables.add(arg1)
+          if (!preExistingTables.has(arg1.toLowerCase())) createdTables.add(arg1)
           return 1
         }
         if (action === SQLITE_ALTER_TABLE) {
@@ -211,7 +219,7 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
         }
         if (action === SQLITE_CREATE_VIEW) {
           if (allow.createView !== true) return 0
-          createdViews.add(arg1)
+          if (!preExistingViews.has(arg1.toLowerCase())) createdViews.add(arg1)
           return 1
         }
         if (action === SQLITE_DROP_VIEW) {
@@ -234,10 +242,34 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
         return activeIntrospection?.authorLastOpId?.(author) ?? null
       },
       topicQueryJson(topic, inputJson) {
-        return activeIntrospection?.topicQueryJson?.(topic, inputJson) ?? null
+        const fn = activeIntrospection?.topicQueryJson
+        if (fn === undefined) return null
+        const prevRestore = activeRestore
+        const prevDdl = activeDdl
+        try {
+          return fn(topic, inputJson) ?? null
+        } catch (err) {
+          if (missingCasError === null) missingCasError = err instanceof Error ? err : new Error(String(err))
+          return null
+        } finally {
+          prevRestore?.()
+          activeDdl = prevDdl
+        }
       },
       can(capability, actor) {
-        return activeIntrospection?.can?.(capability, actor) === true
+        const fn = activeIntrospection?.can
+        if (fn === undefined) return false
+        const prevRestore = activeRestore
+        const prevDdl = activeDdl
+        try {
+          return fn(capability, actor) === true
+        } catch (err) {
+          if (missingCasError === null) missingCasError = err instanceof Error ? err : new Error(String(err))
+          return false
+        } finally {
+          prevRestore?.()
+          activeDdl = prevDdl
+        }
       },
       topicsCount() {
         return activeIntrospection?.topics?.length ?? 0
@@ -321,7 +353,10 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       for (let i = 0; i < colCount; i++) {
         const type = mod._chronolog_column_type(stmt, i)
         if (type === SQLITE_NULL) row.push(null)
-        else if (type === SQLITE_INTEGER || type === SQLITE_FLOAT) row.push(mod._chronolog_column_double(stmt, i))
+        else if (type === SQLITE_INTEGER || type === SQLITE_FLOAT) {
+          const v = mod._chronolog_column_double(stmt, i)
+          row.push(Number.isFinite(v) ? (Object.is(v, -0) ? 0 : v) : null)
+        }
         else if (type === SQLITE_TEXT) row.push(mod.UTF8ToString(mod._chronolog_column_text(stmt, i)))
         else if (type === SQLITE_BLOB) {
           const len = mod._chronolog_column_bytes(stmt, i)
@@ -345,7 +380,8 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
           partition: openOpts.partition,
           onMissingCas: openOpts.onMissingCas,
         })
-        const fuelState = openOpts.fuel === undefined ? null : { meter: openOpts.fuel, readBytes: 0, charged: 0 }
+        const fuelState = openOpts.fuel === undefined ? null : { meter: openOpts.fuel, ioBytes: 0, charged: 0 }
+        let currentMode = 0
         activeFile = pageFile
         activeIntrospection = openOpts.introspection
         activeFuel = fuelState
@@ -362,6 +398,14 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
             })
           })
         }
+        const restoreHandle = (): void => {
+          activeFile = pageFile
+          activeIntrospection = openOpts.introspection
+          activeFuel = fuelState
+          activeRestore = restoreHandle
+          setContext()
+          mod._chronolog_set_mode(currentMode)
+        }
         setContext()
 
         const db = mod._chronolog_open()
@@ -371,10 +415,39 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
         let closed = false
         const ensureOpen = (): void => {
           if (closed) throw new Error('SQLITE_HANDLE_CLOSED')
-          activeFile = pageFile
-          activeIntrospection = openOpts.introspection
-          activeFuel = fuelState
-          setContext()
+          restoreHandle()
+        }
+
+        const snapshotMaster = (): { readonly tables: Set<string>; readonly views: Set<string> } => {
+          const tables = new Set<string>()
+          const views = new Set<string>()
+          currentMode = 2
+          mod._chronolog_set_mode(2)
+          const qStmtPtr = mod._malloc(4)
+          const qTailPtr = mod._malloc(4)
+          const qSqlPtr = allocCString(mod, "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view')")
+          try {
+            if (mod._chronolog_prepare(db, qSqlPtr, 1, qStmtPtr, qTailPtr) === SQLITE_OK) {
+              const s = mod.getValue(qStmtPtr, 'i32')
+              if (s !== 0) {
+                try {
+                  while (mod._chronolog_step(s) === SQLITE_ROW) {
+                    const t = mod.UTF8ToString(mod._chronolog_column_text(s, 0))
+                    const n = mod.UTF8ToString(mod._chronolog_column_text(s, 1)).toLowerCase()
+                    if (t === 'table') tables.add(n)
+                    else if (t === 'view') views.add(n)
+                  }
+                } finally {
+                  mod._chronolog_finalize(s)
+                }
+              }
+            }
+          } finally {
+            mod._free(qSqlPtr)
+            mod._free(qStmtPtr)
+            mod._free(qTailPtr)
+          }
+          return { tables, views }
         }
 
         const runSql = (
@@ -385,12 +458,16 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
           requireSingle: boolean,
         ): { readonly columns: string[]; readonly rows: JsonValue[][]; readonly changes: number; readonly lastInsertRowid: number; readonly createdTables: string[]; readonly droppedTables: string[]; readonly createdViews: string[]; readonly droppedViews: string[] } => {
           ensureOpen()
+          const pre = modeNum === 1 && (ddl?.createTable === true || ddl?.createView === true)
+            ? snapshotMaster()
+            : { tables: new Set<string>(), views: new Set<string>() }
+          currentMode = modeNum
           mod._chronolog_set_mode(modeNum)
           const createdTables = new Set<string>()
           const droppedTables = new Set<string>()
           const createdViews = new Set<string>()
           const droppedViews = new Set<string>()
-          activeDdl = modeNum === 1 ? { allow: ddl ?? {}, createdTables, droppedTables, createdIndexes: new Set(), createdViews, droppedViews } : null
+          activeDdl = modeNum === 1 ? { allow: ddl ?? {}, preExistingTables: pre.tables, preExistingViews: pre.views, createdTables, droppedTables, createdIndexes: new Set(), createdViews, droppedViews } : null
 
           const outStmtPtr = mod._malloc(4)
           const outTailPtr = mod._malloc(4)
@@ -409,7 +486,11 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
               }
               const stmt = mod.getValue(outStmtPtr, 'i32')
               const tailPtr = mod.getValue(outTailPtr, 'i32')
-              if (stmt === 0) break
+              if (stmt === 0) {
+                if (tailPtr === 0 || tailPtr === sqlPtr || mod.HEAPU8[tailPtr] === 0) break
+                sqlPtr = tailPtr
+                continue
+              }
               try {
                 if (isFirstStmt && params.length > 0) bindParams(stmt, params)
                 isFirstStmt = false

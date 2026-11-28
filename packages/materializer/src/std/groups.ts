@@ -31,7 +31,6 @@ import {
   HEX32,
   CAS_REF,
   SUITE_X25519,
-  TREE_SUITE_X25519,
   FLAT_SUITES,
   isTreeSuite,
   normalizeSuite,
@@ -94,10 +93,12 @@ export function groupView(raw) {
   };
 }
 
-function epochHeader(input, policy, defaultSuite) {
+/** Every epoch header names its suite explicitly; a suite is never inferred from a default. */
+function epochHeader(input, policy) {
   if (!HEX32.test(input.keyCommitment || '')) return { ok: false, code: 'key_commitment_invalid' };
   if (input.mailboxVerifyKey !== undefined && !HEX32.test(input.mailboxVerifyKey || '')) return { ok: false, code: 'mailbox_key_invalid' };
-  const suite = normalizeSuite(input.suite, defaultSuite);
+  if (input.suite === undefined || input.suite === null) return { ok: false, code: 'suite_required' };
+  const suite = normalizeSuite(input.suite, null);
   if (!suite) return { ok: false, code: 'suite_invalid' };
   if (!suiteAtLeast(suite, policy.minSuite)) return { ok: false, code: 'suite_below_minimum' };
   return { ok: true, suite };
@@ -164,7 +165,7 @@ export function rotateGroup(group, input, options) {
   let suite;
   if (input.treeRef !== undefined) {
     if (!options.treeMember) return { ok: false, code: 'tree_epoch_unsupported' };
-    const header = epochHeader(input, group.policy, TREE_SUITE_X25519);
+    const header = epochHeader(input, group.policy);
     if (!header.ok) return header;
     if (!isTreeSuite(header.suite)) return { ok: false, code: 'suite_invalid' };
     if (typeof input.treeRef !== 'string' || !CAS_REF.test(input.treeRef)) return { ok: false, code: 'tree_ref_invalid' };
@@ -185,7 +186,7 @@ export function rotateGroup(group, input, options) {
       boxes: {},
     };
   } else {
-    const header = epochHeader(input, group.policy, SUITE_X25519);
+    const header = epochHeader(input, group.policy);
     if (!header.ok) return header;
     if (isTreeSuite(header.suite)) return { ok: false, code: 'suite_invalid' };
     const boxesRes = validateBoxesMap(input.boxes, { minSuite: group.policy.minSuite, recipient: options.recipient });
@@ -193,7 +194,7 @@ export function rotateGroup(group, input, options) {
     suite = header.suite;
     entry = {
       epoch,
-      ...(suite !== SUITE_X25519 ? { suite } : {}),
+      suite,
       keyCommitment: input.keyCommitment,
       ...(input.mailboxVerifyKey ? { mailboxVerifyKey: input.mailboxVerifyKey } : {}),
       boxes: boxesRes.boxes,
@@ -254,7 +255,7 @@ export function memberEpochs(group, member) {
     if (hasBox || inTree) {
       out[ep] = {
         epoch: entry.epoch,
-        suite: entry.suite || SUITE_X25519,
+        suite: entry.suite,
         keyCommitment: entry.keyCommitment,
         ...(hasBox ? { box: entry.boxes[member] } : {}),
         ...(entry.treeRef ? { treeRef: entry.treeRef } : {}),

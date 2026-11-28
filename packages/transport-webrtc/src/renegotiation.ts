@@ -10,6 +10,7 @@ export const MAX_APP_STREAMS = 16
 export const MAX_APP_STREAM_LABEL = 128
 export const MAX_APP_STREAM_MESSAGE_BYTES = 1024 * 1024
 export const MAX_APP_STREAM_QUEUE = 256
+export const MAX_APP_STREAM_QUEUE_BYTES = 16 * 1024 * 1024
 export const MAX_ICE_CANDIDATE_BYTES = 2048
 export const RENEGOTIATION_TIMEOUT_MS = 5000
 export const ICE_RESTART_DEBOUNCE_MS = 2000
@@ -96,14 +97,18 @@ function wrapDataStream(channel: RtcDataChannel, label: string, parentSignal: Ab
   const controller = new AbortController()
   const signal = AbortSignal.any([controller.signal, parentSignal])
   const queue: Array<Uint8Array | string> = []
+  let queuedBytes = 0
+  let failure: Error | null = null
   let wake: (() => void) | undefined
   let reading = false
   let closed = false
 
-  const finish = (): void => {
+  const itemBytes = (item: Uint8Array | string): number => typeof item === 'string' ? utf8Bytes(item) : item.byteLength
+  const finish = (reason?: Error): void => {
     if (closed) return
     closed = true
-    controller.abort(new Error('WEBRTC_STREAM_CLOSED'))
+    if (reason !== undefined) failure = reason
+    controller.abort(reason ?? new Error('WEBRTC_STREAM_CLOSED'))
     channel.removeEventListener('message', onMessage)
     channel.removeEventListener('close', onChannelClose)
     channel.removeEventListener('error', onChannelClose)
@@ -120,23 +125,34 @@ function wrapDataStream(channel: RtcDataChannel, label: string, parentSignal: Ab
     if (closed) return
     const data: unknown = (event as MessageEvent).data
     let item: Uint8Array | string
+    let bytes: number
     if (typeof data === 'string') {
-      if (utf8Bytes(data) > MAX_APP_STREAM_MESSAGE_BYTES) return
+      bytes = utf8Bytes(data)
+      if (bytes > MAX_APP_STREAM_MESSAGE_BYTES) return
       item = data
     } else if (data instanceof ArrayBuffer) {
-      if (data.byteLength > MAX_APP_STREAM_MESSAGE_BYTES) return
+      bytes = data.byteLength
+      if (bytes > MAX_APP_STREAM_MESSAGE_BYTES) return
       item = new Uint8Array(data)
     } else if (ArrayBuffer.isView(data)) {
-      if (data.byteLength > MAX_APP_STREAM_MESSAGE_BYTES) return
-      item = new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+      bytes = data.byteLength
+      if (bytes > MAX_APP_STREAM_MESSAGE_BYTES) return
+      item = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice()
     } else {
       return
     }
-    if (queue.length >= MAX_APP_STREAM_QUEUE) {
-      if (!channel.ordered) queue.shift()
-      else return
+    while (queue.length >= MAX_APP_STREAM_QUEUE || queuedBytes + bytes > MAX_APP_STREAM_QUEUE_BYTES) {
+      if (!channel.ordered && queue.length > 0) {
+        const dropped = queue.shift()!
+        queuedBytes -= itemBytes(dropped)
+      } else {
+        try { channel.close() } catch { /* Already closed. */ }
+        finish(new Error('WEBRTC_STREAM_OVERFLOW'))
+        return
+      }
     }
     queue.push(item)
+    queuedBytes += bytes
     wake?.(); wake = undefined
   }
 
@@ -177,7 +193,13 @@ function wrapDataStream(channel: RtcDataChannel, label: string, parentSignal: Ab
           combined.addEventListener('abort', onAbort, { once: true })
           try {
             while (true) {
-              if (queue.length > 0) { yield queue.shift()!; continue }
+              if (queue.length > 0) {
+                const next = queue.shift()!
+                queuedBytes -= itemBytes(next)
+                yield next
+                continue
+              }
+              if (failure !== null) throw failure
               if (closed || combined.aborted) return
               await new Promise<void>(resolve => { wake = resolve })
             }

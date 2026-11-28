@@ -1,84 +1,83 @@
 # Chronolog
 
-Chronolog is a **local-first, freely programmable deterministic CRDT runtime** for JavaScript, WebAssembly, and edge runtimes. It turns any deterministic state transition function—including a full relational SQLite database with FTS5 and vector search, pure WebAssembly kernels, and static web releases—into a strongly eventually consistent, end-to-end encrypted, offline-capable replicated system.
+Chronolog is a **local-first, freely programmable deterministic CRDT runtime** for JavaScript, WebAssembly and edge runtimes. It turns any deterministic state transition function (a relational SQLite database with FTS5 and vector search, a pure WebAssembly kernel, a static web release) into a strongly eventually consistent, end-to-end encrypted, offline-capable replicated system.
 
-- **Freely programmable and self-bootstrapping:** The genesis operation defines the rules (code) by which subsequent operations reduce state, including the rules for evolving the rules themselves (`$reducers`), unified admission & finality (`$admission`), kernel-enforced monotonic immutability (`$seals`), encryption epochs (`$keys`), static releases (`$publications`), cross-log dependencies (`$mounts`), and build trust (`$builders`).
-- **One unified Merkle-DAG Content-Addressed Store (CAS):** Code packages (`chronolog-pkg/v1`), directory trees (`chronolog-tree/v1`), streaming public and encrypted blobs (`chronolog-blob/v1`, `chronolog-enc-blob/v1`), 4 KiB Merkle-paged SQLite databases (`chronolog-db`), and reproducible build derivations (`chronolog-drv/v1`) all live in one content-addressed DAG with exact mark-and-sweep GC, one-RTT subgraph pulls, and zero-trust HTTP edge mirroring.
-- **Fast, deterministic execution across JS and WebAssembly:** Reducers run inside QuickJS-NG WASM with scoped package resolution, per-package capability attenuation, lazy topic reads, and deterministic fuel metering—or directly as pure deterministic WebAssembly (`chronolog:wasm` and standalone `runtime: 'wasm-pure'`).
-- **Content-addressed derivations with opt-in trusted caching:** Builds and transforms are pure `CAS -> CAS` functions (`chronolog-drv/v1`). Replicas can recompute permissionlessly or skip local builds in O(1) by verifying M-of-N Ed25519 builder/auditor attestations (`chronolog-attestation/v1`) from untrusted HTTP mirrors against the log's own `$builders` policy—*you only need trust for speed*.
+- **Freely programmable and self-bootstrapping:** the genesis operation defines the rules by which later operations reduce state, including the rules for changing the rules: `$reducers` (code), `$admission` (membership, authorization and history admission), `$seals` (irreversible immutability), `$keys` (key groups), `$publications` (static releases), `$mounts` (cross-log dependencies) and `$builders` (build trust).
+- **One Merkle-DAG content-addressed store (CAS):** code packages, directory trees, public and encrypted blobs, 4 KiB-paged SQLite databases, TreeKEM key trees, build derivations and attestations share one hash space with exact mark-and-sweep GC, one-round-trip subgraph pulls and untrusted HTTP mirrors.
+- **Deterministic execution across JS and WebAssembly:** reducers run in QuickJS-NG with scoped package resolution, per-package capability attenuation and one deterministic fuel budget, or as instrumented pure WebAssembly (`chronolog:wasm`, `runtime: 'wasm-pure'`).
+- **Derivations with opt-in trusted caching:** builds are pure `CAS -> CAS` functions (`chronolog-drv/v1`). Replicas recompute them, or skip the build by verifying M-of-N builder attestations against the log's own `$builders` policy. You need trust only for speed.
 
 ---
 
 ## Core Architecture
 
-Chronolog rests on five interlocking design principles:
-
 ### 1. A Flat, Timestamp-Ordered Operation Set
 
-A Chronolog log is modeled as an **unordered set** of standalone, Ed25519-signed operations scoped to a genesis hash (`logId`). Operations carry no parent hashes, block pointers, or causal chain links; while aggregated state is content-addressed, this is not a blockchain.
+A log is an **unordered set** of standalone, Ed25519-signed operations scoped to a genesis hash (`logId`). Operations carry no parent hashes or causal links; aggregated state is content-addressed, but this is not a blockchain.
 
-Every replica derives the exact same canonical total order solely by sorting the operations it has observed by:
+Every replica derives the same total order by sorting the operations it has seen:
 
 ```text
 (authorTimestampMs ASC, authorPublicKey ASC, opId ASC)
 ```
 
-No peer, relay, host, or validator assigns operation order. Replicating between peers is set reconciliation (`sync-v3` range-fingerprint reconciliation over WebRTC, WebSocket, or HTTP) plus on-demand subgraph pulls for referenced CAS hashes.
+No peer, relay, host or validator assigns order. Replication is set reconciliation (sync-v3 range fingerprints over WebRTC, WebSocket or HTTP) plus on-demand subgraph pulls for referenced CAS hashes.
 
-### 2. O(changed) Rollback-and-Replay over a Single Pure Merkle-DAG CAS
+### 2. O(changed) Rollback-and-Replay over One CAS
 
-Building on the undo-do-redo model for replicated logs, Chronolog treats convergence as a property of deterministic reduction rather than of bespoke merge algorithms:
+Convergence is a property of deterministic reduction, not of bespoke merge algorithms:
 
 ```text
 State  = Map<TopicName, StateValue>
 Kernel : (State, Operation) -> State
 ```
 
-- **Offline authoring:** Devices sign and persist operations locally before any network I/O and immediately materialize them against local state.
-- **O(1) rewind & O(changed) materialization (`state/v3`):** Each topic's hash is recomputed only when that topic changes (`stateRoot = hashDomain('state', cbor({ [topic]: topicHash }))`). Late earlier-timestamped arrivals rewind in O(1) to a preceding snapshot and deterministically replay only the suffix.
-- **Unified CAS object model:** Every artifact in Chronolog is a canonical explicit-link `CasNode` (`hash = hashDomain('cas', cbor([bytes, sortedUniqueLinks]))`):
+- **Offline authoring:** devices sign and persist operations before any network I/O and materialize them locally at once.
+- **Partitioned state roots:** each topic hash is recomputed only when the topic changes. Topic hashes combine into one root per partition (the `public` partition plus one per key group), and partition roots combine into the log's `stateRoot` (`chronolog/state/v4`); history digests work the same way. A blind host and every full replica agree on the `public` partition, whatever groups they can decrypt (`session.partitionRoots()`).
+- **Late arrivals:** an earlier-timestamped operation rewinds to the preceding snapshot and replays only the suffix.
+- **One CAS object model:** every artifact is a canonical explicit-link `CasNode`, `hash = hashDomain('cas', cbor([bytes, sortedUniqueLinks]))`:
 
 | Format | Purpose | Key Properties |
 | --- | --- | --- |
-| `chronolog-pkg/v1` | Scoped JS/WASM package | Multi-file POSIX tree, subpath `exports`, scoped `dependencies` (diamond-dependency safe), per-package `builtins` allowlist, optional `wasm` entry, optional non-GC `derivation` provenance back-link. |
-| `chronolog-tree/v1` | Canonical directory tree | Sorted POSIX path -> `cas:sha256-...` map used for build inputs, static `$publications` releases (`treeRoot`), and direct HTTP tree serving. |
-| `chronolog-blob/v1` | Public chunked Merkle blob | 64 KiB leaves, 64-way fanout; identical hash for small single-chunk files and huge streaming assets. |
-| `chronolog-enc-blob/v1` | Encrypted chunked blob | Epoch-key AES-GCM encrypted chunks stored in `private` CAS, reconciled lazily over P2P without bloating eager sync. |
-| `chronolog-drv/v1` | Reproducible build derivation | Pure `CAS -> CAS` spec (`builder` package, named `inputs`, canonical `args`, memory & fuel `limits`, `quickjs-inline` or `wasi-cas-v1` profile). |
-| `chronolog-attestation/v1` | Signed build / audit receipt | Ed25519-signed claim binding `drvRef -> outputRef` (`kind: 'build'`) or `pkgRef -> approved|revoked` (`kind: 'audit'`). |
+| `chronolog-pkg/v1` | Scoped JS/WASM package | Multi-file POSIX tree, subpath `exports`, scoped `dependencies`, per-package `builtins` allowlist, optional `wasm` entry, optional non-GC `derivation` provenance link. |
+| `chronolog-tree/v1` | Canonical directory tree | Sorted POSIX path to `cas:sha256-...` map for build inputs, `$publications` releases (`treeRoot`) and HTTP tree serving. |
+| `chronolog-blob/v1` | Public chunked blob | 64 KiB leaves, 64-way fanout; the same hash for single-chunk files and streamed assets. |
+| `chronolog-enc-blob/v1` | Encrypted chunked blob | Chunks encrypted under a key-group epoch key in `private` CAS, pulled lazily over P2P. |
+| `chronolog-keytree-dag/v1` | TreeKEM key tree | Structural-sharing ratchet tree for O(log N) group rotation, with subtree and leaf-directory nodes. |
+| `chronolog-drv/v1` | Build derivation | Pure `CAS -> CAS` spec: `builder` package, named `inputs`, canonical `args`, memory and fuel `limits`, `quickjs-inline` or `wasi-cas-v1` profile. |
+| `chronolog-attestation/v1` | Signed build or audit receipt | Ed25519 claim binding `drvRef -> outputRef` (`kind: 'build'`) or `pkgRef -> approved \| revoked` (`kind: 'audit'`). |
 
-### 3. Self-Describing Kernel ("Reducer of Reducers"), Scoped Packages & Pure WASM
+### 3. Self-Describing Kernel, Scoped Packages & Pure WASM
 
-State is a map of named **topics**. One reserved control topic—`$reducers`—maps specifiers to hash-pinned ES modules or `chronolog-pkg/v1` packages (`cas:sha256-...`) and binds each topic to its reducer.
+State is a map of named **topics**. The control topic `$reducers` maps specifiers to hash-pinned ES modules or `chronolog-pkg/v1` packages and binds each topic to its reducer and, on private logs, to its key group.
 
-- **Scoped module resolution & capability attenuation:** QuickJS-NG uses a two-argument `(base, specifier)` loader resolving `pkg:<pkgHash>/<path>`, `./`/`../` relative imports, and per-package scoped `dependencies` (allowing two packages to depend on incompatible versions of a library simultaneously). Each package only receives the host builtins explicitly declared in its `builtins` allowlist (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`).
-- **Deterministic fuel & uncatchable dependency halts:** Non-deterministic globals (`Date`, `Math.random`, `Intl`) are removed, every invocation executes under a deterministic VM fuel budget (`limits.maxFuel`, default `200_000`), and missing CAS nodes trigger an uncatchable host interrupt (`MissingDependencyError`) until fetched from peers or mirrors.
-- **Fast native-speed Pure WASM (`chronolog:wasm` & `runtime: 'wasm-pure'`):** Compute-heavy reducers, codecs, parsers, or layout engines can run as pure WebAssembly modules (`WasmSandbox`, cached compiled `WebAssembly.Module` per CAS hash, rejecting all non-`chronolog` host imports) either invoked from JS via `chronolog:wasm` (`invoke`/`invokeJson`) or bound directly as standalone `chronolog-wasm/v1` topic reducers without entering QuickJS at all.
-- **Evolving or frozen rules:** Binding `$reducers` to `adminOnlyReducers` or `attestedReducers` lets schemas, business logic, and permissions evolve at exact points in logical history—and cleanly unwind if an earlier operation triggers suffix replay. Leaving `$reducers` unbound at genesis freezes the log's rules permanently.
+- **Scoped resolution and attenuation:** QuickJS-NG resolves `pkg:<pkgHash>/<path>`, relative imports and per-package `dependencies` (two packages can depend on incompatible versions of a library). Each package receives only the builtins in its `builtins` allowlist (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`).
+- **Reducer context:** reducers see deep-frozen inputs and a `ctx` with `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can('writer' | 'scope:x'[, actor])`, `ctx.reject()`, `ctx.mount()` and `ctx.mountQuery()`. `Date`, `Math.random` and `Intl` are removed. `chronolog:crypto` is `crypto@2`: SHA-256, HMAC-SHA256, Ed25519 and P-256 (`verifyP256(pub, msg, sig, 'der' | 'compact')`; the format is required).
+- **One deterministic fuel budget:** `GenesisLimits.maxFuel` is required and part of the signed genesis (genesis builders fill in a default). One `FuelMeter` per call covers QuickJS, nested `ctx.query()` calls, host bridges (charged per byte), metered WASM and SQLite (VDBE steps and page reads). QuickJS also has a deterministic stack limit. The outcome is `vm:fuel_exhausted` or `vm:stack_exhausted` at the same point on every replica. A wall-clock watchdog applies only to local reads (`local: true`), never to consensus calls, which run in a fresh runtime. A missing CAS node raises an uncatchable `MissingDependencyError` until it is fetched.
+- **Instrumented pure WASM:** every module is rewritten once per hash with injected fuel metering, a call-depth cap of 1024, NaN canonicalization and a required memory maximum. SIMD, threads and other non-deterministic features are rejected (`vm:module_rejected`). Modules run from JS through `chronolog:wasm` (`invoke`, `invokeJson`) or as standalone `chronolog-wasm/v1` topic reducers without entering QuickJS.
+- **Evolving or frozen rules:** binding `$reducers` to `adminOnlyReducers` or `attestedReducers` lets schemas and logic change at exact points in history, and unwinds cleanly on suffix replay. Leaving `$reducers` unbound (`frozenReducers: true`) freezes the rules permanently. Sealing any reducer in `$seals` freezes the whole import map; unsealed topics are then upgraded with direct `cas:` references in `$reducers.topics`.
 
-### 4. Content-Addressed Derivations, `$builders` Governance & Trusted Mirror Caching
+### 4. Derivations, `$builders` & Trusted Mirror Caching
 
-Chronolog treats builds and compilation the same way it treats state transitions—as deterministic functions over CAS:
+- **Permissionless evaluation:** `session.evaluateDerivation(drvRef)` runs a `chronolog-drv/v1` builder deterministically against CAS and memoizes `drvHash -> outputHash`.
+- **Trust for speed:** a log can declare builder keys, auditor keys and an M-of-N threshold in `$builders` (`chronolog/builders`). Replicas fetch attestations from untrusted HTTP mirrors, verify them locally against that policy, and pull the output subgraph in one request (`GET /cas/sha256-<hash>?subgraph=1`).
+- **WinterCG CAS mirror (`@chronolog/peer-session/mirror`):** `createCasMirrorHandler()` and `createCasMirrorClient()` for Cloudflare Workers, Deno, Bun and Node serve `/cas/:hash` (`ETag`/`304`, `Range`/`206`, `?subgraph=1`), `/derivations/:drvHash`, `/audits/:pkgHash` and `/trees/:treeHash/*path`. A mirror exposes only the public partition. Tree files render as web content only for trees allowed by `isServableTree(hash, request)`; everything else is served as an inert sandboxed attachment. Attestations per subject are bounded.
 
-- **Permissionless local evaluation:** `session.evaluateDerivation(drvRef)` executes a `chronolog-drv/v1` builder deterministically against CAS and permanently memoizes `drvHash -> outputHash`.
-- **Per-log trust for speed (`$builders` + HTTP CAS Mirrors):** Logs can declare trusted builder keys, auditor keys, and an M-of-N threshold in `$builders` (`chronolog/builders`). When evaluating a derivation or installing a package (`attestedReducers`), replicas query untrusted HTTP mirrors (`@chronolog/peer-session/mirror`), locally re-verify M-of-N Ed25519 `chronolog-attestation/v1` signatures, and pull the verified output subgraph in a single HTTP round-trip (`GET /cas/sha256-<hash>?subgraph=1`)—skipping local compilation completely while retaining cryptographic auditability.
-- **Reusable WinterCG HTTP CAS Mirror (`@chronolog/peer-session/mirror`):** Ships a zero-Node-dependency `createCasMirrorHandler()` and `createCasMirrorClient()` for Cloudflare Workers, Deno, Bun, and Node serving `/cas/:hash` (with `ETag`/`304`, `Range`/`206`, and `?subgraph=1` CBOR bundles), `/derivations/:drvHash`, `/audits/:pkgHash`, and `/trees/:treeHash/*path`.
+### 5. Cross-Log Mounts, Registry & `@chronolog/pack`
 
-### 5. Verified Cross-Log Mounts (`$mounts`), Dogfooded Registry & `@chronolog/pack`
-
-- **Cross-log state composition (`$mounts`):** A log can pin a cryptographically signed snapshot of an external Chronolog log (such as a shared package registry, shared reference catalog, or team directory) into `$mounts` via `session.mountLog(name, externalSession)`. Reducers read and query mounted logs deterministically and lazily via `ctx.mount(name)` and `ctx.mountQuery(name, topic, input)`.
-- **Dogfooded Package Registry (`chronolog/registry`):** Public or private package registries are themselves ordinary Chronolog logs (`createRegistryGenesis()`) backed by `chronolog:sqlite` + FTS5 full-text search, storing `chronolog-pkg/v1` releases, `chronolog-drv/v1` provenance, and signed builder/auditor attestations.
-- **Developer Ergonomics (`@chronolog/pack`):** Developers write ordinary TypeScript/JavaScript and import npm/JSR packages. `@chronolog/pack` bundles dependencies deterministically via `esbuild`, runs a static determinism linter (catching `Date.now`, `Math.random`, `fetch`, etc.), ingests npm/JSR tarballs directly into `chronolog-tree/v1` CAS nodes, writes deterministic `chronolog.lock.json` lockfiles, and emits ready-to-install `chronolog-pkg/v1` DAGs.
+- **Mounts (`$mounts`):** `session.mountLog(name, externalSession)` pins a signed snapshot of another log (a package registry, a reference catalog, a team directory). Reducers read it with `ctx.mount(name)` and `ctx.mountQuery(name, topic, input)`.
+- **Registry (`chronolog/registry`):** package registries are ordinary logs (`createRegistryGenesis()`) on `chronolog:sqlite` + FTS5, holding `chronolog-pkg/v1` releases, `chronolog-drv/v1` provenance and signed attestations.
+- **`@chronolog/pack`:** bundles TypeScript/JavaScript and npm/JSR dependencies deterministically with esbuild, lints for non-determinism, ingests tarballs into `chronolog-tree/v1`, writes `chronolog.lock.json`, and emits ready-to-install `chronolog-pkg/v1` DAGs.
 
 ---
 
 ## SQLite as a Replicated Topic (`chronolog-db` and `chronolog/sql`)
 
-Because rollback-and-replay applies to any deterministic reducer over CAS, a full relational database becomes a standard topic reducer (`chronolog/sql`) rather than a bespoke replication protocol:
+Rollback-and-replay works for any deterministic reducer over CAS, so a relational database is an ordinary topic reducer (`chronolog/sql`):
 
-- **Merkle-paged SQLite + FTS5 + `sqlite-vec` in WebAssembly:** Stock SQLite compiled to static `sqlite-cas.wasm` over a 4 KiB Merkle-paged VFS. Each commit flushes only dirty 4 KiB pages into CAS and returns a 32-byte `dbRoot` hash. Rewinding across `CREATE TABLE`, `ALTER TABLE`, indexes, and triggers is an O(1) pointer swap.
-- **Deterministic SQL profile & read-only Chronolog introspection:** `random()`/`randomblob()` are disabled; `datetime('now')` and `localtime` resolve to UTC `op_time()`; and the host kernel binds `actor()`, `op_id()`, `operation_id()`, `op_time()`, `tx_visibility()`, `chronolog_can(capability[, actor])`, `chronolog_topic(name)`, `chronolog_topic_last_op(name)`, `chronolog_op(op_id)`, `chronolog_author_last_op([author])`, and `chronolog_topic_query(topic, input_json)` alongside three eponymous read-only virtual tables (`chronolog_tx`, `chronolog_topics`, and query-only `chronolog_history`).
-- **Declarative optimistic concurrency & scoped read-set tracking (`createGuardedTx`):** Every `chronolog/sql` transaction supports read-only `preconditions` (`based_on_row`, `row_matches`, arbitrary SQL) and `postconditions`, plus kernel-level causal assumptions (`op_accepted`, `op_rejected`, `op_present`, `author_last_op`, `topic_revision`, `query_match`) and zero-side-effect dry-runs (`session.simulate(submission)`). Clients can use `createGuardedTx(session)` (`readRow`, `readSql`, `readQuery`, `requireOwnHistory`, `requireTopicUnchanged`, `addSqlPostcondition`) to automatically compile only the reads performed for a write into signed OCC preconditions without phantom conflicts from UI views:
+- **Merkle-paged SQLite + FTS5 + `sqlite-vec` in WebAssembly:** stock SQLite compiled to `sqlite-cas.wasm` over a 4 KiB Merkle-paged VFS. A commit flushes only dirty pages and returns a 32-byte `dbRoot`; rewinding across `CREATE TABLE`, `ALTER TABLE`, indexes and triggers is a pointer swap.
+- **Deterministic profile and read-only introspection:** `random()` and `randomblob()` are disabled; `datetime('now')` and `localtime` resolve to the operation's UTC `op_time()`. The kernel binds `actor()`, `op_id()`, `operation_id()`, `op_time()`, `tx_visibility()`, `chronolog_can(capability[, actor])`, `chronolog_topic(name)`, `chronolog_topic_last_op(name)`, `chronolog_op(op_id)`, `chronolog_author_last_op([author])` and `chronolog_topic_query(topic, input_json)`, plus three eponymous read-only virtual tables: `chronolog_tx`, `chronolog_topics` and query-only `chronolog_history`. SQLite work is charged to the reducer's fuel budget.
+- **Guarded optimistic concurrency:** every `chronolog/sql` transaction accepts read-only `preconditions` (`based_on_row`, `row_matches`, arbitrary SQL) and `postconditions`, and every operation accepts kernel-level assumptions (`op_accepted`, `op_rejected`, `op_present`, `author_last_op`, `topic_revision`, `query_match`). `session.simulate(submission)` dry-runs with zero side effects. `createGuardedTx(session)` (`readRow`, `readSql`, `readQuery`, `requireOp`, `requireOwnHistory`, `requireTopicUnchanged`, `addSqlPrecondition`, `addSqlPostcondition`) compiles exactly the reads a write performed into signed preconditions, without phantom conflicts from UI views:
 
 ```json
 {
@@ -100,55 +99,89 @@ Because rollback-and-replay applies to any deterministic reducer over CAS, a ful
 }
 ```
 
-- **Row-level write policies (`chronolog/rls`) and user-owned DDL:** Combines SQLite's C-level authorizer (`admin`, `user`, `readonly`) with statically validated `BEFORE INSERT/UPDATE/DELETE` triggers using `NEW.*`, `OLD.*`, `actor()`, `op_id()`, `op_time()`, `chronolog_can()`, `chronolog_topic_query()`, crypto policy helpers (`sealRecipientsPolicy`, `vaultBoxPolicy`), and arbitrary read-only subqueries.
+- **Row-level write policies (`chronolog/rls`) and user-owned DDL:** SQLite's authorizer (`admin`, `user`, `readonly`) plus statically validated `BEFORE INSERT/UPDATE/DELETE` triggers over `NEW.*`, `OLD.*`, `actor()`, `op_id()`, `op_time()`, `chronolog_can()`, `chronolog_topic_query()`, read-only subqueries, and crypto policies: `sealRecipientsPolicy` (selective-recipient boxes) and `groupBoxPolicy(column, groupIdColumn, groupsTopic?)` (rows sealed to a private key group).
 
 ---
 
-## Security, Blind Hosting, Finality & Reactive UI
+## Admission, Seals, Encryption & Blind Hosting
 
-- **Strict Public/Encrypted Partition & Reusable Blind Host (`@chronolog/peer-session/kernel`):** On `privateLog: true`, `$*` control topics (`$reducers`, `$admission`, `$seals`, `$keys`, `$publications`, `$mounts`, `$builders`) are mutated ONLY by `public` ops (which can read only `$*` topics and `public` CAS). Application topics are mutated ONLY by `encrypted` ops. Untrusted edge servers (such as Cloudflare Workers) call `replayBlindHostControl()` (`TopicKernel({ blindHostMode: true })`) with zero decryption keys and derive bit-for-bit identical control state, `mailboxVerifyKeys`, and reachable public CAS sets (`collectControlReferencedCasHashes`).
-- **Hybrid Post-Quantum E2EE, Key-Tagged TreeKEM, Private Vaults & Anonymous Padded Envelopes (`$keys`, `chronolog/vaults`):**
-  - Devices hold persistent Ed25519 signing + X25519 `wrapKey` + hybrid post-quantum X-Wing (`ML-KEM-768 + X25519`) `pqWrapKey` identities, with self-service wrap-key rotation (`rotateWrapKey`) and write-once HPKE lockboxes.
-  - `$keys.policy` governs `minSuite` (`hpke-x25519-aes256gcm` | `hpke-xwing-aes256gcm`), `distribution` (`'flat'` | `'tree'`), `paddingBucketBytes`, `hideEnvelopeAuthor`, `rotateOnRemove`, and `maxOpsPerEpoch`.
-  - Encrypted envelopes derive 192-bit HKDF-SHA256 per-operation AES-256-GCM subkeys (`hkdf-aes-256-gcm`) with power-of-2 bucket padding and optional `ANONYMOUS_AUTHOR` + `mailboxTag` verification against derived per-epoch `mailboxVerifyKey`s.
-  - Sub-linear $O(\log N)$ **Key-Tagged TreeKEM** (`rotateTreeEpoch()` / structural-sharing `chronolog-keytree-dag/v1` CAS Merkle-DAG + `keysNeedsRotation()` healing) scales large groups under flat leaderless undo-do-redo.
-  - `TopicKernel` enforces compartment isolation (`$keys.topicRings`) fail-closed; **Private Capability Vaults** (`chronolog/vaults` + `session.vaults`) and selective `session.sealFor()`/`unseal()` provide fine-grained row/project encryption inside the encrypted partition with $O(1)$ adds, forward-secret removals, and `unsealRows()`.
-  - Reconnecting offline peers re-encrypt their exact original signed operation bytes under the newest epoch—preserving original `opId`, `authorTimestampMs`, and signature.
-- **Unified State-Defined Admission (`$admission`):** `attestedAdmission` (host-attested membership + guardian M-of-N recovery), `multisigAdmission` (zero-host M-of-N governance), `openAdmission` (public logs with blocking/vouching), or custom `createAdmission({ authorize, verify, admit })`. `TopicKernel` enforces fail-closed global `$admission.authorize(state, tx, ctx)` before every topic reducer (monotonic per-topic attenuation), optional cross-topic post-conditions via `$admission.verify(before, after, tx, ctx)`, and consensus-agnostic history admission via `$admission.admit(state, { logId, ops, evidence, pinnedFrontier }, ctx)` supporting `open`, `signed-frontier`, `threshold-quorum`, `member-quorum`, `optimistic-challenge`, `merkle-anchor`, `pinned-checkpoint`, and surgical non-rewinding `pinnedFrontier` descent across peers and blind hosts.
-- **Kernel-Enforced Monotonic Immutability (`$seals`):** Plain-JSON ratchet table checked by `TopicKernel` before every commit. Admins (or genesis) can irreversibly pin individual topic reducer CAS hashes + transitive imports (`reducers[topic]: true`) and freeze or make append-only specific JSON paths (`paths[topic][path]: 'frozen' | 'append-only'`)—for example locking `$admission.schedule` forever while keeping `$admission.members` mutable.
-- **Reactive Views, Event Forwarding & Ephemeral Signals:** `createLiveView` (coherent snapshots with topic/SQL-table invalidation), `forwardSessionEvents` (with explicit retraction callbacks on suffix rewind), `createViewStore` (local drafts), and `@chronolog/signals` (signed bounded ephemeral live lane governed by `$admission` signals policy).
+### Unified `$admission`
+
+One state-defined topic (`chronolog/admission`) holds membership, roles, scopes, invites, guardians, signal rules, per-topic access and the history schedule. Its module provides:
+
+- `authorize(state, tx, ctx)`: a fail-closed gate the kernel runs before every topic reducer (topic reducers can only tighten it);
+- `verify(before, after, tx, ctx)`: optional cross-topic post-conditions;
+- `admit(state, { logId, ops, evidence, pinnedFrontier }, ctx)`: history admission over candidate operations and external evidence;
+- signal rules for the live lane, and `query` with `{ kind: 'can' | 'roster' | 'signals' | 'schedule' | 'guardians' }`.
+
+Presets, all from `chronolog/admission`, are built by `defineAdmission(model)` from one shared core: `attestedAdmission` (the default: host-attested membership plus guardian M-of-N recovery), `openAdmission` (public logs with blocking and vouching), and `multisigAdmission` (M-of-N governance without a host). `createAdmission({ base, reduce?, authorize?, verify?, admit?, query? })` overlays custom hooks on any preset. Every member record carries `admittedBy`. Host attestations use `chronolog/host-attestation/v2`: the payload names the `logId` and an `expiresAtMs`, and attested wrap keys must match the member record.
+
+The **history schedule** (`$admission.schedule`) is a list of time-scoped policies. `open` is the default; the other kinds are `signed-frontier`, `threshold-quorum`, `member-quorum` (`{ threshold, scope? }`; by convention the scope is `admission:attest`, and without one administrators sign), `optimistic-challenge`, `merkle-anchor` and `pinned-checkpoint`. History admission never assigns order, and missing checkpoints never block local authoring. `session.admission` exposes `status`, `opStatus`, `equivocations`, `schedulePolicy`, `pinCheckpoint`, `pinFrontier`, `createCheckpoint`, `bootstrapFromCheckpoint` and `submitEvidence`.
+
+### `$seals`
+
+A plain-data ratchet (`chronolog/seals`) that the kernel checks before every commit. `reducers[topic]: true` pins a topic's reducer binding forever, and `paths[topic][path]: 'frozen' | 'append-only'` locks JSON subtrees (for example `$admission.schedule` frozen while `$admission.members` stays mutable). Seals can never be removed or weakened, and a path seal also pins its topic's reducer unless `allowMutableReducer: true`. Because a reducer pin covers the full import map, sealing any reducer freezes the import map. On private logs, public `$seals.paths` may name only `$*` topics; application paths are sealed in the encrypted `chronolog.seals.<group>` topic of their key group and enforced inside that partition, so the blind host never sees private paths (`session.privateSeals(group)`).
+
+### Key groups (`$keys`, `chronolog/groups`)
+
+Every symmetric key a log distributes belongs to a **key group**: `$keys.groups[groupId] = { distribution: 'flat' | 'tree', policy, currentEpoch, epochs, admins?, members? }`.
+
+- `default` is the log key. Every other envelope group id is an opaque 64-hex id, so the host learns neither labels nor which topics a group protects. Topics bind to groups with `$reducers.topics[t].group`, which cannot change on private logs.
+- **Flat** groups publish one write-once HPKE lockbox per reader; **tree** groups reference a Key-Tagged TreeKEM DAG for O(log N) rotation ([sub-linear group rotation](docs/SUBLINEAR_GROUP_ROTATION.md)).
+- **Per-group policy:** `minSuite`, `paddingBucketBytes`, `hideEnvelopeAuthor`, `rotateOnRemove` and `maxOpsPerEpoch` (kernel-enforced per group and epoch).
+- **Private groups** (`chronolog/groups:privateGroups`) live in an encrypted application topic: their existence, membership and rotations stay sealed inside the encrypted partition. They key row-level `chronolog-group-box/v1` payloads with O(1) adds and forward-secret removals, and are flat only.
+- The kernel enforces per-group writes (`group:mismatch`), and an encrypted operation can read only `$*` topics plus its own group (`group:foreign_assumption`).
+- `session.groups.{create, rotate, addMember, removeMember, seal, unseal, unsealRows, hasKey, currentEpoch, list, get, groupOf, key, installKey}`. `removeMember` rotates every group (with `rotateOnRemove`, the default) whose latest epoch the member holds; `keysNeedsRotation()` reports `staleGroups`; `wipeSecrets()` zeroes every held key.
+
+### Cryptography
+
+- **Lockboxes:** real RFC 9180 HPKE with either classical X25519 (`hpke-x25519-aes256gcm`) or hybrid post-quantum X-Wing, ML-KEM-768 + X25519 (`hpke-xwing-aes256gcm`). Devices hold Ed25519 signing, X25519 `wrapKey` and X-Wing `pqWrapKey` identities. Every lockbox names its suite, and boxes below the group's `minSuite` are rejected.
+- **Envelopes:** one AEAD suite, `hkdf-aes-256-gcm`: a per-operation AES-256-GCM key derived with HKDF-SHA256 from the epoch key and a 192-bit salt (the 24-byte nonce). The envelope's `group` is bound into the AAD (`chronolog/envelope-aad/v2`).
+- **Padded anonymous envelopes:** `paddingBucketBytes` pads payloads to power-of-two buckets; `hideEnvelopeAuthor` replaces the author with `ANONYMOUS_AUTHOR` and adds a `mailboxTag` that a blind host verifies against the epoch's published `mailboxVerifyKey`.
+- **Signatures:** one strict Ed25519 verifier (`verifyEd25519Sync`) everywhere, including signals and reducers.
+- **Reconnect rewrapping:** an offline peer re-encrypts its original signed bytes under the newest epoch, keeping `opId`, `authorTimestampMs` and the signature.
+
+### Blind hosting
+
+On `privateLog: true`, the control topics (`$reducers`, `$admission`, `$seals`, `$keys`, `$publications`, `$mounts`, `$builders`) change only through `public` operations, which read only `$*` topics and public CAS; application topics change only through encrypted operations. An untrusted edge server calls `replayBlindHostControl()` from `@chronolog/peer-session/kernel` with zero decryption keys and derives the same control state, `publicPartition` roots, per-group `mailboxVerifyKeys`, `seenOpsRoot`, `admissionSchedule` and reachable public CAS set as every full replica, using the same control-plane derivation.
+
+### Snapshots, views and signals
+
+- **Snapshots:** a replica can boot from a materialized snapshot. It is trusted when local or verified by its embedded admission evidence, and otherwise provisional until replay confirms it. See the [CRDT contract](docs/CRDT_CONTRACT.md).
+- **Reactive views:** `createLiveView` (coherent snapshots with topic and SQL-table invalidation), `forwardSessionEvents` (explicit retractions on suffix rewind) and `createViewStore` (local drafts).
+- **Signals:** `@chronolog/signals` is a signed, bounded, ephemeral live lane governed by the `$admission` signal rules.
 
 ---
 
 ## Standard Modules
 
-Chronolog pins a suite of 23 audited ES Modules into public CAS at genesis:
+Chronolog pins 23 ES modules into public CAS at genesis:
 
 | Category | Module | Purpose |
 | --- | --- | --- |
-| **Control Plane** | `chronolog/admission` | Unified `$admission`: `attestedAdmission`, `multisigAdmission`, `openAdmission`, `createAdmission`, and `adminOnlyReducers`. |
-| | `chronolog/seals` | `monotonicSeals` — plain-data irreversible reducer hash locks and `frozen`/`append-only` JSON path seals enforced by `TopicKernel`. |
-| | `chronolog/reducer` | `defineReducer` — self-describing declarative reducer builder with schema validation, capability/scope checks, pre/post hooks, and auto `describe()`. |
-| | `chronolog/keys` | Hybrid PQ X-Wing / X25519 HPKE epochs, Key-Tagged TreeKEM (`rotateTreeEpoch`), compartment `rings`/`topicRings`, `$keys.policy`, recovery vault, and `needsRotation`. |
-| | `chronolog/publications` | Signed static application releases referencing public CAS hashes and `chronolog-tree/v1` `treeRoot`. |
-| | `chronolog/mounts` | `verifiedMounts` — Ed25519-signed snapshots of external Chronolog logs queryable via `ctx.mountQuery()`. |
-| | `chronolog/builders` | `attestedBuilders` & `attestedReducers` — M-of-N builder/auditor governance for derivations and reducer upgrades. |
-| **Privacy & Vaults** | `chronolog/vaults` | `privateVaults` — encrypted-partition Private Capability Vaults with $O(1)$ adds, forward-secret per-vault removals, and `$keys.policy.minSuite` enforcement. |
-| **Relational SQL** | `chronolog/sql` | First-class SQLite-CAS topic reducer with migrations, preconditions/postconditions, write RLS, and user-owned DDL. |
-| | `chronolog/rls` | Static `readonly` validation, trigger generation (`applyRls`, `stampRowOp`, `enableAuditLog`), and write-time crypto policies (`sealRecipientsPolicy`, `vaultBoxPolicy`). |
-| | `chronolog/sqlite-helpers` | Helpers (`defineSqlReducer`, `withDb`, `rowsToObjects`) for custom SQLite-backed reducers. |
-| **Guards & Patterns** | `chronolog/guards` | Composable JS & SQL pre/post condition helpers (`guardReducer`, `requireAuthorChain`, `requireTopicVersion`, `sqlBasedOnRow`, `sqlRequireAuthorLastOp`). |
-| | `chronolog/quotas` | Deterministic per-author token-bucket rate limits & quotas driven by `tx.authorTimestampMs`. |
-| | `chronolog/queue` | Deterministic job queue with time-based leases, retries, and dead-letter handling. |
-| | `chronolog/votes` | Weighted voting, quorum polls, and timelocked decision tallies. |
-| | `chronolog/schema` | Lightweight deterministic JSON schema validation (`validate`) and versioned `migrateState`. |
-| | `chronolog/audit` | Hash-chained tamper-evident audit log reducer with chain integrity verification. |
-| **Data Structures** | `chronolog/crdt` | Out-of-order-safe LWW maps, sets, and counters. |
-| | `chronolog/text` | RGA collaborative text editing with stable character identifiers. |
-| | `chronolog/ledger` | Double-entry accounts, holds, and allowances. |
+| **Control plane** | `chronolog/admission` | `$admission`: `defineAdmission`, `attestedAdmission`, `openAdmission`, `multisigAdmission`, `createAdmission`, and `adminOnlyReducers`. |
+| | `chronolog/seals` | `monotonicSeals` (`$seals`) and `privateSeals` (encrypted `chronolog.seals.<group>`): reducer pins and `frozen` / `append-only` paths. |
+| | `chronolog/groups` | `keyGroups` (`$keys`: flat or TreeKEM envelope groups, per-group policy, recovery vault, `needsRotation`) and `privateGroups` (sealed private groups). |
+| | `chronolog/keybox` | Shared lockbox rules: suites, suite ranking, `minSuite` checks and box validation. |
+| | `chronolog/reducer` | `defineReducer`: declarative reducers with schema validation, capability and scope checks, hooks and `describe()`. |
+| | `chronolog/publications` | `signedReleases`: static releases referencing public CAS and a `chronolog-tree/v1` `treeRoot`. |
+| | `chronolog/mounts` | `verifiedMounts`: signed snapshots of other logs, queried with `ctx.mountQuery()`. |
+| | `chronolog/builders` | `attestedBuilders` and `attestedReducers`: M-of-N builder and auditor governance. |
+| **Relational SQL** | `chronolog/sql` | SQLite-CAS topic reducer with migrations, pre/postconditions, write RLS and user-owned DDL. |
+| | `chronolog/rls` | `applyRls`, `stampRowOp`, `enableAuditLog`, `getOwnedTables`, `recordTableOwners`, `sealRecipientsPolicy`, `groupBoxPolicy`. |
+| | `chronolog/sqlite-helpers` | `defineSqlReducer`, `withDb`, `rowsToObjects` for custom SQLite reducers. |
+| **Guards & patterns** | `chronolog/guards` | `guardReducer`, `requireAuthorChain`, `requireOpsAccepted`, `requireTopicVersion`, `sqlBasedOnRow`, `sqlRowMatches`, `sqlRequireAuthorLastOp`. |
+| | `chronolog/quotas` | Deterministic per-author token buckets driven by `tx.authorTimestampMs`. |
+| | `chronolog/queue` | Job queue with time-based leases, retries and dead letters. |
+| | `chronolog/votes` | Weighted voting, quorum polls and timelocked tallies. |
+| | `chronolog/schema` | JSON schema validation (`validate`) and versioned `migrateState`. |
+| | `chronolog/audit` | Hash-chained tamper-evident audit log. |
+| **Data structures** | `chronolog/crdt` | Out-of-order-safe LWW maps, OR-sets, PN-counters and ordered lists. |
+| | `chronolog/text` | RGA collaborative text with stable character ids. |
+| | `chronolog/ledger` | Double-entry accounts, holds and allowances. |
 | | `chronolog/workflow` | Role-gated state machines with multi-approval transitions. |
 | | `chronolog/fs` | Hierarchical path tree with deterministic conflict naming. |
-| **Registry** | `chronolog/registry` | Dogfooded SQLite+FTS5 package registry storing `chronolog-pkg/v1` releases and signed attestations. |
+| **Registry** | `chronolog/registry` | SQLite + FTS5 package registry with releases and signed attestations. |
 
 ---
 
@@ -163,9 +196,11 @@ import { openNativeDevice } from '@chronolog/peer-session/native'
 const device = await openNativeDevice({ path: './app.sqlite', create: true })
 
 const created = await createLogGenesis({
+  privateLog: true,
   creator: {
     publicKey: device.identity.publicKey,
     wrapKey: device.wrapKey.publicKey,
+    pqWrapKey: device.pqWrapKey?.publicKey,
     reader: true,
     writer: true,
     administrator: true,
@@ -180,7 +215,7 @@ const session = await createApplicationSession({
   epochKeys: new Map([[0, created.epoch0Key!]]),
 })
 
-await (await session.submit({
+const migration = {
   updates: [{
     topic: 'tasks',
     input: {
@@ -191,20 +226,21 @@ await (await session.submit({
       },
     },
   }],
-})).materialized()
+}
+const dryRun = await session.simulate(migration)   // { ok, outcome, rejectionCode, changedTopics, ... }
+if (dryRun.ok) await (await session.submit(migration)).materialized()
 
 const rows = await session.query('tasks', { sql: 'SELECT id, owner, title FROM tasks ORDER BY id', format: 'objects' })
 console.log(rows.value)
 await session.close()
 ```
 
-### 2. Installing Multi-File Packages (`chronolog-pkg/v1`), Mounting External Logs, and Mirroring CAS
+### 2. Packages, Mounts and a CAS Mirror
 
 ```ts
-import { createLogGenesis, createApplicationSession, createRegistryGenesis } from '@chronolog/peer-session'
 import { createCasMirrorHandler, createBytesStoreCasMirrorStore } from '@chronolog/peer-session/mirror'
 
-// Install a scoped, capability-attenuated multi-file package directly into $reducers
+// Install a scoped, capability-attenuated multi-file package into $reducers
 await session.installPackage({
   name: 'app/inventory',
   version: '1.0.0',
@@ -213,32 +249,42 @@ await session.installPackage({
     'math.js': 'export const clamp = n => Math.max(0, n);',
   },
   exports: { '.': 'index.js' },
-  builtins: [], // zero host capabilities granted to this package
+  builtins: [], // no host capabilities for this package
 }, {
   alias: 'app/inventory',
   topics: { stock: {} },
 })
 
-// Mount a verified snapshot of an external Registry Chronolog into $mounts
+// Mount a verified snapshot of a registry log into $mounts
 await session.mountLog('registry', registrySession)
 
-// Serve CAS subgraphs, derivation attestations, and chronolog-tree/v1 files on any WinterCG edge worker
+// Serve public CAS subgraphs, attestations and allowlisted release trees from an edge worker
 const mirrorFetch = createCasMirrorHandler({
   store: createBytesStoreCasMirrorStore(bytesStore),
   basePath: '/_cas',
+  isServableTree: hash => servedReleaseTrees.has(hash),
 })
 ```
 
-### 3. Packing TypeScript/npm Reducers with `@chronolog/pack`
+### 3. HTTP Sync Fallback
+
+```ts
+import { connectHttpSync } from '@chronolog/peer-session'
+
+// Reconciles over POST <baseUrl>/sync/control and /sync/mailbox while no peer link is up
+const link = connectHttpSync(session, { baseUrl: 'https://host.example/_sync', mode: 'fallback' })
+const { control } = await link.synchronize()   // { converged, pushed, pulled, rejected?, casRejected? }
+```
+
+### 4. Packing TypeScript/npm Reducers with `@chronolog/pack`
 
 ```ts
 import { packReducers } from '@chronolog/pack'
 
 const bundle = await packReducers({
-  entries: { 'app/planner': './src/reducers/planner.ts' },
-  builtins: { 'app/planner': ['chronolog:sqlite'] },
+  entries: { 'app/planner': { path: './src/reducers/planner.ts', builtins: ['chronolog:sqlite'] } },
 })
-// Deterministic CAS DAG ready for createLogGenesis({ bundle }) or session.installPackage(...)
+// Deterministic CAS DAG for createLogGenesis({ bundle }) or session.installPackage(...)
 ```
 
 ---
@@ -249,45 +295,46 @@ const bundle = await packReducers({
 Signed Operations (flat set ordered by authorTimestampMs, author, opId)
         │
         ▼
-  TopicKernel (O(changed) state/v3)
-        ├──► QuickJS-NG WASM Sandbox (scoped chronolog-pkg/v1, fuel, lazy readTopic)
+  TopicKernel ($admission gate, $seals, key-group partitions, state/v4 roots)
+        ├──► QuickJS-NG Sandbox (scoped chronolog-pkg/v1, one FuelMeter, deterministic stack)
         │        ├── chronolog/sql        (declarative SQL, preconditions, RLS)
         │        ├── chronolog:sqlite     (SQLite + FTS5 + sqlite-vec on 4 KiB Merkle CAS)
-        │        ├── chronolog:wasm       (invoke pure deterministic WASM modules)
+        │        ├── chronolog:wasm       (instrumented pure WASM modules)
         │        ├── chronolog:crypto     (crypto@2: sha256, hmacSha256, verifyEd25519, verifyP256, canonicalJson)
         │        ├── chronolog:cas        (explicit-link content-addressed put/get)
         │        └── ctx.mountQuery()     (verified cross-log $mounts)
-        └──► WasmSandbox (standalone runtime: 'wasm-pure', cached WebAssembly.Module)
+        └──► WasmSandbox (standalone runtime: 'wasm-pure')
         │
         ▼
-  ContentAddressedStore (unified Merkle-DAG CAS: pkg, tree, blob, enc-blob, drv, SQLite pages)
-        ├──► BytesStore (Memory | Browser OPFS/IndexedDB | Node 22+ node:sqlite)
-        ├──► P2P Subgraph Sync (sync-v3 + cas-want subgraph=true over WebRTC / WebSocket)
+  ContentAddressedStore (pkg, tree, blob, enc-blob, keytree, drv, SQLite pages)
+        ├──► BytesStore (Memory | Browser IndexedDB | Node 22+ node:sqlite)
+        ├──► Peer sync (sync-v3 + cas-want subgraphs over WebRTC / WebSocket)
+        ├──► HTTP sync (sync-v3 over POST /sync/control and /sync/mailbox)
         └──► WinterCG HTTP CAS & Derivation Mirror (@chronolog/peer-session/mirror)
 ```
 
-Chronolog requires **Node.js >= 22.15** and has **zero native C/C++ build dependencies** (`node-gyp` is never used):
+Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependencies**:
 
-- **Node.js:** Durable storage runs on Node's built-in `node:sqlite` (`DatabaseSync`).
-- **Browsers:** A dedicated Web Worker owns keys, storage (OPFS or IndexedDB), and reducer execution; the main thread imports a passive RPC facade (`@chronolog/peer-session/browser`) that never eagerly loads storage, QuickJS, or SQLite.
-- **Edge runtimes (Cloudflare Workers):** QuickJS-NG and `sqlite-cas.wasm` accept pre-compiled `WebAssembly.Module` instances; `@chronolog/peer-session/kernel` and `@chronolog/peer-session/mirror` contain zero `node:*` imports.
+- **Node.js:** durable storage on the built-in `node:sqlite`. One process owns a device directory: `openExclusiveSqliteFence()` holds an OS-level exclusive SQLite lock, and `startNativeIpcServer({ fence })` serves other local processes only while that fence is held.
+- **Browsers:** each tab's dedicated Worker owns keys, storage and reducer execution over shared multi-tab IndexedDB; the page imports a passive RPC facade (`@chronolog/peer-session/browser`) that never loads storage, QuickJS or SQLite. `connectTabWorkerOwner` / `serveTabWorkerOwner` wire up the Worker, its services and network leader election ([browser storage](docs/browser-storage.md)).
+- **Edge runtimes (Cloudflare Workers):** QuickJS-NG and `sqlite-cas.wasm` accept pre-compiled `WebAssembly.Module`s, and `createWorkerdWasmPlugin` bundles them with content-hashed names. `@chronolog/peer-session/kernel` and `/mirror` have no `node:*` imports. `runEphemeralHostedSession()` runs RAM-only sessions for hosted gateways and zeroes every key when done.
 
 ### Repository Packages
 
 | Package | Responsibility |
 | --- | --- |
-| `@chronolog/canonical` | Deterministic CBOR encoding, hashing, and canonical serialization. |
-| `@chronolog/crypto` | Ed25519 signing/cached verification, NIST P-256 & HMAC-SHA256, X25519 & hybrid PQ X-Wing (`ML-KEM-768 + X25519`) HPKE, Key-Tagged TreeKEM (`chronolog-keytree-dag/v1`), Shamir Secret Sharing, and HKDF per-op AES-256-GCM primitives. |
-| `@chronolog/protocol` | Genesis, operation, encrypted envelope, and wire format definitions. |
-| `@chronolog/records` | `BytesStore` implementations, unified Merkle-DAG `ContentAddressedStore` (`pkg`/`tree`/`blob`/`enc-blob`/`drv` codecs & subgraph traversal), and framed channels. |
-| `@chronolog/authority` | Portable signed records, input schemas, and protocol-agnostic `$admission` evidence evaluation (zero runtime/SQL imports). |
-| `@chronolog/materializer` | `TopicKernel` (O(changed) `state/v3`), `QuickJsSandbox` (scoped packages + fuel + `deepFreeze` + `ctx.can`/`ctx.reject`), `WasmSandbox` (pure WASM), `evaluateDerivation`, attestations, and all 23 standard ES modules. |
-| `chronolog-db` | Deterministic SQLite + FTS5 + `sqlite-vec` WASM driver over a 4 KiB Merkle-paged CAS VFS. |
-| `@chronolog/signals` | Signed, bounded ephemeral live-lane messaging. |
-| `@chronolog/transport-webrtc` | Direct WebRTC data-channel and media transport with in-band negotiation. |
-| `@chronolog/transport-websocket` | WebSocket framed peer channel transport. |
-| `@chronolog/peer-session` | Unified `ApplicationSession`, `createLogGenesis`, `createRegistryGenesis`, `BlindHostControlEngine` (`/kernel`), WinterCG HTTP CAS Mirror (`/mirror`), blueprints, dry-run validation, reactive views, and worker ownership. |
-| `@chronolog/pack` | Deterministic esbuild reducer packer, static determinism linter, npm/JSR tarball ingester, lockfile, and registry client. |
+| [`@chronolog/canonical`](packages/canonical/README.md) | Canonical CBOR, domain-separated hashing, bytes and schema helpers. |
+| [`@chronolog/crypto`](packages/crypto/README.md) | Ed25519 and P-256 verification, HMAC, RFC 9180 HPKE with X25519 and hybrid X-Wing, Key-Tagged TreeKEM, the epoch AEAD suite, mailbox keys, Shamir sharing. |
+| [`@chronolog/protocol`](packages/protocol/README.md) | Genesis, operation and encrypted-envelope formats, topic configuration, canonical order. |
+| [`@chronolog/records`](packages/records/README.md) | `BytesStore` implementations, the Merkle-DAG `ContentAddressedStore` and its codecs, framed peer channels. |
+| [`@chronolog/authority`](packages/authority/README.md) | Signed records, application input schemas, admission evidence, host attestations. |
+| [`@chronolog/materializer`](packages/materializer/README.md) | `TopicKernel`, `QuickJsSandbox`, `WasmSandbox`, derivations, attestations, and the 23 standard modules. |
+| [`chronolog-db`](packages/sqlite-cas/README.md) | Deterministic SQLite + FTS5 + `sqlite-vec` WASM over a 4 KiB Merkle-paged CAS VFS. |
+| [`@chronolog/signals`](packages/signals/README.md) | Signed, bounded, ephemeral live messages. |
+| [`@chronolog/transport-webrtc`](packages/transport-webrtc/README.md) | WebRTC data-channel and media transport with in-band negotiation. |
+| [`@chronolog/transport-websocket`](packages/transport-websocket/README.md) | Two-lane WebSocket peer transport. |
+| [`@chronolog/peer-session`](packages/peer-session/README.md) | `ApplicationSession`, genesis builders, HTTP sync, tab owners, the blind-host kernel (`/kernel`), the CAS mirror (`/mirror`), native ownership, views and tools. |
+| [`@chronolog/pack`](packages/pack/README.md) | Deterministic esbuild packer, determinism linter, tarball ingester, lockfile, registry client. |
 
 ---
 
@@ -298,19 +345,21 @@ pnpm install --frozen-lockfile
 pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check
 ```
 
-To build standalone distributable tarballs:
+Standalone tarballs:
 
 ```sh
-pnpm package:authority   # Portable @chronolog/authority tarball
-pnpm package:session     # Universal zero-native-build @chronolog/peer-session tarball
+pnpm package:authority   # @chronolog/authority
+pnpm package:session     # @chronolog/peer-session (zero native builds)
+pnpm package:signals     # @chronolog/signals
+pnpm package:pack        # @chronolog/pack
 ```
 
 ## Documentation
 
-- [Chronolog CRDT Contract](docs/CRDT_CONTRACT.md) — formal invariants for ordering, `state/v3`, public/encrypted partitioning, QuickJS-NG & pure WASM reducers, deterministic SQLite-CAS, write RLS, keys, TreeKEM, vaults, admission, seals, mounts, builders, and signals.
-- [Sub-Linear Group Key Rotation (`chronolog-keytree-dag/v1`)](docs/SUBLINEAR_GROUP_ROTATION.md) — CRDT-native $O(\log N)$ Key-Tagged TreeKEM over structural-sharing CAS Merkle-DAGs.
-- [Unified CAS, Packages, Derivations & Registry](docs/PACKAGES_AND_DERIVATIONS.md) — `chronolog-pkg/v1`, `chronolog-tree/v1`, `chronolog-blob/v1`, `chronolog-enc-blob/v1`, `chronolog-drv/v1`, pure WASM, `$mounts`, `$builders`, HTTP CAS mirrors, `@chronolog/pack`, and the dogfooded Registry Chronolog.
-- [Authored Operation-Set Guide](docs/authored-operation-set.md) — operation lifecycle, offline authoring, reconnect rewrapping, reactive views, and checkpoint bootstrap.
-- [Browser Storage Architecture](docs/browser-storage.md) — OPFS, IndexedDB, capability probing, and single-owner worker isolation.
-- [Performance](docs/PERFORMANCE.md) — `sync-v3` reconciliation protocol, O(changed) kernel cost model, and the `pnpm bench` harness.
-- [Documentation Index](docs/README.md) — package guides for `@chronolog/peer-session`, `@chronolog/materializer`, `chronolog-db`, `@chronolog/authority`, `@chronolog/signals`, and `@chronolog/transport-webrtc`.
+- [Chronolog CRDT Contract](docs/CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots, the public/encrypted partition, reducers, SQLite-CAS, key groups, admission, seals, mounts, builders, signals and snapshot trust.
+- [Sub-Linear Group Key Rotation](docs/SUBLINEAR_GROUP_ROTATION.md): Key-Tagged TreeKEM over structural-sharing CAS DAGs.
+- [Unified CAS, Packages, Derivations & Registry](docs/PACKAGES_AND_DERIVATIONS.md): CAS formats, fuel and WASM instrumentation, mirrors, `$mounts`, `$builders`, `@chronolog/pack` and the registry log.
+- [Authored Operation-Set Guide](docs/authored-operation-set.md): operation lifecycle, offline authoring, rewrapping, retention, views and checkpoints.
+- [Browser Storage Architecture](docs/browser-storage.md): multi-tab IndexedDB, tab owners and capability probing.
+- [Performance](docs/PERFORMANCE.md): the sync-v3 protocol, kernel cost model and the `pnpm bench` harness.
+- [Documentation Index](docs/README.md).

@@ -67,6 +67,8 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
   let last: HttpSyncLinkResult | null = null
   let running: Promise<HttpSyncLinkResult> | undefined, again = false
   let pushTimer: ReturnType<typeof setTimeout> | undefined
+  /** Facts authored locally since the last completed round of their scope: certainly not on the host yet. */
+  const fresh: Record<FactScope, Set<string>> = { public: new Set(), private: new Set() }
 
   const getFacts = (scope: FactScope) => (ids: readonly string[]): Promise<readonly HttpSyncFactItem[]> => {
     const out: HttpSyncFactItem[] = []
@@ -97,15 +99,20 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
   }
 
   const reconcileScope = async (scope: FactScope): Promise<HttpSyncReconcileResult> => {
-    const reconcile = (casWant?: readonly string[]) => {
+    const reconcile = async (casWant?: readonly string[]) => {
       // A private copy: the client adds ids as it accepts them; the session's own set is
       // updated by mergeFacts.
       const ids = new FactIdSet()
       for (const id of session.factIds(scope).ids('')) ids.add(id)
-      return client.reconcile(SCOPES[scope], {
+      const optimisticPush = [...fresh[scope]]
+      const result = await client.reconcile(SCOPES[scope], {
         ids, signal, getFacts: getFacts(scope), onReceive: onReceive(scope),
+        ...(optimisticPush.length > 0 ? { optimisticPush } : {}),
         ...(casWant === undefined ? {} : { casWant }),
       })
+      // The round completed: those facts were delivered or reported refused.
+      for (const id of optimisticPush) fresh[scope].delete(id)
+      return result
     }
     let result = await reconcile()
     const requested = new Set<string>()
@@ -120,10 +127,12 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
 
   const syncOnce = async (): Promise<HttpSyncLinkResult> => {
     signal.throwIfAborted()
-    const control = await reconcileScope('public')
-    const mailbox = session.genesis.privateLog && session.isReader(session.device.identity.publicKey)
-      ? await reconcileScope('private')
-      : undefined
+    const reader = (): boolean => session.genesis.privateLog && session.isReader(session.device.identity.publicKey)
+    // Both scopes run concurrently when this device already reads; a device that becomes a reader
+    // through the control round reconciles the mailbox after it.
+    const early = reader() ? reconcileScope('private') : undefined
+    const control = await reconcileScope('public').finally(() => early?.catch(() => undefined))
+    const mailbox = early !== undefined ? await early : reader() ? await reconcileScope('private') : undefined
     return last = { control, ...(mailbox === undefined ? {} : { mailbox }) }
   }
 
@@ -143,6 +152,7 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
   const background = (): void => { if (automatic()) void synchronize().catch(() => undefined) }
 
   const stopFacts = session.onFacts((delta: FactsDelta) => {
+    for (const item of delta.items) if (item.source === undefined) fresh[item.scope].add(item.id)
     if (!delta.items.some(item => item.source !== HTTP_SYNC_SOURCE)) return
     if (pushTimer !== undefined || !automatic()) return
     pushTimer = setTimeout(() => { pushTimer = undefined; background() }, pushDelayMs)

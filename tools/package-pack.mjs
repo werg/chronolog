@@ -40,7 +40,7 @@ const declaration = declarations([entry]);
 const inputs = [...new Set([
   ...runtimeInputs, ...declaration.inputs,
   'package.json', 'pnpm-lock.yaml', 'tsconfig.base.json',
-  'packages/pack/package.json', 'tools/package-pack.mjs', 'tools/lib/npm-cli.mjs',
+  'packages/pack/package.json', 'packages/pack/README.md', 'tools/package-pack.mjs', 'tools/lib/npm-cli.mjs',
 ])].sort();
 
 const changed = git(['status', '--porcelain', '--untracked-files=all', '--', ...inputs]).trim();
@@ -55,6 +55,7 @@ const files = new Map();
 for (const file of bundled.outputFiles) files.set(relative(packageRoot, file.path).replaceAll('\\', '/'), file.contents);
 for (const [path, content] of declaration.files) files.set(path, content);
 files.set('index.d.ts', `export * from './types/packages/pack/src/index.js';\n`);
+files.set('README.md', await readFile(join(root, 'packages/pack/README.md')));
 
 files.set('package.json', JSON.stringify({
   name: '@chronolog/pack',
@@ -64,7 +65,7 @@ files.set('package.json', JSON.stringify({
   exports: {
     '.': { types: './index.d.ts', import: './index.mjs' },
   },
-  files: ['*.mjs', '*.d.ts', 'types', 'provenance.json'],
+  files: ['*.mjs', '*.d.ts', 'types', 'README.md', 'provenance.json'],
   dependencies: {
     esbuild: '^0.28.2',
   },

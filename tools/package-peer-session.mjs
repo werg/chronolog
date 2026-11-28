@@ -166,7 +166,7 @@ files.set('package.json', JSON.stringify({
   name: '@chronolog/peer-session',
   version,
   type: 'module',
-  description: 'Chronolog v2 Merkle-DAG CRDT peer sessions with QuickJS-NG Import-Map reducers, deterministic SQLite-CAS WASM, and zero native builds',
+  description: 'Chronolog Merkle-DAG CRDT peer sessions with hash-pinned QuickJS-NG reducers, deterministic SQLite-CAS WASM, and zero native builds',
   exports: exportsMap,
   files: ['*.mjs', '*.d.ts', 'chunks', 'types', 'wasm', 'README.md', 'provenance.json'],
   dependencies: {

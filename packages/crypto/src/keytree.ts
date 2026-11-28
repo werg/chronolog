@@ -90,7 +90,7 @@ export interface KeyTreeEpochPayload {
 
 /**
  * Root CAS node (canonical JSON) of a Key-Tagged TreeKEM epoch. `leafChunkRefs` point to the
- * compact leaf directory (`chronolog-keytree-leaves/v1`) that `chronolog/keys` reads to derive the
+ * compact leaf directory (`chronolog-keytree-leaves/v1`) that `chronolog/groups` reads to derive the
  * epoch's member set without walking the full tree; `readKeyTreeFromCas` rejects any tree whose
  * leaf nodes disagree with that directory.
  */
@@ -453,7 +453,7 @@ const ROOT_JSON_LIMITS = { maxBytes: 256 * 1024, maxNodes: 32_768, maxDepth: 8 }
 
 /**
  * Persist a `KeyTreeEpochPayload` into public CAS as a structural-sharing binary Merkle-DAG of
- * canonical-JSON nodes (canonical JSON so `chronolog/keys` can parse it natively inside QuickJS):
+ * canonical-JSON nodes (canonical JSON so `chronolog/groups` can parse it natively inside QuickJS):
  * - Unchanged subtrees and leaf-directory chunks reuse existing CAS hashes (zero bytes rewritten).
  * - Every CAS node stays well below 64 KiB even for 100,000+ hybrid PQ X-Wing members.
  * - The root (`chronolog-keytree-dag/v1`) is O(log N + N/256) bytes with explicit CAS links to the
@@ -549,11 +549,15 @@ function validNode(n: unknown, leafCount: number): n is KeyTreeNodePublic {
 function validBox(b: unknown, leafCount: number): b is KeyTaggedBox {
   if (!isObject(b)) return false
   const { targetNode, targetPubKeyHash, pathNode, suite, encapsulatedKey, ciphertext } = b
-  return typeof targetNode === 'number' && Number.isSafeInteger(targetNode) && targetNode >= 1 && targetNode < leafCount * 2 &&
-    typeof pathNode === 'number' && Number.isSafeInteger(pathNode) && pathNode >= 1 && pathNode < leafCount &&
-    typeof targetPubKeyHash === 'string' && HEX32_RE.test(targetPubKeyHash) && validBoxSuite(suite) &&
-    typeof encapsulatedKey === 'string' && HEX_DATA_RE.test(encapsulatedKey) &&
-    typeof ciphertext === 'string' && HEX_DATA_RE.test(ciphertext)
+  if (
+    typeof targetNode !== 'number' || !Number.isSafeInteger(targetNode) || targetNode < 1 || targetNode >= leafCount * 2 ||
+    typeof pathNode !== 'number' || !Number.isSafeInteger(pathNode) || pathNode < 1 || pathNode >= leafCount ||
+    typeof targetPubKeyHash !== 'string' || !HEX32_RE.test(targetPubKeyHash) || !validBoxSuite(suite) ||
+    typeof encapsulatedKey !== 'string' || typeof ciphertext !== 'string'
+  ) return false
+  const expectedEncLen = suite === KEY_BOX_SUITE_XWING ? 2240 : 64
+  return encapsulatedKey.length === expectedEncLen && HEX_DATA_RE.test(encapsulatedKey) &&
+    ciphertext.length === 96 && HEX_DATA_RE.test(ciphertext)
 }
 
 /** True when heap index `index` lies inside the subtree rooted at `root`. */
@@ -567,7 +571,7 @@ function inSubtree(root: number, index: number): boolean {
  * Reconstruct and validate a `KeyTreeEpochPayload` from a `chronolog-keytree-dag/v1` root in CAS.
  * Rejects (`corrupt: true`) malformed nodes, nodes outside their subtree, `pubKeyHash` values that
  * do not hash their `pubKey`, and any disagreement between leaf nodes and the leaf directory that
- * `chronolog/keys` derives the epoch's member set from. Reports exact missing CAS hashes otherwise.
+ * `chronolog/groups` derives the epoch's member set from. Reports exact missing CAS hashes otherwise.
  */
 export async function readKeyTreeFromCas(
   rootHash: string,
@@ -579,6 +583,7 @@ export async function readKeyTreeFromCas(
   const corrupt = { ok: false, missingHashes: [], corrupt: true } as const
   const rootBytes = await getCas(rootHash)
   if (rootBytes === null) return { ok: false, missingHashes: [rootHash] }
+  if (rootBytes.byteLength > ROOT_JSON_LIMITS.maxBytes) return corrupt
   const parsed = parseJsonBytes(rootBytes)
   if (!isObject(parsed) || parsed.format !== KEY_TREE_DAG_FORMAT) return corrupt
   const { suite, epoch, leafCount } = parsed
@@ -586,10 +591,14 @@ export async function readKeyTreeFromCas(
   if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0 || !isPowerOfTwoLeafCount(leafCount)) return corrupt
   const treeRootHash = parseCasRefHash(parsed.treeRootRef)
   if (treeRootHash === null || !Array.isArray(parsed.leafChunkRefs) || !Array.isArray(parsed.copathBoxes)) return corrupt
+  const maxLeafChunks = Math.ceil(leafCount / KEY_TREE_LEAF_CHUNK_SLOTS)
+  if (parsed.leafChunkRefs.length > maxLeafChunks || parsed.copathBoxes.length > leafCount * 2) return corrupt
   const leafChunkHashes: string[] = []
+  const seenLeafChunks = new Set<string>()
   for (const ref of parsed.leafChunkRefs) {
     const h = parseCasRefHash(ref)
-    if (h === null) return corrupt
+    if (h === null || seenLeafChunks.has(h)) return corrupt
+    seenLeafChunks.add(h)
     leafChunkHashes.push(h)
   }
   const copathBoxes: KeyTaggedBox[] = []
@@ -733,8 +742,16 @@ export async function openTreeEpoch(options: {
     return null
   }
 
+  let attempts = 0
+  const MAX_DECRYPT_ATTEMPTS = 64
   for (const box of payload.copathBoxes) {
     if (!isStrictAncestor(box.pathNode, box.targetNode)) continue
+    const matchesTarget =
+      (pqHash !== null && box.targetPubKeyHash === pqHash && box.suite === KEY_BOX_SUITE_XWING) ||
+      (box.targetPubKeyHash === wrapHash && box.suite === KEY_BOX_SUITE_X25519) ||
+      (options.cachedNodeSeeds?.has(box.targetPubKeyHash) === true && box.suite === internalSuite && box.targetNode < payload.leafCount)
+    if (!matchesTarget) continue
+    if (++attempts > MAX_DECRYPT_ATTEMPTS) break
     let seed: Uint8Array | null
     try {
       seed = await openCandidate(box)

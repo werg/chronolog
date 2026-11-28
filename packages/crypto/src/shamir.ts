@@ -55,25 +55,31 @@ export function splitSecret(secret: Uint8Array, threshold: number, totalShares: 
     throw new Error('SHAMIR_INVALID_THRESHOLD')
   }
   const len = secret.length
-  // Random polynomial coefficients c_1..c_{threshold-1} for each byte position
+  // Random polynomial coefficients c_1..c_{threshold-1} for each byte position (chunked for WebCrypto 64 KiB limit)
   const coeffs = new Uint8Array((threshold - 1) * len)
-  if (coeffs.length > 0) crypto.getRandomValues(coeffs)
+  for (let offset = 0; offset < coeffs.length; offset += 65_536) {
+    crypto.getRandomValues(coeffs.subarray(offset, Math.min(coeffs.length, offset + 65_536)))
+  }
 
   const shares: ShamirShare[] = []
-  for (let i = 1; i <= totalShares; i++) {
-    const out = new Uint8Array(len)
-    for (let pos = 0; pos < len; pos++) {
-      // Evaluate P(i) = secret[pos] + c_1*i + c_2*i^2 + ... via Horner's method
-      let acc = 0
-      for (let d = threshold - 1; d >= 1; d--) {
-        acc = gfMul(acc, i) ^ coeffs[(d - 1) * len + pos]!
+  try {
+    for (let i = 1; i <= totalShares; i++) {
+      const out = new Uint8Array(len)
+      for (let pos = 0; pos < len; pos++) {
+        // Evaluate P(i) = secret[pos] + c_1*i + c_2*i^2 + ... via Horner's method
+        let acc = 0
+        for (let d = threshold - 1; d >= 1; d--) {
+          acc = gfMul(acc, i) ^ coeffs[(d - 1) * len + pos]!
+        }
+        acc = gfMul(acc, i) ^ secret[pos]!
+        out[pos] = acc
       }
-      acc = gfMul(acc, i) ^ secret[pos]!
-      out[pos] = acc
+      shares.push({ index: i, bytes: out })
     }
-    shares.push({ index: i, bytes: out })
+    return shares
+  } finally {
+    coeffs.fill(0)
   }
-  return shares
 }
 
 /**

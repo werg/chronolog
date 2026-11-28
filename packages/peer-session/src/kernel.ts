@@ -106,6 +106,13 @@ export {
   type LogBlueprintV1,
 } from './utilities.js'
 export {
+  readSnapshotBundleHeader,
+  snapshotEvidence,
+  SNAPSHOT_BUNDLE_VERSION,
+  type SnapshotBundleHeader,
+  type SnapshotCoverage,
+} from './snapshot-codec.js'
+export {
   runEphemeralHostedSession,
   type HostedEncryptedEnvelopeExport,
   type HostedSealedCasItem,

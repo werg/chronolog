@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// In Chronolog v2 there are zero native C/C++ builds — all test suites run in pure JS + WASM + built-in node:sqlite!
+// Chronolog has zero native C/C++ builds — all test suites run in pure JS + WASM + built-in node:sqlite!
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';

@@ -83,7 +83,7 @@ describe('host-attested auto-admission into an X-Wing epoch', () => {
       await sCreator.mergeFacts(memberFacts)
       await sMember.mergeFacts(creatorFacts)
       await sDevice.mergeFacts(await sCreator.exportFacts())
-      expect(sDevice.permissions().readers).toContain(admission.publicKey)
+      expect(sDevice.admission.roster().readers).toContain(admission.publicKey)
       expect(sDevice.hasEpochKey(0)).toBe(true)
       expect(sDevice.status.keyState).toBe('ready')
     } finally {

@@ -96,7 +96,7 @@ function checkTarget(fromFile, lineNo, rawTarget, label = display(fromFile), bas
   const pathPart = hashAt === -1 ? target : target.slice(0, hashAt);
   const fragment = hashAt === -1 ? "" : decodeURIComponent(target.slice(hashAt + 1));
   const resolved = pathPart === "" ? fromFile : resolve(baseDir, decodeURIComponent(pathPart));
-  if (!resolved.startsWith(root) || !existsSync(resolved)) {
+  if ((resolved !== root && !resolved.startsWith(root + '/')) || !existsSync(resolved)) {
     problems.push(`${label}:${lineNo}: broken link target "${rawTarget}"`);
     return;
   }

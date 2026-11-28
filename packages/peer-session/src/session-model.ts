@@ -1,0 +1,211 @@
+/**
+ * Data shapes of an `ApplicationSession` (re-exported from session.ts). Kept free of runtime code
+ * so the session's modules (fact store, key groups, admission, snapshots) share them without
+ * import cycles.
+ */
+import type { AdmissionEvidence } from '@chronolog/authority'
+import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
+import type { EncryptedOperationEnvelope, JsonValue, OperationCore, SignedOperation } from '@chronolog/protocol'
+import type { CasPartition } from '@chronolog/records'
+import type { EpochKeyBox, KeysPolicy } from './genesis.js'
+import type { RetentionEvidence } from './operation.js'
+import type { ApplicationEvent } from './session-types.js'
+
+export interface SessionCasNode {
+  readonly hash: string
+  readonly bytes: Uint8Array
+  readonly partition: CasPartition
+}
+
+/** Sync-v3 fact scopes: public = public ops + admission evidence; private = encrypted envelopes. */
+export type FactScope = 'public' | 'private'
+
+/** Facts added since the last `onFacts` notification, tagged with the link that delivered them. */
+export interface FactsDelta {
+  readonly items: readonly { readonly scope: FactScope; readonly id: string; readonly source?: string }[]
+}
+
+export interface SessionFacts {
+  readonly genesisBytes?: Uint8Array
+  readonly publicOps: readonly Uint8Array[]
+  readonly encryptedEnvelopes: readonly Uint8Array[]
+  readonly casNodes: readonly SessionCasNode[]
+  readonly retentions: readonly RetentionEvidence[]
+  readonly evidence: readonly AdmissionEvidence[]
+}
+
+export interface AdmissionScheduleEntry {
+  readonly effectiveAfterMs: number
+  readonly policy: JsonValue
+}
+
+export interface SealsTopicState {
+  readonly reducers: Readonly<Record<string, true>>
+  readonly paths: Readonly<Record<string, Readonly<Record<string, 'frozen' | 'append-only'>>>>
+}
+
+export interface SimulationResult {
+  readonly ok: boolean
+  readonly outcome: 'accepted' | 'rejected'
+  readonly rejectionCode: string | null
+  readonly rejectionDetail?: string
+  readonly events: readonly ApplicationEvent[]
+  readonly changedTopics: readonly string[]
+  readonly stateRoot: string
+}
+
+export interface MemberRecord {
+  readonly publicKey: string
+  readonly wrapKey?: string
+  readonly pqWrapKey?: string
+  readonly label?: string
+  readonly scopes?: readonly string[]
+  readonly expiresAtMs?: number
+  /** Author of the operation that admitted this member (may grant it lockboxes). */
+  readonly admittedBy?: string
+  readonly reader: boolean
+  readonly writer: boolean
+  readonly administrator: boolean
+  readonly publisher: boolean
+}
+
+export interface GuardianMember {
+  readonly publicKey: string
+  readonly wrapKey?: string
+  readonly pqWrapKey?: string
+  readonly label?: string
+}
+
+export interface GuardiansConfig {
+  readonly threshold: number
+  readonly members: readonly GuardianMember[]
+}
+
+export interface RecoveryRequestRecord {
+  readonly requestId: string
+  readonly newPublicKey: string
+  readonly newWrapKey?: string
+  readonly newPqWrapKey?: string
+  readonly label: string
+  readonly verificationCode: string
+  readonly approvals: readonly string[]
+  readonly status: 'pending' | 'completed'
+  readonly createdAtMs: number
+}
+
+export interface AdmissionMultisigInfo {
+  readonly threshold: number
+  readonly signers: readonly string[]
+  readonly proposals: Readonly<Record<string, JsonValue>>
+}
+
+export interface AdmissionRoster {
+  readonly mode?: 'attested' | 'open' | 'multisig' | 'custom'
+  readonly members: readonly MemberRecord[]
+  readonly readers?: readonly string[]
+  readonly writers?: readonly string[]
+  readonly administrators?: readonly string[]
+  readonly publishers?: readonly string[]
+  readonly openReaders?: boolean
+  readonly openWriters?: boolean
+  readonly blockedAuthors?: readonly string[]
+  readonly admission: { readonly hostKey?: string } | null
+  readonly guardians?: GuardiansConfig | null
+  readonly recoveryRequests?: Readonly<Record<string, RecoveryRequestRecord>>
+  readonly multisig?: AdmissionMultisigInfo | null
+}
+
+/** One epoch of a key group (flat lockboxes or a Key-Tagged TreeKEM `treeRef`). */
+export interface KeyGroupEpoch {
+  readonly epoch: number
+  readonly suite?: KeyBoxSuite | KeyTreeSuite
+  readonly keyCommitment: string
+  readonly mailboxVerifyKey?: string
+  readonly treeRef?: string
+  readonly leafCount?: number
+  readonly activeMembers?: readonly string[]
+  readonly boxes: Readonly<Record<string, EpochKeyBox>>
+}
+
+/**
+ * One key group (`chronolog/groups`): `$keys.groups[id]` for envelope groups (`default` or an
+ * opaque 64-hex id), or `<registry>.groups[id]` for private groups (with sealed `admins`/`members`).
+ */
+export interface KeyGroupState {
+  readonly distribution?: 'flat' | 'tree'
+  readonly policy?: KeysPolicy
+  readonly currentEpoch: number
+  readonly epochs: Readonly<Record<string, KeyGroupEpoch>>
+  readonly admins?: readonly string[]
+  readonly members?: readonly string[]
+}
+
+export interface KeysTopicState {
+  readonly groups: Readonly<Record<string, KeyGroupState>>
+  readonly recovery?: {
+    readonly vault: { readonly nonce: string; readonly ciphertext: string }
+    readonly guardianShares: Readonly<Record<string, { readonly index: number; readonly box: EpochKeyBox }>>
+  }
+  readonly recoveryGrants?: Readonly<Record<string, Readonly<Record<string, { readonly index: number; readonly box: EpochKeyBox }>>>>
+}
+
+/** Member keys a lockbox can be sealed to. */
+export interface GroupMemberKeys {
+  readonly publicKey: string
+  readonly wrapKey?: string
+  readonly pqWrapKey?: string
+}
+
+export interface SealedRecipientBox {
+  readonly format: 'chronolog-sealed/v1'
+  readonly encoding: 'json' | 'bytes'
+  readonly nonce: string
+  readonly ciphertext: string
+  readonly boxes: Readonly<Record<string, EpochKeyBox>>
+}
+
+/** A payload sealed under a key group's epoch key (`session.groups.seal`). */
+export interface GroupSealedBox {
+  readonly format: 'chronolog-group-box/v1'
+  /** Registry topic of the group: `$keys` for envelope groups, else the private registry topic. */
+  readonly registry: string
+  readonly group: string
+  readonly epoch: number
+  readonly encoding: 'json' | 'bytes'
+  readonly nonce: string
+  readonly ciphertext: string
+}
+
+export interface CheckpointBootstrapSnapshot {
+  readonly topics: Readonly<Record<string, JsonValue>>
+  readonly seenOpsRoot: string
+  readonly historyDigest: string
+  /** Per-partition rolling history digests that combine to `historyDigest`. */
+  readonly historyDigests: Readonly<Record<string, string>>
+  readonly stateRoot: string
+}
+
+export interface StoredPublicOp {
+  readonly raw: Uint8Array
+  readonly signed: SignedOperation
+  readonly core: OperationCore
+}
+
+export interface StoredEncryptedEnvelope {
+  readonly digest: string
+  readonly raw: Uint8Array
+  readonly envelope: EncryptedOperationEnvelope
+  decrypted?: { readonly opId: string; readonly signed: SignedOperation; readonly core: OperationCore }
+  /** Re-read from this device's own store (written by this replica), not received from a peer. */
+  readonly fromStore?: true
+}
+
+export interface LocalPendingOp {
+  readonly raw: Uint8Array
+  readonly signed: SignedOperation
+  readonly core: OperationCore
+  currentEnvelopeDigest: string
+  currentEpoch: number
+  /** Commitment of the epoch key the current envelope is encrypted under. */
+  currentCommitment: string
+}

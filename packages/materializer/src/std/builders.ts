@@ -78,7 +78,22 @@ export const attestedReducers = {
     const newRefs = [];
     if (input.imports && typeof input.imports === 'object') {
       for (const [, v] of Object.entries(input.imports)) {
+        if (v === null && !admin) return { ok: false, code: 'admin_required', detail: 'Only administrators may delete imports' };
         if (typeof v === 'string' && CAS_REF.test(v)) newRefs.push(v);
+      }
+    }
+    if (input.topics && typeof input.topics === 'object') {
+      for (const [topicName, binding] of Object.entries(input.topics)) {
+        if (!admin && topicName.startsWith('$')) {
+          return { ok: false, code: 'admin_required', detail: 'Only administrators may modify control topic ' + topicName };
+        }
+        if (binding === null) {
+          if (!admin) return { ok: false, code: 'admin_required', detail: 'Only administrators may remove topic ' + topicName };
+          continue;
+        }
+        if (binding && typeof binding === 'object' && typeof binding.module === 'string' && CAS_REF.test(binding.module)) {
+          newRefs.push(binding.module);
+        }
       }
     }
 
@@ -105,8 +120,11 @@ export const attestedReducers = {
           if (att.payload.kind === 'build' && att.payload.outputRef === ref && builders.includes(att.signer)) {
             buildSigners.add(att.signer);
           }
-          if (att.payload.kind === 'audit' && att.payload.pkgRef === ref && att.payload.verdict === 'approved' && auditors.includes(att.signer)) {
-            auditSigners.add(att.signer);
+          if (att.payload.kind === 'audit' && att.payload.pkgRef === ref && auditors.includes(att.signer)) {
+            if (att.payload.verdict === 'revoked') {
+              return { ok: false, code: 'package_revoked', detail: 'Package revoked by trusted auditor: ' + ref };
+            }
+            if (att.payload.verdict === 'approved') auditSigners.add(att.signer);
           }
         }
         if (buildSigners.size < threshold) {

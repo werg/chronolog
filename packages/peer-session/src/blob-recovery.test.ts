@@ -33,35 +33,35 @@ describe('SHA-256 hash-addressed P2P historical blob recovery', () => {
   it('stores, checks, reads, and deletes empty and multi-chunk blobs locally', async () => {
     const f = await contentFixture(); cleanup.push(f.close)
     const empty = new Uint8Array(0)
-    const emptyInfo = await f.contents[0]!.putBlob(empty)
+    const emptyInfo = await f.contents[0]!.put(empty, { visibility: 'public' })
     expect(emptyInfo.bytes).toBe(0)
     expect(emptyInfo.hash).toBe(computeBlobDagHash(empty))
-    expect(await f.contents[0]!.hasBlob(emptyInfo.hash)).toBe(true)
-    expect(await f.contents[0]!.getBlob(emptyInfo.hash, { expectedBytes: 0 })).toEqual(empty)
+    expect(await f.contents[0]!.has(emptyInfo.hash)).toBe(true)
+    expect(await f.contents[0]!.get(emptyInfo.hash, { expectedBytes: 0 })).toEqual(empty)
 
     const large = payload(CONTENT_CHUNK_BYTES * 2 + 137)
-    const largeInfo = await f.contents[0]!.putBlob(large)
+    const largeInfo = await f.contents[0]!.put(large, { visibility: 'public' })
     expect(largeInfo.bytes).toBe(large.byteLength)
     expect(largeInfo.hash).toBe(computeBlobDagHash(large))
-    expect(await f.contents[0]!.hasBlob(largeInfo.hash)).toBe(true)
-    expect(await f.contents[0]!.getBlob(largeInfo.hash, { expectedBytes: large.byteLength })).toEqual(large)
+    expect(await f.contents[0]!.has(largeInfo.hash)).toBe(true)
+    expect(await f.contents[0]!.get(largeInfo.hash, { expectedBytes: large.byteLength })).toEqual(large)
 
-    await f.contents[0]!.deleteBlob(largeInfo.hash)
-    expect(await f.contents[0]!.hasBlob(largeInfo.hash)).toBe(false)
-    expect(await f.contents[0]!.getBlob(largeInfo.hash, { localOnly: true })).toBeNull()
+    await f.contents[0]!.discard(largeInfo.hash)
+    expect(await f.contents[0]!.has(largeInfo.hash)).toBe(false)
+    expect(await f.contents[0]!.get(largeInfo.hash, { localOnly: true })).toBeNull()
   })
 
   it('recovers multi-chunk blobs by SHA-256 hash from a connected peer and caches locally', async () => {
     const f = await contentFixture(); cleanup.push(f.close)
     const bytes = payload(CONTENT_CHUNK_BYTES * 2 + 41)
-    const info = await f.contents[0]!.putBlob(bytes)
+    const info = await f.contents[0]!.put(bytes, { visibility: 'public' })
     const p = pair(f)
 
     // Missing hash returns null cleanly without throwing.
-    expect(await f.contents[1]!.getBlob('ab'.repeat(32))).toBeNull()
+    expect(await f.contents[1]!.get('ab'.repeat(32))).toBeNull()
 
     // Recover multi-chunk blob over P2P content channel.
-    const recovered = await f.contents[1]!.getBlob(info.hash, { expectedBytes: bytes.byteLength })
+    const recovered = await f.contents[1]!.get(info.hash, { expectedBytes: bytes.byteLength })
     expect(recovered).toEqual(bytes)
     expect(p.messages.filter(m => m.message.type === 'blob-info-request')).toHaveLength(2)
     // One streamed range request carries all three leaves, each verified by its own hash.
@@ -70,26 +70,26 @@ describe('SHA-256 hash-addressed P2P historical blob recovery', () => {
 
     // Cached locally: remains available after disconnecting the peer.
     p.close()
-    expect(await f.contents[1]!.hasBlob(info.hash)).toBe(true)
-    expect(await f.contents[1]!.getBlob(info.hash, { localOnly: true })).toEqual(bytes)
+    expect(await f.contents[1]!.has(info.hash)).toBe(true)
+    expect(await f.contents[1]!.get(info.hash, { localOnly: true })).toEqual(bytes)
   })
 
   it('supports cache: false when caller does not want to persist recovered blobs locally', async () => {
     const f = await contentFixture(); cleanup.push(f.close)
     const bytes = payload(512)
-    const info = await f.contents[0]!.putBlob(bytes)
+    const info = await f.contents[0]!.put(bytes, { visibility: 'public' })
     const p = pair(f)
 
-    expect(await f.contents[1]!.getBlob(info.hash, { expectedBytes: 512, cache: false })).toEqual(bytes)
+    expect(await f.contents[1]!.get(info.hash, { expectedBytes: 512, cache: false })).toEqual(bytes)
     p.close()
-    expect(await f.contents[1]!.hasBlob(info.hash)).toBe(false)
-    expect(await f.contents[1]!.getBlob(info.hash, { localOnly: true })).toBeNull()
+    expect(await f.contents[1]!.has(info.hash)).toBe(false)
+    expect(await f.contents[1]!.get(info.hash, { localOnly: true })).toBeNull()
   })
 
   it('rejects corrupt peer bytes and falls back to an honest peer', async () => {
     const f = await contentFixture(); cleanup.push(f.close)
     const bytes = payload(4096)
-    const info = await f.contents[0]!.putBlob(bytes)
+    const info = await f.contents[0]!.put(bytes, { visibility: 'public' })
 
     // Single corrupt peer: fails SHA-256 verification and never caches corrupt bytes.
     const corruptPair = pair(f, (message, side) => {
@@ -100,8 +100,8 @@ describe('SHA-256 hash-addressed P2P historical blob recovery', () => {
       }
       return message
     })
-    await expect(f.contents[1]!.getBlob(info.hash, { expectedBytes: bytes.byteLength })).rejects.toThrow('CONTENT_BLOB_INVALID')
-    expect(await f.contents[1]!.hasBlob(info.hash)).toBe(false)
+    await expect(f.contents[1]!.get(info.hash, { expectedBytes: bytes.byteLength })).rejects.toThrow('CONTENT_BLOB_INVALID')
+    expect(await f.contents[1]!.has(info.hash)).toBe(false)
     corruptPair.close()
 
     // Corrupt source attached first + honest source attached second: transparently recovers from honest peer.
@@ -114,18 +114,18 @@ describe('SHA-256 hash-addressed P2P historical blob recovery', () => {
     const detachHonest = f.contents[1]!.attachSource('honest-peer', f.contents[0]!.source())
     cleanup.push(() => { detachCorrupt(); detachHonest() })
 
-    expect(await f.contents[1]!.getBlob(info.hash, { expectedBytes: bytes.byteLength })).toEqual(bytes)
-    expect(await f.contents[1]!.hasBlob(info.hash)).toBe(true)
+    expect(await f.contents[1]!.get(info.hash, { expectedBytes: bytes.byteLength })).toEqual(bytes)
+    expect(await f.contents[1]!.has(info.hash)).toBe(true)
   })
 
   it('rejects size mismatch and maxBytes overflow before fetching chunks', async () => {
     const f = await contentFixture(); cleanup.push(f.close)
     const bytes = payload(2048)
-    const info = await f.contents[0]!.putBlob(bytes)
+    const info = await f.contents[0]!.put(bytes, { visibility: 'public' })
     const p = pair(f)
 
-    await expect(f.contents[1]!.getBlob(info.hash, { expectedBytes: 1024 })).rejects.toThrow('CONTENT_BLOB_INVALID')
-    await expect(f.contents[1]!.getBlob(info.hash, { maxBytes: 1024 })).rejects.toThrow('CONTENT_READ_LIMIT_EXCEEDED')
+    await expect(f.contents[1]!.get(info.hash, { expectedBytes: 1024 })).rejects.toThrow('CONTENT_BLOB_INVALID')
+    await expect(f.contents[1]!.get(info.hash, { maxBytes: 1024 })).rejects.toThrow('CONTENT_READ_LIMIT_EXCEEDED')
     // No chunk-requests should have been sent!
     expect(p.messages.filter(m => m.message.type === 'blob-chunks-request')).toHaveLength(0)
   })
@@ -171,20 +171,20 @@ describe('SHA-256 hash-addressed P2P historical blob recovery', () => {
 
     // Peer A seeds a multi-chunk historical publication bundle blob
     const historicalAsset = payload(CONTENT_CHUNK_BYTES + 500)
-    const info = await a.content.putBlob(historicalAsset)
+    const info = await a.content.put(historicalAsset, { visibility: 'public' })
 
     // Peer B (via WorkerApplicationSession facade, as in a browser tab) recovers it by hash over the P2P link
-    expect(await facadeB.content.hasBlob(info.hash)).toBe(false)
-    const recovered = await facadeB.content.getBlob(info.hash, { expectedBytes: historicalAsset.byteLength })
+    expect(await facadeB.content.has(info.hash)).toBe(false)
+    const recovered = await facadeB.content.get(info.hash, { expectedBytes: historicalAsset.byteLength })
     expect(recovered).toEqual(historicalAsset)
-    expect(await facadeB.content.hasBlob(info.hash)).toBe(true)
+    expect(await facadeB.content.has(info.hash)).toBe(true)
 
     // Also test putBlob & deleteBlob through WorkerApplicationSession facade
     const browserAsset = payload(CONTENT_CHUNK_BYTES + 19)
-    const browserInfo = await facadeB.content.putBlob(browserAsset)
-    expect(await a.content.getBlob(browserInfo.hash, { expectedBytes: browserAsset.byteLength })).toEqual(browserAsset)
-    await facadeB.content.deleteBlob(browserInfo.hash)
-    expect(await facadeB.content.hasBlob(browserInfo.hash)).toBe(false)
+    const browserInfo = await facadeB.content.put(browserAsset, { visibility: 'public' })
+    expect(await a.content.get(browserInfo.hash, { expectedBytes: browserAsset.byteLength })).toEqual(browserAsset)
+    await facadeB.content.discard(browserInfo.hash)
+    expect(await facadeB.content.has(browserInfo.hash)).toBe(false)
   })
 
   it('unifies public/private lazy content pipe with opt-in keyed-convergent deduplication', async () => {
@@ -250,7 +250,7 @@ describe('SHA-256 hash-addressed P2P historical blob recovery', () => {
     // Unified CAS: release files live directly in session.cas under chronolog-blob/v1 and are served via content.getBlob
     expect(a.cas.hasSync(computeCasHash(v1Html), 'public')).toBe(true)
     expect(a.cas.hasSync(expectedV1Hash, 'public')).toBe(true)
-    expect(await a.content.hasBlob(expectedV1Hash)).toBe(true)
+    expect(await a.content.has(expectedV1Hash)).toBe(true)
 
     await (await a.publishRelease({
       entry: 'index.html',
@@ -278,7 +278,7 @@ describe('SHA-256 hash-addressed P2P historical blob recovery', () => {
 describe('windowed multi-source pull', () => {
   it('spreads range requests over several sources and retries chunks a source lacks or corrupts', async () => {
     const f = await contentFixture(3); cleanup.push(f.close)
-    const bytes = payload(CONTENT_CHUNK_BYTES * 20 + 3), info = await f.contents[0]!.putBlob(bytes), honest = f.contents[0]!.source()
+    const bytes = payload(CONTENT_CHUNK_BYTES * 20 + 3), info = await f.contents[0]!.put(bytes, { visibility: 'public' }), honest = f.contents[0]!.source()
     const served = { honest: 0, flaky: 0 }
     f.contents[1]!.attachSource('flaky', {
       manifest: async () => null, chunk: async () => null,
@@ -288,11 +288,11 @@ describe('windowed multi-source pull', () => {
       },
     })
     f.contents[1]!.attachSource('honest', { ...honest, blobChunks: (hash, start, count, onChunk, options) => { served.honest += count; return honest.blobChunks!(hash, start, count, onChunk, options) } })
-    const got = await f.contents[1]!.getBlob(info.hash, { expectedBytes: bytes.length })
+    const got = await f.contents[1]!.get(info.hash, { expectedBytes: bytes.length })
     expect(got !== null && Buffer.compare(got, bytes) === 0).toBe(true) // toEqual on MiB arrays is slow
     expect(served.flaky).toBeGreaterThan(0)
     expect(served.honest).toBeGreaterThanOrEqual(21)
-    const local = await f.contents[1]!.getBlob(info.hash, { localOnly: true })
+    const local = await f.contents[1]!.get(info.hash, { localOnly: true })
     expect(local !== null && Buffer.compare(local, bytes) === 0).toBe(true)
   })
 })

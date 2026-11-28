@@ -224,7 +224,7 @@ try {
   assert.equal(reopenedContent.sha256, contentHash); assert.equal(reopenedContent.bytes, content.length)
   passed('offline-opfs-reopen-preserves-history-and-content')
   await native.close()
-  phase = 'browser-only-finality'
+  phase = 'browser-only-signed-frontier'
   const finalized = await page.evaluate(() => (globalThis as unknown as TestWindow).authoredRtcTest.finalize())
   assert.equal(finalized.signer, identity.publicKey); assert.notEqual(finalized.closedThroughMs, null); assert.deepEqual(finalized.events, reopened.events); assert.equal(finalized.revision.view, 'final')
   passed('browser-owned-checkpoint-closes-authored-time-with-native-absent')
@@ -241,7 +241,7 @@ try {
     topology: { profile: 'chronolog-crdt-v1', transport: 'real WebRTC ICE/DTLS/SCTP', browserStorage: 'OPFS', nativeStorage: 'SQLite',
       channelOwner: 'DedicatedWorker', signaling: 'two direct one-POST loopback introductions', hostStopped: true,
       epochProvisioning: 'explicit fixture enrollment through the local test harness; cached local reopening supplies no authority/key bootstrap', browserFinalizerWithoutNative: true,
-      excludes: ['packaged Tendriller host', 'automatic key delivery', 'automatic reconnect policy', 'public NAT traversal', 'TURN interoperability', 'provider billing', 'fixed-validator quorum finality'] },
+      excludes: ['packaged Tendriller host', 'automatic key delivery', 'automatic reconnect policy', 'public NAT traversal', 'TURN interoperability', 'provider billing', 'threshold-quorum history admission'] },
     metrics: { host: { before: hostBefore, after: host }, browserHttp: { before: requestsBefore, after: browserRequests },
       reconnect: { elapsedMs: reconnectElapsedMs, routes: [first.route, second.route], originalProposalId: saved.intent.proposalId, retriedProposalId: retried.intent.proposalId },
       signaling: after.signaling, reliable: { before: before.stats, after: after.stats }, nativeChannels: { before: nativeBefore, after: nativeChannel!.stats },

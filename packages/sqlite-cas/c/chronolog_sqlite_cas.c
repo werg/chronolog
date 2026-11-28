@@ -438,7 +438,7 @@ static int startsWithNoCase(const char* s, const char* prefix) {
 }
 
 static int isReservedTable(const char* name) {
-  return startsWithNoCase(name, "_rls_") || startsWithNoCase(name, "sqlite_") || startsWithNoCase(name, "chronolog_");
+  return startsWithNoCase(name, "_rls_") || startsWithNoCase(name, "_chronolog_") || startsWithNoCase(name, "sqlite_") || startsWithNoCase(name, "chronolog_");
 }
 
 static int isAllowedVtab(const char* mod) {
@@ -471,9 +471,9 @@ static int chronologAuthorizer(
     return SQLITE_DENY;
   }
 
-  /* mode 2 = readonly: strictly SELECT, READ, FUNCTION, and read-only page_size/data_version (for vec0/fts5) */
+  /* mode 2 = readonly: strictly SELECT, READ, FUNCTION, RECURSIVE, and read-only page_size/data_version (for vec0/fts5) */
   if (g_auth_mode == 2) {
-    if (action == SQLITE_SELECT || action == SQLITE_READ || action == SQLITE_FUNCTION) {
+    if (action == SQLITE_SELECT || action == SQLITE_READ || action == SQLITE_FUNCTION || action == SQLITE_RECURSIVE) {
       return SQLITE_OK;
     }
     if (action == SQLITE_PRAGMA && arg1 && arg2 == NULL &&
@@ -505,9 +505,10 @@ static int chronologAuthorizer(
     return SQLITE_OK;
   }
   if (action == SQLITE_INSERT || action == SQLITE_UPDATE || action == SQLITE_DELETE) {
-    /* Allow triggers installed by admin (_rls_*) to read, never allow user SQL to mutate _rls_* tables;
+    /* Allow triggers installed by admin (_rls_*) to mutate _rls_ or _chronolog_ tables, never allow user SQL to mutate them directly;
        sqlite_master/sqlite_schema internal DDL writes are allowed here because DEFENSIVE=1 blocks direct user DML on them. */
-    if (startsWithNoCase(arg1, "_rls_") && (!triggerOrView || !startsWithNoCase(triggerOrView, "_rls_"))) {
+    if ((startsWithNoCase(arg1, "_rls_") || startsWithNoCase(arg1, "_chronolog_")) &&
+        (!triggerOrView || !startsWithNoCase(triggerOrView, "_rls_"))) {
       return SQLITE_DENY;
     }
     if (startsWithNoCase(arg1, "sqlite_") && strcasecmp(arg1, "sqlite_master") != 0 && strcasecmp(arg1, "sqlite_schema") != 0) {
@@ -562,7 +563,9 @@ EMSCRIPTEN_KEEPALIVE int chronolog_init(void) {
 
 EMSCRIPTEN_KEEPALIVE void chronolog_set_context(const char* actor, const char* opId, double opTimeMs) {
   if (actor && strlen(actor) == 64) { memcpy(g_actor, actor, 65); }
+  else { memset(g_actor, '0', 64); g_actor[64] = '\0'; }
   if (opId && strlen(opId) == 64) { memcpy(g_op_id, opId, 65); }
+  else { memset(g_op_id, '0', 64); g_op_id[64] = '\0'; }
   g_op_time_ms = (sqlite3_int64)opTimeMs;
 }
 
@@ -599,6 +602,10 @@ EMSCRIPTEN_KEEPALIVE sqlite3* chronolog_open(void) {
   sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, &applied);
   sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, 0, &applied);
   sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DDL, 0, &applied);
+  sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024);
+  sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, 512 * 1024);
+  sqlite3_limit(db, SQLITE_LIMIT_EXPR_DEPTH, 128);
+  sqlite3_limit(db, SQLITE_LIMIT_COMPOUND_SELECT, 64);
   sqlite3_extended_result_codes(db, 1);
 
   /* Register deterministic kernel-bound functions, read-only introspection vtabs, and disable random() */

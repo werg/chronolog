@@ -1,0 +1,585 @@
+/**
+ * Admission surface of an `ApplicationSession`: the evaluated `$admission` roster (who reads,
+ * writes, administers), the history-admission decision and locally pinned frontier, the
+ * `session.admission.*` API (status, policies, checkpoints, evidence, checkpoint bootstrap) and
+ * the `$seals` readers.
+ */
+import { bytesToHex } from '@chronolog/canonical'
+import { compareOperationOrder, privateSealsTopic, isControlTopic, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
+import {
+  check,
+  computeAdmissionScopeId,
+  computeIncludedSetDigest,
+  decodeRecord,
+  encodeRecord,
+  signAdmissionCheckpoint,
+  type AdmissionCheckpointPayload,
+  type AdmissionDecision,
+  type AdmissionEquivocation,
+  type AdmissionEvidence,
+  type PinnedFrontier,
+  type SigningIdentity,
+} from '@chronolog/authority'
+import type { KernelOperationInput, TopicKernel } from '@chronolog/materializer'
+import type { BytesStore } from '@chronolog/records'
+import { DEFAULT_KEY_GROUP } from './key-store.js'
+import { opFields } from './key-groups.js'
+import type { ApplicationOperation, ApplicationSubmission } from './operation.js'
+import type {
+  AdmissionMultisigInfo,
+  AdmissionRoster,
+  AdmissionScheduleEntry,
+  CheckpointBootstrapSnapshot,
+  GuardiansConfig,
+  MemberRecord,
+  RecoveryRequestRecord,
+  SealsTopicState,
+} from './session-model.js'
+
+type OpOptions = { readonly operationId?: string; readonly authorTimestampMs?: bigint }
+const HEX32 = /^[0-9a-f]{64}$/u
+
+interface EvaluatedAdmissionRoster {
+  readonly mode: 'attested' | 'open' | 'multisig' | 'custom'
+  readonly members: readonly MemberRecord[]
+  readonly readers: ReadonlySet<string>
+  readonly writers: ReadonlySet<string>
+  readonly administrators: ReadonlySet<string>
+  readonly publishers: ReadonlySet<string>
+  readonly openReaders: boolean
+  readonly openWriters: boolean
+  readonly blockedAuthors: ReadonlySet<string>
+  readonly admission: { readonly hostKey?: string } | null
+  readonly guardians: GuardiansConfig | null
+  readonly recoveryRequests: Readonly<Record<string, RecoveryRequestRecord>>
+  readonly multisig: AdmissionMultisigInfo | null
+}
+
+const EMPTY_DECISION: AdmissionDecision = {
+  closedThroughMs: null,
+  includedOpIds: new Set(),
+  excludedOpIds: new Set(),
+  latestCheckpoint: null,
+  verifiedEvidence: [],
+  equivocations: [],
+}
+
+/** Normalized `$admission.schedule` of a kernel (an implicit open policy when none is set). */
+export function admissionSchedule(kernel: TopicKernel): readonly AdmissionScheduleEntry[] {
+  const raw = kernel.topic('$admission') as { readonly schedule?: unknown } | null
+  if (raw !== null && typeof raw === 'object' && Array.isArray(raw.schedule) && raw.schedule.length > 0) {
+    return raw.schedule.filter(
+      (entry): entry is AdmissionScheduleEntry =>
+        entry !== null && typeof entry === 'object' &&
+        typeof (entry as { effectiveAfterMs?: unknown }).effectiveAfterMs === 'number' &&
+        (entry as { policy?: unknown }).policy !== undefined,
+    )
+  }
+  return [{ effectiveAfterMs: -1, policy: { kind: 'open' } }]
+}
+
+function parseStringList(val: unknown): { readonly keys: Set<string>; readonly open: boolean } {
+  const keys = new Set<string>()
+  let open = false
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      if (item === '*') open = true
+      else if (typeof item === 'string') keys.add(item)
+    }
+  }
+  return { keys, open }
+}
+
+const asObject = <T>(v: unknown): T | null => (v !== null && typeof v === 'object' && !Array.isArray(v) ? v as T : null)
+
+/** Evaluate `$admission`'s roster query into membership sets (null fails closed). */
+async function evaluateRoster(kernel: TopicKernel): Promise<EvaluatedAdmissionRoster | null> {
+  try {
+    const s = asObject<Record<string, unknown>>(await kernel.query('$admission', { kind: 'roster' }))
+    if (s === null) return null
+    const readers = parseStringList(s.readers)
+    const writers = parseStringList(s.writers)
+    const admission = asObject<{ readonly hostKey?: string }>(s.admission)
+    const msRaw = asObject<{ readonly threshold?: unknown; readonly signers?: unknown; readonly proposals?: Record<string, JsonValue> }>(s.multisig)
+    const multisig: AdmissionMultisigInfo | null = msRaw !== null && typeof msRaw.threshold === 'number' && Array.isArray(msRaw.signers)
+      ? { threshold: msRaw.threshold, signers: msRaw.signers.filter((k): k is string => typeof k === 'string'), proposals: msRaw.proposals ?? {} }
+      : null
+    const openReaders = s.openReaders === true || readers.open
+    const openWriters = s.openWriters === true || writers.open
+    const mode: EvaluatedAdmissionRoster['mode'] =
+      s.mode === 'attested' || s.mode === 'open' || s.mode === 'multisig'
+        ? s.mode
+        : multisig !== null ? 'multisig' : (openReaders || openWriters) ? 'open' : admission !== null ? 'attested' : 'custom'
+    return {
+      mode,
+      members: Array.isArray(s.members)
+        ? s.members.filter((m): m is MemberRecord => m !== null && typeof m === 'object' && typeof (m as MemberRecord).publicKey === 'string')
+        : [],
+      readers: readers.keys,
+      writers: writers.keys,
+      administrators: parseStringList(s.administrators).keys,
+      publishers: parseStringList(s.publishers).keys,
+      openReaders,
+      openWriters,
+      blockedAuthors: parseStringList(s.blockedAuthors).keys,
+      admission,
+      guardians: asObject<GuardiansConfig>(s.guardians),
+      recoveryRequests: asObject<Record<string, RecoveryRequestRecord>>(s.recoveryRequests) ?? {},
+      multisig,
+    }
+  } catch {
+    return null // fail closed if $admission cannot be evaluated
+  }
+}
+
+/** The evaluated `$admission` roster, refreshed when `$admission` or `$reducers` changes. */
+export class AdmissionRosterView {
+  readonly #privateLog: boolean
+  #roster: EvaluatedAdmissionRoster | null = null
+  #hash = ''
+
+  constructor(privateLog: boolean) { this.#privateLog = privateLog }
+
+  async refresh(kernel: TopicKernel): Promise<void> {
+    const hash = `${kernel.topicHash('$admission') ?? ''}:${kernel.topicHash('$reducers') ?? ''}`
+    if (this.#roster !== null && hash === this.#hash) return
+    this.#roster = await evaluateRoster(kernel)
+    this.#hash = hash
+  }
+
+  roster(): AdmissionRoster {
+    const p = this.#roster
+    if (p === null) {
+      return {
+        members: [], readers: [], writers: [], administrators: [], publishers: [],
+        openReaders: false, openWriters: false, blockedAuthors: [], admission: null,
+        guardians: null, recoveryRequests: {}, multisig: null,
+      }
+    }
+    return {
+      mode: p.mode,
+      members: p.members,
+      readers: p.openReaders ? ['*'] : [...p.readers].sort(),
+      writers: p.openWriters ? ['*'] : [...p.writers].sort(),
+      administrators: [...p.administrators].sort(),
+      publishers: [...p.publishers].sort(),
+      openReaders: p.openReaders,
+      openWriters: p.openWriters,
+      blockedAuthors: [...p.blockedAuthors].sort(),
+      admission: p.admission,
+      guardians: p.guardians,
+      recoveryRequests: p.recoveryRequests,
+      multisig: p.multisig,
+    }
+  }
+
+  member(publicKey: string): MemberRecord | null {
+    return this.#roster?.members.find(m => m.publicKey === publicKey) ?? null
+  }
+
+  isBlockedAuthor(publicKey: string): boolean {
+    return this.#roster !== null && this.#roster.blockedAuthors.has(publicKey)
+  }
+
+  isMember(publicKey: string): boolean {
+    const r = this.#roster
+    if (r === null) return false
+    if (r.openWriters || r.openReaders) return HEX32.test(publicKey)
+    return r.members.some(m => m.publicKey === publicKey) || r.readers.has(publicKey) || r.writers.has(publicKey) || r.administrators.has(publicKey)
+  }
+
+  isReader(publicKey: string): boolean {
+    if (!this.#privateLog) return true
+    const r = this.#roster
+    if (r === null) return false
+    if (r.openReaders) return HEX32.test(publicKey)
+    return r.readers.has(publicKey)
+  }
+
+  isWriter(publicKey: string): boolean {
+    const r = this.#roster
+    if (r === null || r.blockedAuthors.has(publicKey)) return false
+    if (r.openWriters) return HEX32.test(publicKey)
+    return r.writers.has(publicKey) || r.administrators.has(publicKey)
+  }
+
+  isAdministrator(publicKey: string): boolean {
+    return this.#roster !== null && this.#roster.administrators.has(publicKey)
+  }
+
+  isPublisher(publicKey: string): boolean {
+    return this.#roster !== null && this.#roster.publishers.has(publicKey)
+  }
+}
+
+/** `$seals` (locked reducers and frozen/append-only JSON paths) of a kernel. */
+export function readSeals(kernel: TopicKernel): SealsTopicState {
+  const raw = kernel.topic('$seals') as Partial<SealsTopicState> | null
+  const reducers: Record<string, true> = {}
+  const paths: Record<string, Record<string, 'frozen' | 'append-only'>> = {}
+  if (raw !== null && typeof raw === 'object') {
+    if (raw.reducers && typeof raw.reducers === 'object') {
+      for (const [k, v] of Object.entries(raw.reducers)) if (v === true) reducers[k] = true
+    }
+    if (raw.paths && typeof raw.paths === 'object') {
+      for (const [t, rules] of Object.entries(raw.paths)) {
+        if (!rules || typeof rules !== 'object') continue
+        const clean: Record<string, 'frozen' | 'append-only'> = {}
+        for (const [p, mode] of Object.entries(rules)) if (mode === 'frozen' || mode === 'append-only') clean[p] = mode
+        if (Object.keys(clean).length > 0) paths[t] = clean
+      }
+    }
+  }
+  return { reducers, paths }
+}
+
+/** Private path seals of one key group (`chronolog.seals.<group>`); `{}` when none. */
+export function readPrivateSeals(kernel: TopicKernel, group: string): Readonly<Record<string, Readonly<Record<string, 'frozen' | 'append-only'>>>> {
+  const raw = kernel.topic(privateSealsTopic(group)) as { readonly paths?: Record<string, Record<string, string>> } | null
+  const out: Record<string, Record<string, 'frozen' | 'append-only'>> = {}
+  for (const [t, rules] of Object.entries(raw?.paths ?? {})) {
+    const clean: Record<string, 'frozen' | 'append-only'> = {}
+    for (const [p, mode] of Object.entries(rules ?? {})) if (mode === 'frozen' || mode === 'append-only') clean[p] = mode
+    if (Object.keys(clean).length > 0) out[t] = clean
+  }
+  return out
+}
+
+/**
+ * Submit reducer pins and path seals (see `ApplicationSession.seal`): public `$seals` for reducer
+ * pins and `$*` paths, the encrypted `chronolog.seals.<group>` topic of each key group otherwise.
+ */
+export async function submitSeals(deps: {
+  readonly privateLog: boolean
+  readonly kernel: TopicKernel
+  readonly topicGroup: (topic: string) => string
+  readonly submit: (input: ApplicationSubmission) => Promise<ApplicationOperation>
+}, options: {
+  readonly reducers?: readonly string[]
+  readonly paths?: readonly { readonly topic: string; readonly path: string; readonly mode?: 'frozen' | 'append-only'; readonly allowMutableReducer?: boolean }[]
+} & OpOptions): Promise<ApplicationOperation> {
+  const at = options.authorTimestampMs === undefined ? {} : { authorTimestampMs: options.authorTimestampMs }
+  const publicPaths = (options.paths ?? []).filter(p => !deps.privateLog || isControlTopic(p.topic))
+  const privatePaths = (options.paths ?? []).filter(p => deps.privateLog && !isControlTopic(p.topic))
+  const reducers = [...new Set([...(options.reducers ?? []), ...privatePaths.filter(p => p.allowMutableReducer !== true).map(p => p.topic)])]
+  const byGroup = new Map<string, typeof privatePaths[number][]>()
+  for (const p of privatePaths) {
+    const group = deps.topicGroup(p.topic)
+    byGroup.set(group, [...(byGroup.get(group) ?? []), p])
+  }
+  const publicUpdates: TopicUpdate[] = []
+  // An empty request still goes to `$seals`, whose reducer rejects it (`invalid_seal`).
+  if (reducers.length > 0 || publicPaths.length > 0 || byGroup.size === 0) {
+    publicUpdates.push({
+      topic: '$seals',
+      input: {
+        action: 'seal',
+        ...(reducers.length === 0 ? {} : { reducers }),
+        ...(publicPaths.length === 0 ? {} : { paths: publicPaths as unknown as JsonValue }),
+      },
+    })
+  }
+  const bound = (deps.kernel.topic('$reducers') as { readonly topics?: Record<string, unknown> } | null)?.topics ?? {}
+  const bindings: Record<string, JsonValue> = {}
+  for (const group of byGroup.keys()) {
+    const topic = privateSealsTopic(group)
+    if (!Object.hasOwn(bound, topic)) {
+      bindings[topic] = { module: 'chronolog/seals', export: 'privateSeals', ...(group === DEFAULT_KEY_GROUP ? {} : { group }) }
+    }
+  }
+  if (Object.keys(bindings).length > 0) publicUpdates.push({ topic: '$reducers', input: { topics: bindings } })
+  let last: ApplicationOperation | null = null
+  if (publicUpdates.length > 0) {
+    last = await deps.submit({
+      visibility: 'public',
+      awaitMaterialized: true,
+      ...(options.operationId === undefined ? {} : { operationId: options.operationId }),
+      ...at,
+      updates: publicUpdates,
+    })
+    if (byGroup.size > 0) check((await last.materialized()).outcome === 'accepted', 'SEAL_REDUCER_PIN_REJECTED')
+  }
+  for (const [group, paths] of [...byGroup].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    last = await deps.submit({
+      awaitMaterialized: true,
+      ...(options.operationId === undefined ? {} : { operationId: `${options.operationId}:${group}` }),
+      ...at,
+      updates: [{
+        topic: privateSealsTopic(group),
+        input: { action: 'seal', paths: paths.map(p => ({ topic: p.topic, path: p.path, ...(p.mode === undefined ? {} : { mode: p.mode }) })) as unknown as JsonValue },
+      }],
+    })
+  }
+  return last!
+}
+
+export interface SessionAdmissionOptions {
+  readonly logId: string
+  /** The current admission roster (members, permissions, policy). */
+  readonly roster: () => AdmissionRoster
+  readonly identity: SigningIdentity
+  readonly store: BytesStore
+  /** Store key prefix of the log (`v2/<logId>`). */
+  readonly prefix: string
+  readonly kernel: () => TopicKernel
+  /** A fresh kernel of this log (checkpoint state is computed on one). */
+  readonly newKernel: () => TopicKernel
+  /** Every held op as kernel input (public plus decrypted). */
+  readonly inputs: () => ReadonlyMap<string, KernelOperationInput>
+  readonly retained: (opId: string) => boolean
+  readonly addEvidence: (evidence: AdmissionEvidence, extra?: readonly { readonly key: string; readonly value: Uint8Array }[]) => Promise<string>
+  readonly mergeEvidence: (evidence: readonly AdmissionEvidence[]) => Promise<void>
+  /** Adopt checkpoint state as this replica's frontier (the one snapshot adoption path). */
+  readonly adoptCheckpoint: (snapshot: CheckpointBootstrapSnapshot, frontier: PinnedFrontier) => Promise<void>
+  readonly submit: (input: ApplicationSubmission) => Promise<ApplicationOperation>
+  readonly serial: <T>(work: () => Promise<T>) => Promise<T>
+  /** Rematerialize (inside the serial lane) and notify fact listeners. */
+  readonly rematerialize: () => Promise<void>
+  readonly emitFacts: () => void
+}
+
+/** History-admission state (decision + pinned frontier) and the `session.admission` API. */
+export class SessionAdmission {
+  readonly #o: SessionAdmissionOptions
+  #decision: AdmissionDecision = EMPTY_DECISION
+  #pinnedFrontier: PinnedFrontier | null = null
+
+  constructor(options: SessionAdmissionOptions) { this.#o = options }
+
+  get decision(): AdmissionDecision { return this.#decision }
+  set decision(next: AdmissionDecision) { this.#decision = next }
+  get pinnedFrontier(): PinnedFrontier | null { return this.#pinnedFrontier }
+
+  /** Load a persisted `pinned-frontier` entry; true when it was one. */
+  hydrate(rest: string, value: Uint8Array): boolean {
+    if (rest !== 'pinned-frontier') return false
+    try {
+      const pf = decodeRecord<PinnedFrontier>(value)
+      if (pf && typeof pf.closedThroughMs === 'bigint' && typeof pf.stateRoot === 'string' && typeof pf.historyDigest === 'string' && Array.isArray(pf.includedOpIds)) {
+        this.#pinnedFrontier = pf
+      }
+    } catch { /* ignore corrupt entry */ }
+    return true
+  }
+
+  schedule(): readonly AdmissionScheduleEntry[] { return admissionSchedule(this.#o.kernel()) }
+
+  /** True when a non-open history policy (or a pinned frontier) is active: a final view exists. */
+  hasActivePolicy(): boolean {
+    if (this.#pinnedFrontier !== null) return true
+    return this.schedule().some(entry => {
+      const p = entry.policy as { readonly kind?: unknown } | null
+      return p !== null && typeof p === 'object' && p.kind !== 'open'
+    })
+  }
+
+  /** Plain-language lifecycle of one op for UI badges. */
+  opStatus(opId: string): 'equivocated' | 'finalized' | 'excluded' | 'synced' | 'local' {
+    if (this.#decision.equivocations.length > 0) return 'equivocated'
+    if (this.#decision.includedOpIds.has(opId)) return 'finalized'
+    if (this.#decision.excludedOpIds.has(opId)) return 'excluded'
+    if (this.#o.retained(opId)) return 'synced'
+    return 'local'
+  }
+
+  scheduleAdmissionPolicy(options: { readonly effectiveAfterMs: bigint | number; readonly policy: JsonValue } & OpOptions): Promise<ApplicationOperation> {
+    return this.#o.submit({
+      visibility: 'public',
+      awaitMaterialized: true,
+      ...opFields(options),
+      updates: [{ topic: '$admission', input: { action: 'schedulePolicy', effectiveAfterMs: Number(options.effectiveAfterMs), policy: options.policy } }],
+    })
+  }
+
+  /** The checkpoint scope that is active at `throughMs` (respecting monotonic policy handoff). */
+  #activeScope(throughMs: bigint): { readonly scopeId: string; readonly kind: string | undefined } {
+    const logId = this.#o.logId
+    const scopeEntries = this.schedule().map(entry => ({ entry, scopeId: computeAdmissionScopeId(logId, entry.effectiveAfterMs, entry.policy) }))
+    const closedByScope = new Map<string, bigint>()
+    for (const ev of this.#decision.verifiedEvidence) {
+      const p = ev.payload as Partial<AdmissionCheckpointPayload> | null
+      if (!p || typeof p !== 'object' || typeof p.scopeId !== 'string') continue
+      const closed = typeof p.closedThroughMs === 'bigint' ? p.closedThroughMs : BigInt(Number(p.closedThroughMs ?? 0))
+      const prev = closedByScope.get(p.scopeId)
+      if (prev === undefined || closed > prev) closedByScope.set(p.scopeId, closed)
+    }
+    let activeIdx = 0
+    for (let i = 0; i < scopeEntries.length; i++) {
+      const cur = scopeEntries[i]!
+      if (BigInt(cur.entry.effectiveAfterMs) > throughMs) break
+      if (i > 0) {
+        const prev = scopeEntries[i - 1]!
+        const prevKind = (prev.entry.policy as { readonly kind?: string } | null)?.kind
+        if (prevKind !== 'open') {
+          const prevClosed = closedByScope.get(prev.scopeId)
+          if (prevClosed === undefined || prevClosed < BigInt(cur.entry.effectiveAfterMs)) break
+        }
+      }
+      activeIdx = i
+    }
+    const active = scopeEntries[activeIdx]!
+    return { scopeId: active.scopeId, kind: (active.entry.policy as { readonly kind?: string } | null)?.kind }
+  }
+
+  /** Admitted held ops with `authorTimestampMs <= throughMs`, in canonical order. */
+  #admittedThrough(throughMs: bigint): KernelOperationInput[] {
+    const included: KernelOperationInput[] = []
+    for (const [opId, input] of this.#o.inputs()) {
+      if (this.#decision.excludedOpIds.has(opId)) continue
+      if (input.core.authorTimestampMs <= throughMs) included.push(input)
+    }
+    return included.sort((a, b) => compareOperationOrder(
+      { authorTimestampMs: a.core.authorTimestampMs, author: a.core.author, opId: a.opId },
+      { authorTimestampMs: b.core.authorTimestampMs, author: b.core.author, opId: b.opId },
+    ))
+  }
+
+  readonly api = {
+    /** The admission roster: members with their permissions, readers/writers, blocked authors, `$admission` policy. */
+    roster: (): AdmissionRoster => this.#o.roster(),
+
+    status: (): AdmissionDecision & {
+      readonly schedule: readonly AdmissionScheduleEntry[]
+      readonly pinnedFrontier: PinnedFrontier | null
+    } => ({ ...this.#decision, schedule: this.schedule(), pinnedFrontier: this.#pinnedFrontier }),
+
+    opStatus: (opId: string): 'equivocated' | 'finalized' | 'excluded' | 'synced' | 'local' => this.opStatus(opId),
+
+    equivocations: (): readonly AdmissionEquivocation[] => this.#decision.equivocations,
+
+    schedulePolicy: (options: { readonly effectiveAfterMs: bigint | number; readonly policy: JsonValue } & OpOptions): Promise<ApplicationOperation> =>
+      this.scheduleAdmissionPolicy(options),
+
+    pinCheckpoint: (options: {
+      readonly closedThroughMs: bigint | number
+      readonly stateRoot: string
+      readonly historyDigest: string
+      readonly includedOpIds: readonly string[]
+    } & OpOptions): Promise<ApplicationOperation> => this.#o.submit({
+      visibility: 'public',
+      awaitMaterialized: true,
+      ...opFields(options),
+      updates: [{
+        topic: '$admission',
+        input: {
+          action: 'pinCheckpoint',
+          closedThroughMs: Number(options.closedThroughMs),
+          stateRoot: options.stateRoot,
+          historyDigest: options.historyDigest,
+          includedOpIds: [...options.includedOpIds],
+        },
+      }],
+    }),
+
+    pinFrontier: async (frontier: PinnedFrontier | null): Promise<void> => {
+      await this.#o.serial(async () => {
+        this.#pinnedFrontier = frontier
+        if (frontier === null) await this.#o.store.delete?.(`${this.#o.prefix}/pinned-frontier`)
+        else await this.#o.store.put(`${this.#o.prefix}/pinned-frontier`, encodeRecord(frontier), { durability: 'strict' })
+        await this.#o.rematerialize()
+      })
+    },
+
+    /**
+     * Sign a checkpoint over every admitted op with `authorTimestampMs <= throughMs` under the
+     * active history policy (or `scopeId`), computed on a fresh kernel; returns the evidence and
+     * the checkpoint state.
+     */
+    createCheckpoint: (options: {
+      readonly throughMs: bigint
+      readonly kind?: string
+      readonly scopeId?: string
+      readonly data?: JsonValue | ((payload: AdmissionCheckpointPayload) => JsonValue | Promise<JsonValue>)
+    }): Promise<{ readonly evidence: AdmissionEvidence; readonly snapshot: CheckpointBootstrapSnapshot }> => this.#o.serial(async () => {
+      const active = this.#activeScope(options.throughMs)
+      check(options.scopeId !== undefined || active.kind !== 'open', 'ADMISSION_CHECKPOINT_POLICY_NOT_ACTIVE')
+      const included = this.#admittedThrough(options.throughMs)
+      const temp = this.#o.newKernel()
+      let snapshot: CheckpointBootstrapSnapshot
+      let seenOpsRoot: string
+      try {
+        await temp.materialize(included)
+        seenOpsRoot = await temp.commitSeenOpsRoot()
+        snapshot = temp.snapshot()
+      } finally {
+        temp.dispose()
+      }
+      const inclusions = included.map(i => ({ opId: bytesToHex(i.opId), authorTimestampMs: i.core.authorTimestampMs, author: bytesToHex(i.core.author) }))
+      const payload: AdmissionCheckpointPayload = {
+        logId: this.#o.logId,
+        scopeId: options.scopeId ?? active.scopeId,
+        closedThroughMs: options.throughMs,
+        includedSetDigest: computeIncludedSetDigest(inclusions.map(i => i.opId)),
+        historyDigest: snapshot.historyDigest,
+        stateRoot: snapshot.stateRoot,
+        seenOpsRoot,
+        inclusions,
+      }
+      const data: JsonValue = options.data === undefined
+        ? { signatures: [await signAdmissionCheckpoint(payload, this.#o.identity)] }
+        : typeof options.data === 'function' ? await options.data(payload) : options.data
+      const evidence: AdmissionEvidence = { kind: options.kind ?? 'checkpoint', payload, data }
+      await this.#o.addEvidence(evidence)
+      await this.#o.rematerialize()
+      this.#o.emitFacts()
+      return { evidence, snapshot }
+    }),
+
+    submitEvidence: (evidence: readonly AdmissionEvidence[]): Promise<void> => this.#o.mergeEvidence(evidence),
+
+    /**
+     * Adopt a checkpoint's state as this replica's frontier: the evidence is stored, its frontier
+     * is pinned locally (the caller vouches for it), and the state goes through the one snapshot
+     * adoption path as a locally sealed bundle, so the covered ops are never replayed.
+     */
+    bootstrapFromCheckpoint: (evidence: AdmissionEvidence, snapshot: CheckpointBootstrapSnapshot): Promise<void> => this.#o.serial(async () => {
+      const payload = evidence.payload as AdmissionCheckpointPayload
+      check(payload !== null && typeof payload === 'object' && payload.logId === this.#o.logId, 'CHECKPOINT_CHAIN_MISMATCH')
+      check(payload.stateRoot === snapshot.stateRoot && payload.historyDigest === snapshot.historyDigest, 'CHECKPOINT_SNAPSHOT_MISMATCH')
+      const frontier: PinnedFrontier = {
+        closedThroughMs: typeof payload.closedThroughMs === 'bigint' ? payload.closedThroughMs : BigInt(Number(payload.closedThroughMs)),
+        stateRoot: payload.stateRoot,
+        historyDigest: payload.historyDigest,
+        includedOpIds: payload.inclusions.map(i => i.opId),
+      }
+      this.#pinnedFrontier = frontier
+      await this.#o.addEvidence(evidence, [{ key: `${this.#o.prefix}/pinned-frontier`, value: encodeRecord(frontier) }])
+      await this.#o.adoptCheckpoint(snapshot, frontier)
+      await this.#o.rematerialize()
+    }),
+  }
+}
+
+/** The `$admission.setMember` update admitting (or updating) one member. */
+export function memberUpdate(options: {
+  readonly publicKey: string
+  readonly wrapKey?: string
+  readonly pqWrapKey?: string
+  readonly label?: string
+  readonly subject?: string
+  readonly scopes?: readonly string[]
+  readonly expiresAtMs?: number
+  readonly reader?: boolean
+  readonly writer?: boolean
+  readonly administrator?: boolean
+  readonly publisher?: boolean
+  readonly attestation?: { readonly payload: JsonValue; readonly signature: string }
+}): TopicUpdate {
+  const member: Record<string, JsonValue> = {
+    publicKey: options.publicKey,
+    ...(options.wrapKey ? { wrapKey: options.wrapKey } : {}),
+    ...(options.pqWrapKey ? { pqWrapKey: options.pqWrapKey } : {}),
+    ...(options.label ? { label: options.label } : {}),
+    ...(options.subject ? { subject: options.subject } : {}),
+    ...(options.scopes && options.scopes.length > 0 ? { scopes: [...options.scopes] } : {}),
+    ...(options.expiresAtMs !== undefined ? { expiresAtMs: options.expiresAtMs } : {}),
+    reader: options.reader ?? true,
+    writer: options.writer ?? true,
+    administrator: options.administrator ?? false,
+    publisher: options.publisher ?? false,
+  }
+  return {
+    topic: '$admission',
+    input: { action: 'setMember', member, ...(options.attestation ? { attestation: options.attestation as unknown as JsonValue } : {}) },
+  }
+}

@@ -5,7 +5,7 @@ import type { WorkerApplicationSession } from './worker-application.js'
 export const TAB_OWNER_PROTOCOL = 'chronolog/tab-owner/v1'
 
 /**
- * Request persistent browser storage so IndexedDB/OPFS device keys and journals
+ * Request persistent browser storage so IndexedDB device keys and journals
  * are kept out of best-effort eviction. Never throws; returns null if unsupported.
  */
 export function requestPersistentStorage(): Promise<boolean | null> {
@@ -284,7 +284,7 @@ function waitForWorker<T>(worker: Worker, protocol: string, predicate: (data: Re
 
 /**
  * Lock-free 1:1 dedicated Worker tab owner:
- * - Spawns a dedicated Worker backed by multi-tab IndexedDB/OPFS + BroadcastChannel sync.
+ * - Spawns a dedicated Worker backed by multi-tab IndexedDB + BroadcastChannel sync.
  * - Transfers a direct MessageChannel port to `createApplicationOwner` inside the Worker.
  * - Coordinates a non-blocking stealable network leader lock across sibling tabs.
  * - Starts optional tab-side `onWorker` services and retires the Worker on page unload.

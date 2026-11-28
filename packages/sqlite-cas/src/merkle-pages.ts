@@ -38,7 +38,7 @@ export class MerklePageFile {
   #baseDepth = 0
   #baseByteLength = 0
   #byteLength = 0
-  #dirtyPages = new Map<number, Uint8Array>()
+  #dirtyPages = new Map<number, Uint8Array | null>()
   #cleanPageCache = new Map<number, Uint8Array>()
   #mutated = false
 
@@ -101,7 +101,9 @@ export class MerklePageFile {
   }
 
   #getPage(pageIndex: number): Uint8Array {
-    return this.#dirtyPages.get(pageIndex) ?? this.#readCleanPage(pageIndex)
+    const dirty = this.#dirtyPages.get(pageIndex)
+    if (dirty !== undefined) return dirty ?? new Uint8Array(MERKLE_PAGE_SIZE)
+    return this.#readCleanPage(pageIndex)
   }
 
   readInto(offset: number, dest: Uint8Array): boolean {
@@ -137,9 +139,10 @@ export class MerklePageFile {
       const pageOffset = pos % MERKLE_PAGE_SIZE
       const chunk = Math.min(src.length - written, MERKLE_PAGE_SIZE - pageOffset)
       let page = this.#dirtyPages.get(pageIndex)
-      if (page === undefined) {
-        page = new Uint8Array(MERKLE_PAGE_SIZE)
-        if (chunk < MERKLE_PAGE_SIZE) page.set(this.#readCleanPage(pageIndex))
+      if (page === undefined || page === null) {
+        const fresh = new Uint8Array(MERKLE_PAGE_SIZE)
+        if (page === undefined && chunk < MERKLE_PAGE_SIZE) fresh.set(this.#readCleanPage(pageIndex))
+        page = fresh
         this.#dirtyPages.set(pageIndex, page)
       }
       page.set(src.subarray(written, written + chunk), pageOffset)
@@ -158,10 +161,23 @@ export class MerklePageFile {
     for (const p of [...this.#dirtyPages.keys()]) {
       if (p >= newPages) this.#dirtyPages.delete(p)
     }
+    const tailOffset = newSize % MERKLE_PAGE_SIZE
+    if (tailOffset !== 0 && newPages > 0) {
+      const lastIdx = newPages - 1
+      let lastPage = this.#dirtyPages.get(lastIdx)
+      if (lastPage === undefined) {
+        lastPage = this.#readCleanPage(lastIdx).slice()
+        this.#dirtyPages.set(lastIdx, lastPage)
+      } else if (lastPage === null) {
+        lastPage = new Uint8Array(MERKLE_PAGE_SIZE)
+        this.#dirtyPages.set(lastIdx, lastPage)
+      }
+      lastPage.fill(0, tailOffset)
+    }
     if (newPages < oldPages) {
       // Mark truncated tail range dirty as null so tree clears those leaves
       for (let p = newPages; p < oldPages; p++) {
-        this.#dirtyPages.set(p, new Uint8Array(0))
+        this.#dirtyPages.set(p, null)
       }
     }
   }
@@ -202,10 +218,12 @@ export class MerklePageFile {
       curDepth--
     }
 
-    // Build leaf hash map for dirty pages
+    // Build leaf hash map for dirty pages within the target tree capacity
+    const treeCapacity = MERKLE_FANOUT ** targetDepth
     const dirtyLeaves = new Map<number, string | null>()
     for (const [pageIdx, pageBytes] of this.#dirtyPages) {
-      if (pageIdx >= pageCount || pageBytes.length === 0) {
+      if (pageIdx >= treeCapacity) continue
+      if (pageIdx >= pageCount || pageBytes === null || pageBytes.length === 0) {
         dirtyLeaves.set(pageIdx, null)
       } else {
         dirtyLeaves.set(pageIdx, this.#cas.putSync(pageBytes, [], this.#writePartition))

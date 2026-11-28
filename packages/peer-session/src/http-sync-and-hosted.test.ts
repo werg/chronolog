@@ -286,6 +286,70 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
     }
   })
 
+  it('settles one new fact on either side in exactly one request (optimistic push and reply)', async () => {
+    const control = new Map<string, Uint8Array>()
+    const store: BlindSyncStore = {
+      listIds: () => Promise.resolve([...control.keys()]),
+      getFacts: (_scope, ids) => Promise.resolve(ids.flatMap(id => control.has(id) ? [{ id, bytes: control.get(id)! }] : [])),
+      async putFacts(scope, items) {
+        let accepted = 0
+        for (const item of items) {
+          if (await httpSyncFactId(scope, item.bytes) !== item.id) continue
+          if (!control.has(item.id)) { control.set(item.id, item.bytes); accepted++ }
+        }
+        return { accepted }
+      },
+    }
+    const handler = createHttpSyncHandler({ store })
+    let requests = 0
+    const srv = await startWebServer(request => { requests++; return handler(request) })
+    const [devA, devB] = await Promise.all([
+      openApplicationDevice({ store: new MemoryBytesStore(), create: true }),
+      openApplicationDevice({ store: new MemoryBytesStore(), create: true }),
+    ])
+    const created = await createLogGenesis({
+      creator: { publicKey: devA.identity.publicKey, wrapKey: devA.wrapKey.publicKey, reader: true, writer: true, administrator: true },
+      members: [{ publicKey: devB.identity.publicKey, wrapKey: devB.wrapKey.publicKey, reader: true, writer: true }],
+      privateLog: false,
+      imports: { 'app/notes': `export default {
+        reduce(state, tx) { const list = Array.isArray(state) ? state : []; return { ok: true, state: list.concat([tx.payload.text]) }; },
+        query(state) { return Array.isArray(state) ? state : []; },
+      };` },
+      topics: { notes: { module: 'app/notes' } },
+    })
+    const a = await createApplicationSession({ device: devA, genesis: created.genesisBytes, casNodes: created.casNodes })
+    const b = await createApplicationSession({ device: devB, genesis: created.genesisBytes, casNodes: created.casNodes })
+    // No automatic rounds: every request below is one this test starts.
+    const linkA = connectHttpSync(a, { baseUrl: srv.baseUrl, intervalMs: 0, pushDelayMs: 3_600_000 })
+    const linkB = connectHttpSync(b, { baseUrl: srv.baseUrl, intervalMs: 0, pushDelayMs: 3_600_000 })
+    try {
+      // Seed a history larger than the id-list threshold, so a range descent would need several rounds.
+      for (let i = 0; i < 40; i++) await (await a.submit({ updates: [{ topic: 'notes', input: { text: `seed${i}` } }] })).materialized()
+      await linkA.synchronize(); await linkB.synchronize()
+      expect(b.topic('notes')).toHaveLength(40)
+
+      await (await a.submit({ updates: [{ topic: 'notes', input: { text: 'one' } }] })).materialized()
+      requests = 0
+      const pushed = await linkA.synchronize()
+      expect(pushed.control).toMatchObject({ converged: true, rounds: 1, pushed: 1 })
+      expect(requests).toBe(1)
+
+      requests = 0
+      const pulled = await linkB.synchronize()
+      expect(pulled.control).toMatchObject({ converged: true, rounds: 1, pulled: 1 })
+      expect(requests).toBe(1)
+      expect(b.topic('notes')).toEqual(a.topic('notes'))
+
+      // A device that already holds everything confirms in one request too.
+      requests = 0
+      expect((await linkB.synchronize()).control).toMatchObject({ converged: true, rounds: 1, pushed: 0, pulled: 0 })
+      expect(requests).toBe(1)
+    } finally {
+      linkA.close(); linkB.close()
+      await Promise.all([a.close(), b.close(), srv.close()])
+    }
+  })
+
   it('runs zero-plaintext runEphemeralHostedSession, exports encrypted delta + snapshot, and wipes RAM keys', async () => {
     const dev = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const created = await createLogGenesis({

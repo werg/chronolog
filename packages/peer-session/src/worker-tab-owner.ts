@@ -65,7 +65,7 @@ const errorCode = (error: unknown): string => {
 }
 
 /**
- * Serve one dedicated Worker owned by a browser tab over lock-free multi-tab IndexedDB/OPFS.
+ * Serve one dedicated Worker owned by a browser tab over lock-free multi-tab IndexedDB.
  * - Attaches transferred `MessagePort` directly to `createApplicationOwner`.
  * - Broadcasts `facts-updated` across sibling tabs on `BroadcastChannel` for every fact
  *   delta not ingested from the shared store, and calls `session.syncFromStore()` on receipt.

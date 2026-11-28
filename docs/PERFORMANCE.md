@@ -47,7 +47,7 @@ messages by kind. Counters are deterministic, so compare them when wall time is 
    facts and content flow only after that.
 8. **Snapshot bootstrap**: a replica with no history (`wantsSnapshotBootstrap()`: no private
    envelopes on a private log, no public ops on a public log, no frontier, no pending own ops)
-   sends `snapshot-want`; the peer answers `snapshot` with its v3 bundle or null. Private logs ask
+   sends `snapshot-want`; the peer answers `snapshot` with its v4 bundle or null. Private logs ask
    right after membership is verified (posted before the public-round ack), public logs before
    the public round; the server posts the reply before handling anything after the request, so
    the snapshot is imported before the history facts arrive. Those facts still reconcile and are
@@ -137,11 +137,15 @@ store read, one on receipt); private 16 MiB `put` fell from ~3–4.8 s to ~0.5 s
   plus a corruption check, no SHA-256 or canonical CBOR per record.
 - *Device open* batches its metadata reads into one `getMany` and runs the signer sign/verify
   self-test once per key per process instead of on every activation.
-- *Snapshot adoption.* A fresh replica adopts a member-signed snapshot as its frontier without
-  replaying the history it summarizes. The bundle signature (Ed25519, domain
-  `chronolog/materialized-snapshot/v3`) is always checked, the signer must be a member under the
-  permissions the replica knows, private-log bundles are AES-GCM encrypted under the epoch key, and
-  CAS nodes are re-hashed. Facts received afterwards are verified individually.
+- *Snapshot adoption.* A fresh replica adopts a snapshot bundle as its frontier without replaying
+  the history it summarizes. The seal (Ed25519, domain `chronolog/snapshot-bundle/v4`) and the
+  header invariants are always checked, CAS nodes are re-hashed, and the body must match the
+  header. The bundle is *verified* when its embedded checkpoint evidence is verified and attests
+  exactly its header; otherwise it is *provisional* until replay settles it (CRDT contract §4,
+  "Snapshot trust"). Facts received afterwards are verified individually.
+- *Own local cache.* The local materialized cache is a v4 bundle sealed by this device; on reopen
+  its seal is not re-verified (the sealer must still be this device), the same shortcut as
+  own-store public ops.
 
 **Materialized cache** (`materialized-cache` key, `encodeMaterializedCache` in
 `@chronolog/materializer`): binary header JSON (topics, roots, digests, author table, last op per
@@ -151,13 +155,23 @@ the first materialization of a replica, debounced (1.5 s) afterwards, on close, 
 (`visibilitychange`/`pagehide` where a document exists) and via `flushMaterializedCache()`; an
 unchanged cache is not rewritten after open.
 
-**Snapshot bundle v3** (`snapshot-codec.ts`): `[3, logId, 0, signer, sig, body]` or
-`[3, logId, 1, epoch, nonce, AES-GCM([signer, sig, body])]`, body = `[logId, frontier-only cache,
-reachable CAS nodes]`. It carries no outcomes or events: size is the reachable state (SQLite pages,
-seen set) plus 32 bytes per covered op. The same bytes serve the wire `snapshot` message and the
-host path (`exportMaterializedSnapshot()` / `importMaterializedSnapshot()` /
-`materializedSnapshot` open option). A snapshot-bootstrapped replica reports outcomes and events
-only for ops after its frontier.
+**Snapshot bundle v4** (`snapshot-codec.ts`):
+`[4, logId, sealing, epoch|null, sealer, signature, header, body]`. The header is plaintext on
+every log: roots, per-partition roots, covered op ids and envelope digests (32 bytes each, plus a
+count and `computeIncludedSetDigest`), and the attesting admission evidence. The body is
+`[cache, casNodes]`, AES-GCM-sealed under the epoch key on private logs. It carries no outcomes or
+events: size is the reachable state (SQLite pages, seen set) plus 32 bytes per covered op (and per
+covered envelope). The same bytes serve the wire `snapshot` message, the host path
+(`exportMaterializedSnapshot()` / `importMaterializedSnapshot()` / `materializedSnapshot` open
+option), checkpoint bootstrap, and (with its suffix) the local cache. A snapshot-bootstrapped
+replica reports outcomes and events only for ops after its frontier. Only verified state is
+exported: the exporter ships the state at its latest verified checkpoint, or nothing.
+
+**HTTP sync, one new op = one request.** `connectHttpSync` pushes the facts created locally since
+the link's last completed round in the first request (optimistic push), and the host replies with
+its root summary; a range that differs by exactly one id is resolved from the XOR fingerprint
+(`soleSurplus`) and sent in the first reply instead of being split. One new op on either side
+converges in exactly one request (`http-sync-and-hosted.test.ts`).
 
 **Frontier rewinds.** An op that sorts at or before the frontier's latest timestamp (or a rewind
 below a restored suffix) makes the kernel throw `KERNEL_FRONTIER_REWIND`; the session then drops
@@ -260,3 +274,25 @@ Ideas evaluated and not done:
   Bytecode would be cached per CAS hash in `#moduleCache`, and the bytecode format would be pinned
   with `QUICKJS_RUNTIME_ID`. Expected gain: most of the 2.9 ms compile of `chronolog/admission` (and
   ~0.04 ms for small reducers), leaving deserialization, estimated at 0.2–0.4 ms for that module.
+
+## QuickJS stack budget
+
+`QUICKJS_STACK_BYTES` (48 KiB top level, 8 KiB per nested `ctx.query()` runtime, 4 deep) is
+QuickJS's own shadow-stack limit, so the trap depth is deterministic: 276 plain JS frames at the
+top level (176 B/frame), identical on Node, Chromium, Firefox, WebKit and workerd
+(`pnpm test:quickjs-stack`; pinned in `quickjs-stack.test.ts`). The budget is bounded by
+the host's native stack, which C-recursive builtins consume 5–15x faster than plain frames.
+Measured largest safe single-runtime budgets (Node 22/Chromium · Firefox · WebKit):
+
+| path | V8 | SpiderMonkey | JSC |
+| --- | --- | --- | --- |
+| plain recursion | 412 KiB | 878 KiB | 630 KiB |
+| `JSON.stringify` | 89 KiB | 154 KiB | 230 KiB |
+| `JSON.parse` | 134 KiB | 309 KiB | 125 KiB |
+| `eval` parser | 65 KiB | 107 KiB | 45 KiB |
+
+~2000 frames would need 352 KiB, which deep `JSON.stringify` overflows natively on V8 first: not
+portable with the stock `quickjs-ng` binary. `eval` / `Function` / generator constructors are
+disabled (`EvalError: DYNAMIC_CODE_DISABLED`); the full nested chain (80 KiB) stays under the V8
+`JSON.stringify` limit. Raising it further needs a QuickJS build with an explicit native-stack
+check per C recursion (or a larger host stack in every environment).

@@ -87,6 +87,11 @@ export const doubleEntryLedger = {
       if (sum !== 0) return { ok: false, code: 'ledger:unbalanced' };
       for (const [acctId, delta] of Object.entries(deltas)) {
         const acct = cur.accounts[acctId];
+        if (delta < 0 && !isAdmin && acct.owner !== tx.author) {
+          return { ok: false, code: 'ledger:owner_required', detail: acctId };
+        }
+        const nextBalance = acct.balance + delta;
+        if (!Number.isSafeInteger(nextBalance)) return { ok: false, code: 'ledger:balance_overflow', detail: acctId };
         if (!acct.allowNegative && availableBalance(cur, acctId, nowMs) + delta < 0) {
           return { ok: false, code: 'ledger:insufficient_funds', detail: acctId };
         }
@@ -114,11 +119,13 @@ export const doubleEntryLedger = {
       const fromAcct = cur.accounts[input.from];
       const toAcct = cur.accounts[input.to];
       if (!fromAcct || !toAcct) return { ok: false, code: 'ledger:account_not_found' };
+      if (!isAdmin && fromAcct.owner !== tx.author) return { ok: false, code: 'ledger:owner_required', detail: fromAcct.id };
       if (fromAcct.currency !== toAcct.currency) return { ok: false, code: 'ledger:currency_mismatch' };
       if (!fromAcct.allowNegative && availableBalance(cur, fromAcct.id, nowMs) < amount) {
         return { ok: false, code: 'ledger:insufficient_funds', detail: fromAcct.id };
       }
       const expiresAtMs = input.expiresAtMs === undefined || input.expiresAtMs === null ? null : Number(input.expiresAtMs);
+      if (expiresAtMs !== null && !Number.isSafeInteger(expiresAtMs)) return { ok: false, code: 'ledger:invalid_expiry' };
       if (expiresAtMs !== null && !Number.isSafeInteger(expiresAtMs)) return { ok: false, code: 'ledger:invalid_expiry' };
       cur.holds[holdId] = {
         holdId,
@@ -137,6 +144,7 @@ export const doubleEntryLedger = {
       if (!isWriter) return { ok: false, code: 'writer_required' };
       const h = cur.holds[input.holdId];
       if (!h || h.status !== 'active') return { ok: false, code: 'ledger:hold_not_active' };
+      if (!isAdmin && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
       if (h.expiresAtMs !== null && nowMs > h.expiresAtMs) return { ok: false, code: 'ledger:hold_expired' };
       const captureAmt = input.amount === undefined ? h.amount : Number(input.amount);
       if (!Number.isSafeInteger(captureAmt) || captureAmt <= 0 || captureAmt > h.amount) {
@@ -177,6 +185,7 @@ export const doubleEntryLedger = {
         return { ok: false, code: 'ledger:insufficient_funds', detail: fromAcct.id };
       }
       const expiresAtMs = input.expiresAtMs === undefined || input.expiresAtMs === null ? null : Number(input.expiresAtMs);
+      if (expiresAtMs !== null && !Number.isSafeInteger(expiresAtMs)) return { ok: false, code: 'ledger:invalid_expiry' };
       cur.allowances[allowanceId] = {
         allowanceId,
         fromAccount: fromAcct.id,
@@ -203,7 +212,11 @@ export const doubleEntryLedger = {
       const toAcct = cur.accounts[input.toAccount];
       const fromAcct = cur.accounts[al.fromAccount];
       if (!toAcct || !fromAcct) return { ok: false, code: 'ledger:account_not_found' };
+      if (toAcct.id === fromAcct.id) return { ok: false, code: 'ledger:self_transfer_forbidden' };
       if (fromAcct.currency !== toAcct.currency) return { ok: false, code: 'ledger:currency_mismatch' };
+      if (!Number.isSafeInteger(fromAcct.balance - amount) || !Number.isSafeInteger(toAcct.balance + amount)) {
+        return { ok: false, code: 'ledger:balance_overflow' };
+      }
       cur.accounts[fromAcct.id] = { ...fromAcct, balance: fromAcct.balance - amount };
       cur.accounts[toAcct.id] = { ...toAcct, balance: toAcct.balance + amount };
       cur.allowances[al.allowanceId] = { ...al, remaining: al.remaining - amount };

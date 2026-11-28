@@ -24,10 +24,15 @@ export interface PublicBlobReference {
   readonly mediaType: string
 }
 export type BlobReference = PublicBlobReference | ContentReference
+/** Bytes, or chunks streamed in order (`totalBytes` lets private content stream without buffering). */
+export type ContentPutInput = Uint8Array | Iterable<Uint8Array> | AsyncIterable<Uint8Array>
 export interface ContentPutOptions {
   readonly visibility?: 'public' | 'private'
   readonly mediaType?: string
+  /** Private content only: convergent encryption (identical bytes in one epoch, one reference). Requires bytes. */
   readonly deduplicate?: boolean
+  /** Streamed input: total length, so private content is written chunk by chunk. */
+  readonly totalBytes?: number
   readonly signal?: AbortSignal
 }
 export interface ContentGetOptions {
@@ -35,12 +40,6 @@ export interface ContentGetOptions {
   readonly maxBytes?: number
   readonly localOnly?: boolean
   readonly cache?: boolean
-  readonly signal?: AbortSignal
-}
-export interface ContentStreamPutOptions {
-  readonly visibility?: 'public' | 'private'
-  readonly mediaType?: string
-  readonly totalBytes?: number
   readonly signal?: AbortSignal
 }
 export interface ContentCacheStats {
@@ -120,5 +119,57 @@ export async function readContentBytes(content: Pick<ByteContent, 'read'>, refer
     // A source ignoring abort cannot retain the caller or create an unhandled
     // late rejection. Its pending next() is already observed by awaitOwnedTask.
     void iterator.return?.().catch(() => undefined)
+  }
+}
+
+/** Concatenate streamed chunks (bounded by `maxBytes`) for paths that need the whole object. */
+export async function collectContentChunks(chunks: Iterable<Uint8Array> | AsyncIterable<Uint8Array>, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array> {
+  const parts: Uint8Array[] = []
+  let total = 0
+  for await (const part of chunks) {
+    signal?.throwIfAborted()
+    if (!(part instanceof Uint8Array)) throw new Error('CONTENT_CHUNK_SIZE_INVALID')
+    total += part.byteLength
+    if (total > maxBytes) throw new Error('CONTENT_RANGE_INVALID')
+    if (part.byteLength > 0) parts.push(part.slice())
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const part of parts) { out.set(part, offset); offset += part.byteLength }
+  return out
+}
+
+/** Stream private content of a declared length through a staged upload, one bounded chunk at a time. */
+export async function putContentChunks(
+  content: Pick<ByteContent, 'stage'>,
+  chunks: Iterable<Uint8Array> | AsyncIterable<Uint8Array>,
+  totalBytes: number,
+  options: ContentPutBytesOptions = {},
+): Promise<ContentReference> {
+  if (!Number.isSafeInteger(totalBytes) || totalBytes < 0 || totalBytes > MAX_CONTENT_BYTES) throw new Error('CONTENT_RANGE_INVALID')
+  const signal = options.signal ?? new AbortController().signal
+  const upload = await content.stage({ bytes: totalBytes, ...(options.mediaType === undefined ? {} : { mediaType: options.mediaType }) })
+  let written = 0, index = 0
+  let buffer: Uint8Array = new Uint8Array(0)
+  const flush = async (slice: Uint8Array): Promise<void> => { await upload.write(index++, Uint8Array.from(slice)); written += slice.byteLength }
+  try {
+    for await (const part of chunks) {
+      signal.throwIfAborted()
+      if (!(part instanceof Uint8Array)) throw new Error('CONTENT_CHUNK_SIZE_INVALID')
+      if (part.byteLength === 0) continue
+      const joined = new Uint8Array(buffer.byteLength + part.byteLength)
+      joined.set(buffer); joined.set(part, buffer.byteLength)
+      buffer = joined
+      while (buffer.byteLength >= CONTENT_CHUNK_BYTES) {
+        await flush(buffer.subarray(0, CONTENT_CHUNK_BYTES))
+        buffer = buffer.subarray(CONTENT_CHUNK_BYTES)
+      }
+    }
+    if (buffer.byteLength > 0) await flush(buffer)
+    if (written !== totalBytes) throw new Error('CONTENT_INCOMPLETE')
+    return await upload.commit()
+  } catch (error) {
+    await upload.discard().catch(() => undefined)
+    throw error
   }
 }

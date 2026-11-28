@@ -1,17 +1,23 @@
 # Chronolog Documentation
 
-- [Chronolog CRDT Contract](CRDT_CONTRACT.md) — formal invariants for ordering, O(changed) `state/v3`, public/encrypted partitioning, scoped QuickJS-NG & pure WASM reducers, deterministic SQLite-CAS, write RLS, keys, finality, mounts, builders, and signals.
-- [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md) — `chronolog-blob/v1`, `chronolog-enc-blob/v1`, `chronolog-pkg/v1`, `chronolog-tree/v1`, `chronolog-drv/v1`, scoped QuickJS/WASM runtimes, `$mounts`, `$builders`, WinterCG HTTP CAS mirrors, `@chronolog/pack`, and the dogfooded Registry Chronolog.
-- [Authored Operation-Set Guide](authored-operation-set.md) — practical guide to authoring, replication, reconnect rewrapping, checkpoints, and reactive views.
-- [Browser Storage Architecture](browser-storage.md) — OPFS, IndexedDB, and single-owner worker isolation in browsers.
-- [Sub-Linear Group Key Rotation (`chronolog-keytree-dag/v1`)](SUBLINEAR_GROUP_ROTATION.md) — CRDT-native $O(\log N)$ Key-Tagged TreeKEM over structural-sharing CAS Merkle-DAGs and undo-do-redo healing.
-- [Performance](PERFORMANCE.md) — `sync-v3` reconciliation protocol, O(changed) kernel cost model, and the `pnpm bench` harness.
+- [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots and history digests, the public/encrypted partition, scoped QuickJS-NG and pure-WASM reducers, deterministic SQLite-CAS, write RLS, key groups, admission, seals, mounts, builders, signals and snapshot trust.
+- [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md): the CAS DAG formats, scoped execution, the single fuel budget and WASM instrumentation, `$mounts`, `$builders`, WinterCG CAS mirrors, `@chronolog/pack` and the registry log.
+- [Authored Operation-Set Guide](authored-operation-set.md): authoring, dry runs, idempotency, replication, reconnect rewrapping, retention, reactive views, snapshots and checkpoints.
+- [Browser Storage Architecture](browser-storage.md): multi-tab IndexedDB, tab-owner Workers, network leader election and capability probing.
+- [Sub-Linear Group Key Rotation](SUBLINEAR_GROUP_ROTATION.md): CRDT-native O(log N) Key-Tagged TreeKEM over structural-sharing CAS DAGs.
+- [Performance](PERFORMANCE.md): the sync-v3 protocol, kernel cost model and the `pnpm bench` harness.
 
 ## Package Guides
 
-- [`@chronolog/peer-session`](../packages/peer-session/README.md) — full session API, `createLogGenesis`, `createRegistryGenesis`, `/kernel` (`replayBlindHostControl`, `collectControlReferencedCasHashes`, `dryRunReducerUpgrade`), `/mirror` (`createCasMirrorHandler`, `createCasMirrorClient`), blueprints, reactive views, and worker ownership.
-- [`@chronolog/materializer`](../packages/materializer/README.md) — `TopicKernel`, `QuickJsSandbox`, `WasmSandbox`, `evaluateDerivation`, attestations, and the audited standard ES Modules.
-- [`chronolog-db`](../packages/sqlite-cas/README.md) — Merkle-paged SQLite + FTS5 + `sqlite-vec` WASM SQL database driver and deterministic profile.
-- [`@chronolog/authority`](../packages/authority/README.md) — portable signed records, `ApplicationDescription`, and protocol-agnostic `$admission` evidence evaluation.
-- [`@chronolog/signals`](../packages/signals/README.md) — signed ephemeral live-lane messages.
-- [`@chronolog/transport-webrtc`](../packages/transport-webrtc/README.md) — direct WebRTC data-channel and media/stream transport.
+- [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API, key groups, admission, HTTP sync, tab owners, `/kernel` (`replayBlindHostControl`, `runEphemeralHostedSession`), `/mirror` (`createCasMirrorHandler`, `createHttpSyncHandler`), native ownership and retention.
+- [`@chronolog/materializer`](../packages/materializer/README.md): `TopicKernel`, `QuickJsSandbox`, `WasmSandbox`, fuel and stack limits, derivations, attestations and the standard modules.
+- [`chronolog-db`](../packages/sqlite-cas/README.md): Merkle-paged SQLite + FTS5 + `sqlite-vec`, the deterministic profile, introspection functions and virtual tables.
+- [`@chronolog/authority`](../packages/authority/README.md): signed records, application descriptions, admission evidence and host attestations.
+- [`@chronolog/crypto`](../packages/crypto/README.md): Ed25519/P-256, RFC 9180 HPKE with X25519 and X-Wing, TreeKEM, the epoch AEAD suite and Shamir sharing.
+- [`@chronolog/protocol`](../packages/protocol/README.md): genesis, operations, encrypted envelopes and canonical order.
+- [`@chronolog/canonical`](../packages/canonical/README.md): canonical CBOR and domain-separated hashing.
+- [`@chronolog/records`](../packages/records/README.md): byte stores, the content-addressed store and framed channels.
+- [`@chronolog/signals`](../packages/signals/README.md): signed ephemeral live-lane messages.
+- [`@chronolog/transport-webrtc`](../packages/transport-webrtc/README.md): WebRTC data-channel and media transport.
+- [`@chronolog/transport-websocket`](../packages/transport-websocket/README.md): two-lane WebSocket transport.
+- [`@chronolog/pack`](../packages/pack/README.md): reducer packer, determinism linter, tarball ingester, lockfile and registry client.

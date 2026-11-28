@@ -113,8 +113,21 @@ export async function forwardSessionEvents<Projected extends EventProjection>(op
       }
       for (const [id, desiredEntry] of desired) {
         if (dirty) break
-        const prior = entries.get(id), comparison = (entry: Entry<Projected>): string => serialize({ event: entry.event, projected: entry.projected, observation: entry.observation, revision: entry.revision, present: entry.present })
-        if (prior?.acknowledged === true && prior.present && comparison(prior) === comparison(desiredEntry)) continue
+        const prior = entries.get(id)
+        const stableKey = (entry: Entry<Projected>): string => serialize({
+          event: entry.event,
+          projected: entry.projected,
+          present: entry.present,
+          observation: {
+            stored: entry.observation.stored,
+            outcome: entry.observation.materialized?.outcome ?? null,
+            rejectionCode: entry.observation.materialized?.rejectionCode ?? null,
+            retained: entry.observation.retained,
+            finalized: entry.observation.finalized,
+            excluded: entry.observation.excluded,
+          },
+        })
+        if (prior?.acknowledged === true && prior.present && stableKey(prior) === stableKey(desiredEntry)) continue
         entries.set(id, desiredEntry); await save()
         await awaitOwnedTask(signal, () => deliver({ ...structuredClone(desiredEntry.projected), observation: structuredClone(desiredEntry.observation), change: 'upsert' }, structuredClone(desiredEntry.event), batch, signal))
         entries.set(id, { ...desiredEntry, acknowledged: true }); await save()

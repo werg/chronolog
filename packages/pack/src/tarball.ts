@@ -46,9 +46,9 @@ export function parseCanonicalTarball(
     }
   }
 
-  // Auto-detect gzip header (1f 8b)
+  // Auto-detect gzip header (1f 8b) with bounded decompression to prevent gzip bombs
   const tar = (archiveBytes.byteLength >= 2 && archiveBytes[0] === 0x1f && archiveBytes[1] === 0x8b)
-    ? new Uint8Array(gunzipSync(archiveBytes))
+    ? new Uint8Array(gunzipSync(archiveBytes, { maxOutputLength: 64 * 1024 * 1024 }))
     : archiveBytes
 
   const stripPrefix = options.stripPrefix ?? 'package/'
@@ -67,6 +67,7 @@ export function parseCanonicalTarball(
     const name = readCString(header, 0, 100)
     const prefix = readCString(header, 345, 155)
     const size = parseOctal(header, 124, 12)
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error('TARBALL_INVALID_SIZE')
     const typeFlag = header[156] ?? 0
     const dataStart = offset + 512
     const dataEnd = dataStart + size
@@ -111,7 +112,7 @@ export function parseCanonicalTarball(
   }
 
   return [...entries.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([path, bytes]) => ({ path, bytes }))
 }
 
@@ -138,11 +139,11 @@ export function createDeterministicTar(
 ): Uint8Array {
   const enc = new TextEncoder()
   const blocks: Uint8Array[] = []
-  for (const [rawPath, content] of Object.entries(files).sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [rawPath, content] of Object.entries(files).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     const fullPath = `${prefix}${normalizePosixPath(rawPath)}`
     const data = typeof content === 'string' ? enc.encode(content) : content
     const header = new Uint8Array(512)
-    header.set(enc.encode(fullPath.slice(0, 100)), 0)
+    header.set(enc.encode(fullPath).subarray(0, 100), 0)
     header.set(enc.encode('0000644\0'), 100) // mode
     header.set(enc.encode('0000000\0'), 108) // uid
     header.set(enc.encode('0000000\0'), 116) // gid

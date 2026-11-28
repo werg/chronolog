@@ -59,18 +59,29 @@ export class MissingDependencyError extends Error {
  * `ctx.query()` / `ctx.mountQuery()` runtime (at most 4 deep).
  *
  * QuickJS checks this limit against the Emscripten shadow stack inside its own linear memory, whose
- * consumption is a pure function of the pinned `quickjs-ng` binary and the executed code, so the
- * resulting `RangeError: Maximum call stack size exceeded` is thrown at exactly the same point on
- * every engine. It is therefore deterministic even when a reducer catches it. What is *not*
- * deterministic is the host engine's native stack, which the same frames also consume (by an
- * engine/tier-dependent amount): measured on V8 (~1 MiB stack), native use per shadow-stack byte is
- * ~2x for plain JS recursion and up to ~10-15x for C-recursive builtins (`JSON.stringify`/`parse`,
- * `Array.prototype.join`, the parser behind `eval`). The budget (32 KiB + 4 x 8 KiB nested) keeps
- * the shadow limit ahead of the native one with margin for every such path (~180 plain JS frames at
- * the top level). Should a host engine still overflow natively, the invocation ends uncatchably as
- * `vm:stack_exhausted` and the (then corrupted) QuickJS instance is discarded.
+ * consumption is a pure function of the pinned `quickjs-ng` binary and the executed code (176 bytes
+ * per plain JS frame), so the resulting `RangeError: Maximum call stack size exceeded` is thrown at
+ * exactly the same point on every engine, even when a reducer catches it. What is *not*
+ * deterministic is the host engine's native stack, which the same frames also consume, by an
+ * engine-dependent amount. The budget must therefore stay below the shadow-stack size at which the
+ * first host overflows natively, on every host and for every recursion path, across the whole
+ * nested chain (48 KiB + 4 x 6 KiB = 72 KiB). Measured safe single-runtime budgets (largest shadow
+ * budget that still ends in QuickJS's own error; Node 22 / Chromium, Firefox, WebKit):
+ *
+ *   plain JS recursion   412 KiB | 878 KiB | 630 KiB   (2044 frames would need 352 KiB)
+ *   JSON.stringify        89 KiB | 154 KiB | 230 KiB   <- binding limit (V8)
+ *   JSON.parse           134 KiB | 309 KiB | 125 KiB
+ *   Array#flat / #join   182 / 238 KiB on V8, more elsewhere
+ *   eval / Function       65 KiB |  107 KiB |  45 KiB   (dynamic code is disabled, see the prelude)
+ *
+ * C-recursive builtins spend 5-15x more native stack per shadow byte than plain frames, so the
+ * stock binary cannot offer ~2000 deterministic JS frames (352 KiB) portably: deep JSON.stringify
+ * would overflow natively first on V8, and which error a reducer can catch would differ between
+ * hosts. The budget is the highest value with a 20% margin under the V8 JSON.stringify limit:
+ * ~272 plain JS frames at the top level. Should a host still overflow natively, the invocation
+ * ends uncatchably as `vm:stack_exhausted` and the (then corrupted) QuickJS instance is discarded.
  */
-export const QUICKJS_STACK_BYTES = 32 * 1024
+export const QUICKJS_STACK_BYTES = 48 * 1024
 export const QUICKJS_NESTED_STACK_BYTES = 8 * 1024
 
 /** Matches QuickJS's own stack-limit errors (call recursion, parser, regexp compiler). */
@@ -309,6 +320,19 @@ export function openDb(dbRoot = null) {
  */
 const DETERMINISM_PRELUDE = `
 Object.defineProperty(globalThis, 'Date', { value: undefined, writable: false, configurable: false });
+// No dynamic code: reducers are hash-pinned modules, and the parser behind eval / Function spends the
+// most native stack per deterministic stack byte of any path (see QUICKJS_STACK_BYTES). The
+// constructors stay in place for \`instanceof\` / \`typeof\` checks but throw when called.
+const __noDynamicCode = (C) => {
+  const D = function () { throw new EvalError('DYNAMIC_CODE_DISABLED'); };
+  Object.defineProperty(D, 'prototype', { value: C.prototype, writable: false, configurable: false });
+  Object.defineProperty(D, 'name', { value: C.name });
+  Object.defineProperty(C.prototype, 'constructor', { value: D, writable: false, configurable: false });
+  return D;
+};
+Object.defineProperty(globalThis, 'Function', { value: __noDynamicCode(Function), writable: false, configurable: false });
+for (const C of [(function* () {}).constructor, (async function () {}).constructor, (async function* () {}).constructor]) __noDynamicCode(C);
+Object.defineProperty(globalThis, 'eval', { value: function eval() { throw new EvalError('DYNAMIC_CODE_DISABLED'); }, writable: false, configurable: false });
 Object.defineProperty(Math, 'random', { value: () => { throw new Error('NONDETERMINISTIC_MATH_RANDOM'); }, writable: false, configurable: false });
 for (const k of ['Intl', 'performance', 'WeakRef', 'FinalizationRegistry']) {
   if (typeof globalThis[k] !== 'undefined') {
@@ -1188,10 +1212,7 @@ export class QuickJsSandbox {
             },
             can: (capability: string, actor: string) => {
               try {
-                const isScoped = capability.startsWith('scope:')
-                const qInput = isScoped
-                  ? { kind: 'can', capability: 'scope', scope: capability.slice(6), actor, atMs: input.tx?.authorTimestampMs ?? 0 }
-                  : { kind: 'can', capability, actor, atMs: input.tx?.authorTimestampMs ?? 0 }
+                const qInput = { kind: 'can', capability, actor, atMs: input.tx?.authorTimestampMs ?? 0 }
                 return JSON.parse(queryTopic('$admission', JSON.stringify(qInput))) === true
               } catch (err) {
                 if (err instanceof MissingDependencyError) throw err
@@ -1338,20 +1359,17 @@ export class QuickJsSandbox {
           const name = vmString(nameH)
           return vmParse(queryTopic(name, vmStringifyInput(inputH)))
         })
-        ctxMethod('can', (capH, actorH, extraH) => {
+        // ctx.can(capability, actor = tx.author): the shared capability grammar (see std/admission.ts parseCapability).
+        ctxMethod('can', (capH, actorH) => {
           const capability = vmString(capH)
           const actor = actorH === undefined || ctx.typeof(actorH) === 'undefined'
             ? (input.tx?.author ?? '')
             : vmString(actorH)
-          const extra = extraH === undefined || ctx.typeof(extraH) === 'undefined'
-            ? {}
-            : (JSON.parse(vmStringifyInput(extraH)) as Record<string, JsonValue> | null) ?? {}
           const qInput: Record<string, JsonValue> = {
             kind: 'can',
             capability,
             actor,
             atMs: input.tx?.authorTimestampMs ?? 0,
-            ...extra,
           }
           try {
             return JSON.parse(queryTopic('$admission', JSON.stringify(qInput))) === true ? ctx.true : ctx.false

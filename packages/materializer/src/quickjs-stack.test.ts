@@ -3,6 +3,7 @@ import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
+import { runStackProbe } from './quickjs-stack-probe.js'
 
 const TX = { opId: '0'.repeat(64), author: '1'.repeat(64), authorTimestampMs: 5, operationId: 'op' }
 
@@ -26,7 +27,6 @@ const SOURCE = `
     if (kind === 'stringify') attempt(() => JSON.stringify(deep(n)));
     if (kind === 'parse') attempt(() => JSON.parse('['.repeat(n) + ']'.repeat(n)));
     if (kind === 'join') attempt(() => deep(n).join());
-    if (kind === 'eval') attempt(() => (0, eval)('('.repeat(n) + '1' + ')'.repeat(n)));
     if (kind === 'flat') attempt(() => deep(n).flat(Infinity));
     if (kind === 'toString') attempt(() => { let o = {}; for (let i = 0; i < n; i++) o = { p: o, toString() { return String(this.p); } }; String(o); });
     return { ok: true, state: out };
@@ -90,13 +90,14 @@ describe('QuickJsSandbox deterministic stack limit', () => {
     }
     const first = results[0] as { state: { reached: number; error: string } }
     expect(first.state.error).toBe('RangeError: Maximum call stack size exceeded')
-    expect(first.state.reached).toBeGreaterThan(100)
+    // 48 KiB at 176 B per plain frame (pinned quickjs-ng binary); a function of the code alone.
+    expect(first.state.reached).toBe(277)
     for (const r of results) expect(r).toEqual(first)
   })
 
   it('reaches the deterministic QuickJS limit before the native stack in C-recursive builtins', async () => {
     const invoke = await setup()
-    for (const kind of ['stringify', 'parse', 'join', 'eval', 'flat', 'toString']) {
+    for (const kind of ['stringify', 'parse', 'join', 'flat', 'toString']) {
       const res = await invoke({ exportName: 'builtins', payload: kind })
       expect(res, kind).toEqual({ ok: true, value: { ok: true, state: [expect.stringMatching(/^(?:RangeError: Maximum call stack size exceeded|SyntaxError: stack overflow)$/u)] } })
     }
@@ -115,5 +116,26 @@ describe('QuickJsSandbox deterministic stack limit', () => {
       level = (level as { inner: JsonValue }).inner
     }
     expect(level).toBe('leaf:RangeError: Maximum call stack size exceeded')
+  })
+
+  it('pins the exact trap depths and builtin errors tools/test-quickjs-stack.mjs compares across hosts', async () => {
+    const probe = await runStackProbe()
+    const top = probe.top as { trap: string; builtins: Record<string, string> }
+    expect(top.trap).toBe('276 RangeError: Maximum call stack size exceeded')
+    for (const kind of ['stringify', 'parse', 'join', 'flat', 'toString', 'proxy', 'sort']) {
+      expect(top.builtins[kind], kind).toBe('RangeError: Maximum call stack size exceeded')
+    }
+    // Dynamic code is disabled; the constructors still serve instanceof.
+    for (const kind of ['eval', 'Function', 'generator']) expect(top.builtins[kind], kind).toBe('EvalError: DYNAMIC_CODE_DISABLED')
+    expect(top.builtins.instanceofFunction).toBe('true')
+    let level = probe.nested as { level: number; trap: string; inner: unknown } | { trap: string; builtins: Record<string, string> }
+    const traps: string[] = []
+    for (let i = 0; i < 5; i++) {
+      expect(level).toMatchObject({ level: i })
+      traps.push((level as { trap: string }).trap)
+      level = (level as { inner: typeof level }).inner
+    }
+    expect(traps.map(t => Number(t.split(' ')[0]))).toEqual([274, 41, 41, 41, 41])
+    expect(level).toMatchObject({ trap: '9 RangeError: Maximum call stack size exceeded', builtins: { stringify: 'RangeError: Maximum call stack size exceeded' } })
   })
 })

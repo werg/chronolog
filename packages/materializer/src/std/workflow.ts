@@ -50,7 +50,7 @@ export const stateMachine = {
       if (!isWriter) return { ok: false, code: 'writer_required' };
       const id = typeof input.id === 'string' && input.id.length > 0 ? input.id : tx.opId;
       if (cur.items[id]) return { ok: false, code: 'workflow:item_exists' };
-      const initialState = typeof input.initialState === 'string' ? input.initialState : cur.definition.initialState;
+      const initialState = (isAdmin && typeof input.initialState === 'string') ? input.initialState : cur.definition.initialState;
       if (!cur.definition.states.includes(initialState)) return { ok: false, code: 'workflow:invalid_state' };
       cur.items[id] = {
         id,
@@ -85,7 +85,7 @@ export const stateMachine = {
       const authorized = roles.some(role => {
         if (role === 'administrator' || role === 'admin') return isAdmin;
         if (role === 'writer') return isWriter;
-        return ctx.can('scope', tx.author, { scope: role, atMs: nowMs });
+        return ctx.can('scope:' + role, tx.author);
       });
       if (!authorized) return { ok: false, code: 'workflow:role_required' };
 
