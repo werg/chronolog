@@ -242,6 +242,31 @@ describe('chronolog/admission attestation-backed admission', () => {
     expect(invites).toEqual({ team: 2, once: 1, open: 2 })
   })
 
+  it('enforces invite expiry by the admitting op\'s author timestamp (invite_expired), never for administrators', async () => {
+    const admin = await party(), bob = await party(), host = await party()
+    const { fresh, logId } = await log({
+      members: [member(admin, { administrator: true }), member(bob)],
+      admission: { hostKey: host.pk },
+    }, 12)
+    const k0 = fresh()
+    const create = op(k0, admin, 100, adm({ action: 'createInvite', invite: { inviteId: 'soon', role: 'writer', expiresAtMs: 1_000 } }))
+    const invalid = op(k0, admin, 101, adm({ action: 'createInvite', invite: { inviteId: 'bad', expiresAtMs: 'tomorrow' } }))
+    const redeem = async (author: Party, newcomer: Party, ts: number) => op(k0, author, ts, adm({
+      action: 'setMember',
+      member: member(newcomer),
+      attestation: await attest(host, { logId, publicKey: newcomer.pk, accountId: `acct-${newcomer.pk.slice(0, 4)}`, inviteId: 'soon', expiresAtMs: 10_000_000 }),
+    }))
+    const [x, y, z] = await Promise.all([party(), party(), party()])
+    const before = await redeem(bob, x, 999), atExpiry = await redeem(bob, y, 1_000), byAdmin = await redeem(admin, z, 2_000)
+    const res = await fresh().materialize([create, invalid, before, atExpiry, byAdmin])
+    const outcome = (o: KernelOperationInput) => res.outcomes.find(r => r.opId === bytesToHex(o.opId))
+    expect(outcome(create)).toMatchObject({ outcome: 'accepted' })
+    expect(outcome(invalid)).toMatchObject({ outcome: 'rejected', rejectionCode: 'invalid_invite' })
+    expect(outcome(before)).toMatchObject({ outcome: 'accepted' })
+    expect(outcome(atExpiry)).toMatchObject({ outcome: 'rejected', rejectionCode: 'invite_expired' })
+    expect(outcome(byAdmin)).toMatchObject({ outcome: 'accepted' })
+  })
+
   it('admits only the canonically first of two concurrent single-use redemptions, on every replica', async () => {
     const admin = await party(), bob = await party(), carol = await party(), host = await party()
     const { fresh, logId } = await log({

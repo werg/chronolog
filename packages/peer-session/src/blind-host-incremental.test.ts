@@ -62,6 +62,15 @@ describe('BlindHostControl (incremental blind-host control replica)', () => {
     expect(last?.historyDigest).toBe(oneShot.historyDigest)
     expect(host.fingerprint).toBe(last?.fingerprint)
     expect((await host.summary()).roster).toEqual(oneShot.roster)
+    // The cheap roster read matches the summary's, and tracks the admission decision.
+    expect(await host.roster()).toEqual(oneShot.roster)
+    expect(host.admission).not.toBeNull()
+    // A kept replica forgets CAS nodes it was given (e.g. refused for quota) and takes them back.
+    const given = created.casNodes.map(n => n.hash)
+    expect(await host.dropCasNodes([...given, 'f'.repeat(64)])).toBe(given.length)
+    expect(await host.dropCasNodes(given)).toBe(0)
+    await host.addCasNodes(created.casNodes)
+    expect((await host.retract([])).fingerprint).toBe(last?.fingerprint)
 
     // A forged op (not signed by an administrator's authority) is rejected in the same pass, and
     // the host can retract it to return to the previous fingerprint.

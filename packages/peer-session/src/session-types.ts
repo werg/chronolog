@@ -79,6 +79,13 @@ export interface SessionStatus {
   readonly connectionRevision?: number
   readonly pendingOperations: number
   readonly materializationError: string | null
+  /** True while the state rests on a bundle trusted without replay (`snapshotTrust: 'administrators'`). */
+  readonly snapshotTrusted?: boolean
+  /**
+   * Owner-defined status fields (`session.setStatusExtension(name, value)`), carried with every
+   * status notice, e.g. a page owner's history state. Names are the owner's; values plain JSON.
+   */
+  readonly extensions?: Readonly<Record<string, JsonValue>>
   /**
    * Snapshot bundles a replay disproved (latest 8): each names its `sealer` and frontier. The
    * bundle was discarded, the state re-derived from ops, and it is never adopted again.

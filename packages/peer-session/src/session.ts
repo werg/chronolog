@@ -14,6 +14,7 @@ import {
   encodeLogGenesis,
   genesisLogId,
   isControlTopic,
+  normalizeJsonValue,
   type JsonValue,
   type LogGenesis,
   type TopicUpdate,
@@ -462,7 +463,25 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       pendingOperations: pendingOps,
       materializationError: this.#materializationError,
       ...(this.#snapshots.rejections.length > 0 ? { snapshotRejections: this.#snapshots.rejections } : {}),
+      snapshotTrusted: this.#snapshots.trusted,
+      ...(this.#statusExtensions.size > 0 ? { extensions: Object.freeze(Object.fromEntries(this.#statusExtensions)) } : {}),
     })
+  }
+
+  readonly #statusExtensions = new Map<string, JsonValue>()
+
+  /**
+   * Set (or with `undefined`, remove) an owner-defined `status.extensions[name]` and notify status
+   * listeners (and so every attached tab). For owner state that belongs with the session status.
+   */
+  setStatusExtension(name: string, value: JsonValue | undefined): void {
+    if (typeof name !== 'string' || name.length === 0 || name.length > 64) throw new Error('STATUS_EXTENSION_NAME_INVALID')
+    if (value === undefined) {
+      if (!this.#statusExtensions.delete(name)) return
+    } else {
+      this.#statusExtensions.set(name, normalizeJsonValue(value))
+    }
+    this.#emitStatus()
   }
 
   // ---- roster ----

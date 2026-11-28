@@ -327,6 +327,27 @@ export class BlindHostControl {
     await this.#cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })))
   }
 
+  /**
+   * Forget public CAS nodes this replica holds (a node the host refused for quota, or deleted as
+   * unreferenced). Returns how many were dropped. Ops that still need a dropped node report it in
+   * `pendingDependencies` on their next fold until it is added again.
+   */
+  dropCasNodes(hashes: readonly string[]): Promise<number> {
+    return this.#serial(() => this.#cas.deleteNodes(hashes, 'public'))
+  }
+
+  /**
+   * The current admission roster (`$admission` `{ kind: 'roster' }`, normalized), without the
+   * rest of `summary()`: one query against the kept kernel, answered from its query cache until
+   * the control state changes.
+   */
+  roster(): Promise<ControlAdmissionSummary> {
+    return this.#serial(() => extractControlAdmission(this.#control))
+  }
+
+  /** The history-admission decision of the last fold (null before the first). */
+  get admission(): AdmissionDecision | null { return this.#admission }
+
   /** Every held public op (verified by the caller), in insertion order. */
   get publicOps(): readonly KernelOperationInput[] { return [...this.#ops.values()] }
 

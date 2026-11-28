@@ -22,7 +22,21 @@ export interface CasOptions {
   readonly store: BytesStore
   readonly prefix?: string
   readonly maxCacheEntries?: number
+  /** Byte bound of the in-memory read cache (encoded plus decoded bytes; default 64 MiB). */
+  readonly maxCacheBytes?: number
   readonly maxChunkBytes?: number
+}
+
+/** Default byte bound of a store's in-memory read cache (`CasOptions.maxCacheBytes`). */
+export const DEFAULT_CAS_CACHE_BYTES = 64 * 1024 * 1024
+
+interface CacheEntry {
+  readonly hash: string
+  readonly encoded: Uint8Array
+  node: CasNode | null
+  readonly partitions: Set<CasPartition>
+  /** Bytes this entry holds (encoded, plus the decoded copy once decoded). */
+  size: number
 }
 
 const HEX32 = /^[0-9a-f]{64}$/u
@@ -89,7 +103,10 @@ export class ContentAddressedStore {
   readonly #maxCacheEntries: number
   readonly #maxChunkBytes: number
   /** `node` is decoded lazily: nodes preloaded on cold open are only decoded when first read. */
-  readonly #cache = new Map<string, { readonly encoded: Uint8Array; node: CasNode | null; readonly partitions: Set<CasPartition> }>()
+  /** LRU read cache, bounded by entries and by bytes. */
+  readonly #cache = new Map<string, CacheEntry>()
+  #cacheBytes = 0
+  readonly #maxCacheBytes: number
   readonly #staged = new Map<string, { readonly encoded: Uint8Array; readonly node: CasNode; readonly partitions: Set<CasPartition> }>()
   readonly #known = new Map<string, Set<CasPartition>>()
   readonly #pinned = new Set<string>()
@@ -101,6 +118,7 @@ export class ContentAddressedStore {
     this.#store = options.store
     this.#prefix = options.prefix ?? 'cas/'
     this.#maxCacheEntries = options.maxCacheEntries ?? 4096
+    this.#maxCacheBytes = options.maxCacheBytes ?? DEFAULT_CAS_CACHE_BYTES
     this.#maxChunkBytes = options.maxChunkBytes ?? 4 * 1024 * 1024
   }
 
@@ -108,11 +126,37 @@ export class ContentAddressedStore {
     return `${this.#prefix}${partition === 'public' ? 'pub' : 'priv'}/${hash}`
   }
 
-  #nodeOf(entry: { readonly encoded: Uint8Array; node: CasNode | null }): CasNode {
+  #nodeOf(entry: CacheEntry): CasNode {
     // Entries are keyed by their content hash (checked on put, trusted for this device's own store
     // on preload), so a plain structural decode suffices here.
-    return entry.node ??= decodeCasNodeTrusted(entry.encoded)
+    if (entry.node === null) {
+      entry.node = decodeCasNodeTrusted(entry.encoded)
+      if (this.#cache.get(entry.hash) === entry) {
+        entry.size += entry.node.bytes.byteLength
+        this.#cacheBytes += entry.node.bytes.byteLength
+        this.#evictCache()
+      }
+    }
+    return entry.node
   }
+
+  #evictCache(): void {
+    while (this.#cache.size > this.#maxCacheEntries || (this.#cacheBytes > this.#maxCacheBytes && this.#cache.size > 1)) {
+      const oldest = this.#cache.keys().next().value
+      if (oldest === undefined) break
+      this.#dropCached(oldest)
+    }
+  }
+
+  #dropCached(hash: string): void {
+    const entry = this.#cache.get(hash)
+    if (entry === undefined) return
+    this.#cache.delete(hash)
+    this.#cacheBytes -= entry.size
+  }
+
+  /** Bytes currently held by the in-memory read cache. */
+  get cacheBytes(): number { return this.#cacheBytes }
 
   #touchCache(hash: string, encoded: Uint8Array, node: CasNode | null, partition: CasPartition): void {
     const existing = this.#cache.get(hash)
@@ -122,12 +166,10 @@ export class ContentAddressedStore {
       this.#cache.set(hash, existing)
       return
     }
-    this.#cache.set(hash, { encoded, node, partitions: new Set([partition]) })
-    while (this.#cache.size > this.#maxCacheEntries) {
-      const oldest = this.#cache.keys().next().value
-      if (oldest === undefined) break
-      this.#cache.delete(oldest)
-    }
+    const entry: CacheEntry = { hash, encoded, node, partitions: new Set([partition]), size: encoded.byteLength + (node === null ? 0 : node.bytes.byteLength) }
+    this.#cache.set(hash, entry)
+    this.#cacheBytes += entry.size
+    this.#evictCache()
   }
 
   /** Preload persisted CAS entries from BytesStore into the in-memory index/cache. */
@@ -530,7 +572,7 @@ export class ContentAddressedStore {
         const cached = this.#cache.get(item.hash)
         if (cached !== undefined) {
           cached.partitions.delete(partition)
-          if (cached.partitions.size === 0) this.#cache.delete(item.hash)
+          if (cached.partitions.size === 0) this.#dropCached(item.hash)
         }
         deleted++
       }
@@ -568,7 +610,7 @@ export class ContentAddressedStore {
             const cached = this.#cache.get(item.hash)
             if (cached !== undefined) {
               cached.partitions.delete(item.partition)
-              if (cached.partitions.size === 0) this.#cache.delete(item.hash)
+              if (cached.partitions.size === 0) this.#dropCached(item.hash)
             }
             deleted++
           }

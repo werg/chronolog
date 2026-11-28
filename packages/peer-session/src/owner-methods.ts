@@ -33,6 +33,7 @@ export const OWNER_FORWARDED_METHODS = {
   readEvents: { capability: 'events' },
   opOutcome: { capability: 'operations' },
   inspectOperation: { capability: 'operations' },
+  auditSnapshot: { capability: 'operations' },
 
   seal: { capability: 'commands', raw: true },
   setKeysPolicy: { capability: 'commands', raw: true },

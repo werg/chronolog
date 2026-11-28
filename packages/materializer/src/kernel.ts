@@ -150,12 +150,33 @@ const DEFAULT_GROUP = 'default'
 /** Wall-clock budget of one uninterrupted replay slice (a scheduling hint only, never consensus input). */
 const REPLAY_SLICE_MS = 20
 
-/** Let timers, I/O and other tasks run: `scheduler.yield()` where available, else a macrotask. */
+/** Resolvers waiting for the shared yield channel (one message per waiting replay). */
+const yieldWaiters: (() => void)[] = []
+let yieldChannel: MessageChannel | null = null
+
+/**
+ * Let timers, I/O, messages and other tasks run: a plain FIFO macrotask (`setImmediate`, else a
+ * `MessageChannel` message, else `setTimeout`). Never `scheduler.yield()`: its continuation is
+ * prioritized over other queued tasks, so a worker's port messages (a tab's `readView`, queries)
+ * would wait for the whole replay, such as a background snapshot verification.
+ */
 function yieldToEventLoop(): Promise<void> {
-  const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler
-  if (typeof scheduler?.yield === 'function') return scheduler.yield()
   const immediate = (globalThis as { setImmediate?: (fn: () => void) => unknown }).setImmediate
   if (typeof immediate === 'function') return new Promise(resolve => { immediate(resolve) })
+  if (typeof MessageChannel === 'function') {
+    return new Promise(resolve => {
+      if (yieldChannel === null) {
+        const channel = new MessageChannel()
+        channel.port1.onmessage = () => {
+          const waiter = yieldWaiters.shift()
+          waiter?.()
+        }
+        yieldChannel = channel
+      }
+      yieldWaiters.push(resolve)
+      yieldChannel.port2.postMessage(null)
+    })
+  }
   return new Promise(resolve => { setTimeout(resolve, 0) })
 }
 
@@ -289,6 +310,12 @@ export interface TopicKernelOptions extends QuickJsSandboxOptions {
   readonly blindHostMode?: boolean
   readonly snapshotInterval?: number
   readonly policyContextDigest?: string
+  /**
+   * Wall-clock length of one uninterrupted replay slice before yielding to the event loop
+   * (default 20 ms). A scheduling hint only; background verifiers use a shorter one so reads that
+   * arrive meanwhile wait at most that long.
+   */
+  readonly replaySliceMs?: number
   /**
    * Evaluations of public ops shared by the kernels of one replica (same CAS): on a private log a
    * public op sees only `$*` state, public CAS and public history, so its evaluation is a function
@@ -687,6 +714,7 @@ export class TopicKernel {
   readonly #policyContextDigest: string
 
   #order: KernelOperationInput[] = []
+  readonly #replaySliceMs: number
   #outcomes: KernelOperationOutcome[] = []
   #topics: Record<string, JsonValue>
   #topicHashes: Map<string, string>
@@ -742,6 +770,7 @@ export class TopicKernel {
     this.#snapshotInterval = options.snapshotInterval ?? 16
     this.#policyContextDigest = options.policyContextDigest ?? ZERO_HASH
     this.#publicEvaluations = options.publicEvaluations
+    this.#replaySliceMs = options.replaySliceMs ?? REPLAY_SLICE_MS
     this.sandbox = new QuickJsSandbox(options)
 
     this.#topics = this.blindHostMode
@@ -1318,7 +1347,7 @@ export class TopicKernel {
         // Long replays yield to the event loop (timers, sockets, other pages) every ~20 ms of
         // work. Nothing is committed until the pass ends and passes never interleave
         // (#exclusive), so yielding cannot change any outcome or the canonical order.
-        if (performance.now() - sliceStart >= REPLAY_SLICE_MS) {
+        if (performance.now() - sliceStart >= this.#replaySliceMs) {
           await yieldToEventLoop()
           if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
           sliceStart = performance.now()

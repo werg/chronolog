@@ -1,6 +1,7 @@
 import {
   newQuickJSWASMModuleFromVariant,
   newVariant,
+  type QuickJSContext,
   type QuickJSHandle,
   type QuickJSRuntime,
   type QuickJSSyncVariant,
@@ -37,6 +38,7 @@ import {
   WASM_BUILTIN_ID,
   WasmSandbox,
 } from './wasm-sandbox.js'
+import { ensureVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 
 export const QUICKJS_RUNTIME_ID = 'quickjs-ng@0.32.0'
 export const CRYPTO_BUILTIN_ID = 'crypto@2'
@@ -184,6 +186,11 @@ export interface QuickJsSandboxOptions {
   readonly sqliteDriver?: SqliteBuiltinDriver
   /** Wall-clock budget for `local: true` invocations only (default 2000 ms). */
   readonly watchdogMs?: number
+  /**
+   * Run invocations from warm QuickJS memory images (default true; see `quickjs-images.ts`). Results,
+   * fuel and errors are identical either way; false always builds phase 1 afresh.
+   */
+  readonly vmImages?: boolean
 }
 
 export interface AssumptionFailureInfo {
@@ -428,6 +435,47 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 const MOUNT_HELPER_SOURCE = `(m, name) => m && typeof m === 'object' && m.mounts && Object.prototype.hasOwnProperty.call(m.mounts, String(name)) ? m.mounts[String(name)] : null`
 
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite'
+
+/** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId'] as const
+type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
+
+/** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
+interface VmCall {
+  interrupt(): boolean
+  load(moduleName: string): string | { error: Error }
+  normalize(baseModuleName: string, requestedName: string): string | { error: Error }
+  host(name: string, args: QuickJSHandle[]): QuickJSHandle | void
+  member(name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle }
+}
+
+const UNBOUND_CALL: VmCall = {
+  interrupt: () => true,
+  load: () => ({ error: new Error('VM_CALL_UNBOUND') }),
+  normalize: () => ({ error: new Error('VM_CALL_UNBOUND') }),
+  host: () => { throw new Error('VM_CALL_UNBOUND') },
+  member: () => { throw new Error('VM_CALL_UNBOUND') },
+}
+
+/** Phase-1 handles of a captured image (they live in the image's memory). */
+interface VmShell {
+  readonly cell: { call: VmCall }
+  readonly hostObj: QuickJSHandle
+  readonly intrinsics: readonly QuickJSHandle[]
+  readonly members: readonly QuickJSHandle[]
+  readonly entry: QuickJSHandle
+  readonly installed: readonly HostBuiltin[]
+  /** Module CAS hashes phase 1 resolved. */
+  readonly modules: readonly string[]
+}
+
+/** Everything phase 1 depends on. */
+function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinId: string | null): string {
+  return JSON.stringify([
+    depth, input.maxMemoryBytes, input.maxFuel, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
+    input.moduleSpecifier, input.exportName, input.builtins, input.imports,
+  ])
+}
 /** `globalThis.__chronologHost` methods installed when the corresponding builtin shim is loaded. */
 const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> = {
   'chronolog:crypto': ['sha256', 'hmacSha256', 'verifyEd25519', 'verifyP256', 'canonicalJson'],
@@ -547,6 +595,20 @@ export class QuickJsSandbox {
     loadQuickJsModule(options.wasmModule).catch(() => { /* surfaced by the first invocation */ })
     this.#sqliteDriver = options.sqliteDriver
     this.#watchdogMs = options.watchdogMs ?? 2_000
+    this.#vmImages = options.vmImages !== false
+  }
+
+  readonly #vmImages: boolean
+
+  /** Whether this sandbox can read every module an image compiled (as a fresh phase 1 would). */
+  #imageModulesAvailable(modules: readonly string[], cas: ContentAddressedStore, readPartition: CasPartition | 'any'): boolean {
+    try {
+      for (const hash of modules) this.#inspectCasModuleSync(hash, cas, readPartition, h => { throw new MissingDependencyError(h, 'module') })
+      return true
+    } catch (err) {
+      if (err instanceof MissingDependencyError) return false
+      throw err
+    }
   }
 
   get sqliteBuiltinId(): string | null {
@@ -664,6 +726,7 @@ export class QuickJsSandbox {
           }
         }
         const qjs = await loadQuickJsModule(this.#wasmModule)
+        if (this.#vmImages) await Promise.all([ensureVmImageSlot(this.#wasmModule, 0), ensureVmImageSlot(this.#wasmModule, 1)])
         return this.#invokeSync(qjs, input, 0, fuel)
       } catch (err) {
         if (err instanceof MissingDependencyError && await input.cas.ensureLoaded(err.hash, readPartition)) {
@@ -719,9 +782,37 @@ export class QuickJsSandbox {
     }
   }
 
+  /**
+   * One invocation in two phases. Phase 1 (runtime limits, context, prelude, `__chronologHost`, the
+   * `ctx` member functions, entry module graph compiled and evaluated) depends only on the image
+   * key; phase 2 (config, `ctx`, arguments, method call) on the call. With an idle image slot for
+   * this depth, phase 1 is either restored from its warm memory image or built in that slot and
+   * captured; otherwise it runs in a pooled (local) or fresh runtime of the shared instance. Every
+   * VM callback goes through `cell.call`, rebound per invocation, so a restored image runs this
+   * call's host state exactly as a freshly built phase 1 would.
+   */
   #invokeContext(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, purity?: PurityProbe): ReducerInvocationResult {
     const local = input.local === true
-    const runtime = this.#acquireRuntime(qjs, depth, local)
+    const imageKey = this.#vmImages ? vmImageKey(input, depth, this.#sqliteDriver?.builtinId ?? null) : null
+    const slot = imageKey === null ? undefined : vmImageSlot(this.#wasmModule, depth)
+    let image = slot === undefined ? undefined : touchVmImage<VmShell>(slot, imageKey!)
+    if (image !== undefined && !this.#imageModulesAvailable(image.shell.modules, input.cas, input.casPartition === 'public' ? 'public' : 'any')) image = undefined
+    if (slot !== undefined) {
+      slot.busy = true
+      if (image !== undefined) {
+        perfCount('vm.image.restore')
+        slot.restore(image)
+      } else {
+        slot.resetToPristine()
+      }
+    }
+    const runtime = image !== undefined ? image.runtime : slot !== undefined ? slot.qjs.newRuntime() : this.#acquireRuntime(qjs, depth, local)
+    const cell: { call: VmCall } = image !== undefined ? image.shell.cell : { call: UNBOUND_CALL }
+    /** Module CAS nodes phase 1 resolved (an image is reused only where they are all readable). */
+    const modules = new Set<string>()
+    let phase1 = image === undefined
+    /** A host function ran during phase 1: its effects are per call, so phase 1 is not captured. */
+    let phase1Dirty = false
     const openDbs = new Map<number, SqliteDbHandle>()
     let nextDbId = 1
     let missingDep: MissingDependencyError | null = null
@@ -740,12 +831,16 @@ export class QuickJsSandbox {
       missingDep ??= err
       throw err
     }
+    const inspectModule = (hash: string): DecodedCasModule => {
+      modules.add(hash)
+      return this.#inspectCasModuleSync(hash, input.cas, readPartition, h => tripMissing(h, 'module'))
+    }
 
     const resolveCasTargetToCanonical = (ref: string, subpath: string): string | { error: Error } => {
       const hash = tryParseCasRef(ref)
       if (hash === null) return { error: new Error(`MODULE_REF_INVALID:${ref}`) }
       try {
-        const inspected = this.#inspectCasModuleSync(hash, input.cas, readPartition, h => tripMissing(h, 'module'))
+        const inspected = inspectModule(hash)
         if (inspected.kind === 'package') {
           const exported = inspected.pkg.exports[subpath]
           if (exported !== undefined) return `pkg:${hash}/${exported}`
@@ -766,11 +861,9 @@ export class QuickJsSandbox {
     let installHost: (builtin: HostBuiltin) => void = () => { throw new Error('HOST_NOT_READY') }
 
     try {
-      runtime.setMemoryLimit(input.maxMemoryBytes)
-      runtime.setMaxStackSize(depth === 0 ? QUICKJS_STACK_BYTES : QUICKJS_NESTED_STACK_BYTES)
       // Deterministic fuel metering: one unit per interrupt tick (the tick counter lives in the fresh
       // context, so tick positions are identical on every replica). Wall clock only for local reads.
-      runtime.setInterruptHandler(() => {
+      const interrupt = (): boolean => {
         if (missingDep !== null || fuel.exhausted || stack.exhausted) return true
         try { fuel.charge(1) } catch { return true }
         if (local && Date.now() > deadline) {
@@ -778,11 +871,11 @@ export class QuickJsSandbox {
           return true
         }
         return false
-      })
+      }
 
       // Scoped 2-argument Module Normalizer + Hash-Pinned Package/Module Loader
-      runtime.setModuleLoader(
-        (moduleName: string) => {
+      const [load, normalize] = [
+        (moduleName: string): string | { error: Error } => {
           if (moduleName === 'chronolog:crypto') {
             if (!Object.hasOwn(input.builtins, 'chronolog:crypto')) return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:crypto') }
             installHost('chronolog:crypto')
@@ -813,12 +906,12 @@ export class QuickJsSandbox {
             const pkgHash = rest.slice(0, 64)
             const filePath = rest.slice(65)
             try {
-              const inspected = this.#inspectCasModuleSync(pkgHash, input.cas, readPartition, h => tripMissing(h, 'module'))
+              const inspected = inspectModule(pkgHash)
               if (inspected.kind !== 'package') return { error: new Error(`PACKAGE_EXPECTED:${pkgHash}`) }
               const fileRef = inspected.pkg.files[filePath]
               if (fileRef === undefined) return { error: new Error(`PACKAGE_FILE_NOT_FOUND:${pkgHash}/${filePath}`) }
               const fileHash = parseCasRef(fileRef)
-              const fileEntry = this.#inspectCasModuleSync(fileHash, input.cas, readPartition, h => tripMissing(h, 'module'))
+              const fileEntry = inspectModule(fileHash)
               if (fileEntry.kind !== 'source') return { error: new Error(`PACKAGE_FILE_NOT_SOURCE:${filePath}`) }
               return fileEntry.text
             } catch (err) {
@@ -829,7 +922,7 @@ export class QuickJsSandbox {
           if (moduleName.startsWith('cas:')) {
             const hash = moduleName.slice(4)
             try {
-              const entry = this.#inspectCasModuleSync(hash, input.cas, readPartition, h => tripMissing(h, 'module'))
+              const entry = inspectModule(hash)
               if (entry.kind !== 'source') return { error: new Error(`MODULE_NOT_SOURCE:${moduleName}`) }
               return entry.text
             } catch (err) {
@@ -839,7 +932,7 @@ export class QuickJsSandbox {
           }
           return { error: new Error(`MODULE_NOT_FOUND:${moduleName}`) }
         },
-        (baseModuleName: string, requestedName: string) => {
+        (baseModuleName: string, requestedName: string): string | { error: Error } => {
           if (requestedName === ENTRY_MODULE_NAME) return ENTRY_MODULE_NAME
 
           // 1. Builtin capability check + per-package capability attenuation
@@ -852,7 +945,7 @@ export class QuickJsSandbox {
             if (baseModuleName.startsWith('pkg:')) {
               const pkgHash = baseModuleName.slice(4, 68)
               try {
-                const inspected = this.#inspectCasModuleSync(pkgHash, input.cas, readPartition, h => tripMissing(h, 'module'))
+                const inspected = inspectModule(pkgHash)
                 if (inspected.kind === 'package') {
                   if (!inspected.pkg.builtins.includes(requestedName as ChronologBuiltinName)) {
                     const err = new Error(`BUILTIN_CAPABILITY_DENIED:${requestedName}`)
@@ -884,7 +977,7 @@ export class QuickJsSandbox {
             const pkgHash = rest.slice(0, 64)
             const currentFile = rest.slice(65)
             try {
-              const inspected = this.#inspectCasModuleSync(pkgHash, input.cas, readPartition, h => tripMissing(h, 'module'))
+              const inspected = inspectModule(pkgHash)
               if (inspected.kind !== 'package') return { error: new Error(`PACKAGE_EXPECTED:${pkgHash}`) }
               const resolved = resolvePackageRelativePath(currentFile, requestedName)
               for (const candidate of [resolved, `${resolved}.js`, `${resolved}.mjs`, `${resolved}/index.js`]) {
@@ -903,7 +996,7 @@ export class QuickJsSandbox {
           if (baseModuleName.startsWith('pkg:')) {
             const pkgHash = baseModuleName.slice(4, 68)
             try {
-              const inspected = this.#inspectCasModuleSync(pkgHash, input.cas, readPartition, h => tripMissing(h, 'module'))
+              const inspected = inspectModule(pkgHash)
               if (inspected.kind === 'package') {
                 const exactDep = inspected.pkg.dependencies[requestedName]
                 if (exactDep !== undefined) {
@@ -933,9 +1026,18 @@ export class QuickJsSandbox {
           }
           return { error: new Error(`MODULE_NOT_FOUND:${requestedName}`) }
         },
-      )
-      perfCount('vm.newContext')
-      const ctx = runtime.newContext()
+      ]
+      let ctx: QuickJSContext
+      if (image === undefined) {
+        runtime.setMemoryLimit(input.maxMemoryBytes)
+        runtime.setMaxStackSize(depth === 0 ? QUICKJS_STACK_BYTES : QUICKJS_NESTED_STACK_BYTES)
+        runtime.setInterruptHandler(() => cell.call.interrupt())
+        runtime.setModuleLoader(name => cell.call.load(name), (base, requested) => cell.call.normalize(base, requested))
+        perfCount('vm.newContext')
+        ctx = runtime.newContext()
+      } else {
+        ctx = image.context
+      }
       const owned: QuickJSHandle[] = []
       const own = (h: QuickJSHandle): QuickJSHandle => { owned.push(h); return h }
       try {
@@ -945,38 +1047,34 @@ export class QuickJsSandbox {
           if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
           return { ok: false, code: 'vm:prelude_failed' }
         }
-        const preludeRes = ctx.evalCode(DETERMINISM_PRELUDE, '__prelude__.js')
-        if (preludeRes.error) { preludeRes.error.dispose(); return preludeFailure() }
-        const preludeOut = own(preludeRes.value)
-        const intrinsic = (i: number): QuickJSHandle => own(ctx.getProp(preludeOut, i))
 
         // Builtin host bridges: registered here, installed on `__chronologHost` only when the builtin's
         // shim module is loaded (all loading happens before any module body runs).
         type HostFn = (...args: QuickJSHandle[]) => QuickJSHandle | void
         const hostImpls = new Map<string, HostFn>()
         const bindFn = (name: string, fn: HostFn): void => { hostImpls.set(name, fn) }
-        const hostObj = own(ctx.newObject())
-        ctx.setProp(ctx.global, '__chronologHost', hostObj)
-        const installed = new Set<HostBuiltin>()
+        let hostObj: QuickJSHandle
+        const installed = new Set<HostBuiltin>(image?.shell.installed)
+        const callHost = (name: string, args: QuickJSHandle[]): QuickJSHandle | void => {
+          if (missingDep !== null) throw missingDep
+          if (stack.exhausted) throw new StackExhaustedSignal()
+          if (phase1) phase1Dirty = true
+          fuel.charge(HOST_CALL_FUEL)
+          try {
+            return hostImpls.get(name)!(...args)
+          } catch (err) {
+            if (isHostStackOverflow(err)) stack.exhausted = true
+            throw err
+          }
+        }
         installHost = (builtin) => {
           if (installed.has(builtin)) return
           installed.add(builtin)
           // chronolog:crypto is a pure function of its arguments; every other builtin reads host state.
           if (purity !== undefined && builtin !== 'chronolog:crypto') purity.touched = true
           for (const name of HOST_BUILTIN_FUNCTIONS[builtin]) {
-            const fn = hostImpls.get(name)
-            if (fn === undefined) continue
-            const handle = ctx.newFunction(name, (...args) => {
-              if (missingDep !== null) throw missingDep
-              if (stack.exhausted) throw new StackExhaustedSignal()
-              fuel.charge(HOST_CALL_FUEL)
-              try {
-                return fn(...args)
-              } catch (err) {
-                if (isHostStackOverflow(err)) stack.exhausted = true
-                throw err
-              }
-            })
+            if (!hostImpls.has(name)) continue
+            const handle = ctx.newFunction(name, (...args) => cell.call.host(name, args))
             ctx.setProp(hostObj, name, handle)
             handle.dispose()
           }
@@ -1333,15 +1431,9 @@ export class QuickJsSandbox {
           })
         }
 
-        // Intrinsics captured after the prelude and before any reducer module body runs.
-        const jsonH = intrinsic(0)
-        const jsonParseH = intrinsic(1)
-        const jsonStringifyH = intrinsic(2)
-        const stringH = intrinsic(3)
-        const objectIsH = intrinsic(4)
-        const makeCtxH = intrinsic(5)
-        const finishH = intrinsic(6)
-        const deepFreezeH = intrinsic(7)
+        // Intrinsics captured after the prelude and before any reducer module body runs (phase 1).
+        let jsonH!: QuickJSHandle, jsonParseH!: QuickJSHandle, jsonStringifyH!: QuickJSHandle, stringH!: QuickJSHandle
+        let objectIsH!: QuickJSHandle, makeCtxH!: QuickJSHandle, finishH!: QuickJSHandle, deepFreezeH!: QuickJSHandle
         /** `JSON.parse(text)` in the VM; the result (or the VM exception) is owned by the caller. */
         const vmParse = (text: string) => {
           const textH = ctx.newString(text)
@@ -1361,23 +1453,24 @@ export class QuickJsSandbox {
           if (res.error) throw new VmThrow(res.error)
           try { return ctx.getString(res.value) } finally { res.value.dispose() }
         }
+        type MemberFn = (...args: QuickJSHandle[]) => QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle }
+        const memberImpls = new Map<string, MemberFn>()
         /** Host-implemented `ctx` method: VM exceptions from coercions propagate as-is. */
-        const ctxMethod = (name: string, fn: (...args: QuickJSHandle[]) => QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle }) => {
-          const handle = ctx.newFunction(name, (...args) => {
-            if (missingDep !== null) throw missingDep
-            if (stack.exhausted) throw new StackExhaustedSignal()
-            // Every ctx member reads replica state beyond (state, input, config, logId).
-            if (purity !== undefined) purity.touched = true
-            fuel.charge(HOST_CALL_FUEL)
-            try {
-              return fn(...args)
-            } catch (err) {
-              if (err instanceof VmThrow) return { error: err.error }
-              if (err instanceof StackExhaustedSignal || isHostStackOverflow(err)) stack.exhausted = true
-              throw err
-            }
-          })
-          ctxMembers.push(own(handle))
+        const ctxMethod = (name: CtxMemberName, fn: MemberFn): void => { memberImpls.set(name, fn) }
+        const callMember = (name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle } => {
+          if (missingDep !== null) throw missingDep
+          if (stack.exhausted) throw new StackExhaustedSignal()
+          if (phase1) phase1Dirty = true
+          // Every ctx member reads replica state beyond (state, input, config, logId).
+          if (purity !== undefined) purity.touched = true
+          fuel.charge(HOST_CALL_FUEL)
+          try {
+            return memberImpls.get(name)!(...args)
+          } catch (err) {
+            if (err instanceof VmThrow) return { error: err.error }
+            if (err instanceof StackExhaustedSignal || isHostStackOverflow(err)) stack.exhausted = true
+            throw err
+          }
         }
         const topicCache = new Map<string, QuickJSHandle>()
         const readTopicCached = (key: string): QuickJSHandle => {
@@ -1398,8 +1491,7 @@ export class QuickJsSandbox {
         let mountHelperH: QuickJSHandle | null = null
 
         // ctx: same members, order, freezing and coercions as the former in-VM stub, built from host
-        // functions so nothing has to be compiled per invocation.
-        const ctxMembers: QuickJSHandle[] = []
+        // functions (created in phase 1) so nothing has to be compiled per invocation.
         ctxMethod('topic', (nameH) => readTopicCached(vmString(nameH)).dup())
         ctxMethod('query', (nameH, inputH) => {
           const name = vmString(nameH)
@@ -1456,37 +1548,79 @@ export class QuickJsSandbox {
           const ids = input.authorLastOpIds
           return key.length > 0 && ids !== undefined && Object.hasOwn(ids, key) ? ctx.newString(ids[key]!) : ctx.null
         })
+        cell.call = { interrupt, load, normalize, host: callHost, member: callMember }
+
+        // Phase 1: built here (then captured when it ran in an image slot), or restored from `image`.
+        let members: readonly QuickJSHandle[]
+        let entry: QuickJSHandle
+        if (image === undefined) {
+          const fuelBefore = fuel.used
+          const preludeRes = ctx.evalCode(DETERMINISM_PRELUDE, '__prelude__.js')
+          if (preludeRes.error) { preludeRes.error.dispose(); return preludeFailure() }
+          const preludeOut = own(preludeRes.value)
+          hostObj = own(ctx.newObject())
+          ctx.setProp(ctx.global, '__chronologHost', hostObj)
+          const intrinsics = Array.from({ length: 8 }, (_, i) => own(ctx.getProp(preludeOut, i)))
+          ;[jsonH, jsonParseH, jsonStringifyH, stringH, objectIsH, makeCtxH, finishH, deepFreezeH] = intrinsics as [QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle]
+          members = CTX_MEMBER_NAMES.map(name => own(ctx.newFunction(name, (...args) => cell.call.member(name, args))))
+
+          // Load entry module (triggers 2-arg scoped normalizer + Import Map loading)
+          const loadRes = ctx.evalCode(
+            entryModuleSource(input.moduleSpecifier, input.exportName),
+            ENTRY_MODULE_NAME,
+            { type: 'module' },
+          )
+          if (loadRes.error) {
+            const dumped = ctx.dump(loadRes.error) as unknown
+            loadRes.error.dispose()
+            if (missingDep !== null) throw missingDep as Error
+            if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
+            if (timedOut) throw new OperationalTimeoutError()
+            return { ok: false, code: 'vm:module_load_error', detail: moduleLoadState.error !== null ? moduleLoadState.error.message : formatJsError(dumped) }
+          }
+          entry = own(loadRes.value)
+          if (missingDep !== null) throw missingDep as Error
+          if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
+          if (timedOut) throw new OperationalTimeoutError()
+          phase1 = false
+          if (slot !== undefined && !phase1Dirty && !stack.exhausted && moduleLoadState.error === null) {
+            const shell: VmShell = {
+              cell,
+              hostObj,
+              intrinsics,
+              members,
+              entry,
+              installed: Object.freeze([...installed]),
+              modules: Object.freeze([...modules]),
+            }
+            retainVmImage(slot.capture(imageKey!, shell, fuel.used - fuelBefore, runtime, ctx))
+          }
+        } else {
+          const shell = image.shell
+          // Phase 1's fuel, exactly as the ticks of a fresh phase 1 would have charged it.
+          try { fuel.charge(image.fuel) } catch (err) {
+            if (err instanceof FuelExhaustedError) return { ok: false, code: 'vm:fuel_exhausted' }
+            throw err
+          }
+          if (purity !== undefined && shell.installed.some(b => b !== 'chronolog:crypto')) purity.touched = true
+          hostObj = shell.hostObj
+          ;[jsonH, jsonParseH, jsonStringifyH, stringH, objectIsH, makeCtxH, finishH, deepFreezeH] = shell.intrinsics as [QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle]
+          members = shell.members
+          entry = shell.entry
+        }
+
+        // Phase 2.
         const configRes = vmParse(JSON.stringify(input.config ?? null))
         if (configRes.error) { configRes.error.dispose(); return preludeFailure() }
-        ctxMembers.push(own(configRes.value))
-        ctxMembers.push(input.logId === null ? ctx.null : own(ctx.newString(input.logId)))
+        const ctxMembers: QuickJSHandle[] = [...members, own(configRes.value), input.logId === null ? ctx.null : own(ctx.newString(input.logId))]
         const ctxRes = ctx.callFunction(makeCtxH, ctx.undefined, ...ctxMembers)
         if (ctxRes.error) { ctxRes.error.dispose(); return preludeFailure() }
         const ctxObj = own(ctxRes.value)
 
-        // Load entry module (triggers 2-arg scoped normalizer + Import Map loading)
-        const loadRes = ctx.evalCode(
-          entryModuleSource(input.moduleSpecifier, input.exportName),
-          ENTRY_MODULE_NAME,
-          { type: 'module' },
-        )
-        if (loadRes.error) {
-          const dumped = ctx.dump(loadRes.error) as unknown
-          loadRes.error.dispose()
-          if (missingDep !== null) throw missingDep as Error
-          if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
-          if (timedOut) throw new OperationalTimeoutError()
-          return { ok: false, code: 'vm:module_load_error', detail: moduleLoadState.error !== null ? moduleLoadState.error.message : formatJsError(dumped) }
-        }
-        own(loadRes.value)
-        if (missingDep !== null) throw missingDep as Error
-        if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
-        if (timedOut) throw new OperationalTimeoutError()
-
         // Run: `const fn = target && target[method]; fn(...args)`; output is
         // `JSON.stringify({ __ok: true, value: out })`, exactly as before.
         const runResult = ((): { kind: 'missing' } | { kind: 'error'; error: QuickJSHandle } | { kind: 'ok'; json: string } => {
-          const target = own(ctx.getProp(loadRes.value, 'default'))
+          const target = own(ctx.getProp(entry, 'default'))
           const targetType = ctx.typeof(target)
           if (targetType !== 'object' && targetType !== 'function' && !(ctx.dump(target) as unknown)) return { kind: 'missing' }
           if (targetType === 'object') {
@@ -1583,7 +1717,8 @@ export class QuickJsSandbox {
       } finally {
         for (const db of openDbs.values()) { try { db.close() } catch { /* ignore */ } }
         openDbs.clear()
-        if (!stack.corrupted) {
+        // An image slot's memory is overwritten by the next restore; nothing in it is freed.
+        if (!stack.corrupted && slot === undefined) {
           for (let i = owned.length - 1; i >= 0; i--) { const h = owned[i]!; if (h.alive) h.dispose() }
           try { ctx.dispose() } catch { healthy = false }
         }
@@ -1592,9 +1727,15 @@ export class QuickJsSandbox {
       healthy = false
       throw err
     } finally {
+      cell.call = UNBOUND_CALL
       if (timedOut || fuel.exhausted || missingDep !== null || stack.exhausted) healthy = false
-      // A corrupted instance is abandoned whole (freeing into it is unsafe).
-      if (!stack.corrupted) this.#releaseRuntime(qjs, runtime, depth, healthy, local)
+      if (slot !== undefined) {
+        slot.busy = false
+        if (stack.corrupted) retireVmImageSlot(slot)
+      } else if (!stack.corrupted) {
+        // A corrupted instance is abandoned whole (freeing into it is unsafe).
+        this.#releaseRuntime(qjs, runtime, depth, healthy, local)
+      }
     }
   }
 }

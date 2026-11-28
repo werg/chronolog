@@ -56,7 +56,7 @@ export interface SessionSnapshotsOptions {
   readonly kernel: () => TopicKernel
   /** Swap the main kernel (disposes the previous one, drops the final kernel). */
   readonly replaceKernel: (next: TopicKernel) => void
-  readonly newKernel: (options?: { readonly blind?: boolean }) => TopicKernel
+  readonly newKernel: (options?: { readonly blind?: boolean; readonly replaySliceMs?: number }) => TopicKernel
   readonly upgradeKernelForSqlite: (reducers: unknown) => Promise<void>
   /** Private full replica: the blind kernel folding every public op this replica verified. */
   readonly controlKernel: () => TopicKernel | null
@@ -85,6 +85,9 @@ export interface SnapshotSettlement {
 }
 
 /** `$admission.snapshotTrust` (CRDT contract §4). */
+/** Replay slice (ms) of a background snapshot verifier (see `TopicKernelOptions.replaySliceMs`). */
+const VERIFY_SLICE_MS = 4
+
 export type SnapshotTrustMode = 'verify' | 'administrators' | 'none'
 
 /** A bundle whose state the replay of its covered ops did not reproduce (`snapshot_rejected`). */
@@ -337,7 +340,8 @@ export class SessionSnapshots {
    * dependency is still missing; the caller commits the result with `commitSettlement`.
    */
   async replayProvisional(job: SnapshotSettlement): Promise<TopicKernel | null> {
-    const verifier = this.#o.newKernel()
+    // Short slices: reads of the adopted state that arrive meanwhile wait at most one slice.
+    const verifier = this.#o.newKernel({ replaySliceMs: VERIFY_SLICE_MS })
     try {
       const replay = await verifier.materialize(job.inputs)
       if (replay.pendingDependencies.length > 0) { verifier.dispose(); return null }

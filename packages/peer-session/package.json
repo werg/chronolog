@@ -12,6 +12,7 @@
     "./webrtc-native": "./src/webrtc-native.ts",
     "./websocket": "./src/websocket.ts",
     "./kernel": "./src/kernel.ts",
+    "./testing": "./src/testing.ts",
     "./mirror": "./src/mirror.ts",
     "./workerd-plugin": "./src/workerd-plugin.ts"
   },

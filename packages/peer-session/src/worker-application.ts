@@ -168,7 +168,20 @@ export class WorkerApplicationSession {
 
   async suspendAttachment(): Promise<void> { await this.request('attachment.suspend', []); this.#attachmentState = 'suspended'; this.#ownedViews.clear() }
   suspend(): Promise<void> { return this.suspendAttachment() }
-  async resumeAttachment(): Promise<InlineApplicationEndpointBinding | null> { this.#status = await this.request('attachment.resume', []); this.#attachmentState = 'active'; return this.endpoint ?? null }
+  /**
+   * Resume after `suspendAttachment()`. Notices sent while suspended were dropped, so this
+   * notifies status listeners and emits a `materialized` change at the owner's current revision
+   * (live views re-derive).
+   */
+  async resumeAttachment(): Promise<InlineApplicationEndpointBinding | null> {
+    const resumed = await this.request<{ status: SessionStatus; revision: MaterializedRevision }>('attachment.resume', [])
+    this.#status = resumed.status
+    this.#attachmentState = 'active'
+    for (const listener of this.#statuses) { try { listener(this.status) } catch { /* ignore */ } }
+    const change: ApplicationChange = { kind: 'materialized', revision: resumed.revision, revisedOpIds: [] }
+    for (const listener of this.#changes) { try { listener(change) } catch { /* ignore */ } }
+    return this.endpoint ?? null
+  }
   detach(): Promise<void> { return this.close() }
   async submit(input: ApplicationSubmission): Promise<WorkerApplicationOperation> { const value = await this.request<{ id: string; operationId: string }>('submit', [input]); return new WorkerApplicationOperation(value.id, value.operationId, this) }
   async command(name: string, input: unknown, options: CommandOptions = {}): Promise<WorkerApplicationOperation> { const value = await this.request<{ id: string; operationId: string }>('command', [name, input, options]); return new WorkerApplicationOperation(value.id, value.operationId, this) }

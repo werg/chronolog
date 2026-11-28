@@ -1,5 +1,6 @@
 export * from './std-modules.js'
 export * from './quickjs-sandbox.js'
+export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'
 export * from './derivation.js'
 export * from './wasi-cas-runner.js'

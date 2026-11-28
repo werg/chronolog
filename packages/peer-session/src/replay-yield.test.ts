@@ -5,7 +5,9 @@ import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
 import { createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
+import { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage } from './snapshot-codec.js'
 import type { ApplicationSession } from './session.js'
+import { decodeSignedOperation, operationIdDigest } from '@chronolog/protocol'
 
 // Each op burns a few milliseconds of deterministic work.
 const SLOW = `
@@ -65,5 +67,71 @@ describe('replay yields to the event loop', () => {
     expect(mergedAt).toBeGreaterThan(1)
     expect(replica.revision().stateRoot).toBe(source.revision().stateRoot)
     expect(await replica.query('slow')).toMatchObject({ value: 40 })
+  })
+
+  it('serves reads of an adopted snapshot within a slice while its verification replays, even where scheduler.yield() exists', async () => {
+    // Browsers' scheduler.yield() runs its continuation ahead of queued tasks: a replay yielding
+    // through it would hold back every port message (a tab's readView) until it finished.
+    const g = globalThis as { scheduler?: unknown }
+    const previous = g.scheduler
+    g.scheduler = { yield: () => Promise.resolve() }
+    try {
+      const [identity, sealer] = await Promise.all([createSigningIdentity(), createSigningIdentity()])
+      const pair = await createWrapKeyPair()
+      const wrap = { publicKey: pair.publicKey, privateKey: await importWrapPrivateKey(pair.privateKey) }
+      const created = await createLogGenesis({
+        creator: { publicKey: identity.publicKey, wrapKey: wrap.publicKey, reader: true, writer: true, administrator: true },
+        members: [{ publicKey: sealer.publicKey, reader: true, writer: true }],
+        privateLog: false,
+        imports: { 'app/slow': SLOW },
+        topics: { slow: { module: 'app/slow', initialState: {} } },
+      })
+      const open = async (signer = identity): Promise<ApplicationSession> => {
+        const session = await createApplicationSession({
+          device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: signer, managedWrapKey: wrap }),
+          genesis: created.genesisBytes,
+          casNodes: created.casNodes,
+        })
+        closes.push(() => session.close())
+        return session
+      }
+      const source = await open()
+      for (let i = 0; i < 60; i++) {
+        await (await source.submit({ updates: [{ topic: 'slow', input: { key: `k${i}` } }], authorTimestampMs: BigInt(1_000 + i) })).materialized()
+      }
+      const facts = await source.exportFacts()
+      // A writer-sealed bundle covering every op: adopted provisionally, verified by replay.
+      const opened = (await openSnapshotBundle((await source.exportMaterializedSnapshot())!, source.logId, false, () => undefined))!
+      const bundle = await encodeSnapshotBundle({
+        logId: source.logId,
+        cache: { ...opened.cache, frontierOpIds: facts.publicOps.map(raw => Buffer.from(operationIdDigest(decodeSignedOperation(raw).coreBytes)).toString('hex')), frontierMaxTimestampMs: 1_059n },
+        casNodes: opened.casNodes, partitions: opened.header.partitions, envelopes: snapshotCoverage([]), evidence: [], sealer,
+      })
+      const device = await open(await createSigningIdentity())
+      expect(await device.importMaterializedSnapshot(bundle)).toBe(true)
+      expect(await device.query('slow')).toMatchObject({ value: 60 })
+      await device.mergeFacts({ ...facts, casNodes: [], retentions: [] })
+      expect(device.snapshotProvisional).toBe(true)
+      // A read delivered as a task (like a port message) while the verifier replays.
+      const latency = await new Promise<number>((resolve, reject) => {
+        const sent = performance.now()
+        setTimeout(() => {
+          void (async () => {
+            const view = await device.readView()
+            const value = await view.query('slow')
+            view.release()
+            expect(value).toBe(60)
+            resolve(performance.now() - sent)
+          })().catch(reject)
+        }, 0)
+      })
+      expect(device.snapshotProvisional).toBe(true)
+      // It did not wait for the verifier (still provisional), only for at most a slice of it.
+      expect(latency).toBeLessThan(250)
+      await expect.poll(() => device.snapshotProvisional, { timeout: 20_000 }).toBe(false)
+      expect(device.revision().stateRoot).toBe(source.revision().stateRoot)
+    } finally {
+      g.scheduler = previous
+    }
   })
 })

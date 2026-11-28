@@ -146,7 +146,8 @@ export function createApplicationOwner(session: ApplicationSession, options: App
         check(initialized, 'ENDPOINT_HANDSHAKE_REQUIRED')
         if (method === 'attachment.ping') return { ...binding(), state: suspended ? 'suspended' : 'active' }
         if (method === 'attachment.suspend') { suspended = true; for (const work of pending.values()) if (!work.control) work.lifetime.abort(new Error('ENDPOINT_SUSPENDED')); releaseResources(); return null }
-        if (method === 'attachment.resume') { suspended = false; return session.status }
+        // Status and change notices are dropped while suspended: hand back both so the tab catches up.
+        if (method === 'attachment.resume') { suspended = false; return { status: session.status, revision: session.revision() } }
         if (method === 'view.release') { const id = String(args[0]), view = views.get(id); views.delete(id); view?.release(); return null }
         if (method === 'sqlBranch.close') { const id = String(args[0]), br = branches.get(id); branches.delete(id); br?.close(); return null }
         if (method === 'content.cancel') { const id = String(args[0]), reader = readers.get(id); readers.delete(id); reader?.lifetime.abort(); await reader?.iterator.return?.(); return null }

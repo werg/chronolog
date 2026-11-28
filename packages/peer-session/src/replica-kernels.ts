@@ -88,11 +88,12 @@ export class ReplicaKernels {
   }
 
   /** A fresh kernel for this log (session blind mode unless `blind` is set; SQLite once loaded). */
-  newKernel(options: { readonly blind?: boolean } = {}): TopicKernel {
+  newKernel(options: { readonly blind?: boolean; readonly replaySliceMs?: number } = {}): TopicKernel {
     return new TopicKernel({
       genesis: this.#o.genesisBytes,
       cas: this.#o.cas,
       blindHostMode: options.blind ?? this.#o.blindHostMode,
+      ...(options.replaySliceMs === undefined ? {} : { replaySliceMs: options.replaySliceMs }),
       publicEvaluations: this.#publicEvaluations,
       ...this.#o.sandboxOptions,
       ...(this.#driver === undefined ? {} : { sqliteDriver: this.#driver }),

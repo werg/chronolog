@@ -31,7 +31,8 @@
  *   member's `subject` must equal the attested one (`subject: 'agent'` is the `agent` capability).
  * - Invite caps are kernel-enforced: `invites[i].uses` counts the new members admitted under the
  *   invite in canonical order, and a non-administrator admission beyond `maxUses` is rejected
- *   (`invite_exhausted`).
+ *   (`invite_exhausted`); one authored at or after an invite's `expiresAtMs` is rejected
+ *   (`invite_expired`).
  * - Host attestations (`setMember` + `attestation`) are `chronolog/host-attestation/v2` signatures over
  *   a payload whose `logId` must equal `ctx.logId` and whose `expiresAtMs` must exceed the admitting
  *   operation's `authorTimestampMs`; attested `wrapKey` / `pqWrapKey` must match the member record.
@@ -732,6 +733,11 @@ function inviteGrant(inv) {
   }, base);
 }
 
+/** An invite with \`expiresAtMs\` admits only under ops authored before it (canonical time, never a clock). */
+function inviteExpired(inv, tx) {
+  return Number.isSafeInteger(inv.expiresAtMs) && !(Number(tx.authorTimestampMs) < inv.expiresAtMs);
+}
+
 function inviteExhausted(inv) {
   return Number.isSafeInteger(inv.maxUses) && (Number.isSafeInteger(inv.uses) ? inv.uses : 0) >= inv.maxUses;
 }
@@ -741,7 +747,7 @@ function inviteExhausted(inv) {
  * it: the owner \`grant\` for an attested owner account, \`agentGrant\` for an agent of one, or the
  * role of a live, unexhausted invite the attestation redeems. Returns { ok: true, grant } or a rejection.
  */
-function preauthorizedGrant(cur, attPayload, member) {
+function preauthorizedGrant(cur, attPayload, member, tx) {
   const adm = cur.admission;
   if (!adm || typeof adm !== 'object' || adm.mode === 'strict') return { ok: false, code: 'attestation_policy_mismatch' };
   if (Array.isArray(adm.removed) && adm.removed.includes(member.publicKey)) return { ok: false, code: 'member_removed' };
@@ -760,6 +766,7 @@ function preauthorizedGrant(cur, attPayload, member) {
     const inv = adm.invites.find(i => i.inviteId === attPayload.inviteId && !i.revoked);
     if (!inv) return { ok: false, code: 'invite_not_found' };
     if (inv.binding && inv.binding.kind === 'email' && email !== inv.binding.email) return { ok: false, code: 'invite_binding_mismatch' };
+    if (inviteExpired(inv, tx)) return { ok: false, code: 'invite_expired' };
     if (inviteExhausted(inv)) return { ok: false, code: 'invite_exhausted' };
     return { ok: true, grant: inviteGrant(inv) };
   }
@@ -1040,7 +1047,7 @@ export const attestedAdmission = defineAdmission({
         const rejected = verifyHostAttestation(cur, input.attestation, input.member, tx, ctx);
         if (rejected) return rejected;
         if (!authorIsAdmin) {
-          const pre = preauthorizedGrant(cur, input.attestation.payload, next);
+          const pre = preauthorizedGrant(cur, input.attestation.payload, next, tx);
           if (!pre.ok) return pre;
           if (!grantMatches(next, pre.grant)) return { ok: false, code: 'attestation_policy_mismatch' };
         }
@@ -1204,6 +1211,7 @@ export const attestedAdmission = defineAdmission({
       }
       if ((inv.role !== undefined && !Object.prototype.hasOwnProperty.call(INVITE_ROLE_GRANTS, inv.role)) ||
           (inv.maxUses !== undefined && (!Number.isSafeInteger(inv.maxUses) || inv.maxUses < 1)) ||
+          (inv.expiresAtMs !== undefined && (!Number.isSafeInteger(inv.expiresAtMs) || inv.expiresAtMs < 1)) ||
           (inv.publisher !== undefined && typeof inv.publisher !== 'boolean') ||
           (inv.scopes !== undefined && !validScopeList(inv.scopes))) {
         return { ok: false, code: 'invalid_invite' };

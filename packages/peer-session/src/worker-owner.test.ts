@@ -119,9 +119,22 @@ it('suspension releases views without closing the storage owner and owner-bound 
   expect(f.client.status.canAuthor).toBe(false)
   await view.release()
   await expect(f.client.command('say', 'blocked')).rejects.toThrow('ENDPOINT_SUSPENDED')
+  // Notices sent while suspended are dropped: resuming notifies status listeners and emits a change.
+  await (await f.session.command('say', 'while-suspended')).materialized()
+  f.session.setStatusExtension('history', { state: 'current' })
+  const statuses: unknown[] = [], changes: string[] = []
+  f.client.onStatus(status => statuses.push(status.extensions?.history ?? null))
+  f.client.onChange(change => changes.push(change.revision.digest))
+  statuses.length = 0
   await f.client.resumeAttachment()
   expect(f.client.status.canAuthor).toBe(true)
   expect(f.client.endpoint?.contextEvidence).toBe('owner-validated')
+  expect(statuses).toEqual([{ state: 'current' }])
+  expect(changes).toEqual([f.session.revision().digest])
+  expect(f.client.status.snapshotTrusted).toBe(false)
+  expect(await f.client.auditSnapshot()).toBe('none')
+  f.session.setStatusExtension('history', undefined)
+  await expect.poll(() => f.client.status.extensions).toBeUndefined()
 })
 
 it('physical MessagePort loss retires owner endpoint state without waiting for an operation deadline', async () => {

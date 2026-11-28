@@ -84,4 +84,18 @@ describe('ContentAddressedStore', () => {
     expect(await cas.get(deadRoot, 'any')).toBeNull()
     expect(await cas.get(deadChild, 'any')).toBeNull()
   })
+
+  it('bounds the in-memory read cache by bytes, evicting least recently used nodes to the store', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheBytes: 200_000 })
+    const hashes: string[] = []
+    for (let i = 0; i < 20; i++) hashes.push(await cas.put(new Uint8Array(30_000).fill(i), [], 'private'))
+    expect(cas.cacheBytes).toBeLessThanOrEqual(200_000)
+    expect(cas.cacheBytes).toBeGreaterThan(0)
+    // The oldest node left RAM but not the store: sync reads miss, async reads reload it.
+    expect(cas.getSync(hashes[0]!)).toBeNull()
+    expect(cas.hasSync(hashes[0]!)).toBe(true)
+    expect((await cas.get(hashes[0]!))?.bytes[0]).toBe(0)
+    expect(cas.getSync(hashes[19]!)?.bytes[0]).toBe(19)
+    expect(cas.cacheBytes).toBeLessThanOrEqual(200_000)
+  })
 })
