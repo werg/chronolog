@@ -36,6 +36,11 @@ function member(p: Party, roles: Roles = {}): Record<string, JsonValue> {
   }
 }
 
+/** `$admission.members` is keyed by public key. */
+function keyed(list: readonly Record<string, JsonValue>[]): Record<string, JsonValue> {
+  return Object.fromEntries(list.map(m => [m.publicKey as string, m]))
+}
+
 let opCounter = 0
 function op(kernel: TopicKernel, author: Party, ts: number, updates: readonly TopicUpdate[]): KernelOperationInput {
   const core: OperationCore = {
@@ -95,7 +100,7 @@ describe('chronolog/admission item-level policy actions', () => {
   it('merges concurrent offline administrators field by field, whatever the arrival order', async () => {
     const a = await party(), b = await party(), carol = await party()
     const genesisState = {
-      members: [member(a, { administrator: true }), member(b, { administrator: true }), member(carol)],
+      members: keyed([member(a, { administrator: true }), member(b, { administrator: true }), member(carol)]),
       admission: { hostKey: hex(1), mode: 'attested', accounts: ['acct-1'], invites: [{ inviteId: 'inv-1', role: 'writer', revoked: false, uses: 0 }] },
     }
     const { fresh, logId } = await log(genesisState)
@@ -121,7 +126,7 @@ describe('chronolog/admission item-level policy actions', () => {
       expect(bytesToHex(k.logId)).toBe(logId)
     }
     expect(new Set(states).size).toBe(1)
-    const merged = JSON.parse(states[0]!) as { members: { publicKey: string }[]; admission: Policy }
+    const merged = JSON.parse(states[0]!) as { members: Record<string, { publicKey: string }>; admission: Policy }
     expect(merged.admission).toMatchObject({
       mode: 'strict',
       hostKey: hex(2),
@@ -134,12 +139,12 @@ describe('chronolog/admission item-level policy actions', () => {
       { inviteId: 'inv-1', role: 'writer', revoked: true, uses: 0 },
       { inviteId: 'inv-2', role: 'reader', maxUses: 3, revoked: false, uses: 0 },
     ])
-    expect(merged.members.map(m => m.publicKey)).not.toContain(carol.pk)
+    expect(Object.keys(merged.members)).not.toContain(carol.pk)
   })
 
   it('resolves concurrent edits of one field last-writer-wins in canonical order', async () => {
     const a = await party(), b = await party()
-    const { fresh } = await log({ members: [member(a, { administrator: true }), member(b, { administrator: true })], admission: { hostKey: hex(1) } })
+    const { fresh } = await log({ members: keyed([member(a, { administrator: true }), member(b, { administrator: true })]), admission: { hostKey: hex(1) } })
     const k0 = fresh()
     const early = op(k0, b, 200, adm({ action: 'setMode', mode: 'attested' }))
     const late = op(k0, a, 201, adm({ action: 'setMode', mode: 'strict' }))
@@ -152,7 +157,7 @@ describe('chronolog/admission item-level policy actions', () => {
 
   it('has no whole-policy replacement, never re-creates an invite id, and validates every field', async () => {
     const a = await party(), bob = await party()
-    const { run } = await log({ members: [member(a, { administrator: true }), member(bob)], admission: { hostKey: hex(1), invites: [] } })
+    const { run } = await log({ members: keyed([member(a, { administrator: true }), member(bob)]), admission: { hostKey: hex(1), invites: [] } })
     expect(await run(a, adm({ action: 'setAdmission', admission: { mode: 'strict' } }))).toMatchObject({ outcome: 'rejected', code: 'unknown_action' })
     expect((await run(a, adm({ action: 'createInvite', invite: { inviteId: 'x', role: 'reader' } }))).outcome).toBe('accepted')
     expect((await run(a, adm({ action: 'revokeInvite', inviteId: 'x' }))).outcome).toBe('accepted')
@@ -171,7 +176,7 @@ describe('chronolog/admission item-level policy actions', () => {
 describe('chronolog/admission attestation-backed admission', () => {
   async function fixture(admission: Policy) {
     const admin = await party(), bob = await party(), host = await party()
-    const l = await log({ members: [member(admin, { administrator: true }), member(bob)], admission: { hostKey: host.pk, accounts: ['acct-owner'], ...admission } })
+    const l = await log({ members: keyed([member(admin, { administrator: true }), member(bob)]), admission: { hostKey: host.pk, accounts: ['acct-owner'], ...admission } })
     const admitBy = async (author: Party, newcomer: Party, roles: Roles, payload: Record<string, JsonValue>) =>
       l.run(author, adm({
         action: 'setMember',
@@ -245,7 +250,7 @@ describe('chronolog/admission attestation-backed admission', () => {
   it('enforces invite expiry by the admitting op\'s author timestamp (invite_expired), never for administrators', async () => {
     const admin = await party(), bob = await party(), host = await party()
     const { fresh, logId } = await log({
-      members: [member(admin, { administrator: true }), member(bob)],
+      members: keyed([member(admin, { administrator: true }), member(bob)]),
       admission: { hostKey: host.pk },
     }, 12)
     const k0 = fresh()
@@ -270,7 +275,7 @@ describe('chronolog/admission attestation-backed admission', () => {
   it('admits only the canonically first of two concurrent single-use redemptions, on every replica', async () => {
     const admin = await party(), bob = await party(), carol = await party(), host = await party()
     const { fresh, logId } = await log({
-      members: [member(admin, { administrator: true }), member(bob), member(carol)],
+      members: keyed([member(admin, { administrator: true }), member(bob), member(carol)]),
       admission: { hostKey: host.pk, invites: [{ inviteId: 'once', role: 'writer', maxUses: 1, revoked: false, uses: 0 }] },
     }, 11)
     const k0 = fresh()
@@ -305,7 +310,7 @@ describe('chronolog/admission signal rules match roles and subjects', () => {
   it('resolves first-match rules per author: readers cannot publish, human writers cannot publish agent/*, agents can', async () => {
     const admin = await party(), reader = await party(), writer = await party(), agent = await party(), outsider = await party()
     const { kernel, run } = await log({
-      members: [member(admin, { administrator: true }), member(reader, { writer: false }), member(writer), member(agent, { subject: 'agent' })],
+      members: keyed([member(admin, { administrator: true }), member(reader, { writer: false }), member(writer), member(agent, { subject: 'agent' })]),
       admission: { hostKey: hex(1) },
     })
     expect((await run(admin, adm({ action: 'setSignalPolicy', rules: RULES }))).outcome).toBe('accepted')
@@ -337,7 +342,7 @@ describe('chronolog/admission signal rules match roles and subjects', () => {
 
   it('validates rules, rejects key-list rules, and defaults to readers', async () => {
     const admin = await party(), reader = await party()
-    const { kernel, run } = await log({ members: [member(admin, { administrator: true }), member(reader, { writer: false })], admission: null })
+    const { kernel, run } = await log({ members: keyed([member(admin, { administrator: true }), member(reader, { writer: false })]), admission: null })
     const signalsFor = async (p: Party) => (await kernel.query('$admission', { kind: 'signals', author: p.pk }) as { rules: unknown[] }).rules
     expect(await signalsFor(reader)).toEqual([{ topicPattern: '*', effect: 'allow', maxTtlMs: 30000, allowRelay: true }])
     for (const bad of [
@@ -354,7 +359,7 @@ describe('chronolog/admission signal rules match roles and subjects', () => {
 
   it('fails closed on a malformed stored policy', async () => {
     const admin = await party()
-    const { kernel } = await log({ members: [member(admin, { administrator: true })], admission: null, signals: { rules: [{ topicPattern: '*', allowedAuthors: ['*'] }] } })
+    const { kernel } = await log({ members: keyed([member(admin, { administrator: true })]), admission: null, signals: { rules: [{ topicPattern: '*', allowedAuthors: ['*'] }] } })
     expect(await kernel.query('$admission', { kind: 'signals', author: admin.pk })).toEqual({ rules: [] })
     expect(await kernel.signalPolicy(admin.pk)).toEqual({ rules: [] })
   })

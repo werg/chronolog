@@ -1,0 +1,392 @@
+import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
+import { HOST_BYTES_PER_FUEL } from './wasm-sandbox.js'
+import { adoptJsonShape, jsonShape, JSON_LIMITS_DETAIL, normalizeShared, withinJsonLimits } from './json-tree.js'
+
+/**
+ * JSON across the QuickJS boundary in O(touched + new), not O(state).
+ *
+ * Inputs (state, tx, config, `ctx.topic()`, `ctx.query()` results, verify's before/after) enter the
+ * VM as deep-frozen *views* of the host's immutable JSON trees. A small container (at most
+ * `VIEW_INLINE_NODES` values, inside a parent of at most `VIEW_FILL_INLINE_NODES`) is sent whole;
+ * a larger one becomes a frozen-on-first-touch Proxy
+ * whose target is filled by one host call (`node(id)`) the first time any trap runs, after which
+ * the traps are dropped and the Proxy forwards natively to its frozen target. A view is
+ * indistinguishable from the deep-frozen plain data the reducer used to receive (same keys, order,
+ * values, `Array.isArray`, `Object.isFrozen`; ids are per occurrence, so sharing never shows), except
+ * that a key looked up on a not-yet-filled object view reports `configurable: true`.
+ *
+ * Every container the VM holds a view of has an id. On the way out (`export`), a reducer result is
+ * walked only through containers it created; a view it returns (or embeds) crosses as its id, and
+ * the host splices in its own object for it. Unchanged state therefore crosses as one id, and a
+ * new state shares every untouched subtree with the old one (so `json-tree.ts` hashes only the
+ * new containers).
+ *
+ * Fuel: every byte of a view message or result export, plus `VIEW_NODE_BYTES` per container,
+ * counts on one per-invocation transfer meter at `HOST_BYTES_PER_FUEL` bytes per fuel unit.
+ */
+
+/** Containers with at most this many values are sent to the VM whole rather than as lazy views. */
+export const VIEW_INLINE_NODES = 64
+/**
+ * A fill inlines small children only when the filled container itself has at most this many
+ * values; a larger one (a big keyed map) sends each container child as its own lazy view, so
+ * copying or looking up a few entries never transfers the rest.
+ */
+export const VIEW_FILL_INLINE_NODES = 256
+/** Transfer-meter bytes charged per container crossing the boundary (in either direction). */
+export const VIEW_NODE_BYTES = 64
+
+/** Child link modes in a view message. */
+const INLINE = 0
+const LAZY_OBJECT = 1
+const LAZY_ARRAY = 2
+
+/**
+ * VM half of the bridge, evaluated inside the determinism prelude (it relies on the prelude's
+ * `_freeze`, `_keys`, `_getProto`, `_isArray`, `_isFinite`, `_objProto` and `_stringify`).
+ * Defines `__viewRoot(text)`, `__viewBind(nodeFn)` and `__viewExport(value)`.
+ */
+export const VIEW_PRELUDE = `
+const _defineProperty = Object.defineProperty;
+const _setProto = Object.setPrototypeOf;
+const _Proxy = Proxy;
+const _jsonParse = JSON.parse;
+const _uncurry = (f) => Function.prototype.call.bind(f);
+const _wmGet = _uncurry(WeakMap.prototype.get);
+const _wmSet = _uncurry(WeakMap.prototype.set);
+const _hasOwnK = _uncurry(Object.prototype.hasOwnProperty);
+const _objCreate = Object.create;
+const _R = Reflect;
+const _rGet = _R.get, _rHas = _R.has, _rOwnKeys = _R.ownKeys, _rGopd = _R.getOwnPropertyDescriptor;
+const _rDefine = _R.defineProperty, _rDelete = _R.deleteProperty, _rSet = _R.set, _rIsExt = _R.isExtensible;
+const _rPrevent = _R.preventExtensions, _rSetProto = _R.setPrototypeOf;
+/** VM value -> id of every container exposed in this invocation (ids are per occurrence). */
+const __viewIds = new WeakMap();
+let __viewNode = null;
+const __viewBind = (fn) => { __viewNode = fn; };
+const __viewLink = (vals, links) => {
+  for (let j = 0; j < links.length; j += 3) {
+    const i = links[j], id = links[j + 1], mode = links[j + 2];
+    const v = mode === ${INLINE} ? __viewFreeze(vals[i])
+      : mode === ${LAZY_ARRAY} ? new _Proxy([], _setProto({ id }, __viewTraps))
+        : new _Proxy({}, _setProto({ id, c: null }, __viewObjectTraps));
+    _wmSet(__viewIds, v, id);
+    vals[i] = v;
+  }
+};
+/** Deep-freeze freshly parsed JSON without recursion (views may be built at the bottom of deep stacks). */
+const __viewFreeze = (root) => {
+  const todo = [root];
+  while (todo.length > 0) {
+    const v = todo.pop();
+    _freeze(v);
+    if (_isArray(v)) {
+      for (let i = 0; i < v.length; i++) { const c = v[i]; if (c !== null && typeof c === 'object') todo.push(c); }
+    } else {
+      for (const k of _keys(v)) { const c = v[k]; if (c !== null && typeof c === 'object') todo.push(c); }
+    }
+  }
+  return root;
+};
+const __viewDesc = { value: undefined, writable: true, enumerable: true, configurable: true };
+const __viewFill = (h, t) => {
+  const m = _jsonParse(__viewNode(h.id));
+  const vals = m[1];
+  __viewLink(vals, m[2]);
+  const d = __viewDesc;
+  if (m[0] === 1) {
+    for (let i = 0; i < vals.length; i++) { d.value = vals[i]; _defineProperty(t, i, d); }
+  } else {
+    // Keys looked up before the fill keep the values the reducer already saw.
+    const keys = m[3], c = h.c;
+    for (let i = 0; i < vals.length; i++) {
+      const k = keys[i];
+      d.value = c !== null && _hasOwnK(c, k) ? c[k] : vals[i];
+      _defineProperty(t, k, d);
+    }
+  }
+  d.value = undefined;
+  _freeze(t);
+  _setProto(h, null);
+};
+const __viewTraps = _setProto({
+  get(t, k, r) { __viewFill(this, t); return _rGet(t, k, r); },
+  has(t, k) { __viewFill(this, t); return _rHas(t, k); },
+  ownKeys(t) { __viewFill(this, t); return _rOwnKeys(t); },
+  getOwnPropertyDescriptor(t, k) { __viewFill(this, t); return _rGopd(t, k); },
+  defineProperty(t, k, d) { __viewFill(this, t); return _rDefine(t, k, d); },
+  deleteProperty(t, k) { __viewFill(this, t); return _rDelete(t, k); },
+  set(t, k, v, r) { __viewFill(this, t); return _rSet(t, k, v, r); },
+  isExtensible(t) { __viewFill(this, t); return _rIsExt(t); },
+  preventExtensions(t) { __viewFill(this, t); return _rPrevent(t); },
+  setPrototypeOf(t, p) { __viewFill(this, t); return _rSetProto(t, p); },
+}, null);
+/**
+ * Objects answer single-key reads (get, has, getOwnPropertyDescriptor) one key at a time, so a
+ * lookup in a large map costs that entry only. Until the first whole-object trap fills the
+ * target, a looked-up key lives in the handler's cache and reports configurable: true.
+ */
+const __viewLookup = (h, k) => {
+  let c = h.c;
+  if (c === null) c = h.c = _objCreate(null);
+  else if (_hasOwnK(c, k)) return c[k];
+  const m = _jsonParse(__viewNode(h.id, k));
+  let v;
+  if (m.length === 0) v = __viewAbsent;
+  else { __viewLink(m[0], m[1]); v = m[0][0]; }
+  c[k] = v;
+  return v;
+};
+const __viewAbsent = _freeze(_objCreate(null));
+const __viewObjectTraps = _setProto({
+  get(t, k, r) {
+    if (typeof k === 'string') { const v = __viewLookup(this, k); if (v !== __viewAbsent) return v; }
+    return _rGet(t, k, r);
+  },
+  has(t, k) {
+    if (typeof k === 'string' && __viewLookup(this, k) !== __viewAbsent) return true;
+    return _rHas(t, k);
+  },
+  getOwnPropertyDescriptor(t, k) {
+    if (typeof k === 'string') {
+      const v = __viewLookup(this, k);
+      return v === __viewAbsent ? undefined : { value: v, writable: false, enumerable: true, configurable: true };
+    }
+    return _rGopd(t, k);
+  },
+  ownKeys(t) { __viewFill(this, t); return _rOwnKeys(t); },
+  defineProperty(t, k, d) { __viewFill(this, t); return _rDefine(t, k, d); },
+  deleteProperty(t, k) { __viewFill(this, t); return _rDelete(t, k); },
+  set(t, k, v, r) { __viewFill(this, t); return _rSet(t, k, v, r); },
+  isExtensible(t) { __viewFill(this, t); return _rIsExt(t); },
+  preventExtensions(t) { __viewFill(this, t); return _rPrevent(t); },
+  setPrototypeOf(t, p) { __viewFill(this, t); return _rSetProto(t, p); },
+}, null);
+const __viewRoot = (text) => {
+  const m = _jsonParse(text);
+  __viewLink(m[0], m[1]);
+  return m[0][0];
+};
+/**
+ * [rootVals, rootLinks, nodes]: rootVals is [] for undefined, else [value-or-null]; nodes are the
+ * containers the result created, children first, as [isArray, vals, links, keys]; links are
+ * (index, code) pairs with code >= 0 a node index and code < 0 the view id -1 - code.
+ */
+const __viewExport = (out) => {
+  const nodes = [];
+  let count = 0;
+  const put = (c, vals, links, depth, path) => {
+    if (++count > ${16_384}) throw new TypeError('INVALID_STATE: Value exceeds depth/node limits at ' + path);
+    const t = typeof c;
+    if (c === null || t === 'boolean' || t === 'string') { vals[vals.length] = c; return; }
+    if (t === 'number') {
+      if (!_isFinite(c)) throw new TypeError('INVALID_STATE: Non-finite number at ' + path);
+      vals[vals.length] = c;
+      return;
+    }
+    if (t !== 'object') throw new TypeError('INVALID_STATE: Unsupported value (' + t + ') at ' + path);
+    const id = _wmGet(__viewIds, c);
+    const code = id !== undefined ? -1 - id : walk(c, depth + 1, path);
+    links[links.length] = vals.length;
+    links[links.length] = code;
+    vals[vals.length] = null;
+  };
+  const walk = (v, depth, path) => {
+    if (depth > ${32}) throw new TypeError('INVALID_STATE: Value exceeds depth/node limits at ' + path);
+    const vals = [], links = [];
+    if (_isArray(v)) {
+      for (let i = 0; i < v.length; i++) {
+        const c = v[i];
+        if (c === undefined) throw new TypeError('INVALID_STATE: undefined array element at ' + path + '[' + i + ']');
+        put(c, vals, links, depth, path + '[' + i + ']');
+      }
+      nodes[nodes.length] = [1, vals, links];
+    } else {
+      const proto = _getProto(v);
+      if (proto !== _objProto && proto !== null) {
+        throw new TypeError('INVALID_STATE: Non-plain object (' + (proto && proto.constructor ? proto.constructor.name : 'Object') + ') at ' + path);
+      }
+      const keys = [];
+      for (const k of _keys(v)) {
+        const c = v[k];
+        if (c === undefined) continue;
+        keys[keys.length] = k;
+        put(c, vals, links, depth, path + '.' + k);
+      }
+      nodes[nodes.length] = [0, vals, links, keys];
+    }
+    return nodes.length - 1;
+  };
+  const rootVals = [], rootLinks = [];
+  if (out !== undefined) put(out, rootVals, rootLinks, -1, '$');
+  return _stringify([rootVals, rootLinks, nodes]);
+};
+`
+
+/** Output that `export` rejected host-side (maps to `vm:invalid_output`). */
+export class BridgeOutputError extends Error {}
+
+type Container = Readonly<Record<string, JsonValue>> | readonly JsonValue[]
+
+function defineOwnProp(target: Record<string, JsonValue>, key: string, value: JsonValue): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
+}
+
+/**
+ * Host half of the bridge for one invocation: assigns view ids, answers fills, and rebuilds
+ * exported results around the host's own objects. `charge(units)` debits the invocation's fuel.
+ */
+export class JsonBridge {
+  readonly #nodes: Container[] = []
+  #transfer = 0
+  #charged = 0
+
+  constructor(private readonly charge: (units: number) => void) {}
+
+  #meter(bytes: number, containers: number): void {
+    this.#transfer += bytes + VIEW_NODE_BYTES * containers
+    const due = Math.floor(this.#transfer / HOST_BYTES_PER_FUEL)
+    if (due > this.#charged) {
+      const units = due - this.#charged
+      this.#charged = due
+      this.charge(units)
+    }
+  }
+
+  /**
+   * Ids are per occurrence, never per host object: whether two places of a tree are one shared
+   * object (a replayed replica) or equal copies (a decoded snapshot) must not change what the VM
+   * sees, transfers or is charged.
+   */
+  #slot(value: JsonValue, index: number, vals: JsonValue[], links: number[], inline = true): void {
+    if (value === null || typeof value !== 'object') { vals.push(value); return }
+    const id = this.#nodes.length
+    this.#nodes.push(value)
+    if (inline && jsonShape(value).nodes <= VIEW_INLINE_NODES) {
+      vals.push(value)
+      links.push(index, id, INLINE)
+    } else {
+      vals.push(null)
+      links.push(index, id, Array.isArray(value) ? LAZY_ARRAY : LAZY_OBJECT)
+    }
+  }
+
+  /** Message that `__viewRoot` turns into the VM value of `value`. */
+  root(value: JsonValue): string {
+    const vals: JsonValue[] = []
+    const links: number[] = []
+    this.#slot(value, 0, vals, links)
+    const text = JSON.stringify([vals, links])
+    this.#meter(text.length, links.length / 3)
+    return text
+  }
+
+  /** One own key of lazy object view `id`: `[]` when absent, else a root-style slot message. */
+  key(id: number, key: string): string {
+    const value = this.#nodes[id]
+    if (value === undefined || Array.isArray(value)) throw new Error('VIEW_ID_INVALID')
+    const rec = value as Readonly<Record<string, JsonValue>>
+    if (!Object.hasOwn(rec, key) || rec[key] === undefined) {
+      this.#meter(2, 0)
+      return '[]'
+    }
+    const vals: JsonValue[] = []
+    const links: number[] = []
+    this.#slot(rec[key], 0, vals, links)
+    const text = JSON.stringify([vals, links])
+    this.#meter(text.length + key.length, links.length / 3)
+    return text
+  }
+
+  /** Fill message of lazy view `id`: its own values, with container children linked. */
+  node(id: number): string {
+    const value = this.#nodes[id]
+    if (value === undefined) throw new Error('VIEW_ID_INVALID')
+    const vals: JsonValue[] = []
+    const links: number[] = []
+    let text: string
+    const inline = jsonShape(value).nodes <= VIEW_FILL_INLINE_NODES
+    if (Array.isArray(value)) {
+      const list = value as readonly JsonValue[]
+      for (let i = 0; i < list.length; i++) this.#slot(list[i]!, i, vals, links, inline)
+      text = JSON.stringify([1, vals, links])
+    } else {
+      const rec = value as Readonly<Record<string, JsonValue>>
+      // Like JSON.stringify, a host wrapper's undefined-valued keys are absent.
+      const keys = Object.keys(rec).filter(k => rec[k] !== undefined)
+      for (let i = 0; i < keys.length; i++) this.#slot(rec[keys[i]!]!, i, vals, links, inline)
+      text = JSON.stringify([0, vals, links, keys])
+    }
+    this.#meter(text.length, 1 + links.length / 3)
+    return text
+  }
+
+  /**
+   * The normalized host value of an `__viewExport` result: new containers are built (keys sorted),
+   * views are the host's own objects (normalized copies when they were not normalized), and the
+   * whole result is held to `normalizeJsonValue`'s depth/node limits.
+   */
+  import(text: string): JsonValue {
+    const message = JSON.parse(text) as unknown
+    if (!Array.isArray(message) || message.length !== 3 || !Array.isArray(message[0]) || !Array.isArray(message[2])) {
+      throw new BridgeOutputError('VIEW_EXPORT_INVALID')
+    }
+    this.#meter(text.length, (message[2] as unknown[]).length)
+    if ((message[0] as unknown[]).length === 0) return normalizeJsonValue(undefined)
+    try {
+      return this.#rebuild(message as [JsonValue[], number[], [0 | 1, JsonValue[], number[], string[]?][]])
+    } catch (err) {
+      // Only a reducer that tampered with the prelude's intrinsics can produce a malformed export.
+      if (err instanceof BridgeOutputError) throw err
+      throw new BridgeOutputError('VIEW_EXPORT_INVALID')
+    }
+  }
+
+  #rebuild([rootVals, rootLinks, nodes]: [JsonValue[], number[], [0 | 1, JsonValue[], number[], string[]?][]]): JsonValue {
+    const built: Container[] = []
+    const resolve = (vals: JsonValue[], links: readonly number[]): { nodes: number; height: number } => {
+      for (let j = 0; j < links.length; j += 2) {
+        const code = links[j + 1]!
+        if (code >= 0) {
+          if (code >= built.length) throw new BridgeOutputError('VIEW_EXPORT_INVALID')
+          vals[links[j]!] = built[code]!
+        } else {
+          const view = this.#nodes[-1 - code]
+          if (view === undefined) throw new BridgeOutputError('VIEW_EXPORT_INVALID')
+          vals[links[j]!] = normalizeShared(view)
+        }
+      }
+      let count = 1
+      let height = 0
+      for (let i = 0; i < vals.length; i++) {
+        const v = vals[i]
+        if (v === undefined) throw new BridgeOutputError('VIEW_EXPORT_INVALID')
+        const s = jsonShape(v)
+        count += s.nodes
+        if (s.height + 1 > height) height = s.height + 1
+      }
+      return { nodes: count, height }
+    }
+    for (const [isArray, vals, links, keys] of nodes) {
+      const shape = resolve(vals, links)
+      let out: Container
+      if (isArray === 1) {
+        out = vals
+      } else {
+        if (!Array.isArray(keys) || keys.length !== vals.length || !keys.every(k => typeof k === 'string') || new Set(keys).size !== keys.length) {
+          throw new BridgeOutputError('VIEW_EXPORT_INVALID')
+        }
+        const order = keys.map((_, i) => i).sort((a, b) => (keys[a]! < keys[b]! ? -1 : keys[a]! > keys[b]! ? 1 : 0))
+        const rec: Record<string, JsonValue> = {}
+        for (const i of order) defineOwnProp(rec, keys[i]!, vals[i]!)
+        out = rec
+      }
+      adoptJsonShape(out, shape.nodes, shape.height)
+      built.push(out)
+    }
+    resolve(rootVals, rootLinks)
+    const result = rootVals[0]!
+    if (!withinJsonLimits(jsonShape(result))) throw new BridgeOutputError(JSON_LIMITS_DETAIL)
+    return result
+  }
+}

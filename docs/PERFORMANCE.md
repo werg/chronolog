@@ -10,6 +10,7 @@ pnpm tsx bench/vm.bench.ts                   # cost breakdown of one QuickJS red
 pnpm tsx bench/content.bench.ts              # blob/content pull: 1 and 16 MiB, 0 and 50 ms RTT
 pnpm tsx bench/coldopen.bench.ts --sizes 400,2000,5000 --json bench/results/coldopen-after.json
 pnpm tsx bench/coldopen.bench.ts --sizes 2000 --stores memory --scenarios reopen --reps 1 --profile /tmp/prof
+pnpm tsx bench/admission.bench.ts --sizes 1,10,30,60,120  # control-op cost as the roster grows
 ```
 
 `bench/coldopen.bench.ts` measures, per N (SQL reducer, private log): reopen of device + session
@@ -63,6 +64,38 @@ hashes (`stateRoot` over topic hashes), append-only idempotency/outcome logs tru
 lazy `ctx.topic()` / `ctx.opOutcome()` host calls instead of serializing all state into the VM,
 positional snapshots (shallow copies), and query/describe caches keyed by the exact state they
 observe. Session rematerialize reuses stable kernel inputs and diffs only the replayed suffix.
+
+## Control-op cost: O(change), not O(state)
+
+`bench/admission.bench.ts` admits N members (`session.admitMember`: one public op updating
+`$admission` and `$keys`) and times a fresh session merging those N ops. Every control op used to
+cost O(roster): each `authorize`/`reduce`/nested `ctx.can()` call stringified the whole topic state
+into QuickJS, deep-froze it, re-stringified the result, and the kernel re-encoded and hashed the
+whole new state; `$keys` read the full roster per grant and `$admission` scanned a member array.
+Now:
+
+- **JSON views** (`vm-json-bridge.ts`, CRDT contract §3): inputs enter as lazily filled frozen
+  views (object views answer single-key reads one key at a time); results leave by reference, so
+  untouched subtrees are never re-sent, re-validated or re-hashed.
+- **Merkle topic hashes** (`json-tree.ts`, CRDT contract §4): per-container memoized hash, canonical
+  size and normalize limits, so a new state costs its new containers only.
+- **Keyed rosters**: `$admission.members` is `{ [publicKey]: record }` in every preset, every
+  per-op check is a key lookup, and `$keys` asks `{ kind: 'members', publicKeys }` for just the
+  keys an op names instead of the whole roster.
+
+Median per-op merge time (Node 22, load ≈ 3; `bench/results/admission-{before,after}.json`):
+
+| N | 1 | 10 | 30 | 60 | 120 |
+|---|---|---|---|---|---|
+| before (ms/op) | 12.5 | 6.9 | 7.6 | 9.1 | 14.0 |
+| after (ms/op) | 9.9 | 6.1 | 5.9 | 5.8 | 6.4 |
+| SHA-256 bytes/op before → after | 6.8 K → 7.7 K | 7.5 K → 8.7 K | 12.9 K → 9.4 K | 21.2 K → 11.7 K | 38.0 K → 17.4 K |
+
+About 2 ms of each op is the Ed25519 verification of the incoming op (`verifyEd25519Sync`), and
+≈ 3 ms is five warm-image QuickJS invocations. What still grows with N, with a small constant, is
+copying the keyed maps an op extends (`{ ...members, [pk]: record }`, a group epoch's `boxes`):
+the VM copies N references and the host hashes one N-entry node (≈ 100 B per entry). Bucketed maps
+would remove that term; they are not needed at these sizes.
 
 ## Kernel lifetime
 

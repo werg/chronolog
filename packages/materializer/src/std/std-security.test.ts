@@ -44,6 +44,11 @@ function member(p: Party, roles: { reader?: boolean; writer?: boolean; administr
   }
 }
 
+/** `$admission.members` is keyed by public key. */
+function keyed(list: readonly JsonValue[]): JsonValue {
+  return Object.fromEntries(list.map(m => [(m as { publicKey: string }).publicKey, m]))
+}
+
 class Harness {
   readonly ops: KernelOperationInput[] = []
   #ts = 10n
@@ -84,7 +89,7 @@ async function privateLog(admin: Party, extraMembers: readonly JsonValue[] = [],
           $keys: { module: 'chronolog/groups', export: 'keyGroups' },
         },
       },
-      $admission: { members: [member(admin, { administrator: true, publisher: true }), ...extraMembers], admission: { hostKey: hex(0), ...admissionExtra } },
+      $admission: { members: keyed([member(admin, { administrator: true, publisher: true }), ...extraMembers]), admission: { hostKey: hex(0), ...admissionExtra } },
       $keys: { groups: { default: { currentEpoch: -1, epochs: {} } } },
     },
     limits: LIMITS,
@@ -267,7 +272,7 @@ describe('chronolog/admission host attestations are bound to log and time', () =
           imports,
           topics: { $admission: { module: 'chronolog/admission', export: 'attestedAdmission' } },
         },
-        $admission: { members: [member(admin, { administrator: true })], admission: { hostKey: host.pk } },
+        $admission: { members: keyed([member(admin, { administrator: true })]), admission: { hostKey: host.pk } },
       },
       limits: LIMITS,
       salt: new Uint8Array(16).fill(3),
@@ -357,7 +362,7 @@ describe('chronolog/groups private registry (privateGroups)', () => {
               groups: { module: 'chronolog/groups', export: 'privateGroups' },
             },
           },
-          $admission: { members: [member(admin, { administrator: true }), member(bob), member(carol)], admission: null },
+          $admission: { members: keyed([member(admin, { administrator: true }), member(bob), member(carol)]), admission: null },
         },
         limits: LIMITS,
         salt: new Uint8Array(16).fill(6),

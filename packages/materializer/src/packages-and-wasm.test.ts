@@ -292,7 +292,7 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
       limits: { ...DEFAULT_GENESIS_LIMITS, maxFuel: 40 },
       salt: new Uint8Array(16).fill(2),
       initialTopics: {
-        $admission: { members: [{ publicKey: pubHex, reader: true, writer: true, administrator: true, publisher: true }], admission: null },
+        $admission: { members: { [pubHex]: { publicKey: pubHex, reader: true, writer: true, administrator: true, publisher: true } }, admission: null },
         $reducers: {
           runtime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue,
           imports: { ...stdImports, '@app/calc': v1.ref, '@app/spin': spin.ref },
@@ -467,10 +467,10 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
       salt: new Uint8Array(16).fill(4),
       initialTopics: {
         $admission: {
-          members: [
-            { publicKey: bytesToHex(admin.publicKeyBytes), reader: true, writer: true, administrator: true, publisher: true },
-            { publicKey: bytesToHex(nonAdmin.publicKeyBytes), reader: true, writer: true, administrator: false, publisher: false },
-          ],
+          members: {
+            [bytesToHex(admin.publicKeyBytes)]: { publicKey: bytesToHex(admin.publicKeyBytes), reader: true, writer: true, administrator: true, publisher: true },
+            [bytesToHex(nonAdmin.publicKeyBytes)]: { publicKey: bytesToHex(nonAdmin.publicKeyBytes), reader: true, writer: true, administrator: false, publisher: false },
+          },
           admission: null,
         },
         $builders: {

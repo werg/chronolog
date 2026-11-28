@@ -15,7 +15,7 @@ export const HASH_DOMAINS = Object.freeze({
   envelope: 'chronolog/envelope/v1',
   state: 'chronolog/state/v4',
   partitionState: 'chronolog/partition-state/v1',
-  topic: 'chronolog/topic/v1',
+  topic: 'chronolog/topic/v2',
   cas: 'chronolog/cas/v1',
   history: 'chronolog/history/v2',
   partitionHistory: 'chronolog/partition-history/v1',

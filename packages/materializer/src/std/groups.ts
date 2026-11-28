@@ -171,6 +171,7 @@ export function rotateGroup(group, input, options) {
     if (typeof input.treeRef !== 'string' || !CAS_REF.test(input.treeRef)) return { ok: false, code: 'tree_ref_invalid' };
     const tree = readTreeMembers(input.treeRef, epoch, header.suite);
     if (!tree.ok) return tree;
+    if (typeof options.prefetch === 'function') options.prefetch(tree.members);
     for (const pk of tree.members) {
       if (!options.treeMember(pk)) return { ok: false, code: 'tree_member_not_eligible', detail: pk };
     }
@@ -277,22 +278,40 @@ function isAdmin(ctx, author) { return ctx.can('administrator', author); }
 function isReader(ctx, author) { return ctx.can('reader', author); }
 function isGuardian(ctx, author) { return ctx.can('guardian', author); }
 
-/** One roster read per operation: reader eligibility + member records (wrap keys, admittedBy). */
-function rosterOf(ctx) {
-  const r = ctx.query('$admission', { kind: 'roster' });
-  const readers = r && Array.isArray(r.readers) ? r.readers : [];
-  const open = readers.includes('*');
-  const readerSet = new Set(readers);
-  const members = new Map();
-  for (const m of (r && Array.isArray(r.members) ? r.members : [])) {
-    if (m && typeof m.publicKey === 'string') members.set(m.publicKey, m);
-  }
-  return {
-    isReader(pk) { return open || readerSet.has(pk); },
-    member(pk) { return members.get(pk) || null; },
-    /** validateBoxesMap recipient callback: readers only. */
-    recipient(pk) { return open || readerSet.has(pk) ? (members.get(pk) || true) : null; },
+/**
+ * Reader eligibility + member records (wrap keys, admittedBy) of just the keys an operation names,
+ * through \`$admission\`'s \`{ kind: 'members', publicKeys }\` query: \`publicKeys\` are fetched in
+ * one read up front, any other key on first use. Never reads the whole roster, so a grant costs
+ * O(1) in the roster size.
+ */
+function rosterOf(ctx, publicKeys) {
+  const cache = new Map();
+  const prefetch = (pks) => {
+    const want = [];
+    for (const pk of pks) if (typeof pk === 'string' && !cache.has(pk) && !want.includes(pk)) want.push(pk);
+    if (want.length === 0) return;
+    const r = ctx.query('$admission', { kind: 'members', publicKeys: want });
+    for (const pk of want) {
+      const e = r && typeof r === 'object' && Object.prototype.hasOwnProperty.call(r, pk) ? r[pk] : null;
+      cache.set(pk, {
+        reader: Boolean(e && e.reader === true),
+        member: e && e.member && typeof e.member === 'object' ? e.member : null,
+      });
+    }
   };
+  prefetch(Array.isArray(publicKeys) ? publicKeys : []);
+  const entry = (pk) => { prefetch([pk]); return cache.get(pk) || { reader: false, member: null }; };
+  return {
+    prefetch,
+    isReader(pk) { return entry(pk).reader; },
+    member(pk) { return entry(pk).member; },
+    /** validateBoxesMap recipient callback: readers only. */
+    recipient(pk) { const e = entry(pk); return e.reader ? (e.member || true) : null; },
+  };
+}
+
+function boxKeys(input) {
+  return input && input.boxes && typeof input.boxes === 'object' && !Array.isArray(input.boxes) ? Object.keys(input.boxes) : [];
 }
 
 /** Who may write grant boxes for \`member\`: an admin, the member itself, or the reader that admitted it. */
@@ -346,8 +365,8 @@ export const keyGroups = {
       if (!policy) return { ok: false, code: 'invalid_keys_policy' };
       const distribution = normalizeDistribution(input.distribution);
       if (!distribution) return { ok: false, code: 'invalid_keys_policy' };
-      const roster = rosterOf(ctx);
-      const rotated = rotateGroup(emptyGroup(policy, distribution), input, { recipient: roster.recipient, treeMember: roster.isReader });
+      const roster = rosterOf(ctx, boxKeys(input));
+      const rotated = rotateGroup(emptyGroup(policy, distribution), input, { recipient: roster.recipient, treeMember: roster.isReader, prefetch: roster.prefetch });
       if (!rotated.ok) return rotated;
       return {
         ok: true,
@@ -360,8 +379,8 @@ export const keyGroups = {
       if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
       const gid = groupIdOf(input);
       if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
-      const roster = rosterOf(ctx);
-      const rotated = rotateGroup(groupView(cur.groups[gid]), input, { recipient: roster.recipient, treeMember: roster.isReader });
+      const roster = rosterOf(ctx, boxKeys(input));
+      const rotated = rotateGroup(groupView(cur.groups[gid]), input, { recipient: roster.recipient, treeMember: roster.isReader, prefetch: roster.prefetch });
       if (!rotated.ok) return rotated;
       return {
         ok: true,
@@ -373,8 +392,8 @@ export const keyGroups = {
     if (input.action === 'grantGroupBoxes') {
       const gid = groupIdOf(input);
       if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
-      const roster = rosterOf(ctx);
       if (!HEX32.test(input.member || '')) return { ok: false, code: 'grant_boxes_invalid' };
+      const roster = rosterOf(ctx, [input.member]);
       if (!roster.isReader(input.member)) return { ok: false, code: 'member_not_authorized' };
       if (!canGrantFor(ctx, roster, tx.author, input.member)) return { ok: false, code: 'grant_not_authorized' };
       const granted = grantGroup(groupView(cur.groups[gid]), input, {
@@ -501,14 +520,10 @@ function privateMinSuite(ctx) {
   return SUITE_X25519;
 }
 
-/** Log member records (wrap keys) for box recipient checks; one roster read per operation. */
-function logMembers(ctx) {
-  const r = ctx.query('$admission', { kind: 'roster' });
-  const map = new Map();
-  for (const m of (r && Array.isArray(r.members) ? r.members : [])) {
-    if (m && typeof m.publicKey === 'string') map.set(m.publicKey, m);
-  }
-  return map;
+/** Log member records (wrap keys) of the keys a box check names (\`get(pk)\`: record or null). */
+function logMembers(ctx, publicKeys) {
+  const roster = rosterOf(ctx, publicKeys);
+  return { get: pk => roster.member(pk) };
 }
 
 /** Box recipients must be (next) group members; known log members must hold a key of the box suite. */
@@ -532,7 +547,7 @@ export const privateGroups = {
       const admins = sortedKeys([tx.author, ...(Array.isArray(input.admins) ? input.admins : [])]);
       const members = sortedKeys([...admins, ...(Array.isArray(input.members) ? input.members : [])]);
       const base = { ...emptyGroup({ ...DEFAULT_POLICY, minSuite }, 'flat'), admins, members };
-      const rotated = rotateGroup(base, { ...input, epoch: 0 }, { recipient: memberRecipient(new Set(members), logMembers(ctx)) });
+      const rotated = rotateGroup(base, { ...input, epoch: 0 }, { recipient: memberRecipient(new Set(members), logMembers(ctx, boxKeys(input))) });
       if (!rotated.ok) return rotated;
       return done(rotated.group, { topic: 'groups.created', payload: { group: gid, members: members.length } });
     }
@@ -549,7 +564,7 @@ export const privateGroups = {
       if (!HEX32.test(input.member || '')) return { ok: false, code: 'invalid_member' };
       let next = { ...group, members: sortedKeys([...members, input.member]), admins: input.admin === true ? sortedKeys([...admins, input.member]) : admins };
       if (input.epochBoxes !== undefined) {
-        const granted = grantGroup(next, input, { memberRecord: logMembers(ctx).get(input.member) || null, allowReplace: false });
+        const granted = grantGroup(next, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: false });
         if (!granted.ok) return granted;
         next = granted.group;
       }
@@ -561,7 +576,7 @@ export const privateGroups = {
     if (input.action === 'grantGroupBoxes') {
       if (!isGroupAdmin && !(members.includes(tx.author) && tx.author === input.member)) return { ok: false, code: 'group_admin_required' };
       if (!members.includes(input.member)) return { ok: false, code: 'member_not_in_group' };
-      const granted = grantGroup(group, input, { memberRecord: logMembers(ctx).get(input.member) || null, allowReplace: isGroupAdmin && input.replace === true });
+      const granted = grantGroup(group, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: isGroupAdmin && input.replace === true });
       if (!granted.ok) return granted;
       return done(granted.group, { topic: 'groups.boxes_granted', payload: { group: gid, member: input.member } });
     }
@@ -577,7 +592,7 @@ export const privateGroups = {
         if (nextAdmins.length === 0) return { ok: false, code: 'last_group_admin_required' };
       }
       // Every new-epoch lockbox must go to a remaining member (never to a removed or foreign key).
-      const rotated = rotateGroup(group, input, { recipient: memberRecipient(new Set(nextMembers), logMembers(ctx)) });
+      const rotated = rotateGroup(group, input, { recipient: memberRecipient(new Set(nextMembers), logMembers(ctx, boxKeys(input))) });
       if (!rotated.ok) return rotated;
       return done({ ...rotated.group, admins: nextAdmins, members: nextMembers }, {
         topic: input.action === 'removeMember' ? 'groups.member_removed' : 'groups.rotated',

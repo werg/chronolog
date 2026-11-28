@@ -136,6 +136,6 @@ describe('QuickJsSandbox deterministic stack limit', () => {
       level = (level as { inner: typeof level }).inner
     }
     expect(traps.map(t => Number(t.split(' ')[0]))).toEqual([274, 41, 41, 41, 41])
-    expect(level).toMatchObject({ trap: '9 RangeError: Maximum call stack size exceeded', builtins: { stringify: 'RangeError: Maximum call stack size exceeded' } })
+    expect(level).toMatchObject({ trap: '15 RangeError: Maximum call stack size exceeded', builtins: { stringify: 'RangeError: Maximum call stack size exceeded' } })
   })
 })

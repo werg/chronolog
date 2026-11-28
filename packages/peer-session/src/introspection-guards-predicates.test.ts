@@ -713,14 +713,16 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
         $admission: {
           module: 'app/admission',
           initialState: {
-            members: [{
-              publicKey: devAdmin.identity.publicKey,
-              wrapKey: devAdmin.wrapKey.publicKey,
-              reader: true,
-              writer: true,
-              administrator: true,
-              publisher: true,
-            }],
+            members: {
+              [devAdmin.identity.publicKey]: {
+                publicKey: devAdmin.identity.publicKey,
+                wrapKey: devAdmin.wrapKey.publicKey,
+                reader: true,
+                writer: true,
+                administrator: true,
+                publisher: true,
+              },
+            },
             admission: null,
             schedule: [{ effectiveAfterMs: -1, policy: { kind: 'open' } }],
           },

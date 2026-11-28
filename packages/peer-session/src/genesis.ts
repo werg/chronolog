@@ -319,7 +319,9 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
       publisher: m.publisher ?? (m.publicKey === options.creator.publicKey),
     })
   }
-  const members = [...memberByKey.values()].sort((a, b) => a.publicKey.localeCompare(b.publicKey))
+  // `$admission.members` is keyed by public key (std/admission: O(1) per member check and update).
+  const members: Record<string, JsonValue> = {}
+  for (const key of [...memberByKey.keys()].sort()) members[key] = memberByKey.get(key) as unknown as JsonValue
 
   const schedule = (options.admissionSchedule ?? [{ effectiveAfterMs: -1, policy: { kind: 'open' } }]).map(entry => ({
     effectiveAfterMs: Number(entry.effectiveAfterMs),
@@ -350,7 +352,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
 
   const initialTopics: Record<string, JsonValue> = {
     $admission: {
-      members: members as unknown as JsonValue,
+      members,
       admission: admissionPolicy,
       schedule,
       ...(options.snapshotTrust === undefined ? {} : { snapshotTrust: options.snapshotTrust }),

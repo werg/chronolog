@@ -81,7 +81,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
             counter: { module: '@app/counter' },
           },
         },
-        $admission: { members: [{ publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true }] },
+        $admission: { members: { [adminHex]: { publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true } } },
         counter: 0,
       },
       limits: { maxMemoryBytes: 16 * 1024 * 1024, maxTopicStateBytes: 65_536, maxUpdatesPerOp: 16, maxFuel: 200_000 },
@@ -110,10 +110,10 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
           },
         },
         $admission: {
-          members: [
-            { publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true },
-            { publicKey: bobHex, reader: true, writer: true, administrator: false, publisher: false },
-          ],
+          members: {
+            [adminHex]: { publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true },
+            [bobHex]: { publicKey: bobHex, reader: true, writer: true, administrator: false, publisher: false },
+          },
         },
       },
     }
@@ -257,7 +257,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
             priv: { module: '@app/priv' },
           },
         },
-        $admission: { members: [{ publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true }] },
+        $admission: { members: { [adminHex]: { publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true } } },
         $keys: { groups: { default: { currentEpoch: -1, epochs: {} } } },
         $publications: { revision: 0, current: null, history: [] },
         priv: 0,
@@ -403,7 +403,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
           topics: { $admission: { module: 'chronolog/admission', export: 'attestedAdmission' } },
         },
         $admission: {
-          members: [{ publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true }],
+          members: { [adminHex]: { publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true } },
           admission: { hostKey: hostHex },
         },
       },

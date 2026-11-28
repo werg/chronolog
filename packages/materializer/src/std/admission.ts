@@ -9,8 +9,13 @@
  * - `admit(state, { logId, ops, evidence, pinnedFrontier }, ctx)`: pure read-only history
  *   admission over candidate operations and external evidence (checkpoints, quorum seals,
  *   fraud proofs, Merkle/L1 anchors, surgical descent checkpoints).
- * - `query(state, input, ctx)`: universal `{ kind: 'can' | 'roster' | 'signals' | 'schedule' | 'snapshotTrust' | 'guardians' }` API
- *   (`{ kind: 'signals', author }` resolves the first-match signal rules that apply to one author).
+ * - `query(state, input, ctx)`: universal `{ kind: 'can' | 'members' | 'roster' | 'signals' | 'schedule' | 'snapshotTrust' | 'guardians' }` API
+ *   (`{ kind: 'signals', author }` resolves the first-match signal rules that apply to one author;
+ *   `{ kind: 'members', publicKeys }` returns `{ [publicKey]: { member, reader } }` for just those keys).
+ *
+ * State shape: `members` is keyed by public key (`{ [publicKey]: record }`, every record also naming
+ * its `publicKey`) in all three presets, so checking, admitting or updating one member reads and
+ * rewrites that record only. The roster query still lists members sorted by public key.
  *
  * All three presets (`attestedAdmission`, `openAdmission`, `multisigAdmission`) are built by
  * `defineAdmission(model)` from one shared core (rotateWrapKey, common admin control actions,
@@ -56,6 +61,24 @@ function sortedKeys(list) {
 
 function byPublicKey(a, b) {
   return a.publicKey < b.publicKey ? -1 : a.publicKey > b.publicKey ? 1 : 0;
+}
+
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+function isPlainMap(v) { return Boolean(v) && typeof v === 'object' && !Array.isArray(v); }
+
+/**
+ * Member records are keyed by public key (\`members: { [publicKey]: record }\`), so admitting,
+ * checking or updating one member touches that record only: a control op costs O(change), not
+ * O(roster). Lists (roster, history admission) are built on demand, sorted by public key.
+ */
+function memberIn(map, pk) {
+  return typeof pk === 'string' && hasOwn(map, pk) ? map[pk] : null;
+}
+function putMember(map, record) {
+  return { ...map, [record.publicKey]: record };
+}
+function memberList(map) {
+  return Object.keys(map).sort().map(k => map[k]);
 }
 
 function normalizeMember(m) {
@@ -117,10 +140,10 @@ export function parseCapability(raw) {
   return { capability: raw, scope: null };
 }
 
-function checkMembersCapability(members, capabilityString, actor, options) {
+/** Does member record \`m\` (or null) hold \`capabilityString\` at \`options.atMs\`? */
+function memberHasCapability(m, capabilityString, options) {
   const parsed = parseCapability(capabilityString);
   if (!parsed) return false;
-  const m = members.find(x => x.publicKey === actor);
   if (!m) return false;
   const atMs = options && Number.isSafeInteger(options.atMs) ? options.atMs : 0;
   if (isMemberExpired(m, atMs)) return false;
@@ -240,7 +263,7 @@ function verifyEvidenceForRule(rule, ev, members) {
   if (rule.kind === 'member-quorum') {
     const eligible = new Set(
       typeof rule.scope === 'string'
-        ? members.filter(m => checkMembersCapability(members, 'scope:' + rule.scope, m.publicKey, {})).map(m => m.publicKey)
+        ? members.filter(m => memberHasCapability(m, 'scope:' + rule.scope, {})).map(m => m.publicKey)
         : queryMembersList(members, 'administrators'),
     );
     const sigs = Array.isArray(data.signatures) ? data.signatures : [];
@@ -751,7 +774,7 @@ function preauthorizedGrant(cur, attPayload, member, tx) {
   const adm = cur.admission;
   if (!adm || typeof adm !== 'object' || adm.mode === 'strict') return { ok: false, code: 'attestation_policy_mismatch' };
   if (Array.isArray(adm.removed) && adm.removed.includes(member.publicKey)) return { ok: false, code: 'member_removed' };
-  if (cur.members.some(m => m.publicKey === member.publicKey)) return { ok: false, code: 'attestation_policy_mismatch' };
+  if (memberIn(cur.members, member.publicKey)) return { ok: false, code: 'attestation_policy_mismatch' };
   const attestedSubject = typeof attPayload.subject === 'string' && attPayload.subject.length > 0 ? attPayload.subject : null;
   if ((member.subject || null) !== attestedSubject) return { ok: false, code: 'attestation_subject_mismatch' };
   const accounts = Array.isArray(adm.accounts) ? adm.accounts : [];
@@ -876,21 +899,22 @@ function emptyRoster(mode) {
 /**
  * Build a complete $admission module from a preset model:
  * - normalize(state) -> cur
- * - members(cur) -> normalized member records (sorted by publicKey)
- * - can?(cur, members, capability, actor, opts) -> boolean (default: guardians + member capabilities)
+ * - member(cur, publicKey) -> that member's normalized record or null (O(1); every per-op check uses it)
+ * - members(cur) -> every normalized member record, sorted by publicKey (rosters and history admission only)
+ * - can?(cur, member, capability, actor, opts) -> boolean (default: guardians + member capabilities)
  * - setWrapKeys(cur, author, keys, atMs) -> next state | null (author may not rotate)
  * - reduce?(env) -> result | null: preset actions with their own authorization (before the control gate)
  * - controls(env) -> boolean: may the author run common admin control actions / control()
  * - control?(env) -> result | null: preset admin-only actions (after the control gate)
- * - roster?(cur, members) -> roster field overrides
+ * - roster?(cur, members) -> roster field overrides (members: the sorted list)
  */
 export function defineAdmission(model) {
-  const canOf = (cur, members, capability, actor, opts) => {
-    if (typeof model.can === 'function') return model.can(cur, members, capability, actor, opts || {}) === true;
+  const canOf = (cur, capability, actor, opts) => {
+    if (typeof model.can === 'function') return model.can(cur, (pk) => model.member(cur, pk), capability, actor, opts || {}) === true;
     if (capability === 'guardian') {
       return Boolean(cur.guardians && Array.isArray(cur.guardians.members) && cur.guardians.members.some(g => g.publicKey === actor));
     }
-    return checkMembersCapability(members, capability, actor, opts || {});
+    return memberHasCapability(model.member(cur, actor), capability, opts || {});
   };
   const rosterOf = (cur, members) => {
     const base = emptyRoster(model.mode);
@@ -911,15 +935,14 @@ export function defineAdmission(model) {
       const input = tx.payload;
       if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
       const atMs = Number(tx.authorTimestampMs || 0);
-      const members = model.members(cur);
       const env = {
         cur,
         input,
         tx,
         ctx,
-        members,
         atMs,
-        can: (capability, actor, opts) => canOf(cur, members, capability, actor, { atMs, ...(opts || {}) }),
+        member: pk => model.member(cur, pk),
+        can: (capability, actor, opts) => canOf(cur, capability, actor, { atMs, ...(opts || {}) }),
       };
 
       if (input.action === 'rotateWrapKey') {
@@ -950,8 +973,7 @@ export function defineAdmission(model) {
 
     authorize(state, tx) {
       const cur = model.normalize(state);
-      const members = model.members(cur);
-      return defaultAuthorizeOp((capability, actor, opts) => canOf(cur, members, capability, actor, opts), cur, tx);
+      return defaultAuthorizeOp((capability, actor, opts) => canOf(cur, capability, actor, opts), cur, tx);
     },
 
     admit(state, input) {
@@ -961,11 +983,20 @@ export function defineAdmission(model) {
 
     query(state, input) {
       const cur = model.normalize(state);
-      const members = model.members(cur);
       if (input && typeof input === 'object') {
-        if (input.kind === 'can') return canOf(cur, members, input.capability, input.actor, { atMs: input.atMs });
+        if (input.kind === 'can') return canOf(cur, input.capability, input.actor, { atMs: input.atMs });
+        // Per-key lookups for reducers that need a few members (wrap keys, reader eligibility)
+        // without reading the whole roster: { [publicKey]: { member: record | null, reader } }.
+        if (input.kind === 'members' && Array.isArray(input.publicKeys)) {
+          const out = {};
+          for (const pk of input.publicKeys) {
+            if (typeof pk !== 'string' || hasOwn(out, pk)) continue;
+            out[pk] = { member: model.member(cur, pk), reader: canOf(cur, 'reader', pk, {}) };
+          }
+          return out;
+        }
         if (input.kind === 'roster') {
-          const roster = rosterOf(cur, members);
+          const roster = rosterOf(cur, model.members(cur));
           if (typeof input.role === 'string') {
             if (input.role === 'guardians') return roster.guardians && Array.isArray(roster.guardians.members) ? roster.guardians.members.map(g => g.publicKey) : [];
             const value = Object.prototype.hasOwnProperty.call(roster, input.role) ? roster[input.role] : null;
@@ -977,12 +1008,12 @@ export function defineAdmission(model) {
           const rules = signalRulesOf(cur);
           if (input.author === undefined) return { rules };
           const atMs = Number.isSafeInteger(input.atMs) ? input.atMs : 0;
-          return { rules: resolveSignalRules(rules, input.author, (capability, actor) => canOf(cur, members, capability, actor, { atMs })) };
+          return { rules: resolveSignalRules(rules, input.author, (capability, actor) => canOf(cur, capability, actor, { atMs })) };
         }
         if (input.kind === 'schedule') return normalizeSchedule(cur.schedule);
         if (input.kind === 'snapshotTrust') return snapshotTrustOf(cur);
         if (input.kind === 'guardians') return { guardians: cur.guardians ?? null, recoveryRequests: cur.recoveryRequests ?? {} };
-        if (input.publicKey) return members.find(m => m.publicKey === input.publicKey) || null;
+        if (input.publicKey) return model.member(cur, input.publicKey);
       }
       return cur;
     },
@@ -995,11 +1026,7 @@ export function defineAdmission(model) {
 
 function normalizeAttested(state) {
   const s = state && typeof state === 'object' ? state : {};
-  return { ...s, members: Array.isArray(s.members) ? s.members : [], admission: s.admission ?? null };
-}
-
-function upsertMember(list, record) {
-  return list.filter(m => m.publicKey !== record.publicKey).concat([record]).sort(byPublicKey);
+  return { ...s, members: isPlainMap(s.members) ? s.members : {}, admission: s.admission ?? null };
 }
 
 function policyOf(cur) {
@@ -1018,11 +1045,12 @@ function setPolicyField(cur, field, value, eventPayload) {
 export const attestedAdmission = defineAdmission({
   mode: 'attested',
   normalize: normalizeAttested,
-  members: cur => cur.members,
+  member: (cur, pk) => memberIn(cur.members, pk),
+  members: cur => memberList(cur.members),
   setWrapKeys(cur, author, keys, atMs) {
-    const existing = cur.members.find(m => m.publicKey === author);
+    const existing = memberIn(cur.members, author);
     if (!existing || isMemberExpired(existing, atMs)) return null;
-    return { ...cur, members: upsertMember(cur.members, normalizeMember({ ...existing, ...keys })) };
+    return { ...cur, members: putMember(cur.members, normalizeMember({ ...existing, ...keys })) };
   },
   roster: cur => ({
     removedMembers: cur.admission && Array.isArray(cur.admission.removed) ? cur.admission.removed : [],
@@ -1042,7 +1070,7 @@ export const attestedAdmission = defineAdmission({
       if (!authorIsAdmin && (!env.can('reader', tx.author) || !input.attestation)) return { ok: false, code: 'admin_required' };
       if (!input.member || typeof input.member !== 'object') return { ok: false, code: 'invalid_member' };
       const next = normalizeMember({ ...input.member, admittedBy: tx.author });
-      const prev = cur.members.find(m => m.publicKey === next.publicKey);
+      const prev = memberIn(cur.members, next.publicKey);
       if (input.attestation) {
         const rejected = verifyHostAttestation(cur, input.attestation, input.member, tx, ctx);
         if (rejected) return rejected;
@@ -1052,8 +1080,8 @@ export const attestedAdmission = defineAdmission({
           if (!grantMatches(next, pre.grant)) return { ok: false, code: 'attestation_policy_mismatch' };
         }
       }
-      const nextMembers = upsertMember(cur.members, next);
-      if (prev && prev.administrator && !next.administrator && !nextMembers.some(m => m.administrator)) {
+      const nextMembers = putMember(cur.members, next);
+      if (prev && prev.administrator && !next.administrator && !Object.values(nextMembers).some(m => m.administrator)) {
         return { ok: false, code: 'last_admin_required' };
       }
       const lost = checkReaderLoss(ctx, prev, next, next.publicKey);
@@ -1122,7 +1150,7 @@ export const attestedAdmission = defineAdmission({
       requests[input.requestId] = { ...req, approvals, status: completed ? 'completed' : 'pending' };
       let members = cur.members;
       if (completed) {
-        members = upsertMember(cur.members, normalizeMember({
+        members = putMember(cur.members, normalizeMember({
           publicKey: req.newPublicKey,
           ...(req.newWrapKey ? { wrapKey: req.newWrapKey } : {}),
           ...(req.newPqWrapKey ? { pqWrapKey: req.newPqWrapKey } : {}),
@@ -1192,9 +1220,10 @@ export const attestedAdmission = defineAdmission({
 
     if (input.action === 'removeMember') {
       if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
-      const members = cur.members.filter(m => m.publicKey !== input.publicKey);
-      if (!members.some(m => m.administrator)) return { ok: false, code: 'last_admin_required' };
-      const lost = checkReaderLoss(ctx, cur.members.find(m => m.publicKey === input.publicKey), null, input.publicKey);
+      const members = { ...cur.members };
+      delete members[input.publicKey];
+      if (!Object.values(members).some(m => m.administrator)) return { ok: false, code: 'last_admin_required' };
+      const lost = checkReaderLoss(ctx, memberIn(cur.members, input.publicKey), null, input.publicKey);
       if (lost) return lost;
       let admission = cur.admission;
       if (admission && typeof admission === 'object') {
@@ -1297,7 +1326,7 @@ function normalizeOpen(state) {
   const s = state && typeof state === 'object' ? state : {};
   return {
     admins: Array.isArray(s.admins) ? sortedKeys(s.admins.filter(k => HEX32.test(k || ''))) : [],
-    members: Array.isArray(s.members) ? s.members : [],
+    members: isPlainMap(s.members) ? s.members : {},
     openRead: s.openRead !== false,
     openWrite: s.openWrite !== false,
     blockedAuthors: Array.isArray(s.blockedAuthors) ? sortedKeys(s.blockedAuthors.filter(k => HEX32.test(k || ''))) : [],
@@ -1310,54 +1339,56 @@ function normalizeOpen(state) {
   };
 }
 
+/** An explicit member, or the synthesized full-power record of an admin. */
+function openMember(cur, pk) {
+  const existing = memberIn(cur.members, pk);
+  if (!cur.admins.includes(pk)) return existing;
+  return {
+    publicKey: pk,
+    ...(existing && existing.wrapKey ? { wrapKey: existing.wrapKey } : {}),
+    ...(existing && existing.pqWrapKey ? { pqWrapKey: existing.pqWrapKey } : {}),
+    ...(existing && existing.admittedBy ? { admittedBy: existing.admittedBy } : {}),
+    reader: true,
+    writer: true,
+    administrator: true,
+    publisher: true,
+  };
+}
+
 /** Explicit members plus synthesized full-power records for every admin. */
 function openMembers(cur) {
-  const byKey = new Map();
-  for (const m of cur.members) byKey.set(m.publicKey, m);
-  for (const a of cur.admins) {
-    const existing = byKey.get(a);
-    byKey.set(a, {
-      publicKey: a,
-      ...(existing && existing.wrapKey ? { wrapKey: existing.wrapKey } : {}),
-      ...(existing && existing.pqWrapKey ? { pqWrapKey: existing.pqWrapKey } : {}),
-      ...(existing && existing.admittedBy ? { admittedBy: existing.admittedBy } : {}),
-      reader: true,
-      writer: true,
-      administrator: true,
-      publisher: true,
-    });
-  }
-  return Array.from(byKey.values()).sort(byPublicKey);
+  return sortedKeys(Object.keys(cur.members).concat(cur.admins)).map(pk => openMember(cur, pk));
 }
 
 export const openAdmission = defineAdmission({
   mode: 'open',
   normalize: normalizeOpen,
+  member: openMember,
   members: openMembers,
-  can(cur, members, capability, actor, opts) {
+  can(cur, member, capability, actor, opts) {
     if (!HEX32.test(actor || '')) return false;
     const admin = cur.admins.includes(actor);
     const blocked = cur.blockedAuthors.includes(actor);
     if (capability === 'blocked') return blocked;
     if (capability === 'administrator') return admin;
-    if (capability === 'publisher') return admin || checkMembersCapability(members, 'publisher', actor, opts);
+    if (capability === 'publisher') return admin || memberHasCapability(member(actor), 'publisher', opts);
     if (capability === 'writer') {
       if (blocked) return false;
-      if (admin || checkMembersCapability(members, 'writer', actor, opts)) return true;
+      if (admin || memberHasCapability(member(actor), 'writer', opts)) return true;
       if (!cur.openWrite) return false;
       if (cur.antiSpam && cur.antiSpam.requireVouch === true) return cur.vouchedAuthors.includes(actor);
       return true;
     }
-    if (capability === 'reader') return cur.openRead || admin || checkMembersCapability(members, 'reader', actor, opts);
-    if (capability === 'member') return cur.openWrite || cur.openRead || admin || checkMembersCapability(members, 'member', actor, opts);
-    return checkMembersCapability(members, capability, actor, opts);
+    if (capability === 'reader') return cur.openRead || admin || memberHasCapability(member(actor), 'reader', opts);
+    if (capability === 'member') return cur.openWrite || cur.openRead || admin || memberHasCapability(member(actor), 'member', opts);
+    return memberHasCapability(member(actor), capability, opts);
   },
   setWrapKeys(cur, author, keys, atMs) {
-    const existing = cur.members.find(m => m.publicKey === author);
+    const existing = memberIn(cur.members, author);
     const isAdmin = cur.admins.includes(author);
     if ((!existing || isMemberExpired(existing, atMs)) && !isAdmin) return null;
     const base = existing || { publicKey: author, reader: true, writer: true, administrator: isAdmin, publisher: isAdmin };
-    return { ...cur, members: upsertMember(cur.members, normalizeMember({ ...base, ...keys })) };
+    return { ...cur, members: putMember(cur.members, normalizeMember({ ...base, ...keys })) };
   },
   roster: (cur, members) => ({
     readers: cur.openRead ? ['*'] : queryMembersList(members, 'readers'),
@@ -1437,11 +1468,11 @@ export const openAdmission = defineAdmission({
     if (input.action === 'setMember') {
       if (!input.member || typeof input.member !== 'object') return { ok: false, code: 'invalid_member' };
       const next = normalizeMember({ ...input.member, admittedBy: tx.author });
-      const lost = checkReaderLoss(ctx, cur.members.find(m => m.publicKey === next.publicKey), next, next.publicKey);
+      const lost = checkReaderLoss(ctx, memberIn(cur.members, next.publicKey), next, next.publicKey);
       if (lost) return lost;
       const admins = next.administrator ? sortedKeys(cur.admins.concat([next.publicKey])) : cur.admins;
       const blockedAuthors = next.administrator ? cur.blockedAuthors.filter(k => k !== next.publicKey) : cur.blockedAuthors;
-      return { ok: true, state: { ...cur, admins, members: upsertMember(cur.members, next), blockedAuthors }, events: [{ topic: '$admission.member', payload: { publicKey: next.publicKey } }] };
+      return { ok: true, state: { ...cur, admins, members: putMember(cur.members, next), blockedAuthors }, events: [{ topic: '$admission.member', payload: { publicKey: next.publicKey } }] };
     }
 
     return null;
@@ -1456,7 +1487,7 @@ function normalizeMultisigState(state) {
   const s = state && typeof state === 'object' ? state : {};
   const signers = sortedKeys(Array.isArray(s.signers) ? s.signers.filter(k => HEX32.test(k || '')) : []);
   const threshold = Number.isSafeInteger(s.threshold) && s.threshold >= 1 ? Math.min(s.threshold, Math.max(1, signers.length)) : 1;
-  const members = s.members && typeof s.members === 'object' && !Array.isArray(s.members) ? { ...s.members } : {};
+  const members = isPlainMap(s.members) ? s.members : {};
   const proposals = s.proposals && typeof s.proposals === 'object' && !Array.isArray(s.proposals) ? { ...s.proposals } : {};
   return {
     threshold,
@@ -1470,27 +1501,27 @@ function normalizeMultisigState(state) {
   };
 }
 
+function multisigMemberRecord(cur, pk) {
+  if (typeof pk !== 'string' || !HEX32.test(pk)) return null;
+  const entry = memberIn(cur.members, pk);
+  const signer = cur.signers.includes(pk);
+  if (!entry || typeof entry !== 'object') {
+    return signer ? { publicKey: pk, reader: true, writer: true, administrator: true, publisher: true } : null;
+  }
+  return {
+    publicKey: pk,
+    ...(entry.wrapKey ? { wrapKey: entry.wrapKey } : {}),
+    ...(entry.pqWrapKey ? { pqWrapKey: entry.pqWrapKey } : {}),
+    ...(Array.isArray(entry.scopes) && entry.scopes.length > 0 ? { scopes: entry.scopes } : {}),
+    reader: Boolean(entry.reader),
+    writer: Boolean(entry.writer),
+    administrator: signer,
+    publisher: Boolean(entry.publisher) || signer,
+  };
+}
+
 function multisigMemberRecords(cur) {
-  const byKey = new Map();
-  for (const [pk, entry] of Object.entries(cur.members)) {
-    if (!HEX32.test(pk) || !entry || typeof entry !== 'object') continue;
-    byKey.set(pk, {
-      publicKey: pk,
-      ...(entry.wrapKey ? { wrapKey: entry.wrapKey } : {}),
-      ...(entry.pqWrapKey ? { pqWrapKey: entry.pqWrapKey } : {}),
-      ...(Array.isArray(entry.scopes) && entry.scopes.length > 0 ? { scopes: entry.scopes } : {}),
-      reader: Boolean(entry.reader),
-      writer: Boolean(entry.writer),
-      administrator: cur.signers.includes(pk),
-      publisher: Boolean(entry.publisher) || cur.signers.includes(pk),
-    });
-  }
-  for (const pk of cur.signers) {
-    if (!byKey.has(pk)) {
-      byKey.set(pk, { publicKey: pk, reader: true, writer: true, administrator: true, publisher: true });
-    }
-  }
-  return Array.from(byKey.values()).sort(byPublicKey);
+  return sortedKeys(Object.keys(cur.members).concat(cur.signers)).map(pk => multisigMemberRecord(cur, pk)).filter(Boolean);
 }
 
 function viaCommon(cur, action, tx, fallbackCode) {
@@ -1578,6 +1609,7 @@ const PROPOSAL_FIELDS = [
 export const multisigAdmission = defineAdmission({
   mode: 'multisig',
   normalize: normalizeMultisigState,
+  member: multisigMemberRecord,
   members: multisigMemberRecords,
   setWrapKeys(cur, author, keys) {
     if (!cur.members[author] && !cur.signers.includes(author)) return null;

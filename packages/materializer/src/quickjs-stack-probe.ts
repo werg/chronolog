@@ -42,10 +42,11 @@ const SOURCE = `
   }
   // Every level re-enters ctx.query() from the bottom of the deepest JSON.stringify it can afford,
   // down to the maximum nesting, where the innermost runtime also probes its trap depth and builtins:
-  // the worst native-stack case the budget must cover.
+  // the worst native-stack case the budget must cover. 40% of the bottom is left for ctx.query()
+  // itself: the call and building the frozen JSON view of its result.
   function dive(ctx, level) {
     let inner = 'query failed';
-    const depth = Math.floor(bottomDepth(level === 0 ? 4000 : 1000, () => 0) * 0.75);
+    const depth = Math.floor(bottomDepth(level === 0 ? 4000 : 1000, () => 0) * 0.6);
     let a = { toJSON() { inner = level >= 4 ? { trap: trapDepth(), builtins: builtins() } : ctx.query('t', { level: level + 1 }); return 0; } };
     for (let i = 0; i < depth; i++) a = [a];
     try { JSON.stringify(a); } catch (e) { inner = { error: String(e), inner }; }

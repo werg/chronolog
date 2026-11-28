@@ -1,0 +1,214 @@
+import { describe, expect, it } from 'vitest'
+import { bytesToHex, hashDomainSync, utf8 } from '@chronolog/canonical'
+import { encodeCanonicalJsonCbor, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { jsonDigest, jsonShape } from './json-tree.js'
+import { QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
+
+const TX = { opId: '0'.repeat(64), author: '1'.repeat(64), authorTimestampMs: 5, operationId: 'op' }
+
+/** A roster-like state: a large keyed map of small records plus a few scalars and arrays. */
+function bigState(n: number): JsonValue {
+  const members: Record<string, JsonValue> = {}
+  for (let i = 0; i < n; i++) {
+    const pk = i.toString(16).padStart(64, '0')
+    members[pk] = { publicKey: pk, reader: true, writer: i % 2 === 0, scopes: ['a', `s${i % 5}`], weight: i + 0.5 }
+  }
+  return normalizeJsonValue({ members, admission: { mode: 'attested', removed: [] }, schedule: [{ effectiveAfterMs: -1 }] })
+}
+
+/** The same content with one subtree object reused in two places (what a replayed replica can hold). */
+function sharedVariant(): { shared: JsonValue; copied: JsonValue } {
+  const base = bigState(150) as Record<string, JsonValue>
+  const shared = { ...base, mirror: base.members! }
+  return { shared, copied: structuredClone(shared) }
+}
+
+async function setup(source: string) {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const hash = await cas.put(utf8(source), [], 'private')
+  return (over: Partial<ReducerInvocationInput> = {}): ReducerInvocationInput => ({
+    imports: { 'app/m': `cas:sha256-${hash}` }, builtins: {}, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
+    method: 'reduce', state: null, payload: null, tx: TX, topics: {}, cas, casPartition: 'private', readOnly: false,
+    maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 200_000, ...over,
+  })
+}
+
+/** Smallest budget with which the call does not end `vm:fuel_exhausted` (fuel used, exactly). */
+async function fuelOf(sandbox: QuickJsSandbox, input: ReducerInvocationInput): Promise<number> {
+  let lo = 1
+  let hi = input.maxFuel
+  const run = async (maxFuel: number): Promise<ReducerInvocationResult> => sandbox.invoke({ ...input, maxFuel })
+  if ((await run(hi)).ok === false && (await run(hi) as { code: string }).code === 'vm:fuel_exhausted') throw new Error('budget too small')
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2)
+    const res = await run(mid)
+    if (!res.ok && res.code === 'vm:fuel_exhausted') lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+const REDUCER = `
+  export default {
+    reduce(state, tx, ctx) {
+      const p = tx.payload || {};
+      if (p.kind === 'same') return { ok: true, state };
+      if (p.kind === 'lookup') return { ok: true, state: state.members[p.key].weight };
+      if (p.kind === 'put') {
+        const k = p.key;
+        const prev = Object.prototype.hasOwnProperty.call(state.members, k) ? state.members[k] : null;
+        return { ok: true, state: { ...state, members: { ...state.members, [k]: { ...(prev || {}), publicKey: k, touched: true } } } };
+      }
+      if (p.kind === 'observe') {
+        const m = state.members;
+        const first = Object.keys(m)[0];
+        let threw = false;
+        try { m[first].reader = false; } catch (e) { threw = e instanceof TypeError; }
+        let added = false;
+        try { m.extra = 1; } catch (e) { added = e instanceof TypeError; }
+        return { ok: true, state: {
+          frozen: Object.isFrozen(state) && Object.isFrozen(m) && Object.isFrozen(m[first]),
+          isArray: Array.isArray(state.schedule) && !Array.isArray(m),
+          keys: Object.keys(m).length,
+          firstKey: first,
+          hasOwn: Object.prototype.hasOwnProperty.call(m, first) && !Object.prototype.hasOwnProperty.call(m, 'zz'),
+          inOp: (first in m) && !('zz' in m),
+          sameRead: m[first] === m[first],
+          descriptor: Object.getOwnPropertyDescriptor(state, 'admission').writable,
+          threw, added,
+          text: JSON.stringify(state).length,
+          spread: Object.keys({ ...m }).length,
+          proto: Object.getPrototypeOf(m) === Object.prototype,
+        } };
+      }
+      if (p.kind === 'deep') {
+        let v = 0; for (let i = 0; i < 40; i++) v = [v];
+        return { ok: true, state: v };
+      }
+      if (p.kind === 'twice') return { ok: true, state: { a: state.members, b: state.members } };
+      if (p.kind === 'hole') return { ok: true, state: [1, , 3] };
+      if (p.kind === 'nan') return { ok: true, state: { x: NaN } };
+      if (p.kind === 'class') return { ok: true, state: new (class Foo {})() };
+      if (p.kind === 'undef') return undefined;
+      if (p.kind === 'query') return { ok: true, state: ctx.query('t', { pick: p.key }) };
+      return { ok: false, code: 'unknown' };
+    },
+    query(state, input) {
+      if (input && input.pick) return { member: state.members[input.pick], count: Object.keys(state.members).length };
+      return state;
+    },
+  };
+`
+
+describe('json-tree Merkle digests', () => {
+  it('match the canonical CBOR hash for flat containers and its exact size for any tree', () => {
+    const flat = normalizeJsonValue({ a: 1, b: 'x', c: null, d: 1.5, e: true })
+    expect(jsonDigest(flat).hash).toBe(bytesToHex(hashDomainSync('topic', encodeCanonicalJsonCbor(flat))))
+    for (const v of [bigState(3), bigState(200), normalizeJsonValue([[], {}, [[1]], { x: { y: [2.25, -1] } }]), 'scalar', 7, null]) {
+      expect(jsonDigest(v).bytes).toBe(encodeCanonicalJsonCbor(v).length)
+    }
+  })
+
+  it('depend on content only: shared subtrees, copies and key order hash identically', () => {
+    const { shared, copied } = sharedVariant()
+    expect(jsonDigest(shared)).toEqual(jsonDigest(copied))
+    const reordered = Object.fromEntries(Object.entries(copied as Record<string, JsonValue>).reverse())
+    expect(jsonDigest(reordered).hash).toBe(jsonDigest(copied).hash)
+    expect(jsonShape(shared)).toEqual(jsonShape(copied))
+    // Any change anywhere changes the root.
+    const changed = structuredClone(copied) as { members: Record<string, { reader: boolean }> }
+    Object.values(changed.members)[77]!.reader = false
+    expect(jsonDigest(changed as unknown as JsonValue).hash).not.toBe(jsonDigest(copied).hash)
+  })
+})
+
+describe('JSON views across the QuickJS boundary', () => {
+  it('look like deep-frozen plain data to the reducer', async () => {
+    const input = await setup(REDUCER)
+    const state = bigState(300)
+    const res = await new QuickJsSandbox().invoke(input({ state, payload: { kind: 'observe' } }))
+    expect(res).toEqual({
+      ok: true,
+      value: {
+        ok: true,
+        state: {
+          frozen: true, isArray: true, keys: 300, firstKey: '0'.repeat(64), hasOwn: true, inOp: true, sameRead: true,
+          descriptor: false, threw: true, added: true, text: JSON.stringify(state).length, spread: 300, proto: true,
+        },
+      },
+    })
+  })
+
+  it('return untouched state and subtrees as the host objects themselves', async () => {
+    const input = await setup(REDUCER)
+    const sandbox = new QuickJsSandbox()
+    const state = bigState(300) as { members: Record<string, JsonValue> }
+    const same = await sandbox.invoke(input({ state: state as unknown as JsonValue, payload: { kind: 'same' } }))
+    expect(same.ok && (same.value as { state: unknown }).state).toBe(state)
+    const key = Object.keys(state.members)[10]!
+    const put = await sandbox.invoke(input({ state: state as unknown as JsonValue, payload: { kind: 'put', key } }))
+    if (!put.ok) throw new Error(put.code)
+    const next = (put.value as { state: { members: Record<string, JsonValue>; admission: JsonValue } }).state
+    expect(next.admission).toBe((state as unknown as { admission: JsonValue }).admission)
+    const other = Object.keys(state.members)[11]!
+    expect(next.members[other]).toBe(state.members[other])
+    expect(next.members[key]).toEqual({ ...(state.members[key] as object), touched: true })
+    // The rebuilt value is exactly what normalizing a fresh copy would give.
+    expect(next).toEqual(normalizeJsonValue(structuredClone(next)))
+    expect(Object.keys(next.members)).toEqual(Object.keys(next.members).sort())
+  })
+
+  it('give identical results and fuel whether the host state shares subtrees or is a copy', async () => {
+    const input = await setup(REDUCER)
+    const { shared, copied } = sharedVariant()
+    const key = Object.keys((copied as { members: object }).members)[3]!
+    for (const payload of [{ kind: 'observe' }, { kind: 'put', key }, { kind: 'twice' }, { kind: 'same' }] as JsonValue[]) {
+      const a = await new QuickJsSandbox().invoke(input({ state: shared, payload }))
+      const b = await new QuickJsSandbox().invoke(input({ state: copied, payload }))
+      expect(a).toEqual(b)
+      expect(await fuelOf(new QuickJsSandbox(), input({ state: shared, payload }))).toBe(await fuelOf(new QuickJsSandbox(), input({ state: copied, payload })))
+    }
+  })
+
+  it('report invalid outputs exactly as before, counting shared subtrees toward the limits', async () => {
+    const input = await setup(REDUCER)
+    const sandbox = new QuickJsSandbox()
+    const run = (payload: JsonValue, state: JsonValue = bigState(4)) => sandbox.invoke(input({ state, payload }))
+    expect(await run({ kind: 'hole' })).toMatchObject({ ok: false, code: 'vm:invalid_output', detail: expect.stringContaining('undefined array element') })
+    expect(await run({ kind: 'nan' })).toMatchObject({ ok: false, code: 'vm:invalid_output', detail: expect.stringContaining('Non-finite') })
+    expect(await run({ kind: 'class' })).toMatchObject({ ok: false, code: 'vm:invalid_output', detail: expect.stringContaining('Non-plain object') })
+    expect(await run({ kind: 'deep' })).toMatchObject({ ok: false, code: 'vm:invalid_output' })
+    expect(await run({ kind: 'undef' })).toMatchObject({ ok: false, code: 'vm:invalid_output' })
+    // 1,300 members x 7 values: one copy fits the 16,384-value output limit, two references do not.
+    const large = bigState(1_300)
+    expect((await run({ kind: 'same' }, large)).ok).toBe(true)
+    expect(await run({ kind: 'twice' }, large)).toMatchObject({ ok: false, code: 'vm:invalid_output', detail: 'Value exceeds depth/node limits' })
+  })
+
+  it('meter materialized bytes deterministically and end a starved call as vm:fuel_exhausted', async () => {
+    const input = await setup(REDUCER)
+    const state = bigState(2_000)
+    const observe = input({ state, payload: { kind: 'observe' } })
+    const lookup = input({ state, payload: { kind: 'lookup', key: '0'.repeat(64) } })
+    const fuelObserve = await fuelOf(new QuickJsSandbox(), observe)
+    // Reading every member costs more than updating one, and both are repeatable on a fresh sandbox.
+    expect(fuelObserve).toBeGreaterThan(await fuelOf(new QuickJsSandbox(), lookup))
+    expect(await fuelOf(new QuickJsSandbox(), observe)).toBe(fuelObserve)
+    expect(await new QuickJsSandbox().invoke({ ...observe, maxFuel: fuelObserve - 1 })).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
+    expect((await new QuickJsSandbox().invoke({ ...observe, maxFuel: fuelObserve })).ok).toBe(true)
+  })
+
+  it('pass nested ctx.query() results as views, identically with and without the query memo', async () => {
+    const input = await setup(REDUCER)
+    const state = bigState(400)
+    const key = Object.keys((state as { members: object }).members)[5]!
+    const call = input({ state: null, topics: { t: state }, topicBindings: { t: { module: 'app/m' } }, payload: { kind: 'query', key } })
+    const warm = new QuickJsSandbox()
+    const first = await warm.invoke(call)
+    const memoized = await warm.invoke(call)
+    expect(first).toEqual(memoized)
+    expect(first).toEqual({ ok: true, value: { ok: true, state: { member: (state as { members: Record<string, JsonValue> }).members[key]!, count: 400 } } })
+    expect(await fuelOf(warm, call)).toBe(await fuelOf(new QuickJsSandbox(), call))
+  })
+})

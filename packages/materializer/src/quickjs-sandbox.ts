@@ -38,6 +38,8 @@ import {
   WASM_BUILTIN_ID,
   WasmSandbox,
 } from './wasm-sandbox.js'
+import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
+import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 
 export const QUICKJS_RUNTIME_ID = 'quickjs-ng@0.32.0'
@@ -323,7 +325,8 @@ export function openDb(dbRoot = null) {
  * Determinism prelude, evaluated first in every fresh context (before any module body). Its
  * completion value hands the host the intrinsics and two tiny helpers it needs, so the per-call
  * `ctx` object is assembled from host functions without compiling a JS stub per invocation:
- * `[JSON, JSON.parse, JSON.stringify, String, Object.is, makeCtx, finish]`.
+ * `[JSON, JSON.parse, JSON.stringify, String, Object.is, makeCtx, __viewExport, __viewRoot, __viewBind]`
+ * (the JSON view bridge of `vm-json-bridge.ts`).
  */
 const DETERMINISM_PRELUDE = `
 Object.defineProperty(globalThis, 'Date', { value: undefined, writable: false, configurable: false });
@@ -371,35 +374,11 @@ const __reject = (code, detail) => {
   if (detail !== undefined && detail !== null) err.detail = String(detail);
   throw err;
 };
-const __assertDeterministicJson = (val, path) => {
-  if (val === null || val === undefined || typeof val === 'boolean' || typeof val === 'string') return;
-  if (typeof val === 'number') {
-    if (!_isFinite(val)) throw new TypeError('INVALID_STATE: Non-finite number at ' + path);
-    return;
-  }
-  if (typeof val !== 'object') {
-    throw new TypeError('INVALID_STATE: Unsupported value (' + typeof val + ') at ' + path);
-  }
-  if (_isArray(val)) {
-    for (let i = 0; i < val.length; i++) {
-      if (val[i] === undefined) throw new TypeError('INVALID_STATE: undefined array element at ' + path + '[' + i + ']');
-      __assertDeterministicJson(val[i], path + '[' + i + ']');
-    }
-    return;
-  }
-  const proto = _getProto(val);
-  if (proto !== _objProto && proto !== null) {
-    throw new TypeError('INVALID_STATE: Non-plain object (' + (proto && proto.constructor ? proto.constructor.name : 'Object') + ') at ' + path);
-  }
-  for (const k of _keys(val)) {
-    __assertDeterministicJson(val[k], path + '.' + k);
-  }
-};
 const _stringify = JSON.stringify;
+${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, config, logId) => _freeze({ logId, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, config: __deepFreeze(config) }),
-  (out) => { __assertDeterministicJson(out, '$'); return _stringify({ __ok: true, value: out }); },
-  __deepFreeze];
+  (topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, config, logId) => _freeze({ logId, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, config }),
+  __viewExport, __viewRoot, __viewBind];
 `
 
 /** Carries a VM exception out of a host-side coercion so a host `ctx` method can rethrow it unchanged. */
@@ -413,9 +392,10 @@ interface PurityProbe { touched: boolean }
 const NESTED_QUERY_MEMO_MAX = 512
 
 function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string): string {
+  // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   return JSON.stringify([
     depth, input.local === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
-    input.maxMemoryBytes, input.maxFuel, input.imports, input.builtins, input.config ?? null, input.state,
+    input.maxMemoryBytes, input.maxFuel, input.imports, input.builtins, input.config ?? null, jsonDigest(input.state).hash,
   ]) + payloadJson
 }
 
@@ -447,6 +427,8 @@ interface VmCall {
   normalize(baseModuleName: string, requestedName: string): string | { error: Error }
   host(name: string, args: QuickJSHandle[]): QuickJSHandle | void
   member(name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle }
+  /** Fill (or, with a key, one-key lookup) message of a lazy JSON view (`vm-json-bridge.ts`). */
+  view(idH: QuickJSHandle, keyH: QuickJSHandle | undefined): QuickJSHandle
 }
 
 const UNBOUND_CALL: VmCall = {
@@ -455,6 +437,7 @@ const UNBOUND_CALL: VmCall = {
   normalize: () => ({ error: new Error('VM_CALL_UNBOUND') }),
   host: () => { throw new Error('VM_CALL_UNBOUND') },
   member: () => { throw new Error('VM_CALL_UNBOUND') },
+  view: () => { throw new Error('VM_CALL_UNBOUND') },
 }
 
 /** Phase-1 handles of a captured image (they live in the image's memory). */
@@ -463,6 +446,7 @@ interface VmShell {
   readonly hostObj: QuickJSHandle
   readonly intrinsics: readonly QuickJSHandle[]
   readonly members: readonly QuickJSHandle[]
+  readonly viewNode: QuickJSHandle
   readonly entry: QuickJSHandle
   readonly installed: readonly HostBuiltin[]
   /** Module CAS hashes phase 1 resolved. */
@@ -584,7 +568,7 @@ export class QuickJsSandbox {
    * fresh runtime per consensus call, so a hit charges exactly the fuel a cold run would and ends
    * the same way.
    */
-  readonly #nestedQueryMemo = new Map<string, { readonly json: string; readonly fuel: number }>()
+  readonly #nestedQueryMemo = new Map<string, { readonly value: JsonValue; readonly fuel: number }>()
   /** Content-addressed immutable cache: casHash -> parsed chronolog-pkg/v1 manifest or decoded UTF-8 JS source. */
   readonly #moduleCache = new Map<string, DecodedCasModule>()
   readonly #wasmSandbox = new WasmSandbox()
@@ -638,9 +622,9 @@ export class QuickJsSandbox {
   /**
    * Inspect a module CAS node (demand-paging if needed) to check whether it is a pure-WASM package.
    */
-  #rememberNestedQuery(key: string, json: string, fuel: number): void {
+  #rememberNestedQuery(key: string, value: JsonValue, fuel: number): void {
     if (this.#nestedQueryMemo.size >= NESTED_QUERY_MEMO_MAX) this.#nestedQueryMemo.delete(this.#nestedQueryMemo.keys().next().value!)
-    this.#nestedQueryMemo.set(key, { json, fuel })
+    this.#nestedQueryMemo.set(key, { value, fuel })
   }
 
   #inspectCasModuleSync(
@@ -1080,16 +1064,17 @@ export class QuickJsSandbox {
           }
         }
 
-        const queryTopic = (topicName: string, inputJson: string): string => {
+        /** A nested `query()` on a visible topic; the result is a host value (shared, immutable). */
+        const queryTopic = (topicName: string, inputJson: string): JsonValue => {
           if (depth >= 4) throw new Error('TOPIC_QUERY_DEPTH_EXCEEDED')
           if (readPartition === 'public' && !isControlTopic(topicName)) {
-            return 'null'
+            return null
           }
           const rawQueryInput = JSON.parse(inputJson) as unknown
           const topicState: JsonValue = Object.hasOwn(input.topics, topicName) ? input.topics[topicName]! : null
           const binding = input.topicBindings?.[topicName]
           if (binding === undefined) {
-            return JSON.stringify(topicState)
+            return topicState
           }
           const nestedPartition: CasPartition = (readPartition === 'public' || isControlTopic(topicName)) ? 'public' : input.casPartition
           const nestedInput: ReducerInvocationInput = {
@@ -1119,7 +1104,7 @@ export class QuickJsSandbox {
           if (memo !== undefined) {
             perfCount('vm.query.memo')
             fuel.charge(memo.fuel)
-            return memo.json
+            return memo.value
           }
           const fuelBefore = fuel.used
           const purity: PurityProbe = { touched: false }
@@ -1136,45 +1121,44 @@ export class QuickJsSandbox {
           if (fuel.exhausted) throw new FuelExhaustedError()
           if (!nestedRes.ok) {
             if (nestedRes.code === 'vm:missing_method:query') {
-              return JSON.stringify(topicState)
+              return topicState
             }
             throw new Error(`TOPIC_QUERY_FAILED:${nestedRes.code}:${nestedRes.detail ?? ''}`)
           }
-          const json = JSON.stringify(nestedRes.value)
-          if (!purity.touched && missingDep === null && !stack.exhausted && !timedOut) this.#rememberNestedQuery(memoKey, json, fuel.used - fuelBefore)
-          return json
+          if (!purity.touched && missingDep === null && !stack.exhausted && !timedOut) this.#rememberNestedQuery(memoKey, nestedRes.value, fuel.used - fuelBefore)
+          return nestedRes.value
         }
 
         // Verified cross-log sub-state query against a pinned snapshot inside $mounts!
-        const queryMount = (mountName: string, topicName: string, inputJson: string): string => {
+        const queryMount = (mountName: string, topicName: string, inputJson: string): JsonValue => {
           if (depth >= 4) throw new Error('TOPIC_QUERY_DEPTH_EXCEEDED')
           const rawQueryInput = JSON.parse(inputJson) as unknown
           const mountsTopic = input.topics.$mounts
           if (mountsTopic === null || typeof mountsTopic !== 'object' || Array.isArray(mountsTopic)) {
-            return 'null'
+            return null
           }
           const mountsMap = (mountsTopic as Readonly<Record<string, JsonValue>>).mounts
           if (mountsMap === null || typeof mountsMap !== 'object' || Array.isArray(mountsMap)) {
-            return 'null'
+            return null
           }
           const mountRec = (mountsMap as Readonly<Record<string, JsonValue>>)[mountName]
           if (mountRec === null || typeof mountRec !== 'object' || Array.isArray(mountRec)) {
-            return 'null'
+            return null
           }
           const mountedTopics = (mountRec as Readonly<Record<string, JsonValue>>).topics
           if (mountedTopics === null || typeof mountedTopics !== 'object' || Array.isArray(mountedTopics)) {
-            return 'null'
+            return null
           }
           const mt = mountedTopics as Readonly<Record<string, JsonValue>>
           const targetState: JsonValue = Object.hasOwn(mt, topicName) ? mt[topicName]! : null
           const mountedReducersRaw = mt.$reducers
           if (mountedReducersRaw === undefined) {
-            return JSON.stringify(targetState)
+            return targetState
           }
           const mountedReducers = assertValidReducersConfig(mountedReducersRaw)
           const binding = mountedReducers.topics[topicName]
           if (binding === undefined) {
-            return JSON.stringify(targetState)
+            return targetState
           }
           let nestedRes: ReducerInvocationResult
           try {
@@ -1207,11 +1191,11 @@ export class QuickJsSandbox {
           if (fuel.exhausted) throw new FuelExhaustedError()
           if (!nestedRes.ok) {
             if (nestedRes.code === 'vm:missing_method:query') {
-              return JSON.stringify(targetState)
+              return targetState
             }
             throw new Error(`MOUNT_QUERY_FAILED:${nestedRes.code}:${nestedRes.detail ?? ''}`)
           }
-          return JSON.stringify(nestedRes.value)
+          return nestedRes.value
         }
 
         bindFn('sha256', (dataHandle) => {
@@ -1347,7 +1331,7 @@ export class QuickJsSandbox {
               return ids !== undefined && Object.hasOwn(ids, author) ? ids[author]! : null
             },
             topicQueryJson: (topic: string, inputJson: string) => {
-              try { return queryTopic(topic, inputJson) } catch (err) {
+              try { return JSON.stringify(queryTopic(topic, inputJson)) } catch (err) {
                 if (err instanceof MissingDependencyError) throw err
                 return null
               }
@@ -1355,7 +1339,7 @@ export class QuickJsSandbox {
             can: (capability: string, actor: string) => {
               try {
                 const qInput = { kind: 'can', capability, actor, atMs: input.tx?.authorTimestampMs ?? 0 }
-                return JSON.parse(queryTopic('$admission', JSON.stringify(qInput))) === true
+                return queryTopic('$admission', JSON.stringify(qInput)) === true
               } catch (err) {
                 if (err instanceof MissingDependencyError) throw err
                 return false
@@ -1432,12 +1416,14 @@ export class QuickJsSandbox {
         }
 
         // Intrinsics captured after the prelude and before any reducer module body runs (phase 1).
-        let jsonH!: QuickJSHandle, jsonParseH!: QuickJSHandle, jsonStringifyH!: QuickJSHandle, stringH!: QuickJSHandle
-        let objectIsH!: QuickJSHandle, makeCtxH!: QuickJSHandle, finishH!: QuickJSHandle, deepFreezeH!: QuickJSHandle
-        /** `JSON.parse(text)` in the VM; the result (or the VM exception) is owned by the caller. */
-        const vmParse = (text: string) => {
-          const textH = ctx.newString(text)
-          try { return ctx.callFunction(jsonParseH, jsonH, textH) } finally { textH.dispose() }
+        let jsonH!: QuickJSHandle, jsonStringifyH!: QuickJSHandle, stringH!: QuickJSHandle
+        let objectIsH!: QuickJSHandle, makeCtxH!: QuickJSHandle, exportH!: QuickJSHandle, viewRootH!: QuickJSHandle
+        /** Host half of the JSON view bridge for this invocation (`vm-json-bridge.ts`). */
+        const bridge = new JsonBridge(units => fuel.charge(units))
+        /** The VM view of a host JSON value; the result (or the VM exception) is owned by the caller. */
+        const vmView = (value: JsonValue) => {
+          const textH = ctx.newString(bridge.root(value))
+          try { return ctx.callFunction(viewRootH, ctx.undefined, textH) } finally { textH.dispose() }
         }
         /** `String(value)` in the VM, read back as a host string (rethrows the VM exception unchanged). */
         const vmString = (valueH: QuickJSHandle | undefined): string => {
@@ -1476,14 +1462,9 @@ export class QuickJsSandbox {
         const readTopicCached = (key: string): QuickJSHandle => {
           let cached = topicCache.get(key)
           if (cached === undefined) {
-            const text = JSON.stringify(Object.hasOwn(input.topics, key) ? input.topics[key]! : null)
-            chargeBytes(text.length)
-            const res = vmParse(text)
+            const res = vmView(Object.hasOwn(input.topics, key) ? input.topics[key]! : null)
             if (res.error) throw new VmThrow(res.error)
-            const frozen = ctx.callFunction(deepFreezeH, ctx.undefined, res.value)
-            res.value.dispose()
-            if (frozen.error) throw new VmThrow(frozen.error)
-            cached = own(frozen.value)
+            cached = own(res.value)
             topicCache.set(key, cached)
           }
           return cached
@@ -1495,7 +1476,7 @@ export class QuickJsSandbox {
         ctxMethod('topic', (nameH) => readTopicCached(vmString(nameH)).dup())
         ctxMethod('query', (nameH, inputH) => {
           const name = vmString(nameH)
-          return vmParse(queryTopic(name, vmStringifyInput(inputH)))
+          return vmView(queryTopic(name, vmStringifyInput(inputH)))
         })
         // ctx.can(capability, actor = tx.author): the shared capability grammar (see std/admission.ts parseCapability).
         ctxMethod('can', (capH, actorH) => {
@@ -1510,7 +1491,7 @@ export class QuickJsSandbox {
             atMs: input.tx?.authorTimestampMs ?? 0,
           }
           try {
-            return JSON.parse(queryTopic('$admission', JSON.stringify(qInput))) === true ? ctx.true : ctx.false
+            return queryTopic('$admission', JSON.stringify(qInput)) === true ? ctx.true : ctx.false
           } catch (err) {
             if (err instanceof MissingDependencyError) throw err
             return ctx.false
@@ -1529,7 +1510,7 @@ export class QuickJsSandbox {
         ctxMethod('mountQuery', (nameH, topicH, inputH) => {
           const name = vmString(nameH)
           const topic = vmString(topicH)
-          return vmParse(queryMount(name, topic, vmStringifyInput(inputH)))
+          return vmView(queryMount(name, topic, vmStringifyInput(inputH)))
         })
         ctxMethod('opOutcome', (opIdH) => {
           const key = vmString(opIdH)
@@ -1548,10 +1529,23 @@ export class QuickJsSandbox {
           const ids = input.authorLastOpIds
           return key.length > 0 && ids !== undefined && Object.hasOwn(ids, key) ? ctx.newString(ids[key]!) : ctx.null
         })
-        cell.call = { interrupt, load, normalize, host: callHost, member: callMember }
+        // Lazy view fills read only this invocation's arguments: neither phase-1 dirt nor impurity.
+        const callView = (idH: QuickJSHandle, keyH: QuickJSHandle | undefined): QuickJSHandle => {
+          if (missingDep !== null) throw missingDep
+          if (stack.exhausted) throw new StackExhaustedSignal()
+          try {
+            const id = ctx.getNumber(idH)
+            return ctx.newString(keyH === undefined ? bridge.node(id) : bridge.key(id, ctx.getString(keyH)))
+          } catch (err) {
+            if (isHostStackOverflow(err)) stack.exhausted = true
+            throw err
+          }
+        }
+        cell.call = { interrupt, load, normalize, host: callHost, member: callMember, view: callView }
 
         // Phase 1: built here (then captured when it ran in an image slot), or restored from `image`.
         let members: readonly QuickJSHandle[]
+        let viewNode: QuickJSHandle
         let entry: QuickJSHandle
         if (image === undefined) {
           const fuelBefore = fuel.used
@@ -1560,9 +1554,13 @@ export class QuickJsSandbox {
           const preludeOut = own(preludeRes.value)
           hostObj = own(ctx.newObject())
           ctx.setProp(ctx.global, '__chronologHost', hostObj)
-          const intrinsics = Array.from({ length: 8 }, (_, i) => own(ctx.getProp(preludeOut, i)))
-          ;[jsonH, jsonParseH, jsonStringifyH, stringH, objectIsH, makeCtxH, finishH, deepFreezeH] = intrinsics as [QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle]
+          const intrinsics = Array.from({ length: 9 }, (_, i) => own(ctx.getProp(preludeOut, i)))
+          ;[jsonH, , jsonStringifyH, stringH, objectIsH, makeCtxH, exportH, viewRootH] = intrinsics as [QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle]
           members = CTX_MEMBER_NAMES.map(name => own(ctx.newFunction(name, (...args) => cell.call.member(name, args))))
+          viewNode = own(ctx.newFunction('node', (idH, keyH) => cell.call.view(idH, keyH)))
+          const bound = ctx.callFunction(intrinsics[8]!, ctx.undefined, viewNode)
+          if (bound.error) { bound.error.dispose(); return preludeFailure() }
+          bound.value.dispose()
 
           // Load entry module (triggers 2-arg scoped normalizer + Import Map loading)
           const loadRes = ctx.evalCode(
@@ -1589,6 +1587,7 @@ export class QuickJsSandbox {
               hostObj,
               intrinsics,
               members,
+              viewNode,
               entry,
               installed: Object.freeze([...installed]),
               modules: Object.freeze([...modules]),
@@ -1604,21 +1603,22 @@ export class QuickJsSandbox {
           }
           if (purity !== undefined && shell.installed.some(b => b !== 'chronolog:crypto')) purity.touched = true
           hostObj = shell.hostObj
-          ;[jsonH, jsonParseH, jsonStringifyH, stringH, objectIsH, makeCtxH, finishH, deepFreezeH] = shell.intrinsics as [QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle]
+          ;[jsonH, , jsonStringifyH, stringH, objectIsH, makeCtxH, exportH, viewRootH] = shell.intrinsics as [QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle]
           members = shell.members
+          viewNode = shell.viewNode
           entry = shell.entry
         }
 
         // Phase 2.
-        const configRes = vmParse(JSON.stringify(input.config ?? null))
+        const configRes = vmView(input.config ?? null)
         if (configRes.error) { configRes.error.dispose(); return preludeFailure() }
         const ctxMembers: QuickJSHandle[] = [...members, own(configRes.value), input.logId === null ? ctx.null : own(ctx.newString(input.logId))]
         const ctxRes = ctx.callFunction(makeCtxH, ctx.undefined, ...ctxMembers)
         if (ctxRes.error) { ctxRes.error.dispose(); return preludeFailure() }
         const ctxObj = own(ctxRes.value)
 
-        // Run: `const fn = target && target[method]; fn(...args)`; output is
-        // `JSON.stringify({ __ok: true, value: out })`, exactly as before.
+        // Run: `const fn = target && target[method]; fn(...args)` with every argument a frozen JSON
+        // view; the result leaves through `__viewExport` (views cross back as ids).
         const runResult = ((): { kind: 'missing' } | { kind: 'error'; error: QuickJSHandle } | { kind: 'ok'; json: string } => {
           const target = own(ctx.getProp(entry, 'default'))
           const targetType = ctx.typeof(target)
@@ -1641,24 +1641,23 @@ export class QuickJsSandbox {
                   (input.payload !== null && typeof input.payload === 'object' && !Array.isArray(input.payload) ? (input.payload as Record<string, JsonValue>).after ?? null : null),
                   txJson(input),
                 ]
-              : input.method === 'onConflict' ? [input.state, txJson(input), input.conflict ?? null]
+              : input.method === 'onConflict' ? [input.state, txJson(input), (input.conflict ?? null) as JsonValue]
                 : input.method === 'query' || input.method === 'admit' ? [input.state, input.payload]
                   : input.method === 'derive' ? [input.payload]
                     : [input.state]
-          const argsRes = vmParse(JSON.stringify(argsJson))
-          if (argsRes.error) return { kind: 'error', error: argsRes.error }
-          const argsArr = own(argsRes.value)
-          const freezeRes = ctx.callFunction(deepFreezeH, ctx.undefined, argsArr)
-          if (freezeRes.error) return { kind: 'error', error: freezeRes.error }
-          freezeRes.value.dispose()
-          const args = argsJson.map((_, i) => own(ctx.getProp(argsArr, i)))
+          const args: QuickJSHandle[] = []
+          for (const value of argsJson) {
+            const argRes = vmView(value)
+            if (argRes.error) return { kind: 'error', error: argRes.error }
+            args.push(own(argRes.value))
+          }
           // ctx position: 3 for verify(before, after, tx, ctx), 1 for derive/describe, 2 for reduce/authorize/onConflict/query/admit.
           const ctxIndex = input.method === 'verify' ? 3 : input.method === 'derive' || input.method === 'describe' ? 1 : 2
           args.splice(ctxIndex, 0, ctxObj)
           const callRes = ctx.callFunction(fnRes, ctx.undefined, ...args)
           if (callRes.error) return { kind: 'error', error: callRes.error }
           const out = own(callRes.value)
-          const strRes = ctx.callFunction(finishH, ctx.undefined, out)
+          const strRes = ctx.callFunction(exportH, ctx.undefined, out)
           if (strRes.error) return { kind: 'error', error: strRes.error }
           const json = ctx.getString(strRes.value)
           strRes.value.dispose()
@@ -1703,16 +1702,19 @@ export class QuickJsSandbox {
           return { ok: false, code: `vm:missing_method:${input.method}` }
         }
 
-        const parsed = JSON.parse(runResult.json) as { __ok?: boolean; value?: unknown }
+        let value: JsonValue
         try {
-          const normalized = normalizeJsonValue(parsed.value)
-          return { ok: true, value: normalized }
+          value = bridge.import(runResult.json)
         } catch (err) {
+          if (err instanceof FuelExhaustedError) return { ok: false, code: 'vm:fuel_exhausted' }
           return { ok: false, code: 'vm:invalid_output', detail: err instanceof Error ? err.message : String(err) }
         }
+        return { ok: true, value }
       } catch (err) {
         // A host-native overflow escaping a QuickJS call unwound its WASM frames without cleanup.
         if (isHostStackOverflow(err)) stack.corrupted = true
+        // The transfer meter ran out while the host exposed an argument (outside any VM callback).
+        if (err instanceof FuelExhaustedError && fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
         throw err
       } finally {
         for (const db of openDbs.values()) { try { db.close() } catch { /* ignore */ } }

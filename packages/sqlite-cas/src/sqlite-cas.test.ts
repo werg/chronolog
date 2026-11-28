@@ -256,11 +256,11 @@ describe('sqlite-cas.wasm + RLS', () => {
           },
         },
         $admission: {
-          members: [
-            { publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true },
-            { publicKey: aliceHex, reader: true, writer: true, administrator: false, publisher: false },
-            { publicKey: bobHex, reader: true, writer: true, administrator: false, publisher: false },
-          ],
+          members: {
+            [adminHex]: { publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true },
+            [aliceHex]: { publicKey: aliceHex, reader: true, writer: true, administrator: false, publisher: false },
+            [bobHex]: { publicKey: bobHex, reader: true, writer: true, administrator: false, publisher: false },
+          },
         },
         sql: null,
       },

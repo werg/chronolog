@@ -276,7 +276,7 @@ describe('Reusable WinterCG CAS Mirror, Trusted Derivation Caching & Blind-Host 
     // Verify native admission + subject embedded without post-hoc re-encode!
     const initPerms = genesis.genesis.initialTopics.$admission as Record<string, unknown>
     expect((initPerms.admission as Record<string, unknown>).mode).toBe('attested')
-    expect(((initPerms.members as Record<string, unknown>[])[0])?.subject).toBe('device')
+    expect(Object.values(initPerms.members as Record<string, Record<string, unknown>>)[0]?.subject).toBe('device')
 
     const session = await createApplicationSession({
       device: owner.device,

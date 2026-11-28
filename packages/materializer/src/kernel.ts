@@ -27,6 +27,7 @@ import {
   type ReducersConfig,
 } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
+import { jsonDigest } from './json-tree.js'
 import type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
 import {
@@ -374,13 +375,12 @@ function hashSeenOpsSet(seen: Iterable<string>, cas: ContentAddressedStore, part
   return cas.putSync(bytes, [], partition)
 }
 
-/** Content hash of one topic state (domain 'state' over its canonical CBOR). */
-function hashTopicBytes(encoded: Uint8Array): string {
-  return bytesToHex(hashDomainSync('topic', encoded))
-}
-
+/**
+ * Content hash of one topic state: the Merkle hash of `json-tree.ts` (domain `topic`), memoized
+ * per container so a new state costs only its new containers.
+ */
 function topicHashOf(value: JsonValue): string {
-  return hashTopicBytes(encodeCanonicalJsonCbor(value))
+  return jsonDigest(value).hash
 }
 
 /**
@@ -1856,15 +1856,15 @@ export class TopicKernel {
         }
       }
       const nextTopicState: JsonValue = outRec.state === undefined ? null : outRec.state
-      const encodedTopic = encodeCanonicalJsonCbor(nextTopicState)
-      if (encodedTopic.length > this.genesis.limits.maxTopicStateBytes) return { kind: 'rejected', code: 'limit:max_topic_state_bytes' }
+      const digest = jsonDigest(nextTopicState)
+      if (digest.bytes > this.genesis.limits.maxTopicStateBytes) return { kind: 'rejected', code: 'limit:max_topic_state_bytes' }
       if (update.topic === '$reducers') {
         try { assertValidReducersConfig(nextTopicState) } catch (err) {
           return { kind: 'rejected', code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err) }
         }
       }
       workingTopics[update.topic] = nextTopicState
-      workingHashes.set(update.topic, hashTopicBytes(encodedTopic))
+      workingHashes.set(update.topic, digest.hash)
       if (Array.isArray(outRec.events)) {
         for (const rawEv of outRec.events as readonly JsonValue[]) {
           if (rawEv === null || typeof rawEv !== 'object' || Array.isArray(rawEv)) continue
@@ -2048,13 +2048,14 @@ export class TopicKernel {
       throw new Error(`KERNEL_QUERY_FAILED:${res.code}:${res.detail ?? ''}`)
     }
     if (cacheKey !== null && this.#topics === sourceTopics) {
-      this.#queryCache.set(cacheKey, structuredClone(res.value))
+      this.#queryCache.set(cacheKey, res.value)
       if (this.#queryCache.size > 256) {
         const oldest = this.#queryCache.keys().next().value
         if (oldest !== undefined) this.#queryCache.delete(oldest)
       }
     }
-    return res.value
+    // Results share immutable subtrees with kernel state: callers always get a private copy.
+    return structuredClone(res.value)
   }
 
   /**
