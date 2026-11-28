@@ -131,7 +131,10 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
     // Both scopes run concurrently when this device already reads; a device that becomes a reader
     // through the control round reconciles the mailbox after it.
     const early = reader() ? reconcileScope('private') : undefined
-    const control = await reconcileScope('public').finally(() => early?.catch(() => undefined))
+    // Mark the concurrent mailbox round handled now: if it fails before the control round
+    // settles it must not surface as an unhandled rejection. `await early` still rethrows.
+    early?.catch(() => undefined)
+    const control = await reconcileScope('public')
     const mailbox = early !== undefined ? await early : reader() ? await reconcileScope('private') : undefined
     return last = { control, ...(mailbox === undefined ? {} : { mailbox }) }
   }

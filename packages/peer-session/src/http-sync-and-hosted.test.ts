@@ -286,6 +286,35 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
     }
   })
 
+  it('a mailbox round that fails while the control round is still in flight never becomes an unhandled rejection', async () => {
+    const dev = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const created = await createLogGenesis({
+      creator: { publicKey: dev.identity.publicKey, wrapKey: dev.wrapKey.publicKey, reader: true, writer: true, administrator: true },
+      privateLog: true,
+      imports: { 'app/notes': `export default { reduce(state, tx) { return { ok: true, state: tx.payload }; }, query(state) { return state; } };` },
+      topics: { notes: { module: 'app/notes' } },
+    })
+    const session = await createApplicationSession({ device: dev, genesis: created.genesisBytes, casNodes: created.casNodes,
+      epochKeys: new Map([[0, created.epoch0Key!]]) })
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    const fetch503: typeof fetch = async input => {
+      const url = String(input instanceof Request ? input.url : input)
+      if (url.endsWith('/sync/control')) await new Promise(resolve => setTimeout(resolve, 50))
+      return new Response('busy', { status: 503 })
+    }
+    const link = connectHttpSync(session, { baseUrl: 'https://host.test/p', fetch: fetch503, intervalMs: 0 })
+    try {
+      await expect(link.synchronize()).rejects.toThrow(/HTTP_SYNC_FAILED:503/)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      link.close(); await session.close(); await dev.close?.()
+    }
+  })
+
   it('settles one new fact on either side in exactly one request (optimistic push and reply)', async () => {
     const control = new Map<string, Uint8Array>()
     const store: BlindSyncStore = {
