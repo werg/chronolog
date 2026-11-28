@@ -79,6 +79,17 @@ export interface SessionStatus {
   readonly connectionRevision?: number
   readonly pendingOperations: number
   readonly materializationError: string | null
+  /**
+   * Snapshot bundles a replay disproved (latest 8): each names its `sealer` and frontier. The
+   * bundle was discarded, the state re-derived from ops, and it is never adopted again.
+   */
+  readonly snapshotRejections?: readonly {
+    readonly kind: 'snapshot_rejected'
+    readonly sealer: string
+    readonly frontier: { readonly opCount: number; readonly maxTimestampMs: string; readonly stateRoot: string; readonly historyDigest: string }
+    readonly reason: 'replay_mismatch'
+    readonly trusted: boolean
+  }[]
 }
 
 export interface WaitOptions {

@@ -2032,7 +2032,18 @@ export class TopicKernel {
    * Time-travel materialization: reconstructs the exact coherent state at a specific opId
    * or at/before a timestamp without mutating live kernel state.
    */
-  async materializeAt(
+  materializeAt(
+    target: { readonly opId: string } | { readonly atTimestampMs: bigint },
+  ): Promise<{
+    readonly revision: KernelRevision
+    readonly topics: Readonly<Record<string, JsonValue>>
+    readonly orderLength: number
+    readonly targetOpId: string | null
+  }> {
+    return this.#exclusive(() => this.#materializeAtNow(target))
+  }
+
+  async #materializeAtNow(
     target: { readonly opId: string } | { readonly atTimestampMs: bigint },
   ): Promise<{
     readonly revision: KernelRevision

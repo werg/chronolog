@@ -106,6 +106,18 @@ The seal (Ed25519 over the header and the body hash) binds the sealer and reject
 - `paths[topic][dotPath] = 'frozen' | 'append-only'` locks a JSON subtree forever (auto-sealing `reducers[topic]` by default unless `allowMutableReducer: true` is specified).
 - On private logs `$seals.paths` may only name `$*` topics (`seal:private_path_public`). Path seals of application topics live in the encrypted topic `chronolog.seals.<group>` of the topic's key group (`chronolog/seals:privateSeals`, which must be bound to that group). The kernel enforces them exactly like `$seals.paths` (monotonic, `frozen` / `append-only`), but only inside that group's partition and only for that group's topics (`seal:private_path_foreign_group`), so the blind host never sees private topic paths.
 
+### Snapshot trust
+
+`snapshotTrust` decides whose snapshot bundles (§4) a replica adopts without replaying the ops they cover. It is set at genesis (`createLogGenesis({ snapshotTrust })`) and changed by an administrator's `setSnapshotTrust { mode }`, a last-writer-wins register in canonical order on every preset; `query('$admission', { kind: 'snapshotTrust' })` reads it (`verify` when unset).
+
+- `verify` (default): another device's bundle is adopted provisionally and serves reads at once; a background replay of the covered ops verifies it once they are held.
+- `administrators`: a bundle sealed by a member who was an administrator at the bundle's frontier is trusted for the ops it covers, with no replay; ops after the frontier materialize normally. `session.auditSnapshot()` can still replay the covered ops later.
+- `none`: another device's bundle is never adopted; the replica replays its ops before reads (high assurance). Its own sealed local cache is still used.
+
+The decision is made from the bundle header (`sealer`, frontier) checked against the replica's own `$admission` (its control replay of verified public ops, at the frontier's time), never from bundle or host state. A replay that does not reproduce a bundle's roots discards it, re-derives from ops (live views re-publish), reports `{ kind: 'snapshot_rejected', sealer, frontier, reason: 'replay_mismatch', trusted }` in `status.snapshotRejections`, and the replica never adopts that sealer's bundle for that frontier again.
+
+**Trade-off.** Trusting administrators' snapshots means trusting them not to forge state, including content attributed to other authors: an administrator can seal any topic state, which it could not produce with signed ops alone (every op names and is signed by its author). Under `verify` and `none` a snapshot can never put content in another author's name; under `administrators` only an audit (or a later full replay) detects such a forgery.
+
 ### Attested policy, roles and invites
 
 The attested policy of `chronolog/admission:attestedAdmission`, `$admission.admission`, holds `hostKey`, `mode` (`attested` | `strict`), `accounts`, `grant` (owner grant), `agentGrant`, `invites`, `removed` and `groupPolicy`. It is written whole only at genesis. Afterwards each field has its own administrator action, evaluated over the merged state in canonical order:

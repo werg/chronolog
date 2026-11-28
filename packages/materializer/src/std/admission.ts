@@ -9,7 +9,7 @@
  * - `admit(state, { logId, ops, evidence, pinnedFrontier }, ctx)`: pure read-only history
  *   admission over candidate operations and external evidence (checkpoints, quorum seals,
  *   fraud proofs, Merkle/L1 anchors, surgical descent checkpoints).
- * - `query(state, input, ctx)`: universal `{ kind: 'can' | 'roster' | 'signals' | 'schedule' | 'guardians' }` API
+ * - `query(state, input, ctx)`: universal `{ kind: 'can' | 'roster' | 'signals' | 'schedule' | 'snapshotTrust' | 'guardians' }` API
  *   (`{ kind: 'signals', author }` resolves the first-match signal rules that apply to one author).
  *
  * All three presets (`attestedAdmission`, `openAdmission`, `multisigAdmission`) are built by
@@ -449,7 +449,24 @@ function evaluateHistoryAdmission(schedule, members, input) {
   };
 }
 
+const SNAPSHOT_TRUST_MODES = ['verify', 'administrators', 'none'];
+
+/** The log's snapshot trust policy (CRDT contract §4): 'verify' unless set otherwise. */
+function snapshotTrustOf(cur) {
+  return SNAPSHOT_TRUST_MODES.includes(cur.snapshotTrust) ? cur.snapshotTrust : 'verify';
+}
+
 function applyCommonAdminControlActions(cur, input, tx) {
+  // Single-valued register, last writer wins in canonical order.
+  if (input.action === 'setSnapshotTrust') {
+    if (!SNAPSHOT_TRUST_MODES.includes(input.mode)) return { ok: false, code: 'invalid_snapshot_trust' };
+    return {
+      ok: true,
+      state: { ...cur, snapshotTrust: input.mode },
+      events: [{ topic: '$admission.snapshot_trust_set', payload: { mode: input.mode } }],
+    };
+  }
+
   if (input.action === 'schedulePolicy') {
     if (!validHistoryPolicy(input.policy)) return { ok: false, code: 'invalid_admission_policy' };
     const schedule = normalizeSchedule(cur.schedule);
@@ -956,6 +973,7 @@ export function defineAdmission(model) {
           return { rules: resolveSignalRules(rules, input.author, (capability, actor) => canOf(cur, members, capability, actor, { atMs })) };
         }
         if (input.kind === 'schedule') return normalizeSchedule(cur.schedule);
+        if (input.kind === 'snapshotTrust') return snapshotTrustOf(cur);
         if (input.kind === 'guardians') return { guardians: cur.guardians ?? null, recoveryRequests: cur.recoveryRequests ?? {} };
         if (input.publicKey) return members.find(m => m.publicKey === input.publicKey) || null;
       }

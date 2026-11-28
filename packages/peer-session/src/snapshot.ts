@@ -3,14 +3,20 @@
  * (snapshot-codec.ts) — peer `snapshot` messages, host-cached `materializedSnapshot`, checkpoint
  * bootstrap and the replica's own sealed materialized cache — plus bundle export.
  *
- * Trust has two states, decided from the bundle alone:
+ * Trust is decided from the bundle header and this replica's own `$admission` (its control replay,
+ * never state from the bundle or the host), under the log's `snapshotTrust` policy:
  * - verified: the bundle was sealed by this device (its own cache, a host-cached bundle it
  *   produced, a checkpoint the caller handed it), or its embedded checkpoint evidence is verified
  *   by the log's `$admission` policy and attests exactly the bundle's frontier;
- * - provisional: anything else. The state serves reads at once but is never persisted,
- *   re-exported or used for control decisions until replaying the covered ops reproduces it (or
- *   replaces it). That replay runs in the background once every covered op is held
- *   (`settlement` / `replayProvisional` / `commitSettlement`), never ahead of a read.
+ * - trusted (`snapshotTrust: 'administrators'`): sealed by a member who was an administrator at the
+ *   bundle's frontier. Used like a verified bundle, with no replay of the ops it covers; an
+ *   `audit` can still replay them later;
+ * - provisional (`verify`, the default): anything else. The state serves reads at once but is
+ *   never persisted, re-exported or used for control decisions until replaying the covered ops
+ *   reproduces it (or replaces it). That replay runs in the background once every covered op is
+ *   held (`settlement` / `replayProvisional` / `commitSettlement`), never ahead of a read.
+ * Under `snapshotTrust: 'none'` another device's bundle is never adopted. A bundle a replay
+ * disproved is discarded, reported (`SnapshotRejection`) and never adopted again.
  */
 import { compareOperationOrder } from '@chronolog/protocol'
 import {
@@ -54,6 +60,8 @@ export interface SessionSnapshotsOptions {
   readonly upgradeKernelForSqlite: (reducers: unknown) => Promise<void>
   /** Private full replica: the blind kernel folding every public op this replica verified. */
   readonly controlKernel: () => TopicKernel | null
+  /** A forged bundle was detected and discarded. */
+  readonly onRejected: (rejection: SnapshotRejection) => void
   readonly admission: () => AdmissionDecision
   readonly defaultKey: (epoch: number) => Uint8Array | undefined
   readonly currentDefaultEpoch: () => number
@@ -63,16 +71,34 @@ export interface SessionSnapshotsOptions {
 }
 
 interface Provisional {
+  readonly sealer: string
   readonly stateRoot: string
   readonly historyDigest: string
+  readonly frontierMaxTimestampMs: bigint
   readonly opIds: readonly string[]
 }
 
-/** A provisional frontier ready to be verified, with the covered ops in canonical order. */
+/** A provisional (or trusted, when audited) frontier ready to be verified, with its covered ops. */
 export interface SnapshotSettlement {
   readonly pending: Provisional
   readonly inputs: readonly KernelOperationInput[]
 }
+
+/** `$admission.snapshotTrust` (CRDT contract §4). */
+export type SnapshotTrustMode = 'verify' | 'administrators' | 'none'
+
+/** A bundle whose state the replay of its covered ops did not reproduce (`snapshot_rejected`). */
+export interface SnapshotRejection {
+  readonly kind: 'snapshot_rejected'
+  /** Device that sealed the bundle (its header's `sealer`). */
+  readonly sealer: string
+  readonly frontier: { readonly opCount: number; readonly maxTimestampMs: string; readonly stateRoot: string; readonly historyDigest: string }
+  readonly reason: 'replay_mismatch'
+  /** Whether the bundle had been trusted without replay (`administrators`) and was caught by an audit. */
+  readonly trusted: boolean
+}
+
+const rejectionKey = (sealer: string, stateRoot: string, historyDigest: string): string => `${sealer}\0${stateRoot}\0${historyDigest}`
 
 export class SessionSnapshots {
   readonly #o: SessionSnapshotsOptions
@@ -82,6 +108,11 @@ export class SessionSnapshots {
   /** The replica's own sealed cache, waiting for the ops of its suffix. */
   #pendingCache: KernelMaterializedCache | null = null
   #provisional: Provisional | null = null
+  /** Frontier trusted without replay (`administrators`); `audit()` can still verify it. */
+  #trusted: Provisional | null = null
+  /** Bundles (sealer, roots) a replay disproved: never adopted again. */
+  readonly #rejectedBundles = new Set<string>()
+  readonly #rejections: SnapshotRejection[] = []
   #rejected = 0
   #cacheHits = 0
   #lastPersistedDigest = ''
@@ -91,12 +122,16 @@ export class SessionSnapshots {
   constructor(options: SessionSnapshotsOptions) { this.#o = options }
 
   get provisional(): boolean { return this.#provisional !== null }
+  /** True while the state rests on a bundle trusted without replay (`snapshotTrust: 'administrators'`). */
+  get trusted(): boolean { return this.#trusted !== null }
   get rejected(): number { return this.#rejected }
+  /** The latest rejections (at most 8), oldest first. */
+  get rejections(): readonly SnapshotRejection[] { return this.#rejections }
   get cacheHits(): number { return this.#cacheHits }
   get lastPersistedDigest(): string { return this.#lastPersistedDigest }
 
-  /** Forget the provisional frontier (the kernel it rested on was replaced). */
-  dropProvisional(): void { this.#provisional = null }
+  /** Forget the provisional / trusted frontier (the kernel it rested on was replaced). */
+  dropProvisional(): void { this.#provisional = null; this.#trusted = null }
 
   stageBytes(bytes: Uint8Array): void { this.#pendingBytes = bytes.slice() }
 
@@ -165,14 +200,58 @@ export class SessionSnapshots {
     const { cache, casNodes, header } = bundle
     const opIds = [...cache.frontierOpIds, ...cache.orderOpIds]
     if (options.force !== true && opIds.length <= this.#o.kernel().revision('local').orderLength) return false
+    if (header !== undefined && this.#rejectedBundles.has(rejectionKey(header.sealer, cache.stateRoot, cache.historyDigest))) return false
+    // Trust comes from this replica's own state (its control replay, or what it materialized
+    // itself before this adoption), never from the bundle or the host.
+    let trust: 'verified' | 'trusted' | 'provisional' = 'verified'
+    if (header !== undefined && !await this.#verified(header)) {
+      const policy = await this.#trustPolicy()
+      if (policy === 'none') return false
+      trust = policy === 'administrators' && await this.#wasAdministrator(header.sealer, BigInt(cache.frontierMaxTimestampMs ?? 0n))
+        ? 'trusted'
+        : 'provisional'
+    }
     if (casNodes.length > 0) await this.#o.cas.putManyVerified(casNodes)
     await this.#o.upgradeKernelForSqlite(cache.topics.$reducers)
-    // No header: checkpoint state the caller vouched for, sealed here.
-    const verified = header === undefined || await this.#verified(header)
     if (!await this.#o.kernel().restoreSnapshotFrontier(cache)) return false
     this.#cacheHits++
-    this.#provisional = verified ? null : { stateRoot: cache.stateRoot, historyDigest: cache.historyDigest, opIds }
+    const frontier: Provisional = {
+      sealer: header?.sealer ?? this.#o.identity.publicKey,
+      stateRoot: cache.stateRoot,
+      historyDigest: cache.historyDigest,
+      frontierMaxTimestampMs: BigInt(cache.frontierMaxTimestampMs ?? 0n),
+      opIds,
+    }
+    this.#provisional = trust === 'provisional' ? frontier : null
+    this.#trusted = trust === 'trusted' ? frontier : null
     return true
+  }
+
+  /** The kernel holding state this replica verified itself (read before a bundle is restored). */
+  #ownKernel(): TopicKernel {
+    return this.#o.controlKernel() ?? this.#o.kernel()
+  }
+
+  async #trustPolicy(): Promise<SnapshotTrustMode> {
+    try {
+      const mode = await this.#ownKernel().query('$admission', { kind: 'snapshotTrust' })
+      return mode === 'administrators' || mode === 'none' ? mode : 'verify'
+    } catch {
+      return 'verify'
+    }
+  }
+
+  /** Was `sealer` an administrator at the bundle's frontier (by this replica's own `$admission`)? */
+  async #wasAdministrator(sealer: string, atMs: bigint): Promise<boolean> {
+    const kernel = this.#ownKernel()
+    const input = { kind: 'can', capability: 'administrator', actor: sealer, atMs: Number(atMs) }
+    try {
+      return (await kernel.queryAt('$admission', input, { atTimestampMs: atMs })).value === true
+    } catch {
+      // History before a restored frontier is not replayable: judge by current state (a member
+      // removed since is then not trusted, which only costs a replay).
+      try { return await kernel.query('$admission', input) === true } catch { return false }
+    }
   }
 
   /**
@@ -234,7 +313,15 @@ export class SessionSnapshots {
    * Settlement never blocks reads: the adopted state serves them while `replayProvisional` runs.
    */
   settlement(all: ReadonlyMap<string, KernelOperationInput>): SnapshotSettlement | null {
-    const pending = this.#provisional
+    return this.#job(this.#provisional, all)
+  }
+
+  /** The audit of a frontier trusted without replay, once its covered ops are held. Null otherwise. */
+  auditJob(all: ReadonlyMap<string, KernelOperationInput>): SnapshotSettlement | null {
+    return this.#job(this.#trusted, all)
+  }
+
+  #job(pending: Provisional | null, all: ReadonlyMap<string, KernelOperationInput>): SnapshotSettlement | null {
     if (pending === null || all.size < pending.opIds.length) return null
     const inputs: KernelOperationInput[] = []
     for (const id of pending.opIds) {
@@ -268,11 +355,34 @@ export class SessionSnapshots {
    * the frontier was replaced meanwhile.
    */
   commitSettlement(job: SnapshotSettlement, verifier: TopicKernel): boolean {
-    if (this.#provisional !== job.pending) { verifier.dispose(); return false }
+    const audit = this.#trusted === job.pending
+    if (!audit && this.#provisional !== job.pending) { verifier.dispose(); return false }
     const rev = verifier.revision('local')
-    if (rev.stateRoot !== job.pending.stateRoot || rev.historyDigest !== job.pending.historyDigest) this.#rejected++
+    const forged = rev.stateRoot !== job.pending.stateRoot || rev.historyDigest !== job.pending.historyDigest
+    if (forged) this.#reject(job.pending, audit)
+    if (audit && !forged) {
+      // The trusted state is confirmed; keep serving it.
+      this.#trusted = null
+      verifier.dispose()
+      return false
+    }
     this.#o.replaceKernel(verifier)
     return true
+  }
+
+  #reject(pending: Provisional, trusted: boolean): void {
+    this.#rejected++
+    this.#rejectedBundles.add(rejectionKey(pending.sealer, pending.stateRoot, pending.historyDigest))
+    const rejection: SnapshotRejection = {
+      kind: 'snapshot_rejected',
+      sealer: pending.sealer,
+      frontier: { opCount: pending.opIds.length, maxTimestampMs: pending.frontierMaxTimestampMs.toString(), stateRoot: pending.stateRoot, historyDigest: pending.historyDigest },
+      reason: 'replay_mismatch',
+      trusted,
+    }
+    this.#rejections.push(rejection)
+    if (this.#rejections.length > 8) this.#rejections.shift()
+    try { this.#o.onRejected(rejection) } catch { /* observer */ }
   }
 
   /** Seal the main kernel's state (with its suffix) as the local cache. */

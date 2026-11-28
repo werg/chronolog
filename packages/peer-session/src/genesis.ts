@@ -184,6 +184,14 @@ export interface CreateLogGenesisOptions {
    * whole-object write; afterwards each field has its own item-level `$admission` action.
    */
   readonly admission?: JsonValue | null
+  /**
+   * Whose snapshot bundles a replica adopts without replaying the ops they cover
+   * (`$admission.snapshotTrust`, changed later by an administrator's `setSnapshotTrust`):
+   * - `verify` (default): adopt provisionally, serve reads at once, verify by background replay;
+   * - `administrators`: trust a bundle sealed by a member who was an administrator at its frontier;
+   * - `none`: never adopt another device's bundle (replay before reads).
+   */
+  readonly snapshotTrust?: 'verify' | 'administrators' | 'none'
   /** Initial `$admission.schedule` history-admission schedule (defaults to open CRDT `{ kind: 'open' }`). */
   readonly admissionSchedule?: readonly { readonly effectiveAfterMs: bigint | number; readonly policy: JsonValue }[]
   /**
@@ -345,6 +353,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
       members: members as unknown as JsonValue,
       admission: admissionPolicy,
       schedule,
+      ...(options.snapshotTrust === undefined ? {} : { snapshotTrust: options.snapshotTrust }),
       ...(options.signalPolicy === undefined ? {} : { signals: options.signalPolicy }),
       ...(options.topicAccess === undefined ? {} : { topicAccess: options.topicAccess as unknown as JsonValue }),
     },

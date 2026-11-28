@@ -47,7 +47,7 @@ import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
 import { SessionContent } from './session-content.js'
-import { SessionSnapshots } from './snapshot.js'
+import { SessionSnapshots, type SnapshotRejection } from './snapshot.js'
 import { readAllStoreEntries, StoreChangeFeed, syncStoreChanges } from './store-sync.js'
 import { ReplicaKernels } from './replica-kernels.js'
 import { createSessionSignals, onPageHidden } from './lifetime.js'
@@ -357,6 +357,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       newKernel: opts => this.#kernels.newKernel(opts),
       upgradeKernelForSqlite: reducers => this.#kernels.upgradeForSqlite(reducers as JsonValue | undefined),
       controlKernel: () => this.#kernels.control,
+      onRejected: () => { this.#emitStatus() },
       admission: () => this.#admission.decision,
       defaultKey: epoch => this.#keyGroups.groupKey(DEFAULT_KEY_GROUP, epoch),
       currentDefaultEpoch: () => this.currentEpoch(),
@@ -460,6 +461,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       connectionRevision: this.#connectionRevision,
       pendingOperations: pendingOps,
       materializationError: this.#materializationError,
+      ...(this.#snapshots.rejections.length > 0 ? { snapshotRejections: this.#snapshots.rejections } : {}),
     })
   }
 
@@ -867,6 +869,32 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   /** True while the local state rests on an unverified snapshot frontier (first paint only). */
   get snapshotProvisional(): boolean { return this.#snapshots.provisional }
 
+  /** True while the local state rests on a bundle trusted without replay (`snapshotTrust: 'administrators'`). */
+  get snapshotTrusted(): boolean { return this.#snapshots.trusted }
+
+  /** The latest `snapshot_rejected` reports (also in `status.snapshotRejections`). */
+  get snapshotRejections(): readonly SnapshotRejection[] { return this.#snapshots.rejections }
+
+  /**
+   * Audit a bundle trusted without replay (`snapshotTrust: 'administrators'`): replay the ops it
+   * covers on a separate kernel (reads keep being served) and compare. A forged bundle is
+   * discarded and reported like a failed verification, and live views re-derive.
+   */
+  async auditSnapshot(): Promise<'confirmed' | 'rejected' | 'incomplete' | 'none'> {
+    await this.#flushPendingMaterialization()
+    if (!this.#snapshots.trusted) return 'none'
+    const job = this.#snapshots.auditJob(this.#facts.kernelInputs(this.#blindHostMode))
+    if (job === null) return 'incomplete'
+    const verifier = await this.#snapshots.replayProvisional(job)
+    if (verifier === null) return 'incomplete'
+    const before = this.#snapshots.rejected
+    await this.#serial(async () => {
+      if (this.#snapshots.commitSettlement(job, verifier)) await this.#rematerialize()
+    })
+    if (this.#snapshots.rejected > before) return 'rejected'
+    return this.#snapshots.trusted ? 'incomplete' : 'confirmed'
+  }
+
   /** Snapshots this replica adopted provisionally and then rejected because replay disagreed. */
   get rejectedSnapshots(): number { return this.#snapshots.rejected }
 
@@ -911,12 +939,17 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return this.genesis.privateLog ? this.#facts.envelopeCount === 0 : this.#facts.publicOpCount === 0
   }
 
-  /** Stage and apply a snapshot bundle; false when it does not open (malformed, other log, key missing). */
+  /**
+   * Stage and apply a snapshot bundle; true when it was adopted. False when it does not open
+   * (malformed, other log, key missing), is not ahead of the local state, was disproved before, or
+   * the log's `snapshotTrust` is `none`.
+   */
   importMaterializedSnapshot(bytes: Uint8Array): Promise<boolean> {
     return this.#serial(async () => {
       if (!await this.#snapshots.stage(bytes)) return false
+      const hits = this.#snapshots.cacheHits
       await this.#rematerialize()
-      return true
+      return this.#snapshots.cacheHits > hits
     })
   }
 
