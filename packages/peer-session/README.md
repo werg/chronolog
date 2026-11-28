@@ -35,7 +35,7 @@ The local-first Chronolog session runtime: signed authoring, deterministic repla
 
 ## HTTP sync
 
-`connectHttpSync(session, { baseUrl, fetch?, headers?, mode?, intervalMs?, pushDelayMs?, signal? })` uses a sync-v3 HTTP endpoint as a fact source. Public facts reconcile over `POST <baseUrl>/sync/control` and encrypted envelopes over `POST <baseUrl>/sync/mailbox` (private logs, readers only). In `mode: 'fallback'` (the default) the link synchronizes on new local facts and every `intervalMs` (default 15 s) only while the session has no peer link; `'always'` ignores peer links. `synchronize()` runs a round on demand.
+`connectHttpSync(session, { baseUrl, fetch?, headers?, mode?, intervalMs?, pushDelayMs?, signal? })` uses a sync-v3 HTTP endpoint as a fact source. Public facts reconcile over `POST <baseUrl>/sync/control` and encrypted envelopes over `POST <baseUrl>/sync/mailbox` (private logs, readers only). In `mode: 'fallback'` (the default) the link synchronizes on new local facts and every `intervalMs` (default 15 s) only while the session has no peer link; `'always'` ignores peer links. `synchronize()` runs a round on demand. When the host answers 429 or 503, automatic rounds pause until its `Retry-After` (or an exponential delay from 1 s to 60 s), plus jitter, and then retry once; explicit `synchronize()` calls are never delayed, and their `HTTP_SYNC_FAILED:<status>` error carries `status` and `retryAfterMs`.
 
 The wire format is binary CBOR (`application/vnd.chronolog.sync-v3+cbor`) with range-fingerprint reconciliation:
 

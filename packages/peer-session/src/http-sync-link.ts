@@ -152,7 +152,25 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
   }
 
   const automatic = (): boolean => !signal.aborted && (mode === 'always' || session.diagnostics().length === 0)
-  const background = (): void => { if (automatic()) void synchronize().catch(() => undefined) }
+  // A busy or unavailable host (429/503) gets backoff: automatic rounds pause until its
+  // `Retry-After` (or an exponential delay, 1 s doubling to 60 s) plus jitter, then retry once.
+  // Explicit `synchronize()` calls are never delayed.
+  let backoffUntil = 0, backoffMs = 0
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  const onBackgroundFailure = (err: unknown): void => {
+    const failure = err as { status?: number; retryAfterMs?: number } | null
+    if (signal.aborted || (failure?.status !== 429 && failure?.status !== 503)) return
+    backoffMs = Math.min(60_000, backoffMs === 0 ? 1_000 : backoffMs * 2)
+    const delay = Math.max(failure.retryAfterMs ?? 0, backoffMs) * (1 + Math.random() * 0.5)
+    backoffUntil = Date.now() + delay
+    clearTimeout(retryTimer)
+    retryTimer = setTimeout(() => { retryTimer = undefined; backoffUntil = 0; background() }, delay)
+    ;(retryTimer as { unref?(): void }).unref?.()
+  }
+  const background = (): void => {
+    if (!automatic() || Date.now() < backoffUntil) return
+    void synchronize().then(() => { backoffMs = 0 }, onBackgroundFailure)
+  }
 
   const stopFacts = session.onFacts((delta: FactsDelta) => {
     for (const item of delta.items) if (item.source === undefined) fresh[item.scope].add(item.id)
@@ -169,6 +187,7 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
     stopFacts()
     clearInterval(poll)
     clearTimeout(pushTimer)
+    clearTimeout(retryTimer)
   }
   signal.addEventListener('abort', close, { once: true })
   background()

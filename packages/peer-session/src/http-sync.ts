@@ -560,7 +560,13 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
             body: body.slice(),
             ...(local.signal === undefined ? {} : { signal: local.signal }),
           })
-          if (!resp.ok) throw new Error(`HTTP_SYNC_FAILED:${resp.status}`)
+          if (!resp.ok) {
+            const failure = new Error(`HTTP_SYNC_FAILED:${resp.status}`) as Error & { status?: number; retryAfterMs?: number }
+            failure.status = resp.status
+            const retryAfter = retryAfterMs(resp.headers.get('Retry-After'))
+            if (retryAfter !== undefined) failure.retryAfterMs = retryAfter
+            throw failure
+          }
           const reply = decodeHttpSyncPayload(new Uint8Array(await resp.arrayBuffer()))
           if (reply.meta !== undefined) lastMeta = reply.meta
           if (reply.more === true) more = true
@@ -627,4 +633,12 @@ function take(queue: Set<string>, count: number): string[] {
   for (const id of queue) { if (out.length >= count) break; out.push(id) }
   for (const id of out) queue.delete(id)
   return out
+}
+
+/** `Retry-After` as milliseconds (delta-seconds or an HTTP date), capped at 5 minutes. */
+export function retryAfterMs(value: string | null, nowMs = Date.now()): number | undefined {
+  if (value === null || value.trim() === '') return undefined
+  const seconds = /^\d+$/u.test(value.trim()) ? Number(value.trim()) : (Date.parse(value) - nowMs) / 1000
+  if (!Number.isFinite(seconds)) return undefined
+  return Math.min(300_000, Math.max(0, Math.round(seconds * 1000)))
 }

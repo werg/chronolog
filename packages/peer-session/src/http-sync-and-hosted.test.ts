@@ -18,6 +18,7 @@ import {
 } from './mirror.js'
 import { runEphemeralHostedSession } from './kernel.js'
 import { connectHttpSync, httpSyncFactId } from './http-sync-link.js'
+import { retryAfterMs } from './http-sync.js'
 import {
   connectNativeIpc,
   openExclusiveSqliteFence,
@@ -313,6 +314,48 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
       process.off('unhandledRejection', onUnhandled)
       link.close(); await session.close(); await dev.close?.()
     }
+  })
+
+  it('automatic rounds back off from a busy host until its Retry-After, while explicit rounds are never delayed', async () => {
+    const dev = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const created = await createLogGenesis({
+      creator: { publicKey: dev.identity.publicKey, wrapKey: dev.wrapKey.publicKey, reader: true, writer: true, administrator: true },
+      privateLog: true,
+      imports: { 'app/notes': `export default { reduce(state, tx) { return { ok: true, state: tx.payload }; }, query(state) { return state; } };` },
+      topics: { notes: { module: 'app/notes' } },
+    })
+    const session = await createApplicationSession({ device: dev, genesis: created.genesisBytes, casNodes: created.casNodes,
+      epochKeys: new Map([[0, created.epoch0Key!]]) })
+    let requests = 0
+    const busy: typeof fetch = async () => { requests++; return new Response('busy', { status: 429, headers: { 'Retry-After': '1' } }) }
+    const link = connectHttpSync(session, { baseUrl: 'https://host.test/p', fetch: busy, intervalMs: 0, pushDelayMs: 1 })
+    try {
+      await new Promise(resolve => setTimeout(resolve, 50))
+      const afterFirst = requests
+      expect(afterFirst).toBeGreaterThan(0)
+      // Local writes during the backoff window do not hit the busy host again.
+      for (let i = 0; i < 5; i++) await (await session.submit({ updates: [{ topic: 'notes', input: { text: `n${i}` } }] })).materialized()
+      await new Promise(resolve => setTimeout(resolve, 100))
+      expect(requests).toBe(afterFirst)
+      // An explicit round goes straight through, and reports the host's Retry-After.
+      const explicit = await link.synchronize().catch((err: unknown) => err as { status?: number; retryAfterMs?: number })
+      expect(explicit).toMatchObject({ status: 429, retryAfterMs: 1000 })
+      expect(requests).toBeGreaterThan(afterFirst)
+      // After the window (1 s plus up to 50% jitter) one automatic retry runs.
+      const beforeRetry = requests
+      await new Promise(resolve => setTimeout(resolve, 1700))
+      expect(requests).toBeGreaterThan(beforeRetry)
+    } finally {
+      link.close(); await session.close(); await dev.close?.()
+    }
+  })
+
+  it('parses Retry-After as delta-seconds or an HTTP date, capped at five minutes', () => {
+    expect(retryAfterMs(null)).toBeUndefined()
+    expect(retryAfterMs('2')).toBe(2000)
+    expect(retryAfterMs('99999')).toBe(300_000)
+    expect(retryAfterMs(new Date(10_000).toUTCString(), 7_000)).toBe(3000)
+    expect(retryAfterMs('soon')).toBeUndefined()
   })
 
   it('settles one new fact on either side in exactly one request (optimistic push and reply)', async () => {
