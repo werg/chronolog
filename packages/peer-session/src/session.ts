@@ -27,6 +27,7 @@ import {
   STANDARD_MODULE_SOURCES,
   type AuthorSignalRule,
   type DerivationEvalResult,
+  type KernelOperationInput,
   type QuickJsSandboxOptions,
   type TopicKernel,
   type WasiDerivationRunner,
@@ -195,6 +196,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   readonly #statusListeners = new Set<(status: SessionStatus) => void>()
   readonly #changeListeners = new Set<(change: ApplicationChange) => void>()
+  /** Background verification of a provisional snapshot frontier (`#maybeSettleSnapshot`). */
+  #settling: Promise<void> | null = null
 
   #connectedPeers = 0
   #connectionRevision = 0
@@ -874,7 +877,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * Give up on a provisional snapshot that cannot be confirmed yet (call after reconciliation with
    * peers completed): drop the frontier and replay every op this replica holds.
    */
-  settleProvisionalSnapshot(): Promise<boolean> {
+  async settleProvisionalSnapshot(): Promise<boolean> {
+    try { await this.#settling } catch { /* the background settlement failed: settle here */ }
     return this.#serial(async () => {
       if (!this.#snapshots.provisional) return false
       await this.#rematerialize()
@@ -917,6 +921,31 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   // ---- materialization ----
+
+  /**
+   * Verify a provisional snapshot frontier in the background once every op it covers is held:
+   * the replay runs on its own kernel off the serial lane (reads and merges keep being served
+   * from the adopted state), then the verified kernel is swapped in and the suffix folded on it.
+   */
+  #maybeSettleSnapshot(all: ReadonlyMap<string, KernelOperationInput>): void {
+    if (this.#settling !== null || this.#closed) return
+    const job = this.#snapshots.settlement(all)
+    if (job === null) return
+    const settling = (async () => {
+      const verifier = await this.#snapshots.replayProvisional(job)
+      if (verifier === null) return
+      try {
+        await this.#serial(async () => {
+          if (this.#snapshots.commitSettlement(job, verifier)) await this.#rematerialize()
+        })
+      } catch (error) {
+        if (!verifier.disposed && verifier !== this.#kernel) verifier.dispose()
+        throw error
+      }
+    })()
+    this.#settling = settling
+    void settling.catch(() => undefined).finally(() => { if (this.#settling === settling) this.#settling = null })
+  }
 
   async #rematerialize(): Promise<void> {
     return perfTimeAsync('session.rematerialize', () => this.#rematerializeNow())
@@ -968,7 +997,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       }
       // While a snapshot is provisional, roles come from this replica's own control replay.
       await this.#roster.refresh(this.#controlView())
-      await this.#keyGroups.unsealAvailable(this.#kernel)
+      // Keys of private groups live in encrypted registry topics, so they open only after the main
+      // fold; envelopes they unlock decrypt in the next pass, which must therefore run.
+      const unlockedPrivate = await this.#keyGroups.unsealAvailable(this.#kernel)
       this.#lastLocalRevision = toMaterializedRevision(localResult.revision)
 
       // Debounce local cache persistence (off the critical write path; flushed on close).
@@ -995,6 +1026,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       }
       this.#emitStatus()
       if (rewrapped) this.#facts.emit()
+      if (unlockedPrivate && this.#facts.undecryptedCount > 0) void this.#scheduleMaterialize().catch(() => undefined)
+      this.#maybeSettleSnapshot(allByOpId)
     } catch (error) {
       this.#materializationError = error instanceof Error ? error.message : String(error)
       this.#emitStatus()
@@ -1198,7 +1231,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const viewKind = options.view ?? 'local'
     this.#finalityGuard(viewKind)
     const kernel = viewKind === 'final' ? this.#kernels.final : this.#kernel
-    return createReadView(this.applicationId, kernel, kernel === null ? this.revision(viewKind) : toMaterializedRevision(kernel.revision(viewKind)))
+    // The view pins its kernel: a swap while the view is held (snapshot settlement, SQLite upgrade)
+    // must not dispose the kernel its queries run on.
+    const release = kernel === null ? undefined : this.#kernels.retain(kernel)
+    return createReadView(this.applicationId, kernel, kernel === null ? this.revision(viewKind) : toMaterializedRevision(kernel.revision(viewKind)), release)
   }
 
   readEvents(options: ApplicationEventOptions & { readonly view?: 'local' | 'final' } = {}): ApplicationEventBatch {
@@ -1558,6 +1594,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       }
       try { await this.#writeTail } catch { /* ignore on close */ }
       try { await this.#flushPendingMaterialization() } catch { /* ignore on close */ }
+      try { await this.#settling } catch { /* ignore on close */ }
       try { await this.#tail } catch { /* ignore on close */ }
       if (!this.#closed) {
         try { await this.#snapshots.persistLocal(this.#lastLocalRevision.digest) } catch { /* ignore on close */ }

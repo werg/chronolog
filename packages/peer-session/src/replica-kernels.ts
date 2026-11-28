@@ -11,7 +11,7 @@
  * reducers need it, and a kernel built before it loaded is swapped for one that has it.
  */
 import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
-import { TopicKernel, type KernelOperationInput, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
+import { createPublicEvaluationStore, TopicKernel, type KernelOperationInput, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
 import { isControlTopic, type JsonValue } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { admissionOpRef, finalizedInputs, materializeControl } from './control-plane.js'
@@ -58,6 +58,11 @@ export class ReplicaKernels {
   #probe: TopicKernel | null = null
   #probeHasSqlite = false
   #final: TopicKernel | null = null
+  /** Read views holding a kernel; a replaced kernel stays alive until its last view is released. */
+  readonly #pins = new Map<TopicKernel, number>()
+  readonly #retired = new Set<TopicKernel>()
+  /** Public-op evaluations shared by every kernel of this replica (one QuickJS evaluation per public op and pre-state). */
+  readonly #publicEvaluations = createPublicEvaluationStore()
 
   constructor(options: ReplicaKernelsOptions) {
     this.#o = options
@@ -88,6 +93,7 @@ export class ReplicaKernels {
       genesis: this.#o.genesisBytes,
       cas: this.#o.cas,
       blindHostMode: options.blind ?? this.#o.blindHostMode,
+      publicEvaluations: this.#publicEvaluations,
       ...this.#o.sandboxOptions,
       ...(this.#driver === undefined ? {} : { sqliteDriver: this.#driver }),
     })
@@ -95,12 +101,35 @@ export class ReplicaKernels {
 
   /** Swap the main kernel (frontier, final view and provisional snapshot state go with it). */
   replace(next: TopicKernel): void {
-    if (next !== this.#main) this.#main.dispose()
+    if (next !== this.#main) this.#retire(this.#main)
     this.#main = next
     this.#mainHasSqlite = this.#driver !== undefined
-    this.#final?.dispose()
+    if (this.#final !== null) this.#retire(this.#final)
     this.#final = null
     this.#o.onReplace()
+  }
+
+  /**
+   * Keep `kernel` alive for a read view: a view captured before a kernel swap (snapshot settlement,
+   * SQLite upgrade, frontier rewind) still answers its queries at its own revision. Returns the
+   * release function (idempotent).
+   */
+  retain(kernel: TopicKernel): () => void {
+    this.#pins.set(kernel, (this.#pins.get(kernel) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const left = (this.#pins.get(kernel) ?? 1) - 1
+      if (left > 0) { this.#pins.set(kernel, left); return }
+      this.#pins.delete(kernel)
+      if (this.#retired.delete(kernel)) kernel.dispose()
+    }
+  }
+
+  #retire(kernel: TopicKernel): void {
+    if (this.#pins.has(kernel)) this.#retired.add(kernel)
+    else kernel.dispose()
   }
 
   /** The one lazy SQLite-CAS driver load (a failed load is retried on the next call). */
@@ -236,6 +265,8 @@ export class ReplicaKernels {
   }
 
   dispose(): void {
-    for (const kernel of this.all()) kernel.dispose()
+    for (const kernel of [...this.all(), ...this.#retired]) kernel.dispose()
+    this.#retired.clear()
+    this.#pins.clear()
   }
 }

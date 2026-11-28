@@ -1,4 +1,4 @@
-import { perfTimeAsync } from '@chronolog/canonical'
+import { perfCount, perfTimeAsync } from '@chronolog/canonical'
 import {
   bytesToHex,
   decodeCanonicalCbor,
@@ -147,6 +147,18 @@ function decisionDenial(
 export const PUBLIC_PARTITION = 'public'
 const DEFAULT_GROUP = 'default'
 
+/** Wall-clock budget of one uninterrupted replay slice (a scheduling hint only, never consensus input). */
+const REPLAY_SLICE_MS = 20
+
+/** Let timers, I/O and other tasks run: `scheduler.yield()` where available, else a macrotask. */
+function yieldToEventLoop(): Promise<void> {
+  const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler
+  if (typeof scheduler?.yield === 'function') return scheduler.yield()
+  const immediate = (globalThis as { setImmediate?: (fn: () => void) => unknown }).setImmediate
+  if (typeof immediate === 'function') return new Promise(resolve => { immediate(resolve) })
+  return new Promise(resolve => { setTimeout(resolve, 0) })
+}
+
 /** Topic -> bound key group (`$reducers.topics[t].group`), memoized per immutable `$reducers` value. */
 const groupBindingsMemo = new WeakMap<object, ReadonlyMap<string, string>>()
 function groupBindingsOf(reducersRaw: JsonValue | undefined): ReadonlyMap<string, string> {
@@ -277,6 +289,36 @@ export interface TopicKernelOptions extends QuickJsSandboxOptions {
   readonly blindHostMode?: boolean
   readonly snapshotInterval?: number
   readonly policyContextDigest?: string
+  /**
+   * Evaluations of public ops shared by the kernels of one replica (same CAS): on a private log a
+   * public op sees only `$*` state, public CAS and public history, so its evaluation is a function
+   * of the op and the public partition before it. The kernel that folds it first records it; the
+   * others (the main kernel after the control kernel) replay the record instead of re-running
+   * `$admission.authorize`, the reducers and `verify` in QuickJS.
+   */
+  readonly publicEvaluations?: PublicEvaluationStore
+}
+
+/** One recorded public-op evaluation: the `$*` topics it changed, or its rejection. */
+export type PublicEvaluation =
+  | { readonly kind: 'commit'; readonly changed: Readonly<Record<string, JsonValue>>; readonly removed: readonly string[]; readonly hashes: ReadonlyMap<string, string>; readonly events: readonly EmittedKernelEvent[] }
+  | { readonly kind: 'rejected'; readonly code: string; readonly detail?: string }
+
+/** Bounded store of public-op evaluations shared by a replica's kernels (`createPublicEvaluationStore`). */
+export interface PublicEvaluationStore {
+  get(key: string): PublicEvaluation | undefined
+  set(key: string, value: PublicEvaluation): void
+}
+
+export function createPublicEvaluationStore(maxEntries = 2048): PublicEvaluationStore {
+  const entries = new Map<string, PublicEvaluation>()
+  return {
+    get: key => entries.get(key),
+    set(key, value) {
+      if (entries.size >= maxEntries) entries.delete(entries.keys().next().value!)
+      entries.set(key, value)
+    },
+  }
 }
 
 const ZERO_HASH = '0'.repeat(64)
@@ -686,6 +728,7 @@ export class TopicKernel {
   #queryCache = new Map<string, JsonValue>()
   /** Memoize whether a resolved $admission binding exports `verify` so logs without verify pay zero overhead. */
   #admissionHasVerify = new Map<string, boolean>()
+  readonly #publicEvaluations: PublicEvaluationStore | undefined
 
   constructor(options: TopicKernelOptions) {
     this.genesisBytes = options.genesis instanceof Uint8Array
@@ -698,6 +741,7 @@ export class TopicKernel {
     this.blindHostMode = options.blindHostMode ?? false
     this.#snapshotInterval = options.snapshotInterval ?? 16
     this.#policyContextDigest = options.policyContextDigest ?? ZERO_HASH
+    this.#publicEvaluations = options.publicEvaluations
     this.sandbox = new QuickJsSandbox(options)
 
     this.#topics = this.blindHostMode
@@ -765,6 +809,7 @@ export class TopicKernel {
   }
 
   #disposed = false
+  #mutating: Promise<void> = Promise.resolve()
 
   get disposed(): boolean { return this.#disposed }
 
@@ -1007,7 +1052,14 @@ export class TopicKernel {
    * O(N) id lookups; no re-sort. Inputs not in the cache are applied by the next materialize().
    * Returns true on cache hit, false on miss.
    */
-  async restoreMaterializedCache(
+  restoreMaterializedCache(
+    cache: KernelMaterializedCache,
+    inputs: readonly KernelOperationInput[],
+  ): Promise<boolean> {
+    return this.#exclusive(() => this.#restoreMaterializedCacheNow(cache, inputs))
+  }
+
+  async #restoreMaterializedCacheNow(
     cache: KernelMaterializedCache,
     inputs: readonly KernelOperationInput[],
   ): Promise<boolean> {
@@ -1119,7 +1171,11 @@ export class TopicKernel {
    * the cache (frontier and suffix) becomes frontier, so materialize(inputs) skips those ops and
    * applies only operations that are new. Trust: the caller has verified the snapshot's signer.
    */
-  async restoreSnapshotFrontier(cache: KernelMaterializedCache): Promise<boolean> {
+  restoreSnapshotFrontier(cache: KernelMaterializedCache): Promise<boolean> {
+    return this.#exclusive(() => this.#restoreSnapshotFrontierNow(cache))
+  }
+
+  async #restoreSnapshotFrontierNow(cache: KernelMaterializedCache): Promise<boolean> {
     const decodedSeen = await this.#loadCacheBase(cache)
     if (decodedSeen === null) return false
     let maxTs = BigInt(cache.frontierMaxTimestampMs ?? 0n)
@@ -1153,10 +1209,20 @@ export class TopicKernel {
    * Rewinds only to the earliest snapshot before the first changed position (suffix replay).
    */
   async materialize(inputs: readonly KernelOperationInput[]): Promise<KernelMaterializeResult> {
-    return perfTimeAsync('kernel.materialize', () => this.materialize__impl(inputs))
+    return this.#exclusive(() => perfTimeAsync('kernel.materialize', () => this.#materializeNow(inputs)))
   }
 
-  async materialize__impl(inputs: readonly KernelOperationInput[]): Promise<KernelMaterializeResult> {
+  /**
+   * Run one state-mutating pass at a time: a replay yields to the event loop between ops, so a
+   * second pass must not interleave with it on the shared idempotency and outcome logs.
+   */
+  #exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.#mutating.then(work)
+    this.#mutating = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  async #materializeNow(inputs: readonly KernelOperationInput[]): Promise<KernelMaterializeResult> {
     if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
     // Filter for blindHostMode and logId, sort strictly by canonical comparator
     const eligible: KernelOperationInput[] = []
@@ -1247,7 +1313,16 @@ export class TopicKernel {
 
     this.cas.beginBatch()
     try {
+      let sliceStart = performance.now()
       for (let i = snapIndex; i < eligible.length; i++) {
+        // Long replays yield to the event loop (timers, sockets, other pages) every ~20 ms of
+        // work. Nothing is committed until the pass ends and passes never interleave
+        // (#exclusive), so yielding cannot change any outcome or the canonical order.
+        if (performance.now() - sliceStart >= REPLAY_SLICE_MS) {
+          await yieldToEventLoop()
+          if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
+          sliceStart = performance.now()
+        }
         const entry = eligible[i]!
         const opIdHex = bytesToHex(entry.opId)
         const authorHex = bytesToHex(entry.core.author)
@@ -1428,7 +1503,7 @@ export class TopicKernel {
       }
     }
 
-    const evaluated = await this.#evaluate(work, op, null)
+    const evaluated = await this.#evaluatePublicShared(work, op)
     if (evaluated.kind === 'rejected') return reject(evaluated.code, evaluated.detail)
     this.#commitTopics(work, evaluated)
     work.outcomes.add(opIdHex, { outcome: 'accepted', visibility: core.visibility, group })
@@ -1457,6 +1532,43 @@ export class TopicKernel {
         events: evaluated.events,
       },
     }
+  }
+
+  /**
+   * `#evaluate` for an op without assumptions, through the replica's shared public-evaluation store
+   * when the op is public on a private log. The key commits to everything such an op can observe:
+   * the op, the `$*` topic hashes and the public history digest (public outcomes, last-op ids,
+   * idempotency), plus the builtins and policy context the evaluation runs with.
+   */
+  async #evaluatePublicShared(work: KernelMutableState, op: OpContext): Promise<EvaluateResult> {
+    const store = this.#publicEvaluations
+    if (store === undefined || !this.genesis.privateLog || op.core.visibility !== 'public') return this.#evaluate(work, op, null)
+    const controlHashes: string[] = []
+    for (const [name, hash] of work.topicHashes) if (isControlTopic(name)) controlHashes.push(`${name}=${hash}`)
+    controlHashes.sort()
+    const key = [op.opIdHex, work.historyDigests.get(PUBLIC_PARTITION) ?? ZERO_HASH, this.sandbox.sqliteBuiltinId ?? '', this.#policyContextDigest, ...controlHashes].join('\0')
+    const hit = store.get(key)
+    if (hit !== undefined) {
+      perfCount('kernel.publicEvaluation.shared')
+      if (hit.kind === 'rejected') return hit
+      const topics: Record<string, JsonValue> = { ...work.topics, ...hit.changed }
+      for (const name of hit.removed) delete topics[name]
+      return { kind: 'commit', topics, hashes: hit.hashes, events: hit.events }
+    }
+    const evaluated = await this.#evaluate(work, op, null)
+    if (evaluated.kind === 'rejected') {
+      store.set(key, evaluated)
+    } else {
+      const changed: Record<string, JsonValue> = {}
+      for (const [name, value] of Object.entries(evaluated.topics)) if (work.topics[name] !== value) changed[name] = value
+      const removed = Object.keys(work.topics).filter(name => !Object.hasOwn(evaluated.topics, name))
+      // Only `$*` topics can differ (the partition check above rejects anything else).
+      if ([...Object.keys(changed), ...removed].every(isControlTopic)) {
+        const hashes = new Map([...evaluated.hashes].filter(([name]) => isControlTopic(name)))
+        store.set(key, { kind: 'commit', changed, removed, hashes, events: evaluated.events })
+      }
+    }
+    return evaluated
   }
 
   /** Install an evaluated candidate's topic states (and pin any new `$reducers` module hashes). */

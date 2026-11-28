@@ -239,117 +239,277 @@ export interface BlindHostScheduleEntry {
   readonly policy: JsonValue
 }
 
+/** Options of a persistent blind-host control replica (`openBlindHostControl`). */
+export interface BlindHostControlOptions {
+  readonly genesis: LogGenesis
+  readonly publicCasNodes?: readonly BlindHostCasNode[]
+  readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
+}
+
+/** What one `apply` / `retract` pass did. */
+export interface BlindHostApplyResult {
+  /**
+   * Cheap incremental fingerprint of the admitted control state: the kernel revision digest over
+   * the state root, history digest and order length. Equal fingerprints mean identical `$*`
+   * state and canonical history; no op is re-hashed to compute it.
+   */
+  readonly fingerprint: string
+  readonly stateRoot: string
+  readonly historyDigest: string
+  /** Number of admitted public ops folded. */
+  readonly orderLength: number
+  /** Outcome of every op passed to this call, by op id hex (accepted, or rejected with its code). */
+  readonly outcomes: ReadonlyMap<string, KernelOperationOutcome>
+  readonly pendingDependencies: readonly string[]
+  readonly admission: AdmissionDecision
+  /** Ops this pass re-evaluated: only those sorting at or after the earliest new op. */
+  readonly replayed: number
+}
+
 /**
- * Reusable blind-host control engine: replays public control operations (`$reducers`,
+ * A persistent blind-host control replica: one per log, kept by the host (e.g. per Worker
+ * isolate) across pushes. `apply()` folds only ops that sort after what it already holds (a late
+ * op rewinds to the nearest kernel snapshot before it, never further), reports every new op's
+ * outcome, and returns a fingerprint, so a push costs O(new ops) instead of O(control log).
+ * Passes run one at a time and yield to the event loop during long replays.
+ */
+export class BlindHostControl {
+  readonly genesis: LogGenesis
+  readonly #cas: ContentAddressedStore
+  readonly #probe: TopicKernel
+  #admitted: TopicKernel | null = null
+  readonly #ops = new Map<string, KernelOperationInput>()
+  #evidence: readonly AdmissionEvidence[] = []
+  #pinnedFrontier: PinnedFrontier | null = null
+  #control: TopicKernel
+  #admission: AdmissionDecision | null = null
+  #queue: Promise<unknown> = Promise.resolve()
+  #disposed = false
+  readonly #wasmModule: QuickJsSandboxOptions['wasmModule']
+
+  private constructor(genesis: LogGenesis, cas: ContentAddressedStore, wasmModule: QuickJsSandboxOptions['wasmModule']) {
+    this.genesis = genesis
+    this.#cas = cas
+    this.#wasmModule = wasmModule
+    this.#probe = this.#newKernel()
+    this.#control = this.#probe
+  }
+
+  static async open(options: BlindHostControlOptions): Promise<BlindHostControl> {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    await seedStandardModules(cas)
+    const control = new BlindHostControl(options.genesis, cas, options.wasmModule)
+    await control.addCasNodes(options.publicCasNodes ?? [])
+    return control
+  }
+
+  #newKernel(): TopicKernel {
+    return new TopicKernel({
+      genesis: this.genesis,
+      cas: this.#cas,
+      blindHostMode: true,
+      ...(this.#wasmModule === undefined ? {} : { wasmModule: this.#wasmModule }),
+    })
+  }
+
+  #serial<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.#queue.then(() => {
+      if (this.#disposed) throw new Error('BLIND_HOST_CONTROL_DISPOSED')
+      return work()
+    })
+    this.#queue = run.catch(() => undefined)
+    return run
+  }
+
+  /** Public CAS nodes the held ops reference (reducer modules, packages). */
+  async addCasNodes(nodes: readonly BlindHostCasNode[]): Promise<void> {
+    if (nodes.length === 0) return
+    await this.#cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })))
+  }
+
+  /** Every held public op (verified by the caller), in insertion order. */
+  get publicOps(): readonly KernelOperationInput[] { return [...this.#ops.values()] }
+
+  /** Current fingerprint (see `BlindHostApplyResult.fingerprint`). */
+  get fingerprint(): string { return this.#control.revision('local').digest }
+
+  /** The outcome of a held op, or null when it is not folded (unknown, excluded or pending). */
+  outcome(opId: string): KernelOperationOutcome | null {
+    return this.#control.materializedOutcomes.find(o => o.opId === opId) ?? null
+  }
+
+  /**
+   * Add verified public ops (and optionally replace the evidence / pinned frontier) and fold them.
+   * Ops already held are ignored; the result reports the outcome of every op passed in.
+   */
+  apply(input: {
+    readonly publicOps: readonly KernelOperationInput[]
+    readonly publicCasNodes?: readonly BlindHostCasNode[]
+    readonly evidence?: readonly AdmissionEvidence[]
+    readonly pinnedFrontier?: PinnedFrontier | null
+  }): Promise<BlindHostApplyResult> {
+    return this.#serial(async () => {
+      await this.addCasNodes(input.publicCasNodes ?? [])
+      for (const op of input.publicOps) {
+        const id = bytesToHex(op.opId)
+        if (!this.#ops.has(id)) this.#ops.set(id, op)
+      }
+      if (input.evidence !== undefined) this.#evidence = input.evidence
+      if (input.pinnedFrontier !== undefined) this.#pinnedFrontier = input.pinnedFrontier
+      return this.#fold(input.publicOps.map(op => bytesToHex(op.opId)))
+    })
+  }
+
+  /** Drop held ops (e.g. a push the host refused) and fold the rest; outcomes are of the remaining ops. */
+  retract(opIds: readonly string[]): Promise<BlindHostApplyResult> {
+    return this.#serial(async () => {
+      for (const id of opIds) this.#ops.delete(id)
+      return this.#fold([])
+    })
+  }
+
+  async #fold(reported: readonly string[]): Promise<BlindHostApplyResult> {
+    const publicOps = [...this.#ops.values()]
+    const pass = await materializeControl({
+      logId: bytesToHex(this.#probe.logId),
+      probe: this.#probe,
+      publicOps,
+      evidence: this.#evidence,
+      pinnedFrontier: this.#pinnedFrontier,
+      // A separate admitted kernel keeps the probe from rewinding back and forth when evidence
+      // excludes ops.
+      admitted: () => this.#admitted ??= this.#newKernel(),
+    })
+    this.#control = pass.control
+    this.#admission = pass.admission
+    const byId = new Map(pass.result.outcomes.map(o => [o.opId, o]))
+    const outcomes = new Map<string, KernelOperationOutcome>()
+    for (const id of reported) { const o = byId.get(id); if (o !== undefined) outcomes.set(id, o) }
+    const revision = pass.control.revision('local')
+    return {
+      fingerprint: revision.digest,
+      stateRoot: revision.stateRoot,
+      historyDigest: revision.historyDigest,
+      orderLength: revision.orderLength,
+      outcomes,
+      pendingDependencies: pass.result.pendingDependencies,
+      admission: pass.admission,
+      replayed: pass.result.outcomes.length - (pass.result.replayedFrom ?? 0),
+    }
+  }
+
+  /**
+   * The full host summary at the current state (roster, admission, finalized topics, GC roots,
+   * mailbox keys, schedule, seenOpsRoot). Costs queries and a CAS walk; call it when needed, not
+   * on every push.
+   */
+  summary(options: { readonly includeFinalized?: boolean } = {}): Promise<BlindHostControlResult> {
+    return this.#serial(async () => {
+      const admission = this.#admission ?? (await this.#fold([])).admission
+      const kernel = this.#control
+      const publicOps = [...this.#ops.values()]
+      const genesisKernel = this.#newKernel()
+      let initialRoster: ControlAdmissionSummary
+      try { initialRoster = await extractControlAdmission(genesisKernel) } finally { genesisKernel.dispose() }
+      const snap = kernel.snapshot()
+      const roster = await extractControlAdmission(kernel)
+      let finalizedTopics: Readonly<Record<string, JsonValue>> | null = null
+      if (options.includeFinalized !== false && admission.closedThroughMs !== null) {
+        const finalKernel = this.#newKernel()
+        try {
+          await finalKernel.materialize(finalizedInputs(publicOps, admission))
+          finalizedTopics = finalKernel.snapshot().topics
+        } finally {
+          finalKernel.dispose()
+        }
+      }
+      const referencedCasHashes = await collectControlReferencedCasHashes({
+        genesis: this.genesis,
+        topics: snap.topics,
+        publicOps: publicOps.map(op => op.core),
+        cas: this.#cas,
+      })
+      let mailboxVerifyKeys: Record<string, Record<string, string>> = { default: {} }
+      try {
+        const q = await kernel.query('$keys', { kind: 'mailboxKeys' })
+        if (q !== null && typeof q === 'object' && !Array.isArray(q)) {
+          const cleaned: Record<string, Record<string, string>> = {}
+          for (const [group, epochs] of Object.entries(q as Record<string, unknown>)) {
+            if (epochs !== null && typeof epochs === 'object' && !Array.isArray(epochs)) {
+              const epMap: Record<string, string> = {}
+              for (const [ep, keyHex] of Object.entries(epochs as Record<string, unknown>)) {
+                if (typeof keyHex === 'string' && HEX32.test(keyHex)) epMap[ep] = keyHex
+              }
+              cleaned[group] = epMap
+            }
+          }
+          mailboxVerifyKeys = cleaned
+        }
+      } catch { /* custom $keys without mailboxKeys query */ }
+      let admissionSchedule: BlindHostScheduleEntry[] = []
+      try {
+        const q = await kernel.query('$admission', { kind: 'schedule' })
+        if (Array.isArray(q)) {
+          admissionSchedule = q
+            .filter((e): e is Record<string, JsonValue> => e !== null && typeof e === 'object' && !Array.isArray(e))
+            .filter(e => typeof e.effectiveAfterMs === 'number' && Number.isSafeInteger(e.effectiveAfterMs))
+            .map(e => ({ effectiveAfterMs: e.effectiveAfterMs as number, policy: e.policy ?? null }))
+            .sort((a, b) => a.effectiveAfterMs - b.effectiveAfterMs)
+        }
+      } catch { /* custom $admission without schedule query */ }
+      const seenOpsRoot = await kernel.commitSeenOpsRoot()
+      const publicPartition = kernel.partitionRoots().public ?? { stateRoot: null, historyDigest: null }
+      return {
+        stateRoot: snap.stateRoot,
+        historyDigest: snap.historyDigest,
+        publicPartition,
+        seenOpsRoot,
+        admissionSchedule,
+        topics: snap.topics,
+        outcomes: kernel.materializedOutcomes,
+        pendingDependencies: kernel.pendingDependencies,
+        roster,
+        initialRoster,
+        admission,
+        finalizedTopics,
+        referencedCasHashes,
+        mailboxVerifyKeys,
+      }
+    })
+  }
+
+  dispose(): void {
+    if (this.#disposed) return
+    this.#disposed = true
+    this.#probe.dispose()
+    this.#admitted?.dispose()
+  }
+}
+
+/** Open a persistent blind-host control replica (see `BlindHostControl`). */
+export function openBlindHostControl(options: BlindHostControlOptions): Promise<BlindHostControl> {
+  return BlindHostControl.open(options)
+}
+
+/**
+ * One-shot blind-host control replay: replays public control operations (`$reducers`,
  * `$admission`, `$keys`, `$publications`, `$mounts`, `$builders`) with `blindHostMode: true`
  * and zero decryption keys through the same `materializeControl` derivation full replicas use
  * (`$admission.admit(...)` over external evidence; excluded ops are not folded), and computes
- * exact reachable public CAS hashes for GC.
+ * exact reachable public CAS hashes for GC. Hosts that see repeated pushes keep a
+ * `BlindHostControl` instead.
  */
 export async function replayBlindHostControl(options: ReplayBlindHostOptions): Promise<BlindHostControlResult> {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  await seedStandardModules(cas)
-  if (options.publicCasNodes.length > 0) {
-    await cas.putManyVerified(options.publicCasNodes.map(n => ({
-      hash: n.hash,
-      bytes: n.bytes,
-      partition: 'public' as const,
-    })))
-  }
-
-  const kernel = new TopicKernel({
+  const control = await openBlindHostControl({
     genesis: options.genesis,
-    cas,
-    blindHostMode: true,
+    publicCasNodes: options.publicCasNodes,
     ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
   })
   try {
-    const initialRoster = await extractControlAdmission(kernel)
-    const { admission, result } = await materializeControl({
-      logId: bytesToHex(kernel.logId),
-      probe: kernel,
-      publicOps: options.publicOps,
-      evidence: options.evidence ?? [],
-      pinnedFrontier: options.pinnedFrontier ?? null,
-      admitted: 'probe',
-    })
-    const snap = kernel.snapshot()
-    const roster = await extractControlAdmission(kernel)
-
-    let finalizedTopics: Readonly<Record<string, JsonValue>> | null = null
-    if (options.includeFinalized !== false && admission.closedThroughMs !== null) {
-      const finalOps = finalizedInputs(options.publicOps, admission)
-      const finalKernel = new TopicKernel({
-        genesis: options.genesis,
-        cas,
-        blindHostMode: true,
-        ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
-      })
-      try {
-        await finalKernel.materialize(finalOps)
-        finalizedTopics = finalKernel.snapshot().topics
-      } finally {
-        finalKernel.dispose()
-      }
-    }
-
-    const referencedCasHashes = await collectControlReferencedCasHashes({
-      genesis: options.genesis,
-      topics: snap.topics,
-      publicOps: options.publicOps.map(op => op.core),
-      cas,
-    })
-
-    let mailboxVerifyKeys: Record<string, Record<string, string>> = { default: {} }
-    try {
-      const q = await kernel.query('$keys', { kind: 'mailboxKeys' })
-      if (q !== null && typeof q === 'object' && !Array.isArray(q)) {
-        const cleaned: Record<string, Record<string, string>> = {}
-        for (const [group, epochs] of Object.entries(q as Record<string, unknown>)) {
-          if (epochs !== null && typeof epochs === 'object' && !Array.isArray(epochs)) {
-            const epMap: Record<string, string> = {}
-            for (const [ep, keyHex] of Object.entries(epochs as Record<string, unknown>)) {
-              if (typeof keyHex === 'string' && HEX32.test(keyHex)) epMap[ep] = keyHex
-            }
-            cleaned[group] = epMap
-          }
-        }
-        mailboxVerifyKeys = cleaned
-      }
-    } catch { /* custom $keys without mailboxKeys query */ }
-
-    let admissionSchedule: BlindHostScheduleEntry[] = []
-    try {
-      const q = await kernel.query('$admission', { kind: 'schedule' })
-      if (Array.isArray(q)) {
-        admissionSchedule = q
-          .filter((e): e is Record<string, JsonValue> => e !== null && typeof e === 'object' && !Array.isArray(e))
-          .filter(e => typeof e.effectiveAfterMs === 'number' && Number.isSafeInteger(e.effectiveAfterMs))
-          .map(e => ({ effectiveAfterMs: e.effectiveAfterMs as number, policy: e.policy ?? null }))
-          .sort((a, b) => a.effectiveAfterMs - b.effectiveAfterMs)
-      }
-    } catch { /* custom $admission without schedule query */ }
-    const seenOpsRoot = await kernel.commitSeenOpsRoot()
-    const publicPartition = kernel.partitionRoots().public ?? { stateRoot: null, historyDigest: null }
-
-    return {
-      stateRoot: snap.stateRoot,
-      historyDigest: snap.historyDigest,
-      publicPartition,
-      seenOpsRoot,
-      admissionSchedule,
-      topics: snap.topics,
-      outcomes: result.outcomes,
-      pendingDependencies: result.pendingDependencies,
-      roster,
-      initialRoster,
-      admission,
-      finalizedTopics,
-      referencedCasHashes,
-      mailboxVerifyKeys,
-    }
+    await control.apply({ publicOps: options.publicOps, evidence: options.evidence ?? [], pinnedFrontier: options.pinnedFrontier ?? null })
+    return await control.summary(options.includeFinalized === undefined ? {} : { includeFinalized: options.includeFinalized })
   } finally {
-    kernel.dispose()
+    control.dispose()
   }
 }
 

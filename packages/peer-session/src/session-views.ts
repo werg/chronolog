@@ -84,7 +84,7 @@ export function sliceEvents(
 }
 
 /** A coherent read view of one kernel at its current revision (or of nothing). */
-export function createReadView(applicationId: string, kernel: TopicKernel | null, revision: MaterializedRevision): ApplicationReadView {
+export function createReadView(applicationId: string, kernel: TopicKernel | null, revision: MaterializedRevision, onRelease?: () => void): ApplicationReadView {
   const topicsSnap = kernel === null ? {} : kernel.topics
   const opOutcomeSnap = new Map<string, 'accepted' | 'rejected'>()
   for (const o of kernel?.outcomes ?? []) opOutcomeSnap.set(o.opId, o.outcome)
@@ -115,7 +115,11 @@ export function createReadView(applicationId: string, kernel: TopicKernel | null
       checkLive()
       return sliceEvents(events, revision, eventOptions)
     },
-    release(): void { released = true },
+    release(): void {
+      if (released) return
+      released = true
+      onRelease?.()
+    },
   }
 }
 
@@ -219,10 +223,13 @@ export function revisedOutcomes(
     }
     if (!hadTableEvent && o.events.some(ev => ev.topic === 'sql.migrated' || ev.topic === 'sql.rls_updated')) allSqlWithTables = false
   }
+  // A replaced kernel or restored frontier (snapshot adoption, cache restore, settlement) changed
+  // state no outcome describes: no topic/table hint, so filtered live views re-derive too.
+  const precise = sameKernel && !historyRevised
   return {
     revisedOpIds,
-    ...(!historyRevised && topics.size > 0 ? { changedTopics: [...topics].sort() } : {}),
-    ...(!historyRevised && sawSql && allSqlWithTables && tables.size > 0 ? { changedTables: [...tables].sort() } : {}),
+    ...(precise && topics.size > 0 ? { changedTopics: [...topics].sort() } : {}),
+    ...(precise && sawSql && allSqlWithTables && tables.size > 0 ? { changedTables: [...tables].sort() } : {}),
   }
 }
 

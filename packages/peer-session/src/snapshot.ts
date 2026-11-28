@@ -7,8 +7,10 @@
  * - verified: the bundle was sealed by this device (its own cache, a host-cached bundle it
  *   produced, a checkpoint the caller handed it), or its embedded checkpoint evidence is verified
  *   by the log's `$admission` policy and attests exactly the bundle's frontier;
- * - provisional: anything else. The state is first paint only (never persisted, re-exported or
- *   used for control decisions) until replaying the covered ops reproduces it (or replaces it).
+ * - provisional: anything else. The state serves reads at once but is never persisted,
+ *   re-exported or used for control decisions until replaying the covered ops reproduces it (or
+ *   replaces it). That replay runs in the background once every covered op is held
+ *   (`settlement` / `replayProvisional` / `commitSettlement`), never ahead of a read.
  */
 import { compareOperationOrder } from '@chronolog/protocol'
 import {
@@ -64,6 +66,12 @@ interface Provisional {
   readonly stateRoot: string
   readonly historyDigest: string
   readonly opIds: readonly string[]
+}
+
+/** A provisional frontier ready to be verified, with the covered ops in canonical order. */
+export interface SnapshotSettlement {
+  readonly pending: Provisional
+  readonly inputs: readonly KernelOperationInput[]
 }
 
 export class SessionSnapshots {
@@ -148,7 +156,7 @@ export class SessionSnapshots {
   /**
    * Adopt a bundle's state as this replica's frontier (only when it is ahead of what the replica
    * materialized, unless `force`). The covered ops are not replayed; a provisional bundle is
-   * verified by replay once they are all held.
+   * verified by a background replay once they are all held.
    */
   async adopt(
     bundle: { readonly cache: KernelMaterializedCache; readonly casNodes: OpenedSnapshotBundle['casNodes']; readonly header?: SnapshotBundleHeader },
@@ -192,8 +200,7 @@ export class SessionSnapshots {
 
   /**
    * Run during materialization, before the main kernel folds `eligible`: open a host-cached
-   * bundle once the key is held, adopt a staged bundle, settle a provisional frontier, and
-   * restore the local cache.
+   * bundle once the key is held, adopt a staged bundle, and restore the local cache.
    */
   async beforeMaterialize(all: ReadonlyMap<string, KernelOperationInput>, eligible: readonly KernelOperationInput[]): Promise<void> {
     if (this.#pendingBytes !== null) {
@@ -210,7 +217,6 @@ export class SessionSnapshots {
       this.#pendingBundle = null
       await this.adopt(bundle)
     }
-    if (this.#provisional !== null) await this.#settleByReplay(all)
     if (this.#pendingCache !== null && (eligible.length > 0 || this.#pendingCache.frontierOpIds.length > 0)) {
       const cached = this.#pendingCache
       this.#pendingCache = null
@@ -224,31 +230,49 @@ export class SessionSnapshots {
   }
 
   /**
-   * Settle a provisional frontier once every covered op is held: replay exactly those ops on a
-   * fresh kernel, which becomes the main kernel either way. A replay that does not reproduce the
-   * bundle's stateRoot and historyDigest means the bundle was forged; its state is gone.
+   * The settlement a provisional frontier is ready for: every op it covers is held. Null otherwise.
+   * Settlement never blocks reads: the adopted state serves them while `replayProvisional` runs.
    */
-  async #settleByReplay(all: ReadonlyMap<string, KernelOperationInput>): Promise<void> {
+  settlement(all: ReadonlyMap<string, KernelOperationInput>): SnapshotSettlement | null {
     const pending = this.#provisional
-    if (pending === null || all.size < pending.opIds.length) return
+    if (pending === null || all.size < pending.opIds.length) return null
     const inputs: KernelOperationInput[] = []
     for (const id of pending.opIds) {
       const input = all.get(id)
-      if (input === undefined) return
+      if (input === undefined) return null
       inputs.push(input)
     }
+    return { pending, inputs }
+  }
+
+  /**
+   * Replay exactly the covered ops on a fresh kernel (off the session's serial lane). Null when a
+   * dependency is still missing; the caller commits the result with `commitSettlement`.
+   */
+  async replayProvisional(job: SnapshotSettlement): Promise<TopicKernel | null> {
     const verifier = this.#o.newKernel()
-    let adopted = false
     try {
-      const replay = await verifier.materialize(inputs)
-      if (replay.pendingDependencies.length > 0) return
-      const rev = verifier.revision('local')
-      if (rev.stateRoot !== pending.stateRoot || rev.historyDigest !== pending.historyDigest) this.#rejected++
-      this.#o.replaceKernel(verifier)
-      adopted = true
-    } finally {
-      if (!adopted) verifier.dispose()
+      const replay = await verifier.materialize(job.inputs)
+      if (replay.pendingDependencies.length > 0) { verifier.dispose(); return null }
+      return verifier
+    } catch (error) {
+      verifier.dispose()
+      throw error
     }
+  }
+
+  /**
+   * Swap in the replayed kernel when the frontier it verified is still the provisional one; it
+   * becomes the main kernel either way. A replay that does not reproduce the bundle's stateRoot and
+   * historyDigest means the bundle was forged; its state is gone. False (verifier disposed) when
+   * the frontier was replaced meanwhile.
+   */
+  commitSettlement(job: SnapshotSettlement, verifier: TopicKernel): boolean {
+    if (this.#provisional !== job.pending) { verifier.dispose(); return false }
+    const rev = verifier.revision('local')
+    if (rev.stateRoot !== job.pending.stateRoot || rev.historyDigest !== job.pending.historyDigest) this.#rejected++
+    this.#o.replaceKernel(verifier)
+    return true
   }
 
   /** Seal the main kernel's state (with its suffix) as the local cache. */

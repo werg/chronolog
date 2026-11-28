@@ -19,6 +19,26 @@ describe('ContentAddressedStore', () => {
     expect(cas.getSync(rootPriv, 'any')?.links).toEqual([leafPub, leafPriv].sort())
   })
 
+  it('nests batches of concurrent replays: a rollback never discards another open batch', async () => {
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    cas.beginBatch()
+    cas.beginBatch()
+    const a = cas.putSync(new Uint8Array([1]), [], 'private')
+    const b = cas.putSync(new Uint8Array([2]), [], 'private')
+    cas.rollbackBatch()
+    // The other batch still reads (and later persists) what is staged.
+    expect(cas.getSync(b, 'private')).not.toBeNull()
+    await cas.flushBatch()
+    const reloaded = new ContentAddressedStore({ store })
+    await reloaded.preload()
+    expect((await reloaded.get(a, 'private'))?.bytes).toEqual(new Uint8Array([1]))
+    expect((await reloaded.get(b, 'private'))?.bytes).toEqual(new Uint8Array([2]))
+    // Unbalanced closes are no-ops.
+    cas.rollbackBatch()
+    await cas.flushBatch()
+  })
+
   it('supports staged replay batches with rollback and filtered flush', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })

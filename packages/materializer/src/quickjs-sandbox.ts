@@ -233,7 +233,7 @@ export interface ReducerInvocationInput {
   }[]
   /** Visible topic states; read lazily by `ctx.topic()` / `ctx.query()` through host calls. */
   readonly topics: Readonly<Record<string, JsonValue>>
-  /** Optional precomputed content hash of a visible topic state (memoization key for nested queries). */
+  /** The topic binding's `config`, exposed deep-frozen as `ctx.config`. */
   readonly config?: JsonValue
   readonly cas: ContentAddressedStore
   readonly casPartition: CasPartition
@@ -400,6 +400,18 @@ class VmThrow extends Error {
   constructor(readonly error: QuickJSHandle) { super('VM_EXCEPTION') }
 }
 
+/** Set when an invocation reads anything beyond its arguments (ctx members, stateful builtins). */
+interface PurityProbe { touched: boolean }
+
+const NESTED_QUERY_MEMO_MAX = 512
+
+function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string): string {
+  return JSON.stringify([
+    depth, input.local === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
+    input.maxMemoryBytes, input.maxFuel, input.imports, input.builtins, input.config ?? null, input.state,
+  ]) + payloadJson
+}
+
 /** Per-invocation entry module name (also what a reducer resolves `__chronolog_entry__` to). */
 const ENTRY_MODULE_NAME = '__chronolog_entry__'
 const VALID_EXPORT_ID = /^[A-Za-z_$][A-Za-z0-9_$]*$/u
@@ -516,7 +528,15 @@ export class QuickJsSandbox {
   readonly #sqliteDriver: SqliteBuiltinDriver | undefined
   readonly #watchdogMs: number
   readonly #runtimePool: ({ readonly qjs: QuickJSWASMModule; readonly runtime: QuickJSRuntime } | undefined)[] = []
-  /** Nested control-topic query memo: result plus the exact fuel it consumed (re-charged on hit). */
+  /**
+   * Results of pure nested queries: key -> result JSON and the fuel the call consumed. Only
+   * successful calls that touched no ctx member or stateful builtin are recorded, so the result is
+   * a function of the key alone. Each runtime has its own deterministic stack budget
+   * (`QUICKJS_NESTED_STACK_BYTES`, set at the call site, independent of the caller's depth) and a
+   * fresh runtime per consensus call, so a hit charges exactly the fuel a cold run would and ends
+   * the same way.
+   */
+  readonly #nestedQueryMemo = new Map<string, { readonly json: string; readonly fuel: number }>()
   /** Content-addressed immutable cache: casHash -> parsed chronolog-pkg/v1 manifest or decoded UTF-8 JS source. */
   readonly #moduleCache = new Map<string, DecodedCasModule>()
   readonly #wasmSandbox = new WasmSandbox()
@@ -549,12 +569,18 @@ export class QuickJsSandbox {
       this.#runtimePool[i] = undefined
     }
     this.#moduleCache.clear()
+    this.#nestedQueryMemo.clear()
     this.#wasmSandbox.clearCache()
   }
 
   /**
    * Inspect a module CAS node (demand-paging if needed) to check whether it is a pure-WASM package.
    */
+  #rememberNestedQuery(key: string, json: string, fuel: number): void {
+    if (this.#nestedQueryMemo.size >= NESTED_QUERY_MEMO_MAX) this.#nestedQueryMemo.delete(this.#nestedQueryMemo.keys().next().value!)
+    this.#nestedQueryMemo.set(key, { json, fuel })
+  }
+
   #inspectCasModuleSync(
     hash: string,
     cas: ContentAddressedStore,
@@ -674,9 +700,10 @@ export class QuickJsSandbox {
     depth: number,
     fuel: FuelMeter,
     stack: StackLatch = { exhausted: false, corrupted: false },
+    purity?: PurityProbe,
   ): ReducerInvocationResult {
     try {
-      const result = this.#invokeContext(qjs, input, depth, fuel, stack)
+      const result = this.#invokeContext(qjs, input, depth, fuel, stack, purity)
       if (!stack.exhausted) return result
       // A nested query or host bridge exhausted the stack; the reducer may have caught the error.
       if (depth > 0) throw new StackExhaustedSignal()
@@ -692,7 +719,7 @@ export class QuickJsSandbox {
     }
   }
 
-  #invokeContext(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch): ReducerInvocationResult {
+  #invokeContext(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, purity?: PurityProbe): ReducerInvocationResult {
     const local = input.local === true
     const runtime = this.#acquireRuntime(qjs, depth, local)
     const openDbs = new Map<number, SqliteDbHandle>()
@@ -934,6 +961,8 @@ export class QuickJsSandbox {
         installHost = (builtin) => {
           if (installed.has(builtin)) return
           installed.add(builtin)
+          // chronolog:crypto is a pure function of its arguments; every other builtin reads host state.
+          if (purity !== undefined && builtin !== 'chronolog:crypto') purity.touched = true
           for (const name of HOST_BUILTIN_FUNCTIONS[builtin]) {
             const fn = hostImpls.get(name)
             if (fn === undefined) continue
@@ -965,27 +994,40 @@ export class QuickJsSandbox {
             return JSON.stringify(topicState)
           }
           const nestedPartition: CasPartition = (readPartition === 'public' || isControlTopic(topicName)) ? 'public' : input.casPartition
+          const nestedInput: ReducerInvocationInput = {
+            imports: input.imports,
+            builtins: input.builtins,
+            ...(input.topicBindings === undefined ? {} : { topicBindings: input.topicBindings }),
+            moduleSpecifier: binding.module,
+            exportName: binding.export ?? 'default',
+            method: 'query',
+            logId: input.logId,
+            state: topicState,
+            payload: normalizeJsonValue(rawQueryInput),
+            topics: input.topics,
+            ...(binding.config === undefined ? {} : { config: binding.config }),
+            cas: input.cas,
+            casPartition: nestedPartition,
+            readOnly: true,
+            maxMemoryBytes: input.maxMemoryBytes,
+            maxFuel: input.maxFuel,
+            ...(local ? { local } : {}),
+          }
+          // A nested query that read nothing beyond its own arguments is a pure function of them:
+          // replay its recorded result and fuel instead of compiling and running the module again
+          // (e.g. `ctx.can()` asking `$admission` once per op).
+          const memoKey = nestedQueryMemoKey(nestedInput, depth + 1, inputJson)
+          const memo = this.#nestedQueryMemo.get(memoKey)
+          if (memo !== undefined) {
+            perfCount('vm.query.memo')
+            fuel.charge(memo.fuel)
+            return memo.json
+          }
+          const fuelBefore = fuel.used
+          const purity: PurityProbe = { touched: false }
           let nestedRes: ReducerInvocationResult
           try {
-            nestedRes = this.#invokeSync(qjs, {
-              imports: input.imports,
-              builtins: input.builtins,
-              ...(input.topicBindings === undefined ? {} : { topicBindings: input.topicBindings }),
-              moduleSpecifier: binding.module,
-              exportName: binding.export ?? 'default',
-              method: 'query',
-              logId: input.logId,
-              state: topicState,
-              payload: normalizeJsonValue(rawQueryInput),
-              topics: input.topics,
-              ...(binding.config === undefined ? {} : { config: binding.config }),
-              cas: input.cas,
-              casPartition: nestedPartition,
-              readOnly: true,
-              maxMemoryBytes: input.maxMemoryBytes,
-              maxFuel: input.maxFuel,
-              ...(local ? { local } : {}),
-            }, depth + 1, fuel, stack)
+            nestedRes = this.#invokeSync(qjs, nestedInput, depth + 1, fuel, stack, purity)
           } catch (err) {
             if (err instanceof MissingDependencyError) {
               missingDep ??= err
@@ -1000,7 +1042,9 @@ export class QuickJsSandbox {
             }
             throw new Error(`TOPIC_QUERY_FAILED:${nestedRes.code}:${nestedRes.detail ?? ''}`)
           }
-          return JSON.stringify(nestedRes.value)
+          const json = JSON.stringify(nestedRes.value)
+          if (!purity.touched && missingDep === null && !stack.exhausted && !timedOut) this.#rememberNestedQuery(memoKey, json, fuel.used - fuelBefore)
+          return json
         }
 
         // Verified cross-log sub-state query against a pinned snapshot inside $mounts!
@@ -1322,6 +1366,8 @@ export class QuickJsSandbox {
           const handle = ctx.newFunction(name, (...args) => {
             if (missingDep !== null) throw missingDep
             if (stack.exhausted) throw new StackExhaustedSignal()
+            // Every ctx member reads replica state beyond (state, input, config, logId).
+            if (purity !== undefined) purity.touched = true
             fuel.charge(HOST_CALL_FUEL)
             try {
               return fn(...args)

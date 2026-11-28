@@ -92,6 +92,8 @@ describe('snapshot trust (S1/S2)', () => {
     expect(await victim.exportMaterializedSnapshot()).toBeNull()
 
     await victim.mergeFacts({ ...facts, casNodes: [], retentions: [] })
+    // Verification runs in the background once every covered op is held; wait for it.
+    expect(await victim.settleProvisionalSnapshot()).toBe(false)
     expect(victim.snapshotProvisional).toBe(false)
     expect(victim.rejectedSnapshots).toBe(1)
     expect(await victim.query('kv', { key: 'k1' })).toEqual(await sessA.query('kv', { key: 'k1' }))

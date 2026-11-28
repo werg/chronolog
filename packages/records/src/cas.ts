@@ -93,7 +93,8 @@ export class ContentAddressedStore {
   readonly #staged = new Map<string, { readonly encoded: Uint8Array; readonly node: CasNode; readonly partitions: Set<CasPartition> }>()
   readonly #known = new Map<string, Set<CasPartition>>()
   readonly #pinned = new Set<string>()
-  #inBatch = false
+  /** Open staged batches (kernels replaying concurrently on one store each hold one). */
+  #batchDepth = 0
   #gcInProgress = false
 
   constructor(options: CasOptions) {
@@ -173,44 +174,57 @@ export class ContentAddressedStore {
     return true
   }
 
-  /** Begin a staged replay batch: synchronous puts stay in RAM until flushBatch(). */
+  get #inBatch(): boolean { return this.#batchDepth > 0 }
+
+  /**
+   * Begin a staged replay batch: synchronous puts stay in RAM until flushBatch(). Batches nest
+   * (several kernels may replay concurrently on one store): staged nodes are content-addressed and
+   * shared, every flush persists what is staged, and staged nodes are discarded only when the last
+   * open batch rolls back.
+   */
   beginBatch(): void {
-    if (this.#inBatch) throw new Error('CAS_BATCH_ALREADY_ACTIVE')
-    this.#inBatch = true
+    this.#batchDepth++
   }
 
-  /** Discard all uncommitted staged writes from the active batch. */
+  /** Close one batch without persisting; the staged nodes are dropped once no batch is open. */
   rollbackBatch(): void {
-    this.#staged.clear()
-    this.#inBatch = false
+    if (this.#batchDepth === 0) return
+    this.#batchDepth--
+    if (this.#batchDepth === 0) this.#staged.clear()
   }
 
-  /** Persist staged chunks (optionally filtered to a reachable set) to BytesStore in one flush. */
+  /** Persist staged chunks (optionally filtered to a reachable set) to BytesStore in one flush, closing one batch. */
   async flushBatch(keepHashes?: ReadonlySet<string>): Promise<void> {
-    if (!this.#inBatch) return
+    if (this.#batchDepth === 0) return
+    const items = [...this.#staged].filter(([hash]) => keepHashes === undefined || keepHashes.has(hash))
     const entries: BytesStoreEntry[] = []
-    for (const [hash, item] of this.#staged) {
-      if (keepHashes !== undefined && !keepHashes.has(hash)) continue
+    for (const [hash, item] of items) {
       const known = this.#known.get(hash)
       for (const partition of item.partitions) {
         if (known?.has(partition)) continue
         entries.push({ key: this.#key(partition, hash), value: item.encoded })
       }
     }
-    for (let i = 0; i < entries.length; i += 128) {
-      await writeBytesMany(this.#store, entries.slice(i, i + 128), { durability: 'relaxed' })
+    try {
+      for (let i = 0; i < entries.length; i += 128) {
+        await writeBytesMany(this.#store, entries.slice(i, i + 128), { durability: 'relaxed' })
+      }
+    } catch (error) {
+      this.rollbackBatch()
+      throw error
     }
-    for (const [hash, item] of this.#staged) {
-      if (keepHashes !== undefined && !keepHashes.has(hash)) continue
+    for (const [hash, item] of items) {
       const parts = this.#known.get(hash) ?? new Set<CasPartition>()
       for (const partition of item.partitions) {
         parts.add(partition)
         this.#touchCache(hash, item.encoded, item.node, partition)
       }
       this.#known.set(hash, parts)
+      // A partition added by a concurrent batch after the snapshot above stays staged.
+      if ([...this.#staged.get(hash)?.partitions ?? []].every(p => parts.has(p))) this.#staged.delete(hash)
     }
-    this.#staged.clear()
-    this.#inBatch = false
+    this.#batchDepth--
+    if (this.#batchDepth === 0) this.#staged.clear()
   }
 
   /** Synchronous put into staged RAM for deterministic reducer execution (committed on flushBatch()). */

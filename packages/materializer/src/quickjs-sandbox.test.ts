@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { bytesToHex, perfCounters, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CRYPTO_BUILTIN_ID, OperationalTimeoutError, QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
@@ -259,6 +259,23 @@ describe('QuickJsSandbox deterministic fuel', () => {
     expect(await minimalFuel(cold.sandbox, cold.input, 'twice')).toBe(twice)
     expect(await minimalFuel(cold.sandbox, cold.input, 'once')).toBe(once)
     expect(await minimalFuel(cold.sandbox, cold.input, 'own')).toBe(await minimalFuel(sandbox, input, 'own'))
+  })
+
+  it('memoizes only nested queries that read nothing beyond their arguments', async () => {
+    const { sandbox, input } = await setup(`
+      export const pure = { query(state, q) { return (state || 0) + q.n; } };
+      export const reads = { query(state, q, ctx) { return ctx.topic('other') + q.n; } };
+      export const ask = { reduce(_s, tx, ctx) { return { ok: true, state: [ctx.query('$pure', { n: 1 }), ctx.query('$reads', { n: 1 })] }; } };
+    `)
+    const topicBindings = { $pure: { module: 'app/m', export: 'pure' }, $reads: { module: 'app/m', export: 'reads' } }
+    const run = (other: number, pure: number): Promise<JsonValue> => value(sandbox, input({ exportName: 'ask', topicBindings, topics: { $pure: pure, other } }))
+    const before = perfCounters()['vm.query.memo'] ?? 0
+    expect(await run(10, 1)).toEqual({ ok: true, state: [2, 11] })
+    // The impure query sees the changed topic; the pure one is replayed from the memo.
+    expect(await run(20, 1)).toEqual({ ok: true, state: [2, 21] })
+    expect((perfCounters()['vm.query.memo'] ?? 0) - before).toBe(1)
+    // A different argument state is a different key.
+    expect(await run(20, 5)).toEqual({ ok: true, state: [6, 21] })
   })
 
   it('charges host bridges by bytes, and a caught exhaustion still ends the call as vm:fuel_exhausted', async () => {
