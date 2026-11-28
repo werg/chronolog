@@ -43,3 +43,4 @@ node tools/package-peer-session.mjs --no-native-rtc # Relay-only tarball (no wer
 - Always run `pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check` before committing.
 - Never commit dirty provenance archives into downstream repos (`tendriller` requires `dirty: false` in `provenance.json`).
 - Keep `pnpm docs:check` green when modifying any Markdown file.
+- Keep the Tendriller cookbooks in step. Cookbooks in `tendriller-contrib` name the files they were written from as `sources: ["chronolog:<path>", ...]`. After changing, renaming or deleting files here, list the affected cookbooks with `git diff --name-only HEAD | sed 's|^|chronolog:|' | grep -rlFf - ../tendriller-contrib/cookbooks` and update them. A renamed or deleted source path fails contrib's `npm run check`.
