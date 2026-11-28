@@ -44,6 +44,27 @@ function concatByteList(parts: readonly Uint8Array[]): Uint8Array {
   return out
 }
 
+/** `encodeHead(major, BigInt(n))` for a non-negative safe integer length or count. */
+function encodeLengthHead(major: number, n: number): Uint8Array {
+  if (n < 24) return Uint8Array.of((major << 5) | n)
+  if (n <= 0xff) return Uint8Array.of((major << 5) | 24, n)
+  if (n <= 0xffff) return Uint8Array.of((major << 5) | 25, n >>> 8, n & 0xff)
+  return encodeHead(major, BigInt(n))
+}
+
+/** One CBOR head + payload item (a text or byte string) without intermediate parts. */
+function encodeStringItem(major: number, bytes: Uint8Array): Uint8Array {
+  const n = bytes.length
+  if (n > 0xffff) return concatBytes(encodeHead(major, BigInt(n)), bytes)
+  const head = n < 24 ? 1 : n <= 0xff ? 2 : 3
+  const out = new Uint8Array(head + n)
+  if (head === 1) out[0] = (major << 5) | n
+  else if (head === 2) { out[0] = (major << 5) | 24; out[1] = n }
+  else { out[0] = (major << 5) | 25; out[1] = n >>> 8; out[2] = n & 0xff }
+  out.set(bytes, head)
+  return out
+}
+
 function encodeHead(major: number, value: bigint): Uint8Array {
   canonicalInvariant(value >= 0n && value <= MAX_UINT64, 'INTEGER_OUT_OF_RANGE', 'CBOR integer is outside uint64 range')
   if (value < 24n) return Uint8Array.of((major << 5) | Number(value))
@@ -88,11 +109,11 @@ function encodeValue(value: CborValue, depth: number): Uint8Array {
   if (value === false) return Uint8Array.of(0xf4)
   if (value === true) return Uint8Array.of(0xf5)
   if (typeof value === 'bigint') return encodeBigint(value)
-  if (typeof value === 'string') { const bytes = utf8(value); return concatBytes(encodeHead(3, BigInt(bytes.length)), bytes) }
-  if (value instanceof Uint8Array) return concatBytes(encodeHead(2, BigInt(value.length)), value)
+  if (typeof value === 'string') return encodeStringItem(3, utf8(value))
+  if (value instanceof Uint8Array) return encodeStringItem(2, value)
   if (Array.isArray(value)) {
     const arr = value as readonly CborValue[]
-    const parts: Uint8Array[] = [encodeHead(4, BigInt(arr.length))]
+    const parts: Uint8Array[] = [encodeLengthHead(4, arr.length)]
     for (let i = 0; i < arr.length; i++) parts.push(encodeValue(arr[i]!, depth + 1))
     return concatByteList(parts)
   }
@@ -100,7 +121,7 @@ function encodeValue(value: CborValue, depth: number): Uint8Array {
     const entries = [...value].map(([key, item]) => ({ key: encodeValue(key, depth + 1), value: encodeValue(item, depth + 1) }))
       .sort((a, b) => a.key.length === b.key.length ? compareBytes(a.key, b.key) : a.key.length - b.key.length)
     for (let index = 1; index < entries.length; index += 1) canonicalInvariant(!equalBytes(entries[index - 1]!.key, entries[index]!.key), 'CBOR_NON_CANONICAL', 'Duplicate canonical CBOR map key')
-    const parts: Uint8Array[] = [encodeHead(5, BigInt(entries.length))]
+    const parts: Uint8Array[] = [encodeLengthHead(5, entries.length)]
     for (let i = 0; i < entries.length; i++) {
       parts.push(entries[i]!.key, entries[i]!.value)
     }

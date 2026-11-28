@@ -82,6 +82,13 @@ Now:
 - **Keyed rosters**: `$admission.members` is `{ [publicKey]: record }` in every preset, every
   per-op check is a key lookup, and `$keys` asks `{ kind: 'members', publicKeys }` for just the
   keys an op names instead of the whole roster.
+- **Text-size gates**: a container is inlined into a view message only when it is small in values
+  *and* in text (`VIEW_INLINE_SIZE`, `VIEW_FILL_INLINE_SIZE`, measured by `jsonShape(v).size`), so
+  filling a map of PQ member records or X-Wing lockboxes (~2.4 K hex each) sends keys and links,
+  not every entry's ciphertext.
+- **Host-side constants**: `$reducers` is validated once per state object (not per op), `$seals`
+  comparisons use the memoized Merkle hash, and canonical CBOR encodes ASCII text and small heads
+  without TextEncoder/BigInt round trips.
 
 Median per-op merge time (Node 22, load ≈ 3; `bench/results/admission-{before,after}.json`):
 
@@ -89,13 +96,22 @@ Median per-op merge time (Node 22, load ≈ 3; `bench/results/admission-{before,
 |---|---|---|---|---|---|
 | before (ms/op) | 12.5 | 6.9 | 7.6 | 9.1 | 14.0 |
 | after (ms/op) | 9.9 | 6.1 | 5.9 | 5.8 | 6.4 |
+| + size gates, host constants (ms/op) | 8.7 | 5.3 | 4.7 | 4.2 | 4.8 |
+| same, `--pq` members (ms/op) | 12.7 | 5.4 | 4.4 | 4.8 | 5.3 |
 | SHA-256 bytes/op before → after | 6.8 K → 7.7 K | 7.5 K → 8.7 K | 12.9 K → 9.4 K | 21.2 K → 11.7 K | 38.0 K → 17.4 K |
+
+With `--pq` (members carry X-Wing wrap keys, so records and lockboxes are ~2.5 K of text each),
+interleaved A/B runs before the size gates measured 7.3–7.7 ms/op at N = 60 against 6.4 after,
+and the VM-bound message text per op fell from ≈ 95 K to ≈ 11 K characters (`bench/results/admission-pq-after.json`).
 
 About 2 ms of each op is the Ed25519 verification of the incoming op (`verifyEd25519Sync`), and
 ≈ 3 ms is five warm-image QuickJS invocations. What still grows with N, with a small constant, is
 copying the keyed maps an op extends (`{ ...members, [pk]: record }`, a group epoch's `boxes`):
 the VM copies N references and the host hashes one N-entry node (≈ 100 B per entry). Bucketed maps
-would remove that term; they are not needed at these sizes.
+would remove that term; they are not needed at these sizes. Native Ed25519 (WebCrypto/OpenSSL)
+is deliberately not used for consensus verification: implementations disagree on non-canonical
+encodings and small-order points, and validity must not depend on the platform, so every peer and
+the reducer `chronolog:crypto` builtin share `verifyEd25519Sync` (noble, `zip215: false`).
 
 ## Kernel lifetime
 

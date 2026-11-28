@@ -9,8 +9,9 @@ import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
  * facts are computed once and cached by object identity, so a new state's facts cost only its new
  * containers:
  *
- * - `jsonShape`: node count and height (the `normalizeJsonValue` limits, checked compositionally)
- *   and whether the tree is already in normalized form (sorted keys, plain data, no `-0`).
+ * - `jsonShape`: node count and height (the `normalizeJsonValue` limits, checked compositionally),
+ *   whether the tree is already in normalized form (sorted keys, plain data, no `-0`), and its
+ *   approximate JSON text size (what the VM bridge uses to choose eager or lazy transfer).
  * - `jsonDigest`: the Merkle content hash and the exact canonical-CBOR size of the tree.
  *
  * Merkle definition (CRDT contract §4, `topic` hash). For a primitive `v`, `H(v) =
@@ -36,6 +37,8 @@ export interface JsonShape {
   readonly height: number
   /** True when `normalizeJsonValue(value)` would return a structurally identical tree. */
   readonly normalized: boolean
+  /** Size of the tree's JSON text in UTF-16 units, approximately (`jsonSizeOf`): what transferring it costs. */
+  readonly size: number
 }
 
 export interface JsonDigest {
@@ -48,16 +51,30 @@ export interface JsonDigest {
 const shapes = new WeakMap<object, JsonShape>()
 const digests = new WeakMap<object, JsonDigest & { readonly raw: Uint8Array }>()
 
-const PRIMITIVE_SHAPE: JsonShape = Object.freeze({ nodes: 1, height: 0, normalized: true })
-const ODD_PRIMITIVE: JsonShape = Object.freeze({ nodes: 1, height: 0, normalized: false })
+const NULL_SHAPE: JsonShape = Object.freeze({ nodes: 1, height: 0, normalized: true, size: 4 })
+const ODD_PRIMITIVE: JsonShape = Object.freeze({ nodes: 1, height: 0, normalized: false, size: 4 })
 
 /** Encoded size of a 32-byte CBOR byte string (2-byte header + 32 bytes). */
 const HASH_BSTR_BYTES = 34
 
+/** Text size of a primitive: strings by length (+2 quotes), everything else counts 8. */
+function primitiveSize(v: unknown): number {
+  return typeof v === 'string' ? v.length + 2 : 8
+}
+
 function primitiveShape(v: unknown): JsonShape {
-  if (v === null || typeof v === 'boolean' || typeof v === 'string') return PRIMITIVE_SHAPE
-  if (typeof v === 'number') return Number.isFinite(v) && !Object.is(v, -0) ? PRIMITIVE_SHAPE : ODD_PRIMITIVE
+  if (v === null) return NULL_SHAPE
+  if (typeof v === 'boolean' || typeof v === 'string') return { nodes: 1, height: 0, normalized: true, size: primitiveSize(v) }
+  if (typeof v === 'number') return Number.isFinite(v) && !Object.is(v, -0) ? { nodes: 1, height: 0, normalized: true, size: 8 } : ODD_PRIMITIVE
   return ODD_PRIMITIVE
+}
+
+/**
+ * Size contribution of one container entry: the child's size plus its key (+4 for quotes, colon
+ * and comma) or, in an array, 1 for the comma. Containers add 2 for their brackets.
+ */
+export function entrySize(key: string | null, childSize: number): number {
+  return childSize + (key === null ? 1 : key.length + 4)
 }
 
 /** Node count, height and normalized-ness of a tree (memoized per container). */
@@ -68,6 +85,7 @@ export function jsonShape(value: unknown): JsonShape {
   let nodes = 1
   let height = 0
   let normalized = true
+  let size = 2
   if (Array.isArray(value)) {
     if (Reflect.ownKeys(value).length !== value.length + 1) normalized = false
     for (let i = 0; i < value.length; i++) {
@@ -75,6 +93,7 @@ export function jsonShape(value: unknown): JsonShape {
       if (desc === undefined || !('value' in desc) || desc.enumerable !== true) { normalized = false; continue }
       const s = jsonShape(desc.value)
       nodes += s.nodes
+      size += entrySize(null, s.size)
       if (s.height + 1 > height) height = s.height + 1
       if (!s.normalized) normalized = false
     }
@@ -91,18 +110,19 @@ export function jsonShape(value: unknown): JsonShape {
       if (!('value' in desc)) { normalized = false; continue }
       const s = jsonShape(desc.value)
       nodes += s.nodes
+      size += entrySize(key, s.size)
       if (s.height + 1 > height) height = s.height + 1
       if (!s.normalized) normalized = false
     }
   }
-  const shape: JsonShape = { nodes, height, normalized }
+  const shape: JsonShape = { nodes, height, normalized, size }
   shapes.set(value, shape)
   return shape
 }
 
 /** Record the shape of a container the caller built in normalized form from measured children. */
-export function adoptJsonShape(container: object, nodes: number, height: number): void {
-  shapes.set(container, { nodes, height, normalized: true })
+export function adoptJsonShape(container: object, nodes: number, height: number, size: number): void {
+  shapes.set(container, { nodes, height, normalized: true, size })
 }
 
 /** Whether a tree is within the default `normalizeJsonValue` depth/node limits. */

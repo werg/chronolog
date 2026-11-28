@@ -617,9 +617,27 @@ function checkSealsMonotonicity(beforeRaw: JsonValue | undefined, afterRaw: Json
   return { ok: true }
 }
 
+/** Canonical identity of a value: its Merkle content hash, memoized per container (O(new containers)). */
 function canonicalValueTag(val: JsonValue | undefined): string {
   if (val === undefined) return 'U'
-  return `V:${bytesToHex(encodeCanonicalJsonCbor(val))}`
+  return `V:${jsonDigest(val).hash}`
+}
+
+const reducersConfigs = new WeakMap<object, { readonly config: ReducersConfig } | { readonly error: unknown }>()
+
+/**
+ * `assertValidReducersConfig`, memoized per `$reducers` state object (kernel topic states are
+ * immutable, so one validation serves every op until `$reducers` itself changes).
+ */
+function reducersConfigOf(raw: JsonValue | undefined): ReducersConfig {
+  if (raw === null || typeof raw !== 'object') return assertValidReducersConfig(raw)
+  let memo = reducersConfigs.get(raw)
+  if (memo === undefined) {
+    try { memo = { config: assertValidReducersConfig(raw) } } catch (error) { memo = { error } }
+    reducersConfigs.set(raw, memo)
+  }
+  if ('error' in memo) throw memo.error
+  return memo.config
 }
 
 function readTopicPath(root: JsonValue | undefined, path: string): JsonValue | undefined {
@@ -646,7 +664,7 @@ function readTopicPath(root: JsonValue | undefined, path: string): JsonValue | u
 function reducerBindingTag(reducersRaw: JsonValue | undefined, topic: string): string {
   if (reducersRaw === undefined) return 'NONE'
   let cfg: ReducersConfig
-  try { cfg = assertValidReducersConfig(reducersRaw) } catch { return 'INVALID' }
+  try { cfg = reducersConfigOf(reducersRaw) } catch { return 'INVALID' }
   const b = cfg.topics[topic]
   if (b === undefined) return 'UNBOUND'
   return canonicalValueTag({
@@ -662,7 +680,7 @@ function reducerBindingTag(reducersRaw: JsonValue | undefined, topic: string): s
 function directBindingTag(reducersRaw: JsonValue | undefined, topic: string): string {
   if (reducersRaw === undefined) return 'NONE'
   let cfg: ReducersConfig
-  try { cfg = assertValidReducersConfig(reducersRaw) } catch { return 'INVALID' }
+  try { cfg = reducersConfigOf(reducersRaw) } catch { return 'INVALID' }
   const b = cfg.topics[topic]
   if (b === undefined) return 'UNBOUND'
   return canonicalValueTag({ module: cfg.imports[b.module] ?? b.module, export: b.export ?? 'default', config: b.config ?? null })
@@ -1787,7 +1805,7 @@ export class TopicKernel {
         if (!op.view.visible(chk.topic)) return foreign(chk.topic, 'query', i)
         let config: ReducersConfig
         try {
-          config = assertValidReducersConfig(work.topics.$reducers)
+          config = reducersConfigOf(work.topics.$reducers)
         } catch (err) {
           return { code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err), checkIndex: i }
         }
@@ -1826,7 +1844,7 @@ export class TopicKernel {
     const core = op.core
     let config: ReducersConfig
     try {
-      config = assertValidReducersConfig(work.topics.$reducers)
+      config = reducersConfigOf(work.topics.$reducers)
     } catch (err) {
       return { kind: 'rejected', code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err) }
     }
@@ -1856,7 +1874,7 @@ export class TopicKernel {
     for (const update of updates) {
       let stepConfig: ReducersConfig
       try {
-        stepConfig = assertValidReducersConfig(workingTopics.$reducers)
+        stepConfig = reducersConfigOf(workingTopics.$reducers)
       } catch (err) {
         return { kind: 'rejected', code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err) }
       }
@@ -1890,7 +1908,7 @@ export class TopicKernel {
       const digest = jsonDigest(nextTopicState)
       if (digest.bytes > this.genesis.limits.maxTopicStateBytes) return { kind: 'rejected', code: 'limit:max_topic_state_bytes' }
       if (update.topic === '$reducers') {
-        try { assertValidReducersConfig(nextTopicState) } catch (err) {
+        try { reducersConfigOf(nextTopicState) } catch (err) {
           return { kind: 'rejected', code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err) }
         }
       }
@@ -1928,7 +1946,7 @@ export class TopicKernel {
     // 4. Optional flat semantic post-condition $admission.verify(before, after, tx, ctx), resolved
     //    from the post-state config; skipped in O(1) once a binding is known not to export verify.
     let postConfig: ReducersConfig | null = null
-    try { postConfig = assertValidReducersConfig(workingTopics.$reducers) } catch { /* validated above */ }
+    try { postConfig = reducersConfigOf(workingTopics.$reducers) } catch { /* validated above */ }
     const postAdmission = postConfig?.topics.$admission
     if (postConfig !== null && postAdmission !== undefined) {
       const verifyKey = reducerBindingTag(workingTopics.$reducers, '$admission')
@@ -2012,7 +2030,7 @@ export class TopicKernel {
         return structuredClone(hit)
       }
     }
-    const reducersConfig = assertValidReducersConfig(sourceTopics.$reducers)
+    const reducersConfig = reducersConfigOf(sourceTopics.$reducers)
     const binding = reducersConfig.topics[topic]
     const state = Object.hasOwn(sourceTopics, topic) ? sourceTopics[topic]! : null
     if (binding === undefined) return structuredClone(state)
@@ -2198,7 +2216,7 @@ export class TopicKernel {
 
   /** Collect exported command/query descriptions across all bound topics (for MCP & scoped tools). */
   async describe(): Promise<Readonly<Record<string, JsonValue>>> {
-    const reducersConfig = assertValidReducersConfig(this.#topics.$reducers)
+    const reducersConfig = reducersConfigOf(this.#topics.$reducers)
     const out: Record<string, JsonValue> = {}
     const liveKeys = new Set<string>()
     for (const [topic, binding] of Object.entries(reducersConfig.topics)) {
@@ -2341,7 +2359,7 @@ export class TopicKernel {
     }
     return async (input) => {
       let reducersConfig: ReducersConfig
-      try { reducersConfig = assertValidReducersConfig(this.#topics.$reducers) } catch { return null }
+      try { reducersConfig = reducersConfigOf(this.#topics.$reducers) } catch { return null }
       const binding = reducersConfig.topics.$admission
       if (binding === undefined) return null
       const visibleControlTopics = filterPublicTopics(this.#topics)

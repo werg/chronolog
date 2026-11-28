@@ -1,14 +1,15 @@
 import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { HOST_BYTES_PER_FUEL } from './wasm-sandbox.js'
-import { adoptJsonShape, jsonShape, JSON_LIMITS_DETAIL, normalizeShared, withinJsonLimits } from './json-tree.js'
+import { adoptJsonShape, entrySize, jsonShape, JSON_LIMITS_DETAIL, normalizeShared, withinJsonLimits } from './json-tree.js'
 
 /**
  * JSON across the QuickJS boundary in O(touched + new), not O(state).
  *
  * Inputs (state, tx, config, `ctx.topic()`, `ctx.query()` results, verify's before/after) enter the
  * VM as deep-frozen *views* of the host's immutable JSON trees. A small container (at most
- * `VIEW_INLINE_NODES` values, inside a parent of at most `VIEW_FILL_INLINE_NODES`) is sent whole;
- * a larger one becomes a frozen-on-first-touch Proxy
+ * `VIEW_INLINE_NODES` values and `VIEW_INLINE_SIZE` text units, inside a parent of at most
+ * `VIEW_FILL_INLINE_NODES` values and `VIEW_FILL_INLINE_SIZE` units) is sent whole; a larger one
+ * becomes a frozen-on-first-touch Proxy
  * whose target is filled by one host call (`node(id)`) the first time any trap runs, after which
  * the traps are dropped and the Proxy forwards natively to its frozen target. A view is
  * indistinguishable from the deep-frozen plain data the reducer used to receive (same keys, order,
@@ -25,14 +26,20 @@ import { adoptJsonShape, jsonShape, JSON_LIMITS_DETAIL, normalizeShared, withinJ
  * counts on one per-invocation transfer meter at `HOST_BYTES_PER_FUEL` bytes per fuel unit.
  */
 
-/** Containers with at most this many values are sent to the VM whole rather than as lazy views. */
+/**
+ * Containers with at most this many values, and at most `VIEW_INLINE_SIZE` units of JSON text
+ * (`jsonShape(v).size`), are sent to the VM whole rather than as lazy views.
+ */
 export const VIEW_INLINE_NODES = 64
+export const VIEW_INLINE_SIZE = 4096
 /**
  * A fill inlines small children only when the filled container itself has at most this many
- * values; a larger one (a big keyed map) sends each container child as its own lazy view, so
- * copying or looking up a few entries never transfers the rest.
+ * values and `VIEW_FILL_INLINE_SIZE` units of text; a larger one (a big keyed map, or a map of
+ * lockboxes) sends each container child as its own lazy view, so copying or looking up a few
+ * entries never transfers the rest: a fill costs O(keys), not O(subtree text).
  */
 export const VIEW_FILL_INLINE_NODES = 256
+export const VIEW_FILL_INLINE_SIZE = 8192
 /** Transfer-meter bytes charged per container crossing the boundary (in either direction). */
 export const VIEW_NODE_BYTES = 64
 
@@ -262,7 +269,8 @@ export class JsonBridge {
     if (value === null || typeof value !== 'object') { vals.push(value); return }
     const id = this.#nodes.length
     this.#nodes.push(value)
-    if (inline && jsonShape(value).nodes <= VIEW_INLINE_NODES) {
+    const shape = inline ? jsonShape(value) : undefined
+    if (shape !== undefined && shape.nodes <= VIEW_INLINE_NODES && shape.size <= VIEW_INLINE_SIZE) {
       vals.push(value)
       links.push(index, id, INLINE)
     } else {
@@ -305,7 +313,8 @@ export class JsonBridge {
     const vals: JsonValue[] = []
     const links: number[] = []
     let text: string
-    const inline = jsonShape(value).nodes <= VIEW_FILL_INLINE_NODES
+    const shape = jsonShape(value)
+    const inline = shape.nodes <= VIEW_FILL_INLINE_NODES && shape.size <= VIEW_FILL_INLINE_SIZE
     if (Array.isArray(value)) {
       const list = value as readonly JsonValue[]
       for (let i = 0; i < list.length; i++) this.#slot(list[i]!, i, vals, links, inline)
@@ -344,7 +353,7 @@ export class JsonBridge {
 
   #rebuild([rootVals, rootLinks, nodes]: [JsonValue[], number[], [0 | 1, JsonValue[], number[], string[]?][]]): JsonValue {
     const built: Container[] = []
-    const resolve = (vals: JsonValue[], links: readonly number[]): { nodes: number; height: number } => {
+    const resolve = (vals: JsonValue[], links: readonly number[], keys?: readonly string[]): { nodes: number; height: number; size: number } => {
       for (let j = 0; j < links.length; j += 2) {
         const code = links[j + 1]!
         if (code >= 0) {
@@ -358,30 +367,33 @@ export class JsonBridge {
       }
       let count = 1
       let height = 0
+      let size = 2
       for (let i = 0; i < vals.length; i++) {
         const v = vals[i]
         if (v === undefined) throw new BridgeOutputError('VIEW_EXPORT_INVALID')
         const s = jsonShape(v)
         count += s.nodes
+        size += entrySize(keys === undefined ? null : keys[i]!, s.size)
         if (s.height + 1 > height) height = s.height + 1
       }
-      return { nodes: count, height }
+      return { nodes: count, height, size }
     }
     for (const [isArray, vals, links, keys] of nodes) {
-      const shape = resolve(vals, links)
+      if (isArray !== 1 && (!Array.isArray(keys) || keys.length !== vals.length || !keys.every(k => typeof k === 'string') || new Set(keys).size !== keys.length)) {
+        throw new BridgeOutputError('VIEW_EXPORT_INVALID')
+      }
+      const shape = resolve(vals, links, isArray === 1 ? undefined : keys)
       let out: Container
       if (isArray === 1) {
         out = vals
       } else {
-        if (!Array.isArray(keys) || keys.length !== vals.length || !keys.every(k => typeof k === 'string') || new Set(keys).size !== keys.length) {
-          throw new BridgeOutputError('VIEW_EXPORT_INVALID')
-        }
-        const order = keys.map((_, i) => i).sort((a, b) => (keys[a]! < keys[b]! ? -1 : keys[a]! > keys[b]! ? 1 : 0))
+        const names = keys!
+        const order = names.map((_, i) => i).sort((a, b) => (names[a]! < names[b]! ? -1 : names[a]! > names[b]! ? 1 : 0))
         const rec: Record<string, JsonValue> = {}
-        for (const i of order) defineOwnProp(rec, keys[i]!, vals[i]!)
+        for (const i of order) defineOwnProp(rec, names[i]!, vals[i]!)
         out = rec
       }
-      adoptJsonShape(out, shape.nodes, shape.height)
+      adoptJsonShape(out, shape.nodes, shape.height, shape.size)
       built.push(out)
     }
     resolve(rootVals, rootLinks)

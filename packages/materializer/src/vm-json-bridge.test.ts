@@ -171,6 +171,23 @@ describe('JSON views across the QuickJS boundary', () => {
     }
   })
 
+  it('copy a keyed map without transferring its entries\' text: fill cost is O(keys), not O(subtree bytes)', async () => {
+    const input = await setup(REDUCER)
+    // 25 records x 9 values fit the node gates; only their text (a PQ lockbox is ~2.4k hex) differs.
+    const withBlob = (len: number): JsonValue => {
+      const state = bigState(25) as { members: Record<string, Record<string, JsonValue>> }
+      const members: Record<string, JsonValue> = {}
+      for (const [pk, rec] of Object.entries(state.members)) members[pk] = { ...rec, blob: 'f'.repeat(len) }
+      return normalizeJsonValue({ ...state, members })
+    }
+    const key = (0).toString(16).padStart(64, '0')
+    const small = await fuelOf(new QuickJsSandbox(), input({ state: withBlob(40), payload: { kind: 'put', key } }))
+    const large = await fuelOf(new QuickJsSandbox(), input({ state: withBlob(4_000), payload: { kind: 'put', key } }))
+    // Only the one touched record's extra text crosses (under one 32 KiB transfer unit).
+    expect(large - small).toBeLessThanOrEqual(1)
+    expect(jsonShape(withBlob(4_000)).size).toBeGreaterThan(100_000)
+  })
+
   it('report invalid outputs exactly as before, counting shared subtrees toward the limits', async () => {
     const input = await setup(REDUCER)
     const sandbox = new QuickJsSandbox()

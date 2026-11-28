@@ -4,6 +4,17 @@ const textEncoder = new TextEncoder()
 const fatalTextDecoder = new TextDecoder('utf-8', { fatal: true })
 
 export function utf8(value: string): Uint8Array {
+  // ASCII (keys, hex, base64url: nearly every canonical string) is its own UTF-8 and has no surrogates.
+  if (value.length <= 256) {
+    const out = new Uint8Array(value.length)
+    let i = 0
+    for (; i < value.length; i++) {
+      const c = value.charCodeAt(i)
+      if (c >= 0x80) break
+      out[i] = c
+    }
+    if (i === value.length) return out
+  }
   const encoded = textEncoder.encode(value)
   try {
     if (fatalTextDecoder.decode(encoded) !== value) throw new CanonicalError('INVALID_UTF8', 'Text contains an unpaired UTF-16 surrogate')
