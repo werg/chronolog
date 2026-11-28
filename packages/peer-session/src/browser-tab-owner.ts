@@ -56,13 +56,17 @@ export function coordinateNetworkLeader(profileId: string, options: NetworkLeade
   const channel = typeof globalThis.BroadcastChannel === 'function' ? new BroadcastChannel(`${ns}:net:${profileId}`) : null
   let stopped = false
   let holding = false
+  // Whether onRole has reported any role yet. A tab that never wins the lock must still hear
+  // `false` once, or its owner keeps its default (active) participation under the shared peer id.
+  let announced = false
   let releaseHeld: (() => void) | null = null
   let hiddenTimer: ReturnType<typeof setTimeout> | undefined
   let trying = false
 
   const isVisible = (): boolean => doc === undefined || doc.visibilityState !== 'hidden'
   const setHolding = (next: boolean): void => {
-    if (holding === next) return
+    if (announced && holding === next) return
+    announced = true
     holding = next
     try { options.onRole(next) } catch { /* caller callback error */ }
   }
@@ -167,7 +171,9 @@ export function coordinateNetworkLeader(profileId: string, options: NetworkLeade
   globalThis.addEventListener?.('focus', onFocus)
   globalThis.addEventListener?.('pagehide', onFreeze)
 
-  void tryAcquire()
+  // The first attempt settles quickly (ifAvailable, or a short ping before stealing); if it
+  // ends without the lock, report the follower role once.
+  void tryAcquire().then(() => { if (!stopped && !announced) setHolding(false) })
 
   const stop = (): void => {
     if (stopped) return
