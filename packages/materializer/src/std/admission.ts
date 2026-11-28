@@ -15,7 +15,9 @@
  *
  * State shape: `members` is keyed by public key (`{ [publicKey]: record }`, every record also naming
  * its `publicKey`) in all three presets, so checking, admitting or updating one member reads and
- * rewrites that record only. The roster query still lists members sorted by public key.
+ * rewrites that record only. The roster query still lists members sorted by public key. The array
+ * form of logs created before (their immutable genesis, or state written by an older pinned module
+ * before a `$reducers` upgrade) is read as the same map; the next write stores the map.
  *
  * All three presets (`attestedAdmission`, `openAdmission`, `multisigAdmission`) are built by
  * `defineAdmission(model)` from one shared core (rotateWrapKey, common admin control actions,
@@ -79,6 +81,20 @@ function putMember(map, record) {
 }
 function memberList(map) {
   return Object.keys(map).sort().map(k => map[k]);
+}
+
+/**
+ * The keyed members map of a state, reading the array form of logs created before members were
+ * keyed (their genesis is immutable): each record under its own publicKey, later entries winning,
+ * entries without a valid publicKey dropped. A write stores the map form.
+ */
+function membersMap(raw) {
+  if (Array.isArray(raw)) {
+    const out = {};
+    for (const m of raw) if (m && typeof m === 'object' && HEX32.test(m.publicKey || '')) out[m.publicKey] = m;
+    return out;
+  }
+  return isPlainMap(raw) ? raw : {};
 }
 
 function normalizeMember(m) {
@@ -1026,7 +1042,7 @@ export function defineAdmission(model) {
 
 function normalizeAttested(state) {
   const s = state && typeof state === 'object' ? state : {};
-  return { ...s, members: isPlainMap(s.members) ? s.members : {}, admission: s.admission ?? null };
+  return { ...s, members: membersMap(s.members), admission: s.admission ?? null };
 }
 
 function policyOf(cur) {
@@ -1326,7 +1342,7 @@ function normalizeOpen(state) {
   const s = state && typeof state === 'object' ? state : {};
   return {
     admins: Array.isArray(s.admins) ? sortedKeys(s.admins.filter(k => HEX32.test(k || ''))) : [],
-    members: isPlainMap(s.members) ? s.members : {},
+    members: membersMap(s.members),
     openRead: s.openRead !== false,
     openWrite: s.openWrite !== false,
     blockedAuthors: Array.isArray(s.blockedAuthors) ? sortedKeys(s.blockedAuthors.filter(k => HEX32.test(k || ''))) : [],

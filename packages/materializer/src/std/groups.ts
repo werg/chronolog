@@ -291,8 +291,19 @@ function rosterOf(ctx, publicKeys) {
     for (const pk of pks) if (typeof pk === 'string' && !cache.has(pk) && !want.includes(pk)) want.push(pk);
     if (want.length === 0) return;
     const r = ctx.query('$admission', { kind: 'members', publicKeys: want });
+    if (!r || typeof r !== 'object' || want.some(pk => !Object.prototype.hasOwnProperty.call(r, pk))) {
+      // An \`$admission\` without the per-key query (an older pinned module): read the roster.
+      const roster = ctx.query('$admission', { kind: 'roster' });
+      const readers = roster && Array.isArray(roster.readers) ? roster.readers : [];
+      const list = roster && Array.isArray(roster.members) ? roster.members : [];
+      for (const pk of want) {
+        const m = list.find(x => x && x.publicKey === pk) || null;
+        cache.set(pk, { reader: readers.includes('*') || readers.includes(pk), member: m && typeof m === 'object' ? m : null });
+      }
+      return;
+    }
     for (const pk of want) {
-      const e = r && typeof r === 'object' && Object.prototype.hasOwnProperty.call(r, pk) ? r[pk] : null;
+      const e = r[pk];
       cache.set(pk, {
         reader: Boolean(e && e.reader === true),
         member: e && e.member && typeof e.member === 'object' ? e.member : null,
