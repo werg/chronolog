@@ -1,10 +1,11 @@
 import { BrowserMetadataStore } from './browser-metadata.js'
+import { assertBrowserProfileId } from './browser-profile.js'
 import { openApplicationDevice, type ApplicationDevice } from './device.js'
 
 /** Open the protocol identity in its Worker; uses multi-tab lock-free IndexedDB storage. */
 export async function openBrowserDevice(options: { readonly name: string; readonly create?: true }): Promise<ApplicationDevice> {
   if (typeof document !== 'undefined') throw new Error('BROWSER_PEER_WORKER_REQUIRED')
-  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(options.name)) throw new Error('BROWSER_STORAGE_NAME_INVALID')
+  assertBrowserProfileId(options.name)
   const metadata = await BrowserMetadataStore.open(options.name)
   try {
     return await openApplicationDevice({

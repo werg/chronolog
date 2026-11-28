@@ -11,7 +11,6 @@ export * from './definition.js'
 export { createApplicationBackend } from './application-backend.js'
 export {
   TAB_OWNER_PROTOCOL,
-  requestPersistentStorage,
   coordinateNetworkLeader,
   connectTabWorkerOwner,
   createTabWorkerIdentity,
@@ -20,3 +19,11 @@ export {
   type TabWorkerAttachment,
   type TabWorkerServicesHandle,
 } from './browser-tab-owner.js'
+export {
+  requestPersistentStorage,
+  persistentStorageState,
+  wipeBrowserProfile,
+  browserProfileDatabases,
+  createIndexedDbSnapshotStorage,
+  type ProfileViewStorage,
+} from './browser-profile.js'

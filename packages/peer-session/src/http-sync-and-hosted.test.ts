@@ -350,6 +350,44 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
     }
   })
 
+  it('counts local facts not yet delivered to the host while it is unreachable, and settles them on a completed round', async () => {
+    const control = new Map<string, Uint8Array>()
+    const store: BlindSyncStore = {
+      listIds: () => Promise.resolve([...control.keys()]),
+      getFacts: (_scope, ids) => Promise.resolve(ids.flatMap(id => control.has(id) ? [{ id, bytes: control.get(id)! }] : [])),
+      async putFacts(_scope, items) { for (const item of items) control.set(item.id, item.bytes); return { accepted: items.length } },
+    }
+    const handler = createHttpSyncHandler({ store })
+    let online = false
+    const fetchHost: typeof fetch = async (input, init) => online ? handler(new Request(input, init)) : Promise.reject(new TypeError('offline'))
+    const dev = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const created = await createLogGenesis({
+      creator: { publicKey: dev.identity.publicKey, wrapKey: dev.wrapKey.publicKey, reader: true, writer: true, administrator: true },
+      privateLog: false,
+      imports: { 'app/notes': `export default { reduce(state, tx) { return { ok: true, state: tx.payload }; }, query(state) { return state; } };` },
+      topics: { notes: { module: 'app/notes' } },
+    })
+    const session = await createApplicationSession({ device: dev, genesis: created.genesisBytes, casNodes: created.casNodes })
+    const link = connectHttpSync(session, { baseUrl: 'https://host.test', fetch: fetchHost, intervalMs: 0, pushDelayMs: 1 })
+    const counts: number[] = []
+    const stop = link.onPendingDelivery(count => counts.push(count))
+    try {
+      expect(link.pendingDelivery).toBe(0)
+      await (await session.submit({ updates: [{ topic: 'notes', input: { text: 'offline' } }] })).materialized()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(link.pendingDelivery).toBe(1)
+      await expect(link.synchronize()).rejects.toThrow()
+      expect(link.pendingDelivery).toBe(1)
+      online = true
+      await link.synchronize()
+      expect(link.pendingDelivery).toBe(0)
+      expect(counts).toEqual([1, 0])
+      expect(control.size).toBeGreaterThan(0)
+    } finally {
+      stop(); link.close(); await session.close(); await dev.close?.()
+    }
+  })
+
   it('parses Retry-After as delta-seconds or an HTTP date, capped at five minutes', () => {
     expect(retryAfterMs(null)).toBeUndefined()
     expect(retryAfterMs('2')).toBe(2000)

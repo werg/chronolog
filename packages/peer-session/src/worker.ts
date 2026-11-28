@@ -1,5 +1,6 @@
 export { createApplicationSession, type CreateApplicationSessionOptions } from './index.js'
 export { openBrowserDevice } from './browser-device.js'
+export { requestPersistentStorage, persistentStorageState, wipeBrowserProfile, browserProfileDatabases } from './browser-profile.js'
 export { createApplicationOwner } from './session-owner.js'
 export type * from './owner-types.js'
 export { openWorkerWebRtcConnection } from './worker-transport.js'

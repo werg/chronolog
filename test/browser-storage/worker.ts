@@ -1,6 +1,7 @@
 import { encodeCanonicalCbor } from '@chronolog/canonical'
 import { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
-import { openBrowserDevice, probeBrowserCapabilities } from '@chronolog/peer-session/worker'
+import { browserProfileDatabases, openBrowserDevice, probeBrowserCapabilities, wipeBrowserProfile } from '@chronolog/peer-session/worker'
+import { createIndexedDbSnapshotStorage } from '@chronolog/peer-session/browser'
 import type { BytesStore } from '@chronolog/records'
 
 const endpoint = globalThis as unknown as {
@@ -80,7 +81,7 @@ async function idbConformance(name: string): Promise<void> {
 
   // Corrupt envelope detection
   const database = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('chronolog-data:' + name, 3)
+    const request = indexedDB.open('chronolog-data:' + name, 4)
     request.onsuccess = () => { resolve(request.result) }
     request.onerror = () => { reject(request.error) }
   })
@@ -94,6 +95,23 @@ async function idbConformance(name: string): Promise<void> {
   store = await IndexedDbBytesStore.open(name)
   await fails(store.get('ordering'), 'INDEXEDDB_VALUE_CORRUPT')
   await store.close()
+}
+
+async function wipeProfile(name: string): Promise<void> {
+  const device = await openBrowserDevice({ name, create: true })
+  const storage = await device.openStorage()
+  await storage.store.put('history/test', Uint8Array.of(1))
+  const snapshots = createIndexedDbSnapshotStorage(name)
+  await snapshots.setItem('view', 'snapshot')
+  check(await snapshots.getItem('view') === 'snapshot', 'snapshot store round trip')
+  // The device and snapshot connections are still open: the wipe closes them.
+  await wipeBrowserProfile(name)
+  const left = (await indexedDB.databases()).map(database => database.name)
+  for (const database of browserProfileDatabases(name)) check(!left.includes(database), 'wiped ' + database)
+  try { await storage.close() } catch { /* closed by the wipe */ }
+  try { await device.close() } catch { /* closed by the wipe */ }
+  await fails(openBrowserDevice({ name }), 'APPLICATION_DEVICE_NOT_FOUND')
+  await wipeBrowserProfile(name)
 }
 
 async function run(name: string): Promise<{ id: string; storageId: string; backend: string }> {
@@ -118,6 +136,7 @@ async function run(name: string): Promise<{ id: string; storageId: string; backe
   await device.close()
 
   await idbConformance(name + '-conformance')
+  await wipeProfile(name + '-wipe')
   return { id: device.identity.publicKey, storageId: device.storageId, backend: report.events.backend }
 }
 async function resume(name: string): Promise<{ id: string; storageId: string }> {

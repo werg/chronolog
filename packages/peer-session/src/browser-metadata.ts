@@ -1,4 +1,5 @@
 import type { DeviceMetadataStore } from './device.js'
+import { PROFILE_METADATA_DATABASE_PREFIX } from './browser-profile.js'
 
 const TABLE = 'metadata'
 const MAX_BYTES = 16 * 1024 * 1024
@@ -17,7 +18,7 @@ export class BrowserMetadataStore implements DeviceMetadataStore {
     if (typeof indexedDB === 'undefined') return Promise.reject(new Error('BROWSER_IDENTITY_STORAGE_UNAVAILABLE'))
     return new Promise((resolve, reject) => {
       let failed = false
-      const request = indexedDB.open(`chronolog-metadata:${name}`, 1)
+      const request = indexedDB.open(PROFILE_METADATA_DATABASE_PREFIX + name, 1)
       request.onupgradeneeded = () => { request.result.createObjectStore(TABLE) }
       request.onerror = () => { reject(request.error ?? new Error('BROWSER_IDENTITY_STORAGE_UNAVAILABLE')) }
       request.onblocked = () => { failed = true; reject(new Error('BROWSER_IDENTITY_STORAGE_BLOCKED')) }

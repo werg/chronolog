@@ -47,6 +47,15 @@ export interface HttpSyncLink {
   readonly signal: AbortSignal
   /** Result of the last completed synchronization, or null. */
   readonly last: HttpSyncLinkResult | null
+  /**
+   * Facts this session authored locally that this link has not yet delivered to its host:
+   * added when authored, removed when a completed round pushed them (or the host refused them).
+   * Stays above zero while the host is unreachable, which is how a caller detects the first
+   * undeliverable write. Facts delivered only to peers still count until a round completes.
+   */
+  readonly pendingDelivery: number
+  /** Called with the new `pendingDelivery` whenever it changes. Returns an unsubscribe function. */
+  onPendingDelivery(listener: (count: number) => void): () => void
   /** Reconcile both scopes now (coalesced with a running synchronization). */
   synchronize(): Promise<HttpSyncLinkResult>
   close(): void
@@ -69,6 +78,15 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
   let pushTimer: ReturnType<typeof setTimeout> | undefined
   /** Facts authored locally since the last completed round of their scope: certainly not on the host yet. */
   const fresh: Record<FactScope, Set<string>> = { public: new Set(), private: new Set() }
+  const pendingListeners = new Set<(count: number) => void>()
+  const pendingDelivery = (): number => fresh.public.size + fresh.private.size
+  let reportedPending = 0
+  const reportPending = (): void => {
+    const count = pendingDelivery()
+    if (count === reportedPending) return
+    reportedPending = count
+    for (const listener of [...pendingListeners]) { try { listener(count) } catch { /* observers do not control sync */ } }
+  }
 
   const getFacts = (scope: FactScope) => (ids: readonly string[]): Promise<readonly HttpSyncFactItem[]> => {
     const out: HttpSyncFactItem[] = []
@@ -112,6 +130,7 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
       })
       // The round completed: those facts were delivered or reported refused.
       for (const id of optimisticPush) fresh[scope].delete(id)
+      reportPending()
       return result
     }
     let result = await reconcile()
@@ -174,6 +193,7 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
 
   const stopFacts = session.onFacts((delta: FactsDelta) => {
     for (const item of delta.items) if (item.source === undefined) fresh[item.scope].add(item.id)
+    reportPending()
     if (!delta.items.some(item => item.source !== HTTP_SYNC_SOURCE)) return
     if (pushTimer !== undefined || !automatic()) return
     pushTimer = setTimeout(() => { pushTimer = undefined; background() }, pushDelayMs)
@@ -188,6 +208,7 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
     clearInterval(poll)
     clearTimeout(pushTimer)
     clearTimeout(retryTimer)
+    pendingListeners.clear()
   }
   signal.addEventListener('abort', close, { once: true })
   background()
@@ -195,6 +216,12 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
   return {
     signal,
     get last() { return last },
+    get pendingDelivery() { return pendingDelivery() },
+    onPendingDelivery(listener) {
+      if (signal.aborted) return () => {}
+      pendingListeners.add(listener)
+      return () => { pendingListeners.delete(listener) }
+    },
     synchronize,
     close,
   }

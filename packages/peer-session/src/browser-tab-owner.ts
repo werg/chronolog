@@ -4,24 +4,6 @@ import type { WorkerApplicationSession } from './worker-application.js'
 
 export const TAB_OWNER_PROTOCOL = 'chronolog/tab-owner/v1'
 
-/**
- * Request persistent browser storage so IndexedDB device keys and journals
- * are kept out of best-effort eviction. Never throws; returns null if unsupported.
- */
-export function requestPersistentStorage(): Promise<boolean | null> {
-  const nav = (globalThis as { navigator?: { storage?: { persist?: () => Promise<boolean>; persisted?: () => Promise<boolean> } } }).navigator
-  const storage = nav?.storage
-  if (typeof storage?.persist !== 'function') return Promise.resolve(null)
-  return (async () => {
-    try {
-      if (typeof storage.persisted === 'function' && await storage.persisted()) return true
-      return await storage.persist!()
-    } catch {
-      return false
-    }
-  })()
-}
-
 export interface NetworkLeaderOptions {
   readonly tabId?: string
   readonly namespace?: string
@@ -217,8 +199,6 @@ export interface ConnectTabWorkerOwnerOptions<S extends TabWorkerServicesHandle 
   readonly timeoutMs?: number
   /** Aborting closes the attachment at any point, including after it opened. */
   readonly signal?: AbortSignal
-  /** Ask for persistent storage (default true). */
-  readonly persistStorage?: boolean
   /**
    * `'retire'` (default): a non-persisted `pagehide` closes services synchronously, posts
    * `retire` to the Worker before the page goes away, then releases. `'ignore'`: the host does it.
@@ -234,8 +214,6 @@ export interface TabWorkerAttachment<S extends TabWorkerServicesHandle | undefin
   readonly ownerInstanceId: string
   /** What `onWorker` returned. */
   readonly services: S
-  /** `requestPersistentStorage()` result (null when unsupported or not requested). */
-  readonly storagePersisted: Promise<boolean | null>
   /** Ask the Worker to resync from the shared store and run its `onWake` hook. */
   wake(): void
   close(): Promise<void>
@@ -301,7 +279,6 @@ export async function connectTabWorkerOwner<S extends TabWorkerServicesHandle | 
   const timeoutMs = options.timeoutMs ?? 30_000
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new SessionError('OWNER_CONFIGURATION_INVALID', 'Opening timeout must be finite and positive')
   options.signal?.throwIfAborted()
-  const storagePersisted = options.persistStorage === false ? Promise.resolve(null) : requestPersistentStorage()
 
   const lifetime = new AbortController()
   const worker = new Worker(url, { type: 'module', name: options.workerName ?? `chronolog-owner:${options.profileId}` })
@@ -368,7 +345,6 @@ export async function connectTabWorkerOwner<S extends TabWorkerServicesHandle | 
       worker,
       ownerInstanceId: ready.ownerInstanceId,
       services: services as S,
-      storagePersisted,
       wake() { try { worker.postMessage({ protocol, type: 'wake' }) } catch { /* ignore */ } },
       close: () => release(new Error('TAB_DETACHED')),
     })
@@ -412,7 +388,6 @@ export async function createTabWorkerIdentity(options: {
   readonly protocol?: string
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
-  readonly persistStorage?: boolean
 }): Promise<string> {
   const url = validateWorkerUrl(options)
   const protocol = options.protocol ?? TAB_OWNER_PROTOCOL
@@ -425,7 +400,6 @@ export async function createTabWorkerIdentity(options: {
     })
     worker.postMessage({ protocol, type: 'identity', id, profileId: options.profileId, ...(options.configuration === undefined ? {} : { configuration: options.configuration }) })
     const { publicKey } = await reply
-    if (options.persistStorage !== false) void requestPersistentStorage()
     return publicKey
   } finally {
     worker.terminate()

@@ -1,14 +1,17 @@
 import type { ApplicationChange as InlineApplicationChange } from './session-types.js'
 import type { ApplicationReadView, MaterializedRevision, SessionStatus } from './session-types.js'
+import { createIndexedDbSnapshotStorage, type LiveViewSnapshotStorage } from './browser-profile.js'
 export interface LiveViewSnapshot<Value> { readonly revision: MaterializedRevision; readonly value: Value; readonly stale?: boolean }
 export interface LiveView<Value> { readonly snapshot: LiveViewSnapshot<Value> | null; readonly status: SessionStatus | null; readonly error: unknown; ready(options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<LiveViewSnapshot<Value>>; refresh(): Promise<LiveViewSnapshot<Value>>; subscribe(listener: (value: LiveViewSnapshot<Value>) => void): () => void; close(): void }
 export interface ReactiveReadView { readonly revision: MaterializedRevision; release(): void | Promise<void> }
 export interface ReactiveSession<View extends ReactiveReadView = ApplicationReadView> { readView(): Promise<View>; onChange(listener: (change: InlineApplicationChange) => void): () => void; onStatus(listener: (value: SessionStatus) => void): () => void }
-export interface LiveViewPersistStorage { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem?(key: string): void }
+export type { LiveViewSnapshotStorage } from './browser-profile.js'
 
-function readPersistedSnapshot<Value>(key: string, storage: LiveViewPersistStorage): LiveViewSnapshot<Value> | null {
+/** Serialized snapshots above this size are not persisted. */
+const MAX_PERSISTED_SNAPSHOT_CHARS = 512 * 1024
+
+function parsePersistedSnapshot<Value>(raw: string | null): LiveViewSnapshot<Value> | null {
   try {
-    const raw = storage.getItem(key)
     if (!raw) return null
     const parsed = JSON.parse(raw) as { readonly revision?: MaterializedRevision; readonly value?: Value }
     if (!parsed || typeof parsed !== 'object' || !parsed.revision || typeof parsed.revision.digest !== 'string') return null
@@ -18,14 +21,18 @@ function readPersistedSnapshot<Value>(key: string, storage: LiveViewPersistStora
   }
 }
 
-function writePersistedSnapshot<Value>(key: string, storage: LiveViewPersistStorage, snap: LiveViewSnapshot<Value>): void {
+function serializeSnapshot<Value>(snap: LiveViewSnapshot<Value>): string | null {
   try {
     const serialized = JSON.stringify({ revision: snap.revision, value: snap.value })
-    if (serialized.length <= 512 * 1024) storage.setItem(key, serialized)
-  } catch { /* Quota or non-JSON value — best effort only */ }
+    return serialized.length <= MAX_PERSISTED_SNAPSHOT_CHARS ? serialized : null
+  } catch { return null /* non-JSON value: not persisted */ }
 }
 
-/** Invalidation rederives a coherent captured snapshot. Supports optional stale-while-revalidate cache for instant warm paint. */
+/**
+ * Invalidation rederives a coherent captured snapshot. With `persistKey`, the last derived
+ * snapshot is stored and painted (marked `stale: true`) before the first real read finishes:
+ * the stored read starts at creation and is emitted only if no derivation has landed yet.
+ */
 export function createLiveView<Value, View extends ReactiveReadView = ApplicationReadView>(
   session: ReactiveSession<View>,
   derive: (view: View) => Value | Promise<Value>,
@@ -37,17 +44,36 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
     readonly watchTopics?: readonly string[]
     /** Optional SQL table filter: skip re-derivation when a forward SQL update only touched unrelated tables. */
     readonly watchTables?: readonly string[]
-    /** Optional storage key for instant stale-while-revalidate paint before Worker/WASM boots. */
+    /** Storage key for instant stale-while-revalidate paint before the Worker and WASM boot. */
     readonly persistKey?: string
-    readonly storage?: LiveViewPersistStorage
+    /**
+     * Browser profile whose `chronolog-views:<profileId>` IndexedDB database holds the snapshot
+     * (removed by `wipeBrowserProfile`). Required with `persistKey` unless `storage` is given.
+     */
+    readonly profileId?: string
+    /** Caller-supplied sync or async snapshot storage; replaces the IndexedDB default. */
+    readonly storage?: LiveViewSnapshotStorage
   } = {},
 ): LiveView<Value> {
-  const persistStorage = options.persistKey !== undefined
-    ? (options.storage ?? (typeof globalThis !== 'undefined' && 'localStorage' in globalThis ? (globalThis as { localStorage?: LiveViewPersistStorage }).localStorage : undefined))
-    : undefined
-  let snapshot: LiveViewSnapshot<Value> | null = (options.persistKey !== undefined && persistStorage !== undefined)
-    ? readPersistedSnapshot<Value>(options.persistKey, persistStorage)
-    : null
+  const persistKey = options.persistKey
+  let persistStorage: LiveViewSnapshotStorage | undefined
+  if (persistKey !== undefined) {
+    if (options.storage !== undefined) persistStorage = options.storage
+    else if (options.profileId === undefined) throw new Error('LIVE_VIEW_PROFILE_REQUIRED')
+    else if (typeof indexedDB !== 'undefined') persistStorage = createIndexedDbSnapshotStorage(options.profileId)
+  }
+  let snapshot: LiveViewSnapshot<Value> | null = null
+  /** A derivation has landed: a stored snapshot read must never overwrite it. */
+  let derived = false
+  let writes: Promise<void> = Promise.resolve()
+  const persist = (snap: LiveViewSnapshot<Value>): void => {
+    if (persistKey === undefined || persistStorage === undefined) return
+    const serialized = serializeSnapshot(snap)
+    if (serialized === null) return
+    const storage = persistStorage
+    // Chain writes so an older snapshot never lands after a newer one.
+    writes = writes.then(() => storage.setItem(persistKey, serialized)).catch(() => { /* quota: best effort */ })
+  }
   let status: SessionStatus | null = null, error: unknown = null, closed = false, dirty = false, running = false
   const listeners = new Set<(snapshot: LiveViewSnapshot<Value>) => void>(), waiters = new Set<{ resolve(value: LiveViewSnapshot<Value>): void; reject(error: unknown): void }>()
   let stopChange: () => void = () => {}, stopStatus: () => void = () => {}
@@ -61,13 +87,19 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
         try {
           view = await session.readView(); const value = await derive(view)
           if (closed) return
-          if (dirty) continue
-          snapshot = { revision: view.revision, value }; error = null
-          if (options.persistKey !== undefined && persistStorage !== undefined) {
-            writePersistedSnapshot(options.persistKey, persistStorage, snapshot)
+          // Publish every completed derive even when newer facts arrived meanwhile: it is coherent
+          // at its own revision, and dropping it would starve first paint under a steady fact
+          // stream. Derives run one at a time, so a later publish is always of a newer read; the
+          // loop then derives the newer state.
+          // A rederive of the revision already delivered changes nothing for observers.
+          const repeat = snapshot !== null && snapshot.stale !== true && snapshot.revision.digest === view.revision.digest
+          error = null; derived = true
+          if (!repeat) {
+            snapshot = { revision: view.revision, value }
+            persist(snapshot)
+            for (const listener of listeners) notify(() => listener(snapshot!))
           }
-          for (const listener of listeners) notify(() => listener(snapshot!))
-          for (const waiter of waiters) waiter.resolve(snapshot); waiters.clear()
+          for (const waiter of waiters) waiter.resolve(snapshot!); waiters.clear()
         } catch (failure) { error = failure; notify(() => options.onError?.(failure)); for (const waiter of waiters) waiter.reject(failure); waiters.clear() }
         finally { await view?.release() }
       }
@@ -101,5 +133,19 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
   })
   stopStatus = session.onStatus(value => { const prevDb = status?.database; status = value; notify(() => options.onStatus?.(value)); if (value.phase === 'closed') close(); else if (value.database === 'ready' && prevDb !== 'ready') invalidate() })
   options.signal?.addEventListener('abort', close, { once: true }); if (options.signal?.aborted) close(); else invalidate()
+  if (persistKey !== undefined && persistStorage !== undefined && !closed) {
+    const paint = (raw: string | null): void => {
+      const stale = parsePersistedSnapshot<Value>(raw)
+      if (stale === null || closed || derived || snapshot !== null) return
+      snapshot = stale
+      for (const listener of listeners) notify(() => listener(stale))
+    }
+    try {
+      const pending = persistStorage.getItem(persistKey)
+      // A synchronous store paints before createLiveView returns; an async one as soon as it resolves.
+      if (typeof pending === 'string' || pending === null) paint(pending)
+      else void Promise.resolve(pending).then(paint, () => { /* unreadable: no warm paint */ })
+    } catch { /* unreadable: no warm paint */ }
+  }
   return { get snapshot() { return snapshot }, get status() { return status }, get error() { return error }, ready, refresh() { snapshot = null; return ready() }, subscribe(listener) { if (closed) throw new Error('LIVE_VIEW_CLOSED'); listeners.add(listener); if (snapshot !== null) notify(() => listener(snapshot!)); return () => { listeners.delete(listener) } }, close }
 }

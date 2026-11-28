@@ -1,6 +1,6 @@
 # Browser record storage
 
-A browser device keeps two IndexedDB databases per device name: a small identity store and a record store. All Chronolog state (signed operations, encrypted envelopes, admission evidence, retention receipts, key-group keys, the materialized cache, and every CAS node including `chronolog-db` SQLite pages) lives in the record store. Several tabs of the same profile open the same databases at the same time without an exclusive storage lock.
+A browser device keeps two IndexedDB databases per device name (the profile id): a small identity store and a record store. Persisted live-view snapshots live in a third. All Chronolog state (signed operations, encrypted envelopes, admission evidence, retention receipts, key-group keys, the materialized cache, and every CAS node including `chronolog-db` SQLite pages) lives in the record store. Several tabs of the same profile open the same databases at the same time without an exclusive storage lock.
 
 ## Databases
 
@@ -8,6 +8,9 @@ A browser device keeps two IndexedDB databases per device name: a small identity
 | --- | --- | --- |
 | `chronolog-metadata:<name>` | Signer identity, wrap keys (X25519 and X-Wing), device binding, retirement marker | `openBrowserDevice({ name })` |
 | `chronolog-data:<name>` | `IndexedDbBytesStore`: values, an atomic delta changelog, and per-tab changelog cursors | First durable access (`device.openStorage()`) |
+| `chronolog-views:<name>` | Persisted `createLiveView` snapshots | `createLiveView({ persistKey, profileId })` |
+
+`wipeBrowserProfile(name)` deletes all three, with or without a session open. Open Chronolog connections close themselves on the deletion.
 
 `openBrowserDevice` must run inside a dedicated Worker (`BROWSER_PEER_WORKER_REQUIRED` otherwise) and accepts names matching `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`. Opening the device reads only the identity store. Status checks, live signals, and publication reads do not open the record store.
 
@@ -22,7 +25,7 @@ Each tab runs its own dedicated Worker over the shared databases (`connectTabWor
 3. The changelog is pruned on every read. Entries that every live tab has acknowledged are deleted, and at most `changelogWindow` entries (default 65,536) are kept behind the latest sequence number. A tab whose cursor fell below the pruned floor (window overflow, or a tab frozen longer than `cursorTtlMs`, default 24 h) receives `reset: true` and rescans the store.
 4. Networking is separate from storage. `coordinateNetworkLeader` elects one live tab with a stealable Web Lock plus `BroadcastChannel` liveness pings to hold peer and host connections. Follower tabs keep reading and writing locally. Visible tabs steal the role from hidden or frozen holders.
 
-`connectTabWorkerOwner` also requests persistent storage (`requestPersistentStorage()`, disable with `persistStorage: false`), starts optional tab-side services through `onWorker` before the Worker boots, and on a non-persisted `pagehide` closes those services and retires the Worker (`pagehide: 'retire'`, the default). See [peer-session tab owners](../packages/peer-session/README.md#browser-tab-owners).
+`connectTabWorkerOwner` never requests persistent storage; call `requestPersistentStorage()` on app install or the first undeliverable write, and read `persistentStorageState()` for diagnostics. It starts optional tab-side services through `onWorker` before the Worker boots, and on a non-persisted `pagehide` closes those services and retires the Worker (`pagehide: 'retire'`, the default). See [peer-session tab owners](../packages/peer-session/README.md#browser-tab-owners).
 
 ## Capability probing
 
