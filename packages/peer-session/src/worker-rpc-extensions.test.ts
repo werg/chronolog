@@ -83,11 +83,11 @@ describe('Worker RPC bridge for SQL branching, time-travel, social recovery, com
         await branch.close()
       }
 
-      // 4. Compartment creation + Social Recovery setup over RPC
-      const comp = await client.createCompartment('admins', {
-        topics: ['vault'],
+      // 4. Key group creation + Social Recovery setup over RPC
+      const comp = await client.groups.create({
         members: [{ publicKey: ownerDev.identity.publicKey, wrapKey: ownerDev.wrapKey.publicKey }],
       })
+      expect(comp.groupId).toMatch(/^[0-9a-f]{64}$/u)
       expect((await comp.operation.materialized()).outcome).toBe('accepted')
 
       const setupOp = await client.setupSocialRecovery({

@@ -4,6 +4,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   FuelMeter,
   instrumentWasmModule,
+  WASM_MAX_CALL_DEPTH,
   WasmModuleRejectedError,
   WasmSandbox,
   type WasmCallHostContext,
@@ -137,6 +138,7 @@ describe('WasmSandbox deterministic metering', () => {
     const fuelImport = sec(2, vec([[...str('chronolog'), ...str('fuel_consume'), 0x00, 0x00]]))
     expect(reject(wasm([noop], { imports: fuelImport }))).toBe('import_forbidden:chronolog.fuel_consume')
     expect(reject(wasm([{ ...noop, export: '__chronolog_fuel' }]))).toBe('reserved_export')
+    expect(reject(wasm([{ ...noop, export: '__chronolog_depth' }]))).toBe('reserved_export')
     expect(reject(wasm([{ params: [F64], results: [F64], export: 'sq', body: [0x20, 0x00, 0x9f] }]))).toBe('accepted')
   })
 
@@ -146,5 +148,66 @@ describe('WasmSandbox deterministic metering', () => {
     expect(() => sandbox.invokeNumeric(hash, 'one', [], host())).toThrow(/WASM_MEMORY_LIMIT_EXCEEDED/)
     const roomy = await setup(mod, 1_000, 4 << 20)
     expect(roomy.sandbox.invokeNumeric(roomy.hash, 'one', [], roomy.host())).toBe(1)
+  })
+
+  describe('deterministic call depth', () => {
+    // rec(n) = n == 0 ? 0 : 1 + rec(n - 1), using n + 1 frames of weight 1.
+    const recBody = [0x20, 0x00, 0x45, 0x04, I32, 0x41, 0x00, 0x05, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x10, 0x00, 0x41, 0x01, 0x6a, 0x0b]
+    const rec = wasm([{ params: [I32], results: [I32], export: 'rec', body: recBody }])
+
+    it('traps recursion at exactly WASM_MAX_CALL_DEPTH frames, identically on every call', async () => {
+      const { sandbox, hash, host } = await setup(rec, 1_000_000)
+      expect(sandbox.invokeNumeric(hash, 'rec', [WASM_MAX_CALL_DEPTH - 1], host())).toBe(WASM_MAX_CALL_DEPTH - 1)
+      for (let i = 0; i < 3; i++) {
+        expect(() => sandbox.invokeNumeric(hash, 'rec', [WASM_MAX_CALL_DEPTH], host())).toThrow(/WASM_STACK_EXHAUSTED/)
+        expect(() => sandbox.invokeNumeric(hash, 'rec', [100_000], host())).toThrow(/WASM_STACK_EXHAUSTED/)
+        // The counter is reset per export call: a trapped call leaves no residue for the next one.
+        expect(sandbox.invokeNumeric(hash, 'rec', [WASM_MAX_CALL_DEPTH - 1], host())).toBe(WASM_MAX_CALL_DEPTH - 1)
+      }
+    })
+
+    it('weights frames by their locals', async () => {
+      // Same recursion with 160 extra i32 locals: weight 1 + floor((1 + 160 + 3) / 16) = 11.
+      const heavy = wasm([{ params: [I32], results: [I32], locals: new Array(160).fill(I32), export: 'rec', body: recBody }])
+      const { sandbox, hash, host } = await setup(heavy, 1_000_000)
+      const frames = Math.floor(WASM_MAX_CALL_DEPTH / 11)
+      expect(sandbox.invokeNumeric(hash, 'rec', [frames - 1], host())).toBe(frames - 1)
+      expect(() => sandbox.invokeNumeric(hash, 'rec', [frames], host())).toThrow(/WASM_STACK_EXHAUSTED/)
+    })
+
+    it('releases the frame on `return`, on a branch to the function label and on multi-value results', async () => {
+      // 0: early(x) { if (x) return 7; 8 }   1: label(x) { br 0 with 5 }   2: pair(x) -> (x, x)
+      // 3: drive(n) { loop: s += early(i) + label(i) + pair(i).0 - pair(i).1; i++ < n }  (5000 calls each)
+      const mod = wasm([
+        { params: [I32], results: [I32], body: [0x20, 0x00, 0x04, 0x40, 0x41, 0x07, 0x0f, 0x0b, 0x41, 0x08] },
+        { params: [I32], results: [I32], body: [0x41, 0x05, 0x0c, 0x00] },
+        { params: [I32], results: [I32, I32], body: [0x20, 0x00, 0x20, 0x00] },
+        {
+          params: [I32], results: [I32], locals: [I32, I32], export: 'drive',
+          body: [
+            0x03, 0x40,
+            0x20, 0x02, 0x20, 0x01, 0x10, 0x00, 0x6a, 0x20, 0x01, 0x10, 0x01, 0x6a,
+            0x20, 0x01, 0x10, 0x02, 0x6b, 0x6a, 0x21, 0x02,
+            0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01, 0x20, 0x00, 0x48, 0x0d, 0x00,
+            0x0b, 0x20, 0x02,
+          ],
+        },
+      ])
+      const { sandbox, hash, host } = await setup(mod, 1_000_000)
+      // i = 0 -> early 8, i > 0 -> early 7; label always 5; pair contributes 0.
+      expect(sandbox.invokeNumeric(hash, 'drive', [5000], host())).toBe(8 + 4999 * 7 + 5000 * 5)
+    })
+
+    it('ends a reducer that recurses too deeply as vm:stack_exhausted', async () => {
+      // alloc(n) -> 0; reduce(ptr, len) -> rec(1_000_000) as i64
+      const mod = wasm([
+        { params: [I32], results: [I32], body: recBody },
+        { params: [I32], results: [I32], export: 'alloc', body: [0x41, 0x00] },
+        { params: [I32, I32], results: [I64], export: 'reduce', body: [0x41, 0xc0, 0x84, 0x3d, 0x10, 0x00, 0xad] },
+      ], { memory: [0x01, 0x01, 0x01] })
+      const { sandbox, hash, host } = await setup(mod, 1_000_000)
+      const res = sandbox.invokeReducer({ wasmHash: hash, method: 'reduce', logId: 'ab'.repeat(32), state: null, payload: null, topics: {}, host: host() })
+      expect(res).toEqual({ ok: false, code: 'vm:stack_exhausted' })
+    })
   })
 })

@@ -7,6 +7,14 @@
  * - By default, sealing any path on topic `T` ALSO seals `reducers[T]` (preventing
  *   leaky data locks via reducer swap) unless `allowMutableReducer: true` is explicit.
  * - Monotonicity (no removal or weakening) and enforcement are guaranteed by TopicKernel itself.
+ * - On private logs `$seals.paths` may only name `$*` control topics (the kernel rejects anything
+ *   else), so public state never names private paths.
+ *
+ * `privateSeals` is the private-partition counterpart: bound to the encrypted topic
+ * `chronolog.seals.<group>` of key group `<group>` (`$reducers.topics[...].group`), it holds
+ * `paths` for that group's topics. The kernel enforces it exactly like `$seals.paths`, but only
+ * inside the group's partition, so the blind host never sees private topic paths. Reducer pins
+ * stay in public `$seals.reducers` (topic names are already public in `$reducers`).
  */
 export const STD_SEALS_SOURCE = `
 function normalizeSeals(state) {
@@ -136,6 +144,33 @@ export const monotonicSeals = {
       return { topic: input.topic, reducerSealed, paths: topicPaths };
     }
     return cur;
+  },
+};
+
+export const privateSeals = {
+  reduce(state, tx, ctx) {
+    if (!ctx.can('administrator')) return { ok: false, code: 'admin_required' };
+    const input = tx.payload;
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_input' };
+    const cur = normalizeSeals(state);
+    const ignoredReducers = {};
+    const paths = { ...cur.paths };
+    const list = input.action === 'sealPath' ? [input] : (input.action === 'seal' && Array.isArray(input.paths) ? input.paths : null);
+    if (!list || list.length === 0) return { ok: false, code: input.action === 'seal' || input.action === 'sealPath' ? 'invalid_seal' : 'unknown_action' };
+    for (const p of list) {
+      const res = applyPathSeal(ignoredReducers, paths, { ...p, allowMutableReducer: true });
+      if (!res.ok) return res;
+    }
+    return { ok: true, state: { paths }, events: [{ topic: 'seals.updated', payload: { pathCount: list.length } }] };
+  },
+  query(state, input) {
+    const cur = normalizeSeals(state);
+    if (input && typeof input === 'object' && typeof input.topic === 'string') {
+      const topicPaths = cur.paths[input.topic] || {};
+      if (typeof input.path === 'string') return { topic: input.topic, path: input.path, mode: topicPaths[input.path] || topicPaths['*'] || null };
+      return { topic: input.topic, paths: topicPaths };
+    }
+    return { paths: cur.paths };
   },
 };
 

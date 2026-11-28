@@ -1,0 +1,602 @@
+/**
+ * Standard `chronolog/groups` module: the ONE key-group model for every symmetric key a log
+ * distributes. A key group is
+ *
+ *   { distribution: 'flat' | 'tree', policy, currentEpoch, epochs: { [n]: epoch }, admins?, members? }
+ *
+ * where a flat epoch carries one write-once HPKE lockbox per recipient (`boxes`) and a tree epoch
+ * references a public-CAS Key-Tagged TreeKEM DAG (`treeRef`, `chronolog-keytree-dag/v1`). Every epoch
+ * commits to its key (`keyCommitment`) and may publish a derived `mailboxVerifyKey`.
+ *
+ * Groups live in a registry topic. Two registries share this one rotation / grant / box-validation
+ * core (lockbox rules come from `chronolog/keybox`):
+ *
+ * - `keyGroups` (bound to `$keys`, public): envelope groups. `groups.default` is the log's default
+ *   key; every other id is an opaque lowercase 64-hex id, so the blind host learns neither labels nor
+ *   which topics a group protects (the topic binding lives in `$reducers.topics[t].group`). Membership
+ *   is public: recipients must be `$admission` readers. Grants: an administrator, the member itself,
+ *   or the reader recorded as its `admittedBy`; only administrators rotate or `replace`.
+ * - `privateGroups` (bound to an encrypted application topic): groups whose existence, membership
+ *   (`admins`, `members`) and rotations are sealed inside the encrypted partition. They key row-level
+ *   sealed boxes (`chronolog-group-box/v1`) with O(1) member adds and forward-secret removals, and
+ *   their recipients must be private-group members. Private groups are flat.
+ *
+ * `policy` per group: `rotateOnRemove`, `maxOpsPerEpoch` (kernel-enforced per (group, epoch) for
+ * envelope groups), `minSuite` (X25519 or hybrid X-Wing), `paddingBucketBytes`, `hideEnvelopeAuthor`.
+ * Private groups take `minSuite` from the default envelope group's policy.
+ */
+export const STD_GROUPS_SOURCE = `
+import { get as casGet } from 'chronolog:cas';
+import {
+  HEX32,
+  CAS_REF,
+  SUITE_X25519,
+  TREE_SUITE_X25519,
+  FLAT_SUITES,
+  isTreeSuite,
+  normalizeSuite,
+  suiteAtLeast,
+  validateBox,
+  validateBoxesMap,
+  recipientHoldsSuiteKey,
+  parseHexJson,
+} from 'chronolog/keybox';
+
+export const DEFAULT_GROUP = 'default';
+const PRIVATE_GROUP_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
+const DEFAULT_POLICY = { rotateOnRemove: true, minSuite: SUITE_X25519, paddingBucketBytes: 0, hideEnvelopeAuthor: false };
+const MAX_LEAF_COUNT = 1048576;
+
+/** Envelope (\`$keys\`) group ids: \`default\` or an opaque lowercase 64-hex id. */
+export function isPublicGroupId(id) {
+  return id === DEFAULT_GROUP || (typeof id === 'string' && HEX32.test(id));
+}
+
+export function isPrivateGroupId(id) {
+  return typeof id === 'string' && PRIVATE_GROUP_RE.test(id);
+}
+
+export function normalizePolicy(raw) {
+  const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const minSuite = normalizeSuite(p.minSuite, SUITE_X25519);
+  if (!minSuite || isTreeSuite(minSuite)) return null;
+  const paddingBucketBytes = p.paddingBucketBytes === undefined ? 0 : Number(p.paddingBucketBytes);
+  if (!Number.isSafeInteger(paddingBucketBytes) || paddingBucketBytes < 0 || paddingBucketBytes > 65536) return null;
+  const maxOpsPerEpoch = p.maxOpsPerEpoch === undefined || p.maxOpsPerEpoch === null ? null : Number(p.maxOpsPerEpoch);
+  if (maxOpsPerEpoch !== null && (!Number.isSafeInteger(maxOpsPerEpoch) || maxOpsPerEpoch < 1)) return null;
+  return {
+    rotateOnRemove: p.rotateOnRemove !== false,
+    ...(maxOpsPerEpoch !== null ? { maxOpsPerEpoch } : {}),
+    minSuite,
+    paddingBucketBytes,
+    hideEnvelopeAuthor: p.hideEnvelopeAuthor === true,
+  };
+}
+
+export function normalizeDistribution(raw) {
+  if (raw === undefined || raw === null || raw === 'flat') return 'flat';
+  return raw === 'tree' ? 'tree' : null;
+}
+
+export function emptyGroup(policy, distribution) {
+  return { distribution: distribution || 'flat', policy: policy || DEFAULT_POLICY, currentEpoch: -1, epochs: {} };
+}
+
+/** A stored group record with a valid policy and distribution (defaults filled in). */
+export function groupView(raw) {
+  const g = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return {
+    ...g,
+    distribution: normalizeDistribution(g.distribution) || 'flat',
+    policy: normalizePolicy(g.policy) || DEFAULT_POLICY,
+    currentEpoch: Number.isSafeInteger(g.currentEpoch) ? g.currentEpoch : -1,
+    epochs: g.epochs && typeof g.epochs === 'object' && !Array.isArray(g.epochs) ? g.epochs : {},
+  };
+}
+
+function epochHeader(input, policy, defaultSuite) {
+  if (!HEX32.test(input.keyCommitment || '')) return { ok: false, code: 'key_commitment_invalid' };
+  if (input.mailboxVerifyKey !== undefined && !HEX32.test(input.mailboxVerifyKey || '')) return { ok: false, code: 'mailbox_key_invalid' };
+  const suite = normalizeSuite(input.suite, defaultSuite);
+  if (!suite) return { ok: false, code: 'suite_invalid' };
+  if (!suiteAtLeast(suite, policy.minSuite)) return { ok: false, code: 'suite_below_minimum' };
+  return { ok: true, suite };
+}
+
+function readCasJson(ref) {
+  // casGet trips an uncatchable host-level MissingDependency interrupt when the node has not synced yet.
+  const raw = casGet(ref);
+  let node;
+  try { node = JSON.parse(raw); } catch { return null; }
+  return node && typeof node === 'object' ? parseHexJson(node.bytesHex) : null;
+}
+
+/**
+ * Read a Key-Tagged TreeKEM DAG root + leaf directory from public CAS and derive its member set.
+ * The full tree (internal nodes, copath boxes) is validated by readers in @chronolog/crypto.
+ */
+function readTreeMembers(treeRef, epoch, suite) {
+  const root = readCasJson(treeRef);
+  if (!root || typeof root !== 'object' || Array.isArray(root) || root.format !== 'chronolog-keytree-dag/v1') return { ok: false, code: 'tree_invalid' };
+  if (root.epoch !== epoch || root.suite !== suite) return { ok: false, code: 'tree_header_mismatch' };
+  const leafCount = root.leafCount;
+  if (!Number.isSafeInteger(leafCount) || leafCount < 2 || leafCount > MAX_LEAF_COUNT || (leafCount & (leafCount - 1)) !== 0) {
+    return { ok: false, code: 'tree_invalid' };
+  }
+  if (typeof root.treeRootRef !== 'string' || !CAS_REF.test(root.treeRootRef) || !Array.isArray(root.leafChunkRefs) || !Array.isArray(root.copathBoxes)) {
+    return { ok: false, code: 'tree_invalid' };
+  }
+  const slots = new Set();
+  const members = [];
+  const seen = new Set();
+  for (const ref of root.leafChunkRefs) {
+    if (typeof ref !== 'string' || !CAS_REF.test(ref)) return { ok: false, code: 'tree_invalid' };
+    const chunk = readCasJson(ref);
+    if (!chunk || chunk.format !== 'chronolog-keytree-leaves/v1' || !Array.isArray(chunk.leaves)) return { ok: false, code: 'tree_invalid' };
+    for (const entry of chunk.leaves) {
+      if (!Array.isArray(entry) || entry.length !== 3) return { ok: false, code: 'tree_invalid' };
+      const [slot, member, hash] = entry;
+      if (!Number.isSafeInteger(slot) || slot < 0 || slot >= leafCount || slots.has(slot)) return { ok: false, code: 'tree_invalid' };
+      if (typeof member !== 'string' || !HEX32.test(member) || seen.has(member) || typeof hash !== 'string' || !HEX32.test(hash)) {
+        return { ok: false, code: 'tree_invalid' };
+      }
+      slots.add(slot);
+      seen.add(member);
+      members.push(member);
+    }
+  }
+  if (members.length === 0) return { ok: false, code: 'tree_empty' };
+  members.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return { ok: true, leafCount, members };
+}
+
+/**
+ * Append the next epoch to \`group\`: a TreeKEM epoch when the input carries \`treeRef\` (every
+ * leaf checked by \`treeMember(pk)\`), otherwise a flat epoch (\`boxes\`, every recipient checked by
+ * \`recipient(pk)\`). The group's \`distribution\` is the kind members author by default; both kinds
+ * are accepted so a concurrent rotation authored before a distribution change is never lost.
+ * Returns { ok, group, epoch, suite } or { ok: false, code }.
+ */
+export function rotateGroup(group, input, options) {
+  const epoch = input.epoch;
+  if (!Number.isSafeInteger(epoch) || epoch !== group.currentEpoch + 1) return { ok: false, code: 'epoch_sequence_invalid' };
+  let entry;
+  let suite;
+  if (input.treeRef !== undefined) {
+    if (!options.treeMember) return { ok: false, code: 'tree_epoch_unsupported' };
+    const header = epochHeader(input, group.policy, TREE_SUITE_X25519);
+    if (!header.ok) return header;
+    if (!isTreeSuite(header.suite)) return { ok: false, code: 'suite_invalid' };
+    if (typeof input.treeRef !== 'string' || !CAS_REF.test(input.treeRef)) return { ok: false, code: 'tree_ref_invalid' };
+    const tree = readTreeMembers(input.treeRef, epoch, header.suite);
+    if (!tree.ok) return tree;
+    for (const pk of tree.members) {
+      if (!options.treeMember(pk)) return { ok: false, code: 'tree_member_not_eligible', detail: pk };
+    }
+    suite = header.suite;
+    entry = {
+      epoch,
+      suite,
+      keyCommitment: input.keyCommitment,
+      ...(input.mailboxVerifyKey ? { mailboxVerifyKey: input.mailboxVerifyKey } : {}),
+      treeRef: input.treeRef,
+      leafCount: tree.leafCount,
+      activeMembers: tree.members,
+      boxes: {},
+    };
+  } else {
+    const header = epochHeader(input, group.policy, SUITE_X25519);
+    if (!header.ok) return header;
+    if (isTreeSuite(header.suite)) return { ok: false, code: 'suite_invalid' };
+    const boxesRes = validateBoxesMap(input.boxes, { minSuite: group.policy.minSuite, recipient: options.recipient });
+    if (!boxesRes.ok) return boxesRes;
+    suite = header.suite;
+    entry = {
+      epoch,
+      ...(suite !== SUITE_X25519 ? { suite } : {}),
+      keyCommitment: input.keyCommitment,
+      ...(input.mailboxVerifyKey ? { mailboxVerifyKey: input.mailboxVerifyKey } : {}),
+      boxes: boxesRes.boxes,
+    };
+  }
+  return {
+    ok: true,
+    epoch,
+    suite,
+    group: { ...group, currentEpoch: epoch, epochs: { ...group.epochs, [String(epoch)]: entry } },
+  };
+}
+
+/**
+ * Write-once lockboxes for \`input.member\` in existing flat epochs (\`input.epochBoxes\`).
+ * \`memberRecord\` is the member's wrap-key record (or null when unknown); \`allowReplace\` lets an
+ * administrator overwrite a box.
+ */
+export function grantGroup(group, input, options) {
+  if (!HEX32.test(input.member || '') || !input.epochBoxes || typeof input.epochBoxes !== 'object' || Array.isArray(input.epochBoxes)) {
+    return { ok: false, code: 'grant_boxes_invalid' };
+  }
+  const epochs = { ...group.epochs };
+  for (const [epKey, rawBox] of Object.entries(input.epochBoxes)) {
+    const existing = epochs[epKey];
+    if (!existing) return { ok: false, code: 'epoch_missing' };
+    if (isTreeSuite(existing.suite)) return { ok: false, code: 'tree_epoch_grant_invalid' };
+    if (existing.boxes && Object.prototype.hasOwnProperty.call(existing.boxes, input.member) && options.allowReplace !== true) {
+      return { ok: false, code: 'box_already_exists' };
+    }
+    const res = validateBox(rawBox, group.policy.minSuite);
+    if (!res.ok) return res;
+    if (!recipientHoldsSuiteKey(options.memberRecord, res.suite)) return { ok: false, code: 'box_recipient_key_missing', detail: input.member };
+    epochs[epKey] = { ...existing, boxes: { ...existing.boxes, [input.member]: res.box } };
+  }
+  return { ok: true, group: { ...group, epochs } };
+}
+
+/** Members holding an epoch (flat box recipients and tree leaves). */
+export function epochHolders(entry) {
+  const out = new Set();
+  if (!entry) return out;
+  if (Array.isArray(entry.activeMembers)) for (const pk of entry.activeMembers) out.add(pk);
+  for (const pk of Object.keys(entry.boxes || {})) out.add(pk);
+  return out;
+}
+
+export function latestEpoch(group) {
+  return group && group.currentEpoch >= 0 && group.epochs ? group.epochs[String(group.currentEpoch)] || null : null;
+}
+
+/** Epochs of \`group\` addressed to \`member\` (box and/or tree leaf). */
+export function memberEpochs(group, member) {
+  const out = {};
+  for (const [ep, entry] of Object.entries(group.epochs || {})) {
+    const hasBox = Boolean(entry.boxes && entry.boxes[member]);
+    const inTree = Array.isArray(entry.activeMembers) && entry.activeMembers.includes(member);
+    if (hasBox || inTree) {
+      out[ep] = {
+        epoch: entry.epoch,
+        suite: entry.suite || SUITE_X25519,
+        keyCommitment: entry.keyCommitment,
+        ...(hasBox ? { box: entry.boxes[member] } : {}),
+        ...(entry.treeRef ? { treeRef: entry.treeRef } : {}),
+      };
+    }
+  }
+  return out;
+}
+
+function sortedKeys(list) {
+  return Array.from(new Set(list.filter(k => typeof k === 'string' && HEX32.test(k)))).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public envelope-group registry (\`$keys\`).
+// ---------------------------------------------------------------------------------------------
+
+function isAdmin(ctx, author) { return ctx.can('administrator', author); }
+function isReader(ctx, author) { return ctx.can('reader', author); }
+function isGuardian(ctx, author) { return ctx.can('guardian', author); }
+
+/** One roster read per operation: reader eligibility + member records (wrap keys, admittedBy). */
+function rosterOf(ctx) {
+  const r = ctx.query('$admission', { kind: 'roster' });
+  const readers = r && Array.isArray(r.readers) ? r.readers : [];
+  const open = readers.includes('*');
+  const readerSet = new Set(readers);
+  const members = new Map();
+  for (const m of (r && Array.isArray(r.members) ? r.members : [])) {
+    if (m && typeof m.publicKey === 'string') members.set(m.publicKey, m);
+  }
+  return {
+    isReader(pk) { return open || readerSet.has(pk); },
+    member(pk) { return members.get(pk) || null; },
+    /** validateBoxesMap recipient callback: readers only. */
+    recipient(pk) { return open || readerSet.has(pk) ? (members.get(pk) || true) : null; },
+  };
+}
+
+/** Who may write grant boxes for \`member\`: an admin, the member itself, or the reader that admitted it. */
+function canGrantFor(ctx, roster, author, member) {
+  if (isAdmin(ctx, author)) return true;
+  if (!isReader(ctx, author)) return false;
+  if (author === member) return true;
+  const rec = roster.member(member);
+  return Boolean(rec && rec.admittedBy === author);
+}
+
+function keysState(state) {
+  const s = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
+  const groups = s.groups && typeof s.groups === 'object' && !Array.isArray(s.groups) ? s.groups : {};
+  return { ...s, groups: groups[DEFAULT_GROUP] ? groups : { ...groups, [DEFAULT_GROUP]: emptyGroup() } };
+}
+
+function groupIdOf(input) {
+  return input.group === undefined ? DEFAULT_GROUP : input.group;
+}
+
+export const keyGroups = {
+  reduce(state, tx, ctx) {
+    const cur = keysState(state);
+    const input = tx.payload;
+    if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
+
+    if (input.action === 'setPolicy') {
+      if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
+      const gid = groupIdOf(input);
+      if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
+      const group = groupView(cur.groups[gid]);
+      const policy = normalizePolicy({ ...group.policy, ...(input.policy || {}) });
+      if (!policy) return { ok: false, code: 'invalid_keys_policy' };
+      const distribution = input.distribution === undefined ? group.distribution : normalizeDistribution(input.distribution);
+      if (!distribution) return { ok: false, code: 'invalid_keys_policy' };
+      return {
+        ok: true,
+        state: { ...cur, groups: { ...cur.groups, [gid]: { ...group, distribution, policy } } },
+        events: [{ topic: '$keys.policy_updated', payload: { group: gid, distribution, policy } }],
+      };
+    }
+
+    if (input.action === 'createGroup') {
+      if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
+      const gid = input.group;
+      if (typeof gid !== 'string' || !HEX32.test(gid)) return { ok: false, code: 'group_id_invalid' };
+      if (cur.groups[gid]) return { ok: false, code: 'group_exists' };
+      const base = groupView(cur.groups[DEFAULT_GROUP]);
+      const policy = input.policy === undefined ? base.policy : normalizePolicy(input.policy);
+      if (!policy) return { ok: false, code: 'invalid_keys_policy' };
+      const distribution = normalizeDistribution(input.distribution);
+      if (!distribution) return { ok: false, code: 'invalid_keys_policy' };
+      const roster = rosterOf(ctx);
+      const rotated = rotateGroup(emptyGroup(policy, distribution), input, { recipient: roster.recipient, treeMember: roster.isReader });
+      if (!rotated.ok) return rotated;
+      return {
+        ok: true,
+        state: { ...cur, groups: { ...cur.groups, [gid]: rotated.group } },
+        events: [{ topic: '$keys.group_created', payload: { group: gid, distribution, suite: rotated.suite } }],
+      };
+    }
+
+    if (input.action === 'rotateGroupEpoch') {
+      if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
+      const gid = groupIdOf(input);
+      if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
+      const roster = rosterOf(ctx);
+      const rotated = rotateGroup(groupView(cur.groups[gid]), input, { recipient: roster.recipient, treeMember: roster.isReader });
+      if (!rotated.ok) return rotated;
+      return {
+        ok: true,
+        state: { ...cur, groups: { ...cur.groups, [gid]: rotated.group } },
+        events: [{ topic: '$keys.group_rotated', payload: { group: gid, epoch: rotated.epoch, suite: rotated.suite } }],
+      };
+    }
+
+    if (input.action === 'grantGroupBoxes') {
+      const gid = groupIdOf(input);
+      if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
+      const roster = rosterOf(ctx);
+      if (!HEX32.test(input.member || '')) return { ok: false, code: 'grant_boxes_invalid' };
+      if (!roster.isReader(input.member)) return { ok: false, code: 'member_not_authorized' };
+      if (!canGrantFor(ctx, roster, tx.author, input.member)) return { ok: false, code: 'grant_not_authorized' };
+      const granted = grantGroup(groupView(cur.groups[gid]), input, {
+        memberRecord: roster.member(input.member),
+        allowReplace: input.replace === true && isAdmin(ctx, tx.author),
+      });
+      if (!granted.ok) return granted;
+      return {
+        ok: true,
+        state: { ...cur, groups: { ...cur.groups, [gid]: granted.group } },
+        events: [{ topic: '$keys.group_granted', payload: { group: gid, member: input.member } }],
+      };
+    }
+
+    if (input.action === 'setRecoveryVault') {
+      if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
+      const vault = input.vault;
+      if (!vault || typeof vault.nonce !== 'string' || typeof vault.ciphertext !== 'string') {
+        return { ok: false, code: 'recovery_vault_invalid' };
+      }
+      if (!input.guardianShares || typeof input.guardianShares !== 'object') {
+        return { ok: false, code: 'guardian_shares_invalid' };
+      }
+      const guardianShares = {};
+      for (const [pk, item] of Object.entries(input.guardianShares)) {
+        if (!HEX32.test(pk) || !item || !Number.isSafeInteger(item.index) || item.index < 1 || item.index > 255) {
+          return { ok: false, code: 'guardian_share_invalid' };
+        }
+        const res = validateBox(item.box, SUITE_X25519);
+        if (!res.ok) return { ok: false, code: 'guardian_share_invalid' };
+        guardianShares[pk] = { index: item.index, box: res.box };
+      }
+      return {
+        ok: true,
+        state: { ...cur, recovery: { vault: { nonce: vault.nonce, ciphertext: vault.ciphertext }, guardianShares } },
+        events: [{ topic: '$keys.recovery_vault_updated', payload: { guardians: Object.keys(guardianShares).length } }],
+      };
+    }
+
+    if (input.action === 'submitRecoveryShare') {
+      if (!isGuardian(ctx, tx.author)) return { ok: false, code: 'guardian_required' };
+      const res = validateBox(input.box, SUITE_X25519);
+      if (!HEX32.test(input.member || '') || !Number.isSafeInteger(input.index) || input.index < 1 || input.index > 255 || !res.ok) {
+        return { ok: false, code: 'recovery_share_invalid' };
+      }
+      const recoveryGrants = { ...(cur.recoveryGrants || {}) };
+      const forMember = { ...(recoveryGrants[input.member] || {}) };
+      forMember[tx.author] = { index: input.index, box: res.box };
+      recoveryGrants[input.member] = forMember;
+      return {
+        ok: true,
+        state: { ...cur, recoveryGrants },
+        events: [{ topic: '$keys.recovery_share_submitted', payload: { member: input.member, guardian: tx.author } }],
+      };
+    }
+
+    return { ok: false, code: 'unknown_action' };
+  },
+
+  query(state, input, ctx) {
+    const cur = keysState(state);
+    if (!input || typeof input !== 'object') return cur;
+    if (input.kind === 'policy') {
+      const gid = groupIdOf(input);
+      const g = cur.groups[gid] ? groupView(cur.groups[gid]) : null;
+      return g ? { distribution: g.distribution, ...g.policy } : null;
+    }
+    if (input.kind === 'group') {
+      const gid = groupIdOf(input);
+      return cur.groups[gid] ? groupView(cur.groups[gid]) : null;
+    }
+    if (input.kind === 'groups') return Object.keys(cur.groups).sort();
+    if (input.kind === 'needsRotation') {
+      // Members still holding a group's latest epoch but no longer readers in $admission.
+      const stale = new Set();
+      const staleGroups = [];
+      for (const gid of Object.keys(cur.groups).sort()) {
+        let groupStale = false;
+        for (const pk of epochHolders(latestEpoch(groupView(cur.groups[gid])))) {
+          if (!isReader(ctx, pk)) { stale.add(pk); groupStale = true; }
+        }
+        if (groupStale) staleGroups.push(gid);
+      }
+      const staleMembers = Array.from(stale).sort();
+      return { needsRotation: staleMembers.length > 0, staleMembers, staleGroups };
+    }
+    if (input.kind === 'mailboxKeys') {
+      const out = {};
+      for (const [gid, raw] of Object.entries(cur.groups)) {
+        const map = {};
+        for (const [ep, entry] of Object.entries(groupView(raw).epochs)) {
+          if (entry && typeof entry.mailboxVerifyKey === 'string') map[ep] = entry.mailboxVerifyKey;
+        }
+        out[gid] = map;
+      }
+      return out;
+    }
+    if (typeof input.recoveryFor === 'string') {
+      const vault = cur.recovery ? cur.recovery.vault : null;
+      const shares = cur.recoveryGrants && cur.recoveryGrants[input.recoveryFor] ? cur.recoveryGrants[input.recoveryFor] : {};
+      return { vault, shares };
+    }
+    if (typeof input.guardianShareFor === 'string') {
+      return cur.recovery && cur.recovery.guardianShares ? (cur.recovery.guardianShares[input.guardianShareFor] || null) : null;
+    }
+    if (typeof input.member === 'string') {
+      const gid = groupIdOf(input);
+      const g = cur.groups[gid] ? groupView(cur.groups[gid]) : emptyGroup();
+      return { group: gid, currentEpoch: g.currentEpoch, memberEpochs: memberEpochs(g, input.member) };
+    }
+    return cur;
+  },
+};
+
+// ---------------------------------------------------------------------------------------------
+// Private group registry (an encrypted application topic).
+// ---------------------------------------------------------------------------------------------
+
+function privateMinSuite(ctx) {
+  try {
+    const p = ctx.query('$keys', { kind: 'policy' });
+    if (p && typeof p === 'object' && FLAT_SUITES.includes(p.minSuite)) return p.minSuite;
+  } catch { /* custom $keys without the policy query */ }
+  return SUITE_X25519;
+}
+
+/** Log member records (wrap keys) for box recipient checks; one roster read per operation. */
+function logMembers(ctx) {
+  const r = ctx.query('$admission', { kind: 'roster' });
+  const map = new Map();
+  for (const m of (r && Array.isArray(r.members) ? r.members : [])) {
+    if (m && typeof m.publicKey === 'string') map.set(m.publicKey, m);
+  }
+  return map;
+}
+
+/** Box recipients must be (next) group members; known log members must hold a key of the box suite. */
+function memberRecipient(memberSet, records) {
+  return pk => (memberSet.has(pk) ? (records.get(pk) || true) : null);
+}
+
+export const privateGroups = {
+  reduce(state, tx, ctx) {
+    if (!ctx.can('writer')) return { ok: false, code: 'writer_required' };
+    const groups = state && typeof state === 'object' && state.groups && typeof state.groups === 'object' ? { ...state.groups } : {};
+    const input = tx.payload;
+    if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
+    const gid = isPrivateGroupId(input.group) ? input.group : null;
+    if (!gid) return { ok: false, code: 'group_id_invalid' };
+    const minSuite = privateMinSuite(ctx);
+    const done = (group, event) => ({ ok: true, state: { groups: { ...groups, [gid]: group } }, events: [event] });
+
+    if (input.action === 'createGroup') {
+      if (groups[gid]) return { ok: false, code: 'group_exists' };
+      const admins = sortedKeys([tx.author, ...(Array.isArray(input.admins) ? input.admins : [])]);
+      const members = sortedKeys([...admins, ...(Array.isArray(input.members) ? input.members : [])]);
+      const base = { ...emptyGroup({ ...DEFAULT_POLICY, minSuite }, 'flat'), admins, members };
+      const rotated = rotateGroup(base, { ...input, epoch: 0 }, { recipient: memberRecipient(new Set(members), logMembers(ctx)) });
+      if (!rotated.ok) return rotated;
+      return done(rotated.group, { topic: 'groups.created', payload: { group: gid, members: members.length } });
+    }
+
+    const raw = groups[gid];
+    if (!raw) return { ok: false, code: 'group_not_found' };
+    const group = { ...groupView(raw), policy: { ...groupView(raw).policy, minSuite } };
+    const admins = Array.isArray(raw.admins) ? raw.admins : [];
+    const members = Array.isArray(raw.members) ? raw.members : [];
+    const isGroupAdmin = admins.includes(tx.author);
+
+    if (input.action === 'addMember') {
+      if (!isGroupAdmin) return { ok: false, code: 'group_admin_required' };
+      if (!HEX32.test(input.member || '')) return { ok: false, code: 'invalid_member' };
+      let next = { ...group, members: sortedKeys([...members, input.member]), admins: input.admin === true ? sortedKeys([...admins, input.member]) : admins };
+      if (input.epochBoxes !== undefined) {
+        const granted = grantGroup(next, input, { memberRecord: logMembers(ctx).get(input.member) || null, allowReplace: false });
+        if (!granted.ok) return granted;
+        next = granted.group;
+      }
+      return done(next, { topic: 'groups.member_added', payload: { group: gid, member: input.member } });
+    }
+
+    // Write-once backfill. Only a group admin or the member itself may write a member's boxes, so
+    // another member cannot front-run a newcomer with undecryptable garbage.
+    if (input.action === 'grantGroupBoxes') {
+      if (!isGroupAdmin && !(members.includes(tx.author) && tx.author === input.member)) return { ok: false, code: 'group_admin_required' };
+      if (!members.includes(input.member)) return { ok: false, code: 'member_not_in_group' };
+      const granted = grantGroup(group, input, { memberRecord: logMembers(ctx).get(input.member) || null, allowReplace: isGroupAdmin && input.replace === true });
+      if (!granted.ok) return granted;
+      return done(granted.group, { topic: 'groups.boxes_granted', payload: { group: gid, member: input.member } });
+    }
+
+    if (input.action === 'removeMember' || input.action === 'rotateGroupEpoch') {
+      if (!isGroupAdmin) return { ok: false, code: 'group_admin_required' };
+      let nextMembers = members;
+      let nextAdmins = admins;
+      if (input.action === 'removeMember') {
+        if (!HEX32.test(input.member || '')) return { ok: false, code: 'invalid_member' };
+        nextMembers = members.filter(m => m !== input.member);
+        nextAdmins = admins.filter(a => a !== input.member);
+        if (nextAdmins.length === 0) return { ok: false, code: 'last_group_admin_required' };
+      }
+      // Every new-epoch lockbox must go to a remaining member (never to a removed or foreign key).
+      const rotated = rotateGroup(group, input, { recipient: memberRecipient(new Set(nextMembers), logMembers(ctx)) });
+      if (!rotated.ok) return rotated;
+      return done({ ...rotated.group, admins: nextAdmins, members: nextMembers }, {
+        topic: input.action === 'removeMember' ? 'groups.member_removed' : 'groups.rotated',
+        payload: { group: gid, epoch: rotated.epoch, ...(input.member ? { member: input.member } : {}) },
+      });
+    }
+
+    return { ok: false, code: 'unknown_action' };
+  },
+
+  query(state, input) {
+    const groups = state && typeof state === 'object' && state.groups && typeof state.groups === 'object' ? state.groups : {};
+    if (!input || typeof input !== 'object') return { groups };
+    if (input.kind === 'list') return Object.keys(groups).sort();
+    const g = typeof input.group === 'string' ? groups[input.group] : undefined;
+    if (input.kind === 'group') return g || null;
+    if (input.kind === 'members') return g && Array.isArray(g.members) ? g.members : [];
+    if (input.kind === 'canAccess' && typeof input.actor === 'string') return Boolean(g && Array.isArray(g.members) && g.members.includes(input.actor));
+    if (input.kind === 'isAdmin' && typeof input.actor === 'string') return Boolean(g && Array.isArray(g.admins) && g.admins.includes(input.actor));
+    return { groups };
+  },
+};
+`.trimStart()

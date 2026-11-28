@@ -114,7 +114,8 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
     }
   })
 
-  it('enforces scoped & auto-expiring passes, compartment key rings, and openMembers vouching anti-spam', async () => {
+  it('enforces scoped & auto-expiring passes, key groups, and openMembers vouching anti-spam', async () => {
+    const ADMINS = 'ad'.repeat(32)
     const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const guest = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const created = await createLogGenesis({
@@ -129,7 +130,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       privateLog: true,
       topics: {
         shared: { module: 'chronolog/sql' },
-        admin_vault: { module: 'chronolog/crdt', export: 'lwwMap' },
+        admin_vault: { module: 'chronolog/crdt', export: 'lwwMap', group: ADMINS },
       },
     })
 
@@ -154,13 +155,15 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
         authorTimestampMs: 500n,
       })).materialized()
 
-      // Create an 'admins' compartment bound to 'admin_vault' sealed ONLY to admin!
-      const comp = await sAdmin.createCompartment('admins', {
-        topics: ['admin_vault'],
+      // Create the opaque-id 'admins' key group ('admin_vault' is bound to it at genesis), sealed ONLY to admin!
+      const comp = await sAdmin.groups.create({
+        id: ADMINS,
         members: [{ publicKey: admin.identity.publicKey, wrapKey: admin.wrapKey.publicKey }],
         authorTimestampMs: 600n,
       })
       expect((await comp.operation.materialized()).outcome).toBe('accepted')
+      // The public registry names neither the group's label nor its topics.
+      expect(JSON.stringify(sAdmin.topic('$keys'))).not.toContain('admin_vault')
 
       await (await sAdmin.command('shared:migrate', {
         statements: ['CREATE TABLE drafts (id TEXT PRIMARY KEY, body TEXT NOT NULL)'],
@@ -277,7 +280,6 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       },
       topics: {
         notes: { module: 'chronolog/crdt', export: 'lwwMap' },
-        vault: { module: 'chronolog/crdt', export: 'lwwMap' },
       },
     })
 
@@ -298,8 +300,8 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
         pqWrapKey: bob.pqWrapKey!.publicKey,
       })
       expect((await admitBob.materialized()).outcome).toBe('accepted')
-      expect(sAdmin.keysState().epochs['0']?.suite).toBe(KEY_BOX_SUITE_XWING)
-      expect(sAdmin.keysState().epochs['0']?.mailboxVerifyKey).toMatch(/^[0-9a-f]{64}$/u)
+      expect(sAdmin.keysState().groups.default!.epochs['0']?.suite).toBe(KEY_BOX_SUITE_XWING)
+      expect(sAdmin.keysState().groups.default!.epochs['0']?.mailboxVerifyKey).toMatch(/^[0-9a-f]{64}$/u)
 
       // Downgrade attempt below minSuite must be rejected by $keys
       const badRotate = await sAdmin.submit({
@@ -308,7 +310,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
         updates: [{
           topic: '$keys',
           input: {
-            action: 'rotateEpoch',
+            action: 'rotateGroupEpoch',
             epoch: 1,
             suite: 'hpke-x25519-aes256gcm',
             keyCommitment: 'a'.repeat(64),
@@ -346,7 +348,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
         publicCasNodes: ctrl.casNodes.map(n => ({ hash: n.hash, bytes: n.bytes })),
       })
       const mbKeyHex = blind.mailboxVerifyKeys.default?.['0']
-      expect(mbKeyHex).toBe(sAdmin.keysState().epochs['0']!.mailboxVerifyKey!)
+      expect(mbKeyHex).toBe(sAdmin.keysState().groups.default!.epochs['0']!.mailboxVerifyKey!)
       expect(verifyEd25519Sync(
         Uint8Array.from(Buffer.from(mbKeyHex!, 'hex')),
         envelopeMailboxSigningBytes(rawEnv),
@@ -365,7 +367,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
         updates: [{
           topic: '$keys',
           input: {
-            action: 'grantBoxes',
+            action: 'grantGroupBoxes',
             member: admin.identity.publicKey,
             epochBoxes: { '0': { suite: KEY_BOX_SUITE_XWING, encapsulatedKey: '00'.repeat(1120), ciphertext: '00'.repeat(48) } },
           },
@@ -379,7 +381,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
         updates: [{
           topic: '$keys',
           input: {
-            action: 'grantBoxes',
+            action: 'grantGroupBoxes',
             member: bob.identity.publicKey,
             epochBoxes: { '0': { suite: KEY_BOX_SUITE_XWING, encapsulatedKey: '00'.repeat(1120), ciphertext: '00'.repeat(48) } },
           },
@@ -420,21 +422,25 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
         rules: [{ ruleId: 'eng', group: 'github-org:acme', role: 'writer' }],
       })
 
-      // Compartment ring isolation enforced at kernel level: bind `vault` to `admins` ring
-      const comp = await sAdmin.createCompartment('admins', {
-        topics: ['vault'],
+      // Key-group isolation enforced at kernel level: a new `vault` topic is bound to an opaque group
+      const comp = await sAdmin.groups.create({
+        topics: { vault: { module: 'chronolog/crdt', export: 'lwwMap' } },
         members: [{ publicKey: admin.identity.publicKey, pqWrapKey: admin.pqWrapKey!.publicKey }],
       })
       expect((await comp.operation.materialized()).outcome).toBe('accepted')
+      expect(sAdmin.groups.groupOf('vault')).toBe(comp.groupId)
+      // Bindings are immutable: an already-bound topic cannot move into a group.
+      await expect(sAdmin.groups.create({ topics: { notes: { module: 'chronolog/crdt', export: 'lwwMap' } }, members: [] }))
+        .rejects.toThrow('GROUP_TOPIC_ALREADY_BOUND')
       const vaultOk = await sAdmin.command('vault:set', { key: 'k', value: 'admin-only' })
       expect((await vaultOk.materialized()).outcome).toBe('accepted')
-      // Mixing default ring (`notes`) and compartment ring (`vault`) fails fast
+      // Mixing the default group (`notes`) and another group (`vault`) fails fast
       await expect(sAdmin.submit({
         updates: [
           { topic: 'notes', input: { action: 'set', key: 'a', value: 1 } },
           { topic: 'vault', input: { action: 'set', key: 'b', value: 2 } },
         ],
-      })).rejects.toThrow('OPERATION_CROSS_RING_FORBIDDEN')
+      })).rejects.toThrow('OPERATION_CROSS_GROUP_FORBIDDEN')
     } finally {
       await sAdmin.close()
       await sBob.close()
@@ -451,7 +457,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
 
     const sqlReducer = `
       import { openDb } from 'chronolog:sqlite';
-      import { applyRls, sealRecipientsPolicy, vaultBoxPolicy } from 'chronolog/rls';
+      import { applyRls, sealRecipientsPolicy, groupBoxPolicy } from 'chronolog/rls';
       export default {
         reduce(state, tx, ctx) {
           if (!ctx.can('writer')) return { ok: false, code: 'writer_required' };
@@ -463,7 +469,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
             db.exec('CREATE TABLE vault_docs (id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, payload TEXT NOT NULL)', [], { mode: 'admin' });
             applyRls(db, {
               secrets: { insert: sealRecipientsPolicy('secret_box', 'SELECT pk FROM allowed_readers') },
-              vault_docs: { insert: vaultBoxPolicy('payload', 'vault_id', 'vaults') },
+              vault_docs: { insert: groupBoxPolicy('payload', 'vault_id', 'groups') },
             });
             for (const pk of input.allowed || []) {
               db.exec('INSERT INTO allowed_readers (pk) VALUES (?)', [pk], { mode: 'admin' });
@@ -501,7 +507,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       privateLog: true,
       imports: { 'app/secure-sql': sqlReducer },
       topics: {
-        vaults: { module: 'chronolog/vaults' },
+        groups: { module: 'chronolog/groups', export: 'privateGroups' },
         db: { module: 'app/secure-sql' },
       },
     })
@@ -520,7 +526,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
     try {
       // 1. Mixed X-Wing + X25519 epoch 0 admission (regression test for native agent with wrapKey only!)
       await (await sAdmin.admitMember({ publicKey: alice.identity.publicKey, wrapKey: alice.wrapKey.publicKey, pqWrapKey: alice.pqWrapKey!.publicKey })).materialized()
-      expect(sAdmin.keysState().epochs['0']?.suite).toBe(KEY_BOX_SUITE_XWING)
+      expect(sAdmin.keysState().groups.default!.epochs['0']?.suite).toBe(KEY_BOX_SUITE_XWING)
       await (await sAdmin.admitMember({ publicKey: bob.identity.publicKey, wrapKey: bob.wrapKey.publicKey, pqWrapKey: bob.pqWrapKey!.publicKey })).materialized()
       // Native agent has ONLY X25519 wrapKey (no pqWrapKey) — must still open epoch 0 cleanly!
       await (await sAdmin.admitMember({ publicKey: x25519OnlyAgent.identity.publicKey, wrapKey: x25519OnlyAgent.wrapKey.publicKey })).materialized()
@@ -581,7 +587,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       expect(sExtras[0]!.hasEpochKey(2)).toBe(true)
       expect(sExtras[4]!.hasEpochKey(2)).toBe(false)
 
-      // 3. Private Capability Vaults + SQL write-time RLS (sealRecipientsPolicy & vaultBoxPolicy)
+      // 3. Private key groups + SQL write-time RLS (sealRecipientsPolicy & groupBoxPolicy)
       await (await sAdmin.submit({
         awaitMaterialized: true,
         updates: [{ topic: 'db', input: { action: 'init', allowed: [admin.identity.publicKey, alice.identity.publicKey] } }],
@@ -602,28 +608,28 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       })
       expect((await badSec.materialized()).outcome).toBe('rejected')
 
-      // Private vault 'deal:acme' with ONLY [admin, alice] (invisible to blind host & Bob!)
-      expect((await (await sAdmin.vaults.create('deal:acme', { members: [alice.identity.publicKey] })).materialized()).outcome).toBe('accepted')
-      const vBox0 = await sAdmin.vaults.seal('deal:acme', { price: '$2M' })
+      // Private key group 'deal:acme' with ONLY [admin, alice] (invisible to blind host & Bob!)
+      expect((await (await sAdmin.groups.create({ registry: 'groups', id: 'deal:acme', members: [alice.identity.publicKey] })).operation.materialized()).outcome).toBe('accepted')
+      const vBox0 = await sAdmin.groups.seal('deal:acme', { price: '$2M' }, { registry: 'groups' })
       expect((await (await sAdmin.submit({
         awaitMaterialized: true,
         updates: [{ topic: 'db', input: { action: 'putVaultDoc', id: 'd1', vaultId: 'deal:acme', payload: JSON.stringify(vBox0) } }],
       })).materialized()).outcome).toBe('accepted')
 
-      // Sync to Alice & Bob: Alice unseals d1; Bob cannot unseal d1 AND cannot write to deal:acme (vaultBoxPolicy)!
+      // Sync to Alice & Bob: Alice unseals d1; Bob cannot unseal d1 AND cannot write to deal:acme (groupBoxPolicy)!
       const vFacts1 = await sAdmin.exportFacts()
       await sAlice.mergeFacts(vFacts1)
       await sBob.mergeFacts(vFacts1)
-      expect(sAlice.vaults.hasKey('deal:acme', 0)).toBe(true)
-      expect(sBob.vaults.hasKey('deal:acme', 0)).toBe(false)
+      expect(sAlice.groups.hasKey('deal:acme', 0, { registry: 'groups' })).toBe(true)
+      expect(sBob.groups.hasKey('deal:acme', 0, { registry: 'groups' })).toBe(false)
 
       const aliceRows = ((await sAlice.query('db', { sql: 'SELECT id, vault_id, payload FROM vault_docs' })).value as { rows: unknown[][] }).rows
-      expect(await sAlice.vaults.unsealRows(aliceRows)).toEqual([['d1', 'deal:acme', { price: '$2M' }]])
-      expect(await sAlice.vaults.unsealRows([{ id: 'd1', vault_id: 'deal:acme', payload: vBox0 }])).toEqual([
+      expect(await sAlice.groups.unsealRows(aliceRows)).toEqual([['d1', 'deal:acme', { price: '$2M' }]])
+      expect(await sAlice.groups.unsealRows([{ id: 'd1', vault_id: 'deal:acme', payload: vBox0 }])).toEqual([
         { id: 'd1', vault_id: 'deal:acme', payload: { price: '$2M' } },
       ])
       const bobRows = ((await sBob.query('db', { sql: 'SELECT id, vault_id, payload FROM vault_docs' })).value as { rows: unknown[][] }).rows
-      expect(await sBob.vaults.unsealRows(bobRows)).toEqual([['d1', 'deal:acme', null]])
+      expect(await sBob.groups.unsealRows(bobRows)).toEqual([['d1', 'deal:acme', null]])
 
       const bobForbiddenWrite = await sBob.submit({
         awaitMaterialized: true,
@@ -632,15 +638,15 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       expect((await bobForbiddenWrite.materialized()).outcome).toBe('rejected')
 
       // O(1) add Bob to 'deal:acme' -> Bob can immediately unseal d1!
-      await (await sAdmin.vaults.addMember('deal:acme', bob.identity.publicKey)).materialized()
+      await (await sAdmin.groups.addMember('deal:acme', bob.identity.publicKey, { registry: 'groups' })).materialized()
       await sBob.mergeFacts(await sAdmin.exportFacts())
-      expect(sBob.vaults.hasKey('deal:acme', 0)).toBe(true)
-      expect(await sBob.vaults.unsealRows(bobRows)).toEqual([['d1', 'deal:acme', { price: '$2M' }]])
+      expect(sBob.groups.hasKey('deal:acme', 0, { registry: 'groups' })).toBe(true)
+      expect(await sBob.groups.unsealRows(bobRows)).toEqual([['d1', 'deal:acme', { price: '$2M' }]])
 
       // Remove Bob from 'deal:acme' -> rotates vault to epoch 1 -> Bob cannot unseal epoch 1 doc d2 (forward secrecy)!
-      const rem = await sAdmin.vaults.removeMember('deal:acme', bob.identity.publicKey)
+      const rem = await sAdmin.groups.removeMember('deal:acme', bob.identity.publicKey, { registry: 'groups' })
       expect(rem.epoch).toBe(1)
-      const vBox1 = await sAdmin.vaults.seal('deal:acme', { price: '$3M' })
+      const vBox1 = await sAdmin.groups.seal('deal:acme', { price: '$3M' }, { registry: 'groups' })
       expect((await (await sAdmin.submit({
         awaitMaterialized: true,
         updates: [{ topic: 'db', input: { action: 'putVaultDoc', id: 'd2', vaultId: 'deal:acme', payload: JSON.stringify(vBox1) } }],
@@ -649,17 +655,17 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       const vFacts2 = await sAdmin.exportFacts()
       await sAlice.mergeFacts(vFacts2)
       await sBob.mergeFacts(vFacts2)
-      expect(sAlice.vaults.hasKey('deal:acme', 1)).toBe(true)
-      expect(sBob.vaults.hasKey('deal:acme', 1)).toBe(false)
+      expect(sAlice.groups.hasKey('deal:acme', 1, { registry: 'groups' })).toBe(true)
+      expect(sBob.groups.hasKey('deal:acme', 1, { registry: 'groups' })).toBe(false)
       const d2Alice = ((await sAlice.query('db', { sql: "SELECT id, payload FROM vault_docs WHERE id = 'd2'" })).value as { rows: unknown[][] }).rows
       const d2Bob = ((await sBob.query('db', { sql: "SELECT id, payload FROM vault_docs WHERE id = 'd2'" })).value as { rows: unknown[][] }).rows
-      expect(await sAlice.vaults.unsealRows(d2Alice)).toEqual([['d2', { price: '$3M' }]])
-      expect(await sBob.vaults.unsealRows(d2Bob)).toEqual([['d2', null]])
+      expect(await sAlice.groups.unsealRows(d2Alice)).toEqual([['d2', { price: '$3M' }]])
+      expect(await sBob.groups.unsealRows(d2Bob)).toEqual([['d2', null]])
 
       // Plain text mentioning the vault format marker must NEVER be destroyed by unsealRows(),
       // and { columns, rows } query objects are supported directly!
-      const plainText = 'Docs mention "chronolog-vault-box/v1" format safely'
-      const unsealedObj = await sAlice.vaults.unsealRows({ columns: ['id', 'note', 'payload'], rows: [['n1', plainText, JSON.stringify(vBox1)]] })
+      const plainText = 'Docs mention "chronolog-group-box/v1" format safely'
+      const unsealedObj = await sAlice.groups.unsealRows({ columns: ['id', 'note', 'payload'], rows: [['n1', plainText, JSON.stringify(vBox1)]] })
       expect(unsealedObj).toEqual({ columns: ['id', 'note', 'payload'], rows: [['n1', plainText, { price: '$3M' }]] })
 
       // Verify 16-member X-Wing structural-sharing TreeKEM DAG (>64 KiB if monolithic) + stateless updater self-recovery

@@ -36,7 +36,35 @@ export interface HttpSyncPayload {
   readonly more?: boolean
   /** Reply only: how many of the request's pushed facts the server stored. */
   readonly accepted?: number
+  /** Reply only: pushed facts the store refused (absent ids were stored or already held). */
+  readonly rejected?: readonly HttpSyncRejection[]
+  /** Reply only: pushed CAS nodes the store refused (absent hashes were stored). */
+  readonly casRejected?: readonly HttpSyncCasRejection[]
 }
+
+/** A pushed fact the store refused. `retryable` refusals (quota, transient) may succeed later. */
+export interface HttpSyncRejection {
+  readonly id: string
+  readonly code: string
+  readonly retryable?: boolean
+}
+
+/** A pushed CAS node the store refused (for example quota or authorization). */
+export interface HttpSyncCasRejection {
+  readonly hash: string
+  readonly code: string
+  readonly retryable?: boolean
+}
+
+/** Result of `BlindSyncStore.putFacts`. Facts/nodes not listed as rejected were stored (or already held). */
+export interface BlindSyncPutResult {
+  readonly accepted: number
+  readonly rejected?: readonly HttpSyncRejection[]
+  readonly casRejected?: readonly HttpSyncCasRejection[]
+  readonly meta?: Readonly<Record<string, unknown>>
+}
+
+const MAX_REJECTION_CODE = 64
 
 /** Range entries per message (both directions). */
 export const HTTP_SYNC_MAX_RANGES = 256
@@ -166,6 +194,8 @@ export function encodeHttpSyncPayload(payload: HttpSyncPayload): Uint8Array {
   }
   if (payload.more === true) map.set('more', true)
   if (payload.accepted !== undefined) map.set('accepted', BigInt(payload.accepted))
+  if (payload.rejected !== undefined && payload.rejected.length > 0) map.set('rejected', encodeRejections(payload.rejected.map(r => [r.id, r.code, r.retryable === true])))
+  if (payload.casRejected !== undefined && payload.casRejected.length > 0) map.set('casRejected', encodeRejections(payload.casRejected.map(r => [r.hash, r.code, r.retryable === true])))
   return encodeCanonicalCbor(map)
 }
 
@@ -184,6 +214,8 @@ export function decodeHttpSyncPayload(bytes: Uint8Array, maxBytes = 16 * 1024 * 
   const more = map.get('more'), accepted = map.get('accepted')
   if (more !== undefined && more !== true) throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
   if (accepted !== undefined && (typeof accepted !== 'bigint' || accepted < 0n || accepted > BigInt(HTTP_SYNC_MAX_ITEMS))) throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
+  const rejected = decodeRejections(map.get('rejected'), HTTP_SYNC_MAX_ITEMS).map(([id, code, retryable]) => ({ id, code, ...(retryable ? { retryable: true } : {}) }))
+  const casRejected = decodeRejections(map.get('casRejected'), 256).map(([hash, code, retryable]) => ({ hash, code, ...(retryable ? { retryable: true } : {}) }))
   return {
     format: 'chronolog-http-sync/v3',
     ranges,
@@ -194,12 +226,34 @@ export function decodeHttpSyncPayload(bytes: Uint8Array, maxBytes = 16 * 1024 * 
     ...(meta !== undefined ? { meta } : {}),
     ...(more === true ? { more: true } : {}),
     ...(accepted === undefined ? {} : { accepted: Number(accepted) }),
+    ...(rejected.length > 0 ? { rejected } : {}),
+    ...(casRejected.length > 0 ? { casRejected } : {}),
   }
+}
+
+function encodeRejections(list: readonly (readonly [string, string, boolean])[]): CborValue[] {
+  return list.map(([id, code, retryable]) => [id, code.slice(0, MAX_REJECTION_CODE), retryable])
+}
+
+function decodeRejections(raw: CborValue | undefined, max: number): [string, string, boolean][] {
+  if (raw === undefined) return []
+  if (!Array.isArray(raw) || raw.length > max) throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
+  return raw.map(entry => {
+    if (!Array.isArray(entry) || entry.length !== 3) throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
+    const items = entry as readonly CborValue[]
+    const [id, code, retryable] = items
+    if (typeof id !== 'string' || id.length === 0 || id.length > 128 || typeof code !== 'string' || code.length === 0 || code.length > MAX_REJECTION_CODE || typeof retryable !== 'boolean') {
+      throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
+    }
+    return [id, code, retryable]
+  })
 }
 
 /**
  * Backend store contract for WinterCG binary CBOR sync-v3 HTTP reconciliation.
- * Implementations verify incoming signatures / permissions / CAS reachability inside `putFacts`.
+ * Implementations verify incoming signatures / permissions / CAS reachability inside `putFacts`
+ * and report every fact or CAS node they refuse (with a reason code, and `retryable` when a later
+ * attempt may succeed) so the client never counts a refused node as delivered.
  */
 export interface BlindSyncStore {
   listIds(scope: HttpSyncScope): Promise<FactIdSet | readonly string[]>
@@ -208,7 +262,7 @@ export interface BlindSyncStore {
     scope: HttpSyncScope,
     items: readonly HttpSyncFactItem[],
     casPush: readonly MirrorCasNode[],
-  ): Promise<{ readonly accepted: number; readonly meta?: Readonly<Record<string, unknown>> }>
+  ): Promise<BlindSyncPutResult>
   getCasNodes?(scope: HttpSyncScope, hashes: readonly string[]): Promise<readonly MirrorCasNode[]>
   getMeta?(scope: HttpSyncScope): Promise<Readonly<Record<string, unknown>> | undefined>
 }
@@ -281,10 +335,15 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
     }
 
     let putMeta: Readonly<Record<string, unknown>> | undefined, accepted = 0
+    let rejected: readonly HttpSyncRejection[] = [], casRejected: readonly HttpSyncCasRejection[] = []
     if (incoming.push.length > 0 || verifiedCas.length > 0) {
       const putRes = await options.store.putFacts(scope, incoming.push, verifiedCas)
       putMeta = putRes.meta
       accepted = Math.max(0, Math.min(incoming.push.length, putRes.accepted))
+      const pushedIds = new Set(incoming.push.map(item => item.id))
+      const pushedHashes = new Set(verifiedCas.map(node => node.hash))
+      rejected = (putRes.rejected ?? []).filter(r => pushedIds.has(r.id))
+      casRejected = (putRes.casRejected ?? []).filter(r => pushedHashes.has(r.hash))
     }
 
     const localIds = toFactIdSet(await options.store.listIds(scope))
@@ -322,6 +381,8 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
       ...(meta !== undefined ? { meta } : {}),
       ...(more ? { more: true } : {}),
       ...(incoming.push.length > 0 ? { accepted } : {}),
+      ...(rejected.length > 0 ? { rejected } : {}),
+      ...(casRejected.length > 0 ? { casRejected } : {}),
     })
     const headers = new Headers(options.headers)
     headers.set('Content-Type', HTTP_SYNC_V3_MEDIA_TYPE)
@@ -340,6 +401,10 @@ export interface HttpSyncClientOptions {
   readonly maxPushPerRequest?: number
   /** Pushed bytes per request (default 4 MiB). */
   readonly maxPushBytesPerRequest?: number
+  /** Re-sends of a retryable refused fact or CAS node per `reconcile` call (default 3). */
+  readonly maxRetries?: number
+  /** Base backoff before re-sending retryable refusals, doubled per attempt (default 100 ms). */
+  readonly retryDelayMs?: number
 }
 
 export interface HttpSyncLocalFacts {
@@ -362,6 +427,10 @@ export interface HttpSyncReconcileResult {
   /** True when the final root fingerprints matched; false when the budget ran out or no progress was possible. */
   readonly converged: boolean
   readonly meta?: Readonly<Record<string, unknown>>
+  /** Pushed facts the server refused permanently (or after `maxRetries` retryable refusals). */
+  readonly rejected?: readonly HttpSyncRejection[]
+  /** Pushed CAS nodes the server refused permanently (or after `maxRetries` retryable refusals). */
+  readonly casRejected?: readonly HttpSyncCasRejection[]
 }
 
 export interface HttpSyncClient {
@@ -383,6 +452,8 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
   const maxRounds = options.maxRounds ?? 256
   const maxPush = Math.min(options.maxPushPerRequest ?? 256, HTTP_SYNC_MAX_ITEMS)
   const maxPushBytes = options.maxPushBytesPerRequest ?? 4 * 1024 * 1024
+  const maxRetries = options.maxRetries ?? 3
+  const retryDelayMs = options.retryDelayMs ?? 100
   const headersFor = async (): Promise<Readonly<Record<string, string>>> =>
     typeof options.headers === 'function' ? await options.headers() : options.headers ?? {}
 
@@ -391,16 +462,44 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
     async reconcile(scope, local) {
       let rounds = 0, pushed = 0, pulled = 0
       let lastMeta: Readonly<Record<string, unknown>> | undefined
-      let pendingCasPush = local.casPush ?? [], pendingCasWant = local.casWant ?? []
+      let pendingCasPush: readonly MirrorCasNode[] = local.casPush ?? [], pendingCasWant = local.casWant ?? []
       const summaries: ReconcileRange[] = [], lists: ReconcileRange[] = []
       const pushQueue = new Set<string>(), wantQueue = new Set<string>()
+      // Retryable refusals wait here (with backoff) and are re-sent; permanent ones are reported.
+      const retryFacts = new Set<string>()
+      let retryCas: MirrorCasNode[] = []
+      const attempts = new Map<string, number>()
+      const rejected = new Map<string, HttpSyncRejection>(), casRejected = new Map<string, HttpSyncCasRejection>()
+      let backoffMs = 0
+      const retry = (key: string, retryable: boolean | undefined): boolean => {
+        const n = (attempts.get(key) ?? 0) + 1
+        attempts.set(key, n)
+        if (retryable !== true || n > maxRetries) return false
+        backoffMs = Math.max(backoffMs, retryDelayMs * 2 ** (n - 1))
+        return true
+      }
+      const finish = (converged: boolean): HttpSyncReconcileResult => ({
+        rounds, pushed, pulled, converged,
+        ...(lastMeta === undefined ? {} : { meta: lastMeta }),
+        ...(rejected.size > 0 ? { rejected: [...rejected.values()] } : {}),
+        ...(casRejected.size > 0 ? { casRejected: [...casRejected.values()] } : {}),
+      })
 
       while (rounds < maxRounds) {
         // ---- one pass, starting from the root summary ----
         summaries.push(local.ids.summary(''))
         let passRounds = 0, progress = 0, more = false, exchanged = false
-        while (summaries.length + lists.length + pushQueue.size + wantQueue.size > 0 && rounds < maxRounds) {
+        while (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length > 0 && rounds < maxRounds) {
           local.signal?.throwIfAborted()
+          if (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length === 0) {
+            // Only refused items are left: back off, then re-send them.
+            await sleep(backoffMs, local.signal)
+            backoffMs = 0
+            for (const id of retryFacts) pushQueue.add(id)
+            retryFacts.clear()
+            pendingCasPush = retryCas
+            retryCas = []
+          }
           rounds++; passRounds++
           const ranges = summaries.splice(0, CLIENT_SUMMARIES_PER_REQUEST)
           ranges.push(...lists.splice(0, HTTP_SYNC_MAX_RANGES - ranges.length))
@@ -412,15 +511,16 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
             if (pushItems.length > 0 && pushBytes + item.bytes.byteLength > maxPushBytes) { pushQueue.add(item.id); continue }
             pushItems.push(item); pushBytes += item.bytes.byteLength
           }
+          const sentCas = pendingCasPush.slice(0, 256)
+          const sentCasWant = pendingCasWant.slice(0, 256)
           const body = encodeHttpSyncPayload({
             format: 'chronolog-http-sync/v3',
             ranges,
             push: pushItems,
             want,
-            ...(pendingCasPush.length > 0 ? { casPush: pendingCasPush } : {}),
-            ...(pendingCasWant.length > 0 ? { casWant: pendingCasWant } : {}),
+            ...(sentCas.length > 0 ? { casPush: sentCas } : {}),
+            ...(sentCasWant.length > 0 ? { casWant: sentCasWant } : {}),
           })
-          pendingCasPush = []; pendingCasWant = []
 
           const resp = await doFetch(`${base}/sync/${scope}`, {
             method: 'POST',
@@ -432,8 +532,26 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
           const reply = decodeHttpSyncPayload(new Uint8Array(await resp.arrayBuffer()))
           if (reply.meta !== undefined) lastMeta = reply.meta
           if (reply.more === true) more = true
+          // Only now is the request delivered: refused nodes and facts are never counted as sent.
+          pendingCasPush = pendingCasPush.slice(sentCas.length)
+          pendingCasWant = pendingCasWant.slice(sentCasWant.length)
+          const sentById = new Map(sentCas.map(node => [node.hash, node]))
+          let casStored = sentCas.length
+          for (const r of reply.casRejected ?? []) {
+            const node = sentById.get(r.hash)
+            if (node === undefined) continue
+            casStored--
+            if (retry(`cas:${r.hash}`, r.retryable)) retryCas.push(node)
+            else casRejected.set(r.hash, { hash: r.hash, code: r.code, ...(r.retryable === true ? { retryable: true } : {}) })
+          }
+          const pushedIds = new Set(pushItems.map(item => item.id))
+          for (const r of reply.rejected ?? []) {
+            if (!pushedIds.has(r.id)) continue
+            if (retry(`fact:${r.id}`, r.retryable)) retryFacts.add(r.id)
+            else rejected.set(r.id, { id: r.id, code: r.code, ...(r.retryable === true ? { retryable: true } : {}) })
+          }
           pushed += pushItems.length
-          progress += Math.min(pushItems.length, reply.accepted ?? 0)
+          progress += Math.min(pushItems.length, reply.accepted ?? 0) + Math.max(0, casStored)
 
           if (reply.push.length > 0 || (reply.casPush?.length ?? 0) > 0) {
             const offered = new Set(reply.push.map(item => item.id))
@@ -445,19 +563,26 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
 
           const step = reconcileRanges(local.ids, reply.ranges)
           for (const range of step.reply) ('ids' in range ? lists : summaries).push(range)
-          for (const id of [...reply.want, ...step.push]) pushQueue.add(id)
+          for (const id of [...reply.want, ...step.push]) if (!rejected.has(id) && !retryFacts.has(id)) pushQueue.add(id)
           for (const id of step.want) if (!local.ids.has(id)) wantQueue.add(id)
         }
-        if (summaries.length + lists.length + pushQueue.size + wantQueue.size > 0) break // budget exhausted mid-pass
+        if (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length > 0) break // budget exhausted mid-pass
         // A single round with nothing exchanged means the root fingerprints matched.
-        if (passRounds === 1 && !exchanged && !more) {
-          return { rounds, pushed, pulled, converged: true, ...(lastMeta === undefined ? {} : { meta: lastMeta }) }
-        }
+        if (passRounds === 1 && !exchanged && !more) return finish(rejected.size === 0 && casRejected.size === 0)
         if (progress === 0) break // nothing new can move (rejected or unverifiable facts)
       }
-      return { rounds, pushed, pulled, converged: false, ...(lastMeta === undefined ? {} : { meta: lastMeta }) }
+      return finish(false)
     },
   }
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve() }, ms)
+    const onAbort = (): void => { clearTimeout(timer); reject(signal?.reason ?? new Error('ABORTED')) }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 function take(queue: Set<string>, count: number): string[] {

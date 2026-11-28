@@ -1,13 +1,13 @@
 # CRDT-Native Sub-Linear Group Key Rotation (`chronolog-keytree-dag/v1`)
 
-> **Status:** Implemented (`chronolog-keytree-dag/v1` / `chronolog-keytree-subtree/v1` via `@chronolog/crypto`, `chronolog/keys:rotateTreeEpoch`, `$keys.policy.distribution: 'tree'`, and `session.rotateTreeEpoch()`).
+> **Status:** Implemented for every envelope key group (`chronolog-keytree-dag/v1` / `chronolog-keytree-subtree/v1` via `@chronolog/crypto`, `chronolog/groups` `rotateGroupEpoch` / `createGroup` with a `treeRef`, per-group `distribution: 'tree'`, and `session.rotateTreeEpoch({ group })`).
 > **Goal:** Reduce member-removal / epoch-rotation overhead from $O(N)$ HPKE lockboxes per rotation to $O(\log N)$ while preserving Chronolog's leaderless flat-CRDT convergence, blind-host verifiability, and hybrid post-quantum (`X-Wing`) security.
 
 ---
 
 ## 1. Why Flat HPKE Lockboxes Are the Right Default Today — and Where They Hit Their Limit
 
-Chronolog v2.0 ships `chronolog/keys:hpkeEpochs`, where each epoch $e$ publishes one HPKE lockbox (`hpke-x25519-aes256gcm` or hybrid PQ `hpke-xwing-aes256gcm`) per admitted reader:
+Flat key groups (`chronolog/groups`, `distribution: 'flat'`) publish, for each epoch $e$, one HPKE lockbox (`hpke-x25519-aes256gcm` or hybrid PQ `hpke-xwing-aes256gcm`) per admitted reader:
 
 - For personal, family, team, and workspace logs ($N \le 500$ members):
   - X25519 boxes are ~96 bytes each (~48 KiB for 500 members).
@@ -33,12 +33,12 @@ Therefore, sub-linear rotation in Chronolog must be **CRDT-native**, **determini
 
 `EncryptedOperationEnvelope` and `TopicKernel` are completely decoupled from how epoch keys are distributed:
 
-- Envelopes only reference `(ring, epoch)` and authenticate against `mailboxVerifyKey`.
-- `$keys` is a normal reducer topic (`chronolog/keys`) whose state is plain JSON referencing content-addressed CAS nodes.
+- Envelopes only reference `(group, epoch)` (the opaque key-group id is bound in the AEAD AAD) and authenticate against the group epoch's `mailboxVerifyKey`.
+- `$keys` is a normal reducer topic (`chronolog/groups:keyGroups`) whose state, `$keys.groups[groupId]`, is plain JSON referencing content-addressed CAS nodes. Each group has its own epochs, policy and tree; the tree's HPKE scope and epoch-key derivation are bound to the group.
 
 ### 3.1 Core Data Structure: Structural-Sharing Binary Ratchet Tree (`chronolog-keytree-dag/v1`)
 
-Instead of storing an inline `boxes: { [pk]: Box }` map of size $O(N)$ in `$keys`, a tree epoch stores:
+Instead of storing an inline `boxes: { [pk]: Box }` map of size $O(N)$ in `$keys.groups[groupId].epochs`, a tree epoch stores:
 
 ```json
 {
@@ -66,7 +66,7 @@ When an admin removes member at leaf $\ell$:
 2. Pick a fresh random `pathSeed` for the updater's own leaf.
 3. Walk up the direct path, deriving each parent's `(seed, pubKey)` via `HKDF(childSeed, "chronolog/tree-parent/v1")` and HPKE-sealing each new parent seed **strictly to the copath resolution** (at most $\log_2 N$ sibling subtrees, plus 1 self-box for the updater's leaf).
 4. Derive `epochKey = HKDF(rootSeed, "chronolog/tree-epoch-key/v1:" + scope + ":" + epoch)` and `mailboxVerifyKey = deriveEpochMailboxKeyPair(epochKey).publicKey`.
-5. Publish the $O(\log N)$ new CAS nodes + one compact `$keys` `rotateTreeEpoch` op!
+5. Publish the $O(\log N)$ new CAS nodes + one compact `$keys` `rotateGroupEpoch` op carrying the `treeRef`.
 
 Every remaining member holds the private seed for at least one node in the copath resolution, decrypts the single box for their ancestor, verifies each derived intermediate `pubKeyHash` against the tree up to `rootSeed`, and obtains `epochKey` in $O(\log N)$ symmetric operations.
 
@@ -85,7 +85,7 @@ Standard MLS breaks under undo-do-redo because:
 3. **Tag every HPKE copath box by `targetPubKeyHash` (not fragile tree slot version):**
    Each copath lockbox is indexed by `H(targetNodePubKey)` rather than assuming a single linear tree version. Devices retain a small rolling window of their recent node private keys (pruned once the epoch is retired). When Commit B arrives out-of-order and updates overlapping nodes, every remaining member who held `targetNodePubKey` **still decrypts Commit A's box in $O(1)$** during undo-do-redo!
 4. **Deterministic `needsRotation` healing + reconnect rewrapping:**
-   If Commit B removed Carol while Alice (offline) encrypted Commit A against a tree that still included Carol (which no crypto can retroactively undo once sent), undo-do-redo replay deterministically flags `needsRotation: true` in `$keys` because the latest epoch's tree still contains a leaf for a member removed in `$admission`. The first online admin emits **one $O(\log N)$ healing commit** excluding both Carol and Dave, and offline peers automatically rewrap any pending ops under the healed epoch (preserving `opId`, `authorTimestampMs`, and signature).
+   If Commit B removed Carol while Alice (offline) encrypted Commit A against a tree that still included Carol (which no crypto can retroactively undo once sent), undo-do-redo replay deterministically flags `needsRotation: true` (with the affected `staleGroups`) in `$keys` because the latest epoch's tree of that group still contains a leaf for a member removed in `$admission`. The first online admin emits **one $O(\log N)$ healing commit** excluding both Carol and Dave, and offline peers automatically rewrap any pending ops under the healed epoch (preserving `opId`, `authorTimestampMs`, and signature).
 
 > **Why this beats both vanilla MLS and DCGKA for Chronolog:**
 > - Unlike vanilla MLS, it requires **no central Delivery Service** and never forks into an unrecoverable group state.
@@ -104,5 +104,5 @@ Standard MLS breaks under undo-do-redo because:
 All components are live in `@chronolog/crypto`, `@chronolog/materializer`, and `@chronolog/peer-session`:
 
 1. **Structural-sharing CAS Merkle-DAG (`@chronolog/crypto`):** `buildTreeEpochUpdate()`, `openTreeEpoch()`, `writeKeyTreeToCas()`, and `readKeyTreeFromCas()` support both `hpke-tree-x25519-aes256gcm` and hybrid PQ `hpke-tree-xwing-aes256gcm` (including mixed PQ + X25519 member rosters) with explicit `CasNode.links` and updater self-recovery boxes.
-2. **On-log `$keys` support (`chronolog/keys`):** `policy.distribution: 'flat' | 'tree'`, `rotateTreeEpoch`, `needsRotation` (checking `activeMembers ∪ boxes`), and `query({ member })`.
-3. **Unified session API (`@chronolog/peer-session`):** `session.rotateTreeEpoch()`, `session.rotateEpoch()` / `session.removeMember()` / `session.admitMember()` respecting `policy.distribution`, `session.keysNeedsRotation()` (covering both stale members and `policy.maxOpsPerEpoch`), automatic `missingCasDependencies()` + P2P/mirror pull of `treeRef` DAGs, and blind-host `mailboxVerifyKeys` + GC parity.
+2. **On-log key groups (`chronolog/groups`):** per-group `distribution: 'flat' | 'tree'` (the default epoch kind; both kinds are accepted), `rotateGroupEpoch` / `createGroup` with a `treeRef` (members derived from the CAS leaf directory, never from caller claims), `needsRotation` (checking `activeMembers ∪ boxes` of every group's latest epoch, reporting `staleGroups`), and `query({ group, member })`.
+3. **Unified session API (`@chronolog/peer-session`):** `session.rotateTreeEpoch({ group })`, `session.rotateEpoch({ group })` / `session.removeMember()` / `session.admitMember()` / `session.groups.*` respecting the group's distribution, `session.keysNeedsRotation()` (stale members, `staleGroups`, and per-group `maxOpsPerEpoch`), automatic `missingCasDependencies()` + P2P/mirror pull of `treeRef` DAGs, and blind-host per-group `mailboxVerifyKeys` + GC parity.

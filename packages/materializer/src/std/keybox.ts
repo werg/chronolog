@@ -1,11 +1,12 @@
 /**
  * Standard `chronolog/keybox` module: the one shared definition of HPKE lockbox suites and lockbox
- * validation used by `chronolog/keys` (`$keys`) and `chronolog/vaults`.
+ * validation used by `chronolog/groups` (both the public `$keys` and private key-group registries).
  *
  * - Flat lockbox suites: `hpke-x25519-aes256gcm` (RFC 9180 DHKEM(X25519)) and `hpke-xwing-aes256gcm`
- *   (RFC 9180 with the X-Wing KEM 0x647a). A box without `suite` is X25519; X-Wing boxes always name
- *   their suite. Encapsulated key length must match the suite (32 / 1120 bytes).
- * - Tree suites (`hpke-tree-*`) describe `$keys` tree epochs and are never valid for a single box.
+ *   (RFC 9180 with the X-Wing KEM 0x647a). Every box names its suite explicitly and never inherits
+ *   an epoch's suite; the encapsulated key length must match it (32 / 1120 bytes), and a box below
+ *   the group's \`minSuite\` is rejected, never relabeled.
+ * - Tree suites (`hpke-tree-*`) describe key-group tree epochs and are never valid for a single box.
  * - `validateBoxesMap` enforces that every recipient is eligible (callback) and holds a wrap key of
  *   the box's suite, so writers cannot address lockboxes to non-members.
  */
@@ -45,12 +46,12 @@ export function suiteAtLeast(suite, minSuite) {
 
 /**
  * Validate one flat lockbox. Returns { ok: true, box, suite } with the canonical stored form
- * (suite omitted for X25519) or { ok: false, code }.
+ * (always carrying \`suite\`) or { ok: false, code }. \`minSuite\` is a floor, never a default.
  */
 export function validateBox(box, minSuite) {
   if (!box || typeof box !== 'object' || Array.isArray(box)) return { ok: false, code: 'box_invalid' };
-  const suite = box.suite === undefined || box.suite === null ? SUITE_X25519 : box.suite;
-  if (!FLAT_SUITES.includes(suite)) return { ok: false, code: 'box_invalid' };
+  const suite = box.suite;
+  if (!FLAT_SUITES.includes(suite)) return { ok: false, code: 'box_suite_invalid' };
   if (typeof box.encapsulatedKey !== 'string' || box.encapsulatedKey.length !== ENC_HEX_LENGTH[suite] || !HEX_DATA.test(box.encapsulatedKey)) {
     return { ok: false, code: 'box_invalid' };
   }
@@ -58,11 +59,7 @@ export function validateBox(box, minSuite) {
     return { ok: false, code: 'box_invalid' };
   }
   if (!suiteAtLeast(suite, minSuite)) return { ok: false, code: 'suite_below_minimum' };
-  return {
-    ok: true,
-    suite,
-    box: { ...(suite !== SUITE_X25519 ? { suite } : {}), encapsulatedKey: box.encapsulatedKey, ciphertext: box.ciphertext },
-  };
+  return { ok: true, suite, box: { suite, encapsulatedKey: box.encapsulatedKey, ciphertext: box.ciphertext } };
 }
 
 /** A recipient must hold a wrap key of the box's suite (when its member record is known). */

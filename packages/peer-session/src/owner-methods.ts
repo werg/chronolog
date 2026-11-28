@@ -15,7 +15,7 @@ export interface OwnerMethodSpec {
 /**
  * The single list of `ApplicationSession` methods an owner attachment forwards as plain
  * request/response calls. The key is the wire method name and the dotted path on the session
- * (`'vaults.create'` calls `session.vaults.create`). The owner dispatcher and the
+ * (`'groups.create'` calls `session.groups.create`). The owner dispatcher and the
  * `WorkerApplicationSession` proxy are both generated from this table; stateful methods (views,
  * SQL branches, uploads, readers, signal streams, operation waits) are handled separately.
  */
@@ -29,6 +29,8 @@ export const OWNER_FORWARDED_METHODS = {
   keysPolicy: { capability: 'queries' },
   keysNeedsRotation: { capability: 'queries' },
   unseal: { capability: 'queries' },
+  privateSeals: { capability: 'queries' },
+  partitionRoots: { capability: 'queries' },
   readEvents: { capability: 'events' },
   opOutcome: { capability: 'operations' },
   inspectOperation: { capability: 'operations' },
@@ -40,7 +42,6 @@ export const OWNER_FORWARDED_METHODS = {
   rotateWrapKey: { capability: 'commands', raw: true },
   backfillMissingEpochBoxes: { capability: 'commands', raw: true },
   sealFor: { capability: 'commands' },
-  createCompartment: { capability: 'commands', raw: true },
   setupSocialRecovery: { capability: 'commands', raw: true },
   requestSocialRecovery: { capability: 'commands', raw: true },
   approveSocialRecovery: { capability: 'commands', raw: true },
@@ -50,14 +51,18 @@ export const OWNER_FORWARDED_METHODS = {
   installPackage: { capability: 'commands', raw: true },
   mountLog: { capability: 'commands', raw: true },
 
-  'vaults.hasKey': { capability: 'queries' },
-  'vaults.currentEpoch': { capability: 'queries' },
-  'vaults.unseal': { capability: 'queries' },
-  'vaults.unsealRows': { capability: 'queries' },
-  'vaults.seal': { capability: 'commands' },
-  'vaults.create': { capability: 'commands', raw: true },
-  'vaults.addMember': { capability: 'commands', raw: true },
-  'vaults.removeMember': { capability: 'commands', raw: true },
+  'groups.list': { capability: 'queries' },
+  'groups.get': { capability: 'queries' },
+  'groups.groupOf': { capability: 'queries' },
+  'groups.hasKey': { capability: 'queries' },
+  'groups.currentEpoch': { capability: 'queries' },
+  'groups.unseal': { capability: 'queries' },
+  'groups.unsealRows': { capability: 'queries' },
+  'groups.seal': { capability: 'commands' },
+  'groups.create': { capability: 'commands', raw: true },
+  'groups.rotate': { capability: 'commands', raw: true },
+  'groups.addMember': { capability: 'commands', raw: true },
+  'groups.removeMember': { capability: 'commands', raw: true },
 
   admitMember: { capability: 'admission', raw: true },
   removeMember: { capability: 'admission', raw: true },
@@ -110,7 +115,7 @@ export type ForwardedOwnerMethod<K extends OwnerForwardedMethodName> =
 /** Top-level forwarded methods, keyed by session method name. */
 export type ForwardedOwnerMethods = { readonly [K in OwnerForwardedMethodName as K extends `${string}.${string}` ? never : K]: ForwardedOwnerMethod<K> }
 
-/** Forwarded methods of one session namespace (`vaults`, `admission`). */
+/** Forwarded methods of one session namespace (`groups`, `admission`). */
 export type ForwardedOwnerNamespace<N extends string> = { readonly [K in OwnerForwardedMethodName as K extends `${N}.${infer M}` ? M : never]: ForwardedOwnerMethod<K> }
 
 const isOperation = (value: unknown): value is ApplicationOperation =>

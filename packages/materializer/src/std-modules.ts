@@ -16,9 +16,8 @@ import { STD_REGISTRY_SOURCE } from './std/registry.js'
 import { STD_ADMISSION_SOURCE } from './std/admission.js'
 import { STD_SEALS_SOURCE } from './std/seals.js'
 import { STD_REDUCER_SOURCE } from './std/reducer.js'
-import { STD_VAULTS_SOURCE } from './std/vaults.js'
 import { STD_KEYBOX_SOURCE } from './std/keybox.js'
-import { STD_KEYS_SOURCE } from './std/keys.js'
+import { STD_GROUPS_SOURCE } from './std/groups.js'
 import {
   STD_GUARDS_SOURCE,
   STD_QUOTAS_SOURCE,
@@ -40,9 +39,8 @@ export {
   STD_ADMISSION_SOURCE,
   STD_SEALS_SOURCE,
   STD_REDUCER_SOURCE,
-  STD_VAULTS_SOURCE,
+  STD_GROUPS_SOURCE,
   STD_KEYBOX_SOURCE,
-  STD_KEYS_SOURCE,
   STD_GUARDS_SOURCE,
   STD_QUOTAS_SOURCE,
   STD_QUEUE_SOURCE,
@@ -212,7 +210,7 @@ export function getOwnedTables(db, owner) {
 export function recordTableOwners(db, createdTables, droppedTables, owner) {
   ensureTableOwners(db);
   for (const name of createdTables || []) {
-    db.exec('INSERT OR REPLACE INTO _rls_table_owners (name, owner) VALUES (?, ?)', [name, owner], { mode: 'admin' });
+    db.exec('INSERT OR IGNORE INTO _rls_table_owners (name, owner) VALUES (?, ?)', [name, owner], { mode: 'admin' });
   }
   for (const name of droppedTables || []) {
     db.exec('DELETE FROM _rls_table_owners WHERE name = ?', [name], { mode: 'admin' });
@@ -425,25 +423,27 @@ export function sealRecipientsPolicy(column, allowedSubquerySql, options = {}) {
 
 /**
  * Build a deterministic SQLite write-RLS expression verifying that:
- * 1. \`NEW.<column>\` is a valid \`chronolog-vault-box/v1\` payload bound to \`NEW.<vaultIdColumn>\`, AND
- * 2. \`actor()\` is an authorized member of that private vault in \`vaultsTopic\` (default \`'vaults'\`).
+ * 1. \`NEW.<column>\` is a valid \`chronolog-group-box/v1\` payload sealed under the private key group
+ *    named by \`NEW.<groupIdColumn>\` in the \`chronolog/groups:privateGroups\` registry \`groupsTopic\`, AND
+ * 2. \`actor()\` is a member of that private group.
  */
-export function vaultBoxPolicy(column, vaultIdColumn, vaultsTopic = 'vaults', options = {}) {
+export function groupBoxPolicy(column, groupIdColumn, groupsTopic = 'groups', options = {}) {
   const col = 'NEW.' + quoteColIdent(column);
-  const vCol = 'NEW.' + quoteColIdent(vaultIdColumn);
-  if (typeof vaultsTopic !== 'string' || !/^[A-Za-z0-9_.:/-]{1,64}$/.test(vaultsTopic)) {
-    throw new Error('RLS_INVALID_VAULTS_TOPIC');
+  const gCol = 'NEW.' + quoteColIdent(groupIdColumn);
+  if (typeof groupsTopic !== 'string' || !/^[A-Za-z0-9_.:/-]{1,64}$/.test(groupsTopic)) {
+    throw new Error('RLS_INVALID_GROUPS_TOPIC');
   }
-  const safeTopic = "'" + vaultsTopic.replace(/'/g, "''") + "'";
+  const safeTopic = "'" + groupsTopic.replace(/'/g, "''") + "'";
   const allowNull = options && options.allowNull === true;
   const check =
     '(json_valid(' + col + ') = 1' +
-    " AND json_extract(" + col + ", '$.format') = 'chronolog-vault-box/v1'" +
-    " AND json_extract(" + col + ", '$.vaultId') = " + vCol +
+    " AND json_extract(" + col + ", '$.format') = 'chronolog-group-box/v1'" +
+    " AND json_extract(" + col + ", '$.registry') = " + safeTopic +
+    " AND json_extract(" + col + ", '$.group') = " + gCol +
     " AND json_type(" + col + ", '$.epoch') = 'integer'" +
     " AND json_type(" + col + ", '$.nonce') = 'text'" +
     " AND json_type(" + col + ", '$.ciphertext') = 'text'" +
-    " AND chronolog_topic_query(" + safeTopic + ", json_object('kind', 'canAccess', 'vaultId', " + vCol + ", 'actor', actor())) = 'true')";
+    " AND chronolog_topic_query(" + safeTopic + ", json_object('kind', 'canAccess', 'group', " + gCol + ", 'actor', actor())) = 'true')";
   return allowNull ? '(' + col + ' IS NULL OR ' + check + ')' : check;
 }
 `.trimStart()
@@ -1241,6 +1241,9 @@ export function defineSqlReducer(spec) {
           ...(out && Array.isArray(out.events) ? { events: out.events } : {}),
         };
       } catch (err) {
+        if (err && err.__chronologReject === true) {
+          return { ok: false, code: err.code || 'rejected', ...(err.detail !== undefined ? { detail: err.detail } : {}) };
+        }
         const msg = String(err && err.message ? err.message : err);
         const rls = /rls_denied:[A-Za-z0-9_]+:(?:insert|update|delete)/.exec(msg);
         return { ok: false, code: rls ? rls[0] : 'sql:error', detail: msg };
@@ -1313,9 +1316,8 @@ export function defineSqlReducer(spec) {
 export const STANDARD_MODULE_SOURCES: Readonly<Record<string, string>> = Object.freeze({
   'chronolog/admission': STD_ADMISSION_SOURCE,
   'chronolog/reducer': STD_REDUCER_SOURCE,
-  'chronolog/keys': STD_KEYS_SOURCE,
+  'chronolog/groups': STD_GROUPS_SOURCE,
   'chronolog/keybox': STD_KEYBOX_SOURCE,
-  'chronolog/vaults': STD_VAULTS_SOURCE,
   'chronolog/publications': STD_PUBLICATIONS_SOURCE,
   'chronolog/seals': STD_SEALS_SOURCE,
   'chronolog/rls': STD_RLS_SOURCE,
@@ -1341,9 +1343,8 @@ export const STANDARD_MODULE_BUILTINS: Readonly<Record<string, readonly Chronolo
   'chronolog/admission': ['chronolog:crypto'],
   'chronolog/seals': [],
   'chronolog/reducer': [],
-  'chronolog/keys': ['chronolog:cas'],
+  'chronolog/groups': ['chronolog:cas'],
   'chronolog/keybox': [],
-  'chronolog/vaults': [],
   'chronolog/publications': ['chronolog:crypto'],
   'chronolog/rls': [],
   'chronolog/sql': ['chronolog:sqlite'],

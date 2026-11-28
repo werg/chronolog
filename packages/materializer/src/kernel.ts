@@ -17,6 +17,7 @@ import {
   genesisLogId,
   isControlTopic,
   normalizeJsonValue,
+  PRIVATE_SEALS_PREFIX,
   operationIdDigest,
   type LogGenesis,
   type JsonValue,
@@ -40,17 +41,19 @@ export interface KernelOperationInput {
   readonly core: OperationCore
   /** Caller already verified opId === operationIdDigest(core); skips O(N) CBOR+SHA-256 re-verification on every materialize(). */
   readonly verified?: boolean
-  /** Compartment key ring that decrypted this encrypted operation ('default' when omitted). */
-  readonly ring?: string
+  /** Key group (`'default'` or opaque 64-hex id) whose envelope this encrypted operation came from. */
+  readonly group?: string
   /**
-   * Public envelope epoch of an encrypted operation on a private log. Required to enforce
-   * `$keys.policy.maxOpsPerEpoch`: when that budget is set, an encrypted op without it is rejected.
+   * Public envelope epoch of an encrypted operation on a private log. Required to enforce the
+   * group's `policy.maxOpsPerEpoch`: when that budget is set, an encrypted op without it is rejected.
    */
   readonly epoch?: number
 }
 
 export interface KernelRevision {
+  /** Combined commitment over every held partition's state root (`partitionRoots`). */
   readonly stateRoot: string
+  /** Combined commitment over every held partition's rolling history digest. */
   readonly historyDigest: string
   readonly digest: string
   readonly view: 'local' | 'final'
@@ -60,8 +63,8 @@ export interface KernelRevision {
 interface RecordedOpOutcome {
   readonly outcome: 'accepted' | 'rejected'
   readonly visibility: OperationVisibility
-  /** Key ring of an encrypted op on a private log (null otherwise); scopes outcome visibility. */
-  readonly ring: string | null
+  /** Key group of an encrypted op on a private log (null otherwise); scopes outcome visibility. */
+  readonly group: string | null
 }
 
 type ApplyStep =
@@ -132,34 +135,54 @@ function decisionDenial(
   return null
 }
 
-/** `$keys.topicRings` (topic -> ring) or null when the log defines no ring bindings. */
-function topicRingsOf(topics: Readonly<Record<string, JsonValue>>): Readonly<Record<string, JsonValue>> | null {
-  const keys = topics.$keys
-  if (keys === null || keys === undefined || typeof keys !== 'object' || Array.isArray(keys)) return null
-  const raw = (keys as Readonly<Record<string, JsonValue>>).topicRings
-  return raw !== undefined && raw !== null && typeof raw === 'object' && !Array.isArray(raw)
-    ? (raw as Readonly<Record<string, JsonValue>>)
-    : null
+/** The public partition: `$*` control topics and public operations (every topic on non-private logs). */
+export const PUBLIC_PARTITION = 'public'
+const DEFAULT_GROUP = 'default'
+
+/** Topic -> bound key group (`$reducers.topics[t].group`), memoized per immutable `$reducers` value. */
+const groupBindingsMemo = new WeakMap<object, ReadonlyMap<string, string>>()
+function groupBindingsOf(reducersRaw: JsonValue | undefined): ReadonlyMap<string, string> {
+  if (reducersRaw === null || reducersRaw === undefined || typeof reducersRaw !== 'object') return new Map()
+  const hit = groupBindingsMemo.get(reducersRaw)
+  if (hit !== undefined) return hit
+  const out = new Map<string, string>()
+  const topics = (reducersRaw as Readonly<Record<string, JsonValue>>).topics
+  if (topics !== null && topics !== undefined && typeof topics === 'object' && !Array.isArray(topics)) {
+    for (const [name, b] of Object.entries(topics as Readonly<Record<string, JsonValue>>)) {
+      const group = b !== null && typeof b === 'object' && !Array.isArray(b) ? (b as Readonly<Record<string, JsonValue>>).group : undefined
+      if (typeof group === 'string' && group.length > 0) out.set(name, group)
+    }
+  }
+  groupBindingsMemo.set(reducersRaw, out)
+  return out
 }
 
-/** `$keys.policy.maxOpsPerEpoch` as a positive safe integer, or null when no budget is set. */
-function maxOpsPerEpochOf(topics: Readonly<Record<string, JsonValue>>): number | null {
+/** Key group whose encrypted ops alone may write `topic` (from `$reducers`; `default` when unbound). */
+function groupOfTopic(topics: Readonly<Record<string, JsonValue>>, topic: string): string {
+  return groupBindingsOf(topics.$reducers).get(topic) ?? DEFAULT_GROUP
+}
+
+/** `$keys.groups[group]` record, or null. */
+function keyGroupOf(topics: Readonly<Record<string, JsonValue>>, group: string): Readonly<Record<string, JsonValue>> | null {
   const keys = topics.$keys
-  if (keys === null || typeof keys !== 'object' || Array.isArray(keys)) return null
-  const policy = (keys as Readonly<Record<string, JsonValue>>).policy
-  if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) return null
+  if (keys === null || keys === undefined || typeof keys !== 'object' || Array.isArray(keys)) return null
+  const groups = (keys as Readonly<Record<string, JsonValue>>).groups
+  if (groups === null || groups === undefined || typeof groups !== 'object' || Array.isArray(groups)) return null
+  const g = (groups as Readonly<Record<string, JsonValue>>)[group]
+  return g !== null && g !== undefined && typeof g === 'object' && !Array.isArray(g) ? (g as Readonly<Record<string, JsonValue>>) : null
+}
+
+/** `$keys.groups[group].policy.maxOpsPerEpoch` as a positive safe integer, or null when no budget is set. */
+function maxOpsPerEpochOf(topics: Readonly<Record<string, JsonValue>>, group: string): number | null {
+  const policy = keyGroupOf(topics, group)?.policy
+  if (policy === null || policy === undefined || typeof policy !== 'object' || Array.isArray(policy)) return null
   const max = (policy as Readonly<Record<string, JsonValue>>).maxOpsPerEpoch
   return typeof max === 'number' && Number.isSafeInteger(max) && max >= 1 ? max : null
 }
 
-function ringOfTopic(topicRings: Readonly<Record<string, JsonValue>> | null, topic: string): string {
-  const bound = topicRings?.[topic]
-  return typeof bound === 'string' && bound.length > 0 ? bound : 'default'
-}
-
-/** Private-log `authorLastOpIds` key: last op of `author` among ops of `ring` (newer than its last public op). */
-function ringAuthorKey(ring: string, author: string): string {
-  return `${ring}:${author}`
+/** Private-log `authorLastOpIds` key: last op of `author` among ops of `group` (newer than its last public op). */
+function groupAuthorKey(group: string, author: string): string {
+  return `${group}:${author}`
 }
 
 /**
@@ -174,7 +197,7 @@ export interface KernelSnapshot {
   readonly publicAuthorLastOpIds: ReadonlyMap<string, string>
   readonly epochOpCounts: ReadonlyMap<string, number>
   readonly seenLength: number
-  readonly historyDigest: string
+  readonly historyDigests: ReadonlyMap<string, string>
   readonly stateRoot: string
   readonly orderLength: number
 }
@@ -223,9 +246,10 @@ interface KernelMutableState {
   topicLastOpIds: Map<string, string>
   authorLastOpIds: Map<string, string>
   publicAuthorLastOpIds: Map<string, string>
-  /** Private logs: `${ring}:${epoch}` -> accepted encrypted ops (for `$keys.policy.maxOpsPerEpoch`). */
+  /** Private logs: `${group}:${epoch}` -> accepted encrypted ops (per-group `policy.maxOpsPerEpoch`). */
   epochOpCounts: Map<string, number>
-  historyDigest: string
+  /** Rolling history digest per partition (see `partitionOfTopic`). */
+  historyDigests: Map<string, string>
   stateRoot: string
 }
 
@@ -283,14 +307,52 @@ function topicHashOf(value: JsonValue): string {
 }
 
 /**
- * v3 state root: a commitment to the per-topic content hashes. Idempotency (seen-op) state is
- * a deterministic function of the ordered history (already committed by historyDigest), so it is
- * no longer folded into every per-op state root; snapshots/checkpoints carry `seenOpsRoot` explicitly.
+ * Partition of a topic: `public` for `$*` control topics (and for every topic of a non-private log),
+ * otherwise the key group the topic is bound to. A partition's state is written only by operations
+ * of the same partition, so its root depends only on public ops plus that partition's ops.
  */
-function stateRootFromHashes(topicHashes: ReadonlyMap<string, string>): string {
-  const names = [...topicHashes.keys()].sort()
-  const payload = encodeCanonicalCbor(new Map<string, CborValue>(names.map(name => [name, topicHashes.get(name)!])))
-  return bytesToHex(hashDomainSync('state', payload))
+function partitionOfTopic(privateLog: boolean, topics: Readonly<Record<string, JsonValue>>, topic: string): string {
+  if (!privateLog || isControlTopic(topic)) return PUBLIC_PARTITION
+  return groupOfTopic(topics, topic)
+}
+
+/** Root of one partition: its id plus the content hashes of its topics. */
+function partitionStateRoot(partition: string, entries: readonly (readonly [string, string])[]): string {
+  const payload = encodeCanonicalCbor([partition, new Map<string, CborValue>(entries.map(([name, hash]) => [name, hash]))])
+  return bytesToHex(hashDomainSync('partitionState', payload))
+}
+
+/**
+ * Per-partition state roots of a topic map (CRDT contract §4). Idempotency (seen-op) state is a
+ * deterministic function of the ordered history (committed by the history digests), so it is not
+ * folded into the per-op state root; snapshots/checkpoints carry `seenOpsRoot` explicitly.
+ */
+function partitionRootsOf(
+  privateLog: boolean,
+  topics: Readonly<Record<string, JsonValue>>,
+  topicHashes: ReadonlyMap<string, string>,
+): Map<string, string> {
+  const byPartition = new Map<string, [string, string][]>()
+  for (const name of [...topicHashes.keys()].sort()) {
+    const partition = partitionOfTopic(privateLog, topics, name)
+    let list = byPartition.get(partition)
+    if (list === undefined) { list = []; byPartition.set(partition, list) }
+    list.push([name, topicHashes.get(name)!])
+  }
+  const out = new Map<string, string>()
+  for (const partition of [...byPartition.keys()].sort()) out.set(partition, partitionStateRoot(partition, byPartition.get(partition)!))
+  return out
+}
+
+/** Commitment over a per-partition map (`state` roots or `history` digests). */
+function combineRoots(domain: 'state' | 'history', roots: ReadonlyMap<string, string>): string {
+  const names = [...roots.keys()].sort()
+  const payload = encodeCanonicalCbor(new Map<string, CborValue>(names.map(name => [name, roots.get(name)!])))
+  return bytesToHex(hashDomainSync(domain, payload))
+}
+
+function stateRootFromHashes(privateLog: boolean, topics: Readonly<Record<string, JsonValue>>, topicHashes: ReadonlyMap<string, string>): string {
+  return combineRoots('state', partitionRootsOf(privateLog, topics, topicHashes))
 }
 
 function computeTopicHashes(topics: Readonly<Record<string, JsonValue>>): Map<string, string> {
@@ -299,12 +361,23 @@ function computeTopicHashes(topics: Readonly<Record<string, JsonValue>>): Map<st
   return out
 }
 
-/** Commitment over every topic's content hash (CRDT contract §4 `stateRoot`). */
-export function computeStateRoot(topics: Readonly<Record<string, JsonValue>>): string {
-  return stateRootFromHashes(computeTopicHashes(topics))
+/** Commitment over every topic's content hash, grouped by partition (CRDT contract §4 `stateRoot`). */
+export function computeStateRoot(topics: Readonly<Record<string, JsonValue>>, privateLog: boolean): string {
+  return stateRootFromHashes(privateLog, topics, computeTopicHashes(topics))
+}
+
+/** Per-partition state roots of a topic map (CRDT contract §4 `partitionRoots`). */
+export function computePartitionRoots(topics: Readonly<Record<string, JsonValue>>, privateLog: boolean): Record<string, string> {
+  return Object.fromEntries(partitionRootsOf(privateLog, topics, computeTopicHashes(topics)))
+}
+
+/** Combined history digest over per-partition rolling digests (CRDT contract §4 `historyDigest`). */
+export function combineHistoryDigests(digests: Readonly<Record<string, string>> | ReadonlyMap<string, string>): string {
+  return combineRoots('history', digests instanceof Map ? digests : new Map(Object.entries(digests)))
 }
 
 function advanceHistoryDigest(
+  partition: string,
   prev: string,
   opId: string,
   outcome: 'accepted' | 'rejected',
@@ -314,8 +387,8 @@ function advanceHistoryDigest(
   const eventsBytes = encodeCanonicalJsonCbor(
     events.map(e => ({ o: e.eventOrdinal, t: e.topic, p: e.payload })),
   )
-  const payload = encodeCanonicalCbor([prev, opId, outcome, rejectionCode ?? '', eventsBytes])
-  return bytesToHex(hashDomainSync('history', payload))
+  const payload = encodeCanonicalCbor([partition, prev, opId, outcome, rejectionCode ?? '', eventsBytes])
+  return bytesToHex(hashDomainSync('partitionHistory', payload))
 }
 
 function computeRevisionDigest(
@@ -326,6 +399,17 @@ function computeRevisionDigest(
 ): string {
   const payload = encodeCanonicalCbor([historyDigest, stateRoot, view, policyContextDigest])
   return bytesToHex(hashDomainSync('revision', payload))
+}
+
+function topicNamesOf(reducersRaw: JsonValue | undefined): Set<string> {
+  if (reducersRaw === null || reducersRaw === undefined || typeof reducersRaw !== 'object' || Array.isArray(reducersRaw)) return new Set()
+  const topics = (reducersRaw as Readonly<Record<string, JsonValue>>).topics
+  return topics !== null && topics !== undefined && typeof topics === 'object' && !Array.isArray(topics) ? new Set(Object.keys(topics)) : new Set()
+}
+
+function validDigestMap(raw: unknown): raw is Readonly<Record<string, string>> {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return false
+  return Object.values(raw as Record<string, unknown>).every(v => typeof v === 'string' && /^[0-9a-f]{64}$/u.test(v))
 }
 
 function filterPublicTopics(topics: Readonly<Record<string, JsonValue>>): Record<string, JsonValue> {
@@ -531,9 +615,9 @@ function checkSealsEnforced(
  * - Flat timestamp-ordered operation set: (authorTimestampMs, author, opId)
  * - Strict two-way public/encrypted control partition (blind-host equivalent)
  * - Scoped idempotency (visibility, author, operationId) in authenticated seenOpsRoot
- * - Rolling historyDigest + stateRoot + revision.digest
+ * - Per-partition rolling history digests + state roots, combined into historyDigest/stateRoot + revision.digest
  * - Fresh QuickJSContext per call + uncatchable MissingDependency suspension
- * - `$keys.topicRings` compartments: an encrypted op only observes `$*` and its own ring
+ * - Key groups: an encrypted op only observes `$*` and its own group's partition (`$reducers.topics[t].group`)
  * - Consensus calls are bounded by genesis `limits.maxFuel` only (no wall clock)
  */
 export class TopicKernel {
@@ -561,22 +645,23 @@ export class TopicKernel {
   #logsDirty = false
   #topicLastOpIds = new Map<string, string>()
   /**
-   * Non-private logs: author -> last accepted op. Private logs: `${ring}:${author}` -> last accepted
-   * encrypted op of that ring, present only while newer than the author's last public op.
+   * Non-private logs: author -> last accepted op. Private logs: `${group}:${author}` -> last accepted
+   * encrypted op of that group, present only while newer than the author's last public op.
    */
   #authorLastOpIds = new Map<string, string>()
   #publicAuthorLastOpIds = new Map<string, string>()
-  /** `${ring}:${epoch}` -> accepted encrypted ops of that epoch (enforces `$keys.policy.maxOpsPerEpoch`). */
+  /** `${group}:${epoch}` -> accepted encrypted ops of that epoch (enforces the group's `policy.maxOpsPerEpoch`). */
   #epochOpCounts = new Map<string, number>()
-  #historyDigest: string = ZERO_HASH
+  /** Rolling history digest per partition; `historyDigest` is their combined commitment. */
+  #historyDigests = new Map<string, string>()
   #stateRoot: string
   #pendingDependencies = new Set<string>()
   #skippedOpIds = new Set<string>()
   #snapshots = new Map<number, KernelSnapshot>()
   /** All $reducers module/package CAS hashes ever activated in the current replay window (prevents GC from dropping intermediate upgrades). */
   #historicalReducerRoots = new Set<string>()
-  /** Every key ring ever seen (monotonic superset; only used to retire ring-scoped author entries). */
-  #ringNames = new Set<string>(['default'])
+  /** Every key group ever seen (monotonic superset; only used to retire group-scoped author entries). */
+  #groupNames = new Set<string>([DEFAULT_GROUP])
   #frontierOpIds = new Set<string>()
   #frontierOrderLength = 0
   #frontierMaxTimestampMs = 0n
@@ -606,7 +691,7 @@ export class TopicKernel {
       ? filterPublicTopics(structuredClone(this.genesis.initialTopics))
       : structuredClone(this.genesis.initialTopics)
     this.#topicHashes = computeTopicHashes(this.#topics)
-    this.#stateRoot = stateRootFromHashes(this.#topicHashes)
+    this.#stateRoot = stateRootFromHashes(this.genesis.privateLog, this.#topics, this.#topicHashes)
     if (this.#topics.$reducers !== undefined) extractCasHashes(this.#topics.$reducers, this.#historicalReducerRoots)
     this.#genesisSnapshot = this.#captureSnapshot(0)
     this.#snapshots.set(0, this.#genesisSnapshot)
@@ -621,7 +706,7 @@ export class TopicKernel {
       publicAuthorLastOpIds: new Map(state.publicAuthorLastOpIds),
       epochOpCounts: new Map(state.epochOpCounts),
       seenLength: state.seen.length,
-      historyDigest: state.historyDigest,
+      historyDigests: new Map(state.historyDigests),
       stateRoot: state.stateRoot,
       orderLength,
     }
@@ -636,7 +721,7 @@ export class TopicKernel {
       publicAuthorLastOpIds: new Map(this.#publicAuthorLastOpIds),
       epochOpCounts: new Map(this.#epochOpCounts),
       seenLength: this.#committedSeenLength,
-      historyDigest: this.#historyDigest,
+      historyDigests: new Map(this.#historyDigests),
       stateRoot: this.#stateRoot,
       orderLength,
     }
@@ -700,16 +785,42 @@ export class TopicKernel {
     return this.#topicHashes.get(name)
   }
 
+  /** Combined history digest over `historyDigests` (CRDT contract §4). */
+  get historyDigest(): string {
+    return combineHistoryDigests(this.#historyDigests)
+  }
+
+  /** Rolling history digest per partition this replica holds. */
+  get historyDigests(): Readonly<Record<string, string>> {
+    return Object.fromEntries([...this.#historyDigests].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+  }
+
+  /**
+   * State root and history digest per partition (`public`, `default`, or an opaque group id). Two
+   * replicas that hold the same public ops and the same ops of partition `p` report identical
+   * `partitionRoots()[p]`, whatever other groups either of them can decrypt.
+   */
+  partitionRoots(): Readonly<Record<string, { readonly stateRoot: string | null; readonly historyDigest: string | null }>> {
+    const roots = partitionRootsOf(this.genesis.privateLog, this.#topics, this.#topicHashes)
+    const out: Record<string, { readonly stateRoot: string | null; readonly historyDigest: string | null }> = {}
+    for (const p of [...new Set([...roots.keys(), ...this.#historyDigests.keys()])].sort()) {
+      out[p] = { stateRoot: roots.get(p) ?? null, historyDigest: this.#historyDigests.get(p) ?? null }
+    }
+    return out
+  }
+
   snapshot(): {
     readonly topics: Readonly<Record<string, JsonValue>>
     readonly seenOpsRoot: string
     readonly historyDigest: string
+    readonly historyDigests: Readonly<Record<string, string>>
     readonly stateRoot: string
   } {
     return {
       topics: structuredClone(this.#topics),
       seenOpsRoot: this.seenOpsRoot,
-      historyDigest: this.#historyDigest,
+      historyDigest: this.historyDigest,
+      historyDigests: this.historyDigests,
       stateRoot: this.#stateRoot,
     }
   }
@@ -733,24 +844,24 @@ export class TopicKernel {
     return this.#topicLastOpIds.get(topic) ?? null
   }
 
-  /** Record ring names that appear in restored ring-scoped author entries. */
-  #seedRingNames(): void {
+  /** Record group ids that appear in restored group-scoped author entries. */
+  #seedGroupNames(): void {
     if (!this.genesis.privateLog) return
     for (const key of this.#authorLastOpIds.keys()) {
       const at = key.lastIndexOf(':')
-      if (at > 0) this.#ringNames.add(key.slice(0, at))
+      if (at > 0) this.#groupNames.add(key.slice(0, at))
     }
   }
 
   /**
    * Last accepted op of `author` as an operation authored now would observe it (`author_last_op`
    * assumptions): `publicOnly` for a public op; otherwise, on private logs, the view of an encrypted
-   * op in `ring` (default 'default'): its ring's ops and all public ops.
+   * op in `group` (default 'default'): its group's ops and all public ops.
    */
-  authorLastOpId(author: string, options: { readonly publicOnly?: boolean; readonly ring?: string } = {}): string | null {
+  authorLastOpId(author: string, options: { readonly publicOnly?: boolean; readonly group?: string } = {}): string | null {
     if (options.publicOnly === true) return this.#publicAuthorLastOpIds.get(author) ?? null
     if (!this.genesis.privateLog) return this.#authorLastOpIds.get(author) ?? null
-    return this.#authorLastOpIds.get(ringAuthorKey(options.ring ?? 'default', author)) ?? this.#publicAuthorLastOpIds.get(author) ?? null
+    return this.#authorLastOpIds.get(groupAuthorKey(options.group ?? DEFAULT_GROUP, author)) ?? this.#publicAuthorLastOpIds.get(author) ?? null
   }
 
   get outcomes(): readonly KernelOperationOutcome[] {
@@ -776,10 +887,11 @@ export class TopicKernel {
   }
 
   revision(view: 'local' | 'final' = 'local', policyContextDigest = this.#policyContextDigest): KernelRevision {
+    const historyDigest = this.historyDigest
     return {
       stateRoot: this.#stateRoot,
-      historyDigest: this.#historyDigest,
-      digest: computeRevisionDigest(this.#historyDigest, this.#stateRoot, view, policyContextDigest),
+      historyDigest,
+      digest: computeRevisionDigest(historyDigest, this.#stateRoot, view, policyContextDigest),
       view,
       orderLength: this.#frontierOrderLength + this.#order.length,
     }
@@ -827,7 +939,8 @@ export class TopicKernel {
       blindHostMode: this.blindHostMode,
       topics: this.#topics,
       seenOpsRoot: this.seenOpsRoot,
-      historyDigest: this.#historyDigest,
+      historyDigest: this.historyDigest,
+      historyDigests: this.historyDigests,
       stateRoot: this.#stateRoot,
       frontierOpIds: includeSuffix ? [...this.#frontierOpIds] : [...this.#frontierOpIds, ...orderOpIds],
       frontierMaxTimestampMs: maxTs,
@@ -853,7 +966,8 @@ export class TopicKernel {
     ) {
       return null
     }
-    if (computeStateRoot(cache.topics) !== cache.stateRoot) return null
+    if (computeStateRoot(cache.topics, this.genesis.privateLog) !== cache.stateRoot) return null
+    if (!validDigestMap(cache.historyDigests) || combineHistoryDigests(cache.historyDigests) !== cache.historyDigest) return null
     const seenNode = await this.cas.get(cache.seenOpsRoot, 'any')
     if (seenNode === null) return null
     const neededCas = new Set<string>()
@@ -922,14 +1036,14 @@ export class TopicKernel {
     this.#epochOpCounts = new Map(Object.entries(cache.epochOpCounts ?? {}))
     for (let i = 0; i < this.#outcomes.length; i++) {
       const o = this.#outcomes[i]!
-      const ring = this.genesis.privateLog && o.visibility === 'encrypted' ? (order[i]!.ring ?? 'default') : null
-      this.#outcomeLog.add(o.opId, { outcome: o.outcome, visibility: o.visibility, ring })
+      const group = this.genesis.privateLog && o.visibility === 'encrypted' ? (order[i]!.group ?? DEFAULT_GROUP) : null
+      this.#outcomeLog.add(o.opId, { outcome: o.outcome, visibility: o.visibility, group })
     }
-    this.#seedRingNames()
+    this.#seedGroupNames()
     this.#frontierOpIds = new Set(cache.frontierOpIds)
     this.#frontierOrderLength = cache.frontierOpIds.length
     this.#frontierMaxTimestampMs = BigInt(cache.frontierMaxTimestampMs ?? 0n)
-    this.#historyDigest = cache.historyDigest
+    this.#historyDigests = new Map(Object.entries(cache.historyDigests))
     this.#stateRoot = cache.stateRoot
     this.#pendingDependencies.clear()
     this.#skippedOpIds.clear()
@@ -943,13 +1057,15 @@ export class TopicKernel {
 
   /**
    * Bootstrap kernel state directly from a verified FinalityCheckpoint snapshot.
-   * Restores both topicsMap, seenOpsRoot (consumed handles), and rolling historyDigest
-   * so subsequent suffix replay produces identical stateRoot AND revision.digest.
+   * Restores topics, seenOpsRoot (consumed handles), and the per-partition rolling history digests
+   * (which must combine to `historyDigest`) so subsequent suffix replay produces identical stateRoot
+   * AND revision.digest.
    */
   async bootstrapFromCheckpoint(checkpoint: {
     readonly topics: Readonly<Record<string, JsonValue>>
     readonly seenOpsRoot: string
     readonly historyDigest: string
+    readonly historyDigests: Readonly<Record<string, string>>
     readonly stateRoot: string
   }): Promise<void> {
     const seenNode = await this.cas.get(checkpoint.seenOpsRoot, 'any')
@@ -960,9 +1076,12 @@ export class TopicKernel {
         await import('@chronolog/canonical').then(m => m.assertCanonicalCbor(seenNode.bytes, m.DEFAULT_DECODE_LIMITS)),
       )),
     ) as string[]
-    const computedStateRoot = computeStateRoot(checkpoint.topics)
+    const computedStateRoot = computeStateRoot(checkpoint.topics, this.genesis.privateLog)
     if (computedStateRoot !== checkpoint.stateRoot) {
       throw new Error(`CHECKPOINT_STATE_ROOT_MISMATCH: expected ${checkpoint.stateRoot}, got ${computedStateRoot}`)
+    }
+    if (!validDigestMap(checkpoint.historyDigests) || combineHistoryDigests(checkpoint.historyDigests) !== checkpoint.historyDigest) {
+      throw new Error('CHECKPOINT_HISTORY_DIGEST_MISMATCH')
     }
     this.#order = []
     this.#outcomes = []
@@ -974,7 +1093,7 @@ export class TopicKernel {
     this.#topicHashes = computeTopicHashes(this.#topics)
     this.#resetLogs(decodedSeen)
     this.#seenRootCache = { length: this.#committedSeenLength, root: checkpoint.seenOpsRoot }
-    this.#historyDigest = checkpoint.historyDigest
+    this.#historyDigests = new Map(Object.entries(checkpoint.historyDigests))
     this.#stateRoot = checkpoint.stateRoot
     this.#snapshots.clear()
     this.#snapshots.set(0, this.#captureSnapshot(0))
@@ -998,12 +1117,12 @@ export class TopicKernel {
     this.#authorLastOpIds = new Map(Object.entries(cache.authorLastOpIds ?? {}))
     this.#publicAuthorLastOpIds = new Map(Object.entries(cache.publicAuthorLastOpIds ?? {}))
     this.#epochOpCounts = new Map(Object.entries(cache.epochOpCounts ?? {}))
-    this.#seedRingNames()
+    this.#seedGroupNames()
     this.#topics = this.blindHostMode ? filterPublicTopics(structuredClone(cache.topics)) : structuredClone(cache.topics)
     this.#topicHashes = computeTopicHashes(this.#topics)
     this.#resetLogs(decodedSeen)
     this.#seenRootCache = { length: this.#committedSeenLength, root: cache.seenOpsRoot }
-    this.#historyDigest = cache.historyDigest
+    this.#historyDigests = new Map(Object.entries(cache.historyDigests))
     this.#stateRoot = cache.stateRoot
     this.#frontierOpIds = new Set([...cache.frontierOpIds, ...cache.orderOpIds])
     this.#frontierOrderLength = this.#frontierOpIds.size
@@ -1098,7 +1217,7 @@ export class TopicKernel {
       authorLastOpIds: new Map(snap.authorLastOpIds),
       publicAuthorLastOpIds: new Map(snap.publicAuthorLastOpIds),
       epochOpCounts: new Map(snap.epochOpCounts),
-      historyDigest: snap.historyDigest,
+      historyDigests: new Map(snap.historyDigests),
       stateRoot: snap.stateRoot,
     }
     const nextSnapshots = new Map<number, KernelSnapshot>()
@@ -1150,7 +1269,7 @@ export class TopicKernel {
       this.#authorLastOpIds = work.authorLastOpIds
       this.#publicAuthorLastOpIds = work.publicAuthorLastOpIds
       this.#epochOpCounts = work.epochOpCounts
-      this.#historyDigest = work.historyDigest
+      this.#historyDigests = work.historyDigests
       this.#stateRoot = work.stateRoot
       this.#order = nextOrder
       this.#outcomes = nextOutcomes
@@ -1205,16 +1324,21 @@ export class TopicKernel {
   ): Promise<ApplyStep> {
     const core = entry.core
     const privateLog = this.genesis.privateLog
-    const ring = privateLog && core.visibility === 'encrypted' ? (entry.ring ?? 'default') : null
-    if (ring !== null) this.#ringNames.add(ring)
+    const group = privateLog && core.visibility === 'encrypted' ? (entry.group ?? DEFAULT_GROUP) : null
+    if (group !== null) this.#groupNames.add(group)
+    // Partition whose rolling history digest this op advances (CRDT contract §4).
+    const partition = group ?? PUBLIC_PARTITION
+    const advance = (outcome: 'accepted' | 'rejected', code: string | null, evs: readonly EmittedKernelEvent[]): void => {
+      work.historyDigests.set(partition, advanceHistoryDigest(partition, work.historyDigests.get(partition) ?? ZERO_HASH, opIdHex, outcome, code, evs))
+    }
     const reject = (
       code: string,
       detail?: string,
       extra?: { readonly conflictRecorded?: boolean; readonly events?: readonly EmittedKernelEvent[] },
     ): ApplyStep => {
       const evs = extra?.events ?? []
-      work.outcomes.add(opIdHex, { outcome: 'rejected', visibility: core.visibility, ring })
-      work.historyDigest = advanceHistoryDigest(work.historyDigest, opIdHex, 'rejected', code, evs)
+      work.outcomes.add(opIdHex, { outcome: 'rejected', visibility: core.visibility, group })
+      advance('rejected', code, evs)
       return {
         kind: 'done',
         outcome: {
@@ -1238,46 +1362,36 @@ export class TopicKernel {
     if (work.seen.has(dedupKey)) return reject('operation_conflict')
     work.seen.add(dedupKey, true)
 
-    const topicRings = topicRingsOf(work.topics)
     if (privateLog) {
       if (core.visibility === 'public') {
         if (core.updates.some(u => !isControlTopic(u.topic))) return reject('partition:public_op_private_topic')
       } else {
         if (core.updates.some(u => isControlTopic(u.topic))) return reject('partition:encrypted_op_control_topic')
-        // Kernel-enforced compartment ring isolation: any topic bound in `$keys.topicRings` MUST be
-        // encrypted under that exact ring and cannot be mixed with another ring.
-        if (topicRings !== null) {
-          let requiredRing: string | null = null
-          for (const u of core.updates) {
-            const topicRing = ringOfTopic(topicRings, u.topic)
-            if (requiredRing === null) requiredRing = topicRing
-            else if (requiredRing !== topicRing) {
-              return reject('ring:mixed_updates', `Cannot mix topics from rings "${requiredRing}" and "${topicRing}"`)
-            }
-          }
-          if (requiredRing !== null && ring !== requiredRing) {
-            return reject('ring:mismatch', `Expected ring "${requiredRing}", got "${String(ring)}"`)
-          }
+        // Kernel-enforced key-group isolation (fail closed): every topic an encrypted op writes must be
+        // bound (`$reducers.topics[t].group`, default 'default') to the exact group of its envelope.
+        for (const u of core.updates) {
+          const bound = groupOfTopic(work.topics, u.topic)
+          if (bound !== group) return reject('group:mismatch', `Topic ${u.topic} belongs to another key group`)
         }
       }
     }
     if (core.updates.length > this.genesis.limits.maxUpdatesPerOp) return reject('limit:max_updates_per_op')
 
-    // `$keys.policy.maxOpsPerEpoch`: accepted encrypted ops per (ring, envelope epoch), counted in
-    // canonical order. Every replica holding the ring key sees the same ops, so the cut is identical.
+    // Per-group `policy.maxOpsPerEpoch`: accepted encrypted ops per (group, envelope epoch), counted
+    // in canonical order. Every replica holding the group key sees the same ops, so the cut is identical.
     let epochKey: string | null = null
-    if (ring !== null) {
-      const budget = maxOpsPerEpochOf(work.topics)
-      if (entry.epoch !== undefined) epochKey = `${ring}:${entry.epoch}`
+    if (group !== null) {
+      const budget = maxOpsPerEpochOf(work.topics, group)
+      if (entry.epoch !== undefined) epochKey = `${group}:${entry.epoch}`
       if (budget !== null) {
         if (epochKey === null) return reject('epoch_op_budget_exhausted', 'Encrypted operation input carries no envelope epoch')
         if ((work.epochOpCounts.get(epochKey) ?? 0) >= budget) {
-          return reject('epoch_op_budget_exhausted', `Epoch ${String(entry.epoch)} of ring "${ring}" reached $keys.policy.maxOpsPerEpoch (${String(budget)})`)
+          return reject('epoch_op_budget_exhausted', `Epoch ${String(entry.epoch)} of its key group reached policy.maxOpsPerEpoch (${String(budget)})`)
         }
       }
     }
 
-    const view = this.#opView(work, core.visibility, ring, topicRings)
+    const view = this.#opView(work, core.visibility, group)
     const op: OpContext = {
       core,
       opIdHex,
@@ -1289,7 +1403,7 @@ export class TopicKernel {
     if (core.assumptions !== undefined && core.assumptions.checks.length > 0) {
       const failure = await this.#checkAssumptions(work, op)
       if (failure !== null) {
-        const foreign = failure.code === 'partition:public_op_private_assumption' || failure.code === 'ring:foreign_assumption'
+        const foreign = failure.code === 'partition:public_op_private_assumption' || failure.code === 'group:foreign_assumption'
         if (core.assumptions.onFailed === 'record_conflict' && !foreign) {
           const evaluated = await this.#evaluate(work, op, failure)
           if (evaluated.kind === 'commit') {
@@ -1304,19 +1418,19 @@ export class TopicKernel {
     const evaluated = await this.#evaluate(work, op, null)
     if (evaluated.kind === 'rejected') return reject(evaluated.code, evaluated.detail)
     this.#commitTopics(work, evaluated)
-    work.outcomes.add(opIdHex, { outcome: 'accepted', visibility: core.visibility, ring })
+    work.outcomes.add(opIdHex, { outcome: 'accepted', visibility: core.visibility, group })
     if (epochKey !== null) work.epochOpCounts.set(epochKey, (work.epochOpCounts.get(epochKey) ?? 0) + 1)
     for (const u of core.updates) work.topicLastOpIds.set(u.topic, opIdHex)
     if (!privateLog) {
       work.authorLastOpIds.set(authorHex, opIdHex)
-    } else if (ring !== null) {
-      work.authorLastOpIds.set(ringAuthorKey(ring, authorHex), opIdHex)
+    } else if (group !== null) {
+      work.authorLastOpIds.set(groupAuthorKey(group, authorHex), opIdHex)
     } else {
-      // A later public op supersedes every ring-scoped entry of this author (see #opView).
-      for (const name of this.#ringNames) work.authorLastOpIds.delete(ringAuthorKey(name, authorHex))
+      // A later public op supersedes every group-scoped entry of this author (see #opView).
+      for (const name of this.#groupNames) work.authorLastOpIds.delete(groupAuthorKey(name, authorHex))
     }
     if (core.visibility === 'public') work.publicAuthorLastOpIds.set(authorHex, opIdHex)
-    work.historyDigest = advanceHistoryDigest(work.historyDigest, opIdHex, 'accepted', null, evaluated.events)
+    advance('accepted', null, evaluated.events)
     return {
       kind: 'done',
       outcome: {
@@ -1339,19 +1453,18 @@ export class TopicKernel {
     }
     work.topics = candidate.topics
     for (const [name, hash] of candidate.hashes) work.topicHashes.set(name, hash)
-    work.stateRoot = stateRootFromHashes(work.topicHashes)
+    work.stateRoot = stateRootFromHashes(this.genesis.privateLog, work.topics, work.topicHashes)
   }
 
   /**
    * What an operation's evaluation may observe. Public ops on private logs see `$*` only; encrypted
-   * ops see `$*` plus the topics, outcomes and last-op ids of their own `$keys` ring, so a replica's
-   * result never depends on which other rings it can decrypt. Non-private logs see everything.
+   * ops see `$*` plus the topics, outcomes and last-op ids of their own key group's partition, so a
+   * replica's result never depends on which other groups it can decrypt. Non-private logs see everything.
    */
   #opView(
     work: KernelMutableState,
     visibility: OperationVisibility,
-    ring: string | null,
-    topicRings: Readonly<Record<string, JsonValue>> | null,
+    group: string | null,
   ): OpView {
     if (!this.genesis.privateLog) {
       return {
@@ -1363,7 +1476,7 @@ export class TopicKernel {
         publicOnly: false,
       }
     }
-    if (visibility === 'public' || ring === null) {
+    if (visibility === 'public' || group === null) {
       return {
         visible: isControlTopic,
         filter: filterPublicTopics,
@@ -1376,10 +1489,12 @@ export class TopicKernel {
         publicOnly: true,
       }
     }
-    const visible = (topic: string): boolean => isControlTopic(topic) || ringOfTopic(topicRings, topic) === ring
-    const allVisible = topicRings === null && ring === 'default'
+    // Bindings come from the op's pre-state `$reducers` (only public ops change them).
+    const topicsAtStart = work.topics
+    const allVisible = group === DEFAULT_GROUP && groupBindingsOf(topicsAtStart.$reducers).size === 0
+    const visible = (topic: string): boolean => isControlTopic(topic) || groupOfTopic(topicsAtStart, topic) === group
     const authorLastOpIds: Record<string, string> = Object.fromEntries(work.publicAuthorLastOpIds)
-    const prefix = `${ring}:`
+    const prefix = `${group}:`
     for (const [key, opId] of work.authorLastOpIds) {
       if (key.startsWith(prefix) && key.lastIndexOf(':') === prefix.length - 1) authorLastOpIds[key.slice(prefix.length)] = opId
     }
@@ -1394,7 +1509,7 @@ export class TopicKernel {
       authorLastOpIds,
       opOutcome: opId => {
         const rec = work.outcomes.get(opId)
-        return rec === undefined || (rec.visibility !== 'public' && rec.ring !== ring) ? null : rec.outcome
+        return rec === undefined || (rec.visibility !== 'public' && rec.group !== group) ? null : rec.outcome
       },
       publicOnly: false,
     }
@@ -1457,7 +1572,7 @@ export class TopicKernel {
     const checks = op.core.assumptions?.checks ?? []
     const foreign = (topic: string, what: string, checkIndex: number): AssumptionFailure => op.view.publicOnly
       ? { code: 'partition:public_op_private_assumption', detail: `Public op cannot ${what} private topic ${topic}`, checkIndex }
-      : { code: 'ring:foreign_assumption', detail: `Op cannot ${what} topic ${topic} of another key ring`, checkIndex }
+      : { code: 'group:foreign_assumption', detail: `Op cannot ${what} topic ${topic} of another key group`, checkIndex }
     for (let i = 0; i < checks.length; i++) {
       const chk: OperationAssumption = checks[i]!
       if (chk.kind === 'op_accepted' || chk.kind === 'op_rejected' || chk.kind === 'op_present') {
@@ -1620,6 +1735,10 @@ export class TopicKernel {
     if (!sealMono.ok) return { kind: 'rejected', code: sealMono.code, detail: sealMono.detail }
     const sealCheck = checkSealsEnforced(work.topics.$seals, work.topics, workingTopics)
     if (!sealCheck.ok) return { kind: 'rejected', code: sealCheck.code, detail: sealCheck.detail }
+    if (this.genesis.privateLog) {
+      const privateCheck = this.#checkPrivatePartitionRules(work.topics, workingTopics, op)
+      if (privateCheck !== null) return privateCheck
+    }
 
     // 4. Optional flat semantic post-condition $admission.verify(before, after, tx, ctx), resolved
     //    from the post-state config; skipped in O(1) once a binding is known not to export verify.
@@ -1646,6 +1765,51 @@ export class TopicKernel {
       }
     }
     return { kind: 'commit', topics: workingTopics, hashes: workingHashes, events }
+  }
+
+  /**
+   * Private-log rules that keep private names out of public state and keep partitions stable:
+   * - `$seals.paths` may only name `$*` topics; private path seals live in the group-scoped
+   *   encrypted topic `chronolog.seals.<group>` and are enforced (monotonic + frozen/append-only)
+   *   only inside that group's partition, for that group's topics.
+   * - Topic group bindings (`$reducers.topics[t].group`) are immutable: a bound topic can never be
+   *   unbound or moved to another group (its state stays in one partition forever), and
+   *   `chronolog.seals.<g>` must be bound to group `<g>`.
+   */
+  #checkPrivatePartitionRules(
+    before: Readonly<Record<string, JsonValue>>,
+    after: Readonly<Record<string, JsonValue>>,
+    op: OpContext,
+  ): { readonly kind: 'rejected'; readonly code: string; readonly detail: string } | null {
+    if (after.$seals !== before.$seals) {
+      const leaked = Object.keys(normalizeSealsState(after.$seals).paths).find(t => !isControlTopic(t))
+      if (leaked !== undefined) return { kind: 'rejected', code: 'seal:private_path_public', detail: leaked }
+    }
+    if (after.$reducers !== before.$reducers) {
+      const prior = topicNamesOf(before.$reducers)
+      const next = topicNamesOf(after.$reducers)
+      for (const name of prior) {
+        if (!next.has(name) || groupOfTopic(before, name) !== groupOfTopic(after, name)) {
+          return { kind: 'rejected', code: 'reducers:group_binding_immutable', detail: name }
+        }
+      }
+      for (const name of next) {
+        if (name.startsWith(PRIVATE_SEALS_PREFIX) && groupOfTopic(after, name) !== name.slice(PRIVATE_SEALS_PREFIX.length)) {
+          return { kind: 'rejected', code: 'reducers:private_seals_group_mismatch', detail: name }
+        }
+      }
+    }
+    const group = op.core.visibility === 'encrypted' ? groupOfTopic(before, op.core.updates[0]?.topic ?? '') : null
+    if (group === null) return null
+    const sealsTopic = PRIVATE_SEALS_PREFIX + group
+    const mono = checkSealsMonotonicity(before[sealsTopic], after[sealsTopic])
+    if (!mono.ok) return { kind: 'rejected', code: mono.code, detail: mono.detail }
+    if (after[sealsTopic] !== before[sealsTopic]) {
+      const foreign = Object.keys(normalizeSealsState(after[sealsTopic]).paths).find(t => isControlTopic(t) || groupOfTopic(after, t) !== group)
+      if (foreign !== undefined) return { kind: 'rejected', code: 'seal:private_path_foreign_group', detail: foreign }
+    }
+    const enforced = checkSealsEnforced(before[sealsTopic], before, after)
+    return enforced.ok ? null : { kind: 'rejected', code: enforced.code, detail: enforced.detail }
   }
 
   /** Execute a pure read-only query against a topic's query() export (or return raw topic state if no query export). */
@@ -1782,7 +1946,7 @@ export class TopicKernel {
       authorLastOpIds: new Map(snap.authorLastOpIds),
       publicAuthorLastOpIds: new Map(snap.publicAuthorLastOpIds),
       epochOpCounts: new Map(snap.epochOpCounts),
-      historyDigest: snap.historyDigest,
+      historyDigests: new Map(snap.historyDigests),
       stateRoot: snap.stateRoot,
     }
 
@@ -1806,8 +1970,8 @@ export class TopicKernel {
 
     const revision: KernelRevision = {
       stateRoot: work.stateRoot,
-      historyDigest: work.historyDigest,
-      digest: computeRevisionDigest(work.historyDigest, work.stateRoot, 'local', this.#policyContextDigest),
+      historyDigest: combineHistoryDigests(work.historyDigests),
+      digest: computeRevisionDigest(combineHistoryDigests(work.historyDigests), work.stateRoot, 'local', this.#policyContextDigest),
       view: 'local',
       orderLength: targetLen,
     }
@@ -1912,7 +2076,7 @@ export class TopicKernel {
       authorLastOpIds: new Map(this.#authorLastOpIds),
       publicAuthorLastOpIds: new Map(this.#publicAuthorLastOpIds),
       epochOpCounts: new Map(this.#epochOpCounts),
-      historyDigest: this.#historyDigest,
+      historyDigests: new Map(this.#historyDigests),
       stateRoot: this.#stateRoot,
     }
     const opIdHex = bytesToHex(entry.opId)

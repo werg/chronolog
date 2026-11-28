@@ -258,6 +258,22 @@ describe('standalone live signals', () => {
     await expect(foreign.receive(frames[0]!)).rejects.toThrow('SIGNAL_FRAME_INVALID')
   })
 
+  it('rejects a malleated non-canonical signature (S + L) that a lax verifier would accept', async () => {
+    const L = 2n ** 252n + 27742317777372353535851937790883648493n
+    const { sender, receiver, frames } = await fixture()
+    const published = await sender.send('preview', { text: 'canonical' })
+    const frame = assertCanonicalCbor(frames[0]!) as CborValue[]
+    const signature = frame.at(-1) as Uint8Array
+    let s = 0n
+    for (let i = 31; i >= 0; i--) s = (s << 8n) | BigInt(signature[32 + i]!)
+    let malleatedS = s + L
+    const malleated = signature.slice()
+    for (let i = 0; i < 32; i++) { malleated[32 + i] = Number(malleatedS & 0xffn); malleatedS >>= 8n }
+    frame[frame.length - 1] = malleated
+    await expect(receiver.receive(encodeCanonicalCbor(frame))).rejects.toMatchObject({ code: 'SIGNAL_SIGNATURE_INVALID' })
+    expect(await receiver.receive(frames[0]!)).toEqual(published)
+  })
+
   it('keeps distinct fresh sequences arriving through reordered paths and suppresses only duplicates', async () => {
     const { sender, receiver, frames } = await fixture()
     for (let n = 1; n <= 3; n += 1) await sender.send('chunks', { n })

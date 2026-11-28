@@ -245,7 +245,7 @@ it('forwards every declared owner method and rebuilds operation handles', async 
   expect((await rotated.operation.inspect()).operationId).toBe(rotated.operation.operationId)
   const sealed = await f.client.seal({})
   expect(sealed).toBeInstanceOf(WorkerApplicationOperation)
-  expect(await f.client.vaults.hasKey('missing')).toBe(false)
+  expect(await f.client.groups.hasKey('missing')).toBe(false)
   expect(Array.isArray((await f.client.admission.status()).schedule)).toBe(true)
 })
 
@@ -255,5 +255,5 @@ it('named-command attachments cannot author raw operations through forwarded met
   await expect(f.client.updateReducers({ topics: {} })).rejects.toThrow('ENDPOINT_RAW_SUBMIT_FORBIDDEN')
   await expect(f.client.admitMember({ publicKey: 'x'.repeat(64) })).rejects.toThrow('ENDPOINT_RAW_SUBMIT_FORBIDDEN')
   const queriesOnly = await fixture({ capabilities: ['queries'] })
-  await expect(queriesOnly.client.vaults.create('v')).rejects.toThrow('ENDPOINT_CAPABILITY_FORBIDDEN')
+  await expect(queriesOnly.client.groups.create({ members: [] })).rejects.toThrow('ENDPOINT_CAPABILITY_FORBIDDEN')
 })

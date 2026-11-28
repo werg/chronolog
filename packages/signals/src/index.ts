@@ -1,4 +1,5 @@
-import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor } from '@chronolog/canonical'
+import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, type CborValue } from '@chronolog/canonical'
+import { verifyEd25519Sync } from '@chronolog/protocol'
 import { assertSignalTopic, canonicalSignalPayload, type SignalPayload } from './payload.js'
 export { assertSignalTopic, canonicalSignalPayload, type SignalPayload } from './payload.js'
 
@@ -178,7 +179,6 @@ export class SignalChannel implements Signals {
   readonly #maxQueuedBytes: number
   readonly #maxRetainedLatest: number
   readonly #sendTimeout: number
-  readonly #verifyKeys = new Map<string, CryptoKey>()
   readonly #retainedLatest = new Map<string, { readonly value: EphemeralSignal; readonly bytes: number }>()
   #sequence = 0
   #sendTail: Promise<unknown> = Promise.resolve()
@@ -315,8 +315,13 @@ export class SignalChannel implements Signals {
   }
 
   async #verify(bytes: Uint8Array, signal: AbortSignal, route?: Route): Promise<VerifiedSignal | null> {
-    const frame = assertCanonicalCbor(bytes, { maxBytes: MAX_SIGNAL_BYTES, maxDepth: 2, maxArrayItems: 13,
-      maxMapItems: 0, maxTextBytes: MAX_SIGNAL_BYTES, maxBlobBytes: 1024 })
+    let frame: CborValue
+    try {
+      frame = assertCanonicalCbor(bytes, { maxBytes: MAX_SIGNAL_BYTES, maxDepth: 2, maxArrayItems: 13,
+        maxMapItems: 0, maxTextBytes: MAX_SIGNAL_BYTES, maxBlobBytes: 1024 })
+    } catch {
+      throw new SignalError('SIGNAL_FRAME_INVALID')
+    }
     if (!Array.isArray(frame) || !(frame.length === 12 && frame[0] === 1n && frame[1] === SIGNAL_DOMAIN || frame.length === 13 && frame[0] === 2n && frame[1] === SIGNAL_STREAM_DOMAIN) || frame[2] !== this.#options.scope ||
         !(frame[3] instanceof Uint8Array) || frame[3].length !== 32 ||
         (frame[4] !== null && (!(frame[4] instanceof Uint8Array) || frame[4].length > 1024)) ||
@@ -324,25 +329,22 @@ export class SignalChannel implements Signals {
         typeof frame[6] !== 'bigint' || typeof frame[7] !== 'bigint' || typeof frame[8] !== 'bigint' ||
         typeof frame[9] !== 'string' || typeof frame[10] !== 'string' ||
         !(frame[frame.length - 1] instanceof Uint8Array) || (frame[frame.length - 1] as Uint8Array).length !== 64) throw new SignalError('SIGNAL_FRAME_INVALID')
-    assertSignalTopic(frame[9])
+    try { assertSignalTopic(frame[9]) } catch { throw new SignalError('SIGNAL_TOPIC_INVALID') }
     const stream = frame.length === 13 ? decodeStream(frame[11]) : undefined
-    const payload = JSON.parse(frame[10]) as SignalPayload
-    if (canonicalSignalPayload(payload) !== frame[10]) throw new SignalError('SIGNAL_PAYLOAD_INVALID')
+    let payload: SignalPayload
+    try {
+      payload = JSON.parse(frame[10]) as SignalPayload
+      if (canonicalSignalPayload(payload) !== frame[10]) throw new SignalError('SIGNAL_PAYLOAD_INVALID')
+    } catch (error) {
+      if (error instanceof SignalError) throw error
+      throw new SignalError('SIGNAL_PAYLOAD_INVALID')
+    }
     const value: EphemeralSignal = { scope: this.#options.scope, authorId: bytesToHex(frame[3]), sessionId: bytesToHex(frame[5]),
       sequence: Number(frame[6]), issuedAtMs: Number(frame[7]), expiresAtMs: Number(frame[8]), topic: frame[9], payload, ...(stream === undefined ? {} : { stream }) }
     // Reject malformed numeric fields before crypto, but classify wall-clock
     // skew only after signature and current authorization have been verified.
     this.#assertClockFields(value)
-    let key = this.#verifyKeys.get(value.authorId)
-    if (key === undefined) {
-      key = await crypto.subtle.importKey('raw', frame[3].slice().buffer, 'Ed25519', false, ['verify'])
-      if (this.#verifyKeys.size >= 256) {
-        const oldest = this.#verifyKeys.keys().next().value
-        if (oldest !== undefined) this.#verifyKeys.delete(oldest)
-      }
-      this.#verifyKeys.set(value.authorId, key)
-    }
-    if (!await crypto.subtle.verify('Ed25519', key, (frame[frame.length - 1] as Uint8Array).slice().buffer, encodeCanonicalCbor(frame.slice(0, -1)).slice().buffer)) {
+    if (!verifyEd25519Sync(frame[3], encodeCanonicalCbor(frame.slice(0, -1)), frame[frame.length - 1] as Uint8Array)) {
       throw new SignalError('SIGNAL_SIGNATURE_INVALID')
     }
     const credential = frame[4] as Uint8Array | null
@@ -601,7 +603,7 @@ export class SignalChannel implements Signals {
     this.#lifetime.abort(new SignalError('SIGNAL_CHANNEL_CLOSED'))
     for (const route of this.#routes) this.#detach(route)
     for (const subscriber of this.#subscriptions) { subscriber.pending.length = 0; subscriber.latest.clear(); subscriber.clean(); subscriber.wake?.() }
-    this.#subscriptions.clear(); this.#sessions.clear(); this.#retainedLatest.clear(); this.#verifyKeys.clear(); this.#remembered = 0
+    this.#subscriptions.clear(); this.#sessions.clear(); this.#retainedLatest.clear(); this.#remembered = 0
   }
 
   #detach(route: Route, retire = false, reason: unknown = new SignalError('SIGNAL_ROUTE_CLOSED')): void {
@@ -685,7 +687,7 @@ function boundedLabel(value: unknown): value is string {
 function checkedSelectors(value: readonly SignalStreamSelector[]): readonly SignalStreamSelector[] {
   const keys = ['authorId', 'sessionId', 'streamId', 'endpointId', 'endpointIncarnation', 'target']
   if (!Array.isArray(value) || value.length > 64 || value.some((selector: unknown) => selector === null || typeof selector !== 'object' ||
-      Array.isArray(selector) || Object.entries(selector as Record<string, unknown>).some(([key, item]) => !keys.includes(key) || !boundedLabel(item)))) {
+      Array.isArray(selector) || Object.entries(selector as Record<string, unknown>).some(([key, item]) => !keys.includes(key) || (item !== undefined && !boundedLabel(item))))) {
     throw new SignalError('SIGNAL_STREAM_FILTER_INVALID')
   }
   return structuredClone(value as readonly SignalStreamSelector[])

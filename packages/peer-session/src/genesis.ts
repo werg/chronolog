@@ -29,12 +29,14 @@ import {
 } from '@chronolog/protocol'
 import { STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
 
+/** One HPKE lockbox. Every box names its suite explicitly; a box never inherits an epoch's suite. */
 export interface EpochKeyBox {
-  readonly suite?: KeyBoxSuite
+  readonly suite: KeyBoxSuite
   readonly encapsulatedKey: string
   readonly ciphertext: string
 }
 
+/** Policy of one key group (`$keys.groups[g]`); `distribution` is stored on the group itself. */
 export interface KeysPolicy {
   readonly rotateOnRemove?: boolean
   readonly maxOpsPerEpoch?: number
@@ -63,6 +65,7 @@ export async function hpkeSealEpochKey(
   }
   const sealed = await hpkeSealBase(hexToBytes(recipientWrapPublicKeyHex), epochKey, info, aad)
   return {
+    suite: KEY_BOX_SUITE_X25519,
     encapsulatedKey: bytesToHex(sealed.encapsulatedKey),
     ciphertext: bytesToHex(sealed.ciphertext),
   }
@@ -90,6 +93,7 @@ export async function hpkeOpenEpochKey(
       aad,
     )
   }
+  if (box.suite !== KEY_BOX_SUITE_X25519) throw new Error('KEY_BOX_SUITE_INVALID')
   return hpkeOpenBase(
     recipientWrapPrivateKey,
     hexToBytes(recipientWrapPublicKeyHex),
@@ -118,7 +122,19 @@ export interface LogTopicSeed {
   readonly module: string
   readonly export?: string
   readonly config?: JsonValue
+  /** Opaque 64-hex key group whose encrypted ops alone may write this topic (private logs). */
+  readonly group?: string
   readonly initialState?: JsonValue
+}
+
+function keysPolicyRecord(policy: KeysPolicy | undefined): JsonValue {
+  return {
+    rotateOnRemove: policy?.rotateOnRemove !== false,
+    ...(policy?.maxOpsPerEpoch === undefined ? {} : { maxOpsPerEpoch: policy.maxOpsPerEpoch }),
+    minSuite: policy?.minSuite ?? 'hpke-x25519-aes256gcm',
+    paddingBucketBytes: policy?.paddingBucketBytes ?? 0,
+    hideEnvelopeAuthor: policy?.hideEnvelopeAuthor === true,
+  }
 }
 
 export interface GenesisCasNode {
@@ -256,7 +272,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
   const topicBindings: Record<string, TopicBinding> = {
     $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
     $seals: { module: 'chronolog/seals', export: 'monotonicSeals' },
-    $keys: { module: 'chronolog/keys', export: 'hpkeEpochs' },
+    $keys: { module: 'chronolog/groups', export: 'keyGroups' },
     $publications: { module: 'chronolog/publications', export: 'signedReleases' },
   }
   if (options.enableMounts === true || options.builders?.requireMountApproval != null) {
@@ -307,6 +323,10 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
   for (const p of options.seals?.paths ?? []) {
     if (typeof p.topic !== 'string' || p.topic.length === 0) continue
     if (typeof p.path !== 'string' || p.path.length === 0) continue
+    // Genesis is public: on a private log a path seal of an application topic would publish the
+    // private path. Those seals go into the group-scoped `chronolog.seals.<group>` topic instead
+    // (`session.seal()` after creation).
+    if (privateLog && !p.topic.startsWith('$')) throw new Error('GENESIS_PRIVATE_PATH_SEAL')
     const mode: 'frozen' | 'append-only' = p.mode === 'append-only' ? 'append-only' : 'frozen'
     const existing = sealPaths[p.topic] ?? (sealPaths[p.topic] = {})
     existing[p.path] = mode
@@ -326,9 +346,14 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
       paths: sealPaths,
     },
     $keys: {
-      currentEpoch: -1,
-      epochs: {},
-      ...(options.keysPolicy === undefined ? {} : { policy: options.keysPolicy as unknown as JsonValue }),
+      groups: {
+        default: {
+          distribution: options.keysPolicy?.distribution ?? 'flat',
+          policy: keysPolicyRecord(options.keysPolicy),
+          currentEpoch: -1,
+          epochs: {},
+        },
+      },
     },
     $publications: { revision: 0, current: null, history: [] },
   }
@@ -351,6 +376,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
         module: seed.module,
         ...(seed.export === undefined ? {} : { export: seed.export }),
         ...(seed.config === undefined ? {} : { config: seed.config }),
+        ...(seed.group === undefined ? {} : { group: seed.group }),
       }
       if (seed.initialState !== undefined) {
         initialTopics[topicName] = seed.initialState

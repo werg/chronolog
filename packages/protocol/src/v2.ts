@@ -12,6 +12,7 @@ import {
 } from '@chronolog/canonical'
 import { ProtocolError, protocolInvariant } from './errors.js'
 import { signDomain, verifyDomain, type ProtocolDomain } from './primitives.js'
+import { bytesToHex, hexToBytes } from './bytes.js'
 
 export const V2_OP_DOMAIN = 'chronolog/op/v1' as unknown as ProtocolDomain
 export const CONTROL_TOPICS = Object.freeze([
@@ -94,6 +95,35 @@ export interface TopicBinding {
   readonly module: string
   readonly export?: string
   readonly config?: JsonValue
+  /**
+   * Opaque key group (lowercase 64-hex id from `$keys.groups`) whose encrypted operations alone may
+   * write this topic on a private log; omitted means the `default` group. Group ids are opaque, so
+   * the binding reveals which topics share a key group but never a group's label or members.
+   */
+  readonly group?: string
+}
+
+/** The log's default key group id. Every other key group id is an opaque lowercase 64-hex string. */
+export const DEFAULT_KEY_GROUP = 'default'
+
+/**
+ * Encrypted topic holding key group `group`'s private path seals (`chronolog/seals:privateSeals`).
+ * On private logs `$seals.paths` may only name `$*` topics; application-topic path seals live here,
+ * inside the group's own partition, and the kernel enforces them there.
+ */
+export const PRIVATE_SEALS_PREFIX = 'chronolog.seals.'
+export function privateSealsTopic(group: string): string {
+  return `${PRIVATE_SEALS_PREFIX}${group}`
+}
+
+/** An application topic: neither a `$*` control topic nor a reserved private-seals topic. */
+export function isApplicationTopic(topic: string): boolean {
+  return !isControlTopic(topic) && !topic.startsWith(PRIVATE_SEALS_PREFIX)
+}
+
+/** True for `'default'` or an opaque lowercase 64-hex key-group id. */
+export function isKeyGroupId(group: unknown): group is string {
+  return group === DEFAULT_KEY_GROUP || (typeof group === 'string' && HEX32.test(group))
 }
 
 export interface ReducersConfig {
@@ -170,8 +200,11 @@ export interface EncryptedOperationEnvelope {
   readonly epoch: number
   readonly nonce: Uint8Array
   readonly ciphertext: Uint8Array
-  /** Optional compartment key ring name; omitted when using the default log ring. */
-  readonly ring?: string
+  /**
+   * Opaque key-group id (lowercase hex of 32 bytes) whose epoch key encrypts this envelope; omitted
+   * for the log's `default` group. Encoded as a 32-byte CBOR byte string and bound in the AEAD AAD.
+   */
+  readonly group?: string
   /** Optional 64-byte Ed25519 epoch mailbox tag authenticating anonymous-author envelopes to blind hosts. */
   readonly mailboxTag?: Uint8Array
 }
@@ -200,6 +233,13 @@ export function assertValidTopicName(topic: string): void {
  * Strictly normalize any JS value into canonical JSON-compatible data (no undefined, NaN, Infinity, -0,
  * accessors, prototypes, or cycles) and convert cleanly to canonical CBOR for hashing & storage.
  */
+const EXPORT_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/u
+const MAX_INT64 = (1n << 63n) - 1n
+
+function defineOwnProp<T>(target: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
+}
+
 export function normalizeJsonValue(value: unknown, limits: { readonly maxDepth?: number; readonly maxNodes?: number } = {}): JsonValue {
   const maxDepth = limits.maxDepth ?? 32
   const maxNodes = limits.maxNodes ?? 16_384
@@ -233,7 +273,7 @@ export function normalizeJsonValue(value: unknown, limits: { readonly maxDepth?:
     for (const key of keys) {
       const desc = Object.getOwnPropertyDescriptor(v, key)!
       protocolInvariant('value' in desc, 'SCHEMA_INVALID', 'Accessors are prohibited')
-      out[key] = visit(desc.value, depth + 1)
+      defineOwnProp(out, key, visit(desc.value, depth + 1))
     }
     return out
   }
@@ -267,14 +307,15 @@ export function cborToJson(value: CborValue): JsonValue {
     if (Array.isArray(v)) return v.map(convert)
     if (v instanceof Map) {
       if (v.size === 1 && v.has('$f') && typeof v.get('$f') === 'string') {
-        const parsed = Number(v.get('$f'))
-        protocolInvariant(Number.isFinite(parsed) && !Number.isSafeInteger(parsed), 'SCHEMA_INVALID', 'Invalid float encoding')
+        const raw = v.get('$f') as string
+        const parsed = Number(raw)
+        protocolInvariant(Number.isFinite(parsed) && !Number.isSafeInteger(parsed) && JSON.stringify(parsed) === raw, 'SCHEMA_INVALID', 'Invalid float encoding')
         return parsed
       }
       const out: Record<string, JsonValue> = {}
       for (const [k, item] of v as ReadonlyMap<CborMapKey, CborValue>) {
         protocolInvariant(typeof k === 'string', 'SCHEMA_INVALID', 'JSON map keys must be strings')
-        out[k] = convert(item)
+        defineOwnProp(out, k, convert(item))
       }
       return out
     }
@@ -295,22 +336,28 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
   const norm = normalizeJsonValue(value)
   protocolInvariant(norm !== null && typeof norm === 'object' && !Array.isArray(norm), 'SCHEMA_INVALID', '$reducers must be an object')
   const obj = norm as Record<string, JsonValue>
+  for (const k of Object.keys(obj)) {
+    protocolInvariant(k === 'runtime' || k === 'imports' || k === 'topics', 'SCHEMA_INVALID', `Unknown $reducers key: ${k}`)
+  }
   const runtime = obj.runtime
   protocolInvariant(runtime !== null && typeof runtime === 'object' && !Array.isArray(runtime), 'SCHEMA_INVALID', '$reducers.runtime must be an object')
   const rtObj = runtime as Record<string, JsonValue>
+  for (const k of Object.keys(rtObj)) {
+    protocolInvariant(k === 'js' || k === 'builtins', 'SCHEMA_INVALID', `Unknown $reducers.runtime key: ${k}`)
+  }
   protocolInvariant(typeof rtObj.js === 'string' && rtObj.js.length > 0 && rtObj.js.length <= 256, 'SCHEMA_INVALID', '$reducers.runtime.js invalid')
   protocolInvariant(rtObj.builtins !== null && typeof rtObj.builtins === 'object' && !Array.isArray(rtObj.builtins), 'SCHEMA_INVALID', '$reducers.runtime.builtins invalid')
   const builtins: Record<string, string> = {}
   for (const [k, v] of Object.entries(rtObj.builtins as Record<string, JsonValue>)) {
     protocolInvariant(k.startsWith('chronolog:') && typeof v === 'string' && v.length > 0 && v.length <= 256, 'SCHEMA_INVALID', `Invalid builtin mapping: ${k}`)
-    builtins[k] = v
+    defineOwnProp(builtins, k, v)
   }
   protocolInvariant(obj.imports !== null && typeof obj.imports === 'object' && !Array.isArray(obj.imports), 'SCHEMA_INVALID', '$reducers.imports must be an object')
   const imports: Record<string, string> = {}
   for (const [spec, ref] of Object.entries(obj.imports as Record<string, JsonValue>)) {
     protocolInvariant(typeof spec === 'string' && spec.length > 0 && spec.length <= 256 && !spec.startsWith('.') && !spec.startsWith('/'), 'SCHEMA_INVALID', `Invalid import specifier: ${spec}`)
     protocolInvariant(typeof ref === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(ref), 'SCHEMA_INVALID', `Import must pin cas:sha256-<hex>: ${spec}`)
-    imports[spec] = ref
+    defineOwnProp(imports, spec, ref)
   }
   protocolInvariant(obj.topics !== null && typeof obj.topics === 'object' && !Array.isArray(obj.topics), 'SCHEMA_INVALID', '$reducers.topics must be an object')
   const topics: Record<string, TopicBinding> = {}
@@ -318,17 +365,27 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
     assertValidTopicName(topicName)
     protocolInvariant(rawBinding !== null && typeof rawBinding === 'object' && !Array.isArray(rawBinding), 'SCHEMA_INVALID', `Invalid topic binding: ${topicName}`)
     const b = rawBinding as Record<string, JsonValue>
+    for (const k of Object.keys(b)) {
+      protocolInvariant(k === 'module' || k === 'export' || k === 'config' || k === 'group', 'SCHEMA_INVALID', `Unknown topic binding key ${k} for ${topicName}`)
+    }
     protocolInvariant(
       typeof b.module === 'string' && (Object.hasOwn(imports, b.module) || /^cas:sha256-[0-9a-f]{64}$/u.test(b.module)),
       'SCHEMA_INVALID',
       `Topic ${topicName} references unknown import`,
     )
-    if (b.export !== undefined) protocolInvariant(typeof b.export === 'string' && b.export.length > 0 && b.export.length <= 128, 'SCHEMA_INVALID', `Invalid export for ${topicName}`)
-    topics[topicName] = {
+    if (b.export !== undefined) {
+      protocolInvariant(typeof b.export === 'string' && b.export.length > 0 && b.export.length <= 128 && EXPORT_IDENTIFIER.test(b.export), 'SCHEMA_INVALID', `Invalid export for ${topicName}`)
+    }
+    if (b.group !== undefined) {
+      protocolInvariant(typeof b.group === 'string' && HEX32.test(b.group), 'SCHEMA_INVALID', `Invalid key group for ${topicName}`)
+      protocolInvariant(!isControlTopic(topicName), 'SCHEMA_INVALID', `Control topic ${topicName} cannot bind a key group`)
+    }
+    defineOwnProp(topics, topicName, {
       module: b.module,
       ...(b.export === undefined ? {} : { export: b.export }),
       ...(b.config === undefined ? {} : { config: b.config }),
-    }
+      ...(b.group === undefined ? {} : { group: b.group }),
+    })
   }
   return { runtime: { js: rtObj.js, builtins }, imports, topics }
 }
@@ -528,6 +585,14 @@ export function decodeTrustedEncryptedEnvelope(bytes: Uint8Array): EncryptedOper
   return encryptedEnvelopeFields(decodeCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS))
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
 function decodeOperationCoreFields(raw: CborValue): OperationCore {
   protocolInvariant(raw instanceof Map && (raw.size === 8 || (raw.size === 9 && raw.has(8n))), 'SCHEMA_INVALID', 'OperationCore must be an 8- or 9-entry map')
   const map = raw as ReadonlyMap<CborMapKey, CborValue>
@@ -541,9 +606,9 @@ function decodeOperationCoreFields(raw: CborValue): OperationCore {
   const rawUpdates = map.get(7n)
   protocolInvariant(logId instanceof Uint8Array && logId.length === 32, 'SCHEMA_INVALID', 'Invalid logId')
   protocolInvariant(author instanceof Uint8Array && author.length === 32, 'SCHEMA_INVALID', 'Invalid author')
-  protocolInvariant(typeof operationId === 'string', 'SCHEMA_INVALID', 'Invalid operationId')
-  protocolInvariant(typeof authorTimestampMs === 'bigint', 'SCHEMA_INVALID', 'Invalid authorTimestampMs')
-  protocolInvariant(nonce instanceof Uint8Array, 'SCHEMA_INVALID', 'Invalid nonce')
+  protocolInvariant(typeof operationId === 'string' && operationId.length > 0 && utf8(operationId).length <= MAX_OP_ID_BYTES && !hasControlChar(operationId), 'SCHEMA_INVALID', 'Invalid operationId')
+  protocolInvariant(typeof authorTimestampMs === 'bigint' && authorTimestampMs >= 0n && authorTimestampMs <= MAX_INT64, 'SCHEMA_INVALID', 'Invalid authorTimestampMs')
+  protocolInvariant(nonce instanceof Uint8Array && nonce.length >= 16 && nonce.length <= 64, 'SCHEMA_INVALID', 'Invalid nonce')
   protocolInvariant(vis === 0n || vis === 1n, 'SCHEMA_INVALID', 'Invalid visibility')
   protocolInvariant(Array.isArray(rawUpdates) && rawUpdates.length > 0 && rawUpdates.length <= MAX_UPDATES_PER_OP, 'SCHEMA_INVALID', 'Invalid updates')
   const updates: TopicUpdate[] = rawUpdates.map(item => {
@@ -605,8 +670,6 @@ function signedOperationFields(raw: CborValue): SignedOperation {
   return { coreBytes: coreBytes.slice(), signature: signature.slice() }
 }
 
-const RING_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/u
-
 function buildEnvelopeBodyMap(env: EncryptedOperationEnvelope): Map<CborMapKey, CborValue> {
   protocolInvariant(env.version === 1, 'UNSUPPORTED_VERSION', 'Envelope version must be 1')
   protocolInvariant(env.logId.length === 32 && env.opId.length === 32 && env.author.length === 32, 'SCHEMA_INVALID', 'Invalid envelope 32-byte field')
@@ -621,9 +684,9 @@ function buildEnvelopeBodyMap(env: EncryptedOperationEnvelope): Map<CborMapKey, 
     [5n, env.nonce],
     [6n, env.ciphertext],
   ])
-  if (env.ring !== undefined && env.ring !== 'default') {
-    protocolInvariant(typeof env.ring === 'string' && RING_NAME_RE.test(env.ring), 'SCHEMA_INVALID', 'Invalid envelope ring name')
-    map.set(7n, env.ring)
+  if (env.group !== undefined && env.group !== DEFAULT_KEY_GROUP) {
+    protocolInvariant(typeof env.group === 'string' && HEX32.test(env.group), 'SCHEMA_INVALID', 'Invalid envelope key group')
+    map.set(7n, hexToBytes(env.group))
   }
   return map
 }
@@ -657,7 +720,7 @@ function encryptedEnvelopeFields(raw: CborValue): EncryptedOperationEnvelope {
   }
   protocolInvariant(map.get(0n) === 1n, 'SCHEMA_INVALID', 'Invalid envelope')
   const logId = map.get(1n), opId = map.get(2n), author = map.get(3n), epoch = map.get(4n), nonce = map.get(5n), ciphertext = map.get(6n)
-  const rawRing = map.get(7n)
+  const rawGroup = map.get(7n)
   const rawMailboxTag = map.get(8n)
   protocolInvariant(
     logId instanceof Uint8Array && logId.length === 32 &&
@@ -669,8 +732,8 @@ function encryptedEnvelopeFields(raw: CborValue): EncryptedOperationEnvelope {
     'SCHEMA_INVALID',
     'Invalid envelope fields',
   )
-  if (rawRing !== undefined) {
-    protocolInvariant(typeof rawRing === 'string' && rawRing !== 'default' && RING_NAME_RE.test(rawRing), 'SCHEMA_INVALID', 'Invalid envelope ring')
+  if (rawGroup !== undefined) {
+    protocolInvariant(rawGroup instanceof Uint8Array && rawGroup.length === 32, 'SCHEMA_INVALID', 'Invalid envelope key group')
   }
   if (rawMailboxTag !== undefined) {
     protocolInvariant(rawMailboxTag instanceof Uint8Array && rawMailboxTag.length === 64, 'SCHEMA_INVALID', 'Invalid envelope mailboxTag')
@@ -683,7 +746,7 @@ function encryptedEnvelopeFields(raw: CborValue): EncryptedOperationEnvelope {
     epoch: Number(epoch),
     nonce: nonce.slice(),
     ciphertext: ciphertext.slice(),
-    ...(rawRing === undefined ? {} : { ring: rawRing }),
+    ...(rawGroup instanceof Uint8Array ? { group: bytesToHex(rawGroup) } : {}),
     ...(rawMailboxTag === undefined ? {} : { mailboxTag: rawMailboxTag.slice() }),
   }
 }
@@ -696,12 +759,12 @@ export function encryptedEnvelopeDigest(env: EncryptedOperationEnvelope | Uint8A
 
 /**
  * Associated data authenticated by an envelope's epoch-key AEAD: binds the ciphertext to its log,
- * operation, (possibly anonymous) author, and key ring so a payload cannot be replayed under another
- * ring's envelope header. `ring` is the envelope ring name, `'default'` for the log ring.
+ * operation, (possibly anonymous) author, and key group so a payload cannot be replayed under another
+ * group's envelope header. `group` is `'default'` or the opaque 64-hex group id.
  */
-export function envelopeAad(logId: Uint8Array, opId: Uint8Array, author: Uint8Array, ring: string): Uint8Array {
-  protocolInvariant(ring === 'default' || RING_NAME_RE.test(ring), 'SCHEMA_INVALID', 'Invalid envelope ring name')
-  return encodeCanonicalCbor(['chronolog/envelope-aad/v1', logId, opId, author, ring])
+export function envelopeAad(logId: Uint8Array, opId: Uint8Array, author: Uint8Array, group: string): Uint8Array {
+  protocolInvariant(isKeyGroupId(group), 'SCHEMA_INVALID', 'Invalid envelope key group')
+  return encodeCanonicalCbor(['chronolog/envelope-aad/v2', logId, opId, author, group])
 }
 
 export function compareOperationOrder(left: OperationOrderKey, right: OperationOrderKey): number {

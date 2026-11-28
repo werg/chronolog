@@ -225,7 +225,7 @@ export class WorkerApplicationSession {
   }
 
   endpoints(): Promise<readonly (InlineApplicationEndpointBinding & { readonly state: 'active' | 'suspended' })[]> { return this.request('endpoints.list', []) }
-  readonly vaults: ForwardedOwnerNamespace<'vaults'> = forwardedNamespace(this, 'vaults')
+  readonly groups: ForwardedOwnerNamespace<'groups'> = forwardedNamespace(this, 'groups')
   readonly admission: ForwardedOwnerNamespace<'admission'> = forwardedNamespace(this, 'admission')
 
   readonly extensions = {
@@ -244,7 +244,13 @@ export class WorkerApplicationSession {
           const id = await session.request<string>('signals.open', [rest], signal === undefined ? {} : { signal })
           try {
             while (true) {
-              const next = await session.request<EphemeralSignal | null>('signals.next', [id], signal === undefined ? { timeoutMs: 120_000 } : { signal, timeoutMs: 120_000 })
+              let next: EphemeralSignal | null
+              try {
+                next = await session.request<EphemeralSignal | null>('signals.next', [id], signal === undefined ? { timeoutMs: 120_000 } : { signal, timeoutMs: 120_000 })
+              } catch (err) {
+                if (err instanceof Error && err.message === 'ENDPOINT_REQUEST_TIMEOUT' && signal?.aborted !== true) continue
+                throw err
+              }
               if (next === null) return
               yield next
             }

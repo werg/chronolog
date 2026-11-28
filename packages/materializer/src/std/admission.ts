@@ -20,10 +20,10 @@
  *   a payload whose `logId` must equal `ctx.logId` and whose `expiresAtMs` must exceed the admitting
  *   operation's `authorTimestampMs`; attested `wrapKey` / `pqWrapKey` must match the member record.
  * - Every admitted member records `admittedBy` (the admitting operation's author), which
- *   `chronolog/keys` uses to restrict who may write the member's write-once lockboxes.
- * - With `$keys.policy.rotateOnRemove` (default), removing a reader (or revoking its `reader` flag)
- *   is rejected unless an earlier update of the same operation already rotated every `$keys` ring
- *   whose latest epoch the member holds (`rotation_required`).
+ *   `chronolog/groups` uses to restrict who may write the member's write-once lockboxes.
+ * - With `$keys.groups[g].policy.rotateOnRemove` (default), removing a reader (or revoking its `reader` flag)
+ *   is rejected unless an earlier update of the same operation already rotated every `$keys` key
+ *   group whose latest epoch the member holds (`rotation_required`).
  */
 export const STD_ADMISSION_SOURCE = `
 import { verifyEd25519, canonicalJson, sha256 } from 'chronolog:crypto';
@@ -553,6 +553,14 @@ function resolveSignals(state, readers) {
   };
 }
 
+function sameScopes(memberScopes, allowedScopes) {
+  const m = Array.isArray(memberScopes) ? sortedKeys(memberScopes.filter(s => typeof s === 'string' && s.length > 0)) : [];
+  const a = Array.isArray(allowedScopes) ? sortedKeys(allowedScopes.filter(s => typeof s === 'string' && s.length > 0)) : [];
+  if (m.length !== a.length) return false;
+  for (let i = 0; i < m.length; i++) if (m[i] !== a[i]) return false;
+  return true;
+}
+
 function attestedMatchesPolicy(cur, attPayload, member) {
   const adm = cur.admission;
   if (!adm || adm.mode === 'strict') return false;
@@ -563,25 +571,31 @@ function attestedMatchesPolicy(cur, attPayload, member) {
   const accountOk = accounts.includes(attPayload.accountId) || (email !== null && accounts.includes('email:' + email));
   if (accountOk) {
     if (attPayload.subject === 'agent') {
-      return member.administrator !== true;
+      return member.administrator !== true &&
+        Boolean(member.publisher) === Boolean(adm.agentGrant && adm.agentGrant.publisher) &&
+        sameScopes(member.scopes, adm.agentGrant && adm.agentGrant.scopes);
     }
-    const grant = adm.grant || { reader: true, writer: true, administrator: true };
+    const grant = adm.grant || { reader: true, writer: true, administrator: true, publisher: true };
     return Boolean(member.reader) === Boolean(grant.reader) &&
       Boolean(member.writer) === Boolean(grant.writer) &&
-      Boolean(member.administrator) === Boolean(grant.administrator);
+      Boolean(member.administrator) === Boolean(grant.administrator) &&
+      Boolean(member.publisher) === Boolean(grant.publisher !== undefined ? grant.publisher : grant.administrator) &&
+      sameScopes(member.scopes, grant.scopes);
   }
   if (attPayload.inviteId && Array.isArray(adm.invites)) {
     const inv = adm.invites.find(i => i.inviteId === attPayload.inviteId && !i.revoked);
     if (!inv) return false;
     if (inv.binding && inv.binding.kind === 'email' && email !== inv.binding.email) return false;
     const expected = inv.role === 'admin'
-      ? { reader: true, writer: true, administrator: true }
+      ? { reader: true, writer: true, administrator: true, publisher: true }
       : inv.role === 'reader'
-        ? { reader: true, writer: false, administrator: false }
-        : { reader: true, writer: true, administrator: false };
+        ? { reader: true, writer: false, administrator: false, publisher: false }
+        : { reader: true, writer: true, administrator: false, publisher: false };
     return Boolean(member.reader) === expected.reader &&
       Boolean(member.writer) === expected.writer &&
-      Boolean(member.administrator) === expected.administrator;
+      Boolean(member.administrator) === expected.administrator &&
+      Boolean(member.publisher) === Boolean(inv.publisher !== undefined ? inv.publisher : expected.publisher) &&
+      sameScopes(member.scopes, inv.scopes);
   }
   return false;
 }
@@ -623,19 +637,20 @@ function epochHolds(entry, pk) {
 }
 
 /**
- * $keys.policy.rotateOnRemove: a reader may only lose read access in an operation whose earlier
- * updates already rotated every key ring (default + compartments) whose latest epoch it holds.
+ * Per-group $keys.groups[g].policy.rotateOnRemove: a reader may only lose read access in an
+ * operation whose earlier updates already rotated every key group whose latest epoch it holds.
  */
 function rotationRequired(ctx, pk) {
   const keys = ctx.topic('$keys');
-  if (!keys || typeof keys !== 'object') return null;
-  if (keys.policy && keys.policy.rotateOnRemove === false) return null;
-  const latestOf = ring => (ring && Number.isSafeInteger(ring.currentEpoch) && ring.currentEpoch >= 0 && ring.epochs
-    ? ring.epochs[String(ring.currentEpoch)]
-    : null);
-  if (epochHolds(latestOf(keys), pk)) return { ok: false, code: 'rotation_required', detail: 'default' };
-  for (const [ringName, ring] of Object.entries(keys.rings || {})) {
-    if (epochHolds(latestOf(ring), pk)) return { ok: false, code: 'rotation_required', detail: ringName };
+  if (!keys || typeof keys !== 'object' || !keys.groups || typeof keys.groups !== 'object') return null;
+  for (const gid of Object.keys(keys.groups).sort()) {
+    const group = keys.groups[gid];
+    if (!group || typeof group !== 'object') continue;
+    if (group.policy && group.policy.rotateOnRemove === false) continue;
+    const latest = Number.isSafeInteger(group.currentEpoch) && group.currentEpoch >= 0 && group.epochs
+      ? group.epochs[String(group.currentEpoch)]
+      : null;
+    if (epochHolds(latest, pk)) return { ok: false, code: 'rotation_required', detail: gid };
   }
   return null;
 }
@@ -829,13 +844,17 @@ export const attestedAdmission = defineAdmission({
       }
       const next = normalizeMember({ ...input.member, admittedBy: tx.author });
       const prev = cur.members.find(m => m.publicKey === next.publicKey);
+      const nextMembers = upsertMember(cur.members, next);
+      if (prev && prev.administrator && !next.administrator && !nextMembers.some(m => m.administrator)) {
+        return { ok: false, code: 'last_admin_required' };
+      }
       const lost = checkReaderLoss(ctx, prev, next, next.publicKey);
       if (lost) return lost;
       let admission = cur.admission;
       if (authorIsAdmin && admission && Array.isArray(admission.removed) && admission.removed.includes(next.publicKey)) {
         admission = { ...admission, removed: admission.removed.filter(k => k !== next.publicKey) };
       }
-      return { ok: true, state: { ...cur, members: upsertMember(cur.members, next), admission }, events: [{ topic: '$admission.member', payload: { publicKey: next.publicKey } }] };
+      return { ok: true, state: { ...cur, members: nextMembers, admission }, events: [{ topic: '$admission.member', payload: { publicKey: next.publicKey } }] };
     }
 
     if (input.action === 'requestRecovery') {
@@ -850,8 +869,15 @@ export const attestedAdmission = defineAdmission({
       if (input.newWrapKey !== undefined && input.newWrapKey !== null && !hasX25519) return { ok: false, code: 'invalid_recovery_key' };
       if (input.newPqWrapKey !== undefined && input.newPqWrapKey !== null && !hasPq) return { ok: false, code: 'invalid_recovery_key' };
       if (tx.author !== input.newPublicKey && !authorIsAdmin) return { ok: false, code: 'recovery_author_mismatch' };
-      const requestId = typeof input.requestId === 'string' && input.requestId.length > 0 ? input.requestId : tx.opId;
+      const requestId = typeof input.requestId === 'string' && input.requestId.length > 0 && input.requestId.length <= 128 ? input.requestId : tx.opId;
       const requests = { ...(cur.recoveryRequests || {}) };
+      if (Object.prototype.hasOwnProperty.call(requests, requestId)) {
+        return { ok: false, code: 'recovery_request_exists' };
+      }
+      const pendingKeys = Object.keys(requests).filter(k => requests[k] && requests[k].status === 'pending');
+      if (pendingKeys.length >= 64) {
+        return { ok: false, code: 'recovery_requests_limit' };
+      }
       requests[requestId] = {
         requestId,
         newPublicKey: input.newPublicKey,
@@ -872,13 +898,17 @@ export const attestedAdmission = defineAdmission({
 
     if (input.action === 'approveRecovery') {
       const guardians = cur.guardians;
-      if (!guardians || !Array.isArray(guardians.members) || !guardians.members.some(g => g.publicKey === tx.author)) {
+      const activeGuardians = new Set((guardians && Array.isArray(guardians.members) ? guardians.members : []).map(g => g.publicKey));
+      if (!activeGuardians.has(tx.author)) {
         return { ok: false, code: 'guardian_required' };
       }
       const requests = { ...(cur.recoveryRequests || {}) };
-      const req = requests[input.requestId];
+      const req = Object.prototype.hasOwnProperty.call(requests, input.requestId) ? requests[input.requestId] : null;
       if (!req || req.status !== 'pending') return { ok: false, code: 'recovery_request_not_found' };
-      const approvals = sortedKeys((req.approvals || []).concat([tx.author]));
+      if (typeof input.expectedNewPublicKey === 'string' && input.expectedNewPublicKey !== req.newPublicKey) {
+        return { ok: false, code: 'recovery_key_mismatch' };
+      }
+      const approvals = sortedKeys((req.approvals || []).filter(g => activeGuardians.has(g)).concat([tx.author]));
       const completed = approvals.length >= guardians.threshold;
       requests[input.requestId] = { ...req, approvals, status: completed ? 'completed' : 'pending' };
       let members = cur.members;

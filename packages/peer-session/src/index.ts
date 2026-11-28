@@ -23,12 +23,14 @@ export type {
   GuardianMember,
   GuardiansConfig,
   RecoveryRequestRecord,
-  KeyRingState,
+  KeyGroupState,
+  KeyGroupEpoch,
+  GroupMemberKeys,
   AdmissionMultisigInfo,
   AdmissionRoster,
   KeysTopicState,
   SealedRecipientBox,
-  VaultSealedBox,
+  GroupSealedBox,
   CheckpointBootstrapSnapshot,
 } from './session.js'
 export type * from './session-types.js'

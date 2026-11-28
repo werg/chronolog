@@ -47,6 +47,33 @@ export class FuelMeter {
   }
 }
 
+/**
+ * Thrown when a metered WASM call exceeds the deterministic call-depth budget (`WASM_MAX_CALL_DEPTH`).
+ * A reducer invocation that hits it ends as `vm:stack_exhausted`.
+ */
+export class WasmStackExhaustedError extends Error {
+  readonly code = 'STACK_EXHAUSTED' as const
+  constructor() {
+    super('WASM_STACK_EXHAUSTED')
+    this.name = 'WasmStackExhaustedError'
+  }
+}
+
+/** True for the host engine's own native stack overflow (V8/JSC/SpiderMonkey `RangeError`/`InternalError`). */
+export function isHostStackOverflow(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'RangeError' || err.name === 'InternalError') && /call stack|too much recursion/i.test(err.message)
+}
+
+/**
+ * Deterministic WASM call-depth budget, in frame units. Every function entry adds
+ * `1 + floor(locals / WASM_LOCALS_PER_DEPTH_UNIT)` (params, declared locals and the injected scratch
+ * locals), so a frame's weight tracks its native size and the budget is exhausted long before any
+ * engine's native stack (~1 MiB on V8): the trap fires at the same call on every replica.
+ */
+export const WASM_MAX_CALL_DEPTH = 1024
+/** Locals per extra call-depth unit (see `WASM_MAX_CALL_DEPTH`). */
+export const WASM_LOCALS_PER_DEPTH_UNIT = 16
+
 /** Fuel units per host bridge call (on top of its byte-proportional cost). */
 export const HOST_CALL_FUEL = 1
 /** Bytes processed by a host bridge (hashing, CAS, JSON transfer) per fuel unit. */
@@ -110,6 +137,8 @@ const ALLOWED_IMPORT_MODULE = 'chronolog'
 const ALLOWED_CHRONOLOG_IMPORTS = new Set(['sha256', 'cas_put', 'cas_get'])
 /** Export name of the injected fuel counter global (reserved; user modules may not export it). */
 export const WASM_FUEL_GLOBAL_EXPORT = '__chronolog_fuel'
+/** Export name of the injected call-depth counter global (reserved). */
+export const WASM_DEPTH_GLOBAL_EXPORT = '__chronolog_depth'
 
 /** A module the deterministic WASM profile refuses (malformed, non-MVP feature, unmeterable construct). */
 export class WasmModuleRejectedError extends Error {
@@ -134,6 +163,12 @@ export class WasmModuleRejectedError extends Error {
 //   executed instruction is paid for (conditional arms are over-charged, deterministically).
 //   `memory.copy`/`memory.fill`/`memory.init` additionally charge their dynamic length. A module
 //   cannot opt out of metering (`loop br 0` traps as `vm:fuel_exhausted`).
+// - Call depth: a mutable i32 global (exported as `__chronolog_depth`, zeroed before every export
+//   call) is raised by the frame's weight at every function entry, trapping with `unreachable` once
+//   it exceeds `WASM_MAX_CALL_DEPTH`, and lowered again before every `return` and at the end of the
+//   body. The original body is wrapped in a `block` of the function's result type so that branches
+//   to the function label also pass through the decrement. Recursion therefore traps at the same
+//   call on every engine (`vm:stack_exhausted`), well before any native stack limit.
 // - Memory: at most one memory, which must declare a maximum; a call is refused (`vm:limit`) when
 //   that maximum exceeds genesis `maxMemoryBytes`, so `memory.grow` failures are deterministic.
 // - Floats: every arithmetic op that may produce a NaN with a platform-dependent payload
@@ -143,9 +178,6 @@ export class WasmModuleRejectedError extends Error {
 //   segments only) + reference-type `select t`/`ref.*`/`table.get|set`. SIMD (incl. relaxed),
 //   threads/atomics, shared or 64-bit memory, multi-memory, exceptions, tail calls, GC, table bulk
 //   ops and start functions are rejected. Imports are limited to `chronolog.{sha256,cas_put,cas_get}`.
-//
-// Known limit: the engine's native call-stack depth is not metered, so pathological recursion may
-// trap at different depths on different engines; consensus modules must avoid deep recursion.
 // ---------------------------------------------------------------------------------------------
 
 class WasmReader {
@@ -369,7 +401,30 @@ function skipImmediates(r: WasmReader, op: number): number {
   throw new WasmModuleRejectedError(feature)
 }
 
-function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, fuelGlobal: number): number[] {
+/** Stack-neutral sequence: depth += weight; if (depth > WASM_MAX_CALL_DEPTH) unreachable. */
+function depthEnterSequence(depthGlobal: number, weight: number): number[] {
+  const g = encodeU32(depthGlobal)
+  return [
+    0x23, ...g, 0x41, ...encodeS64(BigInt(weight)), 0x6a, 0x24, ...g,
+    0x23, ...g, 0x41, ...encodeS64(BigInt(WASM_MAX_CALL_DEPTH)), 0x4b, 0x04, 0x40, 0x00, 0x0b,
+  ]
+}
+
+/** Stack-neutral sequence: depth -= weight. */
+function depthExitSequence(depthGlobal: number, weight: number): number[] {
+  const g = encodeU32(depthGlobal)
+  return [0x23, ...g, 0x41, ...encodeS64(BigInt(weight)), 0x6b, 0x24, ...g]
+}
+
+interface FunctionMetering {
+  readonly fuelGlobal: number
+  readonly depthGlobal: number
+  /** Block type (encoded) of the function's results, for the depth-accounting wrapper block. */
+  readonly resultBlockType: readonly number[]
+}
+
+function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, metering: FunctionMetering): number[] {
+  const { fuelGlobal, depthGlobal } = metering
   const r = new WasmReader(body)
   const localGroups = r.u32()
   const locals: number[] = []
@@ -386,6 +441,9 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, fuelGl
   const scratchF32 = localCount + 1
   const scratchF64 = localCount + 2
   const out: number[] = [...encodeU32(localGroups + 3), ...locals, 0x01, 0x7f, 0x01, 0x7d, 0x01, 0x7c]
+  const weight = 1 + Math.floor((localCount + 3) / WASM_LOCALS_PER_DEPTH_UNIT)
+  const exit = depthExitSequence(depthGlobal, weight)
+  out.push(...depthEnterSequence(depthGlobal, weight), 0x02, ...metering.resultBlockType)
 
   let segment: number[] = []
   let cost = 0
@@ -406,6 +464,7 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, fuelGl
     if (op === 0xfc && (sub === 8 || sub === 10 || sub === 11)) {
       for (const b of bulkChargeSequence(fuelGlobal, scratchI32)) segment.push(b)
     }
+    if (op === 0x0f) for (const b of exit) segment.push(b)
     for (let i = start; i < r.pos; i++) segment.push(body[i]!)
     if (FLOAT32_NAN_OPS.has(op)) segment.push(...canonicalizeF32(scratchF32))
     else if (FLOAT64_NAN_OPS.has(op)) segment.push(...canonicalizeF64(scratchF64))
@@ -420,6 +479,8 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, fuelGl
   }
   if (!finished) throw new WasmModuleRejectedError('function_body_unterminated')
   closeSegment()
+  // The original final `end` closed the wrapper block; leave the frame, then end the function.
+  out.push(...exit, 0x0b)
   return out
 }
 
@@ -439,6 +500,9 @@ export function instrumentWasmModule(bytes: Uint8Array): InstrumentedWasm {
     throw new WasmModuleRejectedError('bad_magic')
   }
   if (bytes[4] !== 0x01 || bytes[5] !== 0x00 || bytes[6] !== 0x00 || bytes[7] !== 0x00) throw new WasmModuleRejectedError('bad_version')
+  // Validate the original uninstrumented module first so user code cannot reference the
+  // synthetic __chronolog_fuel / __chronolog_depth globals we append below!
+  if (!WebAssembly.validate(bytes as Uint8Array<ArrayBuffer>)) throw new WasmModuleRejectedError('invalid_module')
   const sections: { readonly id: number; readonly body: Uint8Array }[] = []
   const top = new WasmReader(bytes)
   top.pos = 8
@@ -451,6 +515,7 @@ export function instrumentWasmModule(bytes: Uint8Array): InstrumentedWasm {
   }
 
   const typeParamCounts: number[] = []
+  const typeResults: number[][] = []
   let importedFuncs = 0
   const funcTypes: number[] = []
   let definedGlobals = 0
@@ -469,8 +534,10 @@ export function instrumentWasmModule(bytes: Uint8Array): InstrumentedWasm {
         const params = s.u32()
         for (let j = 0; j < params; j++) readValType(s)
         const results = s.u32()
-        for (let j = 0; j < results; j++) readValType(s)
+        const resultTypes: number[] = []
+        for (let j = 0; j < results; j++) resultTypes.push(readValType(s))
         typeParamCounts.push(params)
+        typeResults.push(resultTypes)
       }
     } else if (id === 2) {
       const n = s.u32()
@@ -534,44 +601,70 @@ export function instrumentWasmModule(bytes: Uint8Array): InstrumentedWasm {
       throw new WasmModuleRejectedError(`section_${id}`)
     }
   }
-  if (exportNames.has(WASM_FUEL_GLOBAL_EXPORT)) throw new WasmModuleRejectedError('reserved_export')
+  if (exportNames.has(WASM_FUEL_GLOBAL_EXPORT) || exportNames.has(WASM_DEPTH_GLOBAL_EXPORT)) throw new WasmModuleRejectedError('reserved_export')
   if ((codeBodies?.length ?? 0) !== funcTypes.length - importedFuncs) throw new WasmModuleRejectedError('function_code_mismatch')
 
-  // Only function imports are allowed, so the new global's index is the defined-global count.
+  // Only function imports are allowed, so the new globals' indices follow the defined globals.
   const fuelGlobal = definedGlobals
-  const newGlobalEntry = [0x7e, 0x01, 0x42, 0x00, 0x0b]
-  const exportName = utf8(WASM_FUEL_GLOBAL_EXPORT)
-  const newExportEntry = [...encodeU32(exportName.byteLength), ...exportName, 0x03, ...encodeU32(fuelGlobal)]
+  const depthGlobal = definedGlobals + 1
+  const newGlobalEntries = [[0x7e, 0x01, 0x42, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]]
+  const exportEntry = (name: string, globalIndex: number): number[] => {
+    const bytes = utf8(name)
+    return [...encodeU32(bytes.byteLength), ...bytes, 0x03, ...encodeU32(globalIndex)]
+  }
+  const newExportEntries = [exportEntry(WASM_FUEL_GLOBAL_EXPORT, fuelGlobal), exportEntry(WASM_DEPTH_GLOBAL_EXPORT, depthGlobal)]
+
+  // Wrapper block types: none / single value type / a `[] -> results` type index (appended when the
+  // function's own type takes parameters).
+  const extraTypes: number[][] = []
+  const extraTypeIndex = new Map<string, number>()
+  const resultBlockType = (typeIndex: number): number[] => {
+    const results = typeResults[typeIndex]
+    if (results === undefined) throw new WasmModuleRejectedError('type_index')
+    if (results.length === 0) return [0x40]
+    if (results.length === 1) return [results[0]!]
+    if (typeParamCounts[typeIndex] === 0) return encodeS64(BigInt(typeIndex))
+    const key = results.join(',')
+    let index = extraTypeIndex.get(key)
+    if (index === undefined) {
+      index = typeResults.length + extraTypes.length
+      extraTypes.push([0x60, 0x00, ...encodeU32(results.length), ...results])
+      extraTypeIndex.set(key, index)
+    }
+    return encodeS64(BigInt(index))
+  }
+  const blockTypes = (codeBodies ?? []).map((_, i) => resultBlockType(funcTypes[importedFuncs + i]!))
 
   const out: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
   const emit = (id: number, content: readonly number[] | Uint8Array): void => {
     out.push(id, ...encodeU32(content.length))
     for (const b of content) out.push(b)
   }
-  const appendEntry = (body: Uint8Array, entry: readonly number[]): number[] => {
+  const appendEntries = (body: Uint8Array, entries: readonly (readonly number[])[]): number[] => {
     const s = new WasmReader(body)
     const n = s.u32()
-    return [...encodeU32(n + 1), ...body.subarray(s.pos), ...entry]
+    return [...encodeU32(n + entries.length), ...body.subarray(s.pos), ...entries.flat()]
   }
   // Canonical section order (data count 12 sits between element 9 and code 10).
   const rank = (id: number): number => (id === 12 ? 9.5 : id)
   let globalDone = false
   let exportDone = false
   const emitMissingBefore = (id: number): void => {
-    if (!globalDone && rank(id) > 6) { emit(6, [0x01, ...newGlobalEntry]); globalDone = true }
-    if (!exportDone && rank(id) > 7) { emit(7, [0x01, ...newExportEntry]); exportDone = true }
+    if (!globalDone && rank(id) > 6) { emit(6, [newGlobalEntries.length, ...newGlobalEntries.flat()]); globalDone = true }
+    if (!exportDone && rank(id) > 7) { emit(7, [newExportEntries.length, ...newExportEntries.flat()]); exportDone = true }
   }
   for (const { id, body } of sections) {
     if (id === 0) continue // custom sections (names, producers) carry no semantics; drop them
     emitMissingBefore(id)
-    if (id === 6) { emit(6, appendEntry(body, newGlobalEntry)); globalDone = true; continue }
-    if (id === 7) { emit(7, appendEntry(body, newExportEntry)); exportDone = true; continue }
+    if (id === 1 && extraTypes.length > 0) { emit(1, appendEntries(body, extraTypes)); continue }
+    if (id === 6) { emit(6, appendEntries(body, newGlobalEntries)); globalDone = true; continue }
+    if (id === 7) { emit(7, appendEntries(body, newExportEntries)); exportDone = true; continue }
     if (id === 10 && codeBodies !== null) {
       const content: number[] = [...encodeU32(codeBodies.length)]
       codeBodies.forEach((fnBody, i) => {
         const params = typeParamCounts[funcTypes[importedFuncs + i]!]
         if (params === undefined) throw new WasmModuleRejectedError('type_index')
-        const instrumented = instrumentFunctionBody(fnBody, params, fuelGlobal)
+        const instrumented = instrumentFunctionBody(fnBody, params, { fuelGlobal, depthGlobal, resultBlockType: blockTypes[i]! })
         content.push(...encodeU32(instrumented.length))
         for (const b of instrumented) content.push(b)
       })
@@ -610,6 +703,9 @@ export class WasmSandbox {
   #compileOrGet(wasmHash: string, host: WasmCallHostContext): CompiledWasmEntry {
     const existing = this.#moduleCache.get(wasmHash)
     if (existing !== undefined) {
+      if (host.readPartition === 'public' && !host.cas.hasSync(wasmHash, 'public')) {
+        host.onMissingCas(wasmHash)
+      }
       this.#moduleCache.delete(wasmHash)
       this.#moduleCache.set(wasmHash, existing)
       return existing
@@ -654,36 +750,49 @@ export class WasmSandbox {
       if (next < 0n) throw new FuelExhaustedError()
     }
 
+    const checkedBounds = (view: Uint8Array, ptr: number, len: number): { readonly start: number; readonly end: number } => {
+      const start = ptr >>> 0
+      const size = len >>> 0
+      const end = start + size
+      if (end < start || end > view.byteLength) throw new Error('WASM_MEMORY_OUT_OF_BOUNDS')
+      return { start, end }
+    }
+
     const imports: WebAssembly.Imports = {
       chronolog: {
         sha256(inPtr: number, inLen: number, outPtr: number): number {
           chargeHost(inLen >>> 0)
           const view = getMemory()
-          const slice = view.subarray(inPtr >>> 0, (inPtr >>> 0) + (inLen >>> 0))
-          const digest = sha256Sync(slice)
-          view.set(digest, outPtr >>> 0)
+          const src = checkedBounds(view, inPtr, inLen)
+          const dst = checkedBounds(view, outPtr, 32)
+          const digest = sha256Sync(view.subarray(src.start, src.end))
+          view.set(digest, dst.start)
           return digest.byteLength
         },
         cas_put(inPtr: number, inLen: number, outHashPtr: number): number {
           if (host.readOnly) throw new Error('CAS_READ_ONLY')
           chargeHost(inLen >>> 0)
           const view = getMemory()
-          const slice = view.slice(inPtr >>> 0, (inPtr >>> 0) + (inLen >>> 0))
+          const src = checkedBounds(view, inPtr, inLen)
+          const dst = checkedBounds(view, outHashPtr, 32)
+          const slice = view.slice(src.start, src.end)
           const hashHex = host.cas.putSync(slice, [], host.writePartition)
           const hashBytes = hexToBytes(hashHex)
-          view.set(hashBytes, outHashPtr >>> 0)
+          view.set(hashBytes, dst.start)
           return hashBytes.byteLength
         },
         cas_get(hashPtr: number, outPtr: number, maxLen: number): number {
           const view = getMemory()
-          const hashBytes = view.subarray(hashPtr >>> 0, (hashPtr >>> 0) + 32)
+          const hRange = checkedBounds(view, hashPtr, 32)
+          const hashBytes = view.subarray(hRange.start, hRange.end)
           const hashHex = bytesToHex(hashBytes)
           const node = host.cas.getSync(hashHex, host.readPartition)
           if (node === null) host.onMissingCas(hashHex)
           const len = node.bytes.byteLength
           chargeHost(len)
           if (len > (maxLen >>> 0)) return -len
-          view.set(node.bytes, outPtr >>> 0)
+          const dst = checkedBounds(view, outPtr, len)
+          view.set(node.bytes, dst.start)
           return len
         },
       },
@@ -695,6 +804,8 @@ export class WasmSandbox {
     const g = instance.exports[WASM_FUEL_GLOBAL_EXPORT]
     if (!(g instanceof WebAssembly.Global)) throw new Error('WASM_FUEL_GLOBAL_MISSING')
     fuelGlobal = g
+    const depth = instance.exports[WASM_DEPTH_GLOBAL_EXPORT]
+    if (!(depth instanceof WebAssembly.Global)) throw new Error('WASM_DEPTH_GLOBAL_MISSING')
     const perFuel = BigInt(WASM_INSTRUCTIONS_PER_FUEL)
     const settle = (budget: bigint): void => {
       const left = g.value as bigint
@@ -708,11 +819,14 @@ export class WasmSandbox {
       if (host.fuel.exhausted) throw new FuelExhaustedError()
       const budget = BigInt(host.fuel.remaining) * perFuel
       g.value = budget
+      // A trap leaves the depth counter raised; every export call starts from an empty stack.
+      depth.value = 0
       let result: T
       try {
         result = fn()
       } catch (err) {
         settle(budget)
+        if ((depth.value as number) > WASM_MAX_CALL_DEPTH || isHostStackOverflow(err)) throw new WasmStackExhaustedError()
         throw err
       }
       settle(budget)
@@ -812,6 +926,7 @@ export class WasmSandbox {
         throw err
       }
       if (err instanceof FuelExhaustedError || input.host.fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
+      if (err instanceof WasmStackExhaustedError) return { ok: false, code: 'vm:stack_exhausted' }
       if (err instanceof WasmModuleRejectedError) return { ok: false, code: 'vm:module_rejected', detail: err.reason }
       if (err instanceof Error && err.message === 'WASM_MEMORY_LIMIT_EXCEEDED') return { ok: false, code: 'vm:limit' }
       return { ok: false, code: 'reducer:crash', detail: err instanceof Error ? err.message : String(err) }

@@ -2,34 +2,31 @@ import type { BytesStore } from '@chronolog/records'
 import { epochKeyCommitment } from '@chronolog/crypto'
 
 /**
- * Key group ids. One store holds every symmetric secret a session derives or unseals:
- * - `epoch` — default-ring `$keys` epoch keys
- * - `ring:<name>` — compartment ring epoch keys
- * - `vault:<topic>:<vaultId>` (URI-encoded parts) — Private Capability Vault keys
+ * Key slots. One store holds every symmetric secret a session derives or unseals, keyed by the
+ * key group it belongs to (see `chronolog/groups`):
+ * - `default` / `<64-hex>` — envelope key groups in the public `$keys` registry
+ * - `<registryTopic>:<groupId>` — private key groups in an encrypted `privateGroups` registry topic
  * - `tree-seed` — cached Key-Tagged TreeKEM node seeds (epoch 0, "commitment" = node pubKeyHash)
- * Other key families (for example future key groups) only need a new group id.
  */
 export type KeyGroupId = string
 
-export const EPOCH_KEY_GROUP = 'epoch'
+/** The public envelope-group registry topic. */
+export const KEYS_REGISTRY = '$keys'
+export const DEFAULT_KEY_GROUP = 'default'
 export const TREE_SEED_GROUP = 'tree-seed'
 const MAX_TREE_SEEDS = 256
 const HEX32 = /^[0-9a-f]{64}$/u
 
-export function ringKeyGroup(ring: string): KeyGroupId {
-  return ring === 'default' ? EPOCH_KEY_GROUP : `ring:${ring}`
+/** Key-store slot of key group `group` in `registry` (`$keys` for envelope groups). */
+export function keyGroupSlot(group: string, registry: string = KEYS_REGISTRY): KeyGroupId {
+  return registry === KEYS_REGISTRY ? group : `${registry}:${group}`
 }
 
-export function vaultKeyGroup(topic: string, vaultId: string): KeyGroupId {
-  return `vault:${encodeURIComponent(topic)}:${encodeURIComponent(vaultId)}`
-}
-
-/** Parse a vault group id back into its topic and vault id (null for other groups). */
-export function parseVaultKeyGroup(group: KeyGroupId): { readonly topic: string; readonly vaultId: string } | null {
-  if (!group.startsWith('vault:')) return null
-  const parts = group.slice('vault:'.length).split(':')
-  if (parts.length !== 2) return null
-  return { topic: decodeURIComponent(parts[0]!), vaultId: decodeURIComponent(parts[1]!) }
+/** Parse a key-store slot back into its registry and group id (null for the TreeKEM seed cache). */
+export function parseKeyGroupSlot(slot: KeyGroupId): { readonly registry: string; readonly group: string } | null {
+  if (slot === TREE_SEED_GROUP) return null
+  const at = slot.indexOf(':')
+  return at < 0 ? { registry: KEYS_REGISTRY, group: slot } : { registry: slot.slice(0, at), group: slot.slice(at + 1) }
 }
 
 /**

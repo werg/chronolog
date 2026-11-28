@@ -99,7 +99,7 @@ describe('protocol v2 codecs', () => {
     expect(bytesToHex(encryptedEnvelopeDigest(env0))).not.toBe(bytesToHex(encryptedEnvelopeDigest(env1)))
   })
 
-  it('has one envelope AEAD suite: only 24-byte HKDF salts, no suite field, ring bound into the AAD', () => {
+  it('has one envelope AEAD suite: only 24-byte HKDF salts, no suite field, key group bound into the AAD', () => {
     const logId = new Uint8Array(32).fill(3)
     const opId = new Uint8Array(32).fill(4)
     const author = new Uint8Array(32).fill(5)
@@ -110,10 +110,20 @@ describe('protocol v2 codecs', () => {
     const map = assertCanonicalCbor(encodeEncryptedEnvelope(env), DEFAULT_DECODE_LIMITS) as Map<CborMapKey, CborValue>
     map.set(8n, 'hkdf-aes-256-gcm')
     expect(() => decodeEncryptedEnvelope(encodeCanonicalCbor(map))).toThrow()
-    const ringed = { ...env, ring: 'team', mailboxTag: new Uint8Array(64).fill(9) }
-    expect(decodeEncryptedEnvelope(encodeEncryptedEnvelope(ringed))).toEqual(ringed)
-    expect(bytesToHex(envelopeAad(logId, opId, author, 'default'))).not.toBe(bytesToHex(envelopeAad(logId, opId, author, 'team')))
+    const group = 'ab'.repeat(32)
+    const grouped = { ...env, group, mailboxTag: new Uint8Array(64).fill(9) }
+    expect(decodeEncryptedEnvelope(encodeEncryptedEnvelope(grouped))).toEqual(grouped)
+    // The group travels as an opaque 32-byte id; readable labels are not valid group ids.
+    const groupMap = assertCanonicalCbor(encodeEncryptedEnvelope(grouped), DEFAULT_DECODE_LIMITS) as Map<CborMapKey, CborValue>
+    expect(groupMap.get(7n)).toBeInstanceOf(Uint8Array)
+    expect(() => encodeEncryptedEnvelope({ ...env, group: 'team' })).toThrow()
+    groupMap.set(7n, 'team')
+    expect(() => decodeEncryptedEnvelope(encodeCanonicalCbor(groupMap))).toThrow()
+    // The default group is the omitted field.
+    expect(decodeEncryptedEnvelope(encodeEncryptedEnvelope({ ...env, group: 'default' })).group).toBeUndefined()
+    expect(bytesToHex(envelopeAad(logId, opId, author, 'default'))).not.toBe(bytesToHex(envelopeAad(logId, opId, author, group)))
     expect(() => envelopeAad(logId, opId, author, '')).toThrow()
+    expect(() => envelopeAad(logId, opId, author, 'team')).toThrow()
   })
 
   it('rejects non-JSON / non-finite / -0 values cleanly', () => {

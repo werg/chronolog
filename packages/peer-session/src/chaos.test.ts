@@ -135,7 +135,7 @@ describe('Chronolog v2 Multi-Replica Chaos Suite', () => {
         updates: [{
           topic: '$keys',
           input: {
-            action: 'rotateEpoch',
+            action: 'rotateGroupEpoch',
             epoch: 0,
             keyCommitment: epochKeyCommitment(epoch0),
             boxes: epoch0Boxes,

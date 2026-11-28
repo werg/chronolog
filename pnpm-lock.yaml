@@ -209,6 +209,9 @@ importers:
       '@chronolog/canonical':
         specifier: workspace:*
         version: link:../canonical
+      '@chronolog/protocol':
+        specifier: workspace:*
+        version: link:../protocol
 
   packages/sqlite-cas:
     dependencies:

@@ -13,10 +13,12 @@ export const HASH_DOMAINS = Object.freeze({
   genesis: 'chronolog/genesis/v1',
   op: 'chronolog/op/v1',
   envelope: 'chronolog/envelope/v1',
-  state: 'chronolog/state/v3',
+  state: 'chronolog/state/v4',
+  partitionState: 'chronolog/partition-state/v1',
   topic: 'chronolog/topic/v1',
   cas: 'chronolog/cas/v1',
-  history: 'chronolog/history/v1',
+  history: 'chronolog/history/v2',
+  partitionHistory: 'chronolog/partition-history/v1',
   revision: 'chronolog/revision/v1',
 } as const)
 

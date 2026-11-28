@@ -252,13 +252,13 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
           imports: { ...stdFull, '@app/priv': `cas:sha256-${privHash}` },
           topics: {
             $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
-            $keys: { module: 'chronolog/keys', export: 'hpkeEpochs' },
+            $keys: { module: 'chronolog/groups', export: 'keyGroups' },
             $publications: { module: 'chronolog/publications', export: 'signedReleases' },
             priv: { module: '@app/priv' },
           },
         },
         $admission: { members: [{ publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true }] },
-        $keys: { currentEpoch: -1, epochs: {} },
+        $keys: { groups: { default: { currentEpoch: -1, epochs: {} } } },
         $publications: { revision: 0, current: null, history: [] },
         priv: 0,
       },
@@ -351,6 +351,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
 
     // Capture checkpoint at op2Fail and copy CAS chunks to cas2
     const cpRev = full.revision('local')
+    const cpDigests = full.historyDigests
     const cpSeenOpsRoot = full.seenOpsRoot // committed lazily; included in gcRoots() once computed
     for (const h of full.gcRoots()) {
       const raw = await cas1.getRaw(h, 'any')
@@ -370,6 +371,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
       topics: cpTopics,
       seenOpsRoot: cpSeenOpsRoot,
       historyDigest: cpRev.historyDigest,
+      historyDigests: cpDigests,
       stateRoot: cpRev.stateRoot,
     })
     const fastFinal = await fast.materialize([op3Reuse, op4Ok])

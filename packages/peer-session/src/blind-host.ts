@@ -202,6 +202,12 @@ export interface ReplayBlindHostOptions {
 export interface BlindHostControlResult {
   readonly stateRoot: string
   readonly historyDigest: string
+  /**
+   * The public partition's state root and rolling history digest. Every full replica of the same
+   * public facts reports the identical `partitionRoots().public` (CRDT contract §4), whatever key
+   * groups it decrypts; blind hosts hold no other partition.
+   */
+  readonly publicPartition: { readonly stateRoot: string | null; readonly historyDigest: string | null }
   readonly topics: Readonly<Record<string, JsonValue>>
   readonly outcomes: readonly KernelOperationOutcome[]
   readonly pendingDependencies: readonly string[]
@@ -211,7 +217,7 @@ export interface BlindHostControlResult {
   readonly admission: AdmissionDecision
   readonly finalizedTopics: Readonly<Record<string, JsonValue>> | null
   readonly referencedCasHashes: ReadonlySet<string>
-  /** Per-ring per-epoch Ed25519 mailbox verification keys from `$keys` (`{ default: { '0': hex }, ... }`). */
+  /** Per-key-group per-epoch Ed25519 mailbox verification keys from `$keys` (`{ default: { '0': hex }, <groupId>: {...} }`). */
   readonly mailboxVerifyKeys: Readonly<Record<string, Readonly<Record<string, string>>>>
   /**
    * Committed idempotency-set root of the replayed public history, as a blind host puts it in
@@ -299,13 +305,13 @@ export async function replayBlindHostControl(options: ReplayBlindHostOptions): P
       const q = await kernel.query('$keys', { kind: 'mailboxKeys' })
       if (q !== null && typeof q === 'object' && !Array.isArray(q)) {
         const cleaned: Record<string, Record<string, string>> = {}
-        for (const [ring, epochs] of Object.entries(q as Record<string, unknown>)) {
+        for (const [group, epochs] of Object.entries(q as Record<string, unknown>)) {
           if (epochs !== null && typeof epochs === 'object' && !Array.isArray(epochs)) {
             const epMap: Record<string, string> = {}
             for (const [ep, keyHex] of Object.entries(epochs as Record<string, unknown>)) {
               if (typeof keyHex === 'string' && HEX32.test(keyHex)) epMap[ep] = keyHex
             }
-            cleaned[ring] = epMap
+            cleaned[group] = epMap
           }
         }
         mailboxVerifyKeys = cleaned
@@ -324,10 +330,12 @@ export async function replayBlindHostControl(options: ReplayBlindHostOptions): P
       }
     } catch { /* custom $admission without schedule query */ }
     const seenOpsRoot = await kernel.commitSeenOpsRoot()
+    const publicPartition = kernel.partitionRoots().public ?? { stateRoot: null, historyDigest: null }
 
     return {
       stateRoot: snap.stateRoot,
       historyDigest: snap.historyDigest,
+      publicPartition,
       seenOpsRoot,
       admissionSchedule,
       topics: snap.topics,

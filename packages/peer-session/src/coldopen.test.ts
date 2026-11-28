@@ -69,7 +69,7 @@ describe('cold open and snapshot bootstrap', () => {
   it('round-trips the binary materialized cache', () => {
     const cache = {
       v: 2 as const, logId: 'ab'.repeat(32), blindHostMode: false, topics: { kv: { a: 1, b: [true, null, 'x'] } },
-      seenOpsRoot: 'cd'.repeat(32), historyDigest: 'ef'.repeat(32), stateRoot: '01'.repeat(32),
+      seenOpsRoot: 'cd'.repeat(32), historyDigest: 'ef'.repeat(32), historyDigests: { public: 'ef'.repeat(32) }, stateRoot: '01'.repeat(32),
       frontierOpIds: ['02'.repeat(32)], frontierMaxTimestampMs: 7n, orderOpIds: ['03'.repeat(32)],
       outcomes: [{
         opId: '03'.repeat(32), author: '04'.repeat(32), operationId: 'op-1', authorTimestampMs: 9n, visibility: 'encrypted' as const,

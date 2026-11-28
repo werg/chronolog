@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { MemoryBytesStore } from '@chronolog/records'
+import { computeCasHash, MemoryBytesStore } from '@chronolog/records'
 import {
   createApplicationSession,
   createLogGenesis,
@@ -127,6 +127,62 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
       expect(res2.rounds).toBe(1)
       expect(res2.pushed).toBe(0)
       expect(res2.pulled).toBe(0)
+    } finally {
+      await srv.close()
+    }
+  })
+
+  it('re-sends CAS nodes and facts a store refuses as retryable, and reports permanent refusals instead of dropping them', async () => {
+    const serverFacts = new Map<string, Uint8Array>()
+    const serverCas = new Map<string, Uint8Array>()
+    const node = (label: string) => { const bytes = utf8(`cas:${label}`); return { hash: computeCasHash(bytes, []), bytes } }
+    const quota = node('quota'), denied = node('denied'), fine = node('fine')
+    const fact = (label: string) => { const bytes = utf8(`fact:${label}`); return { id: bytesToHex(sha256Sync(bytes)), bytes } }
+    const busy = fact('busy'), forbidden = fact('forbidden'), plain = fact('plain')
+    let quotaRefusals = 1, busyRefusals = 1
+    const casBatches: string[][] = []
+    const store: BlindSyncStore = {
+      listIds: () => Promise.resolve([...serverFacts.keys()]),
+      getFacts: (_scope, ids) => Promise.resolve(ids.flatMap(id => serverFacts.has(id) ? [{ id, bytes: serverFacts.get(id)! }] : [])),
+      putFacts(_scope, items, casPush) {
+        casBatches.push(casPush.map(n => n.hash))
+        const rejected: { id: string; code: string; retryable?: boolean }[] = []
+        const casRejected: { hash: string; code: string; retryable?: boolean }[] = []
+        let accepted = 0
+        for (const item of items) {
+          if (item.id === forbidden.id) { rejected.push({ id: item.id, code: 'not_authorized' }); continue }
+          if (item.id === busy.id && busyRefusals-- > 0) { rejected.push({ id: item.id, code: 'quota', retryable: true }); continue }
+          serverFacts.set(item.id, item.bytes); accepted++
+        }
+        for (const n of casPush) {
+          if (n.hash === denied.hash) { casRejected.push({ hash: n.hash, code: 'not_authorized' }); continue }
+          if (n.hash === quota.hash && quotaRefusals-- > 0) { casRejected.push({ hash: n.hash, code: 'quota', retryable: true }); continue }
+          serverCas.set(n.hash, n.bytes)
+        }
+        return Promise.resolve({ accepted, rejected, casRejected })
+      },
+    }
+    const srv = await startWebServer(createHttpSyncHandler({ store }))
+    try {
+      const client = createHttpSyncClient(srv.baseUrl, { retryDelayMs: 1 })
+      const local = new Map([busy, forbidden, plain].map(f => [f.id, f.bytes]))
+      const ids = new FactIdSet()
+      for (const id of local.keys()) ids.add(id)
+      const res = await client.reconcile('control', {
+        ids,
+        casPush: [quota, denied, fine].map(n => ({ hash: n.hash, bytes: n.bytes })),
+        getFacts: want => Promise.resolve(want.filter(id => local.has(id)).map(id => ({ id, bytes: local.get(id)! }))),
+        onReceive: () => Promise.resolve([]),
+      })
+      // The retryable refusals were re-sent and landed; the permanent ones are surfaced.
+      expect([...serverCas.keys()].sort()).toEqual([quota.hash, fine.hash].sort())
+      expect(serverFacts.has(busy.id) && serverFacts.has(plain.id)).toBe(true)
+      expect(res.casRejected).toEqual([{ hash: denied.hash, code: 'not_authorized' }])
+      expect(res.rejected).toEqual([{ id: forbidden.id, code: 'not_authorized' }])
+      expect(res.converged).toBe(false)
+      // The quota-refused node was re-sent alone, and the permanently refused one never again.
+      expect(casBatches.filter(batch => batch.includes(quota.hash))).toHaveLength(2)
+      expect(casBatches.filter(batch => batch.includes(denied.hash))).toHaveLength(1)
     } finally {
       await srv.close()
     }

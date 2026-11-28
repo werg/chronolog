@@ -21,7 +21,7 @@ function op(
   operationId: string,
   ts: bigint,
   updates: readonly TopicUpdate[],
-  extra: { readonly visibility?: 'public' | 'encrypted'; readonly ring?: string; readonly epoch?: number; readonly assumptions?: OperationAssumptionsConfig } = {},
+  extra: { readonly visibility?: 'public' | 'encrypted'; readonly group?: string; readonly epoch?: number; readonly assumptions?: OperationAssumptionsConfig } = {},
 ): KernelOperationInput {
   const core: OperationCore = {
     version: 1,
@@ -37,7 +37,7 @@ function op(
   return {
     opId: operationIdDigest(core),
     core,
-    ...(extra.ring === undefined ? {} : { ring: extra.ring }),
+    ...(extra.group === undefined ? {} : { group: extra.group }),
     ...(extra.epoch === undefined ? {} : { epoch: extra.epoch }),
   }
 }
@@ -181,7 +181,9 @@ describe('TopicKernel consensus determinism', () => {
     expect(kernel.topic('note')).toBe('conflict')
   })
 
-  it('scopes topics, outcomes and last-op ids to the op key ring so results never depend on decryptable rings', async () => {
+  const X = 'ab'.repeat(32)
+
+  it('scopes topics, outcomes and last-op ids to the op key group so results never depend on decryptable groups', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const set = await put(cas, SET_MODULE)
     const mirror = await put(cas, `export default {
@@ -194,47 +196,108 @@ describe('TopicKernel consensus determinism', () => {
         } };
       },
     };`)
-    const bindings = { $reducers: { module: set }, $keys: { module: set }, secret: { module: set }, mirror: { module: mirror } }
-    const g = genesis({ $keys: { topicRings: { secret: 'x' } } }, {}, bindings, true)
-    const withRing = new TopicKernel({ genesis: g, cas })
-    const withoutRing = new TopicKernel({ genesis: g, cas })
-    const secretOp = op(withRing, 's1', 10n, [{ topic: 'secret', input: 'classified' }], { visibility: 'encrypted', ring: 'x' })
+    const bindings = { $reducers: { module: set }, $keys: { module: set }, secret: { module: set, group: X }, mirror: { module: mirror } }
+    const g = genesis({}, {}, bindings, true)
+    const withGroup = new TopicKernel({ genesis: g, cas })
+    const withoutGroup = new TopicKernel({ genesis: g, cas })
+    const blind = new TopicKernel({ genesis: g, cas, blindHostMode: true })
+    const secretOp = op(withGroup, 's1', 10n, [{ topic: 'secret', input: 'classified' }], { visibility: 'encrypted', group: X })
     const secretOpId = bytesToHex(secretOp.opId)
-    const mirrorOp = op(withRing, 'm1', 20n, [{ topic: 'mirror', input: { secretOp: secretOpId } }], { visibility: 'encrypted' })
-    const a = await withRing.materialize([secretOp, mirrorOp])
-    const b = await withoutRing.materialize([mirrorOp])
+    const mirrorOp = op(withGroup, 'm1', 20n, [{ topic: 'mirror', input: { secretOp: secretOpId } }], { visibility: 'encrypted' })
+    const a = await withGroup.materialize([secretOp, mirrorOp])
+    const b = await withoutGroup.materialize([mirrorOp])
     expect(a.outcomes.map(o => o.outcome)).toEqual(['accepted', 'accepted'])
     expect(b.outcomes.map(o => o.outcome)).toEqual(['accepted'])
-    expect(withRing.topic('mirror')).toEqual({ secret: null, secretLast: null, secretOutcome: null, authorLast: null })
-    expect(withRing.topic('mirror')).toEqual(withoutRing.topic('mirror'))
-    expect(withRing.topicHash('mirror')).toBe(withoutRing.topicHash('mirror'))
-    // Ring-scoped author history: the default-ring view excludes the ring-x op, the x view includes it.
-    expect(withRing.authorLastOpId(ALICE_HEX)).toBe(bytesToHex(mirrorOp.opId))
-    expect(withRing.authorLastOpId(ALICE_HEX, { ring: 'x' })).toBe(secretOpId)
-    // A public op supersedes ring-scoped history for every ring.
-    const pub = op(withRing, 'p1', 30n, [{ topic: '$keys', input: { topicRings: { secret: 'x' } } }])
-    await withRing.materialize([secretOp, mirrorOp, pub])
-    expect(withRing.authorLastOpId(ALICE_HEX, { ring: 'x' })).toBe(bytesToHex(pub.opId))
-    // Assumptions on a foreign-ring topic fail closed.
-    const peek = op(withRing, 'peek', 40n, [{ topic: 'mirror', input: { secretOp: secretOpId } }], {
+    expect(withGroup.topic('mirror')).toEqual({ secret: null, secretLast: null, secretOutcome: null, authorLast: null })
+    expect(withGroup.topic('mirror')).toEqual(withoutGroup.topic('mirror'))
+    expect(withGroup.topicHash('mirror')).toBe(withoutGroup.topicHash('mirror'))
+    // Group-scoped author history: the default-group view excludes the group-X op, the X view includes it.
+    expect(withGroup.authorLastOpId(ALICE_HEX)).toBe(bytesToHex(mirrorOp.opId))
+    expect(withGroup.authorLastOpId(ALICE_HEX, { group: X })).toBe(secretOpId)
+    // A public op supersedes group-scoped history for every group.
+    const pub = op(withGroup, 'p1', 30n, [{ topic: '$keys', input: { groups: {} } }])
+    await withGroup.materialize([secretOp, mirrorOp, pub])
+    await withoutGroup.materialize([mirrorOp, pub])
+    await blind.materialize([secretOp, mirrorOp, pub])
+    expect(withGroup.authorLastOpId(ALICE_HEX, { group: X })).toBe(bytesToHex(pub.opId))
+    // Partition digests: every partition a replica holds matches every other replica that holds it.
+    const full = withGroup.partitionRoots(), partial = withoutGroup.partitionRoots(), host = blind.partitionRoots()
+    expect(Object.keys(full).sort()).toEqual(['default', 'public', X].sort())
+    expect(Object.keys(partial).sort()).toEqual(['default', 'public'])
+    expect(Object.keys(host)).toEqual(['public'])
+    expect(partial.public).toEqual(full.public)
+    expect(host.public).toEqual(full.public)
+    expect(partial.default).toEqual(full.default)
+    expect(withGroup.historyDigests).toEqual(Object.fromEntries(Object.entries(full).map(([p, r]) => [p, r.historyDigest])))
+    expect(withGroup.revision().stateRoot).not.toBe(withoutGroup.revision().stateRoot)
+    // Assumptions on a foreign-group topic fail closed.
+    const peek = op(withGroup, 'peek', 40n, [{ topic: 'mirror', input: { secretOp: secretOpId } }], {
       visibility: 'encrypted',
       assumptions: { checks: [{ kind: 'topic_revision', topic: 'secret', lastOpId: secretOpId }] },
     })
-    const c = await withRing.materialize([secretOp, mirrorOp, pub, peek])
-    expect(c.outcomes.at(-1)!.rejectionCode).toBe('ring:foreign_assumption')
+    const c = await withGroup.materialize([secretOp, mirrorOp, pub, peek])
+    expect(c.outcomes.at(-1)!.rejectionCode).toBe('group:foreign_assumption')
+    // Writing a topic of another group fails closed, in either direction.
+    const wrongWay = op(withGroup, 'w1', 50n, [{ topic: 'secret', input: 'leak' }], { visibility: 'encrypted' })
+    const intoDefault = op(withGroup, 'w2', 60n, [{ topic: 'mirror', input: {} }], { visibility: 'encrypted', group: X })
+    const d = await withGroup.materialize([secretOp, mirrorOp, pub, peek, wrongWay, intoDefault])
+    expect(d.outcomes.slice(-2).map(o => o.rejectionCode)).toEqual(['group:mismatch', 'group:mismatch'])
   })
 
-  it('enforces $keys.policy.maxOpsPerEpoch per (ring, epoch) in canonical order, independent of arrival', async () => {
+  it('keeps group bindings immutable and private path seals inside their group partition', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const set = await put(cas, SET_MODULE)
-    const bindings = { $reducers: { module: set }, $keys: { module: set }, note: { module: set }, secret: { module: set } }
-    const g = genesis({ $keys: { policy: { maxOpsPerEpoch: 2 }, topicRings: { secret: 'x' } } }, {}, bindings, true)
+    const bindings = {
+      $reducers: { module: set },
+      $seals: { module: set },
+      secret: { module: set, group: X },
+      note: { module: set },
+      [`chronolog.seals.${X}`]: { module: set, group: X },
+    }
+    const g = genesis({}, {}, bindings, true)
     const k = new TopicKernel({ genesis: g, cas })
-    const enc = (id: string, ts: bigint, epoch: number | undefined, topic = 'note', ring?: string) =>
-      op(k, id, ts, [{ topic, input: id }], { visibility: 'encrypted', ...(epoch === undefined ? {} : { epoch }), ...(ring === undefined ? {} : { ring }) })
+    const reducers = k.topic('$reducers') as { readonly topics: Record<string, JsonValue> }
+    const withTopics = (topics: Record<string, JsonValue>): JsonValue => ({ ...(k.topic('$reducers') as Record<string, JsonValue>), topics })
+    const moved = op(k, 'r1', 10n, [{ topic: '$reducers', input: withTopics({ ...reducers.topics, secret: { module: set } }) }])
+    const { note: _dropped, ...withoutNote } = reducers.topics
+    const dropped = op(k, 'r2', 11n, [{ topic: '$reducers', input: withTopics(withoutNote) }])
+    const sealsElsewhere = op(k, 'r3', 12n, [{ topic: '$reducers', input: withTopics({ ...reducers.topics, 'chronolog.seals.default': { module: set, group: X } }) }])
+    const added = op(k, 'r4', 13n, [{ topic: '$reducers', input: withTopics({ ...reducers.topics, fresh: { module: set, group: X } }) }])
+    const publicPath = op(k, 's1', 14n, [{ topic: '$seals', input: { paths: { secret: { a: 'frozen' } } } }])
+    const controlPath = op(k, 's2', 15n, [{ topic: '$seals', input: { paths: { $keys: { a: 'frozen' } } } }])
+    const writeA = op(k, 'w1', 20n, [{ topic: 'secret', input: { a: 1 } }], { visibility: 'encrypted', group: X })
+    const seal = op(k, 'p1', 21n, [{ topic: `chronolog.seals.${X}`, input: { paths: { secret: { a: 'frozen' } } } }], { visibility: 'encrypted', group: X })
+    const sealForeign = op(k, 'p2', 22n, [{ topic: `chronolog.seals.${X}`, input: { paths: { secret: { a: 'frozen' }, note: { a: 'frozen' } } } }], { visibility: 'encrypted', group: X })
+    const breakSeal = op(k, 'w2', 23n, [{ topic: 'secret', input: { a: 2 } }], { visibility: 'encrypted', group: X })
+    const weaken = op(k, 'p3', 24n, [{ topic: `chronolog.seals.${X}`, input: { paths: {} } }], { visibility: 'encrypted', group: X })
+    const res = await k.materialize([moved, dropped, sealsElsewhere, added, publicPath, controlPath, writeA, seal, sealForeign, breakSeal, weaken])
+    expect(res.outcomes.map(o => [o.operationId, o.rejectionCode])).toEqual([
+      ['r1', 'reducers:group_binding_immutable'],
+      ['r2', 'reducers:group_binding_immutable'],
+      ['r3', 'reducers:private_seals_group_mismatch'],
+      ['r4', null],
+      ['s1', 'seal:private_path_public'],
+      ['s2', null],
+      ['w1', null],
+      ['p1', null],
+      ['p2', 'seal:private_path_foreign_group'],
+      ['w2', 'seal:path_frozen'],
+      ['p3', 'seal:cannot_weaken'],
+    ])
+    expect(k.topic('secret')).toEqual({ a: 1 })
+  })
+
+  it('enforces per-group policy.maxOpsPerEpoch per (group, epoch) in canonical order, independent of arrival', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const set = await put(cas, SET_MODULE)
+    const bindings = { $reducers: { module: set }, $keys: { module: set }, note: { module: set }, secret: { module: set, group: X } }
+    const g = genesis({ $keys: { groups: { default: { policy: { maxOpsPerEpoch: 2 } }, [X]: { policy: {} } } } }, {}, bindings, true)
+    const k = new TopicKernel({ genesis: g, cas })
+    const enc = (id: string, ts: bigint, epoch: number | undefined, topic = 'note', group?: string) =>
+      op(k, id, ts, [{ topic, input: id }], { visibility: 'encrypted', ...(epoch === undefined ? {} : { epoch }), ...(group === undefined ? {} : { group }) })
     const e0a = enc('e0a', 10n, 0), e0b = enc('e0b', 20n, 0), e0c = enc('e0c', 30n, 0)
     const e1a = enc('e1a', 40n, 1)
-    const x0a = enc('x0a', 50n, 0, 'secret', 'x')
+    const x0a = enc('x0a', 50n, 0, 'secret', X)
     const noEpoch = enc('none', 60n, undefined)
 
     const res = await k.materialize([noEpoch, x0a, e1a, e0c, e0b, e0a])

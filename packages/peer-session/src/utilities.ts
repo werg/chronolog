@@ -6,7 +6,7 @@ import {
   tryParseCasRef,
   type CasPartition,
 } from '@chronolog/records'
-import { isControlTopic, type JsonValue, type TopicBinding } from '@chronolog/protocol'
+import { isApplicationTopic, isControlTopic, type JsonValue, type TopicBinding } from '@chronolog/protocol'
 
 const HEX32 = /^[0-9a-f]{64}$/u
 
@@ -256,7 +256,7 @@ export function attachCasPinner(
     running = true
     try {
       const reducers = session.topic('$reducers') as { readonly topics?: Readonly<Record<string, unknown>> } | undefined
-      const topicNames = options.topics ?? Object.keys(reducers?.topics ?? {}).filter(t => !isControlTopic(t))
+      const topicNames = options.topics ?? Object.keys(reducers?.topics ?? {}).filter(isApplicationTopic)
       const refs: string[] = []
       for (const name of topicNames) {
         const state = session.topic(name)

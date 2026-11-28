@@ -38,7 +38,10 @@ export interface KernelMaterializedCache {
   readonly blindHostMode: boolean
   readonly topics: Readonly<Record<string, JsonValue>>
   readonly seenOpsRoot: string
+  /** Combined history digest: the commitment over `historyDigests` (CRDT contract §4). */
   readonly historyDigest: string
+  /** Rolling history digest per partition (`public`, `default`, or an opaque key-group id). */
+  readonly historyDigests: Readonly<Record<string, string>>
   readonly stateRoot: string
   readonly frontierOpIds: readonly string[]
   readonly frontierMaxTimestampMs: bigint
@@ -49,12 +52,12 @@ export interface KernelMaterializedCache {
   /** Last accepted op per author (and public-only per author on private logs) for causal-chain checks. */
   readonly authorLastOpIds?: Readonly<Record<string, string>>
   readonly publicAuthorLastOpIds?: Readonly<Record<string, string>>
-  /** Private logs: accepted encrypted ops per `${ring}:${epoch}` (`$keys.policy.maxOpsPerEpoch`). */
+  /** Private logs: accepted encrypted ops per `${group}:${epoch}` (per-group `policy.maxOpsPerEpoch`). */
   readonly epochOpCounts?: Readonly<Record<string, number>>
 }
 
 const MAGIC = 0x434c4d43 // 'CLMC'
-const FORMAT = 2
+const FORMAT = 3
 
 const F_ENCRYPTED = 1
 const F_REJECTED = 2
@@ -88,6 +91,7 @@ export function encodeMaterializedCache(cache: KernelMaterializedCache): Uint8Ar
     topics: cache.topics,
     seenOpsRoot: cache.seenOpsRoot,
     historyDigest: cache.historyDigest,
+    historyDigests: cache.historyDigests,
     stateRoot: cache.stateRoot,
     frontierMaxTimestampMs: cache.frontierMaxTimestampMs.toString(),
     topicLastOpIds: cache.topicLastOpIds,
@@ -126,7 +130,7 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
     const headerLen = view.getUint32(at); at += 4
     const header = JSON.parse(text.decode(bytes.subarray(at, at + headerLen))) as {
       logId: string; blindHostMode: boolean; topics: Record<string, JsonValue>; seenOpsRoot: string
-      historyDigest: string; stateRoot: string; frontierMaxTimestampMs: string
+      historyDigest: string; historyDigests: Record<string, string>; stateRoot: string; frontierMaxTimestampMs: string
       topicLastOpIds: Record<string, string>; authorLastOpIds?: Record<string, string>; publicAuthorLastOpIds?: Record<string, string>
       epochOpCounts?: Record<string, number>; authors: string[]
     }
@@ -169,6 +173,7 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
       topics: header.topics,
       seenOpsRoot: header.seenOpsRoot,
       historyDigest: header.historyDigest,
+      historyDigests: header.historyDigests,
       stateRoot: header.stateRoot,
       frontierOpIds,
       frontierMaxTimestampMs: BigInt(header.frontierMaxTimestampMs),

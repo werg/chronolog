@@ -28,7 +28,15 @@ import {
   type ChronologPackageNode,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { FuelExhaustedError, FuelMeter, HOST_CALL_FUEL, hostBytesFuel, WASM_BUILTIN_ID, WasmSandbox } from './wasm-sandbox.js'
+import {
+  FuelExhaustedError,
+  FuelMeter,
+  HOST_CALL_FUEL,
+  hostBytesFuel,
+  isHostStackOverflow,
+  WASM_BUILTIN_ID,
+  WasmSandbox,
+} from './wasm-sandbox.js'
 
 export const QUICKJS_RUNTIME_ID = 'quickjs-ng@0.32.0'
 export const CRYPTO_BUILTIN_ID = 'crypto@2'
@@ -45,6 +53,28 @@ export class MissingDependencyError extends Error {
     this.name = 'MissingDependencyError'
   }
 }
+
+/**
+ * Deterministic QuickJS stack budget (bytes) of a top-level invocation, and of each nested
+ * `ctx.query()` / `ctx.mountQuery()` runtime (at most 4 deep).
+ *
+ * QuickJS checks this limit against the Emscripten shadow stack inside its own linear memory, whose
+ * consumption is a pure function of the pinned `quickjs-ng` binary and the executed code, so the
+ * resulting `RangeError: Maximum call stack size exceeded` is thrown at exactly the same point on
+ * every engine. It is therefore deterministic even when a reducer catches it. What is *not*
+ * deterministic is the host engine's native stack, which the same frames also consume (by an
+ * engine/tier-dependent amount): measured on V8 (~1 MiB stack), native use per shadow-stack byte is
+ * ~2x for plain JS recursion and up to ~10-15x for C-recursive builtins (`JSON.stringify`/`parse`,
+ * `Array.prototype.join`, the parser behind `eval`). The budget (32 KiB + 4 x 8 KiB nested) keeps
+ * the shadow limit ahead of the native one with margin for every such path (~180 plain JS frames at
+ * the top level). Should a host engine still overflow natively, the invocation ends uncatchably as
+ * `vm:stack_exhausted` and the (then corrupted) QuickJS instance is discarded.
+ */
+export const QUICKJS_STACK_BYTES = 32 * 1024
+export const QUICKJS_NESTED_STACK_BYTES = 8 * 1024
+
+/** Matches QuickJS's own stack-limit errors (call recursion, parser, regexp compiler). */
+const QUICKJS_STACK_ERROR = /^(?:Maximum call stack size exceeded|stack overflow)$/u
 
 /**
  * Local (non-consensus) wall-clock watchdog fired. Only raised for invocations marked `local: true`
@@ -214,45 +244,58 @@ export type ReducerInvocationResult =
   | { readonly ok: false; readonly code: string; readonly detail?: string }
 
 const CRYPTO_MODULE_SHIM = `
-export function sha256(input) { return globalThis.__chronologHost.sha256(input); }
-export function hmacSha256(keyHex, message) { return globalThis.__chronologHost.hmacSha256(keyHex, message); }
-export function verifyEd25519(pubKeyHex, message, sigHex) { return globalThis.__chronologHost.verifyEd25519(pubKeyHex, message, sigHex); }
-export function verifyP256(pubKeyHex, message, sigHex, format) { return globalThis.__chronologHost.verifyP256(pubKeyHex, message, sigHex, String(format)); }
-export function canonicalJson(value) { return globalThis.__chronologHost.canonicalJson(value); }
+const _h = globalThis.__chronologHost;
+const _sha256 = _h.sha256, _hmacSha256 = _h.hmacSha256, _verifyEd25519 = _h.verifyEd25519, _verifyP256 = _h.verifyP256, _canonicalJson = _h.canonicalJson, _Str = String;
+delete _h.sha256; delete _h.hmacSha256; delete _h.verifyEd25519; delete _h.verifyP256; delete _h.canonicalJson;
+export function sha256(input) { return _sha256(input); }
+export function hmacSha256(keyHex, message) { return _hmacSha256(keyHex, message); }
+export function verifyEd25519(pubKeyHex, message, sigHex) { return _verifyEd25519(pubKeyHex, message, sigHex); }
+export function verifyP256(pubKeyHex, message, sigHex, format) { return _verifyP256(pubKeyHex, message, sigHex, _Str(format)); }
+export function canonicalJson(value) { return _canonicalJson(value); }
 `
 
 const CAS_MODULE_SHIM = `
-export function put(bytes, links = []) { return globalThis.__chronologHost.casPut(bytes, links); }
-export function get(hash) { return globalThis.__chronologHost.casGet(hash); }
+const _h = globalThis.__chronologHost;
+const _casPut = _h.casPut, _casGet = _h.casGet;
+delete _h.casPut; delete _h.casGet;
+export function put(bytes, links = []) { return _casPut(bytes, links); }
+export function get(hash) { return _casGet(hash); }
 `
 
 const WASM_MODULE_SHIM = `
+const _h = globalThis.__chronologHost;
+const _wasmInvoke = _h.wasmInvoke, _wasmInvokeJson = _h.wasmInvokeJson, _parse = JSON.parse, _stringify = JSON.stringify, _Str = String;
+delete _h.wasmInvoke; delete _h.wasmInvokeJson;
 export function invoke(wasmHashOrRef, exportName, args = []) {
-  return JSON.parse(globalThis.__chronologHost.wasmInvoke(String(wasmHashOrRef), String(exportName), JSON.stringify(args ?? [])));
+  return _parse(_wasmInvoke(_Str(wasmHashOrRef), _Str(exportName), _stringify(args ?? [])));
 }
 export function invokeJson(wasmHashOrRef, exportName, input = null) {
-  return JSON.parse(globalThis.__chronologHost.wasmInvokeJson(String(wasmHashOrRef), String(exportName), JSON.stringify(input === undefined ? null : input)));
+  return _parse(_wasmInvokeJson(_Str(wasmHashOrRef), _Str(exportName), _stringify(input === undefined ? null : input)));
 }
 `
 
 const SQLITE_MODULE_SHIM = `
+const _h = globalThis.__chronologHost;
+const _sqlOpen = _h.sqlOpen, _sqlExec = _h.sqlExec, _sqlQuery = _h.sqlQuery, _sqlValidateExpr = _h.sqlValidateExpr, _sqlCommit = _h.sqlCommit, _sqlClose = _h.sqlClose;
+const _parse = JSON.parse, _stringify = JSON.stringify, _Str = String;
+delete _h.sqlOpen; delete _h.sqlExec; delete _h.sqlQuery; delete _h.sqlValidateExpr; delete _h.sqlCommit; delete _h.sqlClose;
 export function openDb(dbRoot = null) {
-  const handleId = globalThis.__chronologHost.sqlOpen(dbRoot);
+  const handleId = _sqlOpen(dbRoot);
   return {
     exec(sql, params = [], options = {}) {
-      return JSON.parse(globalThis.__chronologHost.sqlExec(handleId, String(sql), JSON.stringify(params ?? []), JSON.stringify(options ?? {})));
+      return _parse(_sqlExec(handleId, _Str(sql), _stringify(params ?? []), _stringify(options ?? {})));
     },
     query(sql, params = []) {
-      return JSON.parse(globalThis.__chronologHost.sqlQuery(handleId, String(sql), JSON.stringify(params ?? [])));
+      return _parse(_sqlQuery(handleId, _Str(sql), _stringify(params ?? [])));
     },
     validateExpr(table, sqlOp, expr) {
-      globalThis.__chronologHost.sqlValidateExpr(handleId, String(table), String(sqlOp), String(expr));
+      _sqlValidateExpr(handleId, _Str(table), _Str(sqlOp), _Str(expr));
     },
     commit() {
-      return globalThis.__chronologHost.sqlCommit(handleId);
+      return _sqlCommit(handleId);
     },
     close() {
-      globalThis.__chronologHost.sqlClose(handleId);
+      _sqlClose(handleId);
     },
   };
 }
@@ -272,14 +315,21 @@ for (const k of ['Intl', 'performance', 'WeakRef', 'FinalizationRegistry']) {
     Object.defineProperty(globalThis, k, { value: undefined, writable: false, configurable: false });
   }
 }
+const _freeze = Object.freeze;
+const _isFrozen = Object.isFrozen;
+const _keys = Object.keys;
+const _getProto = Object.getPrototypeOf;
+const _isArray = Array.isArray;
+const _isFinite = Number.isFinite;
+const _objProto = Object.prototype;
 const __deepFreeze = (val) => {
   if (val === null || typeof val !== 'object') return val;
-  if (Object.isFrozen(val)) return val;
-  Object.freeze(val);
-  if (Array.isArray(val)) {
+  if (_isFrozen(val)) return val;
+  _freeze(val);
+  if (_isArray(val)) {
     for (let i = 0; i < val.length; i++) __deepFreeze(val[i]);
   } else {
-    for (const k of Object.keys(val)) __deepFreeze(val[k]);
+    for (const k of _keys(val)) __deepFreeze(val[k]);
   }
   return val;
 };
@@ -293,30 +343,31 @@ const __reject = (code, detail) => {
 const __assertDeterministicJson = (val, path) => {
   if (val === null || val === undefined || typeof val === 'boolean' || typeof val === 'string') return;
   if (typeof val === 'number') {
-    if (!Number.isFinite(val)) throw new TypeError('INVALID_STATE: Non-finite number at ' + path);
+    if (!_isFinite(val)) throw new TypeError('INVALID_STATE: Non-finite number at ' + path);
     return;
   }
   if (typeof val !== 'object') {
     throw new TypeError('INVALID_STATE: Unsupported value (' + typeof val + ') at ' + path);
   }
-  if (Array.isArray(val)) {
+  if (_isArray(val)) {
     for (let i = 0; i < val.length; i++) {
       if (val[i] === undefined) throw new TypeError('INVALID_STATE: undefined array element at ' + path + '[' + i + ']');
       __assertDeterministicJson(val[i], path + '[' + i + ']');
     }
     return;
   }
-  const proto = Object.getPrototypeOf(val);
-  if (proto !== Object.prototype && proto !== null) {
+  const proto = _getProto(val);
+  if (proto !== _objProto && proto !== null) {
     throw new TypeError('INVALID_STATE: Non-plain object (' + (proto && proto.constructor ? proto.constructor.name : 'Object') + ') at ' + path);
   }
-  for (const k of Object.keys(val)) {
+  for (const k of _keys(val)) {
     __assertDeterministicJson(val[k], path + '.' + k);
   }
 };
-[JSON, JSON.parse, JSON.stringify, String, Object.is,
-  (topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, config, logId) => Object.freeze({ logId, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, config: __deepFreeze(config) }),
-  (out) => { __assertDeterministicJson(out, '$'); return JSON.stringify({ __ok: true, value: out }); },
+const _stringify = JSON.stringify;
+[JSON, JSON.parse, _stringify, String, Object.is,
+  (topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, config, logId) => _freeze({ logId, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, config: __deepFreeze(config) }),
+  (out) => { __assertDeterministicJson(out, '$'); return _stringify({ __ok: true, value: out }); },
   __deepFreeze];
 `
 
@@ -327,9 +378,11 @@ class VmThrow extends Error {
 
 /** Per-invocation entry module name (also what a reducer resolves `__chronolog_entry__` to). */
 const ENTRY_MODULE_NAME = '__chronolog_entry__'
+const VALID_EXPORT_ID = /^[A-Za-z_$][A-Za-z0-9_$]*$/u
 
 /** Entry module: imports the target export and re-exports it as `default` for the host to read. */
 function entryModuleSource(moduleSpecifier: string, exportName: string): string {
+  if (!VALID_EXPORT_ID.test(exportName)) throw new Error(`INVALID_EXPORT_NAME:${exportName}`)
   return exportName === 'default'
     ? `import __target from ${JSON.stringify(moduleSpecifier)};\nexport default __target;`
     : `import { ${exportName} as __target } from ${JSON.stringify(moduleSpecifier)};\nexport default __target;`
@@ -367,6 +420,8 @@ let defaultQuickJsPromise: Promise<QuickJSWASMModule> | null = null
  * it removes a per-kernel instantiation and its 16 MiB initial heap.
  */
 const sharedQuickJs = new WeakMap<WebAssembly.Module, Promise<QuickJSWASMModule>>()
+/** Instances whose state a host-native stack overflow may have corrupted; never handed out again. */
+const retiredQuickJs = new WeakSet<QuickJSWASMModule>()
 
 export async function loadQuickJsModule(wasmModule?: WebAssembly.Module): Promise<QuickJSWASMModule> {
   const syncBase = baseVariant as unknown as QuickJSSyncVariant
@@ -377,7 +432,10 @@ export async function loadQuickJsModule(wasmModule?: WebAssembly.Module): Promis
       sharedQuickJs.set(wasmModule, shared)
       shared.catch(() => sharedQuickJs.delete(wasmModule))
     }
-    return shared
+    const qjs = await shared
+    if (!retiredQuickJs.has(qjs)) return qjs
+    if (sharedQuickJs.get(wasmModule) === shared) sharedQuickJs.delete(wasmModule)
+    return loadQuickJsModule(wasmModule)
   }
   if (defaultQuickJsPromise === null) {
     defaultQuickJsPromise = newQuickJSWASMModuleFromVariant(syncBase).catch(err => {
@@ -385,7 +443,29 @@ export async function loadQuickJsModule(wasmModule?: WebAssembly.Module): Promis
       throw err
     })
   }
-  return defaultQuickJsPromise
+  const current = defaultQuickJsPromise
+  const qjs = await current
+  if (!retiredQuickJs.has(qjs)) return qjs
+  if (defaultQuickJsPromise === current) defaultQuickJsPromise = null
+  return loadQuickJsModule()
+}
+
+/**
+ * Per-invocation-tree stack state shared with nested queries. `exhausted` latches any stack
+ * exhaustion that must end the whole invocation; `corrupted` marks a host-native overflow that
+ * unwound through QuickJS's WASM frames (its runtime state can no longer be trusted or freed).
+ */
+interface StackLatch {
+  exhausted: boolean
+  corrupted: boolean
+}
+
+/** Uncatchable host-level signal that the invocation's stack is exhausted (see `QUICKJS_STACK_BYTES`). */
+class StackExhaustedSignal extends Error {
+  constructor() {
+    super('STACK_EXHAUSTED')
+    this.name = 'StackExhaustedSignal'
+  }
 }
 
 /** Split a bare specifier (e.g. '@scope/pkg/sub' or 'pkg/sub') into package name + export subpath. */
@@ -408,17 +488,19 @@ type DecodedCasModule =
   | { readonly kind: 'source'; readonly text: string }
 
 export class QuickJsSandbox {
-  readonly #wasmPromise: Promise<QuickJSWASMModule>
+  readonly #wasmModule: WebAssembly.Module | undefined
   readonly #sqliteDriver: SqliteBuiltinDriver | undefined
   readonly #watchdogMs: number
-  readonly #runtimePool: (QuickJSRuntime | undefined)[] = []
+  readonly #runtimePool: ({ readonly qjs: QuickJSWASMModule; readonly runtime: QuickJSRuntime } | undefined)[] = []
   /** Nested control-topic query memo: result plus the exact fuel it consumed (re-charged on hit). */
   /** Content-addressed immutable cache: casHash -> parsed chronolog-pkg/v1 manifest or decoded UTF-8 JS source. */
   readonly #moduleCache = new Map<string, DecodedCasModule>()
   readonly #wasmSandbox = new WasmSandbox()
 
   constructor(options: QuickJsSandboxOptions = {}) {
-    this.#wasmPromise = loadQuickJsModule(options.wasmModule)
+    this.#wasmModule = options.wasmModule
+    // Warm the shared instance; invocations resolve it again (a retired instance is replaced).
+    loadQuickJsModule(options.wasmModule).catch(() => { /* surfaced by the first invocation */ })
     this.#sqliteDriver = options.sqliteDriver
     this.#watchdogMs = options.watchdogMs ?? 2_000
   }
@@ -439,7 +521,7 @@ export class QuickJsSandbox {
   dispose(): void {
     this.#disposed = true
     for (let i = 0; i < this.#runtimePool.length; i++) {
-      try { this.#runtimePool[i]?.dispose() } catch { /* ignore */ }
+      try { this.#runtimePool[i]?.runtime.dispose() } catch { /* ignore */ }
       this.#runtimePool[i] = undefined
     }
     this.#moduleCache.clear()
@@ -531,7 +613,7 @@ export class QuickJsSandbox {
             })
           }
         }
-        const qjs = await this.#wasmPromise
+        const qjs = await loadQuickJsModule(this.#wasmModule)
         return this.#invokeSync(qjs, input, 0, fuel)
       } catch (err) {
         if (err instanceof MissingDependencyError && await input.cas.ensureLoaded(err.hash, readPartition)) {
@@ -540,7 +622,7 @@ export class QuickJsSandbox {
         throw err
       }
     }
-    const qjs = await this.#wasmPromise
+    const qjs = await loadQuickJsModule(this.#wasmModule)
     return this.#invokeSync(qjs, input, 0, new FuelMeter(input.maxFuel))
   }
 
@@ -549,20 +631,44 @@ export class QuickJsSandbox {
     const existing = local ? this.#runtimePool[depth] : undefined
     if (existing !== undefined) {
       this.#runtimePool[depth] = undefined
-      return existing
+      if (existing.qjs === qjs) return existing.runtime
     }
     return qjs.newRuntime()
   }
 
-  #releaseRuntime(runtime: QuickJSRuntime, depth: number, healthy: boolean, local: boolean): void {
+  #releaseRuntime(qjs: QuickJSWASMModule, runtime: QuickJSRuntime, depth: number, healthy: boolean, local: boolean): void {
     if (local && healthy && this.#runtimePool[depth] === undefined) {
-      this.#runtimePool[depth] = runtime
+      this.#runtimePool[depth] = { qjs, runtime }
       return
     }
     try { runtime.dispose() } catch { /* ignore */ }
   }
 
-  #invokeSync(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter): ReducerInvocationResult {
+  #invokeSync(
+    qjs: QuickJSWASMModule,
+    input: ReducerInvocationInput,
+    depth: number,
+    fuel: FuelMeter,
+    stack: StackLatch = { exhausted: false, corrupted: false },
+  ): ReducerInvocationResult {
+    try {
+      const result = this.#invokeContext(qjs, input, depth, fuel, stack)
+      if (!stack.exhausted) return result
+      // A nested query or host bridge exhausted the stack; the reducer may have caught the error.
+      if (depth > 0) throw new StackExhaustedSignal()
+      return { ok: false, code: 'vm:stack_exhausted' }
+    } catch (err) {
+      if (!(err instanceof StackExhaustedSignal) && !isHostStackOverflow(err)) throw err
+      stack.exhausted = true
+      if (depth > 0) throw err instanceof StackExhaustedSignal ? err : new StackExhaustedSignal()
+      return { ok: false, code: 'vm:stack_exhausted' }
+    } finally {
+      // A native overflow unwound through QuickJS's WASM frames: never reuse this instance.
+      if (depth === 0 && stack.corrupted) retiredQuickJs.add(qjs)
+    }
+  }
+
+  #invokeContext(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch): ReducerInvocationResult {
     const local = input.local === true
     const runtime = this.#acquireRuntime(qjs, depth, local)
     const openDbs = new Map<number, SqliteDbHandle>()
@@ -610,11 +716,11 @@ export class QuickJsSandbox {
 
     try {
       runtime.setMemoryLimit(input.maxMemoryBytes)
-      runtime.setMaxStackSize(512 * 1024)
+      runtime.setMaxStackSize(depth === 0 ? QUICKJS_STACK_BYTES : QUICKJS_NESTED_STACK_BYTES)
       // Deterministic fuel metering: one unit per interrupt tick (the tick counter lives in the fresh
       // context, so tick positions are identical on every replica). Wall clock only for local reads.
       runtime.setInterruptHandler(() => {
-        if (missingDep !== null || fuel.exhausted) return true
+        if (missingDep !== null || fuel.exhausted || stack.exhausted) return true
         try { fuel.charge(1) } catch { return true }
         if (local && Date.now() > deadline) {
           timedOut = true
@@ -809,8 +915,14 @@ export class QuickJsSandbox {
             if (fn === undefined) continue
             const handle = ctx.newFunction(name, (...args) => {
               if (missingDep !== null) throw missingDep
+              if (stack.exhausted) throw new StackExhaustedSignal()
               fuel.charge(HOST_CALL_FUEL)
-              return fn(...args)
+              try {
+                return fn(...args)
+              } catch (err) {
+                if (isHostStackOverflow(err)) stack.exhausted = true
+                throw err
+              }
             })
             ctx.setProp(hostObj, name, handle)
             handle.dispose()
@@ -849,7 +961,7 @@ export class QuickJsSandbox {
               maxMemoryBytes: input.maxMemoryBytes,
               maxFuel: input.maxFuel,
               ...(local ? { local } : {}),
-            }, depth + 1, fuel)
+            }, depth + 1, fuel, stack)
           } catch (err) {
             if (err instanceof MissingDependencyError) {
               missingDep ??= err
@@ -918,7 +1030,7 @@ export class QuickJsSandbox {
               maxMemoryBytes: input.maxMemoryBytes,
               maxFuel: input.maxFuel,
               ...(local ? { local } : {}),
-            }, depth + 1, fuel)
+            }, depth + 1, fuel, stack)
           } catch (err) {
             if (err instanceof MissingDependencyError) {
               missingDep ??= err
@@ -1188,11 +1300,13 @@ export class QuickJsSandbox {
         const ctxMethod = (name: string, fn: (...args: QuickJSHandle[]) => QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle }) => {
           const handle = ctx.newFunction(name, (...args) => {
             if (missingDep !== null) throw missingDep
+            if (stack.exhausted) throw new StackExhaustedSignal()
             fuel.charge(HOST_CALL_FUEL)
             try {
               return fn(...args)
             } catch (err) {
               if (err instanceof VmThrow) return { error: err.error }
+              if (err instanceof StackExhaustedSignal || isHostStackOverflow(err)) stack.exhausted = true
               throw err
             }
           })
@@ -1377,9 +1491,11 @@ export class QuickJsSandbox {
           const detail = formatJsError(dumped)
           const code = /out of memory|memory limit/i.test(detail)
             ? 'vm:limit'
-            : detail.startsWith('INVALID_STATE:')
-              ? 'vm:invalid_output'
-              : 'reducer:crash'
+            : QUICKJS_STACK_ERROR.test(detail) || detail === 'WASM_STACK_EXHAUSTED'
+              ? 'vm:stack_exhausted'
+              : detail.startsWith('INVALID_STATE:')
+                ? 'vm:invalid_output'
+                : 'reducer:crash'
           return { ok: false, code, detail }
         }
         if (missingDep !== null) throw missingDep as Error
@@ -1396,18 +1512,25 @@ export class QuickJsSandbox {
         } catch (err) {
           return { ok: false, code: 'vm:invalid_output', detail: err instanceof Error ? err.message : String(err) }
         }
+      } catch (err) {
+        // A host-native overflow escaping a QuickJS call unwound its WASM frames without cleanup.
+        if (isHostStackOverflow(err)) stack.corrupted = true
+        throw err
       } finally {
         for (const db of openDbs.values()) { try { db.close() } catch { /* ignore */ } }
         openDbs.clear()
-        for (let i = owned.length - 1; i >= 0; i--) { const h = owned[i]!; if (h.alive) h.dispose() }
-        try { ctx.dispose() } catch { healthy = false }
+        if (!stack.corrupted) {
+          for (let i = owned.length - 1; i >= 0; i--) { const h = owned[i]!; if (h.alive) h.dispose() }
+          try { ctx.dispose() } catch { healthy = false }
+        }
       }
     } catch (err) {
       healthy = false
       throw err
     } finally {
-      if (timedOut || fuel.exhausted || missingDep !== null) healthy = false
-      this.#releaseRuntime(runtime, depth, healthy, local)
+      if (timedOut || fuel.exhausted || missingDep !== null || stack.exhausted) healthy = false
+      // A corrupted instance is abandoned whole (freeing into it is unsafe).
+      if (!stack.corrupted) this.#releaseRuntime(qjs, runtime, depth, healthy, local)
     }
   }
 }

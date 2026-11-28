@@ -9,7 +9,9 @@ describe('standalone signal package boundary', () => {
     })
     const inputs = Object.keys(result.metafile.inputs)
     expect(inputs).toContain('packages/signals/src/index.ts')
-    expect(inputs).not.toEqual(expect.arrayContaining([expect.stringMatching(/packages\/(?:protocol|materializer|materializer-doltlite|records|peer-generation|peer-session)\//u)]))
+    // Signature checks use the protocol's single strict Ed25519 verifier (pure, no storage or session code).
+    expect(inputs).toContain('packages/protocol/src/primitives.ts')
+    expect(inputs).not.toEqual(expect.arrayContaining([expect.stringMatching(/packages\/(?:materializer|materializer-doltlite|records|peer-generation|peer-session)\//u)]))
     expect(inputs).not.toEqual(expect.arrayContaining([expect.stringMatching(/(?:node:|doltlite|sqlite|\.node$|\.wasm$)/u)]))
     expect(result.outputFiles[0]!.text).toContain('SignalChannel')
   })

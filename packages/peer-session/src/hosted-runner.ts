@@ -125,7 +125,7 @@ export async function runEphemeralHostedSession<T>(
       await session.mergeFacts({
         publicOps: [...options.publicOps],
         encryptedEnvelopes: [...options.encryptedEnvelopes],
-        casNodes,
+        casNodes: [],
         retentions: [],
         evidence: [...(options.evidence ?? [])],
       })
@@ -134,6 +134,9 @@ export async function runEphemeralHostedSession<T>(
       for (const item of delta.items) touched[item.scope].add(item.id)
     })
     value = await work(session)
+    // Flush pending background materialization so SQLite pages & seenOpsRoot appear in the CAS delta!
+    const flushedView = await session.readView()
+    flushedView.release()
     stopTracking()
     stopTracking = undefined
 
@@ -174,8 +177,8 @@ export async function runEphemeralHostedSession<T>(
     }
   } finally {
     stopTracking?.()
-    // close() zeroes the session's in-memory keys; then drop every persisted copy (epoch, ring,
-    // vault keys, TreeKEM seeds, device wrap keys) from the RAM store before it is discarded.
+    // close() zeroes the session's in-memory keys; then drop every persisted copy (key-group
+    // epoch keys, TreeKEM seeds, device wrap keys) from the RAM store before it is discarded.
     try { await session.close() } catch { /* ignore */ }
     try {
       const keys: string[] = []
