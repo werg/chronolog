@@ -10,6 +10,7 @@ import {
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
 import { bytesToHex, decodeUtf8, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyEd25519Sync, verifyP256Sync } from '@chronolog/crypto'
+import { clearEd25519Memo } from '@chronolog/protocol'
 import {
   assertValidReducersConfig,
   canonicalEventPayload,
@@ -45,7 +46,7 @@ import { ensureVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmIm
 export const QUICKJS_RUNTIME_ID = 'quickjs-ng@0.32.0'
 export const CRYPTO_BUILTIN_ID = 'crypto@2'
 
-/** Verified-signature results the `chronolog:crypto` builtins remember (process-wide, LRU). */
+/** Verified P-256 results the `chronolog:crypto` builtin remembers (Ed25519 results live in `verifyEd25519Sync`). */
 const VERIFY_MEMO_ENTRIES = 8192
 const verifyMemo = new Map<string, boolean>()
 
@@ -55,8 +56,8 @@ const verifyMemo = new Map<string, boolean>()
  * authorize, verify and every nested query costs one verification. The caller charges fuel
  * before asking, so fuel and results never depend on a hit. Keyed by the message's SHA-256.
  */
-/** Forget remembered signature results (benches measuring a first verification; tests). */
-export function clearVerifyMemo(): void { verifyMemo.clear() }
+/** Forget remembered signature results, P-256 and Ed25519 (benches measuring first verifications; tests). */
+export function clearVerifyMemo(): void { verifyMemo.clear(); clearEd25519Memo() }
 
 function memoVerify(key: string, message: Uint8Array, verify: () => boolean): boolean {
   const full = `${key}:${bytesToHex(sha256Sync(message))}`
@@ -1251,7 +1252,8 @@ export class QuickJsSandbox {
           const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
           fuel.charge(SIGNATURE_VERIFY_FUEL)
           chargeBytes(msgBytes.byteLength)
-          return memoVerify(`ed25519:${pubHex}:${sigHex}`, msgBytes, () => verifyEd25519Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex))) ? ctx.true : ctx.false
+          // The rule remembers results (and the platform pre-verifies a merge batch into them).
+          return verifyEd25519Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex)) ? ctx.true : ctx.false
         })
 
         // verifyP256(pubKeyHex, message, sigHex, format): format is 'der' (WebAuthn) or 'compact' (r||s).

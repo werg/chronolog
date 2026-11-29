@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, perfCounters, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, perfCounters, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CRYPTO_BUILTIN_ID, OperationalTimeoutError, QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
@@ -233,14 +233,21 @@ describe('QuickJsSandbox signature verification memo', () => {
       };
     `)
     const call = input({ builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID }, payload: { pub, msg, sig } })
-    const run = (perfCounters()['vm.verify.run'] ?? 0)
+    const run = (perfCounters()['ed25519.verify'] ?? 0)
     const first = await new QuickJsSandbox().invoke(call)
     expect(first).toMatchObject({ ok: true, value: { state: [true, true, false, false] } })
     // Two distinct (key, signature, message) triples were verified; every repeat was remembered.
-    expect((perfCounters()['vm.verify.run'] ?? 0) - run).toBe(2)
+    expect((perfCounters()['ed25519.verify'] ?? 0) - run).toBe(2)
     const second = await new QuickJsSandbox().invoke(call)
     expect(second).toEqual(first)
-    expect((perfCounters()['vm.verify.run'] ?? 0) - run).toBe(2)
+    expect((perfCounters()['ed25519.verify'] ?? 0) - run).toBe(2)
+    // A result the platform pre-verified (async) is what the synchronous builtin then reads.
+    const { prewarmEd25519, clearEd25519Memo } = await import('@chronolog/protocol')
+    clearEd25519Memo()
+    await prewarmEd25519([{ publicKey: hexToBytes(pub), message: utf8(msg), signature: hexToBytes(sig) }])
+    const warmed = perfCounters()['ed25519.verify'] ?? 0
+    expect(await new QuickJsSandbox().invoke(call)).toEqual(first)
+    expect((perfCounters()['ed25519.verify'] ?? 0) - warmed).toBe(1)
   })
 })
 

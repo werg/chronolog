@@ -25,6 +25,6 @@ Wire formats of a Chronolog log: genesis, signed operations, encrypted envelopes
 
 ## Primitives
 
-- **Ed25519:** `verifyEd25519Sync` is the single verifier used everywhere (operations, attestations, signals, reducers). It is strict (`zip215: false`) and rejects malformed keys and signatures. `verifyEd25519`, `signDomain`, `verifyDomain`, `generateEd25519KeyPair`, `importEd25519PublicKey`, `importEd25519PrivateKey`, `exportEd25519PrivateKey`.
+- **Ed25519:** one rule everywhere (operations, attestations, signals, reducers; CRDT contract "Signatures"): `ed25519Precheck` (`S < L`, canonical `A`/`R`, no small-order `A`/`R`) then cofactorless `[S]B = R + [k]A`. `verifyEd25519` (async) uses WebCrypto Ed25519 when the platform has it (`hasPlatformEd25519`), `verifyEd25519Sync` reads remembered results and computes misses in pure JS, `prewarmEd25519(items)` pre-verifies a batch, `clearEd25519Memo()` resets the memo. `verifyEd25519`, `signDomain`, `verifyDomain`, `generateEd25519KeyPair`, `importEd25519PublicKey`, `importEd25519PrivateKey`, `exportEd25519PrivateKey`.
 - **Canonical JSON in CBOR:** `canonicalJson`, `normalizeJsonValue`, `jsonToCbor`, `cborToJson`, `encodeCanonicalJsonCbor`, `decodeCanonicalJsonCbor`, `canonicalEventPayload`.
 - **Bytes, CBOR, schema and errors:** re-exports from `@chronolog/canonical` plus `ProtocolError` / `protocolInvariant`.

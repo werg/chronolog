@@ -267,7 +267,8 @@ export interface HostAttestationPayload {
   readonly [field: string]: JsonValue
 }
 
-function hostAttestationMessage(payload: HostAttestationPayload): Uint8Array {
+/** The bytes a host attestation signs (what `chronolog/admission` verifies). */
+export function hostAttestationMessage(payload: HostAttestationPayload): Uint8Array {
   hex(payload.logId)
   hex(payload.publicKey)
   if (!Number.isSafeInteger(payload.expiresAtMs) || payload.expiresAtMs <= 0) {

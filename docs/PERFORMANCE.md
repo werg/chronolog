@@ -104,14 +104,27 @@ With `--pq` (members carry X-Wing wrap keys, so records and lockboxes are ~2.5 K
 interleaved A/B runs before the size gates measured 7.3–7.7 ms/op at N = 60 against 6.4 after,
 and the VM-bound message text per op fell from ≈ 95 K to ≈ 11 K characters (`bench/results/admission-pq-after.json`).
 
-About 2 ms of each op is the Ed25519 verification of the incoming op (`verifyEd25519Sync`), and
+About 2 ms of each op was the pure-JS Ed25519 verification of the incoming op (≈ 0.1 ms on the platform verifier since the rule change below), and
 ≈ 3 ms is five warm-image QuickJS invocations. What still grows with N, with a small constant, is
 copying the keyed maps an op extends (`{ ...members, [pk]: record }`, a group epoch's `boxes`):
 the VM copies N references and the host hashes one N-entry node (≈ 100 B per entry). Bucketed maps
-would remove that term (design below). Native Ed25519 (WebCrypto/OpenSSL)
-is deliberately not used for consensus verification: implementations disagree on non-canonical
-encodings and small-order points, and validity must not depend on the platform, so every peer and
-the reducer `chronolog:crypto` builtin share `verifyEd25519Sync` (noble, `zip215: false`).
+would remove that term (design below).
+
+**Platform Ed25519.** The Ed25519 rule (CRDT contract, "Signatures") is strict RFC 8032
+cofactorless verification behind byte-level prechecks (`S < L`, canonical `A` and `R`, neither
+of small order), on which every correct cofactorless verifier agrees, so the backend cannot change
+consensus. Async paths (incoming operations, records, decrypted envelopes) use WebCrypto
+`crypto.subtle.verify('Ed25519')` with cached `CryptoKey`s where available; a merge batch also
+pre-verifies the host attestations and checkpoint signatures the std reducers will check
+(`signature-prewarm.ts`), and the synchronous rule (kernel, `chronolog:crypto`) reads those results
+from its memo, computing a miss in pure JS. `tools/test-ed25519-differential.mjs` (990 vectors:
+Wycheproof, "Taming the many EdDSAs", 768 generated mixed-order cases) found no disagreement on
+Node, Chromium, Firefox, WebKit or workerd. Per verification (distinct honest signatures,
+sequential): pure JS 1.53 / 0.76 / 1.53 / 0.78 / 0.85 ms, platform 0.11 / 0.07 / 0.09 / 0.11 /
+0.07 ms (Node / Chromium / Firefox / WebKit / workerd). Cold first visit (`coldmerge.bench.ts`,
+PQ member, memory store, memo cleared): 80/200 notes 260/582 → 133/296 ms private, 236/573 →
+99/232 ms page-worker shape; attested PQ admission merge (`admission.bench.ts --attested`, N=30/77)
+6.7–7.3 / 7.5–7.7 → 4.2–4.4 / 4.0–4.3 ms per op.
 
 **Bucketed keyed maps (design, not implemented).** Store `$admission.members` and each flat
 epoch's `boxes` as `{ [pk.slice(0, 2)]: { [pk]: record } }`: 256 buckets by the first public-key

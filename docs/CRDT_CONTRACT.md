@@ -12,6 +12,26 @@ All state is deterministically derived by folding a **flat set** of signed opera
 
 No peer, host, relay, finalizer, transport receipt, or selected branch may assign operation order. Late arrival of an earlier operation triggers a deterministic suffix replay from the nearest cached snapshot.
 
+### Signatures
+
+Every Ed25519 signature in the protocol (operations, records, attestations, checkpoints, reducer
+`chronolog:crypto` checks, blind hosts) is accepted by one rule, `verifyEd25519Sync` /
+`verifyEd25519` in `@chronolog/protocol`:
+
+1. byte-level prechecks: a 32-byte key and 64-byte signature; `S < L`; `A` and `R` canonically
+   encoded (`y < p`, and no sign bit on the two `x = 0` points); neither `A` nor `R` one of the
+   eight small-order points (a byte compare against their canonical encodings);
+2. the cofactorless RFC 8032 equation `[S]B = R + [k]A`, `k = SHA-512(R || A || M) mod L`.
+
+On prechecked inputs every correct cofactorless verifier gives the same answer (what remains is
+exact group arithmetic), so a replica may use its platform's verifier (WebCrypto in browsers and
+workerd, OpenSSL in Node) or the pure-JS one: `tools/test-ed25519-differential.mjs` checks this
+on the Wycheproof and "Taming the many EdDSAs" vectors plus generated mixed-order cases.
+Results are a pure function of the bytes and are remembered per (key, signature, message hash).
+This replaces the earlier cofactored rule (noble `zip215: false`, which also accepted some
+mixed- or small-order `R`): it is a tightening that every honestly produced signature passes,
+and existing logs replay identically (`old-format.test.ts`).
+
 ## 2. Two-Way Public/Encrypted Control Partition
 
 On chains with `privateLog: true`:

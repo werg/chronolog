@@ -862,11 +862,26 @@ export class FactStore {
     const seenNewEvidence = new Set<string>()
     let projectedOpCount = this.#publicOps.size + this.#envelopes.size
 
+    // Dedupe on the content-derived id before paying for signature verification, then verify
+    // the batch concurrently (WebCrypto Ed25519 where the platform has it). Order is unchanged.
+    const candidates: { readonly raw: Uint8Array; readonly signed: SignedOperation }[] = []
+    const candidateIds = new Set<string>()
     for (const raw of facts.publicOps ?? []) {
       const signed = decodeSignedOperation(raw)
-      // Dedupe on the content-derived id before paying for signature verification.
-      if (this.#publicOps.has(bytesToHex(operationIdDigest(signed.coreBytes)))) continue
-      const verified = await verifySignedOperation(signed)
+      const id = bytesToHex(operationIdDigest(signed.coreBytes))
+      if (this.#publicOps.has(id) || candidateIds.has(id)) continue
+      candidateIds.add(id)
+      candidates.push({ raw, signed })
+    }
+    const verifiedAll: (Awaited<ReturnType<typeof verifySignedOperation>> | Error)[] = []
+    for (let i = 0; i < candidates.length; i += 256) {
+      verifiedAll.push(...await Promise.all(candidates.slice(i, i + 256).map(c => verifySignedOperation(c.signed).catch((err: unknown) => err instanceof Error ? err : new Error(String(err))))))
+    }
+    for (let i = 0; i < candidates.length; i++) {
+      const { raw, signed } = candidates[i]!
+      const verified = verifiedAll[i]!
+      // The first invalid op fails the batch, exactly as the sequential loop did.
+      if (verified instanceof Error) throw verified
       if (bytesToHex(verified.core.logId) !== this.#logId) continue
       if (verified.core.visibility !== 'public') continue
       const opId = bytesToHex(verified.opId)

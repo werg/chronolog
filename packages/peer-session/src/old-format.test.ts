@@ -79,6 +79,20 @@ const expectedState = () => {
 const plain = (v: unknown): unknown => JSON.parse(JSON.stringify(v, (_k, x: unknown) => typeof x === 'bigint' ? x.toString() : x))
 
 describe('logs written by Chronolog 3cf678e', () => {
+  it('carry only operation signatures the strict cofactorless Ed25519 rule accepts (they replay below)', async () => {
+    const { decodeSignedOperation, decodeOperationCore, clearEd25519Memo, verifyEd25519Sync, domainSeparatedBytes, V2_OP_DOMAIN } = await import('@chronolog/protocol')
+    let checked = 0
+    for (const raw of fixture.facts.publicOps) {
+      const signed = decodeSignedOperation(hexToBytes(raw))
+      const core = decodeOperationCore(signed.coreBytes)
+      const message = domainSeparatedBytes(V2_OP_DOMAIN, signed.coreBytes)
+      clearEd25519Memo()
+      expect(verifyEd25519Sync(core.author, message, signed.signature)).toBe(true)
+      checked++
+    }
+    expect(checked).toBeGreaterThan(0)
+  })
+
   it('reopen from their own store to the same application state, rebuilding the stale local cache by replay', async () => {
     const store = new MemoryBytesStore()
     await store.putAllIfEmpty(fixture.storeA.map(([key, value]) => ({ key, value: hexToBytes(value) })))

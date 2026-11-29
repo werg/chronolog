@@ -25,6 +25,10 @@ import { openApplicationDevice } from '../packages/peer-session/src/device.js'
 import { createApplicationSession } from '../packages/peer-session/src/runtime.js'
 import { createWrapKeyPair, importWrapPrivateKey } from '../packages/peer-session/src/wrap-keys.js'
 import { perfCounters, resetPerfCounters } from '../packages/canonical/src/perf.js'
+import * as sandboxModule from '../packages/materializer/src/quickjs-sandbox.js'
+
+/** A never-opened device has verified nothing (the memo predates this bench's reference runs). */
+const clearVerifyMemo = (sandboxModule as { clearVerifyMemo?: () => void }).clearVerifyMemo
 
 const NOTES = `
 import { openDb } from 'chronolog:sqlite';
@@ -112,6 +116,7 @@ for (const n of sizes) {
       const native = kind === 'native' ? await NativeBytesStore.open(join(dir, `${n}-${r}-${Math.random().toString(36).slice(2)}.sqlite`)) : null
       const store = native ?? new MemoryBytesStore()
       resetPerfCounters()
+      clearVerifyMemo?.()
       const t0 = performance.now()
       const session = await open(store, genesisShape ? [...created.casNodes, ...facts.casNodes] : created.casNodes)
       const t1 = performance.now()

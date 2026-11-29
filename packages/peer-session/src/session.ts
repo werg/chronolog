@@ -44,6 +44,7 @@ import { standardModuleHashes } from './standard-modules.js'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
 import type { KeysPolicy } from './genesis.js'
 import { decodeFactHeads, FACT_HEADS_KEY, FactStore } from './fact-store.js'
+import { prewarmReducerSignatures } from './signature-prewarm.js'
 import { KeyGroups, opFields, type EffectiveKeysPolicy } from './key-groups.js'
 import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
@@ -1696,10 +1697,21 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (facts.genesisBytes !== undefined) check(sameBytes(facts.genesisBytes, this.genesisBytes), 'FACTS_GENESIS_MISMATCH')
     const addedCas = facts.casNodes !== undefined && facts.casNodes.length > 0 ? await this.cas.putManyVerified(facts.casNodes) : 0
     const result = await this.#facts.ingest(facts, source, pk => this.isMember(pk))
-    if (result.materialize || addedCas > 0) await this.#rematerialize()
+    if (result.materialize || addedCas > 0) {
+      // The attestations and checkpoint signatures the reducers will check, verified in parallel now.
+      await prewarmReducerSignatures(facts.publicOps ?? [], facts.evidence ?? [], this.#hostKeys())
+      await this.#rematerialize()
+    }
     else if (result.changed) this.#emitStatus()
     if (result.retainedOpIds.length > 0) await this.#facts.settleLocalPending(pk => this.isMember(pk), result.retainedOpIds)
     if (result.changed || addedCas > 0) this.#facts.emit()
+  }
+
+  /** Host attestation keys the `$admission` state names (candidates for `prewarmReducerSignatures`). */
+  #hostKeys(): string[] {
+    const state = this.#kernel.topic('$admission') as { readonly admission?: { readonly hostKey?: unknown } } | null
+    const key = state?.admission?.hostKey
+    return typeof key === 'string' ? [key] : []
   }
 
   async collectGarbage(): Promise<{ readonly kept: number; readonly deleted: number }> {
