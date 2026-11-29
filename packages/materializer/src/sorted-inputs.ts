@@ -25,6 +25,9 @@ export class SortedInputIndex<T> {
   /** Forget the previous order (the next `update` sorts in full). */
   reset(): void { this.#ids = [] }
 
+  /** The first `k` ops left the set for good (folded into a frontier): drop them from the order. */
+  dropPrefix(k: number): void { this.#ids = this.#ids.slice(k) }
+
   /**
    * The canonical order of `entries` (unique ids), reusing the previous order when it still
    * applies. The returned array holds each id's current item.

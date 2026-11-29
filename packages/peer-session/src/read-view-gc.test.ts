@@ -26,7 +26,10 @@ export default {
 };
 `
 
-it.each([false, true])('pins captured SQL and execution roots through same-kernel rewind and GC (private=%s)', async privateLog => {
+it.each([
+  { privateLog: false, folded: false }, { privateLog: true, folded: false },
+  { privateLog: false, folded: true }, { privateLog: true, folded: true },
+])('pins captured SQL and execution roots through rewind and GC (private=$privateLog, folded=$folded)', async ({ privateLog, folded }) => {
   const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
   const created = await createLogGenesis({
     creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey },
@@ -38,30 +41,40 @@ it.each([false, true])('pins captured SQL and execution roots through same-kerne
     device,
     genesis: created.genesisBytes,
     casNodes: created.casNodes,
+    ...(folded ? { fold: { high: 24, keep: 8 } } : {}),
     ...(created.epoch0Key === undefined ? {} : { epochKeys: new Map([[0, created.epoch0Key]]) }),
   })
   sessions.push(session)
   const visibility = privateLog ? 'encrypted' : 'public'
   const first = await session.submit({ visibility, operationId: 'first', authorTimestampMs: 100n, updates: [{ topic: 'slot', input: 'first' }] })
   expect((await first.materialized()).outcome).toBe('accepted')
+  if (folded) {
+    for (let i = 0; i < 35; i++) {
+      const refused = await session.submit({ visibility, operationId: `occupied-${i}`, authorTimestampMs: BigInt(101 + i), updates: [{ topic: 'slot', input: 'occupied' }] })
+      expect((await refused.materialized()).outcome).toBe('rejected')
+    }
+  }
   const query = vi.spyOn(TopicKernel.prototype, 'query')
   const captured = await session.readView()
   const secondHolder = await session.readView()
   try {
     expect(await captured.query('slot')).toEqual([['first']])
     const kernel = query.mock.contexts.at(-1) as TopicKernel
+    expect(kernel.archivedCount > 0).toBe(folded)
     const executionHash = parseCasRef(kernel.executionState[privateLog ? 'default' : 'public']!)
     const sqlRoot = (captured.topic('slot') as { readonly dbRoot: string }).dbRoot
 
     // The earlier operation changes the first operation's outcome and replaces its SQL state,
-    // execution descriptor and suffix snapshots in the existing kernel.
+    // execution descriptor and suffix snapshots. A folded frontier before its first rewind
+    // checkpoint requires a replacement kernel, whose captured predecessor remains pinned.
     const earlier = await session.submit({ visibility, operationId: 'earlier', authorTimestampMs: 50n, updates: [{ topic: 'slot', input: 'earlier' }] })
     expect((await earlier.materialized()).outcome).toBe('accepted')
     expect((await session.query('slot')).value).toEqual([['earlier']])
-    expect(query.mock.contexts.at(-1)).toBe(kernel)
+    const current = query.mock.contexts.at(-1) as TopicKernel
+    expect(current === kernel).toBe(!folded)
     expect(await session.opOutcome(first.id)).toBe('rejected')
     expect(await session.topicLastOpId('slot')).toBe(earlier.id)
-    expect(kernel.executionState[privateLog ? 'default' : 'public']).not.toBe(`cas:sha256-${executionHash}`)
+    expect(current.executionState[privateLog ? 'default' : 'public']).not.toBe(`cas:sha256-${executionHash}`)
 
     await session.collectGarbage()
     expect(await captured.opOutcome?.(first.id)).toBe('accepted')

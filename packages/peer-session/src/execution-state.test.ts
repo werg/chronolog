@@ -66,6 +66,9 @@ describe('checkpoint-only session execution', () => {
     expect(restored.snapshotProvisional).toBe(false)
     expect((await restored.exportFacts()).publicOps).toHaveLength(0)
     expect(restored.revision().stateRoot).toBe(source.revision().stateRoot)
+    // A complete-state checkpoint supports guards but cannot answer an earlier historical
+    // view without its signed prefix; the local-fold fallback must not replay only held facts.
+    await expect(restored.queryAsOf('counter', null, { opId: accepted.id })).rejects.toThrow('TIME_TRAVEL_BEFORE_FRONTIER')
     expect(await restored.inspectOperation('first')).toMatchObject({
       opId: accepted.id, operationId: 'first', materialized: { outcome: 'accepted' },
     })

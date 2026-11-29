@@ -369,7 +369,7 @@ export class FactStore {
     check(bytesToHex(operationIdDigest(signed.coreBytes)) === opId, 'FACT_STORE_CORRUPT')
     const core = decodeTrustedOperationCore(signed.coreBytes)
     const order = entry.held?.order
-    check(order === undefined || (core.authorTimestampMs === order.authorTimestampMs && sameBytes(core.author, order.author) && core.visibility === 'public'), 'FACT_STORE_CORRUPT')
+    check(order === undefined || (core.authorTimestampMs === order.authorTimestampMs && sameBytes(core.author, order.author) && sameBytes(core.logId, order.logId) && core.visibility === 'public'), 'FACT_STORE_CORRUPT')
     entry.body ??= { raw, signed, core }
     this.#touch(opId)
     return entry.body
@@ -768,7 +768,7 @@ export class FactStore {
         const core = entry.decrypted?.core
         if (core === undefined) throw new Error('KERNEL_INPUT_UNAVAILABLE')
         // The cache's order fields must be the op's own (it is this device's sealed artifact).
-        if (core.authorTimestampMs !== order.authorTimestampMs || !sameBytes(core.author, order.author)) throw new Error('KERNEL_INPUT_ORDER_MISMATCH')
+        if (core.authorTimestampMs !== order.authorTimestampMs || !sameBytes(core.author, order.author) || !sameBytes(core.logId, order.logId)) throw new Error('KERNEL_INPUT_ORDER_MISMATCH')
         this.#deferred.delete(entry.digest)
         this.#touch(opId)
         if (this.#deferredByOp.get(opId) === entry.digest) this.#deferredByOp.delete(opId)

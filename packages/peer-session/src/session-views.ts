@@ -213,8 +213,12 @@ export function revisedOutcomes(
   let sawSql = false
   // Only the replayed suffix can differ; earlier outcomes are the same objects as before.
   const replayedFrom = sameKernel ? (result.replayedFrom ?? 0) : 0
+  // A fold moved the previous suffix's first `folded` outcomes to the archive (unchanged).
+  const folded = sameKernel ? (result.folded ?? 0) : 0
   const prev = new Map<string, string>()
-  for (let i = replayedFrom; i < previous.length; i++) prev.set(previous[i]!.opId, `${previous[i]!.outcome}:${previous[i]!.rejectionCode ?? ''}`)
+  // A rewind to a fold checkpoint replayed archived outcomes again: they are earlier outcomes too.
+  for (const o of sameKernel ? result.unfolded ?? [] : []) prev.set(o.opId, `${o.outcome}:${o.rejectionCode ?? ''}`)
+  for (let i = replayedFrom + folded; i < previous.length; i++) prev.set(previous[i]!.opId, `${previous[i]!.outcome}:${previous[i]!.rejectionCode ?? ''}`)
   for (let i = replayedFrom; i < result.outcomes.length; i++) {
     const o = result.outcomes[i]!
     const prevKey = prev.get(o.opId)

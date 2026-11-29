@@ -179,6 +179,16 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
   /** Ask peers for a snapshot bundle when this replica has no history yet (default true). */
   readonly snapshotBootstrap?: boolean
   readonly maxOperations?: number
+  /**
+   * Suffix folding of the main kernel (default `{ high: 1024, keep: 256 }`): once the replayable
+   * suffix exceeds `high` ops, all but about `keep` fold into the frontier and their outcomes and
+   * events move to a paged CAS archive. Reducer replay is bounded by the suffix; warm opens still
+   * load historical coverage and archived outcome metadata, without decoding old signed bodies. A late op that
+   * sorts before folded history rewinds to the nearest fold checkpoint before it (one every
+   * `checkpoint` folded ops, default 1024, stored in CAS) and replays from there; before the first
+   * checkpoint it replays every held op. Local only; never changes state or digests.
+   */
+  readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number }
   /** Optional read-only untrusted HTTP CAS mirror URLs (GET <mirror>/cas/sha256-<hex>). */
   readonly casMirrors?: readonly string[]
   readonly release: () => void | Promise<void>
@@ -294,6 +304,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       cas,
       blindHostMode: this.#blindHostMode,
       sandboxOptions,
+      ...(options.fold === undefined ? {} : { fold: options.fold }),
       ...(options.sqliteDriver === undefined ? {} : { sqliteDriver: options.sqliteDriver }),
       ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
       ...(options.sqliteWasmLoader === undefined ? {} : { sqliteWasmLoader: options.sqliteWasmLoader }),
@@ -844,7 +855,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * Load this log's persisted facts on open. The sealed local cache and `fact-heads` are read
    * first; then every public op and envelope whose op the cache folded is held from its key alone
    * (read on demand: export, a late earlier op, a rebuild), so a warm open reads the cache, key
-   * material, pending own ops, receipts and what arrived after the cache, not the history.
+   * material, pending own ops, archived outcomes, receipts and what arrived after the cache,
+   * without decoding the old signed history bodies.
    * Envelopes without a head (stores written before `fact-heads`) are read, and the heads are
    * written once so the next open skips them.
    */
@@ -879,7 +891,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       if (entry.key === cacheKey) await this.#ingestStoreEntry(entry)
       else { try { heads = decodeFactHeads(entry.value) } catch { /* rebuilt below */ } }
     }
-    const logId = hexToBytes(this.logId)
+    const logIds = new Map<string, Uint8Array>([[this.logId, hexToBytes(this.logId)]])
     const covered = new Map<string, { readonly order: KernelOperationOrder; readonly operationId: string }>()
     const authors = new Map<string, Uint8Array>()
     for (const o of this.#snapshots.pendingLocalOutcomes) {
@@ -888,6 +900,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         if (!/^[0-9a-f]{64}$/u.test(o.author)) continue
         author = hexToBytes(o.author)
         authors.set(o.author, author)
+      }
+      let logId = logIds.get(o.logId)
+      if (logId === undefined) {
+        if (!/^[0-9a-f]{64}$/u.test(o.logId)) continue
+        logId = hexToBytes(o.logId)
+        logIds.set(o.logId, logId)
       }
       covered.set(o.opId, { order: { logId, authorTimestampMs: o.authorTimestampMs, author, visibility: o.visibility }, operationId: o.operationId })
     }
@@ -1576,7 +1594,26 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     readonly value: JsonValue
   }> {
     await this.#flushPendingMaterialization()
-    const res = await this.#kernel.queryAt(topic, input, target)
+    let res: Awaited<ReturnType<TopicKernel['queryAt']>>
+    try {
+      res = await this.#kernel.queryAt(topic, input, target)
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== 'TIME_TRAVEL_BEFORE_FRONTIER') throw error
+      // The target is in folded history: replay every held op on a temporary unfolded kernel.
+      const excluded = this.#admission.decision.excludedOpIds
+      const held = this.#facts.kernelInputs(this.#blindHostMode)
+      // A checkpoint-only replica may hold complete current state without the earlier signed
+      // facts. It cannot reconstruct a historical view from a partial prefix.
+      if (this.#kernel.exportMaterializedCache({ suffix: false }).frontierOpIds.some(opId => !held.has(opId) || excluded.has(opId))) throw error
+      const inputs = [...held].filter(([opId]) => !excluded.has(opId)).map(([, op]) => op)
+      const temp = this.#kernels.newKernel()
+      try {
+        await temp.materialize(inputs)
+        res = await temp.queryAt(topic, input, target)
+      } finally {
+        temp.dispose()
+      }
+    }
     return {
       applicationId: this.applicationId,
       revision: toMaterializedRevision(res.revision, this.#basis()),

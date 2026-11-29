@@ -1,4 +1,4 @@
-import { perfCount, perfTimeAsync } from '@chronolog/canonical'
+import { perfCount, perfTimeAsync, utf8 } from '@chronolog/canonical'
 import {
   bytesToHex,
   CanonicalError,
@@ -31,7 +31,7 @@ import {
   type ImportedOperation,
   type ReducersConfig,
 } from '@chronolog/protocol'
-import { SharedValueMissingDependencyError, type CasPartition, type ContentAddressedStore, type SharedValueInput } from '@chronolog/records'
+import { computeCasHash, SharedValueMissingDependencyError, type CasPartition, type ContentAddressedStore, type SharedValueInput } from '@chronolog/records'
 import { jsonDigest } from './json-tree.js'
 import { traceCasReads, type CasReadDependency } from './cas-read-trace.js'
 import { branchBootstrapGroups, verifyBranchInitialState, type BranchInitialState } from './branch-bootstrap.js'
@@ -41,7 +41,7 @@ import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
 import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
 import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
 import { ReducerStuckError, UNMETERED_FUEL } from './wasm-sandbox.js'
-import type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
+import { decodeOutcomePage, encodeOutcomePage, type EmittedKernelEvent, type KernelMaterializedCache, type KernelOperationOutcome } from './materialized-cache.js'
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
 import {
   MissingDependencyError,
@@ -349,6 +349,57 @@ class AppendLog<V> {
   }
 }
 
+/** Suffix length that triggers a fold, and the suffix kept after it (TopicKernelOptions.fold). */
+const FOLD_HIGH = 1024
+const FOLD_KEEP = 256
+/** Outcomes per archive page, and the encoded size at which a page is cut early. */
+const ARCHIVE_PAGE = 256
+const ARCHIVE_PAGE_BYTES = 1024 * 1024
+
+/** Folded ops between fold checkpoints (TopicKernelOptions.fold.checkpoint). */
+const FOLD_CHECKPOINT = 1024
+const CHECKPOINT_TAG = 'chronolog-fold-checkpoint/v2'
+
+/** Canonical order key of one op. */
+interface OrderKey { readonly authorTimestampMs: bigint; readonly author: Uint8Array; readonly opId: Uint8Array }
+
+/**
+ * Folded state at an archive position: a late op that sorts before folded history rewinds to the
+ * nearest checkpoint at or before it and replays only from there (not every held op).
+ */
+interface FoldCheckpoint {
+  /** Archive length at the checkpoint (ops folded through `last`). */
+  readonly pos: number
+  readonly last: OrderKey
+  /** frontierMaxTimestampMs at the checkpoint. */
+  readonly maxTs: bigint
+  /** Complete immutable state at the checkpoint, while held in memory. */
+  readonly snapshot: KernelSnapshot | null
+  /** CAS node (`CHECKPOINT_TAG`) once durably stored, or null. */
+  hash: string | null
+  /** Set when the checkpoint cannot be stored (a topic over the CAS chunk limit): memory only. */
+  unstorable?: boolean
+}
+
+/** One encoded archive page; `bytes` is held until the page is durably stored. */
+interface ArchivePage {
+  readonly start: number
+  readonly count: number
+  readonly hash: string
+  /** Full, or cut by size: never re-encoded. */
+  readonly sealed: boolean
+  readonly bytes: Uint8Array | null
+}
+
+/** A planned rewind to a fold checkpoint (`#prepareUnfold`). */
+interface Unfold {
+  readonly cp: FoldCheckpoint
+  readonly snapshot: KernelSnapshot
+  /** Archived outcomes after the checkpoint, replayed again. */
+  readonly moved: readonly KernelOperationOutcome[]
+  readonly eligible: KernelOperationInput[]
+}
+
 interface KernelMutableState {
   topics: Record<string, JsonValue>
   topicHashes: Map<string, string>
@@ -364,6 +415,16 @@ export interface KernelMaterializeResult {
   readonly outcomes: readonly KernelOperationOutcome[]
   /** Outcomes before this index are unchanged (same objects) since the previous materialize. */
   readonly replayedFrom?: number
+  /**
+   * Outcomes this pass folded from the start of the previous suffix into the archive (default 0):
+   * the previous `materializedOutcomes[i + folded]` is this pass's position `i`.
+   */
+  readonly folded?: number
+  /**
+   * Archived outcomes a rewind to a fold checkpoint returned to the suffix (a late op before
+   * folded history), in canonical order: the suffix was replayed from the checkpoint.
+   */
+  readonly unfolded?: readonly KernelOperationOutcome[]
   readonly pendingDependencies: readonly string[]
   readonly skippedOpIds: readonly string[]
   /** The op materialization halted at because the local watchdog stopped it (no outcome). */
@@ -385,6 +446,18 @@ export interface TopicKernelOptions extends QuickJsSandboxOptions {
    * arrive meanwhile wait at most that long.
    */
   readonly replaySliceMs?: number
+  /**
+   * Suffix folding (local only; never changes outcomes or digests): once the replayable suffix
+   * holds more than `high` ops, its settled prefix (all but about `keep` ops) folds into the
+   * frontier; folded outcomes and events move to a paged archive. Every `checkpoint` folded ops
+   * (default 1024) the folded state is kept as a fold checkpoint (stored in CAS with the archive):
+   * an op that sorts before a folded op (or a folded op that leaves the eligible set) rewinds to
+   * the nearest checkpoint before it and replays from there (`result.unfolded`); with no such
+   * checkpoint it throws KERNEL_FRONTIER_REWIND (the caller replays every op). Time travel to
+   * before the frontier throws TIME_TRAVEL_BEFORE_FRONTIER. `true` is `{ high: 1024, keep: 256 }`.
+   * Default `false` (never folds); see also `enableFolding()`.
+   */
+  readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number } | boolean
   /**
    * Evaluations of public ops shared by the kernels of one replica (same CAS): on a private log a
    * public op sees only `$*` state, public CAS and public history, so its evaluation is a function
@@ -587,21 +660,6 @@ function extractCasHashes(value: JsonValue, out: Set<string>): void {
   }
   if (value !== null && typeof value === 'object') {
     for (const v of Object.values(value)) extractCasHashes(v, out)
-  }
-}
-
-function extractRequiredCasHashes(value: JsonValue, out: Set<string>, key?: string): void {
-  if (typeof value === 'string') {
-    if (value.startsWith('cas:sha256-') && value.length === 75) out.add(value.slice(11))
-    else if (key === 'dbRoot' && /^[0-9a-f]{64}$/u.test(value)) out.add(value)
-    return
-  }
-  if (Array.isArray(value)) {
-    for (const item of value as readonly JsonValue[]) extractRequiredCasHashes(item, out)
-    return
-  }
-  if (value !== null && typeof value === 'object') {
-    for (const [k, v] of Object.entries(value)) extractRequiredCasHashes(v, out, k)
   }
 }
 
@@ -848,6 +906,41 @@ export function controlMayUseSqlite(reducersRaw: JsonValue | undefined): boolean
   return result
 }
 
+/** A decoded outcome archive of a materialized cache (`loadOutcomeArchive`). */
+export interface LoadedOutcomeArchive {
+  readonly outcomes: readonly KernelOperationOutcome[]
+  readonly groups: readonly (string | null)[]
+  /** Page hashes with their [start, start + count) ranges. */
+  readonly pages: readonly { readonly start: number; readonly count: number; readonly hash: string }[]
+}
+
+/**
+ * Decode a cache's outcome archive: every page must be held and decode, and its op ids must be
+ * the last `archivedCount` frontier ids, in order. Null on any miss.
+ */
+export async function loadOutcomeArchive(cas: ContentAddressedStore, cache: KernelMaterializedCache): Promise<LoadedOutcomeArchive | null> {
+  const count = cache.archivedCount ?? 0
+  const hashes = cache.archive ?? []
+  const adoptedCount = cache.frontierOpIds.length - count
+  if (adoptedCount < 0 || (count > 0) !== (hashes.length > 0)) return null
+  const outcomes: KernelOperationOutcome[] = []
+  const groups: (string | null)[] = []
+  const pages: { start: number; count: number; hash: string }[] = []
+  for (const hash of hashes) {
+    const node = await cas.get(hash, 'any')
+    const page = node === null || node.links.length > 0 ? null : decodeOutcomePage(node.bytes)
+    if (page === null) return null
+    const start = outcomes.length
+    for (let i = 0; i < page.outcomes.length; i++) {
+      if (cache.frontierOpIds[adoptedCount + start + i] !== page.outcomes[i]!.opId) return null
+      outcomes.push(page.outcomes[i]!)
+      groups.push(page.groups[i] ?? null)
+    }
+    pages.push({ start, count: page.outcomes.length, hash })
+  }
+  return outcomes.length === count ? { outcomes, groups, pages } : null
+}
+
 /**
  * Chronolog Topic Kernel & Suffix-Replay Engine.
  * - Flat timestamp-ordered operation set: (authorTimestampMs, author, opId)
@@ -898,6 +991,29 @@ export class TopicKernel {
   #frontierOpIds = new Set<string>()
   #frontierOrderLength = 0
   #frontierMaxTimestampMs = 0n
+  /** Canonical order key of the last op this kernel folded (null: no fold since the frontier was adopted). */
+  #foldedLast: { readonly authorTimestampMs: bigint; readonly author: Uint8Array; readonly opId: Uint8Array } | null = null
+  /** Max timestamp of an adopted snapshot frontier (ops with no outcomes); folded ops are ordered precisely. */
+  #adoptedMaxTimestampMs = 0n
+  /**
+   * Outcomes this kernel folded out of its suffix, in canonical order: `#outcomeLog` positions
+   * [0, length). Ops of an adopted snapshot frontier precede them and have no outcomes.
+   */
+  #archive: KernelOperationOutcome[] = []
+  /** Key group of each archived outcome (null unless an encrypted op of a private log). */
+  #archiveGroups: (string | null)[] = []
+  /** Encoded archive pages [start, start + count) by CAS hash; only the last page may still grow. */
+  #archivePages: ArchivePage[] = []
+  /** Page hashes of the last durable archive commit (what a persisted cache names). */
+  #committedPages: string[] = []
+  #committedCheckpoints: string[] = []
+  #foldHigh = 0
+  #foldKeep = 0
+  #foldCheckpoint = FOLD_CHECKPOINT
+  /** Fold checkpoints in archive order (persisted ones first: restored or stored). */
+  #checkpoints: FoldCheckpoint[] = []
+  /** CAS node per topic content hash, for checkpoint topic values already stored. */
+  readonly #topicNodes = new Map<string, string>()
   readonly #genesisSnapshot: KernelSnapshot
   #cacheRestores = 0
   /** describe() results per topic, keyed by binding + reducers config + topic content hash. */
@@ -922,6 +1038,7 @@ export class TopicKernel {
     this.#policyContextDigest = options.policyContextDigest ?? ZERO_HASH
     this.#publicEvaluations = options.publicEvaluations
     this.#replaySliceMs = options.replaySliceMs ?? REPLAY_SLICE_MS
+    if (options.fold !== undefined && options.fold !== false) this.enableFolding(options.fold === true ? undefined : options.fold)
     this.sandbox = new QuickJsSandbox(options)
 
     this.#topics = this.blindHostMode && this.genesis.privateLog
@@ -1005,7 +1122,32 @@ export class TopicKernel {
   /** Audit suffix indexes are optional; execution receipts are always in committed state. */
   #resetLogs(): void {
     this.#outcomeLog.clear()
+    this.#archive = []
+    this.#archiveGroups = []
+    this.#archivePages = []
+    this.#checkpoints = []
+    this.#unfoldFailed = false
+    this.#foldedLast = null
+    this.#adoptedMaxTimestampMs = 0n
+    this.#sortedInputs.reset()
     this.#logsDirty = false
+  }
+
+  /** Start folding the suffix (TopicKernelOptions.fold) from the next materialize on. */
+  enableFolding(options: { readonly high: number; readonly keep: number; readonly checkpoint?: number } = { high: FOLD_HIGH, keep: FOLD_KEEP }): void {
+    this.#foldHigh = Math.max(1, Math.floor(options.high))
+    this.#foldKeep = Math.max(0, Math.min(this.#foldHigh, Math.floor(options.keep)))
+    this.#foldCheckpoint = Math.max(1, Math.ceil(Math.floor(options.checkpoint ?? FOLD_CHECKPOINT) / this.#snapshotInterval)) * this.#snapshotInterval
+  }
+
+  get #cachePartition(): CasPartition { return !this.genesis.privateLog || this.blindHostMode ? 'public' : 'private' }
+
+  /** Durably store local audit pages and complete-state rewind checkpoints before exporting a local cache. */
+  commitMaterializedCache(): Promise<void> {
+    return this.#exclusive(async () => {
+      await this.#commitArchive()
+      await this.#commitCheckpoints(this.#cachePartition)
+    })
   }
 
   get topics(): Readonly<Record<string, JsonValue>> {
@@ -1094,22 +1236,28 @@ export class TopicKernel {
     return executionAuthorHead(this.cas, executionView(this.#executionState, partition, this.genesis.privateLog), author)?.opId ?? null
   }
 
+  /** Every held outcome in canonical order: the archive (folded ops), then the suffix. */
   get outcomes(): readonly KernelOperationOutcome[] {
-    return this.#outcomes.slice()
+    return this.#archive.length === 0 ? this.#outcomes.slice() : [...this.#archive, ...this.#outcomes]
   }
 
   /** Audit outcome when retained, otherwise the minimal committed receipt without old event data. */
   outcomeOf(opId: string): KernelOperationOutcome | undefined {
+    const base = this.#archive.length
     if (!this.#logsDirty) {
-      const pos = this.#outcomeLog.positionBefore(opId, this.#outcomes.length)
-      if (pos !== undefined && this.#outcomes[pos]?.opId === opId) return this.#outcomes[pos]
+      const pos = this.#outcomeLog.positionBefore(opId, base + this.#outcomes.length)
+      if (pos !== undefined) {
+        const hit = pos < base ? this.#archive[pos] : this.#outcomes[pos - base]
+        if (hit?.opId === opId) return hit
+      }
+    } else {
+      const retained = this.#outcomes.find(o => o.opId === opId) ?? this.#archive.find(o => o.opId === opId)
+      if (retained !== undefined) return retained
     }
-    const retained = this.#outcomes.find(o => o.opId === opId)
-    if (retained !== undefined) return retained
     for (const item of [...allExecutionView(this.#executionState).partitions].reverse()) {
       const receipt = executionReceipt(this.cas, { partitions: [item] }, opId)
       if (receipt !== null) return {
-        opId, author: receipt.stamp.author, operationId: receipt.operationId,
+        opId, logId: receipt.logId, author: receipt.stamp.author, operationId: receipt.operationId,
         authorTimestampMs: BigInt(receipt.stamp.authorTimestampMs), visibility: item.id === PUBLIC_PARTITION ? 'public' : 'encrypted',
         outcome: receipt.outcome, rejectionCode: receipt.code, events: [],
       }
@@ -1117,9 +1265,17 @@ export class TopicKernel {
     return undefined
   }
 
-  /** Committed outcome list without copying (replaced, never mutated, on each commit). */
+  /**
+   * Committed outcomes of the replayable suffix, without copying (replaced, never mutated, on each
+   * commit). Folded ops' outcomes are in the archive (`outcomes`, `outcomeOf`).
+   */
   get materializedOutcomes(): readonly KernelOperationOutcome[] {
     return this.#outcomes
+  }
+
+  /** Number of archived (folded) outcomes, which precede `materializedOutcomes`. */
+  get archivedCount(): number {
+    return this.#archive.length
   }
 
   get pendingDependencies(): readonly string[] {
@@ -1134,7 +1290,7 @@ export class TopicKernel {
       digest: computeRevisionDigest(historyDigest, this.#stateRoot, view, policyContextDigest),
       view,
       orderLength: this.#frontierOrderLength + this.#order.length,
-      eventsFrom: this.#frontierOrderLength,
+      eventsFrom: this.#frontierOrderLength - this.#archive.length,
     }
   }
 
@@ -1156,7 +1312,7 @@ export class TopicKernel {
   /** Collect all CAS root hashes reachable from current state + retained suffix snapshots + historical $reducers (for local GC). */
   gcRoots(): Set<string> {
     const roots = new Set<string>([...this.#historicalReducerRoots, ...this.#immutableInputRoots, ...this.#operationInputRoots])
-    for (const input of this.#order) for (const dependency of this.#operationReadDependencies.get(metaOf(input).opIdHex) ?? []) roots.add(dependency.hash)
+    for (const dependencies of this.#operationReadDependencies.values()) for (const dependency of dependencies) roots.add(dependency.hash)
     for (const dependency of this.#admissionReadDependencies) roots.add(dependency.hash)
     for (const ref of Object.values(this.#executionState)) roots.add(ref.slice(11))
     extractCasHashes(this.#topics, roots)
@@ -1164,11 +1320,179 @@ export class TopicKernel {
       extractCasHashes(snap.topics, roots)
       for (const ref of Object.values(snap.executionState)) roots.add(ref.slice(11))
     }
+    for (const hash of this.archiveRoots()) roots.add(hash)
     return roots
+  }
+
+  /**
+   * CAS hashes of the outcome archive pages (local history, not state): GC keeps them, snapshot
+   * bundles for peers never ship them.
+   */
+  archiveRoots(): string[] {
+    // Pages of the last durable commit too: a persisted cache may still name a since-grown page.
+    const roots = new Set([...this.#committedPages, ...this.#committedCheckpoints, ...this.#pageArchive().map(page => page.hash)])
+    for (const cp of this.#checkpoints) {
+      if (cp.hash !== null) roots.add(cp.hash)
+      if (cp.snapshot !== null) {
+        extractCasHashes(cp.snapshot.topics, roots)
+        for (const ref of Object.values(cp.snapshot.executionState)) roots.add(ref.slice(11))
+      }
+    }
+    return [...roots]
   }
 
   get cacheRestores(): number {
     return this.#cacheRestores
+  }
+
+  /**
+   * Cut the archive into pages, encoding only pages that are new or still growing (each page's
+   * bytes are kept until `#commitArchive` stores them). Pages hold ARCHIVE_PAGE outcomes, fewer
+   * when that would exceed ARCHIVE_PAGE_BYTES.
+   */
+  #pageArchive(): readonly ArchivePage[] {
+    const pages = this.#archivePages
+    const last = pages.at(-1)
+    let start = last === undefined ? 0 : last.start + last.count
+    // Only an open last page that the archive outgrew is re-encoded.
+    if (last !== undefined && !last.sealed && start < this.#archive.length) { pages.pop(); start = last.start }
+    while (start < this.#archive.length) {
+      const remaining = this.#archive.length - start
+      let count = Math.min(ARCHIVE_PAGE, remaining)
+      let bytes = this.#encodePage(start, count)
+      while (bytes.byteLength > ARCHIVE_PAGE_BYTES && count > 1) { count = Math.ceil(count / 2); bytes = this.#encodePage(start, count) }
+      pages.push({ start, count, hash: computeCasHash(bytes, []), sealed: count === ARCHIVE_PAGE || count < remaining, bytes })
+      start += count
+    }
+    return pages
+  }
+
+  #encodePage(start: number, count: number): Uint8Array {
+    return encodeOutcomePage({ outcomes: this.#archive.slice(start, start + count), groups: this.#archiveGroups.slice(start, start + count) })
+  }
+
+  /** Durably store every archive page not yet stored. */
+  async #commitArchive(): Promise<void> {
+    const pages = this.#pageArchive()
+    for (let i = 0; i < pages.length; i++) {
+      const page = pages[i]!
+      if (page.bytes === null) continue
+      await this.cas.put(page.bytes, [], this.#cachePartition)
+      if (this.#archivePages[i] === page) this.#archivePages[i] = { ...page, bytes: null }
+    }
+    this.#committedPages = pages.map(page => page.hash)
+  }
+
+  /**
+   * Durably store every fold checkpoint not yet stored: one CAS node with the checkpoint's
+   * bookkeeping and links to its complete execution state and topic values (one node per topic
+   * content, shared across checkpoints; each links the CAS hashes its value names, so GC keeps
+   * the state a checkpoint rewinds to).
+   */
+  async #commitCheckpoints(partition: CasPartition): Promise<void> {
+    for (const cp of this.#checkpoints) {
+      if (cp.hash !== null || cp.unstorable === true || cp.snapshot === null) continue
+      const snap = cp.snapshot
+      try {
+        const topics: Record<string, string> = {}
+        for (const name of Object.keys(snap.topics).sort()) {
+          const contentHash = snap.topicHashes.get(name) ?? topicHashOf(snap.topics[name]!)
+          const memoKey = `${typeof snap.topics[name]}:${contentHash}`
+          let node = this.#topicNodes.get(memoKey)
+          if (node === undefined) {
+            const refs = new Set<string>()
+            extractCasHashes(snap.topics[name]!, refs)
+            node = await this.cas.put(utf8(JSON.stringify(snap.topics[name])), [...refs].sort(), partition)
+            this.#topicNodes.set(memoKey, node)
+          }
+          topics[name] = node
+        }
+        const sorted = (m: ReadonlyMap<string, string | number>): Record<string, string | number> => Object.fromEntries([...m].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+        const body = {
+          tag: CHECKPOINT_TAG, logId: this.logIdHex, pos: cp.pos,
+          last: [cp.last.authorTimestampMs.toString(), bytesToHex(cp.last.author), bytesToHex(cp.last.opId)],
+          maxTs: cp.maxTs.toString(), executionState: snap.executionState, stateRoot: snap.stateRoot,
+          historyDigests: sorted(snap.historyDigests), topics,
+        }
+        cp.hash = await this.cas.put(utf8(JSON.stringify(body)), [...new Set([...Object.values(snap.executionState).map(ref => ref.slice(11)), ...Object.values(topics)])].sort(), partition)
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== 'CAS_CHUNK_TOO_LARGE') throw error
+        cp.unstorable = true
+      }
+    }
+    this.#committedCheckpoints = this.#checkpoints.flatMap(cp => cp.hash === null ? [] : [cp.hash])
+  }
+
+  /** Decode a complete-state rewind base, leaving its persistent execution maps lazy. */
+  async #loadCheckpoint(cp: FoldCheckpoint): Promise<KernelSnapshot | null> {
+    if (cp.hash === null) return null
+    try {
+      const allowed = this.#cachePartition === 'public' ? 'public' : 'any'
+      const node = await this.cas.get(cp.hash, allowed)
+      if (node === null) return null
+      const raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(node.bytes)) as {
+        tag?: unknown; logId?: unknown; pos?: unknown; last?: unknown; maxTs?: unknown; stateRoot?: unknown
+        historyDigests?: Record<string, string>; executionState?: ExecutionState; topics?: Record<string, string>
+      }
+      if (raw.tag !== CHECKPOINT_TAG || raw.logId !== this.logIdHex || raw.pos !== cp.pos || typeof raw.stateRoot !== 'string' ||
+          raw.topics === null || typeof raw.topics !== 'object' || Array.isArray(raw.topics) || raw.executionState === undefined ||
+          !Array.isArray(raw.last) || raw.last.length !== 3 || raw.last[0] !== cp.last.authorTimestampMs.toString() ||
+          raw.last[1] !== bytesToHex(cp.last.author) || raw.last[2] !== bytesToHex(cp.last.opId) || raw.maxTs !== cp.maxTs.toString()) return null
+      const topics: Record<string, JsonValue> = {}
+      for (const [name, hash] of Object.entries(raw.topics)) {
+        const topicNode = await this.cas.get(hash, allowed)
+        if (topicNode === null) return null
+        topics[name] = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(topicNode.bytes)) as JsonValue
+      }
+      const topicHashes = computeTopicHashes(topics)
+      const stateRoot = stateRootFromHashes(this.genesis.privateLog, topics, topicHashes, raw.executionState)
+      const historyDigests = new Map(Object.entries(raw.historyDigests ?? {}))
+      if (stateRoot !== raw.stateRoot || !validDigestMap(Object.fromEntries(historyDigests))) return null
+      if (!await this.#loadCacheBase({
+        v: 4, logId: this.logIdHex, blindHostMode: this.blindHostMode, topics, executionState: raw.executionState,
+        stateRoot, historyDigests: Object.fromEntries(historyDigests), historyDigest: combineHistoryDigests(historyDigests),
+        frontierOpIds: [], frontierMaxTimestampMs: cp.maxTs, orderOpIds: [], outcomes: [],
+      })) return null
+      const links = [...new Set([...Object.values(raw.executionState).map(ref => ref.slice(11)), ...Object.values(raw.topics)])].sort()
+      if (node.links.length !== links.length || node.links.some((hash, i) => hash !== links[i])) return null
+      perfCount('kernel.unfold.stored')
+      return { topics, topicHashes, executionState: { ...raw.executionState }, historyDigests, stateRoot, orderLength: 0 }
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Fold the first `k` suffix ops (k a multiple of the snapshot interval with a snapshot there)
+   * into the frontier: their outcomes move to the archive, positions shift down by `k`. Local
+   * bookkeeping only: state, digests and every outcome stay exactly as they were.
+   */
+  #foldPrefix(k: number): void {
+    for (let i = 0; i < k; i++) {
+      const o = this.#outcomes[i]!
+      this.#archive.push(o)
+      this.#archiveGroups.push(this.#outcomeLog.get(o.opId)?.group ?? null)
+      this.#frontierOpIds.add(o.opId)
+      if (o.authorTimestampMs > this.#frontierMaxTimestampMs) this.#frontierMaxTimestampMs = o.authorTimestampMs
+      // A fold checkpoint at every multiple of the checkpoint interval (a suffix snapshot is there).
+      const snap = this.#archive.length % this.#foldCheckpoint === 0 ? this.#snapshots.get(i + 1) : undefined
+      if (snap !== undefined) {
+        const order = operationOrderOf(this.#order[i]!)
+        this.#checkpoints.push({
+          pos: this.#archive.length, maxTs: this.#frontierMaxTimestampMs, snapshot: { ...snap, orderLength: 0 }, hash: null,
+          last: { authorTimestampMs: order.authorTimestampMs, author: order.author, opId: this.#order[i]!.opId },
+        })
+      }
+    }
+    const last = this.#order[k - 1]!
+    this.#foldedLast = { authorTimestampMs: operationOrderOf(last).authorTimestampMs, author: operationOrderOf(last).author, opId: last.opId }
+    this.#frontierOrderLength += k
+    this.#order = this.#order.slice(k)
+    this.#outcomes = this.#outcomes.slice(k)
+    const snapshots = new Map<number, KernelSnapshot>()
+    for (const [idx, snap] of this.#snapshots) if (idx >= k) snapshots.set(idx - k, { ...snap, orderLength: idx - k })
+    this.#snapshots = snapshots
+    if (this.#stuckIndex >= 0) this.#stuckIndex -= k
   }
 
   /**
@@ -1183,7 +1507,7 @@ export class TopicKernel {
     let maxTs = this.#frontierMaxTimestampMs
     if (!includeSuffix) for (const o of this.#outcomes) if (o.authorTimestampMs > maxTs) maxTs = o.authorTimestampMs
     return {
-      v: 3,
+      v: 4,
       logId: this.logIdHex,
       blindHostMode: this.blindHostMode,
       topics: this.#topics,
@@ -1195,24 +1519,29 @@ export class TopicKernel {
       frontierMaxTimestampMs: maxTs,
       orderOpIds: includeSuffix ? orderOpIds : [],
       outcomes: includeSuffix ? this.#outcomes : [],
+      ...(includeSuffix && this.#archive.length > 0 ? { archive: this.#pageArchive().map(page => page.hash), archivedCount: this.#archive.length } : {}),
+      ...(includeSuffix && this.#checkpoints.some(cp => cp.hash !== null) ? {
+        checkpoints: this.#checkpoints.filter(cp => cp.hash !== null).map(cp => ({
+          hash: cp.hash!, pos: cp.pos, maxTs: cp.maxTs,
+          last: { authorTimestampMs: cp.last.authorTimestampMs, author: bytesToHex(cp.last.author), opId: bytesToHex(cp.last.opId) },
+        })),
+      } : {}),
     }
   }
 
-  /** Validate state commitments while leaving execution-map paths lazy. */
+  /** Validate complete state commitments; code, data and execution-map dependencies fault on access. */
   async #loadCacheBase(cache: KernelMaterializedCache): Promise<boolean> {
-    if (cache.v !== 3 || cache.logId !== this.logIdHex || cache.blindHostMode !== this.blindHostMode ||
+    if (cache.v !== 4 || cache.logId !== this.logIdHex || cache.blindHostMode !== this.blindHostMode ||
         !Array.isArray(cache.orderOpIds) || !Array.isArray(cache.frontierOpIds) || !Array.isArray(cache.outcomes) ||
-        cache.orderOpIds.length !== cache.outcomes.length || cache.executionState === null ||
+        cache.orderOpIds.length !== cache.outcomes.length || cache.outcomes.some((outcome: unknown) =>
+          outcome === null || typeof outcome !== 'object' || !('logId' in outcome) || typeof outcome.logId !== 'string' || !/^[0-9a-f]{64}$/u.test(outcome.logId)) ||
+        cache.executionState === null ||
         typeof cache.executionState !== 'object' || Array.isArray(cache.executionState) ||
         Object.entries(cache.executionState).some(([partition, ref]) =>
           (partition !== 'public' && partition !== 'default' && !/^[0-9a-f]{64}$/u.test(partition)) ||
           (this.blindHostMode && partition !== 'public') || typeof ref !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(ref))) return false
     if (computeStateRoot(cache.topics, this.genesis.privateLog, cache.executionState) !== cache.stateRoot ||
         !validDigestMap(cache.historyDigests) || combineHistoryDigests(cache.historyDigests) !== cache.historyDigest) return false
-    const neededCas = new Set<string>()
-    extractRequiredCasHashes(cache.topics, neededCas)
-    const allowed = this.blindHostMode || !this.genesis.privateLog ? 'public' : 'any'
-    for (const hash of neededCas) if (!this.cas.hasSync(hash, allowed) && await this.cas.get(hash, allowed) === null) return false
     return true
   }
 
@@ -1229,20 +1558,23 @@ export class TopicKernel {
    * Restore materialized state directly from a previously exported cache if:
    * - logId, blindHostMode, and recomputed stateRoot match exactly,
    * - execution roots match the complete state commitment (map paths remain lazy), and
-   * - every suffix op id in cache.orderOpIds is present in `inputs` (in canonical order).
+   * - every suffix op id in cache.orderOpIds is present in `inputs` (in canonical order), and
+   * - all local outcome archive pages are held (`preloaded` can reuse their decoded contents).
    * O(N) id lookups; no re-sort. Inputs not in the cache are applied by the next materialize().
    * Returns true on cache hit, false on miss.
    */
   restoreMaterializedCache(
     cache: KernelMaterializedCache,
     inputs: readonly KernelOperationInput[],
+    preloaded?: LoadedOutcomeArchive,
   ): Promise<boolean> {
-    return this.#exclusive(() => this.#restoreMaterializedCacheNow(cache, inputs))
+    return this.#exclusive(() => this.#restoreMaterializedCacheNow(cache, inputs, preloaded))
   }
 
   async #restoreMaterializedCacheNow(
     cache: KernelMaterializedCache,
     inputs: readonly KernelOperationInput[],
+    preloaded: LoadedOutcomeArchive | undefined,
   ): Promise<boolean> {
     if (cache.orderOpIds === undefined || (cache.orderOpIds.length === 0 && (cache.frontierOpIds?.length ?? 0) === 0)) return false
     if (!await this.#loadCacheBase(cache)) return false
@@ -1253,6 +1585,8 @@ export class TopicKernel {
       if (this.blindHostMode && this.genesis.privateLog && operationOrderOf(item).visibility !== 'public') continue
       byId.set(meta.opIdHex, item)
     }
+    const archived = preloaded ?? await loadOutcomeArchive(this.cas, cache)
+    if (archived === null) return false
     const prefixLen = cache.orderOpIds.length
     const order: KernelOperationInput[] = new Array<KernelOperationInput>(prefixLen)
     for (let i = 0; i < prefixLen; i++) {
@@ -1269,6 +1603,21 @@ export class TopicKernel {
     this.#resetLogs()
     this.#executionState = { ...cache.executionState }
     this.#restoreBranchAvailability()
+    this.#archive = archived.outcomes.slice()
+    this.#archiveGroups = archived.groups.slice()
+    this.#archivePages = archived.pages.map((page, i) => ({ ...page, sealed: page.count === ARCHIVE_PAGE || i < archived.pages.length - 1, bytes: null }))
+    this.#committedPages = archived.pages.map(page => page.hash)
+    for (let i = 0; i < this.#archive.length; i++) {
+      const outcome = this.#archive[i]!
+      this.#outcomeLog.add(outcome.opId, { outcome: outcome.outcome, visibility: outcome.visibility, group: this.#archiveGroups[i]! })
+    }
+    const lastArchived = this.#archive.at(-1)
+    this.#foldedLast = lastArchived === undefined ? null : { authorTimestampMs: lastArchived.authorTimestampMs, author: hexToBytes(lastArchived.author), opId: hexToBytes(lastArchived.opId) }
+    this.#checkpoints = (cache.checkpoints ?? []).filter(cp => cp.pos <= this.#archive.length).map(cp => ({
+      pos: cp.pos, maxTs: cp.maxTs, snapshot: null, hash: cp.hash,
+      last: { authorTimestampMs: cp.last.authorTimestampMs, author: hexToBytes(cp.last.author), opId: hexToBytes(cp.last.opId) },
+    }))
+    this.#committedCheckpoints = this.#checkpoints.map(cp => cp.hash!)
     for (let i = 0; i < this.#outcomes.length; i++) {
       const o = this.#outcomes[i]!
       const group = this.genesis.privateLog && o.visibility === 'encrypted' ? (order[i]!.group ?? DEFAULT_GROUP) : null
@@ -1277,6 +1626,8 @@ export class TopicKernel {
     this.#frontierOpIds = new Set(cache.frontierOpIds)
     this.#frontierOrderLength = cache.frontierOpIds.length
     this.#frontierMaxTimestampMs = BigInt(cache.frontierMaxTimestampMs ?? 0n)
+    // The cache states only the overall frontier max: a safe bound for an adopted part.
+    this.#adoptedMaxTimestampMs = cache.frontierOpIds.length > archived.outcomes.length ? BigInt(cache.frontierMaxTimestampMs ?? 0n) : 0n
     this.#historyDigests = new Map(Object.entries(cache.historyDigests))
     this.#stateRoot = cache.stateRoot
     this.#pendingDependencies.clear()
@@ -1349,6 +1700,7 @@ export class TopicKernel {
     this.#frontierOpIds = new Set([...cache.frontierOpIds, ...cache.orderOpIds])
     this.#frontierOrderLength = this.#frontierOpIds.size
     this.#frontierMaxTimestampMs = maxTs
+    this.#adoptedMaxTimestampMs = maxTs
     this.#pendingDependencies.clear()
     this.#skippedOpIds.clear()
     this.#snapshots.clear()
@@ -1377,22 +1729,32 @@ export class TopicKernel {
 
   async #materializeNow(inputs: readonly KernelOperationInput[]): Promise<KernelMaterializeResult> {
     if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
+    // A pass that rewound into folded history failed mid-way: its live logs reach below the
+    // frontier, so only a full replay by the caller is exact.
+    if (this.#unfoldFailed) throw new Error('KERNEL_FRONTIER_REWIND')
     // Filter for blindHostMode and logId, sort strictly by canonical comparator
     const entries: SortedInputEntry<KernelOperationInput>[] = []
     const seenIds = new Set<string>()
+    let archivedHeld = 0
     for (const item of inputs) {
       const meta = metaOf(item)
       if (this.blindHostMode && this.genesis.privateLog && operationOrderOf(item).visibility !== 'public') continue
       const opIdHex = meta.opIdHex
-      if (this.#frontierOpIds.has(opIdHex)) continue
+      if (seenIds.has(opIdHex)) continue
+      seenIds.add(opIdHex)
+      if (this.#frontierOpIds.has(opIdHex)) {
+        if (this.#outcomeLog.positionBefore(opIdHex, this.#archive.length) !== undefined) archivedHeld++
+        continue
+      }
       const partition = this.genesis.privateLog && operationOrderOf(item).visibility === 'encrypted'
         ? item.load === undefined ? item.core.encryptionContext!.group : item.group ?? DEFAULT_GROUP
         : PUBLIC_PARTITION
+      let covered: boolean
       try {
         for (;;) {
           try {
             const baseline = this.#snapshots.get(0) ?? this.#genesisSnapshot
-            if (executionCovered(this.cas, baseline.executionState, partition, opIdHex)) seenIds.add(opIdHex)
+            covered = executionCovered(this.cas, baseline.executionState, partition, opIdHex)
             break
           } catch (error) {
             if (!(error instanceof SharedValueMissingDependencyError) || !await this.cas.ensureLoaded(error.hash, error.partition)) throw error
@@ -1404,12 +1766,19 @@ export class TopicKernel {
         this.#skippedOpIds = new Set([opIdHex])
         return { revision: this.revision('local'), outcomes: this.#outcomes, replayedFrom: this.#outcomes.length, pendingDependencies: this.pendingDependencies, skippedOpIds: [...this.#skippedOpIds] }
       }
-      if (seenIds.has(opIdHex)) continue
-      seenIds.add(opIdHex)
+      if (covered) continue
       entries.push({ id: opIdHex, item })
     }
+    // A folded op left the eligible set (e.g. history admission now excludes it): rewind to a
+    // fold checkpoint before it, as an unfolded kernel would have rewound to before it.
+    let missingAt: number | null = null
+    if (archivedHeld !== this.#archive.length) {
+      const held = new Set<string>()
+      for (const item of inputs) held.add(metaOf(item).opIdHex)
+      missingAt = Math.max(0, this.#archive.findIndex(o => !held.has(o.opId)))
+    }
     // Canonical order, reusing the previous pass's order (exactly a full sort; sorted-inputs.ts).
-    const eligible = this.#sortedInputs.update(entries)
+    let eligible = this.#sortedInputs.update(entries)
 
     // Find first divergence point from current materialized prefix
     let diff = 0
@@ -1418,12 +1787,26 @@ export class TopicKernel {
       if (prev !== next && metaOf(prev).opIdHex !== metaOf(next).opIdHex) break
       diff++
     }
+    // Fold the settled prefix of a long suffix (unchanged by this pass: k <= diff; also
+    // on an otherwise idle pass, so a full replay's long suffix folds on the next materialize) into the frontier.
+    let folded = 0
+    if (missingAt === null && !this.#logsDirty && this.#foldHigh > 0 && this.#order.length > this.#foldHigh) {
+      const k = Math.floor(Math.min(diff, this.#order.length - this.#foldKeep) / this.#snapshotInterval) * this.#snapshotInterval
+      if (k > 0 && this.#snapshots.has(k)) {
+        this.#foldPrefix(k)
+        this.#sortedInputs.dropPrefix(k)
+        folded = k
+        diff -= k
+        eligible = eligible.slice(k)
+      }
+    }
     // Fast path: identical eligible set and no pending dependencies — nothing to re-evaluate
-    if (diff === eligible.length && this.#order.length === eligible.length && this.#pendingDependencies.size === 0) {
+    if (missingAt === null && diff === eligible.length && this.#order.length === eligible.length && this.#pendingDependencies.size === 0) {
       return {
         revision: this.revision('local'),
         outcomes: this.#outcomes,
         replayedFrom: this.#outcomes.length,
+        ...(folded > 0 ? { folded } : {}),
         pendingDependencies: this.pendingDependencies,
         skippedOpIds: [...this.#skippedOpIds],
       }
@@ -1441,19 +1824,53 @@ export class TopicKernel {
     for (const idx of this.#snapshots.keys()) {
       if (idx <= diff && idx > snapIndex) snapIndex = idx
     }
-    const snapshotAt = this.#snapshots.get(snapIndex)
-    // A frontier (snapshot bootstrap) cannot be rewound: an op that would sort before ops folded
-    // into it, or a rewind below the restored suffix base, needs a full replay by the caller.
-    if (snapshotAt === undefined) throw new Error('KERNEL_FRONTIER_REWIND')
-    if (this.#frontierOrderLength > 0) {
-      for (let i = diff; i < eligible.length; i++) {
-        if (operationOrderOf(eligible[i]!).authorTimestampMs <= this.#frontierMaxTimestampMs) throw new Error('KERNEL_FRONTIER_REWIND')
+    let snapshotAt = this.#snapshots.get(snapIndex)
+    let unfold: Unfold | null = null
+    if (this.#frontierOrderLength > 0 && (missingAt !== null || diff < eligible.length)) {
+      // Folded ops are ordered precisely (eligible is sorted, so its first changed op decides):
+      // an op that sorts before the last folded op rewinds to the nearest fold checkpoint
+      // before it (a full replay by the caller when there is none); an adopted frontier is
+      // known only by its max timestamp.
+      const last = this.#foldedLast
+      let firstKey: OrderKey | null = null
+      if (diff < eligible.length) {
+        const first = operationOrderOf(eligible[diff]!)
+        firstKey = { authorTimestampMs: first.authorTimestampMs, author: first.author, opId: eligible[diff]!.opId }
+      }
+      const late = firstKey !== null && last !== null && compareOperationOrder(firstKey, last) <= 0
+      if (late || missingAt !== null) {
+        const cp = this.#checkpointBefore(missingAt ?? Number.POSITIVE_INFINITY, late ? firstKey : null)
+        unfold = cp === null ? null : await this.#prepareUnfold(cp, inputs, entries)
+        if (unfold === null) throw new Error('KERNEL_FRONTIER_REWIND')
+        eligible = unfold.eligible
+        diff = 0
+        snapIndex = 0
+        snapshotAt = unfold.snapshot
+      }
+      if (this.#frontierOrderLength > this.#archive.length) {
+        for (let i = diff; i < eligible.length; i++) {
+          if (operationOrderOf(eligible[i]!).authorTimestampMs <= this.#adoptedMaxTimestampMs) throw new Error('KERNEL_FRONTIER_REWIND')
+        }
       }
     }
+    // A rewind below the restored suffix base (its snapshots are not persisted) goes to the last
+    // fold checkpoint; with none, a frontier cannot be rewound: the caller replays every op.
+    if (snapshotAt === undefined && unfold === null && diff < eligible.length) {
+      const first = operationOrderOf(eligible[diff]!)
+      const cp = this.#checkpointBefore(Number.POSITIVE_INFINITY, { authorTimestampMs: first.authorTimestampMs, author: first.author, opId: eligible[diff]!.opId })
+      unfold = cp === null ? null : await this.#prepareUnfold(cp, inputs, entries)
+      if (unfold !== null) {
+        eligible = unfold.eligible
+        diff = 0
+        snapIndex = 0
+        snapshotAt = unfold.snapshot
+      }
+    }
+    if (snapshotAt === undefined) throw new Error('KERNEL_FRONTIER_REWIND')
     const snap = snapshotAt
     // Rewind the live logs to the snapshot (O(rewound ops)); topic values are immutable so the
     // working topic record is a shallow copy.
-    this.#outcomeLog.truncate(snapIndex)
+    this.#outcomeLog.truncate((unfold?.cp.pos ?? this.#archive.length) + snapIndex)
     this.#logsDirty = true
     const work: KernelMutableState = {
       topics: { ...snap.topics },
@@ -1464,14 +1881,17 @@ export class TopicKernel {
       stateRoot: snap.stateRoot,
     }
     const nextSnapshots = new Map<number, KernelSnapshot>()
-    for (const [idx, s] of this.#snapshots) {
-      if (idx <= snapIndex && (idx === 0 || idx % this.#snapshotInterval === 0 || idx === snapIndex)) {
-        nextSnapshots.set(idx, s)
+    if (unfold !== null) nextSnapshots.set(0, { ...snap, orderLength: 0 })
+    else {
+      for (const [idx, s] of this.#snapshots) {
+        if (idx <= snapIndex && (idx === 0 || idx % this.#snapshotInterval === 0 || idx === snapIndex)) {
+          nextSnapshots.set(idx, s)
+        }
       }
     }
 
-    const nextOutcomes = this.#outcomes.slice(0, snapIndex)
-    const nextOrder = this.#order.slice(0, snapIndex)
+    const nextOutcomes = unfold !== null ? [] : this.#outcomes.slice(0, snapIndex)
+    const nextOrder = unfold !== null ? [] : this.#order.slice(0, snapIndex)
     const nextPendingDeps = new Set<string>()
     const nextSkippedOps = new Set<string>()
     let stuck: KernelStuckOp | null = null
@@ -1542,6 +1962,7 @@ export class TopicKernel {
       await this.cas.flushBatch()
       // Atomically commit all derived state once replay and CAS flush succeed so concurrent
       // readers never observe a rewound or partially materialized kernel.
+      if (unfold !== null) this.#commitUnfold(unfold)
       this.#topics = work.topics
       this.#topicHashes = work.topicHashes
       this.#executionState = work.executionState
@@ -1558,6 +1979,7 @@ export class TopicKernel {
       this.#stuckRetry = false
     } catch (err) {
       this.cas.rollbackBatch()
+      if (unfold !== null) this.#unfoldFailed = true
       throw err
     }
 
@@ -1566,10 +1988,55 @@ export class TopicKernel {
       // Committed outcome arrays are never mutated in place, so callers may hold this reference.
       outcomes: this.#outcomes,
       replayedFrom: Math.min(snapIndex, this.#outcomes.length),
+      ...(folded > 0 ? { folded } : {}),
+      ...(unfold !== null ? { unfolded: unfold.moved } : {}),
       pendingDependencies: this.pendingDependencies,
       skippedOpIds: [...this.#skippedOpIds],
       ...(this.#stuck === null ? {} : { stuck: this.#stuck }),
     }
+  }
+
+  #unfoldFailed = false
+
+  /** Latest fold checkpoint at or before archive position `pos` whose last op sorts before `key`. */
+  #checkpointBefore(pos: number, key: OrderKey | null): FoldCheckpoint | null {
+    for (let i = this.#checkpoints.length - 1; i >= 0; i--) {
+      const cp = this.#checkpoints[i]!
+      if (cp.pos <= pos && (key === null || compareOperationOrder(cp.last, key) < 0)) return cp
+    }
+    return null
+  }
+
+  /**
+   * Plan a rewind to fold checkpoint `cp`: its complete state, archived outcomes after it and eligible
+   * order with their ops back in it. Nothing is committed until the replay succeeds.
+   */
+  async #prepareUnfold(cp: FoldCheckpoint, inputs: readonly KernelOperationInput[], entries: readonly SortedInputEntry<KernelOperationInput>[]): Promise<Unfold | null> {
+    const snapshot = cp.snapshot ?? await this.#loadCheckpoint(cp)
+    if (snapshot === null) return null
+    const moved = this.#archive.slice(cp.pos)
+    const wanted = new Set(moved.map(o => o.opId))
+    const back: SortedInputEntry<KernelOperationInput>[] = []
+    for (const item of inputs) {
+      const id = metaOf(item).opIdHex
+      if (wanted.delete(id)) back.push({ id, item })
+    }
+    this.#sortedInputs.reset()
+    perfCount('kernel.unfold')
+    return { cp, snapshot, moved, eligible: this.#sortedInputs.update([...back, ...entries]) }
+  }
+
+  /** Commit a rewind to a fold checkpoint: archived ops after it are suffix ops again. */
+  #commitUnfold(unfold: Unfold): void {
+    const { cp, moved } = unfold
+    for (const o of moved) this.#frontierOpIds.delete(o.opId)
+    this.#archive.length = cp.pos
+    this.#archiveGroups.length = cp.pos
+    this.#archivePages = this.#archivePages.filter(page => page.start + page.count <= cp.pos)
+    this.#frontierOrderLength -= moved.length
+    this.#frontierMaxTimestampMs = cp.maxTs
+    this.#foldedLast = cp.last
+    this.#checkpoints = this.#checkpoints.filter(c => c.pos <= cp.pos)
   }
 
   #stuck: KernelStuckOp | null = null
@@ -1674,6 +2141,7 @@ export class TopicKernel {
         kind: 'done',
         outcome: {
           opId: opIdHex,
+          logId: bytesToHex(core.logId),
           author: authorHex,
           operationId: core.operationId,
           authorTimestampMs: core.authorTimestampMs,
@@ -1775,6 +2243,7 @@ export class TopicKernel {
       kind: 'done',
       outcome: {
         opId: opIdHex,
+        logId: bytesToHex(core.logId),
         author: authorHex,
         operationId: core.operationId,
         authorTimestampMs: core.authorTimestampMs,
@@ -2327,10 +2796,11 @@ export class TopicKernel {
     const executionState = isPublicOnly
       ? executionView(executionOverride ?? this.#executionState, PUBLIC_PARTITION, this.genesis.privateLog)
       : allExecutionView(executionOverride ?? this.#executionState)
-    const historyRows = this.#outcomes
+    const eventsFrom = this.#frontierOrderLength - this.#archive.length
+    const historyRows = this.outcomes
       .filter(o => !isPublicOnly || o.visibility === 'public')
       .map((o, idx) => ({
-        seq: this.#frontierOrderLength + idx,
+        seq: eventsFrom + idx,
         opId: o.opId,
         author: o.author,
         operationId: o.operationId,
@@ -2402,6 +2872,10 @@ export class TopicKernel {
     readonly targetOpId: string | null
   }> {
     let targetLen = 0
+    // Folded state has no rewind base: the caller replays every op on an unfolded kernel.
+    if ('opId' in target ? this.#frontierOpIds.has(target.opId) : this.#frontierOrderLength > 0 && target.atTimestampMs < this.#frontierMaxTimestampMs) {
+      throw new Error('TIME_TRAVEL_BEFORE_FRONTIER')
+    }
     if ('opId' in target) {
       const idx = this.#order.findIndex(item => bytesToHex(item.opId) === target.opId)
       if (idx < 0) throw new Error(`TIME_TRAVEL_OP_NOT_FOUND:${target.opId}`)
@@ -2427,7 +2901,7 @@ export class TopicKernel {
       topics: { ...snap.topics },
       topicHashes: new Map(snap.topicHashes),
       executionState: { ...snap.executionState },
-      outcomes: this.#outcomeLog.clone(snapIndex),
+      outcomes: this.#outcomeLog.clone(this.#archive.length + snapIndex),
       historyDigests: new Map(snap.historyDigests),
       stateRoot: snap.stateRoot,
     }
@@ -2457,7 +2931,7 @@ export class TopicKernel {
       digest: computeRevisionDigest(combineHistoryDigests(work.historyDigests), work.stateRoot, 'local', this.#policyContextDigest),
       view: 'local',
       orderLength: targetLen,
-      eventsFrom: this.#frontierOrderLength,
+      eventsFrom: this.#frontierOrderLength - this.#archive.length,
     }
     return {
       revision,
@@ -2559,7 +3033,7 @@ export class TopicKernel {
       topics: { ...this.#topics },
       topicHashes: new Map(this.#topicHashes),
       executionState: { ...this.#executionState },
-      outcomes: this.#outcomeLog.clone(this.#outcomes.length),
+      outcomes: this.#outcomeLog.clone(this.#archive.length + this.#outcomes.length),
       historyDigests: new Map(this.#historyDigests),
       stateRoot: this.#stateRoot,
     }

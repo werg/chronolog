@@ -430,7 +430,9 @@ export class BlindHostControl {
       const caches: Uint8Array[] = []
       const roots = new Set<string>()
       for (const kernel of kernels) {
+        await kernel.commitMaterializedCache()
         for (const root of Object.values(kernel.executionState)) roots.add(parseCasRef(root))
+        for (const root of kernel.archiveRoots()) roots.add(root)
         caches.push(encodeMaterializedCache(kernel.exportMaterializedCache()))
       }
       const nodes: Uint8Array[] = []

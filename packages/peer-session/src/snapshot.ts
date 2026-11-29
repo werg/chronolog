@@ -26,7 +26,7 @@ import {
   type AdmissionEvidence,
   type SigningIdentity,
 } from '@chronolog/authority'
-import { computePartitionRoots, encodeMaterializedCache, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
+import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
 import type { ComputationResult } from '@chronolog/protocol'
 import { parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { standardModuleHashes } from './standard-modules.js'
@@ -39,6 +39,7 @@ import {
   encodeSnapshotBundle,
   openSnapshotBundle,
   snapshotCoverage,
+  CoverageTracker,
   snapshotEvidence,
   type OpenedSnapshotBundle,
   type SnapshotBundleHeader,
@@ -171,6 +172,10 @@ export class SessionSnapshots {
   readonly #storedBundle: StoredSnapshotBundle
   /** The replica's own sealed cache, waiting for the ops of its suffix. */
   #pendingCache: KernelMaterializedCache | null = null
+  #pendingArchive: LoadedOutcomeArchive | null = null
+  /** Covered op and envelope sets of the local cache, tracked across persists (incremental digests). */
+  readonly #opsCoverage = new CoverageTracker()
+  readonly #envelopesCoverage = new CoverageTracker()
   #provisional: Provisional | null = null
   /** Frontier trusted without replay (`administrators`); `audit()` can still verify it. */
   #trusted: Provisional | null = null
@@ -230,6 +235,7 @@ export class SessionSnapshots {
   /** An externally trusted state must not become an unconditional own cache on reload. */
   async invalidateLocalCache(): Promise<void> {
     this.#pendingCache = null
+    this.#pendingArchive = null
     this.#lastPersistedDigest = ''
     if (this.#o.store.delete !== undefined) await this.#o.store.delete(this.#o.cacheKey, { durability: 'relaxed' })
     else await this.#o.store.put(this.#o.cacheKey, new Uint8Array(0), { durability: 'relaxed' })
@@ -258,21 +264,30 @@ export class SessionSnapshots {
 
   /**
    * Load the persisted local cache. It is used only when this device sealed it; its suffix op ids
-   * were verified by this replica before they were folded in (frontier ids never become trusted).
+   * were verified by this replica before they were folded in. Adopted snapshot frontier ids do
+   * not become trusted facts; only this replica's suffix and local outcome archive do.
    */
   /** Outcomes of the hydrated (not yet restored) local cache: the order fields of every op it folded. */
   get pendingLocalOutcomes(): KernelMaterializedCache['outcomes'] {
-    return this.#pendingCache?.outcomes ?? []
+    if (this.#pendingCache === null) return []
+    const archived = this.#pendingArchive?.outcomes ?? []
+    return archived.length === 0 ? this.#pendingCache.outcomes : [...archived, ...this.#pendingCache.outcomes]
   }
 
   async hydrateLocalCache(bytes: Uint8Array): Promise<void> {
     const opened = await this.#open(bytes, true)
     if (opened === null || opened.header.sealer !== this.#o.identity.publicKey) return
     if (opened.casNodes.length > 0) await this.#o.cas.putManyVerified(opened.casNodes)
+    // Folded outcomes live in CAS pages; a cache whose archive is not held cannot be restored.
+    const archive = (opened.cache.archivedCount ?? 0) > 0 ? await loadOutcomeArchive(this.#o.cas, opened.cache) : null
+    if ((opened.cache.archivedCount ?? 0) > 0 && archive === null) return
     this.#pendingCache = opened.cache
     // This authenticated local cache is never persisted from provisional state.
     this.#replayBase = opened.replayBase === null ? null : { computation: opened.replayBase, verification: 'admitted' }
+    this.#pendingArchive = archive
     this.#o.facts.trust(opened.cache.orderOpIds)
+    // Archived ops were suffix ops this replica verified before it folded them.
+    if (archive !== null) this.#o.facts.trust(archive.outcomes.map(o => o.opId))
   }
 
   /** Is the bundle verified (sealed here, or attested by embedded evidence the log's policy verifies)? */
@@ -433,10 +448,11 @@ export class SessionSnapshots {
       if (!adopted && entry.stored && this.#provisional === null) this.#storedBundle.save(null)
     }
     if (this.#pendingCache !== null && (eligible.length > 0 || this.#pendingCache.frontierOpIds.length > 0)) {
-      const cached = this.#pendingCache
+      const cached = this.#pendingCache, archive = this.#pendingArchive
       this.#pendingCache = null
+      this.#pendingArchive = null
       await this.#o.upgradeKernelForSqlite(cached.topics.$reducers)
-      if (await this.#o.kernel().restoreMaterializedCache(cached, eligible)) {
+      if (await this.#o.kernel().restoreMaterializedCache(cached, eligible, archive ?? undefined)) {
         this.#cacheHits++
         // The stored cache already describes this revision; do not rewrite it unless it changes.
         this.#lastPersistedDigest = this.#o.kernel().revision('local').digest
@@ -542,13 +558,16 @@ export class SessionSnapshots {
       return
     }
     try {
+      await kernel.commitMaterializedCache()
       const cache = kernel.exportMaterializedCache()
+      const opIds = [...cache.frontierOpIds, ...cache.orderOpIds]
       const bytes = await encodeSnapshotBundle({
         logId: this.#o.logId,
         cache,
         casNodes: [],
         partitions: kernel.partitionRoots(),
-        envelopes: snapshotCoverage(this.#o.facts.envelopeDigestsOf([...cache.frontierOpIds, ...cache.orderOpIds])),
+        ops: this.#opsCoverage.coverage(opIds),
+        envelopes: this.#envelopesCoverage.coverage(this.#o.facts.envelopeDigestsOf(opIds)),
         evidence: [],
         replayBase: this.checkpointBase?.computation ?? null,
         sealer: this.#o.identity,
