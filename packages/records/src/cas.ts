@@ -18,6 +18,22 @@ export interface CasNode {
   readonly links: readonly string[]
 }
 
+const PREPARED_NODE = Symbol('chronolog.preparedCasNode')
+/** An immutable, already encoded and hashed node; constructing one does not store it anywhere. */
+export interface PreparedCasNode {
+  readonly hash: string
+  readonly byteLength: number
+  readonly [PREPARED_NODE]: true
+}
+interface PreparedNodeData { readonly encoded: Uint8Array; readonly node: CasNode }
+const preparedNodes = new WeakMap<PreparedCasNode, PreparedNodeData>()
+
+function preparedData(prepared: PreparedCasNode): PreparedNodeData {
+  const data = preparedNodes.get(prepared)
+  if (data === undefined) throw new Error('CAS_PREPARED_NODE_INVALID')
+  return data
+}
+
 export interface CasOptions {
   readonly store: BytesStore
   readonly prefix?: string
@@ -88,6 +104,15 @@ export function hashCasNode(encoded: Uint8Array): string {
 
 export function computeCasHash(bytes: Uint8Array, links: readonly string[] = []): string {
   return hashCasNode(encodeCasNode(bytes, links))
+}
+
+/** Copy mutable inputs once so callers can safely reuse the same canonical node across writes. */
+export function prepareCasNode(bytes: Uint8Array, links: readonly string[] = []): PreparedCasNode {
+  const node: CasNode = { bytes: bytes.slice(), links: [...new Set(links)].sort() }
+  const encoded = encodeCasNode(node.bytes, node.links)
+  const prepared: PreparedCasNode = Object.freeze({ hash: hashCasNode(encoded), byteLength: node.bytes.byteLength, [PREPARED_NODE]: true as const })
+  preparedNodes.set(prepared, { encoded, node })
+  return prepared
 }
 
 /**
@@ -259,13 +284,16 @@ export class ContentAddressedStore {
   /** Persist staged chunks (optionally filtered to a reachable set) to BytesStore in one flush, closing one batch. */
   async flushBatch(keepHashes?: ReadonlySet<string>): Promise<void> {
     if (this.#batchDepth === 0) return
-    const items = [...this.#staged].filter(([hash]) => keepHashes === undefined || keepHashes.has(hash))
+    const items = [...this.#staged]
+      .filter(([hash]) => keepHashes === undefined || keepHashes.has(hash))
+      .map(([hash, item]) => [hash, { ...item, partitions: [...item.partitions] }] as const)
     const entries: BytesStoreEntry[] = []
     for (const [hash, item] of items) {
       const known = this.#known.get(hash)
       for (const partition of item.partitions) {
         if (known?.has(partition)) continue
-        entries.push({ key: this.#key(partition, hash), value: item.encoded })
+        // Store implementations receive their own buffer, never an alias into a prepared memo.
+        entries.push({ key: this.#key(partition, hash), value: item.encoded.slice() })
       }
     }
     try {
@@ -321,6 +349,38 @@ export class ContentAddressedStore {
       this.#known.set(hash, parts)
     }
     if (options.cache !== false) this.#touchCache(hash, encoded, { bytes: bytes.slice(), links: [...new Set(links)].sort() }, partition)
+    return hash
+  }
+
+  /** Stage a verified prepared node without repeating its canonical encoding or hash. */
+  putPreparedSync(prepared: PreparedCasNode, partition: CasPartition = 'private'): string {
+    const { encoded, node } = preparedData(prepared)
+    if (node.bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
+    if (this.#known.get(prepared.hash)?.has(partition)) {
+      this.#touchCache(prepared.hash, encoded, node, partition)
+      return prepared.hash
+    }
+    const existing = this.#staged.get(prepared.hash)
+    if (existing !== undefined) existing.partitions.add(partition)
+    else this.#staged.set(prepared.hash, {
+      encoded, node, partitions: new Set([partition]),
+    })
+    return prepared.hash
+  }
+
+  /** Reusing host computation never skips the requested partition or durable-write semantics. */
+  async putPrepared(prepared: PreparedCasNode, partition: CasPartition = 'private', options: { readonly cache?: boolean; readonly staged?: boolean } = {}): Promise<string> {
+    const { encoded, node } = preparedData(prepared)
+    if (options.staged === true && this.#inBatch) return this.putPreparedSync(prepared, partition)
+    if (node.bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
+    const hash = prepared.hash
+    if (!this.#known.get(hash)?.has(partition)) {
+      await this.#store.put(this.#key(partition, hash), encoded.slice(), { durability: 'relaxed' })
+      const parts = this.#known.get(hash) ?? new Set<CasPartition>()
+      parts.add(partition)
+      this.#known.set(hash, parts)
+    }
+    if (options.cache !== false) this.#touchCache(hash, encoded, node, partition)
     return hash
   }
 

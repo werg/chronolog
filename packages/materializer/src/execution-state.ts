@@ -46,6 +46,10 @@ const DECIMAL = /^(?:0|[1-9][0-9]*)$/u
 const readPartition = (id: string): CasPartition | 'any' => id === 'public' ? 'public' : 'any'
 const writePartition = (id: string): CasPartition => id === 'public' ? 'public' : 'private'
 const invalid = (): never => { throw new Error('EXECUTION_STATE_INVALID') }
+interface CachedDescriptor { readonly maps: ExecutionPartition; readonly links: readonly string[] }
+// Each descriptor has exactly seven fixed-size hashes; the entry bound also bounds retained bytes.
+const descriptorCaches = new WeakMap<ContentAddressedStore, Map<string, CachedDescriptor>>()
+const MAX_CACHED_DESCRIPTORS = 4096
 
 /** Validate only the descriptor, never hydrate its map entries. */
 export function readExecutionPartitionSync(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any' = 'any', options: SharedValueReadOptions = {}): ExecutionPartition {
@@ -53,16 +57,28 @@ export function readExecutionPartitionSync(cas: ContentAddressedStore, ref: stri
   const node = cas.getSync(hash, partition)
   if (node === null) throw new SharedValueMissingDependencyError(hash, partition)
   options.onRead?.(node.bytes.byteLength)
-  const raw = assertCanonicalCbor(node.bytes, DEFAULT_DECODE_LIMITS)
-  if (!Array.isArray(raw) || raw.length !== EXECUTION_MAP_NAMES.length + 1 || raw[0] !== FORMAT) return invalid()
-  const refs: string[] = []
-  for (const value of raw.slice(1)) {
-    if (!(value instanceof Uint8Array) || value.byteLength !== 32) return invalid()
-    refs.push(bytesToHex(value))
+  let cache = descriptorCaches.get(cas)
+  let decoded = cache?.get(hash)
+  if (decoded === undefined) {
+    const raw = assertCanonicalCbor(node.bytes, DEFAULT_DECODE_LIMITS)
+    if (!Array.isArray(raw) || raw.length !== EXECUTION_MAP_NAMES.length + 1 || raw[0] !== FORMAT) return invalid()
+    const refs: string[] = []
+    for (const value of raw.slice(1)) {
+      if (!(value instanceof Uint8Array) || value.byteLength !== 32) return invalid()
+      refs.push(bytesToHex(value))
+    }
+    decoded = {
+      maps: Object.freeze(Object.fromEntries(EXECUTION_MAP_NAMES.map((name, index) => [name, casRef(refs[index]!)]))) as ExecutionPartition,
+      links: [...new Set(refs)].sort(),
+    }
   }
-  const links = [...new Set(refs)].sort()
+  const { maps, links } = decoded
   if (node.links.length !== links.length || node.links.some((link, i) => link !== links[i])) return invalid()
-  return Object.fromEntries(EXECUTION_MAP_NAMES.map((name, index) => [name, casRef(refs[index]!)])) as unknown as ExecutionPartition
+  if (cache === undefined) { cache = new Map(); descriptorCaches.set(cas, cache) }
+  cache.delete(hash)
+  cache.set(hash, decoded)
+  if (cache.size > MAX_CACHED_DESCRIPTORS) cache.delete(cache.keys().next().value!)
+  return maps
 }
 
 /** A bounded descriptor with explicit CAS links; unchanged map roots remain shared. */

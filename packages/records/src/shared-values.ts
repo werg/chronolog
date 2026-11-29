@@ -9,7 +9,7 @@ import {
   utf8,
   type CborValue,
 } from '@chronolog/canonical'
-import type { CasPartition, ContentAddressedStore } from './cas.js'
+import { prepareCasNode, type CasPartition, type ContentAddressedStore, type PreparedCasNode } from './cas.js'
 
 /** JSON values have one Merkle representation, irrespective of which subtrees arrived by reference. */
 export type SharedJsonValue = null | boolean | number | string | readonly SharedJsonValue[] | { readonly [key: string]: SharedJsonValue }
@@ -105,6 +105,7 @@ class BoundedCache<T> {
 interface DecodedNode { readonly node: Node; readonly links: readonly string[] }
 const decodedCaches = new WeakMap<ContentAddressedStore, BoundedCache<DecodedNode>>()
 const keyDigests = new BoundedCache<string>(8192, 4 * 1024 * 1024)
+const preparedValues = new BoundedCache<PreparedCasNode>(8192, 16 * 1024 * 1024)
 const byteBits = Array.from({ length: 256 }, (_, byte) => byte.toString(2).padStart(8, '0'))
 function bitsOf(bytes: Uint8Array): string { return [...bytes].map(byte => byteBits[byte]!).join('') }
 
@@ -215,11 +216,20 @@ class Work {
     if ('size' in node) this.entries(node.size)
     return node
   }
-  async put(fields: readonly CborValue[], links: readonly string[], partition: CasPartition): Promise<string> {
-    const bytes = encodeCanonicalCbor([FORMAT, ...fields])
-    if (bytes.byteLength > MAX_NODE_BYTES) return fail('SHARED_VALUE_NODE_TOO_LARGE')
-    this.charge(bytes.byteLength)
-    return this.cas.put(bytes, links, partition, { staged: this.staged })
+  async put(fields: readonly CborValue[] | (() => readonly CborValue[]), links: readonly string[], partition: CasPartition, key?: string): Promise<string> {
+    // Container keys use their existing hexadecimal child hashes, so cache hits need neither
+    // temporary byte arrays nor canonical encoding. Scalar tuples are already JSON-safe.
+    // Bulk text chunks bypass the memo rather than allocating large hexadecimal keys.
+    if (key === undefined && typeof fields !== 'function' && fields[0] !== 'chunk') key = JSON.stringify(fields)
+    let prepared = key === undefined ? undefined : preparedValues.get(key)
+    if (prepared === undefined) {
+      const bytes = encodeCanonicalCbor([FORMAT, ...(typeof fields === 'function' ? fields() : fields)])
+      if (bytes.byteLength > MAX_NODE_BYTES) return fail('SHARED_VALUE_NODE_TOO_LARGE')
+      prepared = prepareCasNode(bytes, links)
+      if (key !== undefined) preparedValues.set(key, prepared, 512 + key.length * 2 + prepared.byteLength * 2 + links.length * 128)
+    }
+    this.charge(prepared.byteLength)
+    return this.cas.putPrepared(prepared, partition, { staged: this.staged })
   }
 }
 
@@ -287,8 +297,10 @@ function childrenMatch(node: Extract<TrieNode, { kind: 'branch' }>, left: TrieSu
 }
 async function writeLeaf(work: Work, entries: readonly Entry[], partition: CasPartition): Promise<TrieSummary> {
   const prefix = keyBits(entries[0]![0])
-  const bytes = Uint8Array.from({ length: 32 }, (_, n) => Number.parseInt(prefix.slice(n * 8, n * 8 + 8), 2))
-  const hash = await work.put(['leaf', bytes, entries.map(([key, child]) => [key, hexToBytes(child)])], entries.map(([, child]) => child), partition)
+  const hash = await work.put(() => ['leaf',
+    Uint8Array.from({ length: 32 }, (_, n) => Number.parseInt(prefix.slice(n * 8, n * 8 + 8), 2)),
+    entries.map(([key, child]) => [key, hexToBytes(child)]),
+  ], entries.map(([, child]) => child), partition, JSON.stringify(['leaf', entries]))
   return { hash, prefix, size: entries.length }
 }
 async function writeBranch(work: Work, left: TrieSummary, right: TrieSummary, partition: CasPartition): Promise<TrieSummary> {
@@ -296,7 +308,8 @@ async function writeBranch(work: Work, left: TrieSummary, right: TrieSummary, pa
   if (!left.prefix.startsWith(`${prefix}0`) || !right.prefix.startsWith(`${prefix}1`)) return fail('SHARED_VALUE_TRIE_INVALID')
   const size = left.size + right.size
   work.entries(size)
-  const hash = await work.put(['branch', prefix, BigInt(size), hexToBytes(left.hash), hexToBytes(right.hash)], [left.hash, right.hash], partition)
+  const hash = await work.put(() => ['branch', prefix, BigInt(size), hexToBytes(left.hash), hexToBytes(right.hash)], [left.hash, right.hash], partition,
+    JSON.stringify(['branch', prefix, size, left.hash, right.hash]))
   return { hash, prefix, size }
 }
 async function buildTrie(work: Work, entries: readonly Entry[], partition: CasPartition): Promise<TrieSummary | null> {
@@ -403,7 +416,7 @@ async function writeValue(work: Work, value: unknown, partition: CasPartition, d
     if (bytes.byteLength > work.maxBytes) return fail('SHARED_VALUE_BYTES_EXCEEDED')
     const chunks: string[] = []
     for (let offset = 0; offset < bytes.byteLength; offset += TEXT_CHUNK_BYTES) chunks.push(await work.put(['chunk', bytes.subarray(offset, offset + TEXT_CHUNK_BYTES)], [], partition))
-    return work.put(['text', BigInt(bytes.byteLength), chunks.map(hexToBytes)], chunks, partition)
+    return work.put(() => ['text', BigInt(bytes.byteLength), chunks.map(hexToBytes)], chunks, partition, JSON.stringify(['text', bytes.byteLength, chunks]))
   }
   if (typeof value !== 'object' || active.has(value)) return fail(typeof value === 'object' ? 'SHARED_VALUE_CYCLE' : 'SHARED_VALUE_INPUT_INVALID')
   active.add(value)
@@ -422,7 +435,9 @@ async function writeValue(work: Work, value: unknown, partition: CasPartition, d
     const children: Entry[] = []
     for (const [key, child] of entries) children.push([key, await writeValue(work, child, partition, depth + 1, active)])
     const root = await buildTrie(work, children, partition)
-    return work.put([array ? 'array' : 'object', BigInt(entries.length), root === null ? null : hexToBytes(root.hash)], root === null ? [] : [root.hash], partition)
+    const kind = array ? 'array' : 'object'
+    return work.put(() => [kind, BigInt(entries.length), root === null ? null : hexToBytes(root.hash)], root === null ? [] : [root.hash], partition,
+      JSON.stringify([kind, entries.length, root?.hash ?? null]))
   } finally { active.delete(value) }
 }
 
@@ -602,5 +617,6 @@ export async function updateSharedMap(cas: ContentAddressedStore, ref: string, c
     root = updated?.hash ?? null
     size = updated?.size ?? 0
   }
-  return refOf(await work.put(['object', BigInt(size), root === null ? null : hexToBytes(root)], root === null ? [] : [root], partition))
+  return refOf(await work.put(() => ['object', BigInt(size), root === null ? null : hexToBytes(root)], root === null ? [] : [root], partition,
+    JSON.stringify(['object', size, root])))
 }

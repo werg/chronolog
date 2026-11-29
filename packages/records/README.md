@@ -16,6 +16,8 @@ Storage and framing for Chronolog: the `BytesStore` interface and its implementa
 
 Async `put` is durable before returning. `put(bytes, links, partition, { staged: true })` explicitly joins an active replay batch and is persisted by `flushBatch`; without an active batch it remains durable. The opt-in does not change ordinary writes made concurrently with a replay batch.
 
+`prepareCasNode(bytes, links)` copies, encodes and hashes a node once, returning an opaque immutable handle. `putPrepared(handle, partition, options)` uses the same durability and partition rules as `put`; `putPreparedSync` stages it like `putSync`. Reusing a prepared node in another store, after rollback or after garbage collection still performs the required write. A prepared handle is reusable host computation, not proof that the bytes are available in a particular store or partition.
+
 Object codecs (`cas-objects.ts`):
 
 | Format | Helpers |
@@ -50,7 +52,7 @@ Objects use a canonical compressed binary trie over SHA-256 key digests; collisi
 
 `readSharedValueSync`, `lookupSharedMapSync` and `lookupSharedPathSync` use the same canonical traversal with `cas.getSync`. A cold node throws `SharedValueMissingDependencyError`; it never becomes a missing key or JSON null. This lets synchronous VM and SQL callbacks suspend while their caller hydrates just the requested path. Async and sync readers accept `SharedValueReadOptions.onRead(encodedBytes)`, called for every visited node, including repeated cached reads, so deterministic metering is independent of cache residency.
 
-Shared-value writes accept `SharedValueWriteOptions.staged` with the same explicit batch semantics. Replay can build many persistent map paths and flush them together; ordinary `putSharedValue`, `putSharedMap` and `updateSharedMap` calls remain durable. Bounded host caches reuse decoded nodes and key digests, but every read still checks CAS availability and the requested partition and pays its full logical read cost.
+Shared-value writes accept `SharedValueWriteOptions.staged` with the same explicit batch semantics. Replay can build many persistent map paths and flush them together; ordinary `putSharedValue`, `putSharedMap` and `updateSharedMap` calls remain durable. Bounded host caches reuse decoded nodes, key digests and prepared canonical nodes. Every read still checks CAS availability and the requested partition and pays its full logical read cost; every write still enforces its limits and requested durability. Cache contents never change the wire encoding or logical root.
 
 Public writes resolve supplied holes through public CAS only. Private writes may reuse public or private subtrees; reading takes an explicit allowed partition (`'any'` by default). Missing nodes throw `SharedValueMissingDependencyError` with `hash` and `partition`. Explicit DAG links support ordinary CAS synchronization and garbage collection.
 
