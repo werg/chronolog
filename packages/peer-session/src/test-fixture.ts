@@ -3,7 +3,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
 import { defineApplication, defineCommand, defineQuery } from './definition.js'
 import { openApplicationDevice } from './device.js'
-import { createLogGenesis } from './genesis.js'
+import { createLogGenesis, type GenesisFuelDefaults } from './genesis.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationReadView } from './session-types.js'
 import { createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
@@ -55,6 +55,7 @@ export async function sessionFixture(options: {
   readonly identities?: readonly SigningIdentity[]
   readonly admissionPolicy?: JsonValue
   readonly privateLog?: boolean
+  readonly fuel?: GenesisFuelDefaults
 } = {}) {
   const identities = options.identities ?? await Promise.all(Array.from({ length: options.count ?? 2 }, () => createSigningIdentity()))
   const wrapPairs = await Promise.all(identities.map(async () => {
@@ -77,6 +78,7 @@ export async function sessionFixture(options: {
     imports: { 'app/messages': MESSAGES_REDUCER_SOURCE },
     topics: { messages: { module: 'app/messages', initialState: [] } },
     epoch0Key: epochKey,
+    ...(options.fuel === undefined ? {} : { fuel: options.fuel }),
     ...(options.admissionPolicy === undefined ? {} : {
       admissionSchedule: [{ effectiveAfterMs: -1, policy: options.admissionPolicy }],
     }),

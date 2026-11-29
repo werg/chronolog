@@ -475,6 +475,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const awaitingKeys = this.genesis.privateLog && !this.#blindHostMode && this.isReader(pk) && this.currentEpoch() >= 0 && !this.hasEpochKey(this.currentEpoch())
     return Object.freeze({
       ...(this.#kernel.pendingDependencies.length > 0 ? { pendingDependencies: this.#kernel.pendingDependencies } : {}),
+      ...(this.#kernel.stuck === null ? {} : { stuck: { ...this.#kernel.stuck, authorTimestampMs: this.#kernel.stuck.authorTimestampMs.toString() } }),
       canAuthor: canAuthorData || canAuthorControl,
       canAuthorData,
       canAuthorControl,
@@ -660,6 +661,24 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
           ...(distribution === undefined ? {} : { distribution }),
         },
       }],
+    })
+  }
+
+  /**
+   * Quarantine an op (administrators): `$reducers` `{ quarantine: opId }`, authored 1 ms before the
+   * op so every replica reaches it first and records the op's outcome as `rejected` /
+   * `quarantined` without evaluating it. Meant for an op the local watchdog reports as
+   * `status.stuck`; any other op needs its `authorTimestampMs` passed explicitly.
+   */
+  quarantine(opId: string, options: { readonly opTimestampMs?: bigint } & Omit<OpOptions, 'authorTimestampMs'> = {}): Promise<ApplicationOperation> {
+    const stuck = this.#kernel.stuck
+    const ts = options.opTimestampMs ?? (stuck?.opId === opId ? stuck.authorTimestampMs : undefined)
+    if (ts === undefined) throw new Error('QUARANTINE_TIMESTAMP_REQUIRED')
+    return this.submit({
+      visibility: 'public',
+      awaitMaterialized: false,
+      ...opFields({ ...options, authorTimestampMs: ts - 1n }),
+      updates: [{ topic: '$reducers', input: { quarantine: opId } }],
     })
   }
 

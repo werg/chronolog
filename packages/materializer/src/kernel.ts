@@ -28,7 +28,8 @@ import {
 } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import { jsonDigest } from './json-tree.js'
-import { resolveFuel } from './fuel-policy.js'
+import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
+import { ReducerStuckError, UNMETERED_FUEL } from './wasm-sandbox.js'
 import type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
 import {
@@ -102,6 +103,41 @@ interface RecordedOpOutcome {
 type ApplyStep =
   | { readonly kind: 'done'; readonly outcome: KernelOperationOutcome }
   | { readonly kind: 'missing'; readonly dependency: string }
+  | { readonly kind: 'stuck'; readonly stuck: KernelStuckOp }
+
+/**
+ * An op whose unmetered invocation ran past the LOCAL watchdog (`unmeteredWatchdogMs`). It has no
+ * outcome: materialization halts before it (later ops wait) until an administrator quarantines it
+ * (`$reducers` `{ quarantine: opId }`, authored before it in canonical order), or an earlier op
+ * changes the state it runs against.
+ */
+export interface KernelStuckOp {
+  readonly opId: string
+  /** The topic whose binding was running (`$admission` for authorize/verify). */
+  readonly topic: string
+  readonly method: string
+  readonly authorTimestampMs: bigint
+}
+
+/** Thrown out of an evaluation when an unmetered invocation is stopped by the watchdog. */
+export class KernelStuckError extends Error {
+  constructor(readonly opId: string, readonly topic: string, readonly method: string, readonly authorTimestampMs: bigint) {
+    super(`KERNEL_STUCK:${opId}:${topic}`)
+    this.name = 'KernelStuckError'
+  }
+}
+
+/** Outcome code of an op an administrator quarantined (`$reducers.quarantined`). */
+export const QUARANTINED_CODE = 'quarantined'
+
+const quarantineSets = new WeakMap<object, ReadonlySet<string>>()
+function quarantinedOf(config: ReducersConfig): ReadonlySet<string> | null {
+  const list = config.quarantined
+  if (list === undefined || list.length === 0) return null
+  let set = quarantineSets.get(list)
+  if (set === undefined) { set = new Set(list); quarantineSets.set(list, set) }
+  return set
+}
 
 type TopicBindingConfig = ReducersConfig['topics'][string]
 
@@ -325,6 +361,8 @@ export interface KernelMaterializeResult {
   readonly replayedFrom?: number
   readonly pendingDependencies: readonly string[]
   readonly skippedOpIds: readonly string[]
+  /** The op materialization halted at because the local watchdog stopped it (no outcome). */
+  readonly stuck?: KernelStuckOp
 }
 
 export interface TopicKernelOptions extends QuickJsSandboxOptions {
@@ -1386,6 +1424,8 @@ export class TopicKernel {
     const nextOrder = this.#order.slice(0, snapIndex)
     const nextPendingDeps = new Set<string>()
     const nextSkippedOps = new Set<string>()
+    let stuck: KernelStuckOp | null = null
+    let stuckIndex = this.#stuckIndex
 
     this.cas.beginBatch()
     try {
@@ -1403,7 +1443,24 @@ export class TopicKernel {
         const opIdHex = bytesToHex(entry.opId)
         const authorHex = bytesToHex(operationOrderOf(entry).author)
 
+        // The op the watchdog stopped last time, against the same prefix: report it again at once
+        // instead of hanging for another watchdog period.
+        const known = this.#stuck
+        if (known !== null && known.opId === opIdHex && i === this.#stuckIndex && diff >= i && this.#stuckRetry === false) {
+          stuck = known
+          nextSkippedOps.add(opIdHex)
+          nextPendingDeps.add(`stuck/op:${opIdHex}`)
+          break
+        }
         const step = await this.#applyOne(work, entry, opIdHex, authorHex)
+        if (step.kind === 'stuck') {
+          stuck = step.stuck
+          stuckIndex = i
+          nextSkippedOps.add(opIdHex)
+          // Reported as a dependency too, so every "replay complete?" check sees the halt.
+          nextPendingDeps.add(`stuck/op:${opIdHex}`)
+          break
+        }
         if (step.kind === 'missing') {
           nextPendingDeps.add(step.dependency)
           nextSkippedOps.add(opIdHex)
@@ -1443,6 +1500,9 @@ export class TopicKernel {
       this.#pendingDependencies = nextPendingDeps
       this.#skippedOpIds = nextSkippedOps
       this.#snapshots = nextSnapshots
+      this.#stuck = stuck
+      this.#stuckIndex = stuck === null ? -1 : stuckIndex
+      this.#stuckRetry = false
     } catch (err) {
       this.cas.rollbackBatch()
       throw err
@@ -1455,8 +1515,19 @@ export class TopicKernel {
       replayedFrom: Math.min(snapIndex, this.#outcomes.length),
       pendingDependencies: this.pendingDependencies,
       skippedOpIds: [...this.#skippedOpIds],
+      ...(this.#stuck === null ? {} : { stuck: this.#stuck }),
     }
   }
+
+  #stuck: KernelStuckOp | null = null
+  #stuckIndex = -1
+  #stuckRetry = false
+
+  /** The op materialization halted at because the local watchdog stopped it, or null. */
+  get stuck(): KernelStuckOp | null { return this.#stuck }
+
+  /** Run the stuck op again on the next `materialize()` (it is otherwise reported without re-running). */
+  retryStuck(): void { this.#stuckRetry = true }
 
   /**
    * Apply one operation to `work`. A MissingDependencyError anywhere in evaluation suspends the op
@@ -1478,6 +1549,10 @@ export class TopicKernel {
       if (err instanceof MissingDependencyError) {
         work.seen.truncate(seenMark)
         return { kind: 'missing', dependency: `${err.kind}/${err.hash}` }
+      }
+      if (err instanceof KernelStuckError) {
+        work.seen.truncate(seenMark)
+        return { kind: 'stuck', stuck: { opId: err.opId, topic: err.topic, method: err.method, authorTimestampMs: err.authorTimestampMs } }
       }
       throw err
     }
@@ -1528,6 +1603,11 @@ export class TopicKernel {
     const dedupKey = seenOpKey(core.visibility, authorHex, core.operationId)
     if (work.seen.has(dedupKey)) return reject('operation_conflict')
     work.seen.add(dedupKey, true)
+
+    // Quarantined by an administrator (an earlier `$reducers` op): never evaluated.
+    let quarantine: ReadonlySet<string> | null = null
+    try { quarantine = quarantinedOf(reducersConfigOf(work.topics.$reducers)) } catch { /* evaluation reports it */ }
+    if (quarantine?.has(opIdHex) === true) return reject(QUARANTINED_CODE)
 
     if (privateLog) {
       if (core.visibility === 'public') {
@@ -1720,11 +1800,12 @@ export class TopicKernel {
   }
 
   /** Shared `sandbox.invoke` plumbing for every consensus call made while applying `op`. */
-  #invokeFor(
+  async #invokeFor(
     op: OpContext,
     config: ReducersConfig,
     binding: TopicBindingConfig,
     call: {
+      readonly topic: string
       readonly method: 'reduce' | 'query' | 'onConflict' | 'authorize' | 'verify'
       readonly state: JsonValue
       readonly payload: JsonValue
@@ -1736,7 +1817,8 @@ export class TopicKernel {
     },
   ): Promise<ReducerInvocationResult> {
     const core = op.core
-    return this.sandbox.invoke({
+    try {
+      return await this.sandbox.invoke({
       logId: this.logIdHex,
       imports: config.imports,
       builtins: config.runtime.builtins,
@@ -1767,17 +1849,23 @@ export class TopicKernel {
       casPartition: call.casPartition,
       readOnly: call.readOnly,
       maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-      maxFuel: this.#budgetOf(config, binding),
+      ...this.#fuelOf(config, binding),
     })
+    } catch (err) {
+      if (err instanceof ReducerStuckError) throw new KernelStuckError(op.opIdHex, call.topic, call.method, core.authorTimestampMs)
+      throw err
+    }
   }
 
   /**
-   * Fuel budget of one top-level invocation of `binding` (`fuel-policy.ts`), shared by everything
-   * the invocation calls.
+   * Fuel of one top-level invocation of `binding` (`fuel-policy.ts`), shared by everything the
+   * invocation calls, plus its `perfCounters()` label.
    */
-  #budgetOf(config: ReducersConfig, binding: TopicBindingConfig): number {
+  #fuelOf(config: ReducersConfig, binding: TopicBindingConfig): { readonly maxFuel: number; readonly unmetered?: true; readonly perfLabel: string } {
     const fuel = resolveFuel(config, binding, this.genesis.limits.maxFuel)
-    return fuel.mode === 'metered' ? fuel.max : this.genesis.limits.maxFuel
+    const ref = resolvedModuleRef(config, binding)
+    const perfLabel = `${ref.startsWith('cas:sha256-') ? ref.slice(11, 19) : ref}:${binding.export ?? 'default'}`
+    return fuel.mode === 'metered' ? { maxFuel: fuel.max, perfLabel } : { maxFuel: UNMETERED_FUEL, unmetered: true, perfLabel }
   }
 
   /** Evaluate signed operation-level assumptions against the op's view; null when all hold. */
@@ -1824,6 +1912,7 @@ export class TopicKernel {
         let actualValue: JsonValue = topicState
         if (binding !== undefined) {
           const qRes = await this.#invokeFor(op, config, binding, {
+            topic: chk.topic,
             method: 'query',
             state: topicState,
             payload: chk.query,
@@ -1866,6 +1955,7 @@ export class TopicKernel {
     const admission = config.topics.$admission
     if (admission !== undefined && core.updates.some(u => u.topic !== '$admission')) {
       const authRes = await this.#invokeFor(op, config, admission, {
+        topic: '$admission',
         method: 'authorize',
         state: Object.hasOwn(workingTopics, '$admission') ? workingTopics.$admission! : null,
         payload: null,
@@ -1894,6 +1984,7 @@ export class TopicKernel {
         return { kind: 'rejected', code: update.topic === '$reducers' ? 'reducers_frozen' : `no_reducer:${update.topic}` }
       }
       const res = await this.#invokeFor(op, stepConfig, binding, {
+        topic: update.topic,
         method: conflict === null ? 'reduce' : 'onConflict',
         state: Object.hasOwn(workingTopics, update.topic) ? workingTopics[update.topic]! : null,
         payload: update.input,
@@ -1963,6 +2054,7 @@ export class TopicKernel {
       if (this.#admissionHasVerify.get(verifyKey) !== false) {
         const visibleAfter = op.view.filter(workingTopics)
         const vRes = await this.#invokeFor(op, postConfig, postAdmission, {
+          topic: '$admission',
           method: 'verify',
           state: Object.hasOwn(visibleAfter, '$admission') ? visibleAfter.$admission! : null,
           payload: { before: op.view.filter(work.topics), after: visibleAfter },
@@ -2099,7 +2191,7 @@ export class TopicKernel {
       casPartition,
       readOnly: true,
       maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-      maxFuel: this.#budgetOf(reducersConfig, binding),
+      ...this.#fuelOf(reducersConfig, binding),
       local: true,
     })
     if (!res.ok) {
@@ -2182,6 +2274,7 @@ export class TopicKernel {
         const opIdHex = bytesToHex(entry.opId)
         const authorHex = bytesToHex(operationOrderOf(entry).author)
         const step = await this.#applyOne(work, entry, opIdHex, authorHex)
+        if (step.kind === 'stuck') throw new KernelStuckError(step.stuck.opId, step.stuck.topic, step.stuck.method, step.stuck.authorTimestampMs)
         if (step.kind === 'missing') {
           throw new MissingDependencyError(step.dependency.split('/')[1] ?? step.dependency, 'cas')
         }
@@ -2256,7 +2349,7 @@ export class TopicKernel {
         casPartition,
         readOnly: true,
         maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-        maxFuel: this.#budgetOf(reducersConfig, binding),
+        ...this.#fuelOf(reducersConfig, binding),
         local: true,
       })
       if (res.ok) out[topic] = res.value
@@ -2310,6 +2403,7 @@ export class TopicKernel {
     this.cas.beginBatch()
     try {
       const step = await this.#applyOne(work, entry, opIdHex, authorHex)
+      if (step.kind === 'stuck') throw new KernelStuckError(step.stuck.opId, step.stuck.topic, step.stuck.method, step.stuck.authorTimestampMs)
       if (step.kind === 'missing') {
         throw new MissingDependencyError(step.dependency.split('/')[1] ?? step.dependency, 'cas')
       }
@@ -2391,7 +2485,7 @@ export class TopicKernel {
           casPartition: 'public',
           readOnly: true,
           maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-          maxFuel: this.#budgetOf(reducersConfig, binding),
+          ...this.#fuelOf(reducersConfig, binding),
         })
         if (!res.ok || res.value === null || typeof res.value !== 'object' || Array.isArray(res.value)) return null
         return res.value as {

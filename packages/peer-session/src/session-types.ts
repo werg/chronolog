@@ -75,6 +75,12 @@ export type SessionKeyState = 'public' | 'ready' | 'missing-lockbox' | 'pending-
 
 export interface SessionStatus {
   readonly pendingDependencies?: readonly string[]
+  /**
+   * The op materialization halted at: its unmetered invocation (`topic`'s binding, `method`) ran past
+   * the LOCAL watchdog. It has no outcome and later ops wait; an administrator's
+   * `session.quarantine(opId)` assigns it `quarantined` on every replica.
+   */
+  readonly stuck?: { readonly opId: string; readonly topic: string; readonly method: string; readonly authorTimestampMs: string }
   readonly canAuthor: boolean
   readonly canAuthorData?: boolean
   readonly canAuthorControl?: boolean

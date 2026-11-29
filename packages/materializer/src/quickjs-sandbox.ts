@@ -33,6 +33,8 @@ import {
 import {
   FuelExhaustedError,
   FuelMeter,
+  ReducerStuckError,
+  UNMETERED_FUEL,
   HOST_CALL_FUEL,
   hostBytesFuel,
   isHostStackOverflow,
@@ -218,6 +220,8 @@ export interface QuickJsSandboxOptions {
   readonly sqliteDriver?: SqliteBuiltinDriver
   /** Wall-clock budget for `local: true` invocations only (default 2000 ms). */
   readonly watchdogMs?: number
+  /** LOCAL wall-clock watchdog of unmetered consensus invocations (default 30 s); see `ReducerStuckError`. */
+  readonly unmeteredWatchdogMs?: number
   /**
    * Run invocations from warm QuickJS memory images (default true; see `quickjs-images.ts`). Results,
    * fuel and errors are identical either way; false always builds phase 1 afresh.
@@ -280,6 +284,14 @@ export interface ReducerInvocationInput {
   readonly maxMemoryBytes: number
   /** Deterministic fuel budget (genesis `limits.maxFuel`), shared by nested calls and host bridges. */
   readonly maxFuel: number
+  /**
+   * Run unmetered (`fuel-policy.ts`): `maxFuel` is ignored, the invocation keeps the deterministic
+   * memory and stack limits, and a LOCAL wall-clock watchdog (`unmeteredWatchdogMs`) stops a
+   * consensus call that hangs with `ReducerStuckError` (never an outcome).
+   */
+  readonly unmetered?: boolean
+  /** `perfCounters()` label of the invoked binding (`reducer.<tier>.<label>.{calls,fuel,ms}`). */
+  readonly perfLabel?: string
   /**
    * True only for local, non-consensus reads (UI `query()`/`describe()`): enables the wall-clock
    * watchdog (`OperationalTimeoutError`) and runtime pooling. Consensus calls (reduce, authorize,
@@ -589,6 +601,7 @@ export class QuickJsSandbox {
   readonly #wasmModule: WebAssembly.Module | undefined
   readonly #sqliteDriver: SqliteBuiltinDriver | undefined
   readonly #watchdogMs: number
+  readonly #unmeteredWatchdogMs: number
   readonly #runtimePool: ({ readonly qjs: QuickJSWASMModule; readonly runtime: QuickJSRuntime } | undefined)[] = []
   /**
    * Results of pure nested queries: key -> result JSON and the fuel the call consumed. Only
@@ -609,6 +622,7 @@ export class QuickJsSandbox {
     loadQuickJsModule(options.wasmModule).catch(() => { /* surfaced by the first invocation */ })
     this.#sqliteDriver = options.sqliteDriver
     this.#watchdogMs = options.watchdogMs ?? 2_000
+    this.#unmeteredWatchdogMs = options.unmeteredWatchdogMs ?? 30_000
     this.#vmImages = options.vmImages !== false
   }
 
@@ -697,12 +711,35 @@ export class QuickJsSandbox {
    * JS/hybrid packages to a fresh isolated QuickJSContext with 2-arg scoped resolution.
    */
   async invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
+    if (input.unmetered !== true && input.perfLabel === undefined) return this.#invokeTop(input)
+    const tier = input.unmetered === true ? 'unmetered' : 'metered'
+    const label = `reducer.${tier}.${input.perfLabel ?? input.moduleSpecifier}`
+    const start = performance.now()
+    const meters: FuelMeter[] = []
+    try {
+      return await this.#invokeTop(input, meters)
+    } finally {
+      perfCount(`${label}.ms`, performance.now() - start)
+      perfCount(`${label}.calls`)
+      const used = meters.at(-1)?.used ?? 0
+      if (used > 0) perfCount(`${label}.fuel`, used)
+    }
+  }
+
+  /** The invocation's meter: its budget, or unmetered with the local watchdog (consensus calls). */
+  #meterFor(input: ReducerInvocationInput): FuelMeter {
+    if (input.unmetered !== true) return new FuelMeter(input.maxFuel)
+    return new FuelMeter(UNMETERED_FUEL, input.local === true ? {} : { deadlineMs: Date.now() + this.#unmeteredWatchdogMs })
+  }
+
+  async #invokeTop(input: ReducerInvocationInput, meters: FuelMeter[] = []): Promise<ReducerInvocationResult> {
     if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
     const readPartition: CasPartition | 'any' = input.casPartition === 'public' ? 'public' : 'any'
 
     // Demand-page loop for both pure-WASM and QuickJS invocations (each attempt starts a fresh budget)
     for (let faults = 0; faults < 256; faults++) {
-      const fuel = new FuelMeter(input.maxFuel)
+      const fuel = this.#meterFor(input)
+      meters.push(fuel)
       try {
         perfCount(`vm.${input.method}`)
         // Check if target module is a standalone pure-WASM package (chronolog-pkg/v1 with runtime: 'wasm-pure')
@@ -717,7 +754,7 @@ export class QuickJsSandbox {
             const wasmFileRef = inspected.pkg.files[inspected.pkg.wasm.entry]
             if (wasmFileRef === undefined) return { ok: false, code: 'vm:module_load_error', detail: 'WASM_ENTRY_MISSING' }
             const wasmHash = parseCasRef(wasmFileRef)
-            return this.#wasmSandbox.invokeReducer({
+            const wasmResult = this.#wasmSandbox.invokeReducer({
               wasmHash,
               method: input.method,
               logId: input.logId ?? '',
@@ -737,11 +774,15 @@ export class QuickJsSandbox {
                 onMissingCas: (h) => { throw new MissingDependencyError(h, 'cas') },
               },
             })
+            if (fuel.stuck) throw new ReducerStuckError()
+            return wasmResult
           }
         }
         const qjs = await loadQuickJsModule(this.#wasmModule)
         if (this.#vmImages) await Promise.all([ensureVmImageSlot(this.#wasmModule, 0), ensureVmImageSlot(this.#wasmModule, 1)])
-        return this.#invokeSync(qjs, input, 0, fuel)
+        const result = this.#invokeSync(qjs, input, 0, fuel)
+        if (fuel.stuck) throw new ReducerStuckError()
+        return result
       } catch (err) {
         if (err instanceof MissingDependencyError && await input.cas.ensureLoaded(err.hash, readPartition)) {
           continue
@@ -750,7 +791,11 @@ export class QuickJsSandbox {
       }
     }
     const qjs = await loadQuickJsModule(this.#wasmModule)
-    return this.#invokeSync(qjs, input, 0, new FuelMeter(input.maxFuel))
+    const fuel = this.#meterFor(input)
+    meters.push(fuel)
+    const result = this.#invokeSync(qjs, input, 0, fuel)
+    if (fuel.stuck) throw new ReducerStuckError()
+    return result
   }
 
   /** Pooled runtime for local reads; a fresh runtime for consensus calls (history-independent GC/limits). */

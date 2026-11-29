@@ -27,16 +27,32 @@ export class FuelExhaustedError extends Error {
 export class FuelMeter {
   #remaining: number
   #exhausted = false
-  constructor(readonly limit: number) {
+  #stuck = false
+  #checks = 0
+  readonly #deadlineMs: number
+  /**
+   * `deadlineMs` (unmetered consensus calls only): a LOCAL wall-clock watchdog. Past it the meter
+   * latches as exhausted and `stuck` (every path stops as on exhaustion) and the sandbox throws
+   * `ReducerStuckError` instead of returning: no outcome is recorded.
+   */
+  constructor(readonly limit: number, options: { readonly deadlineMs?: number } = {}) {
     if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error('FUEL_LIMIT_INVALID')
     this.#remaining = limit
+    this.#deadlineMs = options.deadlineMs ?? Infinity
   }
   get remaining(): number { return this.#remaining }
   get used(): number { return this.limit - this.#remaining }
   get exhausted(): boolean { return this.#exhausted }
+  /** The local watchdog stopped this invocation (`ReducerStuckError`); never an outcome. */
+  get stuck(): boolean { return this.#stuck }
   /** Debit `units`; throws `FuelExhaustedError` (and latches exhaustion) when over budget. */
   charge(units: number): void {
     if (this.#exhausted) throw new FuelExhaustedError()
+    if (this.#deadlineMs !== Infinity && (++this.#checks & 15) === 0 && Date.now() > this.#deadlineMs) {
+      this.#stuck = true
+      this.#exhausted = true
+      throw new FuelExhaustedError()
+    }
     if (units <= 0) return
     if (units > this.#remaining) {
       this.#remaining = 0
@@ -44,6 +60,21 @@ export class FuelMeter {
       throw new FuelExhaustedError()
     }
     this.#remaining -= units
+  }
+}
+
+/** Fuel limit of an unmetered invocation: never reached; the local watchdog bounds it instead. */
+export const UNMETERED_FUEL = Number.MAX_SAFE_INTEGER
+
+/**
+ * An unmetered invocation ran past the local wall-clock watchdog. Not an outcome: the kernel stops
+ * materializing before the op and reports it as `stuck` until an administrator quarantines it.
+ */
+export class ReducerStuckError extends Error {
+  readonly code = 'REDUCER_STUCK' as const
+  constructor() {
+    super('REDUCER_STUCK')
+    this.name = 'ReducerStuckError'
   }
 }
 

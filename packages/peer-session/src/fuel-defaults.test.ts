@@ -4,6 +4,7 @@ import { createSigningIdentity } from '@chronolog/authority'
 import { STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
 import { resolveFuel } from '@chronolog/materializer'
 import { createLogGenesis } from './genesis.js'
+import { sessionFixture } from './test-fixture.js'
 
 const APP = `export default { reduce(state, tx) { return { ok: true, state: tx.payload }; } };`
 
@@ -40,5 +41,24 @@ describe('createLogGenesis fuel defaults', () => {
     expect(resolveFuel(cfg, cfg.topics.y!, max)).toEqual({ mode: 'metered', max })
     expect(cfg.topics.z!.fuel).toBeUndefined()
     expect(resolveFuel(cfg, cfg.topics.z!, max)).toEqual({ mode: 'metered', max })
+  })
+})
+
+describe("a 'trusted' log in a session", () => {
+  it('admits, writes and converges with std and own code unmetered', async () => {
+    const f = await sessionFixture({ count: 2, fuel: 'trusted' })
+    const a = await f.open(0)
+    const b = await f.open(1)
+    try {
+      await a.submit({ visibility: 'encrypted', awaitMaterialized: true, updates: [{ topic: 'messages', input: 'hello' }] })
+      await b.mergeFacts(await a.exportFacts())
+      expect(a.status.stuck).toBeUndefined()
+      const read = async (s: typeof a) => JSON.stringify((await s.query('messages')).value)
+      expect(await read(a)).toContain('hello')
+      expect(await read(b)).toBe(await read(a))
+      expect(b.revision().stateRoot).toBe(a.revision().stateRoot)
+    } finally {
+      await a.close(); await b.close()
+    }
   })
 })

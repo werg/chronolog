@@ -15,6 +15,7 @@ import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from './quickjs
 import { STANDARD_MODULE_IMPORTS, seedStandardModules } from './std-modules.js'
 import { STD_MODULE_HASH_HISTORY } from './std/hash-history.js'
 import { IMPLICITLY_UNMETERED, resolveFuel } from './fuel-policy.js'
+import { perfCounters } from '@chronolog/canonical'
 
 let nonce = 0
 function op(logId: Uint8Array, author: Uint8Array, operationId: string, ts: bigint, updates: readonly TopicUpdate[]): KernelOperationInput {
@@ -26,9 +27,9 @@ function op(logId: Uint8Array, author: Uint8Array, operationId: string, ts: bigi
 }
 
 const RUNTIME = { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID } }
-const LOOP_SOURCE = `export default { reduce(state, tx) { let n = 0; for (let i = 0; i < tx.payload.n; i++) n += i; return { ok: true, state: n }; } };`
+const LOOP_SOURCE = `export default { reduce(state, tx) { if (tx.payload.forever) { for (;;) {} } let n = 0; for (let i = 0; i < tx.payload.n; i++) n += i; return { ok: true, state: n }; } };`
 
-async function fixture(options: { readonly reducers?: (imports: Record<string, string>, loop: string) => Record<string, JsonValue>; readonly builders?: boolean } = {}) {
+async function fixture(options: { readonly reducers?: (imports: Record<string, string>, loop: string) => Record<string, JsonValue>; readonly builders?: boolean; readonly watchdogMs?: number } = {}) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const std = await seedStandardModules(cas)
   const loop = `cas:sha256-${await cas.put(utf8(LOOP_SOURCE), [], 'public')}`
@@ -68,7 +69,7 @@ async function fixture(options: { readonly reducers?: (imports: Record<string, s
     limits: { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1 << 20, maxUpdatesPerOp: 8, maxFuel: 400 },
     salt: new Uint8Array(16).fill(7),
   }
-  const kernel = new TopicKernel({ genesis, cas })
+  const kernel = new TopicKernel({ genesis, cas, ...(options.watchdogMs === undefined ? {} : { unmeteredWatchdogMs: options.watchdogMs }) })
   return { kernel, cas, loop, adminKey: admin.publicKeyBytes, bobKey: bob.publicKeyBytes, logId: kernel.logId }
 }
 
@@ -159,5 +160,55 @@ describe('fuel policy in the kernel', () => {
       op(f.logId, f.adminKey, 'a1', 3n, [{ topic: '$reducers', input: { unmetered: { add: [f.loop] } } }]),
     ])
     expect(res.outcomes.map(o => o.rejectionCode)).toEqual(['admin_required', 'admin_required', null])
+  })
+})
+
+describe('unmetered tier, watchdog and quarantine', () => {
+  const unmeteredLoop = (_imports: Record<string, string>, loop: string): Record<string, JsonValue> => ({
+    fuelPolicy: 1,
+    unmetered: [loop],
+    topics: {
+      free: { module: '@app/loop', fuel: { mode: 'unmetered' } },
+    },
+  })
+
+  it('runs allowlisted code unmetered and everything else at the inherited budget', async () => {
+    const f = await fixture({ reducers: unmeteredLoop })
+    const res = await f.kernel.materialize([
+      op(f.logId, f.adminKey, 'a', 1n, [{ topic: 'free', input: { n: 2_000_000 } }]),
+      op(f.logId, f.adminKey, 'b', 2n, [{ topic: 'loop', input: { n: 2_000_000 } }]),
+    ])
+    expect(res.outcomes.map(o => o.rejectionCode)).toEqual([null, 'vm:fuel_exhausted'])
+    expect(f.kernel.topic('free')).toBe(1_999_999_000_000)
+    const counters = perfCounters()
+    expect(Object.keys(counters).some(k => k.startsWith('reducer.unmetered.') && k.endsWith('.calls'))).toBe(true)
+    expect(Object.keys(counters).some(k => k.startsWith('reducer.metered.') && k.endsWith('.fuel'))).toBe(true)
+  })
+
+  it('halts at an op the watchdog stops, records nothing, and resumes once it is quarantined', async () => {
+    const f = await fixture({ reducers: unmeteredLoop, watchdogMs: 150 })
+    const hang = op(f.logId, f.bobKey, 'hang', 10n, [{ topic: 'free', input: { forever: true } }])
+    const after = op(f.logId, f.adminKey, 'after', 20n, [{ topic: 'loop', input: { n: 3 } }])
+    const first = await f.kernel.materialize([hang, after])
+    expect(first.outcomes).toEqual([])
+    expect(first.stuck).toMatchObject({ opId: bytesToHex(hang.opId), topic: 'free', method: 'reduce', authorTimestampMs: 10n })
+    expect(first.pendingDependencies).toEqual([`stuck/op:${bytesToHex(hang.opId)}`])
+    // Same prefix: reported again without another watchdog period.
+    const started = Date.now()
+    const again = await f.kernel.materialize([hang, after])
+    expect(Date.now() - started).toBeLessThan(140)
+    expect(again.stuck?.opId).toBe(bytesToHex(hang.opId))
+    // A non-administrator cannot quarantine; an administrator's op authored just before it can.
+    const forged = op(f.logId, f.bobKey, 'q0', 8n, [{ topic: '$reducers', input: { quarantine: bytesToHex(hang.opId) } }])
+    const quarantine = op(f.logId, f.adminKey, 'q', 9n, [{ topic: '$reducers', input: { quarantine: bytesToHex(hang.opId) } }])
+    const res = await f.kernel.materialize([hang, after, forged, quarantine])
+    expect(res.stuck).toBeUndefined()
+    expect(res.pendingDependencies).toEqual([])
+    expect(res.outcomes.map(o => [o.opId, o.rejectionCode])).toEqual([
+      [bytesToHex(forged.opId), 'admin_required'],
+      [bytesToHex(quarantine.opId), null],
+      [bytesToHex(hang.opId), 'quarantined'],
+      [bytesToHex(after.opId), null],
+    ])
   })
 })
