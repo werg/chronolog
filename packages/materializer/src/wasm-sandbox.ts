@@ -25,6 +25,13 @@ export class FuelExhaustedError extends Error {
  * the thrown error cannot continue: the invocation still ends as `vm:fuel_exhausted`.
  */
 export class FuelMeter {
+  /**
+   * Optimistic native calls (`native-jets.ts`): the sum of their `upper - lower` fuel bounds. The
+   * invocation's actual VM fuel lies in [used, used + slack].
+   */
+  slack = 0
+  /** A native jet ran under this meter (its result is accepted, exhausted or re-run by the sandbox). */
+  native = false
   #remaining: number
   #exhausted = false
   #stuck = false

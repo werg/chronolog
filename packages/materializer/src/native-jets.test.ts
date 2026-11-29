@@ -29,11 +29,11 @@ function rng(seed: number): () => number {
 
 const CONTROL = ['$admission', '$keys', '$seals', '$publications', '$reducers'] as const
 
-async function world(nativeJets: 'on' | 'off', keys: { admin: Uint8Array; bob: Uint8Array; eve: Uint8Array }) {
+async function world(nativeJets: 'on' | 'off' | 'shadow', keys: { admin: Uint8Array; bob: Uint8Array; eve: Uint8Array }, metered?: { readonly maxFuel: number }) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const std = await seedStandardModules(cas)
   const hex = (k: Uint8Array) => bytesToHex(k)
-  const unmetered = { mode: 'unmetered' }
+  const unmetered = metered === undefined ? { mode: 'unmetered' } : 'inherit'
   const genesis: LogGenesis = {
     version: 1,
     privateLog: false,
@@ -62,7 +62,7 @@ async function world(nativeJets: 'on' | 'off', keys: { admin: Uint8Array; bob: U
       $keys: { groups: { default: { distribution: 'flat', policy: { rotateOnRemove: true, minSuite: 'hpke-x25519-aes256gcm', paddingBucketBytes: 0, hideEnvelopeAuthor: false }, currentEpoch: -1, epochs: {} } } },
       $publications: { revision: 0, current: null, history: [] },
     },
-    limits: { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1 << 20, maxUpdatesPerOp: 8, maxFuel: 200_000 },
+    limits: { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1 << 20, maxUpdatesPerOp: 8, maxFuel: metered?.maxFuel ?? 200_000 },
     salt: new Uint8Array(16).fill(3),
   }
   return new TopicKernel({ genesis, cas, nativeJets })
@@ -131,21 +131,14 @@ function randomUpdate(r: () => number, pks: readonly string[], opIds: readonly s
   return { topic, input }
 }
 
-describe('native jets', () => {
-  it('are generated from the current standard sources', () => {
-    const current = readFileSync(new URL('./std/jets.generated.ts', import.meta.url), 'utf8')
-    expect(current === generateJets(), 'run pnpm tsx tools/build-std-jets.ts').toBe(true)
-  })
-
-  it('match QuickJS on generated control-op streams: outcomes, events, state roots and queries', async () => {
-    const [admin, bob, eve] = await Promise.all([generateEd25519KeyPair(), generateEd25519KeyPair(), generateEd25519KeyPair()])
-    const keys = { admin: admin.publicKeyBytes, bob: bob.publicKeyBytes, eve: eve.publicKeyBytes }
-    const pks = [keys.admin, keys.bob, keys.eve].map(k => bytesToHex(k))
-    resetPerfCounters()
-    for (const seed of [1, 2, 3, 4, 5, 6]) {
+async function differential(seeds: readonly number[], mode: 'on' | 'shadow', metered?: { readonly maxFuel: number }) {
+  const [admin, bob, eve] = await Promise.all([generateEd25519KeyPair(), generateEd25519KeyPair(), generateEd25519KeyPair()])
+  const keys = { admin: admin.publicKeyBytes, bob: bob.publicKeyBytes, eve: eve.publicKeyBytes }
+  const pks = [keys.admin, keys.bob, keys.eve].map(k => bytesToHex(k))
+for (const seed of seeds) {
       const r = rng(seed)
-      const vm = await world('off', keys)
-      const native = await world('on', keys)
+      const vm = await world('off', keys, metered)
+      const native = await world(mode, keys, metered)
       const ops: KernelOperationInput[] = []
       for (let i = 0; i < 120; i++) {
         const author = [keys.admin, keys.admin, keys.bob, keys.eve][Math.floor(r() * 4)]!
@@ -176,7 +169,34 @@ describe('native jets', () => {
       expect(native.outcomes.some(o => o.outcome === 'accepted')).toBe(true)
       vm.dispose(); native.dispose()
     }
+}
+
+describe('native jets', () => {
+  it('are generated from the current standard sources', () => {
+    const current = readFileSync(new URL('./std/jets.generated.ts', import.meta.url), 'utf8')
+    expect(current === generateJets(), 'run pnpm tsx tools/build-std-jets.ts').toBe(true)
+  })
+
+  it('match QuickJS on generated control-op streams: outcomes, events, state roots and queries', async () => {
+    resetPerfCounters()
+    await differential([1, 2, 3, 4, 5, 6], 'on')
     const counters = perfCounters()
     expect(counters['vm.native.call'] ?? 0).toBeGreaterThan(500)
   }, 120_000)
+
+  it('under metering: the VM fuel of every jet call lies in its [lower, upper] bounds, and the outcome is decided exactly', async () => {
+    resetPerfCounters()
+    // Shadow mode re-runs every metered jet call in QuickJS and throws NATIVE_JET_BOUNDS when its
+    // fuel falls outside the reported bounds; outcomes are compared with a jets-off kernel.
+    await differential([7, 8], 'shadow', { maxFuel: 200_000 })
+    const generous = perfCounters()
+    expect(generous['vm.native.accept'] ?? 0).toBeGreaterThan(50)
+    expect(generous['vm.native.shadow'] ?? 0).toBeGreaterThan(50)
+    resetPerfCounters()
+    // A budget the control calls straddle: some are accepted, some exhaust for certain, the rest
+    // are re-run in the VM, and every outcome still matches the VM's.
+    await differential([9, 10], 'on', { maxFuel: 12 })
+    const tight = perfCounters()
+    expect((tight['vm.native.exhaust'] ?? 0) + (tight['vm.native.fallback'] ?? 0)).toBeGreaterThan(0)
+  }, 180_000)
 })

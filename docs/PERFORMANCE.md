@@ -494,3 +494,25 @@ folded in arrival-order batches through a jets-off and a jets-on kernel: identic
 rejection details, events, state roots, history digests and queries) and the full peer-session
 suite under `CHRONOLOG_GENESIS_FUEL=trusted CHRONOLOG_NATIVE_JETS=shadow` (every jet call re-run
 in QuickJS, any difference throws `NATIVE_JET_MISMATCH`): no mismatch.
+
+### Optimistic native under metering
+
+A metered invocation runs jets too. Each jet call runs against a probe meter holding the caller's
+remaining fuel (nested VM calls charge it exactly; a bailout discards it) and reports sound bounds
+`[L, U]` on what QuickJS would have charged: `L` is the exact host-bridge and signature charges,
+nested calls' lower bounds and the module graph's phase-1 fuel (learned once per call shape from a
+VM run); `U` adds the interrupt ticks the generator's static poll weights allow and the JSON
+transfer meter as if every input occurrence were filled whole, twice, with escapes. `L` is charged
+to the caller's meter and `U - L` accumulates as `slack`. With `C` the exact VM fuel of the metered
+parts, the invocation's fuel lies in `[C + ΣL, C + ΣU]`: when `used + slack` fits the budget the
+result is accepted (`vm.native.accept`); a charge that empties the meter is a certain exhaustion
+(invocations are atomic and exhaustion uncatchable, `vm.native.exhaust`); otherwise the whole
+invocation re-runs in the VM (`vm.native.fallback`). Bounds only decide which path runs, never an
+outcome, so they may differ between replicas. Shadow mode asserts QuickJS's fuel lies in `[L, U]`
+for every jet call (`NATIVE_JET_BOUNDS`); the full peer-session and materializer suites pass under
+`CHRONOLOG_NATIVE_JETS=shadow` with the default (metered) genesis.
+
+Default (metered) genesis after this change, same machine at load 2.7–3.1 (compare the table
+above): `admission --pq` N = 30 / 120 3.12 / 2.88 ms per op; `--attested` N = 30 / 77 3.09 / 2.54;
+coldmerge 80 / 200 notes 279 / 633 ms; control replay N = 30 / 77 / 200 146 / 416 / 959 ms,
+bundle 56 / 97 / 150 ms.
