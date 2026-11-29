@@ -135,7 +135,7 @@ The seal (Ed25519 over the header and the body hash) binds the sealer and reject
 
 `snapshotTrust` decides whose snapshot bundles (§4) a replica adopts without replaying the ops they cover. It is set at genesis (`createLogGenesis({ snapshotTrust })`) and changed by an administrator's `setSnapshotTrust { mode }`, a last-writer-wins register in canonical order on every preset; `query('$admission', { kind: 'snapshotTrust' })` reads it (`verify` when unset).
 
-- `verify` (default): another device's bundle is adopted provisionally and serves reads at once; a background replay of the covered ops verifies it once they are held.
+- `verify` (default): another device's bundle is adopted provisionally and serves reads at once; a background replay of the covered ops verifies it once they are held. The bundle is kept in the replica's store (`v2/<logId>/provisional-snapshot`) and re-staged on open until it settles, is rejected or is replaced, so a reload during a first visit re-adopts it instead of replaying; the provisional state itself is never sealed into the local cache.
 - `administrators`: a bundle sealed by a member who was an administrator at the bundle's frontier is trusted for the ops it covers, with no replay; ops after the frontier materialize normally. `session.auditSnapshot()` can still replay the covered ops later.
 - `none`: another device's bundle is never adopted; the replica replays its ops before reads (high assurance). Its own sealed local cache is still used.
 

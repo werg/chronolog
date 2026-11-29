@@ -53,6 +53,12 @@ export interface SessionSnapshotsOptions {
   readonly cacheKey: string
   /** Store key of the envelope heads written with it (`v2/<logId>/fact-heads`). */
   readonly headsKey: string
+  /**
+   * Store key of the bundle the state provisionally rests on (`v2/<logId>/provisional-snapshot`):
+   * written when a peer's bundle is adopted provisionally, removed once it settles, is rejected or
+   * is replaced, and re-staged on open, so a reload during a first visit re-adopts it.
+   */
+  readonly provisionalKey: string
   readonly facts: FactStore
   readonly content: SessionContent
   readonly kernel: () => TopicKernel
@@ -111,11 +117,24 @@ export interface SnapshotRejection {
 
 const rejectionKey = (sealer: string, stateRoot: string, historyDigest: string): string => `${sealer}\0${stateRoot}\0${historyDigest}`
 
+/** A bundle waiting for the next materialization: its bytes, and the opened bundle once the key is held. */
+interface PendingBundle {
+  readonly bytes: Uint8Array
+  opened: OpenedSnapshotBundle | null
+  /** Re-staged from this replica's store (`provisionalKey`): dropped from the store when unusable. */
+  readonly stored: boolean
+}
+
+/** Store key (under `v2/<logId>/`) of the bundle a provisional state rests on. */
+export const PROVISIONAL_SNAPSHOT_KEY = 'provisional-snapshot'
+
 export class SessionSnapshots {
   readonly #o: SessionSnapshotsOptions
-  /** Host-cached bundle bytes waiting for the default key (`materializedSnapshot`). */
-  #pendingBytes: Uint8Array | null = null
-  #pendingBundle: OpenedSnapshotBundle | null = null
+  /** Bundles to adopt (host-cached, peer-supplied, re-staged), in arrival order; opened when the key is held. */
+  #pending: PendingBundle[] = []
+  /** Serializes writes and removals of the stored provisional bundle. */
+  #provisionalWrites: Promise<void> = Promise.resolve()
+  #provisionalStored = false
   /** The replica's own sealed cache, waiting for the ops of its suffix. */
   #pendingCache: KernelMaterializedCache | null = null
   #provisional: Provisional | null = null
@@ -142,9 +161,37 @@ export class SessionSnapshots {
   get lastPersistedDigest(): string { return this.#lastPersistedDigest }
 
   /** Forget the provisional / trusted frontier (the kernel it rested on was replaced). */
-  dropProvisional(): void { this.#provisional = null; this.#trusted = null }
+  dropProvisional(): void {
+    if (this.#provisional !== null) this.#storeProvisional(null)
+    this.#provisional = null
+    this.#trusted = null
+  }
 
-  stageBytes(bytes: Uint8Array): void { this.#pendingBytes = bytes.slice() }
+  /** Stage bundle bytes (host-cached `materializedSnapshot`), opened once the default key is held. */
+  stageBytes(bytes: Uint8Array): void { this.#pending.push({ bytes: bytes.slice(), opened: null, stored: false }) }
+
+  /** Re-stage the bundle a previous session rested on provisionally (`provisionalKey`). */
+  restageProvisional(bytes: Uint8Array): void {
+    if (bytes.length === 0) return
+    this.#provisionalStored = true
+    this.#pending.push({ bytes: bytes.slice(), opened: null, stored: true })
+  }
+
+  /** Writes (bytes) or removes (null) the stored provisional bundle, in call order, best effort. */
+  #storeProvisional(bytes: Uint8Array | null): void {
+    if (bytes === null && !this.#provisionalStored) return
+    this.#provisionalStored = bytes !== null
+    const store = this.#o.store
+    const key = this.#o.provisionalKey
+    this.#provisionalWrites = this.#provisionalWrites.then(async () => {
+      if (bytes !== null) await store.put(key, bytes, { durability: 'relaxed' })
+      else if (store.delete !== undefined) await store.delete(key, { durability: 'relaxed' })
+      else await store.put(key, new Uint8Array(0), { durability: 'relaxed' })
+    }).catch(() => undefined)
+  }
+
+  /** Settles once every queued write or removal of the stored provisional bundle has run. */
+  get provisionalWrites(): Promise<void> { return this.#provisionalWrites }
 
   async #open(bytes: Uint8Array, ownStore = false): Promise<OpenedSnapshotBundle | null> {
     if (this.#o.privateLog && this.#o.blindHostMode && !ownStore) return null
@@ -159,7 +206,7 @@ export class SessionSnapshots {
   async stage(bytes: Uint8Array): Promise<boolean> {
     const opened = await this.#open(bytes)
     if (opened === null) return false
-    this.#pendingBundle = opened
+    this.#pending.push({ bytes: bytes.slice(), opened, stored: false })
     return true
   }
 
@@ -211,7 +258,7 @@ export class SessionSnapshots {
    */
   async adopt(
     bundle: { readonly cache: KernelMaterializedCache; readonly casNodes: OpenedSnapshotBundle['casNodes']; readonly header?: SnapshotBundleHeader },
-    options: { readonly force?: boolean } = {},
+    options: { readonly force?: boolean; readonly bytes?: Uint8Array } = {},
   ): Promise<boolean> {
     const { cache, casNodes, header } = bundle
     const opIds = [...cache.frontierOpIds, ...cache.orderOpIds]
@@ -240,6 +287,8 @@ export class SessionSnapshots {
     }
     this.#provisional = trust === 'provisional' ? frontier : null
     this.#trusted = trust === 'trusted' ? frontier : null
+    // A provisional state survives a reload: its bundle is re-staged on open until it settles.
+    this.#storeProvisional(trust === 'provisional' && options.bytes !== undefined ? options.bytes : null)
     return true
   }
 
@@ -298,19 +347,20 @@ export class SessionSnapshots {
    * bundle once the key is held, adopt a staged bundle, and restore the local cache.
    */
   async beforeMaterialize(all: ReadonlyMap<string, KernelOperationInput>, eligible: readonly KernelOperationInput[]): Promise<void> {
-    if (this.#pendingBytes !== null) {
-      const opened = await this.#open(this.#pendingBytes)
-      if (opened !== null) {
-        this.#pendingBundle = opened
-        this.#pendingBytes = null
-      } else if (this.#o.hasDefaultKeys() || !this.#o.privateLog) {
-        this.#pendingBytes = null
+    const pending = this.#pending
+    this.#pending = []
+    const keyHeld = this.#o.hasDefaultKeys() || !this.#o.privateLog
+    for (const entry of pending) {
+      entry.opened ??= await this.#open(entry.bytes)
+      if (entry.opened === null) {
+        // Not openable yet: wait for the default key; with the key held it never will be.
+        if (!keyHeld) this.#pending.push(entry)
+        else if (entry.stored && this.#provisional === null) this.#storeProvisional(null)
+        continue
       }
-    }
-    if (this.#pendingBundle !== null) {
-      const bundle = this.#pendingBundle
-      this.#pendingBundle = null
-      await this.adopt(bundle)
+      const adopted = await this.adopt(entry.opened, { bytes: entry.bytes })
+      // A re-staged bundle this replica is already past (or rejected) is no longer needed.
+      if (!adopted && entry.stored && this.#provisional === null) this.#storeProvisional(null)
     }
     if (this.#pendingCache !== null && (eligible.length > 0 || this.#pendingCache.frontierOpIds.length > 0)) {
       const cached = this.#pendingCache
@@ -377,6 +427,7 @@ export class SessionSnapshots {
     const rev = verifier.revision('local')
     const forged = rev.stateRoot !== job.pending.stateRoot || rev.historyDigest !== job.pending.historyDigest
     if (forged) this.#reject(job.pending, audit)
+    if (!audit) this.#storeProvisional(null)
     if (audit && !forged) {
       // The trusted state is confirmed; keep serving it.
       this.#trusted = null

@@ -51,7 +51,7 @@ import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
 import { SessionContent } from './session-content.js'
-import { SessionSnapshots, type SnapshotRejection } from './snapshot.js'
+import { PROVISIONAL_SNAPSHOT_KEY, SessionSnapshots, type SnapshotRejection } from './snapshot.js'
 import { ControlSnapshots, type ControlSnapshotState } from './control-snapshot.js'
 import { readStoreKeysOrEntries, StoreChangeFeed, syncStoreChanges, type StoredItem } from './store-sync.js'
 import { ReplicaKernels } from './replica-kernels.js'
@@ -360,6 +360,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       store: this.#store,
       cacheKey: `${this.#prefix}/materialized-cache`,
       headsKey: `${this.#prefix}/${FACT_HEADS_KEY}`,
+      provisionalKey: `${this.#prefix}/${PROVISIONAL_SNAPSHOT_KEY}`,
       facts: this.#facts,
       content: this.#casApi,
       kernel: () => this.#kernel,
@@ -385,7 +386,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       reject: rejection => this.#snapshots.record(rejection),
     })
     if (options.materializedSnapshot !== undefined) this.#snapshots.stageBytes(options.materializedSnapshot)
-    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`])
+    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PROVISIONAL_SNAPSHOT_KEY}`])
 
     this.signals = createSessionSignals(this.applicationId, this.device.identity, author => this.#resolveSignalPolicy(author))
   }
@@ -853,6 +854,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const rest = entry.key.slice(prefix.length)
     if (this.#keyGroups.isKeyEntry(rest)) return this.#keyGroups.hydrate(rest, entry.value)
     if (rest === 'materialized-cache') { await this.#snapshots.hydrateLocalCache(entry.value); return false }
+    if (rest === PROVISIONAL_SNAPSHOT_KEY) { this.#snapshots.restageProvisional(entry.value); return false }
     if (this.#admission.hydrate(rest, entry.value)) return this.#admission.pinnedFrontier !== null
     return this.#facts.ingestStoreEntry(rest, entry.value, source)
   }
@@ -1890,6 +1892,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       if (!this.#closed) {
         try { await this.#snapshots.persistLocal(this.#lastLocalRevision.digest) } catch { /* ignore on close */ }
       }
+      await this.#snapshots.provisionalWrites
       this.#visibilityCleanup?.()
       this.#closed = true
       this.#lifetime.abort(new Error('SESSION_CLOSED'))
