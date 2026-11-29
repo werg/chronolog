@@ -80,6 +80,7 @@ export type {
   JsonValue,
   OperationAssumption,
   OperationAssumptionsConfig,
+  OperationAttestation,
   OperationCore,
   OperationVisibility,
   ReducersConfig,

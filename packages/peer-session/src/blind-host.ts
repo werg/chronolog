@@ -215,6 +215,8 @@ export interface ReplayBlindHostOptions {
   readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
   /** When true (default), replays finalized control topics if admission evidence closes a frontier. */
   readonly includeFinalized?: boolean
+  /** Compacted checkpoint bytes from `BlindHostControl.exportCompactedState()`; pre-frontier ops need not be in `publicOps`. */
+  readonly checkpointState?: Uint8Array
 }
 
 export interface BlindHostControlResult {
@@ -271,13 +273,26 @@ export interface BlindHostControlOptions {
     readonly evidence?: readonly AdmissionEvidence[]
     readonly pinnedFrontier?: PinnedFrontier | null
   }
+  /**
+   * Bootstrap directly from a compacted control checkpoint (`exportCompactedState()`). Unlike
+   * `restore`, covered pre-frontier public ops do NOT need to be present in `publicOps` — only the
+   * uncompacted tail ops are required.
+   */
+  readonly checkpoint?: {
+    readonly state: Uint8Array
+    readonly publicOps: readonly KernelOperationInput[]
+    readonly evidence?: readonly AdmissionEvidence[]
+    readonly pinnedFrontier?: PinnedFrontier | null
+  }
 }
 
 /** Header of `BlindHostControl.exportState()` bytes (`u32be header length || header JSON || parts`). */
 const BLIND_HOST_STATE_FORMAT = 'chronolog-blind-host-state/v2'
+/** Header of `BlindHostControl.exportCompactedState()` bytes (frontier-only, no pre-frontier ops required). */
+const BLIND_HOST_CHECKPOINT_FORMAT = 'chronolog-blind-host-checkpoint/v1'
 
 interface BlindHostStateHeader {
-  readonly format: typeof BLIND_HOST_STATE_FORMAT
+  readonly format: typeof BLIND_HOST_STATE_FORMAT | typeof BLIND_HOST_CHECKPOINT_FORMAT
   readonly logId: string
   /** Byte lengths: probe cache, [admitted cache], then the shared execution-state CAS nodes. */
   readonly parts: readonly number[]
@@ -294,13 +309,16 @@ function frameParts(header: BlindHostStateHeader, parts: readonly Uint8Array[]):
   return out
 }
 
-function unframeParts(bytes: Uint8Array): { readonly header: BlindHostStateHeader; readonly parts: Uint8Array[] } | null {
+function unframeParts(
+  bytes: Uint8Array,
+  expectedFormat: typeof BLIND_HOST_STATE_FORMAT | typeof BLIND_HOST_CHECKPOINT_FORMAT = BLIND_HOST_STATE_FORMAT,
+): { readonly header: BlindHostStateHeader; readonly parts: Uint8Array[] } | null {
   try {
     if (bytes.length < 4) return null
     const headLen = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0)
     if (4 + headLen > bytes.length) return null
     const header = JSON.parse(decodeUtf8(bytes.subarray(4, 4 + headLen))) as BlindHostStateHeader
-    if (header.format !== BLIND_HOST_STATE_FORMAT || !Array.isArray(header.parts) || typeof header.logId !== 'string') return null
+    if (header.format !== expectedFormat || !Array.isArray(header.parts) || typeof header.logId !== 'string') return null
     const parts: Uint8Array[] = []
     let at = 4 + headLen
     for (const raw of header.parts as readonly unknown[]) {
@@ -369,7 +387,8 @@ export class BlindHostControl {
     await seedStandardModules(cas)
     const control = new BlindHostControl(options.genesis, cas, options.wasmModule)
     await control.addCasNodes(options.publicCasNodes ?? [])
-    if (options.restore !== undefined) await control.#restore(options.restore)
+    if (options.checkpoint !== undefined) await control.#restoreCheckpoint(options.checkpoint)
+    else if (options.restore !== undefined) await control.#restore(options.restore)
     return control
   }
 
@@ -416,6 +435,98 @@ export class BlindHostControl {
     }
     const folded = await this.#fold([])
     this.#restoreInfo = { resumed: this.#restored, replayed: folded.replayed }
+  }
+
+  async #restoreCheckpoint(input: NonNullable<BlindHostControlOptions['checkpoint']>): Promise<void> {
+    for (const op of input.publicOps) {
+      const id = bytesToHex(op.opId)
+      if (!this.#ops.has(id)) this.#ops.set(id, op)
+    }
+    this.#evidence = input.evidence ?? []
+    this.#pinnedFrontier = input.pinnedFrontier ?? null
+    const framed = unframeParts(input.state, BLIND_HOST_CHECKPOINT_FORMAT)
+    if (framed !== null && framed.header.logId === bytesToHex(this.#probe.logId)) {
+      const [probePart, ...rest] = framed.parts
+      const admittedPart = framed.header.admitted ? rest.shift() : undefined
+      try {
+        await this.#cas.putManyVerified(rest.map(bytes => ({ hash: hashCasNode(bytes), bytes, partition: 'public' as const })))
+        const probeCache = decodeMaterializedCache(probePart!)
+        let ok = probeCache !== null && await this.#probe.restoreSnapshotFrontier(probeCache)
+        if (ok && admittedPart !== undefined) {
+          const admittedCache = decodeMaterializedCache(admittedPart)
+          ok = admittedCache !== null && await (this.#admitted ??= this.#newKernel()).restoreSnapshotFrontier(admittedCache)
+        }
+        this.#restored = ok
+      } catch {
+        this.#restored = false
+      }
+      if (!this.#restored) {
+        this.#probe.dispose()
+        this.#admitted?.dispose()
+        this.#admitted = null
+        this.#probe = this.#newKernel()
+        this.#control = this.#probe
+      }
+    }
+    const folded = await this.#fold([])
+    this.#restoreInfo = { resumed: this.#restored, replayed: folded.replayed }
+  }
+
+  /**
+   * Compact the replica's folded public control history into a self-contained frontier checkpoint
+   * (`chronolog-blind-host-checkpoint/v1`). Unlike `exportState()`, resuming from this checkpoint
+   * via `openBlindHostControl({ checkpoint })` does not require pre-frontier `publicOps`. When
+   * `dropOps` is true (default), covered ops are also pruned from this live replica's held op map.
+   */
+  compactToCheckpoint(options: { readonly dropOps?: boolean } = {}): Promise<{
+    readonly state: Uint8Array
+    readonly frontierOpIds: readonly string[]
+    readonly frontierMaxTimestampMs: bigint
+    readonly stateRoot: string
+    readonly historyDigest: string
+  }> {
+    return this.#serial(async () => {
+      const hasAdmitted = this.#control !== this.#probe && this.#admitted !== null
+      const probeCache = this.#probe.exportMaterializedCache({ suffix: false })
+      const admittedCache = hasAdmitted ? this.#admitted!.exportMaterializedCache({ suffix: false }) : null
+      const caches = [
+        encodeMaterializedCache(probeCache),
+        ...(admittedCache === null ? [] : [encodeMaterializedCache(admittedCache)]),
+      ]
+      const roots = new Set<string>()
+      for (const root of Object.values(probeCache.executionState)) roots.add(parseCasRef(root))
+      if (admittedCache !== null) {
+        for (const root of Object.values(admittedCache.executionState)) roots.add(parseCasRef(root))
+      }
+      const nodes: Uint8Array[] = []
+      for (const hash of await this.#cas.reachable(roots)) {
+        const node = await this.#cas.get(hash, 'public')
+        if (node === null) throw new Error('BLIND_HOST_EXECUTION_STATE_MISSING')
+        nodes.push(encodeCasNode(node.bytes, node.links))
+      }
+      const parts = [...caches, ...nodes]
+      const state = frameParts({
+        format: BLIND_HOST_CHECKPOINT_FORMAT,
+        logId: bytesToHex(this.#probe.logId),
+        parts: parts.map(p => p.length),
+        admitted: admittedCache !== null,
+      }, parts)
+      if (options.dropOps !== false) {
+        await this.#probe.restoreSnapshotFrontier(probeCache)
+        if (admittedCache !== null && this.#admitted !== null) {
+          await this.#admitted.restoreSnapshotFrontier(admittedCache)
+        }
+        for (const opId of probeCache.frontierOpIds) this.#ops.delete(opId)
+      }
+      const active = admittedCache ?? probeCache
+      return {
+        state,
+        frontierOpIds: active.frontierOpIds,
+        frontierMaxTimestampMs: BigInt(active.frontierMaxTimestampMs ?? 0n),
+        stateRoot: active.stateRoot,
+        historyDigest: active.historyDigest,
+      }
+    })
   }
 
   /**
@@ -686,9 +797,19 @@ export async function replayBlindHostControl(options: ReplayBlindHostOptions): P
     genesis: options.genesis,
     publicCasNodes: options.publicCasNodes,
     ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
+    ...(options.checkpointState === undefined ? {} : {
+      checkpoint: {
+        state: options.checkpointState,
+        publicOps: options.publicOps,
+        evidence: options.evidence ?? [],
+        pinnedFrontier: options.pinnedFrontier ?? null,
+      },
+    }),
   })
   try {
-    await control.apply({ publicOps: options.publicOps, evidence: options.evidence ?? [], pinnedFrontier: options.pinnedFrontier ?? null })
+    if (options.checkpointState === undefined) {
+      await control.apply({ publicOps: options.publicOps, evidence: options.evidence ?? [], pinnedFrontier: options.pinnedFrontier ?? null })
+    }
     return await control.summary(options.includeFinalized === undefined ? {} : { includeFinalized: options.includeFinalized })
   } finally {
     control.dispose()

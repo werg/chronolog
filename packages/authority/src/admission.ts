@@ -343,5 +343,73 @@ export async function verifyHostAttestationV2<T extends HostAttestationPayload>(
   return verifyEd25519(hexToBytes(hostPublicKeyHex), msg, hexToBytes(attestation.signature))
 }
 
+/** Domain tag of stateless per-operation capability attestations verified by `chronolog/admission`. */
+export const CAPABILITY_ATTESTATION_DOMAIN = 'chronolog/capability-attestation/v1'
+/** Default maximum lifetime (24 hours) for a capability attestation when the log policy does not override it. */
+export const CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Issuer-signed capability attestation attached to `OperationCore.attestation`: grants bounded
+ * capabilities (e.g. `writer`, `scope:comment`) to `publicKey` on `logId` without adding the
+ * author to `$admission.members` (keeps public-collaborative `$admission` O(moderators + bans)).
+ */
+export interface CapabilityAttestationPayload {
+  readonly logId: string
+  readonly publicKey: string
+  readonly capabilities: readonly string[]
+  readonly issuedAt: number
+  readonly expiresAtMs: number
+  readonly [field: string]: JsonValue
+}
+
+/** The canonical bytes signed by a `chronolog/capability-attestation/v1` attestation. */
+export function capabilityAttestationMessage(payload: CapabilityAttestationPayload): Uint8Array {
+  hex(payload.logId)
+  hex(payload.publicKey)
+  if (!Array.isArray(payload.capabilities) || payload.capabilities.length === 0 || payload.capabilities.length > 32 ||
+      payload.capabilities.some(c => typeof c !== 'string' || c.length === 0 || c.length > 64)) {
+    throw Object.assign(new Error('CAPABILITY_ATTESTATION_CAPS_INVALID'), { code: 'CAPABILITY_ATTESTATION_CAPS_INVALID' })
+  }
+  if (!Number.isSafeInteger(payload.expiresAtMs) || payload.expiresAtMs <= 0) {
+    throw Object.assign(new Error('CAPABILITY_ATTESTATION_EXPIRY_INVALID'), { code: 'CAPABILITY_ATTESTATION_EXPIRY_INVALID' })
+  }
+  if (!Number.isSafeInteger(payload.issuedAt) || payload.issuedAt <= 0 || payload.issuedAt >= payload.expiresAtMs) {
+    throw Object.assign(new Error('CAPABILITY_ATTESTATION_ISSUED_INVALID'), { code: 'CAPABILITY_ATTESTATION_ISSUED_INVALID' })
+  }
+  return utf8(canonicalEventPayload([CAPABILITY_ATTESTATION_DOMAIN, payload]))
+}
+
+/** Sign a stateless capability attestation in `chronolog/capability-attestation/v1` format. */
+export async function signCapabilityAttestation<T extends CapabilityAttestationPayload>(
+  payload: T,
+  issuerIdentity: SigningIdentity,
+): Promise<{ readonly payload: T; readonly signature: string }> {
+  const captured = structuredClone(payload)
+  const msg = capabilityAttestationMessage(captured)
+  const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', issuerIdentity.privateKey, Uint8Array.from(msg).buffer))
+  return { payload: captured, signature: bytesToHex(sig) }
+}
+
+/** Verify a `chronolog/capability-attestation/v1` attestation against `issuerPublicKeyHex`. */
+export async function verifyCapabilityAttestation<T extends CapabilityAttestationPayload>(
+  attestation: { readonly payload: T; readonly signature: string },
+  issuerPublicKeyHex: string,
+  expected: { readonly logId: string; readonly atMs: number; readonly actor?: string; readonly capability?: string; readonly maxAgeMs?: number; readonly minIssuedAtMs?: number },
+): Promise<boolean> {
+  if (!/^[0-9a-f]{64}$/u.test(issuerPublicKeyHex) || !/^[0-9a-f]{128}$/u.test(attestation.signature)) return false
+  const p = attestation.payload
+  if (p === null || typeof p !== 'object' || p.logId !== expected.logId) return false
+  if (expected.actor !== undefined && p.publicKey !== expected.actor) return false
+  if (expected.capability !== undefined && (!Array.isArray(p.capabilities) || !p.capabilities.includes(expected.capability))) return false
+  const maxAge = expected.maxAgeMs ?? CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS
+  if (!Number.isSafeInteger(p.expiresAtMs) || !(p.expiresAtMs > expected.atMs)) return false
+  if (!Number.isSafeInteger(p.issuedAt) || p.issuedAt <= 0 || !(p.issuedAt < p.expiresAtMs)) return false
+  if (expected.minIssuedAtMs !== undefined && p.issuedAt < expected.minIssuedAtMs) return false
+  if (expected.atMs < p.issuedAt - HOST_ATTESTATION_SKEW_MS || expected.atMs > p.issuedAt + maxAge) return false
+  let msg: Uint8Array
+  try { msg = capabilityAttestationMessage(p) } catch { return false }
+  return verifyEd25519(hexToBytes(issuerPublicKeyHex), msg, hexToBytes(attestation.signature))
+}
+
 /** Verify a signed CBOR record (helper re-exported for host/client consumers). */
 export { signRecord, verifyRecord, recordDigest, type Signed }

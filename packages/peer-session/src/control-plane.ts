@@ -65,7 +65,16 @@ export interface ControlPlaneResult {
  * excludes operations.
  */
 export async function materializeControl(options: MaterializeControlOptions): Promise<ControlPlaneResult> {
-  const probeResult = await options.probe.materialize(options.publicOps)
+  let probeOps = options.publicOps
+  if (options.pinnedFrontier !== null && options.probe.frontierOrderLength > 0) {
+    const pf = options.pinnedFrontier
+    const included = new Set(pf.includedOpIds)
+    probeOps = options.publicOps.filter(op => {
+      const ref = admissionOpRef(op)
+      return !(ref.authorTimestampMs <= pf.closedThroughMs && !included.has(ref.opId))
+    })
+  }
+  const probeResult = await options.probe.materialize(probeOps)
   const publicRefs = options.publicOps.map(admissionOpRef)
   const admission = await evaluateAdmission({
     logId: options.logId,
@@ -76,9 +85,9 @@ export async function materializeControl(options: MaterializeControlOptions): Pr
     evaluator: options.probe.createAdmissionEvaluator(),
   })
   const admittedPublicOps = admission.excludedOpIds.size === 0
-    ? options.publicOps
-    : options.publicOps.filter(op => !admission.excludedOpIds.has(bytesToHex(op.opId)))
-  if (admittedPublicOps.length === options.publicOps.length || options.admitted === 'caller') {
+    ? probeOps
+    : probeOps.filter(op => !admission.excludedOpIds.has(bytesToHex(op.opId)))
+  if (admittedPublicOps.length === probeOps.length || options.admitted === 'caller') {
     return { admission, control: options.probe, result: probeResult, admittedPublicOps }
   }
   const control = typeof options.admitted === 'function' ? options.admitted() : options.probe

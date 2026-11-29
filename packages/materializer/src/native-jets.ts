@@ -342,11 +342,13 @@ export function runJet(
   }
   const can = (capability: unknown, actor?: unknown): boolean => {
     member()
-    const qInput = {
+    const resolvedActor = actor === undefined ? (tx?.author ?? '') : String(actor)
+    const qInput: Record<string, unknown> = {
       kind: 'can',
       capability: String(capability),
-      actor: actor === undefined ? (tx?.author ?? '') : String(actor),
+      actor: resolvedActor,
       atMs: tx?.authorTimestampMs ?? 0,
+      ...(tx?.attestation !== undefined && resolvedActor === tx.author ? { attestation: tx.attestation } : {}),
     }
     try {
       return host.query('$admission', JSON.stringify(qInput)) === true
@@ -393,6 +395,14 @@ export function runJet(
       member()
       const key = author === undefined ? (tx?.author ?? '') : String(author)
       return key.length > 0 ? readExecution(() => executionAuthorHead(input.cas, executionState, key)?.opId ?? null) : null
+    },
+    authorLastOpTime: (author?: unknown): number | null => {
+      member()
+      const key = author === undefined ? (tx?.author ?? '') : String(author)
+      return key.length > 0 ? readExecution(() => {
+        const head = executionAuthorHead(input.cas, executionState, key)
+        return head === null ? null : Number(head.authorTimestampMs)
+      }) : null
     },
     config,
   })

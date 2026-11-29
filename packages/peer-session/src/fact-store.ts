@@ -1129,6 +1129,30 @@ export class FactStore {
     if (operationId !== undefined && this.#ownOpsByIdempotencyKey.get(`encrypted\0${operationId}`) === opId) this.#ownOpsByIdempotencyKey.delete(`encrypted\0${operationId}`)
   }
 
+  /**
+   * Compact held public operations already covered by a verified/pinned checkpoint frontier.
+   * Deletes them from both memory (`#publicOps` / `#publicIds`) and durable storage (`public-op/*`).
+   * Never drops an op still in `#localPending`. Returns the count of compacted ops.
+   */
+  async compactPublicOps(opIds: Iterable<string>): Promise<number> {
+    const keys: string[] = []
+    for (const opId of opIds) {
+      if (this.#localPending.has(opId)) continue
+      const entry = this.#publicOps.get(opId)
+      if (entry === undefined) continue
+      const operationId = entry.body?.core.operationId ?? entry.held?.operationId
+      this.#publicOps.delete(opId)
+      this.#kernelInputs.delete(opId)
+      if (operationId !== undefined && this.#ownOperationIds.get(operationId) === opId) this.#ownOperationIds.delete(operationId)
+      if (operationId !== undefined && this.#ownOpsByIdempotencyKey.get(`public\0${operationId}`) === opId) this.#ownOpsByIdempotencyKey.delete(`public\0${operationId}`)
+      keys.push(`${this.#prefix}/public-op/${opId}`)
+    }
+    if (keys.length === 0) return 0
+    if (this.#store.deleteMany !== undefined) await this.#store.deleteMany(keys)
+    else for (const key of keys) await this.#store.delete?.(key)
+    return keys.length
+  }
+
   // ---- trusted op ids ----
 
   trust(opIds: Iterable<string>): void { for (const id of opIds) this.#trustedOpIds.add(id) }

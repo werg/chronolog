@@ -7,11 +7,11 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-b0a2fcabe15820b6794d4490e5e9425567b580d964e15756a75d506a8a977bed",
+    ref: "cas:sha256-8e9a657f25ee72969c7924ba121feb0abd5a26da80e22ba926cfb9e6e0e6a7e7",
     imports: ["chronolog:crypto"],
     exports: ["authorizeLogTarget","parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
-if ((__jet_c.p += 10192) > __jet_c.next) __jet_c.tick();
+if ((__jet_c.p += 10640) > __jet_c.next) __jet_c.tick();
 const { verifyEd25519, canonicalJson, sha256 } = __jet_rt.import("chronolog:crypto");
 
 const HEX32 = /^[0-9a-f]{64}$/;
@@ -748,7 +748,7 @@ function snapshotTrustOf(cur) { if ((__jet_c.p += 1520) > __jet_c.next) __jet_c.
   return SNAPSHOT_TRUST_MODES.includes(cur.snapshotTrust) ? cur.snapshotTrust : 'verify';
  } finally { __jet_c.d--; } }
 
-function applyCommonAdminControlActions(cur, input, tx) { if ((__jet_c.p += 21232) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function applyCommonAdminControlActions(cur, input, tx) { if ((__jet_c.p += 24208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (input.action === 'setLogTargets') {
     const logTargets = normalizeLogTargets(input.policy);
     if (logTargets === null) return { ok: false, code: 'invalid_log_targets' };
@@ -841,7 +841,76 @@ function applyCommonAdminControlActions(cur, input, tx) { if ((__jet_c.p += 2123
     };
   }
 
+  if (input.action === 'setCapabilityPolicy') {
+    if (input.policy === null) {
+      return {
+        ok: true,
+        state: { ...cur, capabilityPolicy: null },
+        events: [{ topic: '$admission.capability_policy_updated', payload: { enabled: false } }],
+      };
+    }
+    const policy = normalizeCapabilityPolicy(input.policy);
+    if (!policy) return { ok: false, code: 'invalid_capability_policy' };
+    return {
+      ok: true,
+      state: { ...cur, capabilityPolicy: policy },
+      events: [{ topic: '$admission.capability_policy_updated', payload: { enabled: true, issuerKey: policy.issuerKey } }],
+    };
+  }
+
   return null;
+ } finally { __jet_c.d--; } }
+
+const CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function normalizeCapabilityPolicy(raw) { if ((__jet_c.p += 7536) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (typeof raw.issuerKey !== 'string' || !HEX32.test(raw.issuerKey)) return null;
+  const maxAgeMs = raw.maxAgeMs === undefined ? CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS : raw.maxAgeMs;
+  if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0 || maxAgeMs > 30 * 24 * 60 * 60 * 1000) return null;
+  const minIssuedAtMs = raw.minIssuedAtMs === undefined ? undefined : raw.minIssuedAtMs;
+  if (minIssuedAtMs !== undefined && (!Number.isSafeInteger(minIssuedAtMs) || minIssuedAtMs < 0)) return null;
+  let allowedCapabilities;
+  if (raw.allowedCapabilities !== undefined) {
+    if (!Array.isArray(raw.allowedCapabilities) || raw.allowedCapabilities.length === 0 || raw.allowedCapabilities.length > 32) return null;
+    allowedCapabilities = [];
+    for (const c of raw.allowedCapabilities) { if ((__jet_c.p += 1008) > __jet_c.next) __jet_c.tick(); {
+      if (typeof c !== 'string' || c.length === 0 || c.length > 64) return null;
+      allowedCapabilities.push(c);
+    } }
+  }
+  return {
+    issuerKey: raw.issuerKey,
+    maxAgeMs,
+    ...(minIssuedAtMs === undefined ? {} : { minIssuedAtMs }),
+    ...(allowedCapabilities === undefined ? {} : { allowedCapabilities }),
+    ...(raw.allowAdministrator === true ? { allowAdministrator: true } : {}),
+  };
+ } finally { __jet_c.d--; } }
+
+function verifyCapabilityAttestation(policy, attestation, capability, actor, atMs, ctx) { if ((__jet_c.p += 11664) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!policy || !attestation || typeof attestation !== 'object' || !ctx || typeof ctx.logId !== 'string') return false;
+  if (typeof attestation.signature !== 'string' || !HEX64.test(attestation.signature)) return false;
+  const p = attestation.payload;
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+  if (p.logId !== ctx.logId || p.publicKey !== actor) return false;
+  if (!Array.isArray(p.capabilities) || p.capabilities.length === 0 || p.capabilities.length > 32) return false;
+  if (capability === 'administrator' && policy.allowAdministrator !== true) return false;
+  const grants = p.capabilities.includes(capability) ||
+    ((capability === 'member' || capability === 'reader') && p.capabilities.includes('writer'));
+  if (!grants) return false;
+  if (Array.isArray(policy.allowedCapabilities)) {
+    const allowed = policy.allowedCapabilities.includes(capability) ||
+      ((capability === 'member' || capability === 'reader') && policy.allowedCapabilities.includes('writer'));
+    if (!allowed) return false;
+  }
+  const t = Number(atMs || 0);
+  if (!Number.isSafeInteger(p.expiresAtMs) || !(p.expiresAtMs > t)) return false;
+  if (!Number.isSafeInteger(p.issuedAt) || p.issuedAt <= 0 || !(p.issuedAt < p.expiresAtMs)) return false;
+  if (policy.minIssuedAtMs !== undefined && p.issuedAt < policy.minIssuedAtMs) return false;
+  const maxAge = Number.isSafeInteger(policy.maxAgeMs) ? policy.maxAgeMs : CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS;
+  if (t < p.issuedAt - 120000 || t > p.issuedAt + maxAge) return false;
+  return verifyEd25519(policy.issuerKey, canonicalJson(['chronolog/capability-attestation/v1', p]), attestation.signature);
  } finally { __jet_c.d--; } }
 
 function defaultAuthorizeOp(canFn, state, tx) { if ((__jet_c.p += 8080) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
@@ -1213,12 +1282,18 @@ function emptyRoster(mode) { if ((__jet_c.p += 1424) > __jet_c.next) __jet_c.tic
  * - roster?(cur, members) -> roster field overrides (members: the sorted list)
  */
 function defineAdmission(model) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  const canOf = (cur, capability, actor, opts) => { if ((__jet_c.p += 2288) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-    if (typeof model.can === 'function') return model.can(cur, (pk) => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (model.member(cur, pk)); } finally { __jet_c.d--; } }, capability, actor, opts || {}) === true;
-    if (capability === 'guardian') {
-      return Boolean(cur.guardians && Array.isArray(cur.guardians.members) && cur.guardians.members.some(g => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (g.publicKey === actor); } finally { __jet_c.d--; } }));
+  const canOf = (cur, capability, actor, opts) => { if ((__jet_c.p += 4176) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    const o = opts || {};
+    const base = typeof model.can === 'function'
+      ? model.can(cur, (pk) => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (model.member(cur, pk)); } finally { __jet_c.d--; } }, capability, actor, o) === true
+      : capability === 'guardian'
+        ? Boolean(cur.guardians && Array.isArray(cur.guardians.members) && cur.guardians.members.some(g => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (g.publicKey === actor); } finally { __jet_c.d--; } }))
+        : memberHasCapability(model.member(cur, actor), capability, o);
+    if (base) return true;
+    if (capability !== 'blocked' && o.attestation && cur.capabilityPolicy && !canOf(cur, 'blocked', actor, { atMs: o.atMs })) {
+      return verifyCapabilityAttestation(cur.capabilityPolicy, o.attestation, capability, actor, o.atMs, o.ctx);
     }
-    return memberHasCapability(model.member(cur, actor), capability, opts || {});
+    return false;
    } finally { __jet_c.d--; } };
   const rosterOf = (cur, members) => { if ((__jet_c.p += 1904) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const base = emptyRoster(model.mode);
@@ -1282,9 +1357,20 @@ function defineAdmission(model) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c
 
     authorizeLogTarget,
 
-    authorize(state, tx) { if ((__jet_c.p += 496) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    authorize(state, tx, ctx) { if ((__jet_c.p += 2032) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
       const cur = model.normalize(state);
-      return defaultAuthorizeOp((capability, actor, opts) => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (canOf(cur, capability, actor, opts)); } finally { __jet_c.d--; } }, cur, tx);
+      const canFn = (capability, actor, opts) => { if ((__jet_c.p += 1200) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (canOf(cur, capability, actor, {
+        ...(opts || {}),
+        ...(actor === tx.author && tx.attestation ? { attestation: tx.attestation } : {}),
+        ctx,
+      })); } finally { __jet_c.d--; } };
+      const base = defaultAuthorizeOp(canFn, cur, tx);
+      if (!base.ok) return base;
+      if (typeof model.authorize === 'function') {
+        const extra = model.authorize(cur, tx, ctx, canFn);
+        if (extra && !extra.ok) return extra;
+      }
+      return base;
      } finally { __jet_c.d--; } },
 
     admit(state, input) { if ((__jet_c.p += 720) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
@@ -1292,10 +1378,10 @@ function defineAdmission(model) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c
       return evaluateHistoryAdmission(cur.schedule, model.members(cur), input);
      } finally { __jet_c.d--; } },
 
-    query(state, input) { if ((__jet_c.p += 10224) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    query(state, input, ctx) { if ((__jet_c.p += 10448) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
       const cur = model.normalize(state);
       if (input && typeof input === 'object') {
-        if (input.kind === 'can') return canOf(cur, input.capability, input.actor, { atMs: input.atMs });
+        if (input.kind === 'can') return canOf(cur, input.capability, input.actor, { atMs: input.atMs, attestation: input.attestation, ctx });
         // Per-key lookups for reducers that need a few members (wrap keys, reader eligibility)
         // without reading the whole roster: { [publicKey]: { member: record | null, reader } }.
         if (input.kind === 'members' && Array.isArray(input.publicKeys)) {
@@ -1671,17 +1757,39 @@ const attestedAdmission = defineAdmission({
 // open: zero-OAuth public pages (open read/write unless blocked; optional vouching).
 // ---------------------------------------------------------------------------------------------
 
-function normalizeOpen(state) { if ((__jet_c.p += 6640) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function keySetHas(set, pk) { if ((__jet_c.p += 1072) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!HEX32.test(pk || '')) return false;
+  if (Array.isArray(set)) return set.includes(pk);
+  return kmGet(set, pk) === true;
+ } finally { __jet_c.d--; } }
+
+function keySetKeys(set) { if ((__jet_c.p += 688) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (Array.isArray(set)) return sortedKeys(set.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } }));
+  return kmKeys(set).filter(k => { if ((__jet_c.p += 240) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (kmGet(set, k) === true); } finally { __jet_c.d--; } });
+ } finally { __jet_c.d--; } }
+
+function keySetToMap(set) { if ((__jet_c.p += 1104) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (Array.isArray(set)) {
+    let out = {};
+    for (const k of set) { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (HEX32.test(k || '')) out = kmPut(out, k, true); }
+    return out;
+  }
+  return set && typeof set === 'object' ? set : {};
+ } finally { __jet_c.d--; } }
+
+function normalizeOpen(state) { if ((__jet_c.p += 8944) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const s = state && typeof state === 'object' ? state : {};
   return {
     admins: Array.isArray(s.admins) ? sortedKeys(s.admins.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } })) : [],
+    ...(Array.isArray(s.moderators) && s.moderators.length > 0 ? { moderators: sortedKeys(s.moderators.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } })) } : {}),
     members: membersMap(s.members),
     openRead: s.openRead !== false,
     openWrite: s.openWrite !== false,
-    blockedAuthors: Array.isArray(s.blockedAuthors) ? sortedKeys(s.blockedAuthors.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } })) : [],
-    vouchedAuthors: Array.isArray(s.vouchedAuthors) ? sortedKeys(s.vouchedAuthors.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } })) : [],
+    blockedAuthors: Array.isArray(s.blockedAuthors) ? sortedKeys(s.blockedAuthors.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } })) : keySetToMap(s.blockedAuthors),
+    vouchedAuthors: Array.isArray(s.vouchedAuthors) ? sortedKeys(s.vouchedAuthors.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } })) : keySetToMap(s.vouchedAuthors),
     antiSpam: s.antiSpam && typeof s.antiSpam === 'object' ? s.antiSpam : null,
     admission: s.admission ?? null,
+    ...(s.capabilityPolicy === undefined ? {} : { capabilityPolicy: s.capabilityPolicy === null ? null : normalizeCapabilityPolicy(s.capabilityPolicy) }),
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
@@ -1715,23 +1823,43 @@ const openAdmission = defineAdmission({
   normalize: normalizeOpen,
   member: openMember,
   members: openMembers,
-  can(cur, member, capability, actor, opts) { if ((__jet_c.p += 5584) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  can(cur, member, capability, actor, opts) { if ((__jet_c.p += 7248) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     if (!HEX32.test(actor || '')) return false;
     const admin = cur.admins.includes(actor);
-    const blocked = cur.blockedAuthors.includes(actor);
+    const moderator = Array.isArray(cur.moderators) && cur.moderators.includes(actor);
+    const blocked = keySetHas(cur.blockedAuthors, actor);
     if (capability === 'blocked') return blocked;
     if (capability === 'administrator') return admin;
+    if (capability === 'scope:moderate') return admin || (!blocked && (moderator || memberHasCapability(member(actor), 'scope:moderate', opts)));
     if (capability === 'publisher') return admin || memberHasCapability(member(actor), 'publisher', opts);
     if (capability === 'writer') {
       if (blocked) return false;
-      if (admin || memberHasCapability(member(actor), 'writer', opts)) return true;
+      if (admin || moderator || memberHasCapability(member(actor), 'writer', opts)) return true;
       if (!cur.openWrite) return false;
-      if (cur.antiSpam && cur.antiSpam.requireVouch === true) return cur.vouchedAuthors.includes(actor);
+      if (cur.antiSpam && cur.antiSpam.requireVouch === true) return keySetHas(cur.vouchedAuthors, actor);
       return true;
     }
-    if (capability === 'reader') return cur.openRead || admin || memberHasCapability(member(actor), 'reader', opts);
-    if (capability === 'member') return cur.openWrite || cur.openRead || admin || memberHasCapability(member(actor), 'member', opts);
+    if (capability === 'reader') return cur.openRead || admin || moderator || memberHasCapability(member(actor), 'reader', opts);
+    if (capability === 'member') return cur.openWrite || cur.openRead || admin || moderator || memberHasCapability(member(actor), 'member', opts);
     return memberHasCapability(member(actor), capability, opts);
+   } finally { __jet_c.d--; } },
+  authorize(cur, tx, ctx, canFn) { if ((__jet_c.p += 5488) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    const antiSpam = cur.antiSpam;
+    if (!antiSpam || typeof antiSpam !== 'object') return { ok: true };
+    const atMs = Number(tx.authorTimestampMs || 0);
+    if (canFn('administrator', tx.author, { atMs })) return { ok: true };
+    if (Number.isSafeInteger(antiSpam.maxPayloadBytes) && antiSpam.maxPayloadBytes > 0) {
+      if (canonicalJson(tx.updates).length > antiSpam.maxPayloadBytes) {
+        return { ok: false, code: 'quota:payload_too_large' };
+      }
+    }
+    if (!canFn('scope:moderate', tx.author, { atMs }) && Number.isSafeInteger(antiSpam.minIntervalMs) && antiSpam.minIntervalMs > 0 && ctx && typeof ctx.authorLastOpTime === 'function') {
+      const prevMs = ctx.authorLastOpTime(tx.author);
+      if (prevMs !== null && atMs - prevMs < antiSpam.minIntervalMs) {
+        return { ok: false, code: 'quota:rate_limited' };
+      }
+    }
+    return { ok: true };
    } finally { __jet_c.d--; } },
   setWrapKeys(cur, author, keys, atMs) { if ((__jet_c.p += 2544) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const existing = memberIn(cur.members, author);
@@ -1740,31 +1868,48 @@ const openAdmission = defineAdmission({
     const base = existing || { publicKey: author, reader: true, writer: true, administrator: isAdmin, publisher: isAdmin };
     return { ...cur, members: putMember(cur.members, normalizeMember({ ...base, ...keys })) };
    } finally { __jet_c.d--; } },
-  roster: (cur, members) => { if ((__jet_c.p += 1776) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (({
+  roster: (cur, members) => { if ((__jet_c.p += 1840) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (({
     readers: cur.openRead ? ['*'] : queryMembersList(members, 'readers'),
     writers: cur.openWrite ? ['*'] : queryMembersList(members, 'writers'),
     administrators: cur.admins,
     openReaders: cur.openRead,
     openWriters: cur.openWrite,
-    blockedAuthors: cur.blockedAuthors,
+    blockedAuthors: keySetKeys(cur.blockedAuthors),
     admission: cur.admission,
   })); } finally { __jet_c.d--; } },
   controls: env => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (env.can('administrator', env.tx.author)); } finally { __jet_c.d--; } },
 
-  reduce(env) { if ((__jet_c.p += 4720) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(env) { if ((__jet_c.p += 12592) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const { cur, input, tx } = env;
     if (input.action === 'vouchAuthor') {
-      const canVouch = env.can('administrator', tx.author) || cur.vouchedAuthors.includes(tx.author);
+      const canVouch = env.can('administrator', tx.author) || env.can('scope:moderate', tx.author) || keySetHas(cur.vouchedAuthors, tx.author);
       if (!canVouch) return { ok: false, code: 'vouch_permission_required' };
       if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
-      if (cur.blockedAuthors.includes(input.publicKey)) return { ok: false, code: 'author_blocked' };
-      const vouchedAuthors = sortedKeys(cur.vouchedAuthors.concat([input.publicKey])).slice(-4096);
+      if (keySetHas(cur.blockedAuthors, input.publicKey)) return { ok: false, code: 'author_blocked' };
+      const vouchedAuthors = kmPut(keySetToMap(cur.vouchedAuthors), input.publicKey, true);
       return { ok: true, state: { ...cur, vouchedAuthors }, events: [{ topic: '$admission.author_vouched', payload: { publicKey: input.publicKey, by: tx.author } }] };
+    }
+    if (input.action === 'blockAuthor') {
+      if (!env.can('administrator', tx.author) && !env.can('scope:moderate', tx.author)) return { ok: false, code: 'moderator_required' };
+      if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
+      if (cur.admins.includes(input.publicKey)) return { ok: false, code: 'cannot_block_admin' };
+      const blockedAuthors = kmPut(keySetToMap(cur.blockedAuthors), input.publicKey, true);
+      return {
+        ok: true,
+        state: { ...cur, blockedAuthors },
+        events: [{ topic: '$admission.author_blocked', payload: { publicKey: input.publicKey, ...(typeof input.reason === 'string' && input.reason ? { reason: input.reason.slice(0, 160) } : {}) } }],
+      };
+    }
+    if (input.action === 'unblockAuthor') {
+      if (!env.can('administrator', tx.author) && !env.can('scope:moderate', tx.author)) return { ok: false, code: 'moderator_required' };
+      if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
+      const blockedAuthors = kmDelete(keySetToMap(cur.blockedAuthors), input.publicKey);
+      return { ok: true, state: { ...cur, blockedAuthors }, events: [{ topic: '$admission.author_unblocked', payload: { publicKey: input.publicKey } }] };
     }
     return null;
    } finally { __jet_c.d--; } },
 
-  control(env) { if ((__jet_c.p += 22000) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  control(env) { if ((__jet_c.p += 22128) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const { cur, input, tx, ctx } = env;
 
     if (input.action === 'setAntiSpam') {
@@ -1775,15 +1920,27 @@ const openAdmission = defineAdmission({
         requireVouch: Boolean(cfg.requireVouch),
         ...(Number.isSafeInteger(cfg.maxOpsPerWindow) && cfg.maxOpsPerWindow > 0 ? { maxOpsPerWindow: cfg.maxOpsPerWindow } : {}),
         ...(Number.isSafeInteger(cfg.windowMs) && cfg.windowMs > 0 ? { windowMs: cfg.windowMs } : {}),
+        ...(Number.isSafeInteger(cfg.minIntervalMs) && cfg.minIntervalMs > 0 ? { minIntervalMs: cfg.minIntervalMs } : {}),
+        ...(Number.isSafeInteger(cfg.maxPayloadBytes) && cfg.maxPayloadBytes > 0 ? { maxPayloadBytes: cfg.maxPayloadBytes } : {}),
       };
       return { ok: true, state: { ...cur, antiSpam: next }, events: [{ topic: '$admission.antispam_updated', payload: next }] };
+    }
+
+    if (input.action === 'setModerator') {
+      if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
+      const existing = Array.isArray(cur.moderators) ? cur.moderators : [];
+      const moderators = input.enabled === false ? existing.filter(k => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k !== input.publicKey); } finally { __jet_c.d--; } }) : sortedKeys(existing.concat([input.publicKey]));
+      const next = { ...cur };
+      if (moderators.length > 0) next.moderators = moderators;
+      else delete next.moderators;
+      return { ok: true, state: next, events: [{ topic: '$admission.moderator', payload: { publicKey: input.publicKey, enabled: input.enabled !== false } }] };
     }
 
     if (input.action === 'setAdmin') {
       if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
       const admins = input.enabled === false ? cur.admins.filter(k => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k !== input.publicKey); } finally { __jet_c.d--; } }) : sortedKeys(cur.admins.concat([input.publicKey]));
       if (admins.length === 0) return { ok: false, code: 'last_admin_required' };
-      const blockedAuthors = input.enabled === false ? cur.blockedAuthors : cur.blockedAuthors.filter(k => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k !== input.publicKey); } finally { __jet_c.d--; } });
+      const blockedAuthors = input.enabled === false ? cur.blockedAuthors : kmDelete(keySetToMap(cur.blockedAuthors), input.publicKey);
       return { ok: true, state: { ...cur, admins, blockedAuthors }, events: [{ topic: '$admission.admin', payload: { publicKey: input.publicKey, enabled: input.enabled !== false } }] };
     }
 
@@ -1798,30 +1955,13 @@ const openAdmission = defineAdmission({
       };
     }
 
-    if (input.action === 'blockAuthor') {
-      if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
-      if (cur.admins.includes(input.publicKey)) return { ok: false, code: 'cannot_block_admin' };
-      const blockedAuthors = sortedKeys(cur.blockedAuthors.concat([input.publicKey])).slice(-2048);
-      return {
-        ok: true,
-        state: { ...cur, blockedAuthors },
-        events: [{ topic: '$admission.author_blocked', payload: { publicKey: input.publicKey, ...(typeof input.reason === 'string' && input.reason ? { reason: input.reason.slice(0, 160) } : {}) } }],
-      };
-    }
-
-    if (input.action === 'unblockAuthor') {
-      if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
-      const blockedAuthors = cur.blockedAuthors.filter(k => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k !== input.publicKey); } finally { __jet_c.d--; } });
-      return { ok: true, state: { ...cur, blockedAuthors }, events: [{ topic: '$admission.author_unblocked', payload: { publicKey: input.publicKey } }] };
-    }
-
     if (input.action === 'setMember') {
       if (!input.member || typeof input.member !== 'object') return { ok: false, code: 'invalid_member' };
       const next = normalizeMember({ ...input.member, admittedBy: tx.author });
       const lost = checkReaderLoss(ctx, memberIn(cur.members, next.publicKey), next, next.publicKey);
       if (lost) return lost;
       const admins = next.administrator ? sortedKeys(cur.admins.concat([next.publicKey])) : cur.admins;
-      const blockedAuthors = next.administrator ? cur.blockedAuthors.filter(k => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k !== next.publicKey); } finally { __jet_c.d--; } }) : cur.blockedAuthors;
+      const blockedAuthors = next.administrator ? kmDelete(keySetToMap(cur.blockedAuthors), next.publicKey) : cur.blockedAuthors;
       return { ok: true, state: { ...cur, admins, members: putMember(cur.members, next), blockedAuthors }, events: [{ topic: '$admission.member', payload: { publicKey: next.publicKey } }] };
     }
 
@@ -1833,7 +1973,7 @@ const openAdmission = defineAdmission({
 // multisig: M-of-N signers approve every membership/policy change via proposals.
 // ---------------------------------------------------------------------------------------------
 
-function normalizeMultisigState(state) { if ((__jet_c.p += 7152) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function normalizeMultisigState(state) { if ((__jet_c.p += 8112) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const s = state && typeof state === 'object' ? state : {};
   const signers = sortedKeys(Array.isArray(s.signers) ? s.signers.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } }) : []);
   const threshold = Number.isSafeInteger(s.threshold) && s.threshold >= 1 ? Math.min(s.threshold, Math.max(1, signers.length)) : 1;
@@ -1845,6 +1985,7 @@ function normalizeMultisigState(state) { if ((__jet_c.p += 7152) > __jet_c.next)
     members,
     proposals,
     ...(s.admission === undefined ? {} : { admission: s.admission }),
+    ...(s.capabilityPolicy === undefined ? {} : { capabilityPolicy: s.capabilityPolicy === null ? null : normalizeCapabilityPolicy(s.capabilityPolicy) }),
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
@@ -2210,7 +2351,7 @@ return { registeredBranches, default: __jet_default };
   },
   "chronolog/groups": {
     spec: "chronolog/groups",
-    ref: "cas:sha256-79e5a2a86e253f1b042da0f6907f03dca3d286e97b34497820ed3e3357347e4c",
+    ref: "cas:sha256-6869a89471d3b5404371f9376c6eeea7251283807da236ab001b55d5abc34a89",
     imports: ["chronolog:cas","chronolog/keybox"],
     exports: ["DEFAULT_GROUP","isPublicGroupId","isPrivateGroupId","normalizePolicy","normalizeDistribution","emptyGroup","groupView","rotateGroup","grantGroup","epochHolders","latestEpoch","memberEpochs","keyGroups","privateGroups"],
     instantiate(__jet_rt, __jet_c) {
@@ -2313,7 +2454,7 @@ function isPrivateGroupId(id) { if ((__jet_c.p += 464) > __jet_c.next) __jet_c.t
   return typeof id === 'string' && PRIVATE_GROUP_RE.test(id);
  } finally { __jet_c.d--; } }
 
-function normalizePolicy(raw) { if ((__jet_c.p += 5456) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function normalizePolicy(raw) { if ((__jet_c.p += 9456) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const minSuite = normalizeSuite(p.minSuite, SUITE_X25519);
   if (!minSuite || isTreeSuite(minSuite)) return null;
@@ -2321,9 +2462,15 @@ function normalizePolicy(raw) { if ((__jet_c.p += 5456) > __jet_c.next) __jet_c.
   if (!Number.isSafeInteger(paddingBucketBytes) || paddingBucketBytes < 0 || paddingBucketBytes > 65536) return null;
   const maxOpsPerEpoch = p.maxOpsPerEpoch === undefined || p.maxOpsPerEpoch === null ? null : Number(p.maxOpsPerEpoch);
   if (maxOpsPerEpoch !== null && (!Number.isSafeInteger(maxOpsPerEpoch) || maxOpsPerEpoch < 1)) return null;
+  const autoTreeThreshold = p.autoTreeThreshold === undefined || p.autoTreeThreshold === null ? null : Number(p.autoTreeThreshold);
+  if (autoTreeThreshold !== null && (!Number.isSafeInteger(autoTreeThreshold) || autoTreeThreshold < 2 || autoTreeThreshold > MAX_LEAF_COUNT)) return null;
+  const historyBackfill = p.historyBackfill === undefined || p.historyBackfill === null ? 'all' : p.historyBackfill;
+  if (historyBackfill !== 'all' && historyBackfill !== 'current-only' && historyBackfill !== 'none') return null;
   return {
     rotateOnRemove: p.rotateOnRemove !== false,
     ...(maxOpsPerEpoch !== null ? { maxOpsPerEpoch } : {}),
+    ...(autoTreeThreshold !== null ? { autoTreeThreshold } : {}),
+    ...(historyBackfill !== 'all' ? { historyBackfill } : {}),
     minSuite,
     paddingBucketBytes,
     hideEnvelopeAuthor: p.hideEnvelopeAuthor === true,
@@ -2376,7 +2523,7 @@ function readCasJson(ref) { if ((__jet_c.p += 1456) > __jet_c.next) __jet_c.tick
  * Read a Key-Tagged TreeKEM DAG root + leaf directory from public CAS and derive its member set.
  * The full tree (internal nodes, copath boxes) is validated by readers in @chronolog/crypto.
  */
-function readTreeMembers(treeRef, epoch, suite) { if ((__jet_c.p += 6832) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function readTreeMembers(treeRef, epoch, suite) { if ((__jet_c.p += 7856) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const root = readCasJson(treeRef);
   if (!root || typeof root !== 'object' || Array.isArray(root) || root.format !== 'chronolog-keytree-dag/v1') return { ok: false, code: 'tree_invalid' };
   if (root.epoch !== epoch || root.suite !== suite) return { ok: false, code: 'tree_header_mismatch' };
@@ -2386,6 +2533,12 @@ function readTreeMembers(treeRef, epoch, suite) { if ((__jet_c.p += 6832) > __je
   }
   if (typeof root.treeRootRef !== 'string' || !CAS_REF.test(root.treeRootRef) || !Array.isArray(root.leafChunkRefs) || !Array.isArray(root.copathBoxes)) {
     return { ok: false, code: 'tree_invalid' };
+  }
+  if (root.copathBoxChunkRefs !== undefined) {
+    if (!Array.isArray(root.copathBoxChunkRefs)) return { ok: false, code: 'tree_invalid' };
+    for (const ref of root.copathBoxChunkRefs) { if ((__jet_c.p += 752) > __jet_c.next) __jet_c.tick(); {
+      if (typeof ref !== 'string' || !CAS_REF.test(ref)) return { ok: false, code: 'tree_invalid' };
+    } }
   }
   const slots = new Set();
   const members = [];

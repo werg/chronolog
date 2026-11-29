@@ -1418,7 +1418,7 @@ export class TopicKernel {
   }
 
   /** Collect all CAS root hashes reachable from current state + retained suffix snapshots + historical $reducers (for local GC). */
-  gcRoots(): Set<string> {
+  gcRoots(options: { readonly includeArchive?: boolean } = {}): Set<string> {
     const roots = this.#retainedRoots()
     for (const root of this.#immutableInputRoots) roots.add(root)
     for (const ref of Object.values(this.#executionState)) roots.add(ref.slice(11))
@@ -1427,7 +1427,9 @@ export class TopicKernel {
       extractCasHashes(snap.topics, roots)
       for (const ref of Object.values(snap.executionState)) roots.add(ref.slice(11))
     }
-    for (const hash of this.archiveRoots()) roots.add(hash)
+    if (options.includeArchive !== false) {
+      for (const hash of this.archiveRoots()) roots.add(hash)
+    }
     return roots
   }
 
@@ -2606,6 +2608,7 @@ export class TopicKernel {
       updates: imported.core.updates.map(u => ({ topic: u.topic, input: u.input })),
     } }
     const history = core.historyInclusion === undefined ? {} : { historyInclusion: { ...core.historyInclusion } as JsonValue }
+    const attestation = core.attestation === undefined ? {} : { attestation: core.attestation }
     try {
       return await this.sandbox.invoke({
       logId: this.logIdHex,
@@ -2623,13 +2626,14 @@ export class TopicKernel {
             logId: bytesToHex(core.logId),
             ...provenance,
             ...history,
+            ...attestation,
             author: op.authorHex,
             authorTimestampMs: Number(core.authorTimestampMs),
             operationId: core.operationId,
             visibility: core.visibility,
             updates: core.updates,
           }
-        : { opId: op.opIdHex, logId: bytesToHex(core.logId), ...provenance, ...history, author: op.authorHex, authorTimestampMs: Number(core.authorTimestampMs), operationId: core.operationId },
+        : { opId: op.opIdHex, logId: bytesToHex(core.logId), ...provenance, ...history, ...attestation, author: op.authorHex, authorTimestampMs: Number(core.authorTimestampMs), operationId: core.operationId },
       ...(op.capabilityView === undefined ? {} : { capabilityView: op.capabilityView }),
       ...(call.conflict === undefined ? {} : { conflict: call.conflict }),
       executionState: op.view.executionState,

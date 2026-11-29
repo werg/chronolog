@@ -262,7 +262,15 @@ export class ReplicaKernels {
       // kernel (the admission probe), so the main kernel never loses private ops or suffix
       // snapshots mid-rematerialization. Lockboxes are opened from the probe state (a superset;
       // keys are commitment-bound, so a key from an excluded rotation is never selected).
-      const controlOps = d.holdControl === true ? [] : publicOps
+      let controlOps = d.holdControl === true ? [] : publicOps
+      if (d.admission.pinnedFrontier !== null && this.#control.frontierOrderLength > 0 && controlOps.length > 0) {
+        const pf = d.admission.pinnedFrontier
+        const included = new Set(pf.includedOpIds)
+        controlOps = controlOps.filter(op => {
+          const ref = admissionOpRef(op)
+          return !(ref.authorTimestampMs <= pf.closedThroughMs && !included.has(ref.opId))
+        })
+      }
       try {
         await this.#control.materialize(controlOps)
       } catch (error) {

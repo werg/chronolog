@@ -284,6 +284,7 @@ export interface ReducerInvocationInput {
     readonly logId?: string
     readonly importedFrom?: JsonValue
     readonly historyInclusion?: JsonValue
+    readonly attestation?: { readonly payload: JsonValue; readonly signature: string }
     readonly opId: string
     readonly author: string
     readonly authorTimestampMs: number
@@ -455,7 +456,7 @@ const __reject = (code, detail) => {
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, config, logId) => _freeze({ logId, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, config }),
+  (topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, config, logId) => _freeze({ logId, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, config }),
   __viewExport, __viewRoot, __viewBind];
 `
 
@@ -495,7 +496,7 @@ const MOUNT_HELPER_SOURCE = `(m, name) => m && typeof m === 'object' && m.mounts
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -1192,6 +1193,10 @@ export class QuickJsSandbox {
     const topicLastOpId = (topic: string): string | null => input.publicOnly && !isControlTopic(topic)
       ? null : readExecution(() => executionTopicHead(input.cas, executionState, topic))
     const authorLastOpId = (author: string): string | null => readExecution(() => executionAuthorHead(input.cas, executionState, author)?.opId ?? null)
+    const authorLastOpTime = (author: string): number | null => readExecution(() => {
+      const head = executionAuthorHead(input.cas, executionState, author)
+      return head === null ? null : Number(head.authorTimestampMs)
+    })
     const inspectModule = (hash: string): DecodedCasModule => {
       modules.add(hash)
       return this.#inspectCasModuleSync(hash, input.cas, readPartition, h => tripMissing(h, 'module'))
@@ -1670,7 +1675,10 @@ export class QuickJsSandbox {
             },
             can: (capability: string, actor: string) => {
               try {
-                const qInput = { kind: 'can', capability, actor, atMs: input.tx?.authorTimestampMs ?? 0 }
+                const qInput: Record<string, JsonValue> = {
+                  kind: 'can', capability, actor, atMs: input.tx?.authorTimestampMs ?? 0,
+                  ...(input.tx?.attestation !== undefined && actor === input.tx.author ? { attestation: input.tx.attestation } : {}),
+                }
                 return queryTopic('$admission', JSON.stringify(qInput)) === true
               } catch (err) {
                 if (err instanceof MissingDependencyError) throw err
@@ -1820,6 +1828,7 @@ export class QuickJsSandbox {
             capability,
             actor,
             atMs: input.tx?.authorTimestampMs ?? 0,
+            ...(input.tx?.attestation !== undefined && actor === input.tx.author ? { attestation: input.tx.attestation } : {}),
           }
           try {
             return queryTopic('$admission', JSON.stringify(qInput)) === true ? ctx.true : ctx.false
@@ -1859,6 +1868,13 @@ export class QuickJsSandbox {
             : vmString(authorH)
           const opId = key.length > 0 ? authorLastOpId(key) : null
           return opId === null ? ctx.null : ctx.newString(opId)
+        })
+        ctxMethod('authorLastOpTime', (authorH) => {
+          const key = authorH === undefined || ctx.typeof(authorH) === 'undefined'
+            ? (input.tx?.author ?? '')
+            : vmString(authorH)
+          const ts = key.length > 0 ? authorLastOpTime(key) : null
+          return ts === null ? ctx.null : ctx.newNumber(ts)
         })
         // Lazy view fills read only this invocation's arguments: neither phase-1 dirt nor impurity.
         const callView = (idH: QuickJSHandle, keyH: QuickJSHandle | undefined): QuickJSHandle => {

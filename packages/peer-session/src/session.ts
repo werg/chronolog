@@ -727,7 +727,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * every reader, otherwise only for members this identity admitted (`admittedBy`).
    */
   backfillMissingEpochBoxes(options: { readonly minEpoch?: number } = {}): Promise<number> {
-    return this.#keyGroups.backfillMissingEpochBoxes(options.minEpoch ?? 0)
+    return this.#keyGroups.backfillMissingEpochBoxes(options.minEpoch)
   }
 
   /**
@@ -1894,7 +1894,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     readonly administrator?: boolean
     readonly publisher?: boolean
     readonly attestation?: { readonly payload: JsonValue; readonly signature: string }
-    readonly minEpoch?: number
+    readonly minEpoch?: number | 'current' | 'none'
   } & OpOptions): Promise<ApplicationOperation> {
     const updates: TopicUpdate[] = [memberUpdate(options)]
     if (this.genesis.privateLog && (options.reader ?? true) && (options.wrapKey || options.pqWrapKey)) {
@@ -1902,9 +1902,24 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         publicKey: options.publicKey,
         ...(options.wrapKey ? { wrapKey: options.wrapKey } : {}),
         ...(options.pqWrapKey ? { pqWrapKey: options.pqWrapKey } : {}),
-      }, options.minEpoch ?? 0))
+      }, options.minEpoch))
     }
     return this.submit({ visibility: 'public', awaitMaterialized: true, updates, ...opFields(options) })
+  }
+
+  /**
+   * Compact held public operations already covered by this replica's pinned checkpoint frontier
+   * (and folded into the kernel's frontier), freeing durable storage behind verified checkpoints.
+   */
+  compactControlOps(): Promise<number> {
+    return this.#serial(async () => {
+      const pf = this.#admission.pinnedFrontier
+      if (pf === null) return 0
+      const kernel = this.#kernels.control ?? this.#kernel
+      const eligible = pf.includedOpIds.filter(opId => kernel.hasFrontierOp(opId))
+      if (eligible.length === 0) return 0
+      return this.#facts.compactPublicOps(eligible)
+    })
   }
 
   async removeMember(publicKey: string, options: { readonly rotateEpoch?: boolean } & OpOptions = {}): Promise<ApplicationOperation> {

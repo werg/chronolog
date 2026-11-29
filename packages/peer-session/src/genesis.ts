@@ -48,6 +48,10 @@ export interface KeysPolicy {
   readonly paddingBucketBytes?: number
   readonly hideEnvelopeAuthor?: boolean
   readonly distribution?: 'flat' | 'tree'
+  /** Automatically switch rotations from flat lockboxes to TreeKEM once member count reaches this threshold. */
+  readonly autoTreeThreshold?: number
+  /** Controls historical epoch lockbox backfill on member join (`'all'` default, `'current-only'`, or `'none'`). */
+  readonly historyBackfill?: 'all' | 'current-only' | 'none'
 }
 
 export async function hpkeSealEpochKey(
@@ -162,6 +166,8 @@ function keysPolicyRecord(policy: KeysPolicy | undefined): JsonValue {
   return {
     rotateOnRemove: policy?.rotateOnRemove !== false,
     ...(policy?.maxOpsPerEpoch === undefined ? {} : { maxOpsPerEpoch: policy.maxOpsPerEpoch }),
+    ...(policy?.autoTreeThreshold === undefined ? {} : { autoTreeThreshold: policy.autoTreeThreshold }),
+    ...(policy?.historyBackfill === undefined || policy.historyBackfill === 'all' ? {} : { historyBackfill: policy.historyBackfill }),
     minSuite: policy?.minSuite ?? 'hpke-x25519-aes256gcm',
     paddingBucketBytes: policy?.paddingBucketBytes ?? 0,
     hideEnvelopeAuthor: policy?.hideEnvelopeAuthor === true,
@@ -237,6 +243,8 @@ export interface CreateLogGenesisOptions {
   readonly signalPolicy?: JsonValue
   /** Optional initial `$admission.topicAccess` map (explicit public-write or scoped topic rules). */
   readonly topicAccess?: Readonly<Record<string, { readonly allowPublicWrite?: boolean; readonly requiredCapability?: string; readonly requiredScope?: string }>>
+  /** Optional initial stateless capability-attestation policy (`$admission.capabilityPolicy`). */
+  readonly capabilityPolicy?: JsonValue
   /** Optional initial kernel-enforced monotonic `$seals` (reducer hash pins + frozen/append-only JSON paths). */
   readonly seals?: {
     readonly reducers?: readonly string[]
@@ -399,6 +407,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
       ...(options.snapshotTrust === undefined ? {} : { snapshotTrust: options.snapshotTrust }),
       ...(options.signalPolicy === undefined ? {} : { signals: options.signalPolicy }),
       ...(options.topicAccess === undefined ? {} : { topicAccess: options.topicAccess as unknown as JsonValue }),
+      ...(options.capabilityPolicy === undefined ? {} : { capabilityPolicy: options.capabilityPolicy }),
     },
     ...(options.enableBranches === true ? { $branches: { branches: {} } } : {}),
     $seals: {

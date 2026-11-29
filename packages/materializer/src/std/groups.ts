@@ -69,9 +69,15 @@ export function normalizePolicy(raw) {
   if (!Number.isSafeInteger(paddingBucketBytes) || paddingBucketBytes < 0 || paddingBucketBytes > 65536) return null;
   const maxOpsPerEpoch = p.maxOpsPerEpoch === undefined || p.maxOpsPerEpoch === null ? null : Number(p.maxOpsPerEpoch);
   if (maxOpsPerEpoch !== null && (!Number.isSafeInteger(maxOpsPerEpoch) || maxOpsPerEpoch < 1)) return null;
+  const autoTreeThreshold = p.autoTreeThreshold === undefined || p.autoTreeThreshold === null ? null : Number(p.autoTreeThreshold);
+  if (autoTreeThreshold !== null && (!Number.isSafeInteger(autoTreeThreshold) || autoTreeThreshold < 2 || autoTreeThreshold > MAX_LEAF_COUNT)) return null;
+  const historyBackfill = p.historyBackfill === undefined || p.historyBackfill === null ? 'all' : p.historyBackfill;
+  if (historyBackfill !== 'all' && historyBackfill !== 'current-only' && historyBackfill !== 'none') return null;
   return {
     rotateOnRemove: p.rotateOnRemove !== false,
     ...(maxOpsPerEpoch !== null ? { maxOpsPerEpoch } : {}),
+    ...(autoTreeThreshold !== null ? { autoTreeThreshold } : {}),
+    ...(historyBackfill !== 'all' ? { historyBackfill } : {}),
     minSuite,
     paddingBucketBytes,
     hideEnvelopeAuthor: p.hideEnvelopeAuthor === true,
@@ -134,6 +140,12 @@ function readTreeMembers(treeRef, epoch, suite) {
   }
   if (typeof root.treeRootRef !== 'string' || !CAS_REF.test(root.treeRootRef) || !Array.isArray(root.leafChunkRefs) || !Array.isArray(root.copathBoxes)) {
     return { ok: false, code: 'tree_invalid' };
+  }
+  if (root.copathBoxChunkRefs !== undefined) {
+    if (!Array.isArray(root.copathBoxChunkRefs)) return { ok: false, code: 'tree_invalid' };
+    for (const ref of root.copathBoxChunkRefs) {
+      if (typeof ref !== 'string' || !CAS_REF.test(ref)) return { ok: false, code: 'tree_invalid' };
+    }
   }
   const slots = new Set();
   const members = [];

@@ -39,6 +39,7 @@ interface PreparedOperation {
   readonly importedFrom: SignedOperation | undefined
   readonly historyInclusion: OperationCore['historyInclusion']
   readonly encryptionContext: OperationCore['encryptionContext']
+  readonly attestation: OperationCore['attestation']
   /** Key group of an encrypted op (undefined for public ops). */
   readonly group: string | undefined
 }
@@ -113,7 +114,7 @@ export class OperationAuthor {
     }
     const epoch = group === undefined ? undefined : this.#keyGroups.currentEpoch(group)
     if (epoch !== undefined) check(epoch >= 0, 'EPOCH_KEY_REQUIRED')
-    return { updates, visibility, assumptions, group, importedFrom: input.importedFrom, historyInclusion: input.historyInclusion, encryptionContext: group === undefined ? undefined : { group, epoch: epoch! } }
+    return { updates, visibility, assumptions, group, importedFrom: input.importedFrom, historyInclusion: input.historyInclusion, encryptionContext: group === undefined ? undefined : { group, epoch: epoch! }, attestation: input.attestation }
   }
 
   #core(prepared: PreparedOperation, operationId: string, authorTimestampMs: bigint): OperationCore {
@@ -130,6 +131,7 @@ export class OperationAuthor {
       ...(prepared.importedFrom === undefined ? {} : { importedFrom: prepared.importedFrom }),
       ...(prepared.historyInclusion === undefined ? {} : { historyInclusion: prepared.historyInclusion }),
       ...(prepared.encryptionContext === undefined ? {} : { encryptionContext: prepared.encryptionContext }),
+      ...(prepared.attestation === undefined ? {} : { attestation: prepared.attestation }),
     }
   }
 

@@ -39,6 +39,11 @@ const MAX_LEAF_COUNT = 1 << 20
 export const KEY_TREE_DAG_FORMAT = 'chronolog-keytree-dag/v1' as const
 export const KEY_TREE_SUBTREE_FORMAT = 'chronolog-keytree-subtree/v1' as const
 export const KEY_TREE_LEAVES_FORMAT = 'chronolog-keytree-leaves/v1' as const
+export const KEY_TREE_BOXES_FORMAT = 'chronolog-keytree-boxes/v1' as const
+/** Max copath boxes per `chronolog-keytree-boxes/v1` CAS chunk (16 X-Wing boxes ~= 40 KiB < 64 KiB limit). */
+export const KEY_TREE_BOX_CHUNK_SIZE = 16
+/** Inline copath boxes in `dagRoot` up to this serialized byte budget; chunk above it. */
+const KEY_TREE_INLINE_BOXES_MAX_BYTES = 128 * 1024
 
 export interface TreeMemberLeafInput {
   readonly publicKey: string
@@ -102,6 +107,14 @@ export interface KeyTreeDagRootNode {
   readonly treeRootRef: string
   readonly leafChunkRefs: readonly string[]
   readonly copathBoxes: readonly KeyTaggedBox[]
+  /** Present when `copathBoxes` exceeded the inline root byte budget; chunks hold `chronolog-keytree-boxes/v1`. */
+  readonly copathBoxChunkRefs?: readonly string[]
+}
+
+/** One copath-box CAS chunk for large or blank-heavy trees (especially hybrid PQ X-Wing). */
+export interface KeyTreeBoxesNode {
+  readonly format: typeof KEY_TREE_BOXES_FORMAT
+  readonly boxes: readonly KeyTaggedBox[]
 }
 
 /** Internal or leaf-chunk CAS node (canonical JSON) in a structural-sharing Key-Tagged TreeKEM Merkle-DAG. */
@@ -510,6 +523,25 @@ export async function writeKeyTreeToCas(
     leafChunkHashes.push(await putCas(utf8(canonicalJson(node as unknown as JsonValue, JSON_LIMITS)), []))
   }
 
+  // Keep copathBoxes inline in dagRoot when small (100% compatible with compact trees);
+  // chunk into `chronolog-keytree-boxes/v1` CAS nodes when large (e.g. >50 X-Wing boxes).
+  let inlineBoxes: readonly KeyTaggedBox[] = payload.copathBoxes
+  const copathBoxChunkHashes: string[] = []
+  let estimatedBoxBytes = 2
+  for (const b of payload.copathBoxes) {
+    estimatedBoxBytes += b.encapsulatedKey.length + b.ciphertext.length + 180
+  }
+  if (estimatedBoxBytes > KEY_TREE_INLINE_BOXES_MAX_BYTES) {
+    inlineBoxes = []
+    for (let i = 0; i < payload.copathBoxes.length; i += KEY_TREE_BOX_CHUNK_SIZE) {
+      const chunk: KeyTreeBoxesNode = {
+        format: KEY_TREE_BOXES_FORMAT,
+        boxes: payload.copathBoxes.slice(i, i + KEY_TREE_BOX_CHUNK_SIZE),
+      }
+      copathBoxChunkHashes.push(await putCas(utf8(canonicalJson(chunk as unknown as JsonValue, JSON_LIMITS)), []))
+    }
+  }
+
   const dagRoot: KeyTreeDagRootNode = {
     format: KEY_TREE_DAG_FORMAT,
     suite: payload.suite,
@@ -517,9 +549,13 @@ export async function writeKeyTreeToCas(
     leafCount: payload.leafCount,
     treeRootRef: `${CAS_REF_PREFIX}${treeRootHash}`,
     leafChunkRefs: leafChunkHashes.map(h => `${CAS_REF_PREFIX}${h}`),
-    copathBoxes: payload.copathBoxes,
+    copathBoxes: inlineBoxes,
+    ...(copathBoxChunkHashes.length > 0 ? { copathBoxChunkRefs: copathBoxChunkHashes.map(h => `${CAS_REF_PREFIX}${h}`) } : {}),
   }
-  return putCas(utf8(canonicalJson(dagRoot as unknown as JsonValue, ROOT_JSON_LIMITS)), [treeRootHash, ...leafChunkHashes])
+  return putCas(
+    utf8(canonicalJson(dagRoot as unknown as JsonValue, ROOT_JSON_LIMITS)),
+    [treeRootHash, ...leafChunkHashes, ...copathBoxChunkHashes],
+  )
 }
 
 function isObject(v: unknown): v is Record<string, unknown> {
@@ -606,10 +642,31 @@ export async function readKeyTreeFromCas(
     if (!validBox(b, leafCount)) return corrupt
     copathBoxes.push(b)
   }
+  const missingHashes: string[] = []
+  if (parsed.copathBoxChunkRefs !== undefined) {
+    if (!Array.isArray(parsed.copathBoxChunkRefs)) return corrupt
+    const seenBoxChunks = new Set<string>()
+    for (const ref of parsed.copathBoxChunkRefs) {
+      const h = parseCasRefHash(ref)
+      if (h === null || seenBoxChunks.has(h)) return corrupt
+      seenBoxChunks.add(h)
+      const chunkBytes = await getCas(h)
+      if (chunkBytes === null) {
+        missingHashes.push(h)
+        continue
+      }
+      const chunk = parseJsonBytes(chunkBytes)
+      if (!isObject(chunk) || chunk.format !== KEY_TREE_BOXES_FORMAT || !Array.isArray(chunk.boxes)) return corrupt
+      for (const b of chunk.boxes) {
+        if (!validBox(b, leafCount)) return corrupt
+        copathBoxes.push(b)
+      }
+      if (copathBoxes.length > leafCount * 2) return corrupt
+    }
+  }
   const internalSuite = keyTreeInternalSuite(suite)
 
   const nodes: Record<string, KeyTreeNodePublic> = {}
-  const missingHashes: string[] = []
   const visited = new Set<string>()
   const addNode = (n: unknown, subtreeRoot: number): boolean => {
     if (!validNode(n, leafCount) || !inSubtree(subtreeRoot, n.index)) return false
@@ -783,4 +840,201 @@ export async function openTreeEpoch(options: {
     return { epochKey, derivedSeeds }
   }
   return null
+}
+
+/**
+ * Unseal a Key-Tagged TreeKEM epoch directly from public CAS in O(log N) CAS reads:
+ * - Reads only `dagRoot`, any `copathBoxChunkRefs`, and the O(log N) subtree nodes along the
+ *   direct path from the tree root (`1`) down to each candidate box's `pathNode` (never fetches
+ *   unrelated subtrees or leaf-directory chunks).
+ * - Validates every touched subtree node (`pubKeyHash === sha256(pubKey)`, exact heap index,
+ *   `internalSuite`), every derived ancestor seed up to root `1`, and the on-log `keyCommitment`.
+ * - Returns `{ ok: false, missingHashes }` with ONLY the missing hashes along this device's path
+ *   when nodes have not synced yet.
+ */
+export async function openTreeEpochFromCas(options: {
+  readonly rootHash: string
+  readonly getCas: (hash: string) => Promise<Uint8Array | null>
+  readonly scope: string
+  readonly keyCommitment: string
+  readonly wrapPrivateKey: CryptoKey
+  readonly wrapPublicKeyHex: string
+  readonly pqSecretKey?: Uint8Array
+  readonly pqPublicKeyHex?: string
+  readonly cachedNodeSeeds?: ReadonlyMap<string, Uint8Array>
+}): Promise<
+  | { readonly ok: true; readonly epochKey: Uint8Array; readonly derivedSeeds: ReadonlyMap<string, Uint8Array> }
+  | { readonly ok: false; readonly missingHashes: readonly string[]; readonly corrupt?: true }
+> {
+  const corrupt = { ok: false, missingHashes: [], corrupt: true } as const
+  const rootBytes = await options.getCas(options.rootHash)
+  if (rootBytes === null) return { ok: false, missingHashes: [options.rootHash] }
+  if (rootBytes.byteLength > ROOT_JSON_LIMITS.maxBytes) return corrupt
+  const parsed = parseJsonBytes(rootBytes)
+  if (!isObject(parsed) || parsed.format !== KEY_TREE_DAG_FORMAT) return corrupt
+  const { suite, epoch, leafCount } = parsed
+  if (suite !== KEY_TREE_SUITE_X25519 && suite !== KEY_TREE_SUITE_XWING) return corrupt
+  if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0 || !isPowerOfTwoLeafCount(leafCount)) return corrupt
+  const treeRootHash = parseCasRefHash(parsed.treeRootRef)
+  if (treeRootHash === null || !Array.isArray(parsed.leafChunkRefs) || !Array.isArray(parsed.copathBoxes)) return corrupt
+  const maxLeafChunks = Math.ceil(leafCount / KEY_TREE_LEAF_CHUNK_SLOTS)
+  if (parsed.leafChunkRefs.length > maxLeafChunks || parsed.copathBoxes.length > leafCount * 2) return corrupt
+
+  const copathBoxes: KeyTaggedBox[] = []
+  for (const b of parsed.copathBoxes) {
+    if (!validBox(b, leafCount)) return corrupt
+    copathBoxes.push(b)
+  }
+  const missingHashes = new Set<string>()
+  if (parsed.copathBoxChunkRefs !== undefined) {
+    if (!Array.isArray(parsed.copathBoxChunkRefs)) return corrupt
+    const seenBoxChunks = new Set<string>()
+    for (const ref of parsed.copathBoxChunkRefs) {
+      const h = parseCasRefHash(ref)
+      if (h === null || seenBoxChunks.has(h)) return corrupt
+      seenBoxChunks.add(h)
+      const chunkBytes = await options.getCas(h)
+      if (chunkBytes === null) {
+        missingHashes.add(h)
+        continue
+      }
+      const chunk = parseJsonBytes(chunkBytes)
+      if (!isObject(chunk) || chunk.format !== KEY_TREE_BOXES_FORMAT || !Array.isArray(chunk.boxes)) return corrupt
+      for (const b of chunk.boxes) {
+        if (!validBox(b, leafCount)) return corrupt
+        copathBoxes.push(b)
+      }
+      if (copathBoxes.length > leafCount * 2) return corrupt
+    }
+  }
+
+  const internalSuite = keyTreeInternalSuite(suite)
+  const wrapHash = pubKeyHashHex(options.wrapPublicKeyHex)
+  const pqHash = options.pqPublicKeyHex !== undefined && options.pqSecretKey !== undefined ? pubKeyHashHex(options.pqPublicKeyHex) : null
+
+  const openCandidate = async (box: KeyTaggedBox): Promise<Uint8Array | null> => {
+    const info = boxInfo(options.scope, epoch, box.pathNode)
+    const aad = boxAad(box.targetNode, box.targetPubKeyHash)
+    if (pqHash !== null && box.targetPubKeyHash === pqHash && box.suite === KEY_BOX_SUITE_XWING) {
+      return xwingOpenBase(options.pqSecretKey!, hexToBytes(box.encapsulatedKey), hexToBytes(box.ciphertext), info, aad)
+    }
+    if (box.targetPubKeyHash === wrapHash && box.suite === KEY_BOX_SUITE_X25519) {
+      return hpkeOpenBase(
+        options.wrapPrivateKey,
+        hexToBytes(options.wrapPublicKeyHex),
+        hexToBytes(box.encapsulatedKey),
+        hexToBytes(box.ciphertext),
+        info,
+        aad,
+      )
+    }
+    const cachedSeed = options.cachedNodeSeeds?.get(box.targetPubKeyHash)
+    if (cachedSeed !== undefined && box.suite === internalSuite && box.targetNode < leafCount) {
+      return openFromSeed(cachedSeed, internalSuite, box, options.scope, epoch)
+    }
+    return null
+  }
+
+  // Targeted O(log N) path reader: loads only the subtree nodes along `1 -> targetIdx`.
+  const loadedSubtrees = new Map<number, { readonly leftHash: string | null; readonly rightHash: string | null; readonly leaf: boolean }>()
+  const nodeByIndex = new Map<number, KeyTreeNodePublic>()
+  const visitedHashes = new Set<string>()
+  const loadPathToNode = async (targetIdx: number): Promise<'ok' | 'missing' | 'corrupt'> => {
+    let curRoot = 1
+    let curHash: string | null = treeRootHash
+    for (;;) {
+      let cached = loadedSubtrees.get(curRoot)
+      if (cached === undefined) {
+        if (curHash === null) return 'ok'
+        if (visitedHashes.has(curHash)) return 'corrupt'
+        visitedHashes.add(curHash)
+        const bytes = await options.getCas(curHash)
+        if (bytes === null) {
+          missingHashes.add(curHash)
+          return 'missing'
+        }
+        const sub = parseJsonBytes(bytes)
+        if (!isObject(sub) || sub.format !== KEY_TREE_SUBTREE_FORMAT || sub.rootIndex !== curRoot) return 'corrupt'
+        if (sub.inlineNodes !== undefined) {
+          if (!isObject(sub.inlineNodes) || sub.node !== undefined || sub.leftRef !== undefined || sub.rightRef !== undefined) return 'corrupt'
+          if (subtreeHeight(curRoot, leafCount) > MAX_INLINE_SUBTREE_HEIGHT) return 'corrupt'
+          for (const [k, v] of Object.entries(sub.inlineNodes)) {
+            if (!validNode(v, leafCount) || !inSubtree(curRoot, v.index) || String(v.index) !== k) return 'corrupt'
+            if (v.index < leafCount && v.suite !== internalSuite) return 'corrupt'
+            nodeByIndex.set(v.index, v)
+          }
+          cached = { leftHash: null, rightHash: null, leaf: true }
+        } else {
+          if (subtreeHeight(curRoot, leafCount) <= MAX_INLINE_SUBTREE_HEIGHT) return 'corrupt'
+          if (sub.node !== undefined) {
+            if (!validNode(sub.node, leafCount) || sub.node.index !== curRoot) return 'corrupt'
+            if (sub.node.index < leafCount && sub.node.suite !== internalSuite) return 'corrupt'
+            nodeByIndex.set(sub.node.index, sub.node)
+          }
+          const leftHash = sub.leftRef === undefined ? null : parseCasRefHash(sub.leftRef)
+          const rightHash = sub.rightRef === undefined ? null : parseCasRefHash(sub.rightRef)
+          if ((sub.leftRef !== undefined && leftHash === null) || (sub.rightRef !== undefined && rightHash === null)) return 'corrupt'
+          cached = { leftHash, rightHash, leaf: false }
+        }
+        loadedSubtrees.set(curRoot, cached)
+      }
+      if (cached.leaf || curRoot === targetIdx) return 'ok'
+      const leftChild = curRoot * 2
+      if (inSubtree(leftChild, targetIdx)) {
+        if (cached.leftHash === null) return 'ok'
+        curRoot = leftChild
+        curHash = cached.leftHash
+      } else {
+        const rightChild = leftChild + 1
+        if (!inSubtree(rightChild, targetIdx) || cached.rightHash === null) return 'ok'
+        curRoot = rightChild
+        curHash = cached.rightHash
+      }
+    }
+  }
+
+  let attempts = 0
+  const MAX_DECRYPT_ATTEMPTS = 64
+  for (const box of copathBoxes) {
+    if (!isStrictAncestor(box.pathNode, box.targetNode)) continue
+    const matchesTarget =
+      (pqHash !== null && box.targetPubKeyHash === pqHash && box.suite === KEY_BOX_SUITE_XWING) ||
+      (box.targetPubKeyHash === wrapHash && box.suite === KEY_BOX_SUITE_X25519) ||
+      (options.cachedNodeSeeds?.has(box.targetPubKeyHash) === true && box.suite === internalSuite && box.targetNode < leafCount)
+    if (!matchesTarget) continue
+    if (++attempts > MAX_DECRYPT_ATTEMPTS) break
+    let seed: Uint8Array | null
+    try {
+      seed = await openCandidate(box)
+    } catch {
+      seed = null
+    }
+    if (seed === null || seed.length !== 32) continue
+
+    const pathStatus = await loadPathToNode(box.pathNode)
+    if (pathStatus === 'corrupt') return corrupt
+    if (pathStatus === 'missing') continue
+
+    const derivedSeeds = new Map<string, Uint8Array>()
+    let curIdx = box.pathNode
+    let curSeed = seed
+    let pathValid = true
+    for (;;) {
+      const published = nodeByIndex.get(curIdx)
+      const { pubKeyHash } = deriveTreeNodePublicKey(curSeed, internalSuite)
+      if (published === undefined || published.suite !== internalSuite || published.pubKeyHash !== pubKeyHash) {
+        pathValid = false
+        break
+      }
+      derivedSeeds.set(pubKeyHash, curSeed.slice())
+      if (curIdx === 1) break
+      curSeed = deriveParentSeed(curSeed)
+      curIdx = Math.floor(curIdx / 2)
+    }
+    if (!pathValid) continue
+    const epochKey = deriveTreeEpochKey(curSeed, options.scope, epoch)
+    if (epochKeyCommitment(epochKey) !== options.keyCommitment) continue
+    return { ok: true, epochKey, derivedSeeds }
+  }
+  return { ok: false, missingHashes: [...missingHashes] }
 }

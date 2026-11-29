@@ -221,6 +221,14 @@ export interface OperationAssumptionsConfig {
   readonly onFailed?: 'reject' | 'record_conflict'
 }
 
+/** Optional issuer-signed capability attestation bound inside `OperationCore` (stateless public writers). */
+export interface OperationAttestation {
+  readonly payload: JsonValue
+  readonly signature: string
+}
+
+export const MAX_OP_ATTESTATION_BYTES = 8 * 1024
+
 export interface OperationCore {
   readonly version: 1
   readonly logId: Uint8Array
@@ -237,6 +245,8 @@ export interface OperationCore {
   readonly historyInclusion?: HistoryInclusion
   /** Immutable signed replay partition. Envelope epochs may change when transporting an old op. */
   readonly encryptionContext?: { readonly group: string; readonly epoch: number }
+  /** Optional issuer-signed capability attestation verified by `$admission` without mutating `$admission.members`. */
+  readonly attestation?: OperationAttestation
 }
 
 export const MAX_HISTORY_INCLUSION_OPERATIONS = 10_000
@@ -730,6 +740,17 @@ export function encodeOperationCore(core: OperationCore): Uint8Array {
     map.set(10n, [inclusion.historyRef, ...(inclusion.opIds === undefined ? [] : [inclusion.opIds.map(hexToBytes)])])
   }
   if (encryption !== undefined) map.set(11n, [encryption.group, BigInt(encryption.epoch)])
+  if (core.attestation !== undefined) {
+    protocolInvariant(
+      core.attestation !== null && typeof core.attestation === 'object' &&
+      typeof core.attestation.signature === 'string' && /^[0-9a-f]{128}$/u.test(core.attestation.signature),
+      'SCHEMA_INVALID', 'Invalid operation attestation',
+    )
+    const normPayload = normalizeJsonValue(core.attestation.payload)
+    const encodedPayload = encodeCanonicalJsonCbor(normPayload)
+    protocolInvariant(encodedPayload.length <= MAX_OP_ATTESTATION_BYTES, 'SCHEMA_INVALID', 'Operation attestation exceeds size limit')
+    map.set(12n, [jsonToCbor(normPayload), hexToBytes(core.attestation.signature)])
+  }
   return encodeCanonicalCbor(map)
 }
 
@@ -768,8 +789,8 @@ function hasControlChar(value: string): boolean {
 }
 
 function decodeOperationCoreFields(raw: CborValue, allowImport = true): OperationCore {
-  protocolInvariant(raw instanceof Map && raw.size >= 8 && raw.size <= 12 && [...raw.keys()].every(k => typeof k === 'bigint' && k >= 0n && k <= 11n),
-    'SCHEMA_INVALID', 'OperationCore must contain its eight required fields and optional assumptions/import/history')
+  protocolInvariant(raw instanceof Map && raw.size >= 8 && raw.size <= 13 && [...raw.keys()].every(k => typeof k === 'bigint' && k >= 0n && k <= 12n),
+    'SCHEMA_INVALID', 'OperationCore must contain its eight required fields and optional assumptions/import/history/attestation')
   const map = raw as ReadonlyMap<CborMapKey, CborValue>
   protocolInvariant(allowImport || !map.has(9n), 'SCHEMA_INVALID', 'Nested operation imports are not supported')
   protocolInvariant(map.get(0n) === 1n, 'UNSUPPORTED_VERSION', 'Unsupported op version')
@@ -824,6 +845,18 @@ function decodeOperationCoreFields(raw: CborValue, allowImport = true): Operatio
       typeof rawEncryption[1] === 'bigint' && rawEncryption[1] >= 0n && rawEncryption[1] <= BigInt(Number.MAX_SAFE_INTEGER), 'SCHEMA_INVALID', 'Invalid signed encryption context')
     encryptionContext = { group: rawEncryption[0], epoch: Number(rawEncryption[1]) }
   } else protocolInvariant(rawEncryption === undefined, 'SCHEMA_INVALID', 'Public operation cannot carry encryption context')
+  const rawAttestation = map.get(12n)
+  let attestation: OperationAttestation | undefined
+  if (rawAttestation !== undefined) {
+    protocolInvariant(
+      Array.isArray(rawAttestation) && rawAttestation.length === 2 &&
+      rawAttestation[1] instanceof Uint8Array && rawAttestation[1].length === 64,
+      'SCHEMA_INVALID', 'Invalid operation attestation',
+    )
+    const payload = cborToJson(rawAttestation[0] as CborValue)
+    protocolInvariant(encodeCanonicalJsonCbor(payload).length <= MAX_OP_ATTESTATION_BYTES, 'SCHEMA_INVALID', 'Operation attestation exceeds size limit')
+    attestation = { payload, signature: bytesToHex(rawAttestation[1]) }
+  }
   const core: OperationCore = {
     version: 1,
     logId: logId.slice(),
@@ -837,6 +870,7 @@ function decodeOperationCoreFields(raw: CborValue, allowImport = true): Operatio
     ...(importedFrom === undefined ? {} : { importedFrom }),
     ...(historyInclusion === undefined ? {} : { historyInclusion }),
     ...(encryptionContext === undefined ? {} : { encryptionContext }),
+    ...(attestation === undefined ? {} : { attestation }),
   }
   return core
 }

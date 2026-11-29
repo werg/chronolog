@@ -1,4 +1,4 @@
-import type { EventPayload, JsonValue, OperationAssumptionsConfig } from '@chronolog/protocol'
+import type { EventPayload, JsonValue, OperationAssumptionsConfig, OperationAttestation } from '@chronolog/protocol'
 import type { SqliteQueryResult } from '@chronolog/materializer'
 
 export interface MaterializedRevision {
@@ -77,6 +77,8 @@ export interface CommandOptions {
   readonly awaitMaterialized?: boolean
   /** Explicit signed causal and/or state assumptions evaluated deterministically before applying updates. */
   readonly assumptions?: OperationAssumptionsConfig
+  /** Optional issuer-signed capability attestation verified by `$admission` (stateless public writers). */
+  readonly attestation?: OperationAttestation
 }
 
 export interface ApplicationChange {

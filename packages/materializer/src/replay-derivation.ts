@@ -187,7 +187,7 @@ async function replay(
     await materialize(probe, publicOps, cas)
     await probe.commitExecutionState()
     const policyCache = probe.exportMaterializedCache({ suffix: false })
-    const policyRoots = probe.gcRoots()
+    const policyRoots = probe.gcRoots({ includeArchive: false })
     const headers = orderedHeaders(base?.headers ?? [], inputs)
     const decision = await evaluateAdmission({
       logId: bytesToHex(genesisLogId(genesis)), ops: headers, policyOps: headers.filter(header => header.visibility === 'public'),
@@ -204,7 +204,7 @@ async function replay(
     return {
       cache: kernel.exportMaterializedCache({ suffix: false }), policyCache,
       excludedOpIds: headers.filter(header => decision.excludedOpIds.has(header.opId)).map(header => header.opId).sort(),
-      partitions: kernel.partitionRoots(), roots: new Set([...policyRoots, ...kernel.gcRoots()]),
+      partitions: kernel.partitionRoots(), roots: new Set([...policyRoots, ...kernel.gcRoots({ includeArchive: false })]),
     }
   } finally { probe.dispose(); if (kernel !== probe) kernel.dispose() }
 }
@@ -239,7 +239,7 @@ async function reuseMaterialized(
   return {
     cache, policyCache: publicCache(genesis, cache, inputs.map(operationHeader)),
     excludedOpIds: refs.filter(ref => decision.excludedOpIds.has(ref.opId)).map(ref => ref.opId).sort(),
-    partitions: kernel.partitionRoots(), roots: kernel.gcRoots(),
+    partitions: kernel.partitionRoots(), roots: kernel.gcRoots({ includeArchive: false }),
   }
 }
 
