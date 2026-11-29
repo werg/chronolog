@@ -1494,8 +1494,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   /** Capture a coherent read snapshot for reactive views, queries, and event pagination. */
-  async readView(options: { readonly view?: 'local' | 'final' } = {}): Promise<ApplicationReadView> {
-    await this.#flushPendingMaterialization()
+  /**
+   * A read view pinned to a committed revision. By default it first waits for any pending or
+   * in-flight materialization (`settled: true`); `settled: false` captures the last committed
+   * revision at once (e.g. a restored cache or adopted snapshot while the first pass still runs),
+   * for rendering before the replica settles. Either way the view is internally consistent: the
+   * kernel commits a pass atomically, and `onChange` reports the revision that follows.
+   */
+  async readView(options: { readonly view?: 'local' | 'final'; readonly settled?: boolean } = {}): Promise<ApplicationReadView> {
+    if (options.settled !== false) await this.#flushPendingMaterialization()
     const viewKind = options.view ?? 'local'
     this.#finalityGuard(viewKind)
     const kernel = viewKind === 'final' ? this.#kernels.final : this.#kernel

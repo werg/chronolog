@@ -204,7 +204,7 @@ export class WorkerApplicationSession {
 
   wait<T>(id: string, fact: string, options: WaitOptions = {}): Promise<T> { const timeoutMs = options.timeoutMs ?? 30_000; return this.request('operation.wait', [id, fact, timeoutMs], { ...options, timeoutMs: Math.min(120_000, timeoutMs + 1000) }) }
 
-  async readView(options: { readonly view?: 'local' | 'final' } = {}): Promise<WorkerApplicationReadView> {
+  async readView(options: { readonly view?: 'local' | 'final'; readonly settled?: boolean } = {}): Promise<WorkerApplicationReadView> {
     const captured = await this.request<{ id: string; revision: MaterializedRevision }>('readView', [options])
     this.#ownedViews.add(captured.id); let released = false, releasing: Promise<void> | undefined
     return {
