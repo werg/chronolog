@@ -254,6 +254,106 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
     }
   })
 
+  it('fills replies past ids the store lists but cannot serve, reports them unavailable, and converges', async () => {
+    const fact = (label: string) => { const bytes = utf8(`fact:${label}`); return { id: bytesToHex(sha256Sync(bytes)), bytes } }
+    const serverFacts = new Map<string, Uint8Array>(), tombstones = new Set<string>()
+    // 1200 held, every other one a tombstone (listed, zero bytes): more than one reply of each.
+    for (let i = 0; i < 1200; i++) { const f = fact(`h-${i}`); serverFacts.set(f.id, f.bytes); if (i % 2 === 0) tombstones.add(f.id) }
+    let requests = 0
+    const store: BlindSyncStore = {
+      listIds: () => Promise.resolve([...serverFacts.keys()]),
+      getFacts: (_scope, ids) => Promise.resolve(ids.flatMap(id => serverFacts.has(id) && !tombstones.has(id) ? [{ id, bytes: serverFacts.get(id)! }] : [])),
+      putFacts: () => Promise.resolve({ accepted: 0 }),
+    }
+    const handler = createHttpSyncHandler({ store })
+    const client = createHttpSyncClient('http://host', { fetch: ((input: string, init?: RequestInit) => { requests++; return handler(new Request(input, init)) }) as typeof fetch })
+    const held = new Map<string, Uint8Array>()
+    const round = () => {
+      const ids = new FactIdSet()
+      for (const id of held.keys()) ids.add(id)
+      return client.reconcile('mailbox', {
+        ids,
+        getFacts: want => Promise.resolve(want.filter(id => held.has(id)).map(id => ({ id, bytes: held.get(id)! }))),
+        onReceive: items => { for (const item of items) held.set(item.id, item.bytes); return Promise.resolve(items.map(item => item.id)) },
+      })
+    }
+    const first = await round()
+    expect(first.converged).toBe(true)
+    expect(held.size).toBe(600)
+    expect(new Set(first.unavailable)).toEqual(tombstones)
+    expect(first.rounds).toBeLessThan(16)
+    expect(client.unavailable('mailbox').length).toBe(600)
+
+    // Later rounds count them as held: one request, nothing asked for again.
+    requests = 0
+    const second = await round()
+    expect(second).toMatchObject({ converged: true, pulled: 0, rounds: 1 })
+    expect(requests).toBe(1)
+
+    // A tombstone the store can serve again (restored) is fetched after resetUnavailable.
+    const restored = [...tombstones][0]!
+    tombstones.delete(restored)
+    client.resetUnavailable('mailbox')
+    const third = await round()
+    expect(third.converged).toBe(true)
+    expect(held.has(restored)).toBe(true)
+    expect(third.unavailable?.length).toBe(599)
+  })
+
+  it('orders owed ids with the store hook (orderOwed) before the reply limit, and reports ids it leaves out as unavailable', async () => {
+    const fact = (label: string) => { const bytes = utf8(`fact:${label}`); return { id: bytesToHex(sha256Sync(bytes)), bytes } }
+    const seq = new Map<string, number>(), serverFacts = new Map<string, Uint8Array>()
+    for (let i = 0; i < 700; i++) { const f = fact(`o-${i}`); serverFacts.set(f.id, f.bytes); seq.set(f.id, i) }
+    const dropped = new Set([...seq].filter(([, n]) => n % 7 === 3).map(([id]) => id))
+    const store: BlindSyncStore = {
+      listIds: () => Promise.resolve([...serverFacts.keys()]),
+      getFacts: (_scope, ids) => Promise.resolve(ids.flatMap(id => serverFacts.has(id) && !dropped.has(id) ? [{ id, bytes: serverFacts.get(id)! }] : [])),
+      putFacts: () => Promise.resolve({ accepted: 0 }),
+      // Oldest first, leaving out known tombstones (and naming an id that is not owed, ignored).
+      orderOwed: (_scope, ids) => [fact('not-owed').id, ...ids.filter(id => !dropped.has(id)).sort((a, b) => seq.get(a)! - seq.get(b)!)],
+    }
+    const handler = createHttpSyncHandler({ store, maxPushPerReply: 100 })
+    const client = createHttpSyncClient('http://host', { fetch: ((input: string, init?: RequestInit) => handler(new Request(input, init))) as typeof fetch })
+    const arrival: number[] = []
+    const ids = new FactIdSet()
+    const res = await client.reconcile('mailbox', {
+      ids,
+      getFacts: () => Promise.resolve([]),
+      onReceive: items => { for (const item of items) arrival.push(seq.get(item.id)!); return Promise.resolve(items.map(item => item.id)) },
+    })
+    expect(res.converged).toBe(true)
+    expect(arrival.length).toBe(700 - dropped.size)
+    expect(new Set(res.unavailable)).toEqual(dropped)
+    // Within each reply, oldest first.
+    for (let i = 1; i < 100; i++) expect(arrival[i]!).toBeGreaterThan(arrival[i - 1]!)
+  })
+
+  it('asks for settled ids once by id and counts those the server cannot serve as held', async () => {
+    const fact = (label: string) => { const bytes = utf8(`fact:${label}`); return { id: bytesToHex(sha256Sync(bytes)), bytes } }
+    const serverFacts = new Map<string, Uint8Array>(), tombstones = new Set<string>()
+    const covered: string[] = []
+    for (let i = 0; i < 40; i++) { const f = fact(`c-${i}`); serverFacts.set(f.id, f.bytes); covered.push(f.id); if (i < 30) tombstones.add(f.id) }
+    const extra = fact('after-checkpoint'); serverFacts.set(extra.id, extra.bytes)
+    const store: BlindSyncStore = {
+      listIds: () => Promise.resolve([...serverFacts.keys()]),
+      getFacts: (_scope, ids) => Promise.resolve(ids.flatMap(id => serverFacts.has(id) && !tombstones.has(id) ? [{ id, bytes: serverFacts.get(id)! }] : [])),
+      putFacts: () => Promise.resolve({ accepted: 0 }),
+    }
+    const handler = createHttpSyncHandler({ store })
+    const client = createHttpSyncClient('http://host', { fetch: ((input: string, init?: RequestInit) => handler(new Request(input, init))) as typeof fetch })
+    const held = new Set<string>(), ids = new FactIdSet()
+    const res = await client.reconcile('mailbox', {
+      ids, settled: covered,
+      getFacts: () => Promise.resolve([]),
+      onReceive: items => { for (const item of items) held.add(item.id); return Promise.resolve(items.map(item => item.id)) },
+    })
+    expect(res.converged).toBe(true)
+    // The 10 servable covered ids and the newer one are pulled; the 30 tombstones are settled.
+    expect(held.size).toBe(11)
+    expect(ids.size).toBe(11)
+    expect(new Set(res.unavailable)).toEqual(tombstones)
+  })
+
   it('continues past reply limits until a fresh client holds every fact, and never counts rejected bytes as held', async () => {
     const makeFact = (label: string): HttpSyncFactItem => {
       const bytes = utf8(`fact:${label}`)
@@ -349,6 +449,73 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
     } finally {
       linkA.close(); linkB.close()
       await Promise.all([a.close(), b.close(), srv.close()])
+    }
+  })
+
+  it('connectHttpSync converges past envelopes the host cannot serve', async () => {
+    const stores = { control: new Map<string, Uint8Array>(), mailbox: new Map<string, Uint8Array>() }
+    const tombstones = new Set<string>()
+    const store: BlindSyncStore = {
+      listIds: scope => Promise.resolve([...stores[scope].keys()]),
+      getFacts: (scope, ids) => Promise.resolve(ids.flatMap(id => stores[scope].has(id) && !tombstones.has(id) ? [{ id, bytes: stores[scope].get(id)! }] : [])),
+      async putFacts(scope, items) {
+        let accepted = 0
+        for (const item of items) {
+          if (await httpSyncFactId(scope, item.bytes) !== item.id) continue
+          if (!stores[scope].has(item.id)) { stores[scope].set(item.id, item.bytes); accepted++ }
+        }
+        return { accepted }
+      },
+    }
+    const handler = createHttpSyncHandler({ store, maxPushPerReply: 64 })
+    const fetchHost = ((input: string, init?: RequestInit) => handler(new Request(input, init))) as typeof fetch
+    const [devA, devB] = await Promise.all([
+      openApplicationDevice({ store: new MemoryBytesStore(), create: true }),
+      openApplicationDevice({ store: new MemoryBytesStore(), create: true }),
+    ])
+    const created = await createLogGenesis({
+      creator: { publicKey: devA.identity.publicKey, wrapKey: devA.wrapKey.publicKey, reader: true, writer: true, administrator: true },
+      members: [{ publicKey: devB.identity.publicKey, wrapKey: devB.wrapKey.publicKey, reader: true, writer: true }],
+      privateLog: true,
+      imports: { 'app/notes': `export default {
+        reduce(state, tx) { const list = Array.isArray(state) ? state : []; return { ok: true, state: list.concat([tx.payload.text]) }; },
+        query(state) { return Array.isArray(state) ? state : []; },
+      };` },
+      topics: { notes: { module: 'app/notes' } },
+    })
+    const epochKeys = new Map<number, Uint8Array>([[0, created.epoch0Key!]])
+    const a = await createApplicationSession({ device: devA, genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys })
+    const b = await createApplicationSession({ device: devB, genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys })
+    const linkA = connectHttpSync(a, { baseUrl: 'http://host', fetch: fetchHost, intervalMs: 0 })
+    const linkB = connectHttpSync(b, { baseUrl: 'http://host', fetch: fetchHost, intervalMs: 0 })
+    try {
+      for (let i = 0; i < 200; i++) await a.submit({ updates: [{ topic: 'notes', input: { text: `a${i}` } }], authorTimestampMs: BigInt(1_000 + i) })
+      await linkA.synchronize()
+      expect(stores.mailbox.size).toBe(200)
+      const pulled = await linkB.synchronize()
+      expect(pulled.mailbox?.converged).toBe(true)
+      expect((b.topic('notes') as string[]).length).toBe(200)
+
+      // The host tombstones half of what it holds; a fresh device still converges on the rest.
+      const devC = await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: devB.identity, managedWrapKey: devB.wrapKey })
+      const c = await createApplicationSession({ device: devC, genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys })
+      const linkC = connectHttpSync(c, { baseUrl: 'http://host', fetch: fetchHost, intervalMs: 0 })
+      try {
+        let i = 0
+        for (const id of stores.mailbox.keys()) if (i++ % 2 === 0) tombstones.add(id)
+        const res = await linkC.synchronize()
+        expect(res.mailbox?.converged).toBe(true)
+        expect(res.mailbox?.unavailable?.length).toBe(100)
+        expect(c.factIds('private').size).toBe(100)
+        const again = await linkC.synchronize()
+        expect(again.mailbox).toMatchObject({ converged: true, rounds: 1 })
+      } finally {
+        linkC.close()
+        await c.close()
+      }
+    } finally {
+      linkA.close(); linkB.close()
+      await Promise.all([a.close(), b.close()])
     }
   })
 

@@ -1896,6 +1896,16 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return this.#facts.ids(scope)
   }
 
+  /**
+   * Fact ids of `scope` an adopted snapshot that has not settled yet covers and this replica does
+   * not hold (private scope: envelope digests; public scope: none). Sync links count them as held.
+   */
+  snapshotCoveredFactIds(scope: FactScope): readonly string[] {
+    if (scope !== 'private') return []
+    const held = this.#facts.ids('private')
+    return this.#snapshots.coveredEnvelopeDigests.filter(id => !held.has(id))
+  }
+
   /** Raw facts for the given ids of one scope (unknown ids are skipped). */
   exportFactsById(scope: FactScope, ids: readonly string[]): Promise<SessionFacts> {
     return this.#facts.exportById(scope, ids)

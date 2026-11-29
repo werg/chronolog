@@ -176,6 +176,10 @@ describe('persisted provisional application snapshot', () => {
     await first.mergeFacts(controlOnly)
     expect(await first.importMaterializedSnapshot(bytes)).toBe(true)
     expect(first.snapshotProvisional).toBe(true)
+    // The envelopes it covers count as held for sync links (a host keeps them as tombstones).
+    expect([...first.snapshotCoveredFactIds('private')].sort()).toEqual([...opened.header.envelopes.ids].sort())
+    expect(first.snapshotCoveredFactIds('private').length).toBe(6)
+    expect(first.snapshotCoveredFactIds('public')).toEqual([])
     const storeKey = `v2/${first.logId}/provisional-snapshot`
     await first.close()
 
@@ -195,6 +199,7 @@ describe('persisted provisional application snapshot', () => {
     // Every covered op arrives: the frontier settles and the stored bundle is dropped.
     await second.mergeFacts({ ...facts, casNodes: [], retentions: [] })
     await expect.poll(() => second.snapshotProvisional).toBe(false)
+    expect(second.snapshotCoveredFactIds('private')).toEqual([])
     expect(second.revision().stateRoot).toBe(source.revision().stateRoot)
     expect(second.rejectedSnapshots).toBe(0)
     await second.close()

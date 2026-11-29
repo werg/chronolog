@@ -93,6 +93,8 @@ interface Provisional {
   readonly historyDigest: string
   readonly frontierMaxTimestampMs: bigint
   readonly opIds: readonly string[]
+  /** Envelope digests the bundle's header covers (private logs; empty without a header). */
+  readonly envelopeDigests: readonly string[]
 }
 
 /** A provisional (or trusted, when audited) frontier ready to be verified, with its covered ops. */
@@ -195,6 +197,11 @@ export class SessionSnapshots {
   /** True while the state rests on a bundle trusted without replay (`snapshotTrust: 'administrators'`). */
   get trusted(): boolean { return this.#trusted !== null }
   get rejected(): number { return this.#rejected }
+  /**
+   * Envelope digests the unsettled (provisional or trusted) frontier's bundle covers. A sync link
+   * counts them as held: a host that stored the same checkpoint keeps them only as tombstones.
+   */
+  get coveredEnvelopeDigests(): readonly string[] { return (this.#provisional ?? this.#trusted)?.envelopeDigests ?? [] }
   /** The latest rejections (at most 8), oldest first. */
   get rejections(): readonly SnapshotRejection[] { return this.#rejections }
   get cacheHits(): number { return this.#cacheHits }
@@ -336,6 +343,7 @@ export class SessionSnapshots {
       historyDigest: cache.historyDigest,
       frontierMaxTimestampMs: BigInt(cache.frontierMaxTimestampMs ?? 0n),
       opIds,
+      envelopeDigests: header?.envelopes.ids ?? [],
     }
     this.#provisional = trust === 'provisional' ? frontier : null
     this.#trusted = trust === 'trusted' ? frontier : null

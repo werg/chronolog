@@ -63,6 +63,11 @@ export interface HttpSyncLink {
    * next round. The link does this itself when this device's membership or roles change.
    */
   resetRefused(): void
+  /**
+   * Ask again for the ids the host reported it cannot serve (`HttpSyncReconcileResult.unavailable`)
+   * from the next round. The link does this itself when this device's membership or roles change.
+   */
+  resetUnavailable(): void
   close(): void
 }
 
@@ -72,6 +77,9 @@ export interface HttpSyncLink {
  * Received bytes are verified by `session.mergeFacts` and only accepted ids count as held;
  * CAS nodes replay reports missing are pulled with `casWant`. Facts the link delivers are
  * tagged `HTTP_SYNC_SOURCE`, so they are not pushed back.
+ *
+ * Ids the host lists but cannot serve (tombstones) and the envelopes an adopted, unsettled snapshot
+ * covers count as held (`HttpSyncReconcileResult.unavailable`, `HttpSyncLocalFacts.settled`).
  */
 export function connectHttpSync(session: ApplicationSession, options: HttpSyncLinkOptions): HttpSyncLink {
   const client = createHttpSyncClient(options.baseUrl, options)
@@ -128,9 +136,11 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
       const ids = new FactIdSet()
       for (const id of session.factIds(scope).ids('')) ids.add(id)
       const optimisticPush = [...fresh[scope]]
+      const settled = session.snapshotCoveredFactIds(scope)
       const result = await client.reconcile(SCOPES[scope], {
         ids, signal, getFacts: getFacts(scope), onReceive: onReceive(scope),
         ...(optimisticPush.length > 0 ? { optimisticPush } : {}),
+        ...(settled.length > 0 ? { settled } : {}),
         ...(casWant === undefined ? {} : { casWant }),
       })
       // The round completed: those facts were delivered or reported refused.
@@ -149,9 +159,9 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
     return result
   }
 
-  // The host refuses some facts for good (`auth`: a read-only member's write); the client leaves
-  // them out of later rounds. A change of this device's membership or roles may make them
-  // acceptable, so it offers them again.
+  // The host refuses some facts for good (`auth`: a read-only member's write), and lists some it
+  // cannot serve (tombstones); the client leaves both out of later rounds. A change of this
+  // device's membership or roles may change either, so it offers and asks for them again.
   const standing = (): string => {
     const pk = session.device.identity.publicKey
     return JSON.stringify([session.isBlockedAuthor(pk), session.member(pk)])
@@ -160,7 +170,7 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
   const syncOnce = async (): Promise<HttpSyncLinkResult> => {
     signal.throwIfAborted()
     const now = standing()
-    if (now !== lastStanding) { lastStanding = now; client.resetRefused() }
+    if (now !== lastStanding) { lastStanding = now; client.resetRefused(); client.resetUnavailable() }
     const reader = (): boolean => session.genesis.privateLog && session.isReader(session.device.identity.publicKey)
     // Both scopes run concurrently when this device already reads; a device that becomes a reader
     // through the control round reconciles the mailbox after it.
@@ -239,6 +249,7 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
     },
     synchronize,
     resetRefused: () => client.resetRefused(),
+    resetUnavailable: () => client.resetUnavailable(),
     close,
   }
 }
