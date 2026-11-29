@@ -96,6 +96,7 @@ const unavailableMedia: PeerMediaController = Object.freeze({
   getTransceivers() { return [] },
   onTrack() { return () => {} },
   async restartIce() { throw new Error('WEBRTC_MEDIA_UNAVAILABLE') },
+  onNegotiationFailed() { return () => {} },
 })
 
 const unavailableStreams: PeerStreamsController = Object.freeze({
