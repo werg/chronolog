@@ -9,8 +9,11 @@
  *   produced, a checkpoint the caller handed it), or its embedded checkpoint evidence is verified
  *   by the log's `$admission` policy and attests exactly the bundle's frontier;
  * - trusted (`snapshotTrust: 'administrators'`): sealed by a member who was an administrator at the
- *   bundle's frontier. Used like a verified bundle, with no replay of the ops it covers; an
- *   `audit` can still replay them later;
+ *   bundle's frontier. Used like a verified bundle: reads, export and control decisions need no
+ *   replay of the ops it covers. Once every covered op is held, the same background replay as for
+ *   a provisional bundle audits it and, when it reproduces the bundle, becomes the main kernel: a
+ *   restored frontier has no outcomes or events for the ops it covers, so without that replay a
+ *   view over events would lack them for good;
  * - provisional (`verify`, the default): anything else. The state serves reads at once but is
  *   never persisted, re-exported or used for control decisions until replaying the covered ops
  *   reproduces it (or replaces it). That replay runs in the background once every covered op is
@@ -199,7 +202,7 @@ export class SessionSnapshots {
 
   /** Forget the provisional / trusted frontier (the kernel it rested on was replaced). */
   dropProvisional(): void {
-    if (this.#provisional !== null) this.#storeProvisional(null)
+    if (this.#provisional !== null || this.#trusted !== null) this.#storeProvisional(null)
     this.#provisional = null
     this.#trusted = null
   }
@@ -207,7 +210,7 @@ export class SessionSnapshots {
   /** Stage bundle bytes (host-cached `materializedSnapshot`), opened once the default key is held. */
   stageBytes(bytes: Uint8Array): void { this.#pending.push({ bytes: bytes.slice(), opened: null, stored: false }) }
 
-  /** Re-stage the bundle a previous session rested on provisionally (`provisionalKey`). */
+  /** Re-stage the bundle a previous session rested on, provisional or trusted (`provisionalKey`). */
   restageProvisional(bytes: Uint8Array): void {
     if (bytes.length === 0) return
     this.#provisionalStored = true
@@ -336,8 +339,10 @@ export class SessionSnapshots {
     }
     this.#provisional = trust === 'provisional' ? frontier : null
     this.#trusted = trust === 'trusted' ? frontier : null
-    // A provisional state survives a reload: its bundle is re-staged on open until it settles.
-    this.#storeProvisional(trust === 'provisional' && options.bytes !== undefined ? options.bytes : null)
+    // A provisional or trusted state survives a reload: its bundle is re-staged on open until it
+    // settles (the local cache never seals it: a trusted frontier still owes the covered ops'
+    // outcomes and events, which only its settlement replay produces).
+    this.#storeProvisional(trust !== 'verified' && options.bytes !== undefined ? options.bytes : null)
     return true
   }
 
@@ -419,12 +424,12 @@ export class SessionSnapshots {
       if (entry.opened === null) {
         // Not openable yet: wait for the default key; with the key held it never will be.
         if (!keyHeld) this.#pending.push(entry)
-        else if (entry.stored && this.#provisional === null) this.#storeProvisional(null)
+        else if (entry.stored && this.#provisional === null && this.#trusted === null) this.#storeProvisional(null)
         continue
       }
       const adopted = await this.adopt(entry.opened, { bytes: entry.bytes })
       // A re-staged bundle this replica is already past (or rejected) is no longer needed.
-      if (!adopted && entry.stored && this.#provisional === null) this.#storeProvisional(null)
+      if (!adopted && entry.stored && this.#provisional === null && this.#trusted === null) this.#storeProvisional(null)
     }
     if (this.#pendingCache !== null && (eligible.length > 0 || this.#pendingCache.frontierOpIds.length > 0)) {
       const cached = this.#pendingCache, archive = this.#pendingArchive
@@ -440,11 +445,13 @@ export class SessionSnapshots {
   }
 
   /**
-   * The settlement a provisional frontier is ready for: every op it covers is held. Null otherwise.
-   * Settlement never blocks reads: the adopted state serves them while `replayProvisional` runs.
+   * The settlement a provisional or trusted frontier is ready for: every op it covers is held. Null
+   * otherwise. Settlement never blocks reads: the adopted state serves them while
+   * `replayProvisional` runs. A trusted frontier is settled too (an audit): its restored state
+   * carries no outcomes or events for the covered ops, which only that replay produces.
    */
   settlement(all: ReadonlyMap<string, KernelOperationInput>): SnapshotSettlement | null {
-    return this.#job(this.#provisional, all)
+    return this.#job(this.#provisional ?? this.#trusted, all)
   }
 
   /** The audit of a frontier trusted without replay, once its covered ops are held. Null otherwise. */
@@ -492,13 +499,11 @@ export class SessionSnapshots {
     const rev = verifier.revision('local')
     const forged = rev.stateRoot !== job.pending.stateRoot || rev.historyDigest !== job.pending.historyDigest
     if (forged) this.#reject(job.pending, audit)
-    if (!audit) this.#storeProvisional(null)
-    if (audit && !forged) {
-      // The trusted state is confirmed; keep serving it.
-      this.#trusted = null
-      verifier.dispose()
-      return false
-    }
+    this.#storeProvisional(null)
+    // Confirmed or not, the replayed kernel becomes the main one: it holds the same state plus the
+    // outcomes and events of every covered op, which the restored frontier lacks (readers see
+    // `eventsFrom` drop to 0). A forged bundle's state is gone.
+    if (audit) this.#trusted = null
     this.#o.replaceKernel(verifier)
     return true
   }
@@ -528,6 +533,7 @@ export class SessionSnapshots {
     const kernel = this.#o.kernel()
     if (
       this.#provisional !== null || this.#o.controlProvisional() || // unverified snapshot state is never persisted
+      this.#trusted !== null || // nor a trusted one before its settlement (its bundle is re-staged instead)
       kernel.pendingDependencies.length > 0 ||
       (kernel.materializedOutcomes.length === 0 && kernel.frontierOrderLength === 0) ||
       revisionDigest === this.#lastPersistedDigest

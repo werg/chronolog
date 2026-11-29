@@ -1121,6 +1121,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    */
   async auditSnapshot(): Promise<'confirmed' | 'rejected' | 'incomplete' | 'none'> {
     await this.#flushPendingMaterialization()
+    // A trusted frontier settles in the background too; a running settlement decides the outcome.
+    const rejectedBefore = this.#snapshots.rejected, trustedBefore = this.#snapshots.trusted
+    try { await this.#settling } catch { /* the background settlement failed: audit here */ }
+    if (this.#snapshots.rejected > rejectedBefore) return 'rejected'
+    if (trustedBefore && !this.#snapshots.trusted) return 'confirmed'
     if (this.#controlSnapshots.trusted) return this.#auditControlSnapshot()
     if (!this.#snapshots.trusted) return 'none'
     const job = this.#snapshots.auditJob(this.#facts.kernelInputs(this.#blindHostMode))

@@ -118,11 +118,14 @@ describe('snapshotTrust: administrators', () => {
     expect(victim.snapshotTrusted).toBe(true)
     expect(victim.status.snapshot).toBe('trusted')
     expect(await victim.exportMaterializedSnapshot()).not.toBeNull()
+    // Once the covered ops are held, the background replay audits the trusted state and becomes the
+    // main kernel (it carries the covered ops' outcomes and events, which the restored frontier lacks).
     await victim.mergeFacts({ ...facts, casNodes: [], retentions: [] })
-    expect(victim.snapshotTrusted).toBe(true) // no settlement replay ran
-    expect(await victim.auditSnapshot()).toBe('confirmed')
-    expect(victim.snapshotTrusted).toBe(false)
+    await expect.poll(() => victim.snapshotTrusted).toBe(false)
+    expect(['confirmed', 'none']).toContain(await victim.auditSnapshot())
     expect(victim.status.snapshot).toBeUndefined()
+    expect(victim.revision().eventsFrom).toBe(0)
+    expect(victim.snapshotRejections).toEqual([])
 
     // An administrator can forge state (including other authors' content) — the trade-off; the audit detects it.
     const forged = await bundle(a, false)
@@ -130,7 +133,7 @@ describe('snapshotTrust: administrators', () => {
     expect(await second.importMaterializedSnapshot(forged)).toBe(true)
     expect(second.snapshotTrusted).toBe(true)
     await second.mergeFacts({ ...facts, casNodes: [], retentions: [] })
-    expect(await second.auditSnapshot()).toBe('rejected')
+    await expect.poll(() => second.rejectedSnapshots).toBe(1)
     expect(second.revision().stateRoot).toBe(source.revision().stateRoot)
     expect(second.snapshotRejections[0]).toMatchObject({ sealer: a.identity.publicKey, trusted: true })
   })
