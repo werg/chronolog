@@ -51,6 +51,15 @@ interface CachedDescriptor { readonly maps: ExecutionPartition; readonly links: 
 const descriptorCaches = new WeakMap<ContentAddressedStore, Map<string, CachedDescriptor>>()
 const MAX_CACHED_DESCRIPTORS = 4096
 
+// Handles depend only on these immutable tuple strings, never a CAS view or mutable core object.
+// Bound both the number of entries and their retained UTF-16 text; oversized direct API inputs
+// still hash normally but cannot displace the working set of protocol-bounded operation IDs.
+const MAX_CACHED_HANDLES = 4096
+const MAX_HANDLE_CACHE_BYTES = 4 * 1024 * 1024
+const MAX_HANDLE_ENTRY_BYTES = 4096
+const handleCache = new Map<string, { readonly digest: string; readonly bytes: number }>()
+let handleCacheBytes = 0
+
 function rememberDescriptor(cas: ContentAddressedStore, hash: string, descriptor: CachedDescriptor): void {
   let cache = descriptorCaches.get(cas)
   if (cache === undefined) { cache = new Map(); descriptorCaches.set(cas, cache) }
@@ -201,7 +210,25 @@ export function executionAuthorHead(cas: ContentAddressedStore, view: ExecutionS
 
 /** Fixed-size canonical key, preserving the immutable original log namespace. */
 export function executionHandle(logId: string, visibility: 'public' | 'encrypted', author: string, operationId: string): string {
-  return bytesToHex(sha256Sync(utf8(JSON.stringify([logId, visibility, author, operationId]))))
+  const tuple = JSON.stringify([logId, visibility, author, operationId])
+  const hit = handleCache.get(tuple)
+  if (hit !== undefined) {
+    handleCache.delete(tuple)
+    handleCache.set(tuple, hit)
+    return hit.digest
+  }
+  const digest = bytesToHex(sha256Sync(utf8(tuple)))
+  const bytes = 256 + tuple.length * 2 // digest, key text, and bounded per-entry bookkeeping
+  if (bytes <= MAX_HANDLE_ENTRY_BYTES) {
+    while (handleCache.size >= MAX_CACHED_HANDLES || handleCacheBytes + bytes > MAX_HANDLE_CACHE_BYTES) {
+      const oldest = handleCache.keys().next().value!
+      handleCacheBytes -= handleCache.get(oldest)!.bytes
+      handleCache.delete(oldest)
+    }
+    handleCache.set(tuple, { digest, bytes })
+    handleCacheBytes += bytes
+  }
+  return digest
 }
 
 export function coreExecutionHandle(core: OperationCore): string {

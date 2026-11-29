@@ -59,7 +59,10 @@ export class SharedValueMissingDependencyError extends Error {
   }
 }
 
-const FORMAT = 'chronolog-shared/v1'
+const FORMAT = 'chronolog-shared/v2'
+// A small object needs one bounded index page, not a separate CAS node per field.
+// This is part of the canonical format, so every insertion order uses the same buckets.
+const LEAF_ENTRIES = 16
 const HEX32 = /^[0-9a-f]{64}$/u
 const TEXT_CHUNK_BYTES = 65_536
 const MAX_KEY_BYTES = 65_536
@@ -280,22 +283,25 @@ function parseNode(raw: readonly CborValue[]): DecodedNode {
     if ((size === 0) !== (root === null)) return fail('SHARED_VALUE_NODE_INVALID')
     return { node: { kind, size, root }, links: root === null ? [] : [root] }
   }
-  if (kind === 'leaf' && raw.length === 4 && Array.isArray(raw[3]) && raw[3].length > 0) {
-    const digest = hashBytes(raw[2])
-    const prefix = bitsOf(hexToBytes(digest))
+  if (kind === 'leaf' && raw.length === 3 && Array.isArray(raw[2]) && raw[2].length > 0) {
     const entries: Entry[] = []
-    for (const candidate of raw[3]) {
+    let prefix: string | undefined
+    for (const candidate of raw[2]) {
       if (!Array.isArray(candidate)) return fail('SHARED_VALUE_NODE_INVALID')
       const item: readonly CborValue[] = candidate
-      if (item.length !== 2 || typeof item[0] !== 'string' || keyBits(item[0]) !== prefix) return fail('SHARED_VALUE_NODE_INVALID')
+      if (item.length !== 2 || typeof item[0] !== 'string') return fail('SHARED_VALUE_NODE_INVALID')
       if (entries.length > 0 && entries[entries.length - 1]![0] >= item[0]) return fail('SHARED_VALUE_NODE_INVALID')
+      const bits = keyBits(item[0])
+      prefix = prefix === undefined ? bits : commonPrefix(prefix, bits)
       entries.push([item[0], hashBytes(item[1])])
     }
-    return { node: { kind: 'leaf', prefix, entries, size: entries.length }, links: entries.map(([, hash]) => hash) }
+    // Equal full key digests cannot be split, even if their collision bucket exceeds the bound.
+    if (entries.length > LEAF_ENTRIES && prefix!.length !== 256) return fail('SHARED_VALUE_NODE_INVALID')
+    return { node: { kind: 'leaf', prefix: prefix!, entries, size: entries.length }, links: entries.map(([, hash]) => hash) }
   }
   if (kind === 'branch' && raw.length === 6 && typeof raw[2] === 'string' && /^[01]{0,255}$/u.test(raw[2])) {
     const size = integer(raw[3]), left = hashBytes(raw[4]), right = hashBytes(raw[5])
-    if (size < 2 || left === right) return fail('SHARED_VALUE_NODE_INVALID')
+    if (size <= LEAF_ENTRIES || left === right) return fail('SHARED_VALUE_NODE_INVALID')
     return { node: { kind: 'branch', prefix: raw[2], size, left, right }, links: [left, right] }
   }
   return fail('SHARED_VALUE_NODE_INVALID')
@@ -312,11 +318,12 @@ function childrenMatch(node: Extract<TrieNode, { kind: 'branch' }>, left: TrieSu
   if (!left.prefix.startsWith(`${node.prefix}0`) || !right.prefix.startsWith(`${node.prefix}1`) || left.size + right.size !== node.size) fail('SHARED_VALUE_TRIE_INVALID')
 }
 async function writeLeaf(work: Work, entries: readonly Entry[], partition: CasPartition): Promise<TrieSummary> {
-  const prefix = keyBits(entries[0]![0])
-  const hash = await work.put(() => ['leaf',
-    Uint8Array.from({ length: 32 }, (_, n) => Number.parseInt(prefix.slice(n * 8, n * 8 + 8), 2)),
-    entries.map(([key, child]) => [key, hexToBytes(child)]),
-  ], entries.map(([, child]) => child), partition, JSON.stringify(['leaf', entries]))
+  work.entries(entries.length)
+  const sorted = [...entries].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+  let prefix = keyBits(sorted[0]![0])
+  for (const [key] of sorted.slice(1)) prefix = commonPrefix(prefix, keyBits(key))
+  const hash = await work.put(() => ['leaf', sorted.map(([key, child]) => [key, hexToBytes(child)])],
+    sorted.map(([, child]) => child), partition, JSON.stringify(['leaf', sorted]))
   return { hash, prefix, size: entries.length }
 }
 async function writeBranch(work: Work, left: TrieSummary, right: TrieSummary, partition: CasPartition): Promise<TrieSummary> {
@@ -324,6 +331,12 @@ async function writeBranch(work: Work, left: TrieSummary, right: TrieSummary, pa
   if (!left.prefix.startsWith(`${prefix}0`) || !right.prefix.startsWith(`${prefix}1`)) return fail('SHARED_VALUE_TRIE_INVALID')
   const size = left.size + right.size
   work.entries(size)
+  if (size <= LEAF_ENTRIES) {
+    const a = await trie(work, left.hash), b = await trie(work, right.hash)
+    if (a.kind !== 'leaf' || b.kind !== 'leaf' || a.size !== left.size || b.size !== right.size ||
+      a.prefix !== left.prefix || b.prefix !== right.prefix) return fail('SHARED_VALUE_TRIE_INVALID')
+    return writeLeaf(work, [...a.entries, ...b.entries], partition)
+  }
   const hash = await work.put(() => ['branch', prefix, BigInt(size), hexToBytes(left.hash), hexToBytes(right.hash)], [left.hash, right.hash], partition,
     JSON.stringify(['branch', prefix, size, left.hash, right.hash]))
   return { hash, prefix, size }
@@ -333,7 +346,7 @@ async function buildTrie(work: Work, entries: readonly Entry[], partition: CasPa
   const sorted = entries.map(entry => ({ entry, bits: keyBits(entry[0]) })).sort((a, b) => a.bits < b.bits ? -1 : a.bits > b.bits ? 1 : a.entry[0] < b.entry[0] ? -1 : 1)
   const build = async (start: number, end: number): Promise<TrieSummary> => {
     const prefix = commonPrefix(sorted[start]!.bits, sorted[end - 1]!.bits)
-    if (prefix.length === 256) return writeLeaf(work, sorted.slice(start, end).map(item => item.entry), partition)
+    if (end - start <= LEAF_ENTRIES || prefix.length === 256) return writeLeaf(work, sorted.slice(start, end).map(item => item.entry), partition)
     let low = start + 1, high = end - 1
     while (low < high) {
       const mid = (low + high) >>> 1
@@ -604,7 +617,7 @@ async function updateTrie(work: Work, root: string | null, key: string, value: s
     const entries = node.entries.filter(([item]) => item !== key)
     if (value !== undefined) entries.push([key, value])
     entries.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
-    return entries.length === 0 ? null : writeLeaf(work, entries, partition)
+    return buildTrie(work, entries, partition)
   }
   const leftNode = await trie(work, node.left, `${node.prefix}0`), rightNode = await trie(work, node.right, `${node.prefix}1`)
   const left = { hash: node.left, prefix: leftNode.prefix, size: leftNode.size }, right = { hash: node.right, prefix: rightNode.prefix, size: rightNode.size }

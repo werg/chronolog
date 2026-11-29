@@ -110,7 +110,7 @@ describe('memoized shared-value writes', () => {
     expect(perfCounters().sha256Sync ?? 0).toBe(0)
     expect(await readSharedValue(cas, first, 'public')).toEqual(value)
     const scalar = await putSharedValue(cas, '17', 'public')
-    expect(scalar).toBe(`cas:sha256-${computeCasHash(encodeCanonicalCbor(['chronolog-shared/v1', 'string', '17']))}`)
+    expect(scalar).toBe(`cas:sha256-${computeCasHash(encodeCanonicalCbor(['chronolog-shared/v2', 'string', '17']))}`)
     expect(await putSharedValue(cas, 17, 'public')).not.toBe(scalar)
     await expect(putSharedValue(cas, value, 'public', { maxNodes: 1 })).rejects.toThrow('SHARED_VALUE_NODES_EXCEEDED')
     await expect(putSharedValue(cas, value, 'public', { maxDepth: 1 })).rejects.toThrow('SHARED_VALUE_DEPTH_EXCEEDED')

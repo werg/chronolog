@@ -27,7 +27,7 @@ Object codecs (`cas-objects.ts`):
 | `chronolog-pkg/v1` | `putPackageDag`, `encodePackageNode`, `decodePackageNode`, `tryDecodePackageNode`, `assertValidPackageNode`, `computePackageHash`, `resolvePackageRelativePath` |
 | `chronolog-tree/v1` | `putTreeDag`, `encodeTreeNode`, `decodeTreeNode`, `normalizePosixPath` |
 | `chronolog-drv/v1` | `putDerivationNode`, `encodeDerivationNode`, `decodeDerivationNode`, `assertValidDerivationNode` |
-| `chronolog-shared/v1` | `sharedRef`, `putSharedValue`, `readSharedValue`, `readSharedValueSync`, `validateSharedValue`, `putSharedMap`, `readSharedMap`, `readSharedMapEntries`, `sharedMapSize`, `sharedMapSizeSync`, `lookupSharedMap`, `lookupSharedMapSync`, `lookupSharedPath`, `lookupSharedPathSync`, `updateSharedMap` |
+| `chronolog-shared/v2` | `sharedRef`, `putSharedValue`, `readSharedValue`, `readSharedValueSync`, `validateSharedValue`, `putSharedMap`, `readSharedMap`, `readSharedMapEntries`, `sharedMapSize`, `sharedMapSizeSync`, `lookupSharedMap`, `lookupSharedMapSync`, `lookupSharedPath`, `lookupSharedPathSync`, `updateSharedMap` |
 
 References use `casRef`, `parseCasRef` and `tryParseCasRef` (`cas:sha256-<64 hex>`). See [CAS, packages and derivations](../../docs/PACKAGES_AND_DERIVATIONS.md).
 
@@ -42,7 +42,7 @@ const second = await putSharedValue(cas, { page: sharedRef(shared) }, 'public')
 // first === second
 ```
 
-Objects use a canonical compressed binary trie over SHA-256 key digests; collision buckets sort original keys. Arrays use the same stable keyed storage for their numeric indices while retaining ordered array semantics. Strings above 64 KiB use fixed UTF-8 byte chunks. This shape depends only on the logical value, including after insertion and deletion.
+Objects use a canonical compressed binary trie over SHA-256 key digests. Each leaf holds at most 16 sorted key/reference pairs, so a small receipt or configuration object needs one index page. A larger subtree splits at its first differing digest bit; deleting back to 16 entries collapses it again. A full-digest collision remains one sorted terminal bucket, subject to the ordinary entry and node-byte limits. Leaf prefixes are derived from their keys instead of stored redundantly. Arrays use the same stable keyed storage for their numeric indices while retaining ordered array semantics. Strings above 64 KiB use fixed UTF-8 byte chunks. This shape depends only on the logical value, including after insertion and deletion.
 
 `updateSharedMap(cas, root, changes, partition)` copies only each changed key's trie path. `undefined` deletes a key and `null` stores JSON null. `lookupSharedMap` and `lookupSharedPath` return a typed reference to the selected value without materializing sibling values. `readSharedMap` (also exported as `getSharedMap`) expands the complete object; `validateSharedValue` audits the complete graph without retaining its materialized containers. Persistent updates validate the paths they access and retain unvisited sibling references.
 

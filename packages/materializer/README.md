@@ -13,6 +13,14 @@ The deterministic Chronolog kernel: `TopicKernel`, the QuickJS-NG and pure-WASM 
 - **Replay:** passes run one at a time per kernel and yield to the event loop every ~20 ms (nothing commits until a pass ends, so yielding never changes an outcome). Kernels of one replica can share a `publicEvaluations` store (`createPublicEvaluationStore()`): on a private log a public op's evaluation depends only on the public partition, so it runs in QuickJS once per pre-state. Pure nested queries (`ctx.can`) are memoized with their exact fuel.
 - **Also:** `simulate(op)` (zero side effects), `query`, `describe`, `snapshot`, `bootstrapFromCheckpoint`, `exportMaterializedCache` / `restoreMaterializedCache`, and the committed `executionState` roots.
 
+`executionHandle()` preserves the SHA-256 of the exact JSON tuple `(logId, visibility, author,
+operationId)`. Repeated authoring and replay checks reuse that pure digest through a process-local
+LRU bounded to 4,096 entries and 4 MiB of accounted storage (two bytes per tuple character plus
+256 bytes per entry). Entries above 4 KiB are hashed without being retained, so oversized direct
+API inputs cannot evict normal operation handles. The key uses string values; mutating a core's
+byte arrays cannot reuse another tuple's digest. Receipt reads retain their CAS partition checks,
+missing-dependency behavior, and deterministic read charges.
+
 ## `QuickJsSandbox` (`quickjs-sandbox.ts`)
 
 - Deep-frozen inputs and `ctx` with `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can(capability[, actor])` (for example `ctx.can('writer')` or `ctx.can('scope:billing')`), `ctx.reject()`, `ctx.mount()`, `ctx.mountQuery()`, `ctx.opOutcome()`, `ctx.topicLastOpId()`, `ctx.authorLastOpId()`, `ctx.config`. `Date`, `Math.random` and `Intl` are removed.
