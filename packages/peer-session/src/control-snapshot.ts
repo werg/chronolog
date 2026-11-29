@@ -166,33 +166,54 @@ export class ControlSnapshots {
    * Null when there is no verified control state to share: a provisional bundle in use, missing
    * dependencies, history admission that excludes public ops, or fewer than `minOps` ops.
    */
-  async export(options: { readonly includeReachableCas?: boolean; readonly minOps?: number; readonly excludesPublicOps: boolean }): Promise<Uint8Array | null> {
+  async export(options: { readonly includeReachableCas?: boolean; readonly minOps?: number; readonly includeDerivation?: boolean; readonly excludesPublicOps: boolean }): Promise<Uint8Array | null> {
     const control = this.#o.kernels.control
     if (control === null || this.#provisional !== null || this.#trusted !== null || options.excludesPublicOps) return null
     if (control.pendingDependencies.length > 0) return null
     const total = control.materializedOutcomes.length + control.frontierOrderLength
     if (total < Math.max(1, options.minOps ?? 1)) return null
-    const base = this.checkpointBase
-    const checkpoint = await this.#o.replayCheckpoint({
-      inputs: [...this.#o.inputs().values()].filter(i => i.core.visibility === 'public'), scope: 'control',
-      materialized: control,
-      ...(base === null ? {} : { base }),
-    })
-    const { cache, derivation } = checkpoint
-    const current = control.snapshot()
-    if (cache.stateRoot !== current.stateRoot || cache.historyDigest !== current.historyDigest) throw new Error('CONTROL_SNAPSHOT_REPLAY_MISMATCH')
-    this.#replayBase = { computation: derivation, verification: base?.verification ?? 'replayed' }
-    const roots = new Set([parseCasRef(derivation.drvRef), parseCasRef(derivation.outputRef)])
-    const casNodes = options.includeReachableCas === false
-      ? [{ hash: parseCasRef(derivation.outputRef), bytes: (await this.#o.cas.getRaw(parseCasRef(derivation.outputRef), 'public'))!, partition: 'public' as const }]
-      : (await this.#o.content.exportReachable(roots)).filter(node => node.partition === 'public')
+    let derivation: ComputationResult | null = null
+    if (options.includeDerivation === true) {
+      const base = this.checkpointBase
+      const checkpoint = await this.#o.replayCheckpoint({
+        inputs: [...this.#o.inputs().values()],
+        scope: 'control',
+        materialized: control,
+        ...(base === null ? {} : { base }),
+      })
+      if (checkpoint.snapshot.stateRoot !== control.revision('local').stateRoot || checkpoint.snapshot.historyDigest !== control.revision('local').historyDigest) return null
+      this.#replayBase = { computation: checkpoint.derivation, verification: 'admitted' }
+      derivation = checkpoint.derivation
+    }
+    await control.commitExecutionState()
+    const cache = control.exportMaterializedCache({ suffix: false })
+    let casNodes: { readonly hash: string; readonly bytes: Uint8Array; readonly partition: 'public' }[]
+    if (options.includeReachableCas === false) {
+      casNodes = []
+      if (derivation !== null) {
+        const hash = parseCasRef(derivation.outputRef)
+        const bytes = await this.#o.cas.getRaw(hash, 'public')
+        if (bytes !== null) casNodes.push({ hash, bytes, partition: 'public' })
+      }
+      for (const ref of Object.values(cache.executionState)) {
+        const hash = parseCasRef(ref)
+        const bytes = await this.#o.cas.getRaw(hash, 'public')
+        if (bytes !== null) casNodes.push({ hash, bytes, partition: 'public' })
+      }
+    } else {
+      const archive = new Set(control.archiveRoots())
+      const execRoots = Object.values(cache.executionState).map(parseCasRef)
+      const drvRoots = derivation === null ? [] : [parseCasRef(derivation.drvRef), parseCasRef(derivation.outputRef)]
+      const roots = new Set([...[...control.gcRoots()].filter(h => !archive.has(h)), ...execRoots, ...drvRoots])
+      casNodes = (await this.#o.content.exportReachable(roots)).filter((node): node is { readonly hash: string; readonly bytes: Uint8Array; readonly partition: 'public' } => node.partition === 'public')
+    }
     return encodeSnapshotBundle({
       logId: this.#o.logId,
       scope: 'control',
       cache,
-      derivation,
+      ...(derivation === null ? {} : { derivation }),
       casNodes,
-      partitions: checkpoint.partitions,
+      partitions: control.partitionRoots(),
       envelopes: snapshotCoverage([]),
       evidence: [],
       sealer: this.#o.identity,

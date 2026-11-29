@@ -3,7 +3,6 @@ import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
 import {
   computeCasHash,
   ContentAddressedStore,
-  decodeDerivationNode,
   parseCasRef,
   type BytesStore,
   type BytesStoreEntry,
@@ -11,14 +10,8 @@ import {
   type PutPackageInput,
 } from '@chronolog/records'
 import {
-  assertValidReducersConfig,
   canonicalJson,
-  compareOperationOrder,
-  decodeSignedOperation,
-  encodeSignedOperation,
-  encodeEncryptedEnvelope,
   verifyBranchOrigin,
-  verifySignedOperation,
   decodeLogGenesis,
   encodeLogGenesis,
   genesisLogId,
@@ -39,18 +32,13 @@ import {
   allExecutionView,
   executionAuthorHead,
   executionHandle,
+  executionHandleEntry,
   executionReceipt,
   executionTopicHead,
-  executionValue,
   executionView,
   hydrateExecutionRead,
   computeStateRoot,
   createReplayCheckpoint,
-  collectReducerModuleImports,
-  readReplayHistory,
-  putReplayHistory,
-  resolveHistoryInclusion,
-  type ReplayHistoryEntry,
   type ReplayCheckpointCompiler,
   type ReplayCheckpoint,
   type AuthorSignalRule,
@@ -62,23 +50,20 @@ import {
 } from '@chronolog/materializer'
 import type { SignalChannel } from '@chronolog/signals'
 import { openSqlBranch, type SqlBranch } from './sql-extensions.js'
-import { createBranchGenesis, inspectBranch, type BranchInfo, type BranchCheckpoint, type CreatedLogBranch, type ForkOptions, type LogTargetPolicy } from './branches.js'
-import { projectBranchExecutionState } from './branch-execution.js'
-import { STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
+import type { BranchInfo, CreatedLogBranch, ForkOptions, LogTargetPolicy } from './branches.js'
+import { SessionBranches } from './session-branches.js'
 import { ApplicationContent } from './content.js'
 import type { ApplicationDevice } from './device.js'
 import { describeApplication, type ApplicationDefinition } from './definition.js'
 import type { FactIdSet } from './reconcile.js'
 import { standardModuleHashes, standardModulesDigest } from './standard-modules.js'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
-import { createLogGenesis, type KeysPolicy } from './genesis.js'
-import { branchDataNodes } from './branch-cas.js'
-import { planBranchGroupRecipients } from './branch-recipients.js'
+import type { KeysPolicy } from './genesis.js'
 import { decodeFactHeads, FACT_HEADS_KEY, FactStore } from './fact-store.js'
 import { FACT_PACK_OPS, FACT_PACKS_KEY } from './fact-packs.js'
 import { prewarmReducerSignatures } from './signature-prewarm.js'
 import { KeyGroups, opFields, type EffectiveKeysPolicy } from './key-groups.js'
-import { keyedMapEntries, keyedMapGet, type KeyedMap } from './keyed-map.js'
+import { keyedMapGet } from './keyed-map.js'
 import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
@@ -226,6 +211,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   readonly cas: ContentAddressedStore
   readonly content: ApplicationContent
   readonly signals: SignalChannel
+  readonly branches: SessionBranches
 
   readonly #store: BytesStore
   readonly #prefix: string
@@ -399,6 +385,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       kernel: () => this.#kernel,
       replayCheckpoint: this.#replayCheckpoint,
       replayBase: () => this.genesis.privateLog ? this.#controlSnapshots.checkpointBase : this.#snapshots.checkpointBase,
+      hasUnauditedSnapshot: () => this.#snapshots.provisional || this.#snapshots.trusted || this.#controlSnapshots.provisional || this.#controlSnapshots.trusted,
       inputs: () => this.#facts.allKernelInputs(this.#blindHostMode),
       retained: opId => this.#facts.isRetained(opId),
       addEvidence: (evidence, extra) => this.#facts.addEvidence(evidence, extra),
@@ -471,6 +458,34 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     })
     if (options.materializedSnapshot !== undefined) this.#snapshots.stageBytes(options.materializedSnapshot)
     this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`])
+
+    this.branches = new SessionBranches({
+      logId: this.logId,
+      applicationId: this.applicationId,
+      genesis: this.genesis,
+      blindHostMode: this.#blindHostMode,
+      device: this.device,
+      cas,
+      facts: this.#facts,
+      keyGroups: this.#keyGroups,
+      snapshots: this.#snapshots,
+      controlSnapshots: this.#controlSnapshots,
+      sandboxOptions: this.#sandboxOptions,
+      kernel: () => this.#kernel,
+      isReader: pk => this.isReader(pk),
+      topic: name => this.topic(name),
+      revision: () => this.revision(),
+      opOutcome: opId => this.opOutcome(opId),
+      topicLastOpId: topic => this.topicLastOpId(topic),
+      flushPending: () => this.#flushPendingMaterialization(),
+      serial: work => this.#serial(work),
+      replayCheckpoint: this.#replayCheckpoint,
+      submit,
+      simulate: submission => this.simulate(submission),
+      mergeFacts: payload => this.mergeFacts(payload),
+      installEpochKey: (epoch, key, group) => this.installEpochKey(epoch, key, group),
+      retryMaterialization: () => this.retryMaterialization(),
+    })
 
     this.signals = createSessionSignals(this.applicationId, this.device.identity, author => this.#resolveSignalPolicy(author))
   }
@@ -1270,7 +1285,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return this.#serial(() => this.#snapshots.delta(sinceStateRoot))
   }
 
-  async exportMaterializedSnapshot(options: { readonly includeReachableCas?: boolean; readonly minOps?: number } = {}): Promise<Uint8Array | null> {
+  async exportMaterializedSnapshot(options: { readonly includeReachableCas?: boolean; readonly minOps?: number; readonly includeDerivation?: boolean } = {}): Promise<Uint8Array | null> {
     await this.#flushPendingMaterialization()
     return this.#serial(() => this.#snapshots.export(options))
   }
@@ -1301,7 +1316,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * verified to share (a provisional control bundle in use, missing dependencies, history
    * admission that excludes public ops) or fewer than `minOps` control ops.
    */
-  async exportControlSnapshot(options: { readonly includeReachableCas?: boolean; readonly minOps?: number } = {}): Promise<Uint8Array | null> {
+  async exportControlSnapshot(options: { readonly includeReachableCas?: boolean; readonly minOps?: number; readonly includeDerivation?: boolean } = {}): Promise<Uint8Array | null> {
     await this.#flushPendingMaterialization()
     return this.#serial(() => this.#controlSnapshots.export({
       ...options,
@@ -1781,6 +1796,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return createReadView(this.applicationId, kernel, kernel === null ? this.revision(viewKind) : toMaterializedRevision(kernel.revision(viewKind), this.#basis()), release)
   }
 
+  /** Capture a coherent read view, run `fn`, and release retained GC pins automatically. */
+  async withReadView<T>(
+    fn: (view: ApplicationReadView) => Promise<T> | T,
+    options: { readonly view?: 'local' | 'final'; readonly settled?: boolean } = {},
+  ): Promise<T> {
+    const view = await this.readView(options)
+    try { return await fn(view) } finally { view.release() }
+  }
+
   readEvents(options: ApplicationEventOptions & { readonly view?: 'local' | 'final' } = {}): ApplicationEventBatch {
     const viewKind = options.view ?? 'local'
     this.#finalityGuard(viewKind)
@@ -1792,383 +1816,69 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   // ---- high-level control helpers ----
 
   /** Verified identity and origin of this log, available without disclosing private state. */
-  branchInfo(): BranchInfo { return inspectBranch(this.genesis) }
-
-  /** Exact held history, including the original inputs of an adopted derivation checkpoint. */
-  async #sourceHistory(): Promise<readonly ReplayHistoryEntry[]> {
-    const history = new Map<string, ReplayHistoryEntry>()
-    const base = this.#snapshots.replayBase
-    if (base !== null) {
-      const node = await this.cas.get(parseCasRef(base.drvRef), this.genesis.privateLog ? 'private' : 'any')
-      check(node !== null, 'BRANCH_HISTORY_UNAVAILABLE')
-      const drv = decodeDerivationNode(node.bytes)
-      check(drv.profile === 'chronolog-replay-v1' && typeof drv.inputs.history === 'string', 'BRANCH_HISTORY_INVALID')
-      for (const input of await readReplayHistory(this.cas, drv.inputs.history)) history.set(bytesToHex(input.opId), input)
-    }
-    for (const id of this.#facts.allKernelInputs(false).keys()) {
-      const signed = await this.#facts.signedOperation(id)
-      check(signed !== null, `BRANCH_OPERATION_UNAVAILABLE:${id}`)
-      const verified = await verifySignedOperation(signed)
-      history.set(id, { ...verified, signed, ...(verified.core.encryptionContext ?? {}) })
-    }
-    return [...history.values()].sort((a, b) => compareOperationOrder({ ...a.core, opId: a.opId }, { ...b.core, opId: b.opId }))
-  }
+  branchInfo(): BranchInfo { return this.branches.info() }
 
   /** Derive a checkpoint from exact signed history using the same computation format as builds. */
-  async checkpoint(): Promise<ReplayCheckpoint> {
-    await this.#flushPendingMaterialization()
-    return this.#serial(async () => {
-      check(!this.#blindHostMode && this.isReader(this.identity.publicKey), 'CHECKPOINT_READER_REQUIRED')
-      check(!this.#snapshots.provisional && !this.#controlSnapshots.provisional && this.#kernel.pendingDependencies.length === 0 && this.#facts.undecryptedCount === 0, 'CHECKPOINT_SOURCE_INCOMPLETE')
-      const current = this.#kernel.snapshot()
-      const checkpoint = await this.#replayCheckpoint({
-        scope: 'state', inputs: [...this.#facts.allKernelInputs(false).values()], materialized: this.#kernel,
-        ...(this.#snapshots.checkpointBase === null ? {} : { base: this.#snapshots.checkpointBase }),
-      })
-      check(checkpoint.snapshot.stateRoot === current.stateRoot && checkpoint.snapshot.historyDigest === current.historyDigest, 'CHECKPOINT_SOURCE_REPLAY_MISMATCH')
-      return checkpoint
-    })
-  }
+  checkpoint(): Promise<ReplayCheckpoint> { return this.branches.checkpoint() }
 
   /** Derive source state, apply the origin rewrite, and create a separately governed child. */
-  async fork(options: ForkOptions = {}): Promise<CreatedLogBranch> {
-    await this.#flushPendingMaterialization()
-    return this.#serial(async () => {
-      check(!this.#blindHostMode && this.isReader(this.identity.publicKey), 'BRANCH_READER_REQUIRED')
-      check(!this.#snapshots.provisional && !this.#controlSnapshots.provisional && this.#kernel.pendingDependencies.length === 0 && this.#facts.undecryptedCount === 0, 'BRANCH_SOURCE_INCOMPLETE')
-      const snapshot = this.#kernel.snapshot()
-      check(options.expectedStateRoot === undefined || snapshot.stateRoot === options.expectedStateRoot, 'BRANCH_SOURCE_CHANGED')
-      const mode = options.mode ?? 'closed'
-      const checkpoint = await this.#replayCheckpoint({
-        scope: 'state', inputs: [...this.#facts.allKernelInputs(false).values()], materialized: this.#kernel,
-        ...(this.#snapshots.checkpointBase === null ? {} : { base: this.#snapshots.checkpointBase }),
-      })
-      check(checkpoint.snapshot.stateRoot === snapshot.stateRoot && checkpoint.snapshot.historyDigest === snapshot.historyDigest, 'BRANCH_SOURCE_REPLAY_MISMATCH')
-      const sourceCheckpoint: BranchCheckpoint = { historyRef: checkpoint.historyRef, derivation: { ...checkpoint.derivation } }
-      const sourceConfig = assertValidReducersConfig(snapshot.topics.$reducers)
-      const creator = {
-        publicKey: this.identity.publicKey, wrapKey: this.device.wrapKey.publicKey,
-        ...(this.device.pqWrapKey === undefined ? {} : { pqWrapKey: this.device.pqWrapKey.publicKey }),
-        reader: true, writer: true, administrator: true, publisher: true,
-      }
-      const fresh = options.origin === undefined ? await createLogGenesis({ creator, privateLog: this.genesis.privateLog, enableBranches: true }) : null
-      const origin = fresh?.genesis ?? (options.origin instanceof Uint8Array ? decodeLogGenesis(options.origin) : options.origin!)
-      check(mode !== 'open' || origin.privateLog === this.genesis.privateLog, 'BRANCH_FOLLOW_PARTITION_MISMATCH')
-      if (fresh !== null) await this.cas.putManyVerified(fresh.casNodes)
-      if (options.casNodes !== undefined) await this.cas.putManyVerified(options.casNodes)
-      const originConfig = assertValidReducersConfig(origin.initialTopics.$reducers)
-      const selected = options.topics ?? Object.keys(sourceConfig.topics).filter(topic => !isControlTopic(topic) && (fresh !== null || originConfig.topics[topic] !== undefined))
-      check(selected.length === new Set(selected).size && selected.every(topic => !isControlTopic(topic) && sourceConfig.topics[topic] !== undefined), 'BRANCH_TOPIC_SELECTION_INVALID')
-      const topics: Record<string, JsonValue> = structuredClone(origin.initialTopics)
-      if (fresh !== null) {
-        topics.$reducers = {
-          ...originConfig, imports: { ...sourceConfig.imports, ...originConfig.imports },
-          topics: { ...originConfig.topics, ...Object.fromEntries(selected.map(topic => [topic, sourceConfig.topics[topic]!])) },
-        } as unknown as JsonValue
-        const sourceKeys = snapshot.topics.$keys as unknown as KeysTopicState | undefined
-        const keys = topics.$keys as unknown as KeysTopicState
-        const groups: Record<string, JsonValue> = { ...keys.groups } as unknown as Record<string, JsonValue>
-        for (const topic of selected) {
-          const group = sourceConfig.topics[topic]!.group ?? 'default'
-          if (groups[group] === undefined) {
-            const source = sourceKeys?.groups[group]
-            groups[group] = { distribution: source?.distribution ?? 'flat', policy: { ...source?.policy }, currentEpoch: -1, epochs: {} }
-          }
-        }
-        topics.$keys = { groups }
-      }
-      for (const topic of selected) {
-        check(assertValidReducersConfig(topics.$reducers).topics[topic] !== undefined, `BRANCH_DESTINATION_REDUCER_REQUIRED:${topic}`)
-        if (snapshot.topics[topic] !== undefined) topics[topic] = snapshot.topics[topic]!
-      }
-      Object.assign(topics, structuredClone(options.rewrite ?? {}))
-      for (const topic of options.removeTopics ?? []) delete topics[topic]
-      const registry = this.genesis.initialTopics.$branches as Readonly<Record<string, JsonValue>> | undefined
-      const sealedKeyScopes: JsonValue = {
-        ...((registry?.sealedKeyScopes ?? {}) as Readonly<Record<string, JsonValue>>),
-        ...(this.genesis.privateLog ? { [this.logId]: await this.#keyGroups.retainedReadScope() as unknown as JsonValue } : {}),
-      }
-      let config = assertValidReducersConfig(topics.$reducers)
-      if (options.removeTopics !== undefined) {
-        config = { ...config, topics: Object.fromEntries(Object.entries(config.topics).filter(([topic]) => !options.removeTopics!.includes(topic))) }
-      }
-      const closure = await collectReducerModuleImports(config, Object.keys(config.topics), this.cas, this.#sandboxOptions)
-      topics.$reducers = { ...config, imports: closure.imports } as unknown as JsonValue
-      const admission = topics.$admission as Readonly<Record<string, JsonValue>> | undefined
-      if (options.mode !== undefined) {
-        check(config.topics.$admission?.module === 'chronolog/admission', 'BRANCH_CUSTOM_ADMISSION_REQUIRES_TARGET_POLICY')
-        topics.$admission = { ...admission, logTargets: {
-          sources: mode === 'open' ? [{ logId: this.logId, topics: selected.filter(topic => config.topics[topic] !== undefined) }] : [],
-          ...(config.topics.$branches === undefined ? {} : { registryTopic: '$branches' }),
-        } }
-      }
-      if (origin.privateLog) {
-        const members = keyedMapEntries(admission?.members as unknown as KeyedMap<MemberRecord> | undefined)
-        const standardAdmission = config.topics.$admission?.module === 'chronolog/admission'
-        const readers = [...new Set([
-          ...members.filter(([, member]) => member.reader === true).map(([publicKey]) => publicKey),
-          ...(Array.isArray(admission?.admins) ? admission.admins.filter((key): key is string => typeof key === 'string') : []),
-          ...(Array.isArray(admission?.signers) ? admission.signers.filter((key): key is string => typeof key === 'string') : []),
-          // Custom reducers define their own roster schema. Explicit provisioning audiences
-          // are checked against their actual reader capabilities during initialization.
-          ...(standardAdmission ? [] : Object.values(options.groupRecipients ?? {}).flat()),
-        ])]
-        const keys = topics.$keys as unknown as KeysTopicState
-        const groups = { ...keys?.groups }
-        for (const [topic, binding] of Object.entries(config.topics)) {
-          if (isControlTopic(topic)) continue
-          const group = binding.group ?? 'default'
-          groups[group] ??= { currentEpoch: -1, epochs: {} }
-        }
-        groups.default ??= { currentEpoch: -1, epochs: {} }
-        const recipients = planBranchGroupRecipients({
-          groupIds: Object.keys(groups), childReaders: readers,
-          ...(readers.includes(this.identity.publicKey) ? { creator: this.identity.publicKey } : {}),
-          sourceKeys: snapshot.topics.$keys as unknown as KeysTopicState,
-          ...(options.groupRecipients === undefined ? {} : { overrides: options.groupRecipients }),
-        })
-        topics.$keys = { ...keys, groups: Object.fromEntries(Object.entries(groups).map(([group, state]) => [group, { ...state, members: recipients[group] ?? [] }])) } as unknown as JsonValue
-      }
-      // Audit provenance commits source history; transferring its private cache would reveal
-      // omitted/deleted source data. Provision only selected state, code and retained keyboxes.
-      check(options.execution === undefined || options.execution === 'project' || options.execution === 'reset', 'BRANCH_EXECUTION_POLICY_INVALID')
-      const copied = selected.filter(topic => config.topics[topic] !== undefined)
-      const projectedExecution = await projectBranchExecutionState(this.cas, {
-        source: this.#kernel.executionState, sourceTopics: snapshot.topics, sourcePrivate: this.genesis.privateLog,
-        destinationTopics: topics, destinationPrivate: origin.privateLog, topics: copied,
-        guardTopics: copied.filter(topic => !Object.hasOwn(options.rewrite ?? {}, topic)),
-        guards: options.execution ?? 'project',
-      })
-      // An explicitly supplied ordinary origin may define its own control execution seed.
-      const executionState = { ...projectedExecution, ...origin.executionState }
-      const selectedNodes = await branchDataNodes(this.cas, { ...topics, retainedKeyScopes: sealedKeyScopes }, [
-        ...closure.roots, ...Object.values(executionState).map(parseCasRef), ...(options.resourceRoots ?? []).map(parseCasRef),
-      ])
-      const casNodes = origin.privateLog ? selectedNodes : selectedNodes.map(node => ({ ...node, partition: 'public' as const }))
-      const maxTimestamp = this.#kernel.exportMaterializedCache({ suffix: false }).frontierMaxTimestampMs
-      const parentOrigin = this.genesis.branch?.origins.at(-1)
-      const originTimestamp = parentOrigin === undefined ? 0n : verifyBranchOrigin(parentOrigin).core.authorTimestampMs
-      const minimum = (originTimestamp > maxTimestamp ? originTimestamp : maxTimestamp) + 1n
-      const timestamp = options.authorTimestampMs ?? (BigInt(Date.now()) > minimum ? BigInt(Date.now()) : minimum)
-      check(timestamp >= minimum, 'BRANCH_ORIGIN_PRECEDES_SOURCE')
-      const branch = await createBranchGenesis({
-        parent: this.genesis, identity: this.device.identity, initialTopics: topics, privateLog: origin.privateLog, limits: origin.limits,
-        executionState,
-        sourceStateRoot: snapshot.stateRoot, sourceHistoryDigest: snapshot.historyDigest, sourceCheckpoint,
-        sealedKeyScopes, contentScopes: { ...((registry?.contentScopes ?? {}) as Readonly<Record<string, string>>), [this.applicationId]: this.logId },
-        casNodes,
-        mode, authorTimestampMs: timestamp,
-        ...(options.removeTopics === undefined ? {} : { removeTopics: options.removeTopics }),
-        ...(options.label === undefined ? {} : { label: options.label }),
-        ...(options.epoch0Key === undefined ? {} : { epoch0Key: options.epoch0Key }),
-      })
-      return branch
-    })
-  }
+  fork(options: ForkOptions = {}): Promise<CreatedLogBranch> { return this.branches.fork(options) }
 
   /** Relay original signatures into this log; encrypted transport uses this log's current keys. */
-  async followOperations(operations: readonly Uint8Array[]): Promise<void> {
-    check(operations.length <= 100_000, 'BRANCH_HISTORY_LIMIT')
-    await this.#flushPendingMaterialization()
-    const publicOps: Uint8Array[] = [], encryptedEnvelopes: Uint8Array[] = []
-    for (const bytes of operations) {
-      const signed = decodeSignedOperation(bytes)
-      const { core, opId } = await verifySignedOperation(signed)
-      if (core.visibility === 'public') { publicOps.push(bytes.slice()); continue }
-      check(this.genesis.privateLog && this.isReader(this.identity.publicKey), 'BRANCH_READER_REQUIRED')
-      const group = core.encryptionContext!.group
-      const epoch = this.#keyGroups.currentEpoch(group)
-      const epochKey = this.#keyGroups.groupKey(group, epoch)
-      check(epoch >= 0 && epochKey !== undefined, 'EPOCH_KEY_REQUIRED')
-      encryptedEnvelopes.push(encodeEncryptedEnvelope(await this.#keyGroups.encryptOperationEnvelope({
-        epochKey, epoch, group, opBytes: bytes, logIdBytes: core.logId, opIdBytes: opId, authorBytes: core.author,
-      })))
-    }
-    await this.mergeFacts({ publicOps, encryptedEnvelopes, casNodes: [], evidence: [], retentions: [] })
-  }
+  followOperations(operations: readonly Uint8Array[]): Promise<void> { return this.branches.followOperations(operations) }
 
   /** Install fresh keys and provision each group to its explicitly planned destination audience. */
-  async initializeBranchKeys(keys: Readonly<Record<string, Uint8Array>>, options: OpOptions = {}): Promise<readonly MaterializedOperation[]> {
-    check(this.genesis.branch !== undefined, 'BRANCH_REQUIRED')
-    for (const [group, key] of Object.entries(keys)) await this.installEpochKey(0, key, group)
-    await this.retryMaterialization()
-    const results: MaterializedOperation[] = []
-    for (const [group, key] of Object.entries(keys).sort(([a], [b]) => a.localeCompare(b))) {
-      if ((this.#keyGroups.keysState().groups[group]?.currentEpoch ?? -1) >= 0) continue
-      const planned = this.#keyGroups.keysState().groups[group]?.members ?? []
-      const members = this.#keyGroups.memberKeys(planned.filter(publicKey => this.isReader(publicKey)))
-      const rotation = await this.#keyGroups.buildRotationUpdate(group, { newEpochKey: key, members })
-      const op = await this.submit({
-        visibility: 'public', awaitMaterialized: true, updates: [rotation.update],
-        ...opFields(options), ...(options.operationId === undefined ? {} : { operationId: `${options.operationId}:${group}` }),
-      })
-      const outcome = await op.materialized()
-      results.push(outcome)
-      check(outcome.outcome === 'accepted', `BRANCH_KEY_INITIALIZATION_FAILED:${outcome.rejectionCode ?? 'unknown'}`)
-    }
-    return results
+  initializeBranchKeys(keys: Readonly<Record<string, Uint8Array>>, options: OpOptions = {}): Promise<readonly MaterializedOperation[]> {
+    return this.branches.initializeKeys(keys, options)
   }
 
   /** Explicitly enable the standard cooperative registry and target policy on an existing log. */
-  async enableBranches(options: OpOptions = {}): Promise<ApplicationOperation> {
-    await this.#flushPendingMaterialization()
-    const config = assertValidReducersConfig(this.topic('$reducers'))
-    const admission = config.topics.$admission
-    check(admission?.module === 'chronolog/admission' && ['attestedAdmission', 'openAdmission', 'multisigAdmission'].includes(admission.export ?? ''), 'BRANCH_CUSTOM_ADMISSION_REQUIRES_TARGET_HOOK')
-    const state = this.topic('$admission') as Readonly<Record<string, JsonValue>>
-    const prior = state.logTargets !== null && typeof state.logTargets === 'object' && !Array.isArray(state.logTargets)
-      ? state.logTargets as Readonly<Record<string, JsonValue>> : {}
-    return this.submit({
-      visibility: 'public', awaitMaterialized: true, ...opFields(options),
-      updates: [
-        { topic: '$reducers', input: { imports: { 'chronolog/admission': STANDARD_MODULE_IMPORTS['chronolog/admission']!, 'chronolog/branches': STANDARD_MODULE_IMPORTS['chronolog/branches']! }, topics: { $branches: { module: 'chronolog/branches', export: 'registeredBranches' } } } },
-        { topic: '$admission', input: { action: 'setLogTargets', policy: { ...prior, sources: prior.sources ?? [], registryTopic: '$branches' } } },
-      ],
-    })
-  }
+  enableBranches(options: OpOptions = {}): Promise<ApplicationOperation> { return this.branches.enable(options) }
 
   setLogTargets(policy: LogTargetPolicy, options: OpOptions = {}): Promise<ApplicationOperation> {
-    return this.submit({ visibility: 'public', awaitMaterialized: true, ...opFields(options), updates: [{ topic: '$admission', input: { action: 'setLogTargets', policy: policy as unknown as JsonValue } }] })
+    return this.branches.setLogTargets(policy, options)
   }
 
   /** A verified child origin becomes a parent-community notice; this grants no merge permission. */
   registerBranch(input: { readonly genesisBytes: Uint8Array; readonly label?: string }, options: OpOptions = {}): Promise<ApplicationOperation> {
-    const info = inspectBranch(input.genesisBytes)
-    check(info.parentLogId === this.logId && info.originHash !== undefined, 'BRANCH_PARENT_MISMATCH')
-    return this.submit({ visibility: 'public', awaitMaterialized: true, ...opFields(options), updates: [{ topic: '$branches', input: {
-      action: 'register', logId: info.logId, parentLogId: info.parentLogId, originHash: info.originHash,
-      ...(input.label === undefined ? {} : { label: input.label }),
-    } }] })
+    return this.branches.register(input, options)
   }
 
   setBranchStatus(input: { readonly logId: string; readonly action: 'include' | 'close' | 'select'; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<ApplicationOperation> {
-    return this.submit({ visibility: 'public', awaitMaterialized: true, ...opFields(options), updates: [{ topic: '$branches', input }] })
+    return this.branches.setStatus(input, options)
   }
 
   /** Export immutable signed originals, in canonical order, without shipping unrelated history. */
-  async exportBranchOperations(options: { readonly opIds?: readonly string[]; readonly includeControl?: boolean } = {}): Promise<readonly Uint8Array[]> {
-    await this.#flushPendingMaterialization()
-    check(this.isReader(this.identity.publicKey) && !this.#blindHostMode, 'BRANCH_READER_REQUIRED')
-    const requested = options.opIds === undefined ? null : new Set(options.opIds)
-    const out: Uint8Array[] = []
-    for (const input of await this.#sourceHistory()) {
-      const id = bytesToHex(input.opId)
-      if (requested !== null && !requested.has(id)) continue
-      if (await this.opOutcome(id) !== 'accepted') continue
-      if (bytesToHex(input.core.logId) !== this.logId || input.core.importedFrom !== undefined) continue
-      if (options.includeControl !== true) {
-        if (input.core.updates.some(u => isControlTopic(u.topic))) continue
-        if (input.core.historyInclusion !== undefined) {
-          const included = await resolveHistoryInclusion(this.cas, input.core.historyInclusion)
-          if (included.leaves.some(entry => entry.core.updates.some(update => isControlTopic(update.topic)))) continue
-        }
-      }
-      out.push(encodeSignedOperation(input.signed))
-      requested?.delete(id)
-    }
-    check(requested === null || requested.size === 0, `BRANCH_OPERATION_NOT_EXPORTABLE:${[...(requested ?? [])].join(',')}`)
-    return out
+  exportBranchOperations(options: { readonly opIds?: readonly string[]; readonly includeControl?: boolean } = {}): Promise<readonly Uint8Array[]> {
+    return this.branches.exportOperations(options)
   }
 
   /** A selectively shareable history root with exactly its reachable CAS dependencies. */
-  async exportBranchHistory(options: { readonly opIds?: readonly string[]; readonly includeControl?: boolean } = {}): Promise<{
+  exportBranchHistory(options: { readonly opIds?: readonly string[]; readonly includeControl?: boolean } = {}): Promise<{
     readonly historyRef: string; readonly opIds: readonly string[]; readonly casNodes: readonly SessionCasNode[];
   }> {
-    const operations = await this.exportBranchOperations(options)
-    const entries = await Promise.all(operations.map(async bytes => {
-      const signed = decodeSignedOperation(bytes)
-      return { signed, ...await verifySignedOperation(signed) }
-    }))
-    const historyRef = await putReplayHistory(this.cas, entries, entries.some(entry => entry.core.visibility === 'encrypted') ? 'private' : 'public')
-    const casNodes: SessionCasNode[] = []
-    for (const hash of await this.cas.reachable([parseCasRef(historyRef)])) {
-      const publicBytes = await this.cas.getRaw(hash, 'public')
-      const bytes = publicBytes ?? await this.cas.getRaw(hash, 'private')
-      check(bytes !== null, `BRANCH_HISTORY_DEPENDENCY_MISSING:${hash}`)
-      casNodes.push({ hash, bytes, partition: publicBytes === null ? 'private' : 'public' })
-    }
-    return { historyRef, opIds: entries.map(entry => bytesToHex(entry.opId)), casNodes }
+    return this.branches.exportHistory(options)
   }
 
   /** Apply one original operation now, preserving its proof and checking destination policy. */
-  async cherryPick(bytes: Uint8Array, options: OpOptions = {}): Promise<ApplicationOperation> {
-    const signed = decodeSignedOperation(bytes)
-    const original = await verifySignedOperation(signed)
-    check(original.core.importedFrom === undefined, 'BRANCH_NESTED_IMPORT_REQUIRES_ORIGINAL')
-    await this.#flushPendingMaterialization()
-    return this.submit({
-      ...opFields(options), operationId: options.operationId ?? `cherry-pick:${bytesToHex(original.opId)}`,
-      visibility: original.core.visibility, updates: original.core.updates, importedFrom: signed, awaitMaterialized: true,
-      assumptions: { checks: [
-        { kind: 'topic_revision', topic: '$admission', lastOpId: await this.topicLastOpId('$admission') },
-        { kind: 'topic_revision', topic: '$branches', lastOpId: await this.topicLastOpId('$branches') },
-      ] },
-    })
+  cherryPick(bytes: Uint8Array, options: OpOptions = {}): Promise<ApplicationOperation> {
+    return this.branches.cherryPick(bytes, options)
   }
 
-  /** Apply a selected history atomically at this operation's destination position. */
-  async #historySubmission(input: { readonly historyRef: string; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<ApplicationSubmission> {
-    await this.#flushPendingMaterialization()
-    const inclusion = { historyRef: input.historyRef, ...(input.opIds === undefined ? {} : { opIds: [...new Set(input.opIds)].sort() }) }
-    const resolved = await resolveHistoryInclusion(this.cas, inclusion)
-    check(resolved.leaves.length > 0, 'BRANCH_HISTORY_EMPTY')
-    const visibility = resolved.leaves[0]!.core.visibility
-    check(resolved.leaves.every(entry => entry.core.visibility === visibility), 'OPERATION_CROSS_PARTITION_FORBIDDEN')
-    check(this.genesis.privateLog || visibility === 'public', 'PUBLIC_LOG_PRIVATE_HISTORY_FORBIDDEN')
-    const groups = new Set(resolved.leaves.flatMap(entry => entry.core.updates.map(update => this.#keyGroups.topicGroup(update.topic))))
-    if (visibility === 'encrypted') check(groups.size === 1, 'OPERATION_CROSS_GROUP_FORBIDDEN')
-    return {
-      ...opFields(options), visibility, updates: [], historyInclusion: inclusion, awaitMaterialized: true,
-      ...(visibility === 'encrypted' ? { keyGroup: [...groups][0]! } : {}),
-      assumptions: { checks: [
-        { kind: 'topic_revision', topic: '$admission', lastOpId: await this.topicLastOpId('$admission') },
-        { kind: 'topic_revision', topic: '$branches', lastOpId: await this.topicLastOpId('$branches') },
-      ] },
-    }
-  }
-
-  async includeHistory(input: { readonly historyRef: string; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<ApplicationOperation> {
-    return this.submit(await this.#historySubmission(input, options))
-  }
-
-  async #prepareBranchMerge(input: { readonly operations: readonly Uint8Array[]; readonly opIds?: readonly string[] }) {
-    check(input.operations.length <= 10_000, 'BRANCH_MERGE_LIMIT')
-    const selected = input.opIds === undefined ? null : new Set(input.opIds)
-    const unique = new Set<string>()
-    const candidates = []
-    for (const bytes of input.operations) {
-      const signed = decodeSignedOperation(bytes)
-      const verified = await verifySignedOperation(signed)
-      const id = bytesToHex(verified.opId)
-      if (selected !== null && !selected.has(id)) continue
-      if (unique.has(id)) continue
-      unique.add(id)
-      candidates.push({ signed, ...verified, id })
-    }
-    check(selected === null || [...selected].every(id => unique.has(id)), 'BRANCH_SELECTION_MISSING')
-    check(candidates.length > 0, 'BRANCH_HISTORY_EMPTY')
-    candidates.sort((a, b) => compareOperationOrder({ ...a.core, opId: a.opId }, { ...b.core, opId: b.opId }))
-    const partition = candidates.some(entry => entry.core.visibility === 'encrypted') ? 'private' : 'public'
-    const historyRef = await putReplayHistory(this.cas, candidates, partition)
-    return { historyRef, candidates }
+  includeHistory(input: { readonly historyRef: string; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<ApplicationOperation> {
+    return this.branches.includeHistory(input, options)
   }
 
   /** Preview the exact atomic inclusion using the destination's real reducers and policy. */
-  async previewBranchMerge(input: { readonly operations: readonly Uint8Array[]; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<{
+  previewBranchMerge(input: { readonly operations: readonly Uint8Array[]; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<{
     readonly historyRef: string; readonly sourceOpIds: readonly string[]; readonly before: MaterializedRevision; readonly simulation: SimulationResult;
   }> {
-    const { historyRef, candidates } = await this.#prepareBranchMerge(input)
-    const submission = await this.#historySubmission({ historyRef }, options)
-    const before = this.revision()
-    return { historyRef, sourceOpIds: candidates.map(candidate => candidate.id), before, simulation: await this.simulate(submission) }
+    return this.branches.previewMerge(input, options)
   }
 
   /** Construct a shared history value and merge its selection in one atomic destination operation. */
-  async mergeBranch(input: { readonly operations: readonly Uint8Array[]; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<readonly { readonly sourceOpId: string; readonly opId: string; readonly outcome: 'accepted' | 'rejected'; readonly rejectionCode: string | null }[]> {
-    const { historyRef, candidates } = await this.#prepareBranchMerge(input)
-    const op = await this.includeHistory({ historyRef }, { ...options, operationId: options.operationId ?? `merge:${crypto.randomUUID()}` })
-    const result = await op.materialized()
-    return candidates.map(candidate => ({ sourceOpId: candidate.id, opId: op.id, outcome: result.outcome, rejectionCode: result.rejectionCode }))
+  mergeBranch(input: { readonly operations: readonly Uint8Array[]; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<readonly { readonly sourceOpId: string; readonly opId: string; readonly outcome: 'accepted' | 'rejected'; readonly rejectionCode: string | null }[]> {
+    return this.branches.merge(input, options)
   }
 
   async admitMember(options: {
@@ -2250,8 +1960,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         for (const visibility of ['public', 'encrypted'] as const) {
           if (visibility === 'encrypted' && !this.genesis.privateLog) continue
           const handle = executionHandle(this.logId, visibility, this.identity.publicKey, idOrOperationId)
-          const settled = executionValue(this.cas, view, 'handles', handle)
-          if (typeof settled === 'string') {
+          const settled = executionHandleEntry(this.cas, view, handle)?.opId
+          if (settled !== undefined) {
             opIdHex = settled
             return kernel.outcomeOf(settled)
           }

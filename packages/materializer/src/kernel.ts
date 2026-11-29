@@ -31,11 +31,28 @@ import {
   type ImportedOperation,
   type ReducersConfig,
 } from '@chronolog/protocol'
-import { computeCasHash, SharedValueMissingDependencyError, type CasPartition, type ContentAddressedStore, type SharedValueInput } from '@chronolog/records'
+import { computeCasHash, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { jsonDigest } from './json-tree.js'
-import { traceCasReads, type CasReadDependency } from './cas-read-trace.js'
 import { branchBootstrapGroups, verifyBranchInitialState, type BranchInitialState } from './branch-bootstrap.js'
-import { allExecutionView, commitExecutionPartition, coreExecutionHandle, executionAuthorHead, executionCovered, executionEffectKeys, executionEpochCount, executionEpochKey, executionReceipt, executionTopicHead, executionValue, executionView, type ExecutionChanges, type ExecutionReceipt, type ExecutionStateView } from './execution-state.js'
+import {
+  allExecutionView,
+  coreExecutionHandle,
+  executionAuthorHead,
+  executionCovered,
+  executionEpochKey,
+  executionHandleEffect,
+  executionHandleEntry,
+  ExecutionMissingDependencyError,
+  executionOpEffect,
+  executionReceipt,
+  executionTopicHead,
+  executionView,
+  hydrateExecutionRead,
+  LiveExecutionPartition,
+  type ExecutionEffect,
+  type ExecutionReceipt,
+  type ExecutionStateView,
+} from './execution-state.js'
 import { HistoryInclusionError, replayHistoryResourceHashes, resolveHistoryInclusion, type ReplayHistoryEntry, type ResolvedHistoryNode } from './history.js'
 import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
 import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
@@ -178,9 +195,15 @@ interface OpContext {
   readonly preAuthorized?: boolean
 }
 
+interface EffectUpdates {
+  readonly ops: Map<string, ExecutionEffect>
+  readonly handles: Map<string, ExecutionEffect>
+}
+
 interface OperationExecutionDelta {
   consumeHandle: boolean
-  effects: Record<string, SharedValueInput>
+  opEffects: Map<string, ExecutionEffect>
+  handleEffects: Map<string, ExecutionEffect>
   topics: Set<string>
   revisions: readonly string[]
 }
@@ -190,7 +213,7 @@ interface CommitCandidate {
   readonly topics: Record<string, JsonValue>
   readonly hashes: ReadonlyMap<string, string>
   readonly events: readonly EmittedKernelEvent[]
-  readonly importReceipts?: Readonly<Record<string, SharedValueInput>>
+  readonly importEffects?: EffectUpdates
 }
 
 type EvaluateResult = CommitCandidate | { readonly kind: 'rejected'; readonly code: string; readonly detail?: string }
@@ -404,6 +427,7 @@ interface KernelMutableState {
   topics: Record<string, JsonValue>
   topicHashes: Map<string, string>
   executionState: ExecutionState
+  liveExecution: Map<string, LiveExecutionPartition>
   outcomes: AppendLog<RecordedOpOutcome>
   /** Rolling history digest per partition (see `partitionOfTopic`). */
   historyDigests: Map<string, string>
@@ -479,8 +503,8 @@ export interface TopicKernelOptions extends QuickJsSandboxOptions {
 
 /** One recorded public-op evaluation: the `$*` topics it changed, or its rejection. */
 export type PublicEvaluation =
-  | { readonly kind: 'commit'; readonly changed: Readonly<Record<string, JsonValue>>; readonly removed: readonly string[]; readonly hashes: ReadonlyMap<string, string>; readonly events: readonly EmittedKernelEvent[]; readonly dependencies: readonly CasReadDependency[] }
-  | { readonly kind: 'rejected'; readonly code: string; readonly detail?: string; readonly dependencies: readonly CasReadDependency[] }
+  | { readonly kind: 'commit'; readonly changed: Readonly<Record<string, JsonValue>>; readonly removed: readonly string[]; readonly hashes: ReadonlyMap<string, string>; readonly events: readonly EmittedKernelEvent[] }
+  | { readonly kind: 'rejected'; readonly code: string; readonly detail?: string }
 
 /** Bounded store of public-op evaluations shared by a replica's kernels (`createPublicEvaluationStore`). */
 export interface PublicEvaluationStore {
@@ -979,6 +1003,8 @@ export class TopicKernel {
   #topics: Record<string, JsonValue>
   #topicHashes: Map<string, string>
   #executionState: ExecutionState
+  #liveExecution = new Map<string, LiveExecutionPartition>()
+  #basePublicExecutionRef = ''
   /** Live outcome log, positionally aligned with `#order` (+ any restored base). */
   #outcomeLog = new AppendLog<RecordedOpOutcome>()
   /** Set when a materialize threw mid-replay: the live logs no longer match committed state. */
@@ -995,10 +1021,6 @@ export class TopicKernel {
   readonly #operationInputRoots = new Set<string>()
   /** Availability pins restored from this device's cache; never an input to execution. */
   #restoredRetainedRoots = new Set<string>()
-  readonly #operationReadDependencies = new Map<string, readonly CasReadDependency[]>()
-  #activeReadDependencies: Map<string, CasReadDependency> | null = null
-  readonly #tracedCas: ContentAddressedStore
-  #admissionReadDependencies: readonly CasReadDependency[] = []
   #frontierOpIds = new Set<string>()
   #frontierOrderLength = 0
   #frontierMaxTimestampMs = 0n
@@ -1033,6 +1055,8 @@ export class TopicKernel {
   #queryCache = new Map<string, JsonValue>()
   /** Memoize whether a resolved $admission binding exports `verify` so logs without verify pay zero overhead. */
   #admissionHasVerify = new Map<string, boolean>()
+  /** Memoize whether a resolved $admission binding exports `authorizeLogTarget`. */
+  #admissionHasLogTarget = new Map<string, boolean>()
   readonly #publicEvaluations: PublicEvaluationStore | undefined
 
   constructor(options: TopicKernelOptions) {
@@ -1043,7 +1067,6 @@ export class TopicKernel {
     this.logId = genesisLogId(this.genesisBytes)
     this.logIdHex = bytesToHex(this.logId)
     this.cas = options.cas
-    this.#tracedCas = traceCasReads(this.cas, dependency => this.#activeReadDependencies?.set(`${dependency.partition}:${dependency.hash}`, dependency))
     this.blindHostMode = options.blindHostMode ?? false
     this.#snapshotInterval = options.snapshotInterval ?? 16
     this.#policyContextDigest = options.policyContextDigest ?? ZERO_HASH
@@ -1058,6 +1081,7 @@ export class TopicKernel {
     const seed = this.blindHostMode ? { topics: {}, executionState: {} } : verifyBranchInitialState(this.genesis, options.branchInitialState ?? { topics: {}, executionState: {} })
     Object.assign(this.#topics, seed.topics)
     this.#executionState = { ...this.genesis.executionState, ...seed.executionState }
+    this.#basePublicExecutionRef = this.#executionState[PUBLIC_PARTITION] ?? ''
     for (const ref of Object.values(this.#executionState)) this.#immutableInputRoots.add(ref.slice(11))
     const missing = new Map<string, string>()
     extractCasHashes(this.#topics, this.#immutableInputRoots)
@@ -1085,27 +1109,71 @@ export class TopicKernel {
   /** Immutable partition roots of all consensus execution metadata. */
   get executionState(): ExecutionState { return { ...this.#executionState } }
 
+  /** Ensure live execution partition exists for `id` in `map`, lazily loading its descriptor if persisted. */
+  #livePartition(map: Map<string, LiveExecutionPartition>, roots: ExecutionState, id: string): LiveExecutionPartition {
+    let part = map.get(id)
+    if (part === undefined) {
+      const root = roots[id]
+      part = root === undefined ? LiveExecutionPartition.empty(this.cas, id) : LiveExecutionPartition.loadSync(this.cas, root, id)
+      map.set(id, part)
+    }
+    return part
+  }
+
+  /** Build an ExecutionStateView over `map` + lazy `roots` without eagerly loading descriptors. */
+  #executionViewOf(map: Map<string, LiveExecutionPartition>, roots: ExecutionState, partition: string): ExecutionStateView {
+    const ids = this.genesis.privateLog && partition !== PUBLIC_PARTITION ? [PUBLIC_PARTITION, partition] : [PUBLIC_PARTITION]
+    const partitions: ExecutionStateView['partitions'][number][] = []
+    for (const id of ids) {
+      const live = map.get(id)
+      const root = roots[id]
+      if (live !== undefined) partitions.push({ id, live })
+      else if (root !== undefined) partitions.push({ id, root })
+    }
+    return { partitions }
+  }
+
+  /** Stage all dirty live execution partitions into CAS once (hydrating cold buckets if needed). */
+  async #syncExecutionState(work: KernelMutableState): Promise<void> {
+    const next: Record<string, string> = { ...work.executionState }
+    for (const [id, part] of work.liveExecution) {
+      if (part.isEmpty) { delete next[id]; continue }
+      const wp: CasPartition = id === PUBLIC_PARTITION ? 'public' : 'private'
+      next[id] = await hydrateExecutionRead(this.cas, () => part.stageSync(this.cas, wp))
+    }
+    work.executionState = next
+    work.stateRoot = stateRootFromHashes(this.genesis.privateLog, work.topics, work.topicHashes, work.executionState)
+  }
+
+  /** Persist all dirty execution-state buckets and descriptors durably to CAS. */
+  async #commitExecutionNow(): Promise<ExecutionState> {
+    const next: Record<string, string> = { ...this.#executionState }
+    for (const [id, part] of this.#liveExecution) {
+      if (part.isEmpty) { delete next[id]; continue }
+      const wp: CasPartition = id === PUBLIC_PARTITION ? 'public' : 'private'
+      next[id] = await part.commitDurable(this.cas, wp)
+    }
+    this.#executionState = next
+    this.#stateRoot = stateRootFromHashes(this.genesis.privateLog, this.#topics, this.#topicHashes, this.#executionState)
+    return { ...this.#executionState }
+  }
+
+  /** Persist all execution-state buckets durably to CAS (before snapshot/checkpoint/branch export). */
+  commitExecutionState(): Promise<ExecutionState> {
+    return this.#exclusive(() => this.#commitExecutionNow())
+  }
+
   /** Accepted or represented source effects, read from state without consulting old operations. */
   sourceConsumed(opId: string, options: { readonly visibility?: OperationVisibility; readonly group?: string } = {}): boolean {
     const partition = this.genesis.privateLog && options.visibility === 'encrypted' ? options.group ?? DEFAULT_GROUP : PUBLIC_PARTITION
-    const view = executionView(this.#executionState, partition, this.genesis.privateLog)
-    return executionCovered(this.cas, this.#executionState, partition, opId) || executionValue(this.cas, view, 'effects', `op:${opId}`) !== undefined
+    const view = this.#executionViewOf(this.#liveExecution, this.#executionState, partition)
+    return executionCovered(this.cas, view, opId)
   }
 
   epochOperationCount(logId: string, group: string, epoch: number): number {
-    return executionEpochCount(this.cas, this.#executionState, this.genesis.privateLog ? group : PUBLIC_PARTITION, executionEpochKey(logId, group, epoch))
-  }
-
-  /** Complete read trace of this live replay, or null when a restored frontier omitted the trace. */
-  replayDependencies(): readonly CasReadDependency[] | null {
-    if (this.#cacheRestores > 0 || this.#frontierOrderLength > 0 || this.#pendingDependencies.size > 0 || this.#stuck !== null || this.#outcomes.length !== this.#order.length) return null
-    const dependencies = new Map(this.#admissionReadDependencies.map(dependency => [`${dependency.partition}:${dependency.hash}`, dependency]))
-    for (const input of this.#order) {
-      const reads = this.#operationReadDependencies.get(metaOf(input).opIdHex)
-      if (reads === undefined) return null
-      for (const dependency of reads) dependencies.set(`${dependency.partition}:${dependency.hash}`, dependency)
-    }
-    return [...dependencies.values()]
+    const id = this.genesis.privateLog ? group : PUBLIC_PARTITION
+    if (!this.#liveExecution.has(id) && this.#executionState[id] === undefined) return 0
+    return this.#livePartition(this.#liveExecution, this.#executionState, id).epochCount(executionEpochKey(logId, group, epoch))
   }
 
   #captureSnapshotFrom(state: KernelMutableState, orderLength: number): KernelSnapshot {
@@ -1153,9 +1221,10 @@ export class TopicKernel {
 
   get #cachePartition(): CasPartition { return !this.genesis.privateLog || this.blindHostMode ? 'public' : 'private' }
 
-  /** Durably store local audit pages and complete-state rewind checkpoints before exporting a local cache. */
+  /** Durably store execution buckets, local audit pages and complete-state rewind checkpoints. */
   commitMaterializedCache(): Promise<void> {
     return this.#exclusive(async () => {
+      await this.#commitExecutionNow()
       await this.#commitArchive()
       await this.#commitCheckpoints(this.#cachePartition)
     })
@@ -1234,17 +1303,35 @@ export class TopicKernel {
     return Object.hasOwn(this.#topics, name) ? structuredClone(this.#topics[name]!) : null
   }
 
+  #allLiveExecutionView(): ExecutionStateView {
+    const partitions = Object.keys(this.#executionState).sort()
+    const list = []
+    for (const id of partitions) {
+      const live = this.#liveExecution.get(id)
+      list.push(live !== undefined ? { id, live } : { id, root: this.#executionState[id]! })
+    }
+    return { partitions: list }
+  }
+
   opOutcome(opId: string): 'accepted' | 'rejected' | null {
-    return executionReceipt(this.cas, allExecutionView(this.#executionState), opId)?.outcome ?? null
+    return executionReceipt(this.cas, this.#allLiveExecutionView(), opId)?.outcome ?? null
   }
 
   topicLastOpId(topic: string): string | null {
-    return executionTopicHead(this.cas, allExecutionView(this.#executionState), topic)
+    return executionTopicHead(this.cas, this.#allLiveExecutionView(), topic)
   }
 
   authorLastOpId(author: string, options: { readonly publicOnly?: boolean; readonly group?: string } = {}): string | null {
     const partition = options.publicOnly === true || !this.genesis.privateLog ? PUBLIC_PARTITION : options.group ?? DEFAULT_GROUP
-    return executionAuthorHead(this.cas, executionView(this.#executionState, partition, this.genesis.privateLog), author)?.opId ?? null
+    const ids = this.genesis.privateLog && partition !== PUBLIC_PARTITION ? [PUBLIC_PARTITION, partition] : [PUBLIC_PARTITION]
+    const list = []
+    for (const id of ids) {
+      const live = this.#liveExecution.get(id)
+      const root = this.#executionState[id]
+      if (live !== undefined) list.push({ id, live })
+      else if (root !== undefined) list.push({ id, root })
+    }
+    return executionAuthorHead(this.cas, { partitions: list }, author)?.opId ?? null
   }
 
   /** Every held outcome in canonical order: the archive (folded ops), then the suffix. */
@@ -1327,10 +1414,7 @@ export class TopicKernel {
 
   /** Resources that retained signed inputs can need again after a rewind or an independent replay. */
   #retainedRoots(): Set<string> {
-    const roots = new Set<string>([...this.#restoredRetainedRoots, ...this.#historicalReducerRoots, ...this.#operationInputRoots])
-    for (const dependencies of this.#operationReadDependencies.values()) for (const dependency of dependencies) roots.add(dependency.hash)
-    for (const dependency of this.#admissionReadDependencies) roots.add(dependency.hash)
-    return roots
+    return new Set<string>([...this.#restoredRetainedRoots, ...this.#historicalReducerRoots, ...this.#operationInputRoots])
   }
 
   /** Collect all CAS root hashes reachable from current state + retained suffix snapshots + historical $reducers (for local GC). */
@@ -1627,6 +1711,8 @@ export class TopicKernel {
     this.#topicHashes = computeTopicHashes(this.#topics)
     this.#resetLogs()
     this.#executionState = { ...cache.executionState }
+    this.#liveExecution = new Map()
+    this.#basePublicExecutionRef = this.#executionState[PUBLIC_PARTITION] ?? ''
     this.#restoredRetainedRoots = new Set(cache.retainedRoots)
     this.#restoreBranchAvailability()
     this.#archive = archived.outcomes.slice()
@@ -1689,6 +1775,8 @@ export class TopicKernel {
     this.#order = []
     this.#outcomes = []
     this.#executionState = { ...checkpoint.executionState }
+    this.#liveExecution = new Map()
+    this.#basePublicExecutionRef = this.#executionState[PUBLIC_PARTITION] ?? ''
     this.#topics = this.blindHostMode && this.genesis.privateLog ? filterPublicTopics(structuredClone(checkpoint.topics)) : structuredClone(checkpoint.topics)
     this.#topicHashes = computeTopicHashes(this.#topics)
     this.#restoreBranchAvailability()
@@ -1717,6 +1805,8 @@ export class TopicKernel {
     this.#order = []
     this.#outcomes = []
     this.#executionState = { ...cache.executionState }
+    this.#liveExecution = new Map()
+    this.#basePublicExecutionRef = this.#executionState[PUBLIC_PARTITION] ?? ''
     this.#topics = this.blindHostMode && this.genesis.privateLog ? filterPublicTopics(structuredClone(cache.topics)) : structuredClone(cache.topics)
     this.#topicHashes = computeTopicHashes(this.#topics)
     this.#restoreBranchAvailability()
@@ -1775,22 +1865,18 @@ export class TopicKernel {
       const partition = this.genesis.privateLog && operationOrderOf(item).visibility === 'encrypted'
         ? item.load === undefined ? item.core.encryptionContext!.group : item.group ?? DEFAULT_GROUP
         : PUBLIC_PARTITION
-      let covered: boolean
-      try {
-        for (;;) {
-          try {
-            const baseline = this.#snapshots.get(0) ?? this.#genesisSnapshot
-            covered = executionCovered(this.cas, baseline.executionState, partition, opIdHex)
-            break
-          } catch (error) {
-            if (!(error instanceof SharedValueMissingDependencyError) || !await this.cas.ensureLoaded(error.hash, error.partition)) throw error
-          }
+      const baseline = this.#snapshots.get(0) ?? this.#genesisSnapshot
+      let covered = false
+      if (baseline.executionState[PUBLIC_PARTITION] !== undefined || baseline.executionState[partition] !== undefined) {
+        try {
+          const baseView = executionView(baseline.executionState, partition, this.genesis.privateLog)
+          covered = await hydrateExecutionRead(this.cas, () => executionCovered(this.cas, baseView, opIdHex))
+        } catch (error) {
+          if (!(error instanceof ExecutionMissingDependencyError)) throw error
+          this.#pendingDependencies = new Set([`cas/${error.hash}`])
+          this.#skippedOpIds = new Set([opIdHex])
+          return { revision: this.revision('local'), outcomes: this.#outcomes, replayedFrom: this.#outcomes.length, pendingDependencies: this.pendingDependencies, skippedOpIds: [...this.#skippedOpIds] }
         }
-      } catch (error) {
-        if (!(error instanceof SharedValueMissingDependencyError)) throw error
-        this.#pendingDependencies = new Set([`cas/${error.hash}`])
-        this.#skippedOpIds = new Set([opIdHex])
-        return { revision: this.revision('local'), outcomes: this.#outcomes, replayedFrom: this.#outcomes.length, pendingDependencies: this.pendingDependencies, skippedOpIds: [...this.#skippedOpIds] }
       }
       if (covered) continue
       entries.push({ id: opIdHex, item })
@@ -1898,10 +1984,15 @@ export class TopicKernel {
     // working topic record is a shallow copy.
     this.#outcomeLog.truncate((unfold?.cp.pos ?? this.#archive.length) + snapIndex)
     this.#logsDirty = true
+    const clonedLive = new Map<string, LiveExecutionPartition>()
+    if (unfold === null && snapIndex === this.#order.length) {
+      for (const [id, part] of this.#liveExecution) clonedLive.set(id, part.clone())
+    }
     const work: KernelMutableState = {
       topics: { ...snap.topics },
       topicHashes: new Map(snap.topicHashes),
       executionState: { ...snap.executionState },
+      liveExecution: clonedLive,
       outcomes: this.#outcomeLog,
       historyDigests: new Map(snap.historyDigests),
       stateRoot: snap.stateRoot,
@@ -1952,7 +2043,10 @@ export class TopicKernel {
         // State paths, like reducer modules, may exist on disk but have left the synchronous LRU.
         // Retrying the candidate after a local fault preserves atomicity and only suspends for
         // dependencies actually absent from the permitted CAS partition.
+        const faulted = new Set<string>()
         while (step.kind === 'missing' && step.dependency.startsWith('cas/')) {
+          if (faulted.has(step.dependency)) break
+          faulted.add(step.dependency)
           const partition = !this.genesis.privateLog || operationOrderOf(entry).visibility === 'public' ? 'public' : 'any'
           if (!await this.cas.ensureLoaded(step.dependency.slice(4), partition)) break
           step = await this.#applyOne(work, entry, opIdHex, authorHex)
@@ -1974,9 +2068,11 @@ export class TopicKernel {
         nextOrder.push(entry)
         nextOutcomes.push(step.outcome)
         if (nextOrder.length % this.#snapshotInterval === 0) {
+          await this.#syncExecutionState(work)
           nextSnapshots.set(nextOrder.length, this.#captureSnapshotFrom(work, nextOrder.length))
         }
       }
+      await this.#syncExecutionState(work)
       // Always capture a rolling tip snapshot so the next monotonic append replays strictly 1 op (never 2..16).
       if (nextOrder.length > 0 && !nextSnapshots.has(nextOrder.length)) {
         // Evict the previous non-interval tip snapshot so memory stays bounded.
@@ -1992,6 +2088,7 @@ export class TopicKernel {
       this.#topics = work.topics
       this.#topicHashes = work.topicHashes
       this.#executionState = work.executionState
+      this.#liveExecution = work.liveExecution
       this.#historyDigests = work.historyDigests
       this.#stateRoot = work.stateRoot
       this.#order = nextOrder
@@ -2096,47 +2193,65 @@ export class TopicKernel {
     if (entry.load !== undefined) {
       try { await entry.load() } catch { return { kind: 'missing', dependency: `op/${opIdHex}` } }
     }
-    const reads = new Map<string, CasReadDependency>()
-    this.#activeReadDependencies = reads
     const outcomeMark = work.outcomes.length
     const candidate: KernelMutableState = { ...work, topicHashes: new Map(work.topicHashes), historyDigests: new Map(work.historyDigests) }
-    const delta: OperationExecutionDelta = { consumeHandle: false, effects: {}, topics: new Set(entry.core.updates.map(update => update.topic)), revisions: [] }
+    const delta: OperationExecutionDelta = {
+      consumeHandle: false,
+      opEffects: new Map(),
+      handleEffects: new Map(),
+      topics: new Set(entry.core.updates.map(update => update.topic)),
+      revisions: [],
+    }
+    let mutatedPart: LiveExecutionPartition | null = null
+    let execMark: ReturnType<LiveExecutionPartition['mark']> | null = null
     try {
       const step = await this.#applyOneInner(candidate, entry, opIdHex, authorHex, delta)
       if (step.kind !== 'done') { work.outcomes.truncate(outcomeMark); return step }
       const core = entry.core
       const partition = this.genesis.privateLog && core.visibility === 'encrypted' ? core.encryptionContext!.group : PUBLIC_PARTITION
+      const part = this.#livePartition(candidate.liveExecution, candidate.executionState, partition)
+      mutatedPart = part
+      execMark = part.mark()
       const order = { generation: this.genesis.branch?.origins.length ?? 0, opId: opIdHex, author: authorHex, authorTimestampMs: core.authorTimestampMs.toString() }
-      const receipt: ExecutionReceipt = { outcome: step.outcome.outcome, code: step.outcome.rejectionCode, stamp: order,
-        topics: [...delta.topics].sort(), logId: bytesToHex(core.logId), operationId: core.operationId }
-      const coverage: Record<string, true> = { [opIdHex]: true }
-      for (const key of Object.keys(delta.effects)) if (key.startsWith('op:')) coverage[key.slice(3)] = true
-      const changes: ExecutionChanges = {
-        outcomes: { [opIdHex]: receipt as unknown as SharedValueInput }, coverage,
-        ...(delta.consumeHandle ? { handles: { [coreExecutionHandle(core)]: opIdHex } } : {}),
-        ...(Object.keys(delta.effects).length ? { effects: delta.effects } : {}),
-        ...(delta.revisions.length > 0 ? { topicHeads: Object.fromEntries(delta.revisions.map(topic => [topic, opIdHex])) } : {}),
-        ...(step.outcome.outcome === 'accepted' ? {
-          authorHeads: { [authorHex]: order },
-        } : {}),
-        ...(step.outcome.outcome === 'accepted' && this.genesis.privateLog && core.visibility === 'encrypted' ? {
-          epochCounts: { [executionEpochKey(bytesToHex(core.logId), partition, core.encryptionContext!.epoch)]:
-            executionEpochCount(this.#tracedCas, work.executionState, partition, executionEpochKey(bytesToHex(core.logId), partition, core.encryptionContext!.epoch)) + 1 },
-        } : {}),
+      const receipt: ExecutionReceipt = {
+        outcome: step.outcome.outcome, code: step.outcome.rejectionCode, stamp: order,
+        topics: [...delta.topics].sort(), logId: bytesToHex(core.logId), operationId: core.operationId,
       }
-      candidate.executionState = await commitExecutionPartition(this.#tracedCas, work.executionState, partition, changes, { staged: true })
-      candidate.stateRoot = stateRootFromHashes(this.genesis.privateLog, candidate.topics, candidate.topicHashes, candidate.executionState)
+      const ownOpEffect = delta.opEffects.get(opIdHex)
+      part.setOp(opIdHex, { receipt, ...(ownOpEffect === undefined ? {} : { effect: ownOpEffect }) })
+      for (const [id, effect] of delta.opEffects) {
+        if (id === opIdHex) continue
+        const prior = part.opEntrySync(id)
+        part.setOp(id, { ...(prior?.receipt === undefined ? {} : { receipt: prior.receipt }), effect })
+      }
+      const ownHandle = coreExecutionHandle(core)
+      if (delta.consumeHandle) {
+        const prior = part.handleEntrySync(ownHandle)
+        const effect = delta.handleEffects.get(ownHandle) ?? prior?.effect
+        part.setHandle(ownHandle, { opId: opIdHex, ...(effect === undefined ? {} : { effect }) })
+      }
+      for (const [handle, effect] of delta.handleEffects) {
+        if (delta.consumeHandle && handle === ownHandle) continue
+        const prior = part.handleEntrySync(handle)
+        part.setHandle(handle, { ...(prior?.opId === undefined ? {} : { opId: prior.opId }), effect })
+      }
+      for (const topic of delta.revisions) part.setTopicHead(topic, opIdHex)
+      if (step.outcome.outcome === 'accepted') {
+        part.setAuthorHead(authorHex, order)
+        if (this.genesis.privateLog && core.visibility === 'encrypted') {
+          const epochKey = executionEpochKey(bytesToHex(core.logId), partition, core.encryptionContext!.epoch)
+          part.setEpochCount(epochKey, part.epochCount(epochKey) + 1)
+        }
+      }
       Object.assign(work, candidate)
       return step
     } catch (err) {
+      if (mutatedPart !== null && execMark !== null) mutatedPart.rewind(execMark)
       work.outcomes.truncate(outcomeMark)
-      if (err instanceof SharedValueMissingDependencyError) return { kind: 'missing', dependency: `cas/${err.hash}` }
+      if (err instanceof ExecutionMissingDependencyError) return { kind: 'missing', dependency: `cas/${err.hash}` }
       if (err instanceof MissingDependencyError) return { kind: 'missing', dependency: `${err.kind}/${err.hash}` }
       if (err instanceof KernelStuckError) return { kind: 'stuck', stuck: { opId: err.opId, topic: err.topic, method: err.method, authorTimestampMs: err.authorTimestampMs } }
       throw err
-    } finally {
-      this.#operationReadDependencies.set(opIdHex, [...reads.values()])
-      this.#activeReadDependencies = null
     }
   }
 
@@ -2192,8 +2307,8 @@ export class TopicKernel {
     // Scoped idempotency (signed log, visibility, author, operationId). Every outcome other than this duplicate
     // rejection consumes the key, so the consumed set is a pure function of the ordered history.
     const sourceLogId = bytesToHex(core.logId)
-    const stateView = executionView(work.executionState, partition, this.genesis.privateLog)
-    if (executionValue(this.#tracedCas, stateView, 'handles', coreExecutionHandle(core)) !== undefined) return reject('operation_conflict')
+    const stateView = this.#executionViewOf(work.liveExecution, work.executionState, partition)
+    if (executionHandleEntry(this.cas, stateView, coreExecutionHandle(core))?.opId !== undefined) return reject('operation_conflict')
     delta.consumeHandle = true
 
     // Quarantined by an administrator (an earlier `$reducers` op): never evaluated.
@@ -2222,7 +2337,10 @@ export class TopicKernel {
       const budget = maxOpsPerEpochOf(work.topics, group)
       const epochKey = executionEpochKey(sourceLogId, group, core.encryptionContext!.epoch)
       if (budget !== null) {
-        if (executionEpochCount(this.#tracedCas, work.executionState, partition, epochKey) >= budget) {
+        const current = work.liveExecution.has(partition) || work.executionState[partition] !== undefined
+          ? this.#livePartition(work.liveExecution, work.executionState, partition).epochCount(epochKey)
+          : 0
+        if (current >= budget) {
           return reject('epoch_op_budget_exhausted', `Epoch ${String(core.encryptionContext!.epoch)} of its key group reached policy.maxOpsPerEpoch (${String(budget)})`)
         }
       }
@@ -2238,8 +2356,8 @@ export class TopicKernel {
     }
 
     try { verifyImportedOperation(core) } catch { return reject('branch:invalid_provenance') }
-    const ownReceipts = this.#effectReceipts(core, opIdHex)
-    if (Object.keys(ownReceipts).some(key => executionValue(this.#tracedCas, stateView, 'effects', key) !== undefined)) return reject('branch:already_imported')
+    const ownEffects = this.#effectUpdates(core, opIdHex)
+    if (this.#hasExistingEffect(stateView, ownEffects)) return reject('branch:already_imported')
 
     if (core.assumptions !== undefined && core.assumptions.checks.length > 0) {
       const failure = await this.#checkAssumptions(work, op)
@@ -2253,7 +2371,7 @@ export class TopicKernel {
             // and effect footprint describe that committed state, not the unexecuted updates.
             delta.revisions = [...evaluated.hashes.keys()]
             delta.topics = new Set(delta.revisions)
-            Object.assign(delta.effects, this.#effectReceipts(core, opIdHex, delta.revisions))
+            this.#mergeEffects(delta, this.#effectUpdates(core, opIdHex, delta.revisions))
             return reject(failure.code, failure.detail, { conflictRecorded: true, events: evaluated.events })
           }
         }
@@ -2266,9 +2384,8 @@ export class TopicKernel {
       : await this.#evaluateHistoryInclusion(work, op, group, delta)
     if (evaluated.kind === 'rejected') return reject(evaluated.code, evaluated.detail)
     this.#commitTopics(work, evaluated)
-    Object.assign(delta.effects,
-      core.historyInclusion === undefined ? ownReceipts : this.#effectReceipts(core, opIdHex, [...delta.topics]),
-      evaluated.importReceipts)
+    this.#mergeEffects(delta, core.historyInclusion === undefined ? ownEffects : this.#effectUpdates(core, opIdHex, [...delta.topics]))
+    if (evaluated.importEffects !== undefined) this.#mergeEffects(delta, evaluated.importEffects)
     delta.revisions = core.historyInclusion === undefined ? core.updates.map(update => update.topic) : [...evaluated.hashes.keys()]
     for (const topic of delta.revisions) delta.topics.add(topic)
     work.outcomes.add(opIdHex, { outcome: 'accepted', visibility: core.visibility, group })
@@ -2290,15 +2407,36 @@ export class TopicKernel {
   }
 
   /** Exact source hashes and source-scoped logical operation ids whose accepted effects are present. */
-  #effectReceipts(core: OperationCore, opId: string, topics?: readonly string[]): Record<string, SharedValueInput> {
+  #effectUpdates(core: OperationCore, opId: string, topics?: readonly string[]): EffectUpdates {
     const entries: ImportedOperation[] = [{ core, opId: hexToBytes(opId) }]
     const original = verifyImportedOperation(core)
     if (original !== null) entries.push(original)
-    return Object.fromEntries(entries.flatMap(entry => executionEffectKeys(entry.core, bytesToHex(entry.opId))
-      .map(key => [key, {
+    const ops = new Map<string, ExecutionEffect>()
+    const handles = new Map<string, ExecutionEffect>()
+    for (const entry of entries) {
+      const effect: ExecutionEffect = {
         kind: entry.core.historyInclusion === undefined ? 'operation' : 'history',
         topics: [...new Set(topics ?? entry.core.updates.map(update => update.topic))].sort(),
-      }])))
+      }
+      ops.set(bytesToHex(entry.opId), effect)
+      handles.set(coreExecutionHandle(entry.core), effect)
+    }
+    return { ops, handles }
+  }
+
+  #hasExistingEffect(view: ExecutionStateView, updates: EffectUpdates, pending?: EffectUpdates): boolean {
+    for (const id of updates.ops.keys()) {
+      if (pending?.ops.has(id) === true || executionOpEffect(this.cas, view, id) !== null) return true
+    }
+    for (const handle of updates.handles.keys()) {
+      if (pending?.handles.has(handle) === true || executionHandleEffect(this.cas, view, handle) !== null) return true
+    }
+    return false
+  }
+
+  #mergeEffects(target: OperationExecutionDelta, updates: EffectUpdates): void {
+    for (const [id, effect] of updates.ops) target.opEffects.set(id, effect)
+    for (const [handle, effect] of updates.handles) target.handleEffects.set(handle, effect)
   }
 
   /** A history is one candidate: permission is fixed before it, data/reducer/seal rules evolve within it. */
@@ -2307,21 +2445,21 @@ export class TopicKernel {
     if (denied !== null) return denied
     let resolved: Awaited<ReturnType<typeof resolveHistoryInclusion>>
     try {
-      resolved = await resolveHistoryInclusion(this.#tracedCas, op.core.historyInclusion!, op.casPartition === 'public' ? 'public' : 'any')
+      resolved = await resolveHistoryInclusion(this.cas, op.core.historyInclusion!, op.casPartition === 'public' ? 'public' : 'any')
     } catch (error) {
       if (error instanceof MissingDependencyError) throw error
       if (error instanceof HistoryInclusionError) return { kind: 'rejected', code: error.code }
-      if (error instanceof ProtocolError || error instanceof CanonicalError || (error instanceof Error && /^(?:REPLAY_|SHARED_VALUE_)/u.test(error.message))) return { kind: 'rejected', code: 'history:invalid' }
+      if (error instanceof ProtocolError || error instanceof CanonicalError || (error instanceof Error && /^(?:REPLAY_|EXECUTION_)/u.test(error.message))) return { kind: 'rejected', code: 'history:invalid' }
       throw error
     }
     const config = reducersConfigOf(work.topics.$reducers)
     const capabilityView: NonNullable<ReducerInvocationInput['capabilityView']> = {
       imports: config.imports, builtins: config.runtime.builtins, topicBindings: config.topics,
       topics: this.genesis.privateLog ? filterPublicTopics(work.topics) : work.topics,
-      executionState: executionView(work.executionState, PUBLIC_PARTITION, this.genesis.privateLog),
+      executionState: this.#executionViewOf(work.liveExecution, work.executionState, PUBLIC_PARTITION),
       publicOnly: this.genesis.privateLog,
     }
-    const receipts: Record<string, SharedValueInput> = {}
+    const pendingEffects: EffectUpdates = { ops: new Map(), handles: new Map() }
     const steps: OpContext[] = []
     const footprint = (node: ResolvedHistoryNode): readonly string[] => node.children === undefined
       ? node.entry.core.updates.map(update => update.topic)
@@ -2346,12 +2484,13 @@ export class TopicKernel {
         }
       }
       const sourceId = bytesToHex(source.opId)
-      const keys = this.#effectReceipts(source.core, sourceId, footprint(node))
-      if (Object.keys(keys).some(key => executionValue(this.#tracedCas, op.view.executionState, 'effects', key) !== undefined || Object.hasOwn(receipts, key))) return null
+      const effects = this.#effectUpdates(source.core, sourceId, footprint(node))
+      if (this.#hasExistingEffect(op.view.executionState, effects, pendingEffects)) return null
       const execution = wrapper(source)
       const refusal = await this.#authorize(work, execution)
       if (refusal !== null) return refusal
-      Object.assign(receipts, keys)
+      for (const [id, effect] of effects.ops) pendingEffects.ops.set(id, effect)
+      for (const [handle, effect] of effects.handles) pendingEffects.handles.set(handle, effect)
       if (node.children === undefined) steps.push(execution)
       else for (const child of node.children) { const failure = await visit(child); if (failure !== null) return failure }
       return null
@@ -2368,13 +2507,13 @@ export class TopicKernel {
       for (const [topic, hash] of result.hashes) { candidate.topicHashes.set(topic, hash); hashes.set(topic, hash) }
       for (const event of result.events) events.push({ ...event, eventOrdinal: events.length })
     }
-    return { kind: 'commit', topics: candidate.topics, hashes, events, importReceipts: receipts }
+    return { kind: 'commit', topics: candidate.topics, hashes, events, importEffects: pendingEffects }
   }
 
   /**
    * `#evaluate` for an op without assumptions, through the replica's shared public-evaluation store
    * when the op is public on a private log. The key commits to everything such an op can observe:
-   * the op, the `$*` topic hashes and the public execution-state root (receipts and guards),
+   * the op, the `$*` topic hashes and the public history/execution prefix,
    * plus the builtins and policy context the evaluation runs with.
    */
   async #evaluatePublicShared(work: KernelMutableState, op: OpContext): Promise<EvaluateResult> {
@@ -2383,24 +2522,19 @@ export class TopicKernel {
     const controlHashes: string[] = []
     for (const [name, hash] of work.topicHashes) if (isControlTopic(name)) controlHashes.push(`${name}=${hash}`)
     controlHashes.sort()
-    // The SQLite builtin is part of the key only when some control binding could load it (or the
-    // op rebinds `$reducers`): a replica's control kernel (no SQLite) and its main kernel (SQLite),
-    // and a kernel rebuilt once SQLite loads, then share every evaluation of the control history.
     const sqliteKey = op.core.updates.some(u => u.topic === '$reducers') || controlMayUseSqlite(work.topics.$reducers) ? this.sandbox.sqliteBuiltinId ?? '' : ''
-    const key = [this.logIdHex, op.opIdHex, work.executionState[PUBLIC_PARTITION] ?? '', sqliteKey, this.#policyContextDigest, ...controlHashes].join('\0')
+    const key = [this.logIdHex, op.opIdHex, this.#basePublicExecutionRef, work.historyDigests.get(PUBLIC_PARTITION) ?? ZERO_HASH, sqliteKey, this.#policyContextDigest, ...controlHashes].join('\0')
     const hit = store.get(key)
     if (hit !== undefined) {
       perfCount('kernel.publicEvaluation.shared')
-      for (const dependency of hit.dependencies) this.#activeReadDependencies?.set(`${dependency.partition}:${dependency.hash}`, dependency)
       if (hit.kind === 'rejected') return hit
       const topics: Record<string, JsonValue> = { ...work.topics, ...hit.changed }
       for (const name of hit.removed) delete topics[name]
       return { kind: 'commit', topics, hashes: hit.hashes, events: hit.events }
     }
     const evaluated = await this.#evaluate(work, op, null)
-    const dependencies = [...this.#activeReadDependencies?.values() ?? []]
     if (evaluated.kind === 'rejected') {
-      store.set(key, { ...evaluated, dependencies })
+      store.set(key, evaluated)
     } else {
       const changed: Record<string, JsonValue> = {}
       for (const [name, value] of Object.entries(evaluated.topics)) if (work.topics[name] !== value) changed[name] = value
@@ -2408,7 +2542,7 @@ export class TopicKernel {
       // Only `$*` topics can differ (the partition check above rejects anything else).
       if ([...Object.keys(changed), ...removed].every(isControlTopic)) {
         const hashes = new Map([...evaluated.hashes].filter(([name]) => isControlTopic(name)))
-        store.set(key, { kind: 'commit', changed, removed, hashes, events: evaluated.events, dependencies })
+        store.set(key, { kind: 'commit', changed, removed, hashes, events: evaluated.events })
       }
     }
     return evaluated
@@ -2430,7 +2564,7 @@ export class TopicKernel {
    * replica's result never depends on which other groups it can decrypt. Non-private logs see everything.
    */
   #opView(work: KernelMutableState, visibility: OperationVisibility, group: string | null): OpView {
-    const executionState = executionView(work.executionState, group ?? PUBLIC_PARTITION, this.genesis.privateLog)
+    const executionState = this.#executionViewOf(work.liveExecution, work.executionState, group ?? PUBLIC_PARTITION)
     if (!this.genesis.privateLog) return { visible: () => true, filter: topics => topics, executionState, publicOnly: false }
     if (visibility === 'public' || group === null) return { visible: isControlTopic, filter: filterPublicTopics, executionState, publicOnly: true }
     const topicsAtStart = work.topics
@@ -2503,8 +2637,9 @@ export class TopicKernel {
       txVisibility: core.visibility,
       topics: call.topics,
       ...(binding.config === undefined ? {} : { config: binding.config }),
-      cas: this.#tracedCas,
+      cas: this.cas,
       casPartition: call.casPartition,
+      onCasRead: hash => { this.#operationInputRoots.add(hash) },
       readOnly: call.readOnly,
       maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
       ...this.#fuelOf(config, binding),
@@ -2535,7 +2670,7 @@ export class TopicKernel {
     for (let i = 0; i < checks.length; i++) {
       const chk: OperationAssumption = checks[i]!
       if (chk.kind === 'op_accepted' || chk.kind === 'op_rejected' || chk.kind === 'op_present') {
-        const st = executionReceipt(this.#tracedCas, op.view.executionState, chk.opId)?.outcome ?? null
+        const st = executionReceipt(this.cas, op.view.executionState, chk.opId)?.outcome ?? null
         if (st === null) return { code: 'assumption:missing_op', detail: `Required op ${chk.opId} not present`, checkIndex: i }
         if (chk.kind === 'op_accepted' && st !== 'accepted') {
           return { code: 'assumption:dependency_rejected', detail: `Required op ${chk.opId} was rejected`, checkIndex: i }
@@ -2545,13 +2680,13 @@ export class TopicKernel {
         }
       } else if (chk.kind === 'author_last_op') {
         const targetAuthor = chk.author ?? op.authorHex
-        const actual = executionAuthorHead(this.#tracedCas, op.view.executionState, targetAuthor)?.opId ?? null
+        const actual = executionAuthorHead(this.cas, op.view.executionState, targetAuthor)?.opId ?? null
         if (actual !== chk.lastOpId) {
           return { code: 'assumption:author_history_mismatch', detail: `Author ${targetAuthor} lastOpId expected ${String(chk.lastOpId)}, got ${String(actual)}`, checkIndex: i }
         }
       } else if (chk.kind === 'topic_revision') {
         if (!op.view.visible(chk.topic)) return foreign(chk.topic, 'assume', i)
-        const actual = executionTopicHead(this.#tracedCas, op.view.executionState, chk.topic)
+        const actual = executionTopicHead(this.cas, op.view.executionState, chk.topic)
         if (actual !== chk.lastOpId) {
           return { code: 'assumption:topic_modified', detail: `Topic ${chk.topic} lastOpId expected ${String(chk.lastOpId)}, got ${String(actual)}`, checkIndex: i }
         }
@@ -2602,19 +2737,26 @@ export class TopicKernel {
     // Target authorization runs for EVERY operation, including admission-only transactions.
     // A missing target hook means exact-log isolation; cross-log admission is always explicit.
     if (admission !== undefined) {
-      const target = await this.#invokeFor(op, config, admission, {
-        topic: '$admission', method: 'authorizeLogTarget',
-        state: Object.hasOwn(work.topics, '$admission') ? work.topics.$admission! : null,
-        payload: null, topics: this.genesis.privateLog ? filterPublicTopics(work.topics) : work.topics, casPartition: 'public',
-        readOnly: true, controlTx: true,
-      })
-      if (!target.ok && target.code === 'vm:missing_method:authorizeLogTarget') {
+      const targetKey = reducerBindingTag(work.topics.$reducers, '$admission')
+      if (this.#admissionHasLogTarget.get(targetKey) === false) {
         if (bytesToHex(core.logId) !== this.logIdHex || (core.importedFrom !== undefined || op.source !== undefined)) return { kind: 'rejected', code: 'log_target_mismatch' }
       } else {
-        const denied = decisionDenial(target, 'authorizeLogTarget', 'log_target_mismatch')
-        if (denied !== null) return denied
-        if (!target.ok || (target.value !== true && !(target.value !== null && typeof target.value === 'object' && !Array.isArray(target.value) && (target.value as Readonly<Record<string, JsonValue>>).ok === true))) {
-          return { kind: 'rejected', code: 'log_target_mismatch' }
+        const target = await this.#invokeFor(op, config, admission, {
+          topic: '$admission', method: 'authorizeLogTarget',
+          state: Object.hasOwn(work.topics, '$admission') ? work.topics.$admission! : null,
+          payload: null, topics: this.genesis.privateLog ? filterPublicTopics(work.topics) : work.topics, casPartition: 'public',
+          readOnly: true, controlTx: true,
+        })
+        const missing = !target.ok && target.code === 'vm:missing_method:authorizeLogTarget'
+        this.#admissionHasLogTarget.set(targetKey, !missing)
+        if (missing) {
+          if (bytesToHex(core.logId) !== this.logIdHex || (core.importedFrom !== undefined || op.source !== undefined)) return { kind: 'rejected', code: 'log_target_mismatch' }
+        } else {
+          const denied = decisionDenial(target, 'authorizeLogTarget', 'log_target_mismatch')
+          if (denied !== null) return denied
+          if (!target.ok || (target.value !== true && !(target.value !== null && typeof target.value === 'object' && !Array.isArray(target.value) && (target.value as Readonly<Record<string, JsonValue>>).ok === true))) {
+            return { kind: 'rejected', code: 'log_target_mismatch' }
+          }
         }
       }
     } else if (bytesToHex(core.logId) !== this.logIdHex || (core.importedFrom !== undefined || op.source !== undefined)) {
@@ -2827,9 +2969,9 @@ export class TopicKernel {
     const visibleTopics = isPublicOnly
       ? filterPublicTopics(sourceTopics)
       : sourceTopics
-    const executionState = isPublicOnly
-      ? executionView(executionOverride ?? this.#executionState, PUBLIC_PARTITION, this.genesis.privateLog)
-      : allExecutionView(executionOverride ?? this.#executionState)
+    const executionState = executionOverride !== undefined
+      ? (isPublicOnly ? executionView(executionOverride, PUBLIC_PARTITION, this.genesis.privateLog) : allExecutionView(executionOverride))
+      : (isPublicOnly ? this.#executionViewOf(this.#liveExecution, this.#executionState, PUBLIC_PARTITION) : this.#allLiveExecutionView())
     const eventsFrom = this.#frontierOrderLength - this.#archive.length
     const historyRows = this.outcomes
       .filter(o => !isPublicOnly || o.visibility === 'public')
@@ -2935,6 +3077,7 @@ export class TopicKernel {
       topics: { ...snap.topics },
       topicHashes: new Map(snap.topicHashes),
       executionState: { ...snap.executionState },
+      liveExecution: new Map(),
       outcomes: this.#outcomeLog.clone(this.#archive.length + snapIndex),
       historyDigests: new Map(snap.historyDigests),
       stateRoot: snap.stateRoot,
@@ -2946,12 +3089,21 @@ export class TopicKernel {
         const entry = this.#order[i]!
         const opIdHex = bytesToHex(entry.opId)
         const authorHex = bytesToHex(operationOrderOf(entry).author)
-        const step = await this.#applyOne(work, entry, opIdHex, authorHex)
+        let step = await this.#applyOne(work, entry, opIdHex, authorHex)
+        const faulted = new Set<string>()
+        while (step.kind === 'missing' && step.dependency.startsWith('cas/')) {
+          if (faulted.has(step.dependency)) break
+          faulted.add(step.dependency)
+          const partition = !this.genesis.privateLog || operationOrderOf(entry).visibility === 'public' ? 'public' : 'any'
+          if (!await this.cas.ensureLoaded(step.dependency.slice(4), partition)) break
+          step = await this.#applyOne(work, entry, opIdHex, authorHex)
+        }
         if (step.kind === 'stuck') throw new KernelStuckError(step.stuck.opId, step.stuck.topic, step.stuck.method, step.stuck.authorTimestampMs)
         if (step.kind === 'missing') {
           throw new MissingDependencyError(step.dependency.split('/')[1] ?? step.dependency, 'cas')
         }
       }
+      await this.#syncExecutionState(work)
       // Keep ephemeral replay writes out of persisted CAS (rollbackBatch discards uncommitted staging)
       this.cas.rollbackBatch()
     } catch (err) {
@@ -3063,10 +3215,13 @@ export class TopicKernel {
     readonly stateRoot: string
   }> {
     if (this.#logsDirty) throw new Error('KERNEL_REPLAY_IN_PROGRESS')
+    const clonedLive = new Map<string, LiveExecutionPartition>()
+    for (const [id, part] of this.#liveExecution) clonedLive.set(id, part.clone())
     const work: KernelMutableState = {
       topics: { ...this.#topics },
       topicHashes: new Map(this.#topicHashes),
       executionState: { ...this.#executionState },
+      liveExecution: clonedLive,
       outcomes: this.#outcomeLog.clone(this.#archive.length + this.#outcomes.length),
       historyDigests: new Map(this.#historyDigests),
       stateRoot: this.#stateRoot,
@@ -3075,11 +3230,17 @@ export class TopicKernel {
     const authorHex = bytesToHex(entry.core.author)
     this.cas.beginBatch()
     try {
-      const step = await this.#applyOne(work, entry, opIdHex, authorHex)
+      let step = await this.#applyOne(work, entry, opIdHex, authorHex)
+      while (step.kind === 'missing' && step.dependency.startsWith('cas/')) {
+        const partition = !this.genesis.privateLog || operationOrderOf(entry).visibility === 'public' ? 'public' : 'any'
+        if (!await this.cas.ensureLoaded(step.dependency.slice(4), partition)) break
+        step = await this.#applyOne(work, entry, opIdHex, authorHex)
+      }
       if (step.kind === 'stuck') throw new KernelStuckError(step.stuck.opId, step.stuck.topic, step.stuck.method, step.stuck.authorTimestampMs)
       if (step.kind === 'missing') {
         throw new MissingDependencyError(step.dependency.split('/')[1] ?? step.dependency, 'cas')
       }
+      await this.#syncExecutionState(work)
       const changedTopics: string[] = []
       for (const [name, hash] of work.topicHashes) {
         if (this.#topicHashes.get(name) !== hash) changedTopics.push(name)
@@ -3141,40 +3302,34 @@ export class TopicKernel {
       if (binding === undefined) return null
       const visibleControlTopics = this.genesis.privateLog ? filterPublicTopics(this.#topics) : this.#topics
       const payload = toJsonSafe(input)
-      const reads = new Map<string, CasReadDependency>()
-      const admissionCas = traceCasReads(this.cas, dependency => reads.set(`${dependency.partition}:${dependency.hash}`, dependency))
-      try {
-        const res = await this.sandbox.invoke({
-          logId: this.logIdHex,
-          imports: reducersConfig.imports,
-          builtins: reducersConfig.runtime.builtins,
-          topicBindings: reducersConfig.topics,
-          moduleSpecifier: binding.module,
-          exportName: binding.export ?? 'default',
-          method: 'admit',
-          executionState: executionView(this.#executionState, PUBLIC_PARTITION, this.genesis.privateLog),
-          publicOnly: this.genesis.privateLog,
-          state: visibleControlTopics.$admission ?? null,
-          payload,
-          topics: visibleControlTopics,
-          ...(binding.config === undefined ? {} : { config: binding.config }),
-          cas: admissionCas,
-          casPartition: 'public',
-          readOnly: true,
-          maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-          ...this.#fuelOf(reducersConfig, binding),
-        })
-        if (!res.ok || res.value === null || typeof res.value !== 'object' || Array.isArray(res.value)) return null
-        return res.value as {
-          readonly closedThroughMs?: number | string | bigint | null
-          readonly includedOpIds?: readonly string[]
-          readonly excludedOpIds?: readonly string[]
-          readonly verifiedEvidenceIndices?: readonly number[]
-          readonly latestCheckpointIndex?: number | null
-          readonly equivocations?: readonly { readonly signer: string; readonly scopeId?: string; readonly reason: string; readonly detail?: string }[]
-        }
-      } finally {
-        this.#admissionReadDependencies = [...reads.values()]
+      const res = await this.sandbox.invoke({
+        logId: this.logIdHex,
+        imports: reducersConfig.imports,
+        builtins: reducersConfig.runtime.builtins,
+        topicBindings: reducersConfig.topics,
+        moduleSpecifier: binding.module,
+        exportName: binding.export ?? 'default',
+        method: 'admit',
+        executionState: this.#executionViewOf(this.#liveExecution, this.#executionState, PUBLIC_PARTITION),
+        publicOnly: this.genesis.privateLog,
+        state: visibleControlTopics.$admission ?? null,
+        payload,
+        topics: visibleControlTopics,
+        ...(binding.config === undefined ? {} : { config: binding.config }),
+        cas: this.cas,
+        casPartition: 'public',
+        readOnly: true,
+        maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
+        ...this.#fuelOf(reducersConfig, binding),
+      })
+      if (!res.ok || res.value === null || typeof res.value !== 'object' || Array.isArray(res.value)) return null
+      return res.value as {
+        readonly closedThroughMs?: number | string | bigint | null
+        readonly includedOpIds?: readonly string[]
+        readonly excludedOpIds?: readonly string[]
+        readonly verifiedEvidenceIndices?: readonly number[]
+        readonly latestCheckpointIndex?: number | null
+        readonly equivocations?: readonly { readonly signer: string; readonly scopeId?: string; readonly reason: string; readonly detail?: string }[]
       }
     }
   }

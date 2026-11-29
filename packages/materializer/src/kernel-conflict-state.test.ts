@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { operationIdDigest, type LogGenesis, type OperationAssumptionsConfig, type OperationCore, type TopicUpdate } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { executionEffectKeys, readExecutionMap } from './execution-state.js'
+import { coreExecutionHandle, readAllExecutionHandles, readAllExecutionOps } from './execution-state.js'
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
 import { QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
 
@@ -46,9 +46,11 @@ describe('conflict recording execution state', () => {
       expect(kernel.topicLastOpId('other')).toBeNull()
       expect(kernel.authorLastOpId(bytesToHex(AUTHOR))).toBe(firstId)
       const root = kernel.executionState.public!
-      expect((await readExecutionMap(cas, root, 'outcomes'))[conflictId]).toMatchObject({ outcome: 'rejected', topics: ['note'] })
-      const effects = await readExecutionMap(cas, root, 'effects')
-      for (const key of executionEffectKeys(conflict.core, conflictId)) expect(effects[key]).toEqual({ kind: 'operation', topics: ['note'] })
+      const ops = await readAllExecutionOps(cas, root)
+      const handles = await readAllExecutionHandles(cas, root)
+      expect(ops.get(conflictId)?.receipt).toMatchObject({ outcome: 'rejected', topics: ['note'] })
+      expect(ops.get(conflictId)?.effect).toEqual({ kind: 'operation', topics: ['note'] })
+      expect(handles.get(coreExecutionHandle(conflict.core))?.effect).toEqual({ kind: 'operation', topics: ['note'] })
 
       const stale = op('stale', 3n, [{ topic: 'note', input: 'stale overwrite' }], {
         checks: [{ kind: 'topic_revision', topic: 'note', lastOpId: firstId }], onFailed: 'reject',

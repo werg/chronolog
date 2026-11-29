@@ -556,7 +556,7 @@ export function encodeLogGenesis(genesis: LogGenesis): Uint8Array {
   }
   if (genesis.branch !== undefined) {
     verifyBranchLineage(genesis.branch, effectiveGenesisHash(genesis))
-    map.set(5n, branchLineageToCbor(genesis.branch))
+    map.set(5n, branchLineageToCbor(genesis.branch, false))
   }
   return encodeCanonicalCbor(map)
 }
@@ -598,7 +598,7 @@ export function decodeLogGenesis(bytes: Uint8Array): LogGenesis {
       maxFuel: num(limitsMap.get(3n)),
     },
     salt: salt.slice(),
-    ...(map.has(5n) ? { branch: branchLineageFromCbor(map.get(5n)!) } : {}),
+    ...(map.has(5n) ? { branch: branchLineageFromCbor(map.get(5n)!, false) } : {}),
     ...(map.has(6n) ? { executionState: { public: map.get(6n) as string } } : {}),
   }
   protocolInvariant(equalBytes(encodeLogGenesis(genesis), bytes), 'CBOR_NON_CANONICAL', 'Genesis bytes not canonical')

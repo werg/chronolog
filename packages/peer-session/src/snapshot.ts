@@ -632,33 +632,38 @@ export class SessionSnapshots {
    * its embedded evidence) when there is one, otherwise the current frontier (provisional for
    * receivers). Private logs seal the body under the current default epoch key.
    */
-  /** The state a bundle exports: the latest verified checkpoint's, else the main kernel's frontier. */
-  async #exportFrontier(): Promise<{ readonly cache: KernelMaterializedCache; readonly roots: Set<string>; readonly partitions: SnapshotBundleHeader['partitions']; readonly evidence: readonly AdmissionEvidence[]; readonly derivation: ComputationResult } | null> {
+  /** The state a bundle exports: the latest verified checkpoint's, else the main kernel's frontier (O(state) unless `includeDerivation` is requested). */
+  async #exportFrontier(includeDerivation = false): Promise<{ readonly cache: KernelMaterializedCache; readonly roots: Set<string>; readonly partitions: SnapshotBundleHeader['partitions']; readonly evidence: readonly AdmissionEvidence[]; readonly derivation: ComputationResult | null } | null> {
     const kernel = this.#o.kernel()
     const attested = await this.#attestedFrontier()
-    const base = this.checkpointBase
-    let cache: KernelMaterializedCache, roots: Set<string>, partitions: SnapshotBundleHeader['partitions'], evidence: readonly AdmissionEvidence[], derivation: ComputationResult
     if (attested !== null) {
-      ;({ cache, partitions, evidence, derivation } = attested)
-      roots = new Set(attested.roots)
-    } else {
-      const held = this.#o.facts.allKernelInputs(this.#o.blindHostMode)
-      if (base === null && kernel.exportMaterializedCache({ suffix: false }).frontierOpIds.some(id => !held.has(id))) return null
+      const roots = new Set(attested.roots)
+      for (const root of Object.values(attested.cache.executionState)) roots.add(parseCasRef(root))
+      this.#replayBase = { computation: attested.derivation, verification: 'admitted' }
+      return { cache: attested.cache, roots, partitions: attested.partitions, evidence: attested.evidence, derivation: attested.derivation }
+    }
+    if (includeDerivation) {
+      const base = this.checkpointBase
       const checkpoint = await this.#o.replayCheckpoint({
-        inputs: [...held.values()], scope: 'state',
+        inputs: [...this.#o.facts.allKernelInputs(this.#o.blindHostMode).values()],
+        scope: 'state',
         materialized: kernel,
-        evidence: this.#o.admission().verifiedEvidence,
         ...(base === null ? {} : { base }),
       })
-      ;({ cache, partitions, derivation } = checkpoint)
-      const current = kernel.snapshot()
-      if (cache.stateRoot !== current.stateRoot || cache.historyDigest !== current.historyDigest) throw new Error('SNAPSHOT_REPLAY_MISMATCH')
-      roots = new Set([parseCasRef(derivation.drvRef), parseCasRef(derivation.outputRef)])
-      evidence = []
+      const cache = await readReplayCheckpoint(this.#o.cas, checkpoint.derivation.outputRef, this.#o.privateLog && !this.#o.blindHostMode ? 'private' : 'public')
+      if (cache.stateRoot !== kernel.revision('local').stateRoot || cache.historyDigest !== kernel.revision('local').historyDigest) return null
+      this.#replayBase = { computation: checkpoint.derivation, verification: 'admitted' }
+      const roots = new Set([parseCasRef(checkpoint.derivation.drvRef), parseCasRef(checkpoint.derivation.outputRef)])
+      for (const root of Object.values(cache.executionState)) roots.add(parseCasRef(root))
+      return { cache, roots, partitions: kernel.partitionRoots(), evidence: [], derivation: checkpoint.derivation }
     }
-    this.#replayBase = { computation: derivation, verification: attested !== null ? 'admitted' : base?.verification ?? 'replayed' }
+    await kernel.commitExecutionState()
+    const cache = kernel.exportMaterializedCache({ suffix: false })
+    const archive = new Set(kernel.archiveRoots())
+    const roots = new Set<string>()
+    for (const hash of kernel.gcRoots()) if (!archive.has(hash)) roots.add(hash)
     for (const root of Object.values(cache.executionState)) roots.add(parseCasRef(root))
-    return { cache, roots, partitions, evidence, derivation }
+    return { cache, roots, partitions: kernel.partitionRoots(), evidence: [], derivation: null }
   }
 
   /** CAS roots of the last few exported states, by state root (their reachable sets once computed). */
@@ -704,7 +709,7 @@ export class SessionSnapshots {
     return { stateRoot: cache.stateRoot, known: since !== undefined, pages, bytes, stateBytes: encodeMaterializedCache(cache).byteLength }
   }
 
-  async export(options: { readonly includeReachableCas?: boolean; readonly minOps?: number }): Promise<Uint8Array | null> {
+  async export(options: { readonly includeReachableCas?: boolean; readonly minOps?: number; readonly includeDerivation?: boolean }): Promise<Uint8Array | null> {
     const kernel = this.#o.kernel()
     const totalOps = kernel.materializedOutcomes.length + kernel.frontierOrderLength
     if (
@@ -726,18 +731,32 @@ export class SessionSnapshots {
       if (key === undefined) return null
       encryption = { epoch, key }
     }
-    const frontier = await this.#exportFrontier()
+    const frontier = await this.#exportFrontier(options.includeDerivation === true)
     if (frontier === null) return null
     const { cache, roots, partitions, evidence, derivation } = frontier
     this.#rememberExport(cache.stateRoot, roots)
-    // Keep the materialized result descriptor even when reachable data is omitted.
-    const casNodes: SessionCasNode[] = options.includeReachableCas === false
-      ? [{ hash: parseCasRef(derivation.outputRef), bytes: (await this.#o.cas.getRaw(parseCasRef(derivation.outputRef)))!, partition: this.#o.privateLog ? 'private' : 'public' }]
-      : await this.#o.content.exportReachable(roots)
+    let casNodes: SessionCasNode[]
+    if (options.includeReachableCas === false) {
+      casNodes = []
+      if (derivation !== null) {
+        const hash = parseCasRef(derivation.outputRef)
+        const partition = this.#o.privateLog && !this.#o.blindHostMode ? 'private' as const : 'public' as const
+        const bytes = await this.#o.cas.getRaw(hash, partition)
+        if (bytes !== null) casNodes.push({ hash, bytes, partition })
+      }
+      for (const [id, ref] of Object.entries(cache.executionState)) {
+        const hash = parseCasRef(ref)
+        const partition = id === 'public' ? 'public' as const : 'private' as const
+        const bytes = await this.#o.cas.getRaw(hash, partition)
+        if (bytes !== null) casNodes.push({ hash, bytes, partition })
+      }
+    } else {
+      casNodes = await this.#o.content.exportReachable(roots)
+    }
     return encodeSnapshotBundle({
       logId: this.#o.logId,
       cache,
-      derivation,
+      ...(derivation === null ? {} : { derivation }),
       casNodes,
       partitions,
       envelopes: snapshotCoverage(this.#o.privateLog ? this.#o.facts.envelopeDigestsOf(cache.frontierOpIds) : []),

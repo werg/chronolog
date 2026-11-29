@@ -57,6 +57,17 @@ export interface ControlPassDeps {
   readonly onControlReset?: () => void
 }
 
+function hasNonOpenSchedule(admission: JsonValue | null): boolean {
+  if (admission === null || typeof admission !== 'object' || Array.isArray(admission)) return false
+  const schedule = (admission as Readonly<Record<string, JsonValue>>).schedule
+  if (!Array.isArray(schedule) || schedule.length === 0) return false
+  return schedule.some(entry => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return true
+    const policy = (entry as Readonly<Record<string, JsonValue>>).policy
+    return policy === null || typeof policy !== 'object' || Array.isArray(policy) || (policy as Readonly<Record<string, JsonValue>>).mode !== 'open'
+  })
+}
+
 export class ReplicaKernels {
   readonly #o: ReplicaKernelsOptions
   #driver: SqliteBuiltinDriver | undefined
@@ -276,12 +287,14 @@ export class ReplicaKernels {
       }
       await d.facts.decryptPending((group, epoch) => d.keyGroups.candidates(group, epoch))
       const all = d.facts.kernelInputs(this.#o.blindHostMode)
+      const evidence = d.facts.evidenceList()
+      const needAll = evidence.length > 0 || d.admission.pinnedFrontier !== null || hasNonOpenSchedule(this.#control.topic('$admission'))
       const pass = await materializeControl({
         logId: d.logId,
         probe: this.#control,
         publicOps: controlOps,
-        admissionOps: [...d.facts.allKernelInputs(this.#o.blindHostMode).values()].map(admissionOpRef),
-        evidence: d.facts.evidenceList(),
+        admissionOps: [...(needAll ? d.facts.allKernelInputs(this.#o.blindHostMode) : all).values()].map(admissionOpRef),
+        evidence,
         pinnedFrontier: d.admission.pinnedFrontier,
         admitted: () => this.#admittedControl ??= this.newKernel({ blind: true }),
       })

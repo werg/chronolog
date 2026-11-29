@@ -129,7 +129,10 @@ describe('QuickJsSandbox ctx', () => {
       topics: ['t'], logId: 'ab'.repeat(32), operationId: opId,
     })
     const execution = await commitExecutionPartition(input().cas, {}, 'default', {
-      outcomes: { ['a'.repeat(64)]: receipt('a'.repeat(64), 'accepted'), ['b'.repeat(64)]: receipt('b'.repeat(64), 'rejected') },
+      ops: {
+        ['a'.repeat(64)]: { receipt: receipt('a'.repeat(64), 'accepted') },
+        ['b'.repeat(64)]: { receipt: receipt('b'.repeat(64), 'rejected') },
+      },
       topicHeads: { t: 'f'.repeat(64) },
     })
     const out = await value(sandbox, input({

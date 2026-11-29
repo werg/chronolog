@@ -325,6 +325,8 @@ export interface SessionAdmissionOptions {
   readonly replayCheckpoint: ReplayCheckpointCompiler
   /** Exact history retained by an adopted checkpoint, including after fact compaction. */
   readonly replayBase: () => ReplayCheckpointBase | null
+  /** True while the session rests on an unaudited provisional or administrator-trusted snapshot. */
+  readonly hasUnauditedSnapshot?: () => boolean
   /** Every held op as kernel input (public plus decrypted). */
   readonly inputs: () => ReadonlyMap<string, KernelOperationInput>
   readonly retained: (opId: string) => boolean
@@ -496,9 +498,9 @@ export class SessionAdmission {
       // full private state checkpoints are separate private CAS computations, never public evidence.
       const included = this.#admittedThrough(options.throughMs).filter(i => !privateLog || i.core.visibility === 'public')
       const base = this.#o.replayBase()
-      // A new signature must not turn a revocable administrator-trust shortcut into an
-      // independently admitted computation. A state audit permits fresh local compilation.
-      check(base?.verification !== 'administrator-trusted', 'CHECKPOINT_BASE_AUDIT_REQUIRED')
+      // A new signature must not turn a revocable administrator-trust shortcut (or provisional
+      // snapshot) into an independently admitted computation. A state audit permits fresh local compilation.
+      check(!this.#o.hasUnauditedSnapshot?.() && base?.verification !== 'administrator-trusted', 'CHECKPOINT_BASE_AUDIT_REQUIRED')
       const checkpoint = await this.#o.replayCheckpoint({
         inputs: included, scope: privateLog ? 'control' : 'state',
         evidence: this.#decision.verifiedEvidence, pinnedFrontier: this.#pinnedFrontier,

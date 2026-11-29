@@ -23,19 +23,19 @@ async function fixture(source = PROBE) {
   const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
   const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`
   const receipt = (opId: string, time: string, topics: string[]) => ({
-    outcome: 'accepted', code: null, stamp: { generation: 0, opId, author: AUTHOR, authorTimestampMs: time },
+    outcome: 'accepted' as const, code: null, stamp: { generation: 0, opId, author: AUTHOR, authorTimestampMs: time },
     topics, logId: LOG, operationId: opId,
   })
   const publicState = await commitExecutionPartition(cas, {}, 'public', {
-    outcomes: { [PUBLIC_OP]: receipt(PUBLIC_OP, '10', ['$admission']) },
+    ops: { [PUBLIC_OP]: { receipt: receipt(PUBLIC_OP, '10', ['$admission']) } },
     topicHeads: { $admission: PUBLIC_OP }, authorHeads: { [AUTHOR]: { generation: 0, opId: PUBLIC_OP, author: AUTHOR, authorTimestampMs: '10' } },
   })
   const own = await commitExecutionPartition(cas, publicState, 'default', {
-    outcomes: { [PRIVATE_OP]: receipt(PRIVATE_OP, '11', ['notes']) },
+    ops: { [PRIVATE_OP]: { receipt: receipt(PRIVATE_OP, '11', ['notes']) } },
     topicHeads: { notes: PRIVATE_OP }, authorHeads: { [AUTHOR]: { generation: 0, opId: PRIVATE_OP, author: AUTHOR, authorTimestampMs: '11' } },
   })
   const state = await commitExecutionPartition(cas, own, '3'.repeat(64), {
-    outcomes: { [OTHER_OP]: receipt(OTHER_OP, '12', ['elsewhere']) },
+    ops: { [OTHER_OP]: { receipt: receipt(OTHER_OP, '12', ['elsewhere']) } },
     topicHeads: { elsewhere: OTHER_OP }, authorHeads: { [AUTHOR]: { generation: 0, opId: OTHER_OP, author: AUTHOR, authorTimestampMs: '12' } },
   })
   const input = (overrides: Partial<ReducerInvocationInput> = {}): ReducerInvocationInput => ({
@@ -81,10 +81,10 @@ describe('state-backed reducer introspection', () => {
       return ctx.opOutcome('${PUBLIC_OP}') === 'accepted';
     } };`), [], 'public')}`
     const changed = await commitExecutionPartition(cas, state, 'public', {
-      outcomes: { [PUBLIC_OP]: {
+      ops: { [PUBLIC_OP]: { receipt: {
         outcome: 'rejected', code: 'changed', stamp: { generation: 0, opId: PUBLIC_OP, author: AUTHOR, authorTimestampMs: '10' },
         topics: ['$admission'], logId: LOG, operationId: PUBLIC_OP,
-      } },
+      } } },
     })
     const imports = { ...input().imports, 'app/nested': nested, 'app/admission': admission }
     const topicBindings = { notes: { module: 'app/nested' }, $admission: { module: 'app/admission' } }

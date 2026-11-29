@@ -25,7 +25,7 @@ import {
   type TopicUpdate,
 } from '@chronolog/protocol'
 import { check } from '@chronolog/authority'
-import { executionHandle, executionView, readExecutionReceipt, readExecutionValue, type KernelOperationInput } from '@chronolog/materializer'
+import { executionHandle, executionView, readExecutionHandle, readExecutionReceipt, type KernelOperationInput } from '@chronolog/materializer'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { ApplicationDevice } from './device.js'
 import type { FactStore } from './fact-store.js'
@@ -141,10 +141,9 @@ export class OperationAuthor {
     const existing = this.#facts.ownOpId(prepared.visibility, operationId)
     if (existing !== undefined) return { opId: existing, operationId, created: false }
     const handle = executionHandle(this.#logId, prepared.visibility, this.#device.identity.publicKey, operationId)
-    const settled = await readExecutionValue(this.#cas, executionView(this.#executionState(), prepared.group ?? 'public', this.#privateLog), 'handles', handle)
-    if (settled !== undefined) {
-      check(typeof settled === 'string' && /^[0-9a-f]{64}$/u.test(settled), 'EXECUTION_STATE_INVALID')
-      return { opId: settled, operationId, created: false }
+    const settled = await readExecutionHandle(this.#cas, executionView(this.#executionState(), prepared.group ?? 'public', this.#privateLog), handle)
+    if (settled?.opId !== undefined) {
+      return { opId: settled.opId, operationId, created: false }
     }
     const core = this.#core(prepared, operationId, await this.#timestamp(prepared, input.authorTimestampMs))
     const signed = await signOperationCore(core, this.#device.identity.privateKey)

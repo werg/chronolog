@@ -14,6 +14,8 @@ function validate(store, key, value) {
   if (typeof key !== 'string' || key.length === 0 || key.length > 4096 || [...key].some(c => c.charCodeAt(0) < 32)) error('BYTES_STORE_KEY_INVALID')
   if (value !== undefined && (!(value instanceof Uint8Array) || value.length > store.maxValue)) error('BYTES_STORE_VALUE_TOO_LARGE')
 }
+const EMPTY = new Uint8Array(0)
+const blob = value => value.byteLength === 0 ? EMPTY : value
 function reply(id, store, value, cause) {
   parentPort.postMessage({ id, value, used: store?.used ?? 0, ...(cause ? { error: { message: cause.message, code: cause.code } } : {}) })
 }
@@ -57,34 +59,22 @@ function run(store, method, args) {
     validate(store, args.key, args.value)
     const next = store.used - Number(store.size.get(args.key)?.bytes ?? 0) + args.value.length
     if (next > store.quota) error('BYTES_STORE_QUOTA_EXCEEDED')
-    store.put.run(args.key, args.value); store.used = next
+    store.put.run(args.key, blob(args.value)); store.used = next
     return undefined
   }
-  if (method === 'conditionalBatch') {
-    const { key, expected } = args.condition
-    validate(store, key)
-    if (expected !== null && !(expected instanceof Uint8Array)) error('BYTES_STORE_COMPARE_INVALID')
-    if (!Array.isArray(args.changes) || args.changes.length > 128) error('BYTES_STORE_BATCH_LIMIT')
-    const seen = new Set()
-    for (const change of args.changes) {
-      validate(store, change.key, change.value === null ? undefined : change.value)
-      if (seen.has(change.key)) error('BYTES_STORE_DUPLICATE_KEY')
-      seen.add(change.key)
-    }
+  if (method === 'compareAndSwap') {
+    validate(store, args.key, args.value)
+    if (args.expected !== null && !(args.expected instanceof Uint8Array)) error('BYTES_STORE_COMPARE_INVALID')
     db.exec('BEGIN IMMEDIATE')
     try {
-      const current = store.get.get(key)?.value ?? null
-      if (expected === null ? current !== null : current === null || expected.length !== current.length ||
-        !expected.every((byte, index) => byte === current[index])) {
+      const current = store.get.get(args.key)?.value ?? null
+      if (args.expected === null ? current !== null : current === null || args.expected.length !== current.length ||
+        !args.expected.every((byte, index) => byte === current[index])) {
         db.exec('ROLLBACK'); return false
       }
-      let next = store.used
-      for (const change of args.changes) next = next - Number(store.size.get(change.key)?.bytes ?? 0) + (change.value?.length ?? 0)
+      const next = store.used - (current?.length ?? 0) + args.value.length
       if (next > store.quota) error('BYTES_STORE_QUOTA_EXCEEDED')
-      for (const change of args.changes) {
-        if (change.value === null) store.remove.run(change.key)
-        else store.put.run(change.key, change.value)
-      }
+      store.put.run(args.key, blob(args.value))
       db.exec('COMMIT'); store.used = next
       return true
     } catch (cause) { try { db.exec('ROLLBACK') } catch {} throw cause }
@@ -98,7 +88,7 @@ function run(store, method, args) {
     if (next > store.quota) error('BYTES_STORE_QUOTA_EXCEEDED')
     db.exec('BEGIN IMMEDIATE')
     try {
-      for (const [k, v] of staged) store.put.run(k, v)
+      for (const [k, v] of staged) store.put.run(k, blob(v))
       db.exec('COMMIT')
       store.used = next
     } catch (cause) { try { db.exec('ROLLBACK') } catch {} throw cause }
@@ -131,7 +121,7 @@ function run(store, method, args) {
     if (!store.restoring) error('BYTES_STORE_RESTORE_NOT_STARTED')
     validate(store, args.key, args.value)
     if (store.restoredBytes + args.value.length > store.quota) error('BYTES_STORE_QUOTA_EXCEEDED')
-    try { store.insert.run(args.key, args.value) } catch (cause) {
+    try { store.insert.run(args.key, blob(args.value)) } catch (cause) {
       if (cause.errcode === 1555 || cause.code === 'SQLITE_CONSTRAINT_PRIMARYKEY' || /UNIQUE constraint failed|PRIMARY KEY/i.test(cause.message)) error('BYTES_STORE_DUPLICATE_KEY')
       throw cause
     }

@@ -6,9 +6,8 @@ import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
  *
  * Topic states are immutable and share unchanged subtrees with the states they were derived from
  * (the sandbox returns an untouched input subtree as the very same host object). Every container's
- * facts are cached by object identity, so a new state's facts cost only its new containers. Digest
- * computation also keeps a bounded shallow-value cache: reconstructed copies of the same immutable
- * state reuse the canonical hash without repeating CBOR encoding and hashing.
+ * facts are computed once and cached by object identity, so a new state's facts cost only its new
+ * containers:
  *
  * - `jsonShape`: node count and height (the `normalizeJsonValue` limits, checked compositionally),
  *   whether the tree is already in normalized form (sorted keys, plain data, no `-0`), and its
@@ -50,40 +49,7 @@ export interface JsonDigest {
 }
 
 const shapes = new WeakMap<object, JsonShape>()
-interface ContainerDigest {
-  readonly summary: JsonDigest
-  /** Private: a caller must never receive the memo's mutable hash bytes. */
-  readonly raw: Uint8Array
-}
-const digests = new WeakMap<object, ContainerDigest>()
-
-// Host-only work memo; neither its contents nor eviction affect hashes, sizes or VM fuel.
-// Keys distinguish primitive CBOR values from container references, including float wrappers.
-type DigestAtom = null | boolean | string | readonly ['integer', number] | readonly ['float', string] | readonly ['ref', string, number]
-const VALUE_DIGEST_MAX_ENTRIES = 4096
-const VALUE_DIGEST_MAX_BYTES = 4 * 1024 * 1024
-const VALUE_DIGEST_MAX_KEY_LENGTH = 32 * 1024
-const valueDigests = new Map<string, ContainerDigest>()
-let valueDigestBytes = 0
-
-function digestMemoWeight(key: string): number { return key.length * 2 + 256 }
-
-function findValueDigest(key: string): ContainerDigest | undefined {
-  const digest = valueDigests.get(key)
-  if (digest !== undefined) { valueDigests.delete(key); valueDigests.set(key, digest) }
-  return digest
-}
-
-function rememberValueDigest(key: string, digest: ContainerDigest): void {
-  if (key.length > VALUE_DIGEST_MAX_KEY_LENGTH) return
-  valueDigests.set(key, digest)
-  valueDigestBytes += digestMemoWeight(key)
-  while (valueDigests.size > VALUE_DIGEST_MAX_ENTRIES || valueDigestBytes > VALUE_DIGEST_MAX_BYTES) {
-    const oldest = valueDigests.keys().next().value!
-    valueDigests.delete(oldest)
-    valueDigestBytes -= digestMemoWeight(oldest)
-  }
-}
+const digests = new WeakMap<object, JsonDigest & { readonly raw: Uint8Array }>()
 
 const NULL_SHAPE: JsonShape = Object.freeze({ nodes: 1, height: 0, normalized: true, size: 4 })
 const ODD_PRIMITIVE: JsonShape = Object.freeze({ nodes: 1, height: 0, normalized: false, size: 4 })
@@ -190,62 +156,34 @@ function primitiveCbor(v: JsonValue): CborValue {
 export function jsonDigest(value: JsonValue): JsonDigest {
   if (value === null || typeof value !== 'object') {
     const bytes = encodeCanonicalCbor(primitiveCbor(value))
-    return Object.freeze({ hash: bytesToHex(hashDomainSync('topic', bytes)), bytes: bytes.length })
+    return { hash: bytesToHex(hashDomainSync('topic', bytes)), bytes: bytes.length }
   }
-  return containerDigest(value).summary
+  return containerDigest(value)
 }
 
-function containerDigest(value: Readonly<Record<string, JsonValue>> | readonly JsonValue[]): ContainerDigest {
+function containerDigest(value: Readonly<Record<string, JsonValue>> | readonly JsonValue[]): JsonDigest & { readonly raw: Uint8Array } {
   const cached = digests.get(value)
   if (cached !== undefined) return cached
   let childBytes = 0
   let links = 0
-  let keyTextLength = 0
-  const atoms: DigestAtom[] = []
   const child = (v: JsonValue): CborValue => {
-    if (v === null || typeof v !== 'object') {
-      const encoded = primitiveCbor(v)
-      if (typeof v === 'string') keyTextLength += v.length
-      atoms.push(typeof v === 'number' ? Number.isSafeInteger(v) ? ['integer', v] : ['float', JSON.stringify(v)] : v)
-      return encoded
-    }
+    if (v === null || typeof v !== 'object') return primitiveCbor(Object.is(v, -0) ? 0 : v)
     const d = containerDigest(v)
-    childBytes += d.summary.bytes
+    childBytes += d.bytes
     links++
-    keyTextLength += d.summary.hash.length
-    atoms.push(['ref', d.summary.hash, d.summary.bytes])
     return d.raw
   }
   let shallow: CborValue
-  let key: string | null
   if (Array.isArray(value)) {
     shallow = (value as readonly JsonValue[]).map(child)
-    // Sparse arrays must still reach the canonical encoder's rejection, never alias [null].
-    key = atoms.length === value.length && keyTextLength <= VALUE_DIGEST_MAX_KEY_LENGTH ? JSON.stringify(['array', atoms]) : null
   } else {
     const rec = value as Readonly<Record<string, JsonValue>>
-    const keys = Object.keys(rec)
     // The canonical encoder orders map keys itself.
-    shallow = new Map<CborMapKey, CborValue>(keys.map(k => {
-      keyTextLength += k.length
-      return [k, child(rec[k]!)] as const
-    }))
-    key = null
-    if (keyTextLength <= VALUE_DIGEST_MAX_KEY_LENGTH) {
-      const entries = keys.map((k, i) => [k, atoms[i]!] as const)
-      entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
-      key = JSON.stringify(['object', entries])
-    }
-  }
-  if (key !== null) {
-    const equivalent = findValueDigest(key)
-    if (equivalent !== undefined) { digests.set(value, equivalent); return equivalent }
+    shallow = new Map<CborMapKey, CborValue>(Object.keys(rec).map(k => [k, child(rec[k]!)] as const))
   }
   const encoded = encodeCanonicalCbor(shallow)
   const raw = hashDomainSync('topic', encoded)
-  const summary = Object.freeze({ hash: bytesToHex(raw), bytes: encoded.length - HASH_BSTR_BYTES * links + childBytes })
-  const digest = { summary, raw }
+  const digest = { hash: bytesToHex(raw), raw, bytes: encoded.length - HASH_BSTR_BYTES * links + childBytes }
   digests.set(value, digest)
-  if (key !== null) rememberValueDigest(key, digest)
   return digest
 }

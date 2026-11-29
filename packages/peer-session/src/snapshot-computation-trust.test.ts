@@ -44,7 +44,9 @@ async function fixture(scope: 'state' | 'control', snapshotTrust: 'verify' | 'ad
     await (await source.admitMember({ publicKey: added.identity.publicKey, wrapKey: added.wrap.publicKey, reader: true, writer: false, authorTimestampMs: 1000n })).materialized()
   }
   await (await source.command('set', { key: 'note', value: 7 }, { authorTimestampMs: 2000n })).materialized()
-  const bundle = (scope === 'state' ? await source.exportMaterializedSnapshot() : await source.exportControlSnapshot())!
+  const bundle = (scope === 'state'
+    ? await source.exportMaterializedSnapshot({ includeDerivation: true })
+    : await source.exportControlSnapshot({ includeDerivation: true }))!
   const facts = scope === 'state' ? await source.exportFacts() : await source.exportPublicControlFacts()
   const mergedFacts = { publicOps: facts.publicOps, encryptedEnvelopes: [], casNodes: facts.casNodes, retentions: [], evidence: [] }
   return { scope, privateLog, created, author, writer, visitor, otherAdmin, source, open, bundle, facts: mergedFacts }
@@ -90,7 +92,7 @@ describe('snapshot computation trust boundaries', () => {
     await expect.poll(() => scope === 'state' ? victim.snapshotProvisional : victim.controlSnapshot !== null).toBe(false)
     expect(victim.rejectedSnapshots).toBe(0) // Its application state was correct; only its computation metadata was forged.
     if (scope === 'control') {
-      const fresh = (await victim.exportControlSnapshot())!
+      const fresh = (await victim.exportControlSnapshot({ includeDerivation: true }))!
       const derivation = (await readSnapshotBundleHeader(fresh, victim.logId))!.derivation!
       await verifyComputation(victim, derivation)
       expect(decodeDerivationNode((await victim.cas.get(parseCasRef(derivation.drvRef)))!.bytes).inputs.base).toBeUndefined()
@@ -106,7 +108,7 @@ describe('snapshot computation trust boundaries', () => {
       await verifyComputation(reopened, checkpoint.derivation)
       expect(decodeDerivationNode((await reopened.cas.get(parseCasRef(checkpoint.derivation.drvRef)))!.bytes).inputs.base).toBeUndefined()
     } else {
-      const fresh = (await reopened.exportControlSnapshot())!
+      const fresh = (await reopened.exportControlSnapshot({ includeDerivation: true }))!
       await verifyComputation(reopened, (await readSnapshotBundleHeader(fresh, reopened.logId))!.derivation!)
     }
   })
@@ -147,7 +149,9 @@ describe('snapshot computation trust boundaries', () => {
     await afterRevocation.mergeFacts(scope === 'state' ? await admin.exportFacts() : { publicOps: all.publicOps, encryptedEnvelopes: [], casNodes: all.casNodes, retentions: [], evidence: [] })
     await expect.poll(() => scope === 'state' ? afterRevocation.snapshotProvisional : afterRevocation.controlSnapshot !== null).toBe(false)
     expect(afterRevocation.isAdministrator(f.author.identity.publicKey)).toBe(false)
-    const fresh = (scope === 'state' ? await afterRevocation.exportMaterializedSnapshot() : await afterRevocation.exportControlSnapshot())!
+    const fresh = (scope === 'state'
+      ? await afterRevocation.exportMaterializedSnapshot({ includeDerivation: true })
+      : await afterRevocation.exportControlSnapshot({ includeDerivation: true }))!
     expect(fresh).not.toBeNull()
     const derivation = (await readSnapshotBundleHeader(fresh, afterRevocation.logId))!.derivation!
     await verifyComputation(afterRevocation, derivation)

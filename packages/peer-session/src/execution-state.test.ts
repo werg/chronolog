@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { MessageChannel } from 'node:worker_threads'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { decodeSignedOperation } from '@chronolog/protocol'
 import { MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { createLogGenesis } from './genesis.js'
@@ -47,10 +46,10 @@ describe('checkpoint-only session execution', () => {
     expect((await rejected.materialized()).outcome).toBe('rejected')
     const checkpoint = await source.checkpoint()
     const executionNodes = await source.exportCasNodes(Object.values(checkpoint.snapshot.executionState).map(parseCasRef), false, { subgraph: true })
-    const bundle = (await source.exportMaterializedSnapshot({ includeReachableCas: false }))!
+    const bundle = (await source.exportMaterializedSnapshot({ includeReachableCas: false, includeDerivation: true }))!
     const base = (await readSnapshotBundleHeader(bundle, source.logId))!.derivation!
     const provenanceNodes = await source.exportCasNodes([parseCasRef(base.drvRef), parseCasRef(base.outputRef)], false, { subgraph: true })
-    const oldCoreBytes = (await source.exportFacts()).publicOps.map(bytes => utf8(bytesToHex(decodeSignedOperation(bytes).coreBytes)))
+    const oldCoreBytes = (await source.exportFacts()).publicOps.map(bytes => decodeSignedOperation(bytes).coreBytes)
     // Retain the exact history index and recipe, while deliberately withholding the old signed
     // bodies. State transitions, new checkpoints and forks must not load those audit-only bytes.
     const withheld = new Set(provenanceNodes.filter(node => oldCoreBytes.some(body => Buffer.from(node.bytes).includes(Buffer.from(body)))).map(node => node.hash))

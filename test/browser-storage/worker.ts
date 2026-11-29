@@ -79,30 +79,6 @@ async function idbCompareAndSwap(name: string): Promise<void> {
     check((await a.get('index'))?.[0] === 7, 'CAS returns no mutable storage alias')
   } finally { await a.close(); await b.close() }
 }
-async function idbConditionalBatch(name: string): Promise<void> {
-  const a = await IndexedDbBytesStore.open(name), b = await IndexedDbBytesStore.open(name)
-  try {
-    await a.put('obsolete', Uint8Array.of(4))
-    const results = await Promise.all([a, b].map((store, index) => store.conditionalBatch(
-      { key: 'revision', expected: null }, [
-        { key: 'revision', value: Uint8Array.of(index) }, { key: 'obsolete', value: null },
-        { key: 'body/' + index, value: Uint8Array.of(index, 7) },
-      ], { durability: 'strict' },
-    )))
-    check(results.filter(Boolean).length === 1, 'conditional batch has one winner across connections')
-    const winner = results.indexOf(true), seq = await a.latestChangeSeq()
-    check(await b.get('obsolete') === null, 'conditional batch removes obsolete bytes')
-    check((await b.get('body/' + winner))?.[1] === 7, 'conditional batch retains winning body')
-    check(await b.get('body/' + (1 - winner)) === null, 'failed conditional batch publishes no body')
-    check(!await a.conditionalBatch({ key: 'revision', expected: null }, [
-      { key: 'body/' + winner, value: null }, { key: 'wrong', value: Uint8Array.of(9) },
-    ]), 'stale batch comparison fails')
-    check(await b.latestChangeSeq() === seq, 'stale batch changes no changelog')
-    check(await a.conditionalBatch({ key: 'revision', expected: Uint8Array.of(winner) }, [
-      { key: 'revision', value: Uint8Array.of(2) }, { key: 'committed', value: Uint8Array.of(7, 8) },
-    ], { durability: 'strict' }), 'strict conditional batch commits references together')
-  } finally { await a.close(); await b.close() }
-}
 async function idbConformance(name: string): Promise<void> {
   let store = await IndexedDbBytesStore.open(name)
   check((await store.entries()).length === 0, 'empty IDB enumeration')
@@ -198,7 +174,6 @@ async function run(name: string): Promise<{ id: string; storageId: string; backe
 
   await idbConformance(name + '-conformance')
   await idbCompareAndSwap(name + '-cas')
-  await idbConditionalBatch(name + '-batch')
   await wipeProfile(name + '-wipe')
   return { id: device.identity.publicKey, storageId: device.storageId, backend: report.events.backend }
 }
@@ -211,11 +186,6 @@ async function resume(name: string): Promise<{ id: string; storageId: string }> 
     const value = await swapped.get('index')
     check(value?.[0] === 7 && value[1] === 8, 'strict CAS survives browser restart')
   } finally { await swapped.close() }
-  const batched = await IndexedDbBytesStore.open(name + '-batch')
-  try {
-    check((await batched.get('revision'))?.[0] === 2 && (await batched.get('committed'))?.[1] === 8, 'strict conditional batch survives browser restart')
-    check(await batched.get('obsolete') === null, 'strict batch deletion survives browser restart')
-  } finally { await batched.close() }
   const result = { id: device.identity.publicKey, storageId: device.storageId }
   await device.close()
   return result

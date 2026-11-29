@@ -7,7 +7,7 @@ import {
   type ComputationResult, type LogGenesis, type OperationCore, type SignedOperation,
 } from '@chronolog/protocol'
 import {
-  casRef, ContentAddressedStore, decodeDerivationNode, lookupSharedPath, MemoryBytesStore,
+  casRef, ContentAddressedStore, decodeDerivationNode, MemoryBytesStore,
   parseCasRef, putBlobDag, putDerivationNode,
 } from '@chronolog/records'
 import { branchStateHash } from './branch-bootstrap.js'
@@ -61,10 +61,15 @@ function base(checkpoint: ReplayCheckpoint): ReplayCheckpointBase {
 
 async function removeSignedBody(cas: ContentAddressedStore, checkpoint: ReplayCheckpoint, opId: string): Promise<void> {
   const index = await readReplayHistoryIndex(cas, checkpoint.historyRef)
-  const value = await lookupSharedPath(cas, index.operationsRef, [opId, 'signed', 'coreBytes'])
-  expect(value).toBeDefined()
-  await cas.deleteNodes([parseCasRef(value!.ref)], 'public')
-  await cas.deleteNodes([parseCasRef(value!.ref)], 'private')
+  let h = 0x811c9dc5
+  for (let i = 0; i < opId.length; i++) { h ^= opId.charCodeAt(i); h = Math.imul(h, 0x01000193) }
+  const bucketHash = index.buckets[(h >>> 0) % 256]
+  expect(bucketHash).not.toBeNull()
+  const bucketNode = await cas.get(bucketHash!)
+  expect(bucketNode).not.toBeNull()
+  // Delete every signed-op body node linked by this bucket so readReplayHistory fails while headers remain readable.
+  await cas.deleteNodes(bucketNode!.links, 'public')
+  await cas.deleteNodes(bucketNode!.links, 'private')
 }
 
 async function evaluate(cas: ContentAddressedStore, computation: ComputationResult, trustedReplayBases: readonly ComputationResult[] = [], partition: 'public' | 'private' = 'public') {

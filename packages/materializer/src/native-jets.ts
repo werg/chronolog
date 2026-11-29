@@ -2,11 +2,11 @@
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { verifyEd25519Sync } from '@chronolog/crypto'
 import { canonicalEventPayload, isControlTopic, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
-import { SharedValueMissingDependencyError, tryParseCasRef, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { tryParseCasRef, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { jsonShape, normalizeShared, withinJsonLimits, adoptJsonShape, entrySize } from './json-tree.js'
 import { HOST_BYTES_PER_FUEL, HOST_CALL_FUEL, ReducerStuckError, hostBytesFuel } from './wasm-sandbox.js'
 import { STD_JETS } from './std/jets.generated.js'
-import { executionAuthorHead, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
+import { executionAuthorHead, ExecutionMissingDependencyError, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
 
 /**
  * Native jets: the standard control modules (`chronolog/admission`, `chronolog/groups`, ...) run as
@@ -211,6 +211,7 @@ export interface JetCallInput {
   readonly cas: ContentAddressedStore
   readonly casPartition: CasPartition
   readonly readOnly: boolean
+  readonly onCasRead?: (hash: string) => void
 }
 
 export interface JetHost {
@@ -275,10 +276,9 @@ export function runJet(
   const executionState = (readPartition === 'public' || input.publicOnly) && input.executionState !== null
     ? { partitions: input.executionState.partitions.filter(partition => partition.id === 'public') }
     : input.executionState
-  const executionReadOptions = { onRead: (bytes: number): void => { account?.addExact(hostBytesFuel(bytes)) } }
   const readExecution = <T>(read: () => T): T => {
     try { return read() } catch (error) {
-      if (error instanceof SharedValueMissingDependencyError) return host.missing(error.hash)
+      if (error instanceof ExecutionMissingDependencyError) return host.missing(error.hash)
       throw error
     }
   }
@@ -291,6 +291,7 @@ export function runJet(
       if (!/^[0-9a-f]{64}$/u.test(hash)) throw new NativeBail('cas_hash')
       const node = input.cas.getSync(hash, readPartition)
       if (node === null) host.missing(hash)
+      input.onCasRead?.(hash)
       hostCall(node.bytes.byteLength)
       return JSON.stringify({ bytesHex: bytesToHex(node.bytes), links: node.links })
     },
@@ -381,17 +382,17 @@ export function runJet(
     mountQuery: (): never => { throw new NativeBail('mount_query') },
     opOutcome: (opId: unknown): string | null => {
       member()
-      return readExecution(() => executionReceipt(input.cas, executionState, String(opId), executionReadOptions)?.outcome ?? null)
+      return readExecution(() => executionReceipt(input.cas, executionState, String(opId))?.outcome ?? null)
     },
     topicLastOpId: (name: unknown): string | null => {
       member()
       const topic = String(name)
-      return input.publicOnly && !isControlTopic(topic) ? null : readExecution(() => executionTopicHead(input.cas, executionState, topic, executionReadOptions))
+      return input.publicOnly && !isControlTopic(topic) ? null : readExecution(() => executionTopicHead(input.cas, executionState, topic))
     },
     authorLastOpId: (author?: unknown): string | null => {
       member()
       const key = author === undefined ? (tx?.author ?? '') : String(author)
-      return key.length > 0 ? readExecution(() => executionAuthorHead(input.cas, executionState, key, executionReadOptions)?.opId ?? null) : null
+      return key.length > 0 ? readExecution(() => executionAuthorHead(input.cas, executionState, key)?.opId ?? null) : null
     },
     config,
   })

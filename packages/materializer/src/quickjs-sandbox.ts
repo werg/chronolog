@@ -23,7 +23,6 @@ import {
   parseCasRef,
   readBlobDagSync,
   resolvePackageRelativePath,
-  SharedValueMissingDependencyError,
   tryDecodePackageNode,
   tryParseCasRef,
   type CasPartition,
@@ -46,7 +45,7 @@ import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { finishUpperBound, JetAccount, NativeBail, runJet, selectJet, type JetHost, type StdJet } from './native-jets.js'
 import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
-import { executionAuthorHead, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
+import { executionAuthorHead, ExecutionMissingDependencyError, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
 
 export const QUICKJS_RUNTIME_ID = 'quickjs-ng@0.32.0'
 export const CRYPTO_BUILTIN_ID = 'crypto@2'
@@ -315,6 +314,8 @@ export interface ReducerInvocationInput {
   readonly config?: JsonValue
   readonly cas: ContentAddressedStore
   readonly casPartition: CasPartition
+  /** Optional observer for explicit `chronolog:cas.get()` reads (for GC/replay pinning). */
+  readonly onCasRead?: (hash: string) => void
   readonly readOnly: boolean
   readonly maxMemoryBytes: number
   /** Deterministic fuel budget (genesis `limits.maxFuel`), shared by nested calls and host bridges. */
@@ -1183,15 +1184,14 @@ export class QuickJsSandbox {
       : input.executionState
     const readExecution = <T>(read: () => T): T => {
       try { return read() } catch (error) {
-        if (error instanceof SharedValueMissingDependencyError) return tripMissing(error.hash, 'cas')
+        if (error instanceof ExecutionMissingDependencyError) return tripMissing(error.hash, 'cas')
         throw error
       }
     }
-    const executionReadOptions = { onRead: chargeBytes }
-    const opOutcome = (opId: string): 'accepted' | 'rejected' | null => readExecution(() => executionReceipt(input.cas, executionState, opId, executionReadOptions)?.outcome ?? null)
+    const opOutcome = (opId: string): 'accepted' | 'rejected' | null => readExecution(() => executionReceipt(input.cas, executionState, opId)?.outcome ?? null)
     const topicLastOpId = (topic: string): string | null => input.publicOnly && !isControlTopic(topic)
-      ? null : readExecution(() => executionTopicHead(input.cas, executionState, topic, executionReadOptions))
-    const authorLastOpId = (author: string): string | null => readExecution(() => executionAuthorHead(input.cas, executionState, author, executionReadOptions)?.opId ?? null)
+      ? null : readExecution(() => executionTopicHead(input.cas, executionState, topic))
+    const authorLastOpId = (author: string): string | null => readExecution(() => executionAuthorHead(input.cas, executionState, author)?.opId ?? null)
     const inspectModule = (hash: string): DecodedCasModule => {
       modules.add(hash)
       return this.#inspectCasModuleSync(hash, input.cas, readPartition, h => tripMissing(h, 'module'))
@@ -1601,6 +1601,7 @@ export class QuickJsSandbox {
             tripMissing(hash, 'cas')
             return ctx.undefined
           }
+          input.onCasRead?.(hash)
           chargeBytes(node.bytes.byteLength)
           return ctx.newString(JSON.stringify({ bytesHex: bytesToHex(node.bytes), links: node.links }))
         })

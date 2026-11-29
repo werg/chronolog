@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from './bytes-store.js'
-import { ContentAddressedStore, encodeCasNode, prepareCasNode } from './cas.js'
+import { ContentAddressedStore, computeCasHash, encodeCasNode } from './cas.js'
 
 describe('partial persisted CAS indexes', () => {
   it('faults unlisted descendants within their partition and lists untouched nodes before GC', async () => {
@@ -25,20 +25,21 @@ describe('partial persisted CAS indexes', () => {
     expect(cas.getSync(privateLeaf, 'public')).toBeNull()
   })
 
-  it.each([false, true])('never publishes corrupt prefetched nodes as durable prepared writes (staged=%s)', async staged => {
+  it.each([false, true])('never publishes corrupt prefetched nodes as durable writes (staged=%s)', async staged => {
     const store = new MemoryBytesStore(), writer = new ContentAddressedStore({ store })
-    const child = prepareCasNode(utf8('verified child'))
-    const root = await writer.put(utf8('root'), [child.hash], 'private')
-    await store.put(`cas/priv/${child.hash}`, encodeCasNode(utf8('different content')))
+    const childBytes = utf8('verified child')
+    const childHash = computeCasHash(childBytes, [])
+    const root = await writer.put(utf8('root'), [childHash], 'private')
+    await store.put(`cas/priv/${childHash}`, encodeCasNode(utf8('different content')))
     const cas = new ContentAddressedStore({ store })
     cas.markPartial()
-    await expect(cas.ensureLoaded(root, 'private')).rejects.toThrow(`CAS_CORRUPT: ${child.hash}`)
-    expect(cas.hasSync(child.hash, 'private')).toBe(false)
+    await expect(cas.ensureLoaded(root, 'private')).rejects.toThrow(`CAS_CORRUPT: ${childHash}`)
+    expect(cas.hasSync(childHash, 'private')).toBe(false)
     if (staged) cas.beginBatch()
-    await cas.putPrepared(child, 'private', { staged })
+    await cas.put(childBytes, [], 'private', { staged })
     if (staged) await cas.flushBatch()
     const reopened = new ContentAddressedStore({ store })
-    expect((await reopened.get(child.hash, 'private'))?.bytes).toEqual(utf8('verified child'))
-    expect(await reopened.get(child.hash, 'public')).toBeNull()
+    expect((await reopened.get(childHash, 'private'))?.bytes).toEqual(childBytes)
+    expect(await reopened.get(childHash, 'public')).toBeNull()
   })
 })
