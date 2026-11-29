@@ -116,11 +116,13 @@ describe('snapshotTrust: administrators', () => {
     expect(await victim.importMaterializedSnapshot(honest)).toBe(true)
     expect(victim.snapshotProvisional).toBe(false)
     expect(victim.snapshotTrusted).toBe(true)
+    expect(victim.status.snapshot).toBe('trusted')
     expect(await victim.exportMaterializedSnapshot()).not.toBeNull()
     await victim.mergeFacts({ ...facts, casNodes: [], retentions: [] })
     expect(victim.snapshotTrusted).toBe(true) // no settlement replay ran
     expect(await victim.auditSnapshot()).toBe('confirmed')
     expect(victim.snapshotTrusted).toBe(false)
+    expect(victim.status.snapshot).toBeUndefined()
 
     // An administrator can forge state (including other authors' content) — the trade-off; the audit detects it.
     const forged = await bundle(a, false)

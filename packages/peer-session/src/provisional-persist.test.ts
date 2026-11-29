@@ -89,6 +89,7 @@ describe('persisted provisional application snapshot', () => {
     const first = await open(visitor, store)
     expect(await first.importMaterializedSnapshot(await bundle(true))).toBe(true)
     expect(first.snapshotProvisional).toBe(true)
+    expect(first.status.snapshot).toBe('provisional')
     const key = storedKey(first)
     await first.close()
     expect(await stored(store, key)).toBe(true)
@@ -102,6 +103,7 @@ describe('persisted provisional application snapshot', () => {
     // Every covered op arrives: the background replay settles the frontier and the bundle is dropped.
     await second.mergeFacts({ ...facts, casNodes: [], retentions: [] })
     await expect.poll(() => second.snapshotProvisional).toBe(false)
+    expect(second.status.snapshot).toBeUndefined()
     expect(second.revision().stateRoot).toBe(source.revision().stateRoot)
     await second.close()
     expect(await stored(store, key)).toBe(false)
@@ -133,5 +135,69 @@ describe('persisted provisional application snapshot', () => {
     const third = await open(visitor, store)
     expect(third.snapshotProvisional).toBe(false)
     expect(third.revision().stateRoot).toBe(source.revision().stateRoot)
+  })
+
+  it('on a private log, waits on reload for the default key, then re-adopts and settles', async () => {
+    const [a, b, c] = await Promise.all([member(), member(), member()])
+    const created = await createLogGenesis({
+      creator: { publicKey: a.identity.publicKey, wrapKey: a.wrap.publicKey, reader: true, writer: true, administrator: true },
+      members: [{ publicKey: b.identity.publicKey, wrapKey: b.wrap.publicKey, reader: true, writer: true }],
+      privateLog: true,
+      imports: { 'app/kv': KV },
+      topics: { kv: { module: 'app/kv', initialState: {} } },
+    })
+    const open = async (m: Member, store: MemoryBytesStore, epochKeys?: Map<number, Uint8Array>): Promise<ApplicationSession> => {
+      const session = await createApplicationSession({
+        device: await openApplicationDevice({ store, create: true, managedSigner: m.identity, managedWrapKey: m.wrap }),
+        genesis: created.genesisBytes, casNodes: created.casNodes, ...(epochKeys === undefined ? {} : { epochKeys }),
+      })
+      closes.push(() => session.close())
+      return session
+    }
+    const source = await open(a, new MemoryBytesStore(), new Map([[0, created.epoch0Key!]]))
+    for (let i = 0; i < 6; i++) await (await source.command('set', { key: `k${i % 3}`, value: i }, { authorTimestampMs: BigInt(1_000 + i) })).materialized()
+    // c is admitted after genesis: its lockbox exists only in a later public $keys op.
+    await (await source.admitMember({ publicKey: c.identity.publicKey, wrapKey: c.wrap.publicKey, reader: true, writer: true, authorTimestampMs: 2_000n })).materialized()
+    // The same state resealed by writer b without evidence: provisional for c.
+    const key = (epoch: number): Uint8Array | undefined => source.epochKey(epoch) ?? undefined
+    const opened = (await openSnapshotBundle((await source.exportMaterializedSnapshot())!, source.logId, true, key))!
+    const bytes = await encodeSnapshotBundle({
+      logId: source.logId, cache: opened.cache, casNodes: opened.casNodes, partitions: opened.header.partitions,
+      envelopes: opened.header.envelopes, evidence: [], sealer: b.identity,
+      encryption: { epoch: opened.header.epoch, key: key(opened.header.epoch)! },
+    })
+    const control = await source.exportPublicControlFacts()
+    const facts = await source.exportFacts()
+    const controlOnly = { publicOps: control.publicOps, encryptedEnvelopes: [], casNodes: control.casNodes, retentions: [], evidence: [] }
+
+    // First visit: c learns its key from the control facts and adopts the bundle provisionally.
+    const firstStore = new MemoryBytesStore()
+    const first = await open(c, firstStore)
+    await first.mergeFacts(controlOnly)
+    expect(await first.importMaterializedSnapshot(bytes)).toBe(true)
+    expect(first.snapshotProvisional).toBe(true)
+    const storeKey = `v2/${first.logId}/provisional-snapshot`
+    await first.close()
+
+    // Reload on a store holding only the stored bundle: it cannot open until the key arrives.
+    const store = new MemoryBytesStore()
+    await store.put(storeKey, (await firstStore.get(storeKey))!)
+    const second = await open(c, store)
+    expect(second.snapshotProvisional).toBe(false)
+    expect(second.status.snapshot).toBeUndefined()
+    expect(((await store.get(storeKey))?.length ?? 0) > 0).toBe(true)
+    await second.mergeFacts(controlOnly)
+    await expect.poll(() => second.snapshotProvisional).toBe(true)
+    expect(second.status.snapshot).toBe('provisional')
+    expect(second.revision().stateRoot).toBe(source.revision().stateRoot)
+    expect((await second.query('kv', { key: 'k1' })).value).toBe(4)
+
+    // Every covered op arrives: the frontier settles and the stored bundle is dropped.
+    await second.mergeFacts({ ...facts, casNodes: [], retentions: [] })
+    await expect.poll(() => second.snapshotProvisional).toBe(false)
+    expect(second.revision().stateRoot).toBe(source.revision().stateRoot)
+    expect(second.rejectedSnapshots).toBe(0)
+    await second.close()
+    expect(((await store.get(storeKey))?.length ?? 0) > 0).toBe(false)
   })
 })

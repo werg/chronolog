@@ -94,6 +94,14 @@ export interface SessionStatus {
   /** True while the state rests on a bundle trusted without replay (`snapshotTrust: 'administrators'`). */
   readonly snapshotTrusted?: boolean
   /**
+   * How the application state rests on an adopted snapshot bundle (`importMaterializedSnapshot`,
+   * a host-cached or re-staged bundle): `provisional` (another device's bundle under
+   * `snapshotTrust: 'verify'`, serving reads while a background replay verifies it) or `trusted`
+   * (an administrator's bundle under `snapshotTrust: 'administrators'`, no replay). Absent when the
+   * state is this replica's own or verified.
+   */
+  readonly snapshot?: 'provisional' | 'trusted'
+  /**
    * How the control state rests on an adopted control bundle (`session.importControlSnapshot`):
    * `provisional` (reads only; access decisions still come from this replica's own control
    * replay, which verifies the bundle in the background) or `trusted` (an administrator's bundle

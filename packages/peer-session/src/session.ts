@@ -489,6 +489,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       materializationError: this.#materializationError,
       ...(this.#snapshots.rejections.length > 0 ? { snapshotRejections: this.#snapshots.rejections } : {}),
       snapshotTrusted: this.#snapshots.trusted,
+      ...(this.#snapshots.provisional ? { snapshot: 'provisional' as const } : this.#snapshots.trusted ? { snapshot: 'trusted' as const } : {}),
       ...(this.#controlSnapshots.state === null ? {} : { controlSnapshot: this.#controlSnapshots.state }),
       ...(this.#statusExtensions.size > 0 ? { extensions: Object.freeze(Object.fromEntries(this.#statusExtensions)) } : {}),
     })
