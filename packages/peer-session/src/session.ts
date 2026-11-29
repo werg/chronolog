@@ -1025,10 +1025,32 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   // ---- observers ----
 
+  #emittingStatus = false
+  #statusAgain = false
+
+  /**
+   * Hand every status listener the current status. Re-entry safe: a listener that changes the
+   * status synchronously (`setStatusExtension`) does not start a nested notice, which would hand
+   * the listeners after it the newer status and then the older outer one. It marks the running
+   * notice stale instead, and the notice runs again with a fresh status, so the last status every
+   * listener received is the latest. Passes are capped, so a listener that changes the status on
+   * every notice cannot loop forever.
+   */
   #emitStatus(): void {
-    const snap = this.status
-    for (const listener of this.#statusListeners) {
-      try { listener(snap) } catch { /* isolate observer */ }
+    if (this.#emittingStatus) { this.#statusAgain = true; return }
+    this.#emittingStatus = true
+    try {
+      for (let pass = 0; pass < 32; pass++) {
+        this.#statusAgain = false
+        const snap = this.status
+        for (const listener of [...this.#statusListeners]) {
+          try { listener(snap) } catch { /* isolate observer */ }
+        }
+        if (!this.#statusAgain) break
+      }
+    } finally {
+      this.#emittingStatus = false
+      this.#statusAgain = false
     }
   }
 
