@@ -559,8 +559,12 @@ async function loadSeenOpsSet(cas: ContentAddressedStore, root: string): Promise
     if (!Array.isArray(raw) || raw.length !== 2 || raw[0] !== SEEN_ROOT_TAG || !Array.isArray(raw[1]) || raw[1].length !== SEEN_BUCKETS) return null
     const hashes = raw[1].filter((h): h is string => typeof h === 'string')
     if (hashes.length !== SEEN_BUCKETS) return null
-    for (const hash of new Set(hashes)) {
-      if (!cas.hasSync(hash, 'any') && await cas.get(hash, 'any') === null) return null
+    // A partial CAS index (warm open: nodes unlisted) would turn this presence check into 256
+    // reads; buckets are content-addressed and read when an op first touches them anyway.
+    if (!cas.partial) {
+      for (const hash of new Set(hashes)) {
+        if (!cas.hasSync(hash, 'any') && await cas.get(hash, 'any') === null) return null
+      }
     }
     return new SeenSet({ cas, baseHashes: hashes })
   } catch {

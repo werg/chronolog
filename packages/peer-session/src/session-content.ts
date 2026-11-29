@@ -71,6 +71,7 @@ export class SessionContent {
   async exportKnown(partitions: readonly CasPartition[], options: { readonly skipStandard?: boolean } = {}): Promise<SessionCasNode[]> {
     const out: SessionCasNode[] = []
     const standard = options.skipStandard === true ? standardModuleHashes() : null
+    await this.#o.cas.indexAll()
     for (const partition of partitions) {
       for (const hash of this.#o.cas.listKnownHashes(partition)) {
         if (standard?.has(hash)) continue // every replica and host seeds the audited standard modules itself

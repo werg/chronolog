@@ -120,8 +120,9 @@ export default {
 `
 
 /** The same store, recording every key whose value is read. */
-function recording(store: MemoryBytesStore): { store: BytesStore; reads: string[] } {
+function recording(store: MemoryBytesStore): { store: BytesStore; reads: string[]; listed: string[] } {
   const reads: string[] = []
+  const listed: string[] = []
   const wrapped: BytesStore = {
     get: async key => { const v = await store.get(key); if (v !== null) reads.push(key); return v },
     getMany: async keys => { const vs = await Promise.all(keys.map(k => store.get(k))); keys.forEach((k, i) => { if (vs[i] !== null) reads.push(k) }); return vs },
@@ -129,11 +130,11 @@ function recording(store: MemoryBytesStore): { store: BytesStore; reads: string[
     putMany: entries => store.putMany(entries),
     delete: k => store.delete(k),
     deleteMany: ks => store.deleteMany(ks),
-    keys: prefix => store.keys(prefix),
+    keys: async prefix => { const keys = await store.keys(prefix); listed.push(...keys); return keys },
     latestChangeSeq: () => store.latestChangeSeq(),
     readChangesSince: seq => store.readChangesSince(seq),
   }
-  return { store: wrapped, reads }
+  return { store: wrapped, reads, listed }
 }
 
 const factKey = (key: string): boolean => /\/(enc-env|public-op)\//u.test(key)
@@ -185,10 +186,12 @@ describe('warm open reads keys, not history', () => {
   for (const privateLog of [true, false]) {
     it(`holds the ${privateLog ? 'envelopes' : 'public ops'} and CAS nodes the cache folded without reading them, and reads them on use`, async () => {
       const { a, b, open, write, storeA, sb, first, peerOp, exported, digest } = await setup(privateLog)
-      const { store, reads } = recording(storeA)
+      const { store, reads, listed } = recording(storeA)
       resetPerfCounters()
       const reopened = await open(store, a)
       expect(reopened.revision().digest).toBe(digest)
+      // Only the log's own keys are listed: CAS nodes are read on first use, never enumerated.
+      expect(listed.filter(k => !k.startsWith('v2/'))).toEqual([])
       // History is never read: no op, no envelope, and only the CAS nodes opening itself runs on
       // (the modules of the calls it makes, a root or two), whatever the history length.
       expect(reads.filter(factKey)).toEqual([])

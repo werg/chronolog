@@ -40,7 +40,7 @@ import { ApplicationContent } from './content.js'
 import type { ApplicationDevice } from './device.js'
 import { describeApplication, type ApplicationDefinition } from './definition.js'
 import type { FactIdSet } from './reconcile.js'
-import { standardModuleHashes } from './standard-modules.js'
+import { standardModuleHashes, standardModulesDigest } from './standard-modules.js'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
 import type { KeysPolicy } from './genesis.js'
 import { decodeFactHeads, FACT_HEADS_KEY, FactStore } from './fact-store.js'
@@ -411,7 +411,22 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     // Warm open reads keys, not history: CAS nodes are indexed from their keys (read on first
     // use), and facts the sealed local cache folded are held from their keys too (see #hydrate).
     // A store that cannot list keys is scanned once with its values.
-    const stored = await readStoreKeysOrEntries(options.store)
+    // A device that has opened this log before (its sealed local cache is listed under the log's
+    // prefix) lists only the log's keys: CAS nodes stay unlisted and are read on first use
+    // (`markPartial`), so the listing does not grow with the CAS.
+    const knownLogId = options.genesis !== undefined
+      ? bytesToHex(genesisLogId(options.genesis instanceof Uint8Array ? options.genesis : encodeLogGenesis(options.genesis)))
+      : options.logId
+    let stored: readonly StoredItem[] | null = null
+    if (knownLogId !== undefined && options.store.keys !== undefined) {
+      const logKeys = await options.store.keys(`v2/${knownLogId}/`)
+      if (logKeys.includes(`v2/${knownLogId}/materialized-cache`)) {
+        stored = logKeys.map(key => ({ key }))
+        cas.markPartial()
+      }
+    }
+    stored ??= await readStoreKeysOrEntries(options.store)
+    perfCount('session.open.listed', stored.length)
     const logItems: StoredItem[] = []
     let discoveredGenesisKey: string | null = null
     for (const item of stored) {
@@ -428,10 +443,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       await cas.putManyVerified(options.casNodes)
     }
     // The audited standard modules are part of every replica; peers never ship them (sync v3).
-    const missingStandard = Object.values(STANDARD_MODULE_SOURCES)
-      .map(src => utf8(src))
-      .filter(bytes => !cas.hasSync(computeCasHash(bytes, []), 'public'))
-    for (const bytes of missingStandard) await cas.put(bytes, [], 'public')
+    // A marker key names the set seeded, so a warm open (CAS unlisted) need not probe each node.
+    const standardMarker = knownLogId === undefined ? null : `v2/${knownLogId}/standard-modules/${standardModulesDigest()}`
+    if (standardMarker === null || !stored.some(item => item.key === standardMarker)) {
+      const missingStandard = Object.values(STANDARD_MODULE_SOURCES)
+        .map(src => utf8(src))
+        .filter(bytes => !cas.hasSync(computeCasHash(bytes, []), 'public'))
+      for (const bytes of missingStandard) await cas.put(bytes, [], 'public')
+      if (standardMarker !== null) await options.store.put(standardMarker, new Uint8Array([1]), { durability: 'relaxed' })
+    }
 
     let genesisBytes: Uint8Array | null
     if (options.genesis !== undefined) {
@@ -838,6 +858,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     for (const { key } of items) {
       if (!key.startsWith(prefix) || key === cacheKey || key === headsKey) continue
       const rest = key.slice(prefix.length)
+      if (rest.startsWith('standard-modules/')) continue
       if (rest.startsWith('public-op/')) {
         const opId = rest.slice('public-op/'.length)
         const held = covered.get(opId)

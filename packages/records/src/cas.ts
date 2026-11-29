@@ -116,6 +116,12 @@ export class ContentAddressedStore {
   /** Open staged batches (kernels replaying concurrently on one store each hold one). */
   #batchDepth = 0
   #gcInProgress = false
+  /**
+   * True when the persisted index is partial (`markPartial`: a warm open that did not list the
+   * store's CAS keys). Lookups then fall through to the store; whatever needs every persisted
+   * node (GC, `deleteNodes`, exports of every known node) lists the keys once (`indexAll`).
+   */
+  #partial = false
 
   constructor(options: CasOptions) {
     this.#store = options.store
@@ -235,6 +241,28 @@ export class ContentAddressedStore {
     parts.add(partition)
     this.#known.set(hash, parts)
     return true
+  }
+
+  /**
+   * Declare the persisted index partial: persisted nodes are not listed up front (warm open lists
+   * only its log's keys, so its cost does not grow with the CAS). `get`, `getRaw` and
+   * `ensureLoaded` read unlisted nodes from the store on demand; `hasSync` answers for nodes
+   * indexed, cached or read so far (a sandbox that misses a node faults it in via `ensureLoaded`).
+   */
+  markPartial(): void { this.#partial = true }
+
+  /** True while persisted nodes may exist that the index has not seen (see `markPartial`). */
+  get partial(): boolean { return this.#partial }
+
+  /** Complete a partial index by listing the store's CAS keys once (GC, deletions, full exports). */
+  async indexAll(): Promise<void> {
+    if (!this.#partial) return
+    if (this.#store.keys !== undefined) {
+      for (const key of await this.#store.keys(this.#prefix)) this.indexPersistedKey(key)
+    } else {
+      await this.preload()
+    }
+    this.#partial = false
   }
 
   get #inBatch(): boolean { return this.#batchDepth > 0 }
@@ -427,8 +455,10 @@ export class ContentAddressedStore {
         seen.add(h)
         if (this.#staged.has(h) || this.#cache.has(h)) continue
         const parts = this.#known.get(h)
-        if (parts === undefined) continue
-        const partition: CasPartition | null = allowedPartition === 'any' ? (parts.has('private') ? 'private' : 'public') : parts.has(allowedPartition) ? allowedPartition : null
+        if (parts === undefined && !this.#partial) continue
+        // An unlisted node of a partial index: read it where a read of `allowedPartition` would.
+        const partition: CasPartition | null = parts === undefined ? (allowedPartition === 'any' ? 'private' : allowedPartition)
+          : allowedPartition === 'any' ? (parts.has('private') ? 'private' : 'public') : parts.has(allowedPartition) ? allowedPartition : null
         if (partition !== null) batch.push({ hash: h, partition })
       }
       if (batch.length === 0) continue
@@ -436,9 +466,17 @@ export class ContentAddressedStore {
       const keys = batch.map(b => this.#key(b.partition, b.hash))
       const raws = this.#store.getMany !== undefined ? await this.#store.getMany(keys) : await Promise.all(keys.map(k => this.#store.get(k)))
       for (let i = 0; i < batch.length; i++) {
-        const raw = raws[i]
+        let raw = raws[i]
+        const { hash } = batch[i]!
+        let { partition } = batch[i]!
+        if ((raw === null || raw === undefined) && allowedPartition === 'any' && !this.#known.has(hash)) {
+          raw = await this.#store.get(this.#key('public', hash))
+          partition = 'public'
+        }
         if (raw === null || raw === undefined) continue
-        const { hash, partition } = batch[i]!
+        const known = this.#known.get(hash) ?? new Set<CasPartition>()
+        known.add(partition)
+        this.#known.set(hash, known)
         if (hashCasNode(raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
         const node = decodeCasNode(raw)
         this.#touchCache(hash, raw, node, partition)
@@ -632,6 +670,7 @@ export class ContentAddressedStore {
   /** Delete specific unpinned CAS nodes from a partition (used for lazy-bulk LRU cache eviction). */
   async deleteNodes(hashes: Iterable<string>, partition: CasPartition): Promise<number> {
     if (this.#inBatch) throw new Error('CAS_DELETE_DURING_BATCH')
+    await this.indexAll()
     const toDrop: { readonly key: string; readonly hash: string }[] = []
     for (const hash of hashes) {
       if (!HEX32.test(hash) || this.#pinned.has(hash)) continue
@@ -668,6 +707,7 @@ export class ContentAddressedStore {
     if (this.#gcInProgress) throw new Error('CAS_GC_ALREADY_ACTIVE')
     this.#gcInProgress = true
     try {
+      await this.indexAll()
       const allRoots = new Set<string>(this.#pinned)
       for (const h of rootHashes) allRoots.add(h)
       const keep = await this.reachable(allRoots)
@@ -707,6 +747,7 @@ export class ContentAddressedStore {
     }
   }
 
+  /** Hashes indexed so far (complete unless `partial`: call `indexAll` first for every persisted node). */
   listKnownHashes(partition?: CasPartition): readonly string[] {
     const out = new Set<string>()
     for (const [hash, parts] of this.#known) {
