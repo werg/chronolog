@@ -2,7 +2,7 @@ import { encodeCanonicalCbor } from '@chronolog/canonical'
 import { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
 import { browserProfileDatabases, openBrowserDevice, probeBrowserCapabilities, wipeBrowserProfile } from '@chronolog/peer-session/worker'
 import { createIndexedDbSnapshotStorage } from '@chronolog/peer-session/browser'
-import type { BytesStore } from '@chronolog/records'
+import { ContentAddressedStore, encodeCasNode, hashCasNode, type BytesStore } from '@chronolog/records'
 
 const endpoint = globalThis as unknown as {
   addEventListener(type: 'message', listener: (event: MessageEvent) => void): void
@@ -103,6 +103,50 @@ async function idbConditionalBatch(name: string): Promise<void> {
     ], { durability: 'strict' }), 'strict conditional batch commits references together')
   } finally { await a.close(); await b.close() }
 }
+
+const privateScopes = Array.from({ length: 8 }, (_, index) => (index + 1).toString(16).padStart(64, '0'))
+function privateScopeNodes(): { leaf: string; leafRaw: Uint8Array; root: string; rootRaw: Uint8Array } {
+  const leafRaw = encodeCasNode(new TextEncoder().encode('parent-only private resource'))
+  const leaf = hashCasNode(leafRaw)
+  const rootRaw = encodeCasNode(new TextEncoder().encode('explicitly transferred source pointer'), [leaf])
+  return { leaf, leafRaw, root: hashCasNode(rootRaw), rootRaw }
+}
+async function checkPrivateScopes(store: BytesStore): Promise<void> {
+  const { leaf, leafRaw, root, rootRaw } = privateScopeNodes()
+  for (const scope of privateScopes) {
+    const cas = new ContentAddressedStore({ store, scope })
+    const actual = await cas.getRaw(root, 'private')
+    check(actual?.length === rootRaw.length && rootRaw.every((byte, index) => actual[index] === byte), 'each independent private grant survives reopen')
+  }
+  const parent = new ContentAddressedStore({ store, scope: privateScopes[0]! })
+  const child = new ContentAddressedStore({ store, scope: privateScopes[1]! })
+  child.markPartial()
+  check(await child.ensureLoaded(root, 'private'), 'granted private root loads with read-ahead')
+  check(child.getSync(leaf, 'private') === null && await child.getRaw(leaf, 'private') === null, 'linked descendant does not inherit its parent grant')
+  const parentLeaf = await parent.getRaw(leaf, 'private')
+  check(parentLeaf?.length === leafRaw.length && leafRaw.every((byte, index) => parentLeaf[index] === byte), 'original private leaf remains readable by its source scope')
+  const outsider = new ContentAddressedStore({ store, scope: 'ff'.repeat(32) })
+  outsider.markPartial()
+  await outsider.indexAll()
+  check(outsider.listKnownHashes('private').length === 0 && await outsider.getRaw(root) === null, 'ungranted private bytes stay absent from indexed and direct reads')
+}
+async function idbPrivateScopes(name: string): Promise<void> {
+  const a = await IndexedDbBytesStore.open(name), b = await IndexedDbBytesStore.open(name)
+  try {
+    const { leaf, leafRaw, root, rootRaw } = privateScopeNodes()
+    await new ContentAddressedStore({ store: a, scope: privateScopes[0]! }).putRaw(leaf, leafRaw, 'private')
+    await Promise.all(privateScopes.map((scope, index) => {
+      const cas = new ContentAddressedStore({ store: index % 2 === 0 ? a : b, scope })
+      return index % 2 === 0 ? cas.putRaw(root, rootRaw, 'private')
+        : cas.putManyVerified([{ hash: root, bytes: rootRaw, partition: 'private' }])
+    }))
+    check((await a.keys('cas/')).length === 2, 'private grants share one physical body per hash')
+    await checkPrivateScopes(b)
+  } finally { await a.close(); await b.close() }
+  const reopened = await IndexedDbBytesStore.open(name)
+  try { await checkPrivateScopes(reopened) } finally { await reopened.close() }
+}
+
 async function idbConformance(name: string): Promise<void> {
   let store = await IndexedDbBytesStore.open(name)
   check((await store.entries()).length === 0, 'empty IDB enumeration')
@@ -199,6 +243,7 @@ async function run(name: string): Promise<{ id: string; storageId: string; backe
   await idbConformance(name + '-conformance')
   await idbCompareAndSwap(name + '-cas')
   await idbConditionalBatch(name + '-batch')
+  await idbPrivateScopes(name + '-private-scopes')
   await wipeProfile(name + '-wipe')
   return { id: device.identity.publicKey, storageId: device.storageId, backend: report.events.backend }
 }
@@ -216,6 +261,8 @@ async function resume(name: string): Promise<{ id: string; storageId: string }> 
     check((await batched.get('revision'))?.[0] === 2 && (await batched.get('committed'))?.[1] === 8, 'strict conditional batch survives browser restart')
     check(await batched.get('obsolete') === null, 'strict batch deletion survives browser restart')
   } finally { await batched.close() }
+  const privateStore = await IndexedDbBytesStore.open(name + '-private-scopes')
+  try { await checkPrivateScopes(privateStore) } finally { await privateStore.close() }
   const result = { id: device.identity.publicKey, storageId: device.storageId }
   await device.close()
   return result

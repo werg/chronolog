@@ -489,8 +489,36 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   static async open<D extends ApplicationDefinition = ApplicationDefinition>(
     options: OpenApplicationSessionOptions<D>,
   ): Promise<ApplicationSession<D>> {
-    const cas = new ContentAddressedStore({ store: options.store })
     const initialSeq = (await options.store.latestChangeSeq?.()) ?? 0
+    let stored: readonly StoredItem[] | null = null
+    const initialWrites: { readonly key: string; readonly value: Uint8Array }[] = []
+
+    // Private CAS grants are bound to the verified log identity before any stored nodes are
+    // indexed or supplied nodes imported. The host-facing applicationId is only an alias.
+    let genesisBytes: Uint8Array | null
+    let storedGenesisKey: string | undefined
+    if (options.genesis !== undefined) {
+      genesisBytes = options.genesis instanceof Uint8Array ? options.genesis.slice() : encodeLogGenesis(options.genesis)
+    } else {
+      if (options.logId !== undefined) storedGenesisKey = `v2/${options.logId}/genesis`
+      else {
+        stored = await readStoreKeysOrEntries(options.store)
+        storedGenesisKey = stored.find(item => item.key.startsWith('v2/') && item.key.endsWith('/genesis'))?.key
+      }
+      const item = stored?.find(entry => entry.key === storedGenesisKey)
+      genesisBytes = storedGenesisKey === undefined ? null : item?.value ?? await options.store.get(storedGenesisKey)
+    }
+    if (genesisBytes === null) throw new Error('SESSION_GENESIS_NOT_FOUND')
+    const knownLogId = bytesToHex(genesisLogId(genesisBytes))
+    const genesisKey = `v2/${knownLogId}/genesis`
+    if ((options.logId !== undefined && options.logId !== knownLogId) ||
+      (storedGenesisKey !== undefined && storedGenesisKey !== genesisKey)) throw new Error('SESSION_CHAIN_ID_MISMATCH')
+    if (options.genesis !== undefined) {
+      const existing = await options.store.get(genesisKey)
+      if (existing !== null && !sameBytes(existing, genesisBytes)) throw new Error('SESSION_GENESIS_MISMATCH')
+      if (existing === null) initialWrites.push({ key: genesisKey, value: genesisBytes })
+    }
+    const cas = new ContentAddressedStore({ store: options.store, scope: knownLogId })
 
     // Warm open reads keys, not history: CAS nodes are indexed from their keys (read on first
     // use), and facts the sealed local cache folded are held from their keys too (see #hydrate).
@@ -498,11 +526,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     // A device that has opened this log before (its sealed local cache is listed under the log's
     // prefix) lists only the log's keys: CAS nodes stay unlisted and are read on first use
     // (`markPartial`), so the listing does not grow with the CAS.
-    const knownLogId = options.genesis !== undefined
-      ? bytesToHex(genesisLogId(options.genesis instanceof Uint8Array ? options.genesis : encodeLogGenesis(options.genesis)))
-      : options.logId
-    let stored: readonly StoredItem[] | null = null
-    if (knownLogId !== undefined && options.store.keys !== undefined) {
+    if (stored === null && options.store.keys !== undefined) {
       const logKeys = await options.store.keys(`v2/${knownLogId}/`)
       if (logKeys.includes(`v2/${knownLogId}/materialized-cache`)) {
         stored = logKeys.map(key => ({ key }))
@@ -512,55 +536,27 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     stored ??= await readStoreKeysOrEntries(options.store)
     perfCount('session.open.listed', stored.length)
     const logItems: StoredItem[] = []
-    let discoveredGenesisKey: string | null = null
     for (const item of stored) {
       if (item.value === undefined ? cas.indexPersistedKey(item.key) : cas.indexPersistedEntry(item as BytesStoreEntry, { verifyHash: false })) continue
       logItems.push(item)
-      if (discoveredGenesisKey === null && item.key.startsWith('v2/') && item.key.endsWith('/genesis')) discoveredGenesisKey = item.key
-    }
-    const valueOf = async (key: string): Promise<Uint8Array | null> => {
-      const item = logItems.find(e => e.key === key)
-      return item === undefined ? null : item.value ?? await options.store.get(key)
     }
 
     const publication = await cas.beginPublication()
     let openedSession: ApplicationSession<D> | undefined
     try {
-      const initialWrites: { readonly key: string; readonly value: Uint8Array }[] = []
       if (options.casNodes !== undefined && options.casNodes.length > 0) {
         await publication.cas.putManyVerified(options.casNodes)
       }
       // The audited standard modules are part of every replica; peers never ship them (sync v3).
       // A marker key names the set seeded, so a warm open (CAS unlisted) need not probe each node.
-      const standardMarker = knownLogId === undefined ? null : `v2/${knownLogId}/standard-modules/${standardModulesDigest()}`
-      if (standardMarker === null || !stored.some(item => item.key === standardMarker)) {
+      const standardMarker = `v2/${knownLogId}/standard-modules/${standardModulesDigest()}`
+      if (!stored.some(item => item.key === standardMarker)) {
         const missingStandard = Object.values(STANDARD_MODULE_SOURCES)
           .map(src => utf8(src))
           .filter(bytes => !cas.hasSync(computeCasHash(bytes, []), 'public'))
         for (const bytes of missingStandard) await publication.cas.put(bytes, [], 'public')
-        if (standardMarker !== null) initialWrites.push({ key: standardMarker, value: new Uint8Array([1]) })
+        initialWrites.push({ key: standardMarker, value: new Uint8Array([1]) })
       }
-
-      let genesisBytes: Uint8Array | null
-      if (options.genesis !== undefined) {
-        genesisBytes = options.genesis instanceof Uint8Array
-          ? options.genesis.slice()
-          : encodeLogGenesis(options.genesis)
-        const logId = bytesToHex(genesisLogId(genesisBytes))
-        if (options.logId !== undefined && options.logId !== logId) {
-          throw new Error('SESSION_CHAIN_ID_MISMATCH')
-        }
-        const existing = await valueOf(`v2/${logId}/genesis`)
-        if (existing !== null && !sameBytes(existing, genesisBytes)) {
-          throw new Error('SESSION_GENESIS_MISMATCH')
-        }
-        if (existing === null) initialWrites.push({ key: `v2/${logId}/genesis`, value: genesisBytes })
-      } else if (options.logId !== undefined) {
-        genesisBytes = await valueOf(`v2/${options.logId}/genesis`)
-      } else {
-        genesisBytes = discoveredGenesisKey === null ? null : await valueOf(discoveredGenesisKey)
-      }
-      if (genesisBytes === null) throw new Error('SESSION_GENESIS_NOT_FOUND')
 
       const session = new ApplicationSession<D>(options, genesisBytes, cas, initialSeq)
       openedSession = session

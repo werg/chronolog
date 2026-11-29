@@ -12,6 +12,7 @@ import {
 } from '@chronolog/canonical'
 import { deleteBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
 import { CasRetention, casRetentionOwner, type CasRetentionRevision, type CasRetentionUpdate, type CasRetentionNode } from './cas-retention.js'
+import { decodePrivateCasEnvelope, encodePrivateCasEnvelope } from './private-cas-envelope.js'
 
 export type CasPartition = 'public' | 'private'
 
@@ -55,6 +56,8 @@ function preparedData(prepared: PreparedCasNode): PreparedNodeData {
 export interface CasOptions {
   readonly store: BytesStore
   readonly prefix?: string
+  /** Verified log identity for private-node access. Omit only for trusted host storage utilities. */
+  readonly scope?: string
   readonly maxCacheEntries?: number
   /** Byte bound of the in-memory read cache (encoded plus decoded bytes; default 64 MiB). */
   readonly maxCacheBytes?: number
@@ -190,6 +193,8 @@ export class ContentAddressedStore {
   readonly retention: CasRetention
   readonly #store: BytesStore
   readonly #prefix: string
+  readonly #scope: string | null
+  readonly #privateGrants = new Set<string>()
   readonly #maxCacheEntries: number
   readonly #maxChunkBytes: number
   /** `node` is decoded lazily: nodes preloaded on cold open are only decoded when first read. */
@@ -216,6 +221,8 @@ export class ContentAddressedStore {
   constructor(options: CasOptions) {
     this.#store = options.store
     this.#prefix = options.prefix ?? 'cas/'
+    this.#scope = options.scope ?? null
+    if (this.#scope !== null) assertHashHex(this.#scope)
     this.retention = new CasRetention(this.#store, { casPrefix: this.#prefix })
     this.#maxCacheEntries = options.maxCacheEntries ?? 4096
     this.#maxCacheBytes = options.maxCacheBytes ?? DEFAULT_CAS_CACHE_BYTES
@@ -224,6 +231,40 @@ export class ContentAddressedStore {
 
   #key(partition: CasPartition, hash: string): string {
     return `${this.#prefix}${partition === 'public' ? 'pub' : 'priv'}/${hash}`
+  }
+
+  /** Private bytes are shared physically; a hash alone never grants a scoped reader access. */
+  get scope(): string | null { return this.#scope }
+
+  #readable(hash: string, parts: ReadonlySet<CasPartition>, allowed: CasPartition | 'any', staged = false): boolean {
+    if ((allowed === 'public' || allowed === 'any') && parts.has('public')) return true
+    return allowed !== 'public' && parts.has('private') && (staged || this.#scope === null || this.#privateGrants.has(hash))
+  }
+
+  #persisted(hash: string, partition: CasPartition): boolean {
+    const parts = this.#known.get(hash)
+    return parts !== undefined && this.#readable(hash, parts, partition)
+  }
+
+  #readBody(raw: Uint8Array, partition: CasPartition): Uint8Array | null {
+    if (partition === 'public') return copyBytes(raw)
+    const envelope = decodePrivateCasEnvelope(raw, { maxBodyBytes: this.#maxChunkBytes + 65_536 })
+    return this.#scope === null || envelope.scopes.includes(this.#scope) ? envelope.body : null
+  }
+
+  #grantRead(hash: string, partition: CasPartition): void {
+    if (partition === 'private' && this.#scope !== null) this.#privateGrants.add(hash)
+  }
+
+  async #prepareWrite(node: WriteNode): Promise<BytesStoreEntry> {
+    const key = this.#key(node.partition, node.hash)
+    if (node.partition === 'public') return { key, value: copyBytes(node.encoded) }
+    const old = await this.#store.get(key)
+    const envelope = old === null ? null : decodePrivateCasEnvelope(old, { maxBodyBytes: this.#maxChunkBytes + 65_536 })
+    // The incoming body was verified before this transaction. It can repair corrupt stored
+    // bytes while preserving the separately validated grants attached to this content key.
+    const scopes = this.#scope === null ? envelope?.scopes ?? [] : [...envelope?.scopes ?? [], this.#scope]
+    return { key, value: encodePrivateCasEnvelope(node.encoded, scopes, { maxBodyBytes: this.#maxChunkBytes + 65_536 }) }
   }
 
   #nodeOf(entry: CacheEntry): CasNode {
@@ -304,7 +345,8 @@ export class ContentAddressedStore {
     else if (rest.startsWith('priv/')) { partition = 'private'; hash = rest.slice(5) }
     else return true
     if (!HEX32.test(hash)) return true
-    const encoded = copyBytes(entry.value)
+    const encoded = this.#readBody(entry.value, partition)
+    if (encoded === null) return true
     const verifyHash = options.verifyHash ?? true
     if (verifyHash) {
       const verifiedHash = hashAgainstExpected(hash, encoded)
@@ -313,6 +355,7 @@ export class ContentAddressedStore {
     const parts = this.#known.get(hash) ?? new Set<CasPartition>()
     parts.add(partition)
     this.#known.set(hash, parts)
+    this.#grantRead(hash, partition)
     const shouldPreload = options.preloadCache ?? (partition === 'public' || this.#cache.size < this.#maxCacheEntries)
     if (shouldPreload) this.#touchCache(hash, encoded, null, partition)
     return true
@@ -333,6 +376,9 @@ export class ContentAddressedStore {
     const parts = this.#known.get(hash) ?? new Set<CasPartition>()
     parts.add(partition)
     this.#known.set(hash, parts)
+    // A key proves physical presence, not this log's grant. Full exports must still resolve
+    // private envelopes even when the session has listed every physical CAS key already.
+    if (partition === 'private' && this.#scope !== null && !this.#privateGrants.has(hash)) this.#partial = true
     return true
   }
 
@@ -351,7 +397,12 @@ export class ContentAddressedStore {
   async indexAll(): Promise<void> {
     if (!this.#partial) return
     if (this.#store.keys !== undefined) {
-      for (const key of await this.#store.keys(this.#prefix)) this.indexPersistedKey(key)
+      for (const key of await this.#store.keys(this.#prefix)) {
+        if (this.#scope !== null && key.startsWith(this.#prefix + 'priv/')) {
+          const value = await this.#store.get(key)
+          if (value !== null) this.indexPersistedEntry({ key, value }, { verifyHash: false, preloadCache: false })
+        } else this.indexPersistedKey(key)
+      }
     } else {
       await this.preload()
     }
@@ -365,6 +416,7 @@ export class ContentAddressedStore {
       // Another store instance may have swept a formerly known node. Cached computation is
       // still valid, but it is no longer evidence of durable presence in either partition.
       this.#known.clear()
+      this.#privateGrants.clear()
       this.#cache.clear()
       this.#cacheBytes = 0
       this.#partial = true
@@ -375,6 +427,7 @@ export class ContentAddressedStore {
   /** Persist node bytes and a publication's provisional roots in the same fenced transaction. */
   async #persistNodes(input: readonly WriteNode[], publication?: PublicationData): Promise<number> {
     if (publication !== undefined && (!publication.active || publication.closing)) throw new Error('CAS_PUBLICATION_CLOSED')
+    if (this.#scope !== null && !this.retention.supported && input.some(node => node.partition === 'private')) throw new Error('CAS_SCOPE_REQUIRES_ATOMIC_STORE')
     if (publication !== undefined) publication.pending++
     const task = this.#writeTail.then(() => this.#persistNodesInLane(input, publication))
     this.#writeTail = task.then(() => {}, () => {})
@@ -387,18 +440,18 @@ export class ContentAddressedStore {
     for (let offset = 0; offset < nodes.length; offset += 126) {
       const chunk = nodes.slice(offset, offset + 126)
       if (!this.retention.supported) {
-        const missing = chunk.filter(node => !this.#known.get(node.hash)?.has(node.partition))
-        await writeBytesMany(this.#store, missing.map(node => ({ key: this.#key(node.partition, node.hash), value: copyBytes(node.encoded) })), { durability: 'relaxed' })
+        const missing = chunk.filter(node => !this.#persisted(node.hash, node.partition))
+        await writeBytesMany(this.#store, await Promise.all(missing.map(node => this.#prepareWrite(node))), { durability: 'relaxed' })
         written += missing.length
       } else {
         let committed = false
         for (let attempt = 0; attempt < 32; attempt++) {
           const revision = await this.retention.revision()
           this.#observeRevision(revision)
-          const missing = chunk.filter(node => !this.#known.get(node.hash)?.has(node.partition))
+          const missing = chunk.filter(node => !this.#persisted(node.hash, node.partition))
           const owner = publication?.owner === null || publication === undefined ? null : casRetentionOwner(revision, 'chunks')
           const result = await this.retention.tryCommit(revision, {
-            writes: missing.map(node => ({ key: this.#key(node.partition, node.hash), value: copyBytes(node.encoded) })),
+            writes: await Promise.all(missing.map(node => this.#prepareWrite(node))),
             ...(owner === null ? {} : {
               owners: [{ owner, create: true, parent: publication!.owner!, roots: [...new Set(chunk.map(node => node.hash))] }],
               requireActive: [publication!.owner!],
@@ -415,6 +468,7 @@ export class ContentAddressedStore {
         const parts = this.#known.get(node.hash) ?? new Set<CasPartition>()
         parts.add(node.partition)
         this.#known.set(node.hash, parts)
+        this.#grantRead(node.hash, node.partition)
       }
     }
     return written
@@ -576,6 +630,7 @@ export class ContentAddressedStore {
   }
 
   #stage(hash: string, node: CasNode, encoded: Uint8Array, partition: CasPartition): void {
+    if (this.#scope !== null && partition === 'private' && !this.retention.supported) throw new Error('CAS_SCOPE_REQUIRES_ATOMIC_STORE')
     const put = (items: Map<string, StagedNode>): void => {
       const existing = items.get(hash)
       if (existing === undefined) items.set(hash, { encoded, node, partitions: new Set([partition]) })
@@ -765,19 +820,22 @@ export class ContentAddressedStore {
       const keys = batch.map(b => this.#key(b.partition, b.hash))
       const raws = this.#store.getMany !== undefined ? await this.#store.getMany(keys) : await Promise.all(keys.map(k => this.#store.get(k)))
       for (let i = 0; i < batch.length; i++) {
-        let raw = raws[i]
         const { hash } = batch[i]!
         let { partition } = batch[i]!
-        if ((raw === null || raw === undefined) && allowedPartition === 'any' && !this.#known.has(hash)) {
-          raw = await this.#store.get(this.#key('public', hash))
-          partition = 'public'
+        let stored = raws[i] ?? null
+        let raw = stored === null ? null : this.#readBody(stored, partition)
+        if (raw === null && allowedPartition === 'any') {
+          partition = partition === 'public' ? 'private' : 'public'
+          stored = await this.#store.get(this.#key(partition, hash))
+          raw = stored === null ? null : this.#readBody(stored, partition)
         }
-        if (raw === null || raw === undefined) continue
+        if (raw === null) continue
         if (hashAgainstExpected(hash, raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
         const node = decodeCasNode(raw)
         const known = this.#known.get(hash) ?? new Set<CasPartition>()
         known.add(partition)
         this.#known.set(hash, known)
+        this.#grantRead(hash, partition)
         this.#touchCache(hash, raw, node, partition)
         for (const link of node.links) queue.push(link)
       }
@@ -788,11 +846,11 @@ export class ContentAddressedStore {
   getSync(hash: string, allowedPartition: CasPartition | 'any' = 'any'): CasNode | null {
     assertHashHex(hash)
     const staged = this.#staged.get(hash)
-    if (staged !== undefined && (allowedPartition === 'any' || staged.partitions.has(allowedPartition))) {
+    if (staged !== undefined && this.#readable(hash, staged.partitions, allowedPartition, true)) {
       return { bytes: copyBytes(staged.node.bytes), links: [...staged.node.links] }
     }
     const cached = this.#cache.get(hash)
-    if (cached !== undefined && (allowedPartition === 'any' || cached.partitions.has(allowedPartition))) {
+    if (cached !== undefined && this.#readable(hash, cached.partitions, allowedPartition)) {
       this.#cache.delete(hash)
       this.#cache.set(hash, cached)
       const node = this.#nodeOf(cached)
@@ -807,13 +865,16 @@ export class ContentAddressedStore {
     if (sync !== null) return sync
     const partitions: readonly CasPartition[] = allowedPartition === 'any' ? ['public', 'private'] : [allowedPartition]
     for (const partition of partitions) {
-      const raw = await this.#store.get(this.#key(partition, hash))
+      const stored = await this.#store.get(this.#key(partition, hash))
+      if (stored === null) continue
+      const raw = this.#readBody(stored, partition)
       if (raw === null) continue
       if (hashAgainstExpected(hash, raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
       const node = decodeCasNode(raw)
       const parts = this.#known.get(hash) ?? new Set<CasPartition>()
       parts.add(partition)
       this.#known.set(hash, parts)
+      this.#grantRead(hash, partition)
       // decodeCasNode already returned a fresh copy; only a cached node needs a defensive one.
       if (options.cache === false) return node
       this.#touchCache(hash, raw, node, partition)
@@ -826,18 +887,24 @@ export class ContentAddressedStore {
   async getRaw(hash: string, allowedPartition: CasPartition | 'any' = 'any'): Promise<Uint8Array | null> {
     assertHashHex(hash)
     const staged = this.#staged.get(hash)
-    if (staged !== undefined && (allowedPartition === 'any' || staged.partitions.has(allowedPartition))) {
+    if (staged !== undefined && this.#readable(hash, staged.partitions, allowedPartition, true)) {
       return copyBytes(staged.encoded)
     }
     const cached = this.#cache.get(hash)
-    if (cached !== undefined && (allowedPartition === 'any' || cached.partitions.has(allowedPartition))) {
+    if (cached !== undefined && this.#readable(hash, cached.partitions, allowedPartition)) {
       return copyBytes(cached.encoded)
     }
     const partitions: readonly CasPartition[] = allowedPartition === 'any' ? ['public', 'private'] : [allowedPartition]
     for (const partition of partitions) {
-      const raw = await this.#store.get(this.#key(partition, hash))
+      const stored = await this.#store.get(this.#key(partition, hash))
+      if (stored === null) continue
+      const raw = this.#readBody(stored, partition)
       if (raw !== null) {
         if (hashAgainstExpected(hash, raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
+        this.#grantRead(hash, partition)
+        const parts = this.#known.get(hash) ?? new Set<CasPartition>()
+        parts.add(partition)
+        this.#known.set(hash, parts)
         return raw
       }
     }
@@ -847,11 +914,11 @@ export class ContentAddressedStore {
   hasSync(hash: string, allowedPartition: CasPartition | 'any' = 'any'): boolean {
     if (!HEX32.test(hash)) return false
     const staged = this.#staged.get(hash)
-    if (staged !== undefined && (allowedPartition === 'any' || staged.partitions.has(allowedPartition))) return true
+    if (staged !== undefined && this.#readable(hash, staged.partitions, allowedPartition, true)) return true
     const cached = this.#cache.get(hash)
-    if (cached !== undefined && (allowedPartition === 'any' || cached.partitions.has(allowedPartition))) return true
+    if (cached !== undefined && this.#readable(hash, cached.partitions, allowedPartition)) return true
     const known = this.#known.get(hash)
-    if (known !== undefined && (allowedPartition === 'any' || known.has(allowedPartition))) return true
+    if (known !== undefined && this.#readable(hash, known, allowedPartition)) return true
     return false
   }
 
@@ -981,6 +1048,7 @@ export class ContentAddressedStore {
 
   #forgetCollected(nodes: readonly CasRetentionNode[]): void {
     for (const item of nodes) {
+      if (item.partition === 'private') this.#privateGrants.delete(item.hash)
       const parts = this.#known.get(item.hash)
       if (parts !== undefined) {
         parts.delete(item.partition)
@@ -1013,12 +1081,19 @@ export class ContentAddressedStore {
     if (this.#gcInProgress) throw new Error('CAS_GC_ALREADY_ACTIVE')
     this.#gcInProgress = true
     let guard: string | null = null, deleted = 0, kept = 0
+    // Availability collection is trusted host work. Mark other logs' complete physical graphs
+    // without granting their private nodes to the scoped reader that requested collection.
+    const physical = this.#scope === null ? this : new ContentAddressedStore({
+      store: this.#store, prefix: this.#prefix, maxCacheEntries: this.#maxCacheEntries,
+      maxCacheBytes: this.#maxCacheBytes, maxChunkBytes: this.#maxChunkBytes,
+    })
     try {
       await Promise.all(this.#pinOwners.values())
       guard = (await this.retention.createOwner({ label: 'collection', roots: [...new Set([...extraRoots, ...this.#pinned])] })).owner
       for (let attempt = 0; attempt < 32; attempt++) {
         const snapshot = await this.retention.snapshot()
         this.#observeRevision(snapshot.revision)
+        if (physical !== this) physical.#observeRevision(snapshot.revision)
         if (snapshot.obsoleteOwners.length > 0) {
           // Retired publication chunks cannot be resurrected; bounded pruning keeps catalogue
           // scans proportional to active ownership, not the number of completed operations.
@@ -1027,12 +1102,12 @@ export class ContentAddressedStore {
           attempt--
           continue
         }
-        this.#partial = true
-        await this.indexAll()
-        const keep = await this.reachable(snapshot.roots)
+        physical.#partial = true
+        await physical.indexAll()
+        const keep = await physical.reachable(snapshot.roots)
         kept = keep.size
         const candidates: CasRetentionNode[] = []
-        for (const [hash, partitions] of this.#known) {
+        for (const [hash, partitions] of physical.#known) {
           if (keep.has(hash) || this.#pinned.has(hash) || this.#staged.has(hash)) continue
           if (selection !== undefined && !selection.hashes.has(hash)) continue
           for (const partition of partitions) if (selection === undefined || selection.partition === partition) candidates.push({ hash, partition })
@@ -1044,6 +1119,7 @@ export class ContentAddressedStore {
           if (next === null) { retry = true; break }
           this.#sweepEpoch = next.sweep
           this.#forgetCollected(chunk)
+          if (physical !== this) { physical.#sweepEpoch = next.sweep; physical.#forgetCollected(chunk) }
           deleted += chunk.length
           revision = next
         }
@@ -1061,7 +1137,7 @@ export class ContentAddressedStore {
   listKnownHashes(partition?: CasPartition): readonly string[] {
     const out = new Set<string>()
     for (const [hash, parts] of this.#known) {
-      if (partition === undefined || parts.has(partition)) out.add(hash)
+      if (this.#readable(hash, parts, partition ?? 'any')) out.add(hash)
     }
     for (const [hash, item] of this.#staged) {
       if (partition === undefined || item.partitions.has(partition)) out.add(hash)

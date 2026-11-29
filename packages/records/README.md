@@ -34,6 +34,14 @@ Pending publications use an empty live parent and bounded child owners for every
 
 Async `put` is durable before returning. `put(bytes, links, partition, { staged: true })` explicitly joins an active replay batch and is persisted by `flushBatch`; without an active batch it remains durable. The opt-in does not change ordinary writes made concurrently with a replay batch.
 
+### Private access in a shared device store
+
+Use `new ContentAddressedStore({ store, scope: verifiedLogId })` for a log. `ApplicationSession.open` verifies genesis and supplies this scope before indexing or importing nodes. Private reads, synchronous caches, full exports and dependency prefetch require that log's explicit grant; public nodes remain shared. A CAS hash, link, provenance reference, retention root or application alias does not grant access. Supplying a node's verified canonical bytes grants only that node to the receiving log, so selective fork provisioning does not expose omitted parent state even when both logs use one physical store.
+
+The private physical record stores one canonical body and its sorted log grants. Adding a grant uses the backend's real `conditionalBatch` transaction under the shared retention revision, preserving concurrent grants and collection fences. Hashes and exported wire bytes remain unchanged. Private writes by a scoped store require atomic storage and prefix enumeration (`CAS_SCOPE_REQUIRES_ATOMIC_STORE` otherwise); wrappers must forward an actual backend capability. A serial owner queue or separate get/put calls are insufficient. Memory, native SQLite and IndexedDB stores provide it.
+
+An unscoped CAS is a trusted host utility for physical maintenance and cannot be passed to application reducers or peer serving. Its private writes grant no log by default. Collection traverses the complete physical graph to preserve all owners without granting the caller access to other logs' nodes. Grants are local access metadata, separate from durable retention, cryptographic keys and admission policy; they disappear with the collected physical record.
+
 ### Publishing and retaining a graph
 
 Raw CAS puts create unrooted immutable values. Use `beginPublication()` when constructing a graph in a shared store: its scoped `cas` has the same read cache and partition rules, while each node write atomically acquires a temporary hold. Publish the graph's durable roots and its application reference together before completing that hold:
