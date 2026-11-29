@@ -536,6 +536,27 @@ export class ContentAddressedStore {
     return visited
   }
 
+  /**
+   * Nodes reachable from `rootHashes` that are not in `known`, never descending into a known node.
+   * `known` must be closed under links (a `reachable` set), so a known node's whole subgraph is
+   * known: the walk visits only the new part of a Merkle DAG (a CAS page diff), not the shared rest.
+   */
+  async reachableExcept(rootHashes: Iterable<string>, known: ReadonlySet<string>): Promise<Set<string>> {
+    const visited = new Set<string>()
+    const queue: string[] = []
+    for (const hash of rootHashes) {
+      if (HEX32.test(hash) && !known.has(hash) && !visited.has(hash)) { visited.add(hash); queue.push(hash) }
+    }
+    while (queue.length > 0) {
+      const node = await this.get(queue.pop()!, 'any', { cache: false })
+      if (node === null) continue
+      for (const link of node.links) {
+        if (!known.has(link) && !visited.has(link)) { visited.add(link); queue.push(link) }
+      }
+    }
+    return visited
+  }
+
   /** Pin a CAS root hash locally so mark-and-sweep GC preserves it and its transitive links. */
   pin(hash: string): void {
     assertHashHex(hash)

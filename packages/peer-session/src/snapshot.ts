@@ -26,8 +26,9 @@ import {
   type AdmissionEvidence,
   type SigningIdentity,
 } from '@chronolog/authority'
-import type { KernelMaterializedCache, KernelOperationInput, TopicKernel } from '@chronolog/materializer'
+import { encodeMaterializedCache, type KernelMaterializedCache, type KernelOperationInput, type TopicKernel } from '@chronolog/materializer'
 import { compareInputs } from './session-model.js'
+import { standardModuleHashes } from './standard-modules.js'
 import { writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import type { FactStore } from './fact-store.js'
 import type { SessionContent } from './session-content.js'
@@ -143,6 +144,21 @@ export async function stillAdministrator(kernel: TopicKernel, sealer: string): P
   const removed = admission !== null && typeof admission === 'object' && !Array.isArray(admission) ? (admission as { readonly removed?: unknown }).removed : undefined
   return !(Array.isArray(removed) && removed.includes(sealer))
 }
+
+/** `session.snapshotDelta()`: what a bundle of the current state adds to one exported earlier. */
+export interface SnapshotDelta {
+  /** State root of the state a bundle would export now. */
+  readonly stateRoot: string
+  /** Whether the earlier state was known (false: every page counted). */
+  readonly known: boolean
+  /** CAS pages (nodes) and their bytes reachable now but not from the earlier state. */
+  readonly pages: number
+  readonly bytes: number
+  /** Encoded size of the frontier itself (topics and order ids), shipped with every bundle. */
+  readonly stateBytes: number
+}
+
+const EMPTY_SET: ReadonlySet<string> = new Set()
 
 export class SessionSnapshots {
   readonly #o: SessionSnapshotsOptions
@@ -587,6 +603,63 @@ export class SessionSnapshots {
    * its embedded evidence) when there is one, otherwise the current frontier (provisional for
    * receivers). Private logs seal the body under the current default epoch key.
    */
+  /** The state a bundle exports: the latest verified checkpoint's, else the main kernel's frontier. */
+  async #exportFrontier(): Promise<{ readonly cache: KernelMaterializedCache; readonly roots: Set<string>; readonly partitions: SnapshotBundleHeader['partitions']; readonly evidence: readonly AdmissionEvidence[] }> {
+    const attested = await this.#attestedFrontier()
+    if (attested !== null) {
+      const roots = new Set(attested.roots)
+      roots.add(attested.cache.seenOpsRoot)
+      return { cache: attested.cache, roots, partitions: attested.partitions, evidence: attested.evidence }
+    }
+    const kernel = this.#o.kernel()
+    await kernel.commitSeenOpsRoot()
+    const cache = kernel.exportMaterializedCache({ suffix: false })
+    const roots = kernel.gcRoots()
+    roots.add(cache.seenOpsRoot)
+    return { cache, roots, partitions: kernel.partitionRoots(), evidence: [] }
+  }
+
+  /** CAS roots of the last few exported states, by state root (their reachable sets once computed). */
+  readonly #exported = new Map<string, { readonly roots: readonly string[]; reachable: Set<string> | null }>()
+
+  #rememberExport(stateRoot: string, roots: ReadonlySet<string>): void {
+    this.#exported.delete(stateRoot)
+    this.#exported.set(stateRoot, { roots: [...roots], reachable: null })
+    while (this.#exported.size > 4) this.#exported.delete(this.#exported.keys().next().value!)
+  }
+
+  /**
+   * The cost of a bundle of the current exportable state given one exported earlier (C2): the CAS
+   * pages (nodes) and bytes reachable now that the state at `sinceStateRoot` did not reach, found
+   * by a Merkle diff that never descends into a shared subtree, plus `stateBytes`, the encoded
+   * frontier itself. `known: false` (all pages counted) when `sinceStateRoot` is not one of this
+   * session's last four exports or is null. Null when there is nothing this replica may export.
+   */
+  async delta(sinceStateRoot: string | null): Promise<SnapshotDelta | null> {
+    const kernel = this.#o.kernel()
+    if (
+      kernel.materializedOutcomes.length + kernel.frontierOrderLength < 1 ||
+      kernel.pendingDependencies.length > 0 ||
+      this.#provisional !== null || this.#o.controlProvisional() || this.#o.hasGroupBindings()
+    ) return null
+    const { cache, roots } = await this.#exportFrontier()
+    const since = sinceStateRoot === null ? undefined : this.#exported.get(sinceStateRoot)
+    let known: ReadonlySet<string> = EMPTY_SET
+    if (since !== undefined) known = since.reachable ??= await this.#o.cas.reachable(since.roots)
+    const changed = await this.#o.cas.reachableExcept(roots, known)
+    const std = standardModuleHashes()
+    let pages = 0
+    let bytes = 0
+    for (const hash of changed) {
+      if (std.has(hash)) continue
+      const raw = await this.#o.cas.getRaw(hash, 'public') ?? await this.#o.cas.getRaw(hash, 'private')
+      if (raw === null) continue
+      pages++
+      bytes += raw.byteLength
+    }
+    return { stateRoot: cache.stateRoot, known: since !== undefined, pages, bytes, stateBytes: encodeMaterializedCache(cache).byteLength }
+  }
+
   async export(options: { readonly includeReachableCas?: boolean; readonly minOps?: number }): Promise<Uint8Array | null> {
     const kernel = this.#o.kernel()
     const totalOps = kernel.materializedOutcomes.length + kernel.frontierOrderLength
@@ -609,19 +682,8 @@ export class SessionSnapshots {
       if (key === undefined) return null
       encryption = { epoch, key }
     }
-    const attested = await this.#attestedFrontier()
-    let cache: KernelMaterializedCache, roots: Set<string>, partitions: SnapshotBundleHeader['partitions'], evidence: readonly AdmissionEvidence[]
-    if (attested !== null) {
-      ;({ cache, partitions, evidence } = attested)
-      roots = new Set(attested.roots)
-    } else {
-      await kernel.commitSeenOpsRoot()
-      cache = kernel.exportMaterializedCache({ suffix: false })
-      roots = kernel.gcRoots()
-      partitions = kernel.partitionRoots()
-      evidence = []
-    }
-    roots.add(cache.seenOpsRoot)
+    const { cache, roots, partitions, evidence } = await this.#exportFrontier()
+    this.#rememberExport(cache.stateRoot, roots)
     const casNodes: SessionCasNode[] = options.includeReachableCas === false ? [] : await this.#o.content.exportReachable(roots)
     return encodeSnapshotBundle({
       logId: this.#o.logId,

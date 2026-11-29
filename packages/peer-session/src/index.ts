@@ -34,6 +34,7 @@ export type {
   CheckpointBootstrapSnapshot,
 } from './session.js'
 export type * from './session-types.js'
+export type { SnapshotDelta, SnapshotRejection, SnapshotTrustMode } from './snapshot.js'
 export type * from './operation.js'
 export * from './genesis.js'
 export * from './definition.js'

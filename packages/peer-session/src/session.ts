@@ -51,7 +51,7 @@ import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
 import { SessionContent } from './session-content.js'
-import { PROVISIONAL_SNAPSHOT_KEY, SessionSnapshots, type SnapshotRejection } from './snapshot.js'
+import { PROVISIONAL_SNAPSHOT_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection } from './snapshot.js'
 import { ControlSnapshots, type ControlSnapshotState } from './control-snapshot.js'
 import { readStoreKeysOrEntries, StoreChangeFeed, syncStoreChanges, type StoredItem } from './store-sync.js'
 import { ReplicaKernels } from './replica-kernels.js'
@@ -1074,6 +1074,16 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * private logs the body is AEAD-encrypted under the current default epoch key; the header (roots,
    * coverage, evidence) stays readable to blind hosts.
    */
+  /**
+   * What a bundle of the current state would add to one this session exported earlier (C2): the
+   * changed CAS pages and bytes since `sinceStateRoot` (a Merkle diff that skips shared subtrees),
+   * and the frontier's own encoded size. Lets a checkpoint writer price an upload by what changed.
+   */
+  async snapshotDelta(sinceStateRoot: string | null = null): Promise<SnapshotDelta | null> {
+    await this.#flushPendingMaterialization()
+    return this.#serial(() => this.#snapshots.delta(sinceStateRoot))
+  }
+
   async exportMaterializedSnapshot(options: { readonly includeReachableCas?: boolean; readonly minOps?: number } = {}): Promise<Uint8Array | null> {
     await this.#flushPendingMaterialization()
     return this.#serial(() => this.#snapshots.export(options))
