@@ -1,4 +1,4 @@
-import type { BytesStore, BytesStoreChange, BytesStoreEntry, BytesStoreWriteOptions } from './bytes-store.js'
+import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, type BytesStore, type BytesStoreChange, type BytesStoreCondition, type BytesStoreEntry, type BytesStoreMutation, type BytesStoreWriteOptions } from './bytes-store.js'
 import {
   assertRecordKey,
   decodeRecordValueSync,
@@ -143,12 +143,24 @@ export class IndexedDbBytesStore implements BytesStore {
     })
   }
 
-  async compareAndSwap(key: string, expected: Uint8Array | null, next: Uint8Array, options?: BytesStoreWriteOptions): Promise<boolean> {
+  compareAndSwap(key: string, expected: Uint8Array | null, next: Uint8Array, options?: BytesStoreWriteOptions): Promise<boolean> {
+    if (!(next instanceof Uint8Array)) return Promise.reject(new Error('BYTES_STORE_VALUE_TOO_LARGE'))
+    return this.conditionalBatch({ key, expected }, [{ key, value: next }], options)
+  }
+
+  async conditionalBatch(condition: BytesStoreCondition, changes: readonly BytesStoreMutation[], options?: BytesStoreWriteOptions): Promise<boolean> {
+    const key = condition.key
     assertRecordKey(key)
-    if (expected !== null && !(expected instanceof Uint8Array)) throw new Error('BYTES_STORE_COMPARE_INVALID')
-    if (!(next instanceof Uint8Array) || next.length > MAX_RECORD_VALUE_BYTES) throw new Error('BYTES_STORE_VALUE_LIMIT')
-    const before = expected === null ? null : Uint8Array.from(expected)
-    const raw = encodeRecordValueSync(key, next)
+    if (condition.expected !== null && !(condition.expected instanceof Uint8Array)) throw new Error('BYTES_STORE_COMPARE_INVALID')
+    if (changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) throw new Error('BYTES_STORE_BATCH_LIMIT')
+    const before = condition.expected === null ? null : Uint8Array.from(condition.expected)
+    const encoded = new Map<string, Uint8Array | null>()
+    for (const change of changes) {
+      assertRecordKey(change.key)
+      if (encoded.has(change.key)) throw new Error('BYTES_STORE_DUPLICATE_KEY')
+      if (change.value !== null && (!(change.value instanceof Uint8Array) || change.value.length > MAX_RECORD_VALUE_BYTES)) throw new Error('BYTES_STORE_VALUE_LIMIT')
+      encoded.set(change.key, change.value === null ? null : encodeRecordValueSync(change.key, change.value))
+    }
     const durability = options?.durability ?? 'relaxed'
     return this.#enqueue(async () => {
       let failure: unknown
@@ -164,8 +176,12 @@ export class IndexedDbBytesStore implements BytesStore {
               const current = value === undefined ? null : decodeRecordValueSync(key, value, 'INDEXEDDB_VALUE_CORRUPT')
               if (before === null ? current !== null : current === null || before.length !== current.length ||
                 !before.every((byte, index) => byte === current[index])) return
-              table.put(raw, key)
-              tx.objectStore(CHANGELOG).add({ key, deleted: false })
+              const log = tx.objectStore(CHANGELOG)
+              for (const [mutationKey, raw] of encoded) {
+                if (raw === null) table.delete(mutationKey)
+                else table.put(raw, mutationKey)
+                log.add({ key: mutationKey, deleted: raw === null })
+              }
               written = true
             } catch (error) {
               failure = error

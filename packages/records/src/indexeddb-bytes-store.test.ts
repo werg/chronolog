@@ -252,6 +252,53 @@ describe('IndexedDbBytesStore', () => {
     } finally { await store.close() }
   })
 
+  it('atomically publishes bounded mixed mutations across connections and rolls back the entire batch', async () => {
+    const a = await IndexedDbBytesStore.open('conditional'), b = await IndexedDbBytesStore.open('conditional')
+    try {
+      await a.put('old', bytes(7))
+      const winners = await Promise.all([a, b].map((store, index) => store.conditionalBatch(
+        { key: 'revision', expected: null }, [
+          { key: 'revision', value: bytes(index) }, { key: 'old', value: null }, { key: 'winner/' + index, value: bytes(index) },
+        ], { durability: 'strict' },
+      )))
+      expect(winners.filter(Boolean)).toHaveLength(1)
+      const winner = winners.indexOf(true), before = await a.entries(), seq = await a.latestChangeSeq()
+      expect(await b.get('old')).toBeNull()
+      expect((await b.keys()).filter(key => key.startsWith('winner/'))).toEqual(['winner/' + winner])
+      expect(await b.conditionalBatch({ key: 'revision', expected: null }, [{ key: 'wrong', value: bytes(3) }])).toBe(false)
+      expect(await b.latestChangeSeq()).toBe(seq)
+      const append = vi.spyOn(FakeObjectStore.prototype, 'add').mockImplementation(function (this: FakeObjectStore) {
+        return this.tx.request(() => { throw new Error('batch-change-failed') })
+      })
+      await expect(a.conditionalBatch({ key: 'revision', expected: bytes(winner) }, [
+        { key: 'revision', value: bytes(9) }, { key: 'winner/' + winner, value: null }, { key: 'wrong', value: bytes(3) },
+      ])).rejects.toThrow('batch-change-failed')
+      append.mockRestore()
+      expect(await b.entries()).toEqual(before); expect(await b.latestChangeSeq()).toBe(seq)
+      await expect(a.conditionalBatch({ key: 'revision', expected: bytes(winner) }, [
+        { key: 'same', value: null }, { key: 'same', value: bytes(4) },
+      ])).rejects.toThrow('BYTES_STORE_DUPLICATE_KEY')
+      await expect(a.conditionalBatch({ key: 'revision', expected: bytes(winner) },
+        Array.from({ length: 129 }, (_, index) => ({ key: String(index), value: null })),
+      )).rejects.toThrow('BYTES_STORE_BATCH_LIMIT')
+      expect(await b.entries()).toEqual(before)
+    } finally { await a.close(); await b.close() }
+  })
+
+  it('captures mixed batch arguments before queued transactions', async () => {
+    const store = await IndexedDbBytesStore.open('batch-capture')
+    try {
+      const expected = Buffer.from([1]), next = Buffer.from([2]), check = { key: 'revision', expected }
+      const item = { key: 'captured', value: next }
+      const writing = store.put('revision', expected)
+      const committing = store.conditionalBatch(check, [item])
+      expected.fill(9); next.fill(9); check.key = 'wrong'; item.key = 'wrong'
+      await writing
+      expect(await committing).toBe(true)
+      expect(await store.get('captured')).toEqual(bytes(2)); expect(await store.get('wrong')).toBeNull()
+    } finally { await store.close() }
+  })
+
   it('lists keys by prefix without reading values', async () => {
     const store = await IndexedDbBytesStore.open('keys')
     for (const key of ['b/2', 'a/1', 'b/1', 'c', 'b']) await store.put(key, bytes(1))

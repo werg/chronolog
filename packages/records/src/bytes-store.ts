@@ -1,13 +1,27 @@
 /**
  * The single local byte-storage contract for identity, controls, journals and projections.
  * Each put atomically replaces one key and resolves after the requested persistence boundary.
- * Shared stores may have multiple writers; conditional publication requires compareAndSwap.
+ * Shared stores may have multiple writers; conditional publication requires atomic store capabilities.
  * Reads and writes must not expose mutable internal byte buffers.
  */
 export interface BytesStoreEntry {
   readonly key: string
   readonly value: Uint8Array
 }
+
+/** A null value deletes the key. Conditional batches reject duplicate mutation keys. */
+export interface BytesStoreMutation {
+  readonly key: string
+  readonly value: Uint8Array | null
+}
+
+export interface BytesStoreCondition {
+  readonly key: string
+  readonly expected: Uint8Array | null
+}
+
+/** Includes application data and every bookkeeping mutation in one transaction. */
+export const BYTES_STORE_CONDITIONAL_BATCH_LIMIT = 128
 
 export interface BytesStoreWriteOptions {
   readonly durability?: 'strict' | 'relaxed'
@@ -29,6 +43,12 @@ export interface BytesStore {
    * This comparison must cover every writer sharing the store, not just one object or tab.
    */
   compareAndSwap?(key: string, expected: Uint8Array | null, next: Uint8Array, options?: BytesStoreWriteOptions): Promise<boolean>
+  /**
+   * Atomically check one exact value and apply at most BYTES_STORE_CONDITIONAL_BATCH_LIMIT
+   * unique mutations. Capture every input before enqueueing. False changes no data, usage or
+   * changelog. The check and all writes/deletes share one transaction across every writer.
+   */
+  conditionalBatch?(condition: BytesStoreCondition, changes: readonly BytesStoreMutation[], options?: BytesStoreWriteOptions): Promise<boolean>
   /** Optional durable, idempotent local eviction. */
   delete?(key: string, options?: BytesStoreWriteOptions): Promise<void>
   /** Optional batched eviction. */
@@ -89,18 +109,32 @@ export class MemoryBytesStore implements BytesStore {
     this.#values.set(key, Uint8Array.from(bytes)); this.#usedBytes = used
     this.#recordChange(key, false)
   }
-  async compareAndSwap(key: string, expected: Uint8Array | null, next: Uint8Array, _options?: BytesStoreWriteOptions): Promise<boolean> {
-    if (expected !== null && !(expected instanceof Uint8Array)) throw new Error('BYTES_STORE_COMPARE_INVALID')
-    if (!(next instanceof Uint8Array) || next.byteLength > this.#maxValueBytes) throw new Error('BYTES_STORE_VALUE_TOO_LARGE')
-    const before = expected === null ? null : Uint8Array.from(expected), after = Uint8Array.from(next)
+  compareAndSwap(key: string, expected: Uint8Array | null, next: Uint8Array, options?: BytesStoreWriteOptions): Promise<boolean> {
+    if (!(next instanceof Uint8Array)) return Promise.reject(new Error('BYTES_STORE_VALUE_TOO_LARGE'))
+    return this.conditionalBatch({ key, expected }, [{ key, value: next }], options)
+  }
+  async conditionalBatch(condition: BytesStoreCondition, changes: readonly BytesStoreMutation[], _options?: BytesStoreWriteOptions): Promise<boolean> {
+    if (condition.expected !== null && !(condition.expected instanceof Uint8Array)) throw new Error('BYTES_STORE_COMPARE_INVALID')
+    if (changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) throw new Error('BYTES_STORE_BATCH_LIMIT')
+    const before = condition.expected === null ? null : Uint8Array.from(condition.expected)
+    const staged = new Map<string, Uint8Array | null>()
+    for (const { key, value } of changes) {
+      if (staged.has(key)) throw new Error('BYTES_STORE_DUPLICATE_KEY')
+      if (value !== null && (!(value instanceof Uint8Array) || value.length > this.#maxValueBytes)) throw new Error('BYTES_STORE_VALUE_TOO_LARGE')
+      staged.set(key, value === null ? null : Uint8Array.from(value))
+    }
     // No asynchronous boundary separates the comparison from publication.
-    const current = this.#values.get(key)
+    const current = this.#values.get(condition.key)
     if (before === null ? current !== undefined : current === undefined ||
       before.length !== current.length || !before.every((byte, index) => byte === current[index])) return false
-    const used = this.#usedBytes - (current?.byteLength ?? 0) + after.byteLength
+    let used = this.#usedBytes
+    for (const [key, value] of staged) used = used - (this.#values.get(key)?.length ?? 0) + (value?.length ?? 0)
     if (used > this.#quotaBytes) throw new Error('BYTES_STORE_QUOTA_EXCEEDED')
-    this.#values.set(key, after); this.#usedBytes = used
-    this.#recordChange(key, false)
+    for (const [key, value] of staged) {
+      if (value !== null) { this.#values.set(key, value); this.#recordChange(key, false) }
+      else if (this.#values.delete(key)) this.#recordChange(key, true)
+    }
+    this.#usedBytes = used
     return true
   }
   async putMany(entries: readonly BytesStoreEntry[]): Promise<void> {
