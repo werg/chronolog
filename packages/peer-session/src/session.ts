@@ -145,6 +145,13 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
   /** Ask peers for a snapshot bundle when this replica has no history yet (default true). */
   readonly snapshotBootstrap?: boolean
   readonly maxOperations?: number
+  /**
+   * Suffix folding of the main kernel (default `{ high: 1024, keep: 256 }`): once the replayable
+   * suffix exceeds `high` ops, all but about `keep` fold into the frontier and their outcomes and
+   * events move to a paged CAS archive, so writes and warm opens cost O(suffix). A late op that
+   * sorts before folded history replays every held op. Local only; never changes state or digests.
+   */
+  readonly fold?: { readonly high: number; readonly keep: number }
   /** Optional read-only untrusted HTTP CAS mirror URLs (GET <mirror>/cas/sha256-<hex>). */
   readonly casMirrors?: readonly string[]
   readonly release: () => void | Promise<void>
@@ -257,6 +264,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       cas,
       blindHostMode: this.#blindHostMode,
       sandboxOptions,
+      ...(options.fold === undefined ? {} : { fold: options.fold }),
       ...(options.sqliteDriver === undefined ? {} : { sqliteDriver: options.sqliteDriver }),
       ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
       ...(options.sqliteWasmLoader === undefined ? {} : { sqliteWasmLoader: options.sqliteWasmLoader }),
@@ -1502,7 +1510,22 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     readonly value: JsonValue
   }> {
     await this.#flushPendingMaterialization()
-    const res = await this.#kernel.queryAt(topic, input, target)
+    let res: Awaited<ReturnType<TopicKernel['queryAt']>>
+    try {
+      res = await this.#kernel.queryAt(topic, input, target)
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== 'TIME_TRAVEL_BEFORE_FRONTIER') throw error
+      // The target is in folded history: replay every held op on a temporary unfolded kernel.
+      const excluded = this.#admission.decision.excludedOpIds
+      const inputs = [...this.#facts.kernelInputs(this.#blindHostMode)].filter(([opId]) => !excluded.has(opId)).map(([, op]) => op)
+      const temp = this.#kernels.newKernel()
+      try {
+        await temp.materialize(inputs)
+        res = await temp.queryAt(topic, input, target)
+      } finally {
+        temp.dispose()
+      }
+    }
     return {
       applicationId: this.applicationId,
       revision: toMaterializedRevision(res.revision, this.#basis()),
@@ -1902,7 +1925,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return this.#serial(async () => {
       if (this.#materializeDirty) await this.#rematerialize()
       const roots = new Set<string>(standardModuleHashes())
-      for (const kernel of this.#kernels.all()) for (const r of kernel.gcRoots()) roots.add(r)
+      for (const kernel of this.#kernels.all()) for (const r of [...kernel.gcRoots(), ...kernel.archiveRoots()]) roots.add(r)
       return this.cas.collectGarbage(roots)
     })
   }

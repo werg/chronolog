@@ -26,6 +26,8 @@ export interface ReplicaKernelsOptions {
   readonly cas: ContentAddressedStore
   readonly blindHostMode: boolean
   readonly sandboxOptions: QuickJsSandboxOptions
+  /** Main-kernel suffix folding (OpenApplicationSessionOptions.fold). */
+  readonly fold?: { readonly high: number; readonly keep: number }
   readonly sqliteDriver?: SqliteBuiltinDriver
   readonly sqliteWasmModule?: WebAssembly.Module
   readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>
@@ -77,6 +79,9 @@ export class ReplicaKernels {
     this.#driver = options.sqliteDriver
     this.#mainHasSqlite = options.sqliteDriver !== undefined
     this.#main = this.newKernel()
+    // The main kernel folds its suffix (reads and writes cost O(suffix), not O(history)); every
+    // path that rematerializes it handles KERNEL_FRONTIER_REWIND by a full replay.
+    this.#main.enableFolding(options.fold)
     this.#control = options.privateLog && !options.blindHostMode ? this.newKernel({ blind: true }) : null
   }
 
@@ -124,6 +129,7 @@ export class ReplicaKernels {
 
   /** Swap the main kernel (frontier, final view and provisional snapshot state go with it). */
   replace(next: TopicKernel): void {
+    next.enableFolding(this.#o.fold)
     if (next !== this.#main) this.#retire(this.#main)
     this.#main = next
     this.#mainHasSqlite = this.#driver !== undefined

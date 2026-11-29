@@ -353,9 +353,15 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
     const cpRev = full.revision('local')
     const cpDigests = full.historyDigests
     const cpSeenOpsRoot = full.seenOpsRoot // committed lazily; included in gcRoots() once computed
-    for (const h of full.gcRoots()) {
+    // Copy every node reachable from the roots (the seen root links its bucket pages).
+    const pending = [...full.gcRoots()], copied = new Set<string>()
+    while (pending.length > 0) {
+      const h = pending.pop()!
+      if (copied.has(h)) continue
+      copied.add(h)
       const raw = await cas1.getRaw(h, 'any')
       if (raw !== null) await cas2.putRaw(h, raw, 'public')
+      pending.push(...(await cas1.get(h, 'any'))?.links ?? [])
     }
     const cpTopics = full.topics
 

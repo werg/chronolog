@@ -19,6 +19,13 @@ export interface CreateApplicationSessionOptions<D extends ApplicationDefinition
   readonly sqliteWasmBytes?: Uint8Array
   readonly materializedSnapshot?: Uint8Array
   readonly maxOperations?: number
+  /**
+   * Suffix folding of the main kernel (default `{ high: 1024, keep: 256 }`): once the replayable
+   * suffix exceeds `high` ops, all but about `keep` fold into the frontier and their outcomes and
+   * events move to a paged CAS archive, so writes and warm opens cost O(suffix). A late op that
+   * sorts before folded history replays every held op. Local only; never changes state or digests.
+   */
+  readonly fold?: { readonly high: number; readonly keep: number }
   /** Optional read-only untrusted HTTP CAS mirror URLs (GET <mirror>/cas/sha256-<hex>). */
   readonly casMirrors?: readonly string[]
 }

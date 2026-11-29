@@ -192,8 +192,9 @@ describe('warm open reads keys, not history', () => {
       // History is never read: no op, no envelope, and only the CAS nodes opening itself runs on
       // (the modules of the calls it makes, a root or two), whatever the history length.
       expect(reads.filter(factKey)).toEqual([])
-      expect(reads.filter(k => k.startsWith('cas/')).length).toBeLessThan(12)
-      expect(reads.length).toBeLessThan(25)
+      // (+ one node per nonempty page of the paged idempotency set, here at most 33).
+      expect(reads.filter(k => k.startsWith('cas/')).length).toBeLessThan(12 + 33)
+      expect(reads.length).toBeLessThan(25 + 33)
       expect(perfCounters()['envelope.decrypt'] ?? 0).toBe(0)
 
       // Held means stored: inspection, get and retry describe the unread ops exactly.

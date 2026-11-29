@@ -411,7 +411,7 @@ export class BlindHostControl {
   /**
    * The replica's state as bytes for `openBlindHostControl({ restore })`: the probe kernel's
    * materialized cache (and the admitted kernel's, when evidence excludes ops) with the seen-ops CAS
-   * nodes they need. Host-internal: the host computed it, so it is not signed; a restore checks it
+   * nodes they need (the paged root and its bucket nodes). Host-internal: the host computed it, so it is not signed; a restore checks it
    * against the genesis, ops and CAS it is given and rebuilds from genesis on any mismatch.
    */
   exportState(): Promise<Uint8Array> {
@@ -424,6 +424,12 @@ export class BlindHostControl {
         const node = await this.#cas.get(root, 'any')
         if (node === null) throw new Error('BLIND_HOST_SEEN_ROOT_MISSING')
         seen.push(encodeCasNode(node.bytes, node.links))
+        // The paged idempotency root links one node per bucket.
+        for (const link of node.links) {
+          const page = await this.#cas.get(link, 'any')
+          if (page === null) throw new Error('BLIND_HOST_SEEN_ROOT_MISSING')
+          seen.push(encodeCasNode(page.bytes, page.links))
+        }
         caches.push(encodeMaterializedCache(kernel.exportMaterializedCache()))
       }
       const parts = [...caches, ...seen]

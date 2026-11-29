@@ -26,7 +26,7 @@ import {
   type AdmissionEvidence,
   type SigningIdentity,
 } from '@chronolog/authority'
-import { encodeMaterializedCache, type KernelMaterializedCache, type KernelOperationInput, type TopicKernel } from '@chronolog/materializer'
+import { encodeMaterializedCache, loadOutcomeArchive, type KernelMaterializedCache, type LoadedOutcomeArchive, type KernelOperationInput, type TopicKernel } from '@chronolog/materializer'
 import { compareInputs } from './session-model.js'
 import { standardModuleHashes } from './standard-modules.js'
 import { writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
@@ -169,6 +169,7 @@ export class SessionSnapshots {
   #provisionalStored = false
   /** The replica's own sealed cache, waiting for the ops of its suffix. */
   #pendingCache: KernelMaterializedCache | null = null
+  #pendingArchive: LoadedOutcomeArchive | null = null
   #provisional: Provisional | null = null
   /** Frontier trusted without replay (`administrators`); `audit()` can still verify it. */
   #trusted: Provisional | null = null
@@ -248,15 +249,23 @@ export class SessionSnapshots {
    */
   /** Outcomes of the hydrated (not yet restored) local cache: the order fields of every op it folded. */
   get pendingLocalOutcomes(): KernelMaterializedCache['outcomes'] {
-    return this.#pendingCache?.outcomes ?? []
+    if (this.#pendingCache === null) return []
+    const archived = this.#pendingArchive?.outcomes ?? []
+    return archived.length === 0 ? this.#pendingCache.outcomes : [...archived, ...this.#pendingCache.outcomes]
   }
 
   async hydrateLocalCache(bytes: Uint8Array): Promise<void> {
     const opened = await this.#open(bytes, true)
     if (opened === null || opened.header.sealer !== this.#o.identity.publicKey) return
     if (opened.casNodes.length > 0) await this.#o.cas.putManyVerified(opened.casNodes)
+    // Folded outcomes live in CAS pages; a cache whose archive is not held cannot be restored.
+    const archive = (opened.cache.archivedCount ?? 0) > 0 ? await loadOutcomeArchive(this.#o.cas, opened.cache) : null
+    if ((opened.cache.archivedCount ?? 0) > 0 && archive === null) return
     this.#pendingCache = opened.cache
+    this.#pendingArchive = archive
     this.#o.facts.trust(opened.cache.orderOpIds)
+    // Archived ops were suffix ops this replica verified before it folded them.
+    if (archive !== null) this.#o.facts.trust(archive.outcomes.map(o => o.opId))
   }
 
   /** Is the bundle verified (sealed here, or attested by embedded evidence the log's policy verifies)? */
@@ -414,10 +423,11 @@ export class SessionSnapshots {
       if (!adopted && entry.stored && this.#provisional === null) this.#storeProvisional(null)
     }
     if (this.#pendingCache !== null && (eligible.length > 0 || this.#pendingCache.frontierOpIds.length > 0)) {
-      const cached = this.#pendingCache
+      const cached = this.#pendingCache, archive = this.#pendingArchive
       this.#pendingCache = null
+      this.#pendingArchive = null
       await this.#o.upgradeKernelForSqlite(cached.topics.$reducers)
-      if (await this.#o.kernel().restoreMaterializedCache(cached, eligible)) {
+      if (await this.#o.kernel().restoreMaterializedCache(cached, eligible, archive ?? undefined)) {
         this.#cacheHits++
         // The stored cache already describes this revision; do not rewrite it unless it changes.
         this.#lastPersistedDigest = this.#o.kernel().revision('local').digest

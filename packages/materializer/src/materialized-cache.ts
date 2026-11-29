@@ -54,7 +54,22 @@ export interface KernelMaterializedCache {
   readonly publicAuthorLastOpIds?: Readonly<Record<string, string>>
   /** Private logs: accepted encrypted ops per `${group}:${epoch}` (per-group `policy.maxOpsPerEpoch`). */
   readonly epochOpCounts?: Readonly<Record<string, number>>
+  /**
+   * Outcome archive: CAS hashes of `encodeOutcomePage` pages holding, in canonical order, the
+   * outcomes of the LAST `archivedCount` ops of `frontierOpIds` (ops this kernel folded out of its
+   * suffix). Frontier ops before them came from an adopted snapshot and have no outcomes.
+   */
+  readonly archive?: readonly string[]
+  readonly archivedCount?: number
 }
+
+/** One archived outcome page: outcomes plus the key group each encrypted op belonged to. */
+export interface OutcomePage {
+  readonly outcomes: readonly KernelOperationOutcome[]
+  readonly groups: readonly (string | null)[]
+}
+
+type OutcomeRow = [number, string, string, number, string | null, string | null, [number, string, JsonValue][]]
 
 const MAGIC = 0x434c4d43 // 'CLMC'
 const FORMAT = 3
@@ -78,13 +93,7 @@ export function encodeMaterializedCache(cache: KernelMaterializedCache): Uint8Ar
     if (index === undefined) { index = authors.length; authors.push(hex); authorIndex.set(hex, index) }
     return index
   }
-  const outcomes = cache.outcomes.map(o => {
-    const flags = (o.visibility === 'encrypted' ? F_ENCRYPTED : 0) | (o.outcome === 'rejected' ? F_REJECTED : 0) | (o.conflictRecorded === true ? F_CONFLICT : 0)
-    return [
-      authorOf(o.author), o.operationId, o.authorTimestampMs.toString(), flags, o.rejectionCode, o.rejectionDetail ?? null,
-      o.events.map(e => [e.eventOrdinal, e.topic, e.payload]),
-    ]
-  })
+  const outcomes = cache.outcomes.map(o => outcomeRow(o, authorOf))
   const header = utf8(JSON.stringify({
     logId: cache.logId,
     blindHostMode: cache.blindHostMode,
@@ -98,6 +107,7 @@ export function encodeMaterializedCache(cache: KernelMaterializedCache): Uint8Ar
     ...(cache.authorLastOpIds === undefined ? {} : { authorLastOpIds: cache.authorLastOpIds }),
     ...(cache.publicAuthorLastOpIds === undefined ? {} : { publicAuthorLastOpIds: cache.publicAuthorLastOpIds }),
     ...(cache.epochOpCounts === undefined ? {} : { epochOpCounts: cache.epochOpCounts }),
+    ...(cache.archive === undefined || cache.archive.length === 0 ? {} : { archive: cache.archive, archivedCount: cache.archivedCount ?? 0 }),
     authors,
   }))
   const body = utf8(JSON.stringify(outcomes))
@@ -132,7 +142,7 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
       logId: string; blindHostMode: boolean; topics: Record<string, JsonValue>; seenOpsRoot: string
       historyDigest: string; historyDigests: Record<string, string>; stateRoot: string; frontierMaxTimestampMs: string
       topicLastOpIds: Record<string, string>; authorLastOpIds?: Record<string, string>; publicAuthorLastOpIds?: Record<string, string>
-      epochOpCounts?: Record<string, number>; authors: string[]
+      epochOpCounts?: Record<string, number>; archive?: string[]; archivedCount?: number; authors: string[]
     }
     at += headerLen
     const readIds = (): string[] => {
@@ -146,26 +156,12 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
     const orderOpIds = readIds()
     const bodyLen = view.getUint32(at); at += 4
     if (at + bodyLen !== bytes.length) return null
-    const rows = JSON.parse(text.decode(bytes.subarray(at, at + bodyLen))) as [number, string, string, number, string | null, string | null, [number, string, JsonValue][]][]
+    const rows = JSON.parse(text.decode(bytes.subarray(at, at + bodyLen))) as OutcomeRow[]
     if (!Array.isArray(rows) || rows.length !== orderOpIds.length) return null
-    const outcomes: KernelOperationOutcome[] = rows.map((row, i) => {
-      const [authorIdx, operationId, ts, flags, rejectionCode, rejectionDetail, events] = row
-      const opId = orderOpIds[i]!
-      const author = header.authors[authorIdx]!
-      const authorTimestampMs = BigInt(ts)
-      return {
-        opId,
-        author,
-        operationId,
-        authorTimestampMs,
-        visibility: (flags & F_ENCRYPTED) !== 0 ? 'encrypted' : 'public',
-        outcome: (flags & F_REJECTED) !== 0 ? 'rejected' : 'accepted',
-        rejectionCode,
-        ...(rejectionDetail === null ? {} : { rejectionDetail }),
-        ...((flags & F_CONFLICT) !== 0 ? { conflictRecorded: true } : {}),
-        events: events.map(([eventOrdinal, topic, payload]) => ({ opId, eventOrdinal, topic, payload, author, operationId, authorTimestampMs })),
-      }
-    })
+    const outcomes: KernelOperationOutcome[] = rows.map((row, i) => outcomeOfRow(row, orderOpIds[i]!, header.authors))
+    const archive = Array.isArray(header.archive) ? header.archive.filter(h => typeof h === 'string') : []
+    const archivedCount = archive.length === 0 ? 0 : header.archivedCount ?? -1
+    if (!Number.isSafeInteger(archivedCount) || archivedCount < 0 || archivedCount > frontierOpIds.length) return null
     return {
       v: 2,
       logId: header.logId,
@@ -183,7 +179,63 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
       ...(header.authorLastOpIds === undefined ? {} : { authorLastOpIds: header.authorLastOpIds }),
       ...(header.publicAuthorLastOpIds === undefined ? {} : { publicAuthorLastOpIds: header.publicAuthorLastOpIds }),
       ...(header.epochOpCounts === undefined ? {} : { epochOpCounts: header.epochOpCounts }),
+      ...(archive.length === 0 ? {} : { archive, archivedCount }),
     }
+  } catch {
+    return null
+  }
+}
+
+function outcomeRow(o: KernelOperationOutcome, authorOf: (hex: string) => number): OutcomeRow {
+  const flags = (o.visibility === 'encrypted' ? F_ENCRYPTED : 0) | (o.outcome === 'rejected' ? F_REJECTED : 0) | (o.conflictRecorded === true ? F_CONFLICT : 0)
+  return [
+    authorOf(o.author), o.operationId, o.authorTimestampMs.toString(), flags, o.rejectionCode, o.rejectionDetail ?? null,
+    o.events.map(e => [e.eventOrdinal, e.topic, e.payload]),
+  ]
+}
+
+function outcomeOfRow(row: OutcomeRow, opId: string, authors: readonly string[]): KernelOperationOutcome {
+  const [authorIdx, operationId, ts, flags, rejectionCode, rejectionDetail, events] = row
+  const author = authors[authorIdx]
+  if (typeof author !== 'string') throw new Error('CACHE_AUTHOR_INVALID')
+  const authorTimestampMs = BigInt(ts)
+  return {
+    opId,
+    author,
+    operationId,
+    authorTimestampMs,
+    visibility: (flags & F_ENCRYPTED) !== 0 ? 'encrypted' : 'public',
+    outcome: (flags & F_REJECTED) !== 0 ? 'rejected' : 'accepted',
+    rejectionCode,
+    ...(rejectionDetail === null ? {} : { rejectionDetail }),
+    ...((flags & F_CONFLICT) !== 0 ? { conflictRecorded: true } : {}),
+    events: events.map(([eventOrdinal, topic, payload]) => ({ opId, eventOrdinal, topic, payload, author, operationId, authorTimestampMs })),
+  }
+}
+
+const PAGE_TAG = 'chronolog-outcome-page/v1'
+
+/** Encode archived outcomes (with their key groups) as one immutable CAS page (JSON, utf-8). */
+export function encodeOutcomePage(page: OutcomePage): Uint8Array {
+  const authors: string[] = []
+  const authorIndex = new Map<string, number>()
+  const authorOf = (hex: string): number => {
+    let index = authorIndex.get(hex)
+    if (index === undefined) { index = authors.length; authors.push(hex); authorIndex.set(hex, index) }
+    return index
+  }
+  const rows = page.outcomes.map(o => outcomeRow(o, authorOf))
+  return utf8(JSON.stringify({ tag: PAGE_TAG, ids: page.outcomes.map(o => o.opId), groups: page.groups, authors, rows }))
+}
+
+/** Decode an encodeOutcomePage page; null for any other or malformed input. */
+export function decodeOutcomePage(bytes: Uint8Array): OutcomePage | null {
+  try {
+    const raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as { tag?: unknown; ids?: unknown; groups?: unknown; authors?: unknown; rows?: unknown }
+    if (raw.tag !== PAGE_TAG || !Array.isArray(raw.ids) || !Array.isArray(raw.groups) || !Array.isArray(raw.authors) || !Array.isArray(raw.rows)) return null
+    const ids = raw.ids as string[], rows = raw.rows as OutcomeRow[], groups = raw.groups as (string | null)[]
+    if (rows.length !== ids.length || groups.length !== ids.length) return null
+    return { outcomes: rows.map((row, i) => outcomeOfRow(row, ids[i]!, raw.authors as string[])), groups }
   } catch {
     return null
   }
