@@ -78,6 +78,7 @@ export {
   ANONYMOUS_AUTHOR,
   operationIdDigest,
   isControlTopic,
+  MAX_CONTROL_OP_BYTES,
   type LogGenesis,
   type OperationCore,
   type SignedOperation,

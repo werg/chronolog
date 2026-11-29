@@ -12,6 +12,7 @@ import {
   encodeSignedOperation,
   encryptedEnvelopeDigest,
   isControlTopic,
+  MAX_CONTROL_OP_BYTES,
   normalizeAssumptionsConfig,
   normalizeJsonValue,
   operationIdDigest,
@@ -110,6 +111,11 @@ export class OperationAuthor {
     const core = this.#core(prepared, operationId, input.authorTimestampMs ?? (nowMs >= causalFloorMs ? nowMs : causalFloorMs))
     const signed = await signOperationCore(core, this.#device.identity.privateKey)
     const opBytes = encodeSignedOperation(signed)
+    // No host stores (and no peer receives through one) a control op over the shared bound:
+    // refuse it here, before it is stored and offered in every later sync round.
+    if (prepared.visibility === 'public' && prepared.updates.every(u => isControlTopic(u.topic))) {
+      check(opBytes.byteLength <= MAX_CONTROL_OP_BYTES, 'CONTROL_OP_TOO_LARGE')
+    }
     const opIdBytes = operationIdDigest(signed.coreBytes)
     const opId = bytesToHex(opIdBytes)
     const group = prepared.group

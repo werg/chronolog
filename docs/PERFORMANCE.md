@@ -190,6 +190,26 @@ Measured (Node 22, private log, SQL reducer; scratch harnesses mirroring Tendril
 | kernel, 3,000-op unfolded suffix: retained rollback states | 188 | 26 (test bound 40) |
 | kernel, 3,000 folded ops, checkpoint every 64: kept checkpoints | 45 | 6 (test bound 15) |
 
+## Large key groups (`bench/members.bench.ts`)
+
+One administrator admits hybrid-PQ members (X-Wing lockboxes, ~2.46 KB each) up to each count
+and removes one (a default-group rotation). Before, the rotation carried every lockbox inline and
+each grant stored its box in `$keys`, so rotations passed `MAX_CONTROL_OP_BYTES` above ~105
+members and `$keys` hit the 4 MiB topic-state limit (`limit:max_topic_state_bytes`) before 1,000
+members. Now rotations name a CAS lockbox set and grants a CAS grant node (CRDT contract,
+"Control-op size and CAS lockboxes"). Node 22, load average ~14 throughout (times noisy):
+
+| members | admit op (before → after) | removal op (before → after) | removal ms (before → after) | rotation CAS | `$keys` JSON after |
+|---|---|---|---|---|---|
+| 100 | 5,417 → 3,098 B | 246,764 → 640 B | 341 → 761 | 261 KB | 28 KB |
+| 250 | 7,815 → 3,098 B | 616,064 (over bound) → 640 B | 909 → 2,084 | 672 KB | 93 KB |
+| 500 | 10,213 → 3,098 B | 1,231,565 (over bound, rejected) → 640 B | 1,641 → 3,721 | 1.30 MB | 244 KB |
+| 1,000 | admission rejected before 1,000 → 3,098 B | n/a → 640 B | n/a → 14,822 | 2.54 MB | 620 KB |
+
+The admit op no longer grows with the number of retained epochs (one grant node per admission).
+Mean admitMember time grew with N in both runs (8/24/58 ms before at 100/250/500; 21/47/77/158 ms
+after at 100/250/500/1,000).
+
 ## Kernel lifetime
 
 `TopicKernel.dispose()` releases the kernel's QuickJS runtimes, snapshots, logs and caches; it is

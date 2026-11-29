@@ -50,6 +50,46 @@ export const DEFAULT_GROUP = 'default';
 const PRIVATE_GROUP_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
 const DEFAULT_POLICY = { rotateOnRemove: true, minSuite: SUITE_X25519, paddingBucketBytes: 0, hideEnvelopeAuthor: false };
 const MAX_LEAF_COUNT = 1048576;
+const LOCKBOX_SET_FORMAT = 'chronolog-lockbox-set/v1';
+const LOCKBOX_BUCKET_FORMAT = 'chronolog-lockboxes/v1';
+const BUCKET_KEY = /^[0-9a-f]{2}$/;
+/** A grant's boxes in public CAS: \`{ format, member, boxes: { [epoch]: box } }\` (\`grantGroupBoxes.epochBoxesRef\`). */
+const LOCKBOX_GRANT_FORMAT = 'chronolog-lockbox-grant/v1';
+
+/**
+ * Read a flat epoch's lockboxes from a public-CAS lockbox set (\`boxesRef\`): a root
+ * \`{ format: 'chronolog-lockbox-set/v1', epoch, buckets: { [pk.slice(0, 2)]: ref } }\` linking one
+ * node \`{ format: 'chronolog-lockboxes/v1', boxes: { [pk]: box } }\` per first public-key byte.
+ * The op names only the root (content-addressed: it commits to every box), so a rotation over N
+ * recipients is O(1) in op bytes; the boxes are validated exactly as inline ones, and a reader
+ * finds its own box by reading the root and one bucket. A missing node suspends the op
+ * (MissingDependency) until it syncs.
+ */
+function readLockboxSet(ref, epoch) {
+  if (typeof ref !== 'string' || !CAS_REF.test(ref)) return { ok: false, code: 'boxes_ref_invalid' };
+  const root = readCasJson(ref);
+  if (!root || typeof root !== 'object' || Array.isArray(root) || root.format !== LOCKBOX_SET_FORMAT || root.epoch !== epoch) {
+    return { ok: false, code: 'boxes_ref_invalid' };
+  }
+  const buckets = root.buckets;
+  if (!buckets || typeof buckets !== 'object' || Array.isArray(buckets)) return { ok: false, code: 'boxes_ref_invalid' };
+  const boxes = {};
+  for (const b of Object.keys(buckets).sort()) {
+    const bucketRef = buckets[b];
+    if (!BUCKET_KEY.test(b) || typeof bucketRef !== 'string' || !CAS_REF.test(bucketRef)) return { ok: false, code: 'boxes_ref_invalid' };
+    const node = readCasJson(bucketRef);
+    if (!node || node.format !== LOCKBOX_BUCKET_FORMAT || !node.boxes || typeof node.boxes !== 'object' || Array.isArray(node.boxes)) {
+      return { ok: false, code: 'boxes_ref_invalid' };
+    }
+    const keys = Object.keys(node.boxes);
+    if (keys.length === 0) return { ok: false, code: 'boxes_ref_invalid' };
+    for (const pk of keys) {
+      if (!HEX32.test(pk) || pk.slice(0, 2) !== b) return { ok: false, code: 'boxes_ref_invalid', detail: pk };
+      boxes[pk] = node.boxes[pk];
+    }
+  }
+  return { ok: true, boxes };
+}
 
 /** Envelope (\`$keys\`) group ids: \`default\` or an opaque lowercase 64-hex id. */
 export function isPublicGroupId(id) {
@@ -195,7 +235,15 @@ export function rotateGroup(group, input, options) {
     const header = epochHeader(input, group.policy);
     if (!header.ok) return header;
     if (isTreeSuite(header.suite)) return { ok: false, code: 'suite_invalid' };
-    const boxesRes = validateBoxesMap(input.boxes, { minSuite: group.policy.minSuite, recipient: options.recipient });
+    let rawBoxes = input.boxes;
+    if (input.boxesRef !== undefined) {
+      if (input.boxes !== undefined) return { ok: false, code: 'boxes_ref_invalid' };
+      const set = readLockboxSet(input.boxesRef, epoch);
+      if (!set.ok) return set;
+      rawBoxes = set.boxes;
+      if (typeof options.prefetch === 'function') options.prefetch(Object.keys(rawBoxes));
+    }
+    const boxesRes = validateBoxesMap(rawBoxes, { minSuite: group.policy.minSuite, recipient: options.recipient });
     if (!boxesRes.ok) return boxesRes;
     suite = header.suite;
     entry = {
@@ -203,7 +251,11 @@ export function rotateGroup(group, input, options) {
       suite,
       keyCommitment: input.keyCommitment,
       ...(input.mailboxVerifyKey ? { mailboxVerifyKey: input.mailboxVerifyKey } : {}),
-      boxes: kmFrom(Object.keys(boxesRes.boxes).sort().map(pk => [pk, boxesRes.boxes[pk]])),
+      // A CAS set stays named (hosts keep its nodes: control state references them) and the state
+      // records only who holds the epoch (\`activeMembers\`, sorted); later grants are inline.
+      ...(input.boxesRef !== undefined
+        ? { boxesRef: input.boxesRef, activeMembers: Object.keys(boxesRes.boxes).sort(), boxes: {} }
+        : { boxes: kmFrom(Object.keys(boxesRes.boxes).sort().map(pk => [pk, boxesRes.boxes[pk]])) }),
     };
   }
   return {
@@ -220,26 +272,40 @@ export function rotateGroup(group, input, options) {
  * administrator overwrite a box.
  */
 export function grantGroup(group, input, options) {
-  if (!HEX32.test(input.member || '') || !input.epochBoxes || typeof input.epochBoxes !== 'object' || Array.isArray(input.epochBoxes)) {
+  let epochBoxes = input.epochBoxes;
+  let stored = null;
+  if (input.epochBoxesRef !== undefined) {
+    // Boxes in a public-CAS grant node; the state keeps only \`{ ref }\` per (epoch, member), so
+    // admissions into a large group grow \`$keys\` by ~150 bytes per held epoch, not a box.
+    if (input.epochBoxes !== undefined || typeof input.epochBoxesRef !== 'string' || !CAS_REF.test(input.epochBoxesRef)) return { ok: false, code: 'grant_boxes_invalid' };
+    const node = readCasJson(input.epochBoxesRef);
+    if (!node || node.format !== LOCKBOX_GRANT_FORMAT || node.member !== input.member) return { ok: false, code: 'grant_boxes_invalid' };
+    epochBoxes = node.boxes;
+    stored = { ref: input.epochBoxesRef };
+  }
+  if (!HEX32.test(input.member || '') || !epochBoxes || typeof epochBoxes !== 'object' || Array.isArray(epochBoxes)) {
     return { ok: false, code: 'grant_boxes_invalid' };
   }
   const epochs = { ...group.epochs };
-  for (const [epKey, rawBox] of Object.entries(input.epochBoxes)) {
+  for (const [epKey, rawBox] of Object.entries(epochBoxes)) {
     const existing = epochs[epKey];
     if (!existing) return { ok: false, code: 'epoch_missing' };
-    if (isTreeSuite(existing.suite)) return { ok: false, code: 'tree_epoch_grant_invalid' };
-    if (kmGet(existing.boxes, input.member) !== undefined && options.allowReplace !== true) {
+    // A tree epoch takes write-once flat boxes too (a reader admitted after it, until the next
+    // tree rotation adds its leaf): the box seals the same epoch key under the same grant rules.
+    const holds = kmGet(existing.boxes, input.member) !== undefined ||
+      (Array.isArray(existing.activeMembers) && existing.activeMembers.includes(input.member));
+    if (holds && options.allowReplace !== true) {
       return { ok: false, code: 'box_already_exists' };
     }
     const res = validateBox(rawBox, group.policy.minSuite);
     if (!res.ok) return res;
     if (!recipientHoldsSuiteKey(options.memberRecord, res.suite)) return { ok: false, code: 'box_recipient_key_missing', detail: input.member };
-    epochs[epKey] = { ...existing, boxes: kmPut(existing.boxes, input.member, res.box) };
+    epochs[epKey] = { ...existing, boxes: kmPut(existing.boxes, input.member, stored || res.box) };
   }
   return { ok: true, group: { ...group, epochs } };
 }
 
-/** Members holding an epoch (flat box recipients and tree leaves). */
+/** Members holding an epoch (flat box recipients, tree leaves, recipients of a CAS lockbox set). */
 export function epochHolders(entry) {
   const out = new Set();
   if (!entry) return out;
@@ -252,7 +318,7 @@ export function latestEpoch(group) {
   return group && group.currentEpoch >= 0 && group.epochs ? group.epochs[String(group.currentEpoch)] || null : null;
 }
 
-/** Epochs of \`group\` addressed to \`member\` (box and/or tree leaf). */
+/** Epochs of \`group\` addressed to \`member\` (box, tree leaf, or a box in the epoch's CAS lockbox set). */
 export function memberEpochs(group, member) {
   const out = {};
   for (const [ep, entry] of Object.entries(group.epochs || {})) {
@@ -266,6 +332,7 @@ export function memberEpochs(group, member) {
         keyCommitment: entry.keyCommitment,
         ...(hasBox ? { box } : {}),
         ...(entry.treeRef ? { treeRef: entry.treeRef } : {}),
+        ...(entry.boxesRef && inTree ? { boxesRef: entry.boxesRef } : {}),
       };
     }
   }

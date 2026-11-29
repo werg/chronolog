@@ -47,12 +47,14 @@ import type { ApplicationDevice } from './device.js'
 import { hpkeOpenEpochKey, hpkeSealEpochKey, type EpochKeyBox, type KeysPolicy } from './genesis.js'
 import { DEFAULT_KEY_GROUP, KEYS_REGISTRY, KeyStore, keyGroupSlot, TREE_SEED_GROUP } from './key-store.js'
 import { keyedMapGet, keyedMapKeys } from './keyed-map.js'
+import { CAS_GRANT_MIN_HOLDERS, INLINE_LOCKBOX_BYTES, readLockboxFromSet, resolveGrantedBox, writeLockboxGrant, writeLockboxSet } from './lockbox-set.js'
 import type { FactStore } from './fact-store.js'
 import type { ApplicationOperation, ApplicationSubmission } from './operation.js'
 import type {
   AdmissionRoster,
   GroupMemberKeys,
   GroupSealedBox,
+  KeyGroupEpoch,
   KeyGroupState,
   KeysTopicState,
   MemberRecord,
@@ -493,7 +495,7 @@ export class KeyGroups {
           }
         }
       }
-      const box = keyedMapGet(entry.boxes, this.#self)
+      const box = await this.#epochBox(entry, this.#self)
       if (box === undefined) continue
       if (await this.#openLockbox(slot, scope, entry.epoch, commitment, box)) unlockedAny = true
     }
@@ -531,6 +533,37 @@ export class KeyGroups {
     return unlockedAny
   }
 
+  /**
+   * `grantGroupBoxes` fields for a `$keys` grant. In a large group (latest epoch held by at least
+   * CAS_GRANT_MIN_HOLDERS members) the boxes go to a public-CAS grant node (`epochBoxesRef`), so
+   * the public `$keys` state keeps a small `{ ref }` per granted epoch instead of a ~2.4 KB box
+   * and stays far below the topic-state limit; smaller groups grant inline.
+   */
+  async #grantBoxes(member: string, epochBoxes: Record<string, EpochKeyBox>, group: string = DEFAULT_KEY_GROUP): Promise<Record<string, JsonValue>> {
+    if (latestEpochHolders(this.keysState().groups[group]).length < CAS_GRANT_MIN_HOLDERS) return { epochBoxes: epochBoxes as unknown as JsonValue }
+    return { epochBoxesRef: await writeLockboxGrant(member, epochBoxes, (bytes, links) => this.#o.cas.put(bytes, links, 'public')) }
+  }
+
+  /** A `$keys` epoch's box for `publicKey`: inline, behind a grant `{ ref }`, or in the epoch's lockbox set. */
+  async #epochBox(entry: KeyGroupEpoch, publicKey: string): Promise<EpochKeyBox | undefined> {
+    const value = keyedMapGet(entry.boxes, publicKey) as unknown
+    if (value === undefined) return this.#setBox(entry, publicKey)
+    const found = await resolveGrantedBox(value, entry.epoch, async h => (await this.#o.cas.get(h, 'public'))?.bytes ?? null)
+    if ('missing' in found) { this.#missingTreeCasHashes.add(found.missing); return undefined }
+    return found.box ?? undefined
+  }
+
+  /**
+   * `publicKey`'s box in an epoch's CAS lockbox set (`boxesRef`), when it holds the epoch. A
+   * missing node is recorded for `missingTreeHashes()` (pulled like TreeKEM nodes).
+   */
+  async #setBox(entry: KeyGroupEpoch, publicKey: string): Promise<EpochKeyBox | undefined> {
+    if (typeof entry.boxesRef !== 'string' || !(entry.activeMembers ?? []).includes(publicKey)) return undefined
+    const found = await readLockboxFromSet(entry.boxesRef, publicKey, async h => (await this.#o.cas.get(h, 'public'))?.bytes ?? null)
+    if ('missing' in found) { this.#missingTreeCasHashes.add(found.missing); return undefined }
+    return found.box ?? undefined
+  }
+
   // ---- grants & rotation ----
 
   /** Boxes sealing every held epoch `>= minEpoch` of a group to `member` (epochs it already holds are skipped). */
@@ -541,7 +574,7 @@ export class KeyGroups {
     const minSuite = this.#groupMinSuite(group, registry)
     for (let ep = Math.max(0, minEpoch); ep <= state.currentEpoch; ep++) {
       const entry = state.epochs[String(ep)]
-      if (keyedMapGet(entry?.boxes, member.publicKey) !== undefined) continue
+      if (keyedMapGet(entry?.boxes, member.publicKey) !== undefined || entry?.activeMembers?.includes(member.publicKey) === true) continue
       const key = this.groupKey(group, ep, undefined, registry)
       if (key === undefined) continue
       const box = await this.sealBoxForMember(member, key, this.#groupScope(group, registry), ep, undefined, minSuite)
@@ -682,6 +715,12 @@ export class KeyGroups {
       }
     }
     const epochSuite = flatRequestedSuite ?? flatEpochSuite(policy.minSuite, boxCount > 0 && allPq)
+    // A large recipient set moves to a public-CAS lockbox set the op names (`boxesRef`), so the
+    // rotation op stays far below MAX_CONTROL_OP_BYTES for any group size.
+    const inline = JSON.stringify(boxes).length <= INLINE_LOCKBOX_BYTES
+    const boxesField: Record<string, JsonValue> = inline
+      ? { boxes: boxes as unknown as JsonValue }
+      : { boxesRef: await writeLockboxSet(nextEpoch, boxes, (bytes, links) => this.#o.cas.put(bytes, links, 'public')) }
     return {
       epoch: nextEpoch,
       update: header({
@@ -689,7 +728,7 @@ export class KeyGroups {
         suite: epochSuite,
         keyCommitment: epochKeyCommitment(key),
         mailboxVerifyKey: mailboxVerifyKey(key),
-        boxes: boxes as unknown as JsonValue,
+        ...boxesField,
       }),
     }
   }
@@ -709,7 +748,7 @@ export class KeyGroups {
     }
     const epochBoxes = await this.sealHeldEpochs(DEFAULT_KEY_GROUP, KEYS_REGISTRY, target, minEpoch)
     if (Object.keys(epochBoxes).length > 0) {
-      updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', member: target.publicKey, epochBoxes: epochBoxes as unknown as JsonValue } })
+      updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', member: target.publicKey, ...await this.#grantBoxes(target.publicKey, epochBoxes) } })
     }
     // `distribution: 'tree'`: retained epochs are granted as flat boxes above (history), and the
     // new reader joins the key tree in the same atomic op via an O(log N) tree rotation, so the
@@ -769,7 +808,7 @@ export class KeyGroups {
       await this.#o.submit({
         visibility: 'public',
         awaitMaterialized: true,
-        updates: [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: member.publicKey, epochBoxes: epochBoxes as unknown as JsonValue } }],
+        updates: [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: member.publicKey, ...await this.#grantBoxes(member.publicKey, epochBoxes) } }],
       })
       sealedMembers++
     }
@@ -1103,7 +1142,7 @@ export class KeyGroups {
       }
       const updates: TopicUpdate[] = []
       if (Object.keys(epochBoxes).length > 0) {
-        updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: memberPublicKey, epochBoxes: epochBoxes as unknown as JsonValue } })
+        updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: memberPublicKey, ...await this.#grantBoxes(memberPublicKey, epochBoxes, group) } })
       }
       if (this.keysPolicy(group).distribution === 'tree' && this.#o.isAdministrator(this.#self)) {
         const built = await this.buildRotationUpdate(group, { mode: 'tree', extraMembers: [target] })

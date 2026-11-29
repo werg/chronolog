@@ -39,6 +39,15 @@ export type EventPayload = JsonValue
 export const MAX_EVENT_BYTES = 16_384
 
 /**
+ * The bound on one signed control operation (a public op whose updates all target `$*` topics),
+ * in encoded bytes. Every control op is replicated to every replica and stored by blind hosts,
+ * which refuse larger ones (Tendriller's control store answers `size`); sessions refuse to author
+ * one (`CONTROL_OP_TOO_LARGE`), and bulk control data (large lockbox sets) moves to CAS nodes the
+ * op names instead.
+ */
+export const MAX_CONTROL_OP_BYTES = 256 * 1024
+
+/**
  * Time window of a host attestation (`chronolog/host-attestation/v2`), checked by
  * `chronolog/admission` against the admitting operation's `authorTimestampMs` only (never a wall
  * clock): `issuedAt - HOST_ATTESTATION_SKEW_MS <= authorTimestampMs < expiresAtMs` and

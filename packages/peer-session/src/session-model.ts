@@ -125,7 +125,10 @@ export interface KeyGroupEpoch {
   readonly mailboxVerifyKey?: string
   readonly treeRef?: string
   readonly leafCount?: number
+  /** Members holding the epoch: tree leaves, or the recipients of a CAS lockbox set (`boxesRef`). */
   readonly activeMembers?: readonly string[]
+  /** A public-CAS lockbox set (`chronolog-lockbox-set/v1`, `lockbox-set.ts`) holding the rotation's boxes. */
+  readonly boxesRef?: string
   /** Lockboxes by recipient, a bucketed keyed map (`keyed-map.ts`): read with `keyedMapGet` / `keyedMapKeys`. */
   readonly boxes: KeyedMap<EpochKeyBox>
 }
