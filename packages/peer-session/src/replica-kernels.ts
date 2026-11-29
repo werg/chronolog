@@ -72,6 +72,8 @@ export class ReplicaKernels {
   #final: TopicKernel | null = null
   /** Read views holding a kernel; a replaced kernel stays alive until its last view is released. */
   readonly #pins = new Map<TopicKernel, number>()
+  /** Roots captured by read views survive rewinds that replace snapshots inside the same kernel. */
+  readonly #viewRoots = new Map<string, number>()
   readonly #retired = new Set<TopicKernel>()
   /** Public-op evaluations shared by every kernel of this replica (one QuickJS evaluation per public op and pre-state). */
   readonly #publicEvaluations = createPublicEvaluationStore()
@@ -99,6 +101,13 @@ export class ReplicaKernels {
   /** Every live kernel (main first). */
   all(): TopicKernel[] {
     return [this.#main, this.#control, this.#admittedControl, this.#probe, this.#final].filter((k): k is TopicKernel => k !== null)
+  }
+
+  /** Live state and every unreleased view's captured CAS graph. */
+  gcRoots(): Set<string> {
+    const roots = new Set(this.#viewRoots.keys())
+    for (const kernel of this.all()) for (const root of kernel.gcRoots()) roots.add(root)
+    return roots
   }
 
   /** A fresh kernel for this log (session blind mode unless `blind` is set; SQLite once loaded). */
@@ -140,16 +149,23 @@ export class ReplicaKernels {
   }
 
   /**
-   * Keep `kernel` alive for a read view: a view captured before a kernel swap (snapshot settlement,
-   * SQLite upgrade, frontier rewind) still answers its queries at its own revision. Returns the
-   * release function (idempotent).
+   * Keep `kernel` and its captured CAS roots alive for a read view. A kernel swap must not dispose
+   * its query runtime, and a rewind inside the same kernel must not collect the view's old state.
+   * Capture synchronously with the view; release decrements only this capture (idempotently).
    */
   retain(kernel: TopicKernel): () => void {
+    const roots = kernel.gcRoots()
+    for (const root of roots) this.#viewRoots.set(root, (this.#viewRoots.get(root) ?? 0) + 1)
     this.#pins.set(kernel, (this.#pins.get(kernel) ?? 0) + 1)
     let released = false
     return () => {
       if (released) return
       released = true
+      for (const root of roots) {
+        const left = (this.#viewRoots.get(root) ?? 1) - 1
+        if (left > 0) this.#viewRoots.set(root, left)
+        else this.#viewRoots.delete(root)
+      }
       const left = (this.#pins.get(kernel) ?? 1) - 1
       if (left > 0) { this.#pins.set(kernel, left); return }
       this.#pins.delete(kernel)
@@ -315,5 +331,6 @@ export class ReplicaKernels {
     for (const kernel of [...this.all(), ...this.#retired]) kernel.dispose()
     this.#retired.clear()
     this.#pins.clear()
+    this.#viewRoots.clear()
   }
 }

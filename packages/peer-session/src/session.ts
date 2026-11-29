@@ -2389,7 +2389,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return this.#serial(async () => {
       if (this.#materializeDirty) await this.#rematerialize()
       const roots = new Set<string>(standardModuleHashes())
-      for (const kernel of this.#kernels.all()) for (const r of kernel.gcRoots()) roots.add(r)
+      for (const root of this.#kernels.gcRoots()) roots.add(root)
       for (const base of [this.#snapshots.replayBase, this.#controlSnapshots.replayBase]) {
         if (base !== null) { roots.add(parseCasRef(base.drvRef)); roots.add(parseCasRef(base.outputRef)) }
       }
