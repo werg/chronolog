@@ -417,8 +417,9 @@ export class ContentAddressedStore {
   async #prefetchLinks(links: readonly string[], allowedPartition: CasPartition | 'any'): Promise<void> {
     const queue = [...links]
     const seen = new Set<string>()
-    let budget = Math.min(FAULT_PREFETCH_NODES, Math.max(0, this.#maxCacheEntries - this.#cache.size))
-    while (queue.length > 0 && budget > 0) {
+    let budget = Math.min(FAULT_PREFETCH_NODES, Math.max(0, Math.floor(this.#maxCacheEntries / 2) - this.#cache.size))
+    // Read-ahead never evicts: it stops once the cache is half full (by entries or bytes).
+    while (queue.length > 0 && budget > 0 && this.#cacheBytes < this.#maxCacheBytes / 2) {
       const batch: { readonly hash: string; readonly partition: CasPartition }[] = []
       while (queue.length > 0 && batch.length < 128 && batch.length < budget) {
         const h = queue.shift()!

@@ -224,6 +224,19 @@ describe('warm open reads keys, not history', () => {
     })
   }
 
+  it('pays no warm-open cost on a never-opened device', async () => {
+    const { a, open, exported, digest } = await setup(true)
+    const fresh = new MemoryBytesStore()
+    const { store, reads } = recording(fresh)
+    resetPerfCounters()
+    const cold = await open(store, a)
+    expect(perfCounters()['session.open.cold']).toBe(1)
+    expect(perfCounters()['session.open.warm'] ?? 0).toBe(0)
+    expect(reads.filter(k => k.startsWith('v2/') && !k.endsWith('/genesis'))).toEqual([])
+    await cold.mergeFacts(exported)
+    expect(cold.revision().digest).toBe(digest)
+  })
+
   it('reads the envelopes of a store written before fact-heads once, then writes the heads', async () => {
     const { a, open, storeA, digest } = await setup(true)
     const headsKey = (await storeA.keys()).find(k => k.endsWith('/fact-heads'))!

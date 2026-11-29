@@ -1,0 +1,110 @@
+[
+  {
+    "n": 80,
+    "facts": 80,
+    "casNodes": 428,
+    "loadavg": 1.06,
+    "memory": {
+      "openMs": 31.69409399999995,
+      "mergeMs": 230.93367200000012,
+      "firstReadMs": 0.6427210000001651,
+      "counters": {
+        "cbor.decode": 592,
+        "cbor.decode.bytes": 1551633,
+        "cbor.encode": 2230,
+        "ed25519.verify": 80,
+        "kernel.materialize": 2,
+        "kernel.materialize.ms": 89.81,
+        "session.open.cold": 1,
+        "session.rematerialize": 2,
+        "session.rematerialize.ms": 94.93,
+        "sha256Sync": 1617,
+        "sha256Sync.bytes": 3730481,
+        "vm.admit": 2,
+        "vm.authorize": 80,
+        "vm.image.restore": 165,
+        "vm.query": 2,
+        "vm.reduce": 80,
+        "vm.verify": 1
+      }
+    },
+    "native": {
+      "openMs": 93.2327809999997,
+      "mergeMs": 218.1545470000001,
+      "firstReadMs": 0.4554120000002513,
+      "counters": {
+        "cbor.decode": 592,
+        "cbor.decode.bytes": 1551633,
+        "cbor.encode": 2230,
+        "ed25519.verify": 80,
+        "kernel.materialize": 2,
+        "kernel.materialize.ms": 77.49,
+        "session.open.cold": 1,
+        "session.rematerialize": 2,
+        "session.rematerialize.ms": 82.61,
+        "sha256Sync": 1617,
+        "sha256Sync.bytes": 3730481,
+        "vm.admit": 2,
+        "vm.authorize": 80,
+        "vm.image.restore": 165,
+        "vm.query": 2,
+        "vm.reduce": 80,
+        "vm.verify": 1
+      }
+    }
+  },
+  {
+    "n": 200,
+    "facts": 200,
+    "casNodes": 1034,
+    "loadavg": 1.06,
+    "memory": {
+      "openMs": 55.14548500000001,
+      "mergeMs": 493.623043999999,
+      "firstReadMs": 0.4688979999991716,
+      "counters": {
+        "cbor.decode": 1438,
+        "cbor.decode.bytes": 3451415,
+        "cbor.encode": 5248,
+        "ed25519.verify": 200,
+        "kernel.materialize": 2,
+        "kernel.materialize.ms": 177.68,
+        "session.open.cold": 1,
+        "session.rematerialize": 2,
+        "session.rematerialize.ms": 183.06,
+        "sha256Sync": 3789,
+        "sha256Sync.bytes": 7593457,
+        "vm.admit": 2,
+        "vm.authorize": 200,
+        "vm.image.restore": 405,
+        "vm.query": 2,
+        "vm.reduce": 200,
+        "vm.verify": 1
+      }
+    },
+    "native": {
+      "openMs": 164.95434400000158,
+      "mergeMs": 518.6576759999989,
+      "firstReadMs": 0.4555579999996553,
+      "counters": {
+        "cbor.decode": 1438,
+        "cbor.decode.bytes": 3451415,
+        "cbor.encode": 5248,
+        "ed25519.verify": 200,
+        "kernel.materialize": 2,
+        "kernel.materialize.ms": 182.67,
+        "session.open.cold": 1,
+        "session.rematerialize": 2,
+        "session.rematerialize.ms": 188.79,
+        "sha256Sync": 3789,
+        "sha256Sync.bytes": 7593457,
+        "vm.admit": 2,
+        "vm.authorize": 200,
+        "vm.image.restore": 405,
+        "vm.query": 2,
+        "vm.reduce": 200,
+        "vm.verify": 1
+      }
+    }
+  }
+]

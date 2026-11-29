@@ -317,6 +317,14 @@ evaluates them (`KernelOperationInput.load`), a decryption. A head is a function
 bytes, so `fact-heads` never goes stale; a store written before it reads its envelopes once and
 writes the heads. Inspection, `operations.get`/`retry` and idempotency see held ops as stored.
 
+A store without a sealed local cache (a never-opened device) skips all of this: it reads the
+log's few keys and nothing else (`session.open.cold` counts it, `session.open.warm` the probe).
+CAS read-ahead stops at half the cache (entries or bytes), so it never evicts. Cold first visit,
+`bench/coldmerge.bench.ts` (fresh device of the only, PQ member merging a notes page; median of 7,
+`bench/results/coldmerge-*.json`): merge 226/545 ms (80/200 notes, private, memory) at 1966d8c
+against 229–254/571–603 ms now across runs, and 234/543 → 231/494 ms for the public page-worker
+shape (`--public --genesis`): unchanged within noise.
+
 Warm reopen, settled profile (`coldopen.bench.ts --scenarios reopen --reps 5 --settled`: a peer
 retained every op, so none is `local-pending`; median, load ≈ 3;
 `bench/results/warm-open-keys-{before,after}.json`):

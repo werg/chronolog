@@ -1,4 +1,4 @@
-import { bytesToHex, hexToBytes, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, perfCount, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
 import {
   computeCasHash,
@@ -758,6 +758,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     }
     const cacheKey = `${prefix}materialized-cache`
     const headsKey = `${prefix}${FACT_HEADS_KEY}`
+    const logKeys = items.filter(i => i.key.startsWith(prefix)).map(i => i.key)
+    if (!logKeys.includes(cacheKey)) {
+      // No sealed local cache (a never-opened device, or a cache-less store): nothing can be held
+      // unread, so there is no warm-open probe; read whatever this log has (nothing, when cold).
+      perfCount('session.open.cold')
+      for (const entry of await read(logKeys)) await this.#ingestStoreEntry(entry)
+      return
+    }
+    perfCount('session.open.warm')
     let heads = new Map<string, EnvelopeHead>()
     for (const entry of await read(items.filter(i => i.key === cacheKey || i.key === headsKey).map(i => i.key))) {
       if (entry.key === cacheKey) await this.#ingestStoreEntry(entry)
