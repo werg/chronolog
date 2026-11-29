@@ -4,7 +4,7 @@ import type {
   InBandSignalingHandle, InBandSignalingOptions, PeerMediaController,
   PeerStreamsController, RtcSignalMessage, WebRtcSession,
 } from '@chronolog/transport-webrtc'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, perfCount } from '@chronolog/canonical'
 import { decodeEncryptedEnvelope, decodeSignedOperation, operationIdDigest } from '@chronolog/protocol'
 import { check, signRecord, verifyRecord, type Signed } from '@chronolog/authority'
 import type { AdmissionEvidence } from '@chronolog/authority'
@@ -199,9 +199,10 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       }
       session.setConnectedPeers(tracked.get(session)?.size ?? 0)
     }
-    await options.connection.close()
-    void iterator.return?.()
-  })()
+    // Closing never rejects: it runs from event handlers, timers and abort listeners.
+    try { await options.connection.close() } catch { /* the transport is gone either way */ }
+    try { void Promise.resolve(iterator.return?.()).catch(() => undefined) } catch { /* ignore */ }
+  })().catch(() => undefined)
 
   signal.addEventListener('abort', () => { void close().catch(() => undefined) }, { once: true })
 
@@ -272,8 +273,17 @@ export async function connectApplicationPeer(session: ApplicationSession, option
     const authorizeReader = (): void => {
       check(session.isReader(peerId) && session.isReader(session.device.identity.publicKey), 'RTC_FORBIDDEN')
     }
-    const sendRtc = (rtcMessage: RtcSignalMessage): Promise<void> =>
-      wire.send({ kind: 'rtc', message: rtcMessage } satisfies Message, authorizeReader)
+    // Signaling rides the wire's signal lane, past data backpressure. When even that lane is full
+    // an ICE candidate is dropped (trickle candidates are redundant and an ICE restart re-gathers
+    // them); anything else rejects, and the WebRTC layer reports it on the link's error path.
+    const sendRtc = (rtcMessage: RtcSignalMessage): Promise<void> => {
+      const message = { kind: 'rtc', message: rtcMessage } satisfies Message
+      if (rtcMessage.kind === 'candidate' && !wire.signalLaneHasRoom(4096)) {
+        perfCount('wire.rtc.candidate.dropped')
+        return Promise.resolve()
+      }
+      return wire.send(message, authorizeReader, { lane: 'signal' })
+    }
     const self = session.device.identity.publicKey
     const peerNonce = hello.value.payload.nonce
     const polite = self !== peerId ? self < peerId : localNonce < peerNonce
@@ -482,7 +492,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       const allowed = scope === 'public' || privateAllowed()
       const local = allowed ? session.factIds(scope) : undefined
       const step = local === undefined ? { reply: ranges.filter(r => !('ids' in r)).map(r => ({ prefix: r.prefix, ids: [] })), push: [], want: [] } : reconcileRanges(local, ranges)
-      if (allowed) void pushIds(scope, step.push)
+      if (allowed) void pushIds(scope, step.push).catch(() => { void close() })
       if (allowed && step.want.length > 0) {
         const requestId = crypto.randomUUID()
         if (owner) { wantRequests.set(requestId, roundId); rounds.get(roundId)?.wants.add(requestId) }

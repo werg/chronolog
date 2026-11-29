@@ -1,4 +1,5 @@
 import { MediaStreamTrack, RTCPeerConnection, RTCRtpCodecParameters } from 'werift'
+import { guarded } from './types.js'
 import type { MediaStream, PeerConfig, RTCDataChannel, RTCRtpSender } from 'werift'
 
 import { WEBRTC_LIMITS } from './channel.js'
@@ -69,7 +70,7 @@ export function createNativePeerConnection(configuration: RTCConfiguration = {},
     ...(configuration.bundlePolicy === undefined ? {} : { bundlePolicy: configuration.bundlePolicy }),
     ...(configuration.iceCandidatePoolSize === undefined ? {} : { iceCandidatePoolSize: configuration.iceCandidatePoolSize }),
   })
-  const events = new EventTarget(), channels = new Set<NativeDataChannel>()
+  const events = new GuardedEventTarget(), channels = new Set<NativeDataChannel>()
   const wrap = (channel: RTCDataChannel): NativeDataChannel => {
     const value = new NativeDataChannel(channel)
     channels.add(value)
@@ -143,7 +144,29 @@ export function createNativePeerConnection(configuration: RTCConfiguration = {},
   }
 }
 
-class NativeDataChannel extends EventTarget implements RtcDataChannel {
+/**
+ * An EventTarget whose listeners can never throw into werift's event loop: Node reports a
+ * listener's error as an uncaught exception (process exit), so each listener is guarded.
+ */
+class GuardedEventTarget extends EventTarget {
+  readonly #wrapped = new WeakMap<object, Map<string, EventListener>>()
+  override addEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: AddEventListenerOptions | boolean): void {
+    if (listener === null) return
+    const fn = typeof listener === 'function' ? listener : (event: Event) => { listener.handleEvent(event) }
+    let byType = this.#wrapped.get(listener)
+    if (byType === undefined) { byType = new Map(); this.#wrapped.set(listener, byType) }
+    let wrapped = byType.get(type)
+    if (wrapped === undefined) { wrapped = guarded(fn); byType.set(type, wrapped) }
+    super.addEventListener(type, wrapped, options)
+  }
+  override removeEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: EventListenerOptions | boolean): void {
+    if (listener === null) return
+    const wrapped = this.#wrapped.get(listener)?.get(type)
+    if (wrapped !== undefined) super.removeEventListener(type, wrapped, options)
+  }
+}
+
+class NativeDataChannel extends GuardedEventTarget implements RtcDataChannel {
   binaryType = 'arraybuffer'
   #closed = false
   readonly #channel: RTCDataChannel

@@ -1,4 +1,5 @@
 import { frameRtcPeerChannels, WEBRTC_LIMITS } from './channel.js'
+import { guarded } from './types.js'
 import type { PeerDataChannelConnection } from './channel.js'
 import {
   createPeerMediaAndStreams, serializeIceCandidate, validatePeerDescription, validatePeerIceCandidate,
@@ -72,11 +73,11 @@ export async function negotiateWebRtc(options: WebRtcOptions & {
   }
   const abort = (): void => { controller.abort(options.signal?.reason); void close().catch(() => undefined) }
   options.signal?.addEventListener('abort', abort, { once: true })
-  const failed = (): void => {
+  const failed = guarded((): void => {
     if (['failed', 'closed'].includes(connection.connectionState)) {
       controller.abort(new Error('WEBRTC_CONNECTION_FAILED')); void close().catch(() => undefined)
     }
-  }
+  })
   connection.addEventListener('connectionstatechange', failed)
 
   const sendLocalCandidate = (candidate: PeerIceCandidate | null): void => {
@@ -84,10 +85,10 @@ export async function negotiateWebRtc(options: WebRtcOptions & {
     sentCandidates += 1
     sentMessages += 1
     sentBytes += candidate ? new TextEncoder().encode(candidate.candidate).length : 4
-    void Promise.resolve(options.signaling.send({ kind: 'candidate', candidate })).catch(() => undefined)
+    void Promise.resolve().then(() => options.signaling.send({ kind: 'candidate', candidate })).catch(() => undefined)
   }
 
-  const onBootstrapCandidate: EventListener = event => {
+  const onBootstrapCandidate: EventListener = guarded((event: Event) => {
     if (!useTrickle || !bootstrapActive || signal.aborted) return
     const raw = (event as { candidate?: unknown }).candidate
     let candidate: PeerIceCandidate | null
@@ -97,7 +98,7 @@ export async function negotiateWebRtc(options: WebRtcOptions & {
       return
     }
     sendLocalCandidate(candidate)
-  }
+  })
   if (useTrickle) connection.addEventListener('icecandidate', onBootstrapCandidate)
 
   if (options.signal?.aborted === true) abort()
@@ -207,7 +208,7 @@ export async function negotiateWebRtc(options: WebRtcOptions & {
     bootstrapActive = false
     connection.removeEventListener('icecandidate', onBootstrapCandidate)
     if (useTrickle) {
-      void Promise.resolve(options.signaling.send({ kind: 'connected' })).catch(() => undefined)
+      void Promise.resolve().then(() => options.signaling.send({ kind: 'connected' })).catch(() => undefined)
     }
     outcome = {
       connection,

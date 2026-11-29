@@ -127,4 +127,38 @@ describe('W3C Perfect Negotiation and dynamic app:* streams', () => {
     expect(sent).toEqual([{ kind: 'description', description: { type: 'offer', sdp: 'v=0\r\no=restart\r\n' } }])
     stop.abort()
   })
+
+  it('never lets a failing signaling send escape an ICE candidate event (sync throw or rejection)', async () => {
+    const uncaught: unknown[] = []
+    const onUncaught = (error: unknown): void => { uncaught.push(error) }
+    process.on('uncaughtException', onUncaught)
+    process.on('unhandledRejection', onUncaught)
+    try {
+      const stop = new AbortController()
+      const pc = new MockPeerConnection()
+      const errors: unknown[] = []
+      const runtime = createPeerMediaAndStreams(pc, stop.signal, { onUnexpectedPreAuthChannel() {} })
+      let mode: 'throw' | 'reject' = 'throw'
+      runtime.attachInBandSignaling({
+        polite: true,
+        send() {
+          if (mode === 'throw') throw new Error('APPLICATION_NETWORK_BACKPRESSURE')
+          return Promise.reject(new Error('APPLICATION_NETWORK_BACKPRESSURE'))
+        },
+        onError(error) { errors.push(error); throw new Error('observer failure is isolated too') },
+      })
+      const candidate = { candidate: 'candidate:1 1 udp 2122260223 192.0.2.1 54400 typ host', sdpMid: '0', sdpMLineIndex: 0 }
+      for (let i = 0; i < 50; i++) {
+        mode = i % 2 === 0 ? 'throw' : 'reject'
+        expect(() => pc.dispatchEvent(Object.assign(new Event('icecandidate'), { candidate }))).not.toThrow()
+      }
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(errors.length).toBe(50)
+      stop.abort()
+    } finally {
+      process.off('uncaughtException', onUncaught)
+      process.off('unhandledRejection', onUncaught)
+    }
+    expect(uncaught).toEqual([])
+  })
 })

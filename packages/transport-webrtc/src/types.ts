@@ -160,3 +160,19 @@ export interface WebRtcRoute {
   readonly localCandidateType: IceCandidateType | null
   readonly remoteCandidateType: IceCandidateType | null
 }
+
+/**
+ * Wrap an event or callback handler so nothing escapes it: transport events (WebRTC, werift,
+ * WebSocket) and timers run outside any caller, so a throw would be an uncaught exception that
+ * takes the process down (Node reports EventTarget listener errors as uncaught). Errors go to
+ * `onError` (itself guarded) instead.
+ */
+export function guarded<A extends unknown[]>(fn: (...args: A) => void, onError?: (error: unknown) => void): (...args: A) => void {
+  return (...args: A): void => {
+    try {
+      fn(...args)
+    } catch (error) {
+      try { onError?.(error) } catch { /* the error path cannot fail the event loop */ }
+    }
+  }
+}

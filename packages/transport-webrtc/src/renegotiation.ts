@@ -1,4 +1,5 @@
 import { WEBRTC_LIMITS } from './channel.js'
+import { guarded } from './types.js'
 import type {
   InBandSignalingHandle, InBandSignalingOptions, PeerDataStream, PeerDataStreamOptions,
   PeerDescription, PeerIceCandidate, PeerMediaController, PeerStreamsController,
@@ -121,7 +122,7 @@ function wrapDataStream(channel: RtcDataChannel, label: string, parentSignal: Ab
     finish()
   }
   const onChannelClose = (): void => { finish() }
-  const onMessage: EventListener = event => {
+  const onMessage: EventListener = guarded((event: Event) => {
     if (closed) return
     const data: unknown = (event as MessageEvent).data
     let item: Uint8Array | string
@@ -154,7 +155,7 @@ function wrapDataStream(channel: RtcDataChannel, label: string, parentSignal: Ab
     queue.push(item)
     queuedBytes += bytes
     wake?.(); wake = undefined
-  }
+  })
 
   channel.addEventListener('message', onMessage)
   channel.addEventListener('close', onChannelClose)
@@ -353,20 +354,22 @@ export function createPeerMediaAndStreams(
     }
   }
 
-  const onNegotiationNeeded: EventListener = () => {
+  const onNegotiationNeeded: EventListener = guarded(() => {
     if (!inBand || closed || sessionSignal.aborted) return
     void enqueueOffer(false)
-  }
+  }, reportError)
 
-  const onIceCandidate: EventListener = event => {
+  const onIceCandidate: EventListener = guarded((event: Event) => {
     if (!inBand || closed || sessionSignal.aborted) return
     const raw = (event as { candidate?: unknown }).candidate
     let candidate: PeerIceCandidate | null
     try { candidate = serializeIceCandidate(raw) } catch { return }
-    void inBand.send({ kind: 'candidate', candidate }).catch(reportError)
-  }
+    const link = inBand
+    // A send may throw synchronously (a full or closed link): turn it into a rejection.
+    void Promise.resolve().then(() => link.send({ kind: 'candidate', candidate })).catch(reportError)
+  }, reportError)
 
-  const onIceConnectionStateChange: EventListener = () => {
+  const onIceConnectionStateChange: EventListener = guarded(() => {
     if (!inBand || closed || sessionSignal.aborted) return
     const state = connection.iceConnectionState
     if (state === 'connected' || state === 'completed') {
@@ -384,9 +387,9 @@ export function createPeerMediaAndStreams(
       }, ICE_RESTART_DEBOUNCE_MS)
       if (typeof restartTimer === 'object' && 'unref' in restartTimer) (restartTimer as { unref(): void }).unref()
     }
-  }
+  }, reportError)
 
-  const onDataChannel: EventListener = event => {
+  const onDataChannel: EventListener = guarded((event: Event) => {
     const channel = (event as unknown as { channel?: RtcDataChannel }).channel
     if (!channel) return
     if (!inBand) {
@@ -407,9 +410,9 @@ export function createPeerMediaAndStreams(
     for (const listener of streamListeners) {
       try { listener(stream) } catch { /* Listener failure stays isolated. */ }
     }
-  }
+  }, reportError)
 
-  const onTrack: EventListener = event => {
+  const onTrack: EventListener = guarded((event: Event) => {
     if (closed || sessionSignal.aborted) return
     const raw = event as unknown as { track?: unknown; streams?: readonly unknown[]; transceiver?: unknown }
     if (!raw.track) return
@@ -425,7 +428,7 @@ export function createPeerMediaAndStreams(
     for (const listener of trackListeners) {
       try { listener(trackEvent) } catch { /* Listener failure stays isolated. */ }
     }
-  }
+  }, reportError)
 
   connection.addEventListener('datachannel', onDataChannel)
   connection.addEventListener('track', onTrack)

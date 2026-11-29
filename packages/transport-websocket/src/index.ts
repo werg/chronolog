@@ -81,8 +81,15 @@ function messageChannel(socket: PeerWebSocket, admitted: Promise<unknown>, fail:
   const events = new EventTarget(), listeners: Array<readonly [string, EventListener]> = []
   let closed = false, allowed = false, threshold = 0, timer: ReturnType<typeof setTimeout> | undefined
   socket.binaryType = 'arraybuffer'
+  // Socket events and our own listeners run outside any caller: a throw would be an uncaught
+  // exception (process exit in Node). Every error goes to the channel's failure path instead.
+  const guard = (listener: EventListener): EventListener => event => {
+    try { listener(event) } catch (error) { try { failed(error) } catch { /* already closing */ } }
+  }
+  const wrapped = new WeakMap<EventListener, Map<string, EventListener>>()
   const on = (type: string, listener: EventListener): void => {
-    listeners.push([type, listener]); socket.addEventListener(type, listener)
+    const safe = guard(listener)
+    listeners.push([type, safe]); socket.addEventListener(type, safe)
   }
   const close = (): void => {
     if (closed) return
@@ -99,6 +106,9 @@ function messageChannel(socket: PeerWebSocket, admitted: Promise<unknown>, fail:
   }
   const poll = (): void => {
     timer = undefined
+    try { pollNow() } catch (error) { failed(error) }
+  }
+  const pollNow = (): void => {
     if (closed) return
     if (buffered() <= threshold) events.dispatchEvent(new Event('bufferedamountlow'))
     else if (!closed) timer = setTimeout(poll, 10)
@@ -131,7 +141,16 @@ function messageChannel(socket: PeerWebSocket, admitted: Promise<unknown>, fail:
       socket.send(data); watch()
     },
     close,
-    addEventListener: (type, listener) => events.addEventListener(type, listener),
-    removeEventListener: (type, listener) => events.removeEventListener(type, listener),
+    addEventListener: (type, listener) => {
+      let byType = wrapped.get(listener)
+      if (byType === undefined) { byType = new Map(); wrapped.set(listener, byType) }
+      let safe = byType.get(type)
+      if (safe === undefined) { safe = guard(listener); byType.set(type, safe) }
+      events.addEventListener(type, safe)
+    },
+    removeEventListener: (type, listener) => {
+      const safe = wrapped.get(listener)?.get(type)
+      if (safe !== undefined) events.removeEventListener(type, safe)
+    },
   }
 }

@@ -50,6 +50,10 @@ function decodeFragment(frame: Uint8Array): { id: number; position: number; tota
   return { id: view.getUint32(1), position: view.getUint32(5), total: view.getUint32(9), chunk: frame.subarray(FRAGMENT_HEADER) }
 }
 
+/** Budget of the wire's signal lane (WebRTC descriptions and ICE candidates). */
+export const SIGNAL_LANE_MESSAGES = 256
+export const SIGNAL_LANE_BYTES = 512 * 1024
+
 export class ApplicationMessageWire {
   readonly #connection: FramedPeerConnection
   readonly #signal: AbortSignal
@@ -68,15 +72,43 @@ export class ApplicationMessageWire {
   get stats(): { readonly sentBytes: number; readonly receivedBytes: number } {
     return { sentBytes: this.#sentBytes, receivedBytes: this.#receivedBytes }
   }
-  send(value: unknown, authorize?: () => void): Promise<void> {
+  /**
+   * Queue one message. Never throws synchronously: a full queue, an aborted link or an oversize
+   * value rejects the returned promise, so a caller in an event handler cannot crash its process.
+   * `lane: 'signal'` (small, time-critical control messages such as WebRTC descriptions and ICE
+   * candidates) is exempt from the data lane's backpressure and bounded by its own small budget
+   * (`SIGNAL_LANE_MESSAGES` / `SIGNAL_LANE_BYTES`); the caller decides what to do when it is full.
+   */
+  send(value: unknown, authorize?: () => void, options: { readonly lane?: 'data' | 'signal' } = {}): Promise<void> {
+    try {
+      return this.#send(value, authorize, options.lane ?? 'data')
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
+  }
+
+  /** Whether the signal lane can take another message of about `bytes` bytes. */
+  signalLaneHasRoom(bytes = 0): boolean {
+    return this.#signalPending < SIGNAL_LANE_MESSAGES && this.#signalBytes + bytes <= SIGNAL_LANE_BYTES
+  }
+
+  #signalPending = 0
+  #signalBytes = 0
+
+  #send(value: unknown, authorize: (() => void) | undefined, lane: 'data' | 'signal'): Promise<void> {
     this.#signal.throwIfAborted()
-    requireNetwork(this.#pending < APPLICATION_NETWORK_LIMITS.queuedMessages, 'APPLICATION_NETWORK_BACKPRESSURE')
     const bytes = encodeWireValue(value)
     const kind = typeof (value as { kind?: unknown } | null)?.kind === 'string' ? (value as { kind: string }).kind : 'unknown'
     perfCount(`wire.send.${kind}`); perfCount(`wire.send.${kind}.bytes`, bytes.length)
-    requireNetwork(bytes.length > 0 && bytes.length <= APPLICATION_NETWORK_LIMITS.messageBytes &&
-      this.#pendingBytes + bytes.length <= APPLICATION_NETWORK_LIMITS.queuedBytes, 'APPLICATION_NETWORK_BACKPRESSURE')
-    this.#pending++; this.#pendingBytes += bytes.length
+    requireNetwork(bytes.length > 0 && bytes.length <= APPLICATION_NETWORK_LIMITS.messageBytes, 'APPLICATION_NETWORK_BACKPRESSURE')
+    if (lane === 'signal') {
+      requireNetwork(this.signalLaneHasRoom(bytes.length), 'APPLICATION_NETWORK_BACKPRESSURE')
+    } else {
+      requireNetwork(this.#pending < APPLICATION_NETWORK_LIMITS.queuedMessages &&
+        this.#pendingBytes + bytes.length <= APPLICATION_NETWORK_LIMITS.queuedBytes, 'APPLICATION_NETWORK_BACKPRESSURE')
+    }
+    const signalLane = lane === 'signal'
+    if (signalLane) { this.#signalPending++; this.#signalBytes += bytes.length } else { this.#pending++; this.#pendingBytes += bytes.length }
     const queued = timeout(this.#timeoutMs, 'APPLICATION_NETWORK_WRITE_TIMEOUT')
     const signal = AbortSignal.any([this.#signal, queued.signal])
     const task = this.#tail.then(async () => {
@@ -90,7 +122,10 @@ export class ApplicationMessageWire {
         await interruptible(this.#connection.send(frame, { signal }), signal)
         this.#sentBytes += frame.length
       }
-    }).finally(() => { queued.cancel(); this.#pending--; this.#pendingBytes -= bytes.length })
+    }).finally(() => {
+      queued.cancel()
+      if (signalLane) { this.#signalPending--; this.#signalBytes -= bytes.length } else { this.#pending--; this.#pendingBytes -= bytes.length }
+    })
     this.#tail = task.catch(() => undefined)
     return task
   }
