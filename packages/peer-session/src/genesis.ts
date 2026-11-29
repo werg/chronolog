@@ -29,6 +29,7 @@ import {
   type FuelPolicy,
   type TopicBinding,
 } from '@chronolog/protocol'
+import type { LogTargetPolicy } from './branches.js'
 import { STANDARD_MODULE_IMPORTS as STANDARD_IMPORT_REFS, STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
 
 /** One HPKE lockbox. Every box names its suite explicitly; a box never inherits an epoch's suite. */
@@ -201,6 +202,9 @@ export interface CreateLogGenesisOptions {
   readonly bundle?: PackedBundleInput
   /** Enable verified cross-log sub-state mounts (`$mounts` bound to `chronolog/mounts:verifiedMounts`). */
   readonly enableMounts?: boolean
+  /** Cooperative branch notices and state-defined cross-log/import permissions. */
+  readonly enableBranches?: boolean
+  readonly logTargets?: LogTargetPolicy
   /** Enable M-of-N attested builds/audits (`$builders` + `attestedReducers` on `$reducers`). */
   readonly builders?: BuildersSeed
   /** Application topics to register in `$reducers.topics` alongside standard `$*` control topics. */
@@ -322,6 +326,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     $keys: { module: 'chronolog/groups', export: 'keyGroups' },
     $publications: { module: 'chronolog/publications', export: 'signedReleases' },
   }
+  if (options.enableBranches === true) topicBindings.$branches = { module: 'chronolog/branches', export: 'registeredBranches' }
   if (options.enableMounts === true || options.builders?.requireMountApproval != null) {
     topicBindings.$mounts = { module: 'chronolog/mounts', export: 'verifiedMounts' }
   }
@@ -387,10 +392,12 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
       members,
       admission: admissionPolicy,
       schedule,
+      ...(options.logTargets !== undefined ? { logTargets: options.logTargets as unknown as JsonValue } : options.enableBranches === true ? { logTargets: { sources: [], registryTopic: '$branches' } } : {}),
       ...(options.snapshotTrust === undefined ? {} : { snapshotTrust: options.snapshotTrust }),
       ...(options.signalPolicy === undefined ? {} : { signals: options.signalPolicy }),
       ...(options.topicAccess === undefined ? {} : { topicAccess: options.topicAccess as unknown as JsonValue }),
     },
+    ...(options.enableBranches === true ? { $branches: { branches: {} } } : {}),
     $seals: {
       reducers: sealReducers,
       paths: sealPaths,

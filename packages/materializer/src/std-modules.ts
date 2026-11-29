@@ -14,6 +14,7 @@ import { STD_MOUNTS_SOURCE } from './std/mounts.js'
 import { STD_BUILDERS_SOURCE } from './std/builders.js'
 import { STD_REGISTRY_SOURCE } from './std/registry.js'
 import { STD_ADMISSION_SOURCE } from './std/admission.js'
+import { STD_BRANCHES_SOURCE } from './std/branches.js'
 import { STD_SEALS_SOURCE } from './std/seals.js'
 import { STD_REDUCER_SOURCE } from './std/reducer.js'
 import { STD_KEYBOX_SOURCE } from './std/keybox.js'
@@ -37,6 +38,7 @@ export {
   STD_BUILDERS_SOURCE,
   STD_REGISTRY_SOURCE,
   STD_ADMISSION_SOURCE,
+  STD_BRANCHES_SOURCE,
   STD_SEALS_SOURCE,
   STD_REDUCER_SOURCE,
   STD_GROUPS_SOURCE,
@@ -1314,6 +1316,7 @@ export function defineSqlReducer(spec) {
 
 export const STANDARD_MODULE_SOURCES: Readonly<Record<string, string>> = Object.freeze({
   'chronolog/admission': STD_ADMISSION_SOURCE,
+  'chronolog/branches': STD_BRANCHES_SOURCE,
   'chronolog/reducer': STD_REDUCER_SOURCE,
   'chronolog/groups': STD_GROUPS_SOURCE,
   'chronolog/keybox': STD_KEYBOX_SOURCE,
@@ -1340,6 +1343,7 @@ export const STANDARD_MODULE_SOURCES: Readonly<Record<string, string>> = Object.
 
 export const STANDARD_MODULE_BUILTINS: Readonly<Record<string, readonly ChronologBuiltinName[]>> = Object.freeze({
   'chronolog/admission': ['chronolog:crypto'],
+  'chronolog/branches': [],
   'chronolog/seals': [],
   'chronolog/reducer': [],
   'chronolog/groups': ['chronolog:cas'],

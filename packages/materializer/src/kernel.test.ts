@@ -31,6 +31,7 @@ function makeOp(
     authorTimestampMs,
     nonce: new Uint8Array(16).fill(nonceByte),
     visibility,
+    ...(visibility === 'encrypted' ? { encryptionContext: { group: 'default', epoch: 0 } } : {}),
     updates,
   }
   return { opId: operationIdDigest(core), core }

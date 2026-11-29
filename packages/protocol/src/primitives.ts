@@ -10,7 +10,7 @@ export const DOMAINS = {
   materializedLog: 'chronolog/materialized-log/v1',
   publication: 'chronolog/publication/v1',
   /** Seal of a snapshot bundle (v4, see `@chronolog/peer-session` snapshot-codec.ts). */
-  snapshotBundle: 'chronolog/snapshot-bundle/v4',
+  snapshotBundle: 'chronolog/snapshot-bundle/v5',
 } as const
 
 export type ProtocolDomain = (typeof DOMAINS)[keyof typeof DOMAINS]

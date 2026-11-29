@@ -26,9 +26,9 @@ import {
   type AdmissionEvidence,
   type SigningIdentity,
 } from '@chronolog/authority'
-import type { KernelMaterializedCache, KernelOperationInput, TopicKernel } from '@chronolog/materializer'
-import { compareInputs } from './session-model.js'
-import { writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
+import { computePartitionRoots, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
+import type { ComputationResult } from '@chronolog/protocol'
+import { parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import type { FactStore } from './fact-store.js'
 import type { SessionContent } from './session-content.js'
 import type { CheckpointBootstrapSnapshot, SessionCasNode } from './session-model.js'
@@ -62,6 +62,7 @@ export interface SessionSnapshotsOptions {
   readonly facts: FactStore
   readonly content: SessionContent
   readonly kernel: () => TopicKernel
+  readonly replayCheckpoint: ReplayCheckpointCompiler
   /** Swap the main kernel (disposes the previous one, drops the final kernel). */
   readonly replaceKernel: (next: TopicKernel) => void
   readonly newKernel: (options?: { readonly blind?: boolean; readonly replaySliceMs?: number }) => TopicKernel
@@ -146,8 +147,9 @@ export class SessionSnapshots {
   #rejected = 0
   #cacheHits = 0
   #lastPersistedDigest = ''
+  #replayBase: ComputationResult | null = null
   /** State at the latest verified checkpoint (computed once per checkpoint, for export). */
-  #attested: { readonly key: string; readonly cache: KernelMaterializedCache; readonly roots: ReadonlySet<string>; readonly partitions: SnapshotBundleHeader['partitions'] } | null = null
+  #attested: { readonly key: string; readonly cache: KernelMaterializedCache; readonly roots: ReadonlySet<string>; readonly partitions: SnapshotBundleHeader['partitions']; readonly derivation: ComputationResult } | null = null
 
   constructor(options: SessionSnapshotsOptions) { this.#o = options }
 
@@ -159,6 +161,7 @@ export class SessionSnapshots {
   get rejections(): readonly SnapshotRejection[] { return this.#rejections }
   get cacheHits(): number { return this.#cacheHits }
   get lastPersistedDigest(): string { return this.#lastPersistedDigest }
+  get replayBase(): ComputationResult | null { return this.#replayBase }
 
   /** Forget the provisional / trusted frontier (the kernel it rested on was replaced). */
   dropProvisional(): void {
@@ -224,6 +227,7 @@ export class SessionSnapshots {
     if (opened === null || opened.header.sealer !== this.#o.identity.publicKey) return
     if (opened.casNodes.length > 0) await this.#o.cas.putManyVerified(opened.casNodes)
     this.#pendingCache = opened.cache
+    this.#replayBase = opened.replayBase
     this.#o.facts.trust(opened.cache.orderOpIds)
   }
 
@@ -237,6 +241,10 @@ export class SessionSnapshots {
     const own = this.#o.controlKernel()
     const kernel = own ?? this.#o.newKernel()
     try {
+      if (own === null) {
+        const replay = await kernel.materialize([...this.#o.facts.kernelInputs(false).values()])
+        if (replay.pendingDependencies.length > 0 || replay.stuck !== undefined) return false
+      }
       const decision = await evaluateAdmission({
         logId: this.#o.logId,
         ops: checkpointInclusionRefs(target),
@@ -257,7 +265,7 @@ export class SessionSnapshots {
    * verified by a background replay once they are all held.
    */
   async adopt(
-    bundle: { readonly cache: KernelMaterializedCache; readonly casNodes: OpenedSnapshotBundle['casNodes']; readonly header?: SnapshotBundleHeader },
+    bundle: { readonly cache: KernelMaterializedCache; readonly casNodes: OpenedSnapshotBundle['casNodes']; readonly header?: SnapshotBundleHeader; readonly replayBase?: ComputationResult | null },
     options: { readonly force?: boolean; readonly bytes?: Uint8Array } = {},
   ): Promise<boolean> {
     const { cache, casNodes, header } = bundle
@@ -277,13 +285,14 @@ export class SessionSnapshots {
     if (casNodes.length > 0) await this.#o.cas.putManyVerified(casNodes)
     await this.#o.upgradeKernelForSqlite(cache.topics.$reducers)
     if (!await this.#o.kernel().restoreSnapshotFrontier(cache)) return false
+    this.#replayBase = bundle.replayBase ?? header?.derivation ?? null
     this.#cacheHits++
     const frontier: Provisional = {
       sealer: header?.sealer ?? this.#o.identity.publicKey,
       stateRoot: cache.stateRoot,
       historyDigest: cache.historyDigest,
       frontierMaxTimestampMs: BigInt(cache.frontierMaxTimestampMs ?? 0n),
-      opIds,
+      opIds: header?.ops.ids ?? opIds,
     }
     this.#provisional = trust === 'provisional' ? frontier : null
     this.#trusted = trust === 'trusted' ? frontier : null
@@ -324,22 +333,15 @@ export class SessionSnapshots {
    * through the same adoption path as a bundle sealed by this device.
    */
   async adoptCheckpoint(snapshot: CheckpointBootstrapSnapshot, frontier: { readonly includedOpIds: readonly string[]; readonly closedThroughMs: bigint }): Promise<boolean> {
-    const cache: KernelMaterializedCache = {
-      v: 2,
-      logId: this.#o.logId,
-      blindHostMode: this.#o.blindHostMode,
-      topics: snapshot.topics,
-      seenOpsRoot: snapshot.seenOpsRoot,
-      historyDigest: snapshot.historyDigest,
-      historyDigests: snapshot.historyDigests,
-      stateRoot: snapshot.stateRoot,
-      frontierOpIds: frontier.includedOpIds,
-      frontierMaxTimestampMs: frontier.closedThroughMs,
-      orderOpIds: [],
-      outcomes: [],
-      topicLastOpIds: {},
-    }
-    return this.adopt({ cache, casNodes: [] }, { force: true })
+    // Load the actual derivation output: fabricating a cache from topic values loses the
+    // last-operation indexes, source receipts, signed epoch budgets and exact history coverage.
+    const cache = await readReplayCheckpoint(this.#o.cas, snapshot.derivation.outputRef, this.#o.privateLog && !this.#o.blindHostMode ? 'private' : 'public')
+    const coverage = [...cache.frontierOpIds, ...cache.orderOpIds].sort()
+    if (cache.logId !== this.#o.logId || cache.blindHostMode !== this.#o.blindHostMode ||
+        cache.stateRoot !== snapshot.stateRoot || cache.historyDigest !== snapshot.historyDigest || cache.seenOpsRoot !== snapshot.seenOpsRoot ||
+        coverage.length !== frontier.includedOpIds.length || coverage.some((id, index) => id !== frontier.includedOpIds[index]) ||
+        cache.frontierMaxTimestampMs > frontier.closedThroughMs) return false
+    return this.adopt({ cache, casNodes: [], replayBase: snapshot.derivation }, { force: true })
   }
 
   /**
@@ -439,6 +441,7 @@ export class SessionSnapshots {
   }
 
   #reject(pending: Provisional, trusted: boolean): void {
+    this.#replayBase = null
     this.#rejectedBundles.add(rejectionKey(pending.sealer, pending.stateRoot, pending.historyDigest))
     this.record({
       kind: 'snapshot_rejected',
@@ -479,6 +482,7 @@ export class SessionSnapshots {
         partitions: kernel.partitionRoots(),
         envelopes: snapshotCoverage(this.#o.facts.envelopeDigestsOf([...cache.frontierOpIds, ...cache.orderOpIds])),
         evidence: [],
+        replayBase: this.#replayBase,
         sealer: this.#o.identity,
       })
       // The heads let the next warm open hold the envelopes this cache folded from their keys alone.
@@ -495,7 +499,7 @@ export class SessionSnapshots {
    * State at the latest verified admission checkpoint whose ops this replica holds, computed on a
    * fresh kernel once per checkpoint (or taken from the main kernel when it is exactly there).
    */
-  async #attestedFrontier(): Promise<{ readonly evidence: readonly AdmissionEvidence[]; readonly cache: KernelMaterializedCache; readonly roots: ReadonlySet<string>; readonly partitions: SnapshotBundleHeader['partitions'] } | null> {
+  async #attestedFrontier(): Promise<{ readonly evidence: readonly AdmissionEvidence[]; readonly cache: KernelMaterializedCache; readonly roots: ReadonlySet<string>; readonly partitions: SnapshotBundleHeader['partitions']; readonly derivation: ComputationResult } | null> {
     const verified = this.#o.admission().verifiedEvidence
     let target: AdmissionEvidence | null = null
     let targetClosed = -1n
@@ -515,36 +519,24 @@ export class SessionSnapshots {
     chain.push(target)
     const key = await evidenceDigest(target)
     if (this.#attested?.key !== key) {
-      const kernel = this.#o.kernel()
-      const covered = new Set(payload.inclusions.map(i => i.opId))
-      const main = kernel.exportMaterializedCache({ suffix: false })
-      if (main.stateRoot === payload.stateRoot && main.historyDigest === payload.historyDigest && main.frontierOpIds.length === covered.size && main.frontierOpIds.every(id => covered.has(id))) {
-        await kernel.commitSeenOpsRoot()
-        this.#attested = { key, cache: kernel.exportMaterializedCache({ suffix: false }), roots: kernel.gcRoots(), partitions: kernel.partitionRoots() }
-      } else {
-        const all = this.#o.facts.kernelInputs(this.#o.blindHostMode)
-        const inputs: KernelOperationInput[] = []
-        for (const id of covered) {
-          const input = all.get(id)
-          if (input === undefined) return null
-          inputs.push(input)
+      if (payload.derivation === undefined) return null
+      try {
+        const cache = await readReplayCheckpoint(this.#o.cas, payload.derivation.outputRef)
+        const covered = new Set(payload.inclusions.map(i => i.opId))
+        if (cache.logId !== this.#o.logId || cache.blindHostMode !== this.#o.blindHostMode ||
+            cache.stateRoot !== payload.stateRoot || cache.historyDigest !== payload.historyDigest || cache.seenOpsRoot !== payload.seenOpsRoot ||
+            cache.frontierOpIds.length !== covered.size || cache.frontierOpIds.some(id => !covered.has(id))) return null
+        const states = computePartitionRoots(cache.topics, this.#o.privateLog)
+        const partitions: Record<string, { stateRoot: string | null; historyDigest: string | null }> = {}
+        for (const p of new Set([...Object.keys(states), ...Object.keys(cache.historyDigests)])) partitions[p] = { stateRoot: states[p] ?? null, historyDigest: cache.historyDigests[p] ?? null }
+        this.#attested = {
+          key, cache, partitions, derivation: payload.derivation,
+          roots: new Set([parseCasRef(payload.derivation.drvRef), parseCasRef(payload.derivation.outputRef)]),
         }
-        inputs.sort(compareInputs)
-        const temp = this.#o.newKernel()
-        try {
-          const res = await temp.materialize(inputs)
-          if (res.pendingDependencies.length > 0) return null
-          const seen = await temp.commitSeenOpsRoot()
-          const rev = temp.revision('local')
-          if (rev.stateRoot !== payload.stateRoot || rev.historyDigest !== payload.historyDigest || seen !== payload.seenOpsRoot) return null
-          this.#attested = { key, cache: temp.exportMaterializedCache({ suffix: false }), roots: temp.gcRoots(), partitions: temp.partitionRoots() }
-        } finally {
-          temp.dispose()
-        }
-      }
+      } catch { return null }
     }
     const attested = this.#attested
-    return { evidence: chain, cache: attested.cache, roots: attested.roots, partitions: attested.partitions }
+    return { evidence: chain, cache: attested.cache, roots: attested.roots, partitions: attested.partitions, derivation: attested.derivation }
   }
 
   /**
@@ -575,22 +567,36 @@ export class SessionSnapshots {
       encryption = { epoch, key }
     }
     const attested = await this.#attestedFrontier()
-    let cache: KernelMaterializedCache, roots: Set<string>, partitions: SnapshotBundleHeader['partitions'], evidence: readonly AdmissionEvidence[]
+    let cache: KernelMaterializedCache, roots: Set<string>, partitions: SnapshotBundleHeader['partitions'], evidence: readonly AdmissionEvidence[], derivation: ComputationResult
     if (attested !== null) {
-      ;({ cache, partitions, evidence } = attested)
+      ;({ cache, partitions, evidence, derivation } = attested)
       roots = new Set(attested.roots)
     } else {
-      await kernel.commitSeenOpsRoot()
-      cache = kernel.exportMaterializedCache({ suffix: false })
-      roots = kernel.gcRoots()
-      partitions = kernel.partitionRoots()
+      const held = this.#o.facts.kernelInputs(this.#o.blindHostMode)
+      if (this.#replayBase === null && kernel.exportMaterializedCache({ suffix: false }).frontierOpIds.some(id => !held.has(id))) return null
+      const checkpoint = await this.#o.replayCheckpoint({
+        inputs: [...held.values()], scope: 'state',
+        materialized: kernel,
+        evidence: this.#o.admission().verifiedEvidence,
+        ...(this.#replayBase === null ? {} : { base: this.#replayBase }),
+      })
+      ;({ cache, partitions, derivation } = checkpoint)
+      const current = kernel.snapshot()
+      if (cache.stateRoot !== current.stateRoot || cache.historyDigest !== current.historyDigest) throw new Error('SNAPSHOT_REPLAY_MISMATCH')
+      roots = new Set([parseCasRef(derivation.drvRef), parseCasRef(derivation.outputRef)])
       evidence = []
     }
+    this.#replayBase = derivation
     roots.add(cache.seenOpsRoot)
-    const casNodes: SessionCasNode[] = options.includeReachableCas === false ? [] : await this.#o.content.exportReachable(roots)
+    // The output descriptor always travels with its cache, even when the caller omits reachable
+    // history/application data: opening can verify outputRef → cache bytes without replay.
+    const casNodes: SessionCasNode[] = options.includeReachableCas === false
+      ? [{ hash: parseCasRef(derivation.outputRef), bytes: (await this.#o.cas.getRaw(parseCasRef(derivation.outputRef)))!, partition: this.#o.privateLog ? 'private' : 'public' }]
+      : await this.#o.content.exportReachable(roots)
     return encodeSnapshotBundle({
       logId: this.#o.logId,
       cache,
+      derivation,
       casNodes,
       partitions,
       envelopes: snapshotCoverage(this.#o.privateLog ? this.#o.facts.envelopeDigestsOf(cache.frontierOpIds) : []),

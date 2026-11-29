@@ -1,0 +1,456 @@
+import {
+  assertCanonicalCbor,
+  bytesToHex,
+  decodeUtf8,
+  DEFAULT_DECODE_LIMITS,
+  encodeCanonicalCbor,
+  hexToBytes,
+  sha256Sync,
+  utf8,
+  type CborValue,
+} from '@chronolog/canonical'
+import type { CasPartition, ContentAddressedStore } from './cas.js'
+
+/** JSON values have one Merkle representation, irrespective of which subtrees arrived by reference. */
+export type SharedJsonValue = null | boolean | number | string | readonly SharedJsonValue[] | { readonly [key: string]: SharedJsonValue }
+export type SharedValueInput = null | boolean | number | string | SharedReference | readonly SharedValueInput[] | { readonly [key: string]: SharedValueInput }
+
+const REFERENCE = Symbol('chronolog.sharedReference')
+const references = new WeakSet<object>()
+export interface SharedReference { readonly ref: string; readonly [REFERENCE]: true }
+
+/** A typed hole, never inferred from an ordinary JSON string or object. */
+export function sharedRef(refOrHash: string): SharedReference {
+  const value: SharedReference = Object.freeze({ ref: refOf(hashOf(refOrHash)), [REFERENCE]: true as const })
+  references.add(value)
+  return value
+}
+
+export function isSharedRef(value: unknown): value is SharedReference {
+  return value !== null && typeof value === 'object' && references.has(value)
+}
+
+export interface SharedValueLimits {
+  /** Logical JSON nesting, excluding the bounded internal map trie (default 128). */
+  readonly maxDepth?: number
+  /** Total nodes visited/written by one operation, including repeated logical uses (default 5 million). */
+  readonly maxNodes?: number
+  /** Total encoded bytes visited/written by one operation (default 512 MiB). */
+  readonly maxBytes?: number
+  /** Members per object/array (default 1 million). */
+  readonly maxEntries?: number
+}
+
+export class SharedValueMissingDependencyError extends Error {
+  readonly code = 'SHARED_VALUE_MISSING_DEPENDENCY'
+  constructor(readonly hash: string, readonly partition: CasPartition | 'any') {
+    super(`SHARED_VALUE_MISSING_DEPENDENCY:${hash}:${partition}`)
+    this.name = 'SharedValueMissingDependencyError'
+  }
+}
+
+const FORMAT = 'chronolog-shared/v1'
+const HEX32 = /^[0-9a-f]{64}$/u
+const TEXT_CHUNK_BYTES = 65_536
+const MAX_KEY_BYTES = 65_536
+const MAX_NODE_BYTES = 4 * 1024 * 1024
+type ReadPartition = CasPartition | 'any'
+type Entry = readonly [key: string, hash: string]
+type ValueNode =
+  | { readonly kind: 'scalar'; readonly value: null | boolean | number | string }
+  | { readonly kind: 'text'; readonly bytes: number; readonly chunks: readonly string[] }
+  | { readonly kind: 'object' | 'array'; readonly size: number; readonly root: string | null }
+type TrieNode =
+  | { readonly kind: 'leaf'; readonly prefix: string; readonly entries: readonly Entry[]; readonly size: number }
+  | { readonly kind: 'branch'; readonly prefix: string; readonly left: string; readonly right: string; readonly size: number }
+type Node = ValueNode | TrieNode | { readonly kind: 'chunk'; readonly bytes: Uint8Array }
+interface TrieSummary { readonly hash: string; readonly prefix: string; readonly size: number }
+
+function fail(code: string): never { throw new Error(code) }
+function hashOf(ref: string): string {
+  if (typeof ref !== 'string') return fail('SHARED_VALUE_REF_INVALID')
+  const hash = ref.startsWith('cas:sha256-') ? ref.slice(11) : ref
+  if (!HEX32.test(hash)) return fail('SHARED_VALUE_REF_INVALID')
+  return hash
+}
+function refOf(hash: string): string { return `cas:sha256-${hash}` }
+function hashBytes(value: CborValue | undefined): string {
+  if (!(value instanceof Uint8Array) || value.byteLength !== 32) return fail('SHARED_VALUE_NODE_INVALID')
+  return bytesToHex(value)
+}
+function integer(value: CborValue | undefined): number {
+  if (typeof value !== 'bigint' || value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) return fail('SHARED_VALUE_NODE_INVALID')
+  return Number(value)
+}
+function keyBits(key: string): string {
+  const bytes = utf8(key)
+  if (bytes.byteLength > MAX_KEY_BYTES) return fail('SHARED_VALUE_KEY_TOO_LARGE')
+  return [...sha256Sync(bytes)].map(byte => byte.toString(2).padStart(8, '0')).join('')
+}
+function commonPrefix(a: string, b: string): string {
+  let n = 0
+  while (n < a.length && n < b.length && a[n] === b[n]) n++
+  return a.slice(0, n)
+}
+function plainObject(value: object): boolean {
+  const prototype: unknown = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+function defineValue(object: Record<string, SharedJsonValue>, key: string, value: SharedJsonValue): void {
+  Object.defineProperty(object, key, { value, enumerable: true, configurable: true, writable: true })
+}
+function inputEntries(value: object): readonly [string, unknown][] {
+  if (!plainObject(value) || Object.getOwnPropertySymbols(value).length !== 0) return fail('SHARED_VALUE_INPUT_INVALID')
+  return Object.keys(value).sort().map(key => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)!
+    if (!('value' in descriptor)) return fail('SHARED_VALUE_INPUT_INVALID')
+    return [key, descriptor.value]
+  })
+}
+
+class Work {
+  readonly maxDepth: number
+  readonly maxNodes: number
+  readonly maxBytes: number
+  readonly maxEntries: number
+  #nodes = 0
+  #bytes = 0
+  readonly cache = new Map<string, { readonly node: Node; readonly bytes: number }>()
+  constructor(readonly cas: ContentAddressedStore, readonly partition: ReadPartition, limits: SharedValueLimits) {
+    const bound = (value: number | undefined, fallback: number): number => {
+      const result = value ?? fallback
+      if (!Number.isSafeInteger(result) || result < 1) return fail('SHARED_VALUE_LIMIT_INVALID')
+      return result
+    }
+    this.maxDepth = bound(limits.maxDepth, 128)
+    if (this.maxDepth > 256) fail('SHARED_VALUE_LIMIT_INVALID')
+    this.maxNodes = bound(limits.maxNodes, 5_000_000)
+    this.maxBytes = bound(limits.maxBytes, 512 * 1024 * 1024)
+    this.maxEntries = bound(limits.maxEntries, 1_000_000)
+  }
+  depth(depth: number): void { if (depth > this.maxDepth) fail('SHARED_VALUE_DEPTH_EXCEEDED') }
+  entries(size: number): void { if (size > this.maxEntries) fail('SHARED_VALUE_ENTRIES_EXCEEDED') }
+  charge(bytes: number): void {
+    this.#nodes++
+    this.#bytes += bytes
+    if (this.#nodes > this.maxNodes) fail('SHARED_VALUE_NODES_EXCEEDED')
+    if (this.#bytes > this.maxBytes) fail('SHARED_VALUE_BYTES_EXCEEDED')
+  }
+  async get(hash: string): Promise<Node> {
+    const cached = this.cache.get(hash)
+    if (cached !== undefined) { this.charge(cached.bytes); return cached.node }
+    const raw = await this.cas.get(hash, this.partition)
+    if (raw === null) throw new SharedValueMissingDependencyError(hash, this.partition)
+    if (raw.bytes.byteLength > MAX_NODE_BYTES) return fail('SHARED_VALUE_NODE_TOO_LARGE')
+    this.charge(raw.bytes.byteLength)
+    const { node, links } = decodeNode(raw.bytes)
+    const expected = [...new Set(links)].sort()
+    if (raw.links.length !== expected.length || raw.links.some((link, i) => link !== expected[i])) return fail('SHARED_VALUE_LINKS_INVALID')
+    if ('size' in node) this.entries(node.size)
+    this.cache.set(hash, { node, bytes: raw.bytes.byteLength })
+    return node
+  }
+  async put(fields: readonly CborValue[], links: readonly string[], partition: CasPartition): Promise<string> {
+    const bytes = encodeCanonicalCbor([FORMAT, ...fields])
+    if (bytes.byteLength > MAX_NODE_BYTES) return fail('SHARED_VALUE_NODE_TOO_LARGE')
+    this.charge(bytes.byteLength)
+    return this.cas.put(bytes, links, partition)
+  }
+}
+
+function decodeNode(bytes: Uint8Array): { readonly node: Node; readonly links: readonly string[] } {
+  const decoded = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
+  if (!Array.isArray(decoded)) return fail('SHARED_VALUE_NODE_INVALID')
+  const raw: readonly CborValue[] = decoded
+  if (raw[0] !== FORMAT || typeof raw[1] !== 'string') return fail('SHARED_VALUE_NODE_INVALID')
+  const kind = raw[1]
+  if (kind === 'null' && raw.length === 2) return { node: { kind: 'scalar', value: null }, links: [] }
+  if (kind === 'boolean' && raw.length === 3 && typeof raw[2] === 'boolean') return { node: { kind: 'scalar', value: raw[2] }, links: [] }
+  if (kind === 'number' && raw.length === 3 && typeof raw[2] === 'string') {
+    const value = Number(raw[2])
+    if (!Number.isFinite(value) || JSON.stringify(value) !== raw[2]) return fail('SHARED_VALUE_NODE_INVALID')
+    return { node: { kind: 'scalar', value }, links: [] }
+  }
+  if (kind === 'string' && raw.length === 3 && typeof raw[2] === 'string' && utf8(raw[2]).byteLength <= TEXT_CHUNK_BYTES) {
+    return { node: { kind: 'scalar', value: raw[2] }, links: [] }
+  }
+  if (kind === 'text' && raw.length === 4 && Array.isArray(raw[3])) {
+    const size = integer(raw[2])
+    const chunks = raw[3].map(hashBytes)
+    if (size <= TEXT_CHUNK_BYTES || chunks.length !== Math.ceil(size / TEXT_CHUNK_BYTES)) return fail('SHARED_VALUE_NODE_INVALID')
+    return { node: { kind: 'text', bytes: size, chunks }, links: chunks }
+  }
+  if (kind === 'chunk' && raw.length === 3 && raw[2] instanceof Uint8Array && raw[2].byteLength > 0 && raw[2].byteLength <= TEXT_CHUNK_BYTES) {
+    return { node: { kind: 'chunk', bytes: raw[2] }, links: [] }
+  }
+  if ((kind === 'object' || kind === 'array') && raw.length === 4) {
+    const size = integer(raw[2])
+    const root = raw[3] === null ? null : hashBytes(raw[3])
+    if ((size === 0) !== (root === null)) return fail('SHARED_VALUE_NODE_INVALID')
+    return { node: { kind, size, root }, links: root === null ? [] : [root] }
+  }
+  if (kind === 'leaf' && raw.length === 4 && Array.isArray(raw[3]) && raw[3].length > 0) {
+    const digest = hashBytes(raw[2])
+    const prefix = [...hexToBytes(digest)].map(byte => byte.toString(2).padStart(8, '0')).join('')
+    const entries: Entry[] = []
+    for (const candidate of raw[3]) {
+      if (!Array.isArray(candidate)) return fail('SHARED_VALUE_NODE_INVALID')
+      const item: readonly CborValue[] = candidate
+      if (item.length !== 2 || typeof item[0] !== 'string' || keyBits(item[0]) !== prefix) return fail('SHARED_VALUE_NODE_INVALID')
+      if (entries.length > 0 && entries[entries.length - 1]![0] >= item[0]) return fail('SHARED_VALUE_NODE_INVALID')
+      entries.push([item[0], hashBytes(item[1])])
+    }
+    return { node: { kind: 'leaf', prefix, entries, size: entries.length }, links: entries.map(([, hash]) => hash) }
+  }
+  if (kind === 'branch' && raw.length === 6 && typeof raw[2] === 'string' && /^[01]{0,255}$/u.test(raw[2])) {
+    const size = integer(raw[3]), left = hashBytes(raw[4]), right = hashBytes(raw[5])
+    if (size < 2 || left === right) return fail('SHARED_VALUE_NODE_INVALID')
+    return { node: { kind: 'branch', prefix: raw[2], size, left, right }, links: [left, right] }
+  }
+  return fail('SHARED_VALUE_NODE_INVALID')
+}
+
+async function trie(work: Work, hash: string, expectedPrefix = ''): Promise<TrieNode> {
+  const node = await work.get(hash)
+  if ((node.kind !== 'leaf' && node.kind !== 'branch') || !node.prefix.startsWith(expectedPrefix)) return fail('SHARED_VALUE_TRIE_INVALID')
+  return node
+}
+function childrenMatch(node: Extract<TrieNode, { kind: 'branch' }>, left: TrieSummary, right: TrieSummary): void {
+  if (!left.prefix.startsWith(`${node.prefix}0`) || !right.prefix.startsWith(`${node.prefix}1`) || left.size + right.size !== node.size) fail('SHARED_VALUE_TRIE_INVALID')
+}
+async function writeLeaf(work: Work, entries: readonly Entry[], partition: CasPartition): Promise<TrieSummary> {
+  const prefix = keyBits(entries[0]![0])
+  const bytes = Uint8Array.from({ length: 32 }, (_, n) => Number.parseInt(prefix.slice(n * 8, n * 8 + 8), 2))
+  const hash = await work.put(['leaf', bytes, entries.map(([key, child]) => [key, hexToBytes(child)])], entries.map(([, child]) => child), partition)
+  return { hash, prefix, size: entries.length }
+}
+async function writeBranch(work: Work, left: TrieSummary, right: TrieSummary, partition: CasPartition): Promise<TrieSummary> {
+  const prefix = commonPrefix(left.prefix, right.prefix)
+  if (!left.prefix.startsWith(`${prefix}0`) || !right.prefix.startsWith(`${prefix}1`)) return fail('SHARED_VALUE_TRIE_INVALID')
+  const size = left.size + right.size
+  work.entries(size)
+  const hash = await work.put(['branch', prefix, BigInt(size), hexToBytes(left.hash), hexToBytes(right.hash)], [left.hash, right.hash], partition)
+  return { hash, prefix, size }
+}
+async function buildTrie(work: Work, entries: readonly Entry[], partition: CasPartition): Promise<TrieSummary | null> {
+  if (entries.length === 0) return null
+  const sorted = entries.map(entry => ({ entry, bits: keyBits(entry[0]) })).sort((a, b) => a.bits < b.bits ? -1 : a.bits > b.bits ? 1 : a.entry[0] < b.entry[0] ? -1 : 1)
+  const build = async (start: number, end: number): Promise<TrieSummary> => {
+    const prefix = commonPrefix(sorted[start]!.bits, sorted[end - 1]!.bits)
+    if (prefix.length === 256) return writeLeaf(work, sorted.slice(start, end).map(item => item.entry), partition)
+    let low = start + 1, high = end - 1
+    while (low < high) {
+      const mid = (low + high) >>> 1
+      if (sorted[mid]!.bits[prefix.length] === '0') low = mid + 1
+      else high = mid
+    }
+    const left = await build(start, low), right = await build(low, end)
+    return writeBranch(work, left, right, partition)
+  }
+  return build(0, sorted.length)
+}
+
+async function readText(work: Work, node: Extract<ValueNode, { kind: 'text' }>): Promise<string> {
+  if (node.bytes > work.maxBytes) return fail('SHARED_VALUE_BYTES_EXCEEDED')
+  const bytes = new Uint8Array(node.bytes)
+  for (let i = 0; i < node.chunks.length; i++) {
+    const chunk = await work.get(node.chunks[i]!)
+    const size = Math.min(TEXT_CHUNK_BYTES, node.bytes - i * TEXT_CHUNK_BYTES)
+    if (chunk.kind !== 'chunk' || chunk.bytes.byteLength !== size) return fail('SHARED_VALUE_TEXT_INVALID')
+    bytes.set(chunk.bytes, i * TEXT_CHUNK_BYTES)
+  }
+  return decodeUtf8(bytes)
+}
+
+async function readValue(work: Work, hash: string, depth: number, active: Set<string>, materialize: boolean): Promise<SharedJsonValue> {
+  work.depth(depth)
+  if (active.has(hash)) return fail('SHARED_VALUE_CYCLE')
+  active.add(hash)
+  try {
+    const node = await work.get(hash)
+    if (node.kind === 'scalar') return node.value
+    if (node.kind === 'text') return await readText(work, node)
+    if (node.kind !== 'object' && node.kind !== 'array') return fail('SHARED_VALUE_TYPE_INVALID')
+    const out: Record<string, SharedJsonValue> = {}
+    const array: SharedJsonValue[] = []
+    const walk = async (root: string, prefix: string): Promise<TrieSummary> => {
+      const branch = await trie(work, root, prefix)
+      if (branch.kind === 'leaf') {
+        for (const [key, child] of branch.entries) {
+          let index = -1
+          if (node.kind === 'array') {
+            index = Number(key)
+            if (!Number.isSafeInteger(index) || index < 0 || index >= node.size || String(index) !== key) return fail('SHARED_VALUE_ARRAY_INVALID')
+          }
+          const value = await readValue(work, child, depth + 1, active, materialize)
+          if (materialize) {
+            if (node.kind === 'array') array[index] = value
+            else defineValue(out, key, value)
+          }
+        }
+      } else {
+        const left = await walk(branch.left, `${branch.prefix}0`), right = await walk(branch.right, `${branch.prefix}1`)
+        childrenMatch(branch, left, right)
+      }
+      return { hash: root, prefix: branch.prefix, size: branch.size }
+    }
+    if (node.root !== null && (await walk(node.root, '')).size !== node.size) return fail('SHARED_VALUE_TRIE_INVALID')
+    return materialize ? node.kind === 'array' ? array : out : null
+  } finally { active.delete(hash) }
+}
+
+async function writeValue(work: Work, value: unknown, partition: CasPartition, depth: number, active: Set<object>): Promise<string> {
+  work.depth(depth)
+  if (isSharedRef(value)) {
+    const hash = hashOf(value.ref)
+    await readValue(work, hash, depth, new Set(), false)
+    return hash
+  }
+  if (value === null) return work.put(['null'], [], partition)
+  if (typeof value === 'boolean') return work.put(['boolean', value], [], partition)
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return fail('SHARED_VALUE_INPUT_INVALID')
+    return work.put(['number', JSON.stringify(value)], [], partition)
+  }
+  if (typeof value === 'string') {
+    const bytes = utf8(value)
+    if (bytes.byteLength <= TEXT_CHUNK_BYTES) return work.put(['string', value], [], partition)
+    if (bytes.byteLength > work.maxBytes) return fail('SHARED_VALUE_BYTES_EXCEEDED')
+    const chunks: string[] = []
+    for (let offset = 0; offset < bytes.byteLength; offset += TEXT_CHUNK_BYTES) chunks.push(await work.put(['chunk', bytes.subarray(offset, offset + TEXT_CHUNK_BYTES)], [], partition))
+    return work.put(['text', BigInt(bytes.byteLength), chunks.map(hexToBytes)], chunks, partition)
+  }
+  if (typeof value !== 'object' || active.has(value)) return fail(typeof value === 'object' ? 'SHARED_VALUE_CYCLE' : 'SHARED_VALUE_INPUT_INVALID')
+  active.add(value)
+  try {
+    const array = Array.isArray(value)
+    if (array) work.entries(value.length)
+    const entries: readonly [string, unknown][] = array
+      ? Array.from({ length: value.length }, (_, index) => {
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(index))
+        if (descriptor === undefined || !('value' in descriptor)) return fail('SHARED_VALUE_INPUT_INVALID')
+        return [String(index), descriptor.value]
+      })
+      : inputEntries(value)
+    if (array && (Object.keys(value).length !== value.length || Object.getOwnPropertySymbols(value).length > 0)) return fail('SHARED_VALUE_INPUT_INVALID')
+    work.entries(entries.length)
+    const children: Entry[] = []
+    for (const [key, child] of entries) children.push([key, await writeValue(work, child, partition, depth + 1, active)])
+    const root = await buildTrie(work, children, partition)
+    return work.put([array ? 'array' : 'object', BigInt(entries.length), root === null ? null : hexToBytes(root.hash)], root === null ? [] : [root.hash], partition)
+  } finally { active.delete(value) }
+}
+
+/** Store JSON with explicit shared holes; a public root can reference public descendants only. */
+export async function putSharedValue(cas: ContentAddressedStore, value: SharedValueInput, partition: CasPartition = 'private', limits: SharedValueLimits = {}): Promise<string> {
+  const work = new Work(cas, partition === 'public' ? 'public' : 'any', limits)
+  return refOf(await writeValue(work, value, partition, 0, new Set()))
+}
+
+/** Expand typed storage nodes to ordinary JSON; references never leak into the logical value. */
+export async function readSharedValue<T extends SharedJsonValue = SharedJsonValue>(cas: ContentAddressedStore, ref: string, partition: ReadPartition = 'any', limits: SharedValueLimits = {}): Promise<T> {
+  return await readValue(new Work(cas, partition, limits), hashOf(ref), 0, new Set(), true) as T
+}
+
+/** Fully check a graph without retaining its materialized object/array values. */
+export async function validateSharedValue(cas: ContentAddressedStore, ref: string, partition: ReadPartition = 'any', limits: SharedValueLimits = {}): Promise<void> {
+  await readValue(new Work(cas, partition, limits), hashOf(ref), 0, new Set(), false)
+}
+
+export async function putSharedMap(cas: ContentAddressedStore, value: Readonly<Record<string, SharedValueInput>>, partition: CasPartition = 'private', limits: SharedValueLimits = {}): Promise<string> {
+  if (!plainObject(value) || isSharedRef(value)) return fail('SHARED_VALUE_MAP_REQUIRED')
+  return putSharedValue(cas, value, partition, limits)
+}
+
+export async function readSharedMap(cas: ContentAddressedStore, ref: string, partition: ReadPartition = 'any', limits: SharedValueLimits = {}): Promise<Record<string, SharedJsonValue>> {
+  const value = await readSharedValue(cas, ref, partition, limits)
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return fail('SHARED_VALUE_MAP_REQUIRED')
+  return value as Record<string, SharedJsonValue>
+}
+export const getSharedMap = readSharedMap
+
+async function lookup(work: Work, root: string | null, key: string): Promise<string | undefined> {
+  const bits = keyBits(key)
+  let hash = root, prefix = ''
+  while (hash !== null) {
+    const node = await trie(work, hash, prefix)
+    if (!bits.startsWith(node.prefix)) return undefined
+    if (node.kind === 'leaf') return node.entries.find(([item]) => item === key)?.[1]
+    prefix = `${node.prefix}${bits[node.prefix.length]}`
+    hash = bits[node.prefix.length] === '0' ? node.left : node.right
+  }
+  return undefined
+}
+
+/** Read one map path without expanding sibling values. Missing keys return undefined. */
+export async function lookupSharedMap(cas: ContentAddressedStore, ref: string, key: string, partition: ReadPartition = 'any', limits: SharedValueLimits = {}): Promise<SharedReference | undefined> {
+  const work = new Work(cas, partition, limits), node = await work.get(hashOf(ref))
+  if (node.kind !== 'object') return fail('SHARED_VALUE_MAP_REQUIRED')
+  const hash = await lookup(work, node.root, key)
+  return hash === undefined ? undefined : sharedRef(hash)
+}
+
+/** Lookup object keys / numeric array indices, leaving the result as a typed shared hole. */
+export async function lookupSharedPath(cas: ContentAddressedStore, ref: string, path: readonly (string | number)[], partition: ReadPartition = 'any', limits: SharedValueLimits = {}): Promise<SharedReference | undefined> {
+  const work = new Work(cas, partition, limits)
+  let hash = hashOf(ref)
+  for (let index = 0; index < path.length; index++) {
+    work.depth(index)
+    const node = await work.get(hash), key = path[index]!
+    if (node.kind !== 'object' && node.kind !== 'array') return undefined
+    if (node.kind === 'array' && (typeof key !== 'number' || !Number.isSafeInteger(key) || key < 0 || key >= node.size)) return undefined
+    if (node.kind === 'object' && typeof key !== 'string') return undefined
+    const found = await lookup(work, node.root, String(key))
+    if (found === undefined) return undefined
+    hash = found
+  }
+  return sharedRef(hash)
+}
+
+async function updateTrie(work: Work, root: string | null, key: string, value: string | undefined, partition: CasPartition): Promise<TrieSummary | null> {
+  if (root === null) return value === undefined ? null : writeLeaf(work, [[key, value]], partition)
+  const node = await trie(work, root), bits = keyBits(key)
+  const unchanged = { hash: root, prefix: node.prefix, size: node.size }
+  const prefix = commonPrefix(node.prefix, bits)
+  if (prefix !== node.prefix) {
+    if (value === undefined) return unchanged
+    const added = await writeLeaf(work, [[key, value]], partition)
+    return bits[prefix.length] === '0' ? writeBranch(work, added, unchanged, partition) : writeBranch(work, unchanged, added, partition)
+  }
+  if (node.kind === 'leaf') {
+    const old = node.entries.find(([item]) => item === key)
+    if (old?.[1] === value) return unchanged
+    const entries = node.entries.filter(([item]) => item !== key)
+    if (value !== undefined) entries.push([key, value])
+    entries.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
+    return entries.length === 0 ? null : writeLeaf(work, entries, partition)
+  }
+  const leftNode = await trie(work, node.left, `${node.prefix}0`), rightNode = await trie(work, node.right, `${node.prefix}1`)
+  const left = { hash: node.left, prefix: leftNode.prefix, size: leftNode.size }, right = { hash: node.right, prefix: rightNode.prefix, size: rightNode.size }
+  childrenMatch(node, left, right)
+  if (bits[node.prefix.length] === '0') {
+    const changed = await updateTrie(work, node.left, key, value, partition)
+    return changed === null ? right : changed.hash === node.left ? unchanged : writeBranch(work, changed, right, partition)
+  }
+  const changed = await updateTrie(work, node.right, key, value, partition)
+  return changed === null ? left : changed.hash === node.right ? unchanged : writeBranch(work, left, changed, partition)
+}
+
+/**
+ * Persistent object update. Undefined deletes a key; explicit null stores null. Only each changed
+ * key's compressed hash-trie path is rewritten, and the root equals a fresh put of the whole map.
+ * Unvisited siblings retain their refs; use validateSharedValue for a complete untrusted-graph audit.
+ */
+export async function updateSharedMap(cas: ContentAddressedStore, ref: string, changes: Readonly<Record<string, SharedValueInput | undefined>>, partition: CasPartition = 'private', limits: SharedValueLimits = {}): Promise<string> {
+  const work = new Work(cas, partition === 'public' ? 'public' : 'any', limits), node = await work.get(hashOf(ref))
+  if (node.kind !== 'object') return fail('SHARED_VALUE_MAP_REQUIRED')
+  let root = node.root
+  let size = node.size
+  for (const [key, value] of inputEntries(changes)) {
+    const child = value === undefined ? undefined : await writeValue(work, value, partition, 1, new Set())
+    const updated = await updateTrie(work, root, key, child, partition)
+    root = updated?.hash ?? null
+    size = updated?.size ?? 0
+  }
+  return refOf(await work.put(['object', BigInt(size), root === null ? null : hexToBytes(root)], root === null ? [] : [root], partition))
+}

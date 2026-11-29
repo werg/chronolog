@@ -113,6 +113,9 @@ importers:
 
   packages/materializer:
     dependencies:
+      '@chronolog/authority':
+        specifier: workspace:*
+        version: link:../authority
       '@chronolog/canonical':
         specifier: workspace:*
         version: link:../canonical

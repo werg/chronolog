@@ -1,4 +1,4 @@
-import type { OperationAssumptionsConfig, OperationVisibility, TopicUpdate } from '@chronolog/protocol'
+import type { OperationAssumptionsConfig, OperationCore, OperationVisibility, SignedOperation, TopicUpdate } from '@chronolog/protocol'
 import type { Signed } from '@chronolog/authority'
 import type { MaterializedRevision, WaitOptions } from './session-types.js'
 
@@ -58,4 +58,10 @@ export interface ApplicationSubmission {
   readonly awaitMaterialized?: boolean
   readonly updates: readonly TopicUpdate[]
   readonly assumptions?: OperationAssumptionsConfig
+  /** Verified original signed operation retained by a destination-signed cherry-pick. */
+  readonly importedFrom?: SignedOperation
+  /** Atomic replay of an exact, structurally shared history value at this operation's position. */
+  readonly historyInclusion?: OperationCore['historyInclusion']
+  /** Encrypted inclusion transport group; ordinary updates infer it from their topic bindings. */
+  readonly keyGroup?: string
 }

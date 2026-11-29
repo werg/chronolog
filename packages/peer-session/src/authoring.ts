@@ -20,6 +20,7 @@ import {
   type OperationAssumptionsConfig,
   type OperationCore,
   type OperationVisibility,
+  type SignedOperation,
   type TopicUpdate,
 } from '@chronolog/protocol'
 import { check } from '@chronolog/authority'
@@ -33,6 +34,9 @@ interface PreparedOperation {
   readonly updates: readonly TopicUpdate[]
   readonly visibility: OperationVisibility
   readonly assumptions: OperationAssumptionsConfig | undefined
+  readonly importedFrom: SignedOperation | undefined
+  readonly historyInclusion: OperationCore['historyInclusion']
+  readonly encryptionContext: OperationCore['encryptionContext']
   /** Key group of an encrypted op (undefined for public ops). */
   readonly group: string | undefined
 }
@@ -43,22 +47,27 @@ export class OperationAuthor {
   readonly #device: ApplicationDevice
   readonly #facts: FactStore
   readonly #keyGroups: KeyGroups
+  readonly #originFloorMs: bigint
 
-  constructor(options: { readonly logId: string; readonly privateLog: boolean; readonly device: ApplicationDevice; readonly facts: FactStore; readonly keyGroups: KeyGroups }) {
+  constructor(options: { readonly logId: string; readonly privateLog: boolean; readonly device: ApplicationDevice; readonly facts: FactStore; readonly keyGroups: KeyGroups; readonly originFloorMs?: bigint }) {
     this.#logId = options.logId
     this.#privateLog = options.privateLog
     this.#device = options.device
     this.#facts = options.facts
     this.#keyGroups = options.keyGroups
+    this.#originFloorMs = options.originFloorMs ?? 0n
   }
 
   /** Visibility, normalized assumptions and the key group of an op about to be authored. */
   #prepare(input: ApplicationSubmission): PreparedOperation {
-    check(Array.isArray(input.updates) && input.updates.length > 0, 'OPERATION_UPDATES_REQUIRED')
+    const history = input.historyInclusion !== undefined
+    check(Array.isArray(input.updates) && (history ? input.updates.length === 0 : input.updates.length > 0), 'OPERATION_UPDATES_REQUIRED')
+    check(input.keyGroup === undefined || history, 'OPERATION_KEY_GROUP_HINT_FORBIDDEN')
     const updates: readonly TopicUpdate[] = input.updates
-    const allControl = updates.every(u => isControlTopic(u.topic))
+    const allControl = history ? input.visibility !== 'encrypted' : updates.every(u => isControlTopic(u.topic))
     check(!updates.some(u => isControlTopic(u.topic)) || allControl, 'OPERATION_CROSS_PARTITION_FORBIDDEN')
     const visibility: OperationVisibility = input.visibility ?? (this.#privateLog && !allControl ? 'encrypted' : 'public')
+    if (!this.#privateLog) check(visibility === 'public', 'PUBLIC_LOG_ENCRYPTED_OP_FORBIDDEN')
     if (this.#privateLog) {
       if (allControl) check(visibility === 'public', 'CONTROL_OP_MUST_BE_PUBLIC')
       else check(visibility === 'encrypted', 'PRIVATE_OP_MUST_BE_ENCRYPTED')
@@ -68,11 +77,13 @@ export class OperationAuthor {
     const assumptions = checks.length > 0 ? normalizeAssumptionsConfig({ checks, ...(onFailed === undefined ? {} : { onFailed }) }) : undefined
     let group: string | undefined
     if (this.#privateLog && visibility === 'encrypted') {
-      const groups = new Set(updates.map(u => this.#keyGroups.topicGroup(u.topic)))
+      const groups = new Set(history ? [input.keyGroup ?? 'default'] : updates.map(u => this.#keyGroups.topicGroup(u.topic)))
       check(groups.size === 1, 'OPERATION_CROSS_GROUP_FORBIDDEN')
       group = [...groups][0]!
     }
-    return { updates, visibility, assumptions, group }
+    const epoch = group === undefined ? undefined : this.#keyGroups.currentEpoch(group)
+    if (epoch !== undefined) check(epoch >= 0, 'EPOCH_KEY_REQUIRED')
+    return { updates, visibility, assumptions, group, importedFrom: input.importedFrom, historyInclusion: input.historyInclusion, encryptionContext: group === undefined ? undefined : { group, epoch: epoch! } }
   }
 
   #core(prepared: PreparedOperation, operationId: string, authorTimestampMs: bigint): OperationCore {
@@ -86,6 +97,9 @@ export class OperationAuthor {
       visibility: prepared.visibility,
       updates: prepared.updates.map(u => ({ topic: u.topic, input: normalizeJsonValue(u.input) })),
       ...(prepared.assumptions === undefined ? {} : { assumptions: prepared.assumptions }),
+      ...(prepared.importedFrom === undefined ? {} : { importedFrom: prepared.importedFrom }),
+      ...(prepared.historyInclusion === undefined ? {} : { historyInclusion: prepared.historyInclusion }),
+      ...(prepared.encryptionContext === undefined ? {} : { encryptionContext: prepared.encryptionContext }),
     }
   }
 
@@ -97,14 +111,15 @@ export class OperationAuthor {
     const existing = this.#facts.ownOpId(prepared.visibility, operationId)
     if (existing !== undefined) return { opId: existing, operationId, created: false }
     // An op referenced by an assumption must sort first: author no earlier than it.
-    let causalFloorMs = 0n
+    let causalFloorMs = this.#originFloorMs
     if (prepared.assumptions !== undefined) {
       const referenced = new Set<string>()
       for (const chk of prepared.assumptions.checks) {
         if (chk.kind === 'op_accepted' || chk.kind === 'op_rejected' || chk.kind === 'op_present') referenced.add(chk.opId)
         else if ((chk.kind === 'topic_revision' || chk.kind === 'author_last_op') && chk.lastOpId !== null) referenced.add(chk.lastOpId)
       }
-      causalFloorMs = this.#facts.causalFloorMs(referenced)
+      const referencedFloor = this.#facts.causalFloorMs(referenced)
+      if (referencedFloor > causalFloorMs) causalFloorMs = referencedFloor
     }
     const nowMs = BigInt(Date.now())
     const core = this.#core(prepared, operationId, input.authorTimestampMs ?? (nowMs >= causalFloorMs ? nowMs : causalFloorMs))
@@ -117,7 +132,7 @@ export class OperationAuthor {
       await this.#facts.addOwnPublicOp(opId, opBytes, signed, core)
       return { opId, operationId, created: true }
     }
-    const epoch = this.#keyGroups.currentEpoch(group)
+    const epoch = core.encryptionContext!.epoch
     check(epoch >= 0, 'EPOCH_KEY_REQUIRED')
     const epochKey = this.#keyGroups.groupKey(group, epoch)
     check(epochKey !== undefined, 'EPOCH_KEY_MISSING')
@@ -148,7 +163,7 @@ export class OperationAuthor {
   /** The kernel input `submit` would produce, unsigned, for a dry run. */
   simulationInput(input: ApplicationSubmission): KernelOperationInput {
     const prepared = this.#prepare(input)
-    const core = this.#core(prepared, input.operationId ?? `sim:${crypto.randomUUID()}`, input.authorTimestampMs ?? BigInt(Date.now()))
+    const core = this.#core(prepared, input.operationId ?? `sim:${crypto.randomUUID()}`, input.authorTimestampMs ?? (BigInt(Date.now()) > this.#originFloorMs ? BigInt(Date.now()) : this.#originFloorMs))
     // The epoch submit() would seal under, so a simulation sees the same `maxOpsPerEpoch` budget.
     const group = prepared.group
     const epoch = group === undefined ? -1 : this.#keyGroups.currentEpoch(group)

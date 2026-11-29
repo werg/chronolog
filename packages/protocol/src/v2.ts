@@ -11,8 +11,9 @@ import {
   type CborValue,
 } from '@chronolog/canonical'
 import { ProtocolError, protocolInvariant } from './errors.js'
-import { signDomain, verifyDomain, type ProtocolDomain } from './primitives.js'
+import { domainSeparatedBytes, signDomain, verifyDomain, verifyEd25519Sync, type ProtocolDomain } from './primitives.js'
 import { bytesToHex, hexToBytes } from './bytes.js'
+import { branchLineageFromCbor, branchLineageToCbor, verifyBranchLineage, type BranchLineage, type GenesisLineage } from './branches.js'
 
 export const V2_OP_DOMAIN = 'chronolog/op/v1' as unknown as ProtocolDomain
 export const CONTROL_TOPICS = Object.freeze([
@@ -23,6 +24,7 @@ export const CONTROL_TOPICS = Object.freeze([
   '$publications',
   '$mounts',
   '$builders',
+  '$branches',
 ] as const)
 
 const CONTROL_TOPIC_SET = new Set<string>(CONTROL_TOPICS)
@@ -192,6 +194,8 @@ export interface LogGenesis {
   readonly initialTopics: Readonly<Record<string, JsonValue>>
   readonly limits: GenesisLimits
   readonly salt: Uint8Array
+  /** Authenticated Merkle lineage; omitted root genesis encodings retain their original hash. */
+  readonly branch?: BranchLineage
 }
 
 export interface TopicUpdate {
@@ -222,6 +226,38 @@ export interface OperationCore {
   readonly visibility: OperationVisibility
   readonly updates: readonly TopicUpdate[]
   readonly assumptions?: OperationAssumptionsConfig
+  /** Original signed operation reapplied at this operation's time, with exactly the same updates. */
+  readonly importedFrom?: SignedOperation
+  /** Include an exact immutable history value atomically at this operation's destination position. */
+  readonly historyInclusion?: HistoryInclusion
+  /** Immutable signed replay partition. Envelope epochs may change when transporting an old op. */
+  readonly encryptionContext?: { readonly group: string; readonly epoch: number }
+}
+
+export const MAX_HISTORY_INCLUSION_OPERATIONS = 10_000
+export const MAX_HISTORY_INCLUSION_DEPTH = 16
+
+export interface HistoryInclusion {
+  readonly historyRef: string
+  /** Omitted means all source operations. An explicit selection is non-empty, sorted and unique. */
+  readonly opIds?: readonly string[]
+}
+
+export function normalizeHistoryInclusion(raw: unknown): HistoryInclusion {
+  protocolInvariant(raw !== null && typeof raw === 'object' && !Array.isArray(raw), 'SCHEMA_INVALID', 'Invalid history inclusion')
+  const value = raw as Record<string, unknown>
+  protocolInvariant(Object.keys(value).every(key => key === 'historyRef' || key === 'opIds') &&
+    typeof value.historyRef === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(value.historyRef), 'SCHEMA_INVALID', 'Invalid history reference')
+  if (value.opIds === undefined) return { historyRef: value.historyRef }
+  protocolInvariant(Array.isArray(value.opIds) && value.opIds.length > 0 && value.opIds.length <= MAX_HISTORY_INCLUSION_OPERATIONS,
+    'SCHEMA_INVALID', 'Invalid history selection')
+  const ids: string[] = []
+  for (const id of value.opIds as readonly unknown[]) {
+    protocolInvariant(typeof id === 'string' && HEX32.test(id) && (ids.length === 0 || ids[ids.length - 1]! < id),
+      'SCHEMA_INVALID', 'History selection must contain sorted unique operation hashes')
+    ids.push(id)
+  }
+  return { historyRef: value.historyRef, opIds: ids }
 }
 
 export interface SignedOperation {
@@ -507,12 +543,16 @@ export function encodeLogGenesis(genesis: LogGenesis): Uint8Array {
     [3n, limitsCbor],
     [4n, genesis.salt],
   ])
+  if (genesis.branch !== undefined) {
+    verifyBranchLineage(genesis.branch, effectiveGenesisHash(genesis))
+    map.set(5n, branchLineageToCbor(genesis.branch))
+  }
   return encodeCanonicalCbor(map)
 }
 
 export function decodeLogGenesis(bytes: Uint8Array): LogGenesis {
   const raw = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
-  protocolInvariant(raw instanceof Map && raw.size === 5, 'SCHEMA_INVALID', 'Genesis must be a 5-entry map')
+  protocolInvariant(raw instanceof Map && (raw.size === 5 || (raw.size === 6 && raw.has(5n))), 'SCHEMA_INVALID', 'Genesis must be a 5- or 6-entry map')
   const map = raw as ReadonlyMap<CborMapKey, CborValue>
   protocolInvariant(map.get(0n) === 1n, 'UNSUPPORTED_VERSION', 'Unsupported genesis version')
   const privateLog = map.get(1n)
@@ -545,14 +585,30 @@ export function decodeLogGenesis(bytes: Uint8Array): LogGenesis {
       maxFuel: num(limitsMap.get(3n)),
     },
     salt: salt.slice(),
+    ...(map.has(5n) ? { branch: branchLineageFromCbor(map.get(5n)!) } : {}),
   }
   protocolInvariant(equalBytes(encodeLogGenesis(genesis), bytes), 'CBOR_NON_CANONICAL', 'Genesis bytes not canonical')
   return genesis
 }
 
 export function genesisLogId(genesis: LogGenesis | Uint8Array): Uint8Array {
-  const bytes = genesis instanceof Uint8Array ? genesis : encodeLogGenesis(genesis)
-  return hashDomainSync('genesis', bytes)
+  const lineage = genesisLineage(genesis)
+  return lineage.logIds[lineage.logIds.length - 1]!.slice()
+}
+
+/** Hash the effective child genesis, before attaching its Merkle branch proof. */
+export function effectiveGenesisHash(genesis: LogGenesis): Uint8Array {
+  const { branch: _branch, ...base } = genesis
+  return hashDomainSync('genesis', encodeLogGenesis(base))
+}
+
+/** Verify branch signatures and return the root, ancestors, current identity and copied-op set. */
+export function genesisLineage(genesis: LogGenesis | Uint8Array): GenesisLineage {
+  const decoded = genesis instanceof Uint8Array ? decodeLogGenesis(genesis) : genesis
+  if (!(genesis instanceof Uint8Array)) encodeLogGenesis(decoded)
+  const baseHash = effectiveGenesisHash(decoded)
+  if (decoded.branch !== undefined) return verifyBranchLineage(decoded.branch, baseHash)
+  return { rootLogId: baseHash, logIds: [baseHash.slice()], excludedOpIds: [] }
 }
 
 const MAX_ASSUMPTIONS_PER_OP = 32
@@ -619,7 +675,15 @@ export function encodeOperationCore(core: OperationCore): Uint8Array {
   protocolInvariant(core.authorTimestampMs >= 0n && core.authorTimestampMs <= (1n << 63n) - 1n, 'INTEGER_OUT_OF_RANGE', 'Invalid authorTimestampMs')
   protocolInvariant(core.nonce instanceof Uint8Array && core.nonce.length >= 16 && core.nonce.length <= 64, 'SCHEMA_INVALID', 'Invalid nonce')
   protocolInvariant(core.visibility === 'public' || core.visibility === 'encrypted', 'SCHEMA_INVALID', 'Invalid visibility')
-  protocolInvariant(Array.isArray(core.updates) && core.updates.length > 0 && core.updates.length <= MAX_UPDATES_PER_OP, 'SCHEMA_INVALID', 'Invalid updates list')
+  const encryption = core.encryptionContext
+  protocolInvariant(core.visibility === 'encrypted'
+    ? encryption !== undefined && encryption !== null && typeof encryption === 'object' && Object.keys(encryption).length === 2 &&
+      isKeyGroupId(encryption.group) && Number.isSafeInteger(encryption.epoch) && encryption.epoch >= 0
+    : encryption === undefined, 'SCHEMA_INVALID', 'Encrypted operations require signed encryption context; public operations cannot carry it')
+  protocolInvariant(Array.isArray(core.updates) && core.updates.length <= MAX_UPDATES_PER_OP &&
+    (core.historyInclusion === undefined ? core.updates.length > 0 : core.updates.length === 0), 'SCHEMA_INVALID', 'Invalid updates list')
+  protocolInvariant(core.historyInclusion === undefined || (core.importedFrom === undefined && core.assumptions?.onFailed !== 'record_conflict'),
+    'SCHEMA_INVALID', 'History inclusion cannot carry a direct import or record_conflict')
   const updatesList: readonly TopicUpdate[] = core.updates
   const encodedUpdates: CborValue[] = updatesList.map((u): CborValue => {
     assertValidTopicName(u.topic)
@@ -643,6 +707,15 @@ export function encodeOperationCore(core: OperationCore): Uint8Array {
     }
     map.set(8n, jsonToCbor(encodedAssumptions))
   }
+  if (core.importedFrom !== undefined) {
+    importedOperationOf(core, false)
+    map.set(9n, [core.importedFrom.coreBytes, core.importedFrom.signature])
+  }
+  if (core.historyInclusion !== undefined) {
+    const inclusion = normalizeHistoryInclusion(core.historyInclusion)
+    map.set(10n, [inclusion.historyRef, ...(inclusion.opIds === undefined ? [] : [inclusion.opIds.map(hexToBytes)])])
+  }
+  if (encryption !== undefined) map.set(11n, [encryption.group, BigInt(encryption.epoch)])
   return encodeCanonicalCbor(map)
 }
 
@@ -680,9 +753,11 @@ function hasControlChar(value: string): boolean {
   return false
 }
 
-function decodeOperationCoreFields(raw: CborValue): OperationCore {
-  protocolInvariant(raw instanceof Map && (raw.size === 8 || (raw.size === 9 && raw.has(8n))), 'SCHEMA_INVALID', 'OperationCore must be an 8- or 9-entry map')
+function decodeOperationCoreFields(raw: CborValue, allowImport = true): OperationCore {
+  protocolInvariant(raw instanceof Map && raw.size >= 8 && raw.size <= 12 && [...raw.keys()].every(k => typeof k === 'bigint' && k >= 0n && k <= 11n),
+    'SCHEMA_INVALID', 'OperationCore must contain its eight required fields and optional assumptions/import/history')
   const map = raw as ReadonlyMap<CborMapKey, CborValue>
+  protocolInvariant(allowImport || !map.has(9n), 'SCHEMA_INVALID', 'Nested operation imports are not supported')
   protocolInvariant(map.get(0n) === 1n, 'UNSUPPORTED_VERSION', 'Unsupported op version')
   const logId = map.get(1n)
   const author = map.get(2n)
@@ -697,7 +772,8 @@ function decodeOperationCoreFields(raw: CborValue): OperationCore {
   protocolInvariant(typeof authorTimestampMs === 'bigint' && authorTimestampMs >= 0n && authorTimestampMs <= MAX_INT64, 'SCHEMA_INVALID', 'Invalid authorTimestampMs')
   protocolInvariant(nonce instanceof Uint8Array && nonce.length >= 16 && nonce.length <= 64, 'SCHEMA_INVALID', 'Invalid nonce')
   protocolInvariant(vis === 0n || vis === 1n, 'SCHEMA_INVALID', 'Invalid visibility')
-  protocolInvariant(Array.isArray(rawUpdates) && rawUpdates.length > 0 && rawUpdates.length <= MAX_UPDATES_PER_OP, 'SCHEMA_INVALID', 'Invalid updates')
+  protocolInvariant(Array.isArray(rawUpdates) && rawUpdates.length <= MAX_UPDATES_PER_OP &&
+    (map.has(10n) ? rawUpdates.length === 0 : rawUpdates.length > 0), 'SCHEMA_INVALID', 'Invalid updates')
   const updates: TopicUpdate[] = rawUpdates.map(item => {
     protocolInvariant(Array.isArray(item) && item.length === 2 && typeof item[0] === 'string', 'SCHEMA_INVALID', 'Invalid update tuple')
     assertValidTopicName(item[0])
@@ -705,6 +781,35 @@ function decodeOperationCoreFields(raw: CborValue): OperationCore {
   })
   const rawAssumptions = map.get(8n)
   const assumptions = rawAssumptions === undefined ? undefined : normalizeAssumptionsConfig(cborToJson(rawAssumptions))
+  const rawImport = map.get(9n)
+  let importedFrom: SignedOperation | undefined
+  if (rawImport !== undefined) {
+    protocolInvariant(Array.isArray(rawImport) && rawImport.length === 2 && rawImport[0] instanceof Uint8Array && rawImport[1] instanceof Uint8Array && rawImport[1].length === 64,
+      'SCHEMA_INVALID', 'Invalid imported operation')
+    importedFrom = { coreBytes: rawImport[0].slice(), signature: rawImport[1].slice() }
+  }
+  const rawHistory = map.get(10n)
+  let historyInclusion: HistoryInclusion | undefined
+  if (rawHistory !== undefined) {
+    protocolInvariant(Array.isArray(rawHistory) && (rawHistory.length === 1 || rawHistory.length === 2) && typeof rawHistory[0] === 'string', 'SCHEMA_INVALID', 'Invalid history inclusion')
+    let ids: readonly string[] | undefined
+    if (rawHistory.length === 2) {
+      protocolInvariant(Array.isArray(rawHistory[1]), 'SCHEMA_INVALID', 'Invalid history selection')
+      ids = rawHistory[1].map(id => {
+        protocolInvariant(id instanceof Uint8Array && id.length === 32, 'SCHEMA_INVALID', 'Invalid selected operation hash')
+        return bytesToHex(id)
+      })
+    }
+    historyInclusion = normalizeHistoryInclusion({ historyRef: rawHistory[0], ...(ids === undefined ? {} : { opIds: ids }) })
+    protocolInvariant(importedFrom === undefined && assumptions?.onFailed !== 'record_conflict', 'SCHEMA_INVALID', 'Invalid history inclusion combination')
+  }
+  const rawEncryption = map.get(11n)
+  let encryptionContext: OperationCore['encryptionContext']
+  if (vis === 1n) {
+    protocolInvariant(Array.isArray(rawEncryption) && rawEncryption.length === 2 && typeof rawEncryption[0] === 'string' && isKeyGroupId(rawEncryption[0]) &&
+      typeof rawEncryption[1] === 'bigint' && rawEncryption[1] >= 0n && rawEncryption[1] <= BigInt(Number.MAX_SAFE_INTEGER), 'SCHEMA_INVALID', 'Invalid signed encryption context')
+    encryptionContext = { group: rawEncryption[0], epoch: Number(rawEncryption[1]) }
+  } else protocolInvariant(rawEncryption === undefined, 'SCHEMA_INVALID', 'Public operation cannot carry encryption context')
   const core: OperationCore = {
     version: 1,
     logId: logId.slice(),
@@ -715,6 +820,9 @@ function decodeOperationCoreFields(raw: CborValue): OperationCore {
     visibility: vis === 0n ? 'public' : 'encrypted',
     updates,
     ...(assumptions === undefined ? {} : { assumptions }),
+    ...(importedFrom === undefined ? {} : { importedFrom }),
+    ...(historyInclusion === undefined ? {} : { historyInclusion }),
+    ...(encryptionContext === undefined ? {} : { encryptionContext }),
   }
   return core
 }
@@ -735,7 +843,37 @@ export async function verifySignedOperation(op: SignedOperation): Promise<{ read
   protocolInvariant(op.signature instanceof Uint8Array && op.signature.length === 64, 'INVALID_SIGNATURE', 'Signature must be 64 bytes')
   const valid = await verifyDomain(V2_OP_DOMAIN, op.coreBytes, op.signature, core.author)
   protocolInvariant(valid, 'INVALID_SIGNATURE', 'Operation signature verification failed')
+  verifyImportedOperation(core)
   return { core, opId: operationIdDigest(op.coreBytes) }
+}
+
+export interface ImportedOperation {
+  readonly core: OperationCore
+  readonly opId: Uint8Array
+}
+
+/** Verify provenance without re-signing or rewriting the original author's operation. */
+export function verifyImportedOperation(core: OperationCore): ImportedOperation | null {
+  return importedOperationOf(core, true)
+}
+
+function importedOperationOf(core: OperationCore, verifySignature: boolean): ImportedOperation | null {
+  const source = core.importedFrom
+  if (source === undefined) return null
+  protocolInvariant(source.coreBytes instanceof Uint8Array && source.signature instanceof Uint8Array && source.signature.length === 64,
+    'SCHEMA_INVALID', 'Invalid imported operation')
+  // Check the nesting bit before decoding another source: malicious chains cannot recurse.
+  const original = decodeOperationCoreFields(assertCanonicalCbor(source.coreBytes, DEFAULT_DECODE_LIMITS), false)
+  protocolInvariant(original.historyInclusion === undefined, 'SCHEMA_INVALID', 'Use history inclusion for an operation that includes history')
+  protocolInvariant(equalBytes(encodeOperationCore(original), source.coreBytes), 'CBOR_NON_CANONICAL', 'Imported OperationCore bytes not canonical')
+  protocolInvariant(core.visibility === original.visibility, 'SCHEMA_INVALID', 'Imported operation visibility must be unchanged')
+  const updates = (value: OperationCore): Uint8Array => encodeCanonicalCbor(value.updates.map(u => [u.topic, jsonToCbor(normalizeJsonValue(u.input))]))
+  protocolInvariant(equalBytes(updates(core), updates(original)), 'DIGEST_MISMATCH', 'Imported operation updates must be unchanged')
+  if (verifySignature) {
+    protocolInvariant(verifyEd25519Sync(original.author, domainSeparatedBytes(V2_OP_DOMAIN, source.coreBytes), source.signature),
+      'INVALID_SIGNATURE', 'Imported operation signature verification failed')
+  }
+  return { core: original, opId: operationIdDigest(source.coreBytes) }
 }
 
 export function encodeSignedOperation(op: SignedOperation): Uint8Array {

@@ -1,5 +1,5 @@
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { canonicalEventPayload, canonicalJson, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, verifyEd25519, type JsonValue } from '@chronolog/protocol'
+import { canonicalComputationAttestationMessage, canonicalEventPayload, canonicalJson, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, signComputationAttestation, verifyEd25519, type ComputationResult, type JsonValue } from '@chronolog/protocol'
 import { hex, recordDigest, signRecord, verifyRecord, type Signed, type SigningIdentity } from './codec.js'
 
 export interface AdmissionInclusion {
@@ -21,6 +21,8 @@ export interface AdmissionCheckpointPayload {
   readonly stateRoot: string
   /** CAS root of the scoped idempotency set `(visibility, author, operationId)` at the checkpoint. */
   readonly seenOpsRoot: string
+  /** The exact CAS input computation and its claimed state output. Hashes identify, replay verifies. */
+  readonly derivation: ComputationResult
   readonly inclusions: readonly AdmissionInclusion[]
 }
 
@@ -114,6 +116,7 @@ export function checkpointPayloadToJson(payload: AdmissionCheckpointPayload): Js
     historyDigest: payload.historyDigest,
     stateRoot: payload.stateRoot,
     seenOpsRoot: payload.seenOpsRoot,
+    derivation: { ...payload.derivation },
     inclusions: payload.inclusions.map(i => ({
       opId: i.opId,
       authorTimestampMs: Number(i.authorTimestampMs),
@@ -127,17 +130,22 @@ export function canonicalAdmissionCheckpointMessage(payload: AdmissionCheckpoint
   hex(payload.stateRoot)
   hex(payload.historyDigest)
   hex(payload.seenOpsRoot)
-  return canonicalJson(['chronolog/admission-checkpoint/v1', checkpointPayloadToJson(payload)])
+  return canonicalComputationAttestationMessage({
+    format: 'chronolog-attestation/v1', kind: 'checkpoint',
+    ...payload.derivation, context: checkpointPayloadToJson(payload),
+  })
 }
 
-/** Sign an AdmissionCheckpointPayload with Ed25519 in the canonical admission-checkpoint format. */
+/** Sign the common computation envelope with checkpoint-specific policy context. */
 export async function signAdmissionCheckpoint(
   payload: AdmissionCheckpointPayload,
   signer: SigningIdentity,
 ): Promise<{ readonly signer: string; readonly signature: string }> {
-  const msg = utf8(canonicalAdmissionCheckpointMessage(payload))
-  const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', signer.privateKey, new Uint8Array(msg)))
-  return { signer: signer.publicKey, signature: bytesToHex(sig) }
+  canonicalAdmissionCheckpointMessage(payload)
+  const signed = await signComputationAttestation({
+    kind: 'checkpoint', ...payload.derivation, context: checkpointPayloadToJson(payload),
+  }, signer.publicKey, signer.privateKey)
+  return { signer: signed.signer, signature: signed.signature }
 }
 
 /** Sign an arbitrary canonical admission message (e.g. fraud challenge, Merkle anchor root). */
@@ -176,7 +184,7 @@ export async function evaluateAdmission(options: {
     readonly authorTimestampMs: bigint
     readonly visibility: 'public' | 'encrypted'
   }[]
-  /** Visible operation facts supplied to the policy on a private log. Closure still applies to all held ops. */
+  /** The policy's history scope on a private log. Public control closure never closes private groups. */
   readonly policyOps?: AdmissionEvaluatorInput['ops']
   readonly evidence: readonly AdmissionEvidence[]
   readonly pinnedFrontier?: PinnedFrontier | null
@@ -195,6 +203,15 @@ export async function evaluateAdmission(options: {
   let closedThroughMs = toOptionalBigInt(raw?.closedThroughMs)
   const includedOpIds = new Set<string>(raw?.includedOpIds ?? [])
   const excludedOpIds = new Set<string>(raw?.excludedOpIds ?? [])
+  if (options.policyOps !== undefined) {
+    const scoped = new Set(options.policyOps.map(op => op.opId))
+    for (const op of options.ops) {
+      if (!scoped.has(op.opId)) {
+        includedOpIds.delete(op.opId)
+        excludedOpIds.delete(op.opId)
+      }
+    }
+  }
   const verifiedEvidence: AdmissionEvidence[] = []
   const verifiedIndices = new Set<number>()
   if (Array.isArray(raw?.verifiedEvidenceIndices)) {
@@ -233,9 +250,10 @@ export async function evaluateAdmission(options: {
   // An excluded fact cannot also enter the finalized view.
   for (const id of excludedOpIds) includedOpIds.delete(id)
 
-  // Enforce universal closed-time exclusion invariant: any op <= closedThroughMs not included is excluded
+  // A policy closes only the facts in its scope. A blind-readable public checkpoint cannot
+  // attest or exclude private histories its signers may not possess; explicit local pins above can.
   if (closedThroughMs !== null) {
-    for (const op of options.ops) {
+    for (const op of options.policyOps ?? options.ops) {
       if (op.authorTimestampMs <= closedThroughMs && !includedOpIds.has(op.opId)) {
         excludedOpIds.add(op.opId)
       }

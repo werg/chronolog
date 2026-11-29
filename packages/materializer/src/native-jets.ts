@@ -393,7 +393,7 @@ export function runJet(
   if (typeof fn !== 'function') return { result: { ok: false, code: `vm:missing_method:${method}` }, polls: guard.p }
   const txValue = (tx === undefined ? null : { ...tx, payload: input.payload }) as JsonValue
   const payload = input.payload
-  const args: JsonValue[] = method === 'reduce' || method === 'authorize' ? [input.state, txValue]
+  const args: JsonValue[] = method === 'reduce' || method === 'authorize' || method === 'authorizeLogTarget' ? [input.state, txValue]
     : method === 'verify'
       ? [
           payload !== null && typeof payload === 'object' && !Array.isArray(payload) ? (payload as Record<string, JsonValue>).before ?? null : null,

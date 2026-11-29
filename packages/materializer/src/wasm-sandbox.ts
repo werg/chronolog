@@ -150,12 +150,14 @@ export interface WasmCallHostContext {
 
 export interface WasmReducerInvocationInput {
   readonly wasmHash: string
-  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'admit' | 'authorize' | 'verify'
+  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'admit' | 'authorize' | 'authorizeLogTarget' | 'verify'
   /** Lowercase-hex log id (envelope `logId`). */
   readonly logId: string
   readonly state: JsonValue
   readonly payload: JsonValue
   readonly tx?: {
+    readonly logId?: string
+    readonly importedFrom?: JsonValue
     readonly opId: string
     readonly author: string
     readonly authorTimestampMs: number

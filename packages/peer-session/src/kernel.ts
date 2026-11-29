@@ -127,6 +127,19 @@ export {
   type SnapshotScope,
 } from './snapshot-codec.js'
 export {
+  createReplayCheckpoint,
+  readReplayCheckpoint,
+  readReplayHistory,
+  resolveHistoryInclusion,
+  type ReplayCheckpoint,
+  type ReplayCheckpointCompiler,
+  type ReplayCheckpointRequest,
+  type ReplayHistoryEntry,
+  type ResolvedHistoryNode,
+  collectReducerModuleImports,
+  type ReducerModuleImports,
+} from '@chronolog/materializer'
+export {
   runEphemeralHostedSession,
   type HostedEncryptedEnvelopeExport,
   type HostedSealedCasItem,

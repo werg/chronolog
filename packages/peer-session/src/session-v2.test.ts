@@ -250,18 +250,18 @@ describe('Chronolog v2 ApplicationSession (Gate 3)', () => {
     expect(sessA.inspectOperation(originalOpId).materialized?.outcome).toBe('accepted')
   })
 
-  it('supports none -> P1 finality bootstrap, checkpoint creation, and checkpoint-plus-suffix revision parity', async () => {
+  it('supports public none -> P1 finality bootstrap, checkpoint creation, and checkpoint-plus-suffix revision parity', async () => {
     const devA = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const devJoiner = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const created = await createLogGenesis({
       creator: { publicKey: devA.identity.publicKey, wrapKey: devA.wrapKey.publicKey, reader: true, writer: true, administrator: true },
       members: [{ publicKey: devJoiner.identity.publicKey, wrapKey: devJoiner.wrapKey.publicKey, reader: true, writer: true }],
-      privateLog: true,
+      privateLog: false,
       imports: { 'app/kv': KV_REDUCER },
       topics: { kv: { module: 'app/kv', initialState: {} } },
     })
 
-    const sessA = await createApplicationSession({ device: devA, genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, created.epoch0Key!]]) })
+    const sessA = await createApplicationSession({ device: devA, genesis: created.genesisBytes, casNodes: created.casNodes })
     closes.push(() => sessA.close())
 
     // Start in finality: none
@@ -284,17 +284,19 @@ describe('Chronolog v2 ApplicationSession (Gate 3)', () => {
     await suffixOp.materialized()
 
     // Joiner bootstraps from checkpoint snapshot + replays ONLY the suffix op (t=40)
-    const sessJoiner = await createApplicationSession({ device: devJoiner, genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, created.epoch0Key!]]) })
+    const sessJoiner = await createApplicationSession({ device: devJoiner, genesis: created.genesisBytes, casNodes: created.casNodes })
     closes.push(() => sessJoiner.close())
 
     // Give joiner the seenOpsRoot CAS node + checkpoint snapshot
     await sessJoiner.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: (await sessA.exportFacts()).casNodes, retentions: [], evidence: [] })
+    await expect(sessJoiner.admission.bootstrapFromCheckpoint(evidence, { ...snapshot, derivation: { ...snapshot.derivation, outputRef: 'cas:sha256-' + '01'.repeat(32) } })).rejects.toThrow('CHECKPOINT_DERIVATION_MISMATCH')
+    expect(sessJoiner.admission.status().pinnedFrontier).toBeNull()
     await sessJoiner.admission.bootstrapFromCheckpoint(evidence, snapshot)
 
-    // Now feed ONLY the suffix op envelope
+    // Now feed ONLY the suffix signed operation.
     const allFacts = await sessA.exportFacts()
-    const suffixEnv = allFacts.encryptedEnvelopes.at(-1)!
-    await sessJoiner.mergeFacts({ publicOps: [], encryptedEnvelopes: [suffixEnv], casNodes: [], retentions: [], evidence: [] })
+    const suffix = allFacts.publicOps.at(-1)!
+    await sessJoiner.mergeFacts({ publicOps: [suffix], encryptedEnvelopes: [], casNodes: [], retentions: [], evidence: [] })
 
     // Checkpoint + suffix produces IDENTICAL stateRoot AND revision.digest to full replay!
     expect(sessJoiner.revision().stateRoot).toBe(sessA.revision().stateRoot)

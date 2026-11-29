@@ -8,7 +8,8 @@
  * map `{ [pk.slice(0, 2)]: { [pk]: box } }` per `keyed-map.ts`; the flat `{ [pk]: box }` form of
  * older states is read as it is and rebuilt on the next grant) and a tree epoch
  * references a public-CAS Key-Tagged TreeKEM DAG (`treeRef`, `chronolog-keytree-dag/v1`). Every epoch
- * commits to its key (`keyCommitment`) and may publish a derived `mailboxVerifyKey`.
+ * commits to its key (`keyCommitment`), names the signed source log that scopes its cryptography
+ * (`scopeLogId`), and may publish a derived `mailboxVerifyKey`.
  *
  * Groups live in a registry topic. Two registries share this one rotation / grant / box-validation
  * core (lockbox rules come from `chronolog/keybox`):
@@ -98,8 +99,10 @@ export function groupView(raw) {
   };
 }
 
-/** Every epoch header names its suite explicitly; a suite is never inferred from a default. */
-function epochHeader(input, policy) {
+/** Every epoch header names its cryptographic log scope and suite explicitly. */
+function epochHeader(input, policy, scopeLogId) {
+  if (typeof input.scopeLogId !== 'string' || !HEX32.test(input.scopeLogId)) return { ok: false, code: 'epoch_scope_invalid' };
+  if (input.scopeLogId !== scopeLogId) return { ok: false, code: 'epoch_scope_mismatch' };
   if (!HEX32.test(input.keyCommitment || '')) return { ok: false, code: 'key_commitment_invalid' };
   if (input.mailboxVerifyKey !== undefined && !HEX32.test(input.mailboxVerifyKey || '')) return { ok: false, code: 'mailbox_key_invalid' };
   if (input.suite === undefined || input.suite === null) return { ok: false, code: 'suite_required' };
@@ -170,7 +173,7 @@ export function rotateGroup(group, input, options) {
   let suite;
   if (input.treeRef !== undefined) {
     if (!options.treeMember) return { ok: false, code: 'tree_epoch_unsupported' };
-    const header = epochHeader(input, group.policy);
+    const header = epochHeader(input, group.policy, options.scopeLogId);
     if (!header.ok) return header;
     if (!isTreeSuite(header.suite)) return { ok: false, code: 'suite_invalid' };
     if (typeof input.treeRef !== 'string' || !CAS_REF.test(input.treeRef)) return { ok: false, code: 'tree_ref_invalid' };
@@ -184,6 +187,7 @@ export function rotateGroup(group, input, options) {
     entry = {
       epoch,
       suite,
+      scopeLogId: input.scopeLogId,
       keyCommitment: input.keyCommitment,
       ...(input.mailboxVerifyKey ? { mailboxVerifyKey: input.mailboxVerifyKey } : {}),
       treeRef: input.treeRef,
@@ -192,7 +196,7 @@ export function rotateGroup(group, input, options) {
       boxes: {},
     };
   } else {
-    const header = epochHeader(input, group.policy);
+    const header = epochHeader(input, group.policy, options.scopeLogId);
     if (!header.ok) return header;
     if (isTreeSuite(header.suite)) return { ok: false, code: 'suite_invalid' };
     const boxesRes = validateBoxesMap(input.boxes, { minSuite: group.policy.minSuite, recipient: options.recipient });
@@ -201,6 +205,7 @@ export function rotateGroup(group, input, options) {
     entry = {
       epoch,
       suite,
+      scopeLogId: input.scopeLogId,
       keyCommitment: input.keyCommitment,
       ...(input.mailboxVerifyKey ? { mailboxVerifyKey: input.mailboxVerifyKey } : {}),
       boxes: kmFrom(Object.keys(boxesRes.boxes).sort().map(pk => [pk, boxesRes.boxes[pk]])),
@@ -263,6 +268,7 @@ export function memberEpochs(group, member) {
       out[ep] = {
         epoch: entry.epoch,
         suite: entry.suite,
+        scopeLogId: entry.scopeLogId,
         keyCommitment: entry.keyCommitment,
         ...(hasBox ? { box } : {}),
         ...(entry.treeRef ? { treeRef: entry.treeRef } : {}),
@@ -350,6 +356,11 @@ function groupIdOf(input) {
   return input.group === undefined ? DEFAULT_GROUP : input.group;
 }
 
+// A followed operation retains its original signed logId. An explicitly admitted historical
+// import retains the verified source's cryptographic scope, even though its outer author/time
+// belong to the destination. The destination target/role gates still run before this reducer.
+function epochScope(tx) { return tx.importedFrom ? tx.importedFrom.logId : tx.logId; }
+
 export const keyGroups = {
   reduce(state, tx, ctx) {
     const cur = keysState(state);
@@ -383,7 +394,7 @@ export const keyGroups = {
       const distribution = normalizeDistribution(input.distribution);
       if (!distribution) return { ok: false, code: 'invalid_keys_policy' };
       const roster = rosterOf(ctx, boxKeys(input));
-      const rotated = rotateGroup(emptyGroup(policy, distribution), input, { recipient: roster.recipient, treeMember: roster.isReader, prefetch: roster.prefetch });
+      const rotated = rotateGroup(emptyGroup(policy, distribution), input, { scopeLogId: epochScope(tx), recipient: roster.recipient, treeMember: roster.isReader, prefetch: roster.prefetch });
       if (!rotated.ok) return rotated;
       return {
         ok: true,
@@ -397,7 +408,7 @@ export const keyGroups = {
       const gid = groupIdOf(input);
       if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
       const roster = rosterOf(ctx, boxKeys(input));
-      const rotated = rotateGroup(groupView(cur.groups[gid]), input, { recipient: roster.recipient, treeMember: roster.isReader, prefetch: roster.prefetch });
+      const rotated = rotateGroup(groupView(cur.groups[gid]), input, { scopeLogId: epochScope(tx), recipient: roster.recipient, treeMember: roster.isReader, prefetch: roster.prefetch });
       if (!rotated.ok) return rotated;
       return {
         ok: true,
@@ -564,7 +575,7 @@ export const privateGroups = {
       const admins = sortedKeys([tx.author, ...(Array.isArray(input.admins) ? input.admins : [])]);
       const members = sortedKeys([...admins, ...(Array.isArray(input.members) ? input.members : [])]);
       const base = { ...emptyGroup({ ...DEFAULT_POLICY, minSuite }, 'flat'), admins, members };
-      const rotated = rotateGroup(base, { ...input, epoch: 0 }, { recipient: memberRecipient(new Set(members), logMembers(ctx, boxKeys(input))) });
+      const rotated = rotateGroup(base, { ...input, epoch: 0 }, { scopeLogId: epochScope(tx), recipient: memberRecipient(new Set(members), logMembers(ctx, boxKeys(input))) });
       if (!rotated.ok) return rotated;
       return done(rotated.group, { topic: 'groups.created', payload: { group: gid, members: members.length } });
     }
@@ -609,7 +620,7 @@ export const privateGroups = {
         if (nextAdmins.length === 0) return { ok: false, code: 'last_group_admin_required' };
       }
       // Every new-epoch lockbox must go to a remaining member (never to a removed or foreign key).
-      const rotated = rotateGroup(group, input, { recipient: memberRecipient(new Set(nextMembers), logMembers(ctx, boxKeys(input))) });
+      const rotated = rotateGroup(group, input, { scopeLogId: epochScope(tx), recipient: memberRecipient(new Set(nextMembers), logMembers(ctx, boxKeys(input))) });
       if (!rotated.ok) return rotated;
       return done({ ...rotated.group, admins: nextAdmins, members: nextMembers }, {
         topic: input.action === 'removeMember' ? 'groups.member_removed' : 'groups.rotated',

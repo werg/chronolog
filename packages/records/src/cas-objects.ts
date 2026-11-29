@@ -47,7 +47,7 @@ export interface ChronologPackageNode {
   readonly derivation?: string
 }
 
-export type DerivationProfile = 'quickjs-inline' | 'wasi-cas-v1'
+export type DerivationProfile = 'quickjs-inline' | 'wasi-cas-v1' | 'chronolog-replay-v1'
 
 export interface ChronologDerivationNode {
   readonly format: 'chronolog-drv/v1'
@@ -871,7 +871,7 @@ export async function putTreeDag(
 
 export function assertValidDerivationNode(drv: ChronologDerivationNode): ChronologDerivationNode {
   if (drv.format !== 'chronolog-drv/v1') throw new Error('DRV_FORMAT_INVALID')
-  if (drv.profile !== 'quickjs-inline' && drv.profile !== 'wasi-cas-v1') {
+  if (drv.profile !== 'quickjs-inline' && drv.profile !== 'wasi-cas-v1' && drv.profile !== 'chronolog-replay-v1') {
     throw new Error(`DRV_PROFILE_INVALID:${String(drv.profile)}`)
   }
   const builder = casRef(parseCasRef(drv.builder))

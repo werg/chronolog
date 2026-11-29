@@ -181,7 +181,7 @@ describe('chronolog/admission and chronolog/groups store bucketed maps', () => {
     const admin = await party(), bob = await party(), carol = await party(), dave = await party()
     const members = { [admin.pk]: record(admin, true), [bob.pk]: record(bob), [carol.pk]: record(carol), [dave.pk]: record(dave) }
     // Epoch 0 in the flat form an older module wrote.
-    const older = { groups: { default: { currentEpoch: 0, epochs: { 0: { epoch: 0, suite: 'hpke-x25519-aes256gcm', keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } } } } }
+    const older = { groups: { default: { currentEpoch: 0, epochs: { 0: { epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: hex(0x42), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } } } } }
     const { kernel, submit } = await log(admin, members, older)
     const epochBoxes = (ep: string) => (kernel.topic('$keys') as { groups: { default: { epochs: Record<string, { boxes: Map_ }> } } }).groups.default.epochs[ep]!.boxes
     // The flat epoch answers write-once checks, then the first grant stores it bucketed.
@@ -190,7 +190,7 @@ describe('chronolog/admission and chronolog/groups store bucketed maps', () => {
     checkShape(epochBoxes('0'))
     expect(canonicalJson(epochBoxes('0') as JsonValue)).toBe(canonicalJson(km.kmFrom([[admin.pk, box(1)], [bob.pk, box(2)], [carol.pk, box(3)]]) as JsonValue))
     // A new epoch is stored bucketed; a grant lands in its bucket; write-once still holds.
-    expect(await submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 1, suite: 'hpke-x25519-aes256gcm', keyCommitment: hex(0xc1), boxes: { [bob.pk]: box(5), [admin.pk]: box(4) } } }])).toBe('accepted')
+    expect(await submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 1, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(kernel.logId), keyCommitment: hex(0xc1), boxes: { [bob.pk]: box(5), [admin.pk]: box(4) } } }])).toBe('accepted')
     expect(await submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: dave.pk, epochBoxes: { 1: box(6) } } }])).toBe('accepted')
     expect(await submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: dave.pk, epochBoxes: { 1: box(7) } } }])).toBe('rejected:box_already_exists')
     checkShape(epochBoxes('1'))

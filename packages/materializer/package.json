@@ -5,9 +5,11 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./std-modules": "./src/std-modules.ts"
+    "./std-modules": "./src/std-modules.ts",
+    "./branch-bootstrap": "./src/branch-bootstrap.ts"
   },
   "dependencies": {
+    "@chronolog/authority": "workspace:*",
     "@chronolog/canonical": "workspace:*",
     "@chronolog/crypto": "workspace:*",
     "@chronolog/protocol": "workspace:*",

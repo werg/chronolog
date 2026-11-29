@@ -260,9 +260,16 @@ export interface ReducerInvocationInput {
   readonly imports: Readonly<Record<string, string>>
   readonly builtins: Readonly<Record<string, string>>
   readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue }>>
+  /** Atomic history inclusion fixes permission queries at its pre-state while data evolves. */
+  readonly capabilityView?: {
+    readonly imports: Readonly<Record<string, string>>
+    readonly builtins: Readonly<Record<string, string>>
+    readonly topicBindings: NonNullable<ReducerInvocationInput['topicBindings']>
+    readonly topics: Readonly<Record<string, JsonValue>>
+  }
   readonly moduleSpecifier: string
   readonly exportName: string
-  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'derive' | 'admit' | 'authorize' | 'verify'
+  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'derive' | 'admit' | 'authorize' | 'authorizeLogTarget' | 'verify'
   /**
    * Lowercase-hex log id exposed read-only as `ctx.logId` on every reducer/query/describe/authorize/
    * verify/admit invocation. `null` only for log-independent derivations (`derive`).
@@ -271,6 +278,9 @@ export interface ReducerInvocationInput {
   readonly state: JsonValue
   readonly payload: JsonValue
   readonly tx?: {
+    readonly logId?: string
+    readonly importedFrom?: JsonValue
+    readonly historyInclusion?: JsonValue
     readonly opId: string
     readonly author: string
     readonly authorTimestampMs: number
@@ -847,13 +857,18 @@ export class QuickJsSandbox {
    * `ctx.can()`, or a native jet's); the result is a host value (shared, immutable).
    */
   #nestedQuery(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, topicName: string, inputJson: string): JsonValue {
+    const rawQueryInput = JSON.parse(inputJson) as unknown
+    if (input.capabilityView !== undefined && topicName === '$admission' && rawQueryInput !== null && typeof rawQueryInput === 'object' &&
+        (rawQueryInput as { readonly kind?: unknown }).kind === 'can') {
+      const { capabilityView, ...rest } = input
+      return this.#nestedQuery(qjs, { ...rest, ...capabilityView }, depth, fuel, stack, topicName, inputJson)
+    }
     const local = input.local === true
     const readPartition: CasPartition | 'any' = input.casPartition === 'public' ? 'public' : 'any'
     if (depth >= 4) throw new Error('TOPIC_QUERY_DEPTH_EXCEEDED')
     if (readPartition === 'public' && !isControlTopic(topicName)) {
       return null
     }
-    const rawQueryInput = JSON.parse(inputJson) as unknown
     const topicState: JsonValue = Object.hasOwn(input.topics, topicName) ? input.topics[topicName]! : null
     const binding = input.topicBindings?.[topicName]
     if (binding === undefined) {
@@ -1921,7 +1936,7 @@ export class QuickJsSandbox {
           const fnRes = ctx.getProp(target, input.method)
           own(fnRes)
           if (ctx.typeof(fnRes) !== 'function') return { kind: 'missing' }
-          const argsJson = input.method === 'reduce' || input.method === 'authorize' ? [input.state, txJson(input)]
+          const argsJson = input.method === 'reduce' || input.method === 'authorize' || input.method === 'authorizeLogTarget' ? [input.state, txJson(input)]
             : input.method === 'verify'
               ? [
                   (input.payload !== null && typeof input.payload === 'object' && !Array.isArray(input.payload) ? (input.payload as Record<string, JsonValue>).before ?? null : null),

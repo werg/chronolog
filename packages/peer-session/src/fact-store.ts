@@ -304,6 +304,27 @@ export class FactStore {
     return out
   }
 
+  /** The original verified signature, including encrypted operations this replica can read. */
+  async signedOperation(opId: string): Promise<SignedOperation | null> {
+    const pub = this.#publicOps.get(opId)
+    if (pub !== undefined) {
+      const signed = (await this.#publicBody(opId, pub)).signed
+      return { coreBytes: signed.coreBytes.slice(), signature: signed.signature.slice() }
+    }
+    const pending = this.#localPending.get(opId)
+    if (pending !== undefined) return { coreBytes: pending.signed.coreBytes.slice(), signature: pending.signed.signature.slice() }
+    for (const [digest, entry] of this.#envelopes) {
+      if (entry.head.opId !== opId) continue
+      if (entry.decrypted === undefined) {
+        const keys = this.#candidates?.(entry.head.group, entry.head.epoch) ?? []
+        if (keys.length > 0) await this.#decryptOne(digest, entry, entry.head.group, keys)
+      }
+      const signed = entry.decrypted?.signed
+      if (signed !== undefined) return { coreBytes: signed.coreBytes.slice(), signature: signed.signature.slice() }
+    }
+    return null
+  }
+
   /** Raw bytes of every held envelope (reading not-yet-read ones from the store). */
   async envelopesRaw(): Promise<Uint8Array[]> {
     const out: Uint8Array[] = []
@@ -420,13 +441,14 @@ export class FactStore {
     for (const [k, v] of this.#publicOps) {
       const operationId = v.body?.core.operationId ?? v.held?.operationId
       const author = v.body?.core.author ?? v.held?.order.author
-      if (operationId === idOrOperationId && author !== undefined && bytesToHex(author) === self) return this.#publicHit(k, v)
+      const target = v.body?.core.logId ?? v.held?.order.logId
+      if (operationId === idOrOperationId && author !== undefined && bytesToHex(author) === self && target !== undefined && bytesToHex(target) === this.#logId) return this.#publicHit(k, v)
     }
     const byDigest = this.#envelopes.get(idOrOperationId)
     if (byDigest?.decrypted !== undefined) return { opId: byDigest.decrypted.opId, core: byDigest.decrypted.core }
     for (const entry of this.#envelopes.values()) {
       if (entry.decrypted?.opId === idOrOperationId) return { opId: entry.decrypted.opId, core: entry.decrypted.core }
-      if (entry.decrypted?.core.operationId === idOrOperationId && bytesToHex(entry.decrypted.core.author) === self) {
+      if (entry.decrypted?.core.operationId === idOrOperationId && bytesToHex(entry.decrypted.core.author) === self && bytesToHex(entry.decrypted.core.logId) === this.#logId) {
         return { opId: entry.decrypted.opId, core: entry.decrypted.core }
       }
     }
@@ -503,14 +525,14 @@ export class FactStore {
 
   // ---- kernel inputs ----
 
-  #kernelInput(opId: string, core: OperationCore, envelope?: { readonly group: string; readonly epoch: number }): KernelOperationInput {
+  #kernelInput(opId: string, core: OperationCore): KernelOperationInput {
     let input = this.#kernelInputs.get(opId)
-    const group = envelope?.group
-    const epoch = envelope?.epoch
+    const group = core.encryptionContext?.group
+    const epoch = core.encryptionContext?.epoch
     if (input === undefined || input.core !== core || input.group !== group || input.epoch !== epoch) {
-      input = { opId: hexToBytes(opId), core, verified: true, ...(envelope === undefined ? {} : { group: envelope.group, epoch: envelope.epoch }) }
+      input = { opId: hexToBytes(opId), core, verified: true, ...(core.encryptionContext === undefined ? {} : { ...core.encryptionContext }) }
       this.#kernelInputs.set(opId, input)
-      if (bytesToHex(core.author) === this.#identity.publicKey) {
+      if (bytesToHex(core.author) === this.#identity.publicKey && bytesToHex(core.logId) === this.#logId) {
         this.#ownOperationIds.set(core.operationId, opId)
         this.#ownOpsByIdempotencyKey.set(`${core.visibility}\0${core.operationId}`, opId)
       }
@@ -551,8 +573,8 @@ export class FactStore {
     const byOpId = new Map<string, KernelOperationInput>()
     for (const [opId, entry] of this.#publicOps) byOpId.set(opId, this.#publicInput(opId, entry))
     if (publicOnly) return byOpId
-    // An op held under several envelopes (offline rewrap) counts against the lowest epoch it was
-    // sealed under, so the group's `policy.maxOpsPerEpoch` input never depends on arrival order.
+    // Multiple transport envelopes still contain one immutable signed operation context.
+    // Choosing a readable envelope cannot change its source group, epoch budget, or outcome.
     const chosen = new Map<string, { readonly entry: StoredEncryptedEnvelope; readonly group: string; readonly epoch: number }>()
     for (const entry of this.#envelopes.values()) {
       const opId = entry.decrypted?.opId ?? (this.#deferred.has(entry.digest) ? entry.head.opId : undefined)
@@ -564,7 +586,7 @@ export class FactStore {
     }
     for (const [opId, c] of chosen) {
       byOpId.set(opId, c.entry.decrypted !== undefined
-        ? this.#kernelInput(opId, c.entry.decrypted.core, { group: c.group, epoch: c.epoch })
+        ? this.#kernelInput(opId, c.entry.decrypted.core)
         : this.#deferredInput(opId, c.entry, c.group, c.epoch))
     }
     return byOpId
@@ -598,7 +620,7 @@ export class FactStore {
     if (this.#publicOps.has(opId)) return
     this.#publicOps.set(opId, { body: null, held })
     this.#trustedOpIds.add(opId)
-    if (bytesToHex(held.order.author) === this.#identity.publicKey) {
+    if (bytesToHex(held.order.author) === this.#identity.publicKey && bytesToHex(held.order.logId) === this.#logId) {
       this.#ownOperationIds.set(held.operationId, opId)
       this.#ownOpsByIdempotencyKey.set(`public\0${held.operationId}`, opId)
     }
@@ -615,7 +637,7 @@ export class FactStore {
     this.#deferred.set(digest, held.order)
     this.#deferredOperationIds.set(head.opId, held.operationId)
     this.#deferredByOp.set(head.opId, digest)
-    if (bytesToHex(held.order.author) === this.#identity.publicKey) {
+    if (bytesToHex(held.order.author) === this.#identity.publicKey && bytesToHex(held.order.logId) === this.#logId) {
       this.#ownOperationIds.set(held.operationId, head.opId)
       this.#ownOpsByIdempotencyKey.set(`encrypted\0${held.operationId}`, head.opId)
     }
@@ -639,7 +661,7 @@ export class FactStore {
       this.#deferred.set(digest, known.order)
       this.#deferredOperationIds.set(opId, known.operationId)
       this.#deferredByOp.set(opId, digest)
-      if (bytesToHex(known.order.author) === self) {
+      if (bytesToHex(known.order.author) === self && bytesToHex(known.order.logId) === this.#logId) {
         this.#ownOperationIds.set(known.operationId, opId)
         this.#ownOpsByIdempotencyKey.set(`encrypted\0${known.operationId}`, opId)
       }
@@ -658,8 +680,8 @@ export class FactStore {
         return entry.decrypted.core
       },
       verified: true,
-      group,
-      epoch,
+      get group(): string { return entry.decrypted?.core.encryptionContext?.group ?? group },
+      get epoch(): number { return entry.decrypted?.core.encryptionContext?.epoch ?? epoch },
       order,
       load: async () => {
         const pending = this.#localPending.get(opId)
@@ -882,7 +904,6 @@ export class FactStore {
       const verified = verifiedAll[i]!
       // The first invalid op fails the batch, exactly as the sequential loop did.
       if (verified instanceof Error) throw verified
-      if (bytesToHex(verified.core.logId) !== this.#logId) continue
       if (verified.core.visibility !== 'public') continue
       const opId = bytesToHex(verified.opId)
       if (this.#publicOps.has(opId) || seenNewPublic.has(opId)) continue
@@ -898,7 +919,6 @@ export class FactStore {
       const digest = bytesToHex(encryptedEnvelopeDigest(raw))
       if (this.#envelopes.has(digest) || seenNewEnv.has(digest)) continue
       const envelope = decodeEncryptedEnvelope(raw)
-      if (bytesToHex(envelope.logId) !== this.#logId) continue
       check(projectedOpCount < this.#maxOperations, 'SESSION_OPERATION_LIMIT')
       projectedOpCount++
       seenNewEnv.add(digest)
@@ -977,7 +997,7 @@ export class FactStore {
         // their verified op id at ingress, so cold open neither re-hashes nor re-verifies them.
         const signed = decodeTrustedSignedOperation(value)
         const core = decodeTrustedOperationCore(signed.coreBytes)
-        if (bytesToHex(core.logId) !== this.#logId || core.visibility !== 'public') return false
+        if (core.visibility !== 'public') return false
         this.#publicOps.setFrom(opId, { body: { raw: value.slice(), signed, core } }, source)
         return true
       } catch { return false }
@@ -988,7 +1008,6 @@ export class FactStore {
       if (this.#envelopes.has(digest) || !HEX32.test(digest)) return false
       try {
         const envelope = decodeTrustedEncryptedEnvelope(value)
-        if (bytesToHex(envelope.logId) !== this.#logId) return false
         this.#envelopes.setFrom(digest, { digest, head: envelopeHead(envelope), body: { raw: value, envelope }, fromStore: true }, source)
         this.#undecrypted.add(digest)
         return true
@@ -1109,7 +1128,7 @@ export class FactStore {
         signed = decodeSignedOperation(plaintext)
         verified = await verifySignedOperation(signed)
       }
-      if (bytesToHex(verified.core.logId) !== this.#logId) return
+      if (!sameBytes(verified.core.logId, envelope.logId)) return
       if (verified.core.visibility !== 'encrypted') return
       if (!sameBytes(verified.opId, envelope.opId)) return
       if (!sameBytes(envelope.author, ANONYMOUS_AUTHOR) && !sameBytes(verified.core.author, envelope.author)) return

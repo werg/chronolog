@@ -314,13 +314,13 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
         writer: true,
         administrator: true,
       },
-      privateLog: true,
+      privateLog: false,
       topics: {
         notes: { module: 'chronolog/crdt', export: 'lwwMap' },
       },
     })
 
-    const epochKeys = new Map([[0, created.epoch0Key!]])
+    const epochKeys = new Map<number, Uint8Array>()
     const sess = await createApplicationSession({
       device: devAdmin,
       genesis: created.genesisBytes,

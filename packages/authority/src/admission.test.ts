@@ -32,6 +32,7 @@ describe('@chronolog/authority admission', () => {
       historyDigest: HIST_A,
       stateRoot: ROOT_A,
       seenOpsRoot: '3'.repeat(64),
+      derivation: { drvRef: `cas:sha256-${'4'.repeat(64)}`, outputRef: `cas:sha256-${'5'.repeat(64)}`, runtime: 'chronolog/replay/v1' },
       inclusions: [{ opId: opIncluded, authorTimestampMs: 50n, author: signer.publicKey }],
     }
     const sig = await signAdmissionCheckpoint(payload, signer)
@@ -96,6 +97,20 @@ describe('@chronolog/authority admission', () => {
     await expect(signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(64), expiresAtMs: 5 } as unknown as HostAttestationPayload, host)).rejects.toThrow('HOST_ATTESTATION_ISSUED_INVALID')
     await expect(signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(64), issuedAt: 5, expiresAtMs: 5 }, host)).rejects.toThrow('HOST_ATTESTATION_ISSUED_INVALID')
     await expect(signHostAttestationV2({ logId: 'nope', publicKey: 'f'.repeat(64), issuedAt: 1, expiresAtMs: 5 }, host)).rejects.toThrow()
+  })
+
+  it('confines a public policy decision to its scope while preserving explicit local frontier authority', async () => {
+    const control = { opId: 'b'.repeat(64), author: 'f'.repeat(64), authorTimestampMs: 1n, visibility: 'public' as const }
+    const privateFact = { opId: 'c'.repeat(64), author: control.author, authorTimestampMs: 2n, visibility: 'encrypted' as const }
+    const request = {
+      logId: LOG_ID, ops: [control, privateFact], policyOps: [control], evidence: [],
+      evaluator: () => ({ closedThroughMs: 10n, includedOpIds: [control.opId, privateFact.opId], excludedOpIds: [privateFact.opId] }),
+    }
+    const decision = await evaluateAdmission(request)
+    expect([...decision.includedOpIds]).toEqual([control.opId])
+    expect(decision.excludedOpIds.has(privateFact.opId)).toBe(false)
+    const pinned = await evaluateAdmission({ ...request, pinnedFrontier: { closedThroughMs: 10n, stateRoot: ROOT_A, historyDigest: HIST_A, includedOpIds: [control.opId, privateFact.opId] } })
+    expect(pinned.includedOpIds.has(privateFact.opId)).toBe(true)
   })
 
   it('bounds an attestation to its issue window, from the operation timestamp only', () => {

@@ -27,6 +27,7 @@ import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from '../packages/ma
 /** Standard modules compiled to jets (the control-plane bindings and their dependencies). */
 export const JETTED_MODULES = [
   'chronolog/admission',
+  'chronolog/branches',
   'chronolog/groups',
   'chronolog/keybox',
   'chronolog/seals',

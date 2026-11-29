@@ -5,7 +5,7 @@
  */
 import type { AdmissionEvidence } from '@chronolog/authority'
 import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
-import { compareOperationOrder, type EncryptedOperationEnvelope, type JsonValue, type OperationCore, type OperationVisibility, type SignedOperation } from '@chronolog/protocol'
+import { compareOperationOrder, type ComputationResult, type EncryptedOperationEnvelope, type JsonValue, type OperationCore, type OperationVisibility, type SignedOperation } from '@chronolog/protocol'
 import type { KernelOperationInput, KernelOperationOrder } from '@chronolog/materializer'
 import type { CasPartition } from '@chronolog/records'
 import type { EpochKeyBox, KeysPolicy } from './genesis.js'
@@ -120,6 +120,8 @@ export interface AdmissionRoster {
 /** One epoch of a key group (flat lockboxes or a Key-Tagged TreeKEM `treeRef`). */
 export interface KeyGroupEpoch {
   readonly epoch: number
+  /** Log identity whose HPKE/TreeKEM scope created this epoch, retained across forks. */
+  readonly scopeLogId: string
   readonly suite?: KeyBoxSuite | KeyTreeSuite
   readonly keyCommitment: string
   readonly mailboxVerifyKey?: string
@@ -161,6 +163,8 @@ export interface GroupMemberKeys {
 
 export interface SealedRecipientBox {
   readonly format: 'chronolog-sealed/v1'
+  /** Original cryptographic scope. Copying or importing this box never retargets its recipients. */
+  readonly logId: string
   readonly encoding: 'json' | 'bytes'
   readonly nonce: string
   readonly ciphertext: string
@@ -170,16 +174,21 @@ export interface SealedRecipientBox {
 /** A payload sealed under a key group's epoch key (`session.groups.seal`). */
 export interface GroupSealedBox {
   readonly format: 'chronolog-group-box/v1'
+  /** Original cryptographic scope, independent of the log currently storing the row. */
+  readonly logId: string
   /** Registry topic of the group: `$keys` for envelope groups, else the private registry topic. */
   readonly registry: string
   readonly group: string
   readonly epoch: number
+  /** Distinguishes a retained source epoch from the fork's fresh epoch of the same number. */
+  readonly keyCommitment: string
   readonly encoding: 'json' | 'bytes'
   readonly nonce: string
   readonly ciphertext: string
 }
 
 export interface CheckpointBootstrapSnapshot {
+  readonly derivation: ComputationResult
   readonly topics: Readonly<Record<string, JsonValue>>
   readonly seenOpsRoot: string
   readonly historyDigest: string

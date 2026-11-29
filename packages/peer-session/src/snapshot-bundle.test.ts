@@ -31,17 +31,17 @@ async function member() {
 const closes: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close().catch(() => undefined) })
 
-/** A private log whose history is checkpointed under a signed-frontier policy, with one suffix op. */
-async function checkpointedLog() {
+/** A log whose history is checkpointed under a signed-frontier policy, with one suffix op. */
+async function checkpointedLog(privateLog = false) {
   const [a, b] = await Promise.all([member(), member()])
   const created = await createLogGenesis({
     creator: { publicKey: a.identity.publicKey, wrapKey: a.wrap.publicKey, reader: true, writer: true, administrator: true },
     members: [{ publicKey: b.identity.publicKey, wrapKey: b.wrap.publicKey, reader: true, writer: true }],
-    privateLog: true,
+    privateLog,
     imports: { 'app/kv': KV },
     topics: { kv: { module: 'app/kv', initialState: {} } },
   })
-  const epochKeys = new Map([[0, created.epoch0Key!]])
+  const epochKeys = new Map(created.epoch0Key === undefined ? [] : [[0, created.epoch0Key]])
   const open = async (m: typeof a): Promise<ApplicationSession> => {
     const session = await createApplicationSession({
       device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: m.identity, managedWrapKey: m.wrap }),
@@ -59,7 +59,7 @@ async function checkpointedLog() {
   return { a, b, created, open, sessA, evidence }
 }
 
-describe('self-verifying snapshot bundle (v4)', () => {
+describe('self-verifying snapshot bundle (v5)', () => {
   it('embeds the checkpoint it claims: blind-readable coverage, verified adoption from the bundle alone', async () => {
     const { b, created, open, sessA, evidence } = await checkpointedLog()
     const bytes = (await sessA.exportMaterializedSnapshot())!
@@ -67,7 +67,8 @@ describe('self-verifying snapshot bundle (v4)', () => {
 
     // A blind host reads the header without any key.
     const header = (await readSnapshotBundleHeader(bytes, sessA.logId))!
-    expect(header.sealing).toBe('epoch')
+    expect(header.sealing).toBe('plain')
+    expect(header.derivation).toEqual((evidence.payload as { derivation: unknown }).derivation)
     expect(header.sealer).toBe(sessA.identity.publicKey)
     const inclusions = (evidence.payload as { inclusions: { opId: string }[] }).inclusions.map(i => i.opId).sort()
     expect(header.ops.ids).toEqual(inclusions)
@@ -78,12 +79,12 @@ describe('self-verifying snapshot bundle (v4)', () => {
       .filter(raw => inclusions.includes(bytesToHex(decodeEncryptedEnvelope(raw).opId)))
       .map(raw => bytesToHex(encryptedEnvelopeDigest(raw))).sort()
     expect(header.envelopes.ids).toEqual(coveredEnvelopes)
-    expect(header.envelopes.count).toBe(2)
+    expect(header.envelopes.count).toBe(0)
     // ... and verifies the embedded evidence against its own public control replay.
     const control = await sessA.exportPublicControlFacts()
     const blind = await replayBlindHostControl({
       genesis: created.genesis,
-      publicOps: control.publicOps.map(raw => {
+      publicOps: control.publicOps.filter(raw => inclusions.includes(bytesToHex(operationIdDigest(decodeSignedOperation(raw).coreBytes)))).map(raw => {
         const signed = decodeSignedOperation(raw)
         return { opId: operationIdDigest(signed.coreBytes), core: decodeOperationCore(signed.coreBytes), verified: true }
       }),
@@ -95,7 +96,7 @@ describe('self-verifying snapshot bundle (v4)', () => {
 
     // A fresh member holding only public facts adopts it verified (no replay), then syncs the suffix.
     const sessB = await open(b)
-    await sessB.mergeFacts({ publicOps: control.publicOps, encryptedEnvelopes: [], casNodes: facts.casNodes, retentions: [], evidence: [] })
+    await sessB.mergeFacts({ publicOps: control.publicOps.filter(raw => decodeOperationCore(decodeSignedOperation(raw).coreBytes).authorTimestampMs <= 15n), encryptedEnvelopes: [], casNodes: facts.casNodes, retentions: [], evidence: [] })
     expect(await sessB.importMaterializedSnapshot(bytes)).toBe(true)
     expect(sessB.snapshotProvisional).toBe(false)
     expect((await sessB.query('kv', { key: 'k2' })).value).toBe(2)
@@ -105,7 +106,7 @@ describe('self-verifying snapshot bundle (v4)', () => {
   })
 
   it('keeps a bundle provisional when its evidence does not attest its state', async () => {
-    const { b, open, sessA } = await checkpointedLog()
+    const { b, open, sessA } = await checkpointedLog(true)
     const bytes = (await sessA.exportMaterializedSnapshot())!
     const key = (epoch: number): Uint8Array | undefined => sessA.epochKey(epoch) ?? undefined
     const opened = (await openSnapshotBundle(bytes, sessA.logId, true, key))!

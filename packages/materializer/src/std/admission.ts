@@ -6,10 +6,12 @@
  *   signal/relay rules, and per-topic access declarations.
  * - `authorize(state, tx, ctx)`: kernel-enforced fail-closed global authorization gate
  *   (local topic reducers can only monotonically tighten, never weaken).
+ * - `authorizeLogTarget(state, tx, ctx)`: independent target precondition for all operations,
+ *   including admission-only changes and verified imports; defaults to this log alone.
  * - `admit(state, { logId, ops, evidence, pinnedFrontier }, ctx)`: pure read-only history
  *   admission over candidate operations and external evidence (checkpoints, quorum seals,
  *   fraud proofs, Merkle/L1 anchors, surgical descent checkpoints).
- * - `query(state, input, ctx)`: universal `{ kind: 'can' | 'members' | 'roster' | 'signals' | 'schedule' | 'snapshotTrust' | 'guardians' }` API
+ * - `query(state, input, ctx)`: universal `{ kind: 'can' | 'members' | 'roster' | 'signals' | 'schedule' | 'snapshotTrust' | 'logTargets' | 'guardians' }` API
  *   (`{ kind: 'signals', author }` resolves the first-match signal rules that apply to one author;
  *   `{ kind: 'members', publicKeys }` returns `{ [publicKey]: { member, reader } }` for just those keys).
  *
@@ -56,6 +58,7 @@
 import { HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS } from '@chronolog/protocol'
 import { KEYED_MAP_JS } from './keyed-map.js'
 import { REDUCERS_STATE_JS } from './reducers-state.js'
+import { LOG_TARGET_POLICY_JS } from './log-targets.js'
 
 export const STD_ADMISSION_SOURCE = `
 import { verifyEd25519, canonicalJson, sha256 } from 'chronolog:crypto';
@@ -64,6 +67,8 @@ const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const HEX_XWING = /^[0-9a-f]{2432}$/;
 const HOST_ATTESTATION_DOMAIN = 'chronolog/host-attestation/v2';
+
+${LOG_TARGET_POLICY_JS}
 
 function sortedKeys(list) {
   return Array.from(new Set(list)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -244,14 +249,24 @@ function scopeIdForEntry(logId, entry) {
 }
 
 function canonicalCheckpointMessage(payload) {
-  return canonicalJson(['chronolog/admission-checkpoint/v1', payload]);
+  const derivation = payload && payload.derivation;
+  if (!derivation || typeof derivation !== 'object' || Array.isArray(derivation) ||
+      typeof derivation.drvRef !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(derivation.drvRef) ||
+      typeof derivation.outputRef !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(derivation.outputRef) ||
+      typeof derivation.runtime !== 'string' || derivation.runtime.length === 0 || derivation.runtime.length > 256) return null;
+  return 'chronolog/attestation/v1:' + canonicalJson({
+    format: 'chronolog-attestation/v1', kind: 'checkpoint',
+    drvRef: derivation.drvRef, outputRef: derivation.outputRef, runtime: derivation.runtime,
+    context: payload,
+  });
 }
 
 function verifyCheckpointSig(entry, payload) {
   if (!entry || typeof entry !== 'object') return false;
   if (typeof entry.signer !== 'string' || !HEX32.test(entry.signer)) return false;
   if (typeof entry.signature !== 'string' || !HEX64.test(entry.signature)) return false;
-  return verifyEd25519(entry.signer, canonicalCheckpointMessage(payload), entry.signature);
+  const message = canonicalCheckpointMessage(payload);
+  return message !== null && verifyEd25519(entry.signer, message, entry.signature);
 }
 
 function verifyEvidenceForRule(rule, ev, members) {
@@ -335,7 +350,9 @@ function verifyEvidenceForRule(rule, ev, members) {
     const root = data.root;
     const proof = Array.isArray(data.proof) ? data.proof : null;
     if (typeof root !== 'string' || !HEX32.test(root) || !proof || proof.length > 64) return { ok: false, signers: [] };
-    let cur = sha256(canonicalCheckpointMessage(payload));
+    const message = canonicalCheckpointMessage(payload);
+    if (message === null) return { ok: false, signers: [] };
+    let cur = sha256(message);
     for (const step of proof) {
       if (!step || typeof step.sibling !== 'string' || !HEX32.test(step.sibling)) return { ok: false, signers: [] };
       cur = step.position === 'left' ? sha256(step.sibling + cur) : sha256(cur + step.sibling);
@@ -510,6 +527,16 @@ function snapshotTrustOf(cur) {
 }
 
 function applyCommonAdminControlActions(cur, input, tx) {
+  if (input.action === 'setLogTargets') {
+    const logTargets = normalizeLogTargets(input.policy);
+    if (logTargets === null) return { ok: false, code: 'invalid_log_targets' };
+    return {
+      ok: true,
+      state: { ...cur, logTargets },
+      events: [{ topic: '$admission.log_targets_set', payload: { policy: logTargets } }],
+    };
+  }
+
   // Single-valued register, last writer wins in canonical order.
   if (input.action === 'setSnapshotTrust') {
     if (!SNAPSHOT_TRUST_MODES.includes(input.mode)) return { ok: false, code: 'invalid_snapshot_trust' };
@@ -599,12 +626,30 @@ function defaultAuthorizeOp(canFn, state, tx) {
   const actor = tx.author;
   const atMs = Number(tx.authorTimestampMs || 0);
   const updates = Array.isArray(tx.updates) ? tx.updates : [];
+  if (updates.length === 0 && tx.historyInclusion !== undefined) {
+    const inclusion = tx.historyInclusion;
+    if (!inclusion || typeof inclusion !== 'object' || Array.isArray(inclusion) ||
+        Object.keys(inclusion).some(k => k !== 'historyRef' && k !== 'opIds') ||
+        typeof inclusion.historyRef !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(inclusion.historyRef) ||
+        (inclusion.opIds !== undefined && (!Array.isArray(inclusion.opIds) || inclusion.opIds.length > 10000 ||
+          inclusion.opIds.some(id => typeof id !== 'string' || !HEX32.test(id))))) return { ok: false, code: 'invalid_history_inclusion' };
+    if (canFn('blocked', actor, { atMs })) return { ok: false, code: 'author_blocked' };
+    return canFn('writer', actor, { atMs }) || canFn('administrator', actor, { atMs })
+      ? { ok: true } : { ok: false, code: 'writer_required' };
+  }
   if (updates.length === 0) return { ok: false, code: 'invalid_input' };
   const topicAccess = (state && state.topicAccess && typeof state.topicAccess === 'object') ? state.topicAccess : {};
 
   for (const u of updates) {
     const topic = u.topic;
     if (topic === '$admission') continue;
+    if (topic === '$branches') {
+      if (canFn('blocked', actor, { atMs })) return { ok: false, code: 'author_blocked' };
+      if (!canFn('member', actor, { atMs }) && !canFn('administrator', actor, { atMs })) {
+        return { ok: false, code: 'member_required' };
+      }
+      continue;
+    }
     if (topic === '$keys') {
       if (!canFn('administrator', actor, { atMs }) && !canFn('reader', actor, { atMs }) && !canFn('guardian', actor, { atMs })) {
         return { ok: false, code: 'keys_access_denied' };
@@ -979,7 +1024,12 @@ export function defineAdmission(model) {
         ctx,
         atMs,
         member: pk => model.member(cur, pk),
-        can: (capability, actor, opts) => canOf(cur, capability, actor, { atMs, ...(opts || {}) }),
+        // An atomic history inclusion authorizes its importer once against the pre-inclusion
+        // capability view. State predicates (last admin, key rotations, proposal thresholds)
+        // still observe the evolving transaction state.
+        can: (capability, actor, opts) => tx.historyInclusion !== undefined
+          ? ctx.can(capability, actor)
+          : canOf(cur, capability, actor, { atMs, ...(opts || {}) }),
       };
 
       if (input.action === 'rotateWrapKey') {
@@ -1007,6 +1057,8 @@ export function defineAdmission(model) {
       }
       return { ok: false, code: 'unknown_action' };
     },
+
+    authorizeLogTarget,
 
     authorize(state, tx) {
       const cur = model.normalize(state);
@@ -1049,6 +1101,7 @@ export function defineAdmission(model) {
         }
         if (input.kind === 'schedule') return normalizeSchedule(cur.schedule);
         if (input.kind === 'snapshotTrust') return snapshotTrustOf(cur);
+        if (input.kind === 'logTargets') return normalizeLogTargets(cur.logTargets === undefined ? { sources: [] } : cur.logTargets);
         if (input.kind === 'guardians') return { guardians: cur.guardians ?? null, recoveryRequests: cur.recoveryRequests ?? {} };
         if (input.publicKey) return model.member(cur, input.publicKey);
       }
@@ -1372,6 +1425,7 @@ function normalizeOpen(state) {
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
+    ...(s.logTargets === undefined ? {} : { logTargets: s.logTargets }),
   };
 }
 
@@ -1435,12 +1489,12 @@ export const openAdmission = defineAdmission({
     blockedAuthors: cur.blockedAuthors,
     admission: cur.admission,
   }),
-  controls: env => env.cur.admins.includes(env.tx.author),
+  controls: env => env.can('administrator', env.tx.author),
 
   reduce(env) {
     const { cur, input, tx } = env;
     if (input.action === 'vouchAuthor') {
-      const canVouch = cur.admins.includes(tx.author) || cur.vouchedAuthors.includes(tx.author);
+      const canVouch = env.can('administrator', tx.author) || cur.vouchedAuthors.includes(tx.author);
       if (!canVouch) return { ok: false, code: 'vouch_permission_required' };
       if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
       if (cur.blockedAuthors.includes(input.publicKey)) return { ok: false, code: 'author_blocked' };
@@ -1534,6 +1588,7 @@ function normalizeMultisigState(state) {
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
+    ...(s.logTargets === undefined ? {} : { logTargets: s.logTargets }),
   };
 }
 
@@ -1615,6 +1670,9 @@ function applyMultisigProposal(cur, prop, tx, ctx) {
   if (prop.kind === 'setSignalPolicy') {
     return viaCommon(cur, { action: 'setSignalPolicy', rules: prop.rules }, tx, 'invalid_signal_policy');
   }
+  if (prop.kind === 'setLogTargets') {
+    return viaCommon(cur, { action: 'setLogTargets', policy: prop.policy }, tx, 'invalid_log_targets');
+  }
   if (prop.kind === 'setTopicAccess') {
     return viaCommon(cur, { action: 'setTopicAccess', topic: prop.topic, rule: prop.rule }, tx, 'invalid_topic_access');
   }
@@ -1661,12 +1719,12 @@ export const multisigAdmission = defineAdmission({
     multisig: { threshold: cur.threshold, signers: cur.signers, proposals: cur.proposals },
   }),
   // Single-signer multisig may run common control actions directly; otherwise everything is a proposal.
-  controls: env => env.cur.threshold === 1 && env.cur.signers.includes(env.tx.author),
+  controls: env => env.cur.threshold === 1 && env.can('administrator', env.tx.author),
   controlDeniedCode: 'unknown_action',
 
   reduce(env) {
     const { cur, input, tx, ctx } = env;
-    if (!cur.signers.includes(tx.author)) return { ok: false, code: 'signer_required' };
+    if (!env.can('administrator', tx.author)) return { ok: false, code: 'signer_required' };
 
     if (input.action === 'propose') {
       const id = typeof input.id === 'string' && input.id.length > 0 ? input.id : tx.opId;
@@ -1721,14 +1779,18 @@ export const multisigAdmission = defineAdmission({
 
 /**
  * Composable admission overlay: build a custom $admission module on top of any preset by
- * overriding any subset of { base, reduce, authorize, verify, admit, query }. Overlay \`authorize\`
- * can only tighten the base decision.
+ * overriding any subset of { base, reduce, authorizeLogTarget, authorize, verify, admit, query }.
+ * The log-target hook is replaceable; overlay \`authorize\` can only tighten the base role decision.
  */
 export function createAdmission(options = {}) {
   const base = options.base || attestedAdmission;
   const mod = {
     reduce(state, tx, ctx) {
       return typeof options.reduce === 'function' ? options.reduce(state, tx, ctx, base) : base.reduce(state, tx, ctx);
+    },
+    authorizeLogTarget(state, tx, ctx) {
+      if (typeof options.authorizeLogTarget === 'function') return options.authorizeLogTarget(state, tx, ctx, base);
+      return typeof base.authorizeLogTarget === 'function' ? base.authorizeLogTarget(state, tx, ctx) : authorizeLogTarget(state, tx, ctx);
     },
     authorize(state, tx, ctx) {
       const baseRes = base.authorize(state, tx, ctx);

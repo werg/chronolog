@@ -4,8 +4,7 @@
  * `session.admission.*` API (status, policies, checkpoints, evidence, checkpoint bootstrap) and
  * the `$seals` readers.
  */
-import { bytesToHex } from '@chronolog/canonical'
-import { privateSealsTopic, isControlTopic, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
+import { privateSealsTopic, isControlTopic, type ComputationResult, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
 import {
   check,
   computeAdmissionScopeId,
@@ -20,7 +19,7 @@ import {
   type PinnedFrontier,
   type SigningIdentity,
 } from '@chronolog/authority'
-import type { KernelOperationInput, TopicKernel } from '@chronolog/materializer'
+import type { KernelOperationInput, ReplayCheckpointCompiler, TopicKernel } from '@chronolog/materializer'
 import { compareInputs, inputOrder } from './session-model.js'
 import type { BytesStore } from '@chronolog/records'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
@@ -323,8 +322,9 @@ export interface SessionAdmissionOptions {
   /** Store key prefix of the log (`v2/<logId>`). */
   readonly prefix: string
   readonly kernel: () => TopicKernel
-  /** A fresh kernel of this log (checkpoint state is computed on one). */
-  readonly newKernel: () => TopicKernel
+  readonly replayCheckpoint: ReplayCheckpointCompiler
+  /** Exact history retained by an adopted checkpoint, including after fact compaction. */
+  readonly replayBase: () => ComputationResult | null
   /** Every held op as kernel input (public plus decrypted). */
   readonly inputs: () => ReadonlyMap<string, KernelOperationInput>
   readonly retained: (opId: string) => boolean
@@ -479,9 +479,9 @@ export class SessionAdmission {
     },
 
     /**
-     * Sign a checkpoint over every admitted op with `authorTimestampMs <= throughMs` under the
-     * active history policy (or `scopeId`), computed on a fresh kernel; returns the evidence and
-     * the checkpoint state.
+     * Sign a checkpoint over admitted public history through the requested timestamp. On a
+     * public log that is the complete state; on a private log it is the control partition only.
+     * `session.checkpoint()` computes a private replica's complete state without publishing it.
      */
     createCheckpoint: (options: {
       readonly throughMs: bigint
@@ -491,18 +491,19 @@ export class SessionAdmission {
     }): Promise<{ readonly evidence: AdmissionEvidence; readonly snapshot: CheckpointBootstrapSnapshot }> => this.#o.serial(async () => {
       const active = this.#activeScope(options.throughMs)
       check(options.scopeId !== undefined || active.kind !== 'open', 'ADMISSION_CHECKPOINT_POLICY_NOT_ACTIVE')
-      const included = this.#admittedThrough(options.throughMs)
-      const temp = this.#o.newKernel()
-      let snapshot: CheckpointBootstrapSnapshot
-      let seenOpsRoot: string
-      try {
-        await temp.materialize(included)
-        seenOpsRoot = await temp.commitSeenOpsRoot()
-        snapshot = temp.snapshot()
-      } finally {
-        temp.dispose()
-      }
-      const inclusions = included.map(i => ({ opId: bytesToHex(i.opId), authorTimestampMs: inputOrder(i).authorTimestampMs, author: bytesToHex(inputOrder(i).author) }))
+      const privateLog = this.#o.kernel().genesis.privateLog
+      // Admission evidence is blind-readable. Its checkpoint is the public control partition;
+      // full private state checkpoints are separate private CAS computations, never public evidence.
+      const included = this.#admittedThrough(options.throughMs).filter(i => !privateLog || i.core.visibility === 'public')
+      const base = this.#o.replayBase()
+      const checkpoint = await this.#o.replayCheckpoint({
+        inputs: included, scope: privateLog ? 'control' : 'state',
+        evidence: this.#decision.verifiedEvidence, pinnedFrontier: this.#pinnedFrontier,
+        throughMs: options.throughMs,
+        ...(base === null ? {} : { base }),
+      })
+      const snapshot: CheckpointBootstrapSnapshot = { ...checkpoint.snapshot, derivation: checkpoint.derivation }
+      const inclusions = checkpoint.inclusions
       const payload: AdmissionCheckpointPayload = {
         logId: this.#o.logId,
         scopeId: options.scopeId ?? active.scopeId,
@@ -510,7 +511,8 @@ export class SessionAdmission {
         includedSetDigest: computeIncludedSetDigest(inclusions.map(i => i.opId)),
         historyDigest: snapshot.historyDigest,
         stateRoot: snapshot.stateRoot,
-        seenOpsRoot,
+        seenOpsRoot: snapshot.seenOpsRoot,
+        derivation: checkpoint.derivation,
         inclusions,
       }
       const data: JsonValue = options.data === undefined
@@ -534,15 +536,19 @@ export class SessionAdmission {
       const payload = evidence.payload as AdmissionCheckpointPayload
       check(payload !== null && typeof payload === 'object' && payload.logId === this.#o.logId, 'CHECKPOINT_CHAIN_MISMATCH')
       check(payload.stateRoot === snapshot.stateRoot && payload.historyDigest === snapshot.historyDigest, 'CHECKPOINT_SNAPSHOT_MISMATCH')
+      check(payload.derivation?.drvRef === snapshot.derivation.drvRef && payload.derivation.outputRef === snapshot.derivation.outputRef && payload.derivation.runtime === snapshot.derivation.runtime, 'CHECKPOINT_DERIVATION_MISMATCH')
+      // A control frontier cannot replace private application state or close unseen private
+      // operations. Full private replicas bootstrap through an encrypted state snapshot instead.
+      check(!this.#o.kernel().genesis.privateLog || this.#o.kernel().blindHostMode, 'CHECKPOINT_CONTROL_SCOPE_ONLY')
       const frontier: PinnedFrontier = {
         closedThroughMs: typeof payload.closedThroughMs === 'bigint' ? payload.closedThroughMs : BigInt(Number(payload.closedThroughMs)),
         stateRoot: payload.stateRoot,
         historyDigest: payload.historyDigest,
-        includedOpIds: payload.inclusions.map(i => i.opId),
+        includedOpIds: payload.inclusions.map(i => i.opId).sort(),
       }
+      await this.#o.adoptCheckpoint(snapshot, frontier)
       this.#pinnedFrontier = frontier
       await this.#o.addEvidence(evidence, [{ key: `${this.#o.prefix}/pinned-frontier`, value: encodeRecord(frontier) }])
-      await this.#o.adoptCheckpoint(snapshot, frontier)
       await this.#o.rematerialize()
     }),
   }

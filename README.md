@@ -13,7 +13,7 @@ Chronolog is a **local-first, freely programmable deterministic CRDT runtime** f
 
 ### 1. A Flat, Timestamp-Ordered Operation Set
 
-A log is an **unordered set** of standalone, Ed25519-signed operations scoped to a genesis hash (`logId`). Operations carry no parent hashes or causal links; aggregated state is content-addressed, but this is not a blockchain.
+A log is an **unordered set** of standalone, Ed25519-signed operations. A root log's identity is its genesis hash; a branch extends that identity with a Merkle chain of signed branch origins. Every operation signs its target `logId`, and state-defined admission decides whether a destination also accepts selected source logs. Ordinary operations carry no causal parent links.
 
 Every replica derives the same total order by sorting the operations it has seen:
 
@@ -69,6 +69,15 @@ State is a map of named **topics**. The control topic `$reducers` maps specifier
 - **Registry (`chronolog/registry`):** package registries are ordinary logs (`createRegistryGenesis()`) on `chronolog:sqlite` + FTS5, holding `chronolog-pkg/v1` releases, `chronolog-drv/v1` provenance and signed attestations.
 - **`@chronolog/pack`:** bundles TypeScript/JavaScript and npm/JSR dependencies deterministically with esbuild, lints for non-determinism, ingests tarballs into `chronolog-tree/v1`, writes `chronolog.lock.json`, and emits ready-to-install `chronolog-pkg/v1` DAGs.
 
+### 6. Forks, Branches and Reviewed Imports
+
+- **Branch origin:** a signed origin commits the child's effective genesis and links it to its parent's identity. The branch author may replace application state, reducers, admission, keys and seals for the child.
+- **Fixed origin, configurable following:** every branch pins an exact parent history and its replay-derived state, then applies an unrestricted genesis rewrite. The closed/open presets choose initial source-admission rules. Subsequent parent operations always run under the child's roles and reducers; they cannot reconstruct its origin or reapply copied history.
+- **Cooperative branches:** `$branches` records member notices, administrator-selected operation hashes, whole-branch inclusion and closure. Notifications alone grant no import permission. `includeHistory` and `mergeBranch` import a selected history atomically under the destination's pre-inclusion permissions.
+- **Cherry-pick and merge:** destination-signed operations can carry an original signed operation as verified `importedFrom` provenance. They run at the destination author's timestamp under the destination's admission and reducers; importing never impersonates the original author. The source signature proves authorship, not acceptance or semantic compatibility.
+
+See [Branching and merging](docs/BRANCHING.md) for the session API, replay semantics, private-state bootstrap and policy recipes.
+
 ---
 
 ## SQLite as a Replicated Topic (`chronolog-db` and `chronolog/sql`)
@@ -109,12 +118,13 @@ Rollback-and-replay works for any deterministic reducer over CAS, so a relationa
 
 One state-defined topic (`chronolog/admission`) holds membership, roles, scopes, invites, guardians, signal rules, per-topic access and the history schedule. Its module provides:
 
-- `authorize(state, tx, ctx)`: a fail-closed gate the kernel runs before every topic reducer (topic reducers can only tighten it);
+- `authorizeLogTarget(state, tx, ctx)`: a target precondition on every operation, including admission-only operations; `tx.logId` is the signed target and `ctx.logId` is this destination;
+- `authorize(state, tx, ctx)`: a fail-closed role gate before operations that update non-admission topics (topic reducers can only tighten it);
 - `verify(before, after, tx, ctx)`: optional cross-topic post-conditions;
 - `admit(state, { logId, ops, evidence, pinnedFrontier }, ctx)`: history admission over candidate operations and external evidence;
 - signal rules for the live lane, and `query` with `{ kind: 'can' | 'roster' | 'signals' | 'schedule' | 'guardians' }`.
 
-Presets, all from `chronolog/admission`, are built by `defineAdmission(model)` from one shared core: `attestedAdmission` (the default: host-attested membership plus guardian M-of-N recovery), `openAdmission` (public logs with blocking and vouching), and `multisigAdmission` (M-of-N governance without a host). `createAdmission({ base, reduce?, authorize?, verify?, admit?, query? })` overlays custom hooks on any preset. Every member record carries `admittedBy`. Host attestations use `chronolog/host-attestation/v2`: the payload names the `logId` and an `expiresAtMs`, and attested wrap keys must match the member record.
+Presets, all from `chronolog/admission`, are built by `defineAdmission(model)` from one shared core: `attestedAdmission` (the default: host-attested membership plus guardian M-of-N recovery), `openAdmission` (public logs with blocking and vouching), and `multisigAdmission` (M-of-N governance without a host). `createAdmission({ base, reduce?, authorizeLogTarget?, authorize?, verify?, admit?, query? })` overlays custom hooks on any preset. The target hook is replaceable; the role overlay only tightens the base decision. Standard `$admission.logTargets` rules configure allowed sources, topics, timestamps and exact operation hashes, with optional `$branches` registry grants. Every member record carries `admittedBy`. Host attestations use `chronolog/host-attestation/v2`: the payload names the `logId` and an `expiresAtMs`, and attested wrap keys must match the member record.
 
 The **history schedule** (`$admission.schedule`) is a list of time-scoped policies. `open` is the default; the other kinds are `signed-frontier`, `threshold-quorum`, `member-quorum` (`{ threshold, scope? }`; by convention the scope is `admission:attest`, and without one administrators sign), `optimistic-challenge`, `merkle-anchor` and `pinned-checkpoint`. History admission never assigns order, and missing checkpoints never block local authoring. `session.admission` exposes `status`, `opStatus`, `equivocations`, `schedulePolicy`, `pinCheckpoint`, `pinFrontier`, `createCheckpoint`, `bootstrapFromCheckpoint` and `submitEvidence`.
 
@@ -155,11 +165,12 @@ On `privateLog: true`, the control topics (`$reducers`, `$admission`, `$seals`, 
 
 ## Standard Modules
 
-Chronolog pins 23 ES modules into public CAS at genesis:
+Chronolog pins 24 ES modules into public CAS at genesis:
 
 | Category | Module | Purpose |
 | --- | --- | --- |
 | **Control plane** | `chronolog/admission` | `$admission`: `defineAdmission`, `attestedAdmission`, `openAdmission`, `multisigAdmission`, `createAdmission`, and `adminOnlyReducers`. |
+| | `chronolog/branches` | `registeredBranches` (`$branches`): cooperative notices, selective operation grants, inclusion and closure. |
 | | `chronolog/seals` | `monotonicSeals` (`$seals`) and `privateSeals` (encrypted `chronolog.seals.<group>`): reducer pins and `frozen` / `append-only` paths. |
 | | `chronolog/groups` | `keyGroups` (`$keys`: flat or TreeKEM envelope groups, per-group policy, recovery vault, `needsRotation`) and `privateGroups` (sealed private groups). |
 | | `chronolog/keybox` | Shared lockbox rules: suites, suite ranking, `minSuite` checks and box validation. |
@@ -362,5 +373,6 @@ pnpm package:pack        # @chronolog/pack
 - [Authored Operation-Set Guide](docs/authored-operation-set.md): operation lifecycle, offline authoring, rewrapping, retention, views and checkpoints.
 - [Browser Storage Architecture](docs/browser-storage.md): multi-tab IndexedDB, tab owners and capability probing.
 - [Log templates](docs/TEMPLATES.md): many logs from one pinned reducer set and `planReducerSync` upgrades.
+- [Branching and merging](docs/BRANCHING.md): Merkle branch identities, closed/open branches, registration, reviewed cherry-picks and selective merges.
 - [Performance](docs/PERFORMANCE.md): the sync-v3 protocol, kernel cost model and the `pnpm bench` harness.
 - [Documentation Index](docs/README.md).

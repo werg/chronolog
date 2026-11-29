@@ -136,6 +136,7 @@ describe('Chronolog v2 Multi-Replica Chaos Suite', () => {
           topic: '$keys',
           input: {
             action: 'rotateGroupEpoch',
+            scopeLogId: created.logId,
             epoch: 0,
             suite: 'hpke-x25519-aes256gcm',
             keyCommitment: epochKeyCommitment(epoch0),

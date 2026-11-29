@@ -171,7 +171,7 @@ it('diagnostic-only attachments cannot exercise owner admission or extension aut
 it('owner extensions are capability-scoped named actions with owner notices, independent of admission', async () => {
   const { createSigningIdentity } = await import('@chronolog/authority')
   const identity = await createSigningIdentity()
-  const f = await sessionFixture({ identities: [identity], admissionPolicy: { kind: 'signed-frontier', signer: identity.publicKey } })
+  const f = await sessionFixture({ identities: [identity], privateLog: false, admissionPolicy: { kind: 'signed-frontier', signer: identity.publicKey } })
   const session = await f.open(0)
   const listeners = new Set<(value: unknown) => void>(), calls: unknown[] = []
   const owner = createApplicationOwner(session, {

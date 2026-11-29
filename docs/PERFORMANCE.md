@@ -48,7 +48,7 @@ messages by kind. Counters are deterministic, so compare them when wall time is 
    facts and content flow only after that.
 8. **Snapshot bootstrap**: a replica with no history (`wantsSnapshotBootstrap()`: no private
    envelopes on a private log, no public ops on a public log, no frontier, no pending own ops)
-   sends `snapshot-want`; the peer answers `snapshot` with its v4 bundle or null. Private logs ask
+   sends `snapshot-want`; the peer answers `snapshot` with its v5 bundle or null. Private logs ask
    right after membership is verified (posted before the public-round ack), public logs before
    the public round; the server posts the reply before handling anything after the request, so
    the snapshot is imported before the history facts arrive. Those facts still reconcile and are
@@ -233,12 +233,12 @@ store read, one on receipt); private 16 MiB `put` fell from ~3–4.8 s to ~0.5 s
 - *Device open* batches its metadata reads into one `getMany` and runs the signer sign/verify
   self-test once per key per process instead of on every activation.
 - *Snapshot adoption.* A fresh replica adopts a snapshot bundle as its frontier without replaying
-  the history it summarizes. The seal (Ed25519, domain `chronolog/snapshot-bundle/v4`) and the
+  the history it summarizes. The seal (Ed25519, domain `chronolog/snapshot-bundle/v5`) and the
   header invariants are always checked, CAS nodes are re-hashed, and the body must match the
   header. The bundle is *verified* when its embedded checkpoint evidence is verified and attests
   exactly its header; otherwise it is *provisional* until replay settles it (CRDT contract §4,
   "Snapshot trust"). Facts received afterwards are verified individually.
-- *Own local cache.* The local materialized cache is a v4 bundle sealed by this device; on reopen
+- *Own local cache.* The local materialized cache is a v5 bundle sealed by this device; on reopen
   its seal is not re-verified (the sealer must still be this device), the same shortcut as
   own-store public ops.
 

@@ -117,8 +117,11 @@ describe('snapshotTrust: administrators', () => {
     expect(victim.snapshotProvisional).toBe(false)
     expect(victim.snapshotTrusted).toBe(true)
     expect(victim.status.snapshot).toBe('trusted')
-    expect(await victim.exportMaterializedSnapshot()).not.toBeNull()
+    // Administrator trust permits reads, but a cache without a history computation cannot invent
+    // provenance. It becomes exportable once its exact signed inputs have arrived.
+    expect(await victim.exportMaterializedSnapshot()).toBeNull()
     await victim.mergeFacts({ ...facts, casNodes: [], retentions: [] })
+    expect(await victim.exportMaterializedSnapshot()).not.toBeNull()
     expect(victim.snapshotTrusted).toBe(true) // no settlement replay ran
     expect(await victim.auditSnapshot()).toBe('confirmed')
     expect(victim.snapshotTrusted).toBe(false)

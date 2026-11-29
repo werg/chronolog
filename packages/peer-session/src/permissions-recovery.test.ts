@@ -338,6 +338,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
           topic: '$keys',
           input: {
             action: 'rotateGroupEpoch',
+            scopeLogId: created.logId,
             epoch: 1,
             suite: 'hpke-x25519-aes256gcm',
             keyCommitment: 'a'.repeat(64),
@@ -427,8 +428,10 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
         pqWrapKey: carol.pqWrapKey!.publicKey,
       })
       const sealed = await sAdmin.sealFor([bob.identity.publicKey], { ssn: '000-00-0000' })
+      expect(sealed.logId).toBe(created.logId)
       expect(sealed.boxes[bob.identity.publicKey]?.suite).toBe(KEY_BOX_SUITE_XWING)
       expect(await sBob.unseal(sealed)).toEqual({ ssn: '000-00-0000' })
+      await expect(sBob.unseal({ ...sealed, logId: 'ab'.repeat(32) })).rejects.toThrow()
       await expect(sCarol.unseal(sealed)).rejects.toThrow('SEALED_BOX_NOT_A_RECIPIENT')
 
       // On-log org group policy stored in $admission
@@ -638,6 +641,8 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       // Private key group 'deal:acme' with ONLY [admin, alice] (invisible to blind host & Bob!)
       expect((await (await sAdmin.groups.create({ registry: 'groups', id: 'deal:acme', members: [alice.identity.publicKey] })).operation.materialized()).outcome).toBe('accepted')
       const vBox0 = await sAdmin.groups.seal('deal:acme', { price: '$2M' }, { registry: 'groups' })
+      expect(vBox0.logId).toBe(created.logId)
+      expect(vBox0.keyCommitment).toMatch(/^[0-9a-f]{64}$/u)
       expect((await (await sAdmin.submit({
         awaitMaterialized: true,
         updates: [{ topic: 'db', input: { action: 'putVaultDoc', id: 'd1', vaultId: 'deal:acme', payload: JSON.stringify(vBox0) } }],
@@ -648,6 +653,8 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       await sAlice.mergeFacts(vFacts1)
       await sBob.mergeFacts(vFacts1)
       expect(sAlice.groups.hasKey('deal:acme', 0, { registry: 'groups' })).toBe(true)
+      await expect(sAlice.unseal({ ...vBox0, logId: 'ab'.repeat(32) })).rejects.toThrow()
+      await expect(sAlice.unseal({ ...vBox0, keyCommitment: 'ab'.repeat(32) })).rejects.toThrow('GROUP_KEY_MISSING')
       expect(sBob.groups.hasKey('deal:acme', 0, { registry: 'groups' })).toBe(false)
 
       const aliceRows = ((await sAlice.query('db', { sql: 'SELECT id, vault_id, payload FROM vault_docs' })).value as { rows: unknown[][] }).rows

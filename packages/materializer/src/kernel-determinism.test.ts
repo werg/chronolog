@@ -31,6 +31,7 @@ function op(
     authorTimestampMs: ts,
     nonce: new Uint8Array(16).fill(Number(ts % 200n) + 1),
     visibility: extra.visibility ?? 'public',
+    ...(extra.visibility === 'encrypted' ? { encryptionContext: { group: extra.group ?? 'default', epoch: extra.epoch ?? 0 } } : {}),
     updates,
     ...(extra.assumptions === undefined ? {} : { assumptions: extra.assumptions }),
   }
@@ -293,37 +294,40 @@ describe('TopicKernel consensus determinism', () => {
     const bindings = { $reducers: { module: set }, $keys: { module: set }, note: { module: set }, secret: { module: set, group: X } }
     const g = genesis({ $keys: { groups: { default: { policy: { maxOpsPerEpoch: 2 } }, [X]: { policy: {} } } } }, {}, bindings, true)
     const k = new TopicKernel({ genesis: g, cas })
-    const enc = (id: string, ts: bigint, epoch: number | undefined, topic = 'note', group?: string) =>
-      op(k, id, ts, [{ topic, input: id }], { visibility: 'encrypted', ...(epoch === undefined ? {} : { epoch }), ...(group === undefined ? {} : { group }) })
+    const enc = (id: string, ts: bigint, epoch: number, topic = 'note', group?: string) =>
+      op(k, id, ts, [{ topic, input: id }], { visibility: 'encrypted', epoch, ...(group === undefined ? {} : { group }) })
     const e0a = enc('e0a', 10n, 0), e0b = enc('e0b', 20n, 0), e0c = enc('e0c', 30n, 0)
     const e1a = enc('e1a', 40n, 1)
     const x0a = enc('x0a', 50n, 0, 'secret', X)
-    const noEpoch = enc('none', 60n, undefined)
+    // Metadata belongs to the signed operation; an omitted context fails before replay.
+    const { encryptionContext: _context, ...missingContext } = e0a.core
+    expect(() => operationIdDigest(missingContext)).toThrow()
+    // A later transport rewrap cannot give the original operation a fresh budget.
+    const rewrappedE0c = { ...e0c, epoch: 99 }
 
-    const res = await k.materialize([noEpoch, x0a, e1a, e0c, e0b, e0a])
+    const res = await k.materialize([x0a, e1a, rewrappedE0c, e0b, e0a])
     expect(res.outcomes.map(o => [o.operationId, o.outcome, o.rejectionCode])).toEqual([
       ['e0a', 'accepted', null],
       ['e0b', 'accepted', null],
       ['e0c', 'rejected', 'epoch_op_budget_exhausted'],
       ['e1a', 'accepted', null],
       ['x0a', 'accepted', null],
-      ['none', 'rejected', 'epoch_op_budget_exhausted'],
     ])
     expect(k.topic('note')).toBe('e1a')
 
     // A late earlier op takes a slot of its epoch and pushes a later one out, on every replica.
     const early = enc('early', 5n, 0)
-    const replay = await k.materialize([noEpoch, x0a, e1a, e0c, e0b, e0a, early])
-    expect(replay.outcomes.filter(o => o.outcome === 'rejected').map(o => o.operationId)).toEqual(['e0b', 'e0c', 'none'])
+    const replay = await k.materialize([x0a, e1a, rewrappedE0c, e0b, e0a, early])
+    expect(replay.outcomes.filter(o => o.outcome === 'rejected').map(o => o.operationId)).toEqual(['e0b', 'e0c'])
     const fresh = new TopicKernel({ genesis: g, cas })
-    await fresh.materialize([early, e0a, e0b, e0c, e1a, x0a, noEpoch])
+    await fresh.materialize([early, e0a, e0b, e0c, e1a, x0a])
     expect(fresh.revision('local').digest).toBe(k.revision('local').digest)
 
     // Counts survive an exact cache restore.
     const restored = new TopicKernel({ genesis: g, cas })
-    expect(await restored.restoreMaterializedCache(k.exportMaterializedCache(), [early, e0a, e0b, e0c, e1a, x0a, noEpoch])).toBe(true)
+    expect(await restored.restoreMaterializedCache(k.exportMaterializedCache(), [early, e0a, e0b, rewrappedE0c, e1a, x0a])).toBe(true)
     const next = enc('e1b', 70n, 1), over = enc('e1c', 80n, 1)
-    const after = await restored.materialize([early, e0a, e0b, e0c, e1a, x0a, noEpoch, next, over])
+    const after = await restored.materialize([early, e0a, e0b, rewrappedE0c, e1a, x0a, next, over])
     expect(after.outcomes.slice(-2).map(o => o.rejectionCode)).toEqual([null, 'epoch_op_budget_exhausted'])
   })
 })

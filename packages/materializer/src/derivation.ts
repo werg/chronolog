@@ -1,6 +1,6 @@
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { verifyEd25519Sync } from '@chronolog/crypto'
-import { canonicalJson, DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, DEFAULT_RUNTIME_MANIFEST, signComputationAttestation, verifyComputationAttestation, type ComputationAttestationPayload, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
   decodeDerivationNode,
@@ -11,15 +11,9 @@ import {
   type ChronologDerivationNode,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { MissingDependencyError, type QuickJsSandbox } from './quickjs-sandbox.js'
+import { MissingDependencyError, type QuickJsSandbox, type QuickJsSandboxOptions } from './quickjs-sandbox.js'
 
-export interface BuildAttestationPayload {
-  readonly format: 'chronolog-attestation/v1'
-  readonly kind: 'build'
-  readonly drvRef: string
-  readonly outputRef: string
-  readonly runtime: string
-}
+export type BuildAttestationPayload = ComputationAttestationPayload<'build'>
 
 export interface AuditAttestationPayload {
   readonly format: 'chronolog-attestation/v1'
@@ -50,27 +44,17 @@ export async function signBuildAttestation(
   signerPublicKeyHex: string,
   privateKey: CryptoKey,
 ): Promise<SignedBuildAttestation> {
-  const full: BuildAttestationPayload = {
-    format: 'chronolog-attestation/v1',
+  return signComputationAttestation({
     kind: 'build',
     drvRef: casRef(parseCasRef(payload.drvRef)),
     outputRef: casRef(parseCasRef(payload.outputRef)),
     runtime: payload.runtime,
-  }
-  const msg = utf8(canonicalAttestationMessage(full))
-  const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', privateKey, new Uint8Array(msg)))
-  return { payload: full, signer: signerPublicKeyHex, signature: bytesToHex(sig) }
+    ...(payload.context === undefined ? {} : { context: payload.context }),
+  }, signerPublicKeyHex, privateKey)
 }
 
 export function verifyBuildAttestation(attestation: SignedBuildAttestation): boolean {
-  if (attestation.payload.format !== 'chronolog-attestation/v1' || attestation.payload.kind !== 'build') return false
-  if (tryParseCasRef(attestation.payload.drvRef) === null || tryParseCasRef(attestation.payload.outputRef) === null) return false
-  if (!/^[0-9a-f]{64}$/u.test(attestation.signer) || !/^[0-9a-f]{128}$/u.test(attestation.signature)) return false
-  return verifyEd25519Sync(
-    hexToBytes(attestation.signer),
-    utf8(canonicalAttestationMessage(attestation.payload)),
-    hexToBytes(attestation.signature),
-  )
+  return verifyComputationAttestation(attestation, 'build')
 }
 
 export async function signAuditAttestation(
@@ -142,6 +126,8 @@ export interface EvaluateDerivationOptions {
   readonly skipMemo?: boolean
   readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
   readonly imports?: Readonly<Record<string, string>>
+  /** Runtime dependencies for the pinned Chronolog replay engine (e.g. SQLite's deterministic driver). */
+  readonly replayOptions?: QuickJsSandboxOptions
 }
 
 export interface DerivationEvalResult {
@@ -222,6 +208,9 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
       options.cas.rollbackBatch()
       throw err
     }
+  } else if (drv.profile === 'chronolog-replay-v1') {
+    const { runReplayDerivation } = await import('./replay-derivation.js')
+    outputHash = await runReplayDerivation(drv, options.cas, partition, options.replayOptions)
   } else {
     const runner = options.wasiRunners?.[drv.builder] ?? options.wasiRunners?.['*']
     if (runner === undefined) {
@@ -232,6 +221,8 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
     if (!/^[0-9a-f]{64}$/u.test(parsedOut)) throw new Error(`DERIVATION_OUTPUT_HASH_INVALID:${rawOut}`)
     outputHash = parsedOut
   }
+
+  if (!await options.cas.ensureLoaded(outputHash, partition)) throw new Error(`DERIVATION_OUTPUT_MISSING_IN_CAS:${outputHash}`)
 
   if (options.memo !== undefined) {
     await options.memo.set(drvHash, outputHash)

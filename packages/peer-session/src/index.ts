@@ -36,6 +36,8 @@ export type {
 export type * from './session-types.js'
 export type * from './operation.js'
 export * from './genesis.js'
+export * from './branches.js'
+export * from './sealed-boxes.js'
 export * from './definition.js'
 export * from './device.js'
 export * from '@chronolog/authority'

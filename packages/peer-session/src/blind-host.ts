@@ -3,7 +3,7 @@ import {
   decodeUtf8,
   utf8,
 } from '@chronolog/canonical'
-import type { AdmissionDecision, AdmissionEvidence, PinnedFrontier } from '@chronolog/authority'
+import type { AdmissionCheckpointPayload, AdmissionDecision, AdmissionEvidence, PinnedFrontier } from '@chronolog/authority'
 import {
   decodeMaterializedCache,
   encodeMaterializedCache,
@@ -75,6 +75,8 @@ export async function collectControlReferencedCasHashes(options: {
   readonly genesis?: LogGenesis
   readonly topics?: Readonly<Record<string, JsonValue>>
   readonly publicOps?: readonly OperationCore[]
+  /** Only evidence already accepted by the log's history-admission policy. */
+  readonly verifiedEvidence?: readonly AdmissionEvidence[]
   readonly cas?: ContentAddressedStore
   readonly casNodes?: ReadonlyMap<string, Uint8Array>
 }): Promise<Set<string>> {
@@ -91,9 +93,17 @@ export async function collectControlReferencedCasHashes(options: {
   }
   if (options.publicOps !== undefined) {
     for (const op of options.publicOps) {
+      if (op.historyInclusion !== undefined) collectCasStringsFromJson(op.historyInclusion.historyRef, roots)
       for (const u of op.updates) {
         if (isControlTopic(u.topic)) collectCasStringsFromJson(u.input, roots)
       }
+    }
+  }
+  for (const evidence of options.verifiedEvidence ?? []) {
+    const payload = evidence.payload as Partial<AdmissionCheckpointPayload> | null
+    if (payload !== null && typeof payload === 'object' && payload.derivation !== undefined) {
+      collectCasStringsFromJson(payload.derivation.drvRef, roots)
+      collectCasStringsFromJson(payload.derivation.outputRef, roots)
     }
   }
 
@@ -581,6 +591,7 @@ export class BlindHostControl {
         genesis: this.genesis,
         topics: snap.topics,
         publicOps: publicOps.map(op => op.core),
+        verifiedEvidence: admission.verifiedEvidence,
         cas: this.#cas,
       })
       let mailboxVerifyKeys: Record<string, Record<string, string>> = { default: {} }

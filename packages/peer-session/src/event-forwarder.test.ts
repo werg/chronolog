@@ -62,6 +62,7 @@ it('rederives effective event sets, retracts late-rejected proposals, exports in
     operationId: 'same-handle',
     nonce: crypto.getRandomValues(new Uint8Array(16)),
     visibility: 'encrypted',
+    encryptionContext: { group: 'default', epoch: 0 },
     updates: [{ topic: 'messages', input: 'earlier canonical winner' }],
   }
   const earlierSigned = await signOperationCore(earlierCore, f.identities[0]!.privateKey)
@@ -132,7 +133,7 @@ it('persists uncertain delivery before callback and retries the same stable even
 
 it('final mode uses verified final reads and none mode explicitly refuses a final exporter', async () => {
   const identity = await createSigningIdentity()
-  const f = await sessionFixture({ identities: [identity], admissionPolicy: { kind: 'signed-frontier', signer: identity.publicKey } })
+  const f = await sessionFixture({ identities: [identity], privateLog: false, admissionPolicy: { kind: 'signed-frontier', signer: identity.publicKey } })
   const session = await f.open(0)
   closes.push(() => session.close())
   await (await session.command('say', 'closed', { authorTimestampMs: 1n })).materialized()

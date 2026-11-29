@@ -52,7 +52,7 @@ export interface KernelMaterializedCache {
   /** Last accepted op per author (and public-only per author on private logs) for causal-chain checks. */
   readonly authorLastOpIds?: Readonly<Record<string, string>>
   readonly publicAuthorLastOpIds?: Readonly<Record<string, string>>
-  /** Private logs: accepted encrypted ops per `${group}:${epoch}` (per-group `policy.maxOpsPerEpoch`). */
+  /** Private logs: accepted encrypted ops per `${signedLogId}:${group}:${signedEpoch}`. */
   readonly epochOpCounts?: Readonly<Record<string, number>>
 }
 

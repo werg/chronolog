@@ -11,6 +11,8 @@ export const HASH_DOMAINS = Object.freeze({
   entropy: 'chronolog/entropy',
   platformObject: 'chronolog/platform-object',
   genesis: 'chronolog/genesis/v1',
+  branchOrigin: 'chronolog/branch-origin/v1',
+  branch: 'chronolog/branch/v1',
   op: 'chronolog/op/v1',
   envelope: 'chronolog/envelope/v1',
   state: 'chronolog/state/v4',

@@ -144,6 +144,7 @@ async function makeOp(
     authorTimestampMs,
     nonce: new Uint8Array(16).fill(Number(authorTimestampMs % 250n) + 1),
     visibility,
+    ...(visibility === 'encrypted' ? { encryptionContext: { group: 'default', epoch: 0 } } : {}),
     updates,
   }
   const signed = await signOperationCore(core, author.privateKey)

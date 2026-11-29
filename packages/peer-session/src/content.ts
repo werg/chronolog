@@ -3,6 +3,7 @@ import {
   blobDagIndex,
   computeBlobDagHash,
   computeCasHash,
+  decodeEncBlobManifest,
   encodeEncBlobManifest,
   putBlobDag,
   readBlobDag,
@@ -13,7 +14,7 @@ import {
 } from '@chronolog/records'
 import { EPOCH_PAYLOAD_SALT_BYTES, encryptEpochPayload, decryptEpochPayload, type EncryptedEpochPayload } from '@chronolog/crypto'
 import { bytesToHex, concatBytes, equalBytes, sha256, utf8 } from '@chronolog/canonical'
-import { check, decodeRecord, encodeRecord, equalRecord, recordDigest, signRecord, verifyRecord, type Signed, type SigningIdentity } from '@chronolog/authority'
+import { check, decodeRecord, encodeRecord, equalRecord, signRecord, verifyRecord, type Signed, type SigningIdentity } from '@chronolog/authority'
 import {
   CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_CONTENT_BYTES,
   isPublicBlobReference, isPrivateContentReference,
@@ -32,11 +33,18 @@ export type {
   ContentPutInput, ContentPutOptions, PublicBlobReference,
 } from './content-bytes.js'
 
+export interface ContentReadScope {
+  /** Only keys originally granted in this source scope; never substitute the destination's keys. */
+  epochKey(epoch: number): Uint8Array | null
+}
+
 export interface ContentAuthority {
   readonly applicationId: string
   isReader(publicKey: string): boolean
   currentEpoch(): number
   epochKey(epoch: number): Uint8Array | null
+  /** Resolve an explicitly retained source application from immutable branch provenance. */
+  inheritedScope?(applicationId: string): ContentReadScope | null
 }
 
 export const MAX_CONTENT_CHUNKS = MAX_CONTENT_BYTES / CONTENT_CHUNK_BYTES
@@ -51,6 +59,7 @@ export const MAX_CONTENT_ENCRYPTED_CHUNK_BYTES = CONTENT_CHUNK_BYTES + CONTENT_C
 export const MAX_CONTENT_MANIFEST_BYTES = 256 * 1024
 /** Bytes a single lazy pull keeps in flight ahead of its consumer (sliding window over all sources). */
 export const CONTENT_FETCH_WINDOW_BYTES = 4 * 1024 * 1024
+/** `id` is the encrypted manifest's CAS root, whose links retain every ciphertext chunk. */
 export interface ContentReference { readonly profile: 'authored-content-v1'; readonly applicationId: string; readonly id: string; readonly epoch: number; readonly bytes: number; readonly mediaType: string }
 export interface ContentManifest { readonly stageId: string; readonly reference: Omit<ContentReference, 'id'>; readonly chunks: readonly { readonly hash: string; readonly bytes: number }[] }
 export type ContentRetention = Signed<{ readonly reference: ContentReference; readonly peer: string; readonly storageId: string }>
@@ -135,6 +144,40 @@ function envelope(bytes: Uint8Array, epoch: number, plaintextBytes: number): Enc
   return { epoch: value, nonce: bytes.subarray(9, CONTENT_CHUNK_HEADER_BYTES), ciphertext: bytes.subarray(CONTENT_CHUNK_HEADER_BYTES) }
 }
 const plainBytesAt = (reference: Omit<ContentReference, 'id'>, index: number): number => Math.min(CONTENT_CHUNK_BYTES, reference.bytes - index * CONTENT_CHUNK_BYTES)
+function encodeContentManifest(manifest: ContentManifest): ReturnType<typeof encodeEncBlobManifest> {
+  return encodeEncBlobManifest({
+    format: 'chronolog-enc-blob/v1',
+    applicationId: manifest.reference.applicationId,
+    epoch: manifest.reference.epoch,
+    bytes: manifest.reference.bytes,
+    mediaType: manifest.reference.mediaType,
+    stageId: manifest.stageId,
+    chunks: manifest.chunks.map((chunk, index) => ({ ...chunk, plainBytes: plainBytesAt(manifest.reference, index) })),
+  })
+}
+function contentManifestHash(manifest: ContentManifest): string {
+  const encoded = encodeContentManifest(manifest)
+  return computeCasHash(encoded.bytes, encoded.links)
+}
+function decodeContentManifest(raw: Uint8Array): ContentManifest {
+  check(raw.length <= MAX_CONTENT_MANIFEST_BYTES, 'CONTENT_MANIFEST_INVALID')
+  const decoded = decodeEncBlobManifest(raw)
+  check(typeof decoded.stageId === 'string', 'CONTENT_MANIFEST_INVALID')
+  const reference: Omit<ContentReference, 'id'> = {
+    profile: 'authored-content-v1', applicationId: decoded.applicationId,
+    epoch: decoded.epoch, bytes: decoded.bytes, mediaType: decoded.mediaType,
+  }
+  const manifest: ContentManifest = {
+    stageId: decoded.stageId,
+    reference,
+    chunks: decoded.chunks.map((chunk, index) => {
+      check(chunk.plainBytes === plainBytesAt(reference, index), 'CONTENT_MANIFEST_INVALID')
+      return { hash: chunk.hash, bytes: chunk.bytes }
+    }),
+  }
+  assertContentManifest(manifest)
+  return manifest
+}
 /** Adapt a source to streamed range fetches; single-chunk sources are called once per index. */
 function rangeOf(
   ranged: ((start: number, count: number, onChunk: ChunkSink, signal: AbortSignal) => Promise<void>) | undefined,
@@ -261,8 +304,16 @@ export class ApplicationContent {
   #reader(): void { this.#lifetime.signal.throwIfAborted(); check(this.#options.authority.isReader(this.#options.identity.publicKey), 'CONTENT_READER_REQUIRED') }
   #reference(input: ContentReference): ContentReference {
     assertContentReference(input)
-    check(input.applicationId === this.#options.authority.applicationId, 'CONTENT_SCOPE_INVALID')
+    check(input.applicationId === this.#options.authority.applicationId ||
+      this.#options.authority.inheritedScope?.(input.applicationId) != null, 'CONTENT_SCOPE_INVALID')
     return { ...input }
+  }
+  #readEpochKey(reference: ContentReference): Uint8Array | null {
+    const authority = this.#options.authority
+    if (reference.applicationId === authority.applicationId) return authority.epochKey(reference.epoch)
+    const inherited = authority.inheritedScope?.(reference.applicationId)
+    check(inherited != null, 'CONTENT_SCOPE_INVALID')
+    return inherited.epochKey(reference.epoch)
   }
   #serial<T>(work: () => Promise<T>): Promise<T> {
     const task = this.#tail.then(() => { this.#lifetime.signal.throwIfAborted(); return work() })
@@ -346,7 +397,6 @@ export class ApplicationContent {
         const stage = await readStage()
         if (stage.committed !== null) return structuredClone(stage.committed)
         const chunks: { hash: string; bytes: number }[] = []
-        const encManifestChunks: { hash: string; bytes: number; plainBytes: number }[] = []
         const epochKey = this.#options.authority.epochKey(stage.reference.epoch); check(epochKey !== null, 'CONTENT_KEY_MISSING')
         for (let index = 0; index < count; index++) {
           const bytes = await this.#options.store.get(`${key}/chunk/${index}`); check(bytes !== null, 'CONTENT_INCOMPLETE')
@@ -354,20 +404,10 @@ export class ApplicationContent {
           await decryptEpochPayload(epochKey, envelope(bytes, stage.reference.epoch, plainBytes), encodeRecord([this.#prefix, id, index]))
           const hash = await this.#cas.put(bytes, [], 'public', { cache: false })
           chunks.push({ hash, bytes: bytes.length })
-          encManifestChunks.push({ hash, bytes: bytes.length, plainBytes })
         }
         const manifest: ContentManifest = { stageId: id, reference: stage.reference, chunks }
-        const reference: ContentReference = { ...stage.reference, id: await recordDigest(manifest) }
-        const encCas = encodeEncBlobManifest({
-          format: 'chronolog-enc-blob/v1',
-          applicationId: stage.reference.applicationId,
-          epoch: stage.reference.epoch,
-          bytes: stage.reference.bytes,
-          mediaType: stage.reference.mediaType,
-          stageId: id,
-          chunks: encManifestChunks,
-        })
-        await this.#cas.put(encCas.bytes, encCas.links, 'public')
+        const encCas = encodeContentManifest(manifest)
+        const reference: ContentReference = { ...stage.reference, id: await this.#cas.put(encCas.bytes, encCas.links, 'public') }
         await this.#options.store.put(`${this.#prefix}/manifest/${reference.id}`, encodeRecord(manifest))
         await this.#options.store.put(key, encodeRecord({ ...stage, committed: reference }))
         await this.#touchCacheEntry('private', reference.id, reference.bytes, reference)
@@ -389,7 +429,7 @@ export class ApplicationContent {
   }
   async #validateManifest(manifest: ContentManifest, reference: ContentReference): Promise<void> {
     assertContentManifest(manifest)
-    check(equalRecord(manifest.reference, body(reference)) && await recordDigest(manifest) === reference.id, 'CONTENT_MANIFEST_INVALID')
+    check(equalRecord(manifest.reference, body(reference)) && contentManifestHash(manifest) === reference.id, 'CONTENT_MANIFEST_INVALID')
   }
   #rememberManifest(id: string, raw: Uint8Array, manifest: ContentManifest): void {
     this.#manifests.delete(id); this.#manifests.set(id, { raw, manifest })
@@ -402,12 +442,26 @@ export class ApplicationContent {
       check(raw.length <= MAX_CONTENT_MANIFEST_BYTES, 'CONTENT_MANIFEST_INVALID')
       // Serving issues one manifest lookup per range request: skip re-validation of identical bytes.
       const known = this.#manifests.get(reference.id)
-      if (known !== undefined && equalBytes(known.raw, raw)) { signal.throwIfAborted(); return known.manifest }
+      if (known !== undefined && equalBytes(known.raw, raw)) {
+        check(equalRecord(known.manifest.reference, body(reference)), 'CONTENT_MANIFEST_INVALID')
+        signal.throwIfAborted(); return known.manifest
+      }
       const manifest = decodeRecord<ContentManifest>(raw); await this.#validateManifest(manifest, reference); signal.throwIfAborted()
       this.#rememberManifest(reference.id, raw, manifest)
       return manifest
     }
     this.#manifests.delete(reference.id)
+    // Branches and history transfers carry the CAS closure, not local store metadata.
+    // An empty local record is a durable discard fence, including stores without deletion.
+    const node = raw?.length === 0 ? null : await awaitOwnedTask(signal, () => this.#cas.get(reference.id, 'public'))
+    if (node !== null) {
+      const manifest = decodeContentManifest(node.bytes)
+      await this.#validateManifest(manifest, reference)
+      const encoded = encodeContentManifest(manifest)
+      check(equalBytes(node.bytes, encoded.bytes) && equalRecord(node.links, encoded.links), 'CONTENT_MANIFEST_INVALID')
+      signal.throwIfAborted()
+      return manifest
+    }
     if (localOnly) return null
     let failure: unknown
     for (const source of [...this.#sources.values()]) {
@@ -417,7 +471,12 @@ export class ApplicationContent {
         assertContentManifest(candidate)
         const manifest = structuredClone(candidate)
         await this.#validateManifest(manifest, reference)
-        await this.#serial(async () => { signal.throwIfAborted(); this.#reader(); await this.#options.store.put(`${this.#prefix}/manifest/${reference.id}`, encodeRecord(manifest)) })
+        await this.#serial(async () => {
+          signal.throwIfAborted(); this.#reader()
+          const encoded = encodeContentManifest(manifest)
+          await this.#cas.putVerified(reference.id, encoded.bytes, encoded.links, 'public')
+          await this.#options.store.put(`${this.#prefix}/manifest/${reference.id}`, encodeRecord(manifest))
+        })
         return manifest
       } catch (error) { signal.throwIfAborted(); failure = error }
     }
@@ -478,11 +537,11 @@ export class ApplicationContent {
     let chunks: ChunkReader | undefined
     try {
       const manifest = await this.#manifest(reference, scope.signal); check(manifest !== null, 'CONTENT_MANIFEST_MISSING')
-      const key = this.#options.authority.epochKey(reference.epoch); check(key !== null, 'CONTENT_KEY_MISSING')
+      const key = this.#readEpochKey(reference); check(key !== null, 'CONTENT_KEY_MISSING')
       chunks = this.#chunkReader(reference, manifest, scope.signal)
       for (let index = 0; index < manifest.chunks.length; index++) {
         const bytes = await chunks.next(index)
-        const plaintext = await decryptEpochPayload(key, envelope(bytes, reference.epoch, plainBytesAt(reference, index)), encodeRecord([this.#prefix, manifest.stageId, index]))
+        const plaintext = await decryptEpochPayload(key, envelope(bytes, reference.epoch, plainBytesAt(reference, index)), encodeRecord([`content/${reference.applicationId}`, manifest.stageId, index]))
         scope.signal.throwIfAborted(); this.#reader(); yield plaintext
       }
     } finally { chunks?.close(); scope.release() }
@@ -548,11 +607,13 @@ export class ApplicationContent {
     for (const read of this.#reads.get(reference.id) ?? []) read.abort(new Error('CONTENT_DISCARDED'))
     await this.#serial(async () => {
       const manifest = await this.#manifest(reference, this.#lifetime.signal, true)
-      await this.#remove(`${this.#prefix}/manifest/${reference.id}`)
+      await this.#options.store.put(`${this.#prefix}/manifest/${reference.id}`, new Uint8Array())
       await this.#remove(`${this.#prefix}/retentions/${reference.id}`)
-      const chunkHashes = (manifest?.chunks ?? []).map(c => c.hash)
-      for (const h of chunkHashes) this.#cas.unpin(h)
-      if (chunkHashes.length > 0) await this.#cas.deleteNodes(chunkHashes, 'public')
+      const hashes = [reference.id, ...(manifest?.chunks ?? []).map(c => c.hash)]
+      // A reopened standalone content instance may not have indexed this cached manifest yet.
+      await this.#cas.get(reference.id, 'public', { cache: false })
+      for (const h of hashes) this.#cas.unpin(h)
+      await this.#cas.deleteNodes(hashes, 'public')
       await this.#dropCacheEntry('private', reference.id)
     })
   }
@@ -825,28 +886,14 @@ export class ApplicationContent {
       reference: refBody,
       chunks: encryptedChunks.map(c => ({ hash: c.hash, bytes: c.bytes.length })),
     }
-    const reference: ContentReference = { ...refBody, id: await recordDigest(manifest) }
+    const encCas = encodeContentManifest(manifest)
+    const reference: ContentReference = { ...refBody, id: computeCasHash(encCas.bytes, encCas.links) }
     await this.#serial(async () => {
       signal.throwIfAborted(); this.#reader()
-      const encManifestChunks: { hash: string; bytes: number; plainBytes: number }[] = []
       for (let index = 0; index < encryptedChunks.length; index++) {
         const chunk = encryptedChunks[index]!
         await this.#cas.put(chunk.bytes, [], 'public', { cache: false })
-        encManifestChunks.push({
-          hash: chunk.hash,
-          bytes: chunk.bytes.length,
-          plainBytes: Math.min(CONTENT_CHUNK_BYTES, bytes.byteLength - index * CONTENT_CHUNK_BYTES),
-        })
       }
-      const encCas = encodeEncBlobManifest({
-        format: 'chronolog-enc-blob/v1',
-        applicationId: refBody.applicationId,
-        epoch: refBody.epoch,
-        bytes: refBody.bytes,
-        mediaType: refBody.mediaType,
-        stageId: id,
-        chunks: encManifestChunks,
-      })
       await this.#cas.put(encCas.bytes, encCas.links, 'public')
       await this.#options.store.put(`${this.#prefix}/manifest/${reference.id}`, encodeRecord(manifest))
       await this.#touchCacheEntry('private', reference.id, reference.bytes, reference)

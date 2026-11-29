@@ -29,9 +29,9 @@
  * is not covered drops the frontier and the replica replays every op it holds.
  */
 import type { SigningIdentity } from '@chronolog/authority'
-import { combineHistoryDigests, computeStateRoot, type KernelMaterializedCache, type KernelOperationInput, type TopicKernel } from '@chronolog/materializer'
-import { isControlTopic } from '@chronolog/protocol'
-import type { ContentAddressedStore } from '@chronolog/records'
+import { combineHistoryDigests, computeStateRoot, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
+import { isControlTopic, type ComputationResult } from '@chronolog/protocol'
+import { parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import type { ReplicaKernels } from './replica-kernels.js'
 import type { SessionContent } from './session-content.js'
 import { compareInputs } from './session-model.js'
@@ -44,6 +44,8 @@ export interface ControlSnapshotsOptions {
   readonly cas: ContentAddressedStore
   readonly kernels: ReplicaKernels
   readonly content: SessionContent
+  readonly replayCheckpoint: ReplayCheckpointCompiler
+  readonly inputs: () => ReadonlyMap<string, KernelOperationInput>
   /** Report a disproved bundle (`status.snapshotRejections`). */
   readonly reject: (rejection: SnapshotRejection) => void
 }
@@ -87,6 +89,7 @@ export class ControlSnapshots {
   #mainAnchor: { readonly kernel: TopicKernel; readonly restores: number } | null = null
   readonly #rejectedBundles = new Set<string>()
   #adopted = 0
+  #replayBase: ComputationResult | null = null
 
   constructor(options: ControlSnapshotsOptions) { this.#o = options }
 
@@ -95,6 +98,7 @@ export class ControlSnapshots {
   get state(): ControlSnapshotState | null { return this.#provisional !== null ? 'provisional' : this.#trusted !== null ? 'trusted' : null }
   /** Control bundles this replica adopted (provisional or trusted). */
   get adopted(): number { return this.#adopted }
+  get replayBase(): ComputationResult | null { return this.#replayBase }
 
   /** True while the main kernel's frontier is a control bundle's (it holds no application state yet). */
   get mainIsControlOnly(): boolean {
@@ -124,16 +128,26 @@ export class ControlSnapshots {
     if (control.pendingDependencies.length > 0) return null
     const total = control.materializedOutcomes.length + control.frontierOrderLength
     if (total < Math.max(1, options.minOps ?? 1)) return null
-    const seen = await control.commitSeenOpsRoot()
-    const cache = control.exportMaterializedCache({ suffix: false })
-    const roots = options.includeReachableCas === false ? new Set([seen]) : new Set([...control.gcRoots(), seen])
-    const casNodes = (await this.#o.content.exportReachable(roots)).filter(node => node.partition === 'public')
+    const checkpoint = await this.#o.replayCheckpoint({
+      inputs: [...this.#o.inputs().values()].filter(i => i.core.visibility === 'public'), scope: 'control',
+      materialized: control,
+      ...(this.#replayBase === null ? {} : { base: this.#replayBase }),
+    })
+    const { cache, derivation } = checkpoint
+    const current = control.snapshot()
+    if (cache.stateRoot !== current.stateRoot || cache.historyDigest !== current.historyDigest) throw new Error('CONTROL_SNAPSHOT_REPLAY_MISMATCH')
+    this.#replayBase = derivation
+    const roots = new Set([parseCasRef(derivation.drvRef), parseCasRef(derivation.outputRef)])
+    const casNodes = options.includeReachableCas === false
+      ? [{ hash: parseCasRef(derivation.outputRef), bytes: (await this.#o.cas.getRaw(parseCasRef(derivation.outputRef), 'public'))!, partition: 'public' as const }]
+      : (await this.#o.content.exportReachable(roots)).filter(node => node.partition === 'public')
     return encodeSnapshotBundle({
       logId: this.#o.logId,
       scope: 'control',
       cache,
+      derivation,
       casNodes,
-      partitions: control.partitionRoots(),
+      partitions: checkpoint.partitions,
       envelopes: snapshotCoverage([]),
       evidence: [],
       sealer: this.#o.identity,
@@ -172,7 +186,7 @@ export class ControlSnapshots {
       stateRoot: cache.stateRoot,
       historyDigest: cache.historyDigest,
       frontierMaxTimestampMs: BigInt(cache.frontierMaxTimestampMs ?? 0n),
-      opIds: [...cache.frontierOpIds, ...cache.orderOpIds],
+      opIds: header.ops.ids,
     }
     if (mode === 'none' && !sealedHere) {
       kernels.replace(kernels.newKernel())
@@ -184,6 +198,7 @@ export class ControlSnapshots {
       return false
     }
     this.#mainAnchor = { kernel: main, restores: main.cacheRestores }
+    this.#replayBase = header.derivation
     this.#provisional = trusted ? null : frontier
     this.#trusted = trusted && !sealedHere ? frontier : null
     this.#adopted++
@@ -269,6 +284,7 @@ export class ControlSnapshots {
     this.#trusted = null
     this.#o.kernels.replaceControl(verifier)
     if (forged) {
+      this.#replayBase = null
       this.#rejectedBundles.add(rejectionKey(job.pending.sealer, job.pending.stateRoot, job.pending.historyDigest))
       this.#mainAnchor = null
       this.#o.kernels.replace(this.#o.kernels.newKernel())

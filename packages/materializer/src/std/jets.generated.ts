@@ -7,17 +7,104 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-1be0af9a5727694d19eb4d48ab3d1f93e0b9bb56f858e565348be2d657cf2bea",
+    ref: "cas:sha256-d9970b25d331d308762048df861046b7b7d1cea210b768edc445985d6bb6b47d",
     imports: ["chronolog:crypto"],
-    exports: ["parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
+    exports: ["authorizeLogTarget","parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
-if ((__jet_c.p += 9680) > __jet_c.next) __jet_c.tick();
+if ((__jet_c.p += 10192) > __jet_c.next) __jet_c.tick();
 const { verifyEd25519, canonicalJson, sha256 } = __jet_rt.import("chronolog:crypto");
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const HEX_XWING = /^[0-9a-f]{2432}$/;
 const HOST_ATTESTATION_DOMAIN = 'chronolog/host-attestation/v2';
+
+const LOG_TARGET_HASH = /^[0-9a-f]{64}$/;
+const LOG_TARGET_RULE_FIELDS = ['logId', 'topics', 'fromTimestampMs', 'throughTimestampMs', 'opIds', 'importsOnly'];
+
+function normalizeLogTargets(raw) { if ((__jet_c.p += 3664) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+      Object.keys(raw).some(k => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k !== 'sources' && k !== 'registryTopic'); } finally { __jet_c.d--; } }) ||
+      (raw.sources !== undefined && (!Array.isArray(raw.sources) || raw.sources.length > 256)) ||
+      (raw.registryTopic !== undefined && raw.registryTopic !== '$branches')) return null;
+  const sources = [];
+  for (const source of raw.sources || []) { if ((__jet_c.p += 9488) > __jet_c.next) __jet_c.tick(); {
+    if (!source || typeof source !== 'object' || Array.isArray(source) ||
+        Object.keys(source).some(k => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!LOG_TARGET_RULE_FIELDS.includes(k)); } finally { __jet_c.d--; } }) ||
+        typeof source.logId !== 'string' || !LOG_TARGET_HASH.test(source.logId)) return null;
+    if (source.topics !== undefined && (!Array.isArray(source.topics) || source.topics.length > 256 ||
+        source.topics.some(t => { if ((__jet_c.p += 688) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof t !== 'string' || t.length === 0 || t.length > 256); } finally { __jet_c.d--; } }))) return null;
+    if (source.opIds !== undefined && (!Array.isArray(source.opIds) || source.opIds.length > 4096 ||
+        source.opIds.some(id => { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof id !== 'string' || !LOG_TARGET_HASH.test(id)); } finally { __jet_c.d--; } }))) return null;
+    if (source.importsOnly !== undefined && typeof source.importsOnly !== 'boolean') return null;
+    for (const field of ['fromTimestampMs', 'throughTimestampMs']) { if ((__jet_c.p += 944) > __jet_c.next) __jet_c.tick(); {
+      if (source[field] !== undefined && (!Number.isSafeInteger(source[field]) || source[field] < 0)) return null;
+    } }
+    if (source.fromTimestampMs !== undefined && source.throughTimestampMs !== undefined &&
+        source.fromTimestampMs > source.throughTimestampMs) return null;
+    sources.push({
+      logId: source.logId,
+      ...(source.topics === undefined ? {} : { topics: Array.from(new Set(source.topics)).sort() }),
+      ...(source.opIds === undefined ? {} : { opIds: Array.from(new Set(source.opIds)).sort() }),
+      ...(source.importsOnly === undefined ? {} : { importsOnly: source.importsOnly }),
+      ...(source.fromTimestampMs === undefined ? {} : { fromTimestampMs: source.fromTimestampMs }),
+      ...(source.throughTimestampMs === undefined ? {} : { throughTimestampMs: source.throughTimestampMs }),
+    });
+  } }
+  return { sources, ...(raw.registryTopic === undefined ? {} : { registryTopic: raw.registryTopic }) };
+ } finally { __jet_c.d--; } }
+
+/**
+ * A target permission never grants an author a role. The separate authorize/reducer gates still
+ * run. For a cherry-pick, the kernel supplies the verified original as tx.importedFrom and the
+ * destination operation's author remains tx.author.
+ */
+function authorizeLogTarget(state, tx, ctx) { if ((__jet_c.p += 13136) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const denied = { ok: false, code: 'log_target_denied' };
+  if (!tx || typeof tx.logId !== 'string' || !LOG_TARGET_HASH.test(tx.logId) ||
+      typeof ctx.logId !== 'string' || !LOG_TARGET_HASH.test(ctx.logId)) return denied;
+  const imported = tx.importedFrom !== undefined && tx.logId === ctx.logId;
+  if (!imported && tx.logId === ctx.logId) return { ok: true };
+  // A raw operation followed from another log is governed by its signed outer target, even if
+  // that operation was itself a reviewed import there. Only a local import matches its origin.
+  const source = imported ? tx.importedFrom : tx;
+  if (!source || typeof source.logId !== 'string' || !LOG_TARGET_HASH.test(source.logId) ||
+      typeof source.opId !== 'string' || !LOG_TARGET_HASH.test(source.opId) ||
+      !Number.isSafeInteger(source.authorTimestampMs) || source.authorTimestampMs < 0 ||
+      !Array.isArray(source.updates) ||
+      (source.updates.length === 0 && source.historyInclusion === undefined)) return denied;
+  const raw = state && typeof state === 'object' && state.logTargets !== undefined
+    ? state.logTargets : { sources: [] };
+  const policy = normalizeLogTargets(raw);
+  if (policy === null) return { ok: false, code: 'invalid_log_targets' };
+  for (const rule of policy.sources) { if ((__jet_c.p += 3760) > __jet_c.next) __jet_c.tick(); {
+    if (rule.logId !== source.logId) continue;
+    if (rule.importsOnly === true && !imported) continue;
+    if (rule.opIds !== undefined && !rule.opIds.includes(source.opId)) continue;
+    if (rule.fromTimestampMs !== undefined && source.authorTimestampMs < rule.fromTimestampMs) continue;
+    if (rule.throughTimestampMs !== undefined && source.authorTimestampMs > rule.throughTimestampMs) continue;
+    if (rule.topics !== undefined && !source.updates.every(u => { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (u && rule.topics.includes(u.topic)); } finally { __jet_c.d--; } })) continue;
+    // An unrestricted source means application data. Sharing control changes requires an exact,
+    // explicit topic list (or a custom target hook), never an accidental whole-branch include.
+    if (rule.topics === undefined && source.updates.some(u => { if ((__jet_c.p += 656) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!u || typeof u.topic !== 'string' || u.topic.startsWith('$')); } finally { __jet_c.d--; } })) continue;
+    return { ok: true };
+  } }
+  if (policy.registryTopic !== undefined) {
+    if (source.updates.some(u => { if ((__jet_c.p += 656) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!u || typeof u.topic !== 'string' || u.topic.startsWith('$')); } finally { __jet_c.d--; } })) return denied;
+    const registry = ctx.topic(policy.registryTopic);
+    const branches = registry && typeof registry === 'object' && registry.branches;
+    const branch = branches && typeof branches === 'object' &&
+      Object.prototype.hasOwnProperty.call(branches, source.logId) ? branches[source.logId] : null;
+    if (branch && branch.logId === source.logId && branch.parentLogId === ctx.logId && branch.status !== 'closed') {
+      if (branch.status === 'included') return { ok: true };
+      if (branch.status === 'registered' && Array.isArray(branch.selectedOpIds) && branch.selectedOpIds.includes(source.opId)) {
+        return { ok: true };
+      }
+    }
+  }
+  return denied;
+ } finally { __jet_c.d--; } }
+
 
 function sortedKeys(list) { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   return Array.from(new Set(list)).sort((a, b) => { if ((__jet_c.p += 624) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return ((a < b ? -1 : a > b ? 1 : 0)); } finally { __jet_c.d--; } });
@@ -341,18 +428,28 @@ function scopeIdForEntry(logId, entry) { if ((__jet_c.p += 496) > __jet_c.next) 
   return sha256(canonicalJson(['chronolog/admission-scope/v1', logId, entry.effectiveAfterMs, entry.policy]));
  } finally { __jet_c.d--; } }
 
-function canonicalCheckpointMessage(payload) { if ((__jet_c.p += 240) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  return canonicalJson(['chronolog/admission-checkpoint/v1', payload]);
+function canonicalCheckpointMessage(payload) { if ((__jet_c.p += 4112) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const derivation = payload && payload.derivation;
+  if (!derivation || typeof derivation !== 'object' || Array.isArray(derivation) ||
+      typeof derivation.drvRef !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(derivation.drvRef) ||
+      typeof derivation.outputRef !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(derivation.outputRef) ||
+      typeof derivation.runtime !== 'string' || derivation.runtime.length === 0 || derivation.runtime.length > 256) return null;
+  return 'chronolog/attestation/v1:' + canonicalJson({
+    format: 'chronolog-attestation/v1', kind: 'checkpoint',
+    drvRef: derivation.drvRef, outputRef: derivation.outputRef, runtime: derivation.runtime,
+    context: payload,
+  });
  } finally { __jet_c.d--; } }
 
-function verifyCheckpointSig(entry, payload) { if ((__jet_c.p += 2096) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function verifyCheckpointSig(entry, payload) { if ((__jet_c.p += 2448) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (!entry || typeof entry !== 'object') return false;
   if (typeof entry.signer !== 'string' || !HEX32.test(entry.signer)) return false;
   if (typeof entry.signature !== 'string' || !HEX64.test(entry.signature)) return false;
-  return verifyEd25519(entry.signer, canonicalCheckpointMessage(payload), entry.signature);
+  const message = canonicalCheckpointMessage(payload);
+  return message !== null && verifyEd25519(entry.signer, message, entry.signature);
  } finally { __jet_c.d--; } }
 
-function verifyEvidenceForRule(rule, ev, members) { if ((__jet_c.p += 22448) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function verifyEvidenceForRule(rule, ev, members) { if ((__jet_c.p += 23024) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const payload = ev && ev.payload;
   const data = ev && ev.data && typeof ev.data === 'object' ? ev.data : {};
   if (!payload || typeof payload !== 'object') return { ok: false, signers: [] };
@@ -433,7 +530,9 @@ function verifyEvidenceForRule(rule, ev, members) { if ((__jet_c.p += 22448) > _
     const root = data.root;
     const proof = Array.isArray(data.proof) ? data.proof : null;
     if (typeof root !== 'string' || !HEX32.test(root) || !proof || proof.length > 64) return { ok: false, signers: [] };
-    let cur = sha256(canonicalCheckpointMessage(payload));
+    const message = canonicalCheckpointMessage(payload);
+    if (message === null) return { ok: false, signers: [] };
+    let cur = sha256(message);
     for (const step of proof) { if ((__jet_c.p += 1936) > __jet_c.next) __jet_c.tick(); {
       if (!step || typeof step.sibling !== 'string' || !HEX32.test(step.sibling)) return { ok: false, signers: [] };
       cur = step.position === 'left' ? sha256(step.sibling + cur) : sha256(cur + step.sibling);
@@ -607,7 +706,17 @@ function snapshotTrustOf(cur) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.t
   return SNAPSHOT_TRUST_MODES.includes(cur.snapshotTrust) ? cur.snapshotTrust : 'verify';
  } finally { __jet_c.d--; } }
 
-function applyCommonAdminControlActions(cur, input, tx) { if ((__jet_c.p += 19472) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function applyCommonAdminControlActions(cur, input, tx) { if ((__jet_c.p += 21232) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (input.action === 'setLogTargets') {
+    const logTargets = normalizeLogTargets(input.policy);
+    if (logTargets === null) return { ok: false, code: 'invalid_log_targets' };
+    return {
+      ok: true,
+      state: { ...cur, logTargets },
+      events: [{ topic: '$admission.log_targets_set', payload: { policy: logTargets } }],
+    };
+  }
+
   // Single-valued register, last writer wins in canonical order.
   if (input.action === 'setSnapshotTrust') {
     if (!SNAPSHOT_TRUST_MODES.includes(input.mode)) return { ok: false, code: 'invalid_snapshot_trust' };
@@ -693,16 +802,34 @@ function applyCommonAdminControlActions(cur, input, tx) { if ((__jet_c.p += 1947
   return null;
  } finally { __jet_c.d--; } }
 
-function defaultAuthorizeOp(canFn, state, tx) { if ((__jet_c.p += 2896) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function defaultAuthorizeOp(canFn, state, tx) { if ((__jet_c.p += 8080) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const actor = tx.author;
   const atMs = Number(tx.authorTimestampMs || 0);
   const updates = Array.isArray(tx.updates) ? tx.updates : [];
+  if (updates.length === 0 && tx.historyInclusion !== undefined) {
+    const inclusion = tx.historyInclusion;
+    if (!inclusion || typeof inclusion !== 'object' || Array.isArray(inclusion) ||
+        Object.keys(inclusion).some(k => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k !== 'historyRef' && k !== 'opIds'); } finally { __jet_c.d--; } }) ||
+        typeof inclusion.historyRef !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(inclusion.historyRef) ||
+        (inclusion.opIds !== undefined && (!Array.isArray(inclusion.opIds) || inclusion.opIds.length > 10000 ||
+          inclusion.opIds.some(id => { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof id !== 'string' || !HEX32.test(id)); } finally { __jet_c.d--; } })))) return { ok: false, code: 'invalid_history_inclusion' };
+    if (canFn('blocked', actor, { atMs })) return { ok: false, code: 'author_blocked' };
+    return canFn('writer', actor, { atMs }) || canFn('administrator', actor, { atMs })
+      ? { ok: true } : { ok: false, code: 'writer_required' };
+  }
   if (updates.length === 0) return { ok: false, code: 'invalid_input' };
   const topicAccess = (state && state.topicAccess && typeof state.topicAccess === 'object') ? state.topicAccess : {};
 
-  for (const u of updates) { if ((__jet_c.p += 9808) > __jet_c.next) __jet_c.tick(); {
+  for (const u of updates) { if ((__jet_c.p += 11440) > __jet_c.next) __jet_c.tick(); {
     const topic = u.topic;
     if (topic === '$admission') continue;
+    if (topic === '$branches') {
+      if (canFn('blocked', actor, { atMs })) return { ok: false, code: 'author_blocked' };
+      if (!canFn('member', actor, { atMs }) && !canFn('administrator', actor, { atMs })) {
+        return { ok: false, code: 'member_required' };
+      }
+      continue;
+    }
     if (topic === '$keys') {
       if (!canFn('administrator', actor, { atMs }) && !canFn('reader', actor, { atMs }) && !canFn('guardian', actor, { atMs })) {
         return { ok: false, code: 'keys_access_denied' };
@@ -1043,7 +1170,7 @@ function emptyRoster(mode) { if ((__jet_c.p += 1424) > __jet_c.next) __jet_c.tic
  * - control?(env) -> result | null: preset admin-only actions (after the control gate)
  * - roster?(cur, members) -> roster field overrides (members: the sorted list)
  */
-function defineAdmission(model) { if ((__jet_c.p += 368) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function defineAdmission(model) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const canOf = (cur, capability, actor, opts) => { if ((__jet_c.p += 2288) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     if (typeof model.can === 'function') return model.can(cur, (pk) => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (model.member(cur, pk)); } finally { __jet_c.d--; } }, capability, actor, opts || {}) === true;
     if (capability === 'guardian') {
@@ -1077,7 +1204,12 @@ function defineAdmission(model) { if ((__jet_c.p += 368) > __jet_c.next) __jet_c
         ctx,
         atMs,
         member: pk => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (model.member(cur, pk)); } finally { __jet_c.d--; } },
-        can: (capability, actor, opts) => { if ((__jet_c.p += 464) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (canOf(cur, capability, actor, { atMs, ...(opts || {}) })); } finally { __jet_c.d--; } },
+        // An atomic history inclusion authorizes its importer once against the pre-inclusion
+        // capability view. State predicates (last admin, key rotations, proposal thresholds)
+        // still observe the evolving transaction state.
+        can: (capability, actor, opts) => { if ((__jet_c.p += 944) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (tx.historyInclusion !== undefined
+          ? ctx.can(capability, actor)
+          : canOf(cur, capability, actor, { atMs, ...(opts || {}) })); } finally { __jet_c.d--; } },
       };
 
       if (input.action === 'rotateWrapKey') {
@@ -1106,6 +1238,8 @@ function defineAdmission(model) { if ((__jet_c.p += 368) > __jet_c.next) __jet_c
       return { ok: false, code: 'unknown_action' };
      } finally { __jet_c.d--; } },
 
+    authorizeLogTarget,
+
     authorize(state, tx) { if ((__jet_c.p += 496) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
       const cur = model.normalize(state);
       return defaultAuthorizeOp((capability, actor, opts) => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (canOf(cur, capability, actor, opts)); } finally { __jet_c.d--; } }, cur, tx);
@@ -1116,7 +1250,7 @@ function defineAdmission(model) { if ((__jet_c.p += 368) > __jet_c.next) __jet_c
       return evaluateHistoryAdmission(cur.schedule, model.members(cur), input);
      } finally { __jet_c.d--; } },
 
-    query(state, input) { if ((__jet_c.p += 9392) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    query(state, input) { if ((__jet_c.p += 10224) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
       const cur = model.normalize(state);
       if (input && typeof input === 'object') {
         if (input.kind === 'can') return canOf(cur, input.capability, input.actor, { atMs: input.atMs });
@@ -1147,6 +1281,7 @@ function defineAdmission(model) { if ((__jet_c.p += 368) > __jet_c.next) __jet_c
         }
         if (input.kind === 'schedule') return normalizeSchedule(cur.schedule);
         if (input.kind === 'snapshotTrust') return snapshotTrustOf(cur);
+        if (input.kind === 'logTargets') return normalizeLogTargets(cur.logTargets === undefined ? { sources: [] } : cur.logTargets);
         if (input.kind === 'guardians') return { guardians: cur.guardians ?? null, recoveryRequests: cur.recoveryRequests ?? {} };
         if (input.publicKey) return model.member(cur, input.publicKey);
       }
@@ -1456,7 +1591,7 @@ const attestedAdmission = defineAdmission({
 // open: zero-OAuth public pages (open read/write unless blocked; optional vouching).
 // ---------------------------------------------------------------------------------------------
 
-function normalizeOpen(state) { if ((__jet_c.p += 6064) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function normalizeOpen(state) { if ((__jet_c.p += 6640) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const s = state && typeof state === 'object' ? state : {};
   return {
     admins: Array.isArray(s.admins) ? sortedKeys(s.admins.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } })) : [],
@@ -1470,6 +1605,7 @@ function normalizeOpen(state) { if ((__jet_c.p += 6064) > __jet_c.next) __jet_c.
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
+    ...(s.logTargets === undefined ? {} : { logTargets: s.logTargets }),
   };
  } finally { __jet_c.d--; } }
 
@@ -1533,12 +1669,12 @@ const openAdmission = defineAdmission({
     blockedAuthors: cur.blockedAuthors,
     admission: cur.admission,
   })); } finally { __jet_c.d--; } },
-  controls: env => { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (env.cur.admins.includes(env.tx.author)); } finally { __jet_c.d--; } },
+  controls: env => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (env.can('administrator', env.tx.author)); } finally { __jet_c.d--; } },
 
-  reduce(env) { if ((__jet_c.p += 4752) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(env) { if ((__jet_c.p += 4720) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const { cur, input, tx } = env;
     if (input.action === 'vouchAuthor') {
-      const canVouch = cur.admins.includes(tx.author) || cur.vouchedAuthors.includes(tx.author);
+      const canVouch = env.can('administrator', tx.author) || cur.vouchedAuthors.includes(tx.author);
       if (!canVouch) return { ok: false, code: 'vouch_permission_required' };
       if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
       if (cur.blockedAuthors.includes(input.publicKey)) return { ok: false, code: 'author_blocked' };
@@ -1617,7 +1753,7 @@ const openAdmission = defineAdmission({
 // multisig: M-of-N signers approve every membership/policy change via proposals.
 // ---------------------------------------------------------------------------------------------
 
-function normalizeMultisigState(state) { if ((__jet_c.p += 6576) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function normalizeMultisigState(state) { if ((__jet_c.p += 7152) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const s = state && typeof state === 'object' ? state : {};
   const signers = sortedKeys(Array.isArray(s.signers) ? s.signers.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } }) : []);
   const threshold = Number.isSafeInteger(s.threshold) && s.threshold >= 1 ? Math.min(s.threshold, Math.max(1, signers.length)) : 1;
@@ -1632,6 +1768,7 @@ function normalizeMultisigState(state) { if ((__jet_c.p += 6576) > __jet_c.next)
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
+    ...(s.logTargets === undefined ? {} : { logTargets: s.logTargets }),
   };
  } finally { __jet_c.d--; } }
 
@@ -1664,7 +1801,7 @@ function viaCommon(cur, action, tx, fallbackCode) { if ((__jet_c.p += 1520) > __
   return { ok: true, state: res.state, event: res.events[0] };
  } finally { __jet_c.d--; } }
 
-function applyMultisigProposal(cur, prop, tx, ctx) { if ((__jet_c.p += 20688) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function applyMultisigProposal(cur, prop, tx, ctx) { if ((__jet_c.p += 21424) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const records = multisigMemberRecords(cur);
   if (prop.kind === 'setMember') {
     const m = normalizeMember(prop.member);
@@ -1713,6 +1850,9 @@ function applyMultisigProposal(cur, prop, tx, ctx) { if ((__jet_c.p += 20688) > 
   if (prop.kind === 'setSignalPolicy') {
     return viaCommon(cur, { action: 'setSignalPolicy', rules: prop.rules }, tx, 'invalid_signal_policy');
   }
+  if (prop.kind === 'setLogTargets') {
+    return viaCommon(cur, { action: 'setLogTargets', policy: prop.policy }, tx, 'invalid_log_targets');
+  }
   if (prop.kind === 'setTopicAccess') {
     return viaCommon(cur, { action: 'setTopicAccess', topic: prop.topic, rule: prop.rule }, tx, 'invalid_topic_access');
   }
@@ -1759,12 +1899,12 @@ const multisigAdmission = defineAdmission({
     multisig: { threshold: cur.threshold, signers: cur.signers, proposals: cur.proposals },
   })); } finally { __jet_c.d--; } },
   // Single-signer multisig may run common control actions directly; otherwise everything is a proposal.
-  controls: env => { if ((__jet_c.p += 752) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (env.cur.threshold === 1 && env.cur.signers.includes(env.tx.author)); } finally { __jet_c.d--; } },
+  controls: env => { if ((__jet_c.p += 656) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (env.cur.threshold === 1 && env.can('administrator', env.tx.author)); } finally { __jet_c.d--; } },
   controlDeniedCode: 'unknown_action',
 
-  reduce(env) { if ((__jet_c.p += 14352) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(env) { if ((__jet_c.p += 14320) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const { cur, input, tx, ctx } = env;
-    if (!cur.signers.includes(tx.author)) return { ok: false, code: 'signer_required' };
+    if (!env.can('administrator', tx.author)) return { ok: false, code: 'signer_required' };
 
     if (input.action === 'propose') {
       const id = typeof input.id === 'string' && input.id.length > 0 ? input.id : tx.opId;
@@ -1819,14 +1959,18 @@ const multisigAdmission = defineAdmission({
 
 /**
  * Composable admission overlay: build a custom $admission module on top of any preset by
- * overriding any subset of { base, reduce, authorize, verify, admit, query }. Overlay `authorize`
- * can only tighten the base decision.
+ * overriding any subset of { base, reduce, authorizeLogTarget, authorize, verify, admit, query }.
+ * The log-target hook is replaceable; overlay `authorize` can only tighten the base role decision.
  */
 function createAdmission(options = {}) { if ((__jet_c.p += 1072) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const base = options.base || attestedAdmission;
   const mod = {
     reduce(state, tx, ctx) { if ((__jet_c.p += 880) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
       return typeof options.reduce === 'function' ? options.reduce(state, tx, ctx, base) : base.reduce(state, tx, ctx);
+     } finally { __jet_c.d--; } },
+    authorizeLogTarget(state, tx, ctx) { if ((__jet_c.p += 1328) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+      if (typeof options.authorizeLogTarget === 'function') return options.authorizeLogTarget(state, tx, ctx, base);
+      return typeof base.authorizeLogTarget === 'function' ? base.authorizeLogTarget(state, tx, ctx) : authorizeLogTarget(state, tx, ctx);
      } finally { __jet_c.d--; } },
     authorize(state, tx, ctx) { if ((__jet_c.p += 2640) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
       const baseRes = base.authorize(state, tx, ctx);
@@ -1868,12 +2012,125 @@ const adminOnlyReducers = {
 
 const __jet_default = attestedAdmission;
 
-return { parseCapability, defineAdmission, attestedAdmission, openAdmission, multisigAdmission, createAdmission, adminOnlyReducers, default: __jet_default };
+return { authorizeLogTarget, parseCapability, defineAdmission, attestedAdmission, openAdmission, multisigAdmission, createAdmission, adminOnlyReducers, default: __jet_default };
+    },
+  },
+  "chronolog/branches": {
+    spec: "chronolog/branches",
+    ref: "cas:sha256-be190dfa70ad1387bc330da6c529542fdd088bcbd69d1a6d006bd306dcfbdf9c",
+    imports: [],
+    exports: ["registeredBranches","default"],
+    instantiate(__jet_rt, __jet_c) {
+if ((__jet_c.p += 624) > __jet_c.next) __jet_c.tick();
+const HEX32 = /^[0-9a-f]{64}$/;
+const own = (obj, key) => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (Object.prototype.hasOwnProperty.call(obj, key)); } finally { __jet_c.d--; } };
+
+function branchesOf(state) { if ((__jet_c.p += 1328) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  return state && typeof state === 'object' && state.branches && typeof state.branches === 'object' && !Array.isArray(state.branches)
+    ? state.branches : {};
+ } finally { __jet_c.d--; } }
+
+/**
+ * Registration is a notice by a member, not proof of ancestry or permission to import. The
+ * destination's administrators review the notice and separately select operation hashes or
+ * include the branch. Signature/provenance validation of imports belongs to the protocol.
+ */
+const registeredBranches = {
+  reduce(state, tx, ctx) { if ((__jet_c.p += 19984) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    if (tx.logId !== ctx.logId || tx.importedFrom !== undefined) return { ok: false, code: 'branch_management_local_only' };
+    const input = tx.payload;
+    if (!input || typeof input !== 'object' || Array.isArray(input) ||
+        typeof input.logId !== 'string' || !HEX32.test(input.logId) || input.logId === ctx.logId) {
+      return { ok: false, code: 'invalid_branch' };
+    }
+    const branches = branchesOf(state);
+    const base = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
+    const prior = own(branches, input.logId) ? branches[input.logId] : null;
+    if (input.action === 'register') {
+      if (!ctx.can('member', tx.author) && !ctx.can('administrator', tx.author)) return { ok: false, code: 'member_required' };
+      if (input.parentLogId !== ctx.logId || typeof input.originHash !== 'string' || !HEX32.test(input.originHash) ||
+          (input.label !== undefined && (typeof input.label !== 'string' || input.label.length > 128))) {
+        return { ok: false, code: 'invalid_branch' };
+      }
+      if (prior) return { ok: false, code: 'branch_exists' };
+      const branch = {
+        logId: input.logId,
+        parentLogId: input.parentLogId,
+        originHash: input.originHash,
+        ...(input.label === undefined ? {} : { label: input.label }),
+        registeredBy: tx.author,
+        registeredAtMs: tx.authorTimestampMs,
+        status: 'registered',
+        selectedOpIds: [],
+      };
+      return {
+        ok: true,
+        state: { ...base, branches: { ...branches, [input.logId]: branch } },
+        events: [{ topic: '$branches.registered', payload: branch }],
+      };
+    }
+    if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
+    if (!prior) return { ok: false, code: 'branch_not_registered' };
+    let branch;
+    let event;
+    if (input.action === 'select') {
+      if (prior.status === 'closed') return { ok: false, code: 'branch_closed' };
+      if (!Array.isArray(input.opIds) || input.opIds.length === 0 || input.opIds.length > 1024 ||
+          input.opIds.some(id => { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof id !== 'string' || !HEX32.test(id)); } finally { __jet_c.d--; } })) return { ok: false, code: 'invalid_branch_selection' };
+      const selectedOpIds = Array.from(new Set([...(prior.selectedOpIds || []), ...input.opIds])).sort();
+      if (selectedOpIds.length > 4096) return { ok: false, code: 'branch_selection_limit' };
+      branch = { ...prior, selectedOpIds };
+      event = { topic: '$branches.selected', payload: { logId: input.logId, opIds: Array.from(new Set(input.opIds)).sort() } };
+    } else if (input.action === 'include') {
+      branch = { ...prior, status: 'included' };
+      event = { topic: '$branches.included', payload: { logId: input.logId } };
+    } else if (input.action === 'close') {
+      branch = { ...prior, status: 'closed' };
+      event = { topic: '$branches.closed', payload: { logId: input.logId } };
+    } else {
+      return { ok: false, code: 'unknown_branch_action' };
+    }
+    return { ok: true, state: { ...base, branches: { ...branches, [input.logId]: branch } }, events: [event] };
+   } finally { __jet_c.d--; } },
+  query(state, input) { if ((__jet_c.p += 2224) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    const branches = branchesOf(state);
+    if (input && typeof input === 'object' && typeof input.logId === 'string') {
+      return own(branches, input.logId) ? branches[input.logId] : null;
+    }
+    if (input && input.kind === 'list') return Object.keys(branches).sort().map(id => { if ((__jet_c.p += 112) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (branches[id]); } finally { __jet_c.d--; } });
+    return { branches };
+   } finally { __jet_c.d--; } },
+  describe() { if ((__jet_c.p += 5904) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    const hash = { type: 'string', pattern: '^[0-9a-f]{64}$' };
+    return {
+      commands: [
+        {
+          name: 'register', description: 'Notify this community of a branch. A notice grants no import permission.',
+          input: { type: 'object', properties: { logId: hash, parentLogId: hash, originHash: hash, label: { type: 'string', maxLength: 128 } }, required: ['logId', 'parentLogId', 'originHash'] },
+        },
+        {
+          name: 'select', description: 'Allow selected original operation hashes from a registered branch (administrator).',
+          input: { type: 'object', properties: { logId: hash, opIds: { type: 'array', items: hash, minItems: 1, maxItems: 1024 } }, required: ['logId', 'opIds'] },
+        },
+        { name: 'include', description: 'Allow application operations from this entire branch, including future operations (administrator). Control changes remain excluded.', input: { type: 'object', properties: { logId: hash }, required: ['logId'] } },
+        { name: 'close', description: 'Stop admitting new imports and later operations from this branch (administrator).', input: { type: 'object', properties: { logId: hash }, required: ['logId'] } },
+      ],
+      queries: [
+        { name: 'get', description: 'Read one branch notice and its import permissions.', input: { type: 'object', properties: { logId: hash }, required: ['logId'] } },
+        { name: 'list', description: 'List registered branches in log-id order.', input: { type: 'object', properties: {} } },
+      ],
+    };
+   } finally { __jet_c.d--; } },
+};
+
+const __jet_default = registeredBranches;
+
+return { registeredBranches, default: __jet_default };
     },
   },
   "chronolog/groups": {
     spec: "chronolog/groups",
-    ref: "cas:sha256-3b920363e6edad846c836ce787be4ef711fe7f1c5669926a2cb1f755742e1867",
+    ref: "cas:sha256-79e5a2a86e253f1b042da0f6907f03dca3d286e97b34497820ed3e3357347e4c",
     imports: ["chronolog:cas","chronolog/keybox"],
     exports: ["DEFAULT_GROUP","isPublicGroupId","isPrivateGroupId","normalizePolicy","normalizeDistribution","emptyGroup","groupView","rotateGroup","grantGroup","epochHolders","latestEpoch","memberEpochs","keyGroups","privateGroups"],
     instantiate(__jet_rt, __jet_c) {
@@ -2014,8 +2271,10 @@ function groupView(raw) { if ((__jet_c.p += 3152) > __jet_c.next) __jet_c.tick()
   };
  } finally { __jet_c.d--; } }
 
-/** Every epoch header names its suite explicitly; a suite is never inferred from a default. */
-function epochHeader(input, policy) { if ((__jet_c.p += 3728) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+/** Every epoch header names its cryptographic log scope and suite explicitly. */
+function epochHeader(input, policy, scopeLogId) { if ((__jet_c.p += 5040) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (typeof input.scopeLogId !== 'string' || !HEX32.test(input.scopeLogId)) return { ok: false, code: 'epoch_scope_invalid' };
+  if (input.scopeLogId !== scopeLogId) return { ok: false, code: 'epoch_scope_mismatch' };
   if (!HEX32.test(input.keyCommitment || '')) return { ok: false, code: 'key_commitment_invalid' };
   if (input.mailboxVerifyKey !== undefined && !HEX32.test(input.mailboxVerifyKey || '')) return { ok: false, code: 'mailbox_key_invalid' };
   if (input.suite === undefined || input.suite === null) return { ok: false, code: 'suite_required' };
@@ -2079,14 +2338,14 @@ function readTreeMembers(treeRef, epoch, suite) { if ((__jet_c.p += 6832) > __je
  * are accepted so a concurrent rotation authored before a distribution change is never lost.
  * Returns { ok, group, epoch, suite } or { ok: false, code }.
  */
-function rotateGroup(group, input, options) { if ((__jet_c.p += 11600) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function rotateGroup(group, input, options) { if ((__jet_c.p += 12112) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const epoch = input.epoch;
   if (!Number.isSafeInteger(epoch) || epoch !== group.currentEpoch + 1) return { ok: false, code: 'epoch_sequence_invalid' };
   let entry;
   let suite;
   if (input.treeRef !== undefined) {
     if (!options.treeMember) return { ok: false, code: 'tree_epoch_unsupported' };
-    const header = epochHeader(input, group.policy);
+    const header = epochHeader(input, group.policy, options.scopeLogId);
     if (!header.ok) return header;
     if (!isTreeSuite(header.suite)) return { ok: false, code: 'suite_invalid' };
     if (typeof input.treeRef !== 'string' || !CAS_REF.test(input.treeRef)) return { ok: false, code: 'tree_ref_invalid' };
@@ -2100,6 +2359,7 @@ function rotateGroup(group, input, options) { if ((__jet_c.p += 11600) > __jet_c
     entry = {
       epoch,
       suite,
+      scopeLogId: input.scopeLogId,
       keyCommitment: input.keyCommitment,
       ...(input.mailboxVerifyKey ? { mailboxVerifyKey: input.mailboxVerifyKey } : {}),
       treeRef: input.treeRef,
@@ -2108,7 +2368,7 @@ function rotateGroup(group, input, options) { if ((__jet_c.p += 11600) > __jet_c
       boxes: {},
     };
   } else {
-    const header = epochHeader(input, group.policy);
+    const header = epochHeader(input, group.policy, options.scopeLogId);
     if (!header.ok) return header;
     if (isTreeSuite(header.suite)) return { ok: false, code: 'suite_invalid' };
     const boxesRes = validateBoxesMap(input.boxes, { minSuite: group.policy.minSuite, recipient: options.recipient });
@@ -2117,6 +2377,7 @@ function rotateGroup(group, input, options) { if ((__jet_c.p += 11600) > __jet_c
     entry = {
       epoch,
       suite,
+      scopeLogId: input.scopeLogId,
       keyCommitment: input.keyCommitment,
       ...(input.mailboxVerifyKey ? { mailboxVerifyKey: input.mailboxVerifyKey } : {}),
       boxes: kmFrom(Object.keys(boxesRes.boxes).sort().map(pk => { if ((__jet_c.p += 240) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return ([pk, boxesRes.boxes[pk]]); } finally { __jet_c.d--; } })),
@@ -2171,7 +2432,7 @@ function latestEpoch(group) { if ((__jet_c.p += 1040) > __jet_c.next) __jet_c.ti
 /** Epochs of `group` addressed to `member` (box and/or tree leaf). */
 function memberEpochs(group, member) { if ((__jet_c.p += 848) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const out = {};
-  for (const [ep, entry] of Object.entries(group.epochs || {})) { if ((__jet_c.p += 2928) > __jet_c.next) __jet_c.tick(); {
+  for (const [ep, entry] of Object.entries(group.epochs || {})) { if ((__jet_c.p += 3088) > __jet_c.next) __jet_c.tick(); {
     const box = kmGet(entry.boxes, member);
     const hasBox = Boolean(box);
     const inTree = Array.isArray(entry.activeMembers) && entry.activeMembers.includes(member);
@@ -2179,6 +2440,7 @@ function memberEpochs(group, member) { if ((__jet_c.p += 848) > __jet_c.next) __
       out[ep] = {
         epoch: entry.epoch,
         suite: entry.suite,
+        scopeLogId: entry.scopeLogId,
         keyCommitment: entry.keyCommitment,
         ...(hasBox ? { box } : {}),
         ...(entry.treeRef ? { treeRef: entry.treeRef } : {}),
@@ -2266,8 +2528,13 @@ function groupIdOf(input) { if ((__jet_c.p += 496) > __jet_c.next) __jet_c.tick(
   return input.group === undefined ? DEFAULT_GROUP : input.group;
  } finally { __jet_c.d--; } }
 
+// A followed operation retains its original signed logId. An explicitly admitted historical
+// import retains the verified source's cryptographic scope, even though its outer author/time
+// belong to the destination. The destination target/role gates still run before this reducer.
+function epochScope(tx) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try {  return tx.importedFrom ? tx.importedFrom.logId : tx.logId;  } finally { __jet_c.d--; } }
+
 const keyGroups = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 34896) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(state, tx, ctx) { if ((__jet_c.p += 35216) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const cur = keysState(state);
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
@@ -2299,7 +2566,7 @@ const keyGroups = {
       const distribution = normalizeDistribution(input.distribution);
       if (!distribution) return { ok: false, code: 'invalid_keys_policy' };
       const roster = rosterOf(ctx, boxKeys(input));
-      const rotated = rotateGroup(emptyGroup(policy, distribution), input, { recipient: roster.recipient, treeMember: roster.isReader, prefetch: roster.prefetch });
+      const rotated = rotateGroup(emptyGroup(policy, distribution), input, { scopeLogId: epochScope(tx), recipient: roster.recipient, treeMember: roster.isReader, prefetch: roster.prefetch });
       if (!rotated.ok) return rotated;
       return {
         ok: true,
@@ -2313,7 +2580,7 @@ const keyGroups = {
       const gid = groupIdOf(input);
       if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
       const roster = rosterOf(ctx, boxKeys(input));
-      const rotated = rotateGroup(groupView(cur.groups[gid]), input, { recipient: roster.recipient, treeMember: roster.isReader, prefetch: roster.prefetch });
+      const rotated = rotateGroup(groupView(cur.groups[gid]), input, { scopeLogId: epochScope(tx), recipient: roster.recipient, treeMember: roster.isReader, prefetch: roster.prefetch });
       if (!rotated.ok) return rotated;
       return {
         ok: true,
@@ -2465,7 +2732,7 @@ function memberRecipient(memberSet, records) { if ((__jet_c.p += 80) > __jet_c.n
  } finally { __jet_c.d--; } }
 
 const privateGroups = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 25424) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(state, tx, ctx) { if ((__jet_c.p += 25744) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     if (!ctx.can('writer')) return { ok: false, code: 'writer_required' };
     const groups = state && typeof state === 'object' && state.groups && typeof state.groups === 'object' ? { ...state.groups } : {};
     const input = tx.payload;
@@ -2480,7 +2747,7 @@ const privateGroups = {
       const admins = sortedKeys([tx.author, ...(Array.isArray(input.admins) ? input.admins : [])]);
       const members = sortedKeys([...admins, ...(Array.isArray(input.members) ? input.members : [])]);
       const base = { ...emptyGroup({ ...DEFAULT_POLICY, minSuite }, 'flat'), admins, members };
-      const rotated = rotateGroup(base, { ...input, epoch: 0 }, { recipient: memberRecipient(new Set(members), logMembers(ctx, boxKeys(input))) });
+      const rotated = rotateGroup(base, { ...input, epoch: 0 }, { scopeLogId: epochScope(tx), recipient: memberRecipient(new Set(members), logMembers(ctx, boxKeys(input))) });
       if (!rotated.ok) return rotated;
       return done(rotated.group, { topic: 'groups.created', payload: { group: gid, members: members.length } });
     }
@@ -2525,7 +2792,7 @@ const privateGroups = {
         if (nextAdmins.length === 0) return { ok: false, code: 'last_group_admin_required' };
       }
       // Every new-epoch lockbox must go to a remaining member (never to a removed or foreign key).
-      const rotated = rotateGroup(group, input, { recipient: memberRecipient(new Set(nextMembers), logMembers(ctx, boxKeys(input))) });
+      const rotated = rotateGroup(group, input, { scopeLogId: epochScope(tx), recipient: memberRecipient(new Set(nextMembers), logMembers(ctx, boxKeys(input))) });
       if (!rotated.ok) return rotated;
       return done({ ...rotated.group, admins: nextAdmins, members: nextMembers }, {
         topic: input.action === 'removeMember' ? 'groups.member_removed' : 'groups.rotated',

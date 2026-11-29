@@ -1,10 +1,12 @@
 import { perfCount, perfTimeAsync } from '@chronolog/canonical'
 import {
   bytesToHex,
+  CanonicalError,
   decodeCanonicalCbor,
   DEFAULT_DECODE_LIMITS,
   encodeCanonicalCbor,
   hashDomainSync,
+  hexToBytes,
   type CborValue,
 } from '@chronolog/canonical'
 import {
@@ -15,19 +17,27 @@ import {
   encodeCanonicalJsonCbor,
   encodeLogGenesis,
   genesisLogId,
+  genesisLineage,
+  verifyImportedOperation,
+  verifyBranchOrigin,
   isControlTopic,
   normalizeJsonValue,
   PRIVATE_SEALS_PREFIX,
   operationIdDigest,
+  ProtocolError,
   type LogGenesis,
   type JsonValue,
   type OperationAssumption,
   type OperationCore,
   type OperationVisibility,
+  type ImportedOperation,
   type ReducersConfig,
 } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import { jsonDigest } from './json-tree.js'
+import { traceCasReads, type CasReadDependency } from './cas-read-trace.js'
+import { branchBootstrapGroups, verifyBranchInitialTopics } from './branch-bootstrap.js'
+import { HistoryInclusionError, replayHistoryResourceHashes, resolveHistoryInclusion, type ReplayHistoryEntry, type ResolvedHistoryNode } from './history.js'
 import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
 import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
 import { ReducerStuckError, UNMETERED_FUEL } from './wasm-sandbox.js'
@@ -38,6 +48,7 @@ import {
   QuickJsSandbox,
   type QuickJsSandboxOptions,
   type ReducerInvocationResult,
+  type ReducerInvocationInput,
 } from './quickjs-sandbox.js'
 
 /** One `$admission` signal rule resolved for a single author (first topic match decides). */
@@ -69,12 +80,9 @@ export interface KernelOperationInput {
   readonly load?: () => Promise<void>
   /** Caller already verified opId === operationIdDigest(core); skips O(N) CBOR+SHA-256 re-verification on every materialize(). */
   readonly verified?: boolean
-  /** Key group (`'default'` or opaque 64-hex id) whose envelope this encrypted operation came from. */
+  /** Cached signed encryption group, used while deferred operation bytes are not loaded. */
   readonly group?: string
-  /**
-   * Public envelope epoch of an encrypted operation on a private log. Required to enforce the
-   * group's `policy.maxOpsPerEpoch`: when that budget is set, an encrypted op without it is rejected.
-   */
+  /** Cached signed epoch. Consensus always uses `core.encryptionContext`, never transport metadata. */
   readonly epoch?: number
 }
 
@@ -166,6 +174,10 @@ interface OpContext {
   readonly view: OpView
   /** CAS partition reducers of this op write to. */
   readonly casPartition: CasPartition
+  /** Verified source proof used only inside atomic history evaluation; never re-signed. */
+  readonly source?: ImportedOperation
+  readonly capabilityView?: ReducerInvocationInput['capabilityView']
+  readonly preAuthorized?: boolean
 }
 
 interface CommitCandidate {
@@ -173,6 +185,7 @@ interface CommitCandidate {
   readonly topics: Record<string, JsonValue>
   readonly hashes: ReadonlyMap<string, string>
   readonly events: readonly EmittedKernelEvent[]
+  readonly importReceipts?: readonly string[]
 }
 
 type EvaluateResult = CommitCandidate | { readonly kind: 'rejected'; readonly code: string; readonly detail?: string }
@@ -183,7 +196,7 @@ type EvaluateResult = CommitCandidate | { readonly kind: 'rejected'; readonly co
  */
 function decisionDenial(
   res: ReducerInvocationResult,
-  method: 'authorize' | 'verify',
+  method: 'authorize' | 'authorizeLogTarget' | 'verify',
   defaultCode: string,
 ): { readonly kind: 'rejected'; readonly code: string; readonly detail?: string } | null {
   if (!res.ok) {
@@ -371,6 +384,8 @@ export interface TopicKernelOptions extends QuickJsSandboxOptions {
   readonly cas: ContentAddressedStore
   /** When true (e.g. blind Cloudflare Worker), only public-control operations are replayed. */
   readonly blindHostMode?: boolean
+  /** Decrypted branch-origin partitions, verified against the immutable genesis commitments. */
+  readonly branchInitialTopics?: Readonly<Record<string, JsonValue>>
   readonly snapshotInterval?: number
   readonly policyContextDigest?: string
   /**
@@ -391,8 +406,8 @@ export interface TopicKernelOptions extends QuickJsSandboxOptions {
 
 /** One recorded public-op evaluation: the `$*` topics it changed, or its rejection. */
 export type PublicEvaluation =
-  | { readonly kind: 'commit'; readonly changed: Readonly<Record<string, JsonValue>>; readonly removed: readonly string[]; readonly hashes: ReadonlyMap<string, string>; readonly events: readonly EmittedKernelEvent[] }
-  | { readonly kind: 'rejected'; readonly code: string; readonly detail?: string }
+  | { readonly kind: 'commit'; readonly changed: Readonly<Record<string, JsonValue>>; readonly removed: readonly string[]; readonly hashes: ReadonlyMap<string, string>; readonly events: readonly EmittedKernelEvent[]; readonly dependencies: readonly CasReadDependency[] }
+  | { readonly kind: 'rejected'; readonly code: string; readonly detail?: string; readonly dependencies: readonly CasReadDependency[] }
 
 /** Bounded store of public-op evaluations shared by a replica's kernels (`createPublicEvaluationStore`). */
 export interface PublicEvaluationStore {
@@ -871,6 +886,8 @@ export class TopicKernel {
   readonly blindHostMode: boolean
   readonly #snapshotInterval: number
   readonly #policyContextDigest: string
+  readonly #excludedOpIds: ReadonlySet<string>
+  readonly #missingBranchGroups: ReadonlyMap<string, string>
 
   #order: KernelOperationInput[] = []
   readonly #replaySliceMs: number
@@ -892,7 +909,7 @@ export class TopicKernel {
    */
   #authorLastOpIds = new Map<string, string>()
   #publicAuthorLastOpIds = new Map<string, string>()
-  /** `${group}:${epoch}` -> accepted encrypted ops of that epoch (enforces the group's `policy.maxOpsPerEpoch`). */
+  /** `${logId}:${group}:${epoch}` -> accepted encrypted ops in that signed encryption domain. */
   #epochOpCounts = new Map<string, number>()
   /** Rolling history digest per partition; `historyDigest` is their combined commitment. */
   #historyDigests = new Map<string, string>()
@@ -902,6 +919,12 @@ export class TopicKernel {
   #snapshots = new Map<number, KernelSnapshot>()
   /** All $reducers module/package CAS hashes ever activated in the current replay window (prevents GC from dropping intermediate upgrades). */
   #historicalReducerRoots = new Set<string>()
+  readonly #immutableInputRoots = new Set<string>()
+  readonly #operationInputRoots = new Set<string>()
+  readonly #operationReadDependencies = new Map<string, readonly CasReadDependency[]>()
+  #activeReadDependencies: Map<string, CasReadDependency> | null = null
+  readonly #tracedCas: ContentAddressedStore
+  #admissionReadDependencies: readonly CasReadDependency[] = []
   /** Every key group ever seen (monotonic superset; only used to retire group-scoped author entries). */
   #groupNames = new Set<string>([DEFAULT_GROUP])
   #frontierOpIds = new Set<string>()
@@ -924,7 +947,9 @@ export class TopicKernel {
     this.genesis = decodeLogGenesis(this.genesisBytes)
     this.logId = genesisLogId(this.genesisBytes)
     this.logIdHex = bytesToHex(this.logId)
+    this.#excludedOpIds = new Set(genesisLineage(this.genesis).excludedOpIds)
     this.cas = options.cas
+    this.#tracedCas = traceCasReads(this.cas, dependency => this.#activeReadDependencies?.set(`${dependency.partition}:${dependency.hash}`, dependency))
     this.blindHostMode = options.blindHostMode ?? false
     this.#snapshotInterval = options.snapshotInterval ?? 16
     this.#policyContextDigest = options.policyContextDigest ?? ZERO_HASH
@@ -935,11 +960,53 @@ export class TopicKernel {
     this.#topics = this.blindHostMode
       ? filterPublicTopics(structuredClone(this.genesis.initialTopics))
       : structuredClone(this.genesis.initialTopics)
+    const seed = this.blindHostMode ? {} : verifyBranchInitialTopics(this.genesis, options.branchInitialTopics ?? {})
+    Object.assign(this.#topics, seed)
+    const missing = new Map<string, string>()
+    extractCasHashes(this.#topics, this.#immutableInputRoots)
+    for (const signed of this.genesis.branch?.origins ?? []) {
+      const origin = verifyBranchOrigin(signed).core
+      this.#immutableInputRoots.add(origin.sourceHistoryRef.slice(11))
+      this.#immutableInputRoots.add(origin.sourceDerivation.drvRef.slice(11))
+      this.#immutableInputRoots.add(origin.sourceDerivation.outputRef.slice(11))
+    }
+    const seededGroups = new Set(Object.keys(seed).map(topic => groupOfTopic(this.genesis.initialTopics, topic)))
+    for (const [group, descriptor] of Object.entries(branchBootstrapGroups(this.genesis))) {
+      if (!seededGroups.has(group)) missing.set(group, descriptor.ref.slice(11))
+    }
+    this.#missingBranchGroups = missing
     this.#topicHashes = computeTopicHashes(this.#topics)
     this.#stateRoot = stateRootFromHashes(this.genesis.privateLog, this.#topics, this.#topicHashes)
     if (this.#topics.$reducers !== undefined) extractCasHashes(this.#topics.$reducers, this.#historicalReducerRoots)
     this.#genesisSnapshot = this.#captureSnapshot(0)
     this.#snapshots.set(0, this.#genesisSnapshot)
+  }
+
+  /** Accepted source effects already represented by this state, preserved by the seen-set CAS. */
+  get consumedSourceOpIds(): readonly string[] {
+    const ids = new Set(this.#excludedOpIds)
+    for (const key of this.#seen.keys.slice(0, this.#committedSeenLength)) {
+      const match = /^import:(?:public|encrypted):([0-9a-f]{64})$/u.exec(key)
+      if (match !== null) ids.add(match[1]!)
+    }
+    return [...ids].sort()
+  }
+
+  /** Accepted authored operations in one immutable signed encryption domain. */
+  epochOperationCount(logId: string, group: string, epoch: number): number {
+    return this.#epochOpCounts.get(`${logId}:${group}:${epoch}`) ?? 0
+  }
+
+  /** Complete read trace of this live replay, or null when a restored frontier omitted the trace. */
+  replayDependencies(): readonly CasReadDependency[] | null {
+    if (this.#cacheRestores > 0 || this.#frontierOrderLength > 0 || this.#pendingDependencies.size > 0 || this.#stuck !== null || this.#outcomes.length !== this.#order.length) return null
+    const dependencies = new Map(this.#admissionReadDependencies.map(dependency => [`${dependency.partition}:${dependency.hash}`, dependency]))
+    for (const input of this.#order) {
+      const reads = this.#operationReadDependencies.get(metaOf(input).opIdHex)
+      if (reads === undefined) return null
+      for (const dependency of reads) dependencies.set(`${dependency.partition}:${dependency.hash}`, dependency)
+    }
+    return [...dependencies.values()]
   }
 
   #captureSnapshotFrom(state: KernelMutableState, orderLength: number): KernelSnapshot {
@@ -1129,7 +1196,7 @@ export class TopicKernel {
   }
 
   get pendingDependencies(): readonly string[] {
-    return [...this.#pendingDependencies].sort()
+    return [...new Set([...this.#pendingDependencies, ...(!this.blindHostMode ? [...this.#missingBranchGroups.values()].map(hash => `cas/${hash}`) : [])])].sort()
   }
 
   revision(view: 'local' | 'final' = 'local', policyContextDigest = this.#policyContextDigest): KernelRevision {
@@ -1152,13 +1219,18 @@ export class TopicKernel {
     return this.#frontierMaxTimestampMs
   }
 
+  /** Commitment to the effective genesis topics, including this replica's decrypted origin seed. */
+  get initialStateRoot(): string { return this.#genesisSnapshot.stateRoot }
+
   hasFrontierOp(opId: string): boolean {
     return this.#frontierOpIds.has(opId)
   }
 
   /** Collect all CAS root hashes reachable from current state + retained suffix snapshots + historical $reducers (for local GC). */
   gcRoots(): Set<string> {
-    const roots = new Set<string>(this.#historicalReducerRoots)
+    const roots = new Set<string>([...this.#historicalReducerRoots, ...this.#immutableInputRoots, ...this.#operationInputRoots])
+    for (const input of this.#order) for (const dependency of this.#operationReadDependencies.get(metaOf(input).opIdHex) ?? []) roots.add(dependency.hash)
+    for (const dependency of this.#admissionReadDependencies) roots.add(dependency.hash)
     if (this.#seenRootCache !== null) roots.add(this.#seenRootCache.root)
     extractCasHashes(this.#topics, roots)
     for (const snap of this.#snapshots.values()) extractCasHashes(snap.topics, roots)
@@ -1259,7 +1331,7 @@ export class TopicKernel {
     const byId = new Map<string, KernelOperationInput>()
     for (const item of inputs) {
       const meta = metaOf(item)
-      if (meta.logIdHex !== this.logIdHex) continue
+      if (this.#excludedOpIds.has(meta.opIdHex)) continue
       if (this.blindHostMode && this.genesis.privateLog && operationOrderOf(item).visibility !== 'public') continue
       byId.set(meta.opIdHex, item)
     }
@@ -1412,7 +1484,7 @@ export class TopicKernel {
     const seenIds = new Set<string>()
     for (const item of inputs) {
       const meta = metaOf(item)
-      if (meta.logIdHex !== this.logIdHex) continue
+      if (this.#excludedOpIds.has(meta.opIdHex)) continue
       if (this.blindHostMode && this.genesis.privateLog && operationOrderOf(item).visibility !== 'public') continue
       const opIdHex = meta.opIdHex
       if (this.#frontierOpIds.has(opIdHex)) continue
@@ -1609,6 +1681,8 @@ export class TopicKernel {
     if (entry.load !== undefined) {
       try { await entry.load() } catch { return { kind: 'missing', dependency: `op/${opIdHex}` } }
     }
+    const reads = new Map<string, CasReadDependency>()
+    this.#activeReadDependencies = reads
     try {
       return await this.#applyOneInner(work, entry, opIdHex, authorHex)
     } catch (err) {
@@ -1621,6 +1695,9 @@ export class TopicKernel {
         return { kind: 'stuck', stuck: { opId: err.opId, topic: err.topic, method: err.method, authorTimestampMs: err.authorTimestampMs } }
       }
       throw err
+    } finally {
+      this.#operationReadDependencies.set(opIdHex, [...reads.values()])
+      this.#activeReadDependencies = null
     }
   }
 
@@ -1631,9 +1708,17 @@ export class TopicKernel {
     authorHex: string,
   ): Promise<ApplyStep> {
     const core = entry.core
+    for (const hash of replayHistoryResourceHashes([core])) this.#operationInputRoots.add(hash)
     const privateLog = this.genesis.privateLog
-    const group = privateLog && core.visibility === 'encrypted' ? (entry.group ?? DEFAULT_GROUP) : null
-    if (group !== null) this.#groupNames.add(group)
+    if (core.visibility === 'encrypted' && (core.encryptionContext === undefined || !Number.isSafeInteger(core.encryptionContext.epoch) || core.encryptionContext.epoch < 0)) {
+      throw new ProtocolError('SCHEMA_INVALID', 'Missing signed encryption context')
+    }
+    const group = privateLog && core.visibility === 'encrypted' ? core.encryptionContext!.group : null
+    if (group !== null) {
+      const missing = this.#missingBranchGroups.get(group)
+      if (missing !== undefined) return { kind: 'missing', dependency: `cas/${missing}` }
+      this.#groupNames.add(group)
+    }
     // Partition whose rolling history digest this op advances (CRDT contract §4).
     const partition = group ?? PUBLIC_PARTITION
     const advance = (outcome: 'accepted' | 'rejected', code: string | null, evs: readonly EmittedKernelEvent[]): void => {
@@ -1666,7 +1751,9 @@ export class TopicKernel {
 
     // Scoped idempotency (visibility, author, operationId). Every outcome other than this duplicate
     // rejection consumes the key, so the consumed set is a pure function of the ordered history.
-    const dedupKey = seenOpKey(core.visibility, authorHex, core.operationId)
+    const sourceLogId = bytesToHex(core.logId)
+    const localKey = seenOpKey(core.visibility, authorHex, core.operationId)
+    const dedupKey = sourceLogId === this.logIdHex ? localKey : `source:${sourceLogId}:${localKey}`
     if (work.seen.has(dedupKey)) return reject('operation_conflict')
     work.seen.add(dedupKey, true)
 
@@ -1695,11 +1782,11 @@ export class TopicKernel {
     let epochKey: string | null = null
     if (group !== null) {
       const budget = maxOpsPerEpochOf(work.topics, group)
-      if (entry.epoch !== undefined) epochKey = `${group}:${entry.epoch}`
+      epochKey = `${sourceLogId}:${group}:${core.encryptionContext!.epoch}`
       if (budget !== null) {
         if (epochKey === null) return reject('epoch_op_budget_exhausted', 'Encrypted operation input carries no envelope epoch')
         if ((work.epochOpCounts.get(epochKey) ?? 0) >= budget) {
-          return reject('epoch_op_budget_exhausted', `Epoch ${String(entry.epoch)} of its key group reached policy.maxOpsPerEpoch (${String(budget)})`)
+          return reject('epoch_op_budget_exhausted', `Epoch ${String(core.encryptionContext!.epoch)} of its key group reached policy.maxOpsPerEpoch (${String(budget)})`)
         }
       }
     }
@@ -1713,6 +1800,12 @@ export class TopicKernel {
       casPartition: privateLog && core.visibility === 'public' ? 'public' : 'private',
     }
 
+    let imported: ReturnType<typeof verifyImportedOperation>
+    try { imported = verifyImportedOperation(core) } catch { return reject('branch:invalid_provenance') }
+    const ownReceipts = this.#effectReceipts(core, opIdHex)
+    if (ownReceipts.some(key => work.seen.has(key)) ||
+        (imported !== null && this.#excludedOpIds.has(bytesToHex(imported.opId)))) return reject('branch:already_imported')
+
     if (core.assumptions !== undefined && core.assumptions.checks.length > 0) {
       const failure = await this.#checkAssumptions(work, op)
       if (failure !== null) {
@@ -1721,6 +1814,7 @@ export class TopicKernel {
           const evaluated = await this.#evaluate(work, op, failure)
           if (evaluated.kind === 'commit') {
             this.#commitTopics(work, evaluated)
+            for (const key of ownReceipts) work.seen.add(key, true)
             return reject(failure.code, failure.detail, { conflictRecorded: true, events: evaluated.events })
           }
         }
@@ -1728,12 +1822,15 @@ export class TopicKernel {
       }
     }
 
-    const evaluated = await this.#evaluatePublicShared(work, op)
+    const evaluated = core.historyInclusion === undefined
+      ? await this.#evaluatePublicShared(work, op)
+      : await this.#evaluateHistoryInclusion(work, op, group)
     if (evaluated.kind === 'rejected') return reject(evaluated.code, evaluated.detail)
     this.#commitTopics(work, evaluated)
+    for (const key of [...ownReceipts, ...evaluated.importReceipts ?? []]) work.seen.add(key, true)
     work.outcomes.add(opIdHex, { outcome: 'accepted', visibility: core.visibility, group })
     if (epochKey !== null) work.epochOpCounts.set(epochKey, (work.epochOpCounts.get(epochKey) ?? 0) + 1)
-    for (const u of core.updates) work.topicLastOpIds.set(u.topic, opIdHex)
+    for (const topic of core.historyInclusion === undefined ? core.updates.map(u => u.topic) : evaluated.hashes.keys()) work.topicLastOpIds.set(topic, opIdHex)
     if (!privateLog) {
       work.authorLastOpIds.set(authorHex, opIdHex)
     } else if (group !== null) {
@@ -1759,6 +1856,81 @@ export class TopicKernel {
     }
   }
 
+  /** Exact source hashes and source-scoped logical operation ids whose accepted effects are present. */
+  #effectReceipts(core: OperationCore, opId: string): readonly string[] {
+    const entries: ImportedOperation[] = [{ core, opId: hexToBytes(opId) }]
+    const original = verifyImportedOperation(core)
+    if (original !== null) entries.push(original)
+    return entries.flatMap(entry => [
+      `import:${entry.core.visibility}:${bytesToHex(entry.opId)}`,
+      `import-id:${bytesToHex(entry.core.logId)}:${seenOpKey(entry.core.visibility, bytesToHex(entry.core.author), entry.core.operationId)}`,
+    ])
+  }
+
+  /** A history is one candidate: permission is fixed before it, data/reducer/seal rules evolve within it. */
+  async #evaluateHistoryInclusion(work: KernelMutableState, op: OpContext, group: string | null): Promise<EvaluateResult> {
+    const denied = await this.#authorize(work, op)
+    if (denied !== null) return denied
+    let resolved: Awaited<ReturnType<typeof resolveHistoryInclusion>>
+    try {
+      resolved = await resolveHistoryInclusion(this.#tracedCas, op.core.historyInclusion!, op.casPartition === 'public' ? 'public' : 'any')
+    } catch (error) {
+      if (error instanceof MissingDependencyError) throw error
+      if (error instanceof HistoryInclusionError) return { kind: 'rejected', code: error.code }
+      if (error instanceof ProtocolError || error instanceof CanonicalError || (error instanceof Error && /^(?:REPLAY_|SHARED_VALUE_)/u.test(error.message))) return { kind: 'rejected', code: 'history:invalid' }
+      throw error
+    }
+    const config = reducersConfigOf(work.topics.$reducers)
+    const capabilityView: NonNullable<ReducerInvocationInput['capabilityView']> = {
+      imports: config.imports, builtins: config.runtime.builtins, topicBindings: config.topics, topics: filterPublicTopics(work.topics),
+    }
+    const receipts = new Set<string>()
+    const steps: OpContext[] = []
+    const wrapper = (source: ReplayHistoryEntry): OpContext => ({
+      ...op, source: { core: source.core, opId: source.opId }, capabilityView, preAuthorized: true,
+      // This is an execution view of the outer signature, never a signed operation or a new fact.
+      core: { ...op.core, updates: source.core.updates },
+    })
+    const visit = async (node: ResolvedHistoryNode): Promise<Extract<EvaluateResult, { kind: 'rejected' }> | null> => {
+      const source = node.entry
+      for (const hash of replayHistoryResourceHashes([source.core])) this.#operationInputRoots.add(hash)
+      if (source.core.visibility !== op.core.visibility) return { kind: 'rejected', code: 'history:visibility_mismatch' }
+      if (source.core.updates.length > this.genesis.limits.maxUpdatesPerOp) return { kind: 'rejected', code: 'limit:max_updates_per_op' }
+      if (this.genesis.privateLog) {
+        for (const update of source.core.updates) {
+          if (op.core.visibility === 'public' && !isControlTopic(update.topic)) return { kind: 'rejected', code: 'partition:public_op_private_topic' }
+          if (op.core.visibility === 'encrypted' && isControlTopic(update.topic)) return { kind: 'rejected', code: 'partition:encrypted_op_control_topic' }
+          if (group !== null && groupOfTopic(work.topics, update.topic) !== group) return { kind: 'rejected', code: 'group:mismatch' }
+        }
+      }
+      const sourceId = bytesToHex(source.opId)
+      const keys = this.#effectReceipts(source.core, sourceId)
+      const original = verifyImportedOperation(source.core)
+      if (this.#excludedOpIds.has(sourceId) || (original !== null && this.#excludedOpIds.has(bytesToHex(original.opId))) ||
+          keys.some(key => work.seen.has(key) || receipts.has(key))) return null
+      const execution = wrapper(source)
+      const refusal = await this.#authorize(work, execution)
+      if (refusal !== null) return refusal
+      for (const key of keys) receipts.add(key)
+      if (node.children === undefined) steps.push(execution)
+      else for (const child of node.children) { const failure = await visit(child); if (failure !== null) return failure }
+      return null
+    }
+    for (const node of resolved.roots) { const refusal = await visit(node); if (refusal !== null) return refusal }
+
+    const candidate: KernelMutableState = { ...work, topics: { ...work.topics }, topicHashes: new Map(work.topicHashes) }
+    const hashes = new Map<string, string>()
+    const events: EmittedKernelEvent[] = []
+    for (const execution of steps) {
+      const result = await this.#evaluate(candidate, execution, null)
+      if (result.kind === 'rejected') return result
+      candidate.topics = result.topics
+      for (const [topic, hash] of result.hashes) { candidate.topicHashes.set(topic, hash); hashes.set(topic, hash) }
+      for (const event of result.events) events.push({ ...event, eventOrdinal: events.length })
+    }
+    return { kind: 'commit', topics: candidate.topics, hashes, events, importReceipts: [...receipts] }
+  }
+
   /**
    * `#evaluate` for an op without assumptions, through the replica's shared public-evaluation store
    * when the op is public on a private log. The key commits to everything such an op can observe:
@@ -1775,18 +1947,20 @@ export class TopicKernel {
     // op rebinds `$reducers`): a replica's control kernel (no SQLite) and its main kernel (SQLite),
     // and a kernel rebuilt once SQLite loads, then share every evaluation of the control history.
     const sqliteKey = op.core.updates.some(u => u.topic === '$reducers') || controlMayUseSqlite(work.topics.$reducers) ? this.sandbox.sqliteBuiltinId ?? '' : ''
-    const key = [op.opIdHex, work.historyDigests.get(PUBLIC_PARTITION) ?? ZERO_HASH, sqliteKey, this.#policyContextDigest, ...controlHashes].join('\0')
+    const key = [this.logIdHex, op.opIdHex, work.historyDigests.get(PUBLIC_PARTITION) ?? ZERO_HASH, sqliteKey, this.#policyContextDigest, ...controlHashes].join('\0')
     const hit = store.get(key)
     if (hit !== undefined) {
       perfCount('kernel.publicEvaluation.shared')
+      for (const dependency of hit.dependencies) this.#activeReadDependencies?.set(`${dependency.partition}:${dependency.hash}`, dependency)
       if (hit.kind === 'rejected') return hit
       const topics: Record<string, JsonValue> = { ...work.topics, ...hit.changed }
       for (const name of hit.removed) delete topics[name]
       return { kind: 'commit', topics, hashes: hit.hashes, events: hit.events }
     }
     const evaluated = await this.#evaluate(work, op, null)
+    const dependencies = [...this.#activeReadDependencies?.values() ?? []]
     if (evaluated.kind === 'rejected') {
-      store.set(key, evaluated)
+      store.set(key, { ...evaluated, dependencies })
     } else {
       const changed: Record<string, JsonValue> = {}
       for (const [name, value] of Object.entries(evaluated.topics)) if (work.topics[name] !== value) changed[name] = value
@@ -1794,7 +1968,7 @@ export class TopicKernel {
       // Only `$*` topics can differ (the partition check above rejects anything else).
       if ([...Object.keys(changed), ...removed].every(isControlTopic)) {
         const hashes = new Map([...evaluated.hashes].filter(([name]) => isControlTopic(name)))
-        store.set(key, { kind: 'commit', changed, removed, hashes, events: evaluated.events })
+        store.set(key, { kind: 'commit', changed, removed, hashes, events: evaluated.events, dependencies })
       }
     }
     return evaluated
@@ -1876,7 +2050,7 @@ export class TopicKernel {
     binding: TopicBindingConfig,
     call: {
       readonly topic: string
-      readonly method: 'reduce' | 'query' | 'onConflict' | 'authorize' | 'verify'
+      readonly method: 'reduce' | 'query' | 'onConflict' | 'authorize' | 'authorizeLogTarget' | 'verify'
       readonly state: JsonValue
       readonly payload: JsonValue
       readonly topics: Readonly<Record<string, JsonValue>>
@@ -1887,6 +2061,16 @@ export class TopicKernel {
     },
   ): Promise<ReducerInvocationResult> {
     const core = op.core
+    const imported = op.source ?? verifyImportedOperation(core)
+    const provenance = imported === null ? {} : { importedFrom: {
+      logId: bytesToHex(imported.core.logId), opId: bytesToHex(imported.opId),
+      author: bytesToHex(imported.core.author), authorTimestampMs: Number(imported.core.authorTimestampMs),
+      operationId: imported.core.operationId, visibility: imported.core.visibility,
+      ...(imported.core.encryptionContext === undefined ? {} : { encryptionContext: { ...imported.core.encryptionContext } }),
+      ...(imported.core.historyInclusion === undefined ? {} : { historyInclusion: { ...imported.core.historyInclusion } }),
+      updates: imported.core.updates.map(u => ({ topic: u.topic, input: u.input })),
+    } }
+    const history = core.historyInclusion === undefined ? {} : { historyInclusion: { ...core.historyInclusion } as JsonValue }
     try {
       return await this.sandbox.invoke({
       logId: this.logIdHex,
@@ -1901,13 +2085,17 @@ export class TopicKernel {
       tx: call.controlTx === true
         ? {
             opId: op.opIdHex,
+            logId: bytesToHex(core.logId),
+            ...provenance,
+            ...history,
             author: op.authorHex,
             authorTimestampMs: Number(core.authorTimestampMs),
             operationId: core.operationId,
             visibility: core.visibility,
             updates: core.updates,
           }
-        : { opId: op.opIdHex, author: op.authorHex, authorTimestampMs: Number(core.authorTimestampMs), operationId: core.operationId },
+        : { opId: op.opIdHex, logId: bytesToHex(core.logId), ...provenance, ...history, author: op.authorHex, authorTimestampMs: Number(core.authorTimestampMs), operationId: core.operationId },
+      ...(op.capabilityView === undefined ? {} : { capabilityView: op.capabilityView }),
       ...(call.conflict === undefined ? {} : { conflict: call.conflict }),
       opOutcome: op.view.opOutcome,
       topicLastOpIds: op.view.topicLastOpIds,
@@ -1915,7 +2103,7 @@ export class TopicKernel {
       txVisibility: core.visibility,
       topics: call.topics,
       ...(binding.config === undefined ? {} : { config: binding.config }),
-      cas: this.cas,
+      cas: this.#tracedCas,
       casPartition: call.casPartition,
       readOnly: call.readOnly,
       maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
@@ -2003,6 +2191,55 @@ export class TopicKernel {
     return null
   }
 
+  /** Global gates can be checked against a fixed pre-state before an atomic history evolves. */
+  async #authorize(work: KernelMutableState, op: OpContext): Promise<Extract<EvaluateResult, { kind: 'rejected' }> | null> {
+    const core = op.core
+    let config: ReducersConfig
+    try { config = reducersConfigOf(work.topics.$reducers) } catch (error) {
+      return { kind: 'rejected', code: 'reducers_config_invalid', detail: error instanceof Error ? error.message : String(error) }
+    }
+    // 1. Global fail-closed $admission.authorize(state, tx, ctx) gate (monotonic attenuation: topic
+    //    reducers can only tighten, never weaken global admission decisions).
+    const admission = config.topics.$admission
+    // Target authorization runs for EVERY operation, including admission-only transactions.
+    // A missing target hook means exact-log isolation; cross-log admission is always explicit.
+    if (admission !== undefined) {
+      const target = await this.#invokeFor(op, config, admission, {
+        topic: '$admission', method: 'authorizeLogTarget',
+        state: Object.hasOwn(work.topics, '$admission') ? work.topics.$admission! : null,
+        payload: null, topics: filterPublicTopics(work.topics), casPartition: 'public',
+        readOnly: true, controlTx: true,
+      })
+      if (!target.ok && target.code === 'vm:missing_method:authorizeLogTarget') {
+        if (bytesToHex(core.logId) !== this.logIdHex || (core.importedFrom !== undefined || op.source !== undefined)) return { kind: 'rejected', code: 'log_target_mismatch' }
+      } else {
+        const denied = decisionDenial(target, 'authorizeLogTarget', 'log_target_mismatch')
+        if (denied !== null) return denied
+        if (!target.ok || (target.value !== true && !(target.value !== null && typeof target.value === 'object' && !Array.isArray(target.value) && (target.value as Readonly<Record<string, JsonValue>>).ok === true))) {
+          return { kind: 'rejected', code: 'log_target_mismatch' }
+        }
+      }
+    } else if (bytesToHex(core.logId) !== this.logIdHex || (core.importedFrom !== undefined || op.source !== undefined)) {
+      return { kind: 'rejected', code: 'log_target_mismatch' }
+    }
+    if (admission !== undefined && (core.historyInclusion !== undefined || core.updates.some(u => u.topic !== '$admission'))) {
+      const authRes = await this.#invokeFor(op, config, admission, {
+        topic: '$admission',
+        method: 'authorize',
+        state: Object.hasOwn(work.topics, '$admission') ? work.topics.$admission! : null,
+        payload: null,
+        topics: filterPublicTopics(work.topics),
+        casPartition: 'public',
+        readOnly: true,
+        controlTx: true,
+      })
+      const denied = decisionDenial(authRes, 'authorize', 'admission_denied')
+      if (denied !== null) return denied
+    }
+
+    return null
+  }
+
   /**
    * The single candidate pipeline shared by normal application and `onConflict` recording:
    * `$admission.authorize` -> reduce (every update) or onConflict (primary update) -> `$reducers`
@@ -2011,31 +2248,12 @@ export class TopicKernel {
    */
   async #evaluate(work: KernelMutableState, op: OpContext, conflict: AssumptionFailure | null): Promise<EvaluateResult> {
     const core = op.core
-    let config: ReducersConfig
-    try {
-      config = reducersConfigOf(work.topics.$reducers)
-    } catch (err) {
-      return { kind: 'rejected', code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err) }
-    }
     const workingTopics: Record<string, JsonValue> = { ...work.topics }
     const workingHashes = new Map<string, string>()
 
-    // 1. Global fail-closed $admission.authorize(state, tx, ctx) gate (monotonic attenuation: topic
-    //    reducers can only tighten, never weaken global admission decisions).
-    const admission = config.topics.$admission
-    if (admission !== undefined && core.updates.some(u => u.topic !== '$admission')) {
-      const authRes = await this.#invokeFor(op, config, admission, {
-        topic: '$admission',
-        method: 'authorize',
-        state: Object.hasOwn(workingTopics, '$admission') ? workingTopics.$admission! : null,
-        payload: null,
-        topics: filterPublicTopics(workingTopics),
-        casPartition: 'public',
-        readOnly: true,
-        controlTx: true,
-      })
-      const denied = decisionDenial(authRes, 'authorize', 'admission_denied')
-      if (denied !== null) return denied
+    if (op.preAuthorized !== true) {
+      const denial = await this.#authorize(work, op)
+      if (denial !== null) return denial
     }
 
     // 2. Produce the candidate: every update through its reducer, or the primary update's onConflict.
@@ -2538,6 +2756,8 @@ export class TopicKernel {
       if (binding === undefined) return null
       const visibleControlTopics = filterPublicTopics(this.#topics)
       const payload = toJsonSafe(input)
+      const reads = new Map<string, CasReadDependency>()
+      const admissionCas = traceCasReads(this.cas, dependency => reads.set(`${dependency.partition}:${dependency.hash}`, dependency))
       try {
         const res = await this.sandbox.invoke({
           logId: this.logIdHex,
@@ -2551,7 +2771,7 @@ export class TopicKernel {
           payload,
           topics: visibleControlTopics,
           ...(binding.config === undefined ? {} : { config: binding.config }),
-          cas: this.cas,
+          cas: admissionCas,
           casPartition: 'public',
           readOnly: true,
           maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
@@ -2568,6 +2788,8 @@ export class TopicKernel {
         }
       } catch {
         return null
+      } finally {
+        this.#admissionReadDependencies = [...reads.values()]
       }
     }
   }

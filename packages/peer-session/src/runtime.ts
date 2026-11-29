@@ -12,6 +12,8 @@ export interface CreateApplicationSessionOptions<D extends ApplicationDefinition
   readonly applicationId?: string
   readonly casNodes?: readonly SessionCasNode[]
   readonly epochKeys?: ReadonlyMap<number, Uint8Array>
+  /** Fresh branch bootstrap keys by group (epoch zero). */
+  readonly groupEpochKeys?: Readonly<Record<string, Uint8Array>>
   readonly definition?: D
   readonly blindHostMode?: boolean
   readonly sqliteWasmModule?: WebAssembly.Module

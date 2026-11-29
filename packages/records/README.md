@@ -23,8 +23,28 @@ Object codecs (`cas-objects.ts`):
 | `chronolog-pkg/v1` | `putPackageDag`, `encodePackageNode`, `decodePackageNode`, `tryDecodePackageNode`, `assertValidPackageNode`, `computePackageHash`, `resolvePackageRelativePath` |
 | `chronolog-tree/v1` | `putTreeDag`, `encodeTreeNode`, `decodeTreeNode`, `normalizePosixPath` |
 | `chronolog-drv/v1` | `putDerivationNode`, `encodeDerivationNode`, `decodeDerivationNode`, `assertValidDerivationNode` |
+| `chronolog-shared/v1` | `sharedRef`, `putSharedValue`, `readSharedValue`, `validateSharedValue`, `putSharedMap`, `readSharedMap`, `lookupSharedMap`, `lookupSharedPath`, `updateSharedMap` |
 
 References use `casRef`, `parseCasRef` and `tryParseCasRef` (`cas:sha256-<64 hex>`). See [CAS, packages and derivations](../../docs/PACKAGES_AND_DERIVATIONS.md).
+
+### Shared logical JSON values
+
+`putSharedValue(cas, value, partition)` stores a complete logical JSON value. Parts can already exist in CAS and be passed as opaque `sharedRef(ref)` holes. Inline and referenced forms produce **the same root**, and `readSharedValue` returns ordinary JSON with the holes expanded. Ordinary strings and objects that happen to contain a CAS address remain ordinary data.
+
+```ts
+const shared = await putSharedValue(cas, { text: 'Reusable state' }, 'public')
+const first = await putSharedValue(cas, { page: { text: 'Reusable state' } }, 'public')
+const second = await putSharedValue(cas, { page: sharedRef(shared) }, 'public')
+// first === second
+```
+
+Objects use a canonical compressed binary trie over SHA-256 key digests; collision buckets sort original keys. Arrays use the same stable keyed storage for their numeric indices while retaining ordered array semantics. Strings above 64 KiB use fixed UTF-8 byte chunks. This shape depends only on the logical value, including after insertion and deletion.
+
+`updateSharedMap(cas, root, changes, partition)` copies only each changed key's trie path. `undefined` deletes a key and `null` stores JSON null. `lookupSharedMap` and `lookupSharedPath` return a typed reference to the selected value without materializing sibling values. `readSharedMap` (also exported as `getSharedMap`) expands the complete object; `validateSharedValue` audits the complete graph without retaining its materialized containers. Persistent updates validate the paths they access and retain unvisited sibling references.
+
+Public writes resolve supplied holes through public CAS only. Private writes may reuse public or private subtrees; reading takes an explicit allowed partition (`'any'` by default). Missing nodes throw `SharedValueMissingDependencyError` with `hash` and `partition`. Explicit DAG links support ordinary CAS synchronization and garbage collection.
+
+Each call bounds logical depth, visited nodes, encoded bytes and container members through `SharedValueLimits`. Defaults are depth 128, 5 million node visits, 512 MiB and 1 million members per container; depth cannot exceed 256. Cyclic JavaScript inputs, sparse arrays, getters and non-JSON values are rejected. Every node is at most 4 MiB and an object key at most 64 KiB of UTF-8. Reads validate canonical structure and explicit links; repeated shared subtrees count toward expansion limits.
 
 ## Framed channels
 
