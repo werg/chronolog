@@ -240,6 +240,15 @@ its root summary; a range that differs by exactly one id is resolved from the XO
 (`soleSurplus`) and sent in the first reply instead of being split. One new op on either side
 converges in exactly one request (`http-sync-and-hosted.test.ts`).
 
+**HTTP sync, small sets = one round trip.** A local set of at most `ROOT_ID_LIST_MAX` (512) ids
+opens each pass with the ids themselves instead of the root summary: an `ids` range at prefix
+`''`, a shape every sync-v3 handler has decoded since v3, so no protocol bump and no host change.
+The host answers with every fact the client lacks (up to its reply limits, else `more`) and wants
+every fact it lacks, so a host superset settles in one request and a host subset in two (the
+second pushes what was wanted), with no range descent; larger sets keep the summary path
+(`http-sync-root-list.test.ts`). A fresh device reconciling its mailbox after a snapshot import
+(held plus covered envelope digests) is the case this serves.
+
 **Frontier rewinds.** An op that sorts at or before the frontier's latest timestamp (or a rewind
 below a restored suffix) makes the kernel throw `KERNEL_FRONTIER_REWIND`; the session then drops
 the frontier and replays every op it holds, so ordering stays deterministic.

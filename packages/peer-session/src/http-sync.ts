@@ -77,6 +77,11 @@ const MAX_REJECTION_CODE = 64
 export const HTTP_SYNC_MAX_RANGES = 256
 /** Fact pairs / wanted ids per message. */
 export const HTTP_SYNC_MAX_ITEMS = 512
+/**
+ * Sets with at most this many ids open a pass with their full id list instead of the root summary
+ * (the `ids` range limit every v3 handler decodes), so a small difference costs one round trip.
+ */
+export const ROOT_ID_LIST_MAX = HTTP_SYNC_MAX_ITEMS
 /** Summary ranges a client sends per request, so a 16-way split reply stays within `HTTP_SYNC_MAX_RANGES`. */
 const CLIENT_SUMMARIES_PER_REQUEST = HTTP_SYNC_MAX_RANGES / 16
 
@@ -472,6 +477,11 @@ export interface HttpSyncClient {
  * reply marked `more` (it held something back) starts another pass. A pass that moves nothing
  * new ends the call with `converged: false` instead of looping.
  *
+ * A local set of at most `ROOT_ID_LIST_MAX` ids opens each pass with the ids themselves (an `ids`
+ * range at the root, part of v3 since its first version, so every v3 handler answers it): the
+ * reply pushes every fact the client lacks (up to the reply limits, else `more`) and wants every
+ * fact the server lacks, so a fresh device's small mailbox settles in one round trip.
+ *
  * One new fact on either side settles in a single request: the client sends facts it knows the
  * server lacks (`optimisticPush`) with the root summary, the server pushes a sole surplus fact it
  * can name from the fingerprints (`soleSurplus`), and every reply carries the server's root so
@@ -518,8 +528,12 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
       })
 
       while (rounds < maxRounds) {
-        // ---- one pass, starting from the root summary ----
-        summaries.push(local.ids.summary(''))
+        // ---- one pass, starting from the root ----
+        // A small set sends its ids themselves as the root range (a v3 `ids` range at prefix ''),
+        // so the server answers with everything either side lacks in one round trip; a larger
+        // set starts from the root summary and descends.
+        if (local.ids.count('') <= ROOT_ID_LIST_MAX) lists.push({ prefix: '', ids: local.ids.ids('') })
+        else summaries.push(local.ids.summary(''))
         let passRounds = 0, progress = 0, more = false, exchanged = false
         while (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length > 0 && rounds < maxRounds) {
           local.signal?.throwIfAborted()

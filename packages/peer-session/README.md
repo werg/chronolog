@@ -42,6 +42,7 @@ The wire format is binary CBOR (`application/vnd.chronolog.sync-v3+cbor`) with r
 - **Continuation:** a reply that held back facts or ranges is marked `more`, and the client starts another pass from the root.
 - **Rejection reporting:** replies carry `accepted`, `rejected` (fact ids with codes) and `casRejected` (CAS hashes with codes). Retryable refusals are re-sent with backoff (`maxRetries`, `retryDelayMs`); permanent ones are reported in the result.
 - **Optimistic push:** facts authored since the last completed round ride in the first request beside the root summary, the server pushes a sole surplus fact it can name from the fingerprints, and every reply carries the server's root. One new fact on either side settles in one round trip.
+- **Small sets list their ids:** a set of at most 512 ids opens each pass with its id list (a v3 `ids` range at the root) instead of the root summary, so the host answers with everything missing in one round trip; larger sets keep the summary path.
 
 `link.pendingDelivery` counts facts this session authored that the link has not yet delivered to its host. A fact is added when it is authored and removed when a completed round pushed it or the host refused it, so the count stays above zero while the host is unreachable. `link.onPendingDelivery(count => ...)` reports every change; use it to detect the first write the device could not deliver. Facts delivered only to peers count until a round completes.
 
