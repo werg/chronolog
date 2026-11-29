@@ -117,15 +117,16 @@ describe('snapshotTrust: administrators', () => {
     expect(victim.snapshotProvisional).toBe(false)
     expect(victim.snapshotTrusted).toBe(true)
     expect(victim.status.snapshot).toBe('trusted')
-    // Administrator trust permits reads, but a cache without a history computation cannot invent
-    // provenance. It becomes exportable once its exact signed inputs have arrived.
+    // Administrator trust permits reads. Even once exact signed inputs arrive, exporting a fresh
+    // own seal must wait for an audit so it does not discard the original trust dependency.
     expect(await victim.exportMaterializedSnapshot()).toBeNull()
     await victim.mergeFacts({ ...facts, casNodes: [], retentions: [] })
-    expect(await victim.exportMaterializedSnapshot()).not.toBeNull()
+    expect(await victim.exportMaterializedSnapshot()).toBeNull()
     expect(victim.snapshotTrusted).toBe(true) // no settlement replay ran
     expect(await victim.auditSnapshot()).toBe('confirmed')
     expect(victim.snapshotTrusted).toBe(false)
     expect(victim.status.snapshot).toBeUndefined()
+    expect(await victim.exportMaterializedSnapshot()).not.toBeNull()
 
     // An administrator can forge state (including other authors' content) — the trade-off; the audit detects it.
     const forged = await bundle(a, false)

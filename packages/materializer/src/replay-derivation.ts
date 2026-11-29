@@ -10,7 +10,7 @@ import {
   putDerivationNode, readBlobDag,
   type CasNode, type CasPartition, type ChronologDerivationNode,
 } from '@chronolog/records'
-import { TopicKernel, compareInputOrder, combineHistoryDigests, computeStateRoot, type KernelOperationInput } from './kernel.js'
+import { TopicKernel, compareInputOrder, combineHistoryDigests, computePartitionRoots, computeStateRoot, type KernelOperationInput } from './kernel.js'
 import { verifyBranchInitialState, type BranchInitialState } from './branch-bootstrap.js'
 import { executionCovered, hydrateExecutionRead } from './execution-state.js'
 import { extendReplayHistory, putReplayHistory, readReplayHistory, readReplayHistoryHeaders, type ReplayHistoryHeader, type ReplayHistorySource } from './history.js'
@@ -543,6 +543,22 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
     format: 'chronolog-replay-context/v1', scope,
     evidence: options.evidence ?? base?.context.evidence ?? [],
     pinnedFrontier: options.pinnedFrontier === undefined ? base?.context.pinnedFrontier ?? null : options.pinnedFrontier,
+  }
+  // A verified computation already represents this exact state and admission context. Reusing it
+  // keeps repeated exports stable, without growing an empty base chain or requiring old op bodies.
+  if (base !== undefined && verifiedInputs.length === 0 && equalBytes(encodeRecord(context), encodeRecord(base.context))) {
+    const roots = computePartitionRoots(base.cache.topics, genesis.privateLog, base.cache.executionState)
+    const partitions = Object.fromEntries([...new Set([...Object.keys(roots), ...Object.keys(base.cache.historyDigests)])].sort().map(id => [id, {
+      stateRoot: roots[id] ?? null, historyDigest: base.cache.historyDigests[id] ?? null,
+    }]))
+    const covered = new Set(base.cache.frontierOpIds)
+    return {
+      derivation: base.computation, historyRef: base.historyRef,
+      cache: base.cache, snapshot: base.cache, partitions, opIds: base.cache.frontierOpIds,
+      inclusions: orderedHeaders(base.headers, []).filter(header => covered.has(header.opId)).map(header => ({
+        opId: header.opId, author: header.author, authorTimestampMs: header.authorTimestampMs,
+      })),
+    }
   }
   const tracked = new ReplayCas(options.cas)
   const result = (base === undefined ? await reuseMaterialized(genesis, verifiedInputs, context, tracked, options.materialized, options.branchInitialState) : null)

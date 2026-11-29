@@ -75,6 +75,46 @@ async function evaluate(cas: ContentAddressedStore, computation: ComputationResu
 }
 
 describe('composed replay checkpoints', () => {
+  it('reuses an unchanged verified base without signatures, replay or new CAS nodes', async () => {
+    const f = await fixture()
+    const a = await f.op(1)
+    const first = await f.compile([a])
+    await removeSignedBody(f.cas, first, bytesToHex(a.opId))
+    f.signed.clear()
+    const hashes = f.cas.listKnownHashes()
+    const deferred: KernelOperationInput = { opId: a.opId, get core(): OperationCore { throw new Error('prefix core was read') } }
+    let current = first
+    for (let i = 0; i < 3; i++) {
+      current = await createReplayCheckpoint({
+        genesis: f.genesis, cas: f.cas, inputs: [deferred], base: base(current),
+        signedOperation: async () => { throw new Error('prefix signature was requested') },
+      })
+      expect(current).toEqual(first)
+    }
+    expect(f.cas.listKnownHashes()).toEqual(hashes)
+  })
+
+  it('keeps changed evidence and pinned frontiers distinct even without new operations', async () => {
+    const f = await fixture()
+    const a = await f.op(1)
+    const first = await f.compile([a])
+    const evidence = [{ kind: 'test-context', payload: null, data: null }]
+    const changed = await createReplayCheckpoint({
+      genesis: f.genesis, cas: f.cas, inputs: [], signedOperation: f.signedOperation, base: base(first), evidence,
+    })
+    expect(changed.derivation.drvRef).not.toBe(first.derivation.drvRef)
+    expect(changed.cache).toEqual(first.cache)
+    expect(await f.compile([], base(changed))).toEqual(changed)
+    const pinned = await createReplayCheckpoint({
+      genesis: f.genesis, cas: f.cas, inputs: [], signedOperation: f.signedOperation, base: base(first),
+      pinnedFrontier: { closedThroughMs: 1n, stateRoot: first.cache.stateRoot, historyDigest: first.cache.historyDigest, includedOpIds: first.opIds },
+    })
+    expect(pinned.derivation.drvRef).not.toBe(first.derivation.drvRef)
+    expect(pinned.derivation.drvRef).not.toBe(changed.derivation.drvRef)
+    expect(pinned.cache).toEqual(first.cache)
+    expect(await f.compile([], base(pinned))).toEqual(pinned)
+  })
+
   it('extends a verified state and shared history without reading compacted prefix signatures or cores', async () => {
     const f = await fixture()
     const a = await f.op(1), b = await f.op(2)
@@ -209,7 +249,7 @@ describe('composed replay checkpoints', () => {
     const cut = await createReplayCheckpoint({ genesis: f.genesis, cas: f.cas, inputs: [], signedOperation: f.signedOperation, base: base(first), throughMs: 1n })
     expect(cut.derivation).toEqual((await f.compile([a])).derivation)
     let current = cut
-    for (let i = 0; i < 65; i++) current = await f.compile([], base(current))
+    for (let i = 0; i < 65; i++) current = await f.compile([await f.op(3 + i)], base(current))
     await expect(evaluate(f.cas, current.derivation)).rejects.toThrow('REPLAY_BASE_DEPTH_LIMIT')
     const drv = decodeDerivationNode((await f.cas.get(parseCasRef(current.derivation.drvRef)))!.bytes)
     const boundary = decodeRecord<{ computation: ComputationResult }>((await f.cas.get(parseCasRef(drv.inputs.base!)))!.bytes).computation
