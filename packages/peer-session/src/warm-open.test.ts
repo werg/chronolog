@@ -256,3 +256,54 @@ describe('warm open reads keys, not history', () => {
     expect(second.reads.filter(factKey)).toEqual([])
   })
 })
+
+describe('warm open lists what did not fold', () => {
+  it('lists the same number of store keys whatever the history length (fact packs)', async () => {
+    const [a, b] = await Promise.all([member(), member()])
+    const created = await createLogGenesis({
+      creator: { publicKey: a.identity.publicKey, wrapKey: a.wrap.publicKey, reader: true, writer: true, administrator: true },
+      members: [{ publicKey: b.identity.publicKey, wrapKey: b.wrap.publicKey, reader: true, writer: true }],
+      privateLog: true,
+      imports: { 'app/counter': COUNTER },
+      topics: { counter: { module: 'app/counter', initialState: null } },
+    })
+    const fold = { high: 16, keep: 4, pack: 8 }
+    const open = async (store: BytesStore, who: typeof a): Promise<ApplicationSession> => {
+      const session = await createApplicationSession({
+        device: await openApplicationDevice({ store, create: true, managedSigner: who.identity, managedWrapKey: who.wrap }),
+        genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, created.epoch0Key!]]), fold,
+      })
+      closes.push(() => session.close())
+      return session
+    }
+    const listedAfter = async (n: number): Promise<{ listed: number; reads: number }> => {
+      const storeA = new MemoryBytesStore()
+      const sa = await open(storeA, a)
+      const sb = await open(new MemoryBytesStore(), b)
+      for (let i = 0; i < n; i++) {
+        const op = await sa.submit({ visibility: 'encrypted', updates: [{ topic: 'counter', input: { v: i } }], authorTimestampMs: BigInt(1_000 + i) })
+        expect((await op.materialized()).outcome).toBe('accepted')
+        if (i % 32 === 31 || i === n - 1) {
+          // B retains A's ops, so they settle and can pack.
+          await sb.mergeFacts(await sa.exportFacts())
+          const retentions = await sb.retainMany(sb.unreceiptedOpIdsByAuthor(a.identity.publicKey, true).map(opId => ({ opId })))
+          await sa.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions, evidence: [] })
+        }
+      }
+      const digest = sa.revision().digest
+      await sa.close()
+      await sb.close()
+      const { store, reads, listed } = recording(storeA)
+      const reopened = await open(store, a)
+      expect(reopened.revision().digest).toBe(digest)
+      expect(((await reopened.query('counter')).value as { n: number }).n).toBe(n)
+      await reopened.close()
+      return { listed: listed.length, reads: reads.length }
+    }
+    const small = await listedAfter(48)
+    const large = await listedAfter(240)
+    // Five times the history: at most one fold suffix plus one partial pack more keys listed.
+    expect(large.listed - small.listed).toBeLessThanOrEqual(fold.high + fold.pack)
+    expect(large.reads - small.reads).toBeLessThanOrEqual(fold.high + fold.pack)
+  })
+})
