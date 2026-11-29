@@ -55,6 +55,7 @@
  */
 import { HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS } from '@chronolog/protocol'
 import { KEYED_MAP_JS } from './keyed-map.js'
+import { REDUCERS_STATE_JS } from './reducers-state.js'
 
 export const STD_ADMISSION_SOURCE = `
 import { verifyEd25519, canonicalJson, sha256 } from 'chronolog:crypto';
@@ -76,6 +77,7 @@ const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 function isPlainMap(v) { return Boolean(v) && typeof v === 'object' && !Array.isArray(v); }
 
 ${KEYED_MAP_JS}
+${REDUCERS_STATE_JS}
 /**
  * Member records live in a bucketed keyed map (\`members: { [pk.slice(0, 2)]: { [pk]: record } }\`,
  * see the keyed-map helpers above), so admitting, checking or updating one member copies one
@@ -1758,24 +1760,11 @@ export const adminOnlyReducers = {
     if (!ctx.can('administrator')) return { ok: false, code: 'admin_required' };
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
-    const next = {
-      runtime: state.runtime,
-      imports: { ...(state.imports || {}) },
-      topics: { ...(state.topics || {}) },
-    };
-    if (input.imports && typeof input.imports === 'object') {
-      for (const [k, v] of Object.entries(input.imports)) {
-        if (v === null) delete next.imports[k];
-        else next.imports[k] = v;
-      }
-    }
-    if (input.topics && typeof input.topics === 'object') {
-      for (const [k, v] of Object.entries(input.topics)) {
-        if (v === null) delete next.topics[k];
-        else next.topics[k] = v;
-      }
-    }
-    return { ok: true, state: next, events: [{ topic: '$reducers.updated', payload: { author: tx.author } }] };
+    const res = reducersUpdate(state, input);
+    if (!res.ok) return res;
+    const events = [{ topic: '$reducers.updated', payload: { author: tx.author } }];
+    if (res.quarantined.length > 0) events.push({ topic: '$reducers.quarantined', payload: { author: tx.author, opIds: res.quarantined } });
+    return { ok: true, state: res.state, events };
   },
 };
 

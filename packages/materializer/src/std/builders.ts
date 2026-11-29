@@ -1,5 +1,8 @@
+import { REDUCERS_STATE_JS } from './reducers-state.js'
+
 export const STD_BUILDERS_SOURCE = `
 import { verifyEd25519, canonicalJson } from 'chronolog:crypto';
+${REDUCERS_STATE_JS}
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
@@ -64,6 +67,9 @@ export const attestedReducers = {
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
     const admin = isAdmin(ctx, tx.author);
+    if (!admin && reducersPolicyChange(state, input)) {
+      return { ok: false, code: 'admin_required', detail: 'Only administrators may change fuel policy, the unmetered allowlist or quarantines' };
+    }
     const buildersCfg = ctx.topic('$builders');
     const builders = buildersCfg && Array.isArray(buildersCfg.builders) ? buildersCfg.builders : [];
     const auditors = buildersCfg && Array.isArray(buildersCfg.auditors) ? buildersCfg.auditors : [];
@@ -136,28 +142,11 @@ export const attestedReducers = {
       }
     }
 
-    const next = {
-      runtime: state.runtime,
-      imports: { ...(state.imports || {}) },
-      topics: { ...(state.topics || {}) },
-    };
-    if (input.imports && typeof input.imports === 'object') {
-      for (const [k, v] of Object.entries(input.imports)) {
-        if (v === null) delete next.imports[k];
-        else next.imports[k] = v;
-      }
-    }
-    if (input.topics && typeof input.topics === 'object') {
-      for (const [k, v] of Object.entries(input.topics)) {
-        if (v === null) delete next.topics[k];
-        else next.topics[k] = v;
-      }
-    }
-    return {
-      ok: true,
-      state: next,
-      events: [{ topic: '$reducers.updated', payload: { author: tx.author, attested: !admin } }],
-    };
+    const res = reducersUpdate(state, input);
+    if (!res.ok) return res;
+    const events = [{ topic: '$reducers.updated', payload: { author: tx.author, attested: !admin } }];
+    if (res.quarantined.length > 0) events.push({ topic: '$reducers.quarantined', payload: { author: tx.author, opIds: res.quarantined } });
+    return { ok: true, state: res.state, events };
   },
 };
 `.trimStart()

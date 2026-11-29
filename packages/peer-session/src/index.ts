@@ -68,9 +68,11 @@ export {
   normalizeJsonValue,
   DEFAULT_RUNTIME_MANIFEST,
   DEFAULT_GENESIS_LIMITS,
+  FUEL_POLICY_VERSION,
 } from '@chronolog/protocol'
 export type {
   EventPayload,
+  FuelPolicy,
   LogGenesis,
   JsonValue,
   OperationAssumption,

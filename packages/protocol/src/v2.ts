@@ -111,7 +111,27 @@ export interface TopicBinding {
    * the binding reveals which topics share a key group but never a group's label or members.
    */
   readonly group?: string
+  /**
+   * Fuel policy of every invocation of this binding (`reduce`, `query`, `authorize`, `verify`,
+   * `admit`, ...): one budget per top-level invocation, shared by its nested queries and host
+   * bridges. Omitted means `'inherit'` (metered at genesis `limits.maxFuel`). `unmetered` applies
+   * only when the binding's resolved module hash is on `$reducers.unmetered` (or is a standard
+   * module); otherwise the binding runs metered at the inherited budget.
+   */
+  readonly fuel?: FuelPolicy
 }
+
+/** Version of the `$reducers` fuel-policy schema (`fuelPolicy`, `unmetered`, bindings' `fuel`, `quarantined`). */
+export const FUEL_POLICY_VERSION = 1
+/** Per-binding fuel policy (`$reducers.topics[t].fuel`). */
+export type FuelPolicy =
+  | 'inherit'
+  | { readonly mode: 'metered'; readonly max: number }
+  | { readonly mode: 'unmetered' }
+/** Most module hashes `$reducers.unmetered` may list. */
+export const MAX_UNMETERED_MODULES = 1024
+/** Most operation ids `$reducers.quarantined` may list. */
+export const MAX_QUARANTINED_OPS = 4096
 
 /** The log's default key group id. Every other key group id is an opaque lowercase 64-hex string. */
 export const DEFAULT_KEY_GROUP = 'default'
@@ -140,6 +160,18 @@ export interface ReducersConfig {
   readonly runtime: RuntimeManifest
   readonly imports: Readonly<Record<string, string>>
   readonly topics: Readonly<Record<string, TopicBinding>>
+  /** Fuel-policy schema version (`FUEL_POLICY_VERSION`); omitted means 1. */
+  readonly fuelPolicy?: number
+  /**
+   * Module and package hashes (`cas:sha256-<hex>`, strictly ascending) whose bindings may run
+   * unmetered. Standard modules are on it implicitly. Edited by administrators only.
+   */
+  readonly unmetered?: readonly string[]
+  /**
+   * Operation ids (64-hex, strictly ascending) an administrator quarantined: when the kernel reaches
+   * one, it records the outcome `rejected` / `quarantined` without evaluating it.
+   */
+  readonly quarantined?: readonly string[]
 }
 
 export interface GenesisLimits {
@@ -347,8 +379,13 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
   protocolInvariant(norm !== null && typeof norm === 'object' && !Array.isArray(norm), 'SCHEMA_INVALID', '$reducers must be an object')
   const obj = norm as Record<string, JsonValue>
   for (const k of Object.keys(obj)) {
-    protocolInvariant(k === 'runtime' || k === 'imports' || k === 'topics', 'SCHEMA_INVALID', `Unknown $reducers key: ${k}`)
+    protocolInvariant(REDUCERS_KEYS.has(k), 'SCHEMA_INVALID', `Unknown $reducers key: ${k}`)
   }
+  if (obj.fuelPolicy !== undefined) {
+    protocolInvariant(obj.fuelPolicy === FUEL_POLICY_VERSION, 'SCHEMA_INVALID', 'Unsupported $reducers.fuelPolicy version')
+  }
+  const unmetered = obj.unmetered === undefined ? undefined : ascendingStrings(obj.unmetered, CAS_REF_PATTERN, MAX_UNMETERED_MODULES, '$reducers.unmetered')
+  const quarantined = obj.quarantined === undefined ? undefined : ascendingStrings(obj.quarantined, HEX32, MAX_QUARANTINED_OPS, '$reducers.quarantined')
   const runtime = obj.runtime
   protocolInvariant(runtime !== null && typeof runtime === 'object' && !Array.isArray(runtime), 'SCHEMA_INVALID', '$reducers.runtime must be an object')
   const rtObj = runtime as Record<string, JsonValue>
@@ -376,7 +413,7 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
     protocolInvariant(rawBinding !== null && typeof rawBinding === 'object' && !Array.isArray(rawBinding), 'SCHEMA_INVALID', `Invalid topic binding: ${topicName}`)
     const b = rawBinding as Record<string, JsonValue>
     for (const k of Object.keys(b)) {
-      protocolInvariant(k === 'module' || k === 'export' || k === 'config' || k === 'group', 'SCHEMA_INVALID', `Unknown topic binding key ${k} for ${topicName}`)
+      protocolInvariant(k === 'module' || k === 'export' || k === 'config' || k === 'group' || k === 'fuel', 'SCHEMA_INVALID', `Unknown topic binding key ${k} for ${topicName}`)
     }
     protocolInvariant(
       typeof b.module === 'string' && (Object.hasOwn(imports, b.module) || /^cas:sha256-[0-9a-f]{64}$/u.test(b.module)),
@@ -390,14 +427,54 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
       protocolInvariant(typeof b.group === 'string' && HEX32.test(b.group), 'SCHEMA_INVALID', `Invalid key group for ${topicName}`)
       protocolInvariant(!isControlTopic(topicName), 'SCHEMA_INVALID', `Control topic ${topicName} cannot bind a key group`)
     }
+    const fuel = b.fuel === undefined ? undefined : parseFuelPolicy(b.fuel, topicName)
     defineOwnProp(topics, topicName, {
       module: b.module,
       ...(b.export === undefined ? {} : { export: b.export }),
       ...(b.config === undefined ? {} : { config: b.config }),
       ...(b.group === undefined ? {} : { group: b.group }),
+      ...(fuel === undefined ? {} : { fuel }),
     })
   }
-  return { runtime: { js: rtObj.js, builtins }, imports, topics }
+  return {
+    runtime: { js: rtObj.js, builtins },
+    imports,
+    topics,
+    ...(obj.fuelPolicy === undefined ? {} : { fuelPolicy: FUEL_POLICY_VERSION }),
+    ...(unmetered === undefined ? {} : { unmetered }),
+    ...(quarantined === undefined ? {} : { quarantined }),
+  }
+}
+
+const REDUCERS_KEYS: ReadonlySet<string> = new Set(['runtime', 'imports', 'topics', 'fuelPolicy', 'unmetered', 'quarantined'])
+const CAS_REF_PATTERN = /^cas:sha256-[0-9a-f]{64}$/u
+
+/** A strictly ascending (hence duplicate-free) list of at most `max` strings matching `pattern`. */
+function ascendingStrings(value: JsonValue, pattern: RegExp, max: number, what: string): readonly string[] {
+  protocolInvariant(Array.isArray(value) && value.length <= max, 'SCHEMA_INVALID', `${what} must be an array of at most ${String(max)} entries`)
+  const list = value as readonly JsonValue[]
+  for (let i = 0; i < list.length; i++) {
+    const v = list[i]
+    protocolInvariant(typeof v === 'string' && pattern.test(v), 'SCHEMA_INVALID', `Invalid ${what} entry`)
+    protocolInvariant(i === 0 || (list[i - 1] as string) < v, 'SCHEMA_INVALID', `${what} must be strictly ascending`)
+  }
+  return Object.freeze([...list as readonly string[]])
+}
+
+function parseFuelPolicy(raw: JsonValue, topicName: string): FuelPolicy {
+  if (raw === 'inherit') return 'inherit'
+  protocolInvariant(raw !== null && typeof raw === 'object' && !Array.isArray(raw), 'SCHEMA_INVALID', `Invalid fuel policy for ${topicName}`)
+  const f = raw as Record<string, JsonValue>
+  if (f.mode === 'unmetered') {
+    protocolInvariant(Object.keys(f).length === 1, 'SCHEMA_INVALID', `Invalid fuel policy for ${topicName}`)
+    return { mode: 'unmetered' }
+  }
+  protocolInvariant(
+    f.mode === 'metered' && Object.keys(f).length === 2 && typeof f.max === 'number' && Number.isSafeInteger(f.max) && f.max > 0,
+    'SCHEMA_INVALID',
+    `Invalid fuel policy for ${topicName}`,
+  )
+  return { mode: 'metered', max: f.max }
 }
 
 export function encodeLogGenesis(genesis: LogGenesis): Uint8Array {

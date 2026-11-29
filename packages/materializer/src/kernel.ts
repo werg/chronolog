@@ -28,6 +28,7 @@ import {
 } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import { jsonDigest } from './json-tree.js'
+import { resolveFuel } from './fuel-policy.js'
 import type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
 import {
@@ -1766,8 +1767,17 @@ export class TopicKernel {
       casPartition: call.casPartition,
       readOnly: call.readOnly,
       maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-      maxFuel: this.genesis.limits.maxFuel,
+      maxFuel: this.#budgetOf(config, binding),
     })
+  }
+
+  /**
+   * Fuel budget of one top-level invocation of `binding` (`fuel-policy.ts`), shared by everything
+   * the invocation calls.
+   */
+  #budgetOf(config: ReducersConfig, binding: TopicBindingConfig): number {
+    const fuel = resolveFuel(config, binding, this.genesis.limits.maxFuel)
+    return fuel.mode === 'metered' ? fuel.max : this.genesis.limits.maxFuel
   }
 
   /** Evaluate signed operation-level assumptions against the op's view; null when all hold. */
@@ -2089,7 +2099,7 @@ export class TopicKernel {
       casPartition,
       readOnly: true,
       maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-      maxFuel: this.genesis.limits.maxFuel,
+      maxFuel: this.#budgetOf(reducersConfig, binding),
       local: true,
     })
     if (!res.ok) {
@@ -2246,7 +2256,7 @@ export class TopicKernel {
         casPartition,
         readOnly: true,
         maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-        maxFuel: this.genesis.limits.maxFuel,
+        maxFuel: this.#budgetOf(reducersConfig, binding),
         local: true,
       })
       if (res.ok) out[topic] = res.value
@@ -2381,7 +2391,7 @@ export class TopicKernel {
           casPartition: 'public',
           readOnly: true,
           maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-          maxFuel: this.genesis.limits.maxFuel,
+          maxFuel: this.#budgetOf(reducersConfig, binding),
         })
         if (!res.ok || res.value === null || typeof res.value !== 'object' || Array.isArray(res.value)) return null
         return res.value as {

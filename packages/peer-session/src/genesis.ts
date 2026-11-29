@@ -20,14 +20,16 @@ import {
   DEFAULT_GENESIS_LIMITS,
   DEFAULT_RUNTIME_MANIFEST,
   encodeLogGenesis,
+  FUEL_POLICY_VERSION,
   genesisLogId,
   type LogGenesis,
   type GenesisLimits,
   type JsonValue,
   type RuntimeManifest,
+  type FuelPolicy,
   type TopicBinding,
 } from '@chronolog/protocol'
-import { STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
+import { STANDARD_MODULE_IMPORTS as STANDARD_IMPORT_REFS, STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
 
 /** One HPKE lockbox. Every box names its suite explicitly; a box never inherits an epoch's suite. */
 export interface EpochKeyBox {
@@ -124,8 +126,35 @@ export interface LogTopicSeed {
   readonly config?: JsonValue
   /** Opaque 64-hex key group whose encrypted ops alone may write this topic (private logs). */
   readonly group?: string
+  /** This binding's fuel policy (`$reducers.topics[t].fuel`); overrides the `fuel` preset. */
+  readonly fuel?: FuelPolicy
   readonly initialState?: JsonValue
 }
+
+/**
+ * Fuel defaults for a new log (`CreateLogGenesisOptions.fuel`):
+ * - `'metered'` (the default): every binding inherits genesis `limits.maxFuel`;
+ * - `'trusted'`: the standard control bindings (`$admission`, `$keys`, `$reducers`, `$seals`,
+ *   `$publications`, `$mounts`, `$builders`) run unmetered (as native jets where one exists), every
+ *   module and package this genesis pins (`imports`, `privateImports`, `packages`, `bundle`) is put
+ *   on `$reducers.unmetered`, and application topics bound to them run unmetered; any other code
+ *   (added later, or referenced by a direct hash) stays metered. Unmetered code keeps the
+ *   deterministic memory and stack limits; a local watchdog stops a replica that hangs in it.
+ * The object form sets each part explicitly.
+ */
+export type GenesisFuelDefaults =
+  | 'metered'
+  | 'trusted'
+  | {
+      /** Policy of the standard control bindings. Default `'inherit'`. */
+      readonly control?: FuelPolicy
+      /** Policy of application topics whose module this genesis pins. Default `'inherit'`. */
+      readonly application?: FuelPolicy
+      /** Put every module and package this genesis pins on `$reducers.unmetered`. Default false. */
+      readonly allowOwnCode?: boolean
+      /** Further module or package hashes (`cas:sha256-<hex>`) to put on `$reducers.unmetered`. */
+      readonly unmetered?: readonly string[]
+    }
 
 function keysPolicyRecord(policy: KeysPolicy | undefined): JsonValue {
   return {
@@ -214,6 +243,8 @@ export interface CreateLogGenesisOptions {
   /** Optional initial on-log `$keys.policy` (minSuite, paddingBucketBytes, hideEnvelopeAuthor, rotateOnRemove, maxOpsPerEpoch). */
   readonly keysPolicy?: KeysPolicy
   readonly runtime?: RuntimeManifest
+  /** Fuel defaults (`GenesisFuelDefaults`); `'metered'` when omitted. */
+  readonly fuel?: GenesisFuelDefaults
   /** Genesis limits; omitted fields take `DEFAULT_GENESIS_LIMITS`. */
   readonly limits?: Partial<GenesisLimits>
   readonly salt?: Uint8Array
@@ -254,6 +285,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
   for (const [spec, src] of Object.entries(STANDARD_MODULE_SOURCES)) {
     pinSource(spec, src, 'public')
   }
+  const standardSpecs = new Set(Object.keys(imports))
   if (options.imports !== undefined) {
     for (const [spec, src] of Object.entries(options.imports)) {
       pinSource(spec, src, 'public')
@@ -402,10 +434,24 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     }
   }
 
+  const fuel = fuelDefaultsOf(options.fuel)
+  // Code this genesis pins: every import that is not a standard module of the same hash.
+  const ownRefs = new Set(Object.entries(imports).filter(([spec, ref]) => !standardSpecs.has(spec) || STANDARD_IMPORT_REFS[spec] !== ref).map(([, ref]) => ref))
+  const unmetered = new Set(fuel.unmetered)
+  if (fuel.allowOwnCode) for (const ref of ownRefs) unmetered.add(ref)
+  for (const [topicName, binding] of Object.entries(topicBindings)) {
+    const explicit = topicName.startsWith('$') ? undefined : options.topics?.[topicName]?.fuel
+    const ref = imports[binding.module] ?? binding.module
+    const policy = explicit ?? (topicName.startsWith('$') ? fuel.control : ownRefs.has(ref) ? fuel.application : 'inherit')
+    if (policy !== 'inherit') topicBindings[topicName] = { ...binding, fuel: policy }
+  }
+  const fuelPolicyUsed = unmetered.size > 0 || Object.values(topicBindings).some(b => b.fuel !== undefined)
   initialTopics.$reducers = {
     runtime: runtime as unknown as JsonValue,
     imports,
     topics: topicBindings as unknown as JsonValue,
+    ...(fuelPolicyUsed ? { fuelPolicy: FUEL_POLICY_VERSION } : {}),
+    ...(unmetered.size > 0 ? { unmetered: [...unmetered].sort() } : {}),
   }
 
   const salt = options.salt ?? crypto.getRandomValues(new Uint8Array(16))
@@ -451,4 +497,10 @@ export function createRegistryGenesis(options: {
       packages: { module: 'chronolog/registry', export: 'packageRegistry' },
     },
   })
+}
+
+function fuelDefaultsOf(fuel: GenesisFuelDefaults | undefined): { readonly control: FuelPolicy; readonly application: FuelPolicy; readonly allowOwnCode: boolean; readonly unmetered: readonly string[] } {
+  if (fuel === undefined || fuel === 'metered') return { control: 'inherit', application: 'inherit', allowOwnCode: false, unmetered: [] }
+  if (fuel === 'trusted') return { control: { mode: 'unmetered' }, application: { mode: 'unmetered' }, allowOwnCode: true, unmetered: [] }
+  return { control: fuel.control ?? 'inherit', application: fuel.application ?? 'inherit', allowOwnCode: fuel.allowOwnCode === true, unmetered: fuel.unmetered ?? [] }
 }
