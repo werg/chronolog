@@ -87,6 +87,12 @@ When multiple local endpoints or runs share one signing identity, attach `stream
 
 ## Packaging
 
+The standalone archive bundles the canonical codec, the shared strict signature
+verifier, and the resolved-rule helpers. It contains no operation or branch codecs,
+storage runtime, or external runtime dependencies. Declarations for payloads and
+resolved rules ship with the public entry and are checked by an isolated TypeScript
+consumer.
+
 ```sh
 pnpm package:signals
 pnpm test:signals-package

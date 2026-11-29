@@ -32,19 +32,27 @@ try {
   const tree = JSON.parse(execNpmSync(['ls', '--all', '--json'], { cwd: directory, encoding: 'utf8' }));
   assert.deepEqual(Object.keys(tree.dependencies), ['@chronolog/signals']);
   assert.deepEqual(tree.dependencies['@chronolog/signals'].dependencies ?? {}, {});
-  assert.deepEqual((await readdir(installed)).sort(), ['README.md', 'index.d.ts', 'index.mjs', 'package.json', 'payload.d.ts', 'provenance.json']);
+  assert.deepEqual((await readdir(installed)).sort(), ['README.md', 'index.d.ts', 'index.mjs', 'package.json', 'payload.d.ts', 'provenance.json', 'rules.d.ts']);
   const provenance = JSON.parse(await readFile(join(installed, 'provenance.json'), 'utf8'));
   assert.equal(provenance.format, 'chronolog-signals-package/v1');
   assert.match(provenance.source, /^[0-9a-f]{40}$/u);
   if (!values['allow-dirty']) assert.equal(provenance.dirty, false, 'Use a clean-source artifact for release qualification');
-  for (const name of ['index.mjs', 'index.d.ts', 'payload.d.ts', 'README.md', 'package.json']) {
+  for (const name of ['index.mjs', 'index.d.ts', 'payload.d.ts', 'rules.d.ts', 'README.md', 'package.json']) {
     assert.equal(hash(await readFile(join(installed, name))), provenance.sha256[name], `Artifact hash mismatch: ${name}`);
   }
   report.source = { commit: provenance.source, dirty: provenance.dirty, version: metadata.version };
   report.checks.push('offline install contains one dependency-free package and every content hash matches its source provenance');
 
   const runtime = `import assert from 'node:assert/strict';
-import { SignalChannel, generateSignalIdentity } from '@chronolog/signals';
+import { SignalChannel, generateSignalIdentity, firstMatchingSignalRule, signalRulesAllow, signalTopicMatches } from '@chronolog/signals';
+const rules = [{ topicPattern: 'cursor/private*', effect: 'deny' }, { topicPattern: 'cursor/*', effect: 'allow' }];
+assert.equal(signalTopicMatches('cursor/*', 'cursor/public'), true);
+assert.equal(signalTopicMatches('cursor/*', 'typing'), false);
+assert.equal(firstMatchingSignalRule(rules, 'cursor/private'), rules[0]);
+assert.equal(signalRulesAllow(rules, 'cursor/private'), false);
+assert.equal(signalRulesAllow(rules, 'cursor/public'), true);
+assert.equal(firstMatchingSignalRule(rules, 'typing'), null);
+assert.equal(signalRulesAllow(rules, 'typing'), false);
 const identity = await generateSignalIdentity();
 const receiver = new SignalChannel({ scope: 'isolated-artifact', identity: await generateSignalIdentity(), authorize: () => true });
 const sender = new SignalChannel({ scope: 'isolated-artifact', identity, authorize: () => true });
@@ -69,9 +77,16 @@ sender.close(); receiver.close();
   await writeFile(join(directory, 'consumer.mjs'), runtime);
   execFileSync(process.execPath, [join(directory, 'consumer.mjs')], { cwd: directory, stdio: 'inherit' });
   report.checks.push('ordinary Node ESM consumer verifies signed live delivery, FIFO, expiry metadata, idle cleanup and disconnected failure');
+  report.checks.push('installed rule helpers preserve first-match denial and unmatched-topic denial');
 
   await writeFile(join(directory, 'consumer.ts'), `import { SignalChannel, generateSignalIdentity,
+  firstMatchingSignalRule, signalRulesAllow, signalTopicMatches, type ResolvedSignalRule,
   type Signals, type SignalPayload, type EphemeralSignal, type SignalSendOptions, type SignalSubscribeOptions } from '@chronolog/signals';
+const rules: readonly ResolvedSignalRule[] = [{ topicPattern: 'preview/*', effect: 'allow', maxTtlMs: 1000, allowRelay: false }];
+const match: ResolvedSignalRule | null = firstMatchingSignalRule(rules, 'preview/cursor');
+const permitted: boolean = signalRulesAllow(rules, 'preview/cursor');
+const matched: boolean = signalTopicMatches('preview/*', 'preview/cursor');
+void [match, permitted, matched];
 const signalChannel = new SignalChannel({ scope: 'typed-artifact', identity: await generateSignalIdentity(),
   authorize: ({ scope, authorId, credential, topic }) => scope.length > 0 && authorId.length === 32 && credential === null && topic.length > 0 });
 const route = signalChannel.attachRoute({ trySend: async (frame, { signal }) => { signal.throwIfAborted(); void frame; return true; } });
@@ -100,7 +115,7 @@ void channel.subscribe({ mode: 'replay' });
   assert.equal(browserInputs.filter(path => path !== '<stdin>').length, 1);
   assert(browserInputs.some(path => path.endsWith('/node_modules/@chronolog/signals/index.mjs')));
   assert(Object.values(browser.metafile.outputs).every(value => value.imports.length === 0));
-  report.checks.push('installed browser entry bundles from the single ESM artifact without database, protocol, SQL, membership or native dependencies');
+  report.checks.push('installed browser entry bundles from the single ESM artifact without external, database, SQL, membership or native dependencies');
   report.passed = true;
 } catch (error) { report.error = error instanceof Error ? error.stack ?? error.message : String(error); throw error; }
 finally {

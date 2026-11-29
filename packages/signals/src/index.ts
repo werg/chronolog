@@ -1,5 +1,5 @@
 import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, type CborValue } from '@chronolog/canonical'
-import { verifyEd25519Sync } from '@chronolog/protocol'
+import { verifyEd25519Sync } from '@chronolog/protocol/primitives'
 import { assertSignalTopic, canonicalSignalPayload, type SignalPayload } from './payload.js'
 export { assertSignalTopic, canonicalSignalPayload, type SignalPayload } from './payload.js'
 export { firstMatchingSignalRule, signalRulesAllow, signalTopicMatches, type ResolvedSignalRule } from './rules.js'
