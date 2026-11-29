@@ -291,9 +291,13 @@ adopted snapshot frontier, or a late op before the first checkpoint) the kernel 
 `KERNEL_FRONTIER_REWIND`; a full replay requires the preceding signed operations. Execution maps
 load only the persistent trie paths a guard or operation actually reads. Local archive pages retain
 diagnostic outcomes and events, including each operation's original signed target; they are not
-reducer inputs and are omitted from wire checkpoints. The local materialized cache is version 4
-(binary format 5), and outcome pages use `chronolog-outcome-page/v2`; caches missing complete
-execution roots or signed targets are rejected. The sealed local cache's
+reducer inputs and are omitted from wire checkpoints. The local materialized cache is version 5
+(binary format 6), and outcome pages use `chronolog-outcome-page/v2`; caches missing complete
+execution roots, signed targets or valid retained-resource metadata are rejected. Local caches
+also retain input resource and read-dependency roots, so warm-open garbage collection preserves
+CAS data needed by later replay even when no current topic names it. These roots govern local
+availability only: they grant no authority and are empty in canonical frontier-only replay output.
+Their graphs remain lazy. The sealed local cache's
 coverage (covered op ids and envelope digests) is not hex-decoded or rehashed on a warm open (it
 is this device's own bundle), and each persist merges new ids into the previous sorted coverage
 (`CoverageTracker`) instead of re-sorting every id.
@@ -367,6 +371,25 @@ Their bytes are read on use: export (`exportFacts`, `exportFactsById`, now async
 evaluates them (`KernelOperationInput.load`), a decryption. A head is a function of the envelope
 bytes, so `fact-heads` never goes stale; a store written before it reads its envelopes once and
 writes the heads. Inspection, `operations.get`/`retry` and idempotency see held ops as stored.
+
+**Log keys only, and fact packs.** A device whose sealed local cache is listed under `v2/<logId>/`
+lists only that prefix: the CAS index is partial (`ContentAddressedStore.markPartial`), nodes are
+read from the store on first use, and GC, `deleteNodes` and full exports list the CAS keys once
+(`indexAll`). On private logs the envelopes of folded, settled encrypted ops move into immutable CAS
+fact packs of 256 ops (`chronolog-fact-pack/v1`, fold option `pack`) after each cache persist; one
+version-2 `fact-packs` index (86 bytes per envelope, with tables for authors, groups and original
+signed log targets) indexes them, and their `enc-env/` keys and in-memory entries go. Preserving
+the signed target keeps a followed parent's operation IDs out of the child's retry namespace.
+A warm open reads that record and lists unpacked facts, so the listing does not grow with packed
+history. Packed ops are not
+kernel inputs while the main kernel has folded them (`materialize(inputs, { folded })`): a rewind
+into packed history asks for the ops it replays, which are unpacked and stored under their own keys
+again until they fold again; a history policy, a provisional snapshot or a cache older than the packs
+makes every op an input (`unpackAll`). Lookups, exports, reconciliation (the packed digests are a
+sorted base of the private `FactIdSet`) and serving peers read packs on demand. Checkpoint, fork
+and audit enumeration includes packed inputs with lazy signed-body loads. A store written
+before packs migrates on its first open (its envelopes are read once). Local-pending own ops and
+public ops (inputs of the control kernel) stay individual.
 
 A store without a sealed local cache (a never-opened device) skips all of this: it reads the
 log's few keys and nothing else (`session.open.cold` counts it, `session.open.warm` the probe).
@@ -595,5 +618,5 @@ before ran at load ≈ 7–12, after at ≈ 3–5):
 | 1,000 | 19.6 ms | 8.8 ms | 9.8 ms | 6.1 ms |
 | 5,000 | 38.8 ms | 11.8 ms | 31.4 ms | 10.5 ms |
 
-What remains O(N) per write is the debounced local-cache persist (the full cache is re-encoded)
-and native Map copies; the folded frontier (next) bounds both by the suffix.
+The debounced local-cache persist still re-encodes the cache. Folding bounds active reducer
+replay, while persisted coverage, retained-resource roots and audit metadata can grow with history.

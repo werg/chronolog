@@ -290,14 +290,24 @@ console.log(`load average ${loadavg().map(x => x.toFixed(1)).join(' ')}`)
 try {
   for (const n of sizes) {
     const tb = performance.now()
-    const f = await cachedFixture(n)
+    let f = await cachedFixture(n)
     console.log(`N=${n} fixture built in ${((performance.now() - tb) / 1000).toFixed(1)}s, ${f.entries.length} store entries`)
+    {
+      // One open + close first: a store written by an older version migrates once (fact packs),
+      // so the measured opens are of a store this version wrote.
+      const tm = performance.now()
+      const store = new MemoryBytesStore()
+      await store.putAllIfEmpty(f.entries)
+      await (await openSession(store, f.a, f)).close()
+      f = { ...f, entries: await store.entries() }
+      console.log(`N=${n} first open + close (migration) ${((performance.now() - tm) / 1000).toFixed(1)}s, ${f.entries.length} store entries`)
+    }
     const row: Record<string, unknown> = { n, privateLog, loadavg: loadavg()[0] }
     for (const kind of storeKinds) {
       if (scenarios.has('reopen')) {
         const r = await timedReopen(f, kind, dir, false)
         row[`reopen.${kind}`] = r
-        console.log(`  reopen ${kind}: median ${r.medianMs.toFixed(0)} ms (first ${r.ms.toFixed(0)}), ${r.storeValues} values / ${(r.storeBytes / 1024).toFixed(0)} KiB read, first read ${r.firstReadMs.toFixed(0)} ms`)
+        console.log(`  reopen ${kind}: median ${r.medianMs.toFixed(0)} ms (first ${r.ms.toFixed(0)}), ${r.storeValues} values / ${(r.storeBytes / 1024).toFixed(0)} KiB read, ${r.counters['session.open.listed'] ?? 0} keys listed, first read ${r.firstReadMs.toFixed(0)} ms`)
       }
       if (scenarios.has('write')) {
         const r = await timedWrites(f, kind, dir)

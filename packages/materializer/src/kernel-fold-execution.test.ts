@@ -33,10 +33,14 @@ describe('folded explicit execution state', () => {
     }
     const input = { opId: operationIdDigest(core), core, verified: true }
     await source.materialize([input])
-    const cache = source.exportMaterializedCache()
+    const exported = source.exportMaterializedCache()
+    const unavailableResource = '8'.repeat(64)
+    const cache = { ...exported, retainedRoots: [...new Set([...exported.retainedRoots, unavailableResource])].sort() }
     const restored = new TopicKernel({ genesis, cas: new ContentAddressedStore({ store }) })
     try {
       expect(await restored.restoreMaterializedCache(cache, [input])).toBe(true)
+      expect(restored.gcRoots().has(unavailableResource)).toBe(true)
+      expect(await restored.cas.get(unavailableResource)).toBeNull()
       expect(await restored.query('metadata', null)).toEqual(genesis.initialTopics.metadata)
       await cas.deleteNodes([moduleHash], 'public')
       await expect(restored.query('x', null)).rejects.toBeInstanceOf(MissingDependencyError)
@@ -104,7 +108,7 @@ describe('folded explicit execution state', () => {
 
   it('requires complete execution roots and original signed targets in the current cache and archive formats', () => {
     const cache: KernelMaterializedCache = {
-      v: 4, logId: '1'.repeat(64), blindHostMode: false, topics: {}, executionState: {},
+      v: 5, logId: '1'.repeat(64), blindHostMode: false, topics: {}, executionState: {}, retainedRoots: [],
       historyDigest: '0'.repeat(64), historyDigests: {}, stateRoot: '2'.repeat(64),
       frontierOpIds: [], frontierMaxTimestampMs: 0n, orderOpIds: ['3'.repeat(64)],
       outcomes: [{
@@ -115,6 +119,9 @@ describe('folded explicit execution state', () => {
     expect(decodeMaterializedCache(encodeMaterializedCache(cache))).toEqual(cache)
     const page = { outcomes: cache.outcomes, groups: [null] }
     expect(decodeOutcomePage(encodeOutcomePage(page))).toEqual(page)
+    for (const retainedRoots of [undefined, null, {}, ['invalid'], ['5'.repeat(64), '5'.repeat(64)], ['6'.repeat(64), '5'.repeat(64)]]) {
+      expect(decodeMaterializedCache(encodeMaterializedCache({ ...cache, retainedRoots: retainedRoots as readonly string[] }))).toBeNull()
+    }
     for (const executionState of [undefined, null, [], { public: 'bad' }, { invalid: `cas:sha256-${'5'.repeat(64)}` }]) {
       expect(decodeMaterializedCache(encodeMaterializedCache({ ...cache, executionState: executionState as ExecutionState }))).toBeNull()
     }
@@ -123,7 +130,7 @@ describe('folded explicit execution state', () => {
     const noTarget = { ...cache, outcomes: cache.outcomes.map(outcome => ({ ...outcome, logId: undefined as unknown as string })) }
     expect(decodeMaterializedCache(encodeMaterializedCache(noTarget))).toBeNull()
     expect(decodeOutcomePage(encodeOutcomePage({ outcomes: noTarget.outcomes, groups: [null] }))).toBeNull()
-    const obsolete = encodeMaterializedCache(cache); obsolete[4] = 4
+    const obsolete = encodeMaterializedCache(cache); obsolete[4] = 5
     expect(decodeMaterializedCache(obsolete)).toBeNull()
   })
 })

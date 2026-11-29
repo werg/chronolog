@@ -28,9 +28,11 @@ export interface CreateApplicationSessionOptions<D extends ApplicationDefinition
    * load historical coverage and archived outcome metadata, without decoding old signed bodies. A late op that
    * sorts before folded history rewinds to the nearest fold checkpoint before it (one every
    * `checkpoint` folded ops, default 1024, stored in CAS) and replays from there; before the first
-   * checkpoint it replays every held op. Local only; never changes state or digests.
+   * checkpoint it replays every held op. Private logs: the envelopes of folded settled ops move
+   * into CAS fact packs of `pack` ops (default 256), so a warm open lists and reads none of them.
+   * Local only; never changes state or digests.
    */
-  readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number }
+  readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number; readonly pack?: number }
   /** Optional read-only untrusted HTTP CAS mirror URLs (GET <mirror>/cas/sha256-<hex>). */
   readonly casMirrors?: readonly string[]
 }

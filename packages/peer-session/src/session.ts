@@ -70,12 +70,13 @@ import { ApplicationContent } from './content.js'
 import type { ApplicationDevice } from './device.js'
 import { describeApplication, type ApplicationDefinition } from './definition.js'
 import type { FactIdSet } from './reconcile.js'
-import { standardModuleHashes } from './standard-modules.js'
+import { standardModuleHashes, standardModulesDigest } from './standard-modules.js'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
 import { createLogGenesis, type KeysPolicy } from './genesis.js'
 import { branchDataNodes } from './branch-cas.js'
 import { planBranchGroupRecipients } from './branch-recipients.js'
 import { decodeFactHeads, FACT_HEADS_KEY, FactStore } from './fact-store.js'
+import { FACT_PACK_OPS, FACT_PACKS_KEY } from './fact-packs.js'
 import { prewarmReducerSignatures } from './signature-prewarm.js'
 import { KeyGroups, opFields, type EffectiveKeysPolicy } from './key-groups.js'
 import { keyedMapEntries, keyedMapGet, type KeyedMap } from './keyed-map.js'
@@ -186,9 +187,11 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
    * load historical coverage and archived outcome metadata, without decoding old signed bodies. A late op that
    * sorts before folded history rewinds to the nearest fold checkpoint before it (one every
    * `checkpoint` folded ops, default 1024, stored in CAS) and replays from there; before the first
-   * checkpoint it replays every held op. Local only; never changes state or digests.
+   * checkpoint it replays every held op. Private logs: the envelopes of folded settled ops move
+   * into CAS fact packs of `pack` ops (default 256), so a warm open lists and reads none of them.
+   * Local only; never changes state or digests.
    */
-  readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number }
+  readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number; readonly pack?: number }
   /** Optional read-only untrusted HTTP CAS mirror URLs (GET <mirror>/cas/sha256-<hex>). */
   readonly casMirrors?: readonly string[]
   readonly release: () => void | Promise<void>
@@ -323,6 +326,13 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       identity: this.device.identity,
       storageId: this.device.storageId,
       maxOperations: options.maxOperations ?? 50_000,
+      // Folded settled envelopes move into CAS fact packs (private full replicas: public ops stay
+      // individual inputs of the control kernel).
+      ...(privateLog && !this.#blindHostMode ? {
+        packOps: options.fold?.pack ?? FACT_PACK_OPS,
+        putPack: (bytes: Uint8Array) => cas.put(bytes, [], 'private', { cache: false }),
+        getPack: async (hash: string) => (await cas.get(hash, 'private', { cache: false }))?.bytes ?? null,
+      } : {}),
     })
     this.#roster = new AdmissionRosterView(privateLog)
     this.#keyGroups = new KeyGroups({
@@ -394,7 +404,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       kernel: () => this.#kernel,
       replayCheckpoint: this.#replayCheckpoint,
       replayBase: () => this.genesis.privateLog ? this.#controlSnapshots.checkpointBase : this.#snapshots.checkpointBase,
-      inputs: () => this.#facts.kernelInputs(this.#blindHostMode),
+      inputs: () => this.#facts.allKernelInputs(this.#blindHostMode),
       retained: opId => this.#facts.isRetained(opId),
       addEvidence: (evidence, extra) => this.#facts.addEvidence(evidence, extra),
       mergeEvidence: evidence => this.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [], evidence }),
@@ -479,7 +489,22 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     // Warm open reads keys, not history: CAS nodes are indexed from their keys (read on first
     // use), and facts the sealed local cache folded are held from their keys too (see #hydrate).
     // A store that cannot list keys is scanned once with its values.
-    const stored = await readStoreKeysOrEntries(options.store)
+    // A device that has opened this log before (its sealed local cache is listed under the log's
+    // prefix) lists only the log's keys: CAS nodes stay unlisted and are read on first use
+    // (`markPartial`), so the listing does not grow with the CAS.
+    const knownLogId = options.genesis !== undefined
+      ? bytesToHex(genesisLogId(options.genesis instanceof Uint8Array ? options.genesis : encodeLogGenesis(options.genesis)))
+      : options.logId
+    let stored: readonly StoredItem[] | null = null
+    if (knownLogId !== undefined && options.store.keys !== undefined) {
+      const logKeys = await options.store.keys(`v2/${knownLogId}/`)
+      if (logKeys.includes(`v2/${knownLogId}/materialized-cache`)) {
+        stored = logKeys.map(key => ({ key }))
+        cas.markPartial()
+      }
+    }
+    stored ??= await readStoreKeysOrEntries(options.store)
+    perfCount('session.open.listed', stored.length)
     const logItems: StoredItem[] = []
     let discoveredGenesisKey: string | null = null
     for (const item of stored) {
@@ -496,10 +521,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       await cas.putManyVerified(options.casNodes)
     }
     // The audited standard modules are part of every replica; peers never ship them (sync v3).
-    const missingStandard = Object.values(STANDARD_MODULE_SOURCES)
-      .map(src => utf8(src))
-      .filter(bytes => !cas.hasSync(computeCasHash(bytes, []), 'public'))
-    for (const bytes of missingStandard) await cas.put(bytes, [], 'public')
+    // A marker key names the set seeded, so a warm open (CAS unlisted) need not probe each node.
+    const standardMarker = knownLogId === undefined ? null : `v2/${knownLogId}/standard-modules/${standardModulesDigest()}`
+    if (standardMarker === null || !stored.some(item => item.key === standardMarker)) {
+      const missingStandard = Object.values(STANDARD_MODULE_SOURCES)
+        .map(src => utf8(src))
+        .filter(bytes => !cas.hasSync(computeCasHash(bytes, []), 'public'))
+      for (const bytes of missingStandard) await cas.put(bytes, [], 'public')
+      if (standardMarker !== null) await options.store.put(standardMarker, new Uint8Array([1]), { durability: 'relaxed' })
+    }
 
     let genesisBytes: Uint8Array | null
     if (options.genesis !== undefined) {
@@ -886,9 +916,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       return
     }
     perfCount('session.open.warm')
+    const packsKey = `${prefix}${FACT_PACKS_KEY}`
     let heads = new Map<string, EnvelopeHead>()
-    for (const entry of await read(items.filter(i => i.key === cacheKey || i.key === headsKey).map(i => i.key))) {
+    for (const entry of await read(items.filter(i => i.key === cacheKey || i.key === headsKey || i.key === packsKey).map(i => i.key))) {
       if (entry.key === cacheKey) await this.#ingestStoreEntry(entry)
+      else if (entry.key === packsKey) this.#facts.adoptPacks(entry.value)
       else { try { heads = decodeFactHeads(entry.value) } catch { /* rebuilt below */ } }
     }
     const logIds = new Map<string, Uint8Array>([[this.logId, hexToBytes(this.logId)]])
@@ -912,8 +944,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const eager: string[] = []
     let headless = 0
     for (const { key } of items) {
-      if (!key.startsWith(prefix) || key === cacheKey || key === headsKey) continue
+      if (!key.startsWith(prefix) || key === cacheKey || key === headsKey || key === packsKey) continue
       const rest = key.slice(prefix.length)
+      if (rest.startsWith('standard-modules/')) continue
       if (rest.startsWith('public-op/')) {
         const opId = rest.slice('public-op/'.length)
         const held = covered.get(opId)
@@ -933,6 +966,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (headless > 0) {
       try { await this.#store.put(headsKey, this.#facts.factHeads(), { durability: 'relaxed' }) } catch { /* rebuilt next time */ }
     }
+
   }
 
   /** Index one persisted entry of this log; `source` tags facts a sibling tab wrote (FACTS_SOURCE_STORE). */
@@ -1023,7 +1057,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const delay = this.#snapshots.lastPersistedDigest === '' ? 0 : 1_500
     this.#cachePersistTimer = setTimeout(() => {
       this.#cachePersistTimer = undefined
-      void this.#serial(() => this.#snapshots.persistLocal(this.#lastLocalRevision.digest)).catch(() => undefined)
+      void this.#serial(() => this.#persistLocal()).catch(() => undefined)
     }, delay)
     this.#cachePersistTimer.unref?.()
   }
@@ -1032,7 +1066,37 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   flushMaterializedCache(): Promise<void> {
     if (this.#closed) return Promise.resolve()
     if (this.#cachePersistTimer !== undefined) { clearTimeout(this.#cachePersistTimer); this.#cachePersistTimer = undefined }
-    return this.#serial(() => this.#snapshots.persistLocal(this.#lastLocalRevision.digest))
+    return this.#serial(() => this.#persistLocal())
+  }
+
+  /** Archive position below which folded ops were considered for fact packs (see `#packFolded`). */
+  #packedThrough: number | null = null
+
+  /** Persist the sealed local cache, then pack the envelopes it folded. */
+  async #persistLocal(): Promise<void> {
+    // Packed ops a rewind put back into the suffix are stored individually again first, so the
+    // cache persisted next finds every suffix op under its own key on the next open.
+    await this.#facts.storeUnpacked()
+    await this.#snapshots.persistLocal(this.#lastLocalRevision.digest)
+    await this.#packFolded()
+  }
+
+  /** False while packed ops are inputs again (`#rematerializeNow`): packing waits. */
+  #packedMode = true
+
+  /**
+   * Move the envelopes of folded settled ops into CAS fact packs (`FactStore.packFolded`), a
+   * pack at a time as the fold grows. The first pass after open starts at the packed count (all
+   * of history for a store written before packs: the one-time migration).
+   */
+  async #packFolded(): Promise<void> {
+    if (this.#closed || !this.#packedMode || !this.genesis.privateLog || this.#blindHostMode) return
+    const archived = this.#kernel.archivedCount
+    this.#packedThrough ??= Math.min(archived, this.#facts.packHashes.length * this.#facts.packOps)
+    if (this.#packedThrough > archived) this.#packedThrough = archived
+    await this.#facts.dropRefolded(opId => this.#kernel.hasFrontierOp(opId))
+    if (archived - this.#packedThrough < this.#facts.packOps) return
+    this.#packedThrough += await this.#facts.packFolded(this.#kernel.archivedOpIds(this.#packedThrough))
   }
 
   // ---- observers ----
@@ -1135,7 +1199,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     await this.#flushPendingMaterialization()
     if (this.#controlSnapshots.trusted) return this.#auditControlSnapshot()
     if (!this.#snapshots.trusted) return 'none'
-    const job = this.#snapshots.auditJob(this.#facts.kernelInputs(this.#blindHostMode))
+    const job = this.#snapshots.auditJob(this.#facts.allKernelInputs(this.#blindHostMode))
     if (job === null) return 'incomplete'
     const verifier = await this.#snapshots.replayProvisional(job)
     if (verifier === null) return 'incomplete'
@@ -1345,7 +1409,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
     try {
       await this.#controlSnapshots.restorePending()
-      const { control, all: allByOpId, rewrapped } = await this.#kernels.admitHistory({
+      const { control, all: heldInputs, rewrapped } = await this.#kernels.admitHistory({
         logId: this.logId,
         facts: this.#facts,
         keyGroups: this.#keyGroups,
@@ -1357,29 +1421,58 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         onControlReset: () => this.#controlSnapshots.controlReset(),
       })
       const decision = this.#admission.decision
-      const eligibleLocal = [...allByOpId].filter(([opId]) => !decision.excludedOpIds.has(opId)).map(([, input]) => input)
+      // Packed ops (fact packs) are not inputs while the main kernel has folded them all and every
+      // op is eligible: the kernel is told they are held (`folded`) and asks for the few a rewind
+      // replays. Otherwise (a history policy, a provisional snapshot to settle, a cache older than
+      // the packs) every op is an input again.
+      let allByOpId = heldInputs
+      let eligibleLocal = [...allByOpId].filter(([opId]) => !decision.excludedOpIds.has(opId)).map(([, input]) => input)
+      const lastPacked = this.#facts.lastPackedOpId
+      let packedFolded = lastPacked === null
+      // Every op is an input again (packed ones unpacked): a kernel that replays them all.
+      const everyOp = (): void => {
+        if (packedFolded && lastPacked !== null) this.#facts.unpackAll()
+        packedFolded = false
+        allByOpId = this.#facts.kernelInputs(this.#blindHostMode)
+        eligibleLocal = [...allByOpId].filter(([opId]) => !decision.excludedOpIds.has(opId)).map(([, input]) => input)
+      }
 
       if (await this.#kernels.ensureSqlite(control.topic('$reducers'), control.topic('$mounts')) && this.#kernels.sqliteDriver !== undefined) {
         this.#kernels.replace(this.#kernels.newKernel())
       }
       // Snapshot bundles (host-cached, peer-supplied, checkpoint) and the sealed local cache.
       await this.#snapshots.beforeMaterialize(allByOpId, eligibleLocal)
+      // Packed ops (fact packs) are not inputs while the main kernel has folded every one of them
+      // or holds it again unpacked (a rewind replayed it), and every op is eligible: the kernel
+      // is told they are held (`folded`) and asks for those a rewind replays. Otherwise (a history
+      // policy, a provisional snapshot to settle, a cache older than the packs) every op is an
+      // input again.
+      if (lastPacked !== null) {
+        packedFolded = decision.excludedOpIds.size === 0 && decision.closedThroughMs === null && !this.#snapshots.provisional &&
+          (this.#kernel.hasFrontierOp(lastPacked) || this.#facts.isUnpackedOp(lastPacked))
+        if (!packedFolded) { packedFolded = true; everyOp() }
+      }
+      this.#packedMode = packedFolded
+      const folded = lastPacked === null || !packedFolded ? undefined : { folded: (opId: string) => this.#facts.packedInput(opId) }
 
       let localResult: Awaited<ReturnType<TopicKernel['materialize']>>
       try {
-        localResult = await this.#kernel.materialize(eligibleLocal)
+        localResult = await this.#kernel.materialize(eligibleLocal, folded)
       } catch (error) {
         if (!(error instanceof Error) || error.message !== 'KERNEL_FRONTIER_REWIND') throw error
         // An op sorts before state folded into a snapshot frontier: drop the frontier and replay
         // every op this replica holds (deterministic order wins over bootstrap speed).
         this.#kernels.replace(this.#kernels.newKernel())
+        everyOp()
         localResult = await this.#kernel.materialize(eligibleLocal)
       }
+      const foldedNow = this.#kernel.frontierOrderLength > 0 ? folded : undefined
       if (localResult.pendingDependencies.length > 0 && this.#casApi.hasMirrors) {
-        if (await this.#casApi.pullMissingFromMirrors(this.missingCasDependencies()) > 0) localResult = await this.#kernel.materialize(eligibleLocal)
+        if (await this.#casApi.pullMissingFromMirrors(this.missingCasDependencies()) > 0) localResult = await this.#kernel.materialize(eligibleLocal, foldedNow)
       }
       if (await this.#kernels.needsRebuild(this.#kernel.topic('$reducers'))) {
         const nextKernel = this.#kernels.newKernel()
+        everyOp()
         localResult = await nextKernel.materialize(eligibleLocal)
         this.#kernels.replace(nextKernel)
       }
@@ -1601,7 +1694,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       if (!(error instanceof Error) || error.message !== 'TIME_TRAVEL_BEFORE_FRONTIER') throw error
       // The target is in folded history: replay every held op on a temporary unfolded kernel.
       const excluded = this.#admission.decision.excludedOpIds
-      const held = this.#facts.kernelInputs(this.#blindHostMode)
+      const held = this.#facts.allKernelInputs(this.#blindHostMode)
       // A checkpoint-only replica may hold complete current state without the earlier signed
       // facts. It cannot reconstruct a historical view from a partial prefix.
       if (this.#kernel.exportMaterializedCache({ suffix: false }).frontierOpIds.some(opId => !held.has(opId) || excluded.has(opId))) throw error
@@ -1694,11 +1787,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       check(drv.profile === 'chronolog-replay-v1' && typeof drv.inputs.history === 'string', 'BRANCH_HISTORY_INVALID')
       for (const input of await readReplayHistory(this.cas, drv.inputs.history)) history.set(bytesToHex(input.opId), input)
     }
-    for (const [id, input] of this.#facts.kernelInputs(false)) {
+    for (const id of this.#facts.allKernelInputs(false).keys()) {
       const signed = await this.#facts.signedOperation(id)
       check(signed !== null, `BRANCH_OPERATION_UNAVAILABLE:${id}`)
       const verified = await verifySignedOperation(signed)
-      history.set(id, { ...input, ...verified, signed, ...(verified.core.encryptionContext ?? {}) })
+      history.set(id, { ...verified, signed, ...(verified.core.encryptionContext ?? {}) })
     }
     return [...history.values()].sort((a, b) => compareOperationOrder({ ...a.core, opId: a.opId }, { ...b.core, opId: b.opId }))
   }
@@ -1711,7 +1804,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       check(!this.#snapshots.provisional && !this.#controlSnapshots.provisional && this.#kernel.pendingDependencies.length === 0 && this.#facts.undecryptedCount === 0, 'CHECKPOINT_SOURCE_INCOMPLETE')
       const current = this.#kernel.snapshot()
       const checkpoint = await this.#replayCheckpoint({
-        scope: 'state', inputs: [...this.#facts.kernelInputs(false).values()], materialized: this.#kernel,
+        scope: 'state', inputs: [...this.#facts.allKernelInputs(false).values()], materialized: this.#kernel,
         ...(this.#snapshots.checkpointBase === null ? {} : { base: this.#snapshots.checkpointBase }),
       })
       check(checkpoint.snapshot.stateRoot === current.stateRoot && checkpoint.snapshot.historyDigest === current.historyDigest, 'CHECKPOINT_SOURCE_REPLAY_MISMATCH')
@@ -1729,7 +1822,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       check(options.expectedStateRoot === undefined || snapshot.stateRoot === options.expectedStateRoot, 'BRANCH_SOURCE_CHANGED')
       const mode = options.mode ?? 'closed'
       const checkpoint = await this.#replayCheckpoint({
-        scope: 'state', inputs: [...this.#facts.kernelInputs(false).values()], materialized: this.#kernel,
+        scope: 'state', inputs: [...this.#facts.allKernelInputs(false).values()], materialized: this.#kernel,
         ...(this.#snapshots.checkpointBase === null ? {} : { base: this.#snapshots.checkpointBase }),
       })
       check(checkpoint.snapshot.stateRoot === snapshot.stateRoot && checkpoint.snapshot.historyDigest === snapshot.historyDigest, 'BRANCH_SOURCE_REPLAY_MISMATCH')
@@ -2425,7 +2518,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     await this.#flushPendingMaterialization()
     return this.#serial(async () => {
       if (this.#materializeDirty) await this.#rematerialize()
-      const roots = new Set<string>(standardModuleHashes())
+      const roots = new Set<string>([...standardModuleHashes(), ...this.#facts.packHashes])
       for (const root of this.#kernels.gcRoots()) roots.add(root)
       for (const base of [this.#snapshots.replayBase, this.#controlSnapshots.replayBase]) {
         if (base !== null) { roots.add(parseCasRef(base.drvRef)); roots.add(parseCasRef(base.outputRef)) }
@@ -2462,7 +2555,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       try { await this.#settlingControl } catch { /* ignore on close */ }
       try { await this.#tail } catch { /* ignore on close */ }
       if (!this.#closed) {
-        try { await this.#snapshots.persistLocal(this.#lastLocalRevision.digest) } catch { /* ignore on close */ }
+        try { await this.#persistLocal() } catch { /* ignore on close */ }
       }
       await Promise.all([this.#snapshots.pendingBundleWrites, this.#controlSnapshots.pendingBundleWrites])
       this.#visibilityCleanup?.()

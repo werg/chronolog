@@ -181,6 +181,7 @@ export async function runEphemeralHostedSession<T>(
     // before tracking started, so every public op here is new.
     newPublicOps.push(...(await session.exportFactsById('public', [...touched.public])).publicOps)
 
+    await session.cas.indexAll()
     for (const hash of session.cas.listKnownHashes('public')) {
       if (hydratedPubHashes.has(hash)) continue
       const bytes = await session.cas.getRaw(hash, 'public')

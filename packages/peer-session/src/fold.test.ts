@@ -175,7 +175,7 @@ describe('folded frontier (session)', () => {
     const store = new MemoryBytesStore()
     const openChild = async (): Promise<ApplicationSession> => createApplicationSession({
       device: await openApplicationDevice({ store, create: true, managedSigner: a.identity, managedWrapKey: a.wrap }),
-      genesis: fork.genesisBytes, casNodes: fork.casNodes, fold: FOLD,
+      genesis: fork.genesisBytes, casNodes: fork.casNodes, fold: { ...FOLD, pack: 1 },
       ...(fork.epoch0Key === undefined ? {} : { epochKeys: new Map([[0, fork.epoch0Key]]) }),
     })
     const child = await openChild()
@@ -191,6 +191,7 @@ describe('folded frontier (session)', () => {
     const cached = await openSnapshotBundle(persisted!, child.logId, privateLog, () => undefined, { ownStore: true })
     expect(cached).not.toBeNull()
     expect(cached!.cache.archivedCount).toBeGreaterThan(0)
+    if (privateLog) expect(await store.get(`v2/${child.logId}/fact-packs`)).not.toBeNull()
     expect(await loadOutcomeArchive(child.cas, cached!.cache)).not.toBeNull()
     await child.close()
     const warm = await openChild()
@@ -198,6 +199,14 @@ describe('folded frontier (session)', () => {
       expect(warm.materializedCacheHits).toBe(1)
       expect(await warm.opOutcome(followed.id)).toBe('accepted')
       expect(await warm.operations.get('same-local-name')).toBeNull()
+      if (privateLog) {
+        const checkpoint = await warm.checkpoint()
+        expect(checkpoint.opIds).toHaveLength(36)
+        expect(checkpoint.opIds).toContain(followed.id)
+        const next = await warm.fork({ topics: ['kv'] })
+        expect(inspectBranch(next.genesis).sourceCheckpoint?.historyRef).toBe(checkpoint.historyRef)
+        expect(await warm.opOutcome(followed.id)).toBe('accepted')
+      }
       const local = await warm.command('set', { key: 'local', value: 3 }, { operationId: 'same-local-name', authorTimestampMs: 5000n })
       expect((await local.materialized()).outcome).toBe('accepted')
       expect(local.id).not.toBe(followed.id)

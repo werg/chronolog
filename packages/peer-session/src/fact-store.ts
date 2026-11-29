@@ -40,6 +40,7 @@ import {
 } from '@chronolog/authority'
 import type { KernelOperationInput, KernelOperationOrder } from '@chronolog/materializer'
 import { FactIdSet } from './reconcile.js'
+import { decodeFactPack, encodeFactPack, FACT_PACK_OPS, FACT_PACKS_KEY, PackedFacts, type PackedEnvelope } from './fact-packs.js'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
 import type { RetentionEvidence } from './operation.js'
 import type {
@@ -57,6 +58,11 @@ import type {
 const MAX_RETENTION_ITEMS = 4096
 const HEX32 = /^[0-9a-f]{64}$/u
 
+function compareAuthor(a: Uint8Array, b: Uint8Array): number {
+  for (let i = 0; i < a.length && i < b.length; i++) if (a[i] !== b[i]) return a[i]! - b[i]!
+  return a.length - b.length
+}
+
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
@@ -68,7 +74,8 @@ class FactMap<V> extends Map<string, V> {
   #source: string | undefined
   constructor(readonly ids: FactIdSet, readonly onAdd: (key: string, source: string | undefined) => void, readonly onChange: (key: string, value: V | undefined) => void = () => undefined) { super() }
   override set(key: string, value: V): this {
-    if (this.ids !== undefined && !super.has(key)) { this.ids.add(key); this.onAdd(key, this.#source) }
+    // An id already held as packed (an envelope unpacked for a replay) is not news.
+    if (this.ids !== undefined && !super.has(key) && this.ids.add(key)) this.onAdd(key, this.#source)
     this.onChange(key, value)
     return super.set(key, value)
   }
@@ -193,6 +200,12 @@ export interface FactStoreOptions {
   readonly identity: SigningIdentity
   readonly storageId: string
   readonly maxOperations: number
+  /** Ops per fact pack (default `FACT_PACK_OPS`). */
+  readonly packOps?: number
+  /** Store an immutable fact-pack node (CAS, private partition); returns its hash. */
+  readonly putPack?: (bytes: Uint8Array) => Promise<string>
+  /** Read a fact-pack node's bytes, or null. */
+  readonly getPack?: (hash: string) => Promise<Uint8Array | null>
 }
 
 /** Result of merging a batch of peer facts. */
@@ -257,8 +270,22 @@ export class FactStore {
    */
   #inputMaps: { readonly pub: ReadonlyMap<string, KernelOperationInput>; readonly full: ReadonlyMap<string, KernelOperationInput> } | null = null
   readonly #touched = new Set<string>()
+  /** Envelopes of folded settled ops moved into CAS packs (see fact-packs.ts). */
+  #packed = PackedFacts.empty()
+  /** Packed digests currently also held in `#envelopes` (unpacked for a replay). */
+  readonly #unpacked = new Set<string>()
+  readonly #packCache = new Map<string, Map<string, Uint8Array>>()
+  #lastPacked: { readonly opId: string; readonly ts: bigint; readonly author: Uint8Array } | null | undefined
+  readonly #putPack: ((bytes: Uint8Array) => Promise<string>) | undefined
+  readonly #getPack: ((hash: string) => Promise<Uint8Array | null>) | undefined
+
+  /** Ops per fact pack. */
+  readonly packOps: number
 
   constructor(options: FactStoreOptions) {
+    this.packOps = Math.max(1, Math.min(4096, options.packOps ?? FACT_PACK_OPS))
+    this.#putPack = options.putPack
+    this.#getPack = options.getPack
     this.#store = options.store
     this.#prefix = options.prefix
     this.#logId = options.logId
@@ -299,7 +326,9 @@ export class FactStore {
   }
 
   get publicOpCount(): number { return this.#publicOps.size }
-  get envelopeCount(): number { return this.#envelopes.size }
+  get envelopeCount(): number { return this.#envelopes.size + this.#packed.size - this.#unpacked.size }
+  /** Envelopes held in fact packs (see `packFolded`). */
+  get packedCount(): number { return this.#packed.size }
   get evidenceCount(): number { return this.#evidence.size }
   get localPendingCount(): number { return this.#localPending.size }
   get undecryptedCount(): number { return this.#undecrypted.size }
@@ -327,6 +356,7 @@ export class FactStore {
     }
     const pending = this.#localPending.get(opId)
     if (pending !== undefined) return { coreBytes: pending.signed.coreBytes.slice(), signature: pending.signed.signature.slice() }
+    if (this.#packed.holdsOp(opId)) this.#unpack(opId)
     for (const [digest, entry] of this.#envelopes) {
       if (entry.head.opId !== opId) continue
       if (entry.decrypted === undefined) {
@@ -345,6 +375,12 @@ export class FactStore {
     for (const entry of this.#envelopes.values()) {
       const body = await this.#stored(() => this.#envelopeBody(entry))
       if (body !== null) out.push(body.raw.slice())
+    }
+    for (let i = 0; i < this.#packed.size; i++) {
+      const digest = this.#packed.digestAt(i)
+      if (this.#envelopes.has(digest)) continue
+      const raw = await this.#packedRaw(digest)
+      if (raw !== null) out.push(raw.slice())
     }
     return out
   }
@@ -378,7 +414,7 @@ export class FactStore {
   /** Read a held envelope's bytes from the store when a warm open left them unread. */
   async #envelopeBody(entry: StoredEncryptedEnvelope): Promise<NonNullable<StoredEncryptedEnvelope['body']>> {
     if (entry.body !== null) return entry.body
-    const raw = await this.#store.get(`${this.#prefix}/enc-env/${entry.digest}`)
+    const raw = await this.#store.get(`${this.#prefix}/enc-env/${entry.digest}`) ?? await this.#packedRaw(entry.digest)
     check(raw !== null, 'FACT_NOT_STORED')
     check(bytesToHex(encryptedEnvelopeDigest(raw)) === entry.digest, 'FACT_STORE_CORRUPT')
     const envelope = decodeTrustedEncryptedEnvelope(raw)
@@ -397,9 +433,10 @@ export class FactStore {
   /** Envelope digests this replica holds for each op of `opIds` (several when an op was rewrapped). */
   envelopeDigestsOf(opIds: Iterable<string>): string[] {
     const wanted = new Set(opIds)
-    const out: string[] = []
-    for (const [digest, entry] of this.#envelopes) if (wanted.has(entry.head.opId)) out.push(digest)
-    return out.sort()
+    const out = new Set<string>()
+    for (const [digest, entry] of this.#envelopes) if (wanted.has(entry.head.opId)) out.add(digest)
+    if (this.#packed.size > 0) for (const opId of wanted) for (const i of this.#packed.recordsOf(opId)) out.add(this.#packed.digestAt(i))
+    return [...out].sort()
   }
 
   /** Accepted envelopes per `(group, epoch)` key `${group}\0${epoch}`. */
@@ -407,6 +444,11 @@ export class FactStore {
     const counts = new Map<string, number>()
     for (const entry of this.#envelopes.values()) {
       const key = `${entry.head.group}\0${entry.head.epoch}`
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
+    for (let i = 0; i < this.#packed.size; i++) {
+      if (this.#envelopes.has(this.#packed.digestAt(i))) continue
+      const key = `${this.#packed.groupAt(i)}\0${this.#packed.epochAt(i)}`
       counts.set(key, (counts.get(key) ?? 0) + 1)
     }
     return counts
@@ -425,13 +467,15 @@ export class FactStore {
         const order = dec === undefined ? this.#deferred.get(enc.digest) : undefined
         if (order !== undefined && enc.head.opId === refId && order.authorTimestampMs + 1n > floor) floor = order.authorTimestampMs + 1n
       }
+      for (const i of this.#packed.recordsOf(refId)) if (this.#packed.timestampAt(i) + 1n > floor) floor = this.#packed.timestampAt(i) + 1n
     }
     return floor
   }
 
   /** Op id of an op this identity authored with `(visibility, operationId)`, if any. */
   ownOpId(visibility: OperationVisibility, operationId: string): string | undefined {
-    return this.#ownOpsByIdempotencyKey.get(`${visibility}\0${operationId}`)
+    return this.#ownOpsByIdempotencyKey.get(`${visibility}\0${operationId}`) ??
+      (visibility === 'encrypted' && this.#packed.size > 0 ? this.#packed.ownOpId(this.#logId, this.#identity.publicKey, operationId) : undefined)
   }
 
   /** Locate an op by op id, envelope digest or (own) operation id. */
@@ -478,12 +522,28 @@ export class FactStore {
     const pend = this.#localPending.get(idOrOperationId)
     if (pend !== undefined) return { opId: idOrOperationId, core: pend.core }
     for (const [k, v] of this.#localPending) if (v.core.operationId === idOrOperationId) return { opId: k, core: v.core }
-    return null
+    return this.#lookupPacked(idOrOperationId)
+  }
+
+  /** A packed op by op id, envelope digest or own operation id: its index fields (core unread). */
+  #lookupPacked(id: string): { readonly opId: string; readonly core: null; readonly deferred: { readonly order: KernelOperationOrder; readonly operationId: string } } | null {
+    if (this.#packed.size === 0) return null
+    let i = this.#packed.recordsOf(id)[0] ?? this.#packed.recordOfDigest(id)
+    if (i < 0) {
+      const own = this.#packed.ownOpId(this.#logId, this.#identity.publicKey, id)
+      i = own === undefined ? -1 : this.#packed.recordsOf(own)[0] ?? -1
+    }
+    if (i < 0) return null
+    return { opId: this.#packed.opIdAt(i), core: null, deferred: { order: this.#packedOrder(i), operationId: this.#packed.operationIdAt(i) } }
+  }
+
+  #packedOrder(i: number): KernelOperationOrder {
+    return { logId: this.#packed.logIdAt(i), authorTimestampMs: this.#packed.timestampAt(i), author: this.#packed.authorAt(i), visibility: 'encrypted' }
   }
 
   /** True when this replica durably holds the op (as a public op or inside an encrypted envelope). */
   holdsOp(opId: string): boolean {
-    return this.#publicOps.has(opId) || this.#envelopes.holdsOp(opId)
+    return this.#publicOps.has(opId) || this.#envelopes.holdsOp(opId) || this.#packed.holdsOp(opId)
   }
 
   /** Retention receipts other members signed for `opId` (this device's own excluded). */
@@ -508,6 +568,9 @@ export class FactStore {
         const env = this.#envelopes.get(id)
         const body = env === undefined ? null : await this.#stored(() => this.#envelopeBody(env))
         if (env !== undefined && body !== null) ops.push({ ts: env.decrypted?.core.authorTimestampMs ?? this.#deferred.get(id)?.authorTimestampMs ?? LAST, raw: body.raw })
+        const packed = env === undefined ? this.#packed.recordOfDigest(id) : -1
+        const raw = packed < 0 ? null : await this.#packedRaw(id)
+        if (raw !== null) ops.push({ ts: this.#packed.timestampAt(packed), raw })
         continue
       }
       const op = this.#publicOps.get(id)
@@ -541,6 +604,12 @@ export class FactStore {
         if (raw === undefined || bytesToHex(raw) !== author) continue
         const opId = env.head.opId
         if (this.#retentions.get(opId)?.get(self) === undefined) ids.push(opId)
+      }
+      const seen = new Set<string>()
+      for (let i = 0; i < this.#packed.size; i++) {
+        if (this.#unpacked.has(this.#packed.digestAt(i)) || bytesToHex(this.#packed.authorAt(i)) !== author) continue
+        const opId = this.#packed.opIdAt(i)
+        if (!seen.has(opId) && this.#retentions.get(opId)?.get(self) === undefined) { seen.add(opId); ids.push(opId) }
       }
     }
     return ids
@@ -591,7 +660,7 @@ export class FactStore {
     return out
   }
 
-  /** Kernel inputs of every public op plus (unless `publicOnly`) every decrypted encrypted op. */
+  /** Live kernel inputs; folded packed facts are resolved only when a rewind needs them. */
   kernelInputs(publicOnly: boolean): ReadonlyMap<string, KernelOperationInput> {
     let maps = this.#inputMaps
     if (maps === null) {
@@ -614,6 +683,38 @@ export class FactStore {
     }
     this.#inputMaps = maps
     return publicOnly ? maps.pub : maps.full
+  }
+
+  /**
+   * Exact held history for checkpoints, audit, history admission and explicit exports. Packed
+   * inputs expose their immutable order without reading a pack or adding a live envelope entry;
+   * only loading a requested body unpacks it. Normal suffix materialization uses kernelInputs.
+   */
+  allKernelInputs(publicOnly: boolean): ReadonlyMap<string, KernelOperationInput> {
+    const held = this.kernelInputs(publicOnly)
+    if (publicOnly || this.#packed.size === 0) return held
+    const all = new Map(held)
+    for (let i = 0; i < this.#packed.size; i++) {
+      const opId = this.#packed.opIdAt(i)
+      if (all.has(opId)) continue
+      const order = this.#packedOrder(i), group = this.#packed.groupAt(i), epoch = this.#packed.epochAt(i)
+      let loaded: KernelOperationInput | undefined
+      all.set(opId, {
+        opId: hexToBytes(opId), order, verified: true,
+        get core(): OperationCore {
+          if (loaded === undefined) throw new Error('KERNEL_INPUT_NOT_LOADED')
+          return loaded.core
+        },
+        get group(): string { return loaded?.group ?? group },
+        get epoch(): number { return loaded?.epoch ?? epoch },
+        load: async () => {
+          loaded ??= this.packedInput(opId)
+          check(loaded !== undefined, 'FACT_NOT_STORED')
+          await loaded.load?.()
+        },
+      })
+    }
+    return all
   }
 
   #touch(opId: string): void { if (this.#inputMaps !== null) this.#touched.add(opId) }
@@ -702,6 +803,7 @@ export class FactStore {
    */
   holdStoredEnvelope(digest: string, head: EnvelopeHead, held: { readonly order: KernelOperationOrder; readonly operationId: string }): void {
     if (this.#envelopes.has(digest)) return
+    if (this.#packed.holdsDigest(digest)) this.#unpacked.add(digest)
     this.#envelopes.set(digest, { digest, head, body: null, fromStore: true })
     this.#deferred.set(digest, held.order)
     this.#touch(head.opId)
@@ -778,6 +880,208 @@ export class FactStore {
     return input
   }
 
+  // ---- fact packs ----
+
+  /** Adopt a `fact-packs` index record (own store or a sibling tab); a smaller index is ignored. */
+  adoptPacks(bytes: Uint8Array): boolean {
+    const next = PackedFacts.decode(bytes)
+    if (next.packs.length < this.#packed.packs.length) return false
+    this.#setPacked(next)
+    return true
+  }
+
+  #setPacked(next: PackedFacts): void {
+    this.#packed = next
+    this.#lastPacked = undefined
+    this.#privateIds.setBase(next.size === 0 ? null : { size: next.size, has: d => next.holdsDigest(d), sorted: () => next.sortedDigests() })
+    for (const digest of this.#envelopes.keys()) if (next.holdsDigest(digest)) this.#unpacked.add(digest)
+  }
+
+  /** CAS hashes of the fact-pack nodes (GC roots). */
+  get packHashes(): readonly string[] { return this.#packed.packs }
+
+  /** True when a packed op is held unpacked again (an input of the next pass). */
+  isUnpackedOp(opId: string): boolean {
+    const recs = this.#packed.recordsOf(opId)
+    return recs.length > 0 && recs.every(i => this.#unpacked.has(this.#packed.digestAt(i)))
+  }
+
+  /** True when the envelope `digest` is held in a fact pack. */
+  isPackedDigest(digest: string): boolean { return this.#packed.holdsDigest(digest) }
+
+  /** The packed op that sorts last (canonical order), or null without packs. */
+  get lastPackedOpId(): string | null {
+    if (this.#lastPacked === undefined) {
+      let best: { opId: string; ts: bigint; author: Uint8Array } | null = null
+      for (let i = 0; i < this.#packed.size; i++) {
+        const ts = this.#packed.timestampAt(i)
+        if (best !== null && ts < best.ts) continue
+        const author = this.#packed.authorAt(i), opId = this.#packed.opIdAt(i)
+        if (best === null || ts > best.ts) { best = { opId, ts, author }; continue }
+        const c = compareAuthor(author, best.author)
+        if (c > 0 || (c === 0 && opId > best.opId)) best = { opId, ts, author }
+      }
+      this.#lastPacked = best
+    }
+    return this.#lastPacked?.opId ?? null
+  }
+
+  /** Raw bytes of a packed envelope (re-reading the index once when a sibling tab packed it). */
+  async #packedRaw(digest: string): Promise<Uint8Array | null> {
+    let i = this.#packed.recordOfDigest(digest)
+    if (i < 0) {
+      const record = await this.#store.get(`${this.#prefix}/${FACT_PACKS_KEY}`)
+      if (record === null) return null
+      this.adoptPacks(record)
+      i = this.#packed.recordOfDigest(digest)
+      if (i < 0) return null
+    }
+    const hash = this.#packed.packAt(i)
+    let pack = this.#packCache.get(hash)
+    if (pack === undefined) {
+      const bytes = await this.#getPack?.(hash) ?? null
+      check(bytes !== null, 'FACT_PACK_NOT_STORED')
+      pack = decodeFactPack(bytes)
+      this.#packCache.set(hash, pack)
+      while (this.#packCache.size > 4) this.#packCache.delete(this.#packCache.keys().next().value!)
+    }
+    const raw = pack.get(digest)
+    check(raw !== undefined && bytesToHex(encryptedEnvelopeDigest(raw)) === digest, 'FACT_STORE_CORRUPT')
+    return raw
+  }
+
+  /** Hold a packed op's envelopes as deferred entries again (a replay below the fold needs it). */
+  #unpack(opId: string): void {
+    for (const i of this.#packed.recordsOf(opId)) {
+      const digest = this.#packed.digestAt(i)
+      if (this.#envelopes.has(digest)) continue
+      this.#unpacked.add(digest)
+      this.#trustedOpIds.add(opId) // verified before it was folded and packed
+      this.holdStoredEnvelope(digest, { opId, group: this.#packed.groupAt(i), epoch: this.#packed.epochAt(i) }, { order: this.#packedOrder(i), operationId: this.#packed.operationIdAt(i) })
+    }
+  }
+
+  /** Kernel input of a packed op (its envelope decrypts on `load()`), or undefined. */
+  packedInput(opId: string): KernelOperationInput | undefined {
+    if (!this.#packed.holdsOp(opId)) return undefined
+    this.#unpack(opId)
+    for (const i of this.#packed.recordsOf(opId)) this.#restore.add(this.#packed.digestAt(i))
+    return this.#envelopeInput(opId)
+  }
+
+  /** Packed envelopes a rewind put back into the suffix, to store under their own keys again. */
+  readonly #restore = new Set<string>()
+
+  /** Store the envelopes of packed ops back in the suffix under their own keys (see `packedInput`). */
+  async storeUnpacked(): Promise<void> {
+    const batch: BytesStoreEntry[] = []
+    for (const digest of [...this.#restore]) {
+      this.#restore.delete(digest)
+      if (!this.#envelopes.has(digest)) continue
+      const raw = await this.#packedRaw(digest)
+      if (raw !== null) batch.push({ key: `${this.#prefix}/enc-env/${digest}`, value: raw })
+    }
+    for (let i = 0; i < batch.length; i += 128) await writeBytesMany(this.#store, batch.slice(i, i + 128), { durability: 'relaxed' })
+  }
+
+  /** Unpack every packed op, so `kernelInputs` holds every op (a full replay, history admission). */
+  unpackAll(): void {
+    if (this.#unpacked.size >= this.#packed.size) return
+    for (let i = 0; i < this.#packed.size; i++) if (!this.#envelopes.has(this.#packed.digestAt(i))) this.#unpack(this.#packed.opIdAt(i))
+  }
+
+  /**
+   * Move the envelopes of folded ops (`opIds`, in canonical order) into fact packs of
+   * `FACT_PACK_OPS` ops: CAS pack nodes, then the index record, then the per-envelope store keys
+   * and in-memory entries are dropped. Only settled encrypted ops whose order fields are known
+   * pack (own `local-pending` ops and public ops stay). Ops already packed and unpacked for a
+   * replay are dropped from memory again. Returns how many of `opIds` are settled: those up to
+   * the last op of the last pack written (the rest are considered again next time).
+   */
+  async packFolded(opIds: readonly string[]): Promise<number> {
+    if (this.#putPack === undefined) return 0
+    const ready: PackedEnvelope[][] = [], readyOps: string[][] = [], repacked: string[] = []
+    let cur: PackedEnvelope[] = [], curOps: string[] = [], consumed = 0
+    for (let at = 0; at < opIds.length; at++) {
+      const opId = opIds[at]!
+      if (this.#packed.holdsOp(opId)) { repacked.push(opId); continue }
+      if (this.#publicOps.has(opId) || this.#localPending.has(opId)) continue
+      const digests = [...this.#envelopes.digestsOf(opId) ?? []]
+      if (digests.length === 0) continue
+      const envs: PackedEnvelope[] = []
+      for (const digest of digests) {
+        const entry = this.#envelopes.get(digest)!
+        const order = entry.decrypted?.core ?? this.#deferred.get(digest)
+        const operationId = entry.decrypted?.core.operationId ?? this.#deferredOperationIds.get(opId)
+        const body = order === undefined || operationId === undefined ? null : await this.#stored(() => this.#envelopeBody(entry))
+        if (order === undefined || operationId === undefined || body === null) break
+        envs.push({ opId, digest, logId: order.logId, authorTimestampMs: order.authorTimestampMs, author: order.author, group: entry.head.group, epoch: entry.head.epoch, operationId, raw: body.raw })
+      }
+      if (envs.length !== digests.length) continue
+      cur.push(...envs); curOps.push(opId)
+      if (curOps.length === this.packOps) { ready.push(cur); readyOps.push(curOps); cur = []; curOps = []; consumed = at + 1 }
+    }
+    if (ready.length > 0) {
+      const hashes: string[] = []
+      for (const pack of ready) hashes.push(await this.#putPack(encodeFactPack(pack)))
+      const next = this.#packed.with(hashes, ready)
+      await this.#store.put(`${this.#prefix}/${FACT_PACKS_KEY}`, next.encode(), { durability: 'strict' })
+      this.#setPacked(next)
+    }
+    const keys: string[] = []
+    for (const opId of [...readyOps.flat(), ...repacked]) {
+      for (const digest of [...this.#envelopes.digestsOf(opId) ?? []]) {
+        if (!this.#packed.holdsDigest(digest)) continue // a rewrapped envelope that arrived later stays held
+        keys.push(`${this.#prefix}/enc-env/${digest}`)
+        this.#dropHeld(digest)
+      }
+    }
+    if (keys.length > 0) {
+      if (this.#store.deleteMany !== undefined) await this.#store.deleteMany(keys)
+      else for (const key of keys) await this.#store.delete?.(key)
+    }
+    return consumed
+  }
+
+  /**
+   * Packed ops held unpacked (a rewind replayed them) that the kernel has folded again
+   * (`isFolded`) leave memory and their stored-back keys again.
+   */
+  async dropRefolded(isFolded: (opId: string) => boolean): Promise<void> {
+    if (this.#unpacked.size === 0) return
+    const keys: string[] = []
+    for (const digest of [...this.#unpacked]) {
+      const opId = this.#envelopes.get(digest)?.head.opId
+      if (opId === undefined) { this.#unpacked.delete(digest); continue }
+      if (!isFolded(opId)) continue
+      keys.push(`${this.#prefix}/enc-env/${digest}`)
+      this.#restore.delete(digest)
+      this.#dropHeld(digest)
+    }
+    if (keys.length === 0) return
+    if (this.#store.deleteMany !== undefined) await this.#store.deleteMany(keys)
+    else for (const key of keys) await this.#store.delete?.(key)
+  }
+
+  /** Drop the in-memory entry of an envelope held in a pack. */
+  #dropHeld(digest: string): void {
+    const entry = this.#envelopes.get(digest)
+    if (entry === undefined) return
+    const opId = entry.head.opId
+    const operationId = entry.decrypted?.core.operationId ?? this.#deferredOperationIds.get(opId)
+    this.#envelopes.delete(digest)
+    this.#unpacked.delete(digest)
+    this.#deferred.delete(digest)
+    this.#undecrypted.delete(digest)
+    if (this.#deferredByOp.get(opId) === digest) this.#deferredByOp.delete(opId)
+    if (this.#envelopes.holdsOp(opId)) return
+    this.#deferredInputs.delete(opId)
+    this.#kernelInputs.delete(opId)
+    this.#deferredOperationIds.delete(opId)
+    if (operationId !== undefined && this.#ownOperationIds.get(operationId) === opId) this.#ownOperationIds.delete(operationId)
+    if (operationId !== undefined && this.#ownOpsByIdempotencyKey.get(`encrypted\0${operationId}`) === opId) this.#ownOpsByIdempotencyKey.delete(`encrypted\0${operationId}`)
+  }
+
   // ---- trusted op ids ----
 
   trust(opIds: Iterable<string>): void { for (const id of opIds) this.#trustedOpIds.add(id) }
@@ -830,7 +1134,9 @@ export class FactStore {
   /** Key group named by a held envelope's header, or null when the envelope is unknown. */
   envelopeGroup(digest: string): string | null {
     const entry = this.#envelopes.get(digest)
-    return entry === undefined ? null : entry.head.group
+    if (entry !== undefined) return entry.head.group
+    const i = this.#packed.recordOfDigest(digest)
+    return i < 0 ? null : this.#packed.groupAt(i)
   }
 
   /** Own encrypted ops no remote member has retained yet. */
@@ -957,7 +1263,7 @@ export class FactStore {
     const stagedRetentions: RetentionEvidence[] = []
     const stagedEvidence: { readonly key: string; readonly ev: AdmissionEvidence }[] = []
     const seenNewEvidence = new Set<string>()
-    let projectedOpCount = this.#publicOps.size + this.#envelopes.size
+    let projectedOpCount = this.#publicOps.size + this.envelopeCount
 
     // Dedupe on the content-derived id before paying for signature verification, then verify
     // the batch concurrently (WebCrypto Ed25519 where the platform has it). Order is unchanged.
@@ -992,7 +1298,7 @@ export class FactStore {
 
     for (const raw of facts.encryptedEnvelopes ?? []) {
       const digest = bytesToHex(encryptedEnvelopeDigest(raw))
-      if (this.#envelopes.has(digest) || seenNewEnv.has(digest)) continue
+      if (this.#envelopes.has(digest) || seenNewEnv.has(digest) || this.#packed.holdsDigest(digest)) continue
       const envelope = decodeEncryptedEnvelope(raw)
       check(projectedOpCount < this.#maxOperations, 'SESSION_OPERATION_LIMIT')
       projectedOpCount++
@@ -1081,12 +1387,17 @@ export class FactStore {
       // The store key is the envelope digest this replica computed when it stored the bytes.
       const digest = rest.slice('enc-env/'.length)
       if (this.#envelopes.has(digest) || !HEX32.test(digest)) return false
+      if (this.#packed.holdsDigest(digest)) this.#unpacked.add(digest) // stored back by `storeUnpacked`
       try {
         const envelope = decodeTrustedEncryptedEnvelope(value)
         this.#envelopes.setFrom(digest, { digest, head: envelopeHead(envelope), body: { raw: value, envelope }, fromStore: true }, source)
         this.#undecrypted.add(digest)
         return true
       } catch { return false }
+    }
+    if (rest === FACT_PACKS_KEY) {
+      this.adoptPacks(value)
+      return false
     }
     if (rest.startsWith('local-pending/')) {
       const opId = rest.slice('local-pending/'.length)
@@ -1131,7 +1442,7 @@ export class FactStore {
   /** True when the fact a store key holds (below `v2/<logId>/`) is already in memory. */
   holdsStoreKey(rest: string): boolean {
     if (rest.startsWith('public-op/')) return this.#publicOps.has(rest.slice('public-op/'.length))
-    if (rest.startsWith('enc-env/')) return this.#envelopes.has(rest.slice('enc-env/'.length))
+    if (rest.startsWith('enc-env/')) return this.#envelopes.has(rest.slice('enc-env/'.length)) || this.#packed.holdsDigest(rest.slice('enc-env/'.length))
     if (rest.startsWith('local-pending/')) return this.#localPending.has(rest.slice('local-pending/'.length))
     if (rest.startsWith('evidence/')) return this.#evidence.has(rest.slice('evidence/'.length))
     return false

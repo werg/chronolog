@@ -301,7 +301,7 @@ export class SessionSnapshots {
     const kernel = own ?? this.#o.newKernel()
     try {
       if (own === null) {
-        const replay = await kernel.materialize([...this.#o.facts.kernelInputs(false).values()])
+        const replay = await kernel.materialize([...this.#o.facts.allKernelInputs(false).values()])
         if (replay.pendingDependencies.length > 0 || replay.stuck !== undefined) return false
       }
       const decision = await evaluateAdmission({
@@ -641,7 +641,7 @@ export class SessionSnapshots {
       ;({ cache, partitions, evidence, derivation } = attested)
       roots = new Set(attested.roots)
     } else {
-      const held = this.#o.facts.kernelInputs(this.#o.blindHostMode)
+      const held = this.#o.facts.allKernelInputs(this.#o.blindHostMode)
       if (base === null && kernel.exportMaterializedCache({ suffix: false }).frontierOpIds.some(id => !held.has(id))) return null
       const checkpoint = await this.#o.replayCheckpoint({
         inputs: [...held.values()], scope: 'state',

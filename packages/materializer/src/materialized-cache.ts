@@ -35,11 +35,16 @@ export interface KernelOperationOutcome {
  * locally for an exact restore. A wire snapshot carries an empty suffix (frontier only).
  */
 export interface KernelMaterializedCache {
-  readonly v: 4
+  readonly v: 5
   readonly logId: string
   readonly blindHostMode: boolean
   readonly topics: Readonly<Record<string, JsonValue>>
   readonly executionState: ExecutionState
+  /**
+   * Local availability roots of retained input resources and read dependencies. These do not
+   * enter reducer state or confer trust; canonical frontier-only replay outputs always use [].
+   */
+  readonly retainedRoots: readonly string[]
   /** Combined history digest: the commitment over `historyDigests` (CRDT contract §4). */
   readonly historyDigest: string
   /** Rolling history digest per partition (`public`, `default`, or an opaque key-group id). */
@@ -80,7 +85,7 @@ export interface OutcomePage {
 type OutcomeRow = [number, number, string, string, number, string | null, string | null, [number, string, JsonValue][]]
 
 const MAGIC = 0x434c4d43 // 'CLMC'
-const FORMAT = 5
+const FORMAT = 6
 
 const F_ENCRYPTED = 1
 const F_REJECTED = 2
@@ -102,6 +107,7 @@ export function encodeMaterializedCache(cache: KernelMaterializedCache): Uint8Ar
     blindHostMode: cache.blindHostMode,
     topics: cache.topics,
     executionState: cache.executionState,
+    retainedRoots: cache.retainedRoots,
     historyDigest: cache.historyDigest,
     historyDigests: cache.historyDigests,
     stateRoot: cache.stateRoot,
@@ -142,7 +148,7 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
     const text = new TextDecoder('utf-8', { fatal: true })
     const headerLen = view.getUint32(at); at += 4
     const header = JSON.parse(text.decode(bytes.subarray(at, at + headerLen))) as {
-      logId: string; blindHostMode: boolean; topics: Record<string, JsonValue>; executionState: ExecutionState
+      logId: string; blindHostMode: boolean; topics: Record<string, JsonValue>; executionState: ExecutionState; retainedRoots: string[]
       historyDigest: string; historyDigests: Record<string, string>; stateRoot: string; frontierMaxTimestampMs: string
       archive?: string[]; archivedCount?: number; authors: string[]; logIds: string[]
       checkpoints?: [string, number, string, string, string, string][]
@@ -151,6 +157,7 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
         Object.entries(header.executionState).some(([partition, ref]) =>
           (partition !== 'public' && partition !== 'default' && !/^[0-9a-f]{64}$/u.test(partition)) ||
           (header.blindHostMode && partition !== 'public') || typeof ref !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(ref))) return null
+    if (!validRetainedRoots(header.retainedRoots)) return null
     at += headerLen
     const readIds = (): string[] => {
       const count = view.getUint32(at); at += 4
@@ -177,11 +184,12 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
       checkpoints.push({ hash, pos, last: { authorTimestampMs: BigInt(ts), author, opId }, maxTs: BigInt(maxTs) })
     }
     return {
-      v: 4,
+      v: 5,
       logId: header.logId,
       blindHostMode: header.blindHostMode,
       topics: header.topics,
       executionState: header.executionState,
+      retainedRoots: header.retainedRoots,
       historyDigest: header.historyDigest,
       historyDigests: header.historyDigests,
       stateRoot: header.stateRoot,
@@ -195,6 +203,17 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
   } catch {
     return null
   }
+}
+
+/** Availability metadata is validated without loading its possibly private CAS graph. */
+export function validRetainedRoots(value: unknown): value is readonly string[] {
+  if (!Array.isArray(value)) return false
+  let previous = ''
+  for (const hash of value as readonly unknown[]) {
+    if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash) || hash <= previous) return false
+    previous = hash
+  }
+  return true
 }
 
 function tableIndex(values: string[]): (value: string) => number {

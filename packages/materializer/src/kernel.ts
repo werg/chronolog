@@ -41,7 +41,7 @@ import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
 import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
 import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
 import { ReducerStuckError, UNMETERED_FUEL } from './wasm-sandbox.js'
-import { decodeOutcomePage, encodeOutcomePage, type EmittedKernelEvent, type KernelMaterializedCache, type KernelOperationOutcome } from './materialized-cache.js'
+import { decodeOutcomePage, encodeOutcomePage, validRetainedRoots, type EmittedKernelEvent, type KernelMaterializedCache, type KernelOperationOutcome } from './materialized-cache.js'
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
 import {
   MissingDependencyError,
@@ -408,6 +408,15 @@ interface KernelMutableState {
   /** Rolling history digest per partition (see `partitionOfTopic`). */
   historyDigests: Map<string, string>
   stateRoot: string
+}
+
+export interface KernelMaterializeOptions {
+  /**
+   * The caller holds every folded op it leaves out of `inputs` (they stay eligible): the kernel
+   * then neither expects them among the inputs nor treats their absence as leaving the eligible
+   * set, and asks for the inputs of the ones a rewind to a fold checkpoint replays again.
+   */
+  readonly folded?: (opId: string) => KernelOperationInput | undefined
 }
 
 export interface KernelMaterializeResult {
@@ -984,6 +993,8 @@ export class TopicKernel {
   #historicalReducerRoots = new Set<string>()
   readonly #immutableInputRoots = new Set<string>()
   readonly #operationInputRoots = new Set<string>()
+  /** Availability pins restored from this device's cache; never an input to execution. */
+  #restoredRetainedRoots = new Set<string>()
   readonly #operationReadDependencies = new Map<string, readonly CasReadDependency[]>()
   #activeReadDependencies: Map<string, CasReadDependency> | null = null
   readonly #tracedCas: ContentAddressedStore
@@ -1273,6 +1284,11 @@ export class TopicKernel {
     return this.#outcomes
   }
 
+  /** Op ids of archived (folded) outcomes from position `from` on, in canonical order. */
+  archivedOpIds(from = 0): string[] {
+    return this.#archive.slice(Math.max(0, from)).map(o => o.opId)
+  }
+
   /** Number of archived (folded) outcomes, which precede `materializedOutcomes`. */
   get archivedCount(): number {
     return this.#archive.length
@@ -1309,11 +1325,18 @@ export class TopicKernel {
     return this.#frontierOpIds.has(opId)
   }
 
-  /** Collect all CAS root hashes reachable from current state + retained suffix snapshots + historical $reducers (for local GC). */
-  gcRoots(): Set<string> {
-    const roots = new Set<string>([...this.#historicalReducerRoots, ...this.#immutableInputRoots, ...this.#operationInputRoots])
+  /** Resources that retained signed inputs can need again after a rewind or an independent replay. */
+  #retainedRoots(): Set<string> {
+    const roots = new Set<string>([...this.#restoredRetainedRoots, ...this.#historicalReducerRoots, ...this.#operationInputRoots])
     for (const dependencies of this.#operationReadDependencies.values()) for (const dependency of dependencies) roots.add(dependency.hash)
     for (const dependency of this.#admissionReadDependencies) roots.add(dependency.hash)
+    return roots
+  }
+
+  /** Collect all CAS root hashes reachable from current state + retained suffix snapshots + historical $reducers (for local GC). */
+  gcRoots(): Set<string> {
+    const roots = this.#retainedRoots()
+    for (const root of this.#immutableInputRoots) roots.add(root)
     for (const ref of Object.values(this.#executionState)) roots.add(ref.slice(11))
     extractCasHashes(this.#topics, roots)
     for (const snap of this.#snapshots.values()) {
@@ -1449,7 +1472,7 @@ export class TopicKernel {
       const historyDigests = new Map(Object.entries(raw.historyDigests ?? {}))
       if (stateRoot !== raw.stateRoot || !validDigestMap(Object.fromEntries(historyDigests))) return null
       if (!await this.#loadCacheBase({
-        v: 4, logId: this.logIdHex, blindHostMode: this.blindHostMode, topics, executionState: raw.executionState,
+        v: 5, logId: this.logIdHex, blindHostMode: this.blindHostMode, topics, executionState: raw.executionState, retainedRoots: [],
         stateRoot, historyDigests: Object.fromEntries(historyDigests), historyDigest: combineHistoryDigests(historyDigests),
         frontierOpIds: [], frontierMaxTimestampMs: cp.maxTs, orderOpIds: [], outcomes: [],
       })) return null
@@ -1507,11 +1530,12 @@ export class TopicKernel {
     let maxTs = this.#frontierMaxTimestampMs
     if (!includeSuffix) for (const o of this.#outcomes) if (o.authorTimestampMs > maxTs) maxTs = o.authorTimestampMs
     return {
-      v: 4,
+      v: 5,
       logId: this.logIdHex,
       blindHostMode: this.blindHostMode,
       topics: this.#topics,
       executionState: this.executionState,
+      retainedRoots: includeSuffix ? [...this.#retainedRoots()].sort() : [],
       historyDigest: this.historyDigest,
       historyDigests: this.historyDigests,
       stateRoot: this.#stateRoot,
@@ -1531,7 +1555,8 @@ export class TopicKernel {
 
   /** Validate complete state commitments; code, data and execution-map dependencies fault on access. */
   async #loadCacheBase(cache: KernelMaterializedCache): Promise<boolean> {
-    if (cache.v !== 4 || cache.logId !== this.logIdHex || cache.blindHostMode !== this.blindHostMode ||
+    if (cache.v !== 5 || cache.logId !== this.logIdHex || cache.blindHostMode !== this.blindHostMode ||
+        !validRetainedRoots(cache.retainedRoots) ||
         !Array.isArray(cache.orderOpIds) || !Array.isArray(cache.frontierOpIds) || !Array.isArray(cache.outcomes) ||
         cache.orderOpIds.length !== cache.outcomes.length || cache.outcomes.some((outcome: unknown) =>
           outcome === null || typeof outcome !== 'object' || !('logId' in outcome) || typeof outcome.logId !== 'string' || !/^[0-9a-f]{64}$/u.test(outcome.logId)) ||
@@ -1602,6 +1627,7 @@ export class TopicKernel {
     this.#topicHashes = computeTopicHashes(this.#topics)
     this.#resetLogs()
     this.#executionState = { ...cache.executionState }
+    this.#restoredRetainedRoots = new Set(cache.retainedRoots)
     this.#restoreBranchAvailability()
     this.#archive = archived.outcomes.slice()
     this.#archiveGroups = archived.groups.slice()
@@ -1713,8 +1739,8 @@ export class TopicKernel {
    * Deterministically materialize an eligible operation set (arbitrary input order; sorted internally).
    * Rewinds only to the earliest snapshot before the first changed position (suffix replay).
    */
-  async materialize(inputs: readonly KernelOperationInput[]): Promise<KernelMaterializeResult> {
-    return this.#exclusive(() => perfTimeAsync('kernel.materialize', () => this.#materializeNow(inputs)))
+  async materialize(inputs: readonly KernelOperationInput[], options: KernelMaterializeOptions = {}): Promise<KernelMaterializeResult> {
+    return this.#exclusive(() => perfTimeAsync('kernel.materialize', () => this.#materializeNow(inputs, options.folded)))
   }
 
   /**
@@ -1727,7 +1753,7 @@ export class TopicKernel {
     return run
   }
 
-  async #materializeNow(inputs: readonly KernelOperationInput[]): Promise<KernelMaterializeResult> {
+  async #materializeNow(inputs: readonly KernelOperationInput[], heldFolded?: (opId: string) => KernelOperationInput | undefined): Promise<KernelMaterializeResult> {
     if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
     // A pass that rewound into folded history failed mid-way: its live logs reach below the
     // frontier, so only a full replay by the caller is exact.
@@ -1772,7 +1798,7 @@ export class TopicKernel {
     // A folded op left the eligible set (e.g. history admission now excludes it): rewind to a
     // fold checkpoint before it, as an unfolded kernel would have rewound to before it.
     let missingAt: number | null = null
-    if (archivedHeld !== this.#archive.length) {
+    if (heldFolded === undefined && archivedHeld !== this.#archive.length) {
       const held = new Set<string>()
       for (const item of inputs) held.add(metaOf(item).opIdHex)
       missingAt = Math.max(0, this.#archive.findIndex(o => !held.has(o.opId)))
@@ -1840,7 +1866,7 @@ export class TopicKernel {
       const late = firstKey !== null && last !== null && compareOperationOrder(firstKey, last) <= 0
       if (late || missingAt !== null) {
         const cp = this.#checkpointBefore(missingAt ?? Number.POSITIVE_INFINITY, late ? firstKey : null)
-        unfold = cp === null ? null : await this.#prepareUnfold(cp, inputs, entries)
+        unfold = cp === null ? null : await this.#prepareUnfold(cp, inputs, entries, heldFolded)
         if (unfold === null) throw new Error('KERNEL_FRONTIER_REWIND')
         eligible = unfold.eligible
         diff = 0
@@ -1858,7 +1884,7 @@ export class TopicKernel {
     if (snapshotAt === undefined && unfold === null && diff < eligible.length) {
       const first = operationOrderOf(eligible[diff]!)
       const cp = this.#checkpointBefore(Number.POSITIVE_INFINITY, { authorTimestampMs: first.authorTimestampMs, author: first.author, opId: eligible[diff]!.opId })
-      unfold = cp === null ? null : await this.#prepareUnfold(cp, inputs, entries)
+      unfold = cp === null ? null : await this.#prepareUnfold(cp, inputs, entries, heldFolded)
       if (unfold !== null) {
         eligible = unfold.eligible
         diff = 0
@@ -2011,7 +2037,7 @@ export class TopicKernel {
    * Plan a rewind to fold checkpoint `cp`: its complete state, archived outcomes after it and eligible
    * order with their ops back in it. Nothing is committed until the replay succeeds.
    */
-  async #prepareUnfold(cp: FoldCheckpoint, inputs: readonly KernelOperationInput[], entries: readonly SortedInputEntry<KernelOperationInput>[]): Promise<Unfold | null> {
+  async #prepareUnfold(cp: FoldCheckpoint, inputs: readonly KernelOperationInput[], entries: readonly SortedInputEntry<KernelOperationInput>[], folded?: (opId: string) => KernelOperationInput | undefined): Promise<Unfold | null> {
     const snapshot = cp.snapshot ?? await this.#loadCheckpoint(cp)
     if (snapshot === null) return null
     const moved = this.#archive.slice(cp.pos)
@@ -2020,6 +2046,14 @@ export class TopicKernel {
     for (const item of inputs) {
       const id = metaOf(item).opIdHex
       if (wanted.delete(id)) back.push({ id, item })
+    }
+    // Folded ops the caller left out (held, see `KernelMaterializeOptions.folded`) come back by id.
+    if (folded !== undefined) {
+      for (const id of wanted) {
+        const item = folded(id)
+        if (item === undefined || metaOf(item).opIdHex !== id) return null
+        back.push({ id, item })
+      }
     }
     this.#sortedInputs.reset()
     perfCount('kernel.unfold')
