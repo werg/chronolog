@@ -4,6 +4,7 @@
  *   pnpm tsx bench/admission.bench.ts
  *   pnpm tsx bench/admission.bench.ts --sizes 1,10,30,60 --json bench/results/admission.json --profile .
  *   pnpm tsx bench/admission.bench.ts --pq      # members also carry hybrid PQ X-Wing wrap keys
+ *   pnpm tsx bench/admission.bench.ts --attested  # every admission carries a host attestation (verified in $admission)
  *
  * For each N the creator admits N members (`session.admitMember`, which also seals the default
  * group's lockboxes into `$keys`), then a fresh session on a new device merges the exported facts
@@ -16,7 +17,7 @@ import { join } from 'node:path'
 import { loadavg } from 'node:os'
 import { Session as InspectorSession } from 'node:inspector/promises'
 import { MemoryBytesStore } from '@chronolog/records'
-import { createSigningIdentity } from '@chronolog/authority'
+import { createSigningIdentity, signHostAttestationV2 } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/protocol'
 import { generateXWingKeyPair } from '../packages/crypto/src/xwing.js'
 import { createLogGenesis } from '../packages/peer-session/src/genesis.js'
@@ -24,6 +25,10 @@ import { openApplicationDevice } from '../packages/peer-session/src/device.js'
 import { createApplicationSession } from '../packages/peer-session/src/runtime.js'
 import { createWrapKeyPair, importWrapPrivateKey } from '../packages/peer-session/src/wrap-keys.js'
 import { perfCounters, resetPerfCounters } from '../packages/canonical/src/perf.js'
+import * as sandboxModule from '../packages/materializer/src/quickjs-sandbox.js'
+
+/** A fresh device has verified nothing yet (absent before the verify memo existed). */
+const clearVerifyMemo = (sandboxModule as { clearVerifyMemo?: () => void }).clearVerifyMemo
 
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(`--${name}`)
@@ -34,6 +39,8 @@ const jsonOut = process.argv.includes('--json') ? arg('json', 'admission-results
 const profileDir = process.argv.includes('--profile') ? arg('profile', '.') : undefined
 const reps = Number(arg('reps', '3'))
 const pq = process.argv.includes('--pq')
+const attested = process.argv.includes('--attested')
+const ACCOUNT = 'acct:bench'
 
 async function member() {
   const identity = await createSigningIdentity()
@@ -62,6 +69,7 @@ const median = (values: number[]): number => [...values].sort((a, b) => a - b)[M
 
 const results: unknown[] = []
 console.log(`load average ${loadavg().map(x => x.toFixed(1)).join(' ')}`)
+const host = await createSigningIdentity()
 for (const n of sizes) {
   const creator = await member()
   const created = await createLogGenesis({
@@ -71,6 +79,7 @@ for (const n of sizes) {
     },
     privateLog: true,
     topics: { notes: { module: 'chronolog/reducer' } },
+    ...(attested ? { admission: { hostKey: host.publicKey, accounts: [ACCOUNT], grant: { reader: true, writer: true, administrator: false } } } : {}),
   })
   const epochKeys = new Map([[0, created.epoch0Key!]])
   const author = await createApplicationSession({
@@ -83,6 +92,11 @@ for (const n of sizes) {
     const admitted = await author.admitMember({
       publicKey: m.identity.publicKey, wrapKey: m.wrap.publicKey, writer: true, authorTimestampMs: BigInt(1_000 + i),
       ...(m.pqWrapKey === undefined ? {} : { pqWrapKey: m.pqWrapKey.publicKey }),
+      ...(attested ? { attestation: await signHostAttestationV2({
+        logId: created.logId, publicKey: m.identity.publicKey, wrapKey: m.wrap.publicKey,
+        ...(m.pqWrapKey === undefined ? {} : { pqWrapKey: m.pqWrapKey.publicKey }),
+        accountId: ACCOUNT, expiresAtMs: Date.now() + 3_600_000,
+      }, host) } : {}),
     })
     if ((await admitted.materialized()).outcome !== 'accepted') throw new Error('admission rejected')
   }
@@ -101,6 +115,7 @@ for (const n of sizes) {
       genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys,
     })
     resetPerfCounters()
+    clearVerifyMemo?.()
     const t = performance.now()
     await profiled(`admission-merge-${n}-${r}`, () => session.mergeFacts(facts))
     times.push(performance.now() - t)

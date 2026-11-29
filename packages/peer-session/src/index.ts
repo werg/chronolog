@@ -39,6 +39,12 @@ export * from './genesis.js'
 export * from './definition.js'
 export * from './device.js'
 export * from '@chronolog/authority'
+/**
+ * Process-wide Chronolog performance counters (`vm.*` invocations and verify memo hits,
+ * `session.open.*`, `kernel.*` timings, `envelope.decrypt`, ...) for diagnostics and benches.
+ * Read them in the realm that runs the session (its Worker).
+ */
+export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 export {
   bytesToHex,
   hexToBytes,

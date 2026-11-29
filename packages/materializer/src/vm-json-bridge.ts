@@ -40,6 +40,12 @@ export const VIEW_INLINE_SIZE = 4096
  */
 export const VIEW_FILL_INLINE_NODES = 256
 export const VIEW_FILL_INLINE_SIZE = 8192
+/**
+ * The lookup of this many distinct keys of one small object view (at most
+ * `VIEW_FILL_INLINE_NODES` values and `VIEW_FILL_INLINE_SIZE` units) fills the whole object
+ * instead: one host call instead of one per further key.
+ */
+export const VIEW_LOOKUPS_BEFORE_FILL = 4
 /** Transfer-meter bytes charged per container crossing the boundary (in either direction). */
 export const VIEW_NODE_BYTES = 64
 
@@ -96,8 +102,8 @@ const __viewFreeze = (root) => {
   return root;
 };
 const __viewDesc = { value: undefined, writable: true, enumerable: true, configurable: true };
-const __viewFill = (h, t) => {
-  const m = _jsonParse(__viewNode(h.id));
+const __viewFill = (h, t, message) => {
+  const m = message === undefined ? _jsonParse(__viewNode(h.id)) : message;
   const vals = m[1];
   __viewLink(vals, m[2]);
   const d = __viewDesc;
@@ -133,11 +139,14 @@ const __viewTraps = _setProto({
  * lookup in a large map costs that entry only. Until the first whole-object trap fills the
  * target, a looked-up key lives in the handler's cache and reports configurable: true.
  */
-const __viewLookup = (h, k) => {
+const __viewLookup = (h, t, k) => {
   let c = h.c;
   if (c === null) c = h.c = _objCreate(null);
   else if (_hasOwnK(c, k)) return c[k];
   const m = _jsonParse(__viewNode(h.id, k));
+  // The host answers a lookup with the whole (small) object once a reducer has looked up several
+  // of its keys: the target is filled and frozen, and the trap answers from it.
+  if (m.length === 4) { __viewFill(h, t, m); return __viewFilled; }
   let v;
   if (m.length === 0) v = __viewAbsent;
   else { __viewLink(m[0], m[1]); v = m[0][0]; }
@@ -145,19 +154,21 @@ const __viewLookup = (h, k) => {
   return v;
 };
 const __viewAbsent = _freeze(_objCreate(null));
+const __viewFilled = _freeze(_objCreate(null));
 const __viewObjectTraps = _setProto({
   get(t, k, r) {
-    if (typeof k === 'string') { const v = __viewLookup(this, k); if (v !== __viewAbsent) return v; }
+    if (typeof k === 'string') { const v = __viewLookup(this, t, k); if (v !== __viewAbsent && v !== __viewFilled) return v; }
     return _rGet(t, k, r);
   },
   has(t, k) {
-    if (typeof k === 'string' && __viewLookup(this, k) !== __viewAbsent) return true;
+    if (typeof k === 'string') { const v = __viewLookup(this, t, k); if (v !== __viewAbsent && v !== __viewFilled) return true; }
     return _rHas(t, k);
   },
   getOwnPropertyDescriptor(t, k) {
     if (typeof k === 'string') {
-      const v = __viewLookup(this, k);
-      return v === __viewAbsent ? undefined : { value: v, writable: false, enumerable: true, configurable: true };
+      const v = __viewLookup(this, t, k);
+      if (v === __viewAbsent) return undefined;
+      if (v !== __viewFilled) return { value: v, writable: false, enumerable: true, configurable: true };
     }
     return _rGopd(t, k);
   },
@@ -245,6 +256,8 @@ function defineOwnProp(target: Record<string, JsonValue>, key: string, value: Js
  */
 export class JsonBridge {
   readonly #nodes: Container[] = []
+  /** Key lookups the VM made per view id (see `VIEW_LOOKUPS_BEFORE_FILL`). */
+  readonly #lookups = new Map<number, number>()
   #transfer = 0
   #charged = 0
 
@@ -293,6 +306,14 @@ export class JsonBridge {
   key(id: number, key: string): string {
     const value = this.#nodes[id]
     if (value === undefined || Array.isArray(value)) throw new Error('VIEW_ID_INVALID')
+    const lookups = (this.#lookups.get(id) ?? 0) + 1
+    this.#lookups.set(id, lookups)
+    if (lookups >= VIEW_LOOKUPS_BEFORE_FILL) {
+      const shape = jsonShape(value)
+      // A reducer reading many keys of a small object gets the object in one fill (a function of
+      // the access pattern and the content only, so sharing never changes it).
+      if (shape.nodes <= VIEW_FILL_INLINE_NODES && shape.size <= VIEW_FILL_INLINE_SIZE) return this.node(id)
+    }
     const rec = value as Readonly<Record<string, JsonValue>>
     if (!Object.hasOwn(rec, key) || rec[key] === undefined) {
       this.#meter(2, 0)

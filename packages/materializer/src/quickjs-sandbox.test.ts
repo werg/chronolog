@@ -216,6 +216,34 @@ describe('QuickJsSandbox ctx', () => {
   })
 })
 
+describe('QuickJsSandbox signature verification memo', () => {
+  it('verifies a signature once across calls and invocations, with identical results and fuel', async () => {
+    const { signEd25519Sync, ed25519PublicKeyFromSeedSync } = await import('@chronolog/crypto')
+    const seed = new Uint8Array(32).fill(7)
+    const pub = bytesToHex(ed25519PublicKeyFromSeedSync(seed))
+    const msg = `attestation-${Math.random()}`
+    const sig = bytesToHex(signEd25519Sync(seed, utf8(msg)))
+    const { input } = await setup(`
+      import { verifyEd25519 } from 'chronolog:crypto';
+      export default {
+        reduce(_state, tx) {
+          const { pub, msg, sig } = tx.payload;
+          return { ok: true, state: [verifyEd25519(pub, msg, sig), verifyEd25519(pub, msg, sig), verifyEd25519(pub, msg + '!', sig), verifyEd25519(pub, msg + '!', sig)] };
+        },
+      };
+    `)
+    const call = input({ builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID }, payload: { pub, msg, sig } })
+    const run = (perfCounters()['vm.verify.run'] ?? 0)
+    const first = await new QuickJsSandbox().invoke(call)
+    expect(first).toMatchObject({ ok: true, value: { state: [true, true, false, false] } })
+    // Two distinct (key, signature, message) triples were verified; every repeat was remembered.
+    expect((perfCounters()['vm.verify.run'] ?? 0) - run).toBe(2)
+    const second = await new QuickJsSandbox().invoke(call)
+    expect(second).toEqual(first)
+    expect((perfCounters()['vm.verify.run'] ?? 0) - run).toBe(2)
+  })
+})
+
 describe('QuickJsSandbox deterministic fuel', () => {
   const BURN = `
     function burn() { let s = 0; for (let i = 0; i < 200000; i++) s += i; return s; }

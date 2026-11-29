@@ -86,6 +86,14 @@ const REDUCER = `
         let v = 0; for (let i = 0; i < 40; i++) v = [v];
         return { ok: true, state: v };
       }
+      if (p.kind === 'many') {
+        const m = state.members, out = [];
+        for (const k of p.keys) {
+          const d = Object.getOwnPropertyDescriptor(m, k);
+          out.push([Object.prototype.hasOwnProperty.call(m, k), k in m, m[k] === undefined ? null : m[k].weight, d === undefined ? null : d.enumerable]);
+        }
+        return { ok: true, state: { out, frozen: Object.isFrozen(m), n: Object.keys(m).length, zz: 'zz' in m } };
+      }
       if (p.kind === 'twice') return { ok: true, state: { a: state.members, b: state.members } };
       if (p.kind === 'hole') return { ok: true, state: [1, , 3] };
       if (p.kind === 'nan') return { ok: true, state: { x: NaN } };
@@ -186,6 +194,25 @@ describe('JSON views across the QuickJS boundary', () => {
     // Only the one touched record's extra text crosses (under one 32 KiB transfer unit).
     expect(large - small).toBeLessThanOrEqual(1)
     expect(jsonShape(withBlob(4_000)).size).toBeGreaterThan(100_000)
+  })
+
+  it('fill a small object after several key lookups, invisibly and identically for shared and copied state', async () => {
+    const input = await setup(REDUCER)
+    const base = bigState(20) as Record<string, JsonValue>
+    const shared = { ...base, mirror: base.members! }
+    const copied = structuredClone(shared)
+    const pk = (i: number) => i.toString(16).padStart(64, '0')
+    const keys = [pk(1), pk(2), 'nope', pk(3), pk(4), pk(5), pk(1), 'nope2', pk(19)]
+    const expected = keys.map(k => {
+      const rec = (base.members as Record<string, { weight: number }>)[k]
+      return rec === undefined ? [false, false, null, null] : [true, true, rec.weight, true]
+    })
+    const payload = { kind: 'many', keys } as JsonValue
+    const a = await new QuickJsSandbox().invoke(input({ state: shared, payload }))
+    const b = await new QuickJsSandbox().invoke(input({ state: copied, payload }))
+    expect(a).toEqual({ ok: true, value: expect.objectContaining({ state: { out: expected, frozen: true, n: 20, zz: false } }) })
+    expect(a).toEqual(b)
+    expect(await fuelOf(new QuickJsSandbox(), input({ state: shared, payload }))).toBe(await fuelOf(new QuickJsSandbox(), input({ state: copied, payload })))
   })
 
   it('report invalid outputs exactly as before, counting shared subtrees toward the limits', async () => {

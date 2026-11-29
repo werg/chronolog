@@ -128,6 +128,26 @@ needs the same for `boxes`, and `key-groups.ts` / `computeKeyState` (which read
 `epoch.boxes[pk]` directly) must use the bucket path. Both are std state-shape changes (CRDT
 contract and `$keys` docs), so they wait until the roster sizes that need them.
 
+**Host bridges are synchronous; `handleAsyncify` is the callback wrapper.** Chronolog loads the
+sync QuickJS-NG build (`@jitl/quickjs-ng-wasmfile-release-sync`), so every host function (`ctx`
+members, `chronolog:*` builtins, view reads, the interrupt handler) is a plain synchronous call.
+`quickjs-emscripten-core` routes every C→host callback through `handleAsyncify(asyncify, fn)`,
+which without asyncify just calls `fn()`: its inclusive time in a profile is the host work beneath
+it, not unwinding (a profile of the attested `admission.bench.ts --attested` merge: 96 ms inclusive
+`handleAsyncify`, 0 ms `handleSleep`, 107 ms `verifyEd25519Sync`). `vm.bridge.{host,member,view}`
+count the calls. Three host-side reductions:
+
+- **Verify memo.** `chronolog:crypto` `verifyEd25519`/`verifyP256` results are remembered
+  process-wide (LRU, 8,192 entries) by algorithm, key, signature and the message's SHA-256; a
+  check is pure, and fuel is charged before the lookup, so results and fuel never depend on a
+  hit (`vm.verify.run` / `vm.verify.memo`). The same checkpoint evidence or attestation checked
+  by several kernels, by `admit` on every pass and by nested queries is verified once.
+- **Batched view reads.** The fourth distinct key a reducer looks up on one small object view
+  (at most `VIEW_FILL_INLINE_NODES` values and `VIEW_FILL_INLINE_SIZE` units) returns the whole
+  object, filled and frozen, instead of one more single-key reply.
+- **Counters exported.** `perfCounters()` / `resetPerfCounters()` are exported from
+  `@chronolog/peer-session` for hosts to emit (read them in the session's Worker).
+
 ## Kernel lifetime
 
 `TopicKernel.dispose()` releases the kernel's QuickJS runtimes, snapshots, logs and caches; it is

@@ -44,6 +44,35 @@ import { ensureVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmIm
 
 export const QUICKJS_RUNTIME_ID = 'quickjs-ng@0.32.0'
 export const CRYPTO_BUILTIN_ID = 'crypto@2'
+
+/** Verified-signature results the `chronolog:crypto` builtins remember (process-wide, LRU). */
+const VERIFY_MEMO_ENTRIES = 8192
+const verifyMemo = new Map<string, boolean>()
+
+/**
+ * A signature check is a pure function of (algorithm, public key, signature, message), so its
+ * result is remembered across calls, invocations and replays: one op's attestation verified in
+ * authorize, verify and every nested query costs one verification. The caller charges fuel
+ * before asking, so fuel and results never depend on a hit. Keyed by the message's SHA-256.
+ */
+/** Forget remembered signature results (benches measuring a first verification; tests). */
+export function clearVerifyMemo(): void { verifyMemo.clear() }
+
+function memoVerify(key: string, message: Uint8Array, verify: () => boolean): boolean {
+  const full = `${key}:${bytesToHex(sha256Sync(message))}`
+  const known = verifyMemo.get(full)
+  if (known !== undefined) {
+    verifyMemo.delete(full)
+    verifyMemo.set(full, known)
+    perfCount('vm.verify.memo')
+    return known
+  }
+  const ok = verify()
+  perfCount('vm.verify.run')
+  verifyMemo.set(full, ok)
+  if (verifyMemo.size > VERIFY_MEMO_ENTRIES) verifyMemo.delete(verifyMemo.keys().next().value!)
+  return ok
+}
 export const CAS_BUILTIN_ID = 'cas@1'
 /** Fuel per Ed25519 verification (P-256 costs twice this), on top of the per-call/byte cost. */
 export const SIGNATURE_VERIFY_FUEL = 20
@@ -1058,7 +1087,7 @@ export class QuickJsSandbox {
           if (purity !== undefined && builtin !== 'chronolog:crypto') purity.touched = true
           for (const name of HOST_BUILTIN_FUNCTIONS[builtin]) {
             if (!hostImpls.has(name)) continue
-            const handle = ctx.newFunction(name, (...args) => cell.call.host(name, args))
+            const handle = ctx.newFunction(name, (...args) => { perfCount('vm.bridge.host'); return cell.call.host(name, args) })
             ctx.setProp(hostObj, name, handle)
             handle.dispose()
           }
@@ -1222,7 +1251,7 @@ export class QuickJsSandbox {
           const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
           fuel.charge(SIGNATURE_VERIFY_FUEL)
           chargeBytes(msgBytes.byteLength)
-          return verifyEd25519Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex)) ? ctx.true : ctx.false
+          return memoVerify(`ed25519:${pubHex}:${sigHex}`, msgBytes, () => verifyEd25519Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex))) ? ctx.true : ctx.false
         })
 
         // verifyP256(pubKeyHex, message, sigHex, format): format is 'der' (WebAuthn) or 'compact' (r||s).
@@ -1236,7 +1265,7 @@ export class QuickJsSandbox {
           const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
           fuel.charge(2 * SIGNATURE_VERIFY_FUEL)
           chargeBytes(msgBytes.byteLength)
-          return verifyP256Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex), format) ? ctx.true : ctx.false
+          return memoVerify(`p256-${format}:${pubHex}:${sigHex}`, msgBytes, () => verifyP256Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex), format)) ? ctx.true : ctx.false
         })
 
         bindFn('canonicalJson', (valH) => {
@@ -1556,8 +1585,8 @@ export class QuickJsSandbox {
           ctx.setProp(ctx.global, '__chronologHost', hostObj)
           const intrinsics = Array.from({ length: 9 }, (_, i) => own(ctx.getProp(preludeOut, i)))
           ;[jsonH, , jsonStringifyH, stringH, objectIsH, makeCtxH, exportH, viewRootH] = intrinsics as [QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle]
-          members = CTX_MEMBER_NAMES.map(name => own(ctx.newFunction(name, (...args) => cell.call.member(name, args))))
-          viewNode = own(ctx.newFunction('node', (idH, keyH) => cell.call.view(idH, keyH)))
+          members = CTX_MEMBER_NAMES.map(name => own(ctx.newFunction(name, (...args) => { perfCount('vm.bridge.member'); return cell.call.member(name, args) })))
+          viewNode = own(ctx.newFunction('node', (idH, keyH) => { perfCount('vm.bridge.view'); return cell.call.view(idH, keyH) }))
           const bound = ctx.callFunction(intrinsics[8]!, ctx.undefined, viewNode)
           if (bound.error) { bound.error.dispose(); return preludeFailure() }
           bound.value.dispose()
