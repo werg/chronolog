@@ -10,6 +10,7 @@ import { STD_TEXT_SOURCE } from './std/text.js'
 import { STD_LEDGER_SOURCE } from './std/ledger.js'
 import { STD_WORKFLOW_SOURCE } from './std/workflow.js'
 import { STD_FS_SOURCE } from './std/fs.js'
+import { STD_SOURCE_SOURCE } from './std/source.js'
 import { STD_MOUNTS_SOURCE } from './std/mounts.js'
 import { STD_BUILDERS_SOURCE } from './std/builders.js'
 import { STD_REGISTRY_SOURCE } from './std/registry.js'
@@ -34,6 +35,7 @@ export {
   STD_LEDGER_SOURCE,
   STD_WORKFLOW_SOURCE,
   STD_FS_SOURCE,
+  STD_SOURCE_SOURCE,
   STD_MOUNTS_SOURCE,
   STD_BUILDERS_SOURCE,
   STD_REGISTRY_SOURCE,
@@ -1330,6 +1332,7 @@ export const STANDARD_MODULE_SOURCES: Readonly<Record<string, string>> = Object.
   'chronolog/ledger': STD_LEDGER_SOURCE,
   'chronolog/workflow': STD_WORKFLOW_SOURCE,
   'chronolog/fs': STD_FS_SOURCE,
+  'chronolog/source': STD_SOURCE_SOURCE,
   'chronolog/mounts': STD_MOUNTS_SOURCE,
   'chronolog/builders': STD_BUILDERS_SOURCE,
   'chronolog/registry': STD_REGISTRY_SOURCE,
@@ -1357,6 +1360,7 @@ export const STANDARD_MODULE_BUILTINS: Readonly<Record<string, readonly Chronolo
   'chronolog/ledger': [],
   'chronolog/workflow': [],
   'chronolog/fs': ['chronolog:cas'],
+  'chronolog/source': [],
   'chronolog/mounts': ['chronolog:crypto'],
   'chronolog/builders': ['chronolog:crypto'],
   'chronolog/registry': ['chronolog:sqlite', 'chronolog:crypto'],
