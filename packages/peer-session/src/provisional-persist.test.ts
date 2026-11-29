@@ -76,7 +76,7 @@ async function fixture() {
       sealer: b.identity,
     })
   }
-  const storedKey = (session: ApplicationSession): string => `v2/${session.logId}/provisional-snapshot`
+  const storedKey = (session: ApplicationSession): string => `v2/${session.logId}/pending-snapshot`
   const stored = async (store: MemoryBytesStore, key: string): Promise<boolean> => ((await store.get(key))?.length ?? 0) > 0
   return { open, source, facts, bundle, storedKey, stored }
 }
@@ -176,7 +176,7 @@ describe('persisted provisional application snapshot', () => {
     await first.mergeFacts(controlOnly)
     expect(await first.importMaterializedSnapshot(bytes)).toBe(true)
     expect(first.snapshotProvisional).toBe(true)
-    const storeKey = `v2/${first.logId}/provisional-snapshot`
+    const storeKey = `v2/${first.logId}/pending-snapshot`
     await first.close()
 
     // Reload on a store holding only the stored bundle: it cannot open until the key arrives.

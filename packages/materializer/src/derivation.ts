@@ -11,7 +11,8 @@ import {
   type ChronologDerivationNode,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { MissingDependencyError, type QuickJsSandbox, type QuickJsSandboxOptions } from './quickjs-sandbox.js'
+import { MissingDependencyError, type QuickJsSandbox } from './quickjs-sandbox.js'
+import type { ReplayDerivationOptions } from './replay-derivation.js'
 
 export type BuildAttestationPayload = ComputationAttestationPayload<'build'>
 
@@ -127,7 +128,7 @@ export interface EvaluateDerivationOptions {
   readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
   readonly imports?: Readonly<Record<string, string>>
   /** Runtime dependencies for the pinned Chronolog replay engine (e.g. SQLite's deterministic driver). */
-  readonly replayOptions?: QuickJsSandboxOptions
+  readonly replayOptions?: ReplayDerivationOptions
 }
 
 export interface DerivationEvalResult {
@@ -148,8 +149,11 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   const drvHash = tryParseCasRef(options.drvRefOrHash) ?? options.drvRefOrHash
   if (!/^[0-9a-f]{64}$/u.test(drvHash)) throw new Error(`DRV_HASH_INVALID:${options.drvRefOrHash}`)
   const partition: CasPartition = options.partition ?? 'public'
+  // A memo entry certifies a complete recomputation. Skipping ancestor verification is
+  // caller-specific trust and must never populate a cache later used without that trust.
+  const memoEligible = (options.replayOptions?.trustedReplayBases?.length ?? 0) === 0
 
-  if (!options.skipMemo && options.memo !== undefined) {
+  if (memoEligible && !options.skipMemo && options.memo !== undefined) {
     const cached = await options.memo.get(drvHash)
     if (cached !== null && await options.cas.ensureLoaded(cached, partition)) {
       return {
@@ -226,7 +230,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
 
   if (!await options.cas.ensureLoaded(outputHash, partition)) throw new Error(`DERIVATION_OUTPUT_MISSING_IN_CAS:${outputHash}`)
 
-  if (options.memo !== undefined) {
+  if (memoEligible && options.memo !== undefined) {
     await options.memo.set(drvHash, outputHash)
   }
   return {

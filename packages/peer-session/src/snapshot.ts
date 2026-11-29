@@ -26,11 +26,12 @@ import {
   type AdmissionEvidence,
   type SigningIdentity,
 } from '@chronolog/authority'
-import { computePartitionRoots, encodeMaterializedCache, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
+import { computePartitionRoots, encodeMaterializedCache, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
 import type { ComputationResult } from '@chronolog/protocol'
 import { parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { standardModuleHashes } from './standard-modules.js'
 import type { FactStore } from './fact-store.js'
+import { StoredSnapshotBundle } from './snapshot-bundle-store.js'
 import type { SessionContent } from './session-content.js'
 import type { CheckpointBootstrapSnapshot, SessionCasNode } from './session-model.js'
 import {
@@ -55,11 +56,10 @@ export interface SessionSnapshotsOptions {
   /** Store key of the envelope heads written with it (`v2/<logId>/fact-heads`). */
   readonly headsKey: string
   /**
-   * Store key of the bundle the state provisionally rests on (`v2/<logId>/provisional-snapshot`):
-   * written when a peer's bundle is adopted provisionally, removed once it settles, is rejected or
-   * is replaced, and re-staged on open, so a reload during a first visit re-adopts it.
+   * Store key of the original signed bundle while state is provisional or administrator-trusted
+   * (`v2/<logId>/pending-snapshot`). Reopening rechecks the original signer and current policy.
    */
-  readonly provisionalKey: string
+  readonly pendingBundleKey: string
   readonly facts: FactStore
   readonly content: SessionContent
   readonly kernel: () => TopicKernel
@@ -80,6 +80,8 @@ export interface SessionSnapshotsOptions {
   readonly hasGroupBindings: () => boolean
   /** The main kernel serves a provisional control bundle's state (never persisted or re-exported). */
   readonly controlProvisional: () => boolean
+  /** Its control state still depends on a currently trusted administrator's original seal. */
+  readonly controlTrusted: () => boolean
   /** The main kernel's frontier is a control bundle's only: an application bundle may replace it. */
   readonly mainIsControlOnly: () => boolean
 }
@@ -123,12 +125,12 @@ const rejectionKey = (sealer: string, stateRoot: string, historyDigest: string):
 interface PendingBundle {
   readonly bytes: Uint8Array
   opened: OpenedSnapshotBundle | null
-  /** Re-staged from this replica's store (`provisionalKey`): dropped from the store when unusable. */
+  /** Re-staged from this replica's store (`pendingBundleKey`): dropped from the store when unusable. */
   readonly stored: boolean
 }
 
 /** Store key (under `v2/<logId>/`) of the bundle a provisional state rests on. */
-export const PROVISIONAL_SNAPSHOT_KEY = 'provisional-snapshot'
+export const PENDING_SNAPSHOT_KEY = 'pending-snapshot'
 
 /**
  * Is `sealer` an administrator in `kernel`'s current `$admission` state, and not a removed member?
@@ -166,8 +168,7 @@ export class SessionSnapshots {
   /** Bundles to adopt (host-cached, peer-supplied, re-staged), in arrival order; opened when the key is held. */
   #pending: PendingBundle[] = []
   /** Serializes writes and removals of the stored provisional bundle. */
-  #provisionalWrites: Promise<void> = Promise.resolve()
-  #provisionalStored = false
+  readonly #storedBundle: StoredSnapshotBundle
   /** The replica's own sealed cache, waiting for the ops of its suffix. */
   #pendingCache: KernelMaterializedCache | null = null
   #provisional: Provisional | null = null
@@ -179,11 +180,14 @@ export class SessionSnapshots {
   #rejected = 0
   #cacheHits = 0
   #lastPersistedDigest = ''
-  #replayBase: ComputationResult | null = null
+  #replayBase: { readonly computation: ComputationResult; readonly verification: ReplayCheckpointBase['verification'] | null } | null = null
   /** State at the latest verified checkpoint (computed once per checkpoint, for export). */
   #attested: { readonly key: string; readonly cache: KernelMaterializedCache; readonly roots: ReadonlySet<string>; readonly partitions: SnapshotBundleHeader['partitions']; readonly derivation: ComputationResult } | null = null
 
-  constructor(options: SessionSnapshotsOptions) { this.#o = options }
+  constructor(options: SessionSnapshotsOptions) {
+    this.#o = options
+    this.#storedBundle = new StoredSnapshotBundle(options.store, options.pendingBundleKey)
+  }
 
   get provisional(): boolean { return this.#provisional !== null }
   /** True while the state rests on a bundle trusted without replay (`snapshotTrust: 'administrators'`). */
@@ -193,40 +197,47 @@ export class SessionSnapshots {
   get rejections(): readonly SnapshotRejection[] { return this.#rejections }
   get cacheHits(): number { return this.#cacheHits }
   get lastPersistedDigest(): string { return this.#lastPersistedDigest }
-  get replayBase(): ComputationResult | null { return this.#replayBase }
+  /** Audit provenance is retained even while its state is provisional. */
+  get replayBase(): ComputationResult | null { return this.#replayBase?.computation ?? null }
+  /** Only an established trust decision may seed another computation or signature. */
+  get checkpointBase(): ReplayCheckpointBase | null {
+    const base = this.#replayBase
+    return base === null || base.verification === null || this.#provisional !== null || this.#o.controlProvisional()
+      ? null : { computation: base.computation, verification: base.verification }
+  }
 
   /** Forget the provisional / trusted frontier (the kernel it rested on was replaced). */
   dropProvisional(): void {
-    if (this.#provisional !== null) this.#storeProvisional(null)
+    if (this.#provisional !== null || this.#trusted !== null) this.#storedBundle.save(null)
     this.#provisional = null
     this.#trusted = null
+    this.#invalidateComputation()
   }
 
   /** Stage bundle bytes (host-cached `materializedSnapshot`), opened once the default key is held. */
   stageBytes(bytes: Uint8Array): void { this.#pending.push({ bytes: bytes.slice(), opened: null, stored: false }) }
 
-  /** Re-stage the bundle a previous session rested on provisionally (`provisionalKey`). */
-  restageProvisional(bytes: Uint8Array): void {
+  /** Re-stage the original signed bundle so reopening rechecks its provisional or administrator trust. */
+  restagePendingBundle(bytes: Uint8Array): void {
     if (bytes.length === 0) return
-    this.#provisionalStored = true
+    this.#storedBundle.restaged()
     this.#pending.push({ bytes: bytes.slice(), opened: null, stored: true })
   }
 
-  /** Writes (bytes) or removes (null) the stored provisional bundle, in call order, best effort. */
-  #storeProvisional(bytes: Uint8Array | null): void {
-    if (bytes === null && !this.#provisionalStored) return
-    this.#provisionalStored = bytes !== null
-    const store = this.#o.store
-    const key = this.#o.provisionalKey
-    this.#provisionalWrites = this.#provisionalWrites.then(async () => {
-      if (bytes !== null) await store.put(key, bytes, { durability: 'relaxed' })
-      else if (store.delete !== undefined) await store.delete(key, { durability: 'relaxed' })
-      else await store.put(key, new Uint8Array(0), { durability: 'relaxed' })
-    }).catch(() => undefined)
+  /** Settles after every queued write or removal of a pending signed bundle. */
+  get pendingBundleWrites(): Promise<void> { return this.#storedBundle.writes }
+
+  /** An externally trusted state must not become an unconditional own cache on reload. */
+  async invalidateLocalCache(): Promise<void> {
+    this.#pendingCache = null
+    this.#lastPersistedDigest = ''
+    if (this.#o.store.delete !== undefined) await this.#o.store.delete(this.#o.cacheKey, { durability: 'relaxed' })
+    else await this.#o.store.put(this.#o.cacheKey, new Uint8Array(0), { durability: 'relaxed' })
   }
 
-  /** Settles once every queued write or removal of the stored provisional bundle has run. */
-  get provisionalWrites(): Promise<void> { return this.#provisionalWrites }
+  #invalidateComputation(): void {
+    if (this.#replayBase !== null) this.#replayBase = { ...this.#replayBase, verification: null }
+  }
 
   async #open(bytes: Uint8Array, ownStore = false): Promise<OpenedSnapshotBundle | null> {
     if (this.#o.privateLog && this.#o.blindHostMode && !ownStore) return null
@@ -259,7 +270,8 @@ export class SessionSnapshots {
     if (opened === null || opened.header.sealer !== this.#o.identity.publicKey) return
     if (opened.casNodes.length > 0) await this.#o.cas.putManyVerified(opened.casNodes)
     this.#pendingCache = opened.cache
-    this.#replayBase = opened.replayBase
+    // This authenticated local cache is never persisted from provisional state.
+    this.#replayBase = opened.replayBase === null ? null : { computation: opened.replayBase, verification: 'admitted' }
     this.#o.facts.trust(opened.cache.orderOpIds)
   }
 
@@ -321,7 +333,10 @@ export class SessionSnapshots {
     if (casNodes.length > 0) await this.#o.cas.putManyVerified(casNodes)
     await this.#o.upgradeKernelForSqlite(cache.topics.$reducers)
     if (!await this.#o.kernel().restoreSnapshotFrontier(cache)) return false
-    this.#replayBase = bundle.replayBase ?? header?.derivation ?? null
+    const computation = bundle.replayBase ?? header?.derivation ?? null
+    this.#replayBase = computation === null ? null : {
+      computation, verification: trust === 'provisional' ? null : trust === 'trusted' ? 'administrator-trusted' : 'admitted',
+    }
     this.#cacheHits++
     const frontier: Provisional = {
       sealer: header?.sealer ?? this.#o.identity.publicKey,
@@ -332,8 +347,9 @@ export class SessionSnapshots {
     }
     this.#provisional = trust === 'provisional' ? frontier : null
     this.#trusted = trust === 'trusted' ? frontier : null
-    // A provisional state survives a reload: its bundle is re-staged on open until it settles.
-    this.#storeProvisional(trust === 'provisional' && options.bytes !== undefined ? options.bytes : null)
+    // Reopening must recheck the original seal and policy, never an unconditional own cache.
+    if (trust !== 'verified') await this.invalidateLocalCache()
+    this.#storedBundle.save(trust !== 'verified' && options.bytes !== undefined ? options.bytes : null)
     return true
   }
 
@@ -363,6 +379,7 @@ export class SessionSnapshots {
     if (this.#trusted !== trusted) return false
     this.#trusted = null
     this.#provisional = trusted
+    this.#invalidateComputation()
     return true
   }
 
@@ -408,12 +425,12 @@ export class SessionSnapshots {
       if (entry.opened === null) {
         // Not openable yet: wait for the default key; with the key held it never will be.
         if (!keyHeld) this.#pending.push(entry)
-        else if (entry.stored && this.#provisional === null) this.#storeProvisional(null)
+        else if (entry.stored && this.#provisional === null) this.#storedBundle.save(null)
         continue
       }
       const adopted = await this.adopt(entry.opened, { bytes: entry.bytes })
       // A re-staged bundle this replica is already past (or rejected) is no longer needed.
-      if (!adopted && entry.stored && this.#provisional === null) this.#storeProvisional(null)
+      if (!adopted && entry.stored && this.#provisional === null) this.#storedBundle.save(null)
     }
     if (this.#pendingCache !== null && (eligible.length > 0 || this.#pendingCache.frontierOpIds.length > 0)) {
       const cached = this.#pendingCache
@@ -480,7 +497,8 @@ export class SessionSnapshots {
     const rev = verifier.revision('local')
     const forged = rev.stateRoot !== job.pending.stateRoot || rev.historyDigest !== job.pending.historyDigest
     if (forged) this.#reject(job.pending, audit)
-    if (!audit) this.#storeProvisional(null)
+    else this.#invalidateComputation() // State-only replay does not verify the derivation's policy cache or history inputs.
+    this.#storedBundle.save(null)
     if (audit && !forged) {
       // The trusted state is confirmed; keep serving it.
       this.#trusted = null
@@ -516,7 +534,7 @@ export class SessionSnapshots {
   async persistLocal(revisionDigest: string): Promise<void> {
     const kernel = this.#o.kernel()
     if (
-      this.#provisional !== null || this.#o.controlProvisional() || // unverified snapshot state is never persisted
+      this.#provisional !== null || this.#trusted !== null || this.#o.controlProvisional() || this.#o.controlTrusted() ||
       kernel.pendingDependencies.length > 0 ||
       (kernel.materializedOutcomes.length === 0 && kernel.frontierOrderLength === 0) ||
       revisionDigest === this.#lastPersistedDigest
@@ -532,7 +550,7 @@ export class SessionSnapshots {
         partitions: kernel.partitionRoots(),
         envelopes: snapshotCoverage(this.#o.facts.envelopeDigestsOf([...cache.frontierOpIds, ...cache.orderOpIds])),
         evidence: [],
-        replayBase: this.#replayBase,
+        replayBase: this.checkpointBase?.computation ?? null,
         sealer: this.#o.identity,
       })
       // The heads let the next warm open hold the envelopes this cache folded from their keys alone.
@@ -598,18 +616,19 @@ export class SessionSnapshots {
   async #exportFrontier(): Promise<{ readonly cache: KernelMaterializedCache; readonly roots: Set<string>; readonly partitions: SnapshotBundleHeader['partitions']; readonly evidence: readonly AdmissionEvidence[]; readonly derivation: ComputationResult } | null> {
     const kernel = this.#o.kernel()
     const attested = await this.#attestedFrontier()
+    const base = this.checkpointBase
     let cache: KernelMaterializedCache, roots: Set<string>, partitions: SnapshotBundleHeader['partitions'], evidence: readonly AdmissionEvidence[], derivation: ComputationResult
     if (attested !== null) {
       ;({ cache, partitions, evidence, derivation } = attested)
       roots = new Set(attested.roots)
     } else {
       const held = this.#o.facts.kernelInputs(this.#o.blindHostMode)
-      if (this.#replayBase === null && kernel.exportMaterializedCache({ suffix: false }).frontierOpIds.some(id => !held.has(id))) return null
+      if (base === null && kernel.exportMaterializedCache({ suffix: false }).frontierOpIds.some(id => !held.has(id))) return null
       const checkpoint = await this.#o.replayCheckpoint({
         inputs: [...held.values()], scope: 'state',
         materialized: kernel,
         evidence: this.#o.admission().verifiedEvidence,
-        ...(this.#replayBase === null ? {} : { base: this.#replayBase }),
+        ...(base === null ? {} : { base }),
       })
       ;({ cache, partitions, derivation } = checkpoint)
       const current = kernel.snapshot()
@@ -617,7 +636,7 @@ export class SessionSnapshots {
       roots = new Set([parseCasRef(derivation.drvRef), parseCasRef(derivation.outputRef)])
       evidence = []
     }
-    this.#replayBase = derivation
+    this.#replayBase = { computation: derivation, verification: attested !== null ? 'admitted' : base?.verification ?? 'replayed' }
     for (const root of Object.values(cache.executionState)) roots.add(parseCasRef(root))
     return { cache, roots, partitions, evidence, derivation }
   }
@@ -643,7 +662,7 @@ export class SessionSnapshots {
     if (
       kernel.materializedOutcomes.length + kernel.frontierOrderLength < 1 ||
       kernel.pendingDependencies.length > 0 ||
-      this.#provisional !== null || this.#o.controlProvisional() || this.#o.hasGroupBindings()
+      this.#provisional !== null || this.#trusted !== null || this.#o.controlProvisional() || this.#o.controlTrusted() || this.#o.hasGroupBindings()
     ) return null
     const frontier = await this.#exportFrontier()
     if (frontier === null) return null
@@ -671,8 +690,8 @@ export class SessionSnapshots {
     if (
       totalOps < (options.minOps ?? 1) ||
       kernel.pendingDependencies.length > 0 ||
-      // Never relay state this replica has not verified itself.
-      this.#provisional !== null || this.#o.controlProvisional() ||
+      // A new own seal must not erase conditional trust in the original administrator.
+      this.#provisional !== null || this.#trusted !== null || this.#o.controlProvisional() || this.#o.controlTrusted() ||
       // Topics of other key groups would leak to every default-key holder (bundles are sealed
       // under the default epoch key only).
       this.#o.hasGroupBindings()

@@ -10,11 +10,29 @@ import {
   putSharedValue,
   readSharedValue,
   readSharedValueSync,
+  readSharedMapEntries,
   sharedRef,
+  sharedMapSize,
+  sharedMapSizeSync,
   SharedValueMissingDependencyError,
 } from './shared-values.js'
 
 describe('synchronous shared-value reads', () => {
+  it('reads a committed map size from the root alone without hydrating its entry graph', async () => {
+    const store = new MemoryBytesStore()
+    const writer = new ContentAddressedStore({ store })
+    const root = await putSharedMap(writer, { first: { data: 'one' }, second: { data: 'two' } }, 'public')
+    const reader = new ContentAddressedStore({ store })
+    expect(() => sharedMapSizeSync(reader, root, 'public')).toThrow(SharedValueMissingDependencyError)
+    const reads: number[] = []
+    expect(await sharedMapSize(reader, root, 'public', { onRead: size => reads.push(size) })).toBe(2)
+    expect(reads).toHaveLength(1)
+    expect(sharedMapSizeSync(reader, root, 'public')).toBe(2)
+    expect(() => lookupSharedMapSync(reader, root, 'first', 'public')).toThrow(SharedValueMissingDependencyError)
+    const scalar = await putSharedValue(reader, 'not a map', 'public')
+    await expect(sharedMapSize(reader, scalar, 'public')).rejects.toThrow('SHARED_VALUE_MAP_REQUIRED')
+  })
+
   it('uses the same canonical traversal and metering as async reads, including shared subtrees', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const value = { rows: [null, true, -0, 'a'.repeat(65_535) + '🌳'], title: 'shared' }
@@ -30,6 +48,17 @@ describe('synchronous shared-value reads', () => {
     expect(readSharedValueSync(cas, selected.ref, 'public')).toBe(value.rows[3])
     expect(lookupSharedPathSync(cas, root, [2], 'public')).toBeUndefined()
     expect(lookupSharedPathSync(cas, root, ['1'], 'public')).toBeUndefined()
+  })
+
+  it('enumerates map keys and value references without hydrating unavailable values', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const root = await putSharedMap(cas, { zeta: { data: 'later' }, alpha: { data: 'earlier' } }, 'public')
+    const before = await readSharedMapEntries(cas, root, 'public')
+    expect(before.map(([key]) => key)).toEqual(['alpha', 'zeta'])
+    await cas.deleteNodes(before.map(([, ref]) => ref.ref.slice(11)), 'public')
+    expect(await readSharedMapEntries(cas, root, 'public')).toEqual(before)
+    await expect(readSharedValue(cas, root, 'public')).rejects.toThrow(SharedValueMissingDependencyError)
+    await expect(readSharedMapEntries(cas, root, 'public', { maxEntries: 1 })).rejects.toThrow('SHARED_VALUE_ENTRIES_EXCEEDED')
   })
 
   it('hydrates only a selected map path and value, leaving unrelated sibling graphs cold', async () => {

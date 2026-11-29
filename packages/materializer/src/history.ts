@@ -1,6 +1,10 @@
 import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes } from '@chronolog/canonical'
 import { compareOperationOrder, MAX_HISTORY_INCLUSION_DEPTH, MAX_HISTORY_INCLUSION_OPERATIONS, normalizeHistoryInclusion, verifyImportedOperation, verifySignedOperation, type HistoryInclusion, type OperationCore, type SignedOperation } from '@chronolog/protocol'
-import { casRef, parseCasRef, putSharedValue, readSharedValue, sharedRef, SharedValueMissingDependencyError, type CasPartition, type ContentAddressedStore, type SharedValueInput } from '@chronolog/records'
+import {
+  casRef, lookupSharedMap, parseCasRef, putSharedMap, putSharedValue, readSharedMap, readSharedMapEntries, readSharedValue,
+  sharedMapSize, sharedRef, SharedValueMissingDependencyError, updateSharedMap,
+  type CasPartition, type ContentAddressedStore, type SharedJsonValue, type SharedReference,
+} from '@chronolog/records'
 import type { KernelOperationInput } from './kernel.js'
 import { MissingDependencyError } from './quickjs-sandbox.js'
 
@@ -98,11 +102,106 @@ export function replayHistoryResourceHashes(cores: readonly OperationCore[]): re
   return [...hashes].sort()
 }
 
-/** Store a logical value containing complete signed operations; typed holes share unchanged subtrees. */
-export async function putReplayHistory(cas: ContentAddressedStore, entries: readonly ReplayHistorySource[], partition: CasPartition = 'private'): Promise<string> {
+export interface ReplayHistoryIndex {
+  readonly operationsRef: string
+  readonly count: number
+  readonly resources: readonly string[]
+}
+
+export interface ReplayHistoryHeader {
+  readonly opId: string
+  readonly sourceLogId: string
+  readonly author: string
+  readonly authorTimestampMs: bigint
+  readonly visibility: 'public' | 'encrypted'
+  readonly group?: string
+  readonly epoch?: number
+}
+
+function compareHeaders(a: ReplayHistoryHeader, b: ReplayHistoryHeader): number {
+  return a.authorTimestampMs < b.authorTimestampMs ? -1 : a.authorTimestampMs > b.authorTimestampMs ? 1
+    : a.author < b.author ? -1 : a.author > b.author ? 1 : a.opId < b.opId ? -1 : a.opId > b.opId ? 1 : 0
+}
+
+/** Metadata from a verified history, without fetching signed payloads or signatures. */
+export async function readReplayHistoryHeaders(cas: ContentAddressedStore, historyRef: string, partition: CasPartition | 'any' = 'any'): Promise<readonly ReplayHistoryHeader[]> {
+  const index = await readReplayHistoryIndex(cas, historyRef, partition)
+  const headers: ReplayHistoryHeader[] = []
+  try {
+    const entries = await readSharedMapEntries(cas, index.operationsRef, partition, { maxEntries: MAX_REPLAY_HISTORY_OPERATIONS })
+    for (const [opId, ref] of entries) {
+      const fields = await readSharedMapEntries(cas, ref.ref, partition, { maxEntries: 8 })
+      const values: Record<string, SharedJsonValue> = {}
+      for (const [key, child] of fields) {
+        if (!['opId', 'sourceLogId', 'author', 'authorTimestampMs', 'visibility', 'signed', 'group', 'epoch'].includes(key)) throw new Error('REPLAY_HISTORY_INVALID')
+        if (key !== 'signed') values[key] = await readSharedValue(cas, child.ref, partition, { maxEntries: 1, maxNodes: 1 })
+      }
+      if (!HASH.test(opId) || values.opId !== opId || typeof values.sourceLogId !== 'string' || !HASH.test(values.sourceLogId) ||
+          typeof values.author !== 'string' || !HASH.test(values.author) || typeof values.authorTimestampMs !== 'string' || !/^(?:0|[1-9][0-9]{0,18})$/u.test(values.authorTimestampMs) ||
+          BigInt(values.authorTimestampMs) > (1n << 63n) - 1n ||
+          (values.visibility !== 'public' && values.visibility !== 'encrypted') || !fields.some(([key]) => key === 'signed') ||
+          !validContext(values) || (values.visibility === 'public' ? values.group !== undefined || values.epoch !== undefined : values.group === undefined || values.epoch === undefined) ||
+          (partition === 'public' && values.visibility !== 'public')) throw new Error('REPLAY_HISTORY_INVALID')
+      headers.push({
+        opId, sourceLogId: values.sourceLogId, author: values.author, authorTimestampMs: BigInt(values.authorTimestampMs), visibility: values.visibility,
+        ...(values.group === undefined ? {} : { group: values.group as string }), ...(values.epoch === undefined ? {} : { epoch: values.epoch as number }),
+      })
+    }
+  } catch (error) {
+    if (error instanceof SharedValueMissingDependencyError) throw new MissingDependencyError(error.hash, 'cas')
+    throw error
+  }
+  return headers.sort(compareHeaders)
+}
+
+/** Read just the typed history root and shared map header; signed operation values remain lazy. */
+export async function readReplayHistoryIndex(cas: ContentAddressedStore, historyRef: string, partition: CasPartition | 'any' = 'any'): Promise<ReplayHistoryIndex> {
+  const rootHash = parseCasRef(historyRef)
+  const root = await cas.get(rootHash, partition)
+  if (root === null) throw new MissingDependencyError(rootHash, 'cas')
+  const descriptor = assertCanonicalCbor(root.bytes, DEFAULT_DECODE_LIMITS)
+  if (!Array.isArray(descriptor) || descriptor.length !== 4 || descriptor[0] !== 'chronolog-history/v2' ||
+      !(descriptor[1] instanceof Uint8Array) || descriptor[1].length !== 32 ||
+      typeof descriptor[2] !== 'bigint' || descriptor[2] < 0n || descriptor[2] > BigInt(MAX_REPLAY_HISTORY_OPERATIONS) ||
+      !Array.isArray(descriptor[3])) throw new Error('REPLAY_HISTORY_INVALID')
+  const operationsHash = bytesToHex(descriptor[1])
+  const resources = descriptor[3].map(hash => {
+    if (!(hash instanceof Uint8Array) || hash.length !== 32) throw new Error('REPLAY_HISTORY_INVALID')
+    return bytesToHex(hash)
+  })
+  const links = [...new Set([operationsHash, ...resources])].sort()
+  if (resources.some((hash, index) => index > 0 && resources[index - 1]! >= hash) ||
+      root.links.length !== links.length || root.links.some((hash, index) => hash !== links[index])) throw new Error('REPLAY_HISTORY_INVALID')
+  const operationsRef = casRef(operationsHash)
+  try {
+    if (await sharedMapSize(cas, operationsRef, partition) !== Number(descriptor[2])) throw new Error('REPLAY_HISTORY_COUNT_MISMATCH')
+  } catch (error) {
+    if (error instanceof SharedValueMissingDependencyError) throw new MissingDependencyError(error.hash, 'cas')
+    throw error
+  }
+  return { operationsRef, count: Number(descriptor[2]), resources }
+}
+
+async function storeHistoryIndex(cas: ContentAddressedStore, index: ReplayHistoryIndex, partition: CasPartition): Promise<string> {
+  const hash = parseCasRef(index.operationsRef)
+  return casRef(await cas.put(encodeCanonicalCbor([
+    'chronolog-history/v2', hexToBytes(hash), BigInt(index.count), index.resources.map(hexToBytes),
+  ]), [hash, ...index.resources], partition))
+}
+
+/** Store a canonical operation map, sharing complete signed leaves and payload resource edges. */
+export function putReplayHistory(cas: ContentAddressedStore, entries: readonly ReplayHistorySource[], partition: CasPartition = 'private'): Promise<string> {
+  return extendReplayHistory(cas, null, entries, partition)
+}
+
+/** Append by immutable map updates without reading any already committed signed operation body. */
+export async function extendReplayHistory(cas: ContentAddressedStore, baseHistoryRef: string | null, entries: readonly ReplayHistorySource[], partition: CasPartition = 'private'): Promise<string> {
   if (entries.length > MAX_REPLAY_HISTORY_OPERATIONS) throw new Error('REPLAY_OPERATION_LIMIT')
-  const operations: Record<string, SharedValueInput> = {}
+  const allowed = partition === 'private' ? 'any' : 'public'
+  const base = baseHistoryRef === null ? null : await readReplayHistoryIndex(cas, baseHistoryRef, allowed)
+  const operations: Record<string, SharedReference> = {}
   const cores: OperationCore[] = []
+  let added = 0
   for (const entry of entries) {
     if (!validContext(entry)) throw new Error('REPLAY_HISTORY_INVALID')
     const { core, opId } = await verifySignedOperation(entry.signed)
@@ -118,42 +217,34 @@ export async function putReplayHistory(cas: ContentAddressedStore, entries: read
     }
     const ref = await putSharedValue(cas, { ...value, signed: { ...value.signed } }, partition)
     const previous = operations[id]
-    if (previous !== undefined && (previous as { readonly ref: string }).ref !== ref) throw new Error('REPLAY_HISTORY_CONTEXT_CONFLICT')
+    if (previous !== undefined) {
+      if (previous.ref !== ref) throw new Error('REPLAY_HISTORY_CONTEXT_CONFLICT')
+      continue
+    }
+    const existing = base === null ? undefined : await lookupSharedMap(cas, base.operationsRef, id, allowed)
+    if (existing !== undefined && existing.ref !== ref) throw new Error('REPLAY_HISTORY_CONTEXT_CONFLICT')
+    if (existing === undefined) added++
     operations[id] = sharedRef(ref)
   }
-  const valueRef = await putSharedValue(cas, { format: 'chronolog-replay-history/v1', operations }, partition)
-  const resources = replayHistoryResourceHashes(cores)
-  const valueHash = parseCasRef(valueRef)
-  // The typed history codec contributes resource edges that are opaque inside signed CBOR.
-  // The logical shared map remains representation-independent and shares every unchanged subtree.
-  return casRef(await cas.put(encodeCanonicalCbor(['chronolog-history/v1', hexToBytes(valueHash), resources.map(hexToBytes)]), [valueHash, ...resources], partition))
+  const count = (base?.count ?? 0) + added
+  if (count > MAX_REPLAY_HISTORY_OPERATIONS) throw new Error('REPLAY_OPERATION_LIMIT')
+  const operationsRef = base === null
+    ? await putSharedMap(cas, operations, partition)
+    : await updateSharedMap(cas, base.operationsRef, operations, partition)
+  const resources = [...new Set([...(base?.resources ?? []), ...replayHistoryResourceHashes(cores)])].sort()
+  return storeHistoryIndex(cas, { operationsRef, count, resources }, partition)
 }
 
 /** Read the complete logical history, verify original signatures, and derive its canonical order. */
 export async function readReplayHistory(cas: ContentAddressedStore, historyRef: string, partition: CasPartition | 'any' = 'any'): Promise<readonly ReplayHistoryEntry[]> {
-  const rootHash = parseCasRef(historyRef)
-  const root = await cas.get(rootHash, partition)
-  if (root === null) throw new MissingDependencyError(rootHash, 'cas')
-  const descriptor = assertCanonicalCbor(root.bytes, DEFAULT_DECODE_LIMITS)
-  if (!Array.isArray(descriptor) || descriptor.length !== 3 || descriptor[0] !== 'chronolog-history/v1' ||
-      !(descriptor[1] instanceof Uint8Array) || descriptor[1].length !== 32 || !Array.isArray(descriptor[2])) throw new Error('REPLAY_HISTORY_INVALID')
-  const valueHash = bytesToHex(descriptor[1])
-  const resources = descriptor[2].map(hash => {
-    if (!(hash instanceof Uint8Array) || hash.length !== 32) throw new Error('REPLAY_HISTORY_INVALID')
-    return bytesToHex(hash)
-  })
-  if (resources.some((hash, index) => index > 0 && resources[index - 1]! >= hash) ||
-      JSON.stringify(root.links) !== JSON.stringify([...new Set([valueHash, ...resources])].sort())) throw new Error('REPLAY_HISTORY_INVALID')
-  let value: Awaited<ReturnType<typeof readSharedValue>>
-  try { value = await readSharedValue(cas, valueHash, partition) } catch (error) {
+  const index = await readReplayHistoryIndex(cas, historyRef, partition)
+  let value: Awaited<ReturnType<typeof readSharedMap>>
+  try { value = await readSharedMap(cas, index.operationsRef, partition, { maxEntries: MAX_REPLAY_HISTORY_OPERATIONS }) } catch (error) {
     if (error instanceof SharedValueMissingDependencyError) throw new MissingDependencyError(error.hash, 'cas')
     throw error
   }
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('REPLAY_HISTORY_INVALID')
-  const manifest = value as Readonly<Record<string, unknown>>
-  if (Object.keys(manifest).length !== 2 || manifest.format !== 'chronolog-replay-history/v1' || manifest.operations === null || typeof manifest.operations !== 'object' || Array.isArray(manifest.operations)) throw new Error('REPLAY_HISTORY_INVALID')
-  const stored = Object.entries(manifest.operations as Record<string, StoredOperation>)
-  if (stored.length > MAX_REPLAY_HISTORY_OPERATIONS) throw new Error('REPLAY_OPERATION_LIMIT')
+  const stored = Object.entries(value as unknown as Record<string, StoredOperation>)
+  if (stored.length !== index.count) throw new Error('REPLAY_HISTORY_COUNT_MISMATCH')
   const entries: ReplayHistoryEntry[] = []
   for (const [id, item] of stored) {
     if (item === null || typeof item !== 'object' || id !== item.opId || !HASH.test(id) ||
@@ -162,12 +253,13 @@ export async function readReplayHistory(cas: ContentAddressedStore, historyRef: 
         typeof item.signed.signature !== 'string' || !/^[0-9a-f]{128}$/u.test(item.signed.signature) || Object.keys(item.signed).length !== 2 || !validContext(item)) throw new Error('REPLAY_HISTORY_INVALID')
     const signed: SignedOperation = { coreBytes: hexToBytes(item.signed.coreBytes), signature: hexToBytes(item.signed.signature) }
     const { core, opId } = await verifySignedOperation(signed)
+    if (partition === 'public' && core.visibility !== 'public') throw new Error('REPLAY_HISTORY_PRIVATE_OPERATION')
     if (bytesToHex(opId) !== id || bytesToHex(core.logId) !== item.sourceLogId || bytesToHex(core.author) !== item.author ||
         core.authorTimestampMs.toString() !== item.authorTimestampMs || core.visibility !== item.visibility ||
         item.group !== core.encryptionContext?.group || item.epoch !== core.encryptionContext?.epoch) throw new Error('REPLAY_HISTORY_INVALID')
     entries.push({ core, opId, signed, ...(item.group === undefined ? {} : { group: item.group }), ...(item.epoch === undefined ? {} : { epoch: item.epoch }) })
   }
   entries.sort((a, b) => compareOperationOrder({ ...a.core, opId: a.opId }, { ...b.core, opId: b.opId }))
-  if (JSON.stringify(replayHistoryResourceHashes(entries.map(entry => entry.core))) !== JSON.stringify(resources)) throw new Error('REPLAY_HISTORY_RESOURCE_MISMATCH')
+  if (JSON.stringify(replayHistoryResourceHashes(entries.map(entry => entry.core))) !== JSON.stringify(index.resources)) throw new Error('REPLAY_HISTORY_RESOURCE_MISMATCH')
   return entries
 }

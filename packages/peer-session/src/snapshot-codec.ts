@@ -354,7 +354,7 @@ export async function openSnapshotBundle(
       const rawOutput = casNodes.find(node => node.hash === parseCasRef(header.derivation!.outputRef))
       if (rawOutput === undefined) return null
       const output = decodeRecord<{ readonly format: string; readonly logId: string; readonly cacheRef: string; readonly stateRoot: string; readonly historyDigest: string }>(decodeCasNode(rawOutput.bytes).bytes)
-      if (output.format !== 'chronolog-replay-output/v1' || output.logId !== logId || output.stateRoot !== header.stateRoot ||
+      if (output.format !== 'chronolog-replay-output/v2' || output.logId !== logId || output.stateRoot !== header.stateRoot ||
           output.historyDigest !== header.historyDigest ||
           parseCasRef(output.cacheRef) !== computeBlobDagHash(cacheBytes)) return null
     }

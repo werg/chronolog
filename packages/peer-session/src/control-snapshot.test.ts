@@ -173,6 +173,22 @@ describe('snapshotTrust: administrators', () => {
 })
 
 describe('snapshotTrust: verify (default)', () => {
+  it('never uses provisional control state as an owner checkpoint or branch origin', async () => {
+    const { a, b, open, source } = await fixture({ members: 1 })
+    const returningOwner = await openApplicationDevice({
+      store: new MemoryBytesStore(), create: true,
+      managedSigner: a.identity, managedWrapKey: a.wrapKey,
+      ...(a.pqWrapKey === undefined ? {} : { managedPqWrapKey: a.pqWrapKey }),
+    })
+    const victim = await open(returningOwner, true)
+    expect(victim.isReader(a.identity.publicKey)).toBe(true)
+    expect(await victim.importControlSnapshot(await forgedBundle(source, b))).toBe(true)
+    expect(victim.controlSnapshot).toBe('provisional')
+    expect(victim.snapshotProvisional).toBe(false)
+    await expect(victim.checkpoint()).rejects.toThrow('CHECKPOINT_SOURCE_INCOMPLETE')
+    await expect(victim.fork()).rejects.toThrow('BRANCH_SOURCE_INCOMPLETE')
+  })
+
   it('serves reads from a provisional bundle while access comes from the own replay, then settles in the background', async () => {
     const { open, source, tick } = await fixture()
     const bundle = (await source.exportControlSnapshot())!

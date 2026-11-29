@@ -460,6 +460,46 @@ export async function readSharedMap(cas: ContentAddressedStore, ref: string, par
 }
 export const getSharedMap = readSharedMap
 
+function* mapSizeSteps(ref: string): ReadSteps<number> {
+  const node = yield hashOf(ref)
+  if (node.kind !== 'object') return fail('SHARED_VALUE_MAP_REQUIRED')
+  return node.size
+}
+
+/** Read the committed object size from its canonical root, without loading its entries. */
+export function sharedMapSize(cas: ContentAddressedStore, ref: string, partition: ReadPartition = 'any', options: SharedValueReadOptions = {}): Promise<number> {
+  return readAsync(new Work(cas, partition, options, options.onRead), mapSizeSteps(ref))
+}
+
+export function sharedMapSizeSync(cas: ContentAddressedStore, ref: string, partition: ReadPartition = 'any', options: SharedValueReadOptions = {}): number {
+  return readSync(new Work(cas, partition, options, options.onRead), mapSizeSteps(ref))
+}
+
+function* mapEntriesSteps(ref: string): ReadSteps<readonly (readonly [string, SharedReference])[]> {
+  const node = yield hashOf(ref)
+  if (node.kind !== 'object') return fail('SHARED_VALUE_MAP_REQUIRED')
+  const entries: [string, SharedReference][] = []
+  function* walk(hash: string, prefix: string): ReadSteps<TrieSummary> {
+    const branch = assertTrie(yield hash, prefix)
+    if (branch.kind === 'leaf') {
+      for (const [key, value] of branch.entries) entries.push([key, sharedRef(value)])
+    } else {
+      const left = yield* walk(branch.left, `${branch.prefix}0`)
+      const right = yield* walk(branch.right, `${branch.prefix}1`)
+      childrenMatch(branch, left, right)
+    }
+    return { hash, prefix: branch.prefix, size: branch.size }
+  }
+  if (node.root !== null && (yield* walk(node.root, '')).size !== node.size) return fail('SHARED_VALUE_TRIE_INVALID')
+  if (entries.length !== node.size) return fail('SHARED_VALUE_TRIE_INVALID')
+  return entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+}
+
+/** Enumerate canonical map keys and typed value holes without loading the values. */
+export function readSharedMapEntries(cas: ContentAddressedStore, ref: string, partition: ReadPartition = 'any', options: SharedValueReadOptions = {}): Promise<readonly (readonly [string, SharedReference])[]> {
+  return readAsync(new Work(cas, partition, options, options.onRead), mapEntriesSteps(ref))
+}
+
 function* lookup(root: string | null, key: string): ReadSteps<string | undefined> {
   const bits = keyBits(key)
   let hash = root, prefix = ''

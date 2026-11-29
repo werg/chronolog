@@ -29,9 +29,10 @@
  * is not covered drops the frontier and the replica replays every op it holds.
  */
 import type { SigningIdentity } from '@chronolog/authority'
-import { combineHistoryDigests, computeStateRoot, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
+import { combineHistoryDigests, computeStateRoot, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
 import { isControlTopic, type ComputationResult } from '@chronolog/protocol'
-import { parseCasRef, type ContentAddressedStore } from '@chronolog/records'
+import { parseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
+import { StoredSnapshotBundle } from './snapshot-bundle-store.js'
 import type { ReplicaKernels } from './replica-kernels.js'
 import type { SessionContent } from './session-content.js'
 import { compareInputs } from './session-model.js'
@@ -42,6 +43,9 @@ export interface ControlSnapshotsOptions {
   readonly logId: string
   readonly identity: SigningIdentity
   readonly cas: ContentAddressedStore
+  readonly store: BytesStore
+  readonly pendingBundleKey: string
+  readonly invalidateLocalCache: () => Promise<void>
   readonly kernels: ReplicaKernels
   readonly content: SessionContent
   readonly replayCheckpoint: ReplayCheckpointCompiler
@@ -49,6 +53,8 @@ export interface ControlSnapshotsOptions {
   /** Report a disproved bundle (`status.snapshotRejections`). */
   readonly reject: (rejection: SnapshotRejection) => void
 }
+
+export const PENDING_CONTROL_SNAPSHOT_KEY = 'pending-control-snapshot'
 
 interface Frontier {
   readonly sealer: string
@@ -89,16 +95,46 @@ export class ControlSnapshots {
   #mainAnchor: { readonly kernel: TopicKernel; readonly restores: number } | null = null
   readonly #rejectedBundles = new Set<string>()
   #adopted = 0
-  #replayBase: ComputationResult | null = null
+  #replayBase: { readonly computation: ComputationResult; readonly verification: ReplayCheckpointBase['verification'] | null } | null = null
+  readonly #storedBundle: StoredSnapshotBundle
+  #pendingBundle: Uint8Array | null = null
 
-  constructor(options: ControlSnapshotsOptions) { this.#o = options }
+  constructor(options: ControlSnapshotsOptions) {
+    this.#o = options
+    this.#storedBundle = new StoredSnapshotBundle(options.store, options.pendingBundleKey)
+  }
+
+  restagePendingBundle(bytes: Uint8Array): void {
+    if (bytes.length === 0) return
+    this.#storedBundle.restaged()
+    this.#pendingBundle = bytes.slice()
+  }
+
+  /** Restore before the control admission pass; its original signer and current policy are rechecked. */
+  async restorePending(): Promise<void> {
+    const bytes = this.#pendingBundle
+    if (bytes === null) return
+    this.#pendingBundle = null
+    if (!await this.adopt(bytes)) this.#storedBundle.save(null)
+  }
+
+  get pendingBundleWrites(): Promise<void> { return this.#storedBundle.writes }
+
+  #invalidateComputation(): void {
+    if (this.#replayBase !== null) this.#replayBase = { ...this.#replayBase, verification: null }
+  }
 
   get provisional(): boolean { return this.#provisional !== null }
   get trusted(): boolean { return this.#trusted !== null }
   get state(): ControlSnapshotState | null { return this.#provisional !== null ? 'provisional' : this.#trusted !== null ? 'trusted' : null }
   /** Control bundles this replica adopted (provisional or trusted). */
   get adopted(): number { return this.#adopted }
-  get replayBase(): ComputationResult | null { return this.#replayBase }
+  get replayBase(): ComputationResult | null { return this.#replayBase?.computation ?? null }
+  get checkpointBase(): ReplayCheckpointBase | null {
+    const base = this.#replayBase
+    return base === null || base.verification === null || this.#provisional !== null
+      ? null : { computation: base.computation, verification: base.verification }
+  }
 
   /** True while the main kernel's frontier is a control bundle's (it holds no application state yet). */
   get mainIsControlOnly(): boolean {
@@ -108,12 +144,20 @@ export class ControlSnapshots {
 
   /** The main kernel was replaced: a provisional bundle state is gone with it (the control kernel never held it). */
   mainReplaced(): void {
+    if (this.#provisional !== null) {
+      this.#storedBundle.save(null)
+      this.#invalidateComputation()
+    }
     this.#provisional = null
     this.#mainAnchor = null
   }
 
   /** The control kernel dropped its frontier (an op sorted before it): nothing rests on a trusted bundle any more. */
-  controlReset(): void { this.#trusted = null }
+  controlReset(): void {
+    this.#trusted = null
+    this.#invalidateComputation()
+    this.#storedBundle.save(null)
+  }
 
   /**
    * Export this replica's control state as a control bundle sealed by this device: the control
@@ -124,19 +168,20 @@ export class ControlSnapshots {
    */
   async export(options: { readonly includeReachableCas?: boolean; readonly minOps?: number; readonly excludesPublicOps: boolean }): Promise<Uint8Array | null> {
     const control = this.#o.kernels.control
-    if (control === null || this.#provisional !== null || options.excludesPublicOps) return null
+    if (control === null || this.#provisional !== null || this.#trusted !== null || options.excludesPublicOps) return null
     if (control.pendingDependencies.length > 0) return null
     const total = control.materializedOutcomes.length + control.frontierOrderLength
     if (total < Math.max(1, options.minOps ?? 1)) return null
+    const base = this.checkpointBase
     const checkpoint = await this.#o.replayCheckpoint({
       inputs: [...this.#o.inputs().values()].filter(i => i.core.visibility === 'public'), scope: 'control',
       materialized: control,
-      ...(this.#replayBase === null ? {} : { base: this.#replayBase }),
+      ...(base === null ? {} : { base }),
     })
     const { cache, derivation } = checkpoint
     const current = control.snapshot()
     if (cache.stateRoot !== current.stateRoot || cache.historyDigest !== current.historyDigest) throw new Error('CONTROL_SNAPSHOT_REPLAY_MISMATCH')
-    this.#replayBase = derivation
+    this.#replayBase = { computation: derivation, verification: base?.verification ?? 'replayed' }
     const roots = new Set([parseCasRef(derivation.drvRef), parseCasRef(derivation.outputRef)])
     const casNodes = options.includeReachableCas === false
       ? [{ hash: parseCasRef(derivation.outputRef), bytes: (await this.#o.cas.getRaw(parseCasRef(derivation.outputRef), 'public'))!, partition: 'public' as const }]
@@ -199,9 +244,13 @@ export class ControlSnapshots {
       return false
     }
     this.#mainAnchor = { kernel: main, restores: main.cacheRestores }
-    this.#replayBase = header.derivation
+    this.#replayBase = header.derivation === null ? null : {
+      computation: header.derivation, verification: !trusted ? null : sealedHere ? 'admitted' : 'administrator-trusted',
+    }
     this.#provisional = trusted ? null : frontier
     this.#trusted = trusted && !sealedHere ? frontier : null
+    if (!sealedHere) await this.#o.invalidateLocalCache()
+    this.#storedBundle.save(sealedHere ? null : bytes)
     this.#adopted++
     return true
   }
@@ -241,6 +290,8 @@ export class ControlSnapshots {
     if (this.#trusted !== trusted) return false
     this.#trusted = null
     this.#mainAnchor = null
+    this.#invalidateComputation()
+    this.#storedBundle.save(null)
     return true
   }
 
@@ -290,6 +341,8 @@ export class ControlSnapshots {
     if (!audit && this.#provisional !== job.pending) { verifier.dispose(); return false }
     const rev = verifier.revision('local')
     const forged = rev.stateRoot !== job.pending.stateRoot || rev.historyDigest !== job.pending.historyDigest
+    if (!forged) this.#invalidateComputation() // Matching state does not verify policy metadata or the exact derivation inputs.
+    this.#storedBundle.save(null)
     if (audit && !forged) {
       this.#trusted = null
       verifier.dispose()

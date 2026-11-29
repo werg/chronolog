@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { MessageChannel } from 'node:worker_threads'
+import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { decodeSignedOperation } from '@chronolog/protocol'
 import { MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
@@ -8,6 +10,7 @@ import type { ApplicationSession } from './session.js'
 import { createApplicationOwner } from './session-owner.js'
 import { connectApplicationOwner } from './worker-application.js'
 import type { ApplicationWorkerEndpoint } from './worker-transport.js'
+import { readSnapshotBundleHeader } from './snapshot-codec.js'
 
 const REDUCER = `export default {
   reduce(state, tx, ctx) {
@@ -45,10 +48,19 @@ describe('checkpoint-only session execution', () => {
     const checkpoint = await source.checkpoint()
     const executionNodes = await source.exportCasNodes(Object.values(checkpoint.snapshot.executionState).map(parseCasRef), false, { subgraph: true })
     const bundle = (await source.exportMaterializedSnapshot({ includeReachableCas: false }))!
+    const base = (await readSnapshotBundleHeader(bundle, source.logId))!.derivation!
+    const provenanceNodes = await source.exportCasNodes([parseCasRef(base.drvRef), parseCasRef(base.outputRef)], false, { subgraph: true })
+    const oldCoreBytes = (await source.exportFacts()).publicOps.map(bytes => utf8(bytesToHex(decodeSignedOperation(bytes).coreBytes)))
+    // Retain the exact history index and recipe, while deliberately withholding the old signed
+    // bodies. State transitions, new checkpoints and forks must not load those audit-only bytes.
+    const withheld = new Set(provenanceNodes.filter(node => oldCoreBytes.some(body => Buffer.from(node.bytes).includes(Buffer.from(body)))).map(node => node.hash))
+    expect(withheld.size).toBeGreaterThan(0)
     const fresh = await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: device.identity, managedWrapKey: device.wrapKey,
       ...(device.pqWrapKey === undefined ? {} : { managedPqWrapKey: device.pqWrapKey }),
     })
-    const restored = await createApplicationSession({ device: fresh, genesis: created.genesisBytes, casNodes: [...created.casNodes, ...executionNodes] })
+    const restored = await createApplicationSession({ device: fresh, genesis: created.genesisBytes,
+      casNodes: [...created.casNodes, ...executionNodes, ...provenanceNodes.filter(node => !withheld.has(node.hash))],
+    })
     sessions.push(restored)
     expect(await restored.importMaterializedSnapshot(bundle)).toBe(true)
     expect(restored.snapshotProvisional).toBe(false)
@@ -100,5 +112,14 @@ describe('checkpoint-only session execution', () => {
     await source.mergeFacts(suffix)
     expect(restored.revision().stateRoot).toBe(source.revision().stateRoot)
     expect(restored.revision().historyDigest).toBe(source.revision().historyDigest)
+    const continued = await restored.checkpoint()
+    const full = await source.checkpoint()
+    expect(continued.historyRef).toBe(full.historyRef)
+    expect(continued.snapshot.stateRoot).toBe(full.snapshot.stateRoot)
+    expect(continued.snapshot.historyDigest).toBe(full.snapshot.historyDigest)
+    const fork = await restored.fork({ topics: ['counter'] })
+    expect(fork.genesis.initialTopics.counter).toEqual(restored.topic('counter'))
+    for (const hash of withheld) expect(await restored.cas.getRaw(hash)).toBeNull()
+    expect((await restored.exportFacts()).publicOps).toHaveLength(1)
   })
 })

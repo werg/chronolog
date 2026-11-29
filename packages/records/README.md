@@ -25,7 +25,7 @@ Object codecs (`cas-objects.ts`):
 | `chronolog-pkg/v1` | `putPackageDag`, `encodePackageNode`, `decodePackageNode`, `tryDecodePackageNode`, `assertValidPackageNode`, `computePackageHash`, `resolvePackageRelativePath` |
 | `chronolog-tree/v1` | `putTreeDag`, `encodeTreeNode`, `decodeTreeNode`, `normalizePosixPath` |
 | `chronolog-drv/v1` | `putDerivationNode`, `encodeDerivationNode`, `decodeDerivationNode`, `assertValidDerivationNode` |
-| `chronolog-shared/v1` | `sharedRef`, `putSharedValue`, `readSharedValue`, `readSharedValueSync`, `validateSharedValue`, `putSharedMap`, `readSharedMap`, `lookupSharedMap`, `lookupSharedMapSync`, `lookupSharedPath`, `lookupSharedPathSync`, `updateSharedMap` |
+| `chronolog-shared/v1` | `sharedRef`, `putSharedValue`, `readSharedValue`, `readSharedValueSync`, `validateSharedValue`, `putSharedMap`, `readSharedMap`, `readSharedMapEntries`, `sharedMapSize`, `sharedMapSizeSync`, `lookupSharedMap`, `lookupSharedMapSync`, `lookupSharedPath`, `lookupSharedPathSync`, `updateSharedMap` |
 
 References use `casRef`, `parseCasRef` and `tryParseCasRef` (`cas:sha256-<64 hex>`). See [CAS, packages and derivations](../../docs/PACKAGES_AND_DERIVATIONS.md).
 
@@ -43,6 +43,10 @@ const second = await putSharedValue(cas, { page: sharedRef(shared) }, 'public')
 Objects use a canonical compressed binary trie over SHA-256 key digests; collision buckets sort original keys. Arrays use the same stable keyed storage for their numeric indices while retaining ordered array semantics. Strings above 64 KiB use fixed UTF-8 byte chunks. This shape depends only on the logical value, including after insertion and deletion.
 
 `updateSharedMap(cas, root, changes, partition)` copies only each changed key's trie path. `undefined` deletes a key and `null` stores JSON null. `lookupSharedMap` and `lookupSharedPath` return a typed reference to the selected value without materializing sibling values. `readSharedMap` (also exported as `getSharedMap`) expands the complete object; `validateSharedValue` audits the complete graph without retaining its materialized containers. Persistent updates validate the paths they access and retain unvisited sibling references.
+
+`sharedMapSize` and `sharedMapSizeSync` read the committed member count from the canonical object root without loading its entry trie. They validate that root and its explicit links; use `validateSharedValue` when the whole descendant graph must be checked.
+
+`readSharedMapEntries` validates the map trie and returns sorted `[key, SharedReference]` pairs without loading the values. A caller can inspect selected fields through `lookupSharedPath` while large payload subtrees remain absent. Enumeration still visits every map key; it does not claim constant work.
 
 `readSharedValueSync`, `lookupSharedMapSync` and `lookupSharedPathSync` use the same canonical traversal with `cas.getSync`. A cold node throws `SharedValueMissingDependencyError`; it never becomes a missing key or JSON null. This lets synchronous VM and SQL callbacks suspend while their caller hydrates just the requested path. Async and sync readers accept `SharedValueReadOptions.onRead(encodedBytes)`, called for every visited node, including repeated cached reads, so deterministic metering is independent of cache residency.
 

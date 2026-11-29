@@ -4,7 +4,7 @@
  * `session.admission.*` API (status, policies, checkpoints, evidence, checkpoint bootstrap) and
  * the `$seals` readers.
  */
-import { privateSealsTopic, isControlTopic, type ComputationResult, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
+import { privateSealsTopic, isControlTopic, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
 import {
   check,
   computeAdmissionScopeId,
@@ -19,7 +19,7 @@ import {
   type PinnedFrontier,
   type SigningIdentity,
 } from '@chronolog/authority'
-import type { KernelOperationInput, ReplayCheckpointCompiler, TopicKernel } from '@chronolog/materializer'
+import type { KernelOperationInput, ReplayCheckpointBase, ReplayCheckpointCompiler, TopicKernel } from '@chronolog/materializer'
 import { compareInputs, inputOrder } from './session-model.js'
 import type { BytesStore } from '@chronolog/records'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
@@ -324,7 +324,7 @@ export interface SessionAdmissionOptions {
   readonly kernel: () => TopicKernel
   readonly replayCheckpoint: ReplayCheckpointCompiler
   /** Exact history retained by an adopted checkpoint, including after fact compaction. */
-  readonly replayBase: () => ComputationResult | null
+  readonly replayBase: () => ReplayCheckpointBase | null
   /** Every held op as kernel input (public plus decrypted). */
   readonly inputs: () => ReadonlyMap<string, KernelOperationInput>
   readonly retained: (opId: string) => boolean
@@ -496,6 +496,9 @@ export class SessionAdmission {
       // full private state checkpoints are separate private CAS computations, never public evidence.
       const included = this.#admittedThrough(options.throughMs).filter(i => !privateLog || i.core.visibility === 'public')
       const base = this.#o.replayBase()
+      // A new signature must not turn a revocable administrator-trust shortcut into an
+      // independently admitted computation. A state audit permits fresh local compilation.
+      check(base?.verification !== 'administrator-trusted', 'CHECKPOINT_BASE_AUDIT_REQUIRED')
       const checkpoint = await this.#o.replayCheckpoint({
         inputs: included, scope: privateLog ? 'control' : 'state',
         evidence: this.#decision.verifiedEvidence, pinnedFrontier: this.#pinnedFrontier,

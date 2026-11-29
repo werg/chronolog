@@ -83,8 +83,8 @@ import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
 import { SessionContent } from './session-content.js'
-import { PROVISIONAL_SNAPSHOT_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection } from './snapshot.js'
-import { ControlSnapshots, type ControlSnapshotState } from './control-snapshot.js'
+import { PENDING_SNAPSHOT_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection } from './snapshot.js'
+import { ControlSnapshots, PENDING_CONTROL_SNAPSHOT_KEY, type ControlSnapshotState } from './control-snapshot.js'
 import { readStoreKeysOrEntries, StoreChangeFeed, syncStoreChanges, type StoredItem } from './store-sync.js'
 import { ReplicaKernels } from './replica-kernels.js'
 import { createSessionSignals, onPageHidden } from './lifetime.js'
@@ -381,7 +381,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       prefix: this.#prefix,
       kernel: () => this.#kernel,
       replayCheckpoint: this.#replayCheckpoint,
-      replayBase: () => this.genesis.privateLog ? this.#controlSnapshots.replayBase : this.#snapshots.replayBase,
+      replayBase: () => this.genesis.privateLog ? this.#controlSnapshots.checkpointBase : this.#snapshots.checkpointBase,
       inputs: () => this.#facts.kernelInputs(this.#blindHostMode),
       retained: opId => this.#facts.isRetained(opId),
       addEvidence: (evidence, extra) => this.#facts.addEvidence(evidence, extra),
@@ -421,7 +421,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       store: this.#store,
       cacheKey: `${this.#prefix}/materialized-cache`,
       headsKey: `${this.#prefix}/${FACT_HEADS_KEY}`,
-      provisionalKey: `${this.#prefix}/${PROVISIONAL_SNAPSHOT_KEY}`,
+      pendingBundleKey: `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`,
       facts: this.#facts,
       content: this.#casApi,
       kernel: () => this.#kernel,
@@ -436,6 +436,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       hasDefaultKeys: () => this.#keyGroups.heldDefaultEpochs > 0,
       hasGroupBindings: () => this.#keyGroups.groupBindings(this.#kernel).size > 0,
       controlProvisional: () => this.#controlSnapshots.provisional,
+      controlTrusted: () => this.#controlSnapshots.trusted,
       mainIsControlOnly: () => this.#controlSnapshots.mainIsControlOnly,
     })
     this.#controlSnapshots = new ControlSnapshots({
@@ -444,12 +445,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       logId: this.logId,
       identity: this.device.identity,
       cas,
+      store: this.#store,
+      pendingBundleKey: `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`,
+      invalidateLocalCache: () => this.#snapshots.invalidateLocalCache(),
       kernels: this.#kernels,
       content: this.#casApi,
       reject: rejection => this.#snapshots.record(rejection),
     })
     if (options.materializedSnapshot !== undefined) this.#snapshots.stageBytes(options.materializedSnapshot)
-    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PROVISIONAL_SNAPSHOT_KEY}`])
+    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`])
 
     this.signals = createSessionSignals(this.applicationId, this.device.identity, author => this.#resolveSignalPolicy(author))
   }
@@ -919,7 +923,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const rest = entry.key.slice(prefix.length)
     if (this.#keyGroups.isKeyEntry(rest)) return this.#keyGroups.hydrate(rest, entry.value)
     if (rest === 'materialized-cache') { await this.#snapshots.hydrateLocalCache(entry.value); return false }
-    if (rest === PROVISIONAL_SNAPSHOT_KEY) { this.#snapshots.restageProvisional(entry.value); return false }
+    if (rest === PENDING_SNAPSHOT_KEY) { this.#snapshots.restagePendingBundle(entry.value); return false }
+    if (rest === PENDING_CONTROL_SNAPSHOT_KEY) { this.#controlSnapshots.restagePendingBundle(entry.value); return false }
     if (this.#admission.hydrate(rest, entry.value)) return this.#admission.pinnedFrontier !== null
     return this.#facts.ingestStoreEntry(rest, entry.value, source)
   }
@@ -1132,7 +1137,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   /**
-   * Export a snapshot bundle (v4, see snapshot-codec.ts) signed by this device: the state at the
+   * Export a snapshot bundle (v6, see snapshot-codec.ts) signed by this device: the state at the
    * latest verified admission checkpoint (with the evidence embedded) when there is one, otherwise
    * the current frontier, plus the CAS nodes reachable from it (standard modules excluded). On
    * private logs the body is AEAD-encrypted under the current default epoch key; the header (roots,
@@ -1299,6 +1304,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const prevRestores = this.#kernel.cacheRestores
 
     try {
+      await this.#controlSnapshots.restorePending()
       const { control, all: allByOpId, rewrapped } = await this.#kernels.admitHistory({
         logId: this.logId,
         facts: this.#facts,
@@ -1641,11 +1647,14 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     await this.#flushPendingMaterialization()
     return this.#serial(async () => {
       check(!this.#blindHostMode && this.isReader(this.identity.publicKey), 'CHECKPOINT_READER_REQUIRED')
-      check(!this.#snapshots.provisional && this.#kernel.pendingDependencies.length === 0 && this.#facts.undecryptedCount === 0, 'CHECKPOINT_SOURCE_INCOMPLETE')
-      return this.#replayCheckpoint({
+      check(!this.#snapshots.provisional && !this.#controlSnapshots.provisional && this.#kernel.pendingDependencies.length === 0 && this.#facts.undecryptedCount === 0, 'CHECKPOINT_SOURCE_INCOMPLETE')
+      const current = this.#kernel.snapshot()
+      const checkpoint = await this.#replayCheckpoint({
         scope: 'state', inputs: [...this.#facts.kernelInputs(false).values()], materialized: this.#kernel,
-        ...(this.#snapshots.replayBase === null ? {} : { base: this.#snapshots.replayBase }),
+        ...(this.#snapshots.checkpointBase === null ? {} : { base: this.#snapshots.checkpointBase }),
       })
+      check(checkpoint.snapshot.stateRoot === current.stateRoot && checkpoint.snapshot.historyDigest === current.historyDigest, 'CHECKPOINT_SOURCE_REPLAY_MISMATCH')
+      return checkpoint
     })
   }
 
@@ -1654,13 +1663,13 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     await this.#flushPendingMaterialization()
     return this.#serial(async () => {
       check(!this.#blindHostMode && this.isReader(this.identity.publicKey), 'BRANCH_READER_REQUIRED')
-      check(!this.#snapshots.provisional && this.#kernel.pendingDependencies.length === 0 && this.#facts.undecryptedCount === 0, 'BRANCH_SOURCE_INCOMPLETE')
+      check(!this.#snapshots.provisional && !this.#controlSnapshots.provisional && this.#kernel.pendingDependencies.length === 0 && this.#facts.undecryptedCount === 0, 'BRANCH_SOURCE_INCOMPLETE')
       const snapshot = this.#kernel.snapshot()
       check(options.expectedStateRoot === undefined || snapshot.stateRoot === options.expectedStateRoot, 'BRANCH_SOURCE_CHANGED')
       const mode = options.mode ?? 'closed'
       const checkpoint = await this.#replayCheckpoint({
         scope: 'state', inputs: [...this.#facts.kernelInputs(false).values()], materialized: this.#kernel,
-        ...(this.#snapshots.replayBase === null ? {} : { base: this.#snapshots.replayBase }),
+        ...(this.#snapshots.checkpointBase === null ? {} : { base: this.#snapshots.checkpointBase }),
       })
       check(checkpoint.snapshot.stateRoot === snapshot.stateRoot && checkpoint.snapshot.historyDigest === snapshot.historyDigest, 'BRANCH_SOURCE_REPLAY_MISMATCH')
       const sourceCheckpoint: BranchCheckpoint = { historyRef: checkpoint.historyRef, derivation: { ...checkpoint.derivation } }
@@ -2394,7 +2403,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       if (!this.#closed) {
         try { await this.#snapshots.persistLocal(this.#lastLocalRevision.digest) } catch { /* ignore on close */ }
       }
-      await this.#snapshots.provisionalWrites
+      await Promise.all([this.#snapshots.pendingBundleWrites, this.#controlSnapshots.pendingBundleWrites])
       this.#visibilityCleanup?.()
       this.#closed = true
       this.#lifetime.abort(new Error('SESSION_CLOSED'))

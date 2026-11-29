@@ -868,7 +868,7 @@ export class TopicKernel {
   readonly blindHostMode: boolean
   readonly #snapshotInterval: number
   readonly #policyContextDigest: string
-  readonly #missingBranchGroups: ReadonlyMap<string, string>
+  readonly #missingBranchGroups: Map<string, string>
 
   #order: KernelOperationInput[] = []
   readonly #sortedInputs = new SortedInputIndex<KernelOperationInput>(compareInputOrder)
@@ -1211,8 +1211,18 @@ export class TopicKernel {
         !validDigestMap(cache.historyDigests) || combineHistoryDigests(cache.historyDigests) !== cache.historyDigest) return false
     const neededCas = new Set<string>()
     extractRequiredCasHashes(cache.topics, neededCas)
-    for (const hash of neededCas) if (!this.cas.hasSync(hash, 'any') && await this.cas.get(hash, 'any') === null) return false
+    const allowed = this.blindHostMode || !this.genesis.privateLog ? 'public' : 'any'
+    for (const hash of neededCas) if (!this.cas.hasSync(hash, allowed) && await this.cas.get(hash, allowed) === null) return false
     return true
+  }
+
+  /** A verified complete partition resumes from its state, without its origin's plaintext seed. */
+  #restoreBranchAvailability(): void {
+    const held = new Set([
+      ...Object.keys(this.#executionState),
+      ...Object.keys(this.#topics).filter(topic => !isControlTopic(topic)).map(topic => groupOfTopic(this.#topics, topic)),
+    ])
+    for (const group of held) this.#missingBranchGroups.delete(group)
   }
 
   /**
@@ -1258,6 +1268,7 @@ export class TopicKernel {
     this.#topicHashes = computeTopicHashes(this.#topics)
     this.#resetLogs()
     this.#executionState = { ...cache.executionState }
+    this.#restoreBranchAvailability()
     for (let i = 0; i < this.#outcomes.length; i++) {
       const o = this.#outcomes[i]!
       const group = this.genesis.privateLog && o.visibility === 'encrypted' ? (order[i]!.group ?? DEFAULT_GROUP) : null
@@ -1303,6 +1314,7 @@ export class TopicKernel {
     this.#executionState = { ...checkpoint.executionState }
     this.#topics = this.blindHostMode && this.genesis.privateLog ? filterPublicTopics(structuredClone(checkpoint.topics)) : structuredClone(checkpoint.topics)
     this.#topicHashes = computeTopicHashes(this.#topics)
+    this.#restoreBranchAvailability()
     this.#resetLogs()
     this.#historyDigests = new Map(Object.entries(checkpoint.historyDigests))
     this.#stateRoot = checkpoint.stateRoot
@@ -1330,6 +1342,7 @@ export class TopicKernel {
     this.#executionState = { ...cache.executionState }
     this.#topics = this.blindHostMode && this.genesis.privateLog ? filterPublicTopics(structuredClone(cache.topics)) : structuredClone(cache.topics)
     this.#topicHashes = computeTopicHashes(this.#topics)
+    this.#restoreBranchAvailability()
     this.#resetLogs()
     this.#historyDigests = new Map(Object.entries(cache.historyDigests))
     this.#stateRoot = cache.stateRoot
@@ -2652,8 +2665,6 @@ export class TopicKernel {
           readonly latestCheckpointIndex?: number | null
           readonly equivocations?: readonly { readonly signer: string; readonly scopeId?: string; readonly reason: string; readonly detail?: string }[]
         }
-      } catch {
-        return null
       } finally {
         this.#admissionReadDependencies = [...reads.values()]
       }
