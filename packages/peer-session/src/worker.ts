@@ -17,4 +17,4 @@ export {
   type TabWorkerServices,
 } from './worker-tab-owner.js'
 export { FACTS_SOURCE_STORE } from './session-types.js'
-export { connectHttpSync, httpSyncFactId, HTTP_SYNC_SOURCE, type HttpSyncLink, type HttpSyncLinkOptions, type HttpSyncLinkResult } from './http-sync-link.js'
+export { connectHttpSync, httpSyncFactId, HTTP_SYNC_SOURCE, stageHttpSyncFacts, type HttpSyncLink, type HttpSyncLinkOptions, type HttpSyncLinkResult } from './http-sync-link.js'

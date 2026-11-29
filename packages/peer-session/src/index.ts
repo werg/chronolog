@@ -100,7 +100,7 @@ export * from './ergonomics.js'
 export * from './guarded-tx.js'
 export type * from './content.js'
 export { createApplicationBackend } from './application-backend.js'
-export { connectHttpSync, httpSyncFactId, HTTP_SYNC_SOURCE, type HttpSyncLink, type HttpSyncLinkOptions, type HttpSyncLinkResult } from './http-sync-link.js'
+export { connectHttpSync, httpSyncFactId, HTTP_SYNC_SOURCE, stageHttpSyncFacts, type HttpSyncLink, type HttpSyncLinkOptions, type HttpSyncLinkResult } from './http-sync-link.js'
 export { createApplicationOwner } from './session-owner.js'
 export type * from './owner-types.js'
 export {
