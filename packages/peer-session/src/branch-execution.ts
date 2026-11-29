@@ -1,7 +1,7 @@
 import { assertValidReducersConfig, isControlTopic, type ExecutionState, type JsonValue } from '@chronolog/protocol'
 import {
   compareExecutionStamps, executionHandle, parseExecutionReceipt, EXECUTION_MAP_NAMES, putExecutionPartition,
-  readExecutionMap, readExecutionPartitionSync, type ExecutionPartition, type ExecutionStamp,
+  readExecutionMap, readExecutionPartitionSync, type ExecutionEffect, type ExecutionPartition, type ExecutionStamp,
 } from '@chronolog/materializer'
 import { parseCasRef, putSharedMap, readSharedMap, type CasPartition, type ContentAddressedStore, type SharedJsonValue, type SharedValueInput } from '@chronolog/records'
 
@@ -16,6 +16,13 @@ interface ProjectionOptions {
   /** Only topics copied without rewriting their state retain their guard context. */
   readonly guardTopics: readonly string[]
   readonly guards: 'project' | 'reset'
+}
+
+function effectOf(value: unknown): ExecutionEffect {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('EXECUTION_STATE_INVALID')
+  const effect = value as Record<string, unknown>
+  if ((effect.kind !== 'operation' && effect.kind !== 'history') || !Array.isArray(effect.topics) || effect.topics.some(topic => typeof topic !== 'string')) throw new Error('EXECUTION_STATE_INVALID')
+  return { kind: effect.kind, topics: effect.topics as string[] }
 }
 
 /**
@@ -105,11 +112,9 @@ export async function projectBranchExecutionState(cas: ContentAddressedStore, op
         }
       }
       for (const [key, value] of Object.entries(effects)) {
-        if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('EXECUTION_STATE_INVALID')
-        const effect = value as Readonly<Record<string, SharedJsonValue>>
+        const effect = effectOf(value)
         const touched = effect.topics
-        if ((effect.kind !== 'operation' && effect.kind !== 'history') || !Array.isArray(touched) || touched.some(topic => typeof topic !== 'string')) throw new Error('EXECUTION_STATE_INVALID')
-        const kept = touched.filter(topic => targetTopics.has(topic as string))
+        const kept = touched.filter(topic => targetTopics.has(topic))
         // A leaf is atomic: importing it again would repeat its retained part. A history
         // container may be revisited to bring in omitted leaves, whose own receipts deduplicate.
         if (kept.length > 0 && (effect.kind === 'operation' || kept.length === touched.length)) retainedEffects[key] = { kind: effect.kind, topics: kept }
@@ -139,6 +144,18 @@ export async function projectBranchExecutionState(cas: ContentAddressedStore, op
         const merged: Record<string, SharedValueInput> = {}
         for (const value of values) {
           for (const [key, entry] of Object.entries(value)) {
+            if (field === 'effects' && merged[key] !== undefined) {
+              // A prior fork can split an atomic effect across groups. Joining those groups
+              // must retain every represented topic so a later selective fork cannot lose
+              // its duplicate-import protection. A shared logical handle may also name
+              // different operation kinds in independent groups; atomic protection wins.
+              const previous = effectOf(merged[key]), next = effectOf(entry)
+              merged[key] = {
+                kind: previous.kind === 'operation' || next.kind === 'operation' ? 'operation' : 'history',
+                topics: [...new Set([...previous.topics, ...next.topics])].sort(),
+              }
+              continue
+            }
             if (field === 'authorHeads' && merged[key] !== undefined) {
               const previous = merged[key] as unknown as ExecutionStamp
               if (compareExecutionStamps(entry as unknown as ExecutionStamp, previous) <= 0) continue

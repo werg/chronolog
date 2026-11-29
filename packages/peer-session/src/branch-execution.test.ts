@@ -6,9 +6,9 @@ import { projectBranchExecutionState } from './branch-execution.js'
 
 const id = (n: number): string => n.toString(16).padStart(64, '0')
 const author = id(7), logId = id(8)
-const reducers = (topics: readonly string[]): JsonValue => ({
+const reducers = (topics: readonly string[], groups: Readonly<Record<string, string>> = {}): JsonValue => ({
   runtime: { js: 'quickjs-ng@1', builtins: {} }, imports: { app: 'cas:sha256-' + id(9) },
-  topics: Object.fromEntries(topics.map(topic => [topic, { module: 'app' }])),
+  topics: Object.fromEntries(topics.map(topic => [topic, { module: 'app', ...(groups[topic] === undefined ? {} : { group: groups[topic] }) }])),
 })
 
 async function fixture() {
@@ -39,6 +39,47 @@ async function fixture() {
 }
 
 describe('fork execution-state projection', () => {
+  it('preserves atomic import protection when partitions are split, joined, then selectively forked', async () => {
+    const { cas, source, sourceTopics } = await fixture()
+    const groupedTopics = { ...sourceTopics, $reducers: reducers(['notes', 'secret'], { notes: id(21), secret: id(22) }) }
+    const split = await projectBranchExecutionState(cas, {
+      source, sourceTopics, sourcePrivate: true, destinationTopics: groupedTopics, destinationPrivate: true,
+      topics: ['notes', 'secret'], guardTopics: ['notes', 'secret'], guards: 'project',
+    })
+    for (const ordered of [split, Object.fromEntries(Object.entries(split).reverse())]) {
+      const joined = await projectBranchExecutionState(cas, {
+        source: ordered, sourceTopics: groupedTopics, sourcePrivate: true, destinationTopics: sourceTopics, destinationPrivate: true,
+        topics: ['notes', 'secret'], guardTopics: ['notes', 'secret'], guards: 'project',
+      })
+      expect((await readExecutionMap(cas, joined.default!, 'effects'))['op:' + id(11)]).toEqual({ kind: 'operation', topics: ['notes', 'secret'] })
+      for (const topic of ['notes', 'secret'] as const) {
+        const selected = await projectBranchExecutionState(cas, {
+          source: joined, sourceTopics, sourcePrivate: true,
+          destinationTopics: { $reducers: reducers([topic]), [topic]: sourceTopics[topic] }, destinationPrivate: true,
+          topics: [topic], guardTopics: [topic], guards: 'project',
+        })
+        expect((await readExecutionMap(cas, selected.default!, 'effects'))['op:' + id(11)]).toEqual({ kind: 'operation', topics: [topic] })
+      }
+    }
+  })
+
+  it('retains atomic protection for a logical handle shared by independent groups', async () => {
+    const { cas, sourceTopics } = await fixture()
+    const handle = 'handle:' + executionHandle(logId, 'encrypted', author, 'shared')
+    const first = await commitExecutionPartition(cas, {}, id(21), { effects: { [handle]: { kind: 'history', topics: ['notes'] } } })
+    const source = await commitExecutionPartition(cas, first, id(22), { effects: { [handle]: { kind: 'operation', topics: ['secret'] } } })
+    const groupedTopics = { ...sourceTopics, $reducers: reducers(['notes', 'secret'], { notes: id(21), secret: id(22) }) }
+    const joined = await projectBranchExecutionState(cas, {
+      source, sourceTopics: groupedTopics, sourcePrivate: true, destinationTopics: sourceTopics, destinationPrivate: true,
+      topics: ['notes', 'secret'], guardTopics: [], guards: 'reset',
+    })
+    const selected = await projectBranchExecutionState(cas, {
+      source: joined, sourceTopics, sourcePrivate: true, destinationTopics: sourceTopics, destinationPrivate: true,
+      topics: ['notes'], guardTopics: [], guards: 'reset',
+    })
+    expect((await readExecutionMap(cas, selected.default!, 'effects'))[handle]).toEqual({ kind: 'operation', topics: ['notes'] })
+  })
+
   it('retains guards for complete copied effects and excludes omitted and partially copied receipts', async () => {
     const { cas, source, sourceTopics } = await fixture()
     const projected = await projectBranchExecutionState(cas, {

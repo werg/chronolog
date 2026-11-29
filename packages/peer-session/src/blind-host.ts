@@ -474,6 +474,18 @@ export class BlindHostControl {
   }
 
   /**
+   * Read one encoded public CAS node, including execution metadata computed by this replica.
+   * Hosts can answer lazy CAS requests or retain a served snapshot's roots without interpreting
+   * exportState's internal frame. Authorization and storage quotas belong to the host adapter.
+   */
+  readPublicCas(hash: string): Promise<Uint8Array | null> {
+    return this.#serial(() => {
+      if (!HEX32.test(hash)) throw new Error('CAS_HASH_INVALID')
+      return this.#cas.getRaw(hash, 'public')
+    })
+  }
+
+  /**
    * Forget public CAS nodes this replica holds (a node the host refused for quota, or deleted as
    * unreferenced). Returns how many were dropped. Ops that still need a dropped node report it in
    * `pendingDependencies` on their next fold until it is added again.

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { MemoryBytesStore } from '@chronolog/records'
+import { decodeCasNode, hashCasNode, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { createSigningIdentity } from '@chronolog/authority'
 import { decodeOperationCore, decodeSignedOperation, operationIdDigest } from '@chronolog/protocol'
 import { createLogGenesis } from './genesis.js'
@@ -54,12 +54,31 @@ describe('BlindHostControl exportState / restore', () => {
     await host.apply({ publicOps: firstOps })
     const saved = await host.exportState()
     const before = await roots(host)
+    const executionRoot = parseCasRef(before.executionState.public!)
+    expect(created.casNodes.some(node => node.hash === executionRoot)).toBe(false)
+    const executionBytes = (await host.readPublicCas(executionRoot))!
+    expect(hashCasNode(executionBytes)).toBe(executionRoot)
+    // Every computed child can be fetched independently; no caller decodes the opaque saved
+    // replica frame or needs to receive the whole graph with the snapshot header.
+    const pending = [executionRoot], visited = new Set<string>()
+    for (let index = 0; index < pending.length; index++) {
+      const hash = pending[index]!
+      if (visited.has(hash)) continue
+      visited.add(hash)
+      const bytes = (await host.readPublicCas(hash))!
+      expect(hashCasNode(bytes)).toBe(hash)
+      pending.push(...decodeCasNode(bytes).links)
+    }
+    expect(visited.size).toBeGreaterThan(7)
+    expect(await host.readPublicCas('00'.repeat(32))).toBeNull()
+    await expect(host.readPublicCas('../private')).rejects.toThrow('CAS_HASH_INVALID')
 
     // Restoring with exactly the covered ops reproduces the replica without folding anything.
     const same = await openBlindHostControl({ genesis: created.genesis, publicCasNodes: created.casNodes, restore: { state: saved, publicOps: firstOps } })
     closes.push(async () => same.dispose())
     expect(same.restored).toEqual({ resumed: true, replayed: 0 })
     expect(await roots(same)).toEqual(before)
+    expect(await same.readPublicCas(executionRoot)).toEqual(executionBytes)
 
     // Newer ops: only they are folded, and the result equals a one-shot full replay.
     await admit(2_000)
