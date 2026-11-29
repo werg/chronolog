@@ -46,7 +46,7 @@ A replica can start from a materialized snapshot instead of replaying from genes
 
 When `$admission.schedule` has a policy other than `open`:
 
-- authorized signers call `session.admission.createCheckpoint({ throughMs })`, which produces `AdmissionEvidence` committing to `includedSetDigest`, `stateRoot`, `historyDigest` and `seenOpsRoot`, plus a `CheckpointBootstrapSnapshot`;
+- authorized signers call `session.admission.createCheckpoint({ throughMs })`, which produces `AdmissionEvidence` committing to `includedSetDigest`, `stateRoot` (including execution state), `historyDigest` and the replay derivation, plus a `CheckpointBootstrapSnapshot`;
 - a new replica calls `session.admission.bootstrapFromCheckpoint(evidence, snapshot)`, which pins a non-rewinding `PinnedFrontier` and replays only operations after `closedThroughMs`, reaching the same `stateRoot` and `revision.digest` as a full replay.
 
 Missing checkpoints never block local authoring; `session.admission.opStatus(opId)` reports `local`, `synced`, `finalized`, `excluded` or `equivocated`.

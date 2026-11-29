@@ -332,6 +332,7 @@ describe('Reusable WinterCG CAS Mirror, Trusted Derivation Caching & Blind-Host 
       const refHashes = await collectControlReferencedCasHashes({
         genesis: genesis.genesis,
         topics: blind.topics,
+        executionState: blind.executionState,
         publicOps: kernelOps.map(o => o.core),
         casNodes: new Map(facts.casNodes.map(n => [n.hash, n.bytes])),
       })

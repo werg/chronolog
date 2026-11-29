@@ -104,8 +104,8 @@ describe('atomic history inclusion', () => {
     await h.kernel.materialize([retry, rejected])
     expect(h.kernel.outcomes.map(o => [o.outcome, o.rejectionCode, o.events.length])).toEqual([['rejected', 'deliberate_failure', 0], ['accepted', null, 1]])
     expect(values(h.kernel)).toEqual(['A'])
-    expect(h.kernel.consumedSourceOpIds).toContain(bytesToHex(a.opId))
-    expect(h.kernel.consumedSourceOpIds).not.toContain(bytesToHex(bad.opId))
+    expect(h.kernel.sourceConsumed(bytesToHex(a.opId))).toBe(true)
+    expect(h.kernel.sourceConsumed(bytesToHex(bad.opId))).toBe(false)
   })
 
   it('fixes permission at the inclusion boundary while included membership and seals evolve', async () => {
@@ -130,14 +130,13 @@ describe('atomic history inclusion', () => {
     const inclusion = await h.include('include', 10n, whole)
     await h.kernel.materialize([inclusion, local])
     expect(values(h.kernel)).toEqual(['local', 'A'])
-    await h.kernel.commitSeenOpsRoot()
     const restored = h.open()
     expect(await restored.restoreSnapshotFrontier(h.kernel.exportMaterializedCache({ suffix: false }))).toBe(true)
     const again = await h.include('again', 20n, whole)
     await restored.materialize([again, a])
     expect(values(restored)).toEqual(['local', 'A'])
-    expect(restored.outcomes.map(o => [o.operationId, o.outcome])).toEqual([['again', 'accepted'], ['a', 'rejected']])
-    expect(restored.consumedSourceOpIds).toContain(bytesToHex(nested.opId))
+    expect(restored.outcomes.map(o => [o.operationId, o.outcome])).toEqual([['again', 'accepted']])
+    expect(restored.sourceConsumed(bytesToHex(nested.opId))).toBe(true)
   })
 
   it('suspends before an unavailable nested value and resumes atomically once its CAS arrives', async () => {

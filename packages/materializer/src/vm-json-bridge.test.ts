@@ -30,7 +30,7 @@ async function setup(source: string) {
   return (over: Partial<ReducerInvocationInput> = {}): ReducerInvocationInput => ({
     imports: { 'app/m': `cas:sha256-${hash}` }, builtins: {}, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
     method: 'reduce', state: null, payload: null, tx: TX, topics: {}, cas, casPartition: 'private', readOnly: false,
-    maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 200_000, ...over,
+    executionState: null, publicOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 200_000, ...over,
   })
 }
 

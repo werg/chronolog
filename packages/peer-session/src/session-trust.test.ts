@@ -196,7 +196,7 @@ describe('control plane (B7)', () => {
     expect(blind.roster.members.map(m => m.publicKey)).not.toContain(y.identity.publicKey)
   })
 
-  it('exposes the seenOpsRoot and normalized $admission schedule a blind notary signs checkpoints with', async () => {
+  it('exposes committed execution state and the normalized notary schedule', async () => {
     const { a, open, created } = await fixture(false)
     const sessA = await open(new MemoryBytesStore(), a)
     const x = await member()
@@ -220,10 +220,10 @@ describe('control plane (B7)', () => {
     expect(blind.admissionSchedule).toEqual(await sessA.query('$admission', { kind: 'schedule' }).then(r => r.value))
     expect(blind.admissionSchedule.map(e => e.effectiveAfterMs)).toEqual([-1, 30])
     expect(blind.admissionSchedule[1]!.policy).toEqual({ kind: 'signed-frontier', signer: a.identity.publicKey })
-    // The replica's own checkpoint over the same (all-public) history commits the same idempotency root.
+    // The complete state root commits both application data and execution metadata.
     const { evidence } = await sessA.admission.createCheckpoint({ throughMs: 40n })
-    expect(blind.seenOpsRoot).toMatch(/^[0-9a-f]{64}$/u)
-    expect(blind.seenOpsRoot).toBe((evidence.payload as { readonly seenOpsRoot: string }).seenOpsRoot)
+    expect(blind.executionState.public).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
+    expect(blind.stateRoot).toBe((evidence.payload as { readonly stateRoot: string }).stateRoot)
   })
 })
 

@@ -164,6 +164,14 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       }
       return true
     }
+    // A synchronous state lookup may discover a cold CAS path. Return through C normally, then
+    // surface the original host signal after the statement so no reducer can consume a fake NULL.
+    const readIntrospection = <T>(read: () => T, fallback: T): T => {
+      try { return read() } catch (error) {
+        missingCasError ??= error instanceof Error ? error : new Error(String(error))
+        return fallback
+      }
+    }
 
     mod._casHooks = {
       read(offset, bufPtr, amt) {
@@ -233,13 +241,13 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
         return activeIntrospection?.topicJson?.(name) ?? null
       },
       topicLastOpId(name) {
-        return activeIntrospection?.topicLastOpId?.(name) ?? null
+        return readIntrospection(() => activeIntrospection?.topicLastOpId?.(name) ?? null, null)
       },
       opOutcome(opId) {
-        return activeIntrospection?.opOutcome?.(opId) ?? null
+        return readIntrospection(() => activeIntrospection?.opOutcome?.(opId) ?? null, null)
       },
       authorLastOpId(author) {
-        return activeIntrospection?.authorLastOpId?.(author) ?? null
+        return readIntrospection(() => activeIntrospection?.authorLastOpId?.(author) ?? null, null)
       },
       topicQueryJson(topic, inputJson) {
         const fn = activeIntrospection?.topicQueryJson
@@ -272,15 +280,17 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
         }
       },
       topicsCount() {
-        return activeIntrospection?.topics?.length ?? 0
+        return readIntrospection(() => activeIntrospection?.topics?.length ?? 0, 0)
       },
       topicsCol(row, col) {
-        const item = activeIntrospection?.topics?.[row]
-        if (item === undefined) return null
-        if (col === 0) return item.topic
-        if (col === 1) return item.lastOpId
-        if (col === 2) return item.stateJson
-        return null
+        return readIntrospection(() => {
+          const item = activeIntrospection?.topics?.[row]
+          if (item === undefined) return null
+          if (col === 0) return item.topic
+          if (col === 1) return item.lastOpId
+          if (col === 2) return item.stateJson
+          return null
+        }, null)
       },
       historyCount() {
         return activeIntrospection?.history?.length ?? 0

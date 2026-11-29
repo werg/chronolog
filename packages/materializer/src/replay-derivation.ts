@@ -2,7 +2,7 @@ import { bytesToHex, equalBytes, utf8 } from '@chronolog/canonical'
 import { decodeRecord, encodeRecord, evaluateAdmission, type AdmissionEvidence, type AdmissionInclusion, type PinnedFrontier } from '@chronolog/authority'
 import {
   canonicalJson, decodeLogGenesis, DEFAULT_RUNTIME_MANIFEST,
-  encodeLogGenesis, genesisLineage, genesisLogId, isControlTopic, verifySignedOperation,
+  encodeLogGenesis, genesisLogId, isControlTopic, verifySignedOperation,
   type ComputationResult, type JsonValue, type LogGenesis, type SignedOperation,
 } from '@chronolog/protocol'
 import {
@@ -11,16 +11,19 @@ import {
   type CasNode, type CasPartition, type ChronologDerivationNode,
 } from '@chronolog/records'
 import { TopicKernel, compareInputOrder, computeStateRoot, type KernelOperationInput } from './kernel.js'
-import { verifyBranchInitialTopics } from './branch-bootstrap.js'
+import { verifyBranchInitialState, type BranchInitialState } from './branch-bootstrap.js'
+import { executionCovered, hydrateExecutionRead } from './execution-state.js'
 import { putReplayHistory, readReplayHistory, type ReplayHistorySource } from './history.js'
 import { decodeMaterializedCache, encodeMaterializedCache, type KernelMaterializedCache } from './materialized-cache.js'
 import { MissingDependencyError, type QuickJsSandboxOptions } from './quickjs-sandbox.js'
+import { REPLAY_IMPLEMENTATION_SHA256 } from './replay-engine.generated.js'
 
 export const REPLAY_RUNTIME = 'chronolog/replay/v1'
 const ENGINE_BYTES = utf8(canonicalJson({
   format: 'chronolog-replay-engine/v1', runtime: REPLAY_RUNTIME,
+  implementationSha256: REPLAY_IMPLEMENTATION_SHA256,
   operationOrder: ['authorTimestampMs', 'author', 'opId'],
-  protocol: 'chronolog-op/v1', state: 'chronolog/state/v4',
+  protocol: 'chronolog-op/v1', state: 'chronolog-state/v2',
   reducerRuntime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue,
 }))
 export const REPLAY_ENGINE_REF = casRef(computeCasHash(ENGINE_BYTES))
@@ -43,7 +46,7 @@ interface Dependency { readonly hash: string; readonly partition: CasPartition }
  */
 class ReplayCas extends ContentAddressedStore {
   readonly dependencies = new Map<string, Dependency>()
-  constructor(readonly source: ContentAddressedStore, readonly allowed?: ReadonlySet<string>) {
+  constructor(readonly source: ContentAddressedStore, readonly allowed?: Set<string>) {
     super({ store: new MemoryBytesStore(), maxCacheEntries: 100_000, maxCacheBytes: 256 * 1024 * 1024 })
   }
   #record(hash: string, allowedPartition: CasPartition | 'any'): void {
@@ -52,6 +55,14 @@ class ReplayCas extends ContentAddressedStore {
     const key = `${partition}:${hash}`
     if (this.allowed !== undefined && !this.allowed.has(key)) throw new Error(`REPLAY_UNDECLARED_DEPENDENCY:${hash}`)
     this.dependencies.set(key, { hash, partition })
+    // A declared immutable node grants access to its committed children as they
+    // are visited, without eagerly hydrating an entire execution-state map.
+    if (this.allowed !== undefined) {
+      for (const child of this.source.getSync(hash, partition)?.links ?? []) {
+        this.allowed.add(`public:${child}`)
+        if (partition === 'private') this.allowed.add(`private:${child}`)
+      }
+    }
   }
   override getSync(hash: string, partition: CasPartition | 'any' = 'any'): CasNode | null {
     const own = super.getSync(hash, partition)
@@ -83,7 +94,7 @@ class ReplayCas extends ContentAddressedStore {
 }
 
 async function read(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any'): Promise<Uint8Array> {
-  const bytes = await readBlobDag(cas, parseCasRef(ref), partition, { maxBytes: 256 * 1024 * 1024 })
+  const bytes = await readBlobDag(cas, parseCasRef(ref), partition === 'private' ? 'any' : partition, { maxBytes: 256 * 1024 * 1024 })
   if (bytes === null) throw new MissingDependencyError(parseCasRef(ref), 'cas')
   return bytes
 }
@@ -129,10 +140,10 @@ async function materialize(kernel: TopicKernel, inputs: readonly KernelOperation
 
 async function replay(
   genesis: LogGenesis, cas: ReplayCas, inputs: readonly KernelOperationInput[], context: ReplayContext,
-  sandboxOptions: QuickJsSandboxOptions = {}, branchInitialTopics?: Readonly<Record<string, JsonValue>>,
-): Promise<{ readonly cache: KernelMaterializedCache; readonly partitions: ReturnType<TopicKernel['partitionRoots']>; readonly roots: ReadonlySet<string>; readonly consumedSourceOpIds: readonly string[] }> {
-  const opts = { ...sandboxOptions, genesis, cas, ...(branchInitialTopics === undefined ? {} : { branchInitialTopics }) }
-  const probe = new TopicKernel({ ...opts, blindHostMode: genesis.privateLog })
+  sandboxOptions: QuickJsSandboxOptions = {}, branchInitialState?: BranchInitialState,
+): Promise<{ readonly cache: KernelMaterializedCache; readonly partitions: ReturnType<TopicKernel['partitionRoots']>; readonly roots: ReadonlySet<string> }> {
+  const opts = { ...sandboxOptions, genesis, cas, ...(branchInitialState === undefined ? {} : { branchInitialState }) }
+  const probe = new TopicKernel({ ...opts, blindHostMode: genesis.privateLog || context.scope === 'control' })
   const kernel = genesis.privateLog ? new TopicKernel({ ...opts, blindHostMode: context.scope === 'control' }) : probe
   try {
     const publicOps = inputs.filter(i => i.core.visibility === 'public')
@@ -146,21 +157,25 @@ async function replay(
       evidence: context.evidence, pinnedFrontier: context.pinnedFrontier, evaluator: probe.createAdmissionEvaluator(),
     })
     await materialize(kernel, inputs.filter(i => !decision.excludedOpIds.has(bytesToHex(i.opId))), cas)
-    await kernel.commitSeenOpsRoot()
-    return { cache: kernel.exportMaterializedCache({ suffix: false }), partitions: kernel.partitionRoots(), roots: kernel.gcRoots(), consumedSourceOpIds: kernel.consumedSourceOpIds }
+    return { cache: kernel.exportMaterializedCache({ suffix: false }), partitions: kernel.partitionRoots(), roots: kernel.gcRoots() }
   } finally { probe.dispose(); if (kernel !== probe) kernel.dispose() }
 }
 
 async function reuseMaterialized(
   genesis: LogGenesis, inputs: readonly KernelOperationInput[], context: ReplayContext, cas: ReplayCas, kernel: TopicKernel | undefined,
-  branchInitialTopics?: Readonly<Record<string, JsonValue>>,
+  branchInitialState?: BranchInitialState,
 ): Promise<Awaited<ReturnType<typeof replay>> | null> {
   if (kernel === undefined || kernel.logIdHex !== bytesToHex(genesisLogId(genesis)) || kernel.blindHostMode !== (context.scope === 'control') || kernel.replayDependencies() === null) return null
-  const initial = context.scope === 'control' ? Object.fromEntries(Object.entries(genesis.initialTopics).filter(([topic]) => isControlTopic(topic)))
-    : { ...genesis.initialTopics, ...verifyBranchInitialTopics(genesis, branchInitialTopics ?? {}) }
-  if (kernel.initialStateRoot !== computeStateRoot(initial, genesis.privateLog)) return null
-  const excluded = new Set(genesisLineage(genesis).excludedOpIds)
-  const expected = inputs.filter(input => !excluded.has(bytesToHex(input.opId))).map(input => bytesToHex(input.opId))
+  const seed = context.scope === 'control' ? { topics: {}, executionState: {} } : verifyBranchInitialState(genesis, branchInitialState ?? { topics: {}, executionState: {} })
+  const initial = genesis.privateLog && context.scope === 'control' ? Object.fromEntries(Object.entries(genesis.initialTopics).filter(([topic]) => isControlTopic(topic)))
+    : { ...genesis.initialTopics, ...seed.topics }
+  const initialExecution = { ...genesis.executionState, ...seed.executionState }
+  if (kernel.initialStateRoot !== computeStateRoot(initial, genesis.privateLog, initialExecution)) return null
+  const expected: string[] = []
+  for (const input of inputs) {
+    const partition = genesis.privateLog && input.core.visibility === 'encrypted' ? input.core.encryptionContext!.group : 'public'
+    if (!await hydrateExecutionRead(cas, () => executionCovered(cas, initialExecution, partition, bytesToHex(input.opId)))) expected.push(bytesToHex(input.opId))
+  }
   const cache = kernel.exportMaterializedCache({ suffix: false })
   if (cache.frontierOpIds.length !== expected.length || cache.frontierOpIds.some((id, index) => id !== expected[index])) return null
   const refs = inputs.map(input => ({ opId: bytesToHex(input.opId), author: bytesToHex(input.core.author), authorTimestampMs: input.core.authorTimestampMs, visibility: input.core.visibility }))
@@ -171,17 +186,18 @@ async function reuseMaterialized(
   for (const dependency of dependencies) {
     if (await cas.get(dependency.hash, dependency.partition) === null) throw new MissingDependencyError(dependency.hash, 'cas')
   }
-  await kernel.commitSeenOpsRoot()
   const current = kernel.exportMaterializedCache({ suffix: false })
   if (current.stateRoot !== cache.stateRoot || current.historyDigest !== cache.historyDigest || current.frontierOpIds.length !== expected.length || current.frontierOpIds.some((id, index) => id !== expected[index])) return null
-  return { cache: current, partitions: kernel.partitionRoots(), roots: kernel.gcRoots(), consumedSourceOpIds: kernel.consumedSourceOpIds }
+  return { cache: current, partitions: kernel.partitionRoots(), roots: kernel.gcRoots() }
 }
 
 async function persistOutputs(target: ContentAddressedStore, replayCas: ReplayCas, destination: CasPartition): Promise<void> {
   for (const partition of ['public', 'private'] as const) {
     for (const hash of replayCas.listKnownHashes(partition)) {
       const raw = await replayCas.getRaw(hash, partition)
-      if (raw !== null) await target.putRaw(hash, raw, destination)
+      if (raw === null) continue
+      if (destination === 'public' && partition === 'private') throw new Error('REPLAY_PUBLIC_PRIVATE_OUTPUT')
+      await target.putRaw(hash, raw, partition)
     }
   }
 }
@@ -197,17 +213,18 @@ async function output(cas: ContentAddressedStore, cache: KernelMaterializedCache
     else if (value !== null && typeof value === 'object') for (const item of Object.values(value)) collect(item)
   }
   for (const value of Object.values(cache.topics)) collect(value)
+  for (const ref of Object.values(cache.executionState)) roots.add(parseCasRef(ref))
   return casRef(await cas.put(encodeRecord({
     format: 'chronolog-replay-output/v1', logId: cache.logId, cacheRef,
-    stateRoot: cache.stateRoot, historyDigest: cache.historyDigest, seenOpsRoot: cache.seenOpsRoot,
-  }), [...new Set([parseCasRef(cacheRef), cache.seenOpsRoot, ...[...roots].filter(hash => available.has(hash))])].sort(), partition))
+    stateRoot: cache.stateRoot, historyDigest: cache.historyDigest,
+  }), [...new Set([parseCasRef(cacheRef), ...[...roots].filter(hash => available.has(hash))])].sort(), partition))
 }
 
 export async function readReplayCheckpoint(cas: ContentAddressedStore, outputRef: string, partition: CasPartition | 'any' = 'any'): Promise<KernelMaterializedCache> {
-  const node = decodeRecord<{ readonly format: string; readonly logId: string; readonly cacheRef: string; readonly stateRoot: string; readonly historyDigest: string; readonly seenOpsRoot: string }>(await read(cas, outputRef, partition))
+  const node = decodeRecord<{ readonly format: string; readonly logId: string; readonly cacheRef: string; readonly stateRoot: string; readonly historyDigest: string }>(await read(cas, outputRef, partition))
   if (node.format !== 'chronolog-replay-output/v1') throw new Error('REPLAY_OUTPUT_INVALID')
   const cache = decodeMaterializedCache(await read(cas, node.cacheRef, partition))
-  if (cache === null || cache.logId !== node.logId || cache.stateRoot !== node.stateRoot || cache.historyDigest !== node.historyDigest || cache.seenOpsRoot !== node.seenOpsRoot) throw new Error('REPLAY_OUTPUT_INVALID')
+  if (cache === null || cache.logId !== node.logId || cache.stateRoot !== node.stateRoot || cache.historyDigest !== node.historyDigest) throw new Error('REPLAY_OUTPUT_INVALID')
   return cache
 }
 
@@ -215,12 +232,11 @@ export interface ReplayCheckpoint {
   readonly derivation: ComputationResult
   readonly historyRef: string
   readonly cache: KernelMaterializedCache
-  readonly snapshot: Pick<KernelMaterializedCache, 'topics' | 'seenOpsRoot' | 'historyDigest' | 'historyDigests' | 'stateRoot'>
+  readonly snapshot: Pick<KernelMaterializedCache, 'topics' | 'executionState' | 'historyDigest' | 'historyDigests' | 'stateRoot'>
   readonly partitions: ReturnType<TopicKernel['partitionRoots']>
   readonly opIds: readonly string[]
   /** Exact covered signed operations; branch genesis is a separate derivation input. */
   readonly inclusions: readonly AdmissionInclusion[]
-  readonly consumedSourceOpIds: readonly string[]
 }
 
 /** Session-bound compiler input; the owner supplies genesis, CAS, signed facts and runtime. */
@@ -240,7 +256,7 @@ export type ReplayCheckpointCompiler = (request: ReplayCheckpointRequest) => Pro
 async function loadHistory(cas: ContentAddressedStore, historyRef: string, scope: ReplayContext['scope'], partition: CasPartition): Promise<{
   readonly inputs: readonly KernelOperationInput[]; readonly signed: ReadonlyMap<string, SignedOperation>
 }> {
-  const history = await readReplayHistory(cas, historyRef, partition)
+  const history = await readReplayHistory(cas, historyRef, partition === 'private' ? 'any' : partition)
   if (scope === 'control' && history.some(item => item.core.visibility !== 'public')) throw new Error('REPLAY_CONTROL_PRIVATE_OPERATION')
   return { inputs: history, signed: new Map(history.map(item => [bytesToHex(item.opId), item.signed])) }
 }
@@ -254,7 +270,7 @@ export async function createReplayCheckpoint(options: {
   readonly evidence?: readonly AdmissionEvidence[]
   readonly pinnedFrontier?: PinnedFrontier | null
   readonly scope?: 'state' | 'control'
-  readonly branchInitialTopics?: Readonly<Record<string, JsonValue>>
+  readonly branchInitialState?: BranchInitialState
   readonly sandboxOptions?: QuickJsSandboxOptions
   /** Reuse exact signed history from an adopted checkpoint after ordinary fact compaction. */
   readonly base?: ComputationResult
@@ -304,24 +320,15 @@ export async function createReplayCheckpoint(options: {
     pinnedFrontier: options.pinnedFrontier === undefined ? priorContext?.pinnedFrontier ?? null : options.pinnedFrontier,
   }
   const tracked = new ReplayCas(options.cas)
-  const result = await reuseMaterialized(genesis, verifiedInputs, context, tracked, options.materialized, options.branchInitialTopics)
-    ?? await replay(genesis, tracked, verifiedInputs, context, options.sandboxOptions, options.branchInitialTopics)
+  const result = await reuseMaterialized(genesis, verifiedInputs, context, tracked, options.materialized, options.branchInitialState)
+    ?? await replay(genesis, tracked, verifiedInputs, context, options.sandboxOptions, options.branchInitialState)
   // A state can retain an attachment or origin resource without reading its bytes during replay.
   // Declare those available roots too, so the output graph never depends on undeclared local CAS
   // contents. A public control checkpoint only declares resources readable from public CAS.
-  for (const hash of [...result.roots].sort()) await tracked.get(hash, partition === 'public' && genesis.privateLog ? 'public' : 'any')
-  const normalized = [...tracked.dependencies.values()].map(d => !genesis.privateLog ? { ...d, partition: 'public' as const } : d)
-  const dependencies = [...new Map(normalized.map(d => [`${d.partition}:${d.hash}`, d])).values()]
+  for (const hash of [...result.roots].sort()) await tracked.get(hash, partition === 'public' ? 'public' : 'any')
+  const dependencies = [...tracked.dependencies.values()]
     .sort((a, b) => `${a.partition}:${a.hash}` < `${b.partition}:${b.hash}` ? -1 : 1)
   if (partition === 'public' && dependencies.some(d => d.partition !== 'public')) throw new Error('REPLAY_PUBLIC_PRIVATE_DEPENDENCY')
-  if (!genesis.privateLog) {
-    // On a public log all reachable application data is public, even when an ordinary kernel's
-    // local writes used its private working partition. Private-log checkpoints never promote it.
-    for (const hash of await options.cas.reachable([...dependencies.map(d => d.hash), ...result.roots])) {
-      const raw = await options.cas.getRaw(hash, 'any')
-      if (raw !== null) await options.cas.putRaw(hash, raw, 'public')
-    }
-  }
   const available = new Set([...dependencies.map(d => d.hash), ...tracked.listKnownHashes('public'), ...tracked.listKnownHashes('private')])
   await persistOutputs(options.cas, tracked, partition)
   const outputRef = await output(options.cas, result.cache, available, partition)
@@ -332,10 +339,10 @@ export async function createReplayCheckpoint(options: {
     genesis: await blob(options.cas, genesisBytes, partition), history: historyRef,
     context: await blob(options.cas, encodeRecord(context), partition), dependencies: dependencyRef,
   }
-  if (options.branchInitialTopics !== undefined && Object.keys(options.branchInitialTopics).length > 0) {
+  if (options.branchInitialState !== undefined && (Object.keys(options.branchInitialState.topics).length > 0 || Object.keys(options.branchInitialState.executionState).length > 0)) {
     if (partition !== 'private') throw new Error('REPLAY_PUBLIC_PRIVATE_ORIGIN')
     namedInputs.origin = await blob(options.cas, encodeRecord({
-      format: 'chronolog-replay-origin/v1', topics: options.branchInitialTopics,
+      format: 'chronolog-replay-origin/v2', ...options.branchInitialState,
     }), partition)
   }
   const drv = await putDerivationNode(options.cas, {
@@ -350,7 +357,6 @@ export async function createReplayCheckpoint(options: {
     inclusions: verifiedInputs.filter(i => covered.has(bytesToHex(i.opId))).map(i => ({
       opId: bytesToHex(i.opId), author: bytesToHex(i.core.author), authorTimestampMs: i.core.authorTimestampMs,
     })),
-    consumedSourceOpIds: result.consumedSourceOpIds,
   }
 }
 
@@ -373,29 +379,15 @@ export async function runReplayDerivation(drv: ChronologDerivationNode, cas: Con
     if (!HASH.test(dep.hash) || (dep.partition !== 'public' && dep.partition !== 'private') || (partition === 'public' && dep.partition !== 'public')) throw new Error('REPLAY_DEPENDENCIES_INVALID')
     allowed.add(`${dep.partition}:${dep.hash}`)
   }
-  // A declared immutable CAS root declares its committed graph, including package files,
-  // blob chunks and database pages; every read is still confined to the stated partition.
-  const queue = [...dependencies]
-  for (let cursor = 0; cursor < queue.length; cursor++) {
-    if (queue.length > 1_000_000) throw new Error('REPLAY_DEPENDENCY_LIMIT')
-    const dependency = queue[cursor]!
-    const node = await cas.get(dependency.hash, dependency.partition)
-    if (node === null) continue
-    for (const hash of node.links) {
-      const childPartition = dependency.partition === 'public' || cas.hasSync(hash, 'public') ? 'public' : 'private'
-      const key = `${childPartition}:${hash}`
-      if (!allowed.has(key)) { allowed.add(key); queue.push({ hash, partition: childPartition }) }
-    }
-  }
-  let branchInitialTopics: Readonly<Record<string, JsonValue>> | undefined
+  let branchInitialState: BranchInitialState | undefined
   if (drv.inputs.origin !== undefined) {
     if (partition !== 'private') throw new Error('REPLAY_PUBLIC_PRIVATE_ORIGIN')
-    const origin = decodeRecord<{ readonly format: string; readonly topics: Readonly<Record<string, JsonValue>> }>(await read(cas, drv.inputs.origin, partition))
-    if (origin.format !== 'chronolog-replay-origin/v1' || origin.topics === null || typeof origin.topics !== 'object' || Object.keys(origin).length !== 2) throw new Error('REPLAY_ORIGIN_INVALID')
-    branchInitialTopics = origin.topics
+    const origin = decodeRecord<BranchInitialState & { readonly format: string }>(await read(cas, drv.inputs.origin, partition))
+    if (origin.format !== 'chronolog-replay-origin/v2' || origin.topics === null || typeof origin.topics !== 'object' || origin.executionState === null || typeof origin.executionState !== 'object' || Object.keys(origin).length !== 3) throw new Error('REPLAY_ORIGIN_INVALID')
+    branchInitialState = { topics: origin.topics, executionState: origin.executionState }
   }
   const local = new ReplayCas(cas, allowed)
-  const result = await replay(genesis, local, inputs, context, sandboxOptions, branchInitialTopics)
+  const result = await replay(genesis, local, inputs, context, sandboxOptions, branchInitialState)
   const available = new Set([...dependencies.map(d => d.hash), ...local.listKnownHashes('public'), ...local.listKnownHashes('private')])
   await persistOutputs(cas, local, partition)
   return parseCasRef(await output(cas, result.cache, available, partition))

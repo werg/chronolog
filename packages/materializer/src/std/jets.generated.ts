@@ -7,7 +7,7 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-05dd22abc1c747af297ed11d042399296701f355275fcaa4af1ace31f3975f38",
+    ref: "cas:sha256-b0a2fcabe15820b6794d4490e5e9425567b580d964e15756a75d506a8a977bed",
     imports: ["chronolog:crypto"],
     exports: ["authorizeLogTarget","parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
@@ -698,10 +698,10 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
     for (let i = 0; i < list.length; i++) { if ((__jet_c.p += 1712) > __jet_c.next) __jet_c.tick(); {
       const a = list[i].ev.payload;
       const aOps = new Set((a.inclusions || []).map(x => { if ((__jet_c.p += 112) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (x.opId); } finally { __jet_c.d--; } }));
-      for (let j = i + 1; j < list.length; j++) { if ((__jet_c.p += 3408) > __jet_c.next) __jet_c.tick(); {
+      for (let j = i + 1; j < list.length; j++) { if ((__jet_c.p += 3088) > __jet_c.next) __jet_c.tick(); {
         const b = list[j].ev.payload;
         if (a.closedThroughMs === b.closedThroughMs) {
-          if (a.includedSetDigest !== b.includedSetDigest || a.stateRoot !== b.stateRoot || a.historyDigest !== b.historyDigest || a.seenOpsRoot !== b.seenOpsRoot) {
+          if (a.includedSetDigest !== b.includedSetDigest || a.stateRoot !== b.stateRoot || a.historyDigest !== b.historyDigest) {
             equivocations.push({ signer, scopeId, reason: 'conflicting_checkpoint_at_frontier' });
           }
         } else {
@@ -3290,22 +3290,23 @@ return { signedReleases };
   },
   "chronolog/mounts": {
     spec: "chronolog/mounts",
-    ref: "cas:sha256-9e60b72ef23c230b4d1d57ee174450e62a92b3f8a48fa5d8a7aba5afe60cce41",
+    ref: "cas:sha256-0658fce17c2aac4d12f14534ef18d7f967d0d0653180c729d43f63301ded7bda",
     imports: ["chronolog:crypto"],
     exports: ["verifiedMounts"],
     instantiate(__jet_rt, __jet_c) {
-if ((__jet_c.p += 848) > __jet_c.next) __jet_c.tick();
+if ((__jet_c.p += 1008) > __jet_c.next) __jet_c.tick();
 const { verifyEd25519, canonicalJson } = __jet_rt.import("chronolog:crypto");
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
+const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 
 function isAdmin(ctx, actor) { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   return ctx.can('administrator', actor);
  } finally { __jet_c.d--; } }
 
 const verifiedMounts = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 26896) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(state, tx, ctx) { if ((__jet_c.p += 31536) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const cur = state && typeof state === 'object' && state.mounts && typeof state.mounts === 'object'
       ? { mounts: { ...state.mounts } }
       : { mounts: {} };
@@ -3313,7 +3314,7 @@ const verifiedMounts = {
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_mount_input' };
     const action = input.action || 'update';
     const name = typeof input.name === 'string' ? input.name.trim() : '';
-    if (!name || name.length > 128) return { ok: false, code: 'invalid_mount_name' };
+    if (!name || name.length > 128 || name === '__proto__' || name === 'constructor' || name === 'prototype') return { ok: false, code: 'invalid_mount_name' };
 
     if (action === 'remove') {
       if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
@@ -3327,11 +3328,14 @@ const verifiedMounts = {
       const signers = Array.isArray(input.trustedSigners)
         ? Array.from(new Set(input.trustedSigners.filter(k => { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof k === 'string' && HEX32.test(k)); } finally { __jet_c.d--; } }))).sort()
         : [];
-      const prev = cur.mounts[name] || null;
+      const candidate = Object.prototype.hasOwnProperty.call(cur.mounts, name) ? cur.mounts[name] : null;
+      const prev = candidate && candidate.logId === input.logId ? candidate : null;
       cur.mounts[name] = {
         logId: input.logId,
+        privateLog: prev ? prev.privateLog : true,
         stateRoot: prev ? prev.stateRoot : null,
         topics: prev ? prev.topics : {},
+        executionState: prev ? prev.executionState : {},
         casRoots: prev ? prev.casRoots : [],
         trustedSigners: signers,
         attestedBy: prev ? prev.attestedBy : null,
@@ -3341,16 +3345,19 @@ const verifiedMounts = {
     }
 
     if (action === 'update') {
-      if (name === '__proto__' || name === 'constructor' || name === 'prototype') {
-        return { ok: false, code: 'invalid_mount_name' };
-      }
       const prev = Object.prototype.hasOwnProperty.call(cur.mounts, name) ? cur.mounts[name] : null;
       const logId = typeof input.logId === 'string' ? input.logId : (prev ? prev.logId : '');
       const stateRoot = typeof input.stateRoot === 'string' ? input.stateRoot : '';
       const topics = input.topics && typeof input.topics === 'object' && !Array.isArray(input.topics) ? input.topics : null;
-      if (!HEX32.test(logId) || !HEX32.test(stateRoot) || !topics) {
+      const privateLog = input.privateLog;
+      const execution = input.executionState;
+      if (!HEX32.test(logId) || !HEX32.test(stateRoot) || !topics || typeof privateLog !== 'boolean' ||
+          !execution || typeof execution !== 'object' || Array.isArray(execution) ||
+          Object.keys(execution).some(key => { if ((__jet_c.p += 752) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (key !== 'public' || typeof execution[key] !== 'string' || !CAS_REF.test(execution[key])); } finally { __jet_c.d--; } }) ||
+          (privateLog && Object.keys(topics).some(topic => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!topic.startsWith('$')); } finally { __jet_c.d--; } }))) {
         return { ok: false, code: 'invalid_mount_snapshot' };
       }
+      const executionState = { ...execution };
       if (prev && prev.logId !== logId) return { ok: false, code: 'mount_log_id_mismatch' };
       const authorIsAdmin = isAdmin(ctx, tx.author);
       const trustedSigners = Array.isArray(input.trustedSigners) && authorIsAdmin
@@ -3368,7 +3375,7 @@ const verifiedMounts = {
         if (trustedSigners.length > 0 && !trustedSigners.includes(input.signer)) {
           return { ok: false, code: 'untrusted_mount_signer' };
         }
-        const msg = 'chronolog/mount/v1:' + canonicalJson({ logId, stateRoot, topics });
+        const msg = 'chronolog/mount/v2:' + canonicalJson({ logId, privateLog, stateRoot, topics, executionState });
         if (!verifyEd25519(input.signer, msg, input.signature)) {
           return { ok: false, code: 'mount_signature_failed' };
         }
@@ -3377,13 +3384,16 @@ const verifiedMounts = {
         return { ok: false, code: 'mount_authorization_required' };
       }
 
-      const casRoots = Array.isArray(input.casRoots)
+      const suppliedRoots = Array.isArray(input.casRoots)
         ? Array.from(new Set(input.casRoots.filter(h => { if ((__jet_c.p += 656) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof h === 'string' && (HEX32.test(h) || /^cas:sha256-[0-9a-f]{64}$/.test(h))); } finally { __jet_c.d--; } }))).sort()
         : [];
+      const casRoots = Array.from(new Set(suppliedRoots.concat(Object.values(executionState)))).sort();
       cur.mounts[name] = {
         logId,
+        privateLog,
         stateRoot,
         topics,
+        executionState,
         casRoots,
         trustedSigners,
         attestedBy,

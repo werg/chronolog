@@ -96,6 +96,25 @@ describe('ContentAddressedStore', () => {
     expect(await reloaded.get(dropLeaf, 'any')).toBeNull()
   })
 
+  it('stages async puts only by explicit request, preserving concurrent ordinary write durability', async () => {
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    cas.beginBatch()
+    const staged = await cas.put(new Uint8Array([1]), [], 'private', { staged: true })
+    const durable = await cas.put(new Uint8Array([2]), [], 'public')
+    const reader = new ContentAddressedStore({ store })
+    expect(await reader.get(staged, 'any')).toBeNull()
+    expect((await reader.get(durable, 'public'))?.bytes).toEqual(new Uint8Array([2]))
+    expect(cas.getSync(staged, 'private')?.bytes).toEqual(new Uint8Array([1]))
+    expect(cas.getSync(staged, 'public')).toBeNull()
+    cas.rollbackBatch()
+    expect(await cas.get(staged, 'any')).toBeNull()
+    expect((await cas.get(durable, 'public'))?.bytes).toEqual(new Uint8Array([2]))
+    // The same opt-in outside a batch persists before returning.
+    const outside = await cas.put(new Uint8Array([3]), [], 'private', { staged: true })
+    expect((await reader.get(outside, 'private'))?.bytes).toEqual(new Uint8Array([3]))
+  })
+
   it('collects unreachable garbage while preserving explicit link graphs', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })

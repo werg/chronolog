@@ -1,5 +1,5 @@
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
-import type { JsonValue, OperationVisibility } from '@chronolog/protocol'
+import type { ExecutionState, JsonValue, OperationVisibility } from '@chronolog/protocol'
 
 /** One committed operation outcome as kept by the kernel (and its materialized cache). */
 export interface EmittedKernelEvent {
@@ -33,11 +33,11 @@ export interface KernelOperationOutcome {
  * locally for an exact restore. A wire snapshot carries an empty suffix (frontier only).
  */
 export interface KernelMaterializedCache {
-  readonly v: 2
+  readonly v: 3
   readonly logId: string
   readonly blindHostMode: boolean
   readonly topics: Readonly<Record<string, JsonValue>>
-  readonly seenOpsRoot: string
+  readonly executionState: ExecutionState
   /** Combined history digest: the commitment over `historyDigests` (CRDT contract §4). */
   readonly historyDigest: string
   /** Rolling history digest per partition (`public`, `default`, or an opaque key-group id). */
@@ -47,17 +47,10 @@ export interface KernelMaterializedCache {
   readonly frontierMaxTimestampMs: bigint
   readonly orderOpIds: readonly string[]
   readonly outcomes: readonly KernelOperationOutcome[]
-  /** Last accepted op per topic (lets restore skip re-reading every op's updates). */
-  readonly topicLastOpIds: Readonly<Record<string, string>>
-  /** Last accepted op per author (and public-only per author on private logs) for causal-chain checks. */
-  readonly authorLastOpIds?: Readonly<Record<string, string>>
-  readonly publicAuthorLastOpIds?: Readonly<Record<string, string>>
-  /** Private logs: accepted encrypted ops per `${signedLogId}:${group}:${signedEpoch}`. */
-  readonly epochOpCounts?: Readonly<Record<string, number>>
 }
 
 const MAGIC = 0x434c4d43 // 'CLMC'
-const FORMAT = 3
+const FORMAT = 4
 
 const F_ENCRYPTED = 1
 const F_REJECTED = 2
@@ -89,15 +82,11 @@ export function encodeMaterializedCache(cache: KernelMaterializedCache): Uint8Ar
     logId: cache.logId,
     blindHostMode: cache.blindHostMode,
     topics: cache.topics,
-    seenOpsRoot: cache.seenOpsRoot,
+    executionState: cache.executionState,
     historyDigest: cache.historyDigest,
     historyDigests: cache.historyDigests,
     stateRoot: cache.stateRoot,
     frontierMaxTimestampMs: cache.frontierMaxTimestampMs.toString(),
-    topicLastOpIds: cache.topicLastOpIds,
-    ...(cache.authorLastOpIds === undefined ? {} : { authorLastOpIds: cache.authorLastOpIds }),
-    ...(cache.publicAuthorLastOpIds === undefined ? {} : { publicAuthorLastOpIds: cache.publicAuthorLastOpIds }),
-    ...(cache.epochOpCounts === undefined ? {} : { epochOpCounts: cache.epochOpCounts }),
     authors,
   }))
   const body = utf8(JSON.stringify(outcomes))
@@ -129,10 +118,9 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
     const text = new TextDecoder('utf-8', { fatal: true })
     const headerLen = view.getUint32(at); at += 4
     const header = JSON.parse(text.decode(bytes.subarray(at, at + headerLen))) as {
-      logId: string; blindHostMode: boolean; topics: Record<string, JsonValue>; seenOpsRoot: string
+      logId: string; blindHostMode: boolean; topics: Record<string, JsonValue>; executionState: ExecutionState
       historyDigest: string; historyDigests: Record<string, string>; stateRoot: string; frontierMaxTimestampMs: string
-      topicLastOpIds: Record<string, string>; authorLastOpIds?: Record<string, string>; publicAuthorLastOpIds?: Record<string, string>
-      epochOpCounts?: Record<string, number>; authors: string[]
+      authors: string[]
     }
     at += headerLen
     const readIds = (): string[] => {
@@ -167,11 +155,11 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
       }
     })
     return {
-      v: 2,
+      v: 3,
       logId: header.logId,
       blindHostMode: header.blindHostMode,
       topics: header.topics,
-      seenOpsRoot: header.seenOpsRoot,
+      executionState: header.executionState,
       historyDigest: header.historyDigest,
       historyDigests: header.historyDigests,
       stateRoot: header.stateRoot,
@@ -179,10 +167,7 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
       frontierMaxTimestampMs: BigInt(header.frontierMaxTimestampMs),
       orderOpIds,
       outcomes,
-      topicLastOpIds: header.topicLastOpIds,
-      ...(header.authorLastOpIds === undefined ? {} : { authorLastOpIds: header.authorLastOpIds }),
-      ...(header.publicAuthorLastOpIds === undefined ? {} : { publicAuthorLastOpIds: header.publicAuthorLastOpIds }),
-      ...(header.epochOpCounts === undefined ? {} : { epochOpCounts: header.epochOpCounts }),
+
     }
   } catch {
     return null

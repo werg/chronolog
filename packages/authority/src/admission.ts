@@ -19,8 +19,6 @@ export interface AdmissionCheckpointPayload {
   readonly includedSetDigest: string
   readonly historyDigest: string
   readonly stateRoot: string
-  /** CAS root of the scoped idempotency set `(visibility, author, operationId)` at the checkpoint. */
-  readonly seenOpsRoot: string
   /** The exact CAS input computation and its claimed state output. Hashes identify, replay verifies. */
   readonly derivation: ComputationResult
   readonly inclusions: readonly AdmissionInclusion[]
@@ -115,7 +113,6 @@ export function checkpointPayloadToJson(payload: AdmissionCheckpointPayload): Js
     includedSetDigest: payload.includedSetDigest,
     historyDigest: payload.historyDigest,
     stateRoot: payload.stateRoot,
-    seenOpsRoot: payload.seenOpsRoot,
     derivation: { ...payload.derivation },
     inclusions: payload.inclusions.map(i => ({
       opId: i.opId,
@@ -129,7 +126,6 @@ export function canonicalAdmissionCheckpointMessage(payload: AdmissionCheckpoint
   hex(payload.logId)
   hex(payload.stateRoot)
   hex(payload.historyDigest)
-  hex(payload.seenOpsRoot)
   return canonicalComputationAttestationMessage({
     format: 'chronolog-attestation/v1', kind: 'checkpoint',
     ...payload.derivation, context: checkpointPayloadToJson(payload),

@@ -287,7 +287,7 @@ describe('Chronolog v2 ApplicationSession (Gate 3)', () => {
     const sessJoiner = await createApplicationSession({ device: devJoiner, genesis: created.genesisBytes, casNodes: created.casNodes })
     closes.push(() => sessJoiner.close())
 
-    // Give joiner the seenOpsRoot CAS node + checkpoint snapshot
+    // Give joiner the shared execution-state CAS nodes and complete checkpoint snapshot
     await sessJoiner.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: (await sessA.exportFacts()).casNodes, retentions: [], evidence: [] })
     await expect(sessJoiner.admission.bootstrapFromCheckpoint(evidence, { ...snapshot, derivation: { ...snapshot.derivation, outputRef: 'cas:sha256-' + '01'.repeat(32) } })).rejects.toThrow('CHECKPOINT_DERIVATION_MISMATCH')
     expect(sessJoiner.admission.status().pinnedFrontier).toBeNull()

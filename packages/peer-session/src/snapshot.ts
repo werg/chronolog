@@ -389,7 +389,7 @@ export class SessionSnapshots {
     const cache = await readReplayCheckpoint(this.#o.cas, snapshot.derivation.outputRef, this.#o.privateLog && !this.#o.blindHostMode ? 'private' : 'public')
     const coverage = [...cache.frontierOpIds, ...cache.orderOpIds].sort()
     if (cache.logId !== this.#o.logId || cache.blindHostMode !== this.#o.blindHostMode ||
-        cache.stateRoot !== snapshot.stateRoot || cache.historyDigest !== snapshot.historyDigest || cache.seenOpsRoot !== snapshot.seenOpsRoot ||
+        cache.stateRoot !== snapshot.stateRoot || cache.historyDigest !== snapshot.historyDigest ||
         coverage.length !== frontier.includedOpIds.length || coverage.some((id, index) => id !== frontier.includedOpIds[index]) ||
         cache.frontierMaxTimestampMs > frontier.closedThroughMs) return false
     return this.adopt({ cache, casNodes: [], replayBase: snapshot.derivation }, { force: true })
@@ -524,7 +524,6 @@ export class SessionSnapshots {
       return
     }
     try {
-      await kernel.commitSeenOpsRoot()
       const cache = kernel.exportMaterializedCache()
       const bytes = await encodeSnapshotBundle({
         logId: this.#o.logId,
@@ -575,9 +574,9 @@ export class SessionSnapshots {
         const cache = await readReplayCheckpoint(this.#o.cas, payload.derivation.outputRef)
         const covered = new Set(payload.inclusions.map(i => i.opId))
         if (cache.logId !== this.#o.logId || cache.blindHostMode !== this.#o.blindHostMode ||
-            cache.stateRoot !== payload.stateRoot || cache.historyDigest !== payload.historyDigest || cache.seenOpsRoot !== payload.seenOpsRoot ||
+            cache.stateRoot !== payload.stateRoot || cache.historyDigest !== payload.historyDigest ||
             cache.frontierOpIds.length !== covered.size || cache.frontierOpIds.some(id => !covered.has(id))) return null
-        const states = computePartitionRoots(cache.topics, this.#o.privateLog)
+        const states = computePartitionRoots(cache.topics, this.#o.privateLog, cache.executionState)
         const partitions: Record<string, { stateRoot: string | null; historyDigest: string | null }> = {}
         for (const p of new Set([...Object.keys(states), ...Object.keys(cache.historyDigests)])) partitions[p] = { stateRoot: states[p] ?? null, historyDigest: cache.historyDigests[p] ?? null }
         this.#attested = {
@@ -619,7 +618,7 @@ export class SessionSnapshots {
       evidence = []
     }
     this.#replayBase = derivation
-    roots.add(cache.seenOpsRoot)
+    for (const root of Object.values(cache.executionState)) roots.add(parseCasRef(root))
     return { cache, roots, partitions, evidence, derivation }
   }
 

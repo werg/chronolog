@@ -19,7 +19,8 @@ import type { FactStore } from './fact-store.js'
 import type { KeyGroups } from './key-groups.js'
 import type { AdmissionRosterView, SessionAdmission } from './admission.js'
 import { reducersNeedSqlite } from './sqlite-need.js'
-import { openBranchInitialTopics } from './branches.js'
+import { openBranchInitialState } from './branches.js'
+import type { BranchInitialState } from '@chronolog/materializer/branch-bootstrap'
 
 export interface ReplicaKernelsOptions {
   readonly genesisBytes: Uint8Array
@@ -61,7 +62,7 @@ export class ReplicaKernels {
   /** `$reducers` / `$mounts` configurations already scanned and found not to need SQLite. */
   readonly #negative = new Set<string>()
   readonly #branchMissingCas = new Set<string>()
-  #branchInitialTopics: Readonly<Record<string, JsonValue>> = {}
+  #branchInitialState: BranchInitialState = { topics: {}, executionState: {} }
   #main: TopicKernel
   #mainHasSqlite: boolean
   #control: TopicKernel | null
@@ -83,7 +84,7 @@ export class ReplicaKernels {
     this.#control = options.privateLog && !options.blindHostMode ? this.newKernel({ blind: true }) : null
   }
 
-  get branchInitialTopics(): Readonly<Record<string, JsonValue>> { return this.#branchInitialTopics }
+  get branchInitialState(): BranchInitialState { return this.#branchInitialState }
   get branchMissingCas(): readonly string[] { return [...this.#branchMissingCas] }
   get main(): TopicKernel { return this.#main }
   get control(): TopicKernel | null { return this.#control }
@@ -105,7 +106,7 @@ export class ReplicaKernels {
     return new TopicKernel({
       genesis: this.#o.genesisBytes,
       cas: this.#o.cas,
-      branchInitialTopics: this.#branchInitialTopics,
+      branchInitialState: this.#branchInitialState,
       blindHostMode: options.blind ?? this.#o.blindHostMode,
       ...(options.replaySliceMs === undefined ? {} : { replaySliceMs: options.replaySliceMs }),
       publicEvaluations: this.#publicEvaluations,
@@ -245,9 +246,10 @@ export class ReplicaKernels {
         await d.keyGroups.unsealAvailable(this.#control)
       }
       this.#branchMissingCas.clear()
-      const initial = await openBranchInitialTopics({ genesis: decodeLogGenesis(this.#o.genesisBytes), cas: this.#o.cas, keys: (group, epoch) => d.keyGroups.candidates(group, epoch), known: this.#branchInitialTopics, onMissing: hash => this.#branchMissingCas.add(hash) })
-      if (Object.keys(initial).some(topic => !Object.hasOwn(this.#branchInitialTopics, topic))) {
-        this.#branchInitialTopics = initial
+      const initial = await openBranchInitialState({ genesis: decodeLogGenesis(this.#o.genesisBytes), cas: this.#o.cas, keys: (group, epoch) => d.keyGroups.candidates(group, epoch), known: this.#branchInitialState, onMissing: hash => this.#branchMissingCas.add(hash) })
+      if (Object.keys(initial.topics).some(topic => !Object.hasOwn(this.#branchInitialState.topics, topic)) ||
+          Object.keys(initial.executionState).some(group => !Object.hasOwn(this.#branchInitialState.executionState, group))) {
+        this.#branchInitialState = initial
         this.replace(this.newKernel())
       }
       await d.facts.decryptPending((group, epoch) => d.keyGroups.candidates(group, epoch))

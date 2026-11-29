@@ -1,20 +1,20 @@
 /**
- * Snapshot bundle v5: the one self-verifying format a replica adopts as its starting state (the
+ * Snapshot bundle v6: the one self-verifying format a replica adopts as its starting state (the
  * sync-v3 `snapshot` message, a host-cached `materializedSnapshot`, a checkpoint bootstrap) and
  * persists as its own materialized cache.
  *
- *   bundle    = CBOR [5, logId, sealing, epoch, sealer, signature, header, body]
+ *   bundle    = CBOR [6, logId, sealing, epoch, sealer, signature, header, body]
  *   logId     = bstr(32)
  *   sealing   = 0 (body is plaintext) | 1 (body is AES-256-GCM under the default key group's epoch key)
  *   epoch     = uint (sealing 1) | null (sealing 0)
  *   sealer    = bstr(32) Ed25519 public key of the device that produced the bundle
- *   signature = bstr(64) Ed25519 over domain `chronolog/snapshot-bundle/v5` of
+ *   signature = bstr(64) Ed25519 over domain `chronolog/snapshot-bundle/v6` of
  *               CBOR [logId, sealing, epoch, header, SHA-256(body)]
  *   header    = bstr: canonical CBOR map, plaintext on every log (blind-readable):
  *     "scope":     0 (state: every partition this replica holds) | 1 (control: the public `$*`
  *                  partition of a private log only, as a blind control replay holds it; always
  *                  sealing 0, no envelopes, cache in blind mode)
- *     "stateRoot" / "historyDigest" / "seenOpsRoot": bstr(32)
+ *     "stateRoot" / "historyDigest": bstr(32)
  *     "partitions": { partition: [stateRoot bstr(32) | null, historyDigest bstr(32) | null] }
  *     "derivation": null | [drvRef, outputRef, runtime]  exact computation claim
  *     "ops":       [count, digest bstr(32), ids bstr(32·count)]   covered op ids, sorted ascending
@@ -24,7 +24,7 @@
  *     digest = SHA-256(JSON.stringify(sorted lowercase-hex ids)) = `computeIncludedSetDigest(ids)`
  *   body      = sealing 0: CBOR [cache bstr, casNodes, replayBase]
  *               sealing 1: CBOR [nonce bstr, ciphertext bstr] of that plaintext, with AAD
- *               CBOR ["chronolog/snapshot-bundle/v5", logId, epoch, SHA-256(header)]
+ *               CBOR ["chronolog/snapshot-bundle/v6", logId, epoch, SHA-256(header)]
  *   cache     = encodeMaterializedCache(...) (frontier only on the wire; a local cache keeps its suffix)
  *   casNodes  = [[hash bstr(32), partition (0 public | 1 private), encoded node bstr], ...]
  *
@@ -51,7 +51,7 @@ import {
   type KernelMaterializedCache,
 } from '@chronolog/materializer'
 
-export const SNAPSHOT_BUNDLE_VERSION = 5
+export const SNAPSHOT_BUNDLE_VERSION = 6
 
 export interface SnapshotCasNode {
   readonly hash: string
@@ -82,7 +82,6 @@ export interface SnapshotBundleHeader {
   readonly sealer: string
   readonly stateRoot: string
   readonly historyDigest: string
-  readonly seenOpsRoot: string
   /** Claimed input → state computation; null only for an unproven cache or provisional state. */
   readonly derivation: ComputationResult | null
   readonly partitions: Readonly<Record<string, { readonly stateRoot: string | null; readonly historyDigest: string | null }>>
@@ -140,7 +139,6 @@ function encodeHeader(h: HeaderFields): Uint8Array {
     ['ops', coverage(h.ops)],
     ['partitions', new Map<CborMapKey, CborValue>(Object.entries(h.partitions).map(([p, r]) => [p, [nullableHex(r.stateRoot), nullableHex(r.historyDigest)]]))],
     ['scope', h.scope === 'control' ? 1n : 0n],
-    ['seenOpsRoot', hexToBytes(h.seenOpsRoot)],
     ['stateRoot', hexToBytes(h.stateRoot)],
   ]))
 }
@@ -177,12 +175,12 @@ function decodeHeaderBody(raw: Uint8Array): HeaderFields | null {
   const map = decodeCanonicalCbor(raw, SNAPSHOT_LIMITS)
   if (!(map instanceof Map)) return null
   const m = map as ReadonlyMap<CborMapKey, CborValue>
-  const stateRoot = hex32(m.get('stateRoot')), historyDigest = hex32(m.get('historyDigest')), seenOpsRoot = hex32(m.get('seenOpsRoot'))
+  const stateRoot = hex32(m.get('stateRoot')), historyDigest = hex32(m.get('historyDigest'))
   const ops = decodeCoverage(m.get('ops')), envelopes = decodeCoverage(m.get('envelopes'))
   const derivation = decodeComputation(m.get('derivation'))
   const partsRaw = m.get('partitions'), evRaw = m.get('evidence'), scopeRaw = m.get('scope')
   if (scopeRaw !== 0n && scopeRaw !== 1n) return null
-  if (stateRoot === null || historyDigest === null || seenOpsRoot === null || ops === null || envelopes === null || derivation === undefined) return null
+  if (stateRoot === null || historyDigest === null || ops === null || envelopes === null || derivation === undefined) return null
   if (!(partsRaw instanceof Map) || !Array.isArray(evRaw)) return null
   const partitions: Record<string, { readonly stateRoot: string | null; readonly historyDigest: string | null }> = {}
   for (const [p, r] of partsRaw as ReadonlyMap<CborMapKey, CborValue>) {
@@ -200,7 +198,7 @@ function decodeHeaderBody(raw: Uint8Array): HeaderFields | null {
   const scope: SnapshotScope = scopeRaw === 1n ? 'control' : 'state'
   // A control bundle holds the public partition only, with no envelopes.
   if (scope === 'control' && (envelopes.count !== 0 || Object.keys(partitions).some(p => p !== 'public'))) return null
-  return { scope, stateRoot, historyDigest, seenOpsRoot, partitions, ops, derivation, envelopes, evidence }
+  return { scope, stateRoot, historyDigest, partitions, ops, derivation, envelopes, evidence }
 }
 
 /** The partition roots must combine to the header's combined commitments (CRDT contract §4). */
@@ -217,7 +215,7 @@ const signedMessage = (logId: Uint8Array, sealing: bigint, epoch: CborValue, hea
   encodeCanonicalCbor([logId, sealing, epoch, header, sha256Sync(body)])
 
 const bodyAad = (logId: Uint8Array, epoch: number, header: Uint8Array): Uint8Array =>
-  encodeCanonicalCbor(['chronolog/snapshot-bundle/v5', logId, BigInt(epoch), sha256Sync(header)])
+  encodeCanonicalCbor(['chronolog/snapshot-bundle/v6', logId, BigInt(epoch), sha256Sync(header)])
 
 export async function encodeSnapshotBundle(input: {
   readonly logId: string
@@ -240,7 +238,6 @@ export async function encodeSnapshotBundle(input: {
     scope,
     stateRoot: input.cache.stateRoot,
     historyDigest: input.cache.historyDigest,
-    seenOpsRoot: input.cache.seenOpsRoot,
     derivation: input.derivation ?? null,
     partitions: input.partitions,
     ops: snapshotCoverage([...input.cache.frontierOpIds, ...input.cache.orderOpIds]),
@@ -356,9 +353,9 @@ export async function openSnapshotBundle(
     if (header.derivation !== null) {
       const rawOutput = casNodes.find(node => node.hash === parseCasRef(header.derivation!.outputRef))
       if (rawOutput === undefined) return null
-      const output = decodeRecord<{ readonly format: string; readonly logId: string; readonly cacheRef: string; readonly stateRoot: string; readonly historyDigest: string; readonly seenOpsRoot: string }>(decodeCasNode(rawOutput.bytes).bytes)
+      const output = decodeRecord<{ readonly format: string; readonly logId: string; readonly cacheRef: string; readonly stateRoot: string; readonly historyDigest: string }>(decodeCasNode(rawOutput.bytes).bytes)
       if (output.format !== 'chronolog-replay-output/v1' || output.logId !== logId || output.stateRoot !== header.stateRoot ||
-          output.historyDigest !== header.historyDigest || output.seenOpsRoot !== header.seenOpsRoot ||
+          output.historyDigest !== header.historyDigest ||
           parseCasRef(output.cacheRef) !== computeBlobDagHash(cacheBytes)) return null
     }
     return { header, cache, casNodes, replayBase }
@@ -368,11 +365,11 @@ export async function openSnapshotBundle(
 }
 
 function bodyMatchesHeader(cache: KernelMaterializedCache, header: SnapshotBundleHeader, privateLog: boolean): boolean {
-  if (cache.stateRoot !== header.stateRoot || cache.historyDigest !== header.historyDigest || cache.seenOpsRoot !== header.seenOpsRoot) return false
+  if (cache.stateRoot !== header.stateRoot || cache.historyDigest !== header.historyDigest) return false
   const covered = snapshotCoverage([...cache.frontierOpIds, ...cache.orderOpIds])
   if (covered.digest !== header.ops.digest || covered.count !== cache.frontierOpIds.length + cache.orderOpIds.length) return false
   // The body's per-partition state roots and history digests are exactly the header's (§4).
-  const roots = computePartitionRoots(cache.topics, privateLog)
+  const roots = computePartitionRoots(cache.topics, privateLog, cache.executionState)
   for (const p of new Set([...Object.keys(roots), ...Object.keys(cache.historyDigests), ...Object.keys(header.partitions)])) {
     const claimed = header.partitions[p]
     if (claimed === undefined) return false
@@ -386,7 +383,7 @@ function bodyMatchesHeader(cache: KernelMaterializedCache, header: SnapshotBundl
  * verified out of `header.evidence` (e.g. `evaluateAdmission(...).verifiedEvidence`, or a blind
  * host's `replayBlindHostControl({ evidence: header.evidence }).admission.verifiedEvidence`).
  * Returns the attesting record when the last embedded record is verified and its checkpoint is
- * exactly this frontier (`stateRoot`, `historyDigest`, `seenOpsRoot`, covered op set), else null.
+ * exactly this frontier (`stateRoot` including execution state, `historyDigest`, covered op set), else null.
  */
 export async function snapshotEvidence(header: SnapshotBundleHeader, verified: readonly AdmissionEvidence[]): Promise<AdmissionEvidence | null> {
   const target = header.evidence.at(-1)
@@ -397,7 +394,7 @@ export async function snapshotEvidence(header: SnapshotBundleHeader, verified: r
   if (!isVerified) return null
   const p = target.payload as Partial<AdmissionCheckpointPayload> | null
   if (p === null || typeof p !== 'object' || p.logId !== header.logId || !Array.isArray(p.inclusions)) return null
-  if (p.stateRoot !== header.stateRoot || p.historyDigest !== header.historyDigest || p.seenOpsRoot !== header.seenOpsRoot) return null
+  if (p.stateRoot !== header.stateRoot || p.historyDigest !== header.historyDigest) return null
   if (header.derivation === null || p.derivation?.drvRef !== header.derivation.drvRef || p.derivation.outputRef !== header.derivation.outputRef || p.derivation.runtime !== header.derivation.runtime) return null
   if (p.includedSetDigest !== header.ops.digest) return null
   const ids: string[] = []

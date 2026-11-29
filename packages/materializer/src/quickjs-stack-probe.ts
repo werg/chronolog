@@ -77,7 +77,7 @@ export async function runStackProbe(wasmModule?: WebAssembly.Module): Promise<St
       method: 'reduce', state: null, payload: null,
       tx: { opId: '0'.repeat(64), author: '1'.repeat(64), authorTimestampMs: 5, operationId: 'op' },
       topics: { t: null }, topicBindings: { t: { module: 'app/m', export: 'nested' } },
-      cas, casPartition: 'private', readOnly: false, maxMemoryBytes: 256 * 1024 * 1024, maxFuel: 500_000_000,
+      cas, casPartition: 'private', readOnly: false, executionState: null, publicOnly: false, maxMemoryBytes: 256 * 1024 * 1024, maxFuel: 500_000_000,
     })
     return res.ok ? (res.value as { state: JsonValue }).state : `FAILED:${res.code}`
   }

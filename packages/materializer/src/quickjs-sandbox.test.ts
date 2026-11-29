@@ -3,6 +3,7 @@ import { bytesToHex, hexToBytes, perfCounters, utf8 } from '@chronolog/canonical
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CRYPTO_BUILTIN_ID, OperationalTimeoutError, QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
+import { commitExecutionPartition, executionView } from './execution-state.js'
 
 const TX = { opId: '0'.repeat(64), author: '1'.repeat(64), authorTimestampMs: 5, operationId: 'op' }
 
@@ -12,7 +13,7 @@ async function setup(source: string, sandbox = new QuickJsSandbox()): Promise<{ 
   const input = (over: Partial<ReducerInvocationInput> = {}): ReducerInvocationInput => ({
     imports: { 'app/m': `cas:sha256-${hash}` }, builtins: {}, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
     method: 'reduce', state: null, payload: null, tx: TX, topics: {}, cas, casPartition: 'private', readOnly: false,
-    maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 200_000, ...over,
+    executionState: null, publicOnly: false, maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 200_000, ...over,
   })
   return { sandbox, input }
 }
@@ -106,7 +107,7 @@ describe('QuickJsSandbox ctx', () => {
           logId: ctx.logId,
           sameTopic: ctx.topic('t') === before && ctx.topic({ toString() { return 't' } }) === before,
           topic: before, missing: ctx.topic('nope'),
-          outcome: [ctx.opOutcome('a'), ctx.opOutcome('b'), ctx.opOutcome('c')],
+          outcome: [ctx.opOutcome('a'.repeat(64)), ctx.opOutcome('b'.repeat(64)), ctx.opOutcome('c'.repeat(64))],
           lastOp: [ctx.topicLastOpId('t'), ctx.topicLastOpId('u')],
           query: ctx.query('t', { k: 1 }),
           mount: [ctx.mount('m1'), ctx.mount('m2')],
@@ -121,13 +122,20 @@ describe('QuickJsSandbox ctx', () => {
     };
   `
 
-  it('matches the former in-VM ctx semantics for reduce', async () => {
+  it('reads operation receipts and topic revisions from explicit execution state', async () => {
     const { sandbox, input } = await setup(CTX_PROBE)
+    const receipt = (opId: string, outcome: 'accepted' | 'rejected') => ({
+      outcome, code: null, stamp: { generation: 0, opId, author: TX.author, authorTimestampMs: '1' },
+      topics: ['t'], logId: 'ab'.repeat(32), operationId: opId,
+    })
+    const execution = await commitExecutionPartition(input().cas, {}, 'default', {
+      outcomes: { ['a'.repeat(64)]: receipt('a'.repeat(64), 'accepted'), ['b'.repeat(64)]: receipt('b'.repeat(64), 'rejected') },
+      topicHeads: { t: 'f'.repeat(64) },
+    })
     const out = await value(sandbox, input({
       state: { s: 1 }, payload: { p: 2 }, config: { c: 3 },
       topics: { t: { v: 1 }, $mounts: { mounts: { m1: { topics: {} } } } },
-      opOutcome: (id: string) => (id === 'a' ? 'accepted' : id === 'b' ? 'rejected' : null),
-      topicLastOpIds: { t: 'f'.repeat(64) },
+      executionState: executionView(execution, 'default', true),
     }))
     expect(out).toEqual({ ok: true, state: {
       frozen: true,

@@ -14,6 +14,8 @@ Storage and framing for Chronolog: the `BytesStore` interface and its implementa
 
 `ContentAddressedStore` holds canonical explicit-link `CasNode`s, `hash = hashDomain('cas', cbor([bytes, sortedUniqueLinks]))`, in a `public` or `private` partition. It supports verified batch puts (`putManyVerified`), subgraph collection for one-round-trip pulls, and exact mark-and-sweep GC.
 
+Async `put` is durable before returning. `put(bytes, links, partition, { staged: true })` explicitly joins an active replay batch and is persisted by `flushBatch`; without an active batch it remains durable. The opt-in does not change ordinary writes made concurrently with a replay batch.
+
 Object codecs (`cas-objects.ts`):
 
 | Format | Helpers |
@@ -23,7 +25,7 @@ Object codecs (`cas-objects.ts`):
 | `chronolog-pkg/v1` | `putPackageDag`, `encodePackageNode`, `decodePackageNode`, `tryDecodePackageNode`, `assertValidPackageNode`, `computePackageHash`, `resolvePackageRelativePath` |
 | `chronolog-tree/v1` | `putTreeDag`, `encodeTreeNode`, `decodeTreeNode`, `normalizePosixPath` |
 | `chronolog-drv/v1` | `putDerivationNode`, `encodeDerivationNode`, `decodeDerivationNode`, `assertValidDerivationNode` |
-| `chronolog-shared/v1` | `sharedRef`, `putSharedValue`, `readSharedValue`, `validateSharedValue`, `putSharedMap`, `readSharedMap`, `lookupSharedMap`, `lookupSharedPath`, `updateSharedMap` |
+| `chronolog-shared/v1` | `sharedRef`, `putSharedValue`, `readSharedValue`, `readSharedValueSync`, `validateSharedValue`, `putSharedMap`, `readSharedMap`, `lookupSharedMap`, `lookupSharedMapSync`, `lookupSharedPath`, `lookupSharedPathSync`, `updateSharedMap` |
 
 References use `casRef`, `parseCasRef` and `tryParseCasRef` (`cas:sha256-<64 hex>`). See [CAS, packages and derivations](../../docs/PACKAGES_AND_DERIVATIONS.md).
 
@@ -41,6 +43,10 @@ const second = await putSharedValue(cas, { page: sharedRef(shared) }, 'public')
 Objects use a canonical compressed binary trie over SHA-256 key digests; collision buckets sort original keys. Arrays use the same stable keyed storage for their numeric indices while retaining ordered array semantics. Strings above 64 KiB use fixed UTF-8 byte chunks. This shape depends only on the logical value, including after insertion and deletion.
 
 `updateSharedMap(cas, root, changes, partition)` copies only each changed key's trie path. `undefined` deletes a key and `null` stores JSON null. `lookupSharedMap` and `lookupSharedPath` return a typed reference to the selected value without materializing sibling values. `readSharedMap` (also exported as `getSharedMap`) expands the complete object; `validateSharedValue` audits the complete graph without retaining its materialized containers. Persistent updates validate the paths they access and retain unvisited sibling references.
+
+`readSharedValueSync`, `lookupSharedMapSync` and `lookupSharedPathSync` use the same canonical traversal with `cas.getSync`. A cold node throws `SharedValueMissingDependencyError`; it never becomes a missing key or JSON null. This lets synchronous VM and SQL callbacks suspend while their caller hydrates just the requested path. Async and sync readers accept `SharedValueReadOptions.onRead(encodedBytes)`, called for every visited node, including repeated cached reads, so deterministic metering is independent of cache residency.
+
+Shared-value writes accept `SharedValueWriteOptions.staged` with the same explicit batch semantics. Replay can build many persistent map paths and flush them together; ordinary `putSharedValue`, `putSharedMap` and `updateSharedMap` calls remain durable. Bounded host caches reuse decoded nodes and key digests, but every read still checks CAS availability and the requested partition and pays its full logical read cost.
 
 Public writes resolve supplied holes through public CAS only. Private writes may reuse public or private subtrees; reading takes an explicit allowed partition (`'any'` by default). Missing nodes throw `SharedValueMissingDependencyError` with `hash` and `partition`. Explicit DAG links support ordinary CAS synchronization and garbage collection.
 

@@ -3,6 +3,7 @@ import { verifyEd25519, canonicalJson } from 'chronolog:crypto';
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
+const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 
 function isAdmin(ctx, actor) {
   return ctx.can('administrator', actor);
@@ -17,7 +18,7 @@ export const verifiedMounts = {
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_mount_input' };
     const action = input.action || 'update';
     const name = typeof input.name === 'string' ? input.name.trim() : '';
-    if (!name || name.length > 128) return { ok: false, code: 'invalid_mount_name' };
+    if (!name || name.length > 128 || name === '__proto__' || name === 'constructor' || name === 'prototype') return { ok: false, code: 'invalid_mount_name' };
 
     if (action === 'remove') {
       if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
@@ -31,11 +32,14 @@ export const verifiedMounts = {
       const signers = Array.isArray(input.trustedSigners)
         ? Array.from(new Set(input.trustedSigners.filter(k => typeof k === 'string' && HEX32.test(k)))).sort()
         : [];
-      const prev = cur.mounts[name] || null;
+      const candidate = Object.prototype.hasOwnProperty.call(cur.mounts, name) ? cur.mounts[name] : null;
+      const prev = candidate && candidate.logId === input.logId ? candidate : null;
       cur.mounts[name] = {
         logId: input.logId,
+        privateLog: prev ? prev.privateLog : true,
         stateRoot: prev ? prev.stateRoot : null,
         topics: prev ? prev.topics : {},
+        executionState: prev ? prev.executionState : {},
         casRoots: prev ? prev.casRoots : [],
         trustedSigners: signers,
         attestedBy: prev ? prev.attestedBy : null,
@@ -45,16 +49,19 @@ export const verifiedMounts = {
     }
 
     if (action === 'update') {
-      if (name === '__proto__' || name === 'constructor' || name === 'prototype') {
-        return { ok: false, code: 'invalid_mount_name' };
-      }
       const prev = Object.prototype.hasOwnProperty.call(cur.mounts, name) ? cur.mounts[name] : null;
       const logId = typeof input.logId === 'string' ? input.logId : (prev ? prev.logId : '');
       const stateRoot = typeof input.stateRoot === 'string' ? input.stateRoot : '';
       const topics = input.topics && typeof input.topics === 'object' && !Array.isArray(input.topics) ? input.topics : null;
-      if (!HEX32.test(logId) || !HEX32.test(stateRoot) || !topics) {
+      const privateLog = input.privateLog;
+      const execution = input.executionState;
+      if (!HEX32.test(logId) || !HEX32.test(stateRoot) || !topics || typeof privateLog !== 'boolean' ||
+          !execution || typeof execution !== 'object' || Array.isArray(execution) ||
+          Object.keys(execution).some(key => key !== 'public' || typeof execution[key] !== 'string' || !CAS_REF.test(execution[key])) ||
+          (privateLog && Object.keys(topics).some(topic => !topic.startsWith('$')))) {
         return { ok: false, code: 'invalid_mount_snapshot' };
       }
+      const executionState = { ...execution };
       if (prev && prev.logId !== logId) return { ok: false, code: 'mount_log_id_mismatch' };
       const authorIsAdmin = isAdmin(ctx, tx.author);
       const trustedSigners = Array.isArray(input.trustedSigners) && authorIsAdmin
@@ -72,7 +79,7 @@ export const verifiedMounts = {
         if (trustedSigners.length > 0 && !trustedSigners.includes(input.signer)) {
           return { ok: false, code: 'untrusted_mount_signer' };
         }
-        const msg = 'chronolog/mount/v1:' + canonicalJson({ logId, stateRoot, topics });
+        const msg = 'chronolog/mount/v2:' + canonicalJson({ logId, privateLog, stateRoot, topics, executionState });
         if (!verifyEd25519(input.signer, msg, input.signature)) {
           return { ok: false, code: 'mount_signature_failed' };
         }
@@ -81,13 +88,16 @@ export const verifiedMounts = {
         return { ok: false, code: 'mount_authorization_required' };
       }
 
-      const casRoots = Array.isArray(input.casRoots)
+      const suppliedRoots = Array.isArray(input.casRoots)
         ? Array.from(new Set(input.casRoots.filter(h => typeof h === 'string' && (HEX32.test(h) || /^cas:sha256-[0-9a-f]{64}$/.test(h))))).sort()
         : [];
+      const casRoots = Array.from(new Set(suppliedRoots.concat(Object.values(executionState)))).sort();
       cur.mounts[name] = {
         logId,
+        privateLog,
         stateRoot,
         topics,
+        executionState,
         casRoots,
         trustedSigners,
         attestedBy,

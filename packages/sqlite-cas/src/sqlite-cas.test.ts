@@ -408,7 +408,7 @@ describe('sqlite-cas.wasm + RLS', () => {
       cas,
       casPartition: 'private',
       readOnly: false,
-      maxMemoryBytes: 32 * 1024 * 1024,
+      executionState: null, publicOnly: false, maxMemoryBytes: 32 * 1024 * 1024,
       maxFuel,
     })
     const a = new QuickJsSandbox({ sqliteDriver: driver })

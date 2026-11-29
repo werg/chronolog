@@ -9,6 +9,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createPublicEvaluationStore, TopicKernel, type KernelOperationInput, type TopicKernelOptions } from './kernel.js'
 import { CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
 import { seedStandardModules } from './std-modules.js'
+import { commitExecutionPartition } from './execution-state.js'
 
 const hash = (value: number): Uint8Array => new Uint8Array(32).fill(value)
 const SOURCE = hash(71)
@@ -98,13 +99,13 @@ function codes(kernel: TopicKernel): readonly (readonly [string, string | null])
   return kernel.outcomes.map(o => [o.operationId, o.rejectionCode] as const)
 }
 
-async function branch(parent: LogGenesis, base: LogGenesis, signer: Ed25519KeyPair, excludedOpIds: readonly string[] = []): Promise<LogGenesis> {
+async function branch(parent: LogGenesis, base: LogGenesis, signer: Ed25519KeyPair): Promise<LogGenesis> {
   const origin = await signBranchOrigin({
     version: 1, parentLogId: genesisLogId(parent), author: signer.publicKeyBytes,
     authorTimestampMs: 100n, nonce: new Uint8Array(16).fill(7),
     sourceHistoryRef: 'cas:sha256-' + '11'.repeat(32),
     sourceDerivation: { drvRef: 'cas:sha256-' + '12'.repeat(32), outputRef: 'cas:sha256-' + '13'.repeat(32), runtime: 'chronolog/replay/v1' },
-    genesisHash: effectiveGenesisHash(base), excludedOpIds,
+    genesisHash: effectiveGenesisHash(base),
   }, signer.privateKey)
   return { ...base, branch: { rootLogId: genesisLineage(parent).rootLogId, origins: [...(parent.branch?.origins ?? []), origin] } }
 }
@@ -114,11 +115,12 @@ describe('branch-aware kernel admission and replay', () => {
     const h = await fixture()
     const copied = increment(h.kernel.logId, h.writer.publicKeyBytes, 'copied', 50n, 5)
     const later = increment(h.kernel.logId, h.writer.publicKeyBytes, 'later', 200n, 7)
-    const base = { ...h.genesis, initialTopics: { ...h.genesis.initialTopics, counter: { count: 10, conflicts: 0 } } }
-    const closed = open({ genesis: await branch(h.genesis, base, h.owner, [bytesToHex(copied.opId)]), cas: h.cas })
+    const executionState = await commitExecutionPartition(h.cas, {}, 'public', { coverage: { [bytesToHex(copied.opId)]: true } })
+    const base = { ...h.genesis, executionState, initialTopics: { ...h.genesis.initialTopics, counter: { count: 10, conflicts: 0 } } }
+    const closed = open({ genesis: await branch(h.genesis, base, h.owner), cas: h.cas })
     const admission = h.genesis.initialTopics.$admission as Record<string, JsonValue>
     const continuingBase = { ...base, initialTopics: { ...base.initialTopics, $admission: { ...admission, logTargets: { sources: [{ logId: h.kernel.logIdHex, topics: ['counter'] }] } } } }
-    const continuing = open({ genesis: await branch(h.genesis, continuingBase, h.owner, [bytesToHex(copied.opId)]), cas: h.cas })
+    const continuing = open({ genesis: await branch(h.genesis, continuingBase, h.owner), cas: h.cas })
     await closed.materialize([later, copied])
     await continuing.materialize([copied, later])
     expect(closed.topic('counter')).toEqual({ count: 10, conflicts: 0 })
@@ -225,7 +227,6 @@ describe('branch-aware kernel admission and replay', () => {
     ]
     await h.kernel.materialize(entries)
     expect(h.kernel.topic('counter')).toEqual({ count: 7, conflicts: 0 })
-    await h.kernel.commitSeenOpsRoot()
     const restored = open({ genesis: h.genesis, cas: h.cas })
     expect(await restored.restoreMaterializedCache(h.kernel.exportMaterializedCache(), [...entries].reverse())).toBe(true)
     const duplicateSourceId = increment(SOURCE, h.writer.publicKeyBytes, 'same-id', 40n, 100)

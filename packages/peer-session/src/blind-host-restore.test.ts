@@ -26,7 +26,7 @@ async function member() {
 
 async function roots(host: BlindHostControl) {
   const s = await host.summary()
-  return { stateRoot: s.stateRoot, historyDigest: s.historyDigest, seenOpsRoot: s.seenOpsRoot, fingerprint: host.fingerprint, roster: s.roster, outcomes: s.outcomes.map(o => [o.opId, o.outcome, o.rejectionCode]) }
+  return { stateRoot: s.stateRoot, historyDigest: s.historyDigest, executionState: s.executionState, fingerprint: host.fingerprint, roster: s.roster, outcomes: s.outcomes.map(o => [o.opId, o.outcome, o.rejectionCode]) }
 }
 
 describe('BlindHostControl exportState / restore', () => {

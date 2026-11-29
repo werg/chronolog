@@ -10,11 +10,12 @@
 
 export const STD_GUARDS_SOURCE = `
 /**
- * Composable pre/post condition standard library for JS & SQL reducers.
+ * Composable pre/post conditions over explicit state. Receipt and revision helpers read the
+ * invocation's committed execution-state roots; they never inspect an operation-history stream.
  */
 
 export function requireAuthorChain(ctx, tx, expectedLastOpId) {
-  const actual = typeof ctx.authorLastOpId === 'function' ? ctx.authorLastOpId(tx.author) : null;
+  const actual = ctx.authorLastOpId(tx.author);
   if (actual !== expectedLastOpId) {
     return {
       ok: false,
@@ -28,7 +29,7 @@ export function requireAuthorChain(ctx, tx, expectedLastOpId) {
 export function requireOpsAccepted(ctx, opIds) {
   if (!Array.isArray(opIds)) return { ok: true };
   for (const id of opIds) {
-    const st = typeof ctx.opOutcome === 'function' ? ctx.opOutcome(id) : null;
+    const st = ctx.opOutcome(id);
     if (st === null) return { ok: false, code: 'guard:missing_op', detail: 'Required op ' + id + ' not present' };
     if (st !== 'accepted') return { ok: false, code: 'guard:op_rejected', detail: 'Required op ' + id + ' was rejected' };
   }
@@ -36,7 +37,7 @@ export function requireOpsAccepted(ctx, opIds) {
 }
 
 export function requireTopicVersion(ctx, topic, expectedLastOpId) {
-  const actual = typeof ctx.topicLastOpId === 'function' ? ctx.topicLastOpId(topic) : null;
+  const actual = ctx.topicLastOpId(topic);
   if (actual !== expectedLastOpId) {
     return {
       ok: false,

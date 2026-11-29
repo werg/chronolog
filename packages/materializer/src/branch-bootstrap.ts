@@ -1,5 +1,5 @@
 import { bytesToHex, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
-import { assertValidReducersConfig, encodeCanonicalJsonCbor, isControlTopic, isKeyGroupId, normalizeJsonValue, type JsonValue, type LogGenesis } from '@chronolog/protocol'
+import { assertValidReducersConfig, encodeCanonicalJsonCbor, isControlTopic, isKeyGroupId, normalizeJsonValue, type ExecutionState, type JsonValue, type LogGenesis } from '@chronolog/protocol'
 
 /** Encrypted initial state of one branch partition. The immutable genesis commits this descriptor. */
 export interface BranchBootstrapGroup {
@@ -8,8 +8,15 @@ export interface BranchBootstrapGroup {
   readonly keyCommitment: string
 }
 
-export function branchStateHash(topics: Readonly<Record<string, JsonValue>>): string {
-  return bytesToHex(sha256Sync(encodeCanonicalCbor(['chronolog/branch-state/v1', encodeCanonicalJsonCbor(topics)])))
+/** Decrypted ordinary origin state, authenticated by the immutable branch descriptor. */
+export interface BranchInitialState {
+  readonly topics: Readonly<Record<string, JsonValue>>
+  readonly executionState: ExecutionState
+}
+
+export function branchStateHash(topics: Readonly<Record<string, JsonValue>>, executionRoot?: string): string {
+  if (executionRoot !== undefined && !/^cas:sha256-[0-9a-f]{64}$/u.test(executionRoot)) throw new Error('BRANCH_BOOTSTRAP_EXECUTION_INVALID')
+  return bytesToHex(sha256Sync(encodeCanonicalCbor(['chronolog/branch-state/v2', encodeCanonicalJsonCbor(topics), executionRoot ?? null])))
 }
 
 export function branchBootstrapGroups(genesis: LogGenesis): Readonly<Record<string, BranchBootstrapGroup>> {
@@ -32,11 +39,11 @@ export function branchBootstrapGroups(genesis: LogGenesis): Readonly<Record<stri
 }
 
 /** Validate decrypted origin state before a kernel treats it as genesis state. */
-export function verifyBranchInitialTopics(genesis: LogGenesis, topics: Readonly<Record<string, JsonValue>>): Readonly<Record<string, JsonValue>> {
+export function verifyBranchInitialState(genesis: LogGenesis, state: BranchInitialState): BranchInitialState {
   const descriptors = branchBootstrapGroups(genesis)
   const config = assertValidReducersConfig(genesis.initialTopics.$reducers)
   const groups: Record<string, Record<string, JsonValue>> = {}
-  for (const [topic, value] of Object.entries(topics)) {
+  for (const [topic, value] of Object.entries(state.topics)) {
     if (isControlTopic(topic) || config.topics[topic] === undefined) throw new Error('BRANCH_BOOTSTRAP_TOPIC_INVALID')
     const group = config.topics[topic].group ?? 'default'
     if (descriptors[group] === undefined) throw new Error('BRANCH_BOOTSTRAP_GROUP_INVALID')
@@ -44,8 +51,16 @@ export function verifyBranchInitialTopics(genesis: LogGenesis, topics: Readonly<
     if (encodeCanonicalJsonCbor(normalized).length > genesis.limits.maxTopicStateBytes) throw new Error('BRANCH_BOOTSTRAP_TOPIC_TOO_LARGE')
     ;(groups[group] ??= {})[topic] = normalized
   }
-  for (const [group, values] of Object.entries(groups)) {
-    if (branchStateHash(values) !== descriptors[group]!.stateHash) throw new Error('BRANCH_BOOTSTRAP_STATE_MISMATCH')
+  const executionState: Record<string, string> = {}
+  for (const [group, root] of Object.entries(state.executionState)) {
+    if (!isKeyGroupId(group) || descriptors[group] === undefined || typeof root !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(root)) {
+      throw new Error('BRANCH_BOOTSTRAP_EXECUTION_INVALID')
+    }
+    executionState[group] = root
+    groups[group] ??= {}
   }
-  return Object.assign({}, ...Object.values(groups)) as Readonly<Record<string, JsonValue>>
+  for (const [group, values] of Object.entries(groups)) {
+    if (branchStateHash(values, executionState[group]) !== descriptors[group]!.stateHash) throw new Error('BRANCH_BOOTSTRAP_STATE_MISMATCH')
+  }
+  return { topics: Object.assign({}, ...Object.values(groups)) as Readonly<Record<string, JsonValue>>, executionState }
 }

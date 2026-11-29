@@ -23,6 +23,7 @@ import {
   parseCasRef,
   readBlobDagSync,
   resolvePackageRelativePath,
+  SharedValueMissingDependencyError,
   tryDecodePackageNode,
   tryParseCasRef,
   type CasPartition,
@@ -45,6 +46,7 @@ import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { finishUpperBound, JetAccount, NativeBail, runJet, selectJet, type JetHost, type StdJet } from './native-jets.js'
 import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
+import { executionAuthorHead, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
 
 export const QUICKJS_RUNTIME_ID = 'quickjs-ng@0.32.0'
 export const CRYPTO_BUILTIN_ID = 'crypto@2'
@@ -266,6 +268,8 @@ export interface ReducerInvocationInput {
     readonly builtins: Readonly<Record<string, string>>
     readonly topicBindings: NonNullable<ReducerInvocationInput['topicBindings']>
     readonly topics: Readonly<Record<string, JsonValue>>
+    readonly executionState: ExecutionStateView | null
+    readonly publicOnly: boolean
   }
   readonly moduleSpecifier: string
   readonly exportName: string
@@ -289,12 +293,12 @@ export interface ReducerInvocationInput {
     readonly updates?: readonly { readonly topic: string; readonly input: JsonValue }[]
   }
   readonly conflict?: AssumptionFailureInfo
-  /** Lazy outcome lookup for ops visible to this invocation (never serialized wholesale into the VM). */
-  readonly opOutcome?: (opId: string) => 'accepted' | 'rejected' | null
-  readonly topicLastOpIds?: Readonly<Record<string, string>>
-  readonly authorLastOpIds?: Readonly<Record<string, string>>
+  /** Immutable, committed execution-state roots visible to this invocation; no history callbacks. */
+  readonly executionState: ExecutionStateView | null
+  /** Restrict visible topics to controls, independently of whether CAS access is public-only. */
+  readonly publicOnly: boolean
   readonly txVisibility?: 'public' | 'encrypted'
-  /** Optional materialized history rows exposed read-only in SQL `chronolog_history` (query() only). */
+  /** Local top-level query diagnostics only. Never available to reductions or nested queries. */
   readonly historyRows?: readonly {
     readonly seq: number
     readonly opId: string
@@ -866,7 +870,7 @@ export class QuickJsSandbox {
     const local = input.local === true
     const readPartition: CasPartition | 'any' = input.casPartition === 'public' ? 'public' : 'any'
     if (depth >= 4) throw new Error('TOPIC_QUERY_DEPTH_EXCEEDED')
-    if (readPartition === 'public' && !isControlTopic(topicName)) {
+    if (input.publicOnly && !isControlTopic(topicName)) {
       return null
     }
     const topicState: JsonValue = Object.hasOwn(input.topics, topicName) ? input.topics[topicName]! : null
@@ -875,6 +879,7 @@ export class QuickJsSandbox {
       return topicState
     }
     const nestedPartition: CasPartition = (readPartition === 'public' || isControlTopic(topicName)) ? 'public' : input.casPartition
+    const nestedPublicOnly = input.publicOnly || (input.casPartition !== 'public' && nestedPartition === 'public')
     const nestedInput: ReducerInvocationInput = {
       imports: input.imports,
       builtins: input.builtins,
@@ -886,6 +891,10 @@ export class QuickJsSandbox {
       state: topicState,
       payload: normalizeJsonValue(rawQueryInput),
       topics: input.topics,
+      publicOnly: nestedPublicOnly,
+      executionState: nestedPartition === 'public' && input.executionState !== null
+        ? { partitions: input.executionState.partitions.filter(partition => partition.id === 'public') }
+        : input.executionState,
       ...(binding.config === undefined ? {} : { config: binding.config }),
       cas: input.cas,
       casPartition: nestedPartition,
@@ -1169,6 +1178,20 @@ export class QuickJsSandbox {
       missingDep ??= err
       throw err
     }
+    const executionState = (readPartition === 'public' || input.publicOnly) && input.executionState !== null
+      ? { partitions: input.executionState.partitions.filter(partition => partition.id === 'public') }
+      : input.executionState
+    const readExecution = <T>(read: () => T): T => {
+      try { return read() } catch (error) {
+        if (error instanceof SharedValueMissingDependencyError) return tripMissing(error.hash, 'cas')
+        throw error
+      }
+    }
+    const executionReadOptions = { onRead: chargeBytes }
+    const opOutcome = (opId: string): 'accepted' | 'rejected' | null => readExecution(() => executionReceipt(input.cas, executionState, opId, executionReadOptions)?.outcome ?? null)
+    const topicLastOpId = (topic: string): string | null => input.publicOnly && !isControlTopic(topic)
+      ? null : readExecution(() => executionTopicHead(input.cas, executionState, topic, executionReadOptions))
+    const authorLastOpId = (author: string): string | null => readExecution(() => executionAuthorHead(input.cas, executionState, author, executionReadOptions)?.opId ?? null)
     const inspectModule = (hash: string): DecodedCasModule => {
       modules.add(hash)
       return this.#inspectCasModuleSync(hash, input.cas, readPartition, h => tripMissing(h, 'module'))
@@ -1444,11 +1467,21 @@ export class QuickJsSandbox {
           if (mountRec === null || typeof mountRec !== 'object' || Array.isArray(mountRec)) {
             return null
           }
-          const mountedTopics = (mountRec as Readonly<Record<string, JsonValue>>).topics
+          const mounted = mountRec as Readonly<Record<string, JsonValue>>
+          if (mounted.stateRoot === null) return null
+          const roots = mounted.executionState
+          if (typeof mounted.logId !== 'string' || !/^[0-9a-f]{64}$/u.test(mounted.logId) || typeof mounted.privateLog !== 'boolean' ||
+              roots === null || typeof roots !== 'object' || Array.isArray(roots) ||
+              Object.entries(roots).some(([id, ref]) => id !== 'public' || typeof ref !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(ref))) {
+            throw new Error('MOUNT_SNAPSHOT_INVALID')
+          }
+          const mountedTopics = mounted.topics
           if (mountedTopics === null || typeof mountedTopics !== 'object' || Array.isArray(mountedTopics)) {
             return null
           }
           const mt = mountedTopics as Readonly<Record<string, JsonValue>>
+          if (mounted.privateLog && Object.keys(mt).some(name => !isControlTopic(name))) throw new Error('MOUNT_SNAPSHOT_INVALID')
+          if (mounted.privateLog && !isControlTopic(topicName)) return null
           const targetState: JsonValue = Object.hasOwn(mt, topicName) ? mt[topicName]! : null
           const mountedReducersRaw = mt.$reducers
           if (mountedReducersRaw === undefined) {
@@ -1468,10 +1501,12 @@ export class QuickJsSandbox {
               moduleSpecifier: binding.module,
               exportName: binding.export ?? 'default',
               method: 'query',
-              logId: input.logId,
+              logId: mounted.logId,
               state: targetState,
               payload: normalizeJsonValue(rawQueryInput),
               topics: mt,
+              executionState: { partitions: Object.entries(roots).map(([id, root]) => ({ id, root: root as string })) },
+              publicOnly: mounted.privateLog,
               ...(binding.config === undefined ? {} : { config: binding.config }),
               cas: input.cas,
               casPartition: 'public',
@@ -1616,20 +1651,16 @@ export class QuickJsSandbox {
             ...(input.tx?.operationId === undefined ? {} : { operationId: input.tx.operationId }),
             ...(input.txVisibility === undefined ? {} : { visibility: input.txVisibility }),
             topicJson: (name: string) => {
-              if (readPartition === 'public' && !isControlTopic(name)) return null
+              if (input.publicOnly && !isControlTopic(name)) return null
               if (!Object.hasOwn(input.topics, name)) return null
               return JSON.stringify(input.topics[name] ?? null)
             },
             topicLastOpId: (name: string) => {
-              if (readPartition === 'public' && !isControlTopic(name)) return null
-              const ids = input.topicLastOpIds
-              return ids !== undefined && Object.hasOwn(ids, name) ? ids[name]! : null
+              if (input.publicOnly && !isControlTopic(name)) return null
+              return topicLastOpId(name)
             },
-            opOutcome: (opId: string) => input.opOutcome?.(opId) ?? null,
-            authorLastOpId: (author: string) => {
-              const ids = input.authorLastOpIds
-              return ids !== undefined && Object.hasOwn(ids, author) ? ids[author]! : null
-            },
+            opOutcome,
+            authorLastOpId,
             topicQueryJson: (topic: string, inputJson: string) => {
               try { return JSON.stringify(queryTopic(topic, inputJson)) } catch (err) {
                 if (err instanceof MissingDependencyError) throw err
@@ -1648,19 +1679,17 @@ export class QuickJsSandbox {
             get topics() {
               if (cachedTopicsList === undefined) {
                 const names = Object.keys(input.topics)
-                  .filter(name => readPartition !== 'public' || isControlTopic(name))
+                  .filter(name => !input.publicOnly || isControlTopic(name))
                   .sort()
                 cachedTopicsList = names.map(name => ({
                   topic: name,
-                  lastOpId: input.topicLastOpIds !== undefined && Object.hasOwn(input.topicLastOpIds, name)
-                    ? input.topicLastOpIds[name]!
-                    : null,
+                  get lastOpId() { return topicLastOpId(name) },
                   stateJson: JSON.stringify(input.topics[name] ?? null),
                 }))
               }
               return cachedTopicsList
             },
-            ...(input.readOnly && input.historyRows !== undefined ? { history: input.historyRows } : {}),
+            ...(depth === 0 && input.local === true && input.method === 'query' && input.readOnly && input.historyRows !== undefined ? { history: input.historyRows } : {}),
           }
           bindFn('sqlOpen', (rootH) => {
             const rawRoot = ctx.dump(rootH) as unknown
@@ -1760,6 +1789,7 @@ export class QuickJsSandbox {
         }
         const topicCache = new Map<string, QuickJSHandle>()
         const readTopicCached = (key: string): QuickJSHandle => {
+          if (input.publicOnly && !isControlTopic(key)) return ctx.null
           let cached = topicCache.get(key)
           if (cached === undefined) {
             const res = vmView(Object.hasOwn(input.topics, key) ? input.topics[key]! : null)
@@ -1814,20 +1844,20 @@ export class QuickJsSandbox {
         })
         ctxMethod('opOutcome', (opIdH) => {
           const key = vmString(opIdH)
-          const outcome = input.opOutcome?.(key) ?? null
+          const outcome = opOutcome(key)
           return outcome === null ? ctx.null : ctx.newString(outcome)
         })
         ctxMethod('topicLastOpId', (nameH) => {
           const key = vmString(nameH)
-          const ids = input.topicLastOpIds
-          return ids !== undefined && Object.hasOwn(ids, key) ? ctx.newString(ids[key]!) : ctx.null
+          const opId = topicLastOpId(key)
+          return opId === null ? ctx.null : ctx.newString(opId)
         })
         ctxMethod('authorLastOpId', (authorH) => {
           const key = authorH === undefined || ctx.typeof(authorH) === 'undefined'
             ? (input.tx?.author ?? '')
             : vmString(authorH)
-          const ids = input.authorLastOpIds
-          return key.length > 0 && ids !== undefined && Object.hasOwn(ids, key) ? ctx.newString(ids[key]!) : ctx.null
+          const opId = key.length > 0 ? authorLastOpId(key) : null
+          return opId === null ? ctx.null : ctx.newString(opId)
         })
         // Lazy view fills read only this invocation's arguments: neither phase-1 dirt nor impurity.
         const callView = (idH: QuickJSHandle, keyH: QuickJSHandle | undefined): QuickJSHandle => {

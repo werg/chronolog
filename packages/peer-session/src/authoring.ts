@@ -17,6 +17,7 @@ import {
   operationIdDigest,
   signOperationCore,
   type OperationAssumption,
+  type ExecutionState,
   type OperationAssumptionsConfig,
   type OperationCore,
   type OperationVisibility,
@@ -24,7 +25,8 @@ import {
   type TopicUpdate,
 } from '@chronolog/protocol'
 import { check } from '@chronolog/authority'
-import type { KernelOperationInput } from '@chronolog/materializer'
+import { executionHandle, executionView, readExecutionReceipt, readExecutionValue, type KernelOperationInput } from '@chronolog/materializer'
+import type { ContentAddressedStore } from '@chronolog/records'
 import type { ApplicationDevice } from './device.js'
 import type { FactStore } from './fact-store.js'
 import type { KeyGroups } from './key-groups.js'
@@ -48,14 +50,42 @@ export class OperationAuthor {
   readonly #facts: FactStore
   readonly #keyGroups: KeyGroups
   readonly #originFloorMs: bigint
+  readonly #cas: ContentAddressedStore
+  readonly #executionState: () => ExecutionState
 
-  constructor(options: { readonly logId: string; readonly privateLog: boolean; readonly device: ApplicationDevice; readonly facts: FactStore; readonly keyGroups: KeyGroups; readonly originFloorMs?: bigint }) {
+  constructor(options: { readonly logId: string; readonly privateLog: boolean; readonly device: ApplicationDevice; readonly facts: FactStore; readonly keyGroups: KeyGroups; readonly cas: ContentAddressedStore; readonly executionState: () => ExecutionState; readonly originFloorMs?: bigint }) {
     this.#logId = options.logId
     this.#privateLog = options.privateLog
     this.#device = options.device
     this.#facts = options.facts
     this.#keyGroups = options.keyGroups
     this.#originFloorMs = options.originFloorMs ?? 0n
+    this.#cas = options.cas
+    this.#executionState = options.executionState
+  }
+
+  async #timestamp(prepared: PreparedOperation, explicit?: bigint): Promise<bigint> {
+    if (explicit !== undefined) return explicit
+    const referenced = new Set<string>()
+    for (const chk of prepared.assumptions?.checks ?? []) {
+      if (chk.kind === 'op_accepted' || chk.kind === 'op_rejected' || chk.kind === 'op_present') referenced.add(chk.opId)
+      else if ((chk.kind === 'topic_revision' || chk.kind === 'author_last_op') && chk.lastOpId !== null) referenced.add(chk.lastOpId)
+    }
+    const view = executionView(this.#executionState(), prepared.group ?? 'public', this.#privateLog)
+    let floor = this.#originFloorMs
+    for (const id of referenced) {
+      const receipt = await readExecutionReceipt(this.#cas, view, id)
+      if (receipt !== null) {
+        const after = BigInt(receipt.stamp.authorTimestampMs) + 1n
+        if (after > floor) floor = after
+      }
+    }
+    // A just-authored local dependency may still be waiting to enter execution state. Pending
+    // authoring facts supplement its timestamp; restored checkpoints never need historical facts.
+    const pendingFloor = this.#facts.causalFloorMs(referenced)
+    if (pendingFloor > floor) floor = pendingFloor
+    const now = BigInt(Date.now())
+    return now > floor ? now : floor
   }
 
   /** Visibility, normalized assumptions and the key group of an op about to be authored. */
@@ -110,19 +140,13 @@ export class OperationAuthor {
     // Idempotent per (visibility, author, operationId), including ops already settled remotely.
     const existing = this.#facts.ownOpId(prepared.visibility, operationId)
     if (existing !== undefined) return { opId: existing, operationId, created: false }
-    // An op referenced by an assumption must sort first: author no earlier than it.
-    let causalFloorMs = this.#originFloorMs
-    if (prepared.assumptions !== undefined) {
-      const referenced = new Set<string>()
-      for (const chk of prepared.assumptions.checks) {
-        if (chk.kind === 'op_accepted' || chk.kind === 'op_rejected' || chk.kind === 'op_present') referenced.add(chk.opId)
-        else if ((chk.kind === 'topic_revision' || chk.kind === 'author_last_op') && chk.lastOpId !== null) referenced.add(chk.lastOpId)
-      }
-      const referencedFloor = this.#facts.causalFloorMs(referenced)
-      if (referencedFloor > causalFloorMs) causalFloorMs = referencedFloor
+    const handle = executionHandle(this.#logId, prepared.visibility, this.#device.identity.publicKey, operationId)
+    const settled = await readExecutionValue(this.#cas, executionView(this.#executionState(), prepared.group ?? 'public', this.#privateLog), 'handles', handle)
+    if (settled !== undefined) {
+      check(typeof settled === 'string' && /^[0-9a-f]{64}$/u.test(settled), 'EXECUTION_STATE_INVALID')
+      return { opId: settled, operationId, created: false }
     }
-    const nowMs = BigInt(Date.now())
-    const core = this.#core(prepared, operationId, input.authorTimestampMs ?? (nowMs >= causalFloorMs ? nowMs : causalFloorMs))
+    const core = this.#core(prepared, operationId, await this.#timestamp(prepared, input.authorTimestampMs))
     const signed = await signOperationCore(core, this.#device.identity.privateKey)
     const opBytes = encodeSignedOperation(signed)
     const opIdBytes = operationIdDigest(signed.coreBytes)
@@ -161,9 +185,9 @@ export class OperationAuthor {
   }
 
   /** The kernel input `submit` would produce, unsigned, for a dry run. */
-  simulationInput(input: ApplicationSubmission): KernelOperationInput {
+  async simulationInput(input: ApplicationSubmission): Promise<KernelOperationInput> {
     const prepared = this.#prepare(input)
-    const core = this.#core(prepared, input.operationId ?? `sim:${crypto.randomUUID()}`, input.authorTimestampMs ?? (BigInt(Date.now()) > this.#originFloorMs ? BigInt(Date.now()) : this.#originFloorMs))
+    const core = this.#core(prepared, input.operationId ?? `sim:${crypto.randomUUID()}`, await this.#timestamp(prepared, input.authorTimestampMs))
     // The epoch submit() would seal under, so a simulation sees the same `maxOpsPerEpoch` budget.
     const group = prepared.group
     const epoch = group === undefined ? -1 : this.#keyGroups.currentEpoch(group)

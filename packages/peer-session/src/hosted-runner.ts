@@ -164,7 +164,7 @@ export async function runEphemeralHostedSession<T>(
       for (const item of delta.items) touched[item.scope].add(item.id)
     })
     value = await work(session)
-    // Flush pending background materialization so SQLite pages & seenOpsRoot appear in the CAS delta!
+    // Flush pending background materialization so SQLite pages and execution-state nodes appear in the CAS delta!
     const flushedView = await session.readView()
     flushedView.release()
     stopTracking()

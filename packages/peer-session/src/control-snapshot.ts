@@ -215,14 +215,15 @@ export class ControlSnapshots {
     const base = main.exportMaterializedCache()
     const topics = { ...Object.fromEntries(Object.entries(base.topics).filter(([t]) => !isControlTopic(t))), ...cache.topics }
     const historyDigests = { ...base.historyDigests, ...cache.historyDigests }
+    const executionState = { ...base.executionState, ...cache.executionState }
     return {
       ...cache,
       blindHostMode: false,
       topics,
       historyDigests,
-      stateRoot: computeStateRoot(topics, true),
+      executionState,
+      stateRoot: computeStateRoot(topics, true, executionState),
       historyDigest: combineHistoryDigests(historyDigests),
-      epochOpCounts: {},
     }
   }
 

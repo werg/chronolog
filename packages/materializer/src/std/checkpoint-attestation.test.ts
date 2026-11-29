@@ -17,7 +17,7 @@ describe('standard checkpoint computation attestations', () => {
     const derivation = { drvRef: REF, outputRef: OUTPUT, runtime: 'chronolog-replay-v1' }
     const payload = {
       logId: LOG_ID, closedThroughMs: 10, includedSetDigest: '55'.repeat(32),
-      stateRoot: '66'.repeat(32), historyDigest: '77'.repeat(32), seenOpsRoot: '88'.repeat(32),
+      stateRoot: '66'.repeat(32), historyDigest: '77'.repeat(32),
       inclusions: [{ opId: OP_ID, authorTimestampMs: 5, author: signer }], derivation,
     }
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -39,7 +39,7 @@ describe('standard checkpoint computation attestations', () => {
           pinnedFrontier: null,
         },
         topics: { $admission: state }, cas, casPartition: 'public', readOnly: true,
-        maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 400_000,
+        executionState: null, publicOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 400_000,
       })
       if (!res.ok) throw new Error(`${res.code}:${res.detail ?? ''}`)
       return res.value

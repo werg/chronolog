@@ -9,7 +9,7 @@ const COUNTER = `export default { reduce(state, tx) { return { ok: true, state: 
 
 async function counterKernel(): Promise<{ kernel: TopicKernel; op: (id: string, ts: bigint) => { opId: Uint8Array; core: OperationCore } }> {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const hash = await cas.put(utf8(COUNTER), [], 'private')
+  const hash = await cas.put(utf8(COUNTER), [], 'public')
   const author = await generateEd25519KeyPair()
   const genesis: LogGenesis = {
     version: 1,

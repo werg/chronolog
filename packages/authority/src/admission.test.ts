@@ -31,7 +31,6 @@ describe('@chronolog/authority admission', () => {
       includedSetDigest: computeIncludedSetDigest([opIncluded]),
       historyDigest: HIST_A,
       stateRoot: ROOT_A,
-      seenOpsRoot: '3'.repeat(64),
       derivation: { drvRef: `cas:sha256-${'4'.repeat(64)}`, outputRef: `cas:sha256-${'5'.repeat(64)}`, runtime: 'chronolog/replay/v1' },
       inclusions: [{ opId: opIncluded, authorTimestampMs: 50n, author: signer.publicKey }],
     }

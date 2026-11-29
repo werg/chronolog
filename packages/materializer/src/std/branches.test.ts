@@ -72,7 +72,7 @@ async function setup() {
       moduleSpecifier, exportName, method, state, payload, logId: DESTINATION,
       tx: options.tx ?? localTx,
       topics: { $admission: admission, ...(options.topics ?? {}) },
-      cas, casPartition: 'public', readOnly: method !== 'reduce', maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 400_000,
+      cas, casPartition: 'public', readOnly: method !== 'reduce', executionState: null, publicOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 400_000,
     })
     if (!result.ok) throw new Error(`${result.code}:${result.detail ?? ''}`)
     return result.value

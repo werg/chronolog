@@ -511,7 +511,6 @@ export class SessionAdmission {
         includedSetDigest: computeIncludedSetDigest(inclusions.map(i => i.opId)),
         historyDigest: snapshot.historyDigest,
         stateRoot: snapshot.stateRoot,
-        seenOpsRoot: snapshot.seenOpsRoot,
         derivation: checkpoint.derivation,
         inclusions,
       }

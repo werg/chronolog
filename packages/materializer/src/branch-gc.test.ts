@@ -40,11 +40,11 @@ it('pins immutable private origin data and source history after registry edits a
   const origin = await signBranchOrigin({
     version: 1, parentLogId: genesisLogId(root), author: keys.publicKeyBytes,
     authorTimestampMs: 100n, nonce: new Uint8Array(16).fill(3), genesisHash: effectiveGenesisHash(branchBase),
-    excludedOpIds: [], sourceHistoryRef: historyRef,
+    sourceHistoryRef: historyRef,
     sourceDerivation: { drvRef: casRef(derivation), outputRef: casRef(output), runtime: 'chronolog/replay/v1' },
   }, keys.privateKey)
   const genesis: LogGenesis = { ...branchBase, branch: { rootLogId: genesisLogId(root), origins: [origin] } }
-  const options = { genesis, cas, branchInitialTopics: privateState }
+  const options = { genesis, cas, branchInitialState: { topics: privateState, executionState: {} } }
   const kernel = new TopicKernel(options)
   const restored = new TopicKernel(options)
   try {

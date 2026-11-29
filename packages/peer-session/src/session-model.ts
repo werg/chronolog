@@ -5,7 +5,7 @@
  */
 import type { AdmissionEvidence } from '@chronolog/authority'
 import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
-import { compareOperationOrder, type ComputationResult, type EncryptedOperationEnvelope, type JsonValue, type OperationCore, type OperationVisibility, type SignedOperation } from '@chronolog/protocol'
+import { compareOperationOrder, type ComputationResult, type ExecutionState, type EncryptedOperationEnvelope, type JsonValue, type OperationCore, type OperationVisibility, type SignedOperation } from '@chronolog/protocol'
 import type { KernelOperationInput, KernelOperationOrder } from '@chronolog/materializer'
 import type { CasPartition } from '@chronolog/records'
 import type { EpochKeyBox, KeysPolicy } from './genesis.js'
@@ -190,7 +190,7 @@ export interface GroupSealedBox {
 export interface CheckpointBootstrapSnapshot {
   readonly derivation: ComputationResult
   readonly topics: Readonly<Record<string, JsonValue>>
-  readonly seenOpsRoot: string
+  readonly executionState: ExecutionState
   readonly historyDigest: string
   /** Per-partition rolling history digests that combine to `historyDigest`. */
   readonly historyDigests: Readonly<Record<string, string>>

@@ -63,7 +63,7 @@ async function setup(sandbox = new QuickJsSandbox()) {
   return (over: Partial<ReducerInvocationInput> = {}): Promise<ReducerInvocationResult> => sandbox.invoke({
     imports: { 'app/m': `cas:sha256-${hash}` }, builtins: {}, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
     method: 'reduce', state: null, payload: null, tx: TX, topics: { t: null }, cas, casPartition: 'private', readOnly: false,
-    maxMemoryBytes: 256 * 1024 * 1024, maxFuel: 50_000_000, ...over,
+    executionState: null, publicOnly: false, maxMemoryBytes: 256 * 1024 * 1024, maxFuel: 50_000_000, ...over,
   })
 }
 

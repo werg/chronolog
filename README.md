@@ -153,7 +153,7 @@ Every symmetric key a log distributes belongs to a **key group**: `$keys.groups[
 
 ### Blind hosting
 
-On `privateLog: true`, the control topics (`$reducers`, `$admission`, `$seals`, `$keys`, `$publications`, `$mounts`, `$builders`) change only through `public` operations, which read only `$*` topics and public CAS; application topics change only through encrypted operations. An untrusted edge server calls `replayBlindHostControl()` from `@chronolog/peer-session/kernel` with zero decryption keys and derives the same control state, `publicPartition` roots, per-group `mailboxVerifyKeys`, `seenOpsRoot`, `admissionSchedule` and reachable public CAS set as every full replica, using the same control-plane derivation.
+On `privateLog: true`, the control topics (`$reducers`, `$admission`, `$seals`, `$keys`, `$publications`, `$mounts`, `$builders`) change only through `public` operations, which read only `$*` topics and public CAS; application topics change only through encrypted operations. An untrusted edge server calls `replayBlindHostControl()` from `@chronolog/peer-session/kernel` with zero decryption keys and derives the same control state, `publicPartition` roots, per-group `mailboxVerifyKeys`, `executionState`, `admissionSchedule` and reachable public CAS set as every full replica, using the same control-plane derivation.
 
 ### Snapshots, views and signals
 

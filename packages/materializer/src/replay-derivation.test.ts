@@ -38,7 +38,7 @@ async function fixture(privateLog = false) {
 
 async function cloneInputs(source: ContentAddressedStore, drvRef: string, partition: CasPartition): Promise<ContentAddressedStore> {
   const target = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const nodes = await source.collectSubgraph([parseCasRef(drvRef)], { allowedPartition: partition === 'private' ? 'any' : 'public' })
+  const nodes = await source.collectSubgraph([parseCasRef(drvRef)], { allowedPartition: partition === 'private' ? 'any' : 'public', maxNodes: 10000 })
   for (const node of nodes) {
     const p = source.hasSync(node.hash, 'public') ? 'public' : 'private'
     await target.putRaw(node.hash, node.bytes, p)
@@ -147,6 +147,19 @@ describe('checkpoint replay derivations', () => {
     const full = await f.compile([secret, publicOp])
     expect(f.cas.hasSync(parseCasRef(full.derivation.drvRef), 'public')).toBe(false)
     expect(f.cas.hasSync(parseCasRef(full.historyRef), 'public')).toBe(false)
+    const fullInputs = await cloneInputs(f.cas, full.derivation.drvRef, 'private')
+    const fullSandbox = new QuickJsSandbox()
+    const restored = new TopicKernel({ genesis: f.genesis, cas: fullInputs })
+    try {
+      const evaluated = await evaluateDerivation({ drvRefOrHash: full.derivation.drvRef, cas: fullInputs, sandbox: fullSandbox, partition: 'private' })
+      const cache = await readReplayCheckpoint(fullInputs, evaluated.outputRef, 'private')
+      expect(fullInputs.hasSync(parseCasRef(cache.executionState.public!), 'public')).toBe(true)
+      expect(fullInputs.hasSync(parseCasRef(cache.executionState.default!), 'public')).toBe(false)
+      await restored.bootstrapFromCheckpoint(cache)
+      expect(restored.opOutcome(bytesToHex(publicOp.opId))).toBe('accepted')
+      expect(restored.opOutcome(bytesToHex(secret.opId))).toBe('accepted')
+      expect(full.snapshot).toMatchObject(restored.snapshot())
+    } finally { fullSandbox.dispose(); restored.dispose() }
     const control = await f.compile([publicOp], 'control')
     expect(control.snapshot.topics.counter).toBeUndefined()
     expect(control.snapshot.topics.$mounts).toBe(2)

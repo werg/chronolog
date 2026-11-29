@@ -41,6 +41,16 @@ export interface SharedValueLimits {
   readonly maxEntries?: number
 }
 
+export interface SharedValueReadOptions extends SharedValueLimits {
+  /** Charge each visited node, including repeated reads, without depending on the CAS cache. */
+  readonly onRead?: (encodedBytes: number) => void
+}
+
+export interface SharedValueWriteOptions extends SharedValueLimits {
+  /** Join an active CAS replay batch; ordinary writes remain durable, even during other batches. */
+  readonly staged?: boolean
+}
+
 export class SharedValueMissingDependencyError extends Error {
   readonly code = 'SHARED_VALUE_MISSING_DEPENDENCY'
   constructor(readonly hash: string, readonly partition: CasPartition | 'any') {
@@ -66,6 +76,38 @@ type TrieNode =
 type Node = ValueNode | TrieNode | { readonly kind: 'chunk'; readonly bytes: Uint8Array }
 interface TrieSummary { readonly hash: string; readonly prefix: string; readonly size: number }
 
+/** Host-only memoization: neither cache membership nor decoding cost affects logical fuel. */
+class BoundedCache<T> {
+  readonly #items = new Map<string, { readonly value: T; readonly bytes: number }>()
+  #bytes = 0
+  constructor(readonly maxEntries: number, readonly maxBytes: number) {}
+  get(key: string): T | undefined {
+    const item = this.#items.get(key)
+    if (item === undefined) return undefined
+    this.#items.delete(key)
+    this.#items.set(key, item)
+    return item.value
+  }
+  set(key: string, value: T, bytes: number): void {
+    if (bytes > this.maxBytes) return
+    const previous = this.#items.get(key)
+    if (previous !== undefined) { this.#items.delete(key); this.#bytes -= previous.bytes }
+    this.#items.set(key, { value, bytes })
+    this.#bytes += bytes
+    while (this.#items.size > this.maxEntries || this.#bytes > this.maxBytes) {
+      const oldest = this.#items.keys().next().value!
+      this.#bytes -= this.#items.get(oldest)!.bytes
+      this.#items.delete(oldest)
+    }
+  }
+}
+
+interface DecodedNode { readonly node: Node; readonly links: readonly string[] }
+const decodedCaches = new WeakMap<ContentAddressedStore, BoundedCache<DecodedNode>>()
+const keyDigests = new BoundedCache<string>(8192, 4 * 1024 * 1024)
+const byteBits = Array.from({ length: 256 }, (_, byte) => byte.toString(2).padStart(8, '0'))
+function bitsOf(bytes: Uint8Array): string { return [...bytes].map(byte => byteBits[byte]!).join('') }
+
 function fail(code: string): never { throw new Error(code) }
 function hashOf(ref: string): string {
   if (typeof ref !== 'string') return fail('SHARED_VALUE_REF_INVALID')
@@ -83,9 +125,13 @@ function integer(value: CborValue | undefined): number {
   return Number(value)
 }
 function keyBits(key: string): string {
+  const cached = keyDigests.get(key)
+  if (cached !== undefined) return cached
   const bytes = utf8(key)
   if (bytes.byteLength > MAX_KEY_BYTES) return fail('SHARED_VALUE_KEY_TOO_LARGE')
-  return [...sha256Sync(bytes)].map(byte => byte.toString(2).padStart(8, '0')).join('')
+  const bits = bitsOf(sha256Sync(bytes))
+  keyDigests.set(key, bits, 128 + key.length * 2 + bits.length * 2)
+  return bits
 }
 function commonPrefix(a: string, b: string): string {
   let n = 0
@@ -115,8 +161,14 @@ class Work {
   readonly maxEntries: number
   #nodes = 0
   #bytes = 0
-  readonly cache = new Map<string, { readonly node: Node; readonly bytes: number }>()
-  constructor(readonly cas: ContentAddressedStore, readonly partition: ReadPartition, limits: SharedValueLimits) {
+  readonly cache: BoundedCache<DecodedNode>
+  constructor(readonly cas: ContentAddressedStore, readonly partition: ReadPartition, limits: SharedValueLimits, readonly onRead?: (encodedBytes: number) => void, readonly staged = false) {
+    let cache = decodedCaches.get(cas)
+    if (cache === undefined) {
+      cache = new BoundedCache<DecodedNode>(8192, 16 * 1024 * 1024)
+      decodedCaches.set(cas, cache)
+    }
+    this.cache = cache
     const bound = (value: number | undefined, fallback: number): number => {
       const result = value ?? fallback
       if (!Number.isSafeInteger(result) || result < 1) return fail('SHARED_VALUE_LIMIT_INVALID')
@@ -137,24 +189,37 @@ class Work {
     if (this.#bytes > this.maxBytes) fail('SHARED_VALUE_BYTES_EXCEEDED')
   }
   async get(hash: string): Promise<Node> {
-    const cached = this.cache.get(hash)
-    if (cached !== undefined) { this.charge(cached.bytes); return cached.node }
     const raw = await this.cas.get(hash, this.partition)
+    return this.accept(hash, raw)
+  }
+  getSync(hash: string): Node {
+    return this.accept(hash, this.cas.getSync(hash, this.partition))
+  }
+  chargeRead(bytes: number): void {
+    this.charge(bytes)
+    this.onRead?.(bytes)
+  }
+  private accept(hash: string, raw: ReturnType<ContentAddressedStore['getSync']>): Node {
     if (raw === null) throw new SharedValueMissingDependencyError(hash, this.partition)
     if (raw.bytes.byteLength > MAX_NODE_BYTES) return fail('SHARED_VALUE_NODE_TOO_LARGE')
-    this.charge(raw.bytes.byteLength)
-    const { node, links } = decodeNode(raw.bytes)
-    const expected = [...new Set(links)].sort()
-    if (raw.links.length !== expected.length || raw.links.some((link, i) => link !== expected[i])) return fail('SHARED_VALUE_LINKS_INVALID')
+    this.chargeRead(raw.bytes.byteLength)
+    let decoded = this.cache.get(hash)
+    if (decoded === undefined) {
+      const { node, links } = decodeNode(raw.bytes)
+      decoded = { node, links: [...new Set(links)].sort() }
+      // Bound decoded strings, links and object overhead as well as the raw payload size.
+      this.cache.set(hash, decoded, 1024 + raw.bytes.byteLength * 4 + decoded.links.length * 128)
+    }
+    const { node, links } = decoded
+    if (raw.links.length !== links.length || raw.links.some((link, i) => link !== links[i])) return fail('SHARED_VALUE_LINKS_INVALID')
     if ('size' in node) this.entries(node.size)
-    this.cache.set(hash, { node, bytes: raw.bytes.byteLength })
     return node
   }
   async put(fields: readonly CborValue[], links: readonly string[], partition: CasPartition): Promise<string> {
     const bytes = encodeCanonicalCbor([FORMAT, ...fields])
     if (bytes.byteLength > MAX_NODE_BYTES) return fail('SHARED_VALUE_NODE_TOO_LARGE')
     this.charge(bytes.byteLength)
-    return this.cas.put(bytes, links, partition)
+    return this.cas.put(bytes, links, partition, { staged: this.staged })
   }
 }
 
@@ -191,7 +256,7 @@ function decodeNode(bytes: Uint8Array): { readonly node: Node; readonly links: r
   }
   if (kind === 'leaf' && raw.length === 4 && Array.isArray(raw[3]) && raw[3].length > 0) {
     const digest = hashBytes(raw[2])
-    const prefix = [...hexToBytes(digest)].map(byte => byte.toString(2).padStart(8, '0')).join('')
+    const prefix = bitsOf(hexToBytes(digest))
     const entries: Entry[] = []
     for (const candidate of raw[3]) {
       if (!Array.isArray(candidate)) return fail('SHARED_VALUE_NODE_INVALID')
@@ -211,7 +276,9 @@ function decodeNode(bytes: Uint8Array): { readonly node: Node; readonly links: r
 }
 
 async function trie(work: Work, hash: string, expectedPrefix = ''): Promise<TrieNode> {
-  const node = await work.get(hash)
+  return assertTrie(await work.get(hash), expectedPrefix)
+}
+function assertTrie(node: Node, expectedPrefix = ''): TrieNode {
   if ((node.kind !== 'leaf' && node.kind !== 'branch') || !node.prefix.startsWith(expectedPrefix)) return fail('SHARED_VALUE_TRIE_INVALID')
   return node
 }
@@ -250,11 +317,24 @@ async function buildTrie(work: Work, entries: readonly Entry[], partition: CasPa
   return build(0, sorted.length)
 }
 
-async function readText(work: Work, node: Extract<ValueNode, { kind: 'text' }>): Promise<string> {
+type ReadSteps<T> = Generator<string, T, Node>
+
+async function readAsync<T>(work: Work, steps: ReadSteps<T>): Promise<T> {
+  let next = steps.next()
+  while (!next.done) next = steps.next(await work.get(next.value))
+  return next.value
+}
+function readSync<T>(work: Work, steps: ReadSteps<T>): T {
+  let next = steps.next()
+  while (!next.done) next = steps.next(work.getSync(next.value))
+  return next.value
+}
+
+function* readText(work: Work, node: Extract<ValueNode, { kind: 'text' }>): ReadSteps<string> {
   if (node.bytes > work.maxBytes) return fail('SHARED_VALUE_BYTES_EXCEEDED')
   const bytes = new Uint8Array(node.bytes)
   for (let i = 0; i < node.chunks.length; i++) {
-    const chunk = await work.get(node.chunks[i]!)
+    const chunk = yield node.chunks[i]!
     const size = Math.min(TEXT_CHUNK_BYTES, node.bytes - i * TEXT_CHUNK_BYTES)
     if (chunk.kind !== 'chunk' || chunk.bytes.byteLength !== size) return fail('SHARED_VALUE_TEXT_INVALID')
     bytes.set(chunk.bytes, i * TEXT_CHUNK_BYTES)
@@ -262,19 +342,19 @@ async function readText(work: Work, node: Extract<ValueNode, { kind: 'text' }>):
   return decodeUtf8(bytes)
 }
 
-async function readValue(work: Work, hash: string, depth: number, active: Set<string>, materialize: boolean): Promise<SharedJsonValue> {
+function* readValueSteps(work: Work, hash: string, depth: number, active: Set<string>, materialize: boolean): ReadSteps<SharedJsonValue> {
   work.depth(depth)
   if (active.has(hash)) return fail('SHARED_VALUE_CYCLE')
   active.add(hash)
   try {
-    const node = await work.get(hash)
+    const node = yield hash
     if (node.kind === 'scalar') return node.value
-    if (node.kind === 'text') return await readText(work, node)
+    if (node.kind === 'text') return yield* readText(work, node)
     if (node.kind !== 'object' && node.kind !== 'array') return fail('SHARED_VALUE_TYPE_INVALID')
     const out: Record<string, SharedJsonValue> = {}
     const array: SharedJsonValue[] = []
-    const walk = async (root: string, prefix: string): Promise<TrieSummary> => {
-      const branch = await trie(work, root, prefix)
+    function* walk(root: string, prefix: string): ReadSteps<TrieSummary> {
+      const branch = assertTrie(yield root, prefix)
       if (branch.kind === 'leaf') {
         for (const [key, child] of branch.entries) {
           let index = -1
@@ -282,21 +362,26 @@ async function readValue(work: Work, hash: string, depth: number, active: Set<st
             index = Number(key)
             if (!Number.isSafeInteger(index) || index < 0 || index >= node.size || String(index) !== key) return fail('SHARED_VALUE_ARRAY_INVALID')
           }
-          const value = await readValue(work, child, depth + 1, active, materialize)
+          const value = yield* readValueSteps(work, child, depth + 1, active, materialize)
           if (materialize) {
             if (node.kind === 'array') array[index] = value
             else defineValue(out, key, value)
           }
         }
       } else {
-        const left = await walk(branch.left, `${branch.prefix}0`), right = await walk(branch.right, `${branch.prefix}1`)
+        const left = yield* walk(branch.left, `${branch.prefix}0`)
+        const right = yield* walk(branch.right, `${branch.prefix}1`)
         childrenMatch(branch, left, right)
       }
       return { hash: root, prefix: branch.prefix, size: branch.size }
     }
-    if (node.root !== null && (await walk(node.root, '')).size !== node.size) return fail('SHARED_VALUE_TRIE_INVALID')
+    if (node.root !== null && (yield* walk(node.root, '')).size !== node.size) return fail('SHARED_VALUE_TRIE_INVALID')
     return materialize ? node.kind === 'array' ? array : out : null
   } finally { active.delete(hash) }
+}
+
+function readValue(work: Work, hash: string, depth: number, active: Set<string>, materialize: boolean): Promise<SharedJsonValue> {
+  return readAsync(work, readValueSteps(work, hash, depth, active, materialize))
 }
 
 async function writeValue(work: Work, value: unknown, partition: CasPartition, depth: number, active: Set<object>): Promise<string> {
@@ -342,38 +427,44 @@ async function writeValue(work: Work, value: unknown, partition: CasPartition, d
 }
 
 /** Store JSON with explicit shared holes; a public root can reference public descendants only. */
-export async function putSharedValue(cas: ContentAddressedStore, value: SharedValueInput, partition: CasPartition = 'private', limits: SharedValueLimits = {}): Promise<string> {
-  const work = new Work(cas, partition === 'public' ? 'public' : 'any', limits)
+export async function putSharedValue(cas: ContentAddressedStore, value: SharedValueInput, partition: CasPartition = 'private', options: SharedValueWriteOptions = {}): Promise<string> {
+  const work = new Work(cas, partition === 'public' ? 'public' : 'any', options, undefined, options.staged === true)
   return refOf(await writeValue(work, value, partition, 0, new Set()))
 }
 
 /** Expand typed storage nodes to ordinary JSON; references never leak into the logical value. */
-export async function readSharedValue<T extends SharedJsonValue = SharedJsonValue>(cas: ContentAddressedStore, ref: string, partition: ReadPartition = 'any', limits: SharedValueLimits = {}): Promise<T> {
-  return await readValue(new Work(cas, partition, limits), hashOf(ref), 0, new Set(), true) as T
+export async function readSharedValue<T extends SharedJsonValue = SharedJsonValue>(cas: ContentAddressedStore, ref: string, partition: ReadPartition = 'any', options: SharedValueReadOptions = {}): Promise<T> {
+  return await readValue(new Work(cas, partition, options, options.onRead), hashOf(ref), 0, new Set(), true) as T
+}
+
+/** Read an already-resident value; a cold node is an explicit dependency, never a missing value. */
+export function readSharedValueSync<T extends SharedJsonValue = SharedJsonValue>(cas: ContentAddressedStore, ref: string, partition: ReadPartition = 'any', options: SharedValueReadOptions = {}): T {
+  const work = new Work(cas, partition, options, options.onRead)
+  return readSync(work, readValueSteps(work, hashOf(ref), 0, new Set(), true)) as T
 }
 
 /** Fully check a graph without retaining its materialized object/array values. */
-export async function validateSharedValue(cas: ContentAddressedStore, ref: string, partition: ReadPartition = 'any', limits: SharedValueLimits = {}): Promise<void> {
-  await readValue(new Work(cas, partition, limits), hashOf(ref), 0, new Set(), false)
+export async function validateSharedValue(cas: ContentAddressedStore, ref: string, partition: ReadPartition = 'any', options: SharedValueReadOptions = {}): Promise<void> {
+  await readValue(new Work(cas, partition, options, options.onRead), hashOf(ref), 0, new Set(), false)
 }
 
-export async function putSharedMap(cas: ContentAddressedStore, value: Readonly<Record<string, SharedValueInput>>, partition: CasPartition = 'private', limits: SharedValueLimits = {}): Promise<string> {
+export async function putSharedMap(cas: ContentAddressedStore, value: Readonly<Record<string, SharedValueInput>>, partition: CasPartition = 'private', options: SharedValueWriteOptions = {}): Promise<string> {
   if (!plainObject(value) || isSharedRef(value)) return fail('SHARED_VALUE_MAP_REQUIRED')
-  return putSharedValue(cas, value, partition, limits)
+  return putSharedValue(cas, value, partition, options)
 }
 
-export async function readSharedMap(cas: ContentAddressedStore, ref: string, partition: ReadPartition = 'any', limits: SharedValueLimits = {}): Promise<Record<string, SharedJsonValue>> {
-  const value = await readSharedValue(cas, ref, partition, limits)
+export async function readSharedMap(cas: ContentAddressedStore, ref: string, partition: ReadPartition = 'any', options: SharedValueReadOptions = {}): Promise<Record<string, SharedJsonValue>> {
+  const value = await readSharedValue(cas, ref, partition, options)
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return fail('SHARED_VALUE_MAP_REQUIRED')
   return value as Record<string, SharedJsonValue>
 }
 export const getSharedMap = readSharedMap
 
-async function lookup(work: Work, root: string | null, key: string): Promise<string | undefined> {
+function* lookup(root: string | null, key: string): ReadSteps<string | undefined> {
   const bits = keyBits(key)
   let hash = root, prefix = ''
   while (hash !== null) {
-    const node = await trie(work, hash, prefix)
+    const node = assertTrie(yield hash, prefix)
     if (!bits.startsWith(node.prefix)) return undefined
     if (node.kind === 'leaf') return node.entries.find(([item]) => item === key)?.[1]
     prefix = `${node.prefix}${bits[node.prefix.length]}`
@@ -382,29 +473,48 @@ async function lookup(work: Work, root: string | null, key: string): Promise<str
   return undefined
 }
 
-/** Read one map path without expanding sibling values. Missing keys return undefined. */
-export async function lookupSharedMap(cas: ContentAddressedStore, ref: string, key: string, partition: ReadPartition = 'any', limits: SharedValueLimits = {}): Promise<SharedReference | undefined> {
-  const work = new Work(cas, partition, limits), node = await work.get(hashOf(ref))
+function* lookupMapSteps(ref: string, key: string): ReadSteps<SharedReference | undefined> {
+  const node = yield hashOf(ref)
   if (node.kind !== 'object') return fail('SHARED_VALUE_MAP_REQUIRED')
-  const hash = await lookup(work, node.root, key)
+  const hash = yield* lookup(node.root, key)
   return hash === undefined ? undefined : sharedRef(hash)
 }
 
-/** Lookup object keys / numeric array indices, leaving the result as a typed shared hole. */
-export async function lookupSharedPath(cas: ContentAddressedStore, ref: string, path: readonly (string | number)[], partition: ReadPartition = 'any', limits: SharedValueLimits = {}): Promise<SharedReference | undefined> {
-  const work = new Work(cas, partition, limits)
+/** Read one map path without expanding sibling values. Missing keys return undefined. */
+export async function lookupSharedMap(cas: ContentAddressedStore, ref: string, key: string, partition: ReadPartition = 'any', options: SharedValueReadOptions = {}): Promise<SharedReference | undefined> {
+  return readAsync(new Work(cas, partition, options, options.onRead), lookupMapSteps(ref, key))
+}
+
+/** Synchronous lazy lookup; only the chosen trie path must be resident in the allowed partition. */
+export function lookupSharedMapSync(cas: ContentAddressedStore, ref: string, key: string, partition: ReadPartition = 'any', options: SharedValueReadOptions = {}): SharedReference | undefined {
+  return readSync(new Work(cas, partition, options, options.onRead), lookupMapSteps(ref, key))
+}
+
+function* lookupPathSteps(work: Work, ref: string, path: readonly (string | number)[]): ReadSteps<SharedReference | undefined> {
   let hash = hashOf(ref)
   for (let index = 0; index < path.length; index++) {
     work.depth(index)
-    const node = await work.get(hash), key = path[index]!
+    const node = yield hash
+    const key = path[index]!
     if (node.kind !== 'object' && node.kind !== 'array') return undefined
     if (node.kind === 'array' && (typeof key !== 'number' || !Number.isSafeInteger(key) || key < 0 || key >= node.size)) return undefined
     if (node.kind === 'object' && typeof key !== 'string') return undefined
-    const found = await lookup(work, node.root, String(key))
+    const found = yield* lookup(node.root, String(key))
     if (found === undefined) return undefined
     hash = found
   }
   return sharedRef(hash)
+}
+
+/** Lookup object keys / numeric array indices, leaving the result as a typed shared hole. */
+export async function lookupSharedPath(cas: ContentAddressedStore, ref: string, path: readonly (string | number)[], partition: ReadPartition = 'any', options: SharedValueReadOptions = {}): Promise<SharedReference | undefined> {
+  const work = new Work(cas, partition, options, options.onRead)
+  return readAsync(work, lookupPathSteps(work, ref, path))
+}
+
+export function lookupSharedPathSync(cas: ContentAddressedStore, ref: string, path: readonly (string | number)[], partition: ReadPartition = 'any', options: SharedValueReadOptions = {}): SharedReference | undefined {
+  const work = new Work(cas, partition, options, options.onRead)
+  return readSync(work, lookupPathSteps(work, ref, path))
 }
 
 async function updateTrie(work: Work, root: string | null, key: string, value: string | undefined, partition: CasPartition): Promise<TrieSummary | null> {
@@ -441,8 +551,8 @@ async function updateTrie(work: Work, root: string | null, key: string, value: s
  * key's compressed hash-trie path is rewritten, and the root equals a fresh put of the whole map.
  * Unvisited siblings retain their refs; use validateSharedValue for a complete untrusted-graph audit.
  */
-export async function updateSharedMap(cas: ContentAddressedStore, ref: string, changes: Readonly<Record<string, SharedValueInput | undefined>>, partition: CasPartition = 'private', limits: SharedValueLimits = {}): Promise<string> {
-  const work = new Work(cas, partition === 'public' ? 'public' : 'any', limits), node = await work.get(hashOf(ref))
+export async function updateSharedMap(cas: ContentAddressedStore, ref: string, changes: Readonly<Record<string, SharedValueInput | undefined>>, partition: CasPartition = 'private', options: SharedValueWriteOptions = {}): Promise<string> {
+  const work = new Work(cas, partition === 'public' ? 'public' : 'any', options, undefined, options.staged === true), node = await work.get(hashOf(ref))
   if (node.kind !== 'object') return fail('SHARED_VALUE_MAP_REQUIRED')
   let root = node.root
   let size = node.size

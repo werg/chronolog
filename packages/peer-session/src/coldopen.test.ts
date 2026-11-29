@@ -68,15 +68,14 @@ async function link(x: ApplicationSession, y: ApplicationSession) {
 describe('cold open and snapshot bootstrap', () => {
   it('round-trips the binary materialized cache', () => {
     const cache = {
-      v: 2 as const, logId: 'ab'.repeat(32), blindHostMode: false, topics: { kv: { a: 1, b: [true, null, 'x'] } },
-      seenOpsRoot: 'cd'.repeat(32), historyDigest: 'ef'.repeat(32), historyDigests: { public: 'ef'.repeat(32) }, stateRoot: '01'.repeat(32),
+      v: 3 as const, logId: 'ab'.repeat(32), blindHostMode: false, topics: { kv: { a: 1, b: [true, null, 'x'] } },
+      executionState: { public: 'cas:sha256-' + 'cd'.repeat(32) }, historyDigest: 'ef'.repeat(32), historyDigests: { public: 'ef'.repeat(32) }, stateRoot: '01'.repeat(32),
       frontierOpIds: ['02'.repeat(32)], frontierMaxTimestampMs: 7n, orderOpIds: ['03'.repeat(32)],
       outcomes: [{
         opId: '03'.repeat(32), author: '04'.repeat(32), operationId: 'op-1', authorTimestampMs: 9n, visibility: 'encrypted' as const,
         outcome: 'rejected' as const, rejectionCode: 'x', rejectionDetail: 'why', conflictRecorded: true,
         events: [{ opId: '03'.repeat(32), eventOrdinal: 0, topic: 't', payload: { k: 1 }, author: '04'.repeat(32), operationId: 'op-1', authorTimestampMs: 9n }],
       }],
-      topicLastOpIds: { kv: '03'.repeat(32) },
     }
     expect(decodeMaterializedCache(encodeMaterializedCache(cache))).toEqual(cache)
     expect(decodeMaterializedCache(Uint8Array.of(1, 2, 3))).toBeNull()

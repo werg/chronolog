@@ -3,11 +3,11 @@ import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@c
 import { check, type SigningIdentity } from '@chronolog/authority'
 import {
   assertValidReducersConfig, canonicalJson, decodeLogGenesis, effectiveGenesisHash, encodeLogGenesis,
-  genesisLineage, genesisLogId, isControlTopic, normalizeJsonValue, signBranchOrigin, verifyBranchOrigin,
-  type ComputationResult, type GenesisLimits, type JsonValue, type LogGenesis,
+  genesisLineage, genesisLogId, isControlTopic, isKeyGroupId, normalizeJsonValue, signBranchOrigin, verifyBranchOrigin,
+  type ComputationResult, type ExecutionState, type GenesisLimits, type JsonValue, type LogGenesis,
 } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
-import { branchBootstrapGroups, branchStateHash, verifyBranchInitialTopics, type BranchBootstrapGroup } from '@chronolog/materializer/branch-bootstrap'
+import { branchBootstrapGroups, branchStateHash, verifyBranchInitialState, type BranchBootstrapGroup, type BranchInitialState } from '@chronolog/materializer/branch-bootstrap'
 import type { CreatedLogGenesis } from './genesis.js'
 import type { SessionCasNode } from './session-model.js'
 
@@ -62,6 +62,8 @@ export interface ForkOptions {
   /** Replace any initial topic, including reducers, admission, keys and seals. */
   readonly rewrite?: Readonly<Record<string, JsonValue>>
   readonly removeTopics?: readonly string[]
+  /** Project guard receipts to copied topics (default), or reset guard context while retaining base-effect coverage. */
+  readonly execution?: 'project' | 'reset'
   readonly casNodes?: readonly SessionCasNode[]
   /** Explicit CAS refs needed by opaque selected state, such as attachment IDs in SQL cells. */
   readonly resourceRoots?: readonly string[]
@@ -78,7 +80,8 @@ export interface CreateBranchGenesisOptions {
   readonly privateLog?: boolean
   readonly limits?: GenesisLimits
   readonly casNodes?: readonly SessionCasNode[]
-  readonly excludedOpIds?: readonly string[]
+  /** Explicit execution-state roots, independent of the source audit history. */
+  readonly executionState?: ExecutionState
   readonly mode?: 'closed' | 'open'
   readonly label?: string
   readonly epoch0Key?: Uint8Array
@@ -116,7 +119,7 @@ export function inspectBranch(genesis: LogGenesis | Uint8Array): BranchInfo {
 }
 
 function bootstrapAad(salt: Uint8Array, group: string, stateHash: string): Uint8Array {
-  return encodeCanonicalCbor(['chronolog/branch-bootstrap/v1', salt, group, stateHash])
+  return encodeCanonicalCbor(['chronolog/branch-bootstrap/v2', salt, group, stateHash])
 }
 
 /**
@@ -144,6 +147,8 @@ export async function createBranchGenesis(options: CreateBranchGenesisOptions): 
   const extraCas: SessionCasNode[] = []
   const groupEpochKeys: Record<string, Uint8Array> = {}
   const privateLog = options.privateLog ?? parent.privateLog
+  const executionState: Record<string, string> = { ...options.executionState }
+  check(Object.entries(executionState).every(([group, root]) => (group === 'public' || (privateLog && isKeyGroupId(group))) && /^cas:sha256-[0-9a-f]{64}$/u.test(root)), 'BRANCH_EXECUTION_STATE_INVALID')
   if (privateLog) {
     const byGroup: Record<string, Record<string, JsonValue>> = {}
     for (const [topic, value] of Object.entries(topics)) {
@@ -153,6 +158,7 @@ export async function createBranchGenesis(options: CreateBranchGenesisOptions): 
       ;(byGroup[group] ??= {})[topic] = value
       delete topics[topic]
     }
+    for (const group of Object.keys(executionState)) if (group !== 'public') byGroup[group] ??= {}
     const bootstrap: Record<string, JsonValue> = {}
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     groupEpochKeys.default = options.epoch0Key?.slice() ?? crypto.getRandomValues(new Uint8Array(32))
@@ -160,9 +166,11 @@ export async function createBranchGenesis(options: CreateBranchGenesisOptions): 
       const descriptors: Record<string, JsonValue> = {}
       for (const [group, values] of Object.entries(valuesByGroup)) {
         const key = groupEpochKeys[group] ??= crypto.getRandomValues(new Uint8Array(32))
-        const stateHash = branchStateHash(values)
-        const encrypted = await encryptEpochPayload(key, 0n, utf8(canonicalJson(values, { maxBytes: 256 * 1024 * 1024, maxNodes: 1_000_000, maxDepth: 64 })), bootstrapAad(salt, group, stateHash))
-        const blob = await putBlobDag(cas, encodeCanonicalCbor([1n, encrypted.nonce, encrypted.ciphertext]), 'public')
+        const executionRoot = executionState[group]
+        const stateHash = branchStateHash(values, executionRoot)
+        const state: JsonValue = { topics: values, executionRoot: executionRoot ?? null }
+        const encrypted = await encryptEpochPayload(key, 0n, utf8(canonicalJson(state, { maxBytes: 256 * 1024 * 1024, maxNodes: 1_000_000, maxDepth: 64 })), bootstrapAad(salt, group, stateHash))
+        const blob = await putBlobDag(cas, encodeCanonicalCbor([2n, encrypted.nonce, encrypted.ciphertext]), 'public')
         descriptors[group] = { ref: `cas:sha256-${blob.hash}`, stateHash, keyCommitment: epochKeyCommitment(key) }
       }
       return descriptors
@@ -184,11 +192,13 @@ export async function createBranchGenesis(options: CreateBranchGenesisOptions): 
   }
   const sourceHistoryRef = options.sourceCheckpoint.historyRef
   check(typeof sourceHistoryRef === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(sourceHistoryRef), 'BRANCH_SOURCE_HISTORY_REQUIRED')
-  const base: LogGenesis = { version: 1, privateLog, initialTopics: topics, limits: options.limits ?? parent.limits, salt }
+  const base: LogGenesis = { version: 1, privateLog, initialTopics: topics, limits: options.limits ?? parent.limits, salt,
+    ...(executionState.public === undefined ? {} : { executionState: { public: executionState.public } }),
+  }
   const origin = await signBranchOrigin({
     version: 1, sourceHistoryRef, sourceDerivation: options.sourceCheckpoint.derivation, parentLogId: hexToBytes(parentLogId), author: hexToBytes(options.identity.publicKey),
     authorTimestampMs: options.authorTimestampMs ?? BigInt(Date.now()), nonce: crypto.getRandomValues(new Uint8Array(16)),
-    genesisHash: effectiveGenesisHash(base), excludedOpIds: [...new Set(options.excludedOpIds ?? [])].sort(),
+    genesisHash: effectiveGenesisHash(base),
     ...(options.sourceStateRoot === undefined ? {} : { sourceStateRoot: hexToBytes(options.sourceStateRoot) }),
     ...(options.sourceHistoryDigest === undefined ? {} : { sourceHistoryDigest: hexToBytes(options.sourceHistoryDigest) }),
   }, options.identity.privateKey)
@@ -204,17 +214,18 @@ export async function createBranchGenesis(options: CreateBranchGenesisOptions): 
 }
 
 /** Open encrypted origin partitions. Missing keys or CAS leave the corresponding state pending. */
-export async function openBranchInitialTopics(options: {
+export async function openBranchInitialState(options: {
   readonly genesis: LogGenesis
   readonly cas: ContentAddressedStore
   readonly keys: (group: string, epoch: number) => readonly Uint8Array[]
-  readonly known?: Readonly<Record<string, JsonValue>>
+  readonly known?: BranchInitialState
   readonly onMissing?: (hash: string) => void
-}): Promise<Readonly<Record<string, JsonValue>>> {
-  const opened: Record<string, JsonValue> = { ...options.known }
+}): Promise<BranchInitialState> {
+  const opened: Record<string, JsonValue> = { ...options.known?.topics }
+  const executionState: Record<string, string> = { ...options.known?.executionState }
   const config = assertValidReducersConfig(options.genesis.initialTopics.$reducers)
   for (const [group, descriptor] of Object.entries(branchBootstrapGroups(options.genesis))) {
-    if (Object.keys(opened).some(topic => (config.topics[topic]?.group ?? 'default') === group)) continue
+    if (executionState[group] !== undefined || Object.keys(opened).some(topic => (config.topics[topic]?.group ?? 'default') === group)) continue
     const key = options.keys(group, 0).find(k => epochKeyCommitment(k) === descriptor.keyCommitment)
     if (key === undefined) continue
     let raw: Uint8Array | null
@@ -226,16 +237,22 @@ export async function openBranchInitialTopics(options: {
     }
     if (raw === null) { options.onMissing?.(descriptor.ref.slice(11)); continue }
     const value = decodeCanonicalCbor(raw, DEFAULT_DECODE_LIMITS)
-    check(Array.isArray(value) && value.length === 3 && value[0] === 1n && value[1] instanceof Uint8Array && value[2] instanceof Uint8Array, 'BRANCH_BOOTSTRAP_INVALID')
+    check(Array.isArray(value) && value.length === 3 && value[0] === 2n && value[1] instanceof Uint8Array && value[2] instanceof Uint8Array, 'BRANCH_BOOTSTRAP_INVALID')
     const plaintext = await decryptEpochPayload(key, { epoch: 0n, nonce: value[1], ciphertext: value[2] }, bootstrapAad(options.genesis.salt, group, descriptor.stateHash))
     const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext))
-    check(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed), 'BRANCH_BOOTSTRAP_INVALID')
+    check(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length === 2, 'BRANCH_BOOTSTRAP_INVALID')
+    const payload = parsed as { topics?: unknown; executionRoot?: unknown }
+    check(payload.topics !== null && typeof payload.topics === 'object' && !Array.isArray(payload.topics) &&
+      (payload.executionRoot === null || typeof payload.executionRoot === 'string'), 'BRANCH_BOOTSTRAP_INVALID')
     const clean: Record<string, JsonValue> = {}
-    for (const [topic, state] of Object.entries(parsed)) clean[topic] = normalizeJsonValue(state)
-    check(branchStateHash(clean) === descriptor.stateHash, 'BRANCH_BOOTSTRAP_STATE_MISMATCH')
-    Object.assign(opened, verifyBranchInitialTopics(options.genesis, clean))
+    for (const [topic, state] of Object.entries(payload.topics)) clean[topic] = normalizeJsonValue(state)
+    const root = payload.executionRoot
+    check(branchStateHash(clean, root ?? undefined) === descriptor.stateHash, 'BRANCH_BOOTSTRAP_STATE_MISMATCH')
+    const verified = verifyBranchInitialState(options.genesis, { topics: clean, executionState: root === null ? {} : { [group]: root } })
+    Object.assign(opened, verified.topics)
+    Object.assign(executionState, verified.executionState)
   }
-  return opened
+  return { topics: opened, executionState }
 }
 
 export type { BranchBootstrapGroup }

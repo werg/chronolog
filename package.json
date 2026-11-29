@@ -8,9 +8,9 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node tools/build-replay-engine.mjs --check && tsc -p tsconfig.build.json",
     "build:sqlite-cas": "node tools/build-sqlite-cas.mjs",
-    "typecheck": "tsc -p tsconfig.json",
+    "typecheck": "node tools/build-replay-engine.mjs --check && tsc -p tsconfig.json",
     "lint": "eslint . --cache --cache-strategy content --cache-location node_modules/.cache/eslint/.eslintcache --max-warnings 0",
     "lint:fix": "pnpm lint --fix",
     "check:commit": "pnpm lint && pnpm typecheck",
@@ -25,10 +25,10 @@
     "prepare": "husky",
     "package:signals": "node tools/package-signals.mjs",
     "test:signals-package": "node tools/test-signals-package.mjs",
-    "package:session": "node tools/package-peer-session.mjs",
+    "package:session": "node tools/build-replay-engine.mjs --check && node tools/package-peer-session.mjs",
     "test:session-webrtc": "tsx tools/test-peer-session-webrtc.ts",
-    "package:authority": "node tools/package-authority.mjs",
-    "package:pack": "node tools/package-pack.mjs",
+    "package:authority": "node tools/build-replay-engine.mjs --check && node tools/package-authority.mjs",
+    "package:pack": "node tools/build-replay-engine.mjs --check && node tools/package-pack.mjs",
     "bench": "tsx bench/sync.bench.ts"
   },
   "devDependencies": {

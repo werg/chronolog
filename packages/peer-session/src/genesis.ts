@@ -28,6 +28,7 @@ import {
   type RuntimeManifest,
   type FuelPolicy,
   type TopicBinding,
+  type ExecutionState,
 } from '@chronolog/protocol'
 import type { LogTargetPolicy } from './branches.js'
 import { STANDARD_MODULE_IMPORTS as STANDARD_IMPORT_REFS, STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
@@ -190,6 +191,8 @@ export interface CreateLogGenesisOptions {
   readonly creator: LogMemberSeed
   readonly members?: readonly LogMemberSeed[]
   readonly privateLog?: boolean
+  /** Explicit public execution-state seed; its CAS nodes must be provided with the origin. */
+  readonly executionState?: ExecutionState
   /** When true, omits the `$reducers` reducer so topic bindings and import maps are permanently frozen. */
   readonly frozenReducers?: boolean
   /** ES Module sources (specifier -> UTF-8 JS source) pinned into public CAS and registered in `$reducers.imports`. */
@@ -468,6 +471,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     initialTopics,
     limits: { ...DEFAULT_GENESIS_LIMITS, ...options.limits },
     salt,
+    ...(options.executionState === undefined ? {} : { executionState: options.executionState }),
   }
   const genesisBytes = encodeLogGenesis(genesis)
   const logId = bytesToHex(genesisLogId(genesisBytes))

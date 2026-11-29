@@ -305,8 +305,12 @@ export class ContentAddressedStore {
     return hash
   }
 
-  /** Async durable put (for seeding modules, syncing blobs from peers, or outside a batch). */
-  async put(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private', options: { readonly cache?: boolean } = {}): Promise<string> {
+  /**
+   * Async durable put. An explicit `staged` write joins an active replay batch instead;
+   * without an active batch it remains durable. Ordinary concurrent callers are unaffected.
+   */
+  async put(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private', options: { readonly cache?: boolean; readonly staged?: boolean } = {}): Promise<string> {
+    if (options.staged === true && this.#inBatch) return this.putSync(bytes, links, partition)
     if (bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
     const encoded = encodeCasNode(bytes, links)
     const hash = hashCasNode(encoded)

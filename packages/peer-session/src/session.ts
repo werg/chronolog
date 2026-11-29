@@ -25,6 +25,7 @@ import {
   isControlTopic,
   normalizeJsonValue,
   type JsonValue,
+  type ExecutionState,
   type LogGenesis,
   type TopicUpdate,
 } from '@chronolog/protocol'
@@ -35,6 +36,7 @@ import {
 } from '@chronolog/authority'
 import {
   STANDARD_MODULE_SOURCES,
+  computeStateRoot,
   createReplayCheckpoint,
   collectReducerModuleImports,
   readReplayHistory,
@@ -54,6 +56,7 @@ import {
 import type { SignalChannel } from '@chronolog/signals'
 import { openSqlBranch, type SqlBranch } from './sql-extensions.js'
 import { createBranchGenesis, inspectBranch, type BranchInfo, type BranchCheckpoint, type CreatedLogBranch, type ForkOptions, type LogTargetPolicy } from './branches.js'
+import { projectBranchExecutionState } from './branch-execution.js'
 import { STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
 import { ApplicationContent } from './content.js'
 import type { ApplicationDevice } from './device.js'
@@ -359,7 +362,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       ...(request.base === undefined ? {} : { base: request.base }),
       ...(request.throughMs === undefined ? {} : { throughMs: request.throughMs }),
       ...(request.materialized === undefined ? {} : { materialized: request.materialized }),
-      ...(request.scope === 'control' ? {} : { branchInitialTopics: this.#kernels.branchInitialTopics }),
+      ...(request.scope === 'control' ? {} : { branchInitialState: this.#kernels.branchInitialState }),
       sandboxOptions: { ...sandboxOptions, ...(this.#kernels.sqliteDriver === undefined ? {} : { sqliteDriver: this.#kernels.sqliteDriver }) },
     })
     this.#admission = new SessionAdmission({
@@ -387,6 +390,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     })
     this.#author = new OperationAuthor({
       logId: this.logId, privateLog, device: this.device, facts: this.#facts, keyGroups: this.#keyGroups,
+      cas: this.cas, executionState: () => this.#kernel.executionState,
       originFloorMs: this.genesis.branch === undefined ? 0n : verifyBranchOrigin(this.genesis.branch.origins.at(-1)!).core.authorTimestampMs + 1n,
     })
     this.#recovery = new SocialRecovery({
@@ -1417,7 +1421,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    */
   async simulate(input: ApplicationSubmission): Promise<SimulationResult> {
     await this.#flushPendingMaterialization()
-    const res = await this.#kernel.simulate(this.#author.simulationInput(input))
+    const res = await this.#kernel.simulate(await this.#author.simulationInput(input))
     return {
       ok: res.ok,
       outcome: res.outcome,
@@ -1642,7 +1646,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       const snapshot = this.#kernel.snapshot()
       check(options.expectedStateRoot === undefined || snapshot.stateRoot === options.expectedStateRoot, 'BRANCH_SOURCE_CHANGED')
       const mode = options.mode ?? 'closed'
-      const history = await this.#sourceHistory()
       const checkpoint = await this.#replayCheckpoint({
         scope: 'state', inputs: [...this.#facts.kernelInputs(false).values()], materialized: this.#kernel,
         ...(this.#snapshots.replayBase === null ? {} : { base: this.#snapshots.replayBase }),
@@ -1735,15 +1738,21 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       }
       // Audit provenance commits source history; transferring its private cache would reveal
       // omitted/deleted source data. Provision only selected state, code and retained keyboxes.
+      check(options.execution === undefined || options.execution === 'project' || options.execution === 'reset', 'BRANCH_EXECUTION_POLICY_INVALID')
+      const copied = selected.filter(topic => config.topics[topic] !== undefined)
+      const projectedExecution = await projectBranchExecutionState(this.cas, {
+        source: this.#kernel.executionState, sourceTopics: snapshot.topics, sourcePrivate: this.genesis.privateLog,
+        destinationTopics: topics, destinationPrivate: origin.privateLog, topics: copied,
+        guardTopics: copied.filter(topic => !Object.hasOwn(options.rewrite ?? {}, topic)),
+        guards: options.execution ?? 'project',
+      })
+      // An explicitly supplied ordinary origin may define its own control execution seed.
+      const executionState = { ...projectedExecution, ...origin.executionState }
       const selectedNodes = await branchDataNodes(this.cas, { ...topics, retainedKeyScopes: sealedKeyScopes }, [
-        ...closure.roots, ...(options.resourceRoots ?? []).map(parseCasRef),
+        ...closure.roots, ...Object.values(executionState).map(parseCasRef), ...(options.resourceRoots ?? []).map(parseCasRef),
       ])
       const casNodes = origin.privateLog ? selectedNodes : selectedNodes.map(node => ({ ...node, partition: 'public' as const }))
-      const coverage = new Set([
-        ...this.#kernel.exportMaterializedCache({ suffix: false }).frontierOpIds,
-        ...this.#kernel.consumedSourceOpIds,
-      ])
-      const maxTimestamp = history.reduce((max, entry) => entry.core.authorTimestampMs > max ? entry.core.authorTimestampMs : max, 0n)
+      const maxTimestamp = this.#kernel.exportMaterializedCache({ suffix: false }).frontierMaxTimestampMs
       const parentOrigin = this.genesis.branch?.origins.at(-1)
       const originTimestamp = parentOrigin === undefined ? 0n : verifyBranchOrigin(parentOrigin).core.authorTimestampMs
       const minimum = (originTimestamp > maxTimestamp ? originTimestamp : maxTimestamp) + 1n
@@ -1751,7 +1760,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       check(timestamp >= minimum, 'BRANCH_ORIGIN_PRECEDES_SOURCE')
       const branch = await createBranchGenesis({
         parent: this.genesis, identity: this.device.identity, initialTopics: topics, privateLog: origin.privateLog, limits: origin.limits,
-        excludedOpIds: [...coverage],
+        executionState,
         sourceStateRoot: snapshot.stateRoot, sourceHistoryDigest: snapshot.historyDigest, sourceCheckpoint,
         sealedKeyScopes, contentScopes: { ...((registry?.contentScopes ?? {}) as Readonly<Record<string, string>>), [this.applicationId]: this.logId },
         casNodes,
@@ -1848,12 +1857,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     await this.#flushPendingMaterialization()
     check(this.isReader(this.identity.publicKey) && !this.#blindHostMode, 'BRANCH_READER_REQUIRED')
     const requested = options.opIds === undefined ? null : new Set(options.opIds)
-    const consumed = new Set(this.#kernel.consumedSourceOpIds)
     const out: Uint8Array[] = []
     for (const input of await this.#sourceHistory()) {
       const id = bytesToHex(input.opId)
       if (requested !== null && !requested.has(id)) continue
-      if (this.#kernel.opOutcome(id) !== 'accepted' && !consumed.has(id)) continue
+      if (this.#kernel.opOutcome(id) !== 'accepted') continue
       if (bytesToHex(input.core.logId) !== this.logId || input.core.importedFrom !== undefined) continue
       if (options.includeControl !== true) {
         if (input.core.updates.some(u => isControlTopic(u.topic))) continue
@@ -2050,11 +2058,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const decision = this.#admission.decision
     return {
       applicationId: this.applicationId,
-      author: core !== null ? bytesToHex(core.author) : deferred !== undefined ? bytesToHex(deferred.order.author) : '',
-      authorTimestampMs: core !== null ? core.authorTimestampMs.toString() : deferred !== undefined ? deferred.order.authorTimestampMs.toString() : null,
+      author: core !== null ? bytesToHex(core.author) : deferred !== undefined ? bytesToHex(deferred.order.author) : outcome?.author ?? '',
+      authorTimestampMs: core !== null ? core.authorTimestampMs.toString() : deferred !== undefined ? deferred.order.authorTimestampMs.toString() : outcome?.authorTimestampMs.toString() ?? null,
       opId: opIdHex,
-      operationId: core !== null ? core.operationId : deferred !== undefined && deferred.operationId !== '' ? deferred.operationId : idOrOperationId,
-      visibility: core !== null ? core.visibility : deferred !== undefined ? deferred.order.visibility : 'encrypted',
+      operationId: core !== null ? core.operationId : deferred !== undefined && deferred.operationId !== '' ? deferred.operationId : outcome?.operationId ?? idOrOperationId,
+      visibility: core !== null ? core.visibility : deferred !== undefined ? deferred.order.visibility : outcome?.visibility ?? 'encrypted',
       stored,
       pending,
       materialized,
@@ -2187,8 +2195,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     name: string,
     source: ApplicationSession | {
       readonly logId: string
+      readonly privateLog: boolean
       readonly stateRoot: string
       readonly topics: Readonly<Record<string, JsonValue>>
+      readonly executionState: ExecutionState
       readonly casNodes?: readonly SessionCasNode[]
       readonly trustedSigners?: readonly string[]
       readonly signer?: string
@@ -2196,33 +2206,41 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     },
     options: { readonly trustedSigners?: readonly string[] } & OpOptions = {},
   ): Promise<ApplicationOperation> {
-    let logId: string, stateRoot: string, topics: Readonly<Record<string, JsonValue>>
+    let logId: string, privateLog: boolean, stateRoot: string, topics: Readonly<Record<string, JsonValue>>, executionState: ExecutionState
     let casNodes: readonly SessionCasNode[]
     let signer: string | undefined, signature: string | undefined
     if (source instanceof ApplicationSession) {
+      await source.#flushPendingMaterialization()
       const snap = source.#kernel.snapshot()
       logId = source.logId
-      stateRoot = snap.stateRoot
-      topics = snap.topics
-      const exported = await source.exportFacts({ includePrivateCas: !source.genesis.privateLog })
-      // Mounted snapshots live inside the public $mounts control topic, so their reachable CAS nodes are placed in public CAS.
+      privateLog = source.genesis.privateLog
+      topics = privateLog ? Object.fromEntries(Object.entries(snap.topics).filter(([topic]) => isControlTopic(topic))) : snap.topics
+      executionState = snap.executionState.public === undefined ? {} : { public: snap.executionState.public }
+      stateRoot = computeStateRoot(topics, privateLog, executionState)
+      // Mounts are public control state. A private source contributes only its public partition.
+      const exported = await source.exportFacts({ includePrivateCas: false })
       casNodes = exported.casNodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const }))
-      const msg = utf8(`chronolog/mount/v1:${canonicalJson({ logId, stateRoot, topics })}`)
+      const msg = utf8(`chronolog/mount/v2:${canonicalJson({ logId, privateLog, stateRoot, topics, executionState })}`)
       signer = source.device.identity.publicKey
       signature = bytesToHex(new Uint8Array(await crypto.subtle.sign('Ed25519', source.device.identity.privateKey, new Uint8Array(msg))))
     } else {
-      ;({ logId, stateRoot, topics } = source)
+      ;({ logId, privateLog, stateRoot, topics, executionState } = source)
       casNodes = source.casNodes ?? []
       signer = source.signer
       signature = source.signature
     }
+    check(Object.keys(executionState).every(partition => partition === 'public'), 'MOUNT_PRIVATE_EXECUTION_FORBIDDEN')
+    check(!privateLog || Object.keys(topics).every(isControlTopic), 'MOUNT_PRIVATE_TOPICS_FORBIDDEN')
+    check(computeStateRoot(topics, privateLog, executionState) === stateRoot, 'MOUNT_STATE_ROOT_MISMATCH')
     if (casNodes.length > 0) await this.cas.putManyVerified(casNodes)
     const payload: Record<string, JsonValue> = {
       action: 'update',
       name,
       logId,
+      privateLog,
       stateRoot,
       topics,
+      executionState,
       casRoots: [...new Set(casNodes.map(n => n.hash))].sort(),
       ...(options.trustedSigners !== undefined ? { trustedSigners: [...options.trustedSigners] } : {}),
       ...(signer !== undefined && signature !== undefined ? { signer, signature } : {}),

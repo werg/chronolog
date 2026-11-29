@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { createSigningIdentity } from '@chronolog/authority'
 import { decodeEncryptedEnvelope, decodeOperationCore, decodeSignedOperation, encryptedEnvelopeDigest, operationIdDigest } from '@chronolog/protocol'
+import { computePartitionRoots, computeStateRoot } from '@chronolog/materializer'
+import type { ExecutionState } from '@chronolog/protocol'
 import { bytesToHex } from '@chronolog/canonical'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
@@ -59,7 +61,7 @@ async function checkpointedLog(privateLog = false) {
   return { a, b, created, open, sessA, evidence }
 }
 
-describe('self-verifying snapshot bundle (v5)', () => {
+describe('self-verifying snapshot bundle (v6)', () => {
   it('embeds the checkpoint it claims: blind-readable coverage, verified adoption from the bundle alone', async () => {
     const { b, created, open, sessA, evidence } = await checkpointedLog()
     const bytes = (await sessA.exportMaterializedSnapshot())!
@@ -112,20 +114,24 @@ describe('self-verifying snapshot bundle (v5)', () => {
     const opened = (await openSnapshotBundle(bytes, sessA.logId, true, key))!
     const { header } = opened
     const forger = await createSigningIdentity()
-    const reseal = (overrides: { readonly seenOpsRoot?: string; readonly evidence: typeof header.evidence }): Promise<Uint8Array> => encodeSnapshotBundle({
-      logId: sessA.logId,
-      cache: { ...opened.cache, ...(overrides.seenOpsRoot === undefined ? {} : { seenOpsRoot: overrides.seenOpsRoot }) },
-      casNodes: opened.casNodes,
-      partitions: header.partitions,
-      envelopes: header.envelopes,
-      evidence: overrides.evidence,
-      sealer: forger,
-      encryption: { epoch: header.epoch, key: key(header.epoch)! },
-    })
+    const reseal = (overrides: { readonly executionState?: ExecutionState; readonly evidence: typeof header.evidence }): Promise<Uint8Array> => {
+      const executionState = overrides.executionState ?? opened.cache.executionState
+      const roots = computePartitionRoots(opened.cache.topics, true, executionState)
+      return encodeSnapshotBundle({
+        logId: sessA.logId,
+        cache: { ...opened.cache, executionState, stateRoot: computeStateRoot(opened.cache.topics, true, executionState) },
+        casNodes: opened.casNodes,
+        partitions: Object.fromEntries(Object.entries(header.partitions).map(([id, value]) => [id, { ...value, stateRoot: roots[id] ?? null }])),
+        envelopes: header.envelopes,
+        evidence: overrides.evidence,
+        sealer: forger,
+        encryption: { epoch: header.epoch, key: key(header.epoch)! },
+      })
+    }
     // The same state resealed by another member without evidence: provisional for everyone else.
     const unattested = await reseal({ evidence: [] })
-    // Evidence copied onto a header it does not attest (another seen-op root).
-    const misattested = await reseal({ seenOpsRoot: '11'.repeat(32), evidence: header.evidence })
+    // Evidence copied onto a header whose execution state it does not attest.
+    const misattested = await reseal({ executionState: { ...opened.cache.executionState, public: 'cas:sha256-' + '11'.repeat(32) }, evidence: header.evidence })
     expect(await snapshotEvidence((await readSnapshotBundleHeader(misattested, sessA.logId))!, header.evidence)).toBeNull()
     expect(await snapshotEvidence((await readSnapshotBundleHeader(unattested, sessA.logId))!, header.evidence)).toBeNull()
 

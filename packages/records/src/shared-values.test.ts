@@ -25,6 +25,22 @@ function setup() {
 }
 
 describe('canonical shared JSON values', () => {
+  it('stages selected shared writes and path updates without changing concurrent ordinary durability', async () => {
+    const { cas, store } = setup()
+    cas.beginBatch()
+    const root = await putSharedMap(cas, { a: 1 }, 'private', { staged: true })
+    const updated = await updateSharedMap(cas, root, { b: 2 }, 'private', { staged: true })
+    expect(await store.keys('cas/')).toEqual([])
+    expect(await readSharedValue(cas, updated, 'private')).toEqual({ a: 1, b: 2 })
+    const ordinary = await putSharedValue(cas, { durable: true }, 'public')
+    const reader = new ContentAddressedStore({ store })
+    expect(await readSharedValue(reader, ordinary, 'public')).toEqual({ durable: true })
+    await expect(readSharedValue(reader, updated)).rejects.toBeInstanceOf(SharedValueMissingDependencyError)
+    await cas.flushBatch(await cas.reachable([hashOf(updated)]))
+    expect(await readSharedValue(reader, updated, 'private')).toEqual({ a: 1, b: 2 })
+    expect(updated).toBe(await putSharedValue(reader, { a: 1, b: 2 }, 'private'))
+  })
+
   it('gives inline values and typed holes the same root, including primitive and nested array holes', async () => {
     const { cas } = setup()
     const subtree = { title: 'A branch', rows: [1, true, null, { value: 1.5 }] }

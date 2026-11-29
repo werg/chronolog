@@ -521,7 +521,7 @@ function evaluateHistoryAdmission(schedule, members, input) {
       for (let j = i + 1; j < list.length; j++) {
         const b = list[j].ev.payload;
         if (a.closedThroughMs === b.closedThroughMs) {
-          if (a.includedSetDigest !== b.includedSetDigest || a.stateRoot !== b.stateRoot || a.historyDigest !== b.historyDigest || a.seenOpsRoot !== b.seenOpsRoot) {
+          if (a.includedSetDigest !== b.includedSetDigest || a.stateRoot !== b.stateRoot || a.historyDigest !== b.historyDigest) {
             equivocations.push({ signer, scopeId, reason: 'conflicting_checkpoint_at_frontier' });
           }
         } else {

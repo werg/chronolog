@@ -75,11 +75,11 @@ function expectSameState(actual: ApplicationSession, expected: ApplicationSessio
 async function forgedBundle(source: ApplicationSession, sealer: ApplicationDevice): Promise<Uint8Array> {
   const opened = (await openSnapshotBundle((await source.exportControlSnapshot())!, source.logId, true, () => undefined))!
   const topics = { ...opened.cache.topics, $admission: { ...(opened.cache.topics.$admission as Record<string, JsonValue>), forged: true } }
-  const roots = computePartitionRoots(topics, true)
+  const roots = computePartitionRoots(topics, true, opened.cache.executionState)
   return encodeSnapshotBundle({
     logId: source.logId,
     scope: 'control',
-    cache: { ...opened.cache, topics, stateRoot: computeStateRoot(topics, true) },
+    cache: { ...opened.cache, topics, stateRoot: computeStateRoot(topics, true, opened.cache.executionState) },
     casNodes: opened.casNodes,
     partitions: { public: { stateRoot: roots.public!, historyDigest: opened.header.partitions.public!.historyDigest } },
     envelopes: snapshotCoverage([]),

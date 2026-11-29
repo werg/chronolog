@@ -188,13 +188,18 @@ export interface GenesisLimits {
   readonly maxFuel: number
 }
 
+/** Canonical CAS roots of the execution state held for each consensus partition. */
+export type ExecutionState = Readonly<Record<string, string>>
+
 export interface LogGenesis {
   readonly version: 1
   readonly privateLog: boolean
   readonly initialTopics: Readonly<Record<string, JsonValue>>
   readonly limits: GenesisLimits
   readonly salt: Uint8Array
-  /** Authenticated Merkle lineage; omitted root genesis encodings retain their original hash. */
+  /** Initial public execution state. Private roots travel inside authenticated encrypted origin state. */
+  readonly executionState?: ExecutionState
+  /** Authenticated Merkle lineage of ordinary, independently governed origins. */
   readonly branch?: BranchLineage
 }
 
@@ -543,6 +548,12 @@ export function encodeLogGenesis(genesis: LogGenesis): Uint8Array {
     [3n, limitsCbor],
     [4n, genesis.salt],
   ])
+  if (genesis.executionState !== undefined) {
+    protocolInvariant(Object.keys(genesis.executionState).length === 1 &&
+      typeof genesis.executionState.public === 'string' && CAS_REF_PATTERN.test(genesis.executionState.public),
+    'SCHEMA_INVALID', 'Genesis execution state must contain exactly the public CAS root')
+    map.set(6n, genesis.executionState.public)
+  }
   if (genesis.branch !== undefined) {
     verifyBranchLineage(genesis.branch, effectiveGenesisHash(genesis))
     map.set(5n, branchLineageToCbor(genesis.branch))
@@ -552,7 +563,9 @@ export function encodeLogGenesis(genesis: LogGenesis): Uint8Array {
 
 export function decodeLogGenesis(bytes: Uint8Array): LogGenesis {
   const raw = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
-  protocolInvariant(raw instanceof Map && (raw.size === 5 || (raw.size === 6 && raw.has(5n))), 'SCHEMA_INVALID', 'Genesis must be a 5- or 6-entry map')
+  protocolInvariant(raw instanceof Map && raw.size >= 5 && raw.size <= 7 &&
+    [0n, 1n, 2n, 3n, 4n].every(key => raw.has(key)) && [...raw.keys()].every(key => typeof key === 'bigint' && key >= 0n && key <= 6n),
+  'SCHEMA_INVALID', 'Invalid genesis map')
   const map = raw as ReadonlyMap<CborMapKey, CborValue>
   protocolInvariant(map.get(0n) === 1n, 'UNSUPPORTED_VERSION', 'Unsupported genesis version')
   const privateLog = map.get(1n)
@@ -586,6 +599,7 @@ export function decodeLogGenesis(bytes: Uint8Array): LogGenesis {
     },
     salt: salt.slice(),
     ...(map.has(5n) ? { branch: branchLineageFromCbor(map.get(5n)!) } : {}),
+    ...(map.has(6n) ? { executionState: { public: map.get(6n) as string } } : {}),
   }
   protocolInvariant(equalBytes(encodeLogGenesis(genesis), bytes), 'CBOR_NON_CANONICAL', 'Genesis bytes not canonical')
   return genesis
@@ -602,13 +616,13 @@ export function effectiveGenesisHash(genesis: LogGenesis): Uint8Array {
   return hashDomainSync('genesis', encodeLogGenesis(base))
 }
 
-/** Verify branch signatures and return the root, ancestors, current identity and copied-op set. */
+/** Verify branch signatures and return the root, ancestors and current identity. */
 export function genesisLineage(genesis: LogGenesis | Uint8Array): GenesisLineage {
   const decoded = genesis instanceof Uint8Array ? decodeLogGenesis(genesis) : genesis
   if (!(genesis instanceof Uint8Array)) encodeLogGenesis(decoded)
   const baseHash = effectiveGenesisHash(decoded)
   if (decoded.branch !== undefined) return verifyBranchLineage(decoded.branch, baseHash)
-  return { rootLogId: baseHash, logIds: [baseHash.slice()], excludedOpIds: [] }
+  return { rootLogId: baseHash, logIds: [baseHash.slice()] }
 }
 
 const MAX_ASSUMPTIONS_PER_OP = 32

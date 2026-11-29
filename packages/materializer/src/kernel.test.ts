@@ -52,7 +52,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
         },
         query(state) { return { count: state ?? 0 }; },
       };
-    `), [], 'private')
+    `), [], 'public')
 
     const counterV2Hash = await cas.put(utf8(`
       export default {
@@ -62,7 +62,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
           return { ok: true, state: cur + tx.payload.delta * 10 };
         },
       };
-    `), [], 'private')
+    `), [], 'public')
 
     const admin = await generateEd25519KeyPair()
     const bob = await generateEd25519KeyPair()
@@ -353,10 +353,9 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
     // Capture checkpoint at op2Fail and copy CAS chunks to cas2
     const cpRev = full.revision('local')
     const cpDigests = full.historyDigests
-    const cpSeenOpsRoot = full.seenOpsRoot // committed lazily; included in gcRoots() once computed
-    for (const h of full.gcRoots()) {
-      const raw = await cas1.getRaw(h, 'any')
-      if (raw !== null) await cas2.putRaw(h, raw, 'public')
+    const cpExecutionState = full.executionState
+    for (const node of await cas1.collectSubgraph([...full.gcRoots()], { allowedPartition: 'any' })) {
+      await cas2.putRaw(node.hash, node.bytes, 'public')
     }
     const cpTopics = full.topics
 
@@ -370,12 +369,19 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
     const fast = new TopicKernel({ genesis, cas: cas2 })
     await fast.bootstrapFromCheckpoint({
       topics: cpTopics,
-      seenOpsRoot: cpSeenOpsRoot,
+      executionState: cpExecutionState,
       historyDigest: cpRev.historyDigest,
       historyDigests: cpDigests,
       stateRoot: cpRev.stateRoot,
     })
-    const fastFinal = await fast.materialize([op3Reuse, op4Ok])
+    expect(fast.opOutcome(bytesToHex(op1.opId))).toBe('accepted')
+    expect(fast.opOutcome(bytesToHex(op2Fail.opId))).toBe('rejected')
+    expect(fast.topicLastOpId('a')).toBe(bytesToHex(op1.opId))
+    expect(fast.authorLastOpId(bytesToHex(author.publicKeyBytes))).toBe(bytesToHex(op1.opId))
+    expect(fast.outcomeOf(bytesToHex(op2Fail.opId))).toMatchObject({ outcome: 'rejected', rejectionCode: 'forced_fail', events: [] })
+    // A covered prefix arriving after checkpoint-only bootstrap stays represented, without reapplying
+    // its effect or replacing its original outcome with an idempotency rejection.
+    const fastFinal = await fast.materialize([op1, op2Fail, op3Reuse, op4Ok])
     expect(fastFinal.outcomes[0]!.rejectionCode).toBe('operation_conflict')
     expect(fast.topic('a')).toBe(5)
     expect(fast.topic('b')).toBe(7)

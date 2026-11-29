@@ -20,6 +20,7 @@ import {
   MemoryBytesStore,
   ContentAddressedStore,
   putPackageDag,
+  parseCasRef,
   tryParseCasRef,
   type CasPartition,
   type PutPackageInput,
@@ -29,6 +30,7 @@ import {
   DEFAULT_RUNTIME_MANIFEST,
   encodeLogGenesis,
   isControlTopic,
+  type ExecutionState,
   type JsonValue,
   type LogGenesis,
   type OperationCore,
@@ -74,6 +76,7 @@ function collectCasStringsFromJson(value: unknown, out: Set<string>, depth = 0):
 export async function collectControlReferencedCasHashes(options: {
   readonly genesis?: LogGenesis
   readonly topics?: Readonly<Record<string, JsonValue>>
+  readonly executionState: ExecutionState
   readonly publicOps?: readonly OperationCore[]
   /** Only evidence already accepted by the log's history-admission policy. */
   readonly verifiedEvidence?: readonly AdmissionEvidence[]
@@ -82,10 +85,12 @@ export async function collectControlReferencedCasHashes(options: {
 }): Promise<Set<string>> {
   const roots = new Set<string>()
   if (options.genesis !== undefined) {
+    if (options.genesis.executionState?.public !== undefined) roots.add(parseCasRef(options.genesis.executionState.public))
     for (const [topic, val] of Object.entries(options.genesis.initialTopics)) {
       if (isControlTopic(topic)) collectCasStringsFromJson(val, roots)
     }
   }
+  if (options.executionState.public !== undefined) roots.add(parseCasRef(options.executionState.public))
   if (options.topics !== undefined) {
     for (const [topic, val] of Object.entries(options.topics)) {
       if (isControlTopic(topic)) collectCasStringsFromJson(val, roots)
@@ -110,8 +115,8 @@ export async function collectControlReferencedCasHashes(options: {
   // BFS over explicit CasNode.links
   const visited = new Set<string>(roots)
   const queue = [...roots]
-  while (queue.length > 0) {
-    const hash = queue.shift()!
+  for (let at = 0; at < queue.length; at++) {
+    const hash = queue[at]!
     let links: readonly string[] = []
     if (options.cas !== undefined) {
       const node = await options.cas.get(hash, 'public')
@@ -232,13 +237,8 @@ export interface BlindHostControlResult {
   readonly referencedCasHashes: ReadonlySet<string>
   /** Per-key-group per-epoch Ed25519 mailbox verification keys from `$keys` (`{ default: { '0': hex }, <groupId>: {...} }`). */
   readonly mailboxVerifyKeys: Readonly<Record<string, Readonly<Record<string, string>>>>
-  /**
-   * Committed idempotency-set root of the replayed public history, as a blind host puts it in
-   * `AdmissionCheckpointPayload.seenOpsRoot` when it signs a checkpoint. On a public log it equals a
-   * full replica's root over the same ops; on a private log it covers public ops only (a decrypting
-   * replica's root also holds the encrypted keys).
-   */
-  readonly seenOpsRoot: string
+  /** Public guard receipts, revisions, handles and counters, committed inside `stateRoot`. */
+  readonly executionState: ExecutionState
   /**
    * Normalized `$admission` history schedule (`query('$admission', { kind: 'schedule' })`), sorted
    * by `effectiveAfterMs`; empty when the log's `$admission` does not answer that query.
@@ -274,12 +274,12 @@ export interface BlindHostControlOptions {
 }
 
 /** Header of `BlindHostControl.exportState()` bytes (`u32be header length || header JSON || parts`). */
-const BLIND_HOST_STATE_FORMAT = 'chronolog-blind-host-state/v1'
+const BLIND_HOST_STATE_FORMAT = 'chronolog-blind-host-state/v2'
 
 interface BlindHostStateHeader {
   readonly format: typeof BLIND_HOST_STATE_FORMAT
   readonly logId: string
-  /** Byte lengths of the parts, in order: probe cache, [admitted cache], then the seen-ops CAS nodes. */
+  /** Byte lengths: probe cache, [admitted cache], then the shared execution-state CAS nodes. */
   readonly parts: readonly number[]
   readonly admitted: boolean
 }
@@ -420,7 +420,7 @@ export class BlindHostControl {
 
   /**
    * The replica's state as bytes for `openBlindHostControl({ restore })`: the probe kernel's
-   * materialized cache (and the admitted kernel's, when evidence excludes ops) with the seen-ops CAS
+   * materialized cache (and the admitted kernel's, when evidence excludes ops) with execution-state CAS
    * nodes they need. Host-internal: the host computed it, so it is not signed; a restore checks it
    * against the genesis, ops and CAS it is given and rebuilds from genesis on any mismatch.
    */
@@ -428,15 +428,18 @@ export class BlindHostControl {
     return this.#serial(async () => {
       const kernels = [this.#probe, ...(this.#control !== this.#probe && this.#admitted !== null ? [this.#admitted] : [])]
       const caches: Uint8Array[] = []
-      const seen: Uint8Array[] = []
+      const roots = new Set<string>()
       for (const kernel of kernels) {
-        const root = await kernel.commitSeenOpsRoot()
-        const node = await this.#cas.get(root, 'any')
-        if (node === null) throw new Error('BLIND_HOST_SEEN_ROOT_MISSING')
-        seen.push(encodeCasNode(node.bytes, node.links))
+        for (const root of Object.values(kernel.executionState)) roots.add(parseCasRef(root))
         caches.push(encodeMaterializedCache(kernel.exportMaterializedCache()))
       }
-      const parts = [...caches, ...seen]
+      const nodes: Uint8Array[] = []
+      for (const hash of await this.#cas.reachable(roots)) {
+        const node = await this.#cas.get(hash, 'public')
+        if (node === null) throw new Error('BLIND_HOST_EXECUTION_STATE_MISSING')
+        nodes.push(encodeCasNode(node.bytes, node.links))
+      }
+      const parts = [...caches, ...nodes]
       return frameParts({
         format: BLIND_HOST_STATE_FORMAT,
         logId: bytesToHex(this.#probe.logId),
@@ -564,7 +567,7 @@ export class BlindHostControl {
 
   /**
    * The full host summary at the current state (roster, admission, finalized topics, GC roots,
-   * mailbox keys, schedule, seenOpsRoot). Costs queries and a CAS walk; call it when needed, not
+   * mailbox keys, schedule, execution state). Costs queries and a CAS walk; call it when needed, not
    * on every push.
    */
   summary(options: { readonly includeFinalized?: boolean } = {}): Promise<BlindHostControlResult> {
@@ -590,6 +593,7 @@ export class BlindHostControl {
       const referencedCasHashes = await collectControlReferencedCasHashes({
         genesis: this.genesis,
         topics: snap.topics,
+        executionState: kernel.executionState,
         publicOps: publicOps.map(op => op.core),
         verifiedEvidence: admission.verifiedEvidence,
         cas: this.#cas,
@@ -622,13 +626,12 @@ export class BlindHostControl {
             .sort((a, b) => a.effectiveAfterMs - b.effectiveAfterMs)
         }
       } catch { /* custom $admission without schedule query */ }
-      const seenOpsRoot = await kernel.commitSeenOpsRoot()
       const publicPartition = kernel.partitionRoots().public ?? { stateRoot: null, historyDigest: null }
       return {
         stateRoot: snap.stateRoot,
         historyDigest: snap.historyDigest,
         publicPartition,
-        seenOpsRoot,
+        executionState: kernel.executionState,
         admissionSchedule,
         topics: snap.topics,
         outcomes: kernel.materializedOutcomes,
