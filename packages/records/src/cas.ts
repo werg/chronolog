@@ -11,6 +11,7 @@ import {
   type CborValue,
 } from '@chronolog/canonical'
 import { deleteBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
+import { CasRetention, casRetentionOwner, type CasRetentionRevision, type CasRetentionUpdate, type CasRetentionNode } from './cas-retention.js'
 
 export type CasPartition = 'public' | 'private'
 
@@ -18,6 +19,22 @@ export interface CasNode {
   readonly bytes: Uint8Array
   readonly links: readonly string[]
 }
+
+const BATCH = Symbol('chronolog.casBatch')
+/** A staged replay has its own lifetime even when several kernels share one CAS cache. */
+export interface CasBatch { readonly [BATCH]: true }
+interface StagedNode { readonly encoded: Uint8Array; readonly node: CasNode; readonly partitions: Set<CasPartition> }
+interface BatchData { readonly items: Map<string, StagedNode>; readonly publication?: PublicationData; flushing: boolean }
+interface PublicationData { readonly owner: string | null; readonly children: Set<string>; active: boolean; closing: boolean; finishing: Promise<boolean> | null; pending: number }
+export interface CasPublication {
+  /** A scoped writer sharing the original store's read cache and partition checks. */
+  readonly cas: ContentAddressedStore
+  readonly owner: string | null
+  /** False leaves the hold active: reread the reference record before retrying its revision. */
+  finish(update?: CasRetentionUpdate, options?: { readonly revision?: CasRetentionRevision }): Promise<boolean>
+  abort(): Promise<void>
+}
+interface WriteNode { readonly hash: string; readonly encoded: Uint8Array; readonly node: CasNode; readonly partition: CasPartition }
 
 const PREPARED_NODE = Symbol('chronolog.preparedCasNode')
 /** An immutable, already encoded and hashed node; constructing one does not store it anywhere. */
@@ -51,6 +68,7 @@ interface CacheEntry {
   readonly hash: string
   readonly encoded: Uint8Array
   node: CasNode | null
+  canonical: boolean
   readonly partitions: Set<CasPartition>
   /** Bytes this entry holds (encoded, plus the decoded copy once decoded). */
   size: number
@@ -169,6 +187,7 @@ export function prepareCasNode(bytes: Uint8Array, links: readonly string[] = [])
 const FAULT_PREFETCH_NODES = 512
 
 export class ContentAddressedStore {
+  readonly retention: CasRetention
   readonly #store: BytesStore
   readonly #prefix: string
   readonly #maxCacheEntries: number
@@ -178,11 +197,14 @@ export class ContentAddressedStore {
   readonly #cache = new Map<string, CacheEntry>()
   #cacheBytes = 0
   readonly #maxCacheBytes: number
-  readonly #staged = new Map<string, { readonly encoded: Uint8Array; readonly node: CasNode; readonly partitions: Set<CasPartition> }>()
+  readonly #staged = new Map<string, StagedNode>()
+  readonly #batches = new Map<CasBatch, BatchData>()
+  readonly #publications = new WeakMap<CasPublication, PublicationData>()
   readonly #known = new Map<string, Set<CasPartition>>()
   readonly #pinned = new Set<string>()
-  /** Open staged batches (kernels replaying concurrently on one store each hold one). */
-  #batchDepth = 0
+  readonly #pinOwners = new Map<string, Promise<string | null>>()
+  #sweepEpoch = 0n
+  #writeTail: Promise<void> = Promise.resolve()
   #gcInProgress = false
   /**
    * True when the persisted index is partial (`markPartial`: a warm open that did not list the
@@ -194,6 +216,7 @@ export class ContentAddressedStore {
   constructor(options: CasOptions) {
     this.#store = options.store
     this.#prefix = options.prefix ?? 'cas/'
+    this.retention = new CasRetention(this.#store, { casPrefix: this.#prefix })
     this.#maxCacheEntries = options.maxCacheEntries ?? 4096
     this.#maxCacheBytes = options.maxCacheBytes ?? DEFAULT_CAS_CACHE_BYTES
     this.#maxChunkBytes = options.maxChunkBytes ?? 4 * 1024 * 1024
@@ -235,15 +258,16 @@ export class ContentAddressedStore {
   /** Bytes currently held by the in-memory read cache. */
   get cacheBytes(): number { return this.#cacheBytes }
 
-  #touchCache(hash: string, encoded: Uint8Array, node: CasNode | null, partition: CasPartition): void {
+  #touchCache(hash: string, encoded: Uint8Array, node: CasNode | null, partition: CasPartition, canonical = false): void {
     const existing = this.#cache.get(hash)
     if (existing !== undefined) {
       existing.partitions.add(partition)
+      existing.canonical ||= canonical
       this.#cache.delete(hash)
       this.#cache.set(hash, existing)
       return
     }
-    const entry: CacheEntry = { hash, encoded, node, partitions: new Set([partition]), size: encoded.byteLength + (node === null ? 0 : node.bytes.byteLength) }
+    const entry: CacheEntry = { hash, encoded, node, canonical, partitions: new Set([partition]), size: encoded.byteLength + (node === null ? 0 : node.bytes.byteLength) }
     this.#cache.set(hash, entry)
     this.#cacheBytes += entry.size
     this.#evictCache()
@@ -334,60 +358,231 @@ export class ContentAddressedStore {
     this.#partial = false
   }
 
-  get #inBatch(): boolean { return this.#batchDepth > 0 }
+  get #inBatch(): boolean { return this.#batches.size > 0 }
 
-  /**
-   * Begin a staged replay batch: synchronous puts stay in RAM until flushBatch(). Batches nest
-   * (several kernels may replay concurrently on one store): staged nodes are content-addressed and
-   * shared, every flush persists what is staged, and staged nodes are discarded only when the last
-   * open batch rolls back.
-   */
-  beginBatch(): void {
-    this.#batchDepth++
+  #observeRevision(revision: CasRetentionRevision): void {
+    if (this.#sweepEpoch !== revision.sweep) {
+      // Another store instance may have swept a formerly known node. Cached computation is
+      // still valid, but it is no longer evidence of durable presence in either partition.
+      this.#known.clear()
+      this.#cache.clear()
+      this.#cacheBytes = 0
+      this.#partial = true
+    }
+    this.#sweepEpoch = revision.sweep
   }
 
-  /** Close one batch without persisting; the staged nodes are dropped once no batch is open. */
-  rollbackBatch(): void {
-    if (this.#batchDepth === 0) return
-    this.#batchDepth--
-    if (this.#batchDepth === 0) this.#staged.clear()
+  /** Persist node bytes and a publication's provisional roots in the same fenced transaction. */
+  async #persistNodes(input: readonly WriteNode[], publication?: PublicationData): Promise<number> {
+    if (publication !== undefined && (!publication.active || publication.closing)) throw new Error('CAS_PUBLICATION_CLOSED')
+    if (publication !== undefined) publication.pending++
+    const task = this.#writeTail.then(() => this.#persistNodesInLane(input, publication))
+    this.#writeTail = task.then(() => {}, () => {})
+    try { return await task } finally { if (publication !== undefined) publication.pending-- }
   }
 
-  /** Persist staged chunks (optionally filtered to a reachable set) to BytesStore in one flush, closing one batch. */
-  async flushBatch(keepHashes?: ReadonlySet<string>): Promise<void> {
-    if (this.#batchDepth === 0) return
-    const items = [...this.#staged]
-      .filter(([hash]) => keepHashes === undefined || keepHashes.has(hash))
-      .map(([hash, item]) => [hash, { ...item, partitions: [...item.partitions] }] as const)
-    const entries: BytesStoreEntry[] = []
-    for (const [hash, item] of items) {
-      const known = this.#known.get(hash)
-      for (const partition of item.partitions) {
-        if (known?.has(partition)) continue
-        // Store implementations receive their own buffer, never an alias into a prepared memo.
-        entries.push({ key: this.#key(partition, hash), value: item.encoded.slice() })
+  async #persistNodesInLane(input: readonly WriteNode[], publication?: PublicationData): Promise<number> {
+    const nodes = [...new Map(input.map(node => [this.#key(node.partition, node.hash), node])).values()]
+    let written = 0
+    for (let offset = 0; offset < nodes.length; offset += 126) {
+      const chunk = nodes.slice(offset, offset + 126)
+      if (!this.retention.supported) {
+        const missing = chunk.filter(node => !this.#known.get(node.hash)?.has(node.partition))
+        await writeBytesMany(this.#store, missing.map(node => ({ key: this.#key(node.partition, node.hash), value: copyBytes(node.encoded) })), { durability: 'relaxed' })
+        written += missing.length
+      } else {
+        let committed = false
+        for (let attempt = 0; attempt < 32; attempt++) {
+          const revision = await this.retention.revision()
+          this.#observeRevision(revision)
+          const missing = chunk.filter(node => !this.#known.get(node.hash)?.has(node.partition))
+          const owner = publication?.owner === null || publication === undefined ? null : casRetentionOwner(revision, 'chunks')
+          const result = await this.retention.tryCommit(revision, {
+            writes: missing.map(node => ({ key: this.#key(node.partition, node.hash), value: copyBytes(node.encoded) })),
+            ...(owner === null ? {} : {
+              owners: [{ owner, create: true, parent: publication!.owner!, roots: [...new Set(chunk.map(node => node.hash))] }],
+              requireActive: [publication!.owner!],
+            }),
+          }, { durability: 'relaxed' })
+          if (result !== null) {
+            if (owner !== null) publication!.children.add(owner)
+            this.#observeRevision(result); written += missing.length; committed = true; break
+          }
+        }
+        if (!committed) throw new Error('CAS_RETENTION_CONTENTION')
+      }
+      for (const node of chunk) {
+        const parts = this.#known.get(node.hash) ?? new Set<CasPartition>()
+        parts.add(node.partition)
+        this.#known.set(node.hash, parts)
       }
     }
-    try {
-      for (let i = 0; i < entries.length; i += 128) {
-        await writeBytesMany(this.#store, entries.slice(i, i + 128), { durability: 'relaxed' })
+    return written
+  }
+  /**
+   * Hold every node produced by this scoped writer until roots and their durable reference
+   * are published together. Raw puts alone create unrooted CAS values, not ownership.
+   */
+  async beginPublication(roots: readonly string[] = []): Promise<CasPublication> {
+    const allocated = this.retention.supported ? await this.retention.createOwner({ label: 'publication', roots }) : null
+    if (allocated !== null) this.#observeRevision(allocated.revision)
+    const data: PublicationData = { owner: allocated?.owner ?? null, children: new Set(), active: true, closing: false, finishing: null, pending: 0 }
+    const cas = new Proxy(this, {
+      get: (target, property) => {
+        switch (property) {
+          case 'put': return (bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private', options = {}) => this.#put(bytes, links, partition, options, data)
+          case 'putPrepared': return (node: PreparedCasNode, partition: CasPartition = 'private', options = {}) => this.#putPrepared(node, partition, options, data)
+          case 'putVerified': return (hash: string, bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private', options = {}) => this.#putVerified(hash, bytes, links, partition, options, data)
+          case 'putRaw': return (hash: string, bytes: Uint8Array, partition: CasPartition = 'private') => this.#putRaw(hash, bytes, partition, data)
+          case 'putManyVerified': return (items: readonly { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[]) => this.#putManyVerified(items, data)
+          case 'putSync': return (bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private') => { this.#assertStagedPublication(data); return this.putSync(bytes, links, partition) }
+          case 'putPreparedSync': return (node: PreparedCasNode, partition: CasPartition = 'private') => { this.#assertStagedPublication(data); return this.putPreparedSync(node, partition) }
+          case 'beginBatch': return () => this.#beginBatch(data)
+          default: {
+            const value: unknown = Reflect.get(target, property, target)
+            return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+          }
+        }
+      },
+    })
+    const finish = (update: CasRetentionUpdate = {}, options: { readonly revision?: CasRetentionRevision } = {}): Promise<boolean> => {
+      if (!data.active || data.closing) return Promise.reject(new Error('CAS_PUBLICATION_CLOSED'))
+      if (data.pending !== 0) return Promise.reject(new Error('CAS_PUBLICATION_BUSY'))
+      // Seal before the first await: a late write must not sneak behind the final root set.
+      data.closing = true
+      const task = (async (): Promise<boolean> => {
+        if (data.owner === null) {
+          const writes = (update.writes ?? []).map(write => ({ key: write.key, value: write.value === null ? null : copyBytes(write.value) }))
+          for (const write of writes) {
+            if (write.value === null) await deleteBytesMany(this.#store, [write.key], { durability: 'relaxed' })
+            else await this.#store.put(write.key, copyBytes(write.value), { durability: 'relaxed' })
+          }
+        } else {
+          const changes: CasRetentionUpdate = { ...update,
+            owners: [...update.owners ?? [], { owner: data.owner, release: true }],
+            requireActive: [...update.requireActive ?? [], data.owner],
+          }
+          const result = options.revision === undefined ? await this.retention.commit(changes)
+            : await this.retention.tryCommit(options.revision, changes)
+          if (result === null) { data.closing = false; return false }
+          this.#observeRevision(result)
+        }
+        data.active = false
+        // Obsolete bookkeeping cannot undo the successful reference publication. A later
+        // collector retries pruning if the device failed after this transaction committed.
+        await this.#prunePublication(data).catch(() => {})
+        return true
+      })()
+      data.finishing = task
+      return task.finally(() => { if (data.finishing === task) data.finishing = null })
+    }
+    const publication: CasPublication = Object.freeze({ cas, owner: data.owner, finish, abort: async () => {
+      if (data.finishing !== null) await data.finishing.catch(() => {})
+      if (!data.active) return
+      if (data.pending !== 0) throw new Error('CAS_PUBLICATION_BUSY')
+      data.closing = true
+      // Retirement is idempotent even if a successful finish lost its acknowledgement, or
+      // a reader's finally and its owner's close release the same hold concurrently.
+      if (data.owner !== null) await this.retention.commit({ owners: [{ owner: data.owner, release: true }] })
+      data.active = false
+      await this.#prunePublication(data).catch(() => {})
+    } })
+    this.#publications.set(publication, data)
+    return publication
+  }
+
+  async #prunePublication(data: PublicationData): Promise<void> {
+    const children = [...data.children]
+    for (let offset = 0; offset < children.length; offset += 127) {
+      let done = false
+      for (let attempt = 0; attempt < 32; attempt++) {
+        const result = await this.retention.prune(await this.retention.revision(), children.slice(offset, offset + 127))
+        if (result !== null) { done = true; break }
       }
+      if (!done) return
+    }
+    data.children.clear()
+  }
+
+  #assertStagedPublication(data: PublicationData): void {
+    if (!data.active || data.closing) throw new Error('CAS_PUBLICATION_CLOSED')
+    if (![...this.#batches.values()].some(batch => batch.publication === data && !batch.flushing)) throw new Error('CAS_PUBLICATION_SYNC_REQUIRES_BATCH')
+  }
+
+  /** Every active replay records its own staged bytes; a sibling's flush/rollback cannot lose them. */
+  beginBatch(): CasBatch { return this.#beginBatch() }
+  #beginBatch(publication?: PublicationData): CasBatch {
+    if (publication !== undefined && (!publication.active || publication.closing)) throw new Error('CAS_PUBLICATION_CLOSED')
+    const handle: CasBatch = Object.freeze({ [BATCH]: true as const })
+    if (publication !== undefined) publication.pending++
+    this.#batches.set(handle, { items: new Map([...this.#staged].map(([hash, node]) => [hash, { ...node, partitions: new Set(node.partitions) }])), flushing: false,
+      ...(publication === undefined ? {} : { publication }) })
+    return handle
+  }
+
+  #rebuildStaged(): void {
+    this.#staged.clear()
+    for (const batch of this.#batches.values()) for (const [hash, item] of batch.items) {
+      const existing = this.#staged.get(hash)
+      if (existing === undefined) this.#staged.set(hash, { ...item, partitions: new Set(item.partitions) })
+      else for (const partition of item.partitions) existing.partitions.add(partition)
+    }
+  }
+
+  /** Identity-specific and idempotent: closing an old handle never closes another replay. */
+  rollbackBatch(batch: CasBatch): void {
+    if (!this.#batches.has(batch)) return
+    if (this.#batches.get(batch)!.flushing) throw new Error('CAS_BATCH_FLUSH_IN_PROGRESS')
+    const publication = this.#batches.get(batch)!.publication
+    if (publication !== undefined) publication.pending--
+    this.#batches.delete(batch)
+    this.#rebuildStaged()
+  }
+
+  async flushBatch(batch: CasBatch, options: { readonly keepHashes?: ReadonlySet<string>; readonly retention?: { readonly owner: string; readonly roots: readonly string[] } } = {}): Promise<void> {
+    const data = this.#batches.get(batch)
+    if (data === undefined) return
+    if (data.flushing) throw new Error('CAS_BATCH_FLUSH_IN_PROGRESS')
+    data.flushing = true
+    const items: WriteNode[] = []
+    for (const [hash, item] of data.items) if (options.keepHashes === undefined || options.keepHashes.has(hash)) {
+      for (const partition of item.partitions) items.push({ hash, ...item, partition })
+    }
+    // A local hold spans all chunks. A surrounding publication additionally owns the result.
+    let publication: CasPublication | null = null
+    try {
+      publication = await this.beginPublication()
+      // Reuse already verified immutable bytes, without re-encoding or hashing the staged graph.
+      await this.#persistNodes(items, this.#publications.get(publication))
+      const owners = options.retention === undefined ? [] : [{ owner: options.retention.owner, roots: options.retention.roots }]
+      if (data.publication?.owner !== undefined && data.publication.owner !== null) {
+        // A batch inside a build/upload scope must keep its output until that outer reference commits.
+        for (let offset = 0; offset < items.length; offset += 126) {
+          await this.#persistNodes(items.slice(offset, offset + 126), data.publication)
+        }
+      }
+      await publication.finish({ owners })
+      for (const item of items) this.#touchCache(item.hash, item.encoded, item.node, item.partition, true)
+      if (data.publication !== undefined) data.publication.pending--
+      this.#batches.delete(batch)
+      this.#rebuildStaged()
     } catch (error) {
-      this.rollbackBatch()
+      data.flushing = false
+      // Failed publication keeps its durable chunks until explicitly aborted; no shared roots were exposed.
+      if (publication !== null) await publication.abort().catch(() => {})
+      this.rollbackBatch(batch)
       throw error
     }
-    for (const [hash, item] of items) {
-      const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-      for (const partition of item.partitions) {
-        parts.add(partition)
-        this.#touchCache(hash, item.encoded, item.node, partition)
-      }
-      this.#known.set(hash, parts)
-      // A partition added by a concurrent batch after the snapshot above stays staged.
-      if ([...this.#staged.get(hash)?.partitions ?? []].every(p => parts.has(p))) this.#staged.delete(hash)
+  }
+
+  #stage(hash: string, node: CasNode, encoded: Uint8Array, partition: CasPartition): void {
+    const put = (items: Map<string, StagedNode>): void => {
+      const existing = items.get(hash)
+      if (existing === undefined) items.set(hash, { encoded, node, partitions: new Set([partition]) })
+      else existing.partitions.add(partition)
     }
-    this.#batchDepth--
-    if (this.#batchDepth === 0) this.#staged.clear()
+    put(this.#staged)
+    for (const batch of this.#batches.values()) if (!batch.flushing) put(batch.items)
   }
 
   /** Synchronous put into staged RAM for deterministic reducer execution (committed on flushBatch()). */
@@ -396,12 +591,7 @@ export class ContentAddressedStore {
     const node: CasNode = { bytes: copyBytes(bytes), links: [...new Set(links)].sort() }
     const encoded = encodeCasNode(node.bytes, node.links)
     const hash = hashCasNode(encoded)
-    const existing = this.#staged.get(hash)
-    if (existing !== undefined) {
-      existing.partitions.add(partition)
-      return hash
-    }
-    this.#staged.set(hash, { encoded, node, partitions: new Set([partition]) })
+    this.#stage(hash, node, encoded, partition)
     return hash
   }
 
@@ -409,19 +599,21 @@ export class ContentAddressedStore {
    * Async durable put. An explicit `staged` write joins an active replay batch instead;
    * without an active batch it remains durable. Ordinary concurrent callers are unaffected.
    */
-  async put(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private', options: { readonly cache?: boolean; readonly staged?: boolean } = {}): Promise<string> {
-    if (options.staged === true && this.#inBatch) return this.putSync(bytes, links, partition)
+  put(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private', options: { readonly cache?: boolean; readonly staged?: boolean } = {}): Promise<string> {
+    return this.#put(bytes, links, partition, options)
+  }
+  async #put(bytes: Uint8Array, links: readonly string[], partition: CasPartition, options: { readonly cache?: boolean; readonly staged?: boolean }, publication?: PublicationData): Promise<string> {
+    if (publication !== undefined && (!publication.active || publication.closing)) throw new Error('CAS_PUBLICATION_CLOSED')
+    if (options.staged === true && this.#inBatch) {
+      if (publication !== undefined) this.#assertStagedPublication(publication)
+      return this.putSync(bytes, links, partition)
+    }
     if (bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
     const node: CasNode = { bytes: copyBytes(bytes), links: [...new Set(links)].sort() }
     const encoded = encodeCasNode(node.bytes, node.links)
     const hash = hashCasNode(encoded)
-    if (!this.#known.get(hash)?.has(partition)) {
-      await this.#store.put(this.#key(partition, hash), encoded, { durability: 'relaxed' })
-      const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-      parts.add(partition)
-      this.#known.set(hash, parts)
-    }
-    if (options.cache !== false) this.#touchCache(hash, encoded, node, partition)
+    await this.#persistNodes([{ hash, encoded, node, partition }], publication)
+    if (options.cache !== false) this.#touchCache(hash, encoded, node, partition, true)
     return hash
   }
 
@@ -429,31 +621,25 @@ export class ContentAddressedStore {
   putPreparedSync(prepared: PreparedCasNode, partition: CasPartition = 'private'): string {
     const { encoded, node } = preparedData(prepared)
     if (node.bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
-    if (this.#known.get(prepared.hash)?.has(partition)) {
-      this.#touchCache(prepared.hash, encoded, node, partition)
-      return prepared.hash
-    }
-    const existing = this.#staged.get(prepared.hash)
-    if (existing !== undefined) existing.partitions.add(partition)
-    else this.#staged.set(prepared.hash, {
-      encoded, node, partitions: new Set([partition]),
-    })
+    this.#stage(prepared.hash, node, encoded, partition)
     return prepared.hash
   }
 
   /** Reusing host computation never skips the requested partition or durable-write semantics. */
-  async putPrepared(prepared: PreparedCasNode, partition: CasPartition = 'private', options: { readonly cache?: boolean; readonly staged?: boolean } = {}): Promise<string> {
+  putPrepared(prepared: PreparedCasNode, partition: CasPartition = 'private', options: { readonly cache?: boolean; readonly staged?: boolean } = {}): Promise<string> {
+    return this.#putPrepared(prepared, partition, options)
+  }
+  async #putPrepared(prepared: PreparedCasNode, partition: CasPartition, options: { readonly cache?: boolean; readonly staged?: boolean }, publication?: PublicationData): Promise<string> {
     const { encoded, node } = preparedData(prepared)
-    if (options.staged === true && this.#inBatch) return this.putPreparedSync(prepared, partition)
+    if (publication !== undefined && (!publication.active || publication.closing)) throw new Error('CAS_PUBLICATION_CLOSED')
+    if (options.staged === true && this.#inBatch) {
+      if (publication !== undefined) this.#assertStagedPublication(publication)
+      return this.putPreparedSync(prepared, partition)
+    }
     if (node.bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
     const hash = prepared.hash
-    if (!this.#known.get(hash)?.has(partition)) {
-      await this.#store.put(this.#key(partition, hash), encoded.slice(), { durability: 'relaxed' })
-      const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-      parts.add(partition)
-      this.#known.set(hash, parts)
-    }
-    if (options.cache !== false) this.#touchCache(hash, encoded, node, partition)
+    await this.#persistNodes([{ hash, encoded, node, partition }], publication)
+    if (options.cache !== false) this.#touchCache(hash, encoded, node, partition, true)
     return hash
   }
 
@@ -462,29 +648,28 @@ export class ContentAddressedStore {
    * `CAS_HASH_MISMATCH` unless the node hash equals `expectedHash`, then persists it. Bulk content
    * (`cache: false`) is not kept in the synchronous LRU, so large transfers never evict reducer pages.
    */
-  async putVerified(
-    expectedHash: string,
-    bytes: Uint8Array,
-    links: readonly string[] = [],
-    partition: CasPartition = 'private',
-    options: { readonly cache?: boolean } = {},
+  putVerified(
+    expectedHash: string, bytes: Uint8Array, links: readonly string[] = [],
+    partition: CasPartition = 'private', options: { readonly cache?: boolean } = {},
+  ): Promise<void> { return this.#putVerified(expectedHash, bytes, links, partition, options) }
+  async #putVerified(
+    expectedHash: string, bytes: Uint8Array, links: readonly string[], partition: CasPartition,
+    options: { readonly cache?: boolean }, publication?: PublicationData,
   ): Promise<void> {
     assertHashHex(expectedHash)
     if (bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
     const node: CasNode = { bytes: copyBytes(bytes), links: [...new Set(links)].sort() }
     const encoded = encodeCasNode(node.bytes, node.links)
     if (hashAgainstExpected(expectedHash, encoded) !== expectedHash) throw new Error('CAS_HASH_MISMATCH')
-    if (!this.#known.get(expectedHash)?.has(partition)) {
-      await this.#store.put(this.#key(partition, expectedHash), encoded, { durability: 'relaxed' })
-      const parts = this.#known.get(expectedHash) ?? new Set<CasPartition>()
-      parts.add(partition)
-      this.#known.set(expectedHash, parts)
-    }
-    if (options.cache !== false) this.#touchCache(expectedHash, encoded, node, partition)
+    await this.#persistNodes([{ hash: expectedHash, encoded, node, partition }], publication)
+    if (options.cache !== false) this.#touchCache(expectedHash, encoded, node, partition, true)
   }
 
   /** Put raw pre-encoded canonical CAS node bytes (verifying digest matches expectedHash). */
-  async putRaw(expectedHash: string, encoded: Uint8Array, partition: CasPartition = 'private'): Promise<void> {
+  putRaw(expectedHash: string, encoded: Uint8Array, partition: CasPartition = 'private'): Promise<void> {
+    return this.#putRaw(expectedHash, encoded, partition)
+  }
+  async #putRaw(expectedHash: string, encoded: Uint8Array, partition: CasPartition, publication?: PublicationData): Promise<void> {
     assertHashHex(expectedHash)
     if (encoded.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
     const captured = copyBytes(encoded)
@@ -492,27 +677,32 @@ export class ContentAddressedStore {
     if (actual !== expectedHash) throw new Error(`CAS_HASH_MISMATCH: expected ${expectedHash}, got ${actual}`)
     const node = decodeCasNode(captured)
     if (!equalBytes(encodeCasNode(node.bytes, node.links), captured)) throw new Error('CAS_NODE_NOT_CANONICAL')
-    await this.#store.put(this.#key(partition, expectedHash), captured, { durability: 'relaxed' })
-    const parts = this.#known.get(expectedHash) ?? new Set<CasPartition>()
-    parts.add(partition)
-    this.#known.set(expectedHash, parts)
-    this.#touchCache(expectedHash, captured, node, partition)
+    await this.#persistNodes([{ hash: expectedHash, encoded: captured, node, partition }], publication)
+    this.#touchCache(expectedHash, captured, node, partition, true)
   }
 
   /** Batched put for peer/host CAS sync (single putMany per 128 chunks instead of N transactions). */
-  async putManyVerified(
+  putManyVerified(
     items: readonly { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[],
+  ): Promise<number> { return this.#putManyVerified(items) }
+  async #putManyVerified(
+    items: readonly { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[],
+    publication?: PublicationData,
   ): Promise<number> {
-    const toWrite: BytesStoreEntry[] = []
     const stagedMeta: { hash: string; encoded: Uint8Array; node: CasNode; partition: CasPartition }[] = []
     for (const item of items) {
-      if (this.hasSync(item.hash, item.partition)) continue
       assertHashHex(item.hash)
       if (item.bytes.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
       const captured = copyBytes(item.bytes)
       let encoded: Uint8Array
       let node: CasNode
-      if (hashAgainstExpected(item.hash, captured) === item.hash) {
+      const cached = this.#cache.get(item.hash)
+      if (cached?.canonical === true && equalBytes(cached.encoded, captured)) {
+        // Full byte equality reuses validated structure only. The fenced persistence path
+        // below still rechecks the sweep epoch and requested partition independently.
+        encoded = cached.encoded
+        node = this.#nodeOf(cached)
+      } else if (hashAgainstExpected(item.hash, captured) === item.hash) {
         if (captured.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
         node = decodeCasNode(captured)
         if (!equalBytes(encodeCasNode(node.bytes, node.links), captured)) throw new Error('CAS_NODE_NOT_CANONICAL')
@@ -524,20 +714,16 @@ export class ContentAddressedStore {
       } else {
         throw new Error(`CAS_NODE_HASH_MISMATCH:${item.hash}`)
       }
-      toWrite.push({ key: this.#key(item.partition, item.hash), value: encoded })
       stagedMeta.push({ hash: item.hash, encoded, node, partition: item.partition })
     }
-    if (toWrite.length === 0) return 0
-    for (let i = 0; i < toWrite.length; i += 128) {
-      await writeBytesMany(this.#store, toWrite.slice(i, i + 128), { durability: 'relaxed' })
-    }
+    const written = await this.#persistNodes(stagedMeta, publication)
     for (const meta of stagedMeta) {
       const parts = this.#known.get(meta.hash) ?? new Set<CasPartition>()
       parts.add(meta.partition)
       this.#known.set(meta.hash, parts)
-      this.#touchCache(meta.hash, meta.encoded, meta.node, meta.partition)
+      this.#touchCache(meta.hash, meta.encoded, meta.node, meta.partition, true)
     }
-    return stagedMeta.length
+    return written
   }
 
   /** Fault a known-on-disk CAS node back into the synchronous RAM LRU (demand paging for >16 MiB DBs). */
@@ -709,14 +895,27 @@ export class ContentAddressedStore {
   }
 
   /** Pin a CAS root hash locally so mark-and-sweep GC preserves it and its transitive links. */
-  pin(hash: string): void {
+  async pin(hash: string): Promise<void> {
     assertHashHex(hash)
     this.#pinned.add(hash)
+    let pending = this.#pinOwners.get(hash)
+    if (pending === undefined) {
+      pending = this.retention.supported ? this.retention.createOwner({ label: 'pin', roots: [hash] }).then(result => result.owner) : Promise.resolve(null)
+      this.#pinOwners.set(hash, pending)
+    }
+    try { await pending } catch (error) {
+      if (this.#pinOwners.get(hash) === pending) { this.#pinOwners.delete(hash); this.#pinned.delete(hash) }
+      throw error
+    }
   }
 
-  /** Remove a local pin from a CAS root hash. */
-  unpin(hash: string): void {
+  /** Release only this store instance's pin; independent pins and durable owners remain live. */
+  async unpin(hash: string): Promise<void> {
+    const pending = this.#pinOwners.get(hash)
+    this.#pinOwners.delete(hash)
     this.#pinned.delete(hash)
+    const owner = await pending
+    if (owner != null) await this.retention.commit({ owners: [{ owner, release: true }] })
   }
 
   isPinned(hash: string): boolean {
@@ -780,83 +979,81 @@ export class ContentAddressedStore {
     return out
   }
 
-  /** Delete specific unpinned CAS nodes from a partition (used for lazy-bulk LRU cache eviction). */
-  async deleteNodes(hashes: Iterable<string>, partition: CasPartition): Promise<number> {
-    if (this.#inBatch) throw new Error('CAS_DELETE_DURING_BATCH')
-    await this.indexAll()
-    const toDrop: { readonly key: string; readonly hash: string }[] = []
-    for (const hash of hashes) {
-      if (!HEX32.test(hash) || this.#pinned.has(hash)) continue
-      const parts = this.#known.get(hash)
-      if (parts !== undefined && parts.has(partition)) {
-        toDrop.push({ key: this.#key(partition, hash), hash })
+  #forgetCollected(nodes: readonly CasRetentionNode[]): void {
+    for (const item of nodes) {
+      const parts = this.#known.get(item.hash)
+      if (parts !== undefined) {
+        parts.delete(item.partition)
+        if (parts.size === 0) this.#known.delete(item.hash)
+      }
+      const cached = this.#cache.get(item.hash)
+      if (cached !== undefined) {
+        cached.partitions.delete(item.partition)
+        if (cached.partitions.size === 0) this.#dropCached(item.hash)
       }
     }
-    if (toDrop.length === 0) return 0
-    let deleted = 0
-    for (let i = 0; i < toDrop.length; i += 32) {
-      const batch = toDrop.slice(i, i + 32)
-      await deleteBytesMany(this.#store, batch.map(b => b.key), { durability: 'relaxed' })
-      for (const item of batch) {
-        const parts = this.#known.get(item.hash)
-        if (parts !== undefined) {
-          parts.delete(partition)
-          if (parts.size === 0) this.#known.delete(item.hash)
-        }
-        const cached = this.#cache.get(item.hash)
-        if (cached !== undefined) {
-          cached.partitions.delete(partition)
-          if (cached.partitions.size === 0) this.#dropCached(item.hash)
-        }
-        deleted++
-      }
-    }
-    return deleted
   }
 
-  /** Exact local mark-and-sweep GC preserving everything reachable from rootHashes + pinned roots, deleting in yielding batches. */
+  /** Delete candidates only if no log, view, pin or unfinished publication retains their graph. */
+  async deleteNodes(hashes: Iterable<string>, partition: CasPartition): Promise<number> {
+    if (this.#inBatch) throw new Error('CAS_DELETE_DURING_BATCH')
+    const selected = new Set([...hashes].filter(hash => HEX32.test(hash)))
+    return (await this.#collect([], { hashes: selected, partition })).deleted
+  }
+
+  /** Collect unowned nodes across the whole shared namespace using an atomic mark/sweep fence. */
   async collectGarbage(rootHashes: Iterable<string>): Promise<{ readonly kept: number; readonly deleted: number }> {
     if (this.#inBatch) throw new Error('CAS_GC_DURING_BATCH')
+    return this.#collect([...rootHashes])
+  }
+
+  async #collect(extraRoots: readonly string[], selection?: { readonly hashes: ReadonlySet<string>; readonly partition: CasPartition }): Promise<{ readonly kept: number; readonly deleted: number }> {
+    // A read/put emulation would race another tab's publication. Retain bytes on incapable stores.
+    if (!this.retention.supported) return { kept: this.#known.size, deleted: 0 }
     if (this.#gcInProgress) throw new Error('CAS_GC_ALREADY_ACTIVE')
     this.#gcInProgress = true
+    let guard: string | null = null, deleted = 0, kept = 0
     try {
-      await this.indexAll()
-      const allRoots = new Set<string>(this.#pinned)
-      for (const h of rootHashes) allRoots.add(h)
-      const keep = await this.reachable(allRoots)
-      const toDelete: { readonly key: string; readonly hash: string; readonly partition: CasPartition }[] = []
-      for (const [hash, partitions] of [...this.#known.entries()]) {
-        if (keep.has(hash) || this.#pinned.has(hash)) continue
-        for (const partition of partitions) {
-          toDelete.push({ key: this.#key(partition, hash), hash, partition })
+      await Promise.all(this.#pinOwners.values())
+      guard = (await this.retention.createOwner({ label: 'collection', roots: [...new Set([...extraRoots, ...this.#pinned])] })).owner
+      for (let attempt = 0; attempt < 32; attempt++) {
+        const snapshot = await this.retention.snapshot()
+        this.#observeRevision(snapshot.revision)
+        if (snapshot.obsoleteOwners.length > 0) {
+          // Retired publication chunks cannot be resurrected; bounded pruning keeps catalogue
+          // scans proportional to active ownership, not the number of completed operations.
+          const pruned = await this.retention.prune(snapshot.revision, snapshot.obsoleteOwners.slice(0, 127))
+          if (pruned === null) continue
+          attempt--
+          continue
         }
+        this.#partial = true
+        await this.indexAll()
+        const keep = await this.reachable(snapshot.roots)
+        kept = keep.size
+        const candidates: CasRetentionNode[] = []
+        for (const [hash, partitions] of this.#known) {
+          if (keep.has(hash) || this.#pinned.has(hash) || this.#staged.has(hash)) continue
+          if (selection !== undefined && !selection.hashes.has(hash)) continue
+          for (const partition of partitions) if (selection === undefined || selection.partition === partition) candidates.push({ hash, partition })
+        }
+        let revision = snapshot.revision, retry = false
+        for (let offset = 0; offset < candidates.length; offset += 127) {
+          const chunk = candidates.slice(offset, offset + 127)
+          const next = await this.retention.sweep(revision, chunk, { durability: 'relaxed' })
+          if (next === null) { retry = true; break }
+          this.#sweepEpoch = next.sweep
+          this.#forgetCollected(chunk)
+          deleted += chunk.length
+          revision = next
+        }
+        if (!retry) return { kept, deleted }
       }
-      let deleted = 0
-      for (let i = 0; i < toDelete.length; i += 32) {
-        const batch = toDelete.slice(i, i + 32).filter(item => !this.#pinned.has(item.hash) && !this.#staged.has(item.hash))
-        if (batch.length > 0) {
-          await deleteBytesMany(this.#store, batch.map(b => b.key), { durability: 'relaxed' })
-          for (const item of batch) {
-            const parts = this.#known.get(item.hash)
-            if (parts !== undefined) {
-              parts.delete(item.partition)
-              if (parts.size === 0) this.#known.delete(item.hash)
-            }
-            const cached = this.#cache.get(item.hash)
-            if (cached !== undefined) {
-              cached.partitions.delete(item.partition)
-              if (cached.partitions.size === 0) this.#dropCached(item.hash)
-            }
-            deleted++
-          }
-        }
-        if (i + 32 < toDelete.length) {
-          await new Promise<void>(resolve => setTimeout(resolve, 0))
-        }
-      }
-      return { kept: keep.size, deleted }
+      // Some garbage may remain under sustained contention; every completed deletion was fenced.
+      return { kept, deleted }
     } finally {
-      this.#gcInProgress = false
+      try { if (guard !== null) await this.retention.commit({ owners: [{ owner: guard, release: true }] }) }
+      finally { this.#gcInProgress = false }
     }
   }
 

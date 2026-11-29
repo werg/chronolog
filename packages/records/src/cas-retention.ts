@@ -225,6 +225,7 @@ export class CasRetention {
   }
   async #tryCommit(revision: CasRetentionRevision, update: Required<CasRetentionUpdate>, options?: BytesStoreWriteOptions): Promise<CasRetentionRevision | null> {
     const expected = revisionBytes(revision), next = nextRevision(revision, false)
+    let mutations: BytesStoreMutation[]
     try {
       if (revision.revision === 0n) await this.#assertEmptyUninitialized()
       const read = new Map<string, CasRetentionOwner | null>(), changed = new Map<string, CasRetentionOwner | null>()
@@ -267,15 +268,17 @@ export class CasRetention {
         if (owner === null || owner.released) throw new Error('CAS_RETENTION_OWNER_RELEASED')
         if (owner.parent !== null && (await getPrior(owner.parent))?.released !== false) throw new Error('CAS_RETENTION_OWNER_RELEASED')
       }
-      const mutations: BytesStoreMutation[] = [...update.writes,
+      mutations = [...update.writes,
         ...[...changed].map(([name, owner]) => ({ key: this.#ownerKey(name), value: owner === null ? null : encodeOwner(owner) })),
         { key: this.#revisionKey, value: revisionBytes(next) }]
-      const written = await this.#store.conditionalBatch!({ key: this.#revisionKey, expected }, mutations, options)
-      return written ? next : null
     } catch (error) {
       if (!equalRevision(revision, await this.revision())) return null
       throw error
     }
+    // A thrown acknowledgement may follow a committed transaction. Never mistake that for
+    // a false comparison or allocate a second owner while the first one remains live.
+    const written = await this.#store.conditionalBatch!({ key: this.#revisionKey, expected }, mutations, options)
+    return written ? next : null
   }
   /** Convenience retry for fixed writes/root changes; CAS write preparation uses tryCommit. */
   async commit(update: CasRetentionUpdate, options?: BytesStoreWriteOptions): Promise<CasRetentionRevision> {
@@ -324,13 +327,13 @@ export class CasRetention {
         writes.push({ key: this.#ownerKey(name), value: null })
       }
       if (writes.length === 0) return equalRevision(revision, await this.revision()) ? revision : null
-      const next = nextRevision(revision, false)
-      writes.push({ key: this.#revisionKey, value: revisionBytes(next) })
-      return await this.#store.conditionalBatch!({ key: this.#revisionKey, expected }, writes, options) ? next : null
     } catch (error) {
       if (!equalRevision(revision, await this.revision())) return null
       throw error
     }
+    const next = nextRevision(revision, false)
+    writes.push({ key: this.#revisionKey, value: revisionBytes(next) })
+    return await this.#store.conditionalBatch!({ key: this.#revisionKey, expected }, writes, options) ? next : null
   }
   /** Delete only CAS keys and advance the sweep epoch, fenced by the mark snapshot's revision. */
   async sweep(revision: CasRetentionRevision, nodes: readonly CasRetentionNode[], options?: BytesStoreWriteOptions): Promise<CasRetentionRevision | null> {

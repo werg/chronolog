@@ -57,6 +57,7 @@ it.each([
   const query = vi.spyOn(TopicKernel.prototype, 'query')
   const captured = await session.readView()
   const secondHolder = await session.readView()
+  const sqlBranch = await session.forkSql('slot')
   try {
     expect(await captured.query('slot')).toEqual([['first']])
     const kernel = query.mock.contexts.at(-1) as TopicKernel
@@ -94,6 +95,9 @@ it.each([
 
     secondHolder.release()
     await session.collectGarbage()
+    expect(sqlBranch.query('SELECT value FROM slot').rows).toEqual([['first']])
+    sqlBranch.close()
+    await session.collectGarbage()
     expect(await session.cas.get(executionHash)).toBeNull()
     expect(await session.cas.get(sqlRoot)).toBeNull()
     expect(await session.opOutcome(first.id)).toBe('rejected')
@@ -101,5 +105,6 @@ it.each([
   } finally {
     captured.release()
     secondHolder.release()
+    sqlBranch.close()
   }
 })

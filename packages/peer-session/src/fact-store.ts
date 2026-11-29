@@ -1301,7 +1301,7 @@ export class FactStore {
    * (signature + id) before they count; envelopes are queued for decryption; retention receipts
    * from non-members are ignored; evidence is stored for the history policy to judge.
    */
-  async ingest(facts: SessionFacts, source: string | undefined, isMember: (publicKey: string) => boolean): Promise<FactIngestResult> {
+  async ingest(facts: SessionFacts, source: string | undefined, isMember: (publicKey: string) => boolean, beforePersist?: () => void): Promise<FactIngestResult> {
     const storeBatch: BytesStoreEntry[] = []
     const stagedPublicOps: { readonly opId: string; readonly entry: StoredPublicOp }[] = []
     const seenNewPublic = new Set<string>()
@@ -1381,6 +1381,7 @@ export class FactStore {
       storeBatch.push({ key: `${this.#prefix}/evidence/${key}`, value: encodeRecord(ev) })
     }
 
+    if (storeBatch.length > 0) beforePersist?.()
     for (let i = 0; i < storeBatch.length; i += 128) {
       await writeBytesMany(this.#store, storeBatch.slice(i, i + 128), { durability: 'relaxed' })
     }

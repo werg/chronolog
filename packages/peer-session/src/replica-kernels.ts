@@ -77,6 +77,7 @@ export class ReplicaKernels {
   /** Roots captured by read views survive rewinds that replace snapshots inside the same kernel. */
   readonly #viewRoots = new Map<string, number>()
   readonly #retired = new Set<TopicKernel>()
+  readonly #retirements = new Set<Promise<void>>()
   /** Public-op evaluations shared by every kernel of this replica (one QuickJS evaluation per public op and pre-state). */
   readonly #publicEvaluations = createPublicEvaluationStore()
 
@@ -138,7 +139,7 @@ export class ReplicaKernels {
 
   /** Swap the control kernel (a settled control bundle's verifier); private full replicas only. */
   replaceControl(next: TopicKernel): void {
-    if (this.#control === null) { next.dispose(); return }
+    if (this.#control === null) { this.#dispose(next); return }
     if (next !== this.#control) this.#retire(this.#control)
     this.#control = next
   }
@@ -175,13 +176,24 @@ export class ReplicaKernels {
       const left = (this.#pins.get(kernel) ?? 1) - 1
       if (left > 0) { this.#pins.set(kernel, left); return }
       this.#pins.delete(kernel)
-      if (this.#retired.delete(kernel)) kernel.dispose()
+      if (this.#retired.delete(kernel)) this.#dispose(kernel)
     }
   }
 
   #retire(kernel: TopicKernel): void {
     if (this.#pins.has(kernel)) this.#retired.add(kernel)
-    else kernel.dispose()
+    else this.#dispose(kernel)
+  }
+
+  #dispose(kernel: TopicKernel): void {
+    kernel.dispose()
+    const pending = kernel.retentionSettled
+    this.#retirements.add(pending)
+    void pending.finally(() => this.#retirements.delete(pending))
+  }
+
+  get retentionSettled(): Promise<void> {
+    return Promise.all([...this.#retirements, ...this.all().map(kernel => kernel.retentionSettled), ...[...this.#retired].map(kernel => kernel.retentionSettled)]).then(() => undefined)
   }
 
   /** The one lazy SQLite-CAS driver load (a failed load is retried on the next call). */
@@ -296,7 +308,7 @@ export class ReplicaKernels {
     if (d.facts.evidenceCount > 0 || d.admission.pinnedFrontier !== null) {
       await this.ensureSqlite()
       if (this.#probe !== null && this.#driver !== undefined && !this.#probeHasSqlite) {
-        this.#probe.dispose()
+        this.#dispose(this.#probe)
         this.#probe = null
       }
       if (this.#probe === null) {
@@ -334,7 +346,7 @@ export class ReplicaKernels {
   }
 
   dispose(): void {
-    for (const kernel of [...this.all(), ...this.#retired]) kernel.dispose()
+    for (const kernel of [...this.all(), ...this.#retired]) this.#dispose(kernel)
     this.#retired.clear()
     this.#pins.clear()
     this.#viewRoots.clear()

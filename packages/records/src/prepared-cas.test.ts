@@ -35,12 +35,12 @@ describe('prepared canonical CAS nodes', () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
     const prepared = prepareCasNode(utf8('same canonical bytes'))
-    cas.beginBatch()
+    const batch = cas.beginBatch()
     await cas.putPrepared(prepared, 'private', { staged: true })
     expect(cas.getSync(prepared.hash, 'public')).toBeNull()
     expect(await store.keys('cas/')).toEqual([])
     await cas.putPrepared(prepared, 'public')
-    cas.rollbackBatch()
+    cas.rollbackBatch(batch)
     const reopened = new ContentAddressedStore({ store })
     await reopened.preload()
     expect(reopened.getSync(prepared.hash, 'public')?.bytes).toEqual(utf8('same canonical bytes'))
@@ -65,15 +65,15 @@ describe('prepared canonical CAS nodes', () => {
       putMany: async entries => { await pauseFirstWrite(); await store.putMany(entries) },
     } })
     const prepared = prepareCasNode(utf8('shared between concurrent batches'))
-    cas.beginBatch()
-    cas.beginBatch()
+    const firstBatch = cas.beginBatch()
+    const secondBatch = cas.beginBatch()
     await cas.putPrepared(prepared, 'private', { staged: true })
-    const firstFlush = cas.flushBatch()
+    const firstFlush = cas.flushBatch(firstBatch)
     await flushing
     await cas.putPrepared(prepared, 'public', { staged: true })
     resume()
     await firstFlush
-    await cas.flushBatch()
+    await cas.flushBatch(secondBatch)
     const reopened = new ContentAddressedStore({ store })
     expect((await reopened.get(prepared.hash, 'private'))?.bytes).toEqual(utf8('shared between concurrent batches'))
     expect((await reopened.get(prepared.hash, 'public'))?.bytes).toEqual(utf8('shared between concurrent batches'))
@@ -87,11 +87,11 @@ describe('prepared canonical CAS nodes', () => {
       put: async (key, bytes) => { await store.put(key, bytes); bytes.fill(0) },
       putMany: async entries => { await store.putMany(entries); for (const entry of entries) entry.value.fill(0) },
     } })
-    if (staged) cas.beginBatch()
+    const batch = staged ? cas.beginBatch() : undefined
     await cas.putPrepared(prepared, 'public', { staged })
-    if (staged) {
+    if (batch !== undefined) {
       await cas.putPrepared(prepareCasNode(utf8('another node exercises putMany')), 'public', { staged: true })
-      await cas.flushBatch()
+      await cas.flushBatch(batch)
     }
     expect(hashCasNode((await cas.getRaw(prepared.hash, 'public'))!)).toBe(prepared.hash)
     const other = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -125,9 +125,9 @@ describe('memoized shared-value writes', () => {
     await expect(putSharedValue(first, sharedRef(ref), 'public')).rejects.toThrow('SHARED_VALUE_MISSING_DEPENDENCY')
     const store = new MemoryBytesStore()
     const second = new ContentAddressedStore({ store })
-    second.beginBatch()
+    const batch = second.beginBatch()
     expect(await putSharedValue(second, value, 'private', { staged: true })).toBe(ref)
-    second.rollbackBatch()
+    second.rollbackBatch(batch)
     expect(await store.keys('cas/')).toEqual([])
     expect(await putSharedValue(second, value, 'public')).toBe(ref)
     const reopened = new ContentAddressedStore({ store })

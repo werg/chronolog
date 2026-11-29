@@ -1,5 +1,6 @@
 import {
   ContentAddressedStore,
+  casRetentionOwner,
   blobDagIndex,
   computeBlobDagHash,
   computeCasHash,
@@ -11,6 +12,9 @@ import {
   verifyBlobDagIndex,
   type BlobDagLeaf,
   type BytesStore,
+  type BytesStoreMutation,
+  type CasPublication,
+  type CasRetentionUpdate,
 } from '@chronolog/records'
 import { EPOCH_PAYLOAD_SALT_BYTES, encryptEpochPayload, decryptEpochPayload, type EncryptedEpochPayload } from '@chronolog/crypto'
 import { bytesToHex, concatBytes, equalBytes, sha256, utf8 } from '@chronolog/canonical'
@@ -199,12 +203,16 @@ interface CacheEntry {
   lastAccessMs: number
   pinned: boolean
   readonly reference?: ContentReference
+  readonly retentionOwner?: string
 }
+interface CacheLease { readonly kind: 'public' | 'private'; readonly key: string; readonly owner: string | null }
+const CONTENT_RETENTION_RETRIES = 32
 
 /** Durable unified CAS-backed content (public chronolog-blob/v1 + epoch-encrypted chronolog-enc-blob/v1). */
 export class ApplicationContent {
   readonly #sources = new Map<string, ContentSource>()
   readonly #reads = new Map<string, Set<AbortController>>()
+  readonly #readHolds = new Set<CasPublication>()
   readonly #lifetime = new AbortController()
   readonly #prefix: string
   readonly #cas: ContentAddressedStore
@@ -216,7 +224,6 @@ export class ApplicationContent {
     readonly storageId: string
     readonly maxCacheBytes?: number
   }
-  #cacheIndex: Map<string, CacheEntry> | null = null
   /** Last validated manifest per id, keyed by its exact stored bytes so a changed record is revalidated. */
   readonly #manifests = new Map<string, { readonly raw: Uint8Array; readonly manifest: ContentManifest }>()
   #tail: Promise<unknown> = Promise.resolve()
@@ -239,8 +246,71 @@ export class ApplicationContent {
   #cacheEntryKey(kind: 'public' | 'private', key: string): string {
     return `${this.#prefix}/cache-entry/${kind}/${key}`
   }
+  #cacheSlotKey(kind: 'public' | 'private', key: string): string {
+    return `${this.#prefix}/cache-owner/${kind}/${key}`
+  }
+  #slotOwner(raw: Uint8Array | null): string | null {
+    if (raw === null || raw.length === 0) return null
+    const slot = decodeRecord<{ readonly owner: string }>(raw)
+    check(typeof slot.owner === 'string' && /^@[0-9a-f]{16}\//u.test(slot.owner), 'CONTENT_CACHE_INVALID')
+    return slot.owner
+  }
+  /** A durable generation shared by this log's cache readers, retired atomically by discard. */
+  async #cacheLease(kind: 'public' | 'private', key: string): Promise<CacheLease> {
+    if (!this.#cas.retention.supported) return { kind, key, owner: null }
+    for (let attempt = 0; attempt < CONTENT_RETENTION_RETRIES; attempt++) {
+      this.#reader()
+      const revision = await this.#cas.retention.revision()
+      const prior = this.#slotOwner(await this.#options.store.get(this.#cacheSlotKey(kind, key)))
+      if (prior !== null) return { kind, key, owner: prior }
+      const owner = casRetentionOwner(revision, `${this.#prefix}/${kind}/${key}`)
+      const committed = await this.#cas.retention.tryCommit(revision, {
+        owners: [{ owner, create: true, roots: [] }],
+        writes: [{ key: this.#cacheSlotKey(kind, key), value: encodeRecord({ owner }) }],
+      })
+      if (committed !== null) return { kind, key, owner }
+    }
+    throw new Error('CONTENT_CACHE_CONTENTION')
+  }
+  /** Check the exact cache generation at the same catalogue revision as its publication. */
+  async #commitCache(lease: CacheLease, prepare: () => Promise<readonly BytesStoreMutation[]>, publication?: CasPublication): Promise<void> {
+    for (let attempt = 0; attempt < CONTENT_RETENTION_RETRIES; attempt++) {
+      this.#reader()
+      const revision = this.#cas.retention.supported ? await this.#cas.retention.revision() : undefined
+      if (lease.owner !== null) {
+        const current = this.#slotOwner(await this.#options.store.get(this.#cacheSlotKey(lease.kind, lease.key)))
+        check(current === lease.owner, 'CONTENT_DISCARDED')
+      }
+      const writes = await prepare()
+      const update: CasRetentionUpdate = { writes, ...(lease.owner === null ? {} : {
+        owners: [{ owner: lease.owner, roots: [lease.key] }], requireActive: [lease.owner],
+      }) }
+      if (publication !== undefined) {
+        if (await publication.finish(update, revision === undefined ? undefined : { revision })) return
+      } else if (revision !== undefined) {
+        if (await this.#cas.retention.tryCommit(revision, update) !== null) return
+      } else {
+        for (const write of writes) {
+          if (write.value === null) await this.#remove(write.key)
+          else await this.#options.store.put(write.key, write.value)
+        }
+        return
+      }
+    }
+    throw new Error('CONTENT_CACHE_CONTENTION')
+  }
+  async #cacheWrites(lease: CacheLease, bytes: number, reference?: ContentReference, pinned?: boolean): Promise<readonly BytesStoreMutation[]> {
+    const key = this.#cacheEntryKey(lease.kind, lease.key)
+    const raw = await this.#options.store.get(key)
+    const prior = raw === null || raw.length === 0 ? undefined : decodeRecord<CacheEntry>(raw)
+    const entry: CacheEntry = {
+      kind: lease.kind, key: lease.key, bytes, lastAccessMs: Date.now(), pinned: pinned ?? prior?.pinned ?? false,
+      ...(reference === undefined ? prior?.reference === undefined ? {} : { reference: prior.reference } : { reference }),
+      ...(lease.owner === null ? {} : { retentionOwner: lease.owner }),
+    }
+    return [{ key, value: encodeRecord(entry) }]
+  }
   async #loadCacheIndex(): Promise<Map<string, CacheEntry>> {
-    if (this.#cacheIndex !== null) return this.#cacheIndex
     const map = new Map<string, CacheEntry>()
     const entryPrefix = `${this.#prefix}/cache-entry/`
     const ingest = (entry: { readonly key: string; readonly value: Uint8Array }): void => {
@@ -259,31 +329,40 @@ export class ApplicationContent {
     } else if (this.#options.store.entries !== undefined) {
       for (const entry of await this.#options.store.entries()) ingest(entry)
     }
-    this.#cacheIndex = map
     return map
   }
-  async #saveCacheEntry(entry: CacheEntry): Promise<void> {
-    await this.#options.store.put(this.#cacheEntryKey(entry.kind, entry.key), encodeRecord(entry), { durability: 'relaxed' })
-  }
-  async #touchCacheEntry(kind: 'public' | 'private', key: string, bytes: number, reference?: ContentReference): Promise<void> {
-    const map = await this.#loadCacheIndex()
-    const id = `${kind}:${key}`
-    const prev = map.get(id)
-    const next: CacheEntry = {
-      kind,
-      key,
-      bytes,
-      lastAccessMs: Date.now(),
-      pinned: prev?.pinned ?? false,
-      ...(reference !== undefined ? { reference } : prev?.reference !== undefined ? { reference: prev.reference } : {}),
+  async #dropCacheEntry(kind: 'public' | 'private', key: string, writes: readonly BytesStoreMutation[] = [], options: { readonly onlyIfUncached?: boolean } = {}): Promise<void> {
+    const changes = [...writes, { key: this.#cacheEntryKey(kind, key), value: null }, { key: this.#cacheSlotKey(kind, key), value: null }]
+    if (!this.#cas.retention.supported) {
+      if (options.onlyIfUncached === true && (await this.#options.store.get(this.#cacheEntryKey(kind, key)))?.length) return
+      for (const change of changes) {
+        if (change.value === null) await this.#remove(change.key)
+        else await this.#options.store.put(change.key, change.value)
+      }
+      return
     }
-    map.set(id, next)
-    await this.#saveCacheEntry(next)
+    for (let attempt = 0; attempt < CONTENT_RETENTION_RETRIES; attempt++) {
+      const revision = await this.#cas.retention.revision()
+      if (options.onlyIfUncached === true && (await this.#options.store.get(this.#cacheEntryKey(kind, key)))?.length) return
+      const owner = this.#slotOwner(await this.#options.store.get(this.#cacheSlotKey(kind, key)))
+      if (await this.#cas.retention.tryCommit(revision, {
+        owners: owner === null ? [] : [{ owner, release: true }], writes: changes,
+      }) !== null) return
+    }
+    throw new Error('CONTENT_CACHE_CONTENTION')
   }
-  async #dropCacheEntry(kind: 'public' | 'private', key: string): Promise<void> {
-    const map = await this.#loadCacheIndex()
-    if (map.delete(`${kind}:${key}`)) {
-      await this.#remove(this.#cacheEntryKey(kind, key))
+  async #pruneEmptyCacheSlots(): Promise<void> {
+    if (!this.#cas.retention.supported) return
+    const prefix = `${this.#prefix}/cache-owner/`, keys: string[] = []
+    if (this.#options.store.keys !== undefined) keys.push(...await this.#options.store.keys(prefix))
+    else if (this.#options.store.iteratePrefix !== undefined) {
+      for await (const entry of this.#options.store.iteratePrefix(prefix)) keys.push(entry.key)
+    } else if (this.#options.store.entries !== undefined) {
+      for (const entry of await this.#options.store.entries()) if (entry.key.startsWith(prefix)) keys.push(entry.key)
+    }
+    for (const slot of keys) {
+      const [kind, key] = slot.slice(prefix.length).split('/')
+      if ((kind === 'private' || kind === 'public') && digest(key)) await this.#dropCacheEntry(kind, key, [], { onlyIfUncached: true })
     }
   }
   #cacheIdOf(target: BlobReference | string): { readonly kind: 'public' | 'private'; readonly key: string } {
@@ -330,11 +409,22 @@ export class ApplicationContent {
     signal.throwIfAborted()
     return { signal, release: () => { reads.delete(controller); if (reads.size === 0) this.#reads.delete(key) } }
   }
-  #readScope(reference: ContentReference, options: ContentOptions): { signal: AbortSignal; release(): void } {
-    return this.#scopeKey(reference.id, options)
+  async #retainedScope(key: string, root: string, options: ContentOptions): Promise<{ signal: AbortSignal; release(): Promise<void> }> {
+    const scope = this.#scopeKey(key, options)
+    let hold: CasPublication | undefined
+    try {
+      hold = await this.#cas.beginPublication([root])
+      scope.signal.throwIfAborted()
+      const retained = hold
+      this.#readHolds.add(retained)
+      return { signal: scope.signal, release: async () => { scope.release(); await retained.abort(); this.#readHolds.delete(retained) } }
+    } catch (error) { scope.release(); await hold?.abort(); throw error }
   }
-  #blobScope(hash: string, options: ContentOptions): { signal: AbortSignal; release(): void } {
-    return this.#scopeKey(`blob:${hash}`, options)
+  #readScope(reference: ContentReference, options: ContentOptions): Promise<{ signal: AbortSignal; release(): Promise<void> }> {
+    return this.#retainedScope(reference.id, reference.id, options)
+  }
+  #blobScope(hash: string, options: ContentOptions): Promise<{ signal: AbortSignal; release(): Promise<void> }> {
+    return this.#retainedScope(`blob:${hash}`, hash, options)
   }
   attachSource(id: string, source: ContentSource): () => void {
     this.#lifetime.signal.throwIfAborted()
@@ -398,27 +488,37 @@ export class ApplicationContent {
         if (stage.committed !== null) return structuredClone(stage.committed)
         const chunks: { hash: string; bytes: number }[] = []
         const epochKey = this.#options.authority.epochKey(stage.reference.epoch); check(epochKey !== null, 'CONTENT_KEY_MISSING')
-        for (let index = 0; index < count; index++) {
-          const bytes = await this.#options.store.get(`${key}/chunk/${index}`); check(bytes !== null, 'CONTENT_INCOMPLETE')
-          const plainBytes = Math.min(CONTENT_CHUNK_BYTES, stage.reference.bytes - index * CONTENT_CHUNK_BYTES)
-          await decryptEpochPayload(epochKey, envelope(bytes, stage.reference.epoch, plainBytes), encodeRecord([this.#prefix, id, index]))
-          const hash = await this.#cas.put(bytes, [], 'public', { cache: false })
-          chunks.push({ hash, bytes: bytes.length })
-        }
-        const manifest: ContentManifest = { stageId: id, reference: stage.reference, chunks }
-        const encCas = encodeContentManifest(manifest)
-        const reference: ContentReference = { ...stage.reference, id: await this.#cas.put(encCas.bytes, encCas.links, 'public') }
-        await this.#options.store.put(`${this.#prefix}/manifest/${reference.id}`, encodeRecord(manifest))
-        await this.#options.store.put(key, encodeRecord({ ...stage, committed: reference }))
-        await this.#touchCacheEntry('private', reference.id, reference.bytes, reference)
-        return reference
+        const publication = await this.#cas.beginPublication()
+        try {
+          for (let index = 0; index < count; index++) {
+            const bytes = await this.#options.store.get(`${key}/chunk/${index}`); check(bytes !== null, 'CONTENT_INCOMPLETE')
+            const plainBytes = Math.min(CONTENT_CHUNK_BYTES, stage.reference.bytes - index * CONTENT_CHUNK_BYTES)
+            await decryptEpochPayload(epochKey, envelope(bytes, stage.reference.epoch, plainBytes), encodeRecord([this.#prefix, id, index]))
+            const hash = await publication.cas.put(bytes, [], 'public', { cache: false })
+            chunks.push({ hash, bytes: bytes.length })
+          }
+          const manifest: ContentManifest = { stageId: id, reference: stage.reference, chunks }
+          const encCas = encodeContentManifest(manifest)
+          const reference: ContentReference = { ...stage.reference, id: await publication.cas.put(encCas.bytes, encCas.links, 'public') }
+          const lease = await this.#cacheLease('private', reference.id)
+          await this.#commitCache(lease, async () => {
+            const latest = await readStage()
+            check(latest.committed === null || equalRecord(latest.committed, reference), 'CONTENT_STAGE_INVALID')
+            return [...await this.#cacheWrites(lease, reference.bytes, reference),
+              { key: `${this.#prefix}/manifest/${reference.id}`, value: encodeRecord(manifest) },
+              { key, value: encodeRecord({ ...latest, committed: reference }) }]
+          }, publication)
+          return reference
+        } finally { await publication.abort() }
       }),
       discard: () => this.#serial(async () => {
         const raw = await this.#options.store.get(key)
         if (raw === null) return
         const stage = decodeRecord<Stage>(raw)
         // Persist the fence first, even on stores without a delete capability.
-        await this.#options.store.put(key, encodeRecord({ ...stage, discarded: true }))
+        const value = encodeRecord({ ...stage, discarded: true })
+        if (this.#cas.retention.supported) await this.#cas.retention.commit({ writes: [{ key, value }] })
+        else await this.#options.store.put(key, value)
         for (let index = 0; index < count; index++) await this.#remove(`${key}/chunk/${index}`)
       }),
     }
@@ -435,7 +535,7 @@ export class ApplicationContent {
     this.#manifests.delete(id); this.#manifests.set(id, { raw, manifest })
     while (this.#manifests.size > 64) this.#manifests.delete(this.#manifests.keys().next().value!)
   }
-  async #manifest(reference: ContentReference, signal: AbortSignal, localOnly = false): Promise<ContentManifest | null> {
+  async #manifest(reference: ContentReference, signal: AbortSignal, localOnly = false, lease?: CacheLease): Promise<ContentManifest | null> {
     signal.throwIfAborted(); this.#reader()
     const raw = await awaitOwnedTask(signal, () => this.#options.store.get(`${this.#prefix}/manifest/${reference.id}`))
     if (raw !== null && raw.length > 0) {
@@ -473,9 +573,17 @@ export class ApplicationContent {
         await this.#validateManifest(manifest, reference)
         await this.#serial(async () => {
           signal.throwIfAborted(); this.#reader()
+          check(lease !== undefined, 'CONTENT_CACHE_INVALID')
           const encoded = encodeContentManifest(manifest)
-          await this.#cas.putVerified(reference.id, encoded.bytes, encoded.links, 'public')
-          await this.#options.store.put(`${this.#prefix}/manifest/${reference.id}`, encodeRecord(manifest))
+          const publication = await this.#cas.beginPublication()
+          try {
+            await publication.cas.putVerified(reference.id, encoded.bytes, encoded.links, 'public')
+            await this.#commitCache(lease, async () => {
+              signal.throwIfAborted()
+              return [...await this.#cacheWrites(lease, reference.bytes, reference),
+                { key: `${this.#prefix}/manifest/${reference.id}`, value: encodeRecord(manifest) }]
+            }, publication)
+          } finally { await publication.abort() }
         })
         return manifest
       } catch (error) { signal.throwIfAborted(); failure = error }
@@ -495,19 +603,23 @@ export class ApplicationContent {
     return storedNode.bytes
   }
   /** Verify a remote chunk exactly once (envelope shape, then one hash inside the CAS write) and persist it. */
-  async #acceptChunk(reference: ContentReference, manifest: ContentManifest, index: number, bytes: Uint8Array, signal: AbortSignal): Promise<Uint8Array> {
+  async #acceptChunk(reference: ContentReference, manifest: ContentManifest, index: number, bytes: Uint8Array, signal: AbortSignal, lease: CacheLease): Promise<Uint8Array> {
     const descriptor = manifest.chunks[index]; check(descriptor !== undefined, 'CONTENT_CHUNK_INDEX_INVALID')
     check(bytes instanceof Uint8Array && bytes.length === descriptor.bytes, 'CONTENT_CHUNK_INVALID')
     envelope(bytes, reference.epoch, plainBytesAt(reference, index))
     await this.#serial(async () => {
       signal.throwIfAborted(); this.#reader()
-      try { await this.#cas.putVerified(descriptor.hash, bytes, [], 'public', { cache: false }) }
-      catch (error) { throw error instanceof Error && error.message === 'CAS_HASH_MISMATCH' ? new Error('CONTENT_CHUNK_INVALID') : error }
+      const publication = await this.#cas.beginPublication()
+      try {
+        await publication.cas.putVerified(descriptor.hash, bytes, [], 'public', { cache: false })
+        await this.#commitCache(lease, async () => { signal.throwIfAborted(); return [] }, publication)
+      } catch (error) { throw error instanceof Error && error.message === 'CAS_HASH_MISMATCH' ? new Error('CONTENT_CHUNK_INVALID') : error }
+      finally { await publication.abort() }
     })
     return bytes
   }
   /** In-order chunk reader: local chunks directly, remote ones through one windowed multi-source puller. */
-  #chunkReader(reference: ContentReference, manifest: ContentManifest, signal: AbortSignal, eager = false): ChunkReader {
+  #chunkReader(reference: ContentReference, manifest: ContentManifest, signal: AbortSignal, lease: CacheLease, eager = false): ChunkReader {
     let puller: ChunkPuller | undefined
     return {
       next: async index => {
@@ -521,7 +633,7 @@ export class ApplicationContent {
           puller = new ChunkPuller({
             count: manifest.chunks.length, start: index, sources, signal, missing: 'CONTENT_CHUNK_MISSING',
             local: (i, s) => this.#localChunk(reference, manifest, i, s),
-            accept: (i, bytes, s) => this.#acceptChunk(reference, manifest, i, bytes, s),
+            accept: (i, bytes, s) => this.#acceptChunk(reference, manifest, i, bytes, s, lease),
             windowChunks: CONTENT_FETCH_WINDOW_BYTES / CONTENT_CHUNK_BYTES,
             // Streaming reads slow-start so an early stop pulls about what was read; retention wants it all.
             ...(eager ? { initialWindow: CONTENT_FETCH_WINDOW_BYTES / CONTENT_CHUNK_BYTES } : {}),
@@ -533,18 +645,20 @@ export class ApplicationContent {
     }
   }
   async *#read(input: ContentReference, options: ContentOptions = {}): AsyncIterable<Uint8Array> {
-    const reference = this.#reference(input), scope = this.#readScope(reference, options)
+    const reference = this.#reference(input), scope = await this.#readScope(reference, options)
     let chunks: ChunkReader | undefined
     try {
-      const manifest = await this.#manifest(reference, scope.signal); check(manifest !== null, 'CONTENT_MANIFEST_MISSING')
+      const lease = await this.#cacheLease('private', reference.id)
+      const manifest = await this.#manifest(reference, scope.signal, false, lease); check(manifest !== null, 'CONTENT_MANIFEST_MISSING')
       const key = this.#readEpochKey(reference); check(key !== null, 'CONTENT_KEY_MISSING')
-      chunks = this.#chunkReader(reference, manifest, scope.signal)
+      await this.#commitCache(lease, () => this.#cacheWrites(lease, reference.bytes, reference))
+      chunks = this.#chunkReader(reference, manifest, scope.signal, lease)
       for (let index = 0; index < manifest.chunks.length; index++) {
         const bytes = await chunks.next(index)
         const plaintext = await decryptEpochPayload(key, envelope(bytes, reference.epoch, plainBytesAt(reference, index)), encodeRecord([`content/${reference.applicationId}`, manifest.stageId, index]))
         scope.signal.throwIfAborted(); this.#reader(); yield plaintext
       }
-    } finally { chunks?.close(); scope.release() }
+    } finally { chunks?.close(); await scope.release() }
   }
   async #receipt(reference: ContentReference, signal: AbortSignal): Promise<ContentRetention> {
     const receipt = await signRecord('content-retention', { reference, peer: this.#options.identity.publicKey, storageId: this.#options.storageId }, this.#options.identity)
@@ -552,13 +666,15 @@ export class ApplicationContent {
   }
   /** Transfer/check the entire encrypted object before claiming local retention. */
   async retain(input: ContentReference, options: ContentOptions = {}): Promise<ContentRetention> {
-    const reference = this.#reference(input), scope = this.#readScope(reference, options)
+    const reference = this.#reference(input), scope = await this.#readScope(reference, options)
     try {
-      const manifest = await this.#manifest(reference, scope.signal); check(manifest !== null, 'CONTENT_MANIFEST_MISSING')
-      const chunks = this.#chunkReader(reference, manifest, scope.signal, true)
+      const lease = await this.#cacheLease('private', reference.id)
+      const manifest = await this.#manifest(reference, scope.signal, false, lease); check(manifest !== null, 'CONTENT_MANIFEST_MISSING')
+      await this.#commitCache(lease, () => this.#cacheWrites(lease, reference.bytes, reference))
+      const chunks = this.#chunkReader(reference, manifest, scope.signal, lease, true)
       try { for (let index = 0; index < manifest.chunks.length; index++) await chunks.next(index) } finally { chunks.close() }
       return await this.#receipt(reference, scope.signal)
-    } finally { scope.release() }
+    } finally { await scope.release() }
   }
   async verifyRetention(input: ContentReference, receipt: ContentRetention, expectedPeer?: string): Promise<void> {
     const reference = this.#reference(input)
@@ -568,7 +684,7 @@ export class ApplicationContent {
   }
   /** Ask attached sources to retain the object; these signed availability facts are not finality. */
   async retention(input: ContentReference, options: ContentOptions = {}): Promise<readonly ContentRetention[]> {
-    const reference = this.#reference(input), scope = this.#readScope(reference, options)
+    const reference = this.#reference(input), scope = await this.#readScope(reference, options)
     try {
       const receipts = new Map((await this.retained(reference)).map(receipt => [receipt.signer, receipt]))
       for (const source of [...this.#sources.values()]) {
@@ -588,7 +704,7 @@ export class ApplicationContent {
       }
       scope.signal.throwIfAborted()
       return await this.retained(reference)
-    } finally { scope.release() }
+    } finally { await scope.release() }
   }
   async retained(input: ContentReference): Promise<readonly ContentRetention[]> {
     this.#reader(); const reference = this.#reference(input)
@@ -607,14 +723,14 @@ export class ApplicationContent {
     for (const read of this.#reads.get(reference.id) ?? []) read.abort(new Error('CONTENT_DISCARDED'))
     await this.#serial(async () => {
       const manifest = await this.#manifest(reference, this.#lifetime.signal, true)
-      await this.#options.store.put(`${this.#prefix}/manifest/${reference.id}`, new Uint8Array())
-      await this.#remove(`${this.#prefix}/retentions/${reference.id}`)
       const hashes = [reference.id, ...(manifest?.chunks ?? []).map(c => c.hash)]
       // A reopened standalone content instance may not have indexed this cached manifest yet.
       await this.#cas.get(reference.id, 'public', { cache: false })
-      for (const h of hashes) this.#cas.unpin(h)
+      await this.#dropCacheEntry('private', reference.id, [
+        { key: `${this.#prefix}/manifest/${reference.id}`, value: new Uint8Array() },
+        { key: `${this.#prefix}/retentions/${reference.id}`, value: null },
+      ])
       await this.#cas.deleteNodes(hashes, 'public')
-      await this.#dropCacheEntry('private', reference.id)
     })
   }
   async #localBlobInfo(hash: string, signal: AbortSignal): Promise<BlobInfo | null> {
@@ -632,27 +748,33 @@ export class ApplicationContent {
   }
   /** Pull every leaf of a verified blob index through the windowed puller; leaves are hashed once on arrival. */
   async #pullBlob(hash: string, bytes: number, leaves: readonly BlobDagLeaf[], interior: readonly { readonly hash: string; readonly bytes: Uint8Array; readonly links: readonly string[] }[],
-    first: ContentSource, cache: boolean, signal: AbortSignal): Promise<Uint8Array> {
+    first: ContentSource, lease: CacheLease | undefined, signal: AbortSignal): Promise<Uint8Array> {
     const ordered = [first, ...[...this.#sources.values()].filter(source => source !== first)]
     const sources = ordered.filter(source => source.blobChunks !== undefined || source.blobChunk !== undefined)
       .map(source => rangeOf(
         source.blobChunks === undefined ? undefined : (start, count, sink, s) => source.blobChunks!(hash, start, count, sink, { signal: s }),
         async (i, s) => source.blobChunk === undefined ? null : source.blobChunk(hash, i, { signal: s })))
     const assembled = new Uint8Array(bytes)
+    const publication = lease === undefined ? undefined : await this.#cas.beginPublication()
     const puller = new ChunkPuller({
       count: leaves.length, sources, signal, missing: 'CONTENT_BLOB_MISSING',
       windowChunks: CONTENT_FETCH_WINDOW_BYTES / CONTENT_CHUNK_BYTES, initialWindow: CONTENT_FETCH_WINDOW_BYTES / CONTENT_CHUNK_BYTES,
       local: async (i, s) => {
         const node = await awaitOwnedTask(s, () => this.#cas.get(leaves[i]!.hash, 'public', { cache: false }))
-        return node !== null && node.links.length === 0 && node.bytes.length === leaves[i]!.bytes ? node.bytes : null
+        if (node === null || node.links.length !== 0 || node.bytes.length !== leaves[i]!.bytes) return null
+        if (publication !== undefined) await this.#serial(async () => {
+          s.throwIfAborted(); this.#reader()
+          await publication.cas.putVerified(leaves[i]!.hash, node.bytes, [], 'public', { cache: false })
+        })
+        return node.bytes
       },
       accept: async (i, chunk, s) => {
         const leaf = leaves[i]!
         check(chunk instanceof Uint8Array && chunk.byteLength === leaf.bytes, 'CONTENT_BLOB_INVALID')
-        if (!cache) { check(computeCasHash(chunk, []) === leaf.hash, 'CONTENT_BLOB_INVALID'); return chunk }
+        if (publication === undefined) { check(computeCasHash(chunk, []) === leaf.hash, 'CONTENT_BLOB_INVALID'); return chunk }
         await this.#serial(async () => {
           s.throwIfAborted(); this.#reader()
-          try { await this.#cas.putVerified(leaf.hash, chunk, [], 'public', { cache: false }) }
+          try { await publication.cas.putVerified(leaf.hash, chunk, [], 'public', { cache: false }) }
           catch (error) { throw error instanceof Error && error.message === 'CAS_HASH_MISMATCH' ? new Error('CONTENT_BLOB_INVALID') : error }
         })
         return chunk
@@ -660,25 +782,29 @@ export class ApplicationContent {
     })
     try {
       for (let index = 0; index < leaves.length; index++) assembled.set(await puller.take(index), index * CONTENT_CHUNK_BYTES)
-    } finally { puller.close() }
-    signal.throwIfAborted()
-    if (cache) {
-      await this.#serial(async () => {
-        signal.throwIfAborted(); this.#reader()
-        // Interior nodes bottom-up, root last: a stored root always means a complete local DAG.
-        for (let index = interior.length - 1; index >= 0; index--) await this.#cas.putVerified(interior[index]!.hash, interior[index]!.bytes, interior[index]!.links, 'public')
-        await this.#touchCacheEntry('public', hash, bytes)
-      })
-    }
-    return assembled
+      signal.throwIfAborted()
+      if (publication !== undefined && lease !== undefined) {
+        await this.#serial(async () => {
+          signal.throwIfAborted(); this.#reader()
+          // Intermediate nodes remain held until the complete graph and cache record are published.
+          for (let index = interior.length - 1; index >= 0; index--) await publication.cas.putVerified(interior[index]!.hash, interior[index]!.bytes, interior[index]!.links, 'public')
+          await this.#commitCache(lease, async () => { signal.throwIfAborted(); return this.#cacheWrites(lease, bytes) }, publication)
+        })
+      }
+      return assembled
+    } finally { puller.close(); await publication?.abort() }
   }
-  async #storeLocalBlob(bytes: Uint8Array, signal: AbortSignal): Promise<BlobInfo> {
+  async #storeLocalBlob(bytes: Uint8Array, signal: AbortSignal, lease?: CacheLease): Promise<BlobInfo> {
     let info!: BlobInfo
     await this.#serial(async () => {
       signal.throwIfAborted(); this.#reader()
-      const stored = await putBlobDag(this.#cas, bytes, 'public')
-      info = { hash: stored.hash, bytes: stored.bytes }
-      await this.#touchCacheEntry('public', info.hash, info.bytes)
+      const publication = await this.#cas.beginPublication()
+      try {
+        const stored = await putBlobDag(publication.cas, bytes, 'public')
+        info = { hash: stored.hash, bytes: stored.bytes }
+        const current = lease ?? await this.#cacheLease('public', info.hash)
+        await this.#commitCache(current, async () => { signal.throwIfAborted(); return this.#cacheWrites(current, info.bytes) }, publication)
+      } finally { await publication.abort() }
     })
     return info
   }
@@ -709,15 +835,20 @@ export class ApplicationContent {
       check(Number.isSafeInteger(options.expectedBytes) && options.expectedBytes >= 0 && options.expectedBytes <= MAX_BLOB_BYTES, 'CONTENT_BLOB_INVALID')
       check(options.expectedBytes <= maxBytes, 'CONTENT_READ_LIMIT_EXCEEDED')
     }
-    const scope = this.#blobScope(hash, options)
+    const scope = await this.#blobScope(hash, options)
     try {
+      const lease = options.cache === false ? undefined : await this.#cacheLease('public', hash)
       const localInfo = await this.#localBlobInfo(hash, scope.signal)
       if (localInfo !== null) {
         if (options.expectedBytes !== undefined) check(localInfo.bytes === options.expectedBytes, 'CONTENT_BLOB_INVALID')
         check(localInfo.bytes <= maxBytes, 'CONTENT_READ_LIMIT_EXCEEDED')
         // CAS nodes are addressed by hash and verified when loaded from the store: no whole-blob rehash.
         const assembled = await awaitOwnedTask(scope.signal, () => readBlobDag(this.#cas, hash, 'public', { maxBytes }))
-        if (assembled !== null) { scope.signal.throwIfAborted(); return assembled }
+        if (assembled !== null) {
+          scope.signal.throwIfAborted()
+          if (lease !== undefined) await this.#commitCache(lease, () => this.#cacheWrites(lease, assembled.length))
+          return assembled
+        }
       }
       if (options.localOnly === true) return null
       let failure: unknown
@@ -732,7 +863,7 @@ export class ApplicationContent {
             check(index.bytes <= maxBytes, 'CONTENT_READ_LIMIT_EXCEEDED')
             let verified: ReturnType<typeof verifyBlobDagIndex>
             try { verified = verifyBlobDagIndex(hash, index.bytes, index.nodes) } catch { throw new Error('CONTENT_BLOB_INVALID') }
-            return await this.#pullBlob(hash, index.bytes, verified.leaves, verified.interior, source, options.cache !== false, scope.signal)
+            return await this.#pullBlob(hash, index.bytes, verified.leaves, verified.interior, source, lease, scope.signal)
           }
           if (source.blobInfo === undefined || source.blobChunk === undefined) continue
           // Sources without an index: whole-blob verification after assembly.
@@ -752,22 +883,21 @@ export class ApplicationContent {
           }
           check(computeBlobDagHash(assembled) === hash, 'CONTENT_BLOB_INVALID')
           scope.signal.throwIfAborted()
-          if (options.cache !== false) await this.#storeLocalBlob(assembled, scope.signal)
+          if (lease !== undefined) await this.#storeLocalBlob(assembled, scope.signal, lease)
           return assembled
         } catch (error) { scope.signal.throwIfAborted(); failure = error }
       }
       if (failure !== undefined) throw failure instanceof Error ? failure : new Error('CONTENT_SOURCE_FAILED', { cause: failure })
       return null
-    } finally { scope.release() }
+    } finally { await scope.release() }
   }
   async #deleteBlob(hash: string): Promise<void> {
     this.#reader(); check(digest(hash), 'CONTENT_BLOB_INVALID')
     for (const read of this.#reads.get(`blob:${hash}`) ?? []) read.abort(new Error('CONTENT_DISCARDED'))
     await this.#serial(async () => {
-      this.#cas.unpin(hash)
       const nodes = await this.#cas.reachable([hash])
-      if (nodes.size > 0) await this.#cas.deleteNodes(nodes, 'public')
       await this.#dropCacheEntry('public', hash)
+      if (nodes.size > 0) await this.#cas.deleteNodes(nodes, 'public')
     })
   }
   /** Serve only verified local bytes. Serving never recursively consults remote sources. */
@@ -776,16 +906,16 @@ export class ApplicationContent {
       check(Number.isSafeInteger(start) && Number.isSafeInteger(length) && start >= 0 && length > 0 && start + length <= count, 'CONTENT_CHUNK_INDEX_INVALID')
     }
     const chunks = async (input: ContentReference, start: number, count: number, onChunk: ChunkSink, options: ContentOptions = {}): Promise<void> => {
-      const reference = this.#reference(input), scope = this.#readScope(reference, options)
+      const reference = this.#reference(input), scope = await this.#readScope(reference, options)
       try {
         range(Math.ceil(reference.bytes / CONTENT_CHUNK_BYTES), start, count)
         const manifest = await this.#manifest(reference, scope.signal, true)
         for (let index = start; index < start + count; index++) await onChunk(index, manifest === null ? null : await this.#localChunk(reference, manifest, index, scope.signal))
-      } finally { scope.release() }
+      } finally { await scope.release() }
     }
     const blobChunks = async (hash: string, start: number, count: number, onChunk: ChunkSink, options: ContentOptions = {}): Promise<void> => {
       check(digest(hash), 'CONTENT_BLOB_INVALID')
-      const scope = this.#blobScope(hash, options)
+      const scope = await this.#blobScope(hash, options)
       try {
         check(Number.isSafeInteger(start) && Number.isSafeInteger(count) && start >= 0 && count > 0 && start + count <= MAX_BLOB_BYTES / CONTENT_CHUNK_BYTES, 'CONTENT_CHUNK_INDEX_INVALID')
         const index = await this.#localBlobIndex(hash, scope.signal)
@@ -794,7 +924,7 @@ export class ApplicationContent {
           const node = leaf === undefined ? null : await awaitOwnedTask(scope.signal, () => this.#cas.get(leaf.hash, 'public', { cache: false }))
           await onChunk(i, node === null || node.links.length !== 0 ? null : node.bytes)
         }
-      } finally { scope.release() }
+      } finally { await scope.release() }
     }
     const one = async (run: (sink: ChunkSink) => Promise<void>): Promise<Uint8Array | null> => {
       let value: Uint8Array | null = null
@@ -803,31 +933,31 @@ export class ApplicationContent {
     }
     return {
       manifest: async (input, options = {}) => {
-        const reference = this.#reference(input), scope = this.#readScope(reference, options)
-        try { return await this.#manifest(reference, scope.signal, true) } finally { scope.release() }
+        const reference = this.#reference(input), scope = await this.#readScope(reference, options)
+        try { return await this.#manifest(reference, scope.signal, true) } finally { await scope.release() }
       },
       chunk: (input, index, options = {}) => one(sink => chunks(input, index, 1, sink, options)),
       chunks,
       retained: async (input, options = {}) => {
-        const reference = this.#reference(input), scope = this.#readScope(reference, options)
+        const reference = this.#reference(input), scope = await this.#readScope(reference, options)
         try {
           const manifest = await this.#manifest(reference, scope.signal, true); check(manifest !== null, 'CONTENT_MANIFEST_MISSING')
           for (let index = 0; index < manifest.chunks.length; index++) check(await this.#localChunk(reference, manifest, index, scope.signal) !== null, 'CONTENT_INCOMPLETE')
           return await this.#receipt(reference, scope.signal)
-        } finally { scope.release() }
+        } finally { await scope.release() }
       },
       blobInfo: async (hash, options = {}) => {
         check(digest(hash), 'CONTENT_BLOB_INVALID')
-        const scope = this.#blobScope(hash, options)
-        try { return await this.#localBlobInfo(hash, scope.signal) } finally { scope.release() }
+        const scope = await this.#blobScope(hash, options)
+        try { return await this.#localBlobInfo(hash, scope.signal) } finally { await scope.release() }
       },
       blobIndex: async (hash, options = {}) => {
         check(digest(hash), 'CONTENT_BLOB_INVALID')
-        const scope = this.#blobScope(hash, options)
+        const scope = await this.#blobScope(hash, options)
         try {
           const index = await this.#localBlobIndex(hash, scope.signal)
           return index === null ? null : { hash, bytes: index.bytes, nodes: index.nodes }
-        } finally { scope.release() }
+        } finally { await scope.release() }
       },
       blobChunk: (hash, index, options = {}) => one(sink => blobChunks(hash, index, 1, sink, options)),
       blobChunks,
@@ -890,13 +1020,20 @@ export class ApplicationContent {
     const reference: ContentReference = { ...refBody, id: computeCasHash(encCas.bytes, encCas.links) }
     await this.#serial(async () => {
       signal.throwIfAborted(); this.#reader()
-      for (let index = 0; index < encryptedChunks.length; index++) {
-        const chunk = encryptedChunks[index]!
-        await this.#cas.put(chunk.bytes, [], 'public', { cache: false })
-      }
-      await this.#cas.put(encCas.bytes, encCas.links, 'public')
-      await this.#options.store.put(`${this.#prefix}/manifest/${reference.id}`, encodeRecord(manifest))
-      await this.#touchCacheEntry('private', reference.id, reference.bytes, reference)
+      const lease = await this.#cacheLease('private', reference.id)
+      const publication = await this.#cas.beginPublication()
+      try {
+        for (let index = 0; index < encryptedChunks.length; index++) {
+          const chunk = encryptedChunks[index]!
+          await publication.cas.put(chunk.bytes, [], 'public', { cache: false })
+        }
+        await publication.cas.put(encCas.bytes, encCas.links, 'public')
+        await this.#commitCache(lease, async () => {
+          signal.throwIfAborted()
+          return [...await this.#cacheWrites(lease, reference.bytes, reference),
+            { key: `${this.#prefix}/manifest/${reference.id}`, value: encodeRecord(manifest) }]
+        }, publication)
+      } finally { await publication.abort() }
     })
     return reference
   }
@@ -937,39 +1074,28 @@ export class ApplicationContent {
     this.#reader()
     const { kind, key } = this.#cacheIdOf(target)
     await this.#serial(async () => {
-      const map = await this.#loadCacheIndex()
-      const id = `${kind}:${key}`
-      const existing = map.get(id)
-      if (existing !== undefined) {
-        existing.pinned = true
-        existing.lastAccessMs = Date.now()
-        await this.#saveCacheEntry(existing)
-      } else {
-        const created: CacheEntry = {
-          kind,
-          key,
-          bytes: typeof target === 'string' ? 0 : target.bytes,
-          lastAccessMs: Date.now(),
-          pinned: true,
-          ...(isPrivateContentReference(target) ? { reference: this.#reference(target) } : {}),
-        }
-        map.set(id, created)
-        await this.#saveCacheEntry(created)
-      }
-      if (kind === 'public') this.#cas.pin(key)
+      const lease = await this.#cacheLease(kind, key)
+      await this.#commitCache(lease, async () => {
+        const raw = await this.#options.store.get(this.#cacheEntryKey(kind, key))
+        const existing = raw === null || raw.length === 0 ? undefined : decodeRecord<CacheEntry>(raw)
+        return this.#cacheWrites(lease, existing?.bytes ?? (typeof target === 'string' ? 0 : target.bytes),
+          isPrivateContentReference(target) ? this.#reference(target) : undefined, true)
+      })
     })
   }
   async unpin(target: BlobReference | string): Promise<void> {
     this.#reader()
     const { kind, key } = this.#cacheIdOf(target)
     await this.#serial(async () => {
-      const map = await this.#loadCacheIndex()
-      const existing = map.get(`${kind}:${key}`)
-      if (existing !== undefined) {
-        existing.pinned = false
-        await this.#saveCacheEntry(existing)
-      }
-      if (kind === 'public') this.#cas.unpin(key)
+      const raw = await this.#options.store.get(this.#cacheEntryKey(kind, key))
+      if (raw === null || raw.length === 0) return
+      const lease = await this.#cacheLease(kind, key)
+      await this.#commitCache(lease, async () => {
+        const current = await this.#options.store.get(this.#cacheEntryKey(kind, key))
+        check(current !== null && current.length > 0, 'CONTENT_DISCARDED')
+        const entry = decodeRecord<CacheEntry>(current)
+        return this.#cacheWrites(lease, entry.bytes, entry.reference, false)
+      })
     })
   }
   async isPinned(target: BlobReference | string): Promise<boolean> {
@@ -1004,6 +1130,7 @@ export class ApplicationContent {
     this.#reader()
     const limit = options.maxBytes ?? this.#options.maxCacheBytes
     check(limit !== undefined && Number.isSafeInteger(limit) && limit >= 0, 'CONTENT_CACHE_LIMIT_INVALID')
+    await this.#serial(() => this.#pruneEmptyCacheSlots())
     const map = await this.#loadCacheIndex()
     let totalBytes = 0
     for (const entry of map.values()) totalBytes += entry.bytes
@@ -1101,10 +1228,13 @@ export class ApplicationContent {
   /** True when the public blob (or private content manifest) is held locally. */
   async has(target: BlobReference | string): Promise<boolean> {
     if (isPrivateContentReference(target)) {
-      this.#reader()
-      return await this.#options.store.get(`${this.#prefix}/manifest/${this.#reference(target).id}`) !== null
+      return await this.source().manifest(this.#reference(target)) !== null
     }
     return this.#hasBlob(typeof target === 'string' ? target : isPublicBlobReference(target) ? target.hash : '')
   }
-  async close(): Promise<void> { this.#lifetime.abort(new Error('CONTENT_CLOSED')); this.#sources.clear(); await this.#tail }
+  async close(): Promise<void> {
+    this.#lifetime.abort(new Error('CONTENT_CLOSED')); this.#sources.clear(); await this.#tail
+    await Promise.all([...this.#readHolds].map(hold => hold.abort()))
+    this.#readHolds.clear()
+  }
 }

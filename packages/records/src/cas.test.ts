@@ -50,44 +50,44 @@ describe('ContentAddressedStore', () => {
   it('nests batches of concurrent replays: a rollback never discards another open batch', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
-    cas.beginBatch()
-    cas.beginBatch()
+    const firstBatch = cas.beginBatch()
+    const secondBatch = cas.beginBatch()
     const a = cas.putSync(new Uint8Array([1]), [], 'private')
     const b = cas.putSync(new Uint8Array([2]), [], 'private')
-    cas.rollbackBatch()
+    cas.rollbackBatch(secondBatch)
     // The other batch still reads (and later persists) what is staged.
     expect(cas.getSync(b, 'private')).not.toBeNull()
-    await cas.flushBatch()
+    await cas.flushBatch(firstBatch)
     const reloaded = new ContentAddressedStore({ store })
     await reloaded.preload()
     expect((await reloaded.get(a, 'private'))?.bytes).toEqual(new Uint8Array([1]))
     expect((await reloaded.get(b, 'private'))?.bytes).toEqual(new Uint8Array([2]))
-    // Unbalanced closes are no-ops.
-    cas.rollbackBatch()
-    await cas.flushBatch()
+    // Closing an already completed handle is a no-op.
+    cas.rollbackBatch(secondBatch)
+    await cas.flushBatch(firstBatch)
   })
 
   it('supports staged replay batches with rollback and filtered flush', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
 
-    cas.beginBatch()
+    const discardedBatch = cas.beginBatch()
     const discarded = cas.putSync(new Uint8Array([1, 2, 3]), [], 'private')
     expect(cas.getSync(discarded, 'private')).not.toBeNull()
-    cas.rollbackBatch()
+    cas.rollbackBatch(discardedBatch)
     // After rollback, nothing hit the durable store
     const cas2 = new ContentAddressedStore({ store })
     await cas2.preload()
     expect(await cas2.get(discarded, 'any')).toBeNull()
 
-    cas.beginBatch()
+    const keptBatch = cas.beginBatch()
     const keepLeaf = cas.putSync(new Uint8Array([10]), [], 'private')
     const dropLeaf = cas.putSync(new Uint8Array([20]), [], 'private')
     const keepRoot = cas.putSync(new Uint8Array([30]), [keepLeaf], 'private')
     const reachable = await cas.reachable([keepRoot])
     expect(reachable.has(keepLeaf)).toBe(true)
     expect(reachable.has(dropLeaf)).toBe(false)
-    await cas.flushBatch(reachable)
+    await cas.flushBatch(keptBatch, { keepHashes: reachable })
 
     const reloaded = new ContentAddressedStore({ store })
     await reloaded.preload()
@@ -99,7 +99,7 @@ describe('ContentAddressedStore', () => {
   it('stages async puts only by explicit request, preserving concurrent ordinary write durability', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
-    cas.beginBatch()
+    const batch = cas.beginBatch()
     const staged = await cas.put(new Uint8Array([1]), [], 'private', { staged: true })
     const durable = await cas.put(new Uint8Array([2]), [], 'public')
     const reader = new ContentAddressedStore({ store })
@@ -107,7 +107,7 @@ describe('ContentAddressedStore', () => {
     expect((await reader.get(durable, 'public'))?.bytes).toEqual(new Uint8Array([2]))
     expect(cas.getSync(staged, 'private')?.bytes).toEqual(new Uint8Array([1]))
     expect(cas.getSync(staged, 'public')).toBeNull()
-    cas.rollbackBatch()
+    cas.rollbackBatch(batch)
     expect(await cas.get(staged, 'any')).toBeNull()
     expect((await cas.get(durable, 'public'))?.bytes).toEqual(new Uint8Array([2]))
     // The same opt-in outside a batch persists before returning.

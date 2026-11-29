@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { MemoryBytesStore, type BytesStore } from './bytes-store.js'
+import { MemoryBytesStore, type BytesStore, type BytesStoreCondition, type BytesStoreMutation, type BytesStoreWriteOptions } from './bytes-store.js'
 import { CasRetention, casRetentionOwner } from './cas-retention.js'
 
 const a = 'a'.repeat(64), b = 'b'.repeat(64), c = 'c'.repeat(64)
@@ -52,6 +52,33 @@ describe('shared CAS retention catalogue', () => {
     const following = retention.createOwner({ label: 'after-failure', roots: [b] })
     await expect(failing).rejects.toThrow('CAS_RETENTION_PARENT_INVALID')
     expect((await following).owner).toContain('/after-failure')
+  })
+
+  it('propagates uncertain allocation and pruning acknowledgements without retrying committed mutations', async () => {
+    class LostReplyStore extends MemoryBytesStore {
+      failNext = false
+      override async conditionalBatch(check: BytesStoreCondition, changes: readonly BytesStoreMutation[], options?: BytesStoreWriteOptions): Promise<boolean> {
+        const committed = await super.conditionalBatch(check, changes, options)
+        if (committed && this.failNext) { this.failNext = false; throw new Error('LOST_RETENTION_REPLY') }
+        return committed
+      }
+    }
+    const store = new LostReplyStore(), retention = new CasRetention(store)
+    store.failNext = true
+    await expect(retention.createOwner({ label: 'unacknowledged', roots: [a] })).rejects.toThrow('LOST_RETENTION_REPLY')
+    const uncertain = await retention.snapshot()
+    expect(uncertain.revision.revision).toBe(1n)
+    expect(uncertain.owners).toHaveLength(1); expect(uncertain.roots).toEqual([a])
+    await retention.commit({ owners: [{ owner: uncertain.owners[0]!.owner, release: true }] })
+    const parent = await retention.createOwner({ label: 'parent', roots: [] })
+    const child = await retention.createOwner({ label: 'child', parent: parent.owner, roots: [b] })
+    await retention.commit({ owners: [{ owner: parent.owner, release: true }] })
+    const beforePrune = await retention.snapshot()
+    store.failNext = true
+    await expect(retention.prune(beforePrune.revision, [child.owner])).rejects.toThrow('LOST_RETENTION_REPLY')
+    const afterPrune = await retention.snapshot()
+    expect(afterPrune.revision.revision).toBe(beforePrune.revision.revision + 1n)
+    expect(afterPrune.owners).toEqual([])
   })
 
   it('keeps interrupted publication chunks across restart until explicit completion or discard', async () => {

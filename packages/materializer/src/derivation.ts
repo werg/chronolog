@@ -172,7 +172,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
 
   let outputHash: string
   if (drv.profile === 'quickjs-inline') {
-    options.cas.beginBatch()
+    const batch = options.cas.beginBatch()
     try {
       const res = await options.sandbox.invoke({
         imports: { ...(options.imports ?? {}), __builder__: drv.builder },
@@ -208,10 +208,10 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
       const parsedOut = tryParseCasRef(rawOut) ?? rawOut
       if (!/^[0-9a-f]{64}$/u.test(parsedOut)) throw new Error(`DERIVATION_OUTPUT_HASH_INVALID:${rawOut}`)
       if (!options.cas.hasSync(parsedOut, partition)) throw new Error(`DERIVATION_OUTPUT_MISSING_IN_CAS:${parsedOut}`)
-      await options.cas.flushBatch()
+      await options.cas.flushBatch(batch)
       outputHash = parsedOut
     } catch (err) {
-      options.cas.rollbackBatch()
+      options.cas.rollbackBatch(batch)
       throw err
     }
   } else if (drv.profile === 'chronolog-replay-v1') {

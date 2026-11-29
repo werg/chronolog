@@ -30,7 +30,8 @@ import {
 } from '@chronolog/authority'
 import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
 import type { ComputationResult } from '@chronolog/protocol'
-import { parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
+import { parseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
+import { holdOwnedRead, inputOwnership, replaceOwnedRecord, snapshotRoots } from './cas-ownership.js'
 import { standardModuleHashes } from './standard-modules.js'
 import type { FactStore } from './fact-store.js'
 import { StoredSnapshotBundle } from './snapshot-bundle-store.js'
@@ -175,6 +176,7 @@ export class SessionSnapshots {
   /** The replica's own sealed cache, waiting for the ops of its suffix. */
   #pendingCache: KernelMaterializedCache | null = null
   #pendingArchive: LoadedOutcomeArchive | null = null
+  #pendingCacheRelease: (() => Promise<void>) | null = null
   /** Covered op and envelope sets of the local cache, tracked across persists (incremental digests). */
   readonly #opsCoverage = new CoverageTracker()
   readonly #envelopesCoverage = new CoverageTracker()
@@ -193,7 +195,7 @@ export class SessionSnapshots {
 
   constructor(options: SessionSnapshotsOptions) {
     this.#o = options
-    this.#storedBundle = new StoredSnapshotBundle(options.store, options.pendingBundleKey)
+    this.#storedBundle = new StoredSnapshotBundle(options.store, options.pendingBundleKey, options.cas)
   }
 
   get provisional(): boolean { return this.#provisional !== null }
@@ -234,13 +236,21 @@ export class SessionSnapshots {
   /** Settles after every queued write or removal of a pending signed bundle. */
   get pendingBundleWrites(): Promise<void> { return this.#storedBundle.writes }
 
+  async close(): Promise<void> {
+    await this.#storedBundle.writes
+    await this.#pendingCacheRelease?.()
+    this.#pendingCacheRelease = null
+  }
+
   /** An externally trusted state must not become an unconditional own cache on reload. */
   async invalidateLocalCache(): Promise<void> {
     this.#pendingCache = null
     this.#pendingArchive = null
     this.#lastPersistedDigest = ''
-    if (this.#o.store.delete !== undefined) await this.#o.store.delete(this.#o.cacheKey, { durability: 'relaxed' })
-    else await this.#o.store.put(this.#o.cacheKey, new Uint8Array(0), { durability: 'relaxed' })
+    await this.#pendingCacheRelease?.()
+    this.#pendingCacheRelease = null
+    await replaceOwnedRecord({ cas: this.#o.cas, store: this.#o.store, key: this.#o.cacheKey,
+      expected: await this.#o.store.get(this.#o.cacheKey), writes: [{ key: this.#o.cacheKey, value: null }], roots: [] })
   }
 
   #invalidateComputation(): void {
@@ -276,20 +286,41 @@ export class SessionSnapshots {
     return archived.length === 0 ? this.#pendingCache.outcomes : [...archived, ...this.#pendingCache.outcomes]
   }
 
-  async hydrateLocalCache(bytes: Uint8Array): Promise<void> {
-    const opened = await this.#open(bytes, true)
-    if (opened === null || opened.header.sealer !== this.#o.identity.publicKey) return
-    if (opened.casNodes.length > 0) await this.#o.cas.putManyVerified(opened.casNodes)
-    // Folded outcomes live in CAS pages; a cache whose archive is not held cannot be restored.
-    const archive = (opened.cache.archivedCount ?? 0) > 0 ? await loadOutcomeArchive(this.#o.cas, opened.cache) : null
-    if ((opened.cache.archivedCount ?? 0) > 0 && archive === null) return
-    this.#pendingCache = opened.cache
-    // This authenticated local cache is never persisted from provisional state.
-    this.#replayBase = opened.replayBase === null ? null : { computation: opened.replayBase, verification: 'admitted' }
-    this.#pendingArchive = archive
-    this.#o.facts.trust(opened.cache.orderOpIds)
-    // Archived ops were suffix ops this replica verified before it folded them.
-    if (archive !== null) this.#o.facts.trust(archive.outcomes.map(o => o.opId))
+  async hydrateLocalCache(): Promise<void> {
+    const held = await holdOwnedRead(this.#o.cas, `cache-read/${this.#o.logId}`, async () => {
+      // A sibling may have replaced the entry that triggered this read. Acquire the current
+      // pointer and roots in one generation, before looking up any archive or state nodes.
+      const bytes = await this.#o.store.get(this.#o.cacheKey)
+      const opened = bytes === null ? null : await this.#open(bytes, true)
+      const own = opened !== null && opened.header.sealer === this.#o.identity.publicKey ? opened : null
+      return { value: own, roots: own === null ? [] : snapshotRoots(own.cache, own.replayBase) }
+    })
+    const opened = held.value
+    if (opened === null) { await held.release(); return }
+    const publication = await this.#o.cas.beginPublication()
+    try {
+      if (opened.casNodes.length > 0) await publication.cas.putManyVerified(opened.casNodes)
+      // Folded outcomes live in CAS pages; a cache whose archive is not held cannot be restored.
+      const archive = (opened.cache.archivedCount ?? 0) > 0 ? await loadOutcomeArchive(this.#o.cas, opened.cache) : null
+      if ((opened.cache.archivedCount ?? 0) > 0 && archive === null) { await publication.abort(); await held.release(); return }
+      await this.#pendingCacheRelease?.()
+      this.#pendingCacheRelease = held.release
+      this.#pendingCache = opened.cache
+      // This authenticated local cache is never persisted from provisional state.
+      this.#replayBase = opened.replayBase === null ? null : { computation: opened.replayBase, verification: 'admitted' }
+      this.#pendingArchive = archive
+      this.#o.facts.trust(opened.cache.orderOpIds)
+      // Archived ops were suffix ops this replica verified before it folded them.
+      if (archive !== null) this.#o.facts.trust(archive.outcomes.map(o => o.opId))
+      await publication.finish()
+    } catch (error) {
+      this.#pendingCache = null
+      this.#pendingArchive = null
+      this.#pendingCacheRelease = null
+      await publication.abort()
+      await held.release()
+      throw error
+    }
   }
 
   /** Is the bundle verified (sealed here, or attested by embedded evidence the log's policy verifies)? */
@@ -347,27 +378,40 @@ export class SessionSnapshots {
         ? 'trusted'
         : 'provisional'
     }
-    if (casNodes.length > 0) await this.#o.cas.putManyVerified(casNodes)
-    await this.#o.upgradeKernelForSqlite(cache.topics.$reducers)
-    if (!await this.#o.kernel().restoreSnapshotFrontier(cache)) return false
-    const computation = bundle.replayBase ?? header?.derivation ?? null
-    this.#replayBase = computation === null ? null : {
-      computation, verification: trust === 'provisional' ? null : trust === 'trusted' ? 'administrator-trusted' : 'admitted',
+    const publication = await this.#o.cas.beginPublication([...snapshotRoots(cache, bundle.replayBase ?? header?.derivation ?? null)])
+    let restored = false
+    try {
+      if (casNodes.length > 0) await publication.cas.putManyVerified(casNodes)
+      await this.#o.upgradeKernelForSqlite(cache.topics.$reducers)
+      if (!await this.#o.kernel().restoreSnapshotFrontier(cache)) { await publication.abort(); return false }
+      restored = true
+      const computation = bundle.replayBase ?? header?.derivation ?? null
+      this.#replayBase = computation === null ? null : {
+        computation, verification: trust === 'provisional' ? null : trust === 'trusted' ? 'administrator-trusted' : 'admitted',
+      }
+      this.#cacheHits++
+      const frontier: Provisional = {
+        sealer: header?.sealer ?? this.#o.identity.publicKey,
+        stateRoot: cache.stateRoot,
+        historyDigest: cache.historyDigest,
+        frontierMaxTimestampMs: BigInt(cache.frontierMaxTimestampMs ?? 0n),
+        opIds: header?.ops.ids ?? opIds,
+      }
+      this.#provisional = trust === 'provisional' ? frontier : null
+      this.#trusted = trust === 'trusted' ? frontier : null
+      // Reopening must recheck the original seal and policy, never an unconditional own cache.
+      if (trust !== 'verified') await this.invalidateLocalCache()
+      this.#storedBundle.save(trust !== 'verified' && options.bytes !== undefined ? options.bytes : null, snapshotRoots(cache, computation))
+      await this.#storedBundle.writes
+      await publication.finish({ owners: trust === 'verified' && computation !== null
+        ? inputOwnership(this.#o.logId, [computation.drvRef, computation.outputRef]) : [] })
+      return true
+    } catch (error) {
+      // Before adoption these are unreferenced transferred bytes. After adoption, a failed
+      // storage acknowledgment may have published the original bundle; retain its recovery hold.
+      if (!restored) await publication.abort()
+      throw error
     }
-    this.#cacheHits++
-    const frontier: Provisional = {
-      sealer: header?.sealer ?? this.#o.identity.publicKey,
-      stateRoot: cache.stateRoot,
-      historyDigest: cache.historyDigest,
-      frontierMaxTimestampMs: BigInt(cache.frontierMaxTimestampMs ?? 0n),
-      opIds: header?.ops.ids ?? opIds,
-    }
-    this.#provisional = trust === 'provisional' ? frontier : null
-    this.#trusted = trust === 'trusted' ? frontier : null
-    // Reopening must recheck the original seal and policy, never an unconditional own cache.
-    if (trust !== 'verified') await this.invalidateLocalCache()
-    this.#storedBundle.save(trust !== 'verified' && options.bytes !== undefined ? options.bytes : null)
-    return true
   }
 
   /** The kernel holding state this replica verified itself (read before a bundle is restored). */
@@ -437,17 +481,31 @@ export class SessionSnapshots {
     const pending = this.#pending
     this.#pending = []
     const keyHeld = this.#o.hasDefaultKeys() || !this.#o.privateLog
-    for (const entry of pending) {
-      entry.opened ??= await this.#open(entry.bytes)
-      if (entry.opened === null) {
-        // Not openable yet: wait for the default key; with the key held it never will be.
-        if (!keyHeld) this.#pending.push(entry)
-        else if (entry.stored && this.#provisional === null && this.#trusted === null) this.#storedBundle.save(null)
-        continue
-      }
-      const adopted = await this.adopt(entry.opened, { bytes: entry.bytes })
-      // A re-staged bundle this replica is already past (or rejected) is no longer needed.
-      if (!adopted && entry.stored && this.#provisional === null && this.#trusted === null) this.#storedBundle.save(null)
+    for (const pendingEntry of pending) {
+      let entry = pendingEntry
+      let release: (() => Promise<void>) | undefined
+      try {
+        if (entry.stored) {
+          const held = await holdOwnedRead<PendingBundle | null>(this.#o.cas, `pending-state/${this.#o.logId}`, async () => {
+            const bytes = await this.#o.store.get(this.#o.pendingBundleKey)
+            const opened = bytes === null ? null : await this.#open(bytes)
+            return { value: bytes === null ? null : { bytes, opened, stored: true },
+              roots: opened === null ? [] : snapshotRoots(opened.cache, opened.header.derivation) }
+          })
+          release = held.release
+          if (held.value === null) continue
+          entry = held.value
+        } else entry.opened ??= await this.#open(entry.bytes)
+        if (entry.opened === null) {
+          // Not openable yet: wait for the default key; with the key held it never will be.
+          if (!keyHeld) this.#pending.push(entry)
+          else if (entry.stored && this.#provisional === null && this.#trusted === null) this.#storedBundle.save(null)
+          continue
+        }
+        const adopted = await this.adopt(entry.opened, { bytes: entry.bytes })
+        // A re-staged bundle this replica is already past (or rejected) is no longer needed.
+        if (!adopted && entry.stored && this.#provisional === null && this.#trusted === null) this.#storedBundle.save(null)
+      } finally { await release?.() }
     }
     if (this.#pendingCache !== null && (eligible.length > 0 || this.#pendingCache.frontierOpIds.length > 0)) {
       const cached = this.#pendingCache, archive = this.#pendingArchive
@@ -459,6 +517,8 @@ export class SessionSnapshots {
         // The stored cache already describes this revision; do not rewrite it unless it changes.
         this.#lastPersistedDigest = this.#o.kernel().revision('local').digest
       }
+      await this.#pendingCacheRelease?.()
+      this.#pendingCacheRelease = null
     }
   }
 
@@ -559,6 +619,7 @@ export class SessionSnapshots {
       return
     }
     try {
+      const expected = await this.#o.store.get(this.#o.cacheKey)
       await kernel.commitMaterializedCache()
       const cache = kernel.exportMaterializedCache()
       const opIds = [...cache.frontierOpIds, ...cache.orderOpIds]
@@ -574,10 +635,10 @@ export class SessionSnapshots {
         sealer: this.#o.identity,
       })
       // The heads let the next warm open hold the envelopes this cache folded from their keys alone.
-      await writeBytesMany(this.#o.store, [
+      if (!await replaceOwnedRecord({ cas: this.#o.cas, store: this.#o.store, key: this.#o.cacheKey, expected, writes: [
         { key: this.#o.cacheKey, value: bytes },
         ...(this.#o.privateLog ? [{ key: this.#o.headsKey, value: this.#o.facts.factHeads() }] : []),
-      ], { durability: 'relaxed' })
+      ], roots: snapshotRoots(cache, this.checkpointBase?.computation ?? null) })) return
       this.#o.facts.trust(cache.orderOpIds)
       this.#lastPersistedDigest = revisionDigest
     } catch { /* best-effort cache persistence */ }

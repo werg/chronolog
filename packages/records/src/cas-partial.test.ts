@@ -34,9 +34,9 @@ describe('partial persisted CAS indexes', () => {
     cas.markPartial()
     await expect(cas.ensureLoaded(root, 'private')).rejects.toThrow(`CAS_CORRUPT: ${child.hash}`)
     expect(cas.hasSync(child.hash, 'private')).toBe(false)
-    if (staged) cas.beginBatch()
+    const batch = staged ? cas.beginBatch() : undefined
     await cas.putPrepared(child, 'private', { staged })
-    if (staged) await cas.flushBatch()
+    if (batch !== undefined) await cas.flushBatch(batch)
     const reopened = new ContentAddressedStore({ store })
     expect((await reopened.get(child.hash, 'private'))?.bytes).toEqual(utf8('verified child'))
     expect(await reopened.get(child.hash, 'public')).toBeNull()

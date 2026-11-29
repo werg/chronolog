@@ -4,6 +4,25 @@ import { MemoryBytesStore } from './bytes-store.js'
 import { ContentAddressedStore, computeCasHash, encodeCasNode, hashCasNode } from './cas.js'
 
 describe('exact-byte CAS verification reuse', () => {
+  it('reuses already validated canonical structure without skipping a new partition write', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const encoded = encodeCasNode(utf8('same canonical structure, separate durable partition'))
+    const hash = hashCasNode(encoded)
+    await cas.putManyVerified([{ hash, bytes: encoded, partition: 'private' }])
+    const before = perfCounters()
+    expect(await cas.putManyVerified([{ hash, bytes: encoded, partition: 'public' }])).toBe(1)
+    expect(perfCounters()['cbor.encode'] ?? 0).toBe(before['cbor.encode'] ?? 0)
+    expect(perfCounters()['cbor.decode'] ?? 0).toBe(before['cbor.decode'] ?? 0)
+    expect(await cas.getRaw(hash, 'public')).toEqual(encoded)
+
+    // Merely indexing an exact hash is not proof that its links are in canonical order.
+    const unsorted = encodeCanonicalCbor([utf8('indexed noncanonical link order'), [hexToBytes('22'.repeat(32)), hexToBytes('11'.repeat(32))]])
+    const invalid = hashCasNode(unsorted)
+    cas.indexPersistedEntry({ key: `cas/pub/${invalid}`, value: unsorted })
+    expect(cas.getSync(invalid, 'public')).not.toBeNull()
+    await expect(cas.putManyVerified([{ hash: invalid, bytes: unsorted, partition: 'public' }])).rejects.toThrow('CAS_NODE_NOT_CANONICAL')
+  })
+
   it('reuses verified bytes across stores without granting presence, visibility or durability', async () => {
     const encoded = encodeCasNode(utf8('same logical node in independent stores'))
     const hash = hashCasNode(encoded)
@@ -80,11 +99,11 @@ describe('exact-byte CAS verification reuse', () => {
   it('owns staged Buffer data and persisted entries, and returns independent raw views', async () => {
     const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
     const payload = Buffer.from('staged Buffer stays owned'), original = Uint8Array.from(payload)
-    cas.beginBatch()
+    const batch = cas.beginBatch()
     const hash = cas.putSync(payload)
     payload.fill(0)
     expect(cas.getSync(hash)?.bytes).toEqual(original)
-    await cas.flushBatch()
+    await cas.flushBatch(batch)
     const encoded = (await store.get(`cas/priv/${hash}`))!
     const indexed = Buffer.from(encoded)
     const cold = new ContentAddressedStore({ store })

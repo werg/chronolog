@@ -4,7 +4,7 @@
  * `chronolog-pkg/v1` package installs and `chronolog-drv/v1` derivations. Blob storage itself is
  * `ApplicationContent` (content.ts); this module wires it to the log.
  */
-import { utf8 } from '@chronolog/canonical'
+import { equalBytes, utf8 } from '@chronolog/canonical'
 import {
   casRef,
   computeBlobDagHash,
@@ -14,14 +14,15 @@ import {
   tryParseCasRef,
   type BytesStore,
   type CasPartition,
+  type CasPublication,
   type ContentAddressedStore,
   type PutPackageInput,
 } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import { check } from '@chronolog/authority'
 import {
-  createBytesStoreDerivationMemo,
   evaluateDerivation,
+  type DerivationMemoCache,
   type DerivationEvalResult,
   type QuickJsSandbox,
   type WasiDerivationRunner,
@@ -32,11 +33,25 @@ import { opFields } from './key-groups.js'
 import type { ApplicationOperation, ApplicationSubmission } from './operation.js'
 import type { SessionCasNode } from './session-model.js'
 import { standardModuleHashes } from './standard-modules.js'
+import { holdOwnedRead, retainDeclaredInputs } from './cas-ownership.js'
 
 type OpOptions = { readonly operationId?: string; readonly authorTimestampMs?: bigint }
+const isHash = (value: string): boolean => /^[0-9a-f]{64}$/u.test(value)
+function declaredRoots(value: JsonValue): string[] {
+  const roots = new Set<string>(), pending = [value]
+  while (pending.length > 0) {
+    const item = pending.pop()!
+    if (typeof item === 'string') {
+      const hash = tryParseCasRef(item) ?? item
+      if (isHash(hash)) roots.add(hash)
+    } else if (item !== null && typeof item === 'object') pending.push(...Object.values(item))
+  }
+  return [...roots]
+}
 
 export interface SessionContentOptions {
   readonly cas: ContentAddressedStore
+  readonly logId: string
   readonly store: BytesStore
   /** Store key prefix of the log (`v2/<logId>`). */
   readonly prefix: string
@@ -54,6 +69,16 @@ export class SessionContent {
   readonly #mirrorAttempted = new Set<string>()
 
   constructor(options: SessionContentOptions) { this.#o = options }
+
+  /** Producers keep intermediate nodes until the awaited signed input owns their declared roots. */
+  async #publishing<T>(roots: readonly string[], work: (cas: ContentAddressedStore) => Promise<T>): Promise<T> {
+    const publication = await this.#o.cas.beginPublication(roots)
+    try {
+      const value = await work(publication.cas)
+      await publication.finish()
+      return value
+    } finally { await publication.abort() }
+  }
 
   get hasMirrors(): boolean { return this.#o.casMirrors.length > 0 }
 
@@ -132,7 +157,12 @@ export class SessionContent {
         try {
           const nodes = await createCasMirrorClient(mirror).fetchSubgraph(hash, { maxNodes: 256, maxBytes: 8 * 1024 * 1024 })
           if (nodes.length === 0) continue
-          addedTotal += await cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })))
+          addedTotal += await this.#publishing([hash], async scoped => {
+            const added = await scoped.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })))
+            check(scoped.hasSync(hash, 'public'), 'CAS_MIRROR_ROOT_MISSING')
+            await retainDeclaredInputs(cas, this.#o.logId, [hash])
+            return added
+          })
           if (cas.hasSync(hash, 'public')) break
         } catch { /* try next mirror */ }
       }
@@ -146,41 +176,43 @@ export class SessionContent {
     readonly includeTreeRoot?: boolean
     readonly expectedRevision?: number
   } & OpOptions): Promise<ApplicationOperation> {
-    const descriptors: { readonly path: string; readonly hash: string; readonly size: number; readonly type: string }[] = []
-    const treeEntries: Record<string, string> = {}
-    for (const f of options.files) {
-      let hash = f.hash
-      let size = f.size
-      if (f.bytes !== undefined) {
-        const computedHash = computeBlobDagHash(f.bytes)
-        if (hash !== undefined) check(hash === computedHash, 'PUBLICATION_FILE_HASH_MISMATCH')
-        hash = computedHash
-        size = f.bytes.length
-        if (this.#o.isSelfReader()) await this.#o.content.put(f.bytes, { visibility: 'public' })
+    return this.#publishing(options.files.flatMap(file => file.hash !== undefined && isHash(file.hash) ? [file.hash] : []), async cas => {
+      const descriptors: { readonly path: string; readonly hash: string; readonly size: number; readonly type: string }[] = []
+      const treeEntries: Record<string, string> = {}
+      for (const f of options.files) {
+        let hash = f.hash
+        let size = f.size
+        if (f.bytes !== undefined) {
+          const computedHash = computeBlobDagHash(f.bytes)
+          if (hash !== undefined) check(hash === computedHash, 'PUBLICATION_FILE_HASH_MISMATCH')
+          hash = computedHash
+          size = f.bytes.length
+          if (this.#o.isSelfReader()) await this.#o.content.put(f.bytes, { visibility: 'public' })
+        }
+        check(hash !== undefined && size !== undefined, 'PUBLICATION_FILE_INVALID')
+        descriptors.push({ path: f.path, hash, size, type: f.type })
+        treeEntries[f.path] = casRef(hash)
       }
-      check(hash !== undefined && size !== undefined, 'PUBLICATION_FILE_INVALID')
-      descriptors.push({ path: f.path, hash, size, type: f.type })
-      treeEntries[f.path] = casRef(hash)
-    }
-    let treeRoot: string | undefined
-    if (options.includeTreeRoot !== false && descriptors.length > 0) {
-      const encodedTree = encodeTreeNode({ format: 'chronolog-tree/v1', entries: treeEntries })
-      treeRoot = casRef(await this.#o.cas.put(encodedTree.bytes, encodedTree.links, 'public'))
-    }
-    return this.#o.submit({
-      visibility: 'public',
-      awaitMaterialized: true,
-      ...opFields(options),
-      updates: [{
-        topic: '$publications',
-        input: {
-          action: 'publish',
-          entry: options.entry,
-          files: descriptors as unknown as JsonValue,
-          ...(treeRoot === undefined ? {} : { treeRoot }),
-          ...(options.expectedRevision === undefined ? {} : { expectedRevision: options.expectedRevision }),
-        },
-      }],
+      let treeRoot: string | undefined
+      if (options.includeTreeRoot !== false && descriptors.length > 0) {
+        const encodedTree = encodeTreeNode({ format: 'chronolog-tree/v1', entries: treeEntries })
+        treeRoot = casRef(await cas.put(encodedTree.bytes, encodedTree.links, 'public'))
+      }
+      return this.#o.submit({
+        visibility: 'public',
+        awaitMaterialized: true,
+        ...opFields(options),
+        updates: [{
+          topic: '$publications',
+          input: {
+            action: 'publish',
+            entry: options.entry,
+            files: descriptors as unknown as JsonValue,
+            ...(treeRoot === undefined ? {} : { treeRoot }),
+            ...(options.expectedRevision === undefined ? {} : { expectedRevision: options.expectedRevision }),
+          },
+        }],
+      })
     })
   }
 
@@ -205,21 +237,23 @@ export class SessionContent {
     readonly imports?: Readonly<Record<string, string | null>>
     readonly topics?: Readonly<Record<string, JsonValue>>
   } & OpOptions): Promise<ApplicationOperation> {
-    const pinnedImports: Record<string, JsonValue> = {}
-    for (const [spec, val] of Object.entries(options.imports ?? {})) {
-      pinnedImports[spec] = val === null || val.startsWith('cas:sha256-') ? val : `cas:sha256-${await this.#o.cas.put(utf8(val), [], 'public')}`
-    }
-    return this.#o.submit({
-      visibility: 'public',
-      awaitMaterialized: true,
-      ...opFields(options),
-      updates: [{
-        topic: '$reducers',
-        input: {
-          ...(Object.keys(pinnedImports).length > 0 ? { imports: pinnedImports } : {}),
-          ...(options.topics !== undefined ? { topics: options.topics as JsonValue } : {}),
-        },
-      }],
+    return this.#publishing([...declaredRoots(options.topics ?? {}), ...Object.values(options.imports ?? {}).flatMap(value => value === null ? [] : declaredRoots(value))], async cas => {
+      const pinnedImports: Record<string, JsonValue> = {}
+      for (const [spec, val] of Object.entries(options.imports ?? {})) {
+        pinnedImports[spec] = val === null || val.startsWith('cas:sha256-') ? val : `cas:sha256-${await cas.put(utf8(val), [], 'public')}`
+      }
+      return this.#o.submit({
+        visibility: 'public',
+        awaitMaterialized: true,
+        ...opFields(options),
+        updates: [{
+          topic: '$reducers',
+          input: {
+            ...(Object.keys(pinnedImports).length > 0 ? { imports: pinnedImports } : {}),
+            ...(options.topics !== undefined ? { topics: options.topics as JsonValue } : {}),
+          },
+        }],
+      })
     })
   }
 
@@ -235,36 +269,59 @@ export class SessionContent {
       readonly attestations?: readonly JsonValue[]
     } & OpOptions,
   ): Promise<{ readonly pkgRef: string; readonly operation: ApplicationOperation }> {
-    let pkgRef: string
-    if (typeof pkg === 'string') {
-      pkgRef = casRef(tryParseCasRef(pkg) ?? pkg)
-    } else if ('casNodes' in pkg && 'ref' in pkg) {
-      if (pkg.casNodes.length > 0) await this.#o.cas.putManyVerified(pkg.casNodes)
-      pkgRef = casRef(parseCasRef(pkg.ref))
-    } else {
-      const partition: CasPartition = (options.partition ?? pkg.partition) === 'private' && this.#o.privateLog ? 'private' : 'public'
-      pkgRef = (await putPackageDag(this.#o.cas, pkg, partition)).ref
-    }
-    const topicUpdates: Record<string, JsonValue> = {}
-    for (const [topicName, binding] of Object.entries(options.topics ?? {})) {
-      topicUpdates[topicName] = {
-        module: options.alias,
-        ...(binding.export === undefined ? {} : { export: binding.export }),
-        ...(binding.config === undefined ? {} : { config: binding.config }),
+    return this.#publishing(typeof pkg === 'string' ? declaredRoots(pkg) : 'ref' in pkg ? declaredRoots(pkg.ref) : [], async cas => {
+      let pkgRef: string
+      if (typeof pkg === 'string') {
+        pkgRef = casRef(tryParseCasRef(pkg) ?? pkg)
+      } else if ('casNodes' in pkg && 'ref' in pkg) {
+        if (pkg.casNodes.length > 0) await cas.putManyVerified(pkg.casNodes)
+        pkgRef = casRef(parseCasRef(pkg.ref))
+      } else {
+        const partition: CasPartition = (options.partition ?? pkg.partition) === 'private' && this.#o.privateLog ? 'private' : 'public'
+        pkgRef = (await putPackageDag(cas, pkg, partition)).ref
       }
-    }
-    const payload: Record<string, JsonValue> = {
-      imports: { [options.alias]: pkgRef },
-      ...(Object.keys(topicUpdates).length > 0 ? { topics: topicUpdates } : {}),
-      ...(options.attestations !== undefined ? { attestations: options.attestations } : {}),
-    }
-    const operation = await this.#o.submit({
-      visibility: 'public',
-      awaitMaterialized: true,
-      ...opFields(options),
-      updates: [{ topic: '$reducers', input: payload }],
+      const topicUpdates: Record<string, JsonValue> = {}
+      for (const [topicName, binding] of Object.entries(options.topics ?? {})) {
+        topicUpdates[topicName] = {
+          module: options.alias,
+          ...(binding.export === undefined ? {} : { export: binding.export }),
+          ...(binding.config === undefined ? {} : { config: binding.config }),
+        }
+      }
+      const payload: Record<string, JsonValue> = {
+        imports: { [options.alias]: pkgRef },
+        ...(Object.keys(topicUpdates).length > 0 ? { topics: topicUpdates } : {}),
+        ...(options.attestations !== undefined ? { attestations: options.attestations } : {}),
+      }
+      const operation = await this.#o.submit({
+        visibility: 'public',
+        awaitMaterialized: true,
+        ...opFields(options),
+        updates: [{ topic: '$reducers', input: payload }],
+      })
+      return { pkgRef, operation }
     })
-    return { pkgRef, operation }
+  }
+
+  async #publishDerivation(publication: CasPublication, drvHash: string, outputHash: string, expected: Uint8Array | null): Promise<void> {
+    const key = `${this.#o.prefix}/drv-memo/${drvHash}`, value = utf8(outputHash)
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const revision = this.#o.cas.retention.supported ? await this.#o.cas.retention.revision() : undefined
+      const current = await this.#o.store.get(key)
+      const unchanged = expected === null ? current === null : current !== null && equalBytes(expected, current)
+      if (!unchanged && (current === null || !equalBytes(current, value))) {
+        // A sibling published a newer memo. Preserve that exact pointer while retaining this
+        // explicitly returned artifact; temporary evaluation nodes remain collectible.
+        await retainDeclaredInputs(this.#o.cas, this.#o.logId, [drvHash, outputHash])
+        await publication.finish()
+        return
+      }
+      if (await publication.finish({
+        owners: [{ owner: `record/${key}`, roots: [drvHash, outputHash], mode: 'replace' }],
+        writes: [{ key, value }],
+      }, revision === undefined ? undefined : { revision })) return
+    }
+    throw new Error('SESSION_RETENTION_CONTENTION')
   }
 
   /**
@@ -283,47 +340,70 @@ export class SessionContent {
       readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
     } = {},
   ): Promise<DerivationEvalResult & { readonly attestedBy?: readonly string[] }> {
-    const cas = this.#o.cas
-    const memo = createBytesStoreDerivationMemo(this.#o.store, `${this.#o.prefix}/drv-memo/`)
     const drvHash = tryParseCasRef(drvRefOrHash) ?? drvRefOrHash
-    const partition: CasPartition = options.partition ?? 'public'
-    if (!options.skipMirror && partition === 'public') {
-      const buildersTopic = this.#o.topic('$builders') as { readonly builders?: readonly string[]; readonly threshold?: number } | null
-      const trustedBuilders = options.trustedBuilders ?? buildersTopic?.builders ?? []
-      const threshold = options.threshold ?? buildersTopic?.threshold ?? 1
-      const mirrorUrls = options.mirrors ?? this.#o.casMirrors
-      if (trustedBuilders.length > 0 && mirrorUrls.length > 0 && /^[0-9a-f]{64}$/u.test(drvHash)) {
-        for (const mirror of mirrorUrls) {
-          try {
-            const client = createCasMirrorClient(mirror)
-            const { trusted } = await client.fetchDerivationAttestations(drvHash, { trustedBuilders, threshold })
-            if (trusted === null) continue
-            const nodes = await client.fetchSubgraph(trusted.outputHash, { maxNodes: 512, maxBytes: 16 * 1024 * 1024 })
-            if (nodes.length === 0) continue
-            await cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })))
-            if (cas.hasSync(trusted.outputHash, 'public')) {
-              await memo.set(drvHash, trusted.outputHash)
-              return {
-                drvHash,
-                drvRef: casRef(drvHash),
-                outputHash: trusted.outputHash,
-                outputRef: trusted.outputRef,
-                fromCache: true,
-                attestedBy: trusted.signers,
+    if (!isHash(drvHash)) throw new Error(`DRV_HASH_INVALID:${drvRefOrHash}`)
+    const held = await holdOwnedRead(this.#o.cas, 'derivation-memo', async () => {
+      const raw = await this.#o.store.get(`${this.#o.prefix}/drv-memo/${drvHash}`)
+      const decoded = raw === null ? null : new TextDecoder().decode(raw)
+      const output = decoded !== null && isHash(decoded) ? decoded : null
+      return { value: { raw, output }, roots: output === null ? [drvHash] : [drvHash, output] }
+    })
+    let publication: CasPublication | undefined
+    try {
+      publication = await this.#o.cas.beginPublication([drvHash])
+      const cas = publication.cas
+      // The evaluator's memo write is published with its output roots after the entire build.
+      const memo: DerivationMemoCache = {
+        get: async hash => hash === drvHash ? held.value.output : null,
+        set: async (hash, output) => { check(hash === drvHash && isHash(output), 'DERIVATION_MEMO_INVALID') },
+      }
+      const partition: CasPartition = options.partition ?? 'public'
+      if (!options.skipMirror && partition === 'public') {
+        const buildersTopic = this.#o.topic('$builders') as { readonly builders?: readonly string[]; readonly threshold?: number } | null
+        const trustedBuilders = options.trustedBuilders ?? buildersTopic?.builders ?? []
+        const threshold = options.threshold ?? buildersTopic?.threshold ?? 1
+        const mirrorUrls = options.mirrors ?? this.#o.casMirrors
+        if (trustedBuilders.length > 0 && mirrorUrls.length > 0 && /^[0-9a-f]{64}$/u.test(drvHash)) {
+          for (const mirror of mirrorUrls) {
+            let result: (DerivationEvalResult & { readonly attestedBy: readonly string[] }) | undefined
+            try {
+              const client = createCasMirrorClient(mirror)
+              const { trusted } = await client.fetchDerivationAttestations(drvHash, { trustedBuilders, threshold })
+              if (trusted === null) continue
+              const nodes = await client.fetchSubgraph(trusted.outputHash, { maxNodes: 512, maxBytes: 16 * 1024 * 1024 })
+              if (nodes.length === 0) continue
+              await cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })))
+              if (cas.hasSync(trusted.outputHash, 'public')) {
+                result = {
+                  drvHash,
+                  drvRef: casRef(drvHash),
+                  outputHash: trusted.outputHash,
+                  outputRef: trusted.outputRef,
+                  fromCache: true,
+                  attestedBy: trusted.signers,
+                }
               }
+            } catch { /* fall through to next mirror or local execution */ }
+            if (result !== undefined) {
+              await this.#publishDerivation(publication, drvHash, result.outputHash, held.value.raw)
+              return result
             }
-          } catch { /* fall through to next mirror or local execution */ }
+          }
         }
       }
+      const result = await evaluateDerivation({
+        drvRefOrHash,
+        cas,
+        sandbox: this.#o.sandbox(),
+        memo,
+        ...(options.partition === undefined ? {} : { partition: options.partition }),
+        ...(options.skipMemo === undefined ? {} : { skipMemo: options.skipMemo }),
+        ...(options.wasiRunners === undefined ? {} : { wasiRunners: options.wasiRunners }),
+      })
+      await this.#publishDerivation(publication, drvHash, result.outputHash, held.value.raw)
+      return result
+    } finally {
+      try { await publication?.abort() } finally { await held.release() }
     }
-    return evaluateDerivation({
-      drvRefOrHash,
-      cas,
-      sandbox: this.#o.sandbox(),
-      memo,
-      ...(options.partition === undefined ? {} : { partition: options.partition }),
-      ...(options.skipMemo === undefined ? {} : { skipMemo: options.skipMemo }),
-      ...(options.wasiRunners === undefined ? {} : { wasiRunners: options.wasiRunners }),
-    })
   }
 }

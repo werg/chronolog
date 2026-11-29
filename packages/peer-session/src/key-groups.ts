@@ -27,7 +27,7 @@ import {
   type KeyTreeEpochPayload,
   type KeyTreeSuite,
 } from '@chronolog/crypto'
-import { casRef, tryParseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, tryParseCasRef, type BytesStore, type CasPublication, type ContentAddressedStore } from '@chronolog/records'
 import {
   ANONYMOUS_AUTHOR,
   canonicalJson,
@@ -91,6 +91,12 @@ export type EffectiveKeysPolicy = Required<Pick<KeysPolicy, 'rotateOnRemove' | '
 }
 
 type OpOptions = { readonly operationId?: string; readonly authorTimestampMs?: bigint }
+
+/** Tree CAS remains held until the enclosing signed operation has durable input ownership. */
+export interface PreparedKeyUpdates {
+  readonly updates: TopicUpdate[]
+  readonly publications: readonly CasPublication[]
+}
 
 export interface KeyGroupsOptions {
   readonly logId: string
@@ -668,6 +674,7 @@ export class KeyGroups {
     readonly epoch: number
     readonly treeRef?: string
     readonly copathBoxes?: number
+    readonly publication?: CasPublication
     readonly update: TopicUpdate
   }> {
     const state = this.keysState().groups[group]
@@ -733,21 +740,29 @@ export class KeyGroups {
         previousTree,
         ...(requestedSuite === undefined ? {} : { suite: requestedSuite }),
       })
-      const treeHash = await writeKeyTreeToCas(built.payload, (bytes, links) => this.#o.cas.put(bytes, links, 'public'))
-      const treeRef = casRef(treeHash)
-      await this.installEpochKey(nextEpoch, built.epochKey, group)
-      await this.#storeTreeNodeSeeds(built.derivedSeeds)
-      return {
-        epoch: nextEpoch,
-        treeRef,
-        copathBoxes: built.payload.copathBoxes.length,
-        update: header({
+      const publication = await this.#o.cas.beginPublication()
+      try {
+        const treeHash = await writeKeyTreeToCas(built.payload, (bytes, links) => publication.cas.put(bytes, links, 'public'))
+        const treeRef = casRef(treeHash)
+        await this.installEpochKey(nextEpoch, built.epochKey, group)
+        await this.#storeTreeNodeSeeds(built.derivedSeeds)
+        return {
           epoch: nextEpoch,
-          suite: built.payload.suite,
-          keyCommitment: epochKeyCommitment(built.epochKey),
-          mailboxVerifyKey: mailboxVerifyKey(built.epochKey),
+          publication,
           treeRef,
-        }),
+          copathBoxes: built.payload.copathBoxes.length,
+          update: header({
+            epoch: nextEpoch,
+            suite: built.payload.suite,
+            keyCommitment: epochKeyCommitment(built.epochKey),
+            mailboxVerifyKey: mailboxVerifyKey(built.epochKey),
+            treeRef,
+          }),
+        }
+      } catch (error) {
+        // No signed reference exists yet; a failed builder may safely discard its chunks.
+        await publication.abort().catch(() => {})
+        throw error
       }
     }
 
@@ -780,8 +795,8 @@ export class KeyGroups {
   }
 
   /** `$admission.setMember` companions for a new reader: an epoch-0 key, history boxes, and (tree logs) a tree join. */
-  async admissionKeyUpdates(target: GroupMemberKeys, minEpoch: number): Promise<TopicUpdate[]> {
-    const updates: TopicUpdate[] = []
+  async admissionKeyUpdates(target: GroupMemberKeys, minEpoch: number): Promise<PreparedKeyUpdates> {
+    const updates: TopicUpdate[] = [], publications: CasPublication[] = []
     const group = this.keysState().groups[DEFAULT_KEY_GROUP]
     if (group === undefined || group.currentEpoch < 0) {
       const existingEpoch0 = this.#keys.get(DEFAULT_KEY_GROUP, 0)
@@ -790,7 +805,8 @@ export class KeyGroups {
         ...(existingEpoch0 === undefined ? {} : { newEpochKey: existingEpoch0 }),
       })
       updates.push(built.update)
-      return updates
+      if (built.publication !== undefined) publications.push(built.publication)
+      return { updates, publications }
     }
     const epochBoxes = await this.sealHeldEpochs(DEFAULT_KEY_GROUP, KEYS_REGISTRY, target, minEpoch)
     if (Object.keys(epochBoxes).length > 0) {
@@ -803,24 +819,33 @@ export class KeyGroups {
     if (this.keysPolicy().distribution === 'tree' && this.#o.isAdministrator(this.#self)) {
       const built = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { mode: 'tree', extraMembers: [target] })
       if (built.treeRef !== undefined) updates.push(built.update)
+      if (built.publication !== undefined) publications.push(built.publication)
     }
-    return updates
+    return { updates, publications }
   }
 
   /** Rotations a member removal must carry first (every group whose latest epoch the member holds). */
-  async removalRotations(publicKey: string, rotateEpoch: boolean | undefined): Promise<TopicUpdate[]> {
-    const updates: TopicUpdate[] = []
-    if (!this.#o.privateLog) return updates
-    for (const group of Object.keys(this.keysState().groups).sort()) {
-      const state = this.keysState().groups[group]
-      const holds = latestEpochHolders(state).includes(publicKey)
-      const shouldRotate = group === DEFAULT_KEY_GROUP
-        ? (rotateEpoch ?? this.keysPolicy(group).rotateOnRemove)
-        : holds && this.keysPolicy(group).rotateOnRemove && rotateEpoch !== false
-      if (!shouldRotate || (group === DEFAULT_KEY_GROUP && state !== undefined && state.currentEpoch < 0 && !holds)) continue
-      updates.push((await this.buildRotationUpdate(group, { excludeMembers: [publicKey] })).update)
+  async removalRotations(publicKey: string, rotateEpoch: boolean | undefined): Promise<PreparedKeyUpdates> {
+    const updates: TopicUpdate[] = [], publications: CasPublication[] = []
+    if (!this.#o.privateLog) return { updates, publications }
+    try {
+      for (const group of Object.keys(this.keysState().groups).sort()) {
+        const state = this.keysState().groups[group]
+        const holds = latestEpochHolders(state).includes(publicKey)
+        const shouldRotate = group === DEFAULT_KEY_GROUP
+          ? (rotateEpoch ?? this.keysPolicy(group).rotateOnRemove)
+          : holds && this.keysPolicy(group).rotateOnRemove && rotateEpoch !== false
+        if (!shouldRotate || (group === DEFAULT_KEY_GROUP && state !== undefined && state.currentEpoch < 0 && !holds)) continue
+        const built = await this.buildRotationUpdate(group, { excludeMembers: [publicKey] })
+        updates.push(built.update)
+        if (built.publication !== undefined) publications.push(built.publication)
+      }
+      return { updates, publications }
+    } catch (error) {
+      // None of these companion rotations has been submitted yet.
+      await Promise.all(publications.map(publication => publication.abort().catch(() => {})))
+      throw error
     }
-    return updates
   }
 
   /**
@@ -881,6 +906,9 @@ export class KeyGroups {
       ...opFields(options),
       updates: [built.update],
     })
+    // submit awaited materialization and its durable input-root publication. On uncertain
+    // submit errors the pending hold remains recoverable instead of discarding signed input CAS.
+    await built.publication?.finish()
     return {
       epoch: built.epoch,
       ...(built.treeRef === undefined ? {} : { treeRef: built.treeRef, copathBoxes: built.copathBoxes ?? 0 }),
@@ -1098,23 +1126,29 @@ export class KeyGroups {
         },
       })
       const updates: TopicUpdate[] = [built.update]
-      const topics = options.topics ?? {}
-      if (Object.keys(topics).length > 0) {
-        const reducers = this.#o.kernel().topic('$reducers') as { readonly topics?: Record<string, unknown> } | null
-        const bound = reducers?.topics ?? {}
-        const bindings: Record<string, JsonValue> = {}
-        for (const [name, b] of Object.entries(topics)) {
-          check(!isControlTopic(name) && !Object.hasOwn(bound, name), 'GROUP_TOPIC_ALREADY_BOUND')
-          bindings[name] = {
-            module: b.module,
-            ...(b.export === undefined ? {} : { export: b.export }),
-            ...(b.config === undefined ? {} : { config: b.config }),
-            group,
+      try {
+        const topics = options.topics ?? {}
+        if (Object.keys(topics).length > 0) {
+          const reducers = this.#o.kernel().topic('$reducers') as { readonly topics?: Record<string, unknown> } | null
+          const bound = reducers?.topics ?? {}
+          const bindings: Record<string, JsonValue> = {}
+          for (const [name, b] of Object.entries(topics)) {
+            check(!isControlTopic(name) && !Object.hasOwn(bound, name), 'GROUP_TOPIC_ALREADY_BOUND')
+            bindings[name] = {
+              module: b.module,
+              ...(b.export === undefined ? {} : { export: b.export }),
+              ...(b.config === undefined ? {} : { config: b.config }),
+              group,
+            }
           }
+          updates.push({ topic: '$reducers', input: { topics: bindings } })
         }
-        updates.push({ topic: '$reducers', input: { topics: bindings } })
+      } catch (error) {
+        await built.publication?.abort().catch(() => {})
+        throw error
       }
       const operation = await this.#submitGroupOp(updates, options)
+      await built.publication?.finish()
       return { groupId: group, epoch: built.epoch, operation }
     },
 

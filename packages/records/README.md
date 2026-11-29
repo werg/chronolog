@@ -14,7 +14,7 @@ Storage and framing for Chronolog: the `BytesStore` interface and its implementa
 
 Consumers that publish a shared mutable index must check this capability before compacting the records it replaces. A `get` followed by `put`, or a queue on one store object, cannot substitute for a comparison atomic across all writers. Without the capability, retain the original records.
 
-`conditionalBatch({ key, expected }, mutations, options?)` extends the same atomic comparison to a bounded transaction of puts and deletes. Each mutation is `{ key, value }`, with `null` deleting the key. All three stores implement it in the same transaction machinery as `compareAndSwap`; duplicate mutation keys are rejected. The 128-mutation limit includes application data and every revision or ownership record. A mismatch performs no mutations and emits no changelog entries. A quota or storage error aborts the complete batch. Buffers are captured before queued work, and successful results respect the requested durability. Consumers must not emulate this capability using separate reads and writes.
+`conditionalBatch({ key, expected }, mutations, options?)` extends the same atomic comparison to a bounded transaction of puts and deletes. Each mutation is `{ key, value }`, with `null` deleting the key. All three stores implement it in the same transaction machinery as `compareAndSwap`; duplicate mutation keys are rejected. The 128-mutation limit includes application data and every revision or ownership record. A mismatch performs no mutations and emits no changelog entries. Transaction failures, including quota failures, roll back the batch. A lost acknowledgement after commit is uncertain: the retention helper propagates that error and never treats it as permission to retry an allocation. Buffers are captured before queued work, and successful results respect the requested durability. Consumers must not emulate this capability using separate reads and writes.
 
 ### Shared CAS ownership
 
@@ -33,6 +33,30 @@ Pending publications use an empty live parent and bounded child owners for every
 `ContentAddressedStore` holds canonical explicit-link `CasNode`s, `hash = hashDomain('cas', cbor([bytes, sortedUniqueLinks]))`, in a `public` or `private` partition. It supports verified batch puts (`putManyVerified`), subgraph collection for one-round-trip pulls, and exact mark-and-sweep GC.
 
 Async `put` is durable before returning. `put(bytes, links, partition, { staged: true })` explicitly joins an active replay batch and is persisted by `flushBatch`; without an active batch it remains durable. The opt-in does not change ordinary writes made concurrently with a replay batch.
+
+### Publishing and retaining a graph
+
+Raw CAS puts create unrooted immutable values. Use `beginPublication()` when constructing a graph in a shared store: its scoped `cas` has the same read cache and partition rules, while each node write atomically acquires a temporary hold. Publish the graph's durable roots and its application reference together before completing that hold:
+
+```ts
+const publication = await cas.beginPublication()
+try {
+  const leaf = await publication.cas.put(new TextEncoder().encode('page content'))
+  const root = await publication.cas.put(new Uint8Array(), [leaf])
+  await publication.finish({
+    owners: [{ owner: `saved-page/${root}`, roots: [root] }],
+    writes: [{ key: `saved-page/${root}`, value: new TextEncoder().encode(root) }],
+  })
+} finally {
+  await publication.abort() // Idempotent after success, cancellation or a lost commit reply.
+}
+```
+
+The example uses an immutable reference. A mutable cache or draft must read its current record under `cas.retention.revision()` and pass that revision to `finish(update, { revision })`. A `false` result leaves the publication alive; reread the record and recheck its generation before retrying. The caller must decide whether it still owns that slot. `finish` seals the scope synchronously before awaiting storage, so a late write cannot fall outside its final roots. An uncertain error leaves it sealed until explicit retirement. Aborting removes only this publication's hold; independent views, logs and successfully published references remain protected.
+
+Replay batches use an explicit handle: `const batch = cas.beginBatch()`, followed by `await cas.flushBatch(batch)` or `cas.rollbackBatch(batch)`. Every concurrent replay retains its own staged bytes. Closing an old handle cannot close a different replay, and a flush records only the partitions it actually persisted. A batch may transfer its result to an allocated live owner with `flushBatch(batch, { retention: { owner, roots } })`. Within a publication, use `publication.cas.beginBatch()` and its scoped writer; the outer hold survives the flush until its reference commits.
+
+`await cas.pin(hash)` creates an independent durable local hold; `await cas.unpin(hash)` retires only that store instance's pin. `collectGarbage(extraRoots)` marks the union of **all** durable owners, live states, views, pins and unfinished publications in the shared CAS namespace. Each deletion batch is conditional on the mark revision. A racing publication forces another mark. `deleteNodes` obeys the same ownership rule, including when content is explicitly discarded. A changed sweep epoch invalidates cached claims of persistence before subsequent writes. Incapable backends skip destructive collection; an existing CAS without ownership metadata fails closed instead of assuming its bytes are expendable.
 
 `prepareCasNode(bytes, links)` copies, encodes and hashes a node once, returning an opaque immutable handle. `putPrepared(handle, partition, options)` uses the same durability and partition rules as `put`; `putPreparedSync` stages it like `putSync`. Reusing a prepared node in another store, after rollback or after garbage collection still performs the required write. A prepared handle is reusable host computation, not proof that the bytes are available in a particular store or partition.
 
