@@ -29,6 +29,7 @@ import {
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import { jsonDigest } from './json-tree.js'
 import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
+import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
 import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
 import { ReducerStuckError, UNMETERED_FUEL } from './wasm-sandbox.js'
 import type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
@@ -873,6 +874,7 @@ export class TopicKernel {
   readonly #policyContextDigest: string
 
   #order: KernelOperationInput[] = []
+  readonly #sortedInputs = new SortedInputIndex<KernelOperationInput>(compareInputOrder)
   readonly #replaySliceMs: number
   #outcomes: KernelOperationOutcome[] = []
   #topics: Record<string, JsonValue>
@@ -1408,7 +1410,7 @@ export class TopicKernel {
   async #materializeNow(inputs: readonly KernelOperationInput[]): Promise<KernelMaterializeResult> {
     if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
     // Filter for blindHostMode and logId, sort strictly by canonical comparator
-    const eligible: KernelOperationInput[] = []
+    const entries: SortedInputEntry<KernelOperationInput>[] = []
     const seenIds = new Set<string>()
     for (const item of inputs) {
       const meta = metaOf(item)
@@ -1418,9 +1420,10 @@ export class TopicKernel {
       if (this.#frontierOpIds.has(opIdHex)) continue
       if (seenIds.has(opIdHex)) continue
       seenIds.add(opIdHex)
-      eligible.push(item)
+      entries.push({ id: opIdHex, item })
     }
-    eligible.sort(compareInputOrder)
+    // Canonical order, reusing the previous pass's order (exactly a full sort; sorted-inputs.ts).
+    const eligible = this.#sortedInputs.update(entries)
 
     // Find first divergence point from current materialized prefix
     let diff = 0

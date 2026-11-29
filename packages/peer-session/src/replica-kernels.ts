@@ -206,7 +206,7 @@ export class ReplicaKernels {
    */
   async admitHistory(d: ControlPassDeps): Promise<{
     readonly control: TopicKernel
-    readonly all: Map<string, KernelOperationInput>
+    readonly all: ReadonlyMap<string, KernelOperationInput>
     readonly rewrapped: boolean
   }> {
     const publicOps = d.facts.publicInputs()

@@ -66,9 +66,10 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 /** Map that mirrors its keys into a reconciliation id set and reports additions (with their source). */
 class FactMap<V> extends Map<string, V> {
   #source: string | undefined
-  constructor(readonly ids: FactIdSet, readonly onAdd: (key: string, source: string | undefined) => void) { super() }
+  constructor(readonly ids: FactIdSet, readonly onAdd: (key: string, source: string | undefined) => void, readonly onChange: (key: string, value: V | undefined) => void = () => undefined) { super() }
   override set(key: string, value: V): this {
     if (this.ids !== undefined && !super.has(key)) { this.ids.add(key); this.onAdd(key, this.#source) }
+    this.onChange(key, value)
     return super.set(key, value)
   }
   /** Insert a fact delivered by peer link `source` (synchronous, so concurrent local writes are never mis-tagged). */
@@ -78,22 +79,28 @@ class FactMap<V> extends Map<string, V> {
   }
   override delete(key: string): boolean {
     this.ids.delete(key)
+    this.onChange(key, super.get(key))
     return super.delete(key)
   }
   override clear(): void {
     this.ids.clear()
+    for (const [key, value] of this) this.onChange(key, value)
     super.clear()
   }
 }
 
 /** Envelope map that also indexes the op ids it holds (an op can sit in several rewrapped envelopes). */
 class EnvelopeFactMap extends FactMap<StoredEncryptedEnvelope> {
-  readonly #opIds = new Map<string, number>()
+  readonly #opIds = new Map<string, Set<string>>()
   holdsOp(opId: string): boolean { return this.#opIds.has(opId) }
+  /** Digests of the envelopes holding `opId` (header op id), in insertion order. */
+  digestsOf(opId: string): ReadonlySet<string> | undefined { return this.#opIds.get(opId) }
   override set(key: string, value: StoredEncryptedEnvelope): this {
     if (!this.has(key)) {
       const opId = value.head.opId
-      this.#opIds.set(opId, (this.#opIds.get(opId) ?? 0) + 1)
+      let digests = this.#opIds.get(opId)
+      if (digests === undefined) this.#opIds.set(opId, digests = new Set())
+      digests.add(key)
     }
     return super.set(key, value)
   }
@@ -101,9 +108,9 @@ class EnvelopeFactMap extends FactMap<StoredEncryptedEnvelope> {
     const value = this.get(key)
     if (value !== undefined) {
       const opId = value.head.opId
-      const count = (this.#opIds.get(opId) ?? 1) - 1
-      if (count <= 0) this.#opIds.delete(opId)
-      else this.#opIds.set(opId, count)
+      const digests = this.#opIds.get(opId)
+      digests?.delete(key)
+      if (digests?.size === 0) this.#opIds.delete(opId)
     }
     return super.delete(key)
   }
@@ -210,8 +217,8 @@ export class FactStore {
   readonly #publicIds = new FactIdSet()
   readonly #privateIds = new FactIdSet()
   #pendingDelta: { scope: FactScope; id: string; source?: string }[] = []
-  readonly #publicOps = new FactMap<StoredPublicOp>(this.#publicIds, (id, source) => this.#recordDelta('public', id, source))
-  readonly #envelopes = new EnvelopeFactMap(this.#privateIds, (id, source) => this.#recordDelta('private', id, source))
+  readonly #publicOps = new FactMap<StoredPublicOp>(this.#publicIds, (id, source) => this.#recordDelta('public', id, source), opId => { this.#touch(opId) })
+  readonly #envelopes = new EnvelopeFactMap(this.#privateIds, (id, source) => this.#recordDelta('private', id, source), (_digest, entry) => { if (entry !== undefined) this.#touch(entry.head.opId) })
   readonly #evidence = new FactMap<AdmissionEvidence>(this.#publicIds, (id, source) => this.#recordDelta('public', id, source))
   readonly #undecrypted = new Set<string>()
   /**
@@ -243,6 +250,13 @@ export class FactStore {
   /** `${visibility}\0${operationId}` -> opId for ops authored by this identity (submit idempotency). */
   readonly #ownOpsByIdempotencyKey = new Map<string, string>()
   readonly #listeners = new Set<(delta: FactsDelta) => void>()
+  /**
+   * `kernelInputs()` maintained incrementally: every change that can alter an op's input (a fact
+   * added or removed, an envelope decrypted, a deferred op loaded, a stored body read) touches its
+   * op id, and the next call recomputes only touched ops. Each call returns an immutable snapshot.
+   */
+  #inputMaps: { readonly pub: ReadonlyMap<string, KernelOperationInput>; readonly full: ReadonlyMap<string, KernelOperationInput> } | null = null
+  readonly #touched = new Set<string>()
 
   constructor(options: FactStoreOptions) {
     this.#store = options.store
@@ -336,6 +350,7 @@ export class FactStore {
     const order = entry.held?.order
     check(order === undefined || (core.authorTimestampMs === order.authorTimestampMs && sameBytes(core.author, order.author) && core.visibility === 'public'), 'FACT_STORE_CORRUPT')
     entry.body ??= { raw, signed, core }
+    this.#touch(opId)
     return entry.body
   }
 
@@ -417,6 +432,14 @@ export class FactStore {
     if (known !== undefined) return { opId: bytesToHex(known.opId), core: known.core }
     const deferredHit = this.#lookupDeferred(idOrOperationId)
     if (deferredHit !== null) return deferredHit
+    // Indexed: an envelope holding the op (by op id, or by an own op's operation id).
+    for (const opId of [idOrOperationId, this.#ownOperationIds.get(idOrOperationId)]) {
+      if (opId === undefined) continue
+      for (const digest of this.#envelopes.digestsOf(opId) ?? []) {
+        const entry = this.#envelopes.get(digest)
+        if (entry?.decrypted?.opId === opId) return { opId, core: entry.decrypted.core }
+      }
+    }
     for (const [k, v] of this.#publicOps) {
       const operationId = v.body?.core.operationId ?? v.held?.operationId
       const author = v.body?.core.author ?? v.held?.order.author
@@ -547,7 +570,53 @@ export class FactStore {
   }
 
   /** Kernel inputs of every public op plus (unless `publicOnly`) every decrypted encrypted op. */
-  kernelInputs(publicOnly: boolean): Map<string, KernelOperationInput> {
+  kernelInputs(publicOnly: boolean): ReadonlyMap<string, KernelOperationInput> {
+    let maps = this.#inputMaps
+    if (maps === null) {
+      maps = { pub: this.#buildKernelInputs(true), full: this.#buildKernelInputs(false) }
+      this.#touched.clear()
+    } else if (this.#touched.size > 0) {
+      const pub = new Map(maps.pub)
+      const full = new Map(maps.full)
+      for (const opId of this.#touched) {
+        const p = this.#publicOps.get(opId)
+        const pubInput = p === undefined ? undefined : this.#publicInput(opId, p)
+        if (pubInput === undefined) pub.delete(opId)
+        else pub.set(opId, pubInput)
+        const input = pubInput ?? this.#envelopeInput(opId)
+        if (input === undefined) full.delete(opId)
+        else full.set(opId, input)
+      }
+      this.#touched.clear()
+      maps = { pub, full }
+    }
+    this.#inputMaps = maps
+    return publicOnly ? maps.pub : maps.full
+  }
+
+  #touch(opId: string): void { if (this.#inputMaps !== null) this.#touched.add(opId) }
+
+  /**
+   * The kernel input of an op held only in envelopes: the decrypted (or deferred) envelope sealed
+   * under the lowest epoch (first held among equals), so the group's `policy.maxOpsPerEpoch`
+   * input never depends on arrival order. Exactly what `#buildKernelInputs` picks for the op.
+   */
+  #envelopeInput(opId: string): KernelOperationInput | undefined {
+    let chosen: StoredEncryptedEnvelope | undefined
+    for (const digest of this.#envelopes.digestsOf(opId) ?? []) {
+      const entry = this.#envelopes.get(digest)
+      if (entry === undefined) continue
+      const held = entry.decrypted?.opId ?? (this.#deferred.has(entry.digest) ? entry.head.opId : undefined)
+      if (held !== opId) continue
+      if (chosen === undefined || entry.head.epoch < chosen.head.epoch) chosen = entry
+    }
+    if (chosen === undefined) return undefined
+    return chosen.decrypted !== undefined
+      ? this.#kernelInput(opId, chosen.decrypted.core, { group: chosen.head.group, epoch: chosen.head.epoch })
+      : this.#deferredInput(opId, chosen, chosen.head.group, chosen.head.epoch)
+  }
+
+  #buildKernelInputs(publicOnly: boolean): Map<string, KernelOperationInput> {
     const byOpId = new Map<string, KernelOperationInput>()
     for (const [opId, entry] of this.#publicOps) byOpId.set(opId, this.#publicInput(opId, entry))
     if (publicOnly) return byOpId
@@ -613,6 +682,7 @@ export class FactStore {
     if (this.#envelopes.has(digest)) return
     this.#envelopes.set(digest, { digest, head, body: null, fromStore: true })
     this.#deferred.set(digest, held.order)
+    this.#touch(head.opId)
     this.#deferredOperationIds.set(head.opId, held.operationId)
     this.#deferredByOp.set(head.opId, digest)
     if (bytesToHex(held.order.author) === this.#identity.publicKey) {
@@ -637,6 +707,7 @@ export class FactStore {
       if (known === undefined || known.order.visibility !== 'encrypted' || !sameBytes(entry.body.envelope.author, known.order.author)) continue
       this.#undecrypted.delete(digest)
       this.#deferred.set(digest, known.order)
+      this.#touch(opId)
       this.#deferredOperationIds.set(opId, known.operationId)
       this.#deferredByOp.set(opId, digest)
       if (bytesToHex(known.order.author) === self) {
@@ -666,6 +737,7 @@ export class FactStore {
         if (entry.decrypted === undefined && pending !== undefined && pending.currentEnvelopeDigest === entry.digest) {
           // Own pending op: the local-pending record holds the signed plaintext of this envelope.
           entry.decrypted = { opId, signed: pending.signed, core: pending.core }
+          this.#touch(opId)
         }
         if (entry.decrypted === undefined) {
           const keys = this.#candidates?.(group, epoch) ?? []
@@ -676,6 +748,7 @@ export class FactStore {
         // The cache's order fields must be the op's own (it is this device's sealed artifact).
         if (core.authorTimestampMs !== order.authorTimestampMs || !sameBytes(core.author, order.author)) throw new Error('KERNEL_INPUT_ORDER_MISMATCH')
         this.#deferred.delete(entry.digest)
+        this.#touch(opId)
         if (this.#deferredByOp.get(opId) === entry.digest) this.#deferredByOp.delete(opId)
       },
     }
@@ -694,6 +767,7 @@ export class FactStore {
     await this.#store.put(`${this.#prefix}/public-op/${opId}`, raw, { durability: 'strict' })
     this.#publicOps.set(opId, { body: { raw, signed, core } })
     this.#ownOpsByIdempotencyKey.set(`${core.visibility}\0${core.operationId}`, opId)
+    this.#ownOperationIds.set(core.operationId, opId)
   }
 
   /** Durably store an encrypted op this identity authored: its envelope plus its `local-pending` record. */
@@ -714,6 +788,7 @@ export class FactStore {
       { key: `${this.#prefix}/local-pending/${input.opId}`, value: encodeLocalPending(input.raw, input.envelopeDigest, input.epoch, input.commitment) },
     ], { durability: 'strict' })
     this.#ownOpsByIdempotencyKey.set(`${input.core.visibility}\0${input.core.operationId}`, input.opId)
+    this.#ownOperationIds.set(input.core.operationId, input.opId)
     this.#envelopes.set(input.envelopeDigest, {
       digest: input.envelopeDigest,
       head: envelopeHead(input.envelope),
@@ -1065,6 +1140,7 @@ export class FactStore {
       const pending = this.#localPending.get(entry.head.opId)
       if (pending !== undefined && pending.currentEnvelopeDigest === digest) {
         entry.decrypted = { opId: entry.head.opId, signed: pending.signed, core: pending.core }
+        this.#touch(entry.head.opId)
         this.#undecrypted.delete(digest)
         continue
       }
@@ -1114,6 +1190,7 @@ export class FactStore {
       if (!sameBytes(verified.opId, envelope.opId)) return
       if (!sameBytes(envelope.author, ANONYMOUS_AUTHOR) && !sameBytes(verified.core.author, envelope.author)) return
       entry.decrypted = { opId: bytesToHex(verified.opId), signed, core: verified.core }
+      this.#touch(entry.head.opId)
       this.#undecrypted.delete(digest)
     } catch {
       // Cannot decrypt / forged ciphertext — stays undecryptable

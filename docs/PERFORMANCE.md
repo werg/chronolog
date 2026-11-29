@@ -551,3 +551,29 @@ not reduces. The hashed bytes (`sha256Sync.bytes`) are operation ids of large PQ
 grant ops (computed at ingest and again at signature verification), CAS node ids and the Merkle
 digests of new containers; no bucket is re-hashed whole per op.
 
+
+## Incremental writes (per-write cost)
+
+An interactive write (`command` → materialized) re-ran whole-history host work on every pass:
+the admission refs of every op, the fact store's kernel-input map, a full canonical sort of every
+eligible input, and the pending-rewrap check of every own pending op. Now:
+
+- `admissionOpRef` is memoized per (immutable) kernel input.
+- `FactStore.kernelInputs()` is maintained incrementally: every change that can alter an op's
+  input touches its op id and the next call recomputes only touched ops (immutable snapshots).
+- The kernel keeps a running canonical order (`sorted-inputs.ts`): new ops are inserted by binary
+  search when every previous op is still eligible, otherwise it sorts in full. Both give exactly
+  the full sort (randomized differential tests, kernel and session level).
+- An own pending op found current against a `$keys`/`$reducers` state is not re-examined until
+  either changes; `FactStore.lookup` finds envelopes by op id through an index, not a scan.
+
+`bench/coldopen.bench.ts --scenarios write` (30 writes after a warm open, memory store, median;
+before ran at load ≈ 7–12, after at ≈ 3–5):
+
+| N | before | after | before (`--settled`) | after (`--settled`) |
+|---|---|---|---|---|
+| 1,000 | 19.6 ms | 8.8 ms | 9.8 ms | 6.1 ms |
+| 5,000 | 38.8 ms | 11.8 ms | 31.4 ms | 10.5 ms |
+
+What remains O(N) per write is the debounced local-cache persist (the full cache is re-encoded)
+and native Map copies; the folded frontier (next) bounds both by the suffix.
