@@ -46,6 +46,39 @@ async function exercise(store: BytesStore): Promise<void> {
   await fails(store.put('', Uint8Array.of(1)), 'OPFS_KEY_INVALID')
   await fails(store.get('x'.repeat(4097)), 'OPFS_KEY_INVALID')
 }
+async function idbCompareAndSwap(name: string): Promise<void> {
+  let a = await IndexedDbBytesStore.open(name), b = await IndexedDbBytesStore.open(name)
+  try {
+    check(!await a.compareAndSwap('index', new Uint8Array(), Uint8Array.of(1)), 'CAS absent differs from empty')
+    check(await a.compareAndSwap('index', null, new Uint8Array(), { durability: 'strict' }), 'CAS initializes an absent key')
+    check(!await b.compareAndSwap('index', null, Uint8Array.of(1)), 'CAS cannot initialize an empty value twice')
+    let expected = new Uint8Array()
+    for (let round = 0; round < 8; round++) {
+      const proposals = [Uint8Array.of(round, 1), Uint8Array.of(round, 2)]
+      const seq = await a.latestChangeSeq()
+      const winners = await Promise.all([
+        a.compareAndSwap('index', expected, proposals[0]!, { durability: 'strict' }),
+        b.compareAndSwap('index', expected, proposals[1]!, { durability: 'strict' }),
+      ])
+      check(winners.filter(Boolean).length === 1, 'CAS has one winner across independent database connections')
+      expected = proposals[winners.indexOf(true)]!
+      const actual = await b.get('index')
+      check(actual?.length === expected.length && expected.every((byte, index) => actual[index] === byte), 'CAS stores exactly the winner')
+      const changes = await a.readChangesSince(seq)
+      check(changes.latestSeq === seq + 1 && changes.changes.length === 1 && changes.changes[0]!.key === 'index', 'failed CAS creates no changelog entry')
+    }
+    const captured = expected.slice(), after = Uint8Array.of(7, 8)
+    const writing = a.compareAndSwap('index', captured, after, { durability: 'strict' })
+    captured.fill(99); after.fill(99)
+    check(await writing, 'CAS captures both arguments before queued work')
+    await a.close(); await b.close()
+    a = await IndexedDbBytesStore.open(name); b = await IndexedDbBytesStore.open(name)
+    const persisted = await b.get('index')
+    check(persisted?.[0] === 7 && persisted[1] === 8, 'CAS persists captured bytes across reopen')
+    persisted[0] = 99
+    check((await a.get('index'))?.[0] === 7, 'CAS returns no mutable storage alias')
+  } finally { await a.close(); await b.close() }
+}
 async function idbConformance(name: string): Promise<void> {
   let store = await IndexedDbBytesStore.open(name)
   check((await store.entries()).length === 0, 'empty IDB enumeration')
@@ -94,6 +127,10 @@ async function idbConformance(name: string): Promise<void> {
   database.close()
   store = await IndexedDbBytesStore.open(name)
   await fails(store.get('ordering'), 'INDEXEDDB_VALUE_CORRUPT')
+  const corruptSeq = await store.latestChangeSeq()
+  await fails(store.compareAndSwap('ordering', null, Uint8Array.of(7)), 'INDEXEDDB_VALUE_CORRUPT')
+  check(await store.latestChangeSeq() === corruptSeq, 'corrupt CAS comparison publishes no change')
+  await fails(store.get('ordering'), 'INDEXEDDB_VALUE_CORRUPT')
   await store.close()
 }
 
@@ -136,6 +173,7 @@ async function run(name: string): Promise<{ id: string; storageId: string; backe
   await device.close()
 
   await idbConformance(name + '-conformance')
+  await idbCompareAndSwap(name + '-cas')
   await wipeProfile(name + '-wipe')
   return { id: device.identity.publicKey, storageId: device.storageId, backend: report.events.backend }
 }
@@ -143,6 +181,11 @@ async function resume(name: string): Promise<{ id: string; storageId: string }> 
   const device = await openBrowserDevice({ name })
   const storage = await device.openStorage()
   check((await storage.store.get('history/test'))?.[0] === 7, 'worker restart read')
+  const swapped = await IndexedDbBytesStore.open(name + '-cas')
+  try {
+    const value = await swapped.get('index')
+    check(value?.[0] === 7 && value[1] === 8, 'strict CAS survives browser restart')
+  } finally { await swapped.close() }
   const result = { id: device.identity.publicKey, storageId: device.storageId }
   await device.close()
   return result

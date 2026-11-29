@@ -10,6 +10,10 @@ Storage and framing for Chronolog: the `BytesStore` interface and its implementa
 - **`IndexedDbBytesStore` (`@chronolog/records/indexeddb-browser`):** multi-tab ACID IndexedDB store with an atomic delta changelog. The changelog is pruned to what every live tab has acknowledged, bounded by `changelogWindow`; a tab whose cursor fell below the pruned floor gets `reset: true` and rescans. `probeIndexedDbBytesStore()` tests a scratch database.
 - **Record envelopes (`record-envelope.ts`):** every stored value is length-bounded and checksummed (`MAX_RECORD_VALUE_BYTES`, `crc32`).
 
+`compareAndSwap(key, expected, next, options?)` is an optional atomic publication capability implemented by all three stores. It replaces a value only when its current bytes exactly match `expected`; `null` requires the key to be absent, and differs from an empty byte array. Both input buffers are captured when called. A successful swap has the same persistence guarantee as a write with those options. A failed comparison changes neither the value nor its delta changelog. The IndexedDB implementation compares and writes in one transaction shared across connections and tabs, including the changelog update; the native worker uses one SQLite transaction with `synchronous=FULL`. Memory storage provides atomicity within the shared store object and remains ephemeral.
+
+Consumers that publish a shared mutable index must check this capability before compacting the records it replaces. A `get` followed by `put`, or a queue on one store object, cannot substitute for a comparison atomic across all writers. Without the capability, retain the original records.
+
 ## Content-addressed store
 
 `ContentAddressedStore` holds canonical explicit-link `CasNode`s, `hash = hashDomain('cas', cbor([bytes, sortedUniqueLinks]))`, in a `public` or `private` partition. It supports verified batch puts (`putManyVerified`), subgraph collection for one-round-trip pulls, and exact mark-and-sweep GC.

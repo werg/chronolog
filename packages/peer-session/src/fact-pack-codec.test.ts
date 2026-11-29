@@ -46,4 +46,33 @@ describe('fact-pack index metadata', () => {
     const digest = hexToBytes(record(1, parent).digest)
     expect(() => decodeFactPack(encodeCanonicalCbor([FACT_PACK_TAG, [[digest, new Uint8Array([1])], [digest, new Uint8Array([2])]]]))).toThrow('FACT_PACK_INVALID')
   })
+
+  it('unions partial indexes monotonically and rejects conflicting metadata for the same digest', () => {
+    const first = record(1, parent), second = record(2, child)
+    const left = PackedFacts.empty().with([packHash], [[first]])
+    const right = PackedFacts.empty().with(['ee'.repeat(32)], [[first, second]])
+    const merged = left.merge(right)
+    expect(merged.size).toBe(2)
+    expect(merged.merge(left)).toBe(merged)
+    expect(merged.merge(right)).toBe(merged)
+    expect(merged.with(['ff'.repeat(32)], [[first, first]])).toBe(merged)
+    for (const changed of [
+      { logId: hexToBytes(child) }, { author: hexToBytes(child) }, { operationId: 'other' },
+      { authorTimestampMs: 9n }, { group: child }, { epoch: 1 }, { opId: second.opId },
+    ]) {
+      expect(() => left.with([packHash], [[{ ...first, ...changed }]])).toThrow('FACT_PACK_METADATA_MISMATCH')
+      const conflict = PackedFacts.empty().with([packHash], [[{ ...first, ...changed }]])
+      expect(() => left.merge(conflict)).toThrow('FACT_PACK_METADATA_MISMATCH')
+    }
+  })
+
+  it('rejects a repeated digest under another operation in a decoded index', () => {
+    const encoded = PackedFacts.empty().with([packHash], [[record(1, parent), record(2, child)]]).encode()
+    const fields = decodeCanonicalCbor(encoded, DEFAULT_DECODE_LIMITS)
+    if (!Array.isArray(fields) || !(fields[5] instanceof Uint8Array)) throw new Error('expected index')
+    const records = fields[5].slice()
+    records.set(records.subarray(32, 64), 86 + 32)
+    expect(() => PackedFacts.decode(encodeCanonicalCbor([...fields.slice(0, 5), records, ...fields.slice(6)]))).toThrow('FACT_PACKS_INVALID')
+    expect(() => PackedFacts.decode(encodeCanonicalCbor([2n, ...fields.slice(1)]))).toThrow('FACT_PACKS_INVALID')
+  })
 })

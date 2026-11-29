@@ -29,7 +29,8 @@ export interface CreateApplicationSessionOptions<D extends ApplicationDefinition
    * sorts before folded history rewinds to the nearest fold checkpoint before it (one every
    * `checkpoint` folded ops, default 1024, stored in CAS) and replays from there; before the first
    * checkpoint it replays every held op. Private logs: the envelopes of folded settled ops move
-   * into CAS fact packs of `pack` ops (default 256), so a warm open lists and reads none of them.
+   * into immutable journal fact packs of `pack` ops (default 256) when storage supports atomic
+   * index publication, so a warm open lists and reads none of them. Other stores retain raw facts.
    * Local only; never changes state or digests.
    */
   readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number; readonly pack?: number }

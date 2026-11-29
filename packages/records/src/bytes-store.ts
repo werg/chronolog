@@ -1,7 +1,8 @@
 /**
  * The single local byte-storage contract for identity, controls, journals and projections.
- * One owner serializes mutations. Each put atomically replaces one key and resolves only
- * after durable persistence. get and put must not expose mutable internal byte buffers.
+ * Each put atomically replaces one key and resolves after the requested persistence boundary.
+ * Shared stores may have multiple writers; conditional publication requires compareAndSwap.
+ * Reads and writes must not expose mutable internal byte buffers.
  */
 export interface BytesStoreEntry {
   readonly key: string
@@ -21,6 +22,13 @@ export interface BytesStoreChange {
 export interface BytesStore {
   get(key: string): Promise<Uint8Array | null>
   put(key: string, bytes: Uint8Array, options?: BytesStoreWriteOptions): Promise<void>
+  /**
+   * Atomically replace one key only if its current bytes exactly equal `expected` (null means
+   * absent, not an empty value). Capture both buffers at invocation. True resolves after the
+   * requested persistence boundary; false changes neither data nor the delta changelog.
+   * This comparison must cover every writer sharing the store, not just one object or tab.
+   */
+  compareAndSwap?(key: string, expected: Uint8Array | null, next: Uint8Array, options?: BytesStoreWriteOptions): Promise<boolean>
   /** Optional durable, idempotent local eviction. */
   delete?(key: string, options?: BytesStoreWriteOptions): Promise<void>
   /** Optional batched eviction. */
@@ -80,6 +88,20 @@ export class MemoryBytesStore implements BytesStore {
     if (used > this.#quotaBytes) throw new Error('BYTES_STORE_QUOTA_EXCEEDED')
     this.#values.set(key, Uint8Array.from(bytes)); this.#usedBytes = used
     this.#recordChange(key, false)
+  }
+  async compareAndSwap(key: string, expected: Uint8Array | null, next: Uint8Array, _options?: BytesStoreWriteOptions): Promise<boolean> {
+    if (expected !== null && !(expected instanceof Uint8Array)) throw new Error('BYTES_STORE_COMPARE_INVALID')
+    if (!(next instanceof Uint8Array) || next.byteLength > this.#maxValueBytes) throw new Error('BYTES_STORE_VALUE_TOO_LARGE')
+    const before = expected === null ? null : Uint8Array.from(expected), after = Uint8Array.from(next)
+    // No asynchronous boundary separates the comparison from publication.
+    const current = this.#values.get(key)
+    if (before === null ? current !== undefined : current === undefined ||
+      before.length !== current.length || !before.every((byte, index) => byte === current[index])) return false
+    const used = this.#usedBytes - (current?.byteLength ?? 0) + after.byteLength
+    if (used > this.#quotaBytes) throw new Error('BYTES_STORE_QUOTA_EXCEEDED')
+    this.#values.set(key, after); this.#usedBytes = used
+    this.#recordChange(key, false)
+    return true
   }
   async putMany(entries: readonly BytesStoreEntry[]): Promise<void> {
     if (entries.length === 0) return

@@ -375,9 +375,9 @@ writes the heads. Inspection, `operations.get`/`retry` and idempotency see held 
 **Log keys only, and fact packs.** A device whose sealed local cache is listed under `v2/<logId>/`
 lists only that prefix: the CAS index is partial (`ContentAddressedStore.markPartial`), nodes are
 read from the store on first use, and GC, `deleteNodes` and full exports list the CAS keys once
-(`indexAll`). On private logs the envelopes of folded, settled encrypted ops move into immutable CAS
-fact packs of 256 ops (`chronolog-fact-pack/v1`, fold option `pack`) after each cache persist; one
-version-2 `fact-packs` index (86 bytes per envelope, with tables for authors, groups and original
+(`indexAll`). On private logs the envelopes of folded, settled encrypted ops move into immutable
+journal fact packs of 256 ops (`chronolog-fact-pack/v1`, fold option `pack`) after each cache persist; one
+version-3 `fact-packs` index (86 bytes per envelope, with tables for authors, groups and original
 signed log targets) indexes them, and their `enc-env/` keys and in-memory entries go. Preserving
 the signed target keeps a followed parent's operation IDs out of the child's retry namespace.
 A warm open reads that record and lists unpacked facts, so the listing does not grow with packed
@@ -388,8 +388,22 @@ again until they fold again; a history policy, a provisional snapshot or a cache
 makes every op an input (`unpackAll`). Lookups, exports, reconciliation (the packed digests are a
 sorted base of the private `FactIdSet`) and serving peers read packs on demand. Checkpoint, fork
 and audit enumeration includes packed inputs with lazy signed-body loads. A store written
-before packs migrates on its first open (its envelopes are read once). Local-pending own ops and
+without packs compacts on its first open (its envelopes are read once). Local-pending own ops and
 public ops (inputs of the control kernel) stay individual.
+
+Pack bodies live at global `fact-pack/<sha256>` journal keys outside collectible CAS and the
+per-log warm listing. The hash commits the exact tagged canonical body and is checked on read.
+A strict body write precedes atomic index publication, which precedes deleting individual
+envelope keys. Concurrent tabs publish a monotonic union through `BytesStore.compareAndSwap`;
+equal digests must agree on all metadata, and losing writers retry against the current index.
+Stores without this capability retain individual facts. A bounded retry failure also retains
+them. Stale-tab GC cannot collect these authoritative journal bodies. Newly adopted sibling
+indexes announce missing facts and register lazy execution inputs, including when their raw
+keys have already disappeared. Warm caches check coverage for every packed operation, since
+an earlier missing fact can precede an already-covered latest packed operation. Reducer input
+resources remain in CAS and use the local cache's `retainedRoots` availability metadata.
+This journal publication contract does not add cross-tab retention leases for those other CAS
+resources; each session's collector still starts from its own retained roots.
 
 A store without a sealed local cache (a never-opened device) skips all of this: it reads the
 log's few keys and nothing else (`session.open.cold` counts it, `session.open.warm` the probe).

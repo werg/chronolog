@@ -40,8 +40,9 @@ import {
 } from '@chronolog/authority'
 import type { KernelOperationInput, KernelOperationOrder } from '@chronolog/materializer'
 import { FactIdSet } from './reconcile.js'
-import { decodeFactPack, encodeFactPack, FACT_PACK_OPS, FACT_PACKS_KEY, PackedFacts, type PackedEnvelope } from './fact-packs.js'
+import { decodeFactPack, encodeFactPack, factPackHash, FACT_PACK_OPS, FACT_PACK_PREFIX, FACT_PACKS_KEY, PackedFacts, type PackedEnvelope } from './fact-packs.js'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
+import { FACTS_SOURCE_STORE } from './session-types.js'
 import type { RetentionEvidence } from './operation.js'
 import type {
   EnvelopeHead,
@@ -202,10 +203,13 @@ export interface FactStoreOptions {
   readonly maxOperations: number
   /** Ops per fact pack (default `FACT_PACK_OPS`). */
   readonly packOps?: number
-  /** Store an immutable fact-pack node (CAS, private partition); returns its hash. */
-  readonly putPack?: (bytes: Uint8Array) => Promise<string>
-  /** Read a fact-pack node's bytes, or null. */
-  readonly getPack?: (hash: string) => Promise<Uint8Array | null>
+}
+
+export interface FactPackResult {
+  /** Positions through the last complete published pack in the supplied archived op list. */
+  readonly consumed: number
+  /** Previously unseen sibling facts were adopted; materialize them and emit the fact delta. */
+  readonly changed: boolean
 }
 
 /** Result of merging a batch of peer facts. */
@@ -270,22 +274,18 @@ export class FactStore {
    */
   #inputMaps: { readonly pub: ReadonlyMap<string, KernelOperationInput>; readonly full: ReadonlyMap<string, KernelOperationInput> } | null = null
   readonly #touched = new Set<string>()
-  /** Envelopes of folded settled ops moved into CAS packs (see fact-packs.ts). */
+  /** Envelopes of folded settled ops moved into authoritative journal packs (see fact-packs.ts). */
   #packed = PackedFacts.empty()
   /** Packed digests currently also held in `#envelopes` (unpacked for a replay). */
   readonly #unpacked = new Set<string>()
   readonly #packCache = new Map<string, Map<string, Uint8Array>>()
   #lastPacked: { readonly opId: string; readonly ts: bigint; readonly author: Uint8Array } | null | undefined
-  readonly #putPack: ((bytes: Uint8Array) => Promise<string>) | undefined
-  readonly #getPack: ((hash: string) => Promise<Uint8Array | null>) | undefined
 
   /** Ops per fact pack. */
   readonly packOps: number
 
   constructor(options: FactStoreOptions) {
     this.packOps = Math.max(1, Math.min(4096, options.packOps ?? FACT_PACK_OPS))
-    this.#putPack = options.putPack
-    this.#getPack = options.getPack
     this.#store = options.store
     this.#prefix = options.prefix
     this.#logId = options.logId
@@ -846,6 +846,7 @@ export class FactStore {
     const known = this.#deferredInputs.get(opId)
     if (known !== undefined && known.group === group && known.epoch === epoch) return known
     const order = this.#deferred.get(entry.digest)!
+    const operationId = this.#deferredOperationIds.get(opId)
     const input: KernelOperationInput = {
       opId: hexToBytes(opId),
       get core(): OperationCore {
@@ -870,7 +871,8 @@ export class FactStore {
         const core = entry.decrypted?.core
         if (core === undefined) throw new Error('KERNEL_INPUT_UNAVAILABLE')
         // The cache's order fields must be the op's own (it is this device's sealed artifact).
-        if (core.authorTimestampMs !== order.authorTimestampMs || !sameBytes(core.author, order.author) || !sameBytes(core.logId, order.logId)) throw new Error('KERNEL_INPUT_ORDER_MISMATCH')
+        if (core.authorTimestampMs !== order.authorTimestampMs || !sameBytes(core.author, order.author) || !sameBytes(core.logId, order.logId) ||
+          core.operationId !== operationId) throw new Error('KERNEL_INPUT_ORDER_MISMATCH')
         this.#deferred.delete(entry.digest)
         this.#touch(opId)
         if (this.#deferredByOp.get(opId) === entry.digest) this.#deferredByOp.delete(opId)
@@ -882,23 +884,45 @@ export class FactStore {
 
   // ---- fact packs ----
 
-  /** Adopt a `fact-packs` index record (own store or a sibling tab); a smaller index is ignored. */
-  adoptPacks(bytes: Uint8Array): boolean {
-    const next = PackedFacts.decode(bytes)
-    if (next.packs.length < this.#packed.packs.length) return false
-    this.#setPacked(next)
-    return true
+  /**
+   * Adopt a monotonically growing journal index. Live adoption holds new facts as lazy inputs
+   * before announcing them; a warm open defers that step until its sealed cache identifies coverage.
+   */
+  adoptPacks(bytes: Uint8Array, options: { readonly defer?: boolean; readonly source?: string } = {}): boolean {
+    return this.#adoptPacked(PackedFacts.decode(bytes), options)
   }
 
-  #setPacked(next: PackedFacts): void {
+  #adoptPacked(incoming: PackedFacts, options: { readonly defer?: boolean; readonly source?: string } = {}): boolean {
+    const next = this.#packed.merge(incoming)
+    if (next === this.#packed) return false
+    const fresh: { readonly digest: string; readonly opId: string }[] = []
+    for (let i = 0; i < next.size; i++) {
+      const digest = next.digestAt(i)
+      if (!this.#privateIds.has(digest)) fresh.push({ digest, opId: next.opIdAt(i) })
+    }
     this.#packed = next
     this.#lastPacked = undefined
     this.#privateIds.setBase(next.size === 0 ? null : { size: next.size, has: d => next.holdsDigest(d), sorted: () => next.sortedDigests() })
     for (const digest of this.#envelopes.keys()) if (next.holdsDigest(digest)) this.#unpacked.add(digest)
+    if (options.defer !== true) {
+      for (const { digest, opId } of fresh) {
+        this.#unpack(opId)
+        this.#recordDelta('private', digest, options.source)
+      }
+    }
+    return fresh.length > 0
   }
 
-  /** CAS hashes of the fact-pack nodes (GC roots). */
+  /** Content hashes of authoritative journal packs; these are deliberately not CAS GC roots. */
   get packHashes(): readonly string[] { return this.#packed.packs }
+
+  /** Warm-cache coverage can lag a sibling's index even when its latest packed op was covered. */
+  unpackUncovered(isCovered: (opId: string) => boolean): void {
+    for (let i = 0; i < this.#packed.size; i++) {
+      const opId = this.#packed.opIdAt(i)
+      if (!isCovered(opId)) this.#unpack(opId)
+    }
+  }
 
   /** True when a packed op is held unpacked again (an input of the next pass). */
   isUnpackedOp(opId: string): boolean {
@@ -928,19 +952,22 @@ export class FactStore {
 
   /** Raw bytes of a packed envelope (re-reading the index once when a sibling tab packed it). */
   async #packedRaw(digest: string): Promise<Uint8Array | null> {
-    let i = this.#packed.recordOfDigest(digest)
+    let index = this.#packed, i = index.recordOfDigest(digest)
     if (i < 0) {
       const record = await this.#store.get(`${this.#prefix}/${FACT_PACKS_KEY}`)
       if (record === null) return null
-      this.adoptPacks(record)
-      i = this.#packed.recordOfDigest(digest)
+      // A body read must not silently adopt unrelated sibling facts. The store feed (or index
+      // publication) will adopt them, enqueue their lazy inputs and schedule materialization.
+      index = PackedFacts.decode(record)
+      i = index.recordOfDigest(digest)
       if (i < 0) return null
     }
-    const hash = this.#packed.packAt(i)
+    const hash = index.packAt(i)
     let pack = this.#packCache.get(hash)
     if (pack === undefined) {
-      const bytes = await this.#getPack?.(hash) ?? null
+      const bytes = await this.#store.get(`${FACT_PACK_PREFIX}${hash}`)
       check(bytes !== null, 'FACT_PACK_NOT_STORED')
+      check(factPackHash(bytes) === hash, 'FACT_STORE_CORRUPT')
       pack = decodeFactPack(bytes)
       this.#packCache.set(hash, pack)
       while (this.#packCache.size > 4) this.#packCache.delete(this.#packCache.keys().next().value!)
@@ -992,19 +1019,20 @@ export class FactStore {
 
   /**
    * Move the envelopes of folded ops (`opIds`, in canonical order) into fact packs of
-   * `FACT_PACK_OPS` ops: CAS pack nodes, then the index record, then the per-envelope store keys
+   * `FACT_PACK_OPS` ops: durable immutable journal bodies, then an atomic index union, then the per-envelope store keys
    * and in-memory entries are dropped. Only settled encrypted ops whose order fields are known
    * pack (own `local-pending` ops and public ops stay). Ops already packed and unpacked for a
-   * replay are dropped from memory again. Returns how many of `opIds` are settled: those up to
-   * the last op of the last pack written (the rest are considered again next time).
+   * replay are dropped from memory again. Without cross-writer compare-and-swap, original keys
+   * remain. A failed publication never deletes a fact. Newly discovered sibling facts are lazy
+   * inputs and must be materialized by the caller before it persists another local cache.
    */
-  async packFolded(opIds: readonly string[]): Promise<number> {
-    if (this.#putPack === undefined) return 0
+  async packFolded(opIds: readonly string[]): Promise<FactPackResult> {
+    if (this.#store.compareAndSwap === undefined) return { consumed: 0, changed: false }
     const ready: PackedEnvelope[][] = [], readyOps: string[][] = [], repacked: string[] = []
     let cur: PackedEnvelope[] = [], curOps: string[] = [], consumed = 0
     for (let at = 0; at < opIds.length; at++) {
       const opId = opIds[at]!
-      if (this.#packed.holdsOp(opId)) { repacked.push(opId); continue }
+      if (this.#packed.holdsOp(opId)) { repacked.push(opId); if (curOps.length === 0) consumed = at + 1; continue }
       if (this.#publicOps.has(opId) || this.#localPending.has(opId)) continue
       const digests = [...this.#envelopes.digestsOf(opId) ?? []]
       if (digests.length === 0) continue
@@ -1021,26 +1049,45 @@ export class FactStore {
       cur.push(...envs); curOps.push(opId)
       if (curOps.length === this.packOps) { ready.push(cur); readyOps.push(curOps); cur = []; curOps = []; consumed = at + 1 }
     }
+    let publishedIndex: PackedFacts | null = null
     if (ready.length > 0) {
       const hashes: string[] = []
-      for (const pack of ready) hashes.push(await this.#putPack(encodeFactPack(pack)))
-      const next = this.#packed.with(hashes, ready)
-      await this.#store.put(`${this.#prefix}/${FACT_PACKS_KEY}`, next.encode(), { durability: 'strict' })
-      this.#setPacked(next)
+      for (const pack of ready) {
+        const bytes = encodeFactPack(pack), hash = factPackHash(bytes)
+        await this.#store.put(`${FACT_PACK_PREFIX}${hash}`, bytes, { durability: 'strict' })
+        hashes.push(hash)
+      }
+      const key = `${this.#prefix}/${FACT_PACKS_KEY}`
+      let published = false
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const expected = await this.#store.get(key)
+        const current = expected === null ? PackedFacts.empty() : PackedFacts.decode(expected)
+        const next = current.merge(this.#packed).with(hashes, ready)
+        if (next !== current && !await this.#store.compareAndSwap(key, expected, next.encode(), { durability: 'strict' })) continue
+        publishedIndex = next
+        published = true
+        break
+      }
+      if (!published) return { consumed: 0, changed: false }
     }
-    const keys: string[] = []
+    const keys: string[] = [], dropped: string[] = []
+    const published = publishedIndex ?? this.#packed
     for (const opId of [...readyOps.flat(), ...repacked]) {
       for (const digest of [...this.#envelopes.digestsOf(opId) ?? []]) {
-        if (!this.#packed.holdsDigest(digest)) continue // a rewrapped envelope that arrived later stays held
+        if (!published.holdsDigest(digest)) continue // a rewrapped envelope that arrived later stays held
         keys.push(`${this.#prefix}/enc-env/${digest}`)
-        this.#dropHeld(digest)
+        dropped.push(digest)
       }
     }
     if (keys.length > 0) {
       if (this.#store.deleteMany !== undefined) await this.#store.deleteMany(keys)
       else for (const key of keys) await this.#store.delete?.(key)
     }
-    return consumed
+    // If eviction throws, leave live adoption to the index change feed. Adopting earlier would
+    // hide its new-fact signal from a later retry without ever returning changed to the caller.
+    const changed = publishedIndex !== null && this.#adoptPacked(publishedIndex, { source: FACTS_SOURCE_STORE })
+    for (const digest of dropped) this.#dropHeld(digest)
+    return { consumed, changed }
   }
 
   /**
@@ -1048,7 +1095,7 @@ export class FactStore {
    * (`isFolded`) leave memory and their stored-back keys again.
    */
   async dropRefolded(isFolded: (opId: string) => boolean): Promise<void> {
-    if (this.#unpacked.size === 0) return
+    if (this.#store.compareAndSwap === undefined || this.#unpacked.size === 0) return
     const keys: string[] = []
     for (const digest of [...this.#unpacked]) {
       const opId = this.#envelopes.get(digest)?.head.opId
@@ -1396,8 +1443,7 @@ export class FactStore {
       } catch { return false }
     }
     if (rest === FACT_PACKS_KEY) {
-      this.adoptPacks(value)
-      return false
+      return this.adoptPacks(value, { ...(source === undefined ? {} : { source }) })
     }
     if (rest.startsWith('local-pending/')) {
       const opId = rest.slice('local-pending/'.length)

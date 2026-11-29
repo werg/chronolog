@@ -143,6 +143,41 @@ export class IndexedDbBytesStore implements BytesStore {
     })
   }
 
+  async compareAndSwap(key: string, expected: Uint8Array | null, next: Uint8Array, options?: BytesStoreWriteOptions): Promise<boolean> {
+    assertRecordKey(key)
+    if (expected !== null && !(expected instanceof Uint8Array)) throw new Error('BYTES_STORE_COMPARE_INVALID')
+    if (!(next instanceof Uint8Array) || next.length > MAX_RECORD_VALUE_BYTES) throw new Error('BYTES_STORE_VALUE_LIMIT')
+    const before = expected === null ? null : Uint8Array.from(expected)
+    const raw = encodeRecordValueSync(key, next)
+    const durability = options?.durability ?? 'relaxed'
+    return this.#enqueue(async () => {
+      let failure: unknown
+      try {
+        return await this.#writeTx([TABLE, CHANGELOG], durability, tx => {
+          const table = tx.objectStore(TABLE)
+          let written = false
+          const request = table.get(key)
+          request.onsuccess = () => {
+            try {
+              const value: unknown = request.result
+              if (value !== undefined && (!(value instanceof Uint8Array) || value.length > MAX_RECORD_ENVELOPE_BYTES)) throw new Error('INDEXEDDB_VALUE_CORRUPT')
+              const current = value === undefined ? null : decodeRecordValueSync(key, value, 'INDEXEDDB_VALUE_CORRUPT')
+              if (before === null ? current !== null : current === null || before.length !== current.length ||
+                !before.every((byte, index) => byte === current[index])) return
+              table.put(raw, key)
+              tx.objectStore(CHANGELOG).add({ key, deleted: false })
+              written = true
+            } catch (error) {
+              failure = error
+              tx.abort()
+            }
+          }
+          return () => written
+        })
+      } catch (error) { throw failure ?? error }
+    })
+  }
+
   async putMany(entries: readonly BytesStoreEntry[], options?: BytesStoreWriteOptions): Promise<void> {
     if (entries.length === 0) return
     if (entries.length > 128) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))

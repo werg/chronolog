@@ -60,6 +60,23 @@ function run(store, method, args) {
     store.put.run(args.key, args.value); store.used = next
     return undefined
   }
+  if (method === 'compareAndSwap') {
+    validate(store, args.key, args.value)
+    if (args.expected !== null && !(args.expected instanceof Uint8Array)) error('BYTES_STORE_COMPARE_INVALID')
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const current = store.get.get(args.key)?.value ?? null
+      if (args.expected === null ? current !== null : current === null || args.expected.length !== current.length ||
+        !args.expected.every((byte, index) => byte === current[index])) {
+        db.exec('ROLLBACK'); return false
+      }
+      const next = store.used - (current?.length ?? 0) + args.value.length
+      if (next > store.quota) error('BYTES_STORE_QUOTA_EXCEEDED')
+      store.put.run(args.key, args.value)
+      db.exec('COMMIT'); store.used = next
+      return true
+    } catch (cause) { try { db.exec('ROLLBACK') } catch {} throw cause }
+  }
   if (method === 'putMany') {
     if (!Array.isArray(args.entries) || args.entries.length > 128) error('BYTES_STORE_BATCH_LIMIT')
     const staged = new Map()

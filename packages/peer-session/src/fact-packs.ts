@@ -1,6 +1,6 @@
 /**
  * Fact packs: the envelopes of folded, settled encrypted ops, moved out of one store key per
- * envelope into immutable CAS nodes of up to `FACT_PACK_OPS` ops (`chronolog-fact-pack/v1`), plus
+ * envelope into immutable journal values of up to `FACT_PACK_OPS` ops (`chronolog-fact-pack/v1`), plus
  * one compact index record (`fact-packs`) naming the packs and, per envelope, its digest, op id,
  * original signed target, order fields, key group, epoch and operation id.
  *
@@ -8,11 +8,13 @@
  * nodes are read when a packed envelope is needed (a replay below the fold, an export, serving a
  * peer). The index holds no per-op objects: lookups binary-search its sorted records.
  */
-import { bytesToHex, decodeCanonicalCbor, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, utf8 } from '@chronolog/canonical'
+import { bytesToHex, decodeCanonicalCbor, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { check } from '@chronolog/authority'
 
 /** Store key (below `v2/<logId>/`) of the fact-pack index. */
 export const FACT_PACKS_KEY = 'fact-packs'
+/** Authoritative journal namespace, outside collectible CAS and per-log warm listings. */
+export const FACT_PACK_PREFIX = 'fact-pack/'
 /** Ops per pack node. */
 export const FACT_PACK_OPS = 256
 export const FACT_PACK_TAG = 'chronolog-fact-pack/v1'
@@ -20,8 +22,8 @@ export const FACT_PACK_TAG = 'chronolog-fact-pack/v1'
 /** opId 32 | digest 32 | authorTimestampMs u64 | author idx u16 | group idx u16 | epoch u32 | pack u32 | signed target idx u16. */
 const REC = 86
 
-/** One packed envelope, as given to `PackedFacts.with`. */
-export interface PackedEnvelope {
+/** Immutable envelope metadata in the local fact index. */
+export interface PackedEnvelopeMetadata {
   readonly opId: string
   readonly digest: string
   readonly logId: Uint8Array
@@ -30,6 +32,10 @@ export interface PackedEnvelope {
   readonly group: string
   readonly epoch: number
   readonly operationId: string
+}
+
+/** One packed envelope, as given to `encodeFactPack`. */
+export interface PackedEnvelope extends PackedEnvelopeMetadata {
   readonly raw: Uint8Array
 }
 
@@ -44,6 +50,15 @@ function compareBytes(a: Uint8Array, aAt: number, b: Uint8Array, bAt: number, n:
 /** Encode one pack node: [tag, [[digest, raw], ...]]. */
 export function encodeFactPack(envelopes: readonly PackedEnvelope[]): Uint8Array {
   return encodeCanonicalCbor([FACT_PACK_TAG, envelopes.map(e => [hexToBytes(e.digest), e.raw])])
+}
+
+/** The canonical body includes its domain tag; the journal key commits these exact bytes. */
+export function factPackHash(bytes: Uint8Array): string { return bytesToHex(sha256Sync(bytes)) }
+
+function sameMetadata(a: PackedEnvelopeMetadata, b: PackedEnvelopeMetadata): boolean {
+  return a.opId === b.opId && a.digest === b.digest && a.authorTimestampMs === b.authorTimestampMs &&
+    a.group === b.group && a.epoch === b.epoch && a.operationId === b.operationId &&
+    compareBytes(a.logId, 0, b.logId, 0, 32) === 0 && compareBytes(a.author, 0, b.author, 0, 32) === 0
 }
 
 /** Decode a pack node into digest -> raw envelope bytes. */
@@ -106,6 +121,11 @@ export class PackedFacts {
   operationIdAt(i: number): string {
     const start = i === 0 ? 0 : this.#operationIdEnds[i - 1]!
     return decodeUtf8(this.#operationIds.subarray(start, this.#operationIdEnds[i]))
+  }
+
+  metadataAt(i: number): PackedEnvelopeMetadata {
+    return { opId: this.opIdAt(i), digest: this.digestAt(i), logId: this.logIdAt(i), authorTimestampMs: this.timestampAt(i),
+      author: this.authorAt(i), group: this.groupAt(i), epoch: this.epochAt(i), operationId: this.operationIdAt(i) }
   }
 
   /** Record indices of `opId` (several when the op was rewrapped), or an empty range. */
@@ -171,9 +191,28 @@ export class PackedFacts {
     return this.#ownByOperationId.get(operationId)
   }
 
-  /** A new index holding these packs too (`added[k]` is the content of pack `hashes[k]`). */
-  with(hashes: readonly string[], added: readonly (readonly PackedEnvelope[])[]): PackedFacts {
+  /** Monotonic union of independently read indexes; overlapping facts must agree exactly. */
+  merge(other: PackedFacts): PackedFacts {
+    if (other === this || other.size === 0) return this
+    if (this.size === 0) return other
+    const additions = new Map<string, PackedEnvelopeMetadata[]>()
+    for (let i = 0; i < other.size; i++) {
+      const record = other.metadataAt(i), existing = this.recordOfDigest(record.digest)
+      if (existing >= 0) { check(sameMetadata(this.metadataAt(existing), record), 'FACT_PACK_METADATA_MISMATCH'); continue }
+      const hash = other.packAt(i)
+      let pack = additions.get(hash)
+      if (pack === undefined) additions.set(hash, pack = [])
+      pack.push(record)
+    }
+    return additions.size === 0 ? this : this.with([...additions.keys()], [...additions.values()])
+  }
+
+  /** A new index holding these packs too, deduplicated by immutable envelope digest. */
+  with(hashes: readonly string[], added: readonly (readonly PackedEnvelopeMetadata[])[]): PackedFacts {
     check(hashes.length === added.length, 'FACT_PACKS_INVALID')
+    const packs = [...this.packs]
+    const packIdx = new Map(packs.map((hash, i) => [hash, i]))
+    const incoming = new Map<string, PackedEnvelopeMetadata>()
     const groups = [...this.groups]
     const groupIdx = new Map(groups.map((g, i) => [g, i]))
     const authorIdx = new Map<string, number>()
@@ -184,8 +223,18 @@ export class PackedFacts {
     for (let i = 0; i < this.#logIds.length / 32; i++) { const target = this.#logIds.subarray(i * 32, i * 32 + 32); targetIdx.set(bytesToHex(target), i); targetList.push(target) }
     const fresh: { readonly rec: Uint8Array; readonly operationId: Uint8Array }[] = []
     added.forEach((pack, k) => {
-      const packNo = this.packs.length + k
+      const hash = hashes[k]!
+      check(/^[0-9a-f]{64}$/u.test(hash), 'FACT_PACKS_INVALID')
       pack.forEach(e => {
+        check(e.author.byteLength === 32 && e.logId.byteLength === 32 && /^[0-9a-f]{64}$/u.test(e.opId) && /^[0-9a-f]{64}$/u.test(e.digest) &&
+          (e.group === 'default' || /^[0-9a-f]{64}$/u.test(e.group)) && Number.isInteger(e.epoch) && e.epoch >= 0 && e.epoch <= 0xffffffff &&
+          e.authorTimestampMs >= 0n && e.authorTimestampMs <= 0xffffffffffffffffn, 'FACT_PACKS_INVALID')
+        const known = this.recordOfDigest(e.digest)
+        const prior = incoming.get(e.digest) ?? (known < 0 ? undefined : this.metadataAt(known))
+        if (prior !== undefined) { check(sameMetadata(prior, e), 'FACT_PACK_METADATA_MISMATCH'); return }
+        incoming.set(e.digest, e)
+        let packNo = packIdx.get(hash)
+        if (packNo === undefined) { packNo = packs.length; packs.push(hash); packIdx.set(hash, packNo) }
         let g = groupIdx.get(e.group)
         if (g === undefined) { g = groups.length; groups.push(e.group); groupIdx.set(e.group, g) }
         const authorHex = bytesToHex(e.author)
@@ -195,7 +244,6 @@ export class PackedFacts {
         let target = targetIdx.get(targetHex)
         if (target === undefined) { target = targetList.length; targetList.push(e.logId); targetIdx.set(targetHex, target) }
         check(g < 0x10000 && a < 0x10000 && target < 0x10000 && packNo <= 0xffffffff, 'FACT_PACK_INDEX_FULL')
-        check(e.author.byteLength === 32 && e.logId.byteLength === 32, 'FACT_PACKS_INVALID')
         const rec = new Uint8Array(REC)
         const view = new DataView(rec.buffer)
         rec.set(hexToBytes(e.opId), 0)
@@ -211,6 +259,7 @@ export class PackedFacts {
         fresh.push({ rec, operationId })
       })
     })
+    if (fresh.length === 0) return this
     const all: { readonly rec: Uint8Array; readonly operationId: Uint8Array }[] = []
     for (let i = 0; i < this.size; i++) {
       const start = i === 0 ? 0 : this.#operationIdEnds[i - 1]!
@@ -229,19 +278,19 @@ export class PackedFacts {
     authorList.forEach((au, i) => authors.set(au, i * 32))
     const logIds = new Uint8Array(targetList.length * 32)
     targetList.forEach((target, i) => logIds.set(target, i * 32))
-    return new PackedFacts([...this.packs, ...hashes], groups, authors, logIds, records, operationIds, ends)
+    return new PackedFacts(packs, groups, authors, logIds, records, operationIds, ends)
   }
 
   encode(): Uint8Array {
     const ends = new Uint8Array(this.#operationIdEnds.length * 4)
     const view = new DataView(ends.buffer)
     for (let i = 0; i < this.#operationIdEnds.length; i++) view.setUint32(i * 4, this.#operationIdEnds[i]!, false)
-    return encodeCanonicalCbor([2n, [...this.packs], [...this.groups], this.#authors, this.#logIds, this.#records, this.#operationIds, ends])
+    return encodeCanonicalCbor([3n, [...this.packs], [...this.groups], this.#authors, this.#logIds, this.#records, this.#operationIds, ends])
   }
 
   static decode(bytes: Uint8Array): PackedFacts {
     const value = decodeCanonicalCbor(bytes, { ...DEFAULT_DECODE_LIMITS, maxBytes: Math.max(DEFAULT_DECODE_LIMITS.maxBytes ?? 0, bytes.byteLength) })
-    check(Array.isArray(value) && value.length === 8 && value[0] === 2n && Array.isArray(value[1]) && Array.isArray(value[2]) &&
+    check(Array.isArray(value) && value.length === 8 && value[0] === 3n && Array.isArray(value[1]) && Array.isArray(value[2]) &&
       value.slice(3).every(item => item instanceof Uint8Array), 'FACT_PACKS_INVALID')
     const [, packs, groups, authors, logIds, records, operationIds, endsRaw] = value as unknown as readonly [bigint, string[], string[], Uint8Array, Uint8Array, Uint8Array, Uint8Array, Uint8Array]
     check(packs.every(h => typeof h === 'string' && /^[0-9a-f]{64}$/u.test(h)) && groups.every(g => typeof g === 'string' && (g === 'default' || /^[0-9a-f]{64}$/u.test(g))), 'FACT_PACKS_INVALID')
@@ -249,6 +298,7 @@ export class PackedFacts {
     const ends = new Uint32Array(endsRaw.length / 4)
     const offsets = new DataView(endsRaw.buffer, endsRaw.byteOffset, endsRaw.byteLength)
     const view = new DataView(records.buffer, records.byteOffset, records.byteLength)
+    const digests = new Set<string>()
     let previousEnd = 0
     for (let i = 0; i < ends.length; i++) {
       const end = offsets.getUint32(i * 4, false)
@@ -256,6 +306,9 @@ export class PackedFacts {
       check(view.getUint16(i * REC + 72, false) < authors.length / 32 && view.getUint16(i * REC + 74, false) < groups.length &&
         view.getUint32(i * REC + 80, false) < packs.length && view.getUint16(i * REC + 84, false) < logIds.length / 32, 'FACT_PACKS_INVALID')
       check(i === 0 || compareBytes(records, (i - 1) * REC, records, i * REC, 64) < 0, 'FACT_PACKS_INVALID')
+      const digest = bytesToHex(records.subarray(i * REC + 32, i * REC + 64))
+      check(!digests.has(digest), 'FACT_PACKS_INVALID')
+      digests.add(digest)
       ends[i] = end
       previousEnd = end
     }

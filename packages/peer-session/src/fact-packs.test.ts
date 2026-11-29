@@ -1,5 +1,5 @@
 /**
- * Fact packs (fact-packs.ts): the envelopes of folded settled ops move into CAS packs, the
+ * Fact packs (fact-packs.ts): the envelopes of folded settled ops move into journal packs, the
  * per-envelope store keys go, and a warm open lists none of them. Randomized differential: a
  * packing replica (warm reopens, late earlier ops, rewinds into packed history) always equals a
  * fresh replica that replays every op; packed envelopes are served to a fresh peer; old stores
@@ -37,6 +37,7 @@ function listing(store: MemoryBytesStore): { store: BytesStore; listed: string[]
   const listed: string[] = []
   const wrapped: BytesStore = {
     get: k => store.get(k), getMany: ks => Promise.all(ks.map(k => store.get(k))), put: (k, v) => store.put(k, v), putMany: e => store.putMany(e),
+    compareAndSwap: (key, expected, next, options) => store.compareAndSwap(key, expected, next, options),
     delete: k => store.delete(k), deleteMany: ks => store.deleteMany(ks),
     keys: async prefix => { const keys = await store.keys(prefix); listed.push(...keys); return keys },
     latestChangeSeq: () => store.latestChangeSeq(), readChangesSince: seq => store.readChangesSince(seq),

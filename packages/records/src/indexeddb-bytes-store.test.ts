@@ -166,7 +166,7 @@ const fakeIndexedDb = {
 
 const changelogRows = (name: string): number => databases.get('chronolog-data:' + name)!.stores.get('changelog')!.rows.size
 
-describe('IndexedDbBytesStore changelog pruning', () => {
+describe('IndexedDbBytesStore', () => {
   let now = 1_000_000
   beforeEach(() => {
     databases.clear()
@@ -177,6 +177,80 @@ describe('IndexedDbBytesStore changelog pruning', () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
   const bytes = (n: number) => Uint8Array.of(n)
+
+  it('compares and publishes one value and changelog entry atomically across connections', async () => {
+    const a = await IndexedDbBytesStore.open('cas'), b = await IndexedDbBytesStore.open('cas')
+    try {
+      expect(await a.compareAndSwap('index', new Uint8Array(), bytes(1))).toBe(false)
+      const initialized = await Promise.all([a.compareAndSwap('index', null, bytes(1)), b.compareAndSwap('index', null, bytes(2))])
+      expect(initialized.filter(Boolean)).toHaveLength(1)
+      const current = bytes(initialized.indexOf(true) + 1)
+      expect(await a.get('index')).toEqual(current)
+      expect(await b.latestChangeSeq()).toBe(1)
+      const swapped = await Promise.all([a.compareAndSwap('index', current, bytes(3)), b.compareAndSwap('index', current, bytes(4))])
+      expect(swapped.filter(Boolean)).toHaveLength(1)
+      expect(await b.get('index')).toEqual(bytes(swapped.indexOf(true) + 3))
+      expect(await a.readChangesSince(0)).toEqual({ latestSeq: 2, reset: false, changes: [
+        { seq: 1, key: 'index', deleted: false }, { seq: 2, key: 'index', deleted: false },
+      ] })
+      expect(changelogRows('cas')).toBe(2)
+    } finally { await a.close(); await b.close() }
+  })
+
+  it('captures queued comparison buffers, distinguishes empty values, and honors write durability', async () => {
+    const store = await IndexedDbBytesStore.open('cas-capture')
+    const transactions = vi.spyOn(FakeDatabase.prototype, 'transaction')
+    try {
+      const expected = Buffer.from([1, 2]), next = Buffer.from([3, 4])
+      const writing = store.put('index', expected)
+      const swapping = store.compareAndSwap('index', expected, next, { durability: 'strict' })
+      expected.fill(8); next.fill(9)
+      await writing
+      expect(await swapping).toBe(true)
+      expect(transactions).toHaveBeenCalledWith(['values', 'changelog'], 'readwrite', { durability: 'strict' })
+      const result = await store.get('index')
+      expect(result).toEqual(Uint8Array.of(3, 4))
+      result!.fill(0)
+      expect(await store.get('index')).toEqual(Uint8Array.of(3, 4))
+      expect(await store.compareAndSwap('index', Uint8Array.of(3, 4), new Uint8Array())).toBe(true)
+      const seq = await store.latestChangeSeq()
+      expect(await store.compareAndSwap('index', null, bytes(5))).toBe(false)
+      expect(await store.compareAndSwap('index', bytes(0), bytes(5))).toBe(false)
+      expect(await store.latestChangeSeq()).toBe(seq)
+      expect(await store.get('index')).toEqual(new Uint8Array())
+      expect(await store.compareAndSwap('index', new Uint8Array(), bytes(6))).toBe(true)
+    } finally { await store.close() }
+  })
+
+  it('aborts a corrupt comparison without overwriting the value or publishing a change', async () => {
+    const store = await IndexedDbBytesStore.open('cas-corrupt')
+    try {
+      await store.put('index', bytes(1))
+      const table = databases.get('chronolog-data:cas-corrupt')!.stores.get('values')!
+      const corrupt = Uint8Array.of(255, 0)
+      table.rows.set('index', corrupt)
+      await expect(store.compareAndSwap('index', null, bytes(2))).rejects.toThrow('INDEXEDDB_VALUE_CORRUPT')
+      expect(table.rows.get('index')).toEqual(corrupt)
+      expect(await store.latestChangeSeq()).toBe(1)
+      expect(changelogRows('cas-corrupt')).toBe(1)
+    } finally { await store.close() }
+  })
+
+  it('rolls back the value if its changelog write fails', async () => {
+    const store = await IndexedDbBytesStore.open('cas-abort')
+    try {
+      await store.put('index', bytes(1))
+      const append = vi.spyOn(FakeObjectStore.prototype, 'add').mockImplementation(function (this: FakeObjectStore) {
+        return this.tx.request(() => { throw new Error('change-write-failed') })
+      })
+      await expect(store.compareAndSwap('index', bytes(1), bytes(2))).rejects.toThrow('change-write-failed')
+      append.mockRestore()
+      expect(await store.get('index')).toEqual(bytes(1))
+      expect(await store.latestChangeSeq()).toBe(1)
+      expect(await store.compareAndSwap('index', bytes(1), bytes(3))).toBe(true)
+      expect(await store.latestChangeSeq()).toBe(2)
+    } finally { await store.close() }
+  })
 
   it('lists keys by prefix without reading values', async () => {
     const store = await IndexedDbBytesStore.open('keys')

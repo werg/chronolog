@@ -189,7 +189,7 @@ function counted(store: BytesStore, meter: { values: number; bytes: number }): B
   const s = store as unknown as Record<string, unknown>
   const out: Record<string, unknown> = {}
   const count = (v: Uint8Array | null | undefined): void => { if (v) { meter.values++; meter.bytes += v.byteLength } }
-  for (const name of ['get', 'put', 'delete', 'deleteMany', 'putMany', 'getMany', 'entries', 'iterateEntries', 'iteratePrefix', 'keys', 'latestChangeSeq', 'readChangesSince', 'putStreamIfEmpty', 'putAllIfEmpty']) {
+  for (const name of ['get', 'put', 'compareAndSwap', 'delete', 'deleteMany', 'putMany', 'getMany', 'entries', 'iterateEntries', 'iteratePrefix', 'keys', 'latestChangeSeq', 'readChangesSince', 'putStreamIfEmpty', 'putAllIfEmpty']) {
     const fn = s[name]
     if (typeof fn !== 'function') continue
     const bound = (fn as (...a: unknown[]) => unknown).bind(store)

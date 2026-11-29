@@ -188,7 +188,7 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
    * sorts before folded history rewinds to the nearest fold checkpoint before it (one every
    * `checkpoint` folded ops, default 1024, stored in CAS) and replays from there; before the first
    * checkpoint it replays every held op. Private logs: the envelopes of folded settled ops move
-   * into CAS fact packs of `pack` ops (default 256), so a warm open lists and reads none of them.
+   * into journal fact packs of `pack` ops (default 256), so a warm open lists and reads none of them.
    * Local only; never changes state or digests.
    */
   readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number; readonly pack?: number }
@@ -326,13 +326,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       identity: this.device.identity,
       storageId: this.device.storageId,
       maxOperations: options.maxOperations ?? 50_000,
-      // Folded settled envelopes move into CAS fact packs (private full replicas: public ops stay
-      // individual inputs of the control kernel).
-      ...(privateLog && !this.#blindHostMode ? {
-        packOps: options.fold?.pack ?? FACT_PACK_OPS,
-        putPack: (bytes: Uint8Array) => cas.put(bytes, [], 'private', { cache: false }),
-        getPack: async (hash: string) => (await cas.get(hash, 'private', { cache: false }))?.bytes ?? null,
-      } : {}),
+      // Private full replicas compact only settled encrypted envelopes; public facts remain
+      // individual control inputs. FactStore requires the store's atomic publication capability.
+      packOps: options.fold?.pack ?? FACT_PACK_OPS,
     })
     this.#roster = new AdmissionRosterView(privateLog)
     this.#keyGroups = new KeyGroups({
@@ -920,7 +916,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     let heads = new Map<string, EnvelopeHead>()
     for (const entry of await read(items.filter(i => i.key === cacheKey || i.key === headsKey || i.key === packsKey).map(i => i.key))) {
       if (entry.key === cacheKey) await this.#ingestStoreEntry(entry)
-      else if (entry.key === packsKey) this.#facts.adoptPacks(entry.value)
+      else if (entry.key === packsKey) this.#facts.adoptPacks(entry.value, { defer: true })
       else { try { heads = decodeFactHeads(entry.value) } catch { /* rebuilt below */ } }
     }
     const logIds = new Map<string, Uint8Array>([[this.logId, hexToBytes(this.logId)]])
@@ -963,6 +959,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     for (const entry of await read(eager)) await this.#ingestStoreEntry(entry)
     // Envelopes read above whose ops the cache folded stay encrypted until a replay needs them.
     this.#facts.deferCovered(covered)
+    // A sibling can publish earlier packed facts after this cache was sealed. Checking only the
+    // last packed operation would miss them; register exactly the uncovered metadata as inputs.
+    this.#facts.unpackUncovered(opId => covered.has(opId))
     if (headless > 0) {
       try { await this.#store.put(headsKey, this.#facts.factHeads(), { durability: 'relaxed' }) } catch { /* rebuilt next time */ }
     }
@@ -1085,18 +1084,23 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   #packedMode = true
 
   /**
-   * Move the envelopes of folded settled ops into CAS fact packs (`FactStore.packFolded`), a
-   * pack at a time as the fold grows. The first pass after open starts at the packed count (all
-   * of history for a store written before packs: the one-time migration).
+   * Move settled encrypted envelopes into journal packs. On first open, scan archived ids:
+   * concurrent overlapping packs need not represent a contiguous prefix or a fixed pack size.
    */
   async #packFolded(): Promise<void> {
     if (this.#closed || !this.#packedMode || !this.genesis.privateLog || this.#blindHostMode) return
     const archived = this.#kernel.archivedCount
-    this.#packedThrough ??= Math.min(archived, this.#facts.packHashes.length * this.#facts.packOps)
+    this.#packedThrough ??= 0
     if (this.#packedThrough > archived) this.#packedThrough = archived
     await this.#facts.dropRefolded(opId => this.#kernel.hasFrontierOp(opId))
     if (archived - this.#packedThrough < this.#facts.packOps) return
-    this.#packedThrough += await this.#facts.packFolded(this.#kernel.archivedOpIds(this.#packedThrough))
+    const result = await this.#facts.packFolded(this.#kernel.archivedOpIds(this.#packedThrough))
+    this.#packedThrough += result.consumed
+    if (result.changed) {
+      this.#packedThrough = 0
+      await this.#rematerialize()
+      this.#facts.emit()
+    }
   }
 
   // ---- observers ----
@@ -2518,7 +2522,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     await this.#flushPendingMaterialization()
     return this.#serial(async () => {
       if (this.#materializeDirty) await this.#rematerialize()
-      const roots = new Set<string>([...standardModuleHashes(), ...this.#facts.packHashes])
+      const roots = new Set<string>(standardModuleHashes())
       for (const root of this.#kernels.gcRoots()) roots.add(root)
       for (const base of [this.#snapshots.replayBase, this.#controlSnapshots.replayBase]) {
         if (base !== null) { roots.add(parseCasRef(base.drvRef)); roots.add(parseCasRef(base.outputRef)) }

@@ -127,6 +127,7 @@ function recording(store: MemoryBytesStore): { store: BytesStore; reads: string[
     get: async key => { const v = await store.get(key); if (v !== null) reads.push(key); return v },
     getMany: async keys => { const vs = await Promise.all(keys.map(k => store.get(k))); keys.forEach((k, i) => { if (vs[i] !== null) reads.push(k) }); return vs },
     put: (k, v) => store.put(k, v),
+    compareAndSwap: (key, expected, next, options) => store.compareAndSwap(key, expected, next, options),
     putMany: entries => store.putMany(entries),
     delete: k => store.delete(k),
     deleteMany: ks => store.deleteMany(ks),

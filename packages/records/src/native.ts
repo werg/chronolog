@@ -1,5 +1,5 @@
 import { Worker } from 'node:worker_threads'
-import type { BytesStore, BytesStoreEntry } from './bytes-store.js'
+import type { BytesStore, BytesStoreEntry, BytesStoreWriteOptions } from './bytes-store.js'
 import { nativeWorkerSource } from './native-worker.js'
 
 export interface NativeBytesStoreOptions {
@@ -133,6 +133,13 @@ export class NativeBytesStore implements BytesStore {
     if (!(value instanceof Uint8Array) || value.length > this.#maxValueBytes) return Promise.reject(new Error('BYTES_STORE_VALUE_TOO_LARGE'))
     const copy = Uint8Array.from(value)
     return this.#enqueue(() => this.#request('put', { key, value: copy }))
+  }
+  compareAndSwap(key: string, expected: Uint8Array | null, next: Uint8Array, _options?: BytesStoreWriteOptions): Promise<boolean> {
+    if (expected !== null && !(expected instanceof Uint8Array)) return Promise.reject(new Error('BYTES_STORE_COMPARE_INVALID'))
+    if (!(next instanceof Uint8Array) || next.length > this.#maxValueBytes) return Promise.reject(new Error('BYTES_STORE_VALUE_TOO_LARGE'))
+    const before = expected === null ? null : Uint8Array.from(expected), after = Uint8Array.from(next)
+    // The worker's FULL synchronous transaction also satisfies relaxed writes.
+    return this.#enqueue(() => this.#request('compareAndSwap', { key, expected: before, value: after }))
   }
   putMany(entries: readonly BytesStoreEntry[]): Promise<void> {
     if (entries.length === 0) return Promise.resolve()
