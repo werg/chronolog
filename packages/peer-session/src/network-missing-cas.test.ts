@@ -13,10 +13,15 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function fixture(privateLog: boolean, availability: 'available' | 'unavailable' | 'denied') {
+async function fixture(privateLog: boolean, availability: 'available' | 'unavailable' | 'denied', options: {
+  readonly surplus?: 1 | 2
+  readonly owner?: 'receiver' | 'source'
+  readonly holdFactRead?: boolean
+  readonly holdCasMerge?: boolean
+} = {}) {
   const devices = await Promise.all([0, 1].map(() => openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
-  // The receiver owns initial reconciliation, so its last wanted fact discovers the dependency.
   devices.sort((a, b) => a.identity.publicKey.localeCompare(b.identity.publicKey))
+  if (options.owner === 'source') devices.reverse()
   const [receiverDevice, sourceDevice] = devices as [typeof devices[number], typeof devices[number]]
   const created = await createLogGenesis({
     creator: { publicKey: sourceDevice.identity.publicKey, wrapKey: sourceDevice.wrapKey.publicKey }, privateLog,
@@ -33,11 +38,11 @@ async function fixture(privateLog: boolean, availability: 'available' | 'unavail
   }
   const receiver = await open(receiverDevice), source = await open(sourceDevice)
   const visibility = privateLog ? 'encrypted' : 'public'
-  // A shared fact and two source-only facts exercise an explicit want/response exchange,
-  // rather than the reconciliation shortcut that pushes a sole surplus without a want.
+  // One surplus takes the fingerprint push shortcut; two exercise a want/response exchange
+  // when the receiver owns the round. Both must include fact reads and CAS in completion.
   await source.submit({ visibility, awaitMaterialized: true, authorTimestampMs: 10n, updates: [{ topic: 'value', input: {} }] })
   await receiver.mergeFacts(await source.exportFacts())
-  await source.submit({ visibility, awaitMaterialized: true, authorTimestampMs: 20n, updates: [{ topic: 'value', input: {} }] })
+  if (options.surplus !== 1) await source.submit({ visibility, awaitMaterialized: true, authorTimestampMs: 20n, updates: [{ topic: 'value', input: {} }] })
   const payload = utf8('CAS reply must be processed before reconciliation ends')
   const raw = encodeCasNode(payload), hash = hashCasNode(raw)
   if (availability !== 'unavailable') await source.cas.putRaw(hash, raw, privateLog ? 'private' : 'public')
@@ -54,12 +59,36 @@ async function fixture(privateLog: boolean, availability: 'available' | 'unavail
     }
     return exportNodes(hashes, includePrivate, options)
   })
+  const factRead = deferred<void>(), releaseFacts = deferred<void>()
+  if (options.holdFactRead === true) {
+    const scope = privateLog ? 'private' : 'public'
+    const surplus = new Set(source.factIds(scope).ids().filter(id => !receiver.factIds(scope).has(id)))
+    const exportFacts = source.exportFactsById.bind(source)
+    vi.spyOn(source, 'exportFactsById').mockImplementation(async (kind, ids) => {
+      if (kind === scope && ids.some(id => surplus.has(id))) {
+        factRead.resolve()
+        await releaseFacts.promise
+      }
+      return exportFacts(kind, ids)
+    })
+  }
+  const casMerge = deferred<void>(), releaseMerge = deferred<void>()
+  if (options.holdCasMerge === true) {
+    const merge = receiver.mergeFacts.bind(receiver)
+    vi.spyOn(receiver, 'mergeFacts').mockImplementation(async (facts, mergeOptions) => {
+      if (facts.casNodes.some(node => node.hash === hash)) {
+        casMerge.resolve()
+        await releaseMerge.promise
+      }
+      return merge(facts, mergeOptions)
+    })
+  }
   const sends = vi.spyOn(ApplicationMessageWire.prototype, 'send')
   const [a, b] = createFramedPeerConnectionPair()
   const links = await Promise.all([receiver.connectPeer({ connection: a }), source.connectPeer({ connection: b })])
-  closes.push(async () => { release.resolve(); await Promise.all(links.map(link => link.close())) })
-  const messages = () => sends.mock.calls.map(([value]) => value as { kind: string; scope?: string; requestId?: string })
-  return { receiver, source, operation, payload, hash, links, requested, release, messages }
+  closes.push(async () => { release.resolve(); releaseFacts.resolve(); releaseMerge.resolve(); await Promise.all(links.map(link => link.close())) })
+  const messages = () => sends.mock.calls.map(([value]) => value as { kind: string; scope?: string; requestId?: string; round?: string })
+  return { receiver, source, operation, payload, hash, links, requested, release, messages, factRead, releaseFacts, casMerge, releaseMerge }
 }
 
 describe('initial reconciliation with missing CAS', () => {
@@ -102,5 +131,50 @@ describe('initial reconciliation with missing CAS', () => {
     f.release.resolve()
     await Promise.all(f.links.map(link => link.completion))
     expect(f.messages().filter(message => message.kind === 'recon-end' && message.scope === 'public')).toEqual([])
+  })
+
+  it.each([false, true])('waits for a sole-surplus fact read and its CAS reply (private=%s)', async privateLog => {
+    const f = await fixture(privateLog, 'available', { surplus: 1, holdFactRead: true })
+    let completed = false
+    const syncing = f.links[0].synchronize().then(() => { completed = true })
+    void syncing.catch(() => undefined)
+    const scope = privateLog ? 'private' : 'public'
+    await f.factRead.promise
+    // Let the in-memory transport drain everything except the deliberately held local read.
+    await new Promise(resolve => setImmediate(resolve))
+    expect(completed).toBe(false)
+    expect(f.messages().filter(message => message.kind === 'recon-end' && message.scope === scope)).toEqual([])
+    expect(f.receiver.topic('value')).toBeNull()
+    f.releaseFacts.resolve()
+    await f.requested.promise
+    expect(completed).toBe(false)
+    expect(f.messages().filter(message => message.kind === 'recon-end' && message.scope === scope)).toEqual([])
+    f.release.resolve()
+    await vi.waitFor(() => expect(completed).toBe(true), { timeout: 3000 })
+    await syncing
+    expect(f.receiver.topic('value')).toBe(bytesToHex(f.payload))
+    expect(await f.receiver.opOutcome(f.operation.id)).toBe('accepted')
+    expect(f.receiver.revision().stateRoot).toBe(f.source.revision().stateRoot)
+  })
+
+  it.each([false, true])('the responder acknowledges only after its CAS merge finishes (private=%s)', async privateLog => {
+    const f = await fixture(privateLog, 'available', { surplus: 1, owner: 'source', holdCasMerge: true })
+    let completed = false
+    const syncing = f.links[1].synchronize().then(() => { completed = true })
+    void syncing.catch(() => undefined)
+    await f.requested.promise
+    f.release.resolve()
+    await f.casMerge.promise
+    const scope = privateLog ? 'private' : 'public'
+    const end = f.messages().find(message => message.kind === 'recon-end' && message.scope === scope)
+    expect(end).toBeDefined()
+    expect(f.messages().filter(message => message.kind === 'ack' && message.requestId === end?.round)).toEqual([])
+    expect(completed).toBe(false)
+    f.releaseMerge.resolve()
+    await vi.waitFor(() => expect(completed).toBe(true), { timeout: 3000 })
+    await syncing
+    expect(f.receiver.topic('value')).toBe(bytesToHex(f.payload))
+    expect(f.receiver.missingCasDependencies()).toEqual([])
+    expect(f.receiver.revision().stateRoot).toBe(f.source.revision().stateRoot)
   })
 })

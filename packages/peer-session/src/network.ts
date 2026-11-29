@@ -381,6 +381,14 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       if (ids.length === 0 || (scope === 'private' && !privateAllowed())) return Promise.resolve()
       return session.exportFactsById(scope, ids).then(sendFactBatches)
     }
+    // Preparing local bytes may yield, but every selected fact must enter the ordered outbox
+    // before the reconciliation reply that accounts for it. Do not wait for wire drain here:
+    // the receive pump must remain available while the peer is sending its own fact batches.
+    const queueFactIds = async (scope: FactScope, ids: readonly string[], requestId = ''): Promise<void> => {
+      const allowed = scope === 'public' || privateAllowed()
+      const facts = allowed ? await session.exportFactsById(scope, ids) : { publicOps: [], encryptedEnvelopes: [], evidence: [] }
+      void sendFactBatches(facts, requestId).catch(error => { lifetime.abort(error) })
+    }
 
     // ---- live push of new facts (never echo facts back to the link that delivered them) ----
     const livePending: { scope: FactScope; id: string }[] = []
@@ -489,6 +497,24 @@ export async function connectApplicationPeer(session: ApplicationSession, option
     interface Round { readonly scope: FactScope; outstanding: number; readonly wants: Set<string>; finishing: boolean; ended: boolean; resolve(): void; reject(error: unknown): void }
     const rounds = new Map<string, Round>()
     const wantRequests = new Map<string, string>() // want requestId -> round id
+    const acknowledgements = new Map<string, FactScope>()
+    const acknowledgeRound = (id: string, scope: FactScope): void => {
+      const pending = acknowledgements.get(id)
+      if (pending !== undefined) { check(pending === scope, 'PEER_REQUEST_INVALID'); return }
+      check(acknowledgements.size < 8, 'PEER_REQUEST_LIMIT')
+      acknowledgements.set(id, scope)
+      // The responder must also finish processing dependency replies before acknowledging.
+      // Keeping this continuation outside the receive pump lets those replies be consumed.
+      void pullMissingCas().then(async () => {
+        if (signal.aborted) return
+        if (scope === 'public') {
+          verifyMember()
+          // Posted before the ack, so the peer serves it before starting the private round.
+          if (session.genesis.privateLog) void requestSnapshot()
+        } else queueOutOfBandReceipts()
+        await post({ kind: 'ack', requestId: id })
+      }).catch(error => { lifetime.abort(error) }).finally(() => { acknowledgements.delete(id) })
+    }
     const maybeFinishRound = (id: string): void => {
       const round = rounds.get(id)
       if (round === undefined || round.finishing || round.outstanding > 0 || round.wants.size > 0) return
@@ -505,7 +531,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       const allowed = scope === 'public' || privateAllowed()
       const local = allowed ? session.factIds(scope) : undefined
       const step = local === undefined ? { reply: ranges.filter(r => !('ids' in r)).map(r => ({ prefix: r.prefix, ids: [] })), push: [], want: [] } : reconcileRanges(local, ranges)
-      if (allowed) void pushIds(scope, step.push).catch(() => { void close() })
+      if (allowed && step.push.length > 0) await queueFactIds(scope, step.push)
       if (allowed && step.want.length > 0) {
         const requestId = crypto.randomUUID()
         if (owner) { wantRequests.set(requestId, roundId); rounds.get(roundId)?.wants.add(requestId) }
@@ -583,22 +609,15 @@ export async function connectApplicationPeer(session: ApplicationSession, option
               break
             }
             case 'recon-end': {
-              if (message.scope === 'public') {
-                verifyMember()
-                // Posted before the ack, so the peer serves it before starting the private round.
-                if (session.genesis.privateLog) void requestSnapshot()
-              } else if (message.scope === 'private') {
-                queueOutOfBandReceipts()
-              }
-              void post({ kind: 'ack', requestId: message.round })
+              check(typeof message.round === 'string' && message.round.length <= 64 && (message.scope === 'public' || message.scope === 'private'), 'PEER_REQUEST_INVALID')
+              acknowledgeRound(message.round, message.scope)
               break
             }
             case 'ready': markReady(); break
             case 'want': {
               check(Array.isArray(message.ids) && message.ids.length <= 100_000, 'PEER_REQUEST_INVALID')
-              const allowed = message.scope === 'public' || privateAllowed()
-              void (allowed ? session.exportFactsById(message.scope, message.ids) : Promise.resolve({ publicOps: [], encryptedEnvelopes: [], evidence: [] }))
-                .then(facts => sendFactBatches(facts, message.requestId)).catch(() => undefined)
+              check(message.scope === 'public' || message.scope === 'private', 'PEER_REQUEST_INVALID')
+              await queueFactIds(message.scope, message.ids, message.requestId)
               break
             }
             case 'facts': {
