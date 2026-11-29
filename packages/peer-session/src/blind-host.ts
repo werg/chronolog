@@ -1,9 +1,12 @@
 import {
   bytesToHex,
+  decodeUtf8,
   utf8,
 } from '@chronolog/canonical'
 import type { AdmissionDecision, AdmissionEvidence, PinnedFrontier } from '@chronolog/authority'
 import {
+  decodeMaterializedCache,
+  encodeMaterializedCache,
   seedStandardModules,
   TopicKernel,
   type KernelOperationInput,
@@ -244,6 +247,62 @@ export interface BlindHostControlOptions {
   readonly genesis: LogGenesis
   readonly publicCasNodes?: readonly BlindHostCasNode[]
   readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
+  /**
+   * Resume from `exportState()` bytes this host wrote earlier: the replica loads the state and folds
+   * only `publicOps` it does not cover. `publicOps` is every held public op (as `apply` would get
+   * them, the covered ones included); `evidence` / `pinnedFrontier` are the current history inputs.
+   * An op older than the saved state's last op that the state does not cover rebuilds from genesis,
+   * as does a state that does not match (another log, a covered op missing from `publicOps`, a CAS
+   * node it references not in `publicCasNodes`): the result always equals a full replay.
+   */
+  readonly restore?: {
+    readonly state: Uint8Array
+    readonly publicOps: readonly KernelOperationInput[]
+    readonly evidence?: readonly AdmissionEvidence[]
+    readonly pinnedFrontier?: PinnedFrontier | null
+  }
+}
+
+/** Header of `BlindHostControl.exportState()` bytes (`u32be header length || header JSON || parts`). */
+const BLIND_HOST_STATE_FORMAT = 'chronolog-blind-host-state/v1'
+
+interface BlindHostStateHeader {
+  readonly format: typeof BLIND_HOST_STATE_FORMAT
+  readonly logId: string
+  /** Byte lengths of the parts, in order: probe cache, [admitted cache], then the seen-ops CAS nodes. */
+  readonly parts: readonly number[]
+  readonly admitted: boolean
+}
+
+function frameParts(header: BlindHostStateHeader, parts: readonly Uint8Array[]): Uint8Array {
+  const head = utf8(JSON.stringify(header))
+  const out = new Uint8Array(4 + head.length + parts.reduce((n, p) => n + p.length, 0))
+  new DataView(out.buffer).setUint32(0, head.length)
+  out.set(head, 4)
+  let at = 4 + head.length
+  for (const part of parts) { out.set(part, at); at += part.length }
+  return out
+}
+
+function unframeParts(bytes: Uint8Array): { readonly header: BlindHostStateHeader; readonly parts: Uint8Array[] } | null {
+  try {
+    if (bytes.length < 4) return null
+    const headLen = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0)
+    if (4 + headLen > bytes.length) return null
+    const header = JSON.parse(decodeUtf8(bytes.subarray(4, 4 + headLen))) as BlindHostStateHeader
+    if (header.format !== BLIND_HOST_STATE_FORMAT || !Array.isArray(header.parts) || typeof header.logId !== 'string') return null
+    const parts: Uint8Array[] = []
+    let at = 4 + headLen
+    for (const raw of header.parts as readonly unknown[]) {
+      if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0 || at + raw > bytes.length) return null
+      const len = raw
+      parts.push(bytes.subarray(at, at + len))
+      at += len
+    }
+    return at === bytes.length && parts.length >= (header.admitted ? 2 : 1) ? { header, parts } : null
+  } catch {
+    return null
+  }
 }
 
 /** What one `apply` / `retract` pass did. */
@@ -276,7 +335,7 @@ export interface BlindHostApplyResult {
 export class BlindHostControl {
   readonly genesis: LogGenesis
   readonly #cas: ContentAddressedStore
-  readonly #probe: TopicKernel
+  #probe: TopicKernel
   #admitted: TopicKernel | null = null
   readonly #ops = new Map<string, KernelOperationInput>()
   #evidence: readonly AdmissionEvidence[] = []
@@ -300,7 +359,81 @@ export class BlindHostControl {
     await seedStandardModules(cas)
     const control = new BlindHostControl(options.genesis, cas, options.wasmModule)
     await control.addCasNodes(options.publicCasNodes ?? [])
+    if (options.restore !== undefined) await control.#restore(options.restore)
     return control
+  }
+
+  /**
+   * What `open({ restore })` did: `resumed` when it continued from the saved state (false: it
+   * rebuilt from genesis), and how many ops it folded (`replayed`). Null when opened without one.
+   */
+  get restored(): { readonly resumed: boolean; readonly replayed: number } | null { return this.#restoreInfo }
+  #restoreInfo: { readonly resumed: boolean; readonly replayed: number } | null = null
+  #restored = false
+
+  async #restore(input: NonNullable<BlindHostControlOptions['restore']>): Promise<void> {
+    for (const op of input.publicOps) {
+      const id = bytesToHex(op.opId)
+      if (!this.#ops.has(id)) this.#ops.set(id, op)
+    }
+    this.#evidence = input.evidence ?? []
+    this.#pinnedFrontier = input.pinnedFrontier ?? null
+    const framed = unframeParts(input.state)
+    if (framed !== null && framed.header.logId === bytesToHex(this.#probe.logId)) {
+      const [probePart, ...rest] = framed.parts
+      const admittedPart = framed.header.admitted ? rest.shift() : undefined
+      try {
+        await this.#cas.putManyVerified(rest.map(bytes => ({ hash: hashCasNode(bytes), bytes, partition: 'public' as const })))
+        const ops = [...this.#ops.values()]
+        const probeCache = decodeMaterializedCache(probePart!)
+        let ok = probeCache !== null && await this.#probe.restoreMaterializedCache(probeCache, ops)
+        if (ok && admittedPart !== undefined) {
+          const admittedCache = decodeMaterializedCache(admittedPart)
+          ok = admittedCache !== null && await (this.#admitted ??= this.#newKernel()).restoreMaterializedCache(admittedCache, ops)
+        }
+        this.#restored = ok
+      } catch {
+        this.#restored = false
+      }
+      if (!this.#restored) {
+        // A partial restore leaves the kernels inconsistent: start both from genesis.
+        this.#probe.dispose()
+        this.#admitted?.dispose()
+        this.#admitted = null
+        this.#probe = this.#newKernel()
+        this.#control = this.#probe
+      }
+    }
+    const folded = await this.#fold([])
+    this.#restoreInfo = { resumed: this.#restored, replayed: folded.replayed }
+  }
+
+  /**
+   * The replica's state as bytes for `openBlindHostControl({ restore })`: the probe kernel's
+   * materialized cache (and the admitted kernel's, when evidence excludes ops) with the seen-ops CAS
+   * nodes they need. Host-internal: the host computed it, so it is not signed; a restore checks it
+   * against the genesis, ops and CAS it is given and rebuilds from genesis on any mismatch.
+   */
+  exportState(): Promise<Uint8Array> {
+    return this.#serial(async () => {
+      const kernels = [this.#probe, ...(this.#control !== this.#probe && this.#admitted !== null ? [this.#admitted] : [])]
+      const caches: Uint8Array[] = []
+      const seen: Uint8Array[] = []
+      for (const kernel of kernels) {
+        const root = await kernel.commitSeenOpsRoot()
+        const node = await this.#cas.get(root, 'any')
+        if (node === null) throw new Error('BLIND_HOST_SEEN_ROOT_MISSING')
+        seen.push(encodeCasNode(node.bytes, node.links))
+        caches.push(encodeMaterializedCache(kernel.exportMaterializedCache()))
+      }
+      const parts = [...caches, ...seen]
+      return frameParts({
+        format: BLIND_HOST_STATE_FORMAT,
+        logId: bytesToHex(this.#probe.logId),
+        parts: parts.map(p => p.length),
+        admitted: kernels.length === 2,
+      }, parts)
+    })
   }
 
   #newKernel(): TopicKernel {
