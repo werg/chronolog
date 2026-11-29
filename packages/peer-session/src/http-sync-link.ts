@@ -58,6 +58,11 @@ export interface HttpSyncLink {
   onPendingDelivery(listener: (count: number) => void): () => void
   /** Reconcile both scopes now (coalesced with a running synchronization). */
   synchronize(): Promise<HttpSyncLinkResult>
+  /**
+   * Offer the facts the host refused for good (`HttpSyncReconcileResult.refused`) again from the
+   * next round. The link does this itself when this device's membership or roles change.
+   */
+  resetRefused(): void
   close(): void
 }
 
@@ -144,8 +149,18 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
     return result
   }
 
+  // The host refuses some facts for good (`auth`: a read-only member's write); the client leaves
+  // them out of later rounds. A change of this device's membership or roles may make them
+  // acceptable, so it offers them again.
+  const standing = (): string => {
+    const pk = session.device.identity.publicKey
+    return JSON.stringify([session.isBlockedAuthor(pk), session.member(pk)])
+  }
+  let lastStanding = standing()
   const syncOnce = async (): Promise<HttpSyncLinkResult> => {
     signal.throwIfAborted()
+    const now = standing()
+    if (now !== lastStanding) { lastStanding = now; client.resetRefused() }
     const reader = (): boolean => session.genesis.privateLog && session.isReader(session.device.identity.publicKey)
     // Both scopes run concurrently when this device already reads; a device that becomes a reader
     // through the control round reconciles the mailbox after it.
@@ -223,6 +238,7 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
       return () => { pendingListeners.delete(listener) }
     },
     synchronize,
+    resetRefused: () => client.resetRefused(),
     close,
   }
 }

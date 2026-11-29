@@ -179,11 +179,76 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
       expect([...serverCas.keys()].sort()).toEqual([quota.hash, fine.hash].sort())
       expect(serverFacts.has(busy.id) && serverFacts.has(plain.id)).toBe(true)
       expect(res.casRejected).toEqual([{ hash: denied.hash, code: 'not_authorized' }])
-      expect(res.rejected).toEqual([{ id: forbidden.id, code: 'not_authorized' }])
+      // A fact refused for good is reported apart from `rejected`; the refused CAS node fails `converged`.
+      expect(res.rejected).toBeUndefined()
+      expect(res.refused).toEqual([{ id: forbidden.id, code: 'not_authorized' }])
       expect(res.converged).toBe(false)
       // The quota-refused node was re-sent alone, and the permanently refused one never again.
       expect(casBatches.filter(batch => batch.includes(quota.hash))).toHaveLength(2)
       expect(casBatches.filter(batch => batch.includes(denied.hash))).toHaveLength(1)
+    } finally {
+      await srv.close()
+    }
+  })
+
+  it('leaves facts the store refused for good out of later rounds until resetRefused, and still converges', async () => {
+    const serverFacts = new Map<string, Uint8Array>()
+    const fact = (label: string) => { const bytes = utf8(`fact:${label}`); return { id: bytesToHex(sha256Sync(bytes)), bytes } }
+    const forbidden = fact('read-only-write'), plain = fact('plain'), remote = fact('remote')
+    serverFacts.set(remote.id, remote.bytes)
+    let allow = false
+    const offered: string[][] = []
+    const store: BlindSyncStore = {
+      listIds: () => Promise.resolve([...serverFacts.keys()]),
+      getFacts: (_scope, ids) => Promise.resolve(ids.flatMap(id => serverFacts.has(id) ? [{ id, bytes: serverFacts.get(id)! }] : [])),
+      putFacts(_scope, items) {
+        offered.push(items.map(item => item.id))
+        const rejected: { id: string; code: string }[] = []
+        let accepted = 0
+        for (const item of items) {
+          if (item.id === forbidden.id && !allow) { rejected.push({ id: item.id, code: 'auth' }); continue }
+          serverFacts.set(item.id, item.bytes); accepted++
+        }
+        return Promise.resolve({ accepted, rejected })
+      },
+    }
+    const srv = await startWebServer(createHttpSyncHandler({ store }))
+    try {
+      const client = createHttpSyncClient(srv.baseUrl)
+      const local = new Map([forbidden, plain].map(f => [f.id, f.bytes]))
+      const round = async (optimisticPush?: readonly string[]) => {
+        // Like a sync link: a fresh copy of the session's ids every round.
+        const ids = new FactIdSet()
+        for (const id of local.keys()) ids.add(id)
+        return client.reconcile('mailbox', {
+          ids,
+          ...(optimisticPush === undefined ? {} : { optimisticPush }),
+          getFacts: want => Promise.resolve(want.filter(id => local.has(id)).map(id => ({ id, bytes: local.get(id)! }))),
+          onReceive: items => { for (const item of items) local.set(item.id, item.bytes); return Promise.resolve(items.map(item => item.id)) },
+        })
+      }
+      const first = await round([forbidden.id, plain.id])
+      expect(first).toMatchObject({ converged: true, pulled: 1, refused: [{ id: forbidden.id, code: 'auth' }] })
+      expect(first.rejected).toBeUndefined()
+      expect(serverFacts.has(plain.id) && !serverFacts.has(forbidden.id)).toBe(true)
+      expect(client.refused('mailbox')).toEqual([{ id: forbidden.id, code: 'auth' }])
+      expect(client.refused('control')).toEqual([])
+
+      // The next round compares without the refused fact: converged, nothing re-pushed.
+      offered.length = 0
+      const second = await round([forbidden.id])
+      expect(second).toMatchObject({ converged: true, pushed: 0, pulled: 0, refused: [{ id: forbidden.id, code: 'auth' }] })
+      expect(offered.flat()).not.toContain(forbidden.id)
+
+      // A role change may make it acceptable: after a reset it is compared and offered again.
+      allow = true
+      client.resetRefused('mailbox')
+      expect(client.refused('mailbox')).toEqual([])
+      const third = await round()
+      expect(third).toMatchObject({ converged: true, pushed: 1 })
+      expect(third.refused).toBeUndefined()
+      expect(offered.flat()).toContain(forbidden.id)
+      expect(serverFacts.has(forbidden.id)).toBe(true)
     } finally {
       await srv.close()
     }

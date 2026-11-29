@@ -458,8 +458,19 @@ export interface HttpSyncReconcileResult {
   /** True when the final root fingerprints matched; false when the budget ran out or no progress was possible. */
   readonly converged: boolean
   readonly meta?: Readonly<Record<string, unknown>>
-  /** Pushed facts the server refused permanently (or after `maxRetries` retryable refusals). */
+  /**
+   * Pushed facts the server still refused after `maxRetries` retryable refusals. They fail
+   * `converged`: a later call may deliver them.
+   */
   readonly rejected?: readonly HttpSyncRejection[]
+  /**
+   * Facts of `local.ids` the server refused for good (a non-retryable refusal, such as `auth` for
+   * a read-only member's write), in this call or an earlier one on this client. They are left out
+   * of the comparison and never offered again until `resetRefused`, so they do not fail
+   * `converged`: it then means the server holds everything else this side holds, and this side
+   * holds everything the server holds.
+   */
+  readonly refused?: readonly HttpSyncRejection[]
   /** Pushed CAS nodes the server refused permanently (or after `maxRetries` retryable refusals). */
   readonly casRejected?: readonly HttpSyncCasRejection[]
 }
@@ -467,6 +478,14 @@ export interface HttpSyncReconcileResult {
 export interface HttpSyncClient {
   readonly baseUrl: string
   reconcile(scope: HttpSyncScope, local: HttpSyncLocalFacts): Promise<HttpSyncReconcileResult>
+  /** Facts the server refused for good on this client (`HttpSyncReconcileResult.refused`), per scope. */
+  refused(scope: HttpSyncScope): readonly HttpSyncRejection[]
+  /**
+   * Forget the facts the server refused for good (one scope, or both), so the next `reconcile`
+   * compares and offers them again. Call it when the author's standing may have changed (its
+   * membership or roles): a fact refused for `auth` may be accepted now.
+   */
+  resetRefused(scope?: HttpSyncScope): void
 }
 
 /**
@@ -486,6 +505,10 @@ export interface HttpSyncClient {
  * server lacks (`optimisticPush`) with the root summary, the server pushes a sole surplus fact it
  * can name from the fingerprints (`soleSurplus`), and every reply carries the server's root so
  * matching roots end the call without a confirming request.
+ *
+ * The client remembers, per scope, the facts the server refused for good (non-retryable
+ * refusals) and leaves them out of every later comparison and offer until `resetRefused`, so a
+ * fact the server never stores neither fails `converged` nor is pushed again every round.
  */
 export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOptions = {}): HttpSyncClient {
   const base = baseUrl.replace(/\/+$/u, '')
@@ -497,16 +520,32 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
   const retryDelayMs = options.retryDelayMs ?? 100
   const headersFor = async (): Promise<Readonly<Record<string, string>>> =>
     typeof options.headers === 'function' ? await options.headers() : options.headers ?? {}
+  const refusedByScope: Record<HttpSyncScope, Map<string, HttpSyncRejection>> = { control: new Map(), mailbox: new Map() }
 
   return {
     baseUrl: base,
+    refused: scope => [...refusedByScope[scope].values()],
+    resetRefused(scope) {
+      if (scope === undefined) { refusedByScope.control.clear(); refusedByScope.mailbox.clear() }
+      else refusedByScope[scope].clear()
+    },
     async reconcile(scope, local) {
       let rounds = 0, pushed = 0, pulled = 0
       let lastMeta: Readonly<Record<string, unknown>> | undefined
       let pendingCasPush: readonly MirrorCasNode[] = local.casPush ?? [], pendingCasWant = local.casWant ?? []
       const summaries: ReconcileRange[] = [], lists: ReconcileRange[] = []
       const pushQueue = new Set<string>(), wantQueue = new Set<string>()
-      for (const id of local.optimisticPush ?? []) if (local.ids.has(id)) pushQueue.add(id)
+      // Facts the server refused for good stay out of the comparison: `ids` is `local.ids`, or a
+      // copy without them while any is held.
+      const refused = refusedByScope[scope]
+      let ids = local.ids
+      const exclude = (): void => {
+        const view = new FactIdSet()
+        for (const id of local.ids.ids('')) if (!refused.has(id)) view.add(id)
+        ids = view
+      }
+      for (const id of refused.keys()) if (local.ids.has(id)) { exclude(); break }
+      for (const id of local.optimisticPush ?? []) if (ids.has(id)) pushQueue.add(id)
       // Retryable refusals wait here (with backoff) and are re-sent; permanent ones are reported.
       const retryFacts = new Set<string>()
       let retryCas: MirrorCasNode[] = []
@@ -520,11 +559,13 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
         backoffMs = Math.max(backoffMs, retryDelayMs * 2 ** (n - 1))
         return true
       }
+      const refusedHeld = (): HttpSyncRejection[] => [...refused.values()].filter(r => local.ids.has(r.id))
       const finish = (converged: boolean): HttpSyncReconcileResult => ({
         rounds, pushed, pulled, converged,
         ...(lastMeta === undefined ? {} : { meta: lastMeta }),
         ...(rejected.size > 0 ? { rejected: [...rejected.values()] } : {}),
         ...(casRejected.size > 0 ? { casRejected: [...casRejected.values()] } : {}),
+        ...(refusedHeld().length > 0 ? { refused: refusedHeld() } : {}),
       })
 
       while (rounds < maxRounds) {
@@ -532,9 +573,9 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
         // A small set sends its ids themselves as the root range (a v3 `ids` range at prefix ''),
         // so the server answers with everything either side lacks in one round trip; a larger
         // set starts from the root summary and descends.
-        if (local.ids.count('') <= ROOT_ID_LIST_MAX) lists.push({ prefix: '', ids: local.ids.ids('') })
-        else summaries.push(local.ids.summary(''))
-        let passRounds = 0, progress = 0, more = false, exchanged = false
+        if (ids.count('') <= ROOT_ID_LIST_MAX) lists.push({ prefix: '', ids: ids.ids('') })
+        else summaries.push(ids.summary(''))
+        let passRounds = 0, progress = 0, more = false, exchanged = false, newlyRefused = false
         while (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length > 0 && rounds < maxRounds) {
           local.signal?.throwIfAborted()
           if (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length === 0) {
@@ -597,28 +638,33 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
             else casRejected.set(r.hash, { hash: r.hash, code: r.code, ...(r.retryable === true ? { retryable: true } : {}) })
           }
           const pushedIds = new Set(pushItems.map(item => item.id))
+          let refusedNow = false
           for (const r of reply.rejected ?? []) {
             if (!pushedIds.has(r.id)) continue
             if (retry(`fact:${r.id}`, r.retryable)) retryFacts.add(r.id)
-            else rejected.set(r.id, { id: r.id, code: r.code, ...(r.retryable === true ? { retryable: true } : {}) })
+            else if (r.retryable === true) rejected.set(r.id, { id: r.id, code: r.code, retryable: true })
+            else { refused.set(r.id, { id: r.id, code: r.code }); refusedNow = true }
           }
+          // Compare the rest of the call without the facts refused for good.
+          if (refusedNow) { exclude(); newlyRefused = true }
           pushed += pushItems.length
           progress += Math.min(pushItems.length, reply.accepted ?? 0) + Math.max(0, casStored)
 
           if (reply.push.length > 0 || (reply.casPush?.length ?? 0) > 0) {
             const offered = new Set(reply.push.map(item => item.id))
-            const accepted = (await local.onReceive(reply.push, reply.casPush ?? [])).filter(id => offered.has(id) && !local.ids.has(id))
-            for (const id of accepted) local.ids.add(id)
+            const accepted = (await local.onReceive(reply.push, reply.casPush ?? [])).filter(id => offered.has(id) && !ids.has(id))
+            // A refused fact the server now holds (another author delivered it) is refused no longer.
+            for (const id of accepted) { refused.delete(id); ids.add(id); if (ids !== local.ids) local.ids.add(id) }
             pulled += accepted.length; progress += accepted.length
           }
           if (reply.ranges.length > 0 || reply.push.length > 0 || reply.want.length > 0) exchanged = true
 
-          const step = reconcileRanges(local.ids, reply.ranges)
+          const step = reconcileRanges(ids, reply.ranges)
           for (const range of step.reply) ('ids' in range ? lists : summaries).push(range)
-          for (const id of [...reply.want, ...step.push]) if (!rejected.has(id) && !retryFacts.has(id)) pushQueue.add(id)
-          for (const id of step.want) if (!local.ids.has(id)) wantQueue.add(id)
+          for (const id of [...reply.want, ...step.push]) if (!rejected.has(id) && !retryFacts.has(id) && !refused.has(id)) pushQueue.add(id)
+          for (const id of step.want) if (!ids.has(id)) wantQueue.add(id)
           // The server's post-request root equals ours and nothing is queued: converged, no confirming request.
-          if (reply.root !== undefined && sameSummary(reply.root, local.ids.summary('')) &&
+          if (reply.root !== undefined && sameSummary(reply.root, ids.summary('')) &&
             summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length === 0) {
             return finish(rejected.size === 0 && casRejected.size === 0)
           }
@@ -626,7 +672,9 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
         if (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length > 0) break // budget exhausted mid-pass
         // A single round with nothing exchanged means the root fingerprints matched.
         if (passRounds === 1 && !exchanged && !more) return finish(rejected.size === 0 && casRejected.size === 0)
-        if (progress === 0) break // nothing new can move (rejected or unverifiable facts)
+        // Nothing new can move (rejected or unverifiable facts). A pass that refused facts for good
+        // changed the comparison, so the next pass, without them, may still converge.
+        if (progress === 0 && !newlyRefused) break
       }
       return finish(false)
     },
