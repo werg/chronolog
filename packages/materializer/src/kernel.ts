@@ -1601,8 +1601,8 @@ export class TopicKernel {
         outcomes: { [opIdHex]: receipt as unknown as SharedValueInput }, coverage,
         ...(delta.consumeHandle ? { handles: { [coreExecutionHandle(core)]: opIdHex } } : {}),
         ...(Object.keys(delta.effects).length ? { effects: delta.effects } : {}),
+        ...(delta.revisions.length > 0 ? { topicHeads: Object.fromEntries(delta.revisions.map(topic => [topic, opIdHex])) } : {}),
         ...(step.outcome.outcome === 'accepted' ? {
-          topicHeads: Object.fromEntries(delta.revisions.map(topic => [topic, opIdHex])),
           authorHeads: { [authorHex]: order },
         } : {}),
         ...(step.outcome.outcome === 'accepted' && this.genesis.privateLog && core.visibility === 'encrypted' ? {
@@ -1734,7 +1734,11 @@ export class TopicKernel {
           const evaluated = await this.#evaluate(work, op, failure)
           if (evaluated.kind === 'commit') {
             this.#commitTopics(work, evaluated)
-            Object.assign(delta.effects, ownReceipts)
+            // A rejected operation can still commit its primary onConflict update. Its revision
+            // and effect footprint describe that committed state, not the unexecuted updates.
+            delta.revisions = [...evaluated.hashes.keys()]
+            delta.topics = new Set(delta.revisions)
+            Object.assign(delta.effects, this.#effectReceipts(core, opIdHex, delta.revisions))
             return reject(failure.code, failure.detail, { conflictRecorded: true, events: evaluated.events })
           }
         }
