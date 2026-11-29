@@ -9,8 +9,10 @@
  *   produced, a checkpoint the caller handed it), or its embedded checkpoint evidence is verified
  *   by the log's `$admission` policy and attests exactly the bundle's frontier;
  * - trusted (`snapshotTrust: 'administrators'`): sealed by a member who was an administrator at the
- *   bundle's frontier. Used like a verified bundle, with no replay of the ops it covers; an
- *   `audit` can still replay them later;
+ *   bundle's frontier. Reads and control decisions need no replay of the ops it covers, but fresh
+ *   snapshot seals and admission checkpoint signatures wait for audit. Once every covered op is
+ *   held, background replay audits the bundle and becomes the main kernel. The restored frontier
+ *   has complete guard receipts but lacks covered event history, which that replay makes readable;
  * - provisional (`verify`, the default): anything else. The state serves reads at once but is
  *   never persisted, re-exported or used for control decisions until replaying the covered ops
  *   reproduces it (or replaces it). That replay runs in the background once every covered op is
@@ -440,12 +442,12 @@ export class SessionSnapshots {
       if (entry.opened === null) {
         // Not openable yet: wait for the default key; with the key held it never will be.
         if (!keyHeld) this.#pending.push(entry)
-        else if (entry.stored && this.#provisional === null) this.#storedBundle.save(null)
+        else if (entry.stored && this.#provisional === null && this.#trusted === null) this.#storedBundle.save(null)
         continue
       }
       const adopted = await this.adopt(entry.opened, { bytes: entry.bytes })
       // A re-staged bundle this replica is already past (or rejected) is no longer needed.
-      if (!adopted && entry.stored && this.#provisional === null) this.#storedBundle.save(null)
+      if (!adopted && entry.stored && this.#provisional === null && this.#trusted === null) this.#storedBundle.save(null)
     }
     if (this.#pendingCache !== null && (eligible.length > 0 || this.#pendingCache.frontierOpIds.length > 0)) {
       const cached = this.#pendingCache, archive = this.#pendingArchive
@@ -461,11 +463,13 @@ export class SessionSnapshots {
   }
 
   /**
-   * The settlement a provisional frontier is ready for: every op it covers is held. Null otherwise.
-   * Settlement never blocks reads: the adopted state serves them while `replayProvisional` runs.
+   * The settlement a provisional or trusted frontier is ready for: every op it covers is held. Null
+   * otherwise. Settlement never blocks reads: the adopted state serves them while
+   * `replayProvisional` runs. A trusted frontier is settled too (an audit): replay restores the
+   * covered operation events that its committed guard receipts alone do not contain.
    */
   settlement(all: ReadonlyMap<string, KernelOperationInput>): SnapshotSettlement | null {
-    return this.#job(this.#provisional, all)
+    return this.#job(this.#provisional ?? this.#trusted, all)
   }
 
   /** The audit of a frontier trusted without replay, once its covered ops are held. Null otherwise. */
@@ -502,7 +506,7 @@ export class SessionSnapshots {
   }
 
   /**
-   * Swap in the replayed kernel when the frontier it verified is still the provisional one; it
+   * Swap in the replayed kernel when the frontier it verified is still the conditional one; it
    * becomes the main kernel either way. A replay that does not reproduce the bundle's stateRoot and
    * historyDigest means the bundle was forged; its state is gone. False (verifier disposed) when
    * the frontier was replaced meanwhile.
@@ -515,12 +519,9 @@ export class SessionSnapshots {
     if (forged) this.#reject(job.pending, audit)
     else this.#invalidateComputation() // State-only replay does not verify the derivation's policy cache or history inputs.
     this.#storedBundle.save(null)
-    if (audit && !forged) {
-      // The trusted state is confirmed; keep serving it.
-      this.#trusted = null
-      verifier.dispose()
-      return false
-    }
+    // The replayed kernel carries the covered operations' outcomes and events, even when the
+    // state is unchanged. Replacing the frontier also makes eventsFrom drop to zero for readers.
+    if (audit) this.#trusted = null
     this.#o.replaceKernel(verifier)
     return true
   }

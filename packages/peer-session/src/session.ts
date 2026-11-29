@@ -55,7 +55,6 @@ import {
   type ReplayCheckpoint,
   type AuthorSignalRule,
   type DerivationEvalResult,
-  type KernelOperationInput,
   type KernelOperationOrder,
   type QuickJsSandboxOptions,
   type TopicKernel,
@@ -1201,6 +1200,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    */
   async auditSnapshot(): Promise<'confirmed' | 'rejected' | 'incomplete' | 'none'> {
     await this.#flushPendingMaterialization()
+    // A trusted frontier settles in the background too; a running settlement decides the outcome.
+    const rejectedBefore = this.#snapshots.rejected, trustedBefore = this.#snapshots.trusted
+    try { await this.#settling } catch { /* the background settlement failed: audit here */ }
+    if (this.#snapshots.rejected > rejectedBefore) return 'rejected'
+    if (trustedBefore && !this.#snapshots.trusted && !this.#snapshots.provisional) return 'confirmed'
     if (this.#controlSnapshots.trusted) return this.#auditControlSnapshot()
     if (!this.#snapshots.trusted) return 'none'
     const job = this.#snapshots.auditJob(this.#facts.allKernelInputs(this.#blindHostMode))
@@ -1209,7 +1213,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (verifier === null) return 'incomplete'
     const before = this.#snapshots.rejected
     await this.#serial(async () => {
-      if (this.#snapshots.commitSettlement(job, verifier)) await this.#rematerialize()
+      if (this.#snapshots.commitSettlement(job, verifier)) {
+        // Audit replay runs outside the mutation lane. The previous frontier may have refolded
+        // its lazy pack reads meanwhile; the new kernel's full suffix needs those inputs again.
+        this.#facts.unpackAll()
+        await this.#rematerialize()
+      }
     })
     if (this.#snapshots.rejected > before) return 'rejected'
     return this.#snapshots.trusted ? 'incomplete' : 'confirmed'
@@ -1376,20 +1385,25 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   // ---- materialization ----
 
   /**
-   * Verify a provisional snapshot frontier in the background once every op it covers is held:
+   * Audit a provisional or administrator-trusted frontier once every covered signed op is held:
    * the replay runs on its own kernel off the serial lane (reads and merges keep being served
    * from the adopted state), then the verified kernel is swapped in and the suffix folded on it.
    */
-  #maybeSettleSnapshot(all: ReadonlyMap<string, KernelOperationInput>): void {
-    if (this.#settling !== null || this.#closed) return
-    const job = this.#snapshots.settlement(all)
+  #maybeSettleSnapshot(): void {
+    if (this.#settling !== null || this.#closed || (!this.#snapshots.provisional && !this.#snapshots.trusted)) return
+    // A local folded cache may have packed the covered prefix. Audit needs those signed inputs
+    // too; enumerating their lazy loaders does not decrypt bodies until the verifier reads them.
+    const job = this.#snapshots.settlement(this.#facts.allKernelInputs(this.#blindHostMode))
     if (job === null) return
     const settling = (async () => {
       const verifier = await this.#snapshots.replayProvisional(job)
       if (verifier === null) return
       try {
         await this.#serial(async () => {
-          if (this.#snapshots.commitSettlement(job, verifier)) await this.#rematerialize()
+          if (this.#snapshots.commitSettlement(job, verifier)) {
+            this.#facts.unpackAll()
+            await this.#rematerialize()
+          }
         })
       } catch (error) {
         if (!verifier.disposed && verifier !== this.#kernel) verifier.dispose()
@@ -1526,7 +1540,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       this.#emitStatus()
       if (rewrapped) this.#facts.emit()
       if (unlockedPrivate && this.#facts.undecryptedCount > 0) void this.#scheduleMaterialize().catch(() => undefined)
-      this.#maybeSettleSnapshot(allByOpId)
+      this.#maybeSettleSnapshot()
       this.#maybeSettleControl()
     } catch (error) {
       this.#materializationError = error instanceof Error ? error.message : String(error)

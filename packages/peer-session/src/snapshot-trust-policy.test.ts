@@ -117,15 +117,15 @@ describe('snapshotTrust: administrators', () => {
     expect(victim.snapshotProvisional).toBe(false)
     expect(victim.snapshotTrusted).toBe(true)
     expect(victim.status.snapshot).toBe('trusted')
-    // Administrator trust permits reads. Even once exact signed inputs arrive, exporting a fresh
-    // own seal must wait for an audit so it does not discard the original trust dependency.
+    // Conditional administrator trust permits reads, but a fresh own seal must wait for audit.
     expect(await victim.exportMaterializedSnapshot()).toBeNull()
+    // Holding the exact signed inputs triggers the background audit and restores event coverage.
     await victim.mergeFacts({ ...facts, casNodes: [], retentions: [] })
-    expect(await victim.exportMaterializedSnapshot()).toBeNull()
-    expect(victim.snapshotTrusted).toBe(true) // no settlement replay ran
-    expect(await victim.auditSnapshot()).toBe('confirmed')
-    expect(victim.snapshotTrusted).toBe(false)
+    await expect.poll(() => victim.snapshotTrusted).toBe(false)
+    expect(['confirmed', 'none']).toContain(await victim.auditSnapshot())
     expect(victim.status.snapshot).toBeUndefined()
+    expect(victim.revision().eventsFrom).toBe(0)
+    expect(victim.snapshotRejections).toEqual([])
     expect(await victim.exportMaterializedSnapshot()).not.toBeNull()
 
     // An administrator can forge state (including other authors' content) — the trade-off; the audit detects it.
@@ -134,7 +134,7 @@ describe('snapshotTrust: administrators', () => {
     expect(await second.importMaterializedSnapshot(forged)).toBe(true)
     expect(second.snapshotTrusted).toBe(true)
     await second.mergeFacts({ ...facts, casNodes: [], retentions: [] })
-    expect(await second.auditSnapshot()).toBe('rejected')
+    await expect.poll(() => second.rejectedSnapshots).toBe(1)
     expect(second.revision().stateRoot).toBe(source.revision().stateRoot)
     expect(second.snapshotRejections[0]).toMatchObject({ sealer: a.identity.publicKey, trusted: true })
   })
