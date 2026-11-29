@@ -5,8 +5,9 @@ import { ContentAddressedStore, computeCasHash, hashCasNode, prepareCasNode, typ
 import { putSharedValue, readSharedValue, sharedRef } from './shared-values.js'
 
 describe('prepared canonical CAS nodes', () => {
-  it('copies mutable inputs, preserves canonical hashes and refuses forged handles or oversized nodes', async () => {
-    const bytes = utf8('prepared immutable payload'), original = bytes.slice()
+  it.each(['Uint8Array', 'Buffer'])('copies %s inputs, preserves canonical hashes and refuses forged handles or oversized nodes', async kind => {
+    const bytes = kind === 'Buffer' ? Buffer.from('prepared immutable payload') : utf8('prepared immutable payload')
+    const original = Uint8Array.from(bytes)
     const links = ['b'.repeat(64), 'a'.repeat(64), 'b'.repeat(64)]
     const prepared = prepareCasNode(bytes, links)
     const expected = computeCasHash(original, links)

@@ -22,6 +22,8 @@ Async `put` is durable before returning. `put(bytes, links, partition, { staged:
 
 `prepareCasNode(bytes, links)` copies, encodes and hashes a node once, returning an opaque immutable handle. `putPrepared(handle, partition, options)` uses the same durability and partition rules as `put`; `putPreparedSync` stages it like `putSync`. Reusing a prepared node in another store, after rollback or after garbage collection still performs the required write. A prepared handle is reusable host computation, not proof that the bytes are available in a particular store or partition.
 
+CAS verification also reuses a previous hash calculation when the expected hash selects an immutable byte sequence that matches the entire input exactly. This process-local memo retains at most 16,384 nodes and 16 MiB of accounted data; encoded nodes larger than 128 KiB bypass it. Canonical structure, partition access and durable storage are checked independently. Changed or corrupted bytes require a fresh hash and still fail verification; deterministic reducer read charges are unchanged.
+
 Object codecs (`cas-objects.ts`):
 
 | Format | Helpers |
