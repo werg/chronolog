@@ -181,7 +181,7 @@ describe('chronolog/admission attestation-backed admission', () => {
       l.run(author, adm({
         action: 'setMember',
         member: member(newcomer, roles),
-        attestation: await attest(host, { logId: l.logId, publicKey: newcomer.pk, expiresAtMs: 10_000_000, ...payload }),
+        attestation: await attest(host, { logId: l.logId, publicKey: newcomer.pk, issuedAt: 1, expiresAtMs: 10_000_000, ...payload }),
       }))
     return { ...l, admin, bob, host, admitBy }
   }
@@ -259,7 +259,7 @@ describe('chronolog/admission attestation-backed admission', () => {
     const redeem = async (author: Party, newcomer: Party, ts: number) => op(k0, author, ts, adm({
       action: 'setMember',
       member: member(newcomer),
-      attestation: await attest(host, { logId, publicKey: newcomer.pk, accountId: `acct-${newcomer.pk.slice(0, 4)}`, inviteId: 'soon', expiresAtMs: 10_000_000 }),
+      attestation: await attest(host, { logId, publicKey: newcomer.pk, accountId: `acct-${newcomer.pk.slice(0, 4)}`, inviteId: 'soon', issuedAt: 1, expiresAtMs: 10_000_000 }),
     }))
     const [x, y, z] = await Promise.all([party(), party(), party()])
     const before = await redeem(bob, x, 999), atExpiry = await redeem(bob, y, 1_000), byAdmin = await redeem(admin, z, 2_000)
@@ -283,7 +283,7 @@ describe('chronolog/admission attestation-backed admission', () => {
     const redeem = async (author: Party, newcomer: Party, ts: number) => op(k0, author, ts, adm({
       action: 'setMember',
       member: member(newcomer),
-      attestation: await attest(host, { logId, publicKey: newcomer.pk, accountId: `acct-${newcomer.pk.slice(0, 4)}`, inviteId: 'once', expiresAtMs: 10_000_000 }),
+      attestation: await attest(host, { logId, publicKey: newcomer.pk, accountId: `acct-${newcomer.pk.slice(0, 4)}`, inviteId: 'once', issuedAt: 1, expiresAtMs: 10_000_000 }),
     }))
     const byBob = await redeem(bob, x, 500), byCarol = await redeem(carol, y, 501)
     for (const order of [[byBob, byCarol], [byCarol, byBob]]) {

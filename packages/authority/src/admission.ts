@@ -1,5 +1,5 @@
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { canonicalEventPayload, canonicalJson, verifyEd25519, type JsonValue } from '@chronolog/protocol'
+import { canonicalEventPayload, canonicalJson, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, verifyEd25519, type JsonValue } from '@chronolog/protocol'
 import { hex, recordDigest, signRecord, verifyRecord, type Signed, type SigningIdentity } from './codec.js'
 
 export interface AdmissionInclusion {
@@ -256,13 +256,17 @@ export async function evaluateAdmission(options: {
 export const HOST_ATTESTATION_DOMAIN = 'chronolog/host-attestation/v2'
 
 /**
- * Fields every host attestation must carry: the attested device key, the log it may join, and an
- * expiry. `chronolog/admission` rejects an attestation whose `logId` is not the materializing log or
- * whose `expiresAtMs` is not after the admitting operation's `authorTimestampMs`.
+ * Fields every host attestation must carry: the attested device key, the log it may join, its
+ * issue time and expiry (ms). `chronolog/admission` rejects an attestation whose `logId` is not the
+ * materializing log, whose `expiresAtMs` is not after the admitting operation's
+ * `authorTimestampMs`, or whose `issuedAt` puts that timestamp outside
+ * `[issuedAt - HOST_ATTESTATION_SKEW_MS, issuedAt + HOST_ATTESTATION_MAX_AGE_MS]`
+ * (`hostAttestationTimeError`).
  */
 export interface HostAttestationPayload {
   readonly logId: string
   readonly publicKey: string
+  readonly issuedAt: number
   readonly expiresAtMs: number
   readonly [field: string]: JsonValue
 }
@@ -273,6 +277,9 @@ export function hostAttestationMessage(payload: HostAttestationPayload): Uint8Ar
   hex(payload.publicKey)
   if (!Number.isSafeInteger(payload.expiresAtMs) || payload.expiresAtMs <= 0) {
     throw Object.assign(new Error('HOST_ATTESTATION_EXPIRY_INVALID'), { code: 'HOST_ATTESTATION_EXPIRY_INVALID' })
+  }
+  if (!Number.isSafeInteger(payload.issuedAt) || payload.issuedAt <= 0 || payload.issuedAt >= payload.expiresAtMs) {
+    throw Object.assign(new Error('HOST_ATTESTATION_ISSUED_INVALID'), { code: 'HOST_ATTESTATION_ISSUED_INVALID' })
   }
   return utf8(canonicalEventPayload([HOST_ATTESTATION_DOMAIN, payload]))
 }
@@ -289,8 +296,24 @@ export async function signHostAttestationV2<T extends HostAttestationPayload>(
 }
 
 /**
+ * The time rejection `chronolog/admission` gives an attestation for an operation authored at
+ * `atMs`, or null when it is in its window: `attestation_expired`, `attestation_issued_invalid`,
+ * `attestation_not_yet_valid` (dated more than the skew before `issuedAt`) or `attestation_stale`
+ * (more than the maximum age after it).
+ */
+export function hostAttestationTimeError(payload: { readonly issuedAt?: unknown; readonly expiresAtMs?: unknown }, atMs: number): string | null {
+  const { issuedAt, expiresAtMs } = payload
+  if (typeof expiresAtMs !== 'number' || !Number.isSafeInteger(expiresAtMs) || !(expiresAtMs > atMs)) return 'attestation_expired'
+  if (typeof issuedAt !== 'number' || !Number.isSafeInteger(issuedAt) || issuedAt <= 0 || !(issuedAt < expiresAtMs)) return 'attestation_issued_invalid'
+  if (atMs < issuedAt - HOST_ATTESTATION_SKEW_MS) return 'attestation_not_yet_valid'
+  if (atMs > issuedAt + HOST_ATTESTATION_MAX_AGE_MS) return 'attestation_stale'
+  return null
+}
+
+/**
  * Verify a host attestation exactly as `chronolog/admission` does: signature under `hostPublicKeyHex`,
- * `payload.logId === expected.logId`, and `payload.expiresAtMs > expected.atMs`.
+ * `payload.logId === expected.logId`, and `expected.atMs` inside its time window
+ * (`hostAttestationTimeError`).
  */
 export async function verifyHostAttestationV2<T extends HostAttestationPayload>(
   attestation: { readonly payload: T; readonly signature: string },
@@ -300,7 +323,7 @@ export async function verifyHostAttestationV2<T extends HostAttestationPayload>(
   if (!/^[0-9a-f]{64}$/u.test(hostPublicKeyHex) || !/^[0-9a-f]{128}$/u.test(attestation.signature)) return false
   const p = attestation.payload
   if (p === null || typeof p !== 'object' || p.logId !== expected.logId) return false
-  if (!Number.isSafeInteger(p.expiresAtMs) || !(p.expiresAtMs > expected.atMs)) return false
+  if (hostAttestationTimeError(p, expected.atMs) !== null) return false
   let msg: Uint8Array
   try { msg = hostAttestationMessage(p) } catch { return false }
   return verifyEd25519(hexToBytes(hostPublicKeyHex), msg, hexToBytes(attestation.signature))

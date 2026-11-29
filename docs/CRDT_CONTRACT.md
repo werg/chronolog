@@ -154,7 +154,7 @@ The attested policy of `chronolog/admission:attestedAdmission`, `$admission.admi
 
 Concurrent edits of different fields therefore never conflict, and no stale whole-object rewrite can drop a removal or un-revoke an invite. There is no whole-policy replacement action.
 
-**Who may admit whom.** An administrator may admit any member with any role. Any other current reader may admit only a newcomer that carries a valid host attestation (`chronolog/host-attestation/v2`, bound to `logId` and unexpired at the operation's time), outside `strict` mode, not in `removed`, and only with exactly the grant the on-log policy pre-authorizes for the attested subject:
+**Who may admit whom.** An administrator may admit any member with any role. Any other current reader may admit only a newcomer that carries a valid host attestation (`chronolog/host-attestation/v2`, bound to `logId` and in its time window at the operation's `authorTimestampMs`: `issuedAt - 2 min <= authorTimestampMs <= issuedAt + 1 h` and `authorTimestampMs < expiresAtMs`, so an admission can be dated neither before the host issued the attestation nor long after; `HOST_ATTESTATION_SKEW_MS`, `HOST_ATTESTATION_MAX_AGE_MS` in `@chronolog/protocol`; rejections `attestation_issued_invalid`, `attestation_not_yet_valid`, `attestation_stale`, `attestation_expired`), outside `strict` mode, not in `removed`, and only with exactly the grant the on-log policy pre-authorizes for the attested subject:
 
 - the owner `grant` for an attested account in `accounts`;
 - `agentGrant` when that account's attestation has `subject: 'agent'`;

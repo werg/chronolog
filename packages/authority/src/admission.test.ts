@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest'
+import { HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS } from '@chronolog/protocol'
 import { createSigningIdentity } from './codec.js'
 import {
   computeIncludedSetDigest,
   evaluateAdmission,
   signAdmissionCheckpoint,
+  hostAttestationTimeError,
   signHostAttestationV2,
   verifyHostAttestationV2,
   type AdmissionCheckpointPayload,
+  type HostAttestationPayload,
   type AdmissionEvidence,
 } from './admission.js'
 
@@ -81,7 +84,7 @@ describe('@chronolog/authority admission', () => {
 
   it('signs and verifies host attestations bound to a log and an expiry (chronolog/host-attestation/v2)', async () => {
     const host = await createSigningIdentity()
-    const att = await signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(64), expiresAtMs: 1_000, accountId: 'acct-1' }, host)
+    const att = await signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(64), issuedAt: 500, expiresAtMs: 1_000, accountId: 'acct-1' }, host)
     expect(await verifyHostAttestationV2(att, host.publicKey, { logId: LOG_ID, atMs: 999 })).toBe(true)
     const other = await createSigningIdentity()
     expect(await verifyHostAttestationV2(att, other.publicKey, { logId: LOG_ID, atMs: 999 })).toBe(false)
@@ -89,7 +92,20 @@ describe('@chronolog/authority admission', () => {
     expect(await verifyHostAttestationV2(att, host.publicKey, { logId: 'b'.repeat(64), atMs: 999 })).toBe(false)
     expect(await verifyHostAttestationV2(att, host.publicKey, { logId: LOG_ID, atMs: 1_000 })).toBe(false)
     // Unbound payloads cannot be signed at all.
-    await expect(signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(64), expiresAtMs: 0 }, host)).rejects.toThrow('HOST_ATTESTATION_EXPIRY_INVALID')
-    await expect(signHostAttestationV2({ logId: 'nope', publicKey: 'f'.repeat(64), expiresAtMs: 5 }, host)).rejects.toThrow()
+    await expect(signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(64), issuedAt: 1, expiresAtMs: 0 }, host)).rejects.toThrow('HOST_ATTESTATION_EXPIRY_INVALID')
+    await expect(signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(64), expiresAtMs: 5 } as unknown as HostAttestationPayload, host)).rejects.toThrow('HOST_ATTESTATION_ISSUED_INVALID')
+    await expect(signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(64), issuedAt: 5, expiresAtMs: 5 }, host)).rejects.toThrow('HOST_ATTESTATION_ISSUED_INVALID')
+    await expect(signHostAttestationV2({ logId: 'nope', publicKey: 'f'.repeat(64), issuedAt: 1, expiresAtMs: 5 }, host)).rejects.toThrow()
+  })
+
+  it('bounds an attestation to its issue window, from the operation timestamp only', () => {
+    const p = { issuedAt: 1_000_000, expiresAtMs: 1_000_000 + 2 * HOST_ATTESTATION_MAX_AGE_MS }
+    expect(hostAttestationTimeError(p, 1_000_000)).toBeNull()
+    expect(hostAttestationTimeError(p, 1_000_000 - HOST_ATTESTATION_SKEW_MS)).toBeNull()
+    expect(hostAttestationTimeError(p, 1_000_000 - HOST_ATTESTATION_SKEW_MS - 1)).toBe('attestation_not_yet_valid')
+    expect(hostAttestationTimeError(p, 1_000_000 + HOST_ATTESTATION_MAX_AGE_MS)).toBeNull()
+    expect(hostAttestationTimeError(p, 1_000_000 + HOST_ATTESTATION_MAX_AGE_MS + 1)).toBe('attestation_stale')
+    expect(hostAttestationTimeError(p, p.expiresAtMs)).toBe('attestation_expired')
+    expect(hostAttestationTimeError({ expiresAtMs: 5 }, 1)).toBe('attestation_issued_invalid')
   })
 })

@@ -412,10 +412,12 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
     }
 
     const kernel = new TopicKernel({ genesis, cas })
-    const attPayload = { logId: bytesToHex(kernel.logId), publicKey: newcomerHex, accountId: 'acct-1', expiresAtMs: 1_000_000 }
+    // A host attestation issued at T for 2 h; the op timestamps are the only clock.
+    const T = 1_700_000_000_000
+    const attPayload = { logId: bytesToHex(kernel.logId), publicKey: newcomerHex, accountId: 'acct-1', issuedAt: T, expiresAtMs: T + 7_200_000 }
     const msg = utf8(canonicalEventPayload(['chronolog/host-attestation/v2', attPayload]))
     const sigBytes = new Uint8Array(await crypto.subtle.sign('Ed25519', host.privateKey, Uint8Array.from(msg).buffer))
-    const opGood = makeOp(kernel.logId, admin.publicKeyBytes, 'admit-1', 10n, 'public', [{
+    const admitAt = (id: string, ts: number) => makeOp(kernel.logId, admin.publicKeyBytes, id, BigInt(ts), 'public', [{
       topic: '$admission',
       input: {
         action: 'setMember',
@@ -423,8 +425,14 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
         attestation: { payload: attPayload, signature: bytesToHex(sigBytes) },
       },
     }])
-    const res = await kernel.materialize([opGood])
-    expect(res.outcomes[0]!.outcome).toBe('accepted')
+    // Backdated more than the 2 min skew before issue, or authored more than 1 h after it: rejected.
+    const backdated = admitAt('admit-backdated', T - 120_001)
+    const stale = admitAt('admit-stale', T + 3_600_001)
+    const res = await kernel.materialize([backdated, stale])
+    expect(res.outcomes.map(o => o.rejectionCode)).toEqual(['attestation_not_yet_valid', 'attestation_stale'])
+    // The window's edge is accepted (outcomes are in canonical order: backdated, edge, stale).
+    const edge = await kernel.materialize([backdated, stale, admitAt('admit-edge', T - 120_000)])
+    expect(edge.outcomes.map(o => [o.operationId, o.outcome])).toEqual([['admit-backdated', 'rejected'], ['admit-edge', 'accepted'], ['admit-stale', 'rejected']])
     expect(await kernel.query('$admission', { publicKey: newcomerHex })).toMatchObject({ publicKey: newcomerHex, writer: true })
   })
 

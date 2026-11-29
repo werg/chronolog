@@ -44,7 +44,8 @@ describe('host-attested auto-admission into an X-Wing epoch', () => {
       wrapKey: device!.wrapKey.publicKey,
       pqWrapKey: device!.pqWrapKey!.publicKey,
       accountId: ACCOUNT,
-      expiresAtMs: Date.now() + 3_600_000,
+      issuedAt: Date.now(),
+      expiresAtMs: Date.now() + 600_000,
     }, host!.identity)
     const admission = {
       publicKey: device!.identity.publicKey,

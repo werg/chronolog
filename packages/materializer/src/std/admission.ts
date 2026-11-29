@@ -44,13 +44,16 @@
  *   (`invite_expired`).
  * - Host attestations (`setMember` + `attestation`) are `chronolog/host-attestation/v2` signatures over
  *   a payload whose `logId` must equal `ctx.logId` and whose `expiresAtMs` must exceed the admitting
- *   operation's `authorTimestampMs`; attested `wrapKey` / `pqWrapKey` must match the member record.
+ *   operation's `authorTimestampMs`, and its `issuedAt` must satisfy
+ *   `issuedAt - HOST_ATTESTATION_SKEW_MS <= authorTimestampMs <= issuedAt + HOST_ATTESTATION_MAX_AGE_MS`
+ *   (`@chronolog/protocol`; 2 min and 1 h); attested `wrapKey` / `pqWrapKey` must match the member record.
  * - Every admitted member records `admittedBy` (the admitting operation's author), which
  *   `chronolog/groups` uses to restrict who may write the member's write-once lockboxes.
  * - With `$keys.groups[g].policy.rotateOnRemove` (default), removing a reader (or revoking its `reader` flag)
  *   is rejected unless an earlier update of the same operation already rotated every `$keys` key
  *   group whose latest epoch the member holds (`rotation_required`).
  */
+import { HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS } from '@chronolog/protocol'
 import { KEYED_MAP_JS } from './keyed-map.js'
 
 export const STD_ADMISSION_SOURCE = `
@@ -846,9 +849,17 @@ function verifyHostAttestation(cur, att, member, tx, ctx) {
   if (typeof ctx.logId !== 'string' || !HEX32.test(ctx.logId) || p.logId !== ctx.logId) {
     return { ok: false, code: 'attestation_log_mismatch' };
   }
-  if (!Number.isSafeInteger(p.expiresAtMs) || !(p.expiresAtMs > Number(tx.authorTimestampMs))) {
+  const atMs = Number(tx.authorTimestampMs);
+  if (!Number.isSafeInteger(p.expiresAtMs) || !(p.expiresAtMs > atMs)) {
     return { ok: false, code: 'attestation_expired' };
   }
+  // Issue time, against the op's own timestamp only: an admission cannot be dated before the
+  // host issued the attestation (beyond a small skew), nor long after it.
+  if (!Number.isSafeInteger(p.issuedAt) || p.issuedAt <= 0 || !(p.issuedAt < p.expiresAtMs)) {
+    return { ok: false, code: 'attestation_issued_invalid' };
+  }
+  if (atMs < p.issuedAt - ${HOST_ATTESTATION_SKEW_MS}) return { ok: false, code: 'attestation_not_yet_valid' };
+  if (atMs > p.issuedAt + ${HOST_ATTESTATION_MAX_AGE_MS}) return { ok: false, code: 'attestation_stale' };
   if (!verifyEd25519(hostKey, canonicalJson([HOST_ATTESTATION_DOMAIN, p]), att.signature)) {
     return { ok: false, code: 'attestation_signature_invalid' };
   }

@@ -38,6 +38,16 @@ export type EventPayload = JsonValue
 
 export const MAX_EVENT_BYTES = 16_384
 
+/**
+ * Time window of a host attestation (`chronolog/host-attestation/v2`), checked by
+ * `chronolog/admission` against the admitting operation's `authorTimestampMs` only (never a wall
+ * clock): `issuedAt - HOST_ATTESTATION_SKEW_MS <= authorTimestampMs < expiresAtMs` and
+ * `authorTimestampMs <= issuedAt + HOST_ATTESTATION_MAX_AGE_MS`. The skew bounds how far an
+ * admission can be dated before the host issued the attestation; the age bounds how long after.
+ */
+export const HOST_ATTESTATION_SKEW_MS = 120_000
+export const HOST_ATTESTATION_MAX_AGE_MS = 3_600_000
+
 /** Bounded canonical JSON, shared by event bodies, attestations, and public application metadata. */
 export function canonicalJson(
   payload: JsonValue,

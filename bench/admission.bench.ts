@@ -95,7 +95,7 @@ for (const n of sizes) {
       ...(attested ? { attestation: await signHostAttestationV2({
         logId: created.logId, publicKey: m.identity.publicKey, wrapKey: m.wrap.publicKey,
         ...(m.pqWrapKey === undefined ? {} : { pqWrapKey: m.pqWrapKey.publicKey }),
-        accountId: ACCOUNT, expiresAtMs: Date.now() + 3_600_000,
+        accountId: ACCOUNT, issuedAt: 1_000 + i, expiresAtMs: 1_000 + i + 600_000,
       }, host) } : {}),
     })
     if ((await admitted.materialized()).outcome !== 'accepted') throw new Error('admission rejected')

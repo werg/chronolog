@@ -281,12 +281,20 @@ describe('chronolog/admission host attestations are bound to log and time', () =
     const kernel = new TopicKernel({ genesis, cas })
     const h = new Harness(kernel)
     const logId = bytesToHex(kernel.logId)
-    const base = { logId, publicKey: newcomer.pk, wrapKey: newcomer.wrapKey, accountId: 'acct-1', expiresAtMs: 1_000_000 }
+    const base = { logId, publicKey: newcomer.pk, wrapKey: newcomer.wrapKey, accountId: 'acct-1', issuedAt: 1, expiresAtMs: 1_000_000 }
     const admit = async (payload: Record<string, JsonValue>, domain?: string, m: JsonValue = member(newcomer)) =>
       h.submit(admin, [{ topic: '$admission', input: { action: 'setMember', member: m, attestation: { payload, signature: await sign(host, payload, domain) } } }])
 
     expect(await admit({ ...base, logId: hex(0xab) })).toMatchObject({ outcome: 'rejected', code: 'attestation_log_mismatch' })
     expect(await admit({ ...base, expiresAtMs: 5 })).toMatchObject({ outcome: 'rejected', code: 'attestation_expired' })
+    // Issue time is checked against the op's own timestamp (the harness authors at 20, 30, ... ms):
+    // no issue time, an issue time at or after expiry, an op dated more than 2 min before issue
+    // (backdated admission / future-dated attestation), or more than 1 h after it.
+    const { issuedAt: _omit, ...noIssue } = base
+    expect(await admit(noIssue)).toMatchObject({ outcome: 'rejected', code: 'attestation_issued_invalid' })
+    expect(await admit({ ...base, issuedAt: 1_000_000 })).toMatchObject({ outcome: 'rejected', code: 'attestation_issued_invalid' })
+    expect(await admit({ ...base, issuedAt: 200_000, expiresAtMs: 900_000 })).toMatchObject({ outcome: 'rejected', code: 'attestation_not_yet_valid' })
+    expect(await admit({ ...base, issuedAt: -3_700_000 })).toMatchObject({ outcome: 'rejected', code: 'attestation_issued_invalid' })
     expect(await admit(base, 'chronolog/host-attestation/v1')).toMatchObject({ outcome: 'rejected', code: 'attestation_signature_invalid' })
     expect(await admit(base, undefined, { ...(member(newcomer) as Record<string, JsonValue>), wrapKey: hex(0x77) }))
       .toMatchObject({ outcome: 'rejected', code: 'attestation_wrap_key_mismatch' })
