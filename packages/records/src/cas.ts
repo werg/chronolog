@@ -236,9 +236,9 @@ export class ContentAddressedStore {
   /** Private bytes are shared physically; a hash alone never grants a scoped reader access. */
   get scope(): string | null { return this.#scope }
 
-  #readable(hash: string, parts: ReadonlySet<CasPartition>, allowed: CasPartition | 'any', staged = false): boolean {
+  #readable(hash: string, parts: ReadonlySet<CasPartition>, allowed: CasPartition | 'any'): boolean {
     if ((allowed === 'public' || allowed === 'any') && parts.has('public')) return true
-    return allowed !== 'public' && parts.has('private') && (staged || this.#scope === null || this.#privateGrants.has(hash))
+    return allowed !== 'public' && parts.has('private') && (this.#scope === null || this.#privateGrants.has(hash))
   }
 
   #persisted(hash: string, partition: CasPartition): boolean {
@@ -300,6 +300,9 @@ export class ContentAddressedStore {
   get cacheBytes(): number { return this.#cacheBytes }
 
   #touchCache(hash: string, encoded: Uint8Array, node: CasNode | null, partition: CasPartition, canonical = false): void {
+    // A cached partition is already authorized for this store's immutable scope: every caller
+    // either read its validated grant or completed a verified scoped write. Unlike #known,
+    // cache partitions never come from key-only indexing. Collection removes them with grants.
     const existing = this.#cache.get(hash)
     if (existing !== undefined) {
       existing.partitions.add(partition)
@@ -846,11 +849,11 @@ export class ContentAddressedStore {
   getSync(hash: string, allowedPartition: CasPartition | 'any' = 'any'): CasNode | null {
     assertHashHex(hash)
     const staged = this.#staged.get(hash)
-    if (staged !== undefined && this.#readable(hash, staged.partitions, allowedPartition, true)) {
+    if (staged !== undefined && (allowedPartition === 'any' || staged.partitions.has(allowedPartition))) {
       return { bytes: copyBytes(staged.node.bytes), links: [...staged.node.links] }
     }
     const cached = this.#cache.get(hash)
-    if (cached !== undefined && this.#readable(hash, cached.partitions, allowedPartition)) {
+    if (cached !== undefined && (allowedPartition === 'any' || cached.partitions.has(allowedPartition))) {
       this.#cache.delete(hash)
       this.#cache.set(hash, cached)
       const node = this.#nodeOf(cached)
@@ -887,11 +890,11 @@ export class ContentAddressedStore {
   async getRaw(hash: string, allowedPartition: CasPartition | 'any' = 'any'): Promise<Uint8Array | null> {
     assertHashHex(hash)
     const staged = this.#staged.get(hash)
-    if (staged !== undefined && this.#readable(hash, staged.partitions, allowedPartition, true)) {
+    if (staged !== undefined && (allowedPartition === 'any' || staged.partitions.has(allowedPartition))) {
       return copyBytes(staged.encoded)
     }
     const cached = this.#cache.get(hash)
-    if (cached !== undefined && this.#readable(hash, cached.partitions, allowedPartition)) {
+    if (cached !== undefined && (allowedPartition === 'any' || cached.partitions.has(allowedPartition))) {
       return copyBytes(cached.encoded)
     }
     const partitions: readonly CasPartition[] = allowedPartition === 'any' ? ['public', 'private'] : [allowedPartition]
@@ -914,9 +917,9 @@ export class ContentAddressedStore {
   hasSync(hash: string, allowedPartition: CasPartition | 'any' = 'any'): boolean {
     if (!HEX32.test(hash)) return false
     const staged = this.#staged.get(hash)
-    if (staged !== undefined && this.#readable(hash, staged.partitions, allowedPartition, true)) return true
+    if (staged !== undefined && (allowedPartition === 'any' || staged.partitions.has(allowedPartition))) return true
     const cached = this.#cache.get(hash)
-    if (cached !== undefined && this.#readable(hash, cached.partitions, allowedPartition)) return true
+    if (cached !== undefined && (allowedPartition === 'any' || cached.partitions.has(allowedPartition))) return true
     const known = this.#known.get(hash)
     if (known !== undefined && this.#readable(hash, known, allowedPartition)) return true
     return false

@@ -100,6 +100,31 @@ describe('private CAS access scopes', () => {
     }
   })
 
+  it('keeps a public cache entry separate from an ungranted private key and a rolled-back private write', async () => {
+    const store = new MemoryBytesStore(), prepared = prepareCasNode(utf8('same bytes, distinct partition permissions'))
+    const parent = new ContentAddressedStore({ store, scope: parentId })
+    const child = new ContentAddressedStore({ store, scope: childId })
+    await parent.putPrepared(prepared, 'private')
+    await child.putPrepared(prepared, 'public')
+    child.indexPersistedKey(`cas/priv/${prepared.hash}`)
+    expect(child.getSync(prepared.hash, 'public')?.bytes).toEqual(utf8('same bytes, distinct partition permissions'))
+    expect(child.getSync(prepared.hash, 'private')).toBeNull()
+    expect(child.hasSync(prepared.hash, 'private')).toBe(false)
+    expect(await child.getRaw(prepared.hash, 'private')).toBeNull()
+
+    const batch = child.beginBatch()
+    child.putPreparedSync(prepared, 'private')
+    expect(child.getSync(prepared.hash, 'private')?.bytes).toEqual(utf8('same bytes, distinct partition permissions'))
+    expect(child.hasSync(prepared.hash, 'private')).toBe(true)
+    expect(await child.getRaw(prepared.hash, 'private')).toEqual(encodeCasNode(utf8('same bytes, distinct partition permissions')))
+    child.rollbackBatch(batch)
+    expect(child.getSync(prepared.hash, 'private')).toBeNull()
+    expect(child.hasSync(prepared.hash, 'private')).toBe(false)
+    expect(await child.getRaw(prepared.hash, 'private')).toBeNull()
+    expect(child.getSync(prepared.hash, 'public')).not.toBeNull()
+    expect(decodePrivateCasEnvelope((await store.get(`cas/priv/${prepared.hash}`))!, limits).scopes).toEqual([parentId])
+  })
+
   it('repairs a corrupt physical body from verified bytes while preserving existing log grants', async () => {
     const store = new MemoryBytesStore(), prepared = prepareCasNode(utf8('verified repair'))
     const parent = new ContentAddressedStore({ store, scope: parentId })

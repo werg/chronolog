@@ -1,3 +1,5 @@
+import { hexToBytes } from '@chronolog/canonical'
+
 /** Local physical storage framing; these bytes are never hashed or sent as a CAS node. */
 export interface PrivateCasEnvelope {
   readonly body: Uint8Array
@@ -54,7 +56,10 @@ export function encodePrivateCasEnvelope(
   view.setUint32(4, ordered.length)
   view.setUint32(8, body.byteLength)
   let offset = HEADER_BYTES
-  for (const scope of ordered) for (let index = 0; index < 64; index += 2) encoded[offset++] = parseInt(scope.slice(index, index + 2), 16)
+  for (const scope of ordered) {
+    encoded.set(hexToBytes(scope), offset)
+    offset += 32
+  }
   encoded.set(body, bodyOffset)
   return encoded
 }

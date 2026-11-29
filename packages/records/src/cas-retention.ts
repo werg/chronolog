@@ -1,3 +1,4 @@
+import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import {
   BYTES_STORE_CONDITIONAL_BATCH_LIMIT,
   type BytesStore,
@@ -91,7 +92,10 @@ function encodeOwner(owner: CasRetentionOwner): Uint8Array {
   bytes.set([67, 82, 77, 1]); bytes[4] = owner.released ? 1 : 0
   view.setUint16(5, parent.length); view.setUint32(7, owner.roots.length); bytes.set(parent, 11)
   let offset = 11 + parent.length
-  for (const hash of owner.roots) for (let index = 0; index < 64; index += 2) bytes[offset++] = parseInt(hash.slice(index, index + 2), 16)
+  for (const hash of owner.roots) {
+    bytes.set(hexToBytes(hash), offset)
+    offset += 32
+  }
   return bytes
 }
 function decodeOwner(owner: string, bytes: Uint8Array): CasRetentionOwner {
@@ -103,8 +107,8 @@ function decodeOwner(owner: string, bytes: Uint8Array): CasRetentionOwner {
   const roots: string[] = []
   let offset = 11 + parentLength
   for (let index = 0; index < count; index++) {
-    let hash = ''
-    for (let byte = 0; byte < 32; byte++) hash += bytes[offset++]!.toString(16).padStart(2, '0')
+    const hash = bytesToHex(bytes.subarray(offset, offset + 32))
+    offset += 32
     if (index > 0 && hash <= roots[index - 1]!) throw new Error('CAS_RETENTION_OWNER_CORRUPT')
     roots.push(hash)
   }
