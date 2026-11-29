@@ -288,7 +288,10 @@ late op at depth d replays about d + 1024 ops, not every op held. Without such a
 adopted snapshot frontier, or a late op before the first checkpoint) the kernel throws
 `KERNEL_FRONTIER_REWIND`; the session then drops the frontier and replays every op it holds, so
 ordering stays deterministic. The idempotency set opens lazily: a warm open reads its root node,
-and each bucket (1/256 of the keys) is read when an op first touches it.
+and each bucket (1/256 of the keys) is read when an op first touches it. The sealed local cache's
+coverage (covered op ids and envelope digests) is not hex-decoded or rehashed on a warm open (it
+is this device's own bundle), and each persist merges new ids into the previous sorted coverage
+(`CoverageTracker`) instead of re-sorting every id.
 
 ### Before / after (2026-11-28, SQL reducer, private log)
 

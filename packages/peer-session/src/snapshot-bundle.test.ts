@@ -7,7 +7,7 @@ import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
 import { createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
-import { encodeSnapshotBundle, openSnapshotBundle, readSnapshotBundleHeader, snapshotEvidence } from './snapshot-codec.js'
+import { CoverageTracker, encodeSnapshotBundle, openSnapshotBundle, readSnapshotBundleHeader, snapshotCoverage, snapshotEvidence } from './snapshot-codec.js'
 import { replayBlindHostControl } from './kernel.js'
 import type { ApplicationSession } from './session.js'
 
@@ -144,5 +144,22 @@ describe('self-verifying snapshot bundle (v4)', () => {
     tampered[tampered.length - 1]! ^= 1
     expect(await readSnapshotBundleHeader(tampered, sessA.logId)).toBeNull()
     expect(await readSnapshotBundleHeader(bytes, '00'.repeat(32))).toBeNull()
+  })
+})
+
+describe('CoverageTracker', () => {
+  it('gives exactly snapshotCoverage for a growing set with occasional removals', () => {
+    const tracker = new CoverageTracker()
+    let a = 7
+    const rand = (): number => { a = (a * 1103515245 + 12345) % 2147483648; return a / 2147483648 }
+    const hex = (): string => Array.from({ length: 64 }, () => '0123456789abcdef'[Math.floor(rand() * 16)]).join('')
+    let ids: string[] = []
+    for (let step = 0; step < 60; step++) {
+      if (rand() < 0.1 && ids.length > 0) ids = ids.filter(() => rand() < 0.9)
+      else if (rand() < 0.2) { /* unchanged */ } else ids = [...ids, ...Array.from({ length: Math.floor(rand() * 20) }, hex)]
+      const got = tracker.coverage([...ids].reverse())
+      const want = snapshotCoverage(ids)
+      expect({ count: got.count, digest: got.digest, ids: [...got.ids] }).toEqual({ count: want.count, digest: want.digest, ids: [...want.ids] })
+    }
   })
 })

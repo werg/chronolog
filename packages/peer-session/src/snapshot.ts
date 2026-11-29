@@ -38,6 +38,7 @@ import {
   encodeSnapshotBundle,
   openSnapshotBundle,
   snapshotCoverage,
+  CoverageTracker,
   snapshotEvidence,
   type OpenedSnapshotBundle,
   type SnapshotBundleHeader,
@@ -170,6 +171,9 @@ export class SessionSnapshots {
   /** The replica's own sealed cache, waiting for the ops of its suffix. */
   #pendingCache: KernelMaterializedCache | null = null
   #pendingArchive: LoadedOutcomeArchive | null = null
+  /** Covered op and envelope sets of the local cache, tracked across persists (incremental digests). */
+  readonly #opsCoverage = new CoverageTracker()
+  readonly #envelopesCoverage = new CoverageTracker()
   #provisional: Provisional | null = null
   /** Frontier trusted without replay (`administrators`); `audit()` can still verify it. */
   #trusted: Provisional | null = null
@@ -533,12 +537,14 @@ export class SessionSnapshots {
     try {
       await kernel.commitSeenOpsRoot()
       const cache = kernel.exportMaterializedCache()
+      const opIds = [...cache.frontierOpIds, ...cache.orderOpIds]
       const bytes = await encodeSnapshotBundle({
         logId: this.#o.logId,
         cache,
         casNodes: [],
         partitions: kernel.partitionRoots(),
-        envelopes: snapshotCoverage(this.#o.facts.envelopeDigestsOf([...cache.frontierOpIds, ...cache.orderOpIds])),
+        ops: this.#opsCoverage.coverage(opIds),
+        envelopes: this.#envelopesCoverage.coverage(this.#o.facts.envelopeDigestsOf(opIds)),
         evidence: [],
         sealer: this.#o.identity,
       })

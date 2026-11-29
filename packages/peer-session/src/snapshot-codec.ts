@@ -121,6 +121,41 @@ export function snapshotCoverage(ids: Iterable<string>): SnapshotCoverage {
   return { count: sorted.length, digest: computeIncludedSetDigest(sorted), ids: sorted }
 }
 
+/**
+ * Incremental `snapshotCoverage` for a set that mostly grows (the local cache's covered ops and
+ * envelopes, persisted after every few writes): new ids are merged into the previous sorted list
+ * instead of re-sorting it, and an unchanged set reuses its digest. Any removal recomputes.
+ */
+export class CoverageTracker {
+  #sorted: string[] = []
+  #set = new Set<string>()
+  #digest = computeIncludedSetDigest([])
+
+  coverage(ids: Iterable<string>): SnapshotCoverage {
+    const next = new Set(ids)
+    const added: string[] = []
+    for (const id of next) if (!this.#set.has(id)) added.push(id)
+    if (this.#set.size + added.length !== next.size) {
+      const full = snapshotCoverage(next)
+      this.#sorted = [...full.ids]; this.#set = next; this.#digest = full.digest
+      return full
+    }
+    if (added.length > 0) {
+      for (const id of added) if (!HEX32.test(id)) throw new Error('SNAPSHOT_COVERAGE_ID_INVALID')
+      added.sort()
+      const merged = new Array<string>(this.#sorted.length + added.length)
+      let i = 0, j = 0, k = 0
+      while (i < this.#sorted.length && j < added.length) merged[k++] = this.#sorted[i]! < added[j]! ? this.#sorted[i++]! : added[j++]!
+      while (i < this.#sorted.length) merged[k++] = this.#sorted[i++]!
+      while (j < added.length) merged[k++] = added[j++]!
+      this.#sorted = merged; this.#set = next
+      // computeIncludedSetDigest over an already sorted, deduplicated list (no re-sort).
+      this.#digest = bytesToHex(sha256Sync(new TextEncoder().encode(JSON.stringify(merged))))
+    }
+    return { count: this.#sorted.length, digest: this.#digest, ids: this.#sorted }
+  }
+}
+
 const nullableHex = (v: string | null): CborValue => (v === null ? null : hexToBytes(v))
 
 type HeaderFields = Omit<SnapshotBundleHeader, 'logId' | 'sealing' | 'epoch' | 'sealer'>
@@ -141,22 +176,40 @@ function encodeHeader(h: HeaderFields): Uint8Array {
 
 const hex32 = (v: CborValue | undefined): string | null => (v instanceof Uint8Array && v.length === 32 ? bytesToHex(v) : null)
 
-function decodeCoverage(v: CborValue | undefined): SnapshotCoverage | null {
+/**
+ * Decode a coverage triple. `verify: false` (a bundle from this device's own store) trusts the
+ * digest it wrote and unpacks the ids only when read: a warm open neither hex-decodes nor hashes
+ * the O(N) id lists.
+ */
+function decodeCoverage(v: CborValue | undefined, verify = true): SnapshotCoverage | null {
   if (!Array.isArray(v) || v.length !== 3) return null
   const [count, digest, ids] = v as readonly CborValue[]
   const d = hex32(digest)
   if (typeof count !== 'bigint' || count < 0n || count > 4_000_000n || d === null || !(ids instanceof Uint8Array)) return null
+  if (!verify) {
+    if (ids.length !== Number(count) * 32) return null
+    let list: string[] | null = null
+    return {
+      count: Number(count),
+      digest: d,
+      get ids(): readonly string[] {
+        list ??= unpackIds(ids, Number(count))
+        if (list === null) throw new Error('SNAPSHOT_COVERAGE_INVALID')
+        return list
+      },
+    }
+  }
   const list = unpackIds(ids, Number(count))
   if (list === null || computeIncludedSetDigest(list) !== d) return null
   return { count: list.length, digest: d, ids: list }
 }
 
-function decodeHeaderBody(raw: Uint8Array): HeaderFields | null {
+function decodeHeaderBody(raw: Uint8Array, verify = true): HeaderFields | null {
   const map = decodeCanonicalCbor(raw, SNAPSHOT_LIMITS)
   if (!(map instanceof Map)) return null
   const m = map as ReadonlyMap<CborMapKey, CborValue>
   const stateRoot = hex32(m.get('stateRoot')), historyDigest = hex32(m.get('historyDigest')), seenOpsRoot = hex32(m.get('seenOpsRoot'))
-  const ops = decodeCoverage(m.get('ops')), envelopes = decodeCoverage(m.get('envelopes'))
+  const ops = decodeCoverage(m.get('ops'), verify), envelopes = decodeCoverage(m.get('envelopes'), verify)
   const partsRaw = m.get('partitions'), evRaw = m.get('evidence'), scopeRaw = m.get('scope')
   if (scopeRaw !== 0n && scopeRaw !== 1n) return null
   if (stateRoot === null || historyDigest === null || seenOpsRoot === null || ops === null || envelopes === null) return null
@@ -204,6 +257,8 @@ export async function encodeSnapshotBundle(input: {
   readonly casNodes: readonly SnapshotCasNode[]
   readonly partitions: SnapshotBundleHeader['partitions']
   readonly envelopes: SnapshotCoverage
+  /** The covered op set when the caller tracks it (`CoverageTracker`); default computed from the cache. */
+  readonly ops?: SnapshotCoverage
   readonly evidence: readonly AdmissionEvidence[]
   readonly sealer: SigningIdentity
   readonly encryption?: { readonly epoch: number; readonly key: Uint8Array }
@@ -217,7 +272,7 @@ export async function encodeSnapshotBundle(input: {
     historyDigest: input.cache.historyDigest,
     seenOpsRoot: input.cache.seenOpsRoot,
     partitions: input.partitions,
-    ops: snapshotCoverage([...input.cache.frontierOpIds, ...input.cache.orderOpIds]),
+    ops: input.ops ?? snapshotCoverage([...input.cache.frontierOpIds, ...input.cache.orderOpIds]),
     envelopes: input.envelopes,
     evidence: input.evidence,
   })
@@ -251,7 +306,7 @@ async function parseOuter(bytes: Uint8Array, logId: string, verifySeal = true): 
   if (!(sealer instanceof Uint8Array) || sealer.length !== 32 || !(signature instanceof Uint8Array) || signature.length !== 64) return null
   if (!(headerBytes instanceof Uint8Array) || !(body instanceof Uint8Array)) return null
   if (verifySeal && !await verifyDomain(DOMAINS.snapshotBundle, signedMessage(logIdRaw, sealing, epochRaw ?? null, headerBytes, body), signature, sealer)) return null
-  const fields = decodeHeaderBody(headerBytes)
+  const fields = decodeHeaderBody(headerBytes, verifySeal)
   if (fields === null || !partitionsCombine(fields) || (fields.scope === 'control' && sealing !== 0n)) return null
   return {
     header: {
@@ -313,7 +368,7 @@ export async function openSnapshotBundle(
     const [cacheBytes, rawNodes] = decodedBody as readonly CborValue[]
     if (!(cacheBytes instanceof Uint8Array) || !Array.isArray(rawNodes)) return null
     const cache = decodeMaterializedCache(cacheBytes)
-    if (cache === null || cache.logId !== logId || !bodyMatchesHeader(cache, header, privateLog)) return null
+    if (cache === null || cache.logId !== logId || !bodyMatchesHeader(cache, header, privateLog, options.ownStore !== true)) return null
     if (header.scope === 'control' && (!privateLog || !cache.blindHostMode)) return null
     const casNodes: SnapshotCasNode[] = []
     for (const item of rawNodes) {
@@ -328,10 +383,11 @@ export async function openSnapshotBundle(
   }
 }
 
-function bodyMatchesHeader(cache: KernelMaterializedCache, header: SnapshotBundleHeader, privateLog: boolean): boolean {
+function bodyMatchesHeader(cache: KernelMaterializedCache, header: SnapshotBundleHeader, privateLog: boolean, verifyCoverage: boolean): boolean {
   if (cache.stateRoot !== header.stateRoot || cache.historyDigest !== header.historyDigest || cache.seenOpsRoot !== header.seenOpsRoot) return false
-  const covered = snapshotCoverage([...cache.frontierOpIds, ...cache.orderOpIds])
-  if (covered.digest !== header.ops.digest || covered.count !== cache.frontierOpIds.length + cache.orderOpIds.length) return false
+  if (header.ops.count !== cache.frontierOpIds.length + cache.orderOpIds.length) return false
+  // This device's own bundle: the covered set is the one it sealed (counted above, not rehashed).
+  if (verifyCoverage && snapshotCoverage([...cache.frontierOpIds, ...cache.orderOpIds]).digest !== header.ops.digest) return false
   // The body's per-partition state roots and history digests are exactly the header's (§4).
   const roots = computePartitionRoots(cache.topics, privateLog)
   for (const p of new Set([...Object.keys(roots), ...Object.keys(cache.historyDigests), ...Object.keys(header.partitions)])) {
