@@ -70,6 +70,10 @@ export interface SessionSnapshotsOptions {
   readonly hasDefaultKeys: () => boolean
   /** Non-default key-group bindings exist (their topics must never be sealed under the default key). */
   readonly hasGroupBindings: () => boolean
+  /** The main kernel serves a provisional control bundle's state (never persisted or re-exported). */
+  readonly controlProvisional: () => boolean
+  /** The main kernel's frontier is a control bundle's only: an application bundle may replace it. */
+  readonly mainIsControlOnly: () => boolean
 }
 
 interface Provisional {
@@ -95,6 +99,8 @@ export type SnapshotTrustMode = 'verify' | 'administrators' | 'none'
 /** A bundle whose state the replay of its covered ops did not reproduce (`snapshot_rejected`). */
 export interface SnapshotRejection {
   readonly kind: 'snapshot_rejected'
+  /** `state` (an application snapshot) or `control` (a control bundle, control-snapshot.ts). */
+  readonly scope: 'state' | 'control'
   /** Device that sealed the bundle (its header's `sealer`). */
   readonly sealer: string
   readonly frontier: { readonly opCount: number; readonly maxTimestampMs: string; readonly stateRoot: string; readonly historyDigest: string }
@@ -143,7 +149,7 @@ export class SessionSnapshots {
   async #open(bytes: Uint8Array, ownStore = false): Promise<OpenedSnapshotBundle | null> {
     if (this.#o.privateLog && this.#o.blindHostMode && !ownStore) return null
     const opened = await openSnapshotBundle(bytes, this.#o.logId, this.#o.privateLog, epoch => this.#o.defaultKey(epoch), { ownStore })
-    if (opened === null || opened.cache.blindHostMode !== this.#o.blindHostMode) return null
+    if (opened === null || opened.header.scope !== 'state' || opened.cache.blindHostMode !== this.#o.blindHostMode) return null
     // A plaintext private-log bundle is only ever this device's own local cache.
     if (this.#o.privateLog && opened.header.sealing === 'plain' && opened.header.sealer !== this.#o.identity.publicKey) return null
     return opened
@@ -209,7 +215,7 @@ export class SessionSnapshots {
   ): Promise<boolean> {
     const { cache, casNodes, header } = bundle
     const opIds = [...cache.frontierOpIds, ...cache.orderOpIds]
-    if (options.force !== true && opIds.length <= this.#o.kernel().revision('local').orderLength) return false
+    if (options.force !== true && !this.#o.mainIsControlOnly() && opIds.length <= this.#o.kernel().revision('local').orderLength) return false
     if (header !== undefined && this.#rejectedBundles.has(rejectionKey(header.sealer, cache.stateRoot, cache.historyDigest))) return false
     // Trust comes from this replica's own state (its control replay, or what it materialized
     // itself before this adoption), never from the bundle or the host.
@@ -382,15 +388,20 @@ export class SessionSnapshots {
   }
 
   #reject(pending: Provisional, trusted: boolean): void {
-    this.#rejected++
     this.#rejectedBundles.add(rejectionKey(pending.sealer, pending.stateRoot, pending.historyDigest))
-    const rejection: SnapshotRejection = {
+    this.record({
       kind: 'snapshot_rejected',
+      scope: 'state',
       sealer: pending.sealer,
       frontier: { opCount: pending.opIds.length, maxTimestampMs: pending.frontierMaxTimestampMs.toString(), stateRoot: pending.stateRoot, historyDigest: pending.historyDigest },
       reason: 'replay_mismatch',
       trusted,
-    }
+    })
+  }
+
+  /** Report a disproved bundle (state or control) in `rejections` and to the observer. */
+  record(rejection: SnapshotRejection): void {
+    this.#rejected++
     this.#rejections.push(rejection)
     if (this.#rejections.length > 8) this.#rejections.shift()
     try { this.#o.onRejected(rejection) } catch { /* observer */ }
@@ -400,7 +411,7 @@ export class SessionSnapshots {
   async persistLocal(revisionDigest: string): Promise<void> {
     const kernel = this.#o.kernel()
     if (
-      this.#provisional !== null || // unverified snapshot state is never persisted
+      this.#provisional !== null || this.#o.controlProvisional() || // unverified snapshot state is never persisted
       kernel.pendingDependencies.length > 0 ||
       (kernel.materializedOutcomes.length === 0 && kernel.frontierOrderLength === 0) ||
       revisionDigest === this.#lastPersistedDigest
@@ -497,7 +508,7 @@ export class SessionSnapshots {
       totalOps < (options.minOps ?? 1) ||
       kernel.pendingDependencies.length > 0 ||
       // Never relay state this replica has not verified itself.
-      this.#provisional !== null ||
+      this.#provisional !== null || this.#o.controlProvisional() ||
       // Topics of other key groups would leak to every default-key holder (bundles are sealed
       // under the default epoch key only).
       this.#o.hasGroupBindings()

@@ -18,7 +18,8 @@ import type { BytesStore } from '@chronolog/records'
 import { MemoryBytesStore } from '@chronolog/records'
 import { NativeBytesStore } from '@chronolog/records/native'
 import { createSigningIdentity } from '@chronolog/authority'
-import { bytesToHex } from '@chronolog/protocol'
+import { bytesToHex, decodeSignedOperation, operationIdDigest } from '@chronolog/protocol'
+import { readSnapshotBundleHeader } from '../packages/peer-session/src/snapshot-codec.js'
 import { generateXWingKeyPair } from '../packages/crypto/src/xwing.js'
 import { createLogGenesis } from '../packages/peer-session/src/genesis.js'
 import { openApplicationDevice } from '../packages/peer-session/src/device.js'
@@ -64,6 +65,14 @@ const publicLog = process.argv.includes('--public')
  * nodes (\`casNodes\`), then merges its public ops with the same nodes again.
  */
 const genesisShape = process.argv.includes('--genesis')
+/**
+ * `--control`: a never-opened, not yet admitted device of a private page merges only the public
+ * control log (genesis plus N-1 admissions of hybrid PQ X-Wing members, so `$admission` and
+ * `$keys` grow with N), once by replaying it (replay) and once from the administrator's control
+ * bundle (`importControlSnapshot`, `snapshotTrust: 'administrators'`, trusted without replay) plus
+ * the 3 control ops newer than it (bundle). `--sizes` are control op counts (default 30,77,200).
+ */
+const controlCase = process.argv.includes('--control')
 
 async function profiled<T>(label: string, fn: () => Promise<T>): Promise<T> {
   if (profileDir === undefined) return fn()
@@ -82,6 +91,11 @@ const median = (values: number[]): number => [...values].sort((a, b) => a - b)[M
 const dir = await mkdtemp(join(tmpdir(), 'chronolog-coldmerge-'))
 const results: unknown[] = []
 console.log(`load average ${loadavg().map(x => x.toFixed(1)).join(' ')}`)
+if (controlCase) {
+  for (const n of process.argv.includes('--sizes') ? sizes : [30, 77, 200]) results.push(await controlRow(n))
+  if (jsonOut !== undefined) await writeFile(jsonOut, JSON.stringify(results, null, 2))
+  process.exit(0)
+}
 for (const n of sizes) {
   const identity = await createSigningIdentity()
   const pair = await createWrapKeyPair()
@@ -138,3 +152,60 @@ for (const n of sizes) {
   results.push(row)
 }
 if (jsonOut !== undefined) await writeFile(jsonOut, JSON.stringify(results, null, 2))
+
+async function pqDevice(): Promise<{ readonly identity: Awaited<ReturnType<typeof createSigningIdentity>>; readonly wrap: { readonly publicKey: string; readonly privateKey: CryptoKey }; readonly pq: { readonly publicKey: string; readonly secretKey: Uint8Array } }> {
+  const identity = await createSigningIdentity()
+  const pair = await createWrapKeyPair()
+  const xwing = generateXWingKeyPair()
+  return { identity, wrap: { publicKey: pair.publicKey, privateKey: await importWrapPrivateKey(pair.privateKey) }, pq: { publicKey: bytesToHex(xwing.publicKey), secretKey: xwing.secretKey } }
+}
+
+async function controlRow(n: number): Promise<Record<string, unknown>> {
+  const admin = await pqDevice()
+  const created = await createLogGenesis({
+    creator: { publicKey: admin.identity.publicKey, wrapKey: admin.wrap.publicKey, pqWrapKey: admin.pq.publicKey, reader: true, writer: true, administrator: true },
+    privateLog: true,
+    snapshotTrust: 'administrators',
+    imports: { 'app/notes': NOTES },
+    topics: { notes: { module: 'app/notes', initialState: null } },
+  })
+  const open = async (d: Awaited<ReturnType<typeof pqDevice>>, withKey: boolean) => createApplicationSession({
+    device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: d.identity, managedWrapKey: d.wrap, managedPqWrapKey: d.pq }),
+    genesis: created.genesisBytes, casNodes: created.casNodes, ...(withKey ? { epochKeys: new Map([[0, created.epoch0Key!]]) } : {}),
+  })
+  const author = await open(admin, true)
+  const admit = async (i: number) => {
+    const m = await pqDevice()
+    await author.admitMember({ publicKey: m.identity.publicKey, wrapKey: m.wrap.publicKey, pqWrapKey: m.pq.publicKey, reader: true, writer: true, authorTimestampMs: BigInt(1_000 + i) })
+  }
+  const newer = Math.min(3, n - 1)
+  for (let i = 1; i < n - newer; i++) await admit(i)
+  const bundle = (await author.exportControlSnapshot({ includeReachableCas: false }))!
+  for (let i = n - newer; i < n; i++) await admit(i)
+  const control = await author.exportPublicControlFacts()
+  const want = author.partitionRoots().public
+  await author.close()
+  const header = (await readSnapshotBundleHeader(bundle, created.logId))!
+  const covered = new Set(header.ops.ids)
+  const newerOps = control.publicOps.filter(raw => !covered.has(bytesToHex(operationIdDigest(decodeSignedOperation(raw).coreBytes))))
+  const row: Record<string, unknown> = { n, controlOps: control.publicOps.length, newerOps: newerOps.length, bundleBytes: bundle.byteLength, loadavg: loadavg()[0] }
+  for (const mode of ['replay', 'bundle'] as const) {
+    const times: number[] = []
+    let counters: Record<string, number> = {}
+    for (let r = 0; r < reps; r++) {
+      const session = await open(await pqDevice(), false)
+      resetPerfCounters()
+      clearVerifyMemo?.()
+      const t0 = performance.now()
+      if (mode === 'bundle' && !await session.importControlSnapshot(bundle)) throw new Error('control bundle not adopted')
+      await session.mergeFacts({ publicOps: mode === 'bundle' ? newerOps : control.publicOps, encryptedEnvelopes: [], casNodes: control.casNodes, retentions: [], evidence: [] })
+      times.push(performance.now() - t0)
+      counters = perfCounters()
+      if (JSON.stringify(session.partitionRoots().public) !== JSON.stringify(want)) throw new Error('control state mismatch')
+      await session.close()
+    }
+    row[mode] = { mergeMs: median(times), counters }
+    console.log(`control N=${n} ${mode}: merge ${median(times).toFixed(0)} ms${mode === 'bundle' ? ` (bundle ${(bundle.byteLength / 1024).toFixed(0)} KiB, ${newerOps.length} newer ops)` : ''}`)
+  }
+  return row
+}

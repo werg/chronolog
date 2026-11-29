@@ -43,6 +43,14 @@ export interface ControlPassDeps {
   /** Pull missing CAS nodes from mirrors (0 when none configured or nothing arrived). */
   readonly pullMissing: () => Promise<number>
   readonly hasMirrors: boolean
+  /**
+   * A control bundle is provisional (control-snapshot.ts): the control kernel must keep the
+   * replica's own verified state, so this pass folds no public op into it (the main kernel serves
+   * the bundle's state for reads; the background settlement replays the covered ops).
+   */
+  readonly holdControl?: boolean
+  /** The control kernel dropped a restored frontier because an op sorted before it. */
+  readonly onControlReset?: () => void
 }
 
 export class ReplicaKernels {
@@ -53,7 +61,7 @@ export class ReplicaKernels {
   readonly #negative = new Set<string>()
   #main: TopicKernel
   #mainHasSqlite: boolean
-  readonly #control: TopicKernel | null
+  #control: TopicKernel | null
   #admittedControl: TopicKernel | null = null
   #probe: TopicKernel | null = null
   #probeHasSqlite = false
@@ -98,6 +106,13 @@ export class ReplicaKernels {
       ...this.#o.sandboxOptions,
       ...(this.#driver === undefined ? {} : { sqliteDriver: this.#driver }),
     })
+  }
+
+  /** Swap the control kernel (a settled control bundle's verifier); private full replicas only. */
+  replaceControl(next: TopicKernel): void {
+    if (this.#control === null) { next.dispose(); return }
+    if (next !== this.#control) this.#retire(this.#control)
+    this.#control = next
   }
 
   /** Swap the main kernel (frontier, final view and provisional snapshot state go with it). */
@@ -200,7 +215,17 @@ export class ReplicaKernels {
       // kernel (the admission probe), so the main kernel never loses private ops or suffix
       // snapshots mid-rematerialization. Lockboxes are opened from the probe state (a superset;
       // keys are commitment-bound, so a key from an excluded rotation is never selected).
-      await this.#control.materialize(publicOps)
+      const controlOps = d.holdControl === true ? [] : publicOps
+      try {
+        await this.#control.materialize(controlOps)
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== 'KERNEL_FRONTIER_REWIND') throw error
+        // An op sorts before a restored control frontier: replay every public op held.
+        this.#retire(this.#control)
+        this.#control = this.newKernel({ blind: true })
+        d.onControlReset?.()
+        await this.#control.materialize(controlOps)
+      }
       await d.keyGroups.unsealAvailable(this.#control)
       for (let hop = 0; hop < 8 && d.keyGroups.missingTreeCount > 0 && d.hasMirrors; hop++) {
         if (await d.pullMissing() === 0) break
@@ -211,7 +236,7 @@ export class ReplicaKernels {
       const pass = await materializeControl({
         logId: d.logId,
         probe: this.#control,
-        publicOps,
+        publicOps: controlOps,
         admissionOps: [...all.values()].map(admissionOpRef),
         evidence: d.facts.evidenceList(),
         pinnedFrontier: d.admission.pinnedFrontier,

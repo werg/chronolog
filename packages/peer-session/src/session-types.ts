@@ -88,6 +88,13 @@ export interface SessionStatus {
   /** True while the state rests on a bundle trusted without replay (`snapshotTrust: 'administrators'`). */
   readonly snapshotTrusted?: boolean
   /**
+   * How the control state rests on an adopted control bundle (`session.importControlSnapshot`):
+   * `provisional` (reads only; access decisions still come from this replica's own control
+   * replay, which verifies the bundle in the background) or `trusted` (an administrator's bundle
+   * under `snapshotTrust: 'administrators'`, no replay). Absent otherwise.
+   */
+  readonly controlSnapshot?: 'provisional' | 'trusted'
+  /**
    * Owner-defined status fields (`session.setStatusExtension(name, value)`), carried with every
    * status notice, e.g. a page owner's history state. Names are the owner's; values plain JSON.
    */
@@ -98,6 +105,8 @@ export interface SessionStatus {
    */
   readonly snapshotRejections?: readonly {
     readonly kind: 'snapshot_rejected'
+    /** `state` (an application snapshot) or `control` (a control bundle). */
+    readonly scope: 'state' | 'control'
     readonly sealer: string
     readonly frontier: { readonly opCount: number; readonly maxTimestampMs: string; readonly stateRoot: string; readonly historyDigest: string }
     readonly reason: 'replay_mismatch'

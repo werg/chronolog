@@ -124,6 +124,7 @@ export {
   SNAPSHOT_BUNDLE_VERSION,
   type SnapshotBundleHeader,
   type SnapshotCoverage,
+  type SnapshotScope,
 } from './snapshot-codec.js'
 export {
   runEphemeralHostedSession,

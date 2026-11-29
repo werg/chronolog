@@ -51,6 +51,7 @@ import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
 import { SessionContent } from './session-content.js'
 import { SessionSnapshots, type SnapshotRejection } from './snapshot.js'
+import { ControlSnapshots, type ControlSnapshotState } from './control-snapshot.js'
 import { readStoreKeysOrEntries, StoreChangeFeed, syncStoreChanges, type StoredItem } from './store-sync.js'
 import { ReplicaKernels } from './replica-kernels.js'
 import { createSessionSignals, onPageHidden } from './lifetime.js'
@@ -193,6 +194,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   readonly #author: OperationAuthor
   readonly #casApi: SessionContent
   readonly #snapshots: SessionSnapshots
+  readonly #controlSnapshots: ControlSnapshots
   readonly #storeFeed: StoreChangeFeed
 
   readonly #kernels: ReplicaKernels
@@ -202,6 +204,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   readonly #changeListeners = new Set<(change: ApplicationChange) => void>()
   /** Background verification of a provisional snapshot frontier (`#maybeSettleSnapshot`). */
   #settling: Promise<void> | null = null
+  /** Background verification of a provisional control bundle (`#maybeSettleControl`). */
+  #settlingControl: Promise<void> | null = null
 
   #connectedPeers = 0
   #connectionRevision = 0
@@ -254,7 +258,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       ...(options.sqliteDriver === undefined ? {} : { sqliteDriver: options.sqliteDriver }),
       ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
       ...(options.sqliteWasmLoader === undefined ? {} : { sqliteWasmLoader: options.sqliteWasmLoader }),
-      onReplace: () => this.#snapshots.dropProvisional(),
+      onReplace: () => { this.#snapshots.dropProvisional(); this.#controlSnapshots.mainReplaced() },
     })
     this.#lastLocalRevision = toMaterializedRevision(this.#kernel.revision('local'))
 
@@ -368,6 +372,16 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       currentDefaultEpoch: () => this.currentEpoch(),
       hasDefaultKeys: () => this.#keyGroups.heldDefaultEpochs > 0,
       hasGroupBindings: () => this.#keyGroups.groupBindings(this.#kernel).size > 0,
+      controlProvisional: () => this.#controlSnapshots.provisional,
+      mainIsControlOnly: () => this.#controlSnapshots.mainIsControlOnly,
+    })
+    this.#controlSnapshots = new ControlSnapshots({
+      logId: this.logId,
+      identity: this.device.identity,
+      cas,
+      kernels: this.#kernels,
+      content: this.#casApi,
+      reject: rejection => this.#snapshots.record(rejection),
     })
     if (options.materializedSnapshot !== undefined) this.#snapshots.stageBytes(options.materializedSnapshot)
     this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`])
@@ -472,6 +486,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       materializationError: this.#materializationError,
       ...(this.#snapshots.rejections.length > 0 ? { snapshotRejections: this.#snapshots.rejections } : {}),
       snapshotTrusted: this.#snapshots.trusted,
+      ...(this.#controlSnapshots.state === null ? {} : { controlSnapshot: this.#controlSnapshots.state }),
       ...(this.#statusExtensions.size > 0 ? { extensions: Object.freeze(Object.fromEntries(this.#statusExtensions)) } : {}),
     })
   }
@@ -965,7 +980,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   /** Kernel whose `$*` state drives control decisions (own control kernel while a snapshot is provisional). */
   #controlView(): TopicKernel {
-    return this.#kernels.controlView(this.#snapshots.provisional)
+    return this.#kernels.controlView(this.#snapshots.provisional || this.#controlSnapshots.provisional)
   }
 
   // ---- snapshots ----
@@ -986,6 +1001,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    */
   async auditSnapshot(): Promise<'confirmed' | 'rejected' | 'incomplete' | 'none'> {
     await this.#flushPendingMaterialization()
+    if (this.#controlSnapshots.trusted) return this.#auditControlSnapshot()
     if (!this.#snapshots.trusted) return 'none'
     const job = this.#snapshots.auditJob(this.#facts.kernelInputs(this.#blindHostMode))
     if (job === null) return 'incomplete'
@@ -1011,7 +1027,14 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    */
   async settleProvisionalSnapshot(): Promise<boolean> {
     try { await this.#settling } catch { /* the background settlement failed: settle here */ }
+    try { await this.#settlingControl } catch { /* the background settlement failed: settle here */ }
     return this.#serial(async () => {
+      if (this.#controlSnapshots.provisional) {
+        // The control bundle could not be verified yet: drop its state and replay what is held.
+        this.#kernels.replace(this.#kernels.newKernel())
+        await this.#rematerialize()
+        return true
+      }
       if (!this.#snapshots.provisional) return false
       await this.#rematerialize()
       if (!this.#snapshots.provisional) return false
@@ -1039,7 +1062,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    */
   wantsSnapshotBootstrap(): boolean {
     if (!this.#snapshotBootstrap || this.#closed || this.#blindHostMode) return false
-    if (this.#kernel.frontierOrderLength > 0 || this.#facts.localPendingCount > 0) return false
+    if ((this.#kernel.frontierOrderLength > 0 && !this.#controlSnapshots.mainIsControlOnly) || this.#facts.localPendingCount > 0) return false
     return this.genesis.privateLog ? this.#facts.envelopeCount === 0 : this.#facts.publicOpCount === 0
   }
 
@@ -1048,6 +1071,89 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * (malformed, other log, key missing), is not ahead of the local state, was disproved before, or
    * the log's `snapshotTrust` is `none`.
    */
+  // ---- control snapshots (control-snapshot.ts) ----
+
+  /** How the control state rests on an adopted control bundle, or null (`status.controlSnapshot`). */
+  get controlSnapshot(): ControlSnapshotState | null { return this.#controlSnapshots.state }
+
+  /**
+   * Export this replica's public control state as a control bundle sealed by this device (private
+   * full replicas): no replay, the control kernel already holds it. Null when there is nothing
+   * verified to share (a provisional control bundle in use, missing dependencies, history
+   * admission that excludes public ops) or fewer than `minOps` control ops.
+   */
+  async exportControlSnapshot(options: { readonly includeReachableCas?: boolean; readonly minOps?: number } = {}): Promise<Uint8Array | null> {
+    await this.#flushPendingMaterialization()
+    return this.#serial(() => this.#controlSnapshots.export({
+      ...options,
+      excludesPublicOps: this.#admission.pinnedFrontier !== null || this.#admission.decision.excludedOpIds.size > 0,
+    }))
+  }
+
+  /**
+   * True when this replica holds no history yet (no op, no snapshot) on a private log, so a
+   * control bundle would spare it the control log's replay. Import it before merging ops.
+   */
+  wantsControlSnapshot(): boolean {
+    if (!this.#snapshotBootstrap || this.#closed || this.#blindHostMode || !this.genesis.privateLog || this.#kernels.control === null) return false
+    if (this.#kernel.frontierOrderLength > 0 || this.#kernel.materializedOutcomes.length > 0) return false
+    return this.#facts.publicOpCount === 0 && this.#facts.envelopeCount === 0 && this.#facts.localPendingCount === 0
+  }
+
+  /**
+   * Adopt a control bundle (another member's `exportControlSnapshot`) on a replica that holds no
+   * history yet; true when adopted. Trust follows `$admission.snapshotTrust` as this replica
+   * verified it itself (control-snapshot.ts): trusted for an administrator's bundle under
+   * `administrators`, provisional otherwise (reads only, verified by a background replay), never
+   * under `none`. Then merge the ops: only those newer than the bundle fold.
+   */
+  importControlSnapshot(bytes: Uint8Array): Promise<boolean> {
+    return this.#serial(async () => {
+      if (!this.wantsControlSnapshot()) return false
+      if (!await this.#controlSnapshots.adopt(bytes)) return false
+      await this.#rematerialize()
+      return true
+    })
+  }
+
+  /** Verify a provisional control bundle in the background once every covered public op is held. */
+  #maybeSettleControl(): void {
+    if (this.#settlingControl !== null || this.#closed || !this.#controlSnapshots.provisional) return
+    const job = this.#controlSnapshots.settlement(this.#facts.kernelInputs(true))
+    if (job === null) return
+    const settling = (async () => {
+      const verifier = await this.#controlSnapshots.replay(job)
+      if (verifier === null) return
+      try {
+        await this.#serial(async () => {
+          if (this.#controlSnapshots.commit(job, verifier)) await this.#rematerialize()
+        })
+      } catch (error) {
+        if (!verifier.disposed && verifier !== this.#kernels.control) verifier.dispose()
+        throw error
+      }
+    })()
+    this.#settlingControl = settling
+    void settling.catch(() => undefined).finally(() => {
+      if (this.#settlingControl === settling) this.#settlingControl = null
+      // Ops that arrived during the replay may complete a later settlement.
+      if (!this.#closed && this.#controlSnapshots.provisional) this.#maybeSettleControl()
+    })
+  }
+
+  async #auditControlSnapshot(): Promise<'confirmed' | 'rejected' | 'incomplete'> {
+    const job = this.#controlSnapshots.auditJob(this.#facts.kernelInputs(true))
+    if (job === null) return 'incomplete'
+    const verifier = await this.#controlSnapshots.replay(job)
+    if (verifier === null) return 'incomplete'
+    const before = this.#snapshots.rejected
+    await this.#serial(async () => {
+      if (this.#controlSnapshots.commit(job, verifier)) await this.#rematerialize()
+    })
+    if (this.#snapshots.rejected > before) return 'rejected'
+    return this.#controlSnapshots.trusted ? 'incomplete' : 'confirmed'
+  }
+
   importMaterializedSnapshot(bytes: Uint8Array): Promise<boolean> {
     return this.#serial(async () => {
       if (!await this.#snapshots.stage(bytes)) return false
@@ -1104,6 +1210,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         roster: this.#roster,
         pullMissing: () => this.#casApi.pullMissingFromMirrors(this.missingCasDependencies()),
         hasMirrors: this.#casApi.hasMirrors,
+        holdControl: this.#controlSnapshots.provisional,
+        onControlReset: () => this.#controlSnapshots.controlReset(),
       })
       const decision = this.#admission.decision
       const eligibleLocal = [...allByOpId].filter(([opId]) => !decision.excludedOpIds.has(opId)).map(([, input]) => input)
@@ -1167,6 +1275,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       if (rewrapped) this.#facts.emit()
       if (unlockedPrivate && this.#facts.undecryptedCount > 0) void this.#scheduleMaterialize().catch(() => undefined)
       this.#maybeSettleSnapshot(allByOpId)
+      this.#maybeSettleControl()
     } catch (error) {
       this.#materializationError = error instanceof Error ? error.message : String(error)
       this.#emitStatus()
@@ -1749,6 +1858,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       try { await this.#writeTail } catch { /* ignore on close */ }
       try { await this.#flushPendingMaterialization() } catch { /* ignore on close */ }
       try { await this.#settling } catch { /* ignore on close */ }
+      try { await this.#settlingControl } catch { /* ignore on close */ }
       try { await this.#tail } catch { /* ignore on close */ }
       if (!this.#closed) {
         try { await this.#snapshots.persistLocal(this.#lastLocalRevision.digest) } catch { /* ignore on close */ }

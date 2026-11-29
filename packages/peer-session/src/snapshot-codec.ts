@@ -11,6 +11,9 @@
  *   signature = bstr(64) Ed25519 over domain `chronolog/snapshot-bundle/v4` of
  *               CBOR [logId, sealing, epoch, header, SHA-256(body)]
  *   header    = bstr: canonical CBOR map, plaintext on every log (blind-readable):
+ *     "scope":     0 (state: every partition this replica holds) | 1 (control: the public `$*`
+ *                  partition of a private log only, as a blind control replay holds it; always
+ *                  sealing 0, no envelopes, cache in blind mode)
  *     "stateRoot" / "historyDigest" / "seenOpsRoot": bstr(32)
  *     "partitions": { partition: [stateRoot bstr(32) | null, historyDigest bstr(32) | null] }
  *     "ops":       [count, digest bstr(32), ids bstr(32·count)]   covered op ids, sorted ascending
@@ -30,7 +33,8 @@
  * what the header claims. Trust is decided from the bundle alone (`snapshotEvidence`): verified
  * when the embedded checkpoint evidence is verified by the log's `$admission` policy and attests
  * exactly this header, otherwise provisional until replay settles it. The local cache is the same
- * bundle sealed by this device.
+ * bundle sealed by this device. A control bundle (scope 1) lets a never-opened device skip the
+ * replay of the public control log; `control-snapshot.ts` decides its trust.
  */
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, sha256Sync, type CborMapKey, type CborValue } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
@@ -61,9 +65,16 @@ export interface SnapshotCoverage {
   readonly ids: readonly string[]
 }
 
+/**
+ * What a bundle covers: `state` (the replica's whole materialized state) or `control` (only the
+ * public control partition of a private log: `$*` topics folded by the public ops).
+ */
+export type SnapshotScope = 'state' | 'control'
+
 /** The blind-readable part of a bundle (no key needed). */
 export interface SnapshotBundleHeader {
   readonly logId: string
+  readonly scope: SnapshotScope
   readonly sealing: 'plain' | 'epoch'
   /** Epoch of the default key group the body is sealed under; -1 for a plaintext body. */
   readonly epoch: number
@@ -112,7 +123,9 @@ export function snapshotCoverage(ids: Iterable<string>): SnapshotCoverage {
 
 const nullableHex = (v: string | null): CborValue => (v === null ? null : hexToBytes(v))
 
-function encodeHeader(h: Omit<SnapshotBundleHeader, 'logId' | 'sealing' | 'epoch' | 'sealer'>): Uint8Array {
+type HeaderFields = Omit<SnapshotBundleHeader, 'logId' | 'sealing' | 'epoch' | 'sealer'>
+
+function encodeHeader(h: HeaderFields): Uint8Array {
   const coverage = (c: SnapshotCoverage): CborValue => [BigInt(c.count), hexToBytes(c.digest), packIds(c.ids)]
   return encodeCanonicalCbor(new Map<CborMapKey, CborValue>([
     ['envelopes', coverage(h.envelopes)],
@@ -120,6 +133,7 @@ function encodeHeader(h: Omit<SnapshotBundleHeader, 'logId' | 'sealing' | 'epoch
     ['historyDigest', hexToBytes(h.historyDigest)],
     ['ops', coverage(h.ops)],
     ['partitions', new Map<CborMapKey, CborValue>(Object.entries(h.partitions).map(([p, r]) => [p, [nullableHex(r.stateRoot), nullableHex(r.historyDigest)]]))],
+    ['scope', h.scope === 'control' ? 1n : 0n],
     ['seenOpsRoot', hexToBytes(h.seenOpsRoot)],
     ['stateRoot', hexToBytes(h.stateRoot)],
   ]))
@@ -137,13 +151,14 @@ function decodeCoverage(v: CborValue | undefined): SnapshotCoverage | null {
   return { count: list.length, digest: d, ids: list }
 }
 
-function decodeHeaderBody(raw: Uint8Array): Omit<SnapshotBundleHeader, 'logId' | 'sealing' | 'epoch' | 'sealer'> | null {
+function decodeHeaderBody(raw: Uint8Array): HeaderFields | null {
   const map = decodeCanonicalCbor(raw, SNAPSHOT_LIMITS)
   if (!(map instanceof Map)) return null
   const m = map as ReadonlyMap<CborMapKey, CborValue>
   const stateRoot = hex32(m.get('stateRoot')), historyDigest = hex32(m.get('historyDigest')), seenOpsRoot = hex32(m.get('seenOpsRoot'))
   const ops = decodeCoverage(m.get('ops')), envelopes = decodeCoverage(m.get('envelopes'))
-  const partsRaw = m.get('partitions'), evRaw = m.get('evidence')
+  const partsRaw = m.get('partitions'), evRaw = m.get('evidence'), scopeRaw = m.get('scope')
+  if (scopeRaw !== 0n && scopeRaw !== 1n) return null
   if (stateRoot === null || historyDigest === null || seenOpsRoot === null || ops === null || envelopes === null) return null
   if (!(partsRaw instanceof Map) || !Array.isArray(evRaw)) return null
   const partitions: Record<string, { readonly stateRoot: string | null; readonly historyDigest: string | null }> = {}
@@ -159,7 +174,10 @@ function decodeHeaderBody(raw: Uint8Array): Omit<SnapshotBundleHeader, 'logId' |
     if (!(item instanceof Uint8Array)) return null
     evidence.push(decodeRecord<AdmissionEvidence>(item))
   }
-  return { stateRoot, historyDigest, seenOpsRoot, partitions, ops, envelopes, evidence }
+  const scope: SnapshotScope = scopeRaw === 1n ? 'control' : 'state'
+  // A control bundle holds the public partition only, with no envelopes.
+  if (scope === 'control' && (envelopes.count !== 0 || Object.keys(partitions).some(p => p !== 'public'))) return null
+  return { scope, stateRoot, historyDigest, seenOpsRoot, partitions, ops, envelopes, evidence }
 }
 
 /** The partition roots must combine to the header's combined commitments (CRDT contract §4). */
@@ -180,6 +198,8 @@ const bodyAad = (logId: Uint8Array, epoch: number, header: Uint8Array): Uint8Arr
 
 export async function encodeSnapshotBundle(input: {
   readonly logId: string
+  /** Default `state`. A `control` bundle is always plaintext and its cache is in blind mode. */
+  readonly scope?: SnapshotScope
   readonly cache: KernelMaterializedCache
   readonly casNodes: readonly SnapshotCasNode[]
   readonly partitions: SnapshotBundleHeader['partitions']
@@ -189,7 +209,10 @@ export async function encodeSnapshotBundle(input: {
   readonly encryption?: { readonly epoch: number; readonly key: Uint8Array }
 }): Promise<Uint8Array> {
   const logIdBytes = hexToBytes(input.logId)
+  const scope = input.scope ?? 'state'
+  if (scope === 'control' && (input.encryption !== undefined || !input.cache.blindHostMode)) throw new Error('SNAPSHOT_CONTROL_BUNDLE_INVALID')
   const header = encodeHeader({
+    scope,
     stateRoot: input.cache.stateRoot,
     historyDigest: input.cache.historyDigest,
     seenOpsRoot: input.cache.seenOpsRoot,
@@ -229,7 +252,7 @@ async function parseOuter(bytes: Uint8Array, logId: string, verifySeal = true): 
   if (!(headerBytes instanceof Uint8Array) || !(body instanceof Uint8Array)) return null
   if (verifySeal && !await verifyDomain(DOMAINS.snapshotBundle, signedMessage(logIdRaw, sealing, epochRaw ?? null, headerBytes, body), signature, sealer)) return null
   const fields = decodeHeaderBody(headerBytes)
-  if (fields === null || !partitionsCombine(fields)) return null
+  if (fields === null || !partitionsCombine(fields) || (fields.scope === 'control' && sealing !== 0n)) return null
   return {
     header: {
       logId,
@@ -291,6 +314,7 @@ export async function openSnapshotBundle(
     if (!(cacheBytes instanceof Uint8Array) || !Array.isArray(rawNodes)) return null
     const cache = decodeMaterializedCache(cacheBytes)
     if (cache === null || cache.logId !== logId || !bodyMatchesHeader(cache, header, privateLog)) return null
+    if (header.scope === 'control' && (!privateLog || !cache.blindHostMode)) return null
     const casNodes: SnapshotCasNode[] = []
     for (const item of rawNodes) {
       if (!Array.isArray(item) || item.length !== 3) return null
