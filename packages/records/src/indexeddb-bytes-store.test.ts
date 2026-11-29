@@ -98,6 +98,9 @@ class FakeObjectStore {
       }
     })
   }
+  getAllKeys(range?: FakeKeyRange | null) {
+    return this.tx.request(() => [...this.data.rows.keys()].filter(key => (range ?? new FakeKeyRange()).includes(key)).sort(compare))
+  }
   openCursor(range?: FakeKeyRange | null, direction: 'next' | 'prev' = 'next') { return this.#cursor(range, direction) }
   openKeyCursor(range?: FakeKeyRange | null, direction: 'next' | 'prev' = 'next') { return this.#cursor(range, direction) }
   #cursor(range: FakeKeyRange | null | undefined, direction: 'next' | 'prev'): FakeRequest {
@@ -174,6 +177,14 @@ describe('IndexedDbBytesStore changelog pruning', () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
   const bytes = (n: number) => Uint8Array.of(n)
+
+  it('lists keys by prefix without reading values', async () => {
+    const store = await IndexedDbBytesStore.open('keys')
+    for (const key of ['b/2', 'a/1', 'b/1', 'c', 'b']) await store.put(key, bytes(1))
+    expect(await store.keys()).toEqual(['a/1', 'b', 'b/1', 'b/2', 'c'])
+    expect(await store.keys('b/')).toEqual(['b/1', 'b/2'])
+    expect(await store.keys('z')).toEqual([])
+  })
 
   it('prunes entries every live tab acknowledged and keeps the latest seq', async () => {
     const a = await IndexedDbBytesStore.open('acked'), b = await IndexedDbBytesStore.open('acked')

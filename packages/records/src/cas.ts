@@ -97,6 +97,9 @@ export function computeCasHash(bytes: Uint8Array, links: readonly string[] = [])
  * - Public vs. private partition isolation (so public control ops never read private chunks)
  * - Exact mark-and-sweep GC over explicit node links
  */
+/** Nodes `ensureLoaded` reads ahead below a faulted node (see `#prefetchLinks`). */
+const FAULT_PREFETCH_NODES = 512
+
 export class ContentAddressedStore {
   readonly #store: BytesStore
   readonly #prefix: string
@@ -213,6 +216,24 @@ export class ContentAddressedStore {
     this.#known.set(hash, parts)
     const shouldPreload = options.preloadCache ?? (partition === 'public' || this.#cache.size < this.#maxCacheEntries)
     if (shouldPreload) this.#touchCache(hash, entry.value, null, partition)
+    return true
+  }
+
+  /**
+   * Index a persisted CAS key without its value (warm open: a keys-only store scan). The node is
+   * read on first use (`get`, or `ensureLoaded` when a synchronous reader faults on it). Returns
+   * true if the key belongs to this CAS prefix.
+   */
+  indexPersistedKey(key: string): boolean {
+    if (!key.startsWith(this.#prefix)) return false
+    const rest = key.slice(this.#prefix.length)
+    const partition: CasPartition | null = rest.startsWith('pub/') ? 'public' : rest.startsWith('priv/') ? 'private' : null
+    if (partition === null) return true
+    const hash = rest.slice(partition === 'public' ? 4 : 5)
+    if (!HEX32.test(hash)) return true
+    const parts = this.#known.get(hash) ?? new Set<CasPartition>()
+    parts.add(partition)
+    this.#known.set(hash, parts)
     return true
   }
 
@@ -383,7 +404,46 @@ export class ContentAddressedStore {
     if (!HEX32.test(hash)) return false
     if (this.getSync(hash, allowedPartition) !== null) return true
     const loaded = await this.get(hash, allowedPartition)
-    return loaded !== null
+    if (loaded === null) return false
+    await this.#prefetchLinks(loaded.links, allowedPartition)
+    return true
+  }
+
+  /**
+   * After a fault, read the faulted node's on-disk descendants too (breadth first, batched, at
+   * most `FAULT_PREFETCH_NODES`): a reader that faulted on a tree root (an SQLite page tree, a
+   * module graph, a blob DAG) would otherwise restart once per node it walks.
+   */
+  async #prefetchLinks(links: readonly string[], allowedPartition: CasPartition | 'any'): Promise<void> {
+    const queue = [...links]
+    const seen = new Set<string>()
+    let budget = Math.min(FAULT_PREFETCH_NODES, Math.max(0, this.#maxCacheEntries - this.#cache.size))
+    while (queue.length > 0 && budget > 0) {
+      const batch: { readonly hash: string; readonly partition: CasPartition }[] = []
+      while (queue.length > 0 && batch.length < 128 && batch.length < budget) {
+        const h = queue.shift()!
+        if (seen.has(h) || !HEX32.test(h)) continue
+        seen.add(h)
+        if (this.#staged.has(h) || this.#cache.has(h)) continue
+        const parts = this.#known.get(h)
+        if (parts === undefined) continue
+        const partition: CasPartition | null = allowedPartition === 'any' ? (parts.has('private') ? 'private' : 'public') : parts.has(allowedPartition) ? allowedPartition : null
+        if (partition !== null) batch.push({ hash: h, partition })
+      }
+      if (batch.length === 0) continue
+      budget -= batch.length
+      const keys = batch.map(b => this.#key(b.partition, b.hash))
+      const raws = this.#store.getMany !== undefined ? await this.#store.getMany(keys) : await Promise.all(keys.map(k => this.#store.get(k)))
+      for (let i = 0; i < batch.length; i++) {
+        const raw = raws[i]
+        if (raw === null || raw === undefined) continue
+        const { hash, partition } = batch[i]!
+        if (hashCasNode(raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
+        const node = decodeCasNode(raw)
+        this.#touchCache(hash, raw, node, partition)
+        for (const link of node.links) queue.push(link)
+      }
+    }
   }
 
   /** Synchronous read from staged RAM + LRU cache (respecting partition visibility). */

@@ -19,6 +19,34 @@ describe('ContentAddressedStore', () => {
     expect(cas.getSync(rootPriv, 'any')?.links).toEqual([leafPub, leafPriv].sort())
   })
 
+  it('indexes persisted keys without values and pages a faulted tree in with its descendants', async () => {
+    const store = new MemoryBytesStore()
+    const writer = new ContentAddressedStore({ store })
+    const enc = (s: string) => new TextEncoder().encode(s)
+    const leaves = await Promise.all(Array.from({ length: 40 }, (_, i) => writer.put(enc(`page-${i}`), [], 'private')))
+    const mids = await Promise.all([0, 1, 2, 3].map(i => writer.put(enc(`mid-${i}`), leaves.slice(i * 10, i * 10 + 10), 'private')))
+    const root = await writer.put(enc('root'), mids, 'private')
+    const pub = await writer.put(enc('module'), [], 'public')
+
+    let reads = 0
+    const counting = { ...store, get: async (k: string) => { reads++; return store.get(k) }, keys: (p?: string) => store.keys(p), put: store.put.bind(store) }
+    const cas = new ContentAddressedStore({ store: counting })
+    for (const key of await store.keys('cas/')) expect(cas.indexPersistedKey(key)).toBe(true)
+    expect(cas.indexPersistedKey('v2/log/genesis')).toBe(false)
+    expect(reads).toBe(0)
+    // Known (on disk) but not in RAM: a synchronous reader faults, then the fault brings the subtree.
+    expect(cas.hasSync(root, 'private')).toBe(true)
+    expect(cas.hasSync(pub, 'public')).toBe(true)
+    expect(cas.hasSync(pub, 'private')).toBe(false)
+    expect(cas.getSync(root, 'private')).toBeNull()
+    expect(await cas.ensureLoaded(root, 'private')).toBe(true)
+    for (const h of [root, ...mids, ...leaves]) expect(cas.getSync(h, 'private')?.bytes).toBeDefined()
+    expect(cas.getSync(leaves[7]!, 'private')?.bytes).toEqual(enc('page-7'))
+    // Partition isolation holds for prefetched nodes too.
+    expect(await cas.ensureLoaded(pub, 'private')).toBe(false)
+    expect(await cas.ensureLoaded(pub, 'public')).toBe(true)
+  })
+
   it('nests batches of concurrent replays: a rollback never discards another open batch', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })

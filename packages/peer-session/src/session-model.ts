@@ -6,7 +6,7 @@
 import type { AdmissionEvidence } from '@chronolog/authority'
 import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
 import { compareOperationOrder, type EncryptedOperationEnvelope, type JsonValue, type OperationCore, type OperationVisibility, type SignedOperation } from '@chronolog/protocol'
-import type { KernelOperationInput } from '@chronolog/materializer'
+import type { KernelOperationInput, KernelOperationOrder } from '@chronolog/materializer'
 import type { CasPartition } from '@chronolog/records'
 import type { EpochKeyBox, KeysPolicy } from './genesis.js'
 import type { RetentionEvidence } from './operation.js'
@@ -186,16 +186,33 @@ export interface CheckpointBootstrapSnapshot {
   readonly stateRoot: string
 }
 
-export interface StoredPublicOp {
+export interface PublicOpBody {
   readonly raw: Uint8Array
   readonly signed: SignedOperation
   readonly core: OperationCore
 }
 
+/**
+ * A held public op. `body` is null while a warm open has not read it from this device's store yet
+ * (an op the sealed local cache folded); `held` then carries the cache's order fields and operation id.
+ */
+export interface StoredPublicOp {
+  body: PublicOpBody | null
+  readonly held?: { readonly order: KernelOperationOrder; readonly operationId: string }
+}
+
+/** What an envelope's store key alone does not say: its op id, key group and epoch (`fact-heads`). */
+export interface EnvelopeHead {
+  readonly opId: string
+  readonly group: string
+  readonly epoch: number
+}
+
 export interface StoredEncryptedEnvelope {
   readonly digest: string
-  readonly raw: Uint8Array
-  readonly envelope: EncryptedOperationEnvelope
+  readonly head: EnvelopeHead
+  /** Bytes and decoded envelope; null while a warm open has not read the envelope from the store yet. */
+  body: { readonly raw: Uint8Array; readonly envelope: EncryptedOperationEnvelope } | null
   decrypted?: { readonly opId: string; readonly signed: SignedOperation; readonly core: OperationCore }
   /** Re-read from this device's own store (written by this replica), not received from a peer. */
   readonly fromStore?: true

@@ -129,3 +129,16 @@ it('serves many separate SQLite files from one pool worker that exits after the 
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+it('lists keys by prefix without reading values, across key pages', async () => {
+  const store = await NativeBytesStore.open(':memory:')
+  try {
+    const keys = Array.from({ length: 9000 }, (_, i) => `v2/log/enc-env/${String(i).padStart(5, '0')}`)
+    for (let i = 0; i < keys.length; i += 128) await store.putMany(keys.slice(i, i + 128).map(key => ({ key, value: Uint8Array.of(1) })))
+    for (const key of ['v2/log', 'v2/log/genesis', 'v2/lox', 'cas/pub/x']) await store.put(key, Uint8Array.of(2))
+    expect(await store.keys('v2/log/enc-env/')).toEqual(keys)
+    expect(await store.keys('v2/log/')).toEqual([...keys, 'v2/log/genesis'])
+    expect((await store.keys()).length).toBe(9004)
+    expect(await store.keys('zz')).toEqual([])
+  } finally { await store.close() }
+})

@@ -7,6 +7,7 @@
  * Scenarios (each per log size N, SQL reducer, private log by default):
  *   reopen          close + reopen the authoring device + session from its store (median of 3),
  *                   per store kind (MemoryBytesStore, NativeBytesStore over node:sqlite)
+ *   reopenNoHeads   same, without the `fact-heads` record (a store written before it: built once)
  *   reopenNoCache   same, with the persisted materialized cache deleted (full replay from history)
  *   fresh           a fresh peer connects and reaches the author's revision (full history replay)
  *   freshSnapshot   same, with sync-v3 snapshot bootstrap (frontier restore + suffix only)
@@ -55,6 +56,8 @@ const storeKinds = arg('stores', 'memory,native').split(',')
 const scenarios = new Set(arg('scenarios', 'reopen,reopenNoCache,fresh,freshSnapshot').split(','))
 const jsonOut = process.argv.includes('--json') ? arg('json', 'coldopen-results.json') : undefined
 const privateLog = arg('private', 'true') === 'true'
+/** `--settled`: a peer retains every op before the fixture closes, so no op stays `local-pending`. */
+const settled = process.argv.includes('--settled')
 const reps = Number(arg('reps', '3'))
 const profileDir = process.argv.includes('--profile') ? arg('profile', '.') : undefined
 
@@ -125,6 +128,17 @@ async function buildFixture(n: number): Promise<Fixture> {
     const op = await session.command('set', { key: `k${i % 200}`, value: i }, { authorTimestampMs: BigInt(1_000 + i) })
     if ((await op.materialized()).outcome !== 'accepted') throw new Error('bench op rejected')
   }
+  if (settled && n > 0) {
+    // Realistic warm profile: another member retained every op, so none is still `local-pending`.
+    const peer = await openSession(new MemoryBytesStore(), b, { created, epochKeys })
+    await peer.mergeFacts(await session.exportFacts())
+    const held = peer.unreceiptedOpIdsByAuthor(a.identity.publicKey, true)
+    for (let i = 0; i < held.length; i += 1024) {
+      const receipts = await peer.retainMany(held.slice(i, i + 1024).map(opId => ({ opId })))
+      await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: receipts, evidence: [] })
+    }
+    await peer.close()
+  }
   const digest = session.revision().digest
   await session.close()
   return { created, a, b, epochKeys, entries: await store.entries(), digest, n }
@@ -141,23 +155,53 @@ async function storeFrom(kind: string, entries: Fixture['entries'], dir: string,
   return { store, close: () => store.close() }
 }
 
-async function timedReopen(f: Fixture, kind: string, dir: string, dropCache: boolean): Promise<Timed> {
+/** Forward every store method, counting the values (and value bytes) a session reads. */
+function counted(store: BytesStore, meter: { values: number; bytes: number }): BytesStore {
+  const s = store as unknown as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  const count = (v: Uint8Array | null | undefined): void => { if (v) { meter.values++; meter.bytes += v.byteLength } }
+  for (const name of ['get', 'put', 'delete', 'deleteMany', 'putMany', 'getMany', 'entries', 'iterateEntries', 'iteratePrefix', 'keys', 'latestChangeSeq', 'readChangesSince', 'putStreamIfEmpty', 'putAllIfEmpty']) {
+    const fn = s[name]
+    if (typeof fn !== 'function') continue
+    const bound = (fn as (...a: unknown[]) => unknown).bind(store)
+    if (name === 'get') out[name] = async (k: string) => { const v = await store.get(k); count(v); return v }
+    else if (name === 'getMany') out[name] = async (k: readonly string[]) => { const v = await store.getMany!(k); v.forEach(count); return v }
+    else if (name === 'entries') out[name] = async () => { const v = await store.entries!(); v.forEach(e => count(e.value)); return v }
+    else if (name === 'iterateEntries' || name === 'iteratePrefix') out[name] = async function* (...a: unknown[]) { for await (const e of bound(...a) as AsyncIterable<{ key: string; value: Uint8Array }>) { count(e.value); yield e } }
+    else out[name] = bound
+  }
+  return out as unknown as BytesStore
+}
+
+/**
+ * Warm reopen: `noHeads` drops `fact-heads` (a store written before it existed: the open reads the
+ * envelopes once and writes the heads). Also times the first read after open (a SQL query).
+ */
+async function timedReopen(f: Fixture, kind: string, dir: string, dropCache: boolean, noHeads = false): Promise<Timed & { firstReadMs: number; storeValues: number; storeBytes: number }> {
   const times: number[] = []
   let counters: Counters = {}
-  const entries = dropCache ? f.entries.filter(e => !e.key.endsWith('/materialized-cache')) : f.entries
+  let firstReadMs = 0
+  const meter = { values: 0, bytes: 0 }
+  const entries = f.entries.filter(e => !(dropCache && e.key.endsWith('/materialized-cache')) && !(noHeads && e.key.endsWith('/fact-heads')))
   for (let r = 0; r < reps; r++) {
-    const { store, close } = await storeFrom(kind, entries, dir, `reopen-${dropCache ? 'nc' : 'c'}-${r}-${f.entries.length}`)
+    const { store: raw, close } = await storeFrom(kind, entries, dir, `reopen-${dropCache ? 'nc' : 'c'}${noHeads ? 'h' : ''}-${r}-${f.entries.length}`)
+    meter.values = 0; meter.bytes = 0
+    const store = counted(raw, meter)
     resetPerfCounters()
     const t = performance.now()
     const session = await profiled(`reopen-${kind}-${dropCache ? 'nocache' : 'cache'}-${f.n}-${r}`, () => openSession(store, f.a, f))
     const ms = performance.now() - t
-    counters = perfCounters()
+    counters = { ...perfCounters(), 'store.values': meter.values, 'store.valueBytes': meter.bytes }
     if (session.revision().digest !== f.digest) throw new Error('reopen digest mismatch')
+    const tq = performance.now()
+    const count = (await session.query('kv')).value
+    firstReadMs = performance.now() - tq
+    if (f.n > 0 && count !== Math.min(f.n, 200)) throw new Error(`first read mismatch: ${String(count)}`)
     times.push(ms)
     await session.close()
     await close()
   }
-  return { ms: times[0]!, medianMs: median(times), counters }
+  return { ms: times[0]!, medianMs: median(times), counters, firstReadMs, storeValues: counters['store.values']!, storeBytes: counters['store.valueBytes']! }
 }
 
 async function timedFresh(f: Fixture, snapshot: boolean): Promise<Timed & { fullSyncMs: number; fullSyncCounters: Counters; bytesAtoB: number; bytesBtoA: number }> {
@@ -199,7 +243,12 @@ try {
       if (scenarios.has('reopen')) {
         const r = await timedReopen(f, kind, dir, false)
         row[`reopen.${kind}`] = r
-        console.log(`  reopen ${kind}: median ${r.medianMs.toFixed(0)} ms (first ${r.ms.toFixed(0)})`)
+        console.log(`  reopen ${kind}: median ${r.medianMs.toFixed(0)} ms (first ${r.ms.toFixed(0)}), ${r.storeValues} values / ${(r.storeBytes / 1024).toFixed(0)} KiB read, first read ${r.firstReadMs.toFixed(0)} ms`)
+      }
+      if (scenarios.has('reopenNoHeads')) {
+        const r = await timedReopen(f, kind, dir, false, true)
+        row[`reopenNoHeads.${kind}`] = r
+        console.log(`  reopen without fact-heads ${kind}: median ${r.medianMs.toFixed(0)} ms, ${r.storeValues} values / ${(r.storeBytes / 1024).toFixed(0)} KiB read`)
       }
       if (scenarios.has('reopenNoCache')) {
         const r = await timedReopen(f, kind, dir, true)

@@ -108,10 +108,25 @@ About 2 ms of each op is the Ed25519 verification of the incoming op (`verifyEd2
 ≈ 3 ms is five warm-image QuickJS invocations. What still grows with N, with a small constant, is
 copying the keyed maps an op extends (`{ ...members, [pk]: record }`, a group epoch's `boxes`):
 the VM copies N references and the host hashes one N-entry node (≈ 100 B per entry). Bucketed maps
-would remove that term; they are not needed at these sizes. Native Ed25519 (WebCrypto/OpenSSL)
+would remove that term (design below). Native Ed25519 (WebCrypto/OpenSSL)
 is deliberately not used for consensus verification: implementations disagree on non-canonical
 encodings and small-order points, and validity must not depend on the platform, so every peer and
 the reducer `chronolog:crypto` builtin share `verifyEd25519Sync` (noble, `zip215: false`).
+
+**Bucketed keyed maps (design, not implemented).** Store `$admission.members` and each flat
+epoch's `boxes` as `{ [pk.slice(0, 2)]: { [pk]: record } }`: 256 buckets by the first public-key
+byte. A one-member change then copies and re-hashes one bucket (≈ N/256 entries) plus the
+256-entry bucket index, instead of the N-entry map; at N ≤ 4,096 that is a constant ≈ 270
+entries per op. Rules: a bucket exists exactly while it holds a member (removing the last one
+deletes it), so the shape is a pure function of the member set and every replica converges
+byte-identically; lookups are
+`map[pk.slice(0, 2)]?.[pk]`; rosters iterate buckets in key order (identical order to today's
+sorted keys). Normalization follows ed013c8: `membersMap()` reads the array form and the flat
+keyed form of existing logs into buckets on read, and the first write stores the bucketed form,
+so a pinned old std module keeps its own shape and a new one reads both. `chronolog/groups`
+needs the same for `boxes`, and `key-groups.ts` / `computeKeyState` (which read
+`epoch.boxes[pk]` directly) must use the bucket path. Both are std state-shape changes (CRDT
+contract and `$keys` docs), so they wait until the roster sizes that need them.
 
 ## Kernel lifetime
 
@@ -277,10 +292,42 @@ Warm reopen (`coldopen.bench.ts --scenarios reopen --reps 5`, median, load ≈ 3
 
 The fixture's ops are this device's own pending ops, which were never decrypted, so in Node the gain
 is the skipped decodes; envelopes synced from other members also skip their WebCrypto decryption.
-What still scales with N is reading every store entry (values included), framing-decoding each
-envelope header and mapping the cache's op ids to inputs; a keys-only store scan with values read
-on demand is the remaining step toward an O(1) warm open.
-the fresh QuickJS context and module evaluation per reducer call (~1 ms, ~0.7 ms after the change below).
+
+**Keys-only warm open.** Opening lists the store's keys (`BytesStore.keys(prefix)`: a key-range
+`getAllKeys` in IndexedDB, a key-only page query in `NativeBytesStore`) and reads values only for
+the sealed local cache, `fact-heads`, genesis, device and key records, retention receipts,
+evidence, `local-pending` own ops and facts that arrived after the cache. CAS nodes are indexed
+from their keys (`ContentAddressedStore.indexPersistedKey`) and paged in when a synchronous reader
+faults (`ensureLoaded` also reads up to 512 on-disk descendants of the faulted node, so walking an
+SQLite tree costs a few faults, not one per page). Public ops and envelopes whose ops the cache
+folded are held from their keys (`FactStore.holdStoredPublicOp` / `holdStoredEnvelope`): the
+cache gives their order fields and operation id, and `fact-heads` (written with every cache: op
+id, key group and epoch per envelope digest, 70 bytes each) gives what an envelope key does not.
+Their bytes are read on use: export (`exportFacts`, `exportFactsById`, now async), a replay that
+evaluates them (`KernelOperationInput.load`), a decryption. A head is a function of the envelope
+bytes, so `fact-heads` never goes stale; a store written before it reads its envelopes once and
+writes the heads. Inspection, `operations.get`/`retry` and idempotency see held ops as stored.
+
+Warm reopen, settled profile (`coldopen.bench.ts --scenarios reopen --reps 5 --settled`: a peer
+retained every op, so none is `local-pending`; median, load ≈ 3;
+`bench/results/warm-open-keys-{before,after}.json`):
+
+| N | 0 | 78 | 200 | 1000 | 5000 |
+|---|---|---|---|---|---|
+| MemoryBytesStore before → after (ms) | 14 → 17 | 16 → 17 | 24 → 19 | 74 → 47 | 355 → 224 |
+| NativeBytesStore before → after (ms) | 11 → 12 | 18 → 14 | 27 → 18 | 88 → 49 | 489 → 195 |
+| values read before → after | 36 → 13 | 508 → 17 | 1,240 → 17 | 5,242 → 17 | 25,271 → 21 |
+| bytes read before → after | 288 K → 128 K | 1.5 M → 165 K | 3.3 M → 214 K | 12.2 M → 536 K | 66 M → 2.1 M |
+
+The first read after open (a `count(*)` over the SQLite topic) takes 1–4 ms either way. With every
+op still `local-pending` (the default fixture, never synced) the open also reads those records:
+1,016 values / 777 K at N=1000 and 5,016 / 3.3 M at N=5000 (was 6,241 / 12.5 M and 30,268 /
+67 M), 54/65 ms and 255/284 ms memory/native (was 79/95 and 361/530;
+`bench/results/warm-open-keys-pending-{before,after}.json`); without `fact-heads` the first open
+reads the envelopes too (10,015 values at N=5000). What still grows with N is in memory and
+linear with a small constant (≈ 40 µs per op): decoding the O(N) cache and `fact-heads`, listing
+and indexing O(N) keys, and building the held-fact and kernel-input maps. An O(1) open would need
+the cache's outcomes and the key index to be paged as well.
 
 ## QuickJS reducer invocation fixed cost
 

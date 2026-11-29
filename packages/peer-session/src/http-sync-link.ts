@@ -88,15 +88,15 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
     for (const listener of [...pendingListeners]) { try { listener(count) } catch { /* observers do not control sync */ } }
   }
 
-  const getFacts = (scope: FactScope) => (ids: readonly string[]): Promise<readonly HttpSyncFactItem[]> => {
+  const getFacts = (scope: FactScope) => async (ids: readonly string[]): Promise<readonly HttpSyncFactItem[]> => {
     const out: HttpSyncFactItem[] = []
     for (const id of ids) {
-      const facts = session.exportFactsById(scope, [id])
+      const facts = await session.exportFactsById(scope, [id])
       const raw = facts.publicOps[0] ?? facts.encryptedEnvelopes[0]
       if (raw !== undefined) out.push({ id, bytes: raw })
       else if (facts.evidence[0] !== undefined) out.push({ id, bytes: encodeRecord(facts.evidence[0]) })
     }
-    return Promise.resolve(out)
+    return out
   }
 
   const onReceive = (scope: FactScope) => async (items: readonly HttpSyncFactItem[], casNodes: readonly MirrorCasNode[]): Promise<readonly string[]> => {

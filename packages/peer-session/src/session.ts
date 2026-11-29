@@ -1,4 +1,4 @@
-import { bytesToHex, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
 import {
   computeCasHash,
@@ -29,6 +29,7 @@ import {
   type AuthorSignalRule,
   type DerivationEvalResult,
   type KernelOperationInput,
+  type KernelOperationOrder,
   type QuickJsSandboxOptions,
   type TopicKernel,
   type WasiDerivationRunner,
@@ -42,14 +43,14 @@ import type { FactIdSet } from './reconcile.js'
 import { standardModuleHashes } from './standard-modules.js'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
 import type { KeysPolicy } from './genesis.js'
-import { FactStore } from './fact-store.js'
+import { decodeFactHeads, FACT_HEADS_KEY, FactStore } from './fact-store.js'
 import { KeyGroups, opFields, type EffectiveKeysPolicy } from './key-groups.js'
 import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
 import { SessionContent } from './session-content.js'
 import { SessionSnapshots, type SnapshotRejection } from './snapshot.js'
-import { readAllStoreEntries, StoreChangeFeed, syncStoreChanges } from './store-sync.js'
+import { readStoreKeysOrEntries, StoreChangeFeed, syncStoreChanges, type StoredItem } from './store-sync.js'
 import { ReplicaKernels } from './replica-kernels.js'
 import { createSessionSignals, onPageHidden } from './lifetime.js'
 import { createReadView, describeReducers, kernelEvents, revisedOutcomes, routeNamed, sameReadableRevision, sliceEvents, toApplicationEvent, toMaterializedRevision, waitUntil } from './session-views.js'
@@ -82,6 +83,7 @@ import {
   type WaitOptions,
 } from './session-types.js'
 import type {
+  EnvelopeHead,
   FactScope,
   FactsDelta,
   GroupMemberKeys,
@@ -351,6 +353,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       cas,
       store: this.#store,
       cacheKey: `${this.#prefix}/materialized-cache`,
+      headsKey: `${this.#prefix}/${FACT_HEADS_KEY}`,
       facts: this.#facts,
       content: this.#casApi,
       kernel: () => this.#kernel,
@@ -366,7 +369,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       hasGroupBindings: () => this.#keyGroups.groupBindings(this.#kernel).size > 0,
     })
     if (options.materializedSnapshot !== undefined) this.#snapshots.stageBytes(options.materializedSnapshot)
-    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`])
+    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`])
 
     this.signals = createSessionSignals(this.applicationId, this.device.identity, author => this.#resolveSignalPolicy(author))
   }
@@ -377,16 +380,20 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const cas = new ContentAddressedStore({ store: options.store })
     const initialSeq = (await options.store.latestChangeSeq?.()) ?? 0
 
-    // Single-pass store scan: index CAS entries + locate genesis + collect log entries in ONE read.
-    const allEntries = await readAllStoreEntries(options.store)
-    let discoveredGenesis: Uint8Array | null = null
-    const nonCasEntries: BytesStoreEntry[] = []
-    for (const entry of allEntries) {
-      if (cas.indexPersistedEntry(entry, { verifyHash: false })) continue
-      nonCasEntries.push(entry)
-      if (discoveredGenesis === null && entry.key.startsWith('v2/') && entry.key.endsWith('/genesis')) {
-        discoveredGenesis = entry.value
-      }
+    // Warm open reads keys, not history: CAS nodes are indexed from their keys (read on first
+    // use), and facts the sealed local cache folded are held from their keys too (see #hydrate).
+    // A store that cannot list keys is scanned once with its values.
+    const stored = await readStoreKeysOrEntries(options.store)
+    const logItems: StoredItem[] = []
+    let discoveredGenesisKey: string | null = null
+    for (const item of stored) {
+      if (item.value === undefined ? cas.indexPersistedKey(item.key) : cas.indexPersistedEntry(item as BytesStoreEntry, { verifyHash: false })) continue
+      logItems.push(item)
+      if (discoveredGenesisKey === null && item.key.startsWith('v2/') && item.key.endsWith('/genesis')) discoveredGenesisKey = item.key
+    }
+    const valueOf = async (key: string): Promise<Uint8Array | null> => {
+      const item = logItems.find(e => e.key === key)
+      return item === undefined ? null : item.value ?? await options.store.get(key)
     }
 
     if (options.casNodes !== undefined && options.casNodes.length > 0) {
@@ -407,15 +414,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       if (options.logId !== undefined && options.logId !== logId) {
         throw new Error('SESSION_CHAIN_ID_MISMATCH')
       }
-      const existing = nonCasEntries.find(e => e.key === `v2/${logId}/genesis`)?.value ?? null
+      const existing = await valueOf(`v2/${logId}/genesis`)
       if (existing !== null && !sameBytes(existing, genesisBytes)) {
         throw new Error('SESSION_GENESIS_MISMATCH')
       }
       if (existing === null) await options.store.put(`v2/${logId}/genesis`, genesisBytes, { durability: 'strict' })
     } else if (options.logId !== undefined) {
-      genesisBytes = nonCasEntries.find(e => e.key === `v2/${options.logId}/genesis`)?.value ?? null
+      genesisBytes = await valueOf(`v2/${options.logId}/genesis`)
     } else {
-      genesisBytes = discoveredGenesis
+      genesisBytes = discoveredGenesisKey === null ? null : await valueOf(discoveredGenesisKey)
     }
     if (genesisBytes === null) throw new Error('SESSION_GENESIS_NOT_FOUND')
 
@@ -423,10 +430,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (options.epochKeys !== undefined) {
       for (const [epoch, key] of options.epochKeys) await session.installEpochKey(epoch, key)
     }
-    for (const entry of nonCasEntries) await session.#ingestStoreEntry(entry)
-    // Warm open: envelopes of ops the sealed local cache folded stay encrypted until a replay
-    // needs them (a late earlier op, a rebuild), so opening costs O(new ops), not O(history).
-    session.#facts.deferCovered(session.#snapshots.pendingLocalOutcomes)
+    await session.#hydrate(logItems)
     session.#facts.clearDelta() // facts loaded from local storage are not news to any peer
     await session.#rematerialize()
     await session.#facts.settleLocalPending(pk => session.isMember(pk))
@@ -727,6 +731,74 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       return false
     }
     return this.#facts.holdsStoreKey(key.slice(this.#prefix.length + 1))
+  }
+
+  /**
+   * Load this log's persisted facts on open. The sealed local cache and `fact-heads` are read
+   * first; then every public op and envelope whose op the cache folded is held from its key alone
+   * (read on demand: export, a late earlier op, a rebuild), so a warm open reads the cache, key
+   * material, pending own ops, receipts and what arrived after the cache, not the history.
+   * Envelopes without a head (stores written before `fact-heads`) are read, and the heads are
+   * written once so the next open skips them.
+   */
+  async #hydrate(items: readonly StoredItem[]): Promise<void> {
+    const prefix = `${this.#prefix}/`
+    const byKey = new Map<string, Uint8Array | undefined>()
+    for (const i of items) if (i.value !== undefined) byKey.set(i.key, i.value)
+    const read = async (keys: readonly string[]): Promise<BytesStoreEntry[]> => {
+      const out: BytesStoreEntry[] = []
+      const missing = keys.filter(k => byKey.get(k) === undefined)
+      for (const k of keys) { const v = byKey.get(k); if (v !== undefined) out.push({ key: k, value: v }) }
+      for (let i = 0; i < missing.length; i += 128) {
+        const batch = missing.slice(i, i + 128)
+        const values = this.#store.getMany !== undefined ? await this.#store.getMany(batch) : await Promise.all(batch.map(k => this.#store.get(k)))
+        batch.forEach((key, j) => { const value = values[j]; if (value !== null && value !== undefined) out.push({ key, value }) })
+      }
+      return out.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+    }
+    const cacheKey = `${prefix}materialized-cache`
+    const headsKey = `${prefix}${FACT_HEADS_KEY}`
+    let heads = new Map<string, EnvelopeHead>()
+    for (const entry of await read(items.filter(i => i.key === cacheKey || i.key === headsKey).map(i => i.key))) {
+      if (entry.key === cacheKey) await this.#ingestStoreEntry(entry)
+      else { try { heads = decodeFactHeads(entry.value) } catch { /* rebuilt below */ } }
+    }
+    const logId = hexToBytes(this.logId)
+    const covered = new Map<string, { readonly order: KernelOperationOrder; readonly operationId: string }>()
+    const authors = new Map<string, Uint8Array>()
+    for (const o of this.#snapshots.pendingLocalOutcomes) {
+      let author = authors.get(o.author)
+      if (author === undefined) {
+        if (!/^[0-9a-f]{64}$/u.test(o.author)) continue
+        author = hexToBytes(o.author)
+        authors.set(o.author, author)
+      }
+      covered.set(o.opId, { order: { logId, authorTimestampMs: o.authorTimestampMs, author, visibility: o.visibility }, operationId: o.operationId })
+    }
+    const eager: string[] = []
+    let headless = 0
+    for (const { key } of items) {
+      if (!key.startsWith(prefix) || key === cacheKey || key === headsKey) continue
+      const rest = key.slice(prefix.length)
+      if (rest.startsWith('public-op/')) {
+        const opId = rest.slice('public-op/'.length)
+        const held = covered.get(opId)
+        if (held !== undefined && held.order.visibility === 'public') { this.#facts.holdStoredPublicOp(opId, held); continue }
+      } else if (rest.startsWith('enc-env/')) {
+        const digest = rest.slice('enc-env/'.length)
+        const head = heads.get(digest)
+        const held = head === undefined ? undefined : covered.get(head.opId)
+        if (head !== undefined && held !== undefined && held.order.visibility === 'encrypted') { this.#facts.holdStoredEnvelope(digest, head, held); continue }
+        if (head === undefined) headless++
+      }
+      eager.push(key)
+    }
+    for (const entry of await read(eager)) await this.#ingestStoreEntry(entry)
+    // Envelopes read above whose ops the cache folded stay encrypted until a replay needs them.
+    this.#facts.deferCovered(covered)
+    if (headless > 0) {
+      try { await this.#store.put(headsKey, this.#facts.factHeads(), { durability: 'relaxed' }) } catch { /* rebuilt next time */ }
+    }
   }
 
   /** Index one persisted entry of this log; `source` tags facts a sibling tab wrote (FACTS_SOURCE_STORE). */
@@ -1388,7 +1460,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       authorTimestampMs: core !== null ? core.authorTimestampMs.toString() : deferred !== undefined ? deferred.order.authorTimestampMs.toString() : null,
       opId: opIdHex,
       operationId: core !== null ? core.operationId : deferred !== undefined && deferred.operationId !== '' ? deferred.operationId : idOrOperationId,
-      visibility: core !== null ? core.visibility : 'encrypted',
+      visibility: core !== null ? core.visibility : deferred !== undefined ? deferred.order.visibility : 'encrypted',
       stored,
       pending,
       materialized,
@@ -1472,8 +1544,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const includePrivate = options.includePrivateCas ?? (!this.#blindHostMode && this.isReader(this.identity.publicKey))
     return {
       ...(options.includeGenesis ? { genesisBytes: this.genesisBytes.slice() } : {}),
-      publicOps: this.#facts.publicOpsRaw(),
-      encryptedEnvelopes: this.#facts.envelopesRaw(),
+      publicOps: await this.#facts.publicOpsRaw(),
+      encryptedEnvelopes: await this.#facts.envelopesRaw(),
       casNodes: await this.#casApi.exportKnown(includePrivate ? ['public', 'private'] : ['public']),
       retentions: this.#facts.retentionList(),
       evidence: this.#facts.evidenceList(),
@@ -1486,7 +1558,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   /** Raw facts for the given ids of one scope (unknown ids are skipped). */
-  exportFactsById(scope: FactScope, ids: readonly string[]): SessionFacts {
+  exportFactsById(scope: FactScope, ids: readonly string[]): Promise<SessionFacts> {
     return this.#facts.exportById(scope, ids)
   }
 
@@ -1601,7 +1673,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     readonly evidence: readonly AdmissionEvidence[]
   }> {
     return {
-      publicOps: this.#facts.publicOpsRaw(),
+      publicOps: await this.#facts.publicOpsRaw(),
       casNodes: await this.#casApi.exportKnown(['public'], { skipStandard: true }),
       evidence: this.#facts.evidenceList(),
     }

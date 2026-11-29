@@ -232,6 +232,14 @@ export class IndexedDbBytesStore implements BytesStore {
     }))
   }
 
+  /** Sorted keys starting with `prefix` (`getAllKeys` over the key range: values are never read). */
+  keys(prefix = ''): Promise<readonly string[]> {
+    return this.#enqueue(() => this.#readTx(TABLE, table => {
+      const request = prefix.length === 0 ? table.getAllKeys() : table.getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff', false, true))
+      return () => (request.result as unknown[]).filter((key): key is string => typeof key === 'string')
+    }))
+  }
+
   async *iteratePrefix(prefix: string): AsyncIterable<BytesStoreEntry> {
     const upper = prefix + '\uffff'
     let after: string | undefined

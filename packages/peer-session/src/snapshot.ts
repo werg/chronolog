@@ -28,7 +28,7 @@ import {
 } from '@chronolog/authority'
 import type { KernelMaterializedCache, KernelOperationInput, TopicKernel } from '@chronolog/materializer'
 import { compareInputs } from './session-model.js'
-import type { BytesStore, ContentAddressedStore } from '@chronolog/records'
+import { writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import type { FactStore } from './fact-store.js'
 import type { SessionContent } from './session-content.js'
 import type { CheckpointBootstrapSnapshot, SessionCasNode } from './session-model.js'
@@ -51,6 +51,8 @@ export interface SessionSnapshotsOptions {
   readonly store: BytesStore
   /** Store key of the sealed local cache (`v2/<logId>/materialized-cache`). */
   readonly cacheKey: string
+  /** Store key of the envelope heads written with it (`v2/<logId>/fact-heads`). */
+  readonly headsKey: string
   readonly facts: FactStore
   readonly content: SessionContent
   readonly kernel: () => TopicKernel
@@ -417,7 +419,11 @@ export class SessionSnapshots {
         evidence: [],
         sealer: this.#o.identity,
       })
-      await this.#o.store.put(this.#o.cacheKey, bytes, { durability: 'relaxed' })
+      // The heads let the next warm open hold the envelopes this cache folded from their keys alone.
+      await writeBytesMany(this.#o.store, [
+        { key: this.#o.cacheKey, value: bytes },
+        ...(this.#o.privateLog ? [{ key: this.#o.headsKey, value: this.#o.facts.factHeads() }] : []),
+      ], { durability: 'relaxed' })
       this.#o.facts.trust(cache.orderOpIds)
       this.#lastPersistedDigest = revisionDigest
     } catch { /* best-effort cache persistence */ }

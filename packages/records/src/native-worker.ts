@@ -41,6 +41,7 @@ function open(handle, { path, options }) {
     remove: db.prepare('DELETE FROM stored_bytes WHERE key = ?'),
     count: db.prepare('SELECT count(*) AS count FROM stored_bytes'),
     page: db.prepare('SELECT key,value FROM stored_bytes WHERE key > ? ORDER BY key LIMIT 1024'),
+    keyPage: db.prepare('SELECT key FROM stored_bytes WHERE key >= ? ORDER BY key LIMIT 8192'),
   }
   stores.set(handle, store)
   return store
@@ -80,6 +81,7 @@ function run(store, method, args) {
     store.remove.run(args.key); store.used -= prior
     return undefined
   }
+  if (method === 'keyPage') return store.keyPage.all(args.from).map(row => row.key)
   if (method === 'page') {
     const value = []; let bytes = 0
     // Large pages: one worker round trip per ~1024 entries / 4 MiB instead of per 64 entries.

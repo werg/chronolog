@@ -182,6 +182,22 @@ export class NativeBytesStore implements BytesStore {
       }
     } finally { release(); await owner }
   }
+  /** Sorted keys starting with `prefix`, paged by key (values are never read). */
+  keys(prefix = ''): Promise<readonly string[]> {
+    return this.#enqueue(async () => {
+      const out: string[] = []
+      let from = prefix
+      for (;;) {
+        const page = await this.#request<string[]>('keyPage', { from })
+        for (const key of page) {
+          if (!key.startsWith(prefix)) return out
+          out.push(key)
+        }
+        if (page.length < 8192) return out
+        from = page[page.length - 1]! + '\u0000'
+      }
+    })
+  }
   async entries(): Promise<readonly BytesStoreEntry[]> {
     const entries: BytesStoreEntry[] = []
     for await (const entry of this.iterateEntries()) entries.push(entry)

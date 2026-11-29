@@ -170,7 +170,7 @@ export async function runEphemeralHostedSession<T>(
     stopTracking()
     stopTracking = undefined
 
-    const privateFacts = session.exportFactsById('private', [...touched.private].filter(d => !hydratedEnvDigests.has(d)))
+    const privateFacts = await session.exportFactsById('private', [...touched.private].filter(d => !hydratedEnvDigests.has(d)))
     for (const rawEnv of privateFacts.encryptedEnvelopes) {
       const digest = bytesToHex(encryptedEnvelopeDigest(rawEnv))
       const decoded = decodeEncryptedEnvelope(rawEnv)
@@ -179,7 +179,7 @@ export async function runEphemeralHostedSession<T>(
     }
     // Ids in the public scope are op ids and evidence digests; hydrated public ops were merged
     // before tracking started, so every public op here is new.
-    newPublicOps.push(...session.exportFactsById('public', [...touched.public]).publicOps)
+    newPublicOps.push(...(await session.exportFactsById('public', [...touched.public])).publicOps)
 
     for (const hash of session.cas.listKnownHashes('public')) {
       if (hydratedPubHashes.has(hash)) continue

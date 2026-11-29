@@ -5,6 +5,18 @@
  */
 import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 
+/** A store key with its value when the scan read it (keys-only scans leave `value` unset). */
+export interface StoredItem {
+  readonly key: string
+  readonly value?: Uint8Array
+}
+
+/** Every key of a store (values unread) when it can list keys, else every entry (one pass). */
+export async function readStoreKeysOrEntries(store: BytesStore): Promise<readonly StoredItem[]> {
+  if (store.keys !== undefined) return (await store.keys()).map(key => ({ key }))
+  return readAllStoreEntries(store)
+}
+
 /** Every entry of a store (single pass; empty when the store cannot enumerate). */
 export async function readAllStoreEntries(store: BytesStore): Promise<readonly BytesStoreEntry[]> {
   if (store.iterateEntries !== undefined) {

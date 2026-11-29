@@ -35,6 +35,11 @@ export interface BytesStore {
   iterateEntries?(): AsyncIterable<BytesStoreEntry>
   /** Optional prefix-scoped scan (uses IDBKeyRange in IndexedDB). */
   iteratePrefix?(prefix: string): AsyncIterable<BytesStoreEntry>
+  /**
+   * Optional keys-only listing, sorted, of every key starting with `prefix` (all keys when omitted),
+   * without reading values: what a warm open scans before reading only the values it needs.
+   */
+  keys?(prefix?: string): Promise<readonly string[]>
   /** Optional multi-tab delta changelog cursor. */
   latestChangeSeq?(): Promise<number>
   /** `reset: true`: the changelog was pruned below `afterSeq`; rescan the whole store, then resume at `latestSeq`. */
@@ -125,6 +130,9 @@ export class MemoryBytesStore implements BytesStore {
   async *iterateEntries(): AsyncIterable<BytesStoreEntry> {
     const snapshot = [...this.#values].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
     for (const [key, value] of snapshot) yield { key, value: value.slice() }
+  }
+  async keys(prefix = ''): Promise<readonly string[]> {
+    return [...this.#values.keys()].filter(k => k.startsWith(prefix)).sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
   }
   async *iteratePrefix(prefix: string): AsyncIterable<BytesStoreEntry> {
     const snapshot = [...this.#values]

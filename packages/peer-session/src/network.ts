@@ -369,7 +369,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
     }
     const pushIds = (scope: FactScope, ids: readonly string[]): Promise<void> => {
       if (ids.length === 0 || (scope === 'private' && !privateAllowed())) return Promise.resolve()
-      return sendFactBatches(session.exportFactsById(scope, ids))
+      return session.exportFactsById(scope, ids).then(sendFactBatches)
     }
 
     // ---- live push of new facts (never echo facts back to the link that delivered them) ----
@@ -574,7 +574,8 @@ export async function connectApplicationPeer(session: ApplicationSession, option
             case 'want': {
               check(Array.isArray(message.ids) && message.ids.length <= 100_000, 'PEER_REQUEST_INVALID')
               const allowed = message.scope === 'public' || privateAllowed()
-              void sendFactBatches(allowed ? session.exportFactsById(message.scope, message.ids) : { publicOps: [], encryptedEnvelopes: [], evidence: [] }, message.requestId)
+              void (allowed ? session.exportFactsById(message.scope, message.ids) : Promise.resolve({ publicOps: [], encryptedEnvelopes: [], evidence: [] }))
+                .then(facts => sendFactBatches(facts, message.requestId)).catch(() => undefined)
               break
             }
             case 'facts': {
