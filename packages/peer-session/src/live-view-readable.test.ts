@@ -111,8 +111,7 @@ describe('live views re-derive whenever state becomes readable', () => {
     const provisionalDigest = victim.revision().digest
     await victim.mergeFacts({ ...facts, casNodes: [], retentions: [] })
     expect(await victim.settleProvisionalSnapshot()).toBe(false)
-    // Settlement reproduced the adopted state: nothing changed, so no change event follows that
-    // could repair a derive broken by the kernel swap.
+    // Settlement reproduced the adopted state (same digest); only its basis moved.
     expect(victim.revision().digest).toBe(provisionalDigest)
     expect(victim.snapshotProvisional).toBe(false)
     gate = null
@@ -123,6 +122,25 @@ describe('live views re-derive whenever state becomes readable', () => {
     expect(errors).toEqual([])
     expect(published.at(-1)).toBe(12)
     expect(live.snapshot!.revision.digest).toBe(victim.revision().digest)
+  })
+
+  it('a settled or rejected app snapshot is a new readable revision (onChange), digest unchanged', async () => {
+    const { a, b, open } = await fixture()
+    const source = await open(a)
+    await seed(source, 6)
+    const bundle = (await source.exportMaterializedSnapshot())!
+    const facts = await source.exportFacts()
+    const victim = await open(b)
+    expect(await victim.importMaterializedSnapshot(bundle)).toBe(true)
+    expect(victim.revision().basis.state).toBe('provisional')
+    await victim.mergeFacts({ ...facts, casNodes: [], retentions: [] })
+    const changes: string[] = []
+    victim.onChange(change => { changes.push(`${change.revision.digest}:${change.revision.basis.state}`) })
+    const digest = victim.revision().digest
+    await victim.settleProvisionalSnapshot()
+    expect(victim.snapshotProvisional).toBe(false)
+    await until(() => changes.includes(`${digest}:replayed`) ? true : undefined)
+    expect(victim.revision().basis).toEqual({ state: 'replayed', control: 'replayed' })
   })
 
   it('serves an adopted snapshot before its covered ops are verified', async () => {

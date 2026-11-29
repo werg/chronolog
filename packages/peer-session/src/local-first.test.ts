@@ -73,7 +73,7 @@ const createDatabase = async (name: string): Promise<FakeDatabase> => new Promis
 
 afterEach(() => { vi.unstubAllGlobals() })
 
-const revision = (n: number): MaterializedRevision => ({ digest: `d${n}`, stateRoot: `s${n}`, historyDigest: `h${n}`, view: 'local', orderLength: n, eventsFrom: 0 })
+const revision = (n: number): MaterializedRevision => ({ digest: `d${n}`, stateRoot: `s${n}`, historyDigest: `h${n}`, view: 'local', orderLength: n, eventsFrom: 0, basis: { state: 'replayed', control: 'replayed' } })
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 /** A reactive session whose first read resolves when the test says so. */

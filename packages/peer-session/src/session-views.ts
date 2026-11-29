@@ -13,9 +13,12 @@ import {
   type ApplicationEventOptions,
   type ApplicationReadView,
   type MaterializedRevision,
+  type RevisionBasis,
 } from './session-types.js'
 
-export function toMaterializedRevision(rev: ReturnType<TopicKernel['revision']>): MaterializedRevision {
+export const REPLAYED_BASIS: RevisionBasis = Object.freeze({ state: 'replayed', control: 'replayed' })
+
+export function toMaterializedRevision(rev: ReturnType<TopicKernel['revision']>, basis: RevisionBasis = REPLAYED_BASIS): MaterializedRevision {
   return Object.freeze({
     digest: rev.digest,
     stateRoot: rev.stateRoot,
@@ -23,12 +26,14 @@ export function toMaterializedRevision(rev: ReturnType<TopicKernel['revision']>)
     view: rev.view,
     orderLength: rev.orderLength,
     eventsFrom: rev.eventsFrom,
+    basis,
   })
 }
 
-/** Same readable revision: equal digest and equal event coverage (`eventsFrom`). */
+/** Same readable revision: equal digest, event coverage (`eventsFrom`) and `basis`. */
 export function sameReadableRevision(a: MaterializedRevision, b: MaterializedRevision): boolean {
-  return a.digest === b.digest && a.eventsFrom === b.eventsFrom
+  return a.digest === b.digest && a.eventsFrom === b.eventsFrom &&
+    a.basis?.state === b.basis?.state && a.basis?.control === b.basis?.control
 }
 
 export function toApplicationEvent(ev: EmittedKernelEvent): ApplicationEvent {

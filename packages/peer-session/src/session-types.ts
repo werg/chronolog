@@ -13,6 +13,22 @@ export interface MaterializedRevision {
    * with the same `digest`; views over events must treat `(digest, eventsFrom)` as the revision.
    */
   readonly eventsFrom: number
+  /**
+   * What reads and access decisions rest on (`status.snapshot`, `status.controlSnapshot`): this
+   * replica's own replay, or another device's snapshot bundle adopted provisionally or trusted.
+   * A settlement, rejection or trust change moves it with the same `digest` (membership and keys
+   * may change meanwhile), so it is part of the readable revision (`sameReadableRevision`).
+   */
+  readonly basis: RevisionBasis
+}
+
+export type RevisionBasisState = 'replayed' | 'provisional' | 'trusted'
+
+export interface RevisionBasis {
+  /** Application state: `replayed`, or a snapshot bundle's adoption. */
+  readonly state: RevisionBasisState
+  /** Control state (`$*` topics: members, keys) that access decisions use. */
+  readonly control: RevisionBasisState
 }
 
 export type QueryParameter = null | string | number | bigint | Uint8Array

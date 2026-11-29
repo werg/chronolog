@@ -113,6 +113,7 @@ import {
   type ApplicationReadView,
   type CommandOptions,
   type MaterializedRevision,
+  type RevisionBasis,
   type SessionKeyState,
   type SessionStatus,
   type WaitOptions,
@@ -429,7 +430,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       newKernel: opts => this.#kernels.newKernel(opts),
       upgradeKernelForSqlite: reducers => this.#kernels.upgradeForSqlite(reducers as JsonValue | undefined),
       controlKernel: () => this.#kernels.control,
-      onRejected: () => { this.#emitStatus() },
+      onRejected: () => { this.#emitBasisChange(); this.#emitStatus() },
       admission: () => this.#admission.decision,
       defaultKey: epoch => this.#keyGroups.groupKey(DEFAULT_KEY_GROUP, epoch),
       currentDefaultEpoch: () => this.currentEpoch(),
@@ -937,7 +938,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   revision(view: 'local' | 'final' = 'local'): MaterializedRevision {
     if (view === 'final') {
-      return this.#lastFinalRevision ?? toMaterializedRevision(this.#kernel.revision('final'))
+      return this.#lastFinalRevision ?? toMaterializedRevision(this.#kernel.revision('final'), this.#basis())
     }
     return this.#lastLocalRevision
   }
@@ -1023,6 +1024,27 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     for (const listener of this.#statusListeners) {
       try { listener(snap) } catch { /* isolate observer */ }
     }
+  }
+
+  /**
+   * What reads and access decisions rest on now (`MaterializedRevision.basis`). Settling,
+   * rejecting or re-judging a snapshot bundle changes it without changing the digest, while
+   * membership and keys can change (the control view moves from this replica's own control
+   * replay to the main kernel), so it is part of the readable revision.
+   */
+  #basis(): RevisionBasis {
+    const state = this.#snapshots.provisional ? 'provisional' : this.#snapshots.trusted ? 'trusted' : 'replayed'
+    const control = this.#controlSnapshots.state ?? 'replayed'
+    const prev = this.#lastLocalRevision.basis
+    return prev.state === state && prev.control === control ? prev : Object.freeze({ state, control })
+  }
+
+  /** Report a basis change that left the digest as it was as a new readable revision (onChange). */
+  #emitBasisChange(): void {
+    const basis = this.#basis()
+    if (basis === this.#lastLocalRevision.basis) return
+    this.#lastLocalRevision = Object.freeze({ ...this.#lastLocalRevision, basis })
+    this.#emitChange({ kind: 'materialized', revision: this.#lastLocalRevision, revisedOpIds: [] })
   }
 
   #emitChange(change: ApplicationChange): void {
@@ -1348,7 +1370,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       // Keys of private groups live in encrypted registry topics, so they open only after the main
       // fold; envelopes they unlock decrypt in the next pass, which must therefore run.
       const unlockedPrivate = await this.#keyGroups.unsealAvailable(this.#kernel)
-      this.#lastLocalRevision = toMaterializedRevision(localResult.revision)
+      this.#lastLocalRevision = toMaterializedRevision(localResult.revision, this.#basis())
 
       // Debounce local cache persistence (off the critical write path; flushed on close).
       if (
@@ -1360,7 +1382,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       }
 
       const finalKernel = await this.#kernels.materializeFinal(allByOpId.values(), decision)
-      this.#lastFinalRevision = finalKernel === null ? null : toMaterializedRevision(finalKernel.revision('final'))
+      this.#lastFinalRevision = finalKernel === null ? null : toMaterializedRevision(finalKernel.revision('final'), this.#basis())
       if (this.#cachedSignalPolicy !== null && this.#cachedSignalPolicy.stateRoot !== this.#lastLocalRevision.stateRoot) {
         this.#cachedSignalPolicy = null
       }
@@ -1384,6 +1406,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         this.#controlSnapshots.controlReset()
         void this.#scheduleMaterialize().catch(() => undefined)
       }
+      // A trust change after the pass (a sealer no longer an administrator) is a new basis too.
+      this.#emitBasisChange()
       this.#emitStatus()
       if (rewrapped) this.#facts.emit()
       if (unlockedPrivate && this.#facts.undecryptedCount > 0) void this.#scheduleMaterialize().catch(() => undefined)
@@ -1555,7 +1579,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const res = await this.#kernel.queryAt(topic, input, target)
     return {
       applicationId: this.applicationId,
-      revision: toMaterializedRevision(res.revision),
+      revision: toMaterializedRevision(res.revision, this.#basis()),
       targetOpId: res.targetOpId,
       value: res.value,
     }
@@ -1606,14 +1630,14 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     // The view pins its kernel: a swap while the view is held (snapshot settlement, SQLite upgrade)
     // must not dispose the kernel its queries run on.
     const release = kernel === null ? undefined : this.#kernels.retain(kernel)
-    return createReadView(this.applicationId, kernel, kernel === null ? this.revision(viewKind) : toMaterializedRevision(kernel.revision(viewKind)), release)
+    return createReadView(this.applicationId, kernel, kernel === null ? this.revision(viewKind) : toMaterializedRevision(kernel.revision(viewKind), this.#basis()), release)
   }
 
   readEvents(options: ApplicationEventOptions & { readonly view?: 'local' | 'final' } = {}): ApplicationEventBatch {
     const viewKind = options.view ?? 'local'
     this.#finalityGuard(viewKind)
     const kernel = viewKind === 'final' ? this.#kernels.final : this.#kernel
-    const revision = kernel === null ? this.revision(viewKind) : toMaterializedRevision(kernel.revision(viewKind))
+    const revision = kernel === null ? this.revision(viewKind) : toMaterializedRevision(kernel.revision(viewKind), this.#basis())
     return sliceEvents(kernelEvents(kernel), revision, options)
   }
 
