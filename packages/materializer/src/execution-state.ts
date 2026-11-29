@@ -51,14 +51,21 @@ interface CachedDescriptor { readonly maps: ExecutionPartition; readonly links: 
 const descriptorCaches = new WeakMap<ContentAddressedStore, Map<string, CachedDescriptor>>()
 const MAX_CACHED_DESCRIPTORS = 4096
 
+function rememberDescriptor(cas: ContentAddressedStore, hash: string, descriptor: CachedDescriptor): void {
+  let cache = descriptorCaches.get(cas)
+  if (cache === undefined) { cache = new Map(); descriptorCaches.set(cas, cache) }
+  cache.delete(hash)
+  cache.set(hash, descriptor)
+  if (cache.size > MAX_CACHED_DESCRIPTORS) cache.delete(cache.keys().next().value!)
+}
+
 /** Validate only the descriptor, never hydrate its map entries. */
 export function readExecutionPartitionSync(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any' = 'any', options: SharedValueReadOptions = {}): ExecutionPartition {
   const hash = parseCasRef(ref)
   const node = cas.getSync(hash, partition)
   if (node === null) throw new SharedValueMissingDependencyError(hash, partition)
   options.onRead?.(node.bytes.byteLength)
-  let cache = descriptorCaches.get(cas)
-  let decoded = cache?.get(hash)
+  let decoded = descriptorCaches.get(cas)?.get(hash)
   if (decoded === undefined) {
     const raw = assertCanonicalCbor(node.bytes, DEFAULT_DECODE_LIMITS)
     if (!Array.isArray(raw) || raw.length !== EXECUTION_MAP_NAMES.length + 1 || raw[0] !== FORMAT) return invalid()
@@ -74,17 +81,20 @@ export function readExecutionPartitionSync(cas: ContentAddressedStore, ref: stri
   }
   const { maps, links } = decoded
   if (node.links.length !== links.length || node.links.some((link, i) => link !== links[i])) return invalid()
-  if (cache === undefined) { cache = new Map(); descriptorCaches.set(cas, cache) }
-  cache.delete(hash)
-  cache.set(hash, decoded)
-  if (cache.size > MAX_CACHED_DESCRIPTORS) cache.delete(cache.keys().next().value!)
+  rememberDescriptor(cas, hash, decoded)
   return maps
 }
 
 /** A bounded descriptor with explicit CAS links; unchanged map roots remain shared. */
 export async function putExecutionPartition(cas: ContentAddressedStore, maps: ExecutionPartition, partition: CasPartition, options: { readonly staged?: boolean } = {}): Promise<string> {
   const hashes = EXECUTION_MAP_NAMES.map(name => parseCasRef(maps[name]))
-  return casRef(await cas.put(encodeCanonicalCbor([FORMAT, ...hashes.map(hexToBytes)]), [...new Set(hashes)].sort(), partition, options))
+  const links = [...new Set(hashes)].sort()
+  const hash = await cas.put(encodeCanonicalCbor([FORMAT, ...hashes.map(hexToBytes)]), links, partition, options)
+  rememberDescriptor(cas, hash, {
+    maps: Object.freeze(Object.fromEntries(EXECUTION_MAP_NAMES.map((name, index) => [name, casRef(hashes[index]!)]))) as ExecutionPartition,
+    links,
+  })
+  return casRef(hash)
 }
 
 /** Root-only visible view. Empty partitions require no CAS allocation or loading. */

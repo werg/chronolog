@@ -222,21 +222,37 @@ class Work {
     // Bulk text chunks bypass the memo rather than allocating large hexadecimal keys.
     if (key === undefined && typeof fields !== 'function' && fields[0] !== 'chunk') key = JSON.stringify(fields)
     let prepared = key === undefined ? undefined : preparedValues.get(key)
+    let raw: readonly CborValue[] | undefined
     if (prepared === undefined) {
-      const bytes = encodeCanonicalCbor([FORMAT, ...(typeof fields === 'function' ? fields() : fields)])
+      raw = [FORMAT, ...(typeof fields === 'function' ? fields() : fields)]
+      const bytes = encodeCanonicalCbor(raw)
       if (bytes.byteLength > MAX_NODE_BYTES) return fail('SHARED_VALUE_NODE_TOO_LARGE')
       prepared = prepareCasNode(bytes, links)
       if (key !== undefined) preparedValues.set(key, prepared, 512 + key.length * 2 + prepared.byteLength * 2 + links.length * 128)
     }
+    // Decoded metadata has its own per-CAS budget. Do not retain a second copy in
+    // the global prepared-work memo or rebuild lazy fields when this CAS is warm.
+    let decoded: DecodedNode | undefined
+    if (this.cache.get(prepared.hash) === undefined) {
+      const { node, links: decodedLinks } = parseNode(raw ?? [FORMAT, ...(typeof fields === 'function' ? fields() : fields)])
+      decoded = { node, links: [...new Set(decodedLinks)].sort() }
+    }
     this.charge(prepared.byteLength)
-    return this.cas.putPrepared(prepared, partition, { staged: this.staged })
+    const hash = await this.cas.putPrepared(prepared, partition, { staged: this.staged })
+    // Construction already has the validated logical node. Preserve it instead of decoding our
+    // own bytes on the first read; accept() still checks CAS residency, scope, links and charges.
+    if (decoded !== undefined) this.cache.set(hash, decoded, 1024 + prepared.byteLength * 4 + decoded.links.length * 128)
+    return hash
   }
 }
 
 function decodeNode(bytes: Uint8Array): { readonly node: Node; readonly links: readonly string[] } {
   const decoded = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
   if (!Array.isArray(decoded)) return fail('SHARED_VALUE_NODE_INVALID')
-  const raw: readonly CborValue[] = decoded
+  return parseNode(decoded)
+}
+
+function parseNode(raw: readonly CborValue[]): DecodedNode {
   if (raw[0] !== FORMAT || typeof raw[1] !== 'string') return fail('SHARED_VALUE_NODE_INVALID')
   const kind = raw[1]
   if (kind === 'null' && raw.length === 2) return { node: { kind: 'scalar', value: null }, links: [] }
@@ -256,7 +272,7 @@ function decodeNode(bytes: Uint8Array): { readonly node: Node; readonly links: r
     return { node: { kind: 'text', bytes: size, chunks }, links: chunks }
   }
   if (kind === 'chunk' && raw.length === 3 && raw[2] instanceof Uint8Array && raw[2].byteLength > 0 && raw[2].byteLength <= TEXT_CHUNK_BYTES) {
-    return { node: { kind: 'chunk', bytes: raw[2] }, links: [] }
+    return { node: { kind: 'chunk', bytes: raw[2].slice() }, links: [] }
   }
   if ((kind === 'object' || kind === 'array') && raw.length === 4) {
     const size = integer(raw[2])

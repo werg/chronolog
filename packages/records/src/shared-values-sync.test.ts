@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { encodeCanonicalCbor, hexToBytes } from '@chronolog/canonical'
+import { encodeCanonicalCbor, hexToBytes, perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { MemoryBytesStore } from './bytes-store.js'
 import { ContentAddressedStore } from './cas.js'
 import {
@@ -15,9 +15,44 @@ import {
   sharedMapSize,
   sharedMapSizeSync,
   SharedValueMissingDependencyError,
+  type SharedJsonValue,
 } from './shared-values.js'
 
 describe('synchronous shared-value reads', () => {
+  it('reuses prepared work for a bounded shared history across independently populated replicas', async () => {
+    const input = Object.fromEntries(Array.from({ length: 1200 }, (_, n) => [`receipt-${n}`, `${n}:${'x'.repeat(1024)}`]))
+    const original = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const root = await putSharedMap(original, input, 'public')
+    const replica = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    resetPerfCounters()
+    expect(await putSharedMap(replica, input, 'public')).toBe(root)
+    expect(perfCounters()['cbor.encode'] ?? 0).toBe(0)
+    expect(perfCounters().sha256Sync ?? 0).toBe(0)
+    expect(readSharedValueSync(replica, root, 'public')).toEqual(input)
+    expect(perfCounters()['cbor.decode'] ?? 0).toBe(0)
+  })
+
+  it('reads locally constructed canonical metadata without decoding it again, with identical cold-reader values and charges', async () => {
+    const store = new MemoryBytesStore()
+    const writer = new ContentAddressedStore({ store })
+    const input = { ['topic-🌳']: 'text-🦑', rows: [null, true, -0, 'a'.repeat(65_535) + '🌳'] }
+    const root = await putSharedValue(writer, input, 'private')
+    await expect(putSharedValue(writer, '\uD800', 'private')).rejects.toThrow('unpaired UTF-16 surrogate')
+    input.rows[1] = false
+    const warmCharges: number[] = [], coldCharges: number[] = []
+    resetPerfCounters()
+    const actual = readSharedValueSync<Record<string, SharedJsonValue>>(writer, root, 'private', { onRead: bytes => warmCharges.push(bytes) })
+    expect(actual).toEqual({ ['topic-🌳']: 'text-🦑', rows: [null, true, 0, 'a'.repeat(65_535) + '🌳'] })
+    expect(perfCounters()['cbor.decode'] ?? 0).toBe(0)
+    const reader = new ContentAddressedStore({ store })
+    expect(await readSharedValue(reader, root, 'private', { onRead: bytes => coldCharges.push(bytes) })).toEqual(actual)
+    expect(coldCharges).toEqual(warmCharges)
+    expect(perfCounters()['cbor.decode']).toBeGreaterThan(0)
+    Object.assign(actual.rows as object, { 1: false })
+    expect(readSharedValueSync(writer, root, 'private')).not.toEqual(actual)
+    expect(() => readSharedValueSync(writer, root, 'public')).toThrow(SharedValueMissingDependencyError)
+  })
+
   it('reads a committed map size from the root alone without hydrating its entry graph', async () => {
     const store = new MemoryBytesStore()
     const writer = new ContentAddressedStore({ store })

@@ -9,9 +9,9 @@ describe('execution descriptor host cache', () => {
     const state = await commitExecutionPartition(cas, {}, 'default', { coverage: { ['1'.repeat(64)]: true } })
     const root = state.default!
     const first: number[] = [], second: number[] = []
+    resetPerfCounters()
     const descriptor = readExecutionPartitionSync(cas, root, 'private', { onRead: bytes => first.push(bytes) })
     expect(Object.isFrozen(descriptor)).toBe(true)
-    resetPerfCounters()
     expect(readExecutionPartitionSync(cas, root, 'private', { onRead: bytes => second.push(bytes) })).toBe(descriptor)
     expect(second).toEqual(first)
     expect(perfCounters()['cbor.decode'] ?? 0).toBe(0)
