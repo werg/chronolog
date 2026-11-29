@@ -107,7 +107,7 @@ describe('chronolog/admission item-level policy actions', () => {
     const k0 = fresh()
     // Both administrators edit offline from the genesis state; neither has seen the other's ops.
     const ops = [
-      op(k0, a, 100, adm({ action: 'setMode', mode: 'strict' })),
+      op(k0, a, 100, adm({ action: 'setMode', mode: 'paranoid' })),
       op(k0, b, 101, adm({ action: 'setOwnerGrant', grant: { reader: true, writer: true, administrator: false } })),
       op(k0, a, 102, adm({ action: 'revokeInvite', inviteId: 'inv-1' })),
       op(k0, b, 103, adm({ action: 'removeMember', publicKey: carol.pk })),
@@ -128,7 +128,7 @@ describe('chronolog/admission item-level policy actions', () => {
     expect(new Set(states).size).toBe(1)
     const merged = JSON.parse(states[0]!) as { members: Record<string, { publicKey: string }>; admission: Policy }
     expect(merged.admission).toMatchObject({
-      mode: 'strict',
+      mode: 'paranoid',
       hostKey: hex(2),
       accounts: ['acct-2'],
       grant: { reader: true, writer: true, administrator: false, publisher: false },
@@ -142,33 +142,56 @@ describe('chronolog/admission item-level policy actions', () => {
     expect(Object.keys(merged.members)).not.toContain(carol.pk)
   })
 
+  it('answers snapshotTrust none while paranoid, whatever the stored value, and the stored value again after', async () => {
+    const a = await party()
+    const { fresh } = await log({ members: keyed([member(a, { administrator: true })]), admission: { hostKey: hex(1), mode: 'attested' }, snapshotTrust: 'administrators' })
+    const k0 = fresh()
+    const trust = async (k: typeof k0): Promise<unknown> => await k.query('$admission', { kind: 'snapshotTrust' })
+    expect(await trust(k0)).toBe('administrators')
+    const on = op(k0, a, 300, adm({ action: 'setMode', mode: 'paranoid' }))
+    // A later (or concurrent) setSnapshotTrust cannot reopen trust while paranoid.
+    const reopen = op(k0, a, 301, adm({ action: 'setSnapshotTrust', mode: 'administrators' }))
+    const k1 = fresh()
+    await k1.materialize([on, reopen])
+    expect(await trust(k1)).toBe('none')
+    // A state written before the rename (`mode: 'strict'`) reads as paranoid.
+    const legacy = (await log({ members: keyed([member(a, { administrator: true })]), admission: { hostKey: hex(1), mode: 'strict' }, snapshotTrust: 'administrators' })).fresh()
+    expect(await trust(legacy)).toBe('none')
+    const off = op(k0, a, 302, adm({ action: 'setMode', mode: 'attested' }))
+    const k2 = fresh()
+    await k2.materialize([on, reopen, off])
+    expect(await trust(k2)).toBe('administrators')
+  })
+
   it('resolves concurrent edits of one field last-writer-wins in canonical order', async () => {
     const a = await party(), b = await party()
     const { fresh } = await log({ members: keyed([member(a, { administrator: true }), member(b, { administrator: true })]), admission: { hostKey: hex(1) } })
     const k0 = fresh()
     const early = op(k0, b, 200, adm({ action: 'setMode', mode: 'attested' }))
-    const late = op(k0, a, 201, adm({ action: 'setMode', mode: 'strict' }))
+    const late = op(k0, a, 201, adm({ action: 'setMode', mode: 'paranoid' }))
     for (const order of [[early, late], [late, early]]) {
       const k = fresh()
       await k.materialize(order)
-      expect(policyOf(k).mode).toBe('strict')
+      expect(policyOf(k).mode).toBe('paranoid')
     }
   })
 
   it('has no whole-policy replacement, never re-creates an invite id, and validates every field', async () => {
     const a = await party(), bob = await party()
     const { run } = await log({ members: keyed([member(a, { administrator: true }), member(bob)]), admission: { hostKey: hex(1), invites: [] } })
-    expect(await run(a, adm({ action: 'setAdmission', admission: { mode: 'strict' } }))).toMatchObject({ outcome: 'rejected', code: 'unknown_action' })
+    expect(await run(a, adm({ action: 'setAdmission', admission: { mode: 'paranoid' } }))).toMatchObject({ outcome: 'rejected', code: 'unknown_action' })
     expect((await run(a, adm({ action: 'createInvite', invite: { inviteId: 'x', role: 'reader' } }))).outcome).toBe('accepted')
     expect((await run(a, adm({ action: 'revokeInvite', inviteId: 'x' }))).outcome).toBe('accepted')
     expect(await run(a, adm({ action: 'createInvite', invite: { inviteId: 'x', role: 'reader' } }))).toMatchObject({ outcome: 'rejected', code: 'invite_exists' })
     expect(await run(a, adm({ action: 'createInvite', invite: { inviteId: 'y', role: 'owner' } }))).toMatchObject({ code: 'invalid_invite' })
     expect(await run(a, adm({ action: 'createInvite', invite: { inviteId: 'y', maxUses: 0 } }))).toMatchObject({ code: 'invalid_invite' })
     expect(await run(a, adm({ action: 'setMode', mode: 'open' }))).toMatchObject({ code: 'invalid_admission_mode' })
+    // The former name of paranoid mode is not a mode (breaking rename).
+    expect(await run(a, adm({ action: 'setMode', mode: 'strict' }))).toMatchObject({ code: 'invalid_admission_mode' })
     expect(await run(a, adm({ action: 'setOwnerGrant', grant: { administrator: 'yes' } }))).toMatchObject({ code: 'invalid_grant' })
     expect(await run(a, adm({ action: 'setAgentGrant', grant: { owner: true } }))).toMatchObject({ code: 'invalid_grant' })
     expect(await run(a, adm({ action: 'pinHostKey', hostKey: 'zz' }))).toMatchObject({ code: 'invalid_host_key' })
-    expect(await run(bob, adm({ action: 'setMode', mode: 'strict' }))).toMatchObject({ code: 'admin_required' })
+    expect(await run(bob, adm({ action: 'setMode', mode: 'paranoid' }))).toMatchObject({ code: 'admin_required' })
     expect(await run(bob, adm({ action: 'pinHostKey', hostKey: hex(9) }))).toMatchObject({ code: 'admin_required' })
   })
 })
@@ -219,7 +242,7 @@ describe('chronolog/admission attestation-backed admission', () => {
     expect(await kernel.query('$admission', { kind: 'can', capability: 'agent', actor: human.pk })).toBe(false)
     expect(await kernel.query('$admission', { kind: 'can', capability: 'agent', actor: admin.pk })).toBe(false)
     // Strict mode turns policy admission off entirely.
-    expect((await run(admin, adm({ action: 'setMode', mode: 'strict' }))).outcome).toBe('accepted')
+    expect((await run(admin, adm({ action: 'setMode', mode: 'paranoid' }))).outcome).toBe('accepted')
     expect(await admitBy(bob, human, { administrator: true }, { accountId: 'acct-owner' })).toMatchObject({ code: 'attestation_policy_mismatch' })
   })
 

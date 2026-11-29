@@ -84,7 +84,7 @@ function randomUpdate(r: () => number, pks: readonly string[], opIds: readonly s
     input = pick<() => JsonValue>([
       () => ({ action: 'setMember', member: { publicKey: key(), wrapKey: hex(64), ...grant(), ...(r() < 0.2 ? { subject: 'agent' } : {}) } }),
       () => ({ action: 'removeMember', publicKey: key() }),
-      () => ({ action: 'setMode', mode: pick(['attested', 'strict', 'open', junk()]) }),
+      () => ({ action: 'setMode', mode: pick(['attested', 'paranoid', 'strict', 'open', junk()]) }),
       () => ({ action: 'createInvite', invite: { id: pick(['i1', 'i2', hex(8)]), role: pick(['reader', 'writer', 'admin', 'x']), ...(r() < 0.5 ? { maxUses: Math.floor(r() * 3) } : {}) } }),
       () => ({ action: 'revokeInvite', inviteId: pick(['i1', 'i2', junk()]) }),
       () => ({ action: 'addAccount', account: pick(['acct:1', 'acct:2', junk()]) }),

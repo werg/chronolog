@@ -7,7 +7,7 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-1be0af9a5727694d19eb4d48ab3d1f93e0b9bb56f858e565348be2d657cf2bea",
+    ref: "cas:sha256-edeb8b76bd6e0bcf80cfc773dc68f9915f34679f9bbcb1a8832e8144a299efc2",
     imports: ["chronolog:crypto"],
     exports: ["parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
@@ -602,8 +602,22 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
 
 const SNAPSHOT_TRUST_MODES = ['verify', 'administrators', 'none'];
 
-/** The log's snapshot trust policy (CRDT contract §4): 'verify' unless set otherwise. */
-function snapshotTrustOf(cur) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+/**
+ * Is the attested policy paranoid? A state written before the rename stores `mode: 'strict'`; it is
+ * read as paranoid (normalized on read), though `setMode` accepts only the new name.
+ */
+function isParanoid(adm) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  return adm.mode === 'paranoid' || adm.mode === 'strict';
+ } finally { __jet_c.d--; } }
+
+/**
+ * The log's snapshot trust policy (CRDT contract §4): 'verify' unless set otherwise, and 'none'
+ * whatever is stored while the attested policy is paranoid (a concurrent field-level merge can
+ * never reopen trust under paranoid mode).
+ */
+function snapshotTrustOf(cur) { if ((__jet_c.p += 1520) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const adm = cur.admission;
+  if (adm && typeof adm === 'object' && !Array.isArray(adm) && isParanoid(adm)) return 'none';
   return SNAPSHOT_TRUST_MODES.includes(cur.snapshotTrust) ? cur.snapshotTrust : 'verify';
  } finally { __jet_c.d--; } }
 
@@ -897,9 +911,9 @@ function inviteExhausted(inv) { if ((__jet_c.p += 1008) > __jet_c.next) __jet_c.
  * it: the owner `grant` for an attested owner account, `agentGrant` for an agent of one, or the
  * role of a live, unexhausted invite the attestation redeems. Returns { ok: true, grant } or a rejection.
  */
-function preauthorizedGrant(cur, attPayload, member, tx) { if ((__jet_c.p += 10576) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function preauthorizedGrant(cur, attPayload, member, tx) { if ((__jet_c.p += 10480) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const adm = cur.admission;
-  if (!adm || typeof adm !== 'object' || adm.mode === 'strict') return { ok: false, code: 'attestation_policy_mismatch' };
+  if (!adm || typeof adm !== 'object' || isParanoid(adm)) return { ok: false, code: 'attestation_policy_mismatch' };
   if (Array.isArray(adm.removed) && adm.removed.includes(member.publicKey)) return { ok: false, code: 'member_removed' };
   if (memberIn(cur.members, member.publicKey)) return { ok: false, code: 'attestation_policy_mismatch' };
   const attestedSubject = typeof attPayload.subject === 'string' && attPayload.subject.length > 0 ? attPayload.subject : null;
@@ -1417,7 +1431,7 @@ const attestedAdmission = defineAdmission({
 
     // Single-valued policy fields: each action rewrites one field over the merged state.
     if (input.action === 'setMode') {
-      if (input.mode !== 'attested' && input.mode !== 'strict') return { ok: false, code: 'invalid_admission_mode' };
+      if (input.mode !== 'attested' && input.mode !== 'paranoid') return { ok: false, code: 'invalid_admission_mode' };
       return setPolicyField(cur, 'mode', input.mode, { mode: input.mode });
     }
 

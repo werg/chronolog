@@ -504,8 +504,22 @@ function evaluateHistoryAdmission(schedule, members, input) {
 
 const SNAPSHOT_TRUST_MODES = ['verify', 'administrators', 'none'];
 
-/** The log's snapshot trust policy (CRDT contract §4): 'verify' unless set otherwise. */
+/**
+ * Is the attested policy paranoid? A state written before the rename stores \`mode: 'strict'\`; it is
+ * read as paranoid (normalized on read), though \`setMode\` accepts only the new name.
+ */
+function isParanoid(adm) {
+  return adm.mode === 'paranoid' || adm.mode === 'strict';
+}
+
+/**
+ * The log's snapshot trust policy (CRDT contract §4): 'verify' unless set otherwise, and 'none'
+ * whatever is stored while the attested policy is paranoid (a concurrent field-level merge can
+ * never reopen trust under paranoid mode).
+ */
 function snapshotTrustOf(cur) {
+  const adm = cur.admission;
+  if (adm && typeof adm === 'object' && !Array.isArray(adm) && isParanoid(adm)) return 'none';
   return SNAPSHOT_TRUST_MODES.includes(cur.snapshotTrust) ? cur.snapshotTrust : 'verify';
 }
 
@@ -801,7 +815,7 @@ function inviteExhausted(inv) {
  */
 function preauthorizedGrant(cur, attPayload, member, tx) {
   const adm = cur.admission;
-  if (!adm || typeof adm !== 'object' || adm.mode === 'strict') return { ok: false, code: 'attestation_policy_mismatch' };
+  if (!adm || typeof adm !== 'object' || isParanoid(adm)) return { ok: false, code: 'attestation_policy_mismatch' };
   if (Array.isArray(adm.removed) && adm.removed.includes(member.publicKey)) return { ok: false, code: 'member_removed' };
   if (memberIn(cur.members, member.publicKey)) return { ok: false, code: 'attestation_policy_mismatch' };
   const attestedSubject = typeof attPayload.subject === 'string' && attPayload.subject.length > 0 ? attPayload.subject : null;
@@ -1319,7 +1333,7 @@ export const attestedAdmission = defineAdmission({
 
     // Single-valued policy fields: each action rewrites one field over the merged state.
     if (input.action === 'setMode') {
-      if (input.mode !== 'attested' && input.mode !== 'strict') return { ok: false, code: 'invalid_admission_mode' };
+      if (input.mode !== 'attested' && input.mode !== 'paranoid') return { ok: false, code: 'invalid_admission_mode' };
       return setPolicyField(cur, 'mode', input.mode, { mode: input.mode });
     }
 
