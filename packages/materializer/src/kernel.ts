@@ -351,6 +351,14 @@ const ARCHIVE_PAGE_BYTES = 1024 * 1024
 
 /** Folded ops between fold checkpoints (TopicKernelOptions.fold.checkpoint). */
 const FOLD_CHECKPOINT = 1024
+/**
+ * Suffix snapshots are kept every `snapshotInterval` ops within this many ops of the tip; older
+ * ones thin out exponentially (spacing doubles with each doubling of the distance), so a suffix of
+ * S ops holds O(log S) rollback snapshots and the CAS state they pin, folded or not.
+ */
+const DENSE_SNAPSHOT_WINDOW = 128
+/** Fold checkpoints kept at full density (the newest ones); older ones thin out exponentially. */
+const DENSE_CHECKPOINTS = 2
 const CHECKPOINT_TAG = 'chronolog-fold-checkpoint/v1'
 
 /** Canonical order key of one op. */
@@ -517,6 +525,14 @@ class SeenSet {
     for (let i = length; i < this.keys.length; i++) touched.add(seenBucketOf(this.keys[i]!))
     for (const b of touched) out[b] = put(b, this.#bucketBytes(b, length))
     return out
+  }
+
+  /**
+   * Bucket node hashes this set relies on being stored: its base buckets (loaded lazily) and the
+   * buckets `commitDurable` will not write again. GC must keep them.
+   */
+  heldHashes(): string[] {
+    return [...new Set([...(this.#baseHashes ?? []), ...this.#durable])].filter(h => typeof h === 'string')
   }
 
   /** Root over the base plus the first `length` live keys, staging changed bucket nodes (putSync). Tracked sets only. */
@@ -1224,6 +1240,8 @@ export class TopicKernel {
   #archivePages: ArchivePage[] = []
   /** Page hashes of the last durable archive commit (what a persisted cache names). */
   #committedPages: string[] = []
+  /** Fold checkpoint hashes of the last durable commit (a persisted cache may name a since-thinned one). */
+  #committedCheckpoints: string[] = []
   #foldHigh = 0
   #foldKeep = 0
   #foldCheckpoint = FOLD_CHECKPOINT
@@ -1366,6 +1384,7 @@ export class TopicKernel {
     const root = await this.#seen.commitDurable(this.cas, partition, length)
     await this.#commitArchive()
     await this.#commitCheckpoints(partition)
+    this.#committedCheckpoints = this.#checkpoints.flatMap(cp => cp.hash === null ? [] : [cp.hash])
     if (this.#committedSeenLength === length) this.#seenRootCache = { length, root }
     return root
   }
@@ -1516,8 +1535,24 @@ export class TopicKernel {
   gcRoots(): Set<string> {
     const roots = new Set<string>(this.#historicalReducerRoots)
     if (this.#seenRootCache !== null) roots.add(this.#seenRootCache.root)
+    // The idempotency buckets the set will not store again (`commitDurable` skips them), whether
+    // or not a root naming them is cached right now.
+    for (const hash of this.#seen.heldHashes()) roots.add(hash)
     extractCasHashes(this.#topics, roots)
     for (const snap of this.#snapshots.values()) extractCasHashes(snap.topics, roots)
+    return roots
+  }
+
+  /**
+   * CAS roots of the committed state alone: current topics, the committed idempotency root and
+   * the `$reducers` code activated in the replay window. This is everything an importer of
+   * `exportMaterializedCache({ suffix: false })` needs (snapshot bundles ship its closure), so a
+   * bundle's size tracks the state, never the retained rollback snapshots or history length.
+   */
+  exportRoots(): Set<string> {
+    const roots = new Set<string>(this.#historicalReducerRoots)
+    roots.add(this.seenOpsRoot)
+    extractCasHashes(this.#topics, roots)
     return roots
   }
 
@@ -1527,7 +1562,7 @@ export class TopicKernel {
    */
   archiveRoots(): string[] {
     // Pages of the last durable commit too: a persisted cache may still name a since-grown page.
-    const roots = new Set([...this.#committedPages, ...this.#pageArchive().map(page => page.hash)])
+    const roots = new Set([...this.#committedPages, ...this.#committedCheckpoints, ...this.#pageArchive().map(page => page.hash)])
     for (const cp of this.#checkpoints) {
       if (cp.hash !== null) roots.add(cp.hash)
       if (cp.snapshot !== null) extractCasHashes(cp.snapshot.topics, roots)
@@ -1681,6 +1716,7 @@ export class TopicKernel {
         })
       }
     }
+    this.#thinCheckpoints()
     const last = this.#order[k - 1]!
     this.#foldedLast = { authorTimestampMs: operationOrderOf(last).authorTimestampMs, author: operationOrderOf(last).author, opId: last.opId }
     this.#frontierOrderLength += k
@@ -1690,6 +1726,49 @@ export class TopicKernel {
     for (const [idx, snap] of this.#snapshots) if (idx >= k) snapshots.set(idx - k, { ...snap, orderLength: idx - k })
     this.#snapshots = snapshots
     if (this.#stuckIndex >= 0) this.#stuckIndex -= k
+  }
+
+  /**
+   * Keep the newest fold checkpoints and thin older ones exponentially: checkpoint n (its archive
+   * position in checkpoint intervals) of age a >= DENSE_CHECKPOINTS behind the newest survives
+   * while n is a multiple of 2^floor(log2 a), so H folded ops keep O(log H) checkpoints and the
+   * CAS state they pin. A late op older than a dropped checkpoint rewinds to an earlier one (or,
+   * before the first, replays every held op): slower, never different.
+   */
+  #thinCheckpoints(): void {
+    const cps = this.#checkpoints
+    if (cps.length <= DENSE_CHECKPOINTS) return
+    const ordinal = (cp: FoldCheckpoint): number => Math.floor(cp.pos / this.#foldCheckpoint)
+    const newest = ordinal(cps.at(-1)!)
+    this.#checkpoints = cps.filter((cp, i) => {
+      if (i >= cps.length - DENSE_CHECKPOINTS) return true
+      const age = newest - ordinal(cp)
+      if (age < DENSE_CHECKPOINTS) return true
+      return ordinal(cp) % 2 ** Math.floor(Math.log2(age)) === 0
+    })
+  }
+
+  /**
+   * Whether suffix snapshot `idx` stays as a rollback point with the suffix at `tip` ops: the
+   * base (`first`), the tip, every snapshot within DENSE_SNAPSHOT_WINDOW ops of the tip, the
+   * positions a fold checkpoint is taken at, and older ones at a spacing that doubles with their
+   * distance from the tip. Positions are archive positions (stable across folds), so the kept set
+   * only ever shrinks as the tip moves on.
+   */
+  #keepSnapshot(idx: number, tip: number, first: number, base: number): boolean {
+    if (idx === first || idx >= tip - DENSE_SNAPSHOT_WINDOW) return true
+    const pos = base + idx
+    if (this.#foldHigh > 0 && pos % this.#foldCheckpoint === 0) return true
+    const spacing = this.#snapshotInterval * 2 ** (Math.floor(Math.log2((tip - idx) / DENSE_SNAPSHOT_WINDOW)) + 1)
+    return pos % spacing === 0
+  }
+
+  /** Drop the suffix snapshots `#keepSnapshot` does not keep (`base`: archive length the indexes start at). */
+  #thinSnapshots(snapshots: Map<number, KernelSnapshot>, tip: number, base: number): void {
+    if (snapshots.size <= DENSE_SNAPSHOT_WINDOW / this.#snapshotInterval + 2) return
+    let first = Number.POSITIVE_INFINITY
+    for (const idx of snapshots.keys()) if (idx < first) first = idx
+    for (const idx of [...snapshots.keys()]) if (!this.#keepSnapshot(idx, tip, first, base)) snapshots.delete(idx)
   }
 
   /**
@@ -1985,8 +2064,11 @@ export class TopicKernel {
     // on an otherwise idle pass, so a full replay's long suffix folds on the next materialize) into the frontier.
     let folded = 0
     if (missingAt === null && !this.#logsDirty && this.#foldHigh > 0 && this.#order.length > this.#foldHigh) {
-      const k = Math.floor(Math.min(diff, this.#order.length - this.#foldKeep) / this.#snapshotInterval) * this.#snapshotInterval
-      if (k > 0 && this.#snapshots.has(k)) {
+      // The latest interval-aligned snapshot at or below the bound (older snapshots are thinned).
+      const bound = Math.min(diff, this.#order.length - this.#foldKeep)
+      let k = 0
+      for (const idx of this.#snapshots.keys()) if (idx > k && idx <= bound && idx % this.#snapshotInterval === 0) k = idx
+      if (k > 0) {
         this.#foldPrefix(k)
         this.#sortedInputs.dropPrefix(k)
         folded = k
@@ -2152,6 +2234,7 @@ export class TopicKernel {
         }
         nextSnapshots.set(nextOrder.length, this.#captureSnapshotFrom(work, nextOrder.length))
       }
+      this.#thinSnapshots(nextSnapshots, nextOrder.length, unfold?.cp.pos ?? this.#archive.length)
       await this.cas.flushBatch()
       // Atomically commit all derived state once replay and CAS flush succeed so concurrent
       // readers never observe a rewound or partially materialized kernel.

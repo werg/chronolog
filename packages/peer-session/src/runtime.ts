@@ -30,6 +30,14 @@ export interface CreateApplicationSessionOptions<D extends ApplicationDefinition
    * Local only; never changes state or digests.
    */
   readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number; readonly pack?: number }
+  /**
+   * Automatic local CAS garbage collection (default on): once the CAS has written `afterBytes`
+   * (default 32 MiB, or the live node count x 4 KiB when larger) since the last collection, the
+   * session runs `collectGarbage()` right after persisting its local cache, so superseded state
+   * pages (every op writes new SQLite pages) do not pile up in the store between explicit
+   * collections. `false` leaves collection to the caller.
+   */
+  readonly autoGc?: false | { readonly afterBytes?: number }
   /** Optional read-only untrusted HTTP CAS mirror URLs (GET <mirror>/cas/sha256-<hex>). */
   readonly casMirrors?: readonly string[]
 }

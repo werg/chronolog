@@ -116,6 +116,12 @@ export class ContentAddressedStore {
   /** Open staged batches (kernels replaying concurrently on one store each hold one). */
   #batchDepth = 0
   #gcInProgress = false
+  #bytesWritten = 0
+  /**
+   * Hashes written since the last collection began (`collectGarbage({ spareRecent })` keeps them);
+   * null until `trackRecentWrites()`, so a store nobody collects that way records nothing.
+   */
+  #recent: Set<string> | null = null
   /**
    * True when the persisted index is partial (`markPartial`: a warm open that did not list the
    * store's CAS keys). Lookups then fall through to the store; whatever needs every persisted
@@ -166,6 +172,12 @@ export class ContentAddressedStore {
 
   /** Bytes currently held by the in-memory read cache. */
   get cacheBytes(): number { return this.#cacheBytes }
+
+  /** Record written hashes from now on, for `collectGarbage({ spareRecent: true })`. Idempotent. */
+  trackRecentWrites(): void { this.#recent ??= new Set() }
+
+  /** Encoded bytes this instance has written to its store (a monotonic counter; GC never lowers it). */
+  get bytesWritten(): number { return this.#bytesWritten }
 
   #touchCache(hash: string, encoded: Uint8Array, node: CasNode | null, partition: CasPartition): void {
     const existing = this.#cache.get(hash)
@@ -300,6 +312,8 @@ export class ContentAddressedStore {
       for (let i = 0; i < entries.length; i += 128) {
         await writeBytesMany(this.#store, entries.slice(i, i + 128), { durability: 'relaxed' })
       }
+      for (const entry of entries) this.#bytesWritten += entry.value.byteLength
+      for (const [hash] of items) this.#recent?.add(hash)
     } catch (error) {
       this.rollbackBatch()
       throw error
@@ -340,10 +354,12 @@ export class ContentAddressedStore {
     const hash = hashCasNode(encoded)
     if (!this.#known.get(hash)?.has(partition)) {
       await this.#store.put(this.#key(partition, hash), encoded, { durability: 'relaxed' })
+      this.#bytesWritten += encoded.byteLength
       const parts = this.#known.get(hash) ?? new Set<CasPartition>()
       parts.add(partition)
       this.#known.set(hash, parts)
     }
+    this.#recent?.add(hash)
     if (options.cache !== false) this.#touchCache(hash, encoded, { bytes: bytes.slice(), links: [...new Set(links)].sort() }, partition)
     return hash
   }
@@ -366,10 +382,12 @@ export class ContentAddressedStore {
     if (hashCasNode(encoded) !== expectedHash) throw new Error('CAS_HASH_MISMATCH')
     if (!this.#known.get(expectedHash)?.has(partition)) {
       await this.#store.put(this.#key(partition, expectedHash), encoded, { durability: 'relaxed' })
+      this.#bytesWritten += encoded.byteLength
       const parts = this.#known.get(expectedHash) ?? new Set<CasPartition>()
       parts.add(partition)
       this.#known.set(expectedHash, parts)
     }
+    this.#recent?.add(expectedHash)
     if (options.cache !== false) this.#touchCache(expectedHash, encoded, { bytes: bytes.slice(), links: [...new Set(links)].sort() }, partition)
   }
 
@@ -382,6 +400,8 @@ export class ContentAddressedStore {
     const node = decodeCasNode(encoded)
     if (!equalBytes(encodeCasNode(node.bytes, node.links), encoded)) throw new Error('CAS_NODE_NOT_CANONICAL')
     await this.#store.put(this.#key(partition, expectedHash), encoded, { durability: 'relaxed' })
+    this.#bytesWritten += encoded.byteLength
+    this.#recent?.add(expectedHash)
     const parts = this.#known.get(expectedHash) ?? new Set<CasPartition>()
     parts.add(partition)
     this.#known.set(expectedHash, parts)
@@ -418,6 +438,8 @@ export class ContentAddressedStore {
     for (let i = 0; i < toWrite.length; i += 128) {
       await writeBytesMany(this.#store, toWrite.slice(i, i + 128), { durability: 'relaxed' })
     }
+    for (const entry of toWrite) this.#bytesWritten += entry.value.byteLength
+    for (const meta of stagedMeta) this.#recent?.add(meta.hash)
     for (const meta of stagedMeta) {
       const parts = this.#known.get(meta.hash) ?? new Set<CasPartition>()
       parts.add(meta.partition)
@@ -701,11 +723,19 @@ export class ContentAddressedStore {
     return deleted
   }
 
-  /** Exact local mark-and-sweep GC preserving everything reachable from rootHashes + pinned roots, deleting in yielding batches. */
-  async collectGarbage(rootHashes: Iterable<string>): Promise<{ readonly kept: number; readonly deleted: number }> {
+  /**
+   * Exact local mark-and-sweep GC preserving everything reachable from rootHashes + pinned roots,
+   * deleting in yielding batches. Nodes written while it runs are never deleted. `spareRecent`
+   * also keeps every node written since the previous collection began (a grace period of one
+   * collection interval for nodes put before the state that references them commits: pulled
+   * dependencies of a pending op, a package or key tree about to be named by an op).
+   */
+  async collectGarbage(rootHashes: Iterable<string>, options: { readonly spareRecent?: boolean } = {}): Promise<{ readonly kept: number; readonly deleted: number }> {
     if (this.#inBatch) throw new Error('CAS_GC_DURING_BATCH')
     if (this.#gcInProgress) throw new Error('CAS_GC_ALREADY_ACTIVE')
     this.#gcInProgress = true
+    const spared = options.spareRecent === true && this.#recent !== null ? this.#recent : new Set<string>()
+    if (this.#recent !== null) this.#recent = new Set()
     try {
       await this.indexAll()
       const allRoots = new Set<string>(this.#pinned)
@@ -713,14 +743,14 @@ export class ContentAddressedStore {
       const keep = await this.reachable(allRoots)
       const toDelete: { readonly key: string; readonly hash: string; readonly partition: CasPartition }[] = []
       for (const [hash, partitions] of [...this.#known.entries()]) {
-        if (keep.has(hash) || this.#pinned.has(hash)) continue
+        if (keep.has(hash) || this.#pinned.has(hash) || spared.has(hash) || this.#recent?.has(hash) === true) continue
         for (const partition of partitions) {
           toDelete.push({ key: this.#key(partition, hash), hash, partition })
         }
       }
       let deleted = 0
       for (let i = 0; i < toDelete.length; i += 32) {
-        const batch = toDelete.slice(i, i + 32).filter(item => !this.#pinned.has(item.hash) && !this.#staged.has(item.hash))
+        const batch = toDelete.slice(i, i + 32).filter(item => !this.#pinned.has(item.hash) && !this.#staged.has(item.hash) && this.#recent?.has(item.hash) !== true)
         if (batch.length > 0) {
           await deleteBytesMany(this.#store, batch.map(b => b.key), { durability: 'relaxed' })
           for (const item of batch) {

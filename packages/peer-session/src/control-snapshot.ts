@@ -126,7 +126,7 @@ export class ControlSnapshots {
     if (total < Math.max(1, options.minOps ?? 1)) return null
     const seen = await control.commitSeenOpsRoot()
     const cache = control.exportMaterializedCache({ suffix: false })
-    const roots = options.includeReachableCas === false ? new Set([seen]) : new Set([...control.gcRoots(), seen])
+    const roots = options.includeReachableCas === false ? new Set([seen]) : new Set([...control.exportRoots(), seen])
     const casNodes = (await this.#o.content.exportReachable(roots)).filter(node => node.partition === 'public')
     return encodeSnapshotBundle({
       logId: this.#o.logId,

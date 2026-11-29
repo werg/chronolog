@@ -159,6 +159,37 @@ count the calls. Three host-side reductions:
 - **Counters exported.** `perfCounters()` / `resetPerfCounters()` are exported from
   `@chronolog/peer-session` for hosts to emit (read them in the session's Worker).
 
+## Bounded rollback state and snapshot size
+
+A long-lived replica used to export far more than a restarted one: `exportMaterializedSnapshot`
+shipped the CAS closure of `kernel.gcRoots()`, which includes every retained rollback snapshot
+(one per 16 suffix ops), each pinning the SQLite pages of a superseded state. Now:
+
+- **Bundles carry the state alone** (`TopicKernel.exportRoots()`: current topics, the committed
+  idempotency root, `$reducers` code). A long-lived replica's bundle is byte-for-byte the size of a
+  restarted one's. What still grows with history is the covered-op lists (op ids, envelope
+  digests, idempotency keys: about 0.2 KB per op).
+- **Rollback snapshots are O(log suffix)**: dense within 128 ops of the tip, then thinned with a
+  spacing that doubles with the distance (kept positions are archive positions, so the set only
+  shrinks). Fold checkpoints keep the newest two and thin older ones exponentially. A late op
+  older than a dropped point rewinds to an earlier one (or replays everything): slower, never
+  different.
+- **Automatic CAS GC** (`autoGc`, default on): after 32 MiB of CAS writes (or the live node
+  count x 4 KiB when larger) the session collects right after persisting its cache, sparing
+  nodes written since the previous collection (dependencies pulled for a pending op). GC also
+  keeps the idempotency buckets the seen set will not store again; before, an explicit
+  `collectGarbage()` could delete them and later bundles and caches missed them.
+
+Measured (Node 22, private log, SQL reducer; scratch harnesses mirroring Tendriller's scale run):
+
+| scenario | before | after |
+|---|---|---|
+| 4 authors interleaved, FTS5 notes, 5,000 ops: bundle (restart: 5.20 MB) | 7.59 MB (9.67 MB at 4,000) | 5.20 MB |
+| 1 author, 50-key kv, 3,000 ops: bundle (restart: 0.69 MB) | 1.27 MB | 0.69 MB |
+| same FTS5 run, store before an explicit GC, 1k / 3k / 5k ops | 104 / 125 / 137 MB | 72 / 54 / 62 MB (auto GC) |
+| kernel, 3,000-op unfolded suffix: retained rollback states | 188 | 26 (test bound 40) |
+| kernel, 3,000 folded ops, checkpoint every 64: kept checkpoints | 45 | 6 (test bound 15) |
+
 ## Kernel lifetime
 
 `TopicKernel.dispose()` releases the kernel's QuickJS runtimes, snapshots, logs and caches; it is

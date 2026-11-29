@@ -45,6 +45,9 @@ import { DEFAULT_KEY_GROUP } from './key-store.js'
 import type { KeysPolicy } from './genesis.js'
 import { decodeFactHeads, FACT_HEADS_KEY, FactStore } from './fact-store.js'
 import { FACT_PACK_OPS, FACT_PACKS_KEY } from './fact-packs.js'
+
+/** `autoGc` default: CAS bytes written between automatic collections. */
+const AUTO_GC_BYTES = 32 * 1024 * 1024
 import { prewarmReducerSignatures } from './signature-prewarm.js'
 import { KeyGroups, opFields, type EffectiveKeysPolicy } from './key-groups.js'
 import { keyedMapGet } from './keyed-map.js'
@@ -157,6 +160,14 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
    * Local only; never changes state or digests.
    */
   readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number; readonly pack?: number }
+  /**
+   * Automatic local CAS garbage collection (default on): once the CAS has written `afterBytes`
+   * (default 32 MiB, or the live node count x 4 KiB when larger) since the last collection, the
+   * session runs `collectGarbage()` right after persisting its local cache, so superseded state
+   * pages (every op writes new SQLite pages) do not pile up in the store between explicit
+   * collections. `false` leaves collection to the caller.
+   */
+  readonly autoGc?: false | { readonly afterBytes?: number }
   /** Optional read-only untrusted HTTP CAS mirror URLs (GET <mirror>/cas/sha256-<hex>). */
   readonly casMirrors?: readonly string[]
   readonly release: () => void | Promise<void>
@@ -199,6 +210,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   readonly #release: () => void | Promise<void>
   readonly #blindHostMode: boolean
   readonly #snapshotBootstrap: boolean
+  /** Automatic CAS GC (`autoGc`): bytes written that trigger a collection, or null when off. */
+  readonly #autoGcBytes: number | null
+  /** `cas.bytesWritten` at the last collection, and the live node count it kept. */
+  #gcMark = { written: 0, kept: 0 }
 
   readonly #facts: FactStore
   readonly #keyGroups: KeyGroups
@@ -258,6 +273,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     this.#release = options.release
     this.#blindHostMode = options.blindHostMode ?? false
     this.#snapshotBootstrap = options.snapshotBootstrap ?? true
+    this.#autoGcBytes = options.autoGc === false ? null : Math.max(1, options.autoGc?.afterBytes ?? AUTO_GC_BYTES)
+    if (this.#autoGcBytes !== null) cas.trackRecentWrites()
     this.#visibilityCleanup = onPageHidden(() => { void this.flushMaterializedCache().catch(() => undefined) })
     const sandboxOptions: QuickJsSandboxOptions = {
       ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
@@ -1003,6 +1020,31 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     await this.#facts.storeUnpacked()
     await this.#snapshots.persistLocal(this.#lastLocalRevision.digest)
     await this.#packFolded()
+    await this.#autoCollect()
+  }
+
+  /**
+   * `autoGc`: collect once the CAS wrote more than the threshold (or the live set's size at the
+   * last collection, at 4 KiB a node) since the last one, so the store holds O(live state) CAS
+   * whatever the op count. Runs inside `#serial` right after the cache persisted, so the persisted
+   * cache names exactly the state the GC roots keep.
+   */
+  async #autoCollect(): Promise<void> {
+    if (this.#autoGcBytes === null || this.#closed) return
+    const since = this.cas.bytesWritten - this.#gcMark.written
+    if (since < Math.max(this.#autoGcBytes, this.#gcMark.kept * 4096)) return
+    // Nodes written since the last collection are spared (pulled dependencies of a pending op, a
+    // package or key tree an op is about to name): they are collected next time if still unused.
+    try { await this.#collectNow({ spareRecent: true }) } catch { /* best effort: an explicit collection may be running */ }
+  }
+
+  async #collectNow(options: { readonly spareRecent?: boolean } = {}): Promise<{ readonly kept: number; readonly deleted: number }> {
+    const roots = new Set<string>([...standardModuleHashes(), ...this.#facts.packHashes])
+    for (const kernel of this.#kernels.all()) for (const r of [...kernel.gcRoots(), ...kernel.archiveRoots()]) roots.add(r)
+    const written = this.cas.bytesWritten
+    const result = await this.cas.collectGarbage(roots, options)
+    this.#gcMark = { written, kept: result.kept }
+    return result
   }
 
   /** False while packed ops are inputs again (`#rematerializeNow`): packing waits. */
@@ -2057,9 +2099,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     await this.#flushPendingMaterialization()
     return this.#serial(async () => {
       if (this.#materializeDirty) await this.#rematerialize()
-      const roots = new Set<string>([...standardModuleHashes(), ...this.#facts.packHashes])
-      for (const kernel of this.#kernels.all()) for (const r of [...kernel.gcRoots(), ...kernel.archiveRoots()]) roots.add(r)
-      return this.cas.collectGarbage(roots)
+      return this.#collectNow()
     })
   }
 

@@ -601,7 +601,7 @@ export class SessionSnapshots {
       const main = kernel.exportMaterializedCache({ suffix: false })
       if (main.stateRoot === payload.stateRoot && main.historyDigest === payload.historyDigest && main.frontierOpIds.length === covered.size && main.frontierOpIds.every(id => covered.has(id))) {
         await kernel.commitSeenOpsRoot()
-        this.#attested = { key, cache: kernel.exportMaterializedCache({ suffix: false }), roots: kernel.gcRoots(), partitions: kernel.partitionRoots() }
+        this.#attested = { key, cache: kernel.exportMaterializedCache({ suffix: false }), roots: kernel.exportRoots(), partitions: kernel.partitionRoots() }
       } else {
         const all = this.#o.facts.kernelInputs(this.#o.blindHostMode)
         const inputs: KernelOperationInput[] = []
@@ -618,7 +618,7 @@ export class SessionSnapshots {
           const seen = await temp.commitSeenOpsRoot()
           const rev = temp.revision('local')
           if (rev.stateRoot !== payload.stateRoot || rev.historyDigest !== payload.historyDigest || seen !== payload.seenOpsRoot) return null
-          this.#attested = { key, cache: temp.exportMaterializedCache({ suffix: false }), roots: temp.gcRoots(), partitions: temp.partitionRoots() }
+          this.#attested = { key, cache: temp.exportMaterializedCache({ suffix: false }), roots: temp.exportRoots(), partitions: temp.partitionRoots() }
         } finally {
           temp.dispose()
         }
@@ -644,7 +644,9 @@ export class SessionSnapshots {
     const kernel = this.#o.kernel()
     await kernel.commitSeenOpsRoot()
     const cache = kernel.exportMaterializedCache({ suffix: false })
-    const roots = kernel.gcRoots()
+    // The state's own closure, never the kernel's rollback snapshots (gcRoots): a bundle's size
+    // tracks the state, not how long this replica has been running.
+    const roots = kernel.exportRoots()
     roots.add(cache.seenOpsRoot)
     return { cache, roots, partitions: kernel.partitionRoots(), evidence: [] }
   }

@@ -207,8 +207,64 @@ describe('TopicKernel suffix folding', () => {
     expect(restores).toBeGreaterThan(0)
     // Some rewinds went to a checkpoint restored from CAS (not held in memory).
     expect(perfCounters()['kernel.unfold.stored'] ?? 0).toBeGreaterThan(0)
-    // Only a late op before the first checkpoint replays everything.
-    expect(fullReplays).toBeLessThan(unfolds)
+    // Only a late op older than every kept checkpoint replays everything. Old checkpoints thin out
+    // exponentially (O(log) kept), so such an op is deep in history (late ops land at uniformly
+    // random depths here; without thinning 14 of 38 replayed everything).
+    expect(fullReplays).toBeLessThan(2 * unfolds)
+  }, 180_000)
+
+  it('keeps O(log) rollback snapshots and fold checkpoints over a long history; late ops still replay exactly', async () => {
+    // Every state names a distinct 64-hex value (a CAS-hash-shaped string), so the CAS roots a
+    // kernel retains (gcRoots, archiveRoots) count the distinct states its snapshots pin.
+    const COUNTER = `export default { reduce(s) {
+      const n = ((s && s.n) || 0) + 1;
+      return { ok: true, state: { n, h: n.toString(16).padStart(64, '0') } };
+    } };`
+    const pinned = (roots: Iterable<string>): number => [...roots].filter(r => r.startsWith('0000000000')).length
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const module = `cas:sha256-${await cas.put(utf8(COUNTER), [], 'public')}`
+    const genesis = genesisOf(module)
+    const logId = new TopicKernel({ genesis, cas }).logId
+    let a = 4242
+    const rand = (): number => { a = (a * 1103515245 + 12345) % 2147483648; return a / 2147483648 }
+    const ops = Array.from({ length: 3000 }, (_, i) => makeOp(logId, i, AUTHORS[i % 2]!, `op-${i}`, BigInt(10_000 + i * 10), {}))
+    const unfolded = new TopicKernel({ genesis, cas })
+    const folding = new TopicKernel({ genesis, cas, fold: { high: 256, keep: 64, checkpoint: 64 } })
+    for (let n = 30; n <= ops.length; n += 30) {
+      await unfolded.materialize(ops.slice(0, n))
+      await folding.materialize(ops.slice(0, n))
+    }
+    // Without folding the suffix is all 3,000 ops: 187 snapshots at one per 16 ops before thinning.
+    expect(pinned(unfolded.gcRoots())).toBeLessThanOrEqual(40)
+    expect(folding.archivedCount).toBeGreaterThan(2_500)
+    await folding.commitSeenOpsRoot()
+    // 45 checkpoints (one per 64 folded ops) before thinning.
+    expect(folding.exportMaterializedCache().checkpoints?.length ?? 0).toBeLessThanOrEqual(2 * Math.log2(3000 / 64) + 4)
+    expect(pinned([...folding.gcRoots(), ...folding.archiveRoots()])).toBeLessThanOrEqual(40)
+
+    // Late ops at random depths rewind to a kept snapshot or checkpoint (or replay everything):
+    // identical to a fresh full replay.
+    const held = [...ops]
+    let k = folding
+    for (let i = 0; i < 12; i++) {
+      held.push(makeOp(logId, 5_000 + i, AUTHORS[1]!, `late-${i}`, BigInt(10_000 + Math.floor(rand() * 3000) * 10 + 5), {}))
+      await unfolded.materialize(held)
+      try {
+        await k.materialize(held)
+      } catch (error) {
+        expect((error as Error).message).toBe('KERNEL_FRONTIER_REWIND')
+        k.dispose()
+        k = new TopicKernel({ genesis, cas, fold: { high: 256, keep: 64, checkpoint: 64 } })
+        await k.materialize(held)
+      }
+      const reference = new TopicKernel({ genesis, cas })
+      await reference.materialize(held)
+      expect(observe(unfolded)).toEqual(observe(reference))
+      expect(observe(k)).toEqual(observe(reference))
+      reference.dispose()
+    }
+    k.dispose()
+    unfolded.dispose()
   }, 180_000)
 
   it('a folded op leaving the eligible set rewinds to a checkpoint before it', async () => {
