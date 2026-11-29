@@ -36,6 +36,14 @@ import {
 } from '@chronolog/authority'
 import {
   STANDARD_MODULE_SOURCES,
+  allExecutionView,
+  executionAuthorHead,
+  executionHandle,
+  executionReceipt,
+  executionTopicHead,
+  executionValue,
+  executionView,
+  hydrateExecutionRead,
   computeStateRoot,
   createReplayCheckpoint,
   collectReducerModuleImports,
@@ -1409,7 +1417,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         this.#facts.emit()
         void this.#scheduleMaterialize().catch(() => undefined)
       }
-      return new ApplicationOperation(authored.opId, authored.operationId, this)
+      return new ApplicationOperation(authored.opId, authored.operationId, this, this.#facts.lookup(authored.opId) !== null)
     })
     if (input.awaitMaterialized === true) await this.#flushPendingMaterialization()
     return op
@@ -1490,12 +1498,14 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return description
   }
 
-  opOutcome(opId: string): 'accepted' | 'rejected' | null {
-    return this.#kernel.opOutcome(opId)
+  opOutcome(opId: string): Promise<'accepted' | 'rejected' | null> {
+    const view = allExecutionView(this.#kernel.executionState)
+    return hydrateExecutionRead(this.cas, () => executionReceipt(this.cas, view, opId)?.outcome ?? null)
   }
 
-  topicLastOpId(topic: string): string | null {
-    return this.#kernel.topicLastOpId(topic)
+  topicLastOpId(topic: string): Promise<string | null> {
+    const view = allExecutionView(this.#kernel.executionState)
+    return hydrateExecutionRead(this.cas, () => executionTopicHead(this.cas, view, topic))
   }
 
   /**
@@ -1503,8 +1513,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * an `author_last_op` assumption: `publicOnly` for a public op on a private log, else the view of
    * an encrypted op of key group `group` (default 'default').
    */
-  authorLastOpId(author?: string, options: { readonly publicOnly?: boolean; readonly group?: string } = {}): string | null {
-    return this.#kernel.authorLastOpId(author ?? this.identity.publicKey, options)
+  authorLastOpId(author?: string, options: { readonly publicOnly?: boolean; readonly group?: string } = {}): Promise<string | null> {
+    const partition = options.publicOnly === true || !this.genesis.privateLog ? 'public' : options.group ?? DEFAULT_KEY_GROUP
+    const view = executionView(this.#kernel.executionState, partition, this.genesis.privateLog)
+    return hydrateExecutionRead(this.cas, () => executionAuthorHead(this.cas, view, author ?? this.identity.publicKey)?.opId ?? null)
   }
 
   /**
@@ -1861,7 +1873,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     for (const input of await this.#sourceHistory()) {
       const id = bytesToHex(input.opId)
       if (requested !== null && !requested.has(id)) continue
-      if (this.#kernel.opOutcome(id) !== 'accepted') continue
+      if (await this.opOutcome(id) !== 'accepted') continue
       if (bytesToHex(input.core.logId) !== this.logId || input.core.importedFrom !== undefined) continue
       if (options.includeControl !== true) {
         if (input.core.updates.some(u => isControlTopic(u.topic))) continue
@@ -1907,8 +1919,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       ...opFields(options), operationId: options.operationId ?? `cherry-pick:${bytesToHex(original.opId)}`,
       visibility: original.core.visibility, updates: original.core.updates, importedFrom: signed, awaitMaterialized: true,
       assumptions: { checks: [
-        { kind: 'topic_revision', topic: '$admission', lastOpId: this.#kernel.topicLastOpId('$admission') },
-        { kind: 'topic_revision', topic: '$branches', lastOpId: this.#kernel.topicLastOpId('$branches') },
+        { kind: 'topic_revision', topic: '$admission', lastOpId: await this.topicLastOpId('$admission') },
+        { kind: 'topic_revision', topic: '$branches', lastOpId: await this.topicLastOpId('$branches') },
       ] },
     })
   }
@@ -1928,8 +1940,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       ...opFields(options), visibility, updates: [], historyInclusion: inclusion, awaitMaterialized: true,
       ...(visibility === 'encrypted' ? { keyGroup: [...groups][0]! } : {}),
       assumptions: { checks: [
-        { kind: 'topic_revision', topic: '$admission', lastOpId: this.#kernel.topicLastOpId('$admission') },
-        { kind: 'topic_revision', topic: '$branches', lastOpId: this.#kernel.topicLastOpId('$branches') },
+        { kind: 'topic_revision', topic: '$admission', lastOpId: await this.topicLastOpId('$admission') },
+        { kind: 'topic_revision', topic: '$branches', lastOpId: await this.topicLastOpId('$branches') },
       ] },
     }
   }
@@ -2034,18 +2046,41 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   // ---- operation inspection & waiting ----
 
-  inspectOperation(idOrOperationId: string): OperationInspection {
+  async inspectOperation(idOrOperationId: string): Promise<OperationInspection> {
     const found = this.#facts.lookup(idOrOperationId)
-    const opIdHex = found?.opId ?? idOrOperationId
+    let opIdHex = found?.opId ?? idOrOperationId
     const core = found?.core ?? null
     // A held op whose envelope stays encrypted until a replay needs it (warm open): the cached
     // order fields and operation id describe it, and it is stored like any other.
     const deferred = core === null ? found?.deferred : undefined
     const stored = core !== null || deferred !== undefined
-    const outcome = this.#kernel.outcomeOf(opIdHex)
+    // A cold receipt is not an absent receipt. Load only its requested state paths, retrying
+    // if materialization changes the revision while those paths are being read.
+    let revision: MaterializedRevision
+    let outcome: ReturnType<TopicKernel['outcomeOf']>
+    do {
+      revision = this.#lastLocalRevision
+      const kernel = this.#kernel
+      outcome = await hydrateExecutionRead(this.cas, () => {
+        opIdHex = found?.opId ?? idOrOperationId
+        const direct = kernel.outcomeOf(opIdHex)
+        if (direct !== undefined || found !== null) return direct
+        const view = allExecutionView(kernel.executionState)
+        for (const visibility of ['public', 'encrypted'] as const) {
+          if (visibility === 'encrypted' && !this.genesis.privateLog) continue
+          const handle = executionHandle(this.logId, visibility, this.identity.publicKey, idOrOperationId)
+          const settled = executionValue(this.cas, view, 'handles', handle)
+          if (typeof settled === 'string') {
+            opIdHex = settled
+            return kernel.outcomeOf(settled)
+          }
+        }
+        return undefined
+      })
+    } while (revision !== this.#lastLocalRevision)
     const materialized: MaterializedOperation | null = outcome === undefined ? null : {
       opId: opIdHex,
-      revision: this.#lastLocalRevision,
+      revision,
       outcome: outcome.outcome,
       rejectionCode: outcome.rejectionCode,
       ...(outcome.rejectionDetail === undefined ? {} : { rejectionDetail: outcome.rejectionDetail }),
@@ -2078,14 +2113,14 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     options: WaitOptions = {},
   ): Promise<OperationInspection> {
     if (fact === 'finalized') this.#finalityGuard('final')
-    const checkDone = (): OperationInspection | null => {
-      const info = this.inspectOperation(id)
+    const checkDone = async (): Promise<OperationInspection | null> => {
+      const info = await this.inspectOperation(id)
       if (fact === 'materialized' && info.materialized !== null) return info
       if (fact === 'retained' && info.retained.length > 0) return info
       if (fact === 'finalized' && info.finalized && info.materialized !== null) return info
       return null
     }
-    const immediate = checkDone()
+    const immediate = await checkDone()
     if (immediate !== null) return immediate
 
     const signal = options.signal === undefined ? this.#lifetime.signal : AbortSignal.any([this.#lifetime.signal, options.signal])
@@ -2096,12 +2131,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   readonly operations = {
-    get: (idOrOperationId: string): ApplicationOperation | null => {
-      const info = this.inspectOperation(idOrOperationId)
-      return info.stored ? new ApplicationOperation(info.opId, info.operationId, this) : null
+    get: async (idOrOperationId: string): Promise<ApplicationOperation | null> => {
+      const info = await this.inspectOperation(idOrOperationId)
+      return info.stored || info.materialized !== null ? new ApplicationOperation(info.opId, info.operationId, this, info.stored) : null
     },
     retry: async (idOrOperationId: string): Promise<ApplicationOperation> => {
-      const existing = this.operations.get(idOrOperationId)
+      const existing = await this.operations.get(idOrOperationId)
       check(existing !== null, 'OPERATION_UNKNOWN')
       this.#facts.emit()
       return existing

@@ -77,7 +77,7 @@ endpoint.addEventListener('message', event => {
         const operation = await session!.command('say', input.text!, { operationId: input.operationId! })
         const facts = await session!.exportFacts()
         const raw = facts.encryptedEnvelopes.at(-1)!
-        return { state: operation.inspect(), intent: { proposalId: operation.id, bytesHex: bytesToHex(raw) } }
+        return { state: await operation.inspect(), intent: { proposalId: operation.id, bytesHex: bytesToHex(raw) } }
       }
       case 'publish': {
         const operation = await session!.command('say', input.text!, { operationId: input.operationId! })
@@ -87,7 +87,7 @@ endpoint.addEventListener('message', event => {
         const raw = facts.encryptedEnvelopes.at(-1)!
         return { materialized, intent: { proposalId: operation.id, bytesHex: bytesToHex(raw) } }
       }
-      case 'retained': { await link!.synchronize(); return session!.operations.get(input.operationId!)!.retained({ signal: AbortSignal.timeout(20_000) }) }
+      case 'retained': { await link!.synchronize(); return (await session!.operations.get(input.operationId!))!.retained({ signal: AbortSignal.timeout(20_000) }) }
       case 'signal': return session!.signals.send('typing', { text: input.text! })
       case 'content': {
         const reference = input.reference!, bytes = new Uint8Array(reference.bytes)

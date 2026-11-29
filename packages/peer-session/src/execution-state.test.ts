@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { MessageChannel } from 'node:worker_threads'
 import { MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationSession } from './session.js'
+import { createApplicationOwner } from './session-owner.js'
+import { connectApplicationOwner } from './worker-application.js'
+import type { ApplicationWorkerEndpoint } from './worker-transport.js'
 
 const REDUCER = `export default {
   reduce(state, tx, ctx) {
@@ -18,7 +22,11 @@ const REDUCER = `export default {
   query(state) { return state; }
 };`
 const sessions: ApplicationSession[] = []
-afterEach(async () => { for (const session of sessions.splice(0).reverse()) await session.close() })
+const owners: ReturnType<typeof createApplicationOwner>[] = []
+afterEach(async () => {
+  for (const owner of owners.splice(0).reverse()) await owner.close()
+  for (const session of sessions.splice(0).reverse()) await session.close()
+})
 
 describe('checkpoint-only session execution', () => {
   it('preserves guards, rejected receipts, idempotency and causal authoring without fetching old operations', async () => {
@@ -46,6 +54,28 @@ describe('checkpoint-only session execution', () => {
     expect(restored.snapshotProvisional).toBe(false)
     expect((await restored.exportFacts()).publicOps).toHaveLength(0)
     expect(restored.revision().stateRoot).toBe(source.revision().stateRoot)
+    expect(await restored.inspectOperation('first')).toMatchObject({
+      opId: accepted.id, operationId: 'first', materialized: { outcome: 'accepted' },
+    })
+    expect(await restored.inspectOperation('refused')).toMatchObject({
+      opId: rejected.id, operationId: 'refused', materialized: { outcome: 'rejected', rejectionCode: 'deliberate' },
+    })
+    expect(await restored.operations.get('first')).toMatchObject({ id: accepted.id, stored: false })
+    expect((await restored.exportFacts()).publicOps).toHaveLength(0)
+
+    const owner = createApplicationOwner(restored)
+    owners.push(owner)
+    const channel = new MessageChannel()
+    owner.attach(channel.port1 as unknown as ApplicationWorkerEndpoint)
+    const remote = await connectApplicationOwner(channel.port2 as unknown as ApplicationWorkerEndpoint, { applicationId: restored.applicationId })
+    try {
+      expect(await remote.operations.get('first')).toMatchObject({ id: accepted.id, stored: false })
+      expect(await remote.operations.retry('first')).toMatchObject({ id: accepted.id, stored: false })
+      const repeat = await remote.submit({ operationId: 'first', updates: [{ topic: 'counter', input: {} }] })
+      expect(repeat).toMatchObject({ id: accepted.id, stored: false })
+      expect(await repeat.inspect()).toMatchObject({ stored: false, materialized: { outcome: 'accepted' } })
+      expect((await restored.exportFacts()).publicOps).toHaveLength(0)
+    } finally { await remote.detach() }
 
     const repeat = await restored.submit({ operationId: 'first', updates: [{ topic: 'counter', input: { changed: true } }], awaitMaterialized: true })
     expect(repeat.id).toBe(accepted.id)

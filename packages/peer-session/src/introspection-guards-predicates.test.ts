@@ -215,9 +215,8 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     const aliceRow = await tx1.readRow('accounts', { id: 'alice' })
     expect(aliceRow?.balance).toBe(100)
     expect(tx1.sqlPreconditions('sql')[0]?.kind).toBe('based_on_row')
-    tx1
-      .requireOwnHistory()
-      .addSqlPostcondition({ sql: 'SELECT SUM(balance) FROM accounts', expect: { firstValue: 150 }, code: 'sql:conservation_violated' })
+    await tx1.requireOwnHistory()
+    tx1.addSqlPostcondition({ sql: 'SELECT SUM(balance) FROM accounts', expect: { firstValue: 150 }, code: 'sql:conservation_violated' })
     const op1 = await tx1.submit({
       updates: [{
         topic: 'sql',
@@ -234,7 +233,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
 
     // 2. Chained sequential requireOwnHistory() on same session immediately succeeds (causal floor keeps timestamp monotonic)
     const tx2 = createGuardedTx(sessA)
-    tx2.requireOwnHistory()
+    await tx2.requireOwnHistory()
     const tagRow = await tx2.readRow('tags', { id: 't1' })
     expect(tagRow?.label).toBe('initial')
     expect(tx2.sqlPreconditions('sql')[0]?.kind).toBe('row_matches')
@@ -284,10 +283,10 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     })
     closes.push(() => sessA2.close())
     // sessA2 only knows up to genesis (authorLastOpId === null), while sessA already authored mig/op1/op2
-    expect(sessA2.authorLastOpId()).toBeNull()
-    expect(sessA.authorLastOpId()).toBe(op2.id)
+    expect(await sessA2.authorLastOpId()).toBeNull()
+    expect(await sessA.authorLastOpId()).toBe(op2.id)
     const forkedTx = createGuardedTx(sessA2)
-    forkedTx.requireOwnHistory()
+    await forkedTx.requireOwnHistory()
     expect(forkedTx.assumptions()).toEqual({ checks: [{ kind: 'author_last_op', lastOpId: null }] })
     const forkedOp = await forkedTx.submit({
       authorTimestampMs: BigInt(Date.now() + 10_000),
@@ -295,8 +294,8 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     })
     await sessA.mergeFacts(await sessA2.exportFacts({ includePrivateCas: true }))
     await sessA2.mergeFacts(await sessA.exportFacts({ includePrivateCas: true }))
-    expect(sessA.opOutcome(forkedOp.id), `A=${sessA.authorLastOpId()} A2=${sessA2.authorLastOpId()} forked=${JSON.stringify(sessA.inspectOperation(forkedOp.id))}`).toBe('rejected')
-    expect(sessA2.opOutcome(forkedOp.id)).toBe('rejected')
+    expect(await sessA.opOutcome(forkedOp.id), `A=${await sessA.authorLastOpId()} A2=${await sessA2.authorLastOpId()} forked=${JSON.stringify(await sessA.inspectOperation(forkedOp.id))}`).toBe('rejected')
+    expect(await sessA2.opOutcome(forkedOp.id)).toBe('rejected')
     expect(sessA.revision('local').stateRoot).toBe(sessA2.revision('local').stateRoot)
   })
 
@@ -503,7 +502,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
       updates: [{ topic: 'notes', input: { action: 'set', key: 'backdated', value: 'excluded' } }],
     })
     expect(sess.admissionStatus(backdated.id)).toBe('excluded')
-    expect(sess.opOutcome(backdated.id)).toBeNull()
+    expect(await sess.opOutcome(backdated.id)).toBeNull()
   })
 
   it('enforces kernel-level fail-closed $admission.authorize, monotonic topic tightening, defineReducer, and zero-side-effect session.simulate()', async () => {

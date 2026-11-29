@@ -247,7 +247,7 @@ describe('Chronolog v2 ApplicationSession (Gate 3)', () => {
     await sessA.mergeFacts(await sessB.exportFacts())
     expect(sessA.revision().stateRoot).toBe(sessB.revision().stateRoot)
     expect((await sessA.query('get', { key: 'offline' })).value).toMatchObject({ value: 'preserved' })
-    expect(sessA.inspectOperation(originalOpId).materialized?.outcome).toBe('accepted')
+    expect((await sessA.inspectOperation(originalOpId)).materialized?.outcome).toBe('accepted')
   })
 
   it('supports public none -> P1 finality bootstrap, checkpoint creation, and checkpoint-plus-suffix revision parity', async () => {

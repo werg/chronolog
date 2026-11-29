@@ -75,17 +75,17 @@ describe('warm open of a private log', () => {
     // Own-op idempotency survives without the op being decoded.
     const again = await reopened.submit({ visibility: 'encrypted', updates: [{ topic: 'counter', input: { v: 0 } }], operationId: 'a-first' })
     expect(again.id).toBe(first.id)
-    expect(reopened.inspectOperation(first.id).materialized?.outcome).toBe('accepted')
+    expect((await reopened.inspectOperation(first.id)).materialized?.outcome).toBe('accepted')
     // Deferral is invisible: held ops are stored, found by op id and (own) operation id, and keep
     // their author, time and operation id, own ops (plaintext held) and peers' ops alike.
-    const own = reopened.inspectOperation('a-first')
+    const own = await reopened.inspectOperation('a-first')
     expect(own).toMatchObject({ opId: first.id, operationId: 'a-first', stored: true, author: a.identity.publicKey, authorTimestampMs: '1000', pending: null })
     expect(own.materialized?.outcome).toBe('accepted')
-    expect(reopened.operations.get('a-first')?.id).toBe(first.id)
+    expect((await reopened.operations.get('a-first'))?.id).toBe(first.id)
     expect((await reopened.operations.retry('a-first')).id).toBe(first.id)
-    const peer = reopened.inspectOperation(peerOp.id)
+    const peer = await reopened.inspectOperation(peerOp.id)
     expect(peer).toMatchObject({ opId: peerOp.id, operationId: peerOp.operationId, stored: true, author: b.identity.publicKey, authorTimestampMs: '1200', visibility: 'encrypted', pending: null })
-    expect(reopened.operations.get(peerOp.id)?.operationId).toBe(peerOp.operationId)
+    expect((await reopened.operations.get(peerOp.id))?.operationId).toBe(peerOp.operationId)
     expect(perfCounters()['envelope.decrypt'] ?? 0).toBe(0)
 
     // An op that sorts before folded history forces a replay: the deferred ops load then.
@@ -198,9 +198,9 @@ describe('warm open reads keys, not history', () => {
 
       // Held means stored: inspection, get and retry describe the unread ops exactly.
       const visibility = privateLog ? 'encrypted' : 'public'
-      expect(reopened.inspectOperation('a-first')).toMatchObject({ opId: first.id, operationId: 'a-first', stored: true, author: a.identity.publicKey, authorTimestampMs: '1000', visibility, pending: null })
-      expect(reopened.inspectOperation(peerOp.id)).toMatchObject({ opId: peerOp.id, operationId: peerOp.operationId, stored: true, author: b.identity.publicKey, authorTimestampMs: '1500', visibility })
-      expect(reopened.operations.get('a-first')?.id).toBe(first.id)
+      expect(await reopened.inspectOperation('a-first')).toMatchObject({ opId: first.id, operationId: 'a-first', stored: true, author: a.identity.publicKey, authorTimestampMs: '1000', visibility, pending: null })
+      expect(await reopened.inspectOperation(peerOp.id)).toMatchObject({ opId: peerOp.id, operationId: peerOp.operationId, stored: true, author: b.identity.publicKey, authorTimestampMs: '1500', visibility })
+      expect((await reopened.operations.get('a-first'))?.id).toBe(first.id)
       expect((await reopened.operations.retry('a-first')).id).toBe(first.id)
       expect((await reopened.submit({ visibility, updates: [{ topic: 'counter', input: { v: 0 } }], operationId: 'a-first' })).id).toBe(first.id)
 

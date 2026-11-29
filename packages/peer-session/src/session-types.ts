@@ -47,8 +47,8 @@ export interface ApplicationReadView {
   readonly revision: MaterializedRevision
   topic(name: string): JsonValue | null
   query(topic: string, input?: JsonValue): Promise<JsonValue>
-  opOutcome?(opId: string): 'accepted' | 'rejected' | null
-  topicLastOpId?(topic: string): string | null
+  opOutcome?(opId: string): Promise<'accepted' | 'rejected' | null>
+  topicLastOpId?(topic: string): Promise<string | null>
   readEvents(options?: ApplicationEventOptions): ApplicationEventBatch
   release(): void
 }

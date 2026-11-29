@@ -320,8 +320,8 @@ describe('Unified CAS, subgraph peer pull, HTTP CAS mirrors, private app code, R
         { ref: unapproved.entries['@rogue/pkg']!.pkgRef, casNodes: unapproved.casNodes },
         { alias: '@rogue/pkg', topics: { bad: {} } },
       )
-      expect(rejInstall.operation.inspect().materialized?.outcome).toBe('rejected')
-      expect(rejInstall.operation.inspect().materialized?.rejectionCode).toBe('mount_approval_required')
+      expect((await rejInstall.operation.inspect()).materialized?.outcome).toBe('rejected')
+      expect((await rejInstall.operation.inspect()).materialized?.rejectionCode).toBe('mount_approval_required')
 
       // Non-admin installs @community/kanban via RegistryClient.installInto -> ACCEPTED via 2 build + 1 audit attestations + mounted Registry proof!
       const installed = await registry.installInto(appUser, {
@@ -330,7 +330,7 @@ describe('Unified CAS, subgraph peer pull, HTTP CAS mirrors, private app code, R
         minBuildAttestations: 2,
         requireAudit: true,
       })
-      expect(installed.operation.inspect().materialized?.outcome).toBe('accepted')
+      expect((await installed.operation.inspect()).materialized?.outcome).toBe('accepted')
 
       await appUser.submit({
         visibility: 'public',

@@ -64,60 +64,85 @@ async function threeWays(fresh: QuickJsSandbox, warm: QuickJsSandbox, input: Red
 }
 
 describe('warm QuickJS images', () => {
-  it('give the same results, fuel boundaries, errors and isolation as a fresh phase 1', async () => {
+  it('give the same healthy results and isolation as a fresh phase 1', async () => {
     const input = await setup()
     const fresh = new QuickJsSandbox({ vmImages: false })
     const warm = new QuickJsSandbox()
-    const c0 = captures()
-    const ok = await threeWays(fresh, warm, input({ payload: { loop: 50_000 } }))
-    expect(ok).toMatchObject({ ok: true, value: { ok: true, state: { calls: 1, leak: 1 } } })
-    expect(captures()).toBeGreaterThan(c0)
+    try {
+      const c0 = captures()
+      const ok = await threeWays(fresh, warm, input({ payload: { loop: 50_000 } }))
+      expect(ok).toMatchObject({ ok: true, value: { ok: true, state: { calls: 1, leak: 1 } } })
+      expect(captures()).toBeGreaterThan(c0)
+    } finally { fresh.dispose(); warm.dispose() }
+  })
 
-    for (const mode of ['throw', 'reject', 'oom', 'deep', 'invalid', 'query']) {
+  it.each(['throw', 'reject', 'oom', 'deep', 'invalid', 'query'])('preserve %s results and isolate the following healthy call', async mode => {
+    const input = await setup()
+    const fresh = new QuickJsSandbox({ vmImages: false })
+    const warm = new QuickJsSandbox()
+    try {
       const res = await threeWays(fresh, warm, input({ payload: { mode, n: 3 } }))
       if (mode === 'oom') expect(res).toMatchObject({ ok: false, code: 'vm:limit' })
       if (mode === 'deep') expect(res).toMatchObject({ ok: false, code: 'vm:stack_exhausted' })
       if (mode === 'throw') expect(res).toMatchObject({ ok: false, code: 'reducer:crash', detail: 'boom 1' })
       if (mode === 'reject') expect(res).toMatchObject({ ok: true, value: { ok: false, code: 'nope', detail: 'detail 1' } })
       if (mode === 'query') expect(res).toMatchObject({ ok: true, value: { ok: true, state: { state: 7, n: 3 } } })
-    }
+      expect(await threeWays(fresh, warm, input({ payload: { loop: 1 } })))
+        .toMatchObject({ ok: true, value: { ok: true, state: { calls: 1, leak: 1 } } })
+    } finally { fresh.dispose(); warm.dispose() }
+  })
 
-    // Exact fuel boundary of a call whose phase 1 and phase 2 both burn fuel: the smallest budget
-    // that succeeds is the same, and one unit less exhausts, on every path.
-    const run = (maxFuel: number) => fresh.invoke(input({ maxFuel, payload: { loop: 50_000 } }))
-    let lo = 1
-    let hi = 2_000
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1
-      if ((await run(mid)).ok) hi = mid
-      else lo = mid + 1
-    }
-    expect(lo).toBeGreaterThan(2)
-    expect(await threeWays(fresh, warm, input({ maxFuel: lo, payload: { loop: 50_000 } }))).toMatchObject({ ok: true })
-    expect(await threeWays(fresh, warm, input({ maxFuel: lo - 1, payload: { loop: 50_000 } }))).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
-    // A budget phase 1 alone exhausts: nothing is captured, and the result is the same.
-    expect(await threeWays(fresh, warm, input({ maxFuel: 1, payload: {} }), false)).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
-    // Nested queries share the caller's meter: exhausting inside a nested image ends the call alike.
-    const nestedLimit = async (sb: QuickJsSandbox): Promise<number> => {
-      let l = 1
-      let h = 2_000
-      while (l < h) {
-        const mid = (l + h) >> 1
-        if ((await sb.invoke(input({ maxFuel: mid, payload: { mode: 'query', n: 1 } }))).ok) h = mid
-        else l = mid + 1
+  it('preserve the exact fresh phase-1 and phase-2 fuel boundary', async () => {
+    const input = await setup()
+    const fresh = new QuickJsSandbox({ vmImages: false })
+    const warm = new QuickJsSandbox()
+    try {
+      // The smallest successful budget is the same, and one unit less exhausts, on every path.
+      const run = (maxFuel: number) => fresh.invoke(input({ maxFuel, payload: { loop: 50_000 } }))
+      let lo = 1
+      let hi = 2_000
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1
+        if ((await run(mid)).ok) hi = mid
+        else lo = mid + 1
       }
-      return l
-    }
-    expect(await nestedLimit(warm)).toBe(await nestedLimit(fresh))
+      expect(lo).toBeGreaterThan(2)
+      expect(await threeWays(fresh, warm, input({ maxFuel: lo, payload: { loop: 50_000 } }))).toMatchObject({ ok: true })
+      expect(await threeWays(fresh, warm, input({ maxFuel: lo - 1, payload: { loop: 50_000 } }))).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
+      // A budget phase 1 alone exhausts: nothing is captured, and the result is the same.
+      expect(await threeWays(fresh, warm, input({ maxFuel: 1, payload: {} }), false)).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
+    } finally { fresh.dispose(); warm.dispose() }
+  })
+
+  it('preserve the exact shared fuel boundary through nested queries', async () => {
+    const input = await setup()
+    const fresh = new QuickJsSandbox({ vmImages: false })
+    const warm = new QuickJsSandbox()
+    try {
+      // Exhausting inside a nested image ends the caller just as it does without an image.
+      const nestedLimit = async (sb: QuickJsSandbox): Promise<number> => {
+        let l = 1
+        let h = 2_000
+        while (l < h) {
+          const mid = (l + h) >> 1
+          if ((await sb.invoke(input({ maxFuel: mid, payload: { mode: 'query', n: 1 } }))).ok) h = mid
+          else l = mid + 1
+        }
+        return l
+      }
+      expect(await nestedLimit(warm)).toBe(await nestedLimit(fresh))
+    } finally { fresh.dispose(); warm.dispose() }
   })
 
   it('reuses an image only where the caller can read every module it compiled', async () => {
     const input = await setup()
     const warm = new QuickJsSandbox()
-    expect((await warm.invoke(input({ payload: { loop: 1 } }))).ok).toBe(true)
     const emptyCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const other = new QuickJsSandbox()
-    await expect(other.invoke(input({ cas: emptyCas, payload: { loop: 1 } }))).rejects.toThrow(MissingDependencyError)
+    try {
+      expect((await warm.invoke(input({ payload: { loop: 1 } }))).ok).toBe(true)
+      await expect(other.invoke(input({ cas: emptyCas, payload: { loop: 1 } }))).rejects.toThrow(MissingDependencyError)
+    } finally { warm.dispose(); other.dispose() }
   })
 
   it('replays ops to identical state roots and outcomes through kernels with and without images', async () => {
@@ -153,19 +178,21 @@ describe('warm QuickJS images', () => {
       { mode: 'query', n: 2 }, { mode: 'invalid' }, { loop: 100 },
     ]
     const results = []
-    for (const kernel of kernels) {
-      const ops = payloads.map((p, i) => op(kernel, i, p))
-      const res = await kernel.materialize(ops)
-      // Replaying again from a mid-sequence fork re-evaluates through warm images too.
-      const again = await kernel.materialize([...ops].reverse())
-      results.push({
-        root: res.revision.stateRoot,
-        history: res.revision.historyDigest,
-        again: again.revision.stateRoot,
-        outcomes: res.outcomes.map(o => [o.opId, o.outcome, o.rejectionCode, o.rejectionDetail ?? null]),
-        w: kernel.topic('w'),
-      })
-    }
+    try {
+      for (const kernel of kernels) {
+        const ops = payloads.map((p, i) => op(kernel, i, p))
+        const res = await kernel.materialize(ops)
+        // Replaying again from a mid-sequence fork re-evaluates through warm images too.
+        const again = await kernel.materialize([...ops].reverse())
+        results.push({
+          root: res.revision.stateRoot,
+          history: res.revision.historyDigest,
+          again: again.revision.stateRoot,
+          outcomes: res.outcomes.map(o => [o.opId, o.outcome, o.rejectionCode, o.rejectionDetail ?? null]),
+          w: kernel.topic('w'),
+        })
+      }
+    } finally { for (const kernel of kernels) kernel.dispose() }
     expect(results[1]).toEqual(results[0])
     const codes = results[0]!.outcomes.map(o => o[2])
     expect(codes).toContain('vm:fuel_exhausted')

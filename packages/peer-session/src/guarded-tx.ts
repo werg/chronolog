@@ -53,13 +53,13 @@ export interface GuardedTx {
   /**
    * Capture a kernel-level `topic_revision` assumption asserting `topic` has not been modified since now.
    */
-  requireTopicUnchanged(topic: string): this
+  requireTopicUnchanged(topic: string): Promise<this>
 
   /**
    * Capture a kernel-level `author_last_op` assumption asserting this author's causal history chain
    * matches their latest accepted/local op (100% offline-friendly; chains across sequential local writes).
    */
-  requireOwnHistory(author?: string): this
+  requireOwnHistory(author?: string): Promise<this>
 
   /**
    * Capture a kernel-level `op_accepted` / `op_rejected` / `op_present` assumption.
@@ -213,20 +213,27 @@ export function createGuardedTx(session: ApplicationSession, options: GuardedTxO
       return val
     },
 
-    requireTopicUnchanged(topic) {
-      const lastOpId = session.topicLastOpId(topic)
+    async requireTopicUnchanged(topic) {
+      const lastOpId = await session.topicLastOpId(topic)
       kernelChecks.push({ kind: 'topic_revision', topic, lastOpId })
       return tx
     },
 
-    requireOwnHistory(author) {
+    async requireOwnHistory(author) {
       const target = author ?? session.identity.publicKey
-      const lastOpId = session.authorLastOpId(target)
-      const publicLastOpId = session.genesis.privateLog ? session.authorLastOpId(target, { publicOnly: true }) : lastOpId
-      const byGroup = new Map<string, string | null>([['default', lastOpId]])
-      for (const group of Object.keys(session.keysState().groups)) {
-        if (!byGroup.has(group)) byGroup.set(group, session.authorLastOpId(target, { group }))
-      }
+      let revision: string
+      let lastOpId: string | null
+      let publicLastOpId: string | null
+      let byGroup: Map<string, string | null>
+      do {
+        revision = session.revision().digest
+        lastOpId = await session.authorLastOpId(target)
+        publicLastOpId = session.genesis.privateLog ? await session.authorLastOpId(target, { publicOnly: true }) : lastOpId
+        byGroup = new Map<string, string | null>([['default', lastOpId]])
+        for (const group of Object.keys(session.keysState().groups)) {
+          if (!byGroup.has(group)) byGroup.set(group, await session.authorLastOpId(target, { group }))
+        }
+      } while (revision !== session.revision().digest)
       ownHistory.set(kernelChecks.length, { target, publicLastOpId, byGroup })
       kernelChecks.push({
         kind: 'author_last_op',

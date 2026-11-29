@@ -42,21 +42,22 @@ export interface WorkerApplicationReadView {
 }
 
 export class WorkerApplicationOperation {
-  readonly stored = true
-  constructor(readonly id: string, readonly operationId: string, private readonly session: WorkerApplicationSession) {}
+  constructor(readonly id: string, readonly operationId: string, private readonly session: WorkerApplicationSession, readonly stored: boolean) {
+    if (typeof stored !== 'boolean') throw new Error('OPERATION_STORAGE_STATE_INVALID')
+  }
   inspect(): Promise<OperationInspection> { return this.session.inspectOperation(this.id) }
   materialized(options?: WaitOptions): Promise<MaterializedOperation> { return this.session.wait(this.id, 'materialized', options) }
   retained(options?: WaitOptions): Promise<readonly RetentionEvidence[]> { return this.session.wait(this.id, 'retained', options) }
   finalized(options?: WaitOptions): Promise<MaterializedOperation> { return this.session.wait(this.id, 'finalized', options) }
 }
 
-type OperationIds = { readonly id: string; readonly operationId: string }
+type OperationIds = { readonly id: string; readonly operationId: string; readonly stored: boolean }
 
 /** Decode one forwarded owner result, rebuilding operation handles bound to `session`. */
 async function callForwarded(session: WorkerApplicationSession, method: OwnerForwardedMethodName, args: readonly unknown[]): Promise<unknown> {
   const result = await session.request<OwnerForwardedResult>(method, args)
-  if (result.operation === 'self') { const ids = result.value as OperationIds; return new WorkerApplicationOperation(ids.id, ids.operationId, session) }
-  if (result.operation === 'field') { const value = result.value as { readonly operation: OperationIds }; return { ...value, operation: new WorkerApplicationOperation(value.operation.id, value.operation.operationId, session) } }
+  if (result.operation === 'self') { const ids = result.value as OperationIds; return new WorkerApplicationOperation(ids.id, ids.operationId, session, ids.stored) }
+  if (result.operation === 'field') { const value = result.value as { readonly operation: OperationIds }; return { ...value, operation: new WorkerApplicationOperation(value.operation.id, value.operation.operationId, session, value.operation.stored) } }
   return result.value
 }
 
@@ -183,8 +184,8 @@ export class WorkerApplicationSession {
     return this.endpoint ?? null
   }
   detach(): Promise<void> { return this.close() }
-  async submit(input: ApplicationSubmission): Promise<WorkerApplicationOperation> { const value = await this.request<{ id: string; operationId: string }>('submit', [input]); return new WorkerApplicationOperation(value.id, value.operationId, this) }
-  async command(name: string, input: unknown, options: CommandOptions = {}): Promise<WorkerApplicationOperation> { const value = await this.request<{ id: string; operationId: string }>('command', [name, input, options]); return new WorkerApplicationOperation(value.id, value.operationId, this) }
+  async submit(input: ApplicationSubmission): Promise<WorkerApplicationOperation> { const value = await this.request<OperationIds>('submit', [input]); return new WorkerApplicationOperation(value.id, value.operationId, this, value.stored) }
+  async command(name: string, input: unknown, options: CommandOptions = {}): Promise<WorkerApplicationOperation> { const value = await this.request<OperationIds>('command', [name, input, options]); return new WorkerApplicationOperation(value.id, value.operationId, this, value.stored) }
   query(name: string, input: unknown = null): Promise<{ readonly applicationId: string; readonly revision: MaterializedRevision; readonly value: unknown }> { return this.request('query', [name, input]) }
   async forkSql(topic: string): Promise<WorkerSqlBranch> {
     const opened = await this.request<{ readonly id: string; readonly topic: string; readonly baseRoot: string | null }>('sqlBranch.open', [topic])
@@ -220,8 +221,8 @@ export class WorkerApplicationSession {
   get operations() {
     const session = this
     return {
-      async retry(id: string): Promise<WorkerApplicationOperation> { const value = await session.request<{ id: string; operationId: string }>('operation.retry', [id]); return new WorkerApplicationOperation(value.id, value.operationId, session) },
-      async get(id: string): Promise<WorkerApplicationOperation | null> { const value = await session.request<{ id: string; operationId: string } | null>('operation.get', [id]); return value === null ? null : new WorkerApplicationOperation(value.id, value.operationId, session) },
+      async retry(id: string): Promise<WorkerApplicationOperation> { const value = await session.request<OperationIds>('operation.retry', [id]); return new WorkerApplicationOperation(value.id, value.operationId, session, value.stored) },
+      async get(id: string): Promise<WorkerApplicationOperation | null> { const value = await session.request<OperationIds | null>('operation.get', [id]); return value === null ? null : new WorkerApplicationOperation(value.id, value.operationId, session, value.stored) },
       async *subscribe(options: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<OperationInspection> {
         const signal = options.signal === undefined ? session.signal : AbortSignal.any([session.signal, options.signal]); let dirty = true, wake: (() => void) | undefined
         const invalidate = (): void => { dirty = true; wake?.() }; const stop = session.onChange(invalidate), stopStatus = session.onStatus(invalidate); signal.addEventListener('abort', invalidate)

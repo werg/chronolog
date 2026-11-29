@@ -28,9 +28,9 @@ async function member() {
   return { identity, wrap: { publicKey: pair.publicKey, privateKey: await importWrapPrivateKey(pair.privateKey) } }
 }
 
-async function until(predicate: () => boolean, timeoutMs = 20_000): Promise<void> {
+async function until(predicate: () => boolean | Promise<boolean>, timeoutMs = 20_000): Promise<void> {
   const start = Date.now()
-  while (!predicate()) {
+  while (!await predicate()) {
     if (Date.now() - start > timeoutMs) throw new Error('timeout')
     await new Promise(resolve => setTimeout(resolve, 2))
   }
@@ -204,8 +204,8 @@ describe('cold open and snapshot bootstrap', () => {
       expect((await sessB.query('kv', { key: 'k0' })).value).toBe(42)
       const [la, lb] = await link(sessA, sessB)
       await Promise.all([la.synchronize(), lb.synchronize()])
-      await until(() => sessA.inspectOperation('mailbox-op-1').retained.some(r => r.signer === b.identity.publicKey))
-      expect(sessA.inspectOperation('mailbox-op-1').retained.some(r => r.signer === b.identity.publicKey)).toBe(true)
+      await until(async () => (await sessA.inspectOperation('mailbox-op-1')).retained.some(r => r.signer === b.identity.publicKey))
+      expect((await sessA.inspectOperation('mailbox-op-1')).retained.some(r => r.signer === b.identity.publicKey)).toBe(true)
       await Promise.all([la.close(), lb.close()])
     } finally {
       await Promise.all([sessA.close(), sessB.close()])

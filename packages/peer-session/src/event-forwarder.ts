@@ -16,7 +16,7 @@ export interface EventForwarderSession {
   changes(options?: { readonly signal?: AbortSignal }): AsyncIterable<ApplicationChange>
   onStatus(listener: (status: SessionStatus) => void): () => void
   readView(options?: { readonly view?: 'local' | 'final' }): Promise<ForwarderReadView>
-  readonly operations: { get(id: string): { inspect(): OperationInspection | Promise<OperationInspection> } | null | Promise<{ inspect(): OperationInspection | Promise<OperationInspection> } | null> }
+  readonly operations: { get(id: string): Promise<{ inspect(): Promise<OperationInspection> } | null> }
 }
 /** A private durable exporter checkpoint, not an application ordering cursor or a UI draft store. */
 export interface EventForwarderCheckpoint { load(): string | undefined | Promise<string | undefined>; save(state: string): void | Promise<void> }

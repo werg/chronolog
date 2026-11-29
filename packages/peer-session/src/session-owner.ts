@@ -173,7 +173,7 @@ export function createApplicationOwner(session: ApplicationSession, options: App
           allow('commands'); raw()
           active(request)
           const operation = await session.submit(args[0] as Parameters<ApplicationSession['submit']>[0])
-          return { id: operation.id, operationId: operation.operationId }
+          return { id: operation.id, operationId: operation.operationId, stored: operation.stored }
         }
         if (method === 'command') {
           allow('commands'); const name = String(args[0])
@@ -181,7 +181,7 @@ export function createApplicationOwner(session: ApplicationSession, options: App
           active(request)
           const input = options.prepareCommand === undefined ? args[1] : options.prepareCommand(binding(), name, args[1])
           const operation = await session.command(name, input, args[2] as Parameters<ApplicationSession['command']>[2])
-          return { id: operation.id, operationId: operation.operationId }
+          return { id: operation.id, operationId: operation.operationId, stored: operation.stored }
         }
         if (method === 'query') {
           allow('queries'); const name = String(args[0])
@@ -240,10 +240,10 @@ export function createApplicationOwner(session: ApplicationSession, options: App
           }
           allow('events'); return view.readEvents(args[1] as Parameters<ApplicationReadView['readEvents']>[0])
         }
-        if (method === 'operation.retry') { allow('operations'); const operation = await session.operations.retry(String(args[0])); return { id: operation.id, operationId: operation.operationId } }
-        if (method === 'operation.get') { allow('operations'); const operation = session.operations.get(String(args[0])); return operation === null ? null : { id: operation.id, operationId: operation.operationId, inspection: operation.inspect() } }
+        if (method === 'operation.retry') { allow('operations'); const operation = await session.operations.retry(String(args[0])); return { id: operation.id, operationId: operation.operationId, stored: operation.stored } }
+        if (method === 'operation.get') { allow('operations'); const operation = await session.operations.get(String(args[0])); return operation === null ? null : { id: operation.id, operationId: operation.operationId, stored: operation.stored, inspection: await operation.inspect() } }
         if (method === 'operation.wait') {
-          allow('operations'); const operation = session.operations.get(String(args[0])); check(operation !== null, 'OPERATION_UNKNOWN')
+          allow('operations'); const operation = await session.operations.get(String(args[0])); check(operation !== null, 'OPERATION_UNKNOWN')
           const fact = args[1]; check(fact === 'materialized' || fact === 'retained' || fact === 'finalized', 'OPERATION_FACT_INVALID')
           return operation[fact]({ signal: request.signal, timeoutMs: Number(args[2] ?? 30_000) })
         }

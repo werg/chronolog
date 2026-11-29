@@ -21,8 +21,8 @@ it('public control checkpoints neither reveal, finalize nor exclude private hist
   const { evidence, snapshot } = await session.admission.createCheckpoint({ throughMs: 10n })
   const payload = evidence.payload as AdmissionCheckpointPayload
   expect(payload.inclusions.map(item => item.opId)).toEqual([control.id])
-  expect(control.inspect().finalized).toBe(true)
-  expect(secret.inspect().finalized).toBe(false)
+  expect((await control.inspect()).finalized).toBe(true)
+  expect((await secret.inspect()).finalized).toBe(false)
   expect(snapshot.topics.messages).toBeUndefined()
 
   // A late private fact at a closed public timestamp remains eligible in its own partition.

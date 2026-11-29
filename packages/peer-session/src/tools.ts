@@ -8,7 +8,7 @@ import type { OperationInspection } from './operation.js'
 interface ToolOperation {
   readonly id: string
   readonly operationId: string
-  inspect(): OperationInspection | Promise<OperationInspection>
+  inspect(): Promise<OperationInspection>
   materialized(options?: InlineWaitOptions): Promise<unknown>
   retained(options?: InlineWaitOptions): Promise<unknown>
   finalized(options?: InlineWaitOptions): Promise<unknown>
@@ -24,7 +24,7 @@ interface ToolSession {
   query(name: string, input: unknown): Promise<unknown>
   readonly operations: {
     retry(id: string): Promise<ToolOperation>
-    get(id: string): ToolOperation | null | Promise<ToolOperation | null>
+    get(id: string): Promise<ToolOperation | null>
   }
   readView(): Promise<{ readonly revision: MaterializedRevision; release(): void | Promise<void> }>
 }

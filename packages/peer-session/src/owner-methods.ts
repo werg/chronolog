@@ -139,7 +139,9 @@ const isOperation = (value: unknown): value is ApplicationOperation =>
   value !== null && typeof value === 'object' && typeof (value as { id?: unknown }).id === 'string' &&
   typeof (value as { operationId?: unknown }).operationId === 'string' && typeof (value as { inspect?: unknown }).inspect === 'function'
 
-const operationIds = (operation: ApplicationOperation): { readonly id: string; readonly operationId: string } => ({ id: operation.id, operationId: operation.operationId })
+const operationIds = (operation: ApplicationOperation): { readonly id: string; readonly operationId: string; readonly stored: boolean } => ({
+  id: operation.id, operationId: operation.operationId, stored: operation.stored,
+})
 
 /** Owner side: resolve and run one forwarded method, returning its wire result. */
 export async function invokeForwardedOwnerMethod(session: ApplicationSession, method: OwnerForwardedMethodName, args: readonly unknown[]): Promise<OwnerForwardedResult> {

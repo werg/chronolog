@@ -4,7 +4,7 @@
  * surface (`describe()`).
  */
 import { check, checkedApplicationInputSchema, validateApplicationDescription, type ApplicationDescription } from '@chronolog/authority'
-import type { EmittedKernelEvent, KernelMaterializeResult, KernelOperationInput, TopicKernel } from '@chronolog/materializer'
+import { allExecutionView, executionReceipt, executionTopicHead, hydrateExecutionRead, type EmittedKernelEvent, type KernelMaterializeResult, type KernelOperationInput, type TopicKernel } from '@chronolog/materializer'
 import { isApplicationTopic, isControlTopic, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import {
   APPLICATION_EVENT_CURSOR_LIMIT,
@@ -92,8 +92,8 @@ export function sliceEvents(
 /** A coherent read view of one kernel at its current revision (or of nothing). */
 export function createReadView(applicationId: string, kernel: TopicKernel | null, revision: MaterializedRevision, onRelease?: () => void): ApplicationReadView {
   const topicsSnap = kernel === null ? {} : kernel.topics
-  const opOutcomeSnap = new Map<string, 'accepted' | 'rejected'>()
-  for (const o of kernel?.outcomes ?? []) opOutcomeSnap.set(o.opId, o.outcome)
+  const executionSnap = kernel?.executionState ?? {}
+  const executionView = allExecutionView(executionSnap)
   const events = kernelEvents(kernel)
   let released = false
   const checkLive = (): void => { if (released) throw new Error('READ_VIEW_RELEASED') }
@@ -107,15 +107,15 @@ export function createReadView(applicationId: string, kernel: TopicKernel | null
     async query(topic: string, input?: JsonValue): Promise<JsonValue> {
       checkLive()
       if (kernel === null) return Object.hasOwn(topicsSnap, topic) ? structuredClone(topicsSnap[topic]!) : null
-      return kernel.query(topic, input ?? null, topicsSnap)
+      return kernel.query(topic, input ?? null, topicsSnap, executionSnap)
     },
-    opOutcome(opId: string): 'accepted' | 'rejected' | null {
+    async opOutcome(opId: string): Promise<'accepted' | 'rejected' | null> {
       checkLive()
-      return opOutcomeSnap.get(opId) ?? null
+      return kernel === null ? null : hydrateExecutionRead(kernel.cas, () => executionReceipt(kernel.cas, executionView, opId)?.outcome ?? null)
     },
-    topicLastOpId(topic: string): string | null {
+    async topicLastOpId(topic: string): Promise<string | null> {
       checkLive()
-      return kernel === null ? null : kernel.topicLastOpId(topic)
+      return kernel === null ? null : hydrateExecutionRead(kernel.cas, () => executionTopicHead(kernel.cas, executionView, topic))
     },
     readEvents(eventOptions: ApplicationEventOptions = {}): ApplicationEventBatch {
       checkLive()
@@ -246,13 +246,15 @@ export function revisedOutcomes(
  * rejects on abort or after `timeoutMs`.
  */
 export function waitUntil<T>(
-  check: () => T | null,
+  check: () => T | null | Promise<T | null>,
   subscribe: (listener: () => void) => () => void,
   options: { readonly signal: AbortSignal; readonly timeoutMs: number; readonly timeoutCode: string },
 ): Promise<T> {
   options.signal.throwIfAborted()
   return new Promise<T>((resolve, reject) => {
     let settled = false
+    let running = false
+    let dirty = false
     let unsubscribe = (): void => undefined
     const done = (fn: () => void): void => {
       if (settled) return
@@ -263,8 +265,24 @@ export function waitUntil<T>(
       fn()
     }
     const evaluate = (): void => {
-      const ready = check()
-      if (ready !== null) done(() => resolve(ready))
+      if (settled) return
+      dirty = true
+      if (running) return
+      running = true
+      void (async () => {
+        try {
+          while (dirty && !settled) {
+            dirty = false
+            const ready = await check()
+            if (ready !== null) done(() => resolve(ready))
+          }
+        } catch (error) {
+          done(() => reject(error))
+        } finally {
+          running = false
+          if (dirty && !settled) evaluate()
+        }
+      })()
     }
     const onAbort = (): void => done(() => reject(options.signal.reason))
     const timer = setTimeout(() => done(() => reject(new Error(options.timeoutCode))), options.timeoutMs)

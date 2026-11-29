@@ -37,14 +37,14 @@ export interface OperationInspection {
 }
 
 export interface OperationOwner {
-  inspectOperation(id: string): OperationInspection
+  inspectOperation(id: string): Promise<OperationInspection>
   waitOperation(id: string, fact: 'materialized' | 'retained' | 'finalized', options?: WaitOptions): Promise<OperationInspection>
 }
 
 export class ApplicationOperation {
-  readonly stored = true
-  constructor(readonly id: string, readonly operationId: string, private readonly owner: OperationOwner) {}
-  inspect(): OperationInspection { return this.owner.inspectOperation(this.id) }
+  /** Whether this replica held the original signed fact when the handle was created. */
+  constructor(readonly id: string, readonly operationId: string, private readonly owner: OperationOwner, readonly stored: boolean) {}
+  inspect(): Promise<OperationInspection> { return this.owner.inspectOperation(this.id) }
   async materialized(options?: WaitOptions): Promise<MaterializedOperation> { return (await this.owner.waitOperation(this.id, 'materialized', options)).materialized! }
   async retained(options?: WaitOptions): Promise<readonly RetentionEvidence[]> { return (await this.owner.waitOperation(this.id, 'retained', options)).retained }
   async finalized(options?: WaitOptions): Promise<MaterializedOperation> { return (await this.owner.waitOperation(this.id, 'finalized', options)).materialized! }

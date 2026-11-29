@@ -110,7 +110,7 @@ describe('multi-tab store sync (B1)', () => {
     const sibling = await set(tab2, 'sibling', 1, 1_000)
     await set(tab1, 'own', 2, 2_000) // tab1's own write advances the store sequence past the sibling commit
     await tab1.syncFromStore()
-    expect(tab1.inspectOperation(sibling).materialized?.outcome).toBe('accepted')
+    expect((await tab1.inspectOperation(sibling)).materialized?.outcome).toBe('accepted')
     expect((await tab1.query('kv', { key: 'sibling' })).value).toBe(1)
   })
 })
@@ -139,7 +139,7 @@ describe('retention receipts and local-pending (B5)', () => {
     await sessA.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [receipt!], evidence: [] })
     expect(await storeA.get(pendingKey)).toBeNull()
     // Idempotency survives settlement.
-    const again = await sessA.command('set', { key: 'x', value: 1 }, { operationId: (sessA.inspectOperation(opId)).operationId })
+    const again = await sessA.command('set', { key: 'x', value: 1 }, { operationId: (await sessA.inspectOperation(opId)).operationId })
     expect(again.id).toBe(opId)
   })
 })
@@ -238,7 +238,7 @@ describe('commitment-bound keys', () => {
     await sessB.mergeFacts(await sessA.exportFacts())
     await sessA.mergeFacts(await sessB.exportFacts())
     expect(sessB.epochKey(1)).toEqual(sessA.epochKey(1))
-    expect(sessA.inspectOperation(pending).materialized?.outcome).toBe('accepted')
+    expect((await sessA.inspectOperation(pending)).materialized?.outcome).toBe('accepted')
     expect((await sessA.query('kv', { key: 'from-b' })).value).toBe(7)
   })
 

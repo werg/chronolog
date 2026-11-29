@@ -58,7 +58,7 @@ describe('Universal operation assumptions & ergonomic SQL row guards', () => {
         params: ['n1', 'confirmed 14:00'],
       }, { assumptions: { checks: [{ kind: 'op_accepted', opId: bobClaim.id }] } })
       expect((await bobNote.materialized()).outcome).toBe('accepted')
-      expect(BigInt(bobNote.inspect().authorTimestampMs ?? '0') >= 2001n).toBe(true)
+      expect(BigInt((await bobNote.inspect()).authorTimestampMs ?? '0') >= 2001n).toBe(true)
 
       // Bob also submits a deterministic fallback for 14:30 that ONLY runs if bobClaim is rejected!
       const bobFallback = await sBob.command('db:exec', {
@@ -78,11 +78,11 @@ describe('Universal operation assumptions & ergonomic SQL row guards', () => {
           ...bobFacts,
           publicOps: bobFacts.publicOps.filter((_, idx) => idx === 0 || idx === 2),
         })
-        expect(sObs.opOutcome(bobNote.id)).toBe('rejected')
+        expect(await sObs.opOutcome(bobNote.id)).toBe('rejected')
         // Now deliver bobClaim -> bobNote heals automatically to accepted!
         await sObs.mergeFacts(bobFacts)
-        expect(sObs.opOutcome(bobClaim.id)).toBe('accepted')
-        expect(sObs.opOutcome(bobNote.id)).toBe('accepted')
+        expect(await sObs.opOutcome(bobClaim.id)).toBe('accepted')
+        expect(await sObs.opOutcome(bobNote.id)).toBe('accepted')
       } finally {
         await sObs.close()
       }
@@ -99,10 +99,10 @@ describe('Universal operation assumptions & ergonomic SQL row guards', () => {
       await sBob.mergeFacts(await sAlice.exportFacts())
       await sAlice.mergeFacts(await sBob.exportFacts())
 
-      expect(sBob.opOutcome(aliceClaim.id)).toBe('accepted')
-      expect(sBob.opOutcome(bobClaim.id)).toBe('rejected')
-      expect(sBob.opOutcome(bobNote.id)).toBe('rejected')
-      expect(sBob.opOutcome(bobFallback.id)).toBe('accepted')
+      expect(await sBob.opOutcome(aliceClaim.id)).toBe('accepted')
+      expect(await sBob.opOutcome(bobClaim.id)).toBe('rejected')
+      expect(await sBob.opOutcome(bobNote.id)).toBe('rejected')
+      expect(await sBob.opOutcome(bobFallback.id)).toBe('accepted')
 
       const rows = (await sAlice.query('db', { sql: 'SELECT slot, owner FROM bookings ORDER BY slot' })).value as { rows: unknown[][] }
       expect(rows.rows).toEqual([['14:00', 'alice'], ['14:30', 'bob']])
@@ -192,7 +192,7 @@ describe('Universal operation assumptions & ergonomic SQL row guards', () => {
       const mat = await staleApprove.materialized()
       expect(mat.outcome).toBe('rejected')
       expect(mat.rejectionCode).toBe('assumption:topic_modified')
-      expect(s.opOutcome(staleApprove.id)).toBe('rejected')
+      expect(await s.opOutcome(staleApprove.id)).toBe('rejected')
 
       // Verify invoice stayed 'draft' AND conflict was recorded in _chronolog_conflicts!
       const invAfter = (await s.query('db', { sql: 'SELECT total, status FROM invoices WHERE id = ?', params: ['inv-1'] })).value as { rows: unknown[][] }
