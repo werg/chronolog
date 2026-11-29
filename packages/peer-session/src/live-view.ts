@@ -93,9 +93,11 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
           // loop then derives the newer state.
           // A rederive of the revision already delivered changes nothing for observers.
           // Same digest is not enough: a frontier's history replaying to the same state fills in
-          // events a derive may read (`eventsFrom`), so that is a new readable revision.
-          const repeat = snapshot !== null && snapshot.stale !== true && snapshot.revision.digest === view.revision.digest &&
-            snapshot.revision.eventsFrom === view.revision.eventsFrom
+          // events a derive may read (`eventsFrom`), and a settled snapshot can change membership
+          // and keys (`basis`), so either is a new readable revision.
+          const prev = snapshot?.revision, next = view.revision
+          const repeat = snapshot !== null && snapshot.stale !== true && prev !== undefined && prev.digest === next.digest &&
+            prev.eventsFrom === next.eventsFrom && prev.basis?.state === next.basis?.state && prev.basis?.control === next.basis?.control
           error = null; derived = true
           if (!repeat) {
             snapshot = { revision: view.revision, value }

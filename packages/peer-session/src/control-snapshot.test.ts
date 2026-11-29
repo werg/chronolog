@@ -208,6 +208,28 @@ describe('snapshotTrust: verify (default)', () => {
     expectSameState(fresh, await replayed(open, source))
   })
 
+  it('reports settlement as a new readable revision (onChange) carrying the changed membership', async () => {
+    const { open, source, tick } = await fixture()
+    const bundle = (await source.exportControlSnapshot())!
+    const covered = new Set((await readSnapshotBundleHeader(bundle, source.logId))!.ops.ids)
+    const late = await device()
+    await (await source.admitMember({ publicKey: late.identity.publicKey, wrapKey: late.wrapKey.publicKey, pqWrapKey: late.pqWrapKey!.publicKey, reader: true, writer: true, authorTimestampMs: tick() })).materialized()
+    const all = (await source.exportPublicControlFacts()).publicOps
+    const fresh = await open(late)
+    expect(await fresh.importControlSnapshot(bundle)).toBe(true)
+    await fresh.mergeFacts(publicFacts(all.filter(raw => !covered.has(opIdOf(raw)))))
+    expect(fresh.revision().basis).toEqual({ state: 'replayed', control: 'provisional' })
+    expect(fresh.isReader(late.identity.publicKey)).toBe(false)
+
+    // A subscriber that re-judges membership on onChange only (no onStatus) sees the device admitted.
+    const seen: { readonly control: string; readonly reader: boolean }[] = []
+    fresh.onChange(change => { seen.push({ control: change.revision.basis.control, reader: fresh.isReader(late.identity.publicKey) }) })
+    await fresh.mergeFacts(publicFacts(all))
+    await expect.poll(() => seen.at(-1), { timeout: 10_000 }).toEqual({ control: 'replayed', reader: true })
+    expect(fresh.controlSnapshot).toBeNull()
+    expect(fresh.revision().basis).toEqual({ state: 'replayed', control: 'replayed' })
+  })
+
   it('detects a forged control bundle, discards it, reports snapshot_rejected and never re-adopts it', async () => {
     const { b, open, source } = await fixture()
     const all = (await source.exportPublicControlFacts()).publicOps
