@@ -147,6 +147,7 @@ export class CasRetention {
   readonly #prefix: string
   readonly #revisionKey: string
   #automaticTail: Promise<void> = Promise.resolve()
+  #revisionHint: CasRetentionRevision | null = null
   constructor(store: BytesStore, options: { readonly casPrefix?: string } = {}) {
     this.#store = store
     this.#casPrefix = validName(options.casPrefix ?? 'cas/')
@@ -162,7 +163,28 @@ export class CasRetention {
     return result
   }
   #ownerKey(owner: string): string { return this.#prefix + 'owners/' + encodeURIComponent(owner) }
-  async revision(): Promise<CasRetentionRevision> { return decodeRevision(await this.#store.get(this.#revisionKey)) }
+  /** Always fresh; only automatic mutations may optimistically reuse the last observed guard. */
+  async revision(): Promise<CasRetentionRevision> {
+    try { return this.#revisionHint = decodeRevision(await this.#store.get(this.#revisionKey)) }
+    catch (error) { this.#revisionHint = null; throw error }
+  }
+  async #writeRevision(
+    expected: Uint8Array | null,
+    next: CasRetentionRevision,
+    mutations: readonly BytesStoreMutation[],
+    options?: BytesStoreWriteOptions,
+  ): Promise<CasRetentionRevision | null> {
+    try {
+      const written = await this.#store.conditionalBatch!({ key: this.#revisionKey, expected }, mutations, options)
+      this.#revisionHint = written ? next : null
+      return this.#revisionHint
+    } catch (error) {
+      // A lost acknowledgement may follow a commit. Discard the hint, preserving the original
+      // error; this action must not retry or allocate another owner on an uncertain outcome.
+      this.#revisionHint = null
+      throw error
+    }
+  }
   async #entries(prefix: string): Promise<readonly BytesStoreEntry[]> {
     if (this.#store.iteratePrefix !== undefined) {
       const entries: BytesStoreEntry[] = []
@@ -238,14 +260,19 @@ export class CasRetention {
       }
       const get = async (owner: string): Promise<CasRetentionOwner | null> => changed.has(owner) ? changed.get(owner)! : await getPrior(owner)
       for (const change of update.owners) {
-        const prior = await get(change.owner), generation = ownerGeneration(change.owner)
+        const generation = ownerGeneration(change.owner)
         if ('release' in change) {
           if (generation !== null) {
             if (generation > revision.revision) throw new Error('CAS_RETENTION_CREATE_INVALID')
+            // Allocated release is an idempotent deletion. requireActive below still checks
+            // the prior record when the caller needs proof that this owner was live.
             changed.set(change.owner, null)
+          } else {
+            const prior = await get(change.owner)
+            changed.set(change.owner, { owner: change.owner, parent: prior?.parent ?? null, roots: [], released: true })
           }
-          else changed.set(change.owner, { owner: change.owner, parent: prior?.parent ?? null, roots: [], released: true })
         } else {
+          const prior = await get(change.owner)
           if (change.create === true) {
             if (generation !== next.revision || prior !== null) throw new Error('CAS_RETENTION_CREATE_INVALID')
           } else if (generation !== null && prior === null) throw new Error('CAS_RETENTION_OWNER_RELEASED')
@@ -275,10 +302,7 @@ export class CasRetention {
       if (!equalRevision(revision, await this.revision())) return null
       throw error
     }
-    // A thrown acknowledgement may follow a committed transaction. Never mistake that for
-    // a false comparison or allocate a second owner while the first one remains live.
-    const written = await this.#store.conditionalBatch!({ key: this.#revisionKey, expected }, mutations, options)
-    return written ? next : null
+    return this.#writeRevision(expected, next, mutations, options)
   }
   /** Convenience retry for fixed writes/root changes; CAS write preparation uses tryCommit. */
   async commit(update: CasRetentionUpdate, options?: BytesStoreWriteOptions): Promise<CasRetentionRevision> {
@@ -287,7 +311,8 @@ export class CasRetention {
     if (captured.owners.some(change => !('release' in change) && ownerGeneration(change.owner) === null && change.mode === 'replace')) throw new Error('CAS_RETENTION_REPLACEMENT_UNGUARDED')
     return this.#enqueue(async () => {
       for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-        const committed = await this.#tryCommit(await this.revision(), captured, options)
+        const revision = this.#revisionHint ?? await this.revision()
+        const committed = await this.#tryCommit(revision, captured, options)
         if (committed !== null) return committed
       }
       throw new Error('CAS_RETENTION_CONTENTION')
@@ -301,7 +326,7 @@ export class CasRetention {
     if (writes.length + 2 > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) throw new Error('BYTES_STORE_BATCH_LIMIT')
     return this.#enqueue(async () => {
       for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-        const revision = await this.revision(), owner = casRetentionOwner(revision, label)
+        const revision = this.#revisionHint ?? await this.revision(), owner = casRetentionOwner(revision, label)
         const committed = await this.#tryCommit(revision, { owners: [{ owner, create: true, roots, ...(parent === undefined ? {} : { parent }) }], writes, requireActive: [] }, options)
         if (committed !== null) return Object.freeze({ owner, revision: committed })
       }
@@ -333,7 +358,7 @@ export class CasRetention {
     }
     const next = nextRevision(revision, false)
     writes.push({ key: this.#revisionKey, value: revisionBytes(next) })
-    return await this.#store.conditionalBatch!({ key: this.#revisionKey, expected }, writes, options) ? next : null
+    return this.#writeRevision(expected, next, writes, options)
   }
   /** Delete only CAS keys and advance the sweep epoch, fenced by the mark snapshot's revision. */
   async sweep(revision: CasRetentionRevision, nodes: readonly CasRetentionNode[], options?: BytesStoreWriteOptions): Promise<CasRetentionRevision | null> {
@@ -348,6 +373,6 @@ export class CasRetention {
     if (revision.revision === 0n) throw new Error('CAS_RETENTION_UNINITIALIZED')
     const next = nextRevision(revision, true)
     writes.push({ key: this.#revisionKey, value: revisionBytes(next) })
-    return await this.#store.conditionalBatch!({ key: this.#revisionKey, expected }, writes, options) ? next : null
+    return this.#writeRevision(expected, next, writes, options)
   }
 }

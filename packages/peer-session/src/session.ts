@@ -74,7 +74,7 @@ import { standardModuleHashes, standardModulesDigest } from './standard-modules.
 import { DEFAULT_KEY_GROUP } from './key-store.js'
 import { createLogGenesis, type KeysPolicy } from './genesis.js'
 import { branchDataNodes } from './branch-cas.js'
-import { inputOwnership, retainDeclaredInputs } from './cas-ownership.js'
+import { inputOwnership, inputRetentionDigest, retainDeclaredInputs } from './cas-ownership.js'
 import { planBranchGroupRecipients } from './branch-recipients.js'
 import { decodeFactHeads, FACT_HEADS_KEY, FactStore } from './fact-store.js'
 import { FACT_PACK_OPS, FACT_PACKS_KEY } from './fact-packs.js'
@@ -561,7 +561,20 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       const session = new ApplicationSession<D>(options, genesisBytes, cas, initialSeq)
       openedSession = session
       const roots = new Set([...standardModuleHashes(), ...session.#kernel.inputRoots(), ...(options.casNodes ?? []).map(node => node.hash)])
-      await retainDeclaredInputs(cas, session.logId, roots)
+      if (cas.retention.supported) {
+        // Input ownership only grows. One bounded receipt records the last complete initial
+        // set, avoiding a reread of every ownership bucket on an unchanged warm open. A changed
+        // set must finish all durable unions before its receipt is published. Concurrent opens
+        // may replace this hint, but cannot remove each other's already retained inputs.
+        const receiptKey = `v2/${knownLogId}/retained-initial-inputs`
+        const receipt = inputRetentionDigest(roots)
+        const prior = stored.find(item => item.key === receiptKey)
+        const priorBytes = prior === undefined ? null : prior.value ?? await options.store.get(receiptKey)
+        if (priorBytes === null || !sameBytes(priorBytes, receipt)) {
+          await retainDeclaredInputs(cas, session.logId, roots)
+          initialWrites.push({ key: receiptKey, value: receipt })
+        }
+      }
       await publication.finish({ writes: initialWrites })
       for (const root of roots) session.#retainedInputs.add(root)
       if (options.epochKeys !== undefined) {

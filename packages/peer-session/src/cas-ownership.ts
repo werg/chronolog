@@ -1,4 +1,5 @@
 import { materializedCacheRoots, type KernelMaterializedCache } from '@chronolog/materializer'
+import { sha256Sync, utf8 } from '@chronolog/canonical'
 import type { ComputationResult } from '@chronolog/protocol'
 import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, casRetentionOwner, parseCasRef, type BytesStore, type BytesStoreMutation, type CasRetentionChange, type ContentAddressedStore } from '@chronolog/records'
 
@@ -6,12 +7,23 @@ const MAX_ATTEMPTS = 32
 const sameBytes = (a: Uint8Array | null, b: Uint8Array | null): boolean => a === null || b === null
   ? a === b : a.length === b.length && a.every((byte, index) => byte === b[index])
 
+function inputHash(root: string): string {
+  const hash = root.startsWith('cas:sha256-') ? parseCasRef(root) : root
+  if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('SESSION_INPUT_ROOT_INVALID')
+  return hash
+}
+
+/** Local receipt of completed monotonic ownership, never a grant or computation proof. */
+export function inputRetentionDigest(roots: Iterable<string>): Uint8Array {
+  const hashes = [...new Set([...roots].map(inputHash))].sort()
+  return sha256Sync(utf8('chronolog-local-input-retention/v1\n' + hashes.join('\n')))
+}
+
 /** Independent immutable input buckets never replace roots another writer retained for this log. */
 export function inputOwnership(logId: string, roots: Iterable<string>): readonly CasRetentionChange[] {
   const buckets = new Map<string, Set<string>>()
   for (const root of roots) {
-    const hash = root.startsWith('cas:sha256-') ? parseCasRef(root) : root
-    if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('SESSION_INPUT_ROOT_INVALID')
+    const hash = inputHash(root)
     const key = hash.slice(0, 2)
     let bucket = buckets.get(key)
     if (bucket === undefined) buckets.set(key, bucket = new Set())
