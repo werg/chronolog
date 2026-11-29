@@ -128,6 +128,22 @@ interface PendingBundle {
 /** Store key (under `v2/<logId>/`) of the bundle a provisional state rests on. */
 export const PROVISIONAL_SNAPSHOT_KEY = 'provisional-snapshot'
 
+/**
+ * Is `sealer` an administrator in `kernel`'s current `$admission` state, and not a removed member?
+ * (CRDT contract §7: a bundle is trusted without replay only while its sealer still is one.)
+ */
+export async function stillAdministrator(kernel: TopicKernel, sealer: string): Promise<boolean> {
+  try {
+    if (await kernel.query('$admission', { kind: 'can', capability: 'administrator', actor: sealer }) !== true) return false
+  } catch {
+    return false
+  }
+  const state = kernel.topic('$admission')
+  const admission = state !== null && typeof state === 'object' && !Array.isArray(state) ? (state as { readonly admission?: unknown }).admission : undefined
+  const removed = admission !== null && typeof admission === 'object' && !Array.isArray(admission) ? (admission as { readonly removed?: unknown }).removed : undefined
+  return !(Array.isArray(removed) && removed.includes(sealer))
+}
+
 export class SessionSnapshots {
   readonly #o: SessionSnapshotsOptions
   /** Bundles to adopt (host-cached, peer-supplied, re-staged), in arrival order; opened when the key is held. */
@@ -270,7 +286,11 @@ export class SessionSnapshots {
     if (header !== undefined && !await this.#verified(header)) {
       const policy = await this.#trustPolicy()
       if (policy === 'none') return false
-      trust = policy === 'administrators' && await this.#wasAdministrator(header.sealer, BigInt(cache.frontierMaxTimestampMs ?? 0n))
+      // An administrator at the frontier who is still one now: a removed admin can seal a bundle
+      // claiming an old frontier, which a cold replica holds no op to contradict.
+      trust = policy === 'administrators' &&
+        await this.#wasAdministrator(header.sealer, BigInt(cache.frontierMaxTimestampMs ?? 0n)) &&
+        await stillAdministrator(this.#ownKernel(), header.sealer)
         ? 'trusted'
         : 'provisional'
     }
@@ -304,6 +324,21 @@ export class SessionSnapshots {
     } catch {
       return 'verify'
     }
+  }
+
+  /**
+   * Re-judge a frontier trusted without replay against the current control state: when its sealer
+   * is no longer an administrator (removed) or `snapshotTrust` is no longer `administrators`, it
+   * becomes provisional and the background replay verifies it. True when it was downgraded.
+   */
+  async recheckTrusted(): Promise<boolean> {
+    const trusted = this.#trusted
+    if (trusted === null) return false
+    if (await this.#trustPolicy() === 'administrators' && await stillAdministrator(this.#ownKernel(), trusted.sealer)) return false
+    if (this.#trusted !== trusted) return false
+    this.#trusted = null
+    this.#provisional = trusted
+    return true
   }
 
   /** Was `sealer` an administrator at the bundle's frontier (by this replica's own `$admission`)? */

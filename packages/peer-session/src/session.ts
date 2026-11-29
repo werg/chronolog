@@ -1294,6 +1294,16 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       if (this.#lastFinalRevision !== null && this.#lastFinalRevision.digest !== prevFinalDigest) {
         this.#emitChange({ kind: 'finalized', revision: this.#lastFinalRevision, revisedOpIds: [] })
       }
+      // A bundle trusted without replay stays trusted only while its sealer is still an
+      // administrator (and the policy still trusts administrators): a removed sealer's state is
+      // verified by replay again (app bundle: provisional; control bundle: replayed from held ops).
+      if (await this.#snapshots.recheckTrusted()) this.#emitStatus()
+      if (await this.#controlSnapshots.recheckTrusted()) {
+        this.#kernels.resetControl()
+        this.#kernels.replace(this.#kernels.newKernel())
+        this.#controlSnapshots.controlReset()
+        void this.#scheduleMaterialize().catch(() => undefined)
+      }
       this.#emitStatus()
       if (rewrapped) this.#facts.emit()
       if (unlockedPrivate && this.#facts.undecryptedCount > 0) void this.#scheduleMaterialize().catch(() => undefined)

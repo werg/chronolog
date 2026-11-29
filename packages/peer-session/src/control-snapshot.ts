@@ -35,7 +35,7 @@ import type { ContentAddressedStore } from '@chronolog/records'
 import type { ReplicaKernels } from './replica-kernels.js'
 import type { SessionContent } from './session-content.js'
 import { compareInputs } from './session-model.js'
-import type { SnapshotRejection, SnapshotTrustMode } from './snapshot.js'
+import { stillAdministrator, type SnapshotRejection, type SnapshotTrustMode } from './snapshot.js'
 import { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage } from './snapshot-codec.js'
 
 export interface ControlSnapshotsOptions {
@@ -157,7 +157,8 @@ export class ControlSnapshots {
     const ownMode = await trustMode(control)
     if (ownMode === 'none') return false
     const sealedHere = header.sealer === this.#o.identity.publicKey
-    const adminSealer = ownMode === 'administrators' && await this.#isAdministrator(control, header.sealer)
+    // An administrator in this replica's own current control state (never removed since).
+    const adminSealer = ownMode === 'administrators' && await stillAdministrator(control, header.sealer)
     if (opened.casNodes.length > 0) await this.#o.cas.putManyVerified(opened.casNodes)
     // Load SQLite first when the reducers need it, so the restored main kernel is not replaced.
     await kernels.upgradeForSqlite(cache.topics.$reducers)
@@ -210,8 +211,21 @@ export class ControlSnapshots {
     }
   }
 
-  async #isAdministrator(kernel: TopicKernel, key: string): Promise<boolean> {
-    try { return await kernel.query('$admission', { kind: 'can', capability: 'administrator', actor: key }) === true } catch { return false }
+  /**
+   * Re-judge a trusted control bundle against the current control state: when its sealer is no
+   * longer an administrator (removed) or `snapshotTrust` is no longer `administrators`, the control
+   * state must come from this replica's own replay again. True when it was dropped: the caller
+   * replaces the control and main kernels (both rest on the bundle's state) and replays every held op.
+   */
+  async recheckTrusted(): Promise<boolean> {
+    const trusted = this.#trusted
+    const control = this.#o.kernels.control
+    if (trusted === null || control === null) return false
+    if (await trustMode(control) === 'administrators' && await stillAdministrator(control, trusted.sealer)) return false
+    if (this.#trusted !== trusted) return false
+    this.#trusted = null
+    this.#mainAnchor = null
+    return true
   }
 
   /** The background verification of a provisional bundle, once every covered public op is held. */
