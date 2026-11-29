@@ -500,6 +500,12 @@ export interface HttpSyncLocalFacts {
    * by id (no range descent) until the server serves them or reports them `unavailable`.
    */
   readonly settled?: Iterable<string>
+  /**
+   * Called before the call returns (also when it fails) when `onReceive` only staged what it
+   * accepted: store it now (one merge per call, or per bounded chunk) and return the staged ids
+   * that were not stored after all. Any such id fails `converged`.
+   */
+  readonly flush?: () => Promise<readonly string[]>
   readonly signal?: AbortSignal
 }
 
@@ -604,7 +610,17 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
       if (scope === undefined) { unavailableByScope.control.clear(); unavailableByScope.mailbox.clear() }
       else unavailableByScope[scope].clear()
     },
-    reconcile: (scope, local) => reconcileOnce(scope, local),
+    async reconcile(scope, local) {
+      let result: HttpSyncReconcileResult
+      try {
+        result = await reconcileOnce(scope, local)
+      } catch (error) {
+        await local.flush?.().catch(() => undefined)
+        throw error
+      }
+      const lost = await local.flush?.() ?? []
+      return lost.length === 0 ? result : { ...result, converged: false }
+    },
   }
 
   async function reconcileOnce(scope: HttpSyncScope, local: HttpSyncLocalFacts): Promise<HttpSyncReconcileResult> {

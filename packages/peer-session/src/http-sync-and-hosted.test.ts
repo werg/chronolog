@@ -452,7 +452,7 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
     }
   })
 
-  it('connectHttpSync converges past envelopes the host cannot serve', async () => {
+  it('connectHttpSync merges a multi-page catch-up once, and converges past envelopes the host cannot serve', async () => {
     const stores = { control: new Map<string, Uint8Array>(), mailbox: new Map<string, Uint8Array>() }
     const tombstones = new Set<string>()
     const store: BlindSyncStore = {
@@ -492,8 +492,13 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
       for (let i = 0; i < 200; i++) await a.submit({ updates: [{ topic: 'notes', input: { text: `a${i}` } }], authorTimestampMs: BigInt(1_000 + i) })
       await linkA.synchronize()
       expect(stores.mailbox.size).toBe(200)
+      const merged: number[] = []
+      const merge = b.mergeFacts.bind(b)
+      b.mergeFacts = (facts, options) => { if (facts.encryptedEnvelopes.length > 0) merged.push(facts.encryptedEnvelopes.length); return merge(facts, options) }
       const pulled = await linkB.synchronize()
       expect(pulled.mailbox?.converged).toBe(true)
+      // 200 envelopes over 64-fact reply pages: one merge, not one per page.
+      expect(merged).toEqual([200])
       expect((b.topic('notes') as string[]).length).toBe(200)
 
       // The host tombstones half of what it holds; a fresh device still converges on the rest.

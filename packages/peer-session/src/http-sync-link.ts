@@ -1,6 +1,6 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { decodeRecord, encodeRecord, evidenceDigest, type AdmissionEvidence } from '@chronolog/authority'
-import { decodeSignedOperation, encryptedEnvelopeDigest, operationIdDigest } from '@chronolog/protocol'
+import { decodeOperationCore, decodeSignedOperation, encryptedEnvelopeDigest, operationIdDigest } from '@chronolog/protocol'
 import type { ApplicationSession, FactScope, FactsDelta } from './session.js'
 import { FactIdSet } from './reconcile.js'
 import { createHttpSyncClient, type HttpSyncClientOptions, type HttpSyncFactItem, type HttpSyncReconcileResult, type HttpSyncScope } from './http-sync.js'
@@ -10,6 +10,15 @@ import type { MirrorCasNode } from './cas-mirror.js'
 export const HTTP_SYNC_SOURCE = 'http-sync'
 
 const SCOPES: Readonly<Record<FactScope, HttpSyncScope>> = { public: 'control', private: 'mailbox' }
+
+/**
+ * Pulled facts a reconcile stages before merging them into the session in one pass: a host sends
+ * reply pages in digest order, not author-time order, so merging each page on arrival made every
+ * page roll back and redo the ones before it. Past this many staged facts (or bytes) the stage is
+ * merged early, so a long catch-up still shows progress and stays bounded in memory.
+ */
+const STAGE_MAX_FACTS = 4096
+const STAGE_MAX_BYTES = 32 * 1024 * 1024
 
 /**
  * The fact id a sync-v3 store must index `bytes` under, matching session fact ids: public
@@ -78,7 +87,9 @@ export interface HttpSyncLink {
  * CAS nodes replay reports missing are pulled with `casWant`. Facts the link delivers are
  * tagged `HTTP_SYNC_SOURCE`, so they are not pushed back.
  *
- * Ids the host lists but cannot serve (tombstones) and the envelopes an adopted, unsettled snapshot
+ * Pulled facts are staged and merged once per reconcile (or per `STAGE_MAX_FACTS` chunk), public
+ * ops in author-time order, so a catch-up materializes once instead of once per reply page. Ids
+ * the host lists but cannot serve (tombstones) and the envelopes an adopted, unsettled snapshot
  * covers count as held (`HttpSyncReconcileResult.unavailable`, `HttpSyncLocalFacts.settled`).
  */
 export function connectHttpSync(session: ApplicationSession, options: HttpSyncLinkOptions): HttpSyncLink {
@@ -112,21 +123,46 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
     return out
   }
 
-  const onReceive = (scope: FactScope) => async (items: readonly HttpSyncFactItem[], casNodes: readonly MirrorCasNode[]): Promise<readonly string[]> => {
-    const publicOps: Uint8Array[] = [], encryptedEnvelopes: Uint8Array[] = [], evidence: AdmissionEvidence[] = []
-    for (const item of items) {
-      if (scope === 'private') { encryptedEnvelopes.push(item.bytes); continue }
-      try { decodeSignedOperation(item.bytes); publicOps.push(item.bytes); continue } catch { /* evidence */ }
-      try { evidence.push(decodeRecord<AdmissionEvidence>(item.bytes)) } catch { /* rejected */ }
+  /** One reconcile's stage of pulled facts: ids pass an id check now, and merge in `flush`. */
+  const stage = (scope: FactScope) => {
+    let items: HttpSyncFactItem[] = [], casNodes: MirrorCasNode[] = [], bytes = 0
+    const lost: string[] = []
+    const merge = async (): Promise<void> => {
+      if (items.length === 0 && casNodes.length === 0) return
+      const batch = items, nodes = casNodes
+      items = []; casNodes = []; bytes = 0
+      const publicOps: { bytes: Uint8Array; at: bigint }[] = [], encryptedEnvelopes: Uint8Array[] = [], evidence: AdmissionEvidence[] = []
+      for (const item of batch) {
+        if (scope === 'private') { encryptedEnvelopes.push(item.bytes); continue }
+        try { publicOps.push({ bytes: item.bytes, at: decodeOperationCore(decodeSignedOperation(item.bytes).coreBytes).authorTimestampMs }); continue } catch { /* evidence */ }
+        try { evidence.push(decodeRecord<AdmissionEvidence>(item.bytes)) } catch { /* rejected */ }
+      }
+      // Author-time order (envelopes keep theirs sealed; the session orders them after decrypting).
+      publicOps.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0))
+      try {
+        await session.mergeFacts({
+          publicOps: publicOps.map(op => op.bytes), encryptedEnvelopes, evidence, retentions: [],
+          casNodes: nodes.map(node => ({ hash: node.hash, bytes: node.bytes, partition: 'public' as const })),
+        }, { source: HTTP_SYNC_SOURCE })
+      } catch { /* a bad batch is reported below by what the session now holds */ }
+      const held = session.factIds(scope)
+      for (const item of batch) if (!held.has(item.id)) lost.push(item.id)
     }
-    try {
-      await session.mergeFacts({
-        publicOps, encryptedEnvelopes, evidence, retentions: [],
-        casNodes: casNodes.map(node => ({ hash: node.hash, bytes: node.bytes, partition: 'public' as const })),
-      }, { source: HTTP_SYNC_SOURCE })
-    } catch { /* a bad batch is reported below by what the session now holds */ }
-    const held = session.factIds(scope)
-    return items.filter(item => held.has(item.id)).map(item => item.id)
+    const onReceive = async (received: readonly HttpSyncFactItem[], nodes: readonly MirrorCasNode[]): Promise<readonly string[]> => {
+      const accepted: string[] = []
+      for (const item of received) {
+        // Only bytes that are the fact they claim to be are staged (the merge verifies the rest).
+        let id: string
+        try { id = await httpSyncFactId(SCOPES[scope], item.bytes) } catch { continue }
+        if (id !== item.id) continue
+        items.push(item); bytes += item.bytes.byteLength; accepted.push(id)
+      }
+      casNodes.push(...nodes)
+      if (items.length >= STAGE_MAX_FACTS || bytes >= STAGE_MAX_BYTES) await merge()
+      return accepted
+    }
+    const flush = async (): Promise<readonly string[]> => { await merge(); return lost.splice(0) }
+    return { onReceive, flush }
   }
 
   const reconcileScope = async (scope: FactScope): Promise<HttpSyncReconcileResult> => {
@@ -137,8 +173,9 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
       for (const id of session.factIds(scope).ids('')) ids.add(id)
       const optimisticPush = [...fresh[scope]]
       const settled = session.snapshotCoveredFactIds(scope)
+      const { onReceive, flush } = stage(scope)
       const result = await client.reconcile(SCOPES[scope], {
-        ids, signal, getFacts: getFacts(scope), onReceive: onReceive(scope),
+        ids, signal, getFacts: getFacts(scope), onReceive, flush,
         ...(optimisticPush.length > 0 ? { optimisticPush } : {}),
         ...(settled.length > 0 ? { settled } : {}),
         ...(casWant === undefined ? {} : { casWant }),
