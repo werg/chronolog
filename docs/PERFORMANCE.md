@@ -151,9 +151,11 @@ count the calls. Three host-side reductions:
   check is pure, and fuel is charged before the lookup, so results and fuel never depend on a
   hit (`vm.verify.run` / `vm.verify.memo`). The same checkpoint evidence or attestation checked
   by several kernels, by `admit` on every pass and by nested queries is verified once.
-- **Batched view reads.** The fourth distinct key a reducer looks up on one small object view
-  (at most `VIEW_FILL_INLINE_NODES` values and `VIEW_FILL_INLINE_SIZE` units) returns the whole
-  object, filled and frozen, instead of one more single-key reply.
+- **Batched view reads.** The first key a reducer looks up on an object view small enough to
+  have been inlined (`VIEW_INLINE_NODES` / `VIEW_INLINE_SIZE`; it is lazy only because its parent
+  is large, e.g. one lockbox or member record in a bucketed map) returns the whole object, and the
+  fourth distinct key on a somewhat larger one (`VIEW_FILL_INLINE_NODES` / `VIEW_FILL_INLINE_SIZE`)
+  does too, filled and frozen, instead of one single-key reply per key.
 - **Counters exported.** `perfCounters()` / `resetPerfCounters()` are exported from
   `@chronolog/peer-session` for hosts to emit (read them in the session's Worker).
 
@@ -516,3 +518,36 @@ Default (metered) genesis after this change, same machine at load 2.7–3.1 (com
 above): `admission --pq` N = 30 / 120 3.12 / 2.88 ms per op; `--attested` N = 30 / 77 3.09 / 2.54;
 coldmerge 80 / 200 notes 279 / 633 ms; control replay N = 30 / 77 / 200 146 / 416 / 959 ms,
 bundle 56 / 97 / 150 ms.
+
+## Cold merge of an admitted private page (VM path, jets off)
+
+A never-opened member device merging a private page with 30 PQ admissions and 80 notes
+(`bench/coldmerge.bench.ts --sizes 80 --members 30 --as-member [--rotate]`,
+`CHRONOLOG_NATIVE_JETS=off`, memory store, median of 3, load ≈ 6). `--rotate` adds a key rotation
+after every admission, so every epoch boxes every member, as on a page whose devices joined one by
+one.
+
+| Case | Merge before | Merge after | `vm.reduce` | `vm.bridge.view` |
+|---|---|---|---|---|
+| 30 admissions + 80 notes | 2394 ms | 561 ms | 200 → 140 | 2051 → 1058 |
+| + rotation per admission | 3482 ms | 1617 ms | 260 → 170 | 17,393 → 6745 |
+
+Two causes, both fixed:
+
+- **Control evaluations were replayed by the SQLite kernel.** A replica folds the public control
+  history in its control kernel first and, once `$reducers` asks for `chronolog:sqlite`, rebuilds
+  its main kernel with SQLite. The shared public-evaluation key included the SQLite builtin id, so
+  the rebuilt kernel shared nothing and re-ran every admission, rotation and grant. The id is now
+  part of the key only when some control binding (or the op itself, by rebinding `$reducers`)
+  could load SQLite (`controlMayUseSqlite`: every `$*` binding and every standard module it imports
+  through the import map is a SQLite-free standard module).
+- **One host call per key of each lockbox.** Lockboxes and member records live in bucketed maps
+  too large to inline, so each box (suite, encapsulated key, ciphertext) was answered key by key.
+  A record small enough to inline now fills on its first key read.
+
+Each VM invocation (authorize, reduce, and every nested `ctx.query` such as `$keys` asking
+`$admission` for members) restores one phase-1 image, so `vm.image.restore` tracks invocations,
+not reduces. The hashed bytes (`sha256Sync.bytes`) are operation ids of large PQ rotation and
+grant ops (computed at ingest and again at signature verification), CAS node ids and the Merkle
+digests of new containers; no bucket is re-hashed whole per op.
+

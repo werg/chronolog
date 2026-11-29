@@ -29,6 +29,7 @@ import {
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import { jsonDigest } from './json-tree.js'
 import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
+import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
 import { ReducerStuckError, UNMETERED_FUEL } from './wasm-sandbox.js'
 import type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
@@ -783,6 +784,71 @@ function checkSealsEnforced(
     }
   }
   return { ok: true }
+}
+
+/**
+ * Standard modules whose module graph never imports `chronolog:sqlite` (scanned from the sources:
+ * a module qualifies when it does not import SQLite and every standard module it imports qualifies).
+ */
+const SQLITE_FREE_STD_REFS: ReadonlySet<string> = (() => {
+  const imports = new Map<string, string[]>()
+  for (const [spec, src] of Object.entries(STANDARD_MODULE_SOURCES)) {
+    imports.set(spec, [...src.matchAll(/from\s+'(chronolog[/:][a-z-]+)'/gu)].map(m => m[1]!))
+  }
+  const free = new Map<string, boolean>()
+  const isFree = (spec: string, seen: Set<string>): boolean => {
+    if (free.has(spec)) return free.get(spec)!
+    if (seen.has(spec)) return true
+    seen.add(spec)
+    const deps = imports.get(spec)
+    const ok = deps !== undefined && deps.every(d => d === 'chronolog:crypto' || d === 'chronolog:cas' || (d.startsWith('chronolog/') && isFree(d, seen)))
+    free.set(spec, ok)
+    return ok
+  }
+  const out = new Set<string>()
+  for (const spec of imports.keys()) if (isFree(spec, new Set())) out.add(STANDARD_MODULE_IMPORTS[spec]!)
+  return out
+})()
+const SPEC_OF_STD_REF: ReadonlyMap<string, string> = new Map(Object.entries(STANDARD_MODULE_IMPORTS).map(([spec, ref]) => [ref, spec]))
+
+const controlSqliteMemo = new WeakMap<object, boolean>()
+/**
+ * Whether a control (`$*`) binding of this `$reducers` state could load `chronolog:sqlite`: false
+ * only when every control binding, and every standard module those import through this import
+ * map, is a SQLite-free standard module.
+ */
+export function controlMayUseSqlite(reducersRaw: JsonValue | undefined): boolean {
+  if (reducersRaw === null || reducersRaw === undefined || typeof reducersRaw !== 'object') return true
+  const hit = controlSqliteMemo.get(reducersRaw)
+  if (hit !== undefined) return hit
+  let result = false
+  try {
+    const config = reducersConfigOf(reducersRaw)
+    for (const [topic, binding] of Object.entries(config.topics)) {
+      if (!isControlTopic(topic)) continue
+      const ref = resolvedModuleRef(config, binding)
+      if (!SQLITE_FREE_STD_REFS.has(ref)) { result = true; break }
+      // Every standard module the graph imports must resolve, through this import map, to a
+      // SQLite-free standard source as well.
+      const todo = [SPEC_OF_STD_REF.get(ref)!]
+      const seen = new Set<string>()
+      while (todo.length > 0 && !result) {
+        const spec = todo.pop()!
+        if (seen.has(spec)) continue
+        seen.add(spec)
+        for (const m of STANDARD_MODULE_SOURCES[spec]!.matchAll(/from\s+'(chronolog\/[a-z-]+)'/gu)) {
+          const depRef = config.imports[m[1]!] ?? ''
+          if (!SQLITE_FREE_STD_REFS.has(depRef)) { result = true; break }
+          todo.push(SPEC_OF_STD_REF.get(depRef)!)
+        }
+      }
+      if (result) break
+    }
+  } catch {
+    result = true
+  }
+  controlSqliteMemo.set(reducersRaw, result)
+  return result
 }
 
 /**
@@ -1705,7 +1771,11 @@ export class TopicKernel {
     const controlHashes: string[] = []
     for (const [name, hash] of work.topicHashes) if (isControlTopic(name)) controlHashes.push(`${name}=${hash}`)
     controlHashes.sort()
-    const key = [op.opIdHex, work.historyDigests.get(PUBLIC_PARTITION) ?? ZERO_HASH, this.sandbox.sqliteBuiltinId ?? '', this.#policyContextDigest, ...controlHashes].join('\0')
+    // The SQLite builtin is part of the key only when some control binding could load it (or the
+    // op rebinds `$reducers`): a replica's control kernel (no SQLite) and its main kernel (SQLite),
+    // and a kernel rebuilt once SQLite loads, then share every evaluation of the control history.
+    const sqliteKey = op.core.updates.some(u => u.topic === '$reducers') || controlMayUseSqlite(work.topics.$reducers) ? this.sandbox.sqliteBuiltinId ?? '' : ''
+    const key = [op.opIdHex, work.historyDigests.get(PUBLIC_PARTITION) ?? ZERO_HASH, sqliteKey, this.#policyContextDigest, ...controlHashes].join('\0')
     const hit = store.get(key)
     if (hit !== undefined) {
       perfCount('kernel.publicEvaluation.shared')

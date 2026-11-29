@@ -75,6 +75,9 @@ const genesisShape = process.argv.includes('--genesis')
  * the 3 control ops newer than it (bundle). `--sizes` are control op counts (default 30,77,200).
  */
 const controlCase = process.argv.includes('--control')
+const membersCount = Number(arg('members', '0'))
+const asMember = process.argv.includes('--as-member')
+const rotateEach = process.argv.includes('--rotate')
 
 async function profiled<T>(label: string, fn: () => Promise<T>): Promise<T> {
   if (profileDir === undefined) return fn()
@@ -116,6 +119,16 @@ for (const n of sizes) {
     genesis: created.genesisBytes, casNodes, ...(epochKeys === undefined ? {} : { epochKeys }),
   })
   const author = await open(new MemoryBytesStore())
+  // `--members M`: the page also admitted M PQ devices (each admission seals its lockboxes); with
+  // `--as-member` the cold visit is the last of them (no epoch key: it unseals its lockbox).
+  let visitor: Awaited<ReturnType<typeof pqDevice>> | null = null
+  for (let i = 0; i < membersCount; i++) {
+    const m = await pqDevice()
+    visitor = m
+    await author.admitMember({ publicKey: m.identity.publicKey, wrapKey: m.wrap.publicKey, pqWrapKey: m.pq.publicKey, reader: true, writer: true, authorTimestampMs: BigInt(500 + 2 * i) })
+    // `--rotate`: a key rotation after every admission (every epoch boxes every member).
+    if (rotateEach) await author.rotateEpoch({ authorTimestampMs: BigInt(501 + 2 * i) })
+  }
   for (let i = 0; i < n; i++) {
     const op = await author.command('set', { id: `m${i}`, subject: `Subject ${i}`, body: `Body of message ${i} `.repeat(8) }, { authorTimestampMs: BigInt(1_000 + i) })
     if ((await op.materialized()).outcome !== 'accepted') throw new Error('bench op rejected')
@@ -134,7 +147,12 @@ for (const n of sizes) {
       resetPerfCounters()
       clearVerifyMemo?.()
       const t0 = performance.now()
-      const session = await open(store, genesisShape ? [...created.casNodes, ...facts.casNodes] : created.casNodes)
+      const session = asMember && visitor !== null
+        ? await createApplicationSession({
+            device: await openApplicationDevice({ store, create: true, managedSigner: visitor.identity, managedWrapKey: visitor.wrap, managedPqWrapKey: visitor.pq }),
+            genesis: created.genesisBytes, casNodes: created.casNodes,
+          })
+        : await open(store, genesisShape ? [...created.casNodes, ...facts.casNodes] : created.casNodes)
       const t1 = performance.now()
       await profiled(`coldmerge-${kind}-${n}-${r}`, () => session.mergeFacts(genesisShape
         ? { publicOps: facts.publicOps, encryptedEnvelopes: facts.encryptedEnvelopes, casNodes: facts.casNodes, retentions: [], evidence: [] }
@@ -149,7 +167,11 @@ for (const n of sizes) {
       await native?.close()
     }
     row[kind] = { openMs: median(openTimes), mergeMs: median(mergeTimes), firstReadMs: median(readTimes), counters }
-    console.log(`N=${n} ${kind}: open ${median(openTimes).toFixed(0)} ms, merge ${median(mergeTimes).toFixed(0)} ms, first read ${median(readTimes).toFixed(0)} ms`)
+    console.log(`N=${n}${membersCount > 0 ? ` members=${membersCount}` : ''} ${kind}: open ${median(openTimes).toFixed(0)} ms, merge ${median(mergeTimes).toFixed(0)} ms, first read ${median(readTimes).toFixed(0)} ms`)
+    if (membersCount > 0 || process.argv.includes('--counters')) {
+      const pick = ['vm.reduce', 'vm.query', 'vm.authorize', 'vm.verify', 'vm.bridge.view', 'vm.bridge.member', 'vm.bridge.host', 'vm.image.restore', 'vm.newContext', 'vm.native.call', 'session.rematerialize', 'session.rematerialize.ms', 'sha256Sync', 'sha256Sync.bytes', 'cbor.encode']
+      console.log('  ' + pick.map(k => `${k}=${Math.round(counters[k] ?? 0)}`).join(' '))
+    }
   }
   results.push(row)
 }

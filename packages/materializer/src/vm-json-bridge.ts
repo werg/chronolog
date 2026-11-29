@@ -308,12 +308,14 @@ export class JsonBridge {
     if (value === undefined || Array.isArray(value)) throw new Error('VIEW_ID_INVALID')
     const lookups = (this.#lookups.get(id) ?? 0) + 1
     this.#lookups.set(id, lookups)
-    if (lookups >= VIEW_LOOKUPS_BEFORE_FILL) {
-      const shape = jsonShape(value)
-      // A reducer reading many keys of a small object gets the object in one fill (a function of
-      // the access pattern and the content only, so sharing never changes it).
-      if (shape.nodes <= VIEW_FILL_INLINE_NODES && shape.size <= VIEW_FILL_INLINE_SIZE) return this.node(id)
-    }
+    const shape = jsonShape(value)
+    // An object small enough to have been sent inline (it is lazy only because its parent was
+    // large, e.g. one lockbox in a map of them) is filled by its first lookup: one host call
+    // instead of one per key. A reducer reading many keys of a somewhat larger object gets it in
+    // one fill too. Both are functions of the access pattern and the content only, so sharing
+    // never changes them.
+    if (shape.nodes <= VIEW_INLINE_NODES && shape.size <= VIEW_INLINE_SIZE) return this.node(id)
+    if (lookups >= VIEW_LOOKUPS_BEFORE_FILL && shape.nodes <= VIEW_FILL_INLINE_NODES && shape.size <= VIEW_FILL_INLINE_SIZE) return this.node(id)
     const rec = value as Readonly<Record<string, JsonValue>>
     if (!Object.hasOwn(rec, key) || rec[key] === undefined) {
       this.#meter(2, 0)

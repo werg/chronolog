@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hashDomainSync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hashDomainSync, perfCounters, utf8 } from '@chronolog/canonical'
 import { encodeCanonicalJsonCbor, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { jsonDigest, jsonShape } from './json-tree.js'
@@ -213,6 +213,23 @@ describe('JSON views across the QuickJS boundary', () => {
     expect(a).toEqual({ ok: true, value: expect.objectContaining({ state: { out: expected, frozen: true, n: 20, zz: false } }) })
     expect(a).toEqual(b)
     expect(await fuelOf(new QuickJsSandbox(), input({ state: shared, payload }))).toBe(await fuelOf(new QuickJsSandbox(), input({ state: copied, payload })))
+  })
+
+  it('fill a record small enough to inline on its first key read, even inside a lazy map', async () => {
+    // Reads three fields of one lockbox-sized record in a map too large to inline: the record is
+    // one host reply, not one per key (bucketed maps of lockboxes and member records).
+    const input = await setup(`export default { reduce(state, tx) {
+      const r = state.members[tx.payload.key];
+      return { ok: true, state: [r.publicKey, r.reader, r.weight, Object.isFrozen(r)] };
+    } }`)
+    const key = (7).toString(16).padStart(64, '0')
+    const before = perfCounters()['vm.bridge.view'] ?? 0
+    const res = await new QuickJsSandbox().invoke(input({ state: bigState(150), payload: { key } }))
+    expect(res).toEqual({ ok: true, value: expect.objectContaining({ state: [key, true, 7.5, true] }) })
+    // The root fill, members' key lookup and the record's single fill.
+    expect((perfCounters()['vm.bridge.view'] ?? 0) - before).toBeLessThanOrEqual(3)
+    const { shared, copied } = sharedVariant()
+    expect(await fuelOf(new QuickJsSandbox(), input({ state: shared, payload: { key } }))).toBe(await fuelOf(new QuickJsSandbox(), input({ state: copied, payload: { key } })))
   })
 
   it('report invalid outputs exactly as before, counting shared subtrees toward the limits', async () => {
