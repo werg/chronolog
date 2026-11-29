@@ -357,6 +357,22 @@ evaluates them (`KernelOperationInput.load`), a decryption. A head is a function
 bytes, so `fact-heads` never goes stale; a store written before it reads its envelopes once and
 writes the heads. Inspection, `operations.get`/`retry` and idempotency see held ops as stored.
 
+**Log keys only, and fact packs.** A device whose sealed local cache is listed under `v2/<logId>/`
+lists only that prefix: the CAS index is partial (`ContentAddressedStore.markPartial`), nodes are
+read from the store on first use, and GC, `deleteNodes` and full exports list the CAS keys once
+(`indexAll`). On private logs the envelopes of folded, settled encrypted ops move into immutable CAS
+fact packs of 256 ops (`chronolog-fact-pack/v1`, fold option `pack`) after each cache persist; one
+`fact-packs` record (86 bytes per envelope: op id, digest, order fields, group, epoch, place)
+indexes them, and their `enc-env/` keys and in-memory entries go. A warm open reads that record and
+lists only the unpacked suffix, so the listing does not grow with history. Packed ops are not
+kernel inputs while the main kernel has folded them (`materialize(inputs, { folded })`): a rewind
+into packed history asks for the ops it replays, which are unpacked and stored under their own keys
+again until they fold again; a history policy, a provisional snapshot or a cache older than the packs
+makes every op an input (`unpackAll`). Lookups, exports, reconciliation (the packed digests are a
+sorted base of the private `FactIdSet`) and serving peers read packs on demand. A store written
+before packs migrates on its first open (its envelopes are read once). Local-pending own ops and
+public ops (inputs of the control kernel) stay individual.
+
 A store without a sealed local cache (a never-opened device) skips all of this: it reads the
 log's few keys and nothing else (`session.open.cold` counts it, `session.open.warm` the probe).
 CAS read-ahead stops at half the cache (entries or bytes), so it never evicts. Cold first visit,

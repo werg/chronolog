@@ -597,6 +597,15 @@ interface KernelMutableState {
   stateRoot: string
 }
 
+export interface KernelMaterializeOptions {
+  /**
+   * The caller holds every folded op it leaves out of `inputs` (they stay eligible): the kernel
+   * then neither expects them among the inputs nor treats their absence as leaving the eligible
+   * set, and asks for the inputs of the ones a rewind to a fold checkpoint replays again.
+   */
+  readonly folded?: (opId: string) => KernelOperationInput | undefined
+}
+
 export interface KernelMaterializeResult {
   readonly revision: KernelRevision
   readonly outcomes: readonly KernelOperationOutcome[]
@@ -1465,6 +1474,11 @@ export class TopicKernel {
     return this.#outcomes
   }
 
+  /** Op ids of archived (folded) outcomes from position `from` on, in canonical order. */
+  archivedOpIds(from = 0): string[] {
+    return this.#archive.slice(Math.max(0, from)).map(o => o.opId)
+  }
+
   /** Number of archived (folded) outcomes, which precede `materializedOutcomes`. */
   get archivedCount(): number {
     return this.#archive.length
@@ -1913,8 +1927,8 @@ export class TopicKernel {
    * Deterministically materialize an eligible operation set (arbitrary input order; sorted internally).
    * Rewinds only to the earliest snapshot before the first changed position (suffix replay).
    */
-  async materialize(inputs: readonly KernelOperationInput[]): Promise<KernelMaterializeResult> {
-    return this.#exclusive(() => perfTimeAsync('kernel.materialize', () => this.#materializeNow(inputs)))
+  async materialize(inputs: readonly KernelOperationInput[], options: KernelMaterializeOptions = {}): Promise<KernelMaterializeResult> {
+    return this.#exclusive(() => perfTimeAsync('kernel.materialize', () => this.#materializeNow(inputs, options.folded)))
   }
 
   /**
@@ -1927,7 +1941,7 @@ export class TopicKernel {
     return run
   }
 
-  async #materializeNow(inputs: readonly KernelOperationInput[]): Promise<KernelMaterializeResult> {
+  async #materializeNow(inputs: readonly KernelOperationInput[], heldFolded?: (opId: string) => KernelOperationInput | undefined): Promise<KernelMaterializeResult> {
     if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
     // A pass that rewound into folded history failed mid-way: its live logs reach below the
     // frontier, so only a full replay by the caller is exact.
@@ -1952,7 +1966,7 @@ export class TopicKernel {
     // A folded op left the eligible set (e.g. history admission now excludes it): rewind to a
     // fold checkpoint before it, as an unfolded kernel would have rewound to before it.
     let missingAt: number | null = null
-    if (archivedHeld !== this.#archive.length) {
+    if (heldFolded === undefined && archivedHeld !== this.#archive.length) {
       const held = new Set<string>()
       for (const item of inputs) held.add(metaOf(item).opIdHex)
       missingAt = Math.max(0, this.#archive.findIndex(o => !held.has(o.opId)))
@@ -2020,7 +2034,7 @@ export class TopicKernel {
       const late = firstKey !== null && last !== null && compareOperationOrder(firstKey, last) <= 0
       if (late || missingAt !== null) {
         const cp = this.#checkpointBefore(missingAt ?? Number.POSITIVE_INFINITY, late ? firstKey : null)
-        unfold = cp === null ? null : await this.#prepareUnfold(cp, inputs, entries)
+        unfold = cp === null ? null : await this.#prepareUnfold(cp, inputs, entries, heldFolded)
         if (unfold === null) throw new Error('KERNEL_FRONTIER_REWIND')
         eligible = unfold.eligible
         diff = 0
@@ -2038,7 +2052,7 @@ export class TopicKernel {
     if (snapshotAt === undefined && unfold === null && diff < eligible.length) {
       const first = operationOrderOf(eligible[diff]!)
       const cp = this.#checkpointBefore(Number.POSITIVE_INFINITY, { authorTimestampMs: first.authorTimestampMs, author: first.author, opId: eligible[diff]!.opId })
-      unfold = cp === null ? null : await this.#prepareUnfold(cp, inputs, entries)
+      unfold = cp === null ? null : await this.#prepareUnfold(cp, inputs, entries, heldFolded)
       if (unfold !== null) {
         eligible = unfold.eligible
         diff = 0
@@ -2197,7 +2211,7 @@ export class TopicKernel {
    * when the checkpoint was taken by this kernel), the archived outcomes after it and the eligible
    * order with their ops back in it. Nothing is committed until the replay succeeds.
    */
-  async #prepareUnfold(cp: FoldCheckpoint, inputs: readonly KernelOperationInput[], entries: readonly SortedInputEntry<KernelOperationInput>[]): Promise<Unfold | null> {
+  async #prepareUnfold(cp: FoldCheckpoint, inputs: readonly KernelOperationInput[], entries: readonly SortedInputEntry<KernelOperationInput>[], folded?: (opId: string) => KernelOperationInput | undefined): Promise<Unfold | null> {
     const state = cp.snapshot !== null ? { snapshot: cp.snapshot, seen: this.#seen } : await this.#loadCheckpoint(cp)
     if (state === null) return null
     const moved = this.#archive.slice(cp.pos)
@@ -2206,6 +2220,14 @@ export class TopicKernel {
     for (const item of inputs) {
       const id = metaOf(item).opIdHex
       if (wanted.delete(id)) back.push({ id, item })
+    }
+    // Folded ops the caller left out (held, see `KernelMaterializeOptions.folded`) come back by id.
+    if (folded !== undefined) {
+      for (const id of wanted) {
+        const item = folded(id)
+        if (item === undefined) return null
+        back.push({ id, item })
+      }
     }
     this.#sortedInputs.reset()
     perfCount('kernel.unfold')

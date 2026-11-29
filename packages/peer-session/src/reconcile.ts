@@ -51,17 +51,33 @@ function lowerBound(ids: readonly string[], target: string): number {
  * fingerprint words) is rebuilt lazily on the first range query after a change, so bulk loads and
  * live appends stay O(1) and reconciliation rounds pay one O(N log N) sort at most.
  */
+/** Ids held outside the set's own members (packed facts): sorted on demand, never removed. */
+export interface FactIdBase {
+  readonly size: number
+  has(id: string): boolean
+  /** Every id, sorted. */
+  sorted(): readonly string[]
+}
+
 export class FactIdSet {
   readonly #set = new Set<string>()
   #sorted: string[] | null = []
   #words = new Uint32Array(0)
+  #base: FactIdBase | null = null
 
-  get size(): number { return this.#set.size }
+  get size(): number { return this.#set.size + (this.#base?.size ?? 0) }
 
-  has(id: string): boolean { return this.#set.has(id) }
+  has(id: string): boolean { return this.#set.has(id) || this.#base?.has(id) === true }
+
+  /** Ids held as a base (packed facts); members already in it leave the own set. */
+  setBase(base: FactIdBase | null): void {
+    this.#base = base
+    if (base !== null) for (const id of [...this.#set]) if (base.has(id)) this.#set.delete(id)
+    this.#sorted = null
+  }
 
   add(id: string): boolean {
-    if (this.#set.has(id)) return false
+    if (this.has(id)) return false
     if (!HEX.test(id)) throw new Error('FACT_ID_INVALID')
     this.#set.add(id); this.#sorted = null
     return true
@@ -73,11 +89,21 @@ export class FactIdSet {
     return true
   }
 
-  clear(): void { this.#set.clear(); this.#sorted = [] ; this.#words = new Uint32Array(0) }
+  clear(): void { this.#set.clear(); this.#base = null; this.#sorted = [] ; this.#words = new Uint32Array(0) }
 
   #index(): string[] {
     if (this.#sorted === null) {
-      const sorted = [...this.#set].sort()
+      const own = [...this.#set].sort()
+      const base = this.#base?.sorted() ?? []
+      let sorted: string[]
+      if (base.length === 0) sorted = own
+      else {
+        sorted = new Array<string>(own.length + base.length)
+        let i = 0, j = 0, k = 0
+        while (i < own.length && j < base.length) sorted[k++] = own[i]! < base[j]! ? own[i++]! : base[j++]!
+        while (i < own.length) sorted[k++] = own[i++]!
+        while (j < base.length) sorted[k++] = base[j++]!
+      }
       const packed = new Uint32Array(sorted.length * 4)
       for (let i = 0; i < sorted.length; i++) packed.set(words(sorted[i]!), i * 4)
       this.#sorted = sorted; this.#words = packed
