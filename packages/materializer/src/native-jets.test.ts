@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { bytesToHex, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
+  canonicalEventPayload,
   generateEd25519KeyPair,
   operationIdDigest,
   type JsonValue,
@@ -29,7 +30,7 @@ function rng(seed: number): () => number {
 
 const CONTROL = ['$admission', '$keys', '$seals', '$publications', '$reducers'] as const
 
-async function world(nativeJets: 'on' | 'off' | 'shadow', keys: { admin: Uint8Array; bob: Uint8Array; eve: Uint8Array }, metered?: { readonly maxFuel: number }) {
+async function world(nativeJets: 'on' | 'off' | 'shadow', keys: { admin: Uint8Array; bob: Uint8Array; eve: Uint8Array; host: Uint8Array }, metered?: { readonly maxFuel: number }) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const std = await seedStandardModules(cas)
   const hex = (k: Uint8Array) => bytesToHex(k)
@@ -55,7 +56,8 @@ async function world(nativeJets: 'on' | 'off' | 'shadow', keys: { admin: Uint8Ar
           [hex(keys.admin)]: { publicKey: hex(keys.admin), wrapKey: 'a'.repeat(64), reader: true, writer: true, administrator: true, publisher: true },
           [hex(keys.bob)]: { publicKey: hex(keys.bob), wrapKey: 'b'.repeat(64), reader: true, writer: true, administrator: false },
         },
-        admission: { hostKey: 'c'.repeat(64) },
+        // A real host key, so attested admissions and the paranoid owner-device gate (P2) run.
+        admission: { hostKey: hex(keys.host), accounts: ['acct-owner'] },
         schedule: [{ effectiveAfterMs: -1, policy: { kind: 'open' } }],
       },
       $seals: { reducers: {}, paths: {} },
@@ -69,7 +71,7 @@ async function world(nativeJets: 'on' | 'off' | 'shadow', keys: { admin: Uint8Ar
 }
 
 /** A random control op: mostly well-formed actions of every std control module, with junk mixed in. */
-function randomUpdate(r: () => number, pks: readonly string[], opIds: readonly string[]): TopicUpdate {
+function randomUpdate(r: () => number, pks: readonly string[], opIds: readonly string[], attestations: readonly JsonValue[] = [], hostPk = ''): TopicUpdate {
   const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)]!
   const hex = (n: number) => Array.from({ length: n }, () => '0123456789abcdef'[Math.floor(r() * 16)]).join('')
   const junk = (): JsonValue => pick<JsonValue>([null, 0, -1, 1.5, '', 'x', true, [], {}, [1, 'a'], { a: { b: [null] } }, hex(64), 'cas:sha256-' + hex(64)])
@@ -82,7 +84,13 @@ function randomUpdate(r: () => number, pks: readonly string[], opIds: readonly s
     input = junk()
   } else if (topic === '$admission') {
     input = pick<() => JsonValue>([
-      () => ({ action: 'setMember', member: { publicKey: key(), wrapKey: hex(64), ...grant(), ...(r() < 0.2 ? { subject: 'agent' } : {}) } }),
+      () => ({ action: 'setMember', member: { publicKey: key(), wrapKey: hex(64), ...grant(), ...(r() < 0.2 ? { subject: 'agent' } : {}), ...(r() < 0.2 ? { attested: junk() } : {}) } }),
+      // Host-attested admissions (owner devices, agents, another account), some with a mismatched member.
+      () => {
+        const att = attestations.length > 0 ? pick(attestations) as { payload: { publicKey: string; subject?: string } } : null
+        if (att === null) return junk()
+        return { action: 'setMember', member: { publicKey: r() < 0.9 ? att.payload.publicKey : key(), ...grant(), ...(att.payload.subject === 'agent' && r() < 0.9 ? { subject: 'agent' } : {}) }, attestation: att as unknown as JsonValue }
+      },
       () => ({ action: 'removeMember', publicKey: key() }),
       () => ({ action: 'setMode', mode: pick(['attested', 'paranoid', 'strict', 'open', junk()]) }),
       () => ({ action: 'createInvite', invite: { id: pick(['i1', 'i2', hex(8)]), role: pick(['reader', 'writer', 'admin', 'x']), ...(r() < 0.5 ? { maxUses: Math.floor(r() * 3) } : {}) } }),
@@ -96,7 +104,9 @@ function randomUpdate(r: () => number, pks: readonly string[], opIds: readonly s
       () => ({ action: 'setSignalPolicy', policy: { rules: [{ topicPattern: pick(['*', 'a.*', 'b']), effect: pick(['allow', 'deny', 'x']), authors: [pick(['reader', 'writer', '*', 'scope:a', key()])] }] } }),
       () => ({ action: 'setTopicAccess', topic: pick(['notes', 'x']), access: { allowPublicWrite: r() < 0.5, requiredCapability: pick(['writer', 'scope:a']) } }),
       () => ({ action: 'setGroupPolicy', groupPolicy: { minSuite: pick(['hpke-x25519-aes256gcm', 'hpke-xwing-aes256gcm']) } }),
-      () => ({ action: 'pinHostKey', hostKey: pick([hex(64), junk()]) }),
+      () => ({ action: 'pinHostKey', hostKey: hostPk !== '' && r() < 0.7 ? hostPk : pick([hex(64), junk()]) }),
+      // Leaving paranoid mode (owner-device gate, P2).
+      () => ({ action: 'setMode', mode: r() < 0.5 ? 'paranoid' : 'attested' }),
       () => ({ action: pick(['blockAuthor', 'vouchAuthor', 'unblockAuthor']), author: key() }),
       () => ({ action: 'admit', member: { publicKey: key() } }),
     ])()
@@ -131,18 +141,30 @@ function randomUpdate(r: () => number, pks: readonly string[], opIds: readonly s
   return { topic, input }
 }
 
-async function differential(seeds: readonly number[], mode: 'on' | 'shadow', metered?: { readonly maxFuel: number }) {
-  const [admin, bob, eve] = await Promise.all([generateEd25519KeyPair(), generateEd25519KeyPair(), generateEd25519KeyPair()])
-  const keys = { admin: admin.publicKeyBytes, bob: bob.publicKeyBytes, eve: eve.publicKeyBytes }
+async function differential(seeds: readonly number[], mode: 'on' | 'shadow', metered?: { readonly maxFuel: number }): Promise<Set<string>> {
+  const codes = new Set<string>()
+  const [admin, bob, eve, host] = await Promise.all([generateEd25519KeyPair(), generateEd25519KeyPair(), generateEd25519KeyPair(), generateEd25519KeyPair()])
+  const keys = { admin: admin.publicKeyBytes, bob: bob.publicKeyBytes, eve: eve.publicKeyBytes, host: host.publicKeyBytes }
   const pks = [keys.admin, keys.bob, keys.eve].map(k => bytesToHex(k))
+  const sign = async (payload: Record<string, JsonValue>): Promise<JsonValue> => ({
+    payload,
+    signature: bytesToHex(new Uint8Array(await crypto.subtle.sign('Ed25519', host.privateKey, Uint8Array.from(utf8(canonicalEventPayload(['chronolog/host-attestation/v2', payload]))).buffer))),
+  })
 for (const seed of seeds) {
       const r = rng(seed)
       const vm = await world('off', keys, metered)
       const native = await world(mode, keys, metered)
+      const logIdHex = bytesToHex(vm.logId)
+      const attestations: JsonValue[] = []
+      for (const pk of pks) {
+        for (const extra of [{ accountId: 'acct-owner' }, { accountId: 'acct-owner', subject: 'agent' }, { accountId: 'acct-other' }]) {
+          attestations.push(await sign({ logId: logIdHex, publicKey: pk, issuedAt: 1000, expiresAtMs: 10_000_000, ...extra }))
+        }
+      }
       const ops: KernelOperationInput[] = []
       for (let i = 0; i < 120; i++) {
         const author = [keys.admin, keys.admin, keys.bob, keys.eve][Math.floor(r() * 4)]!
-        const updates = [randomUpdate(r, pks, ops.map(o => bytesToHex(o.opId)))]
+        const updates = [randomUpdate(r, pks, ops.map(o => bytesToHex(o.opId)), attestations, bytesToHex(keys.host))]
         if (r() < 0.1) updates.push(randomUpdate(r, pks, []))
         const core: OperationCore = {
           version: 1, logId: vm.logId, author, operationId: `op-${String(seed)}-${String(i)}`,
@@ -167,8 +189,10 @@ for (const seed of seeds) {
         expect(await native.query(topic, q as JsonValue)).toEqual(await vm.query(topic, q as JsonValue))
       }
       expect(native.outcomes.some(o => o.outcome === 'accepted')).toBe(true)
+      for (const o of vm.outcomes) codes.add(o.rejectionCode ?? `accepted:${o.events.map(e => e.topic).join(',')}`)
       vm.dispose(); native.dispose()
     }
+  return codes
 }
 
 describe('native jets', () => {
@@ -179,7 +203,11 @@ describe('native jets', () => {
 
   it('match QuickJS on generated control-op streams: outcomes, events, state roots and queries', async () => {
     resetPerfCounters()
-    await differential([1, 2, 3, 4, 5, 6], 'on')
+    const codes = await differential([1, 2, 3, 4, 5, 6], 'on')
+    // The streams reach the attested and paranoid paths (P2), not only their rejections.
+    expect([...codes].some(c => c.includes('$admission.member'))).toBe(true)
+    expect(codes.has('paranoid_downgrade_forbidden')).toBe(true)
+    expect(codes.has('attestation_signature_invalid') || codes.has('attestation_subject_mismatch') || codes.has('attestation_policy_mismatch')).toBe(true)
     const counters = perfCounters()
     expect(counters['vm.native.call'] ?? 0).toBeGreaterThan(500)
   }, 120_000)
