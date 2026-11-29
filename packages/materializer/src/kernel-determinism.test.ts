@@ -72,6 +72,36 @@ function genesis(
 }
 
 describe('TopicKernel consensus determinism', () => {
+  it('reaches the same state and outcomes as one full pass under random out-of-order arrival batches', async () => {
+    const LAST = `export default { reduce(s, tx) { const list = Array.isArray(s) ? s : []; return { ok: true, state: [...list, tx.payload].slice(-8) }; } };`
+    for (let seed = 1; seed <= 6; seed++) {
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const last = await put(cas, LAST)
+      const g = genesis({}, {}, { list: { module: last } })
+      let a = seed * 7919
+      const rand = (): number => { a = (a * 1103515245 + 12345) % 2147483648; return a / 2147483648 }
+      const probe = new TopicKernel({ genesis: g, cas })
+      const ops = Array.from({ length: 120 }, (_, i) => op(probe, `s${seed}-${i}`, BigInt(1 + Math.floor(rand() * 400)), [{ topic: 'list', input: i }]))
+      probe.dispose()
+      const incremental = new TopicKernel({ genesis: g, cas })
+      const held: KernelOperationInput[] = []
+      const pending = [...ops]
+      while (pending.length > 0) {
+        const batch = pending.splice(0, 1 + Math.floor(rand() * (rand() < 0.1 ? 30 : 3)))
+        held.push(...batch)
+        // Inputs arrive in arbitrary order every pass.
+        const shuffled = [...held].sort(() => rand() - 0.5)
+        await incremental.materialize(shuffled)
+      }
+      const full = new TopicKernel({ genesis: g, cas })
+      const want = await full.materialize(ops)
+      expect(incremental.revision('local')).toEqual(want.revision)
+      expect(incremental.outcomes.map(o => [o.opId, o.outcome, o.rejectionCode])).toEqual(want.outcomes.map(o => [o.opId, o.outcome, o.rejectionCode]))
+      incremental.dispose()
+      full.dispose()
+    }
+  })
+
   it('re-evaluates nested control queries after another topic changes', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const set = await put(cas, SET_MODULE)

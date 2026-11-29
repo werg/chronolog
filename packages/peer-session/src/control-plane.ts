@@ -16,13 +16,17 @@ export interface AdmissionOpRef {
   readonly visibility: 'public' | 'encrypted'
 }
 
+const opRefs = new WeakMap<KernelOperationInput, AdmissionOpRef>()
+
+/** The admission ref of a kernel input (memoized per input object: inputs and their order fields are immutable). */
 export function admissionOpRef(input: KernelOperationInput): AdmissionOpRef {
-  return {
-    opId: bytesToHex(input.opId),
-    author: bytesToHex(inputOrder(input).author),
-    authorTimestampMs: inputOrder(input).authorTimestampMs,
-    visibility: inputOrder(input).visibility,
+  let ref = opRefs.get(input)
+  if (ref === undefined) {
+    const order = inputOrder(input)
+    ref = { opId: bytesToHex(input.opId), author: bytesToHex(order.author), authorTimestampMs: order.authorTimestampMs, visibility: order.visibility }
+    opRefs.set(input, ref)
   }
+  return ref
 }
 
 export interface MaterializeControlOptions {

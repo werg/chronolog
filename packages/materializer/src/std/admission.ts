@@ -115,7 +115,34 @@ function membersMap(raw) {
   return isPlainMap(raw) ? raw : {};
 }
 
-function normalizeMember(m) {
+/**
+ * The \`attested\` record of a member (P2): the host attestation its admission op carried, kept so
+ * any replica can re-verify it against \`admission.hostKey\`. Null when absent or malformed.
+ */
+function attestedRecord(raw, publicKey) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const att = raw.attestation;
+  if (typeof raw.accountId !== 'string' || raw.accountId.length < 1 || raw.accountId.length > 256) return null;
+  if (typeof raw.subject !== 'string' || raw.subject.length < 1 || raw.subject.length > 64) return null;
+  if (!att || typeof att !== 'object' || !HEX64.test(att.signature || '') || !att.payload || typeof att.payload !== 'object' || Array.isArray(att.payload)) return null;
+  if (att.payload.publicKey !== publicKey || att.payload.accountId !== raw.accountId) return null;
+  return { accountId: raw.accountId, subject: raw.subject, attestation: { payload: att.payload, signature: att.signature } };
+}
+
+/** \`attested\` for a member admitted with a verified host attestation (subject \`device\` when unnamed). */
+function attestedFrom(attestation, publicKey) {
+  const p = attestation && attestation.payload;
+  if (!p || typeof p.accountId !== 'string') return null;
+  const subject = typeof p.subject === 'string' && p.subject.length > 0 ? p.subject : 'device';
+  return attestedRecord({ accountId: p.accountId, subject, attestation }, publicKey);
+}
+
+/**
+ * A member record. \`keepAttested\` carries an existing \`attested\` record forward (wrap-key
+ * rotation); it is otherwise dropped, so no input can set it: only \`setMember\` with a verified host
+ * attestation records one.
+ */
+function normalizeMember(m, keepAttested) {
   if (!m || typeof m !== 'object' || !HEX32.test(m.publicKey || '') ||
       (m.wrapKey !== undefined && m.wrapKey !== null && !HEX32.test(m.wrapKey)) ||
       (m.pqWrapKey !== undefined && m.pqWrapKey !== null && !HEX_XWING.test(m.pqWrapKey))) {
@@ -136,6 +163,7 @@ function normalizeMember(m) {
     ...(scopes && scopes.length > 0 ? { scopes } : {}),
     ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
     ...(typeof m.admittedBy === 'string' && HEX32.test(m.admittedBy) ? { admittedBy: m.admittedBy } : {}),
+    ...(keepAttested === true && attestedRecord(m.attested, m.publicKey) ? { attested: attestedRecord(m.attested, m.publicKey) } : {}),
     reader: Boolean(m.reader),
     writer: Boolean(m.writer),
     administrator: Boolean(m.administrator),
@@ -521,8 +549,22 @@ function evaluateHistoryAdmission(schedule, members, input) {
 
 const SNAPSHOT_TRUST_MODES = ['verify', 'administrators', 'none'];
 
-/** The log's snapshot trust policy (CRDT contract §4): 'verify' unless set otherwise. */
+/**
+ * Is the attested policy paranoid? A state written before the rename stores \`mode: 'strict'\`; it is
+ * read as paranoid (normalized on read), though \`setMode\` accepts only the new name.
+ */
+function isParanoid(adm) {
+  return adm.mode === 'paranoid' || adm.mode === 'strict';
+}
+
+/**
+ * The log's snapshot trust policy (CRDT contract §4): 'verify' unless set otherwise, and 'none'
+ * whatever is stored while the attested policy is paranoid (a concurrent field-level merge can
+ * never reopen trust under paranoid mode).
+ */
 function snapshotTrustOf(cur) {
+  const adm = cur.admission;
+  if (adm && typeof adm === 'object' && !Array.isArray(adm) && isParanoid(adm)) return 'none';
   return SNAPSHOT_TRUST_MODES.includes(cur.snapshotTrust) ? cur.snapshotTrust : 'verify';
 }
 
@@ -846,7 +888,7 @@ function inviteExhausted(inv) {
  */
 function preauthorizedGrant(cur, attPayload, member, tx) {
   const adm = cur.admission;
-  if (!adm || typeof adm !== 'object' || adm.mode === 'strict') return { ok: false, code: 'attestation_policy_mismatch' };
+  if (!adm || typeof adm !== 'object' || isParanoid(adm)) return { ok: false, code: 'attestation_policy_mismatch' };
   if (Array.isArray(adm.removed) && adm.removed.includes(member.publicKey)) return { ok: false, code: 'member_removed' };
   if (memberIn(cur.members, member.publicKey)) return { ok: false, code: 'attestation_policy_mismatch' };
   const attestedSubject = typeof attPayload.subject === 'string' && attPayload.subject.length > 0 ? attPayload.subject : null;
@@ -1123,6 +1165,35 @@ function policyOf(cur) {
   return cur.admission && typeof cur.admission === 'object' && !Array.isArray(cur.admission) ? cur.admission : { mode: 'attested' };
 }
 
+/** Is \`input\` an action paranoid mode reserves for an owner's device (P2)? */
+function paranoidGated(cur, input) {
+  if (!input || typeof input !== 'object') return false;
+  const adm = policyOf(cur);
+  if (input.action === 'setMode') return isParanoid(adm) && input.mode !== 'paranoid';
+  if (!isParanoid(adm)) return false;
+  if (input.action === 'setSnapshotTrust') return input.mode !== 'none';
+  return input.action === 'pinHostKey' || input.action === 'addAccount' || input.action === 'removeAccount';
+}
+
+/**
+ * Is \`actor\` an owner's device: a member whose recorded host attestation verifies against the
+ * current \`admission.hostKey\` for this log, names an account in \`admission.accounts\`, and is
+ * subject \`device\` (not an agent)? Re-verified here, so a forged record proves nothing.
+ */
+function ownerDevice(cur, actor, ctx) {
+  const m = memberIn(cur.members, actor);
+  const rec = m ? attestedRecord(m.attested, actor) : null;
+  if (!rec || rec.subject !== 'device') return false;
+  const adm = policyOf(cur);
+  if (!Array.isArray(adm.accounts) || !adm.accounts.includes(rec.accountId)) return false;
+  const p = rec.attestation.payload;
+  if ((typeof p.subject === 'string' && p.subject.length > 0 ? p.subject : 'device') !== 'device') return false;
+  if (typeof ctx.logId !== 'string' || p.logId !== ctx.logId) return false;
+  const hostKey = adm.hostKey;
+  if (!hostKey || !HEX32.test(hostKey)) return false;
+  return verifyEd25519(hostKey, canonicalJson([HOST_ATTESTATION_DOMAIN, p]), rec.attestation.signature);
+}
+
 /** Last-writer-wins (canonical order) update of one single-valued attested policy field. */
 function setPolicyField(cur, field, value, eventPayload) {
   return {
@@ -1140,7 +1211,7 @@ export const attestedAdmission = defineAdmission({
   setWrapKeys(cur, author, keys, atMs) {
     const existing = memberIn(cur.members, author);
     if (!existing || isMemberExpired(existing, atMs)) return null;
-    return { ...cur, members: putMember(cur.members, normalizeMember({ ...existing, ...keys })) };
+    return { ...cur, members: putMember(cur.members, normalizeMember({ ...existing, ...keys }, true)) };
   },
   roster: cur => ({
     removedMembers: cur.admission && Array.isArray(cur.admission.removed) ? cur.admission.removed : [],
@@ -1154,12 +1225,18 @@ export const attestedAdmission = defineAdmission({
     const { cur, input, tx, ctx, atMs } = env;
     const authorIsAdmin = env.can('administrator', tx.author);
 
+    // P2: under paranoid, leaving it (setMode / setSnapshotTrust) and changing who the host vouches
+    // for (pinHostKey / addAccount / removeAccount) take an administrator that is an owner's device.
+    if (authorIsAdmin && paranoidGated(cur, input) && !ownerDevice(cur, tx.author, ctx)) {
+      return { ok: false, code: 'paranoid_downgrade_forbidden' };
+    }
+
     if (input.action === 'setMember') {
       // An administrator admits anyone. Any other reader admits only a host-attested newcomer, and
       // only with exactly the grant the on-log policy pre-authorizes for it (administrator included).
       if (!authorIsAdmin && (!env.can('reader', tx.author) || !input.attestation)) return { ok: false, code: 'admin_required' };
       if (!input.member || typeof input.member !== 'object') return { ok: false, code: 'invalid_member' };
-      const next = normalizeMember({ ...input.member, admittedBy: tx.author });
+      let next = normalizeMember({ ...input.member, admittedBy: tx.author });
       const prev = memberIn(cur.members, next.publicKey);
       if (input.attestation) {
         const rejected = verifyHostAttestation(cur, input.attestation, input.member, tx, ctx);
@@ -1170,6 +1247,9 @@ export const attestedAdmission = defineAdmission({
           if (!grantMatches(next, pre.grant)) return { ok: false, code: 'attestation_policy_mismatch' };
         }
       }
+      // \`attested\` comes only from a verified host attestation; a later role change keeps it.
+      const attested = input.attestation ? attestedFrom(input.attestation, next.publicKey) : prev ? attestedRecord(prev.attested, next.publicKey) : null;
+      if (attested) next = { ...next, attested };
       const nextMembers = putMember(cur.members, next);
       if (prev && prev.administrator && !next.administrator && !kmSome(nextMembers, m => m.administrator)) {
         return { ok: false, code: 'last_admin_required' };
@@ -1372,7 +1452,7 @@ export const attestedAdmission = defineAdmission({
 
     // Single-valued policy fields: each action rewrites one field over the merged state.
     if (input.action === 'setMode') {
-      if (input.mode !== 'attested' && input.mode !== 'strict') return { ok: false, code: 'invalid_admission_mode' };
+      if (input.mode !== 'attested' && input.mode !== 'paranoid') return { ok: false, code: 'invalid_admission_mode' };
       return setPolicyField(cur, 'mode', input.mode, { mode: input.mode });
     }
 

@@ -11,6 +11,7 @@
  *   reopenNoCache   same, with the persisted materialized cache deleted (full replay from history)
  *   fresh           a fresh peer connects and reaches the author's revision (full history replay)
  *   freshSnapshot   same, with sync-v3 snapshot bootstrap (frontier restore + suffix only)
+ *   write           per-op latency of `--writes` (30) interactive writes after a warm open
  */
 import { performance } from 'node:perf_hooks'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -58,6 +59,7 @@ const scenarios = new Set(arg('scenarios', 'reopen,reopenNoCache,fresh,freshSnap
 if (process.argv.includes('--fuel')) process.env.CHRONOLOG_GENESIS_FUEL = arg('fuel', 'trusted')
 const jsonOut = process.argv.includes('--json') ? arg('json', 'coldopen-results.json') : undefined
 const privateLog = arg('private', 'true') === 'true'
+const writeCount = Number(arg('writes', '30'))
 /** `--settled`: a peer retains every op before the fixture closes, so no op stays `local-pending`. */
 const settled = process.argv.includes('--settled')
 const reps = Number(arg('reps', '3'))
@@ -233,6 +235,31 @@ async function timedFresh(f: Fixture, snapshot: boolean): Promise<Timed & { full
 }
 
 const results: unknown[] = []
+/**
+ * Interactive write latency at log size N: after a warm open, author `--writes` ops one at a time
+ * (each `command` awaited until materialized, as a page does) and report the median and p90.
+ */
+async function timedWrites(f: Fixture, kind: string, dir: string): Promise<{ medianMs: number; p90Ms: number; count: number }> {
+  const { store, close } = await storeFrom(kind, f.entries, dir, `write-${kind}-${f.n}`)
+  const session = await openSession(store, f.a, f)
+  const times: number[] = []
+  try {
+    await profiled(`write-${kind}-${f.n}`, async () => {
+      for (let i = 0; i < writeCount; i++) {
+        const t0 = performance.now()
+        const op = await session.command('set', { key: `w${i}`, value: i }, { authorTimestampMs: BigInt(10_000_000 + i) })
+        if ((await op.materialized()).outcome !== 'accepted') throw new Error('bench write rejected')
+        times.push(performance.now() - t0)
+      }
+    })
+  } finally {
+    await session.close()
+    await close()
+  }
+  const sorted = [...times].sort((a, b) => a - b)
+  return { medianMs: median(times), p90Ms: sorted[Math.floor(sorted.length * 0.9)]!, count: times.length }
+}
+
 const dir = await mkdtemp(join(tmpdir(), 'chronolog-coldopen-'))
 console.log(`load average ${loadavg().map(x => x.toFixed(1)).join(' ')}`)
 try {
@@ -246,6 +273,11 @@ try {
         const r = await timedReopen(f, kind, dir, false)
         row[`reopen.${kind}`] = r
         console.log(`  reopen ${kind}: median ${r.medianMs.toFixed(0)} ms (first ${r.ms.toFixed(0)}), ${r.storeValues} values / ${(r.storeBytes / 1024).toFixed(0)} KiB read, first read ${r.firstReadMs.toFixed(0)} ms`)
+      }
+      if (scenarios.has('write')) {
+        const r = await timedWrites(f, kind, dir)
+        row[`write.${kind}`] = r
+        console.log(`  write ${kind}: median ${r.medianMs.toFixed(1)} ms per op (p90 ${r.p90Ms.toFixed(1)}), ${r.count} ops command -> materialized after a warm open`)
       }
       if (scenarios.has('reopenNoHeads')) {
         const r = await timedReopen(f, kind, dir, false, true)

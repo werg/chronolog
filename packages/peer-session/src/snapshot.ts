@@ -26,9 +26,10 @@ import {
   type AdmissionEvidence,
   type SigningIdentity,
 } from '@chronolog/authority'
-import { computePartitionRoots, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
+import { computePartitionRoots, encodeMaterializedCache, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
 import type { ComputationResult } from '@chronolog/protocol'
 import { parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
+import { standardModuleHashes } from './standard-modules.js'
 import type { FactStore } from './fact-store.js'
 import type { SessionContent } from './session-content.js'
 import type { CheckpointBootstrapSnapshot, SessionCasNode } from './session-model.js'
@@ -128,6 +129,37 @@ interface PendingBundle {
 
 /** Store key (under `v2/<logId>/`) of the bundle a provisional state rests on. */
 export const PROVISIONAL_SNAPSHOT_KEY = 'provisional-snapshot'
+
+/**
+ * Is `sealer` an administrator in `kernel`'s current `$admission` state, and not a removed member?
+ * (CRDT contract §7: a bundle is trusted without replay only while its sealer still is one.)
+ */
+export async function stillAdministrator(kernel: TopicKernel, sealer: string): Promise<boolean> {
+  try {
+    if (await kernel.query('$admission', { kind: 'can', capability: 'administrator', actor: sealer }) !== true) return false
+  } catch {
+    return false
+  }
+  const state = kernel.topic('$admission')
+  const admission = state !== null && typeof state === 'object' && !Array.isArray(state) ? (state as { readonly admission?: unknown }).admission : undefined
+  const removed = admission !== null && typeof admission === 'object' && !Array.isArray(admission) ? (admission as { readonly removed?: unknown }).removed : undefined
+  return !(Array.isArray(removed) && removed.includes(sealer))
+}
+
+/** `session.snapshotDelta()`: what a bundle of the current state adds to one exported earlier. */
+export interface SnapshotDelta {
+  /** State root of the state a bundle would export now. */
+  readonly stateRoot: string
+  /** Whether the earlier state was known (false: every page counted). */
+  readonly known: boolean
+  /** CAS pages (nodes) and their bytes reachable now but not from the earlier state. */
+  readonly pages: number
+  readonly bytes: number
+  /** Encoded size of the frontier itself (topics and order ids), shipped with every bundle. */
+  readonly stateBytes: number
+}
+
+const EMPTY_SET: ReadonlySet<string> = new Set()
 
 export class SessionSnapshots {
   readonly #o: SessionSnapshotsOptions
@@ -278,7 +310,11 @@ export class SessionSnapshots {
     if (header !== undefined && !await this.#verified(header)) {
       const policy = await this.#trustPolicy()
       if (policy === 'none') return false
-      trust = policy === 'administrators' && await this.#wasAdministrator(header.sealer, BigInt(cache.frontierMaxTimestampMs ?? 0n))
+      // An administrator at the frontier who is still one now: a removed admin can seal a bundle
+      // claiming an old frontier, which a cold replica holds no op to contradict.
+      trust = policy === 'administrators' &&
+        await this.#wasAdministrator(header.sealer, BigInt(cache.frontierMaxTimestampMs ?? 0n)) &&
+        await stillAdministrator(this.#ownKernel(), header.sealer)
         ? 'trusted'
         : 'provisional'
     }
@@ -313,6 +349,21 @@ export class SessionSnapshots {
     } catch {
       return 'verify'
     }
+  }
+
+  /**
+   * Re-judge a frontier trusted without replay against the current control state: when its sealer
+   * is no longer an administrator (removed) or `snapshotTrust` is no longer `administrators`, it
+   * becomes provisional and the background replay verifies it. True when it was downgraded.
+   */
+  async recheckTrusted(): Promise<boolean> {
+    const trusted = this.#trusted
+    if (trusted === null) return false
+    if (await this.#trustPolicy() === 'administrators' && await stillAdministrator(this.#ownKernel(), trusted.sealer)) return false
+    if (this.#trusted !== trusted) return false
+    this.#trusted = null
+    this.#provisional = trusted
+    return true
   }
 
   /** Was `sealer` an administrator at the bundle's frontier (by this replica's own `$admission`)? */
@@ -544,28 +595,9 @@ export class SessionSnapshots {
    * its embedded evidence) when there is one, otherwise the current frontier (provisional for
    * receivers). Private logs seal the body under the current default epoch key.
    */
-  async export(options: { readonly includeReachableCas?: boolean; readonly minOps?: number }): Promise<Uint8Array | null> {
+  /** The state a bundle exports: the latest verified checkpoint's, else the main kernel's frontier. */
+  async #exportFrontier(): Promise<{ readonly cache: KernelMaterializedCache; readonly roots: Set<string>; readonly partitions: SnapshotBundleHeader['partitions']; readonly evidence: readonly AdmissionEvidence[]; readonly derivation: ComputationResult } | null> {
     const kernel = this.#o.kernel()
-    const totalOps = kernel.materializedOutcomes.length + kernel.frontierOrderLength
-    if (
-      totalOps < (options.minOps ?? 1) ||
-      kernel.pendingDependencies.length > 0 ||
-      // Never relay state this replica has not verified itself.
-      this.#provisional !== null || this.#o.controlProvisional() ||
-      // Topics of other key groups would leak to every default-key holder (bundles are sealed
-      // under the default epoch key only).
-      this.#o.hasGroupBindings()
-    ) {
-      return null
-    }
-    let encryption: { readonly epoch: number; readonly key: Uint8Array } | undefined
-    if (this.#o.privateLog) {
-      if (this.#o.blindHostMode) return null
-      const epoch = this.#o.currentDefaultEpoch()
-      const key = epoch >= 0 ? this.#o.defaultKey(epoch) : undefined
-      if (key === undefined) return null
-      encryption = { epoch, key }
-    }
     const attested = await this.#attestedFrontier()
     let cache: KernelMaterializedCache, roots: Set<string>, partitions: SnapshotBundleHeader['partitions'], evidence: readonly AdmissionEvidence[], derivation: ComputationResult
     if (attested !== null) {
@@ -588,8 +620,79 @@ export class SessionSnapshots {
     }
     this.#replayBase = derivation
     roots.add(cache.seenOpsRoot)
-    // The output descriptor always travels with its cache, even when the caller omits reachable
-    // history/application data: opening can verify outputRef → cache bytes without replay.
+    return { cache, roots, partitions, evidence, derivation }
+  }
+
+  /** CAS roots of the last few exported states, by state root (their reachable sets once computed). */
+  readonly #exported = new Map<string, { readonly roots: readonly string[]; reachable: Set<string> | null }>()
+
+  #rememberExport(stateRoot: string, roots: ReadonlySet<string>): void {
+    this.#exported.delete(stateRoot)
+    this.#exported.set(stateRoot, { roots: [...roots], reachable: null })
+    while (this.#exported.size > 4) this.#exported.delete(this.#exported.keys().next().value!)
+  }
+
+  /**
+   * The cost of a bundle of the current exportable state given one exported earlier (C2): the CAS
+   * pages (nodes) and bytes reachable now that the state at `sinceStateRoot` did not reach, found
+   * by a Merkle diff that never descends into a shared subtree, plus `stateBytes`, the encoded
+   * frontier itself. `known: false` (all pages counted) when `sinceStateRoot` is not one of this
+   * session's last four exports or is null. Null when there is nothing this replica may export.
+   */
+  async delta(sinceStateRoot: string | null): Promise<SnapshotDelta | null> {
+    const kernel = this.#o.kernel()
+    if (
+      kernel.materializedOutcomes.length + kernel.frontierOrderLength < 1 ||
+      kernel.pendingDependencies.length > 0 ||
+      this.#provisional !== null || this.#o.controlProvisional() || this.#o.hasGroupBindings()
+    ) return null
+    const frontier = await this.#exportFrontier()
+    if (frontier === null) return null
+    const { cache, roots } = frontier
+    const since = sinceStateRoot === null ? undefined : this.#exported.get(sinceStateRoot)
+    let known: ReadonlySet<string> = EMPTY_SET
+    if (since !== undefined) known = since.reachable ??= await this.#o.cas.reachable(since.roots)
+    const changed = await this.#o.cas.reachableExcept(roots, known)
+    const std = standardModuleHashes()
+    let pages = 0
+    let bytes = 0
+    for (const hash of changed) {
+      if (std.has(hash)) continue
+      const raw = await this.#o.cas.getRaw(hash, 'public') ?? await this.#o.cas.getRaw(hash, 'private')
+      if (raw === null) continue
+      pages++
+      bytes += raw.byteLength
+    }
+    return { stateRoot: cache.stateRoot, known: since !== undefined, pages, bytes, stateBytes: encodeMaterializedCache(cache).byteLength }
+  }
+
+  async export(options: { readonly includeReachableCas?: boolean; readonly minOps?: number }): Promise<Uint8Array | null> {
+    const kernel = this.#o.kernel()
+    const totalOps = kernel.materializedOutcomes.length + kernel.frontierOrderLength
+    if (
+      totalOps < (options.minOps ?? 1) ||
+      kernel.pendingDependencies.length > 0 ||
+      // Never relay state this replica has not verified itself.
+      this.#provisional !== null || this.#o.controlProvisional() ||
+      // Topics of other key groups would leak to every default-key holder (bundles are sealed
+      // under the default epoch key only).
+      this.#o.hasGroupBindings()
+    ) {
+      return null
+    }
+    let encryption: { readonly epoch: number; readonly key: Uint8Array } | undefined
+    if (this.#o.privateLog) {
+      if (this.#o.blindHostMode) return null
+      const epoch = this.#o.currentDefaultEpoch()
+      const key = epoch >= 0 ? this.#o.defaultKey(epoch) : undefined
+      if (key === undefined) return null
+      encryption = { epoch, key }
+    }
+    const frontier = await this.#exportFrontier()
+    if (frontier === null) return null
+    const { cache, roots, partitions, evidence, derivation } = frontier
+    this.#rememberExport(cache.stateRoot, roots)
+    // Keep the materialized result descriptor even when reachable data is omitted.
     const casNodes: SessionCasNode[] = options.includeReachableCas === false
       ? [{ hash: parseCasRef(derivation.outputRef), bytes: (await this.#o.cas.getRaw(parseCasRef(derivation.outputRef)))!, partition: this.#o.privateLog ? 'private' : 'public' }]
       : await this.#o.content.exportReachable(roots)

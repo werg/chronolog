@@ -7,7 +7,7 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-d9970b25d331d308762048df861046b7b7d1cea210b768edc445985d6bb6b47d",
+    ref: "cas:sha256-05dd22abc1c747af297ed11d042399296701f355275fcaa4af1ace31f3975f38",
     imports: ["chronolog:crypto"],
     exports: ["authorizeLogTarget","parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
@@ -295,7 +295,34 @@ function membersMap(raw) { if ((__jet_c.p += 1200) > __jet_c.next) __jet_c.tick(
   return isPlainMap(raw) ? raw : {};
  } finally { __jet_c.d--; } }
 
-function normalizeMember(m) { if ((__jet_c.p += 10320) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+/**
+ * The `attested` record of a member (P2): the host attestation its admission op carried, kept so
+ * any replica can re-verify it against `admission.hostKey`. Null when absent or malformed.
+ */
+function attestedRecord(raw, publicKey) { if ((__jet_c.p += 5904) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const att = raw.attestation;
+  if (typeof raw.accountId !== 'string' || raw.accountId.length < 1 || raw.accountId.length > 256) return null;
+  if (typeof raw.subject !== 'string' || raw.subject.length < 1 || raw.subject.length > 64) return null;
+  if (!att || typeof att !== 'object' || !HEX64.test(att.signature || '') || !att.payload || typeof att.payload !== 'object' || Array.isArray(att.payload)) return null;
+  if (att.payload.publicKey !== publicKey || att.payload.accountId !== raw.accountId) return null;
+  return { accountId: raw.accountId, subject: raw.subject, attestation: { payload: att.payload, signature: att.signature } };
+ } finally { __jet_c.d--; } }
+
+/** `attested` for a member admitted with a verified host attestation (subject `device` when unnamed). */
+function attestedFrom(attestation, publicKey) { if ((__jet_c.p += 2160) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const p = attestation && attestation.payload;
+  if (!p || typeof p.accountId !== 'string') return null;
+  const subject = typeof p.subject === 'string' && p.subject.length > 0 ? p.subject : 'device';
+  return attestedRecord({ accountId: p.accountId, subject, attestation }, publicKey);
+ } finally { __jet_c.d--; } }
+
+/**
+ * A member record. `keepAttested` carries an existing `attested` record forward (wrap-key
+ * rotation); it is otherwise dropped, so no input can set it: only `setMember` with a verified host
+ * attestation records one.
+ */
+function normalizeMember(m, keepAttested) { if ((__jet_c.p += 11312) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (!m || typeof m !== 'object' || !HEX32.test(m.publicKey || '') ||
       (m.wrapKey !== undefined && m.wrapKey !== null && !HEX32.test(m.wrapKey)) ||
       (m.pqWrapKey !== undefined && m.pqWrapKey !== null && !HEX_XWING.test(m.pqWrapKey))) {
@@ -316,6 +343,7 @@ function normalizeMember(m) { if ((__jet_c.p += 10320) > __jet_c.next) __jet_c.t
     ...(scopes && scopes.length > 0 ? { scopes } : {}),
     ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
     ...(typeof m.admittedBy === 'string' && HEX32.test(m.admittedBy) ? { admittedBy: m.admittedBy } : {}),
+    ...(keepAttested === true && attestedRecord(m.attested, m.publicKey) ? { attested: attestedRecord(m.attested, m.publicKey) } : {}),
     reader: Boolean(m.reader),
     writer: Boolean(m.writer),
     administrator: Boolean(m.administrator),
@@ -701,8 +729,22 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
 
 const SNAPSHOT_TRUST_MODES = ['verify', 'administrators', 'none'];
 
-/** The log's snapshot trust policy (CRDT contract §4): 'verify' unless set otherwise. */
-function snapshotTrustOf(cur) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+/**
+ * Is the attested policy paranoid? A state written before the rename stores `mode: 'strict'`; it is
+ * read as paranoid (normalized on read), though `setMode` accepts only the new name.
+ */
+function isParanoid(adm) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  return adm.mode === 'paranoid' || adm.mode === 'strict';
+ } finally { __jet_c.d--; } }
+
+/**
+ * The log's snapshot trust policy (CRDT contract §4): 'verify' unless set otherwise, and 'none'
+ * whatever is stored while the attested policy is paranoid (a concurrent field-level merge can
+ * never reopen trust under paranoid mode).
+ */
+function snapshotTrustOf(cur) { if ((__jet_c.p += 1520) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const adm = cur.admission;
+  if (adm && typeof adm === 'object' && !Array.isArray(adm) && isParanoid(adm)) return 'none';
   return SNAPSHOT_TRUST_MODES.includes(cur.snapshotTrust) ? cur.snapshotTrust : 'verify';
  } finally { __jet_c.d--; } }
 
@@ -1024,9 +1066,9 @@ function inviteExhausted(inv) { if ((__jet_c.p += 1008) > __jet_c.next) __jet_c.
  * it: the owner `grant` for an attested owner account, `agentGrant` for an agent of one, or the
  * role of a live, unexhausted invite the attestation redeems. Returns { ok: true, grant } or a rejection.
  */
-function preauthorizedGrant(cur, attPayload, member, tx) { if ((__jet_c.p += 10576) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function preauthorizedGrant(cur, attPayload, member, tx) { if ((__jet_c.p += 10480) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const adm = cur.admission;
-  if (!adm || typeof adm !== 'object' || adm.mode === 'strict') return { ok: false, code: 'attestation_policy_mismatch' };
+  if (!adm || typeof adm !== 'object' || isParanoid(adm)) return { ok: false, code: 'attestation_policy_mismatch' };
   if (Array.isArray(adm.removed) && adm.removed.includes(member.publicKey)) return { ok: false, code: 'member_removed' };
   if (memberIn(cur.members, member.publicKey)) return { ok: false, code: 'attestation_policy_mismatch' };
   const attestedSubject = typeof attPayload.subject === 'string' && attPayload.subject.length > 0 ? attPayload.subject : null;
@@ -1303,6 +1345,35 @@ function policyOf(cur) { if ((__jet_c.p += 1104) > __jet_c.next) __jet_c.tick();
   return cur.admission && typeof cur.admission === 'object' && !Array.isArray(cur.admission) ? cur.admission : { mode: 'attested' };
  } finally { __jet_c.d--; } }
 
+/** Is `input` an action paranoid mode reserves for an owner's device (P2)? */
+function paranoidGated(cur, input) { if ((__jet_c.p += 2672) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!input || typeof input !== 'object') return false;
+  const adm = policyOf(cur);
+  if (input.action === 'setMode') return isParanoid(adm) && input.mode !== 'paranoid';
+  if (!isParanoid(adm)) return false;
+  if (input.action === 'setSnapshotTrust') return input.mode !== 'none';
+  return input.action === 'pinHostKey' || input.action === 'addAccount' || input.action === 'removeAccount';
+ } finally { __jet_c.d--; } }
+
+/**
+ * Is `actor` an owner's device: a member whose recorded host attestation verifies against the
+ * current `admission.hostKey` for this log, names an account in `admission.accounts`, and is
+ * subject `device` (not an agent)? Re-verified here, so a forged record proves nothing.
+ */
+function ownerDevice(cur, actor, ctx) { if ((__jet_c.p += 5232) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const m = memberIn(cur.members, actor);
+  const rec = m ? attestedRecord(m.attested, actor) : null;
+  if (!rec || rec.subject !== 'device') return false;
+  const adm = policyOf(cur);
+  if (!Array.isArray(adm.accounts) || !adm.accounts.includes(rec.accountId)) return false;
+  const p = rec.attestation.payload;
+  if ((typeof p.subject === 'string' && p.subject.length > 0 ? p.subject : 'device') !== 'device') return false;
+  if (typeof ctx.logId !== 'string' || p.logId !== ctx.logId) return false;
+  const hostKey = adm.hostKey;
+  if (!hostKey || !HEX32.test(hostKey)) return false;
+  return verifyEd25519(hostKey, canonicalJson([HOST_ATTESTATION_DOMAIN, p]), rec.attestation.signature);
+ } finally { __jet_c.d--; } }
+
 /** Last-writer-wins (canonical order) update of one single-valued attested policy field. */
 function setPolicyField(cur, field, value, eventPayload) { if ((__jet_c.p += 1168) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   return {
@@ -1317,10 +1388,10 @@ const attestedAdmission = defineAdmission({
   normalize: normalizeAttested,
   member: (cur, pk) => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (memberIn(cur.members, pk)); } finally { __jet_c.d--; } },
   members: cur => { if ((__jet_c.p += 176) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (memberList(cur.members)); } finally { __jet_c.d--; } },
-  setWrapKeys(cur, author, keys, atMs) { if ((__jet_c.p += 1296) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  setWrapKeys(cur, author, keys, atMs) { if ((__jet_c.p += 1328) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const existing = memberIn(cur.members, author);
     if (!existing || isMemberExpired(existing, atMs)) return null;
-    return { ...cur, members: putMember(cur.members, normalizeMember({ ...existing, ...keys })) };
+    return { ...cur, members: putMember(cur.members, normalizeMember({ ...existing, ...keys }, true)) };
    } finally { __jet_c.d--; } },
   roster: cur => { if ((__jet_c.p += 1648) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (({
     removedMembers: cur.admission && Array.isArray(cur.admission.removed) ? cur.admission.removed : [],
@@ -1330,16 +1401,22 @@ const attestedAdmission = defineAdmission({
   })); } finally { __jet_c.d--; } },
   controls: env => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (env.can('administrator', env.tx.author)); } finally { __jet_c.d--; } },
 
-  reduce(env) { if ((__jet_c.p += 34640) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(env) { if ((__jet_c.p += 36848) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const { cur, input, tx, ctx, atMs } = env;
     const authorIsAdmin = env.can('administrator', tx.author);
+
+    // P2: under paranoid, leaving it (setMode / setSnapshotTrust) and changing who the host vouches
+    // for (pinHostKey / addAccount / removeAccount) take an administrator that is an owner's device.
+    if (authorIsAdmin && paranoidGated(cur, input) && !ownerDevice(cur, tx.author, ctx)) {
+      return { ok: false, code: 'paranoid_downgrade_forbidden' };
+    }
 
     if (input.action === 'setMember') {
       // An administrator admits anyone. Any other reader admits only a host-attested newcomer, and
       // only with exactly the grant the on-log policy pre-authorizes for it (administrator included).
       if (!authorIsAdmin && (!env.can('reader', tx.author) || !input.attestation)) return { ok: false, code: 'admin_required' };
       if (!input.member || typeof input.member !== 'object') return { ok: false, code: 'invalid_member' };
-      const next = normalizeMember({ ...input.member, admittedBy: tx.author });
+      let next = normalizeMember({ ...input.member, admittedBy: tx.author });
       const prev = memberIn(cur.members, next.publicKey);
       if (input.attestation) {
         const rejected = verifyHostAttestation(cur, input.attestation, input.member, tx, ctx);
@@ -1350,6 +1427,9 @@ const attestedAdmission = defineAdmission({
           if (!grantMatches(next, pre.grant)) return { ok: false, code: 'attestation_policy_mismatch' };
         }
       }
+      // `attested` comes only from a verified host attestation; a later role change keeps it.
+      const attested = input.attestation ? attestedFrom(input.attestation, next.publicKey) : prev ? attestedRecord(prev.attested, next.publicKey) : null;
+      if (attested) next = { ...next, attested };
       const nextMembers = putMember(cur.members, next);
       if (prev && prev.administrator && !next.administrator && !kmSome(nextMembers, m => { if ((__jet_c.p += 112) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (m.administrator); } finally { __jet_c.d--; } })) {
         return { ok: false, code: 'last_admin_required' };
@@ -1552,7 +1632,7 @@ const attestedAdmission = defineAdmission({
 
     // Single-valued policy fields: each action rewrites one field over the merged state.
     if (input.action === 'setMode') {
-      if (input.mode !== 'attested' && input.mode !== 'strict') return { ok: false, code: 'invalid_admission_mode' };
+      if (input.mode !== 'attested' && input.mode !== 'paranoid') return { ok: false, code: 'invalid_admission_mode' };
       return setPolicyField(cur, 'mode', input.mode, { mode: input.mode });
     }
 

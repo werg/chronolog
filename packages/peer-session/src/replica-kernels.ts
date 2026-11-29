@@ -114,6 +114,13 @@ export class ReplicaKernels {
     })
   }
 
+  /** Replace the control kernel by a fresh one that replays every held public op (private full replicas). */
+  resetControl(): void {
+    if (this.#control === null) return
+    this.#retire(this.#control)
+    this.#control = this.newKernel({ blind: true })
+  }
+
   /** Swap the control kernel (a settled control bundle's verifier); private full replicas only. */
   replaceControl(next: TopicKernel): void {
     if (this.#control === null) { next.dispose(); return }
@@ -212,7 +219,7 @@ export class ReplicaKernels {
    */
   async admitHistory(d: ControlPassDeps): Promise<{
     readonly control: TopicKernel
-    readonly all: Map<string, KernelOperationInput>
+    readonly all: ReadonlyMap<string, KernelOperationInput>
     readonly rewrapped: boolean
   }> {
     const publicOps = d.facts.publicInputs()

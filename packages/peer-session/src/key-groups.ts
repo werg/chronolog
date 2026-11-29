@@ -439,12 +439,22 @@ export class KeyGroups {
    * a writer), re-encrypt the EXACT original SignedOperation bytes under the newest epoch so peers
    * can decrypt them without changing opId, authorTimestampMs, or signature.
    */
+  /** Pending records last found current, by the `$keys`/`$reducers` state they were checked against. */
+  readonly #rewrapCurrent = new WeakMap<object, { readonly state: string; readonly envelope: string }>()
+
   async rewrapPendingLocalOps(kernel: TopicKernel): Promise<boolean> {
     if (!this.#o.privateLog || this.#o.blindHostMode) return false
     if (!this.#o.isWriter(this.#self)) return false
     let rewrapped = false
     const newest = new Map<string, { readonly epoch: number; readonly key: Uint8Array; readonly commitment: string } | null>()
+    // A pending op found current against this `$keys` / `$reducers` state (with its key held) stays
+    // current until either changes: it is not examined again on every pass.
+    const stateSig = `${kernel.topicHash(KEYS_REGISTRY) ?? ''}|${kernel.topicHash('$reducers') ?? ''}`
     for (const [opId, pending] of [...this.#o.facts.pendingLocalOps()]) {
+      // Records are rewrapped in place, so the check also names the record's own current envelope.
+      const checked = this.#rewrapCurrent.get(pending)
+      if (checked !== undefined && checked.state === stateSig && checked.envelope === pending.currentEnvelopeDigest) continue
+      const checkSig = { state: stateSig, envelope: pending.currentEnvelopeDigest }
       // Topic group bindings are immutable, so the op's group never changes after authoring: the
       // current envelope's header names it (no need to decode the op).
       const group = this.#o.facts.envelopeGroup(pending.currentEnvelopeDigest) ?? this.topicGroup(pending.core.updates[0]?.topic ?? '', kernel)
@@ -457,12 +467,12 @@ export class KeyGroups {
       }
       if (head === null) continue
       const { epoch: newestEpoch, key: newestKey, commitment: newestCommitment } = head
-      if (pending.currentEpoch > newestEpoch) continue
+      if (pending.currentEpoch > newestEpoch) { this.#rewrapCurrent.set(pending, checkSig); continue }
       // Same epoch is only rewrapped when it was sealed under a key that lost a concurrent rotation.
       if (pending.currentEpoch === newestEpoch && (
         pending.currentCommitment === newestCommitment ||
         this.#onLogCommitment(group, pending.currentEpoch, kernel) === pending.currentCommitment
-      )) continue
+      )) { this.#rewrapCurrent.set(pending, checkSig); continue }
       const env = await this.encryptOperationEnvelope({
         epochKey: newestKey,
         epoch: newestEpoch,
