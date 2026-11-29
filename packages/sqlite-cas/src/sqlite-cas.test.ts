@@ -430,4 +430,64 @@ describe('sqlite-cas.wasm + RLS', () => {
     expect(t1).toBeGreaterThan(20)
     expect(await threshold(new QuickJsSandbox({ sqliteDriver: driver }))).toBe(t1)
   })
+
+  it('keeps an invocation atomic: an op that exhausts its fuel leaves no state, events or SQL writes', async () => {
+    const driver = await createSqliteCasDriver()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const stdImports = await seedStandardModules(cas)
+    const hash = await cas.put(utf8(`
+      import { openDb } from 'chronolog:sqlite';
+      const spin = () => { let x = 0; while (true) x++; };
+      export default {
+        reduce(state, tx) {
+          const db = openDb(state?.dbRoot ?? null);
+          if (tx.payload.action === 'init') db.exec('CREATE TABLE t(v TEXT)');
+          db.exec('INSERT INTO t(v) VALUES (?)', [tx.payload.v]);
+          const next = { dbRoot: db.commit(), n: (state?.n ?? 0) + 1 };
+          if (tx.payload.spin) {
+            try { spin(); } catch { return { ok: true, state: next, events: [{ topic: 'db.caught', payload: null }] }; }
+            finally { db.exec("INSERT INTO t(v) VALUES ('finally')"); }
+          }
+          return { ok: true, state: next, events: [{ topic: 'db.wrote', payload: tx.payload.v }] };
+        },
+        query(state) { return state === null ? [] : openDb(state.dbRoot).query('SELECT v FROM t ORDER BY rowid').rows.map(r => r[0]); },
+      };
+    `), [], 'public')
+    const author = await generateEd25519KeyPair()
+    const genesis: LogGenesis = {
+      version: 1,
+      privateLog: false,
+      initialTopics: {
+        $reducers: {
+          runtime: { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:sqlite': driver.builtinId } },
+          imports: { ...stdImports, '@app/db': `cas:sha256-${hash}` },
+          topics: { db: { module: '@app/db' }, other: { module: '@app/db' } },
+        },
+        db: null,
+        other: null,
+      },
+      limits: { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 65_536, maxUpdatesPerOp: 16, maxFuel: 4_000 },
+      salt: new Uint8Array(16).fill(12),
+    }
+    const kernel = new TopicKernel({ genesis, cas, sqliteDriver: driver })
+    const pk = author.publicKeyBytes
+    const res = await kernel.materialize([
+      makeOp(kernel.logId, pk, 'init', 10n, [{ topic: 'db', input: { action: 'init', v: 'a' } }, { topic: 'other', input: { action: 'init', v: 'x' } }]),
+      // One update that wrote SQL and committed, then exhausted its fuel inside try/catch/finally.
+      makeOp(kernel.logId, pk, 'spin-one', 20n, [{ topic: 'db', input: { v: 'lost', spin: true } }]),
+      // A first update that succeeded (SQL write, event) followed by one that exhausts: the whole op rolls back.
+      makeOp(kernel.logId, pk, 'spin-second', 30n, [{ topic: 'db', input: { v: 'lost-too' } }, { topic: 'other', input: { v: 'lost-y', spin: true } }]),
+      makeOp(kernel.logId, pk, 'after', 40n, [{ topic: 'db', input: { v: 'b' } }]),
+    ])
+    expect(res.outcomes.map(o => [o.operationId, o.outcome, o.rejectionCode, o.events.length])).toEqual([
+      ['init', 'accepted', null, 2],
+      ['spin-one', 'rejected', 'vm:fuel_exhausted', 0],
+      ['spin-second', 'rejected', 'vm:fuel_exhausted', 0],
+      ['after', 'accepted', null, 1],
+    ])
+    expect(await kernel.query('db', {})).toEqual(['a', 'b'])
+    expect(await kernel.query('other', {})).toEqual(['x'])
+    expect((kernel.topic('db') as { n: number }).n).toBe(2)
+    expect((kernel.topic('other') as { n: number }).n).toBe(1)
+  })
 })

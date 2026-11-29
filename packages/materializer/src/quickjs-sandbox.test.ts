@@ -321,6 +321,34 @@ describe('QuickJsSandbox deterministic fuel', () => {
       .toEqual({ ok: true, state: 'escaped' })
   })
 
+  it('makes fuel exhaustion uncatchable: no catch, finally, retry loop or promise handler observes or outlives it', async () => {
+    const { sandbox, input } = await setup(`
+      import { sha256 } from 'chronolog:crypto';
+      const spin = () => { let x = 0; while (true) x++; };
+      export const caught = { reduce() { try { spin(); } catch (e) { sha256('c'); return { ok: true, state: 'caught' }; } } };
+      export const fin = { reduce() { try { spin(); } finally { sha256('f'); return { ok: true, state: 'finally' }; } } };
+      export const retry = { reduce() { let n = 0; for (;;) { try { spin(); } catch { n++; if (n > 3) return { ok: true, state: n }; } } } };
+      export const rejectInCatch = { reduce() { try { spin(); } catch { return { ok: false, code: 'app:chose' }; } } };
+      export const nested = { reduce(_s, _tx, ctx) { try { ctx.query('$spin', {}); } catch { /* cannot buy more fuel */ } return { ok: true, state: 'escaped' }; } };
+      export const spinQuery = { query() { try { spin(); } catch { return 'caught-inside'; } } };
+      export const asyncFn = { async reduce() { try { spin(); } catch { return { ok: true, state: 'async' }; } } };
+      export const handler = { reduce() { Promise.resolve().then(spin, spin); return { ok: true, state: 'scheduled' }; } };
+    `)
+    const topicBindings = { $spin: { module: 'app/m', export: 'spinQuery' } }
+    const builtins = { 'chronolog:crypto': CRYPTO_BUILTIN_ID }
+    for (const exportName of ['caught', 'fin', 'retry', 'rejectInCatch', 'nested', 'asyncFn']) {
+      for (const maxFuel of [1, 50, 2_000]) {
+        const hashed = perfCounters()['sha256Sync'] ?? 0
+        expect(await sandbox.invoke(input({ exportName, maxFuel, topicBindings, builtins })), exportName).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
+        // The catch and finally blocks never ran: their host call is never made. (A nested
+        // query hashes its memo key on the host, so only the direct cases count.)
+        if (exportName === 'caught' || exportName === 'fin') expect((perfCounters()['sha256Sync'] ?? 0) - hashed, exportName).toBe(0)
+      }
+    }
+    // Promise jobs never run: a handler cannot spend fuel or act after the reducer returned.
+    expect(await value(sandbox, input({ exportName: 'handler', maxFuel: 5_000, builtins }))).toEqual({ ok: true, state: 'scheduled' })
+  })
+
   it('applies the wall-clock watchdog only to local reads, never to consensus calls', async () => {
     const sandbox = new QuickJsSandbox({ watchdogMs: 1 })
     const { input } = await setup(`
