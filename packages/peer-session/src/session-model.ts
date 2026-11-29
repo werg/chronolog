@@ -10,6 +10,7 @@ import type { KernelOperationInput, KernelOperationOrder } from '@chronolog/mate
 import type { CasPartition } from '@chronolog/records'
 import type { EpochKeyBox, KeysPolicy } from './genesis.js'
 import type { RetentionEvidence } from './operation.js'
+import type { KeyedMap } from './keyed-map.js'
 import type { ApplicationEvent } from './session-types.js'
 
 export interface SessionCasNode {
@@ -125,7 +126,8 @@ export interface KeyGroupEpoch {
   readonly treeRef?: string
   readonly leafCount?: number
   readonly activeMembers?: readonly string[]
-  readonly boxes: Readonly<Record<string, EpochKeyBox>>
+  /** Lockboxes by recipient, a bucketed keyed map (`keyed-map.ts`): read with `keyedMapGet` / `keyedMapKeys`. */
+  readonly boxes: KeyedMap<EpochKeyBox>
 }
 
 /**

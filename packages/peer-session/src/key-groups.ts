@@ -46,6 +46,7 @@ import type { TopicKernel } from '@chronolog/materializer'
 import type { ApplicationDevice } from './device.js'
 import { hpkeOpenEpochKey, hpkeSealEpochKey, type EpochKeyBox, type KeysPolicy } from './genesis.js'
 import { DEFAULT_KEY_GROUP, KEYS_REGISTRY, KeyStore, keyGroupSlot, TREE_SEED_GROUP } from './key-store.js'
+import { keyedMapGet, keyedMapKeys } from './keyed-map.js'
 import type { FactStore } from './fact-store.js'
 import type { ApplicationOperation, ApplicationSubmission } from './operation.js'
 import type {
@@ -72,7 +73,7 @@ function flatEpochSuite(minSuite: KeyBoxSuite, allBoxesPq: boolean): KeyBoxSuite
 export function latestEpochHolders(state: KeyGroupState | undefined): string[] {
   const entry = state !== undefined && state.currentEpoch >= 0 ? state.epochs[String(state.currentEpoch)] : undefined
   if (entry === undefined) return []
-  return [...new Set([...Object.keys(entry.boxes ?? {}), ...(entry.activeMembers ?? [])])].sort()
+  return [...new Set([...keyedMapKeys(entry.boxes), ...(entry.activeMembers ?? [])])].sort()
 }
 
 /** Effective policy (and distribution) of one envelope key group. */
@@ -482,7 +483,7 @@ export class KeyGroups {
           }
         }
       }
-      const box = entry.boxes?.[this.#self]
+      const box = keyedMapGet(entry.boxes, this.#self)
       if (box === undefined) continue
       if (await this.#openLockbox(slot, scope, entry.epoch, commitment, box)) unlockedAny = true
     }
@@ -530,7 +531,7 @@ export class KeyGroups {
     const minSuite = this.#groupMinSuite(group, registry)
     for (let ep = Math.max(0, minEpoch); ep <= state.currentEpoch; ep++) {
       const entry = state.epochs[String(ep)]
-      if (entry?.boxes?.[member.publicKey] !== undefined) continue
+      if (keyedMapGet(entry?.boxes, member.publicKey) !== undefined) continue
       const key = this.groupKey(group, ep, undefined, registry)
       if (key === undefined) continue
       const box = await this.sealBoxForMember(member, key, this.#groupScope(group, registry), ep, undefined, minSuite)
@@ -749,7 +750,7 @@ export class KeyGroups {
         const epKey = this.groupKey(DEFAULT_KEY_GROUP, ep)
         if (epKey === undefined) continue
         const epEntry = group.epochs?.[String(ep)]
-        if (epEntry?.boxes?.[member.publicKey] !== undefined) continue
+        if (keyedMapGet(epEntry?.boxes, member.publicKey) !== undefined) continue
         if (Array.isArray(epEntry?.activeMembers) && epEntry.activeMembers.includes(member.publicKey)) continue
         const sealed = await this.sealBoxForMember(member, epKey, this.#o.logId, ep)
         if (sealed !== null) epochBoxes[String(ep)] = sealed

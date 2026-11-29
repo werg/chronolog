@@ -46,6 +46,7 @@ import type { KeysPolicy } from './genesis.js'
 import { decodeFactHeads, FACT_HEADS_KEY, FactStore } from './fact-store.js'
 import { prewarmReducerSignatures } from './signature-prewarm.js'
 import { KeyGroups, opFields, type EffectiveKeysPolicy } from './key-groups.js'
+import { keyedMapGet } from './keyed-map.js'
 import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
@@ -460,7 +461,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (epoch < 0) return 'ready'
     if (this.hasEpochKey(epoch)) return 'ready'
     const entry = this.keysState().groups[DEFAULT_KEY_GROUP]?.epochs?.[String(epoch)]
-    const hasAccess = entry?.boxes?.[this.identity.publicKey] !== undefined ||
+    const hasAccess = keyedMapGet(entry?.boxes, this.identity.publicKey) !== undefined ||
       (Array.isArray(entry?.activeMembers) && entry.activeMembers.includes(this.identity.publicKey))
     return hasAccess ? 'pending-unseal' : 'missing-lockbox'
   }

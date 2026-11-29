@@ -13,11 +13,13 @@
  *   (`{ kind: 'signals', author }` resolves the first-match signal rules that apply to one author;
  *   `{ kind: 'members', publicKeys }` returns `{ [publicKey]: { member, reader } }` for just those keys).
  *
- * State shape: `members` is keyed by public key (`{ [publicKey]: record }`, every record also naming
- * its `publicKey`) in all three presets, so checking, admitting or updating one member reads and
- * rewrites that record only. The roster query still lists members sorted by public key. The array
- * form of logs created before (their immutable genesis, or state written by an older pinned module
- * before a `$reducers` upgrade) is read as the same map; the next write stores the map.
+ * State shape: `members` is a bucketed keyed map, `{ [pk.slice(0, 2)]: { [pk]: record } }`
+ * (`keyed-map.ts`; attested and open records also name their `publicKey`), in all three presets,
+ * so checking, admitting or updating one member reads one record and rewrites one bucket plus the
+ * bucket index. The roster query still lists members sorted by public key. Older shapes are read
+ * as they are: the flat keyed map (`{ [publicKey]: record }`, a genesis document or an older pinned
+ * module) and the array form of logs created before members were keyed. The next write stores
+ * the bucketed form.
  *
  * All three presets (`attestedAdmission`, `openAdmission`, `multisigAdmission`) are built by
  * `defineAdmission(model)` from one shared core (rotateWrapKey, common admin control actions,
@@ -49,6 +51,8 @@
  *   is rejected unless an earlier update of the same operation already rotated every `$keys` key
  *   group whose latest epoch the member holds (`rotation_required`).
  */
+import { KEYED_MAP_JS } from './keyed-map.js'
+
 export const STD_ADMISSION_SOURCE = `
 import { verifyEd25519, canonicalJson, sha256 } from 'chronolog:crypto';
 
@@ -68,31 +72,35 @@ function byPublicKey(a, b) {
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 function isPlainMap(v) { return Boolean(v) && typeof v === 'object' && !Array.isArray(v); }
 
+${KEYED_MAP_JS}
 /**
- * Member records are keyed by public key (\`members: { [publicKey]: record }\`), so admitting,
- * checking or updating one member touches that record only: a control op costs O(change), not
- * O(roster). Lists (roster, history admission) are built on demand, sorted by public key.
+ * Member records live in a bucketed keyed map (\`members: { [pk.slice(0, 2)]: { [pk]: record } }\`,
+ * see the keyed-map helpers above), so admitting, checking or updating one member copies one
+ * bucket and the bucket index: a control op costs O(change), not O(roster). Lists (roster,
+ * history admission) are built on demand, sorted by public key.
  */
 function memberIn(map, pk) {
-  return typeof pk === 'string' && hasOwn(map, pk) ? map[pk] : null;
+  const m = kmGet(map, pk);
+  return m === undefined ? null : m;
 }
 function putMember(map, record) {
-  return { ...map, [record.publicKey]: record };
+  return kmPut(map, record.publicKey, record);
 }
 function memberList(map) {
-  return Object.keys(map).sort().map(k => map[k]);
+  return kmValues(map);
 }
 
 /**
- * The keyed members map of a state, reading the array form of logs created before members were
- * keyed (their genesis is immutable): each record under its own publicKey, later entries winning,
- * entries without a valid publicKey dropped. A write stores the map form.
+ * The members map of a state. Bucketed and flat keyed maps are read as they are (lookups handle
+ * both; the first write stores the bucketed form). The array form of logs created before members
+ * were keyed (their genesis is immutable) is rebuilt: each record under its own publicKey, later
+ * entries winning, entries without a valid publicKey dropped.
  */
 function membersMap(raw) {
   if (Array.isArray(raw)) {
-    const out = {};
-    for (const m of raw) if (m && typeof m === 'object' && HEX32.test(m.publicKey || '')) out[m.publicKey] = m;
-    return out;
+    const byKey = new Map();
+    for (const m of raw) if (m && typeof m === 'object' && HEX32.test(m.publicKey || '')) byKey.set(m.publicKey, m);
+    return kmFrom([...byKey.entries()]);
   }
   return isPlainMap(raw) ? raw : {};
 }
@@ -856,7 +864,7 @@ function verifyHostAttestation(cur, att, member, tx, ctx) {
 
 function epochHolds(entry, pk) {
   if (!entry || typeof entry !== 'object') return false;
-  if (entry.boxes && typeof entry.boxes === 'object' && Object.prototype.hasOwnProperty.call(entry.boxes, pk)) return true;
+  if (kmGet(entry.boxes, pk) !== undefined) return true;
   return Array.isArray(entry.activeMembers) && entry.activeMembers.includes(pk);
 }
 
@@ -1097,7 +1105,7 @@ export const attestedAdmission = defineAdmission({
         }
       }
       const nextMembers = putMember(cur.members, next);
-      if (prev && prev.administrator && !next.administrator && !Object.values(nextMembers).some(m => m.administrator)) {
+      if (prev && prev.administrator && !next.administrator && !kmSome(nextMembers, m => m.administrator)) {
         return { ok: false, code: 'last_admin_required' };
       }
       const lost = checkReaderLoss(ctx, prev, next, next.publicKey);
@@ -1236,9 +1244,8 @@ export const attestedAdmission = defineAdmission({
 
     if (input.action === 'removeMember') {
       if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
-      const members = { ...cur.members };
-      delete members[input.publicKey];
-      if (!Object.values(members).some(m => m.administrator)) return { ok: false, code: 'last_admin_required' };
+      const members = kmDelete(cur.members, input.publicKey);
+      if (!kmSome(members, m => m.administrator)) return { ok: false, code: 'last_admin_required' };
       const lost = checkReaderLoss(ctx, memberIn(cur.members, input.publicKey), null, input.publicKey);
       if (lost) return lost;
       let admission = cur.admission;
@@ -1373,7 +1380,7 @@ function openMember(cur, pk) {
 
 /** Explicit members plus synthesized full-power records for every admin. */
 function openMembers(cur) {
-  return sortedKeys(Object.keys(cur.members).concat(cur.admins)).map(pk => openMember(cur, pk));
+  return sortedKeys(kmKeys(cur.members).concat(cur.admins)).map(pk => openMember(cur, pk));
 }
 
 export const openAdmission = defineAdmission({
@@ -1503,7 +1510,7 @@ function normalizeMultisigState(state) {
   const s = state && typeof state === 'object' ? state : {};
   const signers = sortedKeys(Array.isArray(s.signers) ? s.signers.filter(k => HEX32.test(k || '')) : []);
   const threshold = Number.isSafeInteger(s.threshold) && s.threshold >= 1 ? Math.min(s.threshold, Math.max(1, signers.length)) : 1;
-  const members = isPlainMap(s.members) ? s.members : {};
+  const members = membersMap(s.members);
   const proposals = s.proposals && typeof s.proposals === 'object' && !Array.isArray(s.proposals) ? { ...s.proposals } : {};
   return {
     threshold,
@@ -1537,7 +1544,7 @@ function multisigMemberRecord(cur, pk) {
 }
 
 function multisigMemberRecords(cur) {
-  return sortedKeys(Object.keys(cur.members).concat(cur.signers)).map(pk => multisigMemberRecord(cur, pk)).filter(Boolean);
+  return sortedKeys(kmKeys(cur.members).concat(cur.signers)).map(pk => multisigMemberRecord(cur, pk)).filter(Boolean);
 }
 
 function viaCommon(cur, action, tx, fallbackCode) {
@@ -1552,17 +1559,14 @@ function applyMultisigProposal(cur, prop, tx, ctx) {
     const m = normalizeMember(prop.member);
     const lost = checkReaderLoss(ctx, records.find(r => r.publicKey === m.publicKey), m, m.publicKey);
     if (lost) return lost;
-    const nextMembers = {
-      ...cur.members,
-      [m.publicKey]: {
-        ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}),
-        ...(m.pqWrapKey ? { pqWrapKey: m.pqWrapKey } : {}),
-        ...(m.scopes ? { scopes: m.scopes } : {}),
-        reader: m.reader,
-        writer: m.writer,
-        publisher: m.publisher,
-      },
-    };
+    const nextMembers = kmPut(cur.members, m.publicKey, {
+      ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}),
+      ...(m.pqWrapKey ? { pqWrapKey: m.pqWrapKey } : {}),
+      ...(m.scopes ? { scopes: m.scopes } : {}),
+      reader: m.reader,
+      writer: m.writer,
+      publisher: m.publisher,
+    });
     const nextSigners = m.administrator
       ? sortedKeys(cur.signers.concat([m.publicKey]))
       : cur.signers.filter(k => k !== m.publicKey);
@@ -1573,8 +1577,7 @@ function applyMultisigProposal(cur, prop, tx, ctx) {
     if (!HEX32.test(prop.publicKey || '')) return { ok: false, code: 'invalid_member' };
     const lost = checkReaderLoss(ctx, records.find(r => r.publicKey === prop.publicKey), null, prop.publicKey);
     if (lost) return lost;
-    const nextMembers = { ...cur.members };
-    delete nextMembers[prop.publicKey];
+    const nextMembers = kmDelete(cur.members, prop.publicKey);
     const nextSigners = cur.signers.filter(k => k !== prop.publicKey);
     if (nextSigners.length === 0 || nextSigners.length < cur.threshold) return { ok: false, code: 'threshold_unsatisfiable' };
     return { ok: true, state: { ...cur, signers: nextSigners, members: nextMembers }, event: { topic: '$admission.removed', payload: { publicKey: prop.publicKey } } };
@@ -1628,18 +1631,16 @@ export const multisigAdmission = defineAdmission({
   member: multisigMemberRecord,
   members: multisigMemberRecords,
   setWrapKeys(cur, author, keys) {
-    if (!cur.members[author] && !cur.signers.includes(author)) return null;
-    const prev = cur.members[author] || { reader: true, writer: true, publisher: true };
+    const existing = memberIn(cur.members, author);
+    if (!existing && !cur.signers.includes(author)) return null;
+    const prev = existing || { reader: true, writer: true, publisher: true };
     return {
       ...cur,
-      members: {
-        ...cur.members,
-        [author]: {
-          ...prev,
-          ...(keys.wrapKey ? { wrapKey: keys.wrapKey } : {}),
-          ...(keys.pqWrapKey ? { pqWrapKey: keys.pqWrapKey } : {}),
-        },
-      },
+      members: kmPut(cur.members, author, {
+        ...prev,
+        ...(keys.wrapKey ? { wrapKey: keys.wrapKey } : {}),
+        ...(keys.pqWrapKey ? { pqWrapKey: keys.pqWrapKey } : {}),
+      }),
     };
   },
   roster: cur => ({

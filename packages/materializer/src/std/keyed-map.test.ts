@@ -1,0 +1,202 @@
+import { describe, expect, it } from 'vitest'
+import { bytesToHex } from '@chronolog/canonical'
+import {
+  canonicalJson,
+  generateEd25519KeyPair,
+  operationIdDigest,
+  type JsonValue,
+  type LogGenesis,
+  type OperationCore,
+  type TopicUpdate,
+} from '@chronolog/protocol'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { TopicKernel, type KernelOperationInput } from '../kernel.js'
+import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from '../quickjs-sandbox.js'
+import { seedStandardModules } from '../std-modules.js'
+import { KEYED_MAP_JS } from './keyed-map.js'
+
+type Map_ = Record<string, unknown>
+interface Km {
+  kmGet(map: unknown, pk: string): unknown
+  kmKeys(map: unknown): string[]
+  kmPut(map: unknown, pk: string, v: unknown): Map_
+  kmDelete(map: unknown, pk: string): Map_
+  kmFrom(pairs: Array<[string, unknown]>): Map_
+}
+// The std modules splice this source in; evaluate the very same text here.
+// eslint-disable-next-line @typescript-eslint/no-implied-eval
+const km = new Function(`${KEYED_MAP_JS}; return { kmGet, kmKeys, kmPut, kmDelete, kmFrom };`)() as Km
+
+/** Deterministic PRNG (mulberry32). */
+function rng(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+/** Keys crowded into few buckets, so buckets fill up and empty out. */
+function keyPool(rand: () => number, n: number): string[] {
+  const out = new Set<string>()
+  while (out.size < n) {
+    const bucket = ['00', '0a', '7f', 'ff'][Math.floor(rand() * 4)]!
+    let rest = ''
+    for (let i = 0; i < 62; i++) rest += Math.floor(rand() * 16).toString(16)
+    out.add(bucket + rest)
+  }
+  return [...out]
+}
+
+function checkShape(map: Map_): void {
+  for (const [b, bucket] of Object.entries(map)) {
+    expect(b).toMatch(/^[0-9a-f]{2}$/)
+    const keys = Object.keys(bucket as Map_)
+    expect(keys.length).toBeGreaterThan(0)
+    for (const pk of keys) expect(pk.slice(0, 2)).toBe(b)
+  }
+}
+
+describe('bucketed keyed maps (std keyed-map)', () => {
+  it('match a reference map under random puts and deletes, with a shape that is a pure function of the key set', () => {
+    for (let seed = 1; seed <= 20; seed++) {
+      const rand = rng(seed)
+      const pool = keyPool(rand, 24)
+      const ref = new Map<string, number>()
+      let map: Map_ = {}
+      for (let step = 0; step < 200; step++) {
+        const pk = pool[Math.floor(rand() * pool.length)]!
+        if (rand() < 0.4) { map = km.kmDelete(map, pk); ref.delete(pk) } else { const v = step; map = km.kmPut(map, pk, v); ref.set(pk, v) }
+        checkShape(map)
+        expect(km.kmGet(map, pk)).toBe(ref.get(pk))
+      }
+      const sorted = [...ref.keys()].sort()
+      expect(km.kmKeys(map)).toEqual(sorted)
+      for (const pk of pool) expect(km.kmGet(map, pk)).toBe(ref.get(pk))
+      // Same set, built in one go, in any insertion order: canonically identical.
+      expect(canonicalJson(map as JsonValue)).toBe(canonicalJson(km.kmFrom(sorted.reverse().map(pk => [pk, ref.get(pk)!])) as JsonValue))
+    }
+  })
+
+  it('read the flat form of older states and store the bucketed form on the first write', () => {
+    const rand = rng(99)
+    const pool = keyPool(rand, 6)
+    const flat = Object.fromEntries(pool.map((pk, i) => [pk, i]))
+    for (const [i, pk] of pool.entries()) expect(km.kmGet(flat, pk)).toBe(i)
+    expect(km.kmKeys(flat)).toEqual([...pool].sort())
+    const extra = 'ab'.repeat(32)
+    const next = km.kmPut(flat, extra, 'x')
+    checkShape(next)
+    expect(km.kmKeys(next)).toEqual([...pool, extra].sort())
+    expect(canonicalJson(next as JsonValue)).toBe(canonicalJson(km.kmFrom([...pool.map((pk, i): [string, unknown] => [pk, i]), [extra, 'x']]) as JsonValue))
+    expect(km.kmGet(km.kmDelete(flat, pool[0]!), pool[0]!)).toBeUndefined()
+    // Non-key junk never reads as a record.
+    expect(km.kmKeys({ zz: { a: 1 }, ab: { ['cd'.repeat(32)]: 1 }, nope: 2 })).toEqual([])
+  })
+})
+
+interface Party { readonly pk: string; readonly bytes: Uint8Array }
+async function party(): Promise<Party> {
+  const sig = await generateEd25519KeyPair()
+  return { pk: bytesToHex(sig.publicKeyBytes), bytes: sig.publicKeyBytes }
+}
+const record = (p: Party, administrator = false): JsonValue => ({ publicKey: p.pk, wrapKey: '5a'.repeat(32), reader: true, writer: true, administrator, publisher: administrator })
+const hex = (byte: number, bytes = 32) => byte.toString(16).padStart(2, '0').repeat(bytes)
+const box = (byte: number) => ({ suite: 'hpke-x25519-aes256gcm', encapsulatedKey: hex(byte), ciphertext: hex(byte, 48) })
+
+async function log(admin: Party, initialMembers: JsonValue, keys: JsonValue = { groups: { default: { currentEpoch: -1, epochs: {} } } }) {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const imports = await seedStandardModules(cas)
+  const genesis: LogGenesis = {
+    version: 1,
+    privateLog: true,
+    initialTopics: {
+      $reducers: {
+        runtime: { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID } },
+        imports,
+        topics: {
+          $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
+          $keys: { module: 'chronolog/groups', export: 'keyGroups' },
+        },
+      },
+      $admission: { members: initialMembers, admission: { hostKey: hex(0) } },
+      $keys: keys,
+    },
+    limits: { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1_048_576, maxUpdatesPerOp: 16, maxFuel: 400_000 },
+    salt: new Uint8Array(16).fill(7),
+  }
+  const kernel = new TopicKernel({ genesis, cas })
+  const ops: KernelOperationInput[] = []
+  let n = 0
+  const submit = async (author: Party, updates: readonly TopicUpdate[]) => {
+    n += 1
+    const core: OperationCore = {
+      version: 1, logId: kernel.logId, author: author.bytes, operationId: `op-${n}`, authorTimestampMs: BigInt(10 * n),
+      nonce: new Uint8Array(16).fill(n), visibility: 'public', updates,
+    }
+    const op = { opId: operationIdDigest(core), core }
+    ops.push(op)
+    const res = await kernel.materialize(ops)
+    const o = res.outcomes.find(x => x.opId === bytesToHex(op.opId))
+    return o?.outcome === 'accepted' ? 'accepted' : `${o?.outcome ?? 'pending'}:${o?.rejectionCode ?? ''}`
+  }
+  return { kernel, submit }
+}
+
+describe('chronolog/admission and chronolog/groups store bucketed maps', () => {
+  it('converge on one members shape whatever the history, reading flat and array genesis forms', async () => {
+    const admin = await party()
+    const others = await Promise.all([party(), party(), party()])
+    const [b, c, d] = others
+    const flat = { [admin.pk]: record(admin, true) }
+    const array = [record(admin, true)]
+    const results: string[] = []
+    for (const [initial, plan] of [
+      [flat, [['set', b], ['set', c], ['set', d], ['remove', c]]],
+      [array, [['set', d], ['set', b]]],
+      [flat, [['set', c], ['set', d], ['set', b], ['remove', c]]],
+    ] as Array<[JsonValue, Array<['set' | 'remove', Party]>]>) {
+      const { kernel, submit } = await log(admin, initial)
+      // Before any write, the genesis form answers lookups.
+      expect(await kernel.query('$admission', { kind: 'can', capability: 'administrator', actor: admin.pk })).toBe(true)
+      for (const [action, p] of plan) {
+        const input = action === 'set' ? { action: 'setMember', member: record(p) } : { action: 'removeMember', publicKey: p.pk }
+        expect(await submit(admin, [{ topic: '$admission', input }])).toBe('accepted')
+      }
+      const members = (kernel.topic('$admission') as { members: Map_ }).members
+      checkShape(members)
+      const roster = await kernel.query('$admission', { kind: 'roster' }) as { members: Array<{ publicKey: string }>; readers: string[] }
+      expect(roster.members.map(m => m.publicKey)).toEqual([admin.pk, b.pk, d.pk].sort())
+      expect(roster.readers).toEqual([admin.pk, b.pk, d.pk].sort())
+      expect(await kernel.query('$admission', { kind: 'members', publicKeys: [c.pk, d.pk] })).toMatchObject({ [c.pk]: { member: null, reader: false }, [d.pk]: { reader: true } })
+      results.push(canonicalJson(members as JsonValue))
+    }
+    expect(new Set(results).size).toBe(1)
+  })
+
+  it('stores flat-epoch boxes bucketed, grants into a bucket, and reads a flat epoch of an older state', async () => {
+    const admin = await party(), bob = await party(), carol = await party(), dave = await party()
+    const members = { [admin.pk]: record(admin, true), [bob.pk]: record(bob), [carol.pk]: record(carol), [dave.pk]: record(dave) }
+    // Epoch 0 in the flat form an older module wrote.
+    const older = { groups: { default: { currentEpoch: 0, epochs: { 0: { epoch: 0, suite: 'hpke-x25519-aes256gcm', keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } } } } }
+    const { kernel, submit } = await log(admin, members, older)
+    const epochBoxes = (ep: string) => (kernel.topic('$keys') as { groups: { default: { epochs: Record<string, { boxes: Map_ }> } } }).groups.default.epochs[ep]!.boxes
+    // The flat epoch answers write-once checks, then the first grant stores it bucketed.
+    expect(await submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: bob.pk, epochBoxes: { 0: box(9) } } }])).toBe('rejected:box_already_exists')
+    expect(await submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: carol.pk, epochBoxes: { 0: box(3) } } }])).toBe('accepted')
+    checkShape(epochBoxes('0'))
+    expect(canonicalJson(epochBoxes('0') as JsonValue)).toBe(canonicalJson(km.kmFrom([[admin.pk, box(1)], [bob.pk, box(2)], [carol.pk, box(3)]]) as JsonValue))
+    // A new epoch is stored bucketed; a grant lands in its bucket; write-once still holds.
+    expect(await submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 1, suite: 'hpke-x25519-aes256gcm', keyCommitment: hex(0xc1), boxes: { [bob.pk]: box(5), [admin.pk]: box(4) } } }])).toBe('accepted')
+    expect(await submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: dave.pk, epochBoxes: { 1: box(6) } } }])).toBe('accepted')
+    expect(await submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: dave.pk, epochBoxes: { 1: box(7) } } }])).toBe('rejected:box_already_exists')
+    checkShape(epochBoxes('1'))
+    expect(canonicalJson(epochBoxes('1') as JsonValue)).toBe(canonicalJson(km.kmFrom([[admin.pk, box(4)], [bob.pk, box(5)], [dave.pk, box(6)]]) as JsonValue))
+    // Removing a holder of the latest epoch still requires a rotation (epochHolds reads buckets).
+    expect(await submit(admin, [{ topic: '$admission', input: { action: 'removeMember', publicKey: bob.pk } }])).toBe('rejected:rotation_required')
+    expect(await submit(admin, [{ topic: '$admission', input: { action: 'removeMember', publicKey: carol.pk } }])).toBe('accepted')
+  })
+})

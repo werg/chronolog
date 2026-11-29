@@ -140,6 +140,10 @@ The decision is made from the bundle header (`sealer`, frontier) checked against
 
 **Trade-off.** Trusting administrators' snapshots means trusting them not to forge state, including content attributed to other authors: an administrator can seal any topic state, which it could not produce with signed ops alone (every op names and is signed by its author). Under `verify` and `none` a snapshot can never put content in another author's name; under `administrators` only an audit (or a later full replay) detects such a forgery.
 
+### Member and lockbox maps
+
+`$admission.members` (every preset) and each flat epoch's `boxes` in a key group are **bucketed keyed maps**: `{ [pk.slice(0, 2)]: { [pk]: value } }`, 256 buckets by the first public-key byte. A bucket exists exactly while it holds a key, so from the first write on the shape is a function of the key set and every replica stores it byte-identically. A one-member admission, update or grant rewrites one bucket and the bucket index, not the whole map. Reads also accept the flat form `{ [pk]: value }` (genesis documents, which `createLogGenesis` still writes flat, and states written by older std modules; a 64-hex key is a value, a 2-hex key a bucket) and, for `members`, the array form of logs created before members were keyed. The first write after such a state stores the whole map bucketed. Rosters and every list iterate in public-key order in either form. Clients read lockboxes with `keyedMapGet` / `keyedMapKeys` (`@chronolog/peer-session`), never `boxes[pk]`. Operation inputs (`rotateGroupEpoch.boxes`, `grantGroupBoxes.epochBoxes`) stay flat `{ [pk]: box }` maps.
+
 ### Attested policy, roles and invites
 
 The attested policy of `chronolog/admission:attestedAdmission`, `$admission.admission`, holds `hostKey`, `mode` (`attested` | `strict`), `accounts`, `grant` (owner grant), `agentGrant`, `invites`, `removed` and `groupPolicy`. It is written whole only at genesis. Afterwards each field has its own administrator action, evaluated over the merged state in canonical order:

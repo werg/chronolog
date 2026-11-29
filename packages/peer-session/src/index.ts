@@ -45,6 +45,7 @@ export * from '@chronolog/authority'
  * Read them in the realm that runs the session (its Worker).
  */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+export { keyedMapEntries, keyedMapGet, keyedMapKeys, type KeyedMap } from './keyed-map.js'
 export {
   bytesToHex,
   hexToBytes,

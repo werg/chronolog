@@ -108,7 +108,7 @@ About 2 ms of each op was the pure-JS Ed25519 verification of the incoming op (�
 ≈ 3 ms is five warm-image QuickJS invocations. What still grows with N, with a small constant, is
 copying the keyed maps an op extends (`{ ...members, [pk]: record }`, a group epoch's `boxes`):
 the VM copies N references and the host hashes one N-entry node (≈ 100 B per entry). Bucketed maps
-would remove that term (design below).
+removed most of that term (below).
 
 **Platform Ed25519.** The Ed25519 rule (CRDT contract, "Signatures") is strict RFC 8032
 cofactorless verification behind byte-level prechecks (`S < L`, canonical `A` and `R`, neither
@@ -126,20 +126,16 @@ PQ member, memory store, memo cleared): 80/200 notes 260/582 → 133/296 ms priv
 99/232 ms page-worker shape; attested PQ admission merge (`admission.bench.ts --attested`, N=30/77)
 6.7–7.3 / 7.5–7.7 → 4.2–4.4 / 4.0–4.3 ms per op.
 
-**Bucketed keyed maps (design, not implemented).** Store `$admission.members` and each flat
-epoch's `boxes` as `{ [pk.slice(0, 2)]: { [pk]: record } }`: 256 buckets by the first public-key
-byte. A one-member change then copies and re-hashes one bucket (≈ N/256 entries) plus the
-256-entry bucket index, instead of the N-entry map; at N ≤ 4,096 that is a constant ≈ 270
-entries per op. Rules: a bucket exists exactly while it holds a member (removing the last one
-deletes it), so the shape is a pure function of the member set and every replica converges
-byte-identically; lookups are
-`map[pk.slice(0, 2)]?.[pk]`; rosters iterate buckets in key order (identical order to today's
-sorted keys). Normalization follows ed013c8: `membersMap()` reads the array form and the flat
-keyed form of existing logs into buckets on read, and the first write stores the bucketed form,
-so a pinned old std module keeps its own shape and a new one reads both. `chronolog/groups`
-needs the same for `boxes`, and `key-groups.ts` / `computeKeyState` (which read
-`epoch.boxes[pk]` directly) must use the bucket path. Both are std state-shape changes (CRDT
-contract and `$keys` docs), so they wait until the roster sizes that need them.
+**Bucketed keyed maps.** `$admission.members` and each flat epoch's `boxes` are stored as
+`{ [pk.slice(0, 2)]: { [pk]: record } }` (CRDT contract, "Member and lockbox maps"; helpers in
+`std/keyed-map.ts`, spliced into `chronolog/admission` and `chronolog/groups` so no extra module
+loads). A one-member change copies and re-hashes one bucket (about N/256 entries) plus the bucket
+index (at most 256 entries) instead of the N-entry map. Lookups try the bucket and then the flat
+key, both O(1). The write path reads only the bucket index's keys to decide whether a map still
+holds flat keys. `admission.bench.ts --pq` (fresh device merging N admissions, each with its
+lockbox grants), SHA-256 bytes per op before → after: N = 30 28.0 K → 26.5 K, N = 120 36.7 K →
+29.7 K, N = 300 55.3 K → 35.2 K; VM view crossings rose 0–13 % (one more level to descend). Wall
+time could not be compared: the machine ran at load 7–9 during every A/B pair.
 
 **Host bridges are synchronous; `handleAsyncify` is the callback wrapper.** Chronolog loads the
 sync QuickJS-NG build (`@jitl/quickjs-ng-wasmfile-release-sync`), so every host function (`ctx`

@@ -124,8 +124,9 @@ describe('chronolog/groups lockbox eligibility and write-once grants', () => {
     // An X-Wing epoch keeps a classical grant classical (it opens with the recipient's X25519 key)...
     expect((await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-xwing-aes256gcm', keyCommitment: hex(0xc0), boxes: { [bob.pk]: xwing(2) } } }])).outcome).toBe('accepted')
     expect((await h.submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: admin.pk, epochBoxes: { 0: box(1) } } }])).outcome).toBe('accepted')
-    const keys = kernel.topic('$keys') as { groups: { default: { epochs: Record<string, { boxes: Record<string, { suite: string; encapsulatedKey: string }> }> } } }
-    expect(keys.groups.default.epochs['0']!.boxes[admin.pk]).toMatchObject({ suite: 'hpke-x25519-aes256gcm', encapsulatedKey: hex(1) })
+    const keys = kernel.topic('$keys') as { groups: { default: { epochs: Record<string, { boxes: Record<string, Record<string, { suite: string; encapsulatedKey: string }>> }> } } }
+    // Boxes are a bucketed keyed map: { [pk.slice(0, 2)]: { [pk]: box } }.
+    expect(keys.groups.default.epochs['0']!.boxes[admin.pk.slice(0, 2)]![admin.pk]).toMatchObject({ suite: 'hpke-x25519-aes256gcm', encapsulatedKey: hex(1) })
     // ...and once the group requires PQ, a classical box is rejected rather than relabeled X-Wing.
     expect((await h.submit(admin, [{ topic: '$keys', input: { action: 'setPolicy', policy: { minSuite: 'hpke-xwing-aes256gcm' } } }])).outcome).toBe('accepted')
     expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: bob.pk, replace: true, epochBoxes: { 0: box(3) } } }]))

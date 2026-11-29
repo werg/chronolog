@@ -4,6 +4,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
 import { runEphemeralHostedSession } from './hosted-runner.js'
+import { keyedMapGet } from './keyed-map.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationSession } from './session.js'
 import { createPqWrapKeyPair, createWrapKeyPair } from './wrap-keys.js'
@@ -40,8 +41,8 @@ describe('runEphemeralHostedSession opens its own lockboxes with the hosted wrap
         if (distribution === 'tree') {
           expect(rotated.treeRef).toMatch(/^cas:sha256-/u)
           // The hosted identity's only way into the latest epoch is its TreeKEM path.
-          const entry = sOwner.keysState().groups.default!.epochs[String(latest)] as { boxes?: Record<string, unknown> }
-          expect(entry.boxes?.[hostedSigner.publicKey]).toBeUndefined()
+          const entry = sOwner.keysState().groups.default!.epochs[String(latest)]!
+          expect(keyedMapGet(entry.boxes, hostedSigner.publicKey)).toBeUndefined()
         }
         await (await sOwner.submit({ updates: [{ topic: 'notes', input: { text: 'epoch 1' } }] })).materialized()
 

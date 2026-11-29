@@ -4,7 +4,9 @@
  *
  *   { distribution: 'flat' | 'tree', policy, currentEpoch, epochs: { [n]: epoch }, admins?, members? }
  *
- * where a flat epoch carries one write-once HPKE lockbox per recipient (`boxes`) and a tree epoch
+ * where a flat epoch carries one write-once HPKE lockbox per recipient (`boxes`, a bucketed keyed
+ * map `{ [pk.slice(0, 2)]: { [pk]: box } }` per `keyed-map.ts`; the flat `{ [pk]: box }` form of
+ * older states is read as it is and rebuilt on the next grant) and a tree epoch
  * references a public-CAS Key-Tagged TreeKEM DAG (`treeRef`, `chronolog-keytree-dag/v1`). Every epoch
  * commits to its key (`keyCommitment`) and may publish a derived `mailboxVerifyKey`.
  *
@@ -25,6 +27,8 @@
  * envelope groups), `minSuite` (X25519 or hybrid X-Wing), `paddingBucketBytes`, `hideEnvelopeAuthor`.
  * Private groups take `minSuite` from the default envelope group's policy.
  */
+import { KEYED_MAP_JS } from './keyed-map.js'
+
 export const STD_GROUPS_SOURCE = `
 import { get as casGet } from 'chronolog:cas';
 import {
@@ -41,6 +45,7 @@ import {
   parseHexJson,
 } from 'chronolog/keybox';
 
+${KEYED_MAP_JS}
 export const DEFAULT_GROUP = 'default';
 const PRIVATE_GROUP_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
 const DEFAULT_POLICY = { rotateOnRemove: true, minSuite: SUITE_X25519, paddingBucketBytes: 0, hideEnvelopeAuthor: false };
@@ -198,7 +203,7 @@ export function rotateGroup(group, input, options) {
       suite,
       keyCommitment: input.keyCommitment,
       ...(input.mailboxVerifyKey ? { mailboxVerifyKey: input.mailboxVerifyKey } : {}),
-      boxes: boxesRes.boxes,
+      boxes: kmFrom(Object.keys(boxesRes.boxes).sort().map(pk => [pk, boxesRes.boxes[pk]])),
     };
   }
   return {
@@ -223,13 +228,13 @@ export function grantGroup(group, input, options) {
     const existing = epochs[epKey];
     if (!existing) return { ok: false, code: 'epoch_missing' };
     if (isTreeSuite(existing.suite)) return { ok: false, code: 'tree_epoch_grant_invalid' };
-    if (existing.boxes && Object.prototype.hasOwnProperty.call(existing.boxes, input.member) && options.allowReplace !== true) {
+    if (kmGet(existing.boxes, input.member) !== undefined && options.allowReplace !== true) {
       return { ok: false, code: 'box_already_exists' };
     }
     const res = validateBox(rawBox, group.policy.minSuite);
     if (!res.ok) return res;
     if (!recipientHoldsSuiteKey(options.memberRecord, res.suite)) return { ok: false, code: 'box_recipient_key_missing', detail: input.member };
-    epochs[epKey] = { ...existing, boxes: { ...existing.boxes, [input.member]: res.box } };
+    epochs[epKey] = { ...existing, boxes: kmPut(existing.boxes, input.member, res.box) };
   }
   return { ok: true, group: { ...group, epochs } };
 }
@@ -239,7 +244,7 @@ export function epochHolders(entry) {
   const out = new Set();
   if (!entry) return out;
   if (Array.isArray(entry.activeMembers)) for (const pk of entry.activeMembers) out.add(pk);
-  for (const pk of Object.keys(entry.boxes || {})) out.add(pk);
+  for (const pk of kmKeys(entry.boxes)) out.add(pk);
   return out;
 }
 
@@ -251,14 +256,15 @@ export function latestEpoch(group) {
 export function memberEpochs(group, member) {
   const out = {};
   for (const [ep, entry] of Object.entries(group.epochs || {})) {
-    const hasBox = Boolean(entry.boxes && entry.boxes[member]);
+    const box = kmGet(entry.boxes, member);
+    const hasBox = Boolean(box);
     const inTree = Array.isArray(entry.activeMembers) && entry.activeMembers.includes(member);
     if (hasBox || inTree) {
       out[ep] = {
         epoch: entry.epoch,
         suite: entry.suite,
         keyCommitment: entry.keyCommitment,
-        ...(hasBox ? { box: entry.boxes[member] } : {}),
+        ...(hasBox ? { box } : {}),
         ...(entry.treeRef ? { treeRef: entry.treeRef } : {}),
       };
     }

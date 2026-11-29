@@ -4,6 +4,7 @@ import { signHostAttestationV2 } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
+import { keyedMapGet } from './keyed-map.js'
 import { createApplicationSession } from './runtime.js'
 
 const ACCOUNT = 'acct:team'
@@ -62,7 +63,7 @@ describe('host-attested auto-admission into an X-Wing epoch', () => {
       expect(sCreator.keysState().groups.default!.epochs['0']!.suite).toBe(KEY_BOX_SUITE_XWING)
       const op = await sMember.admitMember(admission)
       expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
-      const box = sMember.keysState().groups.default!.epochs['0']!.boxes[admission.publicKey]
+      const box = keyedMapGet(sMember.keysState().groups.default!.epochs['0']!.boxes, admission.publicKey)
       expect(box?.suite).toBe(KEY_BOX_SUITE_XWING)
       await sDevice.mergeFacts(await sMember.exportFacts())
       expect(sDevice.hasEpochKey(0)).toBe(true)
