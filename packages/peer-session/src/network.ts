@@ -445,16 +445,24 @@ export async function connectApplicationPeer(session: ApplicationSession, option
     // ---- on-demand CAS pull (modules, packages, reducer-read nodes, SQLite pages); derived CAS is never pushed ----
     const casRequests = new Map<string, { resolve(): void; reject(error: unknown): void }>()
     const requestedCas = new Set<string>()
-    const pullMissingCas = async (): Promise<void> => {
-      for (let attempt = 0; attempt < 8 && !signal.aborted; attempt++) {
-        const missing = session.missingCasDependencies().filter(hash => !requestedCas.has(hash))
-        if (missing.length === 0) return
-        for (const hash of missing) requestedCas.add(hash)
-        const requestId = crypto.randomUUID()
-        const done = new Promise<void>((resolve, reject) => casRequests.set(requestId, { resolve, reject }))
-        void post({ kind: 'cas-want', requestId, hashes: missing.slice(0, 1024), subgraph: true })
-        await done
-      }
+    let casPull: Promise<void> | undefined
+    const pullMissingCas = (): Promise<void> => {
+      if (casPull !== undefined) return casPull
+      const task = (async () => {
+        for (let attempt = 0; attempt < 8 && !signal.aborted; attempt++) {
+          const missing = session.missingCasDependencies().filter(hash => !requestedCas.has(hash)).slice(0, 1024)
+          if (missing.length === 0) return
+          for (const hash of missing) requestedCas.add(hash)
+          const requestId = crypto.randomUUID()
+          const done = new Promise<void>((resolve, reject) => casRequests.set(requestId, { resolve, reject }))
+          void post({ kind: 'cas-want', requestId, hashes: missing, subgraph: true })
+          await done
+        }
+      })()
+      casPull = task
+      const clear = (): void => { if (casPull === task) casPull = undefined }
+      void task.then(clear, clear)
+      return task
     }
 
     // ---- snapshot bootstrap: a replica with no history adopts a member-signed snapshot as its
@@ -478,15 +486,20 @@ export async function connectApplicationPeer(session: ApplicationSession, option
     }
 
     // ---- reconciliation rounds ----
-    interface Round { readonly scope: FactScope; outstanding: number; readonly wants: Set<string>; ended: boolean; resolve(): void; reject(error: unknown): void }
+    interface Round { readonly scope: FactScope; outstanding: number; readonly wants: Set<string>; finishing: boolean; ended: boolean; resolve(): void; reject(error: unknown): void }
     const rounds = new Map<string, Round>()
     const wantRequests = new Map<string, string>() // want requestId -> round id
-    const maybeFinishRound = async (id: string): Promise<void> => {
+    const maybeFinishRound = (id: string): void => {
       const round = rounds.get(id)
-      if (round === undefined || round.ended || round.outstanding > 0 || round.wants.size > 0) return
-      round.ended = true
-      await pullMissingCas()
-      void post({ kind: 'recon-end', round: id, scope: round.scope })
+      if (round === undefined || round.finishing || round.outstanding > 0 || round.wants.size > 0) return
+      round.finishing = true
+      // CAS replies need the receive loop too. Finish outside that loop, but keep the round
+      // pending until the shared pull has merged its response (including an empty response).
+      void pullMissingCas().then(async () => {
+        if (signal.aborted || rounds.get(id) !== round) return
+        round.ended = true
+        await post({ kind: 'recon-end', round: id, scope: round.scope })
+      }).catch(error => { round.reject(error); lifetime.abort(error) })
     }
     const applyStep = async (roundId: string, scope: FactScope, ranges: readonly ReconcileRange[], owner: boolean): Promise<void> => {
       const allowed = scope === 'public' || privateAllowed()
@@ -506,7 +519,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
           round.outstanding++
           void post({ kind: 'recon', round: roundId, scope, owner: true, ranges: step.reply })
         }
-        await maybeFinishRound(roundId)
+        maybeFinishRound(roundId)
       } else {
         // Peer's round: always answer so the owner can count outstanding exchanges.
         void post({ kind: 'recon', round: roundId, scope, owner: false, ranges: step.reply })
@@ -518,7 +531,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       return new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => { rounds.delete(id); reject(new Error('PEER_SYNC_TIMEOUT')); void close() }, 60_000)
         rounds.set(id, {
-          scope, outstanding: 1, wants: new Set(), ended: false,
+          scope, outstanding: 1, wants: new Set(), finishing: false, ended: false,
           resolve: () => { clearTimeout(timer); rounds.delete(id); resolve() },
           reject: (error) => { clearTimeout(timer); rounds.delete(id); reject(error) },
         })
@@ -598,7 +611,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
                 const roundId = wantRequests.get(message.requestId)
                 wantRequests.delete(message.requestId)
                 const round = roundId === undefined ? undefined : rounds.get(roundId)
-                if (round !== undefined) { round.wants.delete(message.requestId); await maybeFinishRound(roundId!) }
+                if (round !== undefined) { round.wants.delete(message.requestId); maybeFinishRound(roundId!) }
               }
               if (session.missingCasDependencies().length > 0) void pullMissingCas().catch(() => undefined)
               break
@@ -662,7 +675,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
             }
             case 'ack': {
               const round = rounds.get(message.requestId)
-              if (round !== undefined) round.resolve()
+              if (round?.ended === true) round.resolve()
               break
             }
             default: throw new Error('PEER_MESSAGE_INVALID')
