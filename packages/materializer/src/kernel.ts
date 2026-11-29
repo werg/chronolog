@@ -403,6 +403,12 @@ function seenBucketOf(key: string): number {
   return (h >>> 0) % SEEN_BUCKETS
 }
 
+let emptySeenBucketBytes: Uint8Array | undefined
+/** Canonical encoding of an empty bucket, shared by every empty bucket (callers never mutate it). */
+function emptySeenBucket(): Uint8Array {
+  return emptySeenBucketBytes ??= encodeCanonicalCbor([])
+}
+
 /**
  * The idempotency set (`(visibility, author, operationId)` keys) with a paged commitment: keys fall
  * into SEEN_BUCKETS buckets, each a CAS node of its sorted keys, under one root node
@@ -508,22 +514,32 @@ class SeenSet {
     return out
   }
 
-  /** Sorted keys of bucket `b` with only the first `length` live keys. */
+  /** Sorted keys of bucket `b` with only the first `length` live keys (every empty bucket shares one encoding). */
   #bucketBytes(b: number, length = this.keys.length): Uint8Array {
     const keys = [...this.#baseOf(b)]
     for (const key of this.#liveByBucket![b]!) if (this.#live.get(key)! < length) keys.push(key)
-    return encodeCanonicalCbor(keys.sort())
+    return keys.length === 0 ? emptySeenBucket() : encodeCanonicalCbor(keys.sort())
   }
 
-  /** Bucket hashes for the base plus the first `length` live keys, staging changed nodes via `put`. */
+  /**
+   * Bucket hashes for the base plus the first `length` live keys, staging changed nodes via `put`.
+   * Empty buckets (most of them while the set is small: a fresh set dirties all SEEN_BUCKETS) share
+   * one node, so it is staged and hashed once per call rather than once per bucket.
+   */
   #hashesAt(length: number, put: (b: number, bytes: Uint8Array) => string): string[] {
-    for (const b of this.#dirty) this.#hashes[b] = put(b, this.#bucketBytes(b))
+    const empty = emptySeenBucket()
+    let emptyHash: string | undefined
+    const stage = (b: number, bytes: Uint8Array): string => {
+      if (bytes !== empty) return put(b, bytes)
+      return emptyHash ??= put(b, bytes)
+    }
+    for (const b of this.#dirty) this.#hashes[b] = stage(b, this.#bucketBytes(b))
     this.#dirty.clear()
     if (length === this.keys.length) return this.#hashes.slice()
     const out = this.#hashes.slice()
     const touched = new Set<number>()
     for (let i = length; i < this.keys.length; i++) touched.add(seenBucketOf(this.keys[i]!))
-    for (const b of touched) out[b] = put(b, this.#bucketBytes(b, length))
+    for (const b of touched) out[b] = stage(b, this.#bucketBytes(b, length))
     return out
   }
 
@@ -549,11 +565,16 @@ class SeenSet {
       if (this.#durable[b] !== hash) pending.set(b, bytes)
       return hash
     })
+    // Buckets with equal content (every empty bucket) are one node: store it once.
+    const stored = new Set<string>()
     for (let b = 0; b < SEEN_BUCKETS; b++) {
       if (this.#durable[b] === hashes[b]) continue
-      // Buckets not re-encoded in this commit were staged by an earlier rootSync.
-      const bytes = pending.get(b) ?? this.#bucketBytes(b, length)
-      await cas.put(bytes, [], partition)
+      if (!stored.has(hashes[b]!)) {
+        // Buckets not re-encoded in this commit were staged by an earlier rootSync.
+        const bytes = pending.get(b) ?? this.#bucketBytes(b, length)
+        await cas.put(bytes, [], partition)
+        stored.add(hashes[b]!)
+      }
       if (length === this.keys.length) this.#durable[b] = hashes[b]!
     }
     return cas.put(encodeCanonicalCbor([SEEN_ROOT_TAG, hashes]), hashes, partition)

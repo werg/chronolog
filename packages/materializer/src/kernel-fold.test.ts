@@ -7,7 +7,7 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, encodeCanonicalCbor, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { operationIdDigest, type LogGenesis, type OperationCore } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { computeCasHash, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
 import { decodeMaterializedCache, encodeMaterializedCache } from './materialized-cache.js'
 import { CAS_BUILTIN_ID, QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
@@ -293,6 +293,36 @@ describe('TopicKernel suffix folding', () => {
     await kernel.materialize([...ops, makeOp(kernel.logId, 99, AUTHORS[0]!, 'op-99', 5_000n, { d: 1, ref: null, reject: false })])
     expect(kernel.archivedCount).toBeGreaterThan(0)
     await expect(kernel.materialize(ops.slice(1))).rejects.toThrow('KERNEL_FRONTIER_REWIND')
+  })
+
+  it('a small idempotency set commits its empty buckets as one node, with an unchanged root', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const module = `cas:sha256-${await cas.put(utf8(REDUCER), [], 'public')}`
+    const genesis = genesisOf(module)
+    const kernel = new TopicKernel({ genesis, cas })
+    const ops = Array.from({ length: 10 }, (_, i) => makeOp(kernel.logId, i, AUTHORS[i % 2]!, `op-${i}`, BigInt(1_000 + i), { d: 1, ref: null, reject: false }))
+    await kernel.materialize(ops)
+    resetPerfCounters()
+    const root = await kernel.commitSeenOpsRoot()
+    // A fresh set dirties all 256 buckets; at most 10 hold keys. Per-bucket work would be > 512 encodes.
+    expect(perfCounters()['cbor.encode'] ?? 0).toBeLessThan(64)
+    expect(perfCounters()['sha256Sync'] ?? 0).toBeLessThan(64)
+    // The root is the paged form over every bucket: [tag, 256 bucket node hashes].
+    const buckets: string[][] = Array.from({ length: 256 }, () => [])
+    for (const op of ops) {
+      const key = `public:${bytesToHex(op.core.author)}:${op.core.operationId}`
+      let h = 0x811c9dc5
+      for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 0x01000193) }
+      buckets[(h >>> 0) % 256]!.push(key)
+    }
+    const hashes = buckets.map(keys => computeCasHash(encodeCanonicalCbor(keys.sort()), []))
+    expect(root).toBe(computeCasHash(encodeCanonicalCbor(['chronolog-seen/v2', hashes]), hashes))
+    expect(kernel.seenOpsRoot).toBe(root)
+    // Every linked bucket node is durable, so a reopened kernel restores from the root.
+    for (const hash of new Set(hashes)) expect(await cas.get(hash, 'any')).not.toBeNull()
+    const reopened = new TopicKernel({ genesis, cas })
+    expect(await reopened.restoreMaterializedCache(kernel.exportMaterializedCache(), ops)).toBe(true)
+    expect(reopened.seenOpsRoot).toBe(root)
   })
 
   it('restores a cache whose idempotency root is a single sorted node (older caches)', async () => {
