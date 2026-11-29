@@ -45,6 +45,10 @@ export class FuelMeter {
   get exhausted(): boolean { return this.#exhausted }
   /** The local watchdog stopped this invocation (`ReducerStuckError`); never an outcome. */
   get stuck(): boolean { return this.#stuck }
+  /** Wall-clock deadline of the local watchdog (Infinity when there is none). */
+  get deadlineMs(): number { return this.#deadlineMs }
+  /** Latch the watchdog's stop (a native jet's own watchdog check fired). */
+  trip(): void { this.#stuck = true; this.#exhausted = true }
   /** Debit `units`; throws `FuelExhaustedError` (and latches exhaustion) when over budget. */
   charge(units: number): void {
     if (this.#exhausted) throw new FuelExhaustedError()

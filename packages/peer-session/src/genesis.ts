@@ -434,7 +434,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     }
   }
 
-  const fuel = fuelDefaultsOf(options.fuel)
+  const fuel = fuelDefaultsOf(options.fuel ?? fuelDefaultFromEnv())
   // Code this genesis pins: every import that is not a standard module of the same hash.
   const ownRefs = new Set(Object.entries(imports).filter(([spec, ref]) => !standardSpecs.has(spec) || STANDARD_IMPORT_REFS[spec] !== ref).map(([, ref]) => ref))
   const unmetered = new Set(fuel.unmetered)
@@ -503,4 +503,14 @@ function fuelDefaultsOf(fuel: GenesisFuelDefaults | undefined): { readonly contr
   if (fuel === undefined || fuel === 'metered') return { control: 'inherit', application: 'inherit', allowOwnCode: false, unmetered: [] }
   if (fuel === 'trusted') return { control: { mode: 'unmetered' }, application: { mode: 'unmetered' }, allowOwnCode: true, unmetered: [] }
   return { control: fuel.control ?? 'inherit', application: fuel.application ?? 'inherit', allowOwnCode: fuel.allowOwnCode === true, unmetered: fuel.unmetered ?? [] }
+}
+
+/**
+ * Test knob: `CHRONOLOG_GENESIS_FUEL=trusted` makes `'trusted'` the default of every genesis that
+ * sets no `fuel`, so a whole suite can run its std calls as native jets (together with
+ * `CHRONOLOG_NATIVE_JETS=shadow`, a full-suite differential against QuickJS).
+ */
+function fuelDefaultFromEnv(): GenesisFuelDefaults | undefined {
+  const raw = (globalThis as { readonly process?: { readonly env?: Record<string, string | undefined> } }).process?.env?.CHRONOLOG_GENESIS_FUEL
+  return raw === 'trusted' || raw === 'metered' ? raw : undefined
 }

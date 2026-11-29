@@ -1,0 +1,182 @@
+import { readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+import { bytesToHex, perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import {
+  generateEd25519KeyPair,
+  operationIdDigest,
+  type JsonValue,
+  type LogGenesis,
+  type OperationCore,
+  type TopicUpdate,
+} from '@chronolog/protocol'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { TopicKernel, type KernelOperationInput } from './kernel.js'
+import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
+import { seedStandardModules } from './std-modules.js'
+import { generateJets } from '../../../tools/build-std-jets.js'
+
+/** Deterministic PRNG (mulberry32), so a failing seed reproduces. */
+function rng(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+const CONTROL = ['$admission', '$keys', '$seals', '$publications', '$reducers'] as const
+
+async function world(nativeJets: 'on' | 'off', keys: { admin: Uint8Array; bob: Uint8Array; eve: Uint8Array }) {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const std = await seedStandardModules(cas)
+  const hex = (k: Uint8Array) => bytesToHex(k)
+  const unmetered = { mode: 'unmetered' }
+  const genesis: LogGenesis = {
+    version: 1,
+    privateLog: false,
+    initialTopics: {
+      $reducers: {
+        runtime: { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID } },
+        imports: std,
+        fuelPolicy: 1,
+        topics: {
+          $admission: { module: 'chronolog/admission', export: 'attestedAdmission', fuel: unmetered },
+          $seals: { module: 'chronolog/seals', export: 'monotonicSeals', fuel: unmetered },
+          $keys: { module: 'chronolog/groups', export: 'keyGroups', fuel: unmetered },
+          $publications: { module: 'chronolog/publications', export: 'signedReleases', fuel: unmetered },
+          $reducers: { module: 'chronolog/admission', export: 'adminOnlyReducers', fuel: unmetered },
+        },
+      },
+      $admission: {
+        members: {
+          [hex(keys.admin)]: { publicKey: hex(keys.admin), wrapKey: 'a'.repeat(64), reader: true, writer: true, administrator: true, publisher: true },
+          [hex(keys.bob)]: { publicKey: hex(keys.bob), wrapKey: 'b'.repeat(64), reader: true, writer: true, administrator: false },
+        },
+        admission: { hostKey: 'c'.repeat(64) },
+        schedule: [{ effectiveAfterMs: -1, policy: { kind: 'open' } }],
+      },
+      $seals: { reducers: {}, paths: {} },
+      $keys: { groups: { default: { distribution: 'flat', policy: { rotateOnRemove: true, minSuite: 'hpke-x25519-aes256gcm', paddingBucketBytes: 0, hideEnvelopeAuthor: false }, currentEpoch: -1, epochs: {} } } },
+      $publications: { revision: 0, current: null, history: [] },
+    },
+    limits: { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1 << 20, maxUpdatesPerOp: 8, maxFuel: 200_000 },
+    salt: new Uint8Array(16).fill(3),
+  }
+  return new TopicKernel({ genesis, cas, nativeJets })
+}
+
+/** A random control op: mostly well-formed actions of every std control module, with junk mixed in. */
+function randomUpdate(r: () => number, pks: readonly string[], opIds: readonly string[]): TopicUpdate {
+  const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)]!
+  const hex = (n: number) => Array.from({ length: n }, () => '0123456789abcdef'[Math.floor(r() * 16)]).join('')
+  const junk = (): JsonValue => pick<JsonValue>([null, 0, -1, 1.5, '', 'x', true, [], {}, [1, 'a'], { a: { b: [null] } }, hex(64), 'cas:sha256-' + hex(64)])
+  const key = () => (r() < 0.8 ? pick(pks) : r() < 0.5 ? hex(64) : junk())
+  const grant = () => ({ reader: r() < 0.8, writer: r() < 0.6, administrator: r() < 0.2, publisher: r() < 0.2, ...(r() < 0.3 ? { scopes: [pick(['a', 'b', 'c'])] } : {}) })
+  const box = () => ({ suite: pick(['hpke-x25519-aes256gcm', 'hpke-xwing-aes256gcm', 'bogus']), encapsulatedKey: hex(pick([64, 2176, 10])), ciphertext: hex(96) })
+  const topic = pick(CONTROL)
+  let input: JsonValue
+  if (r() < 0.07) {
+    input = junk()
+  } else if (topic === '$admission') {
+    input = pick<() => JsonValue>([
+      () => ({ action: 'setMember', member: { publicKey: key(), wrapKey: hex(64), ...grant(), ...(r() < 0.2 ? { subject: 'agent' } : {}) } }),
+      () => ({ action: 'removeMember', publicKey: key() }),
+      () => ({ action: 'setMode', mode: pick(['attested', 'strict', 'open', junk()]) }),
+      () => ({ action: 'createInvite', invite: { id: pick(['i1', 'i2', hex(8)]), role: pick(['reader', 'writer', 'admin', 'x']), ...(r() < 0.5 ? { maxUses: Math.floor(r() * 3) } : {}) } }),
+      () => ({ action: 'revokeInvite', inviteId: pick(['i1', 'i2', junk()]) }),
+      () => ({ action: 'addAccount', account: pick(['acct:1', 'acct:2', junk()]) }),
+      () => ({ action: 'removeAccount', account: pick(['acct:1', junk()]) }),
+      () => ({ action: 'setOwnerGrant', grant: grant() }),
+      () => ({ action: 'setAgentGrant', grant: grant() }),
+      () => ({ action: 'setSnapshotTrust', mode: pick(['verify', 'administrators', 'none', 'bogus']) }),
+      () => ({ action: 'rotateWrapKey', wrapKey: pick([hex(64), junk()]) }),
+      () => ({ action: 'setSignalPolicy', policy: { rules: [{ topicPattern: pick(['*', 'a.*', 'b']), effect: pick(['allow', 'deny', 'x']), authors: [pick(['reader', 'writer', '*', 'scope:a', key()])] }] } }),
+      () => ({ action: 'setTopicAccess', topic: pick(['notes', 'x']), access: { allowPublicWrite: r() < 0.5, requiredCapability: pick(['writer', 'scope:a']) } }),
+      () => ({ action: 'setGroupPolicy', groupPolicy: { minSuite: pick(['hpke-x25519-aes256gcm', 'hpke-xwing-aes256gcm']) } }),
+      () => ({ action: 'pinHostKey', hostKey: pick([hex(64), junk()]) }),
+      () => ({ action: pick(['blockAuthor', 'vouchAuthor', 'unblockAuthor']), author: key() }),
+      () => ({ action: 'admit', member: { publicKey: key() } }),
+    ])()
+  } else if (topic === '$keys') {
+    const boxes: Record<string, JsonValue> = {}
+    for (const pk of pks) if (r() < 0.7) boxes[pk] = box()
+    input = pick<() => JsonValue>([
+      () => ({ action: 'rotateGroupEpoch', ...(r() < 0.3 ? { group: pick(['default', hex(64)]) } : {}), epoch: Math.floor(r() * 4) - 1, keyCommitment: hex(64), boxes }),
+      () => ({ action: 'grantGroupBoxes', epochBoxes: { [String(Math.floor(r() * 3))]: { [pick(pks)]: box() } } }),
+      () => ({ action: 'createGroup', group: pick([hex(64), 'label']), policy: { rotateOnRemove: r() < 0.5 } }),
+      () => ({ action: 'setPolicy', policy: { maxOpsPerEpoch: Math.floor(r() * 5), paddingBucketBytes: pick([0, 256, 3]) }, ...(r() < 0.3 ? { distribution: pick(['flat', 'tree']) } : {}) }),
+      () => ({ action: 'removeMember', member: key() }),
+    ])()
+  } else if (topic === '$seals') {
+    input = pick<() => JsonValue>([
+      () => ({ action: 'sealPath', topic: pick(['$admission', '$keys', '$publications']), path: pick(['members', 'admission.mode', 'history', 'groups']), mode: pick(['frozen', 'append-only']), allowMutableReducer: r() < 0.7 }),
+      () => ({ action: 'sealReducer', topic: pick(CONTROL) }),
+      () => ({ action: 'seal', paths: [] }),
+    ])()
+  } else if (topic === '$publications') {
+    input = pick<() => JsonValue>([
+      () => ({ action: 'publish', entry: 'index.html', files: [{ path: pick(['index.html', 'a/b.js', '../x']), hash: hex(64), size: Math.floor(r() * 100), type: 'text/html' }] }),
+      () => ({ action: 'rollback', revision: Math.floor(r() * 3) }),
+    ])()
+  } else {
+    input = pick<() => JsonValue>([
+      () => ({ unmetered: { add: [pick(['cas:sha256-' + hex(64), 'junk'])] } }),
+      () => ({ quarantine: opIds.length > 0 && r() < 0.5 ? pick(opIds) : hex(64) }),
+      () => ({ topics: { notes: { module: 'chronolog/crdt', fuel: pick<JsonValue>(['inherit', { mode: 'unmetered' }, { mode: 'metered', max: 9 }]) } } }),
+    ])()
+  }
+  return { topic, input }
+}
+
+describe('native jets', () => {
+  it('are generated from the current standard sources', () => {
+    const current = readFileSync(new URL('./std/jets.generated.ts', import.meta.url), 'utf8')
+    expect(current === generateJets(), 'run pnpm tsx tools/build-std-jets.ts').toBe(true)
+  })
+
+  it('match QuickJS on generated control-op streams: outcomes, events, state roots and queries', async () => {
+    const [admin, bob, eve] = await Promise.all([generateEd25519KeyPair(), generateEd25519KeyPair(), generateEd25519KeyPair()])
+    const keys = { admin: admin.publicKeyBytes, bob: bob.publicKeyBytes, eve: eve.publicKeyBytes }
+    const pks = [keys.admin, keys.bob, keys.eve].map(k => bytesToHex(k))
+    resetPerfCounters()
+    for (const seed of [1, 2, 3, 4, 5, 6]) {
+      const r = rng(seed)
+      const vm = await world('off', keys)
+      const native = await world('on', keys)
+      const ops: KernelOperationInput[] = []
+      for (let i = 0; i < 120; i++) {
+        const author = [keys.admin, keys.admin, keys.bob, keys.eve][Math.floor(r() * 4)]!
+        const updates = [randomUpdate(r, pks, ops.map(o => bytesToHex(o.opId)))]
+        if (r() < 0.1) updates.push(randomUpdate(r, pks, []))
+        const core: OperationCore = {
+          version: 1, logId: vm.logId, author, operationId: `op-${String(seed)}-${String(i)}`,
+          authorTimestampMs: BigInt(1000 + Math.floor(r() * 200) * 10), nonce: new Uint8Array(16).fill(i % 251), visibility: 'public', updates,
+        }
+        ops.push({ opId: operationIdDigest(core), core })
+      }
+      // Fold in arrival-order batches, so late earlier ops exercise suffix replays too.
+      for (let n = 20; n <= ops.length; n += 20) {
+        const batch = ops.slice(0, n)
+        const a = await vm.materialize(batch)
+        const b = await native.materialize(batch)
+        const shape = (res: typeof a) => res.outcomes.map(o => ({ opId: o.opId, outcome: o.outcome, code: o.rejectionCode, detail: o.rejectionDetail ?? null, events: o.events.map(e => [e.topic, e.payload]) }))
+        expect(shape(b), `seed ${String(seed)} batch ${String(n)}`).toEqual(shape(a))
+        expect(b.revision.stateRoot).toBe(a.revision.stateRoot)
+        expect(b.revision.historyDigest).toBe(a.revision.historyDigest)
+      }
+      for (const [topic, q] of [
+        ['$admission', { kind: 'roster' }], ['$admission', { kind: 'signals', author: pks[1] }], ['$admission', { kind: 'can', capability: 'writer', actor: pks[2], atMs: 5000 }],
+        ['$admission', { kind: 'snapshotTrust' }], ['$keys', { kind: 'groups' }], ['$keys', { kind: 'needsRotation' }], ['$keys', { kind: 'group', group: 'default' }],
+      ] as const) {
+        expect(await native.query(topic, q as JsonValue)).toEqual(await vm.query(topic, q as JsonValue))
+      }
+      expect(native.outcomes.some(o => o.outcome === 'accepted')).toBe(true)
+      vm.dispose(); native.dispose()
+    }
+    const counters = perfCounters()
+    expect(counters['vm.native.call'] ?? 0).toBeGreaterThan(500)
+  }, 120_000)
+})

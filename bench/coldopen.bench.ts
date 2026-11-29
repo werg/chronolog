@@ -54,6 +54,8 @@ function arg(name: string, fallback: string): string {
 const sizes = arg('sizes', '400,2000').split(',').map(Number)
 const storeKinds = arg('stores', 'memory,native').split(',')
 const scenarios = new Set(arg('scenarios', 'reopen,reopenNoCache,fresh,freshSnapshot').split(','))
+// `--fuel trusted`: std control code unmetered (native jets) and the page's own code allowlisted.
+if (process.argv.includes('--fuel')) process.env.CHRONOLOG_GENESIS_FUEL = arg('fuel', 'trusted')
 const jsonOut = process.argv.includes('--json') ? arg('json', 'coldopen-results.json') : undefined
 const privateLog = arg('private', 'true') === 'true'
 /** `--settled`: a peer retains every op before the fixture closes, so no op stays `local-pending`. */

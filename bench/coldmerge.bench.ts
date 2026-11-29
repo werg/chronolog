@@ -56,6 +56,8 @@ function arg(name: string, fallback: string): string {
 const sizes = arg('sizes', '80,200').split(',').map(Number)
 const storeKinds = arg('stores', 'memory,native').split(',')
 const reps = Number(arg('reps', '5'))
+// `--fuel trusted`: std control code unmetered (native jets) and the page's own code allowlisted.
+if (process.argv.includes('--fuel')) process.env.CHRONOLOG_GENESIS_FUEL = arg('fuel', 'trusted')
 const jsonOut = process.argv.includes('--json') ? arg('json', 'coldmerge-results.json') : undefined
 const profileDir = process.argv.includes('--profile') ? arg('profile', '.') : undefined
 /** `--public`: a public page (its notes are public ops and public SQLite pages). */

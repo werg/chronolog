@@ -35,6 +35,8 @@ function arg(name: string, fallback: string): string {
   return i >= 0 && process.argv[i + 1] !== undefined ? process.argv[i + 1]! : fallback
 }
 const sizes = arg('sizes', '1,10,30,60').split(',').map(Number)
+// `--fuel trusted`: std control code unmetered (native jets) and the page's own code allowlisted.
+if (process.argv.includes('--fuel')) process.env.CHRONOLOG_GENESIS_FUEL = arg('fuel', 'trusted')
 const jsonOut = process.argv.includes('--json') ? arg('json', 'admission-results.json') : undefined
 const profileDir = process.argv.includes('--profile') ? arg('profile', '.') : undefined
 const reps = Number(arg('reps', '3'))

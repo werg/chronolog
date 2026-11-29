@@ -37,6 +37,7 @@ export const OWNER_FORWARDED_METHODS = {
 
   seal: { capability: 'commands', raw: true },
   setKeysPolicy: { capability: 'commands', raw: true },
+  quarantine: { capability: 'commands', raw: true },
   rotateEpoch: { capability: 'commands', raw: true },
   rotateTreeEpoch: { capability: 'commands', raw: true },
   rotateWrapKey: { capability: 'commands', raw: true },
