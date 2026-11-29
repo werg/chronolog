@@ -216,6 +216,8 @@ export function revisedOutcomes(
   // A fold moved the previous suffix's first `folded` outcomes to the archive (unchanged).
   const folded = sameKernel ? (result.folded ?? 0) : 0
   const prev = new Map<string, string>()
+  // A rewind to a fold checkpoint replayed archived outcomes again: they are earlier outcomes too.
+  for (const o of sameKernel ? result.unfolded ?? [] : []) prev.set(o.opId, `${o.outcome}:${o.rejectionCode ?? ''}`)
   for (let i = replayedFrom + folded; i < previous.length; i++) prev.set(previous[i]!.opId, `${previous[i]!.outcome}:${previous[i]!.rejectionCode ?? ''}`)
   for (let i = replayedFrom; i < result.outcomes.length; i++) {
     const o = result.outcomes[i]!

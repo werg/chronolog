@@ -21,7 +21,10 @@ import { Session as InspectorSession } from 'node:inspector/promises'
 import type { BytesStore } from '@chronolog/records'
 import { MemoryBytesStore } from '@chronolog/records'
 import { NativeBytesStore } from '@chronolog/records/native'
-import { createSigningIdentity } from '@chronolog/authority'
+import { createSigningIdentity, exportSigningIdentity, importSigningIdentity } from '@chronolog/authority'
+import { existsSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { serialize, deserialize } from 'node:v8'
 import { createLogGenesis } from '../packages/peer-session/src/genesis.js'
 import { openApplicationDevice } from '../packages/peer-session/src/device.js'
 import { createApplicationSession } from '../packages/peer-session/src/runtime.js'
@@ -64,6 +67,11 @@ const writeCount = Number(arg('writes', '30'))
 const settled = process.argv.includes('--settled')
 const reps = Number(arg('reps', '3'))
 const profileDir = process.argv.includes('--profile') ? arg('profile', '.') : undefined
+/**
+ * `--fixture-dir <dir>`: reuse a fixture built earlier with the same size and flags (a 20k fixture
+ * takes the better part of an hour to build), or build and save it there.
+ */
+const fixtureDir = process.argv.includes('--fixture-dir') ? arg('fixture-dir', '.') : undefined
 
 /** Optional CPU profile of one measured phase (`--profile <dir>`), written as `<label>.cpuprofile`. */
 async function profiled<T>(label: string, fn: () => Promise<T>): Promise<T> {
@@ -85,9 +93,13 @@ interface Timed { ms: number; medianMs: number; counters: Counters }
 async function member() {
   const identity = await createSigningIdentity()
   const pair = await createWrapKeyPair()
-  return { identity, wrap: { publicKey: pair.publicKey, privateKey: await importWrapPrivateKey(pair.privateKey) } }
+  return { identity, wrap: { publicKey: pair.publicKey, privateKey: await importWrapPrivateKey(pair.privateKey) }, wrapPkcs8: pair.privateKey }
 }
 type Member = Awaited<ReturnType<typeof member>>
+async function exportMember(m: Member) { return { identity: await exportSigningIdentity(m.identity), wrapPublicKey: m.wrap.publicKey, wrapPkcs8: m.wrapPkcs8 } }
+async function importMember(raw: Awaited<ReturnType<typeof exportMember>>): Promise<Member> {
+  return { identity: await importSigningIdentity(raw.identity), wrap: { publicKey: raw.wrapPublicKey, privateKey: await importWrapPrivateKey(raw.wrapPkcs8) }, wrapPkcs8: raw.wrapPkcs8 }
+}
 
 async function until(predicate: () => boolean, timeoutMs = 600_000): Promise<void> {
   const start = performance.now()
@@ -146,6 +158,19 @@ async function buildFixture(n: number): Promise<Fixture> {
   const digest = session.revision().digest
   await session.close()
   return { created, a, b, epochKeys, entries: await store.entries(), digest, n }
+}
+
+async function cachedFixture(n: number): Promise<Fixture> {
+  if (fixtureDir === undefined) return buildFixture(n)
+  const path = join(fixtureDir, `coldopen-${n}-${privateLog ? 'private' : 'public'}${settled ? '-settled' : ''}.v8`)
+  if (existsSync(path)) {
+    const raw = deserialize(await readFile(path)) as Omit<Fixture, 'a' | 'b'> & { a: Awaited<ReturnType<typeof exportMember>>; b: Awaited<ReturnType<typeof exportMember>> }
+    console.log(`N=${n} fixture loaded from ${path}`)
+    return { ...raw, a: await importMember(raw.a), b: await importMember(raw.b) }
+  }
+  const f = await buildFixture(n)
+  await writeFile(path, serialize({ ...f, a: await exportMember(f.a), b: await exportMember(f.b) }))
+  return f
 }
 
 async function storeFrom(kind: string, entries: Fixture['entries'], dir: string, label: string): Promise<{ store: BytesStore; close(): Promise<void> }> {
@@ -265,7 +290,7 @@ console.log(`load average ${loadavg().map(x => x.toFixed(1)).join(' ')}`)
 try {
   for (const n of sizes) {
     const tb = performance.now()
-    const f = await buildFixture(n)
+    const f = await cachedFixture(n)
     console.log(`N=${n} fixture built in ${((performance.now() - tb) / 1000).toFixed(1)}s, ${f.entries.length} store entries`)
     const row: Record<string, unknown> = { n, privateLog, loadavg: loadavg()[0] }
     for (const kind of storeKinds) {

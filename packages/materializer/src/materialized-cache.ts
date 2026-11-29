@@ -61,6 +61,19 @@ export interface KernelMaterializedCache {
    */
   readonly archive?: readonly string[]
   readonly archivedCount?: number
+  /**
+   * Fold checkpoints (CAS nodes `chronolog-fold-checkpoint/v1`), ascending by archive position:
+   * a late op that sorts before folded history rewinds to the nearest one at or before it.
+   */
+  readonly checkpoints?: readonly FoldCheckpointRef[]
+}
+
+/** A stored fold checkpoint: its node, archive position, last folded op and frontier max timestamp. */
+export interface FoldCheckpointRef {
+  readonly hash: string
+  readonly pos: number
+  readonly last: { readonly authorTimestampMs: bigint; readonly author: string; readonly opId: string }
+  readonly maxTs: bigint
 }
 
 /** One archived outcome page: outcomes plus the key group each encrypted op belonged to. */
@@ -108,6 +121,9 @@ export function encodeMaterializedCache(cache: KernelMaterializedCache): Uint8Ar
     ...(cache.publicAuthorLastOpIds === undefined ? {} : { publicAuthorLastOpIds: cache.publicAuthorLastOpIds }),
     ...(cache.epochOpCounts === undefined ? {} : { epochOpCounts: cache.epochOpCounts }),
     ...(cache.archive === undefined || cache.archive.length === 0 ? {} : { archive: cache.archive, archivedCount: cache.archivedCount ?? 0 }),
+    ...(cache.checkpoints === undefined || cache.checkpoints.length === 0 ? {} : {
+      checkpoints: cache.checkpoints.map(c => [c.hash, c.pos, c.last.authorTimestampMs.toString(), c.last.author, c.last.opId, c.maxTs.toString()]),
+    }),
     authors,
   }))
   const body = utf8(JSON.stringify(outcomes))
@@ -143,6 +159,7 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
       historyDigest: string; historyDigests: Record<string, string>; stateRoot: string; frontierMaxTimestampMs: string
       topicLastOpIds: Record<string, string>; authorLastOpIds?: Record<string, string>; publicAuthorLastOpIds?: Record<string, string>
       epochOpCounts?: Record<string, number>; archive?: string[]; archivedCount?: number; authors: string[]
+      checkpoints?: [string, number, string, string, string, string][]
     }
     at += headerLen
     const readIds = (): string[] => {
@@ -162,6 +179,12 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
     const archive = Array.isArray(header.archive) ? header.archive.filter(h => typeof h === 'string') : []
     const archivedCount = archive.length === 0 ? 0 : header.archivedCount ?? -1
     if (!Number.isSafeInteger(archivedCount) || archivedCount < 0 || archivedCount > frontierOpIds.length) return null
+    const checkpoints: FoldCheckpointRef[] = []
+    for (const row of Array.isArray(header.checkpoints) ? header.checkpoints : []) {
+      const [hash, pos, ts, author, opId, maxTs] = row
+      if (typeof hash !== 'string' || !Number.isSafeInteger(pos) || pos <= (checkpoints.at(-1)?.pos ?? 0) || pos > archivedCount) return null
+      checkpoints.push({ hash, pos, last: { authorTimestampMs: BigInt(ts), author, opId }, maxTs: BigInt(maxTs) })
+    }
     return {
       v: 2,
       logId: header.logId,
@@ -180,6 +203,7 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
       ...(header.publicAuthorLastOpIds === undefined ? {} : { publicAuthorLastOpIds: header.publicAuthorLastOpIds }),
       ...(header.epochOpCounts === undefined ? {} : { epochOpCounts: header.epochOpCounts }),
       ...(archive.length === 0 ? {} : { archive, archivedCount }),
+      ...(checkpoints.length === 0 ? {} : { checkpoints }),
     }
   } catch {
     return null

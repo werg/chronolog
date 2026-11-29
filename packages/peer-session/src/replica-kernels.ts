@@ -27,7 +27,7 @@ export interface ReplicaKernelsOptions {
   readonly blindHostMode: boolean
   readonly sandboxOptions: QuickJsSandboxOptions
   /** Main-kernel suffix folding (OpenApplicationSessionOptions.fold). */
-  readonly fold?: { readonly high: number; readonly keep: number }
+  readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number }
   readonly sqliteDriver?: SqliteBuiltinDriver
   readonly sqliteWasmModule?: WebAssembly.Module
   readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>

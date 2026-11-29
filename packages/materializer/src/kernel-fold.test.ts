@@ -5,10 +5,11 @@
  * (`ctx.opOutcome`); a cache with an archive restores exactly.
  */
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
+import { bytesToHex, encodeCanonicalCbor, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { operationIdDigest, type LogGenesis, type OperationCore } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
+import { decodeMaterializedCache, encodeMaterializedCache } from './materialized-cache.js'
 import { CAS_BUILTIN_ID, QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
 
 const AUTHORS = [new Uint8Array(32).fill(0xa1), new Uint8Array(32).fill(0xb2)]
@@ -130,6 +131,100 @@ describe('TopicKernel suffix folding', () => {
     expect(totalFolds).toBeGreaterThan(0)
     expect(totalRewinds).toBeGreaterThan(0)
     expect(totalRestores).toBeGreaterThan(0)
+  }, 180_000)
+
+  it('rewinds a late op to the nearest fold checkpoint: identical to a full replay, bounded replays', async () => {
+    const CP = { ...FOLD, checkpoint: 32 }
+    let unfolds = 0, restores = 0, fullReplays = 0
+    resetPerfCounters()
+    for (let seed = 11; seed <= 13; seed++) {
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const module = `cas:sha256-${await cas.put(utf8(REDUCER), [], 'public')}`
+      const genesis = genesisOf(module)
+      let a = seed * 104_729
+      const rand = (): number => { a = (a * 1103515245 + 12345) % 2147483648; return a / 2147483648 }
+      const logId = new TopicKernel({ genesis, cas }).logId
+      const ops: KernelOperationInput[] = []
+      const nextOp = (ts: bigint): KernelOperationInput => {
+        const i = ops.length
+        const author = AUTHORS[rand() < 0.5 ? 0 : 1]!
+        const operationId = i > 4 && rand() < 0.1 ? `op-${Math.floor(rand() * i)}` : `op-${i}`
+        const ref = i > 0 ? bytesToHex(ops[Math.floor(rand() * i)]!.opId) : null
+        const op = makeOp(logId, i, author, operationId, ts, { d: 1 + Math.floor(rand() * 5), ref, reject: rand() < 0.1 })
+        ops.push(op)
+        return op
+      }
+      let kernel = new TopicKernel({ genesis, cas, fold: CP })
+      const reference = new TopicKernel({ genesis, cas })
+      const held: KernelOperationInput[] = []
+      let clock = 10_000
+      for (let step = 0; step < 40; step++) {
+        // A run of in-order ops, then (most steps) one late op at a random depth into history.
+        for (let j = 0; j < 4 + Math.floor(rand() * 8); j++) held.push(nextOp(BigInt(clock += 10)))
+        let late: KernelOperationInput | null = null
+        if (step > 3 && rand() < 0.7) {
+          const sortedTs = held.map(op => Number(op.core.authorTimestampMs)).sort((x, y) => x - y)
+          const at = sortedTs[Math.floor(rand() * sortedTs.length)]!
+          late = nextOp(BigInt(at - 3))
+          held.push(late)
+        }
+        let result: Awaited<ReturnType<TopicKernel['materialize']>>
+        try {
+          result = await kernel.materialize(held)
+        } catch (error) {
+          expect((error as Error).message).toBe('KERNEL_FRONTIER_REWIND')
+          fullReplays++
+          kernel.dispose()
+          kernel = new TopicKernel({ genesis, cas, fold: CP })
+          result = await kernel.materialize(held)
+        }
+        if (result.unfolded !== undefined) {
+          unfolds++
+          // Replayed: the ops from the checkpoint on, i.e. the ops sorting after the late op plus
+          // at most one checkpoint interval and the unfolded suffix before it.
+          const after = held.filter(op => late !== null && (op.core.authorTimestampMs > late.core.authorTimestampMs)).length
+          expect(result.outcomes.length - (result.replayedFrom ?? 0)).toBeLessThanOrEqual(after + CP.checkpoint + CP.high + 16)
+        }
+        await reference.materialize(held)
+        expect(observe(kernel)).toEqual(observe(reference))
+        for (const op of held.slice(-4)) expect(kernel.opOutcome(bytesToHex(op.opId))).toBe(reference.opOutcome(bytesToHex(op.opId)))
+        if (rand() < 0.25 && kernel.archivedCount > 0) {
+          // Persist and reopen: checkpoints restore from CAS and load only when a rewind needs one.
+          await kernel.commitSeenOpsRoot()
+          const cache = decodeMaterializedCache(encodeMaterializedCache(kernel.exportMaterializedCache()))!
+          const reopened = new TopicKernel({ genesis, cas, fold: CP })
+          expect(await reopened.restoreMaterializedCache(cache, held)).toBe(true)
+          expect(observe(reopened)).toEqual(observe(kernel))
+          kernel.dispose()
+          kernel = reopened
+          restores++
+        }
+      }
+      kernel.dispose()
+      reference.dispose()
+    }
+    expect(unfolds).toBeGreaterThan(5)
+    expect(restores).toBeGreaterThan(0)
+    // Some rewinds went to a checkpoint restored from CAS (not held in memory).
+    expect(perfCounters()['kernel.unfold.stored'] ?? 0).toBeGreaterThan(0)
+    // Only a late op before the first checkpoint replays everything.
+    expect(fullReplays).toBeLessThan(unfolds)
+  }, 180_000)
+
+  it('a folded op leaving the eligible set rewinds to a checkpoint before it', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const module = `cas:sha256-${await cas.put(utf8(REDUCER), [], 'public')}`
+    const genesis = genesisOf(module)
+    const kernel = new TopicKernel({ genesis, cas, fold: { ...FOLD, checkpoint: 16 } })
+    const ops = Array.from({ length: 80 }, (_, i) => makeOp(kernel.logId, i, AUTHORS[0]!, `op-${i}`, BigInt(1_000 + i), { d: 1, ref: null, reject: false }))
+    for (let n = 10; n <= ops.length; n += 10) await kernel.materialize(ops.slice(0, n))
+    expect(kernel.archivedCount).toBeGreaterThan(40)
+    const without = ops.filter((_, i) => i !== 40)
+    const result = await kernel.materialize(without)
+    expect(result.unfolded?.length ?? 0).toBeGreaterThan(0)
+    const reference = new TopicKernel({ genesis, cas })
+    await reference.materialize(without)
+    expect(observe(kernel)).toEqual(observe(reference))
   })
 
   it('a folded op leaving the eligible set forces a rewind', async () => {

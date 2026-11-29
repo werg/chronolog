@@ -280,9 +280,15 @@ second pushes what was wanted), with no range descent; larger sets keep the summ
 (`http-sync-root-list.test.ts`). A fresh device reconciling its mailbox after a snapshot import
 (held plus covered envelope digests) is the case this serves.
 
-**Frontier rewinds.** An op that sorts at or before the frontier's latest timestamp (or a rewind
-below a restored suffix) makes the kernel throw `KERNEL_FRONTIER_REWIND`; the session then drops
-the frontier and replays every op it holds, so ordering stays deterministic.
+**Frontier rewinds.** A folding kernel keeps a fold checkpoint every 1024 folded ops (state,
+last-op ids and idempotency root, stored in CAS with the outcome archive). An op that sorts
+before folded history, a folded op that leaves the eligible set, or a rewind below a restored
+suffix rewinds to the nearest checkpoint before it and replays from there (`result.unfolded`), so a
+late op at depth d replays about d + 1024 ops, not every op held. Without such a checkpoint (an
+adopted snapshot frontier, or a late op before the first checkpoint) the kernel throws
+`KERNEL_FRONTIER_REWIND`; the session then drops the frontier and replays every op it holds, so
+ordering stays deterministic. The idempotency set opens lazily: a warm open reads its root node,
+and each bucket (1/256 of the keys) is read when an op first touches it.
 
 ### Before / after (2026-11-28, SQL reducer, private log)
 
