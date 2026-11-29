@@ -8,7 +8,7 @@ import {
   wipeBrowserProfile,
 } from './browser-profile.js'
 import { BrowserMetadataStore } from './browser-metadata.js'
-import { connectTabWorkerOwner } from './browser-tab-owner.js'
+import { connectTabWorkerOwner, createTabWorkerIdentity } from './browser-tab-owner.js'
 import type { MaterializedRevision, SessionStatus } from './session-types.js'
 
 // Minimal in-memory IndexedDB (fake-indexeddb is not a workspace dependency): open with
@@ -269,5 +269,32 @@ describe('persistent storage', () => {
     await expect(connectTabWorkerOwner({ profileId: 'p1', workerUrl: 'https://app.test/w.js', applicationId: 'app', timeoutMs: 20 }))
       .rejects.toThrow('Session worker timed out')
     expect(persist).not.toHaveBeenCalled()
+  })
+
+  it('connectTabWorkerOwner and createTabWorkerIdentity use a prestarted worker instead of constructing one', async () => {
+    const constructed = vi.fn()
+    vi.stubGlobal('Worker', class { constructor() { constructed() } })
+    class PrestartedWorker extends EventTarget {
+      readonly posted: string[] = []
+      terminated = 0
+      postMessage(message: { type?: string; id?: string; protocol?: string }) {
+        this.posted.push(message.type ?? '')
+        const reply = (data: Record<string, unknown>) => setTimeout(() => this.dispatchEvent(new MessageEvent('message', { data: { protocol: message.protocol, id: message.id, ...data } })), 0)
+        if (message.type === 'retire') reply({ type: 'retired' })
+        if (message.type === 'identity') reply({ type: 'identity', publicKey: 'ab'.repeat(32) })
+      }
+      terminate() { this.terminated++ }
+    }
+    const owner = new PrestartedWorker()
+    // Boot is never answered: the given worker is booted, then retired and terminated on failure.
+    await expect(connectTabWorkerOwner({ profileId: 'p1', workerUrl: 'https://app.test/w.js', applicationId: 'app', timeoutMs: 20, worker: owner as unknown as Worker }))
+      .rejects.toThrow('Session worker timed out')
+    expect(owner.posted).toEqual(['boot', 'retire'])
+    expect(owner.terminated).toBe(1)
+    const identity = new PrestartedWorker()
+    expect(await createTabWorkerIdentity({ profileId: 'p1', workerUrl: 'https://app.test/w.js', worker: identity as unknown as Worker })).toBe('ab'.repeat(32))
+    expect(identity.posted).toEqual(['identity'])
+    expect(identity.terminated).toBe(1)
+    expect(constructed).not.toHaveBeenCalled()
   })
 })

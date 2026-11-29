@@ -194,6 +194,14 @@ export interface ConnectTabWorkerOwnerOptions<S extends TabWorkerServicesHandle 
   readonly namespace?: string
   /** Dedicated Worker name (default `chronolog-owner:<profileId>`). */
   readonly workerName?: string
+  /**
+   * A dedicated Worker already started from `workerUrl` (e.g. prestarted by the document so its
+   * module loads during the page's own boot), used instead of constructing one. The attachment
+   * owns it from then on: it boots it, and terminates it on close or on a failed attachment. Its
+   * `name` is whatever its creator gave it (`workerName` is ignored). A load error the Worker
+   * reported before this call is not observed; the boot then ends with `BOOT_TIMEOUT`.
+   */
+  readonly worker?: Worker
   /** Stable id of this tab for network leader election. */
   readonly tabId?: string
   readonly timeoutMs?: number
@@ -221,11 +229,11 @@ export interface TabWorkerAttachment<S extends TabWorkerServicesHandle | undefin
 
 const randomId = (): string => typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : String(Math.random())
 
-function validateWorkerUrl(options: { readonly profileId: string; readonly workerUrl: string | URL }): URL {
+function validateWorkerUrl(options: { readonly profileId: string; readonly workerUrl: string | URL; readonly worker?: Worker }): URL {
   if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(options.profileId)) {
     throw new SessionError('INVALID_PROFILE', 'Invalid browser owner profileId')
   }
-  if (typeof globalThis.Worker !== 'function') {
+  if (options.worker === undefined && typeof globalThis.Worker !== 'function') {
     throw new SessionError('OWNER_CAPABILITY_UNAVAILABLE', 'Dedicated Workers are required for browser session ownership')
   }
   const url = new URL(String(options.workerUrl), globalThis.location?.href)
@@ -281,7 +289,7 @@ export async function connectTabWorkerOwner<S extends TabWorkerServicesHandle | 
   options.signal?.throwIfAborted()
 
   const lifetime = new AbortController()
-  const worker = new Worker(url, { type: 'module', name: options.workerName ?? `chronolog-owner:${options.profileId}` })
+  const worker = options.worker ?? new Worker(url, { type: 'module', name: options.workerName ?? `chronolog-owner:${options.profileId}` })
   const channel = new MessageChannel()
   let services: S | undefined, session: WorkerApplicationSession | undefined, stopLeader: (() => void) | undefined
   let releasing: Promise<void> | undefined
@@ -388,10 +396,12 @@ export async function createTabWorkerIdentity(options: {
   readonly protocol?: string
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
+  /** A dedicated Worker already started from `workerUrl`, used (and terminated) instead of a new one. */
+  readonly worker?: Worker
 }): Promise<string> {
   const url = validateWorkerUrl(options)
   const protocol = options.protocol ?? TAB_OWNER_PROTOCOL
-  const worker = new Worker(url, { type: 'module' })
+  const worker = options.worker ?? new Worker(url, { type: 'module' })
   const id = randomId()
   try {
     const reply = waitForWorker<{ readonly publicKey: string }>(worker, protocol, d => d.type === 'identity' && d.id === id, {
