@@ -185,6 +185,12 @@ export interface WorkerReducerHostOptions {
   readonly startupTimeoutMs?: number
   /** The compiled SQLite-CAS module (otherwise the session's, via `useSqliteWasm`, or the worker's default). */
   readonly sqliteWasmModule?: WebAssembly.Module
+  /**
+   * Start no worker until `start()` (or `prestart()`) is called; calls run in process meanwhile.
+   * A browser page Worker starts them once its session is open, so their module loads never compete
+   * with its boot (default: workers start at the first call).
+   */
+  readonly deferStart?: boolean
 }
 
 /** The host gave up on workers (they could not start): the call runs in process instead. */
@@ -285,6 +291,7 @@ class Lane {
    * timeout) never delays a session's first materialization.
    */
   get ready(): boolean {
+    if (!this.#host.started || this.#host.closed) return false
     void this.endpoint
     return this.#ready
   }
@@ -558,9 +565,11 @@ export class WorkerReducerHost implements ReducerHost {
   #sqliteWasm: WebAssembly.Module | null
   #closed = false
   #degraded = false
+  #started: boolean
 
   constructor(options: WorkerReducerHostOptions) {
     this.#options = options
+    this.#started = options.deferStart !== true
     this.#sqliteWasm = options.sqliteWasmModule ?? null
     this.#lanes = { consensus: new Lane(this, 'consensus'), local: new Lane(this, 'local') }
   }
@@ -593,7 +602,19 @@ export class WorkerReducerHost implements ReducerHost {
   }
 
   /** Start the consensus worker now (its module load overlaps the session's boot). */
-  prestart(): void { void this.#lanes.consensus.endpoint }
+  prestart(): void { this.start() }
+
+  /** Start both lanes' workers now (with `deferStart`, nothing starts before this). */
+  start(): void {
+    if (this.#degraded || this.#closed) return
+    this.#started = true
+    void this.#lanes.consensus.endpoint
+    void this.#lanes.local.endpoint
+  }
+
+  /** Whether workers may start (always, unless `deferStart` and `start()` was not called yet). */
+  get started(): boolean { return this.#started }
+  get closed(): boolean { return this.#closed }
 
   /** True once both lanes' workers listen (calls before that run in process). */
   get workersReady(): boolean { return !this.#degraded && this.#lanes.consensus.ready && this.#lanes.local.ready }

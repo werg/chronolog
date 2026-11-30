@@ -241,6 +241,48 @@ describe('reducer worker host', () => {
     expect(done).toBeGreaterThanOrEqual(3)
   }, 20_000)
 
+  it('with deferStart, starts no worker before start(): calls run in process until then', async () => {
+    let spawned = 0, done = 0
+    const inline = (): ReducerWorkerEndpoint => {
+      spawned++
+      let toHost: ((message: unknown) => void) | undefined
+      let toWorker: ((message: unknown) => void) | undefined
+      serveReducerWorker({
+        postMessage: message => { if ((message as { t?: string }).t === 'done') done++; setTimeout(() => toHost?.(message), 0) },
+        onMessage: listener => { toWorker = listener },
+      })
+      return {
+        postMessage: message => { setTimeout(() => toWorker?.(message), 0) },
+        onMessage: listener => { toHost = listener },
+        onError: () => undefined,
+        terminate: () => undefined,
+      }
+    }
+    const a = await member()
+    const created = await createLogGenesis({
+      creator: { publicKey: a.identity.publicKey, wrapKey: a.wrap.publicKey, reader: true, writer: true, administrator: true },
+      privateLog: false,
+      imports: { 'app/counter': COUNTER },
+      topics: { counter: { module: 'app/counter', initialState: 0 } },
+    })
+    const deferred = createWorkerReducerHost({ spawn: inline, deferStart: true })
+    hosts.push(deferred)
+    const session = await open(a, created, deferred)
+    for (let i = 0; i < 2; i++) {
+      expect((await (await session.submit({ authorTimestampMs: BigInt(1_000 + i), updates: [{ topic: 'counter', input: {} }] })).materialized()).outcome).toBe('accepted')
+    }
+    expect((await session.query('counter')).value).toBe(2)
+    expect(spawned).toBe(0)
+    deferred.start()
+    expect(spawned).toBe(2)
+    await workersReady(deferred)
+    for (let i = 2; i < 4; i++) {
+      expect((await (await session.submit({ authorTimestampMs: BigInt(1_000 + i), updates: [{ topic: 'counter', input: {} }] })).materialized()).outcome).toBe('accepted')
+    }
+    expect((await session.query('counter')).value).toBe(4)
+    expect(done).toBeGreaterThanOrEqual(2)
+  })
+
   it('keeps the session live while a reducer call runs for seconds', async () => {
     const [a, b] = await Promise.all([member(), member()])
     const created = await createLogGenesis({

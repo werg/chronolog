@@ -19,6 +19,8 @@ export interface BrowserReducerHostOptions {
   /** Module script of the reducer workers (default: this Worker's own script, `self.location.href`). */
   readonly url?: string | URL
   readonly sqliteWasmModule?: WebAssembly.Module
+  /** Start the workers only at `host.start()` (see `WorkerReducerHostOptions.deferStart`). */
+  readonly deferStart?: boolean
 }
 
 /** Wrap a browser `Worker` as a reducer endpoint. */
@@ -40,5 +42,6 @@ export function createBrowserReducerHost(options: BrowserReducerHostOptions = {}
   return createWorkerReducerHost({
     spawn: (lane: ReducerLane) => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}${lane}` })),
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
+    ...(options.deferStart === undefined ? {} : { deferStart: options.deferStart }),
   })
 }

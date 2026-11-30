@@ -64,7 +64,9 @@ before that), and nothing waits for it: until a lane is ready its calls run in p
 still loading its module graph (seconds on a slow or failing network) never delays a session's
 first materialization (a new device's key and enrolment, a cold boot). The worker takes over at its
 first call after `ready`. A worker that fails to load, or is not ready within 20 s, is given up and
-every call runs in process.
+every call runs in process. With `deferStart` no worker starts before `host.start()`: a browser page Worker
+starts its reducer workers shortly after its session opens, so their module loads (each worker
+evaluates the page Worker's module graph again) never compete with the page's boot.
 
 Each lane runs one invocation at a time, in arrival order. Errors cross by kind:
 `MissingDependencyError` (hash, kind, parent), `ExecutionMissingDependencyError`,
