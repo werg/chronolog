@@ -429,6 +429,19 @@ function settle(cas: ContentAddressedStore, reply: Extract<FromWorker, { t: 'don
   for (const [name, n] of Object.entries(reply.perf)) perfCount(name, n)
 }
 
+/**
+ * The in-process host a worker host falls back to (before its workers listen, or when they cannot
+ * start). `reducer-host-local.ts` registers it as it loads, and every kernel imports that module,
+ * so it is set before any sandbox call. Not imported here: passive entries that export this module
+ * must not load QuickJS, and a lazy import would cost every page boot one more chunk.
+ */
+let inProcess: ReducerHost | undefined
+export function registerInProcessReducerHost(host: ReducerHost): void { inProcess ??= host }
+function inProcessHost(): ReducerHost {
+  if (inProcess === undefined) throw new Error('REDUCER_HOST_LOCAL_UNLOADED: load a kernel (or @chronolog/materializer) before calling a reducer host')
+  return inProcess
+}
+
 class WorkerSandbox implements ReducerSandbox {
   readonly #host: WorkerReducerHost
   readonly #sid: number
@@ -470,7 +483,7 @@ class WorkerSandbox implements ReducerSandbox {
   }
 
   #localSandbox(): Promise<ReducerSandbox> {
-    return this.#local ??= import('./reducer-host-local.js').then(m => m.inProcessReducerHost.sandbox(this.#options))
+    return this.#local ??= Promise.resolve().then(() => inProcessHost().sandbox(this.#options))
   }
 
   /** The workers took over (both lanes listen): drop the in-process sandbox that ran meanwhile. */
@@ -647,7 +660,7 @@ export class WorkerReducerHost implements ReducerHost {
   }
 
   async verifyReplayStep(options: ReducerHostVerifyOptions): Promise<ReplayStepVerdict> {
-    const local = async (): Promise<ReplayStepVerdict> => (await import('./reducer-host-local.js')).inProcessReducerHost.verifyReplayStep(options)
+    const local = async (): Promise<ReplayStepVerdict> => inProcessHost().verifyReplayStep(options)
     if (this.#degraded || !this.#lanes.consensus.ready) return local()
     try {
       return await this.#verifyRemote(options)

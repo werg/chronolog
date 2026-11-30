@@ -6,6 +6,8 @@ import { ApplicationSession, type SessionCasNode } from './session.js'
 import type { SnapshotTraceEvent } from './snapshot.js'
 import type { KeyGroupTraceEvent } from './key-groups.js'
 
+export { serveReducerWorkerScope } from './reducer-worker-serve.js'
+
 export interface CreateApplicationSessionOptions<D extends ApplicationDefinition = ApplicationDefinition> extends QuickJsSandboxOptions {
   readonly device: ApplicationDevice
   readonly genesis?: LogGenesis | Uint8Array

@@ -1,5 +1,5 @@
 import { QuickJsSandbox, type QuickJsSandboxOptions } from './quickjs-sandbox.js'
-import type { ReducerHost, ReducerHostVerifyOptions, ReducerSandbox } from './reducer-host.js'
+import { registerInProcessReducerHost, type ReducerHost, type ReducerHostVerifyOptions, type ReducerSandbox } from './reducer-host.js'
 import type { ReplayStepVerdict } from './replay-steps.js'
 
 /** Reducer calls on the calling thread: today's behaviour, and the only option without threads. */
@@ -11,3 +11,4 @@ export const inProcessReducerHost: ReducerHost = Object.freeze({
   },
   close: async (): Promise<void> => undefined,
 })
+registerInProcessReducerHost(inProcessReducerHost)
