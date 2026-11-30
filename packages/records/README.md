@@ -28,7 +28,7 @@ Object codecs (`cas-objects.ts`):
 | `chronolog-enc-blob/v1` (epoch-encrypted chunks) | `encodeEncBlobManifest`, `decodeEncBlobManifest` |
 | `chronolog-pkg/v1` | `putPackageDag`, `encodePackageNode`, `decodePackageNode`, `tryDecodePackageNode`, `assertValidPackageNode`, `computePackageHash`, `resolvePackageRelativePath` |
 | `chronolog-tree/v1` | `putTreeDag`, `encodeTreeNode`, `decodeTreeNode`, `normalizePosixPath` |
-| `chronolog-drv/v1` | `putDerivationNode`, `encodeDerivationNode`, `decodeDerivationNode`, `assertValidDerivationNode` |
+| `chronolog-drv/v2` | `putDerivationNode` (refuses unsalted private inputs in a public node), `encodeDerivationNode`, `decodeDerivationNode`, `assertValidDerivationNode`, `derivationInput`, `derivationInputRefs` |
 
 References use `casRef`, `parseCasRef` and `tryParseCasRef` (`cas:sha256-<64 hex>`). See [CAS, packages and derivations](../../docs/PACKAGES_AND_DERIVATIONS.md).
 

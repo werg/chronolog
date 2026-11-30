@@ -1,12 +1,41 @@
 import { REDUCERS_STATE_JS } from './reducers-state.js'
 
+/**
+ * `chronolog/builders`: derivation governance for a log (`$builders`).
+ *
+ * - Policy: `builders`, `auditors`, `verifiers`, `threshold`, `requireAudit`,
+ *   `requireMountApproval`, `requireVerifiable: { reducers, publications }`, `quorum` (>= 2),
+ *   `sanctions: { onRefuted, onFalseChallenge }` (`'distrust' | 'revoke-role'`),
+ *   `maxOpenChallenges` (per challenger). Administrators change it (`configure`, the default action, alias `setPolicy`; `addBuilder` /
+ *   `removeBuilder` with `publicKey`).
+ * - Claims (`chronolog-attestation/v1`) bind a derivation to its output. A writer who re-derived
+ *   a claim and got another output posts `challenge`. Eligible verifiers (builders, auditors,
+ *   verifiers, administrators; never the claim's signer or the challenger; never a distrusted key)
+ *   re-derive outside consensus and their signed claims on the same derivation are relayed with
+ *   `attest`. The first output `quorum` distinct verifiers agree on resolves the challenge: every
+ *   party whose output differs is sanctioned (the claim's signer, a false challenger, a dissenting
+ *   verifier). No single key, administrators included, can resolve a challenge alone.
+ * - `distrusted` signers are ignored for every later claim on the log, by this module (builds,
+ *   publications, challenges, votes) and by clients (snapshots, checkpoints, claims).
+ */
 export const STD_BUILDERS_SOURCE = `
-import { verifyEd25519, canonicalJson } from 'chronolog:crypto';
+import { verifyEd25519, canonicalJson, sha256 } from 'chronolog:crypto';
+import { get as casGet } from 'chronolog:cas';
 ${REDUCERS_STATE_JS}
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
+const CLAIM_FORMAT = 'chronolog-attestation/v1';
+const DERIVATION_KINDS = ['build', 'publication', 'state', 'control', 'checkpoint'];
+const CLAIM_KEYS = ['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context'];
+const SANCTIONS = ['distrust', 'revoke-role'];
+const MAX_RESOLVED = 256;
+const MAX_VOTES = 64;
+const MAX_DISTRUSTED = 4096;
+// A canonical chronolog-drv/v2 node is a 7-entry map whose last key (longest) is \`verifiable\`.
+const DRV_HEAD = 'a7';
+const DRV_VERIFIABLE_TRUE = '6a76657269666961626c65f5';
 
 function isAdmin(ctx, actor) {
   return ctx.can('administrator', actor);
@@ -16,51 +45,254 @@ function uniqueSortedHex(list) {
   return Array.from(new Set((Array.isArray(list) ? list : []).filter(k => typeof k === 'string' && HEX32.test(k)))).sort();
 }
 
-function verifyAttestation(att) {
-  if (!att || typeof att !== 'object') return false;
-  if (!att.payload || typeof att.payload !== 'object') return false;
-  if (att.payload.format !== 'chronolog-attestation/v1') return false;
-  if (typeof att.signer !== 'string' || !HEX32.test(att.signer)) return false;
-  if (typeof att.signature !== 'string' || !HEX64.test(att.signature)) return false;
-  const msg = 'chronolog/attestation/v1:' + canonicalJson(att.payload);
-  return verifyEd25519(att.signer, msg, att.signature);
+function claimMessage(p) {
+  if (!p || typeof p !== 'object' || Array.isArray(p) || p.format !== CLAIM_FORMAT) return null;
+  if (Object.keys(p).some(k => !CLAIM_KEYS.includes(k))) return null;
+  if (typeof p.outputRef !== 'string' || !CAS_REF.test(p.outputRef)) return null;
+  if (p.drvRef !== undefined && (typeof p.drvRef !== 'string' || !CAS_REF.test(p.drvRef))) return null;
+  if (p.kind === 'audit') {
+    if (p.verdict !== 'approved' && p.verdict !== 'revoked') return null;
+  } else if (!DERIVATION_KINDS.includes(p.kind) || typeof p.drvRef !== 'string' || typeof p.runtime !== 'string' || p.verdict !== undefined) {
+    return null;
+  }
+  return 'chronolog/attestation/v1:' + canonicalJson(p);
+}
+
+/** The claim's message when its signature verifies, else null. */
+function verifiedClaim(att) {
+  if (!att || typeof att !== 'object') return null;
+  if (typeof att.signer !== 'string' || !HEX32.test(att.signer)) return null;
+  if (typeof att.signature !== 'string' || !HEX64.test(att.signature)) return null;
+  const msg = claimMessage(att.payload);
+  if (msg === null || !verifyEd25519(att.signer, msg, att.signature)) return null;
+  return msg;
+}
+
+function claimIdOf(att, msg) {
+  return sha256('chronolog/claim-id/v1:' + att.signer + ':' + msg);
+}
+
+/** Is the (public CAS) chronolog-drv/v2 node at drvRef marked verifiable? Pending until it syncs. */
+function derivationVerifiable(drvRef) {
+  if (typeof drvRef !== 'string' || !CAS_REF.test(drvRef)) return false;
+  let node;
+  try { node = JSON.parse(casGet(drvRef)); } catch { return false; }
+  const hex = node && typeof node.bytesHex === 'string' ? node.bytesHex : '';
+  return hex.startsWith(DRV_HEAD) && hex.endsWith(DRV_VERIFIABLE_TRUE);
+}
+
+function normalize(state) {
+  const s = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
+  const rv = s.requireVerifiable && typeof s.requireVerifiable === 'object' ? s.requireVerifiable : {};
+  const sanctions = s.sanctions && typeof s.sanctions === 'object' ? s.sanctions : {};
+  return {
+    builders: uniqueSortedHex(s.builders),
+    auditors: uniqueSortedHex(s.auditors),
+    verifiers: uniqueSortedHex(s.verifiers),
+    threshold: typeof s.threshold === 'number' && s.threshold >= 1 ? Math.floor(s.threshold) : 1,
+    requireAudit: Boolean(s.requireAudit),
+    requireMountApproval: typeof s.requireMountApproval === 'string' ? s.requireMountApproval : null,
+    requireVerifiable: { reducers: rv.reducers === true, publications: rv.publications === true },
+    quorum: Number.isSafeInteger(s.quorum) && s.quorum >= 2 ? s.quorum : 2,
+    sanctions: {
+      onRefuted: SANCTIONS.includes(sanctions.onRefuted) ? sanctions.onRefuted : 'distrust',
+      onFalseChallenge: SANCTIONS.includes(sanctions.onFalseChallenge) ? sanctions.onFalseChallenge : 'distrust',
+    },
+    maxOpenChallenges: Number.isSafeInteger(s.maxOpenChallenges) && s.maxOpenChallenges >= 1 ? s.maxOpenChallenges : 8,
+    challenges: s.challenges && typeof s.challenges === 'object' && !Array.isArray(s.challenges) ? s.challenges : {},
+    distrusted: s.distrusted && typeof s.distrusted === 'object' && !Array.isArray(s.distrusted) ? s.distrusted : {},
+  };
+}
+
+function isDistrusted(cfg, pk) {
+  return Object.prototype.hasOwnProperty.call(cfg.distrusted, pk);
+}
+
+function eligibleVerifier(cfg, ctx, pk) {
+  if (isDistrusted(cfg, pk)) return false;
+  return cfg.builders.includes(pk) || cfg.auditors.includes(pk) || cfg.verifiers.includes(pk) || isAdmin(ctx, pk);
+}
+
+function configure(cur, input) {
+  const next = { ...cur };
+  if (Array.isArray(input.builders)) next.builders = uniqueSortedHex(input.builders);
+  if (Array.isArray(input.auditors)) next.auditors = uniqueSortedHex(input.auditors);
+  if (Array.isArray(input.verifiers)) next.verifiers = uniqueSortedHex(input.verifiers);
+  if (typeof input.threshold === 'number' && Number.isInteger(input.threshold) && input.threshold >= 1) next.threshold = input.threshold;
+  if (typeof input.requireAudit === 'boolean') next.requireAudit = input.requireAudit;
+  if (input.requireMountApproval === null || typeof input.requireMountApproval === 'string') next.requireMountApproval = input.requireMountApproval;
+  if (input.requireVerifiable !== undefined) {
+    const rv = input.requireVerifiable;
+    if (!rv || typeof rv !== 'object' || Array.isArray(rv)) return null;
+    next.requireVerifiable = {
+      reducers: typeof rv.reducers === 'boolean' ? rv.reducers : cur.requireVerifiable.reducers,
+      publications: typeof rv.publications === 'boolean' ? rv.publications : cur.requireVerifiable.publications,
+    };
+  }
+  if (input.quorum !== undefined) {
+    // Never fewer than two independent verifiers: no single key resolves a challenge.
+    if (!Number.isSafeInteger(input.quorum) || input.quorum < 2 || input.quorum > MAX_VOTES) return null;
+    next.quorum = input.quorum;
+  }
+  if (input.sanctions !== undefined) {
+    const s = input.sanctions;
+    if (!s || typeof s !== 'object' || Array.isArray(s)) return null;
+    if (s.onRefuted !== undefined && !SANCTIONS.includes(s.onRefuted)) return null;
+    if (s.onFalseChallenge !== undefined && !SANCTIONS.includes(s.onFalseChallenge)) return null;
+    next.sanctions = { onRefuted: s.onRefuted || cur.sanctions.onRefuted, onFalseChallenge: s.onFalseChallenge || cur.sanctions.onFalseChallenge };
+  }
+  if (input.maxOpenChallenges !== undefined) {
+    if (!Number.isSafeInteger(input.maxOpenChallenges) || input.maxOpenChallenges < 1 || input.maxOpenChallenges > 256) return null;
+    next.maxOpenChallenges = input.maxOpenChallenges;
+  }
+  return next;
+}
+
+function sanction(next, events, pk, reason, challenge, tx) {
+  if (isDistrusted(next, pk)) return;
+  if (Object.keys(next.distrusted).length >= MAX_DISTRUSTED) return;
+  next.distrusted = { ...next.distrusted, [pk]: { reason, challenge: challenge.id, kind: challenge.kind, atMs: tx.authorTimestampMs, opId: tx.opId } };
+  const mode = reason === 'false-challenge' ? next.sanctions.onFalseChallenge : next.sanctions.onRefuted;
+  const revoked = mode === 'revoke-role' && (next.builders.includes(pk) || next.auditors.includes(pk) || next.verifiers.includes(pk));
+  if (mode === 'revoke-role') {
+    next.builders = next.builders.filter(k => k !== pk);
+    next.auditors = next.auditors.filter(k => k !== pk);
+    next.verifiers = next.verifiers.filter(k => k !== pk);
+  }
+  events.push({ topic: '$builders.sanctioned', payload: { signer: pk, reason, challenge: challenge.id, kind: challenge.kind, revokedRole: revoked } });
+}
+
+/** Resolve a challenge once one output reaches the quorum; sanction every party that disagrees. */
+function tryResolve(next, events, id, tx) {
+  const c = next.challenges[id];
+  const tally = {};
+  for (const out of Object.values(c.votes)) tally[out] = (tally[out] || 0) + 1;
+  const resolved = Object.keys(tally).sort().find(out => tally[out] >= next.quorum);
+  if (resolved === undefined) return;
+  const done = { ...c, status: resolved === c.claimedOutput ? 'claim-upheld' : resolved === c.recomputedOutput ? 'claim-refuted' : 'both-refuted', resolvedOutput: resolved, resolvedAtMs: tx.authorTimestampMs };
+  next.challenges = { ...next.challenges, [id]: done };
+  if (c.claimedOutput !== resolved) sanction(next, events, c.signer, 'refuted-claim', c, tx);
+  if (c.recomputedOutput !== resolved) sanction(next, events, c.challenger, 'false-challenge', c, tx);
+  for (const [voter, out] of Object.entries(c.votes).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+    if (out !== resolved) sanction(next, events, voter, 'refuted-claim', c, tx);
+  }
+  events.push({ topic: '$builders.resolved', payload: { challenge: id, status: done.status, output: resolved } });
+  // Bound retained history: drop the oldest resolved challenges.
+  const resolvedIds = Object.keys(next.challenges).filter(k => next.challenges[k].status !== 'open')
+    .sort((a, b) => next.challenges[a].resolvedAtMs - next.challenges[b].resolvedAtMs || (a < b ? -1 : 1));
+  if (resolvedIds.length > MAX_RESOLVED) {
+    const keep = { ...next.challenges };
+    for (const k of resolvedIds.slice(0, resolvedIds.length - MAX_RESOLVED)) delete keep[k];
+    next.challenges = keep;
+  }
+}
+
+function challenge(cur, input, tx, ctx) {
+  if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
+  if (isDistrusted(cur, tx.author)) return { ok: false, code: 'challenger_distrusted' };
+  if (input.challenger !== undefined && input.challenger !== tx.author) return { ok: false, code: 'challenger_mismatch' };
+  const claim = input.claim;
+  const msg = verifiedClaim(claim);
+  if (msg === null || claim.payload.kind === 'audit') return { ok: false, code: 'invalid_claim' };
+  if (input.drvRef !== claim.payload.drvRef || input.claimedOutput !== claim.payload.outputRef) return { ok: false, code: 'challenge_claim_mismatch' };
+  if (typeof input.recomputedOutput !== 'string' || !CAS_REF.test(input.recomputedOutput) || input.recomputedOutput === claim.payload.outputRef) {
+    return { ok: false, code: 'invalid_recomputed_output' };
+  }
+  if (claim.signer === tx.author) return { ok: false, code: 'self_challenge' };
+  const id = claimIdOf(claim, msg);
+  if (Object.prototype.hasOwnProperty.call(cur.challenges, id)) return { ok: false, code: 'challenge_exists' };
+  const open = Object.values(cur.challenges).filter(c => c.status === 'open' && c.challenger === tx.author).length;
+  if (open >= cur.maxOpenChallenges) return { ok: false, code: 'challenge_limit' };
+  const entry = {
+    id, kind: claim.payload.kind, drvRef: claim.payload.drvRef, signer: claim.signer, challenger: tx.author,
+    claimedOutput: claim.payload.outputRef, recomputedOutput: input.recomputedOutput,
+    status: 'open', openedAtMs: tx.authorTimestampMs, opId: tx.opId, votes: {},
+  };
+  const next = { ...cur, challenges: { ...cur.challenges, [id]: entry } };
+  return {
+    ok: true, state: next,
+    events: [{ topic: '$builders.challenged', payload: { challenge: id, kind: entry.kind, signer: entry.signer, challenger: tx.author, drvRef: entry.drvRef } }],
+  };
+}
+
+function attest(cur, input, tx, ctx) {
+  if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
+  const id = input.challenge;
+  if (typeof id !== 'string' || !Object.prototype.hasOwnProperty.call(cur.challenges, id)) return { ok: false, code: 'challenge_not_found' };
+  const c = cur.challenges[id];
+  if (c.status !== 'open') return { ok: false, code: 'challenge_resolved' };
+  const claims = Array.isArray(input.claims) ? input.claims : [];
+  if (claims.length === 0 || claims.length > MAX_VOTES) return { ok: false, code: 'invalid_claims' };
+  const votes = { ...c.votes };
+  let added = 0;
+  for (const claim of claims) {
+    if (verifiedClaim(claim) === null || claim.payload.kind === 'audit' || claim.payload.drvRef !== c.drvRef) return { ok: false, code: 'invalid_claim' };
+    const pk = claim.signer;
+    if (pk === c.signer || pk === c.challenger) return { ok: false, code: 'party_cannot_verify' };
+    if (!eligibleVerifier(cur, ctx, pk)) return { ok: false, code: 'verifier_not_eligible' };
+    if (Object.prototype.hasOwnProperty.call(votes, pk)) continue;
+    if (Object.keys(votes).length >= MAX_VOTES) return { ok: false, code: 'vote_limit' };
+    votes[pk] = claim.payload.outputRef;
+    added++;
+  }
+  if (added === 0) return { ok: false, code: 'no_new_votes' };
+  const next = { ...cur, challenges: { ...cur.challenges, [id]: { ...c, votes } } };
+  const events = [{ topic: '$builders.attested', payload: { challenge: id, votes: Object.keys(votes).length } }];
+  tryResolve(next, events, id, tx);
+  return { ok: true, state: next, events };
 }
 
 export const attestedBuilders = {
   reduce(state, tx, ctx) {
-    if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
-    const cur = state && typeof state === 'object'
-      ? {
-          builders: uniqueSortedHex(state.builders),
-          auditors: uniqueSortedHex(state.auditors),
-          threshold: typeof state.threshold === 'number' && state.threshold >= 1 ? Math.floor(state.threshold) : 1,
-          requireAudit: Boolean(state.requireAudit),
-          requireMountApproval: typeof state.requireMountApproval === 'string' ? state.requireMountApproval : null,
-        }
-      : { builders: [], auditors: [], threshold: 1, requireAudit: false, requireMountApproval: null };
+    const cur = normalize(state);
     const input = tx.payload;
-    if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_builders_input' };
-    const next = { ...cur };
-    if (Array.isArray(input.builders)) next.builders = uniqueSortedHex(input.builders);
-    if (Array.isArray(input.auditors)) next.auditors = uniqueSortedHex(input.auditors);
-    if (typeof input.threshold === 'number' && Number.isInteger(input.threshold) && input.threshold >= 1) {
-      next.threshold = input.threshold;
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_builders_input' };
+    const action = input.action === undefined ? 'configure' : input.action;
+    if (action === 'challenge') return challenge(cur, input, tx, ctx);
+    if (action === 'attest') return attest(cur, input, tx, ctx);
+    if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
+    if (action === 'pardon') {
+      if (typeof input.signer !== 'string' || !isDistrusted(cur, input.signer)) return { ok: false, code: 'not_distrusted' };
+      const distrusted = { ...cur.distrusted };
+      delete distrusted[input.signer];
+      return { ok: true, state: { ...cur, distrusted }, events: [{ topic: '$builders.pardoned', payload: { signer: input.signer } }] };
     }
-    if (typeof input.requireAudit === 'boolean') next.requireAudit = input.requireAudit;
-    if (input.requireMountApproval === null || typeof input.requireMountApproval === 'string') {
-      next.requireMountApproval = input.requireMountApproval;
+    if (action === 'addBuilder' || action === 'removeBuilder') {
+      if (typeof input.publicKey !== 'string' || !HEX32.test(input.publicKey)) return { ok: false, code: 'invalid_builder_key' };
+      const builders = action === 'addBuilder'
+        ? uniqueSortedHex(cur.builders.concat([input.publicKey]))
+        : cur.builders.filter(k => k !== input.publicKey);
+      return { ok: true, state: { ...cur, builders }, events: [{ topic: '$builders.updated', payload: { threshold: cur.threshold, quorum: cur.quorum } }] };
     }
-    return { ok: true, state: next, events: [{ topic: '$builders.updated', payload: { threshold: next.threshold } }] };
+    if (action !== 'configure' && action !== 'setPolicy') return { ok: false, code: 'unknown_builders_action' };
+    const next = configure(cur, input);
+    if (next === null) return { ok: false, code: 'invalid_builders_input' };
+    return { ok: true, state: next, events: [{ topic: '$builders.updated', payload: { threshold: next.threshold, quorum: next.quorum } }] };
   },
-  query(state) {
-    return state || { builders: [], auditors: [], threshold: 1, requireAudit: false, requireMountApproval: null };
+  query(state, input) {
+    const cur = normalize(state);
+    if (input && typeof input === 'object') {
+      if (input.kind === 'distrusted') {
+        if (typeof input.signer === 'string') return isDistrusted(cur, input.signer);
+        return Object.keys(cur.distrusted).sort();
+      }
+      if (input.kind === 'challenge' && typeof input.id === 'string') {
+        return Object.prototype.hasOwnProperty.call(cur.challenges, input.id) ? cur.challenges[input.id] : null;
+      }
+      if (input.kind === 'openChallenges') {
+        return Object.keys(cur.challenges).filter(k => cur.challenges[k].status === 'open').sort();
+      }
+    }
+    return cur;
   },
 };
 
 /**
  * Governed $reducers policy that accepts upgrades either from an administrator
- * OR via M-of-N verified chronolog-attestation/v1 build/audit receipts from $builders
- * (and optional verification against a mounted Registry Chronolog via ctx.mountQuery).
+ * OR via M-of-N verified build claims from $builders builders (never distrusted ones), plus
+ * optional audit claims and a mounted Registry approval. A binding may record its provenance as
+ * \`derivation\` (the drvRef its module was built by); build claims must then name that derivation,
+ * and \`requireVerifiable.reducers\` requires a verifiable one for every new binding.
  */
 export const attestedReducers = {
   reduce(state, tx, ctx) {
@@ -70,18 +302,11 @@ export const attestedReducers = {
     if (!admin && reducersPolicyChange(state, input)) {
       return { ok: false, code: 'admin_required', detail: 'Only administrators may change fuel policy, the unmetered allowlist or quarantines' };
     }
-    const buildersCfg = ctx.topic('$builders');
-    const builders = buildersCfg && Array.isArray(buildersCfg.builders) ? buildersCfg.builders : [];
-    const auditors = buildersCfg && Array.isArray(buildersCfg.auditors) ? buildersCfg.auditors : [];
-    const threshold = buildersCfg && typeof buildersCfg.threshold === 'number' && buildersCfg.threshold >= 1
-      ? buildersCfg.threshold
-      : 1;
-    const requireAudit = Boolean(buildersCfg && buildersCfg.requireAudit);
-    const requireMount = buildersCfg && typeof buildersCfg.requireMountApproval === 'string'
-      ? buildersCfg.requireMountApproval
-      : null;
+    const cfg = normalize(ctx.topic('$builders'));
+    const imports = { ...((state && state.imports) || {}), ...(input.imports && typeof input.imports === 'object' ? input.imports : {}) };
 
     const newRefs = [];
+    const provenance = {};
     if (input.imports && typeof input.imports === 'object') {
       for (const [, v] of Object.entries(input.imports)) {
         if (v === null && !admin) return { ok: false, code: 'admin_required', detail: 'Only administrators may delete imports' };
@@ -97,13 +322,24 @@ export const attestedReducers = {
           if (!admin) return { ok: false, code: 'admin_required', detail: 'Only administrators may remove topic ' + topicName };
           continue;
         }
-        if (binding && typeof binding === 'object' && typeof binding.module === 'string' && CAS_REF.test(binding.module)) {
-          newRefs.push(binding.module);
+        if (!binding || typeof binding !== 'object' || typeof binding.module !== 'string') continue;
+        const ref = CAS_REF.test(binding.module) ? binding.module : (typeof imports[binding.module] === 'string' ? imports[binding.module] : null);
+        if (binding.derivation !== undefined) {
+          if (typeof binding.derivation !== 'string' || !CAS_REF.test(binding.derivation) || ref === null) {
+            return { ok: false, code: 'invalid_binding_derivation', detail: topicName };
+          }
+          provenance[ref] = binding.derivation;
+        }
+        if (CAS_REF.test(binding.module)) newRefs.push(binding.module);
+        if (cfg.requireVerifiable.reducers && !topicName.startsWith('$')) {
+          if (binding.derivation === undefined) return { ok: false, code: 'derivation_required', detail: topicName };
+          if (!derivationVerifiable(binding.derivation)) return { ok: false, code: 'derivation_not_verifiable', detail: topicName };
         }
       }
     }
 
     // If a mounted Registry approval policy is configured, verify every added/updated ref exists in the mount!
+    const requireMount = cfg.requireMountApproval;
     if (requireMount && newRefs.length > 0) {
       for (const ref of newRefs) {
         const found = ctx.mountQuery(requireMount, 'packages', { query: 'resolveByHash', pkgRef: ref });
@@ -114,7 +350,7 @@ export const attestedReducers = {
     }
 
     if (!admin) {
-      if (builders.length === 0 || newRefs.length === 0) {
+      if (cfg.builders.length === 0 || newRefs.length === 0) {
         return { ok: false, code: 'admin_or_attestation_required' };
       }
       const attestations = Array.isArray(input.attestations) ? input.attestations : [];
@@ -122,21 +358,22 @@ export const attestedReducers = {
         const buildSigners = new Set();
         const auditSigners = new Set();
         for (const att of attestations) {
-          if (!verifyAttestation(att)) continue;
-          if (att.payload.kind === 'build' && att.payload.outputRef === ref && builders.includes(att.signer)) {
+          if (verifiedClaim(att) === null || isDistrusted(cfg, att.signer)) continue;
+          if (att.payload.kind === 'build' && att.payload.outputRef === ref && cfg.builders.includes(att.signer) &&
+              (provenance[ref] === undefined || provenance[ref] === att.payload.drvRef)) {
             buildSigners.add(att.signer);
           }
-          if (att.payload.kind === 'audit' && att.payload.pkgRef === ref && auditors.includes(att.signer)) {
+          if (att.payload.kind === 'audit' && att.payload.outputRef === ref && cfg.auditors.includes(att.signer)) {
             if (att.payload.verdict === 'revoked') {
               return { ok: false, code: 'package_revoked', detail: 'Package revoked by trusted auditor: ' + ref };
             }
             if (att.payload.verdict === 'approved') auditSigners.add(att.signer);
           }
         }
-        if (buildSigners.size < threshold) {
-          return { ok: false, code: 'build_attestation_threshold_unmet', detail: 'Need ' + threshold + ' builder attestations for ' + ref };
+        if (buildSigners.size < cfg.threshold) {
+          return { ok: false, code: 'build_attestation_threshold_unmet', detail: 'Need ' + cfg.threshold + ' builder attestations for ' + ref };
         }
-        if (requireAudit && auditSigners.size < 1) {
+        if (cfg.requireAudit && auditSigners.size < 1) {
           return { ok: false, code: 'audit_attestation_required', detail: 'Need approved auditor attestation for ' + ref };
         }
       }

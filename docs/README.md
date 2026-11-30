@@ -2,6 +2,7 @@
 
 - [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots and history digests, the public/encrypted partition, scoped QuickJS-NG and pure-WASM reducers, deterministic SQLite-CAS, write RLS, key groups, admission, seals, mounts, builders, signals and snapshot trust.
 - [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md): the CAS DAG formats, scoped execution, the single fuel budget and WASM instrumentation, `$mounts`, `$builders`, WinterCG CAS mirrors, `@chronolog/pack` and the registry log.
+- [Derivations, claims, challenges and sanctions](DERIVATIONS.md): one derivation model for builds, publications, snapshots and checkpoints; salted private inputs; client verification modes; quorum-resolved challenges; sanctions.
 - [Authored Operation-Set Guide](authored-operation-set.md): authoring, dry runs, idempotency, replication, reconnect rewrapping, retention, reactive views, snapshots and checkpoints.
 - [Browser Storage Architecture](browser-storage.md): multi-tab IndexedDB, tab-owner Workers, network leader election and capability probing.
 - [Sub-Linear Group Key Rotation](SUBLINEAR_GROUP_ROTATION.md): CRDT-native O(log N) Key-Tagged TreeKEM over structural-sharing CAS DAGs.

@@ -35,6 +35,7 @@ export type {
 } from './session.js'
 export type * from './session-types.js'
 export type { SnapshotDelta, SnapshotRejection, SnapshotTrustMode } from './snapshot.js'
+export { DerivationTrust, putPublicationDerivation, publicationProvenance, type DerivationSanction, type DerivationTrustOptions, type PublicationDerivationInput, type VerificationMode } from './derivation-trust.js'
 export type * from './operation.js'
 export * from './genesis.js'
 export * from './branches.js'

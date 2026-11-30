@@ -176,12 +176,12 @@ describe('Deterministic WASI-over-CAS Builder Runner (wasi-cas-v1)', () => {
       const wasmHash = await cas.put(buildWasiCopyModule(), [], 'public')
       const srcTree = await putTreeDag(cas, { 'hello.txt': 'hello from deterministic wasi-cas!' }, 'public')
       const drv = await putDerivationNode(cas, {
-        format: 'chronolog-drv/v1',
+        format: 'chronolog-drv/v2',
         profile: 'wasi-cas-v1',
-        builder: casRef(wasmHash),
-        inputs: { src: srcTree.ref },
-        args: { optimize: true },
-        limits: { maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 100_000 },
+        fn: casRef(wasmHash),
+        inputs: [{ name: 'src', ref: srcTree.ref }],
+        params: { optimize: true },
+        limits: { maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 100_000 }, verifiable: true,
       }, 'public')
 
       const res = await evaluateDerivation({
@@ -209,12 +209,12 @@ describe('Deterministic WASI-over-CAS Builder Runner (wasi-cas-v1)', () => {
     try {
       const wasmHash = await cas.put(buildWasiRandomTrapModule(), [], 'public')
       const drv = await putDerivationNode(cas, {
-        format: 'chronolog-drv/v1',
+        format: 'chronolog-drv/v2',
         profile: 'wasi-cas-v1',
-        builder: casRef(wasmHash),
-        inputs: {},
-        args: {},
-        limits: { maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 100_000 },
+        fn: casRef(wasmHash),
+        inputs: [],
+        params: {},
+        limits: { maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 100_000 }, verifiable: true,
       }, 'public')
 
       await expect(evaluateDerivation({

@@ -9,7 +9,7 @@ import {
 } from '@chronolog/canonical'
 import { protocolInvariant } from './errors.js'
 import { domainSeparatedBytes, signDomain, verifyEd25519Sync, type ProtocolDomain } from './primitives.js'
-import type { ComputationResult } from './computation.js'
+import type { ComputationResult } from './claims.js'
 
 /** Branch origins are signed separately from ordinary state-reducer operations. */
 export const BRANCH_ORIGIN_DOMAIN = 'chronolog/branch-origin-signature/v1' as unknown as ProtocolDomain

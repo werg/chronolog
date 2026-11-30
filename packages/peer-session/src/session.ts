@@ -73,6 +73,7 @@ import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
 import { SessionContent } from './session-content.js'
+import { DerivationTrust, type VerificationMode } from './derivation-trust.js'
 import { PENDING_SNAPSHOT_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection } from './snapshot.js'
 import { ControlSnapshots, PENDING_CONTROL_SNAPSHOT_KEY, type ControlSnapshotState } from './control-snapshot.js'
 import { readStoreKeysOrEntries, StoreChangeFeed, syncStoreChanges, type StoredItem } from './store-sync.js'
@@ -191,6 +192,12 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
   readonly autoGc?: false | { readonly afterBytes?: number }
   /** Optional read-only untrusted HTTP CAS mirror URLs (GET <mirror>/cas/sha256-<hex>). */
   readonly casMirrors?: readonly string[]
+  /**
+   * How much this client re-derives (default `trust`: claims and seals the log's policy authorizes
+   * are used as is, with zero recomputation). `full` adopts every foreign snapshot provisionally and
+   * replays it; `sample` re-derives a fraction of claims. See `session.derivations`.
+   */
+  readonly derivationVerification?: VerificationMode | { readonly mode: VerificationMode; readonly sampleRate?: number }
   readonly release: () => void | Promise<void>
 }
 
@@ -247,6 +254,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   readonly #author: OperationAuthor
   readonly #casApi: SessionContent
   readonly #snapshots: SessionSnapshots
+  /**
+   * Derivation trust: this client's verification mode, the signers it distrusts after refuting
+   * their claims or snapshots itself, and the log's sanctions (`$builders.distrusted`), including
+   * a refuted host notary, which owners should surface.
+   */
+  readonly derivations: DerivationTrust
   readonly #controlSnapshots: ControlSnapshots
   readonly #storeFeed: StoreChangeFeed
 
@@ -434,7 +447,13 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       serial: work => this.#serial(work),
       rematerialize: () => this.#rematerialize(),
     })
+    const verification = options.derivationVerification
+    this.derivations = new DerivationTrust({
+      ...(verification === undefined ? {} : typeof verification === 'string' ? { mode: verification } : verification),
+      buildersState: () => (this.#kernels.control ?? this.#kernel).topic('$builders'),
+    })
     this.#snapshots = new SessionSnapshots({
+      derivations: this.derivations,
       replayCheckpoint: this.#replayCheckpoint,
       logId: this.logId,
       privateLog,
@@ -474,6 +493,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       kernels: this.#kernels,
       content: this.#casApi,
       reject: rejection => this.#snapshots.record(rejection),
+      derivations: this.derivations,
     })
     if (options.materializedSnapshot !== undefined) this.#snapshots.stageBytes(options.materializedSnapshot)
     this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`])

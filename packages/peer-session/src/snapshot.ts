@@ -30,6 +30,7 @@ import {
 } from '@chronolog/authority'
 import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
 import type { ComputationResult } from '@chronolog/protocol'
+import type { DerivationTrust } from './derivation-trust.js'
 import { parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { standardModuleHashes } from './standard-modules.js'
 import type { FactStore } from './fact-store.js'
@@ -87,6 +88,27 @@ export interface SessionSnapshotsOptions {
   readonly controlTrusted: () => boolean
   /** The main kernel's frontier is a control bundle's only: an application bundle may replace it. */
   readonly mainIsControlOnly: () => boolean
+  /**
+   * This client's verification mode and distrusted signers. A bundle sealed (or a checkpoint
+   * signed) by a distrusted key, or any foreign bundle under `full`, is adopted only provisionally
+   * and verified by replay; a disproved bundle distrusts its sealer.
+   */
+  readonly derivations?: DerivationTrust
+}
+
+/** Signers named in a bundle's admission evidence (notary, quorum or proposer signatures). */
+function evidenceSigners(header: SnapshotBundleHeader): readonly string[] {
+  const out: string[] = []
+  const visit = (value: unknown, depth: number): void => {
+    if (depth > 4 || value === null || typeof value !== 'object') return
+    if (Array.isArray(value)) { for (const v of value) visit(v, depth + 1); return }
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === 'signer' && typeof v === 'string' && /^[0-9a-f]{64}$/u.test(v)) out.push(v)
+      else visit(v, depth + 1)
+    }
+  }
+  for (const evidence of header.evidence) visit(evidence.data, 0)
+  return out
 }
 
 interface Provisional {
@@ -343,7 +365,14 @@ export class SessionSnapshots {
     // Trust comes from this replica's own state (its control replay, or what it materialized
     // itself before this adoption), never from the bundle or the host.
     let trust: 'verified' | 'trusted' | 'provisional' = 'verified'
-    if (header !== undefined && !await this.#verified(header)) {
+    const derivations = this.#o.derivations
+    // Distrusted sealers and notaries lose trust; a `full` client verifies every foreign bundle.
+    const cautious = header !== undefined && header.sealer !== this.#o.identity.publicKey && derivations !== undefined &&
+      (derivations.mode === 'full' || derivations.isDistrusted(header.sealer) || evidenceSigners(header).some(pk => derivations.isDistrusted(pk)))
+    if (cautious) {
+      if (await this.#trustPolicy() === 'none' && !await this.#verified(header)) return false
+      trust = 'provisional'
+    } else if (header !== undefined && !await this.#verified(header)) {
       const policy = await this.#trustPolicy()
       if (policy === 'none') return false
       // An administrator at the frontier who is still one now: a removed admin can seal a bundle
@@ -400,7 +429,8 @@ export class SessionSnapshots {
   async recheckTrusted(): Promise<boolean> {
     const trusted = this.#trusted
     if (trusted === null) return false
-    if (await this.#trustPolicy() === 'administrators' && await stillAdministrator(this.#ownKernel(), trusted.sealer)) return false
+    if (await this.#trustPolicy() === 'administrators' && await stillAdministrator(this.#ownKernel(), trusted.sealer) &&
+        this.#o.derivations?.isDistrusted(trusted.sealer) !== true && this.#o.derivations?.mode !== 'full') return false
     if (this.#trusted !== trusted) return false
     this.#trusted = null
     this.#provisional = trusted
@@ -549,6 +579,8 @@ export class SessionSnapshots {
 
   /** Report a disproved bundle (state or control) in `rejections` and to the observer. */
   record(rejection: SnapshotRejection): void {
+    // The sealer signed state that replay disproved: never trust its seals or claims again here.
+    this.#o.derivations?.distrust(rejection.sealer, `snapshot_${rejection.reason}:${rejection.scope}`)
     this.#rejected++
     this.#rejections.push(rejection)
     if (this.#rejections.length > 8) this.#rejections.shift()

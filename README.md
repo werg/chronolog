@@ -5,7 +5,7 @@ Chronolog is a **local-first, freely programmable deterministic CRDT runtime** f
 - **Freely programmable and self-bootstrapping:** the genesis operation defines the rules by which later operations reduce state, including the rules for changing the rules: `$reducers` (code), `$admission` (membership, authorization and history admission), `$seals` (irreversible immutability), `$keys` (key groups), `$publications` (static releases), `$mounts` (cross-log dependencies) and `$builders` (build trust).
 - **One Merkle-DAG content-addressed store (CAS):** code packages, directory trees, public and encrypted blobs, 4 KiB-paged SQLite databases, TreeKEM key trees, build derivations and attestations share one hash space with exact mark-and-sweep GC, one-round-trip subgraph pulls and untrusted HTTP mirrors.
 - **Deterministic execution across JS and WebAssembly:** reducers run in QuickJS-NG with scoped package resolution, per-package capability attenuation and one deterministic fuel budget, or as instrumented pure WebAssembly (`chronolog:wasm`, `runtime: 'wasm-pure'`).
-- **Derivations with opt-in trusted caching:** builds are pure `CAS -> CAS` functions (`chronolog-drv/v1`). Replicas recompute them, or skip the build by verifying M-of-N builder attestations against the log's own `$builders` policy. You need trust only for speed.
+- **Challengeable derivations:** builds, page publications, state and control snapshots and notary checkpoints are one model: a pinned `chronolog-drv/v2` function over pinned (private: salted) inputs, vouched for by signed claims. Clients choose `trust` (zero recomputation), `sample` or `full`; on a mismatch they use their own output, and a quorum-confirmed `$builders` challenge sanctions the dishonest signer or the false challenger. See [Derivations, claims, challenges and sanctions](docs/DERIVATIONS.md).
 
 ---
 
@@ -39,13 +39,13 @@ Kernel : (State, Operation) -> State
 
 | Format | Purpose | Key Properties |
 | --- | --- | --- |
-| `chronolog-pkg/v1` | Scoped JS/WASM package | Multi-file POSIX tree, subpath `exports`, scoped `dependencies`, per-package `builtins` allowlist, optional `wasm` entry, optional non-GC `derivation` provenance link. |
+| `chronolog-pkg/v1` | Scoped JS/WASM package | Multi-file POSIX tree, subpath `exports`, scoped `dependencies`, per-package `builtins` allowlist, optional `wasm` entry. |
 | `chronolog-tree/v1` | Canonical directory tree | Sorted POSIX path to `cas:sha256-...` map for build inputs, `$publications` releases (`treeRoot`) and HTTP tree serving. |
 | `chronolog-blob/v1` | Public chunked blob | 64 KiB leaves, 64-way fanout; the same hash for single-chunk files and streamed assets. |
 | `chronolog-enc-blob/v1` | Encrypted chunked blob | Chunks encrypted under a key-group epoch key in `private` CAS, pulled lazily over P2P. |
 | `chronolog-keytree-dag/v1` | TreeKEM key tree | Structural-sharing ratchet tree for O(log N) group rotation, with subtree and leaf-directory nodes. |
-| `chronolog-drv/v1` | Build derivation | Pure `CAS -> CAS` spec: `builder` package, named `inputs`, canonical `args`, memory and fuel `limits`, `quickjs-inline` or `wasi-cas-v1` profile. |
-| `chronolog-attestation/v1` | Signed build or audit receipt | Ed25519 claim binding `drvRef -> outputRef` (`kind: 'build'`) or `pkgRef -> approved \| revoked` (`kind: 'audit'`). |
+| `chronolog-drv/v2` | Derivation | Pure `CAS -> CAS` spec: pinned `fn`, `inputs[]` (private ones salted per key-group epoch), canonical `params`, memory and fuel `limits`, `verifiable`; `quickjs-inline`, `wasi-cas-v1`, `chronolog-replay-v1` or `external` profile. |
+| `chronolog-attestation/v1` | Signed claim | Ed25519 claim binding `drvRef -> outputRef` (`kind`: `build`, `publication`, `state`, `control`, `checkpoint`) or an `audit` verdict on an output. |
 
 ### 3. Self-Describing Kernel, Scoped Packages & Pure WASM
 
@@ -59,14 +59,14 @@ State is a map of named **topics**. The control topic `$reducers` maps specifier
 
 ### 4. Derivations, `$builders` & Trusted Mirror Caching
 
-- **Permissionless evaluation:** `session.evaluateDerivation(drvRef)` runs a `chronolog-drv/v1` builder deterministically against CAS and memoizes `drvHash -> outputHash`.
-- **Trust for speed:** a log can declare builder keys, auditor keys and an M-of-N threshold in `$builders` (`chronolog/builders`). Replicas fetch attestations from untrusted HTTP mirrors, verify them locally against that policy, and pull the output subgraph in one request (`GET /cas/sha256-<hash>?subgraph=1`).
-- **WinterCG CAS mirror (`@chronolog/peer-session/mirror`):** `createCasMirrorHandler()` and `createCasMirrorClient()` for Cloudflare Workers, Deno, Bun and Node serve `/cas/:hash` (`ETag`/`304`, `Range`/`206`, `?subgraph=1`), `/derivations/:drvHash`, `/audits/:pkgHash` and `/trees/:treeHash/*path`. A mirror exposes only the public partition. Tree files render as web content only for trees allowed by `isServableTree(hash, request)`; everything else is served as an inert sandboxed attachment. Attestations per subject are bounded.
+- **Permissionless evaluation:** `session.evaluateDerivation(drvRef)` runs a `chronolog-drv/v2` derivation deterministically against CAS and memoizes `drvHash -> outputHash`.
+- **Trust for speed:** a log declares builders, auditors, verifiers, an M-of-N threshold, a challenge quorum and sanctions in `$builders` (`chronolog/builders`). Replicas fetch claims from untrusted HTTP mirrors, verify them against that policy (ignoring sanctioned signers), and pull the output subgraph in one request (`GET /cas/sha256-<hash>?subgraph=1`).
+- **WinterCG CAS mirror (`@chronolog/peer-session/mirror`):** `createCasMirrorHandler()` and `createCasMirrorClient()` for Cloudflare Workers, Deno, Bun and Node serve `/cas/:hash` (`ETag`/`304`, `Range`/`206`, `?subgraph=1`), `/derivations/:drvHash`, `/audits/:outputHash` and `/trees/:treeHash/*path`. A mirror exposes only the public partition. Tree files render as web content only for trees allowed by `isServableTree(hash, request)`; everything else is served as an inert sandboxed attachment. Attestations per subject are bounded.
 
 ### 5. Cross-Log Mounts, Registry & `@chronolog/pack`
 
 - **Mounts (`$mounts`):** `session.mountLog(name, externalSession)` pins a signed snapshot of another log (a package registry, a reference catalog, a team directory). Reducers read it with `ctx.mount(name)` and `ctx.mountQuery(name, topic, input)`.
-- **Registry (`chronolog/registry`):** package registries are ordinary logs (`createRegistryGenesis()`) on `chronolog:sqlite` + FTS5, holding `chronolog-pkg/v1` releases, `chronolog-drv/v1` provenance and signed attestations.
+- **Registry (`chronolog/registry`):** package registries are ordinary logs (`createRegistryGenesis()`) on `chronolog:sqlite` + FTS5, holding `chronolog-pkg/v1` releases, `chronolog-drv/v2` provenance and signed claims.
 - **`@chronolog/pack`:** bundles TypeScript/JavaScript and npm/JSR dependencies deterministically with esbuild, lints for non-determinism, ingests tarballs into `chronolog-tree/v1`, writes `chronolog.lock.json`, and emits ready-to-install `chronolog-pkg/v1` DAGs.
 
 ### 6. Forks, Branches and Reviewed Imports
@@ -370,6 +370,7 @@ pnpm package:pack        # @chronolog/pack
 - [Chronolog CRDT Contract](docs/CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots, the public/encrypted partition, reducers, SQLite-CAS, key groups, admission, seals, mounts, builders, signals and snapshot trust.
 - [Sub-Linear Group Key Rotation](docs/SUBLINEAR_GROUP_ROTATION.md): Key-Tagged TreeKEM over structural-sharing CAS DAGs.
 - [Unified CAS, Packages, Derivations & Registry](docs/PACKAGES_AND_DERIVATIONS.md): CAS formats, fuel and WASM instrumentation, mirrors, `$mounts`, `$builders`, `@chronolog/pack` and the registry log.
+- [Derivations, claims, challenges and sanctions](docs/DERIVATIONS.md): one derivation model, salted private inputs, `trust` / `sample` / `full` verification, quorum-resolved challenges and sanctions.
 - [Authored Operation-Set Guide](docs/authored-operation-set.md): operation lifecycle, offline authoring, rewrapping, retention, views and checkpoints.
 - [Browser Storage Architecture](docs/browser-storage.md): multi-tab IndexedDB, tab owners and capability probing.
 - [Log templates](docs/TEMPLATES.md): many logs from one pinned reducer set and `planReducerSync` upgrades.

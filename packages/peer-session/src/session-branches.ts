@@ -30,7 +30,7 @@ import {
   type ReplayHistoryEntry,
   type TopicKernel,
 } from '@chronolog/materializer'
-import { decodeDerivationNode, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
+import { decodeDerivationNode, derivationInput, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import type { ApplicationDevice } from './device.js'
 import type { FactStore } from './fact-store.js'
 import type { KeyGroups } from './key-groups.js'
@@ -96,8 +96,9 @@ export class SessionBranches {
       const node = await this.#d.cas.get(parseCasRef(base.drvRef), this.#d.genesis.privateLog ? 'private' : 'any')
       check(node !== null, 'BRANCH_HISTORY_UNAVAILABLE')
       const drv = decodeDerivationNode(node.bytes)
-      check(drv.profile === 'chronolog-replay-v1' && typeof drv.inputs.history === 'string', 'BRANCH_HISTORY_INVALID')
-      for (const input of await readReplayHistory(this.#d.cas, drv.inputs.history)) history.set(bytesToHex(input.opId), input)
+      const historyRef = drv.profile === 'chronolog-replay-v1' ? derivationInput(drv, 'history') : undefined
+      check(historyRef !== undefined, 'BRANCH_HISTORY_INVALID')
+      for (const input of await readReplayHistory(this.#d.cas, historyRef)) history.set(bytesToHex(input.opId), input)
     }
     for (const id of this.#d.facts.allKernelInputs(false).keys()) {
       const signed = await this.#d.facts.signedOperation(id)

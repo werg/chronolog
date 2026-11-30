@@ -31,6 +31,7 @@
 import type { SigningIdentity } from '@chronolog/authority'
 import { combineHistoryDigests, computeStateRoot, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
 import { isControlTopic, type ComputationResult } from '@chronolog/protocol'
+import type { DerivationTrust } from './derivation-trust.js'
 import { parseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { StoredSnapshotBundle } from './snapshot-bundle-store.js'
 import type { ReplicaKernels } from './replica-kernels.js'
@@ -52,6 +53,8 @@ export interface ControlSnapshotsOptions {
   readonly inputs: () => ReadonlyMap<string, KernelOperationInput>
   /** Report a disproved bundle (`status.snapshotRejections`). */
   readonly reject: (rejection: SnapshotRejection) => void
+  /** Verification mode and distrusted signers (see `SessionSnapshotsOptions.derivations`). */
+  readonly derivations?: DerivationTrust
 }
 
 export const PENDING_CONTROL_SNAPSHOT_KEY = 'pending-control-snapshot'
@@ -260,7 +263,9 @@ export class ControlSnapshots {
       kernels.replace(kernels.newKernel())
       return false
     }
-    const trusted = sealedHere || (mode === 'administrators' && adminSealer)
+    const derivations = this.#o.derivations
+    const cautious = derivations !== undefined && (derivations.mode === 'full' || derivations.isDistrusted(header.sealer))
+    const trusted = sealedHere || (mode === 'administrators' && adminSealer && !cautious)
     if (trusted && !await control.restoreSnapshotFrontier(cache)) {
       kernels.replace(kernels.newKernel())
       return false
@@ -308,7 +313,8 @@ export class ControlSnapshots {
     const trusted = this.#trusted
     const control = this.#o.kernels.control
     if (trusted === null || control === null) return false
-    if (await trustMode(control) === 'administrators' && await stillAdministrator(control, trusted.sealer)) return false
+    if (await trustMode(control) === 'administrators' && await stillAdministrator(control, trusted.sealer) &&
+        this.#o.derivations?.isDistrusted(trusted.sealer) !== true && this.#o.derivations?.mode !== 'full') return false
     if (this.#trusted !== trusted) return false
     this.#trusted = null
     this.#mainAnchor = null

@@ -47,7 +47,7 @@ export interface PackReducersOptions {
   readonly cas?: ContentAddressedStore
   /** Determinism lint policy: 'error' (default), 'warn', or 'off'. */
   readonly lint?: 'error' | 'warn' | 'off'
-  /** Record chronolog-drv/v1 provenance back-links & canonical source trees (default: true). */
+  /** Record chronolog-drv/v2 provenance (lockfile drvRef) & canonical source trees (default: true). */
   readonly includeDerivation?: boolean
   /** Additional bare specifiers to keep external (always keeps chronolog:* and chronolog/* external). */
   readonly external?: readonly string[]
@@ -236,7 +236,7 @@ async function bundleSingleEntry(
 
 /**
  * Deterministically compile, lint, and pack TypeScript/JS reducers (including real npm dependencies)
- * into capability-attenuated `chronolog-pkg/v1` + `chronolog-drv/v1` CAS Merkle-DAGs and a lockfile.
+ * into capability-attenuated `chronolog-pkg/v1` + `chronolog-drv/v2` CAS Merkle-DAGs and a lockfile.
  */
 export async function packReducers(options: PackReducersOptions): Promise<PackedBundleResult> {
   const cwd = options.cwd ?? process.cwd()
@@ -274,15 +274,17 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
     let drvRef: string | undefined
     if (includeDerivation) {
       const srcTree = await putTreeDag(cas, sourceFiles, partition)
+      // The host esbuild is not a pinned, re-runnable function: the node records the exact source,
+      // dependencies and parameters, but is `external` and `verifiable: false` (claims are trust-only).
       const drv = await putDerivationNode(cas, {
-        format: 'chronolog-drv/v1',
-        profile: 'wasi-cas-v1',
-        builder: ESBUILD_BUILDER_REF,
-        inputs: {
-          src: srcTree.ref,
-          ...(entry.dependencies ?? {}),
-        },
-        args: {
+        format: 'chronolog-drv/v2',
+        profile: 'external',
+        fn: ESBUILD_BUILDER_REF,
+        inputs: [
+          { name: 'src', ref: srcTree.ref },
+          ...Object.entries(entry.dependencies ?? {}).map(([name, ref]) => ({ name: `dep:${name}`, ref })),
+        ],
+        params: {
           alias,
           bundle: entry.bundle !== false,
           target: 'chronolog-pkg/v1',
@@ -291,6 +293,7 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
           maxMemoryBytes: 64 * 1024 * 1024,
           maxFuel: 200_000,
         },
+        verifiable: false,
       }, partition)
       drvHash = drv.hash
       drvRef = drv.ref
@@ -304,7 +307,6 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
       exports: exportsMap,
       ...(entry.dependencies === undefined ? {} : { dependencies: entry.dependencies }),
       builtins,
-      ...(drvRef === undefined ? {} : { derivation: drvRef }),
     }, partition)
 
     imports[alias] = pkg.ref
@@ -343,7 +345,7 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
 
 /**
  * Ingest a canonical npm/JSR tarball into CAS (verifying optional integrity), deterministically
- * bundle its entry point into a clean tree-shaken ESM `chronolog-pkg/v1`, and record its `chronolog-drv/v1`.
+ * bundle its entry point into a clean tree-shaken ESM `chronolog-pkg/v1`, and record its `chronolog-drv/v2`.
  */
 export async function packNpmTarball(options: {
   readonly tarball: Uint8Array
@@ -400,7 +402,7 @@ export async function packNpmTarball(options: {
 
 /**
  * A pure-JS lightweight deterministic builder that executes RIGHT INSIDE QuickJS-NG
- * as a zero-authority `profile: 'quickjs-inline'` chronolog-drv/v1 derivation!
+ * as a zero-authority `profile: 'quickjs-inline'` chronolog-drv/v2 derivation!
  * Strips simple TypeScript type annotations / `as Type` casts / interfaces and writes
  * the resulting ESM source straight to CAS.
  */

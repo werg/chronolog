@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { createSigningIdentity, decodeRecord, encodeRecord } from '@chronolog/authority'
 import { decodeSignedOperation, operationIdDigest, type ComputationResult } from '@chronolog/protocol'
-import { casRef, decodeDerivationNode, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
+import { casRef, decodeDerivationNode, derivationInput, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { computeStateRoot, decodeMaterializedCache, encodeMaterializedCache, evaluateDerivation, QuickJsSandbox } from '@chronolog/materializer'
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
@@ -95,7 +95,7 @@ describe('snapshot computation trust boundaries', () => {
       const fresh = (await victim.exportControlSnapshot({ includeDerivation: true }))!
       const derivation = (await readSnapshotBundleHeader(fresh, victim.logId))!.derivation!
       await verifyComputation(victim, derivation)
-      expect(decodeDerivationNode((await victim.cas.get(parseCasRef(derivation.drvRef)))!.bytes).inputs.base).toBeUndefined()
+      expect(derivationInput(decodeDerivationNode((await victim.cas.get(parseCasRef(derivation.drvRef)))!.bytes), 'base')).toBeUndefined()
     }
     await victim.close()
     const cached = await store.get(`v2/${victim.logId}/materialized-cache`)
@@ -106,7 +106,7 @@ describe('snapshot computation trust boundaries', () => {
     if (scope === 'state') {
       const checkpoint = await reopened.checkpoint()
       await verifyComputation(reopened, checkpoint.derivation)
-      expect(decodeDerivationNode((await reopened.cas.get(parseCasRef(checkpoint.derivation.drvRef)))!.bytes).inputs.base).toBeUndefined()
+      expect(derivationInput(decodeDerivationNode((await reopened.cas.get(parseCasRef(checkpoint.derivation.drvRef)))!.bytes), 'base')).toBeUndefined()
     } else {
       const fresh = (await reopened.exportControlSnapshot({ includeDerivation: true }))!
       await verifyComputation(reopened, (await readSnapshotBundleHeader(fresh, reopened.logId))!.derivation!)
@@ -155,6 +155,6 @@ describe('snapshot computation trust boundaries', () => {
     expect(fresh).not.toBeNull()
     const derivation = (await readSnapshotBundleHeader(fresh, afterRevocation.logId))!.derivation!
     await verifyComputation(afterRevocation, derivation)
-    expect(decodeDerivationNode((await afterRevocation.cas.get(parseCasRef(derivation.drvRef)))!.bytes).inputs.base).toBeUndefined()
+    expect(derivationInput(decodeDerivationNode((await afterRevocation.cas.get(parseCasRef(derivation.drvRef)))!.bytes), 'base')).toBeUndefined()
   })
 })

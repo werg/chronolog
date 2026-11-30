@@ -43,7 +43,7 @@ Runs standalone `runtime: 'wasm-pure'` reducers (`chronolog-wasm/v1` ABI) and `c
 
 ## Derivations and attestations (`derivation.ts`, `wasi-cas-runner.ts`)
 
-`evaluateDerivation()`, `verifyDerivationOutput()`, `createBytesStoreDerivationMemo()`, `createWasiCasRunner()`, and Ed25519 `chronolog-attestation/v1` helpers (`signBuildAttestation`, `verifyBuildAttestation`, `signAuditAttestation`, `verifyAuditAttestation`).
+`evaluateDerivation()`, `verifyDerivationOutput()`, `createBytesStoreDerivationMemo()`, `createWasiCasRunner()`, salted private inputs (`derivationInputs`, `openSaltedDerivationInput`), and `ClaimVerifier` (`trust` / `sample` / `full` over `chronolog-attestation/v1` claims from `@chronolog/protocol`'s `signClaim` / `verifyClaim`). See [Derivations, claims, challenges and sanctions](../../docs/DERIVATIONS.md).
 
 `createReplayCheckpoint()` compiles a state derivation with profile `chronolog-replay-v1`: exact signed history, genesis, admission context, and declared CAS dependencies produce a committed materialized cache. `evaluateDerivation()` re-executes it through the shared derivation API, and `readReplayCheckpoint()` loads its output. Private state replay inputs/outputs remain in private CAS; control replay contains public operations only. Build and checkpoint attestations share the protocol's computation envelope while retaining their distinct `$builders` and `$admission` trust policies. See [Branching and merging](../../docs/BRANCHING.md#a-checkpoint-is-a-replay-derivation).
 

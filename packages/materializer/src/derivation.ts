@@ -1,10 +1,8 @@
-import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
-import { verifyEd25519Sync } from '@chronolog/crypto'
-import { canonicalJson, DEFAULT_RUNTIME_MANIFEST, signComputationAttestation, verifyComputationAttestation, type ComputationAttestationPayload, type JsonValue } from '@chronolog/protocol'
+import { utf8 } from '@chronolog/canonical'
+import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
   decodeDerivationNode,
-  parseCasRef,
   tryParseCasRef,
   type BytesStore,
   type CasPartition,
@@ -13,82 +11,17 @@ import {
 } from '@chronolog/records'
 import { MissingDependencyError, type QuickJsSandbox } from './quickjs-sandbox.js'
 import type { ReplayDerivationOptions } from './replay-derivation.js'
+import { resolveDerivationInputs, type DerivationSaltKeys } from './derivation-salt.js'
 
-export type BuildAttestationPayload = ComputationAttestationPayload<'build'>
-
-export interface AuditAttestationPayload {
-  readonly format: 'chronolog-attestation/v1'
-  readonly kind: 'audit'
-  readonly pkgRef: string
-  readonly verdict: 'approved' | 'revoked'
-  readonly notes?: string
-}
-
-export interface SignedBuildAttestation {
-  readonly payload: BuildAttestationPayload
-  readonly signer: string
-  readonly signature: string
-}
-
-export interface SignedAuditAttestation {
-  readonly payload: AuditAttestationPayload
-  readonly signer: string
-  readonly signature: string
-}
-
-export function canonicalAttestationMessage(payload: BuildAttestationPayload | AuditAttestationPayload): string {
-  return `chronolog/attestation/v1:${canonicalJson(payload as unknown as JsonValue)}`
-}
-
-export async function signBuildAttestation(
-  payload: Omit<BuildAttestationPayload, 'format' | 'kind'>,
-  signerPublicKeyHex: string,
-  privateKey: CryptoKey,
-): Promise<SignedBuildAttestation> {
-  return signComputationAttestation({
-    kind: 'build',
-    drvRef: casRef(parseCasRef(payload.drvRef)),
-    outputRef: casRef(parseCasRef(payload.outputRef)),
-    runtime: payload.runtime,
-    ...(payload.context === undefined ? {} : { context: payload.context }),
-  }, signerPublicKeyHex, privateKey)
-}
-
-export function verifyBuildAttestation(attestation: SignedBuildAttestation): boolean {
-  return verifyComputationAttestation(attestation, 'build')
-}
-
-export async function signAuditAttestation(
-  payload: Omit<AuditAttestationPayload, 'format' | 'kind'>,
-  signerPublicKeyHex: string,
-  privateKey: CryptoKey,
-): Promise<SignedAuditAttestation> {
-  const full: AuditAttestationPayload = {
-    format: 'chronolog-attestation/v1',
-    kind: 'audit',
-    pkgRef: casRef(parseCasRef(payload.pkgRef)),
-    verdict: payload.verdict,
-    ...(payload.notes === undefined ? {} : { notes: payload.notes }),
-  }
-  const msg = utf8(canonicalAttestationMessage(full))
-  const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', privateKey, new Uint8Array(msg)))
-  return { payload: full, signer: signerPublicKeyHex, signature: bytesToHex(sig) }
-}
-
-export function verifyAuditAttestation(attestation: SignedAuditAttestation): boolean {
-  if (attestation.payload.format !== 'chronolog-attestation/v1' || attestation.payload.kind !== 'audit') return false
-  if (tryParseCasRef(attestation.payload.pkgRef) === null) return false
-  if (attestation.payload.verdict !== 'approved' && attestation.payload.verdict !== 'revoked') return false
-  if (!/^[0-9a-f]{64}$/u.test(attestation.signer) || !/^[0-9a-f]{128}$/u.test(attestation.signature)) return false
-  return verifyEd25519Sync(
-    hexToBytes(attestation.signer),
-    utf8(canonicalAttestationMessage(attestation.payload)),
-    hexToBytes(attestation.signature),
-  )
+/** Thrown when a derivation is `verifiable: false` (an `external` build): only claims vouch for it. */
+export class DerivationNotVerifiableError extends Error {
+  constructor(readonly drvHash: string) { super(`DRV_NOT_VERIFIABLE:${drvHash}`) }
 }
 
 export type WasiDerivationRunner = (
   drv: ChronologDerivationNode,
+  /** Every input's ref by name (salted inputs already opened). */
+  inputs: Readonly<Record<string, string>>,
   cas: ContentAddressedStore,
   partition: CasPartition,
 ) => Promise<string>
@@ -129,6 +62,8 @@ export interface EvaluateDerivationOptions {
   readonly imports?: Readonly<Record<string, string>>
   /** Runtime dependencies for the pinned Chronolog replay engine (e.g. SQLite's deterministic driver). */
   readonly replayOptions?: ReplayDerivationOptions
+  /** Epoch keys that open salted private inputs. */
+  readonly saltKeys?: DerivationSaltKeys
 }
 
 export interface DerivationEvalResult {
@@ -140,7 +75,7 @@ export interface DerivationEvalResult {
 }
 
 /**
- * Evaluate a content-addressed chronolog-drv/v1 derivation deterministically (CAS -> CAS).
+ * Evaluate a content-addressed chronolog-drv/v2 derivation deterministically (CAS -> CAS).
  * - 'quickjs-inline' derivations execute directly in QuickJsSandbox (zero external authority).
  * - 'wasi-cas-v1' derivations execute via a registered deterministic CAS-backed runner.
  * Results are permanently memoizable by drvHash because execution is pure and deterministic.
@@ -169,13 +104,15 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   const drvNode = await options.cas.get(drvHash, partition)
   if (drvNode === null) throw new MissingDependencyError(drvHash, 'cas')
   const drv = decodeDerivationNode(drvNode.bytes)
+  if (!drv.verifiable) throw new DerivationNotVerifiableError(drvHash)
+  const inputs = await resolveDerivationInputs(drv, options.saltKeys)
 
   let outputHash: string
   if (drv.profile === 'quickjs-inline') {
     options.cas.beginBatch()
     try {
       const res = await options.sandbox.invoke({
-        imports: { ...(options.imports ?? {}), __builder__: drv.builder },
+        imports: { ...(options.imports ?? {}), __builder__: drv.fn },
         builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
         moduleSpecifier: '__builder__',
         exportName: 'default',
@@ -185,8 +122,8 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
         logId: null,
         state: null,
         payload: {
-          inputs: drv.inputs,
-          args: drv.args as JsonValue,
+          inputs,
+          params: drv.params as JsonValue,
         },
         topics: {},
         cas: options.cas,
@@ -218,11 +155,11 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
     const { runReplayDerivation } = await import('./replay-derivation.js')
     outputHash = await runReplayDerivation(drv, options.cas, partition, options.replayOptions)
   } else {
-    const runner = options.wasiRunners?.[drv.builder] ?? options.wasiRunners?.['*']
+    const runner = options.wasiRunners?.[drv.fn] ?? options.wasiRunners?.['*']
     if (runner === undefined) {
-      throw new Error(`DERIVATION_WASI_RUNNER_MISSING:${drv.builder}`)
+      throw new Error(`DERIVATION_WASI_RUNNER_MISSING:${drv.fn}`)
     }
-    const rawOut = await runner(drv, options.cas, partition)
+    const rawOut = await runner(drv, inputs, options.cas, partition)
     const parsedOut = tryParseCasRef(rawOut) ?? rawOut
     if (!/^[0-9a-f]{64}$/u.test(parsedOut)) throw new Error(`DERIVATION_OUTPUT_HASH_INVALID:${rawOut}`)
     outputHash = parsedOut

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST, generateEd25519KeyPair, genesisLogId, operationIdDigest, signOperationCore, type LogGenesis, type OperationCore, type SignedOperation } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore, casRef, decodeDerivationNode, parseCasRef, putDerivationNode, type CasPartition } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, casRef, decodeDerivationNode, derivationInput, parseCasRef, putDerivationNode, type CasPartition } from '@chronolog/records'
 import { evaluateDerivation } from './derivation.js'
 import { CAS_BUILTIN_ID, QuickJsSandbox } from './quickjs-sandbox.js'
 import { createReplayCheckpoint, readReplayCheckpoint } from './replay-derivation.js'
@@ -124,7 +124,7 @@ describe('checkpoint replay derivations', () => {
     const f = await fixture()
     const result = await f.compile([await f.op(1)])
     const drv = decodeDerivationNode((await f.cas.get(parseCasRef(result.derivation.drvRef)))!.bytes)
-    const historyNode = (await f.cas.get(parseCasRef(drv.inputs.history!)))!
+    const historyNode = (await f.cas.get(parseCasRef(derivationInput(drv, 'history')!)))!
     const descriptor = decodeCanonicalCbor(historyNode.bytes, DEFAULT_DECODE_LIMITS) as [string, bigint, [bigint, Uint8Array][], readonly Uint8Array[]]
     const [bucketIndex, bucketHashBytes] = descriptor[2][0]!
     const bucketNode = (await f.cas.get(bytesToHex(bucketHashBytes), 'public'))!
@@ -136,7 +136,7 @@ describe('checkpoint replay derivations', () => {
       [tamperedBucket, ...descriptor[3].map(bytesToHex)],
       'public',
     ))
-    const altered = await putDerivationNode(f.cas, { ...drv, inputs: { ...drv.inputs, history, operations: history } }, 'public')
+    const altered = await putDerivationNode(f.cas, { ...drv, inputs: drv.inputs.map(i => i.name === 'history' || i.name === 'operations' ? { name: i.name, ref: history } : i) }, 'public')
     const sandbox = new QuickJsSandbox()
     try {
       await expect(evaluateDerivation({ drvRefOrHash: altered.ref, cas: f.cas, sandbox })).rejects.toThrow('REPLAY_HISTORY_INVALID')

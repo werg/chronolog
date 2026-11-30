@@ -1,7 +1,7 @@
 /**
  * Content and CAS surface of an `ApplicationSession`: raw CAS reads and exports for peers,
  * pulling missing subgraphs from untrusted HTTP CAS mirrors, `$publications` releases,
- * `chronolog-pkg/v1` package installs and `chronolog-drv/v1` derivations. Blob storage itself is
+ * `chronolog-pkg/v1` package installs and `chronolog-drv/v2` derivations. Blob storage itself is
  * `ApplicationContent` (content.ts); this module wires it to the log.
  */
 import { utf8 } from '@chronolog/canonical'
@@ -22,6 +22,7 @@ import { check } from '@chronolog/authority'
 import {
   createBytesStoreDerivationMemo,
   evaluateDerivation,
+  type DerivationSaltKeys,
   type DerivationEvalResult,
   type QuickJsSandbox,
   type WasiDerivationRunner,
@@ -269,7 +270,7 @@ export class SessionContent {
 
   /**
    * Evaluate (or retrieve from the local memo or a trusted `$builders` derivation mirror) a
-   * content-addressed `chronolog-drv/v1` derivation.
+   * content-addressed `chronolog-drv/v2` derivation.
    */
   async evaluateDerivation(
     drvRefOrHash: string,
@@ -281,6 +282,8 @@ export class SessionContent {
       readonly trustedBuilders?: readonly string[]
       readonly threshold?: number
       readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
+      /** Epoch keys that open salted private inputs (e.g. `(group, epoch) => session.epochKey(epoch, group)`). */
+      readonly saltKeys?: DerivationSaltKeys
     } = {},
   ): Promise<DerivationEvalResult & { readonly attestedBy?: readonly string[] }> {
     const cas = this.#o.cas
@@ -288,8 +291,10 @@ export class SessionContent {
     const drvHash = tryParseCasRef(drvRefOrHash) ?? drvRefOrHash
     const partition: CasPartition = options.partition ?? 'public'
     if (!options.skipMirror && partition === 'public') {
-      const buildersTopic = this.#o.topic('$builders') as { readonly builders?: readonly string[]; readonly threshold?: number } | null
-      const trustedBuilders = options.trustedBuilders ?? buildersTopic?.builders ?? []
+      const buildersTopic = this.#o.topic('$builders') as { readonly builders?: readonly string[]; readonly threshold?: number; readonly distrusted?: Readonly<Record<string, unknown>> } | null
+      // A builder the log sanctioned (`$builders.distrusted`) never vouches for an output again.
+      const sanctioned = buildersTopic?.distrusted ?? {}
+      const trustedBuilders = (options.trustedBuilders ?? buildersTopic?.builders ?? []).filter(pk => !Object.hasOwn(sanctioned, pk))
       const threshold = options.threshold ?? buildersTopic?.threshold ?? 1
       const mirrorUrls = options.mirrors ?? this.#o.casMirrors
       if (trustedBuilders.length > 0 && mirrorUrls.length > 0 && /^[0-9a-f]{64}$/u.test(drvHash)) {
@@ -301,8 +306,8 @@ export class SessionContent {
             const nodes = await client.fetchSubgraph(trusted.outputHash, { maxNodes: 512, maxBytes: 16 * 1024 * 1024 })
             if (nodes.length === 0) continue
             await cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })))
+            // Claim-trusted, not recomputed: never written to the recomputation memo.
             if (cas.hasSync(trusted.outputHash, 'public')) {
-              await memo.set(drvHash, trusted.outputHash)
               return {
                 drvHash,
                 drvRef: casRef(drvHash),
@@ -324,6 +329,7 @@ export class SessionContent {
       ...(options.partition === undefined ? {} : { partition: options.partition }),
       ...(options.skipMemo === undefined ? {} : { skipMemo: options.skipMemo }),
       ...(options.wasiRunners === undefined ? {} : { wasiRunners: options.wasiRunners }),
+      ...(options.saltKeys === undefined ? {} : { saltKeys: options.saltKeys }),
     })
   }
 }

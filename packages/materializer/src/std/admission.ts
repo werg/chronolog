@@ -578,6 +578,12 @@ function isParanoid(adm) {
  * whatever is stored while the attested policy is paranoid (a concurrent field-level merge can
  * never reopen trust under paranoid mode).
  */
+/** Carry the page trust policy (\`snapshotTrust\`) across a preset's normalization. */
+function keepTrustPolicy(state, cur) {
+  const mode = state && typeof state === 'object' ? state.snapshotTrust : undefined;
+  return SNAPSHOT_TRUST_MODES.includes(mode) && cur && typeof cur === 'object' ? { ...cur, snapshotTrust: mode } : cur;
+}
+
 function snapshotTrustOf(cur) {
   const adm = cur.admission;
   if (adm && typeof adm === 'object' && !Array.isArray(adm) && isParanoid(adm)) return 'none';
@@ -1113,6 +1119,9 @@ function emptyRoster(mode) {
  * - roster?(cur, members) -> roster field overrides (members: the sorted list)
  */
 export function defineAdmission(model) {
+  // \`snapshotTrust\` is the page half of the unified trust policy (which seals a \`trust\` client
+  // adopts without replay): every preset keeps it, whatever its own normalize() retains.
+  { const own = model.normalize; model = { ...model, normalize: state => keepTrustPolicy(state, own(state)) }; }
   const canOf = (cur, capability, actor, opts) => {
     const o = opts || {};
     const base = typeof model.can === 'function'

@@ -1,0 +1,127 @@
+# Derivations, claims, challenges and sanctions
+
+Chronolog has one model for every derived value: reducer packages built from source, page publications built from a source commit, state and control snapshots, and notary checkpoints. Each is a **derivation** (a pinned function applied to pinned inputs). A signer vouches for its result with a **claim**. Anyone who re-derives it can **challenge** the claim, and a dishonest signer is **sanctioned**. Verification stays optional: a client that trusts its page's policy uses claimed outputs and state without history and without recomputing anything.
+
+## Contents
+
+- [Derivation nodes](#derivation-nodes)
+- [Salted private inputs](#salted-private-inputs)
+- [Claims](#claims)
+- [Where derivations appear](#where-derivations-appear)
+- [Verification policy](#verification-policy)
+- [Challenges](#challenges)
+- [Sanctions](#sanctions)
+- [Non-reproducible derivations](#non-reproducible-derivations)
+- [Design notes and trade-offs](#design-notes-and-trade-offs)
+
+## Derivation nodes
+
+A `chronolog-drv/v2` node is canonical CBOR in the CAS:
+
+| Field | Meaning |
+|---|---|
+| `fn` | The pinned function (`cas:sha256-…`): a builder package, a WASI module, the replay engine descriptor, or an identifier of an external tool. |
+| `profile` | How `fn` runs: `quickjs-inline`, `wasi-cas-v1`, `chronolog-replay-v1`, or `external` (not runnable by Chronolog). |
+| `inputs` | `[{ name, ref }]` for public inputs, `[{ name, salted, sealed, group, epoch }]` for private ones, sorted by unique `name`. |
+| `params` | Canonical JSON parameters. |
+| `limits` | `maxMemoryBytes`, `maxFuel`. |
+| `verifiable` | `false` for an `external` build, `true` otherwise. |
+
+`evaluateDerivation()` runs a node deterministically (CAS to CAS) and memoizes `drvHash -> outputHash` only for complete recomputations. `derivationInputRefs(node)` and `derivationInput(node, name)` read public inputs.
+
+## Salted private inputs
+
+A node in the public partition (served by mirrors, readable by the blind host) must never confirm a guess about private content: the plain hash of a private tree is computable by anyone who guesses its bytes. So a private input is stored salted:
+
+- `salt = HKDF-SHA256(epochKey, info = "chronolog/drv-salt/v1:<group>:<epoch>")`
+- `salted = sha256(salt ‖ hash)`
+- `sealed = AES-256-GCM(HKDF(epochKey, "chronolog/drv-seal/v1:<group>:<epoch>"), nonce = salted[0..12], hash)`
+
+The node records the key group and epoch. A member opens the input with that epoch key (`openSaltedDerivationInput`, or `evaluateDerivation({ saltKeys })`) and the opening is checked against `salted`. With the key chain, members reach old epochs' keys, so old nodes stay openable. The host and the public see only `salted`, which is not a CAS link. The seal is deterministic (synthetic IV), so every member who salts the same input builds the same node bytes and the same `drvRef`.
+
+Salting is the default: `putDerivationNode(cas, node, 'public')` rejects an unsalted input that the store holds only in the private partition (`DRV_PRIVATE_INPUT_UNSALTED`). Build input lists with `derivationInputs([{ name, ref, private: { group, epoch, epochKey } }, …])`. Public inputs stay unsalted. A node stored in the encrypted partition (for example the replay derivation of a private log's state) is sealed as a whole and does not salt its inputs.
+
+## Claims
+
+A claim is one signed statement `{ drvRef, outputRef, signer, kind }` in the envelope `chronolog-attestation/v1` (`signClaim`, `verifyClaim`, `claimId`). Kinds:
+
+| Kind | Derivation | Output |
+|---|---|---|
+| `build` | A reducer or library package built from source | `chronolog-pkg/v1` |
+| `publication` | A page release built from the source commit's tree | `chronolog-tree/v1` |
+| `state` / `control` | A state or control snapshot (`chronolog-replay-v1`) | `chronolog-replay-output/v2` (state root, history digest) |
+| `checkpoint` | A notary or quorum history checkpoint (`context` holds the checkpoint payload) | as `state` |
+| `audit` | A verdict (`approved` / `revoked`) on an output, optionally naming the derivation reviewed | n/a |
+
+Build receipts, audit receipts and checkpoint signatures are all claims: there is one signer, one verifier and one id (`sha256("chronolog/claim-id/v1:" ‖ signer ‖ ":" ‖ message)`, the same in TypeScript and in `chronolog/builders`). Mirrors serve derivation claims under `/derivations/:drvHash` and audits under `/audits/:outputHash`. Trusted signers that contradict each other make `resolveTrustedBuildOutput` return no output, so the caller re-derives.
+
+## Where derivations appear
+
+- **`$reducers`:** a binding references `{ module (the outputRef), derivation? }`. The package itself carries no provenance. Under `chronolog/builders:attestedReducers`, build claims must name the binding's derivation.
+- **`$publications`:** a release built from source carries `treeRoot` (the outputRef), `derivation` and a `publication` claim signed by the publisher or a `$builders` builder. `putPublicationDerivation()` builds the node: the input is the source commit tree, salted when the source is private. `publicationProvenance()` signs the claim.
+- **State and control snapshots:** replay derivations are incremental. Their inputs are the previous checkpoint (`base`, an exact prior computation) plus the delta (`operations`), with the cumulative `history`, `genesis`, admission `context` and pinned `resources` (the reducer packages and state pages the replay reads). Re-deriving a challenged step re-runs only that step. A bundle sealed by its `sealer` is a `state` or `control` claim.
+- **Notary checkpoints:** a `checkpoint` claim whose `context` is the checkpoint payload (`signAdmissionCheckpoint`). `$admission` verifies it as history-admission evidence.
+
+## Verification policy
+
+Every client picks a mode (`createApplicationSession({ derivationVerification })`, `session.derivations`, `new ClaimVerifier({ mode })`):
+
+| Mode | Behaviour |
+|---|---|
+| `trust` (default) | Use any claim or seal the page's policy authorizes, with zero recomputation. Recompute only when no authorized claim exists. |
+| `sample` | Like `trust`, but re-derive a `sampleRate` fraction (default 0.1) and every challenged or contradicted claim. |
+| `full` | Re-derive everything. Every foreign snapshot bundle, even an administrator's, is adopted only provisionally and replayed. |
+
+The page's half of the policy is `$admission.snapshotTrust` (`verify` / `administrators` / `none`), which every admission preset keeps. It says which seals a `trust` client adopts without replay. A client always serves reads from the adopted state at once; verification runs off the fast path.
+
+How a client accepted an output is one vocabulary (`ClaimVerification`, also `ReplayCheckpointBase.verification`): `replayed` (recomputed here), `admitted` (an authorized claim, admission evidence, or a seal by this device), or `administrator-trusted` (a current administrator's seal under `snapshotTrust: 'administrators'`).
+
+**On a mismatch a client uses its own recomputed output, never the claimed one.** It distrusts the signer locally (`session.derivations.locallyDistrusted`), and it can publish a challenge (`ClaimVerifier.challengeFor(mismatch, me)`). A snapshot that replay disproves is discarded, reported in `session.snapshotRejections`, and its sealer is distrusted. From then on that sealer's bundles are only provisional.
+
+## Challenges
+
+A challenge is a signed control op on `$builders`:
+
+```ts
+{ action: 'challenge', drvRef, claimedOutput, recomputedOutput, challenger, claim }
+```
+
+The op's author is the challenger, and `claim` is the full signed claim as evidence. The reducer checks the claim's signature and consistency, and it never re-derives anything itself. One challenge exists per claim, and each challenger may hold at most `maxOpenChallenges` (default 8) open.
+
+**Resolution is objective and quorum-confirmed.** Eligible verifiers re-derive outside consensus and relay their own signed claims on the same `drvRef`:
+
+```ts
+{ action: 'attest', challenge: claimId, claims: [SignedClaim, …] }
+```
+
+Anyone may relay these claims, because each one carries its verifier's signature. Builders, auditors, `verifiers` and administrators are eligible. The claim's signer, the challenger and any distrusted key are not. The first output that `quorum` (minimum 2) distinct verifiers agree on resolves the challenge:
+
+- `claim-refuted`: the challenger was right, and the claim's signer is sanctioned;
+- `claim-upheld`: the challenge was false, and the challenger is sanctioned;
+- `both-refuted`: the quorum found a third output, and both parties are sanctioned.
+
+A verifier who voted for a different output is sanctioned as well. Every replica folds the same ops in canonical order, so all peers agree once they hold the refutation and its evidence.
+
+**Evidence for re-derivation.** A verifier needs the derivation's inputs. For builds and publications these are CAS trees from peers or mirrors (`GET /cas/sha256-<hash>?subgraph=1`). For a snapshot step they are the step's `operations`, `history` and `base`. Recent operations come from peers over sync. Folded or old operations come from a history archive (the host's cold archive or any peer that retained them). This is the slow path, and only verifiers take it.
+
+## Sanctions
+
+The sanction policy lives in `$builders`: `sanctions.onRefuted` and `sanctions.onFalseChallenge`, each `'distrust'` (default) or `'revoke-role'`.
+
+- A sanctioned key is recorded in `$builders.distrusted` and emitted as `$builders.sanctioned`. Its future claims are ignored on the page: by `attestedReducers` (build and audit claims), by `$publications` (as publisher or claim signer), by challenges and votes, by `session.evaluateDerivation()`'s mirror shortcut, and by every client's `session.derivations`.
+- Snapshots and checkpoints sealed or signed by a distrusted key lose trust: clients adopt them only provisionally and replay them.
+- `revoke-role` also removes the key from `builders`, `auditors` and `verifiers`.
+- A refuted host notary (`kind: 'checkpoint'`) is distrusted like any signer. `session.derivations.sanctions()` lists it with its kind so owner UIs can surface it.
+- Administrators can lift a sanction with `{ action: 'pardon', signer }`.
+
+## Non-reproducible derivations
+
+A build by a tool Chronolog cannot pin or re-run (a host bundler; `packReducers` uses esbuild on the host) is `profile: 'external'`, `verifiable: false`. `evaluateDerivation` refuses it (`DerivationNotVerifiableError`), so verifiers accept it only on an authorized claim. Policy can require verifiable builds: `$builders.requireVerifiable = { reducers, publications }`. In consensus, the reducer checks the node's canonical bytes (`verifiable` is always the node's last key, so a valid node ends with `verifiable: true`). It does this without decoding the whole node.
+
+## Design notes and trade-offs
+
+- **Why the reducer never re-derives.** Running a build or a snapshot step inside consensus would cost unbounded fuel. It would also make every peer, including the blind host, fetch every input before it could fold the op. Instead the reducer checks signatures and counts independent recomputations. Re-derivation is objective (pinned `fn`, pinned inputs), so any honest verifier reproduces the same output.
+- **No single party flips state.** The quorum is at least 2 and excludes both parties, and one administrator vote counts as one vote. Until the quorum lands, a challenge changes nothing on-log. A `sample` client still re-derives a challenged claim, and a `trust` client keeps the fast path: a lone false challenger cannot degrade it.
+- **Local before global.** Each client acts on its own recomputation at once (it uses its own output and distrusts the signer locally). The on-log sanction comes later and applies to everyone.
+- **Rejected alternatives.** Administrator-only confirmation lets one key flip a verdict. In-consensus re-derivation for small derivations would split the fuel and dependency model into two cases. Timeouts that settle unanswered challenges are not objective.
+- **Governance stays trusted.** Administrators choose who may verify. A compromised administrator quorum can appoint colluding verifiers. That risk is the same as for any `$builders` or `$admission` change.

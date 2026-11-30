@@ -166,12 +166,12 @@ describe('@chronolog/pack — determinism linter, npm tarball ingester, lockfile
         })
         const rawTsHash = await session.cas.put(utf8('export function add(a: number, b: number): number { return a + b; }'), [], 'public')
         const drv = await putDerivationNode(session.cas, {
-          format: 'chronolog-drv/v1',
+          format: 'chronolog-drv/v2',
           profile: 'quickjs-inline',
-          builder: inlineBuilder.ref,
-          inputs: { src: casRef(rawTsHash) },
-          args: {},
-          limits: { maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 100_000 },
+          fn: inlineBuilder.ref,
+          inputs: [{ name: 'src', ref: casRef(rawTsHash) }],
+          params: {},
+          limits: { maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 100_000 }, verifiable: true,
         })
         const derived = await session.evaluateDerivation(drv.ref)
         expect(derived.fromCache).toBe(false)

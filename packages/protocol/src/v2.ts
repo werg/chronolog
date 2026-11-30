@@ -145,6 +145,12 @@ export interface TopicBinding {
    * module); otherwise the binding runs metered at the inherited budget.
    */
   readonly fuel?: FuelPolicy
+  /**
+   * Provenance: the `chronolog-drv/v2` derivation (`cas:sha256-…`) that built the bound module, so
+   * the binding references `{ outputRef: module, derivation }`. Claims about it are checked and
+   * challengeable through `$builders`; it never changes how the binding executes.
+   */
+  readonly derivation?: string
 }
 
 /** Version of the `$reducers` fuel-policy schema (`fuelPolicy`, `unmetered`, bindings' `fuel`, `quarantined`). */
@@ -488,7 +494,10 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
     protocolInvariant(rawBinding !== null && typeof rawBinding === 'object' && !Array.isArray(rawBinding), 'SCHEMA_INVALID', `Invalid topic binding: ${topicName}`)
     const b = rawBinding as Record<string, JsonValue>
     for (const k of Object.keys(b)) {
-      protocolInvariant(k === 'module' || k === 'export' || k === 'config' || k === 'group' || k === 'fuel', 'SCHEMA_INVALID', `Unknown topic binding key ${k} for ${topicName}`)
+      protocolInvariant(k === 'module' || k === 'export' || k === 'config' || k === 'group' || k === 'fuel' || k === 'derivation', 'SCHEMA_INVALID', `Unknown topic binding key ${k} for ${topicName}`)
+    }
+    if (b.derivation !== undefined) {
+      protocolInvariant(typeof b.derivation === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(b.derivation), 'SCHEMA_INVALID', `Invalid derivation for ${topicName}`)
     }
     protocolInvariant(
       typeof b.module === 'string' && (Object.hasOwn(imports, b.module) || /^cas:sha256-[0-9a-f]{64}$/u.test(b.module)),
@@ -509,6 +518,7 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
       ...(b.config === undefined ? {} : { config: b.config }),
       ...(b.group === undefined ? {} : { group: b.group }),
       ...(fuel === undefined ? {} : { fuel }),
+      ...(b.derivation === undefined ? {} : { derivation: b.derivation }),
     })
   }
   return {

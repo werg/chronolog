@@ -1,5 +1,5 @@
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { canonicalComputationAttestationMessage, canonicalEventPayload, canonicalJson, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, HOST_PASS_CAPABILITIES, signComputationAttestation, verifyEd25519, type ComputationResult, type JsonValue } from '@chronolog/protocol'
+import { canonicalClaimMessage, canonicalEventPayload, canonicalJson, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, HOST_PASS_CAPABILITIES, signClaim, verifyEd25519, type ComputationResult, type JsonValue } from '@chronolog/protocol'
 import { hex, recordDigest, signRecord, verifyRecord, type Signed, type SigningIdentity } from './codec.js'
 
 export interface AdmissionInclusion {
@@ -126,7 +126,7 @@ export function canonicalAdmissionCheckpointMessage(payload: AdmissionCheckpoint
   hex(payload.logId)
   hex(payload.stateRoot)
   hex(payload.historyDigest)
-  return canonicalComputationAttestationMessage({
+  return canonicalClaimMessage({
     format: 'chronolog-attestation/v1', kind: 'checkpoint',
     ...payload.derivation, context: checkpointPayloadToJson(payload),
   })
@@ -138,7 +138,7 @@ export async function signAdmissionCheckpoint(
   signer: SigningIdentity,
 ): Promise<{ readonly signer: string; readonly signature: string }> {
   canonicalAdmissionCheckpointMessage(payload)
-  const signed = await signComputationAttestation({
+  const signed = await signClaim({
     kind: 'checkpoint', ...payload.derivation, context: checkpointPayloadToJson(payload),
   }, signer.publicKey, signer.privateKey)
   return { signer: signed.signer, signature: signed.signature }

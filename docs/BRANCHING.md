@@ -36,7 +36,7 @@ Every branch pins `sourceHistoryRef`, the exact manifest used by its mandatory `
 
 ## A checkpoint is a replay derivation
 
-Builds and checkpoints use one content-addressed computation model: a `chronolog-drv/v1` names a builder, exact inputs, arguments and execution limits; its output is another CAS object. A state checkpoint uses the `chronolog-replay-v1` profile and a hash-pinned Chronolog replay-engine descriptor as its builder.
+Builds and checkpoints use one content-addressed computation model: a `chronolog-drv/v2` names a pinned function, exact inputs, parameters and execution limits; its output is another CAS object. A state checkpoint uses the `chronolog-replay-v1` profile and a hash-pinned Chronolog replay-engine descriptor as its builder.
 
 The replay derivation's named inputs make the claimed computation inspectable and reproducible:
 
