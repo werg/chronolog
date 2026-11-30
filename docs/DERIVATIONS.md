@@ -2,6 +2,18 @@
 
 Chronolog has one model for every derived value: reducer packages built from source, page publications built from a source commit, state and control snapshots, and notary checkpoints. Each is a **derivation** (a pinned function applied to pinned inputs). A signer vouches for its result with a **claim**. Anyone who re-derives it can **challenge** the claim, and a dishonest signer is **sanctioned**. Verification stays optional: a client that trusts its page's policy uses claimed outputs and state without history and without recomputing anything.
 
+## The model in brief
+
+1. **Derivation.** A `chronolog-drv/v2` node names a pinned `fn`, pinned inputs (private ones salted), params and limits. `profile` says how to re-run it: `quickjs-inline`, `wasi-cas-v1` (including the pinned esbuild-wasm packer), `chronolog-replay-v1` (snapshots and checkpoints), or `external` (not re-runnable, so `verifiable: false`).
+2. **Claim.** A signer vouches `{ kind, drvRef, outputRef, runtime, steps? }` with an Ed25519 signature. Sealed snapshots carry their sealer's claim in the bundle header.
+3. **Use.** Clients choose `trust`, `sample` or `full`. A trust client uses authorized claims and state without history, with no recomputation on the fast path. A cautious client re-derives, and its own output wins.
+4. **Replay derivations step from state.** They step from a previous computation (`base`) or from an accepted state without history (`state`), replaying only later ops. Coverage has one format: a history v3 root or a `chronolog-coverage/v1` blob.
+5. **Challenge.** Anyone who re-derives a different output can dispute the claim in `$builders` in one of two ways:
+   - **Proof:** a replay claim with `steps` is settled by one non-interactive step proof, which the kernel verifies before the reducer runs.
+   - **Quorum:** any other claim is settled by at least two independent verifiers, excluding both parties.
+6. **Sanction.** Whoever the verdict shows wrong is distrusted or loses roles. Sanctions are reversible state.
+7. **Reopen.** No verdict is final. New verifiers, versions, evidence or proofs reopen it, and a reversal swaps the sanctions. A known-bug `fault` declaration pardons everyone a verdict sanctioned and forces re-derivation of everything that used the buggy function.
+
 ## Contents
 
 - [Derivation nodes](#derivation-nodes)
@@ -158,8 +170,13 @@ A quorum is a fallback. A replay claim can also be proven wrong by anyone, witho
 
 ## Design notes and trade-offs
 
-- **Why the reducer never re-derives.** Running a build or a snapshot step inside consensus would cost unbounded fuel. It would also make every peer, including the blind host, fetch every input before it could fold the op. Instead the reducer checks signatures and counts independent recomputations. Re-derivation is objective (pinned `fn`, pinned inputs), so any honest verifier reproduces the same output.
+- **Why consensus verifies at most one step.** Re-running a whole build or snapshot inside consensus would cost unbounded fuel, and every peer, including the blind host, would have to fetch every input before folding the op. A step proof reduces any dispute about a replay claim to one bounded step: two leaves, the pre-state and at most 4,096 ops, budgeted by `$reducers.verifierFuel`. Everything else is settled by signatures and independent recomputation, which is objective because `fn` and inputs are pinned.
+- **Why private logs use the quorum.** `$builders` is a control topic, which the blind host replays too. On a private log the host cannot read the private derivation inputs, so it could not reproduce an in-kernel verdict, and replicas would diverge. The kernel therefore answers `private_log_unsupported`, and private-log claims are settled by quorum.
+- **Why there are no deadlines.** A step proof needs no answer from the claimer, so nothing waits on a timeout. Author time is self-asserted and could be backdated anyway. An open quorum challenge simply stays open, and every verdict can be reopened.
 - **No single party flips state.** The quorum is at least 2 and excludes both parties, and one administrator vote counts as one vote. Until the quorum lands, a challenge changes nothing on-log. A `sample` client still re-derives a challenged claim, and a `trust` client keeps the fast path: a lone false challenger cannot degrade it.
 - **Local before global.** Each client acts on its own recomputation at once (it uses its own output and distrusts the signer locally). The on-log sanction comes later and applies to everyone.
 - **Rejected alternatives.** Administrator-only confirmation lets one key flip a verdict. In-consensus re-derivation for small derivations would split the fuel and dependency model into two cases. Timeouts that settle unanswered challenges are not objective.
+- **Future work: proofs for builds.** Build claims (`wasi-cas-v1`, including the pinned packer) are settled by quorum plus reopen. Builds are made by builders and administrators, and cautious clients re-derive them locally. Two options would bring step proofs to builds:
+  - **Per-module derivation chains:** one drv per bundled module or chunk, so a dispute re-runs one module in consensus.
+  - **WASM execution checkpoints:** a Merkle root over linear memory and machine state every K instructions, with one-step re-execution. This is general but a large job.
 - **Governance stays trusted.** Administrators choose who may verify. A compromised administrator quorum can appoint colluding verifiers. That risk is the same as for any `$builders` or `$admission` change.
