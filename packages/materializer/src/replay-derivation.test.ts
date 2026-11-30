@@ -93,6 +93,10 @@ describe('checkpoint replay derivations', () => {
       genesis: f.genesis, cas: thin, inputs: [ops[5]!], signedOperation, base: { computation: stepped.derivation, verification: 'replayed' },
     })
     expect(chained.snapshot.stateRoot).toBe(full.snapshot.stateRoot)
+    // The chained step carries the state forward next to its base: coverage is read in one hop.
+    const chainedDrv = decodeDerivationNode((await thin.get(parseCasRef(chained.derivation.drvRef)))!.bytes)
+    expect(derivationInput(chainedDrv, 'state')).toBe(derivationInput(drv, 'state'))
+    expect(derivationInput(chainedDrv, 'base')).toBeDefined()
     // An op the accepted state already covers is never applied twice.
     const again = await createReplayCheckpoint({
       genesis: f.genesis, cas: thin, inputs: [ops[1]!], signedOperation: f.signedOperation, base: { computation: chained.derivation, verification: 'replayed' },
