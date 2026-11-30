@@ -110,7 +110,6 @@ export interface WireSandboxOptions {
   readonly sqlite: boolean
   readonly watchdogMs?: number
   readonly unmeteredWatchdogMs?: number
-  readonly nativeJets?: 'on' | 'off' | 'shadow'
   readonly vmImages?: boolean
 }
 
@@ -419,7 +418,6 @@ function wireOptions(options: QuickJsSandboxOptions): WireSandboxOptions {
     sqlite: options.sqliteDriver !== undefined,
     ...(options.watchdogMs === undefined ? {} : { watchdogMs: options.watchdogMs }),
     ...(options.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: options.unmeteredWatchdogMs }),
-    ...(options.nativeJets === undefined ? {} : { nativeJets: options.nativeJets }),
     ...(options.vmImages === undefined ? {} : { vmImages: options.vmImages }),
   }
 }

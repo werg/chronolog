@@ -47,6 +47,7 @@ import {
   envelopeMailboxSigningBytes,
   isControlTopic,
   normalizeJsonValue,
+  selfIdentifiedGroupOf,
   type EncryptedOperationEnvelope,
   type JsonValue,
   type TopicUpdate,
@@ -364,7 +365,7 @@ export class KeyGroups {
 
   /** Key group a topic is bound to (`$reducers.topics[t].group`; `default` when unbound). */
   topicGroup(topic: string, kernel: TopicKernel = this.#o.kernel()): string {
-    return this.groupBindings(kernel).get(topic) ?? DEFAULT_KEY_GROUP
+    return this.groupBindings(kernel).get(topic) ?? selfIdentifiedGroupOf(topic) ?? DEFAULT_KEY_GROUP
   }
 
   /** Topic -> non-default key group bindings (memoized per `$reducers` hash). */

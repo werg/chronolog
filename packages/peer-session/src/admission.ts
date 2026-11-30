@@ -24,7 +24,6 @@ import {
 import { putCoverage, readCheckpointCoverage, readReplayCheckpoint, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
 import { compareInputs, inputOrder } from './session-model.js'
 import type { BytesStore } from '@chronolog/records'
-import { DEFAULT_KEY_GROUP } from './key-store.js'
 import { opFields } from './key-groups.js'
 import type { ApplicationOperation, ApplicationSubmission } from './operation.js'
 import type {
@@ -262,35 +261,40 @@ export async function submitSeals(deps: {
   readonly paths?: readonly { readonly topic: string; readonly path: string; readonly mode?: 'frozen' | 'append-only'; readonly allowMutableReducer?: boolean }[]
 } & OpOptions): Promise<ApplicationOperation> {
   const at = options.authorTimestampMs === undefined ? {} : { authorTimestampMs: options.authorTimestampMs }
+  const publicBoundTopics = (deps.kernel.topic('$reducers') as { readonly topics?: Record<string, unknown> } | null)?.topics ?? {}
   const publicPaths = (options.paths ?? []).filter(p => !deps.privateLog || isControlTopic(p.topic))
   const privatePaths = (options.paths ?? []).filter(p => deps.privateLog && !isControlTopic(p.topic))
-  const reducers = [...new Set([...(options.reducers ?? []), ...privatePaths.filter(p => p.allowMutableReducer !== true).map(p => p.topic)])]
-  const byGroup = new Map<string, typeof privatePaths[number][]>()
+  const allReducers = [...new Set([...(options.reducers ?? []), ...privatePaths.filter(p => p.allowMutableReducer !== true).map(p => p.topic)])]
+  const publicReducers: string[] = []
+  const privateReducersByGroup = new Map<string, string[]>()
+  for (const topic of allReducers) {
+    // On private logs, a topic bound privately (not in public `$reducers.topics`) seals its reducer
+    // inside `chronolog.seals.<group>` so its name never leaks into public `$seals`.
+    if (deps.privateLog && !isControlTopic(topic) && !Object.hasOwn(publicBoundTopics, topic)) {
+      const group = deps.topicGroup(topic)
+      privateReducersByGroup.set(group, [...(privateReducersByGroup.get(group) ?? []), topic])
+    } else {
+      publicReducers.push(topic)
+    }
+  }
+  const pathsByGroup = new Map<string, typeof privatePaths[number][]>()
   for (const p of privatePaths) {
     const group = deps.topicGroup(p.topic)
-    byGroup.set(group, [...(byGroup.get(group) ?? []), p])
+    pathsByGroup.set(group, [...(pathsByGroup.get(group) ?? []), p])
   }
+  const allPrivateGroups = [...new Set([...pathsByGroup.keys(), ...privateReducersByGroup.keys()])].sort()
   const publicUpdates: TopicUpdate[] = []
   // An empty request still goes to `$seals`, whose reducer rejects it (`invalid_seal`).
-  if (reducers.length > 0 || publicPaths.length > 0 || byGroup.size === 0) {
+  if (publicReducers.length > 0 || publicPaths.length > 0 || allPrivateGroups.length === 0) {
     publicUpdates.push({
       topic: '$seals',
       input: {
         action: 'seal',
-        ...(reducers.length === 0 ? {} : { reducers }),
+        ...(publicReducers.length === 0 ? {} : { reducers: publicReducers }),
         ...(publicPaths.length === 0 ? {} : { paths: publicPaths as unknown as JsonValue }),
       },
     })
   }
-  const bound = (deps.kernel.topic('$reducers') as { readonly topics?: Record<string, unknown> } | null)?.topics ?? {}
-  const bindings: Record<string, JsonValue> = {}
-  for (const group of byGroup.keys()) {
-    const topic = privateSealsTopic(group)
-    if (!Object.hasOwn(bound, topic)) {
-      bindings[topic] = { module: 'chronolog/seals', export: 'privateSeals', ...(group === DEFAULT_KEY_GROUP ? {} : { group }) }
-    }
-  }
-  if (Object.keys(bindings).length > 0) publicUpdates.push({ topic: '$reducers', input: { topics: bindings } })
   let last: ApplicationOperation | null = null
   if (publicUpdates.length > 0) {
     last = await deps.submit({
@@ -300,16 +304,22 @@ export async function submitSeals(deps: {
       ...at,
       updates: publicUpdates,
     })
-    if (byGroup.size > 0) check((await last.materialized()).outcome === 'accepted', 'SEAL_REDUCER_PIN_REJECTED')
+    if (allPrivateGroups.length > 0) check((await last.materialized()).outcome === 'accepted', 'SEAL_REDUCER_PIN_REJECTED')
   }
-  for (const [group, paths] of [...byGroup].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+  for (const group of allPrivateGroups) {
+    const paths = pathsByGroup.get(group) ?? []
+    const reducers = privateReducersByGroup.get(group) ?? []
     last = await deps.submit({
       awaitMaterialized: true,
       ...(options.operationId === undefined ? {} : { operationId: `${options.operationId}:${group}` }),
       ...at,
       updates: [{
         topic: privateSealsTopic(group),
-        input: { action: 'seal', paths: paths.map(p => ({ topic: p.topic, path: p.path, ...(p.mode === undefined ? {} : { mode: p.mode }) })) as unknown as JsonValue },
+        input: {
+          action: 'seal',
+          ...(reducers.length === 0 ? {} : { reducers }),
+          ...(paths.length === 0 ? {} : { paths: paths.map(p => ({ topic: p.topic, path: p.path, ...(p.mode === undefined ? {} : { mode: p.mode }) })) as unknown as JsonValue }),
+        },
       }],
     })
   }

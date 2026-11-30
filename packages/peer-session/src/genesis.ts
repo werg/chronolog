@@ -149,7 +149,7 @@ export interface LogTopicSeed {
  * Fuel defaults for a new log (`CreateLogGenesisOptions.fuel`):
  * - `'metered'` (the default): every binding inherits genesis `limits.maxFuel`;
  * - `'trusted'`: the standard control bindings (`$admission`, `$keys`, `$reducers`, `$seals`,
- *   `$publications`, `$mounts`, `$builders`) run unmetered (as native jets where one exists), every
+ *   `$publications`, `$mounts`, `$builders`) run unmetered in QuickJS-NG (warm images), every
  *   module and package this genesis pins (`imports`, `privateImports`, `packages`, `bundle`) is put
  *   on `$reducers.unmetered`, and application topics bound to them run unmetered; any other code
  *   (added later, or referenced by a direct hash) stays metered. Unmetered code keeps the
@@ -552,8 +552,7 @@ function fuelDefaultsOf(fuel: GenesisFuelDefaults | undefined): { readonly contr
 
 /**
  * Test knob: `CHRONOLOG_GENESIS_FUEL=trusted` makes `'trusted'` the default of every genesis that
- * sets no `fuel`, so a whole suite can run its std calls as native jets (together with
- * `CHRONOLOG_NATIVE_JETS=shadow`, a full-suite differential against QuickJS).
+ * sets no `fuel`.
  */
 function fuelDefaultFromEnv(): GenesisFuelDefaults | undefined {
   const raw = (globalThis as { readonly process?: { readonly env?: Record<string, string | undefined> } }).process?.env?.CHRONOLOG_GENESIS_FUEL

@@ -11,6 +11,7 @@ import {
   type CborValue,
 } from '@chronolog/canonical'
 import {
+  assertValidPrivateReducersConfig,
   assertValidReducersConfig,
   canonicalJson,
   checkSealsMonotonicity,
@@ -27,7 +28,14 @@ import {
   isControlTopic,
   normalizeJsonValue,
   normalizeSealsState,
+  PRIVATE_PUBLICATIONS_PREFIX,
+  PRIVATE_REDUCERS_PREFIX,
   PRIVATE_SEALS_PREFIX,
+  privatePublicationsTopic,
+  privateReducersGroupOf,
+  privateReducersTopic,
+  privateSealsTopic,
+  selfIdentifiedGroupOf,
   operationIdDigest,
   ProtocolError,
   type ExecutionState,
@@ -43,9 +51,11 @@ import {
 } from '@chronolog/protocol'
 import {
   computeCasHash,
+  decodeCasNode,
   decodeDerivationNode,
   decodePackageNode,
   decodeVerifyResultNode,
+  hashCasNode,
   isSaltedDerivationInput,
   parseCasRef,
   readBlobDag,
@@ -79,7 +89,7 @@ import {
 import { HistoryInclusionError, readCheckpointCoverage, replayHistoryResourceHashes, resolveHistoryInclusion, type ReplayHistoryEntry, type ResolvedHistoryNode } from './history.js'
 import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
 import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
-import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
+import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES, admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
 import { ReducerStuckError, UNMETERED_FUEL } from './wasm-sandbox.js'
 import { decodeOutcomePage, encodeOutcomePage, validRetainedRoots, type EmittedKernelEvent, type KernelMaterializedCache, type KernelOperationOutcome } from './materialized-cache.js'
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
@@ -324,9 +334,177 @@ function groupBindingsOf(reducersRaw: JsonValue | undefined): ReadonlyMap<string
   return out
 }
 
-/** Key group whose encrypted ops alone may write `topic` (from `$reducers`; `default` when unbound). */
+/** Key group whose encrypted ops alone may write `topic` (from `$reducers`, self-identifying prefix, or `'default'`). */
 function groupOfTopic(topics: Readonly<Record<string, JsonValue>>, topic: string): string {
-  return groupBindingsOf(topics.$reducers).get(topic) ?? DEFAULT_GROUP
+  return groupBindingsOf(topics.$reducers).get(topic) ?? selfIdentifiedGroupOf(topic) ?? DEFAULT_GROUP
+}
+
+function extractReducerCasHashes(topics: Readonly<Record<string, JsonValue>>, out: Set<string>): void {
+  if (topics.$reducers !== undefined) extractCasHashes(topics.$reducers, out)
+  for (const [name, value] of Object.entries(topics)) {
+    if (name.startsWith(PRIVATE_REDUCERS_PREFIX) && value !== undefined) extractCasHashes(value, out)
+  }
+}
+
+/**
+ * Resolve the effective `ReducersConfig` for an operation or query in `group` (`null` for public
+ * control ops). On private logs, encrypted partitions merge public `$reducers` with the group's
+ * encrypted `chronolog.reducers.<group>` topic and provide implicit bindings for
+ * `chronolog.reducers.<group>` and `chronolog.seals.<group>` so private topics never leak into
+ * public `$reducers`.
+ */
+function effectiveReducersConfigOf(
+  topics: Readonly<Record<string, JsonValue>>,
+  group: string | null,
+  privateLog: boolean,
+): ReducersConfig {
+  const pub = reducersConfigOf(topics.$reducers)
+  if (!privateLog || group === null) return pub
+  const privTopic = privateReducersTopic(group)
+  const sealsTopic = privateSealsTopic(group)
+  const pubsTopic = privatePublicationsTopic(group)
+  const privRaw = Object.hasOwn(topics, privTopic) ? topics[privTopic] : undefined
+  const priv = privRaw !== undefined && privRaw !== null
+    ? assertValidPrivateReducersConfig(privRaw, pub.imports, group)
+    : null
+  const mergedImports: Record<string, string> = priv !== null ? { ...pub.imports, ...priv.imports } : { ...pub.imports }
+  const mergedTopics: Record<string, TopicBindingConfig> = { ...pub.topics }
+  if (priv !== null) {
+    for (const [name, binding] of Object.entries(priv.topics)) {
+      if (!Object.hasOwn(pub.topics, name)) mergedTopics[name] = binding
+    }
+  }
+  if (!Object.hasOwn(mergedTopics, privTopic) && Object.hasOwn(pub.imports, 'chronolog/admission')) {
+    mergedTopics[privTopic] = {
+      module: 'chronolog/admission',
+      export: 'privateReducers',
+      ...(group === DEFAULT_GROUP ? {} : { group }),
+    }
+  }
+  if (!Object.hasOwn(mergedTopics, sealsTopic) && Object.hasOwn(pub.imports, 'chronolog/seals')) {
+    mergedTopics[sealsTopic] = {
+      module: 'chronolog/seals',
+      export: 'privateSeals',
+      ...(group === DEFAULT_GROUP ? {} : { group }),
+    }
+  }
+  if (!Object.hasOwn(mergedTopics, pubsTopic) && Object.hasOwn(pub.imports, 'chronolog/publications')) {
+    mergedTopics[pubsTopic] = {
+      module: 'chronolog/publications',
+      export: 'privatePublications',
+      ...(group === DEFAULT_GROUP ? {} : { group }),
+    }
+  }
+  const unmetered = priv?.unmetered !== undefined
+    ? [...new Set([...(pub.unmetered ?? []), ...priv.unmetered])].sort()
+    : pub.unmetered
+  const quarantined = priv?.quarantined !== undefined
+    ? [...new Set([...(pub.quarantined ?? []), ...priv.quarantined])].sort()
+    : pub.quarantined
+  return {
+    runtime: pub.runtime,
+    imports: mergedImports,
+    topics: mergedTopics,
+    ...(pub.fuelPolicy !== undefined || priv?.fuelPolicy !== undefined ? { fuelPolicy: priv?.fuelPolicy ?? pub.fuelPolicy! } : {}),
+    ...(unmetered !== undefined && unmetered.length > 0 ? { unmetered } : {}),
+    ...(quarantined !== undefined && quarantined.length > 0 ? { quarantined } : {}),
+    ...(pub.verifierFuel !== undefined ? { verifierFuel: pub.verifierFuel } : {}),
+  }
+}
+
+interface VerifiedPrivateCasNode {
+  readonly hash: string
+  readonly bytes: Uint8Array
+  readonly links: readonly string[]
+  readonly encoded?: boolean
+}
+
+const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/u
+function decodeStrictBase64(value: string): Uint8Array | null {
+  if (value.length % 4 !== 0 || !BASE64_RE.test(value)) return null
+  try {
+    const bin = atob(value)
+    const out = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+    return out
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Verify inline private reducer code carried inside an encrypted `chronolog.reducers.<group>` op:
+ * - `modules`: `{ "cas:sha256-<hex>": "<utf8 source>" }`
+ * - `casNodes`: `[{ hash, bytes: "<base64>", links?: string[] }]`
+ * Every node's `computeCasHash(bytes, links)` must match its declared hash.
+ */
+function extractPrivateReducerCasNodes(
+  input: JsonValue,
+  maxBytes: number,
+): { readonly ok: true; readonly nodes: readonly VerifiedPrivateCasNode[] } | { readonly ok: false; readonly code: string; readonly detail: string } {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) return { ok: true, nodes: [] }
+  const obj = input as Readonly<Record<string, JsonValue>>
+  const nodes: VerifiedPrivateCasNode[] = []
+  let totalBytes = 0
+  if (obj.modules !== undefined) {
+    if (obj.modules === null || typeof obj.modules !== 'object' || Array.isArray(obj.modules)) {
+      return { ok: false, code: 'private_reducers_invalid_module', detail: 'modules must be an object' }
+    }
+    for (const [ref, src] of Object.entries(obj.modules as Readonly<Record<string, JsonValue>>)) {
+      if (!ref.startsWith('cas:sha256-') || ref.length !== 75 || !SPEC_HEX32_RE.test(ref.slice(11)) || typeof src !== 'string') {
+        return { ok: false, code: 'private_reducers_invalid_module', detail: `invalid module entry ${ref}` }
+      }
+      const expected = ref.slice(11)
+      const bytes = utf8(src)
+      totalBytes += bytes.byteLength
+      if (totalBytes > maxBytes) return { ok: false, code: 'private_reducers_module_limit', detail: 'exceeded max inline reducer bytes' }
+      const actual = computeCasHash(bytes, [])
+      if (actual !== expected) return { ok: false, code: 'private_reducers_invalid_module', detail: `hash mismatch for ${ref}` }
+      nodes.push({ hash: expected, bytes, links: [] })
+    }
+  }
+  if (obj.casNodes !== undefined) {
+    if (!Array.isArray(obj.casNodes) || obj.casNodes.length > 512) {
+      return { ok: false, code: 'private_reducers_invalid_module', detail: 'casNodes must be an array of at most 512 entries' }
+    }
+    for (const raw of obj.casNodes as readonly JsonValue[]) {
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ok: false, code: 'private_reducers_invalid_module', detail: 'invalid casNode entry' }
+      }
+      const entry = raw as Readonly<Record<string, JsonValue>>
+      if (typeof entry.hash !== 'string' || !SPEC_HEX32_RE.test(entry.hash) || typeof entry.bytes !== 'string') {
+        return { ok: false, code: 'private_reducers_invalid_module', detail: 'invalid casNode hash or bytes' }
+      }
+      const linksRaw = entry.links === undefined ? [] : entry.links
+      if (!Array.isArray(linksRaw) || !linksRaw.every((l): l is string => typeof l === 'string' && SPEC_HEX32_RE.test(l))) {
+        return { ok: false, code: 'private_reducers_invalid_module', detail: 'invalid casNode links' }
+      }
+      const bytes = decodeStrictBase64(entry.bytes)
+      if (bytes === null) return { ok: false, code: 'private_reducers_invalid_module', detail: `invalid base64 for ${entry.hash}` }
+      totalBytes += bytes.byteLength
+      if (totalBytes > maxBytes) return { ok: false, code: 'private_reducers_module_limit', detail: 'exceeded max inline reducer bytes' }
+      if (entry.links === undefined) {
+        // Encoded CAS node (as produced by collectSubgraph / putPackageDag): verify wire hash & decode cleanly.
+        try {
+          decodeCasNode(bytes)
+        } catch {
+          // Fallback: treat as raw leaf bytes with empty links.
+          const leafActual = computeCasHash(bytes, [])
+          if (leafActual !== entry.hash) return { ok: false, code: 'private_reducers_invalid_module', detail: `hash mismatch for ${entry.hash}` }
+          nodes.push({ hash: entry.hash, bytes, links: [] })
+          continue
+        }
+        const actual = hashCasNode(bytes)
+        if (actual !== entry.hash) return { ok: false, code: 'private_reducers_invalid_module', detail: `hash mismatch for ${entry.hash}` }
+        nodes.push({ hash: entry.hash, bytes, links: [], encoded: true })
+      } else {
+        const actual = computeCasHash(bytes, linksRaw)
+        if (actual !== entry.hash) return { ok: false, code: 'private_reducers_invalid_module', detail: `hash mismatch for ${entry.hash}` }
+        nodes.push({ hash: entry.hash, bytes, links: linksRaw })
+      }
+    }
+  }
+  return { ok: true, nodes }
 }
 
 /** `$keys.groups[group]` record, or null. */
@@ -811,10 +989,7 @@ const BUILTIN_ONLY_STD_REFS: ReadonlySet<string> = (() => {
   return out
 })()
 
-function reducerBindingTag(reducersRaw: JsonValue | undefined, topic: string): string {
-  if (reducersRaw === undefined) return 'NONE'
-  let cfg: ReducersConfig
-  try { cfg = reducersConfigOf(reducersRaw) } catch { return 'INVALID' }
+function reducerBindingTagOfConfig(cfg: ReducersConfig, topic: string): string {
   const b = cfg.topics[topic]
   if (b === undefined) return 'UNBOUND'
   if (b.closedImports === true) {
@@ -845,6 +1020,13 @@ function reducerBindingTag(reducersRaw: JsonValue | undefined, topic: string): s
   })
 }
 
+function reducerBindingTag(reducersRaw: JsonValue | undefined, topic: string): string {
+  if (reducersRaw === undefined) return 'NONE'
+  let cfg: ReducersConfig
+  try { cfg = reducersConfigOf(reducersRaw) } catch { return 'INVALID' }
+  return reducerBindingTagOfConfig(cfg, topic)
+}
+
 /**
  * Effective binding identity used by `$seals.specs` verification gates.
  * When `closedImports: true` is set on a direct `cas:sha256-…` binding, the QuickJS loader
@@ -869,14 +1051,18 @@ export function effectiveBindingIdentity(reducersRaw: JsonValue | undefined, top
   return reducerBindingTag(reducersRaw, topic)
 }
 
+function directBindingTagOfConfig(cfg: ReducersConfig, topic: string): string {
+  const b = cfg.topics[topic]
+  if (b === undefined) return 'UNBOUND'
+  return canonicalValueTag({ module: cfg.imports[b.module] ?? b.module, export: b.export ?? 'default', config: b.config ?? null })
+}
+
 /** The binding's own resolved module reference, export and config (diagnostics only). */
 function directBindingTag(reducersRaw: JsonValue | undefined, topic: string): string {
   if (reducersRaw === undefined) return 'NONE'
   let cfg: ReducersConfig
   try { cfg = reducersConfigOf(reducersRaw) } catch { return 'INVALID' }
-  const b = cfg.topics[topic]
-  if (b === undefined) return 'UNBOUND'
-  return canonicalValueTag({ module: cfg.imports[b.module] ?? b.module, export: b.export ?? 'default', config: b.config ?? null })
+  return directBindingTagOfConfig(cfg, topic)
 }
 
 function isParanoidAdmissionMode(admissionRaw: JsonValue | undefined): boolean {
@@ -1139,18 +1325,32 @@ function checkSealsEnforced(
   beforeSealsRaw: JsonValue | undefined,
   beforeTopics: Readonly<Record<string, JsonValue>>,
   afterTopics: Readonly<Record<string, JsonValue>>,
+  privateGroup: string | null = null,
 ): { readonly ok: true } | { readonly ok: false; readonly code: string; readonly detail: string } {
   const seals = normalizeSealsState(beforeSealsRaw)
   const lockedReducers = Object.keys(seals.reducers)
-  if (lockedReducers.length > 0 && beforeTopics.$reducers !== afterTopics.$reducers) {
-    const violated = lockedReducers
-      .filter(topic => reducerBindingTag(beforeTopics.$reducers, topic) !== reducerBindingTag(afterTopics.$reducers, topic))
-      .sort()
-    if (violated.length > 0) {
-      // Report the sealed topics whose own module/export/config changed; fall back to every sealed
-      // topic invalidated only by a shared import-map or runtime change.
-      const direct = violated.filter(topic => directBindingTag(beforeTopics.$reducers, topic) !== directBindingTag(afterTopics.$reducers, topic))
-      return { ok: false, code: 'seal:reducer_locked', detail: (direct.length > 0 ? direct : violated).join(',') }
+  if (lockedReducers.length > 0) {
+    const privTopic = privateGroup !== null ? privateReducersTopic(privateGroup) : null
+    const reducersChanged = beforeTopics.$reducers !== afterTopics.$reducers
+      || (privTopic !== null && beforeTopics[privTopic] !== afterTopics[privTopic])
+    if (reducersChanged) {
+      let beforeCfg: ReducersConfig | null = null
+      let afterCfg: ReducersConfig | null = null
+      try { beforeCfg = effectiveReducersConfigOf(beforeTopics, privateGroup, privateGroup !== null) } catch { beforeCfg = null }
+      try { afterCfg = effectiveReducersConfigOf(afterTopics, privateGroup, privateGroup !== null) } catch { afterCfg = null }
+      const tagBefore = (topic: string) => beforeCfg !== null ? reducerBindingTagOfConfig(beforeCfg, topic) : reducerBindingTag(beforeTopics.$reducers, topic)
+      const tagAfter = (topic: string) => afterCfg !== null ? reducerBindingTagOfConfig(afterCfg, topic) : reducerBindingTag(afterTopics.$reducers, topic)
+      const violated = lockedReducers
+        .filter(topic => tagBefore(topic) !== tagAfter(topic))
+        .sort()
+      if (violated.length > 0) {
+        const directBefore = (topic: string) => beforeCfg !== null ? directBindingTagOfConfig(beforeCfg, topic) : directBindingTag(beforeTopics.$reducers, topic)
+        const directAfter = (topic: string) => afterCfg !== null ? directBindingTagOfConfig(afterCfg, topic) : directBindingTag(afterTopics.$reducers, topic)
+        // Report the sealed topics whose own module/export/config changed; fall back to every sealed
+        // topic invalidated only by a shared import-map or runtime change.
+        const direct = violated.filter(topic => directBefore(topic) !== directAfter(topic))
+        return { ok: false, code: 'seal:reducer_locked', detail: (direct.length > 0 ? direct : violated).join(',') }
+      }
     }
   }
   for (const [topic, rules] of Object.entries(seals.paths)) {
@@ -1388,6 +1588,10 @@ export class TopicKernel {
   #admissionHasVerify = new Map<string, boolean>()
   /** Memoize whether a resolved $admission binding exports `authorizeLogTarget`. */
   #admissionHasLogTarget = new Map<string, boolean>()
+  /** Memoize standard $admission `authorizeLogTarget` results for ordinary same-log non-imported ops. */
+  #admissionSameLogTargetCache = new Map<string, Extract<EvaluateResult, { kind: 'rejected' }> | null>()
+  /** Memoize pure standard $admission `authorize` results keyed by binding + state hash + author + topics. */
+  #admissionAuthorizeCache = new Map<string, Extract<EvaluateResult, { kind: 'rejected' }> | null>()
   readonly #publicEvaluations: PublicEvaluationStore | undefined
 
   readonly #onKernelTrace: ((event: KernelTraceEvent) => void) | undefined
@@ -1413,7 +1617,6 @@ export class TopicKernel {
       ...(options.sqliteDriver === undefined ? {} : { sqliteDriver: options.sqliteDriver }),
       ...(options.watchdogMs === undefined ? {} : { watchdogMs: options.watchdogMs }),
       ...(options.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: options.unmeteredWatchdogMs }),
-      ...(options.nativeJets === undefined ? {} : { nativeJets: options.nativeJets }),
       ...(options.vmImages === undefined ? {} : { vmImages: options.vmImages }),
     }
 
@@ -1443,7 +1646,7 @@ export class TopicKernel {
     this.#missingBranchGroups = missing
     this.#topicHashes = computeTopicHashes(this.#topics)
     this.#stateRoot = stateRootFromHashes(this.genesis.privateLog, this.#topics, this.#topicHashes, this.#executionState)
-    if (this.#topics.$reducers !== undefined) extractCasHashes(this.#topics.$reducers, this.#historicalReducerRoots)
+    extractReducerCasHashes(this.#topics, this.#historicalReducerRoots)
     this.#genesisSnapshot = this.#captureSnapshot(0)
     this.#snapshots.set(0, this.#genesisSnapshot)
   }
@@ -2223,6 +2426,8 @@ export class TopicKernel {
     this.#adoptedMaxTimestampMs = cache.frontierOpIds.length > archived.outcomes.length ? BigInt(cache.frontierMaxTimestampMs ?? 0n) : 0n
     this.#historyDigests = new Map(Object.entries(cache.historyDigests))
     this.#stateRoot = cache.stateRoot
+    this.#historicalReducerRoots.clear()
+    extractReducerCasHashes(this.#topics, this.#historicalReducerRoots)
     this.#pendingDependencies.clear()
     this.#skippedOpIds.clear()
     this.#snapshots.clear()
@@ -2267,7 +2472,7 @@ export class TopicKernel {
     this.#snapshots.clear()
     this.#snapshots.set(0, this.#captureSnapshot(0))
     this.#historicalReducerRoots.clear()
-    if (this.#topics.$reducers !== undefined) extractCasHashes(this.#topics.$reducers, this.#historicalReducerRoots)
+    extractReducerCasHashes(this.#topics, this.#historicalReducerRoots)
   }
 
   /**
@@ -2294,6 +2499,8 @@ export class TopicKernel {
     this.#resetLogs()
     this.#historyDigests = new Map(Object.entries(cache.historyDigests))
     this.#stateRoot = cache.stateRoot
+    this.#historicalReducerRoots.clear()
+    extractReducerCasHashes(this.#topics, this.#historicalReducerRoots)
     this.#frontierOpIds = new Set([...cache.frontierOpIds, ...cache.orderOpIds])
     this.#frontierOrderLength = this.#frontierOpIds.size
     this.#frontierMaxTimestampMs = maxTs
@@ -2830,9 +3037,9 @@ export class TopicKernel {
     if (executionHandleEntry(this.cas, stateView, coreExecutionHandle(core))?.opId !== undefined) return reject('operation_conflict')
     delta.consumeHandle = true
 
-    // Quarantined by an administrator (an earlier `$reducers` op): never evaluated.
+    // Quarantined by an administrator (an earlier `$reducers` or `chronolog.reducers.<group>` op): never evaluated.
     let quarantine: ReadonlySet<string> | null = null
-    try { quarantine = quarantinedOf(reducersConfigOf(work.topics.$reducers)) } catch { /* evaluation reports it */ }
+    try { quarantine = quarantinedOf(effectiveReducersConfigOf(work.topics, group, privateLog)) } catch { /* evaluation reports it */ }
     if (quarantine?.has(opIdHex) === true) return reject(QUARANTINED_CODE)
 
     if (privateLog) {
@@ -3070,10 +3277,15 @@ export class TopicKernel {
     return evaluated
   }
 
-  /** Install an evaluated candidate's topic states (and pin any new `$reducers` module hashes). */
+  /** Install an evaluated candidate's topic states (and pin any new `$reducers` / `chronolog.reducers.*` module hashes). */
   #commitTopics(work: KernelMutableState, candidate: CommitCandidate): void {
     if (candidate.topics.$reducers !== work.topics.$reducers && candidate.topics.$reducers !== undefined) {
       extractCasHashes(candidate.topics.$reducers, this.#historicalReducerRoots)
+    }
+    for (const [name, value] of Object.entries(candidate.topics)) {
+      if (name.startsWith(PRIVATE_REDUCERS_PREFIX) && value !== work.topics[name] && value !== undefined) {
+        extractCasHashes(value, this.#historicalReducerRoots)
+      }
     }
     work.topics = candidate.topics
     for (const [name, hash] of candidate.hashes) work.topicHashes.set(name, hash)
@@ -3090,8 +3302,8 @@ export class TopicKernel {
     if (!this.genesis.privateLog) return { visible: () => true, filter: topics => topics, executionState, publicOnly: false }
     if (visibility === 'public' || group === null) return { visible: isControlTopic, filter: filterPublicTopics, executionState, publicOnly: true }
     const topicsAtStart = work.topics
-    const allVisible = group === DEFAULT_GROUP && groupBindingsOf(topicsAtStart.$reducers).size === 0
     const visible = (topic: string): boolean => isControlTopic(topic) || groupOfTopic(topicsAtStart, topic) === group
+    const allVisible = Object.keys(topicsAtStart).every(visible)
     return {
       visible,
       filter: allVisible ? topics => topics : topics => Object.fromEntries(Object.entries(topics).filter(([topic]) => visible(topic))),
@@ -3259,39 +3471,66 @@ export class TopicKernel {
     // 1. Global fail-closed $admission.authorize(state, tx, ctx) gate (monotonic attenuation: topic
     //    reducers can only tighten, never weaken global admission decisions).
     const admission = config.topics.$admission
+    const admissionState: JsonValue = Object.hasOwn(work.topics, '$admission') ? work.topics.$admission! : null
+    const admissionExport = admission?.export ?? 'default'
+    const stdAdmission = admission !== undefined && isStandardAdmissionModule(config.imports, admission.module, admissionExport, admission.closedImports)
+    const admissionTargetKey = admission !== undefined ? reducerBindingTag(work.topics.$reducers, '$admission') : ''
+    const admissionFuel = admission !== undefined ? resolveFuel(config, admission, this.genesis.limits.maxFuel, '$admission') : null
+    const admissionFuelTag = admissionFuel === null ? '' : admissionFuel.mode === 'unmetered' ? 'U' : `M:${String(admissionFuel.max)}`
+    const admissionMemoBase = `${admissionTargetKey}\0${admissionFuelTag}`
+    const isSameLogPlainOp = bytesToHex(core.logId) === this.logIdHex && core.importedFrom === undefined && op.source === undefined
     // Target authorization runs for EVERY operation, including admission-only transactions.
     // A missing target hook means exact-log isolation; cross-log admission is always explicit.
     if (admission !== undefined) {
-      const targetKey = reducerBindingTag(work.topics.$reducers, '$admission')
-      if (this.#admissionHasLogTarget.get(targetKey) === false) {
-        if (bytesToHex(core.logId) !== this.logIdHex || (core.importedFrom !== undefined || op.source !== undefined)) return { kind: 'rejected', code: 'log_target_mismatch' }
+      if (this.#admissionHasLogTarget.get(admissionTargetKey) === false) {
+        if (!isSameLogPlainOp) return { kind: 'rejected', code: 'log_target_mismatch' }
+      } else if (stdAdmission && isSameLogPlainOp && this.#admissionSameLogTargetCache.has(admissionMemoBase)) {
+        perfCount('kernel.authorizeLogTarget.memo')
+        const cached = this.#admissionSameLogTargetCache.get(admissionMemoBase)!
+        if (cached !== null) return cached
       } else {
         const target = await this.#invokeFor(op, config, admission, {
           topic: '$admission', method: 'authorizeLogTarget',
-          state: Object.hasOwn(work.topics, '$admission') ? work.topics.$admission! : null,
+          state: admissionState,
           payload: null, topics: this.genesis.privateLog ? filterPublicTopics(work.topics) : work.topics, casPartition: 'public',
           readOnly: true, controlTx: true,
         })
         const missing = !target.ok && target.code === 'vm:missing_method:authorizeLogTarget'
-        this.#admissionHasLogTarget.set(targetKey, !missing)
+        this.#admissionHasLogTarget.set(admissionTargetKey, !missing)
+        let targetDecision: Extract<EvaluateResult, { kind: 'rejected' }> | null = null
         if (missing) {
-          if (bytesToHex(core.logId) !== this.logIdHex || (core.importedFrom !== undefined || op.source !== undefined)) return { kind: 'rejected', code: 'log_target_mismatch' }
+          if (!isSameLogPlainOp) targetDecision = { kind: 'rejected', code: 'log_target_mismatch' }
         } else {
           const denied = decisionDenial(target, 'authorizeLogTarget', 'log_target_mismatch')
-          if (denied !== null) return denied
-          if (!target.ok || (target.value !== true && !(target.value !== null && typeof target.value === 'object' && !Array.isArray(target.value) && (target.value as Readonly<Record<string, JsonValue>>).ok === true))) {
-            return { kind: 'rejected', code: 'log_target_mismatch' }
+          if (denied !== null) targetDecision = denied
+          else if (!target.ok || (target.value !== true && !(target.value !== null && typeof target.value === 'object' && !Array.isArray(target.value) && (target.value as Readonly<Record<string, JsonValue>>).ok === true))) {
+            targetDecision = { kind: 'rejected', code: 'log_target_mismatch' }
           }
         }
+        if (stdAdmission && isSameLogPlainOp && !missing) {
+          if (this.#admissionSameLogTargetCache.size >= 128) this.#admissionSameLogTargetCache.delete(this.#admissionSameLogTargetCache.keys().next().value!)
+          this.#admissionSameLogTargetCache.set(admissionMemoBase, targetDecision)
+        }
+        if (targetDecision !== null) return targetDecision
       }
-    } else if (bytesToHex(core.logId) !== this.logIdHex || (core.importedFrom !== undefined || op.source !== undefined)) {
+    } else if (!isSameLogPlainOp) {
       return { kind: 'rejected', code: 'log_target_mismatch' }
     }
     if (admission !== undefined && (core.historyInclusion !== undefined || core.updates.some(u => u.topic !== '$admission'))) {
+      const authorHex = bytesToHex(core.author)
+      let authCacheKey: string | null = null
+      if (stdAdmission && core.historyInclusion === undefined && core.attestation === undefined && admissionActorIsTimeIndependent(admissionState, authorHex)) {
+        const topics = [...new Set(core.updates.map(u => u.topic).filter(t => t !== '$admission'))].sort()
+        authCacheKey = `${admissionMemoBase}\0${jsonDigest(admissionState).hash}\0${authorHex}\0${topics.join('\x1f')}`
+        if (this.#admissionAuthorizeCache.has(authCacheKey)) {
+          perfCount('kernel.authorize.memo')
+          return this.#admissionAuthorizeCache.get(authCacheKey)!
+        }
+      }
       const authRes = await this.#invokeFor(op, config, admission, {
         topic: '$admission',
         method: 'authorize',
-        state: Object.hasOwn(work.topics, '$admission') ? work.topics.$admission! : null,
+        state: admissionState,
         payload: null,
         topics: this.genesis.privateLog ? filterPublicTopics(work.topics) : work.topics,
         casPartition: 'public',
@@ -3299,6 +3538,10 @@ export class TopicKernel {
         controlTx: true,
       })
       const denied = decisionDenial(authRes, 'authorize', 'admission_denied')
+      if (authCacheKey !== null) {
+        if (this.#admissionAuthorizeCache.size >= 1024) this.#admissionAuthorizeCache.delete(this.#admissionAuthorizeCache.keys().next().value!)
+        this.#admissionAuthorizeCache.set(authCacheKey, denied)
+      }
       if (denied !== null) return denied
     }
 
@@ -3702,10 +3945,13 @@ export class TopicKernel {
     // 2. Produce the candidate: every update through its reducer, or the primary update's onConflict.
     const events: EmittedKernelEvent[] = []
     const updates = conflict === null ? core.updates : core.updates.slice(0, 1)
+    const opGroup = this.genesis.privateLog && core.visibility === 'encrypted'
+      ? (core.encryptionContext?.group ?? DEFAULT_GROUP)
+      : null
     for (const update of updates) {
       let stepConfig: ReducersConfig
       try {
-        stepConfig = reducersConfigOf(workingTopics.$reducers)
+        stepConfig = effectiveReducersConfigOf(workingTopics, opGroup, this.genesis.privateLog)
       } catch (err) {
         return { kind: 'rejected', code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err) }
       }
@@ -3745,6 +3991,32 @@ export class TopicKernel {
         try { reducersConfigOf(nextTopicState) } catch (err) {
           return { kind: 'rejected', code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err) }
         }
+      }
+      const privGroup = this.genesis.privateLog ? privateReducersGroupOf(update.topic) : null
+      if (privGroup !== null) {
+        if (privGroup !== opGroup) {
+          return { kind: 'rejected', code: 'reducers:private_reducers_group_mismatch', detail: update.topic }
+        }
+        let pubCfg: ReducersConfig
+        try { pubCfg = reducersConfigOf(workingTopics.$reducers) } catch (err) {
+          return { kind: 'rejected', code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err) }
+        }
+        let validatedPriv: ReturnType<typeof assertValidPrivateReducersConfig>
+        try { validatedPriv = assertValidPrivateReducersConfig(nextTopicState, pubCfg.imports, privGroup) } catch (err) {
+          return { kind: 'rejected', code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err) }
+        }
+        const shadowed = Object.keys(validatedPriv.topics).find(t => Object.hasOwn(pubCfg.topics, t))
+        if (shadowed !== undefined) {
+          return { kind: 'rejected', code: 'private_reducers_shadows_public', detail: shadowed }
+        }
+        const extracted = extractPrivateReducerCasNodes(update.input, 4 * 1024 * 1024)
+        if (!extracted.ok) return { kind: 'rejected', code: extracted.code, detail: extracted.detail }
+        const encodedBatch: { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[] = []
+        for (const node of extracted.nodes) {
+          if (node.encoded === true) encodedBatch.push({ hash: node.hash, bytes: node.bytes, partition: 'private' })
+          else await this.cas.put(node.bytes, node.links, 'private')
+        }
+        if (encodedBatch.length > 0) await this.cas.putManyVerified(encodedBatch)
       }
       workingTopics[update.topic] = nextTopicState
       workingHashes.set(update.topic, digest.hash)
@@ -3841,16 +4113,19 @@ export class TopicKernel {
         }
       }
     }
-    const group = op.core.visibility === 'encrypted' ? groupOfTopic(before, op.core.updates[0]?.topic ?? '') : null
+    const group = op.core.visibility === 'encrypted' ? (op.core.encryptionContext?.group ?? groupOfTopic(before, op.core.updates[0]?.topic ?? '')) : null
     if (group === null) return null
     const sealsTopic = PRIVATE_SEALS_PREFIX + group
     const mono = checkSealsMonotonicity(before[sealsTopic], after[sealsTopic])
     if (!mono.ok) return { kind: 'rejected', code: mono.code, detail: mono.detail }
     if (after[sealsTopic] !== before[sealsTopic]) {
-      const foreign = Object.keys(normalizeSealsState(after[sealsTopic]).paths).find(t => isControlTopic(t) || groupOfTopic(after, t) !== group)
-      if (foreign !== undefined) return { kind: 'rejected', code: 'seal:private_path_foreign_group', detail: foreign }
+      const normalized = normalizeSealsState(after[sealsTopic])
+      const foreignPath = Object.keys(normalized.paths).find(t => isControlTopic(t) || groupOfTopic(after, t) !== group)
+      if (foreignPath !== undefined) return { kind: 'rejected', code: 'seal:private_path_foreign_group', detail: foreignPath }
+      const foreignReducer = Object.keys(normalized.reducers).find(t => isControlTopic(t) || groupOfTopic(after, t) !== group)
+      if (foreignReducer !== undefined) return { kind: 'rejected', code: 'seal:private_reducer_foreign_group', detail: foreignReducer }
     }
-    const enforced = checkSealsEnforced(before[sealsTopic], before, after)
+    const enforced = checkSealsEnforced(before[sealsTopic], before, after, group)
     return enforced.ok ? null : { kind: 'rejected', code: enforced.code, detail: enforced.detail }
   }
 
@@ -3869,7 +4144,8 @@ export class TopicKernel {
         return structuredClone(hit)
       }
     }
-    const reducersConfig = reducersConfigOf(sourceTopics.$reducers)
+    const queryGroup = this.genesis.privateLog && !isControlTopic(topic) ? groupOfTopic(sourceTopics, topic) : null
+    const reducersConfig = effectiveReducersConfigOf(sourceTopics, queryGroup, this.genesis.privateLog)
     const binding = reducersConfig.topics[topic]
     const state = Object.hasOwn(sourceTopics, topic) ? sourceTopics[topic]! : null
     if (binding === undefined) return structuredClone(state)
@@ -4053,12 +4329,50 @@ export class TopicKernel {
     return { revision: snap.revision, targetOpId: snap.targetOpId, value }
   }
 
+  /** All currently bound topics across public `$reducers` and decrypted `chronolog.reducers.*` partitions. */
+  allReducerTopics(): Readonly<Record<string, TopicBindingConfig>> {
+    const pub = reducersConfigOf(this.#topics.$reducers)
+    const out: Record<string, TopicBindingConfig> = { ...pub.topics }
+    if (this.genesis.privateLog && !this.blindHostMode) {
+      for (const [name, value] of Object.entries(this.#topics)) {
+        const group = privateReducersGroupOf(name)
+        if (group === null || value === null || value === undefined) continue
+        try {
+          const priv = assertValidPrivateReducersConfig(value, pub.imports, group)
+          for (const [t, b] of Object.entries(priv.topics)) {
+            if (!Object.hasOwn(out, t)) out[t] = b
+          }
+        } catch { /* ignore invalid private reducer entry */ }
+      }
+    }
+    return out
+  }
+
   /** Collect exported command/query descriptions across all bound topics (for MCP & scoped tools). */
   async describe(): Promise<Readonly<Record<string, JsonValue>>> {
-    const reducersConfig = reducersConfigOf(this.#topics.$reducers)
+    const pubConfig = reducersConfigOf(this.#topics.$reducers)
+    const entries: { readonly topic: string; readonly binding: TopicBindingConfig; readonly cfg: ReducersConfig }[] = []
+    const seen = new Set<string>()
+    for (const [topic, binding] of Object.entries(pubConfig.topics)) {
+      seen.add(topic)
+      entries.push({ topic, binding, cfg: pubConfig })
+    }
+    if (this.genesis.privateLog && !this.blindHostMode) {
+      for (const name of Object.keys(this.#topics)) {
+        const group = privateReducersGroupOf(name)
+        if (group === null) continue
+        let cfg: ReducersConfig
+        try { cfg = effectiveReducersConfigOf(this.#topics, group, true) } catch { continue }
+        for (const [topic, binding] of Object.entries(cfg.topics)) {
+          if (seen.has(topic) || topic.startsWith(PRIVATE_REDUCERS_PREFIX) || topic.startsWith(PRIVATE_SEALS_PREFIX) || topic.startsWith(PRIVATE_PUBLICATIONS_PREFIX)) continue
+          seen.add(topic)
+          entries.push({ topic, binding, cfg })
+        }
+      }
+    }
     const out: Record<string, JsonValue> = {}
     const liveKeys = new Set<string>()
-    for (const [topic, binding] of Object.entries(reducersConfig.topics)) {
+    for (const { topic, binding, cfg: reducersConfig } of entries) {
       if (this.blindHostMode && this.genesis.privateLog && !isControlTopic(topic)) continue
       const key = `${topic}\0${this.#queryScope(topic)}`
       liveKeys.add(key)

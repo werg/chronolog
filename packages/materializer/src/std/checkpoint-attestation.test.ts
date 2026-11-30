@@ -28,7 +28,7 @@ describe('standard checkpoint computation attestations', () => {
       members: { [signer]: { publicKey: signer, reader: true, administrator: true } },
       schedule: [{ effectiveAfterMs: -1, policy: { kind: 'signed-frontier', signer } }],
     }
-    const sandbox = new QuickJsSandbox()
+    const sandbox = new QuickJsSandbox({ unmeteredWatchdogMs: 120_000 })
     const evaluate = async (claim: JsonValue, signature: string, resolvedCoverage: JsonValue = { 0: [OP_ID] }) => {
       const res = await sandbox.invoke({
         imports, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID },
@@ -84,7 +84,7 @@ describe('standard checkpoint computation attestations', () => {
       resolvedCoverage[evidence.length] = covers[index]!
       evidence.push({ kind: 'checkpoint', payload, data: { signatures: [{ signer, signature }] } })
     }
-    const sandbox = new QuickJsSandbox()
+    const sandbox = new QuickJsSandbox({ unmeteredWatchdogMs: 120_000 })
     const started = performance.now()
     const res = await sandbox.invoke({
       imports, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID },

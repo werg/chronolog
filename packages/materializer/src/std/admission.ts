@@ -2161,5 +2161,30 @@ export const adminOnlyReducers = {
   },
 };
 
+export const privateReducers = {
+  reduce(state, tx, ctx) {
+    if (!ctx.can('administrator')) return { ok: false, code: 'admin_required' };
+    const input = tx.payload;
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_input' };
+    const base = state && typeof state === 'object' && !Array.isArray(state) ? state : { imports: {}, topics: {} };
+    const res = reducersUpdate({ runtime: { js: 'inherit', builtins: {} }, ...base }, input);
+    if (!res.ok) return res;
+    const next = { imports: res.state.imports, topics: res.state.topics };
+    if (res.state.fuelPolicy !== undefined) next.fuelPolicy = res.state.fuelPolicy;
+    if (res.state.unmetered !== undefined) next.unmetered = res.state.unmetered;
+    if (res.state.quarantined !== undefined) next.quarantined = res.state.quarantined;
+    if (res.state.verifierFuel !== undefined) next.verifierFuel = res.state.verifierFuel;
+    for (const name of Object.keys(next.topics)) {
+      if (name.startsWith('$')) return { ok: false, code: 'private_reducers_control_topic' };
+    }
+    const events = [{ topic: 'reducers.updated', payload: { author: tx.author } }];
+    if (res.quarantined.length > 0) events.push({ topic: 'reducers.quarantined', payload: { author: tx.author, opIds: res.quarantined } });
+    return { ok: true, state: next, events };
+  },
+  query(state) {
+    return state && typeof state === 'object' && !Array.isArray(state) ? state : { imports: {}, topics: {} };
+  },
+};
+
 export default attestedAdmission;
 `.trimStart()

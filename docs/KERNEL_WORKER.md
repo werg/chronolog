@@ -16,7 +16,7 @@ and hosted MCP) and for tests.
 The boundary is the reducer invocation (`ReducerSandbox.invoke`), not the `TopicKernel`.
 
 Measured against the code, everything that can run unboundedly long on a session thread is inside
-`QuickJsSandbox.invoke` (QuickJS, native jets, `chronolog:wasm`, the SQLite-CAS VM and every
+`QuickJsSandbox.invoke` (QuickJS, `chronolog:wasm`, the SQLite-CAS VM and every
 nested `ctx.query()`), or `verifyReplayStep` (the `$builders` `prove` verdict, a bounded replay).
 The kernel's own work per operation (ordering, assumption bookkeeping, execution-state staging,
 snapshots, commit) is small, already sliced and yields every ~20 ms.

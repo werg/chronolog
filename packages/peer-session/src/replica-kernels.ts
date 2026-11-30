@@ -12,7 +12,7 @@
  */
 import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
 import { createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
-import { decodeLogGenesis, isControlTopic, type JsonValue } from '@chronolog/protocol'
+import { decodeLogGenesis, isControlTopic, PRIVATE_REDUCERS_PREFIX, type JsonValue } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { admissionOpRef, finalizedInputs, materializeControl } from './control-plane.js'
 import type { FactStore } from './fact-store.js'
@@ -251,13 +251,25 @@ export class ReplicaKernels {
   async ensureSqlite(reducersOverride?: JsonValue | null, mountsOverride?: JsonValue | null): Promise<boolean> {
     if (this.#driver !== undefined) return !this.#mainHasSqlite
     const main = this.#main
-    const memoKey = `${reducersOverride !== undefined ? JSON.stringify(reducersOverride) : `hash:${main.topicHash('$reducers') ?? ''}`}\0${mountsOverride !== undefined ? JSON.stringify(mountsOverride) : `mhash:${main.topicHash('$mounts') ?? ''}`}`
+    const extraReducers: JsonValue[] = []
+    const extraHashes: string[] = []
+    if (!this.#o.blindHostMode && this.#o.privateLog) {
+      for (const name of Object.keys(main.topics)) {
+        if (!name.startsWith(PRIVATE_REDUCERS_PREFIX)) continue
+        const val = main.topic(name)
+        if (val !== null) {
+          extraReducers.push(val)
+          extraHashes.push(`${name}=${main.topicHash(name) ?? ''}`)
+        }
+      }
+    }
+    const memoKey = `${reducersOverride !== undefined ? JSON.stringify(reducersOverride) : `hash:${main.topicHash('$reducers') ?? ''}`}\0${mountsOverride !== undefined ? JSON.stringify(mountsOverride) : `mhash:${main.topicHash('$mounts') ?? ''}`}\0${extraHashes.sort().join(';')}`
     if (this.#negative.has(memoKey)) return false
     const reducersRaw = reducersOverride !== undefined ? reducersOverride : main.topic('$reducers')
     if (reducersRaw === null) return false
     const mountsRaw = mountsOverride !== undefined ? mountsOverride : main.topic('$mounts')
     const skip = (topic: string): boolean => this.#o.blindHostMode && this.#o.privateLog && !isControlTopic(topic)
-    const { needs, incomplete } = await reducersNeedSqlite(this.#o.cas, reducersRaw, mountsRaw, skip)
+    const { needs, incomplete } = await reducersNeedSqlite(this.#o.cas, reducersRaw, mountsRaw, skip, extraReducers)
     if (!needs) {
       if (!incomplete) {
         if (this.#negative.size > 64) this.#negative.clear()

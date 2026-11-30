@@ -1,11 +1,9 @@
 import { MediaStreamTrack, RTCPeerConnection, RTCRtpCodecParameters } from 'werift'
 import { guarded } from './types.js'
-import type { MediaStream, PeerConfig, RTCDataChannel, RTCRtpSender } from 'werift'
+import type { MediaStream, RTCDataChannel, RTCRtpSender } from 'werift'
 
 import { WEBRTC_LIMITS } from './channel.js'
 import type { PeerIceCandidate, RtcDataChannel, RtcDataChannelOptions, RtcPeerConnection } from './types.js'
-
-export { MediaStreamTrack, RTCRtpCodecParameters }
 
 export interface NativeAudioTrack {
   readonly kind: 'audio'
@@ -40,9 +38,18 @@ export function createNativeAudioTrack(): NativeAudioTrack {
   }
 }
 
-export type NativeRtcOptions = Partial<Pick<PeerConfig,
-  'icePortRange' | 'iceInterfaceAddresses' | 'iceAdditionalHostAddresses' | 'iceUseIpv4' | 'iceUseIpv6' |
-  'iceUseTcp' | 'iceTcpPassive' | 'iceStunGatherTimeout' | 'iceTurnConnectTimeout' | 'turnUdpFamily'>>
+export interface NativeRtcOptions {
+  readonly icePortRange?: [number, number]
+  readonly iceInterfaceAddresses?: { readonly udp4?: string; readonly udp6?: string }
+  readonly iceAdditionalHostAddresses?: string[]
+  readonly iceUseIpv4?: boolean
+  readonly iceUseIpv6?: boolean
+  readonly iceUseTcp?: boolean
+  readonly iceTcpPassive?: boolean
+  readonly iceStunGatherTimeout?: number
+  readonly iceTurnConnectTimeout?: number
+  readonly turnUdpFamily?: 4 | 6
+}
 
 /** Explicit native entrypoint: no Node or Werift bytes enter browser bundles. */
 export function createNativePeerConnection(configuration: RTCConfiguration = {}, native: NativeRtcOptions = {}): RtcPeerConnection {

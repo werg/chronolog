@@ -579,9 +579,11 @@ disabled (`EvalError: DYNAMIC_CODE_DISABLED`); the full nested chain (80 KiB) st
 `JSON.stringify` limit. Raising it further needs a QuickJS build with an explicit native-stack
 check per C recursion (or a larger host stack in every environment).
 
-## Fuel tiers and native jets
+## Fuel tiers (single QuickJS-NG WASM engine + warm images + pure `$admission` memoization)
 
-Each `$reducers` binding has a fuel policy (CRDT contract §3). Three tiers run it:
+> **Update:** Host-JS native jets (`native-jets.ts` / `jets.generated.ts` / `tools/build-std-jets.ts`, ~6,247 LOC / 375 KB) were removed after empirical benchmarking showed that warm QuickJS memory images (`quickjs-images.ts`, 340 LOC) combined with pure `$admission` memoization (`authorizeLogTarget`, `authorize`, and time-independent `ctx.can()`) match or beat native-jet performance on application and SQL workloads while eliminating the AST-compilation and fuel-slack bailout tier. Every JS reducer now runs in the single QuickJS-NG WASM engine (with optional `WasmSandbox` for `chronolog-wasm/v1` / `chronolog:wasm` and `sqlite-cas.wasm` for SQL).
+
+Historical native-jet notes below are retained as measurement context. Each `$reducers` binding has a fuel policy (CRDT contract §3):
 
 - **native:** a standard control module (`chronolog/admission`, `groups`, `keybox`, `seals`,
   `publications`, `mounts`, `builders`) whose pinned hash has a jet runs as host JavaScript

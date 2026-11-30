@@ -185,18 +185,89 @@ export const MAX_QUARANTINED_OPS = 4096
 export const DEFAULT_KEY_GROUP = 'default'
 
 /**
- * Encrypted topic holding key group `group`'s private path seals (`chronolog/seals:privateSeals`).
- * On private logs `$seals.paths` may only name `$*` topics; application-topic path seals live here,
- * inside the group's own partition, and the kernel enforces them there.
+ * Encrypted topic holding key group `group`'s private path and reducer seals (`chronolog/seals:privateSeals`).
+ * On private logs `$seals.paths` may only name `$*` topics; application-topic path and reducer seals
+ * live here, inside the group's own partition, and the kernel enforces them there.
  */
 export const PRIVATE_SEALS_PREFIX = 'chronolog.seals.'
-export function privateSealsTopic(group: string): string {
+export function privateSealsTopic(group: string = DEFAULT_KEY_GROUP): string {
   return `${PRIVATE_SEALS_PREFIX}${group}`
 }
 
-/** An application topic: neither a `$*` control topic nor a reserved private-seals topic. */
+/**
+ * Encrypted topic holding key group `group`'s private application reducer bindings and import map
+ * (`chronolog/admission:privateReducers`). On private logs, application topics, schemas, and reducer
+ * modules live here rather than in public `$reducers` / `control_cas`.
+ */
+export const PRIVATE_REDUCERS_PREFIX = 'chronolog.reducers.'
+export function privateReducersTopic(group: string = DEFAULT_KEY_GROUP): string {
+  return `${PRIVATE_REDUCERS_PREFIX}${group}`
+}
+
+/**
+ * Encrypted topic holding key group `group`'s encrypted UI publications & branch manifests.
+ */
+export const PRIVATE_PUBLICATIONS_PREFIX = 'chronolog.publications.'
+export function privatePublicationsTopic(group: string = DEFAULT_KEY_GROUP): string {
+  return `${PRIVATE_PUBLICATIONS_PREFIX}${group}`
+}
+
+/**
+ * Deterministic, collision-free topic name for an application topic owned by a non-default key group
+ * (`g.<64-hex>.<name>`). Self-identifying so `groupOfTopic` never depends on which other groups a
+ * replica can decrypt.
+ */
+const PRIVATE_GROUP_TOPIC_RE = /^g\.([0-9a-f]{64})\.(.+)$/u
+export function privateGroupTopic(group: string, name: string): string {
+  if (group === DEFAULT_KEY_GROUP) return name
+  protocolInvariant(HEX32.test(group), 'SCHEMA_INVALID', `Invalid key group: ${group}`)
+  const topic = `g.${group}.${name}`
+  assertValidTopicName(topic)
+  return topic
+}
+
+/** Return the key group id if `topic` is `chronolog.reducers.<group>`, else null. */
+export function privateReducersGroupOf(topic: string): string | null {
+  if (!topic.startsWith(PRIVATE_REDUCERS_PREFIX)) return null
+  const group = topic.slice(PRIVATE_REDUCERS_PREFIX.length)
+  return isKeyGroupId(group) ? group : null
+}
+
+/** Return the key group id if `topic` is `chronolog.seals.<group>`, else null. */
+export function privateSealsGroupOf(topic: string): string | null {
+  if (!topic.startsWith(PRIVATE_SEALS_PREFIX)) return null
+  const group = topic.slice(PRIVATE_SEALS_PREFIX.length)
+  return isKeyGroupId(group) ? group : null
+}
+
+/** Return the key group id if `topic` is `chronolog.publications.<group>`, else null. */
+export function privatePublicationsGroupOf(topic: string): string | null {
+  if (!topic.startsWith(PRIVATE_PUBLICATIONS_PREFIX)) return null
+  const group = topic.slice(PRIVATE_PUBLICATIONS_PREFIX.length)
+  return isKeyGroupId(group) ? group : null
+}
+
+/**
+ * Return the key group id self-identified by `topic`'s name (`chronolog.reducers.<g>`,
+ * `chronolog.seals.<g>`, `chronolog.publications.<g>`, or `g:<64-hex>:<name>`), or null.
+ */
+export function selfIdentifiedGroupOf(topic: string): string | null {
+  const r = privateReducersGroupOf(topic)
+  if (r !== null) return r
+  const s = privateSealsGroupOf(topic)
+  if (s !== null) return s
+  const p = privatePublicationsGroupOf(topic)
+  if (p !== null) return p
+  const m = PRIVATE_GROUP_TOPIC_RE.exec(topic)
+  return m !== null ? m[1]! : null
+}
+
+/** An application topic: neither a `$*` control topic nor a reserved private system topic. */
 export function isApplicationTopic(topic: string): boolean {
-  return !isControlTopic(topic) && !topic.startsWith(PRIVATE_SEALS_PREFIX)
+  return !isControlTopic(topic)
+    && !topic.startsWith(PRIVATE_SEALS_PREFIX)
+    && !topic.startsWith(PRIVATE_REDUCERS_PREFIX)
+    && !topic.startsWith(PRIVATE_PUBLICATIONS_PREFIX)
 }
 
 /** True for `'default'` or an opaque lowercase 64-hex key-group id. */
@@ -599,7 +670,132 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
 }
 
 const REDUCERS_KEYS: ReadonlySet<string> = new Set(['runtime', 'imports', 'topics', 'fuelPolicy', 'unmetered', 'quarantined', 'verifierFuel'])
+const PRIVATE_REDUCERS_KEYS: ReadonlySet<string> = new Set(['imports', 'topics', 'fuelPolicy', 'unmetered', 'quarantined', 'verifierFuel'])
 const CAS_REF_PATTERN = /^cas:sha256-[0-9a-f]{64}$/u
+
+export interface PrivateReducersConfig {
+  readonly imports: Readonly<Record<string, string>>
+  readonly topics: Readonly<Record<string, TopicBinding>>
+  readonly fuelPolicy?: number
+  readonly unmetered?: readonly string[]
+  readonly quarantined?: readonly string[]
+  readonly verifierFuel?: FuelPolicy
+}
+
+/**
+ * Validate the state of an encrypted `chronolog.reducers.<group>` topic.
+ * Inherits `runtime` and standard `publicImports` from public `$reducers`, forbids `$*` control
+ * topics, forbids overriding `chronolog/*` standard specifiers, and enforces collision-free group
+ * ownership (`default` allows ordinary non-`$` names; non-default groups require self-identifying
+ * group names so partitions stay independent across replicas).
+ */
+export function assertValidPrivateReducersConfig(
+  value: unknown,
+  publicImports: Readonly<Record<string, string>>,
+  group: string,
+): PrivateReducersConfig {
+  const norm = normalizeJsonValue(value)
+  protocolInvariant(norm !== null && typeof norm === 'object' && !Array.isArray(norm), 'SCHEMA_INVALID', 'Private reducers state must be an object')
+  const obj = norm as Record<string, JsonValue>
+  for (const k of Object.keys(obj)) {
+    protocolInvariant(PRIVATE_REDUCERS_KEYS.has(k), 'SCHEMA_INVALID', `Unknown private reducers key: ${k}`)
+  }
+  if (obj.fuelPolicy !== undefined) {
+    protocolInvariant(obj.fuelPolicy === FUEL_POLICY_VERSION, 'SCHEMA_INVALID', 'Unsupported private reducers fuelPolicy version')
+  }
+  const unmetered = obj.unmetered === undefined ? undefined : ascendingStrings(obj.unmetered, CAS_REF_PATTERN, MAX_UNMETERED_MODULES, 'private reducers unmetered')
+  const quarantined = obj.quarantined === undefined ? undefined : ascendingStrings(obj.quarantined, HEX32, MAX_QUARANTINED_OPS, 'private reducers quarantined')
+  const verifierFuel = obj.verifierFuel === undefined ? undefined : parseFuelPolicy(obj.verifierFuel, 'private reducers verifierFuel')
+  protocolInvariant(obj.imports !== null && typeof obj.imports === 'object' && !Array.isArray(obj.imports), 'SCHEMA_INVALID', 'Private reducers imports must be an object')
+  const imports: Record<string, string> = {}
+  for (const [spec, ref] of Object.entries(obj.imports as Record<string, JsonValue>)) {
+    protocolInvariant(typeof spec === 'string' && spec.length > 0 && spec.length <= 256 && !spec.startsWith('.') && !spec.startsWith('/'), 'SCHEMA_INVALID', `Invalid import specifier: ${spec}`)
+    protocolInvariant(!spec.startsWith('chronolog/'), 'SCHEMA_INVALID', `Private reducers cannot override standard module ${spec}`)
+    protocolInvariant(typeof ref === 'string' && CAS_REF_PATTERN.test(ref), 'SCHEMA_INVALID', `Import must pin cas:sha256-<hex>: ${spec}`)
+    defineOwnProp(imports, spec, ref)
+  }
+  protocolInvariant(obj.topics !== null && typeof obj.topics === 'object' && !Array.isArray(obj.topics), 'SCHEMA_INVALID', 'Private reducers topics must be an object')
+  const topics: Record<string, TopicBinding> = {}
+  for (const [topicName, rawBinding] of Object.entries(obj.topics as Record<string, JsonValue>)) {
+    assertValidTopicName(topicName)
+    protocolInvariant(!isControlTopic(topicName), 'SCHEMA_INVALID', `Private reducers cannot bind control topic ${topicName}`)
+    const selfGroup = selfIdentifiedGroupOf(topicName)
+    if (group === DEFAULT_KEY_GROUP) {
+      protocolInvariant(selfGroup === null || selfGroup === DEFAULT_KEY_GROUP, 'SCHEMA_INVALID', `Topic ${topicName} belongs to another key group`)
+    } else {
+      protocolInvariant(selfGroup === group, 'SCHEMA_INVALID', `Subgroup ${group} topic ${topicName} must use group namespace`)
+    }
+    protocolInvariant(rawBinding !== null && typeof rawBinding === 'object' && !Array.isArray(rawBinding), 'SCHEMA_INVALID', `Invalid topic binding: ${topicName}`)
+    const b = rawBinding as Record<string, JsonValue>
+    for (const k of Object.keys(b)) {
+      protocolInvariant(
+        k === 'module' || k === 'export' || k === 'config' || k === 'group' || k === 'fuel' ||
+        k === 'derivation' || k === 'closedImports' || k === 'verifications',
+        'SCHEMA_INVALID',
+        `Unknown topic binding key ${k} for ${topicName}`,
+      )
+    }
+    if (b.derivation !== undefined) {
+      protocolInvariant(typeof b.derivation === 'string' && CAS_REF_PATTERN.test(b.derivation), 'SCHEMA_INVALID', `Invalid derivation for ${topicName}`)
+    }
+    if (b.closedImports !== undefined) {
+      protocolInvariant(typeof b.closedImports === 'boolean', 'SCHEMA_INVALID', `Invalid closedImports for ${topicName}`)
+      if (b.closedImports) {
+        protocolInvariant(typeof b.module === 'string' && CAS_REF_PATTERN.test(b.module), 'SCHEMA_INVALID', `closedImports requires direct cas:sha256 module ref for ${topicName}`)
+      }
+    }
+    let verifications: Record<string, TopicVerificationRef> | undefined
+    if (b.verifications !== undefined) {
+      protocolInvariant(b.verifications !== null && typeof b.verifications === 'object' && !Array.isArray(b.verifications), 'SCHEMA_INVALID', `Invalid verifications for ${topicName}`)
+      const entries = Object.entries(b.verifications as Record<string, JsonValue>)
+      protocolInvariant(entries.length <= 64, 'SCHEMA_INVALID', `Too many verification refs for ${topicName}`)
+      verifications = {}
+      for (const [specId, rawRef] of entries) {
+        protocolInvariant(specId.length > 0 && specId.length <= 128 && specId !== '__proto__' && specId !== 'constructor' && specId !== 'prototype', 'SCHEMA_INVALID', `Invalid verification specId ${specId} for ${topicName}`)
+        protocolInvariant(rawRef !== null && typeof rawRef === 'object' && !Array.isArray(rawRef), 'SCHEMA_INVALID', `Invalid verification ref ${specId} for ${topicName}`)
+        const refObj = rawRef as Record<string, JsonValue>
+        protocolInvariant(
+          Object.keys(refObj).every(rk => rk === 'drvRef' || rk === 'outputRef') &&
+          typeof refObj.drvRef === 'string' && CAS_REF_PATTERN.test(refObj.drvRef) &&
+          typeof refObj.outputRef === 'string' && CAS_REF_PATTERN.test(refObj.outputRef),
+          'SCHEMA_INVALID',
+          `Invalid verification entry ${specId} for ${topicName}`,
+        )
+        defineOwnProp(verifications, specId, { drvRef: refObj.drvRef, outputRef: refObj.outputRef })
+      }
+    }
+    protocolInvariant(
+      typeof b.module === 'string' && (Object.hasOwn(imports, b.module) || Object.hasOwn(publicImports, b.module) || CAS_REF_PATTERN.test(b.module)),
+      'SCHEMA_INVALID',
+      `Topic ${topicName} references unknown import`,
+    )
+    if (b.export !== undefined) {
+      protocolInvariant(typeof b.export === 'string' && b.export.length > 0 && b.export.length <= 128 && EXPORT_IDENTIFIER.test(b.export), 'SCHEMA_INVALID', `Invalid export for ${topicName}`)
+    }
+    if (b.group !== undefined) {
+      protocolInvariant(b.group === group && group !== DEFAULT_KEY_GROUP, 'SCHEMA_INVALID', `Topic ${topicName} group binding does not match ${group}`)
+    }
+    const fuel = b.fuel === undefined ? undefined : parseFuelPolicy(b.fuel, topicName)
+    defineOwnProp(topics, topicName, {
+      module: b.module,
+      ...(b.export === undefined ? {} : { export: b.export }),
+      ...(b.config === undefined ? {} : { config: b.config }),
+      ...(group === DEFAULT_KEY_GROUP ? {} : { group }),
+      ...(fuel === undefined ? {} : { fuel }),
+      ...(b.derivation === undefined ? {} : { derivation: b.derivation }),
+      ...(b.closedImports === undefined ? {} : { closedImports: b.closedImports }),
+      ...(verifications === undefined ? {} : { verifications }),
+    })
+  }
+  return {
+    imports,
+    topics,
+    ...(obj.fuelPolicy === undefined ? {} : { fuelPolicy: FUEL_POLICY_VERSION }),
+    ...(unmetered === undefined ? {} : { unmetered }),
+    ...(quarantined === undefined ? {} : { quarantined }),
+    ...(verifierFuel === undefined ? {} : { verifierFuel }),
+  }
+}
 
 /** A strictly ascending (hence duplicate-free) list of at most `max` strings matching `pattern`. */
 function ascendingStrings(value: JsonValue, pattern: RegExp, max: number, what: string): readonly string[] {

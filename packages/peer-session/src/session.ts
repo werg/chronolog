@@ -2426,6 +2426,16 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return this.#casApi.updateReducers(options)
   }
 
+  /** Update encrypted application reducers in `chronolog.reducers.<group>` (private logs). */
+  updatePrivateReducers(options: Parameters<SessionContent['updatePrivateReducers']>[0]): Promise<ApplicationOperation> {
+    return this.#casApi.updatePrivateReducers(options)
+  }
+
+  /** Read decrypted private application reducers for `group` (`chronolog.reducers.<group>`), or null. */
+  privateReducers(group: string = DEFAULT_KEY_GROUP): JsonValue | null {
+    return this.#kernel.topic(`chronolog.reducers.${group}`)
+  }
+
   /** History admission & checkpoints (see admission.ts). */
   get admission(): SessionAdmission['api'] { return this.#admission.api }
 

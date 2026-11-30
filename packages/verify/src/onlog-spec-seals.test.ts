@@ -809,7 +809,7 @@ describe('Phase 1 & 2 — Tier 0 Pack DX, $seals.specs Ratchets, closedImports, 
       $admission: { module: 'test/adm' },
       $seals: { module: 'chronolog/seals', export: 'monotonicSeals' },
     }
-    const sandbox = new QuickJsSandbox({ nativeJets: 'off' })
+    const sandbox = new QuickJsSandbox()
     try {
       await fc.assert(
         fc.asyncProperty(
@@ -1073,11 +1073,10 @@ export default {
     expect(unblocked.outcome).toBe('accepted')
   })
 
-  it('closedImports parity: native jets never bypass closedImports, and transitive package chronolog/* deps replay self-contained', async () => {
+  it('closedImports parity: raw-hash closedImports rejects ambient std deps, and transitive package chronolog/* deps replay self-contained', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    // 1. Standard module `chronolog/groups` imports `chronolog/keybox` via ambient imports AND has a
-    //    native jet; when invoked by raw hash with `closedImports: true`, BOTH nativeJets:'on' and
-    //    nativeJets:'off' MUST reject identically (jets must NOT bypass closedImports)!
+    // 1. Standard module `chronolog/groups` imports `chronolog/keybox` via ambient imports;
+    //    when invoked by raw hash with `closedImports: true`, it MUST reject.
     const groupsHash = await cas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/groups']!), [], 'public')
     const keyboxHash = await cas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/keybox']!), [], 'public')
     const baseInv = {
@@ -1099,17 +1098,12 @@ export default {
       maxMemoryBytes: 8 * 1024 * 1024,
       maxFuel: 100_000,
     }
-    const sbJetsOn = new QuickJsSandbox({ nativeJets: 'on' })
-    const sbJetsOff = new QuickJsSandbox({ nativeJets: 'off' })
+    const sb = new QuickJsSandbox()
     try {
-      const rOn = await sbJetsOn.invoke(baseInv)
-      const rOff = await sbJetsOff.invoke(baseInv)
-      expect(rOn.ok).toBe(false)
-      expect(rOff.ok).toBe(false)
-      if (!rOn.ok && !rOff.ok) expect(rOn.code).toBe(rOff.code)
+      const r = await sb.invoke(baseInv)
+      expect(r.ok).toBe(false)
     } finally {
-      sbJetsOn.dispose()
-      sbJetsOff.dispose()
+      sb.dispose()
     }
 
     // 2. Transitive package dependency importing `chronolog/reducer` replays deterministically in a

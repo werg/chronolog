@@ -152,8 +152,10 @@ export {
 } from './blind-host.js'
 export {
   planReducerSync,
+  planPrivateReducerSync,
   type PlanReducerSyncOptions,
   type ReducerSyncPlan,
+  type PrivateReducerSyncPlan,
   type ReducersStateLike,
 } from './reducer-sync.js'
 export {

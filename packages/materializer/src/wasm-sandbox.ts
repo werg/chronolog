@@ -25,13 +25,6 @@ export class FuelExhaustedError extends Error {
  * the thrown error cannot continue: the invocation still ends as `vm:fuel_exhausted`.
  */
 export class FuelMeter {
-  /**
-   * Optimistic native calls (`native-jets.ts`): the sum of their `upper - lower` fuel bounds. The
-   * invocation's actual VM fuel lies in [used, used + slack].
-   */
-  slack = 0
-  /** A native jet ran under this meter (its result is accepted, exhausted or re-run by the sandbox). */
-  native = false
   #remaining: number
   #exhausted = false
   #stuck = false
@@ -54,7 +47,7 @@ export class FuelMeter {
   get stuck(): boolean { return this.#stuck }
   /** Wall-clock deadline of the local watchdog (Infinity when there is none). */
   get deadlineMs(): number { return this.#deadlineMs }
-  /** Latch the watchdog's stop (a native jet's own watchdog check fired). */
+  /** Latch the watchdog's stop when a local wall-clock watchdog check fires. */
   trip(): void { this.#stuck = true; this.#exhausted = true }
   /** Debit `units`; throws `FuelExhaustedError` (and latches exhaustion) when over budget. */
   charge(units: number): void {

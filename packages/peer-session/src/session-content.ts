@@ -18,7 +18,7 @@ import {
   type ContentAddressedStore,
   type PutPackageInput,
 } from '@chronolog/records'
-import type { JsonValue } from '@chronolog/protocol'
+import { DEFAULT_KEY_GROUP, privateReducersTopic, type JsonValue } from '@chronolog/protocol'
 import { check } from '@chronolog/authority'
 import {
   createBytesStoreDerivationMemo,
@@ -245,6 +245,46 @@ export class SessionContent {
         input: {
           ...(Object.keys(pinnedImports).length > 0 ? { imports: pinnedImports } : {}),
           ...(options.topics !== undefined ? { topics: options.topics as JsonValue } : {}),
+        },
+      }],
+    })
+  }
+
+  /**
+   * Update encrypted application reducers in `chronolog.reducers.<group>` (private logs).
+   * Raw UTF-8 module sources passed in `imports` are hashed, stored in `'private'` CAS, and carried
+   * inline as verified `modules` inside the encrypted operation so cold peers syncing only through
+   * a blind mailbox can replay without any peer online.
+   */
+  async updatePrivateReducers(options: {
+    readonly group?: string
+    readonly imports?: Readonly<Record<string, string | null>>
+    readonly topics?: Readonly<Record<string, JsonValue>>
+    readonly casNodes?: readonly { readonly hash: string; readonly bytes: string; readonly links?: readonly string[] }[]
+  } & OpOptions): Promise<ApplicationOperation> {
+    const group = options.group ?? DEFAULT_KEY_GROUP
+    const pinnedImports: Record<string, JsonValue> = {}
+    const modules: Record<string, string> = {}
+    for (const [spec, val] of Object.entries(options.imports ?? {})) {
+      if (val === null || val.startsWith('cas:sha256-')) {
+        pinnedImports[spec] = val
+      } else {
+        const hash = await this.#o.cas.put(utf8(val), [], 'private')
+        const ref = `cas:sha256-${hash}`
+        pinnedImports[spec] = ref
+        modules[ref] = val
+      }
+    }
+    return this.#o.submit({
+      awaitMaterialized: true,
+      ...opFields(options),
+      updates: [{
+        topic: privateReducersTopic(group),
+        input: {
+          ...(Object.keys(pinnedImports).length > 0 ? { imports: pinnedImports } : {}),
+          ...(options.topics !== undefined ? { topics: options.topics as JsonValue } : {}),
+          ...(Object.keys(modules).length > 0 ? { modules } : {}),
+          ...(options.casNodes !== undefined && options.casNodes.length > 0 ? { casNodes: options.casNodes as unknown as JsonValue } : {}),
         },
       }],
     })

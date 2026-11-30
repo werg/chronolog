@@ -1088,7 +1088,7 @@ describe('Verification Island 8 — Bridge Descriptors, Omitted-Op Replay Proofs
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const modHash = await cas.put(utf8(GOPD_PROBE_REDUCER), [], 'public')
     const imports = { 'probe/gopd': `cas:sha256-${modHash}` }
-    const sandbox = new QuickJsSandbox({ nativeJets: 'off' })
+    const sandbox = new QuickJsSandbox()
     CLEANUPS.push(async () => { sandbox.dispose() })
 
     const leafArb = fc.oneof(fc.constant(null), fc.boolean(), fc.integer({ min: -500, max: 500 }), fc.string({ maxLength: 16 }))

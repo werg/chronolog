@@ -110,7 +110,6 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     ...(wire.sqlite ? { sqliteDriver: await driver() } : {}),
     ...(wire.watchdogMs === undefined ? {} : { watchdogMs: wire.watchdogMs }),
     ...(wire.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: wire.unmeteredWatchdogMs }),
-    ...(wire.nativeJets === undefined ? {} : { nativeJets: wire.nativeJets }),
     ...(wire.vmImages === undefined ? {} : { vmImages: wire.vmImages }),
   })
 

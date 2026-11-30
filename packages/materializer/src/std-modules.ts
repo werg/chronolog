@@ -1,4 +1,5 @@
 import { utf8 } from '@chronolog/canonical'
+import type { JsonValue } from '@chronolog/protocol'
 import {
   computeCasHash,
   putPackageDag,
@@ -458,6 +459,209 @@ export const signedReleases = {
       }
     }
     return stateView(cur);
+  },
+};
+
+const PRIV_PUB_HEX32 = /^[0-9a-f]{64}$/;
+const PRIV_PUB_NONCE = /^[0-9a-f]{24}$/;
+const PRIV_PUB_BRANCH = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+function normalizePrivPubState(state) {
+  const s = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
+  const defaultBranch = typeof s.defaultBranch === 'string' && PRIV_PUB_BRANCH.test(s.defaultBranch) ? s.defaultBranch : 'main';
+  const branches = s.branches && typeof s.branches === 'object' && !Array.isArray(s.branches) ? { ...s.branches } : {};
+  const routes = s.routes && typeof s.routes === 'object' && !Array.isArray(s.routes) ? { ...s.routes } : {};
+  return { format: 'tendriller-private-publications/v1', defaultBranch, branches, routes };
+}
+
+function validEncBlobMeta(b) {
+  return Boolean(
+    b && typeof b === 'object' && !Array.isArray(b)
+    && typeof b.cipherHash === 'string' && PRIV_PUB_HEX32.test(b.cipherHash)
+    && typeof b.cipherSize === 'number' && Number.isSafeInteger(b.cipherSize) && b.cipherSize > 0
+    && typeof b.nonce === 'string' && PRIV_PUB_NONCE.test(b.nonce)
+    && typeof b.epoch === 'number' && Number.isSafeInteger(b.epoch) && b.epoch >= 0
+    && typeof b.group === 'string' && (b.group === 'default' || PRIV_PUB_HEX32.test(b.group))
+  );
+}
+
+/**
+ * Encrypted publication & branch manifest reducer for chronolog.publications.<group>.
+ * Stores encrypted app bundle metadata, per-file plaintext SHA-256 verification digests,
+ * encrypted static content blobs, and encrypted per-participant branch routes inside the
+ * group's encrypted partition so the host never sees private branch names, UI files, or params.
+ */
+export const privatePublications = {
+  reduce(state, tx, ctx) {
+    const input = tx.payload;
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_input' };
+    const cur = normalizePrivPubState(state);
+    const maxHistory = 16;
+
+    if (input.action === 'setDefaultBranch') {
+      if (!ctx.can('administrator')) return { ok: false, code: 'admin_required' };
+      if (typeof input.branch !== 'string' || !PRIV_PUB_BRANCH.test(input.branch)) return { ok: false, code: 'invalid_branch' };
+      return {
+        ok: true,
+        state: { ...cur, defaultBranch: input.branch },
+        events: [{ topic: 'private_publications.default_branch', payload: { branch: input.branch } }],
+      };
+    }
+
+    if (input.action === 'setRoute' || input.action === 'clearRoute') {
+      if (!ctx.can('administrator')) return { ok: false, code: 'admin_required' };
+      if (typeof input.subject !== 'string' || input.subject.length === 0 || input.subject.length > 160) return { ok: false, code: 'invalid_route' };
+      const routes = { ...cur.routes };
+      if (input.action === 'clearRoute') {
+        delete routes[input.subject];
+      } else {
+        if (typeof input.branch !== 'string' || !PRIV_PUB_BRANCH.test(input.branch)) return { ok: false, code: 'invalid_branch' };
+        routes[input.subject] = input.branch;
+      }
+      return {
+        ok: true,
+        state: { ...cur, routes },
+        events: [{ topic: 'private_publications.route', payload: { subject: input.subject, branch: input.action === 'clearRoute' ? null : input.branch } }],
+      };
+    }
+
+    if (input.action === 'deleteBranch') {
+      if (!ctx.can('administrator')) return { ok: false, code: 'admin_required' };
+      if (typeof input.branch !== 'string' || !PRIV_PUB_BRANCH.test(input.branch)) return { ok: false, code: 'invalid_branch' };
+      if (input.branch === cur.defaultBranch) return { ok: false, code: 'cannot_delete_default_branch' };
+      const branches = { ...cur.branches };
+      delete branches[input.branch];
+      return {
+        ok: true,
+        state: { ...cur, branches },
+        events: [{ topic: 'private_publications.branch_deleted', payload: { branch: input.branch } }],
+      };
+    }
+
+    if (input.action !== 'publish') return { ok: false, code: 'unknown_action' };
+    if (!ctx.can('publisher') && !ctx.can('administrator')) return { ok: false, code: 'publisher_required' };
+
+    const branch = input.branch === undefined ? cur.defaultBranch : input.branch;
+    if (typeof branch !== 'string' || !PRIV_PUB_BRANCH.test(branch)) return { ok: false, code: 'invalid_branch' };
+    const prev = Object.prototype.hasOwnProperty.call(cur.branches, branch) ? cur.branches[branch] : null;
+    const prevRev = prev && Number.isSafeInteger(prev.revision) ? prev.revision : 0;
+    if (input.expectedRevision !== undefined && input.expectedRevision !== prevRev) {
+      return { ok: false, code: 'revision_conflict' };
+    }
+
+    const rel = input.release;
+    if (!rel || typeof rel !== 'object' || Array.isArray(rel)) return { ok: false, code: 'invalid_release' };
+    if (rel.format !== 'tendriller-encrypted-release/v1') return { ok: false, code: 'invalid_release' };
+    if (typeof rel.entry !== 'string' || rel.entry.length === 0 || rel.entry.length > 256) return { ok: false, code: 'invalid_release' };
+    if (!validEncBlobMeta(rel.bundle) || typeof rel.bundle.plainRootHash !== 'string' || !PRIV_PUB_HEX32.test(rel.bundle.plainRootHash)) {
+      return { ok: false, code: 'invalid_release' };
+    }
+    if (!Array.isArray(rel.files) || rel.files.length === 0 || rel.files.length > 512) return { ok: false, code: 'invalid_release' };
+    const cleanFiles = [];
+    for (const f of rel.files) {
+      if (!f || typeof f !== 'object' || typeof f.path !== 'string' || f.path.length === 0 || f.path.length > 256
+        || typeof f.sha256 !== 'string' || !PRIV_PUB_HEX32.test(f.sha256)
+        || typeof f.size !== 'number' || !Number.isSafeInteger(f.size) || f.size < 0
+        || typeof f.type !== 'string' || f.type.length === 0) {
+        return { ok: false, code: 'invalid_release' };
+      }
+      cleanFiles.push({ path: f.path, sha256: f.sha256, size: f.size, type: f.type });
+    }
+    const cleanBlobs = {};
+    if (rel.blobs !== undefined) {
+      if (!rel.blobs || typeof rel.blobs !== 'object' || Array.isArray(rel.blobs)) return { ok: false, code: 'invalid_release' };
+      for (const [bp, bm] of Object.entries(rel.blobs)) {
+        if (typeof bp !== 'string' || bp.length === 0 || bp.length > 256 || !validEncBlobMeta(bm)
+          || typeof bm.plainHash !== 'string' || !PRIV_PUB_HEX32.test(bm.plainHash)
+          || typeof bm.plainSize !== 'number' || !Number.isSafeInteger(bm.plainSize) || bm.plainSize < 0
+          || typeof bm.type !== 'string' || bm.type.length === 0) {
+          return { ok: false, code: 'invalid_release' };
+        }
+        cleanBlobs[bp] = {
+          cipherHash: bm.cipherHash,
+          cipherSize: bm.cipherSize,
+          plainHash: bm.plainHash,
+          plainSize: bm.plainSize,
+          type: bm.type,
+          nonce: bm.nonce,
+          epoch: bm.epoch,
+          group: bm.group,
+        };
+      }
+    }
+    const cleanCss = Array.isArray(rel.css) ? rel.css.filter(c => typeof c === 'string' && c.length > 0 && c.length <= 256) : [];
+    const normalizedRelease = {
+      format: 'tendriller-encrypted-release/v1',
+      entry: rel.entry,
+      ...(cleanCss.length > 0 ? { css: cleanCss } : {}),
+      ...(rel.params !== undefined && rel.params !== null && typeof rel.params === 'object' && !Array.isArray(rel.params) ? { params: rel.params } : {}),
+      bundle: {
+        cipherHash: rel.bundle.cipherHash,
+        cipherSize: rel.bundle.cipherSize,
+        plainRootHash: rel.bundle.plainRootHash,
+        nonce: rel.bundle.nonce,
+        epoch: rel.bundle.epoch,
+        group: rel.bundle.group,
+      },
+      files: cleanFiles,
+      ...(Object.keys(cleanBlobs).length > 0 ? { blobs: cleanBlobs } : {}),
+      ...(typeof rel.commitSha === 'string' ? { commitSha: rel.commitSha } : {}),
+      ...(typeof rel.message === 'string' ? { message: rel.message } : {}),
+    };
+    const revision = prevRev + 1;
+    const record = {
+      opId: tx.opId,
+      author: tx.author,
+      authorTimestampMs: tx.authorTimestampMs,
+      branch,
+      revision,
+      release: normalizedRelease,
+    };
+    const history = (prev && Array.isArray(prev.history) ? prev.history : []).concat([record]).slice(-maxHistory);
+    const branches = { ...cur.branches, [branch]: { name: branch, revision, current: record, history } };
+    return {
+      ok: true,
+      state: { ...cur, branches },
+      events: [{ topic: 'private_publications.published', payload: { branch, revision, opId: tx.opId } }],
+    };
+  },
+  query(state, input) {
+    const cur = normalizePrivPubState(state);
+    if (input && typeof input === 'object') {
+      if (input.kind === 'branches') {
+        const list = Object.keys(cur.branches).sort().map(name => {
+          const b = cur.branches[name];
+          return { name: b.name, revision: b.revision, current: b.current };
+        });
+        return { defaultBranch: cur.defaultBranch, branches: list, routes: cur.routes };
+      }
+      if (typeof input.opId === 'string') {
+        for (const name of Object.keys(cur.branches)) {
+          const b = cur.branches[name];
+          if (b && b.current && b.current.opId === input.opId) return b.current;
+          const found = (b && Array.isArray(b.history) ? b.history : []).find(r => r.opId === input.opId);
+          if (found) return found;
+        }
+        return null;
+      }
+      const target = typeof input.branch === 'string' ? input.branch : cur.defaultBranch;
+      const b = Object.prototype.hasOwnProperty.call(cur.branches, target) ? cur.branches[target] : null;
+      if (input.history === true) return b && Array.isArray(b.history) ? b.history : [];
+      if (typeof input.branch === 'string') {
+        return b
+          ? { defaultBranch: cur.defaultBranch, branch: target, revision: b.revision, current: b.current, history: b.history }
+          : { defaultBranch: cur.defaultBranch, branch: target, revision: 0, current: null, history: [] };
+      }
+    }
+    const def = Object.prototype.hasOwnProperty.call(cur.branches, cur.defaultBranch) ? cur.branches[cur.defaultBranch] : null;
+    return {
+      format: cur.format,
+      defaultBranch: cur.defaultBranch,
+      revision: def ? def.revision : 0,
+      current: def ? def.current : null,
+      branches: cur.branches,
+      routes: cur.routes,
+    };
   },
 };
 `.trimStart()
@@ -1680,6 +1884,55 @@ export const STANDARD_MODULE_IMPORTS: Readonly<Record<string, string>> = Object.
     Object.entries(STANDARD_MODULE_SOURCES).map(([spec, src]) => [spec, `cas:sha256-${computeCasHash(utf8(src))}`]),
   ),
 )
+
+const STANDARD_ADMISSION_REF = STANDARD_MODULE_IMPORTS['chronolog/admission']!
+const STANDARD_ADMISSION_EXPORTS = new Set(['attestedAdmission', 'openAdmission', 'multisigAdmission'])
+
+/**
+ * True when `(moduleSpecifier, exportName)` resolves directly to the exact pinned standard
+ * `chronolog/admission` module (`attestedAdmission`, `openAdmission`, or `multisigAdmission`)
+ * without `closedImports` (which changes module resolution).
+ */
+export function isStandardAdmissionModule(
+  imports: Readonly<Record<string, string>>,
+  moduleSpecifier: string,
+  exportName: string,
+  closedImports?: boolean,
+): boolean {
+  if (closedImports === true || !STANDARD_ADMISSION_EXPORTS.has(exportName)) return false
+  const resolved = moduleSpecifier.startsWith('cas:sha256-') ? moduleSpecifier : imports[moduleSpecifier]
+  return resolved === STANDARD_ADMISSION_REF
+}
+
+/**
+ * True when the standard `chronolog/admission` `authorize` / `can` checks for `actor` against
+ * `state` (without a per-op attestation) do not depend on `authorTimestampMs`: neither the
+ * actor's member record carries `expiresAtMs` nor `openAdmission.antiSpam.minIntervalMs` is active.
+ */
+export function admissionActorIsTimeIndependent(state: JsonValue, actor: string): boolean {
+  if (state === null || typeof state !== 'object' || Array.isArray(state)) return true
+  const obj = state as Readonly<Record<string, JsonValue>>
+  const antiSpam = obj.antiSpam
+  if (antiSpam !== undefined && antiSpam !== null && typeof antiSpam === 'object' && !Array.isArray(antiSpam)) {
+    const minInterval = (antiSpam as Readonly<Record<string, JsonValue>>).minIntervalMs
+    if (typeof minInterval === 'number' && minInterval > 0) return false
+  }
+  for (const field of ['members', 'administrators'] as const) {
+    const map = obj[field]
+    if (map !== undefined && map !== null && typeof map === 'object' && !Array.isArray(map)) {
+      const m = map as Readonly<Record<string, JsonValue>>
+      const bucket = actor.length >= 2 && Object.hasOwn(m, actor.slice(0, 2)) ? m[actor.slice(0, 2)] : undefined
+      const rec = bucket !== undefined && bucket !== null && typeof bucket === 'object' && !Array.isArray(bucket) && Object.hasOwn(bucket, actor)
+        ? (bucket as Readonly<Record<string, JsonValue>>)[actor]
+        : (Object.hasOwn(m, actor) ? m[actor] : undefined)
+      if (rec !== undefined && rec !== null && typeof rec === 'object' && !Array.isArray(rec)) {
+        const exp = (rec as Readonly<Record<string, JsonValue>>).expiresAtMs
+        if (exp !== undefined && exp !== null) return false
+      }
+    }
+  }
+  return true
+}
 
 /** Seed all standard audited ES modules into CAS (public partition) and return their pinned import map entries. */
 export async function seedStandardModules(cas: ContentAddressedStore): Promise<Record<string, string>> {

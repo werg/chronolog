@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { builtinModules } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
@@ -11,6 +12,7 @@ import { build } from 'esbuild';
 import ts from 'typescript';
 
 const root = resolve(import.meta.dirname, '..');
+const nodeBuiltinSet = new Set(builtinModules.flatMap(name => name.startsWith('node:') ? [name, name.slice(5)] : [name, `node:${name}`]));
 const { values } = parseArgs({
   options: {
     output: { type: 'string', default: 'artifacts/peer-session' },
@@ -22,21 +24,24 @@ const output = resolve(values.output), packageRoot = join(output, 'package');
 const nativeRtc = !values['no-native-rtc'];
 const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse', 'HEAD^{tree}']).trim();
 
-const entries = Object.fromEntries([
+const portableEntries = Object.fromEntries([
   'index', 'native', 'browser', 'worker', 'webrtc', 'websocket', 'kernel', 'mirror', 'workerd-plugin', 'testing', 'reducer-worker',
-  ...(nativeRtc ? ['webrtc-native'] : []),
 ].map(name => [name, join(root, 'packages/peer-session/src', `${name}.ts`)]));
+
+const entries = {
+  ...portableEntries,
+  ...(nativeRtc ? { 'webrtc-native': join(root, 'packages/peer-session/src/webrtc-native.ts') } : {}),
+};
 
 const pureExternals = [
   'node:*',
   'module',
   'quickjs-emscripten-core',
   '@jitl/quickjs-ng-wasmfile-release-sync',
-  ...(nativeRtc ? ['werift'] : []),
 ];
 
 const bundled = await build({
-  entryPoints: entries,
+  entryPoints: portableEntries,
   outdir: packageRoot,
   write: false,
   bundle: true,
@@ -53,15 +58,60 @@ const bundled = await build({
   chunkNames: 'chunks/[name]-[hash]',
 });
 
-const runtimeInputs = Object.keys(bundled.metafile.inputs).sort();
+let nativeRtcBundled = null;
+if (nativeRtc) {
+  const normalizeNodeBuiltins = {
+    name: 'normalize-node-builtins',
+    setup(b) {
+      b.onResolve({ filter: /^\.\/webrtc\.js$/ }, args => {
+        if (args.importer.endsWith('webrtc-native.ts')) return { path: './webrtc.mjs', external: true };
+        return undefined;
+      });
+      b.onResolve({ filter: /^[^./][^:]*$/ }, args => {
+        if (nodeBuiltinSet.has(args.path)) {
+          return { path: args.path === 'module' ? 'module' : `node:${args.path}`, external: true };
+        }
+        return undefined;
+      });
+    },
+  };
+  nativeRtcBundled = await build({
+    entryPoints: { 'webrtc-native': entries['webrtc-native'] },
+    outdir: packageRoot,
+    write: false,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node22',
+    metafile: true,
+    absWorkingDir: root,
+    external: [...pureExternals, './webrtc.mjs'],
+    plugins: [normalizeNodeBuiltins],
+    banner: { js: "import { createRequire as __chronologCreateRequire } from 'node:module'; const require = __chronologCreateRequire(import.meta.url);" },
+    outExtension: { '.js': '.mjs' },
+  });
+}
+
+const allOutputs = {
+  ...bundled.metafile.outputs,
+  ...(nativeRtcBundled ? nativeRtcBundled.metafile.outputs : {}),
+};
+const allOutputFiles = [
+  ...bundled.outputFiles,
+  ...(nativeRtcBundled ? nativeRtcBundled.outputFiles : []),
+];
+const runtimeInputs = [...new Set([
+  ...Object.keys(bundled.metafile.inputs),
+  ...(nativeRtcBundled ? Object.keys(nativeRtcBundled.metafile.inputs) : []),
+])].sort();
 assert(
-  Object.values(bundled.metafile.outputs).flatMap(value => value.imports).every(value =>
+  Object.values(allOutputs).flatMap(value => value.imports).every(value =>
     !value.external ||
     value.path.startsWith('node:') ||
     value.path === 'module' ||
+    value.path === './webrtc.mjs' ||
     value.path === 'quickjs-emscripten-core' ||
-    value.path === '@jitl/quickjs-ng-wasmfile-release-sync' ||
-    (nativeRtc && value.path === 'werift')),
+    value.path === '@jitl/quickjs-ng-wasmfile-release-sync'),
   'The session artifact may import only declared zero-node-gyp runtime dependencies',
 );
 
@@ -88,7 +138,7 @@ for (const entry of ['index', 'browser', 'worker', 'webrtc', 'websocket', 'kerne
 
 // Verify passive browser/worker/index entrypoints do not eagerly load durable storage, QuickJS, or SQLite-CAS.
 const outputName = path => relative(packageRoot, resolve(root, path)).replaceAll('\\', '/');
-const runtimeModules = Object.fromEntries(Object.entries(bundled.metafile.outputs).map(([path, value]) => [outputName(path), {
+const runtimeModules = Object.fromEntries(Object.entries(allOutputs).map(([path, value]) => [outputName(path), {
   inputs: Object.entries(value.inputs).filter(([, input]) => input.bytesInOutput > 0).map(([src]) => src).sort(),
   imports: value.imports.map(input => ({ path: input.external ? input.path : outputName(input.path), kind: input.kind, external: input.external === true })),
 }]));
@@ -146,7 +196,7 @@ const version = `0.0.0-g${suffix}`;
 await rm(packageRoot, { force: true, recursive: true });
 await mkdir(packageRoot, { recursive: true });
 const files = new Map();
-for (const file of bundled.outputFiles) files.set(relative(packageRoot, file.path).replaceAll('\\', '/'), file.contents);
+for (const file of allOutputFiles) files.set(relative(packageRoot, file.path).replaceAll('\\', '/'), file.contents);
 for (const [path, content] of declaration.files) files.set(path, content);
 for (const name of Object.keys(entries)) files.set(`${name}.d.ts`, `export * from './types/packages/peer-session/src/${name}.js';\n`);
 files.set('wasm/sqlite-cas.wasm', sqliteWasmBytes);
@@ -162,17 +212,24 @@ const exportsMap = {
   './sqlite-cas-manifest.json': './wasm/manifest.json',
 };
 
+const weriftDir = nativeRtc ? join(root, 'packages/transport-webrtc/node_modules/werift') : null;
+const weriftVersion = nativeRtc ? JSON.parse(await readFile(join(weriftDir, 'package.json'), 'utf8')).version : null;
+const bundledNativeRtc = nativeRtc ? `werift@${weriftVersion}` : null;
+if (nativeRtc) {
+  const thirdParty = await readFile(join(weriftDir, 'THIRD_PARTY_LICENSES_LIBWEBRTC.txt'), 'utf8').catch(() => '');
+  files.set('THIRD_PARTY_NOTICES.txt', `werift@${weriftVersion} (MIT License)\n\n${thirdParty}`.trim() + '\n');
+}
+
 files.set('package.json', JSON.stringify({
   name: '@chronolog/peer-session',
   version,
   type: 'module',
-  description: 'Chronolog Merkle-DAG CRDT peer sessions with hash-pinned QuickJS-NG reducers, deterministic SQLite-CAS WASM, and zero native builds',
+  description: 'Chronolog Merkle-DAG CRDT peer sessions with hash-pinned QuickJS-NG reducers, deterministic SQLite-CAS WASM, bundled pure-JS WebRTC, and zero native builds',
   exports: exportsMap,
-  files: ['*.mjs', '*.d.ts', 'chunks', 'types', 'wasm', 'README.md', 'provenance.json'],
+  files: ['*.mjs', '*.d.ts', 'chunks', 'types', 'wasm', 'README.md', ...(nativeRtc ? ['THIRD_PARTY_NOTICES.txt'] : []), 'provenance.json'],
   dependencies: {
     'quickjs-emscripten-core': '0.32.0',
     '@jitl/quickjs-ng-wasmfile-release-sync': '0.32.0',
-    ...(nativeRtc ? { werift: '0.27.0' } : {}),
   },
   engines: { node: '>=22.15' },
 }, null, 2) + '\n');
@@ -196,6 +253,7 @@ await writeFile(join(packageRoot, 'provenance.json'), JSON.stringify({
   runtimeInputs,
   runtimeModules,
   nativeRtc,
+  bundledNativeRtc,
   sqliteCas: sqliteManifest,
   sha256,
 }, null, 2) + '\n');
@@ -236,7 +294,7 @@ function declarations(entryPoints) {
       return `${quote}${local}${quote}`;
     });
     const imports = ts.preProcessFile(rewritten, true).importedFiles.map(value => value.fileName);
-    assert(imports.every(name => name.startsWith('.') || name === 'werift' || name === 'quickjs-emscripten-core'),
+    assert(imports.every(name => name.startsWith('.') || name === 'quickjs-emscripten-core'),
       `Declarations must be self-contained: ${relative(root, path)} -> ${imports}`);
     files.set(relative(packageRoot, path).replaceAll('\\', '/'), rewritten);
   });

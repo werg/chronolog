@@ -9,7 +9,6 @@ export default tseslint.config(
       ".chronolog/**",
       "coverage/**",
       "artifacts/**",
-      "packages/materializer/src/std/jets.generated.ts",
       "bench/**",
       "dist/**",
       "node_modules/**",

@@ -3,7 +3,6 @@ import { assertValidReducersConfig, type JsonValue } from '@chronolog/protocol'
 import { createSigningIdentity } from '@chronolog/authority'
 import { STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
 import { resolveFuel } from '@chronolog/materializer'
-import { perfCounters } from '@chronolog/canonical'
 import { createLogGenesis } from './genesis.js'
 import { sessionFixture } from './test-fixture.js'
 
@@ -54,8 +53,6 @@ describe("a 'trusted' log in a session", () => {
       await a.submit({ visibility: 'encrypted', awaitMaterialized: true, updates: [{ topic: 'messages', input: 'hello' }] })
       await b.mergeFacts(await a.exportFacts())
       expect(a.status.stuck).toBeUndefined()
-      // The std control calls ran as native jets.
-      expect(perfCounters()['vm.native.call'] ?? 0).toBeGreaterThan(0)
       const read = async (s: typeof a) => JSON.stringify((await s.query('messages')).value)
       expect(await read(a)).toContain('hello')
       expect(await read(b)).toBe(await read(a))

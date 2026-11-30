@@ -1,0 +1,394 @@
+import { describe, expect, it } from 'vitest'
+import type { JsonValue } from '@chronolog/protocol'
+import { MemoryBytesStore } from '@chronolog/records'
+import { createSqliteCasDriver } from 'chronolog-db'
+import { openApplicationDevice } from './device.js'
+import { createLogGenesis } from './genesis.js'
+import { privateGroupTopic, privatePublicationsTopic, privateReducersTopic } from './index.js'
+import { planPrivateReducerSync } from './reducer-sync.js'
+import { createApplicationSession } from './runtime.js'
+
+const NOTES_REDUCER = `
+export default {
+  reduce(state, tx) {
+    const list = Array.isArray(state?.items) ? [...state.items] : [];
+    if (tx.payload?.action === 'add' && typeof tx.payload.text === 'string') {
+      list.push({ id: tx.opId, text: tx.payload.text });
+      return { ok: true, state: { items: list } };
+    }
+    return { ok: false, code: 'bad_action' };
+  },
+  query(state) {
+    return Array.isArray(state?.items) ? state.items : [];
+  },
+  describe() {
+    return { commands: [{ name: 'add', description: 'Add a note', input: { type: 'object', properties: { text: { type: 'string' } } } }], queries: [] };
+  },
+};
+`
+
+const NOTES_REDUCER_V2 = `
+export default {
+  reduce(state, tx) {
+    const list = Array.isArray(state?.items) ? [...state.items] : [];
+    if (tx.payload?.action === 'add') {
+      list.push({ id: tx.opId, text: 'v2:' + String(tx.payload.text) });
+      return { ok: true, state: { items: list } };
+    }
+    return { ok: false, code: 'bad_action' };
+  },
+  query(state) { return Array.isArray(state?.items) ? state.items : []; },
+};
+`
+
+const SQL_REDUCER = `
+import { openDb } from 'chronolog:sqlite';
+export default {
+  reduce(state, tx) {
+    const db = openDb(state || null);
+    try {
+      db.exec('CREATE TABLE IF NOT EXISTS secret_rows (id TEXT PRIMARY KEY, val TEXT NOT NULL)');
+      if (tx.payload?.action === 'put') {
+        db.exec('INSERT OR REPLACE INTO secret_rows(id, val) VALUES (?, ?)', [String(tx.payload.id), String(tx.payload.val)]);
+        return { ok: true, state: db.commit() };
+      }
+      return { ok: false, code: 'unknown' };
+    } finally {
+      db.close();
+    }
+  },
+  query(state) {
+    if (!state) return [];
+    const db = openDb(state);
+    try {
+      return db.query('SELECT id, val FROM secret_rows ORDER BY id').rows;
+    } finally {
+      db.close();
+    }
+  },
+};
+`
+
+describe('private app reducers (chronolog.reducers.<group>)', () => {
+  it('keeps app reducers, schemas, and topic names off public $reducers and hydrates cold peers from blind mailbox alone', async () => {
+    const [admin, peer, host] = await Promise.all([0, 1, 2].map(() => openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
+
+    const gen = await createLogGenesis({
+      privateLog: true,
+      creator: { publicKey: admin!.identity.publicKey, wrapKey: admin!.wrapKey.publicKey, administrator: true, writer: true, reader: true, publisher: true },
+      members: [{ publicKey: peer!.identity.publicKey, wrapKey: peer!.wrapKey.publicKey, writer: true, reader: true }],
+    })
+
+    // Genesis itself contains zero app topics and zero app imports.
+    const pubReducersAtGenesis = gen.genesis.initialTopics.$reducers as { imports: Record<string, string>; topics: Record<string, unknown> }
+    expect(Object.keys(pubReducersAtGenesis.topics).every(t => t.startsWith('$'))).toBe(true)
+    expect(Object.keys(pubReducersAtGenesis.imports).every(s => s.startsWith('chronolog/'))).toBe(true)
+
+    const sAdmin = await createApplicationSession({
+      device: admin!,
+      genesis: gen.genesisBytes,
+      casNodes: gen.casNodes,
+      epochKeys: new Map([[0, gen.epoch0Key!]]),
+    })
+    const sHost = await createApplicationSession({
+      device: host!,
+      genesis: gen.genesisBytes,
+      casNodes: gen.casNodes.filter(n => n.partition === 'public'),
+      blindHostMode: true,
+    })
+    const sPeer = await createApplicationSession({
+      device: peer!,
+      genesis: gen.genesisBytes,
+      casNodes: gen.casNodes.filter(n => n.partition === 'public'),
+    })
+    try {
+      await sAdmin.rotateEpoch()
+
+      // Bind private app reducer in `chronolog.reducers.default` and write to `notes`.
+      const regOp = await sAdmin.updatePrivateReducers({
+        imports: { 'app/notes': NOTES_REDUCER },
+        topics: { notes: { module: 'app/notes' } },
+      })
+      expect((await regOp.materialized()).outcome).toBe('accepted')
+
+      const addOp = await sAdmin.submit({
+        awaitMaterialized: true,
+        updates: [{ topic: 'notes', input: { action: 'add', text: 'top secret journal entry' } }],
+      })
+      expect((await addOp.materialized()).outcome).toBe('accepted')
+      expect((await sAdmin.query('notes')).value).toHaveLength(1)
+
+      // Blind host sees ONLY public control facts — zero app topics, zero app imports, zero private CAS.
+      const hostFacts = await sAdmin.exportFacts({ includePrivateCas: false })
+      await sHost.mergeFacts(hostFacts)
+      const hostReducers = sHost.topic('$reducers') as { imports: Record<string, string>; topics: Record<string, unknown> }
+      expect(Object.keys(hostReducers.topics).every(t => t.startsWith('$'))).toBe(true)
+      expect(Object.keys(hostReducers.imports).every(s => s.startsWith('chronolog/'))).toBe(true)
+      expect(sHost.topic('notes')).toBeNull()
+      expect(sHost.topic(privateReducersTopic('default'))).toBeNull()
+
+      // Cold peer syncs ONLY from the blind host (publicOps + encryptedEnvelopes + public CAS only — ZERO private CAS!).
+      await sPeer.mergeFacts({
+        ...hostFacts,
+        casNodes: hostFacts.casNodes.filter(n => n.partition === 'public'),
+      })
+
+      const peerNotes = (await sPeer.query('notes')).value as Array<{ text: string }>
+      expect(peerNotes).toHaveLength(1)
+      expect(peerNotes[0]!.text).toBe('top secret journal entry')
+      expect(sPeer.partitionRoots()).toEqual(sAdmin.partitionRoots())
+
+      // Describe discovers the private app topic cleanly.
+      const desc = await sPeer.describe()
+      expect(desc.commands.some(c => c.name === 'add')).toBe(true)
+    } finally {
+      await sAdmin.close()
+      await sHost.close()
+      await sPeer.close()
+    }
+  })
+
+  it('triggers lazy SQLite-CAS loading for private SQLite reducers', async () => {
+    const [admin, peer] = await Promise.all([0, 1].map(() => openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
+    const gen = await createLogGenesis({
+      privateLog: true,
+      creator: { publicKey: admin!.identity.publicKey, wrapKey: admin!.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+      members: [{ publicKey: peer!.identity.publicKey, wrapKey: peer!.wrapKey.publicKey, writer: true, reader: true }],
+    })
+
+    const sqliteDriver = await createSqliteCasDriver()
+    const sAdmin = await createApplicationSession({
+      device: admin!,
+      genesis: gen.genesisBytes,
+      casNodes: gen.casNodes,
+      epochKeys: new Map([[0, gen.epoch0Key!]]),
+      sqliteDriver,
+    })
+    const sPeer = await createApplicationSession({
+      device: peer!,
+      genesis: gen.genesisBytes,
+      casNodes: gen.casNodes.filter(n => n.partition === 'public'),
+    })
+    try {
+      await sAdmin.rotateEpoch()
+
+      const plan = await planPrivateReducerSync({
+        current: null,
+        imports: { 'app/sql': SQL_REDUCER },
+        topics: { vault: { module: 'app/sql' } },
+      })
+      expect(plan.input).not.toBeNull()
+      const reg = await sAdmin.submit({
+        awaitMaterialized: true,
+        updates: [{ topic: privateReducersTopic('default'), input: plan.input as unknown as JsonValue }],
+      })
+      expect((await reg.materialized()).outcome).toBe('accepted')
+
+      const put = await sAdmin.submit({
+        awaitMaterialized: true,
+        updates: [{ topic: 'vault', input: { action: 'put', id: 'k1', val: 'classified' } }],
+      })
+      expect((await put.materialized()).outcome).toBe('accepted')
+      expect((await sAdmin.query('vault')).value).toEqual([['k1', 'classified']])
+
+      // Cold peer without eager sqliteDriver still loads SQLite lazily when replaying encrypted reducers.
+      const blindFacts = await sAdmin.exportFacts({ includePrivateCas: false })
+      await sPeer.mergeFacts({
+        ...blindFacts,
+        casNodes: blindFacts.casNodes.filter(n => n.partition === 'public'),
+      })
+      expect((await sPeer.query('vault')).value).toEqual([['k1', 'classified']])
+      expect(sPeer.partitionRoots()).toEqual(sAdmin.partitionRoots())
+    } finally {
+      await sAdmin.close()
+      await sPeer.close()
+    }
+  })
+
+  it('isolates subgroup reducers & seals in chronolog.reducers.<G> and chronolog.seals.<G>', async () => {
+    const [admin, exec, member] = await Promise.all([0, 1, 2].map(() => openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
+    const gen = await createLogGenesis({
+      privateLog: true,
+      creator: { publicKey: admin!.identity.publicKey, wrapKey: admin!.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+      members: [
+        { publicKey: exec!.identity.publicKey, wrapKey: exec!.wrapKey.publicKey, writer: true, reader: true },
+        { publicKey: member!.identity.publicKey, wrapKey: member!.wrapKey.publicKey, writer: true, reader: true },
+      ],
+    })
+
+    const sAdmin = await createApplicationSession({
+      device: admin!,
+      genesis: gen.genesisBytes,
+      casNodes: gen.casNodes,
+      epochKeys: new Map([[0, gen.epoch0Key!]]),
+    })
+    const sExec = await createApplicationSession({
+      device: exec!,
+      genesis: gen.genesisBytes,
+      casNodes: gen.casNodes.filter(n => n.partition === 'public'),
+    })
+    const sMember = await createApplicationSession({
+      device: member!,
+      genesis: gen.genesisBytes,
+      casNodes: gen.casNodes.filter(n => n.partition === 'public'),
+    })
+    try {
+      await sAdmin.rotateEpoch()
+
+      // Create restricted key group for execs only (no topics named in public `$reducers`!).
+      const { groupId } = await sAdmin.groups.create({ members: [admin!.identity.publicKey, exec!.identity.publicKey] })
+      const secretTopic = privateGroupTopic(groupId, 'board_notes')
+
+      const bindExec = await sAdmin.updatePrivateReducers({
+        group: groupId,
+        imports: { 'exec/notes': NOTES_REDUCER },
+        topics: { [secretTopic]: { module: 'exec/notes' } },
+      })
+      expect((await bindExec.materialized()).outcome).toBe('accepted')
+
+      const writeExec = await sAdmin.submit({
+        awaitMaterialized: true,
+        updates: [{ topic: secretTopic, input: { action: 'add', text: 'exec-only memo' } }],
+      })
+      expect((await writeExec.materialized()).outcome).toBe('accepted')
+
+      // Seal the private reducer: goes to `chronolog.seals.<groupId>`, NOT public `$seals.reducers`!
+      const sealOp = await sAdmin.seal({ reducers: [secretTopic] })
+      expect((await sealOp.materialized()).outcome).toBe('accepted')
+      expect(Object.keys(sAdmin.seals().reducers)).toEqual([])
+
+      // Attempting to upgrade the sealed private reducer is rejected!
+      const upgradeOp = await sAdmin.updatePrivateReducers({
+        group: groupId,
+        imports: { 'exec/notes': NOTES_REDUCER_V2 },
+      })
+      const upgradeOutcome = await upgradeOp.materialized()
+      expect(upgradeOutcome.outcome).toBe('rejected')
+      expect(upgradeOutcome.rejectionCode).toBe('seal:reducer_locked')
+
+      // Public `$reducers` remains completely free of subgroup topics and imports.
+      const pubReducers = sAdmin.topic('$reducers') as { topics: Record<string, unknown>; imports: Record<string, string> }
+      expect(Object.keys(pubReducers.topics).every(t => t.startsWith('$'))).toBe(true)
+
+      const blindFacts = await sAdmin.exportFacts({ includePrivateCas: false })
+
+      // Exec peer decrypts the subgroup reducer & memo cleanly.
+      await sExec.mergeFacts(blindFacts)
+      const execNotes = (await sExec.query(secretTopic)).value as Array<{ text: string }>
+      expect(execNotes).toHaveLength(1)
+      expect(execNotes[0]!.text).toBe('exec-only memo')
+
+      // Non-exec member sees neither the subgroup reducer nor its memo, and agrees on `public` & `default` partition roots!
+      await sMember.mergeFacts(blindFacts)
+      expect(sMember.topic(secretTopic)).toBeNull()
+      expect(sMember.topic(privateReducersTopic(groupId))).toBeNull()
+      expect(sMember.partitionRoots().public).toEqual(sAdmin.partitionRoots().public)
+    } finally {
+      await sAdmin.close()
+      await sExec.close()
+      await sMember.close()
+    }
+  })
+
+  it('rejects tampered inline module hashes in chronolog.reducers.<group>', async () => {
+    const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const gen = await createLogGenesis({
+      privateLog: true,
+      creator: { publicKey: admin.identity.publicKey, wrapKey: admin.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+    })
+    const sAdmin = await createApplicationSession({
+      device: admin,
+      genesis: gen.genesisBytes,
+      casNodes: gen.casNodes,
+      epochKeys: new Map([[0, gen.epoch0Key!]]),
+    })
+    try {
+      await sAdmin.rotateEpoch()
+
+      const badRef = 'cas:sha256-' + '0'.repeat(64)
+      const badOp = await sAdmin.submit({
+        awaitMaterialized: true,
+        updates: [{
+          topic: privateReducersTopic('default'),
+          input: {
+            imports: { 'app/bad': badRef },
+            topics: { bad: { module: 'app/bad' } },
+            modules: { [badRef]: 'export default { reduce: () => ({ ok: true, state: 1 }) }' },
+          },
+        }],
+      })
+      const outcome = await badOp.materialized()
+      expect(outcome.outcome).toBe('rejected')
+      expect(outcome.rejectionCode).toBe('private_reducers_invalid_module')
+    } finally {
+      await sAdmin.close()
+    }
+  })
+
+  it('supports implicitly bound encrypted chronolog.publications.<group> releases with cryptographic branch isolation', async () => {
+    const [admin, exec, member] = await Promise.all([0, 1, 2].map(() => openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
+    const gen = await createLogGenesis({
+      privateLog: true,
+      creator: { publicKey: admin!.identity.publicKey, wrapKey: admin!.wrapKey.publicKey, administrator: true, writer: true, reader: true, publisher: true },
+      members: [
+        { publicKey: exec!.identity.publicKey, wrapKey: exec!.wrapKey.publicKey, writer: true, reader: true },
+        { publicKey: member!.identity.publicKey, wrapKey: member!.wrapKey.publicKey, writer: true, reader: true },
+      ],
+    })
+    const sAdmin = await createApplicationSession({
+      device: admin!,
+      genesis: gen.genesisBytes,
+      casNodes: gen.casNodes,
+      epochKeys: new Map([[0, gen.epoch0Key!]]),
+    })
+    const sExec = await createApplicationSession({
+      device: exec!,
+      genesis: gen.genesisBytes,
+      casNodes: gen.casNodes.filter(n => n.partition === 'public'),
+    })
+    const sMember = await createApplicationSession({
+      device: member!,
+      genesis: gen.genesisBytes,
+      casNodes: gen.casNodes.filter(n => n.partition === 'public'),
+    })
+    try {
+      await sAdmin.rotateEpoch()
+      const { groupId } = await sAdmin.groups.create({ members: [admin!.identity.publicKey, exec!.identity.publicKey] })
+      const fakeHash = 'a'.repeat(64)
+      const fakeNonce = 'b'.repeat(24)
+      const pubOp = await sAdmin.submit({
+        awaitMaterialized: true,
+        updates: [{
+          topic: privatePublicationsTopic(groupId),
+          input: {
+            action: 'publish',
+            branch: 'supervisor',
+            release: {
+              format: 'tendriller-encrypted-release/v1',
+              entry: 'app.mjs',
+              params: { title: 'Board Review' },
+              bundle: { cipherHash: fakeHash, cipherSize: 4096, plainRootHash: fakeHash, nonce: fakeNonce, epoch: 0, group: groupId },
+              files: [{ path: 'app.mjs', sha256: fakeHash, size: 1200, type: 'text/javascript; charset=utf-8' }],
+            },
+          },
+        }],
+      })
+      expect((await pubOp.materialized()).outcome).toBe('accepted')
+
+      const blindFacts = await sAdmin.exportFacts({ includePrivateCas: false })
+      await sExec.mergeFacts(blindFacts)
+      await sMember.mergeFacts(blindFacts)
+
+      const execView = (await sExec.query(privatePublicationsTopic(groupId), { branch: 'supervisor' })).value as { revision: number; current: { release: { params: { title: string } } } }
+      expect(execView.revision).toBe(1)
+      expect(execView.current.release.params.title).toBe('Board Review')
+      expect(sMember.topic(privatePublicationsTopic(groupId))).toBeNull()
+      // Public $publications never saw the secret branch name!
+      expect(JSON.stringify(sAdmin.topic('$publications'))).not.toContain('supervisor')
+    } finally {
+      await sAdmin.close()
+      await sExec.close()
+      await sMember.close()
+    }
+  })
+})

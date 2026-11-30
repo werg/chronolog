@@ -42,8 +42,8 @@ import {
   WasmSandbox,
 } from './wasm-sandbox.js'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
-import { finishUpperBound, JetAccount, NativeBail, runJet, selectJet, type JetHost, type StdJet } from './native-jets.js'
 import { jsonDigest } from './json-tree.js'
+import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
 import { ensureVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 import { executionAuthorHead, ExecutionMissingDependencyError, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
 import type { ReducerHost } from './reducer-host.js'
@@ -123,20 +123,6 @@ function collectGarbage(runtime: QuickJSRuntime, ctx: QuickJSContext, limit: num
   words[base + RT_GC_THRESHOLD] = 0
   ctx.newObject().dispose()
   return words[base + RT_GC_THRESHOLD] !== 0
-}
-/** Builtin ids the native jets reproduce. */
-const JET_BUILTIN_IDS: Readonly<Record<string, string>> = { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID }
-/**
- * Call depth of standard-module functions past which a jet hands the call to the VM: well inside
- * the QuickJS stack budget (276 probe frames at the top level, 8 KiB per nested runtime), so a
- * jet never succeeds where the VM would hit `vm:stack_exhausted`.
- */
-const NATIVE_MAX_DEPTH = 48
-const NATIVE_NESTED_MAX_DEPTH = 12
-
-function nativeJetsFromEnv(): 'on' | 'off' | 'shadow' {
-  const raw = (globalThis as { readonly process?: { readonly env?: Record<string, string | undefined> } }).process?.env?.CHRONOLOG_NATIVE_JETS
-  return raw === 'off' || raw === 'shadow' ? raw : 'on'
 }
 /** Fuel per Ed25519 verification (P-256 costs twice this), on top of the per-call/byte cost. */
 export const SIGNATURE_VERIFY_FUEL = 20
@@ -270,12 +256,6 @@ export interface QuickJsSandboxOptions {
   readonly watchdogMs?: number
   /** LOCAL wall-clock watchdog of unmetered consensus invocations (default 30 s); see `ReducerStuckError`. */
   readonly unmeteredWatchdogMs?: number
-  /**
-   * Native jets of the standard control modules (`native-jets.ts`): `on` (default), `off` (always
-   * QuickJS), or `shadow` (run both and throw `NATIVE_JET_MISMATCH` on any difference; tests).
-   * Defaults to `CHRONOLOG_NATIVE_JETS` when that environment variable is set.
-   */
-  readonly nativeJets?: 'on' | 'off' | 'shadow'
   /**
    * Run invocations from warm QuickJS memory images (default true; see `quickjs-images.ts`). Results,
    * fuel and errors are identical either way; false always builds phase 1 afresh.
@@ -566,14 +546,6 @@ interface VmShell {
   readonly modules: readonly string[]
 }
 
-/** What phase 1's fuel depends on (the image key without the budget). */
-function phase1Key(input: ReducerInvocationInput, depth: number, sqliteBuiltinId: string | null): string {
-  return JSON.stringify([
-    depth, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
-    input.closedImports === true, input.moduleSpecifier, input.exportName, input.builtins, input.imports,
-  ])
-}
-
 /** Everything phase 1 depends on. */
 function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinId: string | null): string {
   return JSON.stringify([
@@ -681,8 +653,6 @@ export class QuickJsSandbox {
   readonly #sqliteDriver: SqliteBuiltinDriver | undefined
   readonly #watchdogMs: number
   readonly #unmeteredWatchdogMs: number
-  readonly #jets: 'on' | 'off' | 'shadow'
-  #jetsSuspended = false
   readonly #runtimePool: ({ readonly qjs: QuickJSWASMModule; readonly runtime: QuickJSRuntime } | undefined)[] = []
   /**
    * Results of pure nested queries: key -> result JSON and the fuel the call consumed. Only
@@ -704,7 +674,6 @@ export class QuickJsSandbox {
     this.#sqliteDriver = options.sqliteDriver
     this.#watchdogMs = options.watchdogMs ?? 2_000
     this.#unmeteredWatchdogMs = options.unmeteredWatchdogMs ?? 30_000
-    this.#jets = options.nativeJets ?? nativeJetsFromEnv()
     this.#vmImages = options.vmImages !== false
   }
 
@@ -872,21 +841,9 @@ export class QuickJsSandbox {
           }
           const qjs = await loadQuickJsModule(this.#wasmModule)
           if (this.#vmImages) await Promise.all([ensureVmImageSlot(this.#wasmModule, 0), ensureVmImageSlot(this.#wasmModule, 1)])
-          const { result } = this.#invokeAt(qjs, input, 0, fuel, { exhausted: false, corrupted: false })
+          const result = this.#invokeSync(qjs, input, 0, fuel, { exhausted: false, corrupted: false })
           if (fuel.stuck) throw new ReducerStuckError()
-          if (!fuel.native) return result
-          if (fuel.exhausted) { perfCount('vm.native.exhaust'); return result }
-          if (fuel.used + fuel.slack <= fuel.limit) { perfCount('vm.native.accept'); return result }
-          // Undecided: the bounds straddle the budget. Re-run the whole invocation in the VM.
-          perfCount('vm.native.fallback')
-          const exact = this.#meterFor(input)
-          meters.push(exact)
-          this.#jetsSuspended = true
-          try {
-            return this.#invokeSync(qjs, input, 0, exact)
-          } finally {
-            this.#jetsSuspended = false
-          }
+          return result
         } catch (err) {
           if (err instanceof MissingDependencyError && await input.cas.ensureLoaded(err.hash, readPartition, err.parent === undefined ? {} : { siblingsOf: err.parent })) {
             if (faulted.has(err.hash)) repeats++
@@ -909,7 +866,7 @@ export class QuickJsSandbox {
 
   /**
    * A nested `query()` on a visible topic from an invocation at `depth` (VM `ctx.query()` /
-   * `ctx.can()`, or a native jet's); the result is a host value (shared, immutable).
+   * `ctx.can()`); the result is a host value (shared, immutable).
    */
   #nestedQuery(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, topicName: string, inputJson: string): JsonValue {
     const rawQueryInput = JSON.parse(inputJson) as unknown
@@ -957,8 +914,19 @@ export class QuickJsSandbox {
     }
     // A nested query that read nothing beyond its own arguments is a pure function of them:
     // replay its recorded result and fuel instead of compiling and running the module again
-    // (e.g. `ctx.can()` asking `$admission` once per op).
-    const memoKey = nestedQueryMemoKey(nestedInput, depth + 1, inputJson)
+    // (e.g. `ctx.can()` asking `$admission` once per op). For standard `$admission` `can` queries
+    // without an attestation or member `expiresAtMs`, `atMs` is never compared against anything, so
+    // normalize its value (preserving digit length for exact metered JSON-transfer fuel) across ops.
+    let memoInputJson = inputJson
+    if (topicName === '$admission' && rawQueryInput !== null && typeof rawQueryInput === 'object' && !Array.isArray(rawQueryInput)) {
+      const q = rawQueryInput as Readonly<Record<string, unknown>>
+      if (q.kind === 'can' && q.attestation === undefined && typeof q.actor === 'string' && typeof q.atMs === 'number' &&
+          isStandardAdmissionModule(nestedInput.imports, nestedInput.moduleSpecifier, nestedInput.exportName, nestedInput.closedImports) &&
+          admissionActorIsTimeIndependent(topicState, q.actor)) {
+        memoInputJson = JSON.stringify({ ...q, atMs: `len:${String(q.atMs).length}` })
+      }
+    }
+    const memoKey = nestedQueryMemoKey(nestedInput, depth + 1, memoInputJson)
     const memo = this.#nestedQueryMemo.get(memoKey)
     if (memo !== undefined) {
       perfCount('vm.query.memo')
@@ -967,7 +935,7 @@ export class QuickJsSandbox {
     }
     const fuelBefore = fuel.used
     const purity: PurityProbe = { touched: false }
-    const { result: nestedRes, native } = this.#invokeAt(qjs, nestedInput, depth + 1, fuel, stack, purity)
+    const nestedRes = this.#invokeSync(qjs, nestedInput, depth + 1, fuel, stack, purity)
     if (fuel.exhausted) throw new FuelExhaustedError()
     if (!nestedRes.ok) {
       if (nestedRes.code === 'vm:missing_method:query') {
@@ -975,169 +943,8 @@ export class QuickJsSandbox {
       }
       throw new Error(`TOPIC_QUERY_FAILED:${nestedRes.code}:${nestedRes.detail ?? ''}`)
     }
-    // A jet charges no fuel of its own here: only VM runs are recorded.
-    if (!native && !purity.touched && !stack.exhausted) this.#rememberNestedQuery(memoKey, nestedRes.value, fuel.used - fuelBefore)
+    if (!purity.touched && !stack.exhausted) this.#rememberNestedQuery(memoKey, nestedRes.value, fuel.used - fuelBefore)
     return nestedRes.value
-  }
-
-  /** Run `input` at `depth`: as a native jet when one applies (unmetered calls), else in QuickJS. */
-  #invokeAt(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, purity?: PurityProbe): { readonly result: ReducerInvocationResult; readonly native: boolean } {
-    if (this.#jets !== 'off' && !this.#jetsSuspended && input.method !== 'derive') {
-      const jet = this.#jetFor(input)
-      if (jet !== null && fuel.limit !== UNMETERED_FUEL) {
-        const result = this.#runMeteredNative(qjs, input, depth, fuel, stack, purity, jet)
-        if (result !== null) return { result, native: true }
-      } else if (jet !== null) {
-        const result = this.#runNative(qjs, input, depth, fuel, stack, purity, jet)
-        if (result !== null) {
-          if (this.#jets === 'shadow') this.#shadow(qjs, input, depth, jet, result)
-          return { result, native: true }
-        }
-      }
-    }
-    return { result: this.#invokeSync(qjs, input, depth, fuel, stack, purity), native: false }
-  }
-
-  #jetFor(input: ReducerInvocationInput): StdJet | null {
-    // Closed-import bindings forbid ambient `$reducers.imports` fallback; never bypass via jets!
-    if (input.closedImports === true) return null
-    return selectJet(input.imports, input.builtins, input.moduleSpecifier, input.exportName, input.cas, input.casPartition === 'public' ? 'public' : 'any', JET_BUILTIN_IDS)
-  }
-
-  #jetHost(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, purity: PurityProbe | undefined): JetHost {
-    return {
-      query: (topicName, inputJson) => this.#nestedQuery(qjs, input, depth, fuel, stack, topicName, inputJson),
-      missing: hash => { throw new MissingDependencyError(hash, 'cas') },
-      isAbort: err => err instanceof MissingDependencyError || err instanceof StackExhaustedSignal || err instanceof FuelExhaustedError
-        || err instanceof ReducerStuckError || err instanceof OperationalTimeoutError,
-      touch: () => { if (purity !== undefined) purity.touched = true },
-    }
-  }
-
-  /** Exact phase-1 fuel (prelude + module graph evaluation) of a call shape, learned from VM runs. */
-  readonly #phase1Fuel = new Map<string, number>()
-  #notePhase1Fuel(input: ReducerInvocationInput, depth: number, units: number): void {
-    if (this.#jets === 'off' || this.#jetFor(input) === null) return
-    const key = phase1Key(input, depth, this.#sqliteDriver?.builtinId ?? null)
-    if (!this.#phase1Fuel.has(key)) {
-      if (this.#phase1Fuel.size >= 1024) this.#phase1Fuel.delete(this.#phase1Fuel.keys().next().value!)
-      this.#phase1Fuel.set(key, units)
-    }
-  }
-
-  /**
-   * A jet call under metering (optimistic native). The jet runs against a probe meter holding the
-   * caller's remaining fuel, so nested VM calls charge exactly and a bailout discards them. It
-   * reports sound bounds [L, U] on the fuel the VM would have charged: L is charged to the caller's
-   * meter (exhaustion is then certain: invocations are atomic and exhaustion uncatchable), U - L
-   * is added to the meter's slack. The top-level invocation accepts when used + slack fits the
-   * budget and otherwise re-runs fully in the VM (`#invokeTop`).
-   */
-  #runMeteredNative(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, purity: PurityProbe | undefined, jet: StdJet): ReducerInvocationResult | null {
-    if (fuel.exhausted) return null
-    const phase1 = this.#phase1Fuel.get(phase1Key(input, depth, this.#sqliteDriver?.builtinId ?? null))
-    if (phase1 === undefined) { perfCount('vm.native.phase1_unknown'); return null }
-    const probe = new FuelMeter(Math.max(1, fuel.remaining))
-    const account = new JetAccount()
-    perfCount('vm.native.call')
-    let run: { readonly result: ReducerInvocationResult; readonly polls: number }
-    try {
-      run = runJet(jet, input, this.#jetHost(qjs, input, depth, probe, stack, purity), {
-        maxDepth: depth === 0 ? NATIVE_MAX_DEPTH : NATIVE_NESTED_MAX_DEPTH,
-        deadlineMs: Infinity,
-        account,
-      })
-    } catch (err) {
-      if (err instanceof NativeBail) {
-        perfCount('vm.native.bail')
-        perfCount(`vm.native.bail.${err.reason}`)
-        return null
-      }
-      if (err instanceof FuelExhaustedError && probe.exhausted) {
-        // Charges already made (exact VM fuel and lower bounds) exceed the caller's budget.
-        fuel.native = true
-        try { fuel.charge(fuel.remaining + 1) } catch { /* latched */ }
-        return { ok: false, code: 'vm:fuel_exhausted' }
-      }
-      if (err instanceof StackExhaustedSignal) {
-        stack.exhausted = true
-        if (depth > 0) throw err
-        return { ok: false, code: 'vm:stack_exhausted' }
-      }
-      if (isHostStackOverflow(err)) { perfCount('vm.native.bail'); return null }
-      throw err
-    }
-    finishUpperBound(account, run.polls, phase1)
-    const lower = probe.used + account.lower
-    const slack = probe.slack + (account.upper - account.lower)
-    if (this.#jets === 'shadow') this.#shadowMetered(qjs, input, depth, jet, run.result, lower, lower + slack)
-    fuel.native = true
-    try { fuel.charge(lower) } catch (err) {
-      if (err instanceof FuelExhaustedError) return { ok: false, code: 'vm:fuel_exhausted' }
-      throw err
-    }
-    fuel.slack += slack
-    return run.result
-  }
-
-  /** Shadow check of a metered jet call: same result, and the VM's fuel within [lower, upper]. */
-  #shadowMetered(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, jet: StdJet, native: ReducerInvocationResult, lower: number, upper: number): void {
-    this.#jetsSuspended = true
-    const meter = new FuelMeter(UNMETERED_FUEL)
-    let vm: ReducerInvocationResult
-    try {
-      vm = this.#invokeSync(qjs, input, depth, meter, { exhausted: false, corrupted: false })
-    } finally {
-      this.#jetsSuspended = false
-    }
-    perfCount('vm.native.shadow')
-    const a = JSON.stringify(native), b = JSON.stringify(vm)
-    if (a !== b) throw new Error(`NATIVE_JET_MISMATCH:${jet.spec}:${input.exportName}.${input.method}: native=${a.slice(0, 2000)} vm=${b.slice(0, 2000)}`)
-    if (meter.used < lower || meter.used > upper) {
-      throw new Error(`NATIVE_JET_BOUNDS:${jet.spec}:${input.exportName}.${input.method}: vm fuel ${String(meter.used)} not in [${String(lower)}, ${String(upper)}]`)
-    }
-  }
-
-  /** One native jet call (`native-jets.ts`), or null when it bails out to the VM. */
-  #runNative(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, purity: PurityProbe | undefined, jet: StdJet): ReducerInvocationResult | null {
-    const host = this.#jetHost(qjs, input, depth, fuel, stack, purity)
-    perfCount('vm.native.call')
-    try {
-      return runJet(jet, input, host, {
-        maxDepth: depth === 0 ? NATIVE_MAX_DEPTH : NATIVE_NESTED_MAX_DEPTH,
-        deadlineMs: input.local === true ? Infinity : fuel.deadlineMs,
-        account: null,
-      }).result
-    } catch (err) {
-      if (err instanceof NativeBail) {
-        perfCount('vm.native.bail')
-        perfCount(`vm.native.bail.${err.reason}`)
-        return null
-      }
-      if (err instanceof ReducerStuckError) { fuel.trip(); throw new FuelExhaustedError() }
-      if (err instanceof FuelExhaustedError && fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
-      if (err instanceof StackExhaustedSignal) {
-        stack.exhausted = true
-        if (depth > 0) throw err
-        return { ok: false, code: 'vm:stack_exhausted' }
-      }
-      if (isHostStackOverflow(err)) { perfCount('vm.native.bail'); return null }
-      throw err
-    }
-  }
-
-  /** `CHRONOLOG_NATIVE_JETS=shadow`: run the call again in the VM (jets off) and require the same result. */
-  #shadow(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, jet: StdJet, native: ReducerInvocationResult): void {
-    this.#jetsSuspended = true
-    let vm: ReducerInvocationResult
-    try {
-      vm = this.#invokeSync(qjs, input, depth, new FuelMeter(UNMETERED_FUEL), { exhausted: false, corrupted: false })
-    } finally {
-      this.#jetsSuspended = false
-    }
-    perfCount('vm.native.shadow')
-    const a = JSON.stringify(native), b = JSON.stringify(vm)
-    if (a !== b) throw new Error(`NATIVE_JET_MISMATCH:${jet.spec}:${input.exportName}.${input.method}: native=${a.slice(0, 2000)} vm=${b.slice(0, 2000)}`)
   }
 
   /** Pooled runtime for local reads; a fresh runtime for consensus calls (history-independent GC/limits). */
@@ -2003,7 +1810,6 @@ export class QuickJsSandbox {
           if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
           if (timedOut) throw new OperationalTimeoutError()
           phase1 = false
-          if (!phase1Dirty && !stack.exhausted && moduleLoadState.error === null) this.#notePhase1Fuel(input, depth, fuel.used - fuelBefore)
           if (slot !== undefined && !phase1Dirty && !stack.exhausted && moduleLoadState.error === null) {
             const shell: VmShell = {
               cell,
@@ -2020,7 +1826,6 @@ export class QuickJsSandbox {
         } else {
           const shell = image.shell
           // Phase 1's fuel, exactly as the ticks of a fresh phase 1 would have charged it.
-          this.#notePhase1Fuel(input, depth, image.fuel)
           try { fuel.charge(image.fuel) } catch (err) {
             if (err instanceof FuelExhaustedError) return { ok: false, code: 'vm:fuel_exhausted' }
             throw err

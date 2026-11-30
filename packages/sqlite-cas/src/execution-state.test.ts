@@ -43,7 +43,7 @@ async function fixture() {
     cas, casPartition: 'private', readOnly: true, local: true,
     maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 100_000, ...over,
   })
-  return { store, input, sandbox: new QuickJsSandbox({ sqliteDriver: driver, nativeJets: 'off' }) }
+  return { store, input, sandbox: new QuickJsSandbox({ sqliteDriver: driver }) }
 }
 
 describe('SQLite explicit execution state and read-side history', () => {

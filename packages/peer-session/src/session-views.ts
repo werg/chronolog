@@ -5,7 +5,15 @@
  */
 import { check, checkedApplicationInputSchema, validateApplicationDescription, type ApplicationDescription } from '@chronolog/authority'
 import { allExecutionView, executionReceipt, executionTopicHead, hydrateExecutionRead, type EmittedKernelEvent, type KernelMaterializeResult, type KernelOperationInput, type TopicKernel } from '@chronolog/materializer'
-import { isApplicationTopic, isControlTopic, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
+import {
+  isApplicationTopic,
+  isControlTopic,
+  normalizeJsonValue,
+  privatePublicationsGroupOf,
+  privateReducersGroupOf,
+  privateSealsGroupOf,
+  type JsonValue,
+} from '@chronolog/protocol'
 import {
   APPLICATION_EVENT_CURSOR_LIMIT,
   type ApplicationEvent,
@@ -146,9 +154,10 @@ export async function routeNamed(
   key: 'action' | 'query',
   describe: () => Promise<ApplicationDescription | null>,
 ): Promise<{ readonly topic: string; readonly body: JsonValue } | null> {
-  const reducers = kernel.topic('$reducers') as { readonly topics?: Record<string, unknown> } | null
-  const topics = reducers?.topics ?? {}
-  if (Object.hasOwn(topics, name)) return { topic: name, body: normalizeJsonValue(input) }
+  const topics = kernel.allReducerTopics()
+  if (Object.hasOwn(topics, name) || privateReducersGroupOf(name) !== null || privateSealsGroupOf(name) !== null || privatePublicationsGroupOf(name) !== null) {
+    return { topic: name, body: normalizeJsonValue(input) }
+  }
   const wrap = (verb: string): JsonValue => (input !== null && typeof input === 'object' && !Array.isArray(input))
     ? { [key]: verb, ...(input as Record<string, JsonValue>) }
     : { [key]: verb, input: normalizeJsonValue(input) }

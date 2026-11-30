@@ -100,7 +100,7 @@ describe('Verification Islands 1 & 2 — vm-json-bridge & sqlite-cas/RLS', () =>
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const modHash = await cas.put(utf8(BRIDGE_PROBE_REDUCER), [], 'public')
     const imports = { 'probe/bridge': `cas:sha256-${modHash}` }
-    const sandbox = new QuickJsSandbox({ nativeJets: 'off' })
+    const sandbox = new QuickJsSandbox()
 
     // Generate states that deliberately cross VIEW_INLINE_NODES (64) & VIEW_INLINE_SIZE (4096)
     const leafArb: fc.Arbitrary<JsonValue> = fc.oneof(

@@ -340,24 +340,52 @@ export const privateSeals = {
     const input = tx.payload;
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_input' };
     const cur = normalizeSeals(state);
-    const ignoredReducers = {};
+    const reducers = { ...cur.reducers };
     const paths = { ...cur.paths };
-    const list = input.action === 'sealPath' ? [input] : (input.action === 'seal' && Array.isArray(input.paths) ? input.paths : null);
-    if (!list || list.length === 0) return { ok: false, code: input.action === 'seal' || input.action === 'sealPath' ? 'invalid_seal' : 'unknown_action' };
-    for (const p of list) {
-      const res = applyPathSeal(ignoredReducers, paths, { ...p, allowMutableReducer: true });
-      if (!res.ok) return res;
+    if (input.action === 'sealReducer') {
+      if (!validTopicName(input.topic)) return { ok: false, code: 'invalid_seal' };
+      reducers[input.topic] = true;
+      const next = Object.keys(reducers).length > 0 ? { reducers, paths } : { paths };
+      return { ok: true, state: next, events: [{ topic: 'seals.updated', payload: { reducerCount: 1, pathCount: 0 } }] };
     }
-    return { ok: true, state: { paths }, events: [{ topic: 'seals.updated', payload: { pathCount: list.length } }] };
+    if (input.action === 'sealPath') {
+      const res = applyPathSeal(reducers, paths, { ...input, allowMutableReducer: input.allowMutableReducer !== false });
+      if (!res.ok) return res;
+      const next = Object.keys(reducers).length > 0 ? { reducers, paths } : { paths };
+      return { ok: true, state: next, events: [{ topic: 'seals.updated', payload: { pathCount: 1 } }] };
+    }
+    if (input.action === 'seal') {
+      const rList = Array.isArray(input.reducers) ? input.reducers : [];
+      const pList = Array.isArray(input.paths) ? input.paths : [];
+      if (rList.length === 0 && pList.length === 0) return { ok: false, code: 'invalid_seal' };
+      for (const t of rList) {
+        if (!validTopicName(t)) return { ok: false, code: 'invalid_seal' };
+        reducers[t] = true;
+      }
+      for (const p of pList) {
+        const res = applyPathSeal(reducers, paths, { ...p, allowMutableReducer: p && p.allowMutableReducer !== false });
+        if (!res.ok) return res;
+      }
+      const next = Object.keys(reducers).length > 0 ? { reducers, paths } : { paths };
+      return { ok: true, state: next, events: [{ topic: 'seals.updated', payload: { ...(rList.length > 0 ? { reducerCount: rList.length } : {}), pathCount: pList.length } }] };
+    }
+    return { ok: false, code: 'unknown_action' };
   },
   query(state, input) {
     const cur = normalizeSeals(state);
     if (input && typeof input === 'object' && typeof input.topic === 'string') {
+      const reducerSealed = cur.reducers[input.topic] === true;
       const topicPaths = cur.paths[input.topic] || {};
-      if (typeof input.path === 'string') return { topic: input.topic, path: input.path, mode: topicPaths[input.path] || topicPaths['*'] || null };
-      return { topic: input.topic, paths: topicPaths };
+      if (typeof input.path === 'string') {
+        return Object.keys(cur.reducers).length > 0
+          ? { topic: input.topic, path: input.path, reducerSealed, mode: topicPaths[input.path] || topicPaths['*'] || null }
+          : { topic: input.topic, path: input.path, mode: topicPaths[input.path] || topicPaths['*'] || null };
+      }
+      return Object.keys(cur.reducers).length > 0
+        ? { topic: input.topic, reducerSealed, paths: topicPaths }
+        : { topic: input.topic, paths: topicPaths };
     }
-    return { paths: cur.paths };
+    return Object.keys(cur.reducers).length > 0 ? { reducers: cur.reducers, paths: cur.paths } : { paths: cur.paths };
   },
 };
 

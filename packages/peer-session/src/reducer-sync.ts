@@ -102,3 +102,99 @@ export async function planReducerSync(options: PlanReducerSyncOptions): Promise<
     changedTopics,
   }
 }
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]!)
+  return btoa(out)
+}
+
+export interface PrivateReducerSyncPlan {
+  /** The `chronolog.reducers.<group>` input to submit (one encrypted op), or null when already synced. */
+  readonly input: {
+    readonly imports?: Readonly<Record<string, string>>
+    readonly topics?: Readonly<Record<string, TopicBinding>>
+    readonly modules?: Readonly<Record<string, string>>
+    readonly casNodes?: readonly { readonly hash: string; readonly bytes: string; readonly links?: readonly string[] }[]
+  } | null
+  readonly casNodes: readonly GenesisCasNode[]
+  readonly changedImports: readonly string[]
+  readonly changedTopics: readonly string[]
+}
+
+/**
+ * Plan the smallest encrypted `chronolog.reducers.<group>` update that brings a private log to a
+ * template's or app's reducers without publishing any app code, topic names, or schemas to public
+ * `$reducers` or `control_cas`. Inline verified `modules`/`casNodes` travel inside the encrypted
+ * envelope so cold replicas syncing only from a blind mailbox can replay with zero peers online.
+ */
+export async function planPrivateReducerSync(options: PlanReducerSyncOptions): Promise<PrivateReducerSyncPlan> {
+  const current = options.current ?? {}
+  const wanted: Record<string, string> = {}
+  const inlineModules: Record<string, string> = {}
+  const extraCasNodes = new Map<string, { readonly hash: string; readonly bytes: Uint8Array; readonly links: readonly string[] }>()
+  const nodes = new Map<string, GenesisCasNode>()
+  const add = (hash: string, bytes: Uint8Array, partition: CasPartition, links: readonly string[] = [], rawSource?: string): void => {
+    nodes.set(`${partition}:${hash}`, { hash, bytes: bytes.slice(), partition })
+    if (rawSource !== undefined && links.length === 0) {
+      inlineModules[`cas:sha256-${hash}`] = rawSource
+    } else {
+      extraCasNodes.set(hash, { hash, bytes: bytes.slice(), links })
+    }
+  }
+  for (const [spec, source] of Object.entries(options.imports ?? {})) {
+    const bytes = utf8(source)
+    const hash = computeCasHash(bytes)
+    wanted[spec] = `cas:sha256-${hash}`
+    add(hash, bytes, 'private', [], source)
+  }
+  if (options.packages !== undefined) {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    for (const [spec, pkg] of Object.entries(options.packages)) {
+      const placed = await putPackageDag(cas, pkg, 'private')
+      wanted[spec] = placed.ref
+      for (const node of await cas.collectSubgraph([placed.hash], { allowedPartition: 'private', maxNodes: 4096, maxBytes: 32 * 1024 * 1024 })) {
+        add(node.hash, node.bytes, 'private')
+      }
+    }
+  }
+  if (options.bundle !== undefined) {
+    for (const [spec, ref] of Object.entries(options.bundle.imports)) wanted[spec] = ref
+    for (const node of options.bundle.casNodes) {
+      add(node.hash, node.bytes, 'private')
+    }
+  }
+  const imports: Record<string, string> = {}
+  for (const [spec, ref] of Object.entries(wanted)) if (current.imports?.[spec] !== ref) imports[spec] = ref
+  const topics: Record<string, TopicBinding> = {}
+  for (const [topic, binding] of Object.entries(options.topics ?? {})) if (!sameBinding(current.topics?.[topic], binding)) topics[topic] = binding
+  const changedImports = Object.keys(imports).sort()
+  const changedTopics = Object.keys(topics).sort()
+  const neededRefs = new Set(changedImports.map(spec => imports[spec]!))
+  const modules: Record<string, string> = {}
+  for (const ref of neededRefs) {
+    if (Object.hasOwn(inlineModules, ref)) modules[ref] = inlineModules[ref]!
+  }
+  const encodedCasNodes = changedImports.length === 0
+    ? []
+    : [...extraCasNodes.values()].map(n => ({
+        hash: n.hash,
+        bytes: bytesToBase64(n.bytes),
+        ...(n.links.length > 0 ? { links: [...n.links] } : {}),
+      }))
+  const neededHashes = new Set(changedImports.map(spec => imports[spec]!.replace(/^cas:sha256-/u, '')))
+  const casNodes = neededHashes.size === 0 ? [] : options.packages === undefined && options.bundle === undefined
+    ? [...nodes.values()].filter(node => neededHashes.has(node.hash))
+    : [...nodes.values()]
+  return {
+    input: changedImports.length === 0 && changedTopics.length === 0 ? null : {
+      ...(changedImports.length === 0 ? {} : { imports }),
+      ...(changedTopics.length === 0 ? {} : { topics }),
+      ...(Object.keys(modules).length === 0 ? {} : { modules }),
+      ...(encodedCasNodes.length === 0 ? {} : { casNodes: encodedCasNodes }),
+    },
+    casNodes,
+    changedImports,
+    changedTopics,
+  }
+}
