@@ -91,6 +91,14 @@ export interface ApplicationChange {
 
 export type SessionKeyState = 'public' | 'ready' | 'missing-lockbox' | 'pending-unseal'
 
+export interface TopicVerificationAuditMismatch {
+  readonly topic: string
+  readonly specId: string
+  readonly drvRef: string
+  readonly expectedOutputRef: string
+  readonly actualOutputRef: string
+}
+
 export interface SessionStatus {
   readonly pendingDependencies?: readonly string[]
   /**
@@ -113,6 +121,8 @@ export interface SessionStatus {
   readonly snapshotTrusted?: boolean
   /** Active topic bindings whose verification claim is currently refuted in `$builders`. */
   readonly refutedBindings?: readonly RefutedTopicBindingInfo[]
+  /** Active topic verification derivations whose local recomputation (`sample`/`full` or `auditTopicVerifications()`) disagreed with the claimed `outputRef`. */
+  readonly verificationAuditMismatches?: readonly TopicVerificationAuditMismatch[]
   /**
    * How the application state rests on an adopted snapshot bundle (`importMaterializedSnapshot`,
    * a host-cached or re-staged bundle): `provisional` (another device's bundle under

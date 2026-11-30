@@ -1157,7 +1157,7 @@ export function makeCounter() {
     const sub = await cas.collectSubgraph([verified.drvHash, verified.outputHash])
     for (const n of sub) await freshCas.putRaw(n.hash, n.bytes, n.partition)
 
-    const { evaluateDerivation } = await import('@chronolog/materializer')
+    const { createBytesStoreDerivationMemo, evaluateDerivation } = await import('@chronolog/materializer')
     const replaySb = new QuickJsSandbox()
     try {
       const replayed = await evaluateDerivation({
@@ -1166,8 +1166,68 @@ export function makeCounter() {
         sandbox: replaySb,
       })
       expect(replayed.outputRef).toBe(verified.outputRef)
+
+      // 3. Caller-supplied `options.imports` MUST NOT shadow pinned `chronolog/*` harness deps
+      //    and MUST NOT populate the `drvHash`-keyed memo cache (#4)!
+      const bogusHash = await freshCas.put(utf8('export function defineReducer() { throw new Error("POISONED"); }'), [], 'public')
+      const memo = createBytesStoreDerivationMemo(new MemoryBytesStore())
+      const withCallerImports = await evaluateDerivation({
+        drvRefOrHash: verified.drvRef,
+        cas: freshCas,
+        sandbox: replaySb,
+        memo,
+        imports: { 'chronolog/reducer': `cas:sha256-${bogusHash}` },
+      })
+      expect(withCallerImports.outputRef).toBe(verified.outputRef)
+      expect(await memo.get(verified.drvHash)).toBeNull()
     } finally {
       replaySb.dispose()
     }
+  })
+
+  it('derivationVerification: full automatically audits active topic verifications off the fast path and reports mismatches (#6)', async () => {
+    const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const pkg = await putPackageDag(cas, {
+      name: 'audit-shop',
+      files: { 'index.js': utf8(SHOPPING_V1) },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+    const verified = await verifyReducerPackage({ cas, targetRef: pkg.ref, seeds: [1], runsPerSeed: 4, maxSteps: 4 })
+    const log = await createLogGenesis({
+      creator: { publicKey: admin.identity.publicKey, administrator: true, writer: true, reader: true },
+      privateLog: false,
+      topics: { shopping: { module: pkg.ref, closedImports: true, initialState: { items: [] } } },
+    })
+    const session = await createApplicationSession({
+      device: admin,
+      genesis: log.genesisBytes,
+      derivationVerification: 'full',
+      casNodes: [...log.casNodes, ...(await cas.collectSubgraph([pkg.hash, verified.drvHash, verified.outputHash]))],
+    })
+    closes.push(() => session.close())
+
+    // Attach a bogus `outputRef` on an unsealed topic binding -> background `full` audit MUST detect mismatch!
+    const fakeOutput = casRef('c'.repeat(64))
+    expect((await submitAndOutcome(session, [{
+      topic: '$reducers',
+      input: {
+        topics: {
+          shopping: {
+            module: pkg.ref,
+            closedImports: true,
+            verifications: { core: { drvRef: verified.drvRef, outputRef: fakeOutput } },
+          },
+        },
+      },
+    }])).outcome).toBe('accepted')
+
+    await expect.poll(() => session.status.verificationAuditMismatches?.length ?? 0, { timeout: 5000 }).toBe(1)
+    const mismatch = session.verificationAuditMismatches[0]!
+    expect(mismatch.topic).toBe('shopping')
+    expect(mismatch.specId).toBe('core')
+    expect(mismatch.expectedOutputRef).toBe(fakeOutput)
+    expect(mismatch.actualOutputRef).toBe(verified.outputRef)
   })
 })

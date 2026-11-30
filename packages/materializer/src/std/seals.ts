@@ -136,7 +136,7 @@ function applyPathSeal(reducers, paths, entry) {
   return { ok: true };
 }
 
-function applySpecSeal(specs, entry, ctx) {
+function applySpecSeal(reducers, specs, entry, ctx) {
   if (!entry || typeof entry !== 'object') return { ok: false, code: 'invalid_seal' };
   const topic = entry.topic;
   const specId = entry.specId;
@@ -204,12 +204,24 @@ function applySpecSeal(specs, entry, ctx) {
         return { ok: false, code: 'seal_engine_migration_requires_fault' };
       }
     }
+    if (prev.buildEngineRef !== undefined && prev.buildEngineRef !== next.buildEngineRef) {
+      if (next.buildEngineRef === undefined || prev.governance === 'sealed') return { ok: false, code: 'seal_cannot_weaken' };
+      const builders = ctx.topic('$builders');
+      const faultEntry = builders && builders.faults && builders.faults[prev.buildEngineRef];
+      if (!faultEntry || !Array.isArray(faultEntry.challenges) || faultEntry.challenges.length === 0) {
+        return { ok: false, code: 'seal_engine_migration_requires_fault' };
+      }
+    }
     if (prev.governance === 'sealed') {
       if (JSON.stringify(prev.verifierKeys || []) !== JSON.stringify(next.verifierKeys || []) ||
           (prev.threshold || 1) !== (next.threshold || 1)) {
         return { ok: false, code: 'seal_cannot_weaken' };
       }
     }
+  }
+  if (next.governance === 'sealed') {
+    reducers['$builders'] = true;
+    reducers['$seals'] = true;
   }
   topicSpecs[specId] = next;
   specs[topic] = topicSpecs;
@@ -257,7 +269,7 @@ export const monotonicSeals = {
     }
 
     if (input.action === 'sealSpec') {
-      const res = applySpecSeal(specs, input, ctx);
+      const res = applySpecSeal(reducers, specs, input, ctx);
       if (!res.ok) return res;
       return {
         ok: true,
@@ -280,7 +292,7 @@ export const monotonicSeals = {
         if (!res.ok) return res;
       }
       for (const s of sList) {
-        const res = applySpecSeal(specs, s, ctx);
+        const res = applySpecSeal(reducers, specs, s, ctx);
         if (!res.ok) return res;
       }
       return {

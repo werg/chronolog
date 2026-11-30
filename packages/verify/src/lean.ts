@@ -565,7 +565,9 @@ export function createLeanCertDerivationRunner(options: {
 
     const srcSalted = isSaltedDerivationInput(srcInput)
     const certSalted = isSaltedDerivationInput(certInput)
-    const anySalted = srcSalted || certSalted
+    const contractInput = drv.inputs.find(i => i.name === 'contract')
+    const contractSalted = contractInput !== undefined && isSaltedDerivationInput(contractInput)
+    const anySalted = srcSalted || certSalted || contractSalted
 
     const { result } = await verifyLeanCertificate({
       cas,
@@ -586,13 +588,27 @@ export function createLeanCertDerivationRunner(options: {
       ...(options.precompiledKernel === undefined ? {} : { precompiledKernel: options.precompiledKernel }),
     })
 
+    // When a separate `contract` input (public or salted) is supplied, verify its opened ref
+    // matches `extracted.contractRef` so `specRef` pins the immutable contract (not the per-revision cert!)
+    // and stays constant across contract-preserving source upgrades even under salted inputs!
+    let finalVerdict = result.verdict
+    let finalReason = result.reason
+    if (contractInput !== undefined && inputs.contract !== result.specRef) {
+      finalVerdict = 'refuted'
+      finalReason = 'contract_ref_mismatch'
+    }
+
     const publicTargetRef = srcSalted ? `salted:sha256-${srcInput.salted}` : result.targetRef
-    const publicSpecRef = certSalted ? `salted:sha256-${certInput.salted}` : result.specRef
+    const publicSpecRef = contractInput !== undefined && contractSalted
+      ? `salted:sha256-${contractInput.salted}`
+      : result.specRef
     const sanitizedScope = certSalted
       ? { ...result.scope, certRef: `salted:sha256-${certInput.salted}` }
       : result.scope
     const sanitized: VerifyResultNode = {
       ...result,
+      verdict: finalVerdict,
+      reason: finalReason,
       targetRef: publicTargetRef,
       specRef: publicSpecRef,
       scope: sanitizedScope,

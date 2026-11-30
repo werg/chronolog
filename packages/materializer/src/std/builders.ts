@@ -199,13 +199,17 @@ function liftVerdict(next, events, c, why, tx) {
   for (const s of (Array.isArray(c.sanctioned) ? c.sanctioned : [])) lift(next, events, s.signer, c.id, why, tx);
 }
 
-/** Collect active (drvRef, outputRef) pairs referenced by $reducers.topics[*].verifications so eviction never drops an active refutation. */
+/** Collect active (drvRef, outputRef) pairs referenced by $reducers.topics[*].verifications and build derivations so eviction never drops an active refutation. */
 function activeVerificationKeys(ctx) {
   const keys = new Set();
   const reducers = ctx.topic('$reducers');
   if (!reducers || typeof reducers !== 'object' || !reducers.topics || typeof reducers.topics !== 'object') return keys;
   for (const binding of Object.values(reducers.topics)) {
-    if (!binding || typeof binding !== 'object' || !binding.verifications || typeof binding.verifications !== 'object') continue;
+    if (!binding || typeof binding !== 'object') continue;
+    if (typeof binding.derivation === 'string' && typeof binding.module === 'string') {
+      keys.add(binding.derivation + '\\0' + binding.module);
+    }
+    if (!binding.verifications || typeof binding.verifications !== 'object') continue;
     for (const vref of Object.values(binding.verifications)) {
       if (vref && typeof vref === 'object' && typeof vref.drvRef === 'string' && typeof vref.outputRef === 'string') {
         keys.add(vref.drvRef + '\\0' + vref.outputRef);

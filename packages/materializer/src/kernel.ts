@@ -998,25 +998,51 @@ export function findRefutedTopicBindings(topics: Readonly<Record<string, JsonVal
   const paranoid = isParanoidAdmissionMode(topics.$admission)
   const out: RefutedTopicBindingInfo[] = []
   for (const [topic, binding] of Object.entries(cfg.topics)) {
-    if (binding.verifications === undefined) continue
-    for (const [specId, vref] of Object.entries(binding.verifications)) {
-      const seal = seals.specs[topic]?.[specId]
-      for (const [cid, rawCh] of Object.entries(challengesRaw as Readonly<Record<string, JsonValue>>)) {
-        if (rawCh === null || typeof rawCh !== 'object' || Array.isArray(rawCh)) continue
-        const ch = rawCh as Readonly<Record<string, JsonValue>>
-        if (ch.drvRef !== vref.drvRef || ch.claimedOutput !== vref.outputRef) continue
-        const eff = effectiveRefutationForSeal(ch, seal)
-        if (eff === null) continue
-        const frozen = seal !== undefined && (seal.onRefuted === 'freeze' || paranoid)
-        out.push({
-          topic,
-          specId,
-          drvRef: vref.drvRef,
-          outputRef: vref.outputRef,
-          challengeId: cid,
-          status: eff.status,
-          frozen,
-        })
+    const topicSpecs = seals.specs[topic] ?? {}
+    if (binding.verifications !== undefined) {
+      for (const [specId, vref] of Object.entries(binding.verifications)) {
+        const seal = topicSpecs[specId]
+        for (const [cid, rawCh] of Object.entries(challengesRaw as Readonly<Record<string, JsonValue>>)) {
+          if (rawCh === null || typeof rawCh !== 'object' || Array.isArray(rawCh)) continue
+          const ch = rawCh as Readonly<Record<string, JsonValue>>
+          if (ch.drvRef !== vref.drvRef || ch.claimedOutput !== vref.outputRef) continue
+          const eff = effectiveRefutationForSeal(ch, seal)
+          if (eff === null) continue
+          const frozen = seal !== undefined && (seal.onRefuted === 'freeze' || paranoid)
+          out.push({
+            topic,
+            specId,
+            drvRef: vref.drvRef,
+            outputRef: vref.outputRef,
+            challengeId: cid,
+            status: eff.status,
+            frozen,
+          })
+        }
+      }
+    }
+    // For `lean-cert` seals, a refuted required `kind: 'build'` claim `(binding.derivation, binding.module)`
+    // ALSO refutes & freezes the topic!
+    if (binding.derivation !== undefined) {
+      for (const [specId, seal] of Object.entries(topicSpecs)) {
+        if (seal.kind !== 'lean-cert') continue
+        for (const [cid, rawCh] of Object.entries(challengesRaw as Readonly<Record<string, JsonValue>>)) {
+          if (rawCh === null || typeof rawCh !== 'object' || Array.isArray(rawCh)) continue
+          const ch = rawCh as Readonly<Record<string, JsonValue>>
+          if (ch.drvRef !== binding.derivation || ch.claimedOutput !== binding.module) continue
+          const eff = effectiveRefutationForSeal(ch, seal)
+          if (eff === null) continue
+          const frozen = seal.onRefuted === 'freeze' || paranoid
+          out.push({
+            topic,
+            specId,
+            drvRef: binding.derivation,
+            outputRef: binding.module,
+            challengeId: cid,
+            status: eff.status,
+            frozen,
+          })
+        }
       }
     }
   }
@@ -3342,7 +3368,8 @@ export class TopicKernel {
         const bindingChanged = prevBindingId !== nextBindingId
         const verificationsChanged = canonicalValueTag(prevBinding?.verifications?.[specId] as unknown as JsonValue | undefined) !==
           canonicalValueTag(binding?.verifications?.[specId] as unknown as JsonValue | undefined)
-        if (!sealChanged && !bindingChanged && !verificationsChanged) continue
+        const derivationChanged = prevBinding?.derivation !== binding?.derivation
+        if (!sealChanged && !bindingChanged && !verificationsChanged && !derivationChanged) continue
 
         if (binding === undefined) {
           return { kind: 'rejected', code: 'seal:spec_topic_unbound', detail: `${topic}:${specId}` }

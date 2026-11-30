@@ -113,17 +113,29 @@ export function computeFrozenTopicsPure(topics: Readonly<Record<string, JsonValu
   for (const [topic, topicSpecs] of Object.entries(seals.specs)) {
     const binding = (topicBindings as Readonly<Record<string, JsonValue>>)[topic]
     if (binding === null || binding === undefined || typeof binding !== 'object' || Array.isArray(binding)) continue
-    const verifs = (binding as Readonly<Record<string, JsonValue>>).verifications
-    if (verifs === null || verifs === undefined || typeof verifs !== 'object' || Array.isArray(verifs)) continue
+    const bObj = binding as Readonly<Record<string, JsonValue>>
+    const verifs = bObj.verifications
+    const buildDrv = typeof bObj.derivation === 'string' ? bObj.derivation : null
+    const deployedMod = typeof bObj.module === 'string' ? bObj.module : null
     for (const [specId, seal] of Object.entries(topicSpecs)) {
       if (seal.onRefuted !== 'freeze' && !paranoid) continue
-      const vref = (verifs as Readonly<Record<string, JsonValue>>)[specId]
-      if (vref === null || vref === undefined || typeof vref !== 'object' || Array.isArray(vref)) continue
-      const drvRef = (vref as Readonly<Record<string, JsonValue>>).drvRef
-      const outputRef = (vref as Readonly<Record<string, JsonValue>>).outputRef
-      for (const ch of Object.values(builders.challenges)) {
-        if (ch.drvRef === drvRef && ch.claimedOutput === outputRef && challengeRefutesSeal(ch, seal)) {
-          frozen.add(topic)
+      if (verifs !== null && verifs !== undefined && typeof verifs === 'object' && !Array.isArray(verifs)) {
+        const vref = (verifs as Readonly<Record<string, JsonValue>>)[specId]
+        if (vref !== null && vref !== undefined && typeof vref === 'object' && !Array.isArray(vref)) {
+          const drvRef = (vref as Readonly<Record<string, JsonValue>>).drvRef
+          const outputRef = (vref as Readonly<Record<string, JsonValue>>).outputRef
+          for (const ch of Object.values(builders.challenges)) {
+            if (ch.drvRef === drvRef && ch.claimedOutput === outputRef && challengeRefutesSeal(ch, seal)) {
+              frozen.add(topic)
+            }
+          }
+        }
+      }
+      if (seal.kind === 'lean-cert' && buildDrv !== null && deployedMod !== null) {
+        for (const ch of Object.values(builders.challenges)) {
+          if (ch.drvRef === buildDrv && ch.claimedOutput === deployedMod && challengeRefutesSeal(ch, seal)) {
+            frozen.add(topic)
+          }
         }
       }
     }

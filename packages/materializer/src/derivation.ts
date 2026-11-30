@@ -86,9 +86,11 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   const drvHash = tryParseCasRef(options.drvRefOrHash) ?? options.drvRefOrHash
   if (!/^[0-9a-f]{64}$/u.test(drvHash)) throw new Error(`DRV_HASH_INVALID:${options.drvRefOrHash}`)
   const partition: CasPartition = options.partition ?? 'public'
-  // A memo entry certifies a complete recomputation. Skipping ancestor verification is
-  // caller-specific trust and must never populate a cache later used without that trust.
-  const memoEligible = (options.replayOptions?.trustedReplayBases?.length ?? 0) === 0
+  // A memo entry certifies a complete recomputation from content-addressed inputs alone.
+  // Skipping ancestor verification OR supplying caller-side custom import maps must never
+  // populate or read a cache keyed only by `drvHash`.
+  const hasCustomImports = options.imports !== undefined && Object.keys(options.imports).length > 0
+  const memoEligible = (options.replayOptions?.trustedReplayBases?.length ?? 0) === 0 && !hasCustomImports
 
   if (memoEligible && !options.skipMemo && options.memo !== undefined) {
     const cached = await options.memo.get(drvHash)
@@ -130,7 +132,9 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
     options.cas.beginBatch()
     try {
       const res = await options.sandbox.invoke({
-        imports: { ...STANDARD_MODULE_IMPORTS, ...fnPinnedStdImports, ...(options.imports ?? {}), __builder__: drv.fn },
+        // `fnPinnedStdImports` always take precedence over caller `options.imports` so pinned
+        // harness dependencies cannot be shadowed by caller import maps.
+        imports: { ...STANDARD_MODULE_IMPORTS, ...(options.imports ?? {}), ...fnPinnedStdImports, __builder__: drv.fn },
         builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
         moduleSpecifier: '__builder__',
         exportName: 'default',

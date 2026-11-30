@@ -207,12 +207,26 @@ export function checkSealsMonotonicity(
           return { ok: false, code: 'seal:cannot_weaken', detail: `spec:${topic}:${specId}:engine` }
         }
       }
+      if (prev.buildEngineRef !== undefined && prev.buildEngineRef !== next.buildEngineRef) {
+        if (next.buildEngineRef === undefined || prev.governance === 'sealed' || !hasFaultedEngine(buildersRaw, prev.buildEngineRef)) {
+          return { ok: false, code: 'seal:cannot_weaken', detail: `spec:${topic}:${specId}:buildEngine` }
+        }
+      }
       if (prev.governance === 'sealed') {
         const prevKeys = JSON.stringify(prev.verifierKeys ?? [])
         const nextKeys = JSON.stringify(next.verifierKeys ?? [])
         if (prevKeys !== nextKeys || (prev.threshold ?? 1) !== (next.threshold ?? 1)) {
           return { ok: false, code: 'seal:cannot_weaken', detail: `spec:${topic}:${specId}:governance` }
         }
+      }
+    }
+  }
+  // Constitutional invariant: any `governance: 'sealed'` spec MUST also seal `$builders` and `$seals`
+  // reducers so a compromised administrator cannot replace `$builders` to wipe challenges/freezes!
+  for (const [topic, topicSpecs] of Object.entries(after.specs)) {
+    for (const [specId, spec] of Object.entries(topicSpecs)) {
+      if (spec.governance === 'sealed' && (after.reducers.$builders !== true || after.reducers.$seals !== true)) {
+        return { ok: false, code: 'seal:cannot_weaken', detail: `spec:${topic}:${specId}:requires_builders_and_seals_sealed` }
       }
     }
   }

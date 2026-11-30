@@ -59,6 +59,7 @@ function applyPathSeal(
 }
 
 function applySpecSeal(
+  reducers: Record<string, true>,
   specs: Record<string, Record<string, NormalizedSpecSeal>>,
   entry: JsonValue | undefined,
   ctx: SealsCoreContext,
@@ -98,6 +99,14 @@ function applySpecSeal(
         return { ok: false, code: 'seal_engine_migration_requires_fault' }
       }
     }
+    if (prev.buildEngineRef !== undefined && prev.buildEngineRef !== next.buildEngineRef) {
+      if (next.buildEngineRef === undefined || prev.governance === 'sealed') {
+        return { ok: false, code: 'seal_cannot_weaken' }
+      }
+      if (!hasFaultedEngine(ctx.builders, prev.buildEngineRef)) {
+        return { ok: false, code: 'seal_engine_migration_requires_fault' }
+      }
+    }
     if (prev.governance === 'sealed') {
       if (
         JSON.stringify(prev.verifierKeys ?? []) !== JSON.stringify(next.verifierKeys ?? []) ||
@@ -106,6 +115,10 @@ function applySpecSeal(
         return { ok: false, code: 'seal_cannot_weaken' }
       }
     }
+  }
+  if (next.governance === 'sealed') {
+    reducers.$builders = true
+    reducers.$seals = true
   }
   topicSpecs[specId] = next
   specs[topic] = topicSpecs
@@ -168,7 +181,7 @@ export function reduceMonotonicSealsCore(
     }
   }
   if (input.action === 'sealSpec') {
-    const res = applySpecSeal(specs, input, ctx)
+    const res = applySpecSeal(reducers, specs, input, ctx)
     if (!res.ok) return res
     return {
       ok: true,
@@ -190,7 +203,7 @@ export function reduceMonotonicSealsCore(
       if (!res.ok) return res
     }
     for (const s of sList) {
-      const res = applySpecSeal(specs, s, ctx)
+      const res = applySpecSeal(reducers, specs, s, ctx)
       if (!res.ok) return res
     }
     return {
