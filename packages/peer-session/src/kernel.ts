@@ -39,6 +39,7 @@ export {
   type DerivationSaltKeys,
   type DerivationInputSpec,
 } from '@chronolog/materializer'
+export { DerivationTrust, putPublicationDerivation, publicationProvenance, type DerivationSanction, type DerivationTrustOptions, type PublicationDerivationInput } from './derivation-trust.js'
 export {
   ContentAddressedStore,
   MemoryBytesStore,
