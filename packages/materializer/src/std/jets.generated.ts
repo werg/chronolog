@@ -7,7 +7,7 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-54e222c91531d91e6750a77823845fe235c198bdcecc015bf69b7d60e371474b",
+    ref: "cas:sha256-4bc0d4b44d2798867f53cb6a2ef4b29aef027e46b0a44dedd2837a1687194996",
     imports: ["chronolog:crypto"],
     exports: ["authorizeLogTarget","parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
@@ -208,8 +208,8 @@ const RS_MAX_QUARANTINED = 4096;
 function rsList(v) { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try {  return Array.isArray(v) ? v : [];  } finally { __jet_c.d--; } }
 function rsSortedSet(list) { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try {  return Array.from(new Set(list)).sort();  } finally { __jet_c.d--; } }
 /** True when the update input changes the fuel policy, the allowlist or the quarantine list. */
-function reducersPolicyChange(state, input) { if ((__jet_c.p += 2480) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  if (input.unmetered !== undefined || input.quarantine !== undefined) return true;
+function reducersPolicyChange(state, input) { if ((__jet_c.p += 2736) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (input.unmetered !== undefined || input.quarantine !== undefined || input.verifierFuel !== undefined) return true;
   if (!input.topics || typeof input.topics !== 'object') return false;
   const topics = state && state.topics && typeof state.topics === 'object' ? state.topics : {};
   for (const [name, binding] of Object.entries(input.topics)) { if ((__jet_c.p += 2928) > __jet_c.next) __jet_c.tick(); {
@@ -221,7 +221,7 @@ function reducersPolicyChange(state, input) { if ((__jet_c.p += 2480) > __jet_c.
   return false;
  } finally { __jet_c.d--; } }
 /** The next $reducers state, or a rejection. */
-function reducersUpdate(state, input) { if ((__jet_c.p += 11856) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function reducersUpdate(state, input) { if ((__jet_c.p += 16688) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const next = {
     runtime: state.runtime,
     imports: { ...(state.imports || {}) },
@@ -262,6 +262,16 @@ function reducersUpdate(state, input) { if ((__jet_c.p += 11856) > __jet_c.next)
     if (quarantined.length > RS_MAX_QUARANTINED) return { ok: false, code: 'quarantine_limit' };
   }
   if (quarantined.length > 0) next.quarantined = quarantined;
+  let verifierFuel = state.verifierFuel;
+  if (input.verifierFuel !== undefined) {
+    const f = input.verifierFuel;
+    const valid = f === null || f === 'inherit' ||
+      (f && typeof f === 'object' && !Array.isArray(f) && ((f.mode === 'unmetered' && Object.keys(f).length === 1) ||
+        (f.mode === 'metered' && Object.keys(f).length === 2 && Number.isSafeInteger(f.max) && f.max > 0)));
+    if (!valid) return { ok: false, code: 'invalid_verifier_fuel' };
+    verifierFuel = f === null ? undefined : f;
+  }
+  if (verifierFuel !== undefined) next.verifierFuel = verifierFuel;
   return { ok: true, state: next, quarantined: rsSortedSet(newlyQuarantined) };
  } finally { __jet_c.d--; } }
 
@@ -3901,7 +3911,7 @@ return { verifiedMounts };
   },
   "chronolog/builders": {
     spec: "chronolog/builders",
-    ref: "cas:sha256-f31ca490634cddf5b2e616e24efebd56516fd118f1d71f6be700f008b9a219e9",
+    ref: "cas:sha256-5efa6795caa9497a80237dbbc55f8402a52d2e3c9e30409e711ac04ad556fe05",
     imports: ["chronolog:crypto","chronolog:cas"],
     exports: ["attestedBuilders","attestedReducers"],
     instantiate(__jet_rt, __jet_c) {
@@ -3916,8 +3926,8 @@ const RS_MAX_QUARANTINED = 4096;
 function rsList(v) { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try {  return Array.isArray(v) ? v : [];  } finally { __jet_c.d--; } }
 function rsSortedSet(list) { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try {  return Array.from(new Set(list)).sort();  } finally { __jet_c.d--; } }
 /** True when the update input changes the fuel policy, the allowlist or the quarantine list. */
-function reducersPolicyChange(state, input) { if ((__jet_c.p += 2480) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  if (input.unmetered !== undefined || input.quarantine !== undefined) return true;
+function reducersPolicyChange(state, input) { if ((__jet_c.p += 2736) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (input.unmetered !== undefined || input.quarantine !== undefined || input.verifierFuel !== undefined) return true;
   if (!input.topics || typeof input.topics !== 'object') return false;
   const topics = state && state.topics && typeof state.topics === 'object' ? state.topics : {};
   for (const [name, binding] of Object.entries(input.topics)) { if ((__jet_c.p += 2928) > __jet_c.next) __jet_c.tick(); {
@@ -3929,7 +3939,7 @@ function reducersPolicyChange(state, input) { if ((__jet_c.p += 2480) > __jet_c.
   return false;
  } finally { __jet_c.d--; } }
 /** The next $reducers state, or a rejection. */
-function reducersUpdate(state, input) { if ((__jet_c.p += 11856) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function reducersUpdate(state, input) { if ((__jet_c.p += 16688) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const next = {
     runtime: state.runtime,
     imports: { ...(state.imports || {}) },
@@ -3970,6 +3980,16 @@ function reducersUpdate(state, input) { if ((__jet_c.p += 11856) > __jet_c.next)
     if (quarantined.length > RS_MAX_QUARANTINED) return { ok: false, code: 'quarantine_limit' };
   }
   if (quarantined.length > 0) next.quarantined = quarantined;
+  let verifierFuel = state.verifierFuel;
+  if (input.verifierFuel !== undefined) {
+    const f = input.verifierFuel;
+    const valid = f === null || f === 'inherit' ||
+      (f && typeof f === 'object' && !Array.isArray(f) && ((f.mode === 'unmetered' && Object.keys(f).length === 1) ||
+        (f.mode === 'metered' && Object.keys(f).length === 2 && Number.isSafeInteger(f.max) && f.max > 0)));
+    if (!valid) return { ok: false, code: 'invalid_verifier_fuel' };
+    verifierFuel = f === null ? undefined : f;
+  }
+  if (verifierFuel !== undefined) next.verifierFuel = verifierFuel;
   return { ok: true, state: next, quarantined: rsSortedSet(newlyQuarantined) };
  } finally { __jet_c.d--; } }
 
@@ -4429,6 +4449,69 @@ function reopen(cur, input, tx, ctx) { if ((__jet_c.p += 16208) > __jet_c.next) 
  } finally { __jet_c.d--; } }
 
 /**
+ * Prove a claim wrong (or right) on-log with a one-step proof against its step commitment
+ * (`claim.payload.steps`). The kernel verifies the step (`verify: { kind: 'replay-step', proof,
+ * derivation }`) and passes its verdict as `verified`; no quorum or deadline is involved.
+ * `step-invalid` refutes the claim and sanctions its signer; `step-valid` upholds it and
+ * sanctions the prover (a false challenge); `proof-invalid` rejects the op. A settled challenge
+ * on the same claim is replaced as a new round (its sanctions lifted); a proven refutation is final
+ * except by a known-bug fault declaration.
+ */
+function prove(cur, input, tx, ctx) { if ((__jet_c.p += 27632) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
+  if (isDistrusted(cur, tx.author)) return { ok: false, code: 'challenger_distrusted' };
+  const claim = input.claim;
+  const msg = verifiedClaim(claim);
+  if (msg === null || claim.payload.kind === 'audit') return { ok: false, code: 'invalid_claim' };
+  if (typeof claim.payload.steps !== 'string') return { ok: false, code: 'claim_without_steps' };
+  if (claim.signer === tx.author) return { ok: false, code: 'self_challenge' };
+  const v = input.verify;
+  if (!v || typeof v !== 'object' || v.kind !== 'replay-step' || !v.proof || typeof v.proof !== 'object' || !v.derivation || typeof v.derivation !== 'object') {
+    return { ok: false, code: 'invalid_proof' };
+  }
+  const d = v.derivation;
+  if (d.drvRef !== claim.payload.drvRef || d.outputRef !== claim.payload.outputRef || d.runtime !== claim.payload.runtime ||
+      Object.keys(d).length !== 3 || v.proof.steps !== claim.payload.steps) {
+    return { ok: false, code: 'proof_claim_mismatch' };
+  }
+  const verdict = input.verified;
+  if (!verdict || typeof verdict !== 'object' || (verdict.status !== 'step-invalid' && verdict.status !== 'step-valid')) {
+    return verdict && typeof verdict.reason === 'string' ? { ok: false, code: 'proof_invalid', detail: verdict.reason } : { ok: false, code: 'proof_invalid' };
+  }
+  const id = claimIdOf(claim, msg);
+  const prior = Object.prototype.hasOwnProperty.call(cur.challenges, id) ? cur.challenges[id] : null;
+  const proofKey = sha256(canonicalJson({ index: v.proof.index, omitted: v.proof.omitted === undefined ? null : v.proof.omitted }));
+  if (prior !== null && prior.proof && prior.proof.key === proofKey) return { ok: false, code: 'reopen_not_new' };
+  if (prior !== null && prior.status === 'claim-refuted' && prior.proof) return { ok: false, code: 'claim_already_refuted' };
+  const refuted = verdict.status === 'step-invalid';
+  const next = { ...cur, challenges: { ...cur.challenges } };
+  const events = [];
+  const rounds = prior === null ? [] : (Array.isArray(prior.rounds) ? prior.rounds : []);
+  if (prior !== null && prior.status !== 'open') {
+    if (rounds.length >= MAX_ROUNDS) return { ok: false, code: 'reopen_limit' };
+    liftVerdict(next, events, prior, 'reopened', tx);
+  }
+  const sanctioned = refuted ? [{ signer: claim.signer, reason: 'refuted-claim' }] : [{ signer: tx.author, reason: 'false-challenge' }];
+  const entry = {
+    id, kind: claim.payload.kind, drvRef: claim.payload.drvRef, signer: claim.signer, challenger: tx.author,
+    claimedOutput: claim.payload.outputRef, recomputedOutput: prior !== null ? prior.recomputedOutput : null,
+    status: refuted ? 'claim-refuted' : 'claim-upheld', openedAtMs: prior !== null ? prior.openedAtMs : tx.authorTimestampMs, opId: tx.opId,
+    votes: {}, runtimes: [], evidence: prior !== null && Array.isArray(prior.evidence) ? prior.evidence : [],
+    rounds: prior === null || prior.status === 'open' ? rounds : rounds.concat([{
+      votes: prior.votes, runtimes: Array.isArray(prior.runtimes) ? prior.runtimes : [], status: prior.status,
+      resolvedOutput: prior.resolvedOutput === undefined ? null : prior.resolvedOutput,
+      sanctioned: Array.isArray(prior.sanctioned) ? prior.sanctioned : [], closedAtMs: tx.authorTimestampMs,
+    }]),
+    resolvedOutput: refuted ? null : claim.payload.outputRef, resolvedAtMs: tx.authorTimestampMs, sanctioned,
+    proof: { key: proofKey, index: v.proof.index, steps: claim.payload.steps, reason: typeof verdict.reason === 'string' ? verdict.reason : null, by: tx.author },
+  };
+  next.challenges[id] = entry;
+  for (const x of sanctioned) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); sanction(next, events, x.signer, x.reason, entry, tx); }
+  events.push({ topic: '$builders.resolved', payload: { challenge: id, status: entry.status, output: entry.resolvedOutput, proof: true } });
+  return { ok: true, state: next, events };
+ } finally { __jet_c.d--; } }
+
+/**
  * Fault, not fraud: an administrator declares that settled verdicts were caused by a known bug in
  * `fn` (a reducer, replay function, bundler or verifier, by hash). Everyone those verdicts
  * sanctioned is pardoned, no one is sanctioned instead, and `faults[fn]` flags every derivation
@@ -4460,7 +4543,7 @@ function fault(cur, input, tx) { if ((__jet_c.p += 9168) > __jet_c.next) __jet_c
  } finally { __jet_c.d--; } }
 
 const attestedBuilders = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 13712) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(state, tx, ctx) { if ((__jet_c.p += 14096) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const cur = normalize(state);
     const input = tx.payload;
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_builders_input' };
@@ -4468,6 +4551,7 @@ const attestedBuilders = {
     if (action === 'challenge') return challenge(cur, input, tx, ctx);
     if (action === 'attest') return attest(cur, input, tx, ctx);
     if (action === 'reopen') return reopen(cur, input, tx, ctx);
+    if (action === 'prove') return prove(cur, input, tx, ctx);
     if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
     if (action === 'fault') return fault(cur, input, tx);
     if (action === 'pardon') {

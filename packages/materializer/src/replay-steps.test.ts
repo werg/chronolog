@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { decodeRecord, encodeRecord } from '@chronolog/authority'
-import { DEFAULT_RUNTIME_MANIFEST, generateEd25519KeyPair, genesisLogId, operationIdDigest, signOperationCore, type ComputationResult, type LogGenesis, type OperationCore, type SignedOperation } from '@chronolog/protocol'
+import { claimId, DEFAULT_GENESIS_LIMITS, DEFAULT_RUNTIME_MANIFEST, encodeLogGenesis, generateEd25519KeyPair, genesisLogId, operationIdDigest, signClaim, signOperationCore, type ComputationResult, type JsonValue, type LogGenesis, type OperationCore, type SignedClaim, type SignedOperation } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, casRef, parseCasRef, type BytesStore } from '@chronolog/records'
-import { computeStateRoot, type KernelOperationInput } from './kernel.js'
+import { computeStateRoot, TopicKernel, type KernelOperationInput } from './kernel.js'
+import { seedStandardModules } from './std-modules.js'
 import { putReplayHistory } from './history.js'
 import { createReplayCheckpoint, putReplayState, readReplayState } from './replay-derivation.js'
 import {
@@ -162,5 +163,97 @@ describe('replay step commitments and one-step proofs', () => {
     expect(readOps.map(op => op.core.operationId)).toEqual(['increment-3', 'increment-4'])
     // No other leaf's state record is read.
     expect(keys.some(key => otherStates.some(hash => key.includes(hash)))).toBe(false)
+  })
+
+  it('settles a dishonest checkpoint claim on-log from one proof: every peer agrees, false proofs and forged verdicts fail', async () => {
+    const f = await fixture()
+    const forged = await forgedSteps(f, 2, 2)
+    const honestSteps = await createReplaySteps({ cas: f.cas, derivation: f.derivation, every: 2 })
+    type K = { readonly privateKey: CryptoKey; readonly pk: string }
+    const key = async (): Promise<K> => {
+      const kp = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])
+      return { privateKey: kp.privateKey, pk: bytesToHex(new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey))) }
+    }
+    const [admin, sealer, honest, challenger] = await Promise.all([key(), key(), key(), key()])
+    const member = (k: K, administrator = false) => [k.pk, { publicKey: k.pk, reader: true, writer: true, administrator }]
+    const genesis: LogGenesis = {
+      version: 1, privateLog: false, limits: DEFAULT_GENESIS_LIMITS, salt: new Uint8Array(16).fill(11),
+      initialTopics: {
+        $admission: { members: Object.fromEntries([member(admin, true), member(sealer), member(honest), member(challenger)]), admission: null },
+        $builders: { builders: [sealer.pk, honest.pk].sort(), quorum: 2 },
+        $reducers: {
+          runtime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue,
+          imports: { ...await seedStandardModules(f.cas) },
+          topics: {
+            $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
+            $reducers: { module: 'chronolog/builders', export: 'attestedReducers' },
+            $builders: { module: 'chronolog/builders', export: 'attestedBuilders' },
+          },
+        },
+      },
+    }
+    const logId = genesisLogId(encodeLogGenesis(genesis))
+    let n = 1
+    const op = async (author: K, ms: bigint, input: JsonValue): Promise<KernelOperationInput> => {
+      const core: OperationCore = {
+        version: 1, logId, author: Uint8Array.from(Buffer.from(author.pk, 'hex')), operationId: `p-${n}`, authorTimestampMs: ms,
+        nonce: new Uint8Array(16).fill(n++), visibility: 'public', updates: [{ topic: '$builders', input }],
+      }
+      return { opId: operationIdDigest((await signOperationCore(core, author.privateKey)).coreBytes), core }
+    }
+    const sign = (k: K, d: ComputationResult, steps: string): Promise<SignedClaim> => signClaim({ kind: 'checkpoint', drvRef: d.drvRef, outputRef: d.outputRef, runtime: d.runtime, steps }, k.pk, k.privateKey)
+    const lie = await sign(sealer, forged.claim, forged.stepsRef)
+    const truth = await sign(honest, f.derivation, honestSteps.stepsRef)
+    const prove = async (claim: SignedClaim, d: ComputationResult, index: number, extra: Record<string, JsonValue> = {}) => ({
+      action: 'prove', claim: claim as unknown as JsonValue,
+      verify: { kind: 'replay-step', proof: await replayStepProof(f.cas, claim.payload.steps!, index) as unknown as JsonValue, derivation: d as unknown as JsonValue },
+      ...extra,
+    }) as JsonValue
+    const ops = [
+      // A proof at a consistent step proves nothing true: the claim stands, the prover is sanctioned.
+      await op(challenger, 100n, await prove(lie, forged.claim, 1)),
+      // An author cannot supply its own verdict: the kernel recomputes it (step 3 is consistent).
+      await op(honest, 200n, await prove(lie, forged.claim, 3, { verified: { status: 'step-invalid', reason: 'forged' } })),
+      // The first divergent step refutes the sealer for everyone; the earlier sanction is lifted.
+      await op(admin, 300n, await prove(lie, forged.claim, 2)),
+      // An honest claim cannot be refuted.
+      await op(admin, 400n, await prove(truth, f.derivation, 2)),
+      // A proof whose derivation does not match the claim is refused.
+      await op(honest, 500n, await prove(lie, f.derivation, 2)),
+    ]
+    const kernel = new TopicKernel({ genesis, cas: f.cas })
+    await kernel.materialize(ops.slice(0, 2))
+    // The forged 'step-invalid' was replaced by the kernel's own verdict: step 3 is consistent.
+    expect(await kernel.query('$builders', { kind: 'challenge', id: claimId(lie) })).toMatchObject({ status: 'claim-upheld', proof: { index: 3 } })
+    expect(await kernel.query('$builders', { kind: 'distrusted' })).toEqual([honest.pk])
+    const result = await kernel.materialize(ops)
+    expect(result.outcomes.map(o => o.rejectionCode ?? o.outcome)).toEqual(['accepted', 'accepted', 'accepted', 'accepted', 'proof_claim_mismatch'])
+    // Re-sending the deciding proof changes nothing.
+    expect((await kernel.materialize([...ops, await op(challenger, 600n, await prove(lie, forged.claim, 2))])).outcomes.at(-1)?.rejectionCode).toBe('reopen_not_new')
+    expect(await kernel.query('$builders', { kind: 'challenge', id: claimId(lie) })).toMatchObject({
+      status: 'claim-refuted', proof: { index: 2, reason: 'state_root_mismatch' }, rounds: [{ status: 'claim-upheld' }, { status: 'claim-upheld' }],
+    })
+    expect(await kernel.query('$builders', { kind: 'challenge', id: claimId(truth) })).toMatchObject({ status: 'claim-upheld' })
+    // Sealer refuted; the earlier provers' false-challenge sanctions were lifted when the verdict
+    // flipped; the admin who proved a step of the honest claim is sanctioned for it.
+    expect(await kernel.query('$builders', { kind: 'distrusted' })).toEqual([sealer.pk, admin.pk].sort())
+    // Another replica, with the ops in reverse arrival order, reaches the same state.
+    const other = new TopicKernel({ genesis, cas: f.cas })
+    for (const o of [...ops].reverse()) await other.materialize([o])
+    await other.materialize(ops)
+    expect(other.topic('$builders')).toEqual(kernel.topic('$builders'))
+    kernel.sandbox.dispose(); other.sandbox.dispose()
+    // The verifier binding's budget ($reducers.verifierFuel): a step over it is no verdict at all.
+    const reducers = genesis.initialTopics.$reducers as Record<string, JsonValue>
+    const tight: LogGenesis = { ...genesis, initialTopics: { ...genesis.initialTopics, $reducers: { ...reducers, verifierFuel: { mode: 'metered', max: 1 } } } }
+    const tightLog = genesisLogId(encodeLogGenesis(tight))
+    const core: OperationCore = {
+      version: 1, logId: tightLog, author: Uint8Array.from(Buffer.from(admin.pk, 'hex')), operationId: 'tight', authorTimestampMs: 100n,
+      nonce: new Uint8Array(16).fill(99), visibility: 'public', updates: [{ topic: '$builders', input: await prove(lie, forged.claim, 2) }],
+    }
+    const tightKernel = new TopicKernel({ genesis: tight, cas: f.cas })
+    const tightResult = await tightKernel.materialize([{ opId: operationIdDigest((await signOperationCore(core, admin.privateKey)).coreBytes), core }])
+    expect(tightResult.outcomes[0]).toMatchObject({ outcome: 'rejected', rejectionCode: 'proof_invalid', rejectionDetail: 'verifier_fuel_exceeded' })
+    tightKernel.sandbox.dispose()
   })
 })

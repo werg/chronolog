@@ -143,6 +143,14 @@ A quorum is a fallback. A replay claim can also be proven wrong by anyone, witho
   - Verdicts: `step-invalid` (the claim is false), `step-valid` (the proof refutes nothing), or `proof-invalid` (the proof does not match the claim).
 - **Cost:** the verifier reads two leaves, the pre-state, the chunk's signed ops and one history bucket per op. It reads no other step's ops or states. It is a pure function of content-addressed inputs, so every peer reaches the same verdict.
 - Supported for replay derivations with an open admission context (no evidence, no pinned frontier, no branch origin). Other derivations fall back to the quorum.
+- **On-log:** `$builders` `{ action: 'prove', claim, verify: { kind: 'replay-step', proof, derivation } }`. The kernel's verifier binding runs `verifyReplayStep` before the reducer and passes its verdict as `verified`. Any `verified` an author supplies is discarded, so reducers can rely on it. The verdict is a pure function of content-addressed inputs, so every replica agrees, and it is memoized. A missing input suspends the op like any CAS dependency.
+  - `step-invalid`: the claim is refuted and its signer sanctioned.
+  - `step-valid`: the claim is upheld and the prover sanctioned (a false challenge).
+  - `proof-invalid`: the op is rejected (`proof_invalid`, with the reason as detail).
+  
+  A new proof replaces an earlier round of the same claim, lifting that round's sanctions. The same proof again is rejected (`reopen_not_new`). A proven refutation is final except through a known-bug `fault` declaration.
+- **Verifier fuel:** `$reducers.verifierFuel` is the verifier binding's fuel policy. Its budget is counted as the step's op count times the verified log's per-call `maxFuel`. `'inherit'` (or absent) means 64 ops' worth of this log's `limits.maxFuel`; `{ mode: 'metered', max }` and `{ mode: 'unmetered' }` work as for bindings. A step over budget gets `proof-invalid` / `verifier_fuel_exceeded` and falls back to the quorum. It is never a judgment of the claim.
+- Private logs refuse in-kernel verification (`private_log_unsupported`), because the blind host could not reach the same verdict. Their claims use the quorum.
 
 ## Non-reproducible derivations
 

@@ -1,4 +1,6 @@
 import { perfCount, perfTimeAsync, utf8 } from '@chronolog/canonical'
+import type { ReplayStepProof } from './replay-steps.js'
+import type { ComputationResult } from '@chronolog/protocol'
 import {
   bytesToHex,
   CanonicalError,
@@ -1009,6 +1011,10 @@ export class TopicKernel {
   readonly logIdHex: string
   readonly cas: ContentAddressedStore
   readonly sandbox: QuickJsSandbox
+  /** Sandbox options a nested verification (`verify` inputs) runs with: engine settings only. */
+  readonly #verifierSandboxOptions: QuickJsSandboxOptions
+  /** Verdicts by request digest: a pure function of content-addressed inputs, so safe to share. */
+  readonly #verdicts = new Map<string, JsonValue>()
   readonly blindHostMode: boolean
   readonly #snapshotInterval: number
   readonly #policyContextDigest: string
@@ -1095,6 +1101,14 @@ export class TopicKernel {
     this.#replaySliceMs = options.replaySliceMs ?? REPLAY_SLICE_MS
     if (options.fold !== undefined && options.fold !== false) this.enableFolding(options.fold === true ? undefined : options.fold)
     this.sandbox = new QuickJsSandbox(options)
+    this.#verifierSandboxOptions = {
+      ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
+      ...(options.sqliteDriver === undefined ? {} : { sqliteDriver: options.sqliteDriver }),
+      ...(options.watchdogMs === undefined ? {} : { watchdogMs: options.watchdogMs }),
+      ...(options.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: options.unmeteredWatchdogMs }),
+      ...(options.nativeJets === undefined ? {} : { nativeJets: options.nativeJets }),
+      ...(options.vmImages === undefined ? {} : { vmImages: options.vmImages }),
+    }
 
     this.#topics = this.blindHostMode && this.genesis.privateLog
       ? filterPublicTopics(structuredClone(this.genesis.initialTopics))
@@ -2945,6 +2959,53 @@ export class TopicKernel {
   }
 
   /**
+   * The kernel's verifier binding. An update input object carrying `verify` gets the kernel's
+   * verdict as `verified` before its reducer runs; an author-supplied `verified` is always removed,
+   * so a reducer can rely on it. `verify: { kind: 'replay-step', proof, derivation }` checks one
+   * step of a replay claim's step commitment (`verifyReplayStep`). The verdict is a pure function of
+   * content-addressed inputs (memoized by request); a missing input suspends the op like any CAS
+   * dependency. Its budget is `$reducers.verifierFuel`. Private logs refuse it (the blind host
+   * could not reach the same verdict), so their claims fall back to the quorum.
+   */
+  async #withVerdict(input: JsonValue, config: ReducersConfig): Promise<JsonValue> {
+    if (input === null || typeof input !== 'object' || input instanceof Array) return input
+    const obj = input
+    if (!Object.hasOwn(obj, 'verify') && !Object.hasOwn(obj, 'verified')) return input
+    const rest: Record<string, JsonValue> = {}
+    for (const [k, v] of Object.entries(obj)) if (k !== 'verified') rest[k] = v
+    const request = rest.verify
+    if (request === undefined) return rest
+    const verdict = await this.#verdict(request, config)
+    return { ...rest, verified: verdict }
+  }
+
+  async #verdict(request: JsonValue, config: ReducersConfig): Promise<JsonValue> {
+    const invalid = (reason: string): JsonValue => ({ status: 'proof-invalid', reason })
+    if (request === null || typeof request !== 'object' || request instanceof Array) return invalid('verify_kind_unknown')
+    const req = request
+    if (req.kind !== 'replay-step') return invalid('verify_kind_unknown')
+    if (this.genesis.privateLog) return invalid('private_log_unsupported')
+    const fuel = config.verifierFuel ?? 'inherit'
+    const budget = fuel === 'inherit' ? 64 * this.genesis.limits.maxFuel : fuel.mode === 'unmetered' ? Number.MAX_SAFE_INTEGER : fuel.max
+    const key = canonicalJson({ request, budget })
+    const memo = this.#verdicts.get(key)
+    if (memo !== undefined) return memo
+    const { verifyReplayStep } = await import('./replay-steps.js')
+    const proof = req.proof as unknown as ReplayStepProof
+    const derivation = req.derivation as unknown as ComputationResult
+    let verdict: JsonValue
+    try {
+      verdict = await verifyReplayStep({ cas: this.cas, proof, derivation, fuelBudget: budget, sandboxOptions: this.#verifierSandboxOptions })
+    } catch (error) {
+      if (error instanceof MissingDependencyError || error instanceof ExecutionMissingDependencyError) throw error
+      verdict = invalid('proof_malformed')
+    }
+    this.#verdicts.set(key, verdict)
+    if (this.#verdicts.size > 256) this.#verdicts.delete(this.#verdicts.keys().next().value!)
+    return verdict
+  }
+
+  /**
    * The single candidate pipeline shared by normal application and `onConflict` recording:
    * `$admission.authorize` -> reduce (every update) or onConflict (primary update) -> `$reducers`
    * validation -> kernel `$seals` monotonicity + enforcement -> `$admission.verify`.
@@ -2979,7 +3040,7 @@ export class TopicKernel {
         topic: update.topic,
         method: conflict === null ? 'reduce' : 'onConflict',
         state: Object.hasOwn(workingTopics, update.topic) ? workingTopics[update.topic]! : null,
-        payload: update.input,
+        payload: await this.#withVerdict(update.input, stepConfig),
         topics: op.view.filter(workingTopics),
         casPartition: op.casPartition,
         readOnly: false,

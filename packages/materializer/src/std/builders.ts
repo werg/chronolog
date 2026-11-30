@@ -337,6 +337,69 @@ function reopen(cur, input, tx, ctx) {
 }
 
 /**
+ * Prove a claim wrong (or right) on-log with a one-step proof against its step commitment
+ * (\`claim.payload.steps\`). The kernel verifies the step (\`verify: { kind: 'replay-step', proof,
+ * derivation }\`) and passes its verdict as \`verified\`; no quorum or deadline is involved.
+ * \`step-invalid\` refutes the claim and sanctions its signer; \`step-valid\` upholds it and
+ * sanctions the prover (a false challenge); \`proof-invalid\` rejects the op. A settled challenge
+ * on the same claim is replaced as a new round (its sanctions lifted); a proven refutation is final
+ * except by a known-bug fault declaration.
+ */
+function prove(cur, input, tx, ctx) {
+  if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
+  if (isDistrusted(cur, tx.author)) return { ok: false, code: 'challenger_distrusted' };
+  const claim = input.claim;
+  const msg = verifiedClaim(claim);
+  if (msg === null || claim.payload.kind === 'audit') return { ok: false, code: 'invalid_claim' };
+  if (typeof claim.payload.steps !== 'string') return { ok: false, code: 'claim_without_steps' };
+  if (claim.signer === tx.author) return { ok: false, code: 'self_challenge' };
+  const v = input.verify;
+  if (!v || typeof v !== 'object' || v.kind !== 'replay-step' || !v.proof || typeof v.proof !== 'object' || !v.derivation || typeof v.derivation !== 'object') {
+    return { ok: false, code: 'invalid_proof' };
+  }
+  const d = v.derivation;
+  if (d.drvRef !== claim.payload.drvRef || d.outputRef !== claim.payload.outputRef || d.runtime !== claim.payload.runtime ||
+      Object.keys(d).length !== 3 || v.proof.steps !== claim.payload.steps) {
+    return { ok: false, code: 'proof_claim_mismatch' };
+  }
+  const verdict = input.verified;
+  if (!verdict || typeof verdict !== 'object' || (verdict.status !== 'step-invalid' && verdict.status !== 'step-valid')) {
+    return verdict && typeof verdict.reason === 'string' ? { ok: false, code: 'proof_invalid', detail: verdict.reason } : { ok: false, code: 'proof_invalid' };
+  }
+  const id = claimIdOf(claim, msg);
+  const prior = Object.prototype.hasOwnProperty.call(cur.challenges, id) ? cur.challenges[id] : null;
+  const proofKey = sha256(canonicalJson({ index: v.proof.index, omitted: v.proof.omitted === undefined ? null : v.proof.omitted }));
+  if (prior !== null && prior.proof && prior.proof.key === proofKey) return { ok: false, code: 'reopen_not_new' };
+  if (prior !== null && prior.status === 'claim-refuted' && prior.proof) return { ok: false, code: 'claim_already_refuted' };
+  const refuted = verdict.status === 'step-invalid';
+  const next = { ...cur, challenges: { ...cur.challenges } };
+  const events = [];
+  const rounds = prior === null ? [] : (Array.isArray(prior.rounds) ? prior.rounds : []);
+  if (prior !== null && prior.status !== 'open') {
+    if (rounds.length >= MAX_ROUNDS) return { ok: false, code: 'reopen_limit' };
+    liftVerdict(next, events, prior, 'reopened', tx);
+  }
+  const sanctioned = refuted ? [{ signer: claim.signer, reason: 'refuted-claim' }] : [{ signer: tx.author, reason: 'false-challenge' }];
+  const entry = {
+    id, kind: claim.payload.kind, drvRef: claim.payload.drvRef, signer: claim.signer, challenger: tx.author,
+    claimedOutput: claim.payload.outputRef, recomputedOutput: prior !== null ? prior.recomputedOutput : null,
+    status: refuted ? 'claim-refuted' : 'claim-upheld', openedAtMs: prior !== null ? prior.openedAtMs : tx.authorTimestampMs, opId: tx.opId,
+    votes: {}, runtimes: [], evidence: prior !== null && Array.isArray(prior.evidence) ? prior.evidence : [],
+    rounds: prior === null || prior.status === 'open' ? rounds : rounds.concat([{
+      votes: prior.votes, runtimes: Array.isArray(prior.runtimes) ? prior.runtimes : [], status: prior.status,
+      resolvedOutput: prior.resolvedOutput === undefined ? null : prior.resolvedOutput,
+      sanctioned: Array.isArray(prior.sanctioned) ? prior.sanctioned : [], closedAtMs: tx.authorTimestampMs,
+    }]),
+    resolvedOutput: refuted ? null : claim.payload.outputRef, resolvedAtMs: tx.authorTimestampMs, sanctioned,
+    proof: { key: proofKey, index: v.proof.index, steps: claim.payload.steps, reason: typeof verdict.reason === 'string' ? verdict.reason : null, by: tx.author },
+  };
+  next.challenges[id] = entry;
+  for (const x of sanctioned) sanction(next, events, x.signer, x.reason, entry, tx);
+  events.push({ topic: '$builders.resolved', payload: { challenge: id, status: entry.status, output: entry.resolvedOutput, proof: true } });
+  return { ok: true, state: next, events };
+}
+
+/**
  * Fault, not fraud: an administrator declares that settled verdicts were caused by a known bug in
  * \`fn\` (a reducer, replay function, bundler or verifier, by hash). Everyone those verdicts
  * sanctioned is pardoned, no one is sanctioned instead, and \`faults[fn]\` flags every derivation
@@ -376,6 +439,7 @@ export const attestedBuilders = {
     if (action === 'challenge') return challenge(cur, input, tx, ctx);
     if (action === 'attest') return attest(cur, input, tx, ctx);
     if (action === 'reopen') return reopen(cur, input, tx, ctx);
+    if (action === 'prove') return prove(cur, input, tx, ctx);
     if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
     if (action === 'fault') return fault(cur, input, tx);
     if (action === 'pardon') {

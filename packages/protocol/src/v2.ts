@@ -204,6 +204,14 @@ export interface ReducersConfig {
    * one, it records the outcome `rejected` / `quarantined` without evaluating it.
    */
   readonly quarantined?: readonly string[]
+  /**
+   * Fuel policy of the kernel's verifier binding: the budget one in-consensus verification (a
+   * replay step proof, `verify: { kind: 'replay-step' }`) may spend, counted as the step's ops
+   * times the verified log's per-call `maxFuel`. `'inherit'` or absent: 64 ops' worth of this log's
+   * `limits.maxFuel`. A proof over budget gets the verdict `proof-invalid` / `verifier_fuel_exceeded`
+   * (it falls back to the quorum), never a judgment of the claim.
+   */
+  readonly verifierFuel?: FuelPolicy
 }
 
 export interface GenesisLimits {
@@ -467,6 +475,7 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
   }
   const unmetered = obj.unmetered === undefined ? undefined : ascendingStrings(obj.unmetered, CAS_REF_PATTERN, MAX_UNMETERED_MODULES, '$reducers.unmetered')
   const quarantined = obj.quarantined === undefined ? undefined : ascendingStrings(obj.quarantined, HEX32, MAX_QUARANTINED_OPS, '$reducers.quarantined')
+  const verifierFuel = obj.verifierFuel === undefined ? undefined : parseFuelPolicy(obj.verifierFuel, '$reducers.verifierFuel')
   const runtime = obj.runtime
   protocolInvariant(runtime !== null && typeof runtime === 'object' && !Array.isArray(runtime), 'SCHEMA_INVALID', '$reducers.runtime must be an object')
   const rtObj = runtime as Record<string, JsonValue>
@@ -528,10 +537,11 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
     ...(obj.fuelPolicy === undefined ? {} : { fuelPolicy: FUEL_POLICY_VERSION }),
     ...(unmetered === undefined ? {} : { unmetered }),
     ...(quarantined === undefined ? {} : { quarantined }),
+    ...(verifierFuel === undefined ? {} : { verifierFuel }),
   }
 }
 
-const REDUCERS_KEYS: ReadonlySet<string> = new Set(['runtime', 'imports', 'topics', 'fuelPolicy', 'unmetered', 'quarantined'])
+const REDUCERS_KEYS: ReadonlySet<string> = new Set(['runtime', 'imports', 'topics', 'fuelPolicy', 'unmetered', 'quarantined', 'verifierFuel'])
 const CAS_REF_PATTERN = /^cas:sha256-[0-9a-f]{64}$/u
 
 /** A strictly ascending (hence duplicate-free) list of at most `max` strings matching `pattern`. */

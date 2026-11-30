@@ -279,6 +279,11 @@ export interface VerifyReplayStepOptions {
   /** The claim's derivation and output: the steps record must be about them. */
   readonly derivation: ComputationResult
   readonly sandboxOptions?: QuickJsSandboxOptions
+  /**
+   * Most work this verification may do, as the step's ops times the verified log's per-call
+   * `maxFuel`; over it, the verdict is `proof-invalid` / `verifier_fuel_exceeded` (no judgment).
+   */
+  readonly fuelBudget?: number
 }
 
 /**
@@ -322,6 +327,9 @@ export async function verifyReplayStep(options: VerifyReplayStepOptions): Promis
   }
   const chunk = [...await readReplayHistory(cas, cur.chunk!)]
   if (chunk.length === 0 || chunk.length > MAX_STEP_OPS || cur.count - prev.count !== chunk.length) return { status: 'step-invalid', reason: 'chunk_count_mismatch' }
+  if (options.fuelBudget !== undefined && chunk.length * decodeLogGenesis(shape.genesisBytes).limits.maxFuel > options.fuelBudget) {
+    return { status: 'proof-invalid', reason: 'verifier_fuel_exceeded' }
+  }
   for (let i = 0; i < chunk.length; i++) {
     const key = orderKey(chunk[i]!)
     if (i === 0 ? prev.last !== null && compareKey(prev.last, key) >= 0 : compareInputOrder(chunk[i - 1]!, chunk[i]!) >= 0) return { status: 'step-invalid', reason: 'chunk_out_of_order' }
