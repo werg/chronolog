@@ -11,11 +11,22 @@ export interface NodeReducerHostOptions {
   readonly sqliteWasmModule?: WebAssembly.Module
 }
 
-export function nodeReducerEndpoint(worker: Worker): ReducerWorkerEndpoint {
+/** The parts of a Node `worker_threads` Worker a reducer endpoint uses. */
+export interface NodeReducerWorker {
+  postMessage(message: unknown, transfer?: readonly ArrayBuffer[]): void
+  on(event: 'message', listener: (message: unknown) => void): unknown
+  on(event: 'error', listener: (error: Error) => void): unknown
+  on(event: 'exit', listener: (code: number) => void): unknown
+  ref(): void
+  unref(): void
+  terminate(): Promise<number>
+}
+
+export function nodeReducerEndpoint(worker: NodeReducerWorker): ReducerWorkerEndpoint {
   // Idle reducer workers never keep the process alive.
   worker.unref()
   return {
-    postMessage: (message, transfer) => { worker.postMessage(message, transfer === undefined ? [] : [...transfer]) },
+    postMessage: (message, transfer) => { worker.postMessage(message, transfer === undefined ? [] : transfer) },
     onMessage: listener => { worker.on('message', listener) },
     onError: listener => {
       worker.on('error', listener)

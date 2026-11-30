@@ -12,7 +12,7 @@ import { openApplicationDevice, type ApplicationDevice, type DevicePqWrapKey, ty
 import { registerExitCleanup } from './exit-cleanup.js'
 import { createNodeReducerHostAt, type NodeReducerHostOptions } from './reducer-host-node.js'
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
-export { createNodeReducerHostAt, nodeReducerEndpoint, type NodeReducerHostOptions } from './reducer-host-node.js'
+export { createNodeReducerHostAt, nodeReducerEndpoint, type NodeReducerHostOptions, type NodeReducerWorker } from './reducer-host-node.js'
 export { createApplicationSession } from './index.js'
 export type { CreateApplicationSessionOptions } from './runtime.js'
 export { NativeBytesStore } from '@chronolog/records/native'
