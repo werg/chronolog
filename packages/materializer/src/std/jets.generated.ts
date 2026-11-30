@@ -3302,12 +3302,53 @@ return { HEX32, CAS_REF, SUITE_X25519, SUITE_XWING, TREE_SUITE_X25519, TREE_SUIT
   },
   "chronolog/seals": {
     spec: "chronolog/seals",
-    ref: "cas:sha256-212b353b3eddd71c1b64d7544caf1d217ead11199853f755f4462f3ccd3b2579",
+    ref: "cas:sha256-6b552353d97a0ddabdf53f079f11a54f3abc122d91d9e03295a5d4f913b72317",
     imports: [],
     exports: ["monotonicSeals","privateSeals","default"],
     instantiate(__jet_rt, __jet_c) {
-if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick();
-function normalizeSeals(state) { if ((__jet_c.p += 3856) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+if ((__jet_c.p += 1328) > __jet_c.next) __jet_c.tick();
+const SPEC_CAS_OR_SALTED = /^(?:cas|salted):sha256-[0-9a-f]{64}$/;
+const SPEC_CAS_ONLY = /^cas:sha256-[0-9a-f]{64}$/;
+const SPEC_HEX32 = /^[0-9a-f]{64}$/;
+const SPEC_KINDS = ['prop-suite', 'tla-check', 'tla-prove', 'lean-cert', 'external-audit'];
+
+function normalizeSpecEntry(raw) { if ((__jet_c.p += 10160) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (typeof raw.kind !== 'string' || !SPEC_KINDS.includes(raw.kind)) return null;
+  if (typeof raw.specRef !== 'string' || !SPEC_CAS_OR_SALTED.test(raw.specRef)) return null;
+  if (typeof raw.engineRef !== 'string' || !SPEC_CAS_ONLY.test(raw.engineRef)) return null;
+  const obligations = Array.isArray(raw.obligations)
+    ? Array.from(new Set(raw.obligations.filter(x => { if ((__jet_c.p += 688) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof x === 'string' && x.length > 0 && x.length <= 256); } finally { __jet_c.d--; } }))).sort()
+    : [];
+  const governance = raw.governance === 'sealed' ? 'sealed' : 'builders';
+  const onRefuted = raw.onRefuted === 'freeze' ? 'freeze' : 'advisory';
+  const requireVerifiable = raw.requireVerifiable === true;
+  const out = {
+    kind: raw.kind,
+    specRef: raw.specRef,
+    engineRef: raw.engineRef,
+    obligations,
+    requireVerifiable,
+    governance,
+    onRefuted,
+  };
+  if (raw.scope && typeof raw.scope === 'object' && !Array.isArray(raw.scope)) {
+    out.scope = raw.scope;
+  }
+  if (Array.isArray(raw.verifierKeys)) {
+    const keys = Array.from(new Set(raw.verifierKeys.filter(k => { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof k === 'string' && SPEC_HEX32.test(k)); } finally { __jet_c.d--; } }))).sort();
+    if (keys.length > 0) out.verifierKeys = keys;
+  }
+  if (typeof raw.threshold === 'number' && Number.isSafeInteger(raw.threshold) && raw.threshold >= 1) {
+    out.threshold = raw.threshold;
+  }
+  if (typeof raw.buildEngineRef === 'string' && SPEC_CAS_ONLY.test(raw.buildEngineRef)) {
+    out.buildEngineRef = raw.buildEngineRef;
+  }
+  return out;
+ } finally { __jet_c.d--; } }
+
+function normalizeSeals(state) { if ((__jet_c.p += 5904) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const s = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
   const reducers = {};
   if (s.reducers && typeof s.reducers === 'object' && !Array.isArray(s.reducers)) {
@@ -3328,7 +3369,21 @@ function normalizeSeals(state) { if ((__jet_c.p += 3856) > __jet_c.next) __jet_c
       if (Object.keys(clean).length > 0) paths[topic] = clean;
     } }
   }
-  return { reducers, paths };
+  const specs = {};
+  if (s.specs && typeof s.specs === 'object' && !Array.isArray(s.specs)) {
+    for (const [topic, topicSpecs] of Object.entries(s.specs)) { if ((__jet_c.p += 1776) > __jet_c.next) __jet_c.tick(); {
+      if (!topicSpecs || typeof topicSpecs !== 'object' || Array.isArray(topicSpecs)) continue;
+      const clean = {};
+      for (const [specId, rawSpec] of Object.entries(topicSpecs)) { if ((__jet_c.p += 1968) > __jet_c.next) __jet_c.tick(); {
+        if (typeof specId !== 'string' || specId.length === 0 || specId.length > 128) continue;
+        if (specId === '__proto__' || specId === 'constructor' || specId === 'prototype') continue;
+        const norm = normalizeSpecEntry(rawSpec);
+        if (norm !== null) clean[specId] = norm;
+      } }
+      if (Object.keys(clean).length > 0) specs[topic] = clean;
+    } }
+  }
+  return Object.keys(specs).length > 0 ? { reducers, paths, specs } : { reducers, paths };
  } finally { __jet_c.d--; } }
 
 function validTopicName(topic) { if ((__jet_c.p += 752) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
@@ -3339,6 +3394,11 @@ function validPathName(path) { if ((__jet_c.p += 1328) > __jet_c.next) __jet_c.t
   if (typeof path !== 'string' || path.length === 0 || path.length > 256) return false;
   if (path === '*') return true;
   return path.split('.').every(seg => { if ((__jet_c.p += 784) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (seg.length > 0 && seg !== '__proto__' && seg !== 'constructor' && seg !== 'prototype'); } finally { __jet_c.d--; } });
+ } finally { __jet_c.d--; } }
+
+function validSpecId(specId) { if ((__jet_c.p += 1328) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  return typeof specId === 'string' && specId.length > 0 && specId.length <= 128 &&
+    specId !== '__proto__' && specId !== 'constructor' && specId !== 'prototype';
  } finally { __jet_c.d--; } }
 
 function applyPathSeal(reducers, paths, entry) { if ((__jet_c.p += 4880) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
@@ -3361,8 +3421,64 @@ function applyPathSeal(reducers, paths, entry) { if ((__jet_c.p += 4880) > __jet
   return { ok: true };
  } finally { __jet_c.d--; } }
 
+function applySpecSeal(specs, entry, ctx) { if ((__jet_c.p += 14416) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!entry || typeof entry !== 'object') return { ok: false, code: 'invalid_seal' };
+  const topic = entry.topic;
+  const specId = entry.specId;
+  if (!validTopicName(topic) || !validSpecId(specId)) return { ok: false, code: 'invalid_seal' };
+  if (entry.kind === 'tla-trace') return { ok: false, code: 'seal_trace_not_eligible' };
+  const next = normalizeSpecEntry(entry);
+  if (next === null) return { ok: false, code: 'invalid_seal' };
+  if (next.governance === 'sealed' && (!Array.isArray(next.verifierKeys) || next.verifierKeys.length === 0)) {
+    return { ok: false, code: 'sealed_governance_requires_verifier_keys' };
+  }
+  if (next.governance === 'sealed' && next.threshold !== undefined && next.threshold > next.verifierKeys.length) {
+    return { ok: false, code: 'invalid_seal' };
+  }
+  const topicSpecs = { ...(specs[topic] || {}) };
+  const prev = topicSpecs[specId];
+  if (prev !== undefined) {
+    if (prev.kind !== next.kind || prev.specRef !== next.specRef) {
+      return { ok: false, code: 'seal_cannot_weaken' };
+    }
+    if (prev.requireVerifiable && !next.requireVerifiable) {
+      return { ok: false, code: 'seal_cannot_weaken' };
+    }
+    if (prev.onRefuted === 'freeze' && next.onRefuted !== 'freeze') {
+      return { ok: false, code: 'seal_cannot_weaken' };
+    }
+    if (prev.governance === 'sealed' && next.governance !== 'sealed') {
+      return { ok: false, code: 'seal_cannot_weaken' };
+    }
+    for (const ob of prev.obligations) { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); {
+      if (!next.obligations.includes(ob)) return { ok: false, code: 'seal_cannot_weaken' };
+    } }
+    if (prev.engineRef !== next.engineRef) {
+      if (prev.governance === 'sealed') return { ok: false, code: 'seal_cannot_weaken' };
+      const builders = ctx.topic('$builders');
+      const faultEntry = builders && builders.faults && builders.faults[prev.engineRef];
+      if (!faultEntry || !Array.isArray(faultEntry.challenges) || faultEntry.challenges.length === 0) {
+        return { ok: false, code: 'seal_engine_migration_requires_fault' };
+      }
+    }
+    if (prev.governance === 'sealed') {
+      if (JSON.stringify(prev.verifierKeys || []) !== JSON.stringify(next.verifierKeys || []) ||
+          (prev.threshold || 1) !== (next.threshold || 1)) {
+        return { ok: false, code: 'seal_cannot_weaken' };
+      }
+    }
+  }
+  topicSpecs[specId] = next;
+  specs[topic] = topicSpecs;
+  return { ok: true };
+ } finally { __jet_c.d--; } }
+
+function finalizeSealsState(reducers, paths, specs) { if ((__jet_c.p += 880) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  return Object.keys(specs).length > 0 ? { reducers, paths, specs } : { reducers, paths };
+ } finally { __jet_c.d--; } }
+
 const monotonicSeals = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 10928) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(state, tx, ctx) { if ((__jet_c.p += 14864) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     if (!ctx.can('administrator')) return { ok: false, code: 'admin_required' };
     const input = tx.payload;
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
@@ -3371,6 +3487,7 @@ const monotonicSeals = {
     const cur = normalizeSeals(state);
     const reducers = { ...cur.reducers };
     const paths = { ...cur.paths };
+    const specs = { ...(cur.specs || {}) };
 
     if (input.action === 'sealReducer') {
       const list = Array.isArray(input.topics) ? input.topics : (typeof input.topic === 'string' ? [input.topic] : []);
@@ -3381,7 +3498,7 @@ const monotonicSeals = {
       } }
       return {
         ok: true,
-        state: { reducers, paths },
+        state: finalizeSealsState(reducers, paths, specs),
         events: [{ topic: '$seals.updated', payload: { reducers: list } }],
       };
     }
@@ -3391,15 +3508,26 @@ const monotonicSeals = {
       if (!res.ok) return res;
       return {
         ok: true,
-        state: { reducers, paths },
+        state: finalizeSealsState(reducers, paths, specs),
         events: [{ topic: '$seals.updated', payload: { topic: input.topic, path: input.path, mode: input.mode || 'frozen' } }],
+      };
+    }
+
+    if (input.action === 'sealSpec') {
+      const res = applySpecSeal(specs, input, ctx);
+      if (!res.ok) return res;
+      return {
+        ok: true,
+        state: finalizeSealsState(reducers, paths, specs),
+        events: [{ topic: '$seals.updated', payload: { topic: input.topic, specId: input.specId, kind: input.kind } }],
       };
     }
 
     if (input.action === 'seal') {
       const rList = Array.isArray(input.reducers) ? input.reducers : [];
       const pList = Array.isArray(input.paths) ? input.paths : [];
-      if (rList.length === 0 && pList.length === 0) return { ok: false, code: 'invalid_seal' };
+      const sList = Array.isArray(input.specs) ? input.specs : [];
+      if (rList.length === 0 && pList.length === 0 && sList.length === 0) return { ok: false, code: 'invalid_seal' };
       for (const t of rList) { if ((__jet_c.p += 688) > __jet_c.next) __jet_c.tick(); {
         if (!validTopicName(t)) return { ok: false, code: 'invalid_seal' };
         reducers[t] = true;
@@ -3408,21 +3536,33 @@ const monotonicSeals = {
         const res = applyPathSeal(reducers, paths, p);
         if (!res.ok) return res;
       } }
+      for (const s of sList) { if ((__jet_c.p += 560) > __jet_c.next) __jet_c.tick(); {
+        const res = applySpecSeal(specs, s, ctx);
+        if (!res.ok) return res;
+      } }
       return {
         ok: true,
-        state: { reducers, paths },
-        events: [{ topic: '$seals.updated', payload: { reducerCount: rList.length, pathCount: pList.length } }],
+        state: finalizeSealsState(reducers, paths, specs),
+        events: [{ topic: '$seals.updated', payload: { reducerCount: rList.length, pathCount: pList.length, ...(sList.length > 0 ? { specCount: sList.length } : {}) } }],
       };
     }
 
     return { ok: false, code: 'unknown_action' };
    } finally { __jet_c.d--; } },
 
-  query(state, input) { if ((__jet_c.p += 3440) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  query(state, input) { if ((__jet_c.p += 5936) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const cur = normalizeSeals(state);
     if (input && typeof input === 'object' && typeof input.topic === 'string') {
       const reducerSealed = cur.reducers[input.topic] === true;
       const topicPaths = cur.paths[input.topic] || {};
+      const topicSpecs = (cur.specs && cur.specs[input.topic]) || {};
+      if (typeof input.specId === 'string') {
+        return {
+          topic: input.topic,
+          specId: input.specId,
+          spec: topicSpecs[input.specId] || null,
+        };
+      }
       if (typeof input.path === 'string') {
         return {
           topic: input.topic,
@@ -3431,7 +3571,9 @@ const monotonicSeals = {
           mode: topicPaths[input.path] || topicPaths['*'] || null,
         };
       }
-      return { topic: input.topic, reducerSealed, paths: topicPaths };
+      return Object.keys(topicSpecs).length > 0
+        ? { topic: input.topic, reducerSealed, paths: topicPaths, specs: topicSpecs }
+        : { topic: input.topic, reducerSealed, paths: topicPaths };
     }
     return cur;
    } finally { __jet_c.d--; } },
@@ -3913,11 +4055,11 @@ return { verifiedMounts };
   },
   "chronolog/builders": {
     spec: "chronolog/builders",
-    ref: "cas:sha256-5efa6795caa9497a80237dbbc55f8402a52d2e3c9e30409e711ac04ad556fe05",
+    ref: "cas:sha256-6d5003f88c8d5f34c0b9572c39328ef1f6dcd2bac236acbb1ac3cc534d5c4a5f",
     imports: ["chronolog:crypto","chronolog:cas"],
     exports: ["attestedBuilders","attestedReducers"],
     instantiate(__jet_rt, __jet_c) {
-if ((__jet_c.p += 5328) > __jet_c.next) __jet_c.tick();
+if ((__jet_c.p += 5360) > __jet_c.next) __jet_c.tick();
 const { verifyEd25519, canonicalJson, sha256 } = __jet_rt.import("chronolog:crypto");
 const { get: casGet } = __jet_rt.import("chronolog:cas");
 
@@ -4143,7 +4285,7 @@ const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const CLAIM_FORMAT = 'chronolog-attestation/v1';
-const DERIVATION_KINDS = ['build', 'publication', 'state', 'control', 'checkpoint'];
+const DERIVATION_KINDS = ['build', 'publication', 'state', 'control', 'checkpoint', 'verify'];
 const CLAIM_KEYS = ['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context', 'steps'];
 const SANCTIONS = ['distrust', 'revoke-role'];
 const MAX_RESOLVED = 256;
@@ -4189,7 +4331,7 @@ function claimIdOf(att, msg) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.ti
   return sha256('chronolog/claim-id/v1:' + att.signer + ':' + msg);
  } finally { __jet_c.d--; } }
 
-function normalize(state) { if ((__jet_c.p += 11440) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function normalize(state) { if ((__jet_c.p += 11952) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const s = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
   const rv = s.requireVerifiable && typeof s.requireVerifiable === 'object' ? s.requireVerifiable : {};
   const sanctions = s.sanctions && typeof s.sanctions === 'object' ? s.sanctions : {};
@@ -4200,7 +4342,11 @@ function normalize(state) { if ((__jet_c.p += 11440) > __jet_c.next) __jet_c.tic
     threshold: typeof s.threshold === 'number' && s.threshold >= 1 ? Math.floor(s.threshold) : 1,
     requireAudit: Boolean(s.requireAudit),
     requireMountApproval: typeof s.requireMountApproval === 'string' ? s.requireMountApproval : null,
-    requireVerifiable: { reducers: rv.reducers === true, publications: rv.publications === true },
+    requireVerifiable: {
+      reducers: rv.reducers === true,
+      publications: rv.publications === true,
+      ...(rv.verifications === true ? { verifications: true } : {}),
+    },
     quorum: Number.isSafeInteger(s.quorum) && s.quorum >= 2 ? s.quorum : 2,
     sanctions: {
       onRefuted: SANCTIONS.includes(sanctions.onRefuted) ? sanctions.onRefuted : 'distrust',
@@ -4223,7 +4369,7 @@ function eligibleVerifier(cfg, ctx, pk) { if ((__jet_c.p += 1296) > __jet_c.next
   return cfg.builders.includes(pk) || cfg.auditors.includes(pk) || cfg.verifiers.includes(pk) || isAdmin(ctx, pk);
  } finally { __jet_c.d--; } }
 
-function configure(cur, input) { if ((__jet_c.p += 13296) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function configure(cur, input) { if ((__jet_c.p += 14480) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const next = { ...cur };
   if (Array.isArray(input.builders)) next.builders = uniqueSortedHex(input.builders);
   if (Array.isArray(input.auditors)) next.auditors = uniqueSortedHex(input.auditors);
@@ -4234,10 +4380,12 @@ function configure(cur, input) { if ((__jet_c.p += 13296) > __jet_c.next) __jet_
   if (input.requireVerifiable !== undefined) {
     const rv = input.requireVerifiable;
     if (!rv || typeof rv !== 'object' || Array.isArray(rv)) return null;
-    next.requireVerifiable = {
+    const rvNext = {
       reducers: typeof rv.reducers === 'boolean' ? rv.reducers : cur.requireVerifiable.reducers,
       publications: typeof rv.publications === 'boolean' ? rv.publications : cur.requireVerifiable.publications,
+      ...((typeof rv.verifications === 'boolean' ? rv.verifications : cur.requireVerifiable.verifications === true) ? { verifications: true } : {}),
     };
+    next.requireVerifiable = rvNext;
   }
   if (input.quorum !== undefined) {
     // Never fewer than two independent verifiers: no single key resolves a challenge.
@@ -4519,10 +4667,25 @@ function prove(cur, input, tx, ctx) { if ((__jet_c.p += 27632) > __jet_c.next) _
  * sanctioned is pardoned, no one is sanctioned instead, and `faults[fn]` flags every derivation
  * using it for re-verification under the fixed version.
  */
-function fault(cur, input, tx) { if ((__jet_c.p += 9168) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function isSealedEngineRef(ctx, fnRef) { if ((__jet_c.p += 1616) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const seals = ctx.topic('$seals');
+  if (!seals || typeof seals !== 'object' || !seals.specs || typeof seals.specs !== 'object') return false;
+  for (const topicSpecs of Object.values(seals.specs)) { if ((__jet_c.p += 688) > __jet_c.next) __jet_c.tick(); {
+    if (!topicSpecs || typeof topicSpecs !== 'object') continue;
+    for (const spec of Object.values(topicSpecs)) { if ((__jet_c.p += 656) > __jet_c.next) __jet_c.tick(); {
+      if (spec && typeof spec === 'object' && spec.engineRef === fnRef) return true;
+    } }
+  } }
+  return false;
+ } finally { __jet_c.d--; } }
+
+function fault(cur, input, tx, ctx) { if ((__jet_c.p += 9936) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (typeof input.fn !== 'string' || !CAS_REF.test(input.fn)) return { ok: false, code: 'invalid_fault_fn' };
   const ids = Array.isArray(input.challenges) ? input.challenges : [];
   if (ids.length > 256) return { ok: false, code: 'invalid_fault_challenges' };
+  if (ids.length === 0 && isSealedEngineRef(ctx, input.fn)) {
+    return { ok: false, code: 'fault_requires_challenges_for_sealed_engine' };
+  }
   if (input.notes !== undefined && (typeof input.notes !== 'string' || input.notes.length > 1024)) return { ok: false, code: 'invalid_fault_notes' };
   if (Object.keys(cur.faults).length >= MAX_FAULTS && !Object.prototype.hasOwnProperty.call(cur.faults, input.fn)) return { ok: false, code: 'fault_limit' };
   const next = { ...cur, challenges: { ...cur.challenges } };
@@ -4545,7 +4708,7 @@ function fault(cur, input, tx) { if ((__jet_c.p += 9168) > __jet_c.next) __jet_c
  } finally { __jet_c.d--; } }
 
 const attestedBuilders = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 14096) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(state, tx, ctx) { if ((__jet_c.p += 14128) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const cur = normalize(state);
     const input = tx.payload;
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_builders_input' };
@@ -4555,7 +4718,7 @@ const attestedBuilders = {
     if (action === 'reopen') return reopen(cur, input, tx, ctx);
     if (action === 'prove') return prove(cur, input, tx, ctx);
     if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
-    if (action === 'fault') return fault(cur, input, tx);
+    if (action === 'fault') return fault(cur, input, tx, ctx);
     if (action === 'pardon') {
       if (typeof input.signer !== 'string' || !isDistrusted(cur, input.signer)) return { ok: false, code: 'not_distrusted' };
       const next = { ...cur };
@@ -4625,7 +4788,7 @@ const attestedReducers = {
       } }
     }
     if (input.topics && typeof input.topics === 'object') {
-      for (const [topicName, binding] of Object.entries(input.topics)) { if ((__jet_c.p += 7248) > __jet_c.next) __jet_c.tick(); {
+      for (const [topicName, binding] of Object.entries(input.topics)) { if ((__jet_c.p += 9104) > __jet_c.next) __jet_c.tick(); {
         if (!admin && topicName.startsWith('$')) {
           return { ok: false, code: 'admin_required', detail: 'Only administrators may modify control topic ' + topicName };
         }
@@ -4645,6 +4808,20 @@ const attestedReducers = {
         if (cfg.requireVerifiable.reducers && !topicName.startsWith('$')) {
           if (binding.derivation === undefined) return { ok: false, code: 'derivation_required', detail: topicName };
           if (!derivationVerifiable(binding.derivation)) return { ok: false, code: 'derivation_not_verifiable', detail: topicName };
+        }
+        if (binding.verifications !== undefined) {
+          if (!binding.verifications || typeof binding.verifications !== 'object' || Array.isArray(binding.verifications)) {
+            return { ok: false, code: 'invalid_binding_verifications', detail: topicName };
+          }
+          for (const [specId, vref] of Object.entries(binding.verifications)) { if ((__jet_c.p += 3280) > __jet_c.next) __jet_c.tick(); {
+            if (!vref || typeof vref !== 'object' || typeof vref.drvRef !== 'string' || !CAS_REF.test(vref.drvRef) ||
+                typeof vref.outputRef !== 'string' || !CAS_REF.test(vref.outputRef)) {
+              return { ok: false, code: 'invalid_binding_verifications', detail: topicName + ':' + specId };
+            }
+            if (cfg.requireVerifiable.verifications === true && !derivationVerifiable(vref.drvRef)) {
+              return { ok: false, code: 'verification_not_verifiable', detail: topicName + ':' + specId };
+            }
+          } }
         }
       } }
     }

@@ -13,11 +13,13 @@ import {
 import {
   assertValidReducersConfig,
   canonicalJson,
+  claimId,
   compareOperationOrder,
   decodeLogGenesis,
   encodeCanonicalJsonCbor,
   encodeLogGenesis,
   genesisLogId,
+  verifyClaim,
   verifyImportedOperation,
   verifyBranchOrigin,
   isControlTopic,
@@ -33,8 +35,18 @@ import {
   type OperationVisibility,
   type ImportedOperation,
   type ReducersConfig,
+  type SignedClaim,
 } from '@chronolog/protocol'
-import { computeCasHash, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import {
+  computeCasHash,
+  decodeDerivationNode,
+  decodeVerifyResultNode,
+  isSaltedDerivationInput,
+  parseCasRef,
+  type CasPartition,
+  type ContentAddressedStore,
+  type VerifyResultNode,
+} from '@chronolog/records'
 import { jsonDigest } from './json-tree.js'
 import { branchBootstrapGroups, verifyBranchInitialState, type BranchInitialState } from './branch-bootstrap.js'
 import {
@@ -717,14 +729,70 @@ function extractCasHashes(value: JsonValue, out: Set<string>): void {
   }
 }
 
+export interface NormalizedSpecSeal {
+  readonly kind: 'prop-suite' | 'tla-check' | 'tla-prove' | 'lean-cert' | 'external-audit'
+  readonly specRef: string
+  readonly engineRef: string
+  readonly obligations: readonly string[]
+  readonly requireVerifiable: boolean
+  readonly governance: 'builders' | 'sealed'
+  readonly onRefuted: 'advisory' | 'freeze'
+  readonly scope?: Readonly<Record<string, JsonValue>>
+  readonly verifierKeys?: readonly string[]
+  readonly threshold?: number
+  readonly buildEngineRef?: string
+}
+
 interface NormalizedSeals {
   readonly reducers: Readonly<Record<string, true>>
   readonly paths: Readonly<Record<string, Readonly<Record<string, 'frozen' | 'append-only'>>>>
+  readonly specs: Readonly<Record<string, Readonly<Record<string, NormalizedSpecSeal>>>>
+}
+
+const SPEC_SEAL_KINDS = new Set(['prop-suite', 'tla-check', 'tla-prove', 'lean-cert', 'external-audit'])
+const SPEC_CAS_OR_SALTED_RE = /^(?:cas|salted):sha256-[0-9a-f]{64}$/u
+const SPEC_CAS_ONLY_RE = /^cas:sha256-[0-9a-f]{64}$/u
+const SPEC_HEX32_RE = /^[0-9a-f]{64}$/u
+
+function normalizeSpecSeal(raw: JsonValue | undefined): NormalizedSpecSeal | null {
+  if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Readonly<Record<string, JsonValue>>
+  if (typeof obj.kind !== 'string' || !SPEC_SEAL_KINDS.has(obj.kind)) return null
+  if (typeof obj.specRef !== 'string' || !SPEC_CAS_OR_SALTED_RE.test(obj.specRef)) return null
+  if (typeof obj.engineRef !== 'string' || !SPEC_CAS_ONLY_RE.test(obj.engineRef)) return null
+  const obligations = Array.isArray(obj.obligations)
+    ? [...new Set((obj.obligations as readonly JsonValue[]).filter((x): x is string => typeof x === 'string' && x.length > 0 && x.length <= 256))].sort()
+    : []
+  const governance: 'builders' | 'sealed' = obj.governance === 'sealed' ? 'sealed' : 'builders'
+  const onRefuted: 'advisory' | 'freeze' = obj.onRefuted === 'freeze' ? 'freeze' : 'advisory'
+  const requireVerifiable = obj.requireVerifiable === true
+  const verifierKeys = Array.isArray(obj.verifierKeys)
+    ? [...new Set((obj.verifierKeys as readonly JsonValue[]).filter((k): k is string => typeof k === 'string' && SPEC_HEX32_RE.test(k)))].sort()
+    : undefined
+  const threshold = typeof obj.threshold === 'number' && Number.isSafeInteger(obj.threshold) && obj.threshold >= 1 ? obj.threshold : undefined
+  const scope = obj.scope !== null && obj.scope !== undefined && typeof obj.scope === 'object' && !Array.isArray(obj.scope)
+    ? obj.scope as Readonly<Record<string, JsonValue>>
+    : undefined
+  const buildEngineRef = typeof obj.buildEngineRef === 'string' && SPEC_CAS_ONLY_RE.test(obj.buildEngineRef) ? obj.buildEngineRef : undefined
+  return {
+    kind: obj.kind as NormalizedSpecSeal['kind'],
+    specRef: obj.specRef,
+    engineRef: obj.engineRef,
+    obligations,
+    requireVerifiable,
+    governance,
+    onRefuted,
+    ...(scope === undefined ? {} : { scope }),
+    ...(verifierKeys === undefined || verifierKeys.length === 0 ? {} : { verifierKeys }),
+    ...(threshold === undefined ? {} : { threshold }),
+    ...(buildEngineRef === undefined ? {} : { buildEngineRef }),
+  }
 }
 
 function normalizeSealsState(raw: JsonValue | undefined): NormalizedSeals {
   const reducers: Record<string, true> = {}
   const paths: Record<string, Record<string, 'frozen' | 'append-only'>> = {}
+  const specs: Record<string, Record<string, NormalizedSpecSeal>> = {}
   if (raw !== null && raw !== undefined && typeof raw === 'object' && !Array.isArray(raw)) {
     const obj = raw as Readonly<Record<string, JsonValue>>
     if (obj.reducers && typeof obj.reducers === 'object' && !Array.isArray(obj.reducers)) {
@@ -742,11 +810,37 @@ function normalizeSealsState(raw: JsonValue | undefined): NormalizedSeals {
         if (Object.keys(clean).length > 0) paths[topic] = clean
       }
     }
+    if (obj.specs && typeof obj.specs === 'object' && !Array.isArray(obj.specs)) {
+      for (const [topic, topicSpecs] of Object.entries(obj.specs)) {
+        if (!topicSpecs || typeof topicSpecs !== 'object' || Array.isArray(topicSpecs)) continue
+        const clean: Record<string, NormalizedSpecSeal> = {}
+        for (const [specId, rawSpec] of Object.entries(topicSpecs)) {
+          if (specId.length === 0 || specId.length > 128) continue
+          const norm = normalizeSpecSeal(rawSpec)
+          if (norm !== null) clean[specId] = norm
+        }
+        if (Object.keys(clean).length > 0) specs[topic] = clean
+      }
+    }
   }
-  return { reducers, paths }
+  return { reducers, paths, specs }
 }
 
-function checkSealsMonotonicity(beforeRaw: JsonValue | undefined, afterRaw: JsonValue | undefined): { readonly ok: true } | { readonly ok: false; readonly code: string; readonly detail: string } {
+function hasFaultedEngine(buildersRaw: JsonValue | undefined, engineRef: string): boolean {
+  if (buildersRaw === null || buildersRaw === undefined || typeof buildersRaw !== 'object' || Array.isArray(buildersRaw)) return false
+  const faults = (buildersRaw as Readonly<Record<string, JsonValue>>).faults
+  if (faults === null || faults === undefined || typeof faults !== 'object' || Array.isArray(faults)) return false
+  const entry = (faults as Readonly<Record<string, JsonValue>>)[engineRef]
+  if (entry === null || entry === undefined || typeof entry !== 'object' || Array.isArray(entry)) return false
+  const challenges = (entry as Readonly<Record<string, JsonValue>>).challenges
+  return Array.isArray(challenges) && challenges.length > 0
+}
+
+function checkSealsMonotonicity(
+  beforeRaw: JsonValue | undefined,
+  afterRaw: JsonValue | undefined,
+  buildersRaw?: JsonValue,
+): { readonly ok: true } | { readonly ok: false; readonly code: string; readonly detail: string } {
   const before = normalizeSealsState(beforeRaw)
   const after = normalizeSealsState(afterRaw)
   for (const topic of Object.keys(before.reducers)) {
@@ -760,6 +854,37 @@ function checkSealsMonotonicity(beforeRaw: JsonValue | undefined, afterRaw: Json
       const nextMode = afterRules?.[path]
       if (nextMode === undefined || (mode === 'frozen' && nextMode !== 'frozen')) {
         return { ok: false, code: 'seal:cannot_weaken', detail: `${topic}.${path}` }
+      }
+    }
+  }
+  for (const [topic, topicSpecs] of Object.entries(before.specs)) {
+    const afterSpecs = after.specs[topic]
+    for (const [specId, prev] of Object.entries(topicSpecs)) {
+      const next = afterSpecs?.[specId]
+      if (next === undefined) {
+        return { ok: false, code: 'seal:cannot_weaken', detail: `spec:${topic}:${specId}` }
+      }
+      if (
+        prev.kind !== next.kind ||
+        prev.specRef !== next.specRef ||
+        (prev.requireVerifiable && !next.requireVerifiable) ||
+        (prev.onRefuted === 'freeze' && next.onRefuted !== 'freeze') ||
+        (prev.governance === 'sealed' && next.governance !== 'sealed') ||
+        prev.obligations.some(ob => !next.obligations.includes(ob))
+      ) {
+        return { ok: false, code: 'seal:cannot_weaken', detail: `spec:${topic}:${specId}` }
+      }
+      if (prev.engineRef !== next.engineRef) {
+        if (prev.governance === 'sealed' || !hasFaultedEngine(buildersRaw, prev.engineRef)) {
+          return { ok: false, code: 'seal:cannot_weaken', detail: `spec:${topic}:${specId}:engine` }
+        }
+      }
+      if (prev.governance === 'sealed') {
+        const prevKeys = JSON.stringify(prev.verifierKeys ?? [])
+        const nextKeys = JSON.stringify(next.verifierKeys ?? [])
+        if (prevKeys !== nextKeys || (prev.threshold ?? 1) !== (next.threshold ?? 1)) {
+          return { ok: false, code: 'seal:cannot_weaken', detail: `spec:${topic}:${specId}:governance` }
+        }
       }
     }
   }
@@ -825,6 +950,30 @@ function reducerBindingTag(reducersRaw: JsonValue | undefined, topic: string): s
   })
 }
 
+/**
+ * Effective binding identity used by `$seals.specs` verification gates.
+ * When `closedImports: true` is set on a direct `cas:sha256-…` binding, the QuickJS loader
+ * forbids fallback to ambient `$reducers.imports`, so `imports` is excluded and unrelated topics
+ * may edit `$reducers.imports` without invalidating this topic's spec seal.
+ */
+export function effectiveBindingIdentity(reducersRaw: JsonValue | undefined, topic: string): string {
+  if (reducersRaw === undefined) return 'NONE'
+  let cfg: ReducersConfig
+  try { cfg = reducersConfigOf(reducersRaw) } catch { return 'INVALID' }
+  const b = cfg.topics[topic]
+  if (b === undefined) return 'UNBOUND'
+  if (b.closedImports === true) {
+    return canonicalValueTag({
+      module: b.module,
+      export: b.export ?? 'default',
+      config: b.config ?? null,
+      runtime: { js: cfg.runtime.js, builtins: cfg.runtime.builtins },
+      closedImports: true,
+    })
+  }
+  return reducerBindingTag(reducersRaw, topic)
+}
+
 /** The binding's own resolved module reference, export and config (diagnostics only). */
 function directBindingTag(reducersRaw: JsonValue | undefined, topic: string): string {
   if (reducersRaw === undefined) return 'NONE'
@@ -833,6 +982,152 @@ function directBindingTag(reducersRaw: JsonValue | undefined, topic: string): st
   const b = cfg.topics[topic]
   if (b === undefined) return 'UNBOUND'
   return canonicalValueTag({ module: cfg.imports[b.module] ?? b.module, export: b.export ?? 'default', config: b.config ?? null })
+}
+
+function isParanoidAdmissionMode(admissionRaw: JsonValue | undefined): boolean {
+  if (admissionRaw === null || admissionRaw === undefined || typeof admissionRaw !== 'object' || Array.isArray(admissionRaw)) return false
+  const adm = (admissionRaw as Readonly<Record<string, JsonValue>>).admission
+  if (adm === null || adm === undefined || typeof adm !== 'object' || Array.isArray(adm)) return false
+  return (adm as Readonly<Record<string, JsonValue>>).mode === 'paranoid'
+}
+
+function collectAdmissionAdmins(admissionRaw: JsonValue | undefined): Set<string> {
+  const admins = new Set<string>()
+  if (admissionRaw === null || admissionRaw === undefined || typeof admissionRaw !== 'object' || Array.isArray(admissionRaw)) return admins
+  const obj = admissionRaw as Readonly<Record<string, JsonValue>>
+  const removedRaw = (obj.admission && typeof obj.admission === 'object' && !Array.isArray(obj.admission))
+    ? (obj.admission as Readonly<Record<string, JsonValue>>).removed
+    : undefined
+  const removed = new Set<string>(Array.isArray(removedRaw) ? (removedRaw as readonly JsonValue[]).filter((x): x is string => typeof x === 'string') : [])
+  const addIfAdmin = (pk: string, val: JsonValue): void => {
+    if (!SPEC_HEX32_RE.test(pk) || removed.has(pk)) return
+    if (val !== null && typeof val === 'object' && !Array.isArray(val) && (val as Readonly<Record<string, JsonValue>>).administrator === true) {
+      admins.add(pk)
+    }
+  }
+  const members = obj.members
+  if (Array.isArray(members)) {
+    for (const m of members as readonly JsonValue[]) {
+      if (m !== null && typeof m === 'object' && !Array.isArray(m) && typeof (m as Readonly<Record<string, JsonValue>>).publicKey === 'string') {
+        addIfAdmin((m as Readonly<Record<string, JsonValue>>).publicKey as string, m)
+      }
+    }
+  } else if (members !== null && members !== undefined && typeof members === 'object') {
+    for (const [k, v] of Object.entries(members as Readonly<Record<string, JsonValue>>)) {
+      if (SPEC_HEX32_RE.test(k)) {
+        addIfAdmin(k, v)
+      } else if (k.length === 2 && v !== null && typeof v === 'object' && !Array.isArray(v)) {
+        for (const [pk, mv] of Object.entries(v as Readonly<Record<string, JsonValue>>)) addIfAdmin(pk, mv)
+      }
+    }
+  }
+  return admins
+}
+
+function isChallengeRefutingSeal(
+  challenge: Readonly<Record<string, JsonValue>>,
+  seal: NormalizedSpecSeal,
+): boolean {
+  const status = challenge.status
+  if (status !== 'claim-refuted' && status !== 'both-refuted') return false
+  if (seal.governance !== 'sealed') return true
+  if (challenge.proof !== undefined && challenge.proof !== null) return true
+  const pinned = new Set(seal.verifierKeys ?? [])
+  const votes = challenge.votes
+  if (votes === null || votes === undefined || typeof votes !== 'object' || Array.isArray(votes)) return false
+  const resolvedOut = challenge.resolvedOutput
+  let pinnedAgree = 0
+  for (const [voter, out] of Object.entries(votes as Readonly<Record<string, JsonValue>>)) {
+    if (pinned.has(voter) && out === resolvedOut) pinnedAgree++
+  }
+  return pinnedAgree >= (seal.threshold ?? 1)
+}
+
+export interface RefutedTopicBindingInfo {
+  readonly topic: string
+  readonly specId: string
+  readonly drvRef: string
+  readonly outputRef: string
+  readonly challengeId: string
+  readonly status: 'claim-refuted' | 'both-refuted'
+  readonly frozen: boolean
+}
+
+/**
+ * Pure-state inspection of active topic bindings whose verification claim is currently refuted in
+ * `$builders.challenges` (`claim-refuted` or `both-refuted`). Automatically clears if `reopen`
+ * overturns a verdict or `fault` pardons it.
+ */
+export function findRefutedTopicBindings(topics: Readonly<Record<string, JsonValue>>): readonly RefutedTopicBindingInfo[] {
+  const buildersRaw = topics.$builders
+  if (buildersRaw === null || buildersRaw === undefined || typeof buildersRaw !== 'object' || Array.isArray(buildersRaw)) return []
+  const challengesRaw = (buildersRaw as Readonly<Record<string, JsonValue>>).challenges
+  if (challengesRaw === null || challengesRaw === undefined || typeof challengesRaw !== 'object' || Array.isArray(challengesRaw)) return []
+  let cfg: ReducersConfig
+  try { cfg = reducersConfigOf(topics.$reducers) } catch { return [] }
+  const seals = normalizeSealsState(topics.$seals)
+  const paranoid = isParanoidAdmissionMode(topics.$admission)
+  const out: RefutedTopicBindingInfo[] = []
+  for (const [topic, binding] of Object.entries(cfg.topics)) {
+    if (binding.verifications === undefined) continue
+    for (const [specId, vref] of Object.entries(binding.verifications)) {
+      const seal = seals.specs[topic]?.[specId]
+      for (const [cid, rawCh] of Object.entries(challengesRaw as Readonly<Record<string, JsonValue>>)) {
+        if (rawCh === null || typeof rawCh !== 'object' || Array.isArray(rawCh)) continue
+        const ch = rawCh as Readonly<Record<string, JsonValue>>
+        if (ch.drvRef !== vref.drvRef || ch.claimedOutput !== vref.outputRef) continue
+        if (ch.status !== 'claim-refuted' && ch.status !== 'both-refuted') continue
+        const countsForSeal = seal === undefined ? true : isChallengeRefutingSeal(ch, seal)
+        if (!countsForSeal) continue
+        const frozen = seal !== undefined && (seal.onRefuted === 'freeze' || paranoid)
+        out.push({
+          topic,
+          specId,
+          drvRef: vref.drvRef,
+          outputRef: vref.outputRef,
+          challengeId: cid,
+          status: ch.status,
+          frozen,
+        })
+      }
+    }
+  }
+  return out
+}
+
+function verifyResultMatchesSeal(
+  res: VerifyResultNode,
+  seal: NormalizedSpecSeal,
+  expectedBindingId: string,
+): { readonly ok: true } | { readonly ok: false; readonly code: string; readonly detail: string } {
+  if (res.kind === 'tla-trace' || res.kind !== seal.kind) {
+    return { ok: false, code: 'seal:spec_kind_mismatch', detail: `${res.kind}!=${seal.kind}` }
+  }
+  if (res.engineRef !== seal.engineRef) {
+    return { ok: false, code: 'seal:spec_engine_mismatch', detail: res.engineRef }
+  }
+  if (res.specRef !== seal.specRef) {
+    return { ok: false, code: 'seal:spec_ref_mismatch', detail: res.specRef }
+  }
+  if (res.bindingIdentity !== expectedBindingId) {
+    return { ok: false, code: 'seal:spec_binding_mismatch', detail: res.bindingIdentity ?? 'null' }
+  }
+  const okVerdict = seal.kind === 'prop-suite'
+    ? res.verdict === 'passed-bounded'
+    : seal.kind === 'external-audit'
+      ? (res.verdict === 'proved' || res.verdict === 'passed-bounded')
+      : res.verdict === 'proved'
+  if (!okVerdict) {
+    return { ok: false, code: 'seal:spec_verdict_failed', detail: res.verdict }
+  }
+  const obMap = new Map(res.obligations.map(o => [o.name, o.status]))
+  for (const reqOb of seal.obligations) {
+    const st = obMap.get(reqOb)
+    if (st !== 'proved' && st !== 'passed-bounded') {
+      return { ok: false, code: 'seal:spec_obligation_unmet', detail: reqOb }
+    }
+  }
+  return { ok: true }
 }
 
 function checkSealsEnforced(
@@ -2794,6 +3089,7 @@ export class TopicKernel {
       builtins: config.runtime.builtins,
       topicBindings: config.topics,
       moduleSpecifier: binding.module,
+      ...(binding.closedImports === true ? { closedImports: true } : {}),
       exportName: binding.export ?? 'default',
       method: call.method,
       state: call.state,
@@ -3010,6 +3306,175 @@ export class TopicKernel {
   }
 
   /**
+   * Immediate in-loop `$seals.specs` enforcement whenever `$reducers` or `$seals` changes:
+   * prevents an unverified binding from ever executing (even speculatively in a multi-update op)
+   * and checks newly installed or tightened seals against the active binding immediately.
+   */
+  async #checkSpecSealsInLoop(
+    beforeTopics: Readonly<Record<string, JsonValue>>,
+    workingTopics: Readonly<Record<string, JsonValue>>,
+    updateInput: JsonValue,
+  ): Promise<EvaluateResult | null> {
+    const beforeSeals = normalizeSealsState(beforeTopics.$seals)
+    const afterSeals = normalizeSealsState(workingTopics.$seals)
+    const mono = checkSealsMonotonicity(beforeTopics.$seals, workingTopics.$seals, workingTopics.$builders)
+    if (!mono.ok) return { kind: 'rejected', code: mono.code, detail: mono.detail }
+
+    const sealedTopics = Object.keys(afterSeals.specs).sort()
+    if (sealedTopics.length === 0) return null
+
+    let cfg: ReducersConfig
+    try { cfg = reducersConfigOf(workingTopics.$reducers) } catch (err) {
+      return { kind: 'rejected', code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err) }
+    }
+
+    const rawAtts = updateInput !== null && typeof updateInput === 'object' && !Array.isArray(updateInput) &&
+      Array.isArray((updateInput as Readonly<Record<string, JsonValue>>).attestations)
+      ? (updateInput as Readonly<Record<string, JsonValue>>).attestations as readonly JsonValue[]
+      : []
+
+    const buildersObj = (workingTopics.$builders !== null && workingTopics.$builders !== undefined &&
+      typeof workingTopics.$builders === 'object' && !Array.isArray(workingTopics.$builders))
+      ? workingTopics.$builders as Readonly<Record<string, JsonValue>>
+      : {}
+    const distrustedObj = (buildersObj.distrusted !== null && buildersObj.distrusted !== undefined &&
+      typeof buildersObj.distrusted === 'object' && !Array.isArray(buildersObj.distrusted))
+      ? buildersObj.distrusted as Readonly<Record<string, JsonValue>>
+      : {}
+    const challengesObj = (buildersObj.challenges !== null && buildersObj.challenges !== undefined &&
+      typeof buildersObj.challenges === 'object' && !Array.isArray(buildersObj.challenges))
+      ? buildersObj.challenges as Readonly<Record<string, JsonValue>>
+      : {}
+    const buildersEligible = new Set<string>(collectAdmissionAdmins(workingTopics.$admission))
+    for (const role of ['builders', 'auditors', 'verifiers'] as const) {
+      const list = buildersObj[role]
+      if (Array.isArray(list)) {
+        for (const pk of list) if (typeof pk === 'string' && SPEC_HEX32_RE.test(pk)) buildersEligible.add(pk)
+      }
+    }
+    const buildersThreshold = typeof buildersObj.threshold === 'number' && Number.isSafeInteger(buildersObj.threshold) && buildersObj.threshold >= 1
+      ? buildersObj.threshold
+      : 1
+
+    for (const topic of sealedTopics) {
+      const topicSpecs = afterSeals.specs[topic]!
+      const prevBindingId = effectiveBindingIdentity(beforeTopics.$reducers, topic)
+      const nextBindingId = effectiveBindingIdentity(workingTopics.$reducers, topic)
+      const binding = cfg.topics[topic]
+
+      for (const [specId, seal] of Object.entries(topicSpecs)) {
+        const prevSeal = beforeSeals.specs[topic]?.[specId]
+        const sealChanged = prevSeal === undefined || canonicalValueTag(prevSeal as unknown as JsonValue) !== canonicalValueTag(seal as unknown as JsonValue)
+        const bindingChanged = prevBindingId !== nextBindingId
+        if (!sealChanged && !bindingChanged) continue
+
+        if (binding === undefined) {
+          return { kind: 'rejected', code: 'seal:spec_topic_unbound', detail: `${topic}:${specId}` }
+        }
+        const vref = binding.verifications?.[specId]
+        if (vref === undefined) {
+          return { kind: 'rejected', code: 'seal:spec_verification_missing', detail: `${topic}:${specId}` }
+        }
+
+        const drvHash = parseCasRef(vref.drvRef)
+        const drvNode = await this.cas.get(drvHash, 'public')
+        if (drvNode === null) throw new MissingDependencyError(drvHash, 'cas')
+        let drv: ReturnType<typeof decodeDerivationNode>
+        try { drv = decodeDerivationNode(drvNode.bytes) } catch {
+          return { kind: 'rejected', code: 'seal:spec_derivation_invalid', detail: `${topic}:${specId}` }
+        }
+        if (seal.requireVerifiable && !drv.verifiable) {
+          return { kind: 'rejected', code: 'seal:spec_not_verifiable', detail: `${topic}:${specId}` }
+        }
+        if (seal.kind !== 'prop-suite' && drv.fn !== seal.engineRef) {
+          return { kind: 'rejected', code: 'seal:spec_engine_mismatch', detail: `${topic}:${specId}` }
+        }
+
+        const outHash = parseCasRef(vref.outputRef)
+        const outNode = await this.cas.get(outHash, 'public')
+        if (outNode === null) throw new MissingDependencyError(outHash, 'cas')
+        let res: VerifyResultNode
+        try { res = decodeVerifyResultNode(outNode.bytes) } catch {
+          return { kind: 'rejected', code: 'seal:spec_result_invalid', detail: `${topic}:${specId}` }
+        }
+        const match = verifyResultMatchesSeal(res, seal, nextBindingId)
+        if (!match.ok) return { kind: 'rejected', code: match.code, detail: `${topic}:${specId}:${match.detail}` }
+
+        // For source-based Lean proofs, verify source -> package build linkage and deployed export name!
+        if (seal.kind === 'lean-cert') {
+          if (binding.derivation === undefined) {
+            return { kind: 'rejected', code: 'seal:spec_build_derivation_required', detail: `${topic}:${specId}` }
+          }
+          const buildHash = parseCasRef(binding.derivation)
+          const buildNode = await this.cas.get(buildHash, 'public')
+          if (buildNode === null) throw new MissingDependencyError(buildHash, 'cas')
+          let buildDrv: ReturnType<typeof decodeDerivationNode>
+          try { buildDrv = decodeDerivationNode(buildNode.bytes) } catch {
+            return { kind: 'rejected', code: 'seal:spec_build_derivation_invalid', detail: `${topic}:${specId}` }
+          }
+          if (!buildDrv.verifiable) {
+            return { kind: 'rejected', code: 'seal:spec_build_not_verifiable', detail: `${topic}:${specId}` }
+          }
+          if (seal.buildEngineRef !== undefined && buildDrv.fn !== seal.buildEngineRef) {
+            return { kind: 'rejected', code: 'seal:spec_build_engine_mismatch', detail: `${topic}:${specId}` }
+          }
+          const srcIn = buildDrv.inputs.find(i => i.name === 'src')
+          const buildSrcCommitment = srcIn === undefined
+            ? null
+            : isSaltedDerivationInput(srcIn)
+              ? `salted:sha256-${srcIn.salted}`
+              : srcIn.ref
+          if (buildSrcCommitment !== res.targetRef) {
+            return { kind: 'rejected', code: 'seal:spec_build_src_mismatch', detail: `${topic}:${specId}` }
+          }
+          const deployedExport = binding.export ?? 'default'
+          if (res.scope.exportName !== deployedExport) {
+            return { kind: 'rejected', code: 'seal:spec_export_mismatch', detail: `${topic}:${specId}` }
+          }
+        }
+
+        // Verify eligible verifier attestations (respecting governance: 'sealed' vs 'builders').
+        const eligible = seal.governance === 'sealed' ? new Set(seal.verifierKeys ?? []) : buildersEligible
+        const threshold = seal.governance === 'sealed' ? (seal.threshold ?? 1) : (seal.threshold ?? buildersThreshold)
+        const signers = new Set<string>()
+        for (const rawAtt of rawAtts) {
+          if (rawAtt === null || typeof rawAtt !== 'object' || Array.isArray(rawAtt)) continue
+          const att = rawAtt as unknown as SignedClaim
+          if (!verifyClaim(att)) continue
+          if (att.payload.kind !== 'verify' || att.payload.drvRef !== vref.drvRef || att.payload.outputRef !== vref.outputRef) continue
+          if (!eligible.has(att.signer)) continue
+          if (seal.governance !== 'sealed' && Object.hasOwn(distrustedObj, att.signer)) continue
+          const cid = claimId(att)
+          const ch = challengesObj[cid]
+          if (ch !== null && ch !== undefined && typeof ch === 'object' && !Array.isArray(ch)) {
+            if (isChallengeRefutingSeal(ch as Readonly<Record<string, JsonValue>>, seal)) continue
+          }
+          signers.add(att.signer)
+        }
+        if (signers.size < threshold) {
+          return {
+            kind: 'rejected',
+            code: 'seal:spec_attestation_threshold_unmet',
+            detail: `${topic}:${specId}:need=${String(threshold)}:got=${String(signers.size)}`,
+          }
+        }
+      }
+    }
+    return null
+  }
+
+  /**
+   * Pure-state check: reject writes to a topic whose active binding has a currently refuted
+   * sealed-spec verification under `onRefuted: 'freeze'` (or when `$admission.mode === 'paranoid'`).
+   */
+  #checkVerificationFrozen(workingTopics: Readonly<Record<string, JsonValue>>, topic: string): EvaluateResult | null {
+    if (isControlTopic(topic)) return null
+    const refuted = findRefutedTopicBindings(workingTopics).find(r => r.topic === topic && r.frozen)
+    if (refuted === undefined) return null
+    return { kind: 'rejected', code: 'verification_refuted', detail: `${refuted.topic}:${refuted.specId}` }
+  }
+
+  /**
    * The single candidate pipeline shared by normal application and `onConflict` recording:
    * `$admission.authorize` -> reduce (every update) or onConflict (primary update) -> `$reducers`
    * validation -> kernel `$seals` monotonicity + enforcement -> `$admission.verify`.
@@ -3040,6 +3505,8 @@ export class TopicKernel {
         // No reducer for $reducers means rules are permanently frozen; any other unbound topic rejects cleanly.
         return { kind: 'rejected', code: update.topic === '$reducers' ? 'reducers_frozen' : `no_reducer:${update.topic}` }
       }
+      const frozenDenial = this.#checkVerificationFrozen(workingTopics, update.topic)
+      if (frozenDenial !== null) return frozenDenial
       const res = await this.#invokeFor(op, stepConfig, binding, {
         topic: update.topic,
         method: conflict === null ? 'reduce' : 'onConflict',
@@ -3072,6 +3539,10 @@ export class TopicKernel {
       }
       workingTopics[update.topic] = nextTopicState
       workingHashes.set(update.topic, digest.hash)
+      if (update.topic === '$reducers' || update.topic === '$seals') {
+        const specDenial = await this.#checkSpecSealsInLoop(work.topics, workingTopics, update.input)
+        if (specDenial !== null) return specDenial
+      }
       if (Array.isArray(outRec.events)) {
         for (const rawEv of outRec.events as readonly JsonValue[]) {
           if (rawEv === null || typeof rawEv !== 'object' || Array.isArray(rawEv)) continue
@@ -3092,7 +3563,7 @@ export class TopicKernel {
 
     // 3. Kernel-enforced monotonic immutability ($seals): existing seals can never be removed or
     //    weakened, and every reducer pin and frozen/append-only path lock holds.
-    const sealMono = checkSealsMonotonicity(work.topics.$seals, workingTopics.$seals)
+    const sealMono = checkSealsMonotonicity(work.topics.$seals, workingTopics.$seals, workingTopics.$builders)
     if (!sealMono.ok) return { kind: 'rejected', code: sealMono.code, detail: sealMono.detail }
     const sealCheck = checkSealsEnforced(work.topics.$seals, work.topics, workingTopics)
     if (!sealCheck.ok) return { kind: 'rejected', code: sealCheck.code, detail: sealCheck.detail }
@@ -3220,6 +3691,7 @@ export class TopicKernel {
       builtins: reducersConfig.runtime.builtins,
       topicBindings: reducersConfig.topics,
       moduleSpecifier: binding.module,
+      ...(binding.closedImports === true ? { closedImports: true } : {}),
       exportName: binding.export ?? 'default',
       method: 'query',
       state,

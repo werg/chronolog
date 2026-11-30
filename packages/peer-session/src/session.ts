@@ -17,9 +17,11 @@ import {
   genesisLogId,
   isControlTopic,
   normalizeJsonValue,
+  signClaim,
   type JsonValue,
   type ExecutionState,
   type LogGenesis,
+  type SignedClaim,
   type TopicUpdate,
 } from '@chronolog/protocol'
 import {
@@ -43,6 +45,7 @@ import {
   hydrateExecutionRead,
   computeStateRoot,
   createReplayCheckpoint,
+  findRefutedTopicBindings,
   readReplayPolicyCheckpoint,
   type ReplayCheckpointCompiler,
   type ReplayCheckpoint,
@@ -689,6 +692,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     // Frontier ops a newer checkpoint excludes wait for a bundle without them (`excluded/<opId>`).
     const excludedFrontier = this.#snapshots.excludedFrontierOps.map(opId => `excluded/${opId}`)
     const pendingDependencies = excludedFrontier.length === 0 ? this.#kernel.pendingDependencies : [...this.#kernel.pendingDependencies, ...excludedFrontier]
+    const refutedBindings = findRefutedTopicBindings(this.#controlView().topics)
     return Object.freeze({
       ...(pendingDependencies.length > 0 ? { pendingDependencies } : {}),
       ...(this.#kernel.stuck === null ? {} : { stuck: { ...this.#kernel.stuck, authorTimestampMs: this.#kernel.stuck.authorTimestampMs.toString() } }),
@@ -704,6 +708,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       materializationError: this.#materializationError,
       ...(this.#snapshots.rejections.length > 0 ? { snapshotRejections: this.#snapshots.rejections } : {}),
       snapshotTrusted: this.#snapshots.trusted,
+      ...(refutedBindings.length > 0 ? { refutedBindings } : {}),
       ...(this.#snapshots.provisional ? { snapshot: 'provisional' as const } : this.#snapshots.trusted ? { snapshot: 'trusted' as const } : {}),
       ...(this.#controlSnapshots.state === null ? {} : { controlSnapshot: this.#controlSnapshots.state }),
       ...(this.#statusExtensions.size > 0 ? { extensions: Object.freeze(Object.fromEntries(this.#statusExtensions)) } : {}),
@@ -1363,6 +1368,20 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   /** The latest `snapshot_rejected` reports (also in `status.snapshotRejections`). */
   get snapshotRejections(): readonly SnapshotRejection[] { return this.#snapshots.rejections }
+
+  /** Sign a `kind: 'verify'` `chronolog-attestation/v1` claim with this device's identity key. */
+  async signVerificationClaim(
+    drvRef: string,
+    outputRef: string,
+    runtime = 'chronolog-verify/v1',
+  ): Promise<SignedClaim<'verify'>> {
+    return signClaim({
+      kind: 'verify',
+      drvRef,
+      outputRef,
+      runtime,
+    }, this.device.identity.publicKey, this.device.identity.privateKey)
+  }
 
   /**
    * Audit a bundle trusted without replay (`snapshotTrust: 'administrators'`): replay the ops it

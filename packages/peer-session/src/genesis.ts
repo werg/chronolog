@@ -139,6 +139,9 @@ export interface LogTopicSeed {
   readonly group?: string
   /** This binding's fuel policy (`$reducers.topics[t].fuel`); overrides the `fuel` preset. */
   readonly fuel?: FuelPolicy
+  readonly derivation?: string
+  readonly closedImports?: boolean
+  readonly verifications?: Readonly<Record<string, { readonly drvRef: string; readonly outputRef: string }>>
   readonly initialState?: JsonValue
 }
 
@@ -465,6 +468,9 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
         ...(seed.export === undefined ? {} : { export: seed.export }),
         ...(seed.config === undefined ? {} : { config: seed.config }),
         ...(seed.group === undefined ? {} : { group: seed.group }),
+        ...(seed.derivation === undefined ? {} : { derivation: seed.derivation }),
+        ...(seed.closedImports === undefined ? {} : { closedImports: seed.closedImports }),
+        ...(seed.verifications === undefined ? {} : { verifications: seed.verifications }),
       }
       if (seed.initialState !== undefined) {
         initialTopics[topicName] = seed.initialState

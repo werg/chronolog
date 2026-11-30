@@ -1,5 +1,5 @@
 import type { EventPayload, JsonValue, OperationAssumptionsConfig, OperationAttestation } from '@chronolog/protocol'
-import type { SqliteQueryResult } from '@chronolog/materializer'
+import type { RefutedTopicBindingInfo, SqliteQueryResult } from '@chronolog/materializer'
 
 export interface MaterializedRevision {
   readonly digest: string
@@ -111,6 +111,8 @@ export interface SessionStatus {
   readonly materializationError: string | null
   /** True while the state rests on a bundle trusted without replay (`snapshotTrust: 'administrators'`). */
   readonly snapshotTrusted?: boolean
+  /** Active topic bindings whose verification claim is currently refuted in `$builders`. */
+  readonly refutedBindings?: readonly RefutedTopicBindingInfo[]
   /**
    * How the application state rests on an adopted snapshot bundle (`importMaterializedSnapshot`,
    * a host-cached or re-staged bundle): `provisional` (another device's bundle under

@@ -127,6 +127,11 @@ export interface RuntimeManifest {
   readonly builtins: Readonly<Record<string, string>>
 }
 
+export interface TopicVerificationRef {
+  readonly drvRef: string
+  readonly outputRef: string
+}
+
 export interface TopicBinding {
   readonly module: string
   readonly export?: string
@@ -151,6 +156,17 @@ export interface TopicBinding {
    * challengeable through `$builders`; it never changes how the binding executes.
    */
   readonly derivation?: string
+  /**
+   * When true, module resolution for this direct `cas:sha256-…` binding forbids fallback to ambient
+   * `$reducers.imports` (all bare imports must resolve inside the package's own `dependencies` or
+   * allowed `chronolog:*` builtins). Allows spec-sealing this topic without freezing `$reducers.imports`.
+   */
+  readonly closedImports?: boolean
+  /**
+   * Verification provenance keyed by spec id (`$seals.specs[topic][specId]` or advisory id):
+   * each entry names the verification derivation and its `chronolog-verify-result/v1` output ref.
+   */
+  readonly verifications?: Readonly<Record<string, TopicVerificationRef>>
 }
 
 /** Version of the `$reducers` fuel-policy schema (`fuelPolicy`, `unmetered`, bindings' `fuel`, `quarantined`). */
@@ -503,10 +519,41 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
     protocolInvariant(rawBinding !== null && typeof rawBinding === 'object' && !Array.isArray(rawBinding), 'SCHEMA_INVALID', `Invalid topic binding: ${topicName}`)
     const b = rawBinding as Record<string, JsonValue>
     for (const k of Object.keys(b)) {
-      protocolInvariant(k === 'module' || k === 'export' || k === 'config' || k === 'group' || k === 'fuel' || k === 'derivation', 'SCHEMA_INVALID', `Unknown topic binding key ${k} for ${topicName}`)
+      protocolInvariant(
+        k === 'module' || k === 'export' || k === 'config' || k === 'group' || k === 'fuel' ||
+        k === 'derivation' || k === 'closedImports' || k === 'verifications',
+        'SCHEMA_INVALID',
+        `Unknown topic binding key ${k} for ${topicName}`,
+      )
     }
     if (b.derivation !== undefined) {
       protocolInvariant(typeof b.derivation === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(b.derivation), 'SCHEMA_INVALID', `Invalid derivation for ${topicName}`)
+    }
+    if (b.closedImports !== undefined) {
+      protocolInvariant(typeof b.closedImports === 'boolean', 'SCHEMA_INVALID', `Invalid closedImports for ${topicName}`)
+      if (b.closedImports) {
+        protocolInvariant(typeof b.module === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(b.module), 'SCHEMA_INVALID', `closedImports requires direct cas:sha256 module ref for ${topicName}`)
+      }
+    }
+    let verifications: Record<string, TopicVerificationRef> | undefined
+    if (b.verifications !== undefined) {
+      protocolInvariant(b.verifications !== null && typeof b.verifications === 'object' && !Array.isArray(b.verifications), 'SCHEMA_INVALID', `Invalid verifications for ${topicName}`)
+      const entries = Object.entries(b.verifications as Record<string, JsonValue>)
+      protocolInvariant(entries.length <= 64, 'SCHEMA_INVALID', `Too many verification refs for ${topicName}`)
+      verifications = {}
+      for (const [specId, rawRef] of entries) {
+        protocolInvariant(specId.length > 0 && specId.length <= 128 && specId !== '__proto__' && specId !== 'constructor' && specId !== 'prototype', 'SCHEMA_INVALID', `Invalid verification specId ${specId} for ${topicName}`)
+        protocolInvariant(rawRef !== null && typeof rawRef === 'object' && !Array.isArray(rawRef), 'SCHEMA_INVALID', `Invalid verification ref ${specId} for ${topicName}`)
+        const refObj = rawRef as Record<string, JsonValue>
+        protocolInvariant(
+          Object.keys(refObj).every(rk => rk === 'drvRef' || rk === 'outputRef') &&
+          typeof refObj.drvRef === 'string' && CAS_REF_PATTERN.test(refObj.drvRef) &&
+          typeof refObj.outputRef === 'string' && CAS_REF_PATTERN.test(refObj.outputRef),
+          'SCHEMA_INVALID',
+          `Invalid verification entry ${specId} for ${topicName}`,
+        )
+        defineOwnProp(verifications, specId, { drvRef: refObj.drvRef, outputRef: refObj.outputRef })
+      }
     }
     protocolInvariant(
       typeof b.module === 'string' && (Object.hasOwn(imports, b.module) || /^cas:sha256-[0-9a-f]{64}$/u.test(b.module)),
@@ -528,6 +575,8 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
       ...(b.group === undefined ? {} : { group: b.group }),
       ...(fuel === undefined ? {} : { fuel }),
       ...(b.derivation === undefined ? {} : { derivation: b.derivation }),
+      ...(b.closedImports === undefined ? {} : { closedImports: b.closedImports }),
+      ...(verifications === undefined ? {} : { verifications }),
     })
   }
   return {

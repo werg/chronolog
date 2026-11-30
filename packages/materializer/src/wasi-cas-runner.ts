@@ -48,6 +48,15 @@ function concatChunks(a: Uint8Array, b: Uint8Array): Uint8Array {
   return out
 }
 
+export interface WasiCasRunnerOptions {
+  /**
+   * Static precompiled `WebAssembly.Module` instances keyed by lowercase 64-hex WASM blob hash
+   * (or `cas:sha256-<hex>`). Required on Cloudflare Workers (`workerd`), which forbid dynamic
+   * `WebAssembly.compile(bytes)`.
+   */
+  readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
+}
+
 /**
  * Reference pure, deterministic `wasi-cas-v1` runner (`wasi_snapshot_preview1` over CAS VFS).
  *
@@ -57,9 +66,16 @@ function concatChunks(a: Uint8Array, b: Uint8Array): Uint8Array {
  *   into a canonical `chronolog-tree/v1` CAS node (or single `chronolog-blob/v1` if only `/out/output` exists).
  * - Strips ALL ambient non-determinism: `clock_time_get` returns 0, `random_get` traps,
  *   `environ_get` exposes ONLY canonical `CHRONOLOG_ARGS=<canonicalJson(drv.params)>`, zero host fs/network.
+ * - Supports static precompiled `WebAssembly.Module` injection (`precompiledModules`) for Cloudflare Workers
+ *   and checks `drv.limits.maxMemoryBytes` against the module's exported memory.
  */
-export function createWasiCasRunner(): WasiDerivationRunner {
+export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDerivationRunner {
   const compiledCache = new Map<string, WebAssembly.Module>()
+  if (options.precompiledModules !== undefined) {
+    for (const [k, mod] of Object.entries(options.precompiledModules)) {
+      compiledCache.set(k.startsWith('cas:sha256-') ? k.slice('cas:sha256-'.length) : k, mod)
+    }
+  }
 
   return async (
     drv: ChronologDerivationNode,
@@ -313,6 +329,9 @@ export function createWasiCasRunner(): WasiDerivationRunner {
     const instance = await WebAssembly.instantiate(mod, { wasi_snapshot_preview1: wasiImports })
     const exp = instance.exports
     if (!(exp.memory instanceof WebAssembly.Memory)) throw new Error('WASI_MEMORY_EXPORT_REQUIRED')
+    if (exp.memory.buffer.byteLength > drv.limits.maxMemoryBytes) {
+      throw new Error(`WASI_MEMORY_LIMIT_EXCEEDED:${String(exp.memory.buffer.byteLength)}>${String(drv.limits.maxMemoryBytes)}`)
+    }
     if (typeof exp._start !== 'function') throw new Error('WASI_START_EXPORT_REQUIRED')
     memBox.current = exp.memory
 
@@ -324,6 +343,9 @@ export function createWasiCasRunner(): WasiDerivationRunner {
       } else {
         throw err
       }
+    }
+    if (exp.memory.buffer.byteLength > drv.limits.maxMemoryBytes) {
+      throw new Error(`WASI_MEMORY_LIMIT_EXCEEDED:${String(exp.memory.buffer.byteLength)}>${String(drv.limits.maxMemoryBytes)}`)
     }
 
     // Check output files

@@ -317,6 +317,8 @@ export interface ReducerInvocationInput {
     readonly publicOnly: boolean
   }
   readonly moduleSpecifier: string
+  /** When true, module resolution forbids fallback to ambient `$reducers.imports`. */
+  readonly closedImports?: boolean
   readonly exportName: string
   readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'derive' | 'admit' | 'authorize' | 'authorizeLogTarget' | 'verify'
   /**
@@ -1457,7 +1459,10 @@ export class QuickJsSandbox {
             }
           }
 
-          // 5. Top-level $reducers.imports resolution (exact match or package + subpath)
+          // 5. Top-level $reducers.imports resolution (forbidden when closedImports is active)
+          if (input.closedImports === true) {
+            return { error: new Error(`MODULE_CLOSED_IMPORTS:${requestedName}`) }
+          }
           const directRef = input.imports[requestedName]
           if (directRef !== undefined) {
             return resolveCasTargetToCanonical(directRef, '.')

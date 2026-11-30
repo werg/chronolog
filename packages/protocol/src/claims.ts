@@ -18,12 +18,13 @@ export interface ComputationResult {
  * - `build`: a reducer or library package (`chronolog-pkg/v1`) built from source;
  * - `publication`: a page release tree (`chronolog-tree/v1`) built from a source commit tree;
  * - `state` / `control`: a sealed state or control snapshot (`chronolog/replay/v1`);
- * - `checkpoint`: a notary or quorum history checkpoint (`context` is the checkpoint payload).
+ * - `checkpoint`: a notary or quorum history checkpoint (`context` is the checkpoint payload);
+ * - `verify`: a deterministic verification derivation (`chronolog-verify-result/v1`).
  */
-export type DerivationClaimKind = 'build' | 'publication' | 'state' | 'control' | 'checkpoint'
+export type DerivationClaimKind = 'build' | 'publication' | 'state' | 'control' | 'checkpoint' | 'verify'
 /** `audit` is a verdict on an output (and optionally the derivation that produced it). */
 export type ClaimKind = DerivationClaimKind | 'audit'
-export const DERIVATION_CLAIM_KINDS: readonly DerivationClaimKind[] = Object.freeze(['build', 'publication', 'state', 'control', 'checkpoint'])
+export const DERIVATION_CLAIM_KINDS: readonly DerivationClaimKind[] = Object.freeze(['build', 'publication', 'state', 'control', 'checkpoint', 'verify'])
 
 /**
  * The claim envelope. Its wire format keeps the name `chronolog-attestation/v1` (the domain every
