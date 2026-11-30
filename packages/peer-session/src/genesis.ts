@@ -443,7 +443,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
         },
       },
     },
-    $publications: { revision: 0, current: null, history: [] },
+    $publications: { format: 'chronolog-publications/v2', defaultBranch: 'main', branches: {}, routes: {} },
   }
   if (options.enableMounts === true || options.builders?.requireMountApproval != null) {
     initialTopics.$mounts = { mounts: {} }

@@ -62,7 +62,7 @@ async function world(nativeJets: 'on' | 'off' | 'shadow', keys: { admin: Uint8Ar
       },
       $seals: { reducers: {}, paths: {} },
       $keys: { groups: { default: { distribution: 'flat', policy: { rotateOnRemove: true, minSuite: 'hpke-x25519-aes256gcm', paddingBucketBytes: 0, hideEnvelopeAuthor: false }, currentEpoch: -1, epochs: {} } } },
-      $publications: { revision: 0, current: null, history: [] },
+      $publications: { format: 'chronolog-publications/v2', defaultBranch: 'main', branches: {}, routes: {} },
     },
     limits: { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1 << 20, maxUpdatesPerOp: 8, maxFuel: metered?.maxFuel ?? 200_000 },
     salt: new Uint8Array(16).fill(3),

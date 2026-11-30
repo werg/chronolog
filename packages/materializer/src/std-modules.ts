@@ -11,6 +11,7 @@ import { STD_LEDGER_SOURCE } from './std/ledger.js'
 import { STD_WORKFLOW_SOURCE } from './std/workflow.js'
 import { STD_FS_SOURCE } from './std/fs.js'
 import { STD_SOURCE_SOURCE } from './std/source.js'
+import { BRANCH_POLICY_JS } from './std/branch-policy.js'
 import { STD_MOUNTS_SOURCE } from './std/mounts.js'
 import { STD_BUILDERS_SOURCE } from './std/builders.js'
 import { DRV_NODE_JS } from './std/drv-node.js'
@@ -107,17 +108,6 @@ function checkProvenance(input, tx, builders) {
   return null;
 }
 
-function attestedAccountOf(ctx, author) {
-  if (typeof author !== 'string' || !HEX32.test(author)) return null;
-  const adm = ctx.topic('$admission');
-  const members = adm && typeof adm === 'object' ? adm.members : null;
-  if (!members || typeof members !== 'object') return null;
-  const bucket = members[author.slice(0, 2)];
-  const rec = (bucket && typeof bucket === 'object' && bucket[author]) || members[author] || null;
-  const acc = rec && rec.attested && typeof rec.attested.accountId === 'string' ? rec.attested.accountId : null;
-  return acc;
-}
-
 function defaultBranchPolicy(kind) {
   return kind === 'personal'
     ? { kind: 'personal', write: { mode: 'restricted' }, read: { mode: 'restricted' } }
@@ -186,60 +176,47 @@ function cleanBranchPolicy(raw) {
   const rLinks = cleanStringList(rIn.links, OPAQUE_ID, 128);
   if (rLinks === null) return null;
   if (rLinks && rLinks.length) read.links = rLinks;
-  const rGroups = cleanStringList(rIn.groups, OPAQUE_ID, 64);
-  if (rGroups === null) return null;
-  if (rGroups && rGroups.length) read.groups = rGroups;
+  if (rIn.groups !== undefined) return null;
   if (rIn.hidden === true) read.hidden = true;
   out.read = read;
   return out;
 }
 
+${BRANCH_POLICY_JS}
+const isPublisher = (ctx, author) => ctx.can('publisher', author);
 function canWriteBranch(ctx, author, policy) {
-  if (ctx.can('administrator', author)) return { ok: true };
-  const p = policy && typeof policy === 'object' ? policy : defaultBranchPolicy('shared');
-  const write = p.write && typeof p.write === 'object' ? p.write : { mode: 'publishers' };
-  if (write.mode === 'admins') return { ok: false, code: 'admin_required' };
-  if (write.mode === 'publishers') {
-    return ctx.can('publisher', author) ? { ok: true } : { ok: false, code: 'publisher_required' };
-  }
-  if (Array.isArray(write.keys) && write.keys.includes(author)) return { ok: true };
-  if (Array.isArray(write.scopes)) {
-    for (const s of write.scopes) {
-      const cap = s.startsWith('scope:') ? s : 'scope:' + s;
-      if (ctx.can(cap, author)) return { ok: true };
-    }
-  }
-  if (p.owner && p.owner.publicKey === author) return { ok: true };
-  if (p.owner && p.owner.accountId && write.allowOwnerAccount !== false) {
-    const acc = attestedAccountOf(ctx, author);
-    if (acc && acc === p.owner.accountId) return { ok: true };
-  }
-  return { ok: false, code: 'branch_write_forbidden' };
+  return branchWriteAllowed(ctx, author, policy || defaultBranchPolicy('shared'), isPublisher);
 }
 
+/**
+ * The stored state: \`{ format, defaultBranch, branches: { [name]: { name, revision, current,
+ * history, policy } }, routes }\`. Each release lives once, under its branch; \`query\` derives the
+ * default branch's \`revision\` / \`current\` / \`history\` view from it.
+ */
 function normalizeState(state) {
-  if (state && typeof state === 'object' && state.format === FORMAT_V2 && state.branches && typeof state.branches === 'object') {
+  if (state && typeof state === 'object' && state.format === FORMAT_V2 && state.branches && typeof state.branches === 'object' && !Array.isArray(state.branches)) {
     const defaultBranch = typeof state.defaultBranch === 'string' && BRANCH_NAME.test(state.defaultBranch) ? state.defaultBranch : 'main';
     const routes = state.routes && typeof state.routes === 'object' && !Array.isArray(state.routes) ? state.routes : {};
     return { defaultBranch, branches: state.branches, routes };
   }
-  const revision = state && typeof state === 'object' && Number.isSafeInteger(state.revision) ? state.revision : 0;
-  const current = state && typeof state === 'object' && state.current ? state.current : null;
-  const history = state && typeof state === 'object' && Array.isArray(state.history) ? state.history : [];
-  const main = { name: 'main', revision, current, history, policy: defaultBranchPolicy('shared') };
-  return { defaultBranch: 'main', branches: { main }, routes: {} };
+  return { defaultBranch: 'main', branches: {}, routes: {} };
 }
 
 function buildState(defaultBranch, branches, routes) {
-  const def = branches[defaultBranch] || { name: defaultBranch, revision: 0, current: null, history: [], policy: defaultBranchPolicy('shared') };
+  return { format: FORMAT_V2, defaultBranch, branches, routes };
+}
+
+/** The default branch's release view over the whole state (what \`query()\` answers). */
+function stateView(cur) {
+  const def = cur.branches[cur.defaultBranch] || null;
   return {
     format: FORMAT_V2,
-    defaultBranch,
-    revision: def.revision,
-    current: def.current,
-    history: def.history,
-    branches,
-    routes,
+    defaultBranch: cur.defaultBranch,
+    revision: def ? def.revision : 0,
+    current: def ? def.current : null,
+    history: def && Array.isArray(def.history) ? def.history : [],
+    branches: cur.branches,
+    routes: cur.routes,
   };
 }
 
@@ -435,7 +412,6 @@ export const signedReleases = {
   },
   query(state, input) {
     const cur = normalizeState(state);
-    const full = buildState(cur.defaultBranch, cur.branches, cur.routes);
     if (input && typeof input === 'object') {
       if (input.kind === 'branches') {
         const list = Object.keys(cur.branches).sort().map(name => {
@@ -469,7 +445,7 @@ export const signedReleases = {
           : { defaultBranch: cur.defaultBranch, branch: targetName, revision: 0, current: null, history: [], policy: null };
       }
     }
-    return full;
+    return stateView(cur);
   },
 };
 `.trimStart()

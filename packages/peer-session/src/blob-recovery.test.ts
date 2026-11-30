@@ -273,7 +273,7 @@ describe('SHA-256 hash-addressed P2P historical blob recovery', () => {
 
     // Rollback to revision 1 creates revision 3 pointing to v1 files
     await (await a.rollbackRelease({ revision: 1, authorTimestampMs: 300n })).materialized()
-    const pubState = a.topic('$publications') as { revision: number; current: { entry: string; rollbackOf: number; files: { hash: string }[] } }
+    const pubState = (await a.query('$publications', {})).value as { revision: number; current: { entry: string; rollbackOf: number; files: { hash: string }[] } }
     expect(pubState.revision).toBe(3)
     expect(pubState.current.rollbackOf).toBe(1)
     expect(pubState.current.files[0]?.hash).toBe(bytesToHex(sha256Sync(v1Html)))

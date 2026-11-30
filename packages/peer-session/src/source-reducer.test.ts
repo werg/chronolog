@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
+import type { JsonValue } from '@chronolog/protocol'
 import { createLogGenesis } from './genesis.js'
 import { createApplicationSession } from './runtime.js'
 import { openApplicationDevice } from './device.js'
@@ -159,10 +160,17 @@ describe('chronolog/source (SQL repository)', () => {
     expect((await push(admin, 'p1', 1_000n, { ref: 'refs/heads/main', expectedOldSha: null, newSha: c1.sha, commits: [c1.item] })).outcome).toBe('accepted')
     expect((await push(admin, 'p2', 2_000n, { ref: 'refs/heads/main', expectedOldSha: c1.sha, newSha: c2.sha, commits: [c2.item] })).outcome).toBe('accepted')
 
-    // Force-with-lease (`force: true, cas: true`) refuses a stale expectedOldSha, accepts matching one.
+    // Force-with-lease (`force: true, cas: true`) never moves the ref past a stale expectedOldSha: the
+    // push's commits are kept under a conflict ref instead. A matching lease forces.
     const staleCas = await push(admin, 'cas-stale', 3_000n, { ref: 'refs/heads/main', expectedOldSha: c1.sha, newSha: c3.sha, force: true, cas: true, commits: [c3.item] })
-    expect(staleCas.outcome).toBe('rejected')
-    expect(staleCas.rejectionCode).toBe('non_fast_forward')
+    expect(staleCas.outcome).toBe('accepted')
+    expect((await query(admin, { kind: 'resolve', ref: 'main' })).sha).toBe(c2.sha)
+    expect(await query(admin, { kind: 'request', author: admin.identity.publicKey, operationId: 'cas-stale' }))
+      .toMatchObject({ outcome: 'conflict', conflictRef: expect.stringMatching(/^refs\/conflicts\/main\/[0-9a-f]{12}$/) })
+    // A lease naming an absent ref (`expectedOldSha: null`) does not overwrite an existing one either.
+    await push(admin, 'cas-absent', 3_500n, { ref: 'refs/heads/main', expectedOldSha: null, newSha: c3.sha, force: true, cas: true })
+    expect(await query(admin, { kind: 'request', author: admin.identity.publicKey, operationId: 'cas-absent' })).toMatchObject({ outcome: 'conflict' })
+    expect((await query(admin, { kind: 'resolve', ref: 'main' })).sha).toBe(c2.sha)
     const okCas = await push(admin, 'cas-ok', 4_000n, { ref: 'refs/heads/main', expectedOldSha: c2.sha, newSha: c3.sha, force: true, cas: true, commits: [c3.item] })
     expect(okCas.outcome).toBe('accepted')
     expect((await query(admin, { kind: 'resolve', ref: 'main' })).sha).toBe(c3.sha)
@@ -176,6 +184,10 @@ describe('chronolog/source (SQL repository)', () => {
     expect((await query(admin, { kind: 'resolve', ref: 'refs/tags/v1.0', peel: true })).sha).toBe(c3.sha)
     expect((await query(admin, { kind: 'tags', shas: [tagSha] })).tags[0]).toMatchObject({ sha: tagSha, targetSha: c3.sha, targetType: 'commit' })
     expect((await query(admin, { kind: 'log', ref: 'v1.0' })).head).toBe(c3.sha)
+    // A tag of a tree or blob is refused: the repository could never serve its target back.
+    const treeTagRaw = new TextEncoder().encode(`object ${c3.sha}\ntype tree\ntag t\ntagger Dev <dev@example.com> 1700000150 +0000\n\nt\n`)
+    const treeTag = await push(admin, 'tag-tree', 5_500n, { tags: [{ raw: b64(treeTagRaw) }] })
+    expect(treeTag.rejectionCode).toBe('source:unsupported_tag_target')
 
     // Branch-scoped write ACL via $publications: writer is NOT a global publisher, but gets write access to personal branch `bob`.
     const cfg = await (await admin.submit({
@@ -196,7 +208,17 @@ describe('chronolog/source (SQL repository)', () => {
 
     const bobCommit = commit([c3.sha], 1_700_000_200, 'Bob personal view\n')
     expect((await push(writer, 'bob-main-denied', 7_000n, { ref: 'refs/heads/main', expectedOldSha: c3.sha, newSha: bobCommit.sha, commits: [bobCommit.item] })).rejectionCode).toBe('publisher_required')
+    expect((await push(writer, 'bob-tag-denied', 7_100n, { ref: 'refs/tags/bob', expectedOldSha: null, newSha: c3.sha })).rejectionCode).toBe('publisher_required')
     expect((await push(writer, 'bob-ok', 8_000n, { ref: 'refs/heads/bob', expectedOldSha: null, newSha: bobCommit.sha, commits: [bobCommit.item] })).outcome).toBe('accepted')
+    // A branch writer cannot change its own branch policy (only label / description) nor the
+    // default branch, and an unenforceable read policy (`groups`) is refused outright.
+    const writerCfg = async (operationId: string, at: bigint, input: JsonValue) =>
+      (await writer.submit({ operationId, authorTimestampMs: at, visibility: 'public', updates: [{ topic: '$publications', input }] })).materialized()
+    expect((await writerCfg('bob-widen', 8_100n, { action: 'configureBranch', branch: 'bob', policy: { write: { mode: 'restricted', keys: [writer.identity.publicKey, admin.identity.publicKey] } } })).rejectionCode).toBe('admin_required')
+    expect((await writerCfg('bob-label', 8_200n, { action: 'configureBranch', branch: 'bob', policy: { label: 'Bob' } })).outcome).toBe('accepted')
+    expect((await writerCfg('bob-default', 8_300n, { action: 'setDefaultBranch', branch: 'bob' })).rejectionCode).toBe('admin_required')
+    const groupsPolicy = await (await admin.submit({ operationId: 'cfg-groups', authorTimestampMs: 8_400n, visibility: 'public', updates: [{ topic: '$publications', input: { action: 'configureBranch', branch: 'grp', policy: { read: { mode: 'restricted', groups: ['g1'] } } } }] })).materialized()
+    expect(groupsPolicy.rejectionCode).toBe('invalid_branch_policy')
 
     // Writer can publish to `bob`, cannot publish to `main`, and reserved paths (`_tendril/...`, `~x/...`) are rejected.
     const pubBob = await (await writer.submit({
@@ -230,5 +252,45 @@ describe('chronolog/source (SQL repository)', () => {
     })).materialized()
     expect(badTilde.outcome).toBe('rejected')
     expect(badTilde.rejectionCode).toBe('invalid_publication_file')
+  })
+
+  it('one branch policy governs source refs and releases: scopes grant, a removed writer named in keys does not', async () => {
+    const { admin, other, writer } = await repo()
+    const c1 = commit([], 1_700_000_000, 'Initial\n')
+    expect((await push(admin, 'p1', 1_000n, { ref: 'refs/heads/main', expectedOldSha: null, newSha: c1.sha, commits: [c1.item] })).outcome).toBe('accepted')
+    const configure = async (operationId: string, at: bigint, branch: string, policy: JsonValue) =>
+      (await admin.submit({ operationId, authorTimestampMs: at, visibility: 'public', updates: [{ topic: '$publications', input: { action: 'configureBranch', branch, policy } }] })).materialized()
+    expect((await configure('cfg-team', 2_000n, 'team', { write: { mode: 'restricted', scopes: ['design'] } })).outcome).toBe('accepted')
+    expect((await configure('cfg-solo', 2_100n, 'solo', { write: { mode: 'restricted', keys: [writer.identity.publicKey] } })).outcome).toBe('accepted')
+    expect((await configure('cfg-locked', 2_200n, 'locked', { write: { mode: 'admins' } })).outcome).toBe('accepted')
+    await writer.mergeFacts(await admin.exportFacts())
+    await other.mergeFacts(await admin.exportFacts())
+    const publish = async (session: Session, operationId: string, at: bigint, branch: string) =>
+      (await session.submit({ operationId, authorTimestampMs: at, visibility: 'public', updates: [{ topic: '$publications', input: { action: 'publish', branch, entry: 'index.html', files: [{ path: 'index.html', hash: hex64(7), size: 1, type: 'text/html' }] } }] })).materialized()
+
+    // Scope-based write: the writer lacks scope `design` until an administrator grants it.
+    const t1 = commit([c1.sha], 1_700_000_100, 'Team\n')
+    expect((await push(writer, 'team-denied', 3_000n, { ref: 'refs/heads/team', expectedOldSha: null, newSha: t1.sha, commits: [t1.item] })).rejectionCode).toBe('branch_write_forbidden')
+    expect((await publish(writer, 'team-pub-denied', 3_100n, 'team')).rejectionCode).toBe('branch_write_forbidden')
+    // Even a global publisher is not a writer of an `admins` or a restricted branch it is not named in.
+    expect((await publish(other, 'locked-pub-denied', 3_200n, 'locked')).rejectionCode).toBe('admin_required')
+    expect((await push(other, 'solo-denied', 3_300n, { ref: 'refs/heads/solo', expectedOldSha: null, newSha: t1.sha, commits: [t1.item] })).rejectionCode).toBe('branch_write_forbidden')
+    await (await admin.admitMember({ publicKey: writer.identity.publicKey, wrapKey: writer.device.wrapKey.publicKey, reader: true, writer: true, scopes: ['design'], authorTimestampMs: 4_000n })).materialized()
+    await writer.mergeFacts(await admin.exportFacts())
+    expect((await push(writer, 'team-ok', 5_000n, { ref: 'refs/heads/team', expectedOldSha: null, newSha: t1.sha, commits: [t1.item] })).outcome).toBe('accepted')
+    expect((await publish(writer, 'team-pub-ok', 5_100n, 'team')).outcome).toBe('accepted')
+    expect((await publish(writer, 'solo-pub-ok', 5_200n, 'solo')).outcome).toBe('accepted')
+    // Each release is stored once, under its branch; the default-branch view is derived by query.
+    expect(Object.keys(writer.topic('$publications') as object).sort()).toEqual(['branches', 'defaultBranch', 'format', 'routes'])
+    expect((await writer.query('$publications', {})).value).toMatchObject({ defaultBranch: 'main', revision: 0, current: null })
+    expect((await writer.query('$publications', { branch: 'solo' })).value).toMatchObject({ branch: 'solo', revision: 1, current: { branch: 'solo' } })
+
+    // Demoted to reader, the writer's key still named in `solo`'s policy grants nothing.
+    await (await admin.admitMember({ publicKey: writer.identity.publicKey, wrapKey: writer.device.wrapKey.publicKey, reader: true, writer: false, authorTimestampMs: 6_000n })).materialized()
+    await writer.mergeFacts(await admin.exportFacts())
+    const s2 = commit([c1.sha], 1_700_000_200, 'Solo\n')
+    const late = await push(writer, 'solo-late', 7_000n, { ref: 'refs/heads/solo', expectedOldSha: null, newSha: s2.sha, commits: [s2.item] })
+    expect(late.outcome).toBe('rejected')
+    expect((await publish(writer, 'solo-pub-late', 7_100n, 'solo')).outcome).toBe('rejected')
   })
 })

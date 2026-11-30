@@ -260,7 +260,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
         },
         $admission: { members: { [adminHex]: { publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true } } },
         $keys: { groups: { default: { currentEpoch: -1, epochs: {} } } },
-        $publications: { revision: 0, current: null, history: [] },
+        $publications: { format: 'chronolog-publications/v2', defaultBranch: 'main', branches: {}, routes: {} },
         priv: 0,
       },
       limits: { maxMemoryBytes: 16 * 1024 * 1024, maxTopicStateBytes: 65_536, maxUpdatesPerOp: 16, maxFuel: 200_000 },
@@ -300,7 +300,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
     // Blind host and full replica MUST derive identical control topics!
     expect(blind.topic('$admission')).toEqual(full.topic('$admission'))
     expect(blind.topic('$publications')).toEqual(full.topic('$publications'))
-    expect((blind.topic('$publications') as { revision: number }).revision).toBe(1)
+    expect((blind.topic('$publications') as { branches: { main: { revision: number } } }).branches.main.revision).toBe(1)
   })
 
   it('rolls back multi-topic operations atomically and verifies checkpoint bootstrap revision parity', async () => {

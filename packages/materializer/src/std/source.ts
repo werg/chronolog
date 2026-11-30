@@ -11,9 +11,15 @@
  * tree size.
  *
  * A push always stores its commits; only the ref moves. When a ref moved since the pusher read it
- * (a concurrent push ordered earlier) and the push is not a fast-forward of the new tip, the push
- * names its tip `refs/conflicts/<opId>` instead of dropping it.
+ * (a concurrent push ordered earlier) and the push is not a fast-forward of the new tip, or its
+ * force-with-lease (`cas`) no longer holds, the push names its tip
+ * `refs/conflicts/<branch>/<opId prefix>` instead of dropping it.
+ *
+ * Writes to a branch follow that branch's `$publications` policy (`BRANCH_POLICY_JS`), so one policy
+ * governs both the branch's source ref and its published release; other refs need a publisher.
  */
+import { BRANCH_POLICY_JS } from './branch-policy.js'
+
 export const STD_SOURCE_SOURCE = `
 import { openDb } from 'chronolog:sqlite';
 
@@ -36,38 +42,7 @@ function isPublisherOrAdmin(ctx, author) {
   return ctx.can('publisher', author) || ctx.can('administrator', author);
 }
 
-function attestedAccountOf(ctx, author) {
-  if (typeof author !== 'string' || !HEX64.test(author)) return null;
-  const adm = ctx.topic('$admission');
-  const members = adm && typeof adm === 'object' ? adm.members : null;
-  if (!members || typeof members !== 'object') return null;
-  const bucket = members[author.slice(0, 2)];
-  const rec = (bucket && typeof bucket === 'object' && bucket[author]) || members[author] || null;
-  return rec && rec.attested && typeof rec.attested.accountId === 'string' ? rec.attested.accountId : null;
-}
-
-function canWriteBranchPolicy(ctx, author, policy) {
-  if (ctx.can('administrator', author)) return { ok: true };
-  const write = policy && typeof policy === 'object' && policy.write && typeof policy.write === 'object' ? policy.write : { mode: 'publishers' };
-  if (write.mode === 'admins') return { ok: false, code: 'admin_required' };
-  if (write.mode === 'publishers') {
-    return isPublisherOrAdmin(ctx, author) ? { ok: true } : { ok: false, code: 'publisher_required' };
-  }
-  if (Array.isArray(write.keys) && write.keys.includes(author)) return { ok: true };
-  if (Array.isArray(write.scopes)) {
-    for (const s of write.scopes) {
-      const cap = s.startsWith('scope:') ? s : 'scope:' + s;
-      if (ctx.can(cap, author)) return { ok: true };
-    }
-  }
-  if (policy && policy.owner && policy.owner.publicKey === author) return { ok: true };
-  if (policy && policy.owner && policy.owner.accountId && write.allowOwnerAccount !== false) {
-    const acc = attestedAccountOf(ctx, author);
-    if (acc && acc === policy.owner.accountId) return { ok: true };
-  }
-  return { ok: false, code: 'branch_write_forbidden' };
-}
-
+${BRANCH_POLICY_JS}
 function branchOfRef(ref) {
   if (typeof ref !== 'string') return null;
   if (ref.startsWith('refs/heads/')) return ref.slice('refs/heads/'.length);
@@ -86,14 +61,14 @@ function checkRefWriteAuth(ctx, author, ref) {
     if (isPublisherOrAdmin(ctx, author)) return { ok: true };
     if (branches) {
       for (const entry of Object.values(branches)) {
-        if (entry && entry.policy && canWriteBranchPolicy(ctx, author, entry.policy).ok) return { ok: true };
+        if (entry && entry.policy && branchWriteAllowed(ctx, author, entry.policy, isPublisherOrAdmin).ok) return { ok: true };
       }
     }
     return { ok: false, code: 'publisher_required' };
   }
   const branch = branchOfRef(ref);
   if (branch && branches && branches[branch] && branches[branch].policy) {
-    return canWriteBranchPolicy(ctx, author, branches[branch].policy);
+    return branchWriteAllowed(ctx, author, branches[branch].policy, isPublisherOrAdmin);
   }
   return isPublisherOrAdmin(ctx, author) ? { ok: true } : { ok: false, code: 'publisher_required' };
 }
@@ -406,6 +381,9 @@ function push(db, ctx, tx, input) {
     if (!parsed) return { ok: false, code: 'source:invalid_tag' };
     if (item.sha !== undefined && item.sha !== parsed.sha) return { ok: false, code: 'source:tag_hash_mismatch', detail: parsed.sha };
     if (tagRowOf(db, parsed.sha)) continue;
+    // The repository holds commits and tags as objects (trees and blobs live in content storage
+    // under their commits), so a tag of a tree or blob could never be fetched back.
+    if (parsed.targetType !== 'commit' && parsed.targetType !== 'tag') return { ok: false, code: 'source:unsupported_tag_target', detail: parsed.targetSha };
     if ((parsed.targetType === 'commit' && generationOf(db, parsed.targetSha) === null) ||
         (parsed.targetType === 'tag' && !tagRowOf(db, parsed.targetSha))) {
       return { ok: false, code: 'source:missing_tag_target', detail: parsed.targetSha };
@@ -432,14 +410,15 @@ function push(db, ctx, tx, input) {
     return { ok: false, code: 'source:admin_required_for_force' };
   }
   const current = refSha(db, ref);
-  if (cas && current !== expected) {
-    return { ok: false, code: 'non_fast_forward', detail: ref };
-  }
-  // The pusher's view still holds (or the push is forced): only a non-fast-forward without force is refused.
-  // The ref moved since the pusher read it: a fast-forward of the new tip still applies; anything
-  // else keeps the push's commits under refs/conflicts/<branch>/<short-opId> for its author to merge.
+  // The pusher's view still holds (or the push is forced without a lease): only a non-fast-forward
+  // without force is refused. The ref moved since the pusher read it: a fast-forward of the new tip
+  // still applies; anything else, and every push whose lease (\`cas\`: force-with-lease) no longer
+  // holds, keeps its commits under refs/conflicts/<branch>/<short-opId> for its author to merge. A
+  // lease that held when pushed can stop holding once an earlier concurrent push arrives, so the
+  // commits are kept rather than refused.
   let outcome;
   if (current === newSha) outcome = 'unchanged';
+  else if (cas && current !== expected) outcome = 'conflict';
   else if (current === expected || force) {
     if (!force && current !== null && !isAncestor(db, current, newSha)) return { ok: false, code: 'non_fast_forward', detail: ref };
     outcome = 'updated';
