@@ -56,33 +56,31 @@ function branchOwn(obj, key) {
   return obj !== null && obj !== undefined && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
 }
 
-function branchPrincipalGroups(ctx, principal) {
+/**
+ * The org groups the host attested for a principal: \`attested.attestation.payload.groups\` of the
+ * \`$admission\` records of its admitted keys (or of its account), which the admission reducer
+ * verified against the host key when it recorded them (at admission or \`refreshAttestation\`).
+ * Nothing else names a group: no input, query or caller field is read.
+ */
+function branchAttestedGroups(ctx, principal) {
   const out = new Set();
-  if (Array.isArray(principal.groups)) {
-    for (const g of principal.groups) {
-      if (typeof g === 'string' && g) out.add(g.toLowerCase());
-    }
-  }
   const adm = ctx && typeof ctx.topic === 'function' ? ctx.topic('$admission') : null;
   const members = adm && typeof adm === 'object' ? adm.members : null;
-  if (members && typeof members === 'object') {
-    const keys = Array.isArray(principal.keys) ? principal.keys : [];
-    const accountId = typeof principal.accountId === 'string' && principal.accountId ? principal.accountId : null;
-    const visit = rec => {
-      if (!rec || typeof rec !== 'object') return;
-      const att = rec.attested;
-      if (!att || typeof att !== 'object' || !Array.isArray(att.groups)) return;
-      const pk = typeof rec.publicKey === 'string' ? rec.publicKey : null;
-      if ((pk && keys.includes(pk)) || (accountId && att.accountId === accountId)) {
-        for (const g of att.groups) if (typeof g === 'string' && g) out.add(g.toLowerCase());
-      }
-    };
-    for (const bucketKey of Object.keys(members)) {
-      const val = members[bucketKey];
-      if (!val || typeof val !== 'object') continue;
-      if (typeof val.publicKey === 'string') visit(val);
-      else for (const k of Object.keys(val)) visit(val[k]);
+  if (!members || typeof members !== 'object') return out;
+  const keys = Array.isArray(principal.keys) ? principal.keys : [];
+  const accountId = typeof principal.accountId === 'string' && principal.accountId ? principal.accountId : null;
+  const visit = (pk, rec) => {
+    const att = rec && typeof rec === 'object' ? rec.attested : null;
+    const payload = att && att.attestation && att.attestation.payload;
+    if (!payload || !Array.isArray(payload.groups) || payload.publicKey !== pk) return;
+    if (keys.includes(pk) || (accountId && att.accountId === accountId)) {
+      for (const g of payload.groups) if (typeof g === 'string' && g) out.add(g.toLowerCase());
     }
+  };
+  for (const k of Object.keys(members)) {
+    const v = members[k];
+    if (/^[0-9a-f]{64}$/.test(k)) visit(k, v);
+    else if (/^[0-9a-f]{2}$/.test(k) && v && typeof v === 'object') for (const pk of Object.keys(v)) if (pk.slice(0, 2) === k) visit(pk, v[pk]);
   }
   return out;
 }
@@ -117,7 +115,7 @@ function branchReadAllowed(ctx, branches, branch, rawPrincipal) {
     return { allowed: true, hidden };
   }
   if (Array.isArray(read.groups) && read.groups.length > 0) {
-    const held = branchPrincipalGroups(ctx, p);
+    const held = branchAttestedGroups(ctx, p);
     if (read.groups.some(g => typeof g === 'string' && held.has(g.toLowerCase()))) return { allowed: true, hidden };
   }
   return { allowed: false, hidden };
@@ -176,7 +174,6 @@ export interface BranchReadPrincipal {
   readonly keys?: readonly string[]
   readonly linkId?: string | null
   readonly inviteIds?: readonly string[]
-  readonly groups?: readonly string[]
   readonly isOwner?: boolean
   readonly isAnonymous?: boolean
 }
@@ -205,7 +202,32 @@ export interface BranchStateLike {
 export interface BranchAdmissionMemberLike {
   readonly publicKey: string
   readonly administrator?: boolean
-  readonly attested?: { readonly accountId?: string; readonly groups?: readonly string[] }
+  readonly attested?: {
+    readonly accountId?: string
+    readonly attestation?: { readonly payload?: { readonly publicKey?: string; readonly groups?: readonly unknown[] } }
+  }
+}
+
+/**
+ * The org groups the host attested for \`principal\` (mirror of \`branchAttestedGroups\` above): the
+ * \`attested.attestation.payload.groups\` of its admitted keys' (or its account's) \`$admission\`
+ * records, which admission verified against the host key. A principal never names its own groups.
+ */
+export function attestedBranchGroups(
+  principal: BranchReadPrincipal,
+  members: readonly BranchAdmissionMemberLike[],
+): ReadonlySet<string> {
+  const held = new Set<string>()
+  const keys = principal.keys ?? []
+  const accountId = principal.accountId || null
+  for (const m of members) {
+    const payload = m.attested?.attestation?.payload
+    if (!payload || !Array.isArray(payload.groups) || payload.publicKey !== m.publicKey) continue
+    if (keys.includes(m.publicKey) || (accountId !== null && m.attested?.accountId === accountId)) {
+      for (const g of payload.groups) if (typeof g === 'string' && g) held.add(g.toLowerCase())
+    }
+  }
+  return held
 }
 
 /**
@@ -243,14 +265,7 @@ export function evaluateBranchRead(
     return { allowed: true, hidden }
   }
   if (read.groups?.length) {
-    const held = new Set<string>()
-    for (const g of principal.groups ?? []) if (g) held.add(g.toLowerCase())
-    for (const m of members) {
-      if (!m.attested?.groups?.length) continue
-      if (keys.includes(m.publicKey) || (accountId !== null && m.attested.accountId === accountId)) {
-        for (const g of m.attested.groups) if (g) held.add(g.toLowerCase())
-      }
-    }
+    const held = attestedBranchGroups(principal, members)
     if (read.groups.some(g => held.has(g.toLowerCase()))) return { allowed: true, hidden }
   }
   return { allowed: false, hidden }

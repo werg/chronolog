@@ -695,7 +695,7 @@ describe('Upstream Verification 3 — Branch ACL TS↔QuickJS differential fuzzi
       ...(m.attested === undefined ? {} : {
         attested: {
           ...(m.attested.accountId === undefined ? {} : { accountId: m.attested.accountId }),
-          groups: m.attested.groups,
+          attestation: { payload: { publicKey: m.publicKey, groups: m.attested.groups } },
         },
       }),
     }))
@@ -705,7 +705,6 @@ describe('Upstream Verification 3 — Branch ACL TS↔QuickJS differential fuzzi
       keys: fc.subarray(pks),
       linkId: fc.option(fc.constantFrom(...links), { nil: null }),
       inviteIds: fc.subarray(invites),
-      groups: fc.subarray(groups),
       isOwner: fc.boolean(),
       isAnonymous: fc.boolean(),
     })
