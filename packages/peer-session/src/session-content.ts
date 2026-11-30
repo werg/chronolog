@@ -153,6 +153,8 @@ export class SessionContent {
     readonly files: readonly { readonly path: string; readonly bytes?: Uint8Array; readonly hash?: string; readonly size?: number; readonly type: string }[]
     readonly includeTreeRoot?: boolean
     readonly expectedRevision?: number
+    /** The `$publications` branch (default: the default branch). */
+    readonly branch?: string
   } & OpOptions): Promise<ApplicationOperation> {
     const descriptors: { readonly path: string; readonly hash: string; readonly size: number; readonly type: string }[] = []
     const treeEntries: Record<string, string> = {}
@@ -186,6 +188,7 @@ export class SessionContent {
         topic: '$publications',
         input: {
           action: 'publish',
+          ...(options.branch === undefined ? {} : { branch: options.branch }),
           entry: options.entry,
           files: descriptors as unknown as JsonValue,
           ...(treeRoot === undefined ? {} : { treeRoot }),
@@ -195,7 +198,7 @@ export class SessionContent {
     })
   }
 
-  async rollbackRelease(options: { readonly revision?: number; readonly opId?: string } & OpOptions): Promise<ApplicationOperation> {
+  async rollbackRelease(options: { readonly revision?: number; readonly opId?: string; readonly branch?: string } & OpOptions): Promise<ApplicationOperation> {
     check(options.revision !== undefined || options.opId !== undefined, 'PUBLICATION_ROLLBACK_TARGET_REQUIRED')
     return this.#o.submit({
       visibility: 'public',
@@ -205,6 +208,7 @@ export class SessionContent {
         topic: '$publications',
         input: {
           action: 'rollback',
+          ...(options.branch === undefined ? {} : { branch: options.branch }),
           ...(options.revision === undefined ? {} : { revision: options.revision }),
           ...(options.opId === undefined ? {} : { opId: options.opId }),
         },
