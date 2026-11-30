@@ -426,7 +426,13 @@ public ops (inputs of the control kernel) stay individual.
 
 A store without a sealed local cache (a never-opened device) skips all of this: it reads the
 log's few keys and nothing else (`session.open.cold` counts it, `session.open.warm` the probe).
-CAS read-ahead stops at half the cache (entries or bytes), so it never evicts. Cold first visit,
+A demand-page fault reads ahead the faulted node's descendants and, for an SQLite page, its
+siblings (the Merkle parent's links): at most 512 nodes and half the cache per fault, evicting
+colder entries. While an invocation runs, the nodes it faulted in are retained (`retainReads`, up
+to the cache's byte capacity), so a full-table query whose pages exceed the LRU cache still
+completes; first faults are free and only re-faults of a node already loaded count against the
+invocation's 256-fault bound. Attempts never share fuel, so the outcome is the same on every
+replica however many restarts it took. Cold first visit,
 `bench/coldmerge.bench.ts` (fresh device of the only, PQ member merging a notes page; median of 7,
 `bench/results/coldmerge-*.json`): merge 226/545 ms (80/200 notes, private, memory) at 1966d8c
 against 229–254/571–603 ms now across runs, and 234/543 → 231/494 ms for the public page-worker

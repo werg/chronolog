@@ -96,10 +96,14 @@ function nativeJetsFromEnv(): 'on' | 'off' | 'shadow' {
 export const SIGNATURE_VERIFY_FUEL = 20
 export { WASM_BUILTIN_ID }
 
+/** Demand-page faults on nodes already loaded once in the same invocation (cache thrash) before it gives up. */
+const MAX_REPEAT_FAULTS = 256
+
 /** Uncatchable host-level signal that a required CAS chunk/module is missing locally. */
 export class MissingDependencyError extends Error {
   readonly code = 'MISSING_DEPENDENCY' as const
-  constructor(readonly hash: string, readonly kind: 'cas' | 'module' | 'sqlite' = 'cas') {
+  /** `parent`: the tree node linking `hash`, when the reader knows it (its siblings are read ahead). */
+  constructor(readonly hash: string, readonly kind: 'cas' | 'module' | 'sqlite' = 'cas', readonly parent?: string) {
     super(`MISSING_DEPENDENCY:${kind}/${hash}`)
     this.name = 'MissingDependencyError'
   }
@@ -218,7 +222,7 @@ export interface SqliteBuiltinDriver {
     readonly opId: string
     readonly opTimeMs: bigint
     readonly readOnly: boolean
-    readonly onMissingCas: (hash: string) => never
+    readonly onMissingCas: (hash: string, parent?: string) => never
     readonly introspection?: SqliteIntrospectionHooks
     /**
      * Deterministic fuel budget of the calling invocation. When set, SQLite VM steps and page reads
@@ -768,78 +772,93 @@ export class QuickJsSandbox {
     if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
     const readPartition: CasPartition | 'any' = input.casPartition === 'public' ? 'public' : 'any'
 
-    // Demand-page loop for both pure-WASM and QuickJS invocations (each attempt starts a fresh budget)
-    for (let faults = 0; faults < 256; faults++) {
+    // Demand-page loop for both pure-WASM and QuickJS invocations (each attempt starts a fresh
+    // budget, so the outcome never depends on how many attempts a replica needed). A fault on a
+    // node this store holds loads it (with its siblings and descendants) and retries: a node faulted
+    // the first time is free, since each such fault loads a distinct node of a finite graph. Only
+    // a node faulted again (dropped meanwhile: a working set beyond the retained bound) counts against
+    // MAX_REPEAT_FAULTS. A node the store does not hold ends the invocation (MISSING_DEPENDENCY).
+    // Nodes faulted in stay readable until the invocation ends (`retainReads`), even when the
+    // working set exceeds the LRU cache.
+    const faulted = new Set<string>()
+    const release = input.cas.retainReads()
+    try {
+      for (let repeats = 0; repeats < MAX_REPEAT_FAULTS;) {
+        const fuel = this.#meterFor(input)
+        meters.push(fuel)
+        try {
+          perfCount(`vm.${input.method}`)
+          // Check if target module is a standalone pure-WASM package (chronolog-pkg/v1 with runtime: 'wasm-pure')
+          const targetRef = tryParseCasRef(input.moduleSpecifier) !== null
+            ? input.moduleSpecifier
+            : input.imports[input.moduleSpecifier]
+          const targetHash = targetRef !== undefined ? tryParseCasRef(targetRef) : null
+          if (targetHash !== null && input.method !== 'derive') {
+            const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'module') }
+            const inspected = this.#inspectCasModuleSync(targetHash, input.cas, readPartition, onMissing)
+            if (inspected.kind === 'package' && inspected.pkg.runtime === 'wasm-pure' && inspected.pkg.wasm !== undefined) {
+              const wasmFileRef = inspected.pkg.files[inspected.pkg.wasm.entry]
+              if (wasmFileRef === undefined) return { ok: false, code: 'vm:module_load_error', detail: 'WASM_ENTRY_MISSING' }
+              const wasmHash = parseCasRef(wasmFileRef)
+              const wasmResult = this.#wasmSandbox.invokeReducer({
+                wasmHash,
+                method: input.method,
+                logId: input.logId ?? '',
+                state: input.state,
+                payload: input.payload,
+                ...(input.tx === undefined ? {} : { tx: input.tx }),
+                ...(input.conflict === undefined ? {} : { conflict: input.conflict }),
+                topics: input.topics,
+                ...(input.config === undefined ? {} : { config: input.config }),
+                host: {
+                  cas: input.cas,
+                  readPartition,
+                  writePartition: input.casPartition,
+                  readOnly: input.readOnly,
+                  maxMemoryBytes: input.maxMemoryBytes,
+                  fuel,
+                  onMissingCas: (h) => { throw new MissingDependencyError(h, 'cas') },
+                },
+              })
+              if (fuel.stuck) throw new ReducerStuckError()
+              return wasmResult
+            }
+          }
+          const qjs = await loadQuickJsModule(this.#wasmModule)
+          if (this.#vmImages) await Promise.all([ensureVmImageSlot(this.#wasmModule, 0), ensureVmImageSlot(this.#wasmModule, 1)])
+          const { result } = this.#invokeAt(qjs, input, 0, fuel, { exhausted: false, corrupted: false })
+          if (fuel.stuck) throw new ReducerStuckError()
+          if (!fuel.native) return result
+          if (fuel.exhausted) { perfCount('vm.native.exhaust'); return result }
+          if (fuel.used + fuel.slack <= fuel.limit) { perfCount('vm.native.accept'); return result }
+          // Undecided: the bounds straddle the budget. Re-run the whole invocation in the VM.
+          perfCount('vm.native.fallback')
+          const exact = this.#meterFor(input)
+          meters.push(exact)
+          this.#jetsSuspended = true
+          try {
+            return this.#invokeSync(qjs, input, 0, exact)
+          } finally {
+            this.#jetsSuspended = false
+          }
+        } catch (err) {
+          if (err instanceof MissingDependencyError && await input.cas.ensureLoaded(err.hash, readPartition, err.parent === undefined ? {} : { siblingsOf: err.parent })) {
+            if (faulted.has(err.hash)) repeats++
+            faulted.add(err.hash)
+            continue
+          }
+          throw err
+        }
+      }
+      const qjs = await loadQuickJsModule(this.#wasmModule)
       const fuel = this.#meterFor(input)
       meters.push(fuel)
-      try {
-        perfCount(`vm.${input.method}`)
-        // Check if target module is a standalone pure-WASM package (chronolog-pkg/v1 with runtime: 'wasm-pure')
-        const targetRef = tryParseCasRef(input.moduleSpecifier) !== null
-          ? input.moduleSpecifier
-          : input.imports[input.moduleSpecifier]
-        const targetHash = targetRef !== undefined ? tryParseCasRef(targetRef) : null
-        if (targetHash !== null && input.method !== 'derive') {
-          const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'module') }
-          const inspected = this.#inspectCasModuleSync(targetHash, input.cas, readPartition, onMissing)
-          if (inspected.kind === 'package' && inspected.pkg.runtime === 'wasm-pure' && inspected.pkg.wasm !== undefined) {
-            const wasmFileRef = inspected.pkg.files[inspected.pkg.wasm.entry]
-            if (wasmFileRef === undefined) return { ok: false, code: 'vm:module_load_error', detail: 'WASM_ENTRY_MISSING' }
-            const wasmHash = parseCasRef(wasmFileRef)
-            const wasmResult = this.#wasmSandbox.invokeReducer({
-              wasmHash,
-              method: input.method,
-              logId: input.logId ?? '',
-              state: input.state,
-              payload: input.payload,
-              ...(input.tx === undefined ? {} : { tx: input.tx }),
-              ...(input.conflict === undefined ? {} : { conflict: input.conflict }),
-              topics: input.topics,
-              ...(input.config === undefined ? {} : { config: input.config }),
-              host: {
-                cas: input.cas,
-                readPartition,
-                writePartition: input.casPartition,
-                readOnly: input.readOnly,
-                maxMemoryBytes: input.maxMemoryBytes,
-                fuel,
-                onMissingCas: (h) => { throw new MissingDependencyError(h, 'cas') },
-              },
-            })
-            if (fuel.stuck) throw new ReducerStuckError()
-            return wasmResult
-          }
-        }
-        const qjs = await loadQuickJsModule(this.#wasmModule)
-        if (this.#vmImages) await Promise.all([ensureVmImageSlot(this.#wasmModule, 0), ensureVmImageSlot(this.#wasmModule, 1)])
-        const { result } = this.#invokeAt(qjs, input, 0, fuel, { exhausted: false, corrupted: false })
-        if (fuel.stuck) throw new ReducerStuckError()
-        if (!fuel.native) return result
-        if (fuel.exhausted) { perfCount('vm.native.exhaust'); return result }
-        if (fuel.used + fuel.slack <= fuel.limit) { perfCount('vm.native.accept'); return result }
-        // Undecided: the bounds straddle the budget. Re-run the whole invocation in the VM.
-        perfCount('vm.native.fallback')
-        const exact = this.#meterFor(input)
-        meters.push(exact)
-        this.#jetsSuspended = true
-        try {
-          return this.#invokeSync(qjs, input, 0, exact)
-        } finally {
-          this.#jetsSuspended = false
-        }
-      } catch (err) {
-        if (err instanceof MissingDependencyError && await input.cas.ensureLoaded(err.hash, readPartition)) {
-          continue
-        }
-        throw err
-      }
+      const result = this.#invokeSync(qjs, input, 0, fuel)
+      if (fuel.stuck) throw new ReducerStuckError()
+      return result
+    } finally {
+      release()
     }
-    const qjs = await loadQuickJsModule(this.#wasmModule)
-    const fuel = this.#meterFor(input)
-    meters.push(fuel)
-    const result = this.#invokeSync(qjs, input, 0, fuel)
-    if (fuel.stuck) throw new ReducerStuckError()
-    return result
   }
 
   /**
@@ -1149,8 +1168,8 @@ export class QuickJsSandbox {
     const readPartition: CasPartition | 'any' = input.casPartition === 'public' ? 'public' : 'any'
     const writePartition: CasPartition = input.casPartition
 
-    const tripMissing = (hash: string, kind: 'cas' | 'module' | 'sqlite'): never => {
-      const err = new MissingDependencyError(hash, kind)
+    const tripMissing = (hash: string, kind: 'cas' | 'module' | 'sqlite', parent?: string): never => {
+      const err = new MissingDependencyError(hash, kind, parent)
       missingDep ??= err
       throw err
     }
@@ -1658,7 +1677,7 @@ export class QuickJsSandbox {
               opId: input.tx?.opId ?? '0'.repeat(64),
               opTimeMs: BigInt(input.tx?.authorTimestampMs ?? 0),
               readOnly: input.readOnly,
-              onMissingCas: (hash) => tripMissing(hash, 'sqlite'),
+              onMissingCas: (hash, parent) => tripMissing(hash, 'sqlite', parent),
               introspection,
               fuel,
             })

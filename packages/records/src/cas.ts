@@ -113,6 +113,14 @@ export class ContentAddressedStore {
   readonly #staged = new Map<string, { readonly encoded: Uint8Array; readonly node: CasNode; readonly partitions: Set<CasPartition> }>()
   readonly #known = new Map<string, Set<CasPartition>>()
   readonly #pinned = new Set<string>()
+  /**
+   * Nodes demand-paged in (`ensureLoaded`, its read-ahead) while a reader holds `retainReads()`:
+   * an invocation restarts after each fault, so a working set larger than the LRU cache would
+   * otherwise evict what the restart needs again. Bounded by the cache's byte capacity.
+   */
+  readonly #retained = new Map<string, { readonly node: CasNode; readonly partitions: Set<CasPartition> }>()
+  #retainedBytes = 0
+  #retainers = 0
   /** Open staged batches (kernels replaying concurrently on one store each hold one). */
   #batchDepth = 0
   #gcInProgress = false
@@ -450,26 +458,33 @@ export class ContentAddressedStore {
   }
 
   /** Fault a known-on-disk CAS node back into the synchronous RAM LRU (demand paging for >16 MiB DBs). */
-  async ensureLoaded(hash: string, allowedPartition: CasPartition | 'any' = 'any'): Promise<boolean> {
+  async ensureLoaded(hash: string, allowedPartition: CasPartition | 'any' = 'any', options: { readonly siblingsOf?: string } = {}): Promise<boolean> {
     if (!HEX32.test(hash)) return false
-    if (this.getSync(hash, allowedPartition) !== null) return true
+    const partitionOf = (): CasPartition => allowedPartition !== 'any' ? allowedPartition : this.#known.get(hash)?.has('private') === true ? 'private' : 'public'
+    const held = this.getSync(hash, allowedPartition)
+    if (held !== null) { this.#retain(hash, held, partitionOf()); return true }
     const loaded = await this.get(hash, allowedPartition)
     if (loaded === null) return false
-    await this.#prefetchLinks(loaded.links, allowedPartition)
+    this.#retain(hash, loaded, partitionOf())
+    // A faulted leaf (an SQLite page) has no links; its parent's links are the pages a scan reads next.
+    const parent = options.siblingsOf === undefined || !HEX32.test(options.siblingsOf) ? null : this.getSync(options.siblingsOf, allowedPartition)
+    await this.#prefetchLinks([...loaded.links, ...(parent?.links ?? [])], allowedPartition)
     return true
   }
 
   /**
-   * After a fault, read the faulted node's on-disk descendants too (breadth first, batched, at
-   * most `FAULT_PREFETCH_NODES`): a reader that faulted on a tree root (an SQLite page tree, a
-   * module graph, a blob DAG) would otherwise restart once per node it walks.
+   * After a fault, read the faulted node's on-disk descendants (and its siblings, when the reader
+   * names the parent) too, breadth first and batched: a reader that faulted on a tree root (an
+   * SQLite page tree, a module graph, a blob DAG) or scans a table would otherwise restart once per
+   * node it walks. At most `FAULT_PREFETCH_NODES` and half the cache's capacity per fault: the
+   * faulting reader needs these nodes now, so read-ahead may evict colder entries.
    */
   async #prefetchLinks(links: readonly string[], allowedPartition: CasPartition | 'any'): Promise<void> {
     const queue = [...links]
     const seen = new Set<string>()
-    let budget = Math.min(FAULT_PREFETCH_NODES, Math.max(0, Math.floor(this.#maxCacheEntries / 2) - this.#cache.size))
-    // Read-ahead never evicts: it stops once the cache is half full (by entries or bytes).
-    while (queue.length > 0 && budget > 0 && this.#cacheBytes < this.#maxCacheBytes / 2) {
+    let budget = Math.min(FAULT_PREFETCH_NODES, Math.floor(this.#maxCacheEntries / 2))
+    let bytesRead = 0
+    while (queue.length > 0 && budget > 0 && bytesRead < this.#maxCacheBytes / 2) {
       const batch: { readonly hash: string; readonly partition: CasPartition }[] = []
       while (queue.length > 0 && batch.length < 128 && batch.length < budget) {
         const h = queue.shift()!
@@ -502,9 +517,35 @@ export class ContentAddressedStore {
         if (hashCasNode(raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
         const node = decodeCasNode(raw)
         this.#touchCache(hash, raw, node, partition)
+        this.#retain(hash, node, partition)
+        bytesRead += raw.byteLength + node.bytes.byteLength
         for (const link of node.links) queue.push(link)
       }
     }
+  }
+
+  /**
+   * Keep every node demand-paged in from now until the returned release runs (several readers may
+   * hold it at once; the set empties when the last releases), so a reader that restarts after each
+   * fault (a reducer or query invocation) never loses the nodes it already faulted in.
+   */
+  retainReads(): () => void {
+    this.#retainers++
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (--this.#retainers === 0) { this.#retained.clear(); this.#retainedBytes = 0 }
+    }
+  }
+
+  #retain(hash: string, node: CasNode, partition: CasPartition): void {
+    if (this.#retainers === 0) return
+    const held = this.#retained.get(hash)
+    if (held !== undefined) { held.partitions.add(partition); return }
+    if (this.#retainedBytes + node.bytes.byteLength > this.#maxCacheBytes) return
+    this.#retained.set(hash, { node, partitions: new Set([partition]) })
+    this.#retainedBytes += node.bytes.byteLength
   }
 
   /** Synchronous read from staged RAM + LRU cache (respecting partition visibility). */
@@ -513,6 +554,10 @@ export class ContentAddressedStore {
     const staged = this.#staged.get(hash)
     if (staged !== undefined && (allowedPartition === 'any' || staged.partitions.has(allowedPartition))) {
       return { bytes: staged.node.bytes.slice(), links: [...staged.node.links] }
+    }
+    const retained = this.#retained.get(hash)
+    if (retained !== undefined && (allowedPartition === 'any' || retained.partitions.has(allowedPartition))) {
+      return { bytes: retained.node.bytes.slice(), links: [...retained.node.links] }
     }
     const cached = this.#cache.get(hash)
     if (cached !== undefined && (allowedPartition === 'any' || cached.partitions.has(allowedPartition))) {
