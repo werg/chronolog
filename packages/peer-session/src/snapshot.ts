@@ -23,12 +23,14 @@
 import {
   evaluateAdmission,
   evidenceDigest,
+  hasReplayCheckpointCoverage,
   type AdmissionCheckpointPayload,
+  type SignedAdmissionCheckpointPayload,
   type AdmissionDecision,
   type AdmissionEvidence,
   type SigningIdentity,
 } from '@chronolog/authority'
-import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
+import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, readReplayAdmissionCoverage, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
 import type { ComputationResult } from '@chronolog/protocol'
 import { parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { standardModuleHashes } from './standard-modules.js'
@@ -600,13 +602,13 @@ export class SessionSnapshots {
     let target: AdmissionEvidence | null = null
     let targetClosed = -1n
     for (const ev of verified) {
-      const p = ev.payload as Partial<AdmissionCheckpointPayload> | null
-      if (p === null || typeof p !== 'object' || !Array.isArray(p.inclusions) || typeof p.stateRoot !== 'string') continue
+      const p = ev.payload as Partial<SignedAdmissionCheckpointPayload> | null
+      if (p === null || typeof p !== 'object' || (!hasReplayCheckpointCoverage(p) && !Array.isArray(p.inclusions)) || typeof p.stateRoot !== 'string') continue
       const closed = BigInt(p.closedThroughMs ?? -1n)
       if (closed > targetClosed) { target = ev; targetClosed = closed }
     }
     if (target === null) return null
-    const payload = target.payload as AdmissionCheckpointPayload
+    const payload = target.payload as SignedAdmissionCheckpointPayload
     // The evidence chain a verifier needs for monotonic policy handoff: every verified record up to
     // the target, oldest first, the target last.
     const closedOf = (ev: AdmissionEvidence): bigint => BigInt((ev.payload as Partial<AdmissionCheckpointPayload> | null)?.closedThroughMs ?? -1n)
@@ -618,7 +620,9 @@ export class SessionSnapshots {
       if (payload.derivation === undefined) return null
       try {
         const cache = await readReplayCheckpoint(this.#o.cas, payload.derivation.outputRef)
-        const covered = new Set(payload.inclusions.map(i => i.opId))
+        const covered = new Set(hasReplayCheckpointCoverage(payload)
+          ? await readReplayAdmissionCoverage(this.#o.cas, payload, this.#o.logId, this.#o.privateLog)
+          : payload.inclusions.map(i => i.opId))
         if (cache.logId !== this.#o.logId || cache.blindHostMode !== this.#o.blindHostMode ||
             cache.stateRoot !== payload.stateRoot || cache.historyDigest !== payload.historyDigest ||
             cache.frontierOpIds.length !== covered.size || cache.frontierOpIds.some(id => !covered.has(id))) return null

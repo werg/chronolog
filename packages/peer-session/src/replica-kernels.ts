@@ -11,7 +11,7 @@
  * reducers need it, and a kernel built before it loaded is swapped for one that has it.
  */
 import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
-import { createPublicEvaluationStore, TopicKernel, type KernelOperationInput, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
+import { createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelOperationInput, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
 import { decodeLogGenesis, isControlTopic, type JsonValue } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { admissionOpRef, finalizedInputs, materializeControl } from './control-plane.js'
@@ -344,6 +344,18 @@ export class ReplicaKernels {
       evaluator: this.#main.createAdmissionEvaluator(),
     })
     return { control: this.#main, all, rewrapped: false }
+  }
+
+  /** Restore both public history-admission passes when a caller vouches for a replay checkpoint. */
+  async restorePublicCheckpoint(policy: KernelMaterializedCache, finalized: KernelMaterializedCache): Promise<void> {
+    if (this.#probe !== null) this.#retire(this.#probe)
+    if (this.#final !== null) this.#retire(this.#final)
+    this.#probe = this.newKernel()
+    this.#probeHasSqlite = this.#driver !== undefined
+    this.#final = this.newKernel()
+    if (!await this.#probe.restoreSnapshotFrontier(policy) || !await this.#final.restoreSnapshotFrontier(finalized)) {
+      throw new Error('CHECKPOINT_POLICY_STATE_INVALID')
+    }
   }
 
   /** Fold the finalized view under a closed history frontier (null clears it). */

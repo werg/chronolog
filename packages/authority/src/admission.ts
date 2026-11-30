@@ -24,6 +24,19 @@ export interface AdmissionCheckpointPayload {
   readonly inclusions: readonly AdmissionInclusion[]
 }
 
+/** Compact, public checkpoint coverage is read from the signed replay output's CAS graph. */
+export interface ReplayAdmissionCheckpointPayload extends Omit<AdmissionCheckpointPayload, 'inclusions'> {
+  readonly coverage: 'chronolog-replay-output/v2'
+  readonly inclusions?: never
+}
+
+export type SignedAdmissionCheckpointPayload = AdmissionCheckpointPayload | ReplayAdmissionCheckpointPayload
+
+export function hasReplayCheckpointCoverage(payload: unknown): payload is ReplayAdmissionCheckpointPayload {
+  return payload !== null && typeof payload === 'object' &&
+    (payload as Partial<ReplayAdmissionCheckpointPayload>).coverage === 'chronolog-replay-output/v2'
+}
+
 /**
  * Protocol-agnostic external admission evidence handed to the log's state-defined
  * `$admission.admit(state, { ops, evidence, pinnedFrontier }, ctx)` function.
@@ -33,7 +46,7 @@ export interface AdmissionCheckpointPayload {
  */
 export interface AdmissionEvidence {
   readonly kind: string
-  readonly payload: AdmissionCheckpointPayload | JsonValue
+  readonly payload: SignedAdmissionCheckpointPayload | JsonValue
   readonly data: JsonValue
 }
 
@@ -105,7 +118,7 @@ export function computeAdmissionScopeId(
   ]))))
 }
 
-export function checkpointPayloadToJson(payload: AdmissionCheckpointPayload): JsonValue {
+export function checkpointPayloadToJson(payload: SignedAdmissionCheckpointPayload): JsonValue {
   return {
     logId: payload.logId,
     ...(payload.scopeId === undefined ? {} : { scopeId: payload.scopeId }),
@@ -114,30 +127,41 @@ export function checkpointPayloadToJson(payload: AdmissionCheckpointPayload): Js
     historyDigest: payload.historyDigest,
     stateRoot: payload.stateRoot,
     derivation: { ...payload.derivation },
-    inclusions: payload.inclusions.map(i => ({
-      opId: i.opId,
-      authorTimestampMs: Number(i.authorTimestampMs),
-      author: i.author,
-    })),
+    ...(hasReplayCheckpointCoverage(payload) ? { coverage: payload.coverage } : {
+      inclusions: payload.inclusions.map(i => ({
+        opId: i.opId,
+        authorTimestampMs: Number(i.authorTimestampMs),
+        author: i.author,
+      })),
+    }),
   }
 }
 
-export function canonicalAdmissionCheckpointMessage(payload: AdmissionCheckpointPayload): string {
+export function canonicalAdmissionCheckpointMessage(payload: SignedAdmissionCheckpointPayload): string {
   hex(payload.logId)
   hex(payload.stateRoot)
   hex(payload.historyDigest)
-  return canonicalComputationAttestationMessage({
+  const message = canonicalComputationAttestationMessage({
     format: 'chronolog-attestation/v1', kind: 'checkpoint',
     ...payload.derivation, context: checkpointPayloadToJson(payload),
   })
+  // An older reducer must reject this signature instead of closing an empty inclusion set.
+  return hasReplayCheckpointCoverage(payload) ? `chronolog/admission-replay/v1:${message}` : message
 }
 
 /** Sign the common computation envelope with checkpoint-specific policy context. */
 export async function signAdmissionCheckpoint(
-  payload: AdmissionCheckpointPayload,
+  payload: SignedAdmissionCheckpointPayload,
   signer: SigningIdentity,
 ): Promise<{ readonly signer: string; readonly signature: string }> {
-  canonicalAdmissionCheckpointMessage(payload)
+  const message = canonicalAdmissionCheckpointMessage(payload)
+  if (hasReplayCheckpointCoverage(payload)) {
+    hex(signer.publicKey)
+    const bytes = utf8(message)
+    const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', signer.privateKey, new Uint8Array(bytes)))
+    if (!await verifyEd25519(hexToBytes(signer.publicKey), bytes, sig)) throw new Error('COMPUTATION_SIGNER_KEY_MISMATCH')
+    return { signer: signer.publicKey, signature: bytesToHex(sig) }
+  }
   const signed = await signComputationAttestation({
     kind: 'checkpoint', ...payload.derivation, context: checkpointPayloadToJson(payload),
   }, signer.publicKey, signer.privateKey)

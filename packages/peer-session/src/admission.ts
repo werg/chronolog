@@ -12,14 +12,16 @@ import {
   decodeRecord,
   encodeRecord,
   signAdmissionCheckpoint,
+  hasReplayCheckpointCoverage,
   type AdmissionCheckpointPayload,
+  type SignedAdmissionCheckpointPayload,
   type AdmissionDecision,
   type AdmissionEquivocation,
   type AdmissionEvidence,
   type PinnedFrontier,
   type SigningIdentity,
 } from '@chronolog/authority'
-import type { KernelOperationInput, ReplayCheckpointBase, ReplayCheckpointCompiler, TopicKernel } from '@chronolog/materializer'
+import { readReplayAdmissionCoverage, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
 import { compareInputs, inputOrder } from './session-model.js'
 import type { BytesStore } from '@chronolog/records'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
@@ -537,7 +539,7 @@ export class SessionAdmission {
      * adoption path as a locally sealed bundle, so the covered ops are never replayed.
      */
     bootstrapFromCheckpoint: (evidence: AdmissionEvidence, snapshot: CheckpointBootstrapSnapshot): Promise<void> => this.#o.serial(async () => {
-      const payload = evidence.payload as AdmissionCheckpointPayload
+      const payload = evidence.payload as SignedAdmissionCheckpointPayload
       check(payload !== null && typeof payload === 'object' && payload.logId === this.#o.logId, 'CHECKPOINT_CHAIN_MISMATCH')
       check(payload.stateRoot === snapshot.stateRoot && payload.historyDigest === snapshot.historyDigest, 'CHECKPOINT_SNAPSHOT_MISMATCH')
       check(payload.derivation?.drvRef === snapshot.derivation.drvRef && payload.derivation.outputRef === snapshot.derivation.outputRef && payload.derivation.runtime === snapshot.derivation.runtime, 'CHECKPOINT_DERIVATION_MISMATCH')
@@ -548,7 +550,9 @@ export class SessionAdmission {
         closedThroughMs: typeof payload.closedThroughMs === 'bigint' ? payload.closedThroughMs : BigInt(Number(payload.closedThroughMs)),
         stateRoot: payload.stateRoot,
         historyDigest: payload.historyDigest,
-        includedOpIds: payload.inclusions.map(i => i.opId).sort(),
+        includedOpIds: hasReplayCheckpointCoverage(payload)
+          ? [...await readReplayAdmissionCoverage(this.#o.kernel().cas, payload, this.#o.logId, this.#o.kernel().genesis.privateLog)].sort()
+          : payload.inclusions.map(i => i.opId).sort(),
       }
       await this.#o.adoptCheckpoint(snapshot, frontier)
       this.#pinnedFrontier = frontier

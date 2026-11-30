@@ -382,8 +382,11 @@ export async function readReplayHistory(
   cas: ContentAddressedStore,
   historyRef: string,
   partition: CasPartition | 'any' = 'any',
+  limits: { readonly bytes?: number; readonly operations?: number } = {},
 ): Promise<readonly ReplayHistoryEntry[]> {
   const index = await readReplayHistoryIndex(cas, historyRef, partition)
+  if (limits.operations !== undefined && index.count > limits.operations) throw new Error('REPLAY_HISTORY_READ_LIMIT')
+  let bytes = 0
   const entries: ReplayHistoryEntry[] = []
   for (const hash of index.buckets) {
     if (hash === null) continue
@@ -391,6 +394,8 @@ export async function readReplayHistory(
     for (const item of bucket.values()) {
       const bodyNode = await cas.get(item.bodyHash, partition)
       if (bodyNode === null) throw new MissingDependencyError(item.bodyHash, 'cas')
+      bytes += bodyNode.bytes.byteLength
+      if (limits.bytes !== undefined && bytes > limits.bytes) throw new Error('REPLAY_HISTORY_READ_LIMIT')
       const raw = assertCanonicalCbor(bodyNode.bytes, DEFAULT_DECODE_LIMITS)
       if (!Array.isArray(raw) || raw.length !== 3 || raw[0] !== HISTORY_BODY_TAG ||
           !(raw[1] instanceof Uint8Array) || !(raw[2] instanceof Uint8Array) || raw[2].byteLength !== 64) {

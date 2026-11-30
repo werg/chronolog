@@ -1,3 +1,4 @@
+import { hasReplayCheckpointCoverage } from '@chronolog/authority'
 import { perfCount, perfTimeAsync, utf8 } from '@chronolog/canonical'
 import {
   bytesToHex,
@@ -1390,8 +1391,10 @@ export class TopicKernel {
     return this.#archive.length
   }
 
+  readonly #admissionMissing = new Set<string>()
+
   get pendingDependencies(): readonly string[] {
-    return [...new Set([...this.#pendingDependencies, ...(!this.blindHostMode ? [...this.#missingBranchGroups.values()].map(hash => `cas/${hash}`) : [])])].sort()
+    return [...new Set([...this.#pendingDependencies, ...this.#admissionMissing, ...(!this.blindHostMode ? [...this.#missingBranchGroups.values()].map(hash => `cas/${hash}`) : [])])].sort()
   }
 
   revision(view: 'local' | 'final' = 'local', policyContextDigest = this.#policyContextDigest): KernelRevision {
@@ -3376,7 +3379,26 @@ export class TopicKernel {
       const binding = reducersConfig.topics.$admission
       if (binding === undefined) return null
       const visibleControlTopics = this.genesis.privateLog ? filterPublicTopics(this.#topics) : this.#topics
-      const payload = toJsonSafe(input)
+      this.#admissionMissing.clear()
+      let resolvedCoverage: Record<number, readonly string[]> | undefined
+      // Only this version of the stock policy consumes the runtime-verified coverage.
+      if (reducersConfig.imports[binding.module] === STANDARD_MODULE_IMPORTS['chronolog/admission']) {
+        for (const [index, evidence] of input.evidence.entries()) {
+          const checkpoint = (evidence as { readonly payload?: unknown } | null)?.payload
+          if (!hasReplayCheckpointCoverage(checkpoint)) continue
+          const { readReplayAdmissionCoverage } = await import('./replay-derivation.js')
+          try {
+            const ids = await readReplayAdmissionCoverage(this.cas, checkpoint, this.logIdHex, this.genesis.privateLog)
+            resolvedCoverage ??= {}
+            resolvedCoverage[index] = ids
+          } catch (error) {
+            const hash = error instanceof MissingDependencyError ? error.hash
+              : error instanceof Error ? /^CAS_BLOB_MISSING_NODE:([0-9a-f]{64})$/u.exec(error.message)?.[1] : undefined
+            if (hash !== undefined) this.#admissionMissing.add(`cas/${hash}`)
+          }
+        }
+      }
+      const payload = toJsonSafe(resolvedCoverage === undefined ? input : { ...input, resolvedCoverage })
       const res = await this.sandbox.invoke({
         logId: this.logIdHex,
         imports: reducersConfig.imports,

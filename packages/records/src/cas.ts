@@ -41,6 +41,9 @@ interface CacheEntry {
 }
 
 const HEX32 = /^[0-9a-f]{64}$/u
+const DEFAULT_STORE_PREFIX = 'cas/'
+/** Public CAS keys in a BytesStore using the default prefix. */
+export const PUBLIC_CAS_STORE_PREFIX = `${DEFAULT_STORE_PREFIX}pub/`
 
 function assertHashHex(hash: string): void {
   if (!HEX32.test(hash)) throw new Error(`CAS_HASH_INVALID: ${hash}`)
@@ -140,7 +143,7 @@ export class ContentAddressedStore {
 
   constructor(options: CasOptions) {
     this.#store = options.store
-    this.#prefix = options.prefix ?? 'cas/'
+    this.#prefix = options.prefix ?? DEFAULT_STORE_PREFIX
     this.#maxCacheEntries = options.maxCacheEntries ?? 4096
     this.#maxCacheBytes = options.maxCacheBytes ?? DEFAULT_CAS_CACHE_BYTES
     this.#maxChunkBytes = options.maxChunkBytes ?? 4 * 1024 * 1024

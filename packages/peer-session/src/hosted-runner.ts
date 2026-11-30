@@ -1,8 +1,8 @@
 import { bytesToHex } from '@chronolog/canonical'
-import type { AdmissionEvidence, SigningIdentity } from '@chronolog/authority'
-import type { QuickJsSandboxOptions } from '@chronolog/materializer'
-import { decodeEncryptedEnvelope, encryptedEnvelopeDigest } from '@chronolog/protocol'
-import { MemoryBytesStore } from '@chronolog/records'
+import type { AdmissionEvidence, SignedAdmissionCheckpointPayload, SigningIdentity } from '@chronolog/authority'
+import { readReplayCheckpoint, readReplayHistory, type QuickJsSandboxOptions } from '@chronolog/materializer'
+import { decodeEncryptedEnvelope, encodeSignedOperation, encryptedEnvelopeDigest } from '@chronolog/protocol'
+import { decodeDerivationNode, encodeCasNode, hashCasNode, MemoryBytesStore, parseCasRef, PUBLIC_CAS_STORE_PREFIX } from '@chronolog/records'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationSession, SessionCasNode } from './session.js'
@@ -38,9 +38,19 @@ export interface RunEphemeralHostedSessionOptions {
   readonly publicOps: readonly Uint8Array[]
   readonly encryptedEnvelopes: readonly Uint8Array[]
   readonly publicCasNodes: readonly { readonly hash: string; readonly bytes: Uint8Array }[]
+  /** Read a retained public node on demand. The CAS verifies its hash before use. */
+  readonly loadPublicCas?: (hash: string) => Promise<Uint8Array | null>
   readonly sealedPrivateCas?: readonly HostedSealedCasItem[]
   readonly evidence?: readonly AdmissionEvidence[]
   readonly materializedSnapshot?: Uint8Array
+  /**
+   * A public checkpoint verified by the caller, with only the unfinalized suffix in publicOps.
+   * History readers may request an independently bounded replay of its signed operation bodies.
+   */
+  readonly admittedCheckpoint?: {
+    readonly evidence: AdmissionEvidence
+    readonly replayCovered?: { readonly bytes: number; readonly operations: number }
+  }
   readonly casMirrors?: readonly string[]
   readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
   readonly sqliteWasmModule?: WebAssembly.Module
@@ -82,7 +92,20 @@ export async function runEphemeralHostedSession<T>(
   const wrapPkcs8 = options.wrapKey?.privateKey.slice()
   const pqSecret = options.pqWrapKey?.secretKey.slice()
 
-  const memStore = new MemoryBytesStore()
+  const hydratedPubHashes = new Set<string>(standardModuleHashes())
+  const loadPublicCas = options.loadPublicCas
+  const memStore = loadPublicCas === undefined ? new MemoryBytesStore() : new class extends MemoryBytesStore {
+    override async get(key: string): Promise<Uint8Array | null> {
+      const local = await super.get(key)
+      if (local !== null || !key.startsWith(PUBLIC_CAS_STORE_PREFIX)) return local
+      const hash = key.slice(PUBLIC_CAS_STORE_PREFIX.length)
+      const node = await loadPublicCas(hash)
+      if (node === null) return null
+      hydratedPubHashes.add(hash)
+      // Hosts may retain a canonical node or the raw bytes of a bare leaf.
+      return hashCasNode(node) === hash ? node : encodeCasNode(node)
+    }
+  }()
   let device: Awaited<ReturnType<typeof openApplicationDevice>>
   try {
     device = await openApplicationDevice({
@@ -104,7 +127,6 @@ export async function runEphemeralHostedSession<T>(
   // The device made its own copy of the PQ seed; the PKCS#8 bytes now live only in a non-extractable CryptoKey.
   wrapPkcs8?.fill(0); pqSecret?.fill(0)
 
-  const hydratedPubHashes = new Set<string>(standardModuleHashes())
   for (const n of options.publicCasNodes) hydratedPubHashes.add(n.hash)
   const casNodes: SessionCasNode[] = options.publicCasNodes.map(n => ({
     hash: n.hash,
@@ -138,6 +160,8 @@ export async function runEphemeralHostedSession<T>(
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
   })
 
+  if (loadPublicCas !== undefined) session.cas.markPartial()
+
   const maxSnapshotBytes = options.maxSnapshotBytes ?? 1024 * 1024
   let value!: T
   const newEnvelopes: HostedEncryptedEnvelopeExport[] = []
@@ -151,14 +175,33 @@ export async function runEphemeralHostedSession<T>(
   const touched = { public: new Set<string>(), private: new Set<string>() }
   let stopTracking: (() => void) | undefined
   try {
-    if (options.publicOps.length > 0 || options.encryptedEnvelopes.length > 0 || (options.evidence?.length ?? 0) > 0) {
+    let publicOps = [...options.publicOps]
+    if (options.admittedCheckpoint !== undefined) {
+      const { evidence, replayCovered } = options.admittedCheckpoint
+      const payload = evidence.payload as SignedAdmissionCheckpointPayload
+      if (session.genesis.privateLog || payload.logId !== session.logId) throw new Error('HOSTED_CHECKPOINT_SCOPE_INVALID')
+      if (replayCovered === undefined) {
+        const cache = await readReplayCheckpoint(session.cas, payload.derivation.outputRef, 'public')
+        await session.admission.bootstrapFromCheckpoint(evidence, { ...cache, derivation: payload.derivation })
+      } else {
+        const node = await session.cas.get(parseCasRef(payload.derivation.drvRef), 'public')
+        const historyRef = node === null ? undefined : decodeDerivationNode(node.bytes).inputs.history
+        if (historyRef === undefined) throw new Error('HOSTED_CHECKPOINT_HISTORY_MISSING')
+        const history = await readReplayHistory(session.cas, historyRef, 'public', replayCovered)
+        publicOps = [...history.map(item => encodeSignedOperation(item.signed)), ...publicOps]
+      }
+    }
+    if (publicOps.length > 0 || options.encryptedEnvelopes.length > 0 || (options.evidence?.length ?? 0) > 0) {
       await session.mergeFacts({
-        publicOps: [...options.publicOps],
+        publicOps,
         encryptedEnvelopes: [...options.encryptedEnvelopes],
         casNodes: [],
         retentions: [],
         evidence: [...(options.evidence ?? [])],
       })
+    }
+    if (!session.genesis.privateLog && (session.status.stuck !== undefined || session.status.materializationError !== null || session.missingCasDependencies().length > 0)) {
+      throw new Error('HOSTED_PUBLIC_REPLAY_INCOMPLETE')
     }
     stopTracking = session.onFacts(delta => {
       for (const item of delta.items) touched[item.scope].add(item.id)
@@ -202,7 +245,7 @@ export async function runEphemeralHostedSession<T>(
       if (!activePrivHashes.has(oldHash)) prunedPrivateCasHashes.push(oldHash)
     }
 
-    const exportedSnap = await session.exportMaterializedSnapshot()
+    const exportedSnap = maxSnapshotBytes > 0 ? await session.exportMaterializedSnapshot() : null
     if (exportedSnap !== null && exportedSnap.byteLength <= maxSnapshotBytes) {
       snapshot = exportedSnap
     }

@@ -1,5 +1,5 @@
 import { bytesToHex, equalBytes, utf8 } from '@chronolog/canonical'
-import { decodeRecord, encodeRecord, evaluateAdmission, type AdmissionEvidence, type AdmissionInclusion, type PinnedFrontier } from '@chronolog/authority'
+import { computeIncludedSetDigest, decodeRecord, encodeRecord, evaluateAdmission, hasReplayCheckpointCoverage, type AdmissionEvidence, type AdmissionInclusion, type PinnedFrontier, type ReplayAdmissionCheckpointPayload } from '@chronolog/authority'
 import {
   canonicalJson, decodeLogGenesis, DEFAULT_RUNTIME_MANIFEST,
   encodeLogGenesis, genesisLogId, isControlTopic, verifySignedOperation,
@@ -148,8 +148,8 @@ function publicCache(genesis: LogGenesis, cache: KernelMaterializedCache, header
   }
 }
 
-async function read(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any'): Promise<Uint8Array> {
-  const bytes = await readBlobDag(cas, parseCasRef(ref), partition === 'private' ? 'any' : partition, { maxBytes: 256 * 1024 * 1024 })
+async function read(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any', maxBytes = 256 * 1024 * 1024): Promise<Uint8Array> {
+  const bytes = await readBlobDag(cas, parseCasRef(ref), partition === 'private' ? 'any' : partition, { maxBytes })
   if (bytes === null) throw new MissingDependencyError(parseCasRef(ref), 'cas')
   return bytes
 }
@@ -257,16 +257,23 @@ async function storeOutput(cas: ContentAddressedStore, result: ReplayOutput, par
   }), [...links].sort(), partition))
 }
 
-async function readReplayOutput(cas: ContentAddressedStore, outputRef: string, partition: CasPartition | 'any'): Promise<ReplayOutput> {
-  const node = decodeRecord<{
-    readonly format: string; readonly logId: string; readonly cacheRef: string; readonly policyCacheRef: string;
-    readonly stateRoot: string; readonly historyDigest: string; readonly excludedOpIds: readonly string[];
-  }>(await read(cas, outputRef, partition))
+interface ReplayOutputRecord {
+  readonly format: string; readonly logId: string; readonly cacheRef: string; readonly policyCacheRef: string
+  readonly stateRoot: string; readonly historyDigest: string; readonly excludedOpIds: readonly string[]
+}
+
+async function readReplayOutputRecord(cas: ContentAddressedStore, outputRef: string, partition: CasPartition | 'any'): Promise<ReplayOutputRecord> {
+  const node = decodeRecord<ReplayOutputRecord>(await read(cas, outputRef, partition, 8 * 1024 * 1024))
   if (node.format !== 'chronolog-replay-output/v2' || Object.keys(node).length !== 7 || !HASH.test(node.logId) ||
       !Array.isArray(node.excludedOpIds) || node.excludedOpIds.length > MAX_OPERATIONS ||
       node.excludedOpIds.some((id, index) => typeof id !== 'string' || !HASH.test(id) || (index > 0 && node.excludedOpIds[index - 1]! >= id))) {
     throw new Error('REPLAY_OUTPUT_INVALID')
   }
+  return node
+}
+
+async function readReplayOutput(cas: ContentAddressedStore, outputRef: string, partition: CasPartition | 'any'): Promise<ReplayOutput> {
+  const node = await readReplayOutputRecord(cas, outputRef, partition)
   const cache = decodeMaterializedCache(await read(cas, node.cacheRef, partition))
   const policyCache = decodeMaterializedCache(await read(cas, node.policyCacheRef, 'public'))
   if (cache === null || cache.logId !== node.logId || cache.stateRoot !== node.stateRoot || cache.historyDigest !== node.historyDigest ||
@@ -278,6 +285,34 @@ async function readReplayOutput(cas: ContentAddressedStore, outputRef: string, p
 
 export async function readReplayCheckpoint(cas: ContentAddressedStore, outputRef: string, partition: CasPartition | 'any' = 'any'): Promise<KernelMaterializedCache> {
   return (await readReplayOutput(cas, outputRef, partition)).cache
+}
+
+/** Raw public policy replay at the checkpoint, before its history-admission exclusions. */
+export async function readReplayPolicyCheckpoint(cas: ContentAddressedStore, outputRef: string): Promise<KernelMaterializedCache> {
+  return (await readReplayOutput(cas, outputRef, 'public')).policyCache
+}
+
+/** Resolve public signed coverage without opening signed operation bodies or a private partition. */
+export async function readReplayAdmissionCoverage(
+  cas: ContentAddressedStore,
+  payload: ReplayAdmissionCheckpointPayload,
+  logId: string,
+  privateLog: boolean,
+): Promise<readonly string[]> {
+  computationKey(payload.derivation)
+  const closed = payload.closedThroughMs
+  if (payload.logId !== logId || payload.inclusions !== undefined ||
+      (typeof closed !== 'bigint' && !Number.isSafeInteger(closed))) throw new Error('REPLAY_COVERAGE_INVALID')
+  const output = await readReplayOutputRecord(cas, payload.derivation.outputRef, 'public')
+  if (output.logId !== logId || output.stateRoot !== payload.stateRoot || output.historyDigest !== payload.historyDigest) {
+    throw new Error('REPLAY_COVERAGE_INVALID')
+  }
+  const cache = decodeMaterializedCache(await read(cas, output.cacheRef, 'public', 16 * 1024 * 1024))
+  if (cache === null || cache.logId !== logId || cache.blindHostMode !== privateLog || cache.stateRoot !== payload.stateRoot ||
+      cache.historyDigest !== payload.historyDigest || cache.orderOpIds.length !== 0 ||
+      cache.frontierOpIds.length > MAX_OPERATIONS || cache.frontierMaxTimestampMs > BigInt(closed) ||
+      computeIncludedSetDigest(cache.frontierOpIds) !== payload.includedSetDigest) throw new Error('REPLAY_COVERAGE_INVALID')
+  return cache.frontierOpIds
 }
 
 async function loadHistory(cas: ContentAddressedStore, historyRef: string, scope: ReplayContext['scope'], partition: CasPartition): Promise<{
@@ -486,7 +521,11 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
   const operationsRef = await putReplayHistory(options.cas, history, partition)
   const historyRef = base === undefined ? operationsRef : await extendReplayHistory(options.cas, base.historyRef, history, partition)
   await options.cas.put(ENGINE_BYTES, [], partition)
-  const resourceLinks = [...result.roots].filter(hash => options.cas.hasSync(hash, partition === 'public' ? 'public' : 'any')).sort()
+  const resourceRoots = new Set(result.roots)
+  for (const { payload } of context.evidence) {
+    if (hasReplayCheckpointCoverage(payload)) resourceRoots.add(parseCasRef(payload.derivation.outputRef))
+  }
+  const resourceLinks = [...resourceRoots].filter(hash => options.cas.hasSync(hash, partition === 'public' ? 'public' : 'any')).sort()
   const resourcesRef = casRef(await options.cas.put(encodeRecord({ format: 'chronolog-replay-resources/v1', hashes: resourceLinks }), resourceLinks, partition))
   const namedInputs: Record<string, string> = {
     genesis: await blob(options.cas, genesisBytes, partition),
