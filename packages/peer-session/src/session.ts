@@ -118,6 +118,7 @@ import {
   type SessionKeyState,
   type SessionStatus,
   type TopicVerificationAuditMismatch,
+  type TopicVerificationAuditSkip,
   type WaitOptions,
 } from './session-types.js'
 import { inputOrder } from './session-model.js'
@@ -216,6 +217,8 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
    * replays it; `sample` re-derives a fraction of claims. See `session.derivations`.
    */
   readonly derivationVerification?: VerificationMode | { readonly mode: VerificationMode; readonly sampleRate?: number }
+  /** Optional WASI runners used when `sample`/`full` background auditing evaluates `wasi-cas-v1` verifications. */
+  readonly verificationWasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
   readonly release: () => void | Promise<void>
 }
 
@@ -294,8 +297,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   #settlingControl: Promise<void> | null = null
   /** Background re-derivation of active `$reducers.topics[*].verifications` (`#maybeAuditVerifications`). */
   #auditingVerifications: Promise<void> | null = null
+  #auditVerificationsDirty = false
+  readonly #verificationWasiRunners: Readonly<Record<string, WasiDerivationRunner>> | undefined
   readonly #auditedVerificationKeys = new Set<string>()
   readonly #verificationAuditMismatches = new Map<string, TopicVerificationAuditMismatch>()
+  readonly #verificationAuditSkipped = new Map<string, TopicVerificationAuditSkip>()
 
   #connectedPeers = 0
   #connectionRevision = 0
@@ -485,6 +491,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       rematerialize: () => this.#rematerialize(),
     })
     const verification = options.derivationVerification
+    this.#verificationWasiRunners = options.verificationWasiRunners
     this.derivations = new DerivationTrust({
       ...(verification === undefined ? {} : typeof verification === 'string' ? { mode: verification } : verification),
       buildersState: () => (this.#kernels.control ?? this.#kernel).topic('$builders'),
@@ -708,6 +715,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const pendingDependencies = excludedFrontier.length === 0 ? this.#kernel.pendingDependencies : [...this.#kernel.pendingDependencies, ...excludedFrontier]
     const refutedBindings = findRefutedTopicBindings(this.#controlView().topics)
     const verificationAuditMismatches = [...this.#verificationAuditMismatches.values()]
+    const verificationAuditSkipped = [...this.#verificationAuditSkipped.values()]
     return Object.freeze({
       ...(pendingDependencies.length > 0 ? { pendingDependencies } : {}),
       ...(this.#kernel.stuck === null ? {} : { stuck: { ...this.#kernel.stuck, authorTimestampMs: this.#kernel.stuck.authorTimestampMs.toString() } }),
@@ -725,6 +733,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       snapshotTrusted: this.#snapshots.trusted,
       ...(refutedBindings.length > 0 ? { refutedBindings } : {}),
       ...(verificationAuditMismatches.length > 0 ? { verificationAuditMismatches } : {}),
+      ...(verificationAuditSkipped.length > 0 ? { verificationAuditSkipped } : {}),
       ...(this.#snapshots.provisional ? { snapshot: 'provisional' as const } : this.#snapshots.trusted ? { snapshot: 'trusted' as const } : {}),
       ...(this.#controlSnapshots.state === null ? {} : { controlSnapshot: this.#controlSnapshots.state }),
       ...(this.#statusExtensions.size > 0 ? { extensions: Object.freeze(Object.fromEntries(this.#statusExtensions)) } : {}),
@@ -1391,10 +1400,17 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return [...this.#verificationAuditMismatches.values()]
   }
 
+  /** Active `$reducers.topics[*].verifications` entries that auditing could not run (e.g. missing WASI runner or salt key). */
+  get verificationAuditSkipped(): readonly TopicVerificationAuditSkip[] {
+    return [...this.#verificationAuditSkipped.values()]
+  }
+
   /**
    * Locally re-derive active `$reducers.topics[*].verifications` derivations (off the consensus
    * fast path). When `respectMode: true`, honors `this.derivations.mode` (`trust` skips, `sample`
    * deterministically samples by `drvHash` plus faulted `fn`s, `full` audits every verifiable entry).
+   * Uses the session's own epoch keys for salted inputs and any configured `verificationWasiRunners`
+   * by default, reporting any entries that could not be audited in `verificationAuditSkipped`.
    */
   async auditTopicVerifications(options: {
     readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
@@ -1411,8 +1427,21 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const topics = reducers?.topics
     if (topics === undefined || topics === null || typeof topics !== 'object') return []
     const faults = this.derivations.faults()
+    const wasiRunners = options.wasiRunners ?? this.#verificationWasiRunners
+    const saltKeys: DerivationSaltKeys = options.saltKeys ?? ((group, epoch) => this.#keyGroups.groupKey(group, epoch))
     const mismatches: TopicVerificationAuditMismatch[] = []
     let changed = false
+    const recordSkip = (key: string, skip: TopicVerificationAuditSkip): void => {
+      const prev = this.#verificationAuditSkipped.get(key)
+      if (prev === undefined || prev.reason !== skip.reason) {
+        this.#verificationAuditSkipped.set(key, skip)
+        changed = true
+      }
+    }
+    const clearSkip = (key: string): void => {
+      if (this.#verificationAuditSkipped.delete(key)) changed = true
+    }
+
     for (const [topic, binding] of Object.entries(topics)) {
       const verifs = binding?.verifications
       if (verifs === undefined || verifs === null || typeof verifs !== 'object') continue
@@ -1423,23 +1452,31 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         const drvHash = tryParseCasRef(vref.drvRef)
         if (drvHash === null) continue
         const drvNode = await this.cas.get(drvHash, 'public')
-        if (drvNode === null) continue
+        if (drvNode === null) {
+          recordSkip(key, { topic, specId, drvRef: vref.drvRef, reason: 'missing_dependency' })
+          continue
+        }
         let drv: ReturnType<typeof decodeDerivationNode>
         try { drv = decodeDerivationNode(drvNode.bytes) } catch { continue }
         if (!drv.verifiable) continue
-        if (drv.profile === 'wasi-cas-v1' && options.wasiRunners?.[drv.fn] === undefined && options.wasiRunners?.['*'] === undefined) continue
+        // Never permanently mark sampled-out entries as audited: `shouldSampleHash` is pure & O(1),
+        // so a later `$builders.faults[drv.fn]` immediately triggers re-derivation!
         if (options.respectMode === true && mode === 'sample' && !Object.hasOwn(faults, drv.fn) && !shouldSampleHash(drvHash, this.derivations.sampleRate)) {
-          this.#auditedVerificationKeys.add(key)
+          continue
+        }
+        if (drv.profile === 'wasi-cas-v1' && wasiRunners?.[drv.fn] === undefined && wasiRunners?.['*'] === undefined) {
+          recordSkip(key, { topic, specId, drvRef: vref.drvRef, reason: 'wasi_runner_missing' })
           continue
         }
         try {
           const ev = await this.evaluateDerivation(vref.drvRef, {
             skipMemo: true,
             skipMirror: true,
-            ...(options.wasiRunners === undefined ? {} : { wasiRunners: options.wasiRunners }),
-            ...(options.saltKeys === undefined ? {} : { saltKeys: options.saltKeys }),
+            ...(wasiRunners === undefined ? {} : { wasiRunners }),
+            saltKeys,
           })
           this.#auditedVerificationKeys.add(key)
+          clearSkip(key)
           if (ev.outputRef !== vref.outputRef) {
             const mismatch: TopicVerificationAuditMismatch = {
               topic,
@@ -1454,8 +1491,14 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
               changed = true
             }
           }
-        } catch {
-          // Missing inputs or unsupported runners are skipped in background auditing.
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          const reason: TopicVerificationAuditSkip['reason'] = msg.includes('DRV_SALT_KEY')
+            ? 'salt_key_missing'
+            : (msg.includes('MISSING_DEPENDENCY') || msg.includes('_MISSING:'))
+              ? 'missing_dependency'
+              : 'error'
+          recordSkip(key, { topic, specId, drvRef: vref.drvRef, reason })
         }
       }
     }
@@ -1464,10 +1507,23 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   #maybeAuditVerifications(): void {
-    if (this.#auditingVerifications !== null || this.#closed || this.#blindHostMode || this.derivations.mode === 'trust') return
+    if (this.#closed || this.#blindHostMode || this.derivations.mode === 'trust') return
+    if (this.#auditingVerifications !== null) {
+      this.#auditVerificationsDirty = true
+      return
+    }
+    this.#auditVerificationsDirty = false
     const running = this.auditTopicVerifications({ respectMode: true, onlyUnseen: true }).then(() => undefined, () => undefined)
     this.#auditingVerifications = running
-    void running.finally(() => { if (this.#auditingVerifications === running) this.#auditingVerifications = null })
+    void running.finally(() => {
+      if (this.#auditingVerifications === running) {
+        this.#auditingVerifications = null
+        if (this.#auditVerificationsDirty && !this.#closed) {
+          this.#auditVerificationsDirty = false
+          this.#maybeAuditVerifications()
+        }
+      }
+    })
   }
 
   /** Sign a `kind: 'verify'` `chronolog-attestation/v1` claim with this device's identity key. */
@@ -2632,6 +2688,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       readonly trustedBuilders?: readonly string[]
       readonly threshold?: number
       readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
+      readonly saltKeys?: DerivationSaltKeys
     } = {},
   ): Promise<DerivationEvalResult & { readonly attestedBy?: readonly string[] }> {
     return this.#casApi.evaluateDerivation(drvRefOrHash, options)

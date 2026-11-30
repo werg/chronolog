@@ -1229,5 +1229,153 @@ export function makeCounter() {
     expect(mismatch.specId).toBe('core')
     expect(mismatch.expectedOutputRef).toBe(fakeOutput)
     expect(mismatch.actualOutputRef).toBe(verified.outputRef)
+
+    // 2. A WASI verification without a configured runner MUST be reported in `verificationAuditSkipped` (#4)!
+    const wasiDrv = await putDerivationNode(cas, {
+      format: 'chronolog-drv/v2',
+      profile: 'wasi-cas-v1',
+      fn: casRef('d'.repeat(64)),
+      inputs: [],
+      params: {},
+      limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1000 },
+      verifiable: true,
+    })
+    await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], evidence: [], retentions: [], casNodes: await cas.collectSubgraph([wasiDrv.hash]) })
+    expect((await submitAndOutcome(session, [{
+      topic: '$reducers',
+      input: {
+        topics: {
+          shopping: {
+            module: pkg.ref,
+            closedImports: true,
+            verifications: {
+              core: { drvRef: verified.drvRef, outputRef: fakeOutput },
+              wasi: { drvRef: wasiDrv.ref, outputRef: casRef('e'.repeat(64)) },
+            },
+          },
+        },
+      },
+    }])).outcome).toBe('accepted')
+    await expect.poll(() => session.status.verificationAuditSkipped?.some(s => s.specId === 'wasi' && s.reason === 'wasi_runner_missing') ?? false, { timeout: 5000 }).toBe(true)
+  })
+
+  it('rejects writes to unverified genesis spec seals (#1), accepts alias-bound sealed reducers (#6), and retries sampled-out audits after engine fault (#5)', async () => {
+    const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const verifier = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const pkg = await putPackageDag(cas, {
+      name: 'alias-shop',
+      files: { 'index.js': utf8(SHOPPING_V1) },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+    const verified0 = await verifyReducerPackage({ cas, targetRef: pkg.ref, seeds: [1], runsPerSeed: 4, maxSteps: 4 })
+
+    // 1. Genesis declaring `$seals.specs.shopping` WITHOUT `verifications` on `$reducers.topics.shopping`
+    //    MUST reject ordinary app writes BEFORE invoking the reducer (`seal:spec_verification_missing`)!
+    const rawGenesis = await createLogGenesis({
+      creator: { publicKey: admin.identity.publicKey, administrator: true, writer: true, reader: true },
+      members: [{ publicKey: verifier.identity.publicKey, writer: true, reader: true }],
+      privateLog: false,
+      builders: { builders: [verifier.identity.publicKey] },
+      bundle: { imports: { '@app/shop': pkg.ref }, casNodes: [] },
+      topics: { shopping: { module: '@app/shop', initialState: { items: [] } } },
+    })
+    const patchedGenesis = {
+      ...rawGenesis.genesis,
+      initialTopics: {
+        ...rawGenesis.genesis.initialTopics,
+        $seals: {
+          reducers: {},
+          paths: {},
+          specs: {
+            shopping: {
+              core: {
+                kind: 'prop-suite',
+                specRef: pkg.ref,
+                engineRef: verified0.engineRef,
+                obligations: ['determinism'],
+                requireVerifiable: true,
+                governance: 'builders',
+                onRefuted: 'advisory',
+              },
+            },
+          },
+        },
+      },
+    }
+    const { encodeLogGenesis } = await import('@chronolog/protocol')
+    const genSession = await createApplicationSession({
+      device: admin,
+      genesis: encodeLogGenesis(patchedGenesis),
+      casNodes: [...rawGenesis.casNodes, ...(await cas.collectSubgraph([pkg.hash, verified0.drvHash, verified0.outputHash]))],
+    })
+    closes.push(() => genSession.close())
+
+    const blockedGenesisWrite = await submitAndOutcome(genSession, [{ topic: 'shopping', input: { action: 'add', item: 'milk' } }])
+    expect(blockedGenesisWrite.outcome).toBe('rejected')
+    expect(blockedGenesisWrite.rejectionCode).toBe('seal:spec_verification_missing')
+
+    // 2. Alias-bound reducer (`module: '@app/shop'` resolving to `pkg.ref`) satisfies a `prop-suite` seal (#6)!
+    const aliasBindingId = effectiveBindingIdentity((await genSession.readView()).topic('$reducers'), 'shopping')
+    const verifiedAlias = await verifyReducerPackage({ cas, targetRef: pkg.ref, bindingIdentity: aliasBindingId, seeds: [1], runsPerSeed: 4, maxSteps: 4 })
+    await genSession.mergeFacts({ publicOps: [], encryptedEnvelopes: [], evidence: [], retentions: [], casNodes: await cas.collectSubgraph([verifiedAlias.drvHash, verifiedAlias.outputHash]) })
+    const aliasClaim = await signClaim({ kind: 'verify', drvRef: verifiedAlias.drvRef, outputRef: verifiedAlias.outputRef, runtime: 'v1' }, verifier.identity.publicKey, verifier.identity.privateKey)
+    const attachAlias = await submitAndOutcome(genSession, [{
+      topic: '$reducers',
+      input: {
+        topics: {
+          shopping: {
+            module: '@app/shop',
+            verifications: { core: { drvRef: verifiedAlias.drvRef, outputRef: verifiedAlias.outputRef } },
+          },
+        },
+        attestations: [aliasClaim as unknown as JsonValue],
+      },
+    }])
+    expect(attachAlias.outcome).toBe('accepted')
+    const allowedWrite = await submitAndOutcome(genSession, [{ topic: 'shopping', input: { action: 'add', item: 'milk' } }])
+    expect(allowedWrite.outcome).toBe('accepted')
+
+    // 3. `sample` mode with `sampleRate: 0` skips initially, then retries immediately once `$builders.faults[drv.fn]` lands (#5)!
+    const sampleDev = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const sampleLog = await createLogGenesis({
+      creator: { publicKey: sampleDev.identity.publicKey, administrator: true, writer: true, reader: true },
+      privateLog: false,
+      builders: { builders: [sampleDev.identity.publicKey] },
+      topics: { shopping: { module: pkg.ref, closedImports: true, initialState: { items: [] } } },
+    })
+    const sampleSession = await createApplicationSession({
+      device: sampleDev,
+      genesis: sampleLog.genesisBytes,
+      derivationVerification: { mode: 'sample', sampleRate: 0 },
+      casNodes: [...sampleLog.casNodes, ...(await cas.collectSubgraph([pkg.hash, verified0.drvHash, verified0.outputHash]))],
+    })
+    closes.push(() => sampleSession.close())
+
+    const fakeOut = casRef('f'.repeat(64))
+    expect((await submitAndOutcome(sampleSession, [{
+      topic: '$reducers',
+      input: {
+        topics: {
+          shopping: {
+            module: pkg.ref,
+            closedImports: true,
+            verifications: { core: { drvRef: verified0.drvRef, outputRef: fakeOut } },
+          },
+        },
+      },
+    }])).outcome).toBe('accepted')
+    // Sample rate 0 -> not yet audited
+    expect(await sampleSession.auditTopicVerifications({ respectMode: true, onlyUnseen: true })).toHaveLength(0)
+
+    // Now declare fault on `drv.fn` -> sampled-out entry MUST NOT have been permanently skipped; audit catches mismatch!
+    const { decodeDerivationNode } = await import('@chronolog/records')
+    const drvNode = decodeDerivationNode((await cas.get(verified0.drvHash, 'public'))!.bytes)
+    expect((await submitAndOutcome(sampleSession, [{
+      topic: '$builders',
+      input: { action: 'fault', fn: drvNode.fn, challenges: [], notes: 'force re-audit' },
+    }])).outcome).toBe('accepted')
+    await expect.poll(() => sampleSession.status.verificationAuditMismatches?.length ?? 0, { timeout: 5000 }).toBe(1)
   })
 })

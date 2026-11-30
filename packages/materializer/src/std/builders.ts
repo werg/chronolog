@@ -199,6 +199,15 @@ function liftVerdict(next, events, c, why, tx) {
   for (const s of (Array.isArray(c.sanctioned) ? c.sanctioned : [])) lift(next, events, s.signer, c.id, why, tx);
 }
 
+/** Resolve a topic binding's module specifier through $reducers.imports when aliased. */
+function resolvedBindingModule(reducers, binding) {
+  if (!binding || typeof binding.module !== 'string') return null;
+  if (reducers && reducers.imports && typeof reducers.imports === 'object' && typeof reducers.imports[binding.module] === 'string') {
+    return reducers.imports[binding.module];
+  }
+  return binding.module;
+}
+
 /** Collect active (drvRef, outputRef) pairs referenced by $reducers.topics[*].verifications and build derivations so eviction never drops an active refutation. */
 function activeVerificationKeys(ctx) {
   const keys = new Set();
@@ -206,8 +215,9 @@ function activeVerificationKeys(ctx) {
   if (!reducers || typeof reducers !== 'object' || !reducers.topics || typeof reducers.topics !== 'object') return keys;
   for (const binding of Object.values(reducers.topics)) {
     if (!binding || typeof binding !== 'object') continue;
-    if (typeof binding.derivation === 'string' && typeof binding.module === 'string') {
-      keys.add(binding.derivation + '\\0' + binding.module);
+    const modRef = resolvedBindingModule(reducers, binding);
+    if (typeof binding.derivation === 'string' && typeof modRef === 'string') {
+      keys.add(binding.derivation + '\\0' + modRef);
     }
     if (!binding.verifications || typeof binding.verifications !== 'object') continue;
     for (const vref of Object.values(binding.verifications)) {
@@ -446,7 +456,7 @@ function isSealedEngineRef(ctx, fnRef) {
   for (const topicSpecs of Object.values(seals.specs)) {
     if (!topicSpecs || typeof topicSpecs !== 'object') continue;
     for (const spec of Object.values(topicSpecs)) {
-      if (spec && typeof spec === 'object' && spec.engineRef === fnRef) return true;
+      if (spec && typeof spec === 'object' && (spec.engineRef === fnRef || spec.buildEngineRef === fnRef)) return true;
     }
   }
   return false;
@@ -460,12 +470,18 @@ function sealedEngineForChallenge(ctx, c) {
   for (const [topic, topicSpecs] of Object.entries(seals.specs)) {
     if (!topicSpecs || typeof topicSpecs !== 'object') continue;
     const binding = reducers.topics[topic];
-    if (!binding || typeof binding !== 'object' || !binding.verifications || typeof binding.verifications !== 'object') continue;
+    if (!binding || typeof binding !== 'object') continue;
+    const modRef = resolvedBindingModule(reducers, binding);
     for (const [specId, spec] of Object.entries(topicSpecs)) {
       if (!spec || typeof spec !== 'object' || spec.governance !== 'sealed') continue;
-      const vref = binding.verifications[specId];
-      if (vref && typeof vref === 'object' && vref.drvRef === c.drvRef && vref.outputRef === c.claimedOutput) {
-        return typeof spec.engineRef === 'string' ? spec.engineRef : null;
+      if (binding.verifications && typeof binding.verifications === 'object') {
+        const vref = binding.verifications[specId];
+        if (vref && typeof vref === 'object' && vref.drvRef === c.drvRef && vref.outputRef === c.claimedOutput) {
+          return typeof spec.engineRef === 'string' ? spec.engineRef : null;
+        }
+      }
+      if (spec.kind === 'lean-cert' && typeof binding.derivation === 'string' && modRef === c.claimedOutput && binding.derivation === c.drvRef) {
+        return typeof spec.buildEngineRef === 'string' ? spec.buildEngineRef : '';
       }
     }
   }

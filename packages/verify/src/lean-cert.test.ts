@@ -537,6 +537,13 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     expect(replaceBuilders.outcome).toBe('rejected')
     expect(replaceBuilders.rejectionCode).toBe('seal:reducer_locked')
 
+    // 4c-ii. Auto-sealing `$builders` & `$seals` MUST NOT freeze unrelated `$reducers.imports` additions (#2)!
+    const addUnrelatedImport = await submitAndOutcome(session, [{
+      topic: '$reducers',
+      input: { imports: { '@app/unrelated-helper': pkg1.ref } },
+    }])
+    expect(addUnrelatedImport.outcome).toBe('accepted')
+
     // 4d. `buildEngineRef` immutability (#3): removing or mutating `buildEngineRef` on a `governance: 'sealed'`
     //     seal MUST reject (`seal_cannot_weaken`)!
     const dropBuildEngine = await submitAndOutcome(session, [{
@@ -633,6 +640,22 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     const frozenWrite = await submitAndOutcome(session, [{ topic: 'ledger', input: { delta: 5 } }])
     expect(frozenWrite.outcome).toBe('rejected')
     expect(frozenWrite.rejectionCode).toBe('verification_refuted')
+
+    // 7b. Build refutation fault recovery MUST match `seal.buildEngineRef`, NOT `seal.engineRef` (#3)!
+    const wrongEngineFault = await submitAndOutcome(session, [{
+      topic: '$builders',
+      input: { action: 'fault', fn: NANODA_VERIFIER_REF, challenges: [chId], notes: 'wrong engine (verifier not builder)' },
+    }])
+    expect(wrongEngineFault.outcome).toBe('rejected')
+    expect(wrongEngineFault.rejectionCode).toBe('fault_engine_mismatch')
+
+    const rightBuildFault = await submitAndOutcome(session, [{
+      topic: '$builders',
+      input: { action: 'fault', fn: BUILD_ENGINE_REF, challenges: [chId], notes: 'known builder bug' },
+    }])
+    expect(rightBuildFault.outcome).toBe('accepted')
+    const unfrozenWrite = await submitAndOutcome(session, [{ topic: 'ledger', input: { delta: 5 } }])
+    expect(unfrozenWrite.outcome).toBe('accepted')
   }, 90_000)
 
   it('enforces NANODA_WASM_SHA256 at runtime and supports salted private Lean inputs with contract-stable specRef across v1->v2 upgrades', async () => {

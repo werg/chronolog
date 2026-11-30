@@ -1,5 +1,5 @@
 import type { LogGenesis } from '@chronolog/protocol'
-import type { KernelTraceEvent, QuickJsSandboxOptions, VerificationMode } from '@chronolog/materializer'
+import type { KernelTraceEvent, QuickJsSandboxOptions, VerificationMode, WasiDerivationRunner } from '@chronolog/materializer'
 import { claimApplicationDevice, type ApplicationDevice } from './device.js'
 import type { ApplicationDefinition } from './definition.js'
 import { ApplicationSession, type SessionCasNode } from './session.js'
@@ -54,6 +54,8 @@ export interface CreateApplicationSessionOptions<D extends ApplicationDefinition
   readonly casMirrors?: readonly string[]
   /** This client's derivation verification mode (default `trust`); see `session.derivations`. */
   readonly derivationVerification?: VerificationMode | { readonly mode: VerificationMode; readonly sampleRate?: number }
+  /** Optional WASI runners used when `sample`/`full` background auditing evaluates `wasi-cas-v1` verifications. */
+  readonly verificationWasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
 }
 
 /** Opens a local-first ApplicationSession on the claimed device. */

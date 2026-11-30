@@ -4092,7 +4092,7 @@ return { verifiedMounts };
   },
   "chronolog/builders": {
     spec: "chronolog/builders",
-    ref: "cas:sha256-612b878a526a8fd0c4282e07d17a1a5803a4e12479aea99cfe87c23d566de691",
+    ref: "cas:sha256-5c6d6f124a6e324ca3cfc95cae6def42abd63feb3cc3f4f929425896994b7fd6",
     imports: ["chronolog:crypto","chronolog:cas"],
     exports: ["attestedBuilders","attestedReducers"],
     instantiate(__jet_rt, __jet_c) {
@@ -4492,15 +4492,25 @@ function liftVerdict(next, events, c, why, tx) { if ((__jet_c.p += 656) > __jet_
   for (const s of (Array.isArray(c.sanctioned) ? c.sanctioned : [])) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); lift(next, events, s.signer, c.id, why, tx); }
  } finally { __jet_c.d--; } }
 
+/** Resolve a topic binding's module specifier through $reducers.imports when aliased. */
+function resolvedBindingModule(reducers, binding) { if ((__jet_c.p += 1840) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!binding || typeof binding.module !== 'string') return null;
+  if (reducers && reducers.imports && typeof reducers.imports === 'object' && typeof reducers.imports[binding.module] === 'string') {
+    return reducers.imports[binding.module];
+  }
+  return binding.module;
+ } finally { __jet_c.d--; } }
+
 /** Collect active (drvRef, outputRef) pairs referenced by $reducers.topics[*].verifications and build derivations so eviction never drops an active refutation. */
 function activeVerificationKeys(ctx) { if ((__jet_c.p += 1808) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const keys = new Set();
   const reducers = ctx.topic('$reducers');
   if (!reducers || typeof reducers !== 'object' || !reducers.topics || typeof reducers.topics !== 'object') return keys;
-  for (const binding of Object.values(reducers.topics)) { if ((__jet_c.p += 2320) > __jet_c.next) __jet_c.tick(); {
+  for (const binding of Object.values(reducers.topics)) { if ((__jet_c.p += 2448) > __jet_c.next) __jet_c.tick(); {
     if (!binding || typeof binding !== 'object') continue;
-    if (typeof binding.derivation === 'string' && typeof binding.module === 'string') {
-      keys.add(binding.derivation + '\0' + binding.module);
+    const modRef = resolvedBindingModule(reducers, binding);
+    if (typeof binding.derivation === 'string' && typeof modRef === 'string') {
+      keys.add(binding.derivation + '\0' + modRef);
     }
     if (!binding.verifications || typeof binding.verifications !== 'object') continue;
     for (const vref of Object.values(binding.verifications)) { if ((__jet_c.p += 1456) > __jet_c.next) __jet_c.tick(); {
@@ -4738,8 +4748,8 @@ function isSealedEngineRef(ctx, fnRef) { if ((__jet_c.p += 1616) > __jet_c.next)
   if (!seals || typeof seals !== 'object' || !seals.specs || typeof seals.specs !== 'object') return false;
   for (const topicSpecs of Object.values(seals.specs)) { if ((__jet_c.p += 688) > __jet_c.next) __jet_c.tick(); {
     if (!topicSpecs || typeof topicSpecs !== 'object') continue;
-    for (const spec of Object.values(topicSpecs)) { if ((__jet_c.p += 656) > __jet_c.next) __jet_c.tick(); {
-      if (spec && typeof spec === 'object' && spec.engineRef === fnRef) return true;
+    for (const spec of Object.values(topicSpecs)) { if ((__jet_c.p += 944) > __jet_c.next) __jet_c.tick(); {
+      if (spec && typeof spec === 'object' && (spec.engineRef === fnRef || spec.buildEngineRef === fnRef)) return true;
     } }
   } }
   return false;
@@ -4750,15 +4760,21 @@ function sealedEngineForChallenge(ctx, c) { if ((__jet_c.p += 2896) > __jet_c.ne
   const reducers = ctx.topic('$reducers');
   if (!seals || typeof seals !== 'object' || !seals.specs || typeof seals.specs !== 'object') return null;
   if (!reducers || typeof reducers !== 'object' || !reducers.topics || typeof reducers.topics !== 'object') return null;
-  for (const [topic, topicSpecs] of Object.entries(seals.specs)) { if ((__jet_c.p += 1936) > __jet_c.next) __jet_c.tick(); {
+  for (const [topic, topicSpecs] of Object.entries(seals.specs)) { if ((__jet_c.p += 1712) > __jet_c.next) __jet_c.tick(); {
     if (!topicSpecs || typeof topicSpecs !== 'object') continue;
     const binding = reducers.topics[topic];
-    if (!binding || typeof binding !== 'object' || !binding.verifications || typeof binding.verifications !== 'object') continue;
-    for (const [specId, spec] of Object.entries(topicSpecs)) { if ((__jet_c.p += 2384) > __jet_c.next) __jet_c.tick(); {
+    if (!binding || typeof binding !== 'object') continue;
+    const modRef = resolvedBindingModule(reducers, binding);
+    for (const [specId, spec] of Object.entries(topicSpecs)) { if ((__jet_c.p += 4432) > __jet_c.next) __jet_c.tick(); {
       if (!spec || typeof spec !== 'object' || spec.governance !== 'sealed') continue;
-      const vref = binding.verifications[specId];
-      if (vref && typeof vref === 'object' && vref.drvRef === c.drvRef && vref.outputRef === c.claimedOutput) {
-        return typeof spec.engineRef === 'string' ? spec.engineRef : null;
+      if (binding.verifications && typeof binding.verifications === 'object') {
+        const vref = binding.verifications[specId];
+        if (vref && typeof vref === 'object' && vref.drvRef === c.drvRef && vref.outputRef === c.claimedOutput) {
+          return typeof spec.engineRef === 'string' ? spec.engineRef : null;
+        }
+      }
+      if (spec.kind === 'lean-cert' && typeof binding.derivation === 'string' && modRef === c.claimedOutput && binding.derivation === c.drvRef) {
+        return typeof spec.buildEngineRef === 'string' ? spec.buildEngineRef : '';
       }
     } }
   } }

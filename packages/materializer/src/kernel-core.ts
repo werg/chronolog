@@ -71,12 +71,14 @@ function countPinnedNormalizedVotes(
 function challengeRefutesSeal(
   ch: ReturnType<typeof normalizeBuildersState>['challenges'][string],
   seal: NormalizedSpecSeal,
+  expectedFaultEngine?: string,
 ): boolean {
   if (seal.governance !== 'sealed') {
     return effectiveNormalizedRefutation(ch) !== null
   }
   const pinned = new Set(seal.verifierKeys ?? [])
   const threshold = seal.threshold ?? 1
+  const faultEngine = expectedFaultEngine === undefined ? seal.engineRef : expectedFaultEngine
   let active = false
   for (const r of ch.rounds) {
     if (r.status === 'claim-refuted' || r.status === 'both-refuted') {
@@ -91,7 +93,7 @@ function challengeRefutesSeal(
   } else if (ch.status === 'claim-upheld') {
     if (hasProof || countPinnedNormalizedVotes(ch.votes, ch.claimedOutput, pinned) >= threshold) active = false
   } else if (ch.status === 'faulted') {
-    if (ch.fault === seal.engineRef) active = false
+    if (faultEngine.length > 0 && ch.fault === faultEngine) active = false
   }
   return active
 }
@@ -103,9 +105,13 @@ export function computeFrozenTopicsPure(topics: Readonly<Record<string, JsonValu
   const builders = normalizeBuildersState(topics.$builders)
   const paranoid = isParanoid(topics.$admission)
   const reducersRaw = topics.$reducers
-  const topicBindings = (reducersRaw !== null && reducersRaw !== undefined && typeof reducersRaw === 'object' && !Array.isArray(reducersRaw))
-    ? (reducersRaw as Readonly<Record<string, JsonValue>>).topics
+  const reducersObj = (reducersRaw !== null && reducersRaw !== undefined && typeof reducersRaw === 'object' && !Array.isArray(reducersRaw))
+    ? reducersRaw as Readonly<Record<string, JsonValue>>
     : undefined
+  const topicBindings = reducersObj?.topics
+  const importsMap = (reducersObj?.imports !== null && reducersObj?.imports !== undefined && typeof reducersObj?.imports === 'object' && !Array.isArray(reducersObj?.imports))
+    ? reducersObj.imports as Readonly<Record<string, JsonValue>>
+    : {}
   if (topicBindings === null || topicBindings === undefined || typeof topicBindings !== 'object' || Array.isArray(topicBindings)) {
     return []
   }
@@ -116,7 +122,9 @@ export function computeFrozenTopicsPure(topics: Readonly<Record<string, JsonValu
     const bObj = binding as Readonly<Record<string, JsonValue>>
     const verifs = bObj.verifications
     const buildDrv = typeof bObj.derivation === 'string' ? bObj.derivation : null
-    const deployedMod = typeof bObj.module === 'string' ? bObj.module : null
+    const rawMod = typeof bObj.module === 'string' ? bObj.module : null
+    const aliasedVal = rawMod !== null ? importsMap[rawMod] : undefined
+    const aliasedMod = typeof aliasedVal === 'string' ? aliasedVal : rawMod
     for (const [specId, seal] of Object.entries(topicSpecs)) {
       if (seal.onRefuted !== 'freeze' && !paranoid) continue
       if (verifs !== null && verifs !== undefined && typeof verifs === 'object' && !Array.isArray(verifs)) {
@@ -131,9 +139,10 @@ export function computeFrozenTopicsPure(topics: Readonly<Record<string, JsonValu
           }
         }
       }
-      if (seal.kind === 'lean-cert' && buildDrv !== null && deployedMod !== null) {
+      if (seal.kind === 'lean-cert' && buildDrv !== null && aliasedMod !== null) {
+        const buildFaultEngine = seal.buildEngineRef ?? ''
         for (const ch of Object.values(builders.challenges)) {
-          if (ch.drvRef === buildDrv && ch.claimedOutput === deployedMod && challengeRefutesSeal(ch, seal)) {
+          if (ch.drvRef === buildDrv && ch.claimedOutput === aliasedMod && challengeRefutesSeal(ch, seal, buildFaultEngine)) {
             frozen.add(topic)
           }
         }

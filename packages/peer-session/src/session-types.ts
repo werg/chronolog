@@ -99,6 +99,13 @@ export interface TopicVerificationAuditMismatch {
   readonly actualOutputRef: string
 }
 
+export interface TopicVerificationAuditSkip {
+  readonly topic: string
+  readonly specId: string
+  readonly drvRef: string
+  readonly reason: 'wasi_runner_missing' | 'missing_dependency' | 'salt_key_missing' | 'error'
+}
+
 export interface SessionStatus {
   readonly pendingDependencies?: readonly string[]
   /**
@@ -123,6 +130,8 @@ export interface SessionStatus {
   readonly refutedBindings?: readonly RefutedTopicBindingInfo[]
   /** Active topic verification derivations whose local recomputation (`sample`/`full` or `auditTopicVerifications()`) disagreed with the claimed `outputRef`. */
   readonly verificationAuditMismatches?: readonly TopicVerificationAuditMismatch[]
+  /** Active topic verification derivations that `sample`/`full` auditing could not evaluate (e.g. missing WASI runner or missing salt key). */
+  readonly verificationAuditSkipped?: readonly TopicVerificationAuditSkip[]
   /**
    * How the application state rests on an adopted snapshot bundle (`importMaterializedSnapshot`,
    * a host-cached or re-staged bundle): `provisional` (another device's bundle under
