@@ -541,15 +541,20 @@ export class SessionAdmission {
       const prior = this.#decision.closedThroughMs
       const advancing = prior !== null && options.throughMs >= prior
       const previous = this.#decision.latestCheckpoint?.payload as Partial<AdmissionCheckpointPayload> | undefined
-      const held = this.#o.inputs()
-      const missingPrefix = advancing && [...this.#decision.includedOpIds].some(id => !held.has(id))
       let stateBase = base === null ? await this.#o.replayStateBase() : null
-      // The covered prefix's bodies may be evicted: close the next frontier from the admitted state.
-      if (missingPrefix && previous?.derivation !== undefined) {
+      // Each frontier closes from the previously admitted state plus the suffix: replay is bounded
+      // per step, not by the whole history, and works after the covered bodies are evicted.
+      if (advancing && previous?.derivation !== undefined) {
         const adopted = await kernel.adoptedFrontierCache()
-        const cache = adopted?.stateRoot === previous.stateRoot && adopted?.historyDigest === previous.historyDigest && adopted !== null
-          ? adopted : await readReplayCheckpoint(kernel.cas, previous.derivation.outputRef, 'public')
-        if (cache.logId === this.#o.logId && cache.blindHostMode === privateLog &&
+        const cache = adopted !== null && adopted.stateRoot === previous.stateRoot && adopted.historyDigest === previous.historyDigest
+          ? adopted
+          : await readReplayCheckpoint(kernel.cas, previous.derivation.outputRef, 'public').catch((error: unknown) => {
+            // Without the admitted output, only a history base that still holds every covered body can close.
+            const held = this.#o.inputs()
+            if (base === null || [...this.#decision.includedOpIds].some(id => !held.has(id))) throw error
+            return null
+          })
+        if (cache !== null && cache.logId === this.#o.logId && cache.blindHostMode === privateLog &&
             cache.stateRoot === previous.stateRoot && cache.historyDigest === previous.historyDigest &&
             computeIncludedSetDigest(cache.frontierOpIds) === previous.includedSetDigest) {
           stateBase = { cache, verification: 'admitted' }

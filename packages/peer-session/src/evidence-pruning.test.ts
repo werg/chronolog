@@ -1,11 +1,11 @@
 /**
  * Superseded admission evidence is pruned: a signer's later checkpoint contains its earlier ones,
  * so replicas keep only the latest body (the older digests stay held ids for sync), a reopen
- * re-evaluates one record.
+ * re-evaluates one record, and each new frontier closes from the admitted state plus its suffix.
  */
 import { afterEach, describe, expect, it } from 'vitest'
-import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { evidenceDigest, type AdmissionEvidence } from '@chronolog/authority'
+import { decodeDerivationNode, derivationInput, MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
+import { evidenceDigest, type AdmissionCheckpointPayload, type AdmissionEvidence } from '@chronolog/authority'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
@@ -15,7 +15,7 @@ const closes: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close().catch(() => undefined) })
 
 describe('superseded admission evidence', () => {
-  it('keeps only the latest checkpoint body and survives a reopen', async () => {
+  it('keeps only the latest checkpoint body, survives a reopen, and closes each frontier from the admitted state', async () => {
     const store: BytesStore = new MemoryBytesStore()
     const device = await openApplicationDevice({ store, create: true })
     const created = await createLogGenesis({
@@ -40,6 +40,13 @@ describe('superseded admission evidence', () => {
       const { evidence } = await session.admission.createCheckpoint({ throughMs: BigInt(round * 100 + 50) })
       checkpoints.push(evidence)
       expect((await session.exportFacts()).evidence).toEqual([evidence])
+      const payload = evidence.payload as AdmissionCheckpointPayload
+      const drv = decodeDerivationNode((await session.cas.get(parseCasRef(payload.derivation.drvRef), 'public'))!.bytes)
+      // After the first frontier, a step is the admitted state plus its own suffix, not a history base.
+      if (round > 0) {
+        expect(derivationInput(drv, 'state')).toMatch(/^cas:sha256-/u)
+        expect(derivationInput(drv, 'base')).toBeUndefined()
+      }
     }
     const status = session.admission.status()
     expect(status.closedThroughMs).toBe(350n)

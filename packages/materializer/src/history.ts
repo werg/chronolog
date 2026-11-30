@@ -35,7 +35,8 @@ const MAX_INT64 = (1n << 63n) - 1n
 const HISTORY_ROOT_TAG = 'chronolog-history/v3'
 const HISTORY_BUCKET_TAG = 'chronolog-history-bucket/v3'
 const HISTORY_BODY_TAG = 'chronolog-history-op/v3'
-export const MAX_REPLAY_HISTORY_OPERATIONS = 100_000
+/** Operations in one `chronolog-history/v3` structure: one replay step's suffix (state-based chains). */
+export const MAX_REPLAY_HISTORY_OPERATIONS = 1_000_000
 
 export interface ReplayHistorySource {
   readonly signed: SignedOperation
@@ -342,6 +343,9 @@ export async function replayHistoryIds(cas: ContentAddressedStore, historyRef: s
  */
 export const COVERAGE_FORMAT = 'chronolog-coverage/v1'
 
+/** Coverage is cumulative (a whole adopted state's ops): 256 MiB of ids, about 8M operations. */
+const COVERAGE_DECODE_LIMITS = Object.freeze({ ...DEFAULT_DECODE_LIMITS, maxBytes: 256 * 1024 * 1024, maxBlobBytes: 256 * 1024 * 1024 })
+
 export async function putCoverage(cas: ContentAddressedStore, opIds: readonly string[], partition: CasPartition = 'private'): Promise<string> {
   const ids = [...new Set(opIds)].sort()
   if (ids.some(id => !HASH.test(id))) throw new Error('COVERAGE_ID_INVALID')
@@ -353,13 +357,13 @@ export async function putCoverage(cas: ContentAddressedStore, opIds: readonly st
 /** Covered op ids (sorted) of a coverage ref: a `chronolog-coverage/v1` blob or a history root. */
 export async function readCoverageIds(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any' = 'any'): Promise<readonly string[]> {
   const hash = parseCasRef(ref)
-  const bytes = await readBlobDag(cas, hash, partition, { maxBytes: DEFAULT_DECODE_LIMITS.maxBytes }).catch((error: unknown) => {
+  const bytes = await readBlobDag(cas, hash, partition, { maxBytes: COVERAGE_DECODE_LIMITS.maxBytes }).catch((error: unknown) => {
     const missing = error instanceof Error ? /^CAS_BLOB_MISSING_NODE:([0-9a-f]{64})$/u.exec(error.message)?.[1] : undefined
     if (missing !== undefined) throw new MissingDependencyError(missing, 'cas')
     throw error
   })
   if (bytes === null) throw new MissingDependencyError(hash, 'cas')
-  const raw = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
+  const raw = assertCanonicalCbor(bytes, COVERAGE_DECODE_LIMITS)
   if (raw instanceof Array && raw[0] === COVERAGE_FORMAT) {
     const items: readonly unknown[] = raw
     const count = items[1], digest = items[2], packed = items[3]
@@ -470,11 +474,8 @@ export async function readReplayHistory(
   cas: ContentAddressedStore,
   historyRef: string,
   partition: CasPartition | 'any' = 'any',
-  limits: { readonly bytes?: number; readonly operations?: number } = {},
 ): Promise<readonly ReplayHistoryEntry[]> {
   const index = await readReplayHistoryIndex(cas, historyRef, partition)
-  if (limits.operations !== undefined && index.count > limits.operations) throw new Error('REPLAY_HISTORY_READ_LIMIT')
-  let bytes = 0
   const entries: ReplayHistoryEntry[] = []
   for (const hash of index.buckets) {
     if (hash === null) continue
@@ -482,8 +483,6 @@ export async function readReplayHistory(
     for (const item of bucket.values()) {
       const bodyNode = await cas.get(item.bodyHash, partition)
       if (bodyNode === null) throw new MissingDependencyError(item.bodyHash, 'cas')
-      bytes += bodyNode.bytes.byteLength
-      if (limits.bytes !== undefined && bytes > limits.bytes) throw new Error('REPLAY_HISTORY_READ_LIMIT')
       const raw = assertCanonicalCbor(bodyNode.bytes, DEFAULT_DECODE_LIMITS)
       if (!Array.isArray(raw) || raw.length !== 3 || raw[0] !== HISTORY_BODY_TAG ||
           !(raw[1] instanceof Uint8Array) || !(raw[2] instanceof Uint8Array) || raw[2].byteLength !== 64) {

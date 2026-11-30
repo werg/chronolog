@@ -841,13 +841,6 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
     expect(warm.delta.newPublicOps).toHaveLength(1)
     const derivation = decodeDerivationNode((await cas.get(parseCasRef(payload.derivation.drvRef), 'public'))!.bytes)
     expect(loaded.has(parseCasRef(derivationInput(derivation, 'history')!))).toBe(false)
-    const full = await runEphemeralHostedSession({
-      ...opts, publicOps: [rawTail], admittedCheckpoint: { evidence, replayCovered: { bytes: 2048, operations: 1 } },
-    }, async session => session.topic('counter'))
-    expect(full.value).toBe(cold.value)
-    await expect(runEphemeralHostedSession({
-      ...opts, publicOps: [rawTail], admittedCheckpoint: { evidence, replayCovered: { bytes: 1, operations: 1 } },
-    }, async () => {})).rejects.toThrow('REPLAY_HISTORY_READ_LIMIT')
   })
 
   it('runs zero-plaintext runEphemeralHostedSession, exports encrypted delta + snapshot, and wipes RAM keys', async () => {
