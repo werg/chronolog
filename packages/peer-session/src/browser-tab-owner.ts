@@ -4,35 +4,50 @@ import type { WorkerApplicationSession } from './worker-application.js'
 
 export const TAB_OWNER_PROTOCOL = 'chronolog/tab-owner/v1'
 
+export interface NetworkLeaderDocument {
+  readonly visibilityState?: string
+  addEventListener?(type: string, listener: () => void): void
+  removeEventListener?(type: string, listener: () => void): void
+}
+
 export interface NetworkLeaderOptions {
   readonly tabId?: string
   readonly namespace?: string
   readonly signal?: AbortSignal
+  /** How long a hidden holder waits before it announces itself stealable to visible tabs. */
   readonly hiddenGraceMs?: number
   readonly pingTimeoutMs?: number
+  /** The tab's document (default `globalThis.document`): its visibility and lifecycle events. */
+  readonly document?: NetworkLeaderDocument
   readonly onRole: (active: boolean) => void
 }
 
+type LockRequest = (name: string, opts: Record<string, unknown>, cb: (lock: unknown) => Promise<void>) => Promise<void>
+
 /**
- * Non-blocking, stealable networking leader election across concurrent tabs/PWAs of the same
- * profile using Web Locks (`navigator.locks`) + `BroadcastChannel` liveness probing.
+ * Networking leader election across concurrent tabs/PWAs of the same profile using Web Locks
+ * (`navigator.locks`) + `BroadcastChannel` liveness probing. Exactly one live tab holds the
+ * network role, visible or not: every other tab keeps one queued (non-stealing) request, so a
+ * lock its holder releases, closes or crashes with passes to one of them at once. A visible tab
+ * steals the role from a hidden, frozen or silent holder.
  *
  * Never blocks local IndexedDB reads or writes — follower tabs stay interactive via shared
- * storage + BroadcastChannel `syncFromStore()`, while at most one live tab maintains host
- * discovery/relay sockets. Frozen or hidden holders are cleanly stolen by visible tabs.
+ * storage + BroadcastChannel `syncFromStore()`, while one tab maintains host discovery/relay
+ * sockets.
  */
 export function coordinateNetworkLeader(profileId: string, options: NetworkLeaderOptions): () => void {
   const ns = options.namespace ?? 'chronolog'
   const tabId = options.tabId ?? (typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : String(Math.random()))
   const hiddenGraceMs = options.hiddenGraceMs ?? 10_000
   const pingTimeoutMs = options.pingTimeoutMs ?? 500
-  const nav = (globalThis as { navigator?: { locks?: { request?: (name: string, opts: Record<string, unknown>, cb: (lock: unknown) => Promise<void>) => Promise<void> } } }).navigator
+  const nav = (globalThis as { navigator?: { locks?: { request?: LockRequest } } }).navigator
   const locks = nav?.locks
-  const doc = (globalThis as { document?: { visibilityState?: string; addEventListener?: (t: string, fn: () => void) => void; removeEventListener?: (t: string, fn: () => void) => void } }).document
+  const doc = options.document ?? (globalThis as { document?: NetworkLeaderDocument }).document
   if (typeof locks?.request !== 'function') {
     options.onRole(true)
     return () => {}
   }
+  const request = locks.request.bind(locks)
 
   const lockName = `${ns}:net:${profileId}`
   const channel = typeof globalThis.BroadcastChannel === 'function' ? new BroadcastChannel(`${ns}:net:${profileId}`) : null
@@ -42,9 +57,15 @@ export function coordinateNetworkLeader(profileId: string, options: NetworkLeade
   // `false` once, or its owner keeps its default (active) participation under the shared peer id.
   let announced = false
   let releaseHeld: (() => void) | null = null
+  let heldGrant = 0
+  let grants = 0
   let hiddenTimer: ReturnType<typeof setTimeout> | undefined
   let trying = false
+  // A frozen (or bfcached) tab queues nothing: a grant it could not run would hold the role.
+  let frozen = false
+  let waiter: AbortController | null = null
 
+  const ended = (): boolean => stopped || options.signal?.aborted === true
   const isVisible = (): boolean => doc === undefined || doc.visibilityState !== 'hidden'
   const setHolding = (next: boolean): void => {
     if (announced && holding === next) return
@@ -52,11 +73,62 @@ export function coordinateNetworkLeader(profileId: string, options: NetworkLeade
     holding = next
     try { options.onRole(next) } catch { /* caller callback error */ }
   }
+  const cancelWaiter = (): void => {
+    const current = waiter
+    waiter = null
+    current?.abort()
+  }
+  const announceHidden = (): void => {
+    try { channel?.postMessage({ type: 'net-hidden', from: tabId }) } catch { /* ignore */ }
+  }
+
+  /** One lock request; resolves true once it holds the role. A grant while holding is dropped. */
+  const holdLock = (lockOpts: Record<string, unknown>): Promise<boolean> => new Promise(resolve => {
+    let resolved = false
+    const finish = (acquired: boolean): void => {
+      if (!resolved) { resolved = true; resolve(acquired) }
+    }
+    const grant = ++grants
+    void request(lockName, lockOpts, lock => {
+      if (!lock || ended() || frozen || holding) {
+        finish(false)
+        return Promise.resolve()
+      }
+      cancelWaiter()
+      return new Promise<void>(release => {
+        releaseHeld = release
+        heldGrant = grant
+        setHolding(true)
+        finish(true)
+        if (!isVisible()) onVisibility()
+      })
+    }).catch(() => {
+      // Stolen by a visible tab (or a queued request cancelled): a stolen holder follows and
+      // queues again, so the role returns to it if the thief goes away.
+      if (heldGrant === grant && releaseHeld !== null) {
+        releaseHeld = null
+        heldGrant = 0
+        if (hiddenTimer !== undefined) { clearTimeout(hiddenTimer); hiddenTimer = undefined }
+        setHolding(false)
+        queueWaiter()
+      }
+      finish(false)
+    })
+  })
+
+  function queueWaiter(): void {
+    if (ended() || frozen || holding || waiter !== null) return
+    const controller = new AbortController()
+    waiter = controller
+    void holdLock({ signal: controller.signal }).then(() => { if (waiter === controller) waiter = null })
+  }
+
   const dropLeadership = (): void => {
     if (hiddenTimer !== undefined) { clearTimeout(hiddenTimer); hiddenTimer = undefined }
     if (releaseHeld === null) return
     const rel = releaseHeld
     releaseHeld = null
+    heldGrant = 0
     setHolding(false)
     rel()
     try { channel?.postMessage({ type: 'net-released', from: tabId }) } catch { /* ignore */ }
@@ -86,40 +158,19 @@ export function coordinateNetworkLeader(profileId: string, options: NetworkLeade
     }
   })
 
-  const holdLock = (lockOpts: Record<string, unknown>): Promise<boolean> => new Promise(resolve => {
-    let resolved = false
-    const finish = (acquired: boolean): void => {
-      if (!resolved) { resolved = true; resolve(acquired) }
-    }
-    void locks.request!(lockName, lockOpts, lock => {
-      if (!lock || stopped || options.signal?.aborted) {
-        finish(false)
-        return Promise.resolve()
-      }
-      return new Promise<void>(release => {
-        releaseHeld = release
-        setHolding(true)
-        finish(true)
-      })
-    }).catch(() => {
-      if (releaseHeld !== null) { releaseHeld = null; setHolding(false) }
-      finish(false)
-    })
-  })
-
+  /** Take a free lock; a visible tab also steals from a hidden or silent holder. */
   const tryAcquire = async (): Promise<void> => {
-    if (stopped || options.signal?.aborted || holding || trying) return
+    if (ended() || frozen || holding || trying) return
     trying = true
     try {
       if (await holdLock({ ifAvailable: true })) return
-      if (!isVisible() || stopped || options.signal?.aborted) return
+      if (!isVisible() || ended() || frozen) return
       const holder = await pingHolder()
-      if (stopped || options.signal?.aborted || holding) return
-      if (holder === null || !holder.visible) {
-        await holdLock({ steal: true })
-      }
+      if (ended() || frozen || holding || !isVisible()) return
+      if (holder === null || !holder.visible) await holdLock({ steal: true })
     } finally {
       trying = false
+      queueWaiter()
     }
   }
 
@@ -128,33 +179,47 @@ export function coordinateNetworkLeader(profileId: string, options: NetworkLeade
     if (stopped || data === null || data.from === tabId) return
     if (data.type === 'net-ping' && holding) {
       try { channel?.postMessage({ type: 'net-pong', id: data.id, from: tabId, visible: isVisible() }) } catch { /* ignore */ }
-    } else if (data.type === 'net-released' && !holding && isVisible()) {
+    } else if ((data.type === 'net-released' || data.type === 'net-hidden') && !holding && isVisible()) {
+      // A released lock already passes to a queued tab; a visible one may still take a hidden holder's.
       void tryAcquire()
     }
   }
   channel?.addEventListener('message', onChannel)
 
-  const onVisibility = (): void => {
+  // A hidden holder keeps the role (no tab may be left without one) and, after the grace,
+  // tells visible tabs they may take it.
+  function onVisibility(): void {
     if (stopped) return
     if (isVisible()) {
       if (hiddenTimer !== undefined) { clearTimeout(hiddenTimer); hiddenTimer = undefined }
       if (!holding) void tryAcquire()
-    } else if (holding) {
-      if (hiddenTimer !== undefined) clearTimeout(hiddenTimer)
-      hiddenTimer = setTimeout(() => { hiddenTimer = undefined; if (!isVisible()) dropLeadership() }, hiddenGraceMs)
+    } else if (holding && hiddenTimer === undefined) {
+      hiddenTimer = setTimeout(() => { hiddenTimer = undefined; if (holding && !isVisible()) announceHidden() }, hiddenGraceMs)
     }
   }
-  const onFreeze = (): void => dropLeadership()
-  const onFocus = (): void => { if (!stopped && !holding && isVisible()) void tryAcquire() }
+  const onFreeze = (): void => {
+    if (stopped) return
+    frozen = true
+    cancelWaiter()
+    dropLeadership()
+  }
+  const onResume = (): void => {
+    if (stopped) return
+    frozen = false
+    if (!holding && isVisible()) void tryAcquire()
+    else queueWaiter()
+  }
+  const onFocus = (): void => { if (!stopped && !frozen && !holding && isVisible()) void tryAcquire() }
 
   doc?.addEventListener?.('visibilitychange', onVisibility)
   doc?.addEventListener?.('freeze', onFreeze)
-  doc?.addEventListener?.('resume', onFocus)
+  doc?.addEventListener?.('resume', onResume)
   globalThis.addEventListener?.('focus', onFocus)
   globalThis.addEventListener?.('pagehide', onFreeze)
+  globalThis.addEventListener?.('pageshow', onResume)
 
   // The first attempt settles quickly (ifAvailable, or a short ping before stealing); if it
-  // ends without the lock, report the follower role once.
+  // ends without the lock, report the follower role once. Either way a follower stays queued.
   void tryAcquire().then(() => { if (!stopped && !announced) setHolding(false) })
 
   const stop = (): void => {
@@ -163,10 +228,12 @@ export function coordinateNetworkLeader(profileId: string, options: NetworkLeade
     if (hiddenTimer !== undefined) { clearTimeout(hiddenTimer); hiddenTimer = undefined }
     doc?.removeEventListener?.('visibilitychange', onVisibility)
     doc?.removeEventListener?.('freeze', onFreeze)
-    doc?.removeEventListener?.('resume', onFocus)
+    doc?.removeEventListener?.('resume', onResume)
     globalThis.removeEventListener?.('focus', onFocus)
     globalThis.removeEventListener?.('pagehide', onFreeze)
+    globalThis.removeEventListener?.('pageshow', onResume)
     channel?.removeEventListener('message', onChannel)
+    cancelWaiter()
     dropLeadership()
     channel?.close()
   }
