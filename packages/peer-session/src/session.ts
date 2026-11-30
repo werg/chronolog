@@ -111,6 +111,7 @@ import {
   type SessionStatus,
   type WaitOptions,
 } from './session-types.js'
+import { inputOrder } from './session-model.js'
 import type {
   EnvelopeHead,
   FactScope,
@@ -2105,6 +2106,36 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         ? this.#controlSnapshots.persistedCovers(opId)
         : this.#snapshots.persistedFrontierHas(opId)
       const eligible = pf.includedOpIds.filter(opId => kernel.hasFrontierOp(opId) && persisted(opId))
+      if (eligible.length === 0) return 0
+      return this.#facts.compactPublicOps(eligible)
+    })
+  }
+
+  /**
+   * History closing: drop the stored bytes of held public operations that sort at or before the
+   * closed history-admission frontier (`admission.status().closedThroughMs`), that the checkpoint
+   * includes, that this replica's settled, persisted state frontier covers, and that `filter`
+   * selects (e.g. anonymous authors on an open-write page). The state keeps their effect; the ids
+   * join `coveredFactIds('public')`, so sync still counts them as held and never re-pulls them.
+   * Returns how many were dropped. Never drops this device's undelivered ops.
+   */
+  evictClosedOps(filter: (op: { readonly opId: string; readonly author: string; readonly authorTimestampMs: bigint }) => boolean = () => true): Promise<number> {
+    return this.#serial(async () => {
+      const decision = this.#admission.decision
+      const closed = decision.closedThroughMs
+      if (closed === null || this.genesis.privateLog || this.#snapshots.provisional || this.#snapshots.trusted) return 0
+      // Only ops the adopted coverage names: sync then counts them as held once their bytes go.
+      const covered = this.coveredFactIds('public')
+      if (covered.size === 0) return 0
+      const eligible: string[] = []
+      for (const input of this.#facts.publicInputs()) {
+        const opId = bytesToHex(input.opId)
+        const order = inputOrder(input)
+        if (order.authorTimestampMs > closed || !decision.includedOpIds.has(opId)) continue
+        if (!covered.has(opId) || !this.#kernel.hasFrontierOp(opId) || !this.#snapshots.persistedFrontierHas(opId)) continue
+        if (!filter({ opId, author: bytesToHex(order.author), authorTimestampMs: order.authorTimestampMs })) continue
+        eligible.push(opId)
+      }
       if (eligible.length === 0) return 0
       return this.#facts.compactPublicOps(eligible)
     })
