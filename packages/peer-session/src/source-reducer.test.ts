@@ -217,8 +217,29 @@ describe('chronolog/source (SQL repository)', () => {
     expect((await writerCfg('bob-widen', 8_100n, { action: 'configureBranch', branch: 'bob', policy: { write: { mode: 'restricted', keys: [writer.identity.publicKey, admin.identity.publicKey] } } })).rejectionCode).toBe('admin_required')
     expect((await writerCfg('bob-label', 8_200n, { action: 'configureBranch', branch: 'bob', policy: { label: 'Bob' } })).outcome).toBe('accepted')
     expect((await writerCfg('bob-default', 8_300n, { action: 'setDefaultBranch', branch: 'bob' })).rejectionCode).toBe('admin_required')
-    const groupsPolicy = await (await admin.submit({ operationId: 'cfg-groups', authorTimestampMs: 8_400n, visibility: 'public', updates: [{ topic: '$publications', input: { action: 'configureBranch', branch: 'grp', policy: { read: { mode: 'restricted', groups: ['g1'] } } } }] })).materialized()
-    expect(groupsPolicy.rejectionCode).toBe('invalid_branch_policy')
+    const groupsPolicy = await (await admin.submit({ operationId: 'cfg-groups', authorTimestampMs: 8_400n, visibility: 'public', updates: [{ topic: '$publications', input: { action: 'configureBranch', branch: 'grp', policy: { read: { mode: 'restricted', groups: ['g1'], hidden: true } } } }] })).materialized()
+    expect(groupsPolicy.outcome).toBe('accepted')
+    expect((await admin.query('$publications', { kind: 'canRead', branch: 'grp', principal: { groups: ['g1'] } })).value).toEqual({ allowed: true, hidden: true })
+    expect((await admin.query('$publications', { kind: 'canRead', branch: 'grp', principal: { groups: ['other'] } })).value).toEqual({ allowed: false, hidden: true })
+
+    // `invite:<32-hex>` routes live directly in `$publications.routes` and resolve deterministically via `resolveBranch`.
+    const invId = '11223344556677889900aabbccddeeff'
+    const invCfg = await (await admin.submit({
+      operationId: 'cfg-inv-branch',
+      authorTimestampMs: 8_500n,
+      visibility: 'public',
+      updates: [
+        { topic: '$publications', input: { action: 'configureBranch', branch: 'supervisor', policy: { kind: 'shared', write: { mode: 'publishers' }, read: { mode: 'restricted', links: [`invite:${invId}`], hidden: true } } } },
+        { topic: '$publications', input: { action: 'setRoute', target: `invite:${invId}`, branch: 'supervisor' } },
+      ],
+    })).materialized()
+    expect(invCfg.outcome).toBe('accepted')
+    expect((await admin.query('$publications', { kind: 'canRead', branch: 'supervisor', principal: { inviteIds: [invId] } })).value).toEqual({ allowed: true, hidden: true })
+    expect((await admin.query('$publications', { kind: 'canRead', branch: 'supervisor', principal: { inviteIds: [] } })).value).toEqual({ allowed: false, hidden: true })
+    const resolvedInv = (await admin.query('$publications', { kind: 'resolveBranch', principal: { inviteIds: [invId] } })).value as { branch: string; personalized: boolean; readable: string[] }
+    expect(resolvedInv.branch).toBe('supervisor')
+    expect(resolvedInv.personalized).toBe(true)
+    expect(resolvedInv.readable).toContain('supervisor')
 
     // Writer can publish to `bob`, cannot publish to `main`, and reserved paths (`_tendril/...`, `~x/...`) are rejected.
     const pubBob = await (await writer.submit({

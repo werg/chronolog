@@ -3670,7 +3670,7 @@ return { monotonicSeals, privateSeals, default: __jet_default };
   },
   "chronolog/publications": {
     spec: "chronolog/publications",
-    ref: "cas:sha256-70caa80ea6c4d493539f3862add2950b8a231b4a9f3c34d3c6f7e04428f2741a",
+    ref: "cas:sha256-ddf2e2d04620149a26910ff50e5f0a6577d3998621c371a0f67faf9f50bca123",
     imports: ["chronolog:crypto","chronolog:cas"],
     exports: ["signedReleases"],
     instantiate(__jet_rt, __jet_c) {
@@ -3681,7 +3681,7 @@ const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const BRANCH_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
-const ROUTE_TARGET = /^(?:account:[A-Za-z0-9_.:-]{1,128}|pk:[0-9a-f]{64})$/;
+const ROUTE_TARGET = /^(?:account:[A-Za-z0-9_.:-]{1,128}|pk:[0-9a-f]{64}|invite:[0-9a-f]{32}|link:[A-Za-z0-9_.:-]{1,128})$/;
 const SCOPE_NAME = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const OPAQUE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const FORMAT_V2 = 'chronolog-publications/v2';
@@ -3887,7 +3887,7 @@ function cleanStringList(raw, re, max) { if ((__jet_c.p += 1360) > __jet_c.next)
   return out;
  } finally { __jet_c.d--; } }
 
-function cleanBranchPolicy(raw) { if ((__jet_c.p += 20816) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function cleanBranchPolicy(raw) { if ((__jet_c.p += 21552) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const kind = raw.kind === undefined ? 'shared' : raw.kind;
   if (kind !== 'shared' && kind !== 'personal') return null;
@@ -3937,7 +3937,9 @@ function cleanBranchPolicy(raw) { if ((__jet_c.p += 20816) > __jet_c.next) __jet
   const rLinks = cleanStringList(rIn.links, OPAQUE_ID, 128);
   if (rLinks === null) return null;
   if (rLinks && rLinks.length) read.links = rLinks;
-  if (rIn.groups !== undefined) return null;
+  const rGroups = cleanStringList(rIn.groups, OPAQUE_ID, 64);
+  if (rGroups === null) return null;
+  if (rGroups && rGroups.length) read.groups = rGroups;
   if (rIn.hidden === true) read.hidden = true;
   out.read = read;
   return out;
@@ -3971,6 +3973,121 @@ function branchWriteAllowed(ctx, author, policy, isPublisher) { if ((__jet_c.p +
   if (owner && owner.publicKey === author) return { ok: true };
   if (owner && typeof owner.accountId === 'string' && write.allowOwnerAccount !== false && branchAttestedAccount(ctx, author) === owner.accountId) return { ok: true };
   return { ok: false, code: 'branch_write_forbidden' };
+ } finally { __jet_c.d--; } }
+
+
+function branchPrincipalGroups(ctx, principal) { if ((__jet_c.p += 4208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const out = new Set();
+  if (Array.isArray(principal.groups)) {
+    for (const g of principal.groups) { if ((__jet_c.p += 624) > __jet_c.next) __jet_c.tick(); {
+      if (typeof g === 'string' && g) out.add(g.toLowerCase());
+    } }
+  }
+  const adm = ctx && typeof ctx.topic === 'function' ? ctx.topic('$admission') : null;
+  const members = adm && typeof adm === 'object' ? adm.members : null;
+  if (members && typeof members === 'object') {
+    const keys = Array.isArray(principal.keys) ? principal.keys : [];
+    const accountId = typeof principal.accountId === 'string' && principal.accountId ? principal.accountId : null;
+    const visit = rec => { if ((__jet_c.p += 2832) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+      if (!rec || typeof rec !== 'object') return;
+      const att = rec.attested;
+      if (!att || typeof att !== 'object' || !Array.isArray(att.groups)) return;
+      const pk = typeof rec.publicKey === 'string' ? rec.publicKey : null;
+      if ((pk && keys.includes(pk)) || (accountId && att.accountId === accountId)) {
+        for (const g of att.groups) { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (typeof g === 'string' && g) out.add(g.toLowerCase()); }
+      }
+     } finally { __jet_c.d--; } };
+    for (const bucketKey of Object.keys(members)) { if ((__jet_c.p += 1296) > __jet_c.next) __jet_c.tick(); {
+      const val = members[bucketKey];
+      if (!val || typeof val !== 'object') continue;
+      if (typeof val.publicKey === 'string') visit(val);
+      else for (const k of Object.keys(val)) { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); visit(val[k]); }
+    } }
+  }
+  return out;
+ } finally { __jet_c.d--; } }
+
+function branchReadAllowed(ctx, branches, branch, rawPrincipal) { if ((__jet_c.p += 13424) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const entry = branches && typeof branches === 'object' ? branches[branch] : null;
+  if (!entry) return { allowed: false, hidden: true };
+  const policy = entry.policy && typeof entry.policy === 'object' ? entry.policy : { kind: 'shared', read: { mode: 'all' } };
+  const read = policy.read && typeof policy.read === 'object' ? policy.read : { mode: 'all' };
+  const hidden = read.hidden === true;
+  const p = rawPrincipal && typeof rawPrincipal === 'object' ? rawPrincipal : {};
+  const keys = Array.isArray(p.keys) ? p.keys.filter(k => { if ((__jet_c.p += 176) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof k === 'string'); } finally { __jet_c.d--; } }) : [];
+  if (p.isOwner === true || (ctx && typeof ctx.can === 'function' && keys.some(k => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (ctx.can('administrator', k)); } finally { __jet_c.d--; } }))) {
+    return { allowed: true, hidden };
+  }
+  if (read.mode === 'all') return { allowed: true, hidden };
+  if (read.mode === 'members') return { allowed: p.isAnonymous !== true, hidden };
+  const accountId = typeof p.accountId === 'string' && p.accountId ? p.accountId : null;
+  const owner = policy.owner && typeof policy.owner === 'object' ? policy.owner : null;
+  if (accountId && ((owner && owner.accountId === accountId) || (Array.isArray(read.accounts) && read.accounts.includes(accountId)))) {
+    return { allowed: true, hidden };
+  }
+  if (Array.isArray(read.links) && read.links.length > 0) {
+    if (typeof p.linkId === 'string' && p.linkId && read.links.includes(p.linkId)) return { allowed: true, hidden };
+    if (Array.isArray(p.inviteIds)) {
+      for (const inv of p.inviteIds) { if ((__jet_c.p += 944) > __jet_c.next) __jet_c.tick(); {
+        if (typeof inv === 'string' && inv && read.links.includes('invite:' + inv)) return { allowed: true, hidden };
+      } }
+    }
+  }
+  if (keys.some(k => { if ((__jet_c.p += 944) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return ((owner && owner.publicKey === k) || (Array.isArray(read.keys) && read.keys.includes(k))); } finally { __jet_c.d--; } })) {
+    return { allowed: true, hidden };
+  }
+  if (Array.isArray(read.groups) && read.groups.length > 0) {
+    const held = branchPrincipalGroups(ctx, p);
+    if (read.groups.some(g => { if ((__jet_c.p += 496) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof g === 'string' && held.has(g.toLowerCase())); } finally { __jet_c.d--; } })) return { allowed: true, hidden };
+  }
+  return { allowed: false, hidden };
+ } finally { __jet_c.d--; } }
+
+function branchResolveForPrincipal(ctx, cur, rawPrincipal, availableBranches) { if ((__jet_c.p += 9552) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const defaultBranch = cur.defaultBranch || 'main';
+  const branches = cur.branches && typeof cur.branches === 'object' ? cur.branches : {};
+  const routes = cur.routes && typeof cur.routes === 'object' ? cur.routes : {};
+  const p = rawPrincipal && typeof rawPrincipal === 'object' ? rawPrincipal : {};
+  const avail = Array.isArray(availableBranches) ? new Set(availableBranches) : null;
+  const readable = Object.keys(branches)
+    .filter(name => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (branchReadAllowed(ctx, branches, name, p).allowed); } finally { __jet_c.d--; } })
+    .sort((a, b) => { if ((__jet_c.p += 1200) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return ((a === defaultBranch ? -1 : b === defaultBranch ? 1 : (a < b ? -1 : a > b ? 1 : 0))); } finally { __jet_c.d--; } });
+  const tryBranch = candidate => { if ((__jet_c.p += 1552) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    if (typeof candidate !== 'string' || !candidate || !branches[candidate]) return null;
+    if (!branchReadAllowed(ctx, branches, candidate, p).allowed) return null;
+    if (avail !== null && !avail.has(candidate)) return null;
+    return candidate;
+   } finally { __jet_c.d--; } };
+  const accountId = typeof p.accountId === 'string' && p.accountId ? p.accountId : null;
+  const keys = Array.isArray(p.keys) ? p.keys.filter(k => { if ((__jet_c.p += 176) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof k === 'string'); } finally { __jet_c.d--; } }) : [];
+  const inviteIds = Array.isArray(p.inviteIds) ? p.inviteIds.filter(id => { if ((__jet_c.p += 176) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof id === 'string'); } finally { __jet_c.d--; } }) : [];
+  const linkId = typeof p.linkId === 'string' && p.linkId ? p.linkId : null;
+  if (accountId) {
+    const byAcc = tryBranch(routes['account:' + accountId]);
+    if (byAcc) return { branch: byAcc, defaultBranch, personalized: byAcc !== defaultBranch, readable };
+  }
+  for (const pk of keys) { if ((__jet_c.p += 976) > __jet_c.next) __jet_c.tick(); {
+    const byPk = tryBranch(routes['pk:' + pk]);
+    if (byPk) return { branch: byPk, defaultBranch, personalized: byPk !== defaultBranch, readable };
+  } }
+  for (const inv of inviteIds) { if ((__jet_c.p += 976) > __jet_c.next) __jet_c.tick(); {
+    const byInv = tryBranch(routes['invite:' + inv]);
+    if (byInv) return { branch: byInv, defaultBranch, personalized: byInv !== defaultBranch, readable };
+  } }
+  if (linkId) {
+    const byLink = tryBranch(routes['link:' + linkId]);
+    if (byLink) return { branch: byLink, defaultBranch, personalized: byLink !== defaultBranch, readable };
+  }
+  if (accountId) {
+    for (const name of Object.keys(branches).sort()) { if ((__jet_c.p += 2224) > __jet_c.next) __jet_c.tick(); {
+      const entry = branches[name];
+      if (entry && entry.policy && entry.policy.kind === 'personal' && entry.policy.owner && entry.policy.owner.accountId === accountId) {
+        const personal = tryBranch(name);
+        if (personal) return { branch: personal, defaultBranch, personalized: personal !== defaultBranch, readable };
+      }
+    } }
+  }
+  return { branch: defaultBranch, defaultBranch, personalized: false, readable };
  } finally { __jet_c.d--; } }
 
 const isPublisher = (ctx, author) => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (ctx.can('publisher', author)); } finally { __jet_c.d--; } };
@@ -4200,9 +4317,16 @@ const signedReleases = {
       events: [{ topic: '$publications.published', payload: { branch, revision, opId: tx.opId } }],
     };
    } finally { __jet_c.d--; } },
-  query(state, input) { if ((__jet_c.p += 8816) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  query(state, input, ctx) { if ((__jet_c.p += 10608) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const cur = normalizeState(state);
     if (input && typeof input === 'object') {
+      if (input.kind === 'canRead') {
+        if (typeof input.branch !== 'string') return { allowed: false, hidden: true };
+        return branchReadAllowed(ctx, cur.branches, input.branch, input.principal);
+      }
+      if (input.kind === 'resolveBranch') {
+        return branchResolveForPrincipal(ctx, cur, input.principal, input.availableBranches);
+      }
       if (input.kind === 'branches') {
         const list = Object.keys(cur.branches).sort().map(name => { if ((__jet_c.p += 1040) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
           const b = cur.branches[name];
