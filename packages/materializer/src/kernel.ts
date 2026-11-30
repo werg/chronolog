@@ -3442,7 +3442,12 @@ export class TopicKernel {
         const match = verifyResultMatchesSeal(res, seal, nextBindingId)
         if (!match.ok) return { kind: 'rejected', code: match.code, detail: `${topic}:${specId}:${match.detail}` }
 
-        // For source-based Lean proofs, verify source -> package build linkage and deployed export name!
+        // Verify eligible verifier attestations (respecting governance: 'sealed' vs 'builders').
+        const eligible = seal.governance === 'sealed' ? new Set(seal.verifierKeys ?? []) : buildersEligible
+        const threshold = seal.governance === 'sealed' ? (seal.threshold ?? 1) : (seal.threshold ?? buildersThreshold)
+
+        // For source-based Lean proofs, verify source -> package build linkage, deployed export
+        // name, AND attested `kind: 'build'` evidence that `binding.derivation` produced `binding.module`!
         if (seal.kind === 'lean-cert') {
           if (binding.derivation === undefined) {
             return { kind: 'rejected', code: 'seal:spec_build_derivation_required', detail: `${topic}:${specId}` }
@@ -3473,6 +3478,37 @@ export class TopicKernel {
           if (res.scope.exportName !== deployedExport) {
             return { kind: 'rejected', code: 'seal:spec_export_mismatch', detail: `${topic}:${specId}` }
           }
+          // Reject if `(binding.derivation, binding.module)` was already refuted in `$builders.challenges`
+          for (const rawCh of Object.values(challengesObj)) {
+            if (rawCh === null || typeof rawCh !== 'object' || Array.isArray(rawCh)) continue
+            const ch = rawCh as Readonly<Record<string, JsonValue>>
+            if (ch.drvRef === binding.derivation && ch.claimedOutput === binding.module && isChallengeRefutingSeal(ch, seal)) {
+              return { kind: 'rejected', code: 'seal:spec_build_claim_refuted', detail: `${topic}:${specId}` }
+            }
+          }
+          // Require `>= threshold` eligible `kind: 'build'` attestations proving `binding.derivation` produced `binding.module`!
+          const buildSigners = new Set<string>()
+          for (const rawAtt of rawAtts) {
+            if (rawAtt === null || typeof rawAtt !== 'object' || Array.isArray(rawAtt)) continue
+            const att = rawAtt as unknown as SignedClaim
+            if (!verifyClaim(att)) continue
+            if (att.payload.kind !== 'build' || att.payload.drvRef !== binding.derivation || att.payload.outputRef !== binding.module) continue
+            if (!eligible.has(att.signer)) continue
+            if (seal.governance !== 'sealed' && Object.hasOwn(distrustedObj, att.signer)) continue
+            const cid = claimId(att)
+            const ch = challengesObj[cid]
+            if (ch !== null && ch !== undefined && typeof ch === 'object' && !Array.isArray(ch)) {
+              if (isChallengeRefutingSeal(ch as Readonly<Record<string, JsonValue>>, seal)) continue
+            }
+            buildSigners.add(att.signer)
+          }
+          if (buildSigners.size < threshold) {
+            return {
+              kind: 'rejected',
+              code: 'seal:spec_build_attestation_unmet',
+              detail: `${topic}:${specId}:need=${String(threshold)}:got=${String(buildSigners.size)}`,
+            }
+          }
         }
 
         // Reject immediately if ANY settled challenge already refuted this exact (drvRef, outputRef)
@@ -3485,9 +3521,6 @@ export class TopicKernel {
           }
         }
 
-        // Verify eligible verifier attestations (respecting governance: 'sealed' vs 'builders').
-        const eligible = seal.governance === 'sealed' ? new Set(seal.verifierKeys ?? []) : buildersEligible
-        const threshold = seal.governance === 'sealed' ? (seal.threshold ?? 1) : (seal.threshold ?? buildersThreshold)
         const signers = new Set<string>()
         for (const rawAtt of rawAtts) {
           if (rawAtt === null || typeof rawAtt !== 'object' || Array.isArray(rawAtt)) continue

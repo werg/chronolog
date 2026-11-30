@@ -1072,4 +1072,102 @@ export default {
     const unblocked = await submitAndOutcome(session, [{ topic: 'shopping', input: { action: 'add', item: 'bread' } }])
     expect(unblocked.outcome).toBe('accepted')
   })
+
+  it('closedImports parity: native jets never bypass closedImports, and transitive package chronolog/* deps replay self-contained', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    // 1. Standard module `chronolog/groups` imports `chronolog/keybox` via ambient imports AND has a
+    //    native jet; when invoked by raw hash with `closedImports: true`, BOTH nativeJets:'on' and
+    //    nativeJets:'off' MUST reject identically (jets must NOT bypass closedImports)!
+    const groupsHash = await cas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/groups']!), [], 'public')
+    const keyboxHash = await cas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/keybox']!), [], 'public')
+    const baseInv = {
+      imports: { 'chronolog/groups': `cas:sha256-${groupsHash}`, 'chronolog/keybox': `cas:sha256-${keyboxHash}` },
+      builtins: { 'chronolog:cas': 'cas@1' },
+      moduleSpecifier: `cas:sha256-${groupsHash}`,
+      exportName: 'keyGroups',
+      closedImports: true,
+      method: 'query' as const,
+      logId: '0'.repeat(64),
+      state: { groups: {} },
+      payload: null,
+      executionState: null,
+      publicOnly: true,
+      topics: {},
+      cas,
+      casPartition: 'public' as const,
+      readOnly: true,
+      maxMemoryBytes: 8 * 1024 * 1024,
+      maxFuel: 100_000,
+    }
+    const sbJetsOn = new QuickJsSandbox({ nativeJets: 'on' })
+    const sbJetsOff = new QuickJsSandbox({ nativeJets: 'off' })
+    try {
+      const rOn = await sbJetsOn.invoke(baseInv)
+      const rOff = await sbJetsOff.invoke(baseInv)
+      expect(rOn.ok).toBe(false)
+      expect(rOff.ok).toBe(false)
+      if (!rOn.ok && !rOff.ok) expect(rOn.code).toBe(rOff.code)
+    } finally {
+      sbJetsOn.dispose()
+      sbJetsOff.dispose()
+    }
+
+    // 2. Transitive package dependency importing `chronolog/reducer` replays deterministically in a
+    //    brand-new empty CAS populated ONLY from `collectSubgraph([verified.drvHash, verified.outputHash])`!
+    const helperPkg = await putPackageDag(cas, {
+      name: 'helper-using-std',
+      files: {
+        'index.js': utf8(`
+import { defineReducer } from 'chronolog/reducer';
+export function makeCounter() {
+  return defineReducer({
+    initialState: 0,
+    actions: {
+      inc(state, payload) {
+        const d = typeof payload?.d === 'number' ? Math.trunc(payload.d) : 1;
+        return { ok: true, state: (typeof state === 'number' ? state : 0) + d };
+      },
+    },
+  });
+}
+`),
+      },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+    const appPkg = await putPackageDag(cas, {
+      name: 'app-using-helper',
+      files: {
+        'index.js': utf8(`import { makeCounter } from 'helper';\nexport default makeCounter();\n`),
+      },
+      exports: { '.': 'index.js' },
+      dependencies: { helper: helperPkg.ref },
+      builtins: [],
+    })
+    const verified = await verifyReducerPackage({
+      cas,
+      targetRef: appPkg.ref,
+      seeds: [1],
+      runsPerSeed: 4,
+      maxSteps: 4,
+    })
+    expect(verified.result.verdict).toBe('passed-bounded')
+
+    const freshCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const sub = await cas.collectSubgraph([verified.drvHash, verified.outputHash])
+    for (const n of sub) await freshCas.putRaw(n.hash, n.bytes, n.partition)
+
+    const { evaluateDerivation } = await import('@chronolog/materializer')
+    const replaySb = new QuickJsSandbox()
+    try {
+      const replayed = await evaluateDerivation({
+        drvRefOrHash: verified.drvRef,
+        cas: freshCas,
+        sandbox: replaySb,
+      })
+      expect(replayed.outputRef).toBe(verified.outputRef)
+    } finally {
+      replaySb.dispose()
+    }
+  })
 })

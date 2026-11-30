@@ -4080,7 +4080,7 @@ return { verifiedMounts };
   },
   "chronolog/builders": {
     spec: "chronolog/builders",
-    ref: "cas:sha256-5d40d5565c1621dc1828b14c2aca0912d37611f55714d36aedee439d9a614101",
+    ref: "cas:sha256-2b3c618e6372330efe6226c5d3e3b9d4326675fc9c728cba81d82a84ae416601",
     imports: ["chronolog:crypto","chronolog:cas"],
     exports: ["attestedBuilders","attestedReducers"],
     instantiate(__jet_rt, __jet_c) {
@@ -4523,12 +4523,16 @@ function tryResolve(next, events, id, tx, ctx) { if ((__jet_c.p += 11088) > __je
   next.challenges = { ...next.challenges, [id]: done };
   for (const s of sanctioned) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); sanction(next, events, s.signer, s.reason, done, tx); }
   events.push({ topic: '$builders.resolved', payload: { challenge: id, status: done.status, output: resolved } });
-  // Bound retained history: drop the oldest resolved challenges, NEVER evicting active refutations!
+  // Bound retained history: drop the oldest resolved challenges, NEVER evicting any challenge
+  // covering an active verification whose current OR prior round was refuted (a later mutable
+  // claim-upheld or unrelated fault must not cause eviction of an earlier pinned-verifier freeze!).
   const pinnedActive = activeVerificationKeys(ctx);
-  const evictableIds = Object.keys(next.challenges).filter(k => { if ((__jet_c.p += 1808) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const evictableIds = Object.keys(next.challenges).filter(k => { if ((__jet_c.p += 2512) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const ch = next.challenges[k];
     if (ch.status === 'open') return false;
-    if ((ch.status === 'claim-refuted' || ch.status === 'both-refuted') && pinnedActive.has(ch.drvRef + '\0' + ch.claimedOutput)) return false;
+    const hasRefutation = ch.status === 'claim-refuted' || ch.status === 'both-refuted' ||
+      (Array.isArray(ch.rounds) && ch.rounds.some(r => { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (r && (r.status === 'claim-refuted' || r.status === 'both-refuted')); } finally { __jet_c.d--; } }));
+    if (hasRefutation && pinnedActive.has(ch.drvRef + '\0' + ch.claimedOutput)) return false;
     return true;
    } finally { __jet_c.d--; } }).sort((a, b) => { if ((__jet_c.p += 944) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (next.challenges[a].resolvedAtMs - next.challenges[b].resolvedAtMs || (a < b ? -1 : 1)); } finally { __jet_c.d--; } });
   if (evictableIds.length > MAX_RESOLVED) {

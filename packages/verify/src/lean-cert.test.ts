@@ -17,6 +17,7 @@ import {
   effectiveBindingIdentity,
   evaluateDerivation,
   QuickJsSandbox,
+  saltDerivationInput,
 } from '@chronolog/materializer'
 import { createApplicationSession, createLogGenesis, openApplicationDevice, type ApplicationSession } from '@chronolog/peer-session'
 import {
@@ -433,11 +434,23 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
       outputRef: evalRes1.outputRef,
       runtime: 'nanoda-lean4/0.4.33-wasi',
     }, prover.identity.publicKey, prover.identity.privateKey)
+    const buildClaim1 = await signClaim({
+      kind: 'build',
+      drvRef: buildDrv1.ref,
+      outputRef: pkg1.ref,
+      runtime: 'esbuild-wasm/0.28.2',
+    }, prover.identity.publicKey, prover.identity.privateKey)
     const claim2 = await signClaim({
       kind: 'verify',
       drvRef: verifyDrv2.ref,
       outputRef: evalRes2.outputRef,
       runtime: 'nanoda-lean4/0.4.33-wasi',
+    }, prover.identity.publicKey, prover.identity.privateKey)
+    const buildClaim2 = await signClaim({
+      kind: 'build',
+      drvRef: buildDrv2.ref,
+      outputRef: pkg2.ref,
+      runtime: 'esbuild-wasm/0.28.2',
     }, prover.identity.publicKey, prover.identity.privateKey)
 
     const allNodes = await cas.collectSubgraph([
@@ -467,7 +480,9 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     }])
     expect(attach.outcome).toBe('accepted')
 
-    const sealOk = await submitAndOutcome(session, [{
+    // 4b. Installing a lean-cert seal WITHOUT a `kind: 'build'` attestation proving `buildDrv1`
+    //     actually produced `pkg1` MUST reject (`seal:spec_build_attestation_unmet`)!
+    const missingBuildClaim = await submitAndOutcome(session, [{
       topic: '$seals',
       input: {
         action: 'sealSpec',
@@ -486,9 +501,31 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
         attestations: [claim1 as unknown as JsonValue],
       },
     }])
+    expect(missingBuildClaim.outcome).toBe('rejected')
+    expect(missingBuildClaim.rejectionCode).toBe('seal:spec_build_attestation_unmet')
+
+    const sealOk = await submitAndOutcome(session, [{
+      topic: '$seals',
+      input: {
+        action: 'sealSpec',
+        topic: 'ledger',
+        specId: 'lean-core',
+        kind: 'lean-cert',
+        specRef: ext1.contractRef,
+        engineRef: NANODA_VERIFIER_REF,
+        buildEngineRef: BUILD_ENGINE_REF,
+        obligations: ['Chronolog.Verified.ledger.noOverdraft'],
+        requireVerifiable: true,
+        governance: 'sealed',
+        onRefuted: 'freeze',
+        verifierKeys: [prover.identity.publicKey],
+        threshold: 1,
+        attestations: [claim1 as unknown as JsonValue, buildClaim1 as unknown as JsonValue],
+      },
+    }])
     expect(sealOk.outcome).toBe('accepted')
 
-    // 5. Genuine source revision v1 -> v2 with a fresh certificate for the SAME contract SUCCEEDS under the immutable seal!
+    // 5. Genuine source revision v1 -> v2 with fresh verify + build attestations for the SAME contract SUCCEEDS under the immutable seal!
     const upgradeV2 = await submitAndOutcome(session, [{
       topic: '$reducers',
       input: {
@@ -501,7 +538,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
             verifications: { 'lean-core': { drvRef: verifyDrv2.ref, outputRef: evalRes2.outputRef } },
           },
         },
-        attestations: [claim2 as unknown as JsonValue],
+        attestations: [claim2 as unknown as JsonValue, buildClaim2 as unknown as JsonValue],
       },
     }])
     expect(upgradeV2.outcome).toBe('accepted')
@@ -519,12 +556,79 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
             verifications: { 'lean-core': { drvRef: verifyDrv2.ref, outputRef: evalRes2.outputRef } },
           },
         },
-        attestations: [claim2 as unknown as JsonValue],
+        attestations: [claim2 as unknown as JsonValue, buildClaim2 as unknown as JsonValue],
       },
     }])
     expect(badExport.outcome).toBe('rejected')
     expect(badExport.rejectionCode).toBe('seal:spec_binding_mismatch')
   }, 90_000)
+
+  it('enforces NANODA_WASM_SHA256 at runtime and supports salted private Lean inputs without leaking raw certRef or private blobs', async () => {
+    const ledgerExportV1 = await readFile(resolve(repoRoot, 'specs/lean/ledger-v1.export'))
+    const precompiled = await loadCompiledNanodaKernel()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+
+    // 1. Tampered wasmBytes MUST be rejected at runtime with NANODA_WASM_DIGEST_MISMATCH!
+    await expect(runNanodaKernelWasi({
+      cas,
+      leanExportBytes: ledgerExportV1,
+      requiredTheorems: ['Chronolog.Verified.ledger.noOverdraft'],
+      wasmBytes: new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+    })).rejects.toThrow(/NANODA_WASM_DIGEST_MISMATCH/u)
+
+    // 2. Store src + cert ONLY in the `'private'` partition, salt both inputs in a `'public'`
+    //    derivation, and re-verify via `evaluateDerivation(..., { partition: 'public', saltKeys })`!
+    const srcTreePriv = await putTreeDag(cas, { 'ledger.ts': VERIFIED_LEDGER_TS }, 'private')
+    const { extracted, certRef: certRefPriv } = await buildProofCertBundle({
+      cas,
+      srcRef: srcTreePriv.ref,
+      entrySource: VERIFIED_LEDGER_TS,
+      exportName: 'ledger',
+      leanExportBytes: ledgerExportV1,
+      theorems: ['Chronolog.Verified.ledger.noOverdraft'],
+      partition: 'private',
+    })
+    const epochKey = new Uint8Array(32).fill(0x42)
+    const saltedSrc = await saltDerivationInput('src', srcTreePriv.ref, { group: 'default', epoch: 0, epochKey })
+    const saltedCert = await saltDerivationInput('cert', certRefPriv, { group: 'default', epoch: 0, epochKey })
+
+    const drvPub = await putDerivationNode(cas, {
+      format: 'chronolog-drv/v2',
+      profile: 'wasi-cas-v1',
+      fn: NANODA_VERIFIER_REF,
+      inputs: [saltedCert, saltedSrc],
+      params: {
+        entryPath: 'ledger.ts',
+        exportName: 'ledger',
+        contractHash: extracted.contractHash,
+        theorems: ['Chronolog.Verified.ledger.noOverdraft'],
+      },
+      limits: { maxMemoryBytes: DEFAULT_NANODA_MAX_MEMORY_BYTES, maxFuel: DEFAULT_NANODA_MAX_FUEL },
+      verifiable: true,
+    }, 'public')
+
+    const sandbox = new QuickJsSandbox()
+    try {
+      const ev = await evaluateDerivation({
+        drvRefOrHash: drvPub.ref,
+        cas,
+        sandbox,
+        partition: 'public',
+        saltKeys: (group, epoch) => (group === 'default' && epoch === 0 ? epochKey : undefined),
+        wasiRunners: { [NANODA_VERIFIER_REF]: createLeanCertDerivationRunner({ precompiledKernel: precompiled }) },
+      })
+      const pubRes = decodeVerifyResultNode((await cas.get(ev.outputHash, 'public'))!.bytes)
+      expect(pubRes.verdict).toBe('proved')
+      expect(pubRes.targetRef).toBe(`salted:sha256-${saltedSrc.salted}`)
+      expect(pubRes.specRef).toBe(`salted:sha256-${saltedCert.salted}`)
+      expect(pubRes.scope.certRef).toBe(`salted:sha256-${saltedCert.salted}`)
+      // Private contract bytes & cert MUST NOT leak into public partition!
+      expect(await cas.get(certRefPriv.slice('cas:sha256-'.length), 'public')).toBeNull()
+      expect(await cas.get(extracted.contractRef.slice('cas:sha256-'.length), 'public')).toBeNull()
+    } finally {
+      sandbox.dispose()
+    }
+  }, 60_000)
 
   it('createWasiCasRunner enforces maxMemoryBytes on static precompiled instrumented WebAssembly.Module', async () => {
     const minimalWasm = new Uint8Array([

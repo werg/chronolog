@@ -308,9 +308,10 @@ export async function verifyReducerPackage(
 
   const harnessEntry = expectedPropHarnessEntry(options.suiteRef !== undefined)
 
-  // Collect any standard `chronolog/*` modules transitively referenced by target/suite packages
-  // and link them into `harnessPkg.dependencies` so `cas.collectSubgraph([drvHash])` is 100%
-  // self-contained on independent replay in any fresh CAS!
+  // Recursively traverse target/suite packages AND all of their package dependencies to collect
+  // every transitively referenced `chronolog/*` standard module and link them into
+  // `harnessPkg.dependencies` so `cas.collectSubgraph([drvHash])` is 100% self-contained and
+  // version-pinned across Chronolog upgrades!
   const referencedStdDeps: Record<string, string> = {}
   const stdRefRe = /['"](chronolog\/[a-z0-9/_-]+)['"]/gu
   const scanQueue: string[] = []
@@ -326,8 +327,12 @@ export async function verifyReducerPackage(
       }
     }
   }
-  const pkgRefsToScan = options.suiteRef === undefined ? [options.targetRef] : [options.targetRef, options.suiteRef]
-  for (const pkgRef of pkgRefsToScan) {
+  const pkgQueue: string[] = options.suiteRef === undefined ? [options.targetRef] : [options.targetRef, options.suiteRef]
+  const visitedPkgs = new Set<string>()
+  while (pkgQueue.length > 0) {
+    const pkgRef = pkgQueue.shift()!
+    if (visitedPkgs.has(pkgRef)) continue
+    visitedPkgs.add(pkgRef)
     const node = await options.cas.get(parseCasRef(pkgRef), partition)
     if (node === null) continue
     try {
@@ -335,6 +340,9 @@ export async function verifyReducerPackage(
       for (const fileRef of Object.values(pkg.files)) {
         const bytes = await readBlobDag(options.cas, parseCasRef(fileRef), partition)
         if (bytes !== null) enqueueStdRefs(new TextDecoder().decode(bytes))
+      }
+      for (const depRef of Object.values(pkg.dependencies)) {
+        if (!visitedPkgs.has(depRef)) pkgQueue.push(depRef)
       }
     } catch { /* non-package node */ }
   }

@@ -66,7 +66,10 @@ export const DEFAULT_NANODA_MAX_MEMORY_BYTES = 64 * 1024 * 1024
 let cachedNanodaBytes: Uint8Array | null = null
 let cachedNanodaCompiled: WebAssembly.Module | null = null
 
-/** Lazily load the bundled real Rust `nanoda_lib` WASI dependent-type kernel bytes (Node.js). */
+/**
+ * Lazily load and SHA-256 verify the bundled real Rust `nanoda_lib` WASI dependent-type kernel
+ * bytes against `NANODA_WASM_SHA256` (Node.js).
+ */
 export async function loadNanodaWasmBytes(): Promise<Uint8Array> {
   if (cachedNanodaBytes !== null) return cachedNanodaBytes
   const [fsMod, pathMod, urlMod] = await Promise.all([
@@ -76,7 +79,12 @@ export async function loadNanodaWasmBytes(): Promise<Uint8Array> {
   ])
   const here = pathMod.dirname(urlMod.fileURLToPath(import.meta.url))
   const wasmPath = pathMod.resolve(here, '../wasm/nanoda-lean4.wasm')
-  cachedNanodaBytes = new Uint8Array(await fsMod.readFile(wasmPath))
+  const bytes = new Uint8Array(await fsMod.readFile(wasmPath))
+  const actualSha = bytesToHex(sha256Sync(bytes))
+  if (actualSha !== NANODA_WASM_SHA256) {
+    throw new Error(`NANODA_WASM_DIGEST_MISMATCH:expected=${NANODA_WASM_SHA256}:got=${actualSha}`)
+  }
+  cachedNanodaBytes = bytes
   return cachedNanodaBytes
 }
 
@@ -206,7 +214,12 @@ export async function runNanodaKernelWasi(options: {
   readonly partition?: CasPartition
   readonly maxFuel?: number
   readonly maxMemoryBytes?: number
-  /** Precompiled instrumented `WebAssembly.Module` (required on Cloudflare Workers / browsers; avoids any `node:fs` access). */
+  /**
+   * Precompiled instrumented `WebAssembly.Module` (required on Cloudflare Workers / browsers;
+   * avoids any `node:fs` access). Note: WebAssembly JS APIs cannot extract raw bytes from an
+   * opaque `WebAssembly.Module`, so callers on static hosts must supply the exact module
+   * compiled from `nanoda-lean4.wasm` (`NANODA_WASM_SHA256`).
+   */
   readonly precompiledKernel?: WebAssembly.Module
   readonly wasmBytes?: Uint8Array
 }): Promise<{ readonly verdict: NanodaKernelVerdict; readonly outputRef: string; readonly drvRef: string }> {
@@ -233,6 +246,10 @@ export async function runNanodaKernelWasi(options: {
     precompiled = options.precompiledKernel
   } else {
     const wasmBytes = options.wasmBytes ?? await loadNanodaWasmBytes()
+    const actualSha = bytesToHex(sha256Sync(wasmBytes))
+    if (actualSha !== NANODA_WASM_SHA256) {
+      throw new Error(`NANODA_WASM_DIGEST_MISMATCH:expected=${NANODA_WASM_SHA256}:got=${actualSha}`)
+    }
     const wasmHash = await options.cas.put(wasmBytes, [], partition)
     wasmRef = casRef(wasmHash)
     precompiled = options.precompiledKernel ?? await loadCompiledNanodaKernel()
@@ -290,48 +307,86 @@ export interface VerifyLeanCertOptions {
   readonly buildEngineRef?: string
   readonly bindingIdentity?: string | null
   readonly partition?: CasPartition
+  /** Partition to read `cert`/`src` inputs from (defaults to `partition`; `'any'` for salted private inputs). */
+  readonly inputPartition?: CasPartition | 'any'
+  /** True when evaluating salted private inputs (keeps intermediate Lean artifacts out of public CAS). */
+  readonly salted?: boolean
   readonly maxFuel?: number
   readonly maxMemoryBytes?: number
-  /** Optional precompiled instrumented WASI kernel module (required on Cloudflare Workers / workerd). */
+  /**
+   * Optional precompiled instrumented WASI kernel module (required on Cloudflare Workers / workerd).
+   * Note: JS cannot hash an opaque `WebAssembly.Module`; callers on static hosts must supply the
+   * exact module compiled from `nanoda-lean4.wasm` (`NANODA_WASM_SHA256`).
+   */
   readonly precompiledKernel?: WebAssembly.Module
 }
 
+async function readCasInPartition(
+  cas: ContentAddressedStore,
+  hash: string,
+  inputPartition: CasPartition | 'any',
+): Promise<Uint8Array | null> {
+  if (inputPartition === 'any') {
+    const priv = await cas.get(hash, 'private')
+    if (priv !== null) return priv.bytes
+    const pub = await cas.get(hash, 'public')
+    return pub?.bytes ?? null
+  }
+  return (await cas.get(hash, inputPartition))?.bytes ?? null
+}
+
+async function readBlobInPartition(
+  cas: ContentAddressedStore,
+  hash: string,
+  inputPartition: CasPartition | 'any',
+): Promise<Uint8Array | null> {
+  if (inputPartition === 'any') {
+    const priv = await readBlobDag(cas, hash, 'private')
+    if (priv !== null) return priv
+    return readBlobDag(cas, hash, 'public')
+  }
+  return readBlobDag(cas, hash, inputPartition)
+}
+
 /**
- * Full Stage A + Stage B Lean 4 proof-certificate verifier.
+ * Full Stage A + Stage B hash-bound Lean 4 proof-certificate verifier.
  *
  * Stage A re-extracts `contractHash` and `bodyLeanSource` from the pinned `srcRef` and verifies
  * exact match against the certificate.
  * Stage B ALWAYS executes the real Rust `nanoda_lib` Lean 4 dependent-type kernel (`nanoda-lean4.wasm`)
- * inside Chronolog's fuel-metered `wasi-cas-v1` sandbox on `cert.leanExportRef`!
- * Never reports `'proved'` without genuine dependent-type kernel verification.
+ * inside Chronolog's fuel-metered `wasi-cas-v1` sandbox on `cert.leanExportRef`, verifying both
+ * every required theorem under `Chronolog.Verified.<exportName>.*` and `BIND_CONST` equality of
+ * `contractHash` and `bodyHash`. (Note: semantic correspondence between JS body and Lean model is
+ * audited by the verifier quorum unless a verified translator is pinned as `translatorRef`.)
  */
 export async function verifyLeanCertificate(options: VerifyLeanCertOptions): Promise<{
   readonly result: VerifyResultNode
   readonly cert: ChronologProofCertNode
 }> {
   const partition = options.partition ?? 'public'
+  const inputPartition: CasPartition | 'any' = options.inputPartition ?? partition
+  const workPartition: CasPartition = options.salted === true ? 'private' : partition
   const allowedAxioms = [...new Set(options.allowedAxioms ?? DEFAULT_ALLOWED_LEAN_AXIOMS)].sort()
   const requiredTheorems = [...new Set(options.requiredTheorems)].sort()
-  const certBytes = (await options.cas.get(parseCasRef(options.certRef), partition))?.bytes
-  if (certBytes === undefined) throw new Error(`LEAN_CERT_MISSING:${options.certRef}`)
+  const certBytes = await readCasInPartition(options.cas, parseCasRef(options.certRef), inputPartition)
+  if (certBytes === null) throw new Error(`LEAN_CERT_MISSING:${options.certRef}`)
   const cert = decodeProofCertNode(certBytes)
 
   // Stage A: Re-extract contractHash + bodyHash from the pinned source tree for `exportName`.
-  const srcNode = await options.cas.get(parseCasRef(options.srcRef), partition)
-  if (srcNode === null) throw new Error(`LEAN_SRC_MISSING:${options.srcRef}`)
-  const srcTree = decodeTreeNode(srcNode.bytes)
+  const srcBytes = await readCasInPartition(options.cas, parseCasRef(options.srcRef), inputPartition)
+  if (srcBytes === null) throw new Error(`LEAN_SRC_MISSING:${options.srcRef}`)
+  const srcTree = decodeTreeNode(srcBytes)
   const fileRef = srcTree.entries[options.entryPath]
   if (fileRef === undefined) throw new Error(`LEAN_ENTRY_MISSING:${options.entryPath}`)
-  const fileBytes = await readBlobDag(options.cas, parseCasRef(fileRef), partition)
+  const fileBytes = await readBlobInPartition(options.cas, parseCasRef(fileRef), inputPartition)
   if (fileBytes === null) throw new Error(`LEAN_ENTRY_BYTES_MISSING:${options.entryPath}`)
   const extracted = extractLemmaScriptArtifacts(new TextDecoder().decode(fileBytes), options.exportName)
 
-  const bodyLeanBytes = await readBlobDag(options.cas, parseCasRef(cert.bodyLeanRef), partition)
-  const exportBytes = await readBlobDag(options.cas, parseCasRef(cert.leanExportRef), partition)
+  const bodyLeanBytes = await readBlobInPartition(options.cas, parseCasRef(cert.bodyLeanRef), inputPartition)
+  const exportBytes = await readBlobInPartition(options.cas, parseCasRef(cert.leanExportRef), inputPartition)
 
-  // Store the immutable contract descriptor in CAS so `result.specRef` pins the contract
-  // (allowing legitimate source revisions that preserve the contract to satisfy an existing seal!).
-  await options.cas.put(extracted.contractBytes, [], partition)
+  // Store the immutable contract descriptor in CAS (never write private salted contracts to public CAS!).
+  await options.cas.put(extracted.contractBytes, [], workPartition)
 
   const safeSymbol = options.exportName.replace(/[^A-Za-z0-9_]/gu, '_')
   const expectedNsPrefix = `Chronolog.Verified.${safeSymbol}.`
@@ -376,7 +431,7 @@ export async function verifyLeanCertificate(options: VerifyLeanCertOptions): Pro
         [`${expectedNsPrefix}contractHash`]: extracted.contractHash,
         [`${expectedNsPrefix}bodyHash`]: extracted.bodyHash,
       },
-      partition,
+      partition: workPartition,
       ...(options.maxFuel === undefined ? {} : { maxFuel: options.maxFuel }),
       ...(options.maxMemoryBytes === undefined ? {} : { maxMemoryBytes: options.maxMemoryBytes }),
       ...(options.precompiledKernel === undefined ? {} : { precompiledKernel: options.precompiledKernel }),
@@ -508,6 +563,10 @@ export function createLeanCertDerivationRunner(options: {
       ? (params.axioms as unknown[]).filter((x): x is string => typeof x === 'string')
       : undefined
 
+    const srcSalted = isSaltedDerivationInput(srcInput)
+    const certSalted = isSaltedDerivationInput(certInput)
+    const anySalted = srcSalted || certSalted
+
     const { result } = await verifyLeanCertificate({
       cas,
       certRef: inputs.cert,
@@ -520,17 +579,23 @@ export function createLeanCertDerivationRunner(options: {
       ...(typeof params.buildEngineRef === 'string' ? { buildEngineRef: params.buildEngineRef } : {}),
       bindingIdentity: typeof params.bindingIdentity === 'string' ? params.bindingIdentity : null,
       partition,
+      inputPartition: anySalted ? 'any' : partition,
+      salted: anySalted,
       maxFuel: drv.limits.maxFuel,
       maxMemoryBytes: drv.limits.maxMemoryBytes,
       ...(options.precompiledKernel === undefined ? {} : { precompiledKernel: options.precompiledKernel }),
     })
 
-    const publicTargetRef = isSaltedDerivationInput(srcInput) ? `salted:sha256-${srcInput.salted}` : result.targetRef
-    const publicSpecRef = isSaltedDerivationInput(certInput) ? `salted:sha256-${certInput.salted}` : result.specRef
+    const publicTargetRef = srcSalted ? `salted:sha256-${srcInput.salted}` : result.targetRef
+    const publicSpecRef = certSalted ? `salted:sha256-${certInput.salted}` : result.specRef
+    const sanitizedScope = certSalted
+      ? { ...result.scope, certRef: `salted:sha256-${certInput.salted}` }
+      : result.scope
     const sanitized: VerifyResultNode = {
       ...result,
       targetRef: publicTargetRef,
       specRef: publicSpecRef,
+      scope: sanitizedScope,
       counterexampleRef: null,
     }
     const stored = await putVerifyResultNode(cas, sanitized, partition)

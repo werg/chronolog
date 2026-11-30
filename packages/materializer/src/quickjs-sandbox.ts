@@ -1013,6 +1013,8 @@ export class QuickJsSandbox {
   }
 
   #jetFor(input: ReducerInvocationInput): StdJet | null {
+    // Closed-import bindings forbid ambient `$reducers.imports` fallback; never bypass via jets!
+    if (input.closedImports === true) return null
     return selectJet(input.imports, input.builtins, input.moduleSpecifier, input.exportName, input.cas, input.casPartition === 'public' ? 'public' : 'any', JET_BUILTIN_IDS)
   }
 
@@ -1589,6 +1591,7 @@ export class QuickJsSandbox {
               topicBindings: mountedReducers.topics,
               moduleSpecifier: binding.module,
               exportName: binding.export ?? 'default',
+              ...(binding.closedImports === true ? { closedImports: true } : {}),
               method: 'query',
               logId: mounted.logId,
               state: targetState,

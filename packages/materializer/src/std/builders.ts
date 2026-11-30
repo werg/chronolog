@@ -242,12 +242,16 @@ function tryResolve(next, events, id, tx, ctx) {
   next.challenges = { ...next.challenges, [id]: done };
   for (const s of sanctioned) sanction(next, events, s.signer, s.reason, done, tx);
   events.push({ topic: '$builders.resolved', payload: { challenge: id, status: done.status, output: resolved } });
-  // Bound retained history: drop the oldest resolved challenges, NEVER evicting active refutations!
+  // Bound retained history: drop the oldest resolved challenges, NEVER evicting any challenge
+  // covering an active verification whose current OR prior round was refuted (a later mutable
+  // claim-upheld or unrelated fault must not cause eviction of an earlier pinned-verifier freeze!).
   const pinnedActive = activeVerificationKeys(ctx);
   const evictableIds = Object.keys(next.challenges).filter(k => {
     const ch = next.challenges[k];
     if (ch.status === 'open') return false;
-    if ((ch.status === 'claim-refuted' || ch.status === 'both-refuted') && pinnedActive.has(ch.drvRef + '\\0' + ch.claimedOutput)) return false;
+    const hasRefutation = ch.status === 'claim-refuted' || ch.status === 'both-refuted' ||
+      (Array.isArray(ch.rounds) && ch.rounds.some(r => r && (r.status === 'claim-refuted' || r.status === 'both-refuted')));
+    if (hasRefutation && pinnedActive.has(ch.drvRef + '\\0' + ch.claimedOutput)) return false;
     return true;
   }).sort((a, b) => next.challenges[a].resolvedAtMs - next.challenges[b].resolvedAtMs || (a < b ? -1 : 1));
   if (evictableIds.length > MAX_RESOLVED) {
