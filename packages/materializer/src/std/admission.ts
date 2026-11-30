@@ -802,7 +802,7 @@ function defaultAuthorizeOp(canFn, state, tx) {
       continue;
     }
     if (topic === '$publications') {
-      if (!canFn('publisher', actor, { atMs }) && !canFn('administrator', actor, { atMs })) {
+      if (!canFn('publisher', actor, { atMs }) && !canFn('administrator', actor, { atMs }) && !canFn('writer', actor, { atMs })) {
         return { ok: false, code: 'publisher_required' };
       }
       continue;

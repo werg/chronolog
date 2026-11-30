@@ -103,11 +103,12 @@ describe('chronolog/source (SQL repository)', () => {
     await other.mergeFacts(await admin.exportFacts())
     for (const session of [admin, other]) {
       // `theirs` (t=4000) orders first and takes main; `mine` (t=5000) did not expect it and is kept aside.
+      const expectedConflict = `refs/conflicts/main/${minePush.id.slice(0, 12)}`
       expect((await query(session, { kind: 'resolve', ref: 'main' })).sha).toBe(theirs.sha)
-      expect((await query(session, { kind: 'refs', prefix: 'refs/conflicts/' })).refs).toEqual([{ name: `refs/conflicts/${minePush.id}`, sha: mine.sha }])
+      expect((await query(session, { kind: 'refs', prefix: 'refs/conflicts/' })).refs).toEqual([{ name: expectedConflict, sha: mine.sha, opId: minePush.id }])
       expect((await query(session, { kind: 'has', shas: [mine.sha, theirs.sha] })).present).toEqual([mine.sha, theirs.sha])
       expect(await query(session, { kind: 'request', author: admin.identity.publicKey, operationId: 'mine' }))
-        .toMatchObject({ outcome: 'conflict', conflictRef: `refs/conflicts/${minePush.id}` })
+        .toMatchObject({ outcome: 'conflict', conflictRef: expectedConflict })
     }
 
     // A fast-forward of the moved tip still applies without force.
@@ -148,5 +149,86 @@ describe('chronolog/source (SQL repository)', () => {
     expect(await mirror('git@github.com:o/r.git')).toBe('accepted')
     expect(await mirror('https://github.com/o/r.git')).toBe('accepted')
     expect((await query(admin, { kind: 'summary' })).mirror).toEqual({ url: 'https://github.com/o/r.git' })
+  })
+
+  it('stores annotated tags verbatim, enforces force-with-lease cas, and enforces $publications branch write ACLs', async () => {
+    const { admin, writer } = await repo()
+    const c1 = commit([], 1_700_000_000, 'Initial\n')
+    const c2 = commit([c1.sha], 1_700_000_060, 'Second\n')
+    const c3 = commit([c1.sha], 1_700_000_120, 'Alt\n')
+    expect((await push(admin, 'p1', 1_000n, { ref: 'refs/heads/main', expectedOldSha: null, newSha: c1.sha, commits: [c1.item] })).outcome).toBe('accepted')
+    expect((await push(admin, 'p2', 2_000n, { ref: 'refs/heads/main', expectedOldSha: c1.sha, newSha: c2.sha, commits: [c2.item] })).outcome).toBe('accepted')
+
+    // Force-with-lease (`force: true, cas: true`) refuses a stale expectedOldSha, accepts matching one.
+    const staleCas = await push(admin, 'cas-stale', 3_000n, { ref: 'refs/heads/main', expectedOldSha: c1.sha, newSha: c3.sha, force: true, cas: true, commits: [c3.item] })
+    expect(staleCas.outcome).toBe('rejected')
+    expect(staleCas.rejectionCode).toBe('non_fast_forward')
+    const okCas = await push(admin, 'cas-ok', 4_000n, { ref: 'refs/heads/main', expectedOldSha: c2.sha, newSha: c3.sha, force: true, cas: true, commits: [c3.item] })
+    expect(okCas.outcome).toBe('accepted')
+    expect((await query(admin, { kind: 'resolve', ref: 'main' })).sha).toBe(c3.sha)
+
+    // Annotated tag stored verbatim and peeled for log.
+    const tagRaw = new TextEncoder().encode(`object ${c3.sha}\ntype commit\ntag v1.0\ntagger Dev <dev@example.com> 1700000150 +0000\n\nRelease 1.0\n`)
+    const tagSha = sha1Hex(new Uint8Array([...new TextEncoder().encode(`tag ${tagRaw.byteLength}\0`), ...tagRaw]))
+    const tagPush = await push(admin, 'tag-v1', 5_000n, { ref: 'refs/tags/v1.0', expectedOldSha: null, newSha: tagSha, tags: [{ sha: tagSha, raw: b64(tagRaw) }] })
+    expect(tagPush.outcome).toBe('accepted')
+    expect((await query(admin, { kind: 'resolve', ref: 'refs/tags/v1.0' })).sha).toBe(tagSha)
+    expect((await query(admin, { kind: 'resolve', ref: 'refs/tags/v1.0', peel: true })).sha).toBe(c3.sha)
+    expect((await query(admin, { kind: 'tags', shas: [tagSha] })).tags[0]).toMatchObject({ sha: tagSha, targetSha: c3.sha, targetType: 'commit' })
+    expect((await query(admin, { kind: 'log', ref: 'v1.0' })).head).toBe(c3.sha)
+
+    // Branch-scoped write ACL via $publications: writer is NOT a global publisher, but gets write access to personal branch `bob`.
+    const cfg = await (await admin.submit({
+      operationId: 'cfg-bob',
+      authorTimestampMs: 6_000n,
+      visibility: 'public',
+      updates: [{
+        topic: '$publications',
+        input: {
+          action: 'configureBranch',
+          branch: 'bob',
+          policy: { kind: 'personal', owner: { publicKey: writer.identity.publicKey }, write: { mode: 'restricted', keys: [writer.identity.publicKey] }, read: { mode: 'restricted', keys: [writer.identity.publicKey] } },
+        },
+      }],
+    })).materialized()
+    expect(cfg.outcome).toBe('accepted')
+    await writer.mergeFacts(await admin.exportFacts())
+
+    const bobCommit = commit([c3.sha], 1_700_000_200, 'Bob personal view\n')
+    expect((await push(writer, 'bob-main-denied', 7_000n, { ref: 'refs/heads/main', expectedOldSha: c3.sha, newSha: bobCommit.sha, commits: [bobCommit.item] })).rejectionCode).toBe('publisher_required')
+    expect((await push(writer, 'bob-ok', 8_000n, { ref: 'refs/heads/bob', expectedOldSha: null, newSha: bobCommit.sha, commits: [bobCommit.item] })).outcome).toBe('accepted')
+
+    // Writer can publish to `bob`, cannot publish to `main`, and reserved paths (`_tendril/...`, `~x/...`) are rejected.
+    const pubBob = await (await writer.submit({
+      operationId: 'pub-bob',
+      authorTimestampMs: 9_000n,
+      visibility: 'public',
+      updates: [{ topic: '$publications', input: { action: 'publish', branch: 'bob', entry: 'index.html', files: [{ path: 'index.html', hash: hex64(99), size: 12, type: 'text/html' }] } }],
+    })).materialized()
+    expect(pubBob.outcome).toBe('accepted')
+    const pubMainDenied = await (await writer.submit({
+      operationId: 'pub-main-denied',
+      authorTimestampMs: 10_000n,
+      visibility: 'public',
+      updates: [{ topic: '$publications', input: { action: 'publish', branch: 'main', entry: 'index.html', files: [{ path: 'index.html', hash: hex64(99), size: 12, type: 'text/html' }] } }],
+    })).materialized()
+    expect(pubMainDenied.outcome).toBe('rejected')
+    expect(pubMainDenied.rejectionCode).toBe('publisher_required')
+    const badPath = await (await admin.submit({
+      operationId: 'pub-bad-path',
+      authorTimestampMs: 11_000n,
+      visibility: 'public',
+      updates: [{ topic: '$publications', input: { action: 'publish', entry: 'index.html', files: [{ path: 'index.html', hash: hex64(1), size: 5, type: 'text/html' }, { path: '_tendril/hack.js', hash: hex64(2), size: 5, type: 'text/javascript' }] } }],
+    })).materialized()
+    expect(badPath.outcome).toBe('rejected')
+    expect(badPath.rejectionCode).toBe('invalid_publication_file')
+    const badTilde = await (await admin.submit({
+      operationId: 'pub-bad-tilde',
+      authorTimestampMs: 12_000n,
+      visibility: 'public',
+      updates: [{ topic: '$publications', input: { action: 'publish', entry: 'index.html', files: [{ path: 'index.html', hash: hex64(1), size: 5, type: 'text/html' }, { path: '~other/x.js', hash: hex64(2), size: 5, type: 'text/javascript' }] } }],
+    })).materialized()
+    expect(badTilde.outcome).toBe('rejected')
+    expect(badTilde.rejectionCode).toBe('invalid_publication_file')
   })
 })

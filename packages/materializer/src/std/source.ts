@@ -36,6 +36,77 @@ function isPublisherOrAdmin(ctx, author) {
   return ctx.can('publisher', author) || ctx.can('administrator', author);
 }
 
+function attestedAccountOf(ctx, author) {
+  if (typeof author !== 'string' || !HEX64.test(author)) return null;
+  const adm = ctx.topic('$admission');
+  const members = adm && typeof adm === 'object' ? adm.members : null;
+  if (!members || typeof members !== 'object') return null;
+  const bucket = members[author.slice(0, 2)];
+  const rec = (bucket && typeof bucket === 'object' && bucket[author]) || members[author] || null;
+  return rec && rec.attested && typeof rec.attested.accountId === 'string' ? rec.attested.accountId : null;
+}
+
+function canWriteBranchPolicy(ctx, author, policy) {
+  if (ctx.can('administrator', author)) return { ok: true };
+  const write = policy && typeof policy === 'object' && policy.write && typeof policy.write === 'object' ? policy.write : { mode: 'publishers' };
+  if (write.mode === 'admins') return { ok: false, code: 'admin_required' };
+  if (write.mode === 'publishers') {
+    return isPublisherOrAdmin(ctx, author) ? { ok: true } : { ok: false, code: 'publisher_required' };
+  }
+  if (Array.isArray(write.keys) && write.keys.includes(author)) return { ok: true };
+  if (Array.isArray(write.scopes)) {
+    for (const s of write.scopes) {
+      const cap = s.startsWith('scope:') ? s : 'scope:' + s;
+      if (ctx.can(cap, author)) return { ok: true };
+    }
+  }
+  if (policy && policy.owner && policy.owner.publicKey === author) return { ok: true };
+  if (policy && policy.owner && policy.owner.accountId && write.allowOwnerAccount !== false) {
+    const acc = attestedAccountOf(ctx, author);
+    if (acc && acc === policy.owner.accountId) return { ok: true };
+  }
+  return { ok: false, code: 'branch_write_forbidden' };
+}
+
+function branchOfRef(ref) {
+  if (typeof ref !== 'string') return null;
+  if (ref.startsWith('refs/heads/')) return ref.slice('refs/heads/'.length);
+  if (ref.startsWith(CONFLICT_PREFIX)) {
+    const rest = ref.slice(CONFLICT_PREFIX.length);
+    const slash = rest.lastIndexOf('/');
+    if (slash > 0) return rest.slice(0, slash);
+  }
+  return null;
+}
+
+function checkRefWriteAuth(ctx, author, ref) {
+  const pub = ctx.topic('$publications');
+  const branches = pub && typeof pub === 'object' && pub.branches && typeof pub.branches === 'object' ? pub.branches : null;
+  if (ref === undefined) {
+    if (isPublisherOrAdmin(ctx, author)) return { ok: true };
+    if (branches) {
+      for (const entry of Object.values(branches)) {
+        if (entry && entry.policy && canWriteBranchPolicy(ctx, author, entry.policy).ok) return { ok: true };
+      }
+    }
+    return { ok: false, code: 'publisher_required' };
+  }
+  const branch = branchOfRef(ref);
+  if (branch && branches && branches[branch] && branches[branch].policy) {
+    return canWriteBranchPolicy(ctx, author, branches[branch].policy);
+  }
+  return isPublisherOrAdmin(ctx, author) ? { ok: true } : { ok: false, code: 'publisher_required' };
+}
+
+function conflictRefFor(ref, opId) {
+  const shortId = String(opId || '').slice(0, 12);
+  let candidate;
+  if (ref.startsWith('refs/heads/')) candidate = CONFLICT_PREFIX + ref.slice('refs/heads/'.length) + '/' + shortId;
+  else if (ref.startsWith('refs/tags/')) candidate = CONFLICT_PREFIX + 'tags/' + ref.slice('refs/tags/'.length) + '/' + shortId;
+  else candidate = CONFLICT_PREFIX + opId;
+  return validRefName(candidate) ? candidate : CONFLICT_PREFIX + opId;
+}
+
 function configuredDefaultBranch(ctx) {
   const cfg = ctx && ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
   return typeof cfg.defaultBranch === 'string' && validRefName('refs/heads/' + cfg.defaultBranch) ? cfg.defaultBranch : 'main';
@@ -143,6 +214,25 @@ function parseCommit(raw) {
   return { sha, treeSha: tree[1], parents, committedAt: Number(committer[1]) };
 }
 
+/** The Git object id of a raw annotated tag body and the header fields the repository indexes. */
+function parseTag(raw) {
+  if (raw.length === 0 || raw.length > MAX_COMMIT_BYTES) return null;
+  const header = asciiPrefix('tag ' + raw.length + '\\0');
+  const full = new Uint8Array(header.length + raw.length);
+  full.set(header); full.set(raw, header.length);
+  const sha = sha1Hex(full);
+  let headerEnd = raw.length;
+  for (let i = 0; i + 1 < raw.length; i++) if (raw[i] === 10 && raw[i + 1] === 10) { headerEnd = i; break; }
+  let text = '';
+  for (let i = 0; i < headerEnd; i++) text += String.fromCharCode(raw[i]);
+  const lines = text.split('\\n');
+  const obj = /^object ([0-9a-f]{40})$/.exec(lines[0] || '');
+  const type = /^type (commit|tag|tree|blob)$/.exec(lines[1] || '');
+  const tag = /^tag (.+)$/.exec(lines[2] || '');
+  if (!obj || !type || !tag) return null;
+  return { sha, targetSha: obj[1], targetType: type[1] };
+}
+
 /** A content reference naming a tree: public blob (hash) or private authored content (id). */
 function cleanTreeRef(ref) {
   if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return null;
@@ -184,6 +274,13 @@ function ensureSchema(db) {
       PRIMARY KEY (child, idx)
     );
     CREATE INDEX IF NOT EXISTS parents_parent ON parents(parent);
+    CREATE TABLE IF NOT EXISTS tags (
+      sha TEXT PRIMARY KEY,
+      raw TEXT NOT NULL,
+      target_sha TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      op_id TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS refs (
       name TEXT PRIMARY KEY,
       sha TEXT NOT NULL,
@@ -219,6 +316,20 @@ const one = (db, sql, params) => { const r = db.query(sql, params); return r.row
 const setting = (db, key) => { const row = one(db, 'SELECT value FROM settings WHERE key = ?', [key]); return row ? row[0] : null; };
 const refSha = (db, name) => { const row = one(db, 'SELECT sha FROM refs WHERE name = ?', [name]); return row ? row[0] : null; };
 const generationOf = (db, sha) => { const row = one(db, 'SELECT generation FROM commits WHERE sha = ?', [sha]); return row ? row[0] : null; };
+const tagRowOf = (db, sha) => one(db, 'SELECT sha, raw, target_sha, target_type FROM tags WHERE sha = ?', [sha]);
+const objectExists = (db, sha) => generationOf(db, sha) !== null || tagRowOf(db, sha) !== null;
+
+/** Peel an annotated tag chain down to a commit SHA (up to 8 hops), or null. */
+function peelToCommit(db, sha) {
+  let cur = sha;
+  for (let i = 0; i < 8 && cur; i++) {
+    if (generationOf(db, cur) !== null) return cur;
+    const tag = tagRowOf(db, cur);
+    if (!tag) return null;
+    cur = tag[2];
+  }
+  return null;
+}
 
 /** Whether \\\`ancestor\\\` is reachable from \\\`descendant\\\` (generation numbers prune the walk). */
 function isAncestor(db, ancestor, descendant) {
@@ -234,14 +345,18 @@ function isAncestor(db, ancestor, descendant) {
 
 function defaultBranch(db, ctx) { return setting(db, 'defaultBranch') || configuredDefaultBranch(ctx); }
 
-function resolve(db, ctx, name) {
-  if (name === undefined || name === null || name === '' || name === 'HEAD') return refSha(db, 'refs/heads/' + defaultBranch(db, ctx));
-  if (typeof name !== 'string' || name.length > 256) return null;
-  for (const candidate of [name, 'refs/heads/' + name, 'refs/tags/' + name]) {
-    const sha = refSha(db, candidate);
-    if (sha) return sha;
+function resolve(db, ctx, name, peel) {
+  let sha = null;
+  if (name === undefined || name === null || name === '' || name === 'HEAD') sha = refSha(db, 'refs/heads/' + defaultBranch(db, ctx));
+  else if (typeof name === 'string' && name.length <= 256) {
+    for (const candidate of [name, 'refs/heads/' + name, 'refs/tags/' + name]) {
+      const found = refSha(db, candidate);
+      if (found) { sha = found; break; }
+    }
+    if (!sha && SHA1_HEX.test(name) && objectExists(db, name)) sha = name;
   }
-  return SHA1_HEX.test(name) && one(db, 'SELECT 1 FROM commits WHERE sha = ?', [name]) ? name : null;
+  if (!sha) return null;
+  return peel ? peelToCommit(db, sha) : sha;
 }
 
 const COMMIT_COLUMNS = 'c.sha, c.raw, c.tree_sha, c.tree_ref, c.tree_hash, c.files, c.bytes, c.committed_at, c.generation';
@@ -282,22 +397,47 @@ function push(db, ctx, tx, input) {
     added.push(parsed.sha);
   }
 
+  const tagBatch = input.tags === undefined ? [] : input.tags;
+  if (!Array.isArray(tagBatch) || tagBatch.length > MAX_COMMITS_PER_PUSH) return { ok: false, code: 'source:batch_too_large' };
+  for (const item of tagBatch) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return { ok: false, code: 'source:invalid_tag' };
+    const raw = base64Bytes(item.raw);
+    const parsed = raw && parseTag(raw);
+    if (!parsed) return { ok: false, code: 'source:invalid_tag' };
+    if (item.sha !== undefined && item.sha !== parsed.sha) return { ok: false, code: 'source:tag_hash_mismatch', detail: parsed.sha };
+    if (tagRowOf(db, parsed.sha)) continue;
+    if ((parsed.targetType === 'commit' && generationOf(db, parsed.targetSha) === null) ||
+        (parsed.targetType === 'tag' && !tagRowOf(db, parsed.targetSha))) {
+      return { ok: false, code: 'source:missing_tag_target', detail: parsed.targetSha };
+    }
+    db.exec('INSERT INTO tags(sha, raw, target_sha, target_type, op_id) VALUES(?, ?, ?, ?, ?)',
+      [parsed.sha, item.raw, parsed.targetSha, parsed.targetType, tx.opId], { mode: 'admin' });
+    added.push(parsed.sha);
+  }
+
   if (input.ref === undefined) return { ok: true, ref: null, sha: null, outcome: 'stored', conflictRef: null, oldSha: null, added };
 
   const ref = input.ref;
   if (!validRefName(ref) || ref.startsWith(CONFLICT_PREFIX)) return { ok: false, code: 'source:invalid_ref' };
   const newSha = input.newSha;
-  if (!SHA1_HEX.test(newSha || '') || generationOf(db, newSha) === null) return { ok: false, code: 'source:missing_target_commit', detail: newSha };
+  const allowTagTarget = ref.startsWith('refs/tags/');
+  if (!SHA1_HEX.test(newSha || '') || (allowTagTarget ? !objectExists(db, newSha) : generationOf(db, newSha) === null)) {
+    return { ok: false, code: 'source:missing_target_commit', detail: newSha };
+  }
   const expected = input.expectedOldSha === undefined ? null : input.expectedOldSha;
   if (expected !== null && !SHA1_HEX.test(expected)) return { ok: false, code: 'source:invalid_sha' };
   const force = input.force === true;
+  const cas = input.cas === true;
   if (force && ref === 'refs/heads/' + defaultBranch(db, ctx) && !ctx.can('administrator', tx.author)) {
     return { ok: false, code: 'source:admin_required_for_force' };
   }
   const current = refSha(db, ref);
+  if (cas && current !== expected) {
+    return { ok: false, code: 'non_fast_forward', detail: ref };
+  }
   // The pusher's view still holds (or the push is forced): only a non-fast-forward without force is refused.
   // The ref moved since the pusher read it: a fast-forward of the new tip still applies; anything
-  // else keeps the push's commits under refs/conflicts/<opId> for its author to merge.
+  // else keeps the push's commits under refs/conflicts/<branch>/<short-opId> for its author to merge.
   let outcome;
   if (current === newSha) outcome = 'unchanged';
   else if (current === expected || force) {
@@ -306,7 +446,7 @@ function push(db, ctx, tx, input) {
   } else outcome = current === null || isAncestor(db, current, newSha) ? 'updated' : 'conflict';
 
   let conflictRef = null;
-  const target = outcome === 'conflict' ? (conflictRef = CONFLICT_PREFIX + tx.opId) : ref;
+  const target = outcome === 'conflict' ? (conflictRef = conflictRefFor(ref, tx.opId)) : ref;
   if (outcome !== 'unchanged') {
     if (!refSha(db, target) && one(db, 'SELECT COUNT(*) FROM refs', [])[0] >= MAX_REFS) {
       if (outcome !== 'conflict') return { ok: false, code: 'source:too_many_refs' };
@@ -337,8 +477,13 @@ export const sourceRepo = {
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'source:invalid_input' };
     const action = typeof input.action === 'string' ? input.action : '';
     if (!['push', 'deleteRef', 'setDefaultBranch', 'setMirror'].includes(action)) return { ok: false, code: 'source:unknown_action' };
-    if (action === 'setDefaultBranch' ? !ctx.can('administrator', tx.author) : !isPublisherOrAdmin(ctx, tx.author)) {
-      return { ok: false, code: action === 'setDefaultBranch' ? 'admin_required' : 'publisher_required' };
+    if (action === 'setDefaultBranch') {
+      if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
+    } else if (action === 'setMirror') {
+      if (!isPublisherOrAdmin(ctx, tx.author)) return { ok: false, code: 'publisher_required' };
+    } else {
+      const auth = checkRefWriteAuth(ctx, tx.author, input.ref);
+      if (!auth.ok) return auth;
     }
     return withDb(rootOf(state), db => {
       ensureSchema(db);
@@ -391,6 +536,7 @@ export const sourceRepo = {
       if (kind === 'summary') return { format: FORMAT, defaultBranch: branch, head: null, refCount: 0, commitCount: 0, mirror: null };
       if (kind === 'refs') return { defaultBranch: branch, refs: [], cursor: null };
       if (kind === 'log' || kind === 'commits') return { head: null, commits: [], cursor: null };
+      if (kind === 'tags') return { tags: [] };
       if (kind === 'has') return { present: [] };
       return null;
     }
@@ -410,11 +556,11 @@ export const sourceRepo = {
         const limit = boundedLimit(q.limit, MAX_PAGE);
         const after = typeof q.cursor === 'string' ? q.cursor : '';
         const prefix = typeof q.prefix === 'string' ? q.prefix : 'refs/';
-        const rows = db.query('SELECT name, sha FROM refs WHERE name > ? AND substr(name, 1, ?) = ? ORDER BY name LIMIT ?', [after, prefix.length, prefix, limit + 1]).rows;
+        const rows = db.query('SELECT name, sha, op_id FROM refs WHERE name > ? AND substr(name, 1, ?) = ? ORDER BY name LIMIT ?', [after, prefix.length, prefix, limit + 1]).rows;
         const page = rows.slice(0, limit);
-        return { defaultBranch: defaultBranch(db, ctx), refs: page.map(r => ({ name: r[0], sha: r[1] })), cursor: rows.length > limit ? page[page.length - 1][0] : null };
+        return { defaultBranch: defaultBranch(db, ctx), refs: page.map(r => ({ name: r[0], sha: r[1], opId: r[2] })), cursor: rows.length > limit ? page[page.length - 1][0] : null };
       }
-      if (kind === 'resolve') return { sha: resolve(db, ctx, q.ref) };
+      if (kind === 'resolve') return { sha: resolve(db, ctx, q.ref, q.peel === true) };
       if (kind === 'commits') {
         const shas = Array.isArray(q.shas) ? q.shas.filter(s => typeof s === 'string' && SHA1_HEX.test(s)).slice(0, MAX_PAGE) : [];
         const commits = [];
@@ -424,8 +570,17 @@ export const sourceRepo = {
         }
         return { commits };
       }
+      if (kind === 'tags') {
+        const shas = Array.isArray(q.shas) ? q.shas.filter(s => typeof s === 'string' && SHA1_HEX.test(s)).slice(0, MAX_PAGE) : [];
+        const tags = [];
+        for (const sha of shas) {
+          const row = tagRowOf(db, sha);
+          if (row) tags.push({ sha: row[0], raw: row[1], targetSha: row[2], targetType: row[3] });
+        }
+        return { tags };
+      }
       if (kind === 'log') {
-        const head = resolve(db, ctx, q.ref);
+        const head = resolve(db, ctx, q.ref, true);
         const limit = boundedLimit(q.limit, 32);
         if (!head) return { head: null, commits: [], cursor: null };
         const cursor = typeof q.cursor === 'string' && /^\\d{1,12}:[0-9a-f]{40}$/.test(q.cursor) ? q.cursor.split(':') : null;
@@ -440,12 +595,12 @@ export const sourceRepo = {
         return { head, commits: page, cursor: rows.length > limit ? last.committedAt + ':' + last.sha : null };
       }
       if (kind === 'ancestry') {
-        const ancestor = resolve(db, ctx, q.ancestor), descendant = resolve(db, ctx, q.descendant);
+        const ancestor = resolve(db, ctx, q.ancestor, true), descendant = resolve(db, ctx, q.descendant, true);
         return { ancestor, descendant, isAncestor: Boolean(ancestor && descendant && isAncestor(db, ancestor, descendant)) };
       }
       if (kind === 'has') {
         const shas = Array.isArray(q.shas) ? q.shas.filter(s => typeof s === 'string' && SHA1_HEX.test(s)).slice(0, MAX_LIST) : [];
-        return { present: shas.filter(sha => one(db, 'SELECT 1 FROM commits WHERE sha = ?', [sha]) !== null) };
+        return { present: shas.filter(sha => objectExists(db, sha)) };
       }
       if (kind === 'request') {
         if (typeof q.author !== 'string' || typeof q.operationId !== 'string') return null;
