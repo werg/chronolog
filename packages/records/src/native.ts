@@ -145,6 +145,17 @@ export class NativeBytesStore implements BytesStore {
     return this.#enqueue(() => this.#request('putMany', { entries: captured }))
   }
   delete(key: string): Promise<void> { return this.#enqueue(() => this.#request('delete', { key })) }
+  /**
+   * Delete `keys` in transactions of up to 1,024 keys (one durable commit each): GC and fact
+   * settling delete thousands of keys, and a commit per key made them wait on a sync each.
+   */
+  deleteMany(keys: readonly string[]): Promise<void> {
+    if (keys.length === 0) return Promise.resolve()
+    const captured = [...keys]
+    return this.#enqueue(async () => {
+      for (let at = 0; at < captured.length; at += 1024) await this.#request('deleteMany', { keys: captured.slice(at, at + 1024) })
+    })
+  }
   async *iterateEntries(): AsyncIterable<BytesStoreEntry> {
     let release!: () => void, started!: () => void
     const held = new Promise<void>(resolve => { release = resolve }), ready = new Promise<void>(resolve => { started = resolve })
