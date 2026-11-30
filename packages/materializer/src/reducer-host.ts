@@ -250,6 +250,12 @@ class Lane {
   #endpoint: ReducerWorkerEndpoint | null = null
   #ready = false
   #startup: ReturnType<typeof setTimeout> | undefined
+  /**
+   * Messages for a worker that has not said `ready` yet. A browser worker only listens once its
+   * module (and the reducer code it imports on demand) has loaded, and a message a Worker receives
+   * before it listens is lost, so nothing is posted before `ready`.
+   */
+  #queued: { readonly message: ToWorker; readonly id?: number }[] = []
   readonly #pending = new Map<number, Pending>()
   readonly opened = new Map<number, SandboxMirror>()
   #sentQuickjs = new WeakSet<WebAssembly.Module>()
@@ -265,6 +271,7 @@ class Lane {
     const endpoint = this.#host.spawnLane(this.name)
     this.#endpoint = endpoint
     this.#ready = false
+    this.#queued = []
     endpoint.onMessage(message => { this.#receive(endpoint, message as FromWorker) })
     endpoint.onError(error => { this.#fail(endpoint, error) })
     this.#startup = setTimeout(() => { this.#fail(endpoint, new Error('REDUCER_WORKER_START_TIMEOUT')) }, this.#host.startupTimeoutMs)
@@ -283,7 +290,7 @@ class Lane {
     const module = this.#host.sqliteWasm
     if (this.#sentSqlite === module) return
     this.#sentSqlite = module
-    this.endpoint.postMessage({ t: 'sqlite', module } satisfies ToWorker)
+    this.#send(this.endpoint, { t: 'sqlite', module })
   }
 
   open(sid: number, options: QuickJsSandboxOptions): SandboxMirror {
@@ -291,7 +298,7 @@ class Lane {
     if (known !== undefined) return known
     const sqlite = options.sqliteDriver !== undefined
     if (sqlite) this.ensureSqlite()
-    this.endpoint.postMessage({ t: 'open', sid, options: wireOptions(options), ...this.quickjsFor(options.wasmModule) } satisfies ToWorker)
+    this.#send(this.endpoint, { t: 'open', sid, options: wireOptions(options), ...this.quickjsFor(options.wasmModule) })
     const mirror = emptyMirror()
     this.opened.set(sid, mirror)
     return mirror
@@ -299,7 +306,27 @@ class Lane {
 
   close(sid: number): void {
     if (!this.opened.delete(sid) || this.#endpoint === null) return
-    this.#endpoint.postMessage({ t: 'close', sid } satisfies ToWorker)
+    this.#send(this.#endpoint, { t: 'close', sid })
+  }
+
+  /** Post now when the worker is listening, else queue until `ready` (see `#queued`). */
+  #send(endpoint: ReducerWorkerEndpoint, message: ToWorker, id?: number): void {
+    if (this.#ready) { endpoint.postMessage(message); return }
+    this.#queued.push(id === undefined ? { message } : { message, id })
+  }
+
+  #flush(endpoint: ReducerWorkerEndpoint): void {
+    const queued = this.#queued
+    this.#queued = []
+    for (const { message, id } of queued) {
+      try { endpoint.postMessage(message) } catch (error) {
+        if (id === undefined) continue
+        const pending = this.#pending.get(id)
+        this.#pending.delete(id)
+        if (this.#pending.size === 0) endpoint.setBusy?.(false)
+        pending?.reject(error instanceof Error ? error : new Error(String(error)))
+      }
+    }
   }
 
   call(id: number, cas: ContentAddressedStore, message: ToWorker): Promise<Extract<FromWorker, { t: 'done' }>> {
@@ -307,7 +334,7 @@ class Lane {
     return new Promise((resolve, reject) => {
       if (this.#pending.size === 0) endpoint.setBusy?.(true)
       this.#pending.set(id, { cas, resolve, reject })
-      try { endpoint.postMessage(message) } catch (error) {
+      try { this.#send(endpoint, message, id) } catch (error) {
         this.#pending.delete(id)
         if (this.#pending.size === 0) endpoint.setBusy?.(false)
         reject(error instanceof Error ? error : new Error(String(error)))
@@ -319,6 +346,7 @@ class Lane {
     if (message.t === 'ready') {
       this.#ready = true
       clearTimeout(this.#startup)
+      this.#flush(endpoint)
       return
     }
     if (message.t === 'get') {
@@ -344,6 +372,7 @@ class Lane {
     if (this.#endpoint !== endpoint) return
     clearTimeout(this.#startup)
     this.#endpoint = null
+    this.#queued = []
     this.opened.clear()
     this.#sentSqlite = undefined
     this.#sentQuickjs = new WeakSet()
@@ -360,6 +389,7 @@ class Lane {
     const endpoint = this.#endpoint
     clearTimeout(this.#startup)
     this.#endpoint = null
+    this.#queued = []
     this.opened.clear()
     for (const pending of this.#pending.values()) pending.reject(reason)
     this.#pending.clear()

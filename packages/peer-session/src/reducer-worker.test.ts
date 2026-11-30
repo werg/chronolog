@@ -1,7 +1,7 @@
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { createSigningIdentity, type SigningIdentity } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
-import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer'
+import { createWorkerReducerHost, serveReducerWorker, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
@@ -182,6 +182,45 @@ describe('reducer worker host', () => {
     expect(spawned).toBeGreaterThan(0)
     expect(spawned).toBeLessThanOrEqual(2)
   })
+
+  it('posts nothing before the worker listens (a browser Worker drops earlier messages)', async () => {
+    // Browser semantics: a dedicated Worker listens only once its module and the reducer code it
+    // imports on demand have loaded; a message delivered before that is lost.
+    let done = 0
+    const late = (): ReducerWorkerEndpoint => {
+      let toHost: ((message: unknown) => void) | undefined
+      let toWorker: ((message: unknown) => void) | undefined
+      setTimeout(() => {
+        serveReducerWorker({
+          postMessage: message => { if ((message as { t?: string }).t === 'done') done++; setTimeout(() => toHost?.(message), 0) },
+          onMessage: listener => { toWorker = listener },
+        })
+      }, 50)
+      return {
+        postMessage: message => { setTimeout(() => toWorker?.(message), 0) },
+        onMessage: listener => { toHost = listener },
+        onError: () => undefined,
+        terminate: () => undefined,
+      }
+    }
+    const a = await member()
+    const created = await createLogGenesis({
+      creator: { publicKey: a.identity.publicKey, wrapKey: a.wrap.publicKey, reader: true, writer: true, administrator: true },
+      privateLog: false,
+      imports: { 'app/counter': COUNTER },
+      topics: { counter: { module: 'app/counter', initialState: 0 } },
+    })
+    const host = createWorkerReducerHost({ spawn: late, startupTimeoutMs: 5_000 })
+    hosts.push(host)
+    host.prestart()
+    const session = await open(a, created, host)
+    for (let i = 0; i < 3; i++) {
+      expect((await (await session.submit({ authorTimestampMs: BigInt(1_000 + i), updates: [{ topic: 'counter', input: {} }] })).materialized()).outcome).toBe('accepted')
+    }
+    expect((await session.query('counter')).value).toBe(3)
+    expect(host.degraded).toBe(false)
+    expect(done).toBeGreaterThanOrEqual(3)
+  }, 15_000)
 
   it('keeps the session live while a reducer call runs for seconds', async () => {
     const [a, b] = await Promise.all([member(), member()])
