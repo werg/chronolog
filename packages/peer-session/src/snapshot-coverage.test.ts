@@ -4,9 +4,11 @@
  * a reopen, and sync counts the covered ops as held.
  */
 import { afterEach, describe, expect, it } from 'vitest'
-import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { createSigningIdentity } from '@chronolog/authority'
+import { MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
+import { computeIncludedSetDigest, createSigningIdentity, encodeRecord, hasReferencedCheckpointCoverage } from '@chronolog/authority'
 import { readCoverageIds } from '@chronolog/materializer'
+import { hexToBytes } from '@chronolog/canonical'
+import { encodeSignedOperation, genesisLogId, signOperationCore } from '@chronolog/protocol'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
@@ -17,6 +19,44 @@ const closes: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close().catch(() => undefined) })
 
 describe('adopted frontier coverage and state base', () => {
+  it('signs paged coverage for a member checkpoint with more than 256 KiB of inline inclusions', async () => {
+    const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const identity = device.identity
+    const created = await createLogGenesis({
+      creator: { publicKey: identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true, administrator: true },
+      privateLog: false,
+      admissionSchedule: [{ effectiveAfterMs: 0, policy: { kind: 'signed-frontier', signer: identity.publicKey } }],
+      imports: { counter: 'export default { reduce(state) { return { ok: true, state: state + 1 }; } };' },
+      topics: { counter: { module: 'counter', initialState: 0 } },
+    })
+    const session = await createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes })
+    closes.push(() => session.close())
+    const logId = genesisLogId(created.genesisBytes)
+    const count = 2100
+    const author = hexToBytes(identity.publicKey)
+    for (let offset = 0; offset < count; offset += 512) {
+      const publicOps = await Promise.all(Array.from({ length: Math.min(512, count - offset) }, async (_, index) => {
+        const at = offset + index + 1
+        return encodeSignedOperation(await signOperationCore({
+          version: 1, logId, author, operationId: `count-${at}`, authorTimestampMs: BigInt(at),
+          nonce: new Uint8Array(16), visibility: 'public', updates: [{ topic: 'counter', input: null }],
+        }, identity.privateKey))
+      }))
+      await session.mergeFacts({ publicOps, encryptedEnvelopes: [], casNodes: [], evidence: [], retentions: [] })
+    }
+    const { evidence, snapshot } = await session.admission.createCheckpoint({ throughMs: BigInt(count) })
+    expect(hasReferencedCheckpointCoverage(evidence.payload)).toBe(true)
+    if (!hasReferencedCheckpointCoverage(evidence.payload)) throw new Error('Expected compact coverage')
+    const ids = await readCoverageIds(session.cas, evidence.payload.coverageRef, 'public')
+    expect(ids).toHaveLength(count)
+    expect(ids).toEqual([...session.admission.status().includedOpIds].sort())
+    expect(evidence.payload.includedSetDigest).toBe(computeIncludedSetDigest(ids))
+    expect(encodeRecord(ids.map(opId => ({ opId, author: identity.publicKey, authorTimestampMs: 1n }))).byteLength).toBeGreaterThan(256 * 1024)
+    expect(encodeRecord(evidence).byteLength).toBeLessThan(2048)
+    expect((await session.cas.get(parseCasRef(evidence.payload.coverageRef), 'public'))?.links.length).toBeGreaterThan(1)
+    expect(snapshot.topics.counter).toBe(count)
+  }, 90_000)
+
   it('survive a reopen; covered ops count as held for sync', async () => {
     const identity = await createSigningIdentity()
     const pair = await createWrapKeyPair()

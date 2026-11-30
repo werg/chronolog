@@ -30,7 +30,21 @@ export interface ReplayAdmissionCheckpointPayload extends Omit<AdmissionCheckpoi
   readonly inclusions?: never
 }
 
-export type SignedAdmissionCheckpointPayload = AdmissionCheckpointPayload | ReplayAdmissionCheckpointPayload
+/** A checkpoint's exact covered IDs in the shared CAS coverage format. */
+export interface ReferencedAdmissionCheckpointPayload extends Omit<AdmissionCheckpointPayload, 'inclusions'> {
+  readonly coverageRef: string
+  readonly inclusions?: never
+}
+
+export type SignedAdmissionCheckpointPayload = AdmissionCheckpointPayload | ReplayAdmissionCheckpointPayload | ReferencedAdmissionCheckpointPayload
+
+// Inline signatures use the 64 KiB canonical-JSON envelope.
+export const MAX_INLINE_CHECKPOINT_INCLUSIONS = 300
+
+export function hasReferencedCheckpointCoverage(payload: unknown): payload is ReferencedAdmissionCheckpointPayload {
+  const ref = (payload as Partial<ReferencedAdmissionCheckpointPayload> | null)?.coverageRef
+  return typeof ref === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(ref)
+}
 
 export function hasReplayCheckpointCoverage(payload: unknown): payload is ReplayAdmissionCheckpointPayload {
   return payload !== null && typeof payload === 'object' &&
@@ -127,7 +141,8 @@ export function checkpointPayloadToJson(payload: SignedAdmissionCheckpointPayloa
     historyDigest: payload.historyDigest,
     stateRoot: payload.stateRoot,
     derivation: { ...payload.derivation },
-    ...(hasReplayCheckpointCoverage(payload) ? { coverage: payload.coverage } : {
+    ...(hasReferencedCheckpointCoverage(payload) ? { coverageRef: payload.coverageRef }
+      : hasReplayCheckpointCoverage(payload) ? { coverage: payload.coverage } : {
       inclusions: payload.inclusions.map(i => ({
         opId: i.opId,
         authorTimestampMs: Number(i.authorTimestampMs),
@@ -144,6 +159,8 @@ export function canonicalAdmissionCheckpointMessage(payload: SignedAdmissionChec
   const message = canonicalClaimMessage({
     format: 'chronolog-attestation/v1', kind: 'checkpoint',
     ...payload.derivation, context: checkpointPayloadToJson(payload),
+    // Older admission modules omit this field and cannot verify an empty inline set.
+    ...(hasReferencedCheckpointCoverage(payload) ? { notes: 'chronolog-coverage/v1' } : {}),
   })
   // An older reducer must reject this signature instead of closing an empty inclusion set.
   return hasReplayCheckpointCoverage(payload) ? `chronolog/admission-replay/v1:${message}` : message
@@ -164,6 +181,7 @@ export async function signAdmissionCheckpoint(
   }
   const signed = await signClaim({
     kind: 'checkpoint', ...payload.derivation, context: checkpointPayloadToJson(payload),
+    ...(hasReferencedCheckpointCoverage(payload) ? { notes: 'chronolog-coverage/v1' } : {}),
   }, signer.publicKey, signer.privateKey)
   return { signer: signed.signer, signature: signed.signature }
 }

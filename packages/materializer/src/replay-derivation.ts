@@ -1,5 +1,5 @@
 import { bytesToHex, equalBytes, utf8 } from '@chronolog/canonical'
-import { computeIncludedSetDigest, decodeRecord, encodeRecord, evaluateAdmission, hasReplayCheckpointCoverage, type AdmissionEvidence, type AdmissionInclusion, type PinnedFrontier, type ReplayAdmissionCheckpointPayload } from '@chronolog/authority'
+import { computeIncludedSetDigest, decodeRecord, encodeRecord, evaluateAdmission, hasReferencedCheckpointCoverage, hasReplayCheckpointCoverage, type AdmissionEvidence, type AdmissionInclusion, type PinnedFrontier, type ReferencedAdmissionCheckpointPayload, type ReplayAdmissionCheckpointPayload } from '@chronolog/authority'
 import {
   canonicalJson, decodeLogGenesis, DEFAULT_RUNTIME_MANIFEST,
   encodeLogGenesis, genesisLogId, isControlTopic, verifySignedOperation,
@@ -319,7 +319,7 @@ export async function readReplayPolicyCheckpoint(cas: ContentAddressedStore, out
 /** Resolve public signed coverage without opening signed operation bodies or a private partition. */
 export async function readReplayAdmissionCoverage(
   cas: ContentAddressedStore,
-  payload: ReplayAdmissionCheckpointPayload,
+  payload: ReplayAdmissionCheckpointPayload | ReferencedAdmissionCheckpointPayload,
   logId: string,
   privateLog: boolean,
 ): Promise<readonly string[]> {
@@ -327,6 +327,11 @@ export async function readReplayAdmissionCoverage(
   const closed = payload.closedThroughMs
   if (payload.logId !== logId || payload.inclusions !== undefined ||
       (typeof closed !== 'bigint' && !Number.isSafeInteger(closed))) throw new Error('REPLAY_COVERAGE_INVALID')
+  if (hasReferencedCheckpointCoverage(payload)) {
+    const ids = await readCoverageIds(cas, payload.coverageRef, 'public')
+    if (computeIncludedSetDigest(ids) !== payload.includedSetDigest) throw new Error('REPLAY_COVERAGE_INVALID')
+    return ids
+  }
   const output = await readReplayOutputRecord(cas, payload.derivation.outputRef, 'public')
   if (output.logId !== logId || output.stateRoot !== payload.stateRoot || output.historyDigest !== payload.historyDigest) {
     throw new Error('REPLAY_COVERAGE_INVALID')
@@ -631,7 +636,8 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
   await options.cas.put(ENGINE_BYTES, [], partition)
   const resourceRoots = new Set(result.roots)
   for (const { payload } of context.evidence) {
-    if (hasReplayCheckpointCoverage(payload)) resourceRoots.add(parseCasRef(payload.derivation.outputRef))
+    if (hasReferencedCheckpointCoverage(payload)) resourceRoots.add(parseCasRef(payload.coverageRef))
+    else if (hasReplayCheckpointCoverage(payload)) resourceRoots.add(parseCasRef(payload.derivation.outputRef))
   }
   const resourceLinks = [...resourceRoots].filter(hash => options.cas.hasSync(hash, partition === 'public' ? 'public' : 'any')).sort()
   const resourcesRef = casRef(await options.cas.put(encodeRecord({ format: 'chronolog-replay-resources/v1', hashes: resourceLinks }), resourceLinks, partition))

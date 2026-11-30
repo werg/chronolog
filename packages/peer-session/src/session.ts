@@ -24,6 +24,7 @@ import {
 } from '@chronolog/protocol'
 import {
   check,
+  hasReferencedCheckpointCoverage,
   hasReplayCheckpointCoverage,
   type AdmissionCheckpointPayload,
   type AdmissionDecision,
@@ -428,6 +429,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       kernel: () => this.#kernel,
       replayCheckpoint: this.#replayCheckpoint,
       replayBase: () => this.genesis.privateLog ? this.#controlSnapshots.checkpointBase : this.#snapshots.checkpointBase,
+      replayStateBase: () => this.genesis.privateLog ? this.#controlSnapshots.checkpointStateBase() : this.#snapshots.checkpointStateBase,
       hasUnauditedSnapshot: () => this.#snapshots.provisional || this.#snapshots.trusted || this.#controlSnapshots.provisional || this.#controlSnapshots.trusted,
       inputs: () => this.#facts.allKernelInputs(this.#blindHostMode),
       retained: opId => this.#facts.isRetained(opId),
@@ -1215,7 +1217,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       if (base !== null) { roots.add(parseCasRef(base.drvRef)); roots.add(parseCasRef(base.outputRef)) }
     }
     for (const { payload } of this.#admission.decision.verifiedEvidence) {
-      if (!hasReplayCheckpointCoverage(payload)) continue
+      if (hasReferencedCheckpointCoverage(payload)) roots.add(parseCasRef(payload.coverageRef))
+      else if (!hasReplayCheckpointCoverage(payload)) continue
       roots.add(parseCasRef(payload.derivation.drvRef))
       roots.add(parseCasRef(payload.derivation.outputRef))
     }

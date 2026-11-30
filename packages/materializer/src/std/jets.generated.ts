@@ -7,7 +7,7 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-3807b73cefb04c3a424771bf2558983ea86ca66f930220eaac3041a580ea83f5",
+    ref: "cas:sha256-fb079562c12934d9d4fd15de20c0fac464ec87981e66556a51824ef481abf65b",
     imports: ["chronolog:crypto"],
     exports: ["authorizeLogTarget","parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
@@ -468,7 +468,7 @@ function scopeIdForEntry(logId, entry) { if ((__jet_c.p += 496) > __jet_c.next) 
   return sha256(canonicalJson(['chronolog/admission-scope/v1', logId, entry.effectiveAfterMs, entry.policy]));
  } finally { __jet_c.d--; } }
 
-function canonicalCheckpointMessage(payload) { if ((__jet_c.p += 4688) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function canonicalCheckpointMessage(payload) { if ((__jet_c.p += 5232) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const derivation = payload && payload.derivation;
   if (!derivation || typeof derivation !== 'object' || Array.isArray(derivation) ||
       typeof derivation.drvRef !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(derivation.drvRef) ||
@@ -478,6 +478,7 @@ function canonicalCheckpointMessage(payload) { if ((__jet_c.p += 4688) > __jet_c
     format: 'chronolog-attestation/v1', kind: 'checkpoint',
     drvRef: derivation.drvRef, outputRef: derivation.outputRef, runtime: derivation.runtime,
     context: payload,
+    ...(typeof payload.coverageRef === 'string' ? { notes: 'chronolog-coverage/v1' } : {}),
   });
   return payload.coverage === 'chronolog-replay-output/v2' ? 'chronolog/admission-replay/v1:' + message : message;
  } finally { __jet_c.d--; } }
@@ -635,7 +636,7 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
     .filter(x => { if ((__jet_c.p += 1360) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (x.ev && x.ev.payload && typeof x.ev.payload === 'object' && x.ev.payload.logId === logId && Number.isSafeInteger(x.closedMs)); } finally { __jet_c.d--; } })
     .sort((a, b) => { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (a.closedMs - b.closedMs || a.origIdx - b.origIdx); } finally { __jet_c.d--; } });
 
-  for (const item of indexed) { if ((__jet_c.p += 11664) > __jet_c.next) __jet_c.tick(); {
+  for (const item of indexed) { if ((__jet_c.p += 11920) > __jet_c.next) __jet_c.tick(); {
     const ev = item.ev;
     const p = ev.payload;
     let scope = typeof p.scopeId === 'string' ? byScope.get(p.scopeId) : undefined;
@@ -657,7 +658,7 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
       }
     }
 
-    const compact = p.coverage === 'chronolog-replay-output/v2';
+    const compact = p.coverage === 'chronolog-replay-output/v2' || Object.hasOwn(p, 'coverageRef');
     const coverage = compact ? input.resolvedCoverage && input.resolvedCoverage[item.origIdx] : null;
     if (compact && (!Array.isArray(coverage) || p.inclusions !== undefined)) continue;
     const res = verifyEvidenceForRule(scope.entry.policy, ev, members);

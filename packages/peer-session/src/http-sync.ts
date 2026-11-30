@@ -488,6 +488,8 @@ export interface HttpSyncLocalFacts {
   readonly onReceive: (items: readonly HttpSyncFactItem[], casNodes: readonly MirrorCasNode[]) => Promise<readonly string[]>
   readonly casPush?: readonly MirrorCasNode[]
   readonly casWant?: readonly string[]
+  /** Supply CAS nodes the host asks for while reconciling a fact. */
+  readonly getCasNodes?: (hashes: readonly string[]) => Promise<readonly MirrorCasNode[]>
   /**
    * Ids known to be missing on the server (for example facts authored locally since the last
    * completed round). They ride in the first request next to the root summary, so one new fact
@@ -634,6 +636,7 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
     let rounds = 0, pushed = 0, pulled = 0
     let lastMeta: Readonly<Record<string, unknown>> | undefined
     let pendingCasPush: readonly MirrorCasNode[] = local.casPush ?? [], pendingCasWant = local.casWant ?? []
+    const answeredCas = new Set<string>()
     const summaries: ReconcileRange[] = [], lists: ReconcileRange[] = []
     const pushQueue = new Set<string>(), wantQueue = new Set<string>()
     // The comparison view `ids` is `local.ids`, or a copy while it differs: without the facts the
@@ -744,6 +747,14 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
         // Only now is the request delivered: refused nodes and facts are never counted as sent.
         pendingCasPush = pendingCasPush.slice(sentCas.length)
         pendingCasWant = pendingCasWant.slice(sentCasWant.length)
+        for (const node of sentCas) answeredCas.add(node.hash)
+        const casWant = reply.meta?.casWant
+        if (local.getCasNodes !== undefined && Array.isArray(casWant)) {
+          const pending = new Set(pendingCasPush.map(node => node.hash))
+          const hashes = [...new Set(casWant.filter((hash): hash is string =>
+            typeof hash === 'string' && /^[0-9a-f]{64}$/u.test(hash) && !answeredCas.has(hash) && !pending.has(hash)))].slice(0, 256)
+          if (hashes.length > 0) pendingCasPush = [...pendingCasPush, ...await local.getCasNodes(hashes)]
+        }
         const sentById = new Map(sentCas.map(node => [node.hash, node]))
         let casStored = sentCas.length
         for (const r of reply.casRejected ?? []) {

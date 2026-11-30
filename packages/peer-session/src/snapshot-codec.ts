@@ -44,7 +44,7 @@
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, sha256Sync, type CborMapKey, type CborValue } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import { CLAIM_FORMAT, DOMAINS, signClaim, signDomain, verifyClaim, verifyDomain, type ComputationResult, type SignedClaim } from '@chronolog/protocol'
-import { computeIncludedSetDigest, decodeRecord, encodeRecord, evidenceDigest, hasReplayCheckpointCoverage, type AdmissionCheckpointPayload, type SignedAdmissionCheckpointPayload, type AdmissionEvidence, type SigningIdentity } from '@chronolog/authority'
+import { computeIncludedSetDigest, decodeRecord, encodeRecord, evidenceDigest, hasReferencedCheckpointCoverage, hasReplayCheckpointCoverage, type AdmissionCheckpointPayload, type SignedAdmissionCheckpointPayload, type AdmissionEvidence, type SigningIdentity } from '@chronolog/authority'
 import { computeBlobDagHash, decodeCasNode, hashCasNode, parseCasRef, type CasPartition } from '@chronolog/records'
 import {
   combineHistoryDigests,
@@ -483,7 +483,7 @@ export async function snapshotEvidence(header: SnapshotBundleHeader, verified: r
   if (p.stateRoot !== header.stateRoot || p.historyDigest !== header.historyDigest) return null
   if (header.derivation === null || p.derivation?.drvRef !== header.derivation.drvRef || p.derivation.outputRef !== header.derivation.outputRef || p.derivation.runtime !== header.derivation.runtime) return null
   if (p.includedSetDigest !== header.ops.digest) return null
-  if (hasReplayCheckpointCoverage(p)) {
+  if (hasReplayCheckpointCoverage(p) || hasReferencedCheckpointCoverage(p)) {
     // The admission evaluator only verifies compact evidence after resolving this signed set.
     return target
   }

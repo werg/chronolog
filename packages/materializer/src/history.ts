@@ -21,6 +21,8 @@ import {
 import {
   casRef,
   parseCasRef,
+  putBlobDag,
+  readBlobDag,
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
@@ -345,15 +347,19 @@ export async function putCoverage(cas: ContentAddressedStore, opIds: readonly st
   if (ids.some(id => !HASH.test(id))) throw new Error('COVERAGE_ID_INVALID')
   const packed = new Uint8Array(ids.length * 32)
   ids.forEach((id, index) => packed.set(hexToBytes(id), index * 32))
-  return casRef(await cas.put(encodeCanonicalCbor([COVERAGE_FORMAT, BigInt(ids.length), hexToBytes(computeIncludedSetDigest(ids)), packed]), [], partition))
+  return casRef((await putBlobDag(cas, encodeCanonicalCbor([COVERAGE_FORMAT, BigInt(ids.length), hexToBytes(computeIncludedSetDigest(ids)), packed]), partition)).hash)
 }
 
 /** Covered op ids (sorted) of a coverage ref: a `chronolog-coverage/v1` blob or a history root. */
 export async function readCoverageIds(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any' = 'any'): Promise<readonly string[]> {
   const hash = parseCasRef(ref)
-  const node = await cas.get(hash, partition)
-  if (node === null) throw new MissingDependencyError(hash, 'cas')
-  const raw = assertCanonicalCbor(node.bytes, DEFAULT_DECODE_LIMITS)
+  const bytes = await readBlobDag(cas, hash, partition, { maxBytes: DEFAULT_DECODE_LIMITS.maxBytes }).catch((error: unknown) => {
+    const missing = error instanceof Error ? /^CAS_BLOB_MISSING_NODE:([0-9a-f]{64})$/u.exec(error.message)?.[1] : undefined
+    if (missing !== undefined) throw new MissingDependencyError(missing, 'cas')
+    throw error
+  })
+  if (bytes === null) throw new MissingDependencyError(hash, 'cas')
+  const raw = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
   if (raw instanceof Array && raw[0] === COVERAGE_FORMAT) {
     const items: readonly unknown[] = raw
     const count = items[1], digest = items[2], packed = items[3]

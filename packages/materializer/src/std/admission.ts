@@ -302,6 +302,7 @@ function canonicalCheckpointMessage(payload) {
     format: 'chronolog-attestation/v1', kind: 'checkpoint',
     drvRef: derivation.drvRef, outputRef: derivation.outputRef, runtime: derivation.runtime,
     context: payload,
+    ...(typeof payload.coverageRef === 'string' ? { notes: 'chronolog-coverage/v1' } : {}),
   });
   return payload.coverage === 'chronolog-replay-output/v2' ? 'chronolog/admission-replay/v1:' + message : message;
 }
@@ -481,7 +482,7 @@ function evaluateHistoryAdmission(schedule, members, input) {
       }
     }
 
-    const compact = p.coverage === 'chronolog-replay-output/v2';
+    const compact = p.coverage === 'chronolog-replay-output/v2' || Object.hasOwn(p, 'coverageRef');
     const coverage = compact ? input.resolvedCoverage && input.resolvedCoverage[item.origIdx] : null;
     if (compact && (!Array.isArray(coverage) || p.inclusions !== undefined)) continue;
     const res = verifyEvidenceForRule(scope.entry.policy, ev, members);

@@ -26,6 +26,7 @@ import {
   encodeRecord,
   evaluateAdmission,
   evidenceDigest,
+  hasReferencedCheckpointCoverage,
   hasReplayCheckpointCoverage,
   type AdmissionCheckpointPayload,
   type SignedAdmissionCheckpointPayload,
@@ -36,7 +37,7 @@ import {
 import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, putCoverage, readCoverageIds, readReplayAdmissionCoverage, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
 import type { ComputationResult, SignedClaim } from '@chronolog/protocol'
 import type { DerivationTrust } from './derivation-trust.js'
-import { parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
+import { decodeCasNode, parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { standardModuleHashes } from './standard-modules.js'
 import type { FactStore } from './fact-store.js'
 import { StoredSnapshotBundle } from './snapshot-bundle-store.js'
@@ -500,6 +501,21 @@ export class SessionSnapshots {
     if (excluded !== null && !replacesExcluded) return false
     if (options.force !== true && !replacesExcluded && !this.#o.mainIsControlOnly() && opIds.length <= this.#o.kernel().revision('local').orderLength) return false
     if (header !== undefined && this.#rejectedBundles.has(rejectionKey(header.sealer, cache.stateRoot, cache.historyDigest))) return false
+    // Load only the public coverage subgraphs named by the bundle's embedded checkpoint proofs
+    // before evaluating them. The policy and all other state still come from this replica.
+    if (header !== undefined && casNodes.length > 0) {
+      const provided = new Map(casNodes.filter(node => node.partition === 'public').map(node => [node.hash, node]))
+      const needed = new Set(header.evidence.flatMap(({ payload }) =>
+        hasReferencedCheckpointCoverage(payload) ? [parseCasRef(payload.coverageRef)] : []))
+      const nodes: SessionCasNode[] = []
+      for (const hash of needed) {
+        const node = provided.get(hash)
+        if (node === undefined) continue
+        nodes.push(node)
+        for (const link of decodeCasNode(node.bytes).links) needed.add(link)
+      }
+      if (nodes.length > 0) await this.#o.cas.putManyVerified(nodes)
+    }
     // Trust comes from this replica's own state (its control replay, or what it materialized
     // itself before this adoption), never from the bundle or the host.
     let trust: 'verified' | 'trusted' | 'provisional' = 'verified'
@@ -818,7 +834,7 @@ export class SessionSnapshots {
     let targetClosed = -1n
     for (const ev of verified) {
       const p = ev.payload as Partial<SignedAdmissionCheckpointPayload> | null
-      if (p === null || typeof p !== 'object' || (!hasReplayCheckpointCoverage(p) && !Array.isArray(p.inclusions)) || typeof p.stateRoot !== 'string') continue
+      if (p === null || typeof p !== 'object' || (!hasReplayCheckpointCoverage(p) && !hasReferencedCheckpointCoverage(p) && !Array.isArray(p.inclusions)) || typeof p.stateRoot !== 'string') continue
       const closed = BigInt(p.closedThroughMs ?? -1n)
       if (closed > targetClosed) { target = ev; targetClosed = closed }
     }
@@ -835,7 +851,7 @@ export class SessionSnapshots {
       if (payload.derivation === undefined) return null
       try {
         const cache = await readReplayCheckpoint(this.#o.cas, payload.derivation.outputRef)
-        const covered = new Set(hasReplayCheckpointCoverage(payload)
+        const covered = new Set(hasReplayCheckpointCoverage(payload) || hasReferencedCheckpointCoverage(payload)
           ? await readReplayAdmissionCoverage(this.#o.cas, payload, this.#o.logId, this.#o.privateLog)
           : payload.inclusions.map(i => i.opId))
         if (cache.logId !== this.#o.logId || cache.blindHostMode !== this.#o.blindHostMode ||
@@ -846,7 +862,9 @@ export class SessionSnapshots {
         for (const p of new Set([...Object.keys(states), ...Object.keys(cache.historyDigests)])) partitions[p] = { stateRoot: states[p] ?? null, historyDigest: cache.historyDigests[p] ?? null }
         this.#attested = {
           key, cache, partitions, derivation: payload.derivation,
-          roots: new Set([parseCasRef(payload.derivation.drvRef), parseCasRef(payload.derivation.outputRef)]),
+          roots: new Set([parseCasRef(payload.derivation.drvRef), parseCasRef(payload.derivation.outputRef),
+            ...chain.flatMap(({ payload }) => hasReferencedCheckpointCoverage(payload) ? [parseCasRef(payload.coverageRef)] : []),
+          ]),
         }
       } catch { return null }
     }
@@ -961,7 +979,9 @@ export class SessionSnapshots {
     this.#rememberExport(cache.stateRoot, roots)
     let casNodes: SessionCasNode[]
     if (options.includeReachableCas === false) {
-      casNodes = []
+      const coverage = evidence.flatMap(({ payload }) =>
+        hasReferencedCheckpointCoverage(payload) ? [parseCasRef(payload.coverageRef)] : [])
+      casNodes = coverage.length > 0 ? await this.#o.content.exportReachable(coverage) : []
       if (derivation !== null) {
         const hash = parseCasRef(derivation.outputRef)
         const partition = this.#o.privateLog && !this.#o.blindHostMode ? 'private' as const : 'public' as const

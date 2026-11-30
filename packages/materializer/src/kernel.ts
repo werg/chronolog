@@ -1,4 +1,4 @@
-import { hasReplayCheckpointCoverage } from '@chronolog/authority'
+import { hasReferencedCheckpointCoverage, hasReplayCheckpointCoverage } from '@chronolog/authority'
 import { perfCount, perfTimeAsync, utf8 } from '@chronolog/canonical'
 import type { ReplayStepProof } from './replay-steps.js'
 import type { ComputationResult } from '@chronolog/protocol'
@@ -3533,10 +3533,13 @@ export class TopicKernel {
       this.#admissionMissing.clear()
       let resolvedCoverage: Record<number, readonly string[]> | undefined
       // Only this version of the stock policy consumes the runtime-verified coverage.
-      if (reducersConfig.imports[binding.module] === STANDARD_MODULE_IMPORTS['chronolog/admission']) {
+      const admissionRef = reducersConfig.imports[binding.module]
+      if (admissionRef === STANDARD_MODULE_IMPORTS['chronolog/admission'] ||
+          admissionRef === 'cas:sha256-3807b73cefb04c3a424771bf2558983ea86ca66f930220eaac3041a580ea83f5') {
         for (const [index, evidence] of input.evidence.entries()) {
           const checkpoint = (evidence as { readonly payload?: unknown } | null)?.payload
-          if (!hasReplayCheckpointCoverage(checkpoint)) continue
+          if (!hasReplayCheckpointCoverage(checkpoint) &&
+              !(admissionRef === STANDARD_MODULE_IMPORTS['chronolog/admission'] && hasReferencedCheckpointCoverage(checkpoint))) continue
           const { readReplayAdmissionCoverage } = await import('./replay-derivation.js')
           try {
             const ids = await readReplayAdmissionCoverage(this.cas, checkpoint, this.logIdHex, this.genesis.privateLog)
