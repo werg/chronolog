@@ -2990,7 +2990,8 @@ export class TopicKernel {
     if (req.kind !== 'replay-step') return invalid('verify_kind_unknown')
     if (this.genesis.privateLog) return invalid('private_log_unsupported')
     const fuel = config.verifierFuel ?? 'inherit'
-    const budget = fuel === 'inherit' ? 64 * this.genesis.limits.maxFuel : fuel.mode === 'unmetered' ? Number.MAX_SAFE_INTEGER : fuel.max
+    // Default: any valid step (MAX_STEP_OPS ops), so a default step commitment is always provable.
+    const budget = fuel === 'inherit' ? 4096 * this.genesis.limits.maxFuel : fuel.mode === 'unmetered' ? Number.MAX_SAFE_INTEGER : fuel.max
     const key = canonicalJson({ request, budget })
     const memo = this.#verdicts.get(key)
     if (memo !== undefined) return memo

@@ -161,7 +161,7 @@ A quorum is a fallback. A replay claim can also be proven wrong by anyone, witho
   - `proof-invalid`: the op is rejected (`proof_invalid`, with the reason as detail).
   
   A new proof replaces an earlier round of the same claim, lifting that round's sanctions. The same proof again is rejected (`reopen_not_new`). A proven refutation is final except through a known-bug `fault` declaration.
-- **Verifier fuel:** `$reducers.verifierFuel` is the verifier binding's fuel policy. Its budget is counted as the step's op count times the verified log's per-call `maxFuel`. `'inherit'` (or absent) means 64 ops' worth of this log's `limits.maxFuel`; `{ mode: 'metered', max }` and `{ mode: 'unmetered' }` work as for bindings. A step over budget gets `proof-invalid` / `verifier_fuel_exceeded` and falls back to the quorum. It is never a judgment of the claim.
+- **Verifier fuel:** `$reducers.verifierFuel` is the verifier binding's fuel policy. Its budget is counted as the step's op count times the verified log's per-call `maxFuel`. `'inherit'` (or absent) means any valid step: 4,096 ops (`MAX_STEP_OPS`) times this log's `limits.maxFuel`; `{ mode: 'metered', max }` and `{ mode: 'unmetered' }` work as for bindings. A step over budget gets `proof-invalid` / `verifier_fuel_exceeded` and falls back to the quorum. It is never a judgment of the claim.
 - Private logs refuse in-kernel verification (`private_log_unsupported`), because the blind host could not reach the same verdict. Their claims use the quorum.
 
 ## Non-reproducible derivations

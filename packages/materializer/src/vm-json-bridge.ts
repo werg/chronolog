@@ -1,6 +1,6 @@
 import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { HOST_BYTES_PER_FUEL } from './wasm-sandbox.js'
-import { adoptJsonShape, entrySize, jsonShape, JSON_LIMITS_DETAIL, normalizeShared, withinJsonLimits } from './json-tree.js'
+import { adoptJsonShape, entrySize, jsonShape, JSON_LIMITS_DETAIL, JSON_MAX_NODES, normalizeShared, withinJsonLimits } from './json-tree.js'
 
 /**
  * JSON across the QuickJS boundary in O(touched + new), not O(state).
@@ -194,7 +194,7 @@ const __viewExport = (out) => {
   const nodes = [];
   let count = 0;
   const put = (c, vals, links, depth, path) => {
-    if (++count > ${16_384}) throw new TypeError('INVALID_STATE: Value exceeds depth/node limits at ' + path);
+    if (++count > ${JSON_MAX_NODES}) throw new TypeError('INVALID_STATE: Value exceeds depth/node limits at ' + path);
     const t = typeof c;
     if (c === null || t === 'boolean' || t === 'string') { vals[vals.length] = c; return; }
     if (t === 'number') {

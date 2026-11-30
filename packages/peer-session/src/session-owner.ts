@@ -1,5 +1,5 @@
 import { check } from '@chronolog/authority'
-import type { JsonValue } from '@chronolog/protocol'
+import { JSON_MAX_VALUES, type JsonValue } from '@chronolog/protocol'
 import type { EphemeralSignal, SignalSubscribeOptions, SignalSendOptions, SignalPayload } from '@chronolog/signals'
 import type { ApplicationSession } from './session.js'
 import type { SqlBranch } from './sql-extensions.js'
@@ -29,16 +29,25 @@ interface RequestContext { readonly lifetime: AbortController; readonly signal: 
 const isArray = (value: unknown): boolean => Array.isArray(value)
 const CONTROLS = new Set(['close', 'attachment.ping', 'attachment.suspend', 'attachment.resume', 'view.release', 'sqlBranch.close', 'content.cancel', 'content.blobAbortWrite', 'content.blobCloseRead', 'signals.close', 'upload.discard'])
 
+/**
+ * Bound on one request into the owner. Above what an op may carry (`JSON_MAX_VALUES` values at JSON
+ * depth 32, 16 MiB), with room for the request envelope: a page never meets this before a protocol
+ * limit. Strings count 3 bytes per UTF-16 unit (their worst-case UTF-8 size).
+ */
+const REQUEST_MAX_NODES = JSON_MAX_VALUES + 65_536
+const REQUEST_MAX_DEPTH = 48
+const REQUEST_MAX_BYTES = 64 * 1024 * 1024
+
 function requestBudget(value: unknown): void {
   let nodes = 0, bytes = 0
   const walk = (item: unknown, depth: number): void => {
-    check(++nodes <= 16384 && depth <= 32, 'ENDPOINT_REQUEST_SIZE_LIMIT')
+    check(++nodes <= REQUEST_MAX_NODES && depth <= REQUEST_MAX_DEPTH, 'ENDPOINT_REQUEST_SIZE_LIMIT')
     if (item instanceof Uint8Array) bytes += item.length
     else if (typeof item === 'string') bytes += item.length * 3
     else if (Array.isArray(item)) for (const child of item) walk(child, depth + 1)
     else if (item !== null && typeof item === 'object') for (const [key, child] of Object.entries(item)) { bytes += key.length * 3; walk(child, depth + 1) }
     else check(item === null || typeof item === 'number' || typeof item === 'boolean' || typeof item === 'bigint' || item === undefined, 'ENDPOINT_REQUEST_INVALID')
-    check(bytes <= 4 * 1024 * 1024, 'ENDPOINT_REQUEST_SIZE_LIMIT')
+    check(bytes <= REQUEST_MAX_BYTES, 'ENDPOINT_REQUEST_SIZE_LIMIT')
   }
   walk(value, 0)
 }
