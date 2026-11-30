@@ -100,6 +100,18 @@ function run(store, method, args) {
     store.remove.run(args.key); store.used -= prior
     return undefined
   }
+  if (method === 'deleteMany') {
+    if (!Array.isArray(args.keys) || args.keys.length > 1024) error('BYTES_STORE_BATCH_LIMIT')
+    for (const key of args.keys) validate(store, key)
+    let used = store.used
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const key of new Set(args.keys)) { used -= Number(store.size.get(key)?.bytes ?? 0); store.remove.run(key) }
+      db.exec('COMMIT')
+      store.used = used
+    } catch (cause) { try { db.exec('ROLLBACK') } catch {} throw cause }
+    return undefined
+  }
   if (method === 'keyPage') return store.keyPage.all(args.from).map(row => row.key)
   if (method === 'page') {
     const value = []; let bytes = 0

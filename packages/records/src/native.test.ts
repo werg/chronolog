@@ -96,6 +96,24 @@ it('deletes durable local bytes, reclaims quota, and preserves absent keys on re
   } finally { await store.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
+it('deletes many keys in batched transactions: absent and repeated keys, quota and reopen', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'chronolog-delete-many-')), path = join(directory, 'peer.sqlite')
+  let store = await NativeBytesStore.open(path)
+  try {
+    const keys = Array.from({ length: 2_500 }, (_, i) => `k/${String(i).padStart(5, '0')}`)
+    for (let at = 0; at < keys.length; at += 128) await store.putMany(keys.slice(at, at + 128).map(key => ({ key, value: Uint8Array.of(1, 2) })))
+    expect(store.usageBytes()).toBe(5_000)
+    // Past one 1,024-key transaction, with a repeated and an absent key.
+    await store.deleteMany([...keys.slice(0, 2_400), keys[0]!, 'absent'])
+    expect(store.usageBytes()).toBe(200)
+    await store.close()
+    store = await NativeBytesStore.open(path)
+    expect(await store.keys('k/')).toEqual(keys.slice(2_400))
+    expect(store.usageBytes()).toBe(200)
+    await store.deleteMany([])
+  } finally { await store.close(); await rm(directory, { recursive: true, force: true }) }
+})
+
 it('serves many separate SQLite files from one pool worker that exits after the last close', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'chronolog-pool-'))
   const stores: NativeBytesStore[] = []
