@@ -65,6 +65,8 @@ const BRANCH_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const ROUTE_TARGET = /^(?:account:[A-Za-z0-9_.:-]{1,128}|pk:[0-9a-f]{64}|invite:[0-9a-f]{32}|link:[A-Za-z0-9_.:-]{1,128})$/;
 const SCOPE_NAME = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const OPAQUE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+// An org group a host attests (e.g. \`github-team:acme/infra\`, \`google-domain:acme.com\`); lowercase.
+const GROUP_ID = /^[a-z0-9][a-z0-9_.:/-]{0,191}$/;
 const FORMAT_V2 = 'chronolog-publications/v2';
 const MAX_BRANCHES = 64;
 const MAX_ROUTES = 512;
@@ -176,7 +178,7 @@ function cleanBranchPolicy(raw) {
   const rLinks = cleanStringList(rIn.links, OPAQUE_ID, 128);
   if (rLinks === null) return null;
   if (rLinks && rLinks.length) read.links = rLinks;
-  const rGroups = cleanStringList(rIn.groups, OPAQUE_ID, 64);
+  const rGroups = cleanStringList(Array.isArray(rIn.groups) ? rIn.groups.map(g => (typeof g === 'string' ? g.toLowerCase() : g)) : rIn.groups, GROUP_ID, 64);
   if (rGroups === null) return null;
   if (rGroups && rGroups.length) read.groups = rGroups;
   if (rIn.hidden === true) read.hidden = true;

@@ -288,7 +288,9 @@ export const HOST_ATTESTATION_DOMAIN = 'chronolog/host-attestation/v2'
  * `[issuedAt - HOST_ATTESTATION_SKEW_MS, issuedAt + HOST_ATTESTATION_MAX_AGE_MS]`
  * (`hostAttestationTimeError`). `grant` names what the record is: `member` (the default when
  * absent) admits a member through `setMember`; `pass` is a host pass (`HostPassPayload`), which
- * never admits a member.
+ * never admits a member. A member record may carry `groups`, the account's host-verified org groups
+ * (at most 256 distinct lowercase ids, ascending), which `read.groups` branch policies read and
+ * `refreshAttestation` updates.
  */
 export interface HostAttestationPayload {
   readonly logId: string

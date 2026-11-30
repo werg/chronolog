@@ -7,7 +7,7 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-53b329749a3b185da427c65d93ca63b61ca649c7a779fb3ec5c4ff73a3971d8c",
+    ref: "cas:sha256-fda81aeb1ff9e938e592147972bb251badfcefd76e26de240592395e2d8cf852",
     imports: ["chronolog:crypto"],
     exports: ["authorizeLogTarget","parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
@@ -1207,7 +1207,7 @@ function countInviteUse(admission, attPayload) { if ((__jet_c.p += 1744) > __jet
  * Verify a host attestation bound to this log and to the admitting operation's time.
  * Returns null when valid, otherwise a rejection.
  */
-function verifyHostAttestation(cur, att, member, tx, ctx) { if ((__jet_c.p += 12016) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function verifyHostAttestation(cur, att, member, tx, ctx) { if ((__jet_c.p += 12752) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const hostKey = cur.admission && cur.admission.hostKey;
   if (!hostKey || !HEX32.test(hostKey) || !att || typeof att !== 'object' || !HEX64.test(att.signature || '')) {
     return { ok: false, code: 'attestation_invalid' };
@@ -1240,7 +1240,23 @@ function verifyHostAttestation(cur, att, member, tx, ctx) { if ((__jet_c.p += 12
   if (p.pqWrapKey !== undefined && p.pqWrapKey !== null && p.pqWrapKey !== member.pqWrapKey) {
     return { ok: false, code: 'attestation_wrap_key_mismatch' };
   }
+  if (p.groups !== undefined && !attestedGroupsValid(p.groups)) return { ok: false, code: 'attestation_groups_invalid' };
   return null;
+ } finally { __jet_c.d--; } }
+
+/**
+ * `groups` of a host attestation: the account's verified org groups when the host signed it
+ * (branch reads by `read.groups` use only these). Canonical: at most 256 distinct lowercase ids,
+ * sorted, so one membership has one signed form.
+ */
+function attestedGroupsValid(groups) { if ((__jet_c.p += 1072) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!Array.isArray(groups) || groups.length > 256) return false;
+  for (let i = 0; i < groups.length; i++) { if ((__jet_c.p += 1712) > __jet_c.next) __jet_c.tick(); {
+    const g = groups[i];
+    if (typeof g !== 'string' || !/^[a-z0-9][a-z0-9_.:/-]{0,191}$/.test(g)) return false;
+    if (i > 0 && !(groups[i - 1] < g)) return false;
+  } }
+  return true;
  } finally { __jet_c.d--; } }
 
 function epochHolds(entry, pk) { if ((__jet_c.p += 1360) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
@@ -1527,7 +1543,7 @@ const attestedAdmission = defineAdmission({
   })); } finally { __jet_c.d--; } },
   controls: env => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (env.can('administrator', env.tx.author)); } finally { __jet_c.d--; } },
 
-  reduce(env) { if ((__jet_c.p += 36848) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(env) { if ((__jet_c.p += 44240) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const { cur, input, tx, ctx, atMs } = env;
     const authorIsAdmin = env.can('administrator', tx.author);
 
@@ -1568,6 +1584,31 @@ const attestedAdmission = defineAdmission({
       }
       if (input.attestation && !prev) admission = countInviteUse(admission, input.attestation.payload);
       return { ok: true, state: { ...cur, members: nextMembers, admission }, events: [{ topic: '$admission.member', payload: { publicKey: next.publicKey } }] };
+    }
+
+    if (input.action === 'refreshAttestation') {
+      // A newer host attestation for an existing member (its verified org `groups` changed, or
+      // it simply expired): only `attested` changes, never a role. The member itself or an
+      // administrator submits it; it must be newer than the recorded one, for the same account and
+      // subject, so an older attestation can never be replayed to restore groups.
+      const pk = input.attestation && input.attestation.payload ? input.attestation.payload.publicKey : null;
+      const prev = typeof pk === 'string' ? memberIn(cur.members, pk) : null;
+      if (!prev) return { ok: false, code: 'member_required' };
+      if (!authorIsAdmin && tx.author !== prev.publicKey) return { ok: false, code: 'admin_required' };
+      const rejected = verifyHostAttestation(cur, input.attestation, prev, tx, ctx);
+      if (rejected) return rejected;
+      const next = attestedFrom(input.attestation, prev.publicKey);
+      if (!next) return { ok: false, code: 'attestation_invalid' };
+      const recorded = attestedRecord(prev.attested, prev.publicKey);
+      if (recorded) {
+        if (recorded.accountId !== next.accountId || recorded.subject !== next.subject) return { ok: false, code: 'attestation_subject_mismatch' };
+        if (!(next.attestation.payload.issuedAt > recorded.attestation.payload.issuedAt)) return { ok: false, code: 'attestation_not_newer' };
+      }
+      return {
+        ok: true,
+        state: { ...cur, members: putMember(cur.members, { ...prev, attested: next }) },
+        events: [{ topic: '$admission.member', payload: { publicKey: prev.publicKey } }],
+      };
     }
 
     if (input.action === 'requestRecovery') {
@@ -3488,11 +3529,11 @@ return { monotonicSeals, privateSeals, default: __jet_default };
   },
   "chronolog/publications": {
     spec: "chronolog/publications",
-    ref: "cas:sha256-ddf2e2d04620149a26910ff50e5f0a6577d3998621c371a0f67faf9f50bca123",
+    ref: "cas:sha256-ffc5a4b0eb0229661a64c678e7e32138cc713b8a388d4d07140527e83d067c95",
     imports: ["chronolog:crypto","chronolog:cas"],
     exports: ["signedReleases"],
     instantiate(__jet_rt, __jet_c) {
-if ((__jet_c.p += 3888) > __jet_c.next) __jet_c.tick();
+if ((__jet_c.p += 4048) > __jet_c.next) __jet_c.tick();
 const { verifyEd25519, canonicalJson } = __jet_rt.import("chronolog:crypto");
 const { get: casGet } = __jet_rt.import("chronolog:cas");
 const HEX32 = /^[0-9a-f]{64}$/;
@@ -3502,6 +3543,8 @@ const BRANCH_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const ROUTE_TARGET = /^(?:account:[A-Za-z0-9_.:-]{1,128}|pk:[0-9a-f]{64}|invite:[0-9a-f]{32}|link:[A-Za-z0-9_.:-]{1,128})$/;
 const SCOPE_NAME = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const OPAQUE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+// An org group a host attests (e.g. `github-team:acme/infra`, `google-domain:acme.com`); lowercase.
+const GROUP_ID = /^[a-z0-9][a-z0-9_.:/-]{0,191}$/;
 const FORMAT_V2 = 'chronolog-publications/v2';
 const MAX_BRANCHES = 64;
 const MAX_ROUTES = 512;
@@ -3705,7 +3748,7 @@ function cleanStringList(raw, re, max) { if ((__jet_c.p += 1360) > __jet_c.next)
   return out;
  } finally { __jet_c.d--; } }
 
-function cleanBranchPolicy(raw) { if ((__jet_c.p += 21552) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function cleanBranchPolicy(raw) { if ((__jet_c.p += 22064) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const kind = raw.kind === undefined ? 'shared' : raw.kind;
   if (kind !== 'shared' && kind !== 'personal') return null;
@@ -3755,7 +3798,7 @@ function cleanBranchPolicy(raw) { if ((__jet_c.p += 21552) > __jet_c.next) __jet
   const rLinks = cleanStringList(rIn.links, OPAQUE_ID, 128);
   if (rLinks === null) return null;
   if (rLinks && rLinks.length) read.links = rLinks;
-  const rGroups = cleanStringList(rIn.groups, OPAQUE_ID, 64);
+  const rGroups = cleanStringList(Array.isArray(rIn.groups) ? rIn.groups.map(g => { if ((__jet_c.p += 464) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return ((typeof g === 'string' ? g.toLowerCase() : g)); } finally { __jet_c.d--; } }) : rIn.groups, GROUP_ID, 64);
   if (rGroups === null) return null;
   if (rGroups && rGroups.length) read.groups = rGroups;
   if (rIn.hidden === true) read.hidden = true;
@@ -3794,34 +3837,32 @@ function branchWriteAllowed(ctx, author, policy, isPublisher) { if ((__jet_c.p +
  } finally { __jet_c.d--; } }
 
 
-function branchPrincipalGroups(ctx, principal) { if ((__jet_c.p += 4208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+/**
+ * The org groups the host attested for a principal: \`attested.attestation.payload.groups\` of the
+ * \`$admission\` records of its admitted keys (or of its account), which the admission reducer
+ * verified against the host key when it recorded them (at admission or \`refreshAttestation\`).
+ * Nothing else names a group: no input, query or caller field is read.
+ */
+function branchAttestedGroups(ctx, principal) { if ((__jet_c.p += 3760) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const out = new Set();
-  if (Array.isArray(principal.groups)) {
-    for (const g of principal.groups) { if ((__jet_c.p += 624) > __jet_c.next) __jet_c.tick(); {
-      if (typeof g === 'string' && g) out.add(g.toLowerCase());
-    } }
-  }
   const adm = ctx && typeof ctx.topic === 'function' ? ctx.topic('$admission') : null;
   const members = adm && typeof adm === 'object' ? adm.members : null;
-  if (members && typeof members === 'object') {
-    const keys = Array.isArray(principal.keys) ? principal.keys : [];
-    const accountId = typeof principal.accountId === 'string' && principal.accountId ? principal.accountId : null;
-    const visit = rec => { if ((__jet_c.p += 2832) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-      if (!rec || typeof rec !== 'object') return;
-      const att = rec.attested;
-      if (!att || typeof att !== 'object' || !Array.isArray(att.groups)) return;
-      const pk = typeof rec.publicKey === 'string' ? rec.publicKey : null;
-      if ((pk && keys.includes(pk)) || (accountId && att.accountId === accountId)) {
-        for (const g of att.groups) { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (typeof g === 'string' && g) out.add(g.toLowerCase()); }
-      }
-     } finally { __jet_c.d--; } };
-    for (const bucketKey of Object.keys(members)) { if ((__jet_c.p += 1296) > __jet_c.next) __jet_c.tick(); {
-      const val = members[bucketKey];
-      if (!val || typeof val !== 'object') continue;
-      if (typeof val.publicKey === 'string') visit(val);
-      else for (const k of Object.keys(val)) { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); visit(val[k]); }
-    } }
-  }
+  if (!members || typeof members !== 'object') return out;
+  const keys = Array.isArray(principal.keys) ? principal.keys : [];
+  const accountId = typeof principal.accountId === 'string' && principal.accountId ? principal.accountId : null;
+  const visit = (pk, rec) => { if ((__jet_c.p += 2736) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    const att = rec && typeof rec === 'object' ? rec.attested : null;
+    const payload = att && att.attestation && att.attestation.payload;
+    if (!payload || !Array.isArray(payload.groups) || payload.publicKey !== pk) return;
+    if (keys.includes(pk) || (accountId && att.accountId === accountId)) {
+      for (const g of payload.groups) { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (typeof g === 'string' && g) out.add(g.toLowerCase()); }
+    }
+   } finally { __jet_c.d--; } };
+  for (const k of Object.keys(members)) { if ((__jet_c.p += 1424) > __jet_c.next) __jet_c.tick(); {
+    const v = members[k];
+    if (/^[0-9a-f]{64}$/.test(k)) visit(k, v);
+    else if (/^[0-9a-f]{2}$/.test(k) && v && typeof v === 'object') for (const pk of Object.keys(v)) { if ((__jet_c.p += 560) > __jet_c.next) __jet_c.tick(); if (pk.slice(0, 2) === k) visit(pk, v[pk]); }
+  } }
   return out;
  } finally { __jet_c.d--; } }
 
@@ -3855,7 +3896,7 @@ function branchReadAllowed(ctx, branches, branch, rawPrincipal) { if ((__jet_c.p
     return { allowed: true, hidden };
   }
   if (Array.isArray(read.groups) && read.groups.length > 0) {
-    const held = branchPrincipalGroups(ctx, p);
+    const held = branchAttestedGroups(ctx, p);
     if (read.groups.some(g => { if ((__jet_c.p += 496) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof g === 'string' && held.has(g.toLowerCase())); } finally { __jet_c.d--; } })) return { allowed: true, hidden };
   }
   return { allowed: false, hidden };

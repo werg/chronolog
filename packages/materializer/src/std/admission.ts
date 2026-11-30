@@ -1064,7 +1064,23 @@ function verifyHostAttestation(cur, att, member, tx, ctx) {
   if (p.pqWrapKey !== undefined && p.pqWrapKey !== null && p.pqWrapKey !== member.pqWrapKey) {
     return { ok: false, code: 'attestation_wrap_key_mismatch' };
   }
+  if (p.groups !== undefined && !attestedGroupsValid(p.groups)) return { ok: false, code: 'attestation_groups_invalid' };
   return null;
+}
+
+/**
+ * \`groups\` of a host attestation: the account's verified org groups when the host signed it
+ * (branch reads by \`read.groups\` use only these). Canonical: at most 256 distinct lowercase ids,
+ * sorted, so one membership has one signed form.
+ */
+function attestedGroupsValid(groups) {
+  if (!Array.isArray(groups) || groups.length > 256) return false;
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    if (typeof g !== 'string' || !/^[a-z0-9][a-z0-9_.:/-]{0,191}$/.test(g)) return false;
+    if (i > 0 && !(groups[i - 1] < g)) return false;
+  }
+  return true;
 }
 
 function epochHolds(entry, pk) {
@@ -1392,6 +1408,31 @@ export const attestedAdmission = defineAdmission({
       }
       if (input.attestation && !prev) admission = countInviteUse(admission, input.attestation.payload);
       return { ok: true, state: { ...cur, members: nextMembers, admission }, events: [{ topic: '$admission.member', payload: { publicKey: next.publicKey } }] };
+    }
+
+    if (input.action === 'refreshAttestation') {
+      // A newer host attestation for an existing member (its verified org \`groups\` changed, or
+      // it simply expired): only \`attested\` changes, never a role. The member itself or an
+      // administrator submits it; it must be newer than the recorded one, for the same account and
+      // subject, so an older attestation can never be replayed to restore groups.
+      const pk = input.attestation && input.attestation.payload ? input.attestation.payload.publicKey : null;
+      const prev = typeof pk === 'string' ? memberIn(cur.members, pk) : null;
+      if (!prev) return { ok: false, code: 'member_required' };
+      if (!authorIsAdmin && tx.author !== prev.publicKey) return { ok: false, code: 'admin_required' };
+      const rejected = verifyHostAttestation(cur, input.attestation, prev, tx, ctx);
+      if (rejected) return rejected;
+      const next = attestedFrom(input.attestation, prev.publicKey);
+      if (!next) return { ok: false, code: 'attestation_invalid' };
+      const recorded = attestedRecord(prev.attested, prev.publicKey);
+      if (recorded) {
+        if (recorded.accountId !== next.accountId || recorded.subject !== next.subject) return { ok: false, code: 'attestation_subject_mismatch' };
+        if (!(next.attestation.payload.issuedAt > recorded.attestation.payload.issuedAt)) return { ok: false, code: 'attestation_not_newer' };
+      }
+      return {
+        ok: true,
+        state: { ...cur, members: putMember(cur.members, { ...prev, attested: next }) },
+        events: [{ topic: '$admission.member', payload: { publicKey: prev.publicKey } }],
+      };
     }
 
     if (input.action === 'requestRecovery') {

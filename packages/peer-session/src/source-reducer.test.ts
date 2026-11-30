@@ -211,7 +211,7 @@ describe('chronolog/source (SQL repository)', () => {
     expect((await push(writer, 'bob-tag-denied', 7_100n, { ref: 'refs/tags/bob', expectedOldSha: null, newSha: c3.sha })).rejectionCode).toBe('publisher_required')
     expect((await push(writer, 'bob-ok', 8_000n, { ref: 'refs/heads/bob', expectedOldSha: null, newSha: bobCommit.sha, commits: [bobCommit.item] })).outcome).toBe('accepted')
     // A branch writer cannot change its own branch policy (only label / description) nor the
-    // default branch, and an unenforceable read policy (`groups`) is refused outright.
+    // default branch.
     const writerCfg = async (operationId: string, at: bigint, input: JsonValue) =>
       (await writer.submit({ operationId, authorTimestampMs: at, visibility: 'public', updates: [{ topic: '$publications', input }] })).materialized()
     expect((await writerCfg('bob-widen', 8_100n, { action: 'configureBranch', branch: 'bob', policy: { write: { mode: 'restricted', keys: [writer.identity.publicKey, admin.identity.publicKey] } } })).rejectionCode).toBe('admin_required')
@@ -219,8 +219,8 @@ describe('chronolog/source (SQL repository)', () => {
     expect((await writerCfg('bob-default', 8_300n, { action: 'setDefaultBranch', branch: 'bob' })).rejectionCode).toBe('admin_required')
     const groupsPolicy = await (await admin.submit({ operationId: 'cfg-groups', authorTimestampMs: 8_400n, visibility: 'public', updates: [{ topic: '$publications', input: { action: 'configureBranch', branch: 'grp', policy: { read: { mode: 'restricted', groups: ['g1'], hidden: true } } } }] })).materialized()
     expect(groupsPolicy.outcome).toBe('accepted')
-    expect((await admin.query('$publications', { kind: 'canRead', branch: 'grp', principal: { groups: ['g1'] } })).value).toEqual({ allowed: true, hidden: true })
-    expect((await admin.query('$publications', { kind: 'canRead', branch: 'grp', principal: { groups: ['other'] } })).value).toEqual({ allowed: false, hidden: true })
+    // Groups come only from host-attested `$admission` records (branch-groups.test.ts); a caller naming one is ignored.
+    expect((await admin.query('$publications', { kind: 'canRead', branch: 'grp', principal: { groups: ['g1'] } })).value).toEqual({ allowed: false, hidden: true })
 
     // `invite:<32-hex>` routes live directly in `$publications.routes` and resolve deterministically via `resolveBranch`.
     const invId = '11223344556677889900aabbccddeeff'
