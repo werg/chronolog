@@ -7,8 +7,11 @@ import type { AdmissionCheckpointPayload, AdmissionDecision, AdmissionEvidence, 
 import {
   decodeMaterializedCache,
   encodeMaterializedCache,
+  putReplayState,
+  readReplayState,
   seedStandardModules,
   TopicKernel,
+  type KernelMaterializedCache,
   type KernelOperationInput,
   type KernelOperationOutcome,
   type QuickJsSandboxOptions,
@@ -29,6 +32,7 @@ import {
   DEFAULT_GENESIS_LIMITS,
   DEFAULT_RUNTIME_MANIFEST,
   encodeLogGenesis,
+  genesisLogId,
   HOST_PASS_SATISFIES,
   isControlTopic,
   type ExecutionState,
@@ -38,6 +42,7 @@ import {
   type OperationCore,
 } from '@chronolog/protocol'
 import { finalizedInputs, materializeControl } from './control-plane.js'
+import { openSnapshotBundle } from './snapshot-codec.js'
 
 const HEX32 = /^[0-9a-f]{64}$/u
 
@@ -84,8 +89,11 @@ export async function collectControlReferencedCasHashes(options: {
   readonly verifiedEvidence?: readonly AdmissionEvidence[]
   readonly cas?: ContentAddressedStore
   readonly casNodes?: ReadonlyMap<string, Uint8Array>
+  /** Further roots kept with their subgraph (a blind host's accepted control state base). */
+  readonly roots?: readonly string[]
 }): Promise<Set<string>> {
   const roots = new Set<string>()
+  for (const ref of options.roots ?? []) roots.add(parseCasRef(ref))
   if (options.genesis !== undefined) {
     if (options.genesis.executionState?.public !== undefined) roots.add(parseCasRef(options.genesis.executionState.public))
     for (const [topic, val] of Object.entries(options.genesis.initialTopics)) {
@@ -273,6 +281,25 @@ export interface BlindHostControlOptions {
     readonly evidence?: readonly AdmissionEvidence[]
     readonly pinnedFrontier?: PinnedFrontier | null
   }
+  /**
+   * Replay from an accepted control state instead of genesis: a `chronolog-replay-state/v1` ref
+   * (control scope, public partition; its subgraph among `publicCasNodes`), e.g. from
+   * `controlStateBaseFromBundle` or `exportStateBase`. The replica needs none of the ops the state
+   * covers: later ops fold on top of it, and an op that may sort before it and that it does not
+   * cover is parked (`history/<opId>` pending dependency) until a newer base covers it.
+   * `summary().referencedCasHashes` then roots the state and only the ops it does not cover, so
+   * CAS that only covered ops named (e.g. lockbox sets the key chain pruned) becomes collectable.
+   * Trust: the caller accepted the state (it is not re-derived here). A restore falls back to it.
+   */
+  readonly base?: string
+}
+
+/** An accepted control state a blind host replays from (`BlindHostControlOptions.base`). */
+export interface BlindHostStateBase {
+  /** `cas:sha256-<hex>` of the `chronolog-replay-state/v1` record. */
+  readonly ref: string
+  /** The record's whole public subgraph (cache blob, coverage, execution state). */
+  readonly nodes: readonly BlindHostCasNode[]
 }
 
 /** Header of `BlindHostControl.exportState()` bytes (`u32be header length || header JSON || parts`). */
@@ -356,6 +383,7 @@ export class BlindHostControl {
   #admission: AdmissionDecision | null = null
   #queue: Promise<unknown> = Promise.resolve()
   #disposed = false
+  #base: { readonly ref: string; readonly cache: KernelMaterializedCache; readonly ids: ReadonlySet<string> } | null = null
   readonly #wasmModule: QuickJsSandboxOptions['wasmModule']
 
   private constructor(genesis: LogGenesis, cas: ContentAddressedStore, wasmModule: QuickJsSandboxOptions['wasmModule']) {
@@ -371,8 +399,47 @@ export class BlindHostControl {
     await seedStandardModules(cas)
     const control = new BlindHostControl(options.genesis, cas, options.wasmModule)
     await control.addCasNodes(options.publicCasNodes ?? [])
+    if (options.base !== undefined) {
+      try { await control.#adoptBase(options.base) } catch (error) { control.dispose(); throw error }
+    }
     if (options.restore !== undefined) await control.#restore(options.restore)
     return control
+  }
+
+  /** The accepted control state this replica replays from (null: genesis). */
+  get base(): string | null { return this.#base?.ref ?? null }
+
+  async #adoptBase(ref: string): Promise<void> {
+    let cache: KernelMaterializedCache
+    try { cache = await readReplayState(this.#cas, ref, 'public') } catch { throw new Error('BLIND_HOST_BASE_INVALID') }
+    if (!cache.blindHostMode || cache.logId !== bytesToHex(this.#probe.logId) || cache.orderOpIds.length !== 0) throw new Error('BLIND_HOST_BASE_INVALID')
+    this.#base = { ref, cache, ids: new Set(cache.frontierOpIds) }
+    this.#probe.dispose()
+    this.#probe = await this.#baseKernel()
+    this.#control = this.#probe
+    // The admitted kernel (used when evidence excludes ops) starts from the same state.
+    this.#admitted = await this.#baseKernel()
+  }
+
+  /** A kernel at the base state (a genesis kernel without one). */
+  async #baseKernel(): Promise<TopicKernel> {
+    const kernel = this.#newKernel()
+    if (this.#base !== null && !await kernel.restoreSnapshotFrontier(this.#base.cache)) {
+      kernel.dispose()
+      throw new Error('BLIND_HOST_BASE_INVALID')
+    }
+    return kernel
+  }
+
+  /**
+   * The replica's current admitted control state as a base for a later `open({ base })`: every
+   * folded op becomes covered. Host-computed, like `exportState`.
+   */
+  exportStateBase(): Promise<BlindHostStateBase> {
+    return this.#serial(async () => {
+      await this.#control.commitMaterializedCache()
+      return stateBaseNodes(this.#cas, this.genesis, this.#control.exportMaterializedCache({ suffix: false }))
+    })
   }
 
   /**
@@ -408,11 +475,11 @@ export class BlindHostControl {
         this.#restored = false
       }
       if (!this.#restored) {
-        // A partial restore leaves the kernels inconsistent: start both from genesis.
+        // A partial restore leaves the kernels inconsistent: start both from the base (or genesis).
         this.#probe.dispose()
         this.#admitted?.dispose()
-        this.#admitted = null
-        this.#probe = this.#newKernel()
+        this.#admitted = this.#base === null ? null : await this.#baseKernel()
+        this.#probe = await this.#baseKernel()
         this.#control = this.#probe
       }
     }
@@ -594,6 +661,7 @@ export class BlindHostControl {
       // A separate admitted kernel keeps the probe from rewinding back and forth when evidence
       // excludes ops.
       admitted: () => this.#admitted ??= this.#newKernel(),
+      ...(this.#base === null ? {} : { parkBeforeFrontier: true }),
     })
     this.#control = pass.control
     this.#admission = pass.admission
@@ -630,19 +698,23 @@ export class BlindHostControl {
       const roster = await extractControlAdmission(kernel)
       let finalizedTopics: Readonly<Record<string, JsonValue>> | null = null
       if (options.includeFinalized !== false && admission.closedThroughMs !== null) {
-        const finalKernel = this.#newKernel()
+        const finalKernel = await this.#baseKernel()
         try {
-          await finalKernel.materialize(finalizedInputs(publicOps, admission))
+          await finalKernel.materialize(finalizedInputs(publicOps, admission), this.#base === null ? {} : { parkBeforeFrontier: true })
           finalizedTopics = finalKernel.snapshot().topics
         } finally {
           finalKernel.dispose()
         }
       }
+      // From a base, only the ops it does not cover are roots: CAS that covered ops alone named
+      // is no longer needed to replay (the base state holds their effect).
+      const base = this.#base
       const referencedCasHashes = await collectControlReferencedCasHashes({
         genesis: this.genesis,
         topics: snap.topics,
         executionState: kernel.executionState,
-        publicOps: publicOps.map(op => op.core),
+        publicOps: (base === null ? publicOps : publicOps.filter(op => !base.ids.has(bytesToHex(op.opId)))).map(op => op.core),
+        ...(base === null ? {} : { roots: [base.ref] }),
         verifiedEvidence: admission.verifiedEvidence,
         cas: this.#cas,
       })
@@ -699,6 +771,47 @@ export class BlindHostControl {
     this.#disposed = true
     this.#probe.dispose()
     this.#admitted?.dispose()
+  }
+}
+
+async function stateBaseNodes(cas: ContentAddressedStore, genesis: LogGenesis, cache: KernelMaterializedCache): Promise<BlindHostStateBase> {
+  const ref = await putReplayState(cas, genesis, cache, 'control', 'public')
+  const nodes: BlindHostCasNode[] = []
+  for (const hash of await cas.reachable(new Set([parseCasRef(ref)]))) {
+    const node = await cas.get(hash, 'public')
+    if (node === null) throw new Error('BLIND_HOST_EXECUTION_STATE_MISSING')
+    nodes.push({ hash, bytes: encodeCasNode(node.bytes, node.links) })
+  }
+  return { ref, nodes }
+}
+
+/**
+ * A blind host's replay base from an accepted control bundle (scope `control`, a private log's
+ * plaintext public partition): the bundle's seal and header are checked, its whole frontier and
+ * suffix become the covered state. Trust is the caller's: pass only a bundle it accepted (e.g. one
+ * the log's snapshot policy trusts). Throws `BLIND_HOST_BASE_INVALID` for any other bundle.
+ */
+export async function controlStateBaseFromBundle(options: {
+  readonly genesis: LogGenesis
+  readonly bundle: Uint8Array
+  readonly publicCasNodes?: readonly BlindHostCasNode[]
+  readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
+}): Promise<BlindHostStateBase> {
+  const logId = bytesToHex(genesisLogId(encodeLogGenesis(options.genesis)))
+  const opened = await openSnapshotBundle(options.bundle, logId, options.genesis.privateLog, () => undefined)
+  if (opened === null || opened.header.scope !== 'control' || !opened.cache.blindHostMode) throw new Error('BLIND_HOST_BASE_INVALID')
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  await seedStandardModules(cas)
+  await cas.putManyVerified([
+    ...(options.publicCasNodes ?? []).map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })),
+    ...opened.casNodes.filter(n => n.partition === 'public').map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })),
+  ])
+  const kernel = new TopicKernel({ genesis: options.genesis, cas, blindHostMode: true, ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }) })
+  try {
+    if (!await kernel.restoreSnapshotFrontier(opened.cache)) throw new Error('BLIND_HOST_BASE_INVALID')
+    return await stateBaseNodes(cas, options.genesis, kernel.exportMaterializedCache({ suffix: false }))
+  } finally {
+    kernel.dispose()
   }
 }
 
