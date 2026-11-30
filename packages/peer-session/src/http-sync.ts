@@ -538,6 +538,8 @@ export interface HttpSyncReconcileResult {
    * `converged`: it then means this side holds everything the server can serve.
    */
   readonly unavailable?: readonly string[]
+  /** Ids this call pushed that the server took (its reply did not refuse them): now held there. */
+  readonly delivered?: readonly string[]
 }
 
 export interface HttpSyncClient {
@@ -653,6 +655,7 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
     let retryCas: MirrorCasNode[] = []
     const attempts = new Map<string, number>()
     const rejected = new Map<string, HttpSyncRejection>(), casRejected = new Map<string, HttpSyncCasRejection>()
+    const delivered = new Set<string>()
     let backoffMs = 0
     const retry = (key: string, retryable: boolean | undefined): boolean => {
       const n = (attempts.get(key) ?? 0) + 1
@@ -670,6 +673,7 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
       ...(casRejected.size > 0 ? { casRejected: [...casRejected.values()] } : {}),
       ...(refusedHeld().length > 0 ? { refused: refusedHeld() } : {}),
       ...(unavailableHeld().length > 0 ? { unavailable: unavailableHeld() } : {}),
+      ...(delivered.size > 0 ? { delivered: [...delivered] } : {}),
     })
 
     while (rounds < maxRounds) {
@@ -743,6 +747,8 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
         }
         const pushedIds = new Set(pushItems.map(item => item.id))
         let refusedNow = false
+        const refusedIds = new Set((reply.rejected ?? []).map(r => r.id))
+        for (const id of pushedIds) if (!refusedIds.has(id)) delivered.add(id)
         for (const r of reply.rejected ?? []) {
           if (!pushedIds.has(r.id)) continue
           if (retry(`fact:${r.id}`, r.retryable)) retryFacts.add(r.id)

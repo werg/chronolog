@@ -1906,6 +1906,20 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   /**
+   * Settle own encrypted ops whose current envelope a host or peer has stored (`delivered`, by
+   * envelope digest, e.g. sync-v3 `HttpSyncReconcileResult.delivered`): their `local-pending`
+   * records go, so a later key rotation does not rewrap them. A blind host never signs retention
+   * receipts, so without this an op that only ever reached the host would be rewrapped, and pushed
+   * again, on every rotation. An envelope sealed under a key that lost a concurrent rotation stays
+   * pending (it is rewrapped as before). Returns how many ops were settled.
+   */
+  settleDelivered(delivered: Iterable<string>): Promise<number> {
+    const digests = delivered instanceof Set ? delivered as ReadonlySet<string> : new Set(delivered)
+    if (digests.size === 0 || !this.genesis.privateLog) return Promise.resolve(0)
+    return this.#serial(() => this.#facts.settleDelivered(digest => digests.has(digest), pending => !this.#keyGroups.sealedUnderOnLogKey(pending)))
+  }
+
+  /**
    * Return `opId`s authored by `authorPublicKey` that this replica holds durably
    * (public ops and/or encrypted envelopes) and has not yet signed its own retention receipt for.
    * Used after P2P sync reconciliation to attest operations received out-of-band (e.g. host mailbox)

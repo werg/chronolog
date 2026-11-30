@@ -192,6 +192,8 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
       // The round completed: those facts were delivered or reported refused.
       for (const id of optimisticPush) fresh[scope].delete(id)
       reportPending()
+      // Own envelopes the host now stores are settled: a later rotation does not rewrap them.
+      if (scope === 'private' && result.delivered !== undefined) await session.settleDelivered(result.delivered)
       return result
     }
     let result = await reconcile()

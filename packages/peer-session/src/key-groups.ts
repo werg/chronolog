@@ -57,6 +57,7 @@ import type {
   KeyGroupEpoch,
   KeyGroupState,
   KeysTopicState,
+  LocalPendingOp,
   MemberRecord,
   SealedRecipientBox,
 } from './session-model.js'
@@ -372,6 +373,17 @@ export class KeyGroups {
    */
   /** Pending records last found current, by the `$keys`/`$reducers` state they were checked against. */
   readonly #rewrapCurrent = new WeakMap<object, { readonly state: string; readonly envelope: string }>()
+
+  /**
+   * True when `pending`'s current envelope is sealed under the on-log key of its epoch (that epoch
+   * has materialized with this commitment). Only such an envelope settles on delivery: one sealed
+   * under a key that lost a concurrent rotation stays pending, to be rewrapped.
+   */
+  sealedUnderOnLogKey(pending: Readonly<LocalPendingOp>): boolean {
+    const kernel = this.#o.kernel()
+    const group = this.#o.facts.envelopeGroup(pending.currentEnvelopeDigest) ?? this.topicGroup(pending.core.updates[0]?.topic ?? '', kernel)
+    return this.#onLogCommitment(group, pending.currentEpoch, kernel) === pending.currentCommitment
+  }
 
   async rewrapPendingLocalOps(kernel: TopicKernel): Promise<boolean> {
     if (!this.#o.privateLog || this.#o.blindHostMode) return false

@@ -46,6 +46,8 @@ The wire format is binary CBOR (`application/vnd.chronolog.sync-v3+cbor`) with r
 
 `link.pendingDelivery` counts facts this session authored that the link has not yet delivered to its host. A fact is added when it is authored and removed when a completed round pushed it or the host refused it, so the count stays above zero while the host is unreachable. `link.onPendingDelivery(count => ...)` reports every change; use it to detect the first write the device could not deliver. Facts delivered only to peers count until a round completes.
 
+Own envelopes a round delivered (`HttpSyncReconcileResult.delivered`: pushed and not refused) settle through `session.settleDelivered(envelopeDigests)`: a blind host signs no retention receipts, and without this every own op that only reached the host would be rewrapped, and pushed again, on each key rotation. Other transports call `settleDelivered` with the digests their host or peer stored.
+
 Received bytes are verified by `mergeFacts`, and only accepted ids count as held. Facts the link delivers are tagged `HTTP_SYNC_SOURCE` and are not pushed back. `httpSyncFactId(scope, bytes)` gives the id a store must index a fact under. On the server, `createHttpSyncHandler({ store })` serves any `BlindSyncStore` (`listIds`, `getFacts`, `putFacts`, optional `getCasNodes` and `getMeta`).
 
 ## Browser tab owners

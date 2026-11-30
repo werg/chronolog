@@ -452,6 +452,77 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
     }
   })
 
+  it('own envelopes the host stored settle: a later rotation neither rewraps nor re-pushes them', async () => {
+    const stores = { control: new Map<string, Uint8Array>(), mailbox: new Map<string, Uint8Array>() }
+    const cas = new Map<string, Uint8Array>()
+    const store: BlindSyncStore = {
+      listIds: scope => Promise.resolve([...stores[scope].keys()]),
+      getFacts: (scope, ids) => Promise.resolve(ids.flatMap(id => stores[scope].has(id) ? [{ id, bytes: stores[scope].get(id)! }] : [])),
+      async putFacts(scope, items, casPush) {
+        let accepted = 0
+        for (const item of items) {
+          if (await httpSyncFactId(scope, item.bytes) !== item.id) continue
+          if (!stores[scope].has(item.id)) { stores[scope].set(item.id, item.bytes); accepted++ }
+        }
+        for (const node of casPush) cas.set(node.hash, node.bytes)
+        return { accepted }
+      },
+      getCasNodes: (_scope, hashes) => Promise.resolve(hashes.flatMap(hash => cas.has(hash) ? [{ hash, bytes: cas.get(hash)! }] : [])),
+    }
+    const srv = await startWebServer(createHttpSyncHandler({ store }))
+    const [devA, devB, devC] = await Promise.all([0, 1, 2].map(() => openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
+    const created = await createLogGenesis({
+      creator: { publicKey: devA!.identity.publicKey, wrapKey: devA!.wrapKey.publicKey, reader: true, writer: true, administrator: true },
+      members: [
+        { publicKey: devB!.identity.publicKey, wrapKey: devB!.wrapKey.publicKey, reader: true, writer: true },
+        { publicKey: devC!.identity.publicKey, wrapKey: devC!.wrapKey.publicKey, reader: true, writer: true },
+      ],
+      privateLog: true,
+      imports: { 'app/notes': `export default {
+        reduce(state, tx) { const list = Array.isArray(state) ? state : []; return { ok: true, state: list.concat([tx.payload.text]) }; },
+        query(state) { return Array.isArray(state) ? state : []; },
+      };` },
+      topics: { notes: { module: 'app/notes' } },
+    })
+    const epochKeys = new Map<number, Uint8Array>([[0, created.epoch0Key!]])
+    const a = await createApplicationSession({ device: devA!, genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys })
+    const b = await createApplicationSession({ device: devB!, genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys })
+    const linkA = connectHttpSync(a, { baseUrl: srv.baseUrl, intervalMs: 0 })
+    const linkB = connectHttpSync(b, { baseUrl: srv.baseUrl, intervalMs: 0 })
+    const pending = () => [...b.factIds('private').ids('')].length
+    try {
+      // `$keys` starts at epoch 0 (the genesis key), on the log before B writes.
+      await a.rotateEpoch({ newEpochKey: created.epoch0Key! })
+      await linkA.synchronize()
+      await linkB.synchronize()
+      for (let i = 0; i < 5; i++) await (await b.submit({ updates: [{ topic: 'notes', input: { text: `b${i}` } }] })).materialized()
+      const pushed = await linkB.synchronize()
+      expect(pushed.mailbox?.converged).toBe(true)
+      expect(stores.mailbox.size).toBe(5)
+      // The host is not a member: no retention receipt ever reaches B, only the delivery.
+      for (const opId of [...stores.mailbox.keys()]) expect(b.inspectOperation(opId).retained).toEqual([])
+      await linkA.synchronize()
+      expect(a.topic('notes')).toHaveLength(5)
+      // A rotation: B's five delivered envelopes stay as they are.
+      expect((await (await a.removeMember(devC!.identity.publicKey, { rotateEpoch: true })).materialized()).outcome).toBe('accepted')
+      await linkA.synchronize()
+      await linkB.synchronize()
+      expect(b.currentEpoch()).toBe(1)
+      await linkB.synchronize()
+      expect(pending()).toBe(5)
+      expect(stores.mailbox.size).toBe(5)
+      // New ops seal under the new epoch; A reads every op.
+      await (await b.submit({ updates: [{ topic: 'notes', input: { text: 'b5' } }] })).materialized()
+      await linkB.synchronize()
+      await linkA.synchronize()
+      expect(stores.mailbox.size).toBe(6)
+      expect(a.topic('notes')).toEqual(['b0', 'b1', 'b2', 'b3', 'b4', 'b5'])
+    } finally {
+      linkA.close(); linkB.close()
+      await Promise.all([a.close(), b.close(), srv.close()])
+    }
+  })
+
   it('connectHttpSync merges a multi-page catch-up once, and converges past envelopes the host cannot serve', async () => {
     const stores = { control: new Map<string, Uint8Array>(), mailbox: new Map<string, Uint8Array>() }
     const tombstones = new Set<string>()

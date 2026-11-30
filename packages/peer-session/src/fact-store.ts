@@ -5,8 +5,9 @@
  * the trusted-op-id set (ops this replica verified or authored itself).
  *
  * It owns ingest (peer merges and store hydration), the `local-pending` lifecycle (authored
- * offline, rewrapped on rotation, settled once a remote member retains the op) and envelope
- * decryption; it never touches kernels. `ApplicationSession` decides when to materialize.
+ * offline, rewrapped on rotation, settled once a remote member retains the op or a host or peer
+ * stores its current envelope) and envelope decryption; it never touches kernels.
+ * `ApplicationSession` decides when to materialize.
  */
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, perfCount } from '@chronolog/canonical'
 import { decryptEpochPayload } from '@chronolog/crypto'
@@ -1136,9 +1137,28 @@ export class FactStore {
         if (signer !== this.#identity.publicKey && isMember(signer)) { settled.push(opId); break }
       }
     }
-    if (settled.length === 0) return
-    for (const opId of settled) this.#localPending.delete(opId)
-    const keys = settled.map(opId => `${this.#prefix}/local-pending/${opId}`)
+    await this.#dropLocalPending(settled)
+  }
+
+  /**
+   * Drop the `local-pending` records of own ops whose current envelope (by digest) a host or peer
+   * has stored (`delivered`), unless `keep` says otherwise. A sent envelope cannot be recalled, so
+   * rewrapping it on a later rotation hides nothing from a removed member; it only adds a second
+   * envelope of the same op for every reader to fetch. Returns how many were settled.
+   */
+  async settleDelivered(delivered: (envelopeDigest: string) => boolean, keep: (pending: Readonly<LocalPendingOp>) => boolean): Promise<number> {
+    const settled: string[] = []
+    for (const [opId, pending] of this.#localPending) {
+      if (delivered(pending.currentEnvelopeDigest) && !keep(pending)) settled.push(opId)
+    }
+    await this.#dropLocalPending(settled)
+    return settled.length
+  }
+
+  async #dropLocalPending(opIds: readonly string[]): Promise<void> {
+    if (opIds.length === 0) return
+    for (const opId of opIds) this.#localPending.delete(opId)
+    const keys = opIds.map(opId => `${this.#prefix}/local-pending/${opId}`)
     if (this.#store.deleteMany !== undefined) await this.#store.deleteMany(keys)
     else for (const key of keys) await this.#store.delete?.(key)
   }
