@@ -279,6 +279,16 @@ class Lane {
     return endpoint
   }
 
+  /**
+   * True once the worker listens. Until then calls run in process (`WorkerSandbox.invoke`): a
+   * worker still loading its module graph (seconds on a slow or failing network, up to the startup
+   * timeout) never delays a session's first materialization.
+   */
+  get ready(): boolean {
+    void this.endpoint
+    return this.#ready
+  }
+
   quickjsFor(module: WebAssembly.Module | undefined): { readonly quickjs?: WebAssembly.Module } {
     if (module === undefined || this.#sentQuickjs.has(module)) return {}
     this.#sentQuickjs.add(module)
@@ -421,6 +431,8 @@ class WorkerSandbox implements ReducerSandbox {
   #disposed = false
   /** The in-process sandbox once the host degraded (`WorkerReducerHostOptions.startupTimeoutMs`). */
   #local: Promise<ReducerSandbox> | undefined
+  /** In-process invocations running now (the in-process sandbox is released only when idle). */
+  #localRunning = 0
 
   constructor(host: WorkerReducerHost, sid: number, options: QuickJsSandboxOptions) {
     this.#host = host
@@ -433,17 +445,35 @@ class WorkerSandbox implements ReducerSandbox {
 
   async invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
     if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
-    if (this.#host.degraded) return (await this.#localSandbox()).invoke(input)
+    if (this.#host.degraded || !this.#host.lane(input.local === true ? 'local' : 'consensus').ready) return this.#invokeLocal(input)
+    this.#releaseLocal()
     try {
       return await this.#invokeRemote(input)
     } catch (error) {
       if (!(error instanceof WorkersUnavailableError)) throw error
-      return (await this.#localSandbox()).invoke(input)
+      return this.#invokeLocal(input)
+    }
+  }
+
+  async #invokeLocal(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
+    this.#localRunning++
+    try {
+      return await (await this.#localSandbox()).invoke(input)
+    } finally {
+      this.#localRunning--
     }
   }
 
   #localSandbox(): Promise<ReducerSandbox> {
     return this.#local ??= import('./reducer-host-local.js').then(m => m.inProcessReducerHost.sandbox(this.#options))
+  }
+
+  /** The workers took over (both lanes listen): drop the in-process sandbox that ran meanwhile. */
+  #releaseLocal(): void {
+    const local = this.#local
+    if (local === undefined || this.#localRunning > 0 || this.#host.degraded || !this.#host.lane('consensus').ready || !this.#host.lane('local').ready) return
+    this.#local = undefined
+    void local.then(sandbox => { sandbox.dispose() }, () => undefined)
   }
 
   async #invokeRemote(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
@@ -565,6 +595,9 @@ export class WorkerReducerHost implements ReducerHost {
   /** Start the consensus worker now (its module load overlaps the session's boot). */
   prestart(): void { void this.#lanes.consensus.endpoint }
 
+  /** True once both lanes' workers listen (calls before that run in process). */
+  get workersReady(): boolean { return !this.#degraded && this.#lanes.consensus.ready && this.#lanes.local.ready }
+
   callRunningFor(): number | null {
     if (this.#degraded) return null
     let oldest = Infinity
@@ -596,7 +629,7 @@ export class WorkerReducerHost implements ReducerHost {
 
   async verifyReplayStep(options: ReducerHostVerifyOptions): Promise<ReplayStepVerdict> {
     const local = async (): Promise<ReplayStepVerdict> => (await import('./reducer-host-local.js')).inProcessReducerHost.verifyReplayStep(options)
-    if (this.#degraded) return local()
+    if (this.#degraded || !this.#lanes.consensus.ready) return local()
     try {
       return await this.#verifyRemote(options)
     } catch (error) {

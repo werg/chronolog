@@ -59,6 +59,13 @@ Worker to session:
   (in order), the hashes `onCasRead` observed, and the worker's perf-counter deltas (merged into
   the session's `perfCounters()`, so boot budgets keep seeing `vm.*` and `reducer.*`).
 
+A worker announces itself with `ready` once it listens (a browser Worker drops messages delivered
+before that), and nothing waits for it: until a lane is ready its calls run in process, so a worker
+still loading its module graph (seconds on a slow or failing network) never delays a session's
+first materialization (a new device's key and enrolment, a cold boot). The worker takes over at its
+first call after `ready`. A worker that fails to load, or is not ready within 20 s, is given up and
+every call runs in process.
+
 Each lane runs one invocation at a time, in arrival order. Errors cross by kind:
 `MissingDependencyError` (hash, kind, parent), `ExecutionMissingDependencyError`,
 `ReducerStuckError`, `OperationalTimeoutError`, otherwise `Error` with its message and name.

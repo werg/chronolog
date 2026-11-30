@@ -66,6 +66,12 @@ const hosts: WorkerReducerHost[] = []
 const newHost = (): WorkerReducerHost => { const created = createNodeReducerHost(); hosts.push(created); return created }
 let sharedHost: WorkerReducerHost | undefined
 const host = (): WorkerReducerHost => sharedHost ??= newHost()
+/** Calls before a worker listens run in process: wait for the workers where a test needs them. */
+async function workersReady(target: WorkerReducerHost): Promise<WorkerReducerHost> {
+  for (let i = 0; i < 2_000 && !target.workersReady; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  expect(target.workersReady).toBe(true)
+  return target
+}
 afterAll(async () => { await Promise.all(hosts.map(h => h.close())) })
 
 async function member(): Promise<{ readonly identity: SigningIdentity; readonly wrap: { readonly publicKey: string; readonly privateKey: CryptoKey } }> {
@@ -128,7 +134,7 @@ describe('reducer worker host', () => {
     const facts = [await sa.exportFacts(), await sb.exportFacts()]
 
     // Count what the worker host runs, so the comparison is known to cover it.
-    const workerHost = newHost()
+    const workerHost = await workersReady(newHost())
     let calls = 0
     const sandbox = workerHost.sandbox.bind(workerHost)
     workerHost.sandbox = options => {
@@ -178,14 +184,17 @@ describe('reducer worker host', () => {
       expect((await (await session.submit({ authorTimestampMs: BigInt(1_000 + i), updates: [{ topic: 'counter', input: {} }] })).materialized()).outcome).toBe('accepted')
     }
     expect((await session.query('counter')).value).toBe(3)
+    // Calls never waited for it; the host gives the workers up after the startup timeout.
+    for (let i = 0; i < 200 && !broken.degraded; i++) await new Promise(resolve => setTimeout(resolve, 10))
     expect(broken.degraded).toBe(true)
     expect(spawned).toBeGreaterThan(0)
     expect(spawned).toBeLessThanOrEqual(2)
   })
 
-  it('posts nothing before the worker listens (a browser Worker drops earlier messages)', async () => {
+  it('never waits for a worker to start: calls run in process until it listens, then on the worker', async () => {
     // Browser semantics: a dedicated Worker listens only once its module and the reducer code it
-    // imports on demand have loaded; a message delivered before that is lost.
+    // imports on demand have loaded, and a message delivered before that is lost. Here the worker
+    // takes 1.5 s to load (a slow or failing network): the session opens and materializes meanwhile.
     let done = 0
     const late = (): ReducerWorkerEndpoint => {
       let toHost: ((message: unknown) => void) | undefined
@@ -195,7 +204,7 @@ describe('reducer worker host', () => {
           postMessage: message => { if ((message as { t?: string }).t === 'done') done++; setTimeout(() => toHost?.(message), 0) },
           onMessage: listener => { toWorker = listener },
         })
-      }, 50)
+      }, 1_500)
       return {
         postMessage: message => { setTimeout(() => toWorker?.(message), 0) },
         onMessage: listener => { toHost = listener },
@@ -210,17 +219,27 @@ describe('reducer worker host', () => {
       imports: { 'app/counter': COUNTER },
       topics: { counter: { module: 'app/counter', initialState: 0 } },
     })
-    const host = createWorkerReducerHost({ spawn: late, startupTimeoutMs: 5_000 })
-    hosts.push(host)
-    host.prestart()
-    const session = await open(a, created, host)
+    const slow = createWorkerReducerHost({ spawn: late, startupTimeoutMs: 10_000 })
+    hosts.push(slow)
+    slow.prestart()
+    const t0 = performance.now()
+    const session = await open(a, created, slow)
     for (let i = 0; i < 3; i++) {
       expect((await (await session.submit({ authorTimestampMs: BigInt(1_000 + i), updates: [{ topic: 'counter', input: {} }] })).materialized()).outcome).toBe('accepted')
     }
     expect((await session.query('counter')).value).toBe(3)
-    expect(host.degraded).toBe(false)
+    expect(performance.now() - t0).toBeLessThan(1_200)
+    expect(slow.workersReady).toBe(false)
+    expect(done).toBe(0)
+    // Once it listens, the worker serves calls (none of the messages posted before were lost).
+    await workersReady(slow)
+    for (let i = 3; i < 6; i++) {
+      expect((await (await session.submit({ authorTimestampMs: BigInt(1_000 + i), updates: [{ topic: 'counter', input: {} }] })).materialized()).outcome).toBe('accepted')
+    }
+    expect((await session.query('counter')).value).toBe(6)
+    expect(slow.degraded).toBe(false)
     expect(done).toBeGreaterThanOrEqual(3)
-  }, 15_000)
+  }, 20_000)
 
   it('keeps the session live while a reducer call runs for seconds', async () => {
     const [a, b] = await Promise.all([member(), member()])
@@ -233,8 +252,8 @@ describe('reducer worker host', () => {
       topics: { slow: { module: 'app/slow', initialState: null }, counter: { module: 'app/counter', initialState: 0 } },
     })
     // Both on reducer workers (their own each): a reducer call in this test process would stall it.
-    const live = await open(a, created, host())
-    const peer = await open(b, created, newHost())
+    const live = await open(a, created, await workersReady(host()))
+    const peer = await open(b, created, await workersReady(newHost()))
     const [ca, cb] = createFramedPeerConnectionPair()
     const [linkA, linkB] = await Promise.all([live.connectPeer({ connection: ca }), peer.connectPeer({ connection: cb })])
     closes.push(async () => { await Promise.all([linkA.close(), linkB.close()]) })

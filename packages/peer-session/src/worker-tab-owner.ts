@@ -79,7 +79,10 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
   const scope = options.scope ?? globalThis
   // A reducer worker the owner started from this same script (`createBrowserReducerHost`).
   if (isReducerWorkerScope(scope)) {
-    void import('./reducer-worker-serve.js').then(m => { m.serveReducerWorkerScope(scope as unknown as ReducerWorkerScope) })
+    // A failed load (a dropped or truncated chunk) is thrown from a task, so it reaches the owner as
+    // the Worker's `error` event at once rather than as a startup timeout.
+    void import('./reducer-worker-serve.js').then(m => { m.serveReducerWorkerScope(scope as unknown as ReducerWorkerScope) },
+      (error: unknown) => { setTimeout(() => { throw error }, 0) })
     return { owner: undefined, wake: () => undefined, close: async () => undefined }
   }
   const protocol = options.protocol ?? TAB_OWNER_PROTOCOL
