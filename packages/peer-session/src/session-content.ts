@@ -4,7 +4,7 @@
  * `chronolog-pkg/v1` package installs and `chronolog-drv/v2` derivations. Blob storage itself is
  * `ApplicationContent` (content.ts); this module wires it to the log.
  */
-import { utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   casRef,
   computeBlobDagHash,
@@ -141,6 +141,13 @@ export class SessionContent {
     return addedTotal
   }
 
+  /**
+   * Publish a release. Each file is named by the SHA-256 of its bytes (`hash`: what a host
+   * stores and serves it under and every HTTP reader verifies), and the release as a whole by
+   * `treeRoot`, the chronolog-tree/v1 of the same bytes' CAS blobs (how peers and CAS mirrors
+   * address it). Files given as bytes are stored as public CAS blobs; a release whose files are
+   * all given by hash only has no `treeRoot`.
+   */
   async publishRelease(options: {
     readonly entry: string
     readonly files: readonly { readonly path: string; readonly bytes?: Uint8Array; readonly hash?: string; readonly size?: number; readonly type: string }[]
@@ -149,22 +156,25 @@ export class SessionContent {
   } & OpOptions): Promise<ApplicationOperation> {
     const descriptors: { readonly path: string; readonly hash: string; readonly size: number; readonly type: string }[] = []
     const treeEntries: Record<string, string> = {}
+    let complete = true
     for (const f of options.files) {
       let hash = f.hash
       let size = f.size
       if (f.bytes !== undefined) {
-        const computedHash = computeBlobDagHash(f.bytes)
+        const computedHash = bytesToHex(sha256Sync(f.bytes))
         if (hash !== undefined) check(hash === computedHash, 'PUBLICATION_FILE_HASH_MISMATCH')
         hash = computedHash
         size = f.bytes.length
+        treeEntries[f.path] = casRef(computeBlobDagHash(f.bytes))
         if (this.#o.isSelfReader()) await this.#o.content.put(f.bytes, { visibility: 'public' })
+      } else {
+        complete = false
       }
       check(hash !== undefined && size !== undefined, 'PUBLICATION_FILE_INVALID')
       descriptors.push({ path: f.path, hash, size, type: f.type })
-      treeEntries[f.path] = casRef(hash)
     }
     let treeRoot: string | undefined
-    if (options.includeTreeRoot !== false && descriptors.length > 0) {
+    if (options.includeTreeRoot !== false && complete && descriptors.length > 0) {
       const encodedTree = encodeTreeNode({ format: 'chronolog-tree/v1', entries: treeEntries })
       treeRoot = casRef(await this.#o.cas.put(encodedTree.bytes, encodedTree.links, 'public'))
     }
