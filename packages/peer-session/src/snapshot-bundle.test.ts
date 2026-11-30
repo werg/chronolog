@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { createSigningIdentity } from '@chronolog/authority'
 import { decodeEncryptedEnvelope, decodeOperationCore, decodeSignedOperation, encryptedEnvelopeDigest, operationIdDigest } from '@chronolog/protocol'
-import { computePartitionRoots, computeStateRoot } from '@chronolog/materializer'
+import { computePartitionRoots, computeStateRoot, readCoverageIds } from '@chronolog/materializer'
 import type { ExecutionState } from '@chronolog/protocol'
 import { bytesToHex } from '@chronolog/canonical'
 import { createLogGenesis } from './genesis.js'
@@ -72,7 +72,7 @@ describe('self-verifying snapshot bundle (v6)', () => {
     expect(header.sealing).toBe('plain')
     expect(header.derivation).toEqual((evidence.payload as { derivation: unknown }).derivation)
     expect(header.sealer).toBe(sessA.identity.publicKey)
-    const inclusions = (evidence.payload as { inclusions: { opId: string }[] }).inclusions.map(i => i.opId).sort()
+    const inclusions = [...await readCoverageIds(sessA.cas, (evidence.payload as { coverageRef: string }).coverageRef, 'public')]
     expect(header.ops.ids).toEqual(inclusions)
     expect(header.evidence.at(-1)).toEqual(evidence)
     // The covered envelopes are exactly the mailbox entries of the covered encrypted ops.

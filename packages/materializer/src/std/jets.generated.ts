@@ -7,7 +7,7 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-fb079562c12934d9d4fd15de20c0fac464ec87981e66556a51824ef481abf65b",
+    ref: "cas:sha256-ba55316d0e0cc3bd812ccdc755a41e77b293f0f736dfa8f559b9ca5d72302b43",
     imports: ["chronolog:crypto"],
     exports: ["authorizeLogTarget","parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
@@ -468,19 +468,17 @@ function scopeIdForEntry(logId, entry) { if ((__jet_c.p += 496) > __jet_c.next) 
   return sha256(canonicalJson(['chronolog/admission-scope/v1', logId, entry.effectiveAfterMs, entry.policy]));
  } finally { __jet_c.d--; } }
 
-function canonicalCheckpointMessage(payload) { if ((__jet_c.p += 5232) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function canonicalCheckpointMessage(payload) { if ((__jet_c.p += 4112) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const derivation = payload && payload.derivation;
   if (!derivation || typeof derivation !== 'object' || Array.isArray(derivation) ||
       typeof derivation.drvRef !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(derivation.drvRef) ||
       typeof derivation.outputRef !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(derivation.outputRef) ||
       typeof derivation.runtime !== 'string' || derivation.runtime.length === 0 || derivation.runtime.length > 256) return null;
-  const message = 'chronolog/attestation/v1:' + canonicalJson({
+  return 'chronolog/attestation/v1:' + canonicalJson({
     format: 'chronolog-attestation/v1', kind: 'checkpoint',
     drvRef: derivation.drvRef, outputRef: derivation.outputRef, runtime: derivation.runtime,
     context: payload,
-    ...(typeof payload.coverageRef === 'string' ? { notes: 'chronolog-coverage/v1' } : {}),
   });
-  return payload.coverage === 'chronolog-replay-output/v2' ? 'chronolog/admission-replay/v1:' + message : message;
  } finally { __jet_c.d--; } }
 
 function verifyCheckpointSig(entry, payload) { if ((__jet_c.p += 2448) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
@@ -636,7 +634,7 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
     .filter(x => { if ((__jet_c.p += 1360) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (x.ev && x.ev.payload && typeof x.ev.payload === 'object' && x.ev.payload.logId === logId && Number.isSafeInteger(x.closedMs)); } finally { __jet_c.d--; } })
     .sort((a, b) => { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (a.closedMs - b.closedMs || a.origIdx - b.origIdx); } finally { __jet_c.d--; } });
 
-  for (const item of indexed) { if ((__jet_c.p += 11920) > __jet_c.next) __jet_c.tick(); {
+  for (const item of indexed) { if ((__jet_c.p += 9904) > __jet_c.next) __jet_c.tick(); {
     const ev = item.ev;
     const p = ev.payload;
     let scope = typeof p.scopeId === 'string' ? byScope.get(p.scopeId) : undefined;
@@ -658,13 +656,13 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
       }
     }
 
-    const compact = p.coverage === 'chronolog-replay-output/v2' || Object.hasOwn(p, 'coverageRef');
-    const coverage = compact ? input.resolvedCoverage && input.resolvedCoverage[item.origIdx] : null;
-    if (compact && (!Array.isArray(coverage) || p.inclusions !== undefined)) continue;
+    // The runtime resolves each checkpoint's public coverageRef and checks it against
+    // includedSetDigest; unresolved coverage (missing CAS) leaves the evidence unverified.
+    const opIds = input.resolvedCoverage ? input.resolvedCoverage[item.origIdx] : null;
+    if (!Array.isArray(opIds)) continue;
     const res = verifyEvidenceForRule(scope.entry.policy, ev, members);
     if (!res.ok) continue;
 
-    const opIds = compact ? coverage : (Array.isArray(p.inclusions) ? p.inclusions : []).filter(inc => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (inc && typeof inc.opId === 'string'); } finally { __jet_c.d--; } }).map(inc => { if ((__jet_c.p += 112) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (inc.opId); } finally { __jet_c.d--; } });
     for (const id of opIds) { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); includedSet.add(id); }
     const prevClosed = closedByScopeIndex.get(scope.index);
     if (prevClosed === undefined || item.closedMs > prevClosed) closedByScopeIndex.set(scope.index, item.closedMs);
@@ -705,29 +703,28 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
       list.push(rec);
     } }
   } }
-  for (const [key, list] of bySignerScope) { if ((__jet_c.p += 1456) > __jet_c.next) __jet_c.tick(); {
+  for (const [key, list] of bySignerScope) { if ((__jet_c.p += 1552) > __jet_c.next) __jet_c.tick(); {
     const sep = key.indexOf(':');
     const signer = key.slice(0, sep);
     const scopeId = key.slice(sep + 1);
-    for (let i = 0; i < list.length; i++) { if ((__jet_c.p += 1552) > __jet_c.next) __jet_c.tick(); {
+    // Records are in closedThroughMs order. Equality and inclusion are transitive, so comparing
+    // neighbours finds every signer/scope that equivocates in O(total coverage), not O(K^2 N).
+    for (let i = 0; i + 1 < list.length; i++) { if ((__jet_c.p += 3984) > __jet_c.next) __jet_c.tick(); {
       const a = list[i].ev.payload;
-      const aOps = new Set(list[i].opIds);
-      for (let j = i + 1; j < list.length; j++) { if ((__jet_c.p += 2928) > __jet_c.next) __jet_c.tick(); {
-        const b = list[j].ev.payload;
-        if (a.closedThroughMs === b.closedThroughMs) {
-          if (a.includedSetDigest !== b.includedSetDigest || a.stateRoot !== b.stateRoot || a.historyDigest !== b.historyDigest) {
-            equivocations.push({ signer, scopeId, reason: 'conflicting_checkpoint_at_frontier' });
-          }
-        } else {
-          const bOps = new Set(list[j].opIds);
-          for (const opId of aOps) { if ((__jet_c.p += 848) > __jet_c.next) __jet_c.tick(); {
-            if (!bOps.has(opId)) {
-              equivocations.push({ signer, scopeId, reason: 'dropped_prior_inclusion', detail: opId });
-              break;
-            }
-          } }
+      const b = list[i + 1].ev.payload;
+      if (a.closedThroughMs === b.closedThroughMs) {
+        if (a.includedSetDigest !== b.includedSetDigest || a.stateRoot !== b.stateRoot || a.historyDigest !== b.historyDigest) {
+          equivocations.push({ signer, scopeId, reason: 'conflicting_checkpoint_at_frontier' });
         }
-      } }
+      } else if (a.includedSetDigest !== b.includedSetDigest) {
+        const bOps = new Set(list[i + 1].opIds);
+        for (const opId of list[i].opIds) { if ((__jet_c.p += 848) > __jet_c.next) __jet_c.tick(); {
+          if (!bOps.has(opId)) {
+            equivocations.push({ signer, scopeId, reason: 'dropped_prior_inclusion', detail: opId });
+            break;
+          }
+        } }
+      }
     } }
   } }
 

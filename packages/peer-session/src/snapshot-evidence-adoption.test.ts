@@ -5,8 +5,9 @@
  * once checkpoint evidence the replica verifies attests exactly its state: it then exports.
  */
 import { afterEach, describe, expect, it } from 'vitest'
-import { MemoryBytesStore } from '@chronolog/records'
+import { MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { createSigningIdentity } from '@chronolog/authority'
+import { readCoverageIds } from '@chronolog/materializer'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
@@ -98,10 +99,16 @@ describe('snapshot evidence on adoption', () => {
     const kept = await sa.exportFactsById('public', sa.factIds('public').ids('').filter(id => id !== excluded.id))
     await sa2.mergeFacts({ ...kept, casNodes: facts.casNodes, retentions: [], evidence: [] })
     const { evidence } = await sa2.admission.createCheckpoint({ throughMs: 40n })
-    expect((evidence.payload as { inclusions: { opId: string }[] }).inclusions.map(i => i.opId)).not.toContain(excluded.id)
+    expect(await readCoverageIds(sa2.cas, (evidence.payload as { coverageRef: string }).coverageRef, 'public')).not.toContain(excluded.id)
 
-    // The evidence alone: the adopted state still has the excluded op, and says so.
+    // Evidence whose coverage CAS has not arrived stays unverified and is reported missing.
     await sb.admission.submitEvidence([evidence])
+    const coverageHash = parseCasRef((evidence.payload as { coverageRef: string }).coverageRef)
+    await expect.poll(() => sb.missingCasDependencies()).toContain(coverageHash)
+    expect(sb.admission.status().closedThroughMs).toBeNull()
+    // The evidence with its coverage: the adopted state still has the excluded op, and says so.
+    const { casNodes } = await sa2.exportPublicControlFacts()
+    await sb.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes, evidence: [], retentions: [] })
     await expect.poll(() => sb.status.pendingDependencies ?? []).toContain(`excluded/${excluded.id}`)
     // The checkpoint's own bundle (fewer ops than the adopted frontier) replaces it.
     const attested = (await sa2.exportMaterializedSnapshot())!

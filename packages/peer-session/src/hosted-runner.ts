@@ -1,5 +1,5 @@
 import { bytesToHex } from '@chronolog/canonical'
-import { computeIncludedSetDigest, type AdmissionEvidence, type SignedAdmissionCheckpointPayload, type SigningIdentity } from '@chronolog/authority'
+import { computeIncludedSetDigest, hasCheckpointCoverage, type AdmissionEvidence, type SigningIdentity } from '@chronolog/authority'
 import { readReplayCheckpoint, readReplayHistory, type QuickJsSandboxOptions } from '@chronolog/materializer'
 import { decodeEncryptedEnvelope, encodeSignedOperation, encryptedEnvelopeDigest } from '@chronolog/protocol'
 import { decodeDerivationNode, derivationInput, encodeCasNode, hashCasNode, MemoryBytesStore, parseCasRef, PUBLIC_CAS_STORE_PREFIX } from '@chronolog/records'
@@ -178,8 +178,8 @@ export async function runEphemeralHostedSession<T>(
     let publicOps = [...options.publicOps]
     if (options.admittedCheckpoint !== undefined) {
       const { evidence, replayCovered } = options.admittedCheckpoint
-      const payload = evidence.payload as SignedAdmissionCheckpointPayload
-      if (session.genesis.privateLog || payload.logId !== session.logId) throw new Error('HOSTED_CHECKPOINT_SCOPE_INVALID')
+      const payload = evidence.payload
+      if (session.genesis.privateLog || !hasCheckpointCoverage(payload) || payload.logId !== session.logId) throw new Error('HOSTED_CHECKPOINT_SCOPE_INVALID')
       if (replayCovered === undefined) {
         const cache = await readReplayCheckpoint(session.cas, payload.derivation.outputRef, 'public')
         await session.admission.bootstrapFromCheckpoint(evidence, { ...cache, derivation: payload.derivation })

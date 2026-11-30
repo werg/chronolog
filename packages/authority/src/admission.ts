@@ -2,15 +2,12 @@ import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalClaimMessage, canonicalEventPayload, canonicalJson, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, HOST_PASS_CAPABILITIES, signClaim, verifyEd25519, type ComputationResult, type JsonValue } from '@chronolog/protocol'
 import { hex, recordDigest, signRecord, verifyRecord, type Signed, type SigningIdentity } from './codec.js'
 
-export interface AdmissionInclusion {
-  readonly opId: string
-  readonly authorTimestampMs: bigint
-  readonly author: string
-}
-
 /**
  * Canonical checkpoint payload attested by external evidence (notary signature,
  * M-of-N quorum, optimistic proposal, Merkle/L1 anchor, or surgical descent anchor).
+ * Its covered operation IDs live in public CAS in the one shared coverage format
+ * (`putCoverage` / `readCoverageIds`: a `chronolog-coverage/v1` blob or a history root),
+ * so the signed record stays small at any history size and is never re-encoded inline.
  */
 export interface AdmissionCheckpointPayload {
   readonly logId: string
@@ -21,34 +18,14 @@ export interface AdmissionCheckpointPayload {
   readonly stateRoot: string
   /** The exact CAS input computation and its claimed state output. Hashes identify, replay verifies. */
   readonly derivation: ComputationResult
-  readonly inclusions: readonly AdmissionInclusion[]
-}
-
-/** Compact, public checkpoint coverage is read from the signed replay output's CAS graph. */
-export interface ReplayAdmissionCheckpointPayload extends Omit<AdmissionCheckpointPayload, 'inclusions'> {
-  readonly coverage: 'chronolog-replay-output/v2'
-  readonly inclusions?: never
-}
-
-/** A checkpoint's exact covered IDs in the shared CAS coverage format. */
-export interface ReferencedAdmissionCheckpointPayload extends Omit<AdmissionCheckpointPayload, 'inclusions'> {
+  /** `cas:sha256-…` of the exact covered op IDs; their set digest is `includedSetDigest`. */
   readonly coverageRef: string
-  readonly inclusions?: never
 }
 
-export type SignedAdmissionCheckpointPayload = AdmissionCheckpointPayload | ReplayAdmissionCheckpointPayload | ReferencedAdmissionCheckpointPayload
-
-// Inline signatures use the 64 KiB canonical-JSON envelope.
-export const MAX_INLINE_CHECKPOINT_INCLUSIONS = 300
-
-export function hasReferencedCheckpointCoverage(payload: unknown): payload is ReferencedAdmissionCheckpointPayload {
-  const ref = (payload as Partial<ReferencedAdmissionCheckpointPayload> | null)?.coverageRef
+/** Is this a checkpoint payload with a well-formed coverage reference? */
+export function hasCheckpointCoverage(payload: unknown): payload is AdmissionCheckpointPayload {
+  const ref = (payload as Partial<AdmissionCheckpointPayload> | null)?.coverageRef
   return typeof ref === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(ref)
-}
-
-export function hasReplayCheckpointCoverage(payload: unknown): payload is ReplayAdmissionCheckpointPayload {
-  return payload !== null && typeof payload === 'object' &&
-    (payload as Partial<ReplayAdmissionCheckpointPayload>).coverage === 'chronolog-replay-output/v2'
 }
 
 /**
@@ -60,7 +37,7 @@ export function hasReplayCheckpointCoverage(payload: unknown): payload is Replay
  */
 export interface AdmissionEvidence {
   readonly kind: string
-  readonly payload: SignedAdmissionCheckpointPayload | JsonValue
+  readonly payload: AdmissionCheckpointPayload | JsonValue
   readonly data: JsonValue
 }
 
@@ -132,7 +109,8 @@ export function computeAdmissionScopeId(
   ]))))
 }
 
-export function checkpointPayloadToJson(payload: SignedAdmissionCheckpointPayload): JsonValue {
+export function checkpointPayloadToJson(payload: AdmissionCheckpointPayload): JsonValue {
+  if (!hasCheckpointCoverage(payload)) throw new Error('CHECKPOINT_COVERAGE_REF_INVALID')
   return {
     logId: payload.logId,
     ...(payload.scopeId === undefined ? {} : { scopeId: payload.scopeId }),
@@ -141,47 +119,28 @@ export function checkpointPayloadToJson(payload: SignedAdmissionCheckpointPayloa
     historyDigest: payload.historyDigest,
     stateRoot: payload.stateRoot,
     derivation: { ...payload.derivation },
-    ...(hasReferencedCheckpointCoverage(payload) ? { coverageRef: payload.coverageRef }
-      : hasReplayCheckpointCoverage(payload) ? { coverage: payload.coverage } : {
-      inclusions: payload.inclusions.map(i => ({
-        opId: i.opId,
-        authorTimestampMs: Number(i.authorTimestampMs),
-        author: i.author,
-      })),
-    }),
+    coverageRef: payload.coverageRef,
   }
 }
 
-export function canonicalAdmissionCheckpointMessage(payload: SignedAdmissionCheckpointPayload): string {
+export function canonicalAdmissionCheckpointMessage(payload: AdmissionCheckpointPayload): string {
   hex(payload.logId)
   hex(payload.stateRoot)
   hex(payload.historyDigest)
-  const message = canonicalClaimMessage({
+  return canonicalClaimMessage({
     format: 'chronolog-attestation/v1', kind: 'checkpoint',
     ...payload.derivation, context: checkpointPayloadToJson(payload),
-    // Older admission modules omit this field and cannot verify an empty inline set.
-    ...(hasReferencedCheckpointCoverage(payload) ? { notes: 'chronolog-coverage/v1' } : {}),
   })
-  // An older reducer must reject this signature instead of closing an empty inclusion set.
-  return hasReplayCheckpointCoverage(payload) ? `chronolog/admission-replay/v1:${message}` : message
 }
 
 /** Sign the common computation envelope with checkpoint-specific policy context. */
 export async function signAdmissionCheckpoint(
-  payload: SignedAdmissionCheckpointPayload,
+  payload: AdmissionCheckpointPayload,
   signer: SigningIdentity,
 ): Promise<{ readonly signer: string; readonly signature: string }> {
-  const message = canonicalAdmissionCheckpointMessage(payload)
-  if (hasReplayCheckpointCoverage(payload)) {
-    hex(signer.publicKey)
-    const bytes = utf8(message)
-    const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', signer.privateKey, new Uint8Array(bytes)))
-    if (!await verifyEd25519(hexToBytes(signer.publicKey), bytes, sig)) throw new Error('COMPUTATION_SIGNER_KEY_MISMATCH')
-    return { signer: signer.publicKey, signature: bytesToHex(sig) }
-  }
+  canonicalAdmissionCheckpointMessage(payload)
   const signed = await signClaim({
     kind: 'checkpoint', ...payload.derivation, context: checkpointPayloadToJson(payload),
-    ...(hasReferencedCheckpointCoverage(payload) ? { notes: 'chronolog-coverage/v1' } : {}),
   }, signer.publicKey, signer.privateKey)
   return { signer: signed.signer, signature: signed.signature }
 }

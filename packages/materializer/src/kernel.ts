@@ -1,4 +1,4 @@
-import { hasReferencedCheckpointCoverage, hasReplayCheckpointCoverage } from '@chronolog/authority'
+import { hasCheckpointCoverage, type AdmissionCheckpointPayload } from '@chronolog/authority'
 import { perfCount, perfTimeAsync, utf8 } from '@chronolog/canonical'
 import type { ReplayStepProof } from './replay-steps.js'
 import type { ComputationResult } from '@chronolog/protocol'
@@ -56,7 +56,7 @@ import {
   type ExecutionReceipt,
   type ExecutionStateView,
 } from './execution-state.js'
-import { HistoryInclusionError, replayHistoryResourceHashes, resolveHistoryInclusion, type ReplayHistoryEntry, type ResolvedHistoryNode } from './history.js'
+import { HistoryInclusionError, readCheckpointCoverage, replayHistoryResourceHashes, resolveHistoryInclusion, type ReplayHistoryEntry, type ResolvedHistoryNode } from './history.js'
 import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
 import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
 import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
@@ -1418,6 +1418,22 @@ export class TopicKernel {
   }
 
   readonly #admissionMissing = new Set<string>()
+  /** Resolved checkpoint coverage by `coverageRef` and digest: immutable, so safe to reuse. */
+  readonly #coverageMemo = new Map<string, readonly string[]>()
+
+  async #checkpointCoverage(payload: AdmissionCheckpointPayload): Promise<readonly string[]> {
+    const key = `${payload.coverageRef}:${payload.includedSetDigest}:${payload.logId}`
+    const held = this.#coverageMemo.get(key)
+    if (held !== undefined) {
+      this.#coverageMemo.delete(key)
+      this.#coverageMemo.set(key, held)
+      return held
+    }
+    const ids = await readCheckpointCoverage(this.cas, payload, this.logIdHex)
+    this.#coverageMemo.set(key, ids)
+    if (this.#coverageMemo.size > 32) this.#coverageMemo.delete(this.#coverageMemo.keys().next().value!)
+    return ids
+  }
 
   get pendingDependencies(): readonly string[] {
     return [...new Set([
@@ -3532,25 +3548,20 @@ export class TopicKernel {
       if (binding === undefined) return null
       const visibleControlTopics = this.genesis.privateLog ? filterPublicTopics(this.#topics) : this.#topics
       this.#admissionMissing.clear()
+      // Each checkpoint signs a public `coverageRef`; the module receives the resolved, digest-checked
+      // ids by evidence index (`resolvedCoverage`). Missing coverage suspends just that evidence.
       let resolvedCoverage: Record<number, readonly string[]> | undefined
-      // Only this version of the stock policy consumes the runtime-verified coverage.
-      const admissionRef = reducersConfig.imports[binding.module]
-      if (admissionRef === STANDARD_MODULE_IMPORTS['chronolog/admission'] ||
-          admissionRef === 'cas:sha256-3807b73cefb04c3a424771bf2558983ea86ca66f930220eaac3041a580ea83f5') {
-        for (const [index, evidence] of input.evidence.entries()) {
-          const checkpoint = (evidence as { readonly payload?: unknown } | null)?.payload
-          if (!hasReplayCheckpointCoverage(checkpoint) &&
-              !(admissionRef === STANDARD_MODULE_IMPORTS['chronolog/admission'] && hasReferencedCheckpointCoverage(checkpoint))) continue
-          const { readReplayAdmissionCoverage } = await import('./replay-derivation.js')
-          try {
-            const ids = await readReplayAdmissionCoverage(this.cas, checkpoint, this.logIdHex, this.genesis.privateLog)
-            resolvedCoverage ??= {}
-            resolvedCoverage[index] = ids
-          } catch (error) {
-            const hash = error instanceof MissingDependencyError ? error.hash
-              : error instanceof Error ? /^CAS_BLOB_MISSING_NODE:([0-9a-f]{64})$/u.exec(error.message)?.[1] : undefined
-            if (hash !== undefined) this.#admissionMissing.add(`cas/${hash}`)
-          }
+      for (const [index, evidence] of input.evidence.entries()) {
+        const checkpoint = (evidence as { readonly payload?: unknown } | null)?.payload
+        if (!hasCheckpointCoverage(checkpoint)) continue
+        try {
+          const ids = await this.#checkpointCoverage(checkpoint)
+          resolvedCoverage ??= {}
+          resolvedCoverage[index] = ids
+        } catch (error) {
+          const hash = error instanceof MissingDependencyError ? error.hash
+            : error instanceof Error ? /^CAS_BLOB_MISSING_NODE:([0-9a-f]{64})$/u.exec(error.message)?.[1] : undefined
+          if (hash !== undefined) this.#admissionMissing.add(`cas/${hash}`)
         }
       }
       const payload = toJsonSafe(resolvedCoverage === undefined ? input : { ...input, resolvedCoverage })

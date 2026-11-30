@@ -137,7 +137,7 @@ describe('composed replay checkpoints', () => {
     })
     expect(requested).toEqual([bytesToHex(b.opId)])
     expect(composed.cache).toEqual(expected.cache)
-    expect(composed.inclusions).toEqual(expected.inclusions)
+    expect(composed.opIds).toEqual(expected.opIds)
     expect(composed.historyRef).toBe(expected.historyRef)
     expect(composed.derivation.outputRef).toBe(expected.derivation.outputRef)
     const drv = decodeDerivationNode((await f.cas.get(parseCasRef(composed.derivation.drvRef)))!.bytes)
