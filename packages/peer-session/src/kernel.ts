@@ -164,7 +164,7 @@ export {
 export {
   createReplayCheckpoint,
   readReplayCheckpoint,
-  readReplayAdmissionCoverage,
+  readCheckpointCoverage,
   readReplayHistory,
   resolveHistoryInclusion,
   type ReplayCheckpoint,

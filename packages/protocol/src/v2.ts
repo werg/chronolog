@@ -223,8 +223,8 @@ export interface ReducersConfig {
   /**
    * Fuel policy of the kernel's verifier binding: the budget one in-consensus verification (a
    * replay step proof, `verify: { kind: 'replay-step' }`) may spend, counted as the step's ops
-   * times the verified log's per-call `maxFuel`. `'inherit'` or absent: 64 ops' worth of this log's
-   * `limits.maxFuel`. A proof over budget gets the verdict `proof-invalid` / `verifier_fuel_exceeded`
+   * times the verified log's per-call `maxFuel`. `'inherit'` or absent: any valid step (4,096 ops,
+   * `MAX_STEP_OPS`, times this log's `limits.maxFuel`). A proof over budget gets the verdict `proof-invalid` / `verifier_fuel_exceeded`
    * (it falls back to the quorum), never a judgment of the claim.
    */
   readonly verifierFuel?: FuelPolicy
@@ -387,9 +387,17 @@ function defineOwnProp<T>(target: Record<string, T>, key: string, value: T): voi
   Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
 }
 
+/**
+ * Most values (containers and primitives) one JSON value may hold: an op's update input, a reducer
+ * output, a topic state. Sized to the byte limits it sits under (16 MiB ops, 16 MiB states), not
+ * below them: 16,384 used to cap a JSON state map at a few thousand entries and a SQL batch at
+ * ~3,000 rows, far before any byte limit.
+ */
+export const JSON_MAX_VALUES = 1_000_000
+
 export function normalizeJsonValue(value: unknown, limits: { readonly maxDepth?: number; readonly maxNodes?: number } = {}): JsonValue {
   const maxDepth = limits.maxDepth ?? 32
-  const maxNodes = limits.maxNodes ?? 16_384
+  const maxNodes = limits.maxNodes ?? JSON_MAX_VALUES
   let nodes = 0
   const visit = (v: unknown, depth: number): JsonValue => {
     protocolInvariant(depth <= maxDepth && ++nodes <= maxNodes, 'SCHEMA_INVALID', 'Value exceeds depth/node limits')
@@ -1155,9 +1163,25 @@ export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
   }),
 })
 
+/**
+ * Generous by design: honest pages must never meet a limit. Measured peaks (jets off): live heap
+ * 3.5 MB for std/groups with 100+ hybrid-PQ members, 2.9 MB for a 1.85 MB SQL read, 60 MB for a
+ * 12 MB JSON op of 500,000 values (a 16 MiB op, the decode cap, needs ~80 MB); fuel 16,023 for a
+ * 12 MB SQL bulk insert. A topic state holds up to 16 MiB, an op updates up to the hard cap of 64
+ * topics. `maxFuel` stays at 200,000 ticks (~5 CPU minutes per call): over 12x the heaviest
+ * measured op, and its cost falls on every replica, so it also bounds abuse.
+ */
 export const DEFAULT_GENESIS_LIMITS: GenesisLimits = Object.freeze({
-  maxMemoryBytes: 64 * 1024 * 1024,
-  maxTopicStateBytes: 4 * 1024 * 1024,
-  maxUpdatesPerOp: 16,
+  maxMemoryBytes: 256 * 1024 * 1024,
+  maxTopicStateBytes: 16 * 1024 * 1024,
+  maxUpdatesPerOp: 64,
   maxFuel: 200_000,
 })
+
+/**
+ * Budget of a control-topic (`$*`) binding whose fuel policy is `'inherit'`: the smaller of this
+ * and genesis `maxFuel`, so a log that raises `maxFuel` for its application does not raise it for
+ * the control plane. Control reducers are standard modules, far below this in every measured workload, and every replica, the blind host included, runs them; a large
+ * application budget is not theirs. A binding's explicit `fuel` policy still applies.
+ */
+export const CONTROL_INHERITED_MAX_FUEL = 200_000

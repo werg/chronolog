@@ -1,4 +1,5 @@
 import { bytesToHex, encodeCanonicalCbor, hashDomainSync, type CborMapKey, type CborValue } from '@chronolog/canonical'
+import { JSON_MAX_VALUES } from '@chronolog/protocol'
 import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 
 /**
@@ -27,7 +28,7 @@ import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 
 /** Default `normalizeJsonValue` limits, the bound on every reducer output. */
 export const JSON_MAX_DEPTH = 32
-export const JSON_MAX_NODES = 16_384
+export const JSON_MAX_NODES = JSON_MAX_VALUES
 export const JSON_LIMITS_DETAIL = 'Value exceeds depth/node limits'
 
 export interface JsonShape {

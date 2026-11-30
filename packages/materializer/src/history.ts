@@ -6,7 +6,7 @@ import {
   hexToBytes,
   type CborValue,
 } from '@chronolog/canonical'
-import { computeIncludedSetDigest } from '@chronolog/authority'
+import { computeIncludedSetDigest, hasCheckpointCoverage, type AdmissionCheckpointPayload } from '@chronolog/authority'
 import {
   compareOperationOrder,
   MAX_HISTORY_INCLUSION_DEPTH,
@@ -371,6 +371,17 @@ export async function readCoverageIds(cas: ContentAddressedStore, ref: string, p
     return ids
   }
   return replayHistoryIds(cas, ref, partition)
+}
+
+/**
+ * The exact covered op ids (sorted) a checkpoint payload signs: its public `coverageRef`, checked
+ * against `includedSetDigest`. Missing CAS nodes throw `MissingDependencyError`.
+ */
+export async function readCheckpointCoverage(cas: ContentAddressedStore, payload: AdmissionCheckpointPayload, logId: string): Promise<readonly string[]> {
+  if (!hasCheckpointCoverage(payload) || payload.logId !== logId) throw new Error('CHECKPOINT_COVERAGE_INVALID')
+  const ids = await readCoverageIds(cas, payload.coverageRef, 'public')
+  if (computeIncludedSetDigest(ids) !== payload.includedSetDigest) throw new Error('CHECKPOINT_COVERAGE_INVALID')
+  return ids
 }
 
 /** Store a canonical bucketed binary operation map, sharing complete signed bodies and resource edges. */

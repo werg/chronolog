@@ -1,4 +1,4 @@
-import { hasReferencedCheckpointCoverage, hasReplayCheckpointCoverage } from '@chronolog/authority'
+import { hasCheckpointCoverage, type AdmissionCheckpointPayload } from '@chronolog/authority'
 import { perfCount, perfTimeAsync, utf8 } from '@chronolog/canonical'
 import type { ReplayStepProof } from './replay-steps.js'
 import type { ComputationResult } from '@chronolog/protocol'
@@ -68,7 +68,7 @@ import {
   type ExecutionReceipt,
   type ExecutionStateView,
 } from './execution-state.js'
-import { HistoryInclusionError, replayHistoryResourceHashes, resolveHistoryInclusion, type ReplayHistoryEntry, type ResolvedHistoryNode } from './history.js'
+import { HistoryInclusionError, readCheckpointCoverage, replayHistoryResourceHashes, resolveHistoryInclusion, type ReplayHistoryEntry, type ResolvedHistoryNode } from './history.js'
 import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
 import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
 import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
@@ -1713,6 +1713,22 @@ export class TopicKernel {
   }
 
   readonly #admissionMissing = new Set<string>()
+  /** Resolved checkpoint coverage by `coverageRef` and digest: immutable, so safe to reuse. */
+  readonly #coverageMemo = new Map<string, readonly string[]>()
+
+  async #checkpointCoverage(payload: AdmissionCheckpointPayload): Promise<readonly string[]> {
+    const key = `${payload.coverageRef}:${payload.includedSetDigest}:${payload.logId}`
+    const held = this.#coverageMemo.get(key)
+    if (held !== undefined) {
+      this.#coverageMemo.delete(key)
+      this.#coverageMemo.set(key, held)
+      return held
+    }
+    const ids = await readCheckpointCoverage(this.cas, payload, this.logIdHex)
+    this.#coverageMemo.set(key, ids)
+    if (this.#coverageMemo.size > 32) this.#coverageMemo.delete(this.#coverageMemo.keys().next().value!)
+    return ids
+  }
 
   get pendingDependencies(): readonly string[] {
     return [...new Set([
@@ -3120,7 +3136,7 @@ export class TopicKernel {
       onCasRead: hash => { this.#operationInputRoots.add(hash) },
       readOnly: call.readOnly,
       maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-      ...this.#fuelOf(config, binding),
+      ...this.#fuelOf(config, binding, call.topic),
     })
     } catch (err) {
       if (err instanceof ReducerStuckError) throw new KernelStuckError(op.opIdHex, call.topic, call.method, core.authorTimestampMs)
@@ -3132,8 +3148,8 @@ export class TopicKernel {
    * Fuel of one top-level invocation of `binding` (`fuel-policy.ts`), shared by everything the
    * invocation calls, plus its `perfCounters()` label.
    */
-  #fuelOf(config: ReducersConfig, binding: TopicBindingConfig): { readonly maxFuel: number; readonly unmetered?: true; readonly perfLabel: string } {
-    const fuel = resolveFuel(config, binding, this.genesis.limits.maxFuel)
+  #fuelOf(config: ReducersConfig, binding: TopicBindingConfig, topic: string): { readonly maxFuel: number; readonly unmetered?: true; readonly perfLabel: string } {
+    const fuel = resolveFuel(config, binding, this.genesis.limits.maxFuel, topic)
     const ref = resolvedModuleRef(config, binding)
     const perfLabel = `${ref.startsWith('cas:sha256-') ? ref.slice(11, 19) : ref}:${binding.export ?? 'default'}`
     return fuel.mode === 'metered' ? { maxFuel: fuel.max, perfLabel } : { maxFuel: UNMETERED_FUEL, unmetered: true, perfLabel }
@@ -3286,7 +3302,8 @@ export class TopicKernel {
     if (req.kind !== 'replay-step') return invalid('verify_kind_unknown')
     if (this.genesis.privateLog) return invalid('private_log_unsupported')
     const fuel = config.verifierFuel ?? 'inherit'
-    const budget = fuel === 'inherit' ? 64 * this.genesis.limits.maxFuel : fuel.mode === 'unmetered' ? Number.MAX_SAFE_INTEGER : fuel.max
+    // Default: any valid step (MAX_STEP_OPS ops), so a default step commitment is always provable.
+    const budget = fuel === 'inherit' ? 4096 * this.genesis.limits.maxFuel : fuel.mode === 'unmetered' ? Number.MAX_SAFE_INTEGER : fuel.max
     const key = canonicalJson({ request, budget })
     const memo = this.#verdicts.get(key)
     if (memo !== undefined) return memo
@@ -3705,7 +3722,7 @@ export class TopicKernel {
       casPartition,
       readOnly: true,
       maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-      ...this.#fuelOf(reducersConfig, binding),
+      ...this.#fuelOf(reducersConfig, binding, topic),
       local: true,
     })
     if (!res.ok) {
@@ -3879,7 +3896,7 @@ export class TopicKernel {
         casPartition,
         readOnly: true,
         maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-        ...this.#fuelOf(reducersConfig, binding),
+        ...this.#fuelOf(reducersConfig, binding, topic),
         local: true,
       })
       if (res.ok) out[topic] = res.value
@@ -4003,25 +4020,20 @@ export class TopicKernel {
       if (binding === undefined) return null
       const visibleControlTopics = this.genesis.privateLog ? filterPublicTopics(this.#topics) : this.#topics
       this.#admissionMissing.clear()
+      // Each checkpoint signs a public `coverageRef`; the module receives the resolved, digest-checked
+      // ids by evidence index (`resolvedCoverage`). Missing coverage suspends just that evidence.
       let resolvedCoverage: Record<number, readonly string[]> | undefined
-      // Only this version of the stock policy consumes the runtime-verified coverage.
-      const admissionRef = reducersConfig.imports[binding.module]
-      if (admissionRef === STANDARD_MODULE_IMPORTS['chronolog/admission'] ||
-          admissionRef === 'cas:sha256-3807b73cefb04c3a424771bf2558983ea86ca66f930220eaac3041a580ea83f5') {
-        for (const [index, evidence] of input.evidence.entries()) {
-          const checkpoint = (evidence as { readonly payload?: unknown } | null)?.payload
-          if (!hasReplayCheckpointCoverage(checkpoint) &&
-              !(admissionRef === STANDARD_MODULE_IMPORTS['chronolog/admission'] && hasReferencedCheckpointCoverage(checkpoint))) continue
-          const { readReplayAdmissionCoverage } = await import('./replay-derivation.js')
-          try {
-            const ids = await readReplayAdmissionCoverage(this.cas, checkpoint, this.logIdHex, this.genesis.privateLog)
-            resolvedCoverage ??= {}
-            resolvedCoverage[index] = ids
-          } catch (error) {
-            const hash = error instanceof MissingDependencyError ? error.hash
-              : error instanceof Error ? /^CAS_BLOB_MISSING_NODE:([0-9a-f]{64})$/u.exec(error.message)?.[1] : undefined
-            if (hash !== undefined) this.#admissionMissing.add(`cas/${hash}`)
-          }
+      for (const [index, evidence] of input.evidence.entries()) {
+        const checkpoint = (evidence as { readonly payload?: unknown } | null)?.payload
+        if (!hasCheckpointCoverage(checkpoint)) continue
+        try {
+          const ids = await this.#checkpointCoverage(checkpoint)
+          resolvedCoverage ??= {}
+          resolvedCoverage[index] = ids
+        } catch (error) {
+          const hash = error instanceof MissingDependencyError ? error.hash
+            : error instanceof Error ? /^CAS_BLOB_MISSING_NODE:([0-9a-f]{64})$/u.exec(error.message)?.[1] : undefined
+          if (hash !== undefined) this.#admissionMissing.add(`cas/${hash}`)
         }
       }
       const payload = toJsonSafe(resolvedCoverage === undefined ? input : { ...input, resolvedCoverage })
@@ -4043,7 +4055,7 @@ export class TopicKernel {
         casPartition: 'public',
         readOnly: true,
         maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-        ...this.#fuelOf(reducersConfig, binding),
+        ...this.#fuelOf(reducersConfig, binding, '$admission'),
       })
       if (!res.ok || res.value === null || typeof res.value !== 'object' || Array.isArray(res.value)) return null
       return res.value as {

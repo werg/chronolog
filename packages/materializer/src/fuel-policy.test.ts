@@ -15,6 +15,7 @@ import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from './quickjs
 import { STANDARD_MODULE_IMPORTS, seedStandardModules } from './std-modules.js'
 import { STD_MODULE_HASH_HISTORY } from './std/hash-history.js'
 import { IMPLICITLY_UNMETERED, resolveFuel } from './fuel-policy.js'
+import { CONTROL_INHERITED_MAX_FUEL, DEFAULT_GENESIS_LIMITS } from '@chronolog/protocol'
 import { perfCounters } from '@chronolog/canonical'
 
 let nonce = 0
@@ -105,12 +106,28 @@ describe('fuel policy schema (v1)', () => {
     const app = `cas:sha256-${'3'.repeat(64)}`
     const std = STANDARD_MODULE_IMPORTS['chronolog/admission']!
     const cfg = assertValidReducersConfig({ runtime: RUNTIME, imports: { 'chronolog/admission': std, app }, topics: {}, unmetered: [app] })
-    expect(resolveFuel(cfg, { module: 'app' }, 77)).toEqual({ mode: 'metered', max: 77 })
-    expect(resolveFuel(cfg, { module: 'app', fuel: { mode: 'metered', max: 5 } }, 77)).toEqual({ mode: 'metered', max: 5 })
-    expect(resolveFuel(cfg, { module: 'app', fuel: { mode: 'unmetered' } }, 77)).toEqual({ mode: 'unmetered' })
-    expect(resolveFuel(cfg, { module: 'chronolog/admission', fuel: { mode: 'unmetered' } }, 77)).toEqual({ mode: 'unmetered' })
+    expect(resolveFuel(cfg, { module: 'app' }, 77, 't')).toEqual({ mode: 'metered', max: 77 })
+    expect(resolveFuel(cfg, { module: 'app', fuel: { mode: 'metered', max: 5 } }, 77, 't')).toEqual({ mode: 'metered', max: 5 })
+    expect(resolveFuel(cfg, { module: 'app', fuel: { mode: 'unmetered' } }, 77, 't')).toEqual({ mode: 'unmetered' })
+    expect(resolveFuel(cfg, { module: 'chronolog/admission', fuel: { mode: 'unmetered' } }, 77, 't')).toEqual({ mode: 'unmetered' })
     const other = `cas:sha256-${'4'.repeat(64)}`
-    expect(resolveFuel(cfg, { module: other, fuel: { mode: 'unmetered' } }, 77)).toEqual({ mode: 'metered', max: 77 })
+    expect(resolveFuel(cfg, { module: other, fuel: { mode: 'unmetered' } }, 77, 't')).toEqual({ mode: 'metered', max: 77 })
+  })
+
+  it('caps an inheriting control topic below a large application budget', () => {
+    const app = `cas:sha256-${'3'.repeat(64)}`
+    const std = STANDARD_MODULE_IMPORTS['chronolog/admission']!
+    const cfg = assertValidReducersConfig({ runtime: RUNTIME, imports: { 'chronolog/admission': std, app }, topics: {} })
+    expect(DEFAULT_GENESIS_LIMITS.maxFuel).toBeLessThanOrEqual(CONTROL_INHERITED_MAX_FUEL)
+    const big = 50 * CONTROL_INHERITED_MAX_FUEL
+    expect(resolveFuel(cfg, { module: 'app' }, big, 'notes')).toEqual({ mode: 'metered', max: big })
+    expect(resolveFuel(cfg, { module: 'chronolog/admission' }, big, '$admission')).toEqual({ mode: 'metered', max: CONTROL_INHERITED_MAX_FUEL })
+    // A smaller genesis budget still applies; an explicit policy is the binding's own.
+    expect(resolveFuel(cfg, { module: 'chronolog/admission' }, 77, '$admission')).toEqual({ mode: 'metered', max: 77 })
+    expect(resolveFuel(cfg, { module: 'chronolog/admission', fuel: { mode: 'metered', max: big } }, big, '$admission')).toEqual({ mode: 'metered', max: big })
+    expect(resolveFuel(cfg, { module: 'chronolog/admission', fuel: { mode: 'unmetered' } }, big, '$admission')).toEqual({ mode: 'unmetered' })
+    // Unmetered refused (not allowlisted) falls back to the capped inherited budget.
+    expect(resolveFuel(cfg, { module: 'app', fuel: { mode: 'unmetered' } }, big, '$builders')).toEqual({ mode: 'metered', max: CONTROL_INHERITED_MAX_FUEL })
   })
 })
 

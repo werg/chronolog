@@ -26,15 +26,13 @@ import {
   encodeRecord,
   evaluateAdmission,
   evidenceDigest,
-  hasReferencedCheckpointCoverage,
-  hasReplayCheckpointCoverage,
+  hasCheckpointCoverage,
   type AdmissionCheckpointPayload,
-  type SignedAdmissionCheckpointPayload,
   type AdmissionDecision,
   type AdmissionEvidence,
   type SigningIdentity,
 } from '@chronolog/authority'
-import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, putCoverage, readCoverageIds, readReplayAdmissionCoverage, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
+import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, putCoverage, readCheckpointCoverage, readCoverageIds, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
 import type { ComputationResult, SignedClaim } from '@chronolog/protocol'
 import type { DerivationTrust } from './derivation-trust.js'
 import { decodeCasNode, parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
@@ -44,7 +42,6 @@ import { StoredSnapshotBundle } from './snapshot-bundle-store.js'
 import type { SessionContent } from './session-content.js'
 import type { CheckpointBootstrapSnapshot, SessionCasNode } from './session-model.js'
 import {
-  checkpointInclusionRefs,
   encodeSnapshotBundle,
   openSnapshotBundle,
   snapshotCoverage,
@@ -471,7 +468,7 @@ export class SessionSnapshots {
       }
       const decision = await evaluateAdmission({
         logId: this.#o.logId,
-        ops: checkpointInclusionRefs(target),
+        ops: [],
         evidence: header.evidence,
         evaluator: kernel.createAdmissionEvaluator(),
       })
@@ -506,7 +503,7 @@ export class SessionSnapshots {
     if (header !== undefined && casNodes.length > 0) {
       const provided = new Map(casNodes.filter(node => node.partition === 'public').map(node => [node.hash, node]))
       const needed = new Set(header.evidence.flatMap(({ payload }) =>
-        hasReferencedCheckpointCoverage(payload) ? [parseCasRef(payload.coverageRef)] : []))
+        hasCheckpointCoverage(payload) ? [parseCasRef(payload.coverageRef)] : []))
       const nodes: SessionCasNode[] = []
       for (const hash of needed) {
         const node = provided.get(hash)
@@ -833,17 +830,26 @@ export class SessionSnapshots {
     let target: AdmissionEvidence | null = null
     let targetClosed = -1n
     for (const ev of verified) {
-      const p = ev.payload as Partial<SignedAdmissionCheckpointPayload> | null
-      if (p === null || typeof p !== 'object' || (!hasReplayCheckpointCoverage(p) && !hasReferencedCheckpointCoverage(p) && !Array.isArray(p.inclusions)) || typeof p.stateRoot !== 'string') continue
+      const p = ev.payload
+      if (!hasCheckpointCoverage(p) || typeof p.stateRoot !== 'string') continue
       const closed = BigInt(p.closedThroughMs ?? -1n)
       if (closed > targetClosed) { target = ev; targetClosed = closed }
     }
     if (target === null) return null
-    const payload = target.payload as SignedAdmissionCheckpointPayload
-    // The evidence chain a verifier needs for monotonic policy handoff: every verified record up to
-    // the target, oldest first, the target last.
+    const payload = target.payload as AdmissionCheckpointPayload
+    // The evidence chain a verifier needs for monotonic policy handoff: the latest verified record
+    // of each earlier scope, oldest first, the target last. Earlier records of the same scope add
+    // nothing to the handoff, and each would ship its own coverage.
     const closedOf = (ev: AdmissionEvidence): bigint => BigInt((ev.payload as Partial<AdmissionCheckpointPayload> | null)?.closedThroughMs ?? -1n)
-    const chain = verified.filter(ev => ev !== target && closedOf(ev) <= targetClosed)
+    const targetScope = String(payload.scopeId)
+    const latestByScope = new Map<string, AdmissionEvidence>()
+    for (const ev of verified) {
+      const scope = String((ev.payload as Partial<AdmissionCheckpointPayload> | null)?.scopeId)
+      if (ev === target || scope === targetScope || closedOf(ev) > targetClosed) continue
+      const held = latestByScope.get(scope)
+      if (held === undefined || closedOf(ev) > closedOf(held)) latestByScope.set(scope, ev)
+    }
+    const chain = [...latestByScope.values()]
     chain.sort((a, b) => (closedOf(a) < closedOf(b) ? -1 : closedOf(a) > closedOf(b) ? 1 : 0))
     chain.push(target)
     const key = await evidenceDigest(target)
@@ -851,9 +857,7 @@ export class SessionSnapshots {
       if (payload.derivation === undefined) return null
       try {
         const cache = await readReplayCheckpoint(this.#o.cas, payload.derivation.outputRef)
-        const covered = new Set(hasReplayCheckpointCoverage(payload) || hasReferencedCheckpointCoverage(payload)
-          ? await readReplayAdmissionCoverage(this.#o.cas, payload, this.#o.logId, this.#o.privateLog)
-          : payload.inclusions.map(i => i.opId))
+        const covered = new Set(await readCheckpointCoverage(this.#o.cas, payload, this.#o.logId))
         if (cache.logId !== this.#o.logId || cache.blindHostMode !== this.#o.blindHostMode ||
             cache.stateRoot !== payload.stateRoot || cache.historyDigest !== payload.historyDigest ||
             cache.frontierOpIds.length !== covered.size || cache.frontierOpIds.some(id => !covered.has(id))) return null
@@ -863,7 +867,7 @@ export class SessionSnapshots {
         this.#attested = {
           key, cache, partitions, derivation: payload.derivation,
           roots: new Set([parseCasRef(payload.derivation.drvRef), parseCasRef(payload.derivation.outputRef),
-            ...chain.flatMap(({ payload }) => hasReferencedCheckpointCoverage(payload) ? [parseCasRef(payload.coverageRef)] : []),
+            ...chain.flatMap(({ payload }) => hasCheckpointCoverage(payload) ? [parseCasRef(payload.coverageRef)] : []),
           ]),
         }
       } catch { return null }
@@ -980,7 +984,7 @@ export class SessionSnapshots {
     let casNodes: SessionCasNode[]
     if (options.includeReachableCas === false) {
       const coverage = evidence.flatMap(({ payload }) =>
-        hasReferencedCheckpointCoverage(payload) ? [parseCasRef(payload.coverageRef)] : [])
+        hasCheckpointCoverage(payload) ? [parseCasRef(payload.coverageRef)] : [])
       casNodes = coverage.length > 0 ? await this.#o.content.exportReachable(coverage) : []
       if (derivation !== null) {
         const hash = parseCasRef(derivation.outputRef)

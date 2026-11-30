@@ -13,6 +13,8 @@ import {
   envelopeAad,
   genesisLogId,
   normalizeJsonValue,
+  JSON_MAX_VALUES,
+  DEFAULT_GENESIS_LIMITS,
   operationIdDigest,
   signOperationCore,
   verifySignedOperation,
@@ -131,5 +133,14 @@ describe('protocol v2 codecs', () => {
     expect(() => normalizeJsonValue(Number.NaN)).toThrow()
     expect(() => normalizeJsonValue(Number.POSITIVE_INFINITY)).toThrow()
     expect(() => normalizeJsonValue(undefined)).toThrow()
+  })
+
+  it('bounds JSON values generously: by values far past the old 16,384, under the byte limits', () => {
+    // 20,000 rows x 5 values (an SQL batch of 20,000 inserts): 100,001 values, accepted.
+    const rows = Array.from({ length: 20_000 }, (_, i) => ({ id: i, body: 'x', ok: true, n: i }))
+    expect((normalizeJsonValue({ rows }) as { rows: unknown[] }).rows).toHaveLength(20_000)
+    const tooMany = { values: new Array<number>(JSON_MAX_VALUES).fill(0) }
+    expect(() => normalizeJsonValue(tooMany)).toThrow('Value exceeds depth/node limits')
+    expect(DEFAULT_GENESIS_LIMITS).toMatchObject({ maxMemoryBytes: 256 * 1024 * 1024, maxTopicStateBytes: 16 * 1024 * 1024, maxUpdatesPerOp: 64 })
   })
 })

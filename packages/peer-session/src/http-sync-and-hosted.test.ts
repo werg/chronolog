@@ -16,8 +16,8 @@ import {
   type BlindSyncStore,
   type HttpSyncFactItem,
 } from './mirror.js'
-import { createReplayCheckpoint, runEphemeralHostedSession } from './kernel.js'
-import { computeIncludedSetDigest, encodeRecord, signAdmissionCheckpoint, type AdmissionEvidence, type ReplayAdmissionCheckpointPayload } from '@chronolog/authority'
+import { createReplayCheckpoint, putCoverage, runEphemeralHostedSession } from './kernel.js'
+import { computeIncludedSetDigest, encodeRecord, signAdmissionCheckpoint, type AdmissionCheckpointPayload, type AdmissionEvidence } from '@chronolog/authority'
 import { encodeSignedOperation, genesisLogId, operationIdDigest, signOperationCore } from '@chronolog/protocol'
 import { connectHttpSync, httpSyncFactId } from './http-sync-link.js'
 import { retryAfterMs } from './http-sync.js'
@@ -802,10 +802,10 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
     const compiled = await createReplayCheckpoint({
       genesis: created.genesisBytes, cas, inputs: [first], signedOperation: async () => first.signed,
     })
-    const payload: ReplayAdmissionCheckpointPayload = {
+    const payload: AdmissionCheckpointPayload = {
       logId: bytesToHex(logId), closedThroughMs: 20n, derivation: compiled.derivation,
       stateRoot: compiled.cache.stateRoot, historyDigest: compiled.cache.historyDigest,
-      includedSetDigest: computeIncludedSetDigest(compiled.opIds), coverage: 'chronolog-replay-output/v2',
+      includedSetDigest: computeIncludedSetDigest(compiled.opIds), coverageRef: await putCoverage(cas, compiled.opIds, 'public'),
     }
     const evidence: AdmissionEvidence = {
       kind: 'checkpoint', payload, data: { signatures: [await signAdmissionCheckpoint(payload, device.identity)] },
@@ -820,8 +820,8 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
       genesisBytes: created.genesisBytes, signer: device.identity, encryptedEnvelopes: [],
       publicCasNodes, evidence: [evidence], maxSnapshotBytes: 0,
     }
-    const withoutOutput = publicCasNodes.filter(node => node.hash !== parseCasRef(payload.derivation.outputRef))
-    await expect(runEphemeralHostedSession({ ...opts, publicCasNodes: withoutOutput, publicOps: [rawFirst] },
+    const withoutCoverage = publicCasNodes.filter(node => node.hash !== parseCasRef(payload.coverageRef))
+    await expect(runEphemeralHostedSession({ ...opts, publicCasNodes: withoutCoverage, publicOps: [rawFirst] },
       async () => { throw new Error('must not execute') })).rejects.toThrow('HOSTED_PUBLIC_REPLAY_INCOMPLETE')
 
     const cold = await runEphemeralHostedSession({ ...opts, publicOps: [rawLate, rawTail, rawFirst] },

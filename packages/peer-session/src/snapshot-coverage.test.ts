@@ -5,7 +5,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
-import { computeIncludedSetDigest, createSigningIdentity, encodeRecord, hasReferencedCheckpointCoverage } from '@chronolog/authority'
+import { computeIncludedSetDigest, createSigningIdentity, encodeRecord, hasCheckpointCoverage } from '@chronolog/authority'
 import { readCoverageIds } from '@chronolog/materializer'
 import { hexToBytes } from '@chronolog/canonical'
 import { encodeSignedOperation, genesisLogId, signOperationCore } from '@chronolog/protocol'
@@ -19,7 +19,7 @@ const closes: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close().catch(() => undefined) })
 
 describe('adopted frontier coverage and state base', () => {
-  it('signs paged coverage for a member checkpoint with more than 256 KiB of inline inclusions', async () => {
+  it('signs paged coverage for a member checkpoint over more than 2,000 ops', async () => {
     const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const identity = device.identity
     const created = await createLogGenesis({
@@ -45,8 +45,8 @@ describe('adopted frontier coverage and state base', () => {
       await session.mergeFacts({ publicOps, encryptedEnvelopes: [], casNodes: [], evidence: [], retentions: [] })
     }
     const { evidence, snapshot } = await session.admission.createCheckpoint({ throughMs: BigInt(count) })
-    expect(hasReferencedCheckpointCoverage(evidence.payload)).toBe(true)
-    if (!hasReferencedCheckpointCoverage(evidence.payload)) throw new Error('Expected compact coverage')
+    expect(hasCheckpointCoverage(evidence.payload)).toBe(true)
+    if (!hasCheckpointCoverage(evidence.payload)) throw new Error('Expected coverage')
     const ids = await readCoverageIds(session.cas, evidence.payload.coverageRef, 'public')
     expect(ids).toHaveLength(count)
     expect(ids).toEqual([...session.admission.status().includedOpIds].sort())

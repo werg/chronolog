@@ -3,7 +3,7 @@ import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { verifyEd25519Sync } from '@chronolog/crypto'
 import { canonicalEventPayload, HOST_PASS_SATISFIES, isControlTopic, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { tryParseCasRef, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
-import { jsonShape, normalizeShared, withinJsonLimits, adoptJsonShape, entrySize } from './json-tree.js'
+import { jsonShape, normalizeShared, withinJsonLimits, adoptJsonShape, entrySize, JSON_MAX_NODES } from './json-tree.js'
 import { HOST_BYTES_PER_FUEL, HOST_CALL_FUEL, ReducerStuckError, hostBytesFuel } from './wasm-sandbox.js'
 import { STD_JETS } from './std/jets.generated.js'
 import { executionAuthorHead, ExecutionMissingDependencyError, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
@@ -137,7 +137,7 @@ export function freezeInput(value: JsonValue): void {
 export function importNativeResult(out: unknown, account: JetAccount | null): JsonValue {
   let count = 0
   const conv = (v: unknown, depth: number): JsonValue => {
-    if (++count > 16_384) throw new NativeBail('output_limits')
+    if (++count > JSON_MAX_NODES) throw new NativeBail('output_limits')
     if (v === null || typeof v === 'boolean' || typeof v === 'string') return v
     if (typeof v === 'number') {
       if (!Number.isFinite(v)) throw new NativeBail('output_number')

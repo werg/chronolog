@@ -26,9 +26,7 @@ import {
 } from '@chronolog/protocol'
 import {
   check,
-  hasReferencedCheckpointCoverage,
-  hasReplayCheckpointCoverage,
-  type AdmissionCheckpointPayload,
+  hasCheckpointCoverage,
   type AdmissionDecision,
   type AdmissionEvidence,
   type ApplicationDescription,
@@ -667,15 +665,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (memo !== null && memo.decision === decision && memo.kernel === kernel && memo.restores === kernel.cacheRestores) return memo.ops
     const out = new Set<string>()
     for (const opId of decision.excludedOpIds) if (kernel.hasFrontierOp(opId)) out.add(opId)
-    let newest: { readonly closed: bigint; readonly included: ReadonlySet<string> } | null = null
-    for (const ev of decision.verifiedEvidence) {
-      const p = ev.payload as Partial<AdmissionCheckpointPayload> | null
-      if (p === null || typeof p !== 'object' || !Array.isArray(p.inclusions) || p.closedThroughMs === undefined) continue
-      const closed = BigInt(p.closedThroughMs)
-      if (newest === null || closed > newest.closed) newest = { closed, included: new Set((p.inclusions as AdmissionCheckpointPayload['inclusions']).map(i => i.opId)) }
-    }
-    if (newest !== null && kernel.adoptedFrontierMaxTimestampMs <= newest.closed) {
-      for (const opId of kernel.adoptedFrontierOpIds()) if (!newest.included.has(opId)) out.add(opId)
+    // The evaluator's own rule: at or before the closed frontier, an op outside the included set
+    // (the union of verified coverage and any pinned frontier) is excluded.
+    const closed = decision.closedThroughMs
+    if (closed !== null && kernel.adoptedFrontierMaxTimestampMs <= closed) {
+      for (const opId of kernel.adoptedFrontierOpIds()) if (!decision.includedOpIds.has(opId)) out.add(opId)
     }
     const ops = [...out].sort()
     this.#excludedMemo = { decision, kernel, restores: kernel.cacheRestores, ops }
@@ -1221,12 +1215,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     for (const base of [this.#snapshots.replayBase, this.#controlSnapshots.replayBase]) {
       if (base !== null) { roots.add(parseCasRef(base.drvRef)); roots.add(parseCasRef(base.outputRef)) }
     }
-    for (const { payload } of this.#admission.decision.verifiedEvidence) {
-      if (hasReferencedCheckpointCoverage(payload)) roots.add(parseCasRef(payload.coverageRef))
-      else if (!hasReplayCheckpointCoverage(payload)) continue
-      roots.add(parseCasRef(payload.derivation.drvRef))
-      roots.add(parseCasRef(payload.derivation.outputRef))
-    }
+    // Admission re-reads every verified checkpoint's coverage; the next frontier closes from the
+    // latest checkpoint's output. Older derivations (and the history they reach) may go.
+    const decision = this.#admission.decision
+    for (const { payload } of decision.verifiedEvidence) if (hasCheckpointCoverage(payload)) roots.add(parseCasRef(payload.coverageRef))
+    const latest = decision.latestCheckpoint?.payload
+    if (hasCheckpointCoverage(latest)) roots.add(parseCasRef(latest.derivation.outputRef))
     const written = this.cas.bytesWritten
     const result = await this.cas.collectGarbage(roots, options)
     this.#gcMark = { written, kept: result.kept }

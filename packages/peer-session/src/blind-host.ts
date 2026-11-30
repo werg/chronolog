@@ -3,7 +3,7 @@ import {
   decodeUtf8,
   utf8,
 } from '@chronolog/canonical'
-import type { SignedAdmissionCheckpointPayload, AdmissionDecision, AdmissionEvidence, PinnedFrontier } from '@chronolog/authority'
+import type { AdmissionCheckpointPayload, AdmissionDecision, AdmissionEvidence, PinnedFrontier } from '@chronolog/authority'
 import {
   decodeMaterializedCache,
   encodeMaterializedCache,
@@ -115,11 +115,11 @@ export async function collectControlReferencedCasHashes(options: {
     }
   }
   for (const evidence of options.verifiedEvidence ?? []) {
-    const payload = evidence.payload as Partial<SignedAdmissionCheckpointPayload> | null
+    const payload = evidence.payload as Partial<AdmissionCheckpointPayload> | null
     if (payload !== null && typeof payload === 'object' && payload.derivation !== undefined) {
       collectCasStringsFromJson(payload.derivation.drvRef, roots)
       collectCasStringsFromJson(payload.derivation.outputRef, roots)
-      if ('coverageRef' in payload) collectCasStringsFromJson(payload.coverageRef, roots)
+      collectCasStringsFromJson(payload.coverageRef, roots)
     }
   }
 

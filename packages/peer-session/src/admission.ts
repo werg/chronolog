@@ -12,18 +12,15 @@ import {
   decodeRecord,
   encodeRecord,
   signAdmissionCheckpoint,
-  hasReferencedCheckpointCoverage,
-  MAX_INLINE_CHECKPOINT_INCLUSIONS,
-  hasReplayCheckpointCoverage,
+  hasCheckpointCoverage,
   type AdmissionCheckpointPayload,
-  type SignedAdmissionCheckpointPayload,
   type AdmissionDecision,
   type AdmissionEquivocation,
   type AdmissionEvidence,
   type PinnedFrontier,
   type SigningIdentity,
 } from '@chronolog/authority'
-import { putCoverage, readReplayAdmissionCoverage, readReplayCheckpoint, STANDARD_MODULE_IMPORTS, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
+import { putCoverage, readCheckpointCoverage, readReplayCheckpoint, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
 import { compareInputs, inputOrder } from './session-model.js'
 import type { BytesStore } from '@chronolog/records'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
@@ -367,9 +364,13 @@ export class SessionAdmission {
     const target = chain.at(-1)
     if (target === undefined) return
     for (const ev of chain.slice(0, -1)) await this.#o.addEvidence(ev)
-    const payload = target.payload as Partial<AdmissionCheckpointPayload> | null
-    if (payload === null || typeof payload !== 'object' || payload.logId !== this.#o.logId || !Array.isArray(payload.inclusions) ||
-        typeof payload.stateRoot !== 'string' || typeof payload.historyDigest !== 'string') {
+    const payload = target.payload
+    // The bundle carried the coverage subgraph; a replica that cannot read it keeps the evidence unpinned.
+    const includedOpIds = hasCheckpointCoverage(payload) && payload.logId === this.#o.logId &&
+        typeof payload.stateRoot === 'string' && typeof payload.historyDigest === 'string'
+      ? await readCheckpointCoverage(this.#o.kernel().cas, payload, this.#o.logId).catch(() => null)
+      : null
+    if (!hasCheckpointCoverage(payload) || includedOpIds === null) {
       await this.#o.addEvidence(target)
       return
     }
@@ -377,7 +378,7 @@ export class SessionAdmission {
       closedThroughMs: typeof payload.closedThroughMs === 'bigint' ? payload.closedThroughMs : BigInt(Number(payload.closedThroughMs)),
       stateRoot: payload.stateRoot,
       historyDigest: payload.historyDigest,
-      includedOpIds: (payload.inclusions as AdmissionCheckpointPayload['inclusions']).map(i => i.opId).sort(),
+      includedOpIds,
     }
     if (this.#pinnedFrontier !== null && this.#pinnedFrontier.closedThroughMs >= frontier.closedThroughMs) {
       await this.#o.addEvidence(target)
@@ -522,8 +523,6 @@ export class SessionAdmission {
     createCheckpoint: (options: {
       readonly throughMs: bigint
       readonly kind?: string
-      /** Prefer compact coverage for the stock reducer; older reducers can still sign a small inline set. */
-      readonly compact?: boolean
       readonly scopeId?: string
       readonly data?: JsonValue | ((payload: AdmissionCheckpointPayload) => JsonValue | Promise<JsonValue>)
     }): Promise<{ readonly evidence: AdmissionEvidence; readonly snapshot: CheckpointBootstrapSnapshot }> => this.#o.serial(async () => {
@@ -538,19 +537,14 @@ export class SessionAdmission {
       // A new signature must not turn a revocable administrator-trust shortcut (or provisional
       // snapshot) into an independently admitted computation.
       check(!this.#o.hasUnauditedSnapshot?.() && base?.verification !== 'administrator-trusted', 'CHECKPOINT_BASE_AUDIT_REQUIRED')
-      const reducers = kernel.topic('$reducers') as {
-        readonly imports?: Readonly<Record<string, string>>
-        readonly topics?: Readonly<Record<string, { readonly module: string }>>
-      } | null
-      const module = reducers?.topics?.$admission?.module
-      const supportsCompact = module !== undefined && reducers?.imports?.[module] === STANDARD_MODULE_IMPORTS['chronolog/admission']
       const prior = this.#decision.closedThroughMs
       const advancing = prior !== null && options.throughMs >= prior
-      const previous = this.#decision.latestCheckpoint?.payload as Partial<SignedAdmissionCheckpointPayload> | undefined
+      const previous = this.#decision.latestCheckpoint?.payload as Partial<AdmissionCheckpointPayload> | undefined
       const held = this.#o.inputs()
       const missingPrefix = advancing && [...this.#decision.includedOpIds].some(id => !held.has(id))
       let stateBase = base === null ? await this.#o.replayStateBase() : null
-      if (supportsCompact && missingPrefix && previous?.derivation !== undefined) {
+      // The covered prefix's bodies may be evicted: close the next frontier from the admitted state.
+      if (missingPrefix && previous?.derivation !== undefined) {
         const adopted = await kernel.adoptedFrontierCache()
         const cache = adopted?.stateRoot === previous.stateRoot && adopted?.historyDigest === previous.historyDigest && adopted !== null
           ? adopted : await readReplayCheckpoint(kernel.cas, previous.derivation.outputRef, 'public')
@@ -572,12 +566,12 @@ export class SessionAdmission {
         ...(stateBase !== null ? { stateBase } : base === null ? {} : { base }),
       })
       const snapshot: CheckpointBootstrapSnapshot = { ...checkpoint.snapshot, derivation: checkpoint.derivation }
-      const { inclusions, opIds } = checkpoint
+      const { opIds } = checkpoint
       if (advancing) {
         const covered = new Set(opIds)
         check([...this.#decision.includedOpIds].every(id => covered.has(id)), 'CHECKPOINT_HISTORY_INCOMPLETE')
       }
-      const shared = {
+      const payload: AdmissionCheckpointPayload = {
         logId: this.#o.logId,
         scopeId: options.scopeId ?? active.scopeId,
         closedThroughMs: options.throughMs,
@@ -585,17 +579,11 @@ export class SessionAdmission {
         historyDigest: snapshot.historyDigest,
         stateRoot: snapshot.stateRoot,
         derivation: checkpoint.derivation,
+        coverageRef: await putCoverage(kernel.cas, opIds, 'public'),
       }
-      const inline = { ...shared, inclusions }
-      const needsReference = inclusions.length !== opIds.length || inclusions.length > MAX_INLINE_CHECKPOINT_INCLUSIONS
-      const compact = supportsCompact && options.data === undefined &&
-        (options.compact === true || needsReference) && active.kind !== 'open'
-      check(compact || inclusions.length === opIds.length, 'CHECKPOINT_COMPACT_COVERAGE_REQUIRED')
-      const payload: SignedAdmissionCheckpointPayload = compact
-        ? { ...shared, coverageRef: await putCoverage(kernel.cas, opIds, 'public') } : inline
       const data: JsonValue = options.data === undefined
         ? { signatures: [await signAdmissionCheckpoint(payload, this.#o.identity)] }
-        : typeof options.data === 'function' ? await options.data(inline) : options.data
+        : typeof options.data === 'function' ? await options.data(payload) : options.data
       const evidence: AdmissionEvidence = { kind: options.kind ?? 'checkpoint', payload, data }
       await this.#o.addEvidence(evidence)
       await this.#o.rematerialize()
@@ -611,8 +599,8 @@ export class SessionAdmission {
      * adoption path as a locally sealed bundle, so the covered ops are never replayed.
      */
     bootstrapFromCheckpoint: (evidence: AdmissionEvidence, snapshot: CheckpointBootstrapSnapshot): Promise<void> => this.#o.serial(async () => {
-      const payload = evidence.payload as SignedAdmissionCheckpointPayload
-      check(payload !== null && typeof payload === 'object' && payload.logId === this.#o.logId, 'CHECKPOINT_CHAIN_MISMATCH')
+      const payload = evidence.payload as AdmissionCheckpointPayload
+      check(hasCheckpointCoverage(payload) && payload.logId === this.#o.logId, 'CHECKPOINT_CHAIN_MISMATCH')
       check(payload.stateRoot === snapshot.stateRoot && payload.historyDigest === snapshot.historyDigest, 'CHECKPOINT_SNAPSHOT_MISMATCH')
       check(payload.derivation?.drvRef === snapshot.derivation.drvRef && payload.derivation.outputRef === snapshot.derivation.outputRef && payload.derivation.runtime === snapshot.derivation.runtime, 'CHECKPOINT_DERIVATION_MISMATCH')
       // A control frontier cannot replace private application state or close unseen private
@@ -622,9 +610,7 @@ export class SessionAdmission {
         closedThroughMs: typeof payload.closedThroughMs === 'bigint' ? payload.closedThroughMs : BigInt(Number(payload.closedThroughMs)),
         stateRoot: payload.stateRoot,
         historyDigest: payload.historyDigest,
-        includedOpIds: hasReplayCheckpointCoverage(payload) || hasReferencedCheckpointCoverage(payload)
-          ? [...await readReplayAdmissionCoverage(this.#o.kernel().cas, payload, this.#o.logId, this.#o.kernel().genesis.privateLog)].sort()
-          : payload.inclusions.map(i => i.opId).sort(),
+        includedOpIds: await readCheckpointCoverage(this.#o.kernel().cas, payload, this.#o.logId),
       }
       await this.#o.adoptCheckpoint(snapshot, frontier)
       this.#pinnedFrontier = frontier

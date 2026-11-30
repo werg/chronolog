@@ -1,5 +1,5 @@
 import { bytesToHex, equalBytes, utf8 } from '@chronolog/canonical'
-import { computeIncludedSetDigest, decodeRecord, encodeRecord, evaluateAdmission, hasReferencedCheckpointCoverage, hasReplayCheckpointCoverage, type AdmissionEvidence, type AdmissionInclusion, type PinnedFrontier, type ReferencedAdmissionCheckpointPayload, type ReplayAdmissionCheckpointPayload } from '@chronolog/authority'
+import { decodeRecord, encodeRecord, evaluateAdmission, hasCheckpointCoverage, type AdmissionEvidence, type PinnedFrontier } from '@chronolog/authority'
 import {
   canonicalJson, decodeLogGenesis, DEFAULT_RUNTIME_MANIFEST,
   encodeLogGenesis, genesisLogId, isControlTopic, verifySignedOperation,
@@ -96,9 +96,8 @@ export interface ReplayCheckpoint {
   readonly cache: KernelMaterializedCache
   readonly snapshot: Pick<KernelMaterializedCache, 'topics' | 'executionState' | 'historyDigest' | 'historyDigests' | 'stateRoot'>
   readonly partitions: ReturnType<TopicKernel['partitionRoots']>
+  /** Exact covered op ids; branch genesis is a separate derivation input. */
   readonly opIds: readonly string[]
-  /** Exact covered signed operations; branch genesis is a separate derivation input. */
-  readonly inclusions: readonly AdmissionInclusion[]
 }
 
 /** Session-bound compiler input; the owner supplies genesis, CAS, signed facts and runtime. */
@@ -172,8 +171,8 @@ function publicCache(genesis: LogGenesis, cache: KernelMaterializedCache, header
   }
 }
 
-async function read(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any', maxBytes = 256 * 1024 * 1024): Promise<Uint8Array> {
-  const bytes = await readBlobDag(cas, parseCasRef(ref), partition === 'private' ? 'any' : partition, { maxBytes })
+async function read(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any'): Promise<Uint8Array> {
+  const bytes = await readBlobDag(cas, parseCasRef(ref), partition === 'private' ? 'any' : partition, { maxBytes: 256 * 1024 * 1024 })
   if (bytes === null) throw new MissingDependencyError(parseCasRef(ref), 'cas')
   return bytes
 }
@@ -287,7 +286,7 @@ interface ReplayOutputRecord {
 }
 
 async function readReplayOutputRecord(cas: ContentAddressedStore, outputRef: string, partition: CasPartition | 'any'): Promise<ReplayOutputRecord> {
-  const node = decodeRecord<ReplayOutputRecord>(await read(cas, outputRef, partition, 8 * 1024 * 1024))
+  const node = decodeRecord<ReplayOutputRecord>(await read(cas, outputRef, partition))
   if (node.format !== 'chronolog-replay-output/v2' || Object.keys(node).length !== 7 || !HASH.test(node.logId) ||
       !Array.isArray(node.excludedOpIds) || node.excludedOpIds.length > MAX_OPERATIONS ||
       node.excludedOpIds.some((id, index) => typeof id !== 'string' || !HASH.test(id) || (index > 0 && node.excludedOpIds[index - 1]! >= id))) {
@@ -314,34 +313,6 @@ export async function readReplayCheckpoint(cas: ContentAddressedStore, outputRef
 /** Raw public policy replay at the checkpoint, before its history-admission exclusions. */
 export async function readReplayPolicyCheckpoint(cas: ContentAddressedStore, outputRef: string): Promise<KernelMaterializedCache> {
   return (await readReplayOutput(cas, outputRef, 'public')).policyCache
-}
-
-/** Resolve public signed coverage without opening signed operation bodies or a private partition. */
-export async function readReplayAdmissionCoverage(
-  cas: ContentAddressedStore,
-  payload: ReplayAdmissionCheckpointPayload | ReferencedAdmissionCheckpointPayload,
-  logId: string,
-  privateLog: boolean,
-): Promise<readonly string[]> {
-  computationKey(payload.derivation)
-  const closed = payload.closedThroughMs
-  if (payload.logId !== logId || payload.inclusions !== undefined ||
-      (typeof closed !== 'bigint' && !Number.isSafeInteger(closed))) throw new Error('REPLAY_COVERAGE_INVALID')
-  if (hasReferencedCheckpointCoverage(payload)) {
-    const ids = await readCoverageIds(cas, payload.coverageRef, 'public')
-    if (computeIncludedSetDigest(ids) !== payload.includedSetDigest) throw new Error('REPLAY_COVERAGE_INVALID')
-    return ids
-  }
-  const output = await readReplayOutputRecord(cas, payload.derivation.outputRef, 'public')
-  if (output.logId !== logId || output.stateRoot !== payload.stateRoot || output.historyDigest !== payload.historyDigest) {
-    throw new Error('REPLAY_COVERAGE_INVALID')
-  }
-  const cache = decodeMaterializedCache(await read(cas, output.cacheRef, 'public', 16 * 1024 * 1024))
-  if (cache === null || cache.logId !== logId || cache.blindHostMode !== privateLog || cache.stateRoot !== payload.stateRoot ||
-      cache.historyDigest !== payload.historyDigest || cache.orderOpIds.length !== 0 ||
-      cache.frontierOpIds.length > MAX_OPERATIONS || cache.frontierMaxTimestampMs > BigInt(closed) ||
-      computeIncludedSetDigest(cache.frontierOpIds) !== payload.includedSetDigest) throw new Error('REPLAY_COVERAGE_INVALID')
-  return cache.frontierOpIds
 }
 
 async function loadHistory(cas: ContentAddressedStore, historyRef: string, scope: ReplayContext['scope'], partition: CasPartition): Promise<{
@@ -618,13 +589,9 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
     const partitions = Object.fromEntries([...new Set([...Object.keys(roots), ...Object.keys(base.cache.historyDigests)])].sort().map(id => [id, {
       stateRoot: roots[id] ?? null, historyDigest: base.cache.historyDigests[id] ?? null,
     }]))
-    const covered = new Set(base.cache.frontierOpIds)
     return {
       derivation: base.computation, historyRef: base.historyRef,
       cache: base.cache, snapshot: base.cache, partitions, opIds: base.cache.frontierOpIds,
-      inclusions: orderedHeaders(base.headers, []).filter(header => covered.has(header.opId)).map(header => ({
-        opId: header.opId, author: header.author, authorTimestampMs: header.authorTimestampMs,
-      })),
     }
   }
   const result = (base === undefined ? await reuseMaterialized(genesis, verifiedInputs, context, options.cas, options.materialized, options.branchInitialState) : null)
@@ -635,10 +602,7 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
   const historyRef = base === undefined || stateRef !== undefined ? operationsRef : await extendReplayHistory(options.cas, base.historyRef, history, partition)
   await options.cas.put(ENGINE_BYTES, [], partition)
   const resourceRoots = new Set(result.roots)
-  for (const { payload } of context.evidence) {
-    if (hasReferencedCheckpointCoverage(payload)) resourceRoots.add(parseCasRef(payload.coverageRef))
-    else if (hasReplayCheckpointCoverage(payload)) resourceRoots.add(parseCasRef(payload.derivation.outputRef))
-  }
+  for (const { payload } of context.evidence) if (hasCheckpointCoverage(payload)) resourceRoots.add(parseCasRef(payload.coverageRef))
   const resourceLinks = [...resourceRoots].filter(hash => options.cas.hasSync(hash, partition === 'public' ? 'public' : 'any')).sort()
   const resourcesRef = casRef(await options.cas.put(encodeRecord({ format: 'chronolog-replay-resources/v1', hashes: resourceLinks }), resourceLinks, partition))
   const namedInputs: Record<string, string> = {
@@ -662,14 +626,11 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
     inputs: Object.entries(namedInputs).map(([name, ref]) => ({ name, ref })), params: {},
     limits: { maxMemoryBytes: genesis.limits.maxMemoryBytes, maxFuel: genesis.limits.maxFuel }, verifiable: true,
   }, partition)
-  const covered = new Set(result.cache.frontierOpIds)
   return {
     derivation: { drvRef: drv.ref, outputRef, runtime: REPLAY_RUNTIME }, historyRef,
     cache: result.cache, snapshot: result.cache, partitions: result.partitions,
+    /** Exact covered op ids (the frontier); a checkpoint stores them with `putCoverage`. */
     opIds: result.cache.frontierOpIds,
-    inclusions: orderedHeaders(base?.headers ?? [], verifiedInputs).filter(header => covered.has(header.opId)).map(header => ({
-      opId: header.opId, author: header.author, authorTimestampMs: header.authorTimestampMs,
-    })),
   }
 }
 
