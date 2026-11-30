@@ -37,7 +37,8 @@
  * Security rules enforced here:
  * - An attestation-backed admission by a non-administrator reader grants exactly the role the
  *   on-log policy pre-authorizes for the attested subject (`grant` for an owner account,
- *   `agentGrant` for an agent of one, the invite's role for an invite), administrator included:
+ *   `agentGrant` for an agent of one, for another device of an account that is already a member
+ *   the role of its highest-ranked member device, the invite's role for an invite), administrator included:
  *   the authority comes from the policy plus the host attestation, never from the admitter. The
  *   member's `subject` must equal the attested one (`subject: 'agent'` is the `agent` capability).
  * - Invite caps are kernel-enforced: `invites[i].uses` counts the new members admitted under the
@@ -1004,6 +1005,11 @@ function preauthorizedGrant(cur, attPayload, member, tx) {
       grant: attestedSubject === 'agent' ? normalizeGrant(adm.agentGrant, AGENT_GRANT_DEFAULT) : normalizeGrant(adm.grant, OWNER_GRANT_DEFAULT),
     };
   }
+  // An account that is already a member: another device of it joins with that account's role.
+  if (attestedSubject === null || attestedSubject === 'device') {
+    const own = accountDeviceGrant(cur.members, attPayload.accountId);
+    if (own) return { ok: true, grant: own };
+  }
   if (typeof attPayload.inviteId === 'string' && Array.isArray(adm.invites)) {
     const inv = adm.invites.find(i => i.inviteId === attPayload.inviteId && !i.revoked);
     if (!inv) return { ok: false, code: 'invite_not_found' };
@@ -1013,6 +1019,32 @@ function preauthorizedGrant(cur, attPayload, member, tx) {
     return { ok: true, grant: inviteGrant(inv) };
   }
   return { ok: false, code: 'attestation_policy_mismatch' };
+}
+
+const GRANT_RANK = m => (m.administrator ? 3 : m.writer ? 2 : m.reader ? 1 : 0);
+
+/**
+ * The role an account already holds through its admitted devices, or null: the grant of its
+ * highest-ranked member device (administrator > writer > reader; then publisher; then public key,
+ * so the choice is deterministic). Only devices whose recorded host attestation names the account
+ * count, so a new device never gains more than the account's current role, and an account whose
+ * devices were all removed holds none.
+ */
+function accountDeviceGrant(members, accountId) {
+  if (typeof accountId !== 'string' || accountId.length < 1) return null;
+  let best = null;
+  for (const m of memberList(membersMap(members))) {
+    const rec = attestedRecord(m.attested, m.publicKey);
+    if (!rec || rec.accountId !== accountId || rec.subject !== 'device' || (m.subject || 'device') !== 'device') continue;
+    if (!m.reader) continue;
+    if (!best || GRANT_RANK(m) > GRANT_RANK(best) || (GRANT_RANK(m) === GRANT_RANK(best) &&
+        (Boolean(m.publisher) > Boolean(best.publisher) || (Boolean(m.publisher) === Boolean(best.publisher) && m.publicKey < best.publicKey)))) best = m;
+  }
+  if (!best) return null;
+  return {
+    reader: true, writer: Boolean(best.writer), administrator: Boolean(best.administrator), publisher: Boolean(best.publisher),
+    ...(validScopeList(best.scopes) && best.scopes.length > 0 ? { scopes: sortedKeys(best.scopes) } : {}),
+  };
 }
 
 /** Count one use of the invite a newcomer's attestation redeems (canonical order makes it deterministic). */

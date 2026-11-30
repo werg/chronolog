@@ -7,11 +7,11 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-fda81aeb1ff9e938e592147972bb251badfcefd76e26de240592395e2d8cf852",
+    ref: "cas:sha256-13165e6282843f2aea7e7cc9ec7171fff8d5b387da7ecc497ef172e9ba565682",
     imports: ["chronolog:crypto"],
     exports: ["authorizeLogTarget","parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
-if ((__jet_c.p += 10640) > __jet_c.next) __jet_c.tick();
+if ((__jet_c.p += 10768) > __jet_c.next) __jet_c.tick();
 const { verifyEd25519, canonicalJson, sha256 } = __jet_rt.import("chronolog:crypto");
 
 const HEX32 = /^[0-9a-f]{64}$/;
@@ -1165,7 +1165,7 @@ function inviteExhausted(inv) { if ((__jet_c.p += 1008) > __jet_c.next) __jet_c.
  * it: the owner `grant` for an attested owner account, `agentGrant` for an agent of one, or the
  * role of a live, unexhausted invite the attestation redeems. Returns { ok: true, grant } or a rejection.
  */
-function preauthorizedGrant(cur, attPayload, member, tx) { if ((__jet_c.p += 10480) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function preauthorizedGrant(cur, attPayload, member, tx) { if ((__jet_c.p += 11568) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const adm = cur.admission;
   if (!adm || typeof adm !== 'object' || isParanoid(adm)) return { ok: false, code: 'attestation_policy_mismatch' };
   if (Array.isArray(adm.removed) && adm.removed.includes(member.publicKey)) return { ok: false, code: 'member_removed' };
@@ -1180,6 +1180,11 @@ function preauthorizedGrant(cur, attPayload, member, tx) { if ((__jet_c.p += 104
       grant: attestedSubject === 'agent' ? normalizeGrant(adm.agentGrant, AGENT_GRANT_DEFAULT) : normalizeGrant(adm.grant, OWNER_GRANT_DEFAULT),
     };
   }
+  // An account that is already a member: another device of it joins with that account's role.
+  if (attestedSubject === null || attestedSubject === 'device') {
+    const own = accountDeviceGrant(cur.members, attPayload.accountId);
+    if (own) return { ok: true, grant: own };
+  }
   if (typeof attPayload.inviteId === 'string' && Array.isArray(adm.invites)) {
     const inv = adm.invites.find(i => { if ((__jet_c.p += 464) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (i.inviteId === attPayload.inviteId && !i.revoked); } finally { __jet_c.d--; } });
     if (!inv) return { ok: false, code: 'invite_not_found' };
@@ -1189,6 +1194,32 @@ function preauthorizedGrant(cur, attPayload, member, tx) { if ((__jet_c.p += 104
     return { ok: true, grant: inviteGrant(inv) };
   }
   return { ok: false, code: 'attestation_policy_mismatch' };
+ } finally { __jet_c.d--; } }
+
+const GRANT_RANK = m => { if ((__jet_c.p += 752) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return ((m.administrator ? 3 : m.writer ? 2 : m.reader ? 1 : 0)); } finally { __jet_c.d--; } };
+
+/**
+ * The role an account already holds through its admitted devices, or null: the grant of its
+ * highest-ranked member device (administrator > writer > reader; then publisher; then public key,
+ * so the choice is deterministic). Only devices whose recorded host attestation names the account
+ * count, so a new device never gains more than the account's current role, and an account whose
+ * devices were all removed holds none.
+ */
+function accountDeviceGrant(members, accountId) { if ((__jet_c.p += 2928) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (typeof accountId !== 'string' || accountId.length < 1) return null;
+  let best = null;
+  for (const m of memberList(membersMap(members))) { if ((__jet_c.p += 3856) > __jet_c.next) __jet_c.tick(); {
+    const rec = attestedRecord(m.attested, m.publicKey);
+    if (!rec || rec.accountId !== accountId || rec.subject !== 'device' || (m.subject || 'device') !== 'device') continue;
+    if (!m.reader) continue;
+    if (!best || GRANT_RANK(m) > GRANT_RANK(best) || (GRANT_RANK(m) === GRANT_RANK(best) &&
+        (Boolean(m.publisher) > Boolean(best.publisher) || (Boolean(m.publisher) === Boolean(best.publisher) && m.publicKey < best.publicKey)))) best = m;
+  } }
+  if (!best) return null;
+  return {
+    reader: true, writer: Boolean(best.writer), administrator: Boolean(best.administrator), publisher: Boolean(best.publisher),
+    ...(validScopeList(best.scopes) && best.scopes.length > 0 ? { scopes: sortedKeys(best.scopes) } : {}),
+  };
  } finally { __jet_c.d--; } }
 
 /** Count one use of the invite a newcomer's attestation redeems (canonical order makes it deterministic). */

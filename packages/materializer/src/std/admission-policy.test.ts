@@ -342,6 +342,34 @@ describe('chronolog/admission attestation-backed admission', () => {
     expect(invites).toEqual({ team: 2, once: 1, open: 2 })
   })
 
+  it('admits another device of an account that is already a member, at that account\'s role and never higher', async () => {
+    const { bob, admin, admitBy, kernel, run } = await fixture({
+      invites: [{ inviteId: 'once', role: 'reader', maxUses: 1, revoked: false, uses: 0 },
+        { inviteId: 'w', role: 'writer', maxUses: 1, revoked: false, uses: 0 }],
+    })
+    const reader = { writer: false }
+    const [first, second, third, other, agent, writerA, writerB] = await Promise.all([party(), party(), party(), party(), party(), party(), party()])
+    // An invited reader's first device redeems the single-use invite; its second needs no invite
+    // (the invite is used up), and any reader may admit it, but only as a reader.
+    expect((await admitBy(bob, first, reader, { accountId: 'acct-r', inviteId: 'once' })).outcome).toBe('accepted')
+    expect(await admitBy(bob, second, {}, { accountId: 'acct-r' })).toMatchObject({ outcome: 'rejected', code: 'attestation_policy_mismatch' })
+    expect((await admitBy(bob, second, reader, { accountId: 'acct-r' })).outcome).toBe('accepted')
+    expect(await kernel.query('$admission', { kind: 'can', capability: 'writer', actor: second.pk })).toBe(false)
+    expect(await kernel.query('$admission', { kind: 'can', capability: 'reader', actor: second.pk })).toBe(true)
+    // Not for an unrelated account, and never as an agent of the account.
+    expect(await admitBy(bob, other, reader, { accountId: 'acct-q' })).toMatchObject({ code: 'attestation_policy_mismatch' })
+    expect(await admitBy(bob, agent, { ...reader, subject: 'agent' }, { accountId: 'acct-r', subject: 'agent' })).toMatchObject({ code: 'attestation_policy_mismatch' })
+    // An account promoted to writer brings its next device in as a writer.
+    expect((await admitBy(bob, writerA, {}, { accountId: 'acct-w', inviteId: 'w' })).outcome).toBe('accepted')
+    expect((await admitBy(bob, writerB, {}, { accountId: 'acct-w' })).outcome).toBe('accepted')
+    // Removing every device of the account ends it.
+    for (const device of [first, second]) expect((await run(admin, adm({ action: 'removeMember', publicKey: device.pk }))).outcome).toBe('accepted')
+    expect(await admitBy(bob, third, reader, { accountId: 'acct-r' })).toMatchObject({ code: 'attestation_policy_mismatch' })
+    // Paranoid mode admits nobody by policy, an account's own devices included.
+    expect((await run(admin, adm({ action: 'setMode', mode: 'paranoid' }))).outcome).toBe('accepted')
+    expect(await admitBy(bob, third, {}, { accountId: 'acct-w' })).toMatchObject({ code: 'attestation_policy_mismatch' })
+  })
+
   it('enforces invite expiry by the admitting op\'s author timestamp (invite_expired), never for administrators', async () => {
     const admin = await party(), bob = await party(), host = await party()
     const { fresh, logId } = await log({

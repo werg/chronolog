@@ -79,4 +79,5 @@ export const STD_MODULE_HASH_HISTORY: readonly string[] = [
   'cas:sha256-5c6d6f124a6e324ca3cfc95cae6def42abd63feb3cc3f4f929425896994b7fd6',
   'cas:sha256-01b3f26f5bc94837aa0049a1cda334d30064ddda2a6d9486193cc50c53c49c30',
   'cas:sha256-13c3fe9260853cbdd3d0328c972207f061a655c449ca153c31eb4ac816e40214',
+  'cas:sha256-13165e6282843f2aea7e7cc9ec7171fff8d5b387da7ecc497ef172e9ba565682',
 ]
