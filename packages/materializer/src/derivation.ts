@@ -12,6 +12,7 @@ import {
 import { MissingDependencyError, type QuickJsSandbox } from './quickjs-sandbox.js'
 import type { ReplayDerivationOptions } from './replay-derivation.js'
 import { resolveDerivationInputs, type DerivationSaltKeys } from './derivation-salt.js'
+import { STANDARD_MODULE_IMPORTS } from './std-modules.js'
 
 /** Thrown when a derivation is `verifiable: false` (an `external` build): only claims vouch for it. */
 export class DerivationNotVerifiableError extends Error {
@@ -112,7 +113,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
     options.cas.beginBatch()
     try {
       const res = await options.sandbox.invoke({
-        imports: { ...(options.imports ?? {}), __builder__: drv.fn },
+        imports: { ...STANDARD_MODULE_IMPORTS, ...(options.imports ?? {}), __builder__: drv.fn },
         builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
         moduleSpecifier: '__builder__',
         exportName: 'default',

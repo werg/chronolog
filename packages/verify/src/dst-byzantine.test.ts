@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { decodeSignedOperation, operationIdDigest } from '@chronolog/protocol'
 import { createLogGenesis } from '@chronolog/peer-session'
+import { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage } from '../../peer-session/src/snapshot-codec.js'
 import { createDstDevice, DstCluster } from './dst.js'
 import { runTlaTraceValidation } from './tla.js'
 
@@ -133,4 +135,120 @@ describe('Phase 2 — Multi-Replica Byzantine DST & Closed-Loop TLA+ Trace Valid
       expect(validated.verdict).toBe('proved')
     },
   )
+
+  it('Byzantine removed admin forged snapshot under snapshotTrust: administrators is downgraded/rejected and replicas converge', async () => {
+    const cluster = new DstCluster(777, { network: { dropRate: 0, duplicateRate: 0, maxDelayTicks: 1 } })
+    clusters.push(cluster)
+
+    const devA = await createDstDevice()
+    const devB = await createDstDevice()
+    const devVictim = await createDstDevice()
+
+    const created = await createLogGenesis({
+      creator: { publicKey: devA.identity.publicKey, wrapKey: devA.wrapKey.publicKey, reader: true, writer: true, administrator: true },
+      members: [
+        { publicKey: devB.identity.publicKey, wrapKey: devB.wrapKey.publicKey, reader: true, writer: true, administrator: true },
+        { publicKey: devVictim.identity.publicKey, wrapKey: devVictim.wrapKey.publicKey, reader: true, writer: false },
+      ],
+      privateLog: false,
+      snapshotTrust: 'administrators',
+      imports: { 'app/counter': COUNTER_SRC },
+      topics: { counter: { module: 'app/counter', initialState: 10 } },
+    })
+
+    await cluster.addPeer({ id: 'adminA', device: devA, genesisBytes: created.genesisBytes, casNodes: created.casNodes })
+    await cluster.addPeer({ id: 'adminB', device: devB, genesisBytes: created.genesisBytes, casNodes: created.casNodes })
+    await cluster.addPeer({ id: 'victim', device: devVictim, genesisBytes: created.genesisBytes, casNodes: created.casNodes })
+
+    const peerA = cluster.peers.get('adminA')!
+    const peerB = cluster.peers.get('adminB')!
+    const victim = cluster.peers.get('victim')!
+
+    // Partition adminB while adminA writes honest history AND removes adminB!
+    cluster.network.partition('adminB', 'adminA')
+    cluster.network.partition('adminB', 'victim')
+    for (let i = 0; i < 4; i++) {
+      await (await peerA.session.submit({ updates: [{ topic: 'counter', input: { delta: 2 } }], authorTimestampMs: BigInt(1000 + i), awaitMaterialized: true })).materialized()
+    }
+    const removeOp = await peerA.session.removeMember(devB.identity.publicKey, {
+      authorTimestampMs: 2000n,
+    })
+    expect((await removeOp.materialized())?.outcome).toBe('accepted')
+
+    // Meanwhile Byzantine adminB writes divergent values and forges a snapshot claiming to cover adminA's frontier!
+    for (let i = 0; i < 5; i++) {
+      await (await peerB.session.submit({ updates: [{ topic: 'counter', input: { delta: 500 } }], authorTimestampMs: BigInt(3000 + i), awaitMaterialized: true })).materialized()
+    }
+    const honestFacts = await peerA.session.exportFacts()
+    const opIdOf = (raw: Uint8Array): string => Buffer.from(operationIdDigest(decodeSignedOperation(raw).coreBytes)).toString('hex')
+    const openedB = (await openSnapshotBundle((await peerB.session.exportMaterializedSnapshot())!, peerB.session.logId, false, () => undefined))!
+    const forgedFromB = await encodeSnapshotBundle({
+      logId: peerA.session.logId,
+      cache: { ...openedB.cache, frontierOpIds: honestFacts.publicOps.map(opIdOf), frontierMaxTimestampMs: 2000n },
+      casNodes: openedB.casNodes,
+      partitions: openedB.header.partitions,
+      envelopes: snapshotCoverage([]),
+      evidence: [],
+      sealer: devB.identity,
+    })
+
+    // Victim receives the forged bundle BEFORE learning B was removed, then receives honest facts (including B's removal!)
+    expect(await victim.session.importMaterializedSnapshot(forgedFromB)).toBe(true)
+    expect(victim.session.snapshotTrusted).toBe(true)
+    await victim.session.mergeFacts({ ...honestFacts, casNodes: [], retentions: [] })
+    // Removal of adminB downgrades/audits B's bundle and catches the forgery!
+    await victim.session.settleProvisionalSnapshot()
+    expect(victim.session.revision().stateRoot).toBe(peerA.session.revision().stateRoot)
+    expect(await (await victim.session.readView()).query('counter')).toBe(18)
+  })
+
+  it('mid-replay CAS GC with late backdated op & offline epoch rotation + reconnect rewrap converge bit-for-bit', async () => {
+    const cluster = new DstCluster(888, { network: { dropRate: 0, duplicateRate: 0, maxDelayTicks: 1 } })
+    clusters.push(cluster)
+
+    const devA = await createDstDevice()
+    const devB = await createDstDevice()
+    const devBlind = await createDstDevice()
+
+    const created = await createLogGenesis({
+      creator: { publicKey: devA.identity.publicKey, wrapKey: devA.wrapKey.publicKey, reader: true, writer: true, administrator: true },
+      members: [{ publicKey: devB.identity.publicKey, wrapKey: devB.wrapKey.publicKey, reader: true, writer: true }],
+      privateLog: true,
+      imports: { 'app/counter': COUNTER_SRC },
+      topics: { counter: { module: 'app/counter', initialState: 10 } },
+    })
+    const epoch0 = created.epoch0Key!
+
+    await cluster.addPeer({ id: 'admin', device: devA, genesisBytes: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, epoch0]]) })
+    await cluster.addPeer({ id: 'peerB', device: devB, genesisBytes: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, epoch0]]) })
+    await cluster.addPeer({ id: 'blind', device: devBlind, genesisBytes: created.genesisBytes, casNodes: created.casNodes, blindHostMode: true })
+
+    const admin = cluster.peers.get('admin')!
+    const peerB = cluster.peers.get('peerB')!
+
+    // 1. Partition peerB offline
+    cluster.network.partition('peerB', 'admin')
+    cluster.network.partition('peerB', 'blind')
+
+    // 2. Admin writes at t=2000, rotates the log key epoch (0 -> 1), and writes at t=3000 under epoch 1
+    await (await admin.session.submit({ updates: [{ topic: 'counter', input: { delta: 5 } }], visibility: 'encrypted', authorTimestampMs: 2000n, awaitMaterialized: true })).materialized()
+    await admin.session.rotateEpoch({})
+    await (await admin.session.submit({ updates: [{ topic: 'counter', input: { delta: 7 } }], visibility: 'encrypted', authorTimestampMs: 3000n, awaitMaterialized: true })).materialized()
+
+    // Run full mark-and-sweep CAS GC on admin mid-flight BEFORE late backdated op arrives!
+    const gcRes = await admin.session.collectGarbage()
+    expect(gcRes.kept).toBeGreaterThan(0)
+
+    // 3. Offline peerB authors a BACKDATED encrypted op at t=1500 under old epoch 0!
+    await (await peerB.session.submit({ updates: [{ topic: 'counter', input: { delta: 3 } }], visibility: 'encrypted', authorTimestampMs: 1500n, awaitMaterialized: true })).materialized()
+
+    // 4. Heal network, sync, and converge all 3 replicas (admin, peerB, and blind host!)
+    await cluster.healAndConverge(4)
+    cluster.assertPartitionParity()
+
+    const valA = await (await admin.session.readView()).query('counter')
+    const valB = await (await peerB.session.readView()).query('counter')
+    expect(valA).toBe(25)
+    expect(valB).toBe(25)
+  })
 })

@@ -306,7 +306,7 @@ export interface AssumptionFailureInfo {
 export interface ReducerInvocationInput {
   readonly imports: Readonly<Record<string, string>>
   readonly builtins: Readonly<Record<string, string>>
-  readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue }>>
+  readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean }>>
   /** Atomic history inclusion fixes permission queries at its pre-state while data evolves. */
   readonly capabilityView?: {
     readonly imports: Readonly<Record<string, string>>
@@ -521,7 +521,7 @@ const NESTED_QUERY_MEMO_MAX = 512
 function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string): string {
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   return JSON.stringify([
-    depth, input.local === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
+    depth, input.local === true, input.closedImports === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
     input.maxMemoryBytes, input.maxFuel, input.imports, input.builtins, input.config ?? null, jsonDigest(input.state).hash,
   ]) + payloadJson
 }
@@ -584,7 +584,7 @@ interface VmShell {
 function phase1Key(input: ReducerInvocationInput, depth: number, sqliteBuiltinId: string | null): string {
   return JSON.stringify([
     depth, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
-    input.moduleSpecifier, input.exportName, input.builtins, input.imports,
+    input.closedImports === true, input.moduleSpecifier, input.exportName, input.builtins, input.imports,
   ])
 }
 
@@ -592,7 +592,7 @@ function phase1Key(input: ReducerInvocationInput, depth: number, sqliteBuiltinId
 function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinId: string | null): string {
   return JSON.stringify([
     depth, input.maxMemoryBytes, input.maxFuel, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
-    input.moduleSpecifier, input.exportName, input.builtins, input.imports,
+    input.closedImports === true, input.moduleSpecifier, input.exportName, input.builtins, input.imports,
   ])
 }
 /** `globalThis.__chronologHost` methods installed when the corresponding builtin shim is loaded. */
@@ -950,6 +950,7 @@ export class QuickJsSandbox {
       builtins: input.builtins,
       ...(input.topicBindings === undefined ? {} : { topicBindings: input.topicBindings }),
       moduleSpecifier: binding.module,
+      ...(binding.closedImports === true ? { closedImports: true } : {}),
       exportName: binding.export ?? 'default',
       method: 'query',
       logId: input.logId,

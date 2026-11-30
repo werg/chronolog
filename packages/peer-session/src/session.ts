@@ -73,14 +73,15 @@ const AUTO_GC_BYTES = 32 * 1024 * 1024
 /** Delivered envelope digests `settleDelivered` notes before it settles them in one write. */
 const SETTLE_BATCH = 4096
 import { prewarmReducerSignatures } from './signature-prewarm.js'
-import { KeyGroups, opFields, type EffectiveKeysPolicy } from './key-groups.js'
+import { KeyGroups, opFields, type EffectiveKeysPolicy, type KeyGroupTraceEvent } from './key-groups.js'
+import type { KernelTraceEvent } from '@chronolog/materializer'
 import { keyedMapGet } from './keyed-map.js'
 import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
 import { SessionContent } from './session-content.js'
 import { DerivationTrust, type VerificationMode } from './derivation-trust.js'
-import { ADOPTED_BASE_KEY, PENDING_SNAPSHOT_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection } from './snapshot.js'
+import { ADOPTED_BASE_KEY, PENDING_SNAPSHOT_KEY, REJECTED_SNAPSHOTS_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection, type SnapshotTraceEvent } from './snapshot.js'
 import { CONTROL_CACHE_KEY, ControlSnapshots, PENDING_CONTROL_SNAPSHOT_KEY, type ControlSnapshotState } from './control-snapshot.js'
 import { readStoreKeysOrEntries, StoreChangeFeed, syncStoreChanges, type StoredItem } from './store-sync.js'
 import { ReplicaKernels } from './replica-kernels.js'
@@ -174,6 +175,12 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
   readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>
   /** A provenance-bearing snapshot bundle to start from, typically one this device sealed earlier. */
   readonly materializedSnapshot?: Uint8Array
+  /** Optional zero-overhead trace observer for snapshot-trust transitions (used by TLA+ trace validation). */
+  readonly onSnapshotTrace?: (event: SnapshotTraceEvent) => void
+  /** Optional zero-overhead trace observer for key-group epoch/rewrap transitions (used by TLA+ trace validation). */
+  readonly onKeyGroupTrace?: (event: KeyGroupTraceEvent) => void
+  /** Optional zero-overhead trace observer for kernel operation transitions (used by TLA+ trace validation). */
+  readonly onKernelTrace?: (event: KernelTraceEvent) => void
   /** Ask peers for a snapshot bundle when this replica has no history yet (default true). */
   readonly snapshotBootstrap?: boolean
   readonly maxOperations?: number
@@ -340,6 +347,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       ...(options.sqliteDriver === undefined ? {} : { sqliteDriver: options.sqliteDriver }),
       ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
       ...(options.sqliteWasmLoader === undefined ? {} : { sqliteWasmLoader: options.sqliteWasmLoader }),
+      ...(options.onKernelTrace === undefined ? {} : { onKernelTrace: options.onKernelTrace }),
       onReplace: () => { this.#snapshots.dropProvisional(); this.#controlSnapshots.mainReplaced() },
     })
     this.#lastLocalRevision = toMaterializedRevision(this.#kernel.revision('local'))
@@ -366,6 +374,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       blindHostMode: this.#blindHostMode,
       sealedKeyScopes: ((this.genesis.initialTopics.$branches as Readonly<Record<string, JsonValue>> | undefined)?.sealedKeyScopes ?? {}) as unknown as Readonly<Record<string, KeysTopicState>>,
       device: this.device,
+      ...(options.onKeyGroupTrace === undefined ? {} : { onTrace: options.onKeyGroupTrace }),
       store: this.#store,
       prefix: this.#prefix,
       cas,
@@ -484,6 +493,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       headsKey: `${this.#prefix}/${FACT_HEADS_KEY}`,
       pendingBundleKey: `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`,
       adoptedBaseKey: `${this.#prefix}/${ADOPTED_BASE_KEY}`,
+      rejectedBundlesKey: `${this.#prefix}/${REJECTED_SNAPSHOTS_KEY}`,
+      ...(options.onSnapshotTrace === undefined ? {} : { onTrace: options.onSnapshotTrace }),
       facts: this.#facts,
       content: this.#casApi,
       kernel: () => this.#kernel,
@@ -519,7 +530,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       derivations: this.derivations,
     })
     if (options.materializedSnapshot !== undefined) this.#snapshots.stageBytes(options.materializedSnapshot)
-    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`, `${this.#prefix}/${CONTROL_CACHE_KEY}`, `${this.#prefix}/${ADOPTED_BASE_KEY}`])
+    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`, `${this.#prefix}/${CONTROL_CACHE_KEY}`, `${this.#prefix}/${ADOPTED_BASE_KEY}`, `${this.#prefix}/${REJECTED_SNAPSHOTS_KEY}`])
 
     this.branches = new SessionBranches({
       logId: this.logId,
@@ -1088,6 +1099,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (rest === PENDING_CONTROL_SNAPSHOT_KEY) { this.#controlSnapshots.restagePendingBundle(entry.value); return false }
     if (rest === CONTROL_CACHE_KEY) { await this.#controlSnapshots.hydrateOwn(entry.value); return false }
     if (rest === ADOPTED_BASE_KEY) { await this.#snapshots.hydrateAdoptedBase(entry.value); return false }
+    if (rest === REJECTED_SNAPSHOTS_KEY) { this.#snapshots.hydrateRejectedBundles(entry.value); return false }
     if (this.#admission.hydrate(rest, entry.value)) return this.#admission.pinnedFrontier !== null
     return this.#facts.ingestStoreEntry(rest, entry.value, source)
   }

@@ -23,6 +23,7 @@
     "test:ed25519-differential": "node tools/test-ed25519-differential.mjs",
     "test:verify-determinism": "node tools/test-verify-determinism.mjs",
     "verify:crypto": "node tools/verify-crypto.mjs",
+    "verify:lean": "lean specs/lean/ChronologCore.lean",
     "docs:check": "node tools/check-doc-links.mjs",
     "prepare": "husky",
     "package:signals": "node tools/package-signals.mjs",

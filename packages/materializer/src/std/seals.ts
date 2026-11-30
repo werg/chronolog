@@ -168,6 +168,34 @@ function applySpecSeal(specs, entry, ctx) {
     for (const ob of prev.obligations) {
       if (!next.obligations.includes(ob)) return { ok: false, code: 'seal_cannot_weaken' };
     }
+    if (prev.scope !== undefined) {
+      const ns = next.scope;
+      if (!ns || typeof ns !== 'object' || Array.isArray(ns)) return { ok: false, code: 'seal_cannot_weaken' };
+      if (prev.kind === 'prop-suite') {
+        if (Array.isArray(prev.scope.seeds)) {
+          if (!Array.isArray(ns.seeds)) return { ok: false, code: 'seal_cannot_weaken' };
+          const nSet = new Set(ns.seeds.map(x => JSON.stringify(x)));
+          if (prev.scope.seeds.some(s => !nSet.has(JSON.stringify(s)))) return { ok: false, code: 'seal_cannot_weaken' };
+        }
+        if (typeof prev.scope.runsPerSeed === 'number' && (typeof ns.runsPerSeed !== 'number' || ns.runsPerSeed < prev.scope.runsPerSeed)) return { ok: false, code: 'seal_cannot_weaken' };
+        if (typeof prev.scope.maxSteps === 'number' && (typeof ns.maxSteps !== 'number' || ns.maxSteps < prev.scope.maxSteps)) return { ok: false, code: 'seal_cannot_weaken' };
+        if (typeof prev.scope.exportName === 'string' && ns.exportName !== prev.scope.exportName) return { ok: false, code: 'seal_cannot_weaken' };
+      } else if (prev.kind === 'tla-check') {
+        if (typeof prev.scope.configSha256 === 'string' && ns.configSha256 !== prev.scope.configSha256) return { ok: false, code: 'seal_cannot_weaken' };
+        if (typeof prev.scope.mainModule === 'string' && ns.mainModule !== prev.scope.mainModule) return { ok: false, code: 'seal_cannot_weaken' };
+        if (prev.scope.checkDeadlock === true && ns.checkDeadlock !== true) return { ok: false, code: 'seal_cannot_weaken' };
+        if (typeof prev.scope.livenessCheck === 'string' && prev.scope.livenessCheck !== 'off' && (typeof ns.livenessCheck !== 'string' || ns.livenessCheck === 'off')) return { ok: false, code: 'seal_cannot_weaken' };
+      } else if (prev.kind === 'lean-cert') {
+        if (typeof prev.scope.contractHash === 'string' && ns.contractHash !== prev.scope.contractHash) return { ok: false, code: 'seal_cannot_weaken' };
+        if (typeof prev.scope.exportName === 'string' && ns.exportName !== prev.scope.exportName) return { ok: false, code: 'seal_cannot_weaken' };
+        if (typeof prev.scope.translatorRef === 'string' && ns.translatorRef !== prev.scope.translatorRef) return { ok: false, code: 'seal_cannot_weaken' };
+        if (Array.isArray(prev.scope.axioms)) {
+          if (!Array.isArray(ns.axioms)) return { ok: false, code: 'seal_cannot_weaken' };
+          const pSet = new Set(prev.scope.axioms.map(x => JSON.stringify(x)));
+          if (ns.axioms.some(a => !pSet.has(JSON.stringify(a)))) return { ok: false, code: 'seal_cannot_weaken' };
+        }
+      }
+    }
     if (prev.engineRef !== next.engineRef) {
       if (prev.governance === 'sealed') return { ok: false, code: 'seal_cannot_weaken' };
       const builders = ctx.topic('$builders');

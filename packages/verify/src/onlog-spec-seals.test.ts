@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
-import { createDerivationChallenge, signClaim, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronolog/records'
-import { effectiveBindingIdentity } from '@chronolog/materializer'
+import { canonicalJson, checkSealsMonotonicity, createDerivationChallenge, signClaim, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putDerivationNode, putPackageDag } from '@chronolog/records'
+import { effectiveBindingIdentity, QuickJsSandbox, reduceMonotonicSealsCore, STANDARD_MODULE_SOURCES } from '@chronolog/materializer'
 import { packReducers } from '@chronolog/pack'
 import { createApplicationSession, createLogGenesis, openApplicationDevice, type ApplicationSession } from '@chronolog/peer-session'
 import { verifyReducerPackage } from './reducer.js'
@@ -345,5 +346,730 @@ describe('Phase 1 & 2 — Tier 0 Pack DX, $seals.specs Ratchets, closedImports, 
     }])
     expect(weakenGov?.outcome).toBe('rejected')
     expect(weakenGov?.rejectionCode).toBe('seal_cannot_weaken')
+  })
+
+  it('enforces scope monotonicity, scope verification (seal:spec_scope_unmet), and cross-signer refutation blocks (seal:spec_claim_refuted)', async () => {
+    const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const verifierA = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const verifierB = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const verifierC = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const pkg1 = await putPackageDag(cas, {
+      name: 'shopping-v1',
+      files: { 'index.js': utf8(SHOPPING_V1) },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+    const pkg2 = await putPackageDag(cas, {
+      name: 'shopping-v2',
+      files: { 'index.js': utf8(SHOPPING_V2) },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+
+    const suitePkg = await putPackageDag(cas, {
+      name: 'shopping-suite',
+      files: { 'index.js': utf8('export function invariant(state) { return !state || Array.isArray(state.items); }\n') },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+
+    const log = await createLogGenesis({
+      creator: { publicKey: admin.identity.publicKey, administrator: true, writer: true, reader: true },
+      members: [
+        { publicKey: verifierA.identity.publicKey, writer: true, reader: true },
+        { publicKey: verifierB.identity.publicKey, writer: true, reader: true },
+        { publicKey: verifierC.identity.publicKey, writer: true, reader: true },
+      ],
+      privateLog: false,
+      builders: {
+        builders: [verifierA.identity.publicKey, verifierB.identity.publicKey, verifierC.identity.publicKey],
+      },
+      topics: {
+        shopping: { module: pkg1.ref, closedImports: true, initialState: { items: [] } },
+      },
+    })
+    const pkgNodes = await cas.collectSubgraph([pkg1.hash, pkg2.hash, suitePkg.hash])
+    const session = await createApplicationSession({
+      device: admin,
+      genesis: log.genesisBytes,
+      casNodes: [...log.casNodes, ...pkgNodes],
+    })
+    closes.push(() => session.close())
+
+    const curReducers = (await session.readView()).topic('$reducers')
+    const binding1 = effectiveBindingIdentity(curReducers, 'shopping')
+    const nextReducers = {
+      ...(curReducers as Record<string, JsonValue>),
+      topics: {
+        ...((curReducers as { topics: Record<string, JsonValue> }).topics),
+        shopping: { module: pkg2.ref, closedImports: true },
+      },
+    }
+    const binding2 = effectiveBindingIdentity(nextReducers, 'shopping')
+
+    // Run verifier with only 5 runsPerSeed
+    const weakV1 = await verifyReducerPackage({
+      cas,
+      targetRef: pkg1.ref,
+      suiteRef: suitePkg.ref,
+      bindingIdentity: binding1,
+      seeds: [1, 2],
+      runsPerSeed: 5,
+      maxSteps: 10,
+      partition: 'public',
+    })
+    // Run verifier with 15 runsPerSeed
+    const strongV1 = await verifyReducerPackage({
+      cas,
+      targetRef: pkg1.ref,
+      suiteRef: suitePkg.ref,
+      bindingIdentity: binding1,
+      seeds: [1, 2],
+      runsPerSeed: 15,
+      maxSteps: 10,
+      partition: 'public',
+    })
+    const strongV2 = await verifyReducerPackage({
+      cas,
+      targetRef: pkg2.ref,
+      suiteRef: suitePkg.ref,
+      bindingIdentity: binding2,
+      seeds: [1, 2],
+      runsPerSeed: 15,
+      maxSteps: 10,
+      partition: 'public',
+    })
+    const verifyNodes = await cas.collectSubgraph([
+      parseCasRef(weakV1.drvRef),
+      parseCasRef(weakV1.outputRef),
+      parseCasRef(strongV1.drvRef),
+      parseCasRef(strongV1.outputRef),
+      parseCasRef(strongV2.drvRef),
+      parseCasRef(strongV2.outputRef),
+    ])
+    await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], evidence: [], retentions: [], casNodes: verifyNodes })
+
+    const weakClaim1 = await signClaim({ kind: 'verify', drvRef: weakV1.drvRef, outputRef: weakV1.outputRef, runtime: 'v1' }, verifierA.identity.publicKey, verifierA.identity.privateKey)
+    const strongClaim1 = await signClaim({ kind: 'verify', drvRef: strongV1.drvRef, outputRef: strongV1.outputRef, runtime: 'v1' }, verifierA.identity.publicKey, verifierA.identity.privateKey)
+
+    // 1. Installing a seal requiring runsPerSeed: 15 rejects a claim that only ran runsPerSeed: 5 (`seal:spec_scope_unmet`)
+    const badScopeSeal = await submitAndOutcome(session, [
+      {
+        topic: '$reducers',
+        input: {
+          topics: {
+            shopping: {
+              module: pkg1.ref,
+              closedImports: true,
+              verifications: {
+                scoped: { drvRef: weakV1.drvRef, outputRef: weakV1.outputRef },
+              },
+            },
+          },
+        },
+      },
+      {
+        topic: '$seals',
+        input: {
+          action: 'sealSpec',
+          topic: 'shopping',
+          specId: 'scoped',
+          kind: 'prop-suite',
+          specRef: suitePkg.ref,
+          engineRef: strongV1.engineRef,
+          obligations: ['determinism'],
+          scope: { seeds: [1, 2], runsPerSeed: 15, maxSteps: 10 },
+          attestations: [weakClaim1 as unknown as JsonValue],
+        },
+      },
+    ])
+    expect(badScopeSeal?.outcome).toBe('rejected')
+    expect(badScopeSeal?.rejectionCode).toBe('seal:spec_scope_unmet')
+
+    // 2. Installing with strongClaim1 succeeds
+    const okScopeSeal = await submitAndOutcome(session, [
+      {
+        topic: '$reducers',
+        input: {
+          topics: {
+            shopping: {
+              module: pkg1.ref,
+              closedImports: true,
+              verifications: {
+                scoped: { drvRef: strongV1.drvRef, outputRef: strongV1.outputRef },
+              },
+            },
+          },
+        },
+      },
+      {
+        topic: '$seals',
+        input: {
+          action: 'sealSpec',
+          topic: 'shopping',
+          specId: 'scoped',
+          kind: 'prop-suite',
+          specRef: suitePkg.ref,
+          engineRef: strongV1.engineRef,
+          obligations: ['determinism'],
+          scope: { seeds: [1, 2], runsPerSeed: 15, maxSteps: 10 },
+          attestations: [strongClaim1 as unknown as JsonValue],
+        },
+      },
+    ])
+    expect(okScopeSeal?.outcome).toBe('accepted')
+
+    // 3. Trying to weaken `scope.runsPerSeed` from 15 -> 5 is rejected (`seal_cannot_weaken`)
+    const weakenScope = await submitAndOutcome(session, [{
+      topic: '$seals',
+      input: {
+        action: 'sealSpec',
+        topic: 'shopping',
+        specId: 'scoped',
+        kind: 'prop-suite',
+        specRef: suitePkg.ref,
+        engineRef: strongV1.engineRef,
+        obligations: ['determinism'],
+        scope: { seeds: [1, 2], runsPerSeed: 5, maxSteps: 10 },
+      },
+    }])
+    expect(weakenScope?.outcome).toBe('rejected')
+    expect(weakenScope?.rejectionCode).toBe('seal_cannot_weaken')
+
+    // 4. Refute (strongV2.drvRef, strongV2.outputRef) when verifierA submits it, then verify verifierB CANNOT reuse the same refuted (drvRef, outputRef)!
+    const claimV2ByA = await signClaim({ kind: 'verify', drvRef: strongV2.drvRef, outputRef: strongV2.outputRef, runtime: 'v1' }, verifierA.identity.publicKey, verifierA.identity.privateKey)
+    const chInput = createDerivationChallenge(claimV2ByA, pkg1.ref, admin.identity.publicKey)
+    expect((await submitAndOutcome(session, [{ topic: '$builders', input: chInput as unknown as JsonValue }]))?.outcome).toBe('accepted')
+    const chId = Object.keys(((await session.readView()).topic('$builders') as { challenges: Record<string, unknown> }).challenges)[0]!
+    const voteB = await signClaim({ kind: 'verify', drvRef: strongV2.drvRef, outputRef: pkg1.ref, runtime: 'v1' }, verifierB.identity.publicKey, verifierB.identity.privateKey)
+    const voteC = await signClaim({ kind: 'verify', drvRef: strongV2.drvRef, outputRef: pkg1.ref, runtime: 'v1' }, verifierC.identity.publicKey, verifierC.identity.privateKey)
+    expect((await submitAndOutcome(session, [{ topic: '$builders', input: { action: 'attest', challenge: chId, claims: [voteB as unknown as JsonValue, voteC as unknown as JsonValue] } }]))?.outcome).toBe('accepted')
+
+    // Now verifierB (NOT verifierA!) signs the exact same refuted (strongV2.drvRef, strongV2.outputRef) -> MUST be rejected!
+    const claimV2ByB = await signClaim({ kind: 'verify', drvRef: strongV2.drvRef, outputRef: strongV2.outputRef, runtime: 'v1' }, verifierB.identity.publicKey, verifierB.identity.privateKey)
+    const upgradeRefuted = await submitAndOutcome(session, [{
+      topic: '$reducers',
+      input: {
+        topics: {
+          shopping: {
+            module: pkg2.ref,
+            closedImports: true,
+            verifications: {
+              scoped: { drvRef: strongV2.drvRef, outputRef: strongV2.outputRef },
+            },
+          },
+        },
+        attestations: [claimV2ByB as unknown as JsonValue],
+      },
+    }])
+    expect(upgradeRefuted?.outcome).toBe('rejected')
+    expect(upgradeRefuted?.rejectionCode).toBe('seal:spec_claim_refuted')
+  })
+
+  it('closes P0/P1 seal & sandbox security regressions (verifications removal, forged prop harness, reopen stays frozen, closedImports VM image + nested query)', async () => {
+    const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const verifierA = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const verifierB = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const verifierC = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const verifierD = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+
+    const pkg1 = await putPackageDag(cas, {
+      name: 'shopping-v1',
+      files: { 'index.js': utf8(SHOPPING_V1) },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+    const suitePkg = await putPackageDag(cas, {
+      name: 'shopping-suite',
+      files: { 'index.js': utf8('export function invariant(state) { return !state || Array.isArray(state.items); }\n') },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+    // Forged harness package that returns a fake passing VerifyResultNode without running the real engine!
+    const fakeHarnessPkg = await putPackageDag(cas, {
+      name: 'forged-harness',
+      files: { 'index.js': utf8('export default { derive() { return { ok: true }; } };\n') },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+
+    // Package importing ambient helper (used to test warm-vs-cold VM image cache & nested ctx.query closedImports!)
+    const ambientPkg = await putPackageDag(cas, {
+      name: 'ambient-reader',
+      files: { 'index.js': utf8('import h from "ambient/helper"; export default { reduce(s) { return { ok: true, state: h(s) }; }, query(s) { return h(s); } };') },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+    const callerPkg = await putPackageDag(cas, {
+      name: 'nested-caller',
+      files: { 'index.js': utf8('export default { reduce(s, tx, ctx) { const v = ctx.query("closedTopic", null); return { ok: true, state: v }; } };') },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+
+    const created = await createLogGenesis({
+      creator: { publicKey: admin.identity.publicKey, administrator: true, writer: true, reader: true },
+      members: [
+        { publicKey: verifierA.identity.publicKey, writer: true, reader: true },
+        { publicKey: verifierB.identity.publicKey, writer: true, reader: true },
+        { publicKey: verifierC.identity.publicKey, writer: true, reader: true },
+        { publicKey: verifierD.identity.publicKey, writer: true, reader: true },
+      ],
+      privateLog: false,
+      builders: {
+        builders: [verifierA.identity.publicKey, verifierB.identity.publicKey, verifierC.identity.publicKey, verifierD.identity.publicKey],
+      },
+      imports: { 'ambient/helper': 'export default function h(s) { return (typeof s === "number" ? s : 0) + 1; }' },
+      topics: {
+        shopping: { module: pkg1.ref, closedImports: true, initialState: { items: [] } },
+        openTopic: { module: ambientPkg.ref, closedImports: false, initialState: 0 },
+        closedTopic: { module: ambientPkg.ref, closedImports: true, initialState: 0 },
+        callerTopic: { module: callerPkg.ref, initialState: 0 },
+      },
+    })
+    const nodes = await cas.collectSubgraph([pkg1.hash, suitePkg.hash, fakeHarnessPkg.hash, ambientPkg.hash, callerPkg.hash])
+    const session = await createApplicationSession({
+      device: admin,
+      genesis: created.genesisBytes,
+      casNodes: [...created.casNodes, ...nodes],
+    })
+    closes.push(() => session.close())
+
+    // Regression 1 (P0 #3): warm openTopic populates VM image cache; closedTopic with same module MUST NOT reuse open image!
+    const openWrite = await submitAndOutcome(session, [{ topic: 'openTopic', input: {} }])
+    expect(openWrite?.outcome).toBe('accepted')
+    const closedWrite = await submitAndOutcome(session, [{ topic: 'closedTopic', input: {} }])
+    expect(closedWrite?.outcome).toBe('rejected')
+    // And nested ctx.query('closedTopic') from callerTopic MUST ALSO enforce closedTopic's closedImports!
+    const nestedCall = await submitAndOutcome(session, [{ topic: 'callerTopic', input: {} }])
+    expect(nestedCall?.outcome).toBe('rejected')
+
+    const curReducers = (await session.readView()).topic('$reducers')
+    const binding1 = effectiveBindingIdentity(curReducers, 'shopping')
+    const realV1 = await verifyReducerPackage({
+      cas,
+      targetRef: pkg1.ref,
+      suiteRef: suitePkg.ref,
+      bindingIdentity: binding1,
+      seeds: [1],
+      runsPerSeed: 4,
+      maxSteps: 4,
+      partition: 'public',
+    })
+    // Build a spoofed derivation with fakeHarnessPkg.ref pointing to realV1.outputRef!
+    const spoofedDrv = await putDerivationNode(cas, {
+      format: 'chronolog-drv/v2',
+      profile: 'quickjs-inline',
+      fn: fakeHarnessPkg.ref,
+      inputs: [{ name: 'target', ref: pkg1.ref }, { name: 'suite', ref: suitePkg.ref }],
+      params: { bindingIdentity: binding1, exportName: 'default' },
+      limits: { maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 100_000 },
+      verifiable: true,
+    }, 'public')
+    const spoofedClaim = await signClaim({ kind: 'verify', drvRef: spoofedDrv.ref, outputRef: realV1.outputRef, runtime: 'v1' }, verifierA.identity.publicKey, verifierA.identity.privateKey)
+    const realClaim = await signClaim({ kind: 'verify', drvRef: realV1.drvRef, outputRef: realV1.outputRef, runtime: 'v1' }, verifierA.identity.publicKey, verifierA.identity.privateKey)
+
+    const vNodes = await cas.collectSubgraph([realV1.drvHash, realV1.outputHash, spoofedDrv.hash])
+    await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], evidence: [], retentions: [], casNodes: vNodes })
+
+    // Regression 2 (P0 #4): Spoofed prop-suite harness MUST be rejected (`seal:spec_engine_mismatch`)!
+    const spoofedSeal = await submitAndOutcome(session, [
+      {
+        topic: '$reducers',
+        input: { topics: { shopping: { module: pkg1.ref, closedImports: true, verifications: { core: { drvRef: spoofedDrv.ref, outputRef: realV1.outputRef } } } } },
+      },
+      {
+        topic: '$seals',
+        input: {
+          action: 'sealSpec',
+          topic: 'shopping',
+          specId: 'core',
+          kind: 'prop-suite',
+          specRef: suitePkg.ref,
+          engineRef: realV1.engineRef,
+          obligations: ['determinism'],
+          onRefuted: 'freeze',
+          attestations: [spoofedClaim as unknown as JsonValue],
+        },
+      },
+    ])
+    expect(spoofedSeal?.outcome).toBe('rejected')
+    expect(spoofedSeal?.rejectionCode).toBe('seal:spec_engine_mismatch')
+
+    // Install valid freeze seal
+    const installFreezeSeal = await submitAndOutcome(session, [
+      {
+        topic: '$reducers',
+        input: { topics: { shopping: { module: pkg1.ref, closedImports: true, verifications: { core: { drvRef: realV1.drvRef, outputRef: realV1.outputRef } } } } },
+      },
+      {
+        topic: '$seals',
+        input: {
+          action: 'sealSpec',
+          topic: 'shopping',
+          specId: 'core',
+          kind: 'prop-suite',
+          specRef: suitePkg.ref,
+          engineRef: realV1.engineRef,
+          obligations: ['determinism'],
+          onRefuted: 'freeze',
+          attestations: [realClaim as unknown as JsonValue],
+        },
+      },
+    ])
+    expect(installFreezeSeal?.outcome).toBe('accepted')
+
+    // Regression 3 (P0 #2): Removing `verifications` on a sealed topic without changing `module` MUST be rejected!
+    const stripVerifications = await submitAndOutcome(session, [{
+      topic: '$reducers',
+      input: { topics: { shopping: { module: pkg1.ref, closedImports: true } } },
+    }])
+    expect(stripVerifications?.outcome).toBe('rejected')
+    expect(stripVerifications?.rejectionCode).toBe('seal:spec_verification_missing')
+
+    // Regression 4 (P1 #5): Refute realClaim -> topic freezes -> `reopen` MUST KEEP topic frozen until overturned to `claim-upheld`!
+    const fakeAlt = casRef('e'.repeat(64))
+    const chInput = createDerivationChallenge(realClaim, fakeAlt, admin.identity.publicKey)
+    expect((await submitAndOutcome(session, [{ topic: '$builders', input: chInput as unknown as JsonValue }]))?.outcome).toBe('accepted')
+    const chId = Object.keys(((await session.readView()).topic('$builders') as { challenges: Record<string, unknown> }).challenges)[0]!
+    const voteB = await signClaim({ kind: 'verify', drvRef: realV1.drvRef, outputRef: fakeAlt, runtime: 'v1' }, verifierB.identity.publicKey, verifierB.identity.privateKey)
+    const voteC = await signClaim({ kind: 'verify', drvRef: realV1.drvRef, outputRef: fakeAlt, runtime: 'v1' }, verifierC.identity.publicKey, verifierC.identity.privateKey)
+    expect((await submitAndOutcome(session, [{ topic: '$builders', input: { action: 'attest', challenge: chId, claims: [voteB as unknown as JsonValue, voteC as unknown as JsonValue] } }]))?.outcome).toBe('accepted')
+
+    // Topic is frozen!
+    const frozenWrite1 = await submitAndOutcome(session, [{ topic: 'shopping', input: { action: 'add', item: 'milk' } }])
+    expect(frozenWrite1?.outcome).toBe('rejected')
+    expect(frozenWrite1?.rejectionCode).toBe('verification_refuted')
+
+    // Reopen with ONLY 1 fresh vote (still 'open', NOT yet overturned!) -> MUST STAY FROZEN!
+    const voteDUp = await signClaim({ kind: 'verify', drvRef: realV1.drvRef, outputRef: realV1.outputRef, runtime: 'v2' }, verifierD.identity.publicKey, verifierD.identity.privateKey)
+    const reopenOp = await submitAndOutcome(session, [{
+      topic: '$builders',
+      input: { action: 'reopen', challenge: chId, claims: [voteDUp as unknown as JsonValue] },
+    }])
+    expect(reopenOp?.outcome).toBe('accepted')
+    const frozenDuringReopen = await submitAndOutcome(session, [{ topic: 'shopping', input: { action: 'add', item: 'milk' } }])
+    expect(frozenDuringReopen?.outcome).toBe('rejected')
+    expect(frozenDuringReopen?.rejectionCode).toBe('verification_refuted')
+
+    // Once a 2nd vote overturns the reopened challenge to `claim-upheld`, writes resume!
+    const voteBUp = await signClaim({ kind: 'verify', drvRef: realV1.drvRef, outputRef: realV1.outputRef, runtime: 'v2' }, verifierB.identity.publicKey, verifierB.identity.privateKey)
+    expect((await submitAndOutcome(session, [{ topic: '$builders', input: { action: 'attest', challenge: chId, claims: [voteBUp as unknown as JsonValue] } }]))?.outcome).toBe('accepted')
+    const unfrozenWrite = await submitAndOutcome(session, [{ topic: 'shopping', input: { action: 'add', item: 'milk' } }])
+    expect(unfrozenWrite?.outcome).toBe('accepted')
+  })
+
+  it('fast-check: typed TS reduceMonotonicSealsCore matches QuickJS chronolog/seals 1-to-1 and preserves checkSealsMonotonicity', async () => {
+    const casA = `cas:sha256-${'a'.repeat(64)}`
+    const casB = `cas:sha256-${'b'.repeat(64)}`
+    const casC = `cas:sha256-${'c'.repeat(64)}`
+    const key1 = '1'.repeat(64)
+    const key2 = '2'.repeat(64)
+
+    const payloadArb: fc.Arbitrary<JsonValue> = fc.oneof(
+      fc.record({ action: fc.constant('sealReducer'), topic: fc.constantFrom('orders', 'ledger', '') }),
+      fc.record({
+        action: fc.constant('sealPath'),
+        topic: fc.constantFrom('orders', 'ledger'),
+        path: fc.constantFrom('config', 'a.b', '*', '__proto__'),
+        mode: fc.constantFrom('frozen', 'append-only', 'bogus'),
+        allowMutableReducer: fc.boolean(),
+      }),
+      fc.record({
+        action: fc.constant('sealSpec'),
+        topic: fc.constantFrom('orders', 'ledger'),
+        specId: fc.constantFrom('core', 'extra'),
+        kind: fc.constantFrom('prop-suite', 'tla-check', 'tla-trace', 'lean-cert'),
+        specRef: fc.constantFrom(casA, casB),
+        engineRef: fc.constantFrom(casB, casC),
+        obligations: fc.subarray(['determinism', 'json_safety', 'no_crash'], { minLength: 0 }),
+        requireVerifiable: fc.boolean(),
+        governance: fc.constantFrom('builders', 'sealed'),
+        onRefuted: fc.constantFrom('advisory', 'freeze'),
+        verifierKeys: fc.constantFrom<JsonValue>([key1], [key1, key2], []),
+        threshold: fc.constantFrom(1, 2, 3),
+        scope: fc.record({
+          runsPerSeed: fc.constantFrom(5, 10, 20),
+          seeds: fc.subarray([1, 2, 3], { minLength: 1 }),
+        }),
+      }),
+    )
+
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const sealsHash = await cas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/seals']!), [], 'public')
+    const stubAdmHash = await cas.put(utf8(`export default { query(state, input) { return input && input.kind === 'can' && input.capability === 'administrator' ? Boolean(state && state.isAdmin) : false; } };`), [], 'public')
+    const imports = {
+      'chronolog/seals': `cas:sha256-${sealsHash}`,
+      'test/adm': `cas:sha256-${stubAdmHash}`,
+    }
+    const topicBindings = {
+      $admission: { module: 'test/adm' },
+      $seals: { module: 'chronolog/seals', export: 'monotonicSeals' },
+    }
+    const sandbox = new QuickJsSandbox({ nativeJets: 'off' })
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(fc.record({ isAdmin: fc.boolean(), faultedB: fc.boolean(), payload: payloadArb }), { minLength: 1, maxLength: 8 }),
+          async steps => {
+            let state: JsonValue = { reducers: {}, paths: {} }
+            for (const step of steps) {
+              const builders: JsonValue = step.faultedB
+                ? { faults: { [casB]: { challenges: ['ch1'] } } }
+                : { faults: {} }
+              const tsRes = reduceMonotonicSealsCore(state, step.payload, { isAdmin: step.isAdmin, builders })
+              const qjsInv = await sandbox.invoke({
+                imports,
+                builtins: {},
+                topicBindings,
+                moduleSpecifier: 'chronolog/seals',
+                exportName: 'monotonicSeals',
+                method: 'reduce',
+                logId: '0'.repeat(64),
+                state,
+                payload: step.payload,
+                tx: {
+                  opId: '0'.repeat(64),
+                  author: key1,
+                  authorTimestampMs: 1000,
+                  operationId: 'op-1',
+                  visibility: 'public',
+                },
+                executionState: null,
+                publicOnly: true,
+                topics: {
+                  $admission: { isAdmin: step.isAdmin },
+                  $builders: builders,
+                  $seals: state,
+                },
+                cas,
+                casPartition: 'public',
+                readOnly: false,
+                maxMemoryBytes: 8 * 1024 * 1024,
+                maxFuel: 200_000,
+              })
+              if (!qjsInv.ok) throw new Error(`QJS_INV_FAILED:${qjsInv.code}`)
+              const qjsRes = qjsInv.value as { ok?: boolean; state?: JsonValue; code?: string }
+              expect(qjsRes.ok).toBe(tsRes.ok)
+              if (tsRes.ok) {
+                expect(canonicalJson(qjsRes.state ?? null)).toBe(canonicalJson(tsRes.state))
+                const mono = checkSealsMonotonicity(state, tsRes.state, builders)
+                expect(mono.ok).toBe(true)
+                state = tsRes.state
+              } else {
+                expect(qjsRes.code).toBe(tsRes.code)
+              }
+            }
+          },
+        ),
+        { seed: 20261130, numRuns: 40 },
+      )
+    } finally {
+      sandbox.dispose()
+    }
+  }, 30_000)
+
+  it('rejects prop-suite evidence whose drv.params.config differs from deployed binding.config (seal:spec_config_mismatch)', async () => {
+    const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const verifier = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const cfgPkg = await putPackageDag(cas, {
+      name: 'cfg-bounded',
+      files: {
+        'index.js': utf8(`
+export default {
+  reduce(state, tx, ctx) {
+    const cur = typeof state === 'number' ? state : 0;
+    const limit = typeof ctx.config?.limit === 'number' ? ctx.config.limit : 0;
+    const d = typeof tx.payload?.delta === 'number' ? tx.payload.delta : 0;
+    if (cur + d > limit) return { ok: false, code: 'over_limit' };
+    return { ok: true, state: cur + d };
+  }
+};
+`),
+      },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+
+    const log = await createLogGenesis({
+      creator: { publicKey: admin.identity.publicKey, administrator: true, writer: true, reader: true },
+      members: [{ publicKey: verifier.identity.publicKey, writer: true, reader: true }],
+      privateLog: false,
+      builders: { builders: [verifier.identity.publicKey] },
+      topics: {
+        vault: { module: cfgPkg.ref, closedImports: true, config: { limit: 1000 }, initialState: 0 },
+      },
+    })
+    const session = await createApplicationSession({
+      device: admin,
+      genesis: log.genesisBytes,
+      casNodes: [...log.casNodes, ...(await cas.collectSubgraph([cfgPkg.hash]))],
+    })
+    closes.push(() => session.close())
+
+    const bindingId = effectiveBindingIdentity((await session.readView()).topic('$reducers'), 'vault')
+    // Run verification under a DIFFERENT config `{ limit: 0 }` while stamping the deployed bindingIdentity!
+    const wrongCfg = await verifyReducerPackage({
+      cas,
+      targetRef: cfgPkg.ref,
+      bindingIdentity: bindingId,
+      config: { limit: 0 },
+      seeds: [1],
+      runsPerSeed: 4,
+      maxSteps: 4,
+    })
+    const rightCfg = await verifyReducerPackage({
+      cas,
+      targetRef: cfgPkg.ref,
+      bindingIdentity: bindingId,
+      config: { limit: 1000 },
+      seeds: [1],
+      runsPerSeed: 4,
+      maxSteps: 4,
+    })
+    await session.mergeFacts({
+      publicOps: [],
+      encryptedEnvelopes: [],
+      evidence: [],
+      retentions: [],
+      casNodes: await cas.collectSubgraph([wrongCfg.drvHash, wrongCfg.outputHash, rightCfg.drvHash, rightCfg.outputHash]),
+    })
+    const wrongClaim = await signClaim({ kind: 'verify', drvRef: wrongCfg.drvRef, outputRef: wrongCfg.outputRef, runtime: 'v1' }, verifier.identity.publicKey, verifier.identity.privateKey)
+    const rightClaim = await signClaim({ kind: 'verify', drvRef: rightCfg.drvRef, outputRef: rightCfg.outputRef, runtime: 'v1' }, verifier.identity.publicKey, verifier.identity.privateKey)
+
+    const bad = await submitAndOutcome(session, [
+      { topic: '$reducers', input: { topics: { vault: { module: cfgPkg.ref, closedImports: true, config: { limit: 1000 }, verifications: { core: { drvRef: wrongCfg.drvRef, outputRef: wrongCfg.outputRef } } } } } },
+      { topic: '$seals', input: { action: 'sealSpec', topic: 'vault', specId: 'core', kind: 'prop-suite', specRef: cfgPkg.ref, engineRef: wrongCfg.engineRef, obligations: ['determinism'], attestations: [wrongClaim as unknown as JsonValue] } },
+    ])
+    expect(bad.outcome).toBe('rejected')
+    expect(bad.rejectionCode).toBe('seal:spec_config_mismatch')
+
+    const good = await submitAndOutcome(session, [
+      { topic: '$reducers', input: { topics: { vault: { module: cfgPkg.ref, closedImports: true, config: { limit: 1000 }, verifications: { core: { drvRef: rightCfg.drvRef, outputRef: rightCfg.outputRef } } } } } },
+      { topic: '$seals', input: { action: 'sealSpec', topic: 'vault', specId: 'core', kind: 'prop-suite', specRef: cfgPkg.ref, engineRef: rightCfg.engineRef, obligations: ['determinism'], attestations: [rightClaim as unknown as JsonValue] } },
+    ])
+    expect(good.outcome).toBe('accepted')
+  })
+
+  it('prevents mutable $builders quorum reversals or unrelated fault declarations from clearing a pinned-verifier freeze on governance: sealed', async () => {
+    const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const pin1 = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const pin2 = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const mut1 = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const mut2 = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const pkg = await putPackageDag(cas, {
+      name: 'sealed-shop',
+      files: { 'index.js': utf8(SHOPPING_V1) },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+    const log = await createLogGenesis({
+      creator: { publicKey: admin.identity.publicKey, administrator: true, writer: true, reader: true },
+      members: [
+        { publicKey: pin1.identity.publicKey, writer: true, reader: true },
+        { publicKey: pin2.identity.publicKey, writer: true, reader: true },
+        { publicKey: mut1.identity.publicKey, writer: true, reader: true },
+        { publicKey: mut2.identity.publicKey, writer: true, reader: true },
+      ],
+      privateLog: false,
+      builders: {
+        builders: [pin1.identity.publicKey, pin2.identity.publicKey, mut1.identity.publicKey, mut2.identity.publicKey],
+      },
+      topics: { shopping: { module: pkg.ref, closedImports: true, initialState: { items: [] } } },
+    })
+    const session = await createApplicationSession({
+      device: admin,
+      genesis: log.genesisBytes,
+      casNodes: [...log.casNodes, ...(await cas.collectSubgraph([pkg.hash]))],
+    })
+    closes.push(() => session.close())
+
+    const bindingId = effectiveBindingIdentity((await session.readView()).topic('$reducers'), 'shopping')
+    const verified = await verifyReducerPackage({ cas, targetRef: pkg.ref, bindingIdentity: bindingId, seeds: [1], runsPerSeed: 4, maxSteps: 4 })
+    await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], evidence: [], retentions: [], casNodes: await cas.collectSubgraph([verified.drvHash, verified.outputHash]) })
+
+    // Claim signed by mut1, accepted by pinned verifiers [pin1, pin2] with threshold: 2
+    const claimPin1 = await signClaim({ kind: 'verify', drvRef: verified.drvRef, outputRef: verified.outputRef, runtime: 'v1' }, pin1.identity.publicKey, pin1.identity.privateKey)
+    const claimPin2 = await signClaim({ kind: 'verify', drvRef: verified.drvRef, outputRef: verified.outputRef, runtime: 'v1' }, pin2.identity.publicKey, pin2.identity.privateKey)
+    const claimMut1 = await signClaim({ kind: 'verify', drvRef: verified.drvRef, outputRef: verified.outputRef, runtime: 'v1' }, mut1.identity.publicKey, mut1.identity.privateKey)
+
+    const sealed = await submitAndOutcome(session, [
+      { topic: '$reducers', input: { topics: { shopping: { module: pkg.ref, closedImports: true, verifications: { core: { drvRef: verified.drvRef, outputRef: verified.outputRef } } } } } },
+      {
+        topic: '$seals',
+        input: {
+          action: 'sealSpec',
+          topic: 'shopping',
+          specId: 'core',
+          kind: 'prop-suite',
+          specRef: pkg.ref,
+          engineRef: verified.engineRef,
+          obligations: ['determinism'],
+          governance: 'sealed',
+          onRefuted: 'freeze',
+          verifierKeys: [pin1.identity.publicKey, pin2.identity.publicKey],
+          threshold: 2,
+          attestations: [claimPin1 as unknown as JsonValue, claimPin2 as unknown as JsonValue],
+        },
+      },
+    ])
+    expect(sealed.outcome).toBe('accepted')
+
+    // 1. Pinned verifiers [pin1, pin2] refute claimMut1 -> topic freezes!
+    const alt = casRef('8'.repeat(64))
+    const openCh = await submitAndOutcome(session, [{ topic: '$builders', input: createDerivationChallenge(claimMut1, alt, admin.identity.publicKey) as unknown as JsonValue }])
+    expect(openCh.outcome).toBe('accepted')
+    const chId = Object.keys(((await session.readView()).topic('$builders') as { challenges: Record<string, unknown> }).challenges)[0]!
+    const refPin1 = await signClaim({ kind: 'verify', drvRef: verified.drvRef, outputRef: alt, runtime: 'v1' }, pin1.identity.publicKey, pin1.identity.privateKey)
+    const refPin2 = await signClaim({ kind: 'verify', drvRef: verified.drvRef, outputRef: alt, runtime: 'v1' }, pin2.identity.publicKey, pin2.identity.privateKey)
+    expect((await submitAndOutcome(session, [{ topic: '$builders', input: { action: 'attest', challenge: chId, claims: [refPin1 as unknown as JsonValue, refPin2 as unknown as JsonValue] } }])).outcome).toBe('accepted')
+
+    const blocked1 = await submitAndOutcome(session, [{ topic: 'shopping', input: { action: 'add', item: 'milk' } }])
+    expect(blocked1.outcome).toBe('rejected')
+    expect(blocked1.rejectionCode).toBe('verification_refuted')
+
+    // 2. Admin tries to clear the challenge by declaring `fault` on an UNRELATED engine hash -> REJECTED (`fault_engine_mismatch`)!
+    const badFault = await submitAndOutcome(session, [{
+      topic: '$builders',
+      input: { action: 'fault', fn: casRef('e'.repeat(64)), challenges: [chId], notes: 'unrelated engine' },
+    }])
+    expect(badFault.outcome).toBe('rejected')
+    expect(badFault.rejectionCode).toBe('fault_engine_mismatch')
+
+    // 3. Mutable $builders verifiers (NOT in pinned verifierKeys!) reopen and uphold the claim ->
+    //    $builders settles as `claim-upheld`, yet the pinned-verifier freeze MUST STAY IN FORCE!
+    const mut3 = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    expect((await submitAndOutcome(session, [{ topic: '$builders', input: { action: 'addBuilder', publicKey: mut3.identity.publicKey } }])).outcome).toBe('accepted')
+    const upMut2 = await signClaim({ kind: 'verify', drvRef: verified.drvRef, outputRef: verified.outputRef, runtime: 'v2' }, mut2.identity.publicKey, mut2.identity.privateKey)
+    const upMut3 = await signClaim({ kind: 'verify', drvRef: verified.drvRef, outputRef: verified.outputRef, runtime: 'v2' }, mut3.identity.publicKey, mut3.identity.privateKey)
+    const reopened = await submitAndOutcome(session, [{
+      topic: '$builders',
+      input: { action: 'reopen', challenge: chId, claims: [upMut2 as unknown as JsonValue, upMut3 as unknown as JsonValue] },
+    }])
+    expect(reopened.outcome).toBe('accepted')
+    expect(((await session.readView()).topic('$builders') as { challenges: Record<string, { status: string }> }).challenges[chId]!.status).toBe('claim-upheld')
+
+    const stillBlocked = await submitAndOutcome(session, [{ topic: 'shopping', input: { action: 'add', item: 'eggs' } }])
+    expect(stillBlocked.outcome).toBe('rejected')
+    expect(stillBlocked.rejectionCode).toBe('verification_refuted')
+
+    // 4. Only when PINNED verifiers [pin1, pin2] themselves uphold in a reopened round does the freeze lift!
+    //    (Note: round 2 sanctioned pin1/pin2 as disagreeing voters, so pardon them first.)
+    expect((await submitAndOutcome(session, [{ topic: '$builders', input: { action: 'pardon', signer: pin1.identity.publicKey } }])).outcome).toBe('accepted')
+    expect((await submitAndOutcome(session, [{ topic: '$builders', input: { action: 'pardon', signer: pin2.identity.publicKey } }])).outcome).toBe('accepted')
+    const upPin1 = await signClaim({ kind: 'verify', drvRef: verified.drvRef, outputRef: verified.outputRef, runtime: 'v3' }, pin1.identity.publicKey, pin1.identity.privateKey)
+    const upPin2 = await signClaim({ kind: 'verify', drvRef: verified.drvRef, outputRef: verified.outputRef, runtime: 'v3' }, pin2.identity.publicKey, pin2.identity.privateKey)
+    expect((await submitAndOutcome(session, [{
+      topic: '$builders',
+      input: { action: 'reopen', challenge: chId, claims: [upPin1 as unknown as JsonValue, upPin2 as unknown as JsonValue] },
+    }])).outcome).toBe('accepted')
+
+    const unblocked = await submitAndOutcome(session, [{ topic: 'shopping', input: { action: 'add', item: 'bread' } }])
+    expect(unblocked.outcome).toBe('accepted')
   })
 })

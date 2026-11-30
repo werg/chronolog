@@ -73,6 +73,10 @@ export interface SessionSnapshotsOptions {
    * cache so a reopened snapshot-booted replica keeps both.
    */
   readonly adoptedBaseKey: string
+  /** Store key of the disproved `(sealer, stateRoot, historyDigest)` set (`v2/<logId>/rejected-snapshots`). */
+  readonly rejectedBundlesKey?: string
+  /** Optional zero-overhead trace hook emitting structured snapshot-trust transitions for TLA+ validation. */
+  readonly onTrace?: (event: SnapshotTraceEvent) => void
   readonly facts: FactStore
   readonly content: SessionContent
   readonly kernel: () => TopicKernel
@@ -174,6 +178,15 @@ export interface SnapshotRejection {
   readonly claim?: SignedClaim
 }
 
+export interface SnapshotTraceEvent {
+  readonly action: 'adopt' | 'downgrade' | 'settle' | 'reject' | 'seal-local-cache' | 'drop-provisional'
+  readonly kind: 'none' | 'provisional' | 'admin-trusted' | 'replayed' | 'verified'
+  readonly sealer: string | null
+  readonly stateRoot?: string
+  readonly historyDigest?: string
+  readonly forged?: boolean
+}
+
 const rejectionKey = (sealer: string, stateRoot: string, historyDigest: string): string => `${sealer}\0${stateRoot}\0${historyDigest}`
 
 /** A bundle waiting for the next materialization: its bytes, and the opened bundle once the key is held. */
@@ -188,6 +201,8 @@ interface PendingBundle {
 /** The adopted frontier's coverage and state base, persisted with the local cache. */
 export const ADOPTED_BASE_KEY = 'adopted-base'
 export const PENDING_SNAPSHOT_KEY = 'pending-snapshot'
+export const REJECTED_SNAPSHOTS_KEY = 'rejected-snapshots'
+const MAX_PERSISTED_REJECTED_BUNDLES = 512
 
 /**
  * Is `sealer` an administrator in `kernel`'s current `$admission` state, and not a removed member?
@@ -350,6 +365,26 @@ export class SessionSnapshots {
     } catch { /* a missing or corrupt record: no coverage, no state base */ }
   }
 
+  /** Hydrate persisted disproved `(sealer, stateRoot, historyDigest)` keys so reload never re-adopts them. */
+  hydrateRejectedBundles(bytes: Uint8Array): void {
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown
+      if (!Array.isArray(parsed)) return
+      for (const entry of parsed) {
+        if (typeof entry === 'string' && entry.length > 0 && this.#rejectedBundles.size < MAX_PERSISTED_REJECTED_BUNDLES) {
+          this.#rejectedBundles.add(entry)
+        }
+      }
+    } catch { /* ignore corrupt rejection cache */ }
+  }
+
+  #persistRejectedBundles(): void {
+    if (this.#o.rejectedBundlesKey === undefined) return
+    const list = [...this.#rejectedBundles].slice(-MAX_PERSISTED_REJECTED_BUNDLES)
+    const bytes = new TextEncoder().encode(JSON.stringify(list))
+    void this.#o.store.put(this.#o.rejectedBundlesKey, bytes, { durability: 'relaxed' }).catch(() => undefined)
+  }
+
   /** CAS roots the adopted frontier's coverage keeps alive. */
   get coverageRoots(): readonly string[] { return this.#coverage === null ? [] : [parseCasRef(this.#coverage.ref)] }
 
@@ -372,12 +407,21 @@ export class SessionSnapshots {
     return this.#stateBase === null || this.#replayBase !== null || this.#provisional !== null || this.#o.controlProvisional() ? null : this.#stateBase
   }
 
+  /** Emit a diagnostic trace event without ever letting an observer interrupt settlement or replay. */
+  #emitTrace(event: SnapshotTraceEvent): void {
+    const fn = this.#o.onTrace
+    if (fn === undefined) return
+    try { fn(event) } catch { /* diagnostic observer must never interfere with session state */ }
+  }
+
   /** Forget the provisional / trusted frontier (the kernel it rested on was replaced). */
   dropProvisional(): void {
-    if (this.#provisional !== null || this.#trusted !== null) this.#storedBundle.save(null)
+    const had = this.#provisional !== null || this.#trusted !== null
+    if (had) this.#storedBundle.save(null)
     this.#provisional = null
     this.#trusted = null
     this.#invalidateComputation()
+    if (had) this.#emitTrace({ action: 'drop-provisional', kind: 'none', sealer: null })
   }
 
   /** Stage bundle bytes (host-cached `materializedSnapshot`), opened once the default key is held. */
@@ -571,6 +615,13 @@ export class SessionSnapshots {
     // Reopening must recheck the original seal and policy, never an unconditional own cache.
     if (trust !== 'verified') await this.invalidateLocalCache()
     this.#storedBundle.save(trust !== 'verified' && options.bytes !== undefined ? options.bytes : null)
+    this.#emitTrace({
+      action: 'adopt',
+      kind: trust === 'trusted' ? 'admin-trusted' : trust,
+      sealer: frontier.sealer,
+      stateRoot: frontier.stateRoot,
+      historyDigest: frontier.historyDigest,
+    })
     return true
   }
 
@@ -602,6 +653,13 @@ export class SessionSnapshots {
     this.#trusted = null
     this.#provisional = trusted
     this.#invalidateComputation()
+    this.#emitTrace({
+      action: 'downgrade',
+      kind: 'provisional',
+      sealer: trusted.sealer,
+      stateRoot: trusted.stateRoot,
+      historyDigest: trusted.historyDigest,
+    })
     return true
   }
 
@@ -752,6 +810,11 @@ export class SessionSnapshots {
     // state is unchanged. Replacing the frontier also makes eventsFrom drop to zero for readers.
     if (audit) this.#trusted = null
     this.#o.replaceKernel(verifier)
+    if (forged) {
+      this.#emitTrace({ action: 'reject', kind: 'replayed', sealer: job.pending.sealer, stateRoot: job.pending.stateRoot, historyDigest: job.pending.historyDigest, forged: true })
+    } else {
+      this.#emitTrace({ action: 'settle', kind: 'replayed', sealer: null, stateRoot: rev.stateRoot, historyDigest: rev.historyDigest, forged: false })
+    }
     return true
   }
 
@@ -759,6 +822,7 @@ export class SessionSnapshots {
     this.#replayBase = null
     this.#stateBase = null
     this.#rejectedBundles.add(rejectionKey(pending.sealer, pending.stateRoot, pending.historyDigest))
+    this.#persistRejectedBundles()
     this.record({
       kind: 'snapshot_rejected',
       scope: 'state',

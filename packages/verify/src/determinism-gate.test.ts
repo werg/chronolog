@@ -1,3 +1,6 @@
+import { readFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import {
@@ -18,8 +21,12 @@ import { verifyReducerPackage } from './reducer.js'
 import {
   buildProofCertBundle,
   createLeanCertDerivationRunner,
+  DEFAULT_NANODA_MAX_FUEL,
   NANODA_VERIFIER_REF,
 } from './lean.js'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const REAL_LEAN_EXPORT_PATH = resolve(HERE, '../../../specs/lean/ledger-v1.export')
 
 const BOUNDED_COUNTER_TLA = `---- MODULE BoundedCounter ----
 EXTENDS Naturals
@@ -189,13 +196,15 @@ export const ledger = {
   }
 };
 `
+      const realExport = new Uint8Array(await readFile(REAL_LEAN_EXPORT_PATH))
       const srcTree = await putTreeDag(cas, { 'ledger.ts': source })
       const { extracted, certRef } = await buildProofCertBundle({
         cas,
         srcRef: srcTree.ref,
         entrySource: source,
         exportName: 'ledger',
-        theorems: [{ name: 'Ledger.noOverdraft', statement: 'forall s d, s >= 0 -> ok -> s + d >= 0', proofDigest: 'a'.repeat(64), sorryFree: true }],
+        leanExportBytes: realExport,
+        theorems: ['Chronolog.Verified.ledger.noOverdraft'],
       })
 
       const drv = await putDerivationNode(cas, {
@@ -210,16 +219,17 @@ export const ledger = {
           entryPath: 'ledger.ts',
           exportName: 'ledger',
           contractHash: extracted.contractHash,
-          theorems: ['Ledger.noOverdraft'],
+          theorems: ['Chronolog.Verified.ledger.noOverdraft'],
         },
-        limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1_000_000 },
+        limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: DEFAULT_NANODA_MAX_FUEL },
         verifiable: true,
       })
 
       const ev = await evaluateDerivation({ drvRefOrHash: drv.ref, cas, sandbox, wasiRunners: { [NANODA_VERIFIER_REF]: runner } })
       const res = decodeVerifyResultNode((await cas.get(ev.outputHash, 'public'))!.bytes)
       expect(res.verdict).toBe('proved')
-      expect(res.obligations).toEqual([{ name: 'Ledger.noOverdraft', status: 'proved' }])
+      expect(res.specRef).toBe(extracted.contractRef)
+      expect(res.obligations).toEqual([{ name: 'Chronolog.Verified.ledger.noOverdraft', status: 'proved' }])
 
       // Tampering with implementation body while keeping the exact same `//@` contract MUST be refuted!
       const tamperedSrc = source.replace('if (state + d < 0)', 'if (false)')
@@ -236,9 +246,9 @@ export const ledger = {
           entryPath: 'ledger.ts',
           exportName: 'ledger',
           contractHash: extracted.contractHash,
-          theorems: ['Ledger.noOverdraft'],
+          theorems: ['Chronolog.Verified.ledger.noOverdraft'],
         },
-        limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1_000_000 },
+        limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: DEFAULT_NANODA_MAX_FUEL },
         verifiable: true,
       })
       const evTampered = await evaluateDerivation({ drvRefOrHash: drvTampered.ref, cas, sandbox, wasiRunners: { [NANODA_VERIFIER_REF]: runner } })

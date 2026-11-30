@@ -204,14 +204,12 @@ SignCheckpoint ==
        ownCacheSealed, rejectedMem, factsHeld
      >>
 
-\* Process reload: provisional & admin-trusted bundles persist across reload,
-\* while in-memory #rejectedBundles clears (matching snapshot.ts current behavior).
+\* Process reload: provisional, admin-trusted bundles, AND persisted #rejectedBundles all survive reload!
 Reload ==
-  /\ rejectedMem' = {}
   /\ UNCHANGED <<
        trustPolicy, admissionMode, admins, removedAdmins,
        adoptedKind, adoptedSealer, adoptedFrontier, adoptedScope, adoptedForged,
-       ownCacheSealed, checkpointSigned, factsHeld
+       ownCacheSealed, checkpointSigned, rejectedMem, factsHeld
      >>
 
 Next ==

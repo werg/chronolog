@@ -3,6 +3,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import {
   casRef,
   computeCasHash,
+  decodePackageNode,
   decodeVerifyResultNode,
   parseCasRef,
   putDerivationNode,
@@ -14,6 +15,14 @@ import {
 } from '@chronolog/records'
 import { evaluateDerivation } from './derivation.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
+import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
+
+/** Canonical entry source of the deterministic `chronolog-prop-qjs` harness package. */
+export function expectedPropHarnessEntry(hasSuite: boolean): string {
+  return hasSuite
+    ? `import { runPropSuite } from '__engine__';\nimport * as targetMod from '__target__';\nimport * as suiteMod from '__suite__';\nexport default { derive(payload) { return runPropSuite(targetMod, suiteMod, payload); } };\n`
+    : `import { runPropSuite } from '__engine__';\nimport * as targetMod from '__target__';\nexport default { derive(payload) { return runPropSuite(targetMod, null, payload); } };\n`
+}
 
 /**
  * Pure deterministic `quickjs-inline` reducer verification engine (`chronolog-prop-qjs`).
@@ -297,9 +306,44 @@ export async function verifyReducerPackage(
     ...(options.suiteRef === undefined ? [] : [{ name: 'suite', ref: options.suiteRef }]),
   ]
 
-  const harnessEntry = options.suiteRef === undefined
-    ? `import { runPropSuite } from '__engine__';\nimport * as targetMod from '__target__';\nexport default { derive(payload) { return runPropSuite(targetMod, null, payload); } };\n`
-    : `import { runPropSuite } from '__engine__';\nimport * as targetMod from '__target__';\nimport * as suiteMod from '__suite__';\nexport default { derive(payload) { return runPropSuite(targetMod, suiteMod, payload); } };\n`
+  const harnessEntry = expectedPropHarnessEntry(options.suiteRef !== undefined)
+
+  // Collect any standard `chronolog/*` modules transitively referenced by target/suite packages
+  // and link them into `harnessPkg.dependencies` so `cas.collectSubgraph([drvHash])` is 100%
+  // self-contained on independent replay in any fresh CAS!
+  const referencedStdDeps: Record<string, string> = {}
+  const stdRefRe = /['"](chronolog\/[a-z0-9/_-]+)['"]/gu
+  const scanQueue: string[] = []
+  const enqueueStdRefs = (text: string): void => {
+    for (const m of text.matchAll(stdRefRe)) {
+      const spec = m[1]!
+      if (referencedStdDeps[spec] !== undefined) continue
+      const stdHashRef = STANDARD_MODULE_IMPORTS[spec]
+      const stdSrc = STANDARD_MODULE_SOURCES[spec]
+      if (stdHashRef !== undefined && stdSrc !== undefined) {
+        referencedStdDeps[spec] = stdHashRef
+        scanQueue.push(spec)
+      }
+    }
+  }
+  const pkgRefsToScan = options.suiteRef === undefined ? [options.targetRef] : [options.targetRef, options.suiteRef]
+  for (const pkgRef of pkgRefsToScan) {
+    const node = await options.cas.get(parseCasRef(pkgRef), partition)
+    if (node === null) continue
+    try {
+      const pkg = decodePackageNode(node.bytes)
+      for (const fileRef of Object.values(pkg.files)) {
+        const bytes = await readBlobDag(options.cas, parseCasRef(fileRef), partition)
+        if (bytes !== null) enqueueStdRefs(new TextDecoder().decode(bytes))
+      }
+    } catch { /* non-package node */ }
+  }
+  while (scanQueue.length > 0) {
+    const spec = scanQueue.shift()!
+    const src = STANDARD_MODULE_SOURCES[spec]!
+    await options.cas.put(utf8(src), [], partition)
+    enqueueStdRefs(src)
+  }
 
   const harnessPkg = await putPackageDag(options.cas, {
     name: 'chronolog-prop-qjs-harness',
@@ -311,6 +355,7 @@ export async function verifyReducerPackage(
       __engine__: engine.pkgRef,
       __target__: options.targetRef,
       ...(options.suiteRef === undefined ? {} : { __suite__: options.suiteRef }),
+      ...referencedStdDeps,
     },
     builtins: ['chronolog:crypto', 'chronolog:cas'],
   }, partition)
@@ -345,6 +390,7 @@ export async function verifyReducerPackage(
       cas: options.cas,
       sandbox,
       partition,
+      imports: STANDARD_MODULE_IMPORTS,
     })
     const outBytes = await readBlobDag(options.cas, parseCasRef(evaluated.outputRef), partition)
     const rawNode = outBytes ?? (await options.cas.get(evaluated.outputHash, partition))?.bytes

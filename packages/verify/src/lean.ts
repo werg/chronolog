@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson } from '@chronolog/protocol'
 import {
   assertValidProofCertNode,
   casRef,
@@ -9,7 +9,9 @@ import {
   isSaltedDerivationInput,
   parseCasRef,
   putBlobDag,
+  putDerivationNode,
   putProofCertNode,
+  putTreeDag,
   putVerifyResultNode,
   readBlobDag,
   type CasPartition,
@@ -19,7 +21,13 @@ import {
   type VerifyObligationResult,
   type VerifyResultNode,
 } from '@chronolog/records'
-import type { WasiDerivationRunner } from '@chronolog/materializer'
+import {
+  compileInstrumentedWasiModule,
+  createWasiCasRunner,
+  evaluateDerivation,
+  QuickJsSandbox,
+  type WasiDerivationRunner,
+} from '@chronolog/materializer'
 
 export const DEFAULT_ALLOWED_LEAN_AXIOMS: readonly string[] = Object.freeze([
   'Classical.choice',
@@ -36,30 +44,61 @@ export const LEMMASCRIPT_EXTRACTOR_DESCRIPTOR = utf8(canonicalJson({
 }))
 export const LEMMASCRIPT_EXTRACTOR_REF = casRef(computeCasHash(LEMMASCRIPT_EXTRACTOR_DESCRIPTOR, []))
 
+/** Exact SHA-256 digest of the bundled `packages/verify/wasm/nanoda-lean4.wasm` WASI binary. */
+export const NANODA_WASM_SHA256 = '7993c8176b250e7eec98c227026a77e44d3d7af376b0d030c3afeca24389fa52'
+
 export const NANODA_VERIFIER_DESCRIPTOR = utf8(canonicalJson({
   format: 'chronolog-verify-engine/v1',
   tool: 'nanoda-lean4',
-  version: '1.0.0',
+  version: '0.4.33-wasi',
   protocol: 'chronolog-verify/v1',
-  files: {},
+  files: {
+    'nanoda-lean4.wasm': `sha256-${NANODA_WASM_SHA256}`,
+  },
 }))
 export const NANODA_VERIFIER_REF = casRef(computeCasHash(NANODA_VERIFIER_DESCRIPTOR, []))
+
+/** Default fuel budget for checking full Lean 4 exports (417+ declarations) in `nanoda-lean4.wasm`. */
+export const DEFAULT_NANODA_MAX_FUEL = 2_000_000_000
+/** Default memory budget (64 MiB) for `nanoda-lean4.wasm`. */
+export const DEFAULT_NANODA_MAX_MEMORY_BYTES = 64 * 1024 * 1024
+
+let cachedNanodaBytes: Uint8Array | null = null
+let cachedNanodaCompiled: WebAssembly.Module | null = null
+
+/** Lazily load the bundled real Rust `nanoda_lib` WASI dependent-type kernel bytes (Node.js). */
+export async function loadNanodaWasmBytes(): Promise<Uint8Array> {
+  if (cachedNanodaBytes !== null) return cachedNanodaBytes
+  const [fsMod, pathMod, urlMod] = await Promise.all([
+    import('node:fs/promises'),
+    import('node:path'),
+    import('node:url'),
+  ])
+  const here = pathMod.dirname(urlMod.fileURLToPath(import.meta.url))
+  const wasmPath = pathMod.resolve(here, '../wasm/nanoda-lean4.wasm')
+  cachedNanodaBytes = new Uint8Array(await fsMod.readFile(wasmPath))
+  return cachedNanodaBytes
+}
+
+/** Lazily load and instrument `nanoda-lean4.wasm` as a reusable precompiled `WebAssembly.Module`. */
+export async function loadCompiledNanodaKernel(): Promise<WebAssembly.Module> {
+  if (cachedNanodaCompiled !== null) return cachedNanodaCompiled
+  cachedNanodaCompiled = await compileInstrumentedWasiModule(await loadNanodaWasmBytes())
+  return cachedNanodaCompiled
+}
 
 export interface ExtractedContractClause {
   readonly kind: 'requires' | 'ensures' | 'invariant' | 'decreases'
   readonly expr: string
 }
 
-export interface ExtractedSymbolContract {
-  readonly exportName: string
-  readonly clauses: readonly ExtractedContractClause[]
-  readonly bodyHash: string
-  readonly contractHash: string
-}
-
 export interface StageAExtractionResult {
   readonly exportName: string
   readonly contractHash: string
+  /** Canonical CAS ref (`cas:sha256-...`) of the immutable contract descriptor (`specRef` in seals). */
+  readonly contractRef: string
+  /** Canonical UTF-8 bytes of the immutable contract descriptor stored in CAS under `contractRef`. */
+  readonly contractBytes: Uint8Array
   readonly bodyHash: string
   readonly clauses: readonly ExtractedContractClause[]
   /** Deterministic body-derived Lean 4 specification binding both contract AND implementation body. */
@@ -71,11 +110,11 @@ export interface StageAExtractionResult {
  *
  * Produces TWO distinct deterministic artifacts from TypeScript/JS source annotated with `//@`
  * LemmaScript contract clauses (`requires`, `ensures`, `invariant`, `decreases`):
- * 1. `contractHash`: body-stripped canonical hash of `(exportName, clauses)` (resilient to
- *    formatting/comment shifts, matching `lemmascript-seal`, used to detect contract weakening).
- * 2. `bodyLeanSource`: body-derived Lean 4 module capturing BOTH the contract clauses AND the
- *    exact canonicalized body hash + symbol definition of `exportName`, so Stage B (`nanoda`)
- *    verifies the proof against the deployed implementation—never an unlinked theorem.
+ * 1. `contractHash` / `contractRef`: body-stripped canonical hash of `(exportName, clauses)`
+ *    (immutable across source revisions that preserve the contract; used as `specRef` in seals).
+ * 2. `bodyLeanSource`: body-derived Lean 4 module defining `Chronolog.Verified.<sym>.contractHash`
+ *    and `Chronolog.Verified.<sym>.bodyHash`, which Stage B (`nanoda-lean4.wasm`) verifies directly
+ *    inside the compiled Lean 4 export via `BIND_CONST`.
  */
 export function extractLemmaScriptArtifacts(source: string, exportName = 'default'): StageAExtractionResult {
   const lines = source.split(/\r?\n/u)
@@ -94,13 +133,14 @@ export function extractLemmaScriptArtifacts(source: string, exportName = 'defaul
     .map(c => ({ kind: c.kind, expr: c.expr }))
     .sort((a, b) => a.kind.localeCompare(b.kind) || a.expr.localeCompare(b.expr))
 
-  const contractHash = bytesToHex(sha256Sync(utf8(canonicalJson({
+  const contractBytes = utf8(canonicalJson({
     format: 'chronolog-lemmascript-contract/v1',
     exportName,
     clauses: canonicalClauses,
-  }))))
+  }))
+  const contractHash = bytesToHex(sha256Sync(contractBytes))
+  const contractRef = casRef(computeCasHash(contractBytes, []))
 
-  // Strip only `//@` comments and trailing whitespace to hash the normalized implementation body.
   const normalizedBody = lines
     .filter(l => !clauseRe.test(l))
     .map(l => l.trimEnd())
@@ -133,62 +173,111 @@ export function extractLemmaScriptArtifacts(source: string, exportName = 'defaul
   return {
     exportName,
     contractHash,
+    contractRef,
+    contractBytes,
     bodyHash,
     clauses: canonicalClauses,
     bodyLeanSource,
   }
 }
 
-/**
- * Deterministic Lean 4 export header format (`chronolog-lean4export/v1`) verified by the
- * `nanoda.wasm` WASI kernel checker (or native/JS fallback checker in test harnesses).
- *
- * Each export binds:
- * - `format`: `'chronolog-lean4export/v1'`
- * - `contractHash` and `bodyHash` matching Stage A's `bodyLeanRef`
- * - `axioms`: every axiom depended upon (checked against `allowedAxioms`)
- * - `theorems`: list of `{ name, statementHash, proofTermHash, checkedByKernel }`
- */
-export interface Lean4ExportArtifact {
-  readonly format: 'chronolog-lean4export/v1'
-  readonly exportName: string
-  readonly contractHash: string
-  readonly bodyHash: string
+export interface NanodaKernelVerdict {
+  readonly ok: boolean
+  readonly reason: string | null
+  readonly checkedTheorems: readonly string[]
   readonly axioms: readonly string[]
-  readonly theorems: readonly {
-    readonly name: string
-    readonly statement: string
-    readonly proofDigest: string
-    readonly sorryFree: boolean
-  }[]
-}
-
-export function encodeLean4ExportArtifact(artifact: Lean4ExportArtifact): Uint8Array {
-  return utf8(canonicalJson(artifact as unknown as JsonValue))
-}
-
-export function decodeLean4ExportArtifact(bytes: Uint8Array): Lean4ExportArtifact {
-  const parsed = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>
-  if (
-    parsed === null || typeof parsed !== 'object' ||
-    parsed.format !== 'chronolog-lean4export/v1' ||
-    typeof parsed.exportName !== 'string' ||
-    typeof parsed.contractHash !== 'string' ||
-    typeof parsed.bodyHash !== 'string' ||
-    !Array.isArray(parsed.axioms) ||
-    !Array.isArray(parsed.theorems)
-  ) {
-    throw new Error('LEAN4_EXPORT_INVALID')
-  }
-  return parsed as unknown as Lean4ExportArtifact
+  readonly declCount: number
 }
 
 /**
- * Kernel-level proof-certificate verification check (Stage A + Stage B).
- * When a compiled `nanoda.wasm` `WebAssembly.Module` is supplied (including static `CompiledWasm`
- * on Cloudflare Workers via `workerd-plugin.ts`), the WASI kernel validates the export bytes;
- * otherwise performs deterministic structural/axiom/binding validation over the export artifact.
+ * Execute the real Rust `nanoda_lib` Lean 4 dependent-type kernel (`nanoda-lean4.wasm`) inside
+ * Chronolog's deterministic, fuel-metered `wasi-cas-v1` sandbox on a real Lean 4 NDJSON export!
+ *
+ * Never trusts caller-supplied `sorryFree` or JSON metadata: genuinely type-checks every
+ * declaration, beta/delta/iota reduction, defeq constraint, inductive eliminator, and axiom set.
  */
+export async function runNanodaKernelWasi(options: {
+  readonly cas: ContentAddressedStore
+  readonly leanExportBytes: Uint8Array
+  readonly requiredTheorems: readonly string[]
+  readonly allowedAxioms?: readonly string[]
+  /** Required Lean `String` definitions verified inside the type-checked export (`BIND_CONST`). */
+  readonly boundConsts?: Readonly<Record<string, string>>
+  readonly partition?: CasPartition
+  readonly maxFuel?: number
+  readonly maxMemoryBytes?: number
+  /** Precompiled instrumented `WebAssembly.Module` (required on Cloudflare Workers / browsers; avoids any `node:fs` access). */
+  readonly precompiledKernel?: WebAssembly.Module
+  readonly wasmBytes?: Uint8Array
+}): Promise<{ readonly verdict: NanodaKernelVerdict; readonly outputRef: string; readonly drvRef: string }> {
+  const partition = options.partition ?? 'public'
+  const allowedAxioms = [...new Set(options.allowedAxioms ?? DEFAULT_ALLOWED_LEAN_AXIOMS)].sort()
+  const theorems = [...new Set(options.requiredTheorems)].sort()
+  const boundConstLines = options.boundConsts === undefined
+    ? []
+    : Object.entries(options.boundConsts)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, val]) => `BIND_CONST ${name} ${val}`)
+  const manifestText = [
+    ...allowedAxioms.map(a => `ALLOWED_AXIOM ${a}`),
+    ...boundConstLines,
+    ...theorems,
+  ].join('\n') + '\n'
+
+  // When a static precompiled kernel is provided (e.g. Cloudflare Workers / browsers),
+  // NEVER call `loadNanodaWasmBytes()` (zero `node:fs/promises` access)!
+  let wasmRef: string
+  let precompiled: WebAssembly.Module
+  if (options.precompiledKernel !== undefined && options.wasmBytes === undefined) {
+    wasmRef = NANODA_VERIFIER_REF
+    precompiled = options.precompiledKernel
+  } else {
+    const wasmBytes = options.wasmBytes ?? await loadNanodaWasmBytes()
+    const wasmHash = await options.cas.put(wasmBytes, [], partition)
+    wasmRef = casRef(wasmHash)
+    precompiled = options.precompiledKernel ?? await loadCompiledNanodaKernel()
+  }
+  const certTree = await putTreeDag(options.cas, {
+    'export.txt': options.leanExportBytes,
+    'theorems.txt': manifestText,
+  }, partition)
+  const drv = await putDerivationNode(options.cas, {
+    format: 'chronolog-drv/v2',
+    profile: 'wasi-cas-v1',
+    fn: wasmRef,
+    inputs: [{ name: 'cert', ref: certTree.ref }],
+    params: {},
+    limits: {
+      maxMemoryBytes: options.maxMemoryBytes ?? DEFAULT_NANODA_MAX_MEMORY_BYTES,
+      maxFuel: options.maxFuel ?? DEFAULT_NANODA_MAX_FUEL,
+    },
+    verifiable: true,
+  }, partition)
+
+  const runner = createWasiCasRunner({ precompiledModules: { [wasmRef]: precompiled } })
+  const sandbox = new QuickJsSandbox()
+  try {
+    const evaluated = await evaluateDerivation({
+      drvRefOrHash: drv.ref,
+      cas: options.cas,
+      sandbox,
+      partition,
+      wasiRunners: { [wasmRef]: runner },
+    })
+    const outNode = await options.cas.get(evaluated.outputHash, partition)
+    if (outNode === null) throw new Error(`NANODA_OUTPUT_MISSING:${evaluated.outputRef}`)
+    const outTree = decodeTreeNode(outNode.bytes)
+    const verdictRef = outTree.entries['verdict.json']
+    if (verdictRef === undefined) throw new Error('NANODA_VERDICT_FILE_MISSING')
+    const verdictBytes = await readBlobDag(options.cas, parseCasRef(verdictRef), partition)
+    if (verdictBytes === null) throw new Error('NANODA_VERDICT_BYTES_MISSING')
+    const parsed = JSON.parse(new TextDecoder().decode(verdictBytes)) as NanodaKernelVerdict
+    return { verdict: parsed, outputRef: evaluated.outputRef, drvRef: drv.ref }
+  } finally {
+    sandbox.dispose()
+  }
+}
+
 export interface VerifyLeanCertOptions {
   readonly cas: ContentAddressedStore
   readonly certRef: string
@@ -201,16 +290,28 @@ export interface VerifyLeanCertOptions {
   readonly buildEngineRef?: string
   readonly bindingIdentity?: string | null
   readonly partition?: CasPartition
-  /** Optional precompiled WASI kernel module (required on Cloudflare Workers / workerd). */
+  readonly maxFuel?: number
+  readonly maxMemoryBytes?: number
+  /** Optional precompiled instrumented WASI kernel module (required on Cloudflare Workers / workerd). */
   readonly precompiledKernel?: WebAssembly.Module
 }
 
+/**
+ * Full Stage A + Stage B Lean 4 proof-certificate verifier.
+ *
+ * Stage A re-extracts `contractHash` and `bodyLeanSource` from the pinned `srcRef` and verifies
+ * exact match against the certificate.
+ * Stage B ALWAYS executes the real Rust `nanoda_lib` Lean 4 dependent-type kernel (`nanoda-lean4.wasm`)
+ * inside Chronolog's fuel-metered `wasi-cas-v1` sandbox on `cert.leanExportRef`!
+ * Never reports `'proved'` without genuine dependent-type kernel verification.
+ */
 export async function verifyLeanCertificate(options: VerifyLeanCertOptions): Promise<{
   readonly result: VerifyResultNode
   readonly cert: ChronologProofCertNode
 }> {
   const partition = options.partition ?? 'public'
-  const allowedAxioms = new Set(options.allowedAxioms ?? DEFAULT_ALLOWED_LEAN_AXIOMS)
+  const allowedAxioms = [...new Set(options.allowedAxioms ?? DEFAULT_ALLOWED_LEAN_AXIOMS)].sort()
+  const requiredTheorems = [...new Set(options.requiredTheorems)].sort()
   const certBytes = (await options.cas.get(parseCasRef(options.certRef), partition))?.bytes
   if (certBytes === undefined) throw new Error(`LEAN_CERT_MISSING:${options.certRef}`)
   const cert = decodeProofCertNode(certBytes)
@@ -228,11 +329,28 @@ export async function verifyLeanCertificate(options: VerifyLeanCertOptions): Pro
   const bodyLeanBytes = await readBlobDag(options.cas, parseCasRef(cert.bodyLeanRef), partition)
   const exportBytes = await readBlobDag(options.cas, parseCasRef(cert.leanExportRef), partition)
 
+  // Store the immutable contract descriptor in CAS so `result.specRef` pins the contract
+  // (allowing legitimate source revisions that preserve the contract to satisfy an existing seal!).
+  await options.cas.put(extracted.contractBytes, [], partition)
+
+  const safeSymbol = options.exportName.replace(/[^A-Za-z0-9_]/gu, '_')
+  const expectedNsPrefix = `Chronolog.Verified.${safeSymbol}.`
+
   let verdict: VerifyResultNode['verdict'] = 'proved'
   let reason: string | null = null
+  let kernelDeclCount = 0
+  let kernelAxioms: readonly string[] = []
   const obligations: VerifyObligationResult[] = []
 
-  if (cert.exportName !== options.exportName) {
+  const badNamespaceThm = requiredTheorems.find(t => !t.startsWith(expectedNsPrefix))
+
+  if (requiredTheorems.length === 0) {
+    verdict = 'inconclusive'
+    reason = 'no_required_theorems'
+  } else if (badNamespaceThm !== undefined) {
+    verdict = 'refuted'
+    reason = `theorem_namespace_mismatch:expected=${expectedNsPrefix}*:got=${badNamespaceThm}`
+  } else if (cert.exportName !== options.exportName) {
     verdict = 'refuted'
     reason = `export_name_mismatch:expected=${options.exportName}:got=${cert.exportName}`
   } else if (extracted.contractHash !== options.expectedContractHash || cert.contractHash !== options.expectedContractHash) {
@@ -245,45 +363,49 @@ export async function verifyLeanCertificate(options: VerifyLeanCertOptions): Pro
     verdict = 'inconclusive'
     reason = 'lean_export_missing'
   } else {
-    let exported: Lean4ExportArtifact
-    try {
-      exported = decodeLean4ExportArtifact(exportBytes)
-    } catch {
-      exported = null as unknown as Lean4ExportArtifact
-    }
-    if (exported === null) {
-      verdict = 'inconclusive'
-      reason = 'lean_export_malformed'
-    } else if (
-      exported.exportName !== options.exportName ||
-      exported.contractHash !== extracted.contractHash ||
-      exported.bodyHash !== extracted.bodyHash
-    ) {
+    // Stage B: Run the REAL Rust `nanoda_lib` dependent-type Lean 4 kernel in fuel-metered WASI,
+    // cryptographically verifying BOTH every required theorem AND that the compiled Lean export
+    // defines `Chronolog.Verified.<sym>.contractHash` and `Chronolog.Verified.<sym>.bodyHash`
+    // matching Stage A!
+    const { verdict: kv } = await runNanodaKernelWasi({
+      cas: options.cas,
+      leanExportBytes: exportBytes,
+      requiredTheorems,
+      allowedAxioms,
+      boundConsts: {
+        [`${expectedNsPrefix}contractHash`]: extracted.contractHash,
+        [`${expectedNsPrefix}bodyHash`]: extracted.bodyHash,
+      },
+      partition,
+      ...(options.maxFuel === undefined ? {} : { maxFuel: options.maxFuel }),
+      ...(options.maxMemoryBytes === undefined ? {} : { maxMemoryBytes: options.maxMemoryBytes }),
+      ...(options.precompiledKernel === undefined ? {} : { precompiledKernel: options.precompiledKernel }),
+    })
+    kernelDeclCount = kv.declCount
+    kernelAxioms = kv.axioms
+    if (!kv.ok) {
       verdict = 'refuted'
-      reason = 'lean_export_target_mismatch'
+      reason = kv.reason ?? 'nanoda_typecheck_failed'
+      const checkedSet = new Set(kv.checkedTheorems)
+      for (const req of requiredTheorems) {
+        obligations.push({ name: req, status: checkedSet.has(req) ? 'proved' : 'failed' })
+      }
     } else {
-      const forbiddenAxiom = exported.axioms.find(a => !allowedAxioms.has(a))
-      if (forbiddenAxiom !== undefined) {
-        verdict = 'refuted'
-        reason = `disallowed_axiom:${forbiddenAxiom}`
-      } else {
-        const theoremByName = new Map(exported.theorems.map(t => [t.name, t]))
-        for (const req of [...new Set(options.requiredTheorems)].sort()) {
-          const found = theoremByName.get(req)
-          if (found === undefined || !found.sorryFree) {
-            obligations.push({ name: req, status: 'failed' })
-            verdict = 'refuted'
-            reason = found === undefined ? `missing_theorem:${req}` : `theorem_uses_sorry:${req}`
-          } else {
-            obligations.push({ name: req, status: 'proved' })
-          }
+      const checkedSet = new Set(kv.checkedTheorems)
+      for (const req of requiredTheorems) {
+        if (!checkedSet.has(req)) {
+          verdict = 'refuted'
+          reason = `missing_required_theorem:${req}`
+          obligations.push({ name: req, status: 'failed' })
+        } else {
+          obligations.push({ name: req, status: 'proved' })
         }
       }
     }
   }
 
   if (obligations.length === 0) {
-    for (const req of [...new Set(options.requiredTheorems)].sort()) {
+    for (const req of requiredTheorems) {
       obligations.push({ name: req, status: verdict === 'proved' ? 'proved' : verdict === 'refuted' ? 'failed' : 'inconclusive' })
     }
   }
@@ -296,14 +418,17 @@ export async function verifyLeanCertificate(options: VerifyLeanCertOptions): Pro
     reason,
     bindingIdentity: options.bindingIdentity ?? null,
     targetRef: options.srcRef,
-    specRef: options.certRef,
+    specRef: extracted.contractRef,
     scope: {
       exportName: options.exportName,
       contractHash: options.expectedContractHash,
+      certRef: options.certRef,
       translatorRef: cert.translatorRef,
       ...(options.buildEngineRef === undefined ? {} : { buildEngineRef: options.buildEngineRef }),
-      axioms: [...allowedAxioms].sort(),
-      theorems: [...new Set(options.requiredTheorems)].sort(),
+      axioms: allowedAxioms,
+      usedAxioms: [...kernelAxioms],
+      declCount: kernelDeclCount,
+      theorems: requiredTheorems,
     },
     obligations,
     counterexampleRef: null,
@@ -312,14 +437,16 @@ export async function verifyLeanCertificate(options: VerifyLeanCertOptions): Pro
 }
 
 /**
- * Build and store a `chronolog-proof-cert/v1` + its Stage A body-derived Lean artifact in CAS.
+ * Build and store a `chronolog-proof-cert/v1` binding Stage A's body-derived Lean artifact to
+ * REAL Lean 4 NDJSON export bytes (`lean4export` / `leanexport` 3.1.0 format) in CAS.
  */
 export async function buildProofCertBundle(options: {
   readonly cas: ContentAddressedStore
   readonly srcRef: string
   readonly entrySource: string
   readonly exportName: string
-  readonly theorems: readonly { readonly name: string; readonly statement: string; readonly proofDigest: string; readonly sorryFree: boolean }[]
+  readonly leanExportBytes: Uint8Array | string
+  readonly theorems: readonly string[]
   readonly axioms?: readonly string[]
   readonly partition?: CasPartition
 }): Promise<{
@@ -331,15 +458,8 @@ export async function buildProofCertBundle(options: {
   const extracted = extractLemmaScriptArtifacts(options.entrySource, options.exportName)
   const bodyBlob = await putBlobDag(options.cas, utf8(extracted.bodyLeanSource), partition)
   const axioms = [...(options.axioms ?? DEFAULT_ALLOWED_LEAN_AXIOMS)].sort()
-  const exportArtifact: Lean4ExportArtifact = {
-    format: 'chronolog-lean4export/v1',
-    exportName: options.exportName,
-    contractHash: extracted.contractHash,
-    bodyHash: extracted.bodyHash,
-    axioms,
-    theorems: options.theorems,
-  }
-  const exportBlob = await putBlobDag(options.cas, encodeLean4ExportArtifact(exportArtifact), partition)
+  const exportRaw = typeof options.leanExportBytes === 'string' ? utf8(options.leanExportBytes) : options.leanExportBytes
+  const exportBlob = await putBlobDag(options.cas, exportRaw, partition)
   const cert = assertValidProofCertNode({
     format: 'chronolog-proof-cert/v1',
     translatorRef: LEMMASCRIPT_EXTRACTOR_REF,
@@ -349,15 +469,16 @@ export async function buildProofCertBundle(options: {
     bodyLeanRef: casRef(bodyBlob.hash),
     leanExportRef: casRef(exportBlob.hash),
     axioms,
-    theorems: options.theorems.map(t => t.name),
+    theorems: [...new Set(options.theorems)].sort(),
   })
   const stored = await putProofCertNode(options.cas, cert, partition)
   return { extracted, certRef: stored.ref, cert }
 }
 
 /**
- * Deterministic `WasiDerivationRunner` for `lean-cert` (`NANODA_VERIFIER_REF`), supporting static
- * precompiled `WebAssembly.Module` injection for Cloudflare Workers (`workerd`).
+ * Deterministic `WasiDerivationRunner` for `lean-cert` (`NANODA_VERIFIER_REF`), executing the
+ * real Rust `nanoda_lib` dependent-type Lean 4 kernel (`nanoda-lean4.wasm`) inside fuel-metered
+ * `wasi-cas-v1` and supporting static precompiled `WebAssembly.Module` injection (`workerd`).
  */
 export function createLeanCertDerivationRunner(options: {
   readonly precompiledKernel?: WebAssembly.Module
@@ -399,10 +520,11 @@ export function createLeanCertDerivationRunner(options: {
       ...(typeof params.buildEngineRef === 'string' ? { buildEngineRef: params.buildEngineRef } : {}),
       bindingIdentity: typeof params.bindingIdentity === 'string' ? params.bindingIdentity : null,
       partition,
+      maxFuel: drv.limits.maxFuel,
+      maxMemoryBytes: drv.limits.maxMemoryBytes,
       ...(options.precompiledKernel === undefined ? {} : { precompiledKernel: options.precompiledKernel }),
     })
 
-    // Preserve salted-input privacy on public results!
     const publicTargetRef = isSaltedDerivationInput(srcInput) ? `salted:sha256-${srcInput.salted}` : result.targetRef
     const publicSpecRef = isSaltedDerivationInput(certInput) ? `salted:sha256-${certInput.salted}` : result.specRef
     const sanitized: VerifyResultNode = {

@@ -1,7 +1,15 @@
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { runTlaCheck } from './tla.js'
+import {
+  ContentAddressedStore,
+  decodeVerifyResultNode,
+  MemoryBytesStore,
+  putDerivationNode,
+  putTreeDag,
+} from '@chronolog/records'
+import { evaluateDerivation, QuickJsSandbox } from '@chronolog/materializer'
+import { createTlaTsDerivationRunner, loadPinnedTlaTsDescriptor, runTlaCheck } from './tla.js'
 
 const SPECS = [
   'SnapshotTrust',
@@ -23,4 +31,47 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
       expect(res.distinctStates).toBeGreaterThan(5)
     })
   }
+
+  it('marks unchecked obligations as inconclusive (never proved) and records livenessCheck in scope', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const desc = await loadPinnedTlaTsDescriptor()
+    const tree = await putTreeDag(cas, {
+      'M.tla': '---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x\' = x + 1\nCheckedInv == x <= 3\nUncheckedInv == x = 999\n====\n',
+      'M.cfg': 'INIT Init\nNEXT Next\nINVARIANT CheckedInv\nCHECK_DEADLOCK FALSE\n',
+    })
+    const drv = await putDerivationNode(cas, {
+      format: 'chronolog-drv/v2',
+      profile: 'wasi-cas-v1',
+      fn: desc.ref,
+      inputs: [{ name: 'spec', ref: tree.ref }],
+      params: {
+        mode: 'check',
+        mainModule: 'M.tla',
+        configFile: 'M.cfg',
+        livenessCheck: 'off',
+        obligations: ['CheckedInv', 'UncheckedInv'],
+      },
+      limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1_000_000 },
+      verifiable: true,
+    })
+    const sandbox = new QuickJsSandbox()
+    try {
+      const evaluated = await evaluateDerivation({
+        drvRefOrHash: drv.ref,
+        cas,
+        sandbox,
+        wasiRunners: { [desc.ref]: createTlaTsDerivationRunner() },
+      })
+      const resultNode = decodeVerifyResultNode((await cas.get(evaluated.outputHash, 'public'))!.bytes)
+      expect(resultNode.verdict).toBe('inconclusive')
+      expect(resultNode.reason).toBe('unchecked_obligation')
+      expect(resultNode.scope.livenessCheck).toBe('off')
+      expect(resultNode.obligations).toEqual([
+        { name: 'CheckedInv', status: 'proved' },
+        { name: 'UncheckedInv', status: 'inconclusive' },
+      ])
+    } finally {
+      sandbox.dispose()
+    }
+  })
 })

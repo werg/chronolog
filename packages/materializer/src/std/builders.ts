@@ -199,8 +199,24 @@ function liftVerdict(next, events, c, why, tx) {
   for (const s of (Array.isArray(c.sanctioned) ? c.sanctioned : [])) lift(next, events, s.signer, c.id, why, tx);
 }
 
+/** Collect active (drvRef, outputRef) pairs referenced by $reducers.topics[*].verifications so eviction never drops an active refutation. */
+function activeVerificationKeys(ctx) {
+  const keys = new Set();
+  const reducers = ctx.topic('$reducers');
+  if (!reducers || typeof reducers !== 'object' || !reducers.topics || typeof reducers.topics !== 'object') return keys;
+  for (const binding of Object.values(reducers.topics)) {
+    if (!binding || typeof binding !== 'object' || !binding.verifications || typeof binding.verifications !== 'object') continue;
+    for (const vref of Object.values(binding.verifications)) {
+      if (vref && typeof vref === 'object' && typeof vref.drvRef === 'string' && typeof vref.outputRef === 'string') {
+        keys.add(vref.drvRef + '\\0' + vref.outputRef);
+      }
+    }
+  }
+  return keys;
+}
+
 /** Resolve a challenge once one output reaches the quorum; sanction every party that disagrees. */
-function tryResolve(next, events, id, tx) {
+function tryResolve(next, events, id, tx, ctx) {
   const c = next.challenges[id];
   const tally = {};
   for (const out of Object.values(c.votes)) tally[out] = (tally[out] || 0) + 1;
@@ -226,12 +242,17 @@ function tryResolve(next, events, id, tx) {
   next.challenges = { ...next.challenges, [id]: done };
   for (const s of sanctioned) sanction(next, events, s.signer, s.reason, done, tx);
   events.push({ topic: '$builders.resolved', payload: { challenge: id, status: done.status, output: resolved } });
-  // Bound retained history: drop the oldest resolved challenges.
-  const resolvedIds = Object.keys(next.challenges).filter(k => next.challenges[k].status !== 'open')
-    .sort((a, b) => next.challenges[a].resolvedAtMs - next.challenges[b].resolvedAtMs || (a < b ? -1 : 1));
-  if (resolvedIds.length > MAX_RESOLVED) {
+  // Bound retained history: drop the oldest resolved challenges, NEVER evicting active refutations!
+  const pinnedActive = activeVerificationKeys(ctx);
+  const evictableIds = Object.keys(next.challenges).filter(k => {
+    const ch = next.challenges[k];
+    if (ch.status === 'open') return false;
+    if ((ch.status === 'claim-refuted' || ch.status === 'both-refuted') && pinnedActive.has(ch.drvRef + '\\0' + ch.claimedOutput)) return false;
+    return true;
+  }).sort((a, b) => next.challenges[a].resolvedAtMs - next.challenges[b].resolvedAtMs || (a < b ? -1 : 1));
+  if (evictableIds.length > MAX_RESOLVED) {
     const keep = { ...next.challenges };
-    for (const k of resolvedIds.slice(0, resolvedIds.length - MAX_RESOLVED)) delete keep[k];
+    for (const k of evictableIds.slice(0, evictableIds.length - MAX_RESOLVED)) delete keep[k];
     next.challenges = keep;
   }
 }
@@ -289,7 +310,7 @@ function attest(cur, input, tx, ctx) {
   if (added === 0) return { ok: false, code: 'no_new_votes' };
   const next = { ...cur, challenges: { ...cur.challenges, [id]: { ...c, votes, runtimes: runtimes.sort() } } };
   const events = [{ topic: '$builders.attested', payload: { challenge: id, votes: Object.keys(votes).length } }];
-  tryResolve(next, events, id, tx);
+  tryResolve(next, events, id, tx, ctx);
   return { ok: true, state: next, events };
 }
 
@@ -338,7 +359,7 @@ function reopen(cur, input, tx, ctx) {
   delete reopened.fault;
   const next = { ...cur, challenges: { ...cur.challenges, [id]: reopened } };
   const events = [{ topic: '$builders.reopened', payload: { challenge: id, round: rounds.length + 1, by: tx.author } }];
-  tryResolve(next, events, id, tx);
+  tryResolve(next, events, id, tx, ctx);
   return { ok: true, state: next, events };
 }
 
@@ -423,6 +444,26 @@ function isSealedEngineRef(ctx, fnRef) {
   return false;
 }
 
+function sealedEngineForChallenge(ctx, c) {
+  const seals = ctx.topic('$seals');
+  const reducers = ctx.topic('$reducers');
+  if (!seals || typeof seals !== 'object' || !seals.specs || typeof seals.specs !== 'object') return null;
+  if (!reducers || typeof reducers !== 'object' || !reducers.topics || typeof reducers.topics !== 'object') return null;
+  for (const [topic, topicSpecs] of Object.entries(seals.specs)) {
+    if (!topicSpecs || typeof topicSpecs !== 'object') continue;
+    const binding = reducers.topics[topic];
+    if (!binding || typeof binding !== 'object' || !binding.verifications || typeof binding.verifications !== 'object') continue;
+    for (const [specId, spec] of Object.entries(topicSpecs)) {
+      if (!spec || typeof spec !== 'object' || spec.governance !== 'sealed') continue;
+      const vref = binding.verifications[specId];
+      if (vref && typeof vref === 'object' && vref.drvRef === c.drvRef && vref.outputRef === c.claimedOutput) {
+        return typeof spec.engineRef === 'string' ? spec.engineRef : null;
+      }
+    }
+  }
+  return null;
+}
+
 function fault(cur, input, tx, ctx) {
   if (typeof input.fn !== 'string' || !CAS_REF.test(input.fn)) return { ok: false, code: 'invalid_fault_fn' };
   const ids = Array.isArray(input.challenges) ? input.challenges : [];
@@ -439,8 +480,21 @@ function fault(cur, input, tx, ctx) {
     const c = next.challenges[id];
     if (c.status === 'open') return { ok: false, code: 'challenge_open' };
     if (c.status === 'faulted') continue;
+    const requiredEngine = sealedEngineForChallenge(ctx, c);
+    if (requiredEngine !== null && requiredEngine !== input.fn) {
+      return { ok: false, code: 'fault_engine_mismatch' };
+    }
     liftVerdict(next, events, c, 'fault', tx);
-    next.challenges[id] = { ...c, status: 'faulted', fault: input.fn, faultedAtMs: tx.authorTimestampMs, sanctioned: [] };
+    const prevRounds = Array.isArray(c.rounds) ? c.rounds : [];
+    const archivedRound = {
+      votes: c.votes, runtimes: Array.isArray(c.runtimes) ? c.runtimes : [], status: c.status,
+      resolvedOutput: c.resolvedOutput === undefined ? null : c.resolvedOutput,
+      sanctioned: Array.isArray(c.sanctioned) ? c.sanctioned : [], closedAtMs: tx.authorTimestampMs,
+    };
+    next.challenges[id] = {
+      ...c, status: 'faulted', fault: input.fn, faultedAtMs: tx.authorTimestampMs,
+      sanctioned: [], rounds: prevRounds.concat([archivedRound]),
+    };
   }
   const prior = Object.prototype.hasOwnProperty.call(cur.faults, input.fn) ? cur.faults[input.fn].challenges : [];
   next.faults = { ...cur.faults, [input.fn]: {

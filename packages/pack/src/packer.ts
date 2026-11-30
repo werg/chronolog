@@ -15,7 +15,7 @@ import {
   type ChronologPackageNode,
   type VerifyResultNode,
 } from '@chronolog/records'
-import { verifyReducerPackage } from '@chronolog/materializer'
+import type { verifyReducerPackage } from '@chronolog/materializer'
 import type { GenesisCasNode } from '@chronolog/peer-session'
 import { lintDeterminism, type DeterminismDiagnostic } from './linter.js'
 import { createLockfile, type ChronologLockEntry, type ChronologLockfile } from './lockfile.js'
@@ -204,28 +204,49 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
     let verifyDrvRef: string | undefined
     let verifyResultRef: string | undefined
     let verifyResult: VerifyResultNode | undefined
-    if (options.verify !== undefined && options.verify !== false) {
-      const vOpts = options.verify === true ? {} : options.verify
-      const verified = await verifyReducerPackage({
-        cas,
-        targetRef: pkg.ref,
-        ...(entry.verifySuiteRef === undefined ? {} : { suiteRef: entry.verifySuiteRef }),
-        exportName: entry.verifyExportName ?? 'default',
-        ...(vOpts.seeds === undefined ? {} : { seeds: vOpts.seeds }),
-        ...(vOpts.runsPerSeed === undefined ? {} : { runsPerSeed: vOpts.runsPerSeed }),
-        ...(vOpts.maxSteps === undefined ? {} : { maxSteps: vOpts.maxSteps }),
-        ...(vOpts.maxFuel === undefined ? {} : { maxFuel: vOpts.maxFuel }),
-        partition,
-      })
-      verifyDrvRef = verified.drvRef
-      verifyResultRef = verified.outputRef
-      verifyResult = verified.result
-      if (vOpts.failOnRefuted !== false && verified.result.verdict === 'refuted') {
-        throw new Error(`PACK_VERIFY_REFUTED:${alias}:${verified.result.reason ?? 'failed'}`)
+    // Tier 0 automatic verification: when `verify` is omitted (not explicitly `false`),
+    // automatically verify any entry that defines a reducer (`reduce(` or `reduce:`).
+    const looksLikeReducer = Object.values(compiledFiles).some(code => /\breduce\s*\(|\breduce\s*:|\bdefineReducer\s*\(/u.test(code))
+    // Default-on Tier 0 verification for reducer modules (unless explicitly disabled with `verify: false`).
+    // Skips auto-verify for SQLite-backed reducers when `verify` is omitted (no SQLite driver in pure prop-qjs)
+    // or when `@chronolog/peer-session/kernel` is not installed in standalone pack-only mode.
+    const usesSqlite = pkg.manifest.builtins.includes('chronolog:sqlite')
+    const shouldVerify = options.verify === false
+      ? false
+      : (options.verify !== undefined || (looksLikeReducer && !usesSqlite))
+    if (shouldVerify) {
+      let verifyReducerPackageFn: typeof verifyReducerPackage | null = null
+      try {
+        const kernelMod = await import('@chronolog/peer-session/kernel')
+        verifyReducerPackageFn = kernelMod.verifyReducerPackage
+      } catch (err) {
+        if (options.verify !== undefined) {
+          throw new Error(`PACK_VERIFY_REQUIRES_PEER_SESSION_KERNEL:${err instanceof Error ? err.message : String(err)}`, { cause: err })
+        }
       }
-      const vSub = await cas.collectSubgraph([verified.drvHash, verified.outputHash], { allowedPartition: partition, maxNodes: 4096, maxBytes: 32 * 1024 * 1024 })
-      for (const node of vSub) {
-        collectedNodes.set(`${node.partition}:${node.hash}`, node)
+      if (verifyReducerPackageFn !== null) {
+        const vOpts = options.verify !== undefined && typeof options.verify === 'object' ? options.verify : {}
+        const verified = await verifyReducerPackageFn({
+          cas,
+          targetRef: pkg.ref,
+          ...(entry.verifySuiteRef === undefined ? {} : { suiteRef: entry.verifySuiteRef }),
+          exportName: entry.verifyExportName ?? 'default',
+          ...(vOpts.seeds === undefined ? {} : { seeds: vOpts.seeds }),
+          ...(vOpts.runsPerSeed === undefined ? {} : { runsPerSeed: vOpts.runsPerSeed }),
+          ...(vOpts.maxSteps === undefined ? {} : { maxSteps: vOpts.maxSteps }),
+          ...(vOpts.maxFuel === undefined ? {} : { maxFuel: vOpts.maxFuel }),
+          partition,
+        })
+        verifyDrvRef = verified.drvRef
+        verifyResultRef = verified.outputRef
+        verifyResult = verified.result
+        if (vOpts.failOnRefuted !== false && options.verify !== undefined && verified.result.verdict === 'refuted') {
+          throw new Error(`PACK_VERIFY_REFUTED:${alias}:${verified.result.reason ?? 'failed'}`)
+        }
+        const vSub = await cas.collectSubgraph([verified.drvHash, verified.outputHash], { allowedPartition: partition, maxNodes: 4096, maxBytes: 32 * 1024 * 1024 })
+        for (const node of vSub) {
+          collectedNodes.set(`${node.partition}:${node.hash}`, node)
+        }
       }
     }
 

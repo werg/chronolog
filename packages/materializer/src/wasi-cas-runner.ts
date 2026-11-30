@@ -14,6 +14,7 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import type { WasiDerivationRunner } from './derivation.js'
+import { instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
 
 const ERRNO_SUCCESS = 0
 const ERRNO_BADF = 8
@@ -52,9 +53,26 @@ export interface WasiCasRunnerOptions {
   /**
    * Static precompiled `WebAssembly.Module` instances keyed by lowercase 64-hex WASM blob hash
    * (or `cas:sha256-<hex>`). Required on Cloudflare Workers (`workerd`), which forbid dynamic
-   * `WebAssembly.compile(bytes)`.
+   * `WebAssembly.compile(bytes)`. Every precompiled module MUST already be instrumented via
+   * `compileInstrumentedWasiModule()` (exporting `__chronolog_fuel` and `__chronolog_depth`).
    */
   readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
+}
+
+/**
+ * Instrument a WASI (`wasi_snapshot_preview1`) WASM binary with Chronolog's deterministic fuel,
+ * call-depth, and NaN-canonicalization pass and compile it to a `WebAssembly.Module` suitable for
+ * `createWasiCasRunner({ precompiledModules })` (including Cloudflare Workers).
+ */
+export async function compileInstrumentedWasiModule(wasmBytes: Uint8Array): Promise<WebAssembly.Module> {
+  const instrumented = instrumentWasmModule(wasmBytes, { allowWasiImports: true, requireMemoryMax: false })
+  const mod = await WebAssembly.compile(instrumented.bytes.slice())
+  for (const imp of WebAssembly.Module.imports(mod)) {
+    if (imp.module !== 'wasi_snapshot_preview1') {
+      throw new Error(`WASI_DISALLOWED_HOST_IMPORT:${imp.module}.${imp.name}`)
+    }
+  }
+  return mod
 }
 
 /**
@@ -71,9 +89,12 @@ export interface WasiCasRunnerOptions {
  */
 export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDerivationRunner {
   const compiledCache = new Map<string, WebAssembly.Module>()
+  const precompiledByHash = new Set<string>()
   if (options.precompiledModules !== undefined) {
     for (const [k, mod] of Object.entries(options.precompiledModules)) {
-      compiledCache.set(k.startsWith('cas:sha256-') ? k.slice('cas:sha256-'.length) : k, mod)
+      const h = k.startsWith('cas:sha256-') ? k.slice('cas:sha256-'.length) : k
+      compiledCache.set(h, mod)
+      precompiledByHash.add(h)
     }
   }
 
@@ -84,25 +105,33 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
     partition: CasPartition,
   ): Promise<string> => {
     const builderHash = parseCasRef(drv.fn)
-    const builderNode = await cas.get(builderHash, partition)
-    if (builderNode === null) throw new Error(`WASI_BUILDER_MISSING:${drv.fn}`)
-
-    // Builder can be a raw .wasm blob OR a chronolog-pkg/v1 with `wasm.entry`
+    // When the host provides a precompiled instrumented module keyed by `drv.fn`, skip fetching
+    // the raw `.wasm` binary from CAS (essential for static WinterCG / Cloudflare Workers hosts).
     let wasmHash = builderHash
-    let wasmBytes: Uint8Array | null
-    try {
-      const pkg = decodePackageNode(builderNode.bytes)
-      const entryPath = pkg.wasm?.entry ?? pkg.exports['.']
-      if (entryPath === undefined || pkg.files[entryPath] === undefined) {
-        throw new Error(`WASI_BUILDER_ENTRY_MISSING:${drv.fn}`)
+    let wasmBytes: Uint8Array | null = null
+    if (!compiledCache.has(builderHash)) {
+      const builderNode = await cas.get(builderHash, partition)
+      if (builderNode === null) throw new Error(`WASI_BUILDER_MISSING:${drv.fn}`)
+
+      // Builder can be a raw .wasm blob OR a chronolog-pkg/v1 with `wasm.entry`
+      try {
+        const pkg = decodePackageNode(builderNode.bytes)
+        const entryPath = pkg.wasm?.entry ?? pkg.exports['.']
+        if (entryPath === undefined || pkg.files[entryPath] === undefined) {
+          throw new Error(`WASI_BUILDER_ENTRY_MISSING:${drv.fn}`)
+        }
+        wasmHash = parseCasRef(pkg.files[entryPath])
+        if (!compiledCache.has(wasmHash)) {
+          wasmBytes = await readBlobDag(cas, wasmHash, partition)
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('WASI_BUILDER_')) throw err
+        wasmBytes = await readBlobDag(cas, builderHash, partition)
       }
-      wasmHash = parseCasRef(pkg.files[entryPath])
-      wasmBytes = await readBlobDag(cas, wasmHash, partition)
-    } catch (err) {
-      if (err instanceof Error && err.message.startsWith('WASI_BUILDER_')) throw err
-      wasmBytes = await readBlobDag(cas, builderHash, partition)
+      if (!compiledCache.has(wasmHash) && wasmBytes === null) {
+        throw new Error(`WASI_BUILDER_BYTES_MISSING:${wasmHash}`)
+      }
     }
-    if (wasmBytes === null) throw new Error(`WASI_BUILDER_BYTES_MISSING:${wasmHash}`)
 
     // 1. Hydrate read-only virtual filesystem from drv.inputs
     const roFiles = new Map<string, Uint8Array>()
@@ -304,6 +333,19 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
         dv.setBigUint64(statPtr + 16, 0xffffffffffffffffn, true)
         return ERRNO_SUCCESS
       },
+      fd_filestat_get(fd: number, bufPtr: number): number {
+        const entry = fds.get(fd)
+        if (entry === undefined) return ERRNO_BADF
+        const dv = memView()
+        memU8().fill(0, bufPtr, bufPtr + 64)
+        dv.setBigUint64(bufPtr, 0n, true) // dev
+        dv.setBigUint64(bufPtr + 8, BigInt(fd), true) // ino
+        dv.setUint8(bufPtr + 16, entry.kind === 'preopen' ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE)
+        dv.setBigUint64(bufPtr + 24, 1n, true) // nlink
+        dv.setBigUint64(bufPtr + 32, entry.kind === 'file' ? BigInt(entry.data.byteLength) : 0n, true) // size
+        // atim, mtim, ctim all pinned to 0n for strict determinism
+        return ERRNO_SUCCESS
+      },
       fd_close(fd: number): number {
         if (fd <= 3 || !fds.has(fd)) return ERRNO_BADF
         fds.delete(fd)
@@ -315,15 +357,23 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
     }
 
     let mod = compiledCache.get(wasmHash)
+    const fromPrecompiled = mod !== undefined && precompiledByHash.has(wasmHash)
     if (mod === undefined) {
-      mod = await WebAssembly.compile(wasmBytes.slice())
-      // Reject any host imports outside `wasi_snapshot_preview1`
+      if (wasmBytes === null) throw new Error(`WASI_BUILDER_BYTES_MISSING:${wasmHash}`)
+      mod = await compileInstrumentedWasiModule(wasmBytes)
+      compiledCache.set(wasmHash, mod)
+    } else if (fromPrecompiled) {
+      // Static precompiled modules MUST carry Chronolog's fuel & depth instrumentation exports
+      // so static hosts (workerd) enforce identical termination bounds to dynamic hosts!
+      const exportNames = new Set(WebAssembly.Module.exports(mod).map(e => e.name))
+      if (!exportNames.has(WASM_FUEL_GLOBAL_EXPORT) || !exportNames.has(WASM_DEPTH_GLOBAL_EXPORT)) {
+        throw new Error(`WASI_UNINSTRUMENTED_PRECOMPILED_MODULE:${wasmHash}`)
+      }
       for (const imp of WebAssembly.Module.imports(mod)) {
         if (imp.module !== 'wasi_snapshot_preview1') {
           throw new Error(`WASI_DISALLOWED_HOST_IMPORT:${imp.module}.${imp.name}`)
         }
       }
-      compiledCache.set(wasmHash, mod)
     }
 
     const instance = await WebAssembly.instantiate(mod, { wasi_snapshot_preview1: wasiImports })
@@ -335,11 +385,18 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
     if (typeof exp._start !== 'function') throw new Error('WASI_START_EXPORT_REQUIRED')
     memBox.current = exp.memory
 
+    const fuelGlobal = exp[WASM_FUEL_GLOBAL_EXPORT] instanceof WebAssembly.Global ? exp[WASM_FUEL_GLOBAL_EXPORT] : null
+    const depthGlobal = exp[WASM_DEPTH_GLOBAL_EXPORT] instanceof WebAssembly.Global ? exp[WASM_DEPTH_GLOBAL_EXPORT] : null
+    if (fuelGlobal !== null) fuelGlobal.value = BigInt(Math.max(1, drv.limits.maxFuel))
+    if (depthGlobal !== null) depthGlobal.value = 0
+
     try {
       ;(exp._start as () => void)()
     } catch (err) {
       if (err instanceof WasiExit) {
         if (err.code !== 0) throw new Error(`WASI_NONZERO_EXIT:${err.code}`, { cause: err })
+      } else if (fuelGlobal !== null && typeof fuelGlobal.value === 'bigint' && fuelGlobal.value <= 0n) {
+        throw new Error(`WASI_FUEL_EXHAUSTED:${String(drv.limits.maxFuel)}`, { cause: err })
       } else {
         throw err
       }

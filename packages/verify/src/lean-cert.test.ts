@@ -1,16 +1,18 @@
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signClaim, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
 import {
   ContentAddressedStore,
+  decodeVerifyResultNode,
   MemoryBytesStore,
   putDerivationNode,
   putPackageDag,
   putTreeDag,
 } from '@chronolog/records'
 import {
+  compileInstrumentedWasiModule,
   createWasiCasRunner,
   effectiveBindingIdentity,
   evaluateDerivation,
@@ -20,8 +22,14 @@ import { createApplicationSession, createLogGenesis, openApplicationDevice, type
 import {
   buildProofCertBundle,
   createLeanCertDerivationRunner,
+  DEFAULT_NANODA_MAX_FUEL,
+  DEFAULT_NANODA_MAX_MEMORY_BYTES,
   extractLemmaScriptArtifacts,
+  loadCompiledNanodaKernel,
   NANODA_VERIFIER_REF,
+  NANODA_WASM_SHA256,
+  runNanodaKernelWasi,
+  verifyLeanCertificate,
 } from './lean.js'
 
 const closes: Array<() => Promise<void>> = []
@@ -38,29 +46,61 @@ async function submitAndOutcome(session: ApplicationSession, updates: readonly T
 
 const VERIFIED_LEDGER_TS = `
 //@ requires Number.isSafeInteger(state) && state >= 0
-//@ ensures res.ok => Number.isSafeInteger(res.state) && res.state >= 0
+//@ ensures res.ok => res.state >= 0
 export const ledger = {
   reduce(state, tx) {
-    const cur = Number.isSafeInteger(state) && state >= 0 ? state : 0;
-    const d = tx.payload && Number.isSafeInteger(tx.payload.delta) ? tx.payload.delta : 0;
-    if (cur + d < 0) return { ok: false, code: 'overdraft' };
-    return { ok: true, state: cur + d };
-  },
-  query(state) { return typeof state === 'number' ? state : 0; }
+    const d = Number.isSafeInteger(tx.payload?.delta) ? tx.payload.delta : 0;
+    if (state + d < 0) return { ok: false, code: 'overdraft' };
+    return { ok: true, state: state + d };
+  }
+};
+`
+
+const VERIFIED_LEDGER_V2_TS = `
+//@ requires Number.isSafeInteger(state) && state >= 0
+//@ ensures res.ok => res.state >= 0
+export const ledger = {
+  reduce(state, tx) {
+    const raw = tx.payload?.delta;
+    const delta = Number.isSafeInteger(raw) ? raw : 0;
+    const next = state + delta;
+    if (next < 0) return { ok: false, code: 'insufficient_funds' };
+    return { ok: true, state: next };
+  }
 };
 `
 
 const BUILD_ENGINE_REF = `cas:sha256-${'ab'.repeat(32)}`
 
-describe('Phase 4 — Proof-Carrying Lean / LemmaScript Pipeline & Static Precompiled WASI Runner', () => {
+const CHRONOLOG_CORE_THEOREMS = [
+  'Chronolog.Core.opKey_lt_irrefl',
+  'Chronolog.Core.opKey_lt_trans',
+  'Chronolog.Core.opKey_lt_trichotomy',
+  'Chronolog.Core.projectPartition_cons_foreign',
+  'Chronolog.Core.projectPartition_idem',
+  'Chronolog.Core.partition_projection_parity',
+  'Chronolog.Core.specSealLe_refl',
+  'Chronolog.Core.specSealLe_trans',
+  'Chronolog.Core.specSealStar_le',
+  'Chronolog.Core.sealed_governance_irreversible',
+  'Chronolog.Core.freeze_onRefuted_irreversible',
+  'Chronolog.Core.chainReach_le',
+  'Chronolog.Core.chainReach_of_le',
+  'Chronolog.Core.removed_member_cannot_reach_future_epoch',
+  'Chronolog.Core.snapshot_step_preserves_safe',
+  'Chronolog.Core.snapshot_safety_invariants',
+] as const
+
+describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & On-Log lean-cert Seals', () => {
+  const repoRoot = resolve(import.meta.dirname, '../../..')
+
   it('extracts deterministic Stage A contracts & body hashes across real pure Chronolog modules', async () => {
-    const root = resolve(import.meta.dirname, '../../..')
     for (const rel of [
       'packages/materializer/src/fuel-policy.ts',
       'packages/peer-session/src/keyed-map.ts',
-      'packages/materializer/src/std/seals.ts',
+      'packages/protocol/src/seals-schema.ts',
     ]) {
-      const src = await readFile(resolve(root, rel), 'utf8')
+      const src = await readFile(resolve(repoRoot, rel), 'utf8')
       const a = extractLemmaScriptArtifacts(src, 'default')
       const b = extractLemmaScriptArtifacts(src, 'default')
       expect(a).toEqual(b)
@@ -68,7 +108,6 @@ describe('Phase 4 — Proof-Carrying Lean / LemmaScript Pipeline & Static Precom
       expect(a.bodyHash).toMatch(/^[0-9a-f]{64}$/u)
     }
 
-    // Formatting shifts in `//@` clauses do NOT change contractHash, while weakening a clause DOES!
     const e1 = extractLemmaScriptArtifacts(VERIFIED_LEDGER_TS, 'ledger')
     const reformatted = VERIFIED_LEDGER_TS.replace('&& state >= 0', '&&   state >= 0   ')
     const e2 = extractLemmaScriptArtifacts(reformatted, 'ledger')
@@ -79,23 +118,114 @@ describe('Phase 4 — Proof-Carrying Lean / LemmaScript Pipeline & Static Precom
     expect(e3.contractHash).not.toBe(e1.contractHash)
   })
 
-  it('enforces on-log lean-cert $seals.specs with build-chain (src -> build drv -> module) and deployed exportName check', async () => {
+  it('runs real nanoda-lean4.wasm dependent-type kernel on chronolog-core.export (pins binary hash, proves all 16 theorems, rejects ill-typed proof terms, def-as-thm, disallowed axioms, and low fuel)', async () => {
+    const wasmBytesOnDisk = await readFile(resolve(repoRoot, 'packages/verify/wasm/nanoda-lean4.wasm'))
+    expect(bytesToHex(sha256Sync(wasmBytesOnDisk))).toBe(NANODA_WASM_SHA256)
+
+    const realExport = await readFile(resolve(repoRoot, 'specs/lean/chronolog-core.export'))
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+
+    // 1. All 16 real Lean 4 theorems type-check inside fuel-metered WASI!
+    const valid = await runNanodaKernelWasi({
+      cas,
+      leanExportBytes: realExport,
+      requiredTheorems: CHRONOLOG_CORE_THEOREMS,
+      allowedAxioms: ['propext'],
+    })
+    expect(valid.verdict.ok).toBe(true)
+    expect(valid.verdict.reason).toBeNull()
+    expect(valid.verdict.declCount).toBe(417)
+    expect(valid.verdict.axioms).toEqual(['propext'])
+    expect(valid.verdict.checkedTheorems).toEqual([...CHRONOLOG_CORE_THEOREMS].sort())
+
+    // 2. Identical outputRef with explicitly injected precompiled instrumented kernel (workerd path:
+    //    never stores raw wasm bytes in CAS or reads fs)!
+    const precompiled = await loadCompiledNanodaKernel()
+    const freshCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const valid2 = await runNanodaKernelWasi({
+      cas: freshCas,
+      leanExportBytes: realExport,
+      requiredTheorems: CHRONOLOG_CORE_THEOREMS,
+      allowedAxioms: ['propext'],
+      precompiledKernel: precompiled,
+    })
+    expect(valid2.outputRef).toBe(valid.outputRef)
+    expect(await freshCas.get(NANODA_WASM_SHA256, 'public')).toBeNull()
+
+    // 3. Subtly ILL-TYPED proof term (valid NDJSON syntax & valid expr indices, but theorem `value` swapped to another theorem's proof!)
+    //    MUST be caught by nanoda_lib's dependent-type defeq checker!
+    const lines = new TextDecoder().decode(realExport).split('\n')
+    const thmIndices: number[] = []
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i]!.startsWith('{"thm":')) thmIndices.push(i)
+    }
+    expect(thmIndices.length).toBeGreaterThanOrEqual(2)
+    const idxA = thmIndices[thmIndices.length - 1]!
+    const idxB = thmIndices[thmIndices.length - 2]!
+    const parsedA = JSON.parse(lines[idxA]!) as { thm: { name: number; levelParams: number[]; type: number; value: number } }
+    const parsedB = JSON.parse(lines[idxB]!) as { thm: { name: number; levelParams: number[]; type: number; value: number } }
+    const corruptedLines = [...lines]
+    corruptedLines[idxA] = JSON.stringify({ thm: { ...parsedA.thm, value: parsedB.thm.value } })
+    const illTyped = await runNanodaKernelWasi({
+      cas,
+      leanExportBytes: utf8(corruptedLines.join('\n')),
+      requiredTheorems: CHRONOLOG_CORE_THEOREMS,
+      allowedAxioms: ['propext'],
+    })
+    expect(illTyped.verdict.ok).toBe(false)
+    expect(illTyped.verdict.reason).toContain('typecheck_failed')
+
+    // 4. Disallowed axiom (`propext` omitted from allowedAxioms) -> rejected!
+    const badAxiom = await runNanodaKernelWasi({
+      cas,
+      leanExportBytes: realExport,
+      requiredTheorems: ['Chronolog.Core.snapshot_safety_invariants'],
+      allowedAxioms: [],
+    })
+    expect(badAxiom.verdict.ok).toBe(false)
+    expect(badAxiom.verdict.reason).toBe('disallowed_axiom:propext')
+
+    // 5. Declaring a `def` as a required theorem (`Chronolog.Core.OpKey.Lt`) -> rejected!
+    const defAsThm = await runNanodaKernelWasi({
+      cas,
+      leanExportBytes: realExport,
+      requiredTheorems: ['Chronolog.Core.OpKey.Lt'],
+      allowedAxioms: ['propext'],
+    })
+    expect(defAsThm.verdict.ok).toBe(false)
+    expect(defAsThm.verdict.reason).toBe('required_theorem_not_thm:Chronolog.Core.OpKey.Lt')
+
+    // 6. Tight fuel budget MUST halt deterministically with WASI_FUEL_EXHAUSTED!
+    await expect(runNanodaKernelWasi({
+      cas,
+      leanExportBytes: realExport,
+      requiredTheorems: ['Chronolog.Core.snapshot_safety_invariants'],
+      allowedAxioms: ['propext'],
+      maxFuel: 10,
+    })).rejects.toThrow(/WASI_FUEL_EXHAUSTED/u)
+  }, 60_000)
+
+  it('enforces on-log lean-cert $seals.specs with real ledger proof (BIND_CONST, namespace check, contract-pinned upgrades v1->v2, and exportName check)', async () => {
+    const ledgerExportV1 = await readFile(resolve(repoRoot, 'specs/lean/ledger-v1.export'))
+    const ledgerExportV2 = await readFile(resolve(repoRoot, 'specs/lean/ledger-v2.export'))
+    const coreExport = await readFile(resolve(repoRoot, 'specs/lean/chronolog-core.export'))
+    const precompiled = await loadCompiledNanodaKernel()
     const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const prover = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 
-    const srcTree = await putTreeDag(cas, { 'ledger.ts': VERIFIED_LEDGER_TS })
-    const pkg = await putPackageDag(cas, {
-      name: 'verified-ledger',
+    const srcTree1 = await putTreeDag(cas, { 'ledger.ts': VERIFIED_LEDGER_TS })
+    const pkg1 = await putPackageDag(cas, {
+      name: 'verified-ledger-v1',
       files: { 'index.js': utf8(VERIFIED_LEDGER_TS) },
       exports: { '.': 'index.js' },
       builtins: [],
     })
-    const buildDrv = await putDerivationNode(cas, {
+    const buildDrv1 = await putDerivationNode(cas, {
       format: 'chronolog-drv/v2',
       profile: 'wasi-cas-v1',
       fn: BUILD_ENGINE_REF,
-      inputs: [{ name: 'src', ref: srcTree.ref }],
+      inputs: [{ name: 'src', ref: srcTree1.ref }],
       params: { entry: 'ledger.ts' },
       limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1 },
       verifiable: true,
@@ -116,58 +246,204 @@ describe('Phase 4 — Proof-Carrying Lean / LemmaScript Pipeline & Static Precom
       privateLog: false,
       builders: { builders: [admin.identity.publicKey] },
       topics: {
-        ledger: { module: pkg.ref, export: 'ledger', closedImports: true, derivation: buildDrv.ref },
+        ledger: { module: pkg1.ref, export: 'ledger', closedImports: true, derivation: buildDrv1.ref },
       },
     })
 
-    const { extracted, certRef } = await buildProofCertBundle({
+    const { extracted: ext1, certRef: certRef1 } = await buildProofCertBundle({
       cas,
-      srcRef: srcTree.ref,
+      srcRef: srcTree1.ref,
       entrySource: VERIFIED_LEDGER_TS,
       exportName: 'ledger',
-      theorems: [{ name: 'Ledger.noOverdraft', statement: 'non-negative balance', proofDigest: 'c'.repeat(64), sorryFree: true }],
+      leanExportBytes: ledgerExportV1,
+      theorems: ['Chronolog.Verified.ledger.noOverdraft'],
     })
 
-    const initialReducers = created.genesis.initialTopics.$reducers!
-    const bindingId = effectiveBindingIdentity(initialReducers, 'ledger')
+    // 1. Passing an unrelated theorem (`Chronolog.Core.snapshot_safety_invariants`) to certify `ledger` MUST be refuted!
+    const unrelatedBundle = await buildProofCertBundle({
+      cas,
+      srcRef: srcTree1.ref,
+      entrySource: VERIFIED_LEDGER_TS,
+      exportName: 'ledger',
+      leanExportBytes: coreExport,
+      theorems: ['Chronolog.Core.snapshot_safety_invariants'],
+    })
+    const unrelatedCheck = await verifyLeanCertificate({
+      cas,
+      certRef: unrelatedBundle.certRef,
+      srcRef: srcTree1.ref,
+      entryPath: 'ledger.ts',
+      exportName: 'ledger',
+      expectedContractHash: ext1.contractHash,
+      requiredTheorems: ['Chronolog.Core.snapshot_safety_invariants'],
+      precompiledKernel: precompiled,
+    })
+    expect(unrelatedCheck.result.verdict).toBe('refuted')
+    expect(unrelatedCheck.result.reason).toContain('theorem_namespace_mismatch')
 
-    const verifyDrv = await putDerivationNode(cas, {
+    // 2. Passing v2's compiled Lean export for v1's source MUST be refuted by nanoda-lean4.wasm (`bound_const_mismatch`)!
+    const wrongBodyBundle = await buildProofCertBundle({
+      cas,
+      srcRef: srcTree1.ref,
+      entrySource: VERIFIED_LEDGER_TS,
+      exportName: 'ledger',
+      leanExportBytes: ledgerExportV2,
+      theorems: ['Chronolog.Verified.ledger.noOverdraft'],
+    })
+    const wrongBodyCheck = await verifyLeanCertificate({
+      cas,
+      certRef: wrongBodyBundle.certRef,
+      srcRef: srcTree1.ref,
+      entryPath: 'ledger.ts',
+      exportName: 'ledger',
+      expectedContractHash: ext1.contractHash,
+      requiredTheorems: ['Chronolog.Verified.ledger.noOverdraft'],
+      precompiledKernel: precompiled,
+    })
+    expect(wrongBodyCheck.result.verdict).toBe('refuted')
+    expect(wrongBodyCheck.result.reason).toBe('bound_const_mismatch:Chronolog.Verified.ledger.bodyHash')
+
+    // 3. Valid real `ledger-v1.export` passes nanoda-lean4.wasm and pins immutable `specRef === ext1.contractRef`!
+    const initialReducers = created.genesis.initialTopics.$reducers!
+    const bindingId1 = effectiveBindingIdentity(initialReducers, 'ledger')
+    const verifyDrv1 = await putDerivationNode(cas, {
       format: 'chronolog-drv/v2',
       profile: 'wasi-cas-v1',
       fn: NANODA_VERIFIER_REF,
       inputs: [
-        { name: 'cert', ref: certRef },
-        { name: 'src', ref: srcTree.ref },
+        { name: 'cert', ref: certRef1 },
+        { name: 'src', ref: srcTree1.ref },
       ],
       params: {
         entryPath: 'ledger.ts',
         exportName: 'ledger',
-        contractHash: extracted.contractHash,
+        contractHash: ext1.contractHash,
         buildEngineRef: BUILD_ENGINE_REF,
-        bindingIdentity: bindingId,
-        theorems: ['Ledger.noOverdraft'],
+        bindingIdentity: bindingId1,
+        theorems: ['Chronolog.Verified.ledger.noOverdraft'],
       },
-      limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1_000_000 },
+      limits: { maxMemoryBytes: DEFAULT_NANODA_MAX_MEMORY_BYTES, maxFuel: DEFAULT_NANODA_MAX_FUEL },
       verifiable: true,
     })
 
     const sandbox = new QuickJsSandbox()
-    const evalRes = await evaluateDerivation({
-      drvRefOrHash: verifyDrv.ref,
+    const runner = createLeanCertDerivationRunner({ precompiledKernel: precompiled })
+    const evalRes1 = await evaluateDerivation({
+      drvRefOrHash: verifyDrv1.ref,
       cas,
       sandbox,
-      wasiRunners: { [NANODA_VERIFIER_REF]: createLeanCertDerivationRunner() },
+      wasiRunners: { [NANODA_VERIFIER_REF]: runner },
+    })
+
+    const verifiedResult1 = decodeVerifyResultNode((await cas.get(evalRes1.outputHash, 'public'))!.bytes)
+    expect(verifiedResult1.verdict).toBe('proved')
+    expect(verifiedResult1.specRef).toBe(ext1.contractRef)
+    expect(verifiedResult1.scope.certRef).toBe(certRef1)
+
+    // 4. Genuine source revision (v2: same `//@` contract, revised body + fresh `certRef2` from `ledger-v2.export`)
+    const srcTree2 = await putTreeDag(cas, { 'ledger.ts': VERIFIED_LEDGER_V2_TS })
+    const pkg2 = await putPackageDag(cas, {
+      name: 'verified-ledger-v2',
+      files: { 'index.js': utf8(VERIFIED_LEDGER_V2_TS) },
+      exports: { '.': 'index.js' },
+      builtins: [],
+    })
+    const buildDrv2 = await putDerivationNode(cas, {
+      format: 'chronolog-drv/v2',
+      profile: 'wasi-cas-v1',
+      fn: BUILD_ENGINE_REF,
+      inputs: [{ name: 'src', ref: srcTree2.ref }],
+      params: { entry: 'ledger.ts' },
+      limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1 },
+      verifiable: true,
+    })
+    const { extracted: ext2, certRef: certRef2 } = await buildProofCertBundle({
+      cas,
+      srcRef: srcTree2.ref,
+      entrySource: VERIFIED_LEDGER_V2_TS,
+      exportName: 'ledger',
+      leanExportBytes: ledgerExportV2,
+      theorems: ['Chronolog.Verified.ledger.noOverdraft'],
+    })
+    expect(ext2.contractRef).toBe(ext1.contractRef)
+    expect(certRef2).not.toBe(certRef1)
+
+    const reducersV2 = {
+      ...(initialReducers as Record<string, JsonValue>),
+      topics: {
+        ...((initialReducers as { topics: Record<string, JsonValue> }).topics),
+        ledger: { module: pkg2.ref, export: 'ledger', closedImports: true, derivation: buildDrv2.ref },
+      },
+    }
+    const bindingId2 = effectiveBindingIdentity(reducersV2, 'ledger')
+    const verifyDrv2 = await putDerivationNode(cas, {
+      format: 'chronolog-drv/v2',
+      profile: 'wasi-cas-v1',
+      fn: NANODA_VERIFIER_REF,
+      inputs: [
+        { name: 'cert', ref: certRef2 },
+        { name: 'src', ref: srcTree2.ref },
+      ],
+      params: {
+        entryPath: 'ledger.ts',
+        exportName: 'ledger',
+        contractHash: ext2.contractHash,
+        buildEngineRef: BUILD_ENGINE_REF,
+        bindingIdentity: bindingId2,
+        theorems: ['Chronolog.Verified.ledger.noOverdraft'],
+      },
+      limits: { maxMemoryBytes: DEFAULT_NANODA_MAX_MEMORY_BYTES, maxFuel: DEFAULT_NANODA_MAX_FUEL },
+      verifiable: true,
+    })
+    const evalRes2 = await evaluateDerivation({
+      drvRefOrHash: verifyDrv2.ref,
+      cas,
+      sandbox,
+      wasiRunners: { [NANODA_VERIFIER_REF]: runner },
     })
     sandbox.dispose()
+    const verifiedResult2 = decodeVerifyResultNode((await cas.get(evalRes2.outputHash, 'public'))!.bytes)
+    expect(verifiedResult2.verdict).toBe('proved')
+    expect(verifiedResult2.specRef).toBe(ext1.contractRef)
 
-    const claim = await signClaim({
+    // Verify verifyLeanCertificate refuses bogus non-Lean-export JSON with verdict: 'refuted'!
+    const bogusBundle = await buildProofCertBundle({
+      cas,
+      srcRef: srcTree1.ref,
+      entrySource: VERIFIED_LEDGER_TS,
+      exportName: 'ledger',
+      leanExportBytes: '{"fake":true,"sorryFree":true}',
+      theorems: ['Chronolog.Verified.ledger.noOverdraft'],
+    })
+    const bogusCheck = await verifyLeanCertificate({
+      cas,
+      certRef: bogusBundle.certRef,
+      srcRef: srcTree1.ref,
+      entryPath: 'ledger.ts',
+      exportName: 'ledger',
+      expectedContractHash: ext1.contractHash,
+      requiredTheorems: ['Chronolog.Verified.ledger.noOverdraft'],
+      precompiledKernel: precompiled,
+    })
+    expect(bogusCheck.result.verdict).toBe('refuted')
+
+    const claim1 = await signClaim({
       kind: 'verify',
-      drvRef: verifyDrv.ref,
-      outputRef: evalRes.outputRef,
-      runtime: 'nanoda-lean4/v1',
+      drvRef: verifyDrv1.ref,
+      outputRef: evalRes1.outputRef,
+      runtime: 'nanoda-lean4/0.4.33-wasi',
+    }, prover.identity.publicKey, prover.identity.privateKey)
+    const claim2 = await signClaim({
+      kind: 'verify',
+      drvRef: verifyDrv2.ref,
+      outputRef: evalRes2.outputRef,
+      runtime: 'nanoda-lean4/0.4.33-wasi',
     }, prover.identity.publicKey, prover.identity.privateKey)
 
-    const allNodes = await cas.collectSubgraph([pkg.hash, buildDrv.hash, verifyDrv.hash, evalRes.outputHash])
+    const allNodes = await cas.collectSubgraph([
+      pkg1.hash, buildDrv1.hash, verifyDrv1.hash, evalRes1.outputHash,
+      pkg2.hash, buildDrv2.hash, verifyDrv2.hash, evalRes2.outputHash,
+    ])
     const session = await createApplicationSession({
       device: admin,
       genesis: created.genesisBytes,
@@ -175,17 +451,16 @@ describe('Phase 4 — Proof-Carrying Lean / LemmaScript Pipeline & Static Precom
     })
     closes.push(() => session.close())
 
-    // Attach verification ref to ledger binding, then seal with constitutional governance: 'sealed'!
     const attach = await submitAndOutcome(session, [{
       topic: '$reducers',
       input: {
         topics: {
           ledger: {
-            module: pkg.ref,
+            module: pkg1.ref,
             export: 'ledger',
             closedImports: true,
-            derivation: buildDrv.ref,
-            verifications: { 'lean-no-overdraft': { drvRef: verifyDrv.ref, outputRef: evalRes.outputRef } },
+            derivation: buildDrv1.ref,
+            verifications: { 'lean-core': { drvRef: verifyDrv1.ref, outputRef: evalRes1.outputRef } },
           },
         },
       },
@@ -197,61 +472,72 @@ describe('Phase 4 — Proof-Carrying Lean / LemmaScript Pipeline & Static Precom
       input: {
         action: 'sealSpec',
         topic: 'ledger',
-        specId: 'lean-no-overdraft',
+        specId: 'lean-core',
         kind: 'lean-cert',
-        specRef: certRef,
+        specRef: ext1.contractRef,
         engineRef: NANODA_VERIFIER_REF,
         buildEngineRef: BUILD_ENGINE_REF,
-        obligations: ['Ledger.noOverdraft'],
+        obligations: ['Chronolog.Verified.ledger.noOverdraft'],
         requireVerifiable: true,
         governance: 'sealed',
         onRefuted: 'freeze',
         verifierKeys: [prover.identity.publicKey],
         threshold: 1,
-        attestations: [claim as unknown as JsonValue],
+        attestations: [claim1 as unknown as JsonValue],
       },
     }])
     expect(sealOk.outcome).toBe('accepted')
 
-    // Trying to change `export` to a different symbol while reusing the same module & proof MUST reject!
+    // 5. Genuine source revision v1 -> v2 with a fresh certificate for the SAME contract SUCCEEDS under the immutable seal!
+    const upgradeV2 = await submitAndOutcome(session, [{
+      topic: '$reducers',
+      input: {
+        topics: {
+          ledger: {
+            module: pkg2.ref,
+            export: 'ledger',
+            closedImports: true,
+            derivation: buildDrv2.ref,
+            verifications: { 'lean-core': { drvRef: verifyDrv2.ref, outputRef: evalRes2.outputRef } },
+          },
+        },
+        attestations: [claim2 as unknown as JsonValue],
+      },
+    }])
+    expect(upgradeV2.outcome).toBe('accepted')
+
+    // 6. Trying to change `export` to a different symbol while reusing the same module & proof MUST reject!
     const badExport = await submitAndOutcome(session, [{
       topic: '$reducers',
       input: {
         topics: {
           ledger: {
-            module: pkg.ref,
+            module: pkg2.ref,
             export: 'default',
             closedImports: true,
-            derivation: buildDrv.ref,
-            verifications: { 'lean-no-overdraft': { drvRef: verifyDrv.ref, outputRef: evalRes.outputRef } },
+            derivation: buildDrv2.ref,
+            verifications: { 'lean-core': { drvRef: verifyDrv2.ref, outputRef: evalRes2.outputRef } },
           },
         },
-        attestations: [claim as unknown as JsonValue],
+        attestations: [claim2 as unknown as JsonValue],
       },
     }])
     expect(badExport.outcome).toBe('rejected')
     expect(badExport.rejectionCode).toBe('seal:spec_binding_mismatch')
-  })
+  }, 90_000)
 
-  it('createWasiCasRunner supports static precompiled WebAssembly.Module injection (workerd) and enforces maxMemoryBytes', async () => {
-    // Minimal valid WASI module exporting 1 page (64 KiB) memory and `_start` calling `proc_exit(0)`.
-    // Wait: we test memory limit enforcement before `_start` runs!
+  it('createWasiCasRunner enforces maxMemoryBytes on static precompiled instrumented WebAssembly.Module', async () => {
     const minimalWasm = new Uint8Array([
       0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-      // type section: () -> ()
       0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
-      // function section: 1 func of type 0
       0x03, 0x02, 0x01, 0x00,
-      // memory section: min 2 pages (128 KiB)
       0x05, 0x03, 0x01, 0x00, 0x02,
-      // export section: "memory" (mem 0) and "_start" (func 0)
       0x07, 0x13, 0x02,
       0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
       0x06, 0x5f, 0x73, 0x74, 0x61, 0x72, 0x74, 0x00, 0x00,
-      // code section: empty body
       0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,
     ])
-    const precompiled = await WebAssembly.compile(minimalWasm)
+    const precompiled = await compileInstrumentedWasiModule(minimalWasm)
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const wasmHash = await cas.put(minimalWasm, [], 'public')
     const drv = await putDerivationNode(cas, {
@@ -260,7 +546,7 @@ describe('Phase 4 — Proof-Carrying Lean / LemmaScript Pipeline & Static Precom
       fn: `cas:sha256-${wasmHash}`,
       inputs: [],
       params: {},
-      limits: { maxMemoryBytes: 64 * 1024, maxFuel: 1000 }, // 64 KiB < 128 KiB exported memory!
+      limits: { maxMemoryBytes: 64 * 1024, maxFuel: 1000 },
       verifiable: true,
     })
 

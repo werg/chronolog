@@ -1,6 +1,3 @@
-import { readFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -50,11 +47,16 @@ export async function loadPinnedTlaTsDescriptor(): Promise<{
   readonly hashes: Readonly<Record<string, string>>
 }> {
   if (cachedDescriptor !== null) return cachedDescriptor
-  const req = createRequire(import.meta.url)
-  const root = dirname(req.resolve('tla-ts/package.json'))
+  const [fsMod, modMod, pathMod] = await Promise.all([
+    import('node:fs/promises'),
+    import('node:module'),
+    import('node:path'),
+  ])
+  const req = modMod.createRequire(import.meta.url)
+  const root = pathMod.dirname(req.resolve('tla-ts/package.json'))
   const hashes: Record<string, string> = {}
   for (const rel of TLA_TS_PINNED_FILES) {
-    const raw = new Uint8Array(await readFile(join(root, rel)))
+    const raw = new Uint8Array(await fsMod.readFile(pathMod.join(root, rel)))
     hashes[rel] = bytesToHex(sha256Sync(raw))
   }
   const bytes = utf8(canonicalJson({
@@ -328,6 +330,20 @@ export function jsonToTlaLiteral(value: JsonValue): string {
   }
   const obj = value as Readonly<Record<string, JsonValue>>
   const keys = Object.keys(obj).sort()
+  if (keys.length === 1 && keys[0] === '$tlaSet' && Array.isArray(obj.$tlaSet)) {
+    return `{${obj.$tlaSet.map(jsonToTlaLiteral).join(', ')}}`
+  }
+  if (keys.length === 1 && keys[0] === '$tlaFn' && Array.isArray(obj.$tlaFn)) {
+    const pairs = obj.$tlaFn as readonly [JsonValue, JsonValue][]
+    if (pairs.length === 0) return '[x \\in {} |-> 0]'
+    const dom = `{${pairs.map(([k]) => jsonToTlaLiteral(k)).join(', ')}}`
+    let expr = jsonToTlaLiteral(pairs[pairs.length - 1]![1])
+    for (let i = pairs.length - 2; i >= 0; i--) {
+      const [k, v] = pairs[i]!
+      expr = `IF x = ${jsonToTlaLiteral(k)} THEN ${jsonToTlaLiteral(v)} ELSE ${expr}`
+    }
+    return `[x \\in ${dom} |-> ${expr}]`
+  }
   if (keys.length === 0) return '[x \\in {} |-> 0]'
   return `[${keys.map(k => `${k} |-> ${jsonToTlaLiteral(obj[k]!)}`).join(', ')}]`
 }
@@ -447,6 +463,46 @@ export class TraceRecorder {
 }
 
 /**
+ * Parse checked `INVARIANT`/`INVARIANTS` and `PROPERTY`/`PROPERTIES` names from a TLC `.cfg` file
+ * (stripping `\*` line comments and `(* ... *)` block comments) so unchecked obligations can NEVER
+ * be reported as `'proved'`.
+ */
+export function parseTlaCfgCheckedObligations(cfgSource: string): {
+  readonly invariants: ReadonlySet<string>
+  readonly properties: ReadonlySet<string>
+} {
+  const withoutBlock = cfgSource.replace(/\(\*[\s\S]*?\*\)/gu, ' ')
+  const invariants = new Set<string>()
+  const properties = new Set<string>()
+  let section: 'none' | 'inv' | 'prop' = 'none'
+  const KEYWORDS = new Set([
+    'INIT', 'NEXT', 'SPECIFICATION', 'CONSTANT', 'CONSTANTS', 'INVARIANT', 'INVARIANTS',
+    'PROPERTY', 'PROPERTIES', 'CONSTRAINT', 'CONSTRAINTS', 'ACTION_CONSTRAINT',
+    'ACTION_CONSTRAINTS', 'SYMMETRY', 'VIEW', 'CHECK_DEADLOCK', 'ALIAS', 'POSTCONDITION',
+  ])
+  for (const rawLine of withoutBlock.split(/\r?\n/u)) {
+    const line = rawLine.replace(/\\\*.*$/u, '').trim()
+    if (line.length === 0) continue
+    const tokens = line.split(/\s+/u)
+    for (const tok of tokens) {
+      if (KEYWORDS.has(tok)) {
+        section = (tok === 'INVARIANT' || tok === 'INVARIANTS')
+          ? 'inv'
+          : (tok === 'PROPERTY' || tok === 'PROPERTIES')
+            ? 'prop'
+            : 'none'
+        continue
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(tok)) {
+        if (section === 'inv') invariants.add(tok)
+        else if (section === 'prop') properties.add(tok)
+      }
+    }
+  }
+  return { invariants, properties }
+}
+
+/**
  * Deterministic `WasiDerivationRunner` for `tla-ts` (`chronolog-drv/v2`).
  *
  * Expects inputs:
@@ -459,16 +515,16 @@ export class TraceRecorder {
  * - `configFile`: e.g. `'SnapshotTrust.cfg'` (for `'check'`)
  * - `maxStates`, `maxDepth`, `checkDeadlock`, `obligations`, `bindingIdentity`
  */
-export function createTlaTsDerivationRunner(): WasiDerivationRunner {
+export function createTlaTsDerivationRunner(options?: { readonly engineRef?: string }): WasiDerivationRunner {
   return async (
     drv: ChronologDerivationNode,
     inputs: Readonly<Record<string, string>>,
     cas: ContentAddressedStore,
     partition: CasPartition,
   ): Promise<string> => {
-    const desc = await loadPinnedTlaTsDescriptor()
-    if (drv.fn !== desc.ref) {
-      throw new Error(`TLA_TS_ENGINE_MISMATCH:expected=${desc.ref}:got=${drv.fn}`)
+    const expectedRef = options?.engineRef ?? (await loadPinnedTlaTsDescriptor()).ref
+    if (drv.fn !== expectedRef) {
+      throw new Error(`TLA_TS_ENGINE_MISMATCH:expected=${expectedRef}:got=${drv.fn}`)
     }
     const specInput = drv.inputs.find(i => i.name === 'spec')
     if (specInput === undefined) throw new Error('TLA_DRV_MISSING_SPEC_INPUT')
@@ -518,7 +574,9 @@ export function createTlaTsDerivationRunner(): WasiDerivationRunner {
       const maxStates = typeof params.maxStates === 'number' ? params.maxStates : 100_000
       const maxDepth = typeof params.maxDepth === 'number' ? params.maxDepth : 64
       const checkDeadlock = params.checkDeadlock !== false
+      const livenessCheck: 'default' | 'off' | 'final' = params.livenessCheck === 'off' || params.livenessCheck === 'final' ? params.livenessCheck : 'default'
       const configHash = bytesToHex(sha256Sync(utf8(files[configFile])))
+      const cfgObligations = parseTlaCfgCheckedObligations(files[configFile])
       const res = await runTlaCheck({
         source: files[mainModule],
         config: files[configFile],
@@ -526,22 +584,38 @@ export function createTlaTsDerivationRunner(): WasiDerivationRunner {
         maxStates,
         maxDepth,
         checkDeadlock,
-        livenessCheck: params.livenessCheck === 'off' || params.livenessCheck === 'final' ? params.livenessCheck : 'default',
+        livenessCheck,
       })
-      const declaredObligations = Array.isArray(params.obligations)
+      const explicitObligations = Array.isArray(params.obligations)
+      const declaredObligations = explicitObligations
         ? (params.obligations as unknown[]).filter((x): x is string => typeof x === 'string')
         : ['model']
-      const obligations: VerifyObligationResult[] = declaredObligations.map(name => ({
-        name,
-        status: res.verdict === 'proved'
-          ? 'proved'
-          : res.verdict === 'refuted' && (res.violationName === null || res.violationName === name)
-            ? 'failed'
-            : 'inconclusive',
-      }))
+      const isCheckedByCfg = (name: string): boolean => {
+        if (!explicitObligations && name === 'model') return true
+        if (cfgObligations.invariants.has(name)) return true
+        if (livenessCheck !== 'off' && cfgObligations.properties.has(name)) return true
+        return false
+      }
+      let hasUncheckedObligation = false
+      const obligations: VerifyObligationResult[] = declaredObligations.map(name => {
+        if (!isCheckedByCfg(name)) {
+          hasUncheckedObligation = true
+          return { name, status: 'inconclusive' }
+        }
+        return {
+          name,
+          status: res.verdict === 'proved'
+            ? 'proved'
+            : res.verdict === 'refuted' && (res.violationName === null || res.violationName === name)
+              ? 'failed'
+              : 'inconclusive',
+        }
+      })
+      const finalVerdict = res.verdict === 'proved' && hasUncheckedObligation ? 'inconclusive' : res.verdict
+      const finalReason = res.verdict === 'proved' && hasUncheckedObligation ? 'unchecked_obligation' : res.reason
       let counterexampleRef: string | null = null
       const targetSalted = targetInput !== undefined && isSaltedDerivationInput(targetInput)
-      if (!specSalted && !targetSalted && res.verdict === 'refuted' && res.trace.length > 0) {
+      if (!specSalted && !targetSalted && finalVerdict === 'refuted' && res.trace.length > 0) {
         const ce = await putBlobDag(cas, utf8(canonicalJson(res.trace)), partition)
         counterexampleRef = casRef(ce.hash)
       }
@@ -549,8 +623,8 @@ export function createTlaTsDerivationRunner(): WasiDerivationRunner {
         format: 'chronolog-verify-result/v1',
         engineRef: drv.fn,
         kind: 'tla-check',
-        verdict: res.verdict,
-        reason: res.reason,
+        verdict: finalVerdict,
+        reason: finalReason,
         bindingIdentity,
         targetRef: publicTargetRef,
         specRef: publicSpecRef,
@@ -559,6 +633,7 @@ export function createTlaTsDerivationRunner(): WasiDerivationRunner {
           configFile,
           configSha256: configHash,
           checkDeadlock,
+          livenessCheck,
           maxStates,
           maxDepth,
           distinctStates: res.distinctStates,

@@ -3299,7 +3299,7 @@ return { HEX32, CAS_REF, SUITE_X25519, SUITE_XWING, TREE_SUITE_X25519, TREE_SUIT
   },
   "chronolog/seals": {
     spec: "chronolog/seals",
-    ref: "cas:sha256-6b552353d97a0ddabdf53f079f11a54f3abc122d91d9e03295a5d4f913b72317",
+    ref: "cas:sha256-215f5b857ca86912ddf678c61ed77f01862920c4b37291cb91db7194705f37b7",
     imports: [],
     exports: ["monotonicSeals","privateSeals","default"],
     instantiate(__jet_rt, __jet_c) {
@@ -3418,7 +3418,7 @@ function applyPathSeal(reducers, paths, entry) { if ((__jet_c.p += 4880) > __jet
   return { ok: true };
  } finally { __jet_c.d--; } }
 
-function applySpecSeal(specs, entry, ctx) { if ((__jet_c.p += 14416) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function applySpecSeal(specs, entry, ctx) { if ((__jet_c.p += 30704) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (!entry || typeof entry !== 'object') return { ok: false, code: 'invalid_seal' };
   const topic = entry.topic;
   const specId = entry.specId;
@@ -3450,6 +3450,34 @@ function applySpecSeal(specs, entry, ctx) { if ((__jet_c.p += 14416) > __jet_c.n
     for (const ob of prev.obligations) { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); {
       if (!next.obligations.includes(ob)) return { ok: false, code: 'seal_cannot_weaken' };
     } }
+    if (prev.scope !== undefined) {
+      const ns = next.scope;
+      if (!ns || typeof ns !== 'object' || Array.isArray(ns)) return { ok: false, code: 'seal_cannot_weaken' };
+      if (prev.kind === 'prop-suite') {
+        if (Array.isArray(prev.scope.seeds)) {
+          if (!Array.isArray(ns.seeds)) return { ok: false, code: 'seal_cannot_weaken' };
+          const nSet = new Set(ns.seeds.map(x => { if ((__jet_c.p += 176) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (JSON.stringify(x)); } finally { __jet_c.d--; } }));
+          if (prev.scope.seeds.some(s => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!nSet.has(JSON.stringify(s))); } finally { __jet_c.d--; } })) return { ok: false, code: 'seal_cannot_weaken' };
+        }
+        if (typeof prev.scope.runsPerSeed === 'number' && (typeof ns.runsPerSeed !== 'number' || ns.runsPerSeed < prev.scope.runsPerSeed)) return { ok: false, code: 'seal_cannot_weaken' };
+        if (typeof prev.scope.maxSteps === 'number' && (typeof ns.maxSteps !== 'number' || ns.maxSteps < prev.scope.maxSteps)) return { ok: false, code: 'seal_cannot_weaken' };
+        if (typeof prev.scope.exportName === 'string' && ns.exportName !== prev.scope.exportName) return { ok: false, code: 'seal_cannot_weaken' };
+      } else if (prev.kind === 'tla-check') {
+        if (typeof prev.scope.configSha256 === 'string' && ns.configSha256 !== prev.scope.configSha256) return { ok: false, code: 'seal_cannot_weaken' };
+        if (typeof prev.scope.mainModule === 'string' && ns.mainModule !== prev.scope.mainModule) return { ok: false, code: 'seal_cannot_weaken' };
+        if (prev.scope.checkDeadlock === true && ns.checkDeadlock !== true) return { ok: false, code: 'seal_cannot_weaken' };
+        if (typeof prev.scope.livenessCheck === 'string' && prev.scope.livenessCheck !== 'off' && (typeof ns.livenessCheck !== 'string' || ns.livenessCheck === 'off')) return { ok: false, code: 'seal_cannot_weaken' };
+      } else if (prev.kind === 'lean-cert') {
+        if (typeof prev.scope.contractHash === 'string' && ns.contractHash !== prev.scope.contractHash) return { ok: false, code: 'seal_cannot_weaken' };
+        if (typeof prev.scope.exportName === 'string' && ns.exportName !== prev.scope.exportName) return { ok: false, code: 'seal_cannot_weaken' };
+        if (typeof prev.scope.translatorRef === 'string' && ns.translatorRef !== prev.scope.translatorRef) return { ok: false, code: 'seal_cannot_weaken' };
+        if (Array.isArray(prev.scope.axioms)) {
+          if (!Array.isArray(ns.axioms)) return { ok: false, code: 'seal_cannot_weaken' };
+          const pSet = new Set(prev.scope.axioms.map(x => { if ((__jet_c.p += 176) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (JSON.stringify(x)); } finally { __jet_c.d--; } }));
+          if (ns.axioms.some(a => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!pSet.has(JSON.stringify(a))); } finally { __jet_c.d--; } })) return { ok: false, code: 'seal_cannot_weaken' };
+        }
+      }
+    }
     if (prev.engineRef !== next.engineRef) {
       if (prev.governance === 'sealed') return { ok: false, code: 'seal_cannot_weaken' };
       const builders = ctx.topic('$builders');
@@ -4052,7 +4080,7 @@ return { verifiedMounts };
   },
   "chronolog/builders": {
     spec: "chronolog/builders",
-    ref: "cas:sha256-6d5003f88c8d5f34c0b9572c39328ef1f6dcd2bac236acbb1ac3cc534d5c4a5f",
+    ref: "cas:sha256-5d40d5565c1621dc1828b14c2aca0912d37611f55714d36aedee439d9a614101",
     imports: ["chronolog:crypto","chronolog:cas"],
     exports: ["attestedBuilders","attestedReducers"],
     instantiate(__jet_rt, __jet_c) {
@@ -4452,8 +4480,24 @@ function liftVerdict(next, events, c, why, tx) { if ((__jet_c.p += 656) > __jet_
   for (const s of (Array.isArray(c.sanctioned) ? c.sanctioned : [])) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); lift(next, events, s.signer, c.id, why, tx); }
  } finally { __jet_c.d--; } }
 
+/** Collect active (drvRef, outputRef) pairs referenced by $reducers.topics[*].verifications so eviction never drops an active refutation. */
+function activeVerificationKeys(ctx) { if ((__jet_c.p += 1808) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const keys = new Set();
+  const reducers = ctx.topic('$reducers');
+  if (!reducers || typeof reducers !== 'object' || !reducers.topics || typeof reducers.topics !== 'object') return keys;
+  for (const binding of Object.values(reducers.topics)) { if ((__jet_c.p += 1232) > __jet_c.next) __jet_c.tick(); {
+    if (!binding || typeof binding !== 'object' || !binding.verifications || typeof binding.verifications !== 'object') continue;
+    for (const vref of Object.values(binding.verifications)) { if ((__jet_c.p += 1456) > __jet_c.next) __jet_c.tick(); {
+      if (vref && typeof vref === 'object' && typeof vref.drvRef === 'string' && typeof vref.outputRef === 'string') {
+        keys.add(vref.drvRef + '\0' + vref.outputRef);
+      }
+    } }
+  } }
+  return keys;
+ } finally { __jet_c.d--; } }
+
 /** Resolve a challenge once one output reaches the quorum; sanction every party that disagrees. */
-function tryResolve(next, events, id, tx) { if ((__jet_c.p += 10864) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function tryResolve(next, events, id, tx, ctx) { if ((__jet_c.p += 11088) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const c = next.challenges[id];
   const tally = {};
   for (const out of Object.values(c.votes)) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); tally[out] = (tally[out] || 0) + 1; }
@@ -4479,12 +4523,17 @@ function tryResolve(next, events, id, tx) { if ((__jet_c.p += 10864) > __jet_c.n
   next.challenges = { ...next.challenges, [id]: done };
   for (const s of sanctioned) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); sanction(next, events, s.signer, s.reason, done, tx); }
   events.push({ topic: '$builders.resolved', payload: { challenge: id, status: done.status, output: resolved } });
-  // Bound retained history: drop the oldest resolved challenges.
-  const resolvedIds = Object.keys(next.challenges).filter(k => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (next.challenges[k].status !== 'open'); } finally { __jet_c.d--; } })
-    .sort((a, b) => { if ((__jet_c.p += 944) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (next.challenges[a].resolvedAtMs - next.challenges[b].resolvedAtMs || (a < b ? -1 : 1)); } finally { __jet_c.d--; } });
-  if (resolvedIds.length > MAX_RESOLVED) {
+  // Bound retained history: drop the oldest resolved challenges, NEVER evicting active refutations!
+  const pinnedActive = activeVerificationKeys(ctx);
+  const evictableIds = Object.keys(next.challenges).filter(k => { if ((__jet_c.p += 1808) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    const ch = next.challenges[k];
+    if (ch.status === 'open') return false;
+    if ((ch.status === 'claim-refuted' || ch.status === 'both-refuted') && pinnedActive.has(ch.drvRef + '\0' + ch.claimedOutput)) return false;
+    return true;
+   } finally { __jet_c.d--; } }).sort((a, b) => { if ((__jet_c.p += 944) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (next.challenges[a].resolvedAtMs - next.challenges[b].resolvedAtMs || (a < b ? -1 : 1)); } finally { __jet_c.d--; } });
+  if (evictableIds.length > MAX_RESOLVED) {
     const keep = { ...next.challenges };
-    for (const k of resolvedIds.slice(0, resolvedIds.length - MAX_RESOLVED)) { if ((__jet_c.p += 176) > __jet_c.next) __jet_c.tick(); delete keep[k]; }
+    for (const k of evictableIds.slice(0, evictableIds.length - MAX_RESOLVED)) { if ((__jet_c.p += 176) > __jet_c.next) __jet_c.tick(); delete keep[k]; }
     next.challenges = keep;
   }
  } finally { __jet_c.d--; } }
@@ -4517,7 +4566,7 @@ function challenge(cur, input, tx, ctx) { if ((__jet_c.p += 11856) > __jet_c.nex
   };
  } finally { __jet_c.d--; } }
 
-function attest(cur, input, tx, ctx) { if ((__jet_c.p += 7760) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function attest(cur, input, tx, ctx) { if ((__jet_c.p += 7792) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
   const id = input.challenge;
   if (typeof id !== 'string' || !Object.prototype.hasOwnProperty.call(cur.challenges, id)) return { ok: false, code: 'challenge_not_found' };
@@ -4542,7 +4591,7 @@ function attest(cur, input, tx, ctx) { if ((__jet_c.p += 7760) > __jet_c.next) _
   if (added === 0) return { ok: false, code: 'no_new_votes' };
   const next = { ...cur, challenges: { ...cur.challenges, [id]: { ...c, votes, runtimes: runtimes.sort() } } };
   const events = [{ topic: '$builders.attested', payload: { challenge: id, votes: Object.keys(votes).length } }];
-  tryResolve(next, events, id, tx);
+  tryResolve(next, events, id, tx, ctx);
   return { ok: true, state: next, events };
  } finally { __jet_c.d--; } }
 
@@ -4552,7 +4601,7 @@ function attest(cur, input, tx, ctx) { if ((__jet_c.p += 7760) > __jet_c.next) _
  * before. An identical re-challenge is rejected. The new round needs its own quorum; when it
  * settles, the previous round's sanctions are lifted and the new ones applied.
  */
-function reopen(cur, input, tx, ctx) { if ((__jet_c.p += 16208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function reopen(cur, input, tx, ctx) { if ((__jet_c.p += 16240) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
   const id = input.challenge;
   if (typeof id !== 'string' || !Object.prototype.hasOwnProperty.call(cur.challenges, id)) return { ok: false, code: 'challenge_not_found' };
@@ -4591,7 +4640,7 @@ function reopen(cur, input, tx, ctx) { if ((__jet_c.p += 16208) > __jet_c.next) 
   delete reopened.fault;
   const next = { ...cur, challenges: { ...cur.challenges, [id]: reopened } };
   const events = [{ topic: '$builders.reopened', payload: { challenge: id, round: rounds.length + 1, by: tx.author } }];
-  tryResolve(next, events, id, tx);
+  tryResolve(next, events, id, tx, ctx);
   return { ok: true, state: next, events };
  } finally { __jet_c.d--; } }
 
@@ -4676,6 +4725,26 @@ function isSealedEngineRef(ctx, fnRef) { if ((__jet_c.p += 1616) > __jet_c.next)
   return false;
  } finally { __jet_c.d--; } }
 
+function sealedEngineForChallenge(ctx, c) { if ((__jet_c.p += 2896) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const seals = ctx.topic('$seals');
+  const reducers = ctx.topic('$reducers');
+  if (!seals || typeof seals !== 'object' || !seals.specs || typeof seals.specs !== 'object') return null;
+  if (!reducers || typeof reducers !== 'object' || !reducers.topics || typeof reducers.topics !== 'object') return null;
+  for (const [topic, topicSpecs] of Object.entries(seals.specs)) { if ((__jet_c.p += 1936) > __jet_c.next) __jet_c.tick(); {
+    if (!topicSpecs || typeof topicSpecs !== 'object') continue;
+    const binding = reducers.topics[topic];
+    if (!binding || typeof binding !== 'object' || !binding.verifications || typeof binding.verifications !== 'object') continue;
+    for (const [specId, spec] of Object.entries(topicSpecs)) { if ((__jet_c.p += 2384) > __jet_c.next) __jet_c.tick(); {
+      if (!spec || typeof spec !== 'object' || spec.governance !== 'sealed') continue;
+      const vref = binding.verifications[specId];
+      if (vref && typeof vref === 'object' && vref.drvRef === c.drvRef && vref.outputRef === c.claimedOutput) {
+        return typeof spec.engineRef === 'string' ? spec.engineRef : null;
+      }
+    } }
+  } }
+  return null;
+ } finally { __jet_c.d--; } }
+
 function fault(cur, input, tx, ctx) { if ((__jet_c.p += 9936) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (typeof input.fn !== 'string' || !CAS_REF.test(input.fn)) return { ok: false, code: 'invalid_fault_fn' };
   const ids = Array.isArray(input.challenges) ? input.challenges : [];
@@ -4687,13 +4756,26 @@ function fault(cur, input, tx, ctx) { if ((__jet_c.p += 9936) > __jet_c.next) __
   if (Object.keys(cur.faults).length >= MAX_FAULTS && !Object.prototype.hasOwnProperty.call(cur.faults, input.fn)) return { ok: false, code: 'fault_limit' };
   const next = { ...cur, challenges: { ...cur.challenges } };
   const events = [];
-  for (const id of ids) { if ((__jet_c.p += 3120) > __jet_c.next) __jet_c.tick(); {
+  for (const id of ids) { if ((__jet_c.p += 7056) > __jet_c.next) __jet_c.tick(); {
     if (typeof id !== 'string' || !Object.prototype.hasOwnProperty.call(next.challenges, id)) return { ok: false, code: 'challenge_not_found' };
     const c = next.challenges[id];
     if (c.status === 'open') return { ok: false, code: 'challenge_open' };
     if (c.status === 'faulted') continue;
+    const requiredEngine = sealedEngineForChallenge(ctx, c);
+    if (requiredEngine !== null && requiredEngine !== input.fn) {
+      return { ok: false, code: 'fault_engine_mismatch' };
+    }
     liftVerdict(next, events, c, 'fault', tx);
-    next.challenges[id] = { ...c, status: 'faulted', fault: input.fn, faultedAtMs: tx.authorTimestampMs, sanctioned: [] };
+    const prevRounds = Array.isArray(c.rounds) ? c.rounds : [];
+    const archivedRound = {
+      votes: c.votes, runtimes: Array.isArray(c.runtimes) ? c.runtimes : [], status: c.status,
+      resolvedOutput: c.resolvedOutput === undefined ? null : c.resolvedOutput,
+      sanctioned: Array.isArray(c.sanctioned) ? c.sanctioned : [], closedAtMs: tx.authorTimestampMs,
+    };
+    next.challenges[id] = {
+      ...c, status: 'faulted', fault: input.fn, faultedAtMs: tx.authorTimestampMs,
+      sanctioned: [], rounds: prevRounds.concat([archivedRound]),
+    };
   } }
   const prior = Object.prototype.hasOwnProperty.call(cur.faults, input.fn) ? cur.faults[input.fn].challenges : [];
   next.faults = { ...cur.faults, [input.fn]: {
