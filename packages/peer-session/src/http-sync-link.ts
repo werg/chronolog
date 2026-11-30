@@ -186,7 +186,6 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
       const { onReceive, flush } = stageHttpSyncFacts(session, scope)
       const result = await client.reconcile(SCOPES[scope], {
         ids, signal, getFacts: getFacts(scope), onReceive, flush,
-        ...(scope === 'public' ? { getCasNodes: hashes => session.exportCasNodes(hashes, false) } : {}),
         ...(optimisticPush.length > 0 ? { optimisticPush } : {}),
         ...(settled.length > 0 ? { settled } : {}),
         ...(covered.size > 0 ? { covered } : {}),
