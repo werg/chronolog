@@ -501,6 +501,11 @@ export interface HttpSyncLocalFacts {
    */
   readonly settled?: Iterable<string>
   /**
+   * Ids this side counts as held for good without holding them (the ops a settled adopted frontier
+   * covers): compared as held, never offered, never asked for.
+   */
+  readonly covered?: Iterable<string>
+  /**
    * Called before the call returns (also when it fails) when `onReceive` only staged what it
    * accepted: store it now (one merge per call, or per bounded chunk) and return the staged ids
    * that were not stored after all. Any such id fails `converged`.
@@ -637,16 +642,19 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
     const refused = refusedByScope[scope], unavailable = unavailableByScope[scope]
     const settled = new Set<string>()
     for (const id of local.settled ?? []) if (!local.ids.has(id)) settled.add(id)
+    const covered = new Set<string>()
+    for (const id of local.covered ?? []) if (!local.ids.has(id) && !settled.has(id)) covered.add(id)
     let ids = local.ids
-    const nameOnly = (id: string): boolean => (unavailable.has(id) || settled.has(id)) && !local.ids.has(id)
+    const nameOnly = (id: string): boolean => (unavailable.has(id) || settled.has(id) || covered.has(id)) && !local.ids.has(id)
     const rebuild = (): void => {
       const view = new FactIdSet()
       for (const id of local.ids.ids('')) if (!refused.has(id)) view.add(id)
       for (const id of unavailable) view.add(id)
       for (const id of settled) view.add(id)
+      for (const id of covered) view.add(id)
       ids = view
     }
-    if (unavailable.size > 0 || settled.size > 0 || [...refused.keys()].some(id => local.ids.has(id))) rebuild()
+    if (unavailable.size > 0 || settled.size > 0 || covered.size > 0 || [...refused.keys()].some(id => local.ids.has(id))) rebuild()
     // Settled ids are asked for once by id; those the server cannot serve come back `unavailable`.
     for (const id of settled) if (!unavailable.has(id)) wantQueue.add(id)
     for (const id of local.optimisticPush ?? []) if (ids.has(id) && !nameOnly(id)) pushQueue.add(id)

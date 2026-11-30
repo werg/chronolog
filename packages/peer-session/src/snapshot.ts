@@ -22,6 +22,8 @@
  */
 import {
   computeIncludedSetDigest,
+  decodeRecord,
+  encodeRecord,
   evaluateAdmission,
   evidenceDigest,
   type AdmissionCheckpointPayload,
@@ -29,7 +31,7 @@ import {
   type AdmissionEvidence,
   type SigningIdentity,
 } from '@chronolog/authority'
-import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
+import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, putCoverage, readCoverageIds, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
 import type { ComputationResult } from '@chronolog/protocol'
 import type { DerivationTrust } from './derivation-trust.js'
 import { parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
@@ -65,6 +67,12 @@ export interface SessionSnapshotsOptions {
    * (`v2/<logId>/pending-snapshot`). Reopening rechecks the original signer and current policy.
    */
   readonly pendingBundleKey: string
+  /**
+   * Store key of the adopted frontier's record (`v2/<logId>/adopted-base`): its coverage (a
+   * `chronolog-coverage/v1` ref), state root and state-base verification, written with the local
+   * cache so a reopened snapshot-booted replica keeps both.
+   */
+  readonly adoptedBaseKey: string
   readonly facts: FactStore
   readonly content: SessionContent
   readonly kernel: () => TopicKernel
@@ -168,6 +176,8 @@ interface PendingBundle {
 }
 
 /** Store key (under `v2/<logId>/`) of the bundle a provisional state rests on. */
+/** The adopted frontier's coverage and state base, persisted with the local cache. */
+export const ADOPTED_BASE_KEY = 'adopted-base'
 export const PENDING_SNAPSHOT_KEY = 'pending-snapshot'
 
 /**
@@ -219,6 +229,8 @@ export function attestingEvidence(
   return null
 }
 
+const EMPTY: ReadonlySet<string> = new Set()
+
 export class SessionSnapshots {
   readonly #o: SessionSnapshotsOptions
   /** Bundles to adopt (host-cached, peer-supplied, re-staged), in arrival order; opened when the key is held. */
@@ -251,6 +263,14 @@ export class SessionSnapshots {
   #replayBase: { readonly computation: ComputationResult; readonly verification: ReplayCheckpointBase['verification'] | null } | null = null
   /** An adopted, settled frontier without a derivation: the base for history-free checkpoints. */
   #stateBase: ReplayStateBase | null = null
+  /**
+   * The adopted frontier's coverage: its op ids, stored as a `chronolog-coverage/v1` blob. Valid
+   * while the main kernel still rests on that frontier (checked by its adopted op count).
+   */
+  #coverage: { readonly ref: string; readonly ids: ReadonlySet<string>; readonly stateRoot: string } | null = null
+  /** The persisted state base, waiting for the local cache restore (`beforeMaterialize`). */
+  #pendingStateBase: { readonly stateRoot: string; readonly verification: ReplayStateBase['verification'] } | null = null
+  #coverageMemo: { readonly kernel: TopicKernel; readonly restores: number; readonly valid: boolean } | null = null
   /** State at the latest verified checkpoint (computed once per checkpoint, for export). */
   #attested: { readonly key: string; readonly cache: KernelMaterializedCache; readonly roots: ReadonlySet<string>; readonly partitions: SnapshotBundleHeader['partitions']; readonly derivation: ComputationResult } | null = null
 
@@ -276,6 +296,54 @@ export class SessionSnapshots {
   get excludedFrontierOps(): readonly string[] { return this.#excludedFrontier === null ? [] : [...this.#excludedFrontier].sort() }
   /** Record (or clear, with an empty list) frontier ops the admission decision excludes. */
   markExcludedFrontier(opIds: readonly string[]): void { this.#excludedFrontier = opIds.length === 0 ? null : new Set(opIds) }
+  /**
+   * The adopted frontier's coverage ref (`chronolog-coverage/v1`, read with `readCoverageIds`),
+   * while the main kernel rests on it; null otherwise. Survives a reopen.
+   */
+  get adoptedCoverageRef(): string | null { return this.#coverageValid() ? this.#coverage!.ref : null }
+
+  /**
+   * Op ids the adopted frontier covers, once it is settled (verified): sync counts them as held,
+   * never asking for their history. Empty while provisional or trusted (their audit needs it).
+   */
+  coveredOps(): ReadonlySet<string> {
+    if (this.#provisional !== null || this.#trusted !== null || this.#o.controlProvisional() || this.#o.controlTrusted()) return EMPTY
+    return this.#coverageValid() ? this.#coverage!.ids : EMPTY
+  }
+
+  #coverageValid(): boolean {
+    const coverage = this.#coverage
+    if (coverage === null) return false
+    const kernel = this.#o.kernel()
+    const memo = this.#coverageMemo
+    if (memo !== null && memo.kernel === kernel && memo.restores === kernel.cacheRestores) return memo.valid
+    const adopted = kernel.adoptedFrontierOpIds()
+    const valid = adopted.length === coverage.ids.size && adopted.every(id => coverage.ids.has(id))
+    this.#coverageMemo = { kernel, restores: kernel.cacheRestores, valid }
+    return valid
+  }
+
+  async #storeCoverage(ids: readonly string[], stateRoot: string): Promise<void> {
+    const ref = await putCoverage(this.#o.cas, ids, this.#o.privateLog && !this.#o.blindHostMode ? 'private' : 'public')
+    this.#coverage = { ref, ids: new Set(ids), stateRoot }
+    this.#coverageMemo = null
+  }
+
+  /** Load the persisted adopted-frontier record (coverage and state base). */
+  async hydrateAdoptedBase(bytes: Uint8Array): Promise<void> {
+    try {
+      const record = decodeRecord<{ readonly coverage: string; readonly stateRoot: string; readonly verification: ReplayStateBase['verification'] | null }>(bytes)
+      if (typeof record?.coverage !== 'string' || typeof record.stateRoot !== 'string') return
+      const ids = await readCoverageIds(this.#o.cas, record.coverage)
+      this.#coverage = { ref: record.coverage, ids: new Set(ids), stateRoot: record.stateRoot }
+      this.#coverageMemo = null
+      this.#pendingStateBase = record.verification === null || record.verification === undefined ? null : { stateRoot: record.stateRoot, verification: record.verification }
+    } catch { /* a missing or corrupt record: no coverage, no state base */ }
+  }
+
+  /** CAS roots the adopted frontier's coverage keeps alive. */
+  get coverageRoots(): readonly string[] { return this.#coverage === null ? [] : [parseCasRef(this.#coverage.ref)] }
+
   /** True when the persisted local cache's frontier covers `opId` (a reopen restores it without the op). */
   persistedFrontierHas(opId: string): boolean { return this.#persistedFrontier.has(opId) }
   /** Audit provenance is retained even while its state is provisional. */
@@ -450,8 +518,12 @@ export class SessionSnapshots {
     this.#replayBase = computation === null ? null : {
       computation, verification: trust === 'provisional' ? null : trust === 'trusted' ? 'administrator-trusted' : 'admitted',
     }
-    this.#stateBase = computation !== null || trust === 'provisional' ? null
-      : { cache, verification: trust === 'trusted' ? 'administrator-trusted' : 'admitted' }
+    // The state base is the kernel's adopted frontier (any bundle suffix folded into it), the same
+    // cache a reopen recovers from fold checkpoint 0.
+    const frontierCache = computation !== null || trust === 'provisional' ? null : await this.#o.kernel().adoptedFrontierCache()
+    this.#stateBase = frontierCache === null ? null
+      : { cache: frontierCache, verification: trust === 'trusted' ? 'administrator-trusted' : 'admitted' }
+    await this.#storeCoverage(this.#o.kernel().adoptedFrontierOpIds(), cache.stateRoot)
     this.#cacheHits++
     const frontier: Provisional = {
       sealer: header?.sealer ?? this.#o.identity.publicKey,
@@ -520,6 +592,7 @@ export class SessionSnapshots {
     this.#provisional = null
     this.#trusted = null
     if (this.#replayBase !== null) this.#replayBase = { ...this.#replayBase, verification: 'admitted' }
+    if (this.#stateBase !== null) this.#stateBase = { ...this.#stateBase, verification: 'admitted' }
     this.#storedBundle.save(null)
     return true
   }
@@ -580,6 +653,13 @@ export class SessionSnapshots {
       await this.#o.upgradeKernelForSqlite(cached.topics.$reducers)
       if (await this.#o.kernel().restoreMaterializedCache(cached, eligible, archive ?? undefined)) {
         this.#cacheHits++
+        // A snapshot-booted replica regains its state base from fold checkpoint 0.
+        const pendingBase = this.#pendingStateBase
+        this.#pendingStateBase = null
+        if (pendingBase !== null && this.#replayBase === null && this.#coverageValid()) {
+          const base = await this.#o.kernel().adoptedFrontierCache()
+          if (base !== null && base.stateRoot === pendingBase.stateRoot) this.#stateBase = { cache: base, verification: pendingBase.verification }
+        }
         // The stored cache already describes this revision; do not rewrite it unless it changes.
         this.#lastPersistedDigest = this.#o.kernel().revision('local').digest
       }
@@ -703,8 +783,10 @@ export class SessionSnapshots {
         sealer: this.#o.identity,
       })
       // The heads let the next warm open hold the envelopes this cache folded from their keys alone.
+      const coverage = this.#coverageValid() ? this.#coverage : null
       await writeBytesMany(this.#o.store, [
         { key: this.#o.cacheKey, value: bytes },
+        ...(coverage === null ? [] : [{ key: this.#o.adoptedBaseKey, value: encodeRecord({ coverage: coverage.ref, stateRoot: coverage.stateRoot, verification: this.#stateBase?.verification ?? null }) }]),
         ...(this.#o.privateLog ? [{ key: this.#o.headsKey, value: this.#o.facts.factHeads() }] : []),
       ], { durability: 'relaxed' })
       this.#o.facts.trust(cache.orderOpIds)

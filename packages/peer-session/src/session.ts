@@ -57,7 +57,7 @@ import { SessionBranches } from './session-branches.js'
 import { ApplicationContent } from './content.js'
 import type { ApplicationDevice } from './device.js'
 import { describeApplication, type ApplicationDefinition } from './definition.js'
-import type { FactIdSet } from './reconcile.js'
+import { FactIdSet } from './reconcile.js'
 import { standardModuleHashes, standardModulesDigest } from './standard-modules.js'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
 import type { KeysPolicy } from './genesis.js'
@@ -76,7 +76,7 @@ import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
 import { SessionContent } from './session-content.js'
 import { DerivationTrust, type VerificationMode } from './derivation-trust.js'
-import { PENDING_SNAPSHOT_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection } from './snapshot.js'
+import { ADOPTED_BASE_KEY, PENDING_SNAPSHOT_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection } from './snapshot.js'
 import { CONTROL_CACHE_KEY, ControlSnapshots, PENDING_CONTROL_SNAPSHOT_KEY, type ControlSnapshotState } from './control-snapshot.js'
 import { readStoreKeysOrEntries, StoreChangeFeed, syncStoreChanges, type StoredItem } from './store-sync.js'
 import { ReplicaKernels } from './replica-kernels.js'
@@ -221,6 +221,8 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
  */
 const SIGNAL_POLICY_CACHE_MS = 30_000
 const SIGNAL_POLICY_CACHE_AUTHORS = 512
+
+const EMPTY_IDS: ReadonlySet<string> = new Set()
 
 export class ApplicationSession<D extends ApplicationDefinition = ApplicationDefinition> {
   readonly applicationId: string
@@ -471,6 +473,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       cacheKey: `${this.#prefix}/materialized-cache`,
       headsKey: `${this.#prefix}/${FACT_HEADS_KEY}`,
       pendingBundleKey: `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`,
+      adoptedBaseKey: `${this.#prefix}/${ADOPTED_BASE_KEY}`,
       facts: this.#facts,
       content: this.#casApi,
       kernel: () => this.#kernel,
@@ -506,7 +509,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       derivations: this.derivations,
     })
     if (options.materializedSnapshot !== undefined) this.#snapshots.stageBytes(options.materializedSnapshot)
-    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`, `${this.#prefix}/${CONTROL_CACHE_KEY}`])
+    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`, `${this.#prefix}/${CONTROL_CACHE_KEY}`, `${this.#prefix}/${ADOPTED_BASE_KEY}`])
 
     this.branches = new SessionBranches({
       logId: this.logId,
@@ -1076,6 +1079,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (rest === PENDING_SNAPSHOT_KEY) { this.#snapshots.restagePendingBundle(entry.value); return false }
     if (rest === PENDING_CONTROL_SNAPSHOT_KEY) { this.#controlSnapshots.restagePendingBundle(entry.value); return false }
     if (rest === CONTROL_CACHE_KEY) { await this.#controlSnapshots.hydrateOwn(entry.value); return false }
+    if (rest === ADOPTED_BASE_KEY) { await this.#snapshots.hydrateAdoptedBase(entry.value); return false }
     if (this.#admission.hydrate(rest, entry.value)) return this.#admission.pinnedFrontier !== null
     return this.#facts.ingestStoreEntry(rest, entry.value, source)
   }
@@ -1199,6 +1203,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   async #collectNow(options: { readonly spareRecent?: boolean } = {}): Promise<{ readonly kept: number; readonly deleted: number }> {
     const roots = new Set<string>([...standardModuleHashes(), ...this.#facts.packHashes])
     for (const root of this.#kernels.gcRoots()) roots.add(root)
+    for (const root of this.#snapshots.coverageRoots) roots.add(root)
     for (const base of [this.#snapshots.replayBase, this.#controlSnapshots.replayBase]) {
       if (base !== null) { roots.add(parseCasRef(base.drvRef)); roots.add(parseCasRef(base.outputRef)) }
     }
@@ -2312,6 +2317,50 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (scope !== 'private') return []
     const held = this.#facts.ids('private')
     return this.#snapshots.coveredEnvelopeDigests.filter(id => !held.has(id))
+  }
+
+  /**
+   * The adopted snapshot frontier's coverage ref (`chronolog-coverage/v1`; read it with
+   * `readCoverageIds(session.cas, ref)`), while the state rests on that frontier. Null otherwise.
+   * It survives a reopen.
+   */
+  get adoptedCoverageRef(): string | null { return this.#snapshots.adoptedCoverageRef }
+
+  /**
+   * Fact ids of `scope` a settled adopted frontier covers and this replica does not hold. Sync
+   * links count them as held and never ask for them: the state already includes them. Public
+   * scope only (op ids): the main kernel's frontier, or on a private log the control kernel's.
+   */
+  coveredFactIds(scope: FactScope): ReadonlySet<string> {
+    if (scope !== 'public') return EMPTY_IDS
+    if (!this.genesis.privateLog || this.#blindHostMode) return this.#snapshots.coveredOps()
+    const control = this.#kernels.control
+    if (control === null || !control.hasAdoptedFrontier || this.#controlSnapshots.provisional || this.#controlSnapshots.trusted) return EMPTY_IDS
+    const memo = this.#controlCoveredMemo
+    if (memo !== null && memo.kernel === control && memo.restores === control.cacheRestores) return memo.ids
+    const ids = new Set(control.adoptedFrontierOpIds())
+    this.#controlCoveredMemo = { kernel: control, restores: control.cacheRestores, ids }
+    return ids
+  }
+
+  #controlCoveredMemo: { readonly kernel: TopicKernel; readonly restores: number; readonly ids: ReadonlySet<string> } | null = null
+  #syncView: { readonly scope: FactScope; readonly base: FactIdSet; readonly size: number; readonly covered: ReadonlySet<string>; readonly view: FactIdSet } | null = null
+
+  /**
+   * The ids a peer reconciliation compares: held facts plus the ones a settled adopted frontier
+   * covers (`coveredFactIds`), so peers never send this replica history its state already has.
+   */
+  syncFactIds(scope: FactScope): FactIdSet {
+    const base = this.#facts.ids(scope)
+    const covered = this.coveredFactIds(scope)
+    if (covered.size === 0) return base
+    const memo = this.#syncView
+    if (memo !== null && memo.scope === scope && memo.base === base && memo.size === base.size && memo.covered === covered) return memo.view
+    const view = new FactIdSet()
+    for (const id of base.ids('')) view.add(id)
+    for (const id of covered) view.add(id)
+    this.#syncView = { scope, base, size: base.size, covered, view }
+    return view
   }
 
   /** Raw facts for the given ids of one scope (unknown ids are skipped). */
