@@ -159,8 +159,6 @@ export {
   gitTreeHashFromFiles,
   encodeGitCommitPayload,
   computeGitCommitSha1,
-  putSourceTreeToCas,
-  readSourceTreeFromCas,
   type BytesStore,
   type CasPartition,
   type PutPackageInput,
@@ -170,11 +168,6 @@ export {
   type GitFileMode,
   type GitSpecialFileMode,
   type GitIdentity,
-  type SourceFileEntry,
-  type SourceCommitRecord,
-  type SourcePublishedProvenance,
-  type SourceMirrorConfig,
-  type SourceTopicState,
   type GitCommitHashInput,
 } from '@chronolog/records'
 export {

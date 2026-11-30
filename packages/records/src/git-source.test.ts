@@ -4,14 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { MemoryBytesStore } from './bytes-store.js'
-import { ContentAddressedStore } from './cas.js'
 import {
   computeGitCommitSha1,
   gitBlobHash,
   gitTreeHashFromFiles,
-  putSourceTreeToCas,
-  readSourceTreeFromCas,
   sha1Hex,
 } from './git-source.js'
 
@@ -114,13 +110,6 @@ describe('git-source canonical Git SHA-1 compatibility', () => {
       })
       expect(computedMerge).toBe(realMerge)
 
-      // Round-trip through Chronolog CAS (chronolog-tree/v1 + chronolog-blob/v1)
-      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-      const stored = await putSourceTreeToCas(cas, files, 'public', fileModes)
-      expect(stored.treeSha).toBe(realTreeSha)
-      const loaded = await readSourceTreeFromCas(cas, stored.treeRef, 'public', fileModes)
-      expect(loaded.treeSha).toBe(realTreeSha)
-      expect(new TextDecoder().decode(loaded.files['bin/run.sh'])).toBe('#!/bin/sh\necho hi\n')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
