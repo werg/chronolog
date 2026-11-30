@@ -3,6 +3,7 @@ import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
   decodeDerivationNode,
+  decodePackageNode,
   tryParseCasRef,
   type BytesStore,
   type CasPartition,
@@ -13,6 +14,7 @@ import { MissingDependencyError } from './quickjs-sandbox.js'
 import type { ReducerSandbox } from './reducer-host.js'
 import type { ReplayDerivationOptions } from './replay-derivation.js'
 import { resolveDerivationInputs, type DerivationSaltKeys } from './derivation-salt.js'
+import { STANDARD_MODULE_IMPORTS } from './std-modules.js'
 
 /** Thrown when a derivation is `verifiable: false` (an `external` build): only claims vouch for it. */
 export class DerivationNotVerifiableError extends Error {
@@ -85,9 +87,11 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   const drvHash = tryParseCasRef(options.drvRefOrHash) ?? options.drvRefOrHash
   if (!/^[0-9a-f]{64}$/u.test(drvHash)) throw new Error(`DRV_HASH_INVALID:${options.drvRefOrHash}`)
   const partition: CasPartition = options.partition ?? 'public'
-  // A memo entry certifies a complete recomputation. Skipping ancestor verification is
-  // caller-specific trust and must never populate a cache later used without that trust.
-  const memoEligible = (options.replayOptions?.trustedReplayBases?.length ?? 0) === 0
+  // A memo entry certifies a complete recomputation from content-addressed inputs alone.
+  // Skipping ancestor verification OR supplying caller-side custom import maps must never
+  // populate or read a cache keyed only by `drvHash`.
+  const hasCustomImports = options.imports !== undefined && Object.keys(options.imports).length > 0
+  const memoEligible = (options.replayOptions?.trustedReplayBases?.length ?? 0) === 0 && !hasCustomImports
 
   if (memoEligible && !options.skipMemo && options.memo !== undefined) {
     const cached = await options.memo.get(drvHash)
@@ -110,10 +114,28 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
 
   let outputHash: string
   if (drv.profile === 'quickjs-inline') {
+    // If `drv.fn` is a `chronolog-pkg/v1` declaring pinned `chronolog/*` dependencies, prefer
+    // those exact CAS-pinned hashes over the host's installed `STANDARD_MODULE_IMPORTS` so
+    // replay stays deterministic across Chronolog versions!
+    const fnPinnedStdImports: Record<string, string> = {}
+    const fnHash = tryParseCasRef(drv.fn)
+    if (fnHash !== null) {
+      const fnNode = await options.cas.get(fnHash, partition)
+      if (fnNode !== null) {
+        try {
+          const fnPkg = decodePackageNode(fnNode.bytes)
+          for (const [depSpec, depRef] of Object.entries(fnPkg.dependencies)) {
+            if (depSpec.startsWith('chronolog/')) fnPinnedStdImports[depSpec] = depRef
+          }
+        } catch { /* raw module, not a package manifest */ }
+      }
+    }
     options.cas.beginBatch()
     try {
       const res = await options.sandbox.invoke({
-        imports: { ...(options.imports ?? {}), __builder__: drv.fn },
+        // `fnPinnedStdImports` always take precedence over caller `options.imports` so pinned
+        // harness dependencies cannot be shadowed by caller import maps.
+        imports: { ...STANDARD_MODULE_IMPORTS, ...(options.imports ?? {}), ...fnPinnedStdImports, __builder__: drv.fn },
         builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
         moduleSpecifier: '__builder__',
         exportName: 'default',

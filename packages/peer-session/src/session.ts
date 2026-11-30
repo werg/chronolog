@@ -3,7 +3,9 @@ import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
 import {
   computeCasHash,
   ContentAddressedStore,
+  decodeDerivationNode,
   parseCasRef,
+  tryParseCasRef,
   type BytesStore,
   type BytesStoreEntry,
   type CasPartition,
@@ -17,9 +19,11 @@ import {
   genesisLogId,
   isControlTopic,
   normalizeJsonValue,
+  signClaim,
   type JsonValue,
   type ExecutionState,
   type LogGenesis,
+  type SignedClaim,
   type TopicUpdate,
 } from '@chronolog/protocol'
 import {
@@ -41,11 +45,13 @@ import {
   hydrateExecutionRead,
   computeStateRoot,
   createReplayCheckpoint,
+  findRefutedTopicBindings,
   readReplayPolicyCheckpoint,
   type ReplayCheckpointCompiler,
   type ReplayCheckpoint,
   type AuthorSignalRule,
   type DerivationEvalResult,
+  type DerivationSaltKeys,
   type KernelOperationOrder,
   type QuickJsSandboxOptions,
   type ReducerHost,
@@ -71,14 +77,15 @@ const AUTO_GC_BYTES = 32 * 1024 * 1024
 /** Delivered envelope digests `settleDelivered` notes before it settles them in one write. */
 const SETTLE_BATCH = 4096
 import { prewarmReducerSignatures } from './signature-prewarm.js'
-import { KeyGroups, opFields, type EffectiveKeysPolicy } from './key-groups.js'
+import { KeyGroups, opFields, type EffectiveKeysPolicy, type KeyGroupTraceEvent } from './key-groups.js'
+import type { KernelTraceEvent } from '@chronolog/materializer'
 import { keyedMapGet } from './keyed-map.js'
 import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
-import { SessionContent } from './session-content.js'
+import { SessionContent, shouldSampleHash } from './session-content.js'
 import { DerivationTrust, type VerificationMode } from './derivation-trust.js'
-import { ADOPTED_BASE_KEY, PENDING_SNAPSHOT_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection } from './snapshot.js'
+import { ADOPTED_BASE_KEY, PENDING_SNAPSHOT_KEY, REJECTED_SNAPSHOTS_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection, type SnapshotTraceEvent } from './snapshot.js'
 import { CONTROL_CACHE_KEY, ControlSnapshots, PENDING_CONTROL_SNAPSHOT_KEY, type ControlSnapshotState } from './control-snapshot.js'
 import { readStoreKeysOrEntries, StoreChangeFeed, syncStoreChanges, type StoredItem } from './store-sync.js'
 import { ReplicaKernels } from './replica-kernels.js'
@@ -111,6 +118,8 @@ import {
   type RevisionBasis,
   type SessionKeyState,
   type SessionStatus,
+  type TopicVerificationAuditMismatch,
+  type TopicVerificationAuditSkip,
   type WaitOptions,
 } from './session-types.js'
 import { inputOrder } from './session-model.js'
@@ -175,6 +184,12 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
   readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>
   /** A provenance-bearing snapshot bundle to start from, typically one this device sealed earlier. */
   readonly materializedSnapshot?: Uint8Array
+  /** Optional zero-overhead trace observer for snapshot-trust transitions (used by TLA+ trace validation). */
+  readonly onSnapshotTrace?: (event: SnapshotTraceEvent) => void
+  /** Optional zero-overhead trace observer for key-group epoch/rewrap transitions (used by TLA+ trace validation). */
+  readonly onKeyGroupTrace?: (event: KeyGroupTraceEvent) => void
+  /** Optional zero-overhead trace observer for kernel operation transitions (used by TLA+ trace validation). */
+  readonly onKernelTrace?: (event: KernelTraceEvent) => void
   /** Ask peers for a snapshot bundle when this replica has no history yet (default true). */
   readonly snapshotBootstrap?: boolean
   readonly maxOperations?: number
@@ -206,6 +221,8 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
    * replays it; `sample` re-derives a fraction of claims. See `session.derivations`.
    */
   readonly derivationVerification?: VerificationMode | { readonly mode: VerificationMode; readonly sampleRate?: number }
+  /** Optional WASI runners used when `sample`/`full` background auditing evaluates `wasi-cas-v1` verifications. */
+  readonly verificationWasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
   readonly release: () => void | Promise<void>
 }
 
@@ -282,6 +299,13 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   #settling: Promise<void> | null = null
   /** Background verification of a provisional control bundle (`#maybeSettleControl`). */
   #settlingControl: Promise<void> | null = null
+  /** Background re-derivation of active `$reducers.topics[*].verifications` (`#maybeAuditVerifications`). */
+  #auditingVerifications: Promise<void> | null = null
+  #auditVerificationsDirty = false
+  readonly #verificationWasiRunners: Readonly<Record<string, WasiDerivationRunner>> | undefined
+  readonly #auditedVerificationKeys = new Set<string>()
+  readonly #verificationAuditMismatches = new Map<string, TopicVerificationAuditMismatch>()
+  readonly #verificationAuditSkipped = new Map<string, TopicVerificationAuditSkip>()
 
   #connectedPeers = 0
   #connectionRevision = 0
@@ -354,6 +378,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       ...(options.sqliteDriver === undefined ? {} : { sqliteDriver: options.sqliteDriver }),
       ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
       ...(options.sqliteWasmLoader === undefined ? {} : { sqliteWasmLoader: options.sqliteWasmLoader }),
+      ...(options.onKernelTrace === undefined ? {} : { onKernelTrace: options.onKernelTrace }),
       onReplace: () => { this.#snapshots.dropProvisional(); this.#controlSnapshots.mainReplaced() },
     })
     this.#lastLocalRevision = toMaterializedRevision(this.#kernel.revision('local'))
@@ -380,6 +405,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       blindHostMode: this.#blindHostMode,
       sealedKeyScopes: ((this.genesis.initialTopics.$branches as Readonly<Record<string, JsonValue>> | undefined)?.sealedKeyScopes ?? {}) as unknown as Readonly<Record<string, KeysTopicState>>,
       device: this.device,
+      ...(options.onKeyGroupTrace === undefined ? {} : { onTrace: options.onKeyGroupTrace }),
       store: this.#store,
       prefix: this.#prefix,
       cas,
@@ -422,6 +448,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       topic: name => this.topic(name),
       sandbox: () => this.#kernel.sandbox,
       submit,
+      derivations: () => this.derivations,
     })
     this.#replayCheckpoint = request => createReplayCheckpoint({
       genesis: this.genesisBytes, cas: this.cas, inputs: request.inputs,
@@ -481,6 +508,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       rematerialize: () => this.#rematerialize(),
     })
     const verification = options.derivationVerification
+    this.#verificationWasiRunners = options.verificationWasiRunners
     this.derivations = new DerivationTrust({
       ...(verification === undefined ? {} : typeof verification === 'string' ? { mode: verification } : verification),
       buildersState: () => (this.#kernels.control ?? this.#kernel).topic('$builders'),
@@ -498,6 +526,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       headsKey: `${this.#prefix}/${FACT_HEADS_KEY}`,
       pendingBundleKey: `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`,
       adoptedBaseKey: `${this.#prefix}/${ADOPTED_BASE_KEY}`,
+      rejectedBundlesKey: `${this.#prefix}/${REJECTED_SNAPSHOTS_KEY}`,
+      ...(options.onSnapshotTrace === undefined ? {} : { onTrace: options.onSnapshotTrace }),
       facts: this.#facts,
       content: this.#casApi,
       kernel: () => this.#kernel,
@@ -533,7 +563,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       derivations: this.derivations,
     })
     if (options.materializedSnapshot !== undefined) this.#snapshots.stageBytes(options.materializedSnapshot)
-    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`, `${this.#prefix}/${CONTROL_CACHE_KEY}`, `${this.#prefix}/${ADOPTED_BASE_KEY}`])
+    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`, `${this.#prefix}/${CONTROL_CACHE_KEY}`, `${this.#prefix}/${ADOPTED_BASE_KEY}`, `${this.#prefix}/${REJECTED_SNAPSHOTS_KEY}`])
 
     this.branches = new SessionBranches({
       logId: this.logId,
@@ -700,6 +730,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     // Frontier ops a newer checkpoint excludes wait for a bundle without them (`excluded/<opId>`).
     const excludedFrontier = this.#snapshots.excludedFrontierOps.map(opId => `excluded/${opId}`)
     const pendingDependencies = excludedFrontier.length === 0 ? this.#kernel.pendingDependencies : [...this.#kernel.pendingDependencies, ...excludedFrontier]
+    const refutedBindings = findRefutedTopicBindings(this.#controlView().topics)
+    const verificationAuditMismatches = [...this.#verificationAuditMismatches.values()]
+    const verificationAuditSkipped = [...this.#verificationAuditSkipped.values()]
     return Object.freeze({
       ...(pendingDependencies.length > 0 ? { pendingDependencies } : {}),
       ...(this.#kernel.stuck === null ? {} : { stuck: { ...this.#kernel.stuck, authorTimestampMs: this.#kernel.stuck.authorTimestampMs.toString() } }),
@@ -715,6 +748,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       materializationError: this.#materializationError,
       ...(this.#snapshots.rejections.length > 0 ? { snapshotRejections: this.#snapshots.rejections } : {}),
       snapshotTrusted: this.#snapshots.trusted,
+      ...(refutedBindings.length > 0 ? { refutedBindings } : {}),
+      ...(verificationAuditMismatches.length > 0 ? { verificationAuditMismatches } : {}),
+      ...(verificationAuditSkipped.length > 0 ? { verificationAuditSkipped } : {}),
       ...(this.#snapshots.provisional ? { snapshot: 'provisional' as const } : this.#snapshots.trusted ? { snapshot: 'trusted' as const } : {}),
       ...(this.#controlSnapshots.state === null ? {} : { controlSnapshot: this.#controlSnapshots.state }),
       ...(this.#statusExtensions.size > 0 ? { extensions: Object.freeze(Object.fromEntries(this.#statusExtensions)) } : {}),
@@ -1100,6 +1136,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (rest === PENDING_CONTROL_SNAPSHOT_KEY) { this.#controlSnapshots.restagePendingBundle(entry.value); return false }
     if (rest === CONTROL_CACHE_KEY) { await this.#controlSnapshots.hydrateOwn(entry.value); return false }
     if (rest === ADOPTED_BASE_KEY) { await this.#snapshots.hydrateAdoptedBase(entry.value); return false }
+    if (rest === REJECTED_SNAPSHOTS_KEY) { this.#snapshots.hydrateRejectedBundles(entry.value); return false }
     if (this.#admission.hydrate(rest, entry.value)) return this.#admission.pinnedFrontier !== null
     return this.#facts.ingestStoreEntry(rest, entry.value, source)
   }
@@ -1423,6 +1460,151 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   /** The latest `snapshot_rejected` reports (also in `status.snapshotRejections`). */
   get snapshotRejections(): readonly SnapshotRejection[] { return this.#snapshots.rejections }
+
+  /** Mismatches discovered locally when re-deriving active `$reducers.topics[*].verifications` entries. */
+  get verificationAuditMismatches(): readonly TopicVerificationAuditMismatch[] {
+    return [...this.#verificationAuditMismatches.values()]
+  }
+
+  /** Active `$reducers.topics[*].verifications` entries that auditing could not run (e.g. missing WASI runner or salt key). */
+  get verificationAuditSkipped(): readonly TopicVerificationAuditSkip[] {
+    return [...this.#verificationAuditSkipped.values()]
+  }
+
+  /**
+   * Locally re-derive active `$reducers.topics[*].verifications` derivations (off the consensus
+   * fast path). When `respectMode: true`, honors `this.derivations.mode` (`trust` skips, `sample`
+   * deterministically samples by `drvHash` plus faulted `fn`s, `full` audits every verifiable entry).
+   * Uses the session's own epoch keys for salted inputs and any configured `verificationWasiRunners`
+   * by default, reporting any entries that could not be audited in `verificationAuditSkipped`.
+   */
+  async auditTopicVerifications(options: {
+    readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
+    readonly saltKeys?: DerivationSaltKeys
+    readonly respectMode?: boolean
+    readonly onlyUnseen?: boolean
+  } = {}): Promise<readonly TopicVerificationAuditMismatch[]> {
+    if (this.#closed) return []
+    const mode = this.derivations.mode
+    if (options.respectMode === true && mode === 'trust') return []
+    const reducers = this.#controlView().topics.$reducers as {
+      readonly topics?: Readonly<Record<string, { readonly verifications?: Readonly<Record<string, { readonly drvRef?: string; readonly outputRef?: string }>> }>>
+    } | undefined
+    const topics = reducers?.topics
+    if (topics === undefined || topics === null || typeof topics !== 'object') return []
+    const faults = this.derivations.faults()
+    const wasiRunners = options.wasiRunners ?? this.#verificationWasiRunners
+    const saltKeys: DerivationSaltKeys = options.saltKeys ?? ((group, epoch) => this.#keyGroups.groupKey(group, epoch))
+    const mismatches: TopicVerificationAuditMismatch[] = []
+    let changed = false
+    const recordSkip = (key: string, skip: TopicVerificationAuditSkip): void => {
+      const prev = this.#verificationAuditSkipped.get(key)
+      if (prev === undefined || prev.reason !== skip.reason) {
+        this.#verificationAuditSkipped.set(key, skip)
+        changed = true
+      }
+    }
+    const clearSkip = (key: string): void => {
+      if (this.#verificationAuditSkipped.delete(key)) changed = true
+    }
+
+    for (const [topic, binding] of Object.entries(topics)) {
+      const verifs = binding?.verifications
+      if (verifs === undefined || verifs === null || typeof verifs !== 'object') continue
+      for (const [specId, vref] of Object.entries(verifs)) {
+        if (typeof vref?.drvRef !== 'string' || typeof vref?.outputRef !== 'string') continue
+        const key = `${topic}\0${specId}\0${vref.drvRef}\0${vref.outputRef}`
+        if (options.onlyUnseen === true && this.#auditedVerificationKeys.has(key)) continue
+        const drvHash = tryParseCasRef(vref.drvRef)
+        if (drvHash === null) continue
+        const drvNode = await this.cas.get(drvHash, 'public')
+        if (drvNode === null) {
+          recordSkip(key, { topic, specId, drvRef: vref.drvRef, reason: 'missing_dependency' })
+          continue
+        }
+        let drv: ReturnType<typeof decodeDerivationNode>
+        try { drv = decodeDerivationNode(drvNode.bytes) } catch { continue }
+        if (!drv.verifiable) continue
+        // Never permanently mark sampled-out entries as audited: `shouldSampleHash` is pure & O(1),
+        // so a later `$builders.faults[drv.fn]` immediately triggers re-derivation!
+        if (options.respectMode === true && mode === 'sample' && !Object.hasOwn(faults, drv.fn) && !shouldSampleHash(drvHash, this.derivations.sampleRate)) {
+          continue
+        }
+        if (drv.profile === 'wasi-cas-v1' && wasiRunners?.[drv.fn] === undefined && wasiRunners?.['*'] === undefined) {
+          recordSkip(key, { topic, specId, drvRef: vref.drvRef, reason: 'wasi_runner_missing' })
+          continue
+        }
+        try {
+          const ev = await this.evaluateDerivation(vref.drvRef, {
+            skipMemo: true,
+            skipMirror: true,
+            ...(wasiRunners === undefined ? {} : { wasiRunners }),
+            saltKeys,
+          })
+          this.#auditedVerificationKeys.add(key)
+          clearSkip(key)
+          if (ev.outputRef !== vref.outputRef) {
+            const mismatch: TopicVerificationAuditMismatch = {
+              topic,
+              specId,
+              drvRef: vref.drvRef,
+              expectedOutputRef: vref.outputRef,
+              actualOutputRef: ev.outputRef,
+            }
+            mismatches.push(mismatch)
+            if (!this.#verificationAuditMismatches.has(key)) {
+              this.#verificationAuditMismatches.set(key, mismatch)
+              changed = true
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          const reason: TopicVerificationAuditSkip['reason'] = msg.includes('DRV_SALT_KEY')
+            ? 'salt_key_missing'
+            : (msg.includes('MISSING_DEPENDENCY') || msg.includes('_MISSING:'))
+              ? 'missing_dependency'
+              : 'error'
+          recordSkip(key, { topic, specId, drvRef: vref.drvRef, reason })
+        }
+      }
+    }
+    if (changed) this.#emitStatus()
+    return mismatches
+  }
+
+  #maybeAuditVerifications(): void {
+    if (this.#closed || this.#blindHostMode || this.derivations.mode === 'trust') return
+    if (this.#auditingVerifications !== null) {
+      this.#auditVerificationsDirty = true
+      return
+    }
+    this.#auditVerificationsDirty = false
+    const running = this.auditTopicVerifications({ respectMode: true, onlyUnseen: true }).then(() => undefined, () => undefined)
+    this.#auditingVerifications = running
+    void running.finally(() => {
+      if (this.#auditingVerifications === running) {
+        this.#auditingVerifications = null
+        if (this.#auditVerificationsDirty && !this.#closed) {
+          this.#auditVerificationsDirty = false
+          this.#maybeAuditVerifications()
+        }
+      }
+    })
+  }
+
+  /** Sign a `kind: 'verify'` `chronolog-attestation/v1` claim with this device's identity key. */
+  async signVerificationClaim(
+    drvRef: string,
+    outputRef: string,
+    runtime = 'chronolog-verify/v1',
+  ): Promise<SignedClaim<'verify'>> {
+    return signClaim({
+      kind: 'verify',
+      drvRef,
+      outputRef,
+      runtime,
+    }, this.device.identity.publicKey, this.device.identity.privateKey)
+  }
 
   /**
    * Audit a bundle trusted without replay (`snapshotTrust: 'administrators'`): replay the ops it
@@ -1817,6 +1999,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       if (unlockedPrivate && this.#facts.undecryptedCount > 0) void this.#scheduleMaterialize().catch(() => undefined)
       this.#maybeSettleSnapshot()
       this.#maybeSettleControl()
+      this.#maybeAuditVerifications()
     } catch (error) {
       this.#materializationError = error instanceof Error ? error.message : String(error)
       this.#emitStatus()
@@ -2574,6 +2757,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       readonly trustedBuilders?: readonly string[]
       readonly threshold?: number
       readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
+      readonly saltKeys?: DerivationSaltKeys
     } = {},
   ): Promise<DerivationEvalResult & { readonly attestedBy?: readonly string[] }> {
     return this.#casApi.evaluateDerivation(drvRefOrHash, options)
@@ -2683,6 +2867,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       try { await this.#flushPendingMaterialization() } catch { /* ignore on close */ }
       try { await this.#settling } catch { /* ignore on close */ }
       try { await this.#settlingControl } catch { /* ignore on close */ }
+      try { await this.#auditingVerifications } catch { /* ignore on close */ }
       try { await this.#tail } catch { /* ignore on close */ }
       if (!this.#closed) {
         try { await this.#persistLocal() } catch { /* ignore on close */ }

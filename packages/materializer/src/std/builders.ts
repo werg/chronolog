@@ -29,7 +29,7 @@ const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const CLAIM_FORMAT = 'chronolog-attestation/v1';
-const DERIVATION_KINDS = ['build', 'publication', 'state', 'control', 'checkpoint'];
+const DERIVATION_KINDS = ['build', 'publication', 'state', 'control', 'checkpoint', 'verify'];
 const CLAIM_KEYS = ['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context', 'steps'];
 const SANCTIONS = ['distrust', 'revoke-role'];
 const MAX_RESOLVED = 256;
@@ -86,7 +86,11 @@ function normalize(state) {
     threshold: typeof s.threshold === 'number' && s.threshold >= 1 ? Math.floor(s.threshold) : 1,
     requireAudit: Boolean(s.requireAudit),
     requireMountApproval: typeof s.requireMountApproval === 'string' ? s.requireMountApproval : null,
-    requireVerifiable: { reducers: rv.reducers === true, publications: rv.publications === true },
+    requireVerifiable: {
+      reducers: rv.reducers === true,
+      publications: rv.publications === true,
+      ...(rv.verifications === true ? { verifications: true } : {}),
+    },
     quorum: Number.isSafeInteger(s.quorum) && s.quorum >= 2 ? s.quorum : 2,
     sanctions: {
       onRefuted: SANCTIONS.includes(sanctions.onRefuted) ? sanctions.onRefuted : 'distrust',
@@ -120,10 +124,12 @@ function configure(cur, input) {
   if (input.requireVerifiable !== undefined) {
     const rv = input.requireVerifiable;
     if (!rv || typeof rv !== 'object' || Array.isArray(rv)) return null;
-    next.requireVerifiable = {
+    const rvNext = {
       reducers: typeof rv.reducers === 'boolean' ? rv.reducers : cur.requireVerifiable.reducers,
       publications: typeof rv.publications === 'boolean' ? rv.publications : cur.requireVerifiable.publications,
+      ...((typeof rv.verifications === 'boolean' ? rv.verifications : cur.requireVerifiable.verifications === true) ? { verifications: true } : {}),
     };
+    next.requireVerifiable = rvNext;
   }
   if (input.quorum !== undefined) {
     // Never fewer than two independent verifiers: no single key resolves a challenge.
@@ -193,8 +199,38 @@ function liftVerdict(next, events, c, why, tx) {
   for (const s of (Array.isArray(c.sanctioned) ? c.sanctioned : [])) lift(next, events, s.signer, c.id, why, tx);
 }
 
+/** Resolve a topic binding's module specifier through $reducers.imports when aliased. */
+function resolvedBindingModule(reducers, binding) {
+  if (!binding || typeof binding.module !== 'string') return null;
+  if (reducers && reducers.imports && typeof reducers.imports === 'object' && typeof reducers.imports[binding.module] === 'string') {
+    return reducers.imports[binding.module];
+  }
+  return binding.module;
+}
+
+/** Collect active (drvRef, outputRef) pairs referenced by $reducers.topics[*].verifications and build derivations so eviction never drops an active refutation. */
+function activeVerificationKeys(ctx) {
+  const keys = new Set();
+  const reducers = ctx.topic('$reducers');
+  if (!reducers || typeof reducers !== 'object' || !reducers.topics || typeof reducers.topics !== 'object') return keys;
+  for (const binding of Object.values(reducers.topics)) {
+    if (!binding || typeof binding !== 'object') continue;
+    const modRef = resolvedBindingModule(reducers, binding);
+    if (typeof binding.derivation === 'string' && typeof modRef === 'string') {
+      keys.add(binding.derivation + '\\0' + modRef);
+    }
+    if (!binding.verifications || typeof binding.verifications !== 'object') continue;
+    for (const vref of Object.values(binding.verifications)) {
+      if (vref && typeof vref === 'object' && typeof vref.drvRef === 'string' && typeof vref.outputRef === 'string') {
+        keys.add(vref.drvRef + '\\0' + vref.outputRef);
+      }
+    }
+  }
+  return keys;
+}
+
 /** Resolve a challenge once one output reaches the quorum; sanction every party that disagrees. */
-function tryResolve(next, events, id, tx) {
+function tryResolve(next, events, id, tx, ctx) {
   const c = next.challenges[id];
   const tally = {};
   for (const out of Object.values(c.votes)) tally[out] = (tally[out] || 0) + 1;
@@ -220,12 +256,21 @@ function tryResolve(next, events, id, tx) {
   next.challenges = { ...next.challenges, [id]: done };
   for (const s of sanctioned) sanction(next, events, s.signer, s.reason, done, tx);
   events.push({ topic: '$builders.resolved', payload: { challenge: id, status: done.status, output: resolved } });
-  // Bound retained history: drop the oldest resolved challenges.
-  const resolvedIds = Object.keys(next.challenges).filter(k => next.challenges[k].status !== 'open')
-    .sort((a, b) => next.challenges[a].resolvedAtMs - next.challenges[b].resolvedAtMs || (a < b ? -1 : 1));
-  if (resolvedIds.length > MAX_RESOLVED) {
+  // Bound retained history: drop the oldest resolved challenges, NEVER evicting any challenge
+  // covering an active verification whose current OR prior round was refuted (a later mutable
+  // claim-upheld or unrelated fault must not cause eviction of an earlier pinned-verifier freeze!).
+  const pinnedActive = activeVerificationKeys(ctx);
+  const evictableIds = Object.keys(next.challenges).filter(k => {
+    const ch = next.challenges[k];
+    if (ch.status === 'open') return false;
+    const hasRefutation = ch.status === 'claim-refuted' || ch.status === 'both-refuted' ||
+      (Array.isArray(ch.rounds) && ch.rounds.some(r => r && (r.status === 'claim-refuted' || r.status === 'both-refuted')));
+    if (hasRefutation && pinnedActive.has(ch.drvRef + '\\0' + ch.claimedOutput)) return false;
+    return true;
+  }).sort((a, b) => next.challenges[a].resolvedAtMs - next.challenges[b].resolvedAtMs || (a < b ? -1 : 1));
+  if (evictableIds.length > MAX_RESOLVED) {
     const keep = { ...next.challenges };
-    for (const k of resolvedIds.slice(0, resolvedIds.length - MAX_RESOLVED)) delete keep[k];
+    for (const k of evictableIds.slice(0, evictableIds.length - MAX_RESOLVED)) delete keep[k];
     next.challenges = keep;
   }
 }
@@ -283,7 +328,7 @@ function attest(cur, input, tx, ctx) {
   if (added === 0) return { ok: false, code: 'no_new_votes' };
   const next = { ...cur, challenges: { ...cur.challenges, [id]: { ...c, votes, runtimes: runtimes.sort() } } };
   const events = [{ topic: '$builders.attested', payload: { challenge: id, votes: Object.keys(votes).length } }];
-  tryResolve(next, events, id, tx);
+  tryResolve(next, events, id, tx, ctx);
   return { ok: true, state: next, events };
 }
 
@@ -332,7 +377,7 @@ function reopen(cur, input, tx, ctx) {
   delete reopened.fault;
   const next = { ...cur, challenges: { ...cur.challenges, [id]: reopened } };
   const events = [{ topic: '$builders.reopened', payload: { challenge: id, round: rounds.length + 1, by: tx.author } }];
-  tryResolve(next, events, id, tx);
+  tryResolve(next, events, id, tx, ctx);
   return { ok: true, state: next, events };
 }
 
@@ -405,10 +450,51 @@ function prove(cur, input, tx, ctx) {
  * sanctioned is pardoned, no one is sanctioned instead, and \`faults[fn]\` flags every derivation
  * using it for re-verification under the fixed version.
  */
-function fault(cur, input, tx) {
+function isSealedEngineRef(ctx, fnRef) {
+  const seals = ctx.topic('$seals');
+  if (!seals || typeof seals !== 'object' || !seals.specs || typeof seals.specs !== 'object') return false;
+  for (const topicSpecs of Object.values(seals.specs)) {
+    if (!topicSpecs || typeof topicSpecs !== 'object') continue;
+    for (const spec of Object.values(topicSpecs)) {
+      if (spec && typeof spec === 'object' && (spec.engineRef === fnRef || spec.buildEngineRef === fnRef)) return true;
+    }
+  }
+  return false;
+}
+
+function sealedEngineForChallenge(ctx, c) {
+  const seals = ctx.topic('$seals');
+  const reducers = ctx.topic('$reducers');
+  if (!seals || typeof seals !== 'object' || !seals.specs || typeof seals.specs !== 'object') return null;
+  if (!reducers || typeof reducers !== 'object' || !reducers.topics || typeof reducers.topics !== 'object') return null;
+  for (const [topic, topicSpecs] of Object.entries(seals.specs)) {
+    if (!topicSpecs || typeof topicSpecs !== 'object') continue;
+    const binding = reducers.topics[topic];
+    if (!binding || typeof binding !== 'object') continue;
+    const modRef = resolvedBindingModule(reducers, binding);
+    for (const [specId, spec] of Object.entries(topicSpecs)) {
+      if (!spec || typeof spec !== 'object' || spec.governance !== 'sealed') continue;
+      if (binding.verifications && typeof binding.verifications === 'object') {
+        const vref = binding.verifications[specId];
+        if (vref && typeof vref === 'object' && vref.drvRef === c.drvRef && vref.outputRef === c.claimedOutput) {
+          return typeof spec.engineRef === 'string' ? spec.engineRef : null;
+        }
+      }
+      if (spec.kind === 'lean-cert' && typeof binding.derivation === 'string' && modRef === c.claimedOutput && binding.derivation === c.drvRef) {
+        return typeof spec.buildEngineRef === 'string' ? spec.buildEngineRef : '';
+      }
+    }
+  }
+  return null;
+}
+
+function fault(cur, input, tx, ctx) {
   if (typeof input.fn !== 'string' || !CAS_REF.test(input.fn)) return { ok: false, code: 'invalid_fault_fn' };
   const ids = Array.isArray(input.challenges) ? input.challenges : [];
   if (ids.length > 256) return { ok: false, code: 'invalid_fault_challenges' };
+  if (ids.length === 0 && isSealedEngineRef(ctx, input.fn)) {
+    return { ok: false, code: 'fault_requires_challenges_for_sealed_engine' };
+  }
   if (input.notes !== undefined && (typeof input.notes !== 'string' || input.notes.length > 1024)) return { ok: false, code: 'invalid_fault_notes' };
   if (Object.keys(cur.faults).length >= MAX_FAULTS && !Object.prototype.hasOwnProperty.call(cur.faults, input.fn)) return { ok: false, code: 'fault_limit' };
   const next = { ...cur, challenges: { ...cur.challenges } };
@@ -418,8 +504,21 @@ function fault(cur, input, tx) {
     const c = next.challenges[id];
     if (c.status === 'open') return { ok: false, code: 'challenge_open' };
     if (c.status === 'faulted') continue;
+    const requiredEngine = sealedEngineForChallenge(ctx, c);
+    if (requiredEngine !== null && requiredEngine !== input.fn) {
+      return { ok: false, code: 'fault_engine_mismatch' };
+    }
     liftVerdict(next, events, c, 'fault', tx);
-    next.challenges[id] = { ...c, status: 'faulted', fault: input.fn, faultedAtMs: tx.authorTimestampMs, sanctioned: [] };
+    const prevRounds = Array.isArray(c.rounds) ? c.rounds : [];
+    const archivedRound = {
+      votes: c.votes, runtimes: Array.isArray(c.runtimes) ? c.runtimes : [], status: c.status,
+      resolvedOutput: c.resolvedOutput === undefined ? null : c.resolvedOutput,
+      sanctioned: Array.isArray(c.sanctioned) ? c.sanctioned : [], closedAtMs: tx.authorTimestampMs,
+    };
+    next.challenges[id] = {
+      ...c, status: 'faulted', fault: input.fn, faultedAtMs: tx.authorTimestampMs,
+      sanctioned: [], rounds: prevRounds.concat([archivedRound]),
+    };
   }
   const prior = Object.prototype.hasOwnProperty.call(cur.faults, input.fn) ? cur.faults[input.fn].challenges : [];
   next.faults = { ...cur.faults, [input.fn]: {
@@ -441,7 +540,7 @@ export const attestedBuilders = {
     if (action === 'reopen') return reopen(cur, input, tx, ctx);
     if (action === 'prove') return prove(cur, input, tx, ctx);
     if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
-    if (action === 'fault') return fault(cur, input, tx);
+    if (action === 'fault') return fault(cur, input, tx, ctx);
     if (action === 'pardon') {
       if (typeof input.signer !== 'string' || !isDistrusted(cur, input.signer)) return { ok: false, code: 'not_distrusted' };
       const next = { ...cur };
@@ -531,6 +630,20 @@ export const attestedReducers = {
         if (cfg.requireVerifiable.reducers && !topicName.startsWith('$')) {
           if (binding.derivation === undefined) return { ok: false, code: 'derivation_required', detail: topicName };
           if (!derivationVerifiable(binding.derivation)) return { ok: false, code: 'derivation_not_verifiable', detail: topicName };
+        }
+        if (binding.verifications !== undefined) {
+          if (!binding.verifications || typeof binding.verifications !== 'object' || Array.isArray(binding.verifications)) {
+            return { ok: false, code: 'invalid_binding_verifications', detail: topicName };
+          }
+          for (const [specId, vref] of Object.entries(binding.verifications)) {
+            if (!vref || typeof vref !== 'object' || typeof vref.drvRef !== 'string' || !CAS_REF.test(vref.drvRef) ||
+                typeof vref.outputRef !== 'string' || !CAS_REF.test(vref.outputRef)) {
+              return { ok: false, code: 'invalid_binding_verifications', detail: topicName + ':' + specId };
+            }
+            if (cfg.requireVerifiable.verifications === true && !derivationVerifiable(vref.drvRef)) {
+              return { ok: false, code: 'verification_not_verifiable', detail: topicName + ':' + specId };
+            }
+          }
         }
       }
     }

@@ -8,6 +8,7 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   casRef,
   computeBlobDagHash,
+  decodeDerivationNode,
   encodeTreeNode,
   parseCasRef,
   putPackageDag,
@@ -29,12 +30,21 @@ import {
 } from '@chronolog/materializer'
 import { createCasMirrorClient } from './cas-mirror.js'
 import type { ApplicationContent } from './content.js'
+import type { DerivationTrust } from './derivation-trust.js'
 import { opFields } from './key-groups.js'
 import type { ApplicationOperation, ApplicationSubmission } from './operation.js'
 import type { SessionCasNode } from './session-model.js'
 import { standardModuleHashes } from './standard-modules.js'
 
 type OpOptions = { readonly operationId?: string; readonly authorTimestampMs?: bigint }
+
+/** Deterministic hash-based sampling in `[0, 1)` matching `sampleRate`. */
+export function shouldSampleHash(hexHash: string, sampleRate: number): boolean {
+  if (sampleRate >= 1) return true
+  if (sampleRate <= 0) return false
+  const prefix = Number.parseInt(hexHash.slice(0, 8), 16)
+  return Number.isFinite(prefix) && (prefix / 0x1_0000_0000) < sampleRate
+}
 
 export interface SessionContentOptions {
   readonly cas: ContentAddressedStore
@@ -48,6 +58,8 @@ export interface SessionContentOptions {
   readonly topic: (name: string) => JsonValue | null
   readonly sandbox: () => ReducerSandbox
   readonly submit: (input: ApplicationSubmission) => Promise<ApplicationOperation>
+  /** Client derivation verification trust (`trust` / `sample` / `full`, faults, local distrust). */
+  readonly derivations?: () => DerivationTrust
 }
 
 export class SessionContent {
@@ -304,11 +316,24 @@ export class SessionContent {
     const memo = createBytesStoreDerivationMemo(this.#o.store, `${this.#o.prefix}/drv-memo/`)
     const drvHash = tryParseCasRef(drvRefOrHash) ?? drvRefOrHash
     const partition: CasPartition = options.partition ?? 'public'
-    if (!options.skipMirror && partition === 'public') {
+    const trust = this.#o.derivations?.()
+    let forceRecompute = trust?.mode === 'full' || (trust?.mode === 'sample' && shouldSampleHash(drvHash, trust.sampleRate))
+    if (!forceRecompute && trust !== undefined && /^[0-9a-f]{64}$/u.test(drvHash)) {
+      const drvNode = await cas.get(drvHash, partition)
+      if (drvNode !== null) {
+        try {
+          const drv = decodeDerivationNode(drvNode.bytes)
+          if (Object.hasOwn(trust.faults(), drv.fn)) forceRecompute = true
+        } catch { /* let evaluateDerivation handle decode */ }
+      }
+    }
+    if (!options.skipMirror && !forceRecompute && partition === 'public') {
       const buildersTopic = this.#o.topic('$builders') as { readonly builders?: readonly string[]; readonly threshold?: number; readonly distrusted?: Readonly<Record<string, unknown>> } | null
-      // A builder the log sanctioned (`$builders.distrusted`) never vouches for an output again.
+      // Any builder sanctioned on-log OR locally distrusted never vouches for an output again.
       const sanctioned = buildersTopic?.distrusted ?? {}
-      const trustedBuilders = (options.trustedBuilders ?? buildersTopic?.builders ?? []).filter(pk => !Object.hasOwn(sanctioned, pk))
+      const trustedBuilders = (options.trustedBuilders ?? buildersTopic?.builders ?? []).filter(
+        pk => !Object.hasOwn(sanctioned, pk) && trust?.isDistrusted(pk) !== true,
+      )
       const threshold = options.threshold ?? buildersTopic?.threshold ?? 1
       const mirrorUrls = options.mirrors ?? this.#o.casMirrors
       if (trustedBuilders.length > 0 && mirrorUrls.length > 0 && /^[0-9a-f]{64}$/u.test(drvHash)) {

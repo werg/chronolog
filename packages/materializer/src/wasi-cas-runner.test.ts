@@ -12,7 +12,7 @@ import {
 } from '@chronolog/records'
 import { evaluateDerivation } from './derivation.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
-import { createWasiCasRunner } from './wasi-cas-runner.js'
+import { compileInstrumentedWasiModule, createWasiCasRunner } from './wasi-cas-runner.js'
 
 /** Minimal unsigned LEB128 encoder for hand-assembled deterministic WASM test binaries. */
 function uleb(n: number): number[] {
@@ -223,6 +223,91 @@ describe('Deterministic WASI-over-CAS Builder Runner (wasi-cas-v1)', () => {
         sandbox,
         wasiRunners: { '*': createWasiCasRunner() },
       })).rejects.toThrow(/WASI_NONDETERMINISTIC_RANDOM/u)
+    } finally {
+      sandbox.dispose()
+    }
+  })
+
+  it('deterministically halts an infinite-loop WASI module via instrumented fuel metering (WASI_FUEL_EXHAUSTED)', async () => {
+    const types = [1, 0x60, 0, 0]
+    const funcs = [1, 0]
+    const mem = [1, 0x00, 1]
+    const exportsSec = [2, ...strBytes('memory'), 0x02, 0, ...strBytes('_start'), 0x00, 0]
+    // _start() { loop { br 0 } }
+    const body = [0, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b]
+    const code = [1, ...uleb(body.length), ...body]
+    const loopWasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...section(1, types),
+      ...section(3, funcs),
+      ...section(5, mem),
+      ...section(7, exportsSec),
+      ...section(10, code),
+    ])
+
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const sandbox = new QuickJsSandbox()
+    try {
+      const wasmHash = await cas.put(loopWasm, [], 'public')
+      const drv = await putDerivationNode(cas, {
+        format: 'chronolog-drv/v2',
+        profile: 'wasi-cas-v1',
+        fn: casRef(wasmHash),
+        inputs: [],
+        params: {},
+        limits: { maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 500 },
+        verifiable: true,
+      }, 'public')
+
+      await expect(evaluateDerivation({
+        drvRefOrHash: drv.ref,
+        cas,
+        sandbox,
+        wasiRunners: { '*': createWasiCasRunner() },
+      })).rejects.toThrow(/WASI_FUEL_EXHAUSTED/u)
+    } finally {
+      sandbox.dispose()
+    }
+  })
+
+  it('supports precompiledModules for static workerd / CSP environments and rejects uninstrumented modules', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const sandbox = new QuickJsSandbox()
+    try {
+      const wasmBytes = buildWasiCopyModule()
+      const wasmHash = await cas.put(wasmBytes, [], 'public')
+      const wasmRef = casRef(wasmHash)
+      const srcTree = await putTreeDag(cas, { 'hello.txt': 'static precompiled wasi module' }, 'public')
+      const drv = await putDerivationNode(cas, {
+        format: 'chronolog-drv/v2',
+        profile: 'wasi-cas-v1',
+        fn: wasmRef,
+        inputs: [{ name: 'src', ref: srcTree.ref }],
+        params: {},
+        limits: { maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 100_000 },
+        verifiable: true,
+      }, 'public')
+
+      // Uninstrumented raw WebAssembly.Module MUST be rejected!
+      const rawMod = await WebAssembly.compile(wasmBytes.slice())
+      await expect(evaluateDerivation({
+        drvRefOrHash: drv.ref,
+        cas,
+        sandbox,
+        wasiRunners: { '*': createWasiCasRunner({ precompiledModules: { [wasmRef]: rawMod } }) },
+      })).rejects.toThrow(/WASI_UNINSTRUMENTED_PRECOMPILED_MODULE/u)
+
+      // Properly instrumented precompiled module succeeds identically!
+      const precompiled = await compileInstrumentedWasiModule(wasmBytes)
+      const res = await evaluateDerivation({
+        drvRefOrHash: drv.ref,
+        cas,
+        sandbox,
+        wasiRunners: { '*': createWasiCasRunner({ precompiledModules: { [wasmRef]: precompiled } }) },
+      })
+      const outTree = decodeTreeNode((await cas.get(res.outputHash, 'public'))!.bytes)
+      const copiedBytes = await readBlobDag(cas, parseCasRef(outTree.entries['copied.txt']!), 'public')
+      expect(new TextDecoder().decode(copiedBytes!)).toBe('static precompiled wasi module')
     } finally {
       sandbox.dispose()
     }

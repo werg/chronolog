@@ -11,7 +11,7 @@
  * reducers need it, and a kernel built before it loaded is swapped for one that has it.
  */
 import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
-import { createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelOperationInput, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
+import { createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
 import { decodeLogGenesis, isControlTopic, type JsonValue } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { admissionOpRef, finalizedInputs, materializeControl } from './control-plane.js'
@@ -35,6 +35,8 @@ export interface ReplicaKernelsOptions {
   readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>
   /** Called whenever the main kernel is replaced (its snapshot frontier goes with it). */
   readonly onReplace: () => void
+  /** Optional zero-overhead trace observer for main kernel operation outcomes. */
+  readonly onKernelTrace?: (event: KernelTraceEvent) => void
 }
 
 /** Inputs of one control pass. */
@@ -135,6 +137,7 @@ export class ReplicaKernels {
       cas: this.#o.cas,
       branchInitialState: this.#branchInitialState,
       blindHostMode: options.blind ?? this.#o.blindHostMode,
+      ...(options.blind !== true && this.#o.onKernelTrace !== undefined ? { onKernelTrace: this.#o.onKernelTrace } : {}),
       ...(options.replaySliceMs === undefined ? {} : { replaySliceMs: options.replaySliceMs }),
       publicEvaluations: this.#publicEvaluations,
       ...this.#o.sandboxOptions,

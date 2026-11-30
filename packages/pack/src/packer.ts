@@ -13,7 +13,9 @@ import {
   type CasPartition,
   type ChronologBuiltinName,
   type ChronologPackageNode,
+  type VerifyResultNode,
 } from '@chronolog/records'
+import type { verifyReducerPackage } from '@chronolog/materializer'
 import type { GenesisCasNode } from '@chronolog/peer-session'
 import { lintDeterminism, type DeterminismDiagnostic } from './linter.js'
 import { createLockfile, type ChronologLockEntry, type ChronologLockfile } from './lockfile.js'
@@ -39,7 +41,20 @@ export interface PackEntryInput {
   readonly dependencies?: Readonly<Record<string, string>>
   /** Explicit capability allowlist (defaults to auto-detected minimal chronolog:* imports). */
   readonly builtins?: readonly ChronologBuiltinName[]
+  /** Optional custom property-suite `chronolog-pkg/v1` ref to run under `chronolog-prop-qjs`. */
+  readonly verifySuiteRef?: string
+  /** Export name to verify when `verify` is enabled (defaults to `'default'`). */
+  readonly verifyExportName?: string
   readonly partition?: CasPartition
+}
+
+export interface PackVerifyOptions {
+  readonly seeds?: readonly number[]
+  readonly runsPerSeed?: number
+  readonly maxSteps?: number
+  readonly maxFuel?: number
+  /** Throw `PACK_VERIFY_REFUTED` if deterministic property checks refute a reducer (default: true). */
+  readonly failOnRefuted?: boolean
 }
 
 export interface PackReducersOptions {
@@ -50,6 +65,11 @@ export interface PackReducersOptions {
   readonly lint?: 'error' | 'warn' | 'off'
   /** Record chronolog-drv/v2 provenance (lockfile drvRef) & canonical source trees (default: true). */
   readonly includeDerivation?: boolean
+  /**
+   * Run Tier 0 deterministic `quickjs-inline` reducer verification (`chronolog-prop-qjs`)
+   * and record unsigned `verifyDrvRef` + `verifyResultRef` in the bundle and lockfile.
+   */
+  readonly verify?: boolean | PackVerifyOptions
   /** Additional bare specifiers to keep external (always keeps chronolog:* and chronolog/* external). */
   readonly external?: readonly string[]
 }
@@ -60,6 +80,9 @@ export interface PackedEntryResult {
   readonly pkgRef: string
   readonly drvHash?: string
   readonly drvRef?: string
+  readonly verifyDrvRef?: string
+  readonly verifyResultRef?: string
+  readonly verifyResult?: VerifyResultNode
   readonly manifest: ChronologPackageNode
   readonly diagnostics: readonly DeterminismDiagnostic[]
 }
@@ -178,6 +201,55 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
 
     const pkg = await putPinnedPackage(cas, built, params, entry.dependencies ?? {}, partition)
 
+    let verifyDrvRef: string | undefined
+    let verifyResultRef: string | undefined
+    let verifyResult: VerifyResultNode | undefined
+    // Tier 0 automatic verification: when `verify` is omitted (not explicitly `false`),
+    // automatically verify any entry that defines a reducer (`reduce(` or `reduce:`).
+    const looksLikeReducer = Object.values(compiledFiles).some(code => /\breduce\s*\(|\breduce\s*:|\bdefineReducer\s*\(/u.test(code))
+    // Default-on Tier 0 verification for reducer modules (unless explicitly disabled with `verify: false`).
+    // Skips auto-verify for SQLite-backed reducers when `verify` is omitted (no SQLite driver in pure prop-qjs)
+    // or when `@chronolog/peer-session/kernel` is not installed in standalone pack-only mode.
+    const usesSqlite = pkg.manifest.builtins.includes('chronolog:sqlite')
+    const shouldVerify = options.verify === false
+      ? false
+      : (options.verify !== undefined || (looksLikeReducer && !usesSqlite))
+    if (shouldVerify) {
+      let verifyReducerPackageFn: typeof verifyReducerPackage | null = null
+      try {
+        const kernelMod = await import('@chronolog/peer-session/kernel')
+        verifyReducerPackageFn = kernelMod.verifyReducerPackage
+      } catch (err) {
+        if (options.verify !== undefined) {
+          throw new Error(`PACK_VERIFY_REQUIRES_PEER_SESSION_KERNEL:${err instanceof Error ? err.message : String(err)}`, { cause: err })
+        }
+      }
+      if (verifyReducerPackageFn !== null) {
+        const vOpts = options.verify !== undefined && typeof options.verify === 'object' ? options.verify : {}
+        const verified = await verifyReducerPackageFn({
+          cas,
+          targetRef: pkg.ref,
+          ...(entry.verifySuiteRef === undefined ? {} : { suiteRef: entry.verifySuiteRef }),
+          exportName: entry.verifyExportName ?? 'default',
+          ...(vOpts.seeds === undefined ? {} : { seeds: vOpts.seeds }),
+          ...(vOpts.runsPerSeed === undefined ? {} : { runsPerSeed: vOpts.runsPerSeed }),
+          ...(vOpts.maxSteps === undefined ? {} : { maxSteps: vOpts.maxSteps }),
+          ...(vOpts.maxFuel === undefined ? {} : { maxFuel: vOpts.maxFuel }),
+          partition,
+        })
+        verifyDrvRef = verified.drvRef
+        verifyResultRef = verified.outputRef
+        verifyResult = verified.result
+        if (vOpts.failOnRefuted !== false && options.verify !== undefined && verified.result.verdict === 'refuted') {
+          throw new Error(`PACK_VERIFY_REFUTED:${alias}:${verified.result.reason ?? 'failed'}`)
+        }
+        const vSub = await cas.collectSubgraph([verified.drvHash, verified.outputHash], { allowedPartition: partition, maxNodes: 4096, maxBytes: 32 * 1024 * 1024 })
+        for (const node of vSub) {
+          collectedNodes.set(`${node.partition}:${node.hash}`, node)
+        }
+      }
+    }
+
     imports[alias] = pkg.ref
     entriesOut[alias] = {
       alias,
@@ -185,12 +257,17 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
       pkgRef: pkg.ref,
       ...(drvHash === undefined ? {} : { drvHash }),
       ...(drvRef === undefined ? {} : { drvRef }),
+      ...(verifyDrvRef === undefined ? {} : { verifyDrvRef }),
+      ...(verifyResultRef === undefined ? {} : { verifyResultRef }),
+      ...(verifyResult === undefined ? {} : { verifyResult }),
       manifest: pkg.manifest,
       diagnostics: entryDiagnostics,
     }
     lockEntries[alias] = {
       pkgRef: pkg.ref,
       ...(drvRef === undefined ? {} : { drvRef }),
+      ...(verifyDrvRef === undefined ? {} : { verifyDrvRef }),
+      ...(verifyResultRef === undefined ? {} : { verifyResultRef }),
       runtime: pkg.manifest.runtime,
       builtins: pkg.manifest.builtins,
       dependencies: pkg.manifest.dependencies,

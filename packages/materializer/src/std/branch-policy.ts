@@ -52,6 +52,10 @@ function branchWriteAllowed(ctx, author, policy, isPublisher) {
  * apply one identical reducer-owned policy.
  */
 export const BRANCH_READ_AND_ROUTING_JS = String.raw`
+function branchOwn(obj, key) {
+  return obj !== null && obj !== undefined && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+}
+
 /**
  * The org groups the host attested for a principal: \`attested.attestation.payload.groups\` of the
  * \`$admission\` records of its admitted keys (or of its account), which the admission reducer
@@ -82,8 +86,8 @@ function branchAttestedGroups(ctx, principal) {
 }
 
 function branchReadAllowed(ctx, branches, branch, rawPrincipal) {
-  const entry = branches && typeof branches === 'object' ? branches[branch] : null;
-  if (!entry) return { allowed: false, hidden: true };
+  const entry = branchOwn(branches, branch);
+  if (!entry || typeof entry !== 'object') return { allowed: false, hidden: true };
   const policy = entry.policy && typeof entry.policy === 'object' ? entry.policy : { kind: 'shared', read: { mode: 'all' } };
   const read = policy.read && typeof policy.read === 'object' ? policy.read : { mode: 'all' };
   const hidden = read.hidden === true;
@@ -127,7 +131,7 @@ function branchResolveForPrincipal(ctx, cur, rawPrincipal, availableBranches) {
     .filter(name => branchReadAllowed(ctx, branches, name, p).allowed)
     .sort((a, b) => (a === defaultBranch ? -1 : b === defaultBranch ? 1 : (a < b ? -1 : a > b ? 1 : 0)));
   const tryBranch = candidate => {
-    if (typeof candidate !== 'string' || !candidate || !branches[candidate]) return null;
+    if (typeof candidate !== 'string' || !candidate || !branchOwn(branches, candidate)) return null;
     if (!branchReadAllowed(ctx, branches, candidate, p).allowed) return null;
     if (avail !== null && !avail.has(candidate)) return null;
     return candidate;
@@ -137,24 +141,24 @@ function branchResolveForPrincipal(ctx, cur, rawPrincipal, availableBranches) {
   const inviteIds = Array.isArray(p.inviteIds) ? p.inviteIds.filter(id => typeof id === 'string') : [];
   const linkId = typeof p.linkId === 'string' && p.linkId ? p.linkId : null;
   if (accountId) {
-    const byAcc = tryBranch(routes['account:' + accountId]);
+    const byAcc = tryBranch(branchOwn(routes, 'account:' + accountId));
     if (byAcc) return { branch: byAcc, defaultBranch, personalized: byAcc !== defaultBranch, readable };
   }
   for (const pk of keys) {
-    const byPk = tryBranch(routes['pk:' + pk]);
+    const byPk = tryBranch(branchOwn(routes, 'pk:' + pk));
     if (byPk) return { branch: byPk, defaultBranch, personalized: byPk !== defaultBranch, readable };
   }
   for (const inv of inviteIds) {
-    const byInv = tryBranch(routes['invite:' + inv]);
+    const byInv = tryBranch(branchOwn(routes, 'invite:' + inv));
     if (byInv) return { branch: byInv, defaultBranch, personalized: byInv !== defaultBranch, readable };
   }
   if (linkId) {
-    const byLink = tryBranch(routes['link:' + linkId]);
+    const byLink = tryBranch(branchOwn(routes, 'link:' + linkId));
     if (byLink) return { branch: byLink, defaultBranch, personalized: byLink !== defaultBranch, readable };
   }
   if (accountId) {
     for (const name of Object.keys(branches).sort()) {
-      const entry = branches[name];
+      const entry = branchOwn(branches, name);
       if (entry && entry.policy && entry.policy.kind === 'personal' && entry.policy.owner && entry.policy.owner.accountId === accountId) {
         const personal = tryBranch(name);
         if (personal) return { branch: personal, defaultBranch, personalized: personal !== defaultBranch, readable };
@@ -237,8 +241,8 @@ export function evaluateBranchRead(
   principal: BranchReadPrincipal,
   members: readonly BranchAdmissionMemberLike[] = [],
 ): { readonly allowed: boolean; readonly hidden: boolean } {
-  const entry = state.branches[branch]
-  if (!entry) return { allowed: false, hidden: true }
+  const entry = Object.hasOwn(state.branches, branch) ? state.branches[branch] : undefined
+  if (!entry || typeof entry !== 'object') return { allowed: false, hidden: true }
   const policy = entry.policy ?? { kind: 'shared', read: { mode: 'all' } }
   const read = policy.read ?? { mode: 'all' }
   const hidden = read.hidden === true
@@ -285,26 +289,27 @@ export function resolveBranchForPrincipal(
     .filter(name => evaluateBranchRead(state, name, principal, members).allowed)
     .sort((a, b) => (a === defaultBranch ? -1 : b === defaultBranch ? 1 : (a < b ? -1 : a > b ? 1 : 0)))
   const tryBranch = (candidate: string | undefined): string | null => {
-    if (!candidate || !state.branches[candidate]) return null
+    if (!candidate || !Object.hasOwn(state.branches, candidate) || !state.branches[candidate]) return null
     if (!evaluateBranchRead(state, candidate, principal, members).allowed) return null
     if (avail !== null && !avail.has(candidate)) return null
     return candidate
   }
+  const routeOf = (key: string): string | undefined => Object.hasOwn(state.routes, key) ? state.routes[key] : undefined
   const accountId = principal.accountId || null
   if (accountId) {
-    const byAcc = tryBranch(state.routes[`account:${accountId}`])
+    const byAcc = tryBranch(routeOf(`account:${accountId}`))
     if (byAcc) return { branch: byAcc, defaultBranch, personalized: byAcc !== defaultBranch, readable }
   }
   for (const pk of principal.keys ?? []) {
-    const byPk = tryBranch(state.routes[`pk:${pk}`])
+    const byPk = tryBranch(routeOf(`pk:${pk}`))
     if (byPk) return { branch: byPk, defaultBranch, personalized: byPk !== defaultBranch, readable }
   }
   for (const inv of principal.inviteIds ?? []) {
-    const byInv = tryBranch(state.routes[`invite:${inv}`])
+    const byInv = tryBranch(routeOf(`invite:${inv}`))
     if (byInv) return { branch: byInv, defaultBranch, personalized: byInv !== defaultBranch, readable }
   }
   if (principal.linkId) {
-    const byLink = tryBranch(state.routes[`link:${principal.linkId}`])
+    const byLink = tryBranch(routeOf(`link:${principal.linkId}`))
     if (byLink) return { branch: byLink, defaultBranch, personalized: byLink !== defaultBranch, readable }
   }
   if (accountId) {

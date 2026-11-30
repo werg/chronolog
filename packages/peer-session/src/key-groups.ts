@@ -117,6 +117,13 @@ export type GroupHistory = 'visible' | 'from-join'
 
 type OpOptions = { readonly operationId?: string; readonly authorTimestampMs?: bigint }
 
+export interface KeyGroupTraceEvent {
+  readonly action: 'install-key' | 'rotate-epoch' | 'rewrap-pending'
+  readonly group: string
+  readonly epoch: number
+  readonly opId?: string
+}
+
 export interface KeyGroupsOptions {
   readonly logId: string
   readonly privateLog: boolean
@@ -140,6 +147,7 @@ export interface KeyGroupsOptions {
   readonly submit: (input: ApplicationSubmission) => Promise<ApplicationOperation>
   /** Wait for queued materialization (reads below then see the latest state). */
   readonly flush: () => Promise<void>
+  readonly onTrace?: (event: KeyGroupTraceEvent) => void
 }
 
 export class KeyGroups {
@@ -182,11 +190,18 @@ export class KeyGroups {
 
   get missingTreeCount(): number { return this.#missingTreeCasHashes.size }
 
+  #emitTrace(event: KeyGroupTraceEvent): void {
+    const fn = this.#o.onTrace
+    if (fn === undefined) return
+    try { fn(event) } catch { /* diagnostic observer must never interfere with key management */ }
+  }
+
   /** Install a key for `(group, epoch)` (default group unless given; `registry` for private groups). */
   async installEpochKey(epoch: number, key: Uint8Array, group: string = DEFAULT_KEY_GROUP, registry: string = KEYS_REGISTRY): Promise<void> {
     check(Number.isSafeInteger(epoch) && epoch >= 0 && key instanceof Uint8Array && key.length === 32, 'EPOCH_KEY_INVALID')
     check(typeof group === 'string' && group.length > 0, 'GROUP_ID_INVALID')
     await this.#keys.install(keyGroupSlot(group, registry), epoch, key)
+    this.#emitTrace({ action: 'install-key', group, epoch })
   }
 
   /** Zero every held key; `purgeStore` also deletes the persisted copies. */
@@ -538,6 +553,7 @@ export class KeyGroups {
         epoch: newestEpoch,
         commitment: newestCommitment,
       })
+      this.#emitTrace({ action: 'rewrap-pending', group, epoch: newestEpoch, opId })
       rewrapped = true
     }
     if (settled.length > 0) await this.#o.facts.dropSettled(settled)
@@ -1070,6 +1086,7 @@ export class KeyGroups {
       ...opFields(options),
       updates: [built.update],
     })
+    this.#emitTrace({ action: 'rotate-epoch', group, epoch: built.epoch })
     return {
       epoch: built.epoch,
       ...(built.treeRef === undefined ? {} : { treeRef: built.treeRef, copathBoxes: built.copathBoxes ?? 0 }),

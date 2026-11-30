@@ -34,7 +34,16 @@ export type {
   CheckpointBootstrapSnapshot,
 } from './session.js'
 export type * from './session-types.js'
-export type { SnapshotDelta, SnapshotRejection, SnapshotTrustMode } from './snapshot.js'
+export type { SnapshotDelta, SnapshotRejection, SnapshotTraceEvent, SnapshotTrustMode } from './snapshot.js'
+export type { KeyGroupTraceEvent } from './key-groups.js'
+export {
+  assertSnapshotFsmInvariants,
+  effectiveSnapshotTrust,
+  isCurrentAdmin,
+  stepSnapshotFsm,
+  type SnapshotFsmAction,
+  type SnapshotFsmState,
+} from './snapshot-fsm.js'
 // Runtime derivation helpers live in './kernel' (they load the materializer); the passive index re-exports types only.
 export type { DerivationTrust, DerivationSanction, DerivationTrustOptions, PublicationDerivationInput, VerificationMode } from './derivation-trust.js'
 export type * from './operation.js'

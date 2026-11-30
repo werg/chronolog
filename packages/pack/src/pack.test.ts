@@ -184,4 +184,56 @@ describe('@chronolog/pack — determinism linter, npm tarball ingester, lockfile
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('auto-verifies a reducer importing standard chronolog/reducer under default packReducers()', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'chronolog-pack-std-'))
+    try {
+      await writeFile(
+        join(dir, 'std-counter.ts'),
+        `
+import { defineReducer } from 'chronolog/reducer';
+export default defineReducer({
+  initialState: 0,
+  actions: {
+    inc(state: number, payload: { d?: number }) {
+      const d = typeof payload?.d === 'number' ? Math.trunc(payload.d) : 1;
+      return { ok: true, state: (typeof state === 'number' ? state : 0) + d };
+    },
+  },
+  query(state: number) { return typeof state === 'number' ? state : 0; },
+});
+`,
+      )
+      // Default `verify` omitted -> Tier 0 automatically verifies even with external `chronolog/reducer` import!
+      const packed = await packReducers({
+        cwd: dir,
+        entries: { '@app/std-counter': './std-counter.ts' },
+      })
+      const entry = packed.entries['@app/std-counter']!
+      expect(entry.verifyDrvRef).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
+      expect(entry.verifyResult?.verdict).toBe('passed-bounded')
+
+      // Independent replay in a brand-new empty CAS populated ONLY from `packed.casNodes`,
+      // with ZERO out-of-band `imports` option supplied, MUST reproduce `verifyResultRef` byte-for-byte!
+      const { ContentAddressedStore, MemoryBytesStore } = await import('@chronolog/records')
+      const { evaluateDerivation, QuickJsSandbox } = await import('@chronolog/materializer')
+      const freshCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      for (const n of packed.casNodes) {
+        await freshCas.putRaw(n.hash, n.bytes, n.partition)
+      }
+      const sandbox = new QuickJsSandbox()
+      try {
+        const replayed = await evaluateDerivation({
+          drvRefOrHash: entry.verifyDrvRef!,
+          cas: freshCas,
+          sandbox,
+        })
+        expect(replayed.outputRef).toBe(entry.verifyResultRef)
+      } finally {
+        sandbox.dispose()
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

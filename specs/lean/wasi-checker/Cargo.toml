@@ -1,0 +1,19 @@
+[package]
+name = "nanoda-lean4"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Deterministic wasm32-wasip1 Lean 4 dependent-type kernel certificate checker backed by ammkrn/nanoda_lib"
+
+[[bin]]
+name = "nanoda-lean4"
+path = "src/main.rs"
+
+[dependencies]
+nanoda_lib = { path = "vendor/nanoda_lib" }
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+lto = true
+strip = true
