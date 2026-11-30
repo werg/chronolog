@@ -244,7 +244,8 @@ describe('reducer worker host', () => {
     for (let i = 0; i < 200 && (await live.query('slow')).value === null; i++) await new Promise(resolve => setTimeout(resolve, 10))
     expect((await live.query('slow')).value).toMatchObject({ n: 1 })
 
-    // Calibrate a ~5 s reducer call on this machine (the difference of two calls cancels overheads).
+    // Calibrate a ~3.5 s reducer call on this machine (the difference of two calls cancels overheads).
+    // Not longer: two workers spin it at once, beside other test files' timing checks.
     const timed = async (spin: number, ts: bigint): Promise<number> => {
       const t0 = performance.now()
       await (await peer.submit({ authorTimestampMs: ts, operationId: `calibrate-${ts}`, updates: [{ topic: 'slow', input: { spin } }] })).materialized()
@@ -252,7 +253,7 @@ describe('reducer worker host', () => {
     }
     const base = await timed(10, 1_400n)
     const per = Math.max(1e-6, (await timed(10_000_000, 1_500n) - base) / 10_000_000)
-    const spin = Math.min(200_000_000, Math.max(40_000_000, Math.round(5_000 / per)))
+    const spin = Math.min(150_000_000, Math.max(30_000_000, Math.round(3_500 / per)))
     for (let i = 0; i < 400 && ((await live.query('slow')).value as { n?: number } | null)?.n !== 3; i++) await new Promise(resolve => setTimeout(resolve, 10))
     expect((await live.query('slow')).value).toMatchObject({ n: 3 })
     let maxGap = 0, last = performance.now()
@@ -290,7 +291,8 @@ describe('reducer worker host', () => {
 
       // Then it converges.
       await (await live.submit({ authorTimestampMs: 5_000n, operationId: 'after', updates: [{ topic: 'counter', input: {} }], awaitMaterialized: true })).materialized()
-      for (let i = 0; i < 400 && live.revision().stateRoot !== peer.revision().stateRoot; i++) await new Promise(resolve => setTimeout(resolve, 10))
+      // The peer replays the same long call on its own worker (slower on a loaded machine).
+      for (let i = 0; i < 3_000 && live.revision().stateRoot !== peer.revision().stateRoot; i++) await new Promise(resolve => setTimeout(resolve, 10))
       expect((await live.query('slow')).value).toMatchObject({ n: 4 })
       expect((await live.query('counter')).value).toBe(3)
       expect(live.revision().stateRoot).toBe(peer.revision().stateRoot)
