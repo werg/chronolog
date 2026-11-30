@@ -28,7 +28,7 @@ import {
   type AdmissionEvidence,
   type SigningIdentity,
 } from '@chronolog/authority'
-import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
+import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
 import type { ComputationResult } from '@chronolog/protocol'
 import type { DerivationTrust } from './derivation-trust.js'
 import { parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
@@ -219,6 +219,8 @@ export class SessionSnapshots {
   /** Frontier op ids of the persisted local cache: ops a reopen never needs again. */
   #persistedFrontier: ReadonlySet<string> = new Set()
   #replayBase: { readonly computation: ComputationResult; readonly verification: ReplayCheckpointBase['verification'] | null } | null = null
+  /** An adopted, settled frontier without a derivation: the base for history-free checkpoints. */
+  #stateBase: ReplayStateBase | null = null
   /** State at the latest verified checkpoint (computed once per checkpoint, for export). */
   #attested: { readonly key: string; readonly cache: KernelMaterializedCache; readonly roots: ReadonlySet<string>; readonly partitions: SnapshotBundleHeader['partitions']; readonly derivation: ComputationResult } | null = null
 
@@ -249,6 +251,14 @@ export class SessionSnapshots {
     const base = this.#replayBase
     return base === null || base.verification === null || this.#provisional !== null || this.#o.controlProvisional()
       ? null : { computation: base.computation, verification: base.verification }
+  }
+
+  /**
+   * The adopted frontier as a state-only base, when no derivation carried it: a replica booted
+   * from a snapshot checkpoints, forks and exports by replaying only the ops after it.
+   */
+  get checkpointStateBase(): ReplayStateBase | null {
+    return this.#stateBase === null || this.#replayBase !== null || this.#provisional !== null || this.#o.controlProvisional() ? null : this.#stateBase
   }
 
   /** Forget the provisional / trusted frontier (the kernel it rested on was replaced). */
@@ -283,6 +293,7 @@ export class SessionSnapshots {
 
   #invalidateComputation(): void {
     if (this.#replayBase !== null) this.#replayBase = { ...this.#replayBase, verification: null }
+    this.#stateBase = null
   }
 
   async #open(bytes: Uint8Array, ownStore = false): Promise<OpenedSnapshotBundle | null> {
@@ -399,6 +410,8 @@ export class SessionSnapshots {
     this.#replayBase = computation === null ? null : {
       computation, verification: trust === 'provisional' ? null : trust === 'trusted' ? 'administrator-trusted' : 'admitted',
     }
+    this.#stateBase = computation !== null || trust === 'provisional' ? null
+      : { cache, verification: trust === 'trusted' ? 'administrator-trusted' : 'admitted' }
     this.#cacheHits++
     const frontier: Provisional = {
       sealer: header?.sealer ?? this.#o.identity.publicKey,
@@ -578,6 +591,7 @@ export class SessionSnapshots {
 
   #reject(pending: Provisional, trusted: boolean): void {
     this.#replayBase = null
+    this.#stateBase = null
     this.#rejectedBundles.add(rejectionKey(pending.sealer, pending.stateRoot, pending.historyDigest))
     this.record({
       kind: 'snapshot_rejected',
@@ -698,16 +712,17 @@ export class SessionSnapshots {
       return { cache: attested.cache, roots, partitions: attested.partitions, evidence: attested.evidence, derivation: attested.derivation }
     }
     if (includeDerivation) {
-      const base = this.checkpointBase
+      const base = this.checkpointBase, stateBase = this.checkpointStateBase
       const checkpoint = await this.#o.replayCheckpoint({
         inputs: [...this.#o.facts.allKernelInputs(this.#o.blindHostMode).values()],
         scope: 'state',
         materialized: kernel,
-        ...(base === null ? {} : { base }),
+        ...(base !== null ? { base } : stateBase !== null ? { stateBase } : {}),
       })
       const cache = await readReplayCheckpoint(this.#o.cas, checkpoint.derivation.outputRef, this.#o.privateLog && !this.#o.blindHostMode ? 'private' : 'public')
       if (cache.stateRoot !== kernel.revision('local').stateRoot || cache.historyDigest !== kernel.revision('local').historyDigest) return null
       this.#replayBase = { computation: checkpoint.derivation, verification: 'admitted' }
+      this.#stateBase = null
       const roots = new Set([parseCasRef(checkpoint.derivation.drvRef), parseCasRef(checkpoint.derivation.outputRef)])
       for (const root of Object.values(cache.executionState)) roots.add(parseCasRef(root))
       return { cache, roots, partitions: kernel.partitionRoots(), evidence: [], derivation: checkpoint.derivation }

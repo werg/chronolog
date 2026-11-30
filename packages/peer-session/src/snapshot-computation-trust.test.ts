@@ -2,9 +2,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createSigningIdentity, decodeRecord, encodeRecord } from '@chronolog/authority'
 import { decodeSignedOperation, operationIdDigest, type ComputationResult } from '@chronolog/protocol'
 import { casRef, decodeDerivationNode, derivationInput, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
-import { computeStateRoot, decodeMaterializedCache, encodeMaterializedCache, evaluateDerivation, QuickJsSandbox } from '@chronolog/materializer'
+import { computeStateRoot, decodeMaterializedCache, replayHistoryIds, encodeMaterializedCache, evaluateDerivation, QuickJsSandbox } from '@chronolog/materializer'
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
+import { inspectBranch } from './branches.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationSession } from './session.js'
 import { createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
@@ -111,6 +112,34 @@ describe('snapshot computation trust boundaries', () => {
       const fresh = (await reopened.exportControlSnapshot({ includeDerivation: true }))!
       await verifyComputation(reopened, (await readSnapshotBundleHeader(fresh, reopened.logId))!.derivation!)
     }
+  })
+
+  it('a replica booted from a snapshot without history checkpoints and forks by replaying only later ops', async () => {
+    const f = await fixture('state', 'administrators')
+    const bundle = (await f.source.exportMaterializedSnapshot())!
+    expect((await readSnapshotBundleHeader(bundle, f.source.logId))!.derivation).toBeNull()
+    const booted = await f.open(f.writer)
+    expect(await booted.importMaterializedSnapshot(bundle)).toBe(true)
+    expect(booted.snapshotTrusted).toBe(true)
+    await (await booted.command('set', { key: 'later', value: 8 }, { authorTimestampMs: 3000n })).materialized()
+    const checkpoint = await booted.checkpoint()
+    expect(checkpoint.snapshot.stateRoot).toBe(booted.revision().stateRoot)
+    const drv = decodeDerivationNode((await booted.cas.get(parseCasRef(checkpoint.derivation.drvRef)))!.bytes)
+    // Its base is the adopted state (and its coverage), not history it never held.
+    expect(derivationInput(drv, 'state')).toBeDefined()
+    expect(derivationInput(drv, 'base')).toBeUndefined()
+    const covered = (await readSnapshotBundleHeader(bundle, f.source.logId))!.ops.ids
+    expect(covered.length).toBeGreaterThan(0)
+    // The step's operations are only those after the adopted state; the frontier covers both.
+    const replayed = await replayHistoryIds(booted.cas, derivationInput(drv, 'operations')!)
+    expect(replayed.length).toBeGreaterThan(0)
+    expect(replayed.some(id => covered.includes(id))).toBe(false)
+    expect(covered.every(id => checkpoint.opIds.includes(id))).toBe(true)
+    await verifyComputation(booted, checkpoint.derivation)
+    const branch = await booted.fork({ authorTimestampMs: 4000n })
+    const source = inspectBranch(branch.genesisBytes).sourceCheckpoint!
+    await verifyComputation(booted, source.derivation)
+    expect(derivationInput(decodeDerivationNode((await booted.cas.get(parseCasRef(source.derivation.drvRef)))!.bytes), 'state')).toBeDefined()
   })
 
   it.each(['state', 'control'] as const)('retains the original administrator seal for %s reloads and revokes its composition trust', async scope => {

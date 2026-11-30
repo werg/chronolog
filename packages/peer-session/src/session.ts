@@ -406,6 +406,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       evidence: request.evidence ?? this.#facts.evidenceList(),
       pinnedFrontier: request.pinnedFrontier === undefined ? this.#admission.pinnedFrontier : request.pinnedFrontier,
       ...(request.base === undefined ? {} : { base: request.base }),
+      ...(request.stateBase === undefined ? {} : { stateBase: request.stateBase }),
       ...(request.throughMs === undefined ? {} : { throughMs: request.throughMs }),
       ...(request.materialized === undefined ? {} : { materialized: request.materialized }),
       ...(request.scope === 'control' ? {} : { branchInitialState: this.#kernels.branchInitialState }),
