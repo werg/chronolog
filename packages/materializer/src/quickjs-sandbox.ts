@@ -79,6 +79,23 @@ function memoVerify(key: string, message: Uint8Array, verify: () => boolean): bo
   return ok
 }
 export const CAS_BUILTIN_ID = 'cas@1'
+
+/** Interrupt ticks between heap measurements once past the first 64 (see `heapUsedBytes`). */
+const MEMORY_CHECK_TICKS = 64
+
+/**
+ * Bytes the runtime's heap holds, as QuickJS itself computes them (`JS_ComputeMemoryUsage`:
+ * objects, shapes, atoms, strings, array elements, bytecode). This wasm build has no
+ * `malloc_usable_size` ("malloc_usable_size unavailable"), so the engine's malloc counter grows by
+ * only 8 bytes per live allocation and `setMemoryLimit` bounds the allocation count, not bytes: a
+ * loop of large arrays or strings runs until the wasm heap itself is exhausted (gigabytes,
+ * seconds). This walk is exact and deterministic (a function of the heap graph), and it writes to
+ * a C string, never to the JS heap, so measuring does not change what it measures.
+ */
+function heapUsedBytes(runtime: QuickJSRuntime): number {
+  const match = /^memory used\s+\d+\s+(\d+)/mu.exec(runtime.dumpMemoryUsage())
+  return match === null ? 0 : Number(match[1])
+}
 /** Builtin ids the native jets reproduce. */
 const JET_BUILTIN_IDS: Readonly<Record<string, string>> = { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID }
 /**
@@ -1186,6 +1203,8 @@ export class QuickJsSandbox {
     let missingDep: MissingDependencyError | null = null
     const moduleLoadState: { error: Error | null } = { error: null }
     let timedOut = false
+    /** The heap outgrew `maxMemoryBytes` (see `heapUsedBytes`); the call ends `vm:limit`. */
+    let memoryExceeded = false
     let healthy = true
     const deadline = local ? Date.now() + this.#watchdogMs : Infinity
     /** Charge a host bridge; a thrown FuelExhaustedError latches the meter (interrupt follows). */
@@ -1249,8 +1268,20 @@ export class QuickJsSandbox {
       // Deterministic fuel metering: one unit per interrupt tick (the tick counter lives in the fresh
       // context, so tick positions are identical on every replica). Wall clock only for local reads.
       const interrupt = (): boolean => {
-        if (missingDep !== null || fuel.exhausted || stack.exhausted) return true
+        if (missingDep !== null || fuel.exhausted || stack.exhausted || memoryExceeded) return true
         try { fuel.charge(1) } catch { return true }
+        // QuickJS's own limit cannot see most bytes in this build (see `heapUsedBytes`), so the heap
+        // is measured here, at deterministic fuel positions: every power of two up to 64, then every
+        // 64 ticks. A run whose live heap outgrows the limit stops at the next measurement instead
+        // of growing the wasm heap to gigabytes first. The limit binds the live heap at those
+        // positions: memory freed again between two of them (QuickJS frees by reference count) is
+        // not seen.
+        const used = fuel.used
+        if ((used <= MEMORY_CHECK_TICKS ? (used & (used - 1)) === 0 : used % MEMORY_CHECK_TICKS === 0) &&
+            heapUsedBytes(runtime) > input.maxMemoryBytes) {
+          memoryExceeded = true
+          return true
+        }
         if (local && Date.now() > deadline) {
           timedOut = true
           return true
@@ -1429,6 +1460,7 @@ export class QuickJsSandbox {
         const preludeFailure = (): ReducerInvocationResult => {
           if (missingDep !== null) throw missingDep as Error
           if (timedOut) throw new OperationalTimeoutError()
+          if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
           if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
           return { ok: false, code: 'vm:prelude_failed' }
         }
@@ -1938,12 +1970,14 @@ export class QuickJsSandbox {
             const dumped = ctx.dump(loadRes.error) as unknown
             loadRes.error.dispose()
             if (missingDep !== null) throw missingDep as Error
+            if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
             if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
             if (timedOut) throw new OperationalTimeoutError()
             return { ok: false, code: 'vm:module_load_error', detail: moduleLoadState.error !== null ? moduleLoadState.error.message : formatJsError(dumped) }
           }
           entry = own(loadRes.value)
           if (missingDep !== null) throw missingDep as Error
+          if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
           if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
           if (timedOut) throw new OperationalTimeoutError()
           phase1 = false
@@ -2035,6 +2069,7 @@ export class QuickJsSandbox {
           const dumped = ctx.dump(runResult.error) as unknown
           runResult.error.dispose()
           if (missingDep !== null) throw missingDep as Error
+          if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
           if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
           if (timedOut) throw new OperationalTimeoutError()
           if (
@@ -2064,6 +2099,7 @@ export class QuickJsSandbox {
           return { ok: false, code, detail }
         }
         if (missingDep !== null) throw missingDep as Error
+        if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
         if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
         if (timedOut) throw new OperationalTimeoutError()
         if (runResult.kind === 'missing') {
@@ -2098,7 +2134,7 @@ export class QuickJsSandbox {
       throw err
     } finally {
       cell.call = UNBOUND_CALL
-      if (timedOut || fuel.exhausted || missingDep !== null || stack.exhausted) healthy = false
+      if (timedOut || fuel.exhausted || missingDep !== null || stack.exhausted || memoryExceeded) healthy = false
       if (slot !== undefined) {
         slot.busy = false
         if (stack.corrupted) retireVmImageSlot(slot)

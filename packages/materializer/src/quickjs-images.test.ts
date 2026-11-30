@@ -20,6 +20,12 @@ export default {
     if (p.mode === 'throw') throw new Error('boom ' + calls);
     if (p.mode === 'reject') ctx.reject('nope', 'detail ' + calls);
     if (p.mode === 'oom') { const a = []; for (;;) a.push(new Array(10000).fill(calls)); }
+    if (p.mode === 'arrays') {
+      const a = [];
+      let x = 0;
+      for (let i = 0; i < p.k; i++) { a.push(new Array(10000).fill(i)); for (let j = 0; j < 200; j++) x += j; }
+      return { ok: true, state: a.length };
+    }
     if (p.mode === 'deep') { const f = (n) => f(n + 1) + 1; return f(0); }
     if (p.mode === 'invalid') return { ok: true, state: { bad: () => 1 } };
     if (p.mode === 'query') return { ok: true, state: ctx.query('other', { n: p.n }) };
@@ -89,6 +95,19 @@ describe('warm QuickJS images', () => {
       if (mode === 'query') expect(res).toMatchObject({ ok: true, value: { ok: true, state: { state: 7, n: 3 } } })
       expect(await threeWays(fresh, warm, input({ payload: { loop: 1 } })))
         .toMatchObject({ ok: true, value: { ok: true, state: { calls: 1, leak: 1 } } })
+    } finally { fresh.dispose(); warm.dispose() }
+  })
+
+  it('bound the heap in bytes, not allocations: large arrays past maxMemoryBytes end vm:limit on every path', async () => {
+    // Each array holds 10,000 elements (~80 KB), kept live across several interrupt ticks. QuickJS's
+    // own limit counts allocations in this build, so 32 MB of arrays used to pass an 8 MiB limit
+    // (and an endless loop ran to gigabytes).
+    const input = await setup()
+    const fresh = new QuickJsSandbox({ vmImages: false })
+    const warm = new QuickJsSandbox()
+    try {
+      expect(await threeWays(fresh, warm, input({ payload: { mode: 'arrays', k: 50 } }))).toMatchObject({ ok: true, value: { ok: true, state: 50 } })
+      expect(await threeWays(fresh, warm, input({ payload: { mode: 'arrays', k: 400 } }))).toMatchObject({ ok: false, code: 'vm:limit' })
     } finally { fresh.dispose(); warm.dispose() }
   })
 
