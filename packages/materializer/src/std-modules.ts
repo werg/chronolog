@@ -433,7 +433,7 @@ export const signedReleases = {
       if (typeof input.opId === 'string') {
         const branchNames = typeof input.branch === 'string' ? [input.branch] : [cur.defaultBranch, ...Object.keys(cur.branches).filter(n => n !== cur.defaultBranch)];
         for (const name of branchNames) {
-          const b = cur.branches[name];
+          const b = branchOwn(cur.branches, name);
           if (!b) continue;
           if (b.current && b.current.opId === input.opId) return b.current;
           const found = (Array.isArray(b.history) ? b.history : []).find(r => r.opId === input.opId);
@@ -442,7 +442,7 @@ export const signedReleases = {
         return null;
       }
       const targetName = typeof input.branch === 'string' ? input.branch : cur.defaultBranch;
-      const entry = cur.branches[targetName] || null;
+      const entry = branchOwn(cur.branches, targetName) || null;
       const hist = entry && Array.isArray(entry.history) ? entry.history : [];
       if (Number.isSafeInteger(input.revision)) {
         if (entry && entry.current && entry.current.revision === input.revision) return entry.current;

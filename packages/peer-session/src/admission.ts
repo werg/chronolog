@@ -4,6 +4,7 @@
  * `session.admission.*` API (status, policies, checkpoints, evidence, checkpoint bootstrap) and
  * the `$seals` readers.
  */
+import { bytesToHex } from '@chronolog/canonical'
 import { privateSealsTopic, isControlTopic, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
 import {
   check,
@@ -565,12 +566,26 @@ export class SessionAdmission {
         check(stateBase.cache.frontierMaxTimestampMs <= options.throughMs && stateBase.cache.frontierOpIds.every(id =>
           this.#decision.includedOpIds.has(id) && !this.#decision.excludedOpIds.has(id)), 'CHECKPOINT_BASE_NOT_FINALIZED')
       }
-      const checkpoint = await this.#o.replayCheckpoint({
-        inputs: included, scope: privateLog ? 'control' : 'state',
-        evidence: this.#decision.verifiedEvidence, pinnedFrontier: this.#pinnedFrontier,
-        throughMs: options.throughMs,
-        ...(stateBase !== null ? { stateBase } : base === null ? {} : { base }),
-      })
+      const checkpoint = await (async () => {
+        const req = {
+          inputs: included, scope: privateLog ? 'control' : 'state',
+          evidence: this.#decision.verifiedEvidence, pinnedFrontier: this.#pinnedFrontier,
+          throughMs: options.throughMs,
+        } as const
+        if (stateBase === null) return this.#o.replayCheckpoint({ ...req, ...(base === null ? {} : { base }) })
+        try {
+          return await this.#o.replayCheckpoint({ ...req, stateBase })
+        } catch (error) {
+          // A concurrent or equivocating checkpoint at the same frontier can admit an op at or
+          // before `stateBase.cache.frontierMaxTimestampMs`. Fall back to full replay (or history
+          // base) when every covered op is still held locally, instead of bricking checkpointing.
+          const includedIds = new Set(included.map(i => bytesToHex(i.opId)))
+          const rewind = error instanceof Error &&
+            ['KERNEL_FRONTIER_REWIND', 'REPLAY_BASE_ADMISSION_CHANGED', 'REPLAY_BASE_THROUGH_REWIND'].includes(error.message)
+          if (!rewind || !stateBase.cache.frontierOpIds.every(id => includedIds.has(id))) throw error
+          return this.#o.replayCheckpoint({ ...req, ...(base === null ? {} : { base }) })
+        }
+      })()
       const snapshot: CheckpointBootstrapSnapshot = { ...checkpoint.snapshot, derivation: checkpoint.derivation }
       const { opIds } = checkpoint
       if (advancing) {
