@@ -6,7 +6,7 @@ import {
   MemoryBytesStore,
   putTreeDag,
 } from '@chronolog/records'
-import { signAuditAttestation, signBuildAttestation } from '@chronolog/materializer'
+import { signClaim } from '@chronolog/protocol'
 import { openApplicationDevice } from './device.js'
 import {
   createBytesStoreCasMirrorStore,
@@ -14,7 +14,7 @@ import {
   createCasMirrorHandler,
   MIRROR_ATTESTATION_LIMIT,
   type CasMirrorStore,
-  type MirrorBuildAttestation,
+  type MirrorDerivationClaim,
 } from './mirror.js'
 
 async function makeSigner() {
@@ -34,10 +34,10 @@ async function seedTree(store: CasMirrorStore, files: Readonly<Record<string, st
 const drvHash = 'a'.repeat(64)
 const outHash = 'b'.repeat(64)
 
-async function buildAttestation(runtime = 'chronolog-quickjs/v2'): Promise<MirrorBuildAttestation> {
+async function buildAttestation(runtime = 'chronolog-quickjs/v2'): Promise<MirrorDerivationClaim> {
   const signer = await makeSigner()
-  return signBuildAttestation(
-    { drvRef: casRef(drvHash), outputRef: casRef(outHash), runtime },
+  return signClaim(
+    { kind: 'build', drvRef: casRef(drvHash), outputRef: casRef(outHash), runtime },
     signer.publicKey,
     signer.privateKey,
   )
@@ -104,7 +104,7 @@ describe('CAS mirror attestation storage', () => {
     const pkgHash = 'c'.repeat(64)
     const audits = await Promise.all(Array.from({ length: 4 }, async () => {
       const signer = await makeSigner()
-      return signAuditAttestation({ pkgRef: casRef(pkgHash), verdict: 'approved' }, signer.publicKey, signer.privateKey)
+      return signClaim({ kind: 'audit', outputRef: casRef(pkgHash), verdict: 'approved' }, signer.publicKey, signer.privateKey)
     }))
     await Promise.all(audits.map(a => store.putAudit!(pkgHash, a as never)))
     expect(await store.listAudits!(pkgHash)).toHaveLength(4)

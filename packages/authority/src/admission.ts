@@ -1,5 +1,5 @@
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { canonicalComputationAttestationMessage, canonicalEventPayload, canonicalJson, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, signComputationAttestation, verifyEd25519, type ComputationResult, type JsonValue } from '@chronolog/protocol'
+import { canonicalClaimMessage, canonicalEventPayload, canonicalJson, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, HOST_PASS_CAPABILITIES, signClaim, verifyEd25519, type ComputationResult, type JsonValue } from '@chronolog/protocol'
 import { hex, recordDigest, signRecord, verifyRecord, type Signed, type SigningIdentity } from './codec.js'
 
 export interface AdmissionInclusion {
@@ -141,7 +141,7 @@ export function canonicalAdmissionCheckpointMessage(payload: SignedAdmissionChec
   hex(payload.logId)
   hex(payload.stateRoot)
   hex(payload.historyDigest)
-  const message = canonicalComputationAttestationMessage({
+  const message = canonicalClaimMessage({
     format: 'chronolog-attestation/v1', kind: 'checkpoint',
     ...payload.derivation, context: checkpointPayloadToJson(payload),
   })
@@ -162,7 +162,7 @@ export async function signAdmissionCheckpoint(
     if (!await verifyEd25519(hexToBytes(signer.publicKey), bytes, sig)) throw new Error('COMPUTATION_SIGNER_KEY_MISMATCH')
     return { signer: signer.publicKey, signature: bytesToHex(sig) }
   }
-  const signed = await signComputationAttestation({
+  const signed = await signClaim({
     kind: 'checkpoint', ...payload.derivation, context: checkpointPayloadToJson(payload),
   }, signer.publicKey, signer.privateKey)
   return { signer: signed.signer, signature: signed.signature }
@@ -299,13 +299,20 @@ export const HOST_ATTESTATION_DOMAIN = 'chronolog/host-attestation/v2'
  * materializing log, whose `expiresAtMs` is not after the admitting operation's
  * `authorTimestampMs`, or whose `issuedAt` puts that timestamp outside
  * `[issuedAt - HOST_ATTESTATION_SKEW_MS, issuedAt + HOST_ATTESTATION_MAX_AGE_MS]`
- * (`hostAttestationTimeError`).
+ * (`hostAttestationTimeError`). `grant` names what the record is: `member` (the default when
+ * absent) admits a member through `setMember`; `pass` is a host pass (`HostPassPayload`), which
+ * never admits a member.
  */
 export interface HostAttestationPayload {
   readonly logId: string
   readonly publicKey: string
   readonly issuedAt: number
   readonly expiresAtMs: number
+  /**
+   * `'member'` (or absent) admits a member; `'pass'` is a host pass (`HostPassPayload`). Typed
+   * through the index signature: an optional named property would add `undefined`, which
+   * `JsonValue` does not allow for consumers without `exactOptionalPropertyTypes`.
+   */
   readonly [field: string]: JsonValue
 }
 
@@ -361,78 +368,43 @@ export async function verifyHostAttestationV2<T extends HostAttestationPayload>(
   if (!/^[0-9a-f]{64}$/u.test(hostPublicKeyHex) || !/^[0-9a-f]{128}$/u.test(attestation.signature)) return false
   const p = attestation.payload
   if (p === null || typeof p !== 'object' || p.logId !== expected.logId) return false
+  if (p.grant !== undefined && p.grant !== 'member') return false
   if (hostAttestationTimeError(p, expected.atMs) !== null) return false
   let msg: Uint8Array
   try { msg = hostAttestationMessage(p) } catch { return false }
   return verifyEd25519(hexToBytes(hostPublicKeyHex), msg, hexToBytes(attestation.signature))
 }
 
-/** Domain tag of stateless per-operation capability attestations verified by `chronolog/admission`. */
-export const CAPABILITY_ATTESTATION_DOMAIN = 'chronolog/capability-attestation/v1'
-/** Default maximum lifetime (24 hours) for a capability attestation when the log policy does not override it. */
-export const CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000
-
 /**
- * Issuer-signed capability attestation attached to `OperationCore.attestation`: grants bounded
- * capabilities (e.g. `writer`, `scope:comment`) to `publicKey` on `logId` without adding the
- * author to `$admission.members` (keeps public-collaborative `$admission` O(moderators + bans)).
+ * A host pass: the same `chronolog/host-attestation/v2` record with `grant: 'pass'`, the
+ * `capabilities` it carries (a subset of `HOST_PASS_CAPABILITIES`, i.e. `writer`) and its
+ * `expiresAtMs`, attached to `OperationCore.attestation`. `chronolog/admission` honours it per
+ * operation under the policy's `passes`, never on a private log, and never as a member admission.
  */
-export interface CapabilityAttestationPayload {
-  readonly logId: string
-  readonly publicKey: string
+export interface HostPassPayload extends HostAttestationPayload {
+  readonly grant: 'pass'
   readonly capabilities: readonly string[]
-  readonly issuedAt: number
-  readonly expiresAtMs: number
-  readonly [field: string]: JsonValue
 }
 
-/** The canonical bytes signed by a `chronolog/capability-attestation/v1` attestation. */
-export function capabilityAttestationMessage(payload: CapabilityAttestationPayload): Uint8Array {
-  hex(payload.logId)
-  hex(payload.publicKey)
-  if (!Array.isArray(payload.capabilities) || payload.capabilities.length === 0 || payload.capabilities.length > 32 ||
-      payload.capabilities.some(c => typeof c !== 'string' || c.length === 0 || c.length > 64)) {
-    throw Object.assign(new Error('CAPABILITY_ATTESTATION_CAPS_INVALID'), { code: 'CAPABILITY_ATTESTATION_CAPS_INVALID' })
+/** Sign a host pass (`grant: 'pass'`) with the page's host attestation key. */
+export async function signHostPass(
+  payload: {
+    readonly logId: string
+    readonly publicKey: string
+    readonly capabilities: readonly string[]
+    readonly issuedAt: number
+    readonly expiresAtMs: number
+    readonly [field: string]: JsonValue
+  },
+  hostIdentity: SigningIdentity,
+): Promise<{ readonly payload: HostPassPayload; readonly signature: string }> {
+  const raw: unknown = payload.capabilities
+  const caps: readonly string[] = Array.isArray(raw) ? raw.filter((c): c is string => typeof c === 'string') : []
+  if (!Array.isArray(raw) || caps.length !== raw.length || caps.length === 0 || caps.some(c => !HOST_PASS_CAPABILITIES.includes(c))) {
+    throw Object.assign(new Error('HOST_PASS_CAPABILITIES_INVALID'), { code: 'HOST_PASS_CAPABILITIES_INVALID' })
   }
-  if (!Number.isSafeInteger(payload.expiresAtMs) || payload.expiresAtMs <= 0) {
-    throw Object.assign(new Error('CAPABILITY_ATTESTATION_EXPIRY_INVALID'), { code: 'CAPABILITY_ATTESTATION_EXPIRY_INVALID' })
-  }
-  if (!Number.isSafeInteger(payload.issuedAt) || payload.issuedAt <= 0 || payload.issuedAt >= payload.expiresAtMs) {
-    throw Object.assign(new Error('CAPABILITY_ATTESTATION_ISSUED_INVALID'), { code: 'CAPABILITY_ATTESTATION_ISSUED_INVALID' })
-  }
-  return utf8(canonicalEventPayload([CAPABILITY_ATTESTATION_DOMAIN, payload]))
-}
-
-/** Sign a stateless capability attestation in `chronolog/capability-attestation/v1` format. */
-export async function signCapabilityAttestation<T extends CapabilityAttestationPayload>(
-  payload: T,
-  issuerIdentity: SigningIdentity,
-): Promise<{ readonly payload: T; readonly signature: string }> {
-  const captured = structuredClone(payload)
-  const msg = capabilityAttestationMessage(captured)
-  const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', issuerIdentity.privateKey, Uint8Array.from(msg).buffer))
-  return { payload: captured, signature: bytesToHex(sig) }
-}
-
-/** Verify a `chronolog/capability-attestation/v1` attestation against `issuerPublicKeyHex`. */
-export async function verifyCapabilityAttestation<T extends CapabilityAttestationPayload>(
-  attestation: { readonly payload: T; readonly signature: string },
-  issuerPublicKeyHex: string,
-  expected: { readonly logId: string; readonly atMs: number; readonly actor?: string; readonly capability?: string; readonly maxAgeMs?: number; readonly minIssuedAtMs?: number },
-): Promise<boolean> {
-  if (!/^[0-9a-f]{64}$/u.test(issuerPublicKeyHex) || !/^[0-9a-f]{128}$/u.test(attestation.signature)) return false
-  const p = attestation.payload
-  if (p === null || typeof p !== 'object' || p.logId !== expected.logId) return false
-  if (expected.actor !== undefined && p.publicKey !== expected.actor) return false
-  if (expected.capability !== undefined && (!Array.isArray(p.capabilities) || !p.capabilities.includes(expected.capability))) return false
-  const maxAge = expected.maxAgeMs ?? CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS
-  if (!Number.isSafeInteger(p.expiresAtMs) || !(p.expiresAtMs > expected.atMs)) return false
-  if (!Number.isSafeInteger(p.issuedAt) || p.issuedAt <= 0 || !(p.issuedAt < p.expiresAtMs)) return false
-  if (expected.minIssuedAtMs !== undefined && p.issuedAt < expected.minIssuedAtMs) return false
-  if (expected.atMs < p.issuedAt - HOST_ATTESTATION_SKEW_MS || expected.atMs > p.issuedAt + maxAge) return false
-  let msg: Uint8Array
-  try { msg = capabilityAttestationMessage(p) } catch { return false }
-  return verifyEd25519(hexToBytes(issuerPublicKeyHex), msg, hexToBytes(attestation.signature))
+  const full: HostPassPayload = { ...payload, capabilities: [...caps], grant: 'pass' }
+  return signHostAttestationV2(full, hostIdentity)
 }
 
 /** Verify a signed CBOR record (helper re-exported for host/client consumers). */

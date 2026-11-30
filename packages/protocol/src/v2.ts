@@ -59,6 +59,21 @@ export const MAX_CONTROL_OP_BYTES = 256 * 1024
 export const HOST_ATTESTATION_SKEW_MS = 120_000
 export const HOST_ATTESTATION_MAX_AGE_MS = 3_600_000
 
+/**
+ * Host passes: a `chronolog/host-attestation/v2` record with `grant: 'pass'`, `capabilities` and
+ * `expiresAtMs`, carried in `OperationCore.attestation` and honoured per operation by
+ * `chronolog/admission` under the policy's `passes` (never on a private log: the kernel rejects
+ * any op with an attestation there, `attestation_private_log`). A pass may carry only
+ * `HOST_PASS_CAPABILITIES` and satisfies only `HOST_PASS_SATISFIES` checks (a writer pass also
+ * satisfies `member` and `reader`); it never grants `administrator`, `publisher`, `guardian` or
+ * any `scope:*`, and a pass record never admits a member.
+ */
+export const HOST_PASS_CAPABILITIES: readonly string[] = Object.freeze(['writer'])
+export const HOST_PASS_SATISFIES: readonly string[] = Object.freeze(['writer', 'member', 'reader'])
+/** Default and largest `passes.maxAgeMs` (how long after `issuedAt` a pass still acts). */
+export const HOST_PASS_DEFAULT_MAX_AGE_MS = 24 * 3_600_000
+export const HOST_PASS_MAX_MAX_AGE_MS = 30 * 24 * 3_600_000
+
 /** Bounded canonical JSON, shared by event bodies, attestations, and public application metadata. */
 export function canonicalJson(
   payload: JsonValue,
@@ -130,6 +145,12 @@ export interface TopicBinding {
    * module); otherwise the binding runs metered at the inherited budget.
    */
   readonly fuel?: FuelPolicy
+  /**
+   * Provenance: the `chronolog-drv/v2` derivation (`cas:sha256-…`) that built the bound module, so
+   * the binding references `{ outputRef: module, derivation }`. Claims about it are checked and
+   * challengeable through `$builders`; it never changes how the binding executes.
+   */
+  readonly derivation?: string
 }
 
 /** Version of the `$reducers` fuel-policy schema (`fuelPolicy`, `unmetered`, bindings' `fuel`, `quarantined`). */
@@ -183,6 +204,14 @@ export interface ReducersConfig {
    * one, it records the outcome `rejected` / `quarantined` without evaluating it.
    */
   readonly quarantined?: readonly string[]
+  /**
+   * Fuel policy of the kernel's verifier binding: the budget one in-consensus verification (a
+   * replay step proof, `verify: { kind: 'replay-step' }`) may spend, counted as the step's ops
+   * times the verified log's per-call `maxFuel`. `'inherit'` or absent: 64 ops' worth of this log's
+   * `limits.maxFuel`. A proof over budget gets the verdict `proof-invalid` / `verifier_fuel_exceeded`
+   * (it falls back to the quorum), never a judgment of the claim.
+   */
+  readonly verifierFuel?: FuelPolicy
 }
 
 export interface GenesisLimits {
@@ -230,7 +259,7 @@ export interface OperationAssumptionsConfig {
   readonly onFailed?: 'reject' | 'record_conflict'
 }
 
-/** Optional issuer-signed capability attestation bound inside `OperationCore` (stateless public writers). */
+/** A host pass (`chronolog/host-attestation/v2`, `grant: 'pass'`) bound inside `OperationCore` (stateless public writers; refused on private logs). */
 export interface OperationAttestation {
   readonly payload: JsonValue
   readonly signature: string
@@ -254,7 +283,7 @@ export interface OperationCore {
   readonly historyInclusion?: HistoryInclusion
   /** Immutable signed replay partition. Envelope epochs may change when transporting an old op. */
   readonly encryptionContext?: { readonly group: string; readonly epoch: number }
-  /** Optional issuer-signed capability attestation verified by `$admission` without mutating `$admission.members`. */
+  /** Optional host pass verified by `$admission` (`passes` policy) without mutating `$admission.members`; the kernel rejects it on private logs. */
   readonly attestation?: OperationAttestation
 }
 
@@ -446,6 +475,7 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
   }
   const unmetered = obj.unmetered === undefined ? undefined : ascendingStrings(obj.unmetered, CAS_REF_PATTERN, MAX_UNMETERED_MODULES, '$reducers.unmetered')
   const quarantined = obj.quarantined === undefined ? undefined : ascendingStrings(obj.quarantined, HEX32, MAX_QUARANTINED_OPS, '$reducers.quarantined')
+  const verifierFuel = obj.verifierFuel === undefined ? undefined : parseFuelPolicy(obj.verifierFuel, '$reducers.verifierFuel')
   const runtime = obj.runtime
   protocolInvariant(runtime !== null && typeof runtime === 'object' && !Array.isArray(runtime), 'SCHEMA_INVALID', '$reducers.runtime must be an object')
   const rtObj = runtime as Record<string, JsonValue>
@@ -473,7 +503,10 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
     protocolInvariant(rawBinding !== null && typeof rawBinding === 'object' && !Array.isArray(rawBinding), 'SCHEMA_INVALID', `Invalid topic binding: ${topicName}`)
     const b = rawBinding as Record<string, JsonValue>
     for (const k of Object.keys(b)) {
-      protocolInvariant(k === 'module' || k === 'export' || k === 'config' || k === 'group' || k === 'fuel', 'SCHEMA_INVALID', `Unknown topic binding key ${k} for ${topicName}`)
+      protocolInvariant(k === 'module' || k === 'export' || k === 'config' || k === 'group' || k === 'fuel' || k === 'derivation', 'SCHEMA_INVALID', `Unknown topic binding key ${k} for ${topicName}`)
+    }
+    if (b.derivation !== undefined) {
+      protocolInvariant(typeof b.derivation === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(b.derivation), 'SCHEMA_INVALID', `Invalid derivation for ${topicName}`)
     }
     protocolInvariant(
       typeof b.module === 'string' && (Object.hasOwn(imports, b.module) || /^cas:sha256-[0-9a-f]{64}$/u.test(b.module)),
@@ -494,6 +527,7 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
       ...(b.config === undefined ? {} : { config: b.config }),
       ...(b.group === undefined ? {} : { group: b.group }),
       ...(fuel === undefined ? {} : { fuel }),
+      ...(b.derivation === undefined ? {} : { derivation: b.derivation }),
     })
   }
   return {
@@ -503,10 +537,11 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
     ...(obj.fuelPolicy === undefined ? {} : { fuelPolicy: FUEL_POLICY_VERSION }),
     ...(unmetered === undefined ? {} : { unmetered }),
     ...(quarantined === undefined ? {} : { quarantined }),
+    ...(verifierFuel === undefined ? {} : { verifierFuel }),
   }
 }
 
-const REDUCERS_KEYS: ReadonlySet<string> = new Set(['runtime', 'imports', 'topics', 'fuelPolicy', 'unmetered', 'quarantined'])
+const REDUCERS_KEYS: ReadonlySet<string> = new Set(['runtime', 'imports', 'topics', 'fuelPolicy', 'unmetered', 'quarantined', 'verifierFuel'])
 const CAS_REF_PATTERN = /^cas:sha256-[0-9a-f]{64}$/u
 
 /** A strictly ascending (hence duplicate-free) list of at most `max` strings matching `pattern`. */

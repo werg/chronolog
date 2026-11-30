@@ -9,7 +9,7 @@ import {
   putPackageDag,
   putTreeDag,
 } from '@chronolog/records'
-import { signBuildAttestation, signAuditAttestation } from '@chronolog/materializer'
+import { signClaim } from '@chronolog/protocol'
 import {
   createApplicationSession,
   createLogGenesis,
@@ -140,8 +140,8 @@ describe('Reusable WinterCG CAS Mirror, Trusted Derivation Caching & Blind-Host 
 
       // 3. Verified audit attestation PUT/GET (forged signature rejected)
       const auditor = await makeDevice()
-      const audit = await signAuditAttestation(
-        { pkgRef: pkg.ref, verdict: 'approved', notes: 'clean' },
+      const audit = await signClaim(
+        { kind: 'audit', outputRef: pkg.ref, verdict: 'approved', notes: 'clean' },
         auditor.device.identity.publicKey,
         auditor.device.identity.privateKey,
       )
@@ -173,30 +173,29 @@ describe('Reusable WinterCG CAS Mirror, Trusted Derivation Caching & Blind-Host 
       const fakeBuilderHash = await buildCas.put(utf8('export default { derive() { throw new Error("SHOULD_NOT_RUN_LOCALLY"); } }'), [], 'public')
       const srcHash = await buildCas.put(utf8('export const x = 42;'), [], 'public')
       const drv = await putDerivationNode(buildCas, {
-        format: 'chronolog-drv/v1',
+        format: 'chronolog-drv/v2',
         profile: 'quickjs-inline',
-        builder: casRef(fakeBuilderHash),
-        inputs: { src: casRef(srcHash) },
-        args: { mode: 'prod' },
-        limits: { maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 100_000 },
+        fn: casRef(fakeBuilderHash),
+        inputs: [{ name: 'src', ref: casRef(srcHash) }],
+        params: { mode: 'prod' },
+        limits: { maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 100_000 }, verifiable: true,
       }, 'public')
       const outPkg = await putPackageDag(buildCas, {
         name: 'built/widget',
         files: { 'index.js': 'export default { query() { return 42; } };' },
         exports: { '.': 'index.js' },
-        derivation: drv.ref,
       }, 'public')
 
       // Push output subgraph + 2-of-2 builder attestations to the mirror
       const outNodes = await buildCas.collectSubgraph([outPkg.hash], { allowedPartition: 'public' })
       await client.pushSubgraph(outPkg.hash, outNodes.map(n => ({ hash: n.hash, bytes: n.bytes })))
-      const attA = await signBuildAttestation(
-        { drvRef: drv.ref, outputRef: outPkg.ref, runtime: 'chronolog-quickjs/v2' },
+      const attA = await signClaim(
+        { kind: 'build', drvRef: drv.ref, outputRef: outPkg.ref, runtime: 'chronolog-quickjs/v2' },
         builderA.device.identity.publicKey,
         builderA.device.identity.privateKey,
       )
-      const attB = await signBuildAttestation(
-        { drvRef: drv.ref, outputRef: outPkg.ref, runtime: 'chronolog-quickjs/v2' },
+      const attB = await signClaim(
+        { kind: 'build', drvRef: drv.ref, outputRef: outPkg.ref, runtime: 'chronolog-quickjs/v2' },
         builderB.device.identity.publicKey,
         builderB.device.identity.privateKey,
       )

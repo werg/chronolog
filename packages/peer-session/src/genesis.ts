@@ -50,8 +50,13 @@ export interface KeysPolicy {
   readonly distribution?: 'flat' | 'tree'
   /** Automatically switch rotations from flat lockboxes to TreeKEM once member count reaches this threshold. */
   readonly autoTreeThreshold?: number
-  /** Controls historical epoch lockbox backfill on member join (`'all'` default, `'current-only'`, or `'none'`). */
-  readonly historyBackfill?: 'all' | 'current-only' | 'none'
+  /**
+   * Who reads the group's history. `'visible'` (default): every rotation links back
+   * (`chronolog-key-chain/v1`), so a member admitted with one current-epoch lockbox reads every
+   * older epoch. `'from-join'`: admitting a member rotates into a fresh epoch without a chain link,
+   * so the member never reaches an epoch older than its join.
+   */
+  readonly history?: 'visible' | 'from-join'
 }
 
 export async function hpkeSealEpochKey(
@@ -167,7 +172,7 @@ function keysPolicyRecord(policy: KeysPolicy | undefined): JsonValue {
     rotateOnRemove: policy?.rotateOnRemove !== false,
     ...(policy?.maxOpsPerEpoch === undefined ? {} : { maxOpsPerEpoch: policy.maxOpsPerEpoch }),
     ...(policy?.autoTreeThreshold === undefined ? {} : { autoTreeThreshold: policy.autoTreeThreshold }),
-    ...(policy?.historyBackfill === undefined || policy.historyBackfill === 'all' ? {} : { historyBackfill: policy.historyBackfill }),
+    ...(policy?.history === 'from-join' ? { history: 'from-join' } : {}),
     minSuite: policy?.minSuite ?? 'hpke-x25519-aes256gcm',
     paddingBucketBytes: policy?.paddingBucketBytes ?? 0,
     hideEnvelopeAuthor: policy?.hideEnvelopeAuthor === true,
@@ -243,8 +248,14 @@ export interface CreateLogGenesisOptions {
   readonly signalPolicy?: JsonValue
   /** Optional initial `$admission.topicAccess` map (explicit public-write or scoped topic rules). */
   readonly topicAccess?: Readonly<Record<string, { readonly allowPublicWrite?: boolean; readonly requiredCapability?: string; readonly requiredScope?: string }>>
-  /** Optional initial stateless capability-attestation policy (`$admission.capabilityPolicy`). */
-  readonly capabilityPolicy?: JsonValue
+  /**
+   * Host passes (`$admission.admission.passes`, changed later by an administrator's `setPasses`):
+   * stateless per-op writer passes signed by the host attestation key (`hostPublicKey` /
+   * `admission.hostKey`) as `chronolog/host-attestation/v2` records with `grant: 'pass'`
+   * (`signHostPass`). `capabilities` is a subset of `['writer']`; `maxAgeMs` defaults to 24 h.
+   * Public logs only (`GENESIS_PRIVATE_PASSES`): the kernel rejects attestations on private logs.
+   */
+  readonly passes?: { readonly maxAgeMs?: number; readonly minIssuedAtMs?: number; readonly capabilities: readonly 'writer'[] }
   /** Optional initial kernel-enforced monotonic `$seals` (reducer hash pins + frozen/append-only JSON paths). */
   readonly seals?: {
     readonly reducers?: readonly string[]
@@ -376,9 +387,18 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     policy: entry.policy,
   }))
 
-  const admissionPolicy: JsonValue = options.admission !== undefined
+  const basePolicy: JsonValue = options.admission !== undefined
     ? options.admission
     : (options.hostPublicKey ? { hostKey: options.hostPublicKey } : null)
+  if (options.passes !== undefined && privateLog) throw new Error('GENESIS_PRIVATE_PASSES')
+  const admissionPolicy: JsonValue = options.passes === undefined ? basePolicy : {
+    ...(basePolicy !== null && typeof basePolicy === 'object' && !Array.isArray(basePolicy) ? basePolicy : {}),
+    passes: {
+      ...(options.passes.maxAgeMs === undefined ? {} : { maxAgeMs: options.passes.maxAgeMs }),
+      ...(options.passes.minIssuedAtMs === undefined ? {} : { minIssuedAtMs: options.passes.minIssuedAtMs }),
+      capabilities: [...options.passes.capabilities],
+    },
+  }
 
   const sealReducers: Record<string, true> = {}
   const sealPaths: Record<string, Record<string, 'frozen' | 'append-only'>> = {}
@@ -407,7 +427,6 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
       ...(options.snapshotTrust === undefined ? {} : { snapshotTrust: options.snapshotTrust }),
       ...(options.signalPolicy === undefined ? {} : { signals: options.signalPolicy }),
       ...(options.topicAccess === undefined ? {} : { topicAccess: options.topicAccess as unknown as JsonValue }),
-      ...(options.capabilityPolicy === undefined ? {} : { capabilityPolicy: options.capabilityPolicy }),
     },
     ...(options.enableBranches === true ? { $branches: { branches: {} } } : {}),
     $seals: {

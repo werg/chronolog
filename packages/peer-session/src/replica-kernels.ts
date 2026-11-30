@@ -154,15 +154,43 @@ export class ReplicaKernels {
     this.#control = next
   }
 
-  /** Swap the main kernel (frontier, final view and provisional snapshot state go with it). */
-  replace(next: TopicKernel): void {
+  /**
+   * Swap the main kernel (frontier, final view and provisional snapshot state go with it).
+   * `keepFrontier`: `next` resumes from the replaced kernel's adopted snapshot frontier
+   * (`rebuiltMain`), so the snapshot's trust state stays as it was.
+   */
+  replace(next: TopicKernel, options: { readonly keepFrontier?: boolean } = {}): void {
     next.enableFolding(this.#o.fold)
     if (next !== this.#main) this.#retire(this.#main)
     this.#main = next
     this.#mainHasSqlite = this.#driver !== undefined
     if (this.#final !== null) this.#retire(this.#final)
     this.#final = null
-    this.#o.onReplace()
+    if (options.keepFrontier !== true) this.#o.onReplace()
+  }
+
+  /**
+   * A fresh main kernel to rebuild into. When the current one rests on an adopted snapshot
+   * frontier whose ops this replica does not all hold (`held`), the new kernel resumes from that
+   * frontier and later ops are applied again on top of it (`resumed`): a replica that trusted a
+   * checkpoint never falls back to genesis plus the few ops it holds. Otherwise it starts from
+   * genesis and every held op replays exactly.
+   */
+  async rebuiltMain(held: (opId: string) => boolean): Promise<{ readonly kernel: TopicKernel; readonly resumed: boolean }> {
+    const next = this.newKernel()
+    const main = this.#main
+    if (main.hasAdoptedFrontier && !main.frontierHeld(held)) {
+      const base = await main.adoptedFrontierCache()
+      if (base !== null && await next.restoreSnapshotFrontier(base)) return { kernel: next, resumed: true }
+    }
+    return { kernel: next, resumed: false }
+  }
+
+  /** Replace the main kernel by `rebuiltMain(held)`; true when it resumed from the adopted frontier. */
+  async rebuildMain(held: (opId: string) => boolean): Promise<boolean> {
+    const { kernel, resumed } = await this.rebuiltMain(held)
+    this.replace(kernel, { keepFrontier: resumed })
+    return resumed
   }
 
   /**
@@ -275,11 +303,24 @@ export class ReplicaKernels {
         await this.#control.materialize(controlOps)
       } catch (error) {
         if (!(error instanceof Error) || error.message !== 'KERNEL_FRONTIER_REWIND') throw error
-        // An op sorts before a restored control frontier: replay every public op held.
-        this.#retire(this.#control)
-        this.#control = this.newKernel({ blind: true })
-        d.onControlReset?.()
-        await this.#control.materialize(controlOps)
+        // An op sorts before a restored control frontier. Without that frontier's public ops the
+        // control kernel keeps it and parks the op (`history/<opId>`) until they or a newer
+        // checkpoint arrive; with them it replays every public op held.
+        let parked = false
+        if (this.#control.hasAdoptedFrontier && !this.#control.frontierHeld(opId => d.facts.holdsOp(opId))) {
+          try {
+            await this.#control.materialize(controlOps, { parkBeforeFrontier: true })
+            parked = true
+          } catch (again) {
+            if (!(again instanceof Error) || again.message !== 'KERNEL_FRONTIER_REWIND') throw again
+          }
+        }
+        if (!parked) {
+          this.#retire(this.#control)
+          this.#control = this.newKernel({ blind: true })
+          d.onControlReset?.()
+          await this.#control.materialize(controlOps)
+        }
       }
       await d.keyGroups.unsealAvailable(this.#control)
       for (let hop = 0; hop < 8 && d.keyGroups.missingTreeCount > 0 && d.hasMirrors; hop++) {
@@ -291,7 +332,7 @@ export class ReplicaKernels {
       if (Object.keys(initial.topics).some(topic => !Object.hasOwn(this.#branchInitialState.topics, topic)) ||
           Object.keys(initial.executionState).some(group => !Object.hasOwn(this.#branchInitialState.executionState, group))) {
         this.#branchInitialState = initial
-        this.replace(this.newKernel())
+        await this.rebuildMain(opId => d.facts.holdsOp(opId))
       }
       await d.facts.decryptPending((group, epoch) => d.keyGroups.candidates(group, epoch))
       const all = d.facts.kernelInputs(this.#o.blindHostMode)

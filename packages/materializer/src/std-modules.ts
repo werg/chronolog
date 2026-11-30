@@ -13,6 +13,7 @@ import { STD_FS_SOURCE } from './std/fs.js'
 import { STD_SOURCE_SOURCE } from './std/source.js'
 import { STD_MOUNTS_SOURCE } from './std/mounts.js'
 import { STD_BUILDERS_SOURCE } from './std/builders.js'
+import { DRV_NODE_JS } from './std/drv-node.js'
 import { STD_REGISTRY_SOURCE } from './std/registry.js'
 import { STD_ADMISSION_SOURCE } from './std/admission.js'
 import { STD_BRANCHES_SOURCE } from './std/branches.js'
@@ -54,7 +55,48 @@ export {
 }
 
 export const STD_PUBLICATIONS_SOURCE = `
+import { verifyEd25519, canonicalJson } from 'chronolog:crypto';
+import { get as casGet } from 'chronolog:cas';
 const HEX32 = /^[0-9a-f]{64}$/;
+const HEX64 = /^[0-9a-f]{128}$/;
+const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
+
+function buildersPolicy(ctx) {
+  const b = ctx.topic('$builders');
+  return b && typeof b === 'object' && !Array.isArray(b) ? b : {};
+}
+
+${DRV_NODE_JS}
+
+/**
+ * A release built from source names its derivation (source commit tree -> published tree) and
+ * carries the publication claim: a chronolog-attestation/v1 \`publication\` claim binding
+ * derivation -> treeRoot, signed by the publisher or a \`$builders\` builder. Anyone who re-derives
+ * can challenge it in \`$builders\`.
+ */
+function checkProvenance(input, tx, builders) {
+  if (input.derivation === undefined) return null;
+  if (typeof input.derivation !== 'string' || !CAS_REF.test(input.derivation) || typeof input.treeRoot !== 'string') {
+    return { ok: false, code: 'invalid_publication_derivation' };
+  }
+  const c = input.claim;
+  if (!c || typeof c !== 'object' || !c.payload || typeof c.payload !== 'object') return { ok: false, code: 'publication_claim_required' };
+  const p = c.payload;
+  if (p.format !== 'chronolog-attestation/v1' || p.kind !== 'publication' || p.drvRef !== input.derivation || p.outputRef !== input.treeRoot ||
+      typeof p.runtime !== 'string' || Object.keys(p).some(k => !['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'context'].includes(k))) {
+    return { ok: false, code: 'publication_claim_mismatch' };
+  }
+  if (typeof c.signer !== 'string' || !HEX32.test(c.signer) || typeof c.signature !== 'string' || !HEX64.test(c.signature) ||
+      !verifyEd25519(c.signer, 'chronolog/attestation/v1:' + canonicalJson(p), c.signature)) {
+    return { ok: false, code: 'publication_claim_signature' };
+  }
+  const listed = Array.isArray(builders.builders) ? builders.builders : [];
+  if (c.signer !== tx.author && !listed.includes(c.signer)) return { ok: false, code: 'publication_claim_signer' };
+  if (builders.distrusted && typeof builders.distrusted === 'object' && Object.prototype.hasOwnProperty.call(builders.distrusted, c.signer)) {
+    return { ok: false, code: 'publication_claim_signer_distrusted' };
+  }
+  return null;
+}
 
 function isPublisher(ctx, author) {
   return ctx.can('publisher', author);
@@ -73,6 +115,10 @@ function validPublicationPath(path) {
 export const signedReleases = {
   reduce(state, tx, ctx) {
     if (!isPublisher(ctx, tx.author)) return { ok: false, code: 'publisher_required' };
+    const builders = buildersPolicy(ctx);
+    if (builders.distrusted && typeof builders.distrusted === 'object' && Object.prototype.hasOwnProperty.call(builders.distrusted, tx.author)) {
+      return { ok: false, code: 'publisher_distrusted' };
+    }
     const cur = state && typeof state === 'object' ? state : { revision: 0, current: null, history: [] };
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_publication' };
@@ -94,6 +140,7 @@ export const signedReleases = {
         entry: target.entry,
         files: target.files,
         ...(typeof target.treeRoot === 'string' ? { treeRoot: target.treeRoot } : {}),
+        ...(typeof target.derivation === 'string' ? { derivation: target.derivation, claim: target.claim } : {}),
         rollbackOf: target.revision,
       };
       const history = hist.concat([release]).slice(-128);
@@ -112,6 +159,13 @@ export const signedReleases = {
     }
     if (input.treeRoot !== undefined && (typeof input.treeRoot !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(input.treeRoot))) {
       return { ok: false, code: 'invalid_publication_tree_root' };
+    }
+    const provenance = checkProvenance(input, tx, builders);
+    if (provenance !== null) return provenance;
+    const rv = builders.requireVerifiable && typeof builders.requireVerifiable === 'object' ? builders.requireVerifiable : {};
+    if (rv.publications === true) {
+      if (input.derivation === undefined) return { ok: false, code: 'publication_derivation_required' };
+      if (!derivationVerifiable(input.derivation)) return { ok: false, code: 'publication_derivation_not_verifiable' };
     }
     const files = [];
     const seenPaths = new Set();
@@ -132,6 +186,7 @@ export const signedReleases = {
       entry: input.entry,
       files,
       ...(typeof input.treeRoot === 'string' ? { treeRoot: input.treeRoot } : {}),
+      ...(typeof input.derivation === 'string' ? { derivation: input.derivation, claim: input.claim } : {}),
     };
     const history = (Array.isArray(cur.history) ? cur.history : []).concat([release]).slice(-128);
     return {
@@ -1351,7 +1406,7 @@ export const STANDARD_MODULE_BUILTINS: Readonly<Record<string, readonly Chronolo
   'chronolog/reducer': [],
   'chronolog/groups': ['chronolog:cas'],
   'chronolog/keybox': [],
-  'chronolog/publications': ['chronolog:crypto'],
+  'chronolog/publications': ['chronolog:crypto', 'chronolog:cas'],
   'chronolog/rls': [],
   'chronolog/sql': ['chronolog:sqlite'],
   'chronolog/sqlite-helpers': ['chronolog:sqlite'],
@@ -1362,7 +1417,7 @@ export const STANDARD_MODULE_BUILTINS: Readonly<Record<string, readonly Chronolo
   'chronolog/fs': ['chronolog:cas'],
   'chronolog/source': [],
   'chronolog/mounts': ['chronolog:crypto'],
-  'chronolog/builders': ['chronolog:crypto'],
+  'chronolog/builders': ['chronolog:crypto', 'chronolog:cas'],
   'chronolog/registry': ['chronolog:sqlite', 'chronolog:crypto'],
   'chronolog/guards': [],
   'chronolog/quotas': [],

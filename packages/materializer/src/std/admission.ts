@@ -28,7 +28,7 @@
  * authorize, admit, roster/query). `createAdmission({ base, ... })` overlays custom hooks on any preset.
  *
  * The attested policy (`$admission.admission`) is set at genesis and then changed only field by
- * field (`setMode`, `setOwnerGrant`, `setAgentGrant`, `pinHostKey`, `addAccount`/`removeAccount`,
+ * field (`setMode`, `setOwnerGrant`, `setAgentGrant`, `pinHostKey`, `setPasses`, `addAccount`/`removeAccount`,
  * `createInvite`/`revokeInvite`, `removeMember`, `setGroupPolicy`), so concurrent edits of
  * different fields by offline administrators compose in canonical order instead of overwriting
  * each other. Single-valued fields are last-writer-wins registers in canonical order; set-valued
@@ -49,13 +49,27 @@
  *   operation's `authorTimestampMs`, and its `issuedAt` must satisfy
  *   `issuedAt - HOST_ATTESTATION_SKEW_MS <= authorTimestampMs <= issuedAt + HOST_ATTESTATION_MAX_AGE_MS`
  *   (`@chronolog/protocol`; 2 min and 1 h); attested `wrapKey` / `pqWrapKey` must match the member record.
+ * - Host passes: a host-attestation/v2 record with `grant: 'pass'`, `capabilities` and
+ *   `expiresAtMs`, carried in `OperationCore.attestation` (`tx.attestation`), lets its `publicKey`
+ *   act as a writer without becoming a member, when the policy's `passes`
+ *   (`{ maxAgeMs, minIssuedAtMs?, capabilities }`, `capabilities` a subset of `['writer']`; set at
+ *   genesis or by an administrator's `setPasses`, `null` disables) is on, the pass is signed by
+ *   `admission.hostKey`, and `issuedAt - skew <= authorTimestampMs < expiresAtMs`,
+ *   `authorTimestampMs <= issuedAt + maxAgeMs`, `issuedAt >= minIssuedAtMs`. A pass satisfies only
+ *   `writer`, `member` and `reader` (never administrator, publisher, guardian or a scope), is
+ *   ignored in paranoid mode and for blocked authors, and never admits a member (`setMember`
+ *   refuses any record whose `grant` is not `member`, `attestation_grant_mismatch`). The kernel
+ *   rejects every op carrying an attestation on a private log (`attestation_private_log`).
  * - Every admitted member records `admittedBy` (the admitting operation's author), which
  *   `chronolog/groups` uses to restrict who may write the member's write-once lockboxes.
  * - With `$keys.groups[g].policy.rotateOnRemove` (default), removing a reader (or revoking its `reader` flag)
  *   is rejected unless an earlier update of the same operation already rotated every `$keys` key
  *   group whose latest epoch the member holds (`rotation_required`).
  */
-import { HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS } from '@chronolog/protocol'
+import {
+  HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, HOST_PASS_CAPABILITIES, HOST_PASS_DEFAULT_MAX_AGE_MS,
+  HOST_PASS_MAX_MAX_AGE_MS, HOST_PASS_SATISFIES,
+} from '@chronolog/protocol'
 import { KEYED_MAP_JS } from './keyed-map.js'
 import { REDUCERS_STATE_JS } from './reducers-state.js'
 import { LOG_TARGET_POLICY_JS } from './log-targets.js'
@@ -67,6 +81,8 @@ const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const HEX_XWING = /^[0-9a-f]{2432}$/;
 const HOST_ATTESTATION_DOMAIN = 'chronolog/host-attestation/v2';
+const HOST_PASS_CAPABILITIES = ${JSON.stringify(HOST_PASS_CAPABILITIES)};
+const HOST_PASS_SATISFIES = ${JSON.stringify(HOST_PASS_SATISFIES)};
 
 ${LOG_TARGET_POLICY_JS}
 
@@ -563,13 +579,19 @@ function isParanoid(adm) {
  * whatever is stored while the attested policy is paranoid (a concurrent field-level merge can
  * never reopen trust under paranoid mode).
  */
+/** Carry the page trust policy (\`snapshotTrust\`) across a preset's normalization. */
+function keepTrustPolicy(state, cur) {
+  const mode = state && typeof state === 'object' ? state.snapshotTrust : undefined;
+  return SNAPSHOT_TRUST_MODES.includes(mode) && cur && typeof cur === 'object' ? { ...cur, snapshotTrust: mode } : cur;
+}
+
 function snapshotTrustOf(cur) {
   const adm = cur.admission;
   if (adm && typeof adm === 'object' && !Array.isArray(adm) && isParanoid(adm)) return 'none';
   return SNAPSHOT_TRUST_MODES.includes(cur.snapshotTrust) ? cur.snapshotTrust : 'verify';
 }
 
-function applyCommonAdminControlActions(cur, input, tx) {
+function applyCommonAdminControlActions(cur, input, tx, mode) {
   if (input.action === 'setLogTargets') {
     const logTargets = normalizeLogTargets(input.policy);
     if (logTargets === null) return { ok: false, code: 'invalid_log_targets' };
@@ -662,76 +684,69 @@ function applyCommonAdminControlActions(cur, input, tx) {
     };
   }
 
-  if (input.action === 'setCapabilityPolicy') {
-    if (input.policy === null) {
-      return {
-        ok: true,
-        state: { ...cur, capabilityPolicy: null },
-        events: [{ topic: '$admission.capability_policy_updated', payload: { enabled: false } }],
-      };
-    }
-    const policy = normalizeCapabilityPolicy(input.policy);
-    if (!policy) return { ok: false, code: 'invalid_capability_policy' };
-    return {
-      ok: true,
-      state: { ...cur, capabilityPolicy: policy },
-      events: [{ topic: '$admission.capability_policy_updated', payload: { enabled: true, issuerKey: policy.issuerKey } }],
-    };
+  // The host attestation key and the pass policy live in the attested policy object
+  // (\`$admission.admission\`) on every preset; each is a last-writer-wins register.
+  if (input.action === 'pinHostKey') {
+    if (typeof input.hostKey !== 'string' || !HEX32.test(input.hostKey)) return { ok: false, code: 'invalid_host_key' };
+    return setPolicyField(cur, 'hostKey', input.hostKey, { hostKey: input.hostKey }, mode);
+  }
+
+  if (input.action === 'setPasses') {
+    const passes = input.passes === null ? null : normalizePasses(input.passes);
+    if (passes === undefined) return { ok: false, code: 'invalid_passes' };
+    return setPolicyField(cur, 'passes', passes, { enabled: passes !== null }, mode);
   }
 
   return null;
 }
 
-const CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
-function normalizeCapabilityPolicy(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  if (typeof raw.issuerKey !== 'string' || !HEX32.test(raw.issuerKey)) return null;
-  const maxAgeMs = raw.maxAgeMs === undefined ? CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS : raw.maxAgeMs;
-  if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0 || maxAgeMs > 30 * 24 * 60 * 60 * 1000) return null;
-  const minIssuedAtMs = raw.minIssuedAtMs === undefined ? undefined : raw.minIssuedAtMs;
-  if (minIssuedAtMs !== undefined && (!Number.isSafeInteger(minIssuedAtMs) || minIssuedAtMs < 0)) return null;
-  let allowedCapabilities;
-  if (raw.allowedCapabilities !== undefined) {
-    if (!Array.isArray(raw.allowedCapabilities) || raw.allowedCapabilities.length === 0 || raw.allowedCapabilities.length > 32) return null;
-    allowedCapabilities = [];
-    for (const c of raw.allowedCapabilities) {
-      if (typeof c !== 'string' || c.length === 0 || c.length > 64) return null;
-      allowedCapabilities.push(c);
-    }
-  }
+/**
+ * A normalized \`passes\` policy \`{ maxAgeMs, minIssuedAtMs?, capabilities }\`, null when absent or
+ * disabled, undefined when malformed. \`capabilities\` is a non-empty subset of
+ * HOST_PASS_CAPABILITIES (\`writer\`): a pass can never carry administrator, publisher, guardian or a scope.
+ */
+function normalizePasses(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  if (Object.keys(raw).some(k => k !== 'maxAgeMs' && k !== 'minIssuedAtMs' && k !== 'capabilities')) return undefined;
+  const maxAgeMs = raw.maxAgeMs === undefined ? ${HOST_PASS_DEFAULT_MAX_AGE_MS} : raw.maxAgeMs;
+  if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0 || maxAgeMs > ${HOST_PASS_MAX_MAX_AGE_MS}) return undefined;
+  if (raw.minIssuedAtMs !== undefined && (!Number.isSafeInteger(raw.minIssuedAtMs) || raw.minIssuedAtMs < 0)) return undefined;
+  if (!Array.isArray(raw.capabilities) || raw.capabilities.length === 0 || raw.capabilities.length > HOST_PASS_CAPABILITIES.length) return undefined;
+  if (raw.capabilities.some(c => !HOST_PASS_CAPABILITIES.includes(c))) return undefined;
   return {
-    issuerKey: raw.issuerKey,
     maxAgeMs,
-    ...(minIssuedAtMs === undefined ? {} : { minIssuedAtMs }),
-    ...(allowedCapabilities === undefined ? {} : { allowedCapabilities }),
-    ...(raw.allowAdministrator === true ? { allowAdministrator: true } : {}),
+    ...(raw.minIssuedAtMs === undefined ? {} : { minIssuedAtMs: raw.minIssuedAtMs }),
+    capabilities: sortedKeys(raw.capabilities),
   };
 }
 
-function verifyCapabilityAttestation(policy, attestation, capability, actor, atMs, ctx) {
-  if (!policy || !attestation || typeof attestation !== 'object' || !ctx || typeof ctx.logId !== 'string') return false;
-  if (typeof attestation.signature !== 'string' || !HEX64.test(attestation.signature)) return false;
-  const p = attestation.payload;
-  if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+/**
+ * Does host pass \`att\` give \`actor\` \`capability\` at \`atMs\` (the op's authorTimestampMs)? A pass is
+ * a \`chronolog/host-attestation/v2\` record with \`grant: 'pass'\` signed by \`admission.hostKey\`,
+ * honoured only under the policy's \`passes\` (not in paranoid mode) and only for
+ * HOST_PASS_SATISFIES capabilities: \`issuedAt - skew <= atMs < expiresAtMs\`,
+ * \`atMs <= issuedAt + passes.maxAgeMs\` and \`issuedAt >= passes.minIssuedAtMs\`.
+ */
+function passGrants(cur, att, capability, actor, atMs, ctx) {
+  if (!HOST_PASS_SATISFIES.includes(capability)) return false;
+  const adm = cur.admission;
+  if (!adm || typeof adm !== 'object' || Array.isArray(adm) || isParanoid(adm)) return false;
+  const passes = normalizePasses(adm.passes);
+  if (!passes || !HEX32.test(adm.hostKey || '')) return false;
+  if (!att || typeof att !== 'object' || !HEX64.test(att.signature || '') || !ctx || typeof ctx.logId !== 'string') return false;
+  const p = att.payload;
+  if (!p || typeof p !== 'object' || Array.isArray(p) || p.grant !== 'pass') return false;
   if (p.logId !== ctx.logId || p.publicKey !== actor) return false;
-  if (!Array.isArray(p.capabilities) || p.capabilities.length === 0 || p.capabilities.length > 32) return false;
-  if (capability === 'administrator' && policy.allowAdministrator !== true) return false;
-  const grants = p.capabilities.includes(capability) ||
-    ((capability === 'member' || capability === 'reader') && p.capabilities.includes('writer'));
-  if (!grants) return false;
-  if (Array.isArray(policy.allowedCapabilities)) {
-    const allowed = policy.allowedCapabilities.includes(capability) ||
-      ((capability === 'member' || capability === 'reader') && policy.allowedCapabilities.includes('writer'));
-    if (!allowed) return false;
-  }
+  if (!Array.isArray(p.capabilities) || p.capabilities.length === 0 || p.capabilities.length > 8) return false;
+  const carried = p.capabilities.filter(c => passes.capabilities.includes(c));
+  if (!(carried.includes(capability) || ((capability === 'member' || capability === 'reader') && carried.includes('writer')))) return false;
   const t = Number(atMs || 0);
   if (!Number.isSafeInteger(p.expiresAtMs) || !(p.expiresAtMs > t)) return false;
   if (!Number.isSafeInteger(p.issuedAt) || p.issuedAt <= 0 || !(p.issuedAt < p.expiresAtMs)) return false;
-  if (policy.minIssuedAtMs !== undefined && p.issuedAt < policy.minIssuedAtMs) return false;
-  const maxAge = Number.isSafeInteger(policy.maxAgeMs) ? policy.maxAgeMs : CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS;
-  if (t < p.issuedAt - ${HOST_ATTESTATION_SKEW_MS} || t > p.issuedAt + maxAge) return false;
-  return verifyEd25519(policy.issuerKey, canonicalJson(['chronolog/capability-attestation/v1', p]), attestation.signature);
+  if (passes.minIssuedAtMs !== undefined && p.issuedAt < passes.minIssuedAtMs) return false;
+  if (t < p.issuedAt - ${HOST_ATTESTATION_SKEW_MS} || t > p.issuedAt + passes.maxAgeMs) return false;
+  return verifyEd25519(adm.hostKey, canonicalJson([HOST_ATTESTATION_DOMAIN, p]), att.signature);
 }
 
 function defaultAuthorizeOp(canFn, state, tx) {
@@ -1005,6 +1020,8 @@ function verifyHostAttestation(cur, att, member, tx, ctx) {
   }
   const p = att.payload;
   if (!p || typeof p !== 'object' || Array.isArray(p)) return { ok: false, code: 'attestation_invalid' };
+  // A pass (or any other grant) never admits a member.
+  if (p.grant !== undefined && p.grant !== 'member') return { ok: false, code: 'attestation_grant_mismatch' };
   if (typeof ctx.logId !== 'string' || !HEX32.test(ctx.logId) || p.logId !== ctx.logId) {
     return { ok: false, code: 'attestation_log_mismatch' };
   }
@@ -1103,6 +1120,9 @@ function emptyRoster(mode) {
  * - roster?(cur, members) -> roster field overrides (members: the sorted list)
  */
 export function defineAdmission(model) {
+  // \`snapshotTrust\` is the page half of the unified trust policy (which seals a \`trust\` client
+  // adopts without replay): every preset keeps it, whatever its own normalize() retains.
+  { const own = model.normalize; model = { ...model, normalize: state => keepTrustPolicy(state, own(state)) }; }
   const canOf = (cur, capability, actor, opts) => {
     const o = opts || {};
     const base = typeof model.can === 'function'
@@ -1111,8 +1131,8 @@ export function defineAdmission(model) {
         ? Boolean(cur.guardians && Array.isArray(cur.guardians.members) && cur.guardians.members.some(g => g.publicKey === actor))
         : memberHasCapability(model.member(cur, actor), capability, o);
     if (base) return true;
-    if (capability !== 'blocked' && o.attestation && cur.capabilityPolicy && !canOf(cur, 'blocked', actor, { atMs: o.atMs })) {
-      return verifyCapabilityAttestation(cur.capabilityPolicy, o.attestation, capability, actor, o.atMs, o.ctx);
+    if (o.attestation && HOST_PASS_SATISFIES.includes(capability) && !canOf(cur, 'blocked', actor, { atMs: o.atMs })) {
+      return passGrants(cur, o.attestation, capability, actor, o.atMs, o.ctx);
     }
     return false;
   };
@@ -1167,7 +1187,7 @@ export function defineAdmission(model) {
         if (own) return own;
       }
       if (!model.controls(env)) return { ok: false, code: model.controlDeniedCode || 'admin_required' };
-      const common = applyCommonAdminControlActions(cur, input, tx);
+      const common = applyCommonAdminControlActions(cur, input, tx, model.mode);
       if (common !== null) return common;
       if (typeof model.control === 'function') {
         const own = model.control(env);
@@ -1259,6 +1279,7 @@ function paranoidGated(cur, input) {
   if (input.action === 'setMode') return isParanoid(adm) && input.mode !== 'paranoid';
   if (!isParanoid(adm)) return false;
   if (input.action === 'setSnapshotTrust') return input.mode !== 'none';
+  if (input.action === 'setPasses') return input.passes !== null;
   return input.action === 'pinHostKey' || input.action === 'addAccount' || input.action === 'removeAccount';
 }
 
@@ -1274,6 +1295,7 @@ function ownerDevice(cur, actor, ctx) {
   const adm = policyOf(cur);
   if (!Array.isArray(adm.accounts) || !adm.accounts.includes(rec.accountId)) return false;
   const p = rec.attestation.payload;
+  if (p.grant !== undefined && p.grant !== 'member') return false;
   if ((typeof p.subject === 'string' && p.subject.length > 0 ? p.subject : 'device') !== 'device') return false;
   if (typeof ctx.logId !== 'string' || p.logId !== ctx.logId) return false;
   const hostKey = adm.hostKey;
@@ -1282,10 +1304,13 @@ function ownerDevice(cur, actor, ctx) {
 }
 
 /** Last-writer-wins (canonical order) update of one single-valued attested policy field. */
-function setPolicyField(cur, field, value, eventPayload) {
+function setPolicyField(cur, field, value, eventPayload, mode = 'attested') {
+  const base = cur.admission && typeof cur.admission === 'object' && !Array.isArray(cur.admission)
+    ? cur.admission
+    : mode === 'attested' ? { mode: 'attested' } : {};
   return {
     ok: true,
-    state: { ...cur, admission: { ...policyOf(cur), [field]: value } },
+    state: { ...cur, admission: { ...base, [field]: value } },
     events: [{ topic: '$admission.policy_field_set', payload: { field, ...eventPayload } }],
   };
 }
@@ -1550,11 +1575,6 @@ export const attestedAdmission = defineAdmission({
       return setPolicyField(cur, owner ? 'grant' : 'agentGrant', grant, { administrator: grant.administrator });
     }
 
-    if (input.action === 'pinHostKey') {
-      if (typeof input.hostKey !== 'string' || !HEX32.test(input.hostKey)) return { ok: false, code: 'invalid_host_key' };
-      return setPolicyField(cur, 'hostKey', input.hostKey, { hostKey: input.hostKey });
-    }
-
     // Set-valued \`accounts\`: add/remove one principal.
     if (input.action === 'addAccount' || input.action === 'removeAccount') {
       if (typeof input.account !== 'string' || input.account.length < 1 || input.account.length > 256) return { ok: false, code: 'invalid_account' };
@@ -1610,7 +1630,6 @@ function normalizeOpen(state) {
     vouchedAuthors: Array.isArray(s.vouchedAuthors) ? sortedKeys(s.vouchedAuthors.filter(k => HEX32.test(k || ''))) : keySetToMap(s.vouchedAuthors),
     antiSpam: s.antiSpam && typeof s.antiSpam === 'object' ? s.antiSpam : null,
     admission: s.admission ?? null,
-    ...(s.capabilityPolicy === undefined ? {} : { capabilityPolicy: s.capabilityPolicy === null ? null : normalizeCapabilityPolicy(s.capabilityPolicy) }),
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
@@ -1806,7 +1825,6 @@ function normalizeMultisigState(state) {
     members,
     proposals,
     ...(s.admission === undefined ? {} : { admission: s.admission }),
-    ...(s.capabilityPolicy === undefined ? {} : { capabilityPolicy: s.capabilityPolicy === null ? null : normalizeCapabilityPolicy(s.capabilityPolicy) }),
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),

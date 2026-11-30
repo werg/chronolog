@@ -1,329 +1,152 @@
 import { describe, expect, it } from 'vitest'
-import {
-  ContentAddressedStore,
-  MemoryBytesStore,
-  computeGitCommitSha1,
-  putSourceTreeToCas,
-  readSourceTreeFromCas,
-  type SourceCommitRecord,
-  type SourceTopicState,
-} from '@chronolog/records'
-import { decodeOperationCore, decodeSignedOperation, operationIdDigest, type JsonValue } from '@chronolog/protocol'
-import { replayBlindHostControl } from './blind-host.js'
+import { encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import { createLogGenesis } from './genesis.js'
 import { createApplicationSession } from './runtime.js'
 import { openApplicationDevice } from './device.js'
 
-async function makeCommit(
-  cas: ContentAddressedStore,
-  files: Record<string, string>,
-  opts: {
-    parents: string[]
-    message: string
-    timestampSec: number
-    partition?: 'public' | 'private'
-    fileModes?: Record<string, '100755' | '120000'>
-  },
-): Promise<{ commit: SourceCommitRecord; casNodes: { hash: string; bytes: Uint8Array; partition: 'public' | 'private' }[] }> {
-  const partition = opts.partition ?? 'public'
-  const stored = await putSourceTreeToCas(cas, files, partition, opts.fileModes)
-  const identity = { name: 'Dev', email: 'dev@example.com', timestampSec: opts.timestampSec, tzOffset: '+0000' }
-  const gitSha = computeGitCommitSha1({
-    treeSha: stored.treeSha,
-    parents: opts.parents,
-    author: identity,
-    committer: identity,
-    message: opts.message,
+const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
+const hex64 = (n: number): string => n.toString(16).padStart(64, '0')
+
+/** A raw Git commit object (optionally signed) and the reducer push item naming a fake tree blob. */
+function commit(parents: readonly string[], timestampSec: number, message: string, { gpgsig, mergetag }: { gpgsig?: string; mergetag?: string } = {}) {
+  const who = { name: 'Dev', email: 'dev@example.com', timestampSec, tzOffset: '+0100' }
+  const raw = encodeGitCommitPayload({
+    treeSha: sha1Hex(new TextEncoder().encode(`tree:${message}`)), parents, author: who, committer: who, message,
+    ...(mergetag ? { extraHeaders: [['mergetag', mergetag] as const] } : {}),
+    ...(gpgsig ? { gpgsig } : {}),
   })
-  const commit: SourceCommitRecord = {
-    gitSha,
-    treeSha: stored.treeSha,
-    treeRef: stored.treeRef,
-    ...(opts.fileModes ? { fileModes: opts.fileModes } : {}),
-    files: stored.fileEntries,
-    parents: opts.parents,
-    author: identity,
-    committer: identity,
-    message: opts.message,
+  const sha = sha1Hex(new Uint8Array([...new TextEncoder().encode(`commit ${raw.byteLength}\0`), ...raw]))
+  return {
+    sha,
+    item: {
+      sha, raw: b64(raw), treeHash: hex64(timestampSec), files: 3, bytes: 120,
+      treeRef: { profile: 'chronolog-blob-v2', visibility: 'public', hash: hex64(timestampSec), bytes: 200, mediaType: 'application/vnd.chronolog.source-tree+json' },
+    },
   }
-  const casNodes: { hash: string; bytes: Uint8Array; partition: 'public' | 'private' }[] = []
-  for (const hash of await cas.reachable([stored.treeHash])) {
-    const raw = await cas.getRaw(hash, partition)
-    if (raw) casNodes.push({ hash, bytes: raw, partition })
-  }
-  return { commit, casNodes }
 }
 
-describe('chronolog/source built-in reducer', () => {
-  it('supports atomic multi-commit pushes, fast-forward checks, offline non_fast_forward conflicts, permissions, provenance, and queries', async () => {
-    const adminDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-    const writerDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-    const pubDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+async function repo() {
+  const adminDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+  const otherDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+  const writerDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+  const created = await createLogGenesis({
+    creator: { publicKey: adminDevice.identity.publicKey, wrapKey: adminDevice.wrapKey.publicKey, reader: true, writer: true, administrator: true, publisher: true },
+    privateLog: false,
+    topics: { source: { module: 'chronolog/source', export: 'sourceRepo' } },
+  })
+  const open = (device: typeof adminDevice) => createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes })
+  const admin = await open(adminDevice)
+  for (const [device, publisher, at] of [[otherDevice, true, 100n], [writerDevice, false, 200n]] as const) {
+    await (await admin.admitMember({ publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true, publisher, authorTimestampMs: at })).materialized()
+  }
+  const other = await open(otherDevice)
+  const writer = await open(writerDevice)
+  await other.mergeFacts(await admin.exportFacts())
+  await writer.mergeFacts(await admin.exportFacts())
+  return { admin, other, writer }
+}
 
-    const created = await createLogGenesis({
-      creator: {
-        publicKey: adminDevice.identity.publicKey,
-        wrapKey: adminDevice.wrapKey.publicKey,
-        reader: true,
-        writer: true,
-        administrator: true,
-        publisher: true,
-      },
-      privateLog: false,
-      topics: {
-        source: { module: 'chronolog/source', export: 'sourceRepo' },
-      },
+type Session = Awaited<ReturnType<typeof repo>>['admin']
+const push = async (session: Session, operationId: string, at: bigint, input: Record<string, unknown>) =>
+  (await session.submit({ operationId, authorTimestampMs: at, updates: [{ topic: 'source', input: { action: 'push', ...input } }] })).materialized()
+const query = async (session: Session, input: Record<string, unknown>) => (await session.query('source', input)).value as any // eslint-disable-line @typescript-eslint/no-explicit-any
+
+describe('chronolog/source (SQL repository)', () => {
+  it('verifies commit hashes, keeps signatures and mergetags verbatim, and enforces publisher, parent and tree-reference rules', async () => {
+    const { admin, writer } = await repo()
+    const c1 = commit([], 1_700_000_000, 'Initial\n')
+    const signed = commit([c1.sha], 1_700_000_060, 'Signed\n', {
+      gpgsig: '-----BEGIN PGP SIGNATURE-----\n\niQEzBAABCAAdFiEE\n=abcd\n-----END PGP SIGNATURE-----',
+      mergetag: 'object 0123456789012345678901234567890123456789\ntype commit\ntag v1\ntagger Dev <dev@example.com> 1700000000 +0000\n\nv1',
     })
+    expect((await push(admin, 'p1', 1_000n, { ref: 'refs/heads/main', expectedOldSha: null, newSha: signed.sha, commits: [c1.item, signed.item] })).outcome).toBe('accepted')
+    const stored = (await query(admin, { kind: 'commits', shas: [signed.sha] })).commits[0]
+    expect(stored.raw).toBe(signed.item.raw)
+    expect(stored.parents).toEqual([c1.sha])
+    expect(stored.generation).toBe(2)
+    expect(await query(admin, { kind: 'summary' })).toMatchObject({ head: signed.sha, commitCount: 2, refCount: 1, defaultBranch: 'main' })
+    expect(await query(admin, { kind: 'request', author: admin.identity.publicKey, operationId: 'p1' }))
+      .toMatchObject({ ref: 'refs/heads/main', sha: signed.sha, outcome: 'updated', conflictRef: null })
 
-    const admin = await createApplicationSession({
-      device: adminDevice,
-      genesis: created.genesisBytes,
-      casNodes: created.casNodes,
-    })
-
-    await (await admin.admitMember({
-      publicKey: writerDevice.identity.publicKey,
-      wrapKey: writerDevice.wrapKey.publicKey,
-      reader: true,
-      writer: true,
-      publisher: false,
-      authorTimestampMs: 100n,
-    })).materialized()
-
-    await (await admin.admitMember({
-      publicKey: pubDevice.identity.publicKey,
-      wrapKey: pubDevice.wrapKey.publicKey,
-      reader: true,
-      writer: true,
-      publisher: true,
-      authorTimestampMs: 200n,
-    })).materialized()
-
-    const scratchCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const c1 = await makeCommit(scratchCas, { 'page.mjs': 'export const v = 1;\n', 'tendril.json': '{"name":"demo"}\n' }, {
-      parents: [],
-      message: 'Initial commit\n',
-      timestampSec: 1700000000,
-    })
-    const c2 = await makeCommit(scratchCas, { 'page.mjs': 'export const v = 2;\n', 'tendril.json': '{"name":"demo"}\n', 'run.sh': '#!/bin/sh\n' }, {
-      parents: [c1.commit.gitSha],
-      message: 'Add script\n',
-      timestampSec: 1700000060,
-      fileModes: { 'run.sh': '100755' },
-    })
-
-    // Seed CAS and push [c1, c2] in ONE atomic operation
-    await admin.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [...c1.casNodes, ...c2.casNodes], retentions: [], evidence: [] })
-    const push1 = await (await admin.submit({
-      operationId: 'push-1',
-      authorTimestampMs: 1_000n,
-      updates: [{
-        topic: 'source',
-        input: {
-          action: 'push',
-          ref: 'refs/heads/main',
-          expectedOldSha: null,
-          newSha: c2.commit.gitSha,
-          commits: [c1.commit, c2.commit],
-          published: { commitSha: c2.commit.gitSha, publicationRevision: 1 },
-        } as unknown as JsonValue,
-      }],
-    })).materialized()
-    expect(push1.outcome).toBe('accepted')
-
-    const summary = (await admin.query('source', { kind: 'summary' })).value as Record<string, unknown>
-    expect(summary.headSha).toBe(c2.commit.gitSha)
-    expect(summary.commitCount).toBe(2)
-    expect(summary.drifted).toBe(false)
-
-    // Non-publisher writer cannot push to source
-    const writer = await createApplicationSession({ device: writerDevice, genesis: created.genesisBytes, casNodes: created.casNodes })
-    await writer.mergeFacts(await admin.exportFacts())
-    const cWriter = await makeCommit(scratchCas, { 'page.mjs': 'export const v = 99;\n' }, {
-      parents: [c2.commit.gitSha],
-      message: 'Unauthorized\n',
-      timestampSec: 1700000100,
-    })
-    const denied = await (await writer.submit({
-      operationId: 'writer-push',
-      authorTimestampMs: 2_000n,
-      updates: [{
-        topic: 'source',
-        input: { action: 'push', ref: 'refs/heads/main', expectedOldSha: c2.commit.gitSha, newSha: cWriter.commit.gitSha, commits: [cWriter.commit] } as unknown as JsonValue,
-      }],
-    })).materialized()
-    expect(denied.outcome).toBe('rejected')
-    expect(denied.rejectionCode).toBe('publisher_required')
-
-    // Offline concurrent push: pub (t=2500) vs admin (t=3000) both from c2
-    const pub = await createApplicationSession({ device: pubDevice, genesis: created.genesisBytes, casNodes: created.casNodes })
-    await pub.mergeFacts(await admin.exportFacts())
-
-    const cPub = await makeCommit(scratchCas, { 'page.mjs': 'export const v = 3;\n' }, {
-      parents: [c2.commit.gitSha],
-      message: 'Pub edit\n',
-      timestampSec: 1700000120,
-    })
-    const cAdmin = await makeCommit(scratchCas, { 'page.mjs': 'export const v = 4;\n' }, {
-      parents: [c2.commit.gitSha],
-      message: 'Admin edit\n',
-      timestampSec: 1700000180,
-    })
-
-    await pub.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: cPub.casNodes, retentions: [], evidence: [] })
-    await admin.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: cAdmin.casNodes, retentions: [], evidence: [] })
-
-    // Admin commits locally first (t=3000)
-    const adminSubmit = await admin.submit({
-      operationId: 'admin-push',
-      authorTimestampMs: 3_000n,
-      updates: [{
-        topic: 'source',
-        input: { action: 'push', ref: 'refs/heads/main', expectedOldSha: c2.commit.gitSha, newSha: cAdmin.commit.gitSha, commits: [cAdmin.commit] } as unknown as JsonValue,
-      }],
-    })
-    const adminOp = await adminSubmit.materialized()
-    expect(adminOp.outcome).toBe('accepted')
-
-    // Pub commits offline at earlier timestamp (t=2500)
-    const pubOp = await (await pub.submit({
-      operationId: 'pub-push',
-      authorTimestampMs: 2_500n,
-      updates: [{
-        topic: 'source',
-        input: { action: 'push', ref: 'refs/heads/main', expectedOldSha: c2.commit.gitSha, newSha: cPub.commit.gitSha, commits: [cPub.commit] } as unknown as JsonValue,
-      }],
-    })).materialized()
-    expect(pubOp.outcome).toBe('accepted')
-
-    // Sync: earlier canonical push (pub, t=2500) wins; admin's t=3000 push cleanly rejects non_fast_forward
-    await admin.mergeFacts(await pub.exportFacts())
-    await pub.mergeFacts(await admin.exportFacts())
-
-    const adminState = admin.topic('source') as unknown as SourceTopicState
-    const pubState = pub.topic('source') as unknown as SourceTopicState
-    expect(adminState.refs['refs/heads/main']).toBe(cPub.commit.gitSha)
-    expect(pubState.refs['refs/heads/main']).toBe(cPub.commit.gitSha)
-
-    const adminOutcome = await adminSubmit.inspect()
-    expect(adminOutcome.materialized?.outcome).toBe('rejected')
-    expect(adminOutcome.materialized?.rejectionCode).toBe('non_fast_forward')
-
-    // Drift & diff query against published c2
-    const diff = (await admin.query('source', { kind: 'diff' })).value as { modified: { path: string }[]; deleted: { path: string }[] }
-    expect(diff.modified.map(f => f.path)).toEqual(['page.mjs'])
-    expect(diff.deleted.map(f => f.path)).toEqual(['run.sh', 'tendril.json'])
-
-    // Publisher cannot force-push defaultBranch; admin can
-    const pubForce = await (await pub.submit({
-      operationId: 'pub-force',
-      authorTimestampMs: 4_000n,
-      updates: [{
-        topic: 'source',
-        input: { action: 'push', ref: 'refs/heads/main', expectedOldSha: cPub.commit.gitSha, newSha: c1.commit.gitSha, force: true, commits: [] },
-      }],
-    })).materialized()
-    expect(pubForce.outcome).toBe('rejected')
-    expect(pubForce.rejectionCode).toBe('source:admin_required_for_force')
-
-    const logRes = (await admin.query('source', { kind: 'log', limit: 10 })).value as { commits: SourceCommitRecord[] }
-    expect(logRes.commits.map(c => c.gitSha)).toEqual([cPub.commit.gitSha, c2.commit.gitSha, c1.commit.gitSha])
-
-    await admin.close()
-    await writer.close()
-    await pub.close()
+    const next = commit([signed.sha], 1_700_000_120, 'Next\n')
+    const rejected = async (input: Record<string, unknown>, code: string, session: Session = admin) => {
+      const result = await push(session, `bad-${code}-${Math.random()}`, 2_000n, input)
+      expect(result.outcome).toBe('rejected')
+      expect(result.rejectionCode).toBe(code)
+    }
+    await rejected({ commits: [{ ...next.item, sha: c1.sha }] }, 'source:commit_hash_mismatch')
+    await rejected({ commits: [{ ...next.item, raw: '!!' }] }, 'source:invalid_commit')
+    await rejected({ commits: [{ ...next.item, treeRef: { ...next.item.treeRef, extra: 1 } }] }, 'source:invalid_tree_ref')
+    await rejected({ commits: [{ ...next.item, files: 1_000_000 }] }, 'source:tree_too_large')
+    await rejected({ commits: [commit([hex64(1).slice(0, 40)], 1, 'Orphan\n').item] }, 'source:missing_parent')
+    await rejected({ ref: 'refs/heads/main', expectedOldSha: signed.sha, newSha: next.sha, commits: [next.item] }, 'publisher_required', writer)
+    await rejected({ ref: 'refs/heads/main', expectedOldSha: signed.sha, newSha: c1.sha }, 'non_fast_forward')
+    await rejected({ ref: 'refs/conflicts/x', newSha: c1.sha }, 'source:invalid_ref')
+    expect((await query(admin, { kind: 'summary' })).commitCount).toBe(2)
   })
 
-  it('keeps private source blind to host and preserves source tree across session.fork()', async () => {
-    const deviceStore = new MemoryBytesStore()
-    const device = await openApplicationDevice({ store: deviceStore, create: true })
-    const created = await createLogGenesis({
-      creator: {
-        publicKey: device.identity.publicKey,
-        wrapKey: device.wrapKey.publicKey,
-        reader: true,
-        writer: true,
-        administrator: true,
-        publisher: true,
-      },
-      privateLog: true,
-      enableBranches: true,
-      topics: {
-        source: { module: 'chronolog/source', export: 'sourceRepo' },
-      },
-    })
+  it('a losing concurrent push keeps its commits under refs/conflicts/<opId>; both orders converge', async () => {
+    const { admin, other } = await repo()
+    const base = commit([], 1_700_000_000, 'Base\n')
+    expect((await push(admin, 'base', 1_000n, { ref: 'refs/heads/main', newSha: base.sha, commits: [base.item] })).outcome).toBe('accepted')
+    await other.mergeFacts(await admin.exportFacts())
 
-    const session = await createApplicationSession({
-      device,
-      genesis: created.genesisBytes,
-      casNodes: created.casNodes,
-      epochKeys: new Map([[0, created.epoch0Key!]]),
-    })
+    // Skewed clocks: `other` pushes later in wall time but with an earlier author timestamp.
+    const mine = commit([base.sha], 1_700_000_100, 'Mine\n')
+    const theirs = commit([base.sha], 1_700_000_200, 'Theirs\n')
+    const minePush = await admin.submit({ operationId: 'mine', authorTimestampMs: 5_000n, updates: [{ topic: 'source', input: { action: 'push', ref: 'refs/heads/main', expectedOldSha: base.sha, newSha: mine.sha, commits: [mine.item] } }] })
+    expect((await minePush.materialized()).outcome).toBe('accepted')
+    expect((await query(admin, { kind: 'resolve', ref: 'main' })).sha).toBe(mine.sha)
+    expect((await push(other, 'theirs', 4_000n, { ref: 'refs/heads/main', expectedOldSha: base.sha, newSha: theirs.sha, commits: [theirs.item] })).outcome).toBe('accepted')
 
-    const scratchCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const secretFile = 'export const SECRET_LOGIC = "proprietary-algo";\n'
-    const c1 = await makeCommit(scratchCas, { 'secret-app.mjs': secretFile }, {
-      parents: [],
-      message: 'Private initial source\n',
-      timestampSec: 1700001000,
-      partition: 'private',
-    })
-    await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: c1.casNodes, retentions: [], evidence: [] })
-    const pushed = await (await session.submit({
-      operationId: 'private-source-push',
-      updates: [{
-        topic: 'source',
-        input: {
-          action: 'push',
-          ref: 'refs/heads/main',
-          expectedOldSha: null,
-          newSha: c1.commit.gitSha,
-          commits: [c1.commit],
-        } as unknown as JsonValue,
-      }],
-    })).materialized()
-    expect(pushed.outcome).toBe('accepted')
+    await admin.mergeFacts(await other.exportFacts())
+    await other.mergeFacts(await admin.exportFacts())
+    for (const session of [admin, other]) {
+      // `theirs` (t=4000) orders first and takes main; `mine` (t=5000) did not expect it and is kept aside.
+      expect((await query(session, { kind: 'resolve', ref: 'main' })).sha).toBe(theirs.sha)
+      expect((await query(session, { kind: 'refs', prefix: 'refs/conflicts/' })).refs).toEqual([{ name: `refs/conflicts/${minePush.id}`, sha: mine.sha }])
+      expect((await query(session, { kind: 'has', shas: [mine.sha, theirs.sha] })).present).toEqual([mine.sha, theirs.sha])
+      expect(await query(session, { kind: 'request', author: admin.identity.publicKey, operationId: 'mine' }))
+        .toMatchObject({ outcome: 'conflict', conflictRef: `refs/conflicts/${minePush.id}` })
+    }
 
-    // Blind host replay must see ZERO source filenames or plaintext
-    const exported = await session.exportFacts()
-    const publicJson = JSON.stringify(exported.publicOps.map(op => Buffer.from(op).toString('utf8')))
-    expect(publicJson).not.toContain('secret-app.mjs')
-    expect(publicJson).not.toContain('proprietary-algo')
-    const decodedPublicOps = exported.publicOps.map(raw => {
-      const signed = decodeSignedOperation(raw)
-      return { opId: operationIdDigest(signed.coreBytes), core: decodeOperationCore(signed.coreBytes) }
-    })
-    const blind = await replayBlindHostControl({
-      genesis: created.genesis,
-      publicOps: decodedPublicOps,
-      publicCasNodes: exported.casNodes.filter(n => n.partition === 'public'),
-    })
-    expect(blind.topics.source).toBeUndefined()
+    // A fast-forward of the moved tip still applies without force.
+    const ff = commit([theirs.sha], 1_700_000_300, 'FF\n')
+    expect((await push(admin, 'ff', 6_000n, { ref: 'refs/heads/main', expectedOldSha: base.sha, newSha: ff.sha, commits: [ff.item] })).outcome).toBe('accepted')
+    expect((await query(admin, { kind: 'resolve', ref: 'main' })).sha).toBe(ff.sha)
+  })
 
-    // Fork preserves source topic and its private CAS tree closure
-    const forked = await session.fork({
-      mode: 'closed',
-      label: 'private-child',
-    })
-    expect(forked.casNodes.some(n => n.hash === c1.commit.treeRef.slice('cas:sha256-'.length) && n.partition === 'private')).toBe(true)
-    await session.close()
-    const reopenedDevice = await openApplicationDevice({ store: deviceStore })
+  it('stores long histories in chunks of 256 and pages the log under the VM output limit', async () => {
+    const { admin } = await repo()
+    const chain: ReturnType<typeof commit>[] = []
+    for (let i = 0; i < 1_000; i++) chain.push(commit(i ? [chain[i - 1]!.sha] : [], 1_700_000_000 + i, `Commit ${i}\n`))
+    for (let start = 0, n = 0; start < chain.length; start += 256, n++) {
+      const slice = chain.slice(start, start + 256)
+      const last = start + 256 >= chain.length
+      const result = await push(admin, `chunk-${n}`, BigInt(1_000 + n), last
+        ? { ref: 'refs/heads/main', newSha: chain.at(-1)!.sha, commits: slice.map(c => c.item) }
+        : { commits: slice.map(c => c.item) })
+      expect(result.outcome, result.rejectionCode ?? '').toBe('accepted')
+    }
+    const seen: string[] = []
+    let cursor: string | null = null
+    do {
+      const page: { commits: { sha: string }[]; cursor: string | null } = await query(admin, { kind: 'log', limit: 256, ...(cursor ? { cursor } : {}) })
+      seen.push(...page.commits.map(c => c.sha))
+      cursor = page.cursor
+    } while (cursor)
+    expect(seen).toEqual(chain.map(c => c.sha).reverse())
+    expect((await query(admin, { kind: 'ancestry', ancestor: chain[3]!.sha, descendant: 'main' })).isAncestor).toBe(true)
+    expect((await query(admin, { kind: 'ancestry', ancestor: 'main', descendant: chain[3]!.sha })).isAncestor).toBe(false)
+  }, 120_000)
 
-    const child = await createApplicationSession({
-      device: reopenedDevice,
-      genesis: forked.genesisBytes,
-      casNodes: forked.casNodes,
-      epochKeys: new Map([[0, forked.epoch0Key!]]),
-    })
-    const childSource = child.topic('source') as unknown as SourceTopicState
-    expect(childSource.refs['refs/heads/main']).toBe(c1.commit.gitSha)
-
-    // Verify child CAS holds the actual source file bytes
-    const checkCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    for (const node of forked.casNodes) await checkCas.putRaw(node.hash, node.bytes, node.partition)
-    const tree = await readSourceTreeFromCas(checkCas, c1.commit.treeRef, 'private')
-    expect(new TextDecoder().decode(tree.files['secret-app.mjs'])).toBe(secretFile)
-
-    await child.close()
+  it('keeps mirror URLs free of credentials', async () => {
+    const { admin } = await repo()
+    const mirror = async (url: string) => (await (await admin.submit({ updates: [{ topic: 'source', input: { action: 'setMirror', url } }] })).materialized()).outcome
+    expect(await mirror('https://x-access-token:secret@github.com/o/r.git')).toBe('rejected')
+    expect(await mirror('https://github.com/o/r.git?token=secret')).toBe('rejected')
+    expect(await mirror('git@github.com:o/r.git')).toBe('accepted')
+    expect(await mirror('https://github.com/o/r.git')).toBe('accepted')
+    expect((await query(admin, { kind: 'summary' })).mirror).toEqual({ url: 'https://github.com/o/r.git' })
   })
 })

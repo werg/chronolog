@@ -16,7 +16,7 @@ const fact = (label: string): { id: string; bytes: Uint8Array } => {
 }
 
 /** A host (in-process handler) and a client; counts requests and records the first one. */
-function pair(serverLabels: readonly string[], clientLabels: readonly string[]) {
+function pair(serverLabels: readonly string[], clientLabels: readonly string[], coveredLabels: readonly string[] = []) {
   const server = new Map(serverLabels.map(l => { const f = fact(l); return [f.id, f.bytes] as const }))
   const client = new Map(clientLabels.map(l => { const f = fact(l); return [f.id, f.bytes] as const }))
   const store: BlindSyncStore = {
@@ -42,6 +42,7 @@ function pair(serverLabels: readonly string[], clientLabels: readonly string[]) 
     ids,
     getFacts: want => Promise.resolve(want.flatMap(id => { const b = client.get(id); return b === undefined ? [] : [{ id, bytes: b }] })),
     onReceive: items => { for (const item of items) client.set(item.id, item.bytes); return Promise.resolve(items.map(item => item.id)) },
+    ...(coveredLabels.length > 0 ? { covered: coveredLabels.map(l => fact(l).id) } : {}),
   })
   const converged = () => [...server.keys()].sort().join() === [...client.keys()].sort().join() && ids.count('') === client.size
   return { reconcile, requests, converged, server, client }
@@ -92,5 +93,17 @@ describe('sync-v3 HTTP: small sets open with their id list', () => {
     expect(big).toMatchObject({ converged: true, pulled: 3 })
     expect(big.rounds).toBeGreaterThan(1)
     expect('count' in q.requests[0]!.ranges[0]!).toBe(true)
+  })
+})
+
+describe('sync-v3 HTTP: ids a settled frontier covers', () => {
+  it('counts covered ids as held: never pulled, never pushed, converged', async () => {
+    const p = pair([...labels('shared', 20), ...labels('history', 60)], labels('shared', 20), labels('history', 60))
+    expect(await p.reconcile()).toMatchObject({ converged: true, pulled: 0, pushed: 0 })
+    expect(p.client.size).toBe(20)
+    // Covered ids the host lacks are not offered either.
+    const q = pair(labels('shared', 10), labels('shared', 10), labels('elsewhere', 5))
+    expect(await q.reconcile()).toMatchObject({ pulled: 0, pushed: 0 })
+    expect(q.server.size).toBe(10)
   })
 })

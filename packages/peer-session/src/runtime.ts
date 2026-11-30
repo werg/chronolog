@@ -1,5 +1,5 @@
 import type { LogGenesis } from '@chronolog/protocol'
-import type { QuickJsSandboxOptions } from '@chronolog/materializer'
+import type { QuickJsSandboxOptions, VerificationMode } from '@chronolog/materializer'
 import { claimApplicationDevice, type ApplicationDevice } from './device.js'
 import type { ApplicationDefinition } from './definition.js'
 import { ApplicationSession, type SessionCasNode } from './session.js'
@@ -44,6 +44,8 @@ export interface CreateApplicationSessionOptions<D extends ApplicationDefinition
   readonly autoGc?: false | { readonly afterBytes?: number }
   /** Optional read-only untrusted HTTP CAS mirror URLs (GET <mirror>/cas/sha256-<hex>). */
   readonly casMirrors?: readonly string[]
+  /** This client's derivation verification mode (default `trust`); see `session.derivations`. */
+  readonly derivationVerification?: VerificationMode | { readonly mode: VerificationMode; readonly sampleRate?: number }
 }
 
 /** Opens a local-first ApplicationSession on the claimed device. */

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { computeCasHash, ContentAddressedStore, decodeDerivationNode, MemoryBytesStore, parseCasRef } from '@chronolog/records'
+import { computeCasHash, ContentAddressedStore, decodeDerivationNode, derivationInput, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import {
   createApplicationSession,
   createLogGenesis,
@@ -840,7 +840,7 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
     expect(warm.value).toBe(9)
     expect(warm.delta.newPublicOps).toHaveLength(1)
     const derivation = decodeDerivationNode((await cas.get(parseCasRef(payload.derivation.drvRef), 'public'))!.bytes)
-    expect(loaded.has(parseCasRef(derivation.inputs.history!))).toBe(false)
+    expect(loaded.has(parseCasRef(derivationInput(derivation, 'history')!))).toBe(false)
     const full = await runEphemeralHostedSession({
       ...opts, publicOps: [rawTail], admittedCheckpoint: { evidence, replayCovered: { bytes: 2048, operations: 1 } },
     }, async session => session.topic('counter'))

@@ -7,7 +7,7 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-1979f7f619e6275e6f969215290b249a521ba374eb1f8892136a48af82392597",
+    ref: "cas:sha256-3807b73cefb04c3a424771bf2558983ea86ca66f930220eaac3041a580ea83f5",
     imports: ["chronolog:crypto"],
     exports: ["authorizeLogTarget","parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
@@ -18,6 +18,8 @@ const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const HEX_XWING = /^[0-9a-f]{2432}$/;
 const HOST_ATTESTATION_DOMAIN = 'chronolog/host-attestation/v2';
+const HOST_PASS_CAPABILITIES = ["writer"];
+const HOST_PASS_SATISFIES = ["writer","member","reader"];
 
 const LOG_TARGET_HASH = /^[0-9a-f]{64}$/;
 const LOG_TARGET_RULE_FIELDS = ['logId', 'topics', 'fromTimestampMs', 'throughTimestampMs', 'opIds', 'importsOnly'];
@@ -206,8 +208,8 @@ const RS_MAX_QUARANTINED = 4096;
 function rsList(v) { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try {  return Array.isArray(v) ? v : [];  } finally { __jet_c.d--; } }
 function rsSortedSet(list) { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try {  return Array.from(new Set(list)).sort();  } finally { __jet_c.d--; } }
 /** True when the update input changes the fuel policy, the allowlist or the quarantine list. */
-function reducersPolicyChange(state, input) { if ((__jet_c.p += 2480) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  if (input.unmetered !== undefined || input.quarantine !== undefined) return true;
+function reducersPolicyChange(state, input) { if ((__jet_c.p += 2736) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (input.unmetered !== undefined || input.quarantine !== undefined || input.verifierFuel !== undefined) return true;
   if (!input.topics || typeof input.topics !== 'object') return false;
   const topics = state && state.topics && typeof state.topics === 'object' ? state.topics : {};
   for (const [name, binding] of Object.entries(input.topics)) { if ((__jet_c.p += 2928) > __jet_c.next) __jet_c.tick(); {
@@ -219,7 +221,7 @@ function reducersPolicyChange(state, input) { if ((__jet_c.p += 2480) > __jet_c.
   return false;
  } finally { __jet_c.d--; } }
 /** The next $reducers state, or a rejection. */
-function reducersUpdate(state, input) { if ((__jet_c.p += 11856) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function reducersUpdate(state, input) { if ((__jet_c.p += 16688) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const next = {
     runtime: state.runtime,
     imports: { ...(state.imports || {}) },
@@ -260,6 +262,16 @@ function reducersUpdate(state, input) { if ((__jet_c.p += 11856) > __jet_c.next)
     if (quarantined.length > RS_MAX_QUARANTINED) return { ok: false, code: 'quarantine_limit' };
   }
   if (quarantined.length > 0) next.quarantined = quarantined;
+  let verifierFuel = state.verifierFuel;
+  if (input.verifierFuel !== undefined) {
+    const f = input.verifierFuel;
+    const valid = f === null || f === 'inherit' ||
+      (f && typeof f === 'object' && !Array.isArray(f) && ((f.mode === 'unmetered' && Object.keys(f).length === 1) ||
+        (f.mode === 'metered' && Object.keys(f).length === 2 && Number.isSafeInteger(f.max) && f.max > 0)));
+    if (!valid) return { ok: false, code: 'invalid_verifier_fuel' };
+    verifierFuel = f === null ? undefined : f;
+  }
+  if (verifierFuel !== undefined) next.verifierFuel = verifierFuel;
   return { ok: true, state: next, quarantined: rsSortedSet(newlyQuarantined) };
  } finally { __jet_c.d--; } }
 
@@ -743,13 +755,19 @@ function isParanoid(adm) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick()
  * whatever is stored while the attested policy is paranoid (a concurrent field-level merge can
  * never reopen trust under paranoid mode).
  */
+/** Carry the page trust policy (`snapshotTrust`) across a preset's normalization. */
+function keepTrustPolicy(state, cur) { if ((__jet_c.p += 1488) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const mode = state && typeof state === 'object' ? state.snapshotTrust : undefined;
+  return SNAPSHOT_TRUST_MODES.includes(mode) && cur && typeof cur === 'object' ? { ...cur, snapshotTrust: mode } : cur;
+ } finally { __jet_c.d--; } }
+
 function snapshotTrustOf(cur) { if ((__jet_c.p += 1520) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const adm = cur.admission;
   if (adm && typeof adm === 'object' && !Array.isArray(adm) && isParanoid(adm)) return 'none';
   return SNAPSHOT_TRUST_MODES.includes(cur.snapshotTrust) ? cur.snapshotTrust : 'verify';
  } finally { __jet_c.d--; } }
 
-function applyCommonAdminControlActions(cur, input, tx) { if ((__jet_c.p += 24208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function applyCommonAdminControlActions(cur, input, tx, mode) { if ((__jet_c.p += 24528) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (input.action === 'setLogTargets') {
     const logTargets = normalizeLogTargets(input.policy);
     if (logTargets === null) return { ok: false, code: 'invalid_log_targets' };
@@ -842,76 +860,69 @@ function applyCommonAdminControlActions(cur, input, tx) { if ((__jet_c.p += 2420
     };
   }
 
-  if (input.action === 'setCapabilityPolicy') {
-    if (input.policy === null) {
-      return {
-        ok: true,
-        state: { ...cur, capabilityPolicy: null },
-        events: [{ topic: '$admission.capability_policy_updated', payload: { enabled: false } }],
-      };
-    }
-    const policy = normalizeCapabilityPolicy(input.policy);
-    if (!policy) return { ok: false, code: 'invalid_capability_policy' };
-    return {
-      ok: true,
-      state: { ...cur, capabilityPolicy: policy },
-      events: [{ topic: '$admission.capability_policy_updated', payload: { enabled: true, issuerKey: policy.issuerKey } }],
-    };
+  // The host attestation key and the pass policy live in the attested policy object
+  // (`$admission.admission`) on every preset; each is a last-writer-wins register.
+  if (input.action === 'pinHostKey') {
+    if (typeof input.hostKey !== 'string' || !HEX32.test(input.hostKey)) return { ok: false, code: 'invalid_host_key' };
+    return setPolicyField(cur, 'hostKey', input.hostKey, { hostKey: input.hostKey }, mode);
+  }
+
+  if (input.action === 'setPasses') {
+    const passes = input.passes === null ? null : normalizePasses(input.passes);
+    if (passes === undefined) return { ok: false, code: 'invalid_passes' };
+    return setPolicyField(cur, 'passes', passes, { enabled: passes !== null }, mode);
   }
 
   return null;
  } finally { __jet_c.d--; } }
 
-const CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
-function normalizeCapabilityPolicy(raw) { if ((__jet_c.p += 7536) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  if (typeof raw.issuerKey !== 'string' || !HEX32.test(raw.issuerKey)) return null;
-  const maxAgeMs = raw.maxAgeMs === undefined ? CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS : raw.maxAgeMs;
-  if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0 || maxAgeMs > 30 * 24 * 60 * 60 * 1000) return null;
-  const minIssuedAtMs = raw.minIssuedAtMs === undefined ? undefined : raw.minIssuedAtMs;
-  if (minIssuedAtMs !== undefined && (!Number.isSafeInteger(minIssuedAtMs) || minIssuedAtMs < 0)) return null;
-  let allowedCapabilities;
-  if (raw.allowedCapabilities !== undefined) {
-    if (!Array.isArray(raw.allowedCapabilities) || raw.allowedCapabilities.length === 0 || raw.allowedCapabilities.length > 32) return null;
-    allowedCapabilities = [];
-    for (const c of raw.allowedCapabilities) { if ((__jet_c.p += 1008) > __jet_c.next) __jet_c.tick(); {
-      if (typeof c !== 'string' || c.length === 0 || c.length > 64) return null;
-      allowedCapabilities.push(c);
-    } }
-  }
+/**
+ * A normalized `passes` policy `{ maxAgeMs, minIssuedAtMs?, capabilities }`, null when absent or
+ * disabled, undefined when malformed. `capabilities` is a non-empty subset of
+ * HOST_PASS_CAPABILITIES (`writer`): a pass can never carry administrator, publisher, guardian or a scope.
+ */
+function normalizePasses(raw) { if ((__jet_c.p += 5680) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  if (Object.keys(raw).some(k => { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k !== 'maxAgeMs' && k !== 'minIssuedAtMs' && k !== 'capabilities'); } finally { __jet_c.d--; } })) return undefined;
+  const maxAgeMs = raw.maxAgeMs === undefined ? 86400000 : raw.maxAgeMs;
+  if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0 || maxAgeMs > 2592000000) return undefined;
+  if (raw.minIssuedAtMs !== undefined && (!Number.isSafeInteger(raw.minIssuedAtMs) || raw.minIssuedAtMs < 0)) return undefined;
+  if (!Array.isArray(raw.capabilities) || raw.capabilities.length === 0 || raw.capabilities.length > HOST_PASS_CAPABILITIES.length) return undefined;
+  if (raw.capabilities.some(c => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!HOST_PASS_CAPABILITIES.includes(c)); } finally { __jet_c.d--; } })) return undefined;
   return {
-    issuerKey: raw.issuerKey,
     maxAgeMs,
-    ...(minIssuedAtMs === undefined ? {} : { minIssuedAtMs }),
-    ...(allowedCapabilities === undefined ? {} : { allowedCapabilities }),
-    ...(raw.allowAdministrator === true ? { allowAdministrator: true } : {}),
+    ...(raw.minIssuedAtMs === undefined ? {} : { minIssuedAtMs: raw.minIssuedAtMs }),
+    capabilities: sortedKeys(raw.capabilities),
   };
  } finally { __jet_c.d--; } }
 
-function verifyCapabilityAttestation(policy, attestation, capability, actor, atMs, ctx) { if ((__jet_c.p += 11664) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  if (!policy || !attestation || typeof attestation !== 'object' || !ctx || typeof ctx.logId !== 'string') return false;
-  if (typeof attestation.signature !== 'string' || !HEX64.test(attestation.signature)) return false;
-  const p = attestation.payload;
-  if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+/**
+ * Does host pass `att` give `actor` `capability` at `atMs` (the op's authorTimestampMs)? A pass is
+ * a `chronolog/host-attestation/v2` record with `grant: 'pass'` signed by `admission.hostKey`,
+ * honoured only under the policy's `passes` (not in paranoid mode) and only for
+ * HOST_PASS_SATISFIES capabilities: `issuedAt - skew <= atMs < expiresAtMs`,
+ * `atMs <= issuedAt + passes.maxAgeMs` and `issuedAt >= passes.minIssuedAtMs`.
+ */
+function passGrants(cur, att, capability, actor, atMs, ctx) { if ((__jet_c.p += 11248) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!HOST_PASS_SATISFIES.includes(capability)) return false;
+  const adm = cur.admission;
+  if (!adm || typeof adm !== 'object' || Array.isArray(adm) || isParanoid(adm)) return false;
+  const passes = normalizePasses(adm.passes);
+  if (!passes || !HEX32.test(adm.hostKey || '')) return false;
+  if (!att || typeof att !== 'object' || !HEX64.test(att.signature || '') || !ctx || typeof ctx.logId !== 'string') return false;
+  const p = att.payload;
+  if (!p || typeof p !== 'object' || Array.isArray(p) || p.grant !== 'pass') return false;
   if (p.logId !== ctx.logId || p.publicKey !== actor) return false;
-  if (!Array.isArray(p.capabilities) || p.capabilities.length === 0 || p.capabilities.length > 32) return false;
-  if (capability === 'administrator' && policy.allowAdministrator !== true) return false;
-  const grants = p.capabilities.includes(capability) ||
-    ((capability === 'member' || capability === 'reader') && p.capabilities.includes('writer'));
-  if (!grants) return false;
-  if (Array.isArray(policy.allowedCapabilities)) {
-    const allowed = policy.allowedCapabilities.includes(capability) ||
-      ((capability === 'member' || capability === 'reader') && policy.allowedCapabilities.includes('writer'));
-    if (!allowed) return false;
-  }
+  if (!Array.isArray(p.capabilities) || p.capabilities.length === 0 || p.capabilities.length > 8) return false;
+  const carried = p.capabilities.filter(c => { if ((__jet_c.p += 240) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (passes.capabilities.includes(c)); } finally { __jet_c.d--; } });
+  if (!(carried.includes(capability) || ((capability === 'member' || capability === 'reader') && carried.includes('writer')))) return false;
   const t = Number(atMs || 0);
   if (!Number.isSafeInteger(p.expiresAtMs) || !(p.expiresAtMs > t)) return false;
   if (!Number.isSafeInteger(p.issuedAt) || p.issuedAt <= 0 || !(p.issuedAt < p.expiresAtMs)) return false;
-  if (policy.minIssuedAtMs !== undefined && p.issuedAt < policy.minIssuedAtMs) return false;
-  const maxAge = Number.isSafeInteger(policy.maxAgeMs) ? policy.maxAgeMs : CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS;
-  if (t < p.issuedAt - 120000 || t > p.issuedAt + maxAge) return false;
-  return verifyEd25519(policy.issuerKey, canonicalJson(['chronolog/capability-attestation/v1', p]), attestation.signature);
+  if (passes.minIssuedAtMs !== undefined && p.issuedAt < passes.minIssuedAtMs) return false;
+  if (t < p.issuedAt - 120000 || t > p.issuedAt + passes.maxAgeMs) return false;
+  return verifyEd25519(adm.hostKey, canonicalJson([HOST_ATTESTATION_DOMAIN, p]), att.signature);
  } finally { __jet_c.d--; } }
 
 function defaultAuthorizeOp(canFn, state, tx) { if ((__jet_c.p += 8080) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
@@ -1178,13 +1189,15 @@ function countInviteUse(admission, attPayload) { if ((__jet_c.p += 1744) > __jet
  * Verify a host attestation bound to this log and to the admitting operation's time.
  * Returns null when valid, otherwise a rejection.
  */
-function verifyHostAttestation(cur, att, member, tx, ctx) { if ((__jet_c.p += 11280) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function verifyHostAttestation(cur, att, member, tx, ctx) { if ((__jet_c.p += 12016) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const hostKey = cur.admission && cur.admission.hostKey;
   if (!hostKey || !HEX32.test(hostKey) || !att || typeof att !== 'object' || !HEX64.test(att.signature || '')) {
     return { ok: false, code: 'attestation_invalid' };
   }
   const p = att.payload;
   if (!p || typeof p !== 'object' || Array.isArray(p)) return { ok: false, code: 'attestation_invalid' };
+  // A pass (or any other grant) never admits a member.
+  if (p.grant !== undefined && p.grant !== 'member') return { ok: false, code: 'attestation_grant_mismatch' };
   if (typeof ctx.logId !== 'string' || !HEX32.test(ctx.logId) || p.logId !== ctx.logId) {
     return { ok: false, code: 'attestation_log_mismatch' };
   }
@@ -1282,8 +1295,11 @@ function emptyRoster(mode) { if ((__jet_c.p += 1424) > __jet_c.next) __jet_c.tic
  * - control?(env) -> result | null: preset admin-only actions (after the control gate)
  * - roster?(cur, members) -> roster field overrides (members: the sorted list)
  */
-function defineAdmission(model) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  const canOf = (cur, capability, actor, opts) => { if ((__jet_c.p += 4176) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function defineAdmission(model) { if ((__jet_c.p += 976) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  // `snapshotTrust` is the page half of the unified trust policy (which seals a `trust` client
+  // adopts without replay): every preset keeps it, whatever its own normalize() retains.
+  { const own = model.normalize; model = { ...model, normalize: state => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (keepTrustPolicy(state, own(state))); } finally { __jet_c.d--; } } }; }
+  const canOf = (cur, capability, actor, opts) => { if ((__jet_c.p += 3984) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const o = opts || {};
     const base = typeof model.can === 'function'
       ? model.can(cur, (pk) => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (model.member(cur, pk)); } finally { __jet_c.d--; } }, capability, actor, o) === true
@@ -1291,8 +1307,8 @@ function defineAdmission(model) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c
         ? Boolean(cur.guardians && Array.isArray(cur.guardians.members) && cur.guardians.members.some(g => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (g.publicKey === actor); } finally { __jet_c.d--; } }))
         : memberHasCapability(model.member(cur, actor), capability, o);
     if (base) return true;
-    if (capability !== 'blocked' && o.attestation && cur.capabilityPolicy && !canOf(cur, 'blocked', actor, { atMs: o.atMs })) {
-      return verifyCapabilityAttestation(cur.capabilityPolicy, o.attestation, capability, actor, o.atMs, o.ctx);
+    if (o.attestation && HOST_PASS_SATISFIES.includes(capability) && !canOf(cur, 'blocked', actor, { atMs: o.atMs })) {
+      return passGrants(cur, o.attestation, capability, actor, o.atMs, o.ctx);
     }
     return false;
    } finally { __jet_c.d--; } };
@@ -1310,7 +1326,7 @@ function defineAdmission(model) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c
    } finally { __jet_c.d--; } };
 
   return {
-    reduce(state, tx, ctx) { if ((__jet_c.p += 8400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    reduce(state, tx, ctx) { if ((__jet_c.p += 8496) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
       const cur = model.normalize(state);
       const input = tx.payload;
       if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
@@ -1347,7 +1363,7 @@ function defineAdmission(model) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c
         if (own) return own;
       }
       if (!model.controls(env)) return { ok: false, code: model.controlDeniedCode || 'admin_required' };
-      const common = applyCommonAdminControlActions(cur, input, tx);
+      const common = applyCommonAdminControlActions(cur, input, tx, model.mode);
       if (common !== null) return common;
       if (typeof model.control === 'function') {
         const own = model.control(env);
@@ -1433,12 +1449,13 @@ function policyOf(cur) { if ((__jet_c.p += 1104) > __jet_c.next) __jet_c.tick();
  } finally { __jet_c.d--; } }
 
 /** Is `input` an action paranoid mode reserves for an owner's device (P2)? */
-function paranoidGated(cur, input) { if ((__jet_c.p += 2672) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function paranoidGated(cur, input) { if ((__jet_c.p += 3120) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (!input || typeof input !== 'object') return false;
   const adm = policyOf(cur);
   if (input.action === 'setMode') return isParanoid(adm) && input.mode !== 'paranoid';
   if (!isParanoid(adm)) return false;
   if (input.action === 'setSnapshotTrust') return input.mode !== 'none';
+  if (input.action === 'setPasses') return input.passes !== null;
   return input.action === 'pinHostKey' || input.action === 'addAccount' || input.action === 'removeAccount';
  } finally { __jet_c.d--; } }
 
@@ -1447,13 +1464,14 @@ function paranoidGated(cur, input) { if ((__jet_c.p += 2672) > __jet_c.next) __j
  * current `admission.hostKey` for this log, names an account in `admission.accounts`, and is
  * subject `device` (not an agent)? Re-verified here, so a forged record proves nothing.
  */
-function ownerDevice(cur, actor, ctx) { if ((__jet_c.p += 5232) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function ownerDevice(cur, actor, ctx) { if ((__jet_c.p += 5776) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const m = memberIn(cur.members, actor);
   const rec = m ? attestedRecord(m.attested, actor) : null;
   if (!rec || rec.subject !== 'device') return false;
   const adm = policyOf(cur);
   if (!Array.isArray(adm.accounts) || !adm.accounts.includes(rec.accountId)) return false;
   const p = rec.attestation.payload;
+  if (p.grant !== undefined && p.grant !== 'member') return false;
   if ((typeof p.subject === 'string' && p.subject.length > 0 ? p.subject : 'device') !== 'device') return false;
   if (typeof ctx.logId !== 'string' || p.logId !== ctx.logId) return false;
   const hostKey = adm.hostKey;
@@ -1462,10 +1480,13 @@ function ownerDevice(cur, actor, ctx) { if ((__jet_c.p += 5232) > __jet_c.next) 
  } finally { __jet_c.d--; } }
 
 /** Last-writer-wins (canonical order) update of one single-valued attested policy field. */
-function setPolicyField(cur, field, value, eventPayload) { if ((__jet_c.p += 1168) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function setPolicyField(cur, field, value, eventPayload, mode = 'attested') { if ((__jet_c.p += 2512) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const base = cur.admission && typeof cur.admission === 'object' && !Array.isArray(cur.admission)
+    ? cur.admission
+    : mode === 'attested' ? { mode: 'attested' } : {};
   return {
     ok: true,
-    state: { ...cur, admission: { ...policyOf(cur), [field]: value } },
+    state: { ...cur, admission: { ...base, [field]: value } },
     events: [{ topic: '$admission.policy_field_set', payload: { field, ...eventPayload } }],
   };
  } finally { __jet_c.d--; } }
@@ -1609,7 +1630,7 @@ const attestedAdmission = defineAdmission({
     return null;
    } finally { __jet_c.d--; } },
 
-  control(env) { if ((__jet_c.p += 39824) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  control(env) { if ((__jet_c.p += 38288) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const { cur, input, ctx } = env;
 
     if (input.action === 'setGuardians') {
@@ -1730,11 +1751,6 @@ const attestedAdmission = defineAdmission({
       return setPolicyField(cur, owner ? 'grant' : 'agentGrant', grant, { administrator: grant.administrator });
     }
 
-    if (input.action === 'pinHostKey') {
-      if (typeof input.hostKey !== 'string' || !HEX32.test(input.hostKey)) return { ok: false, code: 'invalid_host_key' };
-      return setPolicyField(cur, 'hostKey', input.hostKey, { hostKey: input.hostKey });
-    }
-
     // Set-valued `accounts`: add/remove one principal.
     if (input.action === 'addAccount' || input.action === 'removeAccount') {
       if (typeof input.account !== 'string' || input.account.length < 1 || input.account.length > 256) return { ok: false, code: 'invalid_account' };
@@ -1778,7 +1794,7 @@ function keySetToMap(set) { if ((__jet_c.p += 1104) > __jet_c.next) __jet_c.tick
   return set && typeof set === 'object' ? set : {};
  } finally { __jet_c.d--; } }
 
-function normalizeOpen(state) { if ((__jet_c.p += 8944) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function normalizeOpen(state) { if ((__jet_c.p += 7984) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const s = state && typeof state === 'object' ? state : {};
   return {
     admins: Array.isArray(s.admins) ? sortedKeys(s.admins.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } })) : [],
@@ -1790,7 +1806,6 @@ function normalizeOpen(state) { if ((__jet_c.p += 8944) > __jet_c.next) __jet_c.
     vouchedAuthors: Array.isArray(s.vouchedAuthors) ? sortedKeys(s.vouchedAuthors.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } })) : keySetToMap(s.vouchedAuthors),
     antiSpam: s.antiSpam && typeof s.antiSpam === 'object' ? s.antiSpam : null,
     admission: s.admission ?? null,
-    ...(s.capabilityPolicy === undefined ? {} : { capabilityPolicy: s.capabilityPolicy === null ? null : normalizeCapabilityPolicy(s.capabilityPolicy) }),
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
@@ -1974,7 +1989,7 @@ const openAdmission = defineAdmission({
 // multisig: M-of-N signers approve every membership/policy change via proposals.
 // ---------------------------------------------------------------------------------------------
 
-function normalizeMultisigState(state) { if ((__jet_c.p += 8112) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function normalizeMultisigState(state) { if ((__jet_c.p += 7152) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const s = state && typeof state === 'object' ? state : {};
   const signers = sortedKeys(Array.isArray(s.signers) ? s.signers.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } }) : []);
   const threshold = Number.isSafeInteger(s.threshold) && s.threshold >= 1 ? Math.min(s.threshold, Math.max(1, signers.length)) : 1;
@@ -1986,7 +2001,6 @@ function normalizeMultisigState(state) { if ((__jet_c.p += 8112) > __jet_c.next)
     members,
     proposals,
     ...(s.admission === undefined ? {} : { admission: s.admission }),
-    ...(s.capabilityPolicy === undefined ? {} : { capabilityPolicy: s.capabilityPolicy === null ? null : normalizeCapabilityPolicy(s.capabilityPolicy) }),
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
@@ -2352,11 +2366,11 @@ return { registeredBranches, default: __jet_default };
   },
   "chronolog/groups": {
     spec: "chronolog/groups",
-    ref: "cas:sha256-0f6354e17e3f5b7c8029b86a1f73260c97a2bd3d79e2c67dbabbd7c8c349bbd1",
+    ref: "cas:sha256-b78e8dcb950f43cea23b6e15b0831614820bf9f0c44549415718e2178c4574cc",
     imports: ["chronolog:cas","chronolog/keybox"],
     exports: ["DEFAULT_GROUP","isPublicGroupId","isPrivateGroupId","normalizePolicy","normalizeDistribution","emptyGroup","groupView","rotateGroup","grantGroup","epochHolders","latestEpoch","memberEpochs","keyGroups","privateGroups"],
     instantiate(__jet_rt, __jet_c) {
-if ((__jet_c.p += 3536) > __jet_c.next) __jet_c.tick();
+if ((__jet_c.p += 3856) > __jet_c.next) __jet_c.tick();
 const { get: casGet } = __jet_rt.import("chronolog:cas");
 const { HEX32, CAS_REF, SUITE_X25519, FLAT_SUITES, isTreeSuite, normalizeSuite, suiteAtLeast, validateBox, validateBoxesMap, recipientHoldsSuiteKey, parseHexJson } = __jet_rt.import("chronolog/keybox");
 
@@ -2495,7 +2509,7 @@ function isPrivateGroupId(id) { if ((__jet_c.p += 464) > __jet_c.next) __jet_c.t
   return typeof id === 'string' && PRIVATE_GROUP_RE.test(id);
  } finally { __jet_c.d--; } }
 
-function normalizePolicy(raw) { if ((__jet_c.p += 9456) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function normalizePolicy(raw) { if ((__jet_c.p += 9264) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const minSuite = normalizeSuite(p.minSuite, SUITE_X25519);
   if (!minSuite || isTreeSuite(minSuite)) return null;
@@ -2505,13 +2519,13 @@ function normalizePolicy(raw) { if ((__jet_c.p += 9456) > __jet_c.next) __jet_c.
   if (maxOpsPerEpoch !== null && (!Number.isSafeInteger(maxOpsPerEpoch) || maxOpsPerEpoch < 1)) return null;
   const autoTreeThreshold = p.autoTreeThreshold === undefined || p.autoTreeThreshold === null ? null : Number(p.autoTreeThreshold);
   if (autoTreeThreshold !== null && (!Number.isSafeInteger(autoTreeThreshold) || autoTreeThreshold < 2 || autoTreeThreshold > MAX_LEAF_COUNT)) return null;
-  const historyBackfill = p.historyBackfill === undefined || p.historyBackfill === null ? 'all' : p.historyBackfill;
-  if (historyBackfill !== 'all' && historyBackfill !== 'current-only' && historyBackfill !== 'none') return null;
+  const history = p.history === undefined || p.history === null ? 'visible' : p.history;
+  if (history !== 'visible' && history !== 'from-join') return null;
   return {
     rotateOnRemove: p.rotateOnRemove !== false,
     ...(maxOpsPerEpoch !== null ? { maxOpsPerEpoch } : {}),
     ...(autoTreeThreshold !== null ? { autoTreeThreshold } : {}),
-    ...(historyBackfill !== 'all' ? { historyBackfill } : {}),
+    ...(history !== 'visible' ? { history } : {}),
     minSuite,
     paddingBucketBytes,
     hideEnvelopeAuthor: p.hideEnvelopeAuthor === true,
@@ -2612,9 +2626,11 @@ function readTreeMembers(treeRef, epoch, suite) { if ((__jet_c.p += 7856) > __je
  * are accepted so a concurrent rotation authored before a distribution change is never lost.
  * Returns { ok, group, epoch, suite } or { ok: false, code }.
  */
-function rotateGroup(group, input, options) { if ((__jet_c.p += 15408) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function rotateGroup(group, input, options) { if ((__jet_c.p += 19760) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const epoch = input.epoch;
   if (!Number.isSafeInteger(epoch) || epoch !== group.currentEpoch + 1) return { ok: false, code: 'epoch_sequence_invalid' };
+  const prevEntry = epoch > 0 ? group.epochs[String(epoch - 1)] || null : null;
+  if (input.prev !== undefined && (!prevEntry || !isChainLink(input.prev))) return { ok: false, code: 'chain_link_invalid' };
   let entry;
   let suite;
   if (input.treeRef !== undefined) {
@@ -2669,12 +2685,55 @@ function rotateGroup(group, input, options) { if ((__jet_c.p += 15408) > __jet_c
         : { boxes: kmFrom(Object.keys(boxesRes.boxes).sort().map(pk => { if ((__jet_c.p += 240) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return ([pk, boxesRes.boxes[pk]]); } finally { __jet_c.d--; } })) }),
     };
   }
-  return {
-    ok: true,
-    epoch,
-    suite,
-    group: { ...group, currentEpoch: epoch, epochs: { ...group.epochs, [String(epoch)]: entry } },
+  const holders = epochHolders(entry);
+  const epochs = { ...group.epochs };
+  if (input.prev !== undefined) {
+    // A newcomer under `history: 'from-join'` must not reach older epochs through the chain.
+    if (group.policy.history === 'from-join') {
+      const before = epochHolders(prevEntry);
+      for (const pk of holders) { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (!before.has(pk)) return { ok: false, code: 'history_from_join', detail: pk }; }
+    }
+    entry = { ...entry, prev: { nonce: input.prev.nonce, ciphertext: input.prev.ciphertext } };
+    epochs[String(epoch - 1)] = pruneEpoch(prevEntry, holders);
+  }
+  epochs[String(epoch)] = entry;
+  return { ok: true, epoch, suite, group: { ...group, currentEpoch: epoch, epochs } };
+ } finally { __jet_c.d--; } }
+
+const CHAIN_NONCE = /^[0-9a-f]{48}$/;
+const CHAIN_CIPHERTEXT = /^[0-9a-f]{98}$/;
+/** A `chronolog-key-chain/v1` link: exactly `{ nonce, ciphertext }` (24-byte salt, 49-byte AEAD of a 32-byte key). */
+function isChainLink(link) { if ((__jet_c.p += 2192) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  return Boolean(link) && typeof link === 'object' && !Array.isArray(link) && Object.keys(link).length === 2 &&
+    typeof link.nonce === 'string' && CHAIN_NONCE.test(link.nonce) &&
+    typeof link.ciphertext === 'string' && CHAIN_CIPHERTEXT.test(link.ciphertext);
+ } finally { __jet_c.d--; } }
+
+/**
+ * The previous epoch after a linked rotation: its header (commitment, scope, suite, mailbox key,
+ * own chain link) plus the per-member material of only those holders that do NOT hold the new
+ * epoch (removed or concurrently-missed members keep what they already held; everyone else reaches
+ * this epoch through the new epoch's chain link). Old lockbox sets and trees are no longer named
+ * once nobody depends on them, so hosts may collect them.
+ */
+function pruneEpoch(entry, nextHolders) { if ((__jet_c.p += 4720) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const residualBoxes = kmEntries(entry.boxes).filter(e => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!nextHolders.has(e[0])); } finally { __jet_c.d--; } });
+  const residualActive = Array.isArray(entry.activeMembers) ? entry.activeMembers.filter(pk => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!nextHolders.has(pk)); } finally { __jet_c.d--; } }) : [];
+  const out = {
+    epoch: entry.epoch,
+    suite: entry.suite,
+    scopeLogId: entry.scopeLogId,
+    keyCommitment: entry.keyCommitment,
+    ...(entry.mailboxVerifyKey ? { mailboxVerifyKey: entry.mailboxVerifyKey } : {}),
+    ...(entry.prev ? { prev: entry.prev } : {}),
+    boxes: kmFrom(residualBoxes),
   };
+  if (residualActive.length > 0) {
+    out.activeMembers = residualActive;
+    if (entry.treeRef) { out.treeRef = entry.treeRef; out.leafCount = entry.leafCount; }
+    if (entry.boxesRef) out.boxesRef = entry.boxesRef;
+  }
+  return out;
  } finally { __jet_c.d--; } }
 
 /**
@@ -2682,7 +2741,7 @@ function rotateGroup(group, input, options) { if ((__jet_c.p += 15408) > __jet_c
  * `memberRecord` is the member's wrap-key record (or null when unknown); `allowReplace` lets an
  * administrator overwrite a box.
  */
-function grantGroup(group, input, options) { if ((__jet_c.p += 5872) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function grantGroup(group, input, options) { if ((__jet_c.p += 6096) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   let epochBoxes = input.epochBoxes;
   let stored = null;
   if (input.epochBoxesRef !== undefined) {
@@ -2698,9 +2757,14 @@ function grantGroup(group, input, options) { if ((__jet_c.p += 5872) > __jet_c.n
     return { ok: false, code: 'grant_boxes_invalid' };
   }
   const epochs = { ...group.epochs };
-  for (const [epKey, rawBox] of Object.entries(epochBoxes)) { if ((__jet_c.p += 4528) > __jet_c.next) __jet_c.tick(); {
+  const skipped = [];
+  for (const [epKey, rawBox] of Object.entries(epochBoxes)) { if ((__jet_c.p += 5392) > __jet_c.next) __jet_c.tick(); {
     const existing = epochs[epKey];
     if (!existing) return { ok: false, code: 'epoch_missing' };
+    // The chain reaches older epochs from the current one, so only the current epoch takes boxes.
+    // A box for an older epoch (a grant authored before a concurrent rotation) is skipped, not an
+    // error, so the admission carrying it still applies; an administrator may still repair one.
+    if (existing.epoch !== group.currentEpoch && options.allowHistory !== true) { skipped.push(existing.epoch); continue; }
     // A tree epoch takes write-once flat boxes too (a reader admitted after it, until the next
     // tree rotation adds its leaf): the box seals the same epoch key under the same grant rules.
     const holds = kmGet(existing.boxes, input.member) !== undefined ||
@@ -2713,7 +2777,7 @@ function grantGroup(group, input, options) { if ((__jet_c.p += 5872) > __jet_c.n
     if (!recipientHoldsSuiteKey(options.memberRecord, res.suite)) return { ok: false, code: 'box_recipient_key_missing', detail: input.member };
     epochs[epKey] = { ...existing, boxes: kmPut(existing.boxes, input.member, stored || res.box) };
   } }
-  return { ok: true, group: { ...group, epochs } };
+  return { ok: true, group: { ...group, epochs }, skipped };
  } finally { __jet_c.d--; } }
 
 /** Members holding an epoch (flat box recipients, tree leaves, recipients of a CAS lockbox set). */
@@ -2835,7 +2899,7 @@ function groupIdOf(input) { if ((__jet_c.p += 496) > __jet_c.next) __jet_c.tick(
 function epochScope(tx) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try {  return tx.importedFrom ? tx.importedFrom.logId : tx.logId;  } finally { __jet_c.d--; } }
 
 const keyGroups = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 35216) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(state, tx, ctx) { if ((__jet_c.p += 37424) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const cur = keysState(state);
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
@@ -2897,15 +2961,20 @@ const keyGroups = {
       const roster = rosterOf(ctx, [input.member]);
       if (!roster.isReader(input.member)) return { ok: false, code: 'member_not_authorized' };
       if (!canGrantFor(ctx, roster, tx.author, input.member)) return { ok: false, code: 'grant_not_authorized' };
-      const granted = grantGroup(groupView(cur.groups[gid]), input, {
+      const view = groupView(cur.groups[gid]);
+      // Under `history: 'from-join'` a current-epoch box opens the whole chain below it, so only an
+      // administrator (trusted to know the member's join) or the member itself may grant one.
+      if (view.policy.history === 'from-join' && !isAdmin(ctx, tx.author) && tx.author !== input.member) return { ok: false, code: 'history_from_join' };
+      const granted = grantGroup(view, input, {
         memberRecord: roster.member(input.member),
         allowReplace: input.replace === true && isAdmin(ctx, tx.author),
+        allowHistory: isAdmin(ctx, tx.author),
       });
       if (!granted.ok) return granted;
       return {
         ok: true,
         state: { ...cur, groups: { ...cur.groups, [gid]: granted.group } },
-        events: [{ topic: '$keys.group_granted', payload: { group: gid, member: input.member } }],
+        events: [{ topic: '$keys.group_granted', payload: { group: gid, member: input.member, ...(granted.skipped.length > 0 ? { skipped: granted.skipped } : {}) } }],
       };
     }
 
@@ -3033,7 +3102,7 @@ function memberRecipient(memberSet, records) { if ((__jet_c.p += 80) > __jet_c.n
  } finally { __jet_c.d--; } }
 
 const privateGroups = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 25744) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(state, tx, ctx) { if ((__jet_c.p += 29008) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     if (!ctx.can('writer')) return { ok: false, code: 'writer_required' };
     const groups = state && typeof state === 'object' && state.groups && typeof state.groups === 'object' ? { ...state.groups } : {};
     const input = tx.payload;
@@ -3047,7 +3116,9 @@ const privateGroups = {
       if (groups[gid]) return { ok: false, code: 'group_exists' };
       const admins = sortedKeys([tx.author, ...(Array.isArray(input.admins) ? input.admins : [])]);
       const members = sortedKeys([...admins, ...(Array.isArray(input.members) ? input.members : [])]);
-      const base = { ...emptyGroup({ ...DEFAULT_POLICY, minSuite }, 'flat'), admins, members };
+      if (input.history !== undefined && input.history !== 'visible' && input.history !== 'from-join') return { ok: false, code: 'invalid_keys_policy' };
+      const policy = { ...DEFAULT_POLICY, minSuite, ...(input.history === 'from-join' ? { history: 'from-join' } : {}) };
+      const base = { ...emptyGroup(policy, 'flat'), admins, members };
       const rotated = rotateGroup(base, { ...input, epoch: 0 }, { scopeLogId: epochScope(tx), recipient: memberRecipient(new Set(members), logMembers(ctx, boxKeys(input))) });
       if (!rotated.ok) return rotated;
       return done(rotated.group, { topic: 'groups.created', payload: { group: gid, members: members.length } });
@@ -3064,8 +3135,10 @@ const privateGroups = {
       if (!isGroupAdmin) return { ok: false, code: 'group_admin_required' };
       if (!HEX32.test(input.member || '')) return { ok: false, code: 'invalid_member' };
       let next = { ...group, members: sortedKeys([...members, input.member]), admins: input.admin === true ? sortedKeys([...admins, input.member]) : admins };
-      if (input.epochBoxes !== undefined) {
-        const granted = grantGroup(next, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: false });
+      if (input.epochBoxes !== undefined && Object.keys(input.epochBoxes || {}).length > 0) {
+        // Under 'from-join' a newcomer is keyed by a fresh unlinked epoch, never by a current box.
+        if (group.policy.history === 'from-join' && !members.includes(input.member)) return { ok: false, code: 'history_from_join' };
+        const granted = grantGroup(next, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: false, allowHistory: true });
         if (!granted.ok) return granted;
         next = granted.group;
       }
@@ -3077,7 +3150,7 @@ const privateGroups = {
     if (input.action === 'grantGroupBoxes') {
       if (!isGroupAdmin && !(members.includes(tx.author) && tx.author === input.member)) return { ok: false, code: 'group_admin_required' };
       if (!members.includes(input.member)) return { ok: false, code: 'member_not_in_group' };
-      const granted = grantGroup(group, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: isGroupAdmin && input.replace === true });
+      const granted = grantGroup(group, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: isGroupAdmin && input.replace === true, allowHistory: isGroupAdmin });
       if (!granted.ok) return granted;
       return done(granted.group, { topic: 'groups.boxes_granted', payload: { group: gid, member: input.member } });
     }
@@ -3397,12 +3470,195 @@ return { monotonicSeals, privateSeals, default: __jet_default };
   },
   "chronolog/publications": {
     spec: "chronolog/publications",
-    ref: "cas:sha256-7de654bc7649d7be40479e3d382407a775b09a2c0c10b445ca1cbe60f3fe8e78",
-    imports: [],
+    ref: "cas:sha256-ba8a70e7b7e096c4fef9e1cd7505a2b9a375536f994683ef52589aca88861857",
+    imports: ["chronolog:crypto","chronolog:cas"],
     exports: ["signedReleases"],
     instantiate(__jet_rt, __jet_c) {
-if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick();
+if ((__jet_c.p += 2320) > __jet_c.next) __jet_c.tick();
+const { verifyEd25519, canonicalJson } = __jet_rt.import("chronolog:crypto");
+const { get: casGet } = __jet_rt.import("chronolog:cas");
 const HEX32 = /^[0-9a-f]{64}$/;
+const HEX64 = /^[0-9a-f]{128}$/;
+const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
+
+function buildersPolicy(ctx) { if ((__jet_c.p += 1040) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const b = ctx.topic('$builders');
+  return b && typeof b === 'object' && !Array.isArray(b) ? b : {};
+ } finally { __jet_c.d--; } }
+
+
+const DRV_CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
+const DRV_HEX32 = /^[0-9a-f]{64}$/;
+const DRV_SEALED = /^[0-9a-f]{96}$/;
+const DRV_GROUP = /^(?:default|[0-9a-f]{64})$/;
+const DRV_PROFILES = ['quickjs-inline', 'wasi-cas-v1', 'chronolog-replay-v1', 'external'];
+const DRV_MAX_BYTES = 65536;
+
+function drvHexBytes(hex) { if ((__jet_c.p += 1872) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (typeof hex !== 'string' || hex.length % 2 !== 0 || hex.length > DRV_MAX_BYTES * 2) return null;
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) { if ((__jet_c.p += 1744) > __jet_c.next) __jet_c.tick(); {
+    const v = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    if (!(v >= 0 && v <= 255)) return null;
+    out[i] = v;
+  } }
+  return out;
+ } finally { __jet_c.d--; } }
+
+function drvUtf8(bytes) { if ((__jet_c.p += 624) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  let out = '';
+  for (let i = 0; i < bytes.length;) { if ((__jet_c.p += 4960) > __jet_c.next) __jet_c.tick(); {
+    const b = bytes[i];
+    let cp, n;
+    if (b < 0x80) { cp = b; n = 1; }
+    else if (b >= 0xc2 && b < 0xe0) { cp = b & 0x1f; n = 2; }
+    else if (b >= 0xe0 && b < 0xf0) { cp = b & 0x0f; n = 3; }
+    else if (b >= 0xf0 && b < 0xf5) { cp = b & 0x07; n = 4; }
+    else throw new Error('utf8');
+    if (i + n > bytes.length) throw new Error('utf8');
+    for (let k = 1; k < n; k++) { if ((__jet_c.p += 1520) > __jet_c.next) __jet_c.tick(); {
+      const c = bytes[i + k];
+      if ((c & 0xc0) !== 0x80) throw new Error('utf8');
+      cp = (cp << 6) | (c & 0x3f);
+    } }
+    out += String.fromCodePoint(cp);
+    i += n;
+  } }
+  return out;
+ } finally { __jet_c.d--; } }
+
+/** Decode one CBOR item at state.i: maps become plain objects (string keys only). */
+function drvCbor(bytes, state, depth) { if ((__jet_c.p += 11792) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (depth > 32 || state.i >= bytes.length) throw new Error('cbor');
+  const head = bytes[state.i++];
+  const major = head >> 5, info = head & 0x1f;
+  let arg;
+  if (major === 7) {
+    if (info === 20) return false;
+    if (info === 21) return true;
+    if (info === 22) return null;
+    if (info === 27) {
+      if (state.i + 8 > bytes.length) throw new Error('cbor');
+      const view = new DataView(bytes.buffer, bytes.byteOffset + state.i, 8);
+      state.i += 8;
+      return view.getFloat64(0);
+    }
+    throw new Error('cbor');
+  }
+  if (info < 24) arg = info;
+  else if (info >= 24 && info <= 27) {
+    const len = 1 << (info - 24);
+    if (state.i + len > bytes.length) throw new Error('cbor');
+    arg = 0;
+    for (let k = 0; k < len; k++) { if ((__jet_c.p += 752) > __jet_c.next) __jet_c.tick(); arg = arg * 256 + bytes[state.i++]; }
+    if (!Number.isSafeInteger(arg)) throw new Error('cbor');
+  } else throw new Error('cbor');
+  if (major === 0) return arg;
+  if (major === 1) return -1 - arg;
+  if (major === 2 || major === 3) {
+    if (state.i + arg > bytes.length) throw new Error('cbor');
+    const slice = bytes.subarray(state.i, state.i + arg);
+    state.i += arg;
+    return major === 3 ? drvUtf8(slice) : { bytes: slice };
+  }
+  if (major === 4) {
+    if (arg > 4096) throw new Error('cbor');
+    const list = [];
+    for (let k = 0; k < arg; k++) { if ((__jet_c.p += 656) > __jet_c.next) __jet_c.tick(); list.push(drvCbor(bytes, state, depth + 1)); }
+    return list;
+  }
+  if (major === 5) {
+    if (arg > 4096) throw new Error('cbor');
+    const obj = {};
+    for (let k = 0; k < arg; k++) { if ((__jet_c.p += 1808) > __jet_c.next) __jet_c.tick(); {
+      const key = drvCbor(bytes, state, depth + 1);
+      if (typeof key !== 'string' || Object.prototype.hasOwnProperty.call(obj, key)) throw new Error('cbor');
+      obj[key] = drvCbor(bytes, state, depth + 1);
+    } }
+    return obj;
+  }
+  throw new Error('cbor');
+ } finally { __jet_c.d--; } }
+
+function drvKeys(obj, keys) { if ((__jet_c.p += 1520) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  const own = Object.keys(obj).sort();
+  return own.length === keys.length && own.every((k, i) => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k === keys[i]); } finally { __jet_c.d--; } });
+ } finally { __jet_c.d--; } }
+
+/** The decoded, validated chronolog-drv/v2 node at drvRef, or null. */
+function readDerivationNode(drvRef) { if ((__jet_c.p += 9232) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (typeof drvRef !== 'string' || !DRV_CAS_REF.test(drvRef)) return null;
+  let raw;
+  try { raw = JSON.parse(casGet(drvRef)); } catch (__jet_e) { __jet_c.rethrow(__jet_e);  return null; }
+  const bytes = drvHexBytes(raw && raw.bytesHex);
+  if (bytes === null) return null;
+  let node;
+  try {
+    const state = { i: 0 };
+    node = drvCbor(bytes, state, 0);
+    if (state.i !== bytes.length) return null;
+  } catch (__jet_e) { __jet_c.rethrow(__jet_e);  return null; }
+  if (!drvKeys(node, ['fn', 'format', 'inputs', 'limits', 'params', 'profile', 'verifiable'])) return null;
+  if (node.format !== 'chronolog-drv/v2' || typeof node.fn !== 'string' || !DRV_CAS_REF.test(node.fn)) return null;
+  if (!DRV_PROFILES.includes(node.profile) || typeof node.verifiable !== 'boolean') return null;
+  if (node.profile === 'external' && node.verifiable) return null;
+  if (!node.params || typeof node.params !== 'object' || Array.isArray(node.params)) return null;
+  if (!drvKeys(node.limits, ['maxFuel', 'maxMemoryBytes']) ||
+      !Number.isSafeInteger(node.limits.maxFuel) || node.limits.maxFuel <= 0 ||
+      !Number.isSafeInteger(node.limits.maxMemoryBytes) || node.limits.maxMemoryBytes <= 0) return null;
+  if (!Array.isArray(node.inputs) || node.inputs.length > 256) return null;
+  let prev = null;
+  for (const input of node.inputs) { if ((__jet_c.p += 5008) > __jet_c.next) __jet_c.tick(); {
+    if (!input || typeof input !== 'object' || typeof input.name !== 'string' || input.name.length === 0 || input.name.length > 256) return null;
+    if (prev !== null && !(prev < input.name)) return null;
+    prev = input.name;
+    if (drvKeys(input, ['name', 'ref'])) {
+      if (typeof input.ref !== 'string' || !DRV_CAS_REF.test(input.ref)) return null;
+    } else if (drvKeys(input, ['epoch', 'group', 'name', 'salted', 'sealed'])) {
+      if (!DRV_HEX32.test(input.salted) || !DRV_SEALED.test(input.sealed) || !DRV_GROUP.test(input.group) ||
+          !Number.isSafeInteger(input.epoch) || input.epoch < 0) return null;
+    } else return null;
+  } }
+  return node;
+ } finally { __jet_c.d--; } }
+
+/** Is the node at drvRef a valid, verifiable derivation? */
+function derivationVerifiable(drvRef) { if ((__jet_c.p += 688) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const node = readDerivationNode(drvRef);
+  return node !== null && node.verifiable === true;
+ } finally { __jet_c.d--; } }
+
+
+/**
+ * A release built from source names its derivation (source commit tree -> published tree) and
+ * carries the publication claim: a chronolog-attestation/v1 `publication` claim binding
+ * derivation -> treeRoot, signed by the publisher or a `$builders` builder. Anyone who re-derives
+ * can challenge it in `$builders`.
+ */
+function checkProvenance(input, tx, builders) { if ((__jet_c.p += 9744) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (input.derivation === undefined) return null;
+  if (typeof input.derivation !== 'string' || !CAS_REF.test(input.derivation) || typeof input.treeRoot !== 'string') {
+    return { ok: false, code: 'invalid_publication_derivation' };
+  }
+  const c = input.claim;
+  if (!c || typeof c !== 'object' || !c.payload || typeof c.payload !== 'object') return { ok: false, code: 'publication_claim_required' };
+  const p = c.payload;
+  if (p.format !== 'chronolog-attestation/v1' || p.kind !== 'publication' || p.drvRef !== input.derivation || p.outputRef !== input.treeRoot ||
+      typeof p.runtime !== 'string' || Object.keys(p).some(k => { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'context'].includes(k)); } finally { __jet_c.d--; } })) {
+    return { ok: false, code: 'publication_claim_mismatch' };
+  }
+  if (typeof c.signer !== 'string' || !HEX32.test(c.signer) || typeof c.signature !== 'string' || !HEX64.test(c.signature) ||
+      !verifyEd25519(c.signer, 'chronolog/attestation/v1:' + canonicalJson(p), c.signature)) {
+    return { ok: false, code: 'publication_claim_signature' };
+  }
+  const listed = Array.isArray(builders.builders) ? builders.builders : [];
+  if (c.signer !== tx.author && !listed.includes(c.signer)) return { ok: false, code: 'publication_claim_signer' };
+  if (builders.distrusted && typeof builders.distrusted === 'object' && Object.prototype.hasOwnProperty.call(builders.distrusted, c.signer)) {
+    return { ok: false, code: 'publication_claim_signer_distrusted' };
+  }
+  return null;
+ } finally { __jet_c.d--; } }
 
 function isPublisher(ctx, author) { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   return ctx.can('publisher', author);
@@ -3419,8 +3675,12 @@ function validPublicationPath(path) { if ((__jet_c.p += 1936) > __jet_c.next) __
  } finally { __jet_c.d--; } }
 
 const signedReleases = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 16752) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(state, tx, ctx) { if ((__jet_c.p += 22192) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     if (!isPublisher(ctx, tx.author)) return { ok: false, code: 'publisher_required' };
+    const builders = buildersPolicy(ctx);
+    if (builders.distrusted && typeof builders.distrusted === 'object' && Object.prototype.hasOwnProperty.call(builders.distrusted, tx.author)) {
+      return { ok: false, code: 'publisher_distrusted' };
+    }
     const cur = state && typeof state === 'object' ? state : { revision: 0, current: null, history: [] };
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_publication' };
@@ -3442,6 +3702,7 @@ const signedReleases = {
         entry: target.entry,
         files: target.files,
         ...(typeof target.treeRoot === 'string' ? { treeRoot: target.treeRoot } : {}),
+        ...(typeof target.derivation === 'string' ? { derivation: target.derivation, claim: target.claim } : {}),
         rollbackOf: target.revision,
       };
       const history = hist.concat([release]).slice(-128);
@@ -3460,6 +3721,13 @@ const signedReleases = {
     }
     if (input.treeRoot !== undefined && (typeof input.treeRoot !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(input.treeRoot))) {
       return { ok: false, code: 'invalid_publication_tree_root' };
+    }
+    const provenance = checkProvenance(input, tx, builders);
+    if (provenance !== null) return provenance;
+    const rv = builders.requireVerifiable && typeof builders.requireVerifiable === 'object' ? builders.requireVerifiable : {};
+    if (rv.publications === true) {
+      if (input.derivation === undefined) return { ok: false, code: 'publication_derivation_required' };
+      if (!derivationVerifiable(input.derivation)) return { ok: false, code: 'publication_derivation_not_verifiable' };
     }
     const files = [];
     const seenPaths = new Set();
@@ -3480,6 +3748,7 @@ const signedReleases = {
       entry: input.entry,
       files,
       ...(typeof input.treeRoot === 'string' ? { treeRoot: input.treeRoot } : {}),
+      ...(typeof input.derivation === 'string' ? { derivation: input.derivation, claim: input.claim } : {}),
     };
     const history = (Array.isArray(cur.history) ? cur.history : []).concat([release]).slice(-128);
     return {
@@ -3643,12 +3912,13 @@ return { verifiedMounts };
   },
   "chronolog/builders": {
     spec: "chronolog/builders",
-    ref: "cas:sha256-da235814f05eb32cbeaaa4135cc9f1af048cf12d92114607588944d27498a723",
-    imports: ["chronolog:crypto"],
+    ref: "cas:sha256-5efa6795caa9497a80237dbbc55f8402a52d2e3c9e30409e711ac04ad556fe05",
+    imports: ["chronolog:crypto","chronolog:cas"],
     exports: ["attestedBuilders","attestedReducers"],
     instantiate(__jet_rt, __jet_c) {
-if ((__jet_c.p += 1840) > __jet_c.next) __jet_c.tick();
-const { verifyEd25519, canonicalJson } = __jet_rt.import("chronolog:crypto");
+if ((__jet_c.p += 5328) > __jet_c.next) __jet_c.tick();
+const { verifyEd25519, canonicalJson, sha256 } = __jet_rt.import("chronolog:crypto");
+const { get: casGet } = __jet_rt.import("chronolog:cas");
 
 const RS_CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const RS_OP_ID = /^[0-9a-f]{64}$/;
@@ -3657,8 +3927,8 @@ const RS_MAX_QUARANTINED = 4096;
 function rsList(v) { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try {  return Array.isArray(v) ? v : [];  } finally { __jet_c.d--; } }
 function rsSortedSet(list) { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try {  return Array.from(new Set(list)).sort();  } finally { __jet_c.d--; } }
 /** True when the update input changes the fuel policy, the allowlist or the quarantine list. */
-function reducersPolicyChange(state, input) { if ((__jet_c.p += 2480) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  if (input.unmetered !== undefined || input.quarantine !== undefined) return true;
+function reducersPolicyChange(state, input) { if ((__jet_c.p += 2736) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (input.unmetered !== undefined || input.quarantine !== undefined || input.verifierFuel !== undefined) return true;
   if (!input.topics || typeof input.topics !== 'object') return false;
   const topics = state && state.topics && typeof state.topics === 'object' ? state.topics : {};
   for (const [name, binding] of Object.entries(input.topics)) { if ((__jet_c.p += 2928) > __jet_c.next) __jet_c.tick(); {
@@ -3670,7 +3940,7 @@ function reducersPolicyChange(state, input) { if ((__jet_c.p += 2480) > __jet_c.
   return false;
  } finally { __jet_c.d--; } }
 /** The next $reducers state, or a rejection. */
-function reducersUpdate(state, input) { if ((__jet_c.p += 11856) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function reducersUpdate(state, input) { if ((__jet_c.p += 16688) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const next = {
     runtime: state.runtime,
     imports: { ...(state.imports || {}) },
@@ -3711,13 +3981,176 @@ function reducersUpdate(state, input) { if ((__jet_c.p += 11856) > __jet_c.next)
     if (quarantined.length > RS_MAX_QUARANTINED) return { ok: false, code: 'quarantine_limit' };
   }
   if (quarantined.length > 0) next.quarantined = quarantined;
+  let verifierFuel = state.verifierFuel;
+  if (input.verifierFuel !== undefined) {
+    const f = input.verifierFuel;
+    const valid = f === null || f === 'inherit' ||
+      (f && typeof f === 'object' && !Array.isArray(f) && ((f.mode === 'unmetered' && Object.keys(f).length === 1) ||
+        (f.mode === 'metered' && Object.keys(f).length === 2 && Number.isSafeInteger(f.max) && f.max > 0)));
+    if (!valid) return { ok: false, code: 'invalid_verifier_fuel' };
+    verifierFuel = f === null ? undefined : f;
+  }
+  if (verifierFuel !== undefined) next.verifierFuel = verifierFuel;
   return { ok: true, state: next, quarantined: rsSortedSet(newlyQuarantined) };
+ } finally { __jet_c.d--; } }
+
+
+const DRV_CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
+const DRV_HEX32 = /^[0-9a-f]{64}$/;
+const DRV_SEALED = /^[0-9a-f]{96}$/;
+const DRV_GROUP = /^(?:default|[0-9a-f]{64})$/;
+const DRV_PROFILES = ['quickjs-inline', 'wasi-cas-v1', 'chronolog-replay-v1', 'external'];
+const DRV_MAX_BYTES = 65536;
+
+function drvHexBytes(hex) { if ((__jet_c.p += 1872) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (typeof hex !== 'string' || hex.length % 2 !== 0 || hex.length > DRV_MAX_BYTES * 2) return null;
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) { if ((__jet_c.p += 1744) > __jet_c.next) __jet_c.tick(); {
+    const v = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    if (!(v >= 0 && v <= 255)) return null;
+    out[i] = v;
+  } }
+  return out;
+ } finally { __jet_c.d--; } }
+
+function drvUtf8(bytes) { if ((__jet_c.p += 624) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  let out = '';
+  for (let i = 0; i < bytes.length;) { if ((__jet_c.p += 4960) > __jet_c.next) __jet_c.tick(); {
+    const b = bytes[i];
+    let cp, n;
+    if (b < 0x80) { cp = b; n = 1; }
+    else if (b >= 0xc2 && b < 0xe0) { cp = b & 0x1f; n = 2; }
+    else if (b >= 0xe0 && b < 0xf0) { cp = b & 0x0f; n = 3; }
+    else if (b >= 0xf0 && b < 0xf5) { cp = b & 0x07; n = 4; }
+    else throw new Error('utf8');
+    if (i + n > bytes.length) throw new Error('utf8');
+    for (let k = 1; k < n; k++) { if ((__jet_c.p += 1520) > __jet_c.next) __jet_c.tick(); {
+      const c = bytes[i + k];
+      if ((c & 0xc0) !== 0x80) throw new Error('utf8');
+      cp = (cp << 6) | (c & 0x3f);
+    } }
+    out += String.fromCodePoint(cp);
+    i += n;
+  } }
+  return out;
+ } finally { __jet_c.d--; } }
+
+/** Decode one CBOR item at state.i: maps become plain objects (string keys only). */
+function drvCbor(bytes, state, depth) { if ((__jet_c.p += 11792) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (depth > 32 || state.i >= bytes.length) throw new Error('cbor');
+  const head = bytes[state.i++];
+  const major = head >> 5, info = head & 0x1f;
+  let arg;
+  if (major === 7) {
+    if (info === 20) return false;
+    if (info === 21) return true;
+    if (info === 22) return null;
+    if (info === 27) {
+      if (state.i + 8 > bytes.length) throw new Error('cbor');
+      const view = new DataView(bytes.buffer, bytes.byteOffset + state.i, 8);
+      state.i += 8;
+      return view.getFloat64(0);
+    }
+    throw new Error('cbor');
+  }
+  if (info < 24) arg = info;
+  else if (info >= 24 && info <= 27) {
+    const len = 1 << (info - 24);
+    if (state.i + len > bytes.length) throw new Error('cbor');
+    arg = 0;
+    for (let k = 0; k < len; k++) { if ((__jet_c.p += 752) > __jet_c.next) __jet_c.tick(); arg = arg * 256 + bytes[state.i++]; }
+    if (!Number.isSafeInteger(arg)) throw new Error('cbor');
+  } else throw new Error('cbor');
+  if (major === 0) return arg;
+  if (major === 1) return -1 - arg;
+  if (major === 2 || major === 3) {
+    if (state.i + arg > bytes.length) throw new Error('cbor');
+    const slice = bytes.subarray(state.i, state.i + arg);
+    state.i += arg;
+    return major === 3 ? drvUtf8(slice) : { bytes: slice };
+  }
+  if (major === 4) {
+    if (arg > 4096) throw new Error('cbor');
+    const list = [];
+    for (let k = 0; k < arg; k++) { if ((__jet_c.p += 656) > __jet_c.next) __jet_c.tick(); list.push(drvCbor(bytes, state, depth + 1)); }
+    return list;
+  }
+  if (major === 5) {
+    if (arg > 4096) throw new Error('cbor');
+    const obj = {};
+    for (let k = 0; k < arg; k++) { if ((__jet_c.p += 1808) > __jet_c.next) __jet_c.tick(); {
+      const key = drvCbor(bytes, state, depth + 1);
+      if (typeof key !== 'string' || Object.prototype.hasOwnProperty.call(obj, key)) throw new Error('cbor');
+      obj[key] = drvCbor(bytes, state, depth + 1);
+    } }
+    return obj;
+  }
+  throw new Error('cbor');
+ } finally { __jet_c.d--; } }
+
+function drvKeys(obj, keys) { if ((__jet_c.p += 1520) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  const own = Object.keys(obj).sort();
+  return own.length === keys.length && own.every((k, i) => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k === keys[i]); } finally { __jet_c.d--; } });
+ } finally { __jet_c.d--; } }
+
+/** The decoded, validated chronolog-drv/v2 node at drvRef, or null. */
+function readDerivationNode(drvRef) { if ((__jet_c.p += 9232) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (typeof drvRef !== 'string' || !DRV_CAS_REF.test(drvRef)) return null;
+  let raw;
+  try { raw = JSON.parse(casGet(drvRef)); } catch (__jet_e) { __jet_c.rethrow(__jet_e);  return null; }
+  const bytes = drvHexBytes(raw && raw.bytesHex);
+  if (bytes === null) return null;
+  let node;
+  try {
+    const state = { i: 0 };
+    node = drvCbor(bytes, state, 0);
+    if (state.i !== bytes.length) return null;
+  } catch (__jet_e) { __jet_c.rethrow(__jet_e);  return null; }
+  if (!drvKeys(node, ['fn', 'format', 'inputs', 'limits', 'params', 'profile', 'verifiable'])) return null;
+  if (node.format !== 'chronolog-drv/v2' || typeof node.fn !== 'string' || !DRV_CAS_REF.test(node.fn)) return null;
+  if (!DRV_PROFILES.includes(node.profile) || typeof node.verifiable !== 'boolean') return null;
+  if (node.profile === 'external' && node.verifiable) return null;
+  if (!node.params || typeof node.params !== 'object' || Array.isArray(node.params)) return null;
+  if (!drvKeys(node.limits, ['maxFuel', 'maxMemoryBytes']) ||
+      !Number.isSafeInteger(node.limits.maxFuel) || node.limits.maxFuel <= 0 ||
+      !Number.isSafeInteger(node.limits.maxMemoryBytes) || node.limits.maxMemoryBytes <= 0) return null;
+  if (!Array.isArray(node.inputs) || node.inputs.length > 256) return null;
+  let prev = null;
+  for (const input of node.inputs) { if ((__jet_c.p += 5008) > __jet_c.next) __jet_c.tick(); {
+    if (!input || typeof input !== 'object' || typeof input.name !== 'string' || input.name.length === 0 || input.name.length > 256) return null;
+    if (prev !== null && !(prev < input.name)) return null;
+    prev = input.name;
+    if (drvKeys(input, ['name', 'ref'])) {
+      if (typeof input.ref !== 'string' || !DRV_CAS_REF.test(input.ref)) return null;
+    } else if (drvKeys(input, ['epoch', 'group', 'name', 'salted', 'sealed'])) {
+      if (!DRV_HEX32.test(input.salted) || !DRV_SEALED.test(input.sealed) || !DRV_GROUP.test(input.group) ||
+          !Number.isSafeInteger(input.epoch) || input.epoch < 0) return null;
+    } else return null;
+  } }
+  return node;
+ } finally { __jet_c.d--; } }
+
+/** Is the node at drvRef a valid, verifiable derivation? */
+function derivationVerifiable(drvRef) { if ((__jet_c.p += 688) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const node = readDerivationNode(drvRef);
+  return node !== null && node.verifiable === true;
  } finally { __jet_c.d--; } }
 
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
+const CLAIM_FORMAT = 'chronolog-attestation/v1';
+const DERIVATION_KINDS = ['build', 'publication', 'state', 'control', 'checkpoint'];
+const CLAIM_KEYS = ['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context', 'steps'];
+const SANCTIONS = ['distrust', 'revoke-role'];
+const MAX_RESOLVED = 256;
+const MAX_VOTES = 64;
+const MAX_DISTRUSTED = 4096;
+const MAX_ROUNDS = 8;
+const MAX_FAULTS = 256;
+const MAX_SANCTION_LOG = 512;
 
 function isAdmin(ctx, actor) { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   return ctx.can('administrator', actor);
@@ -3727,72 +4160,463 @@ function uniqueSortedHex(list) { if ((__jet_c.p += 816) > __jet_c.next) __jet_c.
   return Array.from(new Set((Array.isArray(list) ? list : []).filter(k => { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof k === 'string' && HEX32.test(k)); } finally { __jet_c.d--; } }))).sort();
  } finally { __jet_c.d--; } }
 
-function verifyAttestation(att) { if ((__jet_c.p += 3280) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  if (!att || typeof att !== 'object') return false;
-  if (!att.payload || typeof att.payload !== 'object') return false;
-  if (att.payload.format !== 'chronolog-attestation/v1') return false;
-  if (typeof att.signer !== 'string' || !HEX32.test(att.signer)) return false;
-  if (typeof att.signature !== 'string' || !HEX64.test(att.signature)) return false;
-  const msg = 'chronolog/attestation/v1:' + canonicalJson(att.payload);
-  return verifyEd25519(att.signer, msg, att.signature);
+function claimMessage(p) { if ((__jet_c.p += 6256) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!p || typeof p !== 'object' || Array.isArray(p) || p.format !== CLAIM_FORMAT) return null;
+  if (Object.keys(p).some(k => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!CLAIM_KEYS.includes(k)); } finally { __jet_c.d--; } })) return null;
+  if (typeof p.outputRef !== 'string' || !CAS_REF.test(p.outputRef)) return null;
+  if (p.drvRef !== undefined && (typeof p.drvRef !== 'string' || !CAS_REF.test(p.drvRef))) return null;
+  if (p.steps !== undefined && (typeof p.steps !== 'string' || !CAS_REF.test(p.steps) || p.kind === 'audit')) return null;
+  if (p.kind === 'audit') {
+    if (p.verdict !== 'approved' && p.verdict !== 'revoked') return null;
+  } else if (!DERIVATION_KINDS.includes(p.kind) || typeof p.drvRef !== 'string' || typeof p.runtime !== 'string' || p.verdict !== undefined) {
+    return null;
+  }
+  return 'chronolog/attestation/v1:' + canonicalJson(p);
+ } finally { __jet_c.d--; } }
+
+/** The claim's message when its signature verifies, else null. */
+function verifiedClaim(att) { if ((__jet_c.p += 2672) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!att || typeof att !== 'object') return null;
+  if (typeof att.signer !== 'string' || !HEX32.test(att.signer)) return null;
+  if (typeof att.signature !== 'string' || !HEX64.test(att.signature)) return null;
+  const msg = claimMessage(att.payload);
+  if (msg === null || !verifyEd25519(att.signer, msg, att.signature)) return null;
+  return msg;
+ } finally { __jet_c.d--; } }
+
+function claimIdOf(att, msg) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  return sha256('chronolog/claim-id/v1:' + att.signer + ':' + msg);
+ } finally { __jet_c.d--; } }
+
+function normalize(state) { if ((__jet_c.p += 11440) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const s = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
+  const rv = s.requireVerifiable && typeof s.requireVerifiable === 'object' ? s.requireVerifiable : {};
+  const sanctions = s.sanctions && typeof s.sanctions === 'object' ? s.sanctions : {};
+  return {
+    builders: uniqueSortedHex(s.builders),
+    auditors: uniqueSortedHex(s.auditors),
+    verifiers: uniqueSortedHex(s.verifiers),
+    threshold: typeof s.threshold === 'number' && s.threshold >= 1 ? Math.floor(s.threshold) : 1,
+    requireAudit: Boolean(s.requireAudit),
+    requireMountApproval: typeof s.requireMountApproval === 'string' ? s.requireMountApproval : null,
+    requireVerifiable: { reducers: rv.reducers === true, publications: rv.publications === true },
+    quorum: Number.isSafeInteger(s.quorum) && s.quorum >= 2 ? s.quorum : 2,
+    sanctions: {
+      onRefuted: SANCTIONS.includes(sanctions.onRefuted) ? sanctions.onRefuted : 'distrust',
+      onFalseChallenge: SANCTIONS.includes(sanctions.onFalseChallenge) ? sanctions.onFalseChallenge : 'distrust',
+    },
+    maxOpenChallenges: Number.isSafeInteger(s.maxOpenChallenges) && s.maxOpenChallenges >= 1 ? s.maxOpenChallenges : 8,
+    challenges: s.challenges && typeof s.challenges === 'object' && !Array.isArray(s.challenges) ? s.challenges : {},
+    distrusted: s.distrusted && typeof s.distrusted === 'object' && !Array.isArray(s.distrusted) ? s.distrusted : {},
+    faults: s.faults && typeof s.faults === 'object' && !Array.isArray(s.faults) ? s.faults : {},
+    sanctionLog: Array.isArray(s.sanctionLog) ? s.sanctionLog : [],
+  };
+ } finally { __jet_c.d--; } }
+
+function isDistrusted(cfg, pk) { if ((__jet_c.p += 464) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  return Object.prototype.hasOwnProperty.call(cfg.distrusted, pk);
+ } finally { __jet_c.d--; } }
+
+function eligibleVerifier(cfg, ctx, pk) { if ((__jet_c.p += 1296) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (isDistrusted(cfg, pk)) return false;
+  return cfg.builders.includes(pk) || cfg.auditors.includes(pk) || cfg.verifiers.includes(pk) || isAdmin(ctx, pk);
+ } finally { __jet_c.d--; } }
+
+function configure(cur, input) { if ((__jet_c.p += 13296) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const next = { ...cur };
+  if (Array.isArray(input.builders)) next.builders = uniqueSortedHex(input.builders);
+  if (Array.isArray(input.auditors)) next.auditors = uniqueSortedHex(input.auditors);
+  if (Array.isArray(input.verifiers)) next.verifiers = uniqueSortedHex(input.verifiers);
+  if (typeof input.threshold === 'number' && Number.isInteger(input.threshold) && input.threshold >= 1) next.threshold = input.threshold;
+  if (typeof input.requireAudit === 'boolean') next.requireAudit = input.requireAudit;
+  if (input.requireMountApproval === null || typeof input.requireMountApproval === 'string') next.requireMountApproval = input.requireMountApproval;
+  if (input.requireVerifiable !== undefined) {
+    const rv = input.requireVerifiable;
+    if (!rv || typeof rv !== 'object' || Array.isArray(rv)) return null;
+    next.requireVerifiable = {
+      reducers: typeof rv.reducers === 'boolean' ? rv.reducers : cur.requireVerifiable.reducers,
+      publications: typeof rv.publications === 'boolean' ? rv.publications : cur.requireVerifiable.publications,
+    };
+  }
+  if (input.quorum !== undefined) {
+    // Never fewer than two independent verifiers: no single key resolves a challenge.
+    if (!Number.isSafeInteger(input.quorum) || input.quorum < 2 || input.quorum > MAX_VOTES) return null;
+    next.quorum = input.quorum;
+  }
+  if (input.sanctions !== undefined) {
+    const s = input.sanctions;
+    if (!s || typeof s !== 'object' || Array.isArray(s)) return null;
+    if (s.onRefuted !== undefined && !SANCTIONS.includes(s.onRefuted)) return null;
+    if (s.onFalseChallenge !== undefined && !SANCTIONS.includes(s.onFalseChallenge)) return null;
+    next.sanctions = { onRefuted: s.onRefuted || cur.sanctions.onRefuted, onFalseChallenge: s.onFalseChallenge || cur.sanctions.onFalseChallenge };
+  }
+  if (input.maxOpenChallenges !== undefined) {
+    if (!Number.isSafeInteger(input.maxOpenChallenges) || input.maxOpenChallenges < 1 || input.maxOpenChallenges > 256) return null;
+    next.maxOpenChallenges = input.maxOpenChallenges;
+  }
+  return next;
+ } finally { __jet_c.d--; } }
+
+function logSanction(next, entry) { if ((__jet_c.p += 656) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  next.sanctionLog = next.sanctionLog.concat([entry]).slice(-MAX_SANCTION_LOG);
+ } finally { __jet_c.d--; } }
+
+/**
+ * Sanction pk for challenge (reversible: the entry records every challenge that sanctions pk and
+ * the roles it lost, so lifting the last one restores them).
+ */
+function sanction(next, events, pk, reason, challenge, tx) { if ((__jet_c.p += 7632) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const prev = isDistrusted(next, pk) ? next.distrusted[pk] : null;
+  if (prev !== null && prev.by.includes(challenge.id)) return;
+  if (prev === null && Object.keys(next.distrusted).length >= MAX_DISTRUSTED) return;
+  const mode = reason === 'false-challenge' ? next.sanctions.onFalseChallenge : next.sanctions.onRefuted;
+  const revokedRoles = prev !== null ? prev.revokedRoles.slice() : [];
+  if (mode === 'revoke-role') {
+    for (const role of ['builders', 'auditors', 'verifiers']) { if ((__jet_c.p += 1136) > __jet_c.next) __jet_c.tick(); {
+      if (next[role].includes(pk)) { next[role] = next[role].filter(k => { if ((__jet_c.p += 144) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k !== pk); } finally { __jet_c.d--; } }); if (!revokedRoles.includes(role)) revokedRoles.push(role); }
+    } }
+  }
+  next.distrusted = { ...next.distrusted, [pk]: {
+    reason, challenge: challenge.id, kind: challenge.kind, atMs: tx.authorTimestampMs, opId: tx.opId,
+    by: (prev !== null ? prev.by : []).concat([challenge.id]).sort(), revokedRoles: revokedRoles.sort(),
+  } };
+  logSanction(next, { action: 'sanction', signer: pk, reason, challenge: challenge.id, atMs: tx.authorTimestampMs, opId: tx.opId });
+  events.push({ topic: '$builders.sanctioned', payload: { signer: pk, reason, challenge: challenge.id, kind: challenge.kind, revokedRole: revokedRoles.length > 0 } });
+ } finally { __jet_c.d--; } }
+
+/** Lift the sanction challenge id placed on pk; the last lifted one restores pk and its roles. */
+function lift(next, events, pk, id, why, tx) { if ((__jet_c.p += 4432) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!isDistrusted(next, pk)) return;
+  const prev = next.distrusted[pk];
+  if (!prev.by.includes(id)) return;
+  const by = prev.by.filter(k => { if ((__jet_c.p += 144) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k !== id); } finally { __jet_c.d--; } });
+  const distrusted = { ...next.distrusted };
+  if (by.length > 0) distrusted[pk] = { ...prev, by };
+  else {
+    delete distrusted[pk];
+    for (const role of prev.revokedRoles) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); next[role] = uniqueSortedHex(next[role].concat([pk])); }
+  }
+  next.distrusted = distrusted;
+  logSanction(next, { action: 'lift', signer: pk, why, challenge: id, atMs: tx.authorTimestampMs, opId: tx.opId });
+  events.push({ topic: '$builders.lifted', payload: { signer: pk, challenge: id, why, cleared: by.length === 0 } });
+ } finally { __jet_c.d--; } }
+
+/** Lift every sanction the settled verdict of challenge c applied. */
+function liftVerdict(next, events, c, why, tx) { if ((__jet_c.p += 656) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  for (const s of (Array.isArray(c.sanctioned) ? c.sanctioned : [])) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); lift(next, events, s.signer, c.id, why, tx); }
+ } finally { __jet_c.d--; } }
+
+/** Resolve a challenge once one output reaches the quorum; sanction every party that disagrees. */
+function tryResolve(next, events, id, tx) { if ((__jet_c.p += 10864) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const c = next.challenges[id];
+  const tally = {};
+  for (const out of Object.values(c.votes)) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); tally[out] = (tally[out] || 0) + 1; }
+  const resolved = Object.keys(tally).sort().find(out => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (tally[out] >= next.quorum); } finally { __jet_c.d--; } });
+  if (resolved === undefined) return;
+  // A reopened verdict: lift what the previous round sanctioned before applying this round's.
+  const previous = Array.isArray(c.rounds) && c.rounds.length > 0 ? c.rounds[c.rounds.length - 1] : null;
+  if (previous !== null) liftVerdict(next, events, { id, sanctioned: previous.sanctioned }, 'reopened', tx);
+  const sanctioned = [];
+  if (c.claimedOutput !== resolved) sanctioned.push({ signer: c.signer, reason: 'refuted-claim' });
+  if (c.recomputedOutput !== resolved) sanctioned.push({ signer: c.challenger, reason: 'false-challenge' });
+  // Every voter of every round whose output differs from the settled one (a voter's latest vote counts).
+  const ballots = {};
+  for (const r of (Array.isArray(c.rounds) ? c.rounds : [])) { if ((__jet_c.p += 304) > __jet_c.next) __jet_c.tick(); Object.assign(ballots, r.votes); }
+  Object.assign(ballots, c.votes);
+  for (const [voter, out] of Object.entries(ballots).sort(([a], [b]) => { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (a < b ? -1 : a > b ? 1 : 0); } finally { __jet_c.d--; } })) { if ((__jet_c.p += 1104) > __jet_c.next) __jet_c.tick(); {
+    if (out !== resolved && voter !== c.signer && voter !== c.challenger) sanctioned.push({ signer: voter, reason: 'refuted-claim' });
+  } }
+  const done = {
+    ...c, status: resolved === c.claimedOutput ? 'claim-upheld' : resolved === c.recomputedOutput ? 'claim-refuted' : 'both-refuted',
+    resolvedOutput: resolved, resolvedAtMs: tx.authorTimestampMs, sanctioned,
+  };
+  next.challenges = { ...next.challenges, [id]: done };
+  for (const s of sanctioned) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); sanction(next, events, s.signer, s.reason, done, tx); }
+  events.push({ topic: '$builders.resolved', payload: { challenge: id, status: done.status, output: resolved } });
+  // Bound retained history: drop the oldest resolved challenges.
+  const resolvedIds = Object.keys(next.challenges).filter(k => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (next.challenges[k].status !== 'open'); } finally { __jet_c.d--; } })
+    .sort((a, b) => { if ((__jet_c.p += 944) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (next.challenges[a].resolvedAtMs - next.challenges[b].resolvedAtMs || (a < b ? -1 : 1)); } finally { __jet_c.d--; } });
+  if (resolvedIds.length > MAX_RESOLVED) {
+    const keep = { ...next.challenges };
+    for (const k of resolvedIds.slice(0, resolvedIds.length - MAX_RESOLVED)) { if ((__jet_c.p += 176) > __jet_c.next) __jet_c.tick(); delete keep[k]; }
+    next.challenges = keep;
+  }
+ } finally { __jet_c.d--; } }
+
+function challenge(cur, input, tx, ctx) { if ((__jet_c.p += 11856) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
+  if (isDistrusted(cur, tx.author)) return { ok: false, code: 'challenger_distrusted' };
+  if (input.challenger !== undefined && input.challenger !== tx.author) return { ok: false, code: 'challenger_mismatch' };
+  const claim = input.claim;
+  const msg = verifiedClaim(claim);
+  if (msg === null || claim.payload.kind === 'audit') return { ok: false, code: 'invalid_claim' };
+  if (input.drvRef !== claim.payload.drvRef || input.claimedOutput !== claim.payload.outputRef) return { ok: false, code: 'challenge_claim_mismatch' };
+  if (typeof input.recomputedOutput !== 'string' || !CAS_REF.test(input.recomputedOutput) || input.recomputedOutput === claim.payload.outputRef) {
+    return { ok: false, code: 'invalid_recomputed_output' };
+  }
+  if (claim.signer === tx.author) return { ok: false, code: 'self_challenge' };
+  const id = claimIdOf(claim, msg);
+  if (Object.prototype.hasOwnProperty.call(cur.challenges, id)) return { ok: false, code: 'challenge_exists' };
+  const open = Object.values(cur.challenges).filter(c => { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (c.status === 'open' && c.challenger === tx.author); } finally { __jet_c.d--; } }).length;
+  if (open >= cur.maxOpenChallenges) return { ok: false, code: 'challenge_limit' };
+  const entry = {
+    id, kind: claim.payload.kind, drvRef: claim.payload.drvRef, signer: claim.signer, challenger: tx.author,
+    claimedOutput: claim.payload.outputRef, recomputedOutput: input.recomputedOutput,
+    status: 'open', openedAtMs: tx.authorTimestampMs, opId: tx.opId, votes: {}, runtimes: [], evidence: [], rounds: [],
+  };
+  const next = { ...cur, challenges: { ...cur.challenges, [id]: entry } };
+  return {
+    ok: true, state: next,
+    events: [{ topic: '$builders.challenged', payload: { challenge: id, kind: entry.kind, signer: entry.signer, challenger: tx.author, drvRef: entry.drvRef } }],
+  };
+ } finally { __jet_c.d--; } }
+
+function attest(cur, input, tx, ctx) { if ((__jet_c.p += 7760) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
+  const id = input.challenge;
+  if (typeof id !== 'string' || !Object.prototype.hasOwnProperty.call(cur.challenges, id)) return { ok: false, code: 'challenge_not_found' };
+  const c = cur.challenges[id];
+  if (c.status !== 'open') return { ok: false, code: 'challenge_resolved' };
+  const claims = Array.isArray(input.claims) ? input.claims : [];
+  if (claims.length === 0 || claims.length > MAX_VOTES) return { ok: false, code: 'invalid_claims' };
+  const votes = { ...c.votes };
+  const runtimes = Array.isArray(c.runtimes) ? c.runtimes.slice() : [];
+  let added = 0;
+  for (const claim of claims) { if ((__jet_c.p += 4784) > __jet_c.next) __jet_c.tick(); {
+    if (verifiedClaim(claim) === null || claim.payload.kind === 'audit' || claim.payload.drvRef !== c.drvRef) return { ok: false, code: 'invalid_claim' };
+    const pk = claim.signer;
+    if (pk === c.signer || pk === c.challenger) return { ok: false, code: 'party_cannot_verify' };
+    if (!eligibleVerifier(cur, ctx, pk)) return { ok: false, code: 'verifier_not_eligible' };
+    if (Object.prototype.hasOwnProperty.call(votes, pk)) continue;
+    if (Object.keys(votes).length >= MAX_VOTES) return { ok: false, code: 'vote_limit' };
+    votes[pk] = claim.payload.outputRef;
+    if (!runtimes.includes(claim.payload.runtime)) runtimes.push(claim.payload.runtime);
+    added++;
+  } }
+  if (added === 0) return { ok: false, code: 'no_new_votes' };
+  const next = { ...cur, challenges: { ...cur.challenges, [id]: { ...c, votes, runtimes: runtimes.sort() } } };
+  const events = [{ topic: '$builders.attested', payload: { challenge: id, votes: Object.keys(votes).length } }];
+  tryResolve(next, events, id, tx);
+  return { ok: true, state: next, events };
+ } finally { __jet_c.d--; } }
+
+/**
+ * Reopen a settled (or faulted) verdict with something new: verifier claims from signers who have
+ * not voted on it before, a verifier runtime or version not used before, or evidence not cited
+ * before. An identical re-challenge is rejected. The new round needs its own quorum; when it
+ * settles, the previous round's sanctions are lifted and the new ones applied.
+ */
+function reopen(cur, input, tx, ctx) { if ((__jet_c.p += 16208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
+  const id = input.challenge;
+  if (typeof id !== 'string' || !Object.prototype.hasOwnProperty.call(cur.challenges, id)) return { ok: false, code: 'challenge_not_found' };
+  const c = cur.challenges[id];
+  if (c.status === 'open') return { ok: false, code: 'challenge_open' };
+  const rounds = Array.isArray(c.rounds) ? c.rounds : [];
+  if (rounds.length >= MAX_ROUNDS) return { ok: false, code: 'reopen_limit' };
+  if (input.evidence !== undefined && (typeof input.evidence !== 'string' || !CAS_REF.test(input.evidence))) return { ok: false, code: 'invalid_evidence' };
+  const claims = Array.isArray(input.claims) ? input.claims : [];
+  if (claims.length > MAX_VOTES) return { ok: false, code: 'invalid_claims' };
+  const seenSigners = new Set(Object.keys(c.votes));
+  const seenRuntimes = new Set(Array.isArray(c.runtimes) ? c.runtimes : []);
+  for (const r of rounds) { if ((__jet_c.p += 624) > __jet_c.next) __jet_c.tick(); { for (const k of Object.keys(r.votes)) { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); seenSigners.add(k); } for (const rt of r.runtimes) { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); seenRuntimes.add(rt); } } }
+  const seenEvidence = new Set(Array.isArray(c.evidence) ? c.evidence : []);
+  const votes = {};
+  const runtimes = [];
+  let fresh = input.evidence !== undefined && !seenEvidence.has(input.evidence);
+  for (const claim of claims) { if ((__jet_c.p += 4848) > __jet_c.next) __jet_c.tick(); {
+    if (verifiedClaim(claim) === null || claim.payload.kind === 'audit' || claim.payload.drvRef !== c.drvRef) return { ok: false, code: 'invalid_claim' };
+    const pk = claim.signer;
+    if (pk === c.signer || pk === c.challenger) return { ok: false, code: 'party_cannot_verify' };
+    if (!eligibleVerifier(cur, ctx, pk)) return { ok: false, code: 'verifier_not_eligible' };
+    if (Object.prototype.hasOwnProperty.call(votes, pk)) continue;
+    votes[pk] = claim.payload.outputRef;
+    if (!runtimes.includes(claim.payload.runtime)) runtimes.push(claim.payload.runtime);
+    if (!seenSigners.has(pk) || !seenRuntimes.has(claim.payload.runtime)) fresh = true;
+  } }
+  if (!fresh) return { ok: false, code: 'reopen_not_new' };
+  const round = { votes: c.votes, runtimes: Array.isArray(c.runtimes) ? c.runtimes : [], status: c.status, resolvedOutput: c.resolvedOutput === undefined ? null : c.resolvedOutput, sanctioned: Array.isArray(c.sanctioned) ? c.sanctioned : [], closedAtMs: tx.authorTimestampMs };
+  const reopened = {
+    ...c, status: 'open', votes, runtimes: runtimes.sort(), rounds: rounds.concat([round]),
+    evidence: input.evidence === undefined ? (Array.isArray(c.evidence) ? c.evidence : []) : (Array.isArray(c.evidence) ? c.evidence : []).concat([input.evidence]),
+    sanctioned: [], reopenedAtMs: tx.authorTimestampMs,
+  };
+  delete reopened.resolvedOutput;
+  delete reopened.fault;
+  const next = { ...cur, challenges: { ...cur.challenges, [id]: reopened } };
+  const events = [{ topic: '$builders.reopened', payload: { challenge: id, round: rounds.length + 1, by: tx.author } }];
+  tryResolve(next, events, id, tx);
+  return { ok: true, state: next, events };
+ } finally { __jet_c.d--; } }
+
+/**
+ * Prove a claim wrong (or right) on-log with a one-step proof against its step commitment
+ * (`claim.payload.steps`). The kernel verifies the step (`verify: { kind: 'replay-step', proof,
+ * derivation }`) and passes its verdict as `verified`; no quorum or deadline is involved.
+ * `step-invalid` refutes the claim and sanctions its signer; `step-valid` upholds it and
+ * sanctions the prover (a false challenge); `proof-invalid` rejects the op. A settled challenge
+ * on the same claim is replaced as a new round (its sanctions lifted); a proven refutation is final
+ * except by a known-bug fault declaration.
+ */
+function prove(cur, input, tx, ctx) { if ((__jet_c.p += 27632) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
+  if (isDistrusted(cur, tx.author)) return { ok: false, code: 'challenger_distrusted' };
+  const claim = input.claim;
+  const msg = verifiedClaim(claim);
+  if (msg === null || claim.payload.kind === 'audit') return { ok: false, code: 'invalid_claim' };
+  if (typeof claim.payload.steps !== 'string') return { ok: false, code: 'claim_without_steps' };
+  if (claim.signer === tx.author) return { ok: false, code: 'self_challenge' };
+  const v = input.verify;
+  if (!v || typeof v !== 'object' || v.kind !== 'replay-step' || !v.proof || typeof v.proof !== 'object' || !v.derivation || typeof v.derivation !== 'object') {
+    return { ok: false, code: 'invalid_proof' };
+  }
+  const d = v.derivation;
+  if (d.drvRef !== claim.payload.drvRef || d.outputRef !== claim.payload.outputRef || d.runtime !== claim.payload.runtime ||
+      Object.keys(d).length !== 3 || v.proof.steps !== claim.payload.steps) {
+    return { ok: false, code: 'proof_claim_mismatch' };
+  }
+  const verdict = input.verified;
+  if (!verdict || typeof verdict !== 'object' || (verdict.status !== 'step-invalid' && verdict.status !== 'step-valid')) {
+    return verdict && typeof verdict.reason === 'string' ? { ok: false, code: 'proof_invalid', detail: verdict.reason } : { ok: false, code: 'proof_invalid' };
+  }
+  const id = claimIdOf(claim, msg);
+  const prior = Object.prototype.hasOwnProperty.call(cur.challenges, id) ? cur.challenges[id] : null;
+  const proofKey = sha256(canonicalJson({ index: v.proof.index, omitted: v.proof.omitted === undefined ? null : v.proof.omitted }));
+  if (prior !== null && prior.proof && prior.proof.key === proofKey) return { ok: false, code: 'reopen_not_new' };
+  if (prior !== null && prior.status === 'claim-refuted' && prior.proof) return { ok: false, code: 'claim_already_refuted' };
+  const refuted = verdict.status === 'step-invalid';
+  const next = { ...cur, challenges: { ...cur.challenges } };
+  const events = [];
+  const rounds = prior === null ? [] : (Array.isArray(prior.rounds) ? prior.rounds : []);
+  if (prior !== null && prior.status !== 'open') {
+    if (rounds.length >= MAX_ROUNDS) return { ok: false, code: 'reopen_limit' };
+    liftVerdict(next, events, prior, 'reopened', tx);
+  }
+  const sanctioned = refuted ? [{ signer: claim.signer, reason: 'refuted-claim' }] : [{ signer: tx.author, reason: 'false-challenge' }];
+  const entry = {
+    id, kind: claim.payload.kind, drvRef: claim.payload.drvRef, signer: claim.signer, challenger: tx.author,
+    claimedOutput: claim.payload.outputRef, recomputedOutput: prior !== null ? prior.recomputedOutput : null,
+    status: refuted ? 'claim-refuted' : 'claim-upheld', openedAtMs: prior !== null ? prior.openedAtMs : tx.authorTimestampMs, opId: tx.opId,
+    votes: {}, runtimes: [], evidence: prior !== null && Array.isArray(prior.evidence) ? prior.evidence : [],
+    rounds: prior === null || prior.status === 'open' ? rounds : rounds.concat([{
+      votes: prior.votes, runtimes: Array.isArray(prior.runtimes) ? prior.runtimes : [], status: prior.status,
+      resolvedOutput: prior.resolvedOutput === undefined ? null : prior.resolvedOutput,
+      sanctioned: Array.isArray(prior.sanctioned) ? prior.sanctioned : [], closedAtMs: tx.authorTimestampMs,
+    }]),
+    resolvedOutput: refuted ? null : claim.payload.outputRef, resolvedAtMs: tx.authorTimestampMs, sanctioned,
+    proof: { key: proofKey, index: v.proof.index, steps: claim.payload.steps, reason: typeof verdict.reason === 'string' ? verdict.reason : null, by: tx.author },
+  };
+  next.challenges[id] = entry;
+  for (const x of sanctioned) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); sanction(next, events, x.signer, x.reason, entry, tx); }
+  events.push({ topic: '$builders.resolved', payload: { challenge: id, status: entry.status, output: entry.resolvedOutput, proof: true } });
+  return { ok: true, state: next, events };
+ } finally { __jet_c.d--; } }
+
+/**
+ * Fault, not fraud: an administrator declares that settled verdicts were caused by a known bug in
+ * `fn` (a reducer, replay function, bundler or verifier, by hash). Everyone those verdicts
+ * sanctioned is pardoned, no one is sanctioned instead, and `faults[fn]` flags every derivation
+ * using it for re-verification under the fixed version.
+ */
+function fault(cur, input, tx) { if ((__jet_c.p += 9168) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (typeof input.fn !== 'string' || !CAS_REF.test(input.fn)) return { ok: false, code: 'invalid_fault_fn' };
+  const ids = Array.isArray(input.challenges) ? input.challenges : [];
+  if (ids.length > 256) return { ok: false, code: 'invalid_fault_challenges' };
+  if (input.notes !== undefined && (typeof input.notes !== 'string' || input.notes.length > 1024)) return { ok: false, code: 'invalid_fault_notes' };
+  if (Object.keys(cur.faults).length >= MAX_FAULTS && !Object.prototype.hasOwnProperty.call(cur.faults, input.fn)) return { ok: false, code: 'fault_limit' };
+  const next = { ...cur, challenges: { ...cur.challenges } };
+  const events = [];
+  for (const id of ids) { if ((__jet_c.p += 3120) > __jet_c.next) __jet_c.tick(); {
+    if (typeof id !== 'string' || !Object.prototype.hasOwnProperty.call(next.challenges, id)) return { ok: false, code: 'challenge_not_found' };
+    const c = next.challenges[id];
+    if (c.status === 'open') return { ok: false, code: 'challenge_open' };
+    if (c.status === 'faulted') continue;
+    liftVerdict(next, events, c, 'fault', tx);
+    next.challenges[id] = { ...c, status: 'faulted', fault: input.fn, faultedAtMs: tx.authorTimestampMs, sanctioned: [] };
+  } }
+  const prior = Object.prototype.hasOwnProperty.call(cur.faults, input.fn) ? cur.faults[input.fn].challenges : [];
+  next.faults = { ...cur.faults, [input.fn]: {
+    atMs: tx.authorTimestampMs, opId: tx.opId, by: tx.author,
+    challenges: Array.from(new Set(prior.concat(ids))).sort(), ...(input.notes === undefined ? {} : { notes: input.notes }),
+  } };
+  events.push({ topic: '$builders.faulted', payload: { fn: input.fn, challenges: ids.length } });
+  return { ok: true, state: next, events };
  } finally { __jet_c.d--; } }
 
 const attestedBuilders = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 9136) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-    if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
-    const cur = state && typeof state === 'object'
-      ? {
-          builders: uniqueSortedHex(state.builders),
-          auditors: uniqueSortedHex(state.auditors),
-          threshold: typeof state.threshold === 'number' && state.threshold >= 1 ? Math.floor(state.threshold) : 1,
-          requireAudit: Boolean(state.requireAudit),
-          requireMountApproval: typeof state.requireMountApproval === 'string' ? state.requireMountApproval : null,
-        }
-      : { builders: [], auditors: [], threshold: 1, requireAudit: false, requireMountApproval: null };
+  reduce(state, tx, ctx) { if ((__jet_c.p += 14096) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    const cur = normalize(state);
     const input = tx.payload;
-    if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_builders_input' };
-    const next = { ...cur };
-    if (Array.isArray(input.builders)) next.builders = uniqueSortedHex(input.builders);
-    if (Array.isArray(input.auditors)) next.auditors = uniqueSortedHex(input.auditors);
-    if (typeof input.threshold === 'number' && Number.isInteger(input.threshold) && input.threshold >= 1) {
-      next.threshold = input.threshold;
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_builders_input' };
+    const action = input.action === undefined ? 'configure' : input.action;
+    if (action === 'challenge') return challenge(cur, input, tx, ctx);
+    if (action === 'attest') return attest(cur, input, tx, ctx);
+    if (action === 'reopen') return reopen(cur, input, tx, ctx);
+    if (action === 'prove') return prove(cur, input, tx, ctx);
+    if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
+    if (action === 'fault') return fault(cur, input, tx);
+    if (action === 'pardon') {
+      if (typeof input.signer !== 'string' || !isDistrusted(cur, input.signer)) return { ok: false, code: 'not_distrusted' };
+      const next = { ...cur };
+      const entry = cur.distrusted[input.signer];
+      const distrusted = { ...cur.distrusted };
+      delete distrusted[input.signer];
+      next.distrusted = distrusted;
+      for (const role of Array.isArray(entry.revokedRoles) ? entry.revokedRoles : []) { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); next[role] = uniqueSortedHex(next[role].concat([input.signer])); }
+      logSanction(next, { action: 'pardon', signer: input.signer, by: tx.author, atMs: tx.authorTimestampMs, opId: tx.opId });
+      return { ok: true, state: next, events: [{ topic: '$builders.pardoned', payload: { signer: input.signer } }] };
     }
-    if (typeof input.requireAudit === 'boolean') next.requireAudit = input.requireAudit;
-    if (input.requireMountApproval === null || typeof input.requireMountApproval === 'string') {
-      next.requireMountApproval = input.requireMountApproval;
+    if (action === 'addBuilder' || action === 'removeBuilder') {
+      if (typeof input.publicKey !== 'string' || !HEX32.test(input.publicKey)) return { ok: false, code: 'invalid_builder_key' };
+      const builders = action === 'addBuilder'
+        ? uniqueSortedHex(cur.builders.concat([input.publicKey]))
+        : cur.builders.filter(k => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k !== input.publicKey); } finally { __jet_c.d--; } });
+      return { ok: true, state: { ...cur, builders }, events: [{ topic: '$builders.updated', payload: { threshold: cur.threshold, quorum: cur.quorum } }] };
     }
-    return { ok: true, state: next, events: [{ topic: '$builders.updated', payload: { threshold: next.threshold } }] };
+    if (action !== 'configure' && action !== 'setPolicy') return { ok: false, code: 'unknown_builders_action' };
+    const next = configure(cur, input);
+    if (next === null) return { ok: false, code: 'invalid_builders_input' };
+    return { ok: true, state: next, events: [{ topic: '$builders.updated', payload: { threshold: next.threshold, quorum: next.quorum } }] };
    } finally { __jet_c.d--; } },
-  query(state) { if ((__jet_c.p += 688) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-    return state || { builders: [], auditors: [], threshold: 1, requireAudit: false, requireMountApproval: null };
+  query(state, input) { if ((__jet_c.p += 4176) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    const cur = normalize(state);
+    if (input && typeof input === 'object') {
+      if (input.kind === 'distrusted') {
+        if (typeof input.signer === 'string') return isDistrusted(cur, input.signer);
+        return Object.keys(cur.distrusted).sort();
+      }
+      if (input.kind === 'challenge' && typeof input.id === 'string') {
+        return Object.prototype.hasOwnProperty.call(cur.challenges, input.id) ? cur.challenges[input.id] : null;
+      }
+      if (input.kind === 'faults') return cur.faults;
+      if (input.kind === 'openChallenges') {
+        return Object.keys(cur.challenges).filter(k => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (cur.challenges[k].status === 'open'); } finally { __jet_c.d--; } }).sort();
+      }
+    }
+    return cur;
    } finally { __jet_c.d--; } },
 };
 
 /**
  * Governed $reducers policy that accepts upgrades either from an administrator
- * OR via M-of-N verified chronolog-attestation/v1 build/audit receipts from $builders
- * (and optional verification against a mounted Registry Chronolog via ctx.mountQuery).
+ * OR via M-of-N verified build claims from $builders builders (never distrusted ones), plus
+ * optional audit claims and a mounted Registry approval. A binding may record its provenance as
+ * `derivation` (the drvRef its module was built by); build claims must then name that derivation,
+ * and `requireVerifiable.reducers` requires a verifiable one for every new binding.
  */
 const attestedReducers = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 12112) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(state, tx, ctx) { if ((__jet_c.p += 10512) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
     const admin = isAdmin(ctx, tx.author);
     if (!admin && reducersPolicyChange(state, input)) {
       return { ok: false, code: 'admin_required', detail: 'Only administrators may change fuel policy, the unmetered allowlist or quarantines' };
     }
-    const buildersCfg = ctx.topic('$builders');
-    const builders = buildersCfg && Array.isArray(buildersCfg.builders) ? buildersCfg.builders : [];
-    const auditors = buildersCfg && Array.isArray(buildersCfg.auditors) ? buildersCfg.auditors : [];
-    const threshold = buildersCfg && typeof buildersCfg.threshold === 'number' && buildersCfg.threshold >= 1
-      ? buildersCfg.threshold
-      : 1;
-    const requireAudit = Boolean(buildersCfg && buildersCfg.requireAudit);
-    const requireMount = buildersCfg && typeof buildersCfg.requireMountApproval === 'string'
-      ? buildersCfg.requireMountApproval
-      : null;
+    const cfg = normalize(ctx.topic('$builders'));
+    const imports = { ...((state && state.imports) || {}), ...(input.imports && typeof input.imports === 'object' ? input.imports : {}) };
 
     const newRefs = [];
+    const provenance = {};
     if (input.imports && typeof input.imports === 'object') {
       for (const [, v] of Object.entries(input.imports)) { if ((__jet_c.p += 1296) > __jet_c.next) __jet_c.tick(); {
         if (v === null && !admin) return { ok: false, code: 'admin_required', detail: 'Only administrators may delete imports' };
@@ -3800,7 +4624,7 @@ const attestedReducers = {
       } }
     }
     if (input.topics && typeof input.topics === 'object') {
-      for (const [topicName, binding] of Object.entries(input.topics)) { if ((__jet_c.p += 2768) > __jet_c.next) __jet_c.tick(); {
+      for (const [topicName, binding] of Object.entries(input.topics)) { if ((__jet_c.p += 7248) > __jet_c.next) __jet_c.tick(); {
         if (!admin && topicName.startsWith('$')) {
           return { ok: false, code: 'admin_required', detail: 'Only administrators may modify control topic ' + topicName };
         }
@@ -3808,13 +4632,24 @@ const attestedReducers = {
           if (!admin) return { ok: false, code: 'admin_required', detail: 'Only administrators may remove topic ' + topicName };
           continue;
         }
-        if (binding && typeof binding === 'object' && typeof binding.module === 'string' && CAS_REF.test(binding.module)) {
-          newRefs.push(binding.module);
+        if (!binding || typeof binding !== 'object' || typeof binding.module !== 'string') continue;
+        const ref = CAS_REF.test(binding.module) ? binding.module : (typeof imports[binding.module] === 'string' ? imports[binding.module] : null);
+        if (binding.derivation !== undefined) {
+          if (typeof binding.derivation !== 'string' || !CAS_REF.test(binding.derivation) || ref === null) {
+            return { ok: false, code: 'invalid_binding_derivation', detail: topicName };
+          }
+          provenance[ref] = binding.derivation;
+        }
+        if (CAS_REF.test(binding.module)) newRefs.push(binding.module);
+        if (cfg.requireVerifiable.reducers && !topicName.startsWith('$')) {
+          if (binding.derivation === undefined) return { ok: false, code: 'derivation_required', detail: topicName };
+          if (!derivationVerifiable(binding.derivation)) return { ok: false, code: 'derivation_not_verifiable', detail: topicName };
         }
       } }
     }
 
     // If a mounted Registry approval policy is configured, verify every added/updated ref exists in the mount!
+    const requireMount = cfg.requireMountApproval;
     if (requireMount && newRefs.length > 0) {
       for (const ref of newRefs) { if ((__jet_c.p += 1520) > __jet_c.next) __jet_c.tick(); {
         const found = ctx.mountQuery(requireMount, 'packages', { query: 'resolveByHash', pkgRef: ref });
@@ -3825,29 +4660,30 @@ const attestedReducers = {
     }
 
     if (!admin) {
-      if (builders.length === 0 || newRefs.length === 0) {
+      if (cfg.builders.length === 0 || newRefs.length === 0) {
         return { ok: false, code: 'admin_or_attestation_required' };
       }
       const attestations = Array.isArray(input.attestations) ? input.attestations : [];
-      for (const ref of newRefs) { if ((__jet_c.p += 2288) > __jet_c.next) __jet_c.tick(); {
+      for (const ref of newRefs) { if ((__jet_c.p += 2480) > __jet_c.next) __jet_c.tick(); {
         const buildSigners = new Set();
         const auditSigners = new Set();
-        for (const att of attestations) { if ((__jet_c.p += 3664) > __jet_c.next) __jet_c.tick(); {
-          if (!verifyAttestation(att)) continue;
-          if (att.payload.kind === 'build' && att.payload.outputRef === ref && builders.includes(att.signer)) {
+        for (const att of attestations) { if ((__jet_c.p += 4784) > __jet_c.next) __jet_c.tick(); {
+          if (verifiedClaim(att) === null || isDistrusted(cfg, att.signer)) continue;
+          if (att.payload.kind === 'build' && att.payload.outputRef === ref && cfg.builders.includes(att.signer) &&
+              (provenance[ref] === undefined || provenance[ref] === att.payload.drvRef)) {
             buildSigners.add(att.signer);
           }
-          if (att.payload.kind === 'audit' && att.payload.pkgRef === ref && auditors.includes(att.signer)) {
+          if (att.payload.kind === 'audit' && att.payload.outputRef === ref && cfg.auditors.includes(att.signer)) {
             if (att.payload.verdict === 'revoked') {
               return { ok: false, code: 'package_revoked', detail: 'Package revoked by trusted auditor: ' + ref };
             }
             if (att.payload.verdict === 'approved') auditSigners.add(att.signer);
           }
         } }
-        if (buildSigners.size < threshold) {
-          return { ok: false, code: 'build_attestation_threshold_unmet', detail: 'Need ' + threshold + ' builder attestations for ' + ref };
+        if (buildSigners.size < cfg.threshold) {
+          return { ok: false, code: 'build_attestation_threshold_unmet', detail: 'Need ' + cfg.threshold + ' builder attestations for ' + ref };
         }
-        if (requireAudit && auditSigners.size < 1) {
+        if (cfg.requireAudit && auditSigners.size < 1) {
           return { ok: false, code: 'audit_attestation_required', detail: 'Need approved auditor attestation for ' + ref };
         }
       } }

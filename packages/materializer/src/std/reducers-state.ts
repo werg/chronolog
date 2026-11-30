@@ -4,10 +4,11 @@
  * definition, no extra module load); each module decides who may make which change and then calls
  * `reducersUpdate`.
  *
- * Input: `{ imports?, topics?, unmetered?: { add?, remove? }, quarantine? }`. `imports` and
+ * Input: `{ imports?, topics?, unmetered?: { add?, remove? }, quarantine?, verifierFuel? }`. `imports` and
  * `topics` entries set a value, or delete it with `null`. `unmetered` adds or removes module hashes
  * on the allowlist of code that may run unmetered; `quarantine` (an op id or a list of them) records
- * ops the kernel must not evaluate (outcome `quarantined`). Lists stay strictly ascending, and an
+ * ops the kernel must not evaluate (outcome `quarantined`); `verifierFuel` sets (or, with `null`,
+ * clears) the verifier binding's fuel policy. Lists stay strictly ascending, and an
  * empty list is omitted, so the shape is a function of the sets.
  *
  * A state without `fuelPolicy`, `unmetered` or `quarantined`, updated with only `imports` and
@@ -22,7 +23,7 @@ function rsList(v) { return Array.isArray(v) ? v : []; }
 function rsSortedSet(list) { return Array.from(new Set(list)).sort(); }
 /** True when the update input changes the fuel policy, the allowlist or the quarantine list. */
 function reducersPolicyChange(state, input) {
-  if (input.unmetered !== undefined || input.quarantine !== undefined) return true;
+  if (input.unmetered !== undefined || input.quarantine !== undefined || input.verifierFuel !== undefined) return true;
   if (!input.topics || typeof input.topics !== 'object') return false;
   const topics = state && state.topics && typeof state.topics === 'object' ? state.topics : {};
   for (const [name, binding] of Object.entries(input.topics)) {
@@ -75,6 +76,16 @@ function reducersUpdate(state, input) {
     if (quarantined.length > RS_MAX_QUARANTINED) return { ok: false, code: 'quarantine_limit' };
   }
   if (quarantined.length > 0) next.quarantined = quarantined;
+  let verifierFuel = state.verifierFuel;
+  if (input.verifierFuel !== undefined) {
+    const f = input.verifierFuel;
+    const valid = f === null || f === 'inherit' ||
+      (f && typeof f === 'object' && !Array.isArray(f) && ((f.mode === 'unmetered' && Object.keys(f).length === 1) ||
+        (f.mode === 'metered' && Object.keys(f).length === 2 && Number.isSafeInteger(f.max) && f.max > 0)));
+    if (!valid) return { ok: false, code: 'invalid_verifier_fuel' };
+    verifierFuel = f === null ? undefined : f;
+  }
+  if (verifierFuel !== undefined) next.verifierFuel = verifierFuel;
   return { ok: true, state: next, quarantined: rsSortedSet(newlyQuarantined) };
 }
 `

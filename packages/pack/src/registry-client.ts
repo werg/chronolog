@@ -1,13 +1,5 @@
-import {
-  signAuditAttestation,
-  signBuildAttestation,
-  verifyAuditAttestation,
-  verifyBuildAttestation,
-  type SignedAuditAttestation,
-  type SignedBuildAttestation,
-} from '@chronolog/materializer'
 import type { ApplicationOperation, ApplicationSession, SessionCasNode } from '@chronolog/peer-session'
-import type { JsonValue } from '@chronolog/protocol'
+import { CLAIM_FORMAT, signClaim, verifyClaim, type JsonValue, type SignedClaim } from '@chronolog/protocol'
 import { parseCasRef, type ChronologBuiltinName, type ChronologPackageRuntime } from '@chronolog/records'
 
 export interface RegistryPackageMatch {
@@ -87,9 +79,9 @@ export class RegistryClient {
     readonly runtime: string
     readonly signer?: string
     readonly privateKey?: CryptoKey
-  }): Promise<{ readonly attestation: SignedBuildAttestation; readonly operation: ApplicationOperation }> {
-    const attestation = await signBuildAttestation(
-      { drvRef: options.drvRef, outputRef: options.outputRef, runtime: options.runtime },
+  }): Promise<{ readonly attestation: SignedClaim<'build'>; readonly operation: ApplicationOperation }> {
+    const attestation = await signClaim<'build'>(
+      { kind: 'build', drvRef: options.drvRef, outputRef: options.outputRef, runtime: options.runtime },
       options.signer ?? this.session.device.identity.publicKey,
       options.privateKey ?? this.session.device.identity.privateKey,
     )
@@ -105,14 +97,17 @@ export class RegistryClient {
 
   async attestAudit(options: {
     readonly pkgRef: string
+    readonly drvRef?: string
     readonly verdict: 'approved' | 'revoked'
     readonly notes?: string
     readonly signer?: string
     readonly privateKey?: CryptoKey
-  }): Promise<{ readonly attestation: SignedAuditAttestation; readonly operation: ApplicationOperation }> {
-    const attestation = await signAuditAttestation(
+  }): Promise<{ readonly attestation: SignedClaim<'audit'>; readonly operation: ApplicationOperation }> {
+    const attestation = await signClaim<'audit'>(
       {
-        pkgRef: options.pkgRef,
+        kind: 'audit',
+        outputRef: options.pkgRef,
+        ...(options.drvRef === undefined ? {} : { drvRef: options.drvRef }),
         verdict: options.verdict,
         ...(options.notes === undefined ? {} : { notes: options.notes }),
       },
@@ -174,9 +169,9 @@ export class RegistryClient {
     const auditSigners = new Set<string>()
     for (const a of resolved.attestations) {
       if (a.kind === 'build' && a.drvRef !== null && a.runtime !== null) {
-        const signed: SignedBuildAttestation = {
+        const signed: SignedClaim = {
           payload: {
-            format: 'chronolog-attestation/v1',
+            format: CLAIM_FORMAT,
             kind: 'build',
             drvRef: a.drvRef,
             outputRef: resolved.pkgRef,
@@ -185,25 +180,26 @@ export class RegistryClient {
           signer: a.signer,
           signature: a.signature,
         }
-        if (verifyBuildAttestation(signed)) {
+        if (verifyClaim(signed, 'build')) {
           if (options.trustedBuilders === undefined || options.trustedBuilders.includes(a.signer)) {
             buildSigners.add(a.signer)
             verifiedAttestations.push(signed as unknown as JsonValue)
           }
         }
       } else if (a.kind === 'audit' && (a.verdict === 'approved' || a.verdict === 'revoked')) {
-        const signed: SignedAuditAttestation = {
+        const signed: SignedClaim = {
           payload: {
-            format: 'chronolog-attestation/v1',
+            format: CLAIM_FORMAT,
             kind: 'audit',
-            pkgRef: resolved.pkgRef,
+            outputRef: resolved.pkgRef,
+            ...(a.drvRef === null ? {} : { drvRef: a.drvRef }),
             verdict: a.verdict,
             ...(a.notes === null ? {} : { notes: a.notes }),
           },
           signer: a.signer,
           signature: a.signature,
         }
-        if (verifyAuditAttestation(signed)) {
+        if (verifyClaim(signed, 'audit')) {
           if (options.trustedAuditors === undefined || options.trustedAuditors.includes(a.signer)) {
             if (a.verdict === 'revoked') {
               throw new Error(`REGISTRY_PACKAGE_REVOKED_BY_AUDITOR:${resolved.pkgRef}:${a.signer}`)

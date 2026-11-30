@@ -355,6 +355,35 @@ export class SessionAdmission {
   set decision(next: AdmissionDecision) { this.#decision = next }
   get pinnedFrontier(): PinnedFrontier | null { return this.#pinnedFrontier }
 
+  /**
+   * Store a verified checkpoint's evidence chain (oldest first, the target checkpoint last) and pin
+   * the target's frontier, unless a later frontier is already pinned: the admission state a
+   * replica booted from that checkpoint needs instead of the history before it.
+   */
+  async adoptEvidenceChain(chain: readonly AdmissionEvidence[]): Promise<void> {
+    const target = chain.at(-1)
+    if (target === undefined) return
+    for (const ev of chain.slice(0, -1)) await this.#o.addEvidence(ev)
+    const payload = target.payload as Partial<AdmissionCheckpointPayload> | null
+    if (payload === null || typeof payload !== 'object' || payload.logId !== this.#o.logId || !Array.isArray(payload.inclusions) ||
+        typeof payload.stateRoot !== 'string' || typeof payload.historyDigest !== 'string') {
+      await this.#o.addEvidence(target)
+      return
+    }
+    const frontier: PinnedFrontier = {
+      closedThroughMs: typeof payload.closedThroughMs === 'bigint' ? payload.closedThroughMs : BigInt(Number(payload.closedThroughMs)),
+      stateRoot: payload.stateRoot,
+      historyDigest: payload.historyDigest,
+      includedOpIds: (payload.inclusions as AdmissionCheckpointPayload['inclusions']).map(i => i.opId).sort(),
+    }
+    if (this.#pinnedFrontier !== null && this.#pinnedFrontier.closedThroughMs >= frontier.closedThroughMs) {
+      await this.#o.addEvidence(target)
+      return
+    }
+    this.#pinnedFrontier = frontier
+    await this.#o.addEvidence(target, [{ key: `${this.#o.prefix}/pinned-frontier`, value: encodeRecord(frontier) }])
+  }
+
   /** Load a persisted `pinned-frontier` entry; true when it was one. */
   hydrate(rest: string, value: Uint8Array): boolean {
     if (rest !== 'pinned-frontier') return false

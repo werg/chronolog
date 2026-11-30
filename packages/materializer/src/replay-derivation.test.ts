@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST, generateEd25519KeyPair, genesisLogId, operationIdDigest, signOperationCore, type LogGenesis, type OperationCore, type SignedOperation } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore, casRef, decodeDerivationNode, parseCasRef, putDerivationNode, type CasPartition } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, casRef, decodeDerivationNode, derivationInput, parseCasRef, putDerivationNode, type CasPartition } from '@chronolog/records'
 import { evaluateDerivation } from './derivation.js'
 import { CAS_BUILTIN_ID, QuickJsSandbox } from './quickjs-sandbox.js'
 import { createReplayCheckpoint, readReplayCheckpoint } from './replay-derivation.js'
+import { replayHistoryHas, replayHistoryIds } from './history.js'
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
 
 async function fixture(privateLog = false) {
@@ -62,6 +63,58 @@ describe('checkpoint replay derivations', () => {
       expect(evaluated.outputRef).toBe(result.derivation.outputRef)
       expect(await readReplayCheckpoint(isolated, evaluated.outputRef)).toEqual(result.cache)
     } finally { sandbox.dispose() }
+  })
+
+  it('steps from an accepted state without its history: replays only later ops and stays re-derivable from CAS', async () => {
+    const f = await fixture()
+    const ops = [await f.op(1), await f.op(2), await f.op(3), await f.op(4), await f.op(5), await f.op(6)]
+    const full = await f.compile(ops)
+    const first = await f.compile(ops.slice(0, 3))
+    // A snapshot-booted client: the frontier state only, and the signed later ops (none of 1..3).
+    const thin = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    // What a snapshot carries: the reducer code and the state's execution-state pages, no history.
+    const carried = [f.genesis.initialTopics.$reducers as { imports: Record<string, string> }].flatMap(r => Object.values(r.imports))
+      .concat(Object.values(first.cache.executionState))
+    for (const node of await f.cas.collectSubgraph(carried.map(ref => parseCasRef(ref)), { allowedPartition: 'any', maxNodes: 10000 })) {
+      await thin.putRaw(node.hash, node.bytes, f.cas.hasSync(node.hash, 'public') ? 'public' : 'private')
+    }
+    const later = new Map([...f.signed].filter(([id]) => !first.opIds.includes(id)))
+    const signedOperation = async (id: string) => later.get(id) ?? null
+    const stepped = await createReplayCheckpoint({
+      genesis: f.genesis, cas: thin, inputs: ops.slice(3, 5), signedOperation, stateBase: { cache: first.cache, verification: 'admitted' },
+    })
+    expect(stepped.snapshot.topics.counter).toBe(15)
+    const drv = decodeDerivationNode((await thin.get(parseCasRef(stepped.derivation.drvRef)))!.bytes)
+    expect(derivationInput(drv, 'state')).toBeDefined()
+    expect(derivationInput(drv, 'base')).toBeUndefined()
+    expect(derivationInput(drv, 'history')).toBe(derivationInput(drv, 'operations'))
+    // A later checkpoint chains on the state-based one; the covered ids still count as prior.
+    const chained = await createReplayCheckpoint({
+      genesis: f.genesis, cas: thin, inputs: [ops[5]!], signedOperation, base: { computation: stepped.derivation, verification: 'replayed' },
+    })
+    expect(chained.snapshot.stateRoot).toBe(full.snapshot.stateRoot)
+    // The chained step carries the state forward next to its base: coverage is read in one hop.
+    const chainedDrv = decodeDerivationNode((await thin.get(parseCasRef(chained.derivation.drvRef)))!.bytes)
+    expect(derivationInput(chainedDrv, 'state')).toBe(derivationInput(drv, 'state'))
+    expect(derivationInput(chainedDrv, 'base')).toBeDefined()
+    // An op the accepted state already covers is never applied twice.
+    const again = await createReplayCheckpoint({
+      genesis: f.genesis, cas: thin, inputs: [ops[1]!], signedOperation: f.signedOperation, base: { computation: chained.derivation, verification: 'replayed' },
+    })
+    expect(again.snapshot.stateRoot).toBe(full.snapshot.stateRoot)
+    // Anyone re-derives each step from its declared CAS graph alone.
+    for (const step of [stepped, chained]) {
+      const isolated = await cloneInputs(thin, step.derivation.drvRef, 'public')
+      const sandbox = new QuickJsSandbox()
+      try {
+        expect((await evaluateDerivation({ drvRefOrHash: step.derivation.drvRef, cas: isolated, sandbox, skipMemo: true })).outputRef).toBe(step.derivation.outputRef)
+      } finally { sandbox.dispose() }
+    }
+    // A forged state (root that does not match its topics) is refused.
+    await expect(createReplayCheckpoint({
+      genesis: f.genesis, cas: thin, inputs: ops.slice(3, 5), signedOperation,
+      stateBase: { cache: { ...first.cache, topics: { ...first.cache.topics, counter: 99 } }, verification: 'admitted' },
+    })).rejects.toThrow('REPLAY_STATE_BASE_INVALID')
   })
 
   it('refuses unsigned history and verifies each original signature', async () => {
@@ -124,7 +177,11 @@ describe('checkpoint replay derivations', () => {
     const f = await fixture()
     const result = await f.compile([await f.op(1)])
     const drv = decodeDerivationNode((await f.cas.get(parseCasRef(result.derivation.drvRef)))!.bytes)
-    const historyNode = (await f.cas.get(parseCasRef(drv.inputs.history!)))!
+    const historyNode = (await f.cas.get(parseCasRef(derivationInput(drv, 'history')!)))!
+    // Coverage membership reads only the root and one bucket page.
+    expect(await replayHistoryIds(f.cas, derivationInput(drv, 'history')!)).toEqual(result.opIds)
+    expect(await replayHistoryHas(f.cas, derivationInput(drv, 'history')!, result.opIds[0]!)).toBe(true)
+    expect(await replayHistoryHas(f.cas, derivationInput(drv, 'history')!, 'ab'.repeat(32))).toBe(false)
     const descriptor = decodeCanonicalCbor(historyNode.bytes, DEFAULT_DECODE_LIMITS) as [string, bigint, [bigint, Uint8Array][], readonly Uint8Array[]]
     const [bucketIndex, bucketHashBytes] = descriptor[2][0]!
     const bucketNode = (await f.cas.get(bytesToHex(bucketHashBytes), 'public'))!
@@ -136,7 +193,7 @@ describe('checkpoint replay derivations', () => {
       [tamperedBucket, ...descriptor[3].map(bytesToHex)],
       'public',
     ))
-    const altered = await putDerivationNode(f.cas, { ...drv, inputs: { ...drv.inputs, history, operations: history } }, 'public')
+    const altered = await putDerivationNode(f.cas, { ...drv, inputs: drv.inputs.map(i => i.name === 'history' || i.name === 'operations' ? { name: i.name, ref: history } : i) }, 'public')
     const sandbox = new QuickJsSandbox()
     try {
       await expect(evaluateDerivation({ drvRefOrHash: altered.ref, cas: f.cas, sandbox })).rejects.toThrow('REPLAY_HISTORY_INVALID')

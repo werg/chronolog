@@ -54,8 +54,15 @@ export class OperationAuthor {
   readonly #originFloorMs: bigint
   readonly #cas: ContentAddressedStore
   readonly #executionState: () => ExecutionState
+  readonly #frontierFloorMs: () => bigint
 
-  constructor(options: { readonly logId: string; readonly privateLog: boolean; readonly device: ApplicationDevice; readonly facts: FactStore; readonly keyGroups: KeyGroups; readonly cas: ContentAddressedStore; readonly executionState: () => ExecutionState; readonly originFloorMs?: bigint }) {
+  /**
+   * `frontierFloorMs`: the earliest timestamp an op may carry so it orders after the kernel's
+   * adopted or folded frontier. A replica booted from a snapshot holds no ops before it, so an op
+   * stamped at or below it (a clock behind the snapshot's newest op) would force a rewind that only
+   * history could serve.
+   */
+  constructor(options: { readonly logId: string; readonly privateLog: boolean; readonly device: ApplicationDevice; readonly facts: FactStore; readonly keyGroups: KeyGroups; readonly cas: ContentAddressedStore; readonly executionState: () => ExecutionState; readonly originFloorMs?: bigint; readonly frontierFloorMs?: () => bigint }) {
     this.#logId = options.logId
     this.#privateLog = options.privateLog
     this.#device = options.device
@@ -64,6 +71,7 @@ export class OperationAuthor {
     this.#originFloorMs = options.originFloorMs ?? 0n
     this.#cas = options.cas
     this.#executionState = options.executionState
+    this.#frontierFloorMs = options.frontierFloorMs ?? (() => 0n)
   }
 
   async #timestamp(prepared: PreparedOperation, explicit?: bigint): Promise<bigint> {
@@ -75,6 +83,8 @@ export class OperationAuthor {
     }
     const view = executionView(this.#executionState(), prepared.group ?? 'public', this.#privateLog)
     let floor = this.#originFloorMs
+    const frontierFloor = this.#frontierFloorMs()
+    if (frontierFloor > floor) floor = frontierFloor
     for (const id of referenced) {
       const receipt = await readExecutionReceipt(this.#cas, view, id)
       if (receipt !== null) {

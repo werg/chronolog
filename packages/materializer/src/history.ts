@@ -6,6 +6,7 @@ import {
   hexToBytes,
   type CborValue,
 } from '@chronolog/canonical'
+import { computeIncludedSetDigest } from '@chronolog/authority'
 import {
   compareOperationOrder,
   MAX_HISTORY_INCLUSION_DEPTH,
@@ -294,6 +295,76 @@ export async function readReplayHistoryHeaders(
   }
   if (headers.length !== index.count) throw new Error('REPLAY_HISTORY_COUNT_MISMATCH')
   return headers.sort(compareHeaders)
+}
+
+/**
+ * Coverage membership: is `opId` in the history at `historyRef`? Reads the root and the one
+ * bucket page the id hashes to; never a signed body. A history ref is the coverage of a replay
+ * derivation (its cumulative `history` input) and of the snapshot that carries it.
+ */
+export async function replayHistoryHas(
+  cas: ContentAddressedStore, historyRef: string, opId: string, partition: CasPartition | 'any' = 'any',
+): Promise<boolean> {
+  if (!HASH.test(opId)) return false
+  const index = await readReplayHistoryIndex(cas, historyRef, partition)
+  const hash = index.buckets[bucketOf(opId)]
+  return hash !== null && hash !== undefined && (await readBucket(cas, hash, partition)).has(opId)
+}
+
+/** One op's header in a history (root + one bucket page), or null when it is not covered. */
+export async function replayHistoryHeader(
+  cas: ContentAddressedStore, historyRef: string, opId: string, partition: CasPartition | 'any' = 'any',
+): Promise<ReplayHistoryHeader | null> {
+  if (!HASH.test(opId)) return null
+  const index = await readReplayHistoryIndex(cas, historyRef, partition)
+  const hash = index.buckets[bucketOf(opId)]
+  if (hash === null || hash === undefined) return null
+  const item = (await readBucket(cas, hash, partition)).get(opId)
+  return item === undefined ? null : {
+    opId: item.opId, sourceLogId: item.sourceLogId, author: item.author, authorTimestampMs: item.authorTimestampMs, visibility: item.visibility,
+    ...(item.group === undefined ? {} : { group: item.group }), ...(item.epoch === undefined ? {} : { epoch: item.epoch }),
+  }
+}
+
+/** Every covered op id (sorted), from bucket headers only. */
+export async function replayHistoryIds(cas: ContentAddressedStore, historyRef: string, partition: CasPartition | 'any' = 'any'): Promise<readonly string[]> {
+  return (await readReplayHistoryHeaders(cas, historyRef, partition)).map(header => header.opId).sort()
+}
+
+/**
+ * `chronolog-coverage/v1`: a covered op-id set without per-op headers, for state that holds no
+ * history (a snapshot booted without a derivation). Canonical CBOR
+ * `["chronolog-coverage/v1", count, digest bstr(32), ids bstr(32·count)]` with ids sorted
+ * ascending and `digest = computeIncludedSetDigest(ids)` (the snapshot header's `ops` triple).
+ * Coverage is either this blob or a `chronolog-history/v3` root; `readCoverageIds` reads both.
+ */
+export const COVERAGE_FORMAT = 'chronolog-coverage/v1'
+
+export async function putCoverage(cas: ContentAddressedStore, opIds: readonly string[], partition: CasPartition = 'private'): Promise<string> {
+  const ids = [...new Set(opIds)].sort()
+  if (ids.some(id => !HASH.test(id))) throw new Error('COVERAGE_ID_INVALID')
+  const packed = new Uint8Array(ids.length * 32)
+  ids.forEach((id, index) => packed.set(hexToBytes(id), index * 32))
+  return casRef(await cas.put(encodeCanonicalCbor([COVERAGE_FORMAT, BigInt(ids.length), hexToBytes(computeIncludedSetDigest(ids)), packed]), [], partition))
+}
+
+/** Covered op ids (sorted) of a coverage ref: a `chronolog-coverage/v1` blob or a history root. */
+export async function readCoverageIds(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any' = 'any'): Promise<readonly string[]> {
+  const hash = parseCasRef(ref)
+  const node = await cas.get(hash, partition)
+  if (node === null) throw new MissingDependencyError(hash, 'cas')
+  const raw = assertCanonicalCbor(node.bytes, DEFAULT_DECODE_LIMITS)
+  if (raw instanceof Array && raw[0] === COVERAGE_FORMAT) {
+    const items: readonly unknown[] = raw
+    const count = items[1], digest = items[2], packed = items[3]
+    if (raw.length !== 4 || typeof count !== 'bigint' || !(digest instanceof Uint8Array) || !(packed instanceof Uint8Array) ||
+        packed.byteLength !== Number(count) * 32) throw new Error('COVERAGE_INVALID')
+    const ids: string[] = []
+    for (let i = 0; i < Number(count); i++) ids.push(bytesToHex(packed.subarray(i * 32, i * 32 + 32)))
+    if (ids.some((id, index) => index > 0 && ids[index - 1]! >= id) || computeIncludedSetDigest(ids) !== bytesToHex(digest)) throw new Error('COVERAGE_INVALID')
+    return ids
+  }
+  return replayHistoryIds(cas, ref, partition)
 }
 
 /** Store a canonical bucketed binary operation map, sharing complete signed bodies and resource edges. */

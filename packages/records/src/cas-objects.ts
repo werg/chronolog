@@ -1,6 +1,7 @@
 import {
   assertCanonicalCbor,
   DEFAULT_DECODE_LIMITS,
+  equalBytes,
   encodeCanonicalCbor,
   type CborMapKey,
   type CborValue,
@@ -43,25 +44,80 @@ export interface ChronologPackageNode {
   readonly builtins: readonly ChronologBuiltinName[]
   /** Optional WASM module entry (required when runtime === 'wasm-pure') */
   readonly wasm?: { readonly entry: string; readonly abi: 'chronolog-wasm/v1' }
-  /** Optional provenance back-link to chronolog-drv/v1 (deliberately omitted from CasNode.links) */
-  readonly derivation?: string
 }
 
-export type DerivationProfile = 'quickjs-inline' | 'wasi-cas-v1' | 'chronolog-replay-v1'
+/**
+ * How a derivation's `fn` is evaluated. `external` records a build made by a tool Chronolog cannot
+ * pin or re-run (e.g. a host bundler); such a node is always `verifiable: false`.
+ */
+export type DerivationProfile = 'quickjs-inline' | 'wasi-cas-v1' | 'chronolog-replay-v1' | 'external'
 
+/** A public input: a plain CAS reference (a link of the node). */
+export interface DerivationPublicInput {
+  readonly name: string
+  readonly ref: string
+}
+
+/**
+ * A private input, salted so a public node never lets anyone confirm a guessed private object:
+ * `salted = sha256(salt ‖ hash)` with `salt` derived (HKDF) from key group `group`'s epoch
+ * `epoch` key, and `sealed` the hash under the same key (deterministic AES-256-GCM, nonce from
+ * `salted`). Members open and check it; everyone else sees only `salted`. Not a CAS link.
+ */
+export interface DerivationSaltedInput {
+  readonly name: string
+  /** 64-hex `sha256(salt ‖ hash)`. */
+  readonly salted: string
+  /** Hex AES-256-GCM ciphertext of the 32-byte input hash (48 bytes). */
+  readonly sealed: string
+  readonly group: string
+  readonly epoch: number
+}
+
+export type DerivationInput = DerivationPublicInput | DerivationSaltedInput
+
+/**
+ * `chronolog-drv/v2`: one model for every derivation (reducer packages, page publications,
+ * state and control snapshots, notary checkpoints): a pinned function applied to inputs and
+ * parameters. Claims (`chronolog-attestation/v1`) bind a node's hash to its output.
+ */
 export interface ChronologDerivationNode {
-  readonly format: 'chronolog-drv/v1'
+  readonly format: 'chronolog-drv/v2'
   readonly profile: DerivationProfile
-  /** Pinned deterministic builder package (cas:sha256-<64-hex>) */
-  readonly builder: string
-  /** Named input CAS roots (cas:sha256-<64-hex>) */
-  readonly inputs: Readonly<Record<string, string>>
-  /** Canonical deterministic JSON-compatible builder arguments */
-  readonly args: Readonly<Record<string, unknown>>
+  /** The pinned builder or replay function (cas:sha256-<64-hex>). */
+  readonly fn: string
+  /** Inputs sorted by unique `name`; private ones salted. */
+  readonly inputs: readonly DerivationInput[]
+  /** Canonical deterministic JSON-compatible parameters. */
+  readonly params: Readonly<Record<string, unknown>>
   readonly limits: {
     readonly maxMemoryBytes: number
     readonly maxFuel: number
   }
+  /** False when the output cannot be recomputed (non-pinned tool); such claims are trust-only. */
+  readonly verifiable: boolean
+}
+
+export function isSaltedDerivationInput(input: DerivationInput): input is DerivationSaltedInput {
+  return 'salted' in input
+}
+
+/** Named public input refs. Throws `DRV_INPUT_SALTED:<name>` when a salted input would be needed. */
+export function derivationInputRefs(drv: ChronologDerivationNode): Readonly<Record<string, string>> {
+  const out: Record<string, string> = {}
+  for (const input of drv.inputs) {
+    if (isSaltedDerivationInput(input)) throw new Error(`DRV_INPUT_SALTED:${input.name}`)
+    out[input.name] = input.ref
+  }
+  return out
+}
+
+/** One public input's ref, or undefined when absent (throws when it is salted). */
+export function derivationInput(drv: ChronologDerivationNode, name: string): string | undefined {
+  const input = drv.inputs.find(i => i.name === name)
+  if (input === undefined) return undefined
+  if (isSaltedDerivationInput(input)) throw new Error(`DRV_INPUT_SALTED:${name}`)
+  return input.ref
 }
 
 export interface ChronologTreeNode {
@@ -626,7 +682,6 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
     throw new Error('PKG_WASM_ENTRY_REQUIRED')
   }
 
-  const derivation = pkg.derivation === undefined ? undefined : casRef(parseCasRef(pkg.derivation))
 
   return {
     format: 'chronolog-pkg/v1',
@@ -638,7 +693,6 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
     dependencies,
     builtins,
     ...(wasm === undefined ? {} : { wasm }),
-    ...(derivation === undefined ? {} : { derivation }),
   }
 }
 
@@ -676,9 +730,6 @@ export function encodePackageNode(pkg: ChronologPackageNode): {
       ['entry', clean.wasm.entry],
     ]))
   }
-  // Provenance back-link is stored in manifest bytes ONLY — deliberately omitted from CasNode.links
-  // so execution replicas pulling a package DAG do not have to download source trees or compilers.
-  if (clean.derivation !== undefined) map.set('derivation', clean.derivation)
   return { bytes: encodeCanonicalCbor(map), links: [...linkSet].sort() }
 }
 
@@ -718,7 +769,6 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
     })
     const name = map.get('name')
     const version = map.get('version')
-    const derivation = map.get('derivation')
     const rawWasm = map.get('wasm')
     let wasm: { readonly entry: string; readonly abi: 'chronolog-wasm/v1' } | undefined
     if (rawWasm !== undefined) {
@@ -739,7 +789,6 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
       dependencies: toStringRecord(rawDeps as ReadonlyMap<CborMapKey, CborValue>),
       builtins,
       ...(wasm === undefined ? {} : { wasm }),
-      ...(typeof derivation === 'string' ? { derivation } : {}),
     })
   } catch {
     return null
@@ -762,7 +811,6 @@ export interface PutPackageInput {
   readonly dependencies?: Readonly<Record<string, string>>
   readonly builtins?: readonly ChronologBuiltinName[]
   readonly wasm?: { readonly entry: string; readonly abi: 'chronolog-wasm/v1' }
-  readonly derivation?: string
 }
 
 /** Store all package files (as chronolog-blob/v1) and its chronolog-pkg/v1 manifest into CAS. */
@@ -792,7 +840,6 @@ export async function putPackageDag(
     dependencies: input.dependencies ?? {},
     builtins: input.builtins ?? [],
     ...(input.wasm === undefined ? {} : { wasm: input.wasm }),
-    ...(input.derivation === undefined ? {} : { derivation: input.derivation }),
   })
   const encoded = encodePackageNode(manifest)
   const hash = await cas.put(encoded.bytes, encoded.links, partition)
@@ -866,22 +913,40 @@ export async function putTreeDag(
 }
 
 // ---------------------------------------------------------------------------
-// chronolog-drv/v1 — Content-Addressed Build Derivation
+// chronolog-drv/v2 — Content-Addressed Derivation
 // ---------------------------------------------------------------------------
 
+const DRV_PROFILES: readonly DerivationProfile[] = ['quickjs-inline', 'wasi-cas-v1', 'chronolog-replay-v1', 'external']
+const HEX_HASH = /^[0-9a-f]{64}$/u
+const GROUP_ID = /^(?:default|[0-9a-f]{64})$/u
+const MAX_DRV_INPUTS = 256
+
 export function assertValidDerivationNode(drv: ChronologDerivationNode): ChronologDerivationNode {
-  if (drv.format !== 'chronolog-drv/v1') throw new Error('DRV_FORMAT_INVALID')
-  if (drv.profile !== 'quickjs-inline' && drv.profile !== 'wasi-cas-v1' && drv.profile !== 'chronolog-replay-v1') {
-    throw new Error(`DRV_PROFILE_INVALID:${String(drv.profile)}`)
+  if (drv.format !== 'chronolog-drv/v2') throw new Error('DRV_FORMAT_INVALID')
+  if (!DRV_PROFILES.includes(drv.profile)) throw new Error(`DRV_PROFILE_INVALID:${String(drv.profile)}`)
+  const fn = casRef(parseCasRef(drv.fn))
+  const rawInputs: readonly DerivationInput[] = drv.inputs
+  if (!(rawInputs instanceof Array) || rawInputs.length > MAX_DRV_INPUTS) throw new Error('DRV_INPUTS_INVALID')
+  const inputs: DerivationInput[] = []
+  const names = new Set<string>()
+  for (const input of [...rawInputs].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
+    if (input === null || typeof input !== 'object' || typeof input.name !== 'string' || input.name.length === 0 || input.name.length > 256 || names.has(input.name)) {
+      throw new Error(`DRV_INPUT_KEY_INVALID:${String((input as { name?: unknown } | null)?.name)}`)
+    }
+    names.add(input.name)
+    if (isSaltedDerivationInput(input)) {
+      if (Object.keys(input).length !== 5 || !HEX_HASH.test(input.salted) || typeof input.sealed !== 'string' || !/^[0-9a-f]{96}$/u.test(input.sealed) ||
+          typeof input.group !== 'string' || !GROUP_ID.test(input.group) || !Number.isSafeInteger(input.epoch) || input.epoch < 0) {
+        throw new Error(`DRV_INPUT_SALT_INVALID:${input.name}`)
+      }
+      inputs.push({ name: input.name, salted: input.salted, sealed: input.sealed, group: input.group, epoch: input.epoch })
+    } else {
+      if (Object.keys(input).length !== 2) throw new Error(`DRV_INPUT_INVALID:${input.name}`)
+      inputs.push({ name: input.name, ref: casRef(parseCasRef(input.ref)) })
+    }
   }
-  const builder = casRef(parseCasRef(drv.builder))
-  const inputs: Record<string, string> = {}
-  for (const [k, ref] of Object.entries(drv.inputs).sort(([a], [b]) => a.localeCompare(b))) {
-    if (typeof k !== 'string' || k.length === 0 || k.length > 256) throw new Error(`DRV_INPUT_KEY_INVALID:${k}`)
-    inputs[k] = casRef(parseCasRef(ref))
-  }
-  if (drv.args === null || typeof drv.args !== 'object' || Array.isArray(drv.args)) {
-    throw new Error('DRV_ARGS_INVALID')
+  if (drv.params === null || typeof drv.params !== 'object' || Array.isArray(drv.params)) {
+    throw new Error('DRV_PARAMS_INVALID')
   }
   if (
     !Number.isSafeInteger(drv.limits.maxMemoryBytes) || drv.limits.maxMemoryBytes <= 0 ||
@@ -889,40 +954,51 @@ export function assertValidDerivationNode(drv: ChronologDerivationNode): Chronol
   ) {
     throw new Error('DRV_LIMITS_INVALID')
   }
+  if (typeof drv.verifiable !== 'boolean' || (drv.profile === 'external' && drv.verifiable)) throw new Error('DRV_VERIFIABLE_INVALID')
   return {
-    format: 'chronolog-drv/v1',
+    format: 'chronolog-drv/v2',
     profile: drv.profile,
-    builder,
+    fn,
     inputs,
-    args: drv.args,
+    params: drv.params,
     limits: {
       maxMemoryBytes: drv.limits.maxMemoryBytes,
       maxFuel: drv.limits.maxFuel,
     },
+    verifiable: drv.verifiable,
   }
 }
 
+/**
+ * Canonical CBOR. `chronolog/builders` and `chronolog/publications` decode and validate the same
+ * shape in consensus (`std/drv-node.ts`) to enforce `requireVerifiable`.
+ */
 export function encodeDerivationNode(drv: ChronologDerivationNode): {
   readonly bytes: Uint8Array
   readonly links: readonly string[]
 } {
   const clean = assertValidDerivationNode(drv)
-  const linkSet = new Set<string>([parseCasRef(clean.builder)])
-  const inputsMap = new Map<CborMapKey, CborValue>()
-  for (const [k, ref] of Object.entries(clean.inputs)) {
-    inputsMap.set(k, ref)
-    linkSet.add(parseCasRef(ref))
-  }
+  const linkSet = new Set<string>([parseCasRef(clean.fn)])
+  const inputs: CborValue[] = clean.inputs.map(input => {
+    if (isSaltedDerivationInput(input)) {
+      return new Map<CborMapKey, CborValue>([
+        ['epoch', BigInt(input.epoch)], ['group', input.group], ['name', input.name], ['salted', input.salted], ['sealed', input.sealed],
+      ])
+    }
+    linkSet.add(parseCasRef(input.ref))
+    return new Map<CborMapKey, CborValue>([['name', input.name], ['ref', input.ref]])
+  })
   const map = new Map<CborMapKey, CborValue>([
-    ['args', unknownToCbor(clean.args)],
-    ['builder', clean.builder],
-    ['format', 'chronolog-drv/v1'],
-    ['inputs', inputsMap],
+    ['fn', clean.fn],
+    ['format', 'chronolog-drv/v2'],
+    ['inputs', inputs],
     ['limits', new Map<CborMapKey, CborValue>([
       ['maxFuel', BigInt(clean.limits.maxFuel)],
       ['maxMemoryBytes', BigInt(clean.limits.maxMemoryBytes)],
     ])],
+    ['params', unknownToCbor(clean.params)],
     ['profile', clean.profile],
+    ['verifiable', clean.verifiable],
   ])
   return { bytes: encodeCanonicalCbor(map), links: [...linkSet].sort() }
 }
@@ -931,54 +1007,79 @@ export function decodeDerivationNode(rawBytes: Uint8Array): ChronologDerivationN
   const decoded = assertCanonicalCbor(rawBytes, DEFAULT_DECODE_LIMITS)
   if (!(decoded instanceof Map)) throw new Error('DRV_NODE_INVALID')
   const map = decoded as ReadonlyMap<CborMapKey, CborValue>
-  if (map.get('format') !== 'chronolog-drv/v1') {
+  if (map.get('format') !== 'chronolog-drv/v2' || map.size !== 7) {
     throw new Error('DRV_NODE_INVALID')
   }
   const profile = map.get('profile')
-  const builder = map.get('builder')
+  const fn = map.get('fn')
   const rawInputs = map.get('inputs')
-  const rawArgs = map.get('args')
+  const rawParams = map.get('params')
   const rawLimits = map.get('limits')
+  const verifiable = map.get('verifiable')
   if (
     typeof profile !== 'string' ||
-    typeof builder !== 'string' ||
-    !(rawInputs instanceof Map) ||
-    !(rawArgs instanceof Map) ||
-    !(rawLimits instanceof Map)
+    typeof fn !== 'string' ||
+    !Array.isArray(rawInputs) ||
+    !(rawParams instanceof Map) ||
+    !(rawLimits instanceof Map) ||
+    typeof verifiable !== 'boolean'
   ) {
     throw new Error('DRV_NODE_INVALID')
   }
-  const inputs: Record<string, string> = {}
-  for (const [k, v] of rawInputs as ReadonlyMap<CborMapKey, CborValue>) {
-    if (typeof k !== 'string' || typeof v !== 'string') throw new Error('DRV_INPUT_INVALID')
-    inputs[k] = v
-  }
-  const args = cborToUnknown(rawArgs) as Record<string, unknown>
+  const inputs: DerivationInput[] = rawInputs.map(raw => {
+    if (!(raw instanceof Map)) throw new Error('DRV_INPUT_INVALID')
+    const m = raw as ReadonlyMap<CborMapKey, CborValue>
+    const name = m.get('name')
+    if (typeof name !== 'string') throw new Error('DRV_INPUT_INVALID')
+    if (m.has('salted')) {
+      const salted = m.get('salted'), sealed = m.get('sealed'), group = m.get('group'), epoch = m.get('epoch')
+      if (m.size !== 5 || typeof salted !== 'string' || typeof sealed !== 'string' || typeof group !== 'string' || typeof epoch !== 'bigint') throw new Error('DRV_INPUT_INVALID')
+      return { name, salted, sealed, group, epoch: Number(epoch) }
+    }
+    const ref = m.get('ref')
+    if (m.size !== 2 || typeof ref !== 'string') throw new Error('DRV_INPUT_INVALID')
+    return { name, ref }
+  })
+  const params = cborToUnknown(rawParams) as Record<string, unknown>
   const limitsMap = rawLimits as ReadonlyMap<CborMapKey, CborValue>
   const maxMemoryBytes = limitsMap.get('maxMemoryBytes')
   const maxFuel = limitsMap.get('maxFuel')
   if (typeof maxMemoryBytes !== 'bigint' || typeof maxFuel !== 'bigint') {
     throw new Error('DRV_LIMITS_INVALID')
   }
-  return assertValidDerivationNode({
-    format: 'chronolog-drv/v1',
+  const node = assertValidDerivationNode({
+    format: 'chronolog-drv/v2',
     profile: profile as DerivationProfile,
-    builder,
+    fn,
     inputs,
-    args,
+    params,
     limits: {
       maxMemoryBytes: Number(maxMemoryBytes),
       maxFuel: Number(maxFuel),
     },
+    verifiable,
   })
+  if (!equalBytes(encodeDerivationNode(node).bytes, rawBytes)) throw new Error('DRV_NODE_NONCANONICAL')
+  return node
 }
 
+/**
+ * Store a derivation node. A node stored in the public partition must not reveal private
+ * inputs: an input this store holds only privately must be salted (`DRV_PRIVATE_INPUT_UNSALTED`).
+ */
 export async function putDerivationNode(
   cas: ContentAddressedStore,
   drv: ChronologDerivationNode,
   partition: CasPartition = 'public',
 ): Promise<{ readonly hash: string; readonly ref: string; readonly derivation: ChronologDerivationNode }> {
   const clean = assertValidDerivationNode(drv)
+  if (partition === 'public') {
+    for (const input of clean.inputs) {
+      if (isSaltedDerivationInput(input)) continue
+      const hash = parseCasRef(input.ref)
+      if (!cas.hasSync(hash, 'public') && cas.hasSync(hash, 'any')) throw new Error(`DRV_PRIVATE_INPUT_UNSALTED:${input.name}`)
+    }
+  }
   const encoded = encodeDerivationNode(clean)
   const hash = await cas.put(encoded.bytes, encoded.links, partition)
   return { hash, ref: casRef(hash), derivation: clean }

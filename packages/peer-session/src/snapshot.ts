@@ -21,6 +21,9 @@
  * disproved is discarded, reported (`SnapshotRejection`) and never adopted again.
  */
 import {
+  computeIncludedSetDigest,
+  decodeRecord,
+  encodeRecord,
   evaluateAdmission,
   evidenceDigest,
   hasReplayCheckpointCoverage,
@@ -30,8 +33,9 @@ import {
   type AdmissionEvidence,
   type SigningIdentity,
 } from '@chronolog/authority'
-import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, readReplayAdmissionCoverage, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
+import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, putCoverage, readCoverageIds, readReplayAdmissionCoverage, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
 import type { ComputationResult } from '@chronolog/protocol'
+import type { DerivationTrust } from './derivation-trust.js'
 import { parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { standardModuleHashes } from './standard-modules.js'
 import type { FactStore } from './fact-store.js'
@@ -65,6 +69,12 @@ export interface SessionSnapshotsOptions {
    * (`v2/<logId>/pending-snapshot`). Reopening rechecks the original signer and current policy.
    */
   readonly pendingBundleKey: string
+  /**
+   * Store key of the adopted frontier's record (`v2/<logId>/adopted-base`): its coverage (a
+   * `chronolog-coverage/v1` ref), state root and state-base verification, written with the local
+   * cache so a reopened snapshot-booted replica keeps both.
+   */
+  readonly adoptedBaseKey: string
   readonly facts: FactStore
   readonly content: SessionContent
   readonly kernel: () => TopicKernel
@@ -75,6 +85,16 @@ export interface SessionSnapshotsOptions {
   readonly upgradeKernelForSqlite: (reducers: unknown) => Promise<void>
   /** Private full replica: the blind kernel folding every public op this replica verified. */
   readonly controlKernel: () => TopicKernel | null
+  /**
+   * A state bundle was adopted as verified: a private full replica restores its control kernel
+   * from the bundle's public partition (`ControlSnapshots.adoptVerifiedState`).
+   */
+  readonly onVerifiedAdoption?: (cache: KernelMaterializedCache, publicRoots: SnapshotBundleHeader['partitions'][string] | undefined) => Promise<boolean>
+  /**
+   * A bundle carrying admission evidence was adopted as verified: store the chain (oldest first,
+   * the attesting checkpoint last) and pin its frontier, as `admission.bootstrapFromCheckpoint` does.
+   */
+  readonly onEvidenceAdoption?: (chain: readonly AdmissionEvidence[]) => Promise<void>
   /** A forged bundle was detected and discarded. */
   readonly onRejected: (rejection: SnapshotRejection) => void
   readonly admission: () => AdmissionDecision
@@ -89,6 +109,27 @@ export interface SessionSnapshotsOptions {
   readonly controlTrusted: () => boolean
   /** The main kernel's frontier is a control bundle's only: an application bundle may replace it. */
   readonly mainIsControlOnly: () => boolean
+  /**
+   * This client's verification mode and distrusted signers. A bundle sealed (or a checkpoint
+   * signed) by a distrusted key, or any foreign bundle under `full`, is adopted only provisionally
+   * and verified by replay; a disproved bundle distrusts its sealer.
+   */
+  readonly derivations?: DerivationTrust
+}
+
+/** Signers named in a bundle's admission evidence (notary, quorum or proposer signatures). */
+function evidenceSigners(header: SnapshotBundleHeader): readonly string[] {
+  const out: string[] = []
+  const visit = (value: unknown, depth: number): void => {
+    if (depth > 4 || value === null || typeof value !== 'object') return
+    if (Array.isArray(value)) { for (const v of value) visit(v, depth + 1); return }
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === 'signer' && typeof v === 'string' && /^[0-9a-f]{64}$/u.test(v)) out.push(v)
+      else visit(v, depth + 1)
+    }
+  }
+  for (const evidence of header.evidence) visit(evidence.data, 0)
+  return out
 }
 
 interface Provisional {
@@ -137,6 +178,8 @@ interface PendingBundle {
 }
 
 /** Store key (under `v2/<logId>/`) of the bundle a provisional state rests on. */
+/** The adopted frontier's coverage and state base, persisted with the local cache. */
+export const ADOPTED_BASE_KEY = 'adopted-base'
 export const PENDING_SNAPSHOT_KEY = 'pending-snapshot'
 
 /**
@@ -170,6 +213,26 @@ export interface SnapshotDelta {
 
 const EMPTY_SET: ReadonlySet<string> = new Set()
 
+/**
+ * The verified checkpoint evidence that attests exactly this frontier (same state root, history
+ * digest and covered op set), or null.
+ */
+export function attestingEvidence(
+  frontier: { readonly stateRoot: string; readonly historyDigest: string; readonly opIds: readonly string[] },
+  verified: readonly AdmissionEvidence[],
+): AdmissionEvidence | null {
+  let digest: string | null = null
+  for (const ev of verified) {
+    const p = ev.payload as Partial<AdmissionCheckpointPayload> | null
+    if (p === null || typeof p !== 'object' || p.stateRoot !== frontier.stateRoot || p.historyDigest !== frontier.historyDigest) continue
+    digest ??= computeIncludedSetDigest([...frontier.opIds].sort())
+    if (p.includedSetDigest === digest) return ev
+  }
+  return null
+}
+
+const EMPTY: ReadonlySet<string> = new Set()
+
 export class SessionSnapshots {
   readonly #o: SessionSnapshotsOptions
   /** Bundles to adopt (host-cached, peer-supplied, re-staged), in arrival order; opened when the key is held. */
@@ -191,7 +254,25 @@ export class SessionSnapshots {
   #rejected = 0
   #cacheHits = 0
   #lastPersistedDigest = ''
+  /** Frontier op ids of the persisted local cache: ops a reopen never needs again. */
+  #persistedFrontier: ReadonlySet<string> = new Set()
+  /**
+   * Ops the adopted frontier covers that the log's history admission now excludes (a newer
+   * checkpoint left them out), while their history is not held: a bundle covering none of them
+   * replaces the frontier even when it is not ahead of it.
+   */
+  #excludedFrontier: ReadonlySet<string> | null = null
   #replayBase: { readonly computation: ComputationResult; readonly verification: ReplayCheckpointBase['verification'] | null } | null = null
+  /** An adopted, settled frontier without a derivation: the base for history-free checkpoints. */
+  #stateBase: ReplayStateBase | null = null
+  /**
+   * The adopted frontier's coverage: its op ids, stored as a `chronolog-coverage/v1` blob. Valid
+   * while the main kernel still rests on that frontier (checked by its adopted op count).
+   */
+  #coverage: { readonly ref: string; readonly ids: ReadonlySet<string>; readonly stateRoot: string } | null = null
+  /** The persisted state base, waiting for the local cache restore (`beforeMaterialize`). */
+  #pendingStateBase: { readonly stateRoot: string; readonly verification: ReplayStateBase['verification'] } | null = null
+  #coverageMemo: { readonly kernel: TopicKernel; readonly restores: number; readonly valid: boolean } | null = null
   /** State at the latest verified checkpoint (computed once per checkpoint, for export). */
   #attested: { readonly key: string; readonly cache: KernelMaterializedCache; readonly roots: ReadonlySet<string>; readonly partitions: SnapshotBundleHeader['partitions']; readonly derivation: ComputationResult } | null = null
 
@@ -213,6 +294,60 @@ export class SessionSnapshots {
   get rejections(): readonly SnapshotRejection[] { return this.#rejections }
   get cacheHits(): number { return this.#cacheHits }
   get lastPersistedDigest(): string { return this.#lastPersistedDigest }
+  /** Frontier ops a newer checkpoint excludes, waiting for a bundle without them (empty when none). */
+  get excludedFrontierOps(): readonly string[] { return this.#excludedFrontier === null ? [] : [...this.#excludedFrontier].sort() }
+  /** Record (or clear, with an empty list) frontier ops the admission decision excludes. */
+  markExcludedFrontier(opIds: readonly string[]): void { this.#excludedFrontier = opIds.length === 0 ? null : new Set(opIds) }
+  /**
+   * The adopted frontier's coverage ref (`chronolog-coverage/v1`, read with `readCoverageIds`),
+   * while the main kernel rests on it; null otherwise. Survives a reopen.
+   */
+  get adoptedCoverageRef(): string | null { return this.#coverageValid() ? this.#coverage!.ref : null }
+
+  /**
+   * Op ids the adopted frontier covers, once it is settled (verified): sync counts them as held,
+   * never asking for their history. Empty while provisional or trusted (their audit needs it).
+   */
+  coveredOps(): ReadonlySet<string> {
+    if (this.#provisional !== null || this.#trusted !== null || this.#o.controlProvisional() || this.#o.controlTrusted()) return EMPTY
+    return this.#coverageValid() ? this.#coverage!.ids : EMPTY
+  }
+
+  #coverageValid(): boolean {
+    const coverage = this.#coverage
+    if (coverage === null) return false
+    const kernel = this.#o.kernel()
+    const memo = this.#coverageMemo
+    if (memo !== null && memo.kernel === kernel && memo.restores === kernel.cacheRestores) return memo.valid
+    const adopted = kernel.adoptedFrontierOpIds()
+    const valid = adopted.length === coverage.ids.size && adopted.every(id => coverage.ids.has(id))
+    this.#coverageMemo = { kernel, restores: kernel.cacheRestores, valid }
+    return valid
+  }
+
+  async #storeCoverage(ids: readonly string[], stateRoot: string): Promise<void> {
+    const ref = await putCoverage(this.#o.cas, ids, this.#o.privateLog && !this.#o.blindHostMode ? 'private' : 'public')
+    this.#coverage = { ref, ids: new Set(ids), stateRoot }
+    this.#coverageMemo = null
+  }
+
+  /** Load the persisted adopted-frontier record (coverage and state base). */
+  async hydrateAdoptedBase(bytes: Uint8Array): Promise<void> {
+    try {
+      const record = decodeRecord<{ readonly coverage: string; readonly stateRoot: string; readonly verification: ReplayStateBase['verification'] | null }>(bytes)
+      if (typeof record?.coverage !== 'string' || typeof record.stateRoot !== 'string') return
+      const ids = await readCoverageIds(this.#o.cas, record.coverage)
+      this.#coverage = { ref: record.coverage, ids: new Set(ids), stateRoot: record.stateRoot }
+      this.#coverageMemo = null
+      this.#pendingStateBase = record.verification === null || record.verification === undefined ? null : { stateRoot: record.stateRoot, verification: record.verification }
+    } catch { /* a missing or corrupt record: no coverage, no state base */ }
+  }
+
+  /** CAS roots the adopted frontier's coverage keeps alive. */
+  get coverageRoots(): readonly string[] { return this.#coverage === null ? [] : [parseCasRef(this.#coverage.ref)] }
+
+  /** True when the persisted local cache's frontier covers `opId` (a reopen restores it without the op). */
+  persistedFrontierHas(opId: string): boolean { return this.#persistedFrontier.has(opId) }
   /** Audit provenance is retained even while its state is provisional. */
   get replayBase(): ComputationResult | null { return this.#replayBase?.computation ?? null }
   /** Only an established trust decision may seed another computation or signature. */
@@ -220,6 +355,14 @@ export class SessionSnapshots {
     const base = this.#replayBase
     return base === null || base.verification === null || this.#provisional !== null || this.#o.controlProvisional()
       ? null : { computation: base.computation, verification: base.verification }
+  }
+
+  /**
+   * The adopted frontier as a state-only base, when no derivation carried it: a replica booted
+   * from a snapshot checkpoints, forks and exports by replaying only the ops after it.
+   */
+  get checkpointStateBase(): ReplayStateBase | null {
+    return this.#stateBase === null || this.#replayBase !== null || this.#provisional !== null || this.#o.controlProvisional() ? null : this.#stateBase
   }
 
   /** Forget the provisional / trusted frontier (the kernel it rested on was replaced). */
@@ -254,6 +397,7 @@ export class SessionSnapshots {
 
   #invalidateComputation(): void {
     if (this.#replayBase !== null) this.#replayBase = { ...this.#replayBase, verification: null }
+    this.#stateBase = null
   }
 
   async #open(bytes: Uint8Array, ownStore = false): Promise<OpenedSnapshotBundle | null> {
@@ -340,12 +484,24 @@ export class SessionSnapshots {
   ): Promise<boolean> {
     const { cache, casNodes, header } = bundle
     const opIds = [...cache.frontierOpIds, ...cache.orderOpIds]
-    if (options.force !== true && !this.#o.mainIsControlOnly() && opIds.length <= this.#o.kernel().revision('local').orderLength) return false
+    const excluded = this.#excludedFrontier
+    // A bundle without the frontier ops a newer checkpoint excludes replaces a frontier that
+    // still has them, whatever its size; one that still covers any of them never does.
+    const replacesExcluded = excluded !== null && !opIds.some(id => excluded.has(id))
+    if (excluded !== null && !replacesExcluded) return false
+    if (options.force !== true && !replacesExcluded && !this.#o.mainIsControlOnly() && opIds.length <= this.#o.kernel().revision('local').orderLength) return false
     if (header !== undefined && this.#rejectedBundles.has(rejectionKey(header.sealer, cache.stateRoot, cache.historyDigest))) return false
     // Trust comes from this replica's own state (its control replay, or what it materialized
     // itself before this adoption), never from the bundle or the host.
     let trust: 'verified' | 'trusted' | 'provisional' = 'verified'
-    if (header !== undefined && !await this.#verified(header)) {
+    const derivations = this.#o.derivations
+    // Distrusted sealers and notaries lose trust; a `full` client verifies every foreign bundle.
+    const cautious = header !== undefined && header.sealer !== this.#o.identity.publicKey && derivations !== undefined &&
+      (derivations.mode === 'full' || derivations.isDistrusted(header.sealer) || evidenceSigners(header).some(pk => derivations.isDistrusted(pk)))
+    if (cautious) {
+      if (await this.#trustPolicy() === 'none' && !await this.#verified(header)) return false
+      trust = 'provisional'
+    } else if (header !== undefined && !await this.#verified(header)) {
       const policy = await this.#trustPolicy()
       if (policy === 'none') return false
       // An administrator at the frontier who is still one now: a removed admin can seal a bundle
@@ -359,10 +515,17 @@ export class SessionSnapshots {
     if (casNodes.length > 0) await this.#o.cas.putManyVerified(casNodes)
     await this.#o.upgradeKernelForSqlite(cache.topics.$reducers)
     if (!await this.#o.kernel().restoreSnapshotFrontier(cache)) return false
+    if (replacesExcluded) this.#excludedFrontier = null
     const computation = bundle.replayBase ?? header?.derivation ?? null
     this.#replayBase = computation === null ? null : {
       computation, verification: trust === 'provisional' ? null : trust === 'trusted' ? 'administrator-trusted' : 'admitted',
     }
+    // The state base is the kernel's adopted frontier (any bundle suffix folded into it), the same
+    // cache a reopen recovers from fold checkpoint 0.
+    const frontierCache = computation !== null || trust === 'provisional' ? null : await this.#o.kernel().adoptedFrontierCache()
+    this.#stateBase = frontierCache === null ? null
+      : { cache: frontierCache, verification: trust === 'trusted' ? 'administrator-trusted' : 'admitted' }
+    await this.#storeCoverage(this.#o.kernel().adoptedFrontierOpIds(), cache.stateRoot)
     this.#cacheHits++
     const frontier: Provisional = {
       sealer: header?.sealer ?? this.#o.identity.publicKey,
@@ -374,6 +537,14 @@ export class SessionSnapshots {
     }
     this.#provisional = trust === 'provisional' ? frontier : null
     this.#trusted = trust === 'trusted' ? frontier : null
+    // A verified frontier is this replica's own control state too: its public partition replaces
+    // a control replay that would otherwise start from genesis with none of the covered ops.
+    if (trust === 'verified') await this.#o.onVerifiedAdoption?.(cache, header?.partitions.public)
+    // The evidence a verified bundle carries is history this replica would otherwise lack: later
+    // admission decisions (closed frontiers, scope handoff, equivocation) need the whole chain.
+    if (trust === 'verified' && header !== undefined && header.evidence.length > 0 && header.sealer !== this.#o.identity.publicKey) {
+      await this.#o.onEvidenceAdoption?.(header.evidence)
+    }
     // Reopening must recheck the original seal and policy, never an unconditional own cache.
     if (trust !== 'verified') await this.invalidateLocalCache()
     this.#storedBundle.save(trust !== 'verified' && options.bytes !== undefined ? options.bytes : null)
@@ -402,11 +573,29 @@ export class SessionSnapshots {
   async recheckTrusted(): Promise<boolean> {
     const trusted = this.#trusted
     if (trusted === null) return false
-    if (await this.#trustPolicy() === 'administrators' && await stillAdministrator(this.#ownKernel(), trusted.sealer)) return false
+    if (await this.#trustPolicy() === 'administrators' && await stillAdministrator(this.#ownKernel(), trusted.sealer) &&
+        this.#o.derivations?.isDistrusted(trusted.sealer) !== true && this.#o.derivations?.mode !== 'full') return false
     if (this.#trusted !== trusted) return false
     this.#trusted = null
     this.#provisional = trusted
     this.#invalidateComputation()
+    return true
+  }
+
+  /**
+   * Promote a provisional or administrator-trusted frontier to verified once checkpoint evidence
+   * this replica's own control replay verifies attests exactly its state: it then exports,
+   * persists and seeds checkpoints like any verified state, with no audit replay. True when it did.
+   */
+  promoteAttested(verified: readonly AdmissionEvidence[]): boolean {
+    const frontier = this.#provisional ?? this.#trusted
+    if (frontier === null || verified.length === 0) return false
+    if (attestingEvidence(frontier, verified) === null) return false
+    this.#provisional = null
+    this.#trusted = null
+    if (this.#replayBase !== null) this.#replayBase = { ...this.#replayBase, verification: 'admitted' }
+    if (this.#stateBase !== null) this.#stateBase = { ...this.#stateBase, verification: 'admitted' }
+    this.#storedBundle.save(null)
     return true
   }
 
@@ -466,6 +655,13 @@ export class SessionSnapshots {
       await this.#o.upgradeKernelForSqlite(cached.topics.$reducers)
       if (await this.#o.kernel().restoreMaterializedCache(cached, eligible, archive ?? undefined)) {
         this.#cacheHits++
+        // A snapshot-booted replica regains its state base from fold checkpoint 0.
+        const pendingBase = this.#pendingStateBase
+        this.#pendingStateBase = null
+        if (pendingBase !== null && this.#replayBase === null && this.#coverageValid()) {
+          const base = await this.#o.kernel().adoptedFrontierCache()
+          if (base !== null && base.stateRoot === pendingBase.stateRoot) this.#stateBase = { cache: base, verification: pendingBase.verification }
+        }
         // The stored cache already describes this revision; do not rewrite it unless it changes.
         this.#lastPersistedDigest = this.#o.kernel().revision('local').digest
       }
@@ -538,6 +734,7 @@ export class SessionSnapshots {
 
   #reject(pending: Provisional, trusted: boolean): void {
     this.#replayBase = null
+    this.#stateBase = null
     this.#rejectedBundles.add(rejectionKey(pending.sealer, pending.stateRoot, pending.historyDigest))
     this.record({
       kind: 'snapshot_rejected',
@@ -551,6 +748,8 @@ export class SessionSnapshots {
 
   /** Report a disproved bundle (state or control) in `rejections` and to the observer. */
   record(rejection: SnapshotRejection): void {
+    // The sealer signed state that replay disproved: never trust its seals or claims again here.
+    this.#o.derivations?.distrust(rejection.sealer, `snapshot_${rejection.reason}:${rejection.scope}`)
     this.#rejected++
     this.#rejections.push(rejection)
     if (this.#rejections.length > 8) this.#rejections.shift()
@@ -562,7 +761,9 @@ export class SessionSnapshots {
     const kernel = this.#o.kernel()
     if (
       this.#provisional !== null || this.#trusted !== null || this.#o.controlProvisional() || this.#o.controlTrusted() ||
-      kernel.pendingDependencies.length > 0 ||
+      // Ops parked before an adopted frontier (`history/<opId>`) stay parked after a reopen: the
+      // frontier must survive it, so they do not block the device's own cache.
+      kernel.pendingDependencies.some(dep => !dep.startsWith('history/')) ||
       (kernel.materializedOutcomes.length === 0 && kernel.frontierOrderLength === 0) ||
       revisionDigest === this.#lastPersistedDigest
     ) {
@@ -584,12 +785,15 @@ export class SessionSnapshots {
         sealer: this.#o.identity,
       })
       // The heads let the next warm open hold the envelopes this cache folded from their keys alone.
+      const coverage = this.#coverageValid() ? this.#coverage : null
       await writeBytesMany(this.#o.store, [
         { key: this.#o.cacheKey, value: bytes },
+        ...(coverage === null ? [] : [{ key: this.#o.adoptedBaseKey, value: encodeRecord({ coverage: coverage.ref, stateRoot: coverage.stateRoot, verification: this.#stateBase?.verification ?? null }) }]),
         ...(this.#o.privateLog ? [{ key: this.#o.headsKey, value: this.#o.facts.factHeads() }] : []),
       ], { durability: 'relaxed' })
       this.#o.facts.trust(cache.orderOpIds)
       this.#lastPersistedDigest = revisionDigest
+      this.#persistedFrontier = new Set(cache.frontierOpIds)
     } catch { /* best-effort cache persistence */ }
   }
 
@@ -655,16 +859,17 @@ export class SessionSnapshots {
       return { cache: attested.cache, roots, partitions: attested.partitions, evidence: attested.evidence, derivation: attested.derivation }
     }
     if (includeDerivation) {
-      const base = this.checkpointBase
+      const base = this.checkpointBase, stateBase = this.checkpointStateBase
       const checkpoint = await this.#o.replayCheckpoint({
         inputs: [...this.#o.facts.allKernelInputs(this.#o.blindHostMode).values()],
         scope: 'state',
         materialized: kernel,
-        ...(base === null ? {} : { base }),
+        ...(base !== null ? { base } : stateBase !== null ? { stateBase } : {}),
       })
       const cache = await readReplayCheckpoint(this.#o.cas, checkpoint.derivation.outputRef, this.#o.privateLog && !this.#o.blindHostMode ? 'private' : 'public')
       if (cache.stateRoot !== kernel.revision('local').stateRoot || cache.historyDigest !== kernel.revision('local').historyDigest) return null
       this.#replayBase = { computation: checkpoint.derivation, verification: 'admitted' }
+      this.#stateBase = null
       const roots = new Set([parseCasRef(checkpoint.derivation.drvRef), parseCasRef(checkpoint.derivation.outputRef)])
       for (const root of Object.values(cache.executionState)) roots.add(parseCasRef(root))
       return { cache, roots, partitions: kernel.partitionRoots(), evidence: [], derivation: checkpoint.derivation }

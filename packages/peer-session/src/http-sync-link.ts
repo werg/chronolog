@@ -182,11 +182,13 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
       for (const id of session.factIds(scope).ids('')) ids.add(id)
       const optimisticPush = [...fresh[scope]]
       const settled = session.snapshotCoveredFactIds(scope)
+      const covered = session.coveredFactIds(scope)
       const { onReceive, flush } = stageHttpSyncFacts(session, scope)
       const result = await client.reconcile(SCOPES[scope], {
         ids, signal, getFacts: getFacts(scope), onReceive, flush,
         ...(optimisticPush.length > 0 ? { optimisticPush } : {}),
         ...(settled.length > 0 ? { settled } : {}),
+        ...(covered.size > 0 ? { covered } : {}),
         ...(casWant === undefined ? {} : { casWant }),
       })
       // The round completed: those facts were delivered or reported refused.

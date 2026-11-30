@@ -26,11 +26,13 @@ import {
   STANDARD_MODULE_IMPORTS,
   type QuickJsSandboxOptions,
   type ReplayCheckpoint,
+  type ReplayCheckpointBase,
   type ReplayCheckpointCompiler,
+  type ReplayStateBase,
   type ReplayHistoryEntry,
   type TopicKernel,
 } from '@chronolog/materializer'
-import { decodeDerivationNode, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
+import { decodeDerivationNode, derivationInput, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import type { ApplicationDevice } from './device.js'
 import type { FactStore } from './fact-store.js'
 import type { KeyGroups } from './key-groups.js'
@@ -88,6 +90,14 @@ export class SessionBranches {
   /** Verified identity and origin of this log, available without disclosing private state. */
   info(): BranchInfo { return inspectBranch(this.#d.genesis) }
 
+  /** The base a checkpoint resumes from: an accepted derivation, else an adopted state without history. */
+  #base(): { readonly base: ReplayCheckpointBase } | { readonly stateBase: ReplayStateBase } | Record<string, never> {
+    const base = this.#d.snapshots.checkpointBase
+    if (base !== null) return { base }
+    const stateBase = this.#d.snapshots.checkpointStateBase
+    return stateBase === null ? {} : { stateBase }
+  }
+
   /** Exact held history, including the original inputs of an adopted derivation checkpoint. */
   async #sourceHistory(): Promise<readonly ReplayHistoryEntry[]> {
     const history = new Map<string, ReplayHistoryEntry>()
@@ -96,8 +106,9 @@ export class SessionBranches {
       const node = await this.#d.cas.get(parseCasRef(base.drvRef), this.#d.genesis.privateLog ? 'private' : 'any')
       check(node !== null, 'BRANCH_HISTORY_UNAVAILABLE')
       const drv = decodeDerivationNode(node.bytes)
-      check(drv.profile === 'chronolog-replay-v1' && typeof drv.inputs.history === 'string', 'BRANCH_HISTORY_INVALID')
-      for (const input of await readReplayHistory(this.#d.cas, drv.inputs.history)) history.set(bytesToHex(input.opId), input)
+      const historyRef = drv.profile === 'chronolog-replay-v1' ? derivationInput(drv, 'history') : undefined
+      check(historyRef !== undefined, 'BRANCH_HISTORY_INVALID')
+      for (const input of await readReplayHistory(this.#d.cas, historyRef)) history.set(bytesToHex(input.opId), input)
     }
     for (const id of this.#d.facts.allKernelInputs(false).keys()) {
       const signed = await this.#d.facts.signedOperation(id)
@@ -118,7 +129,7 @@ export class SessionBranches {
       const current = kernel.snapshot()
       const checkpoint = await this.#d.replayCheckpoint({
         scope: 'state', inputs: [...this.#d.facts.allKernelInputs(false).values()], materialized: kernel,
-        ...(this.#d.snapshots.checkpointBase === null ? {} : { base: this.#d.snapshots.checkpointBase }),
+        ...this.#base(),
       })
       check(checkpoint.snapshot.stateRoot === current.stateRoot && checkpoint.snapshot.historyDigest === current.historyDigest, 'CHECKPOINT_SOURCE_REPLAY_MISMATCH')
       return checkpoint
@@ -137,7 +148,7 @@ export class SessionBranches {
       const mode = options.mode ?? 'closed'
       const checkpoint = await this.#d.replayCheckpoint({
         scope: 'state', inputs: [...this.#d.facts.allKernelInputs(false).values()], materialized: kernel,
-        ...(this.#d.snapshots.checkpointBase === null ? {} : { base: this.#d.snapshots.checkpointBase }),
+        ...this.#base(),
       })
       check(checkpoint.snapshot.stateRoot === snapshot.stateRoot && checkpoint.snapshot.historyDigest === snapshot.historyDigest, 'BRANCH_SOURCE_REPLAY_MISMATCH')
       const sourceCheckpoint: BranchCheckpoint = { historyRef: checkpoint.historyRef, derivation: { ...checkpoint.derivation } }

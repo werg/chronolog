@@ -180,7 +180,8 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
     const checkpoints: FoldCheckpointRef[] = []
     for (const row of Array.isArray(header.checkpoints) ? header.checkpoints : []) {
       const [hash, pos, ts, author, opId, maxTs] = row
-      if (typeof hash !== 'string' || !Number.isSafeInteger(pos) || pos <= (checkpoints.at(-1)?.pos ?? 0) || pos > archivedCount) return null
+      // Strictly ascending; position 0 is an adopted snapshot frontier (`restoreSnapshotFrontier`).
+      if (typeof hash !== 'string' || !Number.isSafeInteger(pos) || pos < 0 || pos <= (checkpoints.at(-1)?.pos ?? -1) || pos > archivedCount) return null
       checkpoints.push({ hash, pos, last: { authorTimestampMs: BigInt(ts), author, opId }, maxTs: BigInt(maxTs) })
     }
     return {

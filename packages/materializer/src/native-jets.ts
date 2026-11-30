@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-base-to-string -- `String(x)` reproduces the VM's coercion of reducer arguments exactly. */
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { verifyEd25519Sync } from '@chronolog/crypto'
-import { canonicalEventPayload, isControlTopic, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
+import { canonicalEventPayload, HOST_PASS_SATISFIES, isControlTopic, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { tryParseCasRef, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { jsonShape, normalizeShared, withinJsonLimits, adoptJsonShape, entrySize } from './json-tree.js'
 import { HOST_BYTES_PER_FUEL, HOST_CALL_FUEL, ReducerStuckError, hostBytesFuel } from './wasm-sandbox.js'
@@ -348,7 +348,7 @@ export function runJet(
       capability: String(capability),
       actor: resolvedActor,
       atMs: tx?.authorTimestampMs ?? 0,
-      ...(tx?.attestation !== undefined && resolvedActor === tx.author ? { attestation: tx.attestation } : {}),
+      ...(tx?.attestation !== undefined && resolvedActor === tx.author && HOST_PASS_SATISFIES.includes(String(capability)) ? { attestation: tx.attestation } : {}),
     }
     try {
       return host.query('$admission', JSON.stringify(qInput)) === true

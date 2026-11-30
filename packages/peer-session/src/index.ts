@@ -35,6 +35,8 @@ export type {
 } from './session.js'
 export type * from './session-types.js'
 export type { SnapshotDelta, SnapshotRejection, SnapshotTrustMode } from './snapshot.js'
+// Runtime derivation helpers live in './kernel' (they load the materializer); the passive index re-exports types only.
+export type { DerivationTrust, DerivationSanction, DerivationTrustOptions, PublicationDerivationInput, VerificationMode } from './derivation-trust.js'
 export type * from './operation.js'
 export * from './genesis.js'
 export * from './branches.js'
@@ -159,8 +161,6 @@ export {
   gitTreeHashFromFiles,
   encodeGitCommitPayload,
   computeGitCommitSha1,
-  putSourceTreeToCas,
-  readSourceTreeFromCas,
   type BytesStore,
   type CasPartition,
   type PutPackageInput,
@@ -170,11 +170,6 @@ export {
   type GitFileMode,
   type GitSpecialFileMode,
   type GitIdentity,
-  type SourceFileEntry,
-  type SourceCommitRecord,
-  type SourcePublishedProvenance,
-  type SourceMirrorConfig,
-  type SourceTopicState,
   type GitCommitHashInput,
 } from '@chronolog/records'
 export {

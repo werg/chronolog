@@ -25,6 +25,8 @@ import {
 import {
   check,
   hasReplayCheckpointCoverage,
+  type AdmissionCheckpointPayload,
+  type AdmissionDecision,
   type AdmissionEvidence,
   type ApplicationDescription,
 } from '@chronolog/authority'
@@ -57,7 +59,7 @@ import { SessionBranches } from './session-branches.js'
 import { ApplicationContent } from './content.js'
 import type { ApplicationDevice } from './device.js'
 import { describeApplication, type ApplicationDefinition } from './definition.js'
-import type { FactIdSet } from './reconcile.js'
+import { FactIdSet } from './reconcile.js'
 import { standardModuleHashes, standardModulesDigest } from './standard-modules.js'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
 import type { KeysPolicy } from './genesis.js'
@@ -75,8 +77,9 @@ import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
 import { SessionContent } from './session-content.js'
-import { PENDING_SNAPSHOT_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection } from './snapshot.js'
-import { ControlSnapshots, PENDING_CONTROL_SNAPSHOT_KEY, type ControlSnapshotState } from './control-snapshot.js'
+import { DerivationTrust, type VerificationMode } from './derivation-trust.js'
+import { ADOPTED_BASE_KEY, PENDING_SNAPSHOT_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection } from './snapshot.js'
+import { CONTROL_CACHE_KEY, ControlSnapshots, PENDING_CONTROL_SNAPSHOT_KEY, type ControlSnapshotState } from './control-snapshot.js'
 import { readStoreKeysOrEntries, StoreChangeFeed, syncStoreChanges, type StoredItem } from './store-sync.js'
 import { ReplicaKernels } from './replica-kernels.js'
 import { createSessionSignals, onPageHidden } from './lifetime.js'
@@ -110,6 +113,7 @@ import {
   type SessionStatus,
   type WaitOptions,
 } from './session-types.js'
+import { inputOrder } from './session-model.js'
 import type {
   EnvelopeHead,
   FactScope,
@@ -193,6 +197,12 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
   readonly autoGc?: false | { readonly afterBytes?: number }
   /** Optional read-only untrusted HTTP CAS mirror URLs (GET <mirror>/cas/sha256-<hex>). */
   readonly casMirrors?: readonly string[]
+  /**
+   * How much this client re-derives (default `trust`: claims and seals the log's policy authorizes
+   * are used as is, with zero recomputation). `full` adopts every foreign snapshot provisionally and
+   * replays it; `sample` re-derives a fraction of claims. See `session.derivations`.
+   */
+  readonly derivationVerification?: VerificationMode | { readonly mode: VerificationMode; readonly sampleRate?: number }
   readonly release: () => void | Promise<void>
 }
 
@@ -214,6 +224,8 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
  */
 const SIGNAL_POLICY_CACHE_MS = 30_000
 const SIGNAL_POLICY_CACHE_AUTHORS = 512
+
+const EMPTY_IDS: ReadonlySet<string> = new Set()
 
 export class ApplicationSession<D extends ApplicationDefinition = ApplicationDefinition> {
   readonly applicationId: string
@@ -249,6 +261,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   readonly #author: OperationAuthor
   readonly #casApi: SessionContent
   readonly #snapshots: SessionSnapshots
+  /**
+   * Derivation trust: this client's verification mode, the signers it distrusts after refuting
+   * their claims or snapshots itself, and the log's sanctions (`$builders.distrusted`), including
+   * a refuted host notary, which owners should surface.
+   */
+  readonly derivations: DerivationTrust
   readonly #controlSnapshots: ControlSnapshots
   readonly #storeFeed: StoreChangeFeed
 
@@ -266,6 +284,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   #connectionRevision = 0
   #materializationError: string | null = null
   #lastLocalRevision: MaterializedRevision
+  /** The main kernel last found parking ops before its adopted frontier, and the fact count then (skip the rewind probe until facts change). */
+  #parkFor: TopicKernel | null = null
+  #parkFacts = -1
   #lastFinalRevision: MaterializedRevision | null = null
   /** Signal rules resolved per author, valid for one stateRoot and at most SIGNAL_POLICY_CACHE_MS (member expiry). */
   #cachedSignalPolicy: { stateRoot: string; byAuthor: Map<string, { readonly atMs: number; readonly rules: readonly AuthorSignalRule[] }> } | null = null
@@ -392,6 +413,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       evidence: request.evidence ?? this.#facts.evidenceList(),
       pinnedFrontier: request.pinnedFrontier === undefined ? this.#admission.pinnedFrontier : request.pinnedFrontier,
       ...(request.base === undefined ? {} : { base: request.base }),
+      ...(request.stateBase === undefined ? {} : { stateBase: request.stateBase }),
       ...(request.throughMs === undefined ? {} : { throughMs: request.throughMs }),
       ...(request.materialized === undefined ? {} : { materialized: request.materialized }),
       ...(request.scope === 'control' ? {} : { branchInitialState: this.#kernels.branchInitialState }),
@@ -429,6 +451,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       logId: this.logId, privateLog, device: this.device, facts: this.#facts, keyGroups: this.#keyGroups,
       cas: this.cas, executionState: () => this.#kernel.executionState,
       originFloorMs: this.genesis.branch === undefined ? 0n : verifyBranchOrigin(this.genesis.branch.origins.at(-1)!).core.authorTimestampMs + 1n,
+      frontierFloorMs: () => { const ts = this.#kernel.frontierMaxTimestampMs; return ts > 0n ? ts + 1n : 0n },
     })
     this.#recovery = new SocialRecovery({
       logId: this.logId,
@@ -440,7 +463,13 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       serial: work => this.#serial(work),
       rematerialize: () => this.#rematerialize(),
     })
+    const verification = options.derivationVerification
+    this.derivations = new DerivationTrust({
+      ...(verification === undefined ? {} : typeof verification === 'string' ? { mode: verification } : verification),
+      buildersState: () => (this.#kernels.control ?? this.#kernel).topic('$builders'),
+    })
     this.#snapshots = new SessionSnapshots({
+      derivations: this.derivations,
       replayCheckpoint: this.#replayCheckpoint,
       logId: this.logId,
       privateLog,
@@ -451,6 +480,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       cacheKey: `${this.#prefix}/materialized-cache`,
       headsKey: `${this.#prefix}/${FACT_HEADS_KEY}`,
       pendingBundleKey: `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`,
+      adoptedBaseKey: `${this.#prefix}/${ADOPTED_BASE_KEY}`,
       facts: this.#facts,
       content: this.#casApi,
       kernel: () => this.#kernel,
@@ -458,6 +488,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       newKernel: opts => this.#kernels.newKernel(opts),
       upgradeKernelForSqlite: reducers => this.#kernels.upgradeForSqlite(reducers as JsonValue | undefined),
       controlKernel: () => this.#kernels.control,
+      onVerifiedAdoption: (cache, publicRoots) => this.#controlSnapshots.adoptVerifiedState(cache, publicRoots),
+      onEvidenceAdoption: chain => this.#admission.adoptEvidenceChain(chain),
       onRejected: () => { this.#emitBasisChange(); this.#emitStatus() },
       admission: () => this.#admission.decision,
       defaultKey: epoch => this.#keyGroups.groupKey(DEFAULT_KEY_GROUP, epoch),
@@ -476,13 +508,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       cas,
       store: this.#store,
       pendingBundleKey: `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`,
+      cacheKey: `${this.#prefix}/${CONTROL_CACHE_KEY}`,
       invalidateLocalCache: () => this.#snapshots.invalidateLocalCache(),
       kernels: this.#kernels,
       content: this.#casApi,
       reject: rejection => this.#snapshots.record(rejection),
+      derivations: this.derivations,
     })
     if (options.materializedSnapshot !== undefined) this.#snapshots.stageBytes(options.materializedSnapshot)
-    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`])
+    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`, `${this.#prefix}/${CONTROL_CACHE_KEY}`, `${this.#prefix}/${ADOPTED_BASE_KEY}`])
 
     this.branches = new SessionBranches({
       logId: this.logId,
@@ -612,6 +646,37 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return hasAccess ? 'pending-unseal' : 'missing-lockbox'
   }
 
+  /** Last `#excludedFrontierOps` answer, by the decision and main kernel revision it was computed for. */
+  #excludedMemo: { readonly decision: AdmissionDecision; readonly kernel: TopicKernel; readonly restores: number; readonly ops: readonly string[] } | null = null
+
+  /**
+   * Ops of the main kernel's frontier that history admission now excludes. Held ops come from the
+   * decision itself; adopted ones (never held) are judged against the newest verified checkpoint:
+   * once the whole adopted frontier is at or before its `closedThroughMs`, an adopted op it does
+   * not include is excluded.
+   */
+  #excludedFrontierOps(decision: AdmissionDecision): readonly string[] {
+    const kernel = this.#kernel
+    if (!kernel.hasAdoptedFrontier) return []
+    const memo = this.#excludedMemo
+    if (memo !== null && memo.decision === decision && memo.kernel === kernel && memo.restores === kernel.cacheRestores) return memo.ops
+    const out = new Set<string>()
+    for (const opId of decision.excludedOpIds) if (kernel.hasFrontierOp(opId)) out.add(opId)
+    let newest: { readonly closed: bigint; readonly included: ReadonlySet<string> } | null = null
+    for (const ev of decision.verifiedEvidence) {
+      const p = ev.payload as Partial<AdmissionCheckpointPayload> | null
+      if (p === null || typeof p !== 'object' || !Array.isArray(p.inclusions) || p.closedThroughMs === undefined) continue
+      const closed = BigInt(p.closedThroughMs)
+      if (newest === null || closed > newest.closed) newest = { closed, included: new Set((p.inclusions as AdmissionCheckpointPayload['inclusions']).map(i => i.opId)) }
+    }
+    if (newest !== null && kernel.adoptedFrontierMaxTimestampMs <= newest.closed) {
+      for (const opId of kernel.adoptedFrontierOpIds()) if (!newest.included.has(opId)) out.add(opId)
+    }
+    const ops = [...out].sort()
+    this.#excludedMemo = { decision, kernel, restores: kernel.cacheRestores, ops }
+    return ops
+  }
+
   get status(): SessionStatus {
     const pendingOps = this.#kernel.pendingDependencies.length + this.#facts.undecryptedCount + (this.#materializeDirty ? 1 : 0)
     const keyState = this.#computeKeyState()
@@ -619,8 +684,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const canAuthorControl = !this.#closed && !this.#blindHostMode && (this.isAdministrator(pk) || this.#roster.isPublisher(pk))
     const canAuthorData = !this.#closed && !this.#blindHostMode && this.isWriter(pk) && (keyState === 'public' || keyState === 'ready')
     const awaitingKeys = this.genesis.privateLog && !this.#blindHostMode && this.isReader(pk) && this.currentEpoch() >= 0 && !this.hasEpochKey(this.currentEpoch())
+    // Frontier ops a newer checkpoint excludes wait for a bundle without them (`excluded/<opId>`).
+    const excludedFrontier = this.#snapshots.excludedFrontierOps.map(opId => `excluded/${opId}`)
+    const pendingDependencies = excludedFrontier.length === 0 ? this.#kernel.pendingDependencies : [...this.#kernel.pendingDependencies, ...excludedFrontier]
     return Object.freeze({
-      ...(this.#kernel.pendingDependencies.length > 0 ? { pendingDependencies: this.#kernel.pendingDependencies } : {}),
+      ...(pendingDependencies.length > 0 ? { pendingDependencies } : {}),
       ...(this.#kernel.stuck === null ? {} : { stuck: { ...this.#kernel.stuck, authorTimestampMs: this.#kernel.stuck.authorTimestampMs.toString() } }),
       canAuthor: canAuthorData || canAuthorControl,
       canAuthorData,
@@ -747,12 +815,13 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   /**
-   * Heal any admitted reader missing HPKE lockboxes in `$keys` for epochs we hold (concurrent
-   * admission + rotation, multisig approvals, late wrapKey addition). As an administrator for
-   * every reader, otherwise only for members this identity admitted (`admittedBy`).
+   * Heal any admitted reader missing the current epoch's lockbox in `$keys` (concurrent admission +
+   * rotation, multisig approvals, late wrapKey addition); the key chain opens every older epoch.
+   * As an administrator for every reader, otherwise only for members this identity admitted
+   * (`admittedBy`).
    */
-  backfillMissingEpochBoxes(options: { readonly minEpoch?: number } = {}): Promise<number> {
-    return this.#keyGroups.backfillMissingEpochBoxes(options.minEpoch)
+  backfillMissingEpochBoxes(): Promise<number> {
+    return this.#keyGroups.backfillMissingEpochBoxes()
   }
 
   /**
@@ -1016,6 +1085,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (rest === 'materialized-cache') { await this.#snapshots.hydrateLocalCache(entry.value); return false }
     if (rest === PENDING_SNAPSHOT_KEY) { this.#snapshots.restagePendingBundle(entry.value); return false }
     if (rest === PENDING_CONTROL_SNAPSHOT_KEY) { this.#controlSnapshots.restagePendingBundle(entry.value); return false }
+    if (rest === CONTROL_CACHE_KEY) { await this.#controlSnapshots.hydrateOwn(entry.value); return false }
+    if (rest === ADOPTED_BASE_KEY) { await this.#snapshots.hydrateAdoptedBase(entry.value); return false }
     if (this.#admission.hydrate(rest, entry.value)) return this.#admission.pinnedFrontier !== null
     return this.#facts.ingestStoreEntry(rest, entry.value, source)
   }
@@ -1116,6 +1187,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     // cache persisted next finds every suffix op under its own key on the next open.
     await this.#facts.storeUnpacked()
     await this.#snapshots.persistLocal(this.#lastLocalRevision.digest)
+    await this.#controlSnapshots.persistOwn().catch(() => undefined)
     await this.#packFolded()
     await this.#autoCollect()
   }
@@ -1138,6 +1210,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   async #collectNow(options: { readonly spareRecent?: boolean } = {}): Promise<{ readonly kept: number; readonly deleted: number }> {
     const roots = new Set<string>([...standardModuleHashes(), ...this.#facts.packHashes])
     for (const root of this.#kernels.gcRoots()) roots.add(root)
+    for (const root of this.#snapshots.coverageRoots) roots.add(root)
     for (const base of [this.#snapshots.replayBase, this.#controlSnapshots.replayBase]) {
       if (base !== null) { roots.add(parseCasRef(base.drvRef)); roots.add(parseCasRef(base.outputRef)) }
     }
@@ -1534,6 +1607,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         onControlReset: () => this.#controlSnapshots.controlReset(),
       })
       const decision = this.#admission.decision
+      // A newer checkpoint excludes ops the adopted frontier covers. With their history held the
+      // exact replay drops them; otherwise the frontier waits for a bundle without them.
+      const excludedAdopted = this.#excludedFrontierOps(decision)
+      if (excludedAdopted.length > 0 && this.#kernel.frontierHeld(opId => this.#facts.holdsOp(opId))) {
+        this.#kernels.replace(this.#kernels.newKernel())
+        this.#snapshots.markExcludedFrontier([])
+      } else {
+        this.#snapshots.markExcludedFrontier(excludedAdopted)
+      }
       // Packed ops (fact packs) are not inputs while the main kernel has folded them all and every
       // op is eligible: the kernel is told they are held (`folded`) and asks for the few a rewind
       // replays. Otherwise (a history policy, a provisional snapshot to settle, a cache older than
@@ -1550,8 +1632,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         eligibleLocal = [...allByOpId].filter(([opId]) => !decision.excludedOpIds.has(opId)).map(([, input]) => input)
       }
 
+      const held = (opId: string): boolean => this.#facts.holdsOp(opId)
       if (await this.#kernels.ensureSqlite(control.topic('$reducers'), control.topic('$mounts')) && this.#kernels.sqliteDriver !== undefined) {
-        this.#kernels.replace(this.#kernels.newKernel())
+        await this.#kernels.rebuildMain(held)
       }
       // Snapshot bundles (host-cached, peer-supplied, checkpoint) and the sealed local cache.
       await this.#snapshots.beforeMaterialize(allByOpId, eligibleLocal)
@@ -1569,26 +1652,51 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       const folded = lastPacked === null || !packedFolded ? undefined : { folded: (opId: string) => this.#facts.packedInput(opId) }
 
       let localResult: Awaited<ReturnType<TopicKernel['materialize']>>
+      const rewind = (error: unknown): boolean => error instanceof Error && error.message === 'KERNEL_FRONTIER_REWIND'
+      // Parking: the kernel rests on an adopted snapshot frontier whose history this replica does
+      // not hold, so ops that may sort before it wait as `history/<opId>` dependencies.
+      let park = this.#parkFor === this.#kernel && this.#parkFacts === this.#facts.publicOpCount + this.#facts.envelopeCount
+      const parkOptions = (): { readonly parkBeforeFrontier?: true } => (park ? { parkBeforeFrontier: true } : {})
       try {
-        localResult = await this.#kernel.materialize(eligibleLocal, folded)
+        localResult = await this.#kernel.materialize(eligibleLocal, { ...folded, ...parkOptions() })
       } catch (error) {
-        if (!(error instanceof Error) || error.message !== 'KERNEL_FRONTIER_REWIND') throw error
-        // An op sorts before state folded into a snapshot frontier: drop the frontier and replay
-        // every op this replica holds (deterministic order wins over bootstrap speed).
-        this.#kernels.replace(this.#kernels.newKernel())
-        everyOp()
-        localResult = await this.#kernel.materialize(eligibleLocal)
+        if (!rewind(error)) throw error
+        if (this.#kernel.hasAdoptedFrontier && !this.#kernel.frontierHeld(held)) {
+          // An op sorts before an adopted snapshot frontier this replica cannot replay: keep the
+          // frontier (the trusted checkpoint) and park the op until history or a newer checkpoint
+          // arrives, instead of rebuilding from genesis plus the few ops held.
+          park = true
+          try {
+            localResult = await this.#kernel.materialize(eligibleLocal, { ...folded, parkBeforeFrontier: true })
+          } catch (again) {
+            if (!rewind(again)) throw again
+            await this.#kernels.rebuildMain(held)
+            everyOp()
+            localResult = await this.#kernel.materialize(eligibleLocal, { parkBeforeFrontier: true })
+          }
+        } else {
+          // An op sorts before state folded into a snapshot frontier: drop the frontier and replay
+          // every op this replica holds (deterministic order wins over bootstrap speed).
+          park = false
+          this.#kernels.replace(this.#kernels.newKernel())
+          everyOp()
+          localResult = await this.#kernel.materialize(eligibleLocal)
+        }
       }
       const foldedNow = this.#kernel.frontierOrderLength > 0 ? folded : undefined
-      if (localResult.pendingDependencies.length > 0 && this.#casApi.hasMirrors) {
-        if (await this.#casApi.pullMissingFromMirrors(this.missingCasDependencies()) > 0) localResult = await this.#kernel.materialize(eligibleLocal, foldedNow)
+      if (localResult.pendingDependencies.some(dep => !dep.startsWith('history/')) && this.#casApi.hasMirrors) {
+        if (await this.#casApi.pullMissingFromMirrors(this.missingCasDependencies()) > 0) localResult = await this.#kernel.materialize(eligibleLocal, { ...foldedNow, ...parkOptions() })
       }
       if (await this.#kernels.needsRebuild(this.#kernel.topic('$reducers'))) {
-        const nextKernel = this.#kernels.newKernel()
+        // Rebuild with the SQLite driver: from the adopted frontier when its history is not held.
+        const rebuilt = await this.#kernels.rebuiltMain(held)
         everyOp()
-        localResult = await nextKernel.materialize(eligibleLocal)
-        this.#kernels.replace(nextKernel)
+        localResult = await rebuilt.kernel.materialize(eligibleLocal, rebuilt.resumed ? { parkBeforeFrontier: true } : {})
+        this.#kernels.replace(rebuilt.kernel, { keepFrontier: rebuilt.resumed })
+        park = rebuilt.resumed
       }
+      this.#parkFor = park && localResult.skippedOpIds.length > 0 ? this.#kernel : null
+      this.#parkFacts = this.#facts.publicOpCount + this.#facts.envelopeCount
       // While a snapshot is provisional, roles come from this replica's own control replay.
       await this.#roster.refresh(this.#controlView())
       // Keys of private groups live in encrypted registry topics, so they open only after the main
@@ -1598,7 +1706,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
       // Debounce local cache persistence (off the critical write path; flushed on close).
       if (
-        localResult.pendingDependencies.length === 0 &&
+        localResult.pendingDependencies.every(dep => dep.startsWith('history/')) &&
         (eligibleLocal.length > 0 || this.#kernel.frontierOrderLength > 0) &&
         localResult.revision.digest !== this.#snapshots.lastPersistedDigest
       ) {
@@ -1624,6 +1732,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       // administrator (and the policy still trusts administrators): a removed sealer's state is
       // verified by replay again (app bundle: provisional; control bundle: replayed from held ops).
       if (await this.#snapshots.recheckTrusted()) this.#emitStatus()
+      // Checkpoint evidence this replica verified that attests an unaudited frontier makes it
+      // verified: exportable, persistable and a checkpoint base, with no audit replay.
+      const attested = this.#admission.decision.verifiedEvidence
+      const promotedState = this.#snapshots.promoteAttested(attested)
+      const promotedControl = this.#controlSnapshots.promoteAttested(attested)
+      if (promotedState || promotedControl) this.#emitStatus()
       if (await this.#controlSnapshots.recheckTrusted()) {
         this.#kernels.resetControl()
         this.#kernels.replace(this.#kernels.newKernel())
@@ -1974,7 +2088,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     readonly administrator?: boolean
     readonly publisher?: boolean
     readonly attestation?: { readonly payload: JsonValue; readonly signature: string }
-    readonly minEpoch?: number | 'current' | 'none'
+    /** Override the default group's `history` policy for this admission. */
+    readonly history?: 'visible' | 'from-join'
   } & OpOptions): Promise<ApplicationOperation> {
     const updates: TopicUpdate[] = [memberUpdate(options)]
     if (this.genesis.privateLog && (options.reader ?? true) && (options.wrapKey || options.pqWrapKey)) {
@@ -1982,7 +2097,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         publicKey: options.publicKey,
         ...(options.wrapKey ? { wrapKey: options.wrapKey } : {}),
         ...(options.pqWrapKey ? { pqWrapKey: options.pqWrapKey } : {}),
-      }, options.minEpoch))
+      }, options.history))
     }
     return this.submit({ visibility: 'public', awaitMaterialized: true, updates, ...opFields(options) })
   }
@@ -1996,7 +2111,42 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       const pf = this.#admission.pinnedFrontier
       if (pf === null) return 0
       const kernel = this.#kernels.control ?? this.#kernel
-      const eligible = pf.includedOpIds.filter(opId => kernel.hasFrontierOp(opId))
+      // Only ops the PERSISTED frontier covers: a frontier that exists only in memory would be
+      // rebuilt on the next open from held ops, and a compacted op would be gone from it.
+      const persisted = (opId: string): boolean => this.#kernels.control !== null
+        ? this.#controlSnapshots.persistedCovers(opId)
+        : this.#snapshots.persistedFrontierHas(opId)
+      const eligible = pf.includedOpIds.filter(opId => kernel.hasFrontierOp(opId) && persisted(opId))
+      if (eligible.length === 0) return 0
+      return this.#facts.compactPublicOps(eligible)
+    })
+  }
+
+  /**
+   * History closing: drop the stored bytes of held public operations that sort at or before the
+   * closed history-admission frontier (`admission.status().closedThroughMs`), that the checkpoint
+   * includes, that this replica's settled, persisted state frontier covers, and that `filter`
+   * selects (e.g. anonymous authors on an open-write page). The state keeps their effect; the ids
+   * join `coveredFactIds('public')`, so sync still counts them as held and never re-pulls them.
+   * Returns how many were dropped. Never drops this device's undelivered ops.
+   */
+  evictClosedOps(filter: (op: { readonly opId: string; readonly author: string; readonly authorTimestampMs: bigint }) => boolean = () => true): Promise<number> {
+    return this.#serial(async () => {
+      const decision = this.#admission.decision
+      const closed = decision.closedThroughMs
+      if (closed === null || this.genesis.privateLog || this.#snapshots.provisional || this.#snapshots.trusted) return 0
+      // Only ops the adopted coverage names: sync then counts them as held once their bytes go.
+      const covered = this.coveredFactIds('public')
+      if (covered.size === 0) return 0
+      const eligible: string[] = []
+      for (const input of this.#facts.publicInputs()) {
+        const opId = bytesToHex(input.opId)
+        const order = inputOrder(input)
+        if (order.authorTimestampMs > closed || !decision.includedOpIds.has(opId)) continue
+        if (!covered.has(opId) || !this.#kernel.hasFrontierOp(opId) || !this.#snapshots.persistedFrontierHas(opId)) continue
+        if (!filter({ opId, author: bytesToHex(order.author), authorTimestampMs: order.authorTimestampMs })) continue
+        eligible.push(opId)
+      }
       if (eligible.length === 0) return 0
       return this.#facts.compactPublicOps(eligible)
     })
@@ -2209,6 +2359,50 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (scope !== 'private') return []
     const held = this.#facts.ids('private')
     return this.#snapshots.coveredEnvelopeDigests.filter(id => !held.has(id))
+  }
+
+  /**
+   * The adopted snapshot frontier's coverage ref (`chronolog-coverage/v1`; read it with
+   * `readCoverageIds(session.cas, ref)`), while the state rests on that frontier. Null otherwise.
+   * It survives a reopen.
+   */
+  get adoptedCoverageRef(): string | null { return this.#snapshots.adoptedCoverageRef }
+
+  /**
+   * Fact ids of `scope` a settled adopted frontier covers and this replica does not hold. Sync
+   * links count them as held and never ask for them: the state already includes them. Public
+   * scope only (op ids): the main kernel's frontier, or on a private log the control kernel's.
+   */
+  coveredFactIds(scope: FactScope): ReadonlySet<string> {
+    if (scope !== 'public') return EMPTY_IDS
+    if (!this.genesis.privateLog || this.#blindHostMode) return this.#snapshots.coveredOps()
+    const control = this.#kernels.control
+    if (control === null || !control.hasAdoptedFrontier || this.#controlSnapshots.provisional || this.#controlSnapshots.trusted) return EMPTY_IDS
+    const memo = this.#controlCoveredMemo
+    if (memo !== null && memo.kernel === control && memo.restores === control.cacheRestores) return memo.ids
+    const ids = new Set(control.adoptedFrontierOpIds())
+    this.#controlCoveredMemo = { kernel: control, restores: control.cacheRestores, ids }
+    return ids
+  }
+
+  #controlCoveredMemo: { readonly kernel: TopicKernel; readonly restores: number; readonly ids: ReadonlySet<string> } | null = null
+  #syncView: { readonly scope: FactScope; readonly base: FactIdSet; readonly size: number; readonly covered: ReadonlySet<string>; readonly view: FactIdSet } | null = null
+
+  /**
+   * The ids a peer reconciliation compares: held facts plus the ones a settled adopted frontier
+   * covers (`coveredFactIds`), so peers never send this replica history its state already has.
+   */
+  syncFactIds(scope: FactScope): FactIdSet {
+    const base = this.#facts.ids(scope)
+    const covered = this.coveredFactIds(scope)
+    if (covered.size === 0) return base
+    const memo = this.#syncView
+    if (memo !== null && memo.scope === scope && memo.base === base && memo.size === base.size && memo.covered === covered) return memo.view
+    const view = new FactIdSet()
+    for (const id of base.ids('')) view.add(id)
+    for (const id of covered) view.add(id)
+    this.#syncView = { scope, base, size: base.size, covered, view }
+    return view
   }
 
   /** Raw facts for the given ids of one scope (unknown ids are skipped). */

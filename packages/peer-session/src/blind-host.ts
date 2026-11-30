@@ -7,8 +7,11 @@ import type { AdmissionCheckpointPayload, AdmissionDecision, AdmissionEvidence, 
 import {
   decodeMaterializedCache,
   encodeMaterializedCache,
+  putReplayState,
+  readReplayState,
   seedStandardModules,
   TopicKernel,
+  type KernelMaterializedCache,
   type KernelOperationInput,
   type KernelOperationOutcome,
   type QuickJsSandboxOptions,
@@ -29,13 +32,17 @@ import {
   DEFAULT_GENESIS_LIMITS,
   DEFAULT_RUNTIME_MANIFEST,
   encodeLogGenesis,
+  genesisLogId,
+  HOST_PASS_SATISFIES,
   isControlTopic,
   type ExecutionState,
   type JsonValue,
   type LogGenesis,
+  type OperationAttestation,
   type OperationCore,
 } from '@chronolog/protocol'
 import { finalizedInputs, materializeControl } from './control-plane.js'
+import { openSnapshotBundle } from './snapshot-codec.js'
 
 const HEX32 = /^[0-9a-f]{64}$/u
 
@@ -82,8 +89,11 @@ export async function collectControlReferencedCasHashes(options: {
   readonly verifiedEvidence?: readonly AdmissionEvidence[]
   readonly cas?: ContentAddressedStore
   readonly casNodes?: ReadonlyMap<string, Uint8Array>
+  /** Further roots kept with their subgraph (a blind host's accepted control state base). */
+  readonly roots?: readonly string[]
 }): Promise<Set<string>> {
   const roots = new Set<string>()
+  for (const ref of options.roots ?? []) roots.add(parseCasRef(ref))
   if (options.genesis !== undefined) {
     if (options.genesis.executionState?.public !== undefined) roots.add(parseCasRef(options.genesis.executionState.public))
     for (const [topic, val] of Object.entries(options.genesis.initialTopics)) {
@@ -215,8 +225,6 @@ export interface ReplayBlindHostOptions {
   readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
   /** When true (default), replays finalized control topics if admission evidence closes a frontier. */
   readonly includeFinalized?: boolean
-  /** Compacted checkpoint bytes from `BlindHostControl.exportCompactedState()`; pre-frontier ops need not be in `publicOps`. */
-  readonly checkpointState?: Uint8Array
 }
 
 export interface BlindHostControlResult {
@@ -274,25 +282,31 @@ export interface BlindHostControlOptions {
     readonly pinnedFrontier?: PinnedFrontier | null
   }
   /**
-   * Bootstrap directly from a compacted control checkpoint (`exportCompactedState()`). Unlike
-   * `restore`, covered pre-frontier public ops do NOT need to be present in `publicOps` — only the
-   * uncompacted tail ops are required.
+   * Replay from an accepted control state instead of genesis: a `chronolog-replay-state/v1` ref
+   * (control scope, public partition; its subgraph among `publicCasNodes`), e.g. from
+   * `controlStateBaseFromBundle` or `exportStateBase`. The replica needs none of the ops the state
+   * covers: later ops fold on top of it, and an op that may sort before it and that it does not
+   * cover is parked (`history/<opId>` pending dependency) until a newer base covers it.
+   * `summary().referencedCasHashes` then roots the state and only the ops it does not cover, so
+   * CAS that only covered ops named (e.g. lockbox sets the key chain pruned) becomes collectable.
+   * Trust: the caller accepted the state (it is not re-derived here). A restore falls back to it.
    */
-  readonly checkpoint?: {
-    readonly state: Uint8Array
-    readonly publicOps: readonly KernelOperationInput[]
-    readonly evidence?: readonly AdmissionEvidence[]
-    readonly pinnedFrontier?: PinnedFrontier | null
-  }
+  readonly base?: string
+}
+
+/** An accepted control state a blind host replays from (`BlindHostControlOptions.base`). */
+export interface BlindHostStateBase {
+  /** `cas:sha256-<hex>` of the `chronolog-replay-state/v1` record. */
+  readonly ref: string
+  /** The record's whole public subgraph (cache blob, coverage, execution state). */
+  readonly nodes: readonly BlindHostCasNode[]
 }
 
 /** Header of `BlindHostControl.exportState()` bytes (`u32be header length || header JSON || parts`). */
 const BLIND_HOST_STATE_FORMAT = 'chronolog-blind-host-state/v2'
-/** Header of `BlindHostControl.exportCompactedState()` bytes (frontier-only, no pre-frontier ops required). */
-const BLIND_HOST_CHECKPOINT_FORMAT = 'chronolog-blind-host-checkpoint/v1'
 
 interface BlindHostStateHeader {
-  readonly format: typeof BLIND_HOST_STATE_FORMAT | typeof BLIND_HOST_CHECKPOINT_FORMAT
+  readonly format: typeof BLIND_HOST_STATE_FORMAT
   readonly logId: string
   /** Byte lengths: probe cache, [admitted cache], then the shared execution-state CAS nodes. */
   readonly parts: readonly number[]
@@ -309,16 +323,13 @@ function frameParts(header: BlindHostStateHeader, parts: readonly Uint8Array[]):
   return out
 }
 
-function unframeParts(
-  bytes: Uint8Array,
-  expectedFormat: typeof BLIND_HOST_STATE_FORMAT | typeof BLIND_HOST_CHECKPOINT_FORMAT = BLIND_HOST_STATE_FORMAT,
-): { readonly header: BlindHostStateHeader; readonly parts: Uint8Array[] } | null {
+function unframeParts(bytes: Uint8Array): { readonly header: BlindHostStateHeader; readonly parts: Uint8Array[] } | null {
   try {
     if (bytes.length < 4) return null
     const headLen = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0)
     if (4 + headLen > bytes.length) return null
     const header = JSON.parse(decodeUtf8(bytes.subarray(4, 4 + headLen))) as BlindHostStateHeader
-    if (header.format !== expectedFormat || !Array.isArray(header.parts) || typeof header.logId !== 'string') return null
+    if (header.format !== BLIND_HOST_STATE_FORMAT || !Array.isArray(header.parts) || typeof header.logId !== 'string') return null
     const parts: Uint8Array[] = []
     let at = 4 + headLen
     for (const raw of header.parts as readonly unknown[]) {
@@ -372,6 +383,7 @@ export class BlindHostControl {
   #admission: AdmissionDecision | null = null
   #queue: Promise<unknown> = Promise.resolve()
   #disposed = false
+  #base: { readonly ref: string; readonly cache: KernelMaterializedCache; readonly ids: ReadonlySet<string> } | null = null
   readonly #wasmModule: QuickJsSandboxOptions['wasmModule']
 
   private constructor(genesis: LogGenesis, cas: ContentAddressedStore, wasmModule: QuickJsSandboxOptions['wasmModule']) {
@@ -387,9 +399,47 @@ export class BlindHostControl {
     await seedStandardModules(cas)
     const control = new BlindHostControl(options.genesis, cas, options.wasmModule)
     await control.addCasNodes(options.publicCasNodes ?? [])
-    if (options.checkpoint !== undefined) await control.#restoreCheckpoint(options.checkpoint)
-    else if (options.restore !== undefined) await control.#restore(options.restore)
+    if (options.base !== undefined) {
+      try { await control.#adoptBase(options.base) } catch (error) { control.dispose(); throw error }
+    }
+    if (options.restore !== undefined) await control.#restore(options.restore)
     return control
+  }
+
+  /** The accepted control state this replica replays from (null: genesis). */
+  get base(): string | null { return this.#base?.ref ?? null }
+
+  async #adoptBase(ref: string): Promise<void> {
+    let cache: KernelMaterializedCache
+    try { cache = await readReplayState(this.#cas, ref, 'public') } catch { throw new Error('BLIND_HOST_BASE_INVALID') }
+    if (!cache.blindHostMode || cache.logId !== bytesToHex(this.#probe.logId) || cache.orderOpIds.length !== 0) throw new Error('BLIND_HOST_BASE_INVALID')
+    this.#base = { ref, cache, ids: new Set(cache.frontierOpIds) }
+    this.#probe.dispose()
+    this.#probe = await this.#baseKernel()
+    this.#control = this.#probe
+    // The admitted kernel (used when evidence excludes ops) starts from the same state.
+    this.#admitted = await this.#baseKernel()
+  }
+
+  /** A kernel at the base state (a genesis kernel without one). */
+  async #baseKernel(): Promise<TopicKernel> {
+    const kernel = this.#newKernel()
+    if (this.#base !== null && !await kernel.restoreSnapshotFrontier(this.#base.cache)) {
+      kernel.dispose()
+      throw new Error('BLIND_HOST_BASE_INVALID')
+    }
+    return kernel
+  }
+
+  /**
+   * The replica's current admitted control state as a base for a later `open({ base })`: every
+   * folded op becomes covered. Host-computed, like `exportState`.
+   */
+  exportStateBase(): Promise<BlindHostStateBase> {
+    return this.#serial(async () => {
+      await this.#control.commitMaterializedCache()
+      return stateBaseNodes(this.#cas, this.genesis, this.#control.exportMaterializedCache({ suffix: false }))
+    })
   }
 
   /**
@@ -425,108 +475,16 @@ export class BlindHostControl {
         this.#restored = false
       }
       if (!this.#restored) {
-        // A partial restore leaves the kernels inconsistent: start both from genesis.
+        // A partial restore leaves the kernels inconsistent: start both from the base (or genesis).
         this.#probe.dispose()
         this.#admitted?.dispose()
-        this.#admitted = null
-        this.#probe = this.#newKernel()
+        this.#admitted = this.#base === null ? null : await this.#baseKernel()
+        this.#probe = await this.#baseKernel()
         this.#control = this.#probe
       }
     }
     const folded = await this.#fold([])
     this.#restoreInfo = { resumed: this.#restored, replayed: folded.replayed }
-  }
-
-  async #restoreCheckpoint(input: NonNullable<BlindHostControlOptions['checkpoint']>): Promise<void> {
-    for (const op of input.publicOps) {
-      const id = bytesToHex(op.opId)
-      if (!this.#ops.has(id)) this.#ops.set(id, op)
-    }
-    this.#evidence = input.evidence ?? []
-    this.#pinnedFrontier = input.pinnedFrontier ?? null
-    const framed = unframeParts(input.state, BLIND_HOST_CHECKPOINT_FORMAT)
-    if (framed !== null && framed.header.logId === bytesToHex(this.#probe.logId)) {
-      const [probePart, ...rest] = framed.parts
-      const admittedPart = framed.header.admitted ? rest.shift() : undefined
-      try {
-        await this.#cas.putManyVerified(rest.map(bytes => ({ hash: hashCasNode(bytes), bytes, partition: 'public' as const })))
-        const probeCache = decodeMaterializedCache(probePart!)
-        let ok = probeCache !== null && await this.#probe.restoreSnapshotFrontier(probeCache)
-        if (ok && admittedPart !== undefined) {
-          const admittedCache = decodeMaterializedCache(admittedPart)
-          ok = admittedCache !== null && await (this.#admitted ??= this.#newKernel()).restoreSnapshotFrontier(admittedCache)
-        }
-        this.#restored = ok
-      } catch {
-        this.#restored = false
-      }
-      if (!this.#restored) {
-        this.#probe.dispose()
-        this.#admitted?.dispose()
-        this.#admitted = null
-        this.#probe = this.#newKernel()
-        this.#control = this.#probe
-      }
-    }
-    const folded = await this.#fold([])
-    this.#restoreInfo = { resumed: this.#restored, replayed: folded.replayed }
-  }
-
-  /**
-   * Compact the replica's folded public control history into a self-contained frontier checkpoint
-   * (`chronolog-blind-host-checkpoint/v1`). Unlike `exportState()`, resuming from this checkpoint
-   * via `openBlindHostControl({ checkpoint })` does not require pre-frontier `publicOps`. When
-   * `dropOps` is true (default), covered ops are also pruned from this live replica's held op map.
-   */
-  compactToCheckpoint(options: { readonly dropOps?: boolean } = {}): Promise<{
-    readonly state: Uint8Array
-    readonly frontierOpIds: readonly string[]
-    readonly frontierMaxTimestampMs: bigint
-    readonly stateRoot: string
-    readonly historyDigest: string
-  }> {
-    return this.#serial(async () => {
-      const hasAdmitted = this.#control !== this.#probe && this.#admitted !== null
-      const probeCache = this.#probe.exportMaterializedCache({ suffix: false })
-      const admittedCache = hasAdmitted ? this.#admitted!.exportMaterializedCache({ suffix: false }) : null
-      const caches = [
-        encodeMaterializedCache(probeCache),
-        ...(admittedCache === null ? [] : [encodeMaterializedCache(admittedCache)]),
-      ]
-      const roots = new Set<string>()
-      for (const root of Object.values(probeCache.executionState)) roots.add(parseCasRef(root))
-      if (admittedCache !== null) {
-        for (const root of Object.values(admittedCache.executionState)) roots.add(parseCasRef(root))
-      }
-      const nodes: Uint8Array[] = []
-      for (const hash of await this.#cas.reachable(roots)) {
-        const node = await this.#cas.get(hash, 'public')
-        if (node === null) throw new Error('BLIND_HOST_EXECUTION_STATE_MISSING')
-        nodes.push(encodeCasNode(node.bytes, node.links))
-      }
-      const parts = [...caches, ...nodes]
-      const state = frameParts({
-        format: BLIND_HOST_CHECKPOINT_FORMAT,
-        logId: bytesToHex(this.#probe.logId),
-        parts: parts.map(p => p.length),
-        admitted: admittedCache !== null,
-      }, parts)
-      if (options.dropOps !== false) {
-        await this.#probe.restoreSnapshotFrontier(probeCache)
-        if (admittedCache !== null && this.#admitted !== null) {
-          await this.#admitted.restoreSnapshotFrontier(admittedCache)
-        }
-        for (const opId of probeCache.frontierOpIds) this.#ops.delete(opId)
-      }
-      const active = admittedCache ?? probeCache
-      return {
-        state,
-        frontierOpIds: active.frontierOpIds,
-        frontierMaxTimestampMs: BigInt(active.frontierMaxTimestampMs ?? 0n),
-        stateRoot: active.stateRoot,
-        historyDigest: active.historyDigest,
-      }
-    })
   }
 
   /**
@@ -616,6 +574,38 @@ export class BlindHostControl {
     return this.#serial(() => extractControlAdmission(this.#control))
   }
 
+  /**
+   * May `actor` exercise `capability` (`writer`, `reader`, `administrator`, `scope:<name>`, ...) at
+   * `atMs` (an op's `authorTimestampMs`), optionally under a host pass `attestation` it would carry?
+   * Answered by the log's own `$admission` (`query({ kind: 'can', ... })`) over the admitted control
+   * state, exactly as reducers see it via `ctx.can`; repeats come from the kernel's query cache. On
+   * a private log an attestation is never honoured (the kernel rejects such ops), so this returns
+   * false; a pass is only offered for the capabilities a pass can satisfy (`HOST_PASS_SATISFIES`).
+   */
+  canAct(input: {
+    readonly actor: string
+    readonly capability: string
+    readonly atMs: number
+    readonly attestation?: OperationAttestation
+  }): Promise<boolean> {
+    return this.#serial(async () => {
+      if (input.attestation !== undefined && this.genesis.privateLog) return false
+      const pass = input.attestation !== undefined && HOST_PASS_SATISFIES.includes(input.capability)
+      try {
+        const q = await this.#control.query('$admission', {
+          kind: 'can',
+          capability: input.capability,
+          actor: input.actor,
+          atMs: input.atMs,
+          ...(pass ? { attestation: input.attestation as unknown as JsonValue } : {}),
+        })
+        return q === true
+      } catch {
+        return false
+      }
+    })
+  }
+
   /** The history-admission decision of the last fold (null before the first). */
   get admission(): AdmissionDecision | null { return this.#admission }
 
@@ -671,6 +661,7 @@ export class BlindHostControl {
       // A separate admitted kernel keeps the probe from rewinding back and forth when evidence
       // excludes ops.
       admitted: () => this.#admitted ??= this.#newKernel(),
+      ...(this.#base === null ? {} : { parkBeforeFrontier: true }),
     })
     this.#control = pass.control
     this.#admission = pass.admission
@@ -707,19 +698,23 @@ export class BlindHostControl {
       const roster = await extractControlAdmission(kernel)
       let finalizedTopics: Readonly<Record<string, JsonValue>> | null = null
       if (options.includeFinalized !== false && admission.closedThroughMs !== null) {
-        const finalKernel = this.#newKernel()
+        const finalKernel = await this.#baseKernel()
         try {
-          await finalKernel.materialize(finalizedInputs(publicOps, admission))
+          await finalKernel.materialize(finalizedInputs(publicOps, admission), this.#base === null ? {} : { parkBeforeFrontier: true })
           finalizedTopics = finalKernel.snapshot().topics
         } finally {
           finalKernel.dispose()
         }
       }
+      // From a base, only the ops it does not cover are roots: CAS that covered ops alone named
+      // is no longer needed to replay (the base state holds their effect).
+      const base = this.#base
       const referencedCasHashes = await collectControlReferencedCasHashes({
         genesis: this.genesis,
         topics: snap.topics,
         executionState: kernel.executionState,
-        publicOps: publicOps.map(op => op.core),
+        publicOps: (base === null ? publicOps : publicOps.filter(op => !base.ids.has(bytesToHex(op.opId)))).map(op => op.core),
+        ...(base === null ? {} : { roots: [base.ref] }),
         verifiedEvidence: admission.verifiedEvidence,
         cas: this.#cas,
       })
@@ -779,6 +774,47 @@ export class BlindHostControl {
   }
 }
 
+async function stateBaseNodes(cas: ContentAddressedStore, genesis: LogGenesis, cache: KernelMaterializedCache): Promise<BlindHostStateBase> {
+  const ref = await putReplayState(cas, genesis, cache, 'control', 'public')
+  const nodes: BlindHostCasNode[] = []
+  for (const hash of await cas.reachable(new Set([parseCasRef(ref)]))) {
+    const node = await cas.get(hash, 'public')
+    if (node === null) throw new Error('BLIND_HOST_EXECUTION_STATE_MISSING')
+    nodes.push({ hash, bytes: encodeCasNode(node.bytes, node.links) })
+  }
+  return { ref, nodes }
+}
+
+/**
+ * A blind host's replay base from an accepted control bundle (scope `control`, a private log's
+ * plaintext public partition): the bundle's seal and header are checked, its whole frontier and
+ * suffix become the covered state. Trust is the caller's: pass only a bundle it accepted (e.g. one
+ * the log's snapshot policy trusts). Throws `BLIND_HOST_BASE_INVALID` for any other bundle.
+ */
+export async function controlStateBaseFromBundle(options: {
+  readonly genesis: LogGenesis
+  readonly bundle: Uint8Array
+  readonly publicCasNodes?: readonly BlindHostCasNode[]
+  readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
+}): Promise<BlindHostStateBase> {
+  const logId = bytesToHex(genesisLogId(encodeLogGenesis(options.genesis)))
+  const opened = await openSnapshotBundle(options.bundle, logId, options.genesis.privateLog, () => undefined)
+  if (opened === null || opened.header.scope !== 'control' || !opened.cache.blindHostMode) throw new Error('BLIND_HOST_BASE_INVALID')
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  await seedStandardModules(cas)
+  await cas.putManyVerified([
+    ...(options.publicCasNodes ?? []).map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })),
+    ...opened.casNodes.filter(n => n.partition === 'public').map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })),
+  ])
+  const kernel = new TopicKernel({ genesis: options.genesis, cas, blindHostMode: true, ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }) })
+  try {
+    if (!await kernel.restoreSnapshotFrontier(opened.cache)) throw new Error('BLIND_HOST_BASE_INVALID')
+    return await stateBaseNodes(cas, options.genesis, kernel.exportMaterializedCache({ suffix: false }))
+  } finally {
+    kernel.dispose()
+  }
+}
+
 /** Open a persistent blind-host control replica (see `BlindHostControl`). */
 export function openBlindHostControl(options: BlindHostControlOptions): Promise<BlindHostControl> {
   return BlindHostControl.open(options)
@@ -797,19 +833,9 @@ export async function replayBlindHostControl(options: ReplayBlindHostOptions): P
     genesis: options.genesis,
     publicCasNodes: options.publicCasNodes,
     ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
-    ...(options.checkpointState === undefined ? {} : {
-      checkpoint: {
-        state: options.checkpointState,
-        publicOps: options.publicOps,
-        evidence: options.evidence ?? [],
-        pinnedFrontier: options.pinnedFrontier ?? null,
-      },
-    }),
   })
   try {
-    if (options.checkpointState === undefined) {
-      await control.apply({ publicOps: options.publicOps, evidence: options.evidence ?? [], pinnedFrontier: options.pinnedFrontier ?? null })
-    }
+    await control.apply({ publicOps: options.publicOps, evidence: options.evidence ?? [], pinnedFrontier: options.pinnedFrontier ?? null })
     return await control.summary(options.includeFinalized === undefined ? {} : { includeFinalized: options.includeFinalized })
   } finally {
     control.dispose()

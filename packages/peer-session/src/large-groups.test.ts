@@ -8,7 +8,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { createSigningIdentity } from '@chronolog/authority'
-import { epochKeyCommitment } from '@chronolog/crypto'
+import { epochKeyCommitment, openEpochChainLink, type EpochChainLink } from '@chronolog/crypto'
 import { decodeOperationCore, decodeSignedOperation, MAX_CONTROL_OP_BYTES, operationIdDigest } from '@chronolog/protocol'
 import { createLogGenesis, hpkeOpenEpochKey } from './genesis.js'
 import { openApplicationDevice } from './device.js'
@@ -49,9 +49,9 @@ async function newPublicOps(session: ApplicationSession, before: ReadonlySet<str
   return [...(await session.exportFactsById('public', ids)).publicOps]
 }
 
-type Epoch = { readonly keyCommitment: string; readonly boxes: unknown; readonly boxesRef?: string; readonly activeMembers?: readonly string[] }
+type Epoch = { readonly epoch: number; readonly scopeLogId: string; readonly keyCommitment: string; readonly boxes: unknown; readonly boxesRef?: string; readonly activeMembers?: readonly string[]; readonly prev?: EpochChainLink; readonly treeRef?: string }
 function epochOf(session: ApplicationSession, epoch: number): Epoch {
-  return (session.topic('$keys') as { groups: Record<string, { epochs: Record<string, Epoch> }> }).groups.default!.epochs[String(epoch)]!
+  return (session.topic('$keys') as unknown as { groups: Record<string, { epochs: Record<string, Epoch> }> }).groups.default!.epochs[String(epoch)]!
 }
 
 /** The member's box for `epoch`: inline, behind a grant ref, or in the epoch's lockbox set. */
@@ -65,11 +65,27 @@ async function boxFor(session: ApplicationSession, epoch: number, publicKey: str
   return 'box' in found ? found.box : null
 }
 
-async function opens(session: ApplicationSession, epoch: number, m: Member): Promise<boolean> {
+async function openKey(session: ApplicationSession, epoch: number, m: Member): Promise<Uint8Array | null> {
   const box = await boxFor(session, epoch, m.publicKey)
-  if (box === null) return false
+  if (box === null) return null
   const key = await hpkeOpenEpochKey(m.wrapPrivate, m.wrapKey, box, session.logId, epoch, m.pqSecret)
-  return epochKeyCommitment(key) === epochOf(session, epoch).keyCommitment
+  return epochKeyCommitment(key) === epochOf(session, epoch).keyCommitment ? key : null
+}
+
+async function opens(session: ApplicationSession, epoch: number, m: Member): Promise<boolean> {
+  return (await openKey(session, epoch, m)) !== null
+}
+
+/** Epoch `epoch - 1`'s key from epoch `epoch`'s key through the epoch's backward chain link. */
+async function chainDown(session: ApplicationSession, epoch: number, key: Uint8Array): Promise<Uint8Array | null> {
+  const next = epochOf(session, epoch)
+  const prev = epochOf(session, epoch - 1)
+  if (next.prev === undefined) return null
+  return openEpochChainLink(key, next.prev, {
+    registry: '$keys', group: 'default',
+    next: { scopeLogId: next.scopeLogId, epoch, keyCommitment: next.keyCommitment },
+    prev: { scopeLogId: prev.scopeLogId, epoch: epoch - 1, keyCommitment: prev.keyCommitment },
+  })
 }
 
 describe('large key groups', () => {
@@ -103,16 +119,25 @@ describe('large key groups', () => {
     for (const m of members) expect(await opens(session, epoch, m)).toBe(true)
     expect(await boxFor(session, epoch, victim.publicKey)).toBeNull()
 
-    // Admitting into the large group after the rotation: one small op granting both epochs.
+    // The linked rotation pruned epoch 0 to its header: only the removed member keeps its box.
+    const pruned = epochOf(session, 0)
+    expect(entry.prev).toBeDefined()
+    expect(keyedMapGet(pruned.boxes as never, members[0]!.publicKey)).toBeUndefined()
+    expect(keyedMapGet(pruned.boxes as never, victim.publicKey)).toBeDefined()
+
+    // Admitting into the large group after the rotation: one small op with one current-epoch box;
+    // the chain reaches epoch 0.
     const late = await member()
     const beforeAdmit = new Set(session.factIds('public').ids(''))
     expect((await (await session.admitMember({ publicKey: late.publicKey, wrapKey: late.wrapKey, pqWrapKey: late.pqWrapKey, reader: true })).materialized()).outcome).toBe('accepted')
     for (const op of await newPublicOps(session, beforeAdmit)) maxAdmitOp = Math.max(maxAdmitOp, op.byteLength)
-    expect(await opens(session, 0, late)).toBe(true)
-    expect(await opens(session, 1, late)).toBe(true)
+    expect(await opens(session, 0, late)).toBe(false)
+    const lateKey = await openKey(session, 1, late)
+    expect(lateKey).not.toBeNull()
+    expect(epochKeyCommitment((await chainDown(session, 1, lateKey!))!)).toBe(epochOf(session, 0).keyCommitment)
     expect(maxAdmitOp).toBeLessThan(8 * 1024)
-    // `$keys` keeps refs, not boxes: ~150 bytes per held epoch (inline it would be ~1.2 MB per epoch).
-    expect(JSON.stringify(session.topic('$keys')).length).toBeLessThan(400_000)
+    // `$keys` keeps the current epoch's holders (refs, not boxes) and small headers for older epochs.
+    expect(JSON.stringify(session.topic('$keys')).length).toBeLessThan(200_000)
 
     // A blind host holding only the public ops and public CAS derives the same control state.
     const control = await session.exportPublicControlFacts()
@@ -181,10 +206,12 @@ describe('large key groups', () => {
     const late = await member()
     const done = await (await session.admitMember({ publicKey: late.publicKey, wrapKey: late.wrapKey, pqWrapKey: late.pqWrapKey, reader: true })).materialized()
     expect(done.outcome).toBe('accepted')
-    // The admitter (an administrator) rotated the new reader into the tree; it also holds the
-    // earlier tree epoch through a flat grant box.
+    // The admitter (an administrator) rotated the new reader into a linked tree epoch: the chain
+    // reaches the earlier tree epoch, whose tree is no longer named (every holder moved on).
     expect(session.currentEpoch()).toBe(treeEpoch + 1)
     expect(epochOf(session, treeEpoch + 1).activeMembers).toContain(late.publicKey)
-    expect(await opens(session, treeEpoch, late)).toBe(true)
+    expect(epochOf(session, treeEpoch).treeRef).toBeUndefined()
+    const key = session.groups.key('default', treeEpoch + 1)!
+    expect(epochKeyCommitment((await chainDown(session, treeEpoch + 1, key))!)).toBe(epochOf(session, treeEpoch).keyCommitment)
   }, 120_000)
 })

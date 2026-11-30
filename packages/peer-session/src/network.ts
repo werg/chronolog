@@ -509,7 +509,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
     }
     const applyStep = async (roundId: string, scope: FactScope, ranges: readonly ReconcileRange[], owner: boolean): Promise<void> => {
       const allowed = scope === 'public' || privateAllowed()
-      const local = allowed ? session.factIds(scope) : undefined
+      const local = allowed ? session.syncFactIds(scope) : undefined
       const step = local === undefined ? { reply: ranges.filter(r => !('ids' in r)).map(r => ({ prefix: r.prefix, ids: [] })), push: [], want: [] } : reconcileRanges(local, ranges)
       if (allowed) void pushIds(scope, step.push).catch(() => { void close() })
       if (allowed && step.want.length > 0) {
@@ -541,7 +541,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
           resolve: () => { clearTimeout(timer); rounds.delete(id); resolve() },
           reject: (error) => { clearTimeout(timer); rounds.delete(id); reject(error) },
         })
-        const local = scope === 'private' && !privateAllowed() ? undefined : session.factIds(scope)
+        const local = scope === 'private' && !privateAllowed() ? undefined : session.syncFactIds(scope)
         const root: ReconcileRange = local === undefined ? { prefix: '', count: 0, fp: new Uint8Array(16) } : local.summary('')
         void post({ kind: 'recon', round: id, scope, owner: false, ranges: [root] })
           .catch(error => { rounds.get(id)?.reject(error) })

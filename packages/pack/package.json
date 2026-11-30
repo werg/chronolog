@@ -12,6 +12,6 @@
     "@chronolog/peer-session": "workspace:*",
     "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*",
-    "esbuild": "0.28.2"
+    "esbuild-wasm": "0.28.2"
   }
 }

@@ -1,8 +1,8 @@
 import { bytesToHex } from '@chronolog/canonical'
-import type { AdmissionEvidence, SignedAdmissionCheckpointPayload, SigningIdentity } from '@chronolog/authority'
+import { computeIncludedSetDigest, type AdmissionEvidence, type SignedAdmissionCheckpointPayload, type SigningIdentity } from '@chronolog/authority'
 import { readReplayCheckpoint, readReplayHistory, type QuickJsSandboxOptions } from '@chronolog/materializer'
 import { decodeEncryptedEnvelope, encodeSignedOperation, encryptedEnvelopeDigest } from '@chronolog/protocol'
-import { decodeDerivationNode, encodeCasNode, hashCasNode, MemoryBytesStore, parseCasRef, PUBLIC_CAS_STORE_PREFIX } from '@chronolog/records'
+import { decodeDerivationNode, derivationInput, encodeCasNode, hashCasNode, MemoryBytesStore, parseCasRef, PUBLIC_CAS_STORE_PREFIX } from '@chronolog/records'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationSession, SessionCasNode } from './session.js'
@@ -185,9 +185,12 @@ export async function runEphemeralHostedSession<T>(
         await session.admission.bootstrapFromCheckpoint(evidence, { ...cache, derivation: payload.derivation })
       } else {
         const node = await session.cas.get(parseCasRef(payload.derivation.drvRef), 'public')
-        const historyRef = node === null ? undefined : decodeDerivationNode(node.bytes).inputs.history
+        const historyRef = node === null ? undefined : derivationInput(decodeDerivationNode(node.bytes), 'history')
         if (historyRef === undefined) throw new Error('HOSTED_CHECKPOINT_HISTORY_MISSING')
         const history = await readReplayHistory(session.cas, historyRef, 'public', replayCovered)
+        const admitted = new Set((await readReplayCheckpoint(session.cas, payload.derivation.outputRef, 'public')).frontierOpIds)
+        const held = history.map(item => bytesToHex(item.opId)).filter(id => admitted.has(id))
+        if (computeIncludedSetDigest(held) !== payload.includedSetDigest) throw new Error('HOSTED_CHECKPOINT_HISTORY_MISSING')
         publicOps = [...history.map(item => encodeSignedOperation(item.signed)), ...publicOps]
       }
     }

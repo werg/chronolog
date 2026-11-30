@@ -1,13 +1,4 @@
 import { utf8 } from '@chronolog/canonical'
-import type { CasPartition, ContentAddressedStore } from './cas.js'
-import {
-  casRef,
-  decodeTreeNode,
-  parseCasRef,
-  putBlobDag,
-  putTreeDag,
-  readBlobDag,
-} from './cas-objects.js'
 
 // ---------------------------------------------------------------------------
 // Pure-JS RFC 3174 SHA-1 (zero node:* imports for Workers / browsers / QuickJS)
@@ -122,52 +113,6 @@ export interface GitIdentity {
   readonly email: string
   readonly timestampSec: number
   readonly tzOffset: string
-}
-
-export interface SourceFileEntry {
-  readonly casRef: string
-  readonly bytes: number
-  readonly mode?: GitSpecialFileMode
-  readonly contentRef?: Readonly<Record<string, unknown>>
-}
-
-export interface SourceCommitRecord {
-  readonly gitSha: string
-  readonly treeSha: string
-  readonly treeRef: string
-  readonly fileModes?: Readonly<Record<string, GitSpecialFileMode>>
-  readonly files?: Readonly<Record<string, SourceFileEntry>>
-  readonly parents: readonly string[]
-  readonly author: GitIdentity
-  readonly committer: GitIdentity
-  readonly message: string
-  readonly encoding?: string
-  readonly gpgsig?: string
-  readonly extraHeaders?: readonly (readonly [string, string])[]
-}
-
-export interface SourcePublishedProvenance {
-  readonly commitSha: string
-  readonly publicationRevision?: number
-  readonly publicationTreeRef?: string
-  readonly reducerRefs?: Readonly<Record<string, string>>
-  readonly derivationRef?: string
-}
-
-export interface SourceMirrorConfig {
-  readonly upstreamGitUrl?: string
-  readonly lastMirroredSha?: string
-}
-
-export interface SourceTopicState {
-  readonly format: 'chronolog-source/v1'
-  readonly defaultBranch: string
-  readonly hashAlgorithm: 'sha1' | 'sha256'
-  readonly refs: Readonly<Record<string, string>>
-  readonly commits: Readonly<Record<string, SourceCommitRecord>>
-  readonly inlineBlobs?: Readonly<Record<string, string>>
-  readonly published?: SourcePublishedProvenance
-  readonly mirror?: SourceMirrorConfig
 }
 
 export interface GitCommitHashInput {
@@ -305,72 +250,4 @@ export function encodeGitCommitPayload(commit: GitCommitHashInput): Uint8Array {
 /** Compute the exact Git SHA-1 commit hash matching `git commit-tree`. */
 export function computeGitCommitSha1(commit: GitCommitHashInput): string {
   return toHex(hashGitObjectBytes('commit', encodeGitCommitPayload(commit)))
-}
-
-/**
- * Store a source tree into Chronolog CAS (`chronolog-tree/v1` + `chronolog-blob/v1` leaves)
- * and compute its exact Git tree SHA-1 and per-file metadata.
- */
-export async function putSourceTreeToCas(
-  cas: ContentAddressedStore,
-  files: Readonly<Record<string, string | Uint8Array>>,
-  partition: CasPartition = 'public',
-  fileModes?: Readonly<Record<string, GitSpecialFileMode>>,
-): Promise<{
-  readonly treeRef: string
-  readonly treeHash: string
-  readonly treeSha: string
-  readonly fileEntries: Readonly<Record<string, SourceFileEntry>>
-  readonly normalizedFiles: Readonly<Record<string, Uint8Array>>
-}> {
-  const normalizedFiles: Record<string, Uint8Array> = {}
-  const fileEntries: Record<string, SourceFileEntry> = {}
-  const sortedPaths = Object.keys(files).map(normalizeSourcePath).sort((a, b) => a.localeCompare(b))
-  for (const path of sortedPaths) {
-    const raw = files[path] ?? files[`/${path}`]
-    const bytes = typeof raw === 'string' ? utf8(raw) : new Uint8Array(raw!)
-    normalizedFiles[path] = bytes
-    const stored = await putBlobDag(cas, bytes, partition)
-    const mode = fileModes?.[path]
-    fileEntries[path] = {
-      casRef: casRef(stored.hash),
-      bytes: bytes.byteLength,
-      ...(mode ? { mode } : {}),
-    }
-  }
-  const tree = await putTreeDag(cas, normalizedFiles, partition)
-  const treeSha = gitTreeHashFromFiles(normalizedFiles, fileModes)
-  return {
-    treeRef: tree.ref,
-    treeHash: tree.hash,
-    treeSha,
-    fileEntries,
-    normalizedFiles,
-  }
-}
-
-/**
- * Read a `chronolog-tree/v1` source tree back from CAS and verify its Git tree SHA-1.
- */
-export async function readSourceTreeFromCas(
-  cas: ContentAddressedStore,
-  treeRef: string,
-  partition: CasPartition | 'any' = 'any',
-  fileModes?: Readonly<Record<string, GitSpecialFileMode>>,
-): Promise<{
-  readonly treeSha: string
-  readonly files: Readonly<Record<string, Uint8Array>>
-}> {
-  const hash = parseCasRef(treeRef)
-  const node = await cas.get(hash, partition)
-  if (node === null) throw new Error(`SOURCE_TREE_MISSING:${treeRef}`)
-  const decoded = decodeTreeNode(node.bytes)
-  const files: Record<string, Uint8Array> = {}
-  for (const [path, entryRef] of Object.entries(decoded.entries)) {
-    const blob = await readBlobDag(cas, parseCasRef(entryRef), partition)
-    if (blob === null) throw new Error(`SOURCE_BLOB_MISSING:${path}:${entryRef}`)
-    files[path] = blob
-  }
-  const treeSha = gitTreeHashFromFiles(files, fileModes)
-  return { treeSha, files }
 }

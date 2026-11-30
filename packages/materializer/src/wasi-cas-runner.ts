@@ -52,23 +52,24 @@ function concatChunks(a: Uint8Array, b: Uint8Array): Uint8Array {
  * Reference pure, deterministic `wasi-cas-v1` runner (`wasi_snapshot_preview1` over CAS VFS).
  *
  * Works identically in Node.js, Browsers, and Cloudflare Workers (zero `node:wasi` required):
- * - Mounts every named `drv.inputs` (`chronolog-tree/v1` or `chronolog-blob/v1`) read-only at `/inputs/<name>/...`
+ * - Mounts every named input (salted inputs opened by the evaluator) (`chronolog-tree/v1` or `chronolog-blob/v1`) read-only at `/inputs/<name>/...`
  * - Provides a deterministic writable `/out/` directory; on clean `proc_exit(0)`, packs `/out/...`
  *   into a canonical `chronolog-tree/v1` CAS node (or single `chronolog-blob/v1` if only `/out/output` exists).
  * - Strips ALL ambient non-determinism: `clock_time_get` returns 0, `random_get` traps,
- *   `environ_get` exposes ONLY canonical `CHRONOLOG_ARGS=<canonicalJson(drv.args)>`, zero host fs/network.
+ *   `environ_get` exposes ONLY canonical `CHRONOLOG_ARGS=<canonicalJson(drv.params)>`, zero host fs/network.
  */
 export function createWasiCasRunner(): WasiDerivationRunner {
   const compiledCache = new Map<string, WebAssembly.Module>()
 
   return async (
     drv: ChronologDerivationNode,
+    inputs: Readonly<Record<string, string>>,
     cas: ContentAddressedStore,
     partition: CasPartition,
   ): Promise<string> => {
-    const builderHash = parseCasRef(drv.builder)
+    const builderHash = parseCasRef(drv.fn)
     const builderNode = await cas.get(builderHash, partition)
-    if (builderNode === null) throw new Error(`WASI_BUILDER_MISSING:${drv.builder}`)
+    if (builderNode === null) throw new Error(`WASI_BUILDER_MISSING:${drv.fn}`)
 
     // Builder can be a raw .wasm blob OR a chronolog-pkg/v1 with `wasm.entry`
     let wasmHash = builderHash
@@ -77,7 +78,7 @@ export function createWasiCasRunner(): WasiDerivationRunner {
       const pkg = decodePackageNode(builderNode.bytes)
       const entryPath = pkg.wasm?.entry ?? pkg.exports['.']
       if (entryPath === undefined || pkg.files[entryPath] === undefined) {
-        throw new Error(`WASI_BUILDER_ENTRY_MISSING:${drv.builder}`)
+        throw new Error(`WASI_BUILDER_ENTRY_MISSING:${drv.fn}`)
       }
       wasmHash = parseCasRef(pkg.files[entryPath])
       wasmBytes = await readBlobDag(cas, wasmHash, partition)
@@ -89,7 +90,7 @@ export function createWasiCasRunner(): WasiDerivationRunner {
 
     // 1. Hydrate read-only virtual filesystem from drv.inputs
     const roFiles = new Map<string, Uint8Array>()
-    for (const [inputName, ref] of Object.entries(drv.inputs).sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [inputName, ref] of Object.entries(inputs).sort(([a], [b]) => a.localeCompare(b))) {
       const inputHash = parseCasRef(ref)
       const node = await cas.get(inputHash, partition)
       if (node === null) throw new Error(`WASI_INPUT_MISSING:${inputName}:${ref}`)
@@ -123,7 +124,7 @@ export function createWasiCasRunner(): WasiDerivationRunner {
     const memBox: { current: WebAssembly.Memory | null } = { current: null }
 
     const argsList = [utf8('chronolog-wasi-builder\0')]
-    const envList = [utf8(`CHRONOLOG_ARGS=${canonicalJson(drv.args as JsonValue)}\0`)]
+    const envList = [utf8(`CHRONOLOG_ARGS=${canonicalJson(drv.params as JsonValue)}\0`)]
 
     const memView = (): DataView => new DataView(memBox.current!.buffer)
     const memU8 = (): Uint8Array => new Uint8Array(memBox.current!.buffer)
