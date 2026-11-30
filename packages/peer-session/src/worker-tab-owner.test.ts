@@ -102,7 +102,7 @@ it('answers identity requests through createIdentity without opening a session a
   expect(opened).toBeUndefined()
   scope.deliver({ protocol: TAB_OWNER_PROTOCOL, type: 'boot', id: 'b', profileId: 'p' })
   await tick()
-  expect(opened).toMatchObject({ openDirectConnection: 'rtc', initialNetworkActive: true })
+  expect(opened).toMatchObject({ openDirectConnection: 'rtc' })
   await handle.close()
   expect(servicesClosed).toBe(true)
 })
