@@ -263,7 +263,7 @@ describe('Public & large-group scaling primitives', () => {
         publicKey: dave.identity.publicKey,
         wrapKey: dave.wrapKey.publicKey,
         ...(dave.pqWrapKey ? { pqWrapKey: dave.pqWrapKey.publicKey } : {}),
-        minEpoch: 0, // even when asking for history backfill, tree epochs are skipped cleanly!
+        minEpoch: 0, // explicit backfill includes epochs the admitter can open
       })
       expect((await admitDave.materialized()).outcome).toBe('accepted')
       expect(sAdmin.currentEpoch()).toBe(3)
@@ -288,7 +288,7 @@ describe('Public & large-group scaling primitives', () => {
       expect((sDave.topic('kv') as Record<string, unknown>).fresh).toBe('epoch3-tree')
       expect((sCarol.topic('kv') as Record<string, unknown>).ep1).toBeUndefined() // forward-only!
 
-      // Explicit backfillMissingEpochBoxes({ minEpoch: 0 }) on a log with tree epochs skips tree epochs cleanly
+      // Explicit backfillMissingEpochBoxes({ minEpoch: 0 }) fills missing boxes, including tree epochs
       await expect(sAdmin.backfillMissingEpochBoxes({ minEpoch: 0 })).resolves.toBeGreaterThanOrEqual(1)
     } finally {
       await sAdmin.close()

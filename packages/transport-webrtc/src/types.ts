@@ -122,6 +122,20 @@ export interface PeerMediaController {
   getTransceivers(): readonly unknown[]
   onTrack(listener: (event: PeerTrackEvent) => void): () => void
   restartIce(): Promise<void>
+  /**
+   * Called when an in-band renegotiation made no progress for `RENEGOTIATION_STALL_MS` and was
+   * given up (a pending offer is rolled back to `stable`). Retry by renegotiating again, for
+   * example `restartIce()` or re-adding the track.
+   */
+  onNegotiationFailed(listener: (event: PeerNegotiationFailure) => void): () => void
+}
+
+export interface PeerNegotiationFailure {
+  readonly reason: 'stalled'
+  /** Signaling state the negotiation was stuck in when it was given up. */
+  readonly signalingState: string
+  /** Negotiations given up on this connection so far, this one included. */
+  readonly failures: number
 }
 
 export interface PeerStreamsController {

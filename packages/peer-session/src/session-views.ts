@@ -154,7 +154,7 @@ export async function routeNamed(
     : { [key]: verb, input: normalizeJsonValue(input) }
   const sep = name.includes('.') ? name.indexOf('.') : name.indexOf(':')
   if (sep > 0 && Object.hasOwn(topics, name.slice(0, sep))) return { topic: name.slice(0, sep), body: wrap(name.slice(sep + 1)) }
-  const appTopics = Object.keys(topics).filter(isApplicationTopic)
+  const appTopics = Object.keys(topics).filter(t => isApplicationTopic(t) && (topics[t] as { readonly module?: unknown } | undefined)?.module !== 'chronolog/source')
   if (appTopics.length !== 1) return null
   const topic = appTopics[0]!
   const described = await describe()

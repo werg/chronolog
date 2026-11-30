@@ -48,6 +48,7 @@ import { hpkeOpenEpochKey, hpkeSealEpochKey, type EpochKeyBox, type KeysPolicy }
 import { DEFAULT_KEY_GROUP, KEYS_REGISTRY, KeyStore, keyGroupSlot, TREE_SEED_GROUP } from './key-store.js'
 import { keyedMapEntries, keyedMapGet, keyedMapKeys } from './keyed-map.js'
 import { unsealRecipientBox } from './sealed-boxes.js'
+import { CAS_GRANT_MIN_HOLDERS, INLINE_LOCKBOX_BYTES, readLockboxFromSet, resolveGrantedBox, writeLockboxGrant, writeLockboxSet } from './lockbox-set.js'
 import type { FactStore } from './fact-store.js'
 import type { ApplicationOperation, ApplicationSubmission } from './operation.js'
 import type {
@@ -57,6 +58,7 @@ import type {
   KeyGroupEpoch,
   KeyGroupState,
   KeysTopicState,
+  LocalPendingOp,
   MemberRecord,
   SealedRecipientBox,
 } from './session-model.js'
@@ -458,10 +460,23 @@ export class KeyGroups {
   /** Pending records last found current, by the `$keys`/`$reducers` state they were checked against. */
   readonly #rewrapCurrent = new WeakMap<object, { readonly state: string; readonly envelope: string }>()
 
+  /**
+   * True when `pending`'s current envelope is sealed under the on-log key of its epoch (that epoch
+   * has materialized with this commitment). Only such an envelope settles on delivery: one sealed
+   * under a key that lost a concurrent rotation stays pending, to be rewrapped.
+   */
+  sealedUnderOnLogKey(pending: Readonly<LocalPendingOp>): boolean {
+    const kernel = this.#o.kernel()
+    const group = this.#o.facts.envelopeGroup(pending.currentEnvelopeDigest) ?? this.topicGroup(pending.core.updates[0]?.topic ?? '', kernel)
+    return this.#onLogCommitment(group, pending.currentEpoch, kernel) === pending.currentCommitment
+  }
+
   async rewrapPendingLocalOps(kernel: TopicKernel): Promise<boolean> {
     if (!this.#o.privateLog || this.#o.blindHostMode) return false
     if (!this.#o.isWriter(this.#self)) return false
     let rewrapped = false
+    // Delivered own ops (`noteDelivered`) found behind the newest epoch settle instead of rewrapping.
+    const settled: string[] = []
     const newest = new Map<string, { readonly epoch: number; readonly key: Uint8Array; readonly commitment: string } | null>()
     // A pending op found current against this `$keys` / `$reducers` state (with its key held) stays
     // current until either changes: it is not examined again on every pass.
@@ -489,6 +504,12 @@ export class KeyGroups {
         pending.currentCommitment === newestCommitment ||
         this.#onLogCommitment(group, pending.currentEpoch, kernel) === pending.currentCommitment
       )) { this.#rewrapCurrent.set(pending, checkSig); continue }
+      // A host or peer stored it: it cannot be recalled, so a new envelope would hide nothing. One
+      // sealed under a key that lost a concurrent rotation is rewrapped (readers cannot open it).
+      if (this.#o.facts.isDelivered(pending.currentEnvelopeDigest) && this.#onLogCommitment(group, pending.currentEpoch, kernel) === pending.currentCommitment) {
+        settled.push(opId)
+        continue
+      }
       const env = await this.encryptOperationEnvelope({
         epochKey: newestKey,
         epoch: newestEpoch,
@@ -508,6 +529,7 @@ export class KeyGroups {
       })
       rewrapped = true
     }
+    if (settled.length > 0) await this.#o.facts.dropSettled(settled)
     return rewrapped
   }
 
@@ -580,7 +602,7 @@ export class KeyGroups {
           }
         }
       }
-      const box = keyedMapGet(entry.boxes, this.#self)
+      const box = await this.#epochBox(entry, this.#self)
       if (box === undefined) continue
       if (await this.#openLockbox(slot, scope, entry.epoch, commitment, box)) unlockedAny = true
     }
@@ -630,9 +652,41 @@ export class KeyGroups {
     return unlockedAny
   }
 
+  /**
+   * `grantGroupBoxes` fields for a `$keys` grant. In a large group (latest epoch held by at least
+   * CAS_GRANT_MIN_HOLDERS members) the boxes go to a public-CAS grant node (`epochBoxesRef`), so
+   * the public `$keys` state keeps a small `{ ref }` per granted epoch instead of a ~2.4 KB box
+   * and stays far below the topic-state limit; smaller groups grant inline.
+   */
+  async #grantBoxes(member: string, epochBoxes: Record<string, EpochKeyBox>, group: string = DEFAULT_KEY_GROUP): Promise<Record<string, JsonValue>> {
+    if (latestEpochHolders(this.keysState().groups[group]).length < CAS_GRANT_MIN_HOLDERS &&
+        JSON.stringify(epochBoxes).length <= INLINE_LOCKBOX_BYTES) return { epochBoxes: epochBoxes as unknown as JsonValue }
+    return { epochBoxesRef: await writeLockboxGrant(member, epochBoxes, (bytes, links) => this.#o.cas.put(bytes, links, 'public')) }
+  }
+
+  /** A `$keys` epoch's box for `publicKey`: inline, behind a grant `{ ref }`, or in the epoch's lockbox set. */
+  async #epochBox(entry: KeyGroupEpoch, publicKey: string): Promise<EpochKeyBox | undefined> {
+    const value = keyedMapGet(entry.boxes, publicKey) as unknown
+    if (value === undefined) return this.#setBox(entry, publicKey)
+    const found = await resolveGrantedBox(value, entry.epoch, async h => (await this.#o.cas.get(h, 'public'))?.bytes ?? null)
+    if ('missing' in found) { this.#missingTreeCasHashes.add(found.missing); return undefined }
+    return found.box ?? undefined
+  }
+
+  /**
+   * `publicKey`'s box in an epoch's CAS lockbox set (`boxesRef`), when it holds the epoch. A
+   * missing node is recorded for `missingTreeHashes()` (pulled like TreeKEM nodes).
+   */
+  async #setBox(entry: KeyGroupEpoch, publicKey: string): Promise<EpochKeyBox | undefined> {
+    if (typeof entry.boxesRef !== 'string' || !(entry.activeMembers ?? []).includes(publicKey)) return undefined
+    const found = await readLockboxFromSet(entry.boxesRef, publicKey, async h => (await this.#o.cas.get(h, 'public'))?.bytes ?? null)
+    if ('missing' in found) { this.#missingTreeCasHashes.add(found.missing); return undefined }
+    return found.box ?? undefined
+  }
+
   // ---- grants & rotation ----
 
-  /** Boxes sealing every held flat epoch `>= minEpoch` of a group to `member` (tree epochs and already-held epochs are skipped). */
+  /** Boxes sealing every held epoch `>= minEpoch` of a group to `member` (already-held epochs are skipped). */
   async sealHeldEpochs(group: string, registry: string, member: GroupMemberKeys, minEpoch: number): Promise<Record<string, EpochKeyBox>> {
     const state = this.keyGroupState(group, registry)
     const out: Record<string, EpochKeyBox> = {}
@@ -640,8 +694,8 @@ export class KeyGroups {
     const minSuite = this.#groupMinSuite(group, registry)
     for (let ep = Math.max(0, minEpoch); ep <= state.currentEpoch; ep++) {
       const entry = state.epochs[String(ep)]
-      if (entry === undefined || isTreeEpochEntry(entry)) continue
-      if (keyedMapGet(entry.boxes, member.publicKey) !== undefined) continue
+      if (entry === undefined) continue
+      if (keyedMapGet(entry.boxes, member.publicKey) !== undefined || entry.activeMembers?.includes(member.publicKey) === true) continue
       const key = this.groupKey(group, ep, undefined, registry)
       if (key === undefined) continue
       check(HASH.test(entry.scopeLogId), 'GROUP_EPOCH_SCOPE_INVALID')
@@ -786,6 +840,12 @@ export class KeyGroups {
       }
     }
     const epochSuite = flatRequestedSuite ?? flatEpochSuite(policy.minSuite, boxCount > 0 && allPq)
+    // A large recipient set moves to a public-CAS lockbox set the op names (`boxesRef`), so the
+    // rotation op stays far below MAX_CONTROL_OP_BYTES for any group size.
+    const inline = JSON.stringify(boxes).length <= INLINE_LOCKBOX_BYTES
+    const boxesField: Record<string, JsonValue> = inline
+      ? { boxes: boxes as unknown as JsonValue }
+      : { boxesRef: await writeLockboxSet(nextEpoch, boxes, (bytes, links) => this.#o.cas.put(bytes, links, 'public')) }
     return {
       epoch: nextEpoch,
       update: header({
@@ -793,7 +853,7 @@ export class KeyGroups {
         suite: epochSuite,
         keyCommitment: epochKeyCommitment(key),
         mailboxVerifyKey: mailboxVerifyKey(key),
-        boxes: boxes as unknown as JsonValue,
+        ...boxesField,
       }),
     }
   }
@@ -825,11 +885,10 @@ export class KeyGroups {
         : (typeof effective === 'number' ? effective : 0)
       const epochBoxes = await this.sealHeldEpochs(DEFAULT_KEY_GROUP, KEYS_REGISTRY, target, startEpoch)
       if (Object.keys(epochBoxes).length > 0) {
-        updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', member: target.publicKey, epochBoxes: epochBoxes as unknown as JsonValue } })
+        updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', member: target.publicKey, ...await this.#grantBoxes(target.publicKey, epochBoxes) } })
       }
     }
-    // Join via O(log N) tree rotation when the group uses TreeKEM, its latest epoch is already a
-    // tree epoch (flat grants are forbidden on tree epochs), or the roster crossed `autoTreeThreshold`.
+    // Join the tree when the group uses TreeKEM or crosses its promotion threshold.
     // For forward-only joins (`'none'`), an administrator rotates into a fresh epoch so the newcomer
     // can immediately read and write new operations without receiving any historical epoch keys.
     const latest = group.epochs[String(group.currentEpoch)]
@@ -886,7 +945,7 @@ export class KeyGroups {
       const epochBoxes: Record<string, EpochKeyBox> = {}
       for (let ep = minEp; ep <= group.currentEpoch; ep++) {
         const epEntry = group.epochs?.[String(ep)]
-        if (epEntry === undefined || isTreeEpochEntry(epEntry)) continue
+        if (epEntry === undefined) continue
         const epKey = this.groupKey(DEFAULT_KEY_GROUP, ep)
         if (epKey === undefined) continue
         if (keyedMapGet(epEntry.boxes, member.publicKey) !== undefined) continue
@@ -899,7 +958,7 @@ export class KeyGroups {
       await this.#o.submit({
         visibility: 'public',
         awaitMaterialized: true,
-        updates: [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: member.publicKey, epochBoxes: epochBoxes as unknown as JsonValue } }],
+        updates: [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: member.publicKey, ...await this.#grantBoxes(member.publicKey, epochBoxes) } }],
       })
       sealedMembers++
     }
@@ -1227,7 +1286,7 @@ export class KeyGroups {
       }
       const updates: TopicUpdate[] = []
       if (Object.keys(epochBoxes).length > 0) {
-        updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: memberPublicKey, epochBoxes: epochBoxes as unknown as JsonValue } })
+        updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: memberPublicKey, ...await this.#grantBoxes(memberPublicKey, epochBoxes, group) } })
       }
       const latestIsTree = isTreeEpochEntry(state.epochs[String(state.currentEpoch)])
       const holders = latestEpochHolders(state)

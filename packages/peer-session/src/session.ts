@@ -61,6 +61,11 @@ import { DEFAULT_KEY_GROUP } from './key-store.js'
 import type { KeysPolicy } from './genesis.js'
 import { decodeFactHeads, FACT_HEADS_KEY, FactStore } from './fact-store.js'
 import { FACT_PACK_OPS, FACT_PACKS_KEY } from './fact-packs.js'
+
+/** `autoGc` default: CAS bytes written between automatic collections. */
+const AUTO_GC_BYTES = 32 * 1024 * 1024
+/** Delivered envelope digests `settleDelivered` notes before it settles them in one write. */
+const SETTLE_BATCH = 4096
 import { prewarmReducerSignatures } from './signature-prewarm.js'
 import { KeyGroups, opFields, type EffectiveKeysPolicy } from './key-groups.js'
 import { keyedMapGet } from './keyed-map.js'
@@ -176,6 +181,14 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
    * Local only; never changes state or digests.
    */
   readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number; readonly pack?: number }
+  /**
+   * Automatic local CAS garbage collection (default on): once the CAS has written `afterBytes`
+   * (default 32 MiB, or the live node count x 4 KiB when larger) since the last collection, the
+   * session runs `collectGarbage()` right after persisting its local cache, so superseded state
+   * pages (every op writes new SQLite pages) do not pile up in the store between explicit
+   * collections. `false` leaves collection to the caller.
+   */
+  readonly autoGc?: false | { readonly afterBytes?: number }
   /** Optional read-only untrusted HTTP CAS mirror URLs (GET <mirror>/cas/sha256-<hex>). */
   readonly casMirrors?: readonly string[]
   readonly release: () => void | Promise<void>
@@ -220,6 +233,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   readonly #blindHostMode: boolean
   readonly #snapshotBootstrap: boolean
   readonly #sandboxOptions: QuickJsSandboxOptions
+  /** Automatic CAS GC (`autoGc`): bytes written that trigger a collection, or null when off. */
+  readonly #autoGcBytes: number | null
+  /** `cas.bytesWritten` at the last collection, and the live node count it kept. */
+  #gcMark = { written: 0, kept: 0 }
 
   readonly #replayCheckpoint: ReplayCheckpointCompiler
   readonly #facts: FactStore
@@ -280,6 +297,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     this.#release = options.release
     this.#blindHostMode = options.blindHostMode ?? false
     this.#snapshotBootstrap = options.snapshotBootstrap ?? true
+    this.#autoGcBytes = options.autoGc === false ? null : Math.max(1, options.autoGc?.afterBytes ?? AUTO_GC_BYTES)
+    if (this.#autoGcBytes !== null) cas.trackRecentWrites()
     this.#visibilityCleanup = onPageHidden(() => { void this.flushMaterializedCache().catch(() => undefined) })
     const sandboxOptions: QuickJsSandboxOptions = {
       ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
@@ -1092,6 +1111,34 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     await this.#facts.storeUnpacked()
     await this.#snapshots.persistLocal(this.#lastLocalRevision.digest)
     await this.#packFolded()
+    await this.#autoCollect()
+  }
+
+  /**
+   * `autoGc`: collect once the CAS wrote more than the threshold (or the live set's size at the
+   * last collection, at 4 KiB a node) since the last one, so the store holds O(live state) CAS
+   * whatever the op count. Runs inside `#serial` right after the cache persisted, so the persisted
+   * cache names exactly the state the GC roots keep.
+   */
+  async #autoCollect(): Promise<void> {
+    if (this.#autoGcBytes === null || this.#closed) return
+    const since = this.cas.bytesWritten - this.#gcMark.written
+    if (since < Math.max(this.#autoGcBytes, this.#gcMark.kept * 4096)) return
+    // Nodes written since the last collection are spared (pulled dependencies of a pending op, a
+    // package or key tree an op is about to name): they are collected next time if still unused.
+    try { await this.#collectNow({ spareRecent: true }) } catch { /* best effort: an explicit collection may be running */ }
+  }
+
+  async #collectNow(options: { readonly spareRecent?: boolean } = {}): Promise<{ readonly kept: number; readonly deleted: number }> {
+    const roots = new Set<string>([...standardModuleHashes(), ...this.#facts.packHashes])
+    for (const root of this.#kernels.gcRoots()) roots.add(root)
+    for (const base of [this.#snapshots.replayBase, this.#controlSnapshots.replayBase]) {
+      if (base !== null) { roots.add(parseCasRef(base.drvRef)); roots.add(parseCasRef(base.outputRef)) }
+    }
+    const written = this.cas.bytesWritten
+    const result = await this.cas.collectGarbage(roots, options)
+    this.#gcMark = { written, kept: result.kept }
+    return result
   }
 
   /** False while packed ops are inputs again (`#rematerializeNow`): packing waits. */
@@ -1119,10 +1166,32 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   // ---- observers ----
 
+  #emittingStatus = false
+  #statusAgain = false
+
+  /**
+   * Hand every status listener the current status. Re-entry safe: a listener that changes the
+   * status synchronously (`setStatusExtension`) does not start a nested notice, which would hand
+   * the listeners after it the newer status and then the older outer one. It marks the running
+   * notice stale instead, and the notice runs again with a fresh status, so the last status every
+   * listener received is the latest. Passes are capped, so a listener that changes the status on
+   * every notice cannot loop forever.
+   */
   #emitStatus(): void {
-    const snap = this.status
-    for (const listener of this.#statusListeners) {
-      try { listener(snap) } catch { /* isolate observer */ }
+    if (this.#emittingStatus) { this.#statusAgain = true; return }
+    this.#emittingStatus = true
+    try {
+      for (let pass = 0; pass < 32; pass++) {
+        this.#statusAgain = false
+        const snap = this.status
+        for (const listener of [...this.#statusListeners]) {
+          try { listener(snap) } catch { /* isolate observer */ }
+        }
+        if (!this.#statusAgain) break
+      }
+    } finally {
+      this.#emittingStatus = false
+      this.#statusAgain = false
     }
   }
 
@@ -2068,6 +2137,27 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   /**
+   * Settle own encrypted ops whose current envelope a host or peer has stored (`delivered`, by
+   * envelope digest, e.g. sync-v3 `HttpSyncReconcileResult.delivered`): their `local-pending`
+   * records go, so a later key rotation does not rewrap them. A blind host never signs retention
+   * receipts, so without this an op that only ever reached the host would be rewrapped, and pushed
+   * again, on every rotation. An envelope sealed under a key that lost a concurrent rotation stays
+   * pending (it is rewrapped as before). Noting costs no write and never waits for the session's
+   * queue: the records are dropped by the next rotation's rewrap pass, or in bulk once
+   * `SETTLE_BATCH` digests are noted. Noted digests live in RAM, so after a restart an unsettled op
+   * is rewrapped once more. Resolves with how many digests are noted and not yet settled.
+   */
+  settleDelivered(delivered: Iterable<string>): Promise<number> {
+    if (!this.genesis.privateLog) return Promise.resolve(0)
+    const noted = this.#facts.noteDelivered(delivered)
+    if (noted < SETTLE_BATCH) return Promise.resolve(noted)
+    return this.#serial(async () => {
+      await this.#facts.settleDelivered(pending => !this.#keyGroups.sealedUnderOnLogKey(pending))
+      return 0
+    })
+  }
+
+  /**
    * Return `opId`s authored by `authorPublicKey` that this replica holds durably
    * (public ops and/or encrypted envelopes) and has not yet signed its own retention receipt for.
    * Used after P2P sync reconciliation to attest operations received out-of-band (e.g. host mailbox)
@@ -2098,6 +2188,16 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   /** Reconciliation id set for a sync-v3 scope (live view; do not mutate). */
   factIds(scope: FactScope): FactIdSet {
     return this.#facts.ids(scope)
+  }
+
+  /**
+   * Fact ids of `scope` an adopted snapshot that has not settled yet covers and this replica does
+   * not hold (private scope: envelope digests; public scope: none). Sync links count them as held.
+   */
+  snapshotCoveredFactIds(scope: FactScope): readonly string[] {
+    if (scope !== 'private') return []
+    const held = this.#facts.ids('private')
+    return this.#snapshots.coveredEnvelopeDigests.filter(id => !held.has(id))
   }
 
   /** Raw facts for the given ids of one scope (unknown ids are skipped). */
@@ -2261,12 +2361,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     await this.#flushPendingMaterialization()
     return this.#serial(async () => {
       if (this.#materializeDirty) await this.#rematerialize()
-      const roots = new Set<string>(standardModuleHashes())
-      for (const root of this.#kernels.gcRoots()) roots.add(root)
-      for (const base of [this.#snapshots.replayBase, this.#controlSnapshots.replayBase]) {
-        if (base !== null) { roots.add(parseCasRef(base.drvRef)); roots.add(parseCasRef(base.outputRef)) }
-      }
-      return this.cas.collectGarbage(roots)
+      return this.#collectNow()
     })
   }
 

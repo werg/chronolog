@@ -159,6 +159,57 @@ count the calls. Three host-side reductions:
 - **Counters exported.** `perfCounters()` / `resetPerfCounters()` are exported from
   `@chronolog/peer-session` for hosts to emit (read them in the session's Worker).
 
+## Bounded rollback state and snapshot size
+
+A long-lived replica used to export far more than a restarted one: `exportMaterializedSnapshot`
+shipped the CAS closure of `kernel.gcRoots()`, which includes every retained rollback snapshot
+(one per 16 suffix ops), each pinning the SQLite pages of a superseded state. Now:
+
+- **Bundles carry the state alone** (`TopicKernel.exportRoots()`: current topics, the committed
+  idempotency root, `$reducers` code). A long-lived replica's bundle is byte-for-byte the size of a
+  restarted one's. What still grows with history is the covered-op lists (op ids, envelope
+  digests, idempotency keys: about 0.2 KB per op).
+- **Rollback snapshots are O(log suffix)**: dense within 128 ops of the tip, then thinned with a
+  spacing that doubles with the distance (kept positions are archive positions, so the set only
+  shrinks). Fold checkpoints keep the newest two and thin older ones exponentially. A late op
+  older than a dropped point rewinds to an earlier one (or replays everything): slower, never
+  different.
+- **Automatic CAS GC** (`autoGc`, default on): after 32 MiB of CAS writes (or the live node
+  count x 4 KiB when larger) the session collects right after persisting its cache, sparing
+  nodes written since the previous collection (dependencies pulled for a pending op). GC also
+  keeps the idempotency buckets the seen set will not store again; before, an explicit
+  `collectGarbage()` could delete them and later bundles and caches missed them.
+
+Measured (Node 22, private log, SQL reducer; scratch harnesses mirroring Tendriller's scale run):
+
+| scenario | before | after |
+|---|---|---|
+| 4 authors interleaved, FTS5 notes, 5,000 ops: bundle (restart: 5.20 MB) | 7.59 MB (9.67 MB at 4,000) | 5.20 MB |
+| 1 author, 50-key kv, 3,000 ops: bundle (restart: 0.69 MB) | 1.27 MB | 0.69 MB |
+| same FTS5 run, store before an explicit GC, 1k / 3k / 5k ops | 104 / 125 / 137 MB | 72 / 54 / 62 MB (auto GC) |
+| kernel, 3,000-op unfolded suffix: retained rollback states | 188 | 26 (test bound 40) |
+| kernel, 3,000 folded ops, checkpoint every 64: kept checkpoints | 45 | 6 (test bound 15) |
+
+## Large key groups (`bench/members.bench.ts`)
+
+One administrator admits hybrid-PQ members (X-Wing lockboxes, ~2.46 KB each) up to each count
+and removes one (a default-group rotation). Before, the rotation carried every lockbox inline and
+each grant stored its box in `$keys`, so rotations passed `MAX_CONTROL_OP_BYTES` above ~105
+members and `$keys` hit the 4 MiB topic-state limit (`limit:max_topic_state_bytes`) before 1,000
+members. Now rotations name a CAS lockbox set and grants a CAS grant node (CRDT contract,
+"Control-op size and CAS lockboxes"). Node 22, load average ~14 throughout (times noisy):
+
+| members | admit op (before → after) | removal op (before → after) | removal ms (before → after) | rotation CAS | `$keys` JSON after |
+|---|---|---|---|---|---|
+| 100 | 5,417 → 3,098 B | 246,764 → 640 B | 341 → 761 | 261 KB | 28 KB |
+| 250 | 7,815 → 3,098 B | 616,064 (over bound) → 640 B | 909 → 2,084 | 672 KB | 93 KB |
+| 500 | 10,213 → 3,098 B | 1,231,565 (over bound, rejected) → 640 B | 1,641 → 3,721 | 1.30 MB | 244 KB |
+| 1,000 | admission rejected before 1,000 → 3,098 B | n/a → 640 B | n/a → 14,822 | 2.54 MB | 620 KB |
+
+The admit op no longer grows with the number of retained epochs (one grant node per admission).
+Mean admitMember time grew with N in both runs (8/24/58 ms before at 100/250/500; 21/47/77/158 ms
+after at 100/250/500/1,000).
+
 ## Kernel lifetime
 
 `TopicKernel.dispose()` releases the kernel's QuickJS runtimes, snapshots, logs and caches; it is
@@ -407,7 +458,13 @@ resources; each session's collector still starts from its own retained roots.
 
 A store without a sealed local cache (a never-opened device) skips all of this: it reads the
 log's few keys and nothing else (`session.open.cold` counts it, `session.open.warm` the probe).
-CAS read-ahead stops at half the cache (entries or bytes), so it never evicts. Cold first visit,
+A demand-page fault reads ahead the faulted node's descendants and, for an SQLite page, its
+siblings (the Merkle parent's links): at most 512 nodes and half the cache per fault, evicting
+colder entries. While an invocation runs, the nodes it faulted in are retained (`retainReads`, up
+to the cache's byte capacity), so a full-table query whose pages exceed the LRU cache still
+completes; first faults are free and only re-faults of a node already loaded count against the
+invocation's 256-fault bound. Attempts never share fuel, so the outcome is the same on every
+replica however many restarts it took. Cold first visit,
 `bench/coldmerge.bench.ts` (fresh device of the only, PQ member merging a notes page; median of 7,
 `bench/results/coldmerge-*.json`): merge 226/545 ms (80/200 notes, private, memory) at 1966d8c
 against 229–254/571–603 ms now across runs, and 234/543 → 231/494 ms for the public page-worker

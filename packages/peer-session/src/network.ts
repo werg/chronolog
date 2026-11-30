@@ -14,6 +14,7 @@ import { createNetworkContent, type ContentWireMessage } from './network-content
 import { ApplicationSecureChannel, type ApplicationChannelHello } from './secure-channel.js'
 import type { SignalRoute, SignalReceiveDiagnostics } from '@chronolog/signals'
 import { APPLICATION_NETWORK_LIMITS, ApplicationMessageWire, interruptible as interruptibleWait } from './network-wire.js'
+import { RtcSignalInbox, type RtcSignalInboxDiagnostics } from './rtc-signal-inbox.js'
 
 export interface PeerLinkTransportCapabilities {
   readonly session?: WebRtcSession
@@ -36,6 +37,8 @@ export interface ApplicationPeerLiveDiagnostics {
 export interface ApplicationPeerLinkStats extends Partial<ApplicationPeerLiveDiagnostics> {
   readonly sentBytes: number
   readonly receivedBytes: number
+  /** In-band WebRTC signal delivery (absent on links without in-band signaling). */
+  readonly rtcSignals?: RtcSignalInboxDiagnostics
 }
 
 export interface ApplicationPeerLink {
@@ -56,6 +59,7 @@ export interface ApplicationPeerDiagnostics extends Partial<ApplicationPeerLiveD
   readonly kind: 'unknown'
   readonly sentReliableBytes: number
   readonly receivedReliableBytes: number
+  readonly rtcSignals?: RtcSignalInboxDiagnostics
 }
 
 const tracked = new WeakMap<ApplicationSession, Map<string, () => ApplicationPeerDiagnostics>>()
@@ -92,6 +96,7 @@ const unavailableMedia: PeerMediaController = Object.freeze({
   getTransceivers() { return [] },
   onTrack() { return () => {} },
   async restartIce() { throw new Error('WEBRTC_MEDIA_UNAVAILABLE') },
+  onNegotiationFailed() { return () => {} },
 })
 
 const unavailableStreams: PeerStreamsController = Object.freeze({
@@ -179,14 +184,17 @@ export async function connectApplicationPeer(session: ApplicationSession, option
   let signalRoute: SignalRoute | undefined
   let contentLink: ReturnType<typeof createNetworkContent> | undefined
   let inBandRtc: InBandSignalingHandle | undefined
+  let rtcInbox: RtcSignalInbox | undefined
   let createdLink: ApplicationPeerLink | undefined
   let sentLiveBytes = 0, receivedLiveBytes = 0
-  const liveDiagnostics = (): Partial<ApplicationPeerLiveDiagnostics> =>
-    signalRoute === undefined ? {} : { sentLiveBytes, receivedLiveBytes, signalRejections: signalRoute.diagnostics }
+  const liveDiagnostics = (): Partial<ApplicationPeerLiveDiagnostics> & { readonly rtcSignals?: RtcSignalInboxDiagnostics } => ({
+    ...(signalRoute === undefined ? {} : { sentLiveBytes, receivedLiveBytes, signalRejections: signalRoute.diagnostics }),
+    ...(rtcInbox === undefined ? {} : { rtcSignals: rtcInbox.diagnostics }),
+  })
 
   const close = (): Promise<void> => stopping ??= (async () => {
     lifetime.abort(new Error('PEER_CLOSED'))
-    stopFacts?.(); signalRoute?.close(); contentLink?.close(); inBandRtc?.close(); secure.clear()
+    stopFacts?.(); signalRoute?.close(); contentLink?.close(); rtcInbox?.close(); inBandRtc?.close(); secure.clear()
     if (authenticated) {
       authenticated = false
       tracked.get(session)?.delete(connectionId)
@@ -294,6 +302,16 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       inBandRtc = options.connection.attachInBandSignaling({ peerId, polite, send: sendRtc })
     }
     const transportKind: 'direct' | 'relay' = rtcSession !== undefined || typeof options.connection.attachInBandSignaling === 'function' ? 'direct' : 'relay'
+    // The peer may renegotiate as soon as the channel is up, before this side has verified it as a
+    // member: its signals wait in the inbox (bounded, short TTL) and are delivered in order once
+    // `verifyMember` passes. They are read off the wire ahead of sync work (see the receive pump).
+    if (inBandRtc !== undefined) {
+      const handle = inBandRtc
+      rtcInbox = new RtcSignalInbox({
+        allowed: () => session.isMember(peerId) && session.isReader(peerId),
+        deliver: message => { void handle.receive(message).catch(() => undefined) },
+      })
+    }
 
     if (secure.connection.live !== undefined && session.isReader(peerId)) {
       const live = secure.connection.live
@@ -353,6 +371,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       check(session.isMember(peerId), 'PEER_MEMBER_REQUIRED')
       memberVerified = true
       markMember()
+      rtcInbox?.open()
     }
 
     // ---- outgoing facts (batched, size-bounded) ----
@@ -549,11 +568,43 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       markReady()
     }
     let contentTail: Promise<void> = Promise.resolve()
+    // ---- receive pump: signals take their own path, everything else queues for the processor ----
+    // The processor awaits sync work (merges, exports, snapshot imports). WebRTC signals must not
+    // wait behind it, so the pump reads the wire, hands `rtc` messages to the inbox at once, and
+    // queues the rest (bounded: a full queue pauses reading, which keeps the wire's backpressure).
+    const INBOUND_QUEUE = 32
+    const inbound: Message[] = []
+    let inboundEnded = false
+    let wakeProcessor: (() => void) | undefined, wakePump: (() => void) | undefined
+    const wakeAll = (): void => { wakeProcessor?.(); wakeProcessor = undefined; wakePump?.(); wakePump = undefined }
+    signal.addEventListener('abort', wakeAll, { once: true })
     void (async () => {
       try {
         while (!signal.aborted) {
           const incoming = await iterator.next(); if (incoming.done) break
           const message = incoming.value as Message
+          if (typeof message === 'object' && message !== null && message.kind === 'rtc') {
+            rtcInbox?.push(message.message)
+            continue
+          }
+          while (inbound.length >= INBOUND_QUEUE && !signal.aborted) await new Promise<void>(resolve => { wakePump = resolve })
+          if (signal.aborted) break
+          inbound.push(message)
+          wakeProcessor?.(); wakeProcessor = undefined
+        }
+      } catch (error) { lifetime.abort(error) }
+      finally { inboundEnded = true; wakeAll() }
+    })()
+    void (async () => {
+      try {
+        while (!signal.aborted) {
+          if (inbound.length === 0) {
+            if (inboundEnded) break
+            await new Promise<void>(resolve => { wakeProcessor = resolve })
+            continue
+          }
+          const message = inbound.shift()!
+          wakePump?.(); wakePump = undefined
           if (memberVerified) check(session.isMember(peerId), 'PEER_REVOKED')
           switch (message.kind) {
             case 'recon': {
@@ -630,11 +681,6 @@ export async function connectApplicationPeer(session: ApplicationSession, option
               else contentTail = contentTail.then(() => memberReady).then(() => contentLink!.handle(content)).catch(() => undefined)
               break
             }
-            case 'rtc':
-              if (memberVerified && inBandRtc !== undefined && session.isReader(peerId)) {
-                void inBandRtc.receive(message.message).catch(() => undefined)
-              }
-              break
             case 'snapshot-want': {
               check(typeof message.requestId === 'string' && message.requestId.length <= 64, 'PEER_REQUEST_INVALID')
               let bytes: Uint8Array | null = null

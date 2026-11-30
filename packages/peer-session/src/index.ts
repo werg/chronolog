@@ -49,6 +49,7 @@ export * from '@chronolog/authority'
  */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 export { keyedMapEntries, keyedMapGet, keyedMapKeys, type KeyedMap } from './keyed-map.js'
+export { CAS_GRANT_MIN_HOLDERS, INLINE_LOCKBOX_BYTES, LOCKBOX_BUCKET_FORMAT, LOCKBOX_GRANT_FORMAT, LOCKBOX_SET_FORMAT, readLockboxFromSet, resolveGrantedBox, writeLockboxGrant, writeLockboxSet } from './lockbox-set.js'
 export {
   bytesToHex,
   hexToBytes,
@@ -72,6 +73,7 @@ export {
   DEFAULT_RUNTIME_MANIFEST,
   DEFAULT_GENESIS_LIMITS,
   FUEL_POLICY_VERSION,
+  MAX_CONTROL_OP_BYTES,
 } from '@chronolog/protocol'
 export type {
   EventPayload,
@@ -103,7 +105,7 @@ export * from './ergonomics.js'
 export * from './guarded-tx.js'
 export type * from './content.js'
 export { createApplicationBackend } from './application-backend.js'
-export { connectHttpSync, httpSyncFactId, HTTP_SYNC_SOURCE, type HttpSyncLink, type HttpSyncLinkOptions, type HttpSyncLinkResult } from './http-sync-link.js'
+export { connectHttpSync, httpSyncFactId, HTTP_SYNC_SOURCE, stageHttpSyncFacts, type HttpSyncLink, type HttpSyncLinkOptions, type HttpSyncLinkResult } from './http-sync-link.js'
 export { createApplicationOwner } from './session-owner.js'
 export type * from './owner-types.js'
 export {
@@ -150,12 +152,30 @@ export {
   parseCasRef,
   tryParseCasRef,
   computeBlobDagHash,
+  sha1Bytes,
+  sha1Hex,
+  gitBlobHash,
+  gitBlobHashBytes,
+  gitTreeHashFromFiles,
+  encodeGitCommitPayload,
+  computeGitCommitSha1,
+  putSourceTreeToCas,
+  readSourceTreeFromCas,
   type BytesStore,
   type CasPartition,
   type PutPackageInput,
   type ChronologPackageNode,
   type ChronologTreeNode,
   type ChronologDerivationNode,
+  type GitFileMode,
+  type GitSpecialFileMode,
+  type GitIdentity,
+  type SourceFileEntry,
+  type SourceCommitRecord,
+  type SourcePublishedProvenance,
+  type SourceMirrorConfig,
+  type SourceTopicState,
+  type GitCommitHashInput,
 } from '@chronolog/records'
 export {
   collectCasRefsFromValue,

@@ -32,7 +32,7 @@ export class MerklePageFile {
   readonly #cas: ContentAddressedStore
   readonly #readPartition: CasPartition | 'any'
   readonly #writePartition: CasPartition
-  readonly #onMissingCas: (hash: string) => never
+  readonly #onMissingCas: (hash: string, parent?: string) => never
   #baseRoot: string | null
   #baseTreeRoot: string | null = null
   #baseDepth = 0
@@ -46,7 +46,8 @@ export class MerklePageFile {
     readonly dbRoot: string | null
     readonly cas: ContentAddressedStore
     readonly partition: CasPartition
-    readonly onMissingCas: (hash: string) => never
+    /** `parent`: the tree node linking `hash` (a reader can read its siblings ahead). */
+    readonly onMissingCas: (hash: string, parent?: string) => never
   }) {
     this.#cas = options.cas
     this.#readPartition = options.partition === 'public' ? 'public' : 'any'
@@ -71,9 +72,9 @@ export class MerklePageFile {
     return this.#byteLength
   }
 
-  #getNode(hash: string): { readonly bytes: Uint8Array; readonly links: readonly string[] } {
+  #getNode(hash: string, parent?: string): { readonly bytes: Uint8Array; readonly links: readonly string[] } {
     const node = this.#cas.getSync(hash, this.#readPartition)
-    if (node === null) this.#onMissingCas(hash)
+    if (node === null) this.#onMissingCas(hash, parent)
     return node
   }
 
@@ -85,17 +86,19 @@ export class MerklePageFile {
       return new Uint8Array(MERKLE_PAGE_SIZE)
     }
     let currentHash: string | null = this.#baseTreeRoot
+    let parentHash: string | undefined
     let depth = this.#baseDepth
     while (depth > 0 && currentHash !== null) {
       const stride = MERKLE_FANOUT ** (depth - 1)
       const slot = Math.floor(pageIndex / stride) % MERKLE_FANOUT
-      const node = this.#getNode(currentHash)
+      const node = this.#getNode(currentHash, parentHash)
       const slice = node.bytes.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES)
       const hex = bytesToHex(slice)
+      parentHash = currentHash
       currentHash = hex === ZERO_HASH ? null : hex
       depth--
     }
-    const page = currentHash === null ? new Uint8Array(MERKLE_PAGE_SIZE) : this.#getNode(currentHash).bytes
+    const page = currentHash === null ? new Uint8Array(MERKLE_PAGE_SIZE) : this.#getNode(currentHash, parentHash).bytes
     this.#cleanPageCache.set(pageIndex, page)
     return page
   }

@@ -201,10 +201,11 @@ export class ControlSnapshots {
         if (bytes !== null) casNodes.push({ hash, bytes, partition: 'public' })
       }
     } else {
-      const archive = new Set(control.archiveRoots())
-      const execRoots = Object.values(cache.executionState).map(parseCasRef)
-      const drvRoots = derivation === null ? [] : [parseCasRef(derivation.drvRef), parseCasRef(derivation.outputRef)]
-      const roots = new Set([...[...control.gcRoots()].filter(h => !archive.has(h)), ...execRoots, ...drvRoots])
+      const roots = control.exportRoots()
+      if (derivation !== null) {
+        roots.add(parseCasRef(derivation.drvRef))
+        roots.add(parseCasRef(derivation.outputRef))
+      }
       casNodes = (await this.#o.content.exportReachable(roots)).filter((node): node is { readonly hash: string; readonly bytes: Uint8Array; readonly partition: 'public' } => node.partition === 'public')
     }
     return encodeSnapshotBundle({
