@@ -36,12 +36,12 @@ describe('createLogGenesis fuel defaults', () => {
     const max = g.genesis.limits.maxFuel
     for (const t of ['$admission', '$keys', '$seals', '$publications', '$reducers']) {
       expect(cfg.topics[t]!.fuel).toEqual({ mode: 'unmetered' })
-      expect(resolveFuel(cfg, cfg.topics[t]!, max)).toEqual({ mode: 'unmetered' })
+      expect(resolveFuel(cfg, cfg.topics[t]!, max, t)).toEqual({ mode: 'unmetered' })
     }
-    expect(resolveFuel(cfg, cfg.topics.x!, max)).toEqual({ mode: 'unmetered' })
-    expect(resolveFuel(cfg, cfg.topics.y!, max)).toEqual({ mode: 'metered', max })
+    expect(resolveFuel(cfg, cfg.topics.x!, max, 'x')).toEqual({ mode: 'unmetered' })
+    expect(resolveFuel(cfg, cfg.topics.y!, max, 'y')).toEqual({ mode: 'metered', max })
     expect(cfg.topics.z!.fuel).toBeUndefined()
-    expect(resolveFuel(cfg, cfg.topics.z!, max)).toEqual({ mode: 'metered', max })
+    expect(resolveFuel(cfg, cfg.topics.z!, max, 'z')).toEqual({ mode: 'metered', max })
   })
 })
 

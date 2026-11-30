@@ -2840,7 +2840,7 @@ export class TopicKernel {
       onCasRead: hash => { this.#operationInputRoots.add(hash) },
       readOnly: call.readOnly,
       maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-      ...this.#fuelOf(config, binding),
+      ...this.#fuelOf(config, binding, call.topic),
     })
     } catch (err) {
       if (err instanceof ReducerStuckError) throw new KernelStuckError(op.opIdHex, call.topic, call.method, core.authorTimestampMs)
@@ -2852,8 +2852,8 @@ export class TopicKernel {
    * Fuel of one top-level invocation of `binding` (`fuel-policy.ts`), shared by everything the
    * invocation calls, plus its `perfCounters()` label.
    */
-  #fuelOf(config: ReducersConfig, binding: TopicBindingConfig): { readonly maxFuel: number; readonly unmetered?: true; readonly perfLabel: string } {
-    const fuel = resolveFuel(config, binding, this.genesis.limits.maxFuel)
+  #fuelOf(config: ReducersConfig, binding: TopicBindingConfig, topic: string): { readonly maxFuel: number; readonly unmetered?: true; readonly perfLabel: string } {
+    const fuel = resolveFuel(config, binding, this.genesis.limits.maxFuel, topic)
     const ref = resolvedModuleRef(config, binding)
     const perfLabel = `${ref.startsWith('cas:sha256-') ? ref.slice(11, 19) : ref}:${binding.export ?? 'default'}`
     return fuel.mode === 'metered' ? { maxFuel: fuel.max, perfLabel } : { maxFuel: UNMETERED_FUEL, unmetered: true, perfLabel }
@@ -3250,7 +3250,7 @@ export class TopicKernel {
       casPartition,
       readOnly: true,
       maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-      ...this.#fuelOf(reducersConfig, binding),
+      ...this.#fuelOf(reducersConfig, binding, topic),
       local: true,
     })
     if (!res.ok) {
@@ -3424,7 +3424,7 @@ export class TopicKernel {
         casPartition,
         readOnly: true,
         maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-        ...this.#fuelOf(reducersConfig, binding),
+        ...this.#fuelOf(reducersConfig, binding, topic),
         local: true,
       })
       if (res.ok) out[topic] = res.value
@@ -3583,7 +3583,7 @@ export class TopicKernel {
         casPartition: 'public',
         readOnly: true,
         maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-        ...this.#fuelOf(reducersConfig, binding),
+        ...this.#fuelOf(reducersConfig, binding, '$admission'),
       })
       if (!res.ok || res.value === null || typeof res.value !== 'object' || Array.isArray(res.value)) return null
       return res.value as {

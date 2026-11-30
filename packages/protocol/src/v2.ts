@@ -1128,3 +1128,11 @@ export const DEFAULT_GENESIS_LIMITS: GenesisLimits = Object.freeze({
   maxUpdatesPerOp: 64,
   maxFuel: 200_000,
 })
+
+/**
+ * Budget of a control-topic (`$*`) binding whose fuel policy is `'inherit'`: the smaller of this
+ * and genesis `maxFuel`, so a log that raises `maxFuel` for its application does not raise it for
+ * the control plane. Control reducers are standard modules, far below this in every measured workload, and every replica, the blind host included, runs them; a large
+ * application budget is not theirs. A binding's explicit `fuel` policy still applies.
+ */
+export const CONTROL_INHERITED_MAX_FUEL = 200_000
