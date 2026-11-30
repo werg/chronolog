@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { computeCasHash, MemoryBytesStore } from '@chronolog/records'
+import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { computeCasHash, ContentAddressedStore, decodeDerivationNode, derivationInput, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import {
   createApplicationSession,
   createLogGenesis,
@@ -16,7 +16,9 @@ import {
   type BlindSyncStore,
   type HttpSyncFactItem,
 } from './mirror.js'
-import { runEphemeralHostedSession } from './kernel.js'
+import { createReplayCheckpoint, runEphemeralHostedSession } from './kernel.js'
+import { computeIncludedSetDigest, encodeRecord, signAdmissionCheckpoint, type AdmissionEvidence, type ReplayAdmissionCheckpointPayload } from '@chronolog/authority'
+import { encodeSignedOperation, genesisLogId, operationIdDigest, signOperationCore } from '@chronolog/protocol'
 import { connectHttpSync, httpSyncFactId } from './http-sync-link.js'
 import { retryAfterMs } from './http-sync.js'
 import {
@@ -771,6 +773,81 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
       linkA.close(); linkB.close()
       await Promise.all([a.close(), b.close(), srv.close()])
     }
+  })
+
+  it('verifies compact public coverage and restores the sealed prefix for hosted reads and writes', async () => {
+    const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const created = await createLogGenesis({
+      creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true, administrator: true },
+      privateLog: false,
+      admissionSchedule: [{ effectiveAfterMs: 0, policy: { kind: 'signed-frontier', signer: device.identity.publicKey } }],
+      imports: { counter: `export default { reduce(state, tx) { return { ok: true, state: state + tx.payload }; } };` },
+      topics: { counter: { module: 'counter', initialState: 0 } },
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    await cas.putManyVerified(created.casNodes)
+    const logId = genesisLogId(created.genesisBytes)
+    async function operation(amount: number, timestamp: bigint) {
+      const core = {
+        version: 1 as const, logId, author: hexToBytes(device.identity.publicKey), operationId: `count-${timestamp}-${amount}`,
+        authorTimestampMs: timestamp, nonce: new Uint8Array(16), visibility: 'public' as const,
+        updates: [{ topic: 'counter', input: amount }],
+      }
+      const signed = await signOperationCore(core, device.identity.privateKey)
+      return { core, signed, opId: operationIdDigest(signed.coreBytes) }
+    }
+    const first = await operation(2, 10n)
+    const next = await operation(3, 21n)
+    const backdated = await operation(100, 15n)
+    const compiled = await createReplayCheckpoint({
+      genesis: created.genesisBytes, cas, inputs: [first], signedOperation: async () => first.signed,
+    })
+    const payload: ReplayAdmissionCheckpointPayload = {
+      logId: bytesToHex(logId), closedThroughMs: 20n, derivation: compiled.derivation,
+      stateRoot: compiled.cache.stateRoot, historyDigest: compiled.cache.historyDigest,
+      includedSetDigest: computeIncludedSetDigest(compiled.opIds), coverage: 'chronolog-replay-output/v2',
+    }
+    const evidence: AdmissionEvidence = {
+      kind: 'checkpoint', payload, data: { signatures: [await signAdmissionCheckpoint(payload, device.identity)] },
+    }
+    expect(encodeRecord(evidence).byteLength).toBeLessThan(1024)
+    const hashes = new Set([...cas.listKnownHashes('public')])
+    const publicCasNodes = await Promise.all([...hashes].map(async hash => ({ hash, bytes: (await cas.getRaw(hash, 'public'))! })))
+    const rawFirst = encodeSignedOperation(first.signed)
+    const rawTail = encodeSignedOperation(next.signed)
+    const rawLate = encodeSignedOperation(backdated.signed)
+    const opts = {
+      genesisBytes: created.genesisBytes, signer: device.identity, encryptedEnvelopes: [],
+      publicCasNodes, evidence: [evidence], maxSnapshotBytes: 0,
+    }
+    const withoutOutput = publicCasNodes.filter(node => node.hash !== parseCasRef(payload.derivation.outputRef))
+    await expect(runEphemeralHostedSession({ ...opts, publicCasNodes: withoutOutput, publicOps: [rawFirst] },
+      async () => { throw new Error('must not execute') })).rejects.toThrow('HOSTED_PUBLIC_REPLAY_INCOMPLETE')
+
+    const cold = await runEphemeralHostedSession({ ...opts, publicOps: [rawLate, rawTail, rawFirst] },
+      async session => session.topic('counter'))
+    expect(cold.value).toBe(5)
+    const loaded = new Set<string>()
+    const warm = await runEphemeralHostedSession({
+      ...opts, publicOps: [rawTail], publicCasNodes: [], admittedCheckpoint: { evidence },
+      loadPublicCas: async hash => { loaded.add(hash); return cas.getRaw(hash, 'public') },
+    }, async session => {
+      expect(session.topic('counter')).toBe(5)
+      const op = await session.submit({ authorTimestampMs: 22n, updates: [{ topic: 'counter', input: 4 }] })
+      await op.materialized()
+      return session.topic('counter')
+    })
+    expect(warm.value).toBe(9)
+    expect(warm.delta.newPublicOps).toHaveLength(1)
+    const derivation = decodeDerivationNode((await cas.get(parseCasRef(payload.derivation.drvRef), 'public'))!.bytes)
+    expect(loaded.has(parseCasRef(derivationInput(derivation, 'history')!))).toBe(false)
+    const full = await runEphemeralHostedSession({
+      ...opts, publicOps: [rawTail], admittedCheckpoint: { evidence, replayCovered: { bytes: 2048, operations: 1 } },
+    }, async session => session.topic('counter'))
+    expect(full.value).toBe(cold.value)
+    await expect(runEphemeralHostedSession({
+      ...opts, publicOps: [rawTail], admittedCheckpoint: { evidence, replayCovered: { bytes: 1, operations: 1 } },
+    }, async () => {})).rejects.toThrow('REPLAY_HISTORY_READ_LIMIT')
   })
 
   it('runs zero-plaintext runEphemeralHostedSession, exports encrypted delta + snapshot, and wipes RAM keys', async () => {

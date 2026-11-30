@@ -164,6 +164,7 @@ export {
 export {
   createReplayCheckpoint,
   readReplayCheckpoint,
+  readReplayAdmissionCoverage,
   readReplayHistory,
   resolveHistoryInclusion,
   type ReplayCheckpoint,
@@ -196,3 +197,9 @@ export {
   type RunEphemeralHostedSessionOptions,
   type EphemeralHostedSessionDelta,
 } from './hosted-runner.js'
+
+/** Load a replay-capable SQLite driver with a statically supplied worker WASM module. */
+export async function createReplaySqliteDriver(wasmModule: WebAssembly.Module) {
+  const { createSqliteCasDriver } = await import('chronolog-db')
+  return createSqliteCasDriver({ wasmModule })
+}

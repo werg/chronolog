@@ -298,11 +298,13 @@ function canonicalCheckpointMessage(payload) {
       typeof derivation.drvRef !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(derivation.drvRef) ||
       typeof derivation.outputRef !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(derivation.outputRef) ||
       typeof derivation.runtime !== 'string' || derivation.runtime.length === 0 || derivation.runtime.length > 256) return null;
-  return 'chronolog/attestation/v1:' + canonicalJson({
+  const message = 'chronolog/attestation/v1:' + canonicalJson({
     format: 'chronolog-attestation/v1', kind: 'checkpoint',
     drvRef: derivation.drvRef, outputRef: derivation.outputRef, runtime: derivation.runtime,
     context: payload,
+    ...(typeof payload.coverageRef === 'string' ? { notes: 'chronolog-coverage/v1' } : {}),
   });
+  return payload.coverage === 'chronolog-replay-output/v2' ? 'chronolog/admission-replay/v1:' + message : message;
 }
 
 function verifyCheckpointSig(entry, payload) {
@@ -480,14 +482,14 @@ function evaluateHistoryAdmission(schedule, members, input) {
       }
     }
 
+    const compact = p.coverage === 'chronolog-replay-output/v2' || Object.hasOwn(p, 'coverageRef');
+    const coverage = compact ? input.resolvedCoverage && input.resolvedCoverage[item.origIdx] : null;
+    if (compact && (!Array.isArray(coverage) || p.inclusions !== undefined)) continue;
     const res = verifyEvidenceForRule(scope.entry.policy, ev, members);
     if (!res.ok) continue;
 
-    if (Array.isArray(p.inclusions)) {
-      for (const inc of p.inclusions) {
-        if (inc && typeof inc.opId === 'string') includedSet.add(inc.opId);
-      }
-    }
+    const opIds = compact ? coverage : (Array.isArray(p.inclusions) ? p.inclusions : []).filter(inc => inc && typeof inc.opId === 'string').map(inc => inc.opId);
+    for (const id of opIds) includedSet.add(id);
     const prevClosed = closedByScopeIndex.get(scope.index);
     if (prevClosed === undefined || item.closedMs > prevClosed) closedByScopeIndex.set(scope.index, item.closedMs);
     if (highestClosed === null || item.closedMs > highestClosed) {
@@ -495,7 +497,7 @@ function evaluateHistoryAdmission(schedule, members, input) {
       latestCheckpointIndex = item.origIdx;
     }
     verifiedIndices.push(item.origIdx);
-    verifiedRecords.push({ ev, scopeId: scope.scopeId, signers: res.signers, closedMs: item.closedMs });
+    verifiedRecords.push({ ev, opIds, scopeId: scope.scopeId, signers: res.signers, closedMs: item.closedMs });
   }
 
   // Honor locally pinned frontier (descent anchor)
@@ -533,7 +535,7 @@ function evaluateHistoryAdmission(schedule, members, input) {
     const scopeId = key.slice(sep + 1);
     for (let i = 0; i < list.length; i++) {
       const a = list[i].ev.payload;
-      const aOps = new Set((a.inclusions || []).map(x => x.opId));
+      const aOps = new Set(list[i].opIds);
       for (let j = i + 1; j < list.length; j++) {
         const b = list[j].ev.payload;
         if (a.closedThroughMs === b.closedThroughMs) {
@@ -541,7 +543,7 @@ function evaluateHistoryAdmission(schedule, members, input) {
             equivocations.push({ signer, scopeId, reason: 'conflicting_checkpoint_at_frontier' });
           }
         } else {
-          const bOps = new Set((b.inclusions || []).map(x => x.opId));
+          const bOps = new Set(list[j].opIds);
           for (const opId of aOps) {
             if (!bOps.has(opId)) {
               equivocations.push({ signer, scopeId, reason: 'dropped_prior_inclusion', detail: opId });

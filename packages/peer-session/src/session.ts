@@ -24,6 +24,8 @@ import {
 } from '@chronolog/protocol'
 import {
   check,
+  hasReferencedCheckpointCoverage,
+  hasReplayCheckpointCoverage,
   type AdmissionCheckpointPayload,
   type AdmissionDecision,
   type AdmissionEvidence,
@@ -41,6 +43,7 @@ import {
   hydrateExecutionRead,
   computeStateRoot,
   createReplayCheckpoint,
+  readReplayPolicyCheckpoint,
   type ReplayCheckpointCompiler,
   type ReplayCheckpoint,
   type AuthorSignalRule,
@@ -426,6 +429,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       kernel: () => this.#kernel,
       replayCheckpoint: this.#replayCheckpoint,
       replayBase: () => this.genesis.privateLog ? this.#controlSnapshots.checkpointBase : this.#snapshots.checkpointBase,
+      replayStateBase: () => this.genesis.privateLog ? this.#controlSnapshots.checkpointStateBase() : this.#snapshots.checkpointStateBase,
       hasUnauditedSnapshot: () => this.#snapshots.provisional || this.#snapshots.trusted || this.#controlSnapshots.provisional || this.#controlSnapshots.trusted,
       inputs: () => this.#facts.allKernelInputs(this.#blindHostMode),
       retained: opId => this.#facts.isRetained(opId),
@@ -435,6 +439,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         check(await this.#snapshots.adoptCheckpoint(snapshot, frontier), 'CHECKPOINT_SNAPSHOT_INVALID')
         const cache = this.#kernel.exportMaterializedCache({ suffix: false })
         await this.#kernels.control?.restoreSnapshotFrontier({ ...cache, blindHostMode: true })
+        if (!this.genesis.privateLog) {
+          const policy = await readReplayPolicyCheckpoint(this.cas, snapshot.derivation.outputRef)
+          await this.#kernels.restorePublicCheckpoint(policy, cache)
+        }
       },
       submit,
       serial: work => this.#serial(work),
@@ -1207,6 +1215,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     for (const root of this.#snapshots.coverageRoots) roots.add(root)
     for (const base of [this.#snapshots.replayBase, this.#controlSnapshots.replayBase]) {
       if (base !== null) { roots.add(parseCasRef(base.drvRef)); roots.add(parseCasRef(base.outputRef)) }
+    }
+    for (const { payload } of this.#admission.decision.verifiedEvidence) {
+      if (hasReferencedCheckpointCoverage(payload)) roots.add(parseCasRef(payload.coverageRef))
+      else if (!hasReplayCheckpointCoverage(payload)) continue
+      roots.add(parseCasRef(payload.derivation.drvRef))
+      roots.add(parseCasRef(payload.derivation.outputRef))
     }
     const written = this.cas.bytesWritten
     const result = await this.cas.collectGarbage(roots, options)
