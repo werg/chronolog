@@ -24,6 +24,8 @@ import {
 } from '@chronolog/protocol'
 import {
   check,
+  type AdmissionCheckpointPayload,
+  type AdmissionDecision,
   type AdmissionEvidence,
   type ApplicationDescription,
 } from '@chronolog/authority'
@@ -477,6 +479,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       upgradeKernelForSqlite: reducers => this.#kernels.upgradeForSqlite(reducers as JsonValue | undefined),
       controlKernel: () => this.#kernels.control,
       onVerifiedAdoption: (cache, publicRoots) => this.#controlSnapshots.adoptVerifiedState(cache, publicRoots),
+      onEvidenceAdoption: chain => this.#admission.adoptEvidenceChain(chain),
       onRejected: () => { this.#emitBasisChange(); this.#emitStatus() },
       admission: () => this.#admission.decision,
       defaultKey: epoch => this.#keyGroups.groupKey(DEFAULT_KEY_GROUP, epoch),
@@ -633,6 +636,37 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return hasAccess ? 'pending-unseal' : 'missing-lockbox'
   }
 
+  /** Last `#excludedFrontierOps` answer, by the decision and main kernel revision it was computed for. */
+  #excludedMemo: { readonly decision: AdmissionDecision; readonly kernel: TopicKernel; readonly restores: number; readonly ops: readonly string[] } | null = null
+
+  /**
+   * Ops of the main kernel's frontier that history admission now excludes. Held ops come from the
+   * decision itself; adopted ones (never held) are judged against the newest verified checkpoint:
+   * once the whole adopted frontier is at or before its `closedThroughMs`, an adopted op it does
+   * not include is excluded.
+   */
+  #excludedFrontierOps(decision: AdmissionDecision): readonly string[] {
+    const kernel = this.#kernel
+    if (!kernel.hasAdoptedFrontier) return []
+    const memo = this.#excludedMemo
+    if (memo !== null && memo.decision === decision && memo.kernel === kernel && memo.restores === kernel.cacheRestores) return memo.ops
+    const out = new Set<string>()
+    for (const opId of decision.excludedOpIds) if (kernel.hasFrontierOp(opId)) out.add(opId)
+    let newest: { readonly closed: bigint; readonly included: ReadonlySet<string> } | null = null
+    for (const ev of decision.verifiedEvidence) {
+      const p = ev.payload as Partial<AdmissionCheckpointPayload> | null
+      if (p === null || typeof p !== 'object' || !Array.isArray(p.inclusions) || p.closedThroughMs === undefined) continue
+      const closed = BigInt(p.closedThroughMs)
+      if (newest === null || closed > newest.closed) newest = { closed, included: new Set((p.inclusions as AdmissionCheckpointPayload['inclusions']).map(i => i.opId)) }
+    }
+    if (newest !== null && kernel.adoptedFrontierMaxTimestampMs <= newest.closed) {
+      for (const opId of kernel.adoptedFrontierOpIds()) if (!newest.included.has(opId)) out.add(opId)
+    }
+    const ops = [...out].sort()
+    this.#excludedMemo = { decision, kernel, restores: kernel.cacheRestores, ops }
+    return ops
+  }
+
   get status(): SessionStatus {
     const pendingOps = this.#kernel.pendingDependencies.length + this.#facts.undecryptedCount + (this.#materializeDirty ? 1 : 0)
     const keyState = this.#computeKeyState()
@@ -640,8 +674,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const canAuthorControl = !this.#closed && !this.#blindHostMode && (this.isAdministrator(pk) || this.#roster.isPublisher(pk))
     const canAuthorData = !this.#closed && !this.#blindHostMode && this.isWriter(pk) && (keyState === 'public' || keyState === 'ready')
     const awaitingKeys = this.genesis.privateLog && !this.#blindHostMode && this.isReader(pk) && this.currentEpoch() >= 0 && !this.hasEpochKey(this.currentEpoch())
+    // Frontier ops a newer checkpoint excludes wait for a bundle without them (`excluded/<opId>`).
+    const excludedFrontier = this.#snapshots.excludedFrontierOps.map(opId => `excluded/${opId}`)
+    const pendingDependencies = excludedFrontier.length === 0 ? this.#kernel.pendingDependencies : [...this.#kernel.pendingDependencies, ...excludedFrontier]
     return Object.freeze({
-      ...(this.#kernel.pendingDependencies.length > 0 ? { pendingDependencies: this.#kernel.pendingDependencies } : {}),
+      ...(pendingDependencies.length > 0 ? { pendingDependencies } : {}),
       ...(this.#kernel.stuck === null ? {} : { stuck: { ...this.#kernel.stuck, authorTimestampMs: this.#kernel.stuck.authorTimestampMs.toString() } }),
       canAuthor: canAuthorData || canAuthorControl,
       canAuthorData,
@@ -1553,6 +1590,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         onControlReset: () => this.#controlSnapshots.controlReset(),
       })
       const decision = this.#admission.decision
+      // A newer checkpoint excludes ops the adopted frontier covers. With their history held the
+      // exact replay drops them; otherwise the frontier waits for a bundle without them.
+      const excludedAdopted = this.#excludedFrontierOps(decision)
+      if (excludedAdopted.length > 0 && this.#kernel.frontierHeld(opId => this.#facts.holdsOp(opId))) {
+        this.#kernels.replace(this.#kernels.newKernel())
+        this.#snapshots.markExcludedFrontier([])
+      } else {
+        this.#snapshots.markExcludedFrontier(excludedAdopted)
+      }
       // Packed ops (fact packs) are not inputs while the main kernel has folded them all and every
       // op is eligible: the kernel is told they are held (`folded`) and asks for the few a rewind
       // replays. Otherwise (a history policy, a provisional snapshot to settle, a cache older than
@@ -1669,6 +1715,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       // administrator (and the policy still trusts administrators): a removed sealer's state is
       // verified by replay again (app bundle: provisional; control bundle: replayed from held ops).
       if (await this.#snapshots.recheckTrusted()) this.#emitStatus()
+      // Checkpoint evidence this replica verified that attests an unaudited frontier makes it
+      // verified: exportable, persistable and a checkpoint base, with no audit replay.
+      const attested = this.#admission.decision.verifiedEvidence
+      const promotedState = this.#snapshots.promoteAttested(attested)
+      const promotedControl = this.#controlSnapshots.promoteAttested(attested)
+      if (promotedState || promotedControl) this.#emitStatus()
       if (await this.#controlSnapshots.recheckTrusted()) {
         this.#kernels.resetControl()
         this.#kernels.replace(this.#kernels.newKernel())

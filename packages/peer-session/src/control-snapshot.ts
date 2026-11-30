@@ -28,7 +28,7 @@
  * Ops newer than the frontier fold on top as usual; an op that sorts at or before the frontier and
  * is not covered drops the frontier and the replica replays every op it holds.
  */
-import type { SigningIdentity } from '@chronolog/authority'
+import type { AdmissionEvidence, SigningIdentity } from '@chronolog/authority'
 import { combineHistoryDigests, computePartitionRoots, computeStateRoot, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
 import { isControlTopic, type ComputationResult } from '@chronolog/protocol'
 import type { DerivationTrust } from './derivation-trust.js'
@@ -37,7 +37,7 @@ import { StoredSnapshotBundle } from './snapshot-bundle-store.js'
 import type { ReplicaKernels } from './replica-kernels.js'
 import type { SessionContent } from './session-content.js'
 import { compareInputs } from './session-model.js'
-import { stillAdministrator, type SnapshotRejection, type SnapshotTrustMode } from './snapshot.js'
+import { attestingEvidence, stillAdministrator, type SnapshotRejection, type SnapshotTrustMode } from './snapshot.js'
 import { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage } from './snapshot-codec.js'
 
 export interface ControlSnapshotsOptions {
@@ -168,6 +168,20 @@ export class ControlSnapshots {
     this.#invalidateComputation()
     this.#storedBundle.save(null)
     void this.dropOwn().catch(() => undefined)
+  }
+
+  /**
+   * Promote an administrator-trusted control frontier to verified once checkpoint evidence this
+   * replica's own control replay verifies attests exactly its state. True when it did. (A
+   * provisional one settles by replay: its state never reached the control kernel.)
+   */
+  promoteAttested(verified: readonly AdmissionEvidence[]): boolean {
+    const frontier = this.#trusted
+    if (frontier === null || attestingEvidence(frontier, verified) === null) return false
+    this.#trusted = null
+    if (this.#replayBase !== null) this.#replayBase = { ...this.#replayBase, verification: 'admitted' }
+    this.#storedBundle.save(null)
+    return true
   }
 
   /** True when the persisted own control frontier covers `opId` (a compacted public op can be dropped). */

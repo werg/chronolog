@@ -1420,6 +1420,16 @@ export class TopicKernel {
     return this.#frontierOrderLength > this.#archive.length
   }
 
+  /** Max author timestamp of the adopted snapshot frontier (0 without one): every adopted op is at or before it. */
+  get adoptedFrontierMaxTimestampMs(): bigint { return this.hasAdoptedFrontier ? this.#adoptedMaxTimestampMs : 0n }
+
+  /** Ops of the adopted snapshot frontier (not the ones this kernel folded itself). */
+  adoptedFrontierOpIds(): string[] {
+    if (!this.hasAdoptedFrontier) return []
+    const archived = new Set(this.#archive.map(o => o.opId))
+    return [...this.#frontierOpIds].filter(opId => !archived.has(opId))
+  }
+
   /** True when `held` holds every op of the frontier (adopted and folded), so a full replay is exact. */
   frontierHeld(held: (opId: string) => boolean): boolean {
     for (const opId of this.#frontierOpIds) if (!held(opId)) return false
