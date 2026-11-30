@@ -85,11 +85,12 @@ import { decodeOutcomePage, encodeOutcomePage, validRetainedRoots, type EmittedK
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
 import {
   MissingDependencyError,
-  QuickJsSandbox,
   type QuickJsSandboxOptions,
   type ReducerInvocationResult,
   type ReducerInvocationInput,
 } from './quickjs-sandbox.js'
+import type { ReducerHost, ReducerSandbox } from './reducer-host.js'
+import { inProcessReducerHost } from './reducer-host-local.js'
 
 /** One `$admission` signal rule resolved for a single author (first topic match decides). */
 export interface AuthorSignalRule {
@@ -1310,7 +1311,9 @@ export class TopicKernel {
   readonly logId: Uint8Array
   readonly logIdHex: string
   readonly cas: ContentAddressedStore
-  readonly sandbox: QuickJsSandbox
+  readonly sandbox: ReducerSandbox
+  /** Where reducer calls and replay-step verdicts run (`options.reducerHost`, default in process). */
+  readonly #reducerHost: ReducerHost
   /** Sandbox options a nested verification (`verify` inputs) runs with: engine settings only. */
   readonly #verifierSandboxOptions: QuickJsSandboxOptions
   /** Verdicts by request digest: a pure function of content-addressed inputs, so safe to share. */
@@ -1402,7 +1405,8 @@ export class TopicKernel {
     this.#publicEvaluations = options.publicEvaluations
     this.#replaySliceMs = options.replaySliceMs ?? REPLAY_SLICE_MS
     if (options.fold !== undefined && options.fold !== false) this.enableFolding(options.fold === true ? undefined : options.fold)
-    this.sandbox = new QuickJsSandbox(options)
+    this.#reducerHost = options.reducerHost ?? inProcessReducerHost
+    this.sandbox = this.#reducerHost.sandbox(options)
     this.#onKernelTrace = options.onKernelTrace
     this.#verifierSandboxOptions = {
       ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
@@ -3334,12 +3338,11 @@ export class TopicKernel {
     const key = canonicalJson({ request, budget })
     const memo = this.#verdicts.get(key)
     if (memo !== undefined) return memo
-    const { verifyReplayStep } = await import('./replay-steps.js')
     const proof = req.proof as unknown as ReplayStepProof
     const derivation = req.derivation as unknown as ComputationResult
     let verdict: JsonValue
     try {
-      verdict = await verifyReplayStep({ cas: this.cas, proof, derivation, fuelBudget: budget, sandboxOptions: this.#verifierSandboxOptions })
+      verdict = await this.#reducerHost.verifyReplayStep({ cas: this.cas, proof, derivation, fuelBudget: budget, sandboxOptions: this.#verifierSandboxOptions })
     } catch (error) {
       if (error instanceof MissingDependencyError || error instanceof ExecutionMissingDependencyError) throw error
       verdict = invalid('proof_malformed')

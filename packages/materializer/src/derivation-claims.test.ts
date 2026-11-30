@@ -347,7 +347,7 @@ describe('unified derivation claims, challenges and sanctions', () => {
       'accepted', 'publication_claim_mismatch', 'accepted', 'accepted',
       'publication_derivation_required', 'publication_derivation_not_verifiable', 'publication_derivation_not_verifiable', 'accepted',
     ])
-    expect((kernel.topic('$publications') as { current: { derivation: string; treeRoot: string } }).current).toMatchObject({ derivation: verifiable.ref, treeRoot: tree.ref })
+    expect((kernel.topic('$publications') as { branches: { main: { current: { derivation: string; treeRoot: string } } } }).branches.main.current).toMatchObject({ derivation: verifiable.ref, treeRoot: tree.ref })
     kernel.sandbox.dispose()
     f.sandbox.dispose()
   })

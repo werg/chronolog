@@ -289,7 +289,7 @@ describe('Reusable WinterCG CAS Mirror, Trusted Derivation Caching & Blind-Host 
         entry: 'index.html',
         files: [{ path: 'index.html', bytes: utf8('<h1>App</h1>'), type: 'text/html' }],
       })
-      const pub = session.topic('$publications') as { current?: { treeRoot?: string } }
+      const pub = (await session.query('$publications', {})).value as { current?: { treeRoot?: string } }
       expect(pub.current?.treeRoot).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
 
       // Dry-run a candidate reducer upgrade before installing

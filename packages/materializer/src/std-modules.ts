@@ -11,6 +11,7 @@ import { STD_LEDGER_SOURCE } from './std/ledger.js'
 import { STD_WORKFLOW_SOURCE } from './std/workflow.js'
 import { STD_FS_SOURCE } from './std/fs.js'
 import { STD_SOURCE_SOURCE } from './std/source.js'
+import { BRANCH_POLICY_JS } from './std/branch-policy.js'
 import { STD_MOUNTS_SOURCE } from './std/mounts.js'
 import { STD_BUILDERS_SOURCE } from './std/builders.js'
 import { DRV_NODE_JS } from './std/drv-node.js'
@@ -60,6 +61,15 @@ import { get as casGet } from 'chronolog:cas';
 const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
+const BRANCH_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const ROUTE_TARGET = /^(?:account:[A-Za-z0-9_.:-]{1,128}|pk:[0-9a-f]{64})$/;
+const SCOPE_NAME = /^[a-zA-Z0-9_.:-]{1,128}$/;
+const OPAQUE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+const FORMAT_V2 = 'chronolog-publications/v2';
+const MAX_BRANCHES = 64;
+const MAX_ROUTES = 512;
+const MAX_HISTORY_DEFAULT = 128;
+const MAX_HISTORY_BRANCH = 32;
 
 function buildersPolicy(ctx) {
   const b = ctx.topic('$builders');
@@ -98,8 +108,116 @@ function checkProvenance(input, tx, builders) {
   return null;
 }
 
-function isPublisher(ctx, author) {
-  return ctx.can('publisher', author);
+function defaultBranchPolicy(kind) {
+  return kind === 'personal'
+    ? { kind: 'personal', write: { mode: 'restricted' }, read: { mode: 'restricted' } }
+    : { kind: 'shared', write: { mode: 'publishers' }, read: { mode: 'all' } };
+}
+
+function cleanStringList(raw, re, max) {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length > max) return null;
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !re.test(item)) return null;
+    if (!out.includes(item)) out.push(item);
+  }
+  out.sort();
+  return out;
+}
+
+function cleanBranchPolicy(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const kind = raw.kind === undefined ? 'shared' : raw.kind;
+  if (kind !== 'shared' && kind !== 'personal') return null;
+  const out = { kind };
+  if (raw.owner !== undefined && raw.owner !== null) {
+    if (typeof raw.owner !== 'object' || Array.isArray(raw.owner)) return null;
+    const owner = {};
+    if (raw.owner.accountId !== undefined) {
+      if (typeof raw.owner.accountId !== 'string' || !OPAQUE_ID.test(raw.owner.accountId)) return null;
+      owner.accountId = raw.owner.accountId;
+    }
+    if (raw.owner.publicKey !== undefined) {
+      if (typeof raw.owner.publicKey !== 'string' || !HEX32.test(raw.owner.publicKey)) return null;
+      owner.publicKey = raw.owner.publicKey;
+    }
+    if (Object.keys(owner).length > 0) out.owner = owner;
+  }
+  if (raw.label !== undefined && raw.label !== null) {
+    if (typeof raw.label !== 'string' || raw.label.length > 128) return null;
+    if (raw.label.trim()) out.label = raw.label.trim();
+  }
+  if (raw.description !== undefined && raw.description !== null) {
+    if (typeof raw.description !== 'string' || raw.description.length > 512) return null;
+    if (raw.description.trim()) out.description = raw.description.trim();
+  }
+  const wIn = raw.write && typeof raw.write === 'object' && !Array.isArray(raw.write) ? raw.write : defaultBranchPolicy(kind).write;
+  if (!['admins', 'publishers', 'restricted'].includes(wIn.mode)) return null;
+  const write = { mode: wIn.mode };
+  const wKeys = cleanStringList(wIn.keys, HEX32, 64);
+  if (wKeys === null) return null;
+  if (wKeys && wKeys.length) write.keys = wKeys;
+  const wScopes = cleanStringList(wIn.scopes, SCOPE_NAME, 32);
+  if (wScopes === null) return null;
+  if (wScopes && wScopes.length) write.scopes = wScopes;
+  if (wIn.allowOwnerAccount === false) write.allowOwnerAccount = false;
+  out.write = write;
+
+  const rIn = raw.read && typeof raw.read === 'object' && !Array.isArray(raw.read) ? raw.read : defaultBranchPolicy(kind).read;
+  if (!['all', 'members', 'restricted'].includes(rIn.mode)) return null;
+  const read = { mode: rIn.mode };
+  const rKeys = cleanStringList(rIn.keys, HEX32, 128);
+  if (rKeys === null) return null;
+  if (rKeys && rKeys.length) read.keys = rKeys;
+  const rAccounts = cleanStringList(rIn.accounts, OPAQUE_ID, 128);
+  if (rAccounts === null) return null;
+  if (rAccounts && rAccounts.length) read.accounts = rAccounts;
+  const rLinks = cleanStringList(rIn.links, OPAQUE_ID, 128);
+  if (rLinks === null) return null;
+  if (rLinks && rLinks.length) read.links = rLinks;
+  if (rIn.groups !== undefined) return null;
+  if (rIn.hidden === true) read.hidden = true;
+  out.read = read;
+  return out;
+}
+
+${BRANCH_POLICY_JS}
+const isPublisher = (ctx, author) => ctx.can('publisher', author);
+function canWriteBranch(ctx, author, policy) {
+  return branchWriteAllowed(ctx, author, policy || defaultBranchPolicy('shared'), isPublisher);
+}
+
+/**
+ * The stored state: \`{ format, defaultBranch, branches: { [name]: { name, revision, current,
+ * history, policy } }, routes }\`. Each release lives once, under its branch; \`query\` derives the
+ * default branch's \`revision\` / \`current\` / \`history\` view from it.
+ */
+function normalizeState(state) {
+  if (state && typeof state === 'object' && state.format === FORMAT_V2 && state.branches && typeof state.branches === 'object' && !Array.isArray(state.branches)) {
+    const defaultBranch = typeof state.defaultBranch === 'string' && BRANCH_NAME.test(state.defaultBranch) ? state.defaultBranch : 'main';
+    const routes = state.routes && typeof state.routes === 'object' && !Array.isArray(state.routes) ? state.routes : {};
+    return { defaultBranch, branches: state.branches, routes };
+  }
+  return { defaultBranch: 'main', branches: {}, routes: {} };
+}
+
+function buildState(defaultBranch, branches, routes) {
+  return { format: FORMAT_V2, defaultBranch, branches, routes };
+}
+
+/** The default branch's release view over the whole state (what \`query()\` answers). */
+function stateView(cur) {
+  const def = cur.branches[cur.defaultBranch] || null;
+  return {
+    format: FORMAT_V2,
+    defaultBranch: cur.defaultBranch,
+    revision: def ? def.revision : 0,
+    current: def ? def.current : null,
+    history: def && Array.isArray(def.history) ? def.history : [],
+    branches: cur.branches,
+    routes: cur.routes,
+  };
 }
 
 function validPublicationPath(path) {
@@ -109,31 +227,125 @@ function validPublicationPath(path) {
     if (code < 0x20 || code === 0x7f || code === 0x5c) return false;
   }
   const parts = path.split('/');
+  if (parts[0] === '_tendril' || parts[0] === '_publications' || parts[0].startsWith('~')) return false;
   return !parts.some(p => p.length === 0 || p === '.' || p === '..');
 }
 
 export const signedReleases = {
   reduce(state, tx, ctx) {
-    if (!isPublisher(ctx, tx.author)) return { ok: false, code: 'publisher_required' };
     const builders = buildersPolicy(ctx);
     if (builders.distrusted && typeof builders.distrusted === 'object' && Object.prototype.hasOwnProperty.call(builders.distrusted, tx.author)) {
       return { ok: false, code: 'publisher_distrusted' };
     }
-    const cur = state && typeof state === 'object' ? state : { revision: 0, current: null, history: [] };
+    const cur = normalizeState(state);
     const input = tx.payload;
-    if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_publication' };
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_publication' };
+
+    if (input.action === 'configureBranch') {
+      if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
+      const existing = cur.branches[input.branch] || null;
+      const isAdmin = ctx.can('administrator', tx.author);
+      if (!isAdmin) {
+        // A branch owner may update label/description only on an existing branch they own.
+        if (!existing || !canWriteBranch(ctx, tx.author, existing.policy).ok) return { ok: false, code: 'admin_required' };
+        const p = input.policy && typeof input.policy === 'object' ? input.policy : null;
+        if (!p || Object.keys(p).some(k => k !== 'label' && k !== 'description')) return { ok: false, code: 'admin_required' };
+        const merged = cleanBranchPolicy({ ...existing.policy, ...p });
+        if (!merged) return { ok: false, code: 'invalid_branch_policy' };
+        const branches = { ...cur.branches, [input.branch]: { ...existing, policy: merged } };
+        return {
+          ok: true,
+          state: buildState(cur.defaultBranch, branches, cur.routes),
+          events: [{ topic: '$publications.branch_configured', payload: { branch: input.branch } }],
+        };
+      }
+      if (!existing && Object.keys(cur.branches).length >= MAX_BRANCHES) return { ok: false, code: 'too_many_branches' };
+      const policy = cleanBranchPolicy(input.policy);
+      if (!policy) return { ok: false, code: 'invalid_branch_policy' };
+      const nextEntry = existing
+        ? { ...existing, policy }
+        : { name: input.branch, revision: 0, current: null, history: [], policy };
+      const branches = { ...cur.branches, [input.branch]: nextEntry };
+      return {
+        ok: true,
+        state: buildState(cur.defaultBranch, branches, cur.routes),
+        events: [{ topic: '$publications.branch_configured', payload: { branch: input.branch } }],
+      };
+    }
+
+    if (input.action === 'deleteBranch') {
+      if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
+      if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
+      if (input.branch === cur.defaultBranch) return { ok: false, code: 'cannot_delete_default_branch' };
+      if (!Object.prototype.hasOwnProperty.call(cur.branches, input.branch)) return { ok: false, code: 'branch_not_found' };
+      const branches = {};
+      for (const k of Object.keys(cur.branches)) if (k !== input.branch) branches[k] = cur.branches[k];
+      const routes = {};
+      for (const k of Object.keys(cur.routes)) if (cur.routes[k] !== input.branch) routes[k] = cur.routes[k];
+      return {
+        ok: true,
+        state: buildState(cur.defaultBranch, branches, routes),
+        events: [{ topic: '$publications.branch_deleted', payload: { branch: input.branch } }],
+      };
+    }
+
+    if (input.action === 'setDefaultBranch') {
+      if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
+      if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
+      if (!Object.prototype.hasOwnProperty.call(cur.branches, input.branch)) return { ok: false, code: 'branch_not_found' };
+      return {
+        ok: true,
+        state: buildState(input.branch, cur.branches, cur.routes),
+        events: [{ topic: '$publications.default_branch', payload: { branch: input.branch } }],
+      };
+    }
+
+    if (input.action === 'setRoute' || input.action === 'deleteRoute') {
+      if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
+      if (typeof input.target !== 'string' || !ROUTE_TARGET.test(input.target)) return { ok: false, code: 'invalid_route_target' };
+      if (input.action === 'deleteRoute') {
+        const routes = {};
+        for (const k of Object.keys(cur.routes)) if (k !== input.target) routes[k] = cur.routes[k];
+        return {
+          ok: true,
+          state: buildState(cur.defaultBranch, cur.branches, routes),
+          events: [{ topic: '$publications.route_updated', payload: { target: input.target, branch: null } }],
+        };
+      }
+      if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
+      if (!Object.prototype.hasOwnProperty.call(cur.branches, input.branch)) return { ok: false, code: 'branch_not_found' };
+      if (!Object.prototype.hasOwnProperty.call(cur.routes, input.target) && Object.keys(cur.routes).length >= MAX_ROUTES) {
+        return { ok: false, code: 'too_many_routes' };
+      }
+      const routes = { ...cur.routes, [input.target]: input.branch };
+      return {
+        ok: true,
+        state: buildState(cur.defaultBranch, cur.branches, routes),
+        events: [{ topic: '$publications.route_updated', payload: { target: input.target, branch: input.branch } }],
+      };
+    }
+
+    const branch = input.branch === undefined ? cur.defaultBranch : input.branch;
+    if (typeof branch !== 'string' || !BRANCH_NAME.test(branch)) return { ok: false, code: 'invalid_branch' };
+    const existing = cur.branches[branch] || null;
+    if (!existing && Object.keys(cur.branches).length >= MAX_BRANCHES) return { ok: false, code: 'too_many_branches' };
+    const branchEntry = existing || { name: branch, revision: 0, current: null, history: [], policy: defaultBranchPolicy('shared') };
+    const auth = canWriteBranch(ctx, tx.author, branchEntry.policy);
+    if (!auth.ok) return auth;
+    const maxHistory = branch === cur.defaultBranch ? MAX_HISTORY_DEFAULT : MAX_HISTORY_BRANCH;
 
     if (input.action === 'rollback') {
-      const hist = Array.isArray(cur.history) ? cur.history : [];
+      const hist = Array.isArray(branchEntry.history) ? branchEntry.history : [];
       const target = input.opId !== undefined
         ? hist.find(r => r.opId === input.opId)
         : Number.isSafeInteger(input.revision)
           ? hist.find(r => r.revision === input.revision)
           : null;
       if (!target || !Array.isArray(target.files)) return { ok: false, code: 'publication_not_found' };
-      const revision = cur.revision + 1;
+      const revision = branchEntry.revision + 1;
       const release = {
         revision,
+        branch,
         opId: tx.opId,
         author: tx.author,
         timestampMs: tx.authorTimestampMs,
@@ -143,18 +355,19 @@ export const signedReleases = {
         ...(typeof target.derivation === 'string' ? { derivation: target.derivation, claim: target.claim } : {}),
         rollbackOf: target.revision,
       };
-      const history = hist.concat([release]).slice(-128);
+      const history = hist.concat([release]).slice(-maxHistory);
+      const branches = { ...cur.branches, [branch]: { ...branchEntry, revision, current: release, history } };
       return {
         ok: true,
-        state: { revision, current: release, history },
-        events: [{ topic: '$publications.published', payload: { revision, opId: tx.opId, rollbackOf: target.revision } }],
+        state: buildState(cur.defaultBranch, branches, cur.routes),
+        events: [{ topic: '$publications.published', payload: { branch, revision, opId: tx.opId, rollbackOf: target.revision } }],
       };
     }
 
     if (input.action !== 'publish' || typeof input.entry !== 'string' || !Array.isArray(input.files) || input.files.length === 0) {
       return { ok: false, code: 'invalid_publication' };
     }
-    if (input.expectedRevision !== undefined && input.expectedRevision !== cur.revision) {
+    if (input.expectedRevision !== undefined && input.expectedRevision !== branchEntry.revision) {
       return { ok: false, code: 'publication_revision_conflict' };
     }
     if (input.treeRoot !== undefined && (typeof input.treeRoot !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(input.treeRoot))) {
@@ -177,9 +390,10 @@ export const signedReleases = {
       files.push({ path: f.path, hash: f.hash, size: f.size, type: f.type });
     }
     if (!files.some(f => f.path === input.entry)) return { ok: false, code: 'publication_entry_missing' };
-    const revision = cur.revision + 1;
+    const revision = branchEntry.revision + 1;
     const release = {
       revision,
+      branch,
       opId: tx.opId,
       author: tx.author,
       timestampMs: tx.authorTimestampMs,
@@ -188,28 +402,50 @@ export const signedReleases = {
       ...(typeof input.treeRoot === 'string' ? { treeRoot: input.treeRoot } : {}),
       ...(typeof input.derivation === 'string' ? { derivation: input.derivation, claim: input.claim } : {}),
     };
-    const history = (Array.isArray(cur.history) ? cur.history : []).concat([release]).slice(-128);
+    const history = (Array.isArray(branchEntry.history) ? branchEntry.history : []).concat([release]).slice(-maxHistory);
+    const branches = { ...cur.branches, [branch]: { ...branchEntry, revision, current: release, history } };
     return {
       ok: true,
-      state: { revision, current: release, history },
-      events: [{ topic: '$publications.published', payload: { revision, opId: tx.opId } }],
+      state: buildState(cur.defaultBranch, branches, cur.routes),
+      events: [{ topic: '$publications.published', payload: { branch, revision, opId: tx.opId } }],
     };
   },
   query(state, input) {
-    const cur = state && typeof state === 'object' ? state : { revision: 0, current: null, history: [] };
+    const cur = normalizeState(state);
     if (input && typeof input === 'object') {
-      const hist = Array.isArray(cur.history) ? cur.history : [];
-      if (typeof input.opId === 'string') {
-        if (cur.current && cur.current.opId === input.opId) return cur.current;
-        return hist.find(r => r.opId === input.opId) || null;
+      if (input.kind === 'branches') {
+        const list = Object.keys(cur.branches).sort().map(name => {
+          const b = cur.branches[name];
+          return { name: b.name, revision: b.revision, current: b.current, policy: b.policy };
+        });
+        return { defaultBranch: cur.defaultBranch, branches: list, routes: cur.routes };
       }
+      if (typeof input.opId === 'string') {
+        const branchNames = typeof input.branch === 'string' ? [input.branch] : [cur.defaultBranch, ...Object.keys(cur.branches).filter(n => n !== cur.defaultBranch)];
+        for (const name of branchNames) {
+          const b = cur.branches[name];
+          if (!b) continue;
+          if (b.current && b.current.opId === input.opId) return b.current;
+          const found = (Array.isArray(b.history) ? b.history : []).find(r => r.opId === input.opId);
+          if (found) return found;
+        }
+        return null;
+      }
+      const targetName = typeof input.branch === 'string' ? input.branch : cur.defaultBranch;
+      const entry = cur.branches[targetName] || null;
+      const hist = entry && Array.isArray(entry.history) ? entry.history : [];
       if (Number.isSafeInteger(input.revision)) {
-        if (cur.current && cur.current.revision === input.revision) return cur.current;
+        if (entry && entry.current && entry.current.revision === input.revision) return entry.current;
         return hist.find(r => r.revision === input.revision) || null;
       }
       if (input.history === true) return hist;
+      if (typeof input.branch === 'string') {
+        return entry
+          ? { defaultBranch: cur.defaultBranch, branch: targetName, revision: entry.revision, current: entry.current, history: hist, policy: entry.policy }
+          : { defaultBranch: cur.defaultBranch, branch: targetName, revision: 0, current: null, history: [], policy: null };
+      }
     }
-    return cur;
+    return stateView(cur);
   },
 };
 `.trimStart()

@@ -10,6 +10,7 @@
 - [Log templates](TEMPLATES.md): many logs from one pinned reducer set, cheap per-session genesis, and upgrading logs with `planReducerSync`.
 - [Branching and merging](BRANCHING.md): Merkle branch identities, source-target admission, closed/open branches, registration, cherry-picks and selective merges.
 - [Performance](PERFORMANCE.md): the sync-v3 protocol, kernel cost model and the `pnpm bench` harness.
+- [Reducer worker](KERNEL_WORKER.md): reducer calls off the session thread (`reducerHost`), so a long call never stalls sync, storage, queries or signing.
 
 ## Package Guides
 

@@ -57,6 +57,8 @@ export interface ControlPassDeps {
   readonly holdControl?: boolean
   /** The control kernel dropped a restored frontier because an op sorted before it. */
   readonly onControlReset?: () => void
+  /** Wraps kernel materialization (the session lets fact ingestion run meanwhile). */
+  readonly whileMaterializing?: <T>(work: () => Promise<T>) => Promise<T>
 }
 
 function hasNonOpenSchedule(admission: JsonValue | null): boolean {
@@ -232,6 +234,8 @@ export class ReplicaKernels {
     const loader = this.#loading ??= (async () => {
       const { createSqliteCasDriver } = await import('chronolog-db')
       const wasmModule = this.#o.sqliteWasmModule ?? (this.#o.sqliteWasmLoader !== undefined ? await this.#o.sqliteWasmLoader() : undefined)
+      // A reducer worker opens its own driver from the same compiled module.
+      this.#o.sandboxOptions.reducerHost?.useSqliteWasm?.(wasmModule)
       return createSqliteCasDriver({ ...(wasmModule === undefined ? {} : { wasmModule }) })
     })()
     try {
@@ -302,8 +306,10 @@ export class ReplicaKernels {
           return !(ref.authorTimestampMs <= pf.closedThroughMs && !included.has(ref.opId))
         })
       }
+      const meanwhile = d.whileMaterializing ?? (<T>(work: () => Promise<T>): Promise<T> => work())
+      const control = this.#control
       try {
-        await this.#control.materialize(controlOps)
+        await meanwhile(() => control.materialize(controlOps))
       } catch (error) {
         if (!(error instanceof Error) || error.message !== 'KERNEL_FRONTIER_REWIND') throw error
         // An op sorts before a restored control frontier. Without that frontier's public ops the
@@ -312,7 +318,7 @@ export class ReplicaKernels {
         let parked = false
         if (this.#control.hasAdoptedFrontier && !this.#control.frontierHeld(opId => d.facts.holdsOp(opId))) {
           try {
-            await this.#control.materialize(controlOps, { parkBeforeFrontier: true })
+            await meanwhile(() => control.materialize(controlOps, { parkBeforeFrontier: true }))
             parked = true
           } catch (again) {
             if (!(again instanceof Error) || again.message !== 'KERNEL_FRONTIER_REWIND') throw again
@@ -320,9 +326,9 @@ export class ReplicaKernels {
         }
         if (!parked) {
           this.#retire(this.#control)
-          this.#control = this.newKernel({ blind: true })
+          const fresh = this.#control = this.newKernel({ blind: true })
           d.onControlReset?.()
-          await this.#control.materialize(controlOps)
+          await meanwhile(() => fresh.materialize(controlOps))
         }
       }
       await d.keyGroups.unsealAvailable(this.#control)
@@ -341,16 +347,20 @@ export class ReplicaKernels {
       const all = d.facts.kernelInputs(this.#o.blindHostMode)
       const evidence = d.facts.evidenceList()
       const needAll = evidence.length > 0 || d.admission.pinnedFrontier !== null || hasNonOpenSchedule(this.#control.topic('$admission'))
-      const pass = await materializeControl({
+      const probe = this.#control
+      // Read from the facts before ingestion may run (`meanwhile`).
+      const admissionOps = [...(needAll ? d.facts.allKernelInputs(this.#o.blindHostMode) : all).values()].map(admissionOpRef)
+      const pass = await meanwhile(() => materializeControl({
         logId: d.logId,
-        probe: this.#control,
+        probe,
         publicOps: controlOps,
-        admissionOps: [...(needAll ? d.facts.allKernelInputs(this.#o.blindHostMode) : all).values()].map(admissionOpRef),
+        admissionOps,
         evidence,
         pinnedFrontier: d.admission.pinnedFrontier,
         admitted: () => this.#admittedControl ??= this.newKernel({ blind: true }),
-      })
+      }))
       d.admission.decision = pass.admission
+      await d.facts.supersedeEvidence(pass.admission.supersededEvidence)
       await d.roster.refresh(pass.control)
       return { control: pass.control, all, rewrapped: await d.keyGroups.rewrapPendingLocalOps(pass.control) }
     }
@@ -378,6 +388,7 @@ export class ReplicaKernels {
         admitted: 'caller',
       })
       d.admission.decision = pass.admission
+      await d.facts.supersedeEvidence(pass.admission.supersededEvidence)
       return { control: pass.control, all, rewrapped: false }
     }
     d.admission.decision = await evaluateAdmission({

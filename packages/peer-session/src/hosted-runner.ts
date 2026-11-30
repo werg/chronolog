@@ -1,8 +1,8 @@
 import { bytesToHex } from '@chronolog/canonical'
-import { computeIncludedSetDigest, hasCheckpointCoverage, type AdmissionEvidence, type SigningIdentity } from '@chronolog/authority'
-import { readReplayCheckpoint, readReplayHistory, type QuickJsSandboxOptions } from '@chronolog/materializer'
-import { decodeEncryptedEnvelope, encodeSignedOperation, encryptedEnvelopeDigest } from '@chronolog/protocol'
-import { decodeDerivationNode, derivationInput, encodeCasNode, hashCasNode, MemoryBytesStore, parseCasRef, PUBLIC_CAS_STORE_PREFIX } from '@chronolog/records'
+import { hasCheckpointCoverage, type AdmissionEvidence, type SigningIdentity } from '@chronolog/authority'
+import { readReplayCheckpoint, type QuickJsSandboxOptions } from '@chronolog/materializer'
+import { decodeEncryptedEnvelope, encryptedEnvelopeDigest } from '@chronolog/protocol'
+import { encodeCasNode, hashCasNode, MemoryBytesStore, PUBLIC_CAS_STORE_PREFIX } from '@chronolog/records'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationSession, SessionCasNode } from './session.js'
@@ -45,12 +45,10 @@ export interface RunEphemeralHostedSessionOptions {
   readonly materializedSnapshot?: Uint8Array
   /**
    * A public checkpoint verified by the caller, with only the unfinalized suffix in publicOps.
-   * History readers may request an independently bounded replay of its signed operation bodies.
+   * The session starts from its admitted state; readers of the full signed history replay held
+   * history instead (checkpoint chains are state-based and keep only each step's suffix).
    */
-  readonly admittedCheckpoint?: {
-    readonly evidence: AdmissionEvidence
-    readonly replayCovered?: { readonly bytes: number; readonly operations: number }
-  }
+  readonly admittedCheckpoint?: { readonly evidence: AdmissionEvidence }
   readonly casMirrors?: readonly string[]
   readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
   readonly sqliteWasmModule?: WebAssembly.Module
@@ -175,24 +173,13 @@ export async function runEphemeralHostedSession<T>(
   const touched = { public: new Set<string>(), private: new Set<string>() }
   let stopTracking: (() => void) | undefined
   try {
-    let publicOps = [...options.publicOps]
+    const publicOps = [...options.publicOps]
     if (options.admittedCheckpoint !== undefined) {
-      const { evidence, replayCovered } = options.admittedCheckpoint
+      const { evidence } = options.admittedCheckpoint
       const payload = evidence.payload
       if (session.genesis.privateLog || !hasCheckpointCoverage(payload) || payload.logId !== session.logId) throw new Error('HOSTED_CHECKPOINT_SCOPE_INVALID')
-      if (replayCovered === undefined) {
-        const cache = await readReplayCheckpoint(session.cas, payload.derivation.outputRef, 'public')
-        await session.admission.bootstrapFromCheckpoint(evidence, { ...cache, derivation: payload.derivation })
-      } else {
-        const node = await session.cas.get(parseCasRef(payload.derivation.drvRef), 'public')
-        const historyRef = node === null ? undefined : derivationInput(decodeDerivationNode(node.bytes), 'history')
-        if (historyRef === undefined) throw new Error('HOSTED_CHECKPOINT_HISTORY_MISSING')
-        const history = await readReplayHistory(session.cas, historyRef, 'public', replayCovered)
-        const admitted = new Set((await readReplayCheckpoint(session.cas, payload.derivation.outputRef, 'public')).frontierOpIds)
-        const held = history.map(item => bytesToHex(item.opId)).filter(id => admitted.has(id))
-        if (computeIncludedSetDigest(held) !== payload.includedSetDigest) throw new Error('HOSTED_CHECKPOINT_HISTORY_MISSING')
-        publicOps = [...history.map(item => encodeSignedOperation(item.signed)), ...publicOps]
-      }
+      const cache = await readReplayCheckpoint(session.cas, payload.derivation.outputRef, 'public')
+      await session.admission.bootstrapFromCheckpoint(evidence, { ...cache, derivation: payload.derivation })
     }
     if (publicOps.length > 0 || options.encryptedEnvelopes.length > 0 || (options.evidence?.length ?? 0) > 0) {
       await session.mergeFacts({

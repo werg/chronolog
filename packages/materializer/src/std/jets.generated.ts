@@ -7,7 +7,7 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-ba55316d0e0cc3bd812ccdc755a41e77b293f0f736dfa8f559b9ca5d72302b43",
+    ref: "cas:sha256-53b329749a3b185da427c65d93ca63b61ca649c7a779fb3ec5c4ff73a3971d8c",
     imports: ["chronolog:crypto"],
     exports: ["authorizeLogTarget","parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
@@ -597,7 +597,7 @@ function verifyEvidenceForRule(rule, ev, members) { if ((__jet_c.p += 23024) > _
 /**
  * Evaluate time-scoped history admission + pinned checkpoint descent + equivocation detection.
  */
-function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 8240) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 9136) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const logId = String((input && input.logId) || '');
   const ops = Array.isArray(input && input.ops) ? input.ops : [];
   const evidence = Array.isArray(input && input.evidence) ? input.evidence : [];
@@ -634,7 +634,7 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
     .filter(x => { if ((__jet_c.p += 1360) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (x.ev && x.ev.payload && typeof x.ev.payload === 'object' && x.ev.payload.logId === logId && Number.isSafeInteger(x.closedMs)); } finally { __jet_c.d--; } })
     .sort((a, b) => { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (a.closedMs - b.closedMs || a.origIdx - b.origIdx); } finally { __jet_c.d--; } });
 
-  for (const item of indexed) { if ((__jet_c.p += 9904) > __jet_c.next) __jet_c.tick(); {
+  for (const item of indexed) { if ((__jet_c.p += 10064) > __jet_c.next) __jet_c.tick(); {
     const ev = item.ev;
     const p = ev.payload;
     let scope = typeof p.scopeId === 'string' ? byScope.get(p.scopeId) : undefined;
@@ -671,7 +671,7 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
       latestCheckpointIndex = item.origIdx;
     }
     verifiedIndices.push(item.origIdx);
-    verifiedRecords.push({ ev, opIds, scopeId: scope.scopeId, signers: res.signers, closedMs: item.closedMs });
+    verifiedRecords.push({ ev, index: item.origIdx, opIds, scopeId: scope.scopeId, signers: res.signers, closedMs: item.closedMs });
   } }
 
   // Honor locally pinned frontier (descent anchor)
@@ -703,29 +703,48 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
       list.push(rec);
     } }
   } }
-  for (const [key, list] of bySignerScope) { if ((__jet_c.p += 1552) > __jet_c.next) __jet_c.tick(); {
+  const supersededSet = new Set();
+  for (const [key, list] of bySignerScope) { if ((__jet_c.p += 2480) > __jet_c.next) __jet_c.tick(); {
     const sep = key.indexOf(':');
     const signer = key.slice(0, sep);
     const scopeId = key.slice(sep + 1);
     // Records are in closedThroughMs order. Equality and inclusion are transitive, so comparing
     // neighbours finds every signer/scope that equivocates in O(total coverage), not O(K^2 N).
-    for (let i = 0; i + 1 < list.length; i++) { if ((__jet_c.p += 3984) > __jet_c.next) __jet_c.tick(); {
+    const before = equivocations.length;
+    const contained = [];
+    for (let i = 0; i + 1 < list.length; i++) { if ((__jet_c.p += 4752) > __jet_c.next) __jet_c.tick(); {
       const a = list[i].ev.payload;
       const b = list[i + 1].ev.payload;
       if (a.closedThroughMs === b.closedThroughMs) {
         if (a.includedSetDigest !== b.includedSetDigest || a.stateRoot !== b.stateRoot || a.historyDigest !== b.historyDigest) {
           equivocations.push({ signer, scopeId, reason: 'conflicting_checkpoint_at_frontier' });
         }
-      } else if (a.includedSetDigest !== b.includedSetDigest) {
+        continue;
+      }
+      let dropped = false;
+      if (a.includedSetDigest !== b.includedSetDigest) {
         const bOps = new Set(list[i + 1].opIds);
-        for (const opId of list[i].opIds) { if ((__jet_c.p += 848) > __jet_c.next) __jet_c.tick(); {
+        for (const opId of list[i].opIds) { if ((__jet_c.p += 1008) > __jet_c.next) __jet_c.tick(); {
           if (!bOps.has(opId)) {
             equivocations.push({ signer, scopeId, reason: 'dropped_prior_inclusion', detail: opId });
+            dropped = true;
             break;
           }
         } }
       }
+      if (!dropped) contained.push([list[i], list[i + 1]]);
     } }
+    // A record a later record of the same scope contains, signed by at least its signers, adds
+    // nothing to the included set, the closed frontier or the scope handoff: it is superseded.
+    // Never for a signer/scope that equivocates, whose records stay as proof.
+    if (equivocations.length === before) {
+      for (const [a, b] of contained) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); {
+        if (a.signers.every(s => { if ((__jet_c.p += 240) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (b.signers.includes(s)); } finally { __jet_c.d--; } })) supersededSet.add(a.index);
+      } }
+    }
+  } }
+  for (const [key, list] of bySignerScope) { if ((__jet_c.p += 368) > __jet_c.next) __jet_c.tick(); {
+    if (equivocations.some(e => { if ((__jet_c.p += 464) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (e.signer + ':' + e.scopeId === key); } finally { __jet_c.d--; } })) for (const rec of list) { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); supersededSet.delete(rec.index); }
   } }
 
   return {
@@ -735,6 +754,7 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
     verifiedEvidenceIndices: verifiedIndices,
     latestCheckpointIndex,
     equivocations,
+    supersededEvidenceIndices: Array.from(supersededSet).filter(i => { if ((__jet_c.p += 144) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (i !== latestCheckpointIndex); } finally { __jet_c.d--; } }).sort((x, y) => { if ((__jet_c.p += 144) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (x - y); } finally { __jet_c.d--; } }),
   };
  } finally { __jet_c.d--; } }
 
@@ -941,7 +961,7 @@ function defaultAuthorizeOp(canFn, state, tx) { if ((__jet_c.p += 8080) > __jet_
   if (updates.length === 0) return { ok: false, code: 'invalid_input' };
   const topicAccess = (state && state.topicAccess && typeof state.topicAccess === 'object') ? state.topicAccess : {};
 
-  for (const u of updates) { if ((__jet_c.p += 11440) > __jet_c.next) __jet_c.tick(); {
+  for (const u of updates) { if ((__jet_c.p += 11760) > __jet_c.next) __jet_c.tick(); {
     const topic = u.topic;
     if (topic === '$admission') continue;
     if (topic === '$branches') {
@@ -958,7 +978,7 @@ function defaultAuthorizeOp(canFn, state, tx) { if ((__jet_c.p += 8080) > __jet_
       continue;
     }
     if (topic === '$publications') {
-      if (!canFn('publisher', actor, { atMs }) && !canFn('administrator', actor, { atMs })) {
+      if (!canFn('publisher', actor, { atMs }) && !canFn('administrator', actor, { atMs }) && !canFn('writer', actor, { atMs })) {
         return { ok: false, code: 'publisher_required' };
       }
       continue;
@@ -3650,16 +3670,25 @@ return { monotonicSeals, privateSeals, default: __jet_default };
   },
   "chronolog/publications": {
     spec: "chronolog/publications",
-    ref: "cas:sha256-ba8a70e7b7e096c4fef9e1cd7505a2b9a375536f994683ef52589aca88861857",
+    ref: "cas:sha256-70caa80ea6c4d493539f3862add2950b8a231b4a9f3c34d3c6f7e04428f2741a",
     imports: ["chronolog:crypto","chronolog:cas"],
     exports: ["signedReleases"],
     instantiate(__jet_rt, __jet_c) {
-if ((__jet_c.p += 2320) > __jet_c.next) __jet_c.tick();
+if ((__jet_c.p += 3888) > __jet_c.next) __jet_c.tick();
 const { verifyEd25519, canonicalJson } = __jet_rt.import("chronolog:crypto");
 const { get: casGet } = __jet_rt.import("chronolog:cas");
 const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
+const BRANCH_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const ROUTE_TARGET = /^(?:account:[A-Za-z0-9_.:-]{1,128}|pk:[0-9a-f]{64})$/;
+const SCOPE_NAME = /^[a-zA-Z0-9_.:-]{1,128}$/;
+const OPAQUE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+const FORMAT_V2 = 'chronolog-publications/v2';
+const MAX_BRANCHES = 64;
+const MAX_ROUTES = 512;
+const MAX_HISTORY_DEFAULT = 128;
+const MAX_HISTORY_BRANCH = 32;
 
 function buildersPolicy(ctx) { if ((__jet_c.p += 1040) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const b = ctx.topic('$builders');
@@ -3840,42 +3869,273 @@ function checkProvenance(input, tx, builders) { if ((__jet_c.p += 9744) > __jet_
   return null;
  } finally { __jet_c.d--; } }
 
-function isPublisher(ctx, author) { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  return ctx.can('publisher', author);
+function defaultBranchPolicy(kind) { if ((__jet_c.p += 1328) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  return kind === 'personal'
+    ? { kind: 'personal', write: { mode: 'restricted' }, read: { mode: 'restricted' } }
+    : { kind: 'shared', write: { mode: 'publishers' }, read: { mode: 'all' } };
  } finally { __jet_c.d--; } }
 
-function validPublicationPath(path) { if ((__jet_c.p += 1936) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function cleanStringList(raw, re, max) { if ((__jet_c.p += 1360) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length > max) return null;
+  const out = [];
+  for (const item of raw) { if ((__jet_c.p += 976) > __jet_c.next) __jet_c.tick(); {
+    if (typeof item !== 'string' || !re.test(item)) return null;
+    if (!out.includes(item)) out.push(item);
+  } }
+  out.sort();
+  return out;
+ } finally { __jet_c.d--; } }
+
+function cleanBranchPolicy(raw) { if ((__jet_c.p += 20816) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const kind = raw.kind === undefined ? 'shared' : raw.kind;
+  if (kind !== 'shared' && kind !== 'personal') return null;
+  const out = { kind };
+  if (raw.owner !== undefined && raw.owner !== null) {
+    if (typeof raw.owner !== 'object' || Array.isArray(raw.owner)) return null;
+    const owner = {};
+    if (raw.owner.accountId !== undefined) {
+      if (typeof raw.owner.accountId !== 'string' || !OPAQUE_ID.test(raw.owner.accountId)) return null;
+      owner.accountId = raw.owner.accountId;
+    }
+    if (raw.owner.publicKey !== undefined) {
+      if (typeof raw.owner.publicKey !== 'string' || !HEX32.test(raw.owner.publicKey)) return null;
+      owner.publicKey = raw.owner.publicKey;
+    }
+    if (Object.keys(owner).length > 0) out.owner = owner;
+  }
+  if (raw.label !== undefined && raw.label !== null) {
+    if (typeof raw.label !== 'string' || raw.label.length > 128) return null;
+    if (raw.label.trim()) out.label = raw.label.trim();
+  }
+  if (raw.description !== undefined && raw.description !== null) {
+    if (typeof raw.description !== 'string' || raw.description.length > 512) return null;
+    if (raw.description.trim()) out.description = raw.description.trim();
+  }
+  const wIn = raw.write && typeof raw.write === 'object' && !Array.isArray(raw.write) ? raw.write : defaultBranchPolicy(kind).write;
+  if (!['admins', 'publishers', 'restricted'].includes(wIn.mode)) return null;
+  const write = { mode: wIn.mode };
+  const wKeys = cleanStringList(wIn.keys, HEX32, 64);
+  if (wKeys === null) return null;
+  if (wKeys && wKeys.length) write.keys = wKeys;
+  const wScopes = cleanStringList(wIn.scopes, SCOPE_NAME, 32);
+  if (wScopes === null) return null;
+  if (wScopes && wScopes.length) write.scopes = wScopes;
+  if (wIn.allowOwnerAccount === false) write.allowOwnerAccount = false;
+  out.write = write;
+
+  const rIn = raw.read && typeof raw.read === 'object' && !Array.isArray(raw.read) ? raw.read : defaultBranchPolicy(kind).read;
+  if (!['all', 'members', 'restricted'].includes(rIn.mode)) return null;
+  const read = { mode: rIn.mode };
+  const rKeys = cleanStringList(rIn.keys, HEX32, 128);
+  if (rKeys === null) return null;
+  if (rKeys && rKeys.length) read.keys = rKeys;
+  const rAccounts = cleanStringList(rIn.accounts, OPAQUE_ID, 128);
+  if (rAccounts === null) return null;
+  if (rAccounts && rAccounts.length) read.accounts = rAccounts;
+  const rLinks = cleanStringList(rIn.links, OPAQUE_ID, 128);
+  if (rLinks === null) return null;
+  if (rLinks && rLinks.length) read.links = rLinks;
+  if (rIn.groups !== undefined) return null;
+  if (rIn.hidden === true) read.hidden = true;
+  out.read = read;
+  return out;
+ } finally { __jet_c.d--; } }
+
+
+function branchAttestedAccount(ctx, author) { if ((__jet_c.p += 3920) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (typeof author !== 'string' || !/^[0-9a-f]{64}$/.test(author)) return null;
+  const adm = ctx.topic('$admission');
+  const members = adm && typeof adm === 'object' ? adm.members : null;
+  if (!members || typeof members !== 'object') return null;
+  const bucket = members[author.slice(0, 2)];
+  const rec = (bucket && typeof bucket === 'object' && bucket[author]) || members[author] || null;
+  return rec && rec.attested && typeof rec.attested.accountId === 'string' ? rec.attested.accountId : null;
+ } finally { __jet_c.d--; } }
+/** May author write a branch governed by policy ({ ok } or { ok: false, code })? */
+function branchWriteAllowed(ctx, author, policy, isPublisher) { if ((__jet_c.p += 7632) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (ctx.can('administrator', author)) return { ok: true };
+  const p = policy && typeof policy === 'object' ? policy : null;
+  const write = p && p.write && typeof p.write === 'object' ? p.write : { mode: 'publishers' };
+  if (write.mode === 'admins') return { ok: false, code: 'admin_required' };
+  if (write.mode !== 'restricted') return isPublisher(ctx, author) ? { ok: true } : { ok: false, code: 'publisher_required' };
+  if (!ctx.can('writer', author)) return { ok: false, code: 'branch_write_forbidden' };
+  if (Array.isArray(write.keys) && write.keys.includes(author)) return { ok: true };
+  if (Array.isArray(write.scopes)) {
+    for (const s of write.scopes) { if ((__jet_c.p += 1040) > __jet_c.next) __jet_c.tick(); {
+      if (typeof s === 'string' && ctx.can(s.startsWith('scope:') ? s : 'scope:' + s, author)) return { ok: true };
+    } }
+  }
+  const owner = p && p.owner && typeof p.owner === 'object' ? p.owner : null;
+  if (owner && owner.publicKey === author) return { ok: true };
+  if (owner && typeof owner.accountId === 'string' && write.allowOwnerAccount !== false && branchAttestedAccount(ctx, author) === owner.accountId) return { ok: true };
+  return { ok: false, code: 'branch_write_forbidden' };
+ } finally { __jet_c.d--; } }
+
+const isPublisher = (ctx, author) => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (ctx.can('publisher', author)); } finally { __jet_c.d--; } };
+function canWriteBranch(ctx, author, policy) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  return branchWriteAllowed(ctx, author, policy || defaultBranchPolicy('shared'), isPublisher);
+ } finally { __jet_c.d--; } }
+
+/**
+ * The stored state: `{ format, defaultBranch, branches: { [name]: { name, revision, current,
+ * history, policy } }, routes }`. Each release lives once, under its branch; `query` derives the
+ * default branch's `revision` / `current` / `history` view from it.
+ */
+function normalizeState(state) { if ((__jet_c.p += 4016) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (state && typeof state === 'object' && state.format === FORMAT_V2 && state.branches && typeof state.branches === 'object' && !Array.isArray(state.branches)) {
+    const defaultBranch = typeof state.defaultBranch === 'string' && BRANCH_NAME.test(state.defaultBranch) ? state.defaultBranch : 'main';
+    const routes = state.routes && typeof state.routes === 'object' && !Array.isArray(state.routes) ? state.routes : {};
+    return { defaultBranch, branches: state.branches, routes };
+  }
+  return { defaultBranch: 'main', branches: {}, routes: {} };
+ } finally { __jet_c.d--; } }
+
+function buildState(defaultBranch, branches, routes) { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  return { format: FORMAT_V2, defaultBranch, branches, routes };
+ } finally { __jet_c.d--; } }
+
+/** The default branch's release view over the whole state (what `query()` answers). */
+function stateView(cur) { if ((__jet_c.p += 2384) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const def = cur.branches[cur.defaultBranch] || null;
+  return {
+    format: FORMAT_V2,
+    defaultBranch: cur.defaultBranch,
+    revision: def ? def.revision : 0,
+    current: def ? def.current : null,
+    history: def && Array.isArray(def.history) ? def.history : [],
+    branches: cur.branches,
+    routes: cur.routes,
+  };
+ } finally { __jet_c.d--; } }
+
+function validPublicationPath(path) { if ((__jet_c.p += 2768) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (typeof path !== 'string' || path.length === 0 || path.length > 512 || path.startsWith('/')) return false;
   for (let i = 0; i < path.length; i++) { if ((__jet_c.p += 1232) > __jet_c.next) __jet_c.tick(); {
     const code = path.charCodeAt(i);
     if (code < 0x20 || code === 0x7f || code === 0x5c) return false;
   } }
   const parts = path.split('/');
+  if (parts[0] === '_tendril' || parts[0] === '_publications' || parts[0].startsWith('~')) return false;
   return !parts.some(p => { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (p.length === 0 || p === '.' || p === '..'); } finally { __jet_c.d--; } });
  } finally { __jet_c.d--; } }
 
 const signedReleases = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 22192) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-    if (!isPublisher(ctx, tx.author)) return { ok: false, code: 'publisher_required' };
+  reduce(state, tx, ctx) { if ((__jet_c.p += 54704) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const builders = buildersPolicy(ctx);
     if (builders.distrusted && typeof builders.distrusted === 'object' && Object.prototype.hasOwnProperty.call(builders.distrusted, tx.author)) {
       return { ok: false, code: 'publisher_distrusted' };
     }
-    const cur = state && typeof state === 'object' ? state : { revision: 0, current: null, history: [] };
+    const cur = normalizeState(state);
     const input = tx.payload;
-    if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_publication' };
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_publication' };
+
+    if (input.action === 'configureBranch') {
+      if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
+      const existing = cur.branches[input.branch] || null;
+      const isAdmin = ctx.can('administrator', tx.author);
+      if (!isAdmin) {
+        // A branch owner may update label/description only on an existing branch they own.
+        if (!existing || !canWriteBranch(ctx, tx.author, existing.policy).ok) return { ok: false, code: 'admin_required' };
+        const p = input.policy && typeof input.policy === 'object' ? input.policy : null;
+        if (!p || Object.keys(p).some(k => { if ((__jet_c.p += 336) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k !== 'label' && k !== 'description'); } finally { __jet_c.d--; } })) return { ok: false, code: 'admin_required' };
+        const merged = cleanBranchPolicy({ ...existing.policy, ...p });
+        if (!merged) return { ok: false, code: 'invalid_branch_policy' };
+        const branches = { ...cur.branches, [input.branch]: { ...existing, policy: merged } };
+        return {
+          ok: true,
+          state: buildState(cur.defaultBranch, branches, cur.routes),
+          events: [{ topic: '$publications.branch_configured', payload: { branch: input.branch } }],
+        };
+      }
+      if (!existing && Object.keys(cur.branches).length >= MAX_BRANCHES) return { ok: false, code: 'too_many_branches' };
+      const policy = cleanBranchPolicy(input.policy);
+      if (!policy) return { ok: false, code: 'invalid_branch_policy' };
+      const nextEntry = existing
+        ? { ...existing, policy }
+        : { name: input.branch, revision: 0, current: null, history: [], policy };
+      const branches = { ...cur.branches, [input.branch]: nextEntry };
+      return {
+        ok: true,
+        state: buildState(cur.defaultBranch, branches, cur.routes),
+        events: [{ topic: '$publications.branch_configured', payload: { branch: input.branch } }],
+      };
+    }
+
+    if (input.action === 'deleteBranch') {
+      if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
+      if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
+      if (input.branch === cur.defaultBranch) return { ok: false, code: 'cannot_delete_default_branch' };
+      if (!Object.prototype.hasOwnProperty.call(cur.branches, input.branch)) return { ok: false, code: 'branch_not_found' };
+      const branches = {};
+      for (const k of Object.keys(cur.branches)) { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (k !== input.branch) branches[k] = cur.branches[k]; }
+      const routes = {};
+      for (const k of Object.keys(cur.routes)) { if ((__jet_c.p += 720) > __jet_c.next) __jet_c.tick(); if (cur.routes[k] !== input.branch) routes[k] = cur.routes[k]; }
+      return {
+        ok: true,
+        state: buildState(cur.defaultBranch, branches, routes),
+        events: [{ topic: '$publications.branch_deleted', payload: { branch: input.branch } }],
+      };
+    }
+
+    if (input.action === 'setDefaultBranch') {
+      if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
+      if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
+      if (!Object.prototype.hasOwnProperty.call(cur.branches, input.branch)) return { ok: false, code: 'branch_not_found' };
+      return {
+        ok: true,
+        state: buildState(input.branch, cur.branches, cur.routes),
+        events: [{ topic: '$publications.default_branch', payload: { branch: input.branch } }],
+      };
+    }
+
+    if (input.action === 'setRoute' || input.action === 'deleteRoute') {
+      if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
+      if (typeof input.target !== 'string' || !ROUTE_TARGET.test(input.target)) return { ok: false, code: 'invalid_route_target' };
+      if (input.action === 'deleteRoute') {
+        const routes = {};
+        for (const k of Object.keys(cur.routes)) { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (k !== input.target) routes[k] = cur.routes[k]; }
+        return {
+          ok: true,
+          state: buildState(cur.defaultBranch, cur.branches, routes),
+          events: [{ topic: '$publications.route_updated', payload: { target: input.target, branch: null } }],
+        };
+      }
+      if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
+      if (!Object.prototype.hasOwnProperty.call(cur.branches, input.branch)) return { ok: false, code: 'branch_not_found' };
+      if (!Object.prototype.hasOwnProperty.call(cur.routes, input.target) && Object.keys(cur.routes).length >= MAX_ROUTES) {
+        return { ok: false, code: 'too_many_routes' };
+      }
+      const routes = { ...cur.routes, [input.target]: input.branch };
+      return {
+        ok: true,
+        state: buildState(cur.defaultBranch, cur.branches, routes),
+        events: [{ topic: '$publications.route_updated', payload: { target: input.target, branch: input.branch } }],
+      };
+    }
+
+    const branch = input.branch === undefined ? cur.defaultBranch : input.branch;
+    if (typeof branch !== 'string' || !BRANCH_NAME.test(branch)) return { ok: false, code: 'invalid_branch' };
+    const existing = cur.branches[branch] || null;
+    if (!existing && Object.keys(cur.branches).length >= MAX_BRANCHES) return { ok: false, code: 'too_many_branches' };
+    const branchEntry = existing || { name: branch, revision: 0, current: null, history: [], policy: defaultBranchPolicy('shared') };
+    const auth = canWriteBranch(ctx, tx.author, branchEntry.policy);
+    if (!auth.ok) return auth;
+    const maxHistory = branch === cur.defaultBranch ? MAX_HISTORY_DEFAULT : MAX_HISTORY_BRANCH;
 
     if (input.action === 'rollback') {
-      const hist = Array.isArray(cur.history) ? cur.history : [];
+      const hist = Array.isArray(branchEntry.history) ? branchEntry.history : [];
       const target = input.opId !== undefined
         ? hist.find(r => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (r.opId === input.opId); } finally { __jet_c.d--; } })
         : Number.isSafeInteger(input.revision)
           ? hist.find(r => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (r.revision === input.revision); } finally { __jet_c.d--; } })
           : null;
       if (!target || !Array.isArray(target.files)) return { ok: false, code: 'publication_not_found' };
-      const revision = cur.revision + 1;
+      const revision = branchEntry.revision + 1;
       const release = {
         revision,
+        branch,
         opId: tx.opId,
         author: tx.author,
         timestampMs: tx.authorTimestampMs,
@@ -3885,18 +4145,19 @@ const signedReleases = {
         ...(typeof target.derivation === 'string' ? { derivation: target.derivation, claim: target.claim } : {}),
         rollbackOf: target.revision,
       };
-      const history = hist.concat([release]).slice(-128);
+      const history = hist.concat([release]).slice(-maxHistory);
+      const branches = { ...cur.branches, [branch]: { ...branchEntry, revision, current: release, history } };
       return {
         ok: true,
-        state: { revision, current: release, history },
-        events: [{ topic: '$publications.published', payload: { revision, opId: tx.opId, rollbackOf: target.revision } }],
+        state: buildState(cur.defaultBranch, branches, cur.routes),
+        events: [{ topic: '$publications.published', payload: { branch, revision, opId: tx.opId, rollbackOf: target.revision } }],
       };
     }
 
     if (input.action !== 'publish' || typeof input.entry !== 'string' || !Array.isArray(input.files) || input.files.length === 0) {
       return { ok: false, code: 'invalid_publication' };
     }
-    if (input.expectedRevision !== undefined && input.expectedRevision !== cur.revision) {
+    if (input.expectedRevision !== undefined && input.expectedRevision !== branchEntry.revision) {
       return { ok: false, code: 'publication_revision_conflict' };
     }
     if (input.treeRoot !== undefined && (typeof input.treeRoot !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(input.treeRoot))) {
@@ -3919,9 +4180,10 @@ const signedReleases = {
       files.push({ path: f.path, hash: f.hash, size: f.size, type: f.type });
     } }
     if (!files.some(f => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (f.path === input.entry); } finally { __jet_c.d--; } })) return { ok: false, code: 'publication_entry_missing' };
-    const revision = cur.revision + 1;
+    const revision = branchEntry.revision + 1;
     const release = {
       revision,
+      branch,
       opId: tx.opId,
       author: tx.author,
       timestampMs: tx.authorTimestampMs,
@@ -3930,28 +4192,50 @@ const signedReleases = {
       ...(typeof input.treeRoot === 'string' ? { treeRoot: input.treeRoot } : {}),
       ...(typeof input.derivation === 'string' ? { derivation: input.derivation, claim: input.claim } : {}),
     };
-    const history = (Array.isArray(cur.history) ? cur.history : []).concat([release]).slice(-128);
+    const history = (Array.isArray(branchEntry.history) ? branchEntry.history : []).concat([release]).slice(-maxHistory);
+    const branches = { ...cur.branches, [branch]: { ...branchEntry, revision, current: release, history } };
     return {
       ok: true,
-      state: { revision, current: release, history },
-      events: [{ topic: '$publications.published', payload: { revision, opId: tx.opId } }],
+      state: buildState(cur.defaultBranch, branches, cur.routes),
+      events: [{ topic: '$publications.published', payload: { branch, revision, opId: tx.opId } }],
     };
    } finally { __jet_c.d--; } },
-  query(state, input) { if ((__jet_c.p += 4496) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-    const cur = state && typeof state === 'object' ? state : { revision: 0, current: null, history: [] };
+  query(state, input) { if ((__jet_c.p += 8816) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    const cur = normalizeState(state);
     if (input && typeof input === 'object') {
-      const hist = Array.isArray(cur.history) ? cur.history : [];
-      if (typeof input.opId === 'string') {
-        if (cur.current && cur.current.opId === input.opId) return cur.current;
-        return hist.find(r => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (r.opId === input.opId); } finally { __jet_c.d--; } }) || null;
+      if (input.kind === 'branches') {
+        const list = Object.keys(cur.branches).sort().map(name => { if ((__jet_c.p += 1040) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+          const b = cur.branches[name];
+          return { name: b.name, revision: b.revision, current: b.current, policy: b.policy };
+         } finally { __jet_c.d--; } });
+        return { defaultBranch: cur.defaultBranch, branches: list, routes: cur.routes };
       }
+      if (typeof input.opId === 'string') {
+        const branchNames = typeof input.branch === 'string' ? [input.branch] : [cur.defaultBranch, ...Object.keys(cur.branches).filter(n => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (n !== cur.defaultBranch); } finally { __jet_c.d--; } })];
+        for (const name of branchNames) { if ((__jet_c.p += 1936) > __jet_c.next) __jet_c.tick(); {
+          const b = cur.branches[name];
+          if (!b) continue;
+          if (b.current && b.current.opId === input.opId) return b.current;
+          const found = (Array.isArray(b.history) ? b.history : []).find(r => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (r.opId === input.opId); } finally { __jet_c.d--; } });
+          if (found) return found;
+        } }
+        return null;
+      }
+      const targetName = typeof input.branch === 'string' ? input.branch : cur.defaultBranch;
+      const entry = cur.branches[targetName] || null;
+      const hist = entry && Array.isArray(entry.history) ? entry.history : [];
       if (Number.isSafeInteger(input.revision)) {
-        if (cur.current && cur.current.revision === input.revision) return cur.current;
+        if (entry && entry.current && entry.current.revision === input.revision) return entry.current;
         return hist.find(r => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (r.revision === input.revision); } finally { __jet_c.d--; } }) || null;
       }
       if (input.history === true) return hist;
+      if (typeof input.branch === 'string') {
+        return entry
+          ? { defaultBranch: cur.defaultBranch, branch: targetName, revision: entry.revision, current: entry.current, history: hist, policy: entry.policy }
+          : { defaultBranch: cur.defaultBranch, branch: targetName, revision: 0, current: null, history: [], policy: null };
+      }
     }
-    return cur;
+    return stateView(cur);
    } finally { __jet_c.d--; } },
 };
 

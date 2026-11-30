@@ -104,6 +104,7 @@ export type {
   TopicUpdate,
 } from '@chronolog/protocol'
 export { STANDARD_MODULE_SOURCES, STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
+export { createWorkerReducerHost, WorkerReducerHost, type ReducerHost, type ReducerLane, type ReducerSandbox, type ReducerWorkerEndpoint, type WorkerReducerHostOptions } from '@chronolog/materializer/reducer-host'
 export type { ApplicationPeerLink, ApplicationPeerConnectOptions, ApplicationPeerDiagnostics, ApplicationPeerLinkStats, ApplicationPeerLiveDiagnostics } from './network.js'
 export type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
 export * from './live-view.js'

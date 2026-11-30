@@ -14,7 +14,8 @@
     "./kernel": "./src/kernel.ts",
     "./testing": "./src/testing.ts",
     "./mirror": "./src/mirror.ts",
-    "./workerd-plugin": "./src/workerd-plugin.ts"
+    "./workerd-plugin": "./src/workerd-plugin.ts",
+    "./reducer-worker": "./src/reducer-worker.ts"
   },
   "dependencies": {
     "@chronolog/authority": "workspace:*",

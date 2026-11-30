@@ -98,13 +98,13 @@ describe('in-band WebRTC signals on a peer link', () => {
     closes.push(async () => { await Promise.allSettled(links.map(link => link.close())) })
     await links[1]!.synchronize()
 
-    // A's merge of B's next facts hangs: the link's processor is stuck behind sync work.
-    const merge = a.mergeFacts.bind(a)
+    // A's ingest of B's next facts hangs: the link's processor is stuck behind sync work.
+    const merge = a.ingestFacts.bind(a)
     let release!: () => void
     const released = new Promise<void>(resolve => { release = resolve })
     let entered!: () => void
     const busy = new Promise<void>(resolve => { entered = resolve })
-    a.mergeFacts = async (...args: Parameters<typeof merge>) => { entered(); await released; return merge(...args) }
+    a.ingestFacts = async (...args: Parameters<typeof merge>) => { entered(); await released; return merge(...args) }
     try {
       await b.command('add', { i: 1 })
       await busy
@@ -112,7 +112,7 @@ describe('in-band WebRTC signals on a peer link', () => {
       await sideA.receivedCount(1)
       expect(sideA.received).toEqual([{ kind: 'candidate', candidate: { candidate: 'candidate:busy' } }])
     } finally {
-      a.mergeFacts = merge
+      a.ingestFacts = merge
       release()
     }
   })

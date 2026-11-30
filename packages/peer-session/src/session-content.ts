@@ -25,7 +25,7 @@ import {
   evaluateDerivation,
   type DerivationSaltKeys,
   type DerivationEvalResult,
-  type QuickJsSandbox,
+  type ReducerSandbox,
   type WasiDerivationRunner,
 } from '@chronolog/materializer'
 import { createCasMirrorClient } from './cas-mirror.js'
@@ -56,7 +56,7 @@ export interface SessionContentOptions {
   readonly content: ApplicationContent
   readonly isSelfReader: () => boolean
   readonly topic: (name: string) => JsonValue | null
-  readonly sandbox: () => QuickJsSandbox
+  readonly sandbox: () => ReducerSandbox
   readonly submit: (input: ApplicationSubmission) => Promise<ApplicationOperation>
   /** Client derivation verification trust (`trust` / `sample` / `full`, faults, local distrust). */
   readonly derivations?: () => DerivationTrust
@@ -165,6 +165,8 @@ export class SessionContent {
     readonly files: readonly { readonly path: string; readonly bytes?: Uint8Array; readonly hash?: string; readonly size?: number; readonly type: string }[]
     readonly includeTreeRoot?: boolean
     readonly expectedRevision?: number
+    /** The `$publications` branch (default: the default branch). */
+    readonly branch?: string
   } & OpOptions): Promise<ApplicationOperation> {
     const descriptors: { readonly path: string; readonly hash: string; readonly size: number; readonly type: string }[] = []
     const treeEntries: Record<string, string> = {}
@@ -198,6 +200,7 @@ export class SessionContent {
         topic: '$publications',
         input: {
           action: 'publish',
+          ...(options.branch === undefined ? {} : { branch: options.branch }),
           entry: options.entry,
           files: descriptors as unknown as JsonValue,
           ...(treeRoot === undefined ? {} : { treeRoot }),
@@ -207,7 +210,7 @@ export class SessionContent {
     })
   }
 
-  async rollbackRelease(options: { readonly revision?: number; readonly opId?: string } & OpOptions): Promise<ApplicationOperation> {
+  async rollbackRelease(options: { readonly revision?: number; readonly opId?: string; readonly branch?: string } & OpOptions): Promise<ApplicationOperation> {
     check(options.revision !== undefined || options.opId !== undefined, 'PUBLICATION_ROLLBACK_TARGET_REQUIRED')
     return this.#o.submit({
       visibility: 'public',
@@ -217,6 +220,7 @@ export class SessionContent {
         topic: '$publications',
         input: {
           action: 'rollback',
+          ...(options.branch === undefined ? {} : { branch: options.branch }),
           ...(options.revision === undefined ? {} : { revision: options.revision }),
           ...(options.opId === undefined ? {} : { opId: options.opId }),
         },

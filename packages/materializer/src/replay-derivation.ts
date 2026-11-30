@@ -30,7 +30,8 @@ const ENGINE_BYTES = utf8(canonicalJson({
 }))
 export const REPLAY_ENGINE_REF = casRef(computeCasHash(ENGINE_BYTES))
 const HASH = /^[0-9a-f]{64}$/u
-const MAX_OPERATIONS = 100_000
+/** Operations one replay step verifies and replays; a state-based step counts only its suffix. */
+const MAX_OPERATIONS = 1_000_000
 const MAX_REPLAY_BASE_DEPTH = 64
 
 /**
@@ -577,7 +578,7 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
     history.push(entry)
     verifiedInputs.push({ core: verified.core, opId: verified.opId, ...verified.core.encryptionContext })
   }
-  if ((base?.headers.length ?? 0) + verifiedInputs.length > MAX_OPERATIONS) throw new Error('REPLAY_OPERATION_LIMIT')
+  if (verifiedInputs.length > MAX_OPERATIONS) throw new Error('REPLAY_OPERATION_LIMIT')
   verifiedInputs.sort(compareInputOrder)
   const context: ReplayContext = {
     format: 'chronolog-replay-context/v1', scope,

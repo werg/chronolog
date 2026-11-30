@@ -54,6 +54,7 @@ import {
   type DerivationSaltKeys,
   type KernelOperationOrder,
   type QuickJsSandboxOptions,
+  type ReducerHost,
   type TopicKernel,
   type WasiDerivationRunner,
 } from '@chronolog/materializer'
@@ -162,6 +163,9 @@ export type {
 } from './session-model.js'
 
 type OpOptions = { readonly operationId?: string; readonly authorTimestampMs?: bigint }
+
+/** A read stops waiting for materialization once one reducer call has run this long (`#settleForRead`). */
+const LONG_CALL_READ_MS = 250
 
 export interface OpenApplicationSessionOptions<D extends ApplicationDefinition = ApplicationDefinition> extends QuickJsSandboxOptions {
   readonly device: ApplicationDevice
@@ -321,6 +325,16 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   #closing?: Promise<void>
   #tail: Promise<unknown> = Promise.resolve()
   #writeTail: Promise<unknown> = Promise.resolve()
+  /**
+   * Excludes fact ingestion from serial tasks, except while a rematerialization waits on its
+   * kernels (`#whileMaterializing`): links keep storing and acknowledging operations while a long
+   * reducer call runs, and the next pass folds them (docs/KERNEL_WORKER.md).
+   */
+  readonly #factsLock = new FactsLock()
+  /** Where reducer calls run (`options.reducerHost`); reads ask it whether a long call is running. */
+  readonly #reducerHost: ReducerHost | undefined
+  /** True while a serial task holds `#factsLock` (only serial tasks rematerialize after open). */
+  #serialHoldsFacts = false
   #materializeDirty = false
   #materializePromise: Promise<void> | null = null
 
@@ -349,7 +363,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const sandboxOptions: QuickJsSandboxOptions = {
       ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
       ...(options.sqliteDriver === undefined ? {} : { sqliteDriver: options.sqliteDriver }),
+      // Reducer calls off this thread when the embedder supplies a worker host (docs/KERNEL_WORKER.md).
+      ...(options.reducerHost === undefined ? {} : { reducerHost: options.reducerHost }),
     }
+    this.#reducerHost = options.reducerHost
     this.#sandboxOptions = sandboxOptions
     this.#kernels = new ReplicaKernels({
       genesisBytes: this.genesisBytes,
@@ -1144,12 +1161,36 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   // ---- lanes & materialization scheduling ----
 
   #serial<T>(work: () => Promise<T>): Promise<T> {
-    const task = this.#tail.then(() => {
+    const task = this.#tail.then(async () => {
       if (this.#closed) throw new Error('SESSION_CLOSED')
-      return work()
+      await this.#factsLock.acquire()
+      this.#serialHoldsFacts = true
+      try {
+        return await work()
+      } finally {
+        this.#serialHoldsFacts = false
+        this.#factsLock.release()
+      }
     })
     this.#tail = task.catch(() => undefined)
     return task
+  }
+
+  /**
+   * Run kernel materialization with fact ingestion allowed meanwhile: kernels read only the inputs
+   * they were given (and held facts, which ingestion only adds to), so ingestion cannot change
+   * this pass; what it adds is folded by the next one.
+   */
+  async #whileMaterializing<T>(work: () => Promise<T>): Promise<T> {
+    if (!this.#serialHoldsFacts) return work()
+    this.#serialHoldsFacts = false
+    this.#factsLock.release()
+    try {
+      return await work()
+    } finally {
+      await this.#factsLock.acquire()
+      this.#serialHoldsFacts = true
+    }
   }
 
   #writeLane<T>(work: () => Promise<T>): Promise<T> {
@@ -1178,6 +1219,31 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       }
     })
     return this.#materializePromise
+  }
+
+  /**
+   * For reads: wait for pending materialization as `#flushPendingMaterialization` does, unless a
+   * single reducer call has been running for `LONG_CALL_READ_MS` on a reducer worker. Then the read
+   * answers from the last committed state (coherent: the kernel commits a pass atomically), so a
+   * long call never blocks queries (docs/KERNEL_WORKER.md).
+   */
+  async #settleForRead(): Promise<void> {
+    const host = this.#reducerHost
+    if (host?.callRunningFor === undefined || (this.#materializePromise === null && !this.#materializeDirty)) return this.#flushPendingMaterialization()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const long = new Promise<void>(resolve => {
+      const check = (): void => {
+        const running = host.callRunningFor?.() ?? null
+        if (running !== null && running >= LONG_CALL_READ_MS) { resolve(); return }
+        timer = setTimeout(check, running === null ? LONG_CALL_READ_MS : Math.max(10, LONG_CALL_READ_MS - running))
+      }
+      check()
+    })
+    try {
+      await Promise.race([this.#flushPendingMaterialization(), long])
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   async #flushPendingMaterialization(): Promise<void> {
@@ -1771,6 +1837,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const prevKernel = this.#kernel
     const prevOutcomeList = this.#kernel.materializedOutcomes
     const prevRestores = this.#kernel.cacheRestores
+    const factCountAtStart = this.#facts.publicOpCount + this.#facts.envelopeCount
 
     try {
       await this.#controlSnapshots.restorePending()
@@ -1784,6 +1851,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         hasMirrors: this.#casApi.hasMirrors,
         holdControl: this.#controlSnapshots.provisional,
         onControlReset: () => this.#controlSnapshots.controlReset(),
+        whileMaterializing: work => this.#whileMaterializing(work),
       })
       const decision = this.#admission.decision
       // A newer checkpoint excludes ops the adopted frontier covers. With their history held the
@@ -1837,7 +1905,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       let park = this.#parkFor === this.#kernel && this.#parkFacts === this.#facts.publicOpCount + this.#facts.envelopeCount
       const parkOptions = (): { readonly parkBeforeFrontier?: true } => (park ? { parkBeforeFrontier: true } : {})
       try {
-        localResult = await this.#kernel.materialize(eligibleLocal, { ...folded, ...parkOptions() })
+        localResult = await this.#whileMaterializing(() => this.#kernel.materialize(eligibleLocal, { ...folded, ...parkOptions() }))
       } catch (error) {
         if (!rewind(error)) throw error
         if (this.#kernel.hasAdoptedFrontier && !this.#kernel.frontierHeld(held)) {
@@ -1846,12 +1914,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
           // arrives, instead of rebuilding from genesis plus the few ops held.
           park = true
           try {
-            localResult = await this.#kernel.materialize(eligibleLocal, { ...folded, parkBeforeFrontier: true })
+            localResult = await this.#whileMaterializing(() => this.#kernel.materialize(eligibleLocal, { ...folded, parkBeforeFrontier: true }))
           } catch (again) {
             if (!rewind(again)) throw again
             await this.#kernels.rebuildMain(held)
             everyOp()
-            localResult = await this.#kernel.materialize(eligibleLocal, { parkBeforeFrontier: true })
+            localResult = await this.#whileMaterializing(() => this.#kernel.materialize(eligibleLocal, { parkBeforeFrontier: true }))
           }
         } else {
           // An op sorts before state folded into a snapshot frontier: drop the frontier and replay
@@ -1859,23 +1927,24 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
           park = false
           this.#kernels.replace(this.#kernels.newKernel())
           everyOp()
-          localResult = await this.#kernel.materialize(eligibleLocal)
+          localResult = await this.#whileMaterializing(() => this.#kernel.materialize(eligibleLocal))
         }
       }
       const foldedNow = this.#kernel.frontierOrderLength > 0 ? folded : undefined
       if (localResult.pendingDependencies.some(dep => !dep.startsWith('history/')) && this.#casApi.hasMirrors) {
-        if (await this.#casApi.pullMissingFromMirrors(this.missingCasDependencies()) > 0) localResult = await this.#kernel.materialize(eligibleLocal, { ...foldedNow, ...parkOptions() })
+        if (await this.#casApi.pullMissingFromMirrors(this.missingCasDependencies()) > 0) localResult = await this.#whileMaterializing(() => this.#kernel.materialize(eligibleLocal, { ...foldedNow, ...parkOptions() }))
       }
       if (await this.#kernels.needsRebuild(this.#kernel.topic('$reducers'))) {
         // Rebuild with the SQLite driver: from the adopted frontier when its history is not held.
         const rebuilt = await this.#kernels.rebuiltMain(held)
         everyOp()
-        localResult = await rebuilt.kernel.materialize(eligibleLocal, rebuilt.resumed ? { parkBeforeFrontier: true } : {})
+        localResult = await this.#whileMaterializing(() => rebuilt.kernel.materialize(eligibleLocal, rebuilt.resumed ? { parkBeforeFrontier: true } : {}))
         this.#kernels.replace(rebuilt.kernel, { keepFrontier: rebuilt.resumed })
         park = rebuilt.resumed
       }
       this.#parkFor = park && localResult.skippedOpIds.length > 0 ? this.#kernel : null
-      this.#parkFacts = this.#facts.publicOpCount + this.#facts.envelopeCount
+      // Facts ingested while the kernel ran are not part of this pass.
+      this.#parkFacts = factCountAtStart
       // While a snapshot is provisional, roles come from this replica's own control replay.
       await this.#roster.refresh(this.#controlView())
       // Keys of private groups live in encrypted registry topics, so they open only after the main
@@ -1892,7 +1961,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         this.#scheduleCachePersist()
       }
 
-      const finalKernel = await this.#kernels.materializeFinal(allByOpId.values(), decision)
+      const finalKernel = await this.#whileMaterializing(() => this.#kernels.materializeFinal(allByOpId.values(), decision))
       this.#lastFinalRevision = finalKernel === null ? null : toMaterializedRevision(finalKernel.revision('final'), this.#basis())
       if (this.#cachedSignalPolicy !== null && this.#cachedSignalPolicy.stateRoot !== this.#lastLocalRevision.stateRoot) {
         this.#cachedSignalPolicy = null
@@ -2005,9 +2074,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     readonly revision: MaterializedRevision
     readonly value: unknown
   }> {
-    await this.#flushPendingMaterialization()
+    await this.#settleForRead()
     if (this.definition !== undefined && Object.hasOwn(this.definition.queries, name)) {
-      const view = await this.readView()
+      const view = await this.readView({ settled: false })
       try {
         const value = await this.definition.queries[name]!.read(view as never, input as never)
         return { applicationId: this.applicationId, revision: view.revision, value }
@@ -2035,7 +2104,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   /** Describe available commands and queries (from local definition or in-chain reducer describe() exports). */
   async describe(): Promise<ApplicationDescription> {
-    await this.#flushPendingMaterialization()
+    await this.#settleForRead()
     if (this.definition !== undefined) return describeApplication(this.definition)
     const stateRoot = this.#lastLocalRevision.stateRoot
     if (this.#cachedDescription !== null && this.#cachedDescription.stateRoot === stateRoot) {
@@ -2160,7 +2229,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * kernel commits a pass atomically, and `onChange` reports the revision that follows.
    */
   async readView(options: { readonly view?: 'local' | 'final'; readonly settled?: boolean } = {}): Promise<ApplicationReadView> {
-    if (options.settled !== false) await this.#flushPendingMaterialization()
+    if (options.settled !== false) await this.#settleForRead()
     const viewKind = options.view ?? 'local'
     this.#finalityGuard(viewKind)
     const kernel = viewKind === 'final' ? this.#kernels.final : this.#kernel
@@ -2718,22 +2787,43 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     }
   }
 
-  mergeFacts(facts: SessionFacts, options: { readonly source?: string } = {}): Promise<void> {
-    return this.#serial(() => this.#mergeFactsNow(facts, options.source))
+  /** Store `facts` durably and resolve once this session has materialized them. */
+  async mergeFacts(facts: SessionFacts, options: { readonly source?: string } = {}): Promise<void> {
+    await (await this.#ingestFacts(facts, options.source, false)).materialized
   }
 
-  async #mergeFactsNow(facts: SessionFacts, source: string | undefined): Promise<void> {
-    if (facts.genesisBytes !== undefined) check(sameBytes(facts.genesisBytes, this.genesisBytes), 'FACTS_GENESIS_MISMATCH')
-    const addedCas = facts.casNodes !== undefined && facts.casNodes.length > 0 ? await this.cas.putManyVerified(facts.casNodes) : 0
-    const result = await this.#facts.ingest(facts, source, pk => this.isMember(pk))
-    if (result.materialize || addedCas > 0) {
+  /**
+   * Store `facts` durably and resolve then; materialization follows in the background
+   * (`materialized`). A link stores and acknowledges operations this way while a long reducer call
+   * runs (the facts are announced to other links at once; outcomes follow when the kernel reaches them).
+   */
+  async ingestFacts(facts: SessionFacts, options: { readonly source?: string } = {}): Promise<{ readonly materialized: Promise<void> }> {
+    const ingested = await this.#ingestFacts(facts, options.source, true)
+    void ingested.materialized.catch(() => undefined)
+    return ingested
+  }
+
+  async #ingestFacts(facts: SessionFacts, source: string | undefined, announceNow: boolean): Promise<{ readonly materialized: Promise<void> }> {
+    if (this.#closed) throw new Error('SESSION_CLOSED')
+    const ingested = await this.#factsLock.run(async () => {
+      if (this.#closed) throw new Error('SESSION_CLOSED')
+      if (facts.genesisBytes !== undefined) check(sameBytes(facts.genesisBytes, this.genesisBytes), 'FACTS_GENESIS_MISMATCH')
+      const addedCas = facts.casNodes !== undefined && facts.casNodes.length > 0 ? await this.cas.putManyVerified(facts.casNodes) : 0
+      const result = await this.#facts.ingest(facts, source, pk => this.isMember(pk))
+      const materialize = result.materialize || addedCas > 0
       // The attestations and checkpoint signatures the reducers will check, verified in parallel now.
-      await prewarmReducerSignatures(facts.publicOps ?? [], facts.evidence ?? [], this.#hostKeys())
-      await this.#rematerialize()
-    }
-    else if (result.changed) this.#emitStatus()
-    if (result.retainedOpIds.length > 0) await this.#facts.settleLocalPending(pk => this.isMember(pk), result.retainedOpIds)
-    if (result.changed || addedCas > 0) this.#facts.emit()
+      if (materialize) await prewarmReducerSignatures(facts.publicOps ?? [], facts.evidence ?? [], this.#hostKeys())
+      const announce = result.changed || addedCas > 0
+      if (announce && announceNow) this.#facts.emit()
+      return { materialize, changed: result.changed, announce, retained: result.retainedOpIds }
+    })
+    const materialized = (async () => {
+      if (ingested.materialize) await this.#scheduleMaterialize()
+      else if (ingested.changed) this.#emitStatus()
+      if (ingested.retained.length > 0) await this.#factsLock.run(() => this.#facts.settleLocalPending(pk => this.isMember(pk), ingested.retained))
+      if (ingested.announce) this.#facts.emit()
+    })()
+    return { materialized }
   }
 
   /** Host attestation keys the `$admission` state names (candidates for `prewarmReducerSignatures`). */
@@ -2796,3 +2886,25 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 }
 
 export { sha256Sync }
+
+/** A FIFO async mutex (release hands the lock to the next waiter). */
+class FactsLock {
+  #held = false
+  readonly #waiters: (() => void)[] = []
+
+  acquire(): Promise<void> {
+    if (!this.#held) { this.#held = true; return Promise.resolve() }
+    return new Promise(resolve => { this.#waiters.push(resolve) })
+  }
+
+  release(): void {
+    const next = this.#waiters.shift()
+    if (next !== undefined) next()
+    else this.#held = false
+  }
+
+  async run<T>(work: () => Promise<T>): Promise<T> {
+    await this.acquire()
+    try { return await work() } finally { this.release() }
+  }
+}

@@ -69,9 +69,62 @@ export interface ExecutionPartitionChanges {
   readonly epochCounts?: Readonly<Record<string, number>>
 }
 
+/** The synchronous reads a live view partition serves (`LiveExecutionPartition`, or its portable copy on a reducer worker). */
+export interface ExecutionPartitionReader {
+  opEntrySync(opId: string): OpExecutionEntry | undefined
+  handleEntrySync(handle: string): HandleExecutionEntry | undefined
+  topicHead(topic: string): string | null
+  authorHead(author: string): ExecutionStamp | null
+}
+
 export type ExecutionViewPartition =
   | { readonly id: string; readonly root: string }
-  | { readonly id: string; readonly live: LiveExecutionPartition }
+  | { readonly id: string; readonly live: ExecutionPartitionReader }
+
+/**
+ * A live partition as plain data, for a reducer running on another thread: the root of its last
+ * stage plus the entries touched since (the kernel stages every few operations, so a handful).
+ * Reads fall back to the root for every key not listed.
+ */
+export interface PortableExecutionPartition {
+  readonly root: string | null
+  readonly ops: readonly (readonly [string, OpExecutionEntry])[]
+  readonly handles: readonly (readonly [string, HandleExecutionEntry])[]
+  readonly topicHeads: readonly (readonly [string, string])[]
+  readonly authorHeads: readonly (readonly [string, ExecutionStamp])[]
+}
+
+/** A `PortableExecutionPartition` read on the reducer worker (the root is read lazily, faulting like any CAS read). */
+export class PortableExecutionReader implements ExecutionPartitionReader {
+  readonly #cas: ContentAddressedStore
+  readonly #id: string
+  readonly #root: string | null
+  readonly #ops: ReadonlyMap<string, OpExecutionEntry>
+  readonly #handles: ReadonlyMap<string, HandleExecutionEntry>
+  readonly #topicHeads: ReadonlyMap<string, string>
+  readonly #authorHeads: ReadonlyMap<string, ExecutionStamp>
+  #base: LiveExecutionPartition | null = null
+
+  constructor(cas: ContentAddressedStore, id: string, portable: PortableExecutionPartition) {
+    this.#cas = cas
+    this.#id = id
+    this.#root = portable.root
+    this.#ops = new Map(portable.ops)
+    this.#handles = new Map(portable.handles)
+    this.#topicHeads = new Map(portable.topicHeads)
+    this.#authorHeads = new Map(portable.authorHeads)
+  }
+
+  #baseSync(): LiveExecutionPartition | null {
+    if (this.#root === null) return null
+    return this.#base ??= LiveExecutionPartition.loadSync(this.#cas, this.#root, this.#id)
+  }
+
+  opEntrySync(opId: string): OpExecutionEntry | undefined { return this.#ops.get(opId) ?? this.#baseSync()?.opEntrySync(opId) }
+  handleEntrySync(handle: string): HandleExecutionEntry | undefined { return this.#handles.get(handle) ?? this.#baseSync()?.handleEntrySync(handle) }
+  topicHead(topic: string): string | null { return this.#topicHeads.get(topic) ?? this.#baseSync()?.topicHead(topic) ?? null }
+  authorHead(author: string): ExecutionStamp | null { return this.#authorHeads.get(author) ?? this.#baseSync()?.authorHead(author) ?? null }
+}
 
 /** An immutable visible state view: public first, followed by at most one private group. */
 export interface ExecutionStateView {
@@ -504,6 +557,16 @@ export class LiveExecutionPartition {
   #handlesRootHash: string | null
   #cachedRootRef: string | null
   #registersDirty = false
+  /** Root of the last stage (or of the load): its content is base plus live entries at that time. */
+  #stagedRoot: string | null
+  /** Keys set or rewound since `#stagedRoot` (what `portable()` lists). */
+  #touchedOps = new Set<string>()
+  #touchedHandles = new Set<string>()
+  #touchedTopics = new Set<string>()
+  #touchedAuthors = new Set<string>()
+  /** Undo lengths at the last stage; a rewind below them leaves `#stagedRoot` describing a later state. */
+  #stageMark: ExecutionMark = { opsUndo: 0, handlesUndo: 0, topicUndo: 0, authorUndo: 0, epochUndo: 0 }
+  #stageStale = false
 
   private constructor(
     cas: ContentAddressedStore,
@@ -532,6 +595,7 @@ export class LiveExecutionPartition {
     this.#opsRootHash = opsRootHash
     this.#handlesRootHash = handlesRootHash
     this.#cachedRootRef = rootRef
+    this.#stagedRoot = rootRef
     for (const [k, v] of Object.entries(topicHeads)) this.#topicHeads.set(k, v)
     for (const [k, v] of Object.entries(authorHeads)) this.#authorHeads.set(k, v)
     for (const [k, v] of Object.entries(epochCounts)) this.#epochCounts.set(k, v)
@@ -583,6 +647,13 @@ export class LiveExecutionPartition {
     for (const [k, v] of this.#liveHandles) { out.#liveHandles.set(k, v); out.#liveHandlesByBucket[bucketOf(k)]!.add(k) }
     for (const b of this.#dirtyOps) out.#dirtyOps.add(b)
     for (const b of this.#dirtyHandles) out.#dirtyHandles.add(b)
+    out.#stagedRoot = this.#stagedRoot
+    out.#touchedOps = new Set(this.#touchedOps)
+    out.#touchedHandles = new Set(this.#touchedHandles)
+    out.#touchedTopics = new Set(this.#touchedTopics)
+    out.#touchedAuthors = new Set(this.#touchedAuthors)
+    // The clone's undo log starts empty: it cannot rewind below its own start.
+    out.#stageStale = this.#stageStale
     return out
   }
 
@@ -597,6 +668,12 @@ export class LiveExecutionPartition {
   }
 
   rewind(m: ExecutionMark): void {
+    const s = this.#stageMark
+    if (m.opsUndo < s.opsUndo || m.handlesUndo < s.handlesUndo || m.topicUndo < s.topicUndo || m.authorUndo < s.authorUndo) this.#stageStale = true
+    for (let i = m.opsUndo; i < this.#opsUndo.length; i++) this.#touchedOps.add(this.#opsUndo[i]!.key)
+    for (let i = m.handlesUndo; i < this.#handlesUndo.length; i++) this.#touchedHandles.add(this.#handlesUndo[i]!.key)
+    for (let i = m.topicUndo; i < this.#topicUndo.length; i++) this.#touchedTopics.add(this.#topicUndo[i]!.key)
+    for (let i = m.authorUndo; i < this.#authorUndo.length; i++) this.#touchedAuthors.add(this.#authorUndo[i]!.key)
     while (this.#opsUndo.length > m.opsUndo) {
       const { key, prev } = this.#opsUndo.pop()!
       const b = bucketOf(key)
@@ -692,6 +769,7 @@ export class LiveExecutionPartition {
     const prev = this.#liveOps.get(opId)
     this.#opsUndo.push({ key: opId, prev })
     this.#liveOps.set(opId, entry)
+    this.#touchedOps.add(opId)
     const b = bucketOf(opId)
     this.#liveOpsByBucket[b]!.add(opId)
     this.#dirtyOps.add(b)
@@ -702,6 +780,7 @@ export class LiveExecutionPartition {
     const prev = this.#liveHandles.get(handle)
     this.#handlesUndo.push({ key: handle, prev })
     this.#liveHandles.set(handle, entry)
+    this.#touchedHandles.add(handle)
     const b = bucketOf(handle)
     this.#liveHandlesByBucket[b]!.add(handle)
     this.#dirtyHandles.add(b)
@@ -711,6 +790,7 @@ export class LiveExecutionPartition {
   setTopicHead(topic: string, opId: string): void {
     this.#topicUndo.push({ key: topic, prev: this.#topicHeads.get(topic) })
     this.#topicHeads.set(topic, opId)
+    this.#touchedTopics.add(topic)
     this.#registersDirty = true
     this.#cachedRootRef = null
   }
@@ -718,6 +798,7 @@ export class LiveExecutionPartition {
   setAuthorHead(author: string, stamp: ExecutionStamp): void {
     this.#authorUndo.push({ key: author, prev: this.#authorHeads.get(author) })
     this.#authorHeads.set(author, stamp)
+    this.#touchedAuthors.add(author)
     this.#registersDirty = true
     this.#cachedRootRef = null
   }
@@ -744,7 +825,7 @@ export class LiveExecutionPartition {
   /** Stage only changed buckets + roots + descriptor into CAS (sync, inside replay batch). */
   stageSync(cas: ContentAddressedStore, writePartition: CasPartition): string {
     if (this.#cachedRootRef !== null && this.#dirtyOps.size === 0 && this.#dirtyHandles.size === 0 && !this.#registersDirty) {
-      return this.#cachedRootRef
+      return this.#staged(this.#cachedRootRef)
     }
     const opsDirty = this.#dirtyOps.size > 0
     for (const b of this.#dirtyOps) {
@@ -800,7 +881,38 @@ export class LiveExecutionPartition {
     lruSet(cacheFor(cas).descriptors, hash, desc)
     this.#registersDirty = false
     this.#cachedRootRef = casRef(hash)
-    return this.#cachedRootRef
+    return this.#staged(this.#cachedRootRef)
+  }
+
+  /** Record `rootRef` as the stage describing the current content. */
+  #staged(rootRef: string): string {
+    this.#stagedRoot = rootRef
+    this.#touchedOps.clear()
+    this.#touchedHandles.clear()
+    this.#touchedTopics.clear()
+    this.#touchedAuthors.clear()
+    this.#stageMark = this.mark()
+    this.#stageStale = false
+    return rootRef
+  }
+
+  /**
+   * This partition as plain data for a reducer on another thread (`PortableExecutionPartition`):
+   * its last stage root plus every entry touched since. When a rewind went below that stage the
+   * partition stages itself first (staging is a function of content alone: the kernel's own later
+   * stage returns the same root).
+   */
+  portable(cas: ContentAddressedStore, partitionId: string): PortableExecutionPartition {
+    if (this.#stageStale) this.stageSync(cas, writePartitionOf(partitionId))
+    const ops: (readonly [string, OpExecutionEntry])[] = []
+    for (const key of this.#touchedOps) { const v = this.#liveOps.get(key); if (v !== undefined) ops.push([key, v]) }
+    const handles: (readonly [string, HandleExecutionEntry])[] = []
+    for (const key of this.#touchedHandles) { const v = this.#liveHandles.get(key); if (v !== undefined) handles.push([key, v]) }
+    const topicHeads: (readonly [string, string])[] = []
+    for (const key of this.#touchedTopics) { const v = this.#topicHeads.get(key); if (v !== undefined) topicHeads.push([key, v]) }
+    const authorHeads: (readonly [string, ExecutionStamp])[] = []
+    for (const key of this.#touchedAuthors) { const v = this.#authorHeads.get(key); if (v !== undefined) authorHeads.push([key, v]) }
+    return { root: this.#stagedRoot, ops, handles, topicHeads, authorHeads }
   }
 
   /** Persist every dirty/non-durable bucket, root, and descriptor durably into CAS. */
@@ -883,7 +995,7 @@ export class LiveExecutionPartition {
     lruSet(cacheFor(cas).descriptors, hash, desc)
     this.#registersDirty = false
     this.#cachedRootRef = casRef(hash)
-    return this.#cachedRootRef
+    return this.#staged(this.#cachedRootRef)
   }
 }
 

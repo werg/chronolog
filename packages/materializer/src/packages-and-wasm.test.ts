@@ -397,7 +397,7 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
     expect(kernel.topic('hybrid')).toBe(42)
     expect(kernel.topic('purewasm')).toEqual({ fromWasm: 42 })
     // Both WASM modules compiled once and cached by hash!
-    expect(kernel.sandbox.wasmSandbox.cachedModuleCount).toBe(2)
+    expect((kernel.sandbox as QuickJsSandbox).wasmSandbox.cachedModuleCount).toBe(2)
     kernel.sandbox.dispose()
   })
 

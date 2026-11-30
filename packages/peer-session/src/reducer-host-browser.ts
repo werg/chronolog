@@ -1,0 +1,44 @@
+/**
+ * The browser reducer host (docs/KERNEL_WORKER.md): reducer workers are nested dedicated Workers
+ * started from the owner Worker's own module script under a reserved name. The owner script
+ * notices the name (`isReducerWorkerScope`) and serves the reducer protocol instead of an owner
+ * (`serveTabWorkerOwner` does this itself), so no extra asset or bundle entry is needed.
+ */
+import { createWorkerReducerHost, type ReducerLane, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+
+/** Name prefix of a reducer worker (`<prefix><lane>`). */
+export const REDUCER_WORKER_NAME_PREFIX = 'chronolog-reducer:'
+
+/** True inside a reducer worker started by `createBrowserReducerHost`. */
+export function isReducerWorkerScope(scope: unknown = globalThis): boolean {
+  const name = (scope as { readonly name?: unknown } | null)?.name
+  return typeof name === 'string' && name.startsWith(REDUCER_WORKER_NAME_PREFIX)
+}
+
+export interface BrowserReducerHostOptions {
+  /** Module script of the reducer workers (default: this Worker's own script, `self.location.href`). */
+  readonly url?: string | URL
+  readonly sqliteWasmModule?: WebAssembly.Module
+}
+
+/** Wrap a browser `Worker` as a reducer endpoint. */
+export function browserReducerEndpoint(worker: Worker): ReducerWorkerEndpoint {
+  return {
+    postMessage: (message, transfer) => { worker.postMessage(message, transfer === undefined ? [] : [...transfer]) },
+    onMessage: listener => { worker.addEventListener('message', event => { listener(event.data) }) },
+    onError: listener => {
+      worker.addEventListener('error', event => { listener(new Error(event.message || 'REDUCER_WORKER_ERROR')) })
+      worker.addEventListener('messageerror', () => { listener(new Error('REDUCER_WORKER_MESSAGE_ERROR')) })
+    },
+    terminate: () => { worker.terminate() },
+  }
+}
+
+export function createBrowserReducerHost(options: BrowserReducerHostOptions = {}): WorkerReducerHost {
+  const url = options.url ?? (globalThis as { readonly location?: { readonly href: string } }).location?.href
+  if (url === undefined) throw new Error('REDUCER_WORKER_URL_REQUIRED')
+  return createWorkerReducerHost({
+    spawn: (lane: ReducerLane) => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}${lane}` })),
+    ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
+  })
+}
