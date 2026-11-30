@@ -579,9 +579,9 @@ disabled (`EvalError: DYNAMIC_CODE_DISABLED`); the full nested chain (80 KiB) st
 `JSON.stringify` limit. Raising it further needs a QuickJS build with an explicit native-stack
 check per C recursion (or a larger host stack in every environment).
 
-## Fuel tiers (single QuickJS-NG WASM engine + warm images + pure `$admission` memoization)
+## Fuel tiers (single QuickJS-NG WASM engine + warm images + nested-query memoization)
 
-> **Update:** Host-JS native jets (`native-jets.ts` / `jets.generated.ts` / `tools/build-std-jets.ts`, ~6,247 LOC / 375 KB) were removed after empirical benchmarking showed that warm QuickJS memory images (`quickjs-images.ts`, 340 LOC) combined with pure `$admission` memoization (`authorizeLogTarget`, `authorize`, and time-independent `ctx.can()`) match or beat native-jet performance on application and SQL workloads while eliminating the AST-compilation and fuel-slack bailout tier. Every JS reducer now runs in the single QuickJS-NG WASM engine (with optional `WasmSandbox` for `chronolog-wasm/v1` / `chronolog:wasm` and `sqlite-cas.wasm` for SQL).
+> **Update:** Host-JS native jets (`native-jets.ts` / `jets.generated.ts` / `tools/build-std-jets.ts`, ~6,247 LOC / 375 KB) were removed after empirical benchmarking showed that warm QuickJS memory images (`quickjs-images.ts`, 340 LOC) combined with nested-query memoization (time-independent standard `ctx.can()`) match or beat native-jet performance on application and SQL workloads while eliminating the AST-compilation and fuel-slack bailout tier. Every JS reducer now runs in the single QuickJS-NG WASM engine (with optional `WasmSandbox` for `chronolog-wasm/v1` / `chronolog:wasm` and `sqlite-cas.wasm` for SQL). Memoizing top-level `$admission.authorize` / `authorizeLogTarget` was tried and removed: its key could not cover every input (update order decides the rejection code, `antiSpam.maxPayloadBytes` reads the payload, fuel and memory at a tight budget depend on the transaction), so warm and restarted replicas could disagree. It saved ~0.5 ms of ~1.5 ms per op at 5k-10k members (`bench/admission-memo.bench.ts`).
 
 Historical native-jet notes below are retained as measurement context. Each `$reducers` binding has a fuel policy (CRDT contract §3):
 

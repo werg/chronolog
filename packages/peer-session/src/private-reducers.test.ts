@@ -391,4 +391,54 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
       await sMember.close()
     }
   })
+  it('never lets a private import map shadow a public (sealable) import', async () => {
+    const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const gen = await createLogGenesis({
+      privateLog: true,
+      creator: { publicKey: admin.identity.publicKey, wrapKey: admin.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+      imports: { 'app/notes': NOTES_REDUCER },
+      topics: { notes: { module: 'app/notes' } },
+    })
+    const sAdmin = await createApplicationSession({ device: admin, genesis: gen.genesisBytes, casNodes: gen.casNodes, epochKeys: new Map([[0, gen.epoch0Key!]]) })
+    try {
+      await sAdmin.rotateEpoch()
+      const shadow = await sAdmin.updatePrivateReducers({ imports: { 'app/notes': NOTES_REDUCER_V2 } })
+      await shadow.materialized()
+      const write = await sAdmin.submit({ awaitMaterialized: true, updates: [{ topic: 'notes', input: { action: 'add', text: 'memo' } }] })
+      expect((await write.materialized()).outcome).toBe('accepted')
+      // The public binding's code ran (`memo`), not the private shadow's (`v2:memo`).
+      expect(((await sAdmin.query('notes')).value as Array<{ text: string }>).map(n => n.text)).toEqual(['memo'])
+    } finally {
+      await sAdmin.close()
+    }
+  })
+
+  it('rejects a public $reducers binding that moves a self-named group topic to another group', async () => {
+    const [admin, exec] = await Promise.all([0, 1].map(() => openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
+    const gen = await createLogGenesis({
+      privateLog: true,
+      creator: { publicKey: admin!.identity.publicKey, wrapKey: admin!.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+      members: [{ publicKey: exec!.identity.publicKey, wrapKey: exec!.wrapKey.publicKey, writer: true, reader: true }],
+      imports: { 'app/notes': NOTES_REDUCER },
+    })
+    const sAdmin = await createApplicationSession({ device: admin!, genesis: gen.genesisBytes, casNodes: gen.casNodes, epochKeys: new Map([[0, gen.epoch0Key!]]) })
+    try {
+      await sAdmin.rotateEpoch()
+      const { groupId } = await sAdmin.groups.create({ members: [admin!.identity.publicKey, exec!.identity.publicKey] })
+      // A second group the admin alone holds: moving G's topics there would hide them from exec
+      // and expose them to whoever that group's members are.
+      const { groupId: other } = await sAdmin.groups.create({ members: [admin!.identity.publicKey] })
+      for (const topic of [privateGroupTopic(groupId, 'secret'), privateReducersTopic(groupId), privatePublicationsTopic(groupId)]) {
+        const op = await sAdmin.updateReducers({ topics: { [topic]: { module: 'app/notes', group: other } } })
+        const outcome = await op.materialized()
+        expect(outcome.outcome).toBe('rejected')
+        expect([topic, outcome.rejectionCode, (outcome as { rejectionDetail?: string }).rejectionDetail]).toEqual([topic, 'reducers:self_named_group_mismatch', topic])
+      }
+      // Bound to its own group, the same binding is accepted.
+      const own = await sAdmin.updateReducers({ topics: { [privateGroupTopic(groupId, 'secret')]: { module: 'app/notes', group: groupId } } })
+      expect((await own.materialized()).outcome).toBe('accepted')
+    } finally {
+      await sAdmin.close()
+    }
+  })
 })

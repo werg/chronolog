@@ -89,7 +89,7 @@ import {
 import { HistoryInclusionError, readCheckpointCoverage, replayHistoryResourceHashes, resolveHistoryInclusion, type ReplayHistoryEntry, type ResolvedHistoryNode } from './history.js'
 import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
 import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
-import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES, admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
+import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
 import { ReducerStuckError, UNMETERED_FUEL } from './wasm-sandbox.js'
 import { decodeOutcomePage, encodeOutcomePage, validRetainedRoots, type EmittedKernelEvent, type KernelMaterializedCache, type KernelOperationOutcome } from './materialized-cache.js'
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
@@ -367,7 +367,10 @@ function effectiveReducersConfigOf(
   const priv = privRaw !== undefined && privRaw !== null
     ? assertValidPrivateReducersConfig(privRaw, pub.imports, group)
     : null
-  const mergedImports: Record<string, string> = priv !== null ? { ...pub.imports, ...priv.imports } : { ...pub.imports }
+  // Public entries win: a group's private import map only adds specifiers. Were it to shadow one,
+  // a public (possibly `$seals`-pinned) topic bound to that specifier would run other code for the
+  // group's encrypted ops than public `$reducers` (and every seal check) names.
+  const mergedImports: Record<string, string> = priv !== null ? { ...priv.imports, ...pub.imports } : { ...pub.imports }
   const mergedTopics: Record<string, TopicBindingConfig> = { ...pub.topics }
   if (priv !== null) {
     for (const [name, binding] of Object.entries(priv.topics)) {
@@ -1588,10 +1591,6 @@ export class TopicKernel {
   #admissionHasVerify = new Map<string, boolean>()
   /** Memoize whether a resolved $admission binding exports `authorizeLogTarget`. */
   #admissionHasLogTarget = new Map<string, boolean>()
-  /** Memoize standard $admission `authorizeLogTarget` results for ordinary same-log non-imported ops. */
-  #admissionSameLogTargetCache = new Map<string, Extract<EvaluateResult, { kind: 'rejected' }> | null>()
-  /** Memoize pure standard $admission `authorize` results keyed by binding + state hash + author + topics. */
-  #admissionAuthorizeCache = new Map<string, Extract<EvaluateResult, { kind: 'rejected' }> | null>()
   readonly #publicEvaluations: PublicEvaluationStore | undefined
 
   readonly #onKernelTrace: ((event: KernelTraceEvent) => void) | undefined
@@ -1618,6 +1617,7 @@ export class TopicKernel {
       ...(options.watchdogMs === undefined ? {} : { watchdogMs: options.watchdogMs }),
       ...(options.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: options.unmeteredWatchdogMs }),
       ...(options.vmImages === undefined ? {} : { vmImages: options.vmImages }),
+      ...(options.nestedQueryMemo === undefined ? {} : { nestedQueryMemo: options.nestedQueryMemo }),
     }
 
     this.#topics = this.blindHostMode && this.genesis.privateLog
@@ -3471,66 +3471,39 @@ export class TopicKernel {
     // 1. Global fail-closed $admission.authorize(state, tx, ctx) gate (monotonic attenuation: topic
     //    reducers can only tighten, never weaken global admission decisions).
     const admission = config.topics.$admission
-    const admissionState: JsonValue = Object.hasOwn(work.topics, '$admission') ? work.topics.$admission! : null
-    const admissionExport = admission?.export ?? 'default'
-    const stdAdmission = admission !== undefined && isStandardAdmissionModule(config.imports, admission.module, admissionExport, admission.closedImports)
-    const admissionTargetKey = admission !== undefined ? reducerBindingTag(work.topics.$reducers, '$admission') : ''
-    const admissionFuel = admission !== undefined ? resolveFuel(config, admission, this.genesis.limits.maxFuel, '$admission') : null
-    const admissionFuelTag = admissionFuel === null ? '' : admissionFuel.mode === 'unmetered' ? 'U' : `M:${String(admissionFuel.max)}`
-    const admissionMemoBase = `${admissionTargetKey}\0${admissionFuelTag}`
-    const isSameLogPlainOp = bytesToHex(core.logId) === this.logIdHex && core.importedFrom === undefined && op.source === undefined
     // Target authorization runs for EVERY operation, including admission-only transactions.
     // A missing target hook means exact-log isolation; cross-log admission is always explicit.
     if (admission !== undefined) {
-      if (this.#admissionHasLogTarget.get(admissionTargetKey) === false) {
-        if (!isSameLogPlainOp) return { kind: 'rejected', code: 'log_target_mismatch' }
-      } else if (stdAdmission && isSameLogPlainOp && this.#admissionSameLogTargetCache.has(admissionMemoBase)) {
-        perfCount('kernel.authorizeLogTarget.memo')
-        const cached = this.#admissionSameLogTargetCache.get(admissionMemoBase)!
-        if (cached !== null) return cached
+      const targetKey = reducerBindingTag(work.topics.$reducers, '$admission')
+      if (this.#admissionHasLogTarget.get(targetKey) === false) {
+        if (bytesToHex(core.logId) !== this.logIdHex || (core.importedFrom !== undefined || op.source !== undefined)) return { kind: 'rejected', code: 'log_target_mismatch' }
       } else {
         const target = await this.#invokeFor(op, config, admission, {
           topic: '$admission', method: 'authorizeLogTarget',
-          state: admissionState,
+          state: Object.hasOwn(work.topics, '$admission') ? work.topics.$admission! : null,
           payload: null, topics: this.genesis.privateLog ? filterPublicTopics(work.topics) : work.topics, casPartition: 'public',
           readOnly: true, controlTx: true,
         })
         const missing = !target.ok && target.code === 'vm:missing_method:authorizeLogTarget'
-        this.#admissionHasLogTarget.set(admissionTargetKey, !missing)
-        let targetDecision: Extract<EvaluateResult, { kind: 'rejected' }> | null = null
+        this.#admissionHasLogTarget.set(targetKey, !missing)
         if (missing) {
-          if (!isSameLogPlainOp) targetDecision = { kind: 'rejected', code: 'log_target_mismatch' }
+          if (bytesToHex(core.logId) !== this.logIdHex || (core.importedFrom !== undefined || op.source !== undefined)) return { kind: 'rejected', code: 'log_target_mismatch' }
         } else {
           const denied = decisionDenial(target, 'authorizeLogTarget', 'log_target_mismatch')
-          if (denied !== null) targetDecision = denied
-          else if (!target.ok || (target.value !== true && !(target.value !== null && typeof target.value === 'object' && !Array.isArray(target.value) && (target.value as Readonly<Record<string, JsonValue>>).ok === true))) {
-            targetDecision = { kind: 'rejected', code: 'log_target_mismatch' }
+          if (denied !== null) return denied
+          if (!target.ok || (target.value !== true && !(target.value !== null && typeof target.value === 'object' && !Array.isArray(target.value) && (target.value as Readonly<Record<string, JsonValue>>).ok === true))) {
+            return { kind: 'rejected', code: 'log_target_mismatch' }
           }
         }
-        if (stdAdmission && isSameLogPlainOp && !missing) {
-          if (this.#admissionSameLogTargetCache.size >= 128) this.#admissionSameLogTargetCache.delete(this.#admissionSameLogTargetCache.keys().next().value!)
-          this.#admissionSameLogTargetCache.set(admissionMemoBase, targetDecision)
-        }
-        if (targetDecision !== null) return targetDecision
       }
-    } else if (!isSameLogPlainOp) {
+    } else if (bytesToHex(core.logId) !== this.logIdHex || (core.importedFrom !== undefined || op.source !== undefined)) {
       return { kind: 'rejected', code: 'log_target_mismatch' }
     }
     if (admission !== undefined && (core.historyInclusion !== undefined || core.updates.some(u => u.topic !== '$admission'))) {
-      const authorHex = bytesToHex(core.author)
-      let authCacheKey: string | null = null
-      if (stdAdmission && core.historyInclusion === undefined && core.attestation === undefined && admissionActorIsTimeIndependent(admissionState, authorHex)) {
-        const topics = [...new Set(core.updates.map(u => u.topic).filter(t => t !== '$admission'))].sort()
-        authCacheKey = `${admissionMemoBase}\0${jsonDigest(admissionState).hash}\0${authorHex}\0${topics.join('\x1f')}`
-        if (this.#admissionAuthorizeCache.has(authCacheKey)) {
-          perfCount('kernel.authorize.memo')
-          return this.#admissionAuthorizeCache.get(authCacheKey)!
-        }
-      }
       const authRes = await this.#invokeFor(op, config, admission, {
         topic: '$admission',
         method: 'authorize',
-        state: admissionState,
+        state: Object.hasOwn(work.topics, '$admission') ? work.topics.$admission! : null,
         payload: null,
         topics: this.genesis.privateLog ? filterPublicTopics(work.topics) : work.topics,
         casPartition: 'public',
@@ -3538,10 +3511,6 @@ export class TopicKernel {
         controlTx: true,
       })
       const denied = decisionDenial(authRes, 'authorize', 'admission_denied')
-      if (authCacheKey !== null) {
-        if (this.#admissionAuthorizeCache.size >= 1024) this.#admissionAuthorizeCache.delete(this.#admissionAuthorizeCache.keys().next().value!)
-        this.#admissionAuthorizeCache.set(authCacheKey, denied)
-      }
       if (denied !== null) return denied
     }
 
@@ -4108,8 +4077,12 @@ export class TopicKernel {
         }
       }
       for (const name of next) {
-        if (name.startsWith(PRIVATE_SEALS_PREFIX) && groupOfTopic(after, name) !== name.slice(PRIVATE_SEALS_PREFIX.length)) {
-          return { kind: 'rejected', code: 'reducers:private_seals_group_mismatch', detail: name }
+        // A topic that names its group (`g.<group>.*`, `chronolog.{reducers,seals,publications}.<group>`)
+        // can only be bound to that group: rebinding it elsewhere would make its members' clients
+        // encrypt its writes under another group's key.
+        const named = selfIdentifiedGroupOf(name)
+        if (named !== null && groupOfTopic(after, name) !== named) {
+          return { kind: 'rejected', code: name.startsWith(PRIVATE_SEALS_PREFIX) ? 'reducers:private_seals_group_mismatch' : 'reducers:self_named_group_mismatch', detail: name }
         }
       }
     }

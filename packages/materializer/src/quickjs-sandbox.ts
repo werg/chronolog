@@ -261,6 +261,11 @@ export interface QuickJsSandboxOptions {
    * fuel and errors are identical either way; false always builds phase 1 afresh.
    */
   readonly vmImages?: boolean
+  /**
+   * Replay recorded results and fuel of pure nested queries (`ctx.query()` / `ctx.can()`; default
+   * true). Outcomes and fuel are identical either way; `false` is the reference for differential tests.
+   */
+  readonly nestedQueryMemo?: boolean
 }
 
 export interface AssumptionFailureInfo {
@@ -675,9 +680,11 @@ export class QuickJsSandbox {
     this.#watchdogMs = options.watchdogMs ?? 2_000
     this.#unmeteredWatchdogMs = options.unmeteredWatchdogMs ?? 30_000
     this.#vmImages = options.vmImages !== false
+    this.#nestedMemo = options.nestedQueryMemo !== false
   }
 
   readonly #vmImages: boolean
+  readonly #nestedMemo: boolean
 
   /** Whether this sandbox can read every module an image compiled (as a fresh phase 1 would). */
   #imageModulesAvailable(modules: readonly string[], cas: ContentAddressedStore, readPartition: CasPartition | 'any'): boolean {
@@ -918,7 +925,7 @@ export class QuickJsSandbox {
     // without an attestation or member `expiresAtMs`, `atMs` is never compared against anything, so
     // normalize its value (preserving digit length for exact metered JSON-transfer fuel) across ops.
     let memoInputJson = inputJson
-    if (topicName === '$admission' && rawQueryInput !== null && typeof rawQueryInput === 'object' && !Array.isArray(rawQueryInput)) {
+    if (this.#nestedMemo && topicName === '$admission' && rawQueryInput !== null && typeof rawQueryInput === 'object' && !Array.isArray(rawQueryInput)) {
       const q = rawQueryInput as Readonly<Record<string, unknown>>
       if (q.kind === 'can' && q.attestation === undefined && typeof q.actor === 'string' && typeof q.atMs === 'number' &&
           isStandardAdmissionModule(nestedInput.imports, nestedInput.moduleSpecifier, nestedInput.exportName, nestedInput.closedImports) &&
@@ -927,7 +934,7 @@ export class QuickJsSandbox {
       }
     }
     const memoKey = nestedQueryMemoKey(nestedInput, depth + 1, memoInputJson)
-    const memo = this.#nestedQueryMemo.get(memoKey)
+    const memo = this.#nestedMemo ? this.#nestedQueryMemo.get(memoKey) : undefined
     if (memo !== undefined) {
       perfCount('vm.query.memo')
       fuel.charge(memo.fuel)
@@ -943,7 +950,7 @@ export class QuickJsSandbox {
       }
       throw new Error(`TOPIC_QUERY_FAILED:${nestedRes.code}:${nestedRes.detail ?? ''}`)
     }
-    if (!purity.touched && !stack.exhausted) this.#rememberNestedQuery(memoKey, nestedRes.value, fuel.used - fuelBefore)
+    if (this.#nestedMemo && !purity.touched && !stack.exhausted) this.#rememberNestedQuery(memoKey, nestedRes.value, fuel.used - fuelBefore)
     return nestedRes.value
   }
 

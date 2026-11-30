@@ -111,6 +111,7 @@ export interface WireSandboxOptions {
   readonly watchdogMs?: number
   readonly unmeteredWatchdogMs?: number
   readonly vmImages?: boolean
+  readonly nestedQueryMemo?: boolean
 }
 
 export type WireViewPartition =
@@ -419,6 +420,7 @@ function wireOptions(options: QuickJsSandboxOptions): WireSandboxOptions {
     ...(options.watchdogMs === undefined ? {} : { watchdogMs: options.watchdogMs }),
     ...(options.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: options.unmeteredWatchdogMs }),
     ...(options.vmImages === undefined ? {} : { vmImages: options.vmImages }),
+    ...(options.nestedQueryMemo === undefined ? {} : { nestedQueryMemo: options.nestedQueryMemo }),
   }
 }
 

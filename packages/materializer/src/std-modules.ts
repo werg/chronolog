@@ -1905,31 +1905,32 @@ export function isStandardAdmissionModule(
 }
 
 /**
- * True when the standard `chronolog/admission` `authorize` / `can` checks for `actor` against
- * `state` (without a per-op attestation) do not depend on `authorTimestampMs`: neither the
- * actor's member record carries `expiresAtMs` nor `openAdmission.antiSpam.minIntervalMs` is active.
+ * True when the standard `chronolog/admission` `can` query for `actor` against `state` (without an
+ * attestation) cannot depend on its `atMs`: no record of `actor` carries `expiresAtMs`, in any shape
+ * the module reads (`membersMap`: bucketed or flat keyed map, or the array form of older logs).
+ * Conservative: any record naming `actor` with an expiry, wherever it sits, counts. The nested
+ * query memo replaces `atMs` by its digit length only when this holds (`quickjs-sandbox.ts`).
  */
 export function admissionActorIsTimeIndependent(state: JsonValue, actor: string): boolean {
   if (state === null || typeof state !== 'object' || Array.isArray(state)) return true
   const obj = state as Readonly<Record<string, JsonValue>>
-  const antiSpam = obj.antiSpam
-  if (antiSpam !== undefined && antiSpam !== null && typeof antiSpam === 'object' && !Array.isArray(antiSpam)) {
-    const minInterval = (antiSpam as Readonly<Record<string, JsonValue>>).minIntervalMs
-    if (typeof minInterval === 'number' && minInterval > 0) return false
-  }
+  const expiring = (rec: JsonValue | undefined): boolean =>
+    rec !== undefined && rec !== null && typeof rec === 'object' && !Array.isArray(rec) &&
+    Object.hasOwn(rec, 'expiresAtMs') && (rec as Readonly<Record<string, JsonValue>>).expiresAtMs !== null
   for (const field of ['members', 'administrators'] as const) {
     const map = obj[field]
-    if (map !== undefined && map !== null && typeof map === 'object' && !Array.isArray(map)) {
-      const m = map as Readonly<Record<string, JsonValue>>
-      const bucket = actor.length >= 2 && Object.hasOwn(m, actor.slice(0, 2)) ? m[actor.slice(0, 2)] : undefined
-      const rec = bucket !== undefined && bucket !== null && typeof bucket === 'object' && !Array.isArray(bucket) && Object.hasOwn(bucket, actor)
-        ? (bucket as Readonly<Record<string, JsonValue>>)[actor]
-        : (Object.hasOwn(m, actor) ? m[actor] : undefined)
-      if (rec !== undefined && rec !== null && typeof rec === 'object' && !Array.isArray(rec)) {
-        const exp = (rec as Readonly<Record<string, JsonValue>>).expiresAtMs
-        if (exp !== undefined && exp !== null) return false
+    if (map === undefined || map === null || typeof map !== 'object') continue
+    if (Array.isArray(map)) {
+      for (const rec of map as readonly JsonValue[]) {
+        if (rec !== null && typeof rec === 'object' && !Array.isArray(rec) && (rec as Readonly<Record<string, JsonValue>>).publicKey === actor && expiring(rec)) return false
       }
+      continue
     }
+    const m = map as Readonly<Record<string, JsonValue>>
+    if (Object.hasOwn(m, actor) && expiring(m[actor])) return false
+    const bucket = actor.length >= 2 && Object.hasOwn(m, actor.slice(0, 2)) ? m[actor.slice(0, 2)] : undefined
+    if (bucket !== undefined && bucket !== null && typeof bucket === 'object' && !Array.isArray(bucket) &&
+        Object.hasOwn(bucket, actor) && expiring((bucket as Readonly<Record<string, JsonValue>>)[actor])) return false
   }
   return true
 }

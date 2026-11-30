@@ -111,6 +111,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     ...(wire.watchdogMs === undefined ? {} : { watchdogMs: wire.watchdogMs }),
     ...(wire.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: wire.unmeteredWatchdogMs }),
     ...(wire.vmImages === undefined ? {} : { vmImages: wire.vmImages }),
+    ...(wire.nestedQueryMemo === undefined ? {} : { nestedQueryMemo: wire.nestedQueryMemo }),
   })
 
   const view = (cas: ContentAddressedStore, wire: WireView | null): ExecutionStateView | null => wire === null ? null : {
