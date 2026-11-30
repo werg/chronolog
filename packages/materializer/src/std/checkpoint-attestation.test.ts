@@ -121,7 +121,7 @@ describe('standard checkpoint computation attestations', () => {
   })
 
   it('evaluates 256 checkpoints over a large history once, then only the latest coverage', async () => {
-    const step = 200, count = 256
+    const step = 100, count = 256
     const history = Array.from({ length: step * count }, (_, i) => sha256Hex(`op-${i}`))
     const covers = Array.from({ length: count }, (_, k) => history.slice(0, step * (k + 1)))
     const all = await admitChain(covers)

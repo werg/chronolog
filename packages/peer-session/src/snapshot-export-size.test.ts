@@ -6,6 +6,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
+import { perfCounters } from '@chronolog/canonical'
 import { createSigningIdentity } from '@chronolog/authority'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
@@ -82,7 +83,15 @@ describe('snapshot export size', () => {
     let s = await open(store, a)
     await write(s, 0, 300)
     const early = (await s.exportMaterializedSnapshot())!.byteLength
+    const before = perfCounters()
     await write(s, 300, 2_700)
+    // Work per write is flat (a regression guard that load cannot blur, unlike the timeout): one
+    // rematerialization, at most three kernel passes and one app reducer call per op.
+    const after = perfCounters()
+    const delta = (name: string) => (after[name] ?? 0) - (before[name] ?? 0)
+    expect(delta('session.rematerialize')).toBeLessThanOrEqual(2_700 + 8)
+    expect(delta('kernel.materialize')).toBeLessThanOrEqual(3 * 2_700 + 24)
+    expect(delta('vm.reduce')).toBeLessThanOrEqual(2_700 + 8)
     const late = (await s.exportMaterializedSnapshot())!.byteLength
     const digest = s.revision().digest
     await s.close()
@@ -94,7 +103,8 @@ describe('snapshot export size', () => {
     expect(late).toBeLessThanOrEqual(Math.ceil(restarted * 1.01))
     // 10x the history, same 64-row state: only the covered-op lists grow (~0.2 KB per op).
     expect(late).toBeLessThan(2.5 * early)
-  }, 180_000)
+    // ~60 s alone; the full suite runs it beside other heavy files on all cores.
+  }, 600_000)
 
   it('after automatic GC and thinned checkpoints, a late op rematerializes exactly; the bundle imports and verifies', async () => {
     const { a, b, open } = await fixture()
@@ -124,5 +134,5 @@ describe('snapshot export size', () => {
     await importer.mergeFacts(facts)
     await until(() => importer.status.snapshot === undefined)
     expect(importer.revision().stateRoot).toBe(sa.revision().stateRoot)
-  }, 180_000)
+  }, 600_000)
 })
