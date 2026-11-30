@@ -525,7 +525,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
           round.outstanding++
           void post({ kind: 'recon', round: roundId, scope, owner: true, ranges: step.reply })
         }
-        await maybeFinishRound(roundId)
+        void maybeFinishRound(roundId).catch(() => undefined)
       } else {
         // Peer's round: always answer so the owner can count outstanding exchanges.
         void post({ kind: 'recon', round: roundId, scope, owner: false, ranges: step.reply })
@@ -643,15 +643,17 @@ export async function connectApplicationPeer(session: ApplicationSession, option
               check(typeof message.requestId === 'string' && message.requestId.length <= 128, 'PEER_REQUEST_INVALID')
               const facts = message.facts
               const encryptedEnvelopes = privateAllowed() ? facts.encryptedEnvelopes : []
-              await session.mergeFacts({ publicOps: facts.publicOps, encryptedEnvelopes, casNodes: [], retentions: [], evidence: facts.evidence }, { source: connectionId })
+              // Stored (and receipted) now; replayed in the background, so a long reducer call never
+              // holds up this link (docs/KERNEL_WORKER.md).
+              const { materialized } = await session.ingestFacts({ publicOps: facts.publicOps, encryptedEnvelopes, casNodes: [], retentions: [], evidence: facts.evidence }, { source: connectionId })
               queueReceipts({ publicOps: facts.publicOps, encryptedEnvelopes, evidence: [] })
               if (message.requestId !== '') {
                 const roundId = wantRequests.get(message.requestId)
                 wantRequests.delete(message.requestId)
                 const round = roundId === undefined ? undefined : rounds.get(roundId)
-                if (round !== undefined) { round.wants.delete(message.requestId); await maybeFinishRound(roundId!) }
+                if (round !== undefined) { round.wants.delete(message.requestId); void maybeFinishRound(roundId!).catch(() => undefined) }
               }
-              if (session.missingCasDependencies().length > 0) void pullMissingCas().catch(() => undefined)
+              void materialized.then(() => session.missingCasDependencies().length > 0 ? pullMissingCas() : undefined).catch(() => undefined)
               break
             }
             case 'cas-want': {
@@ -666,13 +668,17 @@ export async function connectApplicationPeer(session: ApplicationSession, option
             }
             case 'cas': {
               const nodes = message.nodes.filter(node => node.partition === 'public' || privateAllowed())
-              if (nodes.length > 0) await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: nodes, retentions: [], evidence: [] }, { source: connectionId })
               const waiter = casRequests.get(message.requestId)
-              casRequests.delete(message.requestId); waiter?.resolve()
+              casRequests.delete(message.requestId)
+              // The puller asks again for what the replay of these nodes still misses.
+              const materialized = nodes.length > 0
+                ? (await session.ingestFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: nodes, retentions: [], evidence: [] }, { source: connectionId })).materialized
+                : Promise.resolve()
+              void materialized.catch(() => undefined).then(() => { waiter?.resolve() })
               break
             }
             case 'receipt': {
-              await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [message.evidence], evidence: [] }, { source: connectionId })
+              await session.ingestFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [message.evidence], evidence: [] }, { source: connectionId })
               break
             }
             case 'content': {

@@ -46,6 +46,9 @@ import { finishUpperBound, JetAccount, NativeBail, runJet, selectJet, type JetHo
 import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 import { executionAuthorHead, ExecutionMissingDependencyError, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
+import type { ReducerHost } from './reducer-host.js'
+import { MissingDependencyError, OperationalTimeoutError } from './sandbox-errors.js'
+export { MissingDependencyError, OperationalTimeoutError } from './sandbox-errors.js'
 
 export const QUICKJS_RUNTIME_ID = 'quickjs-ng@0.32.0'
 export const CRYPTO_BUILTIN_ID = 'crypto@2'
@@ -142,16 +145,6 @@ export { WASM_BUILTIN_ID }
 /** Demand-page faults on nodes already loaded once in the same invocation (cache thrash) before it gives up. */
 const MAX_REPEAT_FAULTS = 256
 
-/** Uncatchable host-level signal that a required CAS chunk/module is missing locally. */
-export class MissingDependencyError extends Error {
-  readonly code = 'MISSING_DEPENDENCY' as const
-  /** `parent`: the tree node linking `hash`, when the reader knows it (its siblings are read ahead). */
-  constructor(readonly hash: string, readonly kind: 'cas' | 'module' | 'sqlite' = 'cas', readonly parent?: string) {
-    super(`MISSING_DEPENDENCY:${kind}/${hash}`)
-    this.name = 'MissingDependencyError'
-  }
-}
-
 /**
  * Deterministic QuickJS stack budget (bytes) of a top-level invocation, and of each nested
  * `ctx.query()` / `ctx.mountQuery()` runtime (at most 4 deep).
@@ -184,18 +177,6 @@ export const QUICKJS_NESTED_STACK_BYTES = 8 * 1024
 
 /** Matches QuickJS's own stack-limit errors (call recursion, parser, regexp compiler). */
 const QUICKJS_STACK_ERROR = /^(?:Maximum call stack size exceeded|stack overflow)$/u
-
-/**
- * Local (non-consensus) wall-clock watchdog fired. Only raised for invocations marked `local: true`
- * (UI queries/describe); consensus calls are bounded by deterministic fuel alone.
- */
-export class OperationalTimeoutError extends Error {
-  readonly code = 'OPERATIONAL_TIMEOUT' as const
-  constructor(message = 'REDUCER_WATCHDOG_TIMEOUT') {
-    super(message)
-    this.name = 'OperationalTimeoutError'
-  }
-}
 
 export interface SqliteDdlAllowlist {
   readonly createTable?: boolean
@@ -277,6 +258,11 @@ export interface SqliteBuiltinDriver {
 }
 
 export interface QuickJsSandboxOptions {
+  /**
+   * Where kernels run reducer calls (`reducer-host.ts`): default in process; a worker host keeps
+   * long calls off the session thread. Kernels and replays built from these options inherit it.
+   */
+  readonly reducerHost?: ReducerHost
   /** Optional static pre-compiled WebAssembly.Module (required on Cloudflare Workers). */
   readonly wasmModule?: WebAssembly.Module
   readonly sqliteDriver?: SqliteBuiltinDriver

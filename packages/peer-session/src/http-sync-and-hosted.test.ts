@@ -571,8 +571,9 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
       await linkA.synchronize()
       expect(stores.mailbox.size).toBe(200)
       const merged: number[] = []
-      const merge = b.mergeFacts.bind(b)
-      b.mergeFacts = (facts, options) => { if (facts.encryptedEnvelopes.length > 0) merged.push(facts.encryptedEnvelopes.length); return merge(facts, options) }
+      // The link stores pulled facts and replays them in the background (`ingestFacts`).
+      const merge = b.ingestFacts.bind(b)
+      b.ingestFacts = (facts, options) => { if (facts.encryptedEnvelopes.length > 0) merged.push(facts.encryptedEnvelopes.length); return merge(facts, options) }
       const pulled = await linkB.synchronize()
       expect(pulled.mailbox?.converged).toBe(true)
       // 200 envelopes over 64-fact reply pages: one merge, not one per page.

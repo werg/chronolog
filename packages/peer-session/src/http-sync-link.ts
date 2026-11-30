@@ -38,12 +38,21 @@ export async function httpSyncFactId(scope: HttpSyncScope, bytes: Uint8Array): P
  * one pass, public ops in author-time order, and returns the staged ids the session did not store.
  * Use a fresh stage per `reconcile` call.
  */
-export function stageHttpSyncFacts(session: ApplicationSession, scope: FactScope): {
+export function stageHttpSyncFacts(session: ApplicationSession, scope: FactScope, options: {
+  /**
+   * Store merged facts and return without waiting for their materialization (`ingestFacts`), so a
+   * long reducer call never holds up the reconcile; `materialized()` waits for it.
+   */
+  readonly background?: boolean
+} = {}): {
   readonly onReceive: (items: readonly HttpSyncFactItem[], casNodes: readonly MirrorCasNode[]) => Promise<readonly string[]>
   readonly flush: () => Promise<readonly string[]>
+  /** Resolves once everything merged so far is materialized (at once without `background`). */
+  readonly materialized: () => Promise<void>
 } {
   let items: HttpSyncFactItem[] = [], casNodes: MirrorCasNode[] = [], bytes = 0
   const lost: string[] = []
+  const pending: Promise<void>[] = []
   const merge = async (): Promise<void> => {
     if (items.length === 0 && casNodes.length === 0) return
     const batch = items, nodes = casNodes
@@ -56,11 +65,13 @@ export function stageHttpSyncFacts(session: ApplicationSession, scope: FactScope
     }
     // Author-time order (envelopes keep theirs sealed; the session orders them after decrypting).
     publicOps.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0))
+    const facts = {
+      publicOps: publicOps.map(op => op.bytes), encryptedEnvelopes, evidence, retentions: [],
+      casNodes: nodes.map(node => ({ hash: node.hash, bytes: node.bytes, partition: 'public' as const })),
+    }
     try {
-      await session.mergeFacts({
-        publicOps: publicOps.map(op => op.bytes), encryptedEnvelopes, evidence, retentions: [],
-        casNodes: nodes.map(node => ({ hash: node.hash, bytes: node.bytes, partition: 'public' as const })),
-      }, { source: HTTP_SYNC_SOURCE })
+      if (options.background === true) pending.push((await session.ingestFacts(facts, { source: HTTP_SYNC_SOURCE })).materialized.catch(() => undefined))
+      else await session.mergeFacts(facts, { source: HTTP_SYNC_SOURCE })
     } catch { /* a bad batch is reported below by what the session now holds */ }
     const held = session.factIds(scope)
     for (const item of batch) if (!held.has(item.id)) lost.push(item.id)
@@ -79,7 +90,8 @@ export function stageHttpSyncFacts(session: ApplicationSession, scope: FactScope
     return accepted
   }
   const flush = async (): Promise<readonly string[]> => { await merge(); return lost.splice(0) }
-  return { onReceive, flush }
+  const materialized = async (): Promise<void> => { await Promise.all(pending) }
+  return { onReceive, flush, materialized }
 }
 
 export interface HttpSyncLinkOptions extends HttpSyncClientOptions {
@@ -149,7 +161,11 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
   const signal = AbortSignal.any([lifetime.signal, session.signal, ...(options.signal === undefined ? [] : [options.signal])])
   const mode = options.mode ?? 'fallback', intervalMs = options.intervalMs ?? 15_000, pushDelayMs = options.pushDelayMs ?? 50
   let last: HttpSyncLinkResult | null = null
-  let running: Promise<HttpSyncLinkResult> | undefined, again = false
+  /** A round's result and its pulled facts' materialization (rounds store facts and go on). */
+  interface Round { readonly result: HttpSyncLinkResult; readonly materialized: Promise<void> }
+  let running: Promise<Round> | undefined, again = false
+  /** CAS the next round asks the host for (`casWant`): what replay reported missing. */
+  const casWanted = new Set<string>()
   let pushTimer: ReturnType<typeof setTimeout> | undefined
   /** Facts authored locally since the last completed round of their scope: certainly not on the host yet. */
   const fresh: Record<FactScope, Set<string>> = { public: new Set(), private: new Set() }
@@ -174,8 +190,8 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
     return out
   }
 
-  const reconcileScope = async (scope: FactScope): Promise<HttpSyncReconcileResult> => {
-    const reconcile = async (casWant?: readonly string[]) => {
+  const reconcileScope = async (scope: FactScope, casWant: readonly string[]): Promise<{ readonly result: HttpSyncReconcileResult; readonly materialized: Promise<void> }> => {
+    {
       // A private copy: the client adds ids as it accepts them; the session's own set is
       // updated by mergeFacts.
       const ids = new FactIdSet()
@@ -183,31 +199,22 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
       const optimisticPush = [...fresh[scope]]
       const settled = session.snapshotCoveredFactIds(scope)
       const covered = session.coveredFactIds(scope)
-      const { onReceive, flush } = stageHttpSyncFacts(session, scope)
+      const { onReceive, flush, materialized } = stageHttpSyncFacts(session, scope, { background: true })
       const result = await client.reconcile(SCOPES[scope], {
         ids, signal, getFacts: getFacts(scope), onReceive, flush,
         ...(scope === 'public' ? { getCasNodes: hashes => session.exportCasNodes(hashes, false) } : {}),
         ...(optimisticPush.length > 0 ? { optimisticPush } : {}),
         ...(settled.length > 0 ? { settled } : {}),
         ...(covered.size > 0 ? { covered } : {}),
-        ...(casWant === undefined ? {} : { casWant }),
+        ...(casWant.length === 0 ? {} : { casWant }),
       })
       // The round completed: those facts were delivered or reported refused.
       for (const id of optimisticPush) fresh[scope].delete(id)
       reportPending()
       // Own envelopes the host now stores are settled: a later rotation does not rewrap them.
       if (scope === 'private' && result.delivered !== undefined) await session.settleDelivered(result.delivered)
-      return result
+      return { result, materialized: materialized() }
     }
-    let result = await reconcile()
-    const requested = new Set<string>()
-    for (let attempt = 0; attempt < 8 && !signal.aborted; attempt++) {
-      const missing = session.missingCasDependencies().filter(hash => !requested.has(hash)).slice(0, 256)
-      if (missing.length === 0) break
-      for (const hash of missing) requested.add(hash)
-      result = await reconcile(missing)
-    }
-    return result
   }
 
   // The host refuses some facts for good (`auth`: a read-only member's write), and lists some it
@@ -218,32 +225,55 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
     return JSON.stringify([session.isBlockedAuthor(pk), session.member(pk)])
   }
   let lastStanding = standing()
-  const syncOnce = async (): Promise<HttpSyncLinkResult> => {
+  const syncOnce = async (): Promise<Round> => {
     signal.throwIfAborted()
+    const casWant = [...casWanted].slice(0, 256)
+    for (const hash of casWant) casWanted.delete(hash)
     const now = standing()
     if (now !== lastStanding) { lastStanding = now; client.resetRefused(); client.resetUnavailable() }
     const reader = (): boolean => session.genesis.privateLog && session.isReader(session.device.identity.publicKey)
     // Both scopes run concurrently when this device already reads; a device that becomes a reader
     // through the control round reconciles the mailbox after it.
-    const early = reader() ? reconcileScope('private') : undefined
+    const early = reader() ? reconcileScope('private', casWant) : undefined
     // Mark the concurrent mailbox round handled now: if it fails before the control round
     // settles it must not surface as an unhandled rejection. `await early` still rethrows.
     early?.catch(() => undefined)
-    const control = await reconcileScope('public')
-    const mailbox = early !== undefined ? await early : reader() ? await reconcileScope('private') : undefined
-    return last = { control, ...(mailbox === undefined ? {} : { mailbox }) }
+    const control = await reconcileScope('public', casWant)
+    const mailbox = early !== undefined ? await early : reader() ? await reconcileScope('private', casWant) : undefined
+    last = { control: control.result, ...(mailbox === undefined ? {} : { mailbox: mailbox.result }) }
+    return { result: last, materialized: Promise.all([control.materialized, mailbox?.materialized]).then(() => undefined) }
   }
 
-  const synchronize = (): Promise<HttpSyncLinkResult> => {
+  /** Rounds coalesce: at most one running, and one more after it when asked meanwhile. */
+  const round = (): Promise<Round> => {
     if (running !== undefined) { again = true; return running }
     running = (async () => {
       try {
-        let result = await syncOnce()
-        while (again && !signal.aborted) { again = false; result = await syncOnce() }
-        return result
+        let current = await syncOnce()
+        const materialized = [current.materialized]
+        while (again && !signal.aborted) { again = false; current = await syncOnce(); materialized.push(current.materialized) }
+        return { result: current.result, materialized: Promise.all(materialized).then(() => undefined) }
       } finally { running = undefined; again = false }
     })()
     return running
+  }
+
+  // A round stores what it pulls and ends; the replay of those facts runs in the background, so
+  // a long reducer call never holds up the next round (local writes keep flowing to the host).
+  // `synchronize()` resolves once the pulled facts are materialized, after asking the host for the
+  // CAS that replay reported missing (as many as 8 follow-up rounds).
+  const synchronize = async (): Promise<HttpSyncLinkResult> => {
+    let current = await round()
+    await current.materialized
+    const requested = new Set<string>()
+    for (let attempt = 0; attempt < 8 && !signal.aborted; attempt++) {
+      const missing = session.missingCasDependencies().filter(hash => !requested.has(hash)).slice(0, 256)
+      if (missing.length === 0) break
+      for (const hash of missing) { requested.add(hash); casWanted.add(hash) }
+      current = await round()
+      await current.materialized
+    }
+    return current.result
   }
 
   const automatic = (): boolean => !signal.aborted && (mode === 'always' || session.diagnostics().length === 0)

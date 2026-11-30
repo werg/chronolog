@@ -24,7 +24,7 @@ import {
   evaluateDerivation,
   type DerivationSaltKeys,
   type DerivationEvalResult,
-  type QuickJsSandbox,
+  type ReducerSandbox,
   type WasiDerivationRunner,
 } from '@chronolog/materializer'
 import { createCasMirrorClient } from './cas-mirror.js'
@@ -46,7 +46,7 @@ export interface SessionContentOptions {
   readonly content: ApplicationContent
   readonly isSelfReader: () => boolean
   readonly topic: (name: string) => JsonValue | null
-  readonly sandbox: () => QuickJsSandbox
+  readonly sandbox: () => ReducerSandbox
   readonly submit: (input: ApplicationSubmission) => Promise<ApplicationOperation>
 }
 

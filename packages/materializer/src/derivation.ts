@@ -9,7 +9,8 @@ import {
   type ChronologDerivationNode,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { MissingDependencyError, type QuickJsSandbox } from './quickjs-sandbox.js'
+import { MissingDependencyError } from './quickjs-sandbox.js'
+import type { ReducerSandbox } from './reducer-host.js'
 import type { ReplayDerivationOptions } from './replay-derivation.js'
 import { resolveDerivationInputs, type DerivationSaltKeys } from './derivation-salt.js'
 
@@ -54,7 +55,7 @@ export function createBytesStoreDerivationMemo(store: BytesStore, prefix = 'drv-
 export interface EvaluateDerivationOptions {
   readonly drvRefOrHash: string
   readonly cas: ContentAddressedStore
-  readonly sandbox: QuickJsSandbox
+  readonly sandbox: ReducerSandbox
   readonly partition?: CasPartition
   readonly memo?: DerivationMemoCache
   readonly skipMemo?: boolean

@@ -2,12 +2,17 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 import type { SigningIdentity } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
 import { NativeBytesStore, type NativeBytesStoreOptions } from '@chronolog/records/native'
 
 import { openApplicationDevice, type ApplicationDevice, type DevicePqWrapKey, type DeviceWrapKey } from './device.js'
 import { registerExitCleanup } from './exit-cleanup.js'
+import { createNodeReducerHostAt, type NodeReducerHostOptions } from './reducer-host-node.js'
+import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+export { createNodeReducerHostAt, nodeReducerEndpoint, type NodeReducerHostOptions } from './reducer-host-node.js'
 export { createApplicationSession } from './index.js'
 export type { CreateApplicationSessionOptions } from './runtime.js'
 export { NativeBytesStore } from '@chronolog/records/native'
@@ -136,4 +141,21 @@ export async function openDisposableNativeDevice(options: {
     cleanupDir()
     throw error
   }
+}
+
+/**
+ * Reducer calls on `worker_threads` running this package's `reducer-worker` module
+ * (docs/KERNEL_WORKER.md): pass it as `reducerHost` so a long reducer call never stalls the
+ * session's event loop. One host may serve many sessions; `close()` it when they are closed.
+ */
+export function createNodeReducerHost(options: Omit<NodeReducerHostOptions, 'workerUrl'> = {}): WorkerReducerHost {
+  if (!import.meta.url.endsWith('.ts')) return createNodeReducerHostAt({ ...options, workerUrl: new URL('./reducer-worker.mjs', import.meta.url) })
+  // From source (tests): the worker registers the TypeScript loader before loading the entry.
+  const tsx = pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api')).href
+  const entry = new URL('./reducer-worker.ts', import.meta.url).href
+  return createNodeReducerHostAt({
+    ...options,
+    eval: true,
+    workerUrl: `import(${JSON.stringify(tsx)}).then(m => m.register()).then(() => import(${JSON.stringify(entry)}))`,
+  })
 }

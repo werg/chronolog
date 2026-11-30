@@ -376,4 +376,5 @@ pnpm package:pack        # @chronolog/pack
 - [Log templates](docs/TEMPLATES.md): many logs from one pinned reducer set and `planReducerSync` upgrades.
 - [Branching and merging](docs/BRANCHING.md): Merkle branch identities, closed/open branches, registration, reviewed cherry-picks and selective merges.
 - [Performance](docs/PERFORMANCE.md): the sync-v3 protocol, kernel cost model and the `pnpm bench` harness.
+- [Reducer worker](docs/KERNEL_WORKER.md): reducer calls off the session thread (`reducerHost`), so a long call never stalls sync, storage, queries or signing.
 - [Documentation Index](docs/README.md).

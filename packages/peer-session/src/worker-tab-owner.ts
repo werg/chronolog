@@ -1,4 +1,6 @@
 import { createApplicationOwner } from './session-owner.js'
+import { isReducerWorkerScope } from './reducer-host-browser.js'
+import type { ReducerWorkerScope } from './reducer-worker-serve.js'
 import type { ApplicationOwnerOptions, ApplicationSessionOwner } from './owner-types.js'
 import type { ApplicationSession, FactsDelta } from './session.js'
 import { FACTS_SOURCE_STORE } from './session-types.js'
@@ -71,9 +73,15 @@ const errorCode = (error: unknown): string => {
  *   delta not ingested from the shared store, and calls `session.syncFromStore()` on receipt.
  * - Forwards stealable `network-role` messages to `owned.setNetworkActive`.
  * - Answers `identity` requests through `createIdentity` without opening a session.
+ * - Started under a reducer worker name (`createBrowserReducerHost`), serves reducer calls instead.
  */
 export function serveTabWorkerOwner<C extends object = object>(options: ServeTabWorkerOwnerOptions<C>): TabWorkerOwnerHandle {
   const scope = options.scope ?? globalThis
+  // A reducer worker the owner started from this same script (`createBrowserReducerHost`).
+  if (isReducerWorkerScope(scope)) {
+    void import('./reducer-worker-serve.js').then(m => { m.serveReducerWorkerScope(scope as unknown as ReducerWorkerScope) })
+    return { owner: undefined, wake: () => undefined, close: async () => undefined }
+  }
   const protocol = options.protocol ?? TAB_OWNER_PROTOCOL
   const ns = options.namespace ?? 'chronolog'
   const lifetime = new AbortController()
