@@ -91,6 +91,11 @@ class FactMap<V> extends Map<string, V> {
     this.onChange(key, super.get(key))
     return super.delete(key)
   }
+  /** Drop the value but keep its id held (a tombstone sync counts as held). */
+  drop(key: string): boolean {
+    this.onChange(key, super.get(key))
+    return super.delete(key)
+  }
   override clear(): void {
     this.ids.clear()
     for (const [key, value] of this) this.onChange(key, value)
@@ -238,6 +243,8 @@ export class FactStore {
   readonly #publicOps = new FactMap<StoredPublicOp>(this.#publicIds, (id, source) => this.#recordDelta('public', id, source), opId => { this.#touch(opId) })
   readonly #envelopes = new EnvelopeFactMap(this.#privateIds, (id, source) => this.#recordDelta('private', id, source), (_digest, entry) => { if (entry !== undefined) this.#touch(entry.head.opId) })
   readonly #evidence = new FactMap<AdmissionEvidence>(this.#publicIds, (id, source) => this.#recordDelta('public', id, source))
+  /** Digests of evidence a later verified record supersedes: ids stay held, bodies are gone. */
+  readonly #supersededEvidence = new Set<string>()
   readonly #undecrypted = new Set<string>()
   /**
    * Envelopes re-read from this device's store whose ops the sealed local cache already folded:
@@ -1323,6 +1330,32 @@ export class FactStore {
     return key
   }
 
+  /**
+   * Drop superseded admission evidence (`AdmissionDecision.supersededEvidence`): its body leaves
+   * memory and the store, its digest stays a held fact id, so sync never pulls it back and a
+   * reopen never re-evaluates it. Returns how many were dropped.
+   */
+  async supersedeEvidence(evidence: readonly AdmissionEvidence[]): Promise<number> {
+    const keys: string[] = []
+    for (const ev of evidence) {
+      const key = await evidenceDigest(ev)
+      if (this.#evidence.has(key) && !this.#supersededEvidence.has(key)) keys.push(key)
+    }
+    if (keys.length === 0) return 0
+    // The tombstone lands first: a crash in between leaves a tombstone beside a body, which hydrate drops.
+    await writeBytesMany(this.#store, keys.map(key => ({ key: `${this.#prefix}/superseded-evidence/${key}`, value: new Uint8Array(0) })), { durability: 'strict' })
+    for (const key of keys) {
+      this.#supersededEvidence.add(key)
+      this.#evidence.drop(key)
+    }
+    const stale = keys.map(key => `${this.#prefix}/evidence/${key}`)
+    if (this.#store.deleteMany !== undefined) await this.#store.deleteMany(stale)
+    else for (const key of stale) await this.#store.delete?.(key)
+    return keys.length
+  }
+
+  get supersededEvidenceCount(): number { return this.#supersededEvidence.size }
+
   /** Index a (batch) retention receipt under every op it covers; true if anything was new. */
   #indexRetention(ev: RetentionEvidence): boolean {
     let added = false
@@ -1442,7 +1475,7 @@ export class FactStore {
       const payloadLogId = (ev.payload as { readonly logId?: unknown } | null)?.logId
       if (typeof payloadLogId === 'string' && payloadLogId !== this.#logId) continue
       const key = await evidenceDigest(ev)
-      if (this.#evidence.has(key) || seenNewEvidence.has(key)) continue
+      if (this.#evidence.has(key) || this.#supersededEvidence.has(key) || seenNewEvidence.has(key)) continue
       check(projectedEvidenceCount < this.#maxOperations, 'SESSION_EVIDENCE_LIMIT')
       projectedEvidenceCount++
       seenNewEvidence.add(key)
@@ -1541,12 +1574,20 @@ export class FactStore {
         return Array.isArray(ev.payload.items) && this.#indexRetention(ev)
       } catch { return false }
     }
+    if (rest.startsWith('superseded-evidence/')) {
+      const key = rest.slice('superseded-evidence/'.length)
+      if (!HEX32.test(key) || this.#supersededEvidence.has(key)) return false
+      this.#supersededEvidence.add(key)
+      if (this.#evidence.has(key)) this.#evidence.drop(key)
+      else this.#publicIds.add(key)
+      return true
+    }
     if (rest.startsWith('evidence/')) {
       if (this.#evidence.has(rest.slice('evidence/'.length))) return false
       try {
         const ev = decodeRecord<AdmissionEvidence>(value)
         const key = await evidenceDigest(ev)
-        if (this.#evidence.has(key)) return false
+        if (this.#evidence.has(key) || this.#supersededEvidence.has(key)) return false
         this.#evidence.setFrom(key, ev, source)
         return true
       } catch { return false }
@@ -1560,6 +1601,7 @@ export class FactStore {
     if (rest.startsWith('enc-env/')) return this.#envelopes.has(rest.slice('enc-env/'.length)) || this.#packed.holdsDigest(rest.slice('enc-env/'.length))
     if (rest.startsWith('local-pending/')) return this.#localPending.has(rest.slice('local-pending/'.length))
     if (rest.startsWith('evidence/')) return this.#evidence.has(rest.slice('evidence/'.length))
+    if (rest.startsWith('superseded-evidence/')) return this.#supersededEvidence.has(rest.slice('superseded-evidence/'.length))
     return false
   }
 

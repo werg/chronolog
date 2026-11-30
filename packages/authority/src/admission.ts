@@ -62,6 +62,12 @@ export interface AdmissionDecision {
   readonly latestCheckpoint: AdmissionEvidence | null
   readonly verifiedEvidence: readonly AdmissionEvidence[]
   readonly equivocations: readonly AdmissionEquivocation[]
+  /**
+   * Verified evidence a later verified record of the same scope contains, signed by at least its
+   * signers (never for an equivocating signer). It changes nothing in this decision, so replicas
+   * drop it: evaluation then costs the latest coverage, not checkpoints x history.
+   */
+  readonly supersededEvidence: readonly AdmissionEvidence[]
 }
 
 export interface AdmissionEvaluatorInput {
@@ -83,6 +89,7 @@ export interface RawAdmissionEvaluation {
   readonly verifiedEvidenceIndices?: readonly number[]
   readonly latestCheckpointIndex?: number | null
   readonly equivocations?: readonly AdmissionEquivocation[]
+  readonly supersededEvidenceIndices?: readonly number[]
 }
 
 export type AdmissionEvaluator = (
@@ -264,6 +271,9 @@ export async function evaluateAdmission(options: {
     latestCheckpoint,
     verifiedEvidence,
     equivocations: raw?.equivocations ?? [],
+    supersededEvidence: [...new Set(raw?.supersededEvidenceIndices ?? [])]
+      .filter(idx => verifiedIndices.has(idx) && options.evidence[idx] !== latestCheckpoint)
+      .map(idx => options.evidence[idx]!),
   }
 }
 

@@ -495,7 +495,7 @@ function evaluateHistoryAdmission(schedule, members, input) {
       latestCheckpointIndex = item.origIdx;
     }
     verifiedIndices.push(item.origIdx);
-    verifiedRecords.push({ ev, opIds, scopeId: scope.scopeId, signers: res.signers, closedMs: item.closedMs });
+    verifiedRecords.push({ ev, index: item.origIdx, opIds, scopeId: scope.scopeId, signers: res.signers, closedMs: item.closedMs });
   }
 
   // Honor locally pinned frontier (descent anchor)
@@ -527,12 +527,15 @@ function evaluateHistoryAdmission(schedule, members, input) {
       list.push(rec);
     }
   }
+  const supersededSet = new Set();
   for (const [key, list] of bySignerScope) {
     const sep = key.indexOf(':');
     const signer = key.slice(0, sep);
     const scopeId = key.slice(sep + 1);
     // Records are in closedThroughMs order. Equality and inclusion are transitive, so comparing
     // neighbours finds every signer/scope that equivocates in O(total coverage), not O(K^2 N).
+    const before = equivocations.length;
+    const contained = [];
     for (let i = 0; i + 1 < list.length; i++) {
       const a = list[i].ev.payload;
       const b = list[i + 1].ev.payload;
@@ -540,16 +543,32 @@ function evaluateHistoryAdmission(schedule, members, input) {
         if (a.includedSetDigest !== b.includedSetDigest || a.stateRoot !== b.stateRoot || a.historyDigest !== b.historyDigest) {
           equivocations.push({ signer, scopeId, reason: 'conflicting_checkpoint_at_frontier' });
         }
-      } else if (a.includedSetDigest !== b.includedSetDigest) {
+        continue;
+      }
+      let dropped = false;
+      if (a.includedSetDigest !== b.includedSetDigest) {
         const bOps = new Set(list[i + 1].opIds);
         for (const opId of list[i].opIds) {
           if (!bOps.has(opId)) {
             equivocations.push({ signer, scopeId, reason: 'dropped_prior_inclusion', detail: opId });
+            dropped = true;
             break;
           }
         }
       }
+      if (!dropped) contained.push([list[i], list[i + 1]]);
     }
+    // A record a later record of the same scope contains, signed by at least its signers, adds
+    // nothing to the included set, the closed frontier or the scope handoff: it is superseded.
+    // Never for a signer/scope that equivocates, whose records stay as proof.
+    if (equivocations.length === before) {
+      for (const [a, b] of contained) {
+        if (a.signers.every(s => b.signers.includes(s))) supersededSet.add(a.index);
+      }
+    }
+  }
+  for (const [key, list] of bySignerScope) {
+    if (equivocations.some(e => e.signer + ':' + e.scopeId === key)) for (const rec of list) supersededSet.delete(rec.index);
   }
 
   return {
@@ -559,6 +578,7 @@ function evaluateHistoryAdmission(schedule, members, input) {
     verifiedEvidenceIndices: verifiedIndices,
     latestCheckpointIndex,
     equivocations,
+    supersededEvidenceIndices: Array.from(supersededSet).filter(i => i !== latestCheckpointIndex).sort((x, y) => x - y),
   };
 }
 

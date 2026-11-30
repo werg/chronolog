@@ -7,7 +7,7 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-ba55316d0e0cc3bd812ccdc755a41e77b293f0f736dfa8f559b9ca5d72302b43",
+    ref: "cas:sha256-9ffe46c1877c9371e8aab6aa7747aec5039f0d15b02021f61b050b196ac0e067",
     imports: ["chronolog:crypto"],
     exports: ["authorizeLogTarget","parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
@@ -597,7 +597,7 @@ function verifyEvidenceForRule(rule, ev, members) { if ((__jet_c.p += 23024) > _
 /**
  * Evaluate time-scoped history admission + pinned checkpoint descent + equivocation detection.
  */
-function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 8240) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 9136) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const logId = String((input && input.logId) || '');
   const ops = Array.isArray(input && input.ops) ? input.ops : [];
   const evidence = Array.isArray(input && input.evidence) ? input.evidence : [];
@@ -634,7 +634,7 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
     .filter(x => { if ((__jet_c.p += 1360) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (x.ev && x.ev.payload && typeof x.ev.payload === 'object' && x.ev.payload.logId === logId && Number.isSafeInteger(x.closedMs)); } finally { __jet_c.d--; } })
     .sort((a, b) => { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (a.closedMs - b.closedMs || a.origIdx - b.origIdx); } finally { __jet_c.d--; } });
 
-  for (const item of indexed) { if ((__jet_c.p += 9904) > __jet_c.next) __jet_c.tick(); {
+  for (const item of indexed) { if ((__jet_c.p += 10064) > __jet_c.next) __jet_c.tick(); {
     const ev = item.ev;
     const p = ev.payload;
     let scope = typeof p.scopeId === 'string' ? byScope.get(p.scopeId) : undefined;
@@ -671,7 +671,7 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
       latestCheckpointIndex = item.origIdx;
     }
     verifiedIndices.push(item.origIdx);
-    verifiedRecords.push({ ev, opIds, scopeId: scope.scopeId, signers: res.signers, closedMs: item.closedMs });
+    verifiedRecords.push({ ev, index: item.origIdx, opIds, scopeId: scope.scopeId, signers: res.signers, closedMs: item.closedMs });
   } }
 
   // Honor locally pinned frontier (descent anchor)
@@ -703,29 +703,48 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
       list.push(rec);
     } }
   } }
-  for (const [key, list] of bySignerScope) { if ((__jet_c.p += 1552) > __jet_c.next) __jet_c.tick(); {
+  const supersededSet = new Set();
+  for (const [key, list] of bySignerScope) { if ((__jet_c.p += 2480) > __jet_c.next) __jet_c.tick(); {
     const sep = key.indexOf(':');
     const signer = key.slice(0, sep);
     const scopeId = key.slice(sep + 1);
     // Records are in closedThroughMs order. Equality and inclusion are transitive, so comparing
     // neighbours finds every signer/scope that equivocates in O(total coverage), not O(K^2 N).
-    for (let i = 0; i + 1 < list.length; i++) { if ((__jet_c.p += 3984) > __jet_c.next) __jet_c.tick(); {
+    const before = equivocations.length;
+    const contained = [];
+    for (let i = 0; i + 1 < list.length; i++) { if ((__jet_c.p += 4752) > __jet_c.next) __jet_c.tick(); {
       const a = list[i].ev.payload;
       const b = list[i + 1].ev.payload;
       if (a.closedThroughMs === b.closedThroughMs) {
         if (a.includedSetDigest !== b.includedSetDigest || a.stateRoot !== b.stateRoot || a.historyDigest !== b.historyDigest) {
           equivocations.push({ signer, scopeId, reason: 'conflicting_checkpoint_at_frontier' });
         }
-      } else if (a.includedSetDigest !== b.includedSetDigest) {
+        continue;
+      }
+      let dropped = false;
+      if (a.includedSetDigest !== b.includedSetDigest) {
         const bOps = new Set(list[i + 1].opIds);
-        for (const opId of list[i].opIds) { if ((__jet_c.p += 848) > __jet_c.next) __jet_c.tick(); {
+        for (const opId of list[i].opIds) { if ((__jet_c.p += 1008) > __jet_c.next) __jet_c.tick(); {
           if (!bOps.has(opId)) {
             equivocations.push({ signer, scopeId, reason: 'dropped_prior_inclusion', detail: opId });
+            dropped = true;
             break;
           }
         } }
       }
+      if (!dropped) contained.push([list[i], list[i + 1]]);
     } }
+    // A record a later record of the same scope contains, signed by at least its signers, adds
+    // nothing to the included set, the closed frontier or the scope handoff: it is superseded.
+    // Never for a signer/scope that equivocates, whose records stay as proof.
+    if (equivocations.length === before) {
+      for (const [a, b] of contained) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); {
+        if (a.signers.every(s => { if ((__jet_c.p += 240) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (b.signers.includes(s)); } finally { __jet_c.d--; } })) supersededSet.add(a.index);
+      } }
+    }
+  } }
+  for (const [key, list] of bySignerScope) { if ((__jet_c.p += 368) > __jet_c.next) __jet_c.tick(); {
+    if (equivocations.some(e => { if ((__jet_c.p += 464) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (e.signer + ':' + e.scopeId === key); } finally { __jet_c.d--; } })) for (const rec of list) { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); supersededSet.delete(rec.index); }
   } }
 
   return {
@@ -735,6 +754,7 @@ function evaluateHistoryAdmission(schedule, members, input) { if ((__jet_c.p += 
     verifiedEvidenceIndices: verifiedIndices,
     latestCheckpointIndex,
     equivocations,
+    supersededEvidenceIndices: Array.from(supersededSet).filter(i => { if ((__jet_c.p += 144) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (i !== latestCheckpointIndex); } finally { __jet_c.d--; } }).sort((x, y) => { if ((__jet_c.p += 144) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (x - y); } finally { __jet_c.d--; } }),
   };
  } finally { __jet_c.d--; } }
 

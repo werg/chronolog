@@ -63,6 +63,7 @@ const EMPTY_DECISION: AdmissionDecision = {
   latestCheckpoint: null,
   verifiedEvidence: [],
   equivocations: [],
+  supersededEvidence: [],
 }
 
 /** Normalized `$admission.schedule` of a kernel (an implicit open policy when none is set). */

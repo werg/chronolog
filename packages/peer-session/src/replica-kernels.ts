@@ -348,6 +348,7 @@ export class ReplicaKernels {
         admitted: () => this.#admittedControl ??= this.newKernel({ blind: true }),
       })
       d.admission.decision = pass.admission
+      await d.facts.supersedeEvidence(pass.admission.supersededEvidence)
       await d.roster.refresh(pass.control)
       return { control: pass.control, all, rewrapped: await d.keyGroups.rewrapPendingLocalOps(pass.control) }
     }
@@ -375,6 +376,7 @@ export class ReplicaKernels {
         admitted: 'caller',
       })
       d.admission.decision = pass.admission
+      await d.facts.supersedeEvidence(pass.admission.supersededEvidence)
       return { control: pass.control, all, rewrapped: false }
     }
     d.admission.decision = await evaluateAdmission({
