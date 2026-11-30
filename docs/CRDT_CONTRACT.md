@@ -16,6 +16,8 @@ All state is deterministically derived by folding a **flat set** of signed opera
 
 No peer, host, relay, finalizer, transport receipt, or selected branch may assign operation order. Late arrival of an earlier operation triggers a deterministic suffix replay from the nearest cached snapshot.
 
+An authoring device stamps each op (unless its caller passes `authorTimestampMs`) after the newest of: its own previous op, the adopted or folded frontier, the ops its assumptions name, and the newest accepted `$admission` and `$keys` ops it holds. A write therefore never sorts before the admission or grant it relies on, even when the admitting device's clock ran ahead. Own app writes that were rejected and sort before an accepted authority op naming the device (authored offline before the admission reached it) are re-authored once after it materializes (`session.reauthorRejected()`, operation id `<id>~a1`); the original stays rejected and inspectable.
+
 ### Branch operations and historical imports
 
 Every operation's immutable signed `logId` identifies its original target. A destination may admit an operation addressed to another log through `$admission.authorizeLogTarget` (§7); that raw operation keeps its original author, timestamp, signature and canonical position. Admission observes state at that position, so a later branch-inclusion decision does not retroactively accept earlier operations.

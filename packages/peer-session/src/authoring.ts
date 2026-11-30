@@ -55,14 +55,21 @@ export class OperationAuthor {
   readonly #cas: ContentAddressedStore
   readonly #executionState: () => ExecutionState
   readonly #frontierFloorMs: () => bigint
+  readonly #authorityOpIds: () => Promise<readonly string[]>
+  /** This device's last automatic stamp: its next op sorts after it, never tied with it. */
+  #lastStampMs = 0n
 
   /**
    * `frontierFloorMs`: the earliest timestamp an op may carry so it orders after the kernel's
    * adopted or folded frontier. A replica booted from a snapshot holds no ops before it, so an op
    * stamped at or below it (a clock behind the snapshot's newest op) would force a rewind that only
    * history could serve.
+   *
+   * `authorityOpIds`: the latest accepted ops that define who may author (`$admission`, `$keys`).
+   * An op is stamped after each of them, so it never sorts before the admission or grant it relies
+   * on, even when the admitting device's clock ran ahead of this one.
    */
-  constructor(options: { readonly logId: string; readonly privateLog: boolean; readonly device: ApplicationDevice; readonly facts: FactStore; readonly keyGroups: KeyGroups; readonly cas: ContentAddressedStore; readonly executionState: () => ExecutionState; readonly originFloorMs?: bigint; readonly frontierFloorMs?: () => bigint }) {
+  constructor(options: { readonly logId: string; readonly privateLog: boolean; readonly device: ApplicationDevice; readonly facts: FactStore; readonly keyGroups: KeyGroups; readonly cas: ContentAddressedStore; readonly executionState: () => ExecutionState; readonly originFloorMs?: bigint; readonly frontierFloorMs?: () => bigint; readonly authorityOpIds?: () => Promise<readonly string[]> }) {
     this.#logId = options.logId
     this.#privateLog = options.privateLog
     this.#device = options.device
@@ -72,6 +79,21 @@ export class OperationAuthor {
     this.#cas = options.cas
     this.#executionState = options.executionState
     this.#frontierFloorMs = options.frontierFloorMs ?? (() => 0n)
+    this.#authorityOpIds = options.authorityOpIds ?? (async () => [])
+  }
+
+  /** One past the newest accepted authority op (`$admission`, `$keys`) this replica holds; 0 when none. */
+  async authorityFloorMs(): Promise<bigint> {
+    const view = executionView(this.#executionState(), 'public', this.#privateLog)
+    let floor = 0n
+    for (const id of await this.#authorityOpIds()) {
+      const receipt = await readExecutionReceipt(this.#cas, view, id)
+      if (receipt !== null && receipt.outcome === 'accepted') {
+        const after = BigInt(receipt.stamp.authorTimestampMs) + 1n
+        if (after > floor) floor = after
+      }
+    }
+    return floor
   }
 
   async #timestamp(prepared: PreparedOperation, explicit?: bigint): Promise<bigint> {
@@ -85,6 +107,8 @@ export class OperationAuthor {
     let floor = this.#originFloorMs
     const frontierFloor = this.#frontierFloorMs()
     if (frontierFloor > floor) floor = frontierFloor
+    const authorityFloor = await this.authorityFloorMs()
+    if (authorityFloor > floor) floor = authorityFloor
     for (const id of referenced) {
       const receipt = await readExecutionReceipt(this.#cas, view, id)
       if (receipt !== null) {
@@ -96,8 +120,11 @@ export class OperationAuthor {
     // authoring facts supplement its timestamp; restored checkpoints never need historical facts.
     const pendingFloor = this.#facts.causalFloorMs(referenced)
     if (pendingFloor > floor) floor = pendingFloor
+    if (this.#lastStampMs + 1n > floor) floor = this.#lastStampMs + 1n
     const now = BigInt(Date.now())
-    return now > floor ? now : floor
+    const stamp = now > floor ? now : floor
+    this.#lastStampMs = stamp
+    return stamp
   }
 
   /** Visibility, normalized assumptions and the key group of an op about to be authored. */

@@ -489,6 +489,9 @@ export class FactStore {
   }
 
   /** Locate an op by op id, envelope digest or (own) operation id. */
+  /** Op ids of the ops this identity authored here (by operation id), in authoring order. */
+  ownOpIds(): readonly string[] { return [...this.#ownOperationIds.values()] }
+
   /**
    * Locate an op by op id, envelope digest or (own) operation id. A deferred op (held, folded from
    * the local cache, still encrypted) is found too: its core is decoded on demand when this device
