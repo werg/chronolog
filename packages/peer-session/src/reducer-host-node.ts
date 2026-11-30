@@ -9,6 +9,12 @@ export interface NodeReducerHostOptions {
   /** Extra Node flags of the worker threads (e.g. a TypeScript loader when running from source). */
   readonly execArgv?: readonly string[]
   readonly sqliteWasmModule?: WebAssembly.Module
+  /**
+   * Start the worker threads only at `host.start()` (see `WorkerReducerHostOptions.deferStart`): a
+   * process that opens a session beside other boot work (an agent program a browser tab waits on)
+   * runs reducer calls in process until then instead of compiling two workers at once.
+   */
+  readonly deferStart?: boolean
 }
 
 /** The parts of a Node `worker_threads` Worker a reducer endpoint uses. */
@@ -45,5 +51,6 @@ export function createNodeReducerHostAt(options: NodeReducerHostOptions): Worker
       ...(options.execArgv === undefined ? {} : { execArgv: [...options.execArgv] }),
     })),
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
+    ...(options.deferStart === undefined ? {} : { deferStart: options.deferStart }),
   })
 }

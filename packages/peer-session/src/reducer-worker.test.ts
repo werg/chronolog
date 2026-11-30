@@ -283,6 +283,18 @@ describe('reducer worker host', () => {
     expect(done).toBeGreaterThanOrEqual(2)
   })
 
+  it('createNodeReducerHost forwards deferStart: no worker thread before start()', async () => {
+    const host = createNodeReducerHost({ deferStart: true })
+    hosts.push(host)
+    expect(host.started).toBe(false)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(host.workersReady).toBe(false)
+    host.start()
+    expect(host.started).toBe(true)
+    await workersReady(host)
+    expect(host.workersReady).toBe(true)
+  }, 30_000)
+
   it('keeps the session live while a reducer call runs for seconds', async () => {
     const [a, b] = await Promise.all([member(), member()])
     const created = await createLogGenesis({
