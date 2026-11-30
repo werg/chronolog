@@ -5,7 +5,13 @@
  * sealing (`sealFor` / `unseal`) and the `session.groups` API.
  *
  * Keys are used only when their commitment matches the on-log `keyCommitment`; a losing
- * concurrent rotation's key is never selected. Kernels are read through the session's views
+ * concurrent rotation's key is never selected (its rotation is rejected on the log, so its key never
+ * enters the chain; envelopes sealed under it are rewrapped by their author).
+ *
+ * Backward key chain: every rotation this replica builds carries `prev`, the previous epoch's key
+ * sealed under the new one (`wrapEpochChainLink`), unless the group's `history: 'from-join'` policy
+ * forbids it for an admission. Readers open only the current epoch's lockbox (or tree leaf) and walk
+ * the chain locally to every older epoch, so neither old lockboxes nor history are needed to read. Kernels are read through the session's views
  * (`kernel()`, `controlView()`), never owned here.
  */
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
@@ -15,6 +21,8 @@ import {
   deriveEpochMailboxKeyPair,
   encryptEpochPayload,
   epochKeyCommitment,
+  openEpochChainLink,
+  wrapEpochChainLink,
   KEY_BOX_SUITE_X25519,
   KEY_BOX_SUITE_XWING,
   KEY_TREE_SUITE_X25519,
@@ -23,6 +31,8 @@ import {
   readKeyTreeFromCas,
   signEd25519Sync,
   writeKeyTreeToCas,
+  type EpochChainContext,
+  type EpochChainLink,
   type KeyBoxSuite,
   type KeyTreeEpochPayload,
   type KeyTreeSuite,
@@ -99,8 +109,11 @@ function isTreeEpochEntry(entry: KeyGroupEpoch | undefined): boolean {
 export type EffectiveKeysPolicy = Required<Pick<KeysPolicy, 'rotateOnRemove' | 'minSuite' | 'paddingBucketBytes' | 'hideEnvelopeAuthor' | 'distribution'>> & {
   readonly maxOpsPerEpoch?: number
   readonly autoTreeThreshold?: number
-  readonly historyBackfill?: 'all' | 'current-only' | 'none'
+  readonly history?: 'from-join'
 }
+
+/** Who reads a key group's history: every member (`visible`, the chain from the current epoch) or only from its join. */
+export type GroupHistory = 'visible' | 'from-join'
 
 type OpOptions = { readonly operationId?: string; readonly authorTimestampMs?: bigint }
 
@@ -231,9 +244,7 @@ export class KeyGroups {
       ...(typeof raw?.autoTreeThreshold === 'number' && Number.isSafeInteger(raw.autoTreeThreshold) && raw.autoTreeThreshold >= 2
         ? { autoTreeThreshold: raw.autoTreeThreshold }
         : {}),
-      ...(raw?.historyBackfill === 'current-only' || raw?.historyBackfill === 'none'
-        ? { historyBackfill: raw.historyBackfill }
-        : {}),
+      ...(raw?.history === 'from-join' ? { history: 'from-join' as const } : {}),
     }
   }
 
@@ -606,7 +617,74 @@ export class KeyGroups {
       if (box === undefined) continue
       if (await this.#openLockbox(slot, scope, entry.epoch, commitment, box)) unlockedAny = true
     }
+    if (await this.#walkChain(slot, group, registry, state)) unlockedAny = true
     return unlockedAny
+  }
+
+  /** The AEAD context of epoch `next`'s chain link (both sides' scope logs and on-log commitments). */
+  #chainContext(group: string, registry: string, next: KeyGroupEpoch, prev: KeyGroupEpoch): EpochChainContext {
+    return {
+      registry,
+      group,
+      next: { scopeLogId: next.scopeLogId, epoch: next.epoch, keyCommitment: next.keyCommitment },
+      prev: { scopeLogId: prev.scopeLogId, epoch: prev.epoch, keyCommitment: prev.keyCommitment },
+    }
+  }
+
+  /**
+   * Derive older epoch keys from held newer ones by walking the group's backward chain (newest
+   * first, so one pass descends as far as the links reach). Only keys matching the on-log
+   * commitment are installed; a link that fails to open is never retried.
+   */
+  async #walkChain(slot: string, group: string, registry: string, state: KeyGroupState): Promise<boolean> {
+    let derived = false
+    const entries = Object.values(state.epochs ?? {})
+      .filter(e => e !== null && typeof e === 'object' && Number.isSafeInteger(e.epoch) && e.prev !== undefined)
+      .sort((a, b) => b.epoch - a.epoch)
+    for (const entry of entries) {
+      const prev = state.epochs[String(entry.epoch - 1)]
+      if (prev === undefined || !HASH.test(prev.keyCommitment) || !HASH.test(prev.scopeLogId) || !HASH.test(entry.scopeLogId)) continue
+      if (this.#keys.has(slot, prev.epoch, prev.keyCommitment)) continue
+      const key = this.#keys.get(slot, entry.epoch, entry.keyCommitment)
+      if (key === undefined) continue
+      const attempt = `chain:${entry.keyCommitment}:${entry.prev!.nonce}`
+      if (this.#keys.isFailed(slot, prev.epoch, attempt)) continue
+      const opened = await openEpochChainLink(key, entry.prev!, this.#chainContext(group, registry, entry, prev))
+      if (opened === null) { this.#keys.markFailed(slot, prev.epoch, attempt); continue }
+      await this.#keys.install(slot, prev.epoch, opened, prev.keyCommitment)
+      opened.fill(0)
+      derived = true
+    }
+    return derived
+  }
+
+  /**
+   * The chain link field (`prev`) of a rotation of `group` to `epoch` under `key`: the previous
+   * epoch's on-log key sealed under the new one. Empty when there is no previous epoch, `link` is
+   * false, or this replica does not hold the previous epoch's on-log key (the rotation is then a
+   * chain break, and the previous epoch keeps its lockboxes).
+   */
+  async #chainLinkField(group: string, registry: string, epoch: number, key: Uint8Array, link: boolean): Promise<Record<string, JsonValue>> {
+    if (!link || epoch <= 0) return {}
+    const prev = this.keyGroupState(group, registry)?.epochs?.[String(epoch - 1)]
+    if (prev === undefined || !HASH.test(prev.keyCommitment) || !HASH.test(prev.scopeLogId)) return {}
+    const prevKey = this.groupKey(group, epoch - 1, undefined, registry)
+    if (prevKey === undefined) return {}
+    const next = { epoch, scopeLogId: this.#o.logId, keyCommitment: epochKeyCommitment(key), boxes: {} } as KeyGroupEpoch
+    const linkValue: EpochChainLink = await wrapEpochChainLink(key, prevKey, this.#chainContext(group, registry, next, prev))
+    return { prev: { nonce: linkValue.nonce, ciphertext: linkValue.ciphertext } }
+  }
+
+  /**
+   * Whether a rotation of `group` to recipients `recipients` may link back: always under
+   * `history: 'visible'`; under `'from-join'` only when every recipient already holds the latest
+   * epoch (a newcomer must never reach older epochs).
+   */
+  #mayLink(state: KeyGroupState | undefined, history: GroupHistory, recipients: Iterable<string>): boolean {
+    if (history !== 'from-join') return true
+    const holders = new Set(latestEpochHolders(state))
+    for (const pk of recipients) if (!holders.has(pk)) return false
+    return true
   }
 
   /**
@@ -686,23 +764,22 @@ export class KeyGroups {
 
   // ---- grants & rotation ----
 
-  /** Boxes sealing every held epoch `>= minEpoch` of a group to `member` (already-held epochs are skipped). */
-  async sealHeldEpochs(group: string, registry: string, member: GroupMemberKeys, minEpoch: number): Promise<Record<string, EpochKeyBox>> {
+  /**
+   * The one box a member needs: the group's current epoch sealed to `member` (`{}` when it already
+   * holds that epoch or this replica lacks its key). The chain reaches every older epoch from it.
+   */
+  async sealCurrentEpoch(group: string, registry: string, member: GroupMemberKeys): Promise<Record<string, EpochKeyBox>> {
     const state = this.keyGroupState(group, registry)
-    const out: Record<string, EpochKeyBox> = {}
-    if (state === undefined) return out
-    const minSuite = this.#groupMinSuite(group, registry)
-    for (let ep = Math.max(0, minEpoch); ep <= state.currentEpoch; ep++) {
-      const entry = state.epochs[String(ep)]
-      if (entry === undefined) continue
-      if (keyedMapGet(entry.boxes, member.publicKey) !== undefined || entry.activeMembers?.includes(member.publicKey) === true) continue
-      const key = this.groupKey(group, ep, undefined, registry)
-      if (key === undefined) continue
-      check(HASH.test(entry.scopeLogId), 'GROUP_EPOCH_SCOPE_INVALID')
-      const box = await this.sealBoxForMember(member, key, this.#groupScope(group, registry, entry.scopeLogId), ep, undefined, minSuite)
-      if (box !== null) out[String(ep)] = box
-    }
-    return out
+    if (state === undefined || state.currentEpoch < 0) return {}
+    const ep = state.currentEpoch
+    const entry = state.epochs[String(ep)]
+    if (entry === undefined) return {}
+    if (keyedMapGet(entry.boxes, member.publicKey) !== undefined || entry.activeMembers?.includes(member.publicKey) === true) return {}
+    const key = this.groupKey(group, ep, undefined, registry)
+    if (key === undefined) return {}
+    check(HASH.test(entry.scopeLogId), 'GROUP_EPOCH_SCOPE_INVALID')
+    const box = await this.sealBoxForMember(member, key, this.#groupScope(group, registry, entry.scopeLogId), ep, undefined, this.#groupMinSuite(group, registry))
+    return box === null ? {} : { [String(ep)]: box }
   }
 
   /** Member records (with wrap keys) for the given public keys; self falls back to this device. */
@@ -736,6 +813,8 @@ export class KeyGroups {
     readonly suite?: KeyBoxSuite | KeyTreeSuite
     readonly mode?: 'flat' | 'tree'
     readonly create?: { readonly distribution?: 'flat' | 'tree'; readonly policy?: KeysPolicy }
+    /** Publish the backward chain link (default: unless `history: 'from-join'` forbids it for these recipients). */
+    readonly link?: boolean
   } = {}): Promise<{
     readonly epoch: number
     readonly treeRef?: string
@@ -781,6 +860,7 @@ export class KeyGroups {
         : { action: 'rotateGroupEpoch', ...(group === DEFAULT_KEY_GROUP ? {} : { group }), scopeLogId: this.#o.logId, ...fields },
     })
     const mailboxVerifyKey = (key: Uint8Array): string => bytesToHex(deriveEpochMailboxKeyPair(key).publicKey)
+    const link = options.create === undefined && (options.link ?? this.#mayLink(state, policy.history ?? 'visible', recipients.keys()))
 
     if (mode === 'tree' && options.newEpochKey === undefined && recipients.size > 0) {
       let previousTree: KeyTreeEpochPayload | null = null
@@ -820,6 +900,7 @@ export class KeyGroups {
           keyCommitment: epochKeyCommitment(built.epochKey),
           mailboxVerifyKey: mailboxVerifyKey(built.epochKey),
           treeRef,
+          ...await this.#chainLinkField(group, KEYS_REGISTRY, nextEpoch, built.epochKey, link),
         }),
       }
     }
@@ -854,21 +935,29 @@ export class KeyGroups {
         keyCommitment: epochKeyCommitment(key),
         mailboxVerifyKey: mailboxVerifyKey(key),
         ...boxesField,
+        ...await this.#chainLinkField(group, KEYS_REGISTRY, nextEpoch, key, link),
       }),
     }
   }
 
-  /** `$admission.setMember` companions for a new reader: an epoch-0 key, optional history boxes, and (tree / forward-only logs) a fresh epoch join. */
-  async admissionKeyUpdates(target: GroupMemberKeys, minEpoch?: number | 'current' | 'none'): Promise<TopicUpdate[]> {
+  /**
+   * `$admission.setMember` companions for a new reader. `visible` history: one lockbox for the
+   * current epoch (the chain opens every older one), or, for an administrator of a tree group, a
+   * linked tree rotation that adds the reader's leaf. `from-join`: an administrator rotates into a
+   * fresh unlinked epoch that includes the reader (a non-administrator admitter leaves the reader to
+   * the next administrator rotation). An empty group gets its epoch 0 first.
+   */
+  async admissionKeyUpdates(target: GroupMemberKeys, history?: GroupHistory): Promise<TopicUpdate[]> {
     const updates: TopicUpdate[] = []
     const group = this.keysState().groups[DEFAULT_KEY_GROUP]
     const policy = this.keysPolicy()
-    const effective = minEpoch ?? policy.historyBackfill ?? 'all'
+    const effective: GroupHistory = history ?? policy.history ?? 'visible'
+    const isAdmin = this.#o.isAdministrator(this.#self)
     if (group === undefined || group.currentEpoch < 0) {
       const existingEpoch0 = this.#keys.get(DEFAULT_KEY_GROUP, 0)
-      if (effective === 'none' && existingEpoch0 !== undefined && this.#o.isAdministrator(this.#self)) {
+      if (effective === 'from-join' && existingEpoch0 !== undefined && isAdmin) {
         const ep0 = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { epoch: 0, newEpochKey: existingEpoch0 })
-        const ep1 = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { epoch: 1, extraMembers: [target] })
+        const ep1 = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { epoch: 1, extraMembers: [target], link: false })
         updates.push(ep0.update, ep1.update)
         return updates
       }
@@ -879,30 +968,24 @@ export class KeyGroups {
       updates.push(built.update)
       return updates
     }
-    if (effective !== 'none') {
-      const startEpoch = effective === 'current' || effective === 'current-only'
-        ? group.currentEpoch
-        : (typeof effective === 'number' ? effective : 0)
-      const epochBoxes = await this.sealHeldEpochs(DEFAULT_KEY_GROUP, KEYS_REGISTRY, target, startEpoch)
-      if (Object.keys(epochBoxes).length > 0) {
-        updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', member: target.publicKey, ...await this.#grantBoxes(target.publicKey, epochBoxes) } })
-      }
-    }
-    // Join the tree when the group uses TreeKEM or crosses its promotion threshold.
-    // For forward-only joins (`'none'`), an administrator rotates into a fresh epoch so the newcomer
-    // can immediately read and write new operations without receiving any historical epoch keys.
-    const latest = group.epochs[String(group.currentEpoch)]
-    const latestIsTree = isTreeEpochEntry(latest)
+    const latestIsTree = isTreeEpochEntry(group.epochs[String(group.currentEpoch)])
     const readerCount = this.#o.roster().members.filter(m => m.reader && m.publicKey !== target.publicKey).length + 1
     const wantsTree = policy.distribution === 'tree' || latestIsTree || (policy.autoTreeThreshold !== undefined && readerCount >= policy.autoTreeThreshold)
-    if (this.#o.isAdministrator(this.#self)) {
-      if (wantsTree) {
-        const built = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { mode: 'tree', extraMembers: [target] })
-        if (built.treeRef !== undefined) updates.push(built.update)
-      } else if (effective === 'none') {
-        const built = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { extraMembers: [target] })
-        updates.push(built.update)
-      }
+    if (effective === 'from-join') {
+      if (!isAdmin) return updates
+      const built = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { extraMembers: [target], link: false, ...(wantsTree ? { mode: 'tree' as const } : {}) })
+      updates.push(built.update)
+      return updates
+    }
+    // A linked tree rotation adds the reader's leaf; a 'from-join' group cannot link to a newcomer
+    // (an explicit 'visible' admission there gets the current epoch's box instead).
+    if (isAdmin && wantsTree && policy.history !== 'from-join') {
+      const built = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { mode: 'tree', extraMembers: [target] })
+      if (built.treeRef !== undefined) return [built.update]
+    }
+    const epochBoxes = await this.sealCurrentEpoch(DEFAULT_KEY_GROUP, KEYS_REGISTRY, target)
+    if (Object.keys(epochBoxes).length > 0) {
+      updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', member: target.publicKey, ...await this.#grantBoxes(target.publicKey, epochBoxes) } })
     }
     return updates
   }
@@ -924,36 +1007,38 @@ export class KeyGroups {
   }
 
   /**
-   * Heal any admitted reader missing lockboxes for epochs we hold (concurrent admission + rotation,
-   * multisig approvals, late wrap keys). As an administrator for every reader, otherwise only for
-   * members this identity admitted (`admittedBy`).
+   * Heal any admitted reader missing the current epoch's lockbox (concurrent admission + rotation,
+   * multisig approvals, late wrap keys): one box each, the chain reaches older epochs. As an
+   * administrator for every reader, otherwise only for members this identity admitted
+   * (`admittedBy`). Under `history: 'from-join'` only members already holding an epoch since the
+   * last chain break are healed (anyone else waits for an administrator's unlinked rotation).
    */
-  async backfillMissingEpochBoxes(minEpoch?: number): Promise<number> {
+  async backfillMissingEpochBoxes(): Promise<number> {
     if (!this.#o.privateLog || this.#o.blindHostMode) return 0
     await this.#o.flush()
     const group = this.keysState().groups[DEFAULT_KEY_GROUP]
     if (group === undefined || group.currentEpoch < 0) return 0
-    const policy = this.keysPolicy()
-    if (minEpoch === undefined && policy.historyBackfill === 'none') return 0
-    const minEp = Math.max(0, minEpoch ?? (policy.historyBackfill === 'current-only' ? group.currentEpoch : 0))
+    const current = group.epochs[String(group.currentEpoch)]
+    if (current === undefined) return 0
+    const fromJoin = this.keysPolicy().history === 'from-join'
+    let lastBreak = group.currentEpoch
+    while (lastBreak > 0 && group.epochs[String(lastBreak)]?.prev !== undefined) lastBreak--
+    const heldSinceBreak = (pk: string): boolean => {
+      for (let ep = lastBreak; ep <= group.currentEpoch; ep++) {
+        const e = group.epochs[String(ep)]
+        if (e !== undefined && (keyedMapGet(e.boxes, pk) !== undefined || e.activeMembers?.includes(pk) === true)) return true
+      }
+      return false
+    }
     const roster = this.#o.roster()
     const isAdmin = roster.administrators?.includes(this.#self) === true
     let sealedMembers = 0
     for (const member of roster.members) {
       if (!member.reader || (!member.wrapKey && !member.pqWrapKey)) continue
       if (!isAdmin && member.admittedBy !== this.#self) continue
-      const epochBoxes: Record<string, EpochKeyBox> = {}
-      for (let ep = minEp; ep <= group.currentEpoch; ep++) {
-        const epEntry = group.epochs?.[String(ep)]
-        if (epEntry === undefined) continue
-        const epKey = this.groupKey(DEFAULT_KEY_GROUP, ep)
-        if (epKey === undefined) continue
-        if (keyedMapGet(epEntry.boxes, member.publicKey) !== undefined) continue
-        if (Array.isArray(epEntry.activeMembers) && epEntry.activeMembers.includes(member.publicKey)) continue
-        check(HASH.test(epEntry.scopeLogId), 'GROUP_EPOCH_SCOPE_INVALID')
-        const sealed = await this.sealBoxForMember(member, epKey, this.#groupScope(DEFAULT_KEY_GROUP, KEYS_REGISTRY, epEntry.scopeLogId), ep)
-        if (sealed !== null) epochBoxes[String(ep)] = sealed
-      }
+      if (keyedMapGet(current.boxes, member.publicKey) !== undefined || current.activeMembers?.includes(member.publicKey) === true) continue
+      if (fromJoin && (!isAdmin || !heldSinceBreak(member.publicKey))) continue
+      const epochBoxes = await this.sealCurrentEpoch(DEFAULT_KEY_GROUP, KEYS_REGISTRY, member)
       if (Object.keys(epochBoxes).length === 0) continue
       await this.#o.submit({
         visibility: 'public',
@@ -1094,7 +1179,7 @@ export class KeyGroups {
   }
 
   /** Seal a fresh epoch key of a private group to `members` (flat lockboxes); the key is installed first. */
-  async #privateGroupEpoch(group: string, registry: string, epoch: number, members: readonly string[]): Promise<Record<string, JsonValue>> {
+  async #privateGroupEpoch(group: string, registry: string, epoch: number, members: readonly string[], link: boolean): Promise<Record<string, JsonValue>> {
     const key = crypto.getRandomValues(new Uint8Array(32))
     await this.installEpochKey(epoch, key, group, registry)
     const minSuite = this.#groupMinSuite(group, registry)
@@ -1109,7 +1194,10 @@ export class KeyGroups {
       if (box.suite !== KEY_BOX_SUITE_XWING) allPq = false
       boxes[pk] = box
     }
-    return { epoch, scopeLogId: this.#o.logId, suite: flatEpochSuite(minSuite, allPq), keyCommitment: epochKeyCommitment(key), boxes: boxes as unknown as JsonValue }
+    return {
+      epoch, scopeLogId: this.#o.logId, suite: flatEpochSuite(minSuite, allPq), keyCommitment: epochKeyCommitment(key), boxes: boxes as unknown as JsonValue,
+      ...await this.#chainLinkField(group, registry, epoch, key, link),
+    }
   }
 
   /**
@@ -1169,6 +1257,8 @@ export class KeyGroups {
       readonly suite?: KeyBoxSuite | KeyTreeSuite
       readonly distribution?: 'flat' | 'tree'
       readonly policy?: KeysPolicy
+      /** Private groups: who reads the group's history (`visible` default); envelope groups take `policy.history`. */
+      readonly history?: GroupHistory
     } & OpOptions): Promise<{ readonly groupId: string; readonly epoch: number; readonly operation: ApplicationOperation }> => {
       check(this.#o.privateLog, 'GROUPS_PRIVATE_LOG_ONLY')
       await this.#o.flush()
@@ -1180,10 +1270,10 @@ export class KeyGroups {
         check(options.topics === undefined, 'PRIVATE_GROUP_TOPICS_UNSUPPORTED')
         const admins = [...new Set([this.#self, ...(options.admins ?? [])])].sort()
         const members = [...new Set([...admins, ...memberPks])].sort()
-        const epoch = await this.#privateGroupEpoch(group, registry, 0, members)
+        const epoch = await this.#privateGroupEpoch(group, registry, 0, members, false)
         const operation = await this.#submitGroupOp([{
           topic: registry,
-          input: { action: 'createGroup', group, members, ...(options.admins ? { admins: [...options.admins] } : {}), ...epoch },
+          input: { action: 'createGroup', group, members, ...(options.admins ? { admins: [...options.admins] } : {}), ...(options.history === 'from-join' ? { history: 'from-join' } : {}), ...epoch },
         }], options)
         return { groupId: group, epoch: 0, operation }
       }
@@ -1252,19 +1342,20 @@ export class KeyGroups {
       const exclude = new Set(options.excludeMembers ?? [])
       const members = (state.members ?? []).filter(pk => !exclude.has(pk))
       const nextEpoch = state.currentEpoch + 1
-      const epoch = await this.#privateGroupEpoch(group, registry, nextEpoch, members)
+      const epoch = await this.#privateGroupEpoch(group, registry, nextEpoch, members, this.#mayLink(state, state.policy?.history === 'from-join' ? 'from-join' : 'visible', members))
       const operation = await this.#submitGroupOp([{ topic: registry, input: { action: 'rotateGroupEpoch', group, ...epoch } }], options)
       return { epoch: nextEpoch, operation }
     },
 
     /**
-     * Add a member: O(1) lockboxes for every held epoch `>= minEpoch`. Private groups also record
-     * the member (optionally as `admin`); envelope groups grant `grantGroupBoxes` (and a tree group
-     * rotates the member into its tree when the author is an administrator).
+     * Add a member. `visible` history: one lockbox for the current epoch (the chain opens every
+     * older one); an administrator of a tree group instead rotates the member's leaf into a linked
+     * tree epoch. `from-join`: a fresh unlinked epoch that includes the member (envelope groups:
+     * administrators only). Private groups also record the member (optionally as `admin`).
      */
     addMember: async (group: string, memberPublicKey: string, options: {
       readonly registry?: string
-      readonly minEpoch?: number | 'current' | 'none'
+      readonly history?: GroupHistory
       readonly admin?: boolean
     } & OpOptions = {}): Promise<ApplicationOperation> => {
       await this.#o.flush()
@@ -1273,36 +1364,39 @@ export class KeyGroups {
       check(target !== undefined, 'GROUP_MEMBER_WRAP_KEY_MISSING')
       const state = this.keyGroupState(group, registry)
       check(state !== undefined && state.currentEpoch >= 0, 'GROUP_NOT_FOUND')
-      const policy = registry === KEYS_REGISTRY ? this.keysPolicy(group) : undefined
-      const effective = options.minEpoch ?? policy?.historyBackfill ?? 'all'
-      const epochBoxes = effective === 'none'
-        ? {}
-        : await this.sealHeldEpochs(group, registry, target, effective === 'current' || effective === 'current-only' ? state.currentEpoch : (typeof effective === 'number' ? effective : 0))
       if (registry !== KEYS_REGISTRY) {
-        return this.#submitGroupOp([{
-          topic: registry,
-          input: { action: 'addMember', group, member: memberPublicKey, ...(options.admin === true ? { admin: true } : {}), epochBoxes: epochBoxes as unknown as JsonValue },
-        }], options)
+        const history: GroupHistory = options.history ?? (state.policy?.history === 'from-join' ? 'from-join' : 'visible')
+        const add = { action: 'addMember', group, member: memberPublicKey, ...(options.admin === true ? { admin: true } : {}) }
+        if (history === 'from-join' && !(state.members ?? []).includes(memberPublicKey)) {
+          const members = [...new Set([...(state.members ?? []), memberPublicKey])].sort()
+          const epoch = await this.#privateGroupEpoch(group, registry, state.currentEpoch + 1, members, false)
+          return this.#submitGroupOp([
+            { topic: registry, input: add },
+            { topic: registry, input: { action: 'rotateGroupEpoch', group, ...epoch } },
+          ], options)
+        }
+        const epochBoxes = await this.sealCurrentEpoch(group, registry, target)
+        return this.#submitGroupOp([{ topic: registry, input: { ...add, epochBoxes: epochBoxes as unknown as JsonValue } }], options)
       }
-      const updates: TopicUpdate[] = []
-      if (Object.keys(epochBoxes).length > 0) {
-        updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: memberPublicKey, ...await this.#grantBoxes(memberPublicKey, epochBoxes, group) } })
-      }
+      const policy = this.keysPolicy(group)
+      const history: GroupHistory = options.history ?? policy.history ?? 'visible'
       const latestIsTree = isTreeEpochEntry(state.epochs[String(state.currentEpoch)])
       const holders = latestEpochHolders(state)
       const nextCount = holders.includes(memberPublicKey) ? holders.length : holders.length + 1
-      const wantsTree = policy?.distribution === 'tree' || latestIsTree || (policy?.autoTreeThreshold !== undefined && nextCount >= policy.autoTreeThreshold)
-      if (this.#o.isAdministrator(this.#self)) {
-        if (wantsTree) {
-          const built = await this.buildRotationUpdate(group, { mode: 'tree', extraMembers: [target] })
-          if (built.treeRef !== undefined) updates.push(built.update)
-        } else if (effective === 'none') {
-          const built = await this.buildRotationUpdate(group, { extraMembers: [target] })
-          updates.push(built.update)
-        }
+      const wantsTree = policy.distribution === 'tree' || latestIsTree || (policy.autoTreeThreshold !== undefined && nextCount >= policy.autoTreeThreshold)
+      const isAdmin = this.#o.isAdministrator(this.#self)
+      if (history === 'from-join') {
+        check(isAdmin, 'GROUP_ADMIN_REQUIRED')
+        const built = await this.buildRotationUpdate(group, { extraMembers: [target], link: false, ...(wantsTree ? { mode: 'tree' as const } : {}) })
+        return this.#submitGroupOp([built.update], options)
       }
-      check(updates.length > 0, 'GROUP_KEY_MISSING')
-      return this.#submitGroupOp(updates, options)
+      if (isAdmin && wantsTree && policy.history !== 'from-join') {
+        const built = await this.buildRotationUpdate(group, { mode: 'tree', extraMembers: [target] })
+        if (built.treeRef !== undefined) return this.#submitGroupOp([built.update], options)
+      }
+      const epochBoxes = await this.sealCurrentEpoch(group, registry, target)
+      check(Object.keys(epochBoxes).length > 0, 'GROUP_KEY_MISSING')
+      return this.#submitGroupOp([{ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: memberPublicKey, ...await this.#grantBoxes(memberPublicKey, epochBoxes, group) } }], options)
     },
 
     /** Remove a member and rotate (forward secrecy): the new epoch is sealed to the remaining members only. */
@@ -1319,7 +1413,7 @@ export class KeyGroups {
       check(state !== undefined, 'GROUP_NOT_FOUND')
       const nextEpoch = state.currentEpoch + 1
       const members = (state.members ?? []).filter(pk => pk !== memberPublicKey)
-      const epoch = await this.#privateGroupEpoch(group, registry, nextEpoch, members)
+      const epoch = await this.#privateGroupEpoch(group, registry, nextEpoch, members, true)
       const operation = await this.#submitGroupOp([{ topic: registry, input: { action: 'removeMember', group, member: memberPublicKey, ...epoch } }], options)
       return { epoch: nextEpoch, operation }
     },

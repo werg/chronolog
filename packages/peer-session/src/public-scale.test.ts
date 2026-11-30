@@ -311,7 +311,7 @@ describe('Public & large-group scaling primitives', () => {
       privateLog: true,
       keysPolicy: {
         autoTreeThreshold: 3,
-        historyBackfill: 'none',
+        history: 'from-join',
       },
       imports: { 'app/kv': KV_REDUCER },
       topics: { kv: { module: 'app/kv' } },
@@ -329,7 +329,7 @@ describe('Public & large-group scaling primitives', () => {
       })
       await oldOp.materialized()
 
-      // Admit bob (2 members total < autoTreeThreshold=3, historyBackfill='none' -> rotates to flat epoch 1, no epoch 0 box!)
+      // Admit bob (2 members total < autoTreeThreshold=3, history 'from-join' -> unlinked flat epoch 1, no epoch 0 key!)
       const admitBob = await sAdmin.admitMember({
         publicKey: bob.identity.publicKey,
         wrapKey: bob.wrapKey.publicKey,
@@ -365,24 +365,24 @@ describe('Public & large-group scaling primitives', () => {
       expect(sAdmin.currentEpoch()).toBe(2)
       expect(sAdmin.keysState().groups.default?.epochs['2']?.treeRef).toMatch(/^cas:sha256-/u)
 
-      // Admit dave AFTER a tree epoch exists (previously threw tree_epoch_grant_invalid in sealHeldEpochs!)
+      // Admit dave AFTER a tree epoch exists, overriding the policy to 'visible': the group cannot
+      // link to a newcomer, so dave gets the current tree epoch's box (carol's unlinked epoch 2).
       const admitDave = await sAdmin.admitMember({
         publicKey: dave.identity.publicKey,
         wrapKey: dave.wrapKey.publicKey,
         ...(dave.pqWrapKey ? { pqWrapKey: dave.pqWrapKey.publicKey } : {}),
-        minEpoch: 0, // explicit backfill includes epochs the admitter can open
+        history: 'visible',
       })
       expect((await admitDave.materialized()).outcome).toBe('accepted')
-      expect(sAdmin.currentEpoch()).toBe(3)
-      expect(sAdmin.keysState().groups.default?.epochs['3']?.treeRef).toMatch(/^cas:sha256-/u)
+      expect(sAdmin.currentEpoch()).toBe(2)
 
-      // backfillMissingEpochBoxes respects historyBackfill: 'none' by default (returns 0)
+      // Every reader holds the current epoch: nothing to heal
       expect(await sAdmin.backfillMissingEpochBoxes()).toBe(0)
 
-      // Write an encrypted op at epoch 3 and verify carol & dave open the TreeKEM epoch and decrypt it
+      // Write an encrypted op at epoch 2 and verify carol & dave open the TreeKEM epoch and decrypt it
       await (await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{ topic: 'kv', input: { key: 'fresh', value: 'epoch3-tree' } }],
+        updates: [{ topic: 'kv', input: { key: 'fresh', value: 'epoch2-tree' } }],
       })).materialized()
 
       const facts = await sAdmin.exportFacts()
@@ -390,13 +390,12 @@ describe('Public & large-group scaling primitives', () => {
       await sDave.mergeFacts(facts)
       expect(sCarol.hasEpochKey(0)).toBe(false)
       expect(sCarol.hasEpochKey(1)).toBe(false)
-      expect(sCarol.hasEpochKey(3)).toBe(true)
-      expect(sDave.hasEpochKey(3)).toBe(true)
-      expect((sDave.topic('kv') as Record<string, unknown>).fresh).toBe('epoch3-tree')
+      expect(sCarol.hasEpochKey(2)).toBe(true)
+      expect(sDave.hasEpochKey(2)).toBe(true)
+      expect(sDave.hasEpochKey(1)).toBe(false) // epoch 2 is a from-join chain break
+      expect((sDave.topic('kv') as Record<string, unknown>).fresh).toBe('epoch2-tree')
       expect((sCarol.topic('kv') as Record<string, unknown>).ep1).toBeUndefined() // forward-only!
 
-      // Explicit backfillMissingEpochBoxes({ minEpoch: 0 }) fills missing boxes, including tree epochs
-      await expect(sAdmin.backfillMissingEpochBoxes({ minEpoch: 0 })).resolves.toBeGreaterThanOrEqual(1)
     } finally {
       await sAdmin.close()
       await sBob.close()

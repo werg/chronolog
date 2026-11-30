@@ -133,6 +133,11 @@ export interface KeyGroupEpoch {
   readonly boxesRef?: string
   /** Lockboxes by recipient, a bucketed keyed map (`keyed-map.ts`): read with `keyedMapGet` / `keyedMapKeys`. */
   readonly boxes: KeyedMap<EpochKeyBox>
+  /**
+   * Backward chain link (`chronolog-key-chain/v1`): the previous epoch's key sealed under this
+   * epoch's key. Absent on epoch 0 and on a chain break (an unlinked `history: 'from-join'` admission).
+   */
+  readonly prev?: { readonly nonce: string; readonly ciphertext: string }
 }
 
 /**

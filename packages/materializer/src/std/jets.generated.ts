@@ -2355,11 +2355,11 @@ return { registeredBranches, default: __jet_default };
   },
   "chronolog/groups": {
     spec: "chronolog/groups",
-    ref: "cas:sha256-0f6354e17e3f5b7c8029b86a1f73260c97a2bd3d79e2c67dbabbd7c8c349bbd1",
+    ref: "cas:sha256-b78e8dcb950f43cea23b6e15b0831614820bf9f0c44549415718e2178c4574cc",
     imports: ["chronolog:cas","chronolog/keybox"],
     exports: ["DEFAULT_GROUP","isPublicGroupId","isPrivateGroupId","normalizePolicy","normalizeDistribution","emptyGroup","groupView","rotateGroup","grantGroup","epochHolders","latestEpoch","memberEpochs","keyGroups","privateGroups"],
     instantiate(__jet_rt, __jet_c) {
-if ((__jet_c.p += 3536) > __jet_c.next) __jet_c.tick();
+if ((__jet_c.p += 3856) > __jet_c.next) __jet_c.tick();
 const { get: casGet } = __jet_rt.import("chronolog:cas");
 const { HEX32, CAS_REF, SUITE_X25519, FLAT_SUITES, isTreeSuite, normalizeSuite, suiteAtLeast, validateBox, validateBoxesMap, recipientHoldsSuiteKey, parseHexJson } = __jet_rt.import("chronolog/keybox");
 
@@ -2498,7 +2498,7 @@ function isPrivateGroupId(id) { if ((__jet_c.p += 464) > __jet_c.next) __jet_c.t
   return typeof id === 'string' && PRIVATE_GROUP_RE.test(id);
  } finally { __jet_c.d--; } }
 
-function normalizePolicy(raw) { if ((__jet_c.p += 9456) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function normalizePolicy(raw) { if ((__jet_c.p += 9264) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const minSuite = normalizeSuite(p.minSuite, SUITE_X25519);
   if (!minSuite || isTreeSuite(minSuite)) return null;
@@ -2508,13 +2508,13 @@ function normalizePolicy(raw) { if ((__jet_c.p += 9456) > __jet_c.next) __jet_c.
   if (maxOpsPerEpoch !== null && (!Number.isSafeInteger(maxOpsPerEpoch) || maxOpsPerEpoch < 1)) return null;
   const autoTreeThreshold = p.autoTreeThreshold === undefined || p.autoTreeThreshold === null ? null : Number(p.autoTreeThreshold);
   if (autoTreeThreshold !== null && (!Number.isSafeInteger(autoTreeThreshold) || autoTreeThreshold < 2 || autoTreeThreshold > MAX_LEAF_COUNT)) return null;
-  const historyBackfill = p.historyBackfill === undefined || p.historyBackfill === null ? 'all' : p.historyBackfill;
-  if (historyBackfill !== 'all' && historyBackfill !== 'current-only' && historyBackfill !== 'none') return null;
+  const history = p.history === undefined || p.history === null ? 'visible' : p.history;
+  if (history !== 'visible' && history !== 'from-join') return null;
   return {
     rotateOnRemove: p.rotateOnRemove !== false,
     ...(maxOpsPerEpoch !== null ? { maxOpsPerEpoch } : {}),
     ...(autoTreeThreshold !== null ? { autoTreeThreshold } : {}),
-    ...(historyBackfill !== 'all' ? { historyBackfill } : {}),
+    ...(history !== 'visible' ? { history } : {}),
     minSuite,
     paddingBucketBytes,
     hideEnvelopeAuthor: p.hideEnvelopeAuthor === true,
@@ -2615,9 +2615,11 @@ function readTreeMembers(treeRef, epoch, suite) { if ((__jet_c.p += 7856) > __je
  * are accepted so a concurrent rotation authored before a distribution change is never lost.
  * Returns { ok, group, epoch, suite } or { ok: false, code }.
  */
-function rotateGroup(group, input, options) { if ((__jet_c.p += 15408) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function rotateGroup(group, input, options) { if ((__jet_c.p += 19760) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const epoch = input.epoch;
   if (!Number.isSafeInteger(epoch) || epoch !== group.currentEpoch + 1) return { ok: false, code: 'epoch_sequence_invalid' };
+  const prevEntry = epoch > 0 ? group.epochs[String(epoch - 1)] || null : null;
+  if (input.prev !== undefined && (!prevEntry || !isChainLink(input.prev))) return { ok: false, code: 'chain_link_invalid' };
   let entry;
   let suite;
   if (input.treeRef !== undefined) {
@@ -2672,12 +2674,55 @@ function rotateGroup(group, input, options) { if ((__jet_c.p += 15408) > __jet_c
         : { boxes: kmFrom(Object.keys(boxesRes.boxes).sort().map(pk => { if ((__jet_c.p += 240) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return ([pk, boxesRes.boxes[pk]]); } finally { __jet_c.d--; } })) }),
     };
   }
-  return {
-    ok: true,
-    epoch,
-    suite,
-    group: { ...group, currentEpoch: epoch, epochs: { ...group.epochs, [String(epoch)]: entry } },
+  const holders = epochHolders(entry);
+  const epochs = { ...group.epochs };
+  if (input.prev !== undefined) {
+    // A newcomer under `history: 'from-join'` must not reach older epochs through the chain.
+    if (group.policy.history === 'from-join') {
+      const before = epochHolders(prevEntry);
+      for (const pk of holders) { if ((__jet_c.p += 592) > __jet_c.next) __jet_c.tick(); if (!before.has(pk)) return { ok: false, code: 'history_from_join', detail: pk }; }
+    }
+    entry = { ...entry, prev: { nonce: input.prev.nonce, ciphertext: input.prev.ciphertext } };
+    epochs[String(epoch - 1)] = pruneEpoch(prevEntry, holders);
+  }
+  epochs[String(epoch)] = entry;
+  return { ok: true, epoch, suite, group: { ...group, currentEpoch: epoch, epochs } };
+ } finally { __jet_c.d--; } }
+
+const CHAIN_NONCE = /^[0-9a-f]{48}$/;
+const CHAIN_CIPHERTEXT = /^[0-9a-f]{98}$/;
+/** A `chronolog-key-chain/v1` link: exactly `{ nonce, ciphertext }` (24-byte salt, 49-byte AEAD of a 32-byte key). */
+function isChainLink(link) { if ((__jet_c.p += 2192) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  return Boolean(link) && typeof link === 'object' && !Array.isArray(link) && Object.keys(link).length === 2 &&
+    typeof link.nonce === 'string' && CHAIN_NONCE.test(link.nonce) &&
+    typeof link.ciphertext === 'string' && CHAIN_CIPHERTEXT.test(link.ciphertext);
+ } finally { __jet_c.d--; } }
+
+/**
+ * The previous epoch after a linked rotation: its header (commitment, scope, suite, mailbox key,
+ * own chain link) plus the per-member material of only those holders that do NOT hold the new
+ * epoch (removed or concurrently-missed members keep what they already held; everyone else reaches
+ * this epoch through the new epoch's chain link). Old lockbox sets and trees are no longer named
+ * once nobody depends on them, so hosts may collect them.
+ */
+function pruneEpoch(entry, nextHolders) { if ((__jet_c.p += 4720) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const residualBoxes = kmEntries(entry.boxes).filter(e => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!nextHolders.has(e[0])); } finally { __jet_c.d--; } });
+  const residualActive = Array.isArray(entry.activeMembers) ? entry.activeMembers.filter(pk => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!nextHolders.has(pk)); } finally { __jet_c.d--; } }) : [];
+  const out = {
+    epoch: entry.epoch,
+    suite: entry.suite,
+    scopeLogId: entry.scopeLogId,
+    keyCommitment: entry.keyCommitment,
+    ...(entry.mailboxVerifyKey ? { mailboxVerifyKey: entry.mailboxVerifyKey } : {}),
+    ...(entry.prev ? { prev: entry.prev } : {}),
+    boxes: kmFrom(residualBoxes),
   };
+  if (residualActive.length > 0) {
+    out.activeMembers = residualActive;
+    if (entry.treeRef) { out.treeRef = entry.treeRef; out.leafCount = entry.leafCount; }
+    if (entry.boxesRef) out.boxesRef = entry.boxesRef;
+  }
+  return out;
  } finally { __jet_c.d--; } }
 
 /**
@@ -2685,7 +2730,7 @@ function rotateGroup(group, input, options) { if ((__jet_c.p += 15408) > __jet_c
  * `memberRecord` is the member's wrap-key record (or null when unknown); `allowReplace` lets an
  * administrator overwrite a box.
  */
-function grantGroup(group, input, options) { if ((__jet_c.p += 5872) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function grantGroup(group, input, options) { if ((__jet_c.p += 6096) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   let epochBoxes = input.epochBoxes;
   let stored = null;
   if (input.epochBoxesRef !== undefined) {
@@ -2701,9 +2746,14 @@ function grantGroup(group, input, options) { if ((__jet_c.p += 5872) > __jet_c.n
     return { ok: false, code: 'grant_boxes_invalid' };
   }
   const epochs = { ...group.epochs };
-  for (const [epKey, rawBox] of Object.entries(epochBoxes)) { if ((__jet_c.p += 4528) > __jet_c.next) __jet_c.tick(); {
+  const skipped = [];
+  for (const [epKey, rawBox] of Object.entries(epochBoxes)) { if ((__jet_c.p += 5392) > __jet_c.next) __jet_c.tick(); {
     const existing = epochs[epKey];
     if (!existing) return { ok: false, code: 'epoch_missing' };
+    // The chain reaches older epochs from the current one, so only the current epoch takes boxes.
+    // A box for an older epoch (a grant authored before a concurrent rotation) is skipped, not an
+    // error, so the admission carrying it still applies; an administrator may still repair one.
+    if (existing.epoch !== group.currentEpoch && options.allowHistory !== true) { skipped.push(existing.epoch); continue; }
     // A tree epoch takes write-once flat boxes too (a reader admitted after it, until the next
     // tree rotation adds its leaf): the box seals the same epoch key under the same grant rules.
     const holds = kmGet(existing.boxes, input.member) !== undefined ||
@@ -2716,7 +2766,7 @@ function grantGroup(group, input, options) { if ((__jet_c.p += 5872) > __jet_c.n
     if (!recipientHoldsSuiteKey(options.memberRecord, res.suite)) return { ok: false, code: 'box_recipient_key_missing', detail: input.member };
     epochs[epKey] = { ...existing, boxes: kmPut(existing.boxes, input.member, stored || res.box) };
   } }
-  return { ok: true, group: { ...group, epochs } };
+  return { ok: true, group: { ...group, epochs }, skipped };
  } finally { __jet_c.d--; } }
 
 /** Members holding an epoch (flat box recipients, tree leaves, recipients of a CAS lockbox set). */
@@ -2838,7 +2888,7 @@ function groupIdOf(input) { if ((__jet_c.p += 496) > __jet_c.next) __jet_c.tick(
 function epochScope(tx) { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try {  return tx.importedFrom ? tx.importedFrom.logId : tx.logId;  } finally { __jet_c.d--; } }
 
 const keyGroups = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 35216) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(state, tx, ctx) { if ((__jet_c.p += 37424) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const cur = keysState(state);
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
@@ -2900,15 +2950,20 @@ const keyGroups = {
       const roster = rosterOf(ctx, [input.member]);
       if (!roster.isReader(input.member)) return { ok: false, code: 'member_not_authorized' };
       if (!canGrantFor(ctx, roster, tx.author, input.member)) return { ok: false, code: 'grant_not_authorized' };
-      const granted = grantGroup(groupView(cur.groups[gid]), input, {
+      const view = groupView(cur.groups[gid]);
+      // Under `history: 'from-join'` a current-epoch box opens the whole chain below it, so only an
+      // administrator (trusted to know the member's join) or the member itself may grant one.
+      if (view.policy.history === 'from-join' && !isAdmin(ctx, tx.author) && tx.author !== input.member) return { ok: false, code: 'history_from_join' };
+      const granted = grantGroup(view, input, {
         memberRecord: roster.member(input.member),
         allowReplace: input.replace === true && isAdmin(ctx, tx.author),
+        allowHistory: isAdmin(ctx, tx.author),
       });
       if (!granted.ok) return granted;
       return {
         ok: true,
         state: { ...cur, groups: { ...cur.groups, [gid]: granted.group } },
-        events: [{ topic: '$keys.group_granted', payload: { group: gid, member: input.member } }],
+        events: [{ topic: '$keys.group_granted', payload: { group: gid, member: input.member, ...(granted.skipped.length > 0 ? { skipped: granted.skipped } : {}) } }],
       };
     }
 
@@ -3036,7 +3091,7 @@ function memberRecipient(memberSet, records) { if ((__jet_c.p += 80) > __jet_c.n
  } finally { __jet_c.d--; } }
 
 const privateGroups = {
-  reduce(state, tx, ctx) { if ((__jet_c.p += 25744) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  reduce(state, tx, ctx) { if ((__jet_c.p += 29008) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     if (!ctx.can('writer')) return { ok: false, code: 'writer_required' };
     const groups = state && typeof state === 'object' && state.groups && typeof state.groups === 'object' ? { ...state.groups } : {};
     const input = tx.payload;
@@ -3050,7 +3105,9 @@ const privateGroups = {
       if (groups[gid]) return { ok: false, code: 'group_exists' };
       const admins = sortedKeys([tx.author, ...(Array.isArray(input.admins) ? input.admins : [])]);
       const members = sortedKeys([...admins, ...(Array.isArray(input.members) ? input.members : [])]);
-      const base = { ...emptyGroup({ ...DEFAULT_POLICY, minSuite }, 'flat'), admins, members };
+      if (input.history !== undefined && input.history !== 'visible' && input.history !== 'from-join') return { ok: false, code: 'invalid_keys_policy' };
+      const policy = { ...DEFAULT_POLICY, minSuite, ...(input.history === 'from-join' ? { history: 'from-join' } : {}) };
+      const base = { ...emptyGroup(policy, 'flat'), admins, members };
       const rotated = rotateGroup(base, { ...input, epoch: 0 }, { scopeLogId: epochScope(tx), recipient: memberRecipient(new Set(members), logMembers(ctx, boxKeys(input))) });
       if (!rotated.ok) return rotated;
       return done(rotated.group, { topic: 'groups.created', payload: { group: gid, members: members.length } });
@@ -3067,8 +3124,10 @@ const privateGroups = {
       if (!isGroupAdmin) return { ok: false, code: 'group_admin_required' };
       if (!HEX32.test(input.member || '')) return { ok: false, code: 'invalid_member' };
       let next = { ...group, members: sortedKeys([...members, input.member]), admins: input.admin === true ? sortedKeys([...admins, input.member]) : admins };
-      if (input.epochBoxes !== undefined) {
-        const granted = grantGroup(next, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: false });
+      if (input.epochBoxes !== undefined && Object.keys(input.epochBoxes || {}).length > 0) {
+        // Under 'from-join' a newcomer is keyed by a fresh unlinked epoch, never by a current box.
+        if (group.policy.history === 'from-join' && !members.includes(input.member)) return { ok: false, code: 'history_from_join' };
+        const granted = grantGroup(next, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: false, allowHistory: true });
         if (!granted.ok) return granted;
         next = granted.group;
       }
@@ -3080,7 +3139,7 @@ const privateGroups = {
     if (input.action === 'grantGroupBoxes') {
       if (!isGroupAdmin && !(members.includes(tx.author) && tx.author === input.member)) return { ok: false, code: 'group_admin_required' };
       if (!members.includes(input.member)) return { ok: false, code: 'member_not_in_group' };
-      const granted = grantGroup(group, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: isGroupAdmin && input.replace === true });
+      const granted = grantGroup(group, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: isGroupAdmin && input.replace === true, allowHistory: isGroupAdmin });
       if (!granted.ok) return granted;
       return done(granted.group, { topic: 'groups.boxes_granted', payload: { group: gid, member: input.member } });
     }

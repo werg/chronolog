@@ -436,6 +436,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       logId: this.logId, privateLog, device: this.device, facts: this.#facts, keyGroups: this.#keyGroups,
       cas: this.cas, executionState: () => this.#kernel.executionState,
       originFloorMs: this.genesis.branch === undefined ? 0n : verifyBranchOrigin(this.genesis.branch.origins.at(-1)!).core.authorTimestampMs + 1n,
+      frontierFloorMs: () => { const ts = this.#kernel.frontierMaxTimestampMs; return ts > 0n ? ts + 1n : 0n },
     })
     this.#recovery = new SocialRecovery({
       logId: this.logId,
@@ -761,12 +762,13 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   /**
-   * Heal any admitted reader missing HPKE lockboxes in `$keys` for epochs we hold (concurrent
-   * admission + rotation, multisig approvals, late wrapKey addition). As an administrator for
-   * every reader, otherwise only for members this identity admitted (`admittedBy`).
+   * Heal any admitted reader missing the current epoch's lockbox in `$keys` (concurrent admission +
+   * rotation, multisig approvals, late wrapKey addition); the key chain opens every older epoch.
+   * As an administrator for every reader, otherwise only for members this identity admitted
+   * (`admittedBy`).
    */
-  backfillMissingEpochBoxes(options: { readonly minEpoch?: number } = {}): Promise<number> {
-    return this.#keyGroups.backfillMissingEpochBoxes(options.minEpoch)
+  backfillMissingEpochBoxes(): Promise<number> {
+    return this.#keyGroups.backfillMissingEpochBoxes()
   }
 
   /**
@@ -1983,7 +1985,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     readonly administrator?: boolean
     readonly publisher?: boolean
     readonly attestation?: { readonly payload: JsonValue; readonly signature: string }
-    readonly minEpoch?: number | 'current' | 'none'
+    /** Override the default group's `history` policy for this admission. */
+    readonly history?: 'visible' | 'from-join'
   } & OpOptions): Promise<ApplicationOperation> {
     const updates: TopicUpdate[] = [memberUpdate(options)]
     if (this.genesis.privateLog && (options.reader ?? true) && (options.wrapKey || options.pqWrapKey)) {
@@ -1991,7 +1994,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         publicKey: options.publicKey,
         ...(options.wrapKey ? { wrapKey: options.wrapKey } : {}),
         ...(options.pqWrapKey ? { pqWrapKey: options.pqWrapKey } : {}),
-      }, options.minEpoch))
+      }, options.history))
     }
     return this.submit({ visibility: 'public', awaitMaterialized: true, updates, ...opFields(options) })
   }

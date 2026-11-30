@@ -50,8 +50,13 @@ export interface KeysPolicy {
   readonly distribution?: 'flat' | 'tree'
   /** Automatically switch rotations from flat lockboxes to TreeKEM once member count reaches this threshold. */
   readonly autoTreeThreshold?: number
-  /** Controls historical epoch lockbox backfill on member join (`'all'` default, `'current-only'`, or `'none'`). */
-  readonly historyBackfill?: 'all' | 'current-only' | 'none'
+  /**
+   * Who reads the group's history. `'visible'` (default): every rotation links back
+   * (`chronolog-key-chain/v1`), so a member admitted with one current-epoch lockbox reads every
+   * older epoch. `'from-join'`: admitting a member rotates into a fresh epoch without a chain link,
+   * so the member never reaches an epoch older than its join.
+   */
+  readonly history?: 'visible' | 'from-join'
 }
 
 export async function hpkeSealEpochKey(
@@ -167,7 +172,7 @@ function keysPolicyRecord(policy: KeysPolicy | undefined): JsonValue {
     rotateOnRemove: policy?.rotateOnRemove !== false,
     ...(policy?.maxOpsPerEpoch === undefined ? {} : { maxOpsPerEpoch: policy.maxOpsPerEpoch }),
     ...(policy?.autoTreeThreshold === undefined ? {} : { autoTreeThreshold: policy.autoTreeThreshold }),
-    ...(policy?.historyBackfill === undefined || policy.historyBackfill === 'all' ? {} : { historyBackfill: policy.historyBackfill }),
+    ...(policy?.history === 'from-join' ? { history: 'from-join' } : {}),
     minSuite: policy?.minSuite ?? 'hpke-x25519-aes256gcm',
     paddingBucketBytes: policy?.paddingBucketBytes ?? 0,
     hideEnvelopeAuthor: policy?.hideEnvelopeAuthor === true,

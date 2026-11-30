@@ -5,6 +5,7 @@ import {
   bytesToHex,
   concatBytes,
   encodeCanonicalCbor,
+  hexToBytes,
   integerMap,
   protocolInvariant,
   utf8,
@@ -150,5 +151,85 @@ export async function decryptEpochPayload(
   } finally {
     subkey.fill(0)
     iv.fill(0)
+  }
+}
+
+/**
+ * Backward key chain (`chronolog-key-chain/v1`). Each rotation of a key group to epoch N publishes
+ * `prev = wrap(K_N, K_{N-1})`: K_{N-1} sealed under K_N with the same `hkdf-aes-256-gcm` AEAD
+ * (32-byte key, so a constant ~49-byte ciphertext whatever the group size). Holders of K_N walk the
+ * chain locally down to every older epoch; nobody without K_N learns anything, so a member removed
+ * before epoch N gains nothing, and the chain never reaches forward.
+ *
+ * The AAD binds the domain, the key group (`registry`, `group`), both epochs, the signed source log
+ * of each (`scopeLogId`) and both on-log key commitments, so a link can never be replayed into
+ * another log, group or epoch, and a link built over a key other than the on-log K_{N-1} fails to
+ * open (and is additionally rejected by the commitment check in `openEpochChainLink`).
+ */
+export const KEY_CHAIN_FORMAT = 'chronolog-key-chain/v1'
+
+/** A published chain link: hex 24-byte HKDF salt + hex ciphertext of the previous epoch's key. */
+export interface EpochChainLink {
+  readonly nonce: string
+  readonly ciphertext: string
+}
+
+/** Hex length of a chain link ciphertext: 1-byte frame tag + 32-byte key + 16-byte GCM tag. */
+export const EPOCH_CHAIN_LINK_CIPHERTEXT_HEX = (1 + 32 + 16) * 2
+
+/** The epoch and log scope on either side of a chain link. */
+export interface EpochChainSide {
+  readonly scopeLogId: string
+  readonly epoch: number
+  readonly keyCommitment: string
+}
+
+export interface EpochChainContext {
+  /** Registry topic of the group (`$keys` for envelope groups, the private registry topic otherwise). */
+  readonly registry: string
+  readonly group: string
+  readonly next: EpochChainSide
+  readonly prev: EpochChainSide
+}
+
+function chainAad(ctx: EpochChainContext): Uint8Array {
+  protocolInvariant(ctx.prev.epoch === ctx.next.epoch - 1 && ctx.prev.epoch >= 0, 'SCHEMA_INVALID', 'A chain link joins consecutive epochs')
+  return utf8(JSON.stringify([
+    KEY_CHAIN_FORMAT, ctx.registry, ctx.group,
+    ctx.next.scopeLogId, ctx.next.epoch, ctx.next.keyCommitment,
+    ctx.prev.scopeLogId, ctx.prev.epoch, ctx.prev.keyCommitment,
+  ]))
+}
+
+/** Seal `prevKey` (K_{N-1}) under `nextKey` (K_N) as the chain link of epoch N. */
+export async function wrapEpochChainLink(nextKey: Uint8Array, prevKey: Uint8Array, ctx: EpochChainContext): Promise<EpochChainLink> {
+  protocolInvariant(prevKey.length === 32, 'INVALID_KEY', 'Epoch key must contain 32 bytes')
+  protocolInvariant(epochKeyCommitment(nextKey) === ctx.next.keyCommitment && epochKeyCommitment(prevKey) === ctx.prev.keyCommitment,
+    'INVALID_KEY', 'Chain link keys must match their commitments')
+  const enc = await encryptEpochPayload(nextKey, BigInt(ctx.next.epoch), prevKey, chainAad(ctx))
+  return { nonce: bytesToHex(enc.nonce), ciphertext: bytesToHex(enc.ciphertext) }
+}
+
+/** True when `link` has the exact shape of a chain link (hex salt and ciphertext of the fixed sizes). */
+export function isEpochChainLink(link: unknown): link is EpochChainLink {
+  if (link === null || typeof link !== 'object' || Array.isArray(link)) return false
+  const l = link as Record<string, unknown>
+  return Object.keys(l).length === 2 &&
+    typeof l.nonce === 'string' && l.nonce.length === EPOCH_PAYLOAD_SALT_BYTES * 2 && /^[0-9a-f]+$/u.test(l.nonce) &&
+    typeof l.ciphertext === 'string' && l.ciphertext.length === EPOCH_CHAIN_LINK_CIPHERTEXT_HEX && /^[0-9a-f]+$/u.test(l.ciphertext)
+}
+
+/**
+ * Open epoch N's chain link with K_N: K_{N-1}, or null when the link does not authenticate under
+ * this context or yields a key whose commitment is not the on-log `ctx.prev.keyCommitment`.
+ */
+export async function openEpochChainLink(nextKey: Uint8Array, link: EpochChainLink, ctx: EpochChainContext): Promise<Uint8Array | null> {
+  if (!isEpochChainLink(link)) return null
+  try {
+    const prevKey = await decryptEpochPayload(nextKey, { epoch: BigInt(ctx.next.epoch), nonce: hexToBytes(link.nonce), ciphertext: hexToBytes(link.ciphertext) }, chainAad(ctx))
+    if (prevKey.length !== 32 || epochKeyCommitment(prevKey) !== ctx.prev.keyCommitment) { prevKey.fill(0); return null }
+    return prevKey
+  } catch {
+    return null
   }
 }
