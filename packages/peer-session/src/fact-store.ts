@@ -250,6 +250,8 @@ export class FactStore {
   /** Key candidates of the last `decryptPending` (what a deferred input decrypts with). */
   #candidates: ((group: string, epoch: number) => readonly Uint8Array[]) | null = null
   readonly #localPending = new Map<string, LocalPendingOp>()
+  /** Envelope digests of own ops a host or peer stored (`noteDelivered`), not yet settled. RAM only. */
+  readonly #delivered = new Set<string>()
   readonly #retentions = new Map<string, Map<string, RetentionEvidence>>()
   /**
    * Op ids this replica already verified (signature + id) before folding them into a sealed local
@@ -1141,16 +1143,39 @@ export class FactStore {
   }
 
   /**
-   * Drop the `local-pending` records of own ops whose current envelope (by digest) a host or peer
-   * has stored (`delivered`), unless `keep` says otherwise. A sent envelope cannot be recalled, so
-   * rewrapping it on a later rotation hides nothing from a removed member; it only adds a second
-   * envelope of the same op for every reader to fetch. Returns how many were settled.
+   * Note envelopes (by digest) of own ops that a host or peer has stored. A sent envelope cannot
+   * be recalled, so rewrapping it on a later rotation hides nothing from a removed member; it only
+   * adds a second envelope of the same op for every reader to fetch. Noting is synchronous and
+   * writes nothing: the records are dropped when a rotation would otherwise rewrap them
+   * (`dropSettled`), or in bulk once many are noted (`settleDelivered`). Returns how many are noted.
    */
-  async settleDelivered(delivered: (envelopeDigest: string) => boolean, keep: (pending: Readonly<LocalPendingOp>) => boolean): Promise<number> {
+  noteDelivered(digests: Iterable<string>): number {
+    for (const digest of digests) this.#delivered.add(digest)
+    return this.#delivered.size
+  }
+
+  /** True when `noteDelivered` named this envelope digest and it is not settled yet. */
+  isDelivered(envelopeDigest: string): boolean { return this.#delivered.has(envelopeDigest) }
+
+  /** Drop the `local-pending` records of these delivered own ops (the rewrap pass found them settled). */
+  async dropSettled(opIds: readonly string[]): Promise<void> {
+    for (const opId of opIds) {
+      const pending = this.#localPending.get(opId)
+      if (pending !== undefined) this.#delivered.delete(pending.currentEnvelopeDigest)
+    }
+    await this.#dropLocalPending(opIds)
+  }
+
+  /**
+   * Drop the `local-pending` records of every own op whose current envelope was noted delivered,
+   * unless `keep` says otherwise, and forget the noted digests. Returns how many were settled.
+   */
+  async settleDelivered(keep: (pending: Readonly<LocalPendingOp>) => boolean): Promise<number> {
     const settled: string[] = []
     for (const [opId, pending] of this.#localPending) {
-      if (delivered(pending.currentEnvelopeDigest) && !keep(pending)) settled.push(opId)
+      if (this.#delivered.has(pending.currentEnvelopeDigest) && !keep(pending)) settled.push(opId)
     }
+    this.#delivered.clear()
     await this.#dropLocalPending(settled)
     return settled.length
   }

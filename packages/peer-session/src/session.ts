@@ -48,6 +48,8 @@ import { FACT_PACK_OPS, FACT_PACKS_KEY } from './fact-packs.js'
 
 /** `autoGc` default: CAS bytes written between automatic collections. */
 const AUTO_GC_BYTES = 32 * 1024 * 1024
+/** Delivered envelope digests `settleDelivered` notes before it settles them in one write. */
+const SETTLE_BATCH = 4096
 import { prewarmReducerSignatures } from './signature-prewarm.js'
 import { KeyGroups, opFields, type EffectiveKeysPolicy } from './key-groups.js'
 import { keyedMapGet } from './keyed-map.js'
@@ -1911,12 +1913,19 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * records go, so a later key rotation does not rewrap them. A blind host never signs retention
    * receipts, so without this an op that only ever reached the host would be rewrapped, and pushed
    * again, on every rotation. An envelope sealed under a key that lost a concurrent rotation stays
-   * pending (it is rewrapped as before). Returns how many ops were settled.
+   * pending (it is rewrapped as before). Noting costs no write and never waits for the session's
+   * queue: the records are dropped by the next rotation's rewrap pass, or in bulk once
+   * `SETTLE_BATCH` digests are noted. Noted digests live in RAM, so after a restart an unsettled op
+   * is rewrapped once more. Resolves with how many digests are noted and not yet settled.
    */
   settleDelivered(delivered: Iterable<string>): Promise<number> {
-    const digests = delivered instanceof Set ? delivered as ReadonlySet<string> : new Set(delivered)
-    if (digests.size === 0 || !this.genesis.privateLog) return Promise.resolve(0)
-    return this.#serial(() => this.#facts.settleDelivered(digest => digests.has(digest), pending => !this.#keyGroups.sealedUnderOnLogKey(pending)))
+    if (!this.genesis.privateLog) return Promise.resolve(0)
+    const noted = this.#facts.noteDelivered(delivered)
+    if (noted < SETTLE_BATCH) return Promise.resolve(noted)
+    return this.#serial(async () => {
+      await this.#facts.settleDelivered(pending => !this.#keyGroups.sealedUnderOnLogKey(pending))
+      return 0
+    })
   }
 
   /**

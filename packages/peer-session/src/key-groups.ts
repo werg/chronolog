@@ -389,6 +389,8 @@ export class KeyGroups {
     if (!this.#o.privateLog || this.#o.blindHostMode) return false
     if (!this.#o.isWriter(this.#self)) return false
     let rewrapped = false
+    // Delivered own ops (`noteDelivered`) found behind the newest epoch settle instead of rewrapping.
+    const settled: string[] = []
     const newest = new Map<string, { readonly epoch: number; readonly key: Uint8Array; readonly commitment: string } | null>()
     // A pending op found current against this `$keys` / `$reducers` state (with its key held) stays
     // current until either changes: it is not examined again on every pass.
@@ -416,6 +418,12 @@ export class KeyGroups {
         pending.currentCommitment === newestCommitment ||
         this.#onLogCommitment(group, pending.currentEpoch, kernel) === pending.currentCommitment
       )) { this.#rewrapCurrent.set(pending, checkSig); continue }
+      // A host or peer stored it: it cannot be recalled, so a new envelope would hide nothing. One
+      // sealed under a key that lost a concurrent rotation is rewrapped (readers cannot open it).
+      if (this.#o.facts.isDelivered(pending.currentEnvelopeDigest) && this.#onLogCommitment(group, pending.currentEpoch, kernel) === pending.currentCommitment) {
+        settled.push(opId)
+        continue
+      }
       const env = await this.encryptOperationEnvelope({
         epochKey: newestKey,
         epoch: newestEpoch,
@@ -435,6 +443,7 @@ export class KeyGroups {
       })
       rewrapped = true
     }
+    if (settled.length > 0) await this.#o.facts.dropSettled(settled)
     return rewrapped
   }
 
