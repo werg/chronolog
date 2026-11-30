@@ -2390,6 +2390,9 @@ export class TopicKernel {
     if (quarantine?.has(opIdHex) === true) return reject(QUARANTINED_CODE)
 
     if (privateLog) {
+      // Host passes are inert on private logs: a (blind) host must never be able to mint itself a
+      // capability, so no op carrying an attestation reaches a reducer here.
+      if (core.attestation !== undefined) return reject('attestation_private_log')
       if (core.visibility === 'public') {
         if (core.updates.some(u => !isControlTopic(u.topic))) return reject('partition:public_op_private_topic')
       } else {

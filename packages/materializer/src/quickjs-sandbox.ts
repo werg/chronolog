@@ -10,7 +10,7 @@ import {
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
 import { bytesToHex, decodeUtf8, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyEd25519Sync, verifyP256Sync } from '@chronolog/crypto'
-import { clearEd25519Memo } from '@chronolog/protocol'
+import { clearEd25519Memo, HOST_PASS_SATISFIES } from '@chronolog/protocol'
 import {
   assertValidReducersConfig,
   canonicalEventPayload,
@@ -1696,7 +1696,7 @@ export class QuickJsSandbox {
               try {
                 const qInput: Record<string, JsonValue> = {
                   kind: 'can', capability, actor, atMs: input.tx?.authorTimestampMs ?? 0,
-                  ...(input.tx?.attestation !== undefined && actor === input.tx.author ? { attestation: input.tx.attestation } : {}),
+                  ...(input.tx?.attestation !== undefined && actor === input.tx.author && HOST_PASS_SATISFIES.includes(capability) ? { attestation: input.tx.attestation } : {}),
                 }
                 return queryTopic('$admission', JSON.stringify(qInput)) === true
               } catch (err) {
@@ -1847,7 +1847,7 @@ export class QuickJsSandbox {
             capability,
             actor,
             atMs: input.tx?.authorTimestampMs ?? 0,
-            ...(input.tx?.attestation !== undefined && actor === input.tx.author ? { attestation: input.tx.attestation } : {}),
+            ...(input.tx?.attestation !== undefined && actor === input.tx.author && HOST_PASS_SATISFIES.includes(capability) ? { attestation: input.tx.attestation } : {}),
           }
           try {
             return queryTopic('$admission', JSON.stringify(qInput)) === true ? ctx.true : ctx.false

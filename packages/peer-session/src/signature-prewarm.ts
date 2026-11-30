@@ -1,7 +1,7 @@
 /**
  * Pre-verify, asynchronously and in parallel, the Ed25519 signatures a merge batch will make the
- * kernel and the std reducers check synchronously: host attestations in `$admission` updates and
- * checkpoint signatures in admission evidence. Results land in `verifyEd25519Sync`'s memo (the
+ * kernel and the std reducers check synchronously: host attestations in `$admission` updates, host
+ * passes carried by ops, and checkpoint signatures in admission evidence. Results land in `verifyEd25519Sync`'s memo (the
  * same rule; the platform verifier when the runtime has one), so the synchronous checks find
  * them. A candidate that the reducer never checks only costs one wasted verification; a check
  * with no pre-verified result computes it in pure JS. Results never depend on prewarming.
@@ -25,11 +25,12 @@ export function reducerSignatureCandidates(publicOps: readonly Uint8Array[], evi
   const keys = hostKeys.filter(k => HEX32.test(k)).map(hexToBytes)
   if (keys.length > 0) {
     for (const raw of publicOps) {
-      let updates: readonly { readonly topic: string; readonly input?: unknown }[]
-      try { updates = decodeTrustedOperationCore(decodeSignedOperation(raw).coreBytes).updates } catch { continue }
-      for (const u of updates) {
-        if (u.topic !== '$admission' || !isRecord(u.input)) continue
-        const att = u.input.attestation
+      let core: ReturnType<typeof decodeTrustedOperationCore>
+      try { core = decodeTrustedOperationCore(decodeSignedOperation(raw).coreBytes) } catch { continue }
+      // Member attestations in `$admission` updates, and the host pass an op carries itself.
+      const atts: unknown[] = core.attestation === undefined ? [] : [core.attestation]
+      for (const u of core.updates) if (u.topic === '$admission' && isRecord(u.input)) atts.push(u.input.attestation)
+      for (const att of atts) {
         if (!isRecord(att) || typeof att.signature !== 'string' || !HEX64.test(att.signature) || !isRecord(att.payload)) continue
         let message: Uint8Array
         try { message = hostAttestationMessage(att.payload as HostAttestationPayload) } catch { continue }

@@ -59,6 +59,21 @@ export const MAX_CONTROL_OP_BYTES = 256 * 1024
 export const HOST_ATTESTATION_SKEW_MS = 120_000
 export const HOST_ATTESTATION_MAX_AGE_MS = 3_600_000
 
+/**
+ * Host passes: a `chronolog/host-attestation/v2` record with `grant: 'pass'`, `capabilities` and
+ * `expiresAtMs`, carried in `OperationCore.attestation` and honoured per operation by
+ * `chronolog/admission` under the policy's `passes` (never on a private log: the kernel rejects
+ * any op with an attestation there, `attestation_private_log`). A pass may carry only
+ * `HOST_PASS_CAPABILITIES` and satisfies only `HOST_PASS_SATISFIES` checks (a writer pass also
+ * satisfies `member` and `reader`); it never grants `administrator`, `publisher`, `guardian` or
+ * any `scope:*`, and a pass record never admits a member.
+ */
+export const HOST_PASS_CAPABILITIES: readonly string[] = Object.freeze(['writer'])
+export const HOST_PASS_SATISFIES: readonly string[] = Object.freeze(['writer', 'member', 'reader'])
+/** Default and largest `passes.maxAgeMs` (how long after `issuedAt` a pass still acts). */
+export const HOST_PASS_DEFAULT_MAX_AGE_MS = 24 * 3_600_000
+export const HOST_PASS_MAX_MAX_AGE_MS = 30 * 24 * 3_600_000
+
 /** Bounded canonical JSON, shared by event bodies, attestations, and public application metadata. */
 export function canonicalJson(
   payload: JsonValue,
@@ -230,7 +245,7 @@ export interface OperationAssumptionsConfig {
   readonly onFailed?: 'reject' | 'record_conflict'
 }
 
-/** Optional issuer-signed capability attestation bound inside `OperationCore` (stateless public writers). */
+/** A host pass (`chronolog/host-attestation/v2`, `grant: 'pass'`) bound inside `OperationCore` (stateless public writers; refused on private logs). */
 export interface OperationAttestation {
   readonly payload: JsonValue
   readonly signature: string
@@ -254,7 +269,7 @@ export interface OperationCore {
   readonly historyInclusion?: HistoryInclusion
   /** Immutable signed replay partition. Envelope epochs may change when transporting an old op. */
   readonly encryptionContext?: { readonly group: string; readonly epoch: number }
-  /** Optional issuer-signed capability attestation verified by `$admission` without mutating `$admission.members`. */
+  /** Optional host pass verified by `$admission` (`passes` policy) without mutating `$admission.members`; the kernel rejects it on private logs. */
   readonly attestation?: OperationAttestation
 }
 

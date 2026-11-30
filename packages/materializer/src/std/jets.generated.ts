@@ -7,7 +7,7 @@ import type { StdJet } from '../native-jets.js'
 export const STD_JETS: Readonly<Record<string, StdJet>> = {
   "chronolog/admission": {
     spec: "chronolog/admission",
-    ref: "cas:sha256-8e9a657f25ee72969c7924ba121feb0abd5a26da80e22ba926cfb9e6e0e6a7e7",
+    ref: "cas:sha256-8f40a3fbc27ee77b0c6d35107d0b87daf404549e71da139c17181dbe5b5b6eb3",
     imports: ["chronolog:crypto"],
     exports: ["authorizeLogTarget","parseCapability","defineAdmission","attestedAdmission","openAdmission","multisigAdmission","createAdmission","adminOnlyReducers","default"],
     instantiate(__jet_rt, __jet_c) {
@@ -18,6 +18,8 @@ const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const HEX_XWING = /^[0-9a-f]{2432}$/;
 const HOST_ATTESTATION_DOMAIN = 'chronolog/host-attestation/v2';
+const HOST_PASS_CAPABILITIES = ["writer"];
+const HOST_PASS_SATISFIES = ["writer","member","reader"];
 
 const LOG_TARGET_HASH = /^[0-9a-f]{64}$/;
 const LOG_TARGET_RULE_FIELDS = ['logId', 'topics', 'fromTimestampMs', 'throughTimestampMs', 'opIds', 'importsOnly'];
@@ -748,7 +750,7 @@ function snapshotTrustOf(cur) { if ((__jet_c.p += 1520) > __jet_c.next) __jet_c.
   return SNAPSHOT_TRUST_MODES.includes(cur.snapshotTrust) ? cur.snapshotTrust : 'verify';
  } finally { __jet_c.d--; } }
 
-function applyCommonAdminControlActions(cur, input, tx) { if ((__jet_c.p += 24208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function applyCommonAdminControlActions(cur, input, tx, mode) { if ((__jet_c.p += 24528) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (input.action === 'setLogTargets') {
     const logTargets = normalizeLogTargets(input.policy);
     if (logTargets === null) return { ok: false, code: 'invalid_log_targets' };
@@ -841,76 +843,69 @@ function applyCommonAdminControlActions(cur, input, tx) { if ((__jet_c.p += 2420
     };
   }
 
-  if (input.action === 'setCapabilityPolicy') {
-    if (input.policy === null) {
-      return {
-        ok: true,
-        state: { ...cur, capabilityPolicy: null },
-        events: [{ topic: '$admission.capability_policy_updated', payload: { enabled: false } }],
-      };
-    }
-    const policy = normalizeCapabilityPolicy(input.policy);
-    if (!policy) return { ok: false, code: 'invalid_capability_policy' };
-    return {
-      ok: true,
-      state: { ...cur, capabilityPolicy: policy },
-      events: [{ topic: '$admission.capability_policy_updated', payload: { enabled: true, issuerKey: policy.issuerKey } }],
-    };
+  // The host attestation key and the pass policy live in the attested policy object
+  // (`$admission.admission`) on every preset; each is a last-writer-wins register.
+  if (input.action === 'pinHostKey') {
+    if (typeof input.hostKey !== 'string' || !HEX32.test(input.hostKey)) return { ok: false, code: 'invalid_host_key' };
+    return setPolicyField(cur, 'hostKey', input.hostKey, { hostKey: input.hostKey }, mode);
+  }
+
+  if (input.action === 'setPasses') {
+    const passes = input.passes === null ? null : normalizePasses(input.passes);
+    if (passes === undefined) return { ok: false, code: 'invalid_passes' };
+    return setPolicyField(cur, 'passes', passes, { enabled: passes !== null }, mode);
   }
 
   return null;
  } finally { __jet_c.d--; } }
 
-const CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
-function normalizeCapabilityPolicy(raw) { if ((__jet_c.p += 7536) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  if (typeof raw.issuerKey !== 'string' || !HEX32.test(raw.issuerKey)) return null;
-  const maxAgeMs = raw.maxAgeMs === undefined ? CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS : raw.maxAgeMs;
-  if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0 || maxAgeMs > 30 * 24 * 60 * 60 * 1000) return null;
-  const minIssuedAtMs = raw.minIssuedAtMs === undefined ? undefined : raw.minIssuedAtMs;
-  if (minIssuedAtMs !== undefined && (!Number.isSafeInteger(minIssuedAtMs) || minIssuedAtMs < 0)) return null;
-  let allowedCapabilities;
-  if (raw.allowedCapabilities !== undefined) {
-    if (!Array.isArray(raw.allowedCapabilities) || raw.allowedCapabilities.length === 0 || raw.allowedCapabilities.length > 32) return null;
-    allowedCapabilities = [];
-    for (const c of raw.allowedCapabilities) { if ((__jet_c.p += 1008) > __jet_c.next) __jet_c.tick(); {
-      if (typeof c !== 'string' || c.length === 0 || c.length > 64) return null;
-      allowedCapabilities.push(c);
-    } }
-  }
+/**
+ * A normalized `passes` policy `{ maxAgeMs, minIssuedAtMs?, capabilities }`, null when absent or
+ * disabled, undefined when malformed. `capabilities` is a non-empty subset of
+ * HOST_PASS_CAPABILITIES (`writer`): a pass can never carry administrator, publisher, guardian or a scope.
+ */
+function normalizePasses(raw) { if ((__jet_c.p += 5680) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  if (Object.keys(raw).some(k => { if ((__jet_c.p += 528) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (k !== 'maxAgeMs' && k !== 'minIssuedAtMs' && k !== 'capabilities'); } finally { __jet_c.d--; } })) return undefined;
+  const maxAgeMs = raw.maxAgeMs === undefined ? 86400000 : raw.maxAgeMs;
+  if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0 || maxAgeMs > 2592000000) return undefined;
+  if (raw.minIssuedAtMs !== undefined && (!Number.isSafeInteger(raw.minIssuedAtMs) || raw.minIssuedAtMs < 0)) return undefined;
+  if (!Array.isArray(raw.capabilities) || raw.capabilities.length === 0 || raw.capabilities.length > HOST_PASS_CAPABILITIES.length) return undefined;
+  if (raw.capabilities.some(c => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!HOST_PASS_CAPABILITIES.includes(c)); } finally { __jet_c.d--; } })) return undefined;
   return {
-    issuerKey: raw.issuerKey,
     maxAgeMs,
-    ...(minIssuedAtMs === undefined ? {} : { minIssuedAtMs }),
-    ...(allowedCapabilities === undefined ? {} : { allowedCapabilities }),
-    ...(raw.allowAdministrator === true ? { allowAdministrator: true } : {}),
+    ...(raw.minIssuedAtMs === undefined ? {} : { minIssuedAtMs: raw.minIssuedAtMs }),
+    capabilities: sortedKeys(raw.capabilities),
   };
  } finally { __jet_c.d--; } }
 
-function verifyCapabilityAttestation(policy, attestation, capability, actor, atMs, ctx) { if ((__jet_c.p += 11664) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  if (!policy || !attestation || typeof attestation !== 'object' || !ctx || typeof ctx.logId !== 'string') return false;
-  if (typeof attestation.signature !== 'string' || !HEX64.test(attestation.signature)) return false;
-  const p = attestation.payload;
-  if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+/**
+ * Does host pass `att` give `actor` `capability` at `atMs` (the op's authorTimestampMs)? A pass is
+ * a `chronolog/host-attestation/v2` record with `grant: 'pass'` signed by `admission.hostKey`,
+ * honoured only under the policy's `passes` (not in paranoid mode) and only for
+ * HOST_PASS_SATISFIES capabilities: `issuedAt - skew <= atMs < expiresAtMs`,
+ * `atMs <= issuedAt + passes.maxAgeMs` and `issuedAt >= passes.minIssuedAtMs`.
+ */
+function passGrants(cur, att, capability, actor, atMs, ctx) { if ((__jet_c.p += 11248) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  if (!HOST_PASS_SATISFIES.includes(capability)) return false;
+  const adm = cur.admission;
+  if (!adm || typeof adm !== 'object' || Array.isArray(adm) || isParanoid(adm)) return false;
+  const passes = normalizePasses(adm.passes);
+  if (!passes || !HEX32.test(adm.hostKey || '')) return false;
+  if (!att || typeof att !== 'object' || !HEX64.test(att.signature || '') || !ctx || typeof ctx.logId !== 'string') return false;
+  const p = att.payload;
+  if (!p || typeof p !== 'object' || Array.isArray(p) || p.grant !== 'pass') return false;
   if (p.logId !== ctx.logId || p.publicKey !== actor) return false;
-  if (!Array.isArray(p.capabilities) || p.capabilities.length === 0 || p.capabilities.length > 32) return false;
-  if (capability === 'administrator' && policy.allowAdministrator !== true) return false;
-  const grants = p.capabilities.includes(capability) ||
-    ((capability === 'member' || capability === 'reader') && p.capabilities.includes('writer'));
-  if (!grants) return false;
-  if (Array.isArray(policy.allowedCapabilities)) {
-    const allowed = policy.allowedCapabilities.includes(capability) ||
-      ((capability === 'member' || capability === 'reader') && policy.allowedCapabilities.includes('writer'));
-    if (!allowed) return false;
-  }
+  if (!Array.isArray(p.capabilities) || p.capabilities.length === 0 || p.capabilities.length > 8) return false;
+  const carried = p.capabilities.filter(c => { if ((__jet_c.p += 240) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (passes.capabilities.includes(c)); } finally { __jet_c.d--; } });
+  if (!(carried.includes(capability) || ((capability === 'member' || capability === 'reader') && carried.includes('writer')))) return false;
   const t = Number(atMs || 0);
   if (!Number.isSafeInteger(p.expiresAtMs) || !(p.expiresAtMs > t)) return false;
   if (!Number.isSafeInteger(p.issuedAt) || p.issuedAt <= 0 || !(p.issuedAt < p.expiresAtMs)) return false;
-  if (policy.minIssuedAtMs !== undefined && p.issuedAt < policy.minIssuedAtMs) return false;
-  const maxAge = Number.isSafeInteger(policy.maxAgeMs) ? policy.maxAgeMs : CAPABILITY_ATTESTATION_DEFAULT_MAX_AGE_MS;
-  if (t < p.issuedAt - 120000 || t > p.issuedAt + maxAge) return false;
-  return verifyEd25519(policy.issuerKey, canonicalJson(['chronolog/capability-attestation/v1', p]), attestation.signature);
+  if (passes.minIssuedAtMs !== undefined && p.issuedAt < passes.minIssuedAtMs) return false;
+  if (t < p.issuedAt - 120000 || t > p.issuedAt + passes.maxAgeMs) return false;
+  return verifyEd25519(adm.hostKey, canonicalJson([HOST_ATTESTATION_DOMAIN, p]), att.signature);
  } finally { __jet_c.d--; } }
 
 function defaultAuthorizeOp(canFn, state, tx) { if ((__jet_c.p += 8080) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
@@ -1177,13 +1172,15 @@ function countInviteUse(admission, attPayload) { if ((__jet_c.p += 1744) > __jet
  * Verify a host attestation bound to this log and to the admitting operation's time.
  * Returns null when valid, otherwise a rejection.
  */
-function verifyHostAttestation(cur, att, member, tx, ctx) { if ((__jet_c.p += 11280) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function verifyHostAttestation(cur, att, member, tx, ctx) { if ((__jet_c.p += 12016) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const hostKey = cur.admission && cur.admission.hostKey;
   if (!hostKey || !HEX32.test(hostKey) || !att || typeof att !== 'object' || !HEX64.test(att.signature || '')) {
     return { ok: false, code: 'attestation_invalid' };
   }
   const p = att.payload;
   if (!p || typeof p !== 'object' || Array.isArray(p)) return { ok: false, code: 'attestation_invalid' };
+  // A pass (or any other grant) never admits a member.
+  if (p.grant !== undefined && p.grant !== 'member') return { ok: false, code: 'attestation_grant_mismatch' };
   if (typeof ctx.logId !== 'string' || !HEX32.test(ctx.logId) || p.logId !== ctx.logId) {
     return { ok: false, code: 'attestation_log_mismatch' };
   }
@@ -1282,7 +1279,7 @@ function emptyRoster(mode) { if ((__jet_c.p += 1424) > __jet_c.next) __jet_c.tic
  * - roster?(cur, members) -> roster field overrides (members: the sorted list)
  */
 function defineAdmission(model) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
-  const canOf = (cur, capability, actor, opts) => { if ((__jet_c.p += 4176) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const canOf = (cur, capability, actor, opts) => { if ((__jet_c.p += 3984) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const o = opts || {};
     const base = typeof model.can === 'function'
       ? model.can(cur, (pk) => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (model.member(cur, pk)); } finally { __jet_c.d--; } }, capability, actor, o) === true
@@ -1290,8 +1287,8 @@ function defineAdmission(model) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c
         ? Boolean(cur.guardians && Array.isArray(cur.guardians.members) && cur.guardians.members.some(g => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (g.publicKey === actor); } finally { __jet_c.d--; } }))
         : memberHasCapability(model.member(cur, actor), capability, o);
     if (base) return true;
-    if (capability !== 'blocked' && o.attestation && cur.capabilityPolicy && !canOf(cur, 'blocked', actor, { atMs: o.atMs })) {
-      return verifyCapabilityAttestation(cur.capabilityPolicy, o.attestation, capability, actor, o.atMs, o.ctx);
+    if (o.attestation && HOST_PASS_SATISFIES.includes(capability) && !canOf(cur, 'blocked', actor, { atMs: o.atMs })) {
+      return passGrants(cur, o.attestation, capability, actor, o.atMs, o.ctx);
     }
     return false;
    } finally { __jet_c.d--; } };
@@ -1309,7 +1306,7 @@ function defineAdmission(model) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c
    } finally { __jet_c.d--; } };
 
   return {
-    reduce(state, tx, ctx) { if ((__jet_c.p += 8400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+    reduce(state, tx, ctx) { if ((__jet_c.p += 8496) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
       const cur = model.normalize(state);
       const input = tx.payload;
       if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
@@ -1346,7 +1343,7 @@ function defineAdmission(model) { if ((__jet_c.p += 432) > __jet_c.next) __jet_c
         if (own) return own;
       }
       if (!model.controls(env)) return { ok: false, code: model.controlDeniedCode || 'admin_required' };
-      const common = applyCommonAdminControlActions(cur, input, tx);
+      const common = applyCommonAdminControlActions(cur, input, tx, model.mode);
       if (common !== null) return common;
       if (typeof model.control === 'function') {
         const own = model.control(env);
@@ -1432,12 +1429,13 @@ function policyOf(cur) { if ((__jet_c.p += 1104) > __jet_c.next) __jet_c.tick();
  } finally { __jet_c.d--; } }
 
 /** Is `input` an action paranoid mode reserves for an owner's device (P2)? */
-function paranoidGated(cur, input) { if ((__jet_c.p += 2672) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function paranoidGated(cur, input) { if ((__jet_c.p += 3120) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (!input || typeof input !== 'object') return false;
   const adm = policyOf(cur);
   if (input.action === 'setMode') return isParanoid(adm) && input.mode !== 'paranoid';
   if (!isParanoid(adm)) return false;
   if (input.action === 'setSnapshotTrust') return input.mode !== 'none';
+  if (input.action === 'setPasses') return input.passes !== null;
   return input.action === 'pinHostKey' || input.action === 'addAccount' || input.action === 'removeAccount';
  } finally { __jet_c.d--; } }
 
@@ -1446,13 +1444,14 @@ function paranoidGated(cur, input) { if ((__jet_c.p += 2672) > __jet_c.next) __j
  * current `admission.hostKey` for this log, names an account in `admission.accounts`, and is
  * subject `device` (not an agent)? Re-verified here, so a forged record proves nothing.
  */
-function ownerDevice(cur, actor, ctx) { if ((__jet_c.p += 5232) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function ownerDevice(cur, actor, ctx) { if ((__jet_c.p += 5776) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const m = memberIn(cur.members, actor);
   const rec = m ? attestedRecord(m.attested, actor) : null;
   if (!rec || rec.subject !== 'device') return false;
   const adm = policyOf(cur);
   if (!Array.isArray(adm.accounts) || !adm.accounts.includes(rec.accountId)) return false;
   const p = rec.attestation.payload;
+  if (p.grant !== undefined && p.grant !== 'member') return false;
   if ((typeof p.subject === 'string' && p.subject.length > 0 ? p.subject : 'device') !== 'device') return false;
   if (typeof ctx.logId !== 'string' || p.logId !== ctx.logId) return false;
   const hostKey = adm.hostKey;
@@ -1461,10 +1460,13 @@ function ownerDevice(cur, actor, ctx) { if ((__jet_c.p += 5232) > __jet_c.next) 
  } finally { __jet_c.d--; } }
 
 /** Last-writer-wins (canonical order) update of one single-valued attested policy field. */
-function setPolicyField(cur, field, value, eventPayload) { if ((__jet_c.p += 1168) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function setPolicyField(cur, field, value, eventPayload, mode = 'attested') { if ((__jet_c.p += 2512) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  const base = cur.admission && typeof cur.admission === 'object' && !Array.isArray(cur.admission)
+    ? cur.admission
+    : mode === 'attested' ? { mode: 'attested' } : {};
   return {
     ok: true,
-    state: { ...cur, admission: { ...policyOf(cur), [field]: value } },
+    state: { ...cur, admission: { ...base, [field]: value } },
     events: [{ topic: '$admission.policy_field_set', payload: { field, ...eventPayload } }],
   };
  } finally { __jet_c.d--; } }
@@ -1608,7 +1610,7 @@ const attestedAdmission = defineAdmission({
     return null;
    } finally { __jet_c.d--; } },
 
-  control(env) { if ((__jet_c.p += 39824) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+  control(env) { if ((__jet_c.p += 38288) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
     const { cur, input, ctx } = env;
 
     if (input.action === 'setGuardians') {
@@ -1729,11 +1731,6 @@ const attestedAdmission = defineAdmission({
       return setPolicyField(cur, owner ? 'grant' : 'agentGrant', grant, { administrator: grant.administrator });
     }
 
-    if (input.action === 'pinHostKey') {
-      if (typeof input.hostKey !== 'string' || !HEX32.test(input.hostKey)) return { ok: false, code: 'invalid_host_key' };
-      return setPolicyField(cur, 'hostKey', input.hostKey, { hostKey: input.hostKey });
-    }
-
     // Set-valued `accounts`: add/remove one principal.
     if (input.action === 'addAccount' || input.action === 'removeAccount') {
       if (typeof input.account !== 'string' || input.account.length < 1 || input.account.length > 256) return { ok: false, code: 'invalid_account' };
@@ -1777,7 +1774,7 @@ function keySetToMap(set) { if ((__jet_c.p += 1104) > __jet_c.next) __jet_c.tick
   return set && typeof set === 'object' ? set : {};
  } finally { __jet_c.d--; } }
 
-function normalizeOpen(state) { if ((__jet_c.p += 8944) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function normalizeOpen(state) { if ((__jet_c.p += 7984) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const s = state && typeof state === 'object' ? state : {};
   return {
     admins: Array.isArray(s.admins) ? sortedKeys(s.admins.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } })) : [],
@@ -1789,7 +1786,6 @@ function normalizeOpen(state) { if ((__jet_c.p += 8944) > __jet_c.next) __jet_c.
     vouchedAuthors: Array.isArray(s.vouchedAuthors) ? sortedKeys(s.vouchedAuthors.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } })) : keySetToMap(s.vouchedAuthors),
     antiSpam: s.antiSpam && typeof s.antiSpam === 'object' ? s.antiSpam : null,
     admission: s.admission ?? null,
-    ...(s.capabilityPolicy === undefined ? {} : { capabilityPolicy: s.capabilityPolicy === null ? null : normalizeCapabilityPolicy(s.capabilityPolicy) }),
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
@@ -1973,7 +1969,7 @@ const openAdmission = defineAdmission({
 // multisig: M-of-N signers approve every membership/policy change via proposals.
 // ---------------------------------------------------------------------------------------------
 
-function normalizeMultisigState(state) { if ((__jet_c.p += 8112) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function normalizeMultisigState(state) { if ((__jet_c.p += 7152) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   const s = state && typeof state === 'object' ? state : {};
   const signers = sortedKeys(Array.isArray(s.signers) ? s.signers.filter(k => { if ((__jet_c.p += 272) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (HEX32.test(k || '')); } finally { __jet_c.d--; } }) : []);
   const threshold = Number.isSafeInteger(s.threshold) && s.threshold >= 1 ? Math.min(s.threshold, Math.max(1, signers.length)) : 1;
@@ -1985,7 +1981,6 @@ function normalizeMultisigState(state) { if ((__jet_c.p += 8112) > __jet_c.next)
     members,
     proposals,
     ...(s.admission === undefined ? {} : { admission: s.admission }),
-    ...(s.capabilityPolicy === undefined ? {} : { capabilityPolicy: s.capabilityPolicy === null ? null : normalizeCapabilityPolicy(s.capabilityPolicy) }),
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
