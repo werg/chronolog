@@ -311,6 +311,21 @@ export async function replayHistoryHas(
   return hash !== null && hash !== undefined && (await readBucket(cas, hash, partition)).has(opId)
 }
 
+/** One op's header in a history (root + one bucket page), or null when it is not covered. */
+export async function replayHistoryHeader(
+  cas: ContentAddressedStore, historyRef: string, opId: string, partition: CasPartition | 'any' = 'any',
+): Promise<ReplayHistoryHeader | null> {
+  if (!HASH.test(opId)) return null
+  const index = await readReplayHistoryIndex(cas, historyRef, partition)
+  const hash = index.buckets[bucketOf(opId)]
+  if (hash === null || hash === undefined) return null
+  const item = (await readBucket(cas, hash, partition)).get(opId)
+  return item === undefined ? null : {
+    opId: item.opId, sourceLogId: item.sourceLogId, author: item.author, authorTimestampMs: item.authorTimestampMs, visibility: item.visibility,
+    ...(item.group === undefined ? {} : { group: item.group }), ...(item.epoch === undefined ? {} : { epoch: item.epoch }),
+  }
+}
+
 /** Every covered op id (sorted), from bucket headers only. */
 export async function replayHistoryIds(cas: ContentAddressedStore, historyRef: string, partition: CasPartition | 'any' = 'any'): Promise<readonly string[]> {
   return (await readReplayHistoryHeaders(cas, historyRef, partition)).map(header => header.opId).sort()

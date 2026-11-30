@@ -12,6 +12,7 @@ Chronolog has one model for every derived value: reducer packages built from sou
 - [Challenges](#challenges)
 - [Sanctions](#sanctions)
 - [Reopening verdicts and known bugs](#reopening-verdicts-and-known-bugs)
+- [Step commitments and one-step proofs](#step-commitments-and-one-step-proofs)
 - [Non-reproducible derivations](#non-reproducible-derivations)
 - [Design notes and trade-offs](#design-notes-and-trade-offs)
 
@@ -61,7 +62,7 @@ Build receipts, audit receipts and checkpoint signatures are all claims: there i
 - **`$reducers`:** a binding references `{ module (the outputRef), derivation? }`. The package itself carries no provenance. Under `chronolog/builders:attestedReducers`, build claims must name the binding's derivation.
 - **`$publications`:** a release built from source carries `treeRoot` (the outputRef), `derivation` and a `publication` claim signed by the publisher or a `$builders` builder. `putPublicationDerivation()` builds the node: the input is the source commit tree, salted when the source is private. `publicationProvenance()` signs the claim.
 - **State and control snapshots:** a bundle that carries a derivation also carries the sealer's signed `state` / `control` claim in its header (`header.claim`, verified on read). When replay disproves the bundle, its rejection (`session.snapshotRejections`) includes that claim, so the client can challenge the sealer on-log. Replay derivations are incremental. Their inputs are the previous checkpoint (`base`, an exact prior computation) plus the delta (`operations`), with the cumulative `history`, `genesis`, admission `context` and pinned `resources` (the reducer packages and state pages the replay reads). Re-deriving a challenged step re-runs only that step. A bundle sealed by its `sealer` is a `state` or `control` claim.
-- **State-only base:** a replica booted from a snapshot that carried no derivation holds the state but not its history. Its checkpoints, forks and derivation-bearing exports step from that state: input `state` (a `chronolog-replay-state/v1` record naming the frontier cache, its state and history roots, and its `coverage`) in place of `base`. `history` then equals `operations`, the ops after the state. Later steps chain with `base` as usual. No step needs the prefix history, so the 100,000-op limit applies only to the ops a single step replays. A forged state (topics that do not match its root) is refused (`REPLAY_STATE_BASE_INVALID`). The state is a claim like any other: re-deriving the step proves only the suffix, so the state's own trust (its seal, or an earlier challenge) still applies.
+- **State-only base:** a replica booted from a snapshot that carried no derivation holds the state but not its history. Its checkpoints, forks and derivation-bearing exports step from that state: input `state` (a `chronolog-replay-state/v1` record naming the frontier cache, its state and history roots, and its `coverage`) in place of `base`. `history` then equals `operations`, the ops after the state. Later steps chain with `base` and carry the same `state` input forward, so a step's coverage is read from its own node, never by walking the chain. No step needs the prefix history, so the 100,000-op limit applies only to the ops a single step replays. A forged state (topics that do not match its root) is refused (`REPLAY_STATE_BASE_INVALID`). The state is a claim like any other: re-deriving the step proves only the suffix, so the state's own trust (its seal, or an earlier challenge) still applies.
 - **Coverage:** one representation end to end, used by snapshot headers, replay steps, the server archive manifest and the frontier's covered set. It is either a `chronolog-history/v3` root (ops with their signed bodies) or a `chronolog-coverage/v1` blob (sorted op ids with their `computeIncludedSetDigest`, for state held without history). `readCoverageIds(cas, ref)` reads either; `replayHistoryHas` / `replayHistoryIds` read a v3 root from its bucket headers alone.
 - **Notary checkpoints:** a `checkpoint` claim whose `context` is the checkpoint payload (`signAdmissionCheckpoint`). `$admission` verifies it as history-admission evidence.
 
@@ -125,6 +126,23 @@ A bug in a reducer, the replay engine, the bundler or a verifier can make honest
 - **Reopen:** `{ action: 'reopen', challenge, claims, evidence? }` reopens a settled or faulted verdict. It must bring something new: a claim from a verifier who has not voted on it before, a verifier `runtime` (version) not used before, or an `evidence` ref not cited before. An identical re-challenge is rejected (`reopen_not_new`). The new round needs its own quorum. When it settles, the previous round's sanctions are lifted, and everyone now shown wrong is sanctioned: the claim's signer, the challenger, or a voter of any round. At most 8 rounds per challenge.
 - **Fault, not fraud:** an administrator declares `{ action: 'fault', fn, challenges, notes? }`, naming the buggy function's hash. Every sanction those verdicts applied is lifted, no one is sanctioned instead, and the verdicts become `faulted`. `$builders.faults[fn]` flags every derivation using `fn`. Clients re-derive those whatever their mode (`ClaimVerifier({ reverify })`, `session.derivations.verifier({ fnOf })`), under the fixed version. A faulted verdict can be reopened once a fixed verifier exists.
 - Every peer folds the same ops in canonical order, so all of them agree on each round, lift and fault.
+
+## Step commitments and one-step proofs
+
+A quorum is a fallback. A replay claim can also be proven wrong by anyone, without interaction or deadlines, by checking a single step.
+
+- **Commitment:** the claimer splits the ops the derivation replays into chunks of `every` ops (canonical order, at most 4,096) and commits to the state after each chunk. `createReplaySteps({ cas, derivation, every })` writes one `chronolog-replay-step/v1` leaf per chunk: cumulative op count, the last op's order key, the state root, the state as a `chronolog-replay-state/v1` record, and the chunk as a history root. Leaf 0 is the derivation's pre-state. It also writes a `chronolog-replay-steps/v1` record: a binary Merkle root over the leaves' CAS hashes plus a leaf list. The claim names it (`payload.steps`). A claim without `steps` can only be challenged by quorum; policy can refuse such claims (`requireVerifiable`).
+- **First divergence:** a false final state means some step `i` does not follow from step `i - 1`. A challenger makes its own steps with the same `every`, finds `i` with `findFirstDivergence`, and builds the proof with `replayStepProof(cas, steps, i)`: both leaves and their Merkle paths.
+- **Verification:** `verifyReplayStep({ cas, derivation, proof })` checks the following:
+  - both leaves are in the committed tree;
+  - leaf `i`'s chunk is the next ops of the derivation, ascending, after leaf `i - 1`'s last op and ending at its own;
+  - re-executing that chunk from leaf `i - 1`'s state gives leaf `i`'s root.
+  
+  Leaf 0 must be the derivation's pre-state. The last leaf must be its output, with the derivation's op count.
+  - An `omitted` op id proves that a chunk skipped an op inside its range.
+  - Verdicts: `step-invalid` (the claim is false), `step-valid` (the proof refutes nothing), or `proof-invalid` (the proof does not match the claim).
+- **Cost:** the verifier reads two leaves, the pre-state, the chunk's signed ops and one history bucket per op. It reads no other step's ops or states. It is a pure function of content-addressed inputs, so every peer reaches the same verdict.
+- Supported for replay derivations with an open admission context (no evidence, no pinned frontier, no branch origin). Other derivations fall back to the quorum.
 
 ## Non-reproducible derivations
 

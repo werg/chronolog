@@ -3901,11 +3901,11 @@ return { verifiedMounts };
   },
   "chronolog/builders": {
     spec: "chronolog/builders",
-    ref: "cas:sha256-51812942f722719a57879689d3d6165673e580b22c5ecb3b22223dc152eb7ccf",
+    ref: "cas:sha256-f31ca490634cddf5b2e616e24efebd56516fd118f1d71f6be700f008b9a219e9",
     imports: ["chronolog:crypto","chronolog:cas"],
     exports: ["attestedBuilders","attestedReducers"],
     instantiate(__jet_rt, __jet_c) {
-if ((__jet_c.p += 5296) > __jet_c.next) __jet_c.tick();
+if ((__jet_c.p += 5328) > __jet_c.next) __jet_c.tick();
 const { verifyEd25519, canonicalJson, sha256 } = __jet_rt.import("chronolog:crypto");
 const { get: casGet } = __jet_rt.import("chronolog:cas");
 
@@ -4122,7 +4122,7 @@ const HEX64 = /^[0-9a-f]{128}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const CLAIM_FORMAT = 'chronolog-attestation/v1';
 const DERIVATION_KINDS = ['build', 'publication', 'state', 'control', 'checkpoint'];
-const CLAIM_KEYS = ['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context'];
+const CLAIM_KEYS = ['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context', 'steps'];
 const SANCTIONS = ['distrust', 'revoke-role'];
 const MAX_RESOLVED = 256;
 const MAX_VOTES = 64;
@@ -4139,11 +4139,12 @@ function uniqueSortedHex(list) { if ((__jet_c.p += 816) > __jet_c.next) __jet_c.
   return Array.from(new Set((Array.isArray(list) ? list : []).filter(k => { if ((__jet_c.p += 400) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (typeof k === 'string' && HEX32.test(k)); } finally { __jet_c.d--; } }))).sort();
  } finally { __jet_c.d--; } }
 
-function claimMessage(p) { if ((__jet_c.p += 5072) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
+function claimMessage(p) { if ((__jet_c.p += 6256) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { 
   if (!p || typeof p !== 'object' || Array.isArray(p) || p.format !== CLAIM_FORMAT) return null;
   if (Object.keys(p).some(k => { if ((__jet_c.p += 208) > __jet_c.next) __jet_c.tick(); if (++__jet_c.d > __jet_c.maxDepth) __jet_c.deep(); try { return (!CLAIM_KEYS.includes(k)); } finally { __jet_c.d--; } })) return null;
   if (typeof p.outputRef !== 'string' || !CAS_REF.test(p.outputRef)) return null;
   if (p.drvRef !== undefined && (typeof p.drvRef !== 'string' || !CAS_REF.test(p.drvRef))) return null;
+  if (p.steps !== undefined && (typeof p.steps !== 'string' || !CAS_REF.test(p.steps) || p.kind === 'audit')) return null;
   if (p.kind === 'audit') {
     if (p.verdict !== 'approved' && p.verdict !== 'revoked') return null;
   } else if (!DERIVATION_KINDS.includes(p.kind) || typeof p.drvRef !== 'string' || typeof p.runtime !== 'string' || p.verdict !== undefined) {

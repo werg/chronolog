@@ -47,6 +47,12 @@ export interface ClaimPayload<K extends ClaimKind = ClaimKind> {
   readonly notes?: string
   /** Kind-specific signed context (a checkpoint's payload). */
   readonly context?: JsonValue
+  /**
+   * Derivation kinds: the claimer's step commitment (`chronolog-replay-steps/v1` for replay
+   * derivations), which lets anyone prove a wrong claim on-log by verifying one step. A claim
+   * without it can only be challenged by quorum.
+   */
+  readonly steps?: string
 }
 
 export interface SignedClaim<K extends ClaimKind = ClaimKind> {
@@ -58,7 +64,7 @@ export interface SignedClaim<K extends ClaimKind = ClaimKind> {
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/u
 const HEX32 = /^[0-9a-f]{64}$/u
 const HEX64 = /^[0-9a-f]{128}$/u
-const PAYLOAD_KEYS = new Set(['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context'])
+const PAYLOAD_KEYS = new Set(['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context', 'steps'])
 
 export function isDerivationClaimKind(kind: unknown): kind is DerivationClaimKind {
   return typeof kind === 'string' && (DERIVATION_CLAIM_KINDS as readonly string[]).includes(kind)
@@ -70,6 +76,7 @@ export function canonicalClaimMessage(payload: ClaimPayload): string {
       Object.keys(payload).some(key => !PAYLOAD_KEYS.has(key)) ||
       typeof payload.outputRef !== 'string' || !CAS_REF.test(payload.outputRef) ||
       (payload.drvRef !== undefined && (typeof payload.drvRef !== 'string' || !CAS_REF.test(payload.drvRef))) ||
+      (payload.steps !== undefined && (typeof payload.steps !== 'string' || !CAS_REF.test(payload.steps) || payload.kind === 'audit')) ||
       (payload.runtime !== undefined && (typeof payload.runtime !== 'string' || payload.runtime.length === 0 || payload.runtime.length > 256)) ||
       (payload.notes !== undefined && (typeof payload.notes !== 'string' || payload.notes.length > 4096))) {
     throw new Error('CLAIM_INVALID')
