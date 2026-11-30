@@ -96,6 +96,31 @@ function heapUsedBytes(runtime: QuickJSRuntime): number {
   const match = /^memory used\s+\d+\s+(\d+)/mu.exec(runtime.dumpMemoryUsage())
   return match === null ? 0 : Number(match[1])
 }
+
+/** `JSRuntime` words of this QuickJS-NG build (wasm32): `malloc_state` and `malloc_gc_threshold`. */
+const RT_MALLOC_COUNT = 5
+const RT_MALLOC_SIZE = 6
+const RT_MALLOC_LIMIT = 7
+const RT_GC_THRESHOLD = 29
+
+/**
+ * Run QuickJS's full cycle collection now, so a measurement over the limit is decided by live data
+ * alone, not by cyclic garbage the next automatic GC would free. QuickJS-NG exposes no `JS_RunGC`
+ * through this FFI, so this zeroes `malloc_gc_threshold` and allocates one object: object
+ * allocation calls `js_trigger_gc`, which collects and resets the threshold from the (deterministic)
+ * allocation counter, exactly as an automatic GC does. The layout is checked first: the limit word
+ * must be the one this call set and, with no `malloc_usable_size`, `malloc_size` is exactly 8 bytes
+ * per live allocation. False (nothing written) when the layout does not match.
+ */
+function collectGarbage(runtime: QuickJSRuntime, ctx: QuickJSContext, limit: number): boolean {
+  const internals = runtime as unknown as { readonly module: { readonly HEAPU8: Uint8Array }; readonly rt: { readonly value: number } }
+  const words = new Uint32Array(internals.module.HEAPU8.buffer)
+  const base = internals.rt.value >>> 2
+  if (words[base + RT_MALLOC_LIMIT] !== limit || words[base + RT_MALLOC_SIZE] !== 8 * words[base + RT_MALLOC_COUNT]!) return false
+  words[base + RT_GC_THRESHOLD] = 0
+  ctx.newObject().dispose()
+  return words[base + RT_GC_THRESHOLD] !== 0
+}
 /** Builtin ids the native jets reproduce. */
 const JET_BUILTIN_IDS: Readonly<Record<string, string>> = { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID }
 /**
@@ -1276,9 +1301,11 @@ export class QuickJsSandbox {
         // of growing the wasm heap to gigabytes first. The limit binds the live heap at those
         // positions: memory freed again between two of them (QuickJS frees by reference count) is
         // not seen.
+        // Over the limit, a full GC first: only live data decides.
         const used = fuel.used
         if ((used <= MEMORY_CHECK_TICKS ? (used & (used - 1)) === 0 : used % MEMORY_CHECK_TICKS === 0) &&
-            heapUsedBytes(runtime) > input.maxMemoryBytes) {
+            heapUsedBytes(runtime) > input.maxMemoryBytes &&
+            !(collectGarbage(runtime, ctx, input.maxMemoryBytes) && heapUsedBytes(runtime) <= input.maxMemoryBytes)) {
           memoryExceeded = true
           return true
         }
