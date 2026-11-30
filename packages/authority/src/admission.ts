@@ -284,7 +284,11 @@ export interface HostAttestationPayload {
   readonly publicKey: string
   readonly issuedAt: number
   readonly expiresAtMs: number
-  readonly grant?: 'member' | 'pass'
+  /**
+   * `'member'` (or absent) admits a member; `'pass'` is a host pass (`HostPassPayload`). Typed
+   * through the index signature: an optional named property would add `undefined`, which
+   * `JsonValue` does not allow for consumers without `exactOptionalPropertyTypes`.
+   */
   readonly [field: string]: JsonValue
 }
 
