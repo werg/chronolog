@@ -1,3 +1,4 @@
+import { DRV_NODE_JS } from './drv-node.js'
 import { REDUCERS_STATE_JS } from './reducers-state.js'
 
 /**
@@ -22,6 +23,7 @@ export const STD_BUILDERS_SOURCE = `
 import { verifyEd25519, canonicalJson, sha256 } from 'chronolog:crypto';
 import { get as casGet } from 'chronolog:cas';
 ${REDUCERS_STATE_JS}
+${DRV_NODE_JS}
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
@@ -33,9 +35,6 @@ const SANCTIONS = ['distrust', 'revoke-role'];
 const MAX_RESOLVED = 256;
 const MAX_VOTES = 64;
 const MAX_DISTRUSTED = 4096;
-// A canonical chronolog-drv/v2 node is a 7-entry map whose last key (longest) is \`verifiable\`.
-const DRV_HEAD = 'a7';
-const DRV_VERIFIABLE_TRUE = '6a76657269666961626c65f5';
 
 function isAdmin(ctx, actor) {
   return ctx.can('administrator', actor);
@@ -70,15 +69,6 @@ function verifiedClaim(att) {
 
 function claimIdOf(att, msg) {
   return sha256('chronolog/claim-id/v1:' + att.signer + ':' + msg);
-}
-
-/** Is the (public CAS) chronolog-drv/v2 node at drvRef marked verifiable? Pending until it syncs. */
-function derivationVerifiable(drvRef) {
-  if (typeof drvRef !== 'string' || !CAS_REF.test(drvRef)) return false;
-  let node;
-  try { node = JSON.parse(casGet(drvRef)); } catch { return false; }
-  const hex = node && typeof node.bytesHex === 'string' ? node.bytesHex : '';
-  return hex.startsWith(DRV_HEAD) && hex.endsWith(DRV_VERIFIABLE_TRUE);
 }
 
 function normalize(state) {

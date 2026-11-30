@@ -17,6 +17,10 @@
  *     "stateRoot" / "historyDigest": bstr(32)
  *     "partitions": { partition: [stateRoot bstr(32) | null, historyDigest bstr(32) | null] }
  *     "derivation": null | [drvRef, outputRef, runtime]  exact computation claim
+ *     "claim":     null | bstr(64)  the sealer's Ed25519 signature of the derivation claim
+ *                  `{ kind: scope, drvRef, outputRef, runtime }` (`chronolog-attestation/v1`),
+ *                  present exactly when "derivation" is: the seal as a claim anyone can
+ *                  challenge in `$builders`
  *     "ops":       [count, digest bstr(32), ids bstr(32·count)]   covered op ids, sorted ascending
  *     "envelopes": [count, digest bstr(32), ids bstr(32·count)]   covered envelope digests (private logs)
  *     "evidence":  [record bstr, ...]  admission evidence (`encodeRecord(AdmissionEvidence)`), oldest first;
@@ -39,7 +43,7 @@
  */
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, sha256Sync, type CborMapKey, type CborValue } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
-import { DOMAINS, signDomain, verifyDomain, type ComputationResult } from '@chronolog/protocol'
+import { CLAIM_FORMAT, DOMAINS, signClaim, signDomain, verifyClaim, verifyDomain, type ComputationResult, type SignedClaim } from '@chronolog/protocol'
 import { computeIncludedSetDigest, decodeRecord, encodeRecord, evidenceDigest, type AdmissionCheckpointPayload, type AdmissionEvidence, type SigningIdentity } from '@chronolog/authority'
 import { computeBlobDagHash, decodeCasNode, hashCasNode, parseCasRef, type CasPartition } from '@chronolog/records'
 import {
@@ -84,6 +88,11 @@ export interface SnapshotBundleHeader {
   readonly historyDigest: string
   /** Claimed input → state computation; null only for an unproven cache or provisional state. */
   readonly derivation: ComputationResult | null
+  /**
+   * The sealer's signed `state` / `control` claim over `derivation` (verified on read): the
+   * evidence a challenge in `$builders` carries when replay disproves this bundle.
+   */
+  readonly claim: SignedClaim<'state' | 'control'> | null
   readonly partitions: Readonly<Record<string, { readonly stateRoot: string | null; readonly historyDigest: string | null }>>
   /** Every operation folded into the bundle's state (public and encrypted). */
   readonly ops: SnapshotCoverage
@@ -162,11 +171,12 @@ export class CoverageTracker {
 
 const nullableHex = (v: string | null): CborValue => (v === null ? null : hexToBytes(v))
 
-type HeaderFields = Omit<SnapshotBundleHeader, 'logId' | 'sealing' | 'epoch' | 'sealer'>
+type HeaderFields = Omit<SnapshotBundleHeader, 'logId' | 'sealing' | 'epoch' | 'sealer' | 'claim'> & { readonly claimSignature: string | null }
 
 function encodeHeader(h: HeaderFields): Uint8Array {
   const coverage = (c: SnapshotCoverage): CborValue => [BigInt(c.count), hexToBytes(c.digest), packIds(c.ids)]
   return encodeCanonicalCbor(new Map<CborMapKey, CborValue>([
+    ['claim', h.claimSignature === null ? null : hexToBytes(h.claimSignature)],
     ['derivation', encodeComputation(h.derivation)],
     ['envelopes', coverage(h.envelopes)],
     ['evidence', h.evidence.map(ev => encodeRecord(ev))],
@@ -231,8 +241,10 @@ function decodeHeaderBody(raw: Uint8Array, verify = true): HeaderFields | null {
   const stateRoot = hex32(m.get('stateRoot')), historyDigest = hex32(m.get('historyDigest'))
   const ops = decodeCoverage(m.get('ops'), verify), envelopes = decodeCoverage(m.get('envelopes'), verify)
   const derivation = decodeComputation(m.get('derivation'))
-  const partsRaw = m.get('partitions'), evRaw = m.get('evidence'), scopeRaw = m.get('scope')
+  const partsRaw = m.get('partitions'), evRaw = m.get('evidence'), scopeRaw = m.get('scope'), claimRaw = m.get('claim')
   if (scopeRaw !== 0n && scopeRaw !== 1n) return null
+  if (m.size !== 9 || (claimRaw !== null && !(claimRaw instanceof Uint8Array && claimRaw.length === 64))) return null
+  const claimSignature = claimRaw instanceof Uint8Array ? bytesToHex(claimRaw) : null
   if (stateRoot === null || historyDigest === null || ops === null || envelopes === null || derivation === undefined) return null
   if (!(partsRaw instanceof Map) || !Array.isArray(evRaw)) return null
   const partitions: Record<string, { readonly stateRoot: string | null; readonly historyDigest: string | null }> = {}
@@ -251,7 +263,13 @@ function decodeHeaderBody(raw: Uint8Array, verify = true): HeaderFields | null {
   const scope: SnapshotScope = scopeRaw === 1n ? 'control' : 'state'
   // A control bundle holds the public partition only, with no envelopes.
   if (scope === 'control' && (envelopes.count !== 0 || Object.keys(partitions).some(p => p !== 'public'))) return null
-  return { scope, stateRoot, historyDigest, partitions, ops, derivation, envelopes, evidence }
+  if ((derivation === null) !== (claimSignature === null)) return null
+  return { scope, stateRoot, historyDigest, partitions, ops, derivation, envelopes, evidence, claimSignature }
+}
+
+/** The derivation claim a seal makes (`kind` = the bundle scope). */
+function sealClaimPayload(scope: SnapshotScope, derivation: ComputationResult): Omit<SignedClaim<'state' | 'control'>['payload'], 'format'> {
+  return { kind: scope, drvRef: derivation.drvRef, outputRef: derivation.outputRef, runtime: derivation.runtime }
 }
 
 /** The partition roots must combine to the header's combined commitments (CRDT contract §4). */
@@ -289,8 +307,11 @@ export async function encodeSnapshotBundle(input: {
   const logIdBytes = hexToBytes(input.logId)
   const scope = input.scope ?? 'state'
   if (scope === 'control' && (input.encryption !== undefined || !input.cache.blindHostMode)) throw new Error('SNAPSHOT_CONTROL_BUNDLE_INVALID')
+  const derivation = input.derivation ?? null
+  const claim = derivation === null ? null : await signClaim(sealClaimPayload(scope, derivation), input.sealer.publicKey, input.sealer.privateKey)
   const header = encodeHeader({
     scope,
+    claimSignature: claim?.signature ?? null,
     stateRoot: input.cache.stateRoot,
     historyDigest: input.cache.historyDigest,
     derivation: input.derivation ?? null,
@@ -330,15 +351,23 @@ async function parseOuter(bytes: Uint8Array, logId: string, verifySeal = true): 
   if (!(sealer instanceof Uint8Array) || sealer.length !== 32 || !(signature instanceof Uint8Array) || signature.length !== 64) return null
   if (!(headerBytes instanceof Uint8Array) || !(body instanceof Uint8Array)) return null
   if (verifySeal && !await verifyDomain(DOMAINS.snapshotBundle, signedMessage(logIdRaw, sealing, epochRaw ?? null, headerBytes, body), signature, sealer)) return null
-  const fields = decodeHeaderBody(headerBytes, verifySeal)
-  if (fields === null || !partitionsCombine(fields) || (fields.scope === 'control' && sealing !== 0n)) return null
+  const decoded = decodeHeaderBody(headerBytes, verifySeal)
+  if (decoded === null || !partitionsCombine(decoded) || (decoded.scope === 'control' && sealing !== 0n)) return null
+  const { claimSignature, ...fields } = decoded
+  const sealerHex = bytesToHex(sealer)
+  let claim: SignedClaim<'state' | 'control'> | null = null
+  if (fields.derivation !== null && claimSignature !== null) {
+    claim = { payload: { format: CLAIM_FORMAT, ...sealClaimPayload(fields.scope, fields.derivation) }, signer: sealerHex, signature: claimSignature }
+    if (verifySeal && !verifyClaim(claim)) return null
+  }
   return {
     header: {
       logId,
       sealing: sealing === 0n ? 'plain' : 'epoch',
       epoch: typeof epochRaw === 'bigint' ? Number(epochRaw) : -1,
-      sealer: bytesToHex(sealer),
+      sealer: sealerHex,
       ...fields,
+      claim,
     },
     headerBytes,
     body,

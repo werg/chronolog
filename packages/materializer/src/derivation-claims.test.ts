@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { bytesToHex, encodeCanonicalCbor, utf8, type CborValue } from '@chronolog/canonical'
 import {
   claimId,
   createDerivationChallenge,
@@ -266,6 +266,8 @@ describe('unified derivation claims, challenges and sanctions', () => {
       files: [{ path: 'index.html', hash: 'ee'.repeat(32), size: 11, type: 'text/html' }],
       ...(drvRef === undefined ? {} : { derivation: drvRef, claim: await f.claim(admin, claimed, 'publication', drvRef) as unknown as JsonValue }),
     } }])
+    // Not a drv node, though its bytes end like one marked `verifiable: true`: the full decode refuses it.
+    const forgedNode = casRef(await f.cas.put(encodeCanonicalCbor(new Map<string, CborValue>([['format', 'x'], ['verifiable', true]])), [], 'public'))
     const require = await f.op(admin, 400n, [{ topic: '$builders', input: { requireVerifiable: { publications: true } } }])
     const ops = [
       await publish(100n, external.ref),
@@ -274,13 +276,14 @@ describe('unified derivation claims, challenges and sanctions', () => {
       require,
       await publish(500n),
       await publish(600n, external.ref),
+      await publish(650n, forgedNode),
       await publish(700n, verifiable.ref),
     ]
     const kernel = f.kernel()
     const r = await kernel.materialize(ops)
     expect(r.outcomes.map(o => o.rejectionCode ?? o.outcome)).toEqual([
       'accepted', 'publication_claim_mismatch', 'accepted', 'accepted',
-      'publication_derivation_required', 'publication_derivation_not_verifiable', 'accepted',
+      'publication_derivation_required', 'publication_derivation_not_verifiable', 'publication_derivation_not_verifiable', 'accepted',
     ])
     expect((kernel.topic('$publications') as { current: { derivation: string; treeRoot: string } }).current).toMatchObject({ derivation: verifiable.ref, treeRoot: tree.ref })
     kernel.sandbox.dispose()

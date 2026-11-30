@@ -13,6 +13,7 @@ import { STD_FS_SOURCE } from './std/fs.js'
 import { STD_SOURCE_SOURCE } from './std/source.js'
 import { STD_MOUNTS_SOURCE } from './std/mounts.js'
 import { STD_BUILDERS_SOURCE } from './std/builders.js'
+import { DRV_NODE_JS } from './std/drv-node.js'
 import { STD_REGISTRY_SOURCE } from './std/registry.js'
 import { STD_ADMISSION_SOURCE } from './std/admission.js'
 import { STD_BRANCHES_SOURCE } from './std/branches.js'
@@ -59,20 +60,13 @@ import { get as casGet } from 'chronolog:cas';
 const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
-// A canonical chronolog-drv/v2 node is a 7-entry map whose last key is \`verifiable\`.
-const DRV_VERIFIABLE_TRUE = '6a76657269666961626c65f5';
 
 function buildersPolicy(ctx) {
   const b = ctx.topic('$builders');
   return b && typeof b === 'object' && !Array.isArray(b) ? b : {};
 }
 
-function derivationVerifiable(drvRef) {
-  let node;
-  try { node = JSON.parse(casGet(drvRef)); } catch { return false; }
-  const hex = node && typeof node.bytesHex === 'string' ? node.bytesHex : '';
-  return hex.startsWith('a7') && hex.endsWith(DRV_VERIFIABLE_TRUE);
-}
+${DRV_NODE_JS}
 
 /**
  * A release built from source names its derivation (source commit tree -> published tree) and

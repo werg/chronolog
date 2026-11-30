@@ -296,6 +296,25 @@ export async function readReplayHistoryHeaders(
   return headers.sort(compareHeaders)
 }
 
+/**
+ * Coverage membership: is `opId` in the history at `historyRef`? Reads the root and the one
+ * bucket page the id hashes to; never a signed body. A history ref is the coverage of a replay
+ * derivation (its cumulative `history` input) and of the snapshot that carries it.
+ */
+export async function replayHistoryHas(
+  cas: ContentAddressedStore, historyRef: string, opId: string, partition: CasPartition | 'any' = 'any',
+): Promise<boolean> {
+  if (!HASH.test(opId)) return false
+  const index = await readReplayHistoryIndex(cas, historyRef, partition)
+  const hash = index.buckets[bucketOf(opId)]
+  return hash !== null && hash !== undefined && (await readBucket(cas, hash, partition)).has(opId)
+}
+
+/** Every covered op id (sorted), from bucket headers only. */
+export async function replayHistoryIds(cas: ContentAddressedStore, historyRef: string, partition: CasPartition | 'any' = 'any'): Promise<readonly string[]> {
+  return (await readReplayHistoryHeaders(cas, historyRef, partition)).map(header => header.opId).sort()
+}
+
 /** Store a canonical bucketed binary operation map, sharing complete signed bodies and resource edges. */
 export function putReplayHistory(cas: ContentAddressedStore, entries: readonly ReplayHistorySource[], partition: CasPartition = 'private'): Promise<string> {
   return extendReplayHistory(cas, null, entries, partition)

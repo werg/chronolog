@@ -59,7 +59,7 @@ Build receipts, audit receipts and checkpoint signatures are all claims: there i
 
 - **`$reducers`:** a binding references `{ module (the outputRef), derivation? }`. The package itself carries no provenance. Under `chronolog/builders:attestedReducers`, build claims must name the binding's derivation.
 - **`$publications`:** a release built from source carries `treeRoot` (the outputRef), `derivation` and a `publication` claim signed by the publisher or a `$builders` builder. `putPublicationDerivation()` builds the node: the input is the source commit tree, salted when the source is private. `publicationProvenance()` signs the claim.
-- **State and control snapshots:** replay derivations are incremental. Their inputs are the previous checkpoint (`base`, an exact prior computation) plus the delta (`operations`), with the cumulative `history`, `genesis`, admission `context` and pinned `resources` (the reducer packages and state pages the replay reads). Re-deriving a challenged step re-runs only that step. A bundle sealed by its `sealer` is a `state` or `control` claim.
+- **State and control snapshots:** a bundle that carries a derivation also carries the sealer's signed `state` / `control` claim in its header (`header.claim`, verified on read). When replay disproves the bundle, its rejection (`session.snapshotRejections`) includes that claim, so the client can challenge the sealer on-log. Replay derivations are incremental. Their inputs are the previous checkpoint (`base`, an exact prior computation) plus the delta (`operations`), with the cumulative `history`, `genesis`, admission `context` and pinned `resources` (the reducer packages and state pages the replay reads). Re-deriving a challenged step re-runs only that step. A bundle sealed by its `sealer` is a `state` or `control` claim.
 - **Notary checkpoints:** a `checkpoint` claim whose `context` is the checkpoint payload (`signAdmissionCheckpoint`). `$admission` verifies it as history-admission evidence.
 
 ## Verification policy
@@ -116,7 +116,7 @@ The sanction policy lives in `$builders`: `sanctions.onRefuted` and `sanctions.o
 
 ## Non-reproducible derivations
 
-A build by a tool Chronolog cannot pin or re-run (a host bundler; `packReducers` uses esbuild on the host) is `profile: 'external'`, `verifiable: false`. `evaluateDerivation` refuses it (`DerivationNotVerifiableError`), so verifiers accept it only on an authorized claim. Policy can require verifiable builds: `$builders.requireVerifiable = { reducers, publications }`. In consensus, the reducer checks the node's canonical bytes (`verifiable` is always the node's last key, so a valid node ends with `verifiable: true`). It does this without decoding the whole node.
+A build by a tool Chronolog cannot pin or re-run (a host bundler; `packReducers` uses esbuild on the host) is `profile: 'external'`, `verifiable: false`. `evaluateDerivation` refuses it (`DerivationNotVerifiableError`), so verifiers accept it only on an authorized claim. Policy can require verifiable builds: `$builders.requireVerifiable = { reducers, publications }`. In consensus, the reducer reads the node from public CAS, decodes it fully and validates its shape exactly as `assertValidDerivationNode` does (`std/drv-node.ts`), then requires `verifiable: true`.
 
 ## Design notes and trade-offs
 

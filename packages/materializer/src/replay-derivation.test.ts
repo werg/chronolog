@@ -5,6 +5,7 @@ import { ContentAddressedStore, MemoryBytesStore, casRef, decodeDerivationNode, 
 import { evaluateDerivation } from './derivation.js'
 import { CAS_BUILTIN_ID, QuickJsSandbox } from './quickjs-sandbox.js'
 import { createReplayCheckpoint, readReplayCheckpoint } from './replay-derivation.js'
+import { replayHistoryHas, replayHistoryIds } from './history.js'
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
 
 async function fixture(privateLog = false) {
@@ -125,6 +126,10 @@ describe('checkpoint replay derivations', () => {
     const result = await f.compile([await f.op(1)])
     const drv = decodeDerivationNode((await f.cas.get(parseCasRef(result.derivation.drvRef)))!.bytes)
     const historyNode = (await f.cas.get(parseCasRef(derivationInput(drv, 'history')!)))!
+    // Coverage membership reads only the root and one bucket page.
+    expect(await replayHistoryIds(f.cas, derivationInput(drv, 'history')!)).toEqual(result.opIds)
+    expect(await replayHistoryHas(f.cas, derivationInput(drv, 'history')!, result.opIds[0]!)).toBe(true)
+    expect(await replayHistoryHas(f.cas, derivationInput(drv, 'history')!, 'ab'.repeat(32))).toBe(false)
     const descriptor = decodeCanonicalCbor(historyNode.bytes, DEFAULT_DECODE_LIMITS) as [string, bigint, [bigint, Uint8Array][], readonly Uint8Array[]]
     const [bucketIndex, bucketHashBytes] = descriptor[2][0]!
     const bucketNode = (await f.cas.get(bytesToHex(bucketHashBytes), 'public'))!

@@ -1,14 +1,15 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { createSigningIdentity } from '@chronolog/authority'
-import { MemoryBytesStore } from '@chronolog/records'
-import { computePartitionRoots, computeStateRoot } from '@chronolog/materializer'
+import { createSigningIdentity, decodeRecord, encodeRecord } from '@chronolog/authority'
+import { casRef, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
+import { ClaimVerifier, computePartitionRoots, computeStateRoot, decodeMaterializedCache, encodeMaterializedCache } from '@chronolog/materializer'
+import { claimId, signClaim, verifyClaim, type JsonValue } from '@chronolog/protocol'
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationSession } from './session.js'
 import type { VerificationMode } from './derivation-trust.js'
 import { createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
-import { encodeSnapshotBundle, openSnapshotBundle } from './snapshot-codec.js'
+import { encodeSnapshotBundle, openSnapshotBundle, readSnapshotBundleHeader } from './snapshot-codec.js'
 
 const sessions: ApplicationSession[] = []
 afterEach(async () => { for (const session of sessions.splice(0).reverse()) await session.close() })
@@ -90,5 +91,74 @@ describe('derivation trust: snapshot seals under the client verification policy'
     expect(await trusting.importMaterializedSnapshot(f.honestBySealer)).toBe(true)
     expect(trusting.snapshotTrusted).toBe(false)
     expect(trusting.snapshotProvisional).toBe(true)
+  })
+})
+
+describe('snapshot seals are challengeable derivation claims', () => {
+  it('a forged state claim is refuted by recomputation, challenged on-log, and the sealer sanctioned for everyone', async () => {
+    const [author, otherAdmin, writer, visitor] = await Promise.all([member(), member(), member(), member()])
+    const created = await createLogGenesis({
+      creator: { publicKey: author.identity.publicKey, wrapKey: author.wrap.publicKey, reader: true, writer: true, administrator: true },
+      members: [otherAdmin, writer, visitor].map(m => ({ publicKey: m.identity.publicKey, wrapKey: m.wrap.publicKey, reader: true, writer: true, administrator: m === otherAdmin })),
+      privateLog: false, builders: { builders: [] }, topics: { notes: { module: 'chronolog/crdt', export: 'lwwMap' } },
+    })
+    const open = async (m: Member, mode?: VerificationMode): Promise<ApplicationSession> => {
+      const session = await createApplicationSession({
+        device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: m.identity, managedWrapKey: m.wrap }),
+        genesis: created.genesisBytes, casNodes: created.casNodes, ...(mode === undefined ? {} : { derivationVerification: mode }),
+      })
+      sessions.push(session)
+      return session
+    }
+    const source = await open(author)
+    await (await source.command('set', { key: 'note', value: 7 }, { authorTimestampMs: 2000n })).materialized()
+    const honest = (await source.exportMaterializedSnapshot({ includeDerivation: true }))!
+    const header = (await readSnapshotBundleHeader(honest, source.logId))!
+    // Every sealed derivation is a signed `state` claim by the sealer.
+    expect(header.claim).toMatchObject({ signer: author.identity.publicKey, payload: { kind: 'state', drvRef: header.derivation!.drvRef, outputRef: header.derivation!.outputRef } })
+    expect(verifyClaim(header.claim!)).toBe(true)
+
+    // The writer seals the same state with a forged output for the honest derivation.
+    const opened = (await openSnapshotBundle(honest, source.logId, false, () => undefined))!
+    const derivation = opened.header.derivation!
+    const output = (await source.cas.get(parseCasRef(derivation.outputRef), 'public'))!
+    const descriptor = decodeRecord<{ format: string; logId: string; cacheRef: string; policyCacheRef: string; excludedOpIds: readonly string[]; stateRoot: string; historyDigest: string }>(output.bytes)
+    const policy = decodeMaterializedCache((await readBlobDag(source.cas, parseCasRef(descriptor.policyCacheRef), 'public'))!)!
+    const topics = { ...policy.topics, $forged: true }
+    const policyCacheRef = casRef((await putBlobDag(source.cas, encodeMaterializedCache({ ...policy, topics, stateRoot: computeStateRoot(topics, false, policy.executionState) }), 'public')).hash)
+    const links = new Set(output.links)
+    links.delete(parseCasRef(descriptor.policyCacheRef))
+    links.add(parseCasRef(policyCacheRef))
+    const forgedOutput = casRef(await source.cas.put(encodeRecord({ ...descriptor, policyCacheRef }), [...links], 'public'))
+    const extra = await source.exportCasNodes([parseCasRef(forgedOutput)], false, { subgraph: true })
+    const nodes = new Map([...opened.casNodes, ...extra].map(node => [node.hash, node]))
+    const forged = await encodeSnapshotBundle({
+      logId: source.logId, cache: opened.cache, casNodes: [...nodes.values()], partitions: opened.header.partitions,
+      envelopes: opened.header.envelopes, evidence: [], derivation: { ...derivation, outputRef: forgedOutput }, sealer: writer.identity,
+    })
+    const lie = (await readSnapshotBundleHeader(forged, source.logId))!.claim!
+    expect(lie.signer).toBe(writer.identity.publicKey)
+
+    // A cautious client re-derives the claim, uses its own output and challenges the sealer.
+    const cautious = await open(visitor, 'full')
+    await cautious.mergeFacts(await source.exportFacts())
+    expect(await cautious.importMaterializedSnapshot(forged)).toBe(false) // already past it; the claim is still checkable
+    const recompute = async (drvRef: string): Promise<string> => (await cautious.evaluateDerivation(drvRef, { skipMirror: true, skipMemo: true })).outputRef
+    const verifier = cautious.derivations.verifier({ recompute, authorized: () => true })
+    const resolved = await verifier.resolve(lie.payload.drvRef!, [lie])
+    expect(resolved).toMatchObject({ source: 'recomputed', outputRef: derivation.outputRef })
+    expect(cautious.derivations.locallyDistrusted.has(writer.identity.publicKey)).toBe(true)
+    const challenge = ClaimVerifier.challengeFor(resolved.mismatches[0]!, visitor.identity.publicKey)
+    await (await cautious.submit({ updates: [{ topic: '$builders', input: challenge as unknown as JsonValue }] })).materialized()
+
+    // Two administrators re-derive independently and co-sign; the quorum sanctions the sealer on-log.
+    const votes = await Promise.all([author, otherAdmin].map(m => signClaim({ kind: 'state', drvRef: lie.payload.drvRef!, outputRef: resolved.outputRef, runtime: lie.payload.runtime! }, m.identity.publicKey, m.identity.privateKey)))
+    await (await cautious.submit({ updates: [{ topic: '$builders', input: { action: 'attest', challenge: claimId(lie), claims: votes as unknown as JsonValue } }] })).materialized()
+    expect(cautious.derivations.sanctions()).toMatchObject([{ signer: writer.identity.publicKey, reason: 'refuted-claim', kind: 'state' }])
+
+    // Every other replica sees the sanction once it holds the refutation, and stops trusting that sealer.
+    const other = await open(otherAdmin)
+    await other.mergeFacts(await cautious.exportFacts())
+    expect(other.derivations.isDistrusted(writer.identity.publicKey)).toBe(true)
   })
 })

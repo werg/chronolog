@@ -970,9 +970,8 @@ export function assertValidDerivationNode(drv: ChronologDerivationNode): Chronol
 }
 
 /**
- * Canonical CBOR. Top-level keys sort length-first, so `verifiable` (the longest) is always the
- * last entry: a valid node's bytes end with `6a "verifiable" f5|f4`. `chronolog/builders` relies
- * on that to check `verifiable` in consensus without decoding the node.
+ * Canonical CBOR. `chronolog/builders` and `chronolog/publications` decode and validate the same
+ * shape in consensus (`std/drv-node.ts`) to enforce `requireVerifiable`.
  */
 export function encodeDerivationNode(drv: ChronologDerivationNode): {
   readonly bytes: Uint8Array
