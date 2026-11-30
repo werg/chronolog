@@ -1,4 +1,13 @@
 export * from './std-modules.js'
+export {
+  evaluateBranchRead,
+  resolveBranchForPrincipal,
+  type BranchReadPrincipal,
+  type BranchPolicyRead,
+  type BranchPolicyLike,
+  type BranchStateLike,
+  type BranchAdmissionMemberLike,
+} from './std/branch-policy.js'
 export * from './quickjs-sandbox.js'
 export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'

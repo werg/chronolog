@@ -11,7 +11,7 @@ import { STD_LEDGER_SOURCE } from './std/ledger.js'
 import { STD_WORKFLOW_SOURCE } from './std/workflow.js'
 import { STD_FS_SOURCE } from './std/fs.js'
 import { STD_SOURCE_SOURCE } from './std/source.js'
-import { BRANCH_POLICY_JS } from './std/branch-policy.js'
+import { BRANCH_POLICY_JS, BRANCH_READ_AND_ROUTING_JS } from './std/branch-policy.js'
 import { STD_MOUNTS_SOURCE } from './std/mounts.js'
 import { STD_BUILDERS_SOURCE } from './std/builders.js'
 import { DRV_NODE_JS } from './std/drv-node.js'
@@ -62,7 +62,7 @@ const HEX32 = /^[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{128}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const BRANCH_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
-const ROUTE_TARGET = /^(?:account:[A-Za-z0-9_.:-]{1,128}|pk:[0-9a-f]{64})$/;
+const ROUTE_TARGET = /^(?:account:[A-Za-z0-9_.:-]{1,128}|pk:[0-9a-f]{64}|invite:[0-9a-f]{32}|link:[A-Za-z0-9_.:-]{1,128})$/;
 const SCOPE_NAME = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const OPAQUE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const FORMAT_V2 = 'chronolog-publications/v2';
@@ -176,13 +176,16 @@ function cleanBranchPolicy(raw) {
   const rLinks = cleanStringList(rIn.links, OPAQUE_ID, 128);
   if (rLinks === null) return null;
   if (rLinks && rLinks.length) read.links = rLinks;
-  if (rIn.groups !== undefined) return null;
+  const rGroups = cleanStringList(rIn.groups, OPAQUE_ID, 64);
+  if (rGroups === null) return null;
+  if (rGroups && rGroups.length) read.groups = rGroups;
   if (rIn.hidden === true) read.hidden = true;
   out.read = read;
   return out;
 }
 
 ${BRANCH_POLICY_JS}
+${BRANCH_READ_AND_ROUTING_JS}
 const isPublisher = (ctx, author) => ctx.can('publisher', author);
 function canWriteBranch(ctx, author, policy) {
   return branchWriteAllowed(ctx, author, policy || defaultBranchPolicy('shared'), isPublisher);
@@ -410,9 +413,16 @@ export const signedReleases = {
       events: [{ topic: '$publications.published', payload: { branch, revision, opId: tx.opId } }],
     };
   },
-  query(state, input) {
+  query(state, input, ctx) {
     const cur = normalizeState(state);
     if (input && typeof input === 'object') {
+      if (input.kind === 'canRead') {
+        if (typeof input.branch !== 'string') return { allowed: false, hidden: true };
+        return branchReadAllowed(ctx, cur.branches, input.branch, input.principal);
+      }
+      if (input.kind === 'resolveBranch') {
+        return branchResolveForPrincipal(ctx, cur, input.principal, input.availableBranches);
+      }
       if (input.kind === 'branches') {
         const list = Object.keys(cur.branches).sort().map(name => {
           const b = cur.branches[name];
