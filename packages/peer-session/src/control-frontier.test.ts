@@ -50,11 +50,14 @@ describe('persisted control frontier (private log)', () => {
     expect(booted.factIds('public').size).toBe(0)
     expect(booted.controlSnapshot).toBeNull()
     expect(booted.currentEpoch()).toBe(source.currentEpoch())
+    expect(await booted.exportControlSnapshot({ includeDerivation: true })).not.toBeNull()
     await booted.close()
 
     // Reopen: the control kernel restores the persisted frontier (no replay from genesis).
     const reopened = await open(store, false)
     expect(reopened.partitionRoots().public).toEqual(source.partitionRoots().public)
+    // The restored frontier is a state-only base: a control checkpoint needs no history.
+    expect(await reopened.exportControlSnapshot({ includeDerivation: true })).not.toBeNull()
     // A later rotation folds on top of that frontier, so its lockbox opens.
     const before = new Set(source.factIds('public').ids(''))
     const rotation = await source.rotateEpoch()
