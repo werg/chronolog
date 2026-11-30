@@ -32,7 +32,7 @@ import {
   type SigningIdentity,
 } from '@chronolog/authority'
 import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, putCoverage, readCoverageIds, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
-import type { ComputationResult } from '@chronolog/protocol'
+import type { ComputationResult, SignedClaim } from '@chronolog/protocol'
 import type { DerivationTrust } from './derivation-trust.js'
 import { parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { standardModuleHashes } from './standard-modules.js'
@@ -138,6 +138,8 @@ interface Provisional {
   readonly opIds: readonly string[]
   /** Envelope digests the bundle's header covers (private logs; empty without a header). */
   readonly envelopeDigests: readonly string[]
+  /** The sealer's derivation claim, when the bundle carried one. */
+  readonly claim: SignedClaim | null
 }
 
 /** A provisional (or trusted, when audited) frontier ready to be verified, with its covered ops. */
@@ -163,6 +165,13 @@ export interface SnapshotRejection {
   readonly reason: 'replay_mismatch'
   /** Whether the bundle had been trusted without replay (`administrators`) and was caught by an audit. */
   readonly trusted: boolean
+  /**
+   * The sealer's signed `state` / `control` claim, when the bundle carried a derivation: evidence
+   * for a `$builders` challenge (`createDerivationChallenge(claim, recomputedOutput, me)`, where
+   * `recomputedOutput` is `evaluateDerivation(claim.payload.drvRef)`), so the log can sanction the
+   * sealer for everyone.
+   */
+  readonly claim?: SignedClaim
 }
 
 const rejectionKey = (sealer: string, stateRoot: string, historyDigest: string): string => `${sealer}\0${stateRoot}\0${historyDigest}`
@@ -532,6 +541,7 @@ export class SessionSnapshots {
       frontierMaxTimestampMs: BigInt(cache.frontierMaxTimestampMs ?? 0n),
       opIds: header?.ops.ids ?? opIds,
       envelopeDigests: header?.envelopes.ids ?? [],
+      claim: header?.claim ?? null,
     }
     this.#provisional = trust === 'provisional' ? frontier : null
     this.#trusted = trust === 'trusted' ? frontier : null
@@ -741,6 +751,7 @@ export class SessionSnapshots {
       frontier: { opCount: pending.opIds.length, maxTimestampMs: pending.frontierMaxTimestampMs.toString(), stateRoot: pending.stateRoot, historyDigest: pending.historyDigest },
       reason: 'replay_mismatch',
       trusted,
+      ...(pending.claim === null ? {} : { claim: pending.claim }),
     })
   }
 

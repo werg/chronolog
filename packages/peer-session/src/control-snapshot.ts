@@ -30,7 +30,7 @@
  */
 import type { AdmissionEvidence, SigningIdentity } from '@chronolog/authority'
 import { combineHistoryDigests, computePartitionRoots, computeStateRoot, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel, type ReplayStateBase } from '@chronolog/materializer'
-import { isControlTopic, type ComputationResult } from '@chronolog/protocol'
+import { isControlTopic, type ComputationResult, type SignedClaim } from '@chronolog/protocol'
 import type { DerivationTrust } from './derivation-trust.js'
 import { parseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { StoredSnapshotBundle } from './snapshot-bundle-store.js'
@@ -70,6 +70,8 @@ interface Frontier {
   readonly historyDigest: string
   readonly frontierMaxTimestampMs: bigint
   readonly opIds: readonly string[]
+  /** The sealer's derivation claim, when the bundle carried one. */
+  readonly claim: SignedClaim | null
 }
 
 /** A provisional or trusted control frontier ready to be replayed, with its covered public ops. */
@@ -400,6 +402,7 @@ export class ControlSnapshots {
       historyDigest: cache.historyDigest,
       frontierMaxTimestampMs: BigInt(cache.frontierMaxTimestampMs ?? 0n),
       opIds: header.ops.ids,
+      claim: header.claim,
     }
     if (mode === 'none' && !sealedHere) {
       kernels.replace(kernels.newKernel())
@@ -541,6 +544,7 @@ export class ControlSnapshots {
         },
         reason: 'replay_mismatch',
         trusted: audit,
+        ...(job.pending.claim === null ? {} : { claim: job.pending.claim }),
       })
     }
     return true

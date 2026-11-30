@@ -55,8 +55,21 @@ async function fixture() {
     logId: source.logId, cache: opened.cache, casNodes: opened.casNodes, partitions: opened.header.partitions, envelopes: opened.header.envelopes,
     evidence: [], sealer: sealer.identity,
   })
+  // The same tampered state, sealed with a derivation: the header carries the sealer's signed claim.
+  // A dishonest sealer also forges the derivation's output record to name the tampered state.
+  const withDerivation = (await openSnapshotBundle((await source.exportMaterializedSnapshot({ includeDerivation: true }))!, source.logId, false, () => undefined))!
+  const honestDerivation = withDerivation.header.derivation!
+  const outputNode = (await source.cas.get(parseCasRef(honestDerivation.outputRef), 'public'))!
+  const cacheRef = casRef((await putBlobDag(source.cas, encodeMaterializedCache(cache), 'public')).hash)
+  const outputRecord = decodeRecord<Record<string, unknown>>(outputNode.bytes)
+  const forgedOutputRef = casRef(await source.cas.put(encodeRecord({ ...outputRecord, stateRoot: cache.stateRoot, cacheRef }), [...new Set([...outputNode.links.filter(h => h !== parseCasRef(outputRecord.cacheRef as string)), parseCasRef(cacheRef)])], 'public'))
+  const forgedNodes = await source.exportCasNodes([parseCasRef(forgedOutputRef)], false, { subgraph: true })
+  const tamperedClaimed = await encodeSnapshotBundle({
+    logId: source.logId, cache, casNodes: [...new Map([...withDerivation.casNodes, ...forgedNodes].map(node => [node.hash, node])).values()], partitions, envelopes: opened.header.envelopes,
+    evidence: [], derivation: { ...honestDerivation, outputRef: forgedOutputRef }, sealer: sealer.identity,
+  })
   const facts = await source.exportFacts()
-  return { source, sealer, visitor, open, tampered, honestBySealer, facts }
+  return { source, sealer, visitor, open, tampered, tamperedClaimed, honestBySealer, facts }
 }
 
 describe('derivation trust: snapshot seals under the client verification policy', () => {
@@ -86,6 +99,15 @@ describe('derivation trust: snapshot seals under the client verification policy'
     expect(await cautious.query('notes', { key: 'note' })).not.toBe(666)
 
     // A trust client that already caught this sealer never adopts its seals on trust again.
+    // A disproved bundle that carried a derivation hands its sealer's signed claim to the rejection.
+    const claimed = await f.open(f.visitor, 'full')
+    const claim = (await readSnapshotBundleHeader(f.tamperedClaimed, f.source.logId))!.claim!
+    expect(claim.signer).toBe(f.sealer.identity.publicKey)
+    expect(await claimed.importMaterializedSnapshot(f.tamperedClaimed)).toBe(true)
+    await claimed.mergeFacts(f.facts)
+    await expect.poll(() => claimed.rejectedSnapshots).toBe(1)
+    expect(claimed.snapshotRejections.at(-1)).toMatchObject({ sealer: f.sealer.identity.publicKey, reason: 'replay_mismatch', claim })
+
     const trusting = await f.open(f.visitor)
     trusting.derivations.distrust(f.sealer.identity.publicKey, 'caught elsewhere')
     expect(await trusting.importMaterializedSnapshot(f.honestBySealer)).toBe(true)
