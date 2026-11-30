@@ -35,6 +35,9 @@ const SANCTIONS = ['distrust', 'revoke-role'];
 const MAX_RESOLVED = 256;
 const MAX_VOTES = 64;
 const MAX_DISTRUSTED = 4096;
+const MAX_ROUNDS = 8;
+const MAX_FAULTS = 256;
+const MAX_SANCTION_LOG = 512;
 
 function isAdmin(ctx, actor) {
   return ctx.can('administrator', actor);
@@ -91,6 +94,8 @@ function normalize(state) {
     maxOpenChallenges: Number.isSafeInteger(s.maxOpenChallenges) && s.maxOpenChallenges >= 1 ? s.maxOpenChallenges : 8,
     challenges: s.challenges && typeof s.challenges === 'object' && !Array.isArray(s.challenges) ? s.challenges : {},
     distrusted: s.distrusted && typeof s.distrusted === 'object' && !Array.isArray(s.distrusted) ? s.distrusted : {},
+    faults: s.faults && typeof s.faults === 'object' && !Array.isArray(s.faults) ? s.faults : {},
+    sanctionLog: Array.isArray(s.sanctionLog) ? s.sanctionLog : [],
   };
 }
 
@@ -138,18 +143,53 @@ function configure(cur, input) {
   return next;
 }
 
+function logSanction(next, entry) {
+  next.sanctionLog = next.sanctionLog.concat([entry]).slice(-MAX_SANCTION_LOG);
+}
+
+/**
+ * Sanction pk for challenge (reversible: the entry records every challenge that sanctions pk and
+ * the roles it lost, so lifting the last one restores them).
+ */
 function sanction(next, events, pk, reason, challenge, tx) {
-  if (isDistrusted(next, pk)) return;
-  if (Object.keys(next.distrusted).length >= MAX_DISTRUSTED) return;
-  next.distrusted = { ...next.distrusted, [pk]: { reason, challenge: challenge.id, kind: challenge.kind, atMs: tx.authorTimestampMs, opId: tx.opId } };
+  const prev = isDistrusted(next, pk) ? next.distrusted[pk] : null;
+  if (prev !== null && prev.by.includes(challenge.id)) return;
+  if (prev === null && Object.keys(next.distrusted).length >= MAX_DISTRUSTED) return;
   const mode = reason === 'false-challenge' ? next.sanctions.onFalseChallenge : next.sanctions.onRefuted;
-  const revoked = mode === 'revoke-role' && (next.builders.includes(pk) || next.auditors.includes(pk) || next.verifiers.includes(pk));
+  const revokedRoles = prev !== null ? prev.revokedRoles.slice() : [];
   if (mode === 'revoke-role') {
-    next.builders = next.builders.filter(k => k !== pk);
-    next.auditors = next.auditors.filter(k => k !== pk);
-    next.verifiers = next.verifiers.filter(k => k !== pk);
+    for (const role of ['builders', 'auditors', 'verifiers']) {
+      if (next[role].includes(pk)) { next[role] = next[role].filter(k => k !== pk); if (!revokedRoles.includes(role)) revokedRoles.push(role); }
+    }
   }
-  events.push({ topic: '$builders.sanctioned', payload: { signer: pk, reason, challenge: challenge.id, kind: challenge.kind, revokedRole: revoked } });
+  next.distrusted = { ...next.distrusted, [pk]: {
+    reason, challenge: challenge.id, kind: challenge.kind, atMs: tx.authorTimestampMs, opId: tx.opId,
+    by: (prev !== null ? prev.by : []).concat([challenge.id]).sort(), revokedRoles: revokedRoles.sort(),
+  } };
+  logSanction(next, { action: 'sanction', signer: pk, reason, challenge: challenge.id, atMs: tx.authorTimestampMs, opId: tx.opId });
+  events.push({ topic: '$builders.sanctioned', payload: { signer: pk, reason, challenge: challenge.id, kind: challenge.kind, revokedRole: revokedRoles.length > 0 } });
+}
+
+/** Lift the sanction challenge id placed on pk; the last lifted one restores pk and its roles. */
+function lift(next, events, pk, id, why, tx) {
+  if (!isDistrusted(next, pk)) return;
+  const prev = next.distrusted[pk];
+  if (!prev.by.includes(id)) return;
+  const by = prev.by.filter(k => k !== id);
+  const distrusted = { ...next.distrusted };
+  if (by.length > 0) distrusted[pk] = { ...prev, by };
+  else {
+    delete distrusted[pk];
+    for (const role of prev.revokedRoles) next[role] = uniqueSortedHex(next[role].concat([pk]));
+  }
+  next.distrusted = distrusted;
+  logSanction(next, { action: 'lift', signer: pk, why, challenge: id, atMs: tx.authorTimestampMs, opId: tx.opId });
+  events.push({ topic: '$builders.lifted', payload: { signer: pk, challenge: id, why, cleared: by.length === 0 } });
+}
+
+/** Lift every sanction the settled verdict of challenge c applied. */
+function liftVerdict(next, events, c, why, tx) {
+  for (const s of (Array.isArray(c.sanctioned) ? c.sanctioned : [])) lift(next, events, s.signer, c.id, why, tx);
 }
 
 /** Resolve a challenge once one output reaches the quorum; sanction every party that disagrees. */
@@ -159,13 +199,25 @@ function tryResolve(next, events, id, tx) {
   for (const out of Object.values(c.votes)) tally[out] = (tally[out] || 0) + 1;
   const resolved = Object.keys(tally).sort().find(out => tally[out] >= next.quorum);
   if (resolved === undefined) return;
-  const done = { ...c, status: resolved === c.claimedOutput ? 'claim-upheld' : resolved === c.recomputedOutput ? 'claim-refuted' : 'both-refuted', resolvedOutput: resolved, resolvedAtMs: tx.authorTimestampMs };
-  next.challenges = { ...next.challenges, [id]: done };
-  if (c.claimedOutput !== resolved) sanction(next, events, c.signer, 'refuted-claim', c, tx);
-  if (c.recomputedOutput !== resolved) sanction(next, events, c.challenger, 'false-challenge', c, tx);
-  for (const [voter, out] of Object.entries(c.votes).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
-    if (out !== resolved) sanction(next, events, voter, 'refuted-claim', c, tx);
+  // A reopened verdict: lift what the previous round sanctioned before applying this round's.
+  const previous = Array.isArray(c.rounds) && c.rounds.length > 0 ? c.rounds[c.rounds.length - 1] : null;
+  if (previous !== null) liftVerdict(next, events, { id, sanctioned: previous.sanctioned }, 'reopened', tx);
+  const sanctioned = [];
+  if (c.claimedOutput !== resolved) sanctioned.push({ signer: c.signer, reason: 'refuted-claim' });
+  if (c.recomputedOutput !== resolved) sanctioned.push({ signer: c.challenger, reason: 'false-challenge' });
+  // Every voter of every round whose output differs from the settled one (a voter's latest vote counts).
+  const ballots = {};
+  for (const r of (Array.isArray(c.rounds) ? c.rounds : [])) Object.assign(ballots, r.votes);
+  Object.assign(ballots, c.votes);
+  for (const [voter, out] of Object.entries(ballots).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+    if (out !== resolved && voter !== c.signer && voter !== c.challenger) sanctioned.push({ signer: voter, reason: 'refuted-claim' });
   }
+  const done = {
+    ...c, status: resolved === c.claimedOutput ? 'claim-upheld' : resolved === c.recomputedOutput ? 'claim-refuted' : 'both-refuted',
+    resolvedOutput: resolved, resolvedAtMs: tx.authorTimestampMs, sanctioned,
+  };
+  next.challenges = { ...next.challenges, [id]: done };
+  for (const s of sanctioned) sanction(next, events, s.signer, s.reason, done, tx);
   events.push({ topic: '$builders.resolved', payload: { challenge: id, status: done.status, output: resolved } });
   // Bound retained history: drop the oldest resolved challenges.
   const resolvedIds = Object.keys(next.challenges).filter(k => next.challenges[k].status !== 'open')
@@ -196,7 +248,7 @@ function challenge(cur, input, tx, ctx) {
   const entry = {
     id, kind: claim.payload.kind, drvRef: claim.payload.drvRef, signer: claim.signer, challenger: tx.author,
     claimedOutput: claim.payload.outputRef, recomputedOutput: input.recomputedOutput,
-    status: 'open', openedAtMs: tx.authorTimestampMs, opId: tx.opId, votes: {},
+    status: 'open', openedAtMs: tx.authorTimestampMs, opId: tx.opId, votes: {}, runtimes: [], evidence: [], rounds: [],
   };
   const next = { ...cur, challenges: { ...cur.challenges, [id]: entry } };
   return {
@@ -214,6 +266,7 @@ function attest(cur, input, tx, ctx) {
   const claims = Array.isArray(input.claims) ? input.claims : [];
   if (claims.length === 0 || claims.length > MAX_VOTES) return { ok: false, code: 'invalid_claims' };
   const votes = { ...c.votes };
+  const runtimes = Array.isArray(c.runtimes) ? c.runtimes.slice() : [];
   let added = 0;
   for (const claim of claims) {
     if (verifiedClaim(claim) === null || claim.payload.kind === 'audit' || claim.payload.drvRef !== c.drvRef) return { ok: false, code: 'invalid_claim' };
@@ -223,12 +276,93 @@ function attest(cur, input, tx, ctx) {
     if (Object.prototype.hasOwnProperty.call(votes, pk)) continue;
     if (Object.keys(votes).length >= MAX_VOTES) return { ok: false, code: 'vote_limit' };
     votes[pk] = claim.payload.outputRef;
+    if (!runtimes.includes(claim.payload.runtime)) runtimes.push(claim.payload.runtime);
     added++;
   }
   if (added === 0) return { ok: false, code: 'no_new_votes' };
-  const next = { ...cur, challenges: { ...cur.challenges, [id]: { ...c, votes } } };
+  const next = { ...cur, challenges: { ...cur.challenges, [id]: { ...c, votes, runtimes: runtimes.sort() } } };
   const events = [{ topic: '$builders.attested', payload: { challenge: id, votes: Object.keys(votes).length } }];
   tryResolve(next, events, id, tx);
+  return { ok: true, state: next, events };
+}
+
+/**
+ * Reopen a settled (or faulted) verdict with something new: verifier claims from signers who have
+ * not voted on it before, a verifier runtime or version not used before, or evidence not cited
+ * before. An identical re-challenge is rejected. The new round needs its own quorum; when it
+ * settles, the previous round's sanctions are lifted and the new ones applied.
+ */
+function reopen(cur, input, tx, ctx) {
+  if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
+  const id = input.challenge;
+  if (typeof id !== 'string' || !Object.prototype.hasOwnProperty.call(cur.challenges, id)) return { ok: false, code: 'challenge_not_found' };
+  const c = cur.challenges[id];
+  if (c.status === 'open') return { ok: false, code: 'challenge_open' };
+  const rounds = Array.isArray(c.rounds) ? c.rounds : [];
+  if (rounds.length >= MAX_ROUNDS) return { ok: false, code: 'reopen_limit' };
+  if (input.evidence !== undefined && (typeof input.evidence !== 'string' || !CAS_REF.test(input.evidence))) return { ok: false, code: 'invalid_evidence' };
+  const claims = Array.isArray(input.claims) ? input.claims : [];
+  if (claims.length > MAX_VOTES) return { ok: false, code: 'invalid_claims' };
+  const seenSigners = new Set(Object.keys(c.votes));
+  const seenRuntimes = new Set(Array.isArray(c.runtimes) ? c.runtimes : []);
+  for (const r of rounds) { for (const k of Object.keys(r.votes)) seenSigners.add(k); for (const rt of r.runtimes) seenRuntimes.add(rt); }
+  const seenEvidence = new Set(Array.isArray(c.evidence) ? c.evidence : []);
+  const votes = {};
+  const runtimes = [];
+  let fresh = input.evidence !== undefined && !seenEvidence.has(input.evidence);
+  for (const claim of claims) {
+    if (verifiedClaim(claim) === null || claim.payload.kind === 'audit' || claim.payload.drvRef !== c.drvRef) return { ok: false, code: 'invalid_claim' };
+    const pk = claim.signer;
+    if (pk === c.signer || pk === c.challenger) return { ok: false, code: 'party_cannot_verify' };
+    if (!eligibleVerifier(cur, ctx, pk)) return { ok: false, code: 'verifier_not_eligible' };
+    if (Object.prototype.hasOwnProperty.call(votes, pk)) continue;
+    votes[pk] = claim.payload.outputRef;
+    if (!runtimes.includes(claim.payload.runtime)) runtimes.push(claim.payload.runtime);
+    if (!seenSigners.has(pk) || !seenRuntimes.has(claim.payload.runtime)) fresh = true;
+  }
+  if (!fresh) return { ok: false, code: 'reopen_not_new' };
+  const round = { votes: c.votes, runtimes: Array.isArray(c.runtimes) ? c.runtimes : [], status: c.status, resolvedOutput: c.resolvedOutput === undefined ? null : c.resolvedOutput, sanctioned: Array.isArray(c.sanctioned) ? c.sanctioned : [], closedAtMs: tx.authorTimestampMs };
+  const reopened = {
+    ...c, status: 'open', votes, runtimes: runtimes.sort(), rounds: rounds.concat([round]),
+    evidence: input.evidence === undefined ? (Array.isArray(c.evidence) ? c.evidence : []) : (Array.isArray(c.evidence) ? c.evidence : []).concat([input.evidence]),
+    sanctioned: [], reopenedAtMs: tx.authorTimestampMs,
+  };
+  delete reopened.resolvedOutput;
+  delete reopened.fault;
+  const next = { ...cur, challenges: { ...cur.challenges, [id]: reopened } };
+  const events = [{ topic: '$builders.reopened', payload: { challenge: id, round: rounds.length + 1, by: tx.author } }];
+  tryResolve(next, events, id, tx);
+  return { ok: true, state: next, events };
+}
+
+/**
+ * Fault, not fraud: an administrator declares that settled verdicts were caused by a known bug in
+ * \`fn\` (a reducer, replay function, bundler or verifier, by hash). Everyone those verdicts
+ * sanctioned is pardoned, no one is sanctioned instead, and \`faults[fn]\` flags every derivation
+ * using it for re-verification under the fixed version.
+ */
+function fault(cur, input, tx) {
+  if (typeof input.fn !== 'string' || !CAS_REF.test(input.fn)) return { ok: false, code: 'invalid_fault_fn' };
+  const ids = Array.isArray(input.challenges) ? input.challenges : [];
+  if (ids.length > 256) return { ok: false, code: 'invalid_fault_challenges' };
+  if (input.notes !== undefined && (typeof input.notes !== 'string' || input.notes.length > 1024)) return { ok: false, code: 'invalid_fault_notes' };
+  if (Object.keys(cur.faults).length >= MAX_FAULTS && !Object.prototype.hasOwnProperty.call(cur.faults, input.fn)) return { ok: false, code: 'fault_limit' };
+  const next = { ...cur, challenges: { ...cur.challenges } };
+  const events = [];
+  for (const id of ids) {
+    if (typeof id !== 'string' || !Object.prototype.hasOwnProperty.call(next.challenges, id)) return { ok: false, code: 'challenge_not_found' };
+    const c = next.challenges[id];
+    if (c.status === 'open') return { ok: false, code: 'challenge_open' };
+    if (c.status === 'faulted') continue;
+    liftVerdict(next, events, c, 'fault', tx);
+    next.challenges[id] = { ...c, status: 'faulted', fault: input.fn, faultedAtMs: tx.authorTimestampMs, sanctioned: [] };
+  }
+  const prior = Object.prototype.hasOwnProperty.call(cur.faults, input.fn) ? cur.faults[input.fn].challenges : [];
+  next.faults = { ...cur.faults, [input.fn]: {
+    atMs: tx.authorTimestampMs, opId: tx.opId, by: tx.author,
+    challenges: Array.from(new Set(prior.concat(ids))).sort(), ...(input.notes === undefined ? {} : { notes: input.notes }),
+  } };
+  events.push({ topic: '$builders.faulted', payload: { fn: input.fn, challenges: ids.length } });
   return { ok: true, state: next, events };
 }
 
@@ -240,12 +374,19 @@ export const attestedBuilders = {
     const action = input.action === undefined ? 'configure' : input.action;
     if (action === 'challenge') return challenge(cur, input, tx, ctx);
     if (action === 'attest') return attest(cur, input, tx, ctx);
+    if (action === 'reopen') return reopen(cur, input, tx, ctx);
     if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
+    if (action === 'fault') return fault(cur, input, tx);
     if (action === 'pardon') {
       if (typeof input.signer !== 'string' || !isDistrusted(cur, input.signer)) return { ok: false, code: 'not_distrusted' };
+      const next = { ...cur };
+      const entry = cur.distrusted[input.signer];
       const distrusted = { ...cur.distrusted };
       delete distrusted[input.signer];
-      return { ok: true, state: { ...cur, distrusted }, events: [{ topic: '$builders.pardoned', payload: { signer: input.signer } }] };
+      next.distrusted = distrusted;
+      for (const role of Array.isArray(entry.revokedRoles) ? entry.revokedRoles : []) next[role] = uniqueSortedHex(next[role].concat([input.signer]));
+      logSanction(next, { action: 'pardon', signer: input.signer, by: tx.author, atMs: tx.authorTimestampMs, opId: tx.opId });
+      return { ok: true, state: next, events: [{ topic: '$builders.pardoned', payload: { signer: input.signer } }] };
     }
     if (action === 'addBuilder' || action === 'removeBuilder') {
       if (typeof input.publicKey !== 'string' || !HEX32.test(input.publicKey)) return { ok: false, code: 'invalid_builder_key' };
@@ -269,6 +410,7 @@ export const attestedBuilders = {
       if (input.kind === 'challenge' && typeof input.id === 'string') {
         return Object.prototype.hasOwnProperty.call(cur.challenges, input.id) ? cur.challenges[input.id] : null;
       }
+      if (input.kind === 'faults') return cur.faults;
       if (input.kind === 'openChallenges') {
         return Object.keys(cur.challenges).filter(k => cur.challenges[k].status === 'open').sort();
       }

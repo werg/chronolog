@@ -27,6 +27,11 @@ export interface ClaimVerifierOptions {
   readonly distrusted?: () => Iterable<string>
   /** Is this claim under an open on-log challenge? */
   readonly challenged?: (claimId: string) => boolean
+  /**
+   * Must this derivation be re-derived whatever the mode? E.g. its `fn` was declared faulty
+   * (`$builders.faults`): claims made with a known-buggy function are re-verified under the fix.
+   */
+  readonly reverify?: (drvRef: string) => boolean | Promise<boolean>
   /** Source of randomness for `sample` (default `crypto.getRandomValues`). */
   readonly random?: () => number
   /** Called once per refuted claim (the client already uses its own output). */
@@ -115,6 +120,7 @@ export class ClaimVerifier {
       if (await (this.#o.authorized?.(claim) ?? false)) { candidate = claim; break }
     }
     const mustVerify = this.#o.mode === 'full' || candidate === null || outputs.size > 1 ||
+      (this.#o.reverify !== undefined && await this.#o.reverify(ref)) ||
       (this.#o.mode === 'sample' && (usable.some(c => this.#o.challenged?.(claimId(c)) === true) || this.#sample()))
     if (!mustVerify && candidate !== null) {
       return { drvRef: ref, verification: 'admitted', outputRef: candidate.payload.outputRef, source: 'claim', claim: candidate, verified: false, mismatches: [] }

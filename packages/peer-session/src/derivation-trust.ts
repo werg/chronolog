@@ -66,6 +66,17 @@ export class DerivationTrust {
     }))
   }
 
+  /**
+   * Functions (`fn` hashes of reducers, replay engines, builders or verifiers) the log declared
+   * faulty (`$builders.faults`): verdicts they caused were pardoned, and derivations using them
+   * must be re-verified under the fixed version.
+   */
+  faults(): Readonly<Record<string, { readonly atMs: number; readonly challenges: readonly string[] }>> {
+    const state = this.#o.buildersState()
+    const map = state !== null && typeof state === 'object' && !Array.isArray(state) ? (state as { faults?: unknown }).faults : undefined
+    return map !== null && typeof map === 'object' && !Array.isArray(map) ? map as Record<string, { readonly atMs: number; readonly challenges: readonly string[] }> : {}
+  }
+
   isDistrusted(signer: string): boolean {
     return this.#local.has(signer) || this.sanctions().some(s => s.signer === signer)
   }
@@ -79,9 +90,19 @@ export class DerivationTrust {
    * A claim verifier applying this client's mode and sharing its distrust: a mismatch it finds
    * distrusts the signer here too.
    */
-  verifier(options: Omit<ClaimVerifierOptions, 'mode' | 'distrusted' | 'sampleRate'>): ClaimVerifier {
+  verifier(options: Omit<ClaimVerifierOptions, 'mode' | 'distrusted' | 'sampleRate'> & {
+    /** The derivation's `fn` (e.g. from its decoded node); with it, a faulted fn forces re-derivation. */
+    readonly fnOf?: (drvRef: string) => Promise<string | null> | string | null
+  }): ClaimVerifier {
+    const { fnOf, ...rest } = options
     return new ClaimVerifier({
-      ...options,
+      ...rest,
+      reverify: async drvRef => {
+        if (await options.reverify?.(drvRef) === true) return true
+        if (fnOf === undefined) return false
+        const fn = await fnOf(drvRef)
+        return fn !== null && Object.hasOwn(this.faults(), fn)
+      },
       mode: this.mode,
       sampleRate: this.sampleRate,
       distrusted: () => this.distrusted(),

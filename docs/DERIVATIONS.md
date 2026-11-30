@@ -11,6 +11,7 @@ Chronolog has one model for every derived value: reducer packages built from sou
 - [Verification policy](#verification-policy)
 - [Challenges](#challenges)
 - [Sanctions](#sanctions)
+- [Reopening verdicts and known bugs](#reopening-verdicts-and-known-bugs)
 - [Non-reproducible derivations](#non-reproducible-derivations)
 - [Design notes and trade-offs](#design-notes-and-trade-offs)
 
@@ -113,6 +114,15 @@ The sanction policy lives in `$builders`: `sanctions.onRefuted` and `sanctions.o
 - `revoke-role` also removes the key from `builders`, `auditors` and `verifiers`.
 - A refuted host notary (`kind: 'checkpoint'`) is distrusted like any signer. `session.derivations.sanctions()` lists it with its kind so owner UIs can surface it.
 - Administrators can lift a sanction with `{ action: 'pardon', signer }`.
+- Sanctions are reversible state, never deletions. Each `distrusted[pk]` entry lists the verdicts (`by`) that sanction the key and the roles it lost. Lifting the last one restores the key and its roles. `sanctionLog` keeps the history (sanction, lift, pardon). A cleared key's claims count again from that log position.
+
+## Reopening verdicts and known bugs
+
+A bug in a reducer, the replay engine, the bundler or a verifier can make honest parties disagree, so no verdict is final.
+
+- **Reopen:** `{ action: 'reopen', challenge, claims, evidence? }` reopens a settled or faulted verdict. It must bring something new: a claim from a verifier who has not voted on it before, a verifier `runtime` (version) not used before, or an `evidence` ref not cited before. An identical re-challenge is rejected (`reopen_not_new`). The new round needs its own quorum. When it settles, the previous round's sanctions are lifted, and everyone now shown wrong is sanctioned: the claim's signer, the challenger, or a voter of any round. At most 8 rounds per challenge.
+- **Fault, not fraud:** an administrator declares `{ action: 'fault', fn, challenges, notes? }`, naming the buggy function's hash. Every sanction those verdicts applied is lifted, no one is sanctioned instead, and the verdicts become `faulted`. `$builders.faults[fn]` flags every derivation using `fn`. Clients re-derive those whatever their mode (`ClaimVerifier({ reverify })`, `session.derivations.verifier({ fnOf })`), under the fixed version. A faulted verdict can be reopened once a fixed verifier exists.
+- Every peer folds the same ops in canonical order, so all of them agree on each round, lift and fault.
 
 ## Non-reproducible derivations
 

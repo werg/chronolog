@@ -19,6 +19,7 @@ import {
   casRef,
   ContentAddressedStore,
   decodeDerivationNode,
+  parseCasRef,
   MemoryBytesStore,
   putDerivationNode,
   putPackageDag,
@@ -225,6 +226,67 @@ describe('unified derivation claims, challenges and sanctions', () => {
     expect(kernel.topic('$builders')).toMatchObject({ builders: [f.keys.builder.pk, writer.pk].sort(), threshold: 2, quorum: 3 })
     kernel.sandbox.dispose()
     f.sandbox.dispose()
+  })
+
+  it('a verdict overturned by a later challenge round swaps the sanctions, and an identical re-challenge is rejected', async () => {
+    const f = await fixture()
+    const { builder, liar, verifierA, verifierB, verifierC, admin, writer } = f.keys
+    const truth = await f.claim(builder, f.honest)
+    const id = claimId(truth)
+    const vote = async (k: Key, out: string) => f.claim(k, out)
+    const ops = [
+      await f.op(liar, 100n, [{ topic: '$builders', input: createDerivationChallenge(truth, f.forgedOutput, liar.pk) as unknown as JsonValue }]),
+      // Two verifiers running a buggy replay agree with the challenger: the honest builder is sanctioned.
+      await f.op(writer, 200n, [{ topic: '$builders', input: { action: 'attest', challenge: id, claims: [await vote(verifierA, f.forgedOutput), await vote(verifierC, f.forgedOutput)] as unknown as JsonValue } }]),
+      // An identical re-challenge (the same verifiers, runtimes and no new evidence) changes nothing.
+      await f.op(writer, 300n, [{ topic: '$builders', input: { action: 'reopen', challenge: id, claims: [await vote(verifierA, f.forgedOutput), await vote(verifierC, f.forgedOutput)] as unknown as JsonValue } }]),
+      // New verifiers reopen it and settle the truth.
+      await f.op(builder, 400n, [{ topic: '$builders', input: { action: 'reopen', challenge: id, claims: [await vote(verifierB, f.honest), await vote(admin, f.honest)] as unknown as JsonValue } }]),
+    ]
+    const kernel = f.kernel()
+    const r = await kernel.materialize(ops.slice(0, 2))
+    expect(r.outcomes.map(o => o.outcome)).toEqual(['accepted', 'accepted'])
+    expect(await kernel.query('$builders', { kind: 'distrusted' })).toEqual([builder.pk])
+    const r2 = await kernel.materialize(ops)
+    expect(r2.outcomes.map(o => o.rejectionCode ?? o.outcome)).toEqual(['accepted', 'accepted', 'reopen_not_new', 'accepted'])
+    expect(await kernel.query('$builders', { kind: 'challenge', id })).toMatchObject({ status: 'claim-upheld', resolvedOutput: f.honest, rounds: [{ status: 'claim-refuted' }] })
+    // The builder is cleared; the false challenger and both wrong verifiers are sanctioned instead.
+    expect(await kernel.query('$builders', { kind: 'distrusted' })).toEqual([liar.pk, verifierA.pk, verifierC.pk].sort())
+    const log = (kernel.topic('$builders') as { sanctionLog: { action: string; signer: string }[] }).sanctionLog
+    expect(log.filter(e => e.signer === builder.pk).map(e => e.action)).toEqual(['sanction', 'lift'])
+    // Every peer agrees, whatever the arrival order.
+    const other = f.kernel()
+    for (const o of [...ops].reverse()) await other.materialize([o])
+    await other.materialize(ops)
+    expect(other.topic('$builders')).toEqual(kernel.topic('$builders'))
+    kernel.sandbox.dispose(); other.sandbox.dispose(); f.sandbox.dispose()
+  })
+
+  it('a known-bug declaration pardons everyone a verdict sanctioned and flags the derivations for re-verification', async () => {
+    const f = await fixture()
+    const { builder, liar, verifierA, verifierC, admin, writer } = f.keys
+    const truth = await f.claim(builder, f.honest)
+    const id = claimId(truth)
+    const fn = f.drv.derivation.fn
+    const ops = [
+      await f.op(liar, 100n, [{ topic: '$builders', input: createDerivationChallenge(truth, f.forgedOutput, liar.pk) as unknown as JsonValue }]),
+      await f.op(writer, 200n, [{ topic: '$builders', input: { action: 'attest', challenge: id, claims: [await f.claim(verifierA, f.forgedOutput), await f.claim(verifierC, f.forgedOutput)] as unknown as JsonValue } }]),
+      await f.op(writer, 300n, [{ topic: '$builders', input: { action: 'fault', fn, challenges: [id] } }]),
+      await f.op(admin, 400n, [{ topic: '$builders', input: { action: 'fault', fn, challenges: [id], notes: 'replay engine bug #12' } }]),
+    ]
+    const kernel = f.kernel()
+    const r = await kernel.materialize(ops)
+    expect(r.outcomes.map(o => o.rejectionCode ?? o.outcome)).toEqual(['accepted', 'accepted', 'admin_required', 'accepted'])
+    expect(await kernel.query('$builders', { kind: 'distrusted' })).toEqual([]) // pardoned, nobody sanctioned instead
+    expect(await kernel.query('$builders', { kind: 'challenge', id })).toMatchObject({ status: 'faulted', fault: fn })
+    const faults = await kernel.query('$builders', { kind: 'faults' }) as Record<string, unknown>
+    expect(Object.keys(faults)).toEqual([fn])
+    // A trust client re-derives every derivation using the faulted fn, even under an authorized claim.
+    const fnOf = async (drvRef: string) => decodeDerivationNode((await f.cas.get(parseCasRef(drvRef)))!.bytes).fn
+    const verifier = new ClaimVerifier({ mode: 'trust', recompute: f.recompute, authorized: () => true, reverify: async drvRef => Object.hasOwn(faults, await fnOf(drvRef)) })
+    expect(await verifier.resolve(f.drv.ref, [truth])).toMatchObject({ source: 'recomputed', outputRef: f.honest })
+    expect(verifier.recomputations).toBe(1)
+    kernel.sandbox.dispose(); f.sandbox.dispose()
   })
 
   it('resolves deterministically across peers regardless of arrival order', async () => {
