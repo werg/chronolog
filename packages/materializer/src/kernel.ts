@@ -381,6 +381,8 @@ const ARCHIVE_PAGE_BYTES = 1024 * 1024
 
 /** Folded ops between fold checkpoints (TopicKernelOptions.fold.checkpoint). */
 const FOLD_CHECKPOINT = 1024
+/** Order-key filler of a fold checkpoint known only by its max timestamp: sorts after every op at that time. */
+const ORDER_KEY_MAX = new Uint8Array(32).fill(0xff)
 /**
  * Suffix snapshots are kept every `snapshotInterval` ops within this many ops of the tip; older
  * ones thin out exponentially (spacing doubles with each doubling of the distance), so a suffix of
@@ -449,6 +451,14 @@ export interface KernelMaterializeOptions {
    * set, and asks for the inputs of the ones a rewind to a fold checkpoint replays again.
    */
   readonly folded?: (opId: string) => KernelOperationInput | undefined
+  /**
+   * The caller cannot replay the ops of an adopted snapshot frontier (it does not hold them all):
+   * an op that may sort before that frontier and that the frontier does not cover is parked
+   * instead of throwing KERNEL_FRONTIER_REWIND. Parked ops are skipped (`skippedOpIds`) and
+   * reported as `history/<opId>` pending dependencies until history or a newer checkpoint lets the
+   * caller evaluate them exactly; every other op applies on top of the frontier as usual.
+   */
+  readonly parkBeforeFrontier?: boolean
 }
 
 export interface KernelMaterializeResult {
@@ -1022,6 +1032,8 @@ export class TopicKernel {
   #stateRoot: string
   #pendingDependencies = new Set<string>()
   #skippedOpIds = new Set<string>()
+  /** Ops parked by the last pass because they may sort before an adopted frontier (`parkBeforeFrontier`). */
+  #parked = new Set<string>()
   #snapshots = new Map<number, KernelSnapshot>()
   /** All $reducers module/package CAS hashes ever activated in the current replay window (prevents GC from dropping intermediate upgrades). */
   #historicalReducerRoots = new Set<string>()
@@ -1391,7 +1403,57 @@ export class TopicKernel {
   }
 
   get pendingDependencies(): readonly string[] {
-    return [...new Set([...this.#pendingDependencies, ...(!this.blindHostMode ? [...this.#missingBranchGroups.values()].map(hash => `cas/${hash}`) : [])])].sort()
+    return [...new Set([
+      ...this.#pendingDependencies,
+      ...[...this.#parked].map(opId => `history/${opId}`),
+      ...(!this.blindHostMode ? [...this.#missingBranchGroups.values()].map(hash => `cas/${hash}`) : []),
+    ])].sort()
+  }
+
+  /** Ops skipped by the last pass: suspended on a dependency, or parked before an adopted frontier. */
+  #skippedList(): string[] {
+    return this.#parked.size === 0 ? [...this.#skippedOpIds] : [...new Set([...this.#skippedOpIds, ...this.#parked])]
+  }
+
+  /** True when an adopted snapshot frontier (ops this kernel never evaluated) is part of its state. */
+  get hasAdoptedFrontier(): boolean {
+    return this.#frontierOrderLength > this.#archive.length
+  }
+
+  /** True when `held` holds every op of the frontier (adopted and folded), so a full replay is exact. */
+  frontierHeld(held: (opId: string) => boolean): boolean {
+    for (const opId of this.#frontierOpIds) if (!held(opId)) return false
+    return true
+  }
+
+  /**
+   * The adopted snapshot frontier itself (its state, without the ops folded or applied after it) as
+   * a cache `restoreSnapshotFrontier` takes: the base a rebuilt kernel re-applies later ops to when
+   * this replica cannot replay the frontier's history. Null without an adopted frontier, or when
+   * its state (fold checkpoint 0) is no longer available.
+   */
+  async adoptedFrontierCache(): Promise<KernelMaterializedCache | null> {
+    if (!this.hasAdoptedFrontier) return null
+    const cp = this.#checkpoints[0]
+    if (cp === undefined || cp.pos !== 0) return null
+    const snap = cp.snapshot ?? await this.#loadCheckpoint(cp)
+    if (snap === null) return null
+    const archived = new Set(this.#archive.map(o => o.opId))
+    return {
+      v: 5,
+      logId: this.logIdHex,
+      blindHostMode: this.blindHostMode,
+      topics: snap.topics,
+      executionState: { ...snap.executionState },
+      retainedRoots: [],
+      historyDigest: combineHistoryDigests(snap.historyDigests),
+      historyDigests: Object.fromEntries(snap.historyDigests),
+      stateRoot: snap.stateRoot,
+      frontierOpIds: [...this.#frontierOpIds].filter(opId => !archived.has(opId)),
+      frontierMaxTimestampMs: cp.maxTs,
+      orderOpIds: [],
+      outcomes: [],
+    }
   }
 
   revision(view: 'local' | 'final' = 'local', policyContextDigest = this.#policyContextDigest): KernelRevision {
@@ -1888,8 +1950,19 @@ export class TopicKernel {
     this.#adoptedMaxTimestampMs = maxTs
     this.#pendingDependencies.clear()
     this.#skippedOpIds.clear()
+    this.#parked.clear()
     this.#snapshots.clear()
     this.#snapshots.set(0, this.#captureSnapshot(0))
+    // The adopted frontier is fold checkpoint 0 (stored with the next durable commit), so a late
+    // op after it rewinds here once later ops are folded or the suffix base is not restored. It is
+    // known only by its max timestamp: the checkpoint's order key sorts after every op at that time.
+    this.#archive = []
+    this.#archiveGroups = []
+    this.#archivePages = []
+    this.#committedPages = []
+    this.#foldedLast = null
+    this.#checkpoints = [{ pos: 0, maxTs, snapshot: this.#captureSnapshot(0), hash: null, last: { authorTimestampMs: maxTs, author: ORDER_KEY_MAX, opId: ORDER_KEY_MAX } }]
+    this.#committedCheckpoints = []
     this.#cacheRestores++
     return true
   }
@@ -1899,7 +1972,7 @@ export class TopicKernel {
    * Rewinds only to the earliest snapshot before the first changed position (suffix replay).
    */
   async materialize(inputs: readonly KernelOperationInput[], options: KernelMaterializeOptions = {}): Promise<KernelMaterializeResult> {
-    return this.#exclusive(() => perfTimeAsync('kernel.materialize', () => this.#materializeNow(inputs, options.folded)))
+    return this.#exclusive(() => perfTimeAsync('kernel.materialize', () => this.#materializeNow(inputs, options.folded, options.parkBeforeFrontier === true)))
   }
 
   /**
@@ -1912,7 +1985,7 @@ export class TopicKernel {
     return run
   }
 
-  async #materializeNow(inputs: readonly KernelOperationInput[], heldFolded?: (opId: string) => KernelOperationInput | undefined): Promise<KernelMaterializeResult> {
+  async #materializeNow(inputs: readonly KernelOperationInput[], heldFolded?: (opId: string) => KernelOperationInput | undefined, park = false): Promise<KernelMaterializeResult> {
     if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
     // A pass that rewound into folded history failed mid-way: its live logs reach below the
     // frontier, so only a full replay by the caller is exact.
@@ -1921,6 +1994,8 @@ export class TopicKernel {
     const entries: SortedInputEntry<KernelOperationInput>[] = []
     const seenIds = new Set<string>()
     let archivedHeld = 0
+    this.#parked = new Set()
+    const parkAtOrBefore = park && this.hasAdoptedFrontier ? this.#adoptedMaxTimestampMs : -1n
     for (const item of inputs) {
       const meta = metaOf(item)
       if (this.blindHostMode && this.genesis.privateLog && operationOrderOf(item).visibility !== 'public') continue
@@ -1944,10 +2019,11 @@ export class TopicKernel {
           if (!(error instanceof ExecutionMissingDependencyError)) throw error
           this.#pendingDependencies = new Set([`cas/${error.hash}`])
           this.#skippedOpIds = new Set([opIdHex])
-          return { revision: this.revision('local'), outcomes: this.#outcomes, replayedFrom: this.#outcomes.length, pendingDependencies: this.pendingDependencies, skippedOpIds: [...this.#skippedOpIds] }
+          return { revision: this.revision('local'), outcomes: this.#outcomes, replayedFrom: this.#outcomes.length, pendingDependencies: this.pendingDependencies, skippedOpIds: this.#skippedList() }
         }
       }
       if (covered) continue
+      if (operationOrderOf(item).authorTimestampMs <= parkAtOrBefore) { this.#parked.add(opIdHex); continue }
       entries.push({ id: opIdHex, item })
     }
     // A folded op left the eligible set (e.g. history admission now excludes it): rewind to a
@@ -1992,7 +2068,7 @@ export class TopicKernel {
         replayedFrom: this.#outcomes.length,
         ...(folded > 0 ? { folded } : {}),
         pendingDependencies: this.pendingDependencies,
-        skippedOpIds: [...this.#skippedOpIds],
+        skippedOpIds: this.#skippedList(),
       }
     }
     // A previous run that stopped at a missing dependency simply left #order shorter; the divergence
@@ -2187,7 +2263,7 @@ export class TopicKernel {
       ...(folded > 0 ? { folded } : {}),
       ...(unfold !== null ? { unfolded: unfold.moved } : {}),
       pendingDependencies: this.pendingDependencies,
-      skippedOpIds: [...this.#skippedOpIds],
+      skippedOpIds: this.#skippedList(),
       ...(this.#stuck === null ? {} : { stuck: this.#stuck }),
     }
   }

@@ -75,7 +75,7 @@ import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, Session
 import { SessionContent } from './session-content.js'
 import { DerivationTrust, type VerificationMode } from './derivation-trust.js'
 import { PENDING_SNAPSHOT_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection } from './snapshot.js'
-import { ControlSnapshots, PENDING_CONTROL_SNAPSHOT_KEY, type ControlSnapshotState } from './control-snapshot.js'
+import { CONTROL_CACHE_KEY, ControlSnapshots, PENDING_CONTROL_SNAPSHOT_KEY, type ControlSnapshotState } from './control-snapshot.js'
 import { readStoreKeysOrEntries, StoreChangeFeed, syncStoreChanges, type StoredItem } from './store-sync.js'
 import { ReplicaKernels } from './replica-kernels.js'
 import { createSessionSignals, onPageHidden } from './lifetime.js'
@@ -277,6 +277,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   #connectionRevision = 0
   #materializationError: string | null = null
   #lastLocalRevision: MaterializedRevision
+  /** The main kernel last found parking ops before its adopted frontier, and the fact count then (skip the rewind probe until facts change). */
+  #parkFor: TopicKernel | null = null
+  #parkFacts = -1
   #lastFinalRevision: MaterializedRevision | null = null
   /** Signal rules resolved per author, valid for one stateRoot and at most SIGNAL_POLICY_CACHE_MS (member expiry). */
   #cachedSignalPolicy: { stateRoot: string; byAuthor: Map<string, { readonly atMs: number; readonly rules: readonly AuthorSignalRule[] }> } | null = null
@@ -472,6 +475,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       newKernel: opts => this.#kernels.newKernel(opts),
       upgradeKernelForSqlite: reducers => this.#kernels.upgradeForSqlite(reducers as JsonValue | undefined),
       controlKernel: () => this.#kernels.control,
+      onVerifiedAdoption: (cache, publicRoots) => this.#controlSnapshots.adoptVerifiedState(cache, publicRoots),
       onRejected: () => { this.#emitBasisChange(); this.#emitStatus() },
       admission: () => this.#admission.decision,
       defaultKey: epoch => this.#keyGroups.groupKey(DEFAULT_KEY_GROUP, epoch),
@@ -490,6 +494,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       cas,
       store: this.#store,
       pendingBundleKey: `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`,
+      cacheKey: `${this.#prefix}/${CONTROL_CACHE_KEY}`,
       invalidateLocalCache: () => this.#snapshots.invalidateLocalCache(),
       kernels: this.#kernels,
       content: this.#casApi,
@@ -497,7 +502,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       derivations: this.derivations,
     })
     if (options.materializedSnapshot !== undefined) this.#snapshots.stageBytes(options.materializedSnapshot)
-    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`])
+    this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`, `${this.#prefix}/${CONTROL_CACHE_KEY}`])
 
     this.branches = new SessionBranches({
       logId: this.logId,
@@ -1032,6 +1037,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (rest === 'materialized-cache') { await this.#snapshots.hydrateLocalCache(entry.value); return false }
     if (rest === PENDING_SNAPSHOT_KEY) { this.#snapshots.restagePendingBundle(entry.value); return false }
     if (rest === PENDING_CONTROL_SNAPSHOT_KEY) { this.#controlSnapshots.restagePendingBundle(entry.value); return false }
+    if (rest === CONTROL_CACHE_KEY) { await this.#controlSnapshots.hydrateOwn(entry.value); return false }
     if (this.#admission.hydrate(rest, entry.value)) return this.#admission.pinnedFrontier !== null
     return this.#facts.ingestStoreEntry(rest, entry.value, source)
   }
@@ -1132,6 +1138,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     // cache persisted next finds every suffix op under its own key on the next open.
     await this.#facts.storeUnpacked()
     await this.#snapshots.persistLocal(this.#lastLocalRevision.digest)
+    await this.#controlSnapshots.persistOwn().catch(() => undefined)
     await this.#packFolded()
     await this.#autoCollect()
   }
@@ -1561,8 +1568,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         eligibleLocal = [...allByOpId].filter(([opId]) => !decision.excludedOpIds.has(opId)).map(([, input]) => input)
       }
 
+      const held = (opId: string): boolean => this.#facts.holdsOp(opId)
       if (await this.#kernels.ensureSqlite(control.topic('$reducers'), control.topic('$mounts')) && this.#kernels.sqliteDriver !== undefined) {
-        this.#kernels.replace(this.#kernels.newKernel())
+        await this.#kernels.rebuildMain(held)
       }
       // Snapshot bundles (host-cached, peer-supplied, checkpoint) and the sealed local cache.
       await this.#snapshots.beforeMaterialize(allByOpId, eligibleLocal)
@@ -1580,26 +1588,51 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       const folded = lastPacked === null || !packedFolded ? undefined : { folded: (opId: string) => this.#facts.packedInput(opId) }
 
       let localResult: Awaited<ReturnType<TopicKernel['materialize']>>
+      const rewind = (error: unknown): boolean => error instanceof Error && error.message === 'KERNEL_FRONTIER_REWIND'
+      // Parking: the kernel rests on an adopted snapshot frontier whose history this replica does
+      // not hold, so ops that may sort before it wait as `history/<opId>` dependencies.
+      let park = this.#parkFor === this.#kernel && this.#parkFacts === this.#facts.publicOpCount + this.#facts.envelopeCount
+      const parkOptions = (): { readonly parkBeforeFrontier?: true } => (park ? { parkBeforeFrontier: true } : {})
       try {
-        localResult = await this.#kernel.materialize(eligibleLocal, folded)
+        localResult = await this.#kernel.materialize(eligibleLocal, { ...folded, ...parkOptions() })
       } catch (error) {
-        if (!(error instanceof Error) || error.message !== 'KERNEL_FRONTIER_REWIND') throw error
-        // An op sorts before state folded into a snapshot frontier: drop the frontier and replay
-        // every op this replica holds (deterministic order wins over bootstrap speed).
-        this.#kernels.replace(this.#kernels.newKernel())
-        everyOp()
-        localResult = await this.#kernel.materialize(eligibleLocal)
+        if (!rewind(error)) throw error
+        if (this.#kernel.hasAdoptedFrontier && !this.#kernel.frontierHeld(held)) {
+          // An op sorts before an adopted snapshot frontier this replica cannot replay: keep the
+          // frontier (the trusted checkpoint) and park the op until history or a newer checkpoint
+          // arrives, instead of rebuilding from genesis plus the few ops held.
+          park = true
+          try {
+            localResult = await this.#kernel.materialize(eligibleLocal, { ...folded, parkBeforeFrontier: true })
+          } catch (again) {
+            if (!rewind(again)) throw again
+            await this.#kernels.rebuildMain(held)
+            everyOp()
+            localResult = await this.#kernel.materialize(eligibleLocal, { parkBeforeFrontier: true })
+          }
+        } else {
+          // An op sorts before state folded into a snapshot frontier: drop the frontier and replay
+          // every op this replica holds (deterministic order wins over bootstrap speed).
+          park = false
+          this.#kernels.replace(this.#kernels.newKernel())
+          everyOp()
+          localResult = await this.#kernel.materialize(eligibleLocal)
+        }
       }
       const foldedNow = this.#kernel.frontierOrderLength > 0 ? folded : undefined
-      if (localResult.pendingDependencies.length > 0 && this.#casApi.hasMirrors) {
-        if (await this.#casApi.pullMissingFromMirrors(this.missingCasDependencies()) > 0) localResult = await this.#kernel.materialize(eligibleLocal, foldedNow)
+      if (localResult.pendingDependencies.some(dep => !dep.startsWith('history/')) && this.#casApi.hasMirrors) {
+        if (await this.#casApi.pullMissingFromMirrors(this.missingCasDependencies()) > 0) localResult = await this.#kernel.materialize(eligibleLocal, { ...foldedNow, ...parkOptions() })
       }
       if (await this.#kernels.needsRebuild(this.#kernel.topic('$reducers'))) {
-        const nextKernel = this.#kernels.newKernel()
+        // Rebuild with the SQLite driver: from the adopted frontier when its history is not held.
+        const rebuilt = await this.#kernels.rebuiltMain(held)
         everyOp()
-        localResult = await nextKernel.materialize(eligibleLocal)
-        this.#kernels.replace(nextKernel)
+        localResult = await rebuilt.kernel.materialize(eligibleLocal, rebuilt.resumed ? { parkBeforeFrontier: true } : {})
+        this.#kernels.replace(rebuilt.kernel, { keepFrontier: rebuilt.resumed })
+        park = rebuilt.resumed
       }
+      this.#parkFor = park && localResult.skippedOpIds.length > 0 ? this.#kernel : null
+      this.#parkFacts = this.#facts.publicOpCount + this.#facts.envelopeCount
       // While a snapshot is provisional, roles come from this replica's own control replay.
       await this.#roster.refresh(this.#controlView())
       // Keys of private groups live in encrypted registry topics, so they open only after the main
@@ -1609,7 +1642,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
       // Debounce local cache persistence (off the critical write path; flushed on close).
       if (
-        localResult.pendingDependencies.length === 0 &&
+        localResult.pendingDependencies.every(dep => dep.startsWith('history/')) &&
         (eligibleLocal.length > 0 || this.#kernel.frontierOrderLength > 0) &&
         localResult.revision.digest !== this.#snapshots.lastPersistedDigest
       ) {
@@ -2008,7 +2041,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       const pf = this.#admission.pinnedFrontier
       if (pf === null) return 0
       const kernel = this.#kernels.control ?? this.#kernel
-      const eligible = pf.includedOpIds.filter(opId => kernel.hasFrontierOp(opId))
+      // Only ops the PERSISTED frontier covers: a frontier that exists only in memory would be
+      // rebuilt on the next open from held ops, and a compacted op would be gone from it.
+      const persisted = (opId: string): boolean => this.#kernels.control !== null
+        ? this.#controlSnapshots.persistedCovers(opId)
+        : this.#snapshots.persistedFrontierHas(opId)
+      const eligible = pf.includedOpIds.filter(opId => kernel.hasFrontierOp(opId) && persisted(opId))
       if (eligible.length === 0) return 0
       return this.#facts.compactPublicOps(eligible)
     })

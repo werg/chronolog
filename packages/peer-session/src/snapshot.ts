@@ -29,7 +29,7 @@ import {
   type SigningIdentity,
 } from '@chronolog/authority'
 import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
-import type { ComputationResult, SignedClaim } from '@chronolog/protocol'
+import type { ComputationResult } from '@chronolog/protocol'
 import type { DerivationTrust } from './derivation-trust.js'
 import { parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { standardModuleHashes } from './standard-modules.js'
@@ -74,6 +74,11 @@ export interface SessionSnapshotsOptions {
   readonly upgradeKernelForSqlite: (reducers: unknown) => Promise<void>
   /** Private full replica: the blind kernel folding every public op this replica verified. */
   readonly controlKernel: () => TopicKernel | null
+  /**
+   * A state bundle was adopted as verified: a private full replica restores its control kernel
+   * from the bundle's public partition (`ControlSnapshots.adoptVerifiedState`).
+   */
+  readonly onVerifiedAdoption?: (cache: KernelMaterializedCache, publicRoots: SnapshotBundleHeader['partitions'][string] | undefined) => Promise<boolean>
   /** A forged bundle was detected and discarded. */
   readonly onRejected: (rejection: SnapshotRejection) => void
   readonly admission: () => AdmissionDecision
@@ -119,8 +124,6 @@ interface Provisional {
   readonly opIds: readonly string[]
   /** Envelope digests the bundle's header covers (private logs; empty without a header). */
   readonly envelopeDigests: readonly string[]
-  /** The sealer's derivation claim, when the bundle carried one. */
-  readonly claim: SignedClaim | null
 }
 
 /** A provisional (or trusted, when audited) frontier ready to be verified, with its covered ops. */
@@ -146,13 +149,6 @@ export interface SnapshotRejection {
   readonly reason: 'replay_mismatch'
   /** Whether the bundle had been trusted without replay (`administrators`) and was caught by an audit. */
   readonly trusted: boolean
-  /**
-   * The sealer's signed `state` / `control` claim, when the bundle carried a derivation: evidence
-   * for a `$builders` challenge (`createDerivationChallenge(claim, recomputedOutput, me)`, where
-   * `recomputedOutput` is `evaluateDerivation(claim.payload.drvRef)`), so the log can sanction the
-   * sealer for everyone.
-   */
-  readonly claim?: SignedClaim
 }
 
 const rejectionKey = (sealer: string, stateRoot: string, historyDigest: string): string => `${sealer}\0${stateRoot}\0${historyDigest}`
@@ -220,6 +216,8 @@ export class SessionSnapshots {
   #rejected = 0
   #cacheHits = 0
   #lastPersistedDigest = ''
+  /** Frontier op ids of the persisted local cache: ops a reopen never needs again. */
+  #persistedFrontier: ReadonlySet<string> = new Set()
   #replayBase: { readonly computation: ComputationResult; readonly verification: ReplayCheckpointBase['verification'] | null } | null = null
   /** State at the latest verified checkpoint (computed once per checkpoint, for export). */
   #attested: { readonly key: string; readonly cache: KernelMaterializedCache; readonly roots: ReadonlySet<string>; readonly partitions: SnapshotBundleHeader['partitions']; readonly derivation: ComputationResult } | null = null
@@ -242,6 +240,8 @@ export class SessionSnapshots {
   get rejections(): readonly SnapshotRejection[] { return this.#rejections }
   get cacheHits(): number { return this.#cacheHits }
   get lastPersistedDigest(): string { return this.#lastPersistedDigest }
+  /** True when the persisted local cache's frontier covers `opId` (a reopen restores it without the op). */
+  persistedFrontierHas(opId: string): boolean { return this.#persistedFrontier.has(opId) }
   /** Audit provenance is retained even while its state is provisional. */
   get replayBase(): ComputationResult | null { return this.#replayBase?.computation ?? null }
   /** Only an established trust decision may seed another computation or signature. */
@@ -407,10 +407,12 @@ export class SessionSnapshots {
       frontierMaxTimestampMs: BigInt(cache.frontierMaxTimestampMs ?? 0n),
       opIds: header?.ops.ids ?? opIds,
       envelopeDigests: header?.envelopes.ids ?? [],
-      claim: header?.claim ?? null,
     }
     this.#provisional = trust === 'provisional' ? frontier : null
     this.#trusted = trust === 'trusted' ? frontier : null
+    // A verified frontier is this replica's own control state too: its public partition replaces
+    // a control replay that would otherwise start from genesis with none of the covered ops.
+    if (trust === 'verified') await this.#o.onVerifiedAdoption?.(cache, header?.partitions.public)
     // Reopening must recheck the original seal and policy, never an unconditional own cache.
     if (trust !== 'verified') await this.invalidateLocalCache()
     this.#storedBundle.save(trust !== 'verified' && options.bytes !== undefined ? options.bytes : null)
@@ -584,7 +586,6 @@ export class SessionSnapshots {
       frontier: { opCount: pending.opIds.length, maxTimestampMs: pending.frontierMaxTimestampMs.toString(), stateRoot: pending.stateRoot, historyDigest: pending.historyDigest },
       reason: 'replay_mismatch',
       trusted,
-      ...(pending.claim === null ? {} : { claim: pending.claim }),
     })
   }
 
@@ -603,7 +604,9 @@ export class SessionSnapshots {
     const kernel = this.#o.kernel()
     if (
       this.#provisional !== null || this.#trusted !== null || this.#o.controlProvisional() || this.#o.controlTrusted() ||
-      kernel.pendingDependencies.length > 0 ||
+      // Ops parked before an adopted frontier (`history/<opId>`) stay parked after a reopen: the
+      // frontier must survive it, so they do not block the device's own cache.
+      kernel.pendingDependencies.some(dep => !dep.startsWith('history/')) ||
       (kernel.materializedOutcomes.length === 0 && kernel.frontierOrderLength === 0) ||
       revisionDigest === this.#lastPersistedDigest
     ) {
@@ -631,6 +634,7 @@ export class SessionSnapshots {
       ], { durability: 'relaxed' })
       this.#o.facts.trust(cache.orderOpIds)
       this.#lastPersistedDigest = revisionDigest
+      this.#persistedFrontier = new Set(cache.frontierOpIds)
     } catch { /* best-effort cache persistence */ }
   }
 

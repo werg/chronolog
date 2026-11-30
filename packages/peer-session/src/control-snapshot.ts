@@ -29,8 +29,8 @@
  * is not covered drops the frontier and the replica replays every op it holds.
  */
 import type { SigningIdentity } from '@chronolog/authority'
-import { combineHistoryDigests, computeStateRoot, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
-import { isControlTopic, type ComputationResult, type SignedClaim } from '@chronolog/protocol'
+import { combineHistoryDigests, computePartitionRoots, computeStateRoot, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
+import { isControlTopic, type ComputationResult } from '@chronolog/protocol'
 import type { DerivationTrust } from './derivation-trust.js'
 import { parseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { StoredSnapshotBundle } from './snapshot-bundle-store.js'
@@ -46,6 +46,8 @@ export interface ControlSnapshotsOptions {
   readonly cas: ContentAddressedStore
   readonly store: BytesStore
   readonly pendingBundleKey: string
+  /** Store key of this device's own control frontier, persisted with the local cache (`CONTROL_CACHE_KEY`). */
+  readonly cacheKey: string
   readonly invalidateLocalCache: () => Promise<void>
   readonly kernels: ReplicaKernels
   readonly content: SessionContent
@@ -58,6 +60,8 @@ export interface ControlSnapshotsOptions {
 }
 
 export const PENDING_CONTROL_SNAPSHOT_KEY = 'pending-control-snapshot'
+/** This device's own control frontier (a control bundle it sealed), restored on open. */
+export const CONTROL_CACHE_KEY = 'control-cache'
 
 interface Frontier {
   readonly sealer: string
@@ -66,8 +70,6 @@ interface Frontier {
   readonly historyDigest: string
   readonly frontierMaxTimestampMs: bigint
   readonly opIds: readonly string[]
-  /** The sealer's derivation claim, when the bundle carried one. */
-  readonly claim: SignedClaim | null
 }
 
 /** A provisional or trusted control frontier ready to be replayed, with its covered public ops. */
@@ -103,6 +105,9 @@ export class ControlSnapshots {
   #replayBase: { readonly computation: ComputationResult; readonly verification: ReplayCheckpointBase['verification'] | null } | null = null
   readonly #storedBundle: StoredSnapshotBundle
   #pendingBundle: Uint8Array | null = null
+  /** Op ids the persisted own control frontier covers (what compaction may drop). */
+  #persistedCover: ReadonlySet<string> = new Set()
+  #persistedRoot = ''
 
   constructor(options: ControlSnapshotsOptions) {
     this.#o = options
@@ -162,6 +167,100 @@ export class ControlSnapshots {
     this.#trusted = null
     this.#invalidateComputation()
     this.#storedBundle.save(null)
+    void this.dropOwn().catch(() => undefined)
+  }
+
+  /** True when the persisted own control frontier covers `opId` (a compacted public op can be dropped). */
+  persistedCovers(opId: string): boolean { return this.#persistedCover.has(opId) }
+
+  /**
+   * Persist the control kernel's state as this device's own control frontier (every public op it
+   * folded becomes frontier), next to the local cache. A replica booted from a checkpoint holds
+   * no history to rebuild it from, so on open the control kernel restores it instead of replaying
+   * the held public ops from genesis. Only own verified control state is persisted: never while a
+   * control bundle is provisional or trusted, or a dependency other than parked history is open.
+   */
+  async persistOwn(): Promise<void> {
+    const control = this.#o.kernels.control
+    if (control === null || this.#provisional !== null || this.#trusted !== null) return
+    if (control.pendingDependencies.some(dep => !dep.startsWith('history/'))) return
+    if (control.materializedOutcomes.length + control.frontierOrderLength === 0) return
+    const root = control.revision('local').digest
+    if (root === this.#persistedRoot) return
+    await control.commitExecutionState()
+    const cache = control.exportMaterializedCache({ suffix: false })
+    const bytes = await encodeSnapshotBundle({
+      logId: this.#o.logId,
+      scope: 'control',
+      cache,
+      casNodes: [],
+      partitions: control.partitionRoots(),
+      envelopes: snapshotCoverage([]),
+      evidence: [],
+      sealer: this.#o.identity,
+    })
+    await this.#o.store.put(this.#o.cacheKey, bytes, { durability: 'relaxed' })
+    this.#persistedCover = new Set(cache.frontierOpIds)
+    this.#persistedRoot = root
+  }
+
+  /** Forget the persisted own control frontier (its state no longer stands). */
+  async dropOwn(): Promise<void> {
+    this.#persistedCover = new Set()
+    this.#persistedRoot = ''
+    if (this.#o.store.delete !== undefined) await this.#o.store.delete(this.#o.cacheKey, { durability: 'relaxed' })
+    else await this.#o.store.put(this.#o.cacheKey, new Uint8Array(0), { durability: 'relaxed' })
+  }
+
+  /** Restore the control kernel from this device's own persisted control frontier (on open). */
+  async hydrateOwn(bytes: Uint8Array): Promise<void> {
+    const control = this.#o.kernels.control
+    if (control === null || bytes.length === 0) return
+    if (control.frontierOrderLength > 0 || control.materializedOutcomes.length > 0) return
+    const opened = await openSnapshotBundle(bytes, this.#o.logId, true, () => undefined, { ownStore: true })
+    if (opened === null || opened.header.scope !== 'control' || opened.header.sealer !== this.#o.identity.publicKey) return
+    if (!await control.restoreSnapshotFrontier(opened.cache)) return
+    this.#persistedCover = new Set(opened.cache.frontierOpIds)
+    this.#persistedRoot = control.revision('local').digest
+  }
+
+  /**
+   * Restore the control kernel from the public partition of a state bundle this replica adopted
+   * as verified (sealed here, or attested by evidence its own policy verifies), so a private-log
+   * replica booted from a checkpoint decides roles, keys and admission from that state, not from
+   * genesis plus the few public ops it holds. Provisional and administrator-trusted bundles never
+   * reach the control kernel. False when the public partition cannot be restored.
+   */
+  async adoptVerifiedState(cache: KernelMaterializedCache, publicRoots: { readonly stateRoot: string | null; readonly historyDigest: string | null } | undefined): Promise<boolean> {
+    const control = this.#o.kernels.control
+    if (control === null || this.#provisional !== null || this.#trusted !== null) return false
+    const topics = Object.fromEntries(Object.entries(cache.topics).filter(([t]) => isControlTopic(t)))
+    const executionState = cache.executionState.public === undefined ? {} : { public: cache.executionState.public }
+    const historyDigests = cache.historyDigests.public === undefined ? {} : { public: cache.historyDigests.public }
+    // The public partition of the bundle must be exactly the one its header commits to.
+    if (publicRoots !== undefined && publicRoots.stateRoot !== null && computePartitionRoots(topics, true, executionState).public !== publicRoots.stateRoot) return false
+    const stateRoot = computeStateRoot(topics, true, executionState)
+    let maxTs = BigInt(cache.frontierMaxTimestampMs ?? 0n)
+    for (const o of cache.outcomes) if (o.authorTimestampMs > maxTs) maxTs = o.authorTimestampMs
+    const next = this.#o.kernels.newKernel({ blind: true })
+    const restored = await next.restoreSnapshotFrontier({
+      v: cache.v,
+      logId: cache.logId,
+      blindHostMode: true,
+      topics,
+      executionState,
+      historyDigests,
+      historyDigest: combineHistoryDigests(historyDigests),
+      stateRoot,
+      frontierOpIds: [...cache.frontierOpIds, ...cache.orderOpIds],
+      frontierMaxTimestampMs: maxTs,
+      orderOpIds: [],
+      outcomes: [],
+      retainedRoots: [],
+    })
+    if (!restored) { next.dispose(); return false }
+    this.#o.kernels.replaceControl(next)
+    return true
   }
 
   /**
@@ -260,7 +359,6 @@ export class ControlSnapshots {
       historyDigest: cache.historyDigest,
       frontierMaxTimestampMs: BigInt(cache.frontierMaxTimestampMs ?? 0n),
       opIds: header.ops.ids,
-      claim: header.claim,
     }
     if (mode === 'none' && !sealedHere) {
       kernels.replace(kernels.newKernel())
@@ -399,7 +497,6 @@ export class ControlSnapshots {
         },
         reason: 'replay_mismatch',
         trusted: audit,
-        ...(job.pending.claim === null ? {} : { claim: job.pending.claim }),
       })
     }
     return true
