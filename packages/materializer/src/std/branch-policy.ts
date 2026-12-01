@@ -173,6 +173,10 @@ function branchResolveForPrincipal(ctx, cur, rawPrincipal, availableBranches) {
       }
     }
   }
+  if (branchOwn(branches, defaultBranch)) {
+    const defRead = branchReadAllowed(ctx, branches, defaultBranch, p);
+    if (!defRead.allowed) return { branch: null, defaultBranch, personalized: false, readable };
+  }
   return { branch: defaultBranch, defaultBranch, personalized: false, readable };
 }
 `
@@ -287,7 +291,7 @@ export function resolveBranchForPrincipal(
   state: BranchStateLike,
   principal: BranchReadPrincipal,
   options: { readonly members?: readonly BranchAdmissionMemberLike[]; readonly availableBranches?: ReadonlySet<string> | readonly string[] } = {},
-): { readonly branch: string; readonly defaultBranch: string; readonly personalized: boolean; readonly readable: readonly string[] } {
+): { readonly branch: string | null; readonly defaultBranch: string; readonly personalized: boolean; readonly readable: readonly string[] } {
   const defaultBranch = state.defaultBranch || 'main'
   const members = options.members ?? []
   const avail = options.availableBranches
@@ -327,6 +331,11 @@ export function resolveBranchForPrincipal(
         const personal = tryBranch(name)
         if (personal) return { branch: personal, defaultBranch, personalized: personal !== defaultBranch, readable }
       }
+    }
+  }
+  if (Object.hasOwn(state.branches, defaultBranch) && state.branches[defaultBranch]) {
+    if (!evaluateBranchRead(state, defaultBranch, principal, members).allowed) {
+      return { branch: null, defaultBranch, personalized: false, readable }
     }
   }
   return { branch: defaultBranch, defaultBranch, personalized: false, readable }

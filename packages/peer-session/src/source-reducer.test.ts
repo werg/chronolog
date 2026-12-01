@@ -347,4 +347,22 @@ describe('chronolog/source (SQL repository)', () => {
     const commits = await query(admin, { kind: 'commits', shas: [base.sha] }) as { commits: Array<{ treeRef: Record<string, unknown> }> }
     expect(commits.commits[0]?.treeRef).toEqual(groupRef)
   })
+
+  it('resolveBranch returns null (never the forbidden defaultBranch) when defaultBranch is restricted and denied', async () => {
+    const { admin } = await repo()
+    const cfg = await (await admin.submit({
+      operationId: 'restrict-main',
+      authorTimestampMs: 1_000n,
+      visibility: 'public',
+      updates: [{
+        topic: '$publications',
+        input: { action: 'configureBranch', branch: 'main', policy: { kind: 'shared', read: { mode: 'restricted', accounts: ['acct-owner'], hidden: true } } },
+      }],
+    })).materialized()
+    expect(cfg.outcome).toBe('accepted')
+    const denied = (await admin.query('$publications', { kind: 'resolveBranch', principal: { accountId: 'acct-other' } })).value
+    expect(denied).toEqual({ branch: null, defaultBranch: 'main', personalized: false, readable: [] })
+    const allowed = (await admin.query('$publications', { kind: 'resolveBranch', principal: { accountId: 'acct-owner' } })).value
+    expect(allowed).toEqual({ branch: 'main', defaultBranch: 'main', personalized: false, readable: ['main'] })
+  })
 })

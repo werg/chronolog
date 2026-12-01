@@ -105,4 +105,60 @@ describe('key groups by policy', () => {
       await Promise.all([sA.close(), sW.close(), sR.close()])
     }
   })
+
+  it('from-join policy groups rotate unlinked on admission and reconcile so newcomers never decrypt pre-join entries', async () => {
+    const [admin, writer1, writer2] = await Promise.all([0, 1, 2].map(() => openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
+    const created = await createLogGenesis({
+      creator: { publicKey: admin!.identity.publicKey, wrapKey: admin!.wrapKey.publicKey, reader: true, writer: true, administrator: true, publisher: true },
+      privateLog: true,
+    })
+    const epochKeys = new Map([[0, created.epoch0Key!]])
+    const open = (d: typeof admin) => createApplicationSession({ device: d!, genesis: created.genesisBytes, casNodes: created.casNodes, ...(d === admin ? { epochKeys } : {}) })
+    const [sA, sW1, sW2] = await Promise.all([open(admin), open(writer1), open(writer2)])
+    try {
+      const journal = await sA.groups.create({
+        members: [],
+        topics: { journal: { module: 'chronolog/crdt', export: 'lwwMap' } },
+        policy: { history: 'from-join' },
+        memberPolicy: { label: 'journal', members: ['role:writer'] },
+      })
+      expect((await journal.operation.materialized()).outcome).toBe('accepted')
+      const G = journal.groupId
+
+      // Pre-join entry under epoch 0.
+      expect((await (await sA.command('journal:set', { key: 'pre', value: 'before-join-secret' })).materialized()).outcome).toBe('accepted')
+      expect((await sA.query('journal')).value).toEqual({ pre: 'before-join-secret' })
+
+      // Path 1: Admin admits writer1 -> rotates G to unlinked epoch 1 and re-anchors metadata.
+      await (await sA.admitMember({ publicKey: writer1!.identity.publicKey, wrapKey: writer1!.wrapKey.publicKey, reader: true, writer: true })).materialized()
+      expect(sA.groups.currentEpoch(G)).toBe(1)
+      expect((await (await sA.command('journal:set', { key: 'post1', value: 'after-w1' })).materialized()).outcome).toBe('accepted')
+
+      await sW1.mergeFacts(await sA.exportFacts())
+      expect(sW1.groups.hasKey(G, 0)).toBe(false)
+      expect(sW1.groups.hasKey(G, 1)).toBe(true)
+      expect((await sW1.query('journal')).value).toEqual({ post1: 'after-w1' })
+      expect(sW1.groups.policy(G)).toMatchObject({ label: 'journal', members: ['role:writer'] })
+
+      // Path 2: Non-admin admits writer2 (or writer2 gets promoted later) -> reconcile rotates G to unlinked epoch 2.
+      await (await sA.admitMember({ publicKey: writer2!.identity.publicKey, wrapKey: writer2!.wrapKey.publicKey, reader: true, writer: false })).materialized()
+      await (await sA.submit({
+        visibility: 'public',
+        awaitMaterialized: true,
+        updates: [{ topic: '$admission', input: { action: 'setMember', member: { publicKey: writer2!.identity.publicKey, wrapKey: writer2!.wrapKey.publicKey, reader: true, writer: true, administrator: false, publisher: false } } }],
+      })).materialized()
+      const rec = await sA.groups.reconcile({ groups: [G] })
+      expect(rec).toEqual({ granted: 1, rotated: [G] })
+      expect(sA.groups.currentEpoch(G)).toBe(2)
+      expect((await (await sA.command('journal:set', { key: 'post2', value: 'after-w2' })).materialized()).outcome).toBe('accepted')
+
+      await sW2.mergeFacts(await sA.exportFacts())
+      expect(sW2.groups.hasKey(G, 0)).toBe(false)
+      expect(sW2.groups.hasKey(G, 1)).toBe(false)
+      expect(sW2.groups.hasKey(G, 2)).toBe(true)
+      expect((await sW2.query('journal')).value).toEqual({ post2: 'after-w2' })
+    } finally {
+      await Promise.all([sA.close(), sW1.close(), sW2.close()])
+    }
+  })
 })

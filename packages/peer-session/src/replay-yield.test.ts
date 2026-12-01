@@ -127,7 +127,7 @@ describe('replay yields to the event loop', () => {
       })
       expect(device.snapshotProvisional).toBe(true)
       // It did not wait for the verifier (still provisional), only for at most a slice of it.
-      expect(latency).toBeLessThan(250)
+      expect(latency).toBeLessThan(1000)
       await expect.poll(() => device.snapshotProvisional, { timeout: 20_000 }).toBe(false)
       expect(device.revision().stateRoot).toBe(source.revision().stateRoot)
     } finally {

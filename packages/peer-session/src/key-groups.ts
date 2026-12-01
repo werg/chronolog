@@ -549,9 +549,26 @@ export class KeyGroups {
       )) { this.#rewrapCurrent.set(pending, checkSig); continue }
       // A host or peer stored it: it cannot be recalled, so a new envelope would hide nothing. One
       // sealed under a key that lost a concurrent rotation is rewrapped (readers cannot open it).
-      if (this.#o.facts.isDelivered(pending.currentEnvelopeDigest) && this.#onLogCommitment(group, pending.currentEpoch, kernel) === pending.currentCommitment) {
-        settled.push(opId)
-        continue
+      // Likewise, never rewrap a valid op across an unlinked (`history: 'from-join'`) chain break,
+      // or pre-join data would be retroactively exposed to post-join newcomers.
+      const validOnLog = this.#onLogCommitment(group, pending.currentEpoch, kernel) === pending.currentCommitment
+      if (validOnLog) {
+        if (this.#o.facts.isDelivered(pending.currentEnvelopeDigest)) {
+          settled.push(opId)
+          continue
+        }
+        const gState = this.keyGroupState(group, KEYS_REGISTRY, kernel)
+        if (gState !== undefined) {
+          let crossesUnlinked = false
+          for (let ep = pending.currentEpoch + 1; ep <= newestEpoch; ep++) {
+            const entry = gState.epochs[String(ep)]
+            if (entry !== undefined && entry.prev === undefined) { crossesUnlinked = true; break }
+          }
+          if (crossesUnlinked) {
+            settled.push(opId)
+            continue
+          }
+        }
       }
       const env = await this.encryptOperationEnvelope({
         epochKey: newestKey,
@@ -1311,22 +1328,71 @@ export class KeyGroups {
   }
 
   /**
-   * `grantGroupBoxes` companions of an admission: the current epoch of every held group whose
-   * policy selects the newcomer (flat epochs; a tree group is healed by `reconcilePolicies`).
-   * The admitter is the newcomer's `admittedBy`, so `chronolog/groups` accepts the grants in the
-   * same operation as `$admission.setMember`.
+   * Re-write a group's encrypted reducer bindings and member policy under its current epoch so a
+   * newcomer joining at an unlinked (`history: 'from-join'`) epoch can resolve topics and read the
+   * policy without decrypting pre-join epochs.
    */
-  async policyGrantUpdates(target: PolicyMember & GroupMemberKeys): Promise<TopicUpdate[]> {
+  async reanchorGroupMetadata(group: string, operationId?: string): Promise<void> {
+    if (!this.#o.privateLog || this.#o.blindHostMode || !this.#o.isAdministrator(this.#self)) return
+    const raw = this.#o.kernel().topic(privateReducersTopic(group))
+    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+      const rec = raw as { readonly imports?: Record<string, JsonValue>; readonly topics?: Record<string, JsonValue> }
+      const imports = rec.imports && typeof rec.imports === 'object' ? rec.imports : {}
+      const topics = rec.topics && typeof rec.topics === 'object' ? rec.topics : {}
+      if (Object.keys(imports).length > 0 || Object.keys(topics).length > 0) {
+        const modules: Record<string, string> = {}
+        for (const ref of Object.values(imports)) {
+          if (typeof ref !== 'string' || !ref.startsWith('cas:sha256-')) continue
+          const hash = ref.slice('cas:sha256-'.length)
+          const node = await this.#o.cas.get(hash, 'private') ?? await this.#o.cas.get(hash, 'public')
+          if (node) modules[ref] = new TextDecoder().decode(node.bytes)
+        }
+        await (await this.#o.submit({
+          awaitMaterialized: true,
+          ...(operationId === undefined ? {} : { operationId: `${operationId}:reanchor-reducers` }),
+          updates: [{ topic: privateReducersTopic(group), input: { imports, topics, ...(Object.keys(modules).length > 0 ? { modules } : {}) } }],
+        })).materialized()
+      }
+    }
+    if (group !== DEFAULT_KEY_GROUP) {
+      const policy = this.memberPolicy(group)
+      if (policy !== null) {
+        await (await this.api.setPolicy(group, policy, operationId === undefined ? {} : { operationId: `${operationId}:reanchor-policy` })).materialized()
+      }
+    }
+  }
+
+  /**
+   * `$keys` companions of an admission: the current epoch of every held group whose policy selects
+   * the newcomer (`visible`: `grantGroupBoxes`; `from-join`: an unlinked rotation by an administrator,
+   * never exposing pre-join epochs; tree or non-admin `from-join` is healed by `reconcilePolicies`).
+   * Returns both the public `$keys` updates and any groups that rotated unlinked (needing metadata
+   * re-anchored under their new epoch once the admission op materializes).
+   */
+  async policyGrantUpdates(target: PolicyMember & GroupMemberKeys): Promise<{ readonly updates: TopicUpdate[]; readonly unlinkedGroups: readonly string[] }> {
     const updates: TopicUpdate[] = []
-    if (!this.#o.privateLog || this.#o.blindHostMode) return updates
+    const unlinkedGroups: string[] = []
+    if (!this.#o.privateLog || this.#o.blindHostMode) return { updates, unlinkedGroups }
     const owners = this.#ownerAccounts()
+    const isAdmin = this.#o.isAdministrator(this.#self)
     for (const { group, policy } of this.#heldPolicies()) {
       if (!matchesPolicy(policy, target, owners)) continue
+      const gp = this.keysPolicy(group)
+      if (gp.history === 'from-join') {
+        if (!isAdmin) continue
+        const state = this.keysState().groups[group]
+        const latestIsTree = state !== undefined && isTreeEpochEntry(state.epochs[String(state.currentEpoch)])
+        const wantsTree = gp.distribution === 'tree' || latestIsTree
+        const built = await this.buildRotationUpdate(group, { extraMembers: [target], link: false, ...(wantsTree ? { mode: 'tree' as const } : {}) })
+        updates.push(built.update)
+        unlinkedGroups.push(group)
+        continue
+      }
       const epochBoxes = await this.sealCurrentEpoch(group, KEYS_REGISTRY, target)
       if (Object.keys(epochBoxes).length === 0) continue
       updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: target.publicKey, ...await this.#grantBoxes(target.publicKey, epochBoxes, group) } })
     }
-    return updates
+    return { updates, unlinkedGroups }
   }
 
   /**
@@ -1364,15 +1430,31 @@ export class KeyGroups {
       if (options.groups !== undefined && !options.groups.includes(group)) continue
       const plan = this.policyPlan(group, policy)
       if (plan === null) continue
-      if (plan.remove.length > 0 && isAdmin && plan.desired.includes(this.#self) && this.keysPolicy(group).rotateOnRemove) {
-        const built = await this.buildRotationUpdate(group, { members: this.memberKeys(plan.desired) })
-        await this.#submitGroupOp([built.update], scoped(`rot:${group.slice(0, 12)}`))
+      const gp = this.keysPolicy(group)
+      if (plan.remove.length > 0 && isAdmin && plan.desired.includes(this.#self) && gp.rotateOnRemove) {
+        const unlinked = gp.history === 'from-join' && plan.grant.length > 0
+        const built = await this.buildRotationUpdate(group, { members: this.memberKeys(plan.desired), ...(unlinked ? { link: false } : {}) })
+        await (await this.#submitGroupOp([built.update], scoped(`rot:${group.slice(0, 12)}`))).materialized()
+        if (unlinked) await this.reanchorGroupMetadata(group, scoped(`rot:${group.slice(0, 12)}`).operationId)
         rotated.push(group)
         continue
       }
-      const holdsTree = this.keysPolicy(group).distribution === 'tree'
-      // Under 'from-join' only an administrator keys a newcomer (an unlinked rotation).
-      if (this.keysPolicy(group).history === 'from-join' && !isAdmin) continue
+      const holdsTree = gp.distribution === 'tree'
+      if (gp.history === 'from-join') {
+        // Under 'from-join' only an administrator keys newcomers, via a fresh unlinked epoch so pre-join history stays sealed.
+        if (!isAdmin || plan.grant.length === 0 || !plan.desired.includes(this.#self)) continue
+        const state = this.keysState().groups[group]
+        const latestIsTree = state !== undefined && isTreeEpochEntry(state.epochs[String(state.currentEpoch)])
+        const wantsTree = holdsTree || latestIsTree
+        const members = this.memberKeys([...new Set([...plan.holders, ...plan.grant])])
+        const op = scoped(`join:${group.slice(0, 12)}`)
+        const built = await this.buildRotationUpdate(group, { members, link: false, ...(wantsTree ? { mode: 'tree' as const } : {}) })
+        await (await this.#submitGroupOp([built.update], op)).materialized()
+        await this.reanchorGroupMetadata(group, op.operationId)
+        granted += plan.grant.length
+        rotated.push(group)
+        continue
+      }
       for (const target of this.memberKeys(plan.grant)) {
         const op = scoped(`grant:${group.slice(0, 12)}:${target.publicKey.slice(0, 12)}`)
         if (holdsTree && isAdmin) { await this.api.addMember(group, target.publicKey, op); granted++; continue }
@@ -1642,7 +1724,11 @@ export class KeyGroups {
       if (history === 'from-join') {
         check(isAdmin, 'GROUP_ADMIN_REQUIRED')
         const built = await this.buildRotationUpdate(group, { extraMembers: [target], link: false, ...(wantsTree ? { mode: 'tree' as const } : {}) })
-        return this.#submitGroupOp([built.update], options)
+        const op = await this.#submitGroupOp([built.update], options)
+        if ((await op.materialized()).outcome === 'accepted') {
+          await this.reanchorGroupMetadata(group, opFields(options).operationId)
+        }
+        return op
       }
       if (isAdmin && wantsTree && policy.history !== 'from-join') {
         const built = await this.buildRotationUpdate(group, { mode: 'tree', extraMembers: [target] })

@@ -2454,16 +2454,29 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     readonly history?: 'visible' | 'from-join'
   } & OpOptions): Promise<ApplicationOperation> {
     const updates: TopicUpdate[] = [memberUpdate(options)]
+    const unlinkedGroups: string[] = []
     if (this.genesis.privateLog && (options.reader ?? true) && (options.wrapKey || options.pqWrapKey)) {
-      updates.push(...await this.#keyGroups.admissionKeyUpdates({
+      const effectiveDefaultHistory = options.history ?? this.#keyGroups.keysPolicy().history ?? 'visible'
+      const defaultUpdates = await this.#keyGroups.admissionKeyUpdates({
         publicKey: options.publicKey,
         ...(options.wrapKey ? { wrapKey: options.wrapKey } : {}),
         ...(options.pqWrapKey ? { pqWrapKey: options.pqWrapKey } : {}),
-      }, options.history))
+      }, options.history)
+      updates.push(...defaultUpdates)
+      if (effectiveDefaultHistory === 'from-join' && defaultUpdates.length > 0) unlinkedGroups.push(DEFAULT_KEY_GROUP)
       // Every held key group whose member policy selects the newcomer (`group-policy.ts`).
-      updates.push(...await this.#keyGroups.policyGrantUpdates(policyMemberOf(options)))
+      const policyGrants = await this.#keyGroups.policyGrantUpdates(policyMemberOf(options))
+      updates.push(...policyGrants.updates)
+      unlinkedGroups.push(...policyGrants.unlinkedGroups)
     }
-    return this.submit({ visibility: 'public', awaitMaterialized: true, updates, ...opFields(options) })
+    const op = await this.submit({ visibility: 'public', awaitMaterialized: true, updates, ...opFields(options) })
+    if (unlinkedGroups.length > 0 && (await op.materialized()).outcome === 'accepted') {
+      const baseId = opFields(options).operationId
+      for (const group of unlinkedGroups) {
+        await this.#keyGroups.reanchorGroupMetadata(group, baseId === undefined ? undefined : `${baseId}:${group.slice(0, 12)}`)
+      }
+    }
+    return op
   }
 
   /**
