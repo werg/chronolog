@@ -89,7 +89,7 @@ import {
 import { HistoryInclusionError, readCheckpointCoverage, replayHistoryResourceHashes, resolveHistoryInclusion, type ReplayHistoryEntry, type ResolvedHistoryNode } from './history.js'
 import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
 import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
-import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
+import { isStandardAdmissionModule, STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
 import { ReducerStuckError, UNMETERED_FUEL } from './wasm-sandbox.js'
 import { decodeOutcomePage, encodeOutcomePage, validRetainedRoots, type EmittedKernelEvent, type KernelMaterializedCache, type KernelOperationOutcome } from './materialized-cache.js'
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
@@ -256,6 +256,10 @@ type EvaluateResult = CommitCandidate | { readonly kind: 'rejected'; readonly co
  * Interpret an authorize/verify result: null when allowed (including a module that does not export
  * the method), otherwise the rejection. `false` or `{ ok: false, code?, detail? }` deny.
  */
+/** Budgets under which the standard module's local-op `authorizeLogTarget` provably succeeds. */
+const STANDARD_TARGET_SKIP_MIN_FUEL = 10_000
+const STANDARD_TARGET_SKIP_MIN_MEMORY = 8 * 1024 * 1024
+
 function decisionDenial(
   res: ReducerInvocationResult,
   method: 'authorize' | 'authorizeLogTarget' | 'verify',
@@ -3391,6 +3395,23 @@ export class TopicKernel {
   }
 
   /**
+   * True when `$admission` is bound to the exact standard `chronolog/admission` module and `op` is
+   * a local operation of this log (its signed logId is this log's, no imported original): the
+   * module's `authorizeLogTarget` then returns `{ ok: true }` before reading state or policy
+   * (`std/log-targets.ts`), so the kernel skips the VM call. Only under budgets that call cannot
+   * exhaust (it costs a few fuel units: its phase-1 image plus the transfer of the op's views,
+   * at most a few dozen for the largest op) is the skip taken, so a binding given a pathologically
+   * small fuel or memory budget still fails there exactly as before.
+   */
+  #standardLocalTarget(config: ReducersConfig, admission: TopicBindingConfig, op: OpContext): boolean {
+    if (op.source !== undefined || op.core.importedFrom !== undefined || bytesToHex(op.core.logId) !== this.logIdHex) return false
+    if (!isStandardAdmissionModule(config.imports, admission.module, admission.export ?? 'default', admission.closedImports)) return false
+    if (this.genesis.limits.maxMemoryBytes < STANDARD_TARGET_SKIP_MIN_MEMORY) return false
+    const fuel = resolveFuel(config, admission, this.genesis.limits.maxFuel, '$admission')
+    return fuel.mode === 'unmetered' || fuel.max >= STANDARD_TARGET_SKIP_MIN_FUEL
+  }
+
+  /**
    * Fuel of one top-level invocation of `binding` (`fuel-policy.ts`), shared by everything the
    * invocation calls, plus its `perfCounters()` label.
    */
@@ -3478,7 +3499,9 @@ export class TopicKernel {
     // A missing target hook means exact-log isolation; cross-log admission is always explicit.
     if (admission !== undefined) {
       const targetKey = reducerBindingTag(work.topics.$reducers, '$admission')
-      if (this.#admissionHasLogTarget.get(targetKey) === false) {
+      if (this.#standardLocalTarget(config, admission, op)) {
+        // The standard module's authorizeLogTarget returns { ok: true } for this op (see below).
+      } else if (this.#admissionHasLogTarget.get(targetKey) === false) {
         if (bytesToHex(core.logId) !== this.logIdHex || (core.importedFrom !== undefined || op.source !== undefined)) return { kind: 'rejected', code: 'log_target_mismatch' }
       } else {
         const target = await this.#invokeFor(op, config, admission, {
