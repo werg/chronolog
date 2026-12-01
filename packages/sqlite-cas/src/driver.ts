@@ -118,6 +118,21 @@ function quoteIdent(name: string): string {
 
 let defaultDriverPromise: Promise<SqliteBuiltinDriver> | null = null
 
+/**
+ * The emscripten glue is built for web and worker only (`-sENVIRONMENT=web,worker`): it never
+ * imports `node:module` or reads files, so a bundle that sees `process.versions.node` without
+ * being Node (workerd with `nodejs_compat`, where `import.meta.url` is undefined) cannot take a
+ * Node path. Callers that bundle hand in `wasmModule`; an unbundled install whose wasm sits on
+ * disk (Node, Deno, Bun) is read here; anywhere else the glue fetches it through `locateFile`.
+ */
+async function fileWasmModule(): Promise<WebAssembly.Module | undefined> {
+  let url: URL
+  try { url = new URL('../wasm/sqlite-cas.wasm', import.meta.url) } catch { return undefined }
+  if (url.protocol !== 'file:') return undefined
+  const { readFile } = await import(['node:fs', 'promises'].join('/')) as { readFile: (path: URL) => Promise<Uint8Array<ArrayBuffer>> }
+  return WebAssembly.compile(await readFile(url))
+}
+
 export async function createSqliteCasDriver(options: CreateSqliteCasDriverOptions = {}): Promise<SqliteBuiltinDriver> {
   if (options.wasmModule === undefined && defaultDriverPromise !== null) {
     return defaultDriverPromise
@@ -127,8 +142,8 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
     const wasmConfig: Record<string, unknown> = {
       locateFile: (path: string) => new URL(`../wasm/${path}`, import.meta.url).href,
     }
-    if (options.wasmModule !== undefined) {
-      const staticMod = options.wasmModule
+    const staticMod = options.wasmModule ?? await fileWasmModule()
+    if (staticMod !== undefined) {
       wasmConfig.instantiateWasm = (imports: WebAssembly.Imports, receiveInstance: (inst: WebAssembly.Instance) => void) => {
         const instance = new WebAssembly.Instance(staticMod, imports)
         receiveInstance(instance)

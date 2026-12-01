@@ -491,3 +491,13 @@ describe('sqlite-cas.wasm + RLS', () => {
     expect((kernel.topic('other') as { n: number }).n).toBe(1)
   })
 })
+
+describe('sqlite-cas glue environment', () => {
+  // workerd with nodejs_compat reports process.versions.node but has no import.meta.url in a
+  // bundled Worker: a glue with a Node branch called createRequire(undefined) there and threw.
+  it('is built for web and worker only: no Node branch, no node:module import', () => {
+    const glue = readFileSync(resolve(import.meta.dirname, '../wasm/sqlite-cas.mjs'), 'utf8')
+    expect(glue).not.toMatch(/createRequire|\["mod","ule"\]|import\("module"\)|require\("fs"\)/)
+    expect(glue).toMatch(/Module\["instantiateWasm"\]/)
+  })
+})
