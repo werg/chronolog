@@ -218,9 +218,13 @@ function cleanTreeRef(ref) {
       ref.visibility === 'public' && HEX64.test(ref.hash) && okBytes && okType) {
     return { profile: ref.profile, visibility: 'public', hash: ref.hash, bytes: ref.bytes, mediaType: ref.mediaType };
   }
-  if (ref.profile === 'authored-content-v1' && keys === 'applicationId,bytes,epoch,id,mediaType,profile' &&
+  const hasGroup = ref.group !== undefined;
+  const okPrivateKeys = hasGroup
+    ? keys === 'applicationId,bytes,epoch,group,id,mediaType,profile' && typeof ref.group === 'string' && HEX64.test(ref.group)
+    : keys === 'applicationId,bytes,epoch,id,mediaType,profile';
+  if (ref.profile === 'authored-content-v1' && okPrivateKeys &&
       HEX64.test(ref.applicationId) && HEX64.test(ref.id) && Number.isSafeInteger(ref.epoch) && ref.epoch >= 0 && okBytes && okType) {
-    return { profile: ref.profile, applicationId: ref.applicationId, id: ref.id, epoch: ref.epoch, bytes: ref.bytes, mediaType: ref.mediaType };
+    return { profile: ref.profile, applicationId: ref.applicationId, id: ref.id, epoch: ref.epoch, ...(hasGroup ? { group: ref.group } : {}), bytes: ref.bytes, mediaType: ref.mediaType };
   }
   return null;
 }

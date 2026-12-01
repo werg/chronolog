@@ -314,4 +314,37 @@ describe('chronolog/source (SQL repository)', () => {
     expect(late.outcome).toBe('rejected')
     expect((await publish(writer, 'solo-pub-late', 7_100n, 'solo')).outcome).toBe('rejected')
   })
+
+  it('accepts group-scoped authored-content-v1 treeRef and rejects invalid group ids', async () => {
+    const { admin } = await repo()
+    const base = commit([], 1_700_000_000, 'Group tree\n')
+    const groupId = hex64(77)
+    const groupRef = {
+      profile: 'authored-content-v1',
+      applicationId: hex64(10),
+      id: hex64(20),
+      epoch: 0,
+      group: groupId,
+      bytes: 128,
+      mediaType: 'application/vnd.chronolog.source-tree+json',
+    }
+    const badGroup = await push(admin, 'p-bad-group', 1_000n, {
+      ref: 'refs/heads/main',
+      expectedOldSha: null,
+      newSha: base.sha,
+      commits: [{ ...base.item, treeRef: { ...groupRef, group: 'not-hex' } }],
+    })
+    expect(badGroup.outcome).toBe('rejected')
+    expect(badGroup.rejectionCode).toBe('source:invalid_tree_ref')
+
+    const okGroup = await push(admin, 'p-ok-group', 2_000n, {
+      ref: 'refs/heads/main',
+      expectedOldSha: null,
+      newSha: base.sha,
+      commits: [{ ...base.item, treeRef: groupRef }],
+    })
+    expect(okGroup.outcome).toBe('accepted')
+    const commits = await query(admin, { kind: 'commits', shas: [base.sha] }) as { commits: Array<{ treeRef: Record<string, unknown> }> }
+    expect(commits.commits[0]?.treeRef).toEqual(groupRef)
+  })
 })
