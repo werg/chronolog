@@ -121,7 +121,7 @@ describe('cold open and snapshot bootstrap', () => {
         // covers, B replays them exactly once and keeps its own replay (30 ops, never more).
         await until(() => !sessB.snapshotProvisional)
         expect(sessB.rejectedSnapshots).toBe(0)
-        expect(perfCounters()['vm.reduce'] ?? 0).toBeLessThanOrEqual(35)
+        expect(perfCounters()['vm.reduce'] ?? 0).toBe(30)
         expect(await sessB.query('kv', { key: 'k3' })).toEqual(await sessA.query('kv', { key: 'k3' }))
         // B keeps authoring on top of the frontier and A converges.
         await author(sessB, 30, 2, 100_000)

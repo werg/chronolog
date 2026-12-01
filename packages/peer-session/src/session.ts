@@ -1668,7 +1668,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   async settleProvisionalSnapshot(): Promise<boolean> {
     try { await this.#settling } catch { /* the background settlement failed: settle here */ }
     try { await this.#settlingControl } catch { /* the background settlement failed: settle here */ }
-    return this.#serial(async () => {
+    const decided = await this.#serial(async (): Promise<boolean | null> => {
       if (this.#controlSnapshots.provisional) {
         // The control bundle could not be verified yet: drop its state and replay what is held.
         this.#kernels.replace(this.#kernels.newKernel())
@@ -1677,6 +1677,14 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       }
       if (!this.#snapshots.provisional) return false
       await this.#rematerialize()
+      return null
+    })
+    if (decided !== null) return decided
+    // That materialization may have started the audit of the frontier (`#maybeSettleSnapshot`:
+    // every covered op is now held). Let it finish before judging: dropping the frontier while the
+    // audit replays would replay the same history a second time on a fresh kernel.
+    try { await this.#settling } catch { /* the background settlement failed: settle here */ }
+    return this.#serial(async () => {
       if (!this.#snapshots.provisional) return false
       this.#kernels.replace(this.#kernels.newKernel())
       await this.#rematerialize()
