@@ -58,6 +58,8 @@ export interface CreateApplicationSessionOptions<D extends ApplicationDefinition
   readonly derivationVerification?: VerificationMode | { readonly mode: VerificationMode; readonly sampleRate?: number }
   /** Optional WASI runners used when `sample`/`full` background auditing evaluates `wasi-cas-v1` verifications. */
   readonly verificationWasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
+  /** Override this client's SemVer used for advisory `$admission.minClientVersion` checks (defaults to `CHRONOLOG_VERSION`). */
+  readonly clientVersion?: string
 }
 
 /** Opens a local-first ApplicationSession on the claimed device. */

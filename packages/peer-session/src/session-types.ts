@@ -126,6 +126,13 @@ export interface SessionStatus {
   readonly materializationError: string | null
   /** True while the state rests on a bundle trusted without replay (`snapshotTrust: 'administrators'`). */
   readonly snapshotTrusted?: boolean
+  /** Advisory minimum Chronolog outer-shell SemVer declared on `$admission.minClientVersion`. */
+  readonly minClientVersion?: string
+  /** Set when this client's SemVer is older than `$admission.minClientVersion` (advisory; never blocks reads or replay). */
+  readonly clientUpgradeRecommended?: {
+    readonly current: string
+    readonly minimum: string
+  }
   /** Active topic bindings whose verification claim is currently refuted in `$builders`. */
   readonly refutedBindings?: readonly RefutedTopicBindingInfo[]
   /** Active topic verification derivations whose local recomputation (`sample`/`full` or `auditTopicVerifications()`) disagreed with the claimed `outputRef`. */

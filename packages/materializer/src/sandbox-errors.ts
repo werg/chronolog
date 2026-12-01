@@ -1,3 +1,5 @@
+import type { RuntimeManifest } from '@chronolog/protocol'
+
 /** Errors a reducer invocation ends with, shared by the sandbox and the reducer host (reducer-host.ts). */
 
 /** Uncatchable host-level signal that a required CAS chunk/module is missing locally. */
@@ -19,5 +21,21 @@ export class OperationalTimeoutError extends Error {
   constructor(message = 'REDUCER_WATCHDOG_TIMEOUT') {
     super(message)
     this.name = 'OperationalTimeoutError'
+  }
+}
+
+/**
+ * Raised when a log's `$reducers.runtime` requires a JS engine or builtin version/hash that this
+ * Chronolog client does not provide. Halts open/replay cleanly instead of silently diverging.
+ */
+export class UnsupportedReducerRuntimeError extends Error {
+  readonly code = 'UNSUPPORTED_REDUCER_RUNTIME' as const
+  constructor(
+    readonly reason: string,
+    readonly required: RuntimeManifest,
+    readonly supported: RuntimeManifest,
+  ) {
+    super(`UNSUPPORTED_REDUCER_RUNTIME: ${reason}`)
+    this.name = 'UnsupportedReducerRuntimeError'
   }
 }

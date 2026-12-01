@@ -14,11 +14,13 @@ import {
   assertValidPrivateReducersConfig,
   assertValidReducersConfig,
   canonicalJson,
+  checkRuntimeManifestCompatibility,
   checkSealsMonotonicity,
   checkSpecScopeMonotonicity,
   claimId,
   compareOperationOrder,
   decodeLogGenesis,
+  DEFAULT_RUNTIME_MANIFEST,
   encodeCanonicalJsonCbor,
   encodeLogGenesis,
   genesisLogId,
@@ -47,6 +49,7 @@ import {
   type OperationVisibility,
   type ImportedOperation,
   type ReducersConfig,
+  type RuntimeManifest,
   type SignedClaim,
 } from '@chronolog/protocol'
 import {
@@ -95,6 +98,7 @@ import { decodeOutcomePage, encodeOutcomePage, validRetainedRoots, type EmittedK
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
 import {
   MissingDependencyError,
+  UnsupportedReducerRuntimeError,
   type QuickJsSandboxOptions,
   type ReducerInvocationResult,
   type ReducerInvocationInput,
@@ -701,6 +705,8 @@ export interface TopicKernelOptions extends QuickJsSandboxOptions {
   readonly branchInitialState?: BranchInitialState
   readonly snapshotInterval?: number
   readonly policyContextDigest?: string
+  /** Optional override for the local supported reducer runtime manifest (defaults to `DEFAULT_RUNTIME_MANIFEST`). */
+  readonly supportedRuntime?: RuntimeManifest
   /** Optional zero-overhead trace observer emitted on every applied operation outcome (for TLA+ trace validation). */
   readonly onKernelTrace?: (event: KernelTraceEvent) => void
   /**
@@ -1598,6 +1604,7 @@ export class TopicKernel {
   /** Memoize whether a resolved $admission binding exports `authorizeLogTarget`. */
   #admissionHasLogTarget = new Map<string, boolean>()
   readonly #publicEvaluations: PublicEvaluationStore | undefined
+  readonly #supportedRuntime: RuntimeManifest
 
   readonly #onKernelTrace: ((event: KernelTraceEvent) => void) | undefined
   constructor(options: TopicKernelOptions) {
@@ -1612,6 +1619,14 @@ export class TopicKernel {
     this.#snapshotInterval = options.snapshotInterval ?? 16
     this.#policyContextDigest = options.policyContextDigest ?? ZERO_HASH
     this.#publicEvaluations = options.publicEvaluations
+    this.#supportedRuntime = options.supportedRuntime ?? (
+      options.sqliteDriver === undefined
+        ? DEFAULT_RUNTIME_MANIFEST
+        : {
+            js: DEFAULT_RUNTIME_MANIFEST.js,
+            builtins: { ...DEFAULT_RUNTIME_MANIFEST.builtins, 'chronolog:sqlite': options.sqliteDriver.builtinId },
+          }
+    )
     this.#replaySliceMs = options.replaySliceMs ?? REPLAY_SLICE_MS
     if (options.fold !== undefined && options.fold !== false) this.enableFolding(options.fold === true ? undefined : options.fold)
     this.#reducerHost = options.reducerHost ?? inProcessReducerHost
@@ -1631,6 +1646,7 @@ export class TopicKernel {
       : structuredClone(this.genesis.initialTopics)
     const seed = this.blindHostMode ? { topics: {}, executionState: {} } : verifyBranchInitialState(this.genesis, options.branchInitialState ?? { topics: {}, executionState: {} })
     Object.assign(this.#topics, seed.topics)
+    this.#assertSupportedRuntime(reducersConfigOf(this.#topics.$reducers))
     this.#executionState = { ...this.genesis.executionState, ...seed.executionState }
     this.#basePublicExecutionRef = this.#executionState[PUBLIC_PARTITION] ?? ''
     for (const ref of Object.values(this.#executionState)) this.#immutableInputRoots.add(ref.slice(11))
@@ -1655,6 +1671,14 @@ export class TopicKernel {
     extractReducerCasHashes(this.#topics, this.#historicalReducerRoots)
     this.#genesisSnapshot = this.#captureSnapshot(0)
     this.#snapshots.set(0, this.#genesisSnapshot)
+  }
+
+  /** Ensure this build supports the log's declared `$reducers.runtime` before executing any reducer. */
+  #assertSupportedRuntime(cfg: ReducersConfig): void {
+    const compat = checkRuntimeManifestCompatibility(cfg.runtime, this.#supportedRuntime)
+    if (!compat.ok) {
+      throw new UnsupportedReducerRuntimeError(compat.reason, compat.required, compat.supported)
+    }
   }
 
   /** Immutable partition roots of all consensus execution metadata. */
@@ -2403,6 +2427,7 @@ export class TopicKernel {
       order[i] = item
     }
 
+    this.#assertSupportedRuntime(reducersConfigOf(cache.topics.$reducers))
     this.#order = order
     this.#outcomes = cache.outcomes.slice()
     this.#topics = this.blindHostMode && this.genesis.privateLog ? filterPublicTopics(structuredClone(cache.topics)) : structuredClone(cache.topics)
@@ -2472,6 +2497,7 @@ export class TopicKernel {
     if (!validDigestMap(checkpoint.historyDigests) || combineHistoryDigests(checkpoint.historyDigests) !== checkpoint.historyDigest) {
       throw new Error('CHECKPOINT_HISTORY_DIGEST_MISMATCH')
     }
+    this.#assertSupportedRuntime(reducersConfigOf(checkpoint.topics.$reducers))
     this.#order = []
     this.#outcomes = []
     this.#executionState = { ...checkpoint.executionState }
@@ -2502,6 +2528,7 @@ export class TopicKernel {
     if (!await this.#loadCacheBase(cache)) return false
     let maxTs = BigInt(cache.frontierMaxTimestampMs ?? 0n)
     for (const o of cache.outcomes) if (o.authorTimestampMs > maxTs) maxTs = o.authorTimestampMs
+    this.#assertSupportedRuntime(reducersConfigOf(cache.topics.$reducers))
     this.#order = []
     this.#outcomes = []
     this.#executionState = { ...cache.executionState }
@@ -3998,9 +4025,11 @@ export class TopicKernel {
       const digest = jsonDigest(nextTopicState)
       if (digest.bytes > this.genesis.limits.maxTopicStateBytes) return { kind: 'rejected', code: 'limit:max_topic_state_bytes' }
       if (update.topic === '$reducers') {
-        try { reducersConfigOf(nextTopicState) } catch (err) {
+        let nextCfg: ReducersConfig
+        try { nextCfg = reducersConfigOf(nextTopicState) } catch (err) {
           return { kind: 'rejected', code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err) }
         }
+        this.#assertSupportedRuntime(nextCfg)
       }
       const privGroup = this.genesis.privateLog ? privateReducersGroupOf(update.topic) : null
       if (privGroup !== null) {

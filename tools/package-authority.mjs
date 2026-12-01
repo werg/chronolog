@@ -44,8 +44,9 @@ if (Object.keys(result.metafile.inputs).some(path => /(?:materializer|peer-sessi
   throw new Error('Portable authority must not import application execution, SQL or native transports');
 const changed = git('status', '--porcelain', '--', ...inputs);
 if (changed && !args.includes('--allow-dirty')) throw new Error('Commit authority inputs before packaging');
+const baseVersion = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
 const suffix = `${source.slice(0, 8)}${changed ? '-dirty' : ''}`;
-const version = `0.0.0-g${suffix}`;
+const version = `${baseVersion}-g${suffix}`;
 for (const [name, entry] of Object.entries(entries)) {
   execNpmSync(['exec', '--yes', '--package=dts-bundle-generator@9.5.1', '--package=typescript@5.8.3', '--',
     'dts-bundle-generator', '--project', join(root, 'tsconfig.base.json'), '--out-file', join(output, `${name}.d.ts`),

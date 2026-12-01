@@ -26,6 +26,32 @@ export interface NormalizedChallenge {
   readonly rounds: readonly NormalizedChallengeRound[]
 }
 
+export interface TopicUpgradePolicy {
+  /** Authorized release-authority / builder public keys (64-hex). Defaults to `$builders.builders`. */
+  readonly authorities?: readonly string[]
+  /** Authorized auditor public keys (64-hex). Defaults to `$builders.auditors`. */
+  readonly auditors?: readonly string[]
+  /** Minimum distinct valid build attestations required. Defaults to `$builders.threshold`. */
+  readonly threshold?: number
+  /** Require at least one approved auditor claim (and zero revoked). Defaults to `$builders.requireAudit`. */
+  readonly requireAudit?: boolean
+  /** Require package approval in this mounted registry log. Defaults to `$builders.requireMountApproval`. */
+  readonly requireMountApproval?: string | null
+  /** Require a verifiable derivation on this topic's binding. Defaults to `$builders.requireVerifiable.reducers`. */
+  readonly requireVerifiable?: boolean
+  /**
+   * When false (the default for any topic listed in `topicPolicies`), log administrators cannot
+   * bypass authority attestations or delete the protected topic.
+   */
+  readonly allowAdminBypass?: boolean
+  /**
+   * When true, only an administrator may submit an upgrade op for this topic (still requiring
+   * authority attestations when `allowAdminBypass` is false). Defaults to `true` for `$*`
+   * control topics and `false` for application topics.
+   */
+  readonly adminSubmitOnly?: boolean
+}
+
 export interface NormalizedBuildersState {
   readonly builders: readonly string[]
   readonly auditors: readonly string[]
@@ -35,6 +61,7 @@ export interface NormalizedBuildersState {
   readonly distrusted: Readonly<Record<string, true>>
   readonly faults: Readonly<Record<string, readonly string[]>>
   readonly challenges: Readonly<Record<string, NormalizedChallenge>>
+  readonly topicPolicies: Readonly<Record<string, TopicUpgradePolicy>>
 }
 
 function cleanHexList(raw: JsonValue | undefined): readonly string[] {
@@ -57,7 +84,7 @@ const CHALLENGE_STATUSES = new Set<string>(['open', 'claim-upheld', 'claim-refut
 //@ ensures res.quorum >= 1 && res.threshold >= 1
 export function normalizeBuildersState(raw: JsonValue | undefined): NormalizedBuildersState {
   if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { builders: [], auditors: [], verifiers: [], quorum: 2, threshold: 1, distrusted: {}, faults: {}, challenges: {} }
+    return { builders: [], auditors: [], verifiers: [], quorum: 2, threshold: 1, distrusted: {}, faults: {}, challenges: {}, topicPolicies: {} }
   }
   const obj = raw as Readonly<Record<string, JsonValue>>
   const quorum = typeof obj.quorum === 'number' && Number.isSafeInteger(obj.quorum) && obj.quorum >= 1 ? obj.quorum : 2
@@ -114,6 +141,23 @@ export function normalizeBuildersState(raw: JsonValue | undefined): NormalizedBu
       }
     }
   }
+  const topicPolicies: Record<string, TopicUpgradePolicy> = {}
+  if (obj.topicPolicies && typeof obj.topicPolicies === 'object' && !Array.isArray(obj.topicPolicies)) {
+    for (const [topic, rawPolicy] of Object.entries(obj.topicPolicies)) {
+      if (topic.length === 0 || topic.length > 128 || rawPolicy === null || typeof rawPolicy !== 'object' || Array.isArray(rawPolicy)) continue
+      const p = rawPolicy as Readonly<Record<string, JsonValue>>
+      topicPolicies[topic] = {
+        ...(Array.isArray(p.authorities) ? { authorities: cleanHexList(p.authorities) } : {}),
+        ...(Array.isArray(p.auditors) ? { auditors: cleanHexList(p.auditors) } : {}),
+        ...(typeof p.threshold === 'number' && Number.isSafeInteger(p.threshold) && p.threshold >= 1 ? { threshold: p.threshold } : {}),
+        ...(typeof p.requireAudit === 'boolean' ? { requireAudit: p.requireAudit } : {}),
+        ...(p.requireMountApproval === null || typeof p.requireMountApproval === 'string' ? { requireMountApproval: p.requireMountApproval } : {}),
+        ...(typeof p.requireVerifiable === 'boolean' ? { requireVerifiable: p.requireVerifiable } : {}),
+        ...(typeof p.allowAdminBypass === 'boolean' ? { allowAdminBypass: p.allowAdminBypass } : {}),
+        ...(typeof p.adminSubmitOnly === 'boolean' ? { adminSubmitOnly: p.adminSubmitOnly } : {}),
+      }
+    }
+  }
   return {
     builders: cleanHexList(obj.builders),
     auditors: cleanHexList(obj.auditors),
@@ -123,6 +167,7 @@ export function normalizeBuildersState(raw: JsonValue | undefined): NormalizedBu
     distrusted,
     faults,
     challenges,
+    topicPolicies,
   }
 }
 

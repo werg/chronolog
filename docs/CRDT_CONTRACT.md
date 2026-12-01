@@ -65,7 +65,7 @@ On chains with `privateLog: true`:
 ## 3. Hash-Pinned Packages, Scoped Import Maps & Pure WASM (`$reducers`)
 
 `$reducers` defines:
-- `runtime`: pinned JS engine (`quickjs-ng@0.32.0`) and builtins (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`).
+- `runtime`: pinned JS engine (`quickjs-ng@0.32.0`) and builtins (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`). `TopicKernel` strictly checks `$reducers.runtime` against its supported manifest (`CHRONOLOG_RUNTIME_INFO.runtime`) on open, `$reducers` transitions, and cache/checkpoint restore, halting with `UnsupportedReducerRuntimeError` instead of silently executing mismatched semantics.
 - `imports`: map of bare module specifiers to `cas:sha256-<64-hex>` hashes in CAS (either single-file leaf modules or `chronolog-pkg/v1` Merkle-DAG packages).
 - `topics`: map of topic names to `{ module, export?, config? }` (accepting either an import alias or a direct `cas:sha256-<64-hex>` reference).
 
@@ -190,6 +190,10 @@ Administrator-trusted state likewise preserves its original signed bundle across
 The decision is made from the bundle header (`sealer`, frontier) checked against the replica's own `$admission` (its control replay of verified public ops, at the frontier's time), never from bundle or host state. A replay that does not reproduce a bundle's roots discards it, re-derives from ops (live views re-publish), reports `{ kind: 'snapshot_rejected', sealer, frontier, reason: 'replay_mismatch', trusted }` in `status.snapshotRejections`, and the replica never adopts that sealer's bundle for that frontier again.
 
 **Trade-off.** Trusting administrators' snapshots means trusting them not to forge state, including content attributed to other authors: an administrator can seal any topic state, which it could not produce with signed ops alone (every op names and is signed by its author). Under `verify` and `none` a snapshot can never put content in another author's name; under `administrators` only an audit (or a later full replay) detects such a forgery.
+
+### Advisory client version (`minClientVersion`)
+
+`$admission.minClientVersion` is an optional SemVer 2.0.0 register (`createLogGenesis({ minClientVersion })`, changed or cleared with `null` by an administrator's `setMinClientVersion { version }`, read via `query('$admission', { kind: 'minClientVersion' })` or `session.minClientVersion()`). It tracks the recommended minimum Chronolog outer-shell version (for example after a host/crypto security fix) and is purely advisory: clients older than `minClientVersion` keep reading, authoring, and replaying deterministically while surfacing `session.status.clientUpgradeRecommended = { current, minimum }`.
 
 ### Member and lockbox maps
 

@@ -22,12 +22,14 @@ import {
   encodeLogGenesis,
   FUEL_POLICY_VERSION,
   genesisLogId,
+  isValidSemver,
   type LogGenesis,
   type GenesisLimits,
   type JsonValue,
   type RuntimeManifest,
   type FuelPolicy,
   type TopicBinding,
+  type TopicUpgradePolicy,
   type ExecutionState,
 } from '@chronolog/protocol'
 import type { LogTargetPolicy } from './branches.js'
@@ -196,9 +198,13 @@ export interface PackedBundleInput {
 export interface BuildersSeed {
   readonly builders: readonly string[]
   readonly auditors?: readonly string[]
+  readonly verifiers?: readonly string[]
   readonly threshold?: number
   readonly requireAudit?: boolean
   readonly requireMountApproval?: string | null
+  readonly requireVerifiable?: { readonly reducers?: boolean; readonly publications?: boolean; readonly verifications?: boolean }
+  /** Per-topic (or `'*'`) authority-only reducer upgrade policies enforced even against administrators. */
+  readonly topicPolicies?: Readonly<Record<string, TopicUpgradePolicy>>
 }
 
 export interface CreateLogGenesisOptions {
@@ -242,6 +248,8 @@ export interface CreateLogGenesisOptions {
    * - `none`: never adopt another device's bundle (replay before reads).
    */
   readonly snapshotTrust?: 'verify' | 'administrators' | 'none'
+  /** Optional advisory minimum Chronolog client SemVer (`$admission.minClientVersion`, changed later via `setMinClientVersion`). */
+  readonly minClientVersion?: string
   /** Initial `$admission.schedule` history-admission schedule (defaults to open CRDT `{ kind: 'open' }`). */
   readonly admissionSchedule?: readonly { readonly effectiveAfterMs: bigint | number; readonly policy: JsonValue }[]
   /**
@@ -421,6 +429,9 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     if (p.allowMutableReducer !== true) sealReducers[p.topic] = true
   }
 
+  if (options.minClientVersion !== undefined && !isValidSemver(options.minClientVersion)) {
+    throw new Error('GENESIS_INVALID_CLIENT_VERSION')
+  }
   const initialTopics: Record<string, JsonValue> = {
     $admission: {
       members,
@@ -428,6 +439,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
       schedule,
       ...(options.logTargets !== undefined ? { logTargets: options.logTargets as unknown as JsonValue } : options.enableBranches === true ? { logTargets: { sources: [], registryTopic: '$branches' } } : {}),
       ...(options.snapshotTrust === undefined ? {} : { snapshotTrust: options.snapshotTrust }),
+      ...(options.minClientVersion === undefined ? {} : { minClientVersion: options.minClientVersion }),
       ...(options.signalPolicy === undefined ? {} : { signals: options.signalPolicy }),
       ...(options.topicAccess === undefined ? {} : { topicAccess: options.topicAccess as unknown as JsonValue }),
     },
@@ -455,9 +467,14 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     initialTopics.$builders = {
       builders: [...new Set(options.builders.builders)].sort(),
       auditors: [...new Set(options.builders.auditors ?? [])].sort(),
+      ...(options.builders.verifiers === undefined ? {} : { verifiers: [...new Set(options.builders.verifiers)].sort() }),
       threshold: options.builders.threshold ?? 1,
       requireAudit: options.builders.requireAudit ?? false,
       requireMountApproval: options.builders.requireMountApproval ?? null,
+      ...(options.builders.requireVerifiable === undefined ? {} : { requireVerifiable: options.builders.requireVerifiable as unknown as JsonValue }),
+      ...(options.builders.topicPolicies === undefined || Object.keys(options.builders.topicPolicies).length === 0
+        ? {}
+        : { topicPolicies: options.builders.topicPolicies as unknown as JsonValue }),
     }
   }
 

@@ -48,7 +48,7 @@ import { ensureVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmIm
 import { executionAuthorHead, ExecutionMissingDependencyError, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
 import type { ReducerHost } from './reducer-host.js'
 import { MissingDependencyError, OperationalTimeoutError } from './sandbox-errors.js'
-export { MissingDependencyError, OperationalTimeoutError } from './sandbox-errors.js'
+export { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 
 export const QUICKJS_RUNTIME_ID = 'quickjs-ng@0.32.0'
 export const CRYPTO_BUILTIN_ID = 'crypto@2'

@@ -8,12 +8,18 @@ import {
   type PutPackageInput,
 } from '@chronolog/records'
 import { canonicalJson, type TopicBinding } from '@chronolog/protocol'
+import { STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
 import type { GenesisCasNode, PackedBundleInput } from './genesis.js'
 
 /** The live `$reducers` state (or the part of it this plan reads). */
 export interface ReducersStateLike {
   readonly imports?: Readonly<Record<string, string>>
   readonly topics?: Readonly<Record<string, TopicBinding>>
+}
+
+/** The live `$seals` state (or the reducer seal map this plan consults). */
+export interface SealsStateLike {
+  readonly reducers?: Readonly<Record<string, boolean>>
 }
 
 export interface PlanReducerSyncOptions {
@@ -27,6 +33,19 @@ export interface PlanReducerSyncOptions {
   readonly bundle?: PackedBundleInput
   /** Application topic bindings the template declares. */
   readonly topics?: Readonly<Record<string, TopicBinding>>
+  /**
+   * Include pinned `chronolog/*` standard modules from this Chronolog build:
+   * - `true`: diff every `chronolog/*` specifier currently present in `current.imports`.
+   * - `string[]`: diff those specific `chronolog/*` standard specifiers.
+   * Explicit `imports` entries always take precedence.
+   */
+  readonly includeStandardModules?: boolean | readonly string[]
+  /**
+   * Optional `$seals` state (`session.topic('$seals')`): sealed topics and the imports they pin
+   * are excluded from `input` and reported in `blockedBySeals` instead of producing an op the
+   * kernel will reject.
+   */
+  readonly seals?: SealsStateLike | null
 }
 
 export interface ReducerSyncPlan {
@@ -36,6 +55,8 @@ export interface ReducerSyncPlan {
   readonly casNodes: readonly GenesisCasNode[]
   readonly changedImports: readonly string[]
   readonly changedTopics: readonly string[]
+  /** Sealed topic names (`$seals.reducers`) whose planned binding or import changes were skipped. */
+  readonly blockedBySeals: readonly string[]
 }
 
 const sameBinding = (a: TopicBinding | undefined, b: TopicBinding): boolean => a !== undefined
@@ -61,6 +82,25 @@ export async function planReducerSync(options: PlanReducerSyncOptions): Promise<
   const add = (hash: string, bytes: Uint8Array, partition: CasPartition): void => {
     nodes.set(`${partition}:${hash}`, { hash, bytes: bytes.slice(), partition })
   }
+  if (options.includeStandardModules === true) {
+    for (const spec of Object.keys(current.imports ?? {})) {
+      if (!Object.hasOwn(STANDARD_MODULE_SOURCES, spec)) continue
+      const source = STANDARD_MODULE_SOURCES[spec]!
+      const bytes = utf8(source)
+      const hash = computeCasHash(bytes)
+      wanted[spec] = `cas:sha256-${hash}`
+      add(hash, bytes, 'public')
+    }
+  } else if (options.includeStandardModules !== undefined && options.includeStandardModules !== false) {
+    for (const spec of options.includeStandardModules) {
+      if (!Object.hasOwn(STANDARD_MODULE_SOURCES, spec)) throw new Error(`UNKNOWN_STANDARD_MODULE:${spec}`)
+      const source = STANDARD_MODULE_SOURCES[spec]!
+      const bytes = utf8(source)
+      const hash = computeCasHash(bytes)
+      wanted[spec] = `cas:sha256-${hash}`
+      add(hash, bytes, 'public')
+    }
+  }
   for (const [spec, source] of Object.entries(options.imports ?? {})) {
     const bytes = utf8(source)
     const hash = computeCasHash(bytes)
@@ -81,12 +121,44 @@ export async function planReducerSync(options: PlanReducerSyncOptions): Promise<
     for (const [spec, ref] of Object.entries(options.bundle.imports)) wanted[spec] = ref
     for (const node of options.bundle.casNodes) add(node.hash, node.bytes, node.partition)
   }
+
+  const sealedTopics = new Set(
+    Object.entries(options.seals?.reducers ?? {})
+      .filter(([, pinned]) => pinned === true)
+      .map(([topic]) => topic),
+  )
+  const sealedImportSpecs = new Map<string, string[]>()
+  for (const topic of sealedTopics) {
+    const mod = current.topics?.[topic]?.module
+    if (typeof mod === 'string' && !mod.startsWith('cas:sha256-')) {
+      const list = sealedImportSpecs.get(mod) ?? []
+      list.push(topic)
+      sealedImportSpecs.set(mod, list)
+    }
+  }
+  const blocked = new Set<string>()
   const imports: Record<string, string> = {}
-  for (const [spec, ref] of Object.entries(wanted)) if (current.imports?.[spec] !== ref) imports[spec] = ref
+  for (const [spec, ref] of Object.entries(wanted)) {
+    if (current.imports?.[spec] === ref) continue
+    const blockers = sealedImportSpecs.get(spec)
+    if (blockers !== undefined) {
+      for (const topic of blockers) blocked.add(topic)
+      continue
+    }
+    imports[spec] = ref
+  }
   const topics: Record<string, TopicBinding> = {}
-  for (const [topic, binding] of Object.entries(options.topics ?? {})) if (!sameBinding(current.topics?.[topic], binding)) topics[topic] = binding
+  for (const [topic, binding] of Object.entries(options.topics ?? {})) {
+    if (sameBinding(current.topics?.[topic], binding)) continue
+    if (sealedTopics.has(topic)) {
+      blocked.add(topic)
+      continue
+    }
+    topics[topic] = binding
+  }
   const changedImports = Object.keys(imports).sort()
   const changedTopics = Object.keys(topics).sort()
+  const blockedBySeals = [...blocked].sort()
   // Only the nodes reachable from changed imports travel with the upgrade.
   const neededRoots = new Set(changedImports.map(spec => imports[spec]!.replace(/^cas:sha256-/u, '')))
   const casNodes = neededRoots.size === 0 ? [] : options.packages === undefined && options.bundle === undefined
@@ -100,6 +172,7 @@ export async function planReducerSync(options: PlanReducerSyncOptions): Promise<
     casNodes,
     changedImports,
     changedTopics,
+    blockedBySeals,
   }
 }
 

@@ -14,6 +14,9 @@ import {
 } from '@chronolog/records'
 import {
   canonicalJson,
+  CHRONOLOG_VERSION,
+  compareSemver,
+  isValidSemver,
   verifyBranchOrigin,
   decodeLogGenesis,
   encodeLogGenesis,
@@ -240,6 +243,8 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
   readonly derivationVerification?: VerificationMode | { readonly mode: VerificationMode; readonly sampleRate?: number }
   /** Optional WASI runners used when `sample`/`full` background auditing evaluates `wasi-cas-v1` verifications. */
   readonly verificationWasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
+  /** Override this client's SemVer used for advisory `$admission.minClientVersion` checks (defaults to `CHRONOLOG_VERSION`). */
+  readonly clientVersion?: string
   readonly release: () => void | Promise<void>
 }
 
@@ -283,6 +288,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   readonly #release: () => void | Promise<void>
   readonly #blindHostMode: boolean
   readonly #snapshotBootstrap: boolean
+  readonly #clientVersion: string
   readonly #sandboxOptions: QuickJsSandboxOptions
   /** Automatic CAS GC (`autoGc`): bytes written that trigger a collection, or null when off. */
   readonly #autoGcBytes: number | null
@@ -374,6 +380,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     this.#release = options.release
     this.#blindHostMode = options.blindHostMode ?? false
     this.#snapshotBootstrap = options.snapshotBootstrap ?? true
+    const clientVersion = options.clientVersion ?? CHRONOLOG_VERSION
+    if (!isValidSemver(clientVersion)) throw new Error('INVALID_CLIENT_VERSION')
+    this.#clientVersion = clientVersion
     this.#autoGcBytes = options.autoGc === false ? null : Math.max(1, options.autoGc?.afterBytes ?? AUTO_GC_BYTES)
     if (this.#autoGcBytes !== null) cas.trackRecentWrites()
     this.#visibilityCleanup = onPageHidden(() => { void this.flushMaterializedCache().catch(() => undefined) })
@@ -758,6 +767,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const refutedBindings = findRefutedTopicBindings(this.#controlView().topics)
     const verificationAuditMismatches = [...this.#verificationAuditMismatches.values()]
     const verificationAuditSkipped = [...this.#verificationAuditSkipped.values()]
+    const minClientVersion = this.minClientVersion()
+    const clientUpgradeRecommended = minClientVersion !== null && compareSemver(this.#clientVersion, minClientVersion) < 0
+      ? Object.freeze({ current: this.#clientVersion, minimum: minClientVersion })
+      : undefined
     return Object.freeze({
       ...(pendingDependencies.length > 0 ? { pendingDependencies } : {}),
       ...(this.#kernel.stuck === null ? {} : { stuck: { ...this.#kernel.stuck, authorTimestampMs: this.#kernel.stuck.authorTimestampMs.toString() } }),
@@ -773,6 +786,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       materializationError: this.#materializationError,
       ...(this.#snapshots.rejections.length > 0 ? { snapshotRejections: this.#snapshots.rejections } : {}),
       snapshotTrusted: this.#snapshots.trusted,
+      ...(minClientVersion === null ? {} : { minClientVersion }),
+      ...(clientUpgradeRecommended === undefined ? {} : { clientUpgradeRecommended }),
       ...(refutedBindings.length > 0 ? { refutedBindings } : {}),
       ...(verificationAuditMismatches.length > 0 ? { verificationAuditMismatches } : {}),
       ...(verificationAuditSkipped.length > 0 ? { verificationAuditSkipped } : {}),
@@ -975,6 +990,24 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       awaitMaterialized: false,
       ...opFields({ ...options, authorTimestampMs: ts - 1n }),
       updates: [{ topic: '$reducers', input: { quarantine: opId } }],
+    })
+  }
+
+  /** Advisory minimum Chronolog outer-shell SemVer declared on `$admission.minClientVersion`, or null when unset. */
+  minClientVersion(): string | null {
+    const adm = this.#controlView().topics.$admission as { readonly minClientVersion?: unknown } | undefined
+    const v = adm && typeof adm === 'object' ? adm.minClientVersion : undefined
+    return isValidSemver(v) ? v : null
+  }
+
+  /** Set (or with `null`, clear) the advisory minimum Chronolog outer-shell SemVer on `$admission`. */
+  setMinClientVersion(version: string | null, options: OpOptions = {}): Promise<ApplicationOperation> {
+    if (version !== null && !isValidSemver(version)) throw new Error('INVALID_CLIENT_VERSION')
+    return this.submit({
+      visibility: 'public',
+      awaitMaterialized: true,
+      ...opFields(options),
+      updates: [{ topic: '$admission', input: { action: 'setMinClientVersion', version } }],
     })
   }
 

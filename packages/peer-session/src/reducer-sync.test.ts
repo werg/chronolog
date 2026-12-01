@@ -28,5 +28,61 @@ describe('planReducerSync', () => {
     const config = await planReducerSync({ current, topics: { main: { module: 'app/main', config: { x: true } } } })
     expect(config.changedTopics).toEqual(['main'])
     expect(config.changedImports).toEqual([])
+    expect(config.blockedBySeals).toEqual([])
+  })
+
+  it('diffs pinned standard modules and skips topics/imports blocked by $seals', async () => {
+    const creator = await createSigningIdentity()
+    const created = await createLogGenesis({
+      creator: { publicKey: creator.publicKey, reader: true, writer: true, administrator: true },
+      privateLog: false,
+      imports: { 'app/main': V1, 'app/open': V1 },
+      topics: { main: { module: 'app/main' }, open: { module: 'app/open' } },
+    })
+    const current = created.genesis.initialTopics.$reducers as unknown as {
+      imports: Record<string, string>
+      topics: Record<string, { module: string }>
+    }
+
+    // Current genesis already has latest standard modules -> no diff.
+    const upToDate = await planReducerSync({ current, includeStandardModules: true })
+    expect(upToDate.input).toBeNull()
+    expect(upToDate.blockedBySeals).toEqual([])
+
+    // Simulate a log pinned to older standard module hashes.
+    const stale = {
+      ...current,
+      imports: {
+        ...current.imports,
+        'chronolog/admission': 'cas:sha256-' + '11'.repeat(32),
+        'chronolog/groups': 'cas:sha256-' + '22'.repeat(32),
+      },
+    }
+    const stdPlan = await planReducerSync({ current: stale, includeStandardModules: true })
+    expect(stdPlan.changedImports).toEqual(['chronolog/admission', 'chronolog/groups'])
+    expect(stdPlan.casNodes.length).toBe(2)
+
+    // With $admission sealed, chronolog/admission is skipped while chronolog/groups still upgrades.
+    const sealedStdPlan = await planReducerSync({
+      current: stale,
+      includeStandardModules: true,
+      seals: { reducers: { $admission: true } },
+    })
+    expect(sealedStdPlan.changedImports).toEqual(['chronolog/groups'])
+    expect(sealedStdPlan.blockedBySeals).toEqual(['$admission'])
+
+    // Explicit app template + sealed app topic: sealed topic & its import are skipped and reported.
+    const sealedAppPlan = await planReducerSync({
+      current,
+      imports: { 'app/main': V2, 'app/open': V2 },
+      topics: {
+        main: { module: 'app/main', config: { bumped: true } },
+        open: { module: 'app/open', config: { bumped: true } },
+      },
+      seals: { reducers: { main: true } },
+    })
+    expect(sealedAppPlan.changedImports).toEqual(['app/open'])
+    expect(sealedAppPlan.changedTopics).toEqual(['open'])
+    expect(sealedAppPlan.blockedBySeals).toEqual(['main'])
   })
 })

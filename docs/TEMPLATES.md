@@ -38,11 +38,18 @@ template upgrades.
 ```ts
 import { dryRunReducerUpgrade, planReducerSync } from '@chronolog/peer-session/kernel'
 
-const plan = await planReducerSync({ current: await session.topic('$reducers'), ...template })
+const plan = await planReducerSync({
+  current: await session.topic('$reducers'),
+  seals: await session.topic('$seals'),
+  includeStandardModules: true, // optional: also diff pinned chronolog/* std modules
+  ...template,
+})
 if (plan.input) {
   for (const spec of plan.changedImports) {
-    const dry = await dryRunReducerUpgrade({ specifier: spec, source: template.imports[spec] })
-    if (!dry.ok) throw Error(dry.error)
+    if (template.imports?.[spec] !== undefined) {
+      const dry = await dryRunReducerUpgrade({ specifier: spec, source: template.imports[spec] })
+      if (!dry.ok) throw Error(dry.error)
+    }
   }
   await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: plan.casNodes, retentions: [], evidence: [] })
   await session.submit({ visibility: 'public', operationId: `template-${version}`, updates: [{ topic: '$reducers', input: plan.input }] })
@@ -51,18 +58,48 @@ if (plan.input) {
 
 `planReducerSync` compares the template's refs and bindings with the log's current
 `$reducers` and returns only what differs; `input` is `null` when the log already runs the
-template. It never removes an import or a binding and does not sign. Upgrades are ordinary
-public `$reducers` operations ordered like any other, so a peer that authored offline under
-the old reducer converges deterministically: its operations replay under whichever reducer
-the canonical order selects. Keep upgrades compatible with existing state (add tables,
-columns and actions; never reinterpret stored rows), and remember that a topic's key group is
-immutable once bound on a private log.
+template. Pass `includeStandardModules: true` (or a list of `chronolog/*` specifiers) to also
+upgrade pinned standard modules (`chronolog/admission`, `chronolog/groups`, etc.) to the
+installed Chronolog version, and pass `seals` (`session.topic('$seals')`) so sealed topics and
+their pinned imports are excluded from `input` and reported in `plan.blockedBySeals` rather than
+failing at commit time. It never removes an import or a binding and does not sign. Upgrades are
+ordinary public `$reducers` operations ordered like any other, so a peer that authored offline
+under the old reducer converges deterministically: its operations replay under whichever reducer
+the canonical order selects. Keep upgrades compatible with existing state (add tables, columns
+and actions; never reinterpret stored rows), and remember that a topic's key group is immutable
+once bound on a private log.
+
+## Upgrade governance & outer-shell versions
+
+A log can choose its upgrade posture per topic:
+
+- **Admin-managed (default):** `chronolog/admission:adminOnlyReducers` lets administrators apply
+  template and standard-module upgrades.
+- **Trusted-authority-only (per topic or whole log):** configure `builders.topicPolicies` on
+  `$builders` (`chronolog/builders:attestedReducers`). Listing a topic (or `'*'`) with
+  `allowAdminBypass: false` (the default for listed entries) requires valid Ed25519 build (and
+  optional audit) claims from that topic's `authorities` even when an administrator submits the
+  upgrade, and blocks topic deletion (`protected_topic_cannot_delete`). Seal `$reducers` and
+  path-seal `$builders.topicPolicies` (`'frozen'` or `'append-only'`) in `$seals` so administrators
+  cannot weaken or remove those policies while still choosing when to apply signed releases.
+- **Immutable:** seal topics in `$seals.reducers` (or set `frozenReducers: true` at genesis) so
+  pinned reducer hashes never change.
+
+For the **outer shell** (the Chronolog runtime itself), inspect `CHRONOLOG_RUNTIME_INFO`
+(`{ version, protocol, runtime }`). Outer-shell releases follow SemVer and interoperate across
+patch/minor versions as long as a client supports the log's exact deterministic
+`$reducers.runtime` manifest (`TopicKernel` rejects unsupported JS/builtin versions with
+`UnsupportedReducerRuntimeError` rather than diverging). Administrators can also set an advisory
+`$admission.minClientVersion` (`createLogGenesis({ minClientVersion })` or
+`session.setMinClientVersion('0.2.0')`); clients running an older SemVer still read and replay
+normally while surfacing `session.status.clientUpgradeRecommended`.
 
 ## Agents
 
-Agents that produce logs from templates should: keep the template in the repository next to
-its consumers, version it, create one log per unit of work rather than reusing a log for
-unrelated work, upgrade existing logs with `planReducerSync` after a dry run, and never
-change the meaning of rows a previous version wrote. Tendriller builds its page templates and
-per-session companion pages on this (`tendril page new --template`, `tendril page
-sync-template`).
+Agents that produce logs from templates should: check `CHANGELOG.md` (split into Outer Shell vs.
+On-Log notes) and `CHRONOLOG_RUNTIME_INFO`, keep the template in the repository next to its
+consumers, version it, create one log per unit of work rather than reusing a log for unrelated
+work, upgrade existing logs with `planReducerSync({ current, seals, includeStandardModules, ... })`
+after a dry run, and never change the meaning of rows a previous version wrote. Tendriller builds
+its page templates and per-session companion pages on this (`tendril page new --template`,
+`tendril page sync-template`).

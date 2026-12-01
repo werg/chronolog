@@ -50,8 +50,9 @@ const inputs = [...new Set([
 const changed = git(['status', '--porcelain', '--untracked-files=all', '--', ...inputs]).trim();
 if (changed && !values['allow-dirty']) throw new Error('PACK_PACKAGE_REQUIRES_CLEAN_INPUTS');
 const dirty = Boolean(changed);
+const baseVersion = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
 const suffix = `${source.slice(0, 8)}${dirty ? '-dirty' : ''}`;
-const version = `0.0.0-g${suffix}`;
+const version = `${baseVersion}-g${suffix}`;
 
 await rm(packageRoot, { force: true, recursive: true });
 await mkdir(packageRoot, { recursive: true });

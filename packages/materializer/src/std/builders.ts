@@ -38,6 +38,8 @@ const MAX_DISTRUSTED = 4096;
 const MAX_ROUNDS = 8;
 const MAX_FAULTS = 256;
 const MAX_SANCTION_LOG = 512;
+const MAX_TOPIC_POLICIES = 256;
+const TOPIC_POLICY_KEYS = ['authorities', 'auditors', 'threshold', 'requireAudit', 'requireMountApproval', 'requireVerifiable', 'allowAdminBypass', 'adminSubmitOnly'];
 
 function isAdmin(ctx, actor) {
   return ctx.can('administrator', actor);
@@ -45,6 +47,91 @@ function isAdmin(ctx, actor) {
 
 function uniqueSortedHex(list) {
   return Array.from(new Set((Array.isArray(list) ? list : []).filter(k => typeof k === 'string' && HEX32.test(k)))).sort();
+}
+
+function validPolicyTopicName(topic) {
+  return typeof topic === 'string' && topic.length > 0 && topic.length <= 128 &&
+    topic !== '__proto__' && topic !== 'constructor' && topic !== 'prototype';
+}
+
+function normalizeTopicPolicy(raw, strict) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (strict && Object.keys(raw).some(k => !TOPIC_POLICY_KEYS.includes(k))) return null;
+  const out = {};
+  if (raw.authorities !== undefined) {
+    if (!Array.isArray(raw.authorities) || (strict && raw.authorities.some(k => typeof k !== 'string' || !HEX32.test(k)))) return null;
+    out.authorities = uniqueSortedHex(raw.authorities);
+  }
+  if (raw.auditors !== undefined) {
+    if (!Array.isArray(raw.auditors) || (strict && raw.auditors.some(k => typeof k !== 'string' || !HEX32.test(k)))) return null;
+    out.auditors = uniqueSortedHex(raw.auditors);
+  }
+  if (raw.threshold !== undefined) {
+    if (typeof raw.threshold !== 'number' || !Number.isSafeInteger(raw.threshold) || raw.threshold < 1) return null;
+    out.threshold = raw.threshold;
+  }
+  if (raw.requireAudit !== undefined) {
+    if (typeof raw.requireAudit !== 'boolean') return null;
+    out.requireAudit = raw.requireAudit;
+  }
+  if (raw.requireMountApproval !== undefined) {
+    if (raw.requireMountApproval !== null && (typeof raw.requireMountApproval !== 'string' || raw.requireMountApproval.length === 0)) return null;
+    out.requireMountApproval = raw.requireMountApproval;
+  }
+  if (raw.requireVerifiable !== undefined) {
+    if (typeof raw.requireVerifiable !== 'boolean') return null;
+    out.requireVerifiable = raw.requireVerifiable;
+  }
+  if (raw.allowAdminBypass !== undefined) {
+    if (typeof raw.allowAdminBypass !== 'boolean') return null;
+    out.allowAdminBypass = raw.allowAdminBypass;
+  }
+  if (raw.adminSubmitOnly !== undefined) {
+    if (typeof raw.adminSubmitOnly !== 'boolean') return null;
+    out.adminSubmitOnly = raw.adminSubmitOnly;
+  }
+  return out;
+}
+
+function normalizeTopicPolicies(raw, strict) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return strict ? null : {};
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_TOPIC_POLICIES) return strict ? null : {};
+  const out = {};
+  for (const [topic, policy] of entries) {
+    if (!validPolicyTopicName(topic)) {
+      if (strict) return null;
+      continue;
+    }
+    const norm = normalizeTopicPolicy(policy, strict);
+    if (norm === null) {
+      if (strict) return null;
+      continue;
+    }
+    out[topic] = norm;
+  }
+  return out;
+}
+
+function resolveTopicPolicy(cfg, topic) {
+  const tp = cfg.topicPolicies;
+  if (!tp || typeof tp !== 'object') return null;
+  if (Object.prototype.hasOwnProperty.call(tp, topic)) return tp[topic];
+  if (Object.prototype.hasOwnProperty.call(tp, '*')) return tp['*'];
+  return null;
+}
+
+function effectiveTopicPolicy(cfg, topic, policy) {
+  return {
+    authorities: Array.isArray(policy.authorities) ? policy.authorities : cfg.builders,
+    auditors: Array.isArray(policy.auditors) ? policy.auditors : cfg.auditors,
+    threshold: typeof policy.threshold === 'number' ? policy.threshold : cfg.threshold,
+    requireAudit: typeof policy.requireAudit === 'boolean' ? policy.requireAudit : cfg.requireAudit,
+    requireMountApproval: policy.requireMountApproval !== undefined ? policy.requireMountApproval : cfg.requireMountApproval,
+    requireVerifiable: typeof policy.requireVerifiable === 'boolean' ? policy.requireVerifiable : cfg.requireVerifiable.reducers,
+    allowAdminBypass: policy.allowAdminBypass === true,
+    adminSubmitOnly: typeof policy.adminSubmitOnly === 'boolean' ? policy.adminSubmitOnly : topic.startsWith('$'),
+  };
 }
 
 function claimMessage(p) {
@@ -79,6 +166,7 @@ function normalize(state) {
   const s = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
   const rv = s.requireVerifiable && typeof s.requireVerifiable === 'object' ? s.requireVerifiable : {};
   const sanctions = s.sanctions && typeof s.sanctions === 'object' ? s.sanctions : {};
+  const topicPolicies = normalizeTopicPolicies(s.topicPolicies, false);
   return {
     builders: uniqueSortedHex(s.builders),
     auditors: uniqueSortedHex(s.auditors),
@@ -91,6 +179,7 @@ function normalize(state) {
       publications: rv.publications === true,
       ...(rv.verifications === true ? { verifications: true } : {}),
     },
+    ...(Object.keys(topicPolicies).length > 0 ? { topicPolicies } : {}),
     quorum: Number.isSafeInteger(s.quorum) && s.quorum >= 2 ? s.quorum : 2,
     sanctions: {
       onRefuted: SANCTIONS.includes(sanctions.onRefuted) ? sanctions.onRefuted : 'distrust',
@@ -146,6 +235,12 @@ function configure(cur, input) {
   if (input.maxOpenChallenges !== undefined) {
     if (!Number.isSafeInteger(input.maxOpenChallenges) || input.maxOpenChallenges < 1 || input.maxOpenChallenges > 256) return null;
     next.maxOpenChallenges = input.maxOpenChallenges;
+  }
+  if (input.topicPolicies !== undefined) {
+    const tp = normalizeTopicPolicies(input.topicPolicies, true);
+    if (tp === null) return null;
+    if (Object.keys(tp).length > 0) next.topicPolicies = tp;
+    else delete next.topicPolicies;
   }
   return next;
 }
@@ -559,6 +654,33 @@ export const attestedBuilders = {
         : cur.builders.filter(k => k !== input.publicKey);
       return { ok: true, state: { ...cur, builders }, events: [{ topic: '$builders.updated', payload: { threshold: cur.threshold, quorum: cur.quorum } }] };
     }
+    if (action === 'setTopicPolicy') {
+      if (!validPolicyTopicName(input.topic)) return { ok: false, code: 'invalid_topic_policy' };
+      const norm = normalizeTopicPolicy(input.policy, true);
+      if (norm === null) return { ok: false, code: 'invalid_topic_policy' };
+      const topicPolicies = { ...(cur.topicPolicies || {}), [input.topic]: norm };
+      if (Object.keys(topicPolicies).length > MAX_TOPIC_POLICIES) return { ok: false, code: 'topic_policy_limit' };
+      return {
+        ok: true,
+        state: { ...cur, topicPolicies },
+        events: [{ topic: '$builders.topic_policy_set', payload: { topic: input.topic } }],
+      };
+    }
+    if (action === 'removeTopicPolicy') {
+      if (!validPolicyTopicName(input.topic)) return { ok: false, code: 'invalid_topic_policy' };
+      const prev = cur.topicPolicies || {};
+      if (!Object.prototype.hasOwnProperty.call(prev, input.topic)) return { ok: false, code: 'topic_policy_not_found' };
+      const topicPolicies = { ...prev };
+      delete topicPolicies[input.topic];
+      const next = { ...cur };
+      if (Object.keys(topicPolicies).length > 0) next.topicPolicies = topicPolicies;
+      else delete next.topicPolicies;
+      return {
+        ok: true,
+        state: next,
+        events: [{ topic: '$builders.topic_policy_removed', payload: { topic: input.topic } }],
+      };
+    }
     if (action !== 'configure' && action !== 'setPolicy') return { ok: false, code: 'unknown_builders_action' };
     const next = configure(cur, input);
     if (next === null) return { ok: false, code: 'invalid_builders_input' };
@@ -578,17 +700,56 @@ export const attestedBuilders = {
       if (input.kind === 'openChallenges') {
         return Object.keys(cur.challenges).filter(k => cur.challenges[k].status === 'open').sort();
       }
+      if (input.kind === 'topicPolicies') return cur.topicPolicies || {};
+      if (input.kind === 'topicPolicy' && typeof input.topic === 'string') {
+        const raw = resolveTopicPolicy(cur, input.topic);
+        return raw === null ? null : effectiveTopicPolicy(cur, input.topic, raw);
+      }
     }
     return cur;
   },
 };
 
+function verifyRefAgainstPolicy(cfg, ctx, ref, drvRef, policy, attestations, detailPrefix) {
+  if (policy.requireMountApproval) {
+    const found = ctx.mountQuery(policy.requireMountApproval, 'packages', { query: 'resolveByHash', pkgRef: ref });
+    if (!found || found.revoked) {
+      return { ok: false, code: 'mount_approval_required', detail: 'Package not approved in mount ' + policy.requireMountApproval + ': ' + ref };
+    }
+  }
+  if (policy.authorities.length === 0) {
+    return { ok: false, code: 'authority_keys_required', detail: detailPrefix + ref };
+  }
+  const buildSigners = new Set();
+  const auditSigners = new Set();
+  for (const att of attestations) {
+    if (verifiedClaim(att) === null || isDistrusted(cfg, att.signer)) continue;
+    if (att.payload.kind === 'build' && att.payload.outputRef === ref && policy.authorities.includes(att.signer) &&
+        (drvRef === undefined || drvRef === att.payload.drvRef)) {
+      buildSigners.add(att.signer);
+    }
+    if (att.payload.kind === 'audit' && att.payload.outputRef === ref && policy.auditors.includes(att.signer)) {
+      if (att.payload.verdict === 'revoked') {
+        return { ok: false, code: 'package_revoked', detail: 'Package revoked by trusted auditor: ' + ref };
+      }
+      if (att.payload.verdict === 'approved') auditSigners.add(att.signer);
+    }
+  }
+  if (buildSigners.size < policy.threshold) {
+    return { ok: false, code: 'build_attestation_threshold_unmet', detail: 'Need ' + policy.threshold + ' builder attestations for ' + ref };
+  }
+  if (policy.requireAudit && auditSigners.size < 1) {
+    return { ok: false, code: 'audit_attestation_required', detail: 'Need approved auditor attestation for ' + ref };
+  }
+  return { ok: true };
+}
+
 /**
  * Governed $reducers policy that accepts upgrades either from an administrator
  * OR via M-of-N verified build claims from $builders builders (never distrusted ones), plus
- * optional audit claims and a mounted Registry approval. A binding may record its provenance as
- * \`derivation\` (the drvRef its module was built by); build claims must then name that derivation,
- * and \`requireVerifiable.reducers\` requires a verifiable one for every new binding.
+ * optional audit claims and a mounted Registry approval. Per-topic entries in
+ * \`$builders.topicPolicies\` (or \`'*'\`) can lock individual topics to trusted authorities so that
+ * not even log administrators can bypass attestations or delete the protected topic.
  */
 export const attestedReducers = {
   reduce(state, tx, ctx) {
@@ -599,99 +760,177 @@ export const attestedReducers = {
       return { ok: false, code: 'admin_required', detail: 'Only administrators may change fuel policy, the unmetered allowlist or quarantines' };
     }
     const cfg = normalize(ctx.topic('$builders'));
-    const imports = { ...((state && state.imports) || {}), ...(input.imports && typeof input.imports === 'object' ? input.imports : {}) };
-
-    const newRefs = [];
-    const provenance = {};
-    if (input.imports && typeof input.imports === 'object') {
-      for (const [, v] of Object.entries(input.imports)) {
-        if (v === null && !admin) return { ok: false, code: 'admin_required', detail: 'Only administrators may delete imports' };
-        if (typeof v === 'string' && CAS_REF.test(v)) newRefs.push(v);
+    const prevImports = (state && state.imports && typeof state.imports === 'object') ? state.imports : {};
+    const inputImports = (input.imports && typeof input.imports === 'object') ? input.imports : {};
+    const nextImports = { ...prevImports };
+    const changedImportSpecs = new Set();
+    const addedOrChangedImportRefs = [];
+    for (const [spec, v] of Object.entries(inputImports)) {
+      if (v === null) {
+        if (!admin) return { ok: false, code: 'admin_required', detail: 'Only administrators may delete imports' };
+        delete nextImports[spec];
+        changedImportSpecs.add(spec);
+      } else {
+        if (prevImports[spec] !== v) {
+          changedImportSpecs.add(spec);
+          if (typeof v === 'string' && CAS_REF.test(v)) addedOrChangedImportRefs.push({ spec, ref: v });
+        }
+        nextImports[spec] = v;
       }
     }
-    if (input.topics && typeof input.topics === 'object') {
-      for (const [topicName, binding] of Object.entries(input.topics)) {
+
+    const prevTopics = (state && state.topics && typeof state.topics === 'object') ? state.topics : {};
+    const inputTopics = (input.topics && typeof input.topics === 'object') ? input.topics : {};
+    const attestations = Array.isArray(input.attestations) ? input.attestations : [];
+
+    // Validate derivation & verification metadata on every incoming topic binding.
+    const provenance = {};
+    for (const [topicName, binding] of Object.entries(inputTopics)) {
+      if (binding === null) continue;
+      if (!binding || typeof binding !== 'object' || typeof binding.module !== 'string') continue;
+      const ref = CAS_REF.test(binding.module) ? binding.module : (typeof nextImports[binding.module] === 'string' ? nextImports[binding.module] : null);
+      if (binding.derivation !== undefined) {
+        if (typeof binding.derivation !== 'string' || !CAS_REF.test(binding.derivation) || ref === null) {
+          return { ok: false, code: 'invalid_binding_derivation', detail: topicName };
+        }
+        provenance[ref] = binding.derivation;
+      }
+      if (binding.verifications !== undefined) {
+        if (!binding.verifications || typeof binding.verifications !== 'object' || Array.isArray(binding.verifications)) {
+          return { ok: false, code: 'invalid_binding_verifications', detail: topicName };
+        }
+        for (const [specId, vref] of Object.entries(binding.verifications)) {
+          if (!vref || typeof vref !== 'object' || typeof vref.drvRef !== 'string' || !CAS_REF.test(vref.drvRef) ||
+              typeof vref.outputRef !== 'string' || !CAS_REF.test(vref.outputRef)) {
+            return { ok: false, code: 'invalid_binding_verifications', detail: topicName + ':' + specId };
+          }
+          if (cfg.requireVerifiable.verifications === true && !derivationVerifiable(vref.drvRef)) {
+            return { ok: false, code: 'verification_not_verifiable', detail: topicName + ':' + specId };
+          }
+        }
+      }
+    }
+
+    // Gather every topic directly named in input.topics OR indirectly affected by a changed import alias.
+    const affectedTopics = new Set(Object.keys(inputTopics));
+    if (changedImportSpecs.size > 0) {
+      for (const [topicName, binding] of Object.entries(prevTopics)) {
+        if (binding && typeof binding === 'object' && typeof binding.module === 'string' && changedImportSpecs.has(binding.module)) {
+          affectedTopics.add(topicName);
+        }
+      }
+    }
+
+    const unprotectedNewRefs = [];
+    const checkedImportSpecs = new Set();
+    let protectedUpgradesVerified = 0;
+
+    for (const topicName of Array.from(affectedTopics).sort()) {
+      const rawPolicy = resolveTopicPolicy(cfg, topicName);
+      const eff = rawPolicy === null ? null : effectiveTopicPolicy(cfg, topicName, rawPolicy);
+      const protectedNoBypass = eff !== null && !eff.allowAdminBypass;
+      const hasInputTopic = Object.prototype.hasOwnProperty.call(inputTopics, topicName);
+      const incoming = hasInputTopic ? inputTopics[topicName] : undefined;
+
+      if (hasInputTopic && incoming === null) {
+        if (!admin) return { ok: false, code: 'admin_required', detail: 'Only administrators may remove topic ' + topicName };
+        if (protectedNoBypass) return { ok: false, code: 'protected_topic_cannot_delete', detail: topicName };
+        continue;
+      }
+
+      const prevBinding = Object.prototype.hasOwnProperty.call(prevTopics, topicName) ? prevTopics[topicName] : null;
+      const nextBinding = hasInputTopic ? incoming : prevBinding;
+      const prevRef = resolvedBindingModule({ imports: prevImports }, prevBinding);
+      const nextRef = resolvedBindingModule({ imports: nextImports }, nextBinding);
+      if (nextBinding && typeof nextBinding.module === 'string' && !CAS_REF.test(nextBinding.module)) {
+        checkedImportSpecs.add(nextBinding.module);
+      }
+
+      if (protectedNoBypass) {
+        if (eff.adminSubmitOnly && !admin) {
+          return { ok: false, code: 'admin_required', detail: 'Only administrators may submit upgrades for ' + topicName };
+        }
+        if (nextRef === null || !CAS_REF.test(nextRef)) {
+          return { ok: false, code: 'protected_topic_invalid_module', detail: topicName };
+        }
+        if (nextRef !== prevRef) {
+          const drvRef = nextBinding && typeof nextBinding.derivation === 'string' ? nextBinding.derivation : undefined;
+          if (eff.requireVerifiable) {
+            if (drvRef === undefined) return { ok: false, code: 'derivation_required', detail: topicName };
+            if (!derivationVerifiable(drvRef)) return { ok: false, code: 'derivation_not_verifiable', detail: topicName };
+          }
+          const check = verifyRefAgainstPolicy(cfg, ctx, nextRef, drvRef, eff, attestations, topicName + ':');
+          if (!check.ok) return check;
+          protectedUpgradesVerified++;
+        } else if (!admin) {
+          return { ok: false, code: 'admin_or_attestation_required', detail: topicName };
+        }
+      } else {
         if (!admin && topicName.startsWith('$')) {
           return { ok: false, code: 'admin_required', detail: 'Only administrators may modify control topic ' + topicName };
         }
-        if (binding === null) {
-          if (!admin) return { ok: false, code: 'admin_required', detail: 'Only administrators may remove topic ' + topicName };
-          continue;
+        if (hasInputTopic && cfg.requireVerifiable.reducers && !topicName.startsWith('$')) {
+          const drvRef = nextBinding && typeof nextBinding.derivation === 'string' ? nextBinding.derivation : undefined;
+          if (drvRef === undefined) return { ok: false, code: 'derivation_required', detail: topicName };
+          if (!derivationVerifiable(drvRef)) return { ok: false, code: 'derivation_not_verifiable', detail: topicName };
         }
-        if (!binding || typeof binding !== 'object' || typeof binding.module !== 'string') continue;
-        const ref = CAS_REF.test(binding.module) ? binding.module : (typeof imports[binding.module] === 'string' ? imports[binding.module] : null);
-        if (binding.derivation !== undefined) {
-          if (typeof binding.derivation !== 'string' || !CAS_REF.test(binding.derivation) || ref === null) {
-            return { ok: false, code: 'invalid_binding_derivation', detail: topicName };
-          }
-          provenance[ref] = binding.derivation;
-        }
-        if (CAS_REF.test(binding.module)) newRefs.push(binding.module);
-        if (cfg.requireVerifiable.reducers && !topicName.startsWith('$')) {
-          if (binding.derivation === undefined) return { ok: false, code: 'derivation_required', detail: topicName };
-          if (!derivationVerifiable(binding.derivation)) return { ok: false, code: 'derivation_not_verifiable', detail: topicName };
-        }
-        if (binding.verifications !== undefined) {
-          if (!binding.verifications || typeof binding.verifications !== 'object' || Array.isArray(binding.verifications)) {
-            return { ok: false, code: 'invalid_binding_verifications', detail: topicName };
-          }
-          for (const [specId, vref] of Object.entries(binding.verifications)) {
-            if (!vref || typeof vref !== 'object' || typeof vref.drvRef !== 'string' || !CAS_REF.test(vref.drvRef) ||
-                typeof vref.outputRef !== 'string' || !CAS_REF.test(vref.outputRef)) {
-              return { ok: false, code: 'invalid_binding_verifications', detail: topicName + ':' + specId };
-            }
-            if (cfg.requireVerifiable.verifications === true && !derivationVerifiable(vref.drvRef)) {
-              return { ok: false, code: 'verification_not_verifiable', detail: topicName + ':' + specId };
-            }
-          }
+        if (nextRef !== null && CAS_REF.test(nextRef) && (nextRef !== prevRef || (hasInputTopic && CAS_REF.test(nextBinding.module)))) {
+          unprotectedNewRefs.push({ ref: nextRef, drvRef: nextBinding && typeof nextBinding.derivation === 'string' ? nextBinding.derivation : provenance[nextRef] });
         }
       }
     }
 
-    // If a mounted Registry approval policy is configured, verify every added/updated ref exists in the mount!
-    const requireMount = cfg.requireMountApproval;
-    if (requireMount && newRefs.length > 0) {
-      for (const ref of newRefs) {
-        const found = ctx.mountQuery(requireMount, 'packages', { query: 'resolveByHash', pkgRef: ref });
+    // Any newly staged/updated import not yet bound to an affected topic.
+    const wildcardRaw = cfg.topicPolicies && Object.prototype.hasOwnProperty.call(cfg.topicPolicies, '*') ? cfg.topicPolicies['*'] : null;
+    const wildcardEff = wildcardRaw === null ? null : effectiveTopicPolicy(cfg, '*', wildcardRaw);
+    for (const item of addedOrChangedImportRefs) {
+      if (checkedImportSpecs.has(item.spec)) continue;
+      if (wildcardEff !== null && !wildcardEff.allowAdminBypass) {
+        if (wildcardEff.adminSubmitOnly && !admin) {
+          return { ok: false, code: 'admin_required', detail: 'Only administrators may update specifier ' + item.spec };
+        }
+        const check = verifyRefAgainstPolicy(cfg, ctx, item.ref, provenance[item.ref], wildcardEff, attestations, item.spec + ':');
+        if (!check.ok) return check;
+        protectedUpgradesVerified++;
+      } else {
+        unprotectedNewRefs.push({ ref: item.ref, drvRef: provenance[item.ref] });
+      }
+    }
+
+    // Global mount approval applies to every unprotected new ref (admins and non-admins alike).
+    if (cfg.requireMountApproval && unprotectedNewRefs.length > 0) {
+      for (const item of unprotectedNewRefs) {
+        const found = ctx.mountQuery(cfg.requireMountApproval, 'packages', { query: 'resolveByHash', pkgRef: item.ref });
         if (!found || found.revoked) {
-          return { ok: false, code: 'mount_approval_required', detail: 'Package not approved in mount ' + requireMount + ': ' + ref };
+          return { ok: false, code: 'mount_approval_required', detail: 'Package not approved in mount ' + cfg.requireMountApproval + ': ' + item.ref };
         }
       }
     }
 
     if (!admin) {
-      if (cfg.builders.length === 0 || newRefs.length === 0) {
+      if (unprotectedNewRefs.length === 0 && protectedUpgradesVerified === 0) {
         return { ok: false, code: 'admin_or_attestation_required' };
       }
-      const attestations = Array.isArray(input.attestations) ? input.attestations : [];
-      for (const ref of newRefs) {
-        const buildSigners = new Set();
-        const auditSigners = new Set();
-        for (const att of attestations) {
-          if (verifiedClaim(att) === null || isDistrusted(cfg, att.signer)) continue;
-          if (att.payload.kind === 'build' && att.payload.outputRef === ref && cfg.builders.includes(att.signer) &&
-              (provenance[ref] === undefined || provenance[ref] === att.payload.drvRef)) {
-            buildSigners.add(att.signer);
-          }
-          if (att.payload.kind === 'audit' && att.payload.outputRef === ref && cfg.auditors.includes(att.signer)) {
-            if (att.payload.verdict === 'revoked') {
-              return { ok: false, code: 'package_revoked', detail: 'Package revoked by trusted auditor: ' + ref };
-            }
-            if (att.payload.verdict === 'approved') auditSigners.add(att.signer);
-          }
-        }
-        if (buildSigners.size < cfg.threshold) {
-          return { ok: false, code: 'build_attestation_threshold_unmet', detail: 'Need ' + cfg.threshold + ' builder attestations for ' + ref };
-        }
-        if (cfg.requireAudit && auditSigners.size < 1) {
-          return { ok: false, code: 'audit_attestation_required', detail: 'Need approved auditor attestation for ' + ref };
+      if (unprotectedNewRefs.length > 0) {
+        if (cfg.builders.length === 0) return { ok: false, code: 'admin_or_attestation_required' };
+        const defaultPolicy = {
+          authorities: cfg.builders,
+          auditors: cfg.auditors,
+          threshold: cfg.threshold,
+          requireAudit: cfg.requireAudit,
+          requireMountApproval: null,
+          requireVerifiable: false,
+        };
+        for (const item of unprotectedNewRefs) {
+          const check = verifyRefAgainstPolicy(cfg, ctx, item.ref, item.drvRef, defaultPolicy, attestations, '');
+          if (!check.ok) return check;
         }
       }
     }
 
     const res = reducersUpdate(state, input);
     if (!res.ok) return res;
-    const events = [{ topic: '$reducers.updated', payload: { author: tx.author, attested: !admin } }];
+    const events = [{ topic: '$reducers.updated', payload: { author: tx.author, attested: !admin || protectedUpgradesVerified > 0 } }];
     if (res.quarantined.length > 0) events.push({ topic: '$reducers.quarantined', payload: { author: tx.author, opIds: res.quarantined } });
     return { ok: true, state: res.state, events };
   },

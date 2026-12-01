@@ -11,7 +11,7 @@
  * - `admit(state, { logId, ops, evidence, pinnedFrontier }, ctx)`: pure read-only history
  *   admission over candidate operations and external evidence (checkpoints, quorum seals,
  *   fraud proofs, Merkle/L1 anchors, surgical descent checkpoints).
- * - `query(state, input, ctx)`: universal `{ kind: 'can' | 'members' | 'roster' | 'signals' | 'schedule' | 'snapshotTrust' | 'logTargets' | 'guardians' }` API
+ * - `query(state, input, ctx)`: universal `{ kind: 'can' | 'members' | 'roster' | 'signals' | 'schedule' | 'snapshotTrust' | 'minClientVersion' | 'logTargets' | 'guardians' }` API
  *   (`{ kind: 'signals', author }` resolves the first-match signal rules that apply to one author;
  *   `{ kind: 'members', publicKeys }` returns `{ [publicKey]: { member, reader } }` for just those keys).
  *
@@ -652,10 +652,29 @@ function isParanoid(adm) {
  * whatever is stored while the attested policy is paranoid (a concurrent field-level merge can
  * never reopen trust under paranoid mode).
  */
-/** Carry the page trust policy (\`snapshotTrust\`) across a preset's normalization. */
+const SEMVER_RE = /^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\\+([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?$/;
+
+function validClientVersion(v) {
+  return typeof v === 'string' && v.length > 0 && v.length <= 64 && SEMVER_RE.test(v);
+}
+
+/** Carry page-level settings (\`snapshotTrust\`, advisory \`minClientVersion\`) across preset normalization. */
 function keepTrustPolicy(state, cur) {
-  const mode = state && typeof state === 'object' ? state.snapshotTrust : undefined;
-  return SNAPSHOT_TRUST_MODES.includes(mode) && cur && typeof cur === 'object' ? { ...cur, snapshotTrust: mode } : cur;
+  if (!cur || typeof cur !== 'object' || !state || typeof state !== 'object') return cur;
+  const mode = state.snapshotTrust;
+  const minClientVersion = state.minClientVersion;
+  const hasTrust = SNAPSHOT_TRUST_MODES.includes(mode);
+  const hasMinVer = validClientVersion(minClientVersion);
+  if (!hasTrust && !hasMinVer) return cur;
+  return {
+    ...cur,
+    ...(hasTrust ? { snapshotTrust: mode } : {}),
+    ...(hasMinVer ? { minClientVersion } : {}),
+  };
+}
+
+function minClientVersionOf(cur) {
+  return validClientVersion(cur.minClientVersion) ? cur.minClientVersion : null;
 }
 
 function snapshotTrustOf(cur) {
@@ -682,6 +701,21 @@ function applyCommonAdminControlActions(cur, input, tx, mode) {
       ok: true,
       state: { ...cur, snapshotTrust: input.mode },
       events: [{ topic: '$admission.snapshot_trust_set', payload: { mode: input.mode } }],
+    };
+  }
+
+  // Advisory outer-shell minimum Chronolog SemVer (last writer wins; null clears).
+  if (input.action === 'setMinClientVersion') {
+    if (input.version !== null && !validClientVersion(input.version)) {
+      return { ok: false, code: 'invalid_client_version' };
+    }
+    const next = { ...cur };
+    if (input.version === null) delete next.minClientVersion;
+    else next.minClientVersion = input.version;
+    return {
+      ok: true,
+      state: next,
+      events: [{ topic: '$admission.min_client_version_set', payload: { version: input.version } }],
     };
   }
 
@@ -1386,6 +1420,7 @@ export function defineAdmission(model) {
         }
         if (input.kind === 'schedule') return normalizeSchedule(cur.schedule);
         if (input.kind === 'snapshotTrust') return snapshotTrustOf(cur);
+        if (input.kind === 'minClientVersion') return minClientVersionOf(cur);
         if (input.kind === 'logTargets') return normalizeLogTargets(cur.logTargets === undefined ? { sources: [] } : cur.logTargets);
         if (input.kind === 'guardians') return { guardians: cur.guardians ?? null, recoveryRequests: cur.recoveryRequests ?? {} };
         if (input.publicKey) return model.member(cur, input.publicKey);

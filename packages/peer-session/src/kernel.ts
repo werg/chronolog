@@ -121,6 +121,17 @@ export {
   claimId,
   createDerivationChallenge,
   CLAIM_FORMAT,
+  CHRONOLOG_VERSION,
+  CHRONOLOG_PROTOCOL_VERSIONS,
+  CHRONOLOG_RUNTIME_INFO,
+  isValidSemver,
+  parseSemver,
+  compareSemver,
+  checkRuntimeManifestCompatibility,
+  type ChronologRuntimeInfo,
+  type ParsedSemver,
+  type RuntimeCompatibilityResult,
+  type TopicUpgradePolicy,
   type SignedClaim,
   type ClaimPayload,
   type ClaimKind,
@@ -160,6 +171,7 @@ export {
   type ReducerSyncPlan,
   type PrivateReducerSyncPlan,
   type ReducersStateLike,
+  type SealsStateLike,
 } from './reducer-sync.js'
 export {
   collectCasRefsFromValue,
@@ -204,6 +216,7 @@ export {
   type ReplayHistoryEntry,
   type ResolvedHistoryNode,
   collectReducerModuleImports,
+  UnsupportedReducerRuntimeError,
   type ReducerModuleImports,
 } from '@chronolog/materializer'
 export {
