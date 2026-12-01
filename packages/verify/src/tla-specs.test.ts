@@ -17,6 +17,7 @@ const SPECS = [
   'KeyGroupsAndRewrap',
   'BranchingAndInclusion',
   'BuildersAndSpecSeals',
+  'UpgradeGovernance',
 ] as const
 
 describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {

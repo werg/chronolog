@@ -47,7 +47,7 @@ Defined in `@chronolog/records` (`verification-objects.ts`):
 `@chronolog/verify` shares the same verification engines between Chronolog's own repository and downstream applications:
 
 1. **Layer 1 — TLA+ Protocol Models (`specs/tla/`, checked via bounded `tla-ts` in `pnpm test`):**
-   - `SnapshotTrust.tla`, `PartitionParity.tla`, `KeyGroupsAndRewrap.tla`, `BranchingAndInclusion.tla`, `BuildersAndSpecSeals.tla`.
+   - `SnapshotTrust.tla`, `PartitionParity.tla`, `KeyGroupsAndRewrap.tla`, `BranchingAndInclusion.tla`, `BuildersAndSpecSeals.tla`, `UpgradeGovernance.tla`.
    - `createTlaTsDerivationRunner()` parses the checked `.cfg` (`INVARIANT`/`PROPERTY`) so any declared obligation not checked by the `.cfg` (or disabled by `livenessCheck: 'off'`) is reported `'inconclusive'` (never `'proved'`).
 2. **Layer 2 — Off-Log Cryptographic Protocol Models (`specs/crypto/`, run via `pnpm verify:crypto`):**
    - Tamarin models (`key_chain_and_groups.spthy`, `treekem_epochs.spthy`, `branch_scope_isolation.spthy`) and ProVerif observational-equivalence model (`anonymous_envelopes.pv`).
