@@ -23,6 +23,7 @@ import {
   type MaterializedRevision,
   type RevisionBasis,
 } from './session-types.js'
+import { resolveTopicName } from './topic-names.js'
 
 export const REPLAYED_BASIS: RevisionBasis = Object.freeze({ state: 'replayed', control: 'replayed' })
 
@@ -113,12 +114,14 @@ export function createReadView(applicationId: string, kernel: TopicKernel | null
   return {
     applicationId,
     revision,
-    topic(name: string): JsonValue | null {
+    topic(plain: string): JsonValue | null {
       checkLive()
+      const name = resolveTopicName(topicsSnap, plain)
       return Object.hasOwn(topicsSnap, name) ? structuredClone(topicsSnap[name]!) : null
     },
-    async query(topic: string, input?: JsonValue): Promise<JsonValue> {
+    async query(plain: string, input?: JsonValue): Promise<JsonValue> {
       checkLive()
+      const topic = resolveTopicName(topicsSnap, plain)
       if (kernel === null) return Object.hasOwn(topicsSnap, topic) ? structuredClone(topicsSnap[topic]!) : null
       return kernel.query(topic, input ?? null, topicsSnap, executionSnap)
     },
@@ -126,8 +129,9 @@ export function createReadView(applicationId: string, kernel: TopicKernel | null
       checkLive()
       return kernel === null ? null : hydrateExecutionRead(kernel.cas, () => executionReceipt(kernel.cas, executionView, opId)?.outcome ?? null)
     },
-    async topicLastOpId(topic: string): Promise<string | null> {
+    async topicLastOpId(plain: string): Promise<string | null> {
       checkLive()
+      const topic = resolveTopicName(topicsSnap, plain)
       return kernel === null ? null : hydrateExecutionRead(kernel.cas, () => executionTopicHead(kernel.cas, executionView, topic))
     },
     readEvents(eventOptions: ApplicationEventOptions = {}): ApplicationEventBatch {
@@ -155,6 +159,7 @@ export async function routeNamed(
   describe: () => Promise<ApplicationDescription | null>,
 ): Promise<{ readonly topic: string; readonly body: JsonValue } | null> {
   const topics = kernel.allReducerTopics()
+  name = resolveTopicName(kernel, name)
   if (Object.hasOwn(topics, name) || privateReducersGroupOf(name) !== null || privateSealsGroupOf(name) !== null || privatePublicationsGroupOf(name) !== null) {
     return { topic: name, body: normalizeJsonValue(input) }
   }
@@ -162,7 +167,11 @@ export async function routeNamed(
     ? { [key]: verb, ...(input as Record<string, JsonValue>) }
     : { [key]: verb, input: normalizeJsonValue(input) }
   const sep = name.includes('.') ? name.indexOf('.') : name.indexOf(':')
-  if (sep > 0 && Object.hasOwn(topics, name.slice(0, sep))) return { topic: name.slice(0, sep), body: wrap(name.slice(sep + 1)) }
+  if (sep > 0) {
+    // `journal:add` -> `g.<group>.journal` with action `add` (a held group topic's plain name).
+    const prefix = resolveTopicName(kernel, name.slice(0, sep))
+    if (Object.hasOwn(topics, prefix)) return { topic: prefix, body: wrap(name.slice(sep + 1)) }
+  }
   const appTopics = Object.keys(topics).filter(t => isApplicationTopic(t) && (topics[t] as { readonly module?: unknown } | undefined)?.module !== 'chronolog/source')
   if (appTopics.length !== 1) return null
   const topic = appTopics[0]!

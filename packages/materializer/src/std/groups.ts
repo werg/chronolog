@@ -563,8 +563,10 @@ export const keyGroups = {
       if (!HEX32.test(input.member || '')) return { ok: false, code: 'grant_boxes_invalid' };
       const roster = rosterOf(ctx, [input.member]);
       if (!roster.isReader(input.member)) return { ok: false, code: 'member_not_authorized' };
-      if (!canGrantFor(ctx, roster, tx.author, input.member)) return { ok: false, code: 'grant_not_authorized' };
       const view = groupView(cur.groups[gid]);
+      // A reader holding a non-default group's latest epoch may also grant it (it could share the key anyway).
+      const holderGrant = gid !== DEFAULT_GROUP && isReader(ctx, tx.author) && epochHolders(latestEpoch(view)).has(tx.author);
+      if (!holderGrant && !canGrantFor(ctx, roster, tx.author, input.member)) return { ok: false, code: 'grant_not_authorized' };
       // Under \`history: 'from-join'\` a current-epoch box opens the whole chain below it, so only an
       // administrator (trusted to know the member's join) or the member itself may grant one.
       if (view.policy.history === 'from-join' && !isAdmin(ctx, tx.author) && tx.author !== input.member) return { ok: false, code: 'history_from_join' };
@@ -790,6 +792,80 @@ export const privateGroups = {
     if (input.kind === 'canAccess' && typeof input.actor === 'string') return Boolean(g && Array.isArray(g.members) && g.members.includes(input.actor));
     if (input.kind === 'isAdmin' && typeof input.actor === 'string') return Boolean(g && Array.isArray(g.admins) && g.admins.includes(input.actor));
     return { groups };
+  },
+};
+
+// ---------------------------------------------------------------------------------------------
+// Member policy of one envelope group (\`g.<id>.members\`, inside the group's own partition).
+// ---------------------------------------------------------------------------------------------
+
+const MEMBER_SELECTOR = /^(?:owner|agents|role:(?:admin|writer|reader)|account:[A-Za-z0-9._:@+-]{1,128}|pk:[0-9a-f]{64})$/;
+const MAX_POLICY_SELECTORS = 256;
+
+/** A normalized policy \`{ label?, members, agents? }\` (selectors sorted, deduplicated), or null when invalid. */
+export function normalizeMemberPolicy(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.label !== undefined && (typeof raw.label !== 'string' || raw.label.length < 1 || raw.label.length > 64)) return null;
+  if (!Array.isArray(raw.members) || raw.members.length > MAX_POLICY_SELECTORS) return null;
+  for (const m of raw.members) if (typeof m !== 'string' || !MEMBER_SELECTOR.test(m)) return null;
+  if (raw.agents !== undefined && typeof raw.agents !== 'boolean') return null;
+  const members = Array.from(new Set(raw.members)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return { ...(raw.label === undefined ? {} : { label: raw.label }), members, ...(raw.agents === false ? { agents: false } : {}) };
+}
+
+/**
+ * Who a key group is meant for, kept encrypted under the group itself so only its members read
+ * it (the label and the selectors never reach the public log). Selectors: \`owner\` (the owner
+ * accounts), \`role:admin|writer|reader\` (members holding at least that role), \`account:<id>\`,
+ * \`agents\` (agent members) and \`pk:<hex>\`; \`agents: false\` keeps every agent out except by
+ * \`pk:\`. Peer-session \`group-policy.ts\` resolves them.
+ * Administrators write it (\`setPolicy\`, last writer wins in canonical
+ * order); admitting members evaluate it to grant the group's key (\`session.admitMember\`).
+ */
+export const memberPolicy = {
+  reduce(state, tx, ctx) {
+    if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
+    const input = tx.payload;
+    if (!input || typeof input !== 'object' || input.action !== 'setPolicy') return { ok: false, code: 'unknown_action' };
+    const policy = normalizeMemberPolicy(input.policy);
+    if (!policy) return { ok: false, code: 'member_policy_invalid' };
+    const revision = (state && Number.isSafeInteger(state.revision) ? state.revision : -1) + 1;
+    return { ok: true, state: { ...policy, revision }, events: [{ topic: 'groups.policy_set', payload: { revision } }] };
+  },
+  query(state) {
+    return state && typeof state === 'object' ? state : null;
+  },
+};
+
+/**
+ * Pending key-group work for members who hold (or are meant to hold) a group, written by an
+ * administrator that must not learn the group's key (a page agent excluded from it): each request
+ * is a \`chronolog-sealed/v1\` box addressed to the devices that can act on it (\`put\`), removed once
+ * done (\`resolve\`). Bound to an encrypted default-group topic; ids are opaque 64-hex.
+ */
+export const groupRequests = {
+  reduce(state, tx, ctx) {
+    if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
+    const input = tx.payload;
+    const requests = state && typeof state === 'object' && state.requests && typeof state.requests === 'object' ? { ...state.requests } : {};
+    if (!input || typeof input !== 'object' || !HEX32.test(input.id || '')) return { ok: false, code: 'invalid_input' };
+    if (input.action === 'put') {
+      const box = input.box;
+      if (!box || typeof box !== 'object' || Array.isArray(box) || box.format !== 'chronolog-sealed/v1' || !box.boxes || typeof box.boxes !== 'object') {
+        return { ok: false, code: 'request_box_invalid' };
+      }
+      requests[input.id] = { box, author: tx.author, atMs: Number(tx.authorTimestampMs) };
+      return { ok: true, state: { requests }, events: [{ topic: 'groups.request_put', payload: { id: input.id } }] };
+    }
+    if (input.action === 'resolve') {
+      if (!requests[input.id]) return { ok: true, state: { requests }, events: [] };
+      delete requests[input.id];
+      return { ok: true, state: { requests }, events: [{ topic: 'groups.request_resolved', payload: { id: input.id } }] };
+    }
+    return { ok: false, code: 'unknown_action' };
+  },
+  query(state) {
+    return state && typeof state === 'object' && state.requests && typeof state.requests === 'object' ? state.requests : {};
   },
 };
 `.trimStart()

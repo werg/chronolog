@@ -48,6 +48,8 @@ import {
   isControlTopic,
   normalizeJsonValue,
   selfIdentifiedGroupOf,
+  privateGroupTopic,
+  privateReducersTopic,
   type EncryptedOperationEnvelope,
   type JsonValue,
   type TopicUpdate,
@@ -61,6 +63,19 @@ import { keyedMapEntries, keyedMapGet, keyedMapKeys } from './keyed-map.js'
 import { unsealRecipientBox } from './sealed-boxes.js'
 import { CAS_GRANT_MIN_HOLDERS, INLINE_LOCKBOX_BYTES, readLockboxFromSet, resolveGrantedBox, writeLockboxGrant, writeLockboxSet } from './lockbox-set.js'
 import type { FactStore } from './fact-store.js'
+import { resolveTopicName } from './topic-names.js'
+import {
+  MEMBER_POLICY_BINDING,
+  isAgentMember,
+  matchesPolicy,
+  memberAccount,
+  memberPolicyOf,
+  memberPolicyTopic,
+  ownerAccountsOf,
+  policyHolders,
+  type MemberPolicy,
+  type PolicyMember,
+} from './group-policy.js'
 import type { ApplicationOperation, ApplicationSubmission } from './operation.js'
 import type {
   AdmissionRoster,
@@ -1011,6 +1026,7 @@ export class KeyGroups {
   async removalRotations(publicKey: string, rotateEpoch: boolean | undefined): Promise<TopicUpdate[]> {
     const updates: TopicUpdate[] = []
     if (!this.#o.privateLog) return updates
+    const unheld: string[] = []
     for (const group of Object.keys(this.keysState().groups).sort()) {
       const state = this.keysState().groups[group]
       const holds = latestEpochHolders(state).includes(publicKey)
@@ -1018,8 +1034,11 @@ export class KeyGroups {
         ? (rotateEpoch ?? this.keysPolicy(group).rotateOnRemove)
         : holds && this.keysPolicy(group).rotateOnRemove && rotateEpoch !== false
       if (!shouldRotate || (group === DEFAULT_KEY_GROUP && state !== undefined && state.currentEpoch < 0 && !holds)) continue
+      // Rotating teaches the author the new key: a replica outside the group never rotates it.
+      if (group !== DEFAULT_KEY_GROUP && this.groupKey(group, state?.currentEpoch ?? -1) === undefined) { unheld.push(group); continue }
       updates.push((await this.buildRotationUpdate(group, { excludeMembers: [publicKey] })).update)
     }
+    if (unheld.length > 0) throw Object.assign(new Error(`REMOVAL_NEEDS_GROUP_HOLDER:${unheld.join(',')}`), { code: 'REMOVAL_NEEDS_GROUP_HOLDER', groups: unheld })
     return updates
   }
 
@@ -1218,6 +1237,177 @@ export class KeyGroups {
     }
   }
 
+  // ---- member policies (group-policy.ts) ----
+
+  /** Bind `topics` (as `g.<group>.<name>`) and the policy topic in the group's encrypted partition. */
+  async #bindGroupTopics(
+    group: string,
+    topics: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue }>>,
+    imports: Readonly<Record<string, string>>,
+    withPolicy: boolean,
+    operationId?: string,
+  ): Promise<void> {
+    const bindings: Record<string, JsonValue> = {}
+    for (const [name, b] of Object.entries(topics)) {
+      bindings[privateGroupTopic(group, name)] = {
+        module: b.module,
+        ...(b.export === undefined ? {} : { export: b.export }),
+        ...(b.config === undefined ? {} : { config: b.config }),
+      }
+    }
+    if (withPolicy) bindings[memberPolicyTopic(group)] = { ...MEMBER_POLICY_BINDING }
+    const pinned: Record<string, JsonValue> = {}
+    const modules: Record<string, string> = {}
+    for (const [spec, val] of Object.entries(imports)) {
+      if (val.startsWith('cas:sha256-')) { pinned[spec] = val; continue }
+      const hash = await this.#o.cas.put(utf8(val), [], 'private')
+      pinned[spec] = `cas:sha256-${hash}`
+      modules[`cas:sha256-${hash}`] = val
+    }
+    const op = await this.#o.submit({
+      awaitMaterialized: true,
+      ...(operationId === undefined ? {} : { operationId: `${operationId}:topics` }),
+      updates: [{
+        topic: privateReducersTopic(group),
+        input: { imports: pinned, topics: bindings, ...(Object.keys(modules).length > 0 ? { modules } : {}) },
+      }],
+    })
+    const outcome = await op.materialized()
+    check(outcome.outcome === 'accepted', `GROUP_TOPICS_BIND_FAILED:${outcome.rejectionCode ?? outcome.outcome}`)
+  }
+
+  /** Roster members with the fields a policy reads (`attested`, `subject`). */
+  #policyMembers(): PolicyMember[] {
+    return this.#o.roster().members as unknown as PolicyMember[]
+  }
+
+  #ownerAccounts(): string[] {
+    return ownerAccountsOf(this.#o.roster().admission)
+  }
+
+  /** A group's member policy, when this replica holds the group (null otherwise). */
+  memberPolicy(group: string): MemberPolicy | null {
+    if (group === DEFAULT_KEY_GROUP) return null
+    return memberPolicyOf(this.#o.kernel().topic(memberPolicyTopic(group)))
+  }
+
+  /** Non-default envelope groups this replica holds the current key of and whose policy it reads. */
+  #heldPolicies(): { readonly group: string; readonly policy: MemberPolicy }[] {
+    const out: { readonly group: string; readonly policy: MemberPolicy }[] = []
+    for (const group of Object.keys(this.keysState().groups).sort()) {
+      if (group === DEFAULT_KEY_GROUP) continue
+      const ep = this.currentGroupEpoch(group)
+      if (ep < 0 || this.groupKey(group, ep) === undefined) continue
+      const policy = this.memberPolicy(group)
+      if (policy !== null) out.push({ group, policy })
+    }
+    return out
+  }
+
+  /**
+   * `grantGroupBoxes` companions of an admission: the current epoch of every held group whose
+   * policy selects the newcomer (flat epochs; a tree group is healed by `reconcilePolicies`).
+   * The admitter is the newcomer's `admittedBy`, so `chronolog/groups` accepts the grants in the
+   * same operation as `$admission.setMember`.
+   */
+  async policyGrantUpdates(target: PolicyMember & GroupMemberKeys): Promise<TopicUpdate[]> {
+    const updates: TopicUpdate[] = []
+    if (!this.#o.privateLog || this.#o.blindHostMode) return updates
+    const owners = this.#ownerAccounts()
+    for (const { group, policy } of this.#heldPolicies()) {
+      if (!matchesPolicy(policy, target, owners)) continue
+      const epochBoxes = await this.sealCurrentEpoch(group, KEYS_REGISTRY, target)
+      if (Object.keys(epochBoxes).length === 0) continue
+      updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: target.publicKey, ...await this.#grantBoxes(target.publicKey, epochBoxes, group) } })
+    }
+    return updates
+  }
+
+  /**
+   * What a group's policy asks of its holders: members it selects that lack the current epoch
+   * (`grant`) and holders it no longer selects (`remove`, a rotation).
+   */
+  policyPlan(group: string, policy: MemberPolicy | null = this.memberPolicy(group)): { readonly group: string; readonly desired: readonly string[]; readonly holders: readonly string[]; readonly grant: readonly string[]; readonly remove: readonly string[] } | null {
+    if (policy === null) return null
+    const desired = policyHolders(policy, this.#policyMembers(), this.#ownerAccounts())
+    const holders = latestEpochHolders(this.keysState().groups[group])
+    return {
+      group,
+      desired,
+      holders,
+      grant: desired.filter(pk => !holders.includes(pk)),
+      remove: holders.filter(pk => !desired.includes(pk)),
+    }
+  }
+
+  /**
+   * Bring every held group in line with its policy: grant the current epoch to selected members
+   * that lack it (any holder may), and rotate out holders the policy no longer selects (only an
+   * administrator the policy itself selects: a rotation teaches its author the new key, so a holder
+   * on its way out never rotates). Returns the groups it changed.
+   */
+  async reconcilePolicies(options: { readonly groups?: readonly string[] } = {}): Promise<{ readonly granted: number; readonly rotated: readonly string[] }> {
+    if (!this.#o.privateLog || this.#o.blindHostMode) return { granted: 0, rotated: [] }
+    await this.#o.flush()
+    let granted = 0
+    const rotated: string[] = []
+    const isAdmin = this.#o.isAdministrator(this.#self)
+    for (const { group, policy } of this.#heldPolicies()) {
+      if (options.groups !== undefined && !options.groups.includes(group)) continue
+      const plan = this.policyPlan(group, policy)
+      if (plan === null) continue
+      if (plan.remove.length > 0 && isAdmin && plan.desired.includes(this.#self) && this.keysPolicy(group).rotateOnRemove) {
+        const built = await this.buildRotationUpdate(group, { members: this.memberKeys(plan.desired) })
+        await this.#submitGroupOp([built.update], {})
+        rotated.push(group)
+        continue
+      }
+      const holdsTree = this.keysPolicy(group).distribution === 'tree'
+      for (const target of this.memberKeys(plan.grant)) {
+        if (holdsTree && isAdmin) { await this.api.addMember(group, target.publicKey); granted++; continue }
+        const epochBoxes = await this.sealCurrentEpoch(group, KEYS_REGISTRY, target)
+        if (Object.keys(epochBoxes).length === 0) continue
+        await this.#submitGroupOp([{ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: target.publicKey, ...await this.#grantBoxes(target.publicKey, epochBoxes, group) } }], {})
+        granted++
+      }
+    }
+    return { granted, rotated }
+  }
+
+  /**
+   * Who can read a topic (or a key group, or a group box), as this viewer may know it. The default
+   * group: every reader of the page. Another group: its current holders, with the policy's label and
+   * selectors, but only when this viewer holds the group itself; otherwise \`{ canRead: false }\` and
+   * nothing about its members.
+   */
+  visibility(target: string | { readonly group: string }): GroupVisibility {
+    const group = typeof target === 'string'
+      ? (HASH.test(target) ? target : this.topicGroup(resolveTopicName(this.#o.kernel(), target)))
+      : target.group
+    const members = this.#policyMembers()
+    const person = (m: PolicyMember): VisibleMember => ({
+      publicKey: m.publicKey,
+      ...(memberAccount(m) === null ? {} : { accountId: memberAccount(m)! }),
+      ...(typeof m.label === 'string' ? { label: m.label } : {}),
+      agent: isAgentMember(m),
+      self: m.publicKey === this.#self,
+    })
+    if (group === DEFAULT_KEY_GROUP) {
+      return { group, canRead: this.#o.privateLog ? members.some(m => m.publicKey === this.#self && m.reader !== false) : true, everyone: true, members: members.filter(m => m.reader !== false).map(person) }
+    }
+    const ep = this.currentGroupEpoch(group)
+    if (ep < 0 || this.groupKey(group, ep) === undefined) return { group, canRead: false, everyone: false, members: [] }
+    const holders = new Set(latestEpochHolders(this.keysState().groups[group]))
+    const policy = this.memberPolicy(group)
+    return {
+      group,
+      canRead: true,
+      everyone: false,
+      members: members.filter(m => holders.has(m.publicKey)).map(person),
+      ...(policy === null ? {} : { policy: { ...(policy.label === undefined ? {} : { label: policy.label }), members: policy.members, ...(policy.agents === false ? { agents: false } : {}) } }),
+    }
+  }
+
   /**
    * Key groups (`chronolog/groups`): the one model for every key this log distributes (the
    * `session.groups` API).
@@ -1243,7 +1433,34 @@ export class KeyGroups {
       this.keyGroupState(group, options.registry ?? KEYS_REGISTRY) ?? null,
 
     /** Key group a topic is bound to (`default` when unbound). */
-    groupOf: (topic: string): string => this.topicGroup(topic),
+    groupOf: (topic: string): string => this.topicGroup(resolveTopicName(this.#o.kernel(), topic)),
+
+    /** A held group's member policy (`{ label?, members, revision }`), or null. */
+    policy: (group: string): MemberPolicy | null => this.memberPolicy(group),
+
+    /** Set a group's member policy (administrators holding the group; written encrypted under it). */
+    setPolicy: async (group: string, policy: MemberPolicy, options: OpOptions = {}): Promise<ApplicationOperation> => {
+      check(group !== DEFAULT_KEY_GROUP && this.keysState().groups[group] !== undefined, 'GROUP_NOT_FOUND')
+      const ep = this.currentGroupEpoch(group)
+      check(ep >= 0 && this.groupKey(group, ep) !== undefined, 'GROUP_KEY_MISSING')
+      if (!Object.hasOwn(this.#o.kernel().allReducerTopics(), memberPolicyTopic(group))) await this.#bindGroupTopics(group, {}, {}, true)
+      const op = await this.#o.submit({
+        awaitMaterialized: true,
+        ...opFields(options),
+        updates: [{ topic: memberPolicyTopic(group), input: { action: 'setPolicy', policy: { ...(policy.label === undefined ? {} : { label: policy.label }), members: [...policy.members], ...(policy.agents === false ? { agents: false } : {}) } } }],
+      })
+      return op
+    },
+
+    /** Selected members lacking the current epoch (`grant`) and holders no longer selected (`remove`). */
+    plan: (group: string, policy?: MemberPolicy) =>
+      this.policyPlan(group, policy === undefined ? this.memberPolicy(group) : policy),
+
+    /** Grant and rotate held groups to match their policies (see `reconcilePolicies`). */
+    reconcile: (options: { readonly groups?: readonly string[] } = {}) => this.reconcilePolicies(options),
+
+    /** Who can read a topic or group, as far as this viewer may know (`visibility`). */
+    visibility: (target: string | { readonly group: string }): GroupVisibility => this.visibility(target),
 
     hasKey: (group: string, epoch?: number, options: { readonly registry?: string } = {}): boolean => {
       const registry = options.registry ?? KEYS_REGISTRY
@@ -1277,6 +1494,10 @@ export class KeyGroups {
       readonly policy?: KeysPolicy
       /** Private groups: who reads the group's history (`visible` default); envelope groups take `policy.history`. */
       readonly history?: GroupHistory
+      /** Envelope groups: import map for \`topics\` (module sources are carried inline; \`cas:\` refs pin). */
+      readonly imports?: Readonly<Record<string, string>>
+      /** Envelope groups: who the group is for (\`group-policy.ts\`), stored encrypted under the group. */
+      readonly memberPolicy?: MemberPolicy
     } & OpOptions): Promise<{ readonly groupId: string; readonly epoch: number; readonly operation: ApplicationOperation }> => {
       check(this.#o.privateLog, 'GROUPS_PRIVATE_LOG_ONLY')
       await this.#o.flush()
@@ -1285,7 +1506,7 @@ export class KeyGroups {
       if (registry !== KEYS_REGISTRY) {
         const group = options.id ?? bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
         check(this.keyGroupState(group, registry) === undefined, 'GROUP_EXISTS')
-        check(options.topics === undefined, 'PRIVATE_GROUP_TOPICS_UNSUPPORTED')
+        check(options.topics === undefined && options.memberPolicy === undefined, 'PRIVATE_GROUP_TOPICS_UNSUPPORTED')
         const admins = [...new Set([this.#self, ...(options.admins ?? [])])].sort()
         const members = [...new Set([...admins, ...memberPks])].sort()
         const epoch = await this.#privateGroupEpoch(group, registry, 0, members, false)
@@ -1298,6 +1519,10 @@ export class KeyGroups {
       const group = options.id ?? bytesToHex(crypto.getRandomValues(new Uint8Array(32)))
       check(/^[0-9a-f]{64}$/u.test(group), 'GROUP_ID_INVALID')
       check(this.keysState().groups[group] === undefined, 'GROUP_EXISTS')
+      for (const name of Object.keys(options.topics ?? {})) {
+        check(!isControlTopic(name) && selfIdentifiedGroupOf(name) === null && resolveTopicName(this.#o.kernel(), name) === name &&
+          !Object.hasOwn(this.#o.kernel().allReducerTopics(), name), 'GROUP_TOPIC_ALREADY_BOUND')
+      }
       const explicit = options.members.filter((m): m is GroupMemberKeys => typeof m !== 'string')
       const resolved = new Map(this.memberKeys([this.#self, ...memberPks]).map(m => [m.publicKey, m]))
       for (const m of explicit) resolved.set(m.publicKey, m)
@@ -1309,24 +1534,15 @@ export class KeyGroups {
           ...(options.policy === undefined ? {} : { policy: options.policy }),
         },
       })
-      const updates: TopicUpdate[] = [built.update]
+      const operation = await this.#submitGroupOp([built.update], options)
+      // Topics and the member policy are bound inside the group's own encrypted partition
+      // (\`chronolog.reducers.<group>\`, names \`g.<group>.<name>\`), never in public \`$reducers\`.
       const topics = options.topics ?? {}
-      if (Object.keys(topics).length > 0) {
-        const reducers = this.#o.kernel().topic('$reducers') as { readonly topics?: Record<string, unknown> } | null
-        const bound = reducers?.topics ?? {}
-        const bindings: Record<string, JsonValue> = {}
-        for (const [name, b] of Object.entries(topics)) {
-          check(!isControlTopic(name) && !Object.hasOwn(bound, name), 'GROUP_TOPIC_ALREADY_BOUND')
-          bindings[name] = {
-            module: b.module,
-            ...(b.export === undefined ? {} : { export: b.export }),
-            ...(b.config === undefined ? {} : { config: b.config }),
-            group,
-          }
-        }
-        updates.push({ topic: '$reducers', input: { topics: bindings } })
+      if (Object.keys(topics).length > 0 || options.memberPolicy !== undefined) {
+        if ((await operation.materialized()).outcome !== 'accepted') return { groupId: group, epoch: built.epoch, operation }
+        await this.#bindGroupTopics(group, topics, options.imports ?? {}, options.memberPolicy !== undefined, opFields(options).operationId)
+        if (options.memberPolicy !== undefined) await this.api.setPolicy(group, options.memberPolicy, opFields(options).operationId === undefined ? {} : { operationId: `${opFields(options).operationId}:policy` })
       }
-      const operation = await this.#submitGroupOp(updates, options)
       return { groupId: group, epoch: built.epoch, operation }
     },
 
@@ -1527,4 +1743,26 @@ export function opFields(options: OpOptions): OpOptions {
     ...(options.operationId === undefined ? {} : { operationId: options.operationId }),
     ...(options.authorTimestampMs === undefined ? {} : { authorTimestampMs: options.authorTimestampMs }),
   }
+}
+
+/** One reader in a `visibility()` answer. */
+export interface VisibleMember {
+  readonly publicKey: string
+  readonly accountId?: string
+  readonly label?: string
+  readonly agent: boolean
+  readonly self: boolean
+}
+
+/** Who can read a topic or key group, as far as the viewer may know. */
+export interface GroupVisibility {
+  readonly group: string
+  /** This viewer holds the group's current key. */
+  readonly canRead: boolean
+  /** The default group: every reader of the page. */
+  readonly everyone: boolean
+  /** Current holders (empty when `canRead` is false: hidden memberships never leak). */
+  readonly members: readonly VisibleMember[]
+  /** The group's declared policy (label and selectors), for holders only. */
+  readonly policy?: { readonly label?: string; readonly members: readonly string[]; readonly agents?: false }
 }

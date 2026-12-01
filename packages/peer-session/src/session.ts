@@ -124,6 +124,8 @@ import {
   type WaitOptions,
 } from './session-types.js'
 import { inputOrder } from './session-model.js'
+import { resolveTopicName } from './topic-names.js'
+import type { PolicyMember } from './group-policy.js'
 import type {
   EnvelopeHead,
   FactScope,
@@ -828,6 +830,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     readonly reducers?: readonly string[]
     readonly paths?: readonly { readonly topic: string; readonly path: string; readonly mode?: 'frozen' | 'append-only'; readonly allowMutableReducer?: boolean }[]
   } & OpOptions): Promise<ApplicationOperation> {
+    const resolve = (t: string): string => resolveTopicName(this.#kernel, t)
+    options = {
+      ...options,
+      ...(options.reducers === undefined ? {} : { reducers: options.reducers.map(resolve) }),
+      ...(options.paths === undefined ? {} : { paths: options.paths.map(p => ({ ...p, topic: resolve(p.topic) })) }),
+    }
     return submitSeals({
       privateLog: this.genesis.privateLog,
       kernel: this.#kernel,
@@ -1166,8 +1174,27 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   // ---- reads ----
 
+  /** A topic's state; a key-group topic also answers to its plain name (`topic-names.ts`). */
   topic(name: string): JsonValue | null {
-    return this.#kernel.topic(name)
+    return this.#kernel.topic(resolveTopicName(this.#kernel, name))
+  }
+
+  /** The stored name of an application topic as this replica resolves it (`journal` -> `g.<group>.journal`). */
+  resolveTopic(name: string): string {
+    return resolveTopicName(this.#kernel, name)
+  }
+
+  /** Plain topic names resolved to their key-group topics (`TOPIC_AMBIGUOUS` when two held groups define one). */
+  #resolveUpdates<T extends { readonly updates: readonly TopicUpdate[] }>(input: T): T {
+    const topics = this.#kernel
+    let changed = false
+    const updates = input.updates.map(u => {
+      const topic = resolveTopicName(topics, u.topic)
+      if (topic === u.topic) return u
+      changed = true
+      return { ...u, topic }
+    })
+    return changed ? { ...input, updates } : input
   }
 
   revision(view: 'local' | 'final' = 'local'): MaterializedRevision {
@@ -2112,6 +2139,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   async submit(input: ApplicationSubmission): Promise<ApplicationOperation> {
+    input = this.#resolveUpdates(input)
     const op = await this.#writeLane(async () => {
       check(!this.#blindHostMode, 'SESSION_BLIND_HOST_CANNOT_AUTHOR')
       const authored = await this.#author.author(input)
@@ -2131,7 +2159,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    */
   async simulate(input: ApplicationSubmission): Promise<SimulationResult> {
     await this.#flushPendingMaterialization()
-    const res = await this.#kernel.simulate(await this.#author.simulationInput(input))
+    const res = await this.#kernel.simulate(await this.#author.simulationInput(this.#resolveUpdates(input)))
     return {
       ok: res.ok,
       outcome: res.outcome,
@@ -2432,6 +2460,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         ...(options.wrapKey ? { wrapKey: options.wrapKey } : {}),
         ...(options.pqWrapKey ? { pqWrapKey: options.pqWrapKey } : {}),
       }, options.history))
+      // Every held key group whose member policy selects the newcomer (`group-policy.ts`).
+      updates.push(...await this.#keyGroups.policyGrantUpdates(policyMemberOf(options)))
     }
     return this.submit({ visibility: 'public', awaitMaterialized: true, updates, ...opFields(options) })
   }
@@ -3004,5 +3034,34 @@ class FactsLock {
   async run<T>(work: () => Promise<T>): Promise<T> {
     await this.acquire()
     try { return await work() } finally { this.release() }
+  }
+}
+
+/** The admission a policy evaluates: the new member's roles, subject and host attestation. */
+function policyMemberOf(options: {
+  readonly publicKey: string
+  readonly wrapKey?: string
+  readonly pqWrapKey?: string
+  readonly label?: string
+  readonly subject?: string
+  readonly reader?: boolean
+  readonly writer?: boolean
+  readonly administrator?: boolean
+  readonly attestation?: { readonly payload: JsonValue; readonly signature: string }
+}): PolicyMember & { readonly publicKey: string } {
+  const payload = options.attestation?.payload
+  const p = payload !== null && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, JsonValue> : null
+  const accountId = typeof p?.accountId === 'string' ? p.accountId : undefined
+  const attestedSubject = typeof p?.subject === 'string' && p.subject.length > 0 ? p.subject : 'device'
+  return {
+    publicKey: options.publicKey,
+    ...(options.wrapKey ? { wrapKey: options.wrapKey } : {}),
+    ...(options.pqWrapKey ? { pqWrapKey: options.pqWrapKey } : {}),
+    ...(options.label === undefined ? {} : { label: options.label }),
+    ...(options.subject === undefined ? {} : { subject: options.subject }),
+    reader: options.reader ?? true,
+    writer: options.writer === true,
+    administrator: options.administrator === true,
+    ...(accountId === undefined ? {} : { attested: { accountId, subject: attestedSubject, attestation: { payload: p as never } } }),
   }
 }

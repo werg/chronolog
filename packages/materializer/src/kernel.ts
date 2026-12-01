@@ -1857,6 +1857,11 @@ export class TopicKernel {
     return Object.hasOwn(this.#topics, name) ? structuredClone(this.#topics[name]!) : null
   }
 
+  /** Names of the committed topics (no state copied). */
+  topicNames(): string[] {
+    return Object.keys(this.#topics)
+  }
+
   #allLiveExecutionView(): ExecutionStateView {
     const partitions = Object.keys(this.#executionState).sort()
     const list = []

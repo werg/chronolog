@@ -35,7 +35,23 @@ export type {
 } from './session.js'
 export type * from './session-types.js'
 export type { SnapshotDelta, SnapshotRejection, SnapshotTraceEvent, SnapshotTrustMode } from './snapshot.js'
-export type { KeyGroupTraceEvent } from './key-groups.js'
+export type { KeyGroupTraceEvent, GroupVisibility, VisibleMember } from './key-groups.js'
+export { resolveTopicName, plainTopicName, groupsBindingName } from './topic-names.js'
+export {
+  MEMBER_POLICY_BINDING,
+  MEMBER_POLICY_TOPIC_NAME,
+  isAgentMember,
+  isMemberSelector,
+  isOwnerMember,
+  matchesPolicy,
+  memberAccount,
+  memberPolicyOf,
+  memberPolicyTopic,
+  ownerAccountsOf,
+  policyHolders,
+  type MemberPolicy,
+  type PolicyMember,
+} from './group-policy.js'
 export {
   assertSnapshotFsmInvariants,
   effectiveSnapshotTrust,
