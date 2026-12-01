@@ -50,6 +50,9 @@ export {
   type DerivationSaltKeys,
   type DerivationInputSpec,
 } from '@chronolog/materializer'
+// Keyed control maps ($admission members, $keys epoch boxes) in every stored form: flat, one
+// bucket level, or two levels beyond 128 buckets. Hosts read control state with these.
+export { keyedMapEntries, keyedMapGet, keyedMapKeys, type KeyedMap } from './keyed-map.js'
 export { DerivationTrust, putPublicationDerivation, publicationProvenance, type DerivationSanction, type DerivationTrustOptions, type PublicationDerivationInput } from './derivation-trust.js'
 export {
   ContentAddressedStore,
