@@ -15,13 +15,14 @@
  *   (`{ kind: 'signals', author }` resolves the first-match signal rules that apply to one author;
  *   `{ kind: 'members', publicKeys }` returns `{ [publicKey]: { member, reader } }` for just those keys).
  *
- * State shape: `members` is a bucketed keyed map, `{ [pk.slice(0, 2)]: { [pk]: record } }`
- * (`keyed-map.ts`; attested and open records also name their `publicKey`), in all three presets,
- * so checking, admitting or updating one member reads one record and rewrites one bucket plus the
- * bucket index. The roster query still lists members sorted by public key. Older shapes are read
- * as they are: the flat keyed map (`{ [publicKey]: record }`, a genesis document or an older pinned
- * module) and the array form of logs created before members were keyed. The next write stores
- * the bucketed form.
+ * State shape: `members` is a bucketed keyed map (`keyed-map.ts`): `{ [pk.slice(0, 2)]: { [pk]:
+ * record } }` while it spans at most 128 buckets, `{ [pk[0]]: { [pk[1]]: { [pk]: record } } }`
+ * beyond (attested and open records also name their `publicKey`), in all three presets, so
+ * checking, admitting or updating one member reads one record and rewrites one bucket plus at most
+ * 128 (one level) or 32 (two levels) index entries. The roster query still lists members sorted by
+ * public key. Older shapes are read as they are: the flat keyed map (`{ [publicKey]: record }`, a
+ * genesis document or an older pinned module) and the array form of logs created before members
+ * were keyed. The next write stores the bucketed form.
  *
  * All three presets (`attestedAdmission`, `openAdmission`, `multisigAdmission`) are built by
  * `defineAdmission(model)` from one shared core (rotateWrapKey, common admin control actions,
@@ -149,9 +150,9 @@ function hostAttestationMessage(payload) {
 ${KEYED_MAP_JS}
 ${REDUCERS_STATE_JS}
 /**
- * Member records live in a bucketed keyed map (\`members: { [pk.slice(0, 2)]: { [pk]: record } }\`,
- * see the keyed-map helpers above), so admitting, checking or updating one member copies one
- * bucket and the bucket index: a control op costs O(change), not O(roster). Lists (roster,
+ * Member records live in a bucketed keyed map (\`members\`, one or two index levels, see the
+ * keyed-map helpers above), so admitting, checking or updating one member copies one bucket and
+ * its index path: a control op costs O(change), not O(roster). Lists (roster,
  * history admission) are built on demand, sorted by public key.
  */
 function memberIn(map, pk) {

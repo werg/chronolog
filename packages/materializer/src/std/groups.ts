@@ -5,8 +5,9 @@
  *   { distribution: 'flat' | 'tree', policy, currentEpoch, epochs: { [n]: epoch }, admins?, members? }
  *
  * where a flat epoch carries one write-once HPKE lockbox per recipient (`boxes`, a bucketed keyed
- * map `{ [pk.slice(0, 2)]: { [pk]: box } }` per `keyed-map.ts`; the flat `{ [pk]: box }` form of
- * older states is read as it is and rebuilt on the next grant) and a tree epoch
+ * map `{ [pk.slice(0, 2)]: { [pk]: box } }`, two-level `{ [pk[0]]: { [pk[1]]: ... } }` beyond 128
+ * buckets, per `keyed-map.ts`; the flat `{ [pk]: box }` form of older states is read as it is and
+ * rebuilt on the next grant) and a tree epoch
  * references a public-CAS Key-Tagged TreeKEM DAG (`treeRef`, `chronolog-keytree-dag/v1`). Every epoch
  * commits to its key (`keyCommitment`), names the signed source log that scopes its cryptography
  * (`scopeLogId`), and may publish a derived `mailboxVerifyKey`.

@@ -20,8 +20,10 @@ function branchAttestedAccount(ctx, author) {
   const adm = ctx.topic('$admission');
   const members = adm && typeof adm === 'object' ? adm.members : null;
   if (!members || typeof members !== 'object') return null;
+  const node = Array.isArray(members) ? null : members[author[0]];
+  const leaf = node && typeof node === 'object' ? node[author[1]] : null;
   const bucket = members[author.slice(0, 2)];
-  const rec = (bucket && typeof bucket === 'object' && bucket[author]) || members[author] || null;
+  const rec = (leaf && typeof leaf === 'object' && leaf[author]) || (bucket && typeof bucket === 'object' && bucket[author]) || members[author] || null;
   return rec && rec.attested && typeof rec.attested.accountId === 'string' ? rec.attested.accountId : null;
 }
 /** May author write a branch governed by policy ({ ok } or { ok: false, code })? */
@@ -81,6 +83,12 @@ function branchAttestedGroups(ctx, principal) {
     const v = members[k];
     if (/^[0-9a-f]{64}$/.test(k)) visit(k, v);
     else if (/^[0-9a-f]{2}$/.test(k) && v && typeof v === 'object') for (const pk of Object.keys(v)) if (pk.slice(0, 2) === k) visit(pk, v[pk]);
+    else if (!Array.isArray(members) && /^[0-9a-f]$/.test(k) && v && typeof v === 'object') {
+      for (const k2 of Object.keys(v)) {
+        const leaf = v[k2];
+        if (/^[0-9a-f]$/.test(k2) && leaf && typeof leaf === 'object') for (const pk of Object.keys(leaf)) if (pk.slice(0, 2) === k + k2) visit(pk, leaf[pk]);
+      }
+    }
   }
   return out;
 }

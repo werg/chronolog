@@ -1907,7 +1907,8 @@ export function isStandardAdmissionModule(
 /**
  * True when the standard `chronolog/admission` `can` query for `actor` against `state` (without an
  * attestation) cannot depend on its `atMs`: no record of `actor` carries `expiresAtMs`, in any shape
- * the module reads (`membersMap`: bucketed or flat keyed map, or the array form of older logs).
+ * the module reads (`membersMap`: two-level, one-level bucketed or flat keyed map, or the array form
+ * of older logs).
  * Conservative: any record naming `actor` with an expiry, wherever it sits, counts. The nested
  * query memo replaces `atMs` by its digit length only when this holds (`quickjs-sandbox.ts`).
  */
@@ -1931,6 +1932,11 @@ export function admissionActorIsTimeIndependent(state: JsonValue, actor: string)
     const bucket = actor.length >= 2 && Object.hasOwn(m, actor.slice(0, 2)) ? m[actor.slice(0, 2)] : undefined
     if (bucket !== undefined && bucket !== null && typeof bucket === 'object' && !Array.isArray(bucket) &&
         Object.hasOwn(bucket, actor) && expiring((bucket as Readonly<Record<string, JsonValue>>)[actor])) return false
+    const node = actor.length >= 2 && Object.hasOwn(m, actor[0]!) ? m[actor[0]!] : undefined
+    const leaf = node !== undefined && node !== null && typeof node === 'object' && !Array.isArray(node) && Object.hasOwn(node, actor[1]!)
+      ? (node as Readonly<Record<string, JsonValue>>)[actor[1]!] : undefined
+    if (leaf !== undefined && leaf !== null && typeof leaf === 'object' && !Array.isArray(leaf) &&
+        Object.hasOwn(leaf, actor) && expiring((leaf as Readonly<Record<string, JsonValue>>)[actor])) return false
   }
   return true
 }
