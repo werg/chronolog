@@ -67,6 +67,7 @@ import { resolveTopicName } from './topic-names.js'
 import {
   MEMBER_POLICY_BINDING,
   isAgentMember,
+  isOwnerMember,
   matchesPolicy,
   memberAccount,
   memberPolicyOf,
@@ -1381,15 +1382,24 @@ export class KeyGroups {
    * nothing about its members.
    */
   visibility(target: string | { readonly group: string }): GroupVisibility {
-    const group = typeof target === 'string'
-      ? (HASH.test(target) ? target : this.topicGroup(resolveTopicName(this.#o.kernel(), target)))
-      : target.group
+    let group: string
+    if (typeof target !== 'string') group = target.group
+    else if (HASH.test(target)) group = target
+    else {
+      const kernel = this.#o.kernel()
+      const topic = resolveTopicName(kernel, target)
+      // A topic this viewer cannot resolve may be another group's: say nothing about it.
+      if (!isControlTopic(topic) && !Object.hasOwn(kernel.allReducerTopics(), topic)) return { group: null, canRead: false, everyone: false, members: [] }
+      group = this.topicGroup(topic)
+    }
     const members = this.#policyMembers()
+    const owners = this.#ownerAccounts()
     const person = (m: PolicyMember): VisibleMember => ({
       publicKey: m.publicKey,
       ...(memberAccount(m) === null ? {} : { accountId: memberAccount(m)! }),
       ...(typeof m.label === 'string' ? { label: m.label } : {}),
       agent: isAgentMember(m),
+      owner: isOwnerMember(m, owners),
       self: m.publicKey === this.#self,
     })
     if (group === DEFAULT_KEY_GROUP) {
@@ -1751,12 +1761,15 @@ export interface VisibleMember {
   readonly accountId?: string
   readonly label?: string
   readonly agent: boolean
+  /** One of the page owner's accounts (or the page's creator). */
+  readonly owner: boolean
   readonly self: boolean
 }
 
 /** Who can read a topic or key group, as far as the viewer may know. */
 export interface GroupVisibility {
-  readonly group: string
+  /** null: a topic this viewer cannot resolve (it may belong to a group it does not hold). */
+  readonly group: string | null
   /** This viewer holds the group's current key. */
   readonly canRead: boolean
   /** The default group: every reader of the page. */

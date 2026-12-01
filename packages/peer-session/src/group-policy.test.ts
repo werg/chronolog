@@ -72,6 +72,9 @@ describe('key groups by policy', () => {
       expect(seen.policy).toEqual({ label: 'stats', members: ['role:writer'] })
       expect(sR.groups.visibility({ group: G })).toEqual({ group: G, canRead: false, everyone: false, members: [] })
       expect(sR.groups.visibility('notes')).toMatchObject({ everyone: true, canRead: true })
+      // A name the viewer cannot resolve answers nothing (it might be a group it does not hold).
+      expect(sR.groups.visibility('stats')).toEqual({ group: null, canRead: false, everyone: false, members: [] })
+      expect(seen.members.find(m => m.self)).toMatchObject({ self: true, agent: false })
 
       // A non-admin holder heals a selected member it did not admit (holder grant).
       await (await sA.admitMember({ publicKey: reader2!.identity.publicKey, wrapKey: reader2!.wrapKey.publicKey, reader: true, writer: false })).materialized()
