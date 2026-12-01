@@ -367,7 +367,7 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
       const file = { path: 'app.mjs', hash, size: appBytes.byteLength, type: 'text/javascript; charset=utf-8', content: content as unknown as JsonValue }
       const pubOp = await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{ topic: privatePublicationsTopic(groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [file] } }],
+        updates: [{ topic: privatePublicationsTopic(groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [file], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
       })
       expect((await pubOp.materialized()).outcome).toBe('accepted')
 
@@ -375,19 +375,19 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
       const wrongGroup = await sAdmin.content.put(appBytes, { visibility: 'private', deduplicate: true, mediaType: 'text/javascript' })
       const mismatch = await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{ topic: privatePublicationsTopic(groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [{ ...file, content: wrongGroup as unknown as JsonValue }] } }],
+        updates: [{ topic: privatePublicationsTopic(groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [{ ...file, content: wrongGroup as unknown as JsonValue }], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
       })
       expect((await mismatch.materialized()).rejectionCode).toBe('publication_content_group_mismatch')
       // A private release names every file as content; public $publications never takes content refs.
       const bare = await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{ topic: privatePublicationsTopic(groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [{ path: 'app.mjs', hash, size: appBytes.byteLength, type: 'text/javascript' }] } }],
+        updates: [{ topic: privatePublicationsTopic(groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [{ path: 'app.mjs', hash, size: appBytes.byteLength, type: 'text/javascript' }], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
       })
       expect((await bare.materialized()).rejectionCode).toBe('invalid_publication_file')
       const leak = await sAdmin.submit({
         visibility: 'public',
         awaitMaterialized: true,
-        updates: [{ topic: '$publications', input: { action: 'publish', entry: 'app.mjs', files: [file] } }],
+        updates: [{ topic: '$publications', input: { action: 'publish', entry: 'app.mjs', files: [file], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
       })
       expect((await leak.materialized()).rejectionCode).toBe('invalid_publication_file')
 

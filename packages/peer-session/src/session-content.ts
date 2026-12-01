@@ -157,13 +157,15 @@ export class SessionContent {
    * Publish a release. Each file is named by the SHA-256 of its bytes (`hash`: what a host
    * stores and serves it under and every HTTP reader verifies), and the release as a whole by
    * `treeRoot`, the chronolog-tree/v1 of the same bytes' CAS blobs (how peers and CAS mirrors
-   * address it). Files given as bytes are stored as public CAS blobs; a release whose files are
-   * all given by hash only has no `treeRoot`.
+   * address it). Files given as bytes are stored as public CAS blobs and the tree computed from
+   * them; a release naming some file by hash only must pass the `treeRoot` its publisher signed
+   * over the bytes (the publications reducer refuses a release without one).
    */
   async publishRelease(options: {
     readonly entry: string
     readonly files: readonly { readonly path: string; readonly bytes?: Uint8Array; readonly hash?: string; readonly size?: number; readonly type: string }[]
-    readonly includeTreeRoot?: boolean
+    /** The files' chronolog-tree/v1 (required unless every file is given as bytes; checked when it is). */
+    readonly treeRoot?: string
     readonly expectedRevision?: number
     /** The `$publications` branch (default: the default branch). */
     readonly branch?: string
@@ -187,11 +189,14 @@ export class SessionContent {
       check(hash !== undefined && size !== undefined, 'PUBLICATION_FILE_INVALID')
       descriptors.push({ path: f.path, hash, size, type: f.type })
     }
-    let treeRoot: string | undefined
-    if (options.includeTreeRoot !== false && complete && descriptors.length > 0) {
+    let treeRoot = options.treeRoot
+    if (complete && descriptors.length > 0) {
       const encodedTree = encodeTreeNode({ format: 'chronolog-tree/v1', entries: treeEntries })
-      treeRoot = casRef(await this.#o.cas.put(encodedTree.bytes, encodedTree.links, 'public'))
+      const computed = casRef(await this.#o.cas.put(encodedTree.bytes, encodedTree.links, 'public'))
+      check(treeRoot === undefined || treeRoot === computed, 'PUBLICATION_TREE_ROOT_MISMATCH')
+      treeRoot = computed
     }
+    check(typeof treeRoot === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(treeRoot), 'PUBLICATION_TREE_ROOT_REQUIRED')
     return this.#o.submit({
       visibility: 'public',
       awaitMaterialized: true,
@@ -203,7 +208,7 @@ export class SessionContent {
           ...(options.branch === undefined ? {} : { branch: options.branch }),
           entry: options.entry,
           files: descriptors as unknown as JsonValue,
-          ...(treeRoot === undefined ? {} : { treeRoot }),
+          treeRoot,
           ...(options.expectedRevision === undefined ? {} : { expectedRevision: options.expectedRevision }),
         },
       }],

@@ -286,7 +286,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
     ], 4)
     // 5. Valid publication by newly granted user
     const pubRelease = makeOp(full.logId, user.publicKeyBytes, 'rel-1', 50n, 'public', [
-      { topic: '$publications', input: { action: 'publish', entry: 'index.html', files: [{ path: 'index.html', hash: 'b'.repeat(64), size: 42, type: 'text/html' }] } },
+      { topic: '$publications', input: { action: 'publish', entry: 'index.html', files: [{ path: 'index.html', hash: 'b'.repeat(64), size: 42, type: 'text/html' }], treeRoot: `cas:sha256-${'c'.repeat(64)}` } },
     ], 5)
 
     const allOps = [encOp, pubGrant, badEncControl, badPubPriv, pubRelease]

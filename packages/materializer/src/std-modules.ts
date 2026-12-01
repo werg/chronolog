@@ -416,7 +416,10 @@ export const signedReleases = {
     if (input.expectedRevision !== undefined && input.expectedRevision !== branchEntry.revision) {
       return { ok: false, code: 'publication_revision_conflict' };
     }
-    if (input.treeRoot !== undefined && (typeof input.treeRoot !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(input.treeRoot))) {
+    // Every release names its files' chronolog-tree/v1: peers address, retain and recover the
+    // files through it, so a release without one could never be recovered once a host drops it.
+    if (input.treeRoot === undefined) return { ok: false, code: 'publication_tree_root_required' };
+    if (typeof input.treeRoot !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(input.treeRoot)) {
       return { ok: false, code: 'invalid_publication_tree_root' };
     }
     const provenance = checkProvenance(input, tx, builders);
@@ -459,7 +462,7 @@ export const signedReleases = {
       timestampMs: tx.authorTimestampMs,
       entry: input.entry,
       files,
-      ...(typeof input.treeRoot === 'string' ? { treeRoot: input.treeRoot } : {}),
+      treeRoot: input.treeRoot,
       ...(typeof input.derivation === 'string' ? { derivation: input.derivation, claim: input.claim } : {}),
     };
     const history = (Array.isArray(branchEntry.history) ? branchEntry.history : []).concat([release]).slice(-maxHistory);

@@ -246,14 +246,14 @@ describe('chronolog/source (SQL repository)', () => {
       operationId: 'pub-bob',
       authorTimestampMs: 9_000n,
       visibility: 'public',
-      updates: [{ topic: '$publications', input: { action: 'publish', branch: 'bob', entry: 'index.html', files: [{ path: 'index.html', hash: hex64(99), size: 12, type: 'text/html' }] } }],
+      updates: [{ topic: '$publications', input: { action: 'publish', branch: 'bob', entry: 'index.html', files: [{ path: 'index.html', hash: hex64(99), size: 12, type: 'text/html' }], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
     })).materialized()
     expect(pubBob.outcome).toBe('accepted')
     const pubMainDenied = await (await writer.submit({
       operationId: 'pub-main-denied',
       authorTimestampMs: 10_000n,
       visibility: 'public',
-      updates: [{ topic: '$publications', input: { action: 'publish', branch: 'main', entry: 'index.html', files: [{ path: 'index.html', hash: hex64(99), size: 12, type: 'text/html' }] } }],
+      updates: [{ topic: '$publications', input: { action: 'publish', branch: 'main', entry: 'index.html', files: [{ path: 'index.html', hash: hex64(99), size: 12, type: 'text/html' }], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
     })).materialized()
     expect(pubMainDenied.outcome).toBe('rejected')
     expect(pubMainDenied.rejectionCode).toBe('publisher_required')
@@ -261,7 +261,7 @@ describe('chronolog/source (SQL repository)', () => {
       operationId: 'pub-bad-path',
       authorTimestampMs: 11_000n,
       visibility: 'public',
-      updates: [{ topic: '$publications', input: { action: 'publish', entry: 'index.html', files: [{ path: 'index.html', hash: hex64(1), size: 5, type: 'text/html' }, { path: '_tendril/hack.js', hash: hex64(2), size: 5, type: 'text/javascript' }] } }],
+      updates: [{ topic: '$publications', input: { action: 'publish', entry: 'index.html', files: [{ path: 'index.html', hash: hex64(1), size: 5, type: 'text/html' }, { path: '_tendril/hack.js', hash: hex64(2), size: 5, type: 'text/javascript' }], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
     })).materialized()
     expect(badPath.outcome).toBe('rejected')
     expect(badPath.rejectionCode).toBe('invalid_publication_file')
@@ -269,7 +269,7 @@ describe('chronolog/source (SQL repository)', () => {
       operationId: 'pub-bad-tilde',
       authorTimestampMs: 12_000n,
       visibility: 'public',
-      updates: [{ topic: '$publications', input: { action: 'publish', entry: 'index.html', files: [{ path: 'index.html', hash: hex64(1), size: 5, type: 'text/html' }, { path: '~other/x.js', hash: hex64(2), size: 5, type: 'text/javascript' }] } }],
+      updates: [{ topic: '$publications', input: { action: 'publish', entry: 'index.html', files: [{ path: 'index.html', hash: hex64(1), size: 5, type: 'text/html' }, { path: '~other/x.js', hash: hex64(2), size: 5, type: 'text/javascript' }], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
     })).materialized()
     expect(badTilde.outcome).toBe('rejected')
     expect(badTilde.rejectionCode).toBe('invalid_publication_file')
@@ -287,7 +287,7 @@ describe('chronolog/source (SQL repository)', () => {
     await writer.mergeFacts(await admin.exportFacts())
     await other.mergeFacts(await admin.exportFacts())
     const publish = async (session: Session, operationId: string, at: bigint, branch: string) =>
-      (await session.submit({ operationId, authorTimestampMs: at, visibility: 'public', updates: [{ topic: '$publications', input: { action: 'publish', branch, entry: 'index.html', files: [{ path: 'index.html', hash: hex64(7), size: 1, type: 'text/html' }] } }] })).materialized()
+      (await session.submit({ operationId, authorTimestampMs: at, visibility: 'public', updates: [{ topic: '$publications', input: { action: 'publish', branch, entry: 'index.html', files: [{ path: 'index.html', hash: hex64(7), size: 1, type: 'text/html' }], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }] })).materialized()
 
     // Scope-based write: the writer lacks scope `design` until an administrator grants it.
     const t1 = commit([c1.sha], 1_700_000_100, 'Team\n')
