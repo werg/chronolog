@@ -123,10 +123,8 @@ export default {
     const pairs = res.value as [string, string][]
     expect(pairs).toHaveLength(corpus.length + 8)
     for (const [i, [local, builtin]] of pairs.entries()) expect(local, `value ${i}`).toBe(builtin)
-    // The host's own encoding agrees for the values it can encode (deep or oversized ones throw there
-    // too), except strings the builtin receives altered (cut at U+0000; a lone surrogate replaced).
+    // The host's own encoding agrees for every value (deep or oversized ones throw there too).
     for (const [i, v] of corpus.entries()) {
-      if (typeof v === 'string' && (v.includes('\u0000') || /[\ud800-\udfff]/u.test(v))) continue
       let host: string
       try { host = canonicalEventPayload(v) } catch { host = 'throws' }
       expect(pairs[i]![1], `value ${i}`).toBe(host)

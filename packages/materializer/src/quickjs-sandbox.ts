@@ -1438,25 +1438,25 @@ export class QuickJsSandbox {
         }
 
         bindFn('sha256', (dataHandle) => {
-          const raw = ctx.dump(dataHandle) as unknown
+          const raw = exactDump(dataHandle)
           const bytes = typeof raw === 'string' ? utf8(raw) : raw instanceof Uint8Array ? raw : utf8(JSON.stringify(raw))
           chargeBytes(bytes.byteLength)
           return ctx.newString(bytesToHex(sha256Sync(bytes)))
         })
 
         bindFn('hmacSha256', (keyH, msgH) => {
-          const keyHex = ctx.getString(keyH)
+          const keyHex = exactString(keyH)
           if (!/^(?:[0-9a-f]{2})+$/u.test(keyHex) || keyHex.length > 2048) throw new Error('HMAC_KEY_INVALID')
-          const msgRaw = ctx.dump(msgH) as unknown
+          const msgRaw = exactDump(msgH)
           const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
           chargeBytes(msgBytes.byteLength)
           return ctx.newString(bytesToHex(hmacSha256Sync(hexToBytes(keyHex), msgBytes)))
         })
 
         bindFn('verifyEd25519', (pubH, msgH, sigH) => {
-          const pubHex = ctx.getString(pubH)
-          const msgRaw = ctx.dump(msgH) as unknown
-          const sigHex = ctx.getString(sigH)
+          const pubHex = exactString(pubH)
+          const msgRaw = exactDump(msgH)
+          const sigHex = exactString(sigH)
           if (!/^[0-9a-f]{64}$/u.test(pubHex) || !/^[0-9a-f]{128}$/u.test(sigHex)) return ctx.false
           const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
           fuel.charge(SIGNATURE_VERIFY_FUEL)
@@ -1467,10 +1467,10 @@ export class QuickJsSandbox {
 
         // verifyP256(pubKeyHex, message, sigHex, format): format is 'der' (WebAuthn) or 'compact' (r||s).
         bindFn('verifyP256', (pubH, msgH, sigH, formatH) => {
-          const pubHex = ctx.getString(pubH)
-          const msgRaw = ctx.dump(msgH) as unknown
-          const sigHex = ctx.getString(sigH)
-          const format = formatH === undefined ? '' : ctx.getString(formatH)
+          const pubHex = exactString(pubH)
+          const msgRaw = exactDump(msgH)
+          const sigHex = exactString(sigH)
+          const format = formatH === undefined ? '' : exactString(formatH)
           if (format !== 'der' && format !== 'compact') return ctx.false
           if (!/^(?:[0-9a-f]{66}|[0-9a-f]{130})$/u.test(pubHex) || !/^(?:[0-9a-f]{2}){8,72}$/u.test(sigHex)) return ctx.false
           const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
@@ -1480,7 +1480,7 @@ export class QuickJsSandbox {
         })
 
         bindFn('canonicalJson', (valH) => {
-          const val = normalizeJsonValue(ctx.dump(valH))
+          const val = normalizeJsonValue(exactDump(valH))
           const text = canonicalEventPayload(val)
           chargeBytes(text.length)
           return ctx.newString(text)
@@ -1488,9 +1488,9 @@ export class QuickJsSandbox {
 
         bindFn('casPut', (bytesH, linksH) => {
           if (input.readOnly) throw new Error('CAS_READ_ONLY')
-          const raw = ctx.dump(bytesH) as unknown
+          const raw = exactDump(bytesH)
           const bytes = typeof raw === 'string' ? utf8(raw) : raw instanceof Uint8Array ? raw : Array.isArray(raw) ? Uint8Array.from(raw as number[]) : (() => { throw new Error('CAS_PUT_BYTES_INVALID') })()
-          const rawLinks = linksH === undefined ? [] : (ctx.dump(linksH) as unknown)
+          const rawLinks = linksH === undefined ? [] : (exactDump(linksH))
           if (!Array.isArray(rawLinks) || !rawLinks.every(l => typeof l === 'string')) throw new Error('CAS_PUT_LINKS_INVALID')
           chargeBytes(bytes.byteLength)
           const hash = input.cas.putSync(bytes, rawLinks, writePartition)
@@ -1498,7 +1498,7 @@ export class QuickJsSandbox {
         })
 
         bindFn('casGet', (hashH) => {
-          const rawHash = ctx.getString(hashH)
+          const rawHash = exactString(hashH)
           const hash = tryParseCasRef(rawHash) ?? rawHash
           if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('CAS_HASH_INVALID')
           const node = input.cas.getSync(hash, readPartition)
@@ -1512,11 +1512,11 @@ export class QuickJsSandbox {
         })
 
         bindFn('wasmInvoke', (refH, exportH, argsJsonH) => {
-          const rawRef = ctx.getString(refH)
+          const rawRef = exactString(refH)
           const hash = tryParseCasRef(rawRef) ?? rawRef
           if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('WASM_HASH_INVALID')
-          const exportName = ctx.getString(exportH)
-          const args = JSON.parse(ctx.getString(argsJsonH)) as number[]
+          const exportName = exactString(exportH)
+          const args = JSON.parse(exactString(argsJsonH)) as number[]
           if (!Array.isArray(args) || !args.every(n => typeof n === 'number' && Number.isFinite(n))) {
             throw new Error('WASM_ARGS_INVALID')
           }
@@ -1533,11 +1533,11 @@ export class QuickJsSandbox {
         })
 
         bindFn('wasmInvokeJson', (refH, exportH, inputJsonH) => {
-          const rawRef = ctx.getString(refH)
+          const rawRef = exactString(refH)
           const hash = tryParseCasRef(rawRef) ?? rawRef
           if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('WASM_HASH_INVALID')
-          const exportName = ctx.getString(exportH)
-          const parsedInput = normalizeJsonValue(JSON.parse(ctx.getString(inputJsonH)) as unknown)
+          const exportName = exactString(exportH)
+          const parsedInput = normalizeJsonValue(JSON.parse(exactString(inputJsonH)) as unknown)
           const result = this.#wasmSandbox.invokeJson(hash, exportName, parsedInput, {
             cas: input.cas,
             readPartition,
@@ -1601,7 +1601,7 @@ export class QuickJsSandbox {
             ...(depth === 0 && input.local === true && input.method === 'query' && input.readOnly && input.historyRows !== undefined ? { history: input.historyRows } : {}),
           }
           bindFn('sqlOpen', (rootH) => {
-            const rawRoot = ctx.dump(rootH) as unknown
+            const rawRoot = exactDump(rootH)
             const dbRoot = typeof rawRoot === 'string' ? rawRoot : null
             const db = driver.openDb({
               dbRoot,
@@ -1622,24 +1622,24 @@ export class QuickJsSandbox {
           bindFn('sqlExec', (idH, sqlH, paramsH, optsH) => {
             const db = openDbs.get(ctx.getNumber(idH))
             if (db === undefined) throw new Error('SQLITE_HANDLE_CLOSED')
-            const sql = ctx.getString(sqlH)
-            const params = JSON.parse(ctx.getString(paramsH)) as JsonValue[]
-            const opts = JSON.parse(ctx.getString(optsH)) as SqliteExecOptions
+            const sql = exactString(sqlH)
+            const params = JSON.parse(exactString(paramsH)) as JsonValue[]
+            const opts = JSON.parse(exactString(optsH)) as SqliteExecOptions
             const res = db.exec(sql, params, opts)
             return ctx.newString(JSON.stringify(res))
           })
           bindFn('sqlQuery', (idH, sqlH, paramsH) => {
             const db = openDbs.get(ctx.getNumber(idH))
             if (db === undefined) throw new Error('SQLITE_HANDLE_CLOSED')
-            const sql = ctx.getString(sqlH)
-            const params = JSON.parse(ctx.getString(paramsH)) as JsonValue[]
+            const sql = exactString(sqlH)
+            const params = JSON.parse(exactString(paramsH)) as JsonValue[]
             const res = db.query(sql, params)
             return ctx.newString(JSON.stringify(res))
           })
           bindFn('sqlValidateExpr', (idH, tableH, opH, exprH) => {
             const db = openDbs.get(ctx.getNumber(idH))
             if (db === undefined) throw new Error('SQLITE_HANDLE_CLOSED')
-            db.validateExpr(ctx.getString(tableH), ctx.getString(opH) as 'INSERT' | 'UPDATE' | 'DELETE', ctx.getString(exprH))
+            db.validateExpr(exactString(tableH), exactString(opH) as 'INSERT' | 'UPDATE' | 'DELETE', exactString(exprH))
           })
           bindFn('sqlCommit', (idH) => {
             const db = openDbs.get(ctx.getNumber(idH))
@@ -1656,6 +1656,26 @@ export class QuickJsSandbox {
         // Intrinsics captured after the prelude and before any reducer module body runs (phase 1).
         let jsonH!: QuickJSHandle, jsonStringifyH!: QuickJSHandle, stringH!: QuickJSHandle
         let objectIsH!: QuickJSHandle, makeCtxH!: QuickJSHandle, exportH!: QuickJSHandle, viewRootH!: QuickJSHandle
+        /**
+         * The exact host copy of a VM string. `getString` crosses as a NUL-terminated UTF-8 C string,
+         * which cuts at U+0000 and replaces each lone surrogate by three U+FFFD; a string it may have
+         * altered (its length differs, or it holds U+FFFD) is read again through the VM's
+         * well-formed `JSON.stringify` (which escapes both), so every string reads back unit for unit.
+         */
+        const exactString = (h: QuickJSHandle): string => {
+          const text = ctx.getString(h)
+          if (!text.includes('\ufffd')) {
+            const lengthH = ctx.getProp(h, 'length')
+            const length = ctx.getNumber(lengthH)
+            lengthH.dispose()
+            if (length === text.length) return text
+          }
+          const res = ctx.callFunction(jsonStringifyH, jsonH, h)
+          if (res.error) throw new VmThrow(res.error)
+          try { return JSON.parse(ctx.getString(res.value)) as string } finally { res.value.dispose() }
+        }
+        /** `ctx.dump`, with strings read exactly (objects already cross as well-formed JSON text). */
+        const exactDump = (h: QuickJSHandle): unknown => ctx.typeof(h) === 'string' ? exactString(h) : ctx.dump(h)
         /** Host half of the JSON view bridge for this invocation (`vm-json-bridge.ts`). */
         const bridge = new JsonBridge(units => fuel.charge(units))
         /** The VM view of a host JSON value; the result (or the VM exception) is owned by the caller. */
@@ -1667,7 +1687,7 @@ export class QuickJsSandbox {
         const vmString = (valueH: QuickJSHandle | undefined): string => {
           const res = ctx.callFunction(stringH, ctx.undefined, valueH ?? ctx.undefined)
           if (res.error) throw new VmThrow(res.error)
-          try { return ctx.getString(res.value) } finally { res.value.dispose() }
+          try { return exactString(res.value) } finally { res.value.dispose() }
         }
         /** `JSON.stringify(value === undefined ? null : value)` in the VM; `'undefined'` when it yields undefined. */
         const vmStringifyInput = (valueH: QuickJSHandle | undefined): string => {
@@ -1782,7 +1802,7 @@ export class QuickJsSandbox {
           if (stack.exhausted) throw new StackExhaustedSignal()
           try {
             const id = ctx.getNumber(idH)
-            return ctx.newString(keyH === undefined ? bridge.node(id) : bridge.key(id, ctx.getString(keyH)))
+            return ctx.newString(keyH === undefined ? bridge.node(id) : bridge.key(id, exactString(keyH)))
           } catch (err) {
             if (isHostStackOverflow(err)) stack.exhausted = true
             throw err
