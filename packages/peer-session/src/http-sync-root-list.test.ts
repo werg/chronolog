@@ -16,7 +16,7 @@ const fact = (label: string): { id: string; bytes: Uint8Array } => {
 }
 
 /** A host (in-process handler) and a client; counts requests and records the first one. */
-function pair(serverLabels: readonly string[], clientLabels: readonly string[], coveredLabels: readonly string[] = []) {
+function pair(serverLabels: readonly string[], clientLabels: readonly string[], coveredLabels: readonly string[] = [], bodilessLabels: readonly string[] = []) {
   const server = new Map(serverLabels.map(l => { const f = fact(l); return [f.id, f.bytes] as const }))
   const client = new Map(clientLabels.map(l => { const f = fact(l); return [f.id, f.bytes] as const }))
   const store: BlindSyncStore = {
@@ -38,6 +38,7 @@ function pair(serverLabels: readonly string[], clientLabels: readonly string[], 
   })
   const ids = new FactIdSet()
   for (const id of client.keys()) ids.add(id)
+  for (const l of bodilessLabels) ids.add(fact(l).id)
   const reconcile = () => http.reconcile('mailbox', {
     ids,
     getFacts: want => Promise.resolve(want.flatMap(id => { const b = client.get(id); return b === undefined ? [] : [{ id, bytes: b }] })),
@@ -105,5 +106,24 @@ describe('sync-v3 HTTP: ids a settled frontier covers', () => {
     const q = pair(labels('shared', 10), labels('shared', 10), labels('elsewhere', 5))
     expect(await q.reconcile()).toMatchObject({ pulled: 0, pushed: 0 })
     expect(q.server.size).toBe(10)
+  })
+})
+
+describe('sync-v3 HTTP: ids held in name only', () => {
+  // Superseded admission evidence: its digest stays a held id, its body is gone. A host that
+  // pruned the same checkpoint lacks the id, and this side can never push it.
+  for (const [label, shared] of [['a small set', 20], ['a large set', ROOT_ID_LIST_MAX + 200]] as const) {
+    it(`converges when this side lists an id it cannot produce and the host lacks (${label})`, async () => {
+      const p = pair([...labels('shared', shared), 'host-new'], labels('shared', shared), [], ['superseded'])
+      expect(await p.reconcile()).toMatchObject({ converged: true, pulled: 1, pushed: 0 })
+      expect(p.server.has(fact('superseded').id)).toBe(false)
+      // Remembered: the next call opens with matching roots.
+      expect(await p.reconcile()).toMatchObject({ converged: true, rounds: 1, pulled: 0, pushed: 0 })
+    })
+  }
+
+  it('still compares a name-only id the host holds as held', async () => {
+    const p = pair([...labels('shared', 20), 'superseded'], labels('shared', 20), [], ['superseded'])
+    expect(await p.reconcile()).toMatchObject({ converged: true, rounds: 1, pulled: 0, pushed: 0 })
   })
 })

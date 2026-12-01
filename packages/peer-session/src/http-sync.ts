@@ -593,6 +593,8 @@ export interface HttpSyncClient {
  * fact the server never stores neither fails `converged` nor is pushed again every round. Likewise
  * it remembers the ids the server lists but cannot serve (`unavailable`) and counts them as held
  * until `resetUnavailable`, so a host's tombstones neither fail `converged` nor are asked for again.
+ * Ids this side lists but `getFacts` cannot produce (held in name only: superseded admission
+ * evidence) that the server lacks are left out of the comparison too, so they never fail `converged`.
  */
 export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOptions = {}): HttpSyncClient {
   const base = baseUrl.replace(/\/+$/u, '')
@@ -605,6 +607,10 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
   const headersFor = async (): Promise<Readonly<Record<string, string>>> =>
     typeof options.headers === 'function' ? await options.headers() : options.headers ?? {}
   const refusedByScope: Record<HttpSyncScope, Map<string, HttpSyncRejection>> = { control: new Map(), mailbox: new Map() }
+  // Ids `local.ids` lists that `getFacts` cannot produce (held in name only, such as superseded
+  // admission evidence whose body was dropped) and the server lacks: left out of the comparison,
+  // like a refusal for good, until this side delivers the body or stops listing the id.
+  const withheldByScope: Record<HttpSyncScope, Set<string>> = { control: new Set(), mailbox: new Set() }
   const unavailableByScope: Record<HttpSyncScope, Set<string>> = { control: new Set(), mailbox: new Set() }
 
   return {
@@ -642,7 +648,8 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
     // The comparison view `ids` is `local.ids`, or a copy while it differs: without the facts the
     // server refused for good, with the ids it cannot serve and the ids this side counts as
     // settled (both held in name only: never offered).
-    const refused = refusedByScope[scope], unavailable = unavailableByScope[scope]
+    const refused = refusedByScope[scope], unavailable = unavailableByScope[scope], withheld = withheldByScope[scope]
+    for (const id of withheld) if (!local.ids.has(id)) withheld.delete(id)
     const settled = new Set<string>()
     for (const id of local.settled ?? []) if (!local.ids.has(id)) settled.add(id)
     const covered = new Set<string>()
@@ -651,13 +658,13 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
     const nameOnly = (id: string): boolean => (unavailable.has(id) || settled.has(id) || covered.has(id)) && !local.ids.has(id)
     const rebuild = (): void => {
       const view = new FactIdSet()
-      for (const id of local.ids.ids('')) if (!refused.has(id)) view.add(id)
+      for (const id of local.ids.ids('')) if (!refused.has(id) && !withheld.has(id)) view.add(id)
       for (const id of unavailable) view.add(id)
       for (const id of settled) view.add(id)
       for (const id of covered) view.add(id)
       ids = view
     }
-    if (unavailable.size > 0 || settled.size > 0 || covered.size > 0 || [...refused.keys()].some(id => local.ids.has(id))) rebuild()
+    if (unavailable.size > 0 || settled.size > 0 || covered.size > 0 || withheld.size > 0 || [...refused.keys()].some(id => local.ids.has(id))) rebuild()
     // Settled ids are asked for once by id; those the server cannot serve come back `unavailable`.
     for (const id of settled) if (!unavailable.has(id)) wantQueue.add(id)
     for (const id of local.optimisticPush ?? []) if (ids.has(id) && !nameOnly(id)) pushQueue.add(id)
@@ -713,10 +720,17 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
         const want = take(wantQueue, HTTP_SYNC_MAX_ITEMS)
         const pushItems: HttpSyncFactItem[] = []
         let pushBytes = 0
+        const produced = new Set<string>()
         for (const item of pushIds.length > 0 ? await local.getFacts(pushIds) : []) {
+          produced.add(item.id)
           if (pushItems.length > 0 && pushBytes + item.bytes.byteLength > maxPushBytes) { pushQueue.add(item.id); continue }
           pushItems.push(item); pushBytes += item.bytes.byteLength
         }
+        // An id this side lists but cannot produce: the server lacks it and never will get it
+        // from here. Compare without it, or the roots never match (`converged` stays false).
+        let withheldNow = false
+        for (const id of pushIds) if (!produced.has(id) && local.ids.has(id) && !withheld.has(id)) { withheld.add(id); withheldNow = true }
+        if (withheldNow) { rebuild(); newlyRefused = true }
         const sentCas = pendingCasPush.slice(0, 256)
         const sentCasWant = pendingCasWant.slice(0, 256)
         const body = encodeHttpSyncPayload({
@@ -793,7 +807,7 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
           const accepted = (await local.onReceive(reply.push, reply.casPush ?? [])).filter(id => offered.has(id) && (!ids.has(id) || nameOnly(id)))
           // A refused fact the server now holds (another author delivered it) is refused no longer;
           // an id held in name only (settled, unavailable) is now held for real.
-          for (const id of accepted) { refused.delete(id); unavailable.delete(id); ids.add(id); if (ids !== local.ids) local.ids.add(id) }
+          for (const id of accepted) { refused.delete(id); unavailable.delete(id); withheld.delete(id); ids.add(id); if (ids !== local.ids) local.ids.add(id) }
           pulled += accepted.length; progress += accepted.length
         }
         if (reply.ranges.length > 0 || reply.push.length > 0 || reply.want.length > 0) exchanged = true

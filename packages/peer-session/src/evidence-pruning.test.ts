@@ -10,6 +10,8 @@ import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationSession } from './session.js'
+import { createHttpSyncHandler, type BlindSyncStore } from './http-sync.js'
+import { connectHttpSync, httpSyncFactId } from './http-sync-link.js'
 
 const closes: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close().catch(() => undefined) })
@@ -66,5 +68,29 @@ describe('superseded admission evidence', () => {
     expect((await reopened.exportFacts()).evidence).toEqual([checkpoints.at(-1)])
     for (const ev of checkpoints) expect(reopened.factIds('public').has(await evidenceDigest(ev))).toBe(true)
     expect(reopened.topic('counter')).toBe(20)
+
+    // A host that keeps only the newest checkpoint (as Tendriller's does) never holds the older
+    // digests, and this replica can no longer produce their bodies: the control scope still
+    // converges (chaos open seed 2: a visitor that saw an earlier close stayed "Syncing…").
+    const control = new Map<string, Uint8Array>(), hostCas = new Map<string, Uint8Array>()
+    const host: BlindSyncStore = {
+      listIds: scope => Promise.resolve(scope === 'control' ? [...control.keys()] : []),
+      getFacts: (_scope, ids) => Promise.resolve(ids.flatMap(id => control.has(id) ? [{ id, bytes: control.get(id)! }] : [])),
+      async putFacts(scope, items, casPush) {
+        let accepted = 0
+        for (const item of items) if (scope === 'control' && await httpSyncFactId(scope, item.bytes) === item.id && !control.has(item.id)) { control.set(item.id, item.bytes); accepted++ }
+        for (const node of casPush) hostCas.set(node.hash, node.bytes)
+        return { accepted }
+      },
+      getCasNodes: (_scope, hashes) => Promise.resolve(hashes.flatMap(hash => hostCas.has(hash) ? [{ hash, bytes: hostCas.get(hash)! }] : [])),
+    }
+    const handler = createHttpSyncHandler({ store: host })
+    const link = connectHttpSync(reopened, { baseUrl: 'https://host.example', intervalMs: 0, fetch: (input, init) => handler(new Request(input, init)) })
+    try {
+      expect((await link.synchronize()).control.converged).toBe(true)
+      expect(control.has(await evidenceDigest(checkpoints.at(-1)!))).toBe(true)
+      for (const ev of checkpoints.slice(0, -1)) expect(control.has(await evidenceDigest(ev))).toBe(false)
+      expect((await link.synchronize()).control).toMatchObject({ converged: true, pushed: 0, pulled: 0 })
+    } finally { link.close() }
   }, 120_000)
 })
