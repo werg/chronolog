@@ -441,8 +441,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       authority: {
         applicationId: this.applicationId,
         isReader: pk => this.isReader(pk),
-        currentEpoch: () => Math.max(0, this.currentEpoch()),
-        epochKey: epoch => this.#keyGroups.groupKey(DEFAULT_KEY_GROUP, epoch) ?? null,
+        currentEpoch: group => Math.max(0, this.currentEpoch(group ?? DEFAULT_KEY_GROUP)),
+        epochKey: (epoch, group) => this.#keyGroups.groupKey(group ?? DEFAULT_KEY_GROUP, epoch) ?? null,
         inheritedScope: applicationId => {
           const scopes = (this.genesis.initialTopics.$branches as Readonly<Record<string, JsonValue>> | undefined)?.contentScopes as Readonly<Record<string, JsonValue>> | undefined
           const sourceLogId = scopes?.[applicationId]

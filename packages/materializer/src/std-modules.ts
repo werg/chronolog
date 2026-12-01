@@ -73,6 +73,10 @@ const MAX_BRANCHES = 64;
 const MAX_ROUTES = 512;
 const MAX_HISTORY_DEFAULT = 128;
 const MAX_HISTORY_BRANCH = 32;
+const RETAIN_KEYS = 32;
+const RETAIN_ROOTS = 1024;
+const RETAIN_SETS = 3;
+const CONTENT_REF_KEYS = new Set(['profile', 'applicationId', 'id', 'epoch', 'bytes', 'mediaType', 'group']);
 
 function buildersPolicy(ctx) {
   const b = ctx.topic('$builders');
@@ -203,13 +207,14 @@ function normalizeState(state) {
   if (state && typeof state === 'object' && state.format === FORMAT_V2 && state.branches && typeof state.branches === 'object' && !Array.isArray(state.branches)) {
     const defaultBranch = typeof state.defaultBranch === 'string' && BRANCH_NAME.test(state.defaultBranch) ? state.defaultBranch : 'main';
     const routes = state.routes && typeof state.routes === 'object' && !Array.isArray(state.routes) ? state.routes : {};
-    return { defaultBranch, branches: state.branches, routes };
+    const retained = state.retained && typeof state.retained === 'object' && !Array.isArray(state.retained) ? state.retained : {};
+    return { defaultBranch, branches: state.branches, routes, retained };
   }
-  return { defaultBranch: 'main', branches: {}, routes: {} };
+  return { defaultBranch: 'main', branches: {}, routes: {}, retained: {} };
 }
 
-function buildState(defaultBranch, branches, routes) {
-  return { format: FORMAT_V2, defaultBranch, branches, routes };
+function buildState(defaultBranch, branches, routes, retained) {
+  return { format: FORMAT_V2, defaultBranch, branches, routes, ...(retained && Object.keys(retained).length > 0 ? { retained } : {}) };
 }
 
 /** The default branch's release view over the whole state (what \`query()\` answers). */
@@ -223,6 +228,7 @@ function stateView(cur) {
     history: def && Array.isArray(def.history) ? def.history : [],
     branches: cur.branches,
     routes: cur.routes,
+    ...(Object.keys(cur.retained).length > 0 ? { retained: cur.retained } : {}),
   };
 }
 
@@ -246,6 +252,9 @@ export const signedReleases = {
     const cur = normalizeState(state);
     const input = tx.payload;
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_publication' };
+    // Bound on a group's encrypted \`chronolog.publications.<group>\` (config.contentGroup): every
+    // file is that group's private content, named by its authored-content-v1 reference.
+    const contentGroup = ctx.config && typeof ctx.config === 'object' && typeof ctx.config.contentGroup === 'string' ? ctx.config.contentGroup : null;
 
     if (input.action === 'configureBranch') {
       if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
@@ -261,7 +270,7 @@ export const signedReleases = {
         const branches = { ...cur.branches, [input.branch]: { ...existing, policy: merged } };
         return {
           ok: true,
-          state: buildState(cur.defaultBranch, branches, cur.routes),
+          state: buildState(cur.defaultBranch, branches, cur.routes, cur.retained),
           events: [{ topic: '$publications.branch_configured', payload: { branch: input.branch } }],
         };
       }
@@ -274,7 +283,7 @@ export const signedReleases = {
       const branches = { ...cur.branches, [input.branch]: nextEntry };
       return {
         ok: true,
-        state: buildState(cur.defaultBranch, branches, cur.routes),
+        state: buildState(cur.defaultBranch, branches, cur.routes, cur.retained),
         events: [{ topic: '$publications.branch_configured', payload: { branch: input.branch } }],
       };
     }
@@ -290,7 +299,7 @@ export const signedReleases = {
       for (const k of Object.keys(cur.routes)) if (cur.routes[k] !== input.branch) routes[k] = cur.routes[k];
       return {
         ok: true,
-        state: buildState(cur.defaultBranch, branches, routes),
+        state: buildState(cur.defaultBranch, branches, routes, cur.retained),
         events: [{ topic: '$publications.branch_deleted', payload: { branch: input.branch } }],
       };
     }
@@ -301,7 +310,7 @@ export const signedReleases = {
       if (!Object.prototype.hasOwnProperty.call(cur.branches, input.branch)) return { ok: false, code: 'branch_not_found' };
       return {
         ok: true,
-        state: buildState(input.branch, cur.branches, cur.routes),
+        state: buildState(input.branch, cur.branches, cur.routes, cur.retained),
         events: [{ topic: '$publications.default_branch', payload: { branch: input.branch } }],
       };
     }
@@ -314,7 +323,7 @@ export const signedReleases = {
         for (const k of Object.keys(cur.routes)) if (k !== input.target) routes[k] = cur.routes[k];
         return {
           ok: true,
-          state: buildState(cur.defaultBranch, cur.branches, routes),
+          state: buildState(cur.defaultBranch, cur.branches, routes, cur.retained),
           events: [{ topic: '$publications.route_updated', payload: { target: input.target, branch: null } }],
         };
       }
@@ -326,8 +335,39 @@ export const signedReleases = {
       const routes = { ...cur.routes, [input.target]: input.branch };
       return {
         ok: true,
-        state: buildState(cur.defaultBranch, cur.branches, routes),
+        state: buildState(cur.defaultBranch, cur.branches, routes, cur.retained),
         events: [{ topic: '$publications.route_updated', payload: { target: input.target, branch: input.branch } }],
+      };
+    }
+
+    if (input.action === 'retain') {
+      // Opaque retention: a publisher names CAS roots (e.g. the ciphertext of a group's private
+      // release) the host keeps with their closure. Bounded: RETAIN_KEYS keys, RETAIN_ROOTS roots
+      // per set, the current set and RETAIN_SETS - 1 earlier ones per key; roots: null drops a key.
+      if (contentGroup !== null) return { ok: false, code: 'retain_public_only' };
+      if (!ctx.can('publisher', tx.author) && !ctx.can('administrator', tx.author)) return { ok: false, code: 'publisher_required' };
+      if (typeof input.key !== 'string' || !HEX32.test(input.key)) return { ok: false, code: 'invalid_retain_key' };
+      const retained = { ...cur.retained };
+      if (input.roots === null) {
+        delete retained[input.key];
+      } else {
+        if (!Array.isArray(input.roots) || input.roots.length > RETAIN_ROOTS) return { ok: false, code: 'invalid_retain_roots' };
+        const roots = [];
+        const seen = new Set();
+        for (const r of input.roots) {
+          if (typeof r !== 'string' || !HEX32.test(r)) return { ok: false, code: 'invalid_retain_roots' };
+          if (!seen.has(r)) { seen.add(r); roots.push(r); }
+        }
+        roots.sort();
+        const prev = Object.prototype.hasOwnProperty.call(retained, input.key) ? retained[input.key] : null;
+        if (!prev && Object.keys(retained).length >= RETAIN_KEYS) return { ok: false, code: 'too_many_retain_keys' };
+        const sets = (prev && Array.isArray(prev.sets) ? prev.sets : []).concat([roots]).slice(-RETAIN_SETS);
+        retained[input.key] = { sets };
+      }
+      return {
+        ok: true,
+        state: buildState(cur.defaultBranch, cur.branches, cur.routes, retained),
+        events: [{ topic: '$publications.retained', payload: { key: input.key, roots: input.roots === null ? 0 : input.roots.length } }],
       };
     }
 
@@ -365,7 +405,7 @@ export const signedReleases = {
       const branches = { ...cur.branches, [branch]: { ...branchEntry, revision, current: release, history } };
       return {
         ok: true,
-        state: buildState(cur.defaultBranch, branches, cur.routes),
+        state: buildState(cur.defaultBranch, branches, cur.routes, cur.retained),
         events: [{ topic: '$publications.published', payload: { branch, revision, opId: tx.opId, rollbackOf: target.revision } }],
       };
     }
@@ -393,7 +433,21 @@ export const signedReleases = {
         return { ok: false, code: 'invalid_publication_file' };
       }
       seenPaths.add(f.path);
-      files.push({ path: f.path, hash: f.hash, size: f.size, type: f.type });
+      if (contentGroup === null) {
+        if (f.content !== undefined) return { ok: false, code: 'invalid_publication_file' };
+        files.push({ path: f.path, hash: f.hash, size: f.size, type: f.type });
+        continue;
+      }
+      const c = f.content;
+      if (!c || typeof c !== 'object' || Array.isArray(c) || c.profile !== 'authored-content-v1' || c.applicationId !== ctx.logId ||
+          !HEX32.test(c.id || '') || !Number.isSafeInteger(c.epoch) || c.epoch < 0 || c.bytes !== f.size ||
+          typeof c.mediaType !== 'string' || c.mediaType.length === 0 || c.mediaType.length > 255 ||
+          (c.group !== undefined && !HEX32.test(c.group || '')) ||
+          Object.keys(c).some(k => !CONTENT_REF_KEYS.has(k))) {
+        return { ok: false, code: 'invalid_publication_file' };
+      }
+      if ((c.group === undefined ? 'default' : c.group) !== contentGroup) return { ok: false, code: 'publication_content_group_mismatch' };
+      files.push({ path: f.path, hash: f.hash, size: f.size, type: f.type, content: { ...c } });
     }
     if (!files.some(f => f.path === input.entry)) return { ok: false, code: 'publication_entry_missing' };
     const revision = branchEntry.revision + 1;
@@ -412,7 +466,7 @@ export const signedReleases = {
     const branches = { ...cur.branches, [branch]: { ...branchEntry, revision, current: release, history } };
     return {
       ok: true,
-      state: buildState(cur.defaultBranch, branches, cur.routes),
+      state: buildState(cur.defaultBranch, branches, cur.routes, cur.retained),
       events: [{ topic: '$publications.published', payload: { branch, revision, opId: tx.opId } }],
     };
   },
@@ -462,208 +516,6 @@ export const signedReleases = {
   },
 };
 
-const PRIV_PUB_HEX32 = /^[0-9a-f]{64}$/;
-const PRIV_PUB_NONCE = /^[0-9a-f]{24}$/;
-const PRIV_PUB_BRANCH = /^[a-z0-9][a-z0-9_-]{0,47}$/;
-
-function normalizePrivPubState(state) {
-  const s = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
-  const defaultBranch = typeof s.defaultBranch === 'string' && PRIV_PUB_BRANCH.test(s.defaultBranch) ? s.defaultBranch : 'main';
-  const branches = s.branches && typeof s.branches === 'object' && !Array.isArray(s.branches) ? { ...s.branches } : {};
-  const routes = s.routes && typeof s.routes === 'object' && !Array.isArray(s.routes) ? { ...s.routes } : {};
-  return { format: 'tendriller-private-publications/v1', defaultBranch, branches, routes };
-}
-
-function validEncBlobMeta(b) {
-  return Boolean(
-    b && typeof b === 'object' && !Array.isArray(b)
-    && typeof b.cipherHash === 'string' && PRIV_PUB_HEX32.test(b.cipherHash)
-    && typeof b.cipherSize === 'number' && Number.isSafeInteger(b.cipherSize) && b.cipherSize > 0
-    && typeof b.nonce === 'string' && PRIV_PUB_NONCE.test(b.nonce)
-    && typeof b.epoch === 'number' && Number.isSafeInteger(b.epoch) && b.epoch >= 0
-    && typeof b.group === 'string' && (b.group === 'default' || PRIV_PUB_HEX32.test(b.group))
-  );
-}
-
-/**
- * Encrypted publication & branch manifest reducer for chronolog.publications.<group>.
- * Stores encrypted app bundle metadata, per-file plaintext SHA-256 verification digests,
- * encrypted static content blobs, and encrypted per-participant branch routes inside the
- * group's encrypted partition so the host never sees private branch names, UI files, or params.
- */
-export const privatePublications = {
-  reduce(state, tx, ctx) {
-    const input = tx.payload;
-    if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_input' };
-    const cur = normalizePrivPubState(state);
-    const maxHistory = 16;
-
-    if (input.action === 'setDefaultBranch') {
-      if (!ctx.can('administrator')) return { ok: false, code: 'admin_required' };
-      if (typeof input.branch !== 'string' || !PRIV_PUB_BRANCH.test(input.branch)) return { ok: false, code: 'invalid_branch' };
-      return {
-        ok: true,
-        state: { ...cur, defaultBranch: input.branch },
-        events: [{ topic: 'private_publications.default_branch', payload: { branch: input.branch } }],
-      };
-    }
-
-    if (input.action === 'setRoute' || input.action === 'clearRoute') {
-      if (!ctx.can('administrator')) return { ok: false, code: 'admin_required' };
-      if (typeof input.subject !== 'string' || input.subject.length === 0 || input.subject.length > 160) return { ok: false, code: 'invalid_route' };
-      const routes = { ...cur.routes };
-      if (input.action === 'clearRoute') {
-        delete routes[input.subject];
-      } else {
-        if (typeof input.branch !== 'string' || !PRIV_PUB_BRANCH.test(input.branch)) return { ok: false, code: 'invalid_branch' };
-        routes[input.subject] = input.branch;
-      }
-      return {
-        ok: true,
-        state: { ...cur, routes },
-        events: [{ topic: 'private_publications.route', payload: { subject: input.subject, branch: input.action === 'clearRoute' ? null : input.branch } }],
-      };
-    }
-
-    if (input.action === 'deleteBranch') {
-      if (!ctx.can('administrator')) return { ok: false, code: 'admin_required' };
-      if (typeof input.branch !== 'string' || !PRIV_PUB_BRANCH.test(input.branch)) return { ok: false, code: 'invalid_branch' };
-      if (input.branch === cur.defaultBranch) return { ok: false, code: 'cannot_delete_default_branch' };
-      const branches = { ...cur.branches };
-      delete branches[input.branch];
-      return {
-        ok: true,
-        state: { ...cur, branches },
-        events: [{ topic: 'private_publications.branch_deleted', payload: { branch: input.branch } }],
-      };
-    }
-
-    if (input.action !== 'publish') return { ok: false, code: 'unknown_action' };
-    if (!ctx.can('publisher') && !ctx.can('administrator')) return { ok: false, code: 'publisher_required' };
-
-    const branch = input.branch === undefined ? cur.defaultBranch : input.branch;
-    if (typeof branch !== 'string' || !PRIV_PUB_BRANCH.test(branch)) return { ok: false, code: 'invalid_branch' };
-    const prev = Object.prototype.hasOwnProperty.call(cur.branches, branch) ? cur.branches[branch] : null;
-    const prevRev = prev && Number.isSafeInteger(prev.revision) ? prev.revision : 0;
-    if (input.expectedRevision !== undefined && input.expectedRevision !== prevRev) {
-      return { ok: false, code: 'revision_conflict' };
-    }
-
-    const rel = input.release;
-    if (!rel || typeof rel !== 'object' || Array.isArray(rel)) return { ok: false, code: 'invalid_release' };
-    if (rel.format !== 'tendriller-encrypted-release/v1') return { ok: false, code: 'invalid_release' };
-    if (typeof rel.entry !== 'string' || rel.entry.length === 0 || rel.entry.length > 256) return { ok: false, code: 'invalid_release' };
-    if (!validEncBlobMeta(rel.bundle) || typeof rel.bundle.plainRootHash !== 'string' || !PRIV_PUB_HEX32.test(rel.bundle.plainRootHash)) {
-      return { ok: false, code: 'invalid_release' };
-    }
-    if (!Array.isArray(rel.files) || rel.files.length === 0 || rel.files.length > 512) return { ok: false, code: 'invalid_release' };
-    const cleanFiles = [];
-    for (const f of rel.files) {
-      if (!f || typeof f !== 'object' || typeof f.path !== 'string' || f.path.length === 0 || f.path.length > 256
-        || typeof f.sha256 !== 'string' || !PRIV_PUB_HEX32.test(f.sha256)
-        || typeof f.size !== 'number' || !Number.isSafeInteger(f.size) || f.size < 0
-        || typeof f.type !== 'string' || f.type.length === 0) {
-        return { ok: false, code: 'invalid_release' };
-      }
-      cleanFiles.push({ path: f.path, sha256: f.sha256, size: f.size, type: f.type });
-    }
-    const cleanBlobs = {};
-    if (rel.blobs !== undefined) {
-      if (!rel.blobs || typeof rel.blobs !== 'object' || Array.isArray(rel.blobs)) return { ok: false, code: 'invalid_release' };
-      for (const [bp, bm] of Object.entries(rel.blobs)) {
-        if (typeof bp !== 'string' || bp.length === 0 || bp.length > 256 || !validEncBlobMeta(bm)
-          || typeof bm.plainHash !== 'string' || !PRIV_PUB_HEX32.test(bm.plainHash)
-          || typeof bm.plainSize !== 'number' || !Number.isSafeInteger(bm.plainSize) || bm.plainSize < 0
-          || typeof bm.type !== 'string' || bm.type.length === 0) {
-          return { ok: false, code: 'invalid_release' };
-        }
-        cleanBlobs[bp] = {
-          cipherHash: bm.cipherHash,
-          cipherSize: bm.cipherSize,
-          plainHash: bm.plainHash,
-          plainSize: bm.plainSize,
-          type: bm.type,
-          nonce: bm.nonce,
-          epoch: bm.epoch,
-          group: bm.group,
-        };
-      }
-    }
-    const cleanCss = Array.isArray(rel.css) ? rel.css.filter(c => typeof c === 'string' && c.length > 0 && c.length <= 256) : [];
-    const normalizedRelease = {
-      format: 'tendriller-encrypted-release/v1',
-      entry: rel.entry,
-      ...(cleanCss.length > 0 ? { css: cleanCss } : {}),
-      ...(rel.params !== undefined && rel.params !== null && typeof rel.params === 'object' && !Array.isArray(rel.params) ? { params: rel.params } : {}),
-      bundle: {
-        cipherHash: rel.bundle.cipherHash,
-        cipherSize: rel.bundle.cipherSize,
-        plainRootHash: rel.bundle.plainRootHash,
-        nonce: rel.bundle.nonce,
-        epoch: rel.bundle.epoch,
-        group: rel.bundle.group,
-      },
-      files: cleanFiles,
-      ...(Object.keys(cleanBlobs).length > 0 ? { blobs: cleanBlobs } : {}),
-      ...(typeof rel.commitSha === 'string' ? { commitSha: rel.commitSha } : {}),
-      ...(typeof rel.message === 'string' ? { message: rel.message } : {}),
-    };
-    const revision = prevRev + 1;
-    const record = {
-      opId: tx.opId,
-      author: tx.author,
-      authorTimestampMs: tx.authorTimestampMs,
-      branch,
-      revision,
-      release: normalizedRelease,
-    };
-    const history = (prev && Array.isArray(prev.history) ? prev.history : []).concat([record]).slice(-maxHistory);
-    const branches = { ...cur.branches, [branch]: { name: branch, revision, current: record, history } };
-    return {
-      ok: true,
-      state: { ...cur, branches },
-      events: [{ topic: 'private_publications.published', payload: { branch, revision, opId: tx.opId } }],
-    };
-  },
-  query(state, input) {
-    const cur = normalizePrivPubState(state);
-    if (input && typeof input === 'object') {
-      if (input.kind === 'branches') {
-        const list = Object.keys(cur.branches).sort().map(name => {
-          const b = cur.branches[name];
-          return { name: b.name, revision: b.revision, current: b.current };
-        });
-        return { defaultBranch: cur.defaultBranch, branches: list, routes: cur.routes };
-      }
-      if (typeof input.opId === 'string') {
-        for (const name of Object.keys(cur.branches)) {
-          const b = cur.branches[name];
-          if (b && b.current && b.current.opId === input.opId) return b.current;
-          const found = (b && Array.isArray(b.history) ? b.history : []).find(r => r.opId === input.opId);
-          if (found) return found;
-        }
-        return null;
-      }
-      const target = typeof input.branch === 'string' ? input.branch : cur.defaultBranch;
-      const b = Object.prototype.hasOwnProperty.call(cur.branches, target) ? cur.branches[target] : null;
-      if (input.history === true) return b && Array.isArray(b.history) ? b.history : [];
-      if (typeof input.branch === 'string') {
-        return b
-          ? { defaultBranch: cur.defaultBranch, branch: target, revision: b.revision, current: b.current, history: b.history }
-          : { defaultBranch: cur.defaultBranch, branch: target, revision: 0, current: null, history: [] };
-      }
-    }
-    const def = Object.prototype.hasOwnProperty.call(cur.branches, cur.defaultBranch) ? cur.branches[cur.defaultBranch] : null;
-    return {
-      format: cur.format,
-      defaultBranch: cur.defaultBranch,
-      revision: def ? def.revision : 0,
-      current: def ? def.current : null,
-      branches: cur.branches,
-      routes: cur.routes,
-    };
-  },
-};
 `.trimStart()
 
 export const STD_RLS_SOURCE = `

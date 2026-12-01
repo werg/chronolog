@@ -398,7 +398,8 @@ function effectiveReducersConfigOf(
   if (!Object.hasOwn(mergedTopics, pubsTopic) && Object.hasOwn(pub.imports, 'chronolog/publications')) {
     mergedTopics[pubsTopic] = {
       module: 'chronolog/publications',
-      export: 'privatePublications',
+      export: 'signedReleases',
+      config: { contentGroup: group },
       ...(group === DEFAULT_GROUP ? {} : { group }),
     }
   }
@@ -1226,13 +1227,14 @@ export interface RefutedTopicBindingInfo {
  * `$builders.challenges` (`claim-refuted` or `both-refuted`, including while `reopen`ed awaiting a
  * new verdict or when mutable `$builders` governance attempted to clear a pinned-verifier refutation).
  */
-export function findRefutedTopicBindings(topics: Readonly<Record<string, JsonValue>>): readonly RefutedTopicBindingInfo[] {
+export function findRefutedTopicBindings(topics: Readonly<Record<string, JsonValue>>, effective?: ReducersConfig): readonly RefutedTopicBindingInfo[] {
   const buildersRaw = topics.$builders
   if (buildersRaw === null || buildersRaw === undefined || typeof buildersRaw !== 'object' || Array.isArray(buildersRaw)) return []
   const challengesRaw = (buildersRaw as Readonly<Record<string, JsonValue>>).challenges
   if (challengesRaw === null || challengesRaw === undefined || typeof challengesRaw !== 'object' || Array.isArray(challengesRaw)) return []
   let cfg: ReducersConfig
-  try { cfg = reducersConfigOf(topics.$reducers) } catch { return [] }
+  if (effective !== undefined) cfg = effective
+  else { try { cfg = reducersConfigOf(topics.$reducers) } catch { return [] } }
   const seals = normalizeSealsState(topics.$seals)
   const paranoid = isParanoidAdmissionMode(topics.$admission)
   const out: RefutedTopicBindingInfo[] = []
@@ -3453,9 +3455,13 @@ export class TopicKernel {
         }
       } else if (chk.kind === 'query_match') {
         if (!op.view.visible(chk.topic)) return foreign(chk.topic, 'query', i)
+        // The config the op's own updates run under: a group's private binding answers its query.
+        const opGroup = this.genesis.privateLog && op.core.visibility === 'encrypted'
+          ? (op.core.encryptionContext?.group ?? DEFAULT_GROUP)
+          : null
         let config: ReducersConfig
         try {
-          config = reducersConfigOf(work.topics.$reducers)
+          config = effectiveReducersConfigOf(work.topics, opGroup, this.genesis.privateLog)
         } catch (err) {
           return { code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err), checkIndex: i }
         }
@@ -3893,23 +3899,27 @@ export class TopicKernel {
    *    branch genesis!) has matching CAS verification evidence before executing the reducer
    *    (memoized per `(reducers, seals, topic)` so steady-state overhead is O(1)).
    */
-  async #checkVerificationFrozen(workingTopics: Readonly<Record<string, JsonValue>>, topic: string): Promise<EvaluateResult | null> {
+  /**
+   * `cfg`: the config the op's step runs under (`effectiveReducersConfigOf`: public `$reducers`
+   * plus, for an encrypted op, its group's `chronolog.reducers.<group>`), so a binding that only a
+   * group's private config declares is held to its verifications like a public one.
+   */
+  async #checkVerificationFrozen(workingTopics: Readonly<Record<string, JsonValue>>, topic: string, cfg: ReducersConfig, group: string | null): Promise<EvaluateResult | null> {
     if (isControlTopic(topic)) return null
-    const refuted = findRefutedTopicBindings(workingTopics).find(r => r.topic === topic && r.frozen)
+    const refuted = findRefutedTopicBindings(workingTopics, cfg).find(r => r.topic === topic && r.frozen)
     if (refuted !== undefined) {
       return { kind: 'rejected', code: 'verification_refuted', detail: `${refuted.topic}:${refuted.specId}` }
     }
     const seals = normalizeSealsState(workingTopics.$seals)
     const topicSpecs = seals.specs[topic]
     if (topicSpecs === undefined) return null
-    const cacheKey = canonicalValueTag([workingTopics.$reducers ?? null, workingTopics.$seals ?? null, topic])
+    const privateRaw = group === null ? null : (workingTopics[privateReducersTopic(group)] ?? null)
+    const cacheKey = canonicalValueTag([workingTopics.$reducers ?? null, privateRaw, workingTopics.$seals ?? null, topic])
     if (this.#verifiedTopicSealCache.has(cacheKey)) return null
-    let cfg: ReducersConfig
-    try { cfg = reducersConfigOf(workingTopics.$reducers) } catch (err) {
-      return { kind: 'rejected', code: 'reducers_config_invalid', detail: err instanceof Error ? err.message : String(err) }
-    }
     const binding = cfg.topics[topic]
-    const bindingId = effectiveBindingIdentity(workingTopics.$reducers, topic)
+    let publicBound = false
+    try { publicBound = Object.hasOwn(reducersConfigOf(workingTopics.$reducers).topics, topic) } catch { /* private binding */ }
+    const bindingId = publicBound ? effectiveBindingIdentity(workingTopics.$reducers, topic) : directBindingTagOfConfig(cfg, topic)
     for (const [specId, seal] of Object.entries(topicSpecs)) {
       const ev = await this.#validateSpecEvidence(cfg, topic, specId, seal, binding, bindingId)
       if (!ev.ok) return ev.denial
@@ -3955,7 +3965,7 @@ export class TopicKernel {
         // No reducer for $reducers means rules are permanently frozen; any other unbound topic rejects cleanly.
         return { kind: 'rejected', code: update.topic === '$reducers' ? 'reducers_frozen' : `no_reducer:${update.topic}` }
       }
-      const frozenDenial = await this.#checkVerificationFrozen(workingTopics, update.topic)
+      const frozenDenial = await this.#checkVerificationFrozen(workingTopics, update.topic, stepConfig, opGroup)
       if (frozenDenial !== null) return frozenDenial
       const res = await this.#invokeFor(op, stepConfig, binding, {
         topic: update.topic,

@@ -325,7 +325,7 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
     }
   })
 
-  it('supports implicitly bound encrypted chronolog.publications.<group> releases with cryptographic branch isolation', async () => {
+  it('binds the publications reducer on chronolog.publications.<group>: releases of the group\'s private content only', async () => {
     const [admin, exec, member] = await Promise.all([0, 1, 2].map(() => openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
     const gen = await createLogGenesis({
       privateLog: true,
@@ -354,35 +354,51 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
     try {
       await sAdmin.rotateEpoch()
       const { groupId } = await sAdmin.groups.create({ members: [admin!.identity.publicKey, exec!.identity.publicKey] })
-      const fakeHash = 'a'.repeat(64)
-      const fakeNonce = 'b'.repeat(24)
+      // The release files are the group's private content: convergent ciphertext in public CAS.
+      const appBytes = new TextEncoder().encode('export const title = "Board Review";')
+      const content = await sAdmin.content.put(appBytes, { visibility: 'private', group: groupId, deduplicate: true, mediaType: 'text/javascript' })
+      expect(content.group).toBe(groupId)
+      const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', appBytes)), b => b.toString(16).padStart(2, '0')).join('')
+      const file = { path: 'app.mjs', hash, size: appBytes.byteLength, type: 'text/javascript; charset=utf-8', content: content as unknown as JsonValue }
       const pubOp = await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{
-          topic: privatePublicationsTopic(groupId),
-          input: {
-            action: 'publish',
-            branch: 'supervisor',
-            release: {
-              format: 'tendriller-encrypted-release/v1',
-              entry: 'app.mjs',
-              params: { title: 'Board Review' },
-              bundle: { cipherHash: fakeHash, cipherSize: 4096, plainRootHash: fakeHash, nonce: fakeNonce, epoch: 0, group: groupId },
-              files: [{ path: 'app.mjs', sha256: fakeHash, size: 1200, type: 'text/javascript; charset=utf-8' }],
-            },
-          },
-        }],
+        updates: [{ topic: privatePublicationsTopic(groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [file] } }],
       })
       expect((await pubOp.materialized()).outcome).toBe('accepted')
+
+      // L1: a file encrypted for another group (here the default one) never enters G's releases.
+      const wrongGroup = await sAdmin.content.put(appBytes, { visibility: 'private', deduplicate: true, mediaType: 'text/javascript' })
+      const mismatch = await sAdmin.submit({
+        awaitMaterialized: true,
+        updates: [{ topic: privatePublicationsTopic(groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [{ ...file, content: wrongGroup as unknown as JsonValue }] } }],
+      })
+      expect((await mismatch.materialized()).rejectionCode).toBe('publication_content_group_mismatch')
+      // A private release names every file as content; public $publications never takes content refs.
+      const bare = await sAdmin.submit({
+        awaitMaterialized: true,
+        updates: [{ topic: privatePublicationsTopic(groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [{ path: 'app.mjs', hash, size: appBytes.byteLength, type: 'text/javascript' }] } }],
+      })
+      expect((await bare.materialized()).rejectionCode).toBe('invalid_publication_file')
+      const leak = await sAdmin.submit({
+        visibility: 'public',
+        awaitMaterialized: true,
+        updates: [{ topic: '$publications', input: { action: 'publish', entry: 'app.mjs', files: [file] } }],
+      })
+      expect((await leak.materialized()).rejectionCode).toBe('invalid_publication_file')
 
       const blindFacts = await sAdmin.exportFacts({ includePrivateCas: false })
       await sExec.mergeFacts(blindFacts)
       await sMember.mergeFacts(blindFacts)
 
-      const execView = (await sExec.query(privatePublicationsTopic(groupId), { branch: 'supervisor' })).value as { revision: number; current: { release: { params: { title: string } } } }
+      const execView = (await sExec.query(privatePublicationsTopic(groupId), { branch: 'supervisor' })).value as { revision: number; current: { entry: string; files: { content: { id: string } }[] } }
       expect(execView.revision).toBe(1)
-      expect(execView.current.release.params.title).toBe('Board Review')
+      expect(execView.current.files[0]!.content.id).toBe(content.id)
+      // The exec member opens the file with G's key; the plain member holds no G key.
+      await sExec.mergeFacts({ publicOps: [], encryptedEnvelopes: [], retentions: [], evidence: [], casNodes: await sAdmin.exportCasNodes([content.id], false, { subgraph: true }) })
+      expect(new TextDecoder().decode((await sExec.content.get(content))!)).toBe('export const title = "Board Review";')
       expect(sMember.topic(privatePublicationsTopic(groupId))).toBeNull()
+      await sMember.mergeFacts({ publicOps: [], encryptedEnvelopes: [], retentions: [], evidence: [], casNodes: await sAdmin.exportCasNodes([content.id], false, { subgraph: true }) })
+      await expect(sMember.content.get(content)).rejects.toThrow(/CONTENT_KEY_MISSING/u)
       // Public $publications never saw the secret branch name!
       expect(JSON.stringify(sAdmin.topic('$publications'))).not.toContain('supervisor')
     } finally {
@@ -437,6 +453,31 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
       // Bound to its own group, the same binding is accepted.
       const own = await sAdmin.updateReducers({ topics: { [privateGroupTopic(groupId, 'secret')]: { module: 'app/notes', group: groupId } } })
       expect((await own.materialized()).outcome).toBe('accepted')
+    } finally {
+      await sAdmin.close()
+    }
+  })
+  it('answers a query_match assumption on a privately bound topic with its private reducer', async () => {
+    const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const gen = await createLogGenesis({
+      privateLog: true,
+      creator: { publicKey: admin.identity.publicKey, wrapKey: admin.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+    })
+    const sAdmin = await createApplicationSession({ device: admin, genesis: gen.genesisBytes, casNodes: gen.casNodes, epochKeys: new Map([[0, gen.epoch0Key!]]) })
+    try {
+      await sAdmin.rotateEpoch()
+      const reg = await sAdmin.updatePrivateReducers({ imports: { 'app/notes': NOTES_REDUCER }, topics: { notes: { module: 'app/notes' } } })
+      expect((await reg.materialized()).outcome).toBe('accepted')
+      const first = await sAdmin.submit({ awaitMaterialized: true, updates: [{ topic: 'notes', input: { action: 'add', text: 'one' } }] })
+      expect((await first.materialized()).outcome).toBe('accepted')
+      const items = (await sAdmin.query('notes')).value as JsonValue
+      // The private reducer's query answers (a list), not the raw state ({ items }).
+      const assumed = await sAdmin.submit({
+        awaitMaterialized: true,
+        updates: [{ topic: 'notes', input: { action: 'add', text: 'two' } }],
+        assumptions: { checks: [{ kind: 'query_match', topic: 'notes', query: {}, expect: items }] },
+      })
+      expect((await assumed.materialized()).outcome).toBe('accepted')
     } finally {
       await sAdmin.close()
     }

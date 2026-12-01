@@ -139,6 +139,8 @@ export interface CasEncryptedBlobManifest {
   readonly bytes: number
   readonly mediaType: string
   readonly stageId?: string
+  /** Key group whose epoch key encrypts the chunks (64-hex); absent for the default group. */
+  readonly group?: string
   readonly chunks: readonly CasEncryptedBlobChunkRef[]
 }
 
@@ -581,6 +583,10 @@ export function encodeEncBlobManifest(manifest: CasEncryptedBlobManifest): {
     ['mediaType', manifest.mediaType],
   ])
   if (manifest.stageId !== undefined) map.set('stageId', manifest.stageId)
+  if (manifest.group !== undefined) {
+    if (!HEX32.test(manifest.group)) throw new Error('ENC_BLOB_GROUP_INVALID')
+    map.set('group', manifest.group)
+  }
   return { bytes: encodeCanonicalCbor(map), links: [...linkSet].sort() }
 }
 
@@ -596,12 +602,14 @@ export function decodeEncBlobManifest(rawBytes: Uint8Array): CasEncryptedBlobMan
   const bytes = map.get('bytes')
   const mediaType = map.get('mediaType')
   const stageId = map.get('stageId')
+  const group = map.get('group')
   const rawChunks = map.get('chunks')
   if (
     typeof applicationId !== 'string' || !HEX32.test(applicationId) ||
     typeof epoch !== 'bigint' || epoch < 0n ||
     typeof bytes !== 'bigint' || bytes < 0n ||
     typeof mediaType !== 'string' || mediaType.length === 0 ||
+    (group !== undefined && (typeof group !== 'string' || !HEX32.test(group))) ||
     !Array.isArray(rawChunks)
   ) {
     throw new Error('ENC_BLOB_MANIFEST_INVALID')
@@ -620,6 +628,7 @@ export function decodeEncBlobManifest(rawBytes: Uint8Array): CasEncryptedBlobMan
     bytes: Number(bytes),
     mediaType,
     ...(typeof stageId === 'string' ? { stageId } : {}),
+    ...(typeof group === 'string' ? { group } : {}),
     chunks,
   }
 }
