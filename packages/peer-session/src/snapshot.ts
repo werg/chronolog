@@ -33,7 +33,7 @@ import {
   type SigningIdentity,
 } from '@chronolog/authority'
 import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, putCoverage, readCheckpointCoverage, readCoverageIds, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
-import type { ComputationResult, SignedClaim } from '@chronolog/protocol'
+import { DEFAULT_KEY_GROUP, selfIdentifiedGroupOf, type ComputationResult, type SignedClaim } from '@chronolog/protocol'
 import type { DerivationTrust } from './derivation-trust.js'
 import { decodeCasNode, parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { standardModuleHashes } from './standard-modules.js'
@@ -50,6 +50,23 @@ import {
   type OpenedSnapshotBundle,
   type SnapshotBundleHeader,
 } from './snapshot-codec.js'
+
+/** True when a materialized cache carries any non-default envelope key group or subgroup topic state. */
+function cacheHasNonDefaultGroupData(cache: KernelMaterializedCache): boolean {
+  for (const name of Object.keys(cache.topics)) {
+    const g = selfIdentifiedGroupOf(name)
+    if (g !== null && g !== DEFAULT_KEY_GROUP) return true
+  }
+  const reducers = cache.topics.$reducers as { readonly topics?: Record<string, { readonly group?: unknown }> } | undefined
+  for (const binding of Object.values(reducers?.topics ?? {})) {
+    if (typeof binding?.group === 'string' && binding.group !== DEFAULT_KEY_GROUP) return true
+  }
+  const keys = cache.topics.$keys as { readonly groups?: Record<string, unknown> } | undefined
+  for (const id of Object.keys(keys?.groups ?? {})) {
+    if (id !== DEFAULT_KEY_GROUP) return true
+  }
+  return false
+}
 
 export interface SessionSnapshotsOptions {
   readonly logId: string
@@ -534,6 +551,11 @@ export class SessionSnapshots {
     options: { readonly force?: boolean; readonly bytes?: Uint8Array } = {},
   ): Promise<boolean> {
     const { cache, casNodes, header } = bundle
+    // Defense in depth: foreign snapshot bundles are sealed under the default epoch key only, so
+    // never adopt one carrying non-default key group topics or state (which could leak subgroups).
+    if (header !== undefined && header.sealer !== this.#o.identity.publicKey && cacheHasNonDefaultGroupData(cache)) {
+      return false
+    }
     const opIds = [...cache.frontierOpIds, ...cache.orderOpIds]
     const excluded = this.#excludedFrontier
     // A bundle without the frontier ops a newer checkpoint excludes replaces a frontier that

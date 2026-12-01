@@ -487,4 +487,73 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
       await sAdmin.close()
     }
   })
+
+  it('refuses default-key snapshot export and foreign snapshot adoption when non-default key groups exist', async () => {
+    const [admin, reader] = await Promise.all([0, 1].map(() => openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
+    const gen = await createLogGenesis({
+      privateLog: true,
+      creator: { publicKey: admin!.identity.publicKey, wrapKey: admin!.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+      members: [{ publicKey: reader!.identity.publicKey, wrapKey: reader!.wrapKey.publicKey, writer: false, reader: true }],
+    })
+    const sAdmin = await createApplicationSession({ device: admin!, genesis: gen.genesisBytes, casNodes: gen.casNodes, epochKeys: new Map([[0, gen.epoch0Key!]]) })
+    const sReader = await createApplicationSession({ device: reader!, genesis: gen.genesisBytes, casNodes: gen.casNodes.filter(n => n.partition === 'public') })
+    try {
+      await sAdmin.rotateEpoch()
+      const reg = await sAdmin.updatePrivateReducers({ imports: { 'app/notes': NOTES_REDUCER }, topics: { shared: { module: 'app/notes' } } })
+      expect((await reg.materialized()).outcome).toBe('accepted')
+      await (await sAdmin.submit({ awaitMaterialized: true, updates: [{ topic: 'shared', input: { action: 'add', text: 'public-to-group' } }] })).materialized()
+      // Before any non-default key group exists, a default-group snapshot export works.
+      const beforeGroup = await sAdmin.exportMaterializedSnapshot()
+      expect(beforeGroup).not.toBeNull()
+
+      // Create an owner-only key group with its own privately bound topic (`chronolog.reducers.<group>`).
+      const { groupId } = await sAdmin.groups.create({
+        members: [admin!.identity.publicKey],
+        imports: { 'app/notes': NOTES_REDUCER },
+        topics: { secret: { module: 'app/notes' } },
+      })
+      const secretWrite = await sAdmin.submit({
+        awaitMaterialized: true,
+        updates: [{ topic: privateGroupTopic(groupId, 'secret'), input: { action: 'add', text: 'OWNER-ONLY-SECRET' } }],
+      })
+      expect((await secretWrite.materialized()).outcome).toBe('accepted')
+
+      // Snapshot export and delta MUST return null so subgroup topics never leak under the default key.
+      expect(await sAdmin.exportMaterializedSnapshot()).toBeNull()
+      expect(await sAdmin.snapshotDelta(null)).toBeNull()
+
+      // A default-only reader syncing facts sees `shared`, never `secret`.
+      await sReader.mergeFacts(await sAdmin.exportFacts({ includePrivateCas: false }))
+      expect(((await sReader.query('shared')).value as Array<{ text: string }>).map(n => n.text)).toEqual(['public-to-group'])
+      expect(sReader.topic('secret')).toBeNull()
+      expect(sReader.topic(privateGroupTopic(groupId, 'secret'))).toBeNull()
+
+      // Defense in depth: even a hand-crafted foreign bundle carrying non-default group data is refused.
+      const { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage } = await import('./snapshot-codec.js')
+      const epochKey = sAdmin.groups.key('default', sAdmin.currentEpoch('default'))!
+      const baseOpened = (await openSnapshotBundle(beforeGroup!, sAdmin.logId, true, ep => sAdmin.groups.key('default', ep) ?? undefined))!
+      const leakedBundle = await encodeSnapshotBundle({
+        logId: sAdmin.logId,
+        cache: {
+          ...baseOpened.cache,
+          topics: {
+            ...baseOpened.cache.topics,
+            [privateGroupTopic(groupId, 'secret')]: { items: [{ text: 'LEAKED-SECRET' }] },
+          },
+          frontierOpIds: [...baseOpened.cache.frontierOpIds, 'f'.repeat(64)],
+        },
+        casNodes: baseOpened.casNodes,
+        partitions: baseOpened.header.partitions,
+        envelopes: snapshotCoverage([]),
+        evidence: [],
+        sealer: admin!.identity,
+        encryption: { epoch: sAdmin.currentEpoch('default'), key: epochKey },
+      })
+      expect(await sReader.importMaterializedSnapshot(leakedBundle)).toBe(false)
+      expect(sReader.topic(privateGroupTopic(groupId, 'secret'))).toBeNull()
+    } finally {
+      await sReader.close()
+      await sAdmin.close()
+    }
+  })
 })

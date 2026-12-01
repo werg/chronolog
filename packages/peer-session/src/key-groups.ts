@@ -400,6 +400,27 @@ export class KeyGroups {
     return bindings
   }
 
+  /**
+   * True when the log has any non-default envelope key group (in `$keys.groups`), any legacy
+   * `$reducers` group binding, or any non-default private-group reducer/topic in `kernel`.
+   * Full-kernel materialized snapshots are sealed under the `default` epoch key only, so
+   * exporting them while non-default groups exist would leak subgroup state to default-only members.
+   */
+  hasNonDefaultGroups(kernel: TopicKernel = this.#o.kernel()): boolean {
+    for (const id of Object.keys(this.keysState().groups)) {
+      if (id !== DEFAULT_KEY_GROUP) return true
+    }
+    for (const id of Object.keys(this.keysStateFrom(kernel).groups)) {
+      if (id !== DEFAULT_KEY_GROUP) return true
+    }
+    if (this.groupBindings(kernel).size > 0) return true
+    for (const topic of Object.keys(kernel.allReducerTopics())) {
+      const g = selfIdentifiedGroupOf(topic)
+      if (g !== null && g !== DEFAULT_KEY_GROUP) return true
+    }
+    return false
+  }
+
   /** Private key-group registry topics (bound to `chronolog/groups:privateGroups`), memoized per `$reducers` hash. */
   #privateRegistries(kernel: TopicKernel): readonly string[] {
     const reducersHash = kernel.topicHash('$reducers') ?? ''
