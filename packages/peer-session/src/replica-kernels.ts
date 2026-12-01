@@ -433,6 +433,11 @@ export class ReplicaKernels {
     return this.#final
   }
 
+  /** The session is closing: no kernel waits for (or starts) a reducer call on a worker. */
+  abortReducerCalls(): void {
+    for (const kernel of [...this.all(), ...this.#retired]) kernel.abortReducerCalls()
+  }
+
   dispose(): void {
     for (const kernel of [...this.all(), ...this.#retired]) kernel.dispose()
     this.#retired.clear()

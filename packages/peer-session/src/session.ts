@@ -2949,6 +2949,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   close(): Promise<void> {
     return this.#closing ??= (async () => {
+      // A long reducer call running on a worker is abandoned, not awaited: the passes below settle
+      // with the last committed state (docs/KERNEL_WORKER.md).
+      this.#kernels.abortReducerCalls()
       if (this.#cachePersistTimer !== undefined) {
         clearTimeout(this.#cachePersistTimer)
         this.#cachePersistTimer = undefined

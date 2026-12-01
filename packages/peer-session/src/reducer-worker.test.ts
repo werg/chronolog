@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { createSigningIdentity, type SigningIdentity } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -378,4 +380,53 @@ describe('reducer worker host', () => {
     // The event loop never stalled while the worker spun.
     expect(maxGap).toBeLessThan(200)
   }, 120_000)
+  it('a process exits promptly once its session closes with a reducer call running on a worker (host never closed)', async () => {
+    const url = (path: string): string => new URL(path, import.meta.url).href
+    const code = `
+      import { createSigningIdentity } from ${JSON.stringify(url('../../authority/src/index.ts'))};
+      import { MemoryBytesStore } from ${JSON.stringify(url('../../records/src/index.ts'))};
+      import { createLogGenesis } from ${JSON.stringify(url('./genesis.ts'))};
+      import { openApplicationDevice } from ${JSON.stringify(url('./device.ts'))};
+      import { createApplicationSession } from ${JSON.stringify(url('./runtime.ts'))};
+      import { createWrapKeyPair, importWrapPrivateKey } from ${JSON.stringify(url('./wrap-keys.ts'))};
+      import { createNodeReducerHost } from ${JSON.stringify(url('./native.ts'))};
+      const identity = await createSigningIdentity(), pair = await createWrapKeyPair();
+      const wrap = { publicKey: pair.publicKey, privateKey: await importWrapPrivateKey(pair.privateKey) };
+      const created = await createLogGenesis({
+        creator: { publicKey: identity.publicKey, wrapKey: wrap.publicKey, reader: true, writer: true, administrator: true },
+        privateLog: false, fuel: 'trusted', imports: { 'app/slow': ${JSON.stringify(SLOW)} },
+        topics: { slow: { module: 'app/slow', initialState: null } },
+      });
+      const host = createNodeReducerHost();
+      for (let i = 0; i < 2000 && !host.workersReady; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      if (!host.workersReady) throw Error('workers never ready');
+      const session = await createApplicationSession({
+        device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: identity, managedWrapKey: wrap }),
+        genesis: created.genesisBytes, casNodes: created.casNodes, reducerHost: host,
+      });
+      // Minutes of work on the consensus worker.
+      const long = await session.submit({ authorTimestampMs: 1000n, operationId: 'long', updates: [{ topic: 'slow', input: { spin: 50_000_000_000 } }] });
+      long.materialized().catch(() => {});
+      for (let i = 0; i < 1000 && (host.callRunningFor() ?? 0) < 200; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      if ((host.callRunningFor() ?? 0) < 200) throw Error('the long call never ran on the worker');
+      process.send('running');
+      await session.close();
+      process.disconnect();
+    `
+    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] })
+    let stderr = ''
+    child.stderr?.on('data', (bytes: Buffer) => { stderr += bytes.toString() })
+    const exited = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>
+    try {
+      const running = await Promise.race([once(child, 'message').then(() => true), exited.then(() => false)])
+      expect(running, stderr).toBe(true)
+      // Closing neither waits for the call (minutes of work) nor leaves the busy worker holding the process.
+      const t0 = performance.now()
+      const [exitCode] = await Promise.race([exited, new Promise<never>((_, reject) => setTimeout(() => { reject(Error(`still running 10 s after its session started closing: ${stderr}`)) }, 10_000))])
+      expect(exitCode, stderr).toBe(0)
+      expect(performance.now() - t0).toBeLessThan(10_000)
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await exited }
+    }
+  }, 60_000)
 })

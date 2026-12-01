@@ -26,6 +26,12 @@ export interface ReducerSandbox {
   readonly sqliteBuiltinId: string | null
   readonly disposed: boolean
   invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult>
+  /**
+   * Its kernel is closing: reject the calls in flight on a reducer worker and every later call, so
+   * a close never waits for a long call (or keeps the process alive for one). In process, a call
+   * cannot be interrupted, so a sandbox without workers need not implement it.
+   */
+  abort?(): void
   dispose(): void
 }
 
@@ -200,6 +206,8 @@ class WorkersUnavailableError extends Error {
 
 interface Pending {
   readonly cas: ContentAddressedStore
+  /** The sandbox (one per kernel) the call is for; none for a replay-step verdict. */
+  readonly sid?: number
   readonly resolve: (message: Extract<FromWorker, { t: 'done' }>) => void
   readonly reject: (error: Error) => void
 }
@@ -321,9 +329,27 @@ class Lane {
     return mirror
   }
 
+  /**
+   * The sandbox closed (its kernel closed): its calls in flight reject now, so a busy worker never
+   * keeps the process alive for a session that is gone. The worker finishes or drops them; their
+   * late answers find no caller.
+   */
   close(sid: number): void {
+    this.abortCalls(sid, new Error('SANDBOX_DISPOSED'))
     if (!this.opened.delete(sid) || this.#endpoint === null) return
     this.#send(this.#endpoint, { t: 'close', sid })
+  }
+
+  /** Reject one sandbox's calls in flight; a worker left with none no longer holds the process. */
+  abortCalls(sid: number, reason: Error): void {
+    let dropped = false
+    for (const [id, pending] of this.#pending) {
+      if (pending.sid !== sid) continue
+      this.#pending.delete(id)
+      dropped = true
+      pending.reject(reason)
+    }
+    if (dropped && this.#pending.size === 0) this.#endpoint?.setBusy?.(false)
   }
 
   /** Post now when the worker is listening, else queue until `ready` (see `#queued`). */
@@ -346,11 +372,11 @@ class Lane {
     }
   }
 
-  call(id: number, cas: ContentAddressedStore, message: ToWorker): Promise<Extract<FromWorker, { t: 'done' }>> {
+  call(id: number, cas: ContentAddressedStore, message: ToWorker, sid?: number): Promise<Extract<FromWorker, { t: 'done' }>> {
     const endpoint = this.endpoint
     return new Promise((resolve, reject) => {
       if (this.#pending.size === 0) endpoint.setBusy?.(true)
-      this.#pending.set(id, { cas, resolve, reject })
+      this.#pending.set(id, sid === undefined ? { cas, resolve, reject } : { cas, sid, resolve, reject })
       try { this.#send(endpoint, message, id) } catch (error) {
         this.#pending.delete(id)
         if (this.#pending.size === 0) endpoint.setBusy?.(false)
@@ -410,6 +436,8 @@ class Lane {
     this.opened.clear()
     for (const pending of this.#pending.values()) pending.reject(reason)
     this.#pending.clear()
+    // Never kept alive by a call that was in flight, even if terminating takes a while.
+    endpoint?.setBusy?.(false)
     if (endpoint !== null) await endpoint.terminate()
   }
 }
@@ -449,6 +477,7 @@ class WorkerSandbox implements ReducerSandbox {
   readonly #sid: number
   readonly #options: QuickJsSandboxOptions
   #disposed = false
+  #aborted = false
   /** The in-process sandbox once the host degraded (`WorkerReducerHostOptions.startupTimeoutMs`). */
   #local: Promise<ReducerSandbox> | undefined
   /** In-process invocations running now (the in-process sandbox is released only when idle). */
@@ -465,6 +494,7 @@ class WorkerSandbox implements ReducerSandbox {
 
   async invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
     if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
+    if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
     if (this.#host.degraded || !this.#host.lane(input.local === true ? 'local' : 'consensus').ready) return this.#invokeLocal(input)
     this.#releaseLocal()
     try {
@@ -513,10 +543,15 @@ class WorkerSandbox implements ReducerSandbox {
         seen.add(error.hash)
       }
     }
-    const reply = await this.#host.track(lane.name, id, lane.call(id, input.cas, { t: 'invoke', id, sid: this.#sid, cid, input: wire }))
+    const reply = await this.#host.track(lane.name, id, lane.call(id, input.cas, { t: 'invoke', id, sid: this.#sid, cid, input: wire }, this.#sid))
     settle(input.cas, reply, input.onCasRead)
     if (reply.error !== undefined) throw fromWireError(reply.error)
     return reply.value as ReducerInvocationResult
+  }
+
+  abort(): void {
+    this.#aborted = true
+    this.#host.abortSandboxCalls(this.#sid, new Error('REDUCER_CALLS_ABORTED'))
   }
 
   dispose(): void {
@@ -650,6 +685,10 @@ export class WorkerReducerHost implements ReducerHost {
     const sid = ++this.#nextSid
     this.#sandboxes.add(sid)
     return new WorkerSandbox(this, sid, options)
+  }
+
+  abortSandboxCalls(sid: number, reason: Error): void {
+    for (const lane of Object.values(this.#lanes)) lane.abortCalls(sid, reason)
   }
 
   closeSandbox(sid: number): void {

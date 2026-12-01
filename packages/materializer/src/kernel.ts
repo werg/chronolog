@@ -1788,6 +1788,9 @@ export class TopicKernel {
    * Release this kernel's VM runtimes, snapshots, logs and caches. Idempotent. Committed revision
    * fields stay readable; materialize/query/describe throw SANDBOX_DISPOSED afterwards.
    */
+  /** Closing: reducer calls in flight on a worker reject, and so does every later call. */
+  abortReducerCalls(): void { this.sandbox.abort?.() }
+
   dispose(): void {
     if (this.#disposed) return
     this.#disposed = true
