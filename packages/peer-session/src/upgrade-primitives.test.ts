@@ -284,6 +284,10 @@ describe('upgrade primitives', () => {
         minimum: '0.2.0',
       })
 
+      const wideVersion = '9007199254740993.0.0'
+      expect((await (await adminSession.setMinClientVersion(wideVersion)).materialized()).outcome).toBe('accepted')
+      expect(adminSession.status.clientUpgradeRecommended?.minimum).toBe(wideVersion)
+
       // Clearing with null removes the advisory minimum.
       const cleared = await (await adminSession.setMinClientVersion(null)).materialized()
       expect(cleared.outcome).toBe('accepted')

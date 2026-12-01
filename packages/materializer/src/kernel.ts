@@ -28,6 +28,8 @@ import {
   verifyImportedOperation,
   verifyBranchOrigin,
   isControlTopic,
+  MAX_PRIVATE_REDUCER_CAS_NODES,
+  MAX_PRIVATE_REDUCER_INLINE_BYTES,
   normalizeJsonValue,
   normalizeSealsState,
   PRIVATE_PUBLICATIONS_PREFIX,
@@ -92,7 +94,7 @@ import {
 import { HistoryInclusionError, readCheckpointCoverage, replayHistoryResourceHashes, resolveHistoryInclusion, type ReplayHistoryEntry, type ResolvedHistoryNode } from './history.js'
 import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
 import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
-import { isStandardAdmissionModule, STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
+import { isBuiltinOnlyStandardModule, isStandardAdmissionModule, STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
 import { ReducerStuckError, UNMETERED_FUEL } from './wasm-sandbox.js'
 import { decodeOutcomePage, encodeOutcomePage, validRetainedRoots, type EmittedKernelEvent, type KernelMaterializedCache, type KernelOperationOutcome } from './materialized-cache.js'
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
@@ -476,8 +478,8 @@ function extractPrivateReducerCasNodes(
     }
   }
   if (obj.casNodes !== undefined) {
-    if (!Array.isArray(obj.casNodes) || obj.casNodes.length > 512) {
-      return { ok: false, code: 'private_reducers_invalid_module', detail: 'casNodes must be an array of at most 512 entries' }
+    if (!Array.isArray(obj.casNodes) || obj.casNodes.length > MAX_PRIVATE_REDUCER_CAS_NODES) {
+      return { ok: false, code: 'private_reducers_invalid_module', detail: `casNodes must be an array of at most ${MAX_PRIVATE_REDUCER_CAS_NODES} entries` }
     }
     for (const raw of obj.casNodes as readonly JsonValue[]) {
       if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -971,6 +973,35 @@ function readTopicPath(root: JsonValue | undefined, path: string): JsonValue | u
   return cur
 }
 
+/** A seal on $builders.topicPolicies also pins the defaults its existing entries inherit. */
+function changedSealedUpgradePolicy(before: JsonValue | undefined, after: JsonValue | undefined): string | null {
+  const prev = readTopicPath(before, 'topicPolicies')
+  if (prev === null || typeof prev !== 'object' || Array.isArray(prev)) return null
+  const next = readTopicPath(after, 'topicPolicies')
+  if (Object.hasOwn(prev, '*') && next !== null && typeof next === 'object' && !Array.isArray(next)) {
+    const shadowed = Object.keys(next).find(topic => !Object.hasOwn(prev, topic))
+    if (shadowed !== undefined) return `topicPolicies.${shadowed}`
+  }
+  const defaults = [
+    ['authorities', 'builders', []],
+    ['auditors', 'auditors', []],
+    ['threshold', 'threshold', 1],
+    ['requireAudit', 'requireAudit', false],
+    ['requireMountApproval', 'requireMountApproval', null],
+    ['requireVerifiable', 'requireVerifiable.reducers', false],
+  ] as const
+  for (const [field, path, fallback] of defaults) {
+    const priorValue = readTopicPath(before, path) ?? fallback
+    const nextValue = readTopicPath(after, path) ?? fallback
+    if (canonicalValueTag(priorValue) === canonicalValueTag(nextValue)) continue
+    for (const policy of Object.values(prev)) {
+      if (policy !== null && typeof policy === 'object' && !Array.isArray(policy) &&
+          readTopicPath(policy, 'allowAdminBypass') !== true && !Object.hasOwn(policy, field)) return path
+    }
+  }
+  return null
+}
+
 /**
  * Deterministic identity of a topic's reducer binding, used by `$seals.reducers` pinning and the
  * `$admission.verify` presence memo. It is a pure function of `$reducers` (never of local CAS
@@ -980,29 +1011,6 @@ function readTopicPath(root: JsonValue | undefined, path: string): JsonValue | u
  * Consequently a sealed reducer also freezes the import map; new topics can still be added with
  * direct `cas:sha256-...` module references in `$reducers.topics`.
  */
-/**
- * Standard `chronolog/*` module CAS refs whose static ESM imports reference ONLY `chronolog:*`
- * host builtins and ZERO ambient `$reducers.imports` entries (e.g. `chronolog/seals`,
- * `chronolog/builders`, `chronolog/admission`). Sealing one of these reducers pins its exact
- * resolved CAS ref without freezing unrelated user aliases in `$reducers.imports`!
- */
-const BUILTIN_ONLY_STD_REFS: ReadonlySet<string> = (() => {
-  const out = new Set<string>()
-  const importSpecRe = /\bfrom\s+['"]([^'"]+)['"]|\bimport\s+['"]([^'"]+)['"]/gu
-  for (const [spec, src] of Object.entries(STANDARD_MODULE_SOURCES)) {
-    let builtinOnly = true
-    for (const m of src.matchAll(importSpecRe)) {
-      const target = m[1] ?? m[2] ?? ''
-      if (!target.startsWith('chronolog:')) { builtinOnly = false; break }
-    }
-    if (builtinOnly) {
-      const ref = STANDARD_MODULE_IMPORTS[spec]
-      if (ref !== undefined) out.add(ref)
-    }
-  }
-  return out
-})()
-
 function reducerBindingTagOfConfig(cfg: ReducersConfig, topic: string): string {
   const b = cfg.topics[topic]
   if (b === undefined) return 'UNBOUND'
@@ -1016,7 +1024,7 @@ function reducerBindingTagOfConfig(cfg: ReducersConfig, topic: string): string {
     })
   }
   const resolved = resolvedModuleRef(cfg, b)
-  if (BUILTIN_ONLY_STD_REFS.has(resolved)) {
+  if (isBuiltinOnlyStandardModule(resolved)) {
     return canonicalValueTag({
       module: resolved,
       export: b.export ?? 'default',
@@ -1373,6 +1381,10 @@ function checkSealsEnforced(
     for (const [path, mode] of Object.entries(rules)) {
       const bVal = readTopicPath(beforeTopics[topic], path)
       const aVal = readTopicPath(afterTopics[topic], path)
+      if (topic === '$builders' && path === 'topicPolicies') {
+        const changed = changedSealedUpgradePolicy(beforeTopics[topic], afterTopics[topic])
+        if (changed !== null) return { ok: false, code: 'seal:upgrade_policy_locked', detail: `$builders.${changed}` }
+      }
       if (mode === 'frozen') {
         if (canonicalValueTag(bVal) !== canonicalValueTag(aVal)) {
           return { ok: false, code: 'seal:path_frozen', detail: `${topic}.${path}` }
@@ -4048,7 +4060,7 @@ export class TopicKernel {
         if (shadowed !== undefined) {
           return { kind: 'rejected', code: 'private_reducers_shadows_public', detail: shadowed }
         }
-        const extracted = extractPrivateReducerCasNodes(update.input, 4 * 1024 * 1024)
+        const extracted = extractPrivateReducerCasNodes(update.input, MAX_PRIVATE_REDUCER_INLINE_BYTES)
         if (!extracted.ok) return { kind: 'rejected', code: extracted.code, detail: extracted.detail }
         const encodedBatch: { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[] = []
         for (const node of extracted.nodes) {
@@ -4056,6 +4068,11 @@ export class TopicKernel {
           else await this.cas.put(node.bytes, node.links, 'private')
         }
         if (encodedBatch.length > 0) await this.cas.putManyVerified(encodedBatch)
+      }
+      if (update.topic === '$builders' && normalizeSealsState(workingTopics.$seals).paths.$builders?.topicPolicies !== undefined) {
+        // A later $reducers update in this operation must never observe a temporary policy change.
+        const sealed = checkSealsEnforced(workingTopics.$seals, workingTopics, { ...workingTopics, $builders: nextTopicState })
+        if (!sealed.ok) return { kind: 'rejected', code: sealed.code, detail: sealed.detail }
       }
       workingTopics[update.topic] = nextTopicState
       workingHashes.set(update.topic, digest.hash)

@@ -81,9 +81,17 @@ A log can choose its upgrade posture per topic:
   optional audit) claims from that topic's `authorities` even when an administrator submits the
   upgrade, and blocks topic deletion (`protected_topic_cannot_delete`). Seal `$reducers` and
   path-seal `$builders.topicPolicies` (`'frozen'` or `'append-only'`) in `$seals` so administrators
-  cannot weaken or remove those policies while still choosing when to apply signed releases.
+  cannot weaken or remove those policies while still choosing when to apply signed releases. The
+  seal also pins the builder defaults inherited by existing authority-only entries. Set fields
+  explicitly in the entries if global defaults need to remain editable. An append-only map permits
+  adding new policies except where they would shadow an existing wildcard.
 - **Immutable:** seal topics in `$seals.reducers` (or set `frozenReducers: true` at genesis) so
   pinned reducer hashes never change.
+
+An ordinary reducer seal pins the whole ambient import map. `planReducerSync` reports these
+blocked import edits even when the changed alias belongs to a different topic. Sealed
+`closedImports: true` packages and recognized builtin-only standard modules allow unrelated
+import edits.
 
 For the **outer shell** (the Chronolog runtime itself), inspect `CHRONOLOG_RUNTIME_INFO`
 (`{ version, protocol, runtime }`). Outer-shell releases follow SemVer and interoperate across
@@ -93,6 +101,12 @@ patch/minor versions as long as a client supports the log's exact deterministic
 `$admission.minClientVersion` (`createLogGenesis({ minClientVersion })` or
 `session.setMinClientVersion('0.2.0')`); clients running an older SemVer still read and replay
 normally while surfacing `session.status.clientUpgradeRecommended`.
+
+The unqualified `quickjs-ng@0.32.0` manifest was used with different string-bridge semantics.
+Before moving an existing log to `quickjs-ng@0.32.0-chronolog.1`, use the log's original deployment
+to establish its trusted state and migrate that state into a new log with the new manifest.
+Coordinate the rollout across hosts and clients. An ordinary template sync updates module pins
+within a log's existing runtime.
 
 ## Agents
 

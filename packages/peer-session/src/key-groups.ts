@@ -37,7 +37,8 @@ import {
   type KeyTreeEpochPayload,
   type KeyTreeSuite,
 } from '@chronolog/crypto'
-import { casRef, tryParseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, decodeCasNode, tryParseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
+import { bytesToBase64 } from './reducer-sync.js'
 import {
   ANONYMOUS_AUTHOR,
   canonicalJson,
@@ -46,6 +47,8 @@ import {
   envelopeAad,
   envelopeMailboxSigningBytes,
   isControlTopic,
+  MAX_PRIVATE_REDUCER_CAS_NODES,
+  MAX_PRIVATE_REDUCER_INLINE_BYTES,
   normalizeJsonValue,
   selfIdentifiedGroupOf,
   privateGroupTopic,
@@ -1332,7 +1335,7 @@ export class KeyGroups {
    * newcomer joining at an unlinked (`history: 'from-join'`) epoch can resolve topics and read the
    * policy without decrypting pre-join epochs.
    */
-  async reanchorGroupMetadata(group: string, operationId?: string): Promise<void> {
+  async reanchorGroupMetadata(group: string, rotationId: string): Promise<void> {
     if (!this.#o.privateLog || this.#o.blindHostMode || !this.#o.isAdministrator(this.#self)) return
     const raw = this.#o.kernel().topic(privateReducersTopic(group))
     if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
@@ -1340,24 +1343,44 @@ export class KeyGroups {
       const imports = rec.imports && typeof rec.imports === 'object' ? rec.imports : {}
       const topics = rec.topics && typeof rec.topics === 'object' ? rec.topics : {}
       if (Object.keys(imports).length > 0 || Object.keys(topics).length > 0) {
-        const modules: Record<string, string> = {}
-        for (const ref of Object.values(imports)) {
-          if (typeof ref !== 'string' || !ref.startsWith('cas:sha256-')) continue
-          const hash = ref.slice('cas:sha256-'.length)
-          const node = await this.#o.cas.get(hash, 'private') ?? await this.#o.cas.get(hash, 'public')
-          if (node) modules[ref] = new TextDecoder().decode(node.bytes)
+        const bindings = Object.values(topics) as readonly { readonly module?: string }[]
+        const refs = [...Object.values(imports), ...bindings.map(binding => binding.module)]
+        const hashes = new Set(refs.flatMap(ref => typeof ref === 'string' ? tryParseCasRef(ref) ?? [] : []))
+        const topic = privateReducersTopic(group)
+        const updates: TopicUpdate[] = []
+        let casNodes: { hash: string; bytes: string }[] = []
+        let batchBytes = 0
+        // The original CAS encoding preserves package links and binary assets. Carry full batches
+        // as earlier updates in the same encrypted op so the bindings and all their nodes land together.
+        for (const hash of hashes) {
+          const rawNode = await this.#o.cas.getRaw(hash)
+          check(rawNode !== null, `GROUP_METADATA_REANCHOR_MISSING_NODE:${hash}`)
+          check(rawNode.byteLength <= MAX_PRIVATE_REDUCER_INLINE_BYTES, 'GROUP_METADATA_REANCHOR_LIMIT')
+          if (casNodes.length === MAX_PRIVATE_REDUCER_CAS_NODES || batchBytes + rawNode.byteLength > MAX_PRIVATE_REDUCER_INLINE_BYTES) {
+            updates.push({ topic, input: { casNodes } })
+            casNodes = []
+            batchBytes = 0
+          }
+          casNodes.push({ hash, bytes: bytesToBase64(rawNode) })
+          batchBytes += rawNode.byteLength
+          for (const link of decodeCasNode(rawNode).links) hashes.add(link)
         }
-        await (await this.#o.submit({
+        updates.push({ topic, input: { imports, topics, ...(casNodes.length > 0 ? { casNodes } : {}) } })
+        const result = await (await this.#o.submit({
           awaitMaterialized: true,
-          ...(operationId === undefined ? {} : { operationId: `${operationId}:reanchor-reducers` }),
-          updates: [{ topic: privateReducersTopic(group), input: { imports, topics, ...(Object.keys(modules).length > 0 ? { modules } : {}) } }],
+          operationId: `reanchor-reducers:${group}:${rotationId}`,
+          updates,
         })).materialized()
+        check(result.outcome === 'accepted', `GROUP_METADATA_REANCHOR_FAILED:${result.rejectionCode ?? result.outcome}`)
       }
     }
     if (group !== DEFAULT_KEY_GROUP) {
       const policy = this.memberPolicy(group)
       if (policy !== null) {
-        await (await this.api.setPolicy(group, policy, operationId === undefined ? {} : { operationId: `${operationId}:reanchor-policy` })).materialized()
+        const result = await (await this.api.setPolicy(group, policy, {
+          operationId: `reanchor-policy:${group}:${rotationId}`,
+        })).materialized()
+        check(result.outcome === 'accepted', `GROUP_METADATA_REANCHOR_FAILED:${result.rejectionCode ?? result.outcome}`)
       }
     }
   }
@@ -1434,8 +1457,9 @@ export class KeyGroups {
       if (plan.remove.length > 0 && isAdmin && plan.desired.includes(this.#self) && gp.rotateOnRemove) {
         const unlinked = gp.history === 'from-join' && plan.grant.length > 0
         const built = await this.buildRotationUpdate(group, { members: this.memberKeys(plan.desired), ...(unlinked ? { link: false } : {}) })
-        await (await this.#submitGroupOp([built.update], scoped(`rot:${group.slice(0, 12)}`))).materialized()
-        if (unlinked) await this.reanchorGroupMetadata(group, scoped(`rot:${group.slice(0, 12)}`).operationId)
+        const rotation = await this.#submitGroupOp([built.update], scoped(`rot:${group.slice(0, 12)}`))
+        if ((await rotation.materialized()).outcome !== 'accepted') continue
+        if (unlinked) await this.reanchorGroupMetadata(group, rotation.id)
         rotated.push(group)
         continue
       }
@@ -1449,8 +1473,9 @@ export class KeyGroups {
         const members = this.memberKeys([...new Set([...plan.holders, ...plan.grant])])
         const op = scoped(`join:${group.slice(0, 12)}`)
         const built = await this.buildRotationUpdate(group, { members, link: false, ...(wantsTree ? { mode: 'tree' as const } : {}) })
-        await (await this.#submitGroupOp([built.update], op)).materialized()
-        await this.reanchorGroupMetadata(group, op.operationId)
+        const rotation = await this.#submitGroupOp([built.update], op)
+        if ((await rotation.materialized()).outcome !== 'accepted') continue
+        await this.reanchorGroupMetadata(group, rotation.id)
         granted += plan.grant.length
         rotated.push(group)
         continue
@@ -1726,7 +1751,7 @@ export class KeyGroups {
         const built = await this.buildRotationUpdate(group, { extraMembers: [target], link: false, ...(wantsTree ? { mode: 'tree' as const } : {}) })
         const op = await this.#submitGroupOp([built.update], options)
         if ((await op.materialized()).outcome === 'accepted') {
-          await this.reanchorGroupMetadata(group, opFields(options).operationId)
+          await this.reanchorGroupMetadata(group, op.id)
         }
         return op
       }

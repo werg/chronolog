@@ -14,6 +14,7 @@ import { clearEd25519Memo, HOST_PASS_SATISFIES } from '@chronolog/protocol'
 import {
   assertValidReducersConfig,
   canonicalEventPayload,
+  DEFAULT_RUNTIME_MANIFEST,
   isControlTopic,
   normalizeJsonValue,
   type JsonValue,
@@ -50,7 +51,7 @@ import type { ReducerHost } from './reducer-host.js'
 import { MissingDependencyError, OperationalTimeoutError } from './sandbox-errors.js'
 export { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 
-export const QUICKJS_RUNTIME_ID = 'quickjs-ng@0.32.0'
+export const QUICKJS_RUNTIME_ID = DEFAULT_RUNTIME_MANIFEST.js
 export const CRYPTO_BUILTIN_ID = 'crypto@2'
 
 /** Verified P-256 results the `chronolog:crypto` builtin remembers (Ed25519 results live in `verifyEd25519Sync`). */

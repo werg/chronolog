@@ -65,7 +65,7 @@ On chains with `privateLog: true`:
 ## 3. Hash-Pinned Packages, Scoped Import Maps & Pure WASM (`$reducers`)
 
 `$reducers` defines:
-- `runtime`: pinned JS engine (`quickjs-ng@0.32.0`) and builtins (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`). `TopicKernel` strictly checks `$reducers.runtime` against its supported manifest (`CHRONOLOG_RUNTIME_INFO.runtime`) on open, `$reducers` transitions, and cache/checkpoint restore, halting with `UnsupportedReducerRuntimeError` instead of silently executing mismatched semantics.
+- `runtime`: pinned JS engine and Chronolog host semantics (`quickjs-ng@0.32.0-chronolog.1`) and builtins (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`). `TopicKernel` strictly checks `$reducers.runtime` against its supported manifest (`CHRONOLOG_RUNTIME_INFO.runtime`) on open, `$reducers` transitions, and cache/checkpoint restore. The earlier unqualified `quickjs-ng@0.32.0` identifier covered two string-bridge behaviors. This runtime refuses that identifier with `UnsupportedReducerRuntimeError` and uses a distinct replay-engine hash.
 - `imports`: map of bare module specifiers to `cas:sha256-<64-hex>` hashes in CAS (either single-file leaf modules or `chronolog-pkg/v1` Merkle-DAG packages).
 - `topics`: map of topic names to `{ module, export?, config? }` (accepting either an import alias or a direct `cas:sha256-<64-hex>` reference).
 

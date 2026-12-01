@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { hexToBytes, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import {
   checkRuntimeManifestCompatibility,
   compareSemver,
   DEFAULT_RUNTIME_MANIFEST,
   isValidSemver,
+  MAX_PRIVATE_REDUCER_CAS_NODES,
   operationIdDigest,
   signClaim,
   signOperationCore,
@@ -16,6 +17,7 @@ import { computeCasHash, ContentAddressedStore, MemoryBytesStore } from '@chrono
 import {
   evaluateBranchRead,
   QuickJsSandbox,
+  REPLAY_ENGINE_REF,
   resolveBranchForPrincipal,
   TopicKernel,
   type BranchAdmissionMemberLike,
@@ -24,12 +26,14 @@ import {
 } from '@chronolog/materializer'
 import {
   createLogGenesis,
+  createApplicationSession,
   createSigningIdentity,
   keyedMapEntries,
   keyedMapGet,
+  openApplicationDevice,
   type KeyedMap,
 } from '@chronolog/peer-session'
-import { planReducerSync, replayBlindHostControl } from '@chronolog/peer-session/kernel'
+import { planPrivateReducerSync, planReducerSync, replayBlindHostControl } from '@chronolog/peer-session/kernel'
 import type { KernelOperationInput } from '@chronolog/materializer'
 
 async function signedKernelOp(options: {
@@ -55,16 +59,17 @@ async function signedKernelOp(options: {
 }
 
 const arbSemver = fc.record({
-  major: fc.integer({ min: 0, max: 20 }),
+  major: fc.oneof(fc.integer({ min: 0, max: 20 }), fc.bigInt({ min: 2n ** 53n, max: 10n ** 20n })),
   minor: fc.integer({ min: 0, max: 20 }),
   patch: fc.integer({ min: 0, max: 20 }),
   pre: fc.option(
     fc.array(
       fc.oneof(
         fc.integer({ min: 0, max: 50 }).map(String),
+        fc.bigInt({ min: 2n ** 53n, max: 10n ** 20n }).map(String),
         fc.constantFrom('alpha', 'beta', 'rc', 'dev'),
       ),
-      { minLength: 1, maxLength: 3 },
+      { minLength: 1, maxLength: 2 },
     ).map(parts => parts.join('.')),
     { nil: undefined },
   ),
@@ -73,7 +78,7 @@ const arbSemver = fc.record({
     { nil: undefined },
   ),
 }).map(({ major, minor, patch, pre, build }) =>
-  `${major}.${minor}.${patch}${pre === undefined ? '' : `-${pre}`}${build === undefined ? '' : `+${build}`}`)
+  `${major}.${minor}.${patch}${pre === undefined ? '' : `-${pre}`}${build === undefined ? '' : `+${build}`}`).filter(value => value.length <= 59)
 
 describe('Layer 3 — Upgrade Primitives & Recent Invariant Properties (fast-check)', () => {
   it('SemVer 2.0.0 comparator satisfies strict weak order axioms and build-metadata invariance', () => {
@@ -91,13 +96,28 @@ describe('Layer 3 — Upgrade Primitives & Recent Invariant Properties (fast-che
         if (ab >= 0 && bc >= 0) expect(compareSemver(a, c)).toBeGreaterThanOrEqual(0)
         // Build metadata never changes precedence
         const stripped = a.replace(/\+.*$/u, '')
-        expect(compareSemver(a, `${stripped}+other.meta`)).toBe(0)
+        expect(compareSemver(a, `${stripped}+meta`)).toBe(0)
         // Any pre-release sorts strictly before its corresponding release
         const base = stripped.replace(/-.*$/u, '')
         if (stripped.includes('-')) expect(compareSemver(a, base)).toBe(-1)
       }),
       { numRuns: 200 },
     )
+  })
+
+  it('refuses the ambiguous pre-bridge runtime on both full and blind replicas', async () => {
+    const admin = await createSigningIdentity()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const legacy = await createLogGenesis({
+      creator: { publicKey: admin.publicKey },
+      privateLog: true,
+      runtime: { ...DEFAULT_RUNTIME_MANIFEST, js: 'quickjs-ng@0.32.0' },
+    })
+    for (const blindHostMode of [false, true]) {
+      expect(() => new TopicKernel({ genesis: legacy.genesisBytes, cas, blindHostMode }))
+        .toThrow('UNSUPPORTED_REDUCER_RUNTIME')
+    }
+    expect(REPLAY_ENGINE_REF).not.toBe('cas:sha256-064362b605cd7fa30df087bd8e1b83754c23a8f1a595d90e00473db0e61dd692')
   })
 
   it('checkRuntimeManifestCompatibility accepts any subset of supported builtins and rejects any version/engine drift', () => {
@@ -162,6 +182,7 @@ describe('Layer 3 — Upgrade Primitives & Recent Invariant Properties (fast-che
             topics: desiredTopics,
             seals,
           })
+          if (sealedList.some(topic => currentTopics[topic] !== undefined)) expect(plan.changedImports).toEqual([])
 
           // Invariant 1: plan.input never touches a sealed topic or an import pinned by a sealed topic.
           for (const t of sealedSet) {
@@ -186,6 +207,111 @@ describe('Layer 3 — Upgrade Primitives & Recent Invariant Properties (fast-che
       ),
       { numRuns: 40 },
     )
+  })
+
+  it('pins sealed policy defaults and wildcard precedence on full and blind replicas', async () => {
+    const admin = await createSigningIdentity()
+    const authority = await createSigningIdentity()
+    const changes: readonly JsonValue[] = [
+      { builders: [admin.publicKey] },
+      { auditors: [admin.publicKey] },
+      { threshold: 1 },
+      { requireAudit: false },
+      { requireMountApproval: null },
+      { requireVerifiable: { reducers: false } },
+    ]
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom('frozen' as const, 'append-only' as const),
+      fc.boolean(),
+      fc.constantFrom(...changes),
+      async (mode, wildcard, change) => {
+        const created = await createLogGenesis({
+          creator: { publicKey: admin.publicKey },
+          privateLog: true,
+          builders: {
+            builders: [authority.publicKey], auditors: [authority.publicKey], threshold: 2, requireAudit: true,
+            requireMountApproval: 'registry', requireVerifiable: { reducers: true },
+            topicPolicies: { [wildcard ? '*' : 'ledger']: {} },
+          },
+          seals: { reducers: ['$reducers'], paths: [{ topic: '$builders', path: 'topicPolicies', mode }] },
+        })
+        const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+        for (const node of created.casNodes) await cas.put(node.bytes, [], node.partition)
+        const full = new TopicKernel({ genesis: created.genesisBytes, cas })
+        const blind = new TopicKernel({ genesis: created.genesisBytes, cas, blindHostMode: true })
+        const ops = await Promise.all([
+          change,
+          { action: 'setTopicPolicy', topic: 'notes', policy: {} },
+        ].map((input, i) => signedKernelOp({
+          logId: full.logId, author: admin, authorTimestampMs: BigInt(i + 100), operationId: `policy-${i}`,
+          visibility: 'public', updates: [{ topic: '$builders', input }],
+        })))
+        await full.materialize(ops)
+        await blind.materialize(ops)
+        expect(full.outcomeOf(bytesToHex(ops[0]!.opId))?.rejectionCode).toBe('seal:upgrade_policy_locked')
+        expect(full.outcomeOf(bytesToHex(ops[1]!.opId))?.outcome).toBe(mode === 'append-only' && !wildcard ? 'accepted' : 'rejected')
+        expect(full.partitionRoots().public).toEqual(blind.partitionRoots().public)
+      },
+    ), { numRuns: 20 })
+  })
+
+  it('replays a forward-only join with a private multi-file package from mailbox facts', async () => {
+    const pkg = {
+      name: 'app/counter',
+      version: '1.0.0',
+      files: {
+        'index.js': "import { delta } from './delta.js'; export default { reduce(s, tx) { return { ok: true, state: (s ?? 0) + delta(tx.payload) }; }, query(s) { return s ?? 0; } };",
+        'delta.js': 'export const delta = value => value;',
+      },
+      exports: { '.': 'index.js' },
+    }
+    await fc.assert(fc.asyncProperty(fc.boolean(), fc.integer({ min: 1, max: 100 }), async (alias, value) => {
+      const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+      const reader = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+      const created = await createLogGenesis({
+        creator: { publicKey: admin.identity.publicKey, wrapKey: admin.wrapKey.publicKey },
+        privateLog: true,
+      })
+      const owner = await createApplicationSession({
+        device: admin, genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, created.epoch0Key!]]),
+      })
+      const newcomer = await createApplicationSession({ device: reader, genesis: created.genesisBytes, casNodes: created.casNodes })
+      try {
+        const extraFiles = alias ? {} : Object.fromEntries(
+          Array.from({ length: MAX_PRIVATE_REDUCER_CAS_NODES }, (_, i) => [`file-${i}.js`, `export default ${i};`]),
+        )
+        const { input } = await planPrivateReducerSync({
+          current: null,
+          packages: { 'app/counter': { ...pkg, files: { ...pkg.files, ...extraFiles } } },
+        })
+        const nodes = input!.casNodes!
+        const firstBatch = nodes.length > MAX_PRIVATE_REDUCER_CAS_NODES ? nodes.slice(0, MAX_PRIVATE_REDUCER_CAS_NODES) : []
+        if (firstBatch.length > 0) {
+          expect((await (await owner.updatePrivateReducers({ casNodes: firstBatch })).materialized()).outcome).toBe('accepted')
+        }
+        const module = alias ? 'app/counter' : input!.imports!['app/counter']!
+        const installed = await owner.updatePrivateReducers({
+          ...(alias ? { imports: input!.imports! } : {}),
+          casNodes: nodes.slice(firstBatch.length),
+          topics: { counter: { module } },
+        })
+        expect((await installed.materialized()).outcome).toBe('accepted')
+        const write = async (delta: number) => (await (await owner.submit({
+          updates: [{ topic: 'counter', input: delta }],
+        })).materialized()).outcome
+        expect(await write(100)).toBe('accepted')
+        const admission = await owner.admitMember({
+          publicKey: reader.identity.publicKey, wrapKey: reader.wrapKey.publicKey, history: 'from-join',
+        })
+        expect((await admission.materialized()).outcome).toBe('accepted')
+        expect(await write(value)).toBe('accepted')
+        await newcomer.mergeFacts(await owner.exportFacts({ includePrivateCas: false }))
+        expect(newcomer.hasEpochKey(0)).toBe(false)
+        expect((await newcomer.query('counter')).value).toBe(value)
+      } finally {
+        await Promise.all([owner.close(), newcomer.close()])
+      }
+    }), { numRuns: 6 })
   })
 
   it('stateful adversarial attestedReducers + topicPolicies + $seals preserves authority invariant and blind-host parity', async () => {

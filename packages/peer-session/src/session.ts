@@ -2504,9 +2504,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     }
     const op = await this.submit({ visibility: 'public', awaitMaterialized: true, updates, ...opFields(options) })
     if (unlinkedGroups.length > 0 && (await op.materialized()).outcome === 'accepted') {
-      const baseId = opFields(options).operationId
       for (const group of unlinkedGroups) {
-        await this.#keyGroups.reanchorGroupMetadata(group, baseId === undefined ? undefined : `${baseId}:${group.slice(0, 12)}`)
+        await this.#keyGroups.reanchorGroupMetadata(group, op.id)
       }
     }
     return op

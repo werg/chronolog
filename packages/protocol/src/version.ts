@@ -45,10 +45,10 @@ const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\
 const NUMERIC_ID_RE = /^\d+$/u
 
 export interface ParsedSemver {
-  readonly major: number
-  readonly minor: number
-  readonly patch: number
-  readonly prerelease: readonly (number | string)[]
+  readonly major: number | bigint
+  readonly minor: number | bigint
+  readonly patch: number | bigint
+  readonly prerelease: readonly (number | bigint | string)[]
   readonly build: string | null
 }
 
@@ -57,20 +57,26 @@ export function isValidSemver(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_SEMVER_LENGTH && SEMVER_RE.test(value)
 }
 
+function parseNumericIdentifier(value: string): number | bigint {
+  const parsed = Number(value)
+  return Number.isSafeInteger(parsed) ? parsed : BigInt(value)
+}
+
 /** Parse a strict SemVer 2.0.0 string, or return null if invalid. */
 export function parseSemver(value: string): ParsedSemver | null {
   if (value.length === 0 || value.length > MAX_SEMVER_LENGTH) return null
   const m = SEMVER_RE.exec(value)
   if (m === null) return null
-  const major = Number(m[1])
-  const minor = Number(m[2])
-  const patch = Number(m[3])
-  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return null
   const prerelease = m[4] === undefined
     ? []
-    : m[4].split('.').map(id => (NUMERIC_ID_RE.test(id) ? Number(id) : id))
-  if (prerelease.some(id => typeof id === 'number' && !Number.isSafeInteger(id))) return null
-  return { major, minor, patch, prerelease, build: m[5] ?? null }
+    : m[4].split('.').map(id => NUMERIC_ID_RE.test(id) ? parseNumericIdentifier(id) : id)
+  return {
+    major: parseNumericIdentifier(m[1]!),
+    minor: parseNumericIdentifier(m[2]!),
+    patch: parseNumericIdentifier(m[3]!),
+    prerelease,
+    build: m[5] ?? null,
+  }
 }
 
 /**
@@ -95,11 +101,8 @@ export function compareSemver(a: string, b: string): -1 | 0 | 1 {
     const ai = aPre[i]!
     const bi = bPre[i]!
     if (ai === bi) continue
-    const aNum = typeof ai === 'number'
-    const bNum = typeof bi === 'number'
-    if (aNum && bNum) return ai < bi ? -1 : 1
-    if (aNum) return -1
-    if (bNum) return 1
+    if (typeof ai !== 'string' && typeof bi === 'string') return -1
+    if (typeof ai === 'string' && typeof bi !== 'string') return 1
     return ai < bi ? -1 : 1
   }
   if (aPre.length === bPre.length) return 0

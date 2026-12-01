@@ -8,7 +8,7 @@ import {
   type PutPackageInput,
 } from '@chronolog/records'
 import { canonicalJson, type TopicBinding } from '@chronolog/protocol'
-import { STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
+import { isBuiltinOnlyStandardModule, STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
 import type { GenesisCasNode, PackedBundleInput } from './genesis.js'
 
 /** The live `$reducers` state (or the part of it this plan reads). */
@@ -60,8 +60,8 @@ export interface ReducerSyncPlan {
 }
 
 const sameBinding = (a: TopicBinding | undefined, b: TopicBinding): boolean => a !== undefined
-  && canonicalJson({ module: a.module, export: a.export ?? null, config: a.config ?? null, group: a.group ?? null })
-    === canonicalJson({ module: b.module, export: b.export ?? null, config: b.config ?? null, group: b.group ?? null })
+  && canonicalJson({ module: a.module, export: a.export ?? null, config: a.config ?? null, group: a.group ?? null, closedImports: a.closedImports === true })
+    === canonicalJson({ module: b.module, export: b.export ?? null, config: b.config ?? null, group: b.group ?? null, closedImports: b.closedImports === true })
 
 /**
  * Plan the smallest `$reducers` upgrade that brings a live log to a template's reducers.
@@ -128,21 +128,30 @@ export async function planReducerSync(options: PlanReducerSyncOptions): Promise<
       .map(([topic]) => topic),
   )
   const sealedImportSpecs = new Map<string, string[]>()
+  const sealedAmbientImports: string[] = []
   for (const topic of sealedTopics) {
-    const mod = current.topics?.[topic]?.module
-    if (typeof mod === 'string' && !mod.startsWith('cas:sha256-')) {
-      const list = sealedImportSpecs.get(mod) ?? []
+    const binding = current.topics?.[topic]
+    if (binding === undefined || binding.closedImports === true) continue
+    const resolved = (current.imports !== undefined && Object.hasOwn(current.imports, binding.module))
+      ? current.imports[binding.module]!
+      : binding.module
+    if (!isBuiltinOnlyStandardModule(resolved)) {
+      sealedAmbientImports.push(topic)
+    } else {
+      const list = sealedImportSpecs.get(binding.module) ?? []
       list.push(topic)
-      sealedImportSpecs.set(mod, list)
+      sealedImportSpecs.set(binding.module, list)
     }
   }
   const blocked = new Set<string>()
+  const blockedImports = new Set<string>()
   const imports: Record<string, string> = {}
   for (const [spec, ref] of Object.entries(wanted)) {
     if (current.imports?.[spec] === ref) continue
-    const blockers = sealedImportSpecs.get(spec)
-    if (blockers !== undefined) {
-      for (const topic of blockers) blocked.add(topic)
+    const blockers = sealedImportSpecs.get(spec) ?? []
+    if (sealedAmbientImports.length > 0 || blockers.length > 0) {
+      for (const topic of [...sealedAmbientImports, ...blockers]) blocked.add(topic)
+      blockedImports.add(spec)
       continue
     }
     imports[spec] = ref
@@ -154,6 +163,8 @@ export async function planReducerSync(options: PlanReducerSyncOptions): Promise<
       blocked.add(topic)
       continue
     }
+    // Applying a binding with its planned module update omitted can run the wrong code.
+    if (blockedImports.has(binding.module)) continue
     topics[topic] = binding
   }
   const changedImports = Object.keys(imports).sort()
@@ -176,7 +187,7 @@ export async function planReducerSync(options: PlanReducerSyncOptions): Promise<
   }
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
+export function bytesToBase64(bytes: Uint8Array): string {
   let out = ''
   for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]!)
   return btoa(out)

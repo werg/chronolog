@@ -18,14 +18,21 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - Enhanced `planReducerSync` with `includeStandardModules` and `seals` (`blockedBySeals`).
 
 ### On-Log (Standard Modules & Deterministic Core)
-- **Deterministic core (`DEFAULT_RUNTIME_MANIFEST`):** unchanged (`quickjs-ng@0.32.0`, `crypto@2`,
-  `cas@1`, `sqlite-cas@1#sha256-a01d7069...`, `wasm@1`).
+- **Deterministic core (`DEFAULT_RUNTIME_MANIFEST`):** `quickjs-ng@0.32.0-chronolog.1` pins the
+  Chronolog string bridge and kernel semantics and changes the replay-engine hash. The former
+  `quickjs-ng@0.32.0` identifier was used by builds with differing replay semantics. This build
+  refuses that identifier. Move legacy logs through a coordinated state migration before
+  switching their hosts and peers to this runtime.
 - **`chronolog/builders` (`attestedBuilders`, `attestedReducers`):** added per-topic (and `'*'`)
   `topicPolicies` with `allowAdminBypass: false` (trusted-authority-only upgrades enforced even
-  against log administrators, including alias swaps and deletions), `setTopicPolicy`,
+  against log administrators, including alias swaps and deletions). A path seal on the policy map
+  also pins inherited defaults and prevents new exact entries from shadowing a sealed wildcard.
+  Added `setTopicPolicy`,
   `removeTopicPolicy`, and `topicPolicies` / `topicPolicy` queries.
 - **`chronolog/admission`:** added advisory `minClientVersion` register (`setMinClientVersion`,
   `{ kind: 'minClientVersion' }`) across all admission presets.
-- Existing logs that want these new control-topic actions can upgrade their pinned
+- Logs on the supported runtime that want these control-topic actions can upgrade their pinned
   `chronolog/admission` and `chronolog/builders` modules using
   `planReducerSync({ current, seals, includeStandardModules: true })`.
+- Forward-only key-group joins carry linked private reducer package nodes in the new epoch so
+  newcomers can resolve reducers from encrypted mailbox facts.

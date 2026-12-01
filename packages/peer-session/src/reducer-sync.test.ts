@@ -62,16 +62,24 @@ describe('planReducerSync', () => {
     expect(stdPlan.changedImports).toEqual(['chronolog/admission', 'chronolog/groups'])
     expect(stdPlan.casNodes.length).toBe(2)
 
-    // With $admission sealed, chronolog/admission is skipped while chronolog/groups still upgrades.
+    // A pin on today's builtin-only admission permits unrelated standard-module changes.
     const sealedStdPlan = await planReducerSync({
-      current: stale,
+      current: { ...stale, imports: { ...stale.imports, 'chronolog/admission': current.imports['chronolog/admission']! } },
       includeStandardModules: true,
       seals: { reducers: { $admission: true } },
     })
     expect(sealedStdPlan.changedImports).toEqual(['chronolog/groups'])
-    expect(sealedStdPlan.blockedBySeals).toEqual(['$admission'])
+    expect(sealedStdPlan.blockedBySeals).toEqual([])
 
-    // Explicit app template + sealed app topic: sealed topic & its import are skipped and reported.
+    const sealedBuiltinAlias = await planReducerSync({
+      current,
+      imports: { 'chronolog/admission': V2, 'app/open': V2 },
+      seals: { reducers: { $admission: true } },
+    })
+    expect(sealedBuiltinAlias.changedImports).toEqual(['app/open'])
+    expect(sealedBuiltinAlias.blockedBySeals).toEqual(['$admission'])
+
+    // A sealed open-imports binding blocks the whole map and bindings that need those changes.
     const sealedAppPlan = await planReducerSync({
       current,
       imports: { 'app/main': V2, 'app/open': V2 },
@@ -81,8 +89,19 @@ describe('planReducerSync', () => {
       },
       seals: { reducers: { main: true } },
     })
-    expect(sealedAppPlan.changedImports).toEqual(['app/open'])
-    expect(sealedAppPlan.changedTopics).toEqual(['open'])
+    expect(sealedAppPlan.changedImports).toEqual([])
+    expect(sealedAppPlan.changedTopics).toEqual([])
     expect(sealedAppPlan.blockedBySeals).toEqual(['main'])
+
+    const direct = `cas:sha256-${computeCasHash(new TextEncoder().encode(V1))}`
+    for (const closedImports of [false, true]) {
+      const plan = await planReducerSync({
+        current: { ...current, topics: { ...current.topics, main: { module: direct, closedImports } } },
+        imports: { 'app/open': V2 },
+        seals: { reducers: { main: true } },
+      })
+      expect(plan.changedImports).toEqual(closedImports ? ['app/open'] : [])
+      expect(plan.blockedBySeals).toEqual(closedImports ? [] : ['main'])
+    }
   })
 })

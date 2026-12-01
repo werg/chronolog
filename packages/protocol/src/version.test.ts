@@ -47,6 +47,11 @@ describe('version and runtime compatibility', () => {
     expect(compareSemver('0.1.0-alpha', '0.1.0-alpha.1')).toBe(-1)
     expect(compareSemver('0.2.0', '0.1.9')).toBe(1)
     expect(compareSemver('1.0.0', '0.99.99')).toBe(1)
+    expect(isValidSemver('9007199254740993.0.0')).toBe(true)
+    expect(parseSemver('9007199254740993.0.0')?.major).toBe(9007199254740993n)
+    expect(compareSemver('9007199254740993.0.0', '9007199254740992.0.0')).toBe(1)
+    expect(compareSemver('1.0.0-9007199254740993', '1.0.0-9007199254740992')).toBe(1)
+    expect(compareSemver('1.0.0-9007199254740993', '1.0.0-alpha')).toBe(-1)
   })
 
   it('checks reducer runtime manifest compatibility strictly', () => {

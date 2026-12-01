@@ -49,6 +49,10 @@ export const MAX_EVENT_BYTES = 16_384
  */
 export const MAX_CONTROL_OP_BYTES = 256 * 1024
 
+/** Inline CAS limits for an encrypted private reducer update. */
+export const MAX_PRIVATE_REDUCER_CAS_NODES = 512
+export const MAX_PRIVATE_REDUCER_INLINE_BYTES = 4 * 1024 * 1024
+
 /**
  * Time window of a host attestation (`chronolog/host-attestation/v2`), checked by
  * `chronolog/admission` against the admitting operation's `authorTimestampMs` only (never a wall
@@ -1350,7 +1354,8 @@ export function assertHex32(value: string, label = 'hash'): string {
 }
 
 export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
-  js: 'quickjs-ng@0.32.0',
+  // The suffix versions Chronolog's host bridge and kernel semantics independently of QuickJS.
+  js: 'quickjs-ng@0.32.0-chronolog.1',
   builtins: Object.freeze({
     'chronolog:crypto': 'crypto@2',
     'chronolog:cas': 'cas@1',

@@ -12,22 +12,26 @@ VARIABLES
   activeModule,      \* [Topics -> Modules \cup {"deleted"}]
   topicProtected,    \* [Topics -> BOOLEAN] (direct topicPolicies[t], allowAdminBypass = FALSE)
   wildcardProtected, \* BOOLEAN (topicPolicies["*"], allowAdminBypass = FALSE)
+  wildcardExceptions, \* SUBSET Topics (exact topic policies overriding the wildcard)
+  trustedDefaults,    \* BOOLEAN (the inherited authority defaults still name the trusted authority)
   policySeal,        \* "open" | "append-only" | "frozen"
   reducersSealed,    \* BOOLEAN ($seals.reducers["$reducers"])
   attestedModules,   \* SUBSET Modules (validly signed by non-distrusted authority)
   authorityDistrusted\* BOOLEAN (whether authority was sanctioned/distrusted)
 
 vars == <<
-  activeModule, topicProtected, wildcardProtected,
+  activeModule, topicProtected, wildcardProtected, wildcardExceptions, trustedDefaults,
   policySeal, reducersSealed, attestedModules, authorityDistrusted
 >>
 
-IsProtected(t) == topicProtected[t] \/ wildcardProtected
+IsProtected(t) == topicProtected[t] \/ (wildcardProtected /\ t \notin wildcardExceptions)
 
 TypeOK ==
   /\ activeModule \in [Topics -> Modules \cup {"deleted"}]
   /\ topicProtected \in [Topics -> BOOLEAN]
   /\ wildcardProtected \in BOOLEAN
+  /\ wildcardExceptions \subseteq Topics
+  /\ trustedDefaults \in BOOLEAN
   /\ policySeal \in {"open", "append-only", "frozen"}
   /\ reducersSealed \in BOOLEAN
   /\ attestedModules \subseteq Modules
@@ -36,7 +40,9 @@ TypeOK ==
 Init ==
   /\ activeModule = [t \in Topics |-> "v1"]
   /\ topicProtected = [t \in Topics |-> IF t = "ledger" THEN TRUE ELSE FALSE]
-  /\ wildcardProtected = FALSE
+  /\ wildcardProtected \in BOOLEAN
+  /\ wildcardExceptions = {}
+  /\ trustedDefaults = TRUE
   /\ policySeal = "append-only"
   /\ reducersSealed = TRUE
   /\ attestedModules = {"v1"}
@@ -48,13 +54,13 @@ AuthoritySign(m) ==
   /\ m # "evil"
   /\ ~authorityDistrusted
   /\ attestedModules' = attestedModules \cup {m}
-  /\ UNCHANGED <<activeModule, topicProtected, wildcardProtected, policySeal, reducersSealed, authorityDistrusted>>
+  /\ UNCHANGED <<activeModule, topicProtected, wildcardProtected, wildcardExceptions, trustedDefaults, policySeal, reducersSealed, authorityDistrusted>>
 
 \* Authority is sanctioned/distrusted in $builders.
 DistrustAuthority ==
   /\ ~authorityDistrusted
   /\ authorityDistrusted' = TRUE
-  /\ UNCHANGED <<activeModule, topicProtected, wildcardProtected, policySeal, reducersSealed, attestedModules>>
+  /\ UNCHANGED <<activeModule, topicProtected, wildcardProtected, wildcardExceptions, trustedDefaults, policySeal, reducersSealed, attestedModules>>
 
 \* Admin upgrades a topic (either direct binding or via import alias swap).
 \* If protected (direct or wildcard) with reducersSealed, requires m \in attestedModules and non-distrusted authority.
@@ -64,7 +70,7 @@ AdminUpgradeTopic(t, m) ==
   /\ activeModule[t] # "deleted"
   /\ (IsProtected(t) /\ reducersSealed) => (m \in attestedModules /\ ~authorityDistrusted)
   /\ activeModule' = [activeModule EXCEPT ![t] = m]
-  /\ UNCHANGED <<topicProtected, wildcardProtected, policySeal, reducersSealed, attestedModules, authorityDistrusted>>
+  /\ UNCHANGED <<topicProtected, wildcardProtected, wildcardExceptions, trustedDefaults, policySeal, reducersSealed, attestedModules, authorityDistrusted>>
 
 \* Admin attempts to delete a topic; forbidden for any protected topic.
 AdminDeleteTopic(t) ==
@@ -72,16 +78,17 @@ AdminDeleteTopic(t) ==
   /\ activeModule[t] # "deleted"
   /\ ~(IsProtected(t) /\ reducersSealed)
   /\ activeModule' = [activeModule EXCEPT ![t] = "deleted"]
-  /\ UNCHANGED <<topicProtected, wildcardProtected, policySeal, reducersSealed, attestedModules, authorityDistrusted>>
+  /\ UNCHANGED <<topicProtected, wildcardProtected, wildcardExceptions, trustedDefaults, policySeal, reducersSealed, attestedModules, authorityDistrusted>>
 
 \* Admin adds protection to an unprotected topic (allowed under open or append-only, forbidden under frozen).
 AdminProtectTopic(t) ==
   /\ t \in Topics
   /\ policySeal # "frozen"
+  /\ ~wildcardProtected \/ policySeal = "open"
   /\ ~topicProtected[t]
   /\ activeModule[t] \in attestedModules
   /\ topicProtected' = [topicProtected EXCEPT ![t] = TRUE]
-  /\ UNCHANGED <<activeModule, wildcardProtected, policySeal, reducersSealed, attestedModules, authorityDistrusted>>
+  /\ UNCHANGED <<activeModule, wildcardProtected, wildcardExceptions, trustedDefaults, policySeal, reducersSealed, attestedModules, authorityDistrusted>>
 
 \* Admin tries to remove a topic policy (only possible when policySeal = "open").
 AdminRemovePolicy(t) ==
@@ -89,7 +96,21 @@ AdminRemovePolicy(t) ==
   /\ policySeal = "open"
   /\ topicProtected[t]
   /\ topicProtected' = [topicProtected EXCEPT ![t] = FALSE]
-  /\ UNCHANGED <<activeModule, wildcardProtected, policySeal, reducersSealed, attestedModules, authorityDistrusted>>
+  /\ UNCHANGED <<activeModule, wildcardProtected, wildcardExceptions, trustedDefaults, policySeal, reducersSealed, attestedModules, authorityDistrusted>>
+
+\* The existing protected policies in this model inherit the authority defaults.
+AdminChangeInheritedAuthority ==
+  /\ policySeal = "open"
+  /\ trustedDefaults' = FALSE
+  /\ UNCHANGED <<activeModule, topicProtected, wildcardProtected, wildcardExceptions, policySeal, reducersSealed, attestedModules, authorityDistrusted>>
+
+AdminAddWildcardException(t) ==
+  /\ t \in Topics
+  /\ wildcardProtected
+  /\ policySeal = "open"
+  /\ ~topicProtected[t]
+  /\ wildcardExceptions' = wildcardExceptions \cup {t}
+  /\ UNCHANGED <<activeModule, topicProtected, wildcardProtected, trustedDefaults, policySeal, reducersSealed, attestedModules, authorityDistrusted>>
 
 \* Admin monotonically tightens policySeal ("open" -> "append-only" -> "frozen").
 TightenPolicySeal(nextSeal) ==
@@ -97,7 +118,7 @@ TightenPolicySeal(nextSeal) ==
   /\ (policySeal = "frozen" => nextSeal = "frozen")
   /\ (policySeal = "append-only" => nextSeal \in {"append-only", "frozen"})
   /\ policySeal' = nextSeal
-  /\ UNCHANGED <<activeModule, topicProtected, wildcardProtected, reducersSealed, attestedModules, authorityDistrusted>>
+  /\ UNCHANGED <<activeModule, topicProtected, wildcardProtected, wildcardExceptions, trustedDefaults, reducersSealed, attestedModules, authorityDistrusted>>
 
 Next ==
   \/ \E m \in Modules : AuthoritySign(m)
@@ -106,6 +127,8 @@ Next ==
   \/ \E t \in Topics : AdminDeleteTopic(t)
   \/ \E t \in Topics : AdminProtectTopic(t)
   \/ \E t \in Topics : AdminRemovePolicy(t)
+  \/ AdminChangeInheritedAuthority
+  \/ \E t \in Topics : AdminAddWildcardException(t)
   \/ \E s \in {"append-only", "frozen"} : TightenPolicySeal(s)
 
 \* ---- Invariants ----
@@ -120,7 +143,10 @@ InvProtectedTopicNeverDeleted ==
 
 \* 3. Once sealed as append-only or frozen, ledger's initial protection can never be removed.
 InvSealedPolicyNeverWeakened ==
-  policySeal \in {"append-only", "frozen"} => topicProtected["ledger"]
+  policySeal \in {"append-only", "frozen"} =>
+    /\ topicProtected["ledger"]
+    /\ trustedDefaults
+    /\ wildcardProtected => wildcardExceptions = {}
 
 \* 4. An unattested "evil" module can never run on a protected topic.
 InvEvilNeverRunsOnProtected ==

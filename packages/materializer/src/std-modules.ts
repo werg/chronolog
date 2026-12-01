@@ -1740,6 +1740,19 @@ export const STANDARD_MODULE_IMPORTS: Readonly<Record<string, string>> = Object.
   ),
 )
 
+// Exact standard-module refs which resolve no imports through the ambient map.
+const BUILTIN_ONLY_STD_REFS = new Set(
+  Object.entries(STANDARD_MODULE_SOURCES)
+    .filter(([, source]) => [...source.matchAll(/\bfrom\s+['"]([^'"]+)['"]|\bimport\s+['"]([^'"]+)['"]/gu)]
+      .every(match => (match[1] ?? match[2]!).startsWith('chronolog:')))
+    .map(([specifier]) => STANDARD_MODULE_IMPORTS[specifier]!),
+)
+
+/** Whether this exact shipped standard module is independent of the ambient import map. */
+export function isBuiltinOnlyStandardModule(ref: string): boolean {
+  return BUILTIN_ONLY_STD_REFS.has(ref)
+}
+
 const STANDARD_ADMISSION_REF = STANDARD_MODULE_IMPORTS['chronolog/admission']!
 const STANDARD_ADMISSION_EXPORTS = new Set(['attestedAdmission', 'openAdmission', 'multisigAdmission'])
 
