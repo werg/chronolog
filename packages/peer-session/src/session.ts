@@ -900,8 +900,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * As an administrator for every reader, otherwise only for members this identity admitted
    * (`admittedBy`).
    */
-  backfillMissingEpochBoxes(): Promise<number> {
-    return this.#keyGroups.backfillMissingEpochBoxes()
+  backfillMissingEpochBoxes(options: OpOptions = {}): Promise<number> {
+    return this.#keyGroups.backfillMissingEpochBoxes(options)
   }
 
   /**

@@ -1050,7 +1050,7 @@ export class KeyGroups {
    * (`admittedBy`). Under `history: 'from-join'` only members already holding an epoch since the
    * last chain break are healed (anyone else waits for an administrator's unlinked rotation).
    */
-  async backfillMissingEpochBoxes(): Promise<number> {
+  async backfillMissingEpochBoxes(options: OpOptions = {}): Promise<number> {
     if (!this.#o.privateLog || this.#o.blindHostMode) return 0
     await this.#o.flush()
     const group = this.keysState().groups[DEFAULT_KEY_GROUP]
@@ -1069,6 +1069,7 @@ export class KeyGroups {
     }
     const roster = this.#o.roster()
     const isAdmin = roster.administrators?.includes(this.#self) === true
+    const baseOp = opFields(options)
     let sealedMembers = 0
     for (const member of roster.members) {
       if (!member.reader || (!member.wrapKey && !member.pqWrapKey)) continue
@@ -1077,9 +1078,13 @@ export class KeyGroups {
       if (fromJoin && (!isAdmin || !heldSinceBreak(member.publicKey))) continue
       const epochBoxes = await this.sealCurrentEpoch(DEFAULT_KEY_GROUP, KEYS_REGISTRY, member)
       if (Object.keys(epochBoxes).length === 0) continue
+      const perMemberOp: OpOptions = baseOp.operationId === undefined
+        ? baseOp
+        : { ...baseOp, operationId: `${baseOp.operationId}:${member.publicKey.slice(0, 16)}` }
       await this.#o.submit({
         visibility: 'public',
         awaitMaterialized: true,
+        ...perMemberOp,
         updates: [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: member.publicKey, ...await this.#grantBoxes(member.publicKey, epochBoxes) } }],
       })
       sealedMembers++
@@ -1347,19 +1352,21 @@ export class KeyGroups {
    * administrator the policy itself selects: a rotation teaches its author the new key, so a holder
    * on its way out never rotates). Returns the groups it changed.
    */
-  async reconcilePolicies(options: { readonly groups?: readonly string[] } = {}): Promise<{ readonly granted: number; readonly rotated: readonly string[] }> {
+  async reconcilePolicies(options: { readonly groups?: readonly string[] } & OpOptions = {}): Promise<{ readonly granted: number; readonly rotated: readonly string[] }> {
     if (!this.#o.privateLog || this.#o.blindHostMode) return { granted: 0, rotated: [] }
     await this.#o.flush()
     let granted = 0
     const rotated: string[] = []
     const isAdmin = this.#o.isAdministrator(this.#self)
+    const baseOp = opFields(options)
+    const scoped = (suffix: string): OpOptions => baseOp.operationId === undefined ? baseOp : { ...baseOp, operationId: `${baseOp.operationId}:${suffix}` }
     for (const { group, policy } of this.#heldPolicies()) {
       if (options.groups !== undefined && !options.groups.includes(group)) continue
       const plan = this.policyPlan(group, policy)
       if (plan === null) continue
       if (plan.remove.length > 0 && isAdmin && plan.desired.includes(this.#self) && this.keysPolicy(group).rotateOnRemove) {
         const built = await this.buildRotationUpdate(group, { members: this.memberKeys(plan.desired) })
-        await this.#submitGroupOp([built.update], {})
+        await this.#submitGroupOp([built.update], scoped(`rot:${group.slice(0, 12)}`))
         rotated.push(group)
         continue
       }
@@ -1367,10 +1374,11 @@ export class KeyGroups {
       // Under 'from-join' only an administrator keys a newcomer (an unlinked rotation).
       if (this.keysPolicy(group).history === 'from-join' && !isAdmin) continue
       for (const target of this.memberKeys(plan.grant)) {
-        if (holdsTree && isAdmin) { await this.api.addMember(group, target.publicKey); granted++; continue }
+        const op = scoped(`grant:${group.slice(0, 12)}:${target.publicKey.slice(0, 12)}`)
+        if (holdsTree && isAdmin) { await this.api.addMember(group, target.publicKey, op); granted++; continue }
         const epochBoxes = await this.sealCurrentEpoch(group, KEYS_REGISTRY, target)
         if (Object.keys(epochBoxes).length === 0) continue
-        await this.#submitGroupOp([{ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: target.publicKey, ...await this.#grantBoxes(target.publicKey, epochBoxes, group) } }], {})
+        await this.#submitGroupOp([{ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: target.publicKey, ...await this.#grantBoxes(target.publicKey, epochBoxes, group) } }], op)
         granted++
       }
     }
@@ -1469,7 +1477,7 @@ export class KeyGroups {
       this.policyPlan(group, policy === undefined ? this.memberPolicy(group) : policy),
 
     /** Grant and rotate held groups to match their policies (see `reconcilePolicies`). */
-    reconcile: (options: { readonly groups?: readonly string[] } = {}) => this.reconcilePolicies(options),
+    reconcile: (options: { readonly groups?: readonly string[] } & OpOptions = {}) => this.reconcilePolicies(options),
 
     /** Who can read a topic or group, as far as this viewer may know (`visibility`). */
     visibility: (target: string | { readonly group: string }): GroupVisibility => this.visibility(target),

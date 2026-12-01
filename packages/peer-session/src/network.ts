@@ -181,6 +181,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
   let authenticated = false
   let stopping: Promise<void> | undefined
   let stopFacts: (() => void) | undefined
+  let stopStatus: (() => void) | undefined
   let signalRoute: SignalRoute | undefined
   let contentLink: ReturnType<typeof createNetworkContent> | undefined
   let inBandRtc: InBandSignalingHandle | undefined
@@ -194,7 +195,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
 
   const close = (): Promise<void> => stopping ??= (async () => {
     lifetime.abort(new Error('PEER_CLOSED'))
-    stopFacts?.(); signalRoute?.close(); contentLink?.close(); rtcInbox?.close(); inBandRtc?.close(); secure.clear()
+    stopFacts?.(); stopStatus?.(); signalRoute?.close(); contentLink?.close(); rtcInbox?.close(); inBandRtc?.close(); secure.clear()
     if (authenticated) {
       authenticated = false
       tracked.get(session)?.delete(connectionId)
@@ -462,19 +463,35 @@ export async function connectApplicationPeer(session: ApplicationSession, option
     }
 
     // ---- on-demand CAS pull (modules, packages, reducer-read nodes, SQLite pages); derived CAS is never pushed ----
+    // Track public-only and private-authorized asks separately: an ask sent before both peers have
+    // completed `verifyMember()` only sees public CAS, so private CAS hashes must be eligible again
+    // once membership is verified on both sides.
     const casRequests = new Map<string, { resolve(): void; reject(error: unknown): void }>()
-    const requestedCas = new Set<string>()
+    const requestedPublicCas = new Set<string>()
+    const requestedPrivateCas = new Set<string>()
+    let peerVerified = !session.genesis.privateLog
     const pullMissingCas = async (): Promise<void> => {
       for (let attempt = 0; attempt < 8 && !signal.aborted; attempt++) {
-        const missing = session.missingCasDependencies().filter(hash => !requestedCas.has(hash))
+        const asked = privateAllowed() && peerVerified ? requestedPrivateCas : requestedPublicCas
+        const missing = session.missingCasDependencies().filter(hash => !asked.has(hash))
         if (missing.length === 0) return
-        for (const hash of missing) requestedCas.add(hash)
+        for (const hash of missing) asked.add(hash)
         const requestId = crypto.randomUUID()
         const done = new Promise<void>((resolve, reject) => casRequests.set(requestId, { resolve, reject }))
         void post({ kind: 'cas-want', requestId, hashes: missing.slice(0, 1024), subgraph: true })
         await done
       }
     }
+    const markPeerVerified = (): void => {
+      if (peerVerified) return
+      peerVerified = true
+      if (session.missingCasDependencies().length > 0) void pullMissingCas().catch(() => undefined)
+    }
+    // Pull immediately when local authoring or replay introduces a missing CAS dependency (e.g. an
+    // operation referencing a module or blob already held by a connected peer).
+    stopStatus = session.onStatus(() => {
+      if (session.missingCasDependencies().length > 0) void pullMissingCas().catch(() => undefined)
+    })
 
     // ---- snapshot bootstrap: a replica with no history adopts a member-signed snapshot as its
     // frontier, then reconciles facts as usual (frontier ops are not replayed). The request goes
@@ -558,6 +575,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       if (!session.genesis.privateLog) await requestSnapshot()
       await runRound('public')
       verifyMember()
+      markPeerVerified()
       if (session.genesis.privateLog) await requestSnapshot()
       await runRound('private')
       // Reconciliation is complete: a snapshot adopted provisionally that replay still cannot
@@ -610,6 +628,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
             case 'recon': {
               check(typeof message.round === 'string' && message.round.length <= 64 && Array.isArray(message.ranges) && message.ranges.length <= 4096, 'PEER_REQUEST_INVALID')
               check(message.scope === 'public' || message.scope === 'private', 'PEER_REQUEST_INVALID')
+              if (message.scope === 'private') markPeerVerified()
               const round = rounds.get(message.round)
               // A message flagged owner:false addressed to one of OUR rounds is the peer's reply.
               if (round !== undefined && !message.owner) {
@@ -626,12 +645,14 @@ export async function connectApplicationPeer(session: ApplicationSession, option
                 // Posted before the ack, so the peer serves it before starting the private round.
                 if (session.genesis.privateLog) void requestSnapshot()
               } else if (message.scope === 'private') {
+                markPeerVerified()
+                if (session.missingCasDependencies().length > 0) void pullMissingCas().catch(() => undefined)
                 queueOutOfBandReceipts()
               }
               void post({ kind: 'ack', requestId: message.round })
               break
             }
-            case 'ready': markReady(); break
+            case 'ready': markPeerVerified(); markReady(); break
             case 'want': {
               check(Array.isArray(message.ids) && message.ids.length <= 100_000, 'PEER_REQUEST_INVALID')
               const allowed = message.scope === 'public' || privateAllowed()
@@ -652,6 +673,10 @@ export async function connectApplicationPeer(session: ApplicationSession, option
                 wantRequests.delete(message.requestId)
                 const round = roundId === undefined ? undefined : rounds.get(roundId)
                 if (round !== undefined) { round.wants.delete(message.requestId); void maybeFinishRound(roundId!).catch(() => undefined) }
+              }
+              if (facts.publicOps.length > 0 || encryptedEnvelopes.length > 0) {
+                requestedPublicCas.clear()
+                requestedPrivateCas.clear()
               }
               void materialized.then(() => session.missingCasDependencies().length > 0 ? pullMissingCas() : undefined).catch(() => undefined)
               break
@@ -745,6 +770,8 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       async synchronize() {
         check(!signal.aborted, 'PEER_REQUEST_LIMIT')
         await interruptibleWait(initialSync, signal)
+        requestedPublicCas.clear()
+        requestedPrivateCas.clear()
         await runRound('public')
         await runRound('private')
       },
