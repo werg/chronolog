@@ -98,6 +98,54 @@ function byPublicKey(a, b) {
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 function isPlainMap(v) { return Boolean(v) && typeof v === 'object' && !Array.isArray(v); }
 
+/**
+ * \`canonicalJson(value)\` without a host call for the small, printable-ASCII JSON a signed message
+ * is (a host attestation payload): the exact text the \`chronolog:crypto\` builtin returns. Only
+ * values whose encoding cannot differ between engines take the local path (null, booleans, safe
+ * integers, printable-ASCII strings and keys, arrays and plain objects, well inside the builtin's
+ * node, depth and size limits); anything else goes to the builtin, which also keeps its errors.
+ */
+const CANONICAL_PRINTABLE = /^[ -~]*$/;
+function canonicalText(value) {
+  let nodes = 0;
+  const visit = (v, depth) => {
+    if (depth > 16 || ++nodes > 1024) return null;
+    if (v === null) return 'null';
+    const t = typeof v;
+    if (t === 'string') return CANONICAL_PRINTABLE.test(v) ? JSON.stringify(v) : null;
+    if (t === 'boolean') return v ? 'true' : 'false';
+    if (t === 'number') return Number.isSafeInteger(v) ? String(v) : null;
+    if (t !== 'object') return null;
+    if (Array.isArray(v)) {
+      let out = '[';
+      for (let i = 0; i < v.length; i++) {
+        const s = visit(v[i], depth + 1);
+        if (s === null) return null;
+        out += (i === 0 ? '' : ',') + s;
+      }
+      return out + ']';
+    }
+    const proto = Object.getPrototypeOf(v);
+    if (proto !== Object.prototype && proto !== null) return null;
+    const keys = Object.keys(v).sort();
+    let out = '{';
+    for (let i = 0; i < keys.length; i++) {
+      if (!CANONICAL_PRINTABLE.test(keys[i])) return null;
+      const s = visit(v[keys[i]], depth + 1);
+      if (s === null) return null;
+      out += (i === 0 ? '' : ',') + JSON.stringify(keys[i]) + ':' + s;
+    }
+    return out + '}';
+  };
+  const text = visit(value, 0);
+  return text !== null && text.length <= 8192 ? text : canonicalJson(value);
+}
+
+/** The signed message of a \`chronolog/host-attestation/v2\` payload. */
+function hostAttestationMessage(payload) {
+  return canonicalText([HOST_ATTESTATION_DOMAIN, payload]);
+}
+
 ${KEYED_MAP_JS}
 ${REDUCERS_STATE_JS}
 /**
@@ -314,7 +362,7 @@ function verifyCheckpointSig(entry, payload) {
   return message !== null && verifyEd25519(entry.signer, message, entry.signature);
 }
 
-function verifyEvidenceForRule(rule, ev, members) {
+function verifyEvidenceForRule(rule, ev, membersOf) {
   const payload = ev && ev.payload;
   const data = ev && ev.data && typeof ev.data === 'object' ? ev.data : {};
   if (!payload || typeof payload !== 'object') return { ok: false, signers: [] };
@@ -350,6 +398,7 @@ function verifyEvidenceForRule(rule, ev, members) {
   }
 
   if (rule.kind === 'member-quorum') {
+    const members = membersOf();
     const eligible = new Set(
       typeof rule.scope === 'string'
         ? members.filter(m => memberHasCapability(m, 'scope:' + rule.scope, {})).map(m => m.publicKey)
@@ -421,8 +470,12 @@ function verifyEvidenceForRule(rule, ev, members) {
 
 /**
  * Evaluate time-scoped history admission + pinned checkpoint descent + equivocation detection.
+ * \`membersOf()\` lists the members (sorted by public key); only a member-quorum rule checking
+ * evidence reads it, once.
  */
-function evaluateHistoryAdmission(schedule, members, input) {
+function evaluateHistoryAdmission(schedule, membersOf, input) {
+  let memberCache = null;
+  const members = () => (memberCache === null ? (memberCache = membersOf()) : memberCache);
   const logId = String((input && input.logId) || '');
   const ops = Array.isArray(input && input.ops) ? input.ops : [];
   const evidence = Array.isArray(input && input.evidence) ? input.evidence : [];
@@ -745,9 +798,11 @@ function normalizePasses(raw) {
  * a \`chronolog/host-attestation/v2\` record with \`grant: 'pass'\` signed by \`admission.hostKey\`,
  * honoured only under the policy's \`passes\` (not in paranoid mode) and only for
  * HOST_PASS_SATISFIES capabilities: \`issuedAt - skew <= atMs < expiresAtMs\`,
- * \`atMs <= issuedAt + passes.maxAgeMs\` and \`issuedAt >= passes.minIssuedAtMs\`.
+ * \`atMs <= issuedAt + passes.maxAgeMs\` and \`issuedAt >= passes.minIssuedAtMs\`. \`memo\` (one per
+ * invocation, so for one \`att\` and one \`admission.hostKey\`) keeps the signature verdict, so an
+ * operation whose updates check several capabilities verifies its pass once.
  */
-function passGrants(cur, att, capability, actor, atMs, ctx) {
+function passGrants(cur, att, capability, actor, atMs, ctx, memo) {
   if (!HOST_PASS_SATISFIES.includes(capability)) return false;
   const adm = cur.admission;
   if (!adm || typeof adm !== 'object' || Array.isArray(adm) || isParanoid(adm)) return false;
@@ -765,7 +820,10 @@ function passGrants(cur, att, capability, actor, atMs, ctx) {
   if (!Number.isSafeInteger(p.issuedAt) || p.issuedAt <= 0 || !(p.issuedAt < p.expiresAtMs)) return false;
   if (passes.minIssuedAtMs !== undefined && p.issuedAt < passes.minIssuedAtMs) return false;
   if (t < p.issuedAt - ${HOST_ATTESTATION_SKEW_MS} || t > p.issuedAt + passes.maxAgeMs) return false;
-  return verifyEd25519(adm.hostKey, canonicalJson([HOST_ATTESTATION_DOMAIN, p]), att.signature);
+  if (memo && memo.att === att && memo.hostKey === adm.hostKey) return memo.ok;
+  const ok = verifyEd25519(adm.hostKey, hostAttestationMessage(p), att.signature);
+  if (memo) { memo.att = att; memo.hostKey = adm.hostKey; memo.ok = ok; }
+  return ok;
 }
 
 function defaultAuthorizeOp(canFn, state, tx) {
@@ -1032,8 +1090,17 @@ const GRANT_RANK = m => (m.administrator ? 3 : m.writer ? 2 : m.reader ? 1 : 0);
  */
 function accountDeviceGrant(members, accountId) {
   if (typeof accountId !== 'string' || accountId.length < 1) return null;
+  // Only records whose \`attested\` names the account are candidates; they are ranked in public-key
+  // order of their map entries (as the full sorted member list was), without sorting the roster.
+  const candidates = [];
+  kmSome(membersMap(members), (m, pk) => {
+    const raw = m.attested;
+    if (raw && typeof raw === 'object' && raw.accountId === accountId) candidates.push([pk, m]);
+    return false;
+  });
+  candidates.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   let best = null;
-  for (const m of memberList(membersMap(members))) {
+  for (const [, m] of candidates) {
     const rec = attestedRecord(m.attested, m.publicKey);
     if (!rec || rec.accountId !== accountId || rec.subject !== 'device' || (m.subject || 'device') !== 'device') continue;
     if (!m.reader) continue;
@@ -1086,7 +1153,7 @@ function verifyHostAttestation(cur, att, member, tx, ctx) {
   }
   if (atMs < p.issuedAt - ${HOST_ATTESTATION_SKEW_MS}) return { ok: false, code: 'attestation_not_yet_valid' };
   if (atMs > p.issuedAt + ${HOST_ATTESTATION_MAX_AGE_MS}) return { ok: false, code: 'attestation_stale' };
-  if (!verifyEd25519(hostKey, canonicalJson([HOST_ATTESTATION_DOMAIN, p]), att.signature)) {
+  if (!verifyEd25519(hostKey, hostAttestationMessage(p), att.signature)) {
     return { ok: false, code: 'attestation_signature_invalid' };
   }
   if (!member || p.publicKey !== member.publicKey) return { ok: false, code: 'attestation_subject_mismatch' };
@@ -1198,7 +1265,7 @@ export function defineAdmission(model) {
         : memberHasCapability(model.member(cur, actor), capability, o);
     if (base) return true;
     if (o.attestation && HOST_PASS_SATISFIES.includes(capability) && !canOf(cur, 'blocked', actor, { atMs: o.atMs })) {
-      return passGrants(cur, o.attestation, capability, actor, o.atMs, o.ctx);
+      return passGrants(cur, o.attestation, capability, actor, o.atMs, o.ctx, o.passMemo);
     }
     return false;
   };
@@ -1266,10 +1333,12 @@ export function defineAdmission(model) {
 
     authorize(state, tx, ctx) {
       const cur = model.normalize(state);
+      const passMemo = {};
       const canFn = (capability, actor, opts) => canOf(cur, capability, actor, {
         ...(opts || {}),
         ...(actor === tx.author && tx.attestation ? { attestation: tx.attestation } : {}),
         ctx,
+        passMemo,
       });
       const base = defaultAuthorizeOp(canFn, cur, tx);
       if (!base.ok) return base;
@@ -1282,7 +1351,7 @@ export function defineAdmission(model) {
 
     admit(state, input) {
       const cur = model.normalize(state);
-      return evaluateHistoryAdmission(cur.schedule, model.members(cur), input);
+      return evaluateHistoryAdmission(cur.schedule, () => model.members(cur), input);
     },
 
     query(state, input, ctx) {
@@ -1366,7 +1435,7 @@ function ownerDevice(cur, actor, ctx) {
   if (typeof ctx.logId !== 'string' || p.logId !== ctx.logId) return false;
   const hostKey = adm.hostKey;
   if (!hostKey || !HEX32.test(hostKey)) return false;
-  return verifyEd25519(hostKey, canonicalJson([HOST_ATTESTATION_DOMAIN, p]), rec.attestation.signature);
+  return verifyEd25519(hostKey, hostAttestationMessage(p), rec.attestation.signature);
 }
 
 /** Last-writer-wins (canonical order) update of one single-valued attested policy field. */
@@ -1401,6 +1470,10 @@ export const attestedAdmission = defineAdmission({
 
   reduce(env) {
     const { cur, input, tx, ctx, atMs } = env;
+    // An admission rewrites the members index, reading every key of it: read them all now, so the
+    // lookups before (the author's record, the newcomer's) find a filled map instead of each
+    // crossing to the host on its own.
+    if (input.action === 'setMember') Object.keys(cur.members);
     const authorIsAdmin = env.can('administrator', tx.author);
 
     // P2: under paranoid, leaving it (setMode / setSnapshotTrust) and changing who the host vouches
@@ -1780,7 +1853,7 @@ export const openAdmission = defineAdmission({
     const atMs = Number(tx.authorTimestampMs || 0);
     if (canFn('administrator', tx.author, { atMs })) return { ok: true };
     if (Number.isSafeInteger(antiSpam.maxPayloadBytes) && antiSpam.maxPayloadBytes > 0) {
-      if (canonicalJson(tx.updates).length > antiSpam.maxPayloadBytes) {
+      if (canonicalText(tx.updates).length > antiSpam.maxPayloadBytes) {
         return { ok: false, code: 'quota:payload_too_large' };
       }
     }
