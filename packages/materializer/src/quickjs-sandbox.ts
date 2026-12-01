@@ -489,12 +489,25 @@ interface PurityProbe { touched: boolean }
 
 const NESTED_QUERY_MEMO_MAX = 512
 
+/**
+ * JSON of a config value (`imports`, `builtins`, binding `config`), memoized per object: like topic
+ * states (`jsonDigest`), config containers are immutable once built, and the same objects come with
+ * every call of a pass, so the memo keys below no longer re-serialize the import map per call.
+ */
+const configJsonMemo = new WeakMap<object, string>()
+function configJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null)
+  let json = configJsonMemo.get(value)
+  if (json === undefined) { json = JSON.stringify(value); configJsonMemo.set(value, json) }
+  return json
+}
+
 function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string): string {
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   return JSON.stringify([
     depth, input.local === true, input.closedImports === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
-    input.maxMemoryBytes, input.maxFuel, input.imports, input.builtins, input.config ?? null, jsonDigest(input.state).hash,
-  ]) + payloadJson
+    input.maxMemoryBytes, input.maxFuel, jsonDigest(input.state).hash,
+  ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) + '\u0000' + payloadJson
 }
 
 /** Per-invocation entry module name (also what a reducer resolves `__chronolog_entry__` to). */
@@ -555,8 +568,8 @@ interface VmShell {
 function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinId: string | null): string {
   return JSON.stringify([
     depth, input.maxMemoryBytes, input.maxFuel, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
-    input.closedImports === true, input.moduleSpecifier, input.exportName, input.builtins, input.imports,
-  ])
+    input.closedImports === true, input.moduleSpecifier, input.exportName,
+  ]) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.imports)
 }
 /** `globalThis.__chronologHost` methods installed when the corresponding builtin shim is loaded. */
 const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> = {
