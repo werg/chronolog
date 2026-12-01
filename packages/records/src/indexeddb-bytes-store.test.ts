@@ -177,6 +177,43 @@ describe('IndexedDbBytesStore', () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
   const bytes = (n: number) => Uint8Array.of(n)
+  const gate = () => {
+    let resolve!: () => void
+    const promise = new Promise<void>(ready => { resolve = ready })
+    return { resolve, promise }
+  }
+
+  it('initializes an empty store from just one of two concurrent restore streams', async () => {
+    const a = await IndexedDbBytesStore.open('restore'), b = await IndexedDbBytesStore.open('restore')
+    const stagedA = gate(), finishA = gate()
+    const stagedB = gate(), finishB = gate()
+    const restoreA = a.putStreamIfEmpty((async function* () {
+      yield { key: 'first', value: bytes(1) }
+      stagedA.resolve()
+      await finishA.promise
+      yield { key: 'last-a', value: bytes(2) }
+    })())
+    await stagedA.promise
+    const restoreB = b.putStreamIfEmpty((async function* () {
+      yield { key: 'first', value: bytes(3) }
+      stagedB.resolve()
+      await finishB.promise
+      yield { key: 'last-b', value: bytes(4) }
+    })())
+    try {
+      await stagedB.promise
+      finishA.resolve()
+      expect(await restoreA).toBe(true)
+      finishB.resolve()
+      expect(await restoreB).toBe(false)
+      expect(await b.entries()).toEqual([{ key: 'first', value: bytes(1) }, { key: 'last-a', value: bytes(2) }])
+    } finally {
+      finishA.resolve()
+      finishB.resolve()
+      await Promise.allSettled([restoreA, restoreB])
+      await a.close(); await b.close()
+    }
+  })
 
   it('compares and publishes one value and changelog entry atomically across connections', async () => {
     const a = await IndexedDbBytesStore.open('cas'), b = await IndexedDbBytesStore.open('cas')
