@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -192,15 +193,20 @@ export async function collectBuildInputs(options: {
   readonly conditions?: readonly string[]
 }): Promise<{ readonly files: Map<string, string>; readonly lock: PackBuildLock }> {
   const esbuild = await loadPinnedEsbuild()
-  const cwd = resolve(options.cwd)
+  const canonical = (p: string): string => {
+    const abs = resolve(p)
+    try { return realpathSync(abs) } catch { return abs }
+  }
+  const cwd = canonical(options.cwd)
   const files = new Map<string, string>()
   const resolutions: Record<string, string | null> = {}
   const virtual = options.virtualFiles ?? new Map<string, string>()
   const toVirtual = (abs: string): string => {
-    const rel = relative(cwd, abs)
+    const normalized = canonical(abs)
+    const rel = relative(cwd, normalized)
     if (!rel.startsWith('..') && !isAbsolute(rel)) return normalizePosixPath(rel.split(sep).join('/'))
-    const at = abs.split(sep).join('/').indexOf('/node_modules/')
-    if (at >= 0) return normalizePosixPath(abs.split(sep).join('/').slice(at + 1))
+    const at = normalized.split(sep).join('/').indexOf('/node_modules/')
+    if (at >= 0) return normalizePosixPath(normalized.split(sep).join('/').slice(at + 1))
     throw new Error(`PACK_INPUT_OUTSIDE_ROOT:${abs}`)
   }
   const fromVirtual = new Map<string, string>()
