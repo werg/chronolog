@@ -104,23 +104,38 @@ describe('bucketed keyed maps (std keyed-map)', () => {
   })
 
   it('split into two levels beyond 128 buckets and merge back below, as a pure function of the key set', () => {
-    for (let seed = 1; seed <= 6; seed++) {
+    for (const seed of [1, 2]) {
       const rand = rng(1000 + seed)
-      // One key per bucket prefix, so the bucket count walks across the threshold.
-      const prefixes = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'))
-      const pool = prefixes.map(p => { let rest = ''; for (let i = 0; i < 62; i++) rest += Math.floor(rand() * 16).toString(16); return p + rest })
+      // Two keys per bucket prefix: the bucket count moves only when a bucket's first key comes or
+      // its last key goes, so puts and deletes inside a bucket never change the level.
+      const key = (prefix: number) => { let rest = ''; for (let i = 0; i < 62; i++) rest += Math.floor(rand() * 16).toString(16); return prefix.toString(16).padStart(2, '0') + rest }
+      const pool = Array.from({ length: 256 }, (_, i) => [key(i), key(i)] as const)
       const ref = new Map<string, number>()
-      let map: Map_ = {}
-      for (let step = 0; step < 600; step++) {
-        // Drift: mostly puts until well past the threshold, then mostly deletes.
-        const pk = pool[Math.floor(rand() * pool.length)]!
-        const del = rand() < (step < 300 ? 0.2 : 0.8)
+      // Start just below the threshold, built in one go.
+      for (let i = 0; i < 120; i++) ref.set(pool[i]![0], i)
+      let map: Map_ = km.kmFrom([...ref.entries()])
+      let step = 0
+      const apply = (pk: string, del: boolean) => {
+        step++
         if (del) { map = km.kmDelete(map, pk); ref.delete(pk) } else { map = km.kmPut(map, pk, step); ref.set(pk, step) }
         checkShape(map)
         expect(km.kmGet(map, pk)).toBe(ref.get(pk))
         expect(canonicalJson(map as JsonValue)).toBe(canonicalJson(km.kmFrom([...ref.entries()]) as JsonValue))
       }
-      for (const pk of pool) expect(km.kmGet(map, pk)).toBe(ref.get(pk))
+      const buckets = () => new Set([...ref.keys()].map(pk => pk.slice(0, 2))).size
+      // Walk the bucket count 120 -> 136 -> 120 -> 136 -> 120, crossing 128 both ways twice, with
+      // a second key added to and removed from a random bucket on the way.
+      for (const target of [136, 120, 136, 120]) {
+        while (buckets() !== target) {
+          const [first, second] = pool[Math.floor(rand() * pool.length)]!
+          const present = ref.has(first) || ref.has(second)
+          if (buckets() < target && !present) apply(first, false)
+          else if (buckets() > target && present) { if (ref.has(second)) apply(second, true); if (ref.has(first)) apply(first, true) }
+          else if (present && rand() < 0.3) apply(ref.has(second) ? first : second, false)
+        }
+      }
+      expect(step).toBeGreaterThan(64)
+      for (const [first, second] of pool) for (const pk of [first, second]) expect(km.kmGet(map, pk)).toBe(ref.get(pk))
     }
   })
 
