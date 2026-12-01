@@ -1364,6 +1364,8 @@ export class KeyGroups {
         continue
       }
       const holdsTree = this.keysPolicy(group).distribution === 'tree'
+      // Under 'from-join' only an administrator keys a newcomer (an unlinked rotation).
+      if (this.keysPolicy(group).history === 'from-join' && !isAdmin) continue
       for (const target of this.memberKeys(plan.grant)) {
         if (holdsTree && isAdmin) { await this.api.addMember(group, target.publicKey); granted++; continue }
         const epochBoxes = await this.sealCurrentEpoch(group, KEYS_REGISTRY, target)
