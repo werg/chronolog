@@ -42,5 +42,6 @@ yarn-error.log*
 .DS_Store
 Thumbs.db
 
-# Claude Code agent worktrees
+# Claude Code agent worktrees & local Tendriller workspace pointer
 .claude/worktrees/
+.tendriller-workspace

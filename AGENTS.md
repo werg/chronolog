@@ -61,3 +61,13 @@ node tools/package-peer-session.mjs --no-native-rtc # Relay-only tarball (no wer
 - Never commit dirty provenance archives into downstream repos (`tendriller` requires `dirty: false` in `provenance.json`).
 - Keep `pnpm docs:check` green when modifying any Markdown file.
 - Keep the Tendriller cookbooks in step. Cookbooks in `tendriller-contrib` name the files they were written from as `sources: ["chronolog:<path>", ...]`. After changing, renaming or deleting files here, list the affected cookbooks with `git diff --name-only HEAD | sed 's|^|chronolog:|' | grep -rlFf - ../tendriller-contrib/cookbooks` and update them. A renamed or deleted source path fails contrib's `npm run check`.
+
+## Session pages (Tendriller)
+
+This repository includes portable, fail-open Tendriller session hooks (`.claude/settings.json`, `.codex/hooks.json`, `.agents/hooks.json`). They exit silently when `tendril` or a default workspace (`tendril workspace default <dir>`) is not configured on the machine.
+
+- **When:** A one-off question or quick edit gets no page (and starts no daemon). When real implementation work begins (several steps, minutes or longer), or whenever the user asks, run `tendril session start --template <session|session-chat|session-monitor|session-review|session-brief> --title "<task>" --goal "<one sentence>"` and share the returned URL (`open_url` / `page_url`).
+- **Auto-managed client:** `tendril session start` automatically reuses any running `tendril agent run` or spawns a shared ref-counted `--on-demand` client that exits once all session leases end (`tendril session leases` inspects active leases).
+- **Keep it current:** `tendril session status`, `todo set|start|done`, `point --kind decision|finding|risk`, `event --kind milestone|test|commit`, `artifact --url`, `metric`, and `approval "…"` before risky or irreversible steps.
+- **Push & replies:** During an active turn, page messages arrive via native harness hooks (`UserPromptSubmit`/`PostToolUse`/`Stop` in Claude Code & Codex; `PreInvocation`/`Stop` in Antigravity). Answer each with `tendril session reply --to <id> "…"`. When the user wants to steer while you are idle, run `tendril session wait` as a non-daemon background task (`IsDaemon: false` in Antigravity) and re-arm it after each message.
+- **Close cleanly:** Always run `tendril session end --summary "…"` when work finishes (archives the page unless pinned and releases the daemon lease immediately; `SessionEnd` also closes automatically in Claude Code and Codex, while Antigravity relies on explicit `session end` plus idle TTL expiry).
