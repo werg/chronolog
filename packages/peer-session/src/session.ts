@@ -1,4 +1,5 @@
 import { bytesToHex, hexToBytes, perfCount, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { casMirrorContentSource } from './content-mirror.js'
 import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
 import {
   computeCasHash,
@@ -451,6 +452,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         },
       },
     })
+    // Private content held by a CAS mirror (a host retaining a group's release) reads without a peer.
+    if ((options.casMirrors ?? []).length > 0) {
+      this.content.attachSource('cas-mirror', casMirrorContentSource((options.casMirrors ?? []).map(u => u.replace(/\/+$/u, ''))))
+    }
     this.#casApi = new SessionContent({
       cas,
       store: this.#store,

@@ -164,7 +164,8 @@ function contentManifestHash(manifest: ContentManifest): string {
   const encoded = encodeContentManifest(manifest)
   return computeCasHash(encoded.bytes, encoded.links)
 }
-function decodeContentManifest(raw: Uint8Array): ContentManifest {
+/** A `chronolog-enc-blob/v1` manifest node's payload as a content manifest (shape-checked). */
+export function decodeContentManifest(raw: Uint8Array): ContentManifest {
   check(raw.length <= MAX_CONTENT_MANIFEST_BYTES, 'CONTENT_MANIFEST_INVALID')
   const decoded = decodeEncBlobManifest(raw)
   check(typeof decoded.stageId === 'string', 'CONTENT_MANIFEST_INVALID')

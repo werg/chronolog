@@ -218,3 +218,4 @@ export async function queryFederatedSql(
 ): ReturnType<typeof QueryFederatedSqlFn> {
   return (await import('./sql-extensions.js')).queryFederatedSql(...args)
 }
+export { casMirrorContentSource } from './content-mirror.js'
