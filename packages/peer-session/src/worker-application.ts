@@ -377,8 +377,10 @@ export class WorkerApplicationSession {
       return { profile: 'chronolog-blob-v2', visibility: 'public', hash: info.hash, bytes: info.bytes, mediaType }
     }
     if (options.deduplicate === true) {
-      return this.#uploadBlob(bytes, id => this.request<ContentReference>('content.blobCommitPrivate', [id, mediaType], signal === undefined ? {} : { signal }), signal)
+      const group = options.group === undefined || options.group === 'default' ? null : options.group
+      return this.#uploadBlob(bytes, id => this.request<ContentReference>('content.blobCommitPrivate', [id, mediaType, group], signal === undefined ? {} : { signal }), signal)
     }
+    if (options.group !== undefined && options.group !== 'default') throw new Error('CONTENT_GROUP_REQUIRES_DEDUPLICATE')
     return putContentBytes(this.content, bytes, { mediaType, ...(signal === undefined ? {} : { signal }) })
   }
 

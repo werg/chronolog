@@ -339,10 +339,12 @@ export function createApplicationOwner(session: ApplicationSession, options: App
             assembled.set(chunk, index * CONTENT_CHUNK_BYTES)
           }
           const mediaType = typeof args[1] === 'string' ? args[1] : undefined
+          const group = typeof args[2] === 'string' ? args[2] : undefined
           return session.content.put(assembled, {
             visibility: 'private',
             deduplicate: true,
             ...(mediaType === undefined ? {} : { mediaType }),
+            ...(group === undefined ? {} : { group }),
             signal: request.signal,
           })
         }
