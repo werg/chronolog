@@ -439,9 +439,9 @@ export const signedReleases = {
         continue;
       }
       const c = f.content;
-      if (!c || typeof c !== 'object' || Array.isArray(c) || c.profile !== 'authored-content-v1' || c.applicationId !== ctx.logId ||
+      if (!c || typeof c !== 'object' || Array.isArray(c) || c.profile !== 'authored-content-v1' || !HEX32.test(c.applicationId || '') ||
           !HEX32.test(c.id || '') || !Number.isSafeInteger(c.epoch) || c.epoch < 0 || c.bytes !== f.size ||
-          typeof c.mediaType !== 'string' || c.mediaType.length === 0 || c.mediaType.length > 255 ||
+          typeof c.mediaType !== 'string' || c.mediaType.length === 0 || c.mediaType.length > 256 ||
           (c.group !== undefined && !HEX32.test(c.group || '')) ||
           Object.keys(c).some(k => !CONTENT_REF_KEYS.has(k))) {
         return { ok: false, code: 'invalid_publication_file' };

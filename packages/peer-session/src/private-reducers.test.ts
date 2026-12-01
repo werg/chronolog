@@ -335,18 +335,23 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
         { publicKey: member!.identity.publicKey, wrapKey: member!.wrapKey.publicKey, writer: true, reader: true },
       ],
     })
+    // A host-selected application id other than the log id (as Tendriller pages have).
+    const applicationId = 'ab'.repeat(32)
     const sAdmin = await createApplicationSession({
+      applicationId,
       device: admin!,
       genesis: gen.genesisBytes,
       casNodes: gen.casNodes,
       epochKeys: new Map([[0, gen.epoch0Key!]]),
     })
     const sExec = await createApplicationSession({
+      applicationId,
       device: exec!,
       genesis: gen.genesisBytes,
       casNodes: gen.casNodes.filter(n => n.partition === 'public'),
     })
     const sMember = await createApplicationSession({
+      applicationId,
       device: member!,
       genesis: gen.genesisBytes,
       casNodes: gen.casNodes.filter(n => n.partition === 'public'),
