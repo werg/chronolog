@@ -32,6 +32,8 @@ import {
 } from '@chronolog/protocol'
 import {
   check,
+  decodeRecord,
+  encodeRecord,
   hasCheckpointCoverage,
   type AdmissionDecision,
   type AdmissionEvidence,
@@ -89,6 +91,7 @@ import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
 import { SessionContent, shouldSampleHash } from './session-content.js'
 import { DerivationTrust, type VerificationMode } from './derivation-trust.js'
+import { SessionObservations } from './observations.js'
 import { ADOPTED_BASE_KEY, PENDING_SNAPSHOT_KEY, REJECTED_SNAPSHOTS_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection, type SnapshotTraceEvent } from './snapshot.js'
 import { CONTROL_CACHE_KEY, ControlSnapshots, PENDING_CONTROL_SNAPSHOT_KEY, type ControlSnapshotState } from './control-snapshot.js'
 import { readStoreKeysOrEntries, StoreChangeFeed, syncStoreChanges, type StoredItem } from './store-sync.js'
@@ -281,6 +284,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   readonly content: ApplicationContent
   readonly signals: SignalChannel
   readonly branches: SessionBranches
+  readonly observations: SessionObservations
 
   readonly #store: BytesStore
   readonly #prefix: string
@@ -387,6 +391,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (this.#autoGcBytes !== null) cas.trackRecentWrites()
     this.#visibilityCleanup = onPageHidden(() => { void this.flushMaterializedCache().catch(() => undefined) })
     const sandboxOptions: QuickJsSandboxOptions = {
+      ...(options.observationProofModules === undefined ? {} : { observationProofModules: options.observationProofModules }),
       ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
       ...(options.sqliteDriver === undefined ? {} : { sqliteDriver: options.sqliteDriver }),
       // Reducer calls off this thread when the embedder supplies a worker host (docs/KERNEL_WORKER.md).
@@ -492,6 +497,18 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       ...(request.scope === 'control' ? {} : { branchInitialState: this.#kernels.branchInitialState }),
       sandboxOptions: { ...sandboxOptions, ...(this.#kernels.sqliteDriver === undefined ? {} : { sqliteDriver: this.#kernels.sqliteDriver }) },
     })
+    this.observations = new SessionObservations({
+      logId: this.logId, session: this, evidence: () => this.#facts.evidenceList(),
+      genesis: this.genesis, cas: this.cas,
+      sandboxOptions: () => ({ ...sandboxOptions, ...(this.#kernels.sqliteDriver === undefined ? {} : { sqliteDriver: this.#kernels.sqliteDriver }) }),
+      publicOperations: () => this.#facts.publicOpsRaw(),
+      requiredCoverage: () => {
+        const kernel = this.genesis.privateLog ? (this.#kernels.control ?? this.#kernel) : this.#kernel
+        const cache = kernel.exportMaterializedCache({ suffix: false })
+        return [...cache.frontierOpIds, ...cache.orderOpIds]
+      },
+      flush,
+    })
     this.#admission = new SessionAdmission({
       logId: this.logId,
       roster: () => this.#roster.roster(),
@@ -563,6 +580,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       rejectedBundlesKey: `${this.#prefix}/${REJECTED_SNAPSHOTS_KEY}`,
       ...(options.onSnapshotTrace === undefined ? {} : { onTrace: options.onSnapshotTrace }),
       facts: this.#facts,
+      refreshEvidenceContext: () => this.#refreshEvidenceContext(),
       content: this.#casApi,
       kernel: () => this.#kernel,
       replaceKernel: next => this.#kernels.replace(next),
@@ -582,6 +600,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       mainIsControlOnly: () => this.#controlSnapshots.mainIsControlOnly,
     })
     this.#controlSnapshots = new ControlSnapshots({
+      importEvidence: async evidence => {
+        await this.#facts.ingest({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [], evidence }, undefined, () => false)
+        await this.#refreshEvidenceContext()
+      },
+      holdsOperation: id => this.#facts.holdsOp(id),
       replayCheckpoint: this.#replayCheckpoint,
       inputs: () => this.#facts.kernelInputs(true),
       logId: this.logId,
@@ -762,7 +785,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const canAuthorData = !this.#closed && !this.#blindHostMode && this.isWriter(pk) && (keyState === 'public' || keyState === 'ready')
     const awaitingKeys = this.genesis.privateLog && !this.#blindHostMode && this.isReader(pk) && this.currentEpoch() >= 0 && !this.hasEpochKey(this.currentEpoch())
     // Frontier ops a newer checkpoint excludes wait for a bundle without them (`excluded/<opId>`).
-    const excludedFrontier = this.#snapshots.excludedFrontierOps.map(opId => `excluded/${opId}`)
+    const excludedFrontier = [...this.#snapshots.excludedFrontierOps.map(opId => `excluded/${opId}`), ...[...this.#kernels.observationHistoryMissing].map(id => `history/${id}`)]
     const pendingDependencies = excludedFrontier.length === 0 ? this.#kernel.pendingDependencies : [...this.#kernel.pendingDependencies, ...excludedFrontier]
     const refutedBindings = findRefutedTopicBindings(this.#controlView().topics)
     const verificationAuditMismatches = [...this.#verificationAuditMismatches.values()]
@@ -815,15 +838,16 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   // ---- roster ----
 
-  member(publicKey: string): MemberRecord | null { return this.#roster.member(publicKey) }
+  member(publicKey: string): MemberRecord | null { return this.#kernels.observationHistoryMissing.size > 0 ? null : this.#roster.member(publicKey) }
   isBlockedAuthor(publicKey: string): boolean { return this.#roster.isBlockedAuthor(publicKey) }
-  isMember(publicKey: string): boolean { return this.#roster.isMember(publicKey) }
-  isReader(publicKey: string): boolean { return this.#roster.isReader(publicKey) }
-  isWriter(publicKey: string): boolean { return this.#roster.isWriter(publicKey) }
-  isAdministrator(publicKey: string): boolean { return this.#roster.isAdministrator(publicKey) }
+  isMember(publicKey: string): boolean { return this.#kernels.observationHistoryMissing.size === 0 && this.#roster.isMember(publicKey) }
+  isReader(publicKey: string): boolean { return this.#kernels.observationHistoryMissing.size === 0 && this.#roster.isReader(publicKey) }
+  isWriter(publicKey: string): boolean { return this.#kernels.observationHistoryMissing.size === 0 && this.#roster.isWriter(publicKey) }
+  isAdministrator(publicKey: string): boolean { return this.#kernels.observationHistoryMissing.size === 0 && this.#roster.isAdministrator(publicKey) }
 
   /** Query any standard or custom capability (including `scope:<name>`) against the log's `$admission` reducer. */
   async can(capability: string, actor = this.identity.publicKey): Promise<boolean> {
+    if (this.#kernels.observationHistoryMissing.size > 0) return false
     const res = await this.#kernel.query('$admission', { kind: 'can', capability, actor }).catch(() => null)
     return res === true
   }
@@ -954,6 +978,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * Whether any envelope key group's latest epoch still holds a removed member, or reached its
    * `policy.maxOpsPerEpoch`. Top-level counts describe the default group; `groups` covers every group.
    */
+  recordKeyExposures(): Promise<void> { return this.#keyGroups.recordKnownExposures() }
+
   keysNeedsRotation(): ReturnType<KeyGroups['keysNeedsRotation']> { return this.#keyGroups.keysNeedsRotation() }
 
   /** Update one envelope key group's policy (`minSuite`, padding, author hiding, `rotateOnRemove`, `maxOpsPerEpoch`) and/or distribution. */
@@ -1194,6 +1220,14 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (!entry.key.startsWith(prefix)) return false
     const rest = entry.key.slice(prefix.length)
     if (this.#keyGroups.isKeyEntry(rest)) return this.#keyGroups.hydrate(rest, entry.value)
+    if (rest === 'observation-history') {
+      const ids = decodeRecord<unknown>(entry.value)
+      if (Array.isArray(ids) && ids.every(id => typeof id === 'string' && /^[0-9a-f]{64}$/u.test(id))) {
+        for (const id of ids) this.#kernels.observationHistoryMissing.add(id as string)
+        this.#observationHistoryKey = JSON.stringify([...this.#kernels.observationHistoryMissing].sort())
+      }
+      return false
+    }
     if (rest === 'materialized-cache') { await this.#snapshots.hydrateLocalCache(entry.value); return false }
     if (rest === PENDING_SNAPSHOT_KEY) { this.#snapshots.restagePendingBundle(entry.value); return false }
     if (rest === PENDING_CONTROL_SNAPSHOT_KEY) { this.#controlSnapshots.restagePendingBundle(entry.value); return false }
@@ -1208,6 +1242,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   /** A topic's state; a key-group topic also answers to its plain name (`topic-names.ts`). */
   topic(name: string): JsonValue | null {
+    if (this.#kernels.observationHistoryMissing.size > 0) return null
     return this.#kernel.topic(resolveTopicName(this.#kernel, name))
   }
 
@@ -1310,8 +1345,13 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * long call never blocks queries (docs/KERNEL_WORKER.md).
    */
   async #settleForRead(): Promise<void> {
+    this.#assertObservationHistory()
     const host = this.#reducerHost
-    if (host?.callRunningFor === undefined || (this.#materializePromise === null && !this.#materializeDirty)) return this.#flushPendingMaterialization()
+    if (host?.callRunningFor === undefined || (this.#materializePromise === null && !this.#materializeDirty)) {
+      await this.#flushPendingMaterialization()
+      this.#assertObservationHistory()
+      return
+    }
     let timer: ReturnType<typeof setTimeout> | undefined
     const long = new Promise<void>(resolve => {
       const check = (): void => {
@@ -1323,6 +1363,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     })
     try {
       await Promise.race([this.#flushPendingMaterialization(), long])
+      this.#assertObservationHistory()
     } finally {
       clearTimeout(timer)
     }
@@ -1364,6 +1405,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   /** Persist the sealed local cache, then pack the envelopes it folded. */
   async #persistLocal(): Promise<void> {
+    if (this.#kernels.observationHistoryMissing.size > 0) return
     // Packed ops a rewind put back into the suffix are stored individually again first, so the
     // cache persisted next finds every suffix op under its own key on the next open.
     await this.#facts.storeUnpacked()
@@ -1917,6 +1959,23 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     void settling.catch(() => undefined).finally(() => { if (this.#settling === settling) this.#settling = null })
   }
 
+  #observationHistoryKey = '[]'
+
+  async #refreshEvidenceContext(): Promise<void> {
+    await this.#kernels.refreshObservations(this.logId, this.#facts)
+    const missing = [...this.#kernels.observationHistoryMissing].sort()
+    const key = JSON.stringify(missing)
+    if (key !== this.#observationHistoryKey) {
+      await this.#store.put(`${this.#prefix}/observation-history`, encodeRecord(missing), { durability: 'strict' })
+      this.#observationHistoryKey = key
+    }
+    if (missing.length > 0) this.#roster.clear()
+  }
+
+  #assertObservationHistory(): void {
+    check(this.#kernels.observationHistoryMissing.size === 0, 'OBSERVATION_REPLAY_HISTORY_UNAVAILABLE')
+  }
+
   async #rematerialize(): Promise<void> {
     return perfTimeAsync('session.rematerialize', () => this.#rematerializeNow())
   }
@@ -1930,6 +1989,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const factCountAtStart = this.#facts.publicOpCount + this.#facts.envelopeCount
 
     try {
+      await this.#refreshEvidenceContext()
+      if (this.#kernels.observationHistoryMissing.size > 0) {
+        this.#materializationError = 'OBSERVATION_REPLAY_HISTORY_UNAVAILABLE'
+        this.#lastLocalRevision = toMaterializedRevision(this.#kernel.revision('local'), this.#basis())
+        this.#lastFinalRevision = null
+        this.#emitChange({ kind: 'dependency', revision: this.#lastLocalRevision, revisedOpIds: [] })
+        this.#emitStatus()
+        return
+      }
       await this.#controlSnapshots.restorePending()
       const { control, all: heldInputs, rewrapped } = await this.#kernels.admitHistory({
         logId: this.logId,
@@ -2053,7 +2121,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
       const finalKernel = await this.#whileMaterializing(() => this.#kernels.materializeFinal(allByOpId.values(), decision))
       this.#lastFinalRevision = finalKernel === null ? null : toMaterializedRevision(finalKernel.revision('final'), this.#basis())
-      if (this.#cachedSignalPolicy !== null && this.#cachedSignalPolicy.stateRoot !== this.#lastLocalRevision.stateRoot) {
+      if (this.#cachedSignalPolicy !== null && this.#cachedSignalPolicy.stateRoot !== this.#lastLocalRevision.digest) {
         this.#cachedSignalPolicy = null
       }
       this.#materializationError = null
@@ -2091,6 +2159,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       this.#maybeSettleSnapshot()
       this.#maybeSettleControl()
       this.#maybeAuditVerifications()
+      this.observations.maintain(this.#kernel.observationContext)
     } catch (error) {
       this.#materializationError = error instanceof Error ? error.message : String(error)
       this.#emitStatus()
@@ -2099,7 +2168,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   async #resolveSignalPolicy(author: string): Promise<{ readonly rules: readonly AuthorSignalRule[] }> {
-    const stateRoot = this.#lastLocalRevision.stateRoot
+    if (this.#kernels.observationHistoryMissing.size > 0) return { rules: [] }
+    const stateRoot = this.#lastLocalRevision.digest
     if (this.#cachedSignalPolicy === null || this.#cachedSignalPolicy.stateRoot !== stateRoot) {
       this.#cachedSignalPolicy = { stateRoot, byAuthor: new Map() }
     }
@@ -2171,7 +2241,19 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   async submit(input: ApplicationSubmission): Promise<ApplicationOperation> {
+    this.#assertObservationHistory()
     input = this.#resolveUpdates(input)
+    const encrypted=this.genesis.privateLog && (input.visibility==='encrypted' || (input.visibility===undefined && input.updates.some(u=>!isControlTopic(u.topic))))
+    if (encrypted && this.#facts.evidenceList().some(e=>e.kind==='key-exposure')) {
+      const debt=await this.#keyGroups.keysNeedsRotation()
+      const groups=new Set(input.historyInclusion ? [input.keyGroup ?? DEFAULT_KEY_GROUP] : input.updates.map(u=>this.#keyGroups.topicGroup(u.topic)))
+      for(const group of debt.staleGroups) {
+        if(!groups.has(group) || !this.#keyGroups.keysPolicy(group).rotateOnRemove)continue
+        check(this.isAdministrator(this.device.identity.publicKey),'KEY_ROTATION_REQUIRED')
+        const repair=await this.#keyGroups.rotateEpoch({group})
+        check((await repair.operation.materialized()).outcome==='accepted','KEY_ROTATION_REQUIRED')
+      }
+    }
     const op = await this.#writeLane(async () => {
       check(!this.#blindHostMode, 'SESSION_BLIND_HOST_CANNOT_AUTHOR')
       const authored = await this.#author.author(input)
@@ -2191,6 +2273,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    */
   async simulate(input: ApplicationSubmission): Promise<SimulationResult> {
     await this.#flushPendingMaterialization()
+    this.#assertObservationHistory()
     const res = await this.#kernel.simulate(await this.#author.simulationInput(this.#resolveUpdates(input)))
     return {
       ok: res.ok,
@@ -2308,6 +2391,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     readonly value: JsonValue
   }> {
     await this.#flushPendingMaterialization()
+    this.#assertObservationHistory()
     let res: Awaited<ReturnType<TopicKernel['queryAt']>>
     try {
       res = await this.#kernel.queryAt(topic, input, target)
@@ -2342,6 +2426,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    */
   async forkSql(topic: string): Promise<SqlBranch> {
     await this.#flushPendingMaterialization()
+    this.#assertObservationHistory()
     const topicState = this.#kernel.topic(topic) as { readonly dbRoot?: unknown } | null
     const baseRoot = topicState !== null && typeof topicState === 'object' && typeof topicState.dbRoot === 'string'
       ? topicState.dbRoot
@@ -2374,6 +2459,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * kernel commits a pass atomically, and `onChange` reports the revision that follows.
    */
   async readView(options: { readonly view?: 'local' | 'final'; readonly settled?: boolean } = {}): Promise<ApplicationReadView> {
+    this.#assertObservationHistory()
     if (options.settled !== false) await this.#settleForRead()
     const viewKind = options.view ?? 'local'
     this.#finalityGuard(viewKind)
@@ -2481,11 +2567,29 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     readonly writer?: boolean
     readonly administrator?: boolean
     readonly publisher?: boolean
+    readonly observation?: MemberRecord['observation']
     readonly attestation?: { readonly payload: JsonValue; readonly signature: string }
+    /** Admission is governed by the target's pinned source policy and verified scoped grant. */
+    readonly observed?: {readonly source:string;readonly generation:string}
     /** Override the default group's `history` policy for this admission. */
     readonly history?: 'visible' | 'from-join'
   } & OpOptions): Promise<ApplicationOperation> {
-    const updates: TopicUpdate[] = [memberUpdate(options)]
+    if (options.observation !== undefined && this.genesis.privateLog) {
+      await this.recordKeyExposures()
+      let groups = this.topic('$keys') as { groups?: Record<string, { currentEpoch: number; epochs: Record<string, { mailboxVerifyKey?: string }> }> } | null
+      if ((groups?.groups?.default?.currentEpoch ?? -1) < 0) {
+        const initial = await this.rotateEpoch()
+        check((await initial.operation.materialized()).outcome === 'accepted', 'OBSERVATION_KEY_MIGRATION_REQUIRED')
+        groups = this.topic('$keys') as typeof groups
+      }
+      for (const [group, state] of Object.entries(groups?.groups ?? {})) {
+        if (state.currentEpoch >= 0 && !state.epochs[String(state.currentEpoch)]?.mailboxVerifyKey) {
+          const repair = await this.rotateEpoch({ group })
+          check((await repair.operation.materialized()).outcome === 'accepted', 'OBSERVATION_KEY_MIGRATION_REQUIRED')
+        }
+      }
+    }
+    const updates: TopicUpdate[] = [options.observed === undefined ? memberUpdate(options) : {topic:'$admission',input:{action:'admitObserved',...options.observed,member:{publicKey:options.publicKey,wrapKey:options.wrapKey ?? null,...(options.pqWrapKey ? {pqWrapKey:options.pqWrapKey} : {})}}}]
     const unlinkedGroups: string[] = []
     if (this.genesis.privateLog && (options.reader ?? true) && (options.wrapKey || options.pqWrapKey)) {
       const effectiveDefaultHistory = options.history ?? this.#keyGroups.keysPolicy().history ?? 'visible'
@@ -2497,7 +2601,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       updates.push(...defaultUpdates)
       if (effectiveDefaultHistory === 'from-join' && defaultUpdates.length > 0) unlinkedGroups.push(DEFAULT_KEY_GROUP)
       // Every held key group whose member policy selects the newcomer (`group-policy.ts`).
-      const policyGrants = await this.#keyGroups.policyGrantUpdates(policyMemberOf(options))
+      const sourcePolicy=options.observed === undefined ? undefined : (this.topic('$admission') as {admission?:{observationSources?:Record<string,{accountId?:string}>}} | null)?.admission?.observationSources?.[options.observed.source]
+      const policyGrants = await this.#keyGroups.policyGrantUpdates({...policyMemberOf(options),...(sourcePolicy?.accountId ? {accountId:sourcePolicy.accountId} : {})})
       updates.push(...policyGrants.updates)
       unlinkedGroups.push(...policyGrants.unlinkedGroups)
     }
@@ -2510,6 +2615,13 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return op
   }
 
+  #requiresMaintainedHistory(): boolean {
+    if (this.#kernel.observationContext?.refs.length || this.#kernel.keyExposures.length) return true
+    const admission = this.#kernel.topic('$admission') as { admission?: { observationSources?: Record<string, unknown> } } | null
+    const observations = this.#kernel.topic('$observations') as Record<string, unknown> | null
+    return Object.keys(admission?.admission?.observationSources ?? {}).length > 0 || Object.keys(observations ?? {}).length > 0
+  }
+
   /**
    * Compact held public operations already covered by this replica's pinned checkpoint frontier
    * (and folded into the kernel's frontier), freeing durable storage behind verified checkpoints.
@@ -2517,6 +2629,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   compactControlOps(): Promise<number> {
     return this.#serial(async () => {
       const pf = this.#admission.pinnedFrontier
+      if (this.#requiresMaintainedHistory()) return 0
       if (pf === null) return 0
       const kernel = this.#kernels.control ?? this.#kernel
       // Only ops the PERSISTED frontier covers: a frontier that exists only in memory would be
@@ -2542,6 +2655,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return this.#serial(async () => {
       const decision = this.#admission.decision
       const closed = decision.closedThroughMs
+      if (this.#requiresMaintainedHistory()) return 0
       if (closed === null || this.genesis.privateLog || this.#snapshots.provisional || this.#snapshots.trusted) return 0
       // Only ops the adopted coverage names: sync then counts them as held once their bytes go.
       const covered = this.coveredFactIds('public')
@@ -2934,7 +3048,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   /** CAS hashes replay or TreeKEM key unsealing is blocked on (modules, reducer-read nodes, SQLite pages, key-tree DAG nodes). */
   missingCasDependencies(): string[] {
-    const out = new Set<string>([...this.#keyGroups.missingTreeHashes(), ...this.#kernels.branchMissingCas])
+    const out = new Set<string>([...this.#keyGroups.missingTreeHashes(), ...this.#kernels.branchMissingCas, ...this.#kernels.observationMissing])
     for (const kernel of this.#kernels.all()) {
       for (const dep of kernel.pendingDependencies) {
         const hash = dep.slice(dep.indexOf('/') + 1)
@@ -3047,6 +3161,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       await Promise.all([this.#snapshots.pendingBundleWrites, this.#controlSnapshots.pendingBundleWrites])
       this.#visibilityCleanup?.()
       this.#closed = true
+      this.observations.close()
       this.#lifetime.abort(new Error('SESSION_CLOSED'))
       this.#emitStatus()
       this.#kernels.dispose()

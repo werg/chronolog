@@ -242,6 +242,7 @@ export class WorkerApplicationSession {
 
   endpoints(): Promise<readonly (InlineApplicationEndpointBinding & { readonly state: 'active' | 'suspended' })[]> { return this.request('endpoints.list', []) }
   readonly groups: ForwardedOwnerNamespace<'groups'> = forwardedNamespace(this, 'groups')
+  readonly observations: ForwardedOwnerNamespace<'observations'> = forwardedNamespace(this, 'observations')
   readonly admission: ForwardedOwnerNamespace<'admission'> = forwardedNamespace(this, 'admission')
 
   readonly extensions = {

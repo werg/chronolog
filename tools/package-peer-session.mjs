@@ -184,6 +184,7 @@ const inputs = [...new Set([
   'package.json', 'pnpm-lock.yaml', 'tsconfig.base.json',
   'packages/peer-session/package.json', 'packages/peer-session/README.md',
   'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
+  'packages/materializer/assets/device-registry-verifier.wasm', 'packages/materializer/assets/device-registry-verifier-metered.wasm',
   'tools/package-peer-session.mjs', 'tools/lib/npm-cli.mjs',
 ])].sort();
 
@@ -202,6 +203,7 @@ for (const [path, content] of declaration.files) files.set(path, content);
 for (const name of Object.keys(entries)) files.set(`${name}.d.ts`, `export * from './types/packages/peer-session/src/${name}.js';\n`);
 files.set('wasm/sqlite-cas.wasm', sqliteWasmBytes);
 files.set('wasm/manifest.json', sqliteManifestBytes);
+for (const name of ['device-registry-verifier.wasm', 'device-registry-verifier-metered.wasm']) files.set('wasm/' + name, await readFile(join(root,'packages/materializer/assets',name)));
 files.set('README.md', await readFile(join(root, 'packages/peer-session/README.md')));
 
 const exportsMap = {
@@ -210,6 +212,8 @@ const exportsMap = {
     { types: `./${name}.d.ts`, import: `./${name}.mjs` },
   ])),
   './sqlite-cas.wasm': './wasm/sqlite-cas.wasm',
+  './device-registry-verifier.wasm': './wasm/device-registry-verifier.wasm',
+  './device-registry-verifier-metered.wasm': './wasm/device-registry-verifier-metered.wasm',
   './sqlite-cas-manifest.json': './wasm/manifest.json',
 };
 

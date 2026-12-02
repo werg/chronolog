@@ -13,6 +13,7 @@ import { createTlaTsDerivationRunner, loadPinnedTlaTsDescriptor, runTlaCheck } f
 
 const SPECS = [
   'SnapshotTrust',
+  'StrictReplayAncestry',
   'PartitionParity',
   'KeyGroupsAndRewrap',
   'BranchingAndInclusion',

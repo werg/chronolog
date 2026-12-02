@@ -34,6 +34,7 @@ import {
 } from '@chronolog/authority'
 import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, putCoverage, readCheckpointCoverage, readCoverageIds, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
 import { DEFAULT_KEY_GROUP, selfIdentifiedGroupOf, type ComputationResult, type SignedClaim } from '@chronolog/protocol'
+import { snapshotIndependentEvidence, snapshotRequiresReplayHistory } from './snapshot-evidence.js'
 import type { DerivationTrust } from './derivation-trust.js'
 import { decodeCasNode, parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { standardModuleHashes } from './standard-modules.js'
@@ -95,6 +96,8 @@ export interface SessionSnapshotsOptions {
   /** Optional zero-overhead trace hook emitting structured snapshot-trust transitions for TLA+ validation. */
   readonly onTrace?: (event: SnapshotTraceEvent) => void
   readonly facts: FactStore
+  /** Refresh independently verified context after importing snapshot evidence. */
+  readonly refreshEvidenceContext?: () => Promise<void>
   readonly content: SessionContent
   readonly kernel: () => TopicKernel
   readonly replayCheckpoint: ReplayCheckpointCompiler
@@ -474,6 +477,12 @@ export class SessionSnapshots {
     if (opened === null || opened.header.scope !== 'state' || opened.cache.blindHostMode !== this.#o.blindHostMode) return null
     // A plaintext private-log bundle is only ever this device's own local cache.
     if (this.#o.privateLog && opened.header.sealing === 'plain' && opened.header.sealer !== this.#o.identity.publicKey) return null
+    const evidence = snapshotIndependentEvidence(opened.cache)
+    if (evidence.length > 0) {
+      await this.#o.cas.putManyVerified(opened.casNodes.filter(node => node.partition === 'public'))
+      await this.#o.facts.ingest({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [], evidence }, undefined, () => false)
+      await this.#o.refreshEvidenceContext?.()
+    }
     return opened
   }
 
@@ -557,6 +566,7 @@ export class SessionSnapshots {
       return false
     }
     const opIds = [...cache.frontierOpIds, ...cache.orderOpIds]
+    if (snapshotRequiresReplayHistory(cache) && opIds.some(id => !this.#o.facts.holdsOp(id))) return false
     const excluded = this.#excludedFrontier
     // A bundle without the frontier ops a newer checkpoint excludes replaces a frontier that
     // still has them, whatever its size; one that still covers any of them never does.
@@ -756,7 +766,8 @@ export class SessionSnapshots {
       this.#pendingCache = null
       this.#pendingArchive = null
       await this.#o.upgradeKernelForSqlite(cached.topics.$reducers)
-      if (await this.#o.kernel().restoreMaterializedCache(cached, eligible, archive ?? undefined)) {
+      if ((!snapshotRequiresReplayHistory(cached) || [...cached.frontierOpIds, ...cached.orderOpIds].every(id => this.#o.facts.holdsOp(id))) &&
+          await this.#o.kernel().restoreMaterializedCache(cached, eligible, archive ?? undefined)) {
         this.#cacheHits++
         // A snapshot-booted replica regains its state base from fold checkpoint 0.
         const pendingBase = this.#pendingStateBase
@@ -890,7 +901,7 @@ export class SessionSnapshots {
         partitions: kernel.partitionRoots(),
         ops: this.#opsCoverage.coverage(opIds),
         envelopes: this.#envelopesCoverage.coverage(this.#o.facts.envelopeDigestsOf(opIds)),
-        evidence: [],
+        evidence: snapshotIndependentEvidence(cache),
         replayBase: this.checkpointBase?.computation ?? null,
         sealer: this.#o.identity,
       })
@@ -975,7 +986,7 @@ export class SessionSnapshots {
       const roots = new Set(attested.roots)
       for (const root of Object.values(attested.cache.executionState)) roots.add(parseCasRef(root))
       this.#replayBase = { computation: attested.derivation, verification: 'admitted' }
-      return { cache: attested.cache, roots, partitions: attested.partitions, evidence: attested.evidence, derivation: attested.derivation }
+      return { cache: attested.cache, roots, partitions: attested.partitions, evidence: [...snapshotIndependentEvidence(attested.cache), ...attested.evidence], derivation: attested.derivation }
     }
     if (includeDerivation) {
       const base = this.checkpointBase, stateBase = this.checkpointStateBase
@@ -991,11 +1002,11 @@ export class SessionSnapshots {
       this.#stateBase = null
       const roots = new Set([parseCasRef(checkpoint.derivation.drvRef), parseCasRef(checkpoint.derivation.outputRef)])
       for (const root of Object.values(cache.executionState)) roots.add(parseCasRef(root))
-      return { cache, roots, partitions: kernel.partitionRoots(), evidence: [], derivation: checkpoint.derivation }
+      return { cache, roots, partitions: kernel.partitionRoots(), evidence: snapshotIndependentEvidence(cache), derivation: checkpoint.derivation }
     }
     await kernel.commitExecutionState()
     const cache = kernel.exportMaterializedCache({ suffix: false })
-    return { cache, roots: kernel.exportRoots(), partitions: kernel.partitionRoots(), evidence: [], derivation: null }
+    return { cache, roots: kernel.exportRoots(), partitions: kernel.partitionRoots(), evidence: snapshotIndependentEvidence(cache), derivation: null }
   }
 
   /** CAS roots of the last few exported states, by state root (their reachable sets once computed). */

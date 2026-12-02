@@ -31,6 +31,7 @@
 import type { AdmissionEvidence, SigningIdentity } from '@chronolog/authority'
 import { combineHistoryDigests, computePartitionRoots, computeStateRoot, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel, type ReplayStateBase } from '@chronolog/materializer'
 import { isControlTopic, type ComputationResult, type SignedClaim } from '@chronolog/protocol'
+import { snapshotIndependentEvidence, snapshotRequiresReplayHistory } from './snapshot-evidence.js'
 import type { DerivationTrust } from './derivation-trust.js'
 import { parseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { StoredSnapshotBundle } from './snapshot-bundle-store.js'
@@ -42,6 +43,8 @@ import { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage } from './sn
 
 export interface ControlSnapshotsOptions {
   readonly logId: string
+  readonly importEvidence?: (evidence: readonly AdmissionEvidence[]) => Promise<void>
+  readonly holdsOperation?: (id: string) => boolean
   readonly identity: SigningIdentity
   readonly cas: ContentAddressedStore
   readonly store: BytesStore
@@ -234,7 +237,7 @@ export class ControlSnapshots {
       casNodes: [],
       partitions: control.partitionRoots(),
       envelopes: snapshotCoverage([]),
-      evidence: [],
+      evidence: snapshotIndependentEvidence(cache),
       sealer: this.#o.identity,
     })
     await this.#o.store.put(this.#o.cacheKey, bytes, { durability: 'relaxed' })
@@ -252,12 +255,14 @@ export class ControlSnapshots {
 
   /** Restore the control kernel from this device's own persisted control frontier (on open). */
   async hydrateOwn(bytes: Uint8Array): Promise<void> {
-    const control = this.#o.kernels.control
+    let control = this.#o.kernels.control
     if (control === null || bytes.length === 0) return
     if (control.frontierOrderLength > 0 || control.materializedOutcomes.length > 0) return
     const opened = await openSnapshotBundle(bytes, this.#o.logId, true, () => undefined, { ownStore: true })
     if (opened === null || opened.header.scope !== 'control' || opened.header.sealer !== this.#o.identity.publicKey) return
-    if (!await control.restoreSnapshotFrontier(opened.cache)) return
+    await this.#importEvidence(opened)
+    control = this.#o.kernels.control
+    if (control === null || !this.#historyHeld(opened.cache) || !await control.restoreSnapshotFrontier(opened.cache)) return
     // This device's own sealed control state: a checkpoint base without its history.
     this.#acceptState(control, 'admitted')
     this.#persistedCover = new Set(opened.cache.frontierOpIds)
@@ -273,7 +278,7 @@ export class ControlSnapshots {
    */
   async adoptVerifiedState(cache: KernelMaterializedCache, publicRoots: { readonly stateRoot: string | null; readonly historyDigest: string | null } | undefined): Promise<boolean> {
     const control = this.#o.kernels.control
-    if (control === null || this.#provisional !== null || this.#trusted !== null) return false
+    if (control === null || this.#provisional !== null || this.#trusted !== null || !this.#historyHeld(cache)) return false
     const topics = Object.fromEntries(Object.entries(cache.topics).filter(([t]) => isControlTopic(t)))
     const executionState = cache.executionState.public === undefined ? {} : { public: cache.executionState.public }
     const historyDigests = cache.historyDigests.public === undefined ? {} : { public: cache.historyDigests.public }
@@ -297,6 +302,8 @@ export class ControlSnapshots {
       orderOpIds: [],
       outcomes: [],
       retainedRoots: [],
+      ...(cache.observationEvidence === undefined ? {} : { observationEvidence: cache.observationEvidence }),
+      ...(cache.keyExposures === undefined ? {} : { keyExposures: cache.keyExposures }),
     })
     if (!restored) { next.dispose(); return false }
     this.#o.kernels.replaceControl(next)
@@ -363,7 +370,7 @@ export class ControlSnapshots {
       casNodes,
       partitions: control.partitionRoots(),
       envelopes: snapshotCoverage([]),
-      evidence: [],
+      evidence: snapshotIndependentEvidence(cache),
       sealer: this.#o.identity,
     })
   }
@@ -375,13 +382,20 @@ export class ControlSnapshots {
    */
   async adopt(bytes: Uint8Array): Promise<boolean> {
     const kernels = this.#o.kernels
-    const control = kernels.control
+    let control = kernels.control
     if (control === null) return false
     const opened = await openSnapshotBundle(bytes, this.#o.logId, true, () => undefined)
     if (opened === null || opened.header.scope !== 'control') return false
+    await this.#importEvidence(opened)
+    control = kernels.control
+    if (control === null || !this.#historyHeld(opened.cache)) return false
     const { header, cache } = opened
     if (this.#rejectedBundles.has(rejectionKey(header.sealer, cache.stateRoot, cache.historyDigest))) return false
     // Trust from this replica's own verified control state (genesis on a never-opened device).
+    if (snapshotRequiresReplayHistory(cache)) {
+      const replay = await control.materialize([...this.#o.inputs().values()])
+      if (replay.pendingDependencies.length > 0 || replay.stuck !== undefined) return false
+    }
     const ownMode = await trustMode(control)
     if (ownMode === 'none') return false
     const sealedHere = header.sealer === this.#o.identity.publicKey
@@ -427,6 +441,17 @@ export class ControlSnapshots {
     this.#storedBundle.save(sealedHere ? null : bytes)
     this.#adopted++
     return true
+  }
+
+  #historyHeld(cache: KernelMaterializedCache): boolean {
+    return !snapshotRequiresReplayHistory(cache) || [...cache.frontierOpIds, ...cache.orderOpIds].every(id => this.#o.holdsOperation?.(id) === true)
+  }
+
+  async #importEvidence(opened: NonNullable<Awaited<ReturnType<typeof openSnapshotBundle>>>): Promise<void> {
+    const evidence = snapshotIndependentEvidence(opened.cache)
+    if (evidence.length === 0) return
+    await this.#o.cas.putManyVerified(opened.casNodes.filter(node => node.partition === 'public'))
+    await this.#o.importEvidence?.(evidence)
   }
 
   /**

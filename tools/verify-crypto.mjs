@@ -20,7 +20,7 @@ const tamarinModels = [
   'treekem_epochs.spthy',
   'branch_scope_isolation.spthy',
 ]
-const proverifModels = ['anonymous_envelopes.pv']
+const proverifModels = ['anonymous_envelopes.pv', 'key_exposure.pv']
 
 let ran = 0
 if (hasBin('tamarin-prover')) {

@@ -34,6 +34,8 @@ export type {
   CheckpointBootstrapSnapshot,
 } from './session.js'
 export type * from './session-types.js'
+export type { SessionObservations, ObservationPacket } from './observations.js'
+export type { ObservationCertificate, ObservationProjection, VerifiedObservation } from '@chronolog/materializer'
 export type { SnapshotDelta, SnapshotRejection, SnapshotTraceEvent, SnapshotTrustMode } from './snapshot.js'
 export type { KeyGroupTraceEvent, GroupVisibility, VisibleMember } from './key-groups.js'
 export { resolveTopicName, plainTopicName, groupsBindingName } from './topic-names.js'
@@ -245,3 +247,5 @@ export async function queryFederatedSql(
 ): ReturnType<typeof QueryFederatedSqlFn> {
   return (await import('./sql-extensions.js')).queryFederatedSql(...args)
 }
+
+export { followObservation } from './sharing.js'

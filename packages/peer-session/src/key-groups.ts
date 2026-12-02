@@ -58,7 +58,8 @@ import {
   type TopicUpdate,
 } from '@chronolog/protocol'
 import { check } from '@chronolog/authority'
-import type { TopicKernel } from '@chronolog/materializer'
+import { signKeyExposure, type TopicKernel } from '@chronolog/materializer'
+import type { AdmissionEvidence } from '@chronolog/authority'
 import type { ApplicationDevice } from './device.js'
 import { hpkeOpenEpochKey, hpkeSealEpochKey, type EpochKeyBox, type KeysPolicy } from './genesis.js'
 import { DEFAULT_KEY_GROUP, KEYS_REGISTRY, KeyStore, keyGroupSlot, TREE_SEED_GROUP } from './key-store.js'
@@ -100,6 +101,16 @@ function groupBoxAad(logId: string, registry: string, group: string, epoch: numb
 }
 
 const HASH = /^[0-9a-f]{64}$/u
+const mailboxKeys=new Map<string,string>()
+function mailboxVerifyKey(key:Uint8Array):string {
+  const commitment=epochKeyCommitment(key),known=mailboxKeys.get(commitment)
+  if(known!==undefined)return known
+  const pair=deriveEpochMailboxKeyPair(key),value=bytesToHex(pair.publicKey)
+  pair.seed.fill(0)
+  if(mailboxKeys.size>=1024)mailboxKeys.clear()
+  mailboxKeys.set(commitment,value)
+  return value
+}
 
 /** Retained row keys never become candidates for authoring or decrypting child envelopes. */
 function sealedKeySlot(logId: string, registry: string, group: string): string {
@@ -221,6 +232,8 @@ export class KeyGroups {
   async installEpochKey(epoch: number, key: Uint8Array, group: string = DEFAULT_KEY_GROUP, registry: string = KEYS_REGISTRY): Promise<void> {
     check(Number.isSafeInteger(epoch) && epoch >= 0 && key instanceof Uint8Array && key.length === 32, 'EPOCH_KEY_INVALID')
     check(typeof group === 'string' && group.length > 0, 'GROUP_ID_INVALID')
+    const entry=this.keyGroupState(group,registry)?.epochs?.[String(epoch)]
+    if (entry?.mailboxVerifyKey && epochKeyCommitment(key)===entry.keyCommitment) check(mailboxVerifyKey(key)===entry.mailboxVerifyKey,'EPOCH_MAILBOX_KEY_MISMATCH')
     await this.#keys.install(keyGroupSlot(group, registry), epoch, key)
     this.#emitTrace({ action: 'install-key', group, epoch })
   }
@@ -315,7 +328,9 @@ export class KeyGroups {
    * the log, the first installed candidate). A losing concurrent rotation's key is never selected.
    */
   groupKey(group: string, epoch: number, kernel?: TopicKernel, registry: string = KEYS_REGISTRY): Uint8Array | undefined {
-    return this.#keys.get(keyGroupSlot(group, registry), epoch, this.#onLogCommitment(group, epoch, kernel, registry))
+    const entry=this.keyGroupState(group,registry,kernel)?.epochs?.[String(epoch)]
+    const key=this.#keys.get(keyGroupSlot(group, registry), epoch, this.#onLogCommitment(group, epoch, kernel, registry))
+    return key!==undefined && entry?.mailboxVerifyKey && mailboxVerifyKey(key)!==entry.mailboxVerifyKey ? undefined : key
   }
 
   /**
@@ -626,13 +641,13 @@ export class KeyGroups {
   }
 
   /** Open one HPKE lockbox for `(slot, epoch)` and install it if it matches `commitment`. */
-  async #openLockbox(slot: string, scope: string, epoch: number, commitment: string, box: EpochKeyBox): Promise<boolean> {
+  async #openLockbox(slot: string, scope: string, epoch: number, commitment: string, box: EpochKeyBox, verifyKey?:string): Promise<boolean> {
     // A replaced lockbox (wrap-key rotation) is a new attempt; a failed one is never retried.
     const attempt = `${scope}:${commitment}:${box.suite}:${box.encapsulatedKey.slice(0, 64)}`
     if (this.#keys.isFailed(slot, epoch, attempt)) return false
     try {
       const plainKey = await this.openBox(box, scope, epoch)
-      if (epochKeyCommitment(plainKey) !== commitment) { this.#keys.markFailed(slot, epoch, attempt); return false }
+      if (epochKeyCommitment(plainKey) !== commitment || (verifyKey!==undefined && mailboxVerifyKey(plainKey)!==verifyKey)) { plainKey.fill(0); this.#keys.markFailed(slot, epoch, attempt); return false }
       await this.#keys.install(slot, epoch, plainKey, commitment)
       return true
     } catch {
@@ -671,12 +686,13 @@ export class KeyGroups {
               }),
               cachedNodeSeeds: this.#keys.view(TREE_SEED_GROUP, 0),
             })
-            if (opened.ok && epochKeyCommitment(opened.epochKey) === commitment) {
+            if (opened.ok && epochKeyCommitment(opened.epochKey) === commitment && (!entry.mailboxVerifyKey || mailboxVerifyKey(opened.epochKey)===entry.mailboxVerifyKey)) {
               await this.#keys.install(slot, entry.epoch, opened.epochKey, commitment)
               await this.#storeTreeNodeSeeds(opened.derivedSeeds)
               unlockedAny = true
               continue
             }
+            if (opened.ok) opened.epochKey.fill(0)
             if (!opened.ok && opened.missingHashes.length > 0) {
               for (const missing of opened.missingHashes) this.#missingTreeCasHashes.add(missing)
             } else {
@@ -690,7 +706,7 @@ export class KeyGroups {
       }
       const box = await this.#epochBox(entry, this.#self)
       if (box === undefined) continue
-      if (await this.#openLockbox(slot, scope, entry.epoch, commitment, box)) unlockedAny = true
+      if (await this.#openLockbox(slot, scope, entry.epoch, commitment, box, entry.mailboxVerifyKey)) unlockedAny = true
     }
     if (await this.#walkChain(slot, group, registry, state)) unlockedAny = true
     return unlockedAny
@@ -725,7 +741,7 @@ export class KeyGroups {
       const attempt = `chain:${entry.keyCommitment}:${entry.prev!.nonce}`
       if (this.#keys.isFailed(slot, prev.epoch, attempt)) continue
       const opened = await openEpochChainLink(key, entry.prev!, this.#chainContext(group, registry, entry, prev))
-      if (opened === null) { this.#keys.markFailed(slot, prev.epoch, attempt); continue }
+      if (opened === null || (prev.mailboxVerifyKey!==undefined && mailboxVerifyKey(opened)!==prev.mailboxVerifyKey)) { opened?.fill(0); this.#keys.markFailed(slot, prev.epoch, attempt); continue }
       await this.#keys.install(slot, prev.epoch, opened, prev.keyCommitment)
       opened.fill(0)
       derived = true
@@ -839,6 +855,36 @@ export class KeyGroups {
 
   // ---- grants & rotation ----
 
+  #trackExposures = false
+
+  /** Persist potential exposure before publishing any box/tree that can release this key. */
+  async #recordExposures(group: string, key: Uint8Array, members: Iterable<GroupMemberKeys>, force = false): Promise<void> {
+    const admission = this.#o.kernel().topic('$admission') as {admission?:{observationSources?:unknown};members?:Record<string,{observation?:unknown}>} | null
+    if (!force && !this.#trackExposures && admission?.admission?.observationSources === undefined &&
+        !Object.values(admission?.members ?? {}).some(member => member.observation !== undefined) &&
+        !this.#o.facts.evidenceList().some(evidence => evidence.kind === 'key-exposure')) return
+    for (const member of members) {
+      const recipient = {publicKey:member.publicKey,...(member.wrapKey ? {wrapKey:member.wrapKey}:{}),...(member.pqWrapKey ? {pqWrapKey:member.pqWrapKey}:{})}
+      await this.#o.facts.addEvidence(signKeyExposure(this.#o.logId,group,key,recipient) as unknown as AdmissionEvidence)
+    }
+    this.#o.facts.emit()
+  }
+
+  /** Migration preflight: retain exposure of every currently known envelope-group key holder. */
+  async recordKnownExposures(): Promise<void> {
+    this.#trackExposures = true
+    await this.#o.flush()
+    for (const [group,state] of Object.entries(this.keysState().groups)) {
+      for (const entry of Object.values(state.epochs)) {
+        const key=this.groupKey(group,entry.epoch)
+        if (key === undefined) continue
+        const recipients=[...new Set([...keyedMapKeys(entry.boxes),...(entry.activeMembers??[])])]
+        await this.#recordExposures(group,key,recipients.map(publicKey=>this.memberKeys([publicKey])[0]??{publicKey}),true)
+      }
+    }
+  }
+
+
   /**
    * The one box a member needs: the group's current epoch sealed to `member` (`{}` when it already
    * holds that epoch or this replica lacks its key). The chain reaches every older epoch from it.
@@ -853,6 +899,7 @@ export class KeyGroups {
     const key = this.groupKey(group, ep, undefined, registry)
     if (key === undefined) return {}
     check(HASH.test(entry.scopeLogId), 'GROUP_EPOCH_SCOPE_INVALID')
+    if (registry === KEYS_REGISTRY) await this.#recordExposures(group,key,[member])
     const box = await this.sealBoxForMember(member, key, this.#groupScope(group, registry, entry.scopeLogId), ep, undefined, this.#groupMinSuite(group, registry))
     return box === null ? {} : { [String(ep)]: box }
   }
@@ -934,7 +981,6 @@ export class KeyGroups {
           }
         : { action: 'rotateGroupEpoch', ...(group === DEFAULT_KEY_GROUP ? {} : { group }), scopeLogId: this.#o.logId, ...fields },
     })
-    const mailboxVerifyKey = (key: Uint8Array): string => bytesToHex(deriveEpochMailboxKeyPair(key).publicKey)
     const link = options.create === undefined && (options.link ?? this.#mayLink(state, policy.history ?? 'visible', recipients.keys()))
 
     if (mode === 'tree' && options.newEpochKey === undefined && recipients.size > 0) {
@@ -961,6 +1007,7 @@ export class KeyGroups {
         previousTree,
         ...(requestedSuite === undefined ? {} : { suite: requestedSuite }),
       })
+      await this.#recordExposures(group,built.epochKey,recipients.values())
       const treeHash = await writeKeyTreeToCas(built.payload, (bytes, links) => this.#o.cas.put(bytes, links, 'public'))
       const treeRef = casRef(treeHash)
       await this.installEpochKey(nextEpoch, built.epochKey, group)
@@ -984,6 +1031,7 @@ export class KeyGroups {
     await this.installEpochKey(nextEpoch, key, group)
     const flatRequestedSuite: KeyBoxSuite | undefined =
       options.suite === KEY_BOX_SUITE_XWING || options.suite === KEY_BOX_SUITE_X25519 ? options.suite : undefined
+    await this.#recordExposures(group,key,recipients.values())
     const boxes: Record<string, EpochKeyBox> = {}
     let boxCount = 0
     let allPq = true

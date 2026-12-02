@@ -1,0 +1,175 @@
+import { signKeyExposure } from '@chronolog/materializer'
+import type { AdmissionEvidence } from '@chronolog/authority'
+import { afterEach, describe, expect, it } from 'vitest'
+import { decodeSignedOperation, verifySignedOperation } from '@chronolog/protocol'
+import { MemoryBytesStore } from '@chronolog/records'
+import { createLogGenesis } from './genesis.js'
+import { openApplicationDevice } from './device.js'
+import { createApplicationSession } from './runtime.js'
+import { replayBlindHostControl } from './blind-host.js'
+import type { ApplicationSession } from './session.js'
+
+const sessions: ApplicationSession[] = []
+afterEach(async () => { for (const session of sessions.splice(0)) await session.close() })
+const registry = `export default {reduce(state,tx,ctx){if(!ctx.can('administrator'))return {ok:false,code:'admin'};return {ok:true,state:tx.payload}}};`
+const dependent = `export default {
+  reduce(state,tx,ctx){const o=ctx.query('$observations',{name:'device'});if(!o?.enabled||o.status!=='verified'||o.result?.value!==true)return {ok:false,code:'device_inactive'};return {ok:true,state:tx.payload}},
+  query(state){return state}
+};`
+
+async function open(privateLog: boolean, source = false) {
+  const store = new MemoryBytesStore()
+  const device = await openApplicationDevice({store,create:true})
+  const created = await createLogGenesis({privateLog,
+    creator:{publicKey:device.identity.publicKey,wrapKey:device.wrapKey.publicKey,reader:true,writer:true,administrator:true},
+    imports: source ? {registry} : {dependent,writable:`export default {reduce(state,tx,ctx){return ctx.can('writer')?{ok:true,state:tx.payload}:{ok:false,code:'writer_required'}},query(state){return state}}`},
+    topics: source ? {$registry:{module:'registry',initialState:{active:false}}} : {app:{module:'dependent',initialState:null},other:{module:'writable',initialState:null}},
+  })
+  const session = await createApplicationSession({device,genesis:created.genesisBytes,casNodes:created.casNodes,
+    ...(created.epoch0Key == null ? {} : {epochKeys:new Map([[0,created.epoch0Key]])}),
+  })
+  sessions.push(session)
+  return {session,device,created}
+}
+
+describe('session sharing', () => {
+  it.each([false,true])('syncs maintained evidence and replays after removal (private target: %s)', async privateLog => {
+    const source = await open(false,true), target = await open(privateLog)
+    const projection = {kind:'json-path' as const,topic:'$registry',path:['active']}
+    await source.session.submit({visibility:'public',awaitMaterialized:true,authorTimestampMs:10n,updates:[{topic:'$registry',input:{active:true}}]})
+    const connection = await target.session.observations.connect({name:'device',source:source.session.logId,projection})
+    expect((await connection.materialized()).outcome).toBe('accepted')
+    await target.session.observations.receive(await source.session.observations.export(projection))
+    expect(await target.session.observations.get('device')).toMatchObject({status:'verified',result:{present:true,value:true}})
+    const op = await target.session.submit({visibility:privateLog?'encrypted':'public',awaitMaterialized:true,updates:[{topic:'app',input:'provisional'}]})
+    expect((await op.materialized()).outcome).toBe('accepted')
+    await source.session.submit({visibility:'public',awaitMaterialized:true,authorTimestampMs:20n,updates:[{topic:'$registry',input:{active:false}}]})
+    const packet = await source.session.observations.export(projection)
+    await target.session.observations.receive(packet)
+    expect(await target.session.observations.get('device')).toMatchObject({status:'verified',result:{value:false}})
+    expect((await target.session.query('app')).value).toBe(null)
+
+    const facts = await target.session.exportFacts({includePrivateCas:true})
+    expect(facts.evidence.filter(e=>e.kind==='observation')).toHaveLength(2)
+    const cold = await createApplicationSession({device:await openApplicationDevice({store:new MemoryBytesStore(),create:true}),genesis:target.created.genesisBytes,casNodes:target.created.casNodes,
+      ...(target.created.epoch0Key == null ? {} : {epochKeys:new Map([[0,target.created.epoch0Key]])})})
+    sessions.push(cold)
+    await cold.mergeFacts(facts)
+    expect((await cold.query('app')).value).toBe(null)
+    expect(cold.revision().digest).toBe(target.session.revision().digest)
+    const {genesis} = target.session
+    const blind = await replayBlindHostControl({genesis,publicOps:await Promise.all(facts.publicOps.map(raw=>verifySignedOperation(decodeSignedOperation(raw)))),publicCasNodes:facts.casNodes.filter(n=>n.partition==='public'),evidence:facts.evidence})
+    expect(blind.topics.$observations).toEqual(target.session.topic('$observations'))
+    expect(blind.pendingDependencies).toEqual([])
+  })
+  it('checks source full-replay consent separately and propagates export withdrawal', async () => {
+    const source = await open(false,true), target = await open(false)
+    const projection = {kind:'json-path' as const,topic:'$registry',path:['active']}
+    await source.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$registry',input:{active:true}}]})
+    const definition = await source.session.observations.defineExport({name:'device',projection,recipients:[target.session.logId],disclosure:'full-replay'})
+    expect((await definition.materialized()).outcome).toBe('accepted')
+    const connection = await target.session.observations.connect({name:'device',source:source.session.logId,projection,exportName:'device'})
+    expect((await connection.materialized()).outcome).toBe('accepted')
+    await expect(source.session.observations.share('device','a'.repeat(64))).rejects.toThrow('OBSERVATION_DISCLOSURE_DENIED')
+    await target.session.observations.receive(await source.session.observations.share('device',target.session.logId))
+    expect(await target.session.observations.get('device')).toMatchObject({status:'verified',permitted:true,result:{value:true}})
+    await source.session.observations.withdrawExport('device')
+    await target.session.observations.receive(await source.session.observations.share('device',target.session.logId))
+    expect(await target.session.observations.get('device')).toMatchObject({status:'not-permitted',permitted:false,result:null})
+    // Withdrawal revokes reliance; it cannot erase previously shared replay material.
+    expect((await target.session.exportFacts()).evidence.filter(e=>e.kind==='observation')).toHaveLength(2)
+  })
+
+  it('admits a scoped device by replay and retracts its writes when its grant is revoked', async () => {
+    const source=await open(false,true),target=await open(true);
+    const newcomer=await openApplicationDevice({store:new MemoryBytesStore(),create:true});
+    const publicKey=newcomer.identity.publicKey;
+    const wrapKey=newcomer.wrapKey.publicKey;
+    const generation='12'.repeat(16),projection={kind:'query' as const,topic:'$devices',input:{generation}};
+    await source.session.updateReducers({topics:{$devices:{module:'chronolog/device-grants'}}});
+    await source.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$devices',input:{action:'issue',generation,target:target.session.logId,publicKey,wrapKey}}]});
+    await source.session.observations.defineExport({name:'grant-'+generation,projection,recipients:[target.session.logId],disclosure:'full-replay'});
+    const policy=await target.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$admission',input:{action:'setObservationSource',source:source.session.logId,policy:{topic:'$devices',writer:true}}}]});
+    expect((await policy.materialized()).outcome).toBe('accepted');
+    await target.session.observations.receive(await source.session.observations.share('grant-'+generation,target.session.logId));
+    const admission=await target.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$admission',input:{action:'admitObserved',source:source.session.logId,generation,member:{publicKey,wrapKey}}}]});
+    expect(await admission.materialized()).toMatchObject({outcome:'accepted'});
+    expect((await target.session.query('$admission',{kind:'can',capability:'writer',actor:publicKey})).value).toBe(true);
+    const member=await createApplicationSession({device:newcomer,genesis:target.created.genesisBytes,casNodes:target.created.casNodes,epochKeys:new Map([[0,target.created.epoch0Key!]])});
+    sessions.push(member);
+    await member.mergeFacts(await target.session.exportFacts({includePrivateCas:true}));
+    const op=await member.submit({visibility:'encrypted',awaitMaterialized:true,updates:[{topic:'other',input:1}]});
+    expect((await op.materialized()).outcome).toBe('accepted');
+    await target.session.mergeFacts(await member.exportFacts({includePrivateCas:true}));
+    expect((await target.session.query('other')).value).toBe(1);
+    await source.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$devices',input:{action:'revoke',generation}}]});
+    // Knowledge of newer source history invalidates every older projection from that source.
+    await target.session.observations.receive(await source.session.observations.export({kind:'json-path',topic:'$registry',path:[]}));
+    expect((await target.session.query('$admission',{kind:'can',capability:'writer',actor:publicKey})).value).toBe(false);
+    await target.session.observations.reconcile();
+    expect((await target.session.query('$admission',{kind:'members',publicKeys:[publicKey]})).value).toMatchObject({[publicKey]:{reader:false}});
+    const reused=await source.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$devices',input:{action:'issue',generation,target:target.session.logId,publicKey,wrapKey}}]});
+    expect((await reused.materialized()).outcome).toBe('rejected');
+    expect((await target.session.query('other')).value).toBe(null);
+  });
+
+  it('keeps source-device removal effective after the same signing key is readmitted', async () => {
+    const source=await open(false,true),target=await open(false);
+    const admin=await openApplicationDevice({store:new MemoryBytesStore(),create:true});
+    await source.session.admitMember({publicKey:admin.identity.publicKey,wrapKey:admin.wrapKey.publicKey,reader:true,writer:true,administrator:true});
+    const grant=await source.session.observations.authorizeDevice({target:target.session.logId,publicKey:'a'.repeat(64),wrapKey:'b'.repeat(64)});
+    expect(grant.packet.certificate.result.value).toMatchObject({publicKey:'a'.repeat(64)});
+    const survivor=await createApplicationSession({device:admin,genesis:source.created.genesisBytes,casNodes:source.created.casNodes});sessions.push(survivor);
+    await survivor.mergeFacts(await source.session.exportFacts());
+    await survivor.removeMember(source.device.identity.publicKey);
+    expect((await survivor.observations.share('grant-'+grant.generation,target.session.logId)).certificate.result.value).toBe(null);
+    await survivor.admitMember({publicKey:source.device.identity.publicKey,wrapKey:source.device.wrapKey.publicKey,reader:true,writer:true,administrator:true});
+    expect((await survivor.observations.share('grant-'+grant.generation,target.session.logId)).certificate.result.value).toBe(null);
+  });
+
+  it('retains independently authenticated key exposure after the granting operation is absent', async () => {
+    const target=await open(true)
+    const key=new Uint8Array(32).fill(42), removed='a'.repeat(64)
+    await target.session.rotateEpoch({newEpochKey:key})
+    const evidence=signKeyExposure(target.session.logId,'default',key,{publicKey:removed,wrapKey:'b'.repeat(64)}) as unknown as AdmissionEvidence
+    await target.session.mergeFacts({publicOps:[],encryptedEnvelopes:[],casNodes:[],retentions:[],evidence:[evidence]})
+    expect(await target.session.keysNeedsRotation()).toMatchObject({needsRotation:true,staleMembers:[removed],staleGroups:['default']})
+    await target.session.rotateEpoch({newEpochKey:new Uint8Array(32).fill(43)})
+    expect((await target.session.keysNeedsRotation()).needsRotation).toBe(false)
+    expect((await target.session.exportFacts()).evidence).toContainEqual(evidence)
+    // Reusing a compromised commitment cannot erase the exposure obligation.
+    await target.session.rotateEpoch({newEpochKey:key})
+    expect((await target.session.keysNeedsRotation()).needsRotation).toBe(true)
+  })
+
+  it('retires generic epoch-conditioned custodians and excludes their compromised keys from later rotations', async () => {
+    const source=await open(true,true),target=await open(true)
+    await source.session.rotateEpoch({newEpochKey:new Uint8Array(32).fill(82)})
+    const custodian=await openApplicationDevice({store:new MemoryBytesStore(),create:true})
+    const projection={kind:'query' as const,topic:'$keys',input:{kind:'currentEpoch',group:'default'}}
+    await source.session.observations.defineExport({name:'custody',projection,recipients:[target.session.logId],disclosure:'full-replay'})
+    const packet=await source.session.observations.share('custody',target.session.logId)
+    await target.session.observations.receive(packet)
+    const expected=packet.certificate.result.value!
+    expect(expected).toMatchObject({group:'default',epoch:0,rotateOnRemove:true})
+    const admitted=await target.session.admitMember({publicKey:custodian.identity.publicKey,wrapKey:custodian.wrapKey.publicKey,reader:true,writer:false,
+      observation:{source:source.session.logId,projection,expected,exportName:'custody'}})
+    expect((await admitted.materialized()).outcome).toBe('accepted')
+    expect(target.session.isReader(custodian.identity.publicKey)).toBe(true)
+    // Generic maintained membership does not need an observationSources device policy.
+    const exposures=(await target.session.exportFacts()).evidence.filter(e=>e.kind==='key-exposure')
+    expect(exposures.some(e=>(e.payload as {recipient?:{publicKey?:string}}).recipient?.publicKey===custodian.identity.publicKey)).toBe(true)
+    await source.session.rotateEpoch({newEpochKey:new Uint8Array(32).fill(83)})
+    await target.session.observations.receive(await source.session.observations.share('custody',target.session.logId))
+    expect(target.session.isReader(custodian.identity.publicKey)).toBe(false)
+    expect(await target.session.keysNeedsRotation()).toMatchObject({needsRotation:true,staleMembers:[custodian.identity.publicKey]})
+    await target.session.rotateEpoch({newEpochKey:new Uint8Array(32).fill(84)})
+    const grants=(await target.session.query('$keys',{member:custodian.identity.publicKey})).value as {currentEpoch:number;memberEpochs:number[]}
+    expect(grants.memberEpochs).not.toContain(grants.currentEpoch)
+    // The superseded true certificate never restores a retired custody key.
+    await target.session.observations.receive(packet)
+    expect(target.session.isReader(custodian.identity.publicKey)).toBe(false)
+    await custodian.close()
+  })
+
+})

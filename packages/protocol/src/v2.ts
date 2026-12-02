@@ -25,6 +25,8 @@ export const CONTROL_TOPICS = Object.freeze([
   '$mounts',
   '$builders',
   '$branches',
+  '$observations', '$devices',
+  '$exports',
 ] as const)
 
 const CONTROL_TOPIC_SET = new Set<string>(CONTROL_TOPICS)
@@ -1355,7 +1357,7 @@ export function assertHex32(value: string, label = 'hash'): string {
 
 export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
   // The suffix versions Chronolog's host bridge and kernel semantics independently of QuickJS.
-  js: 'quickjs-ng@0.32.0-chronolog.1',
+  js: 'quickjs-ng@0.32.0-chronolog.2',
   builtins: Object.freeze({
     'chronolog:crypto': 'crypto@2',
     'chronolog:cas': 'cas@1',

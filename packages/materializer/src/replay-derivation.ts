@@ -1,3 +1,6 @@
+import { observationVerificationBudget } from './observation-limits.js'
+import { verifiedKeyExposures } from './key-exposure.js'
+import { ObservationContextTracker, observationEvidenceRefs } from './observation-context.js'
 import { bytesToHex, equalBytes, utf8 } from '@chronolog/canonical'
 import { decodeRecord, encodeRecord, evaluateAdmission, hasCheckpointCoverage, type AdmissionEvidence, type PinnedFrontier } from '@chronolog/authority'
 import {
@@ -26,6 +29,7 @@ const ENGINE_BYTES = utf8(canonicalJson({
   protocol: 'chronolog-op/v1',
   state: 'chronolog-state/v2',
   execution: 'chronolog-exec/v2',
+  observations: 'chronolog-observation-context/v1',
   reducerRuntime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue,
 }))
 export const REPLAY_ENGINE_REF = casRef(computeCasHash(ENGINE_BYTES))
@@ -59,6 +63,12 @@ export interface ReplayStateBase {
 export interface ReplayDerivationOptions extends QuickJsSandboxOptions {
   /** Exact computations already verified or admitted by this evaluator's caller. */
   readonly trustedReplayBases?: readonly ComputationResult[]
+  /**
+   * Independently replay every ancestor from root genesis. Reject state-only bases,
+   * caller-trusted shortcuts, and branch provenance until it has an independent verifier.
+   * This is evaluator policy, never a declaration accepted from a derivation/CAS node.
+   */
+  readonly requireVerifiedAncestry?: boolean
 }
 
 interface ReplayContext {
@@ -198,7 +208,9 @@ async function replay(
   genesis: LogGenesis, cas: ContentAddressedStore, inputs: readonly KernelOperationInput[], context: ReplayContext,
   sandboxOptions: QuickJsSandboxOptions = {}, branchInitialState?: BranchInitialState, base?: LoadedReplayBase,
 ): Promise<ReplayResult> {
-  const opts = { ...sandboxOptions, genesis, cas, ...(branchInitialState === undefined ? {} : { branchInitialState }) }
+  const refs = observationEvidenceRefs(context.evidence, bytesToHex(genesisLogId(genesis)))
+  const observationContext = refs.length === 0 ? undefined : await new ObservationContextTracker().update(refs, { cas, fuelBudget: observationVerificationBudget(genesis.limits.maxFuel), maxMemoryBytes: genesis.limits.maxMemoryBytes, sandboxOptions }, false)
+  const opts = { ...sandboxOptions, keyExposures: verifiedKeyExposures(context.evidence, bytesToHex(genesisLogId(genesis))), ...(observationContext === undefined ? {} : { observationContext }), genesis, cas, ...(branchInitialState === undefined ? {} : { branchInitialState }) }
   const probe = new TopicKernel({ ...opts, blindHostMode: genesis.privateLog || context.scope === 'control' })
   const kernel = genesis.privateLog || base !== undefined ? new TopicKernel({ ...opts, blindHostMode: context.scope === 'control' }) : probe
   try {
@@ -237,6 +249,8 @@ async function reuseMaterialized(
   genesis: LogGenesis, inputs: readonly KernelOperationInput[], context: ReplayContext, cas: ContentAddressedStore, kernel: TopicKernel | undefined,
   branchInitialState?: BranchInitialState,
 ): Promise<ReplayResult | null> {
+  if (kernel !== undefined && JSON.stringify(kernel.keyExposures) !== JSON.stringify(verifiedKeyExposures(context.evidence, bytesToHex(genesisLogId(genesis))))) return null
+  if (kernel !== undefined && JSON.stringify(kernel.observationContext?.refs ?? []) !== JSON.stringify(observationEvidenceRefs(context.evidence, bytesToHex(genesisLogId(genesis))))) return null
   if (kernel === undefined || kernel.logIdHex !== bytesToHex(genesisLogId(genesis)) || kernel.blindHostMode !== (context.scope === 'control') ||
       kernel.pendingDependencies.length > 0 || kernel.stuck !== null) return null
   const seed = context.scope === 'control' ? { topics: {}, executionState: {} } : verifyBranchInitialState(genesis, branchInitialState ?? { topics: {}, executionState: {} })
@@ -603,6 +617,7 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
   const historyRef = base === undefined || stateRef !== undefined ? operationsRef : await extendReplayHistory(options.cas, base.historyRef, history, partition)
   await options.cas.put(ENGINE_BYTES, [], partition)
   const resourceRoots = new Set(result.roots)
+  for (const ref of observationEvidenceRefs(context.evidence, bytesToHex(genesisLogId(genesis)))) resourceRoots.add(parseCasRef(ref))
   for (const { payload } of context.evidence) if (hasCheckpointCoverage(payload)) resourceRoots.add(parseCasRef(payload.coverageRef))
   const resourceLinks = [...resourceRoots].filter(hash => options.cas.hasSync(hash, partition === 'public' ? 'public' : 'any')).sort()
   const resourcesRef = casRef(await options.cas.put(encodeRecord({ format: 'chronolog-replay-resources/v1', hashes: resourceLinks }), resourceLinks, partition))
@@ -637,19 +652,24 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
 
 /** The registered deterministic runner; ancestor computations are recursively checked by default. */
 export function runReplayDerivation(drv: ChronologDerivationNode, cas: ContentAddressedStore, partition: CasPartition, options: ReplayDerivationOptions = {}): Promise<string> {
-  const { trustedReplayBases = [], ...sandboxOptions } = options
+  const { trustedReplayBases = [], requireVerifiedAncestry = false, ...sandboxOptions } = options
+  if (requireVerifiedAncestry && trustedReplayBases.length > 0) return Promise.reject(new Error('REPLAY_STRICT_TRUSTED_BASE_FORBIDDEN'))
   const trusted = new Set(trustedReplayBases.map(computationKey))
-  return evaluateReplayStep(drv, cas, partition, sandboxOptions, trusted, new Set())
+  return evaluateReplayStep(drv, cas, partition, sandboxOptions, trusted, new Set(), requireVerifiedAncestry)
 }
 
 async function evaluateReplayStep(
   drv: ChronologDerivationNode, cas: ContentAddressedStore, partition: CasPartition, sandboxOptions: QuickJsSandboxOptions,
-  trusted: ReadonlySet<string>, active: Set<string>,
+  trusted: ReadonlySet<string>, active: Set<string>, requireVerifiedAncestry: boolean,
 ): Promise<string> {
   const named = validateReplayInputs(drv)
+  if (requireVerifiedAncestry && named.state !== undefined) throw new Error('REPLAY_STRICT_STATE_BASE_FORBIDDEN')
   if (!equalBytes(await read(cas, drv.fn, partition), ENGINE_BYTES)) throw new Error('REPLAY_ENGINE_MISMATCH')
   const genesisBytes = await read(cas, named.genesis, partition)
   const genesis = decodeLogGenesis(genesisBytes)
+  // A branch origin authenticates a genesis rewrite, but this runner does not independently
+  // verify its source computation. Neither a signed origin nor its state hash supplies that proof.
+  if (requireVerifiedAncestry && (genesis.branch !== undefined || named.origin !== undefined)) throw new Error('REPLAY_STRICT_BRANCH_PROVENANCE_UNSUPPORTED')
   if (drv.limits.maxMemoryBytes !== genesis.limits.maxMemoryBytes || drv.limits.maxFuel !== genesis.limits.maxFuel) throw new Error('REPLAY_LIMITS_MISMATCH')
   const context = await readContext(cas, named.context, partition)
   if (genesis.privateLog && context.scope === 'state' && partition !== 'private') throw new Error('REPLAY_PRIVATE_PARTITION_REQUIRED')
@@ -665,7 +685,7 @@ async function evaluateReplayStep(
       active.add(key)
       try {
         const prior = decodeDerivationNode(await read(cas, computation.drvRef, partition))
-        const actual = await evaluateReplayStep(prior, cas, partition, sandboxOptions, trusted, active)
+        const actual = await evaluateReplayStep(prior, cas, partition, sandboxOptions, trusted, active, requireVerifiedAncestry)
         if (actual !== parseCasRef(computation.outputRef)) throw new Error('REPLAY_BASE_OUTPUT_MISMATCH')
       } finally { active.delete(key) }
     }

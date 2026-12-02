@@ -1,3 +1,4 @@
+import type { KeyExposure } from './key-exposure.js'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import type { ExecutionState, JsonValue, OperationVisibility } from '@chronolog/protocol'
 
@@ -35,6 +36,8 @@ export interface KernelOperationOutcome {
  * locally for an exact restore. A wire snapshot carries an empty suffix (frontier only).
  */
 export interface KernelMaterializedCache {
+  readonly keyExposures?: readonly KeyExposure[]
+  readonly observationEvidence?: readonly string[]
   readonly v: 5
   readonly logId: string
   readonly blindHostMode: boolean
@@ -103,6 +106,8 @@ export function encodeMaterializedCache(cache: KernelMaterializedCache): Uint8Ar
   const authorOf = tableIndex(authors), logOf = tableIndex(logIds)
   const outcomes = cache.outcomes.map(o => outcomeRow(o, authorOf, logOf))
   const header = utf8(JSON.stringify({
+    ...(cache.keyExposures?.length ? {keyExposures:cache.keyExposures} : {}),
+    ...(cache.observationEvidence?.length ? { observationEvidence: cache.observationEvidence } : {}),
     logId: cache.logId,
     blindHostMode: cache.blindHostMode,
     topics: cache.topics,
@@ -148,6 +153,8 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
     const text = new TextDecoder('utf-8', { fatal: true })
     const headerLen = view.getUint32(at); at += 4
     const header = JSON.parse(text.decode(bytes.subarray(at, at + headerLen))) as {
+      keyExposures?: KeyExposure[]
+      observationEvidence?: string[]
       logId: string; blindHostMode: boolean; topics: Record<string, JsonValue>; executionState: ExecutionState; retainedRoots: string[]
       historyDigest: string; historyDigests: Record<string, string>; stateRoot: string; frontierMaxTimestampMs: string
       archive?: string[]; archivedCount?: number; authors: string[]; logIds: string[]
@@ -158,6 +165,7 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
           (partition !== 'public' && partition !== 'default' && !/^[0-9a-f]{64}$/u.test(partition)) ||
           (header.blindHostMode && partition !== 'public') || typeof ref !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(ref))) return null
     if (!validRetainedRoots(header.retainedRoots)) return null
+    if (header.observationEvidence !== undefined && (!Array.isArray(header.observationEvidence) || header.observationEvidence.some(ref => typeof ref !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(ref)))) return null
     at += headerLen
     const readIds = (): string[] => {
       const count = view.getUint32(at); at += 4
@@ -186,6 +194,8 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
     }
     return {
       v: 5,
+      ...(header.keyExposures === undefined ? {} : {keyExposures:header.keyExposures}),
+      ...(header.observationEvidence === undefined ? {} : { observationEvidence: header.observationEvidence }),
       logId: header.logId,
       blindHostMode: header.blindHostMode,
       topics: header.topics,

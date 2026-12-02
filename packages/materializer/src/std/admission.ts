@@ -222,6 +222,7 @@ function normalizeMember(m, keepAttested) {
     : undefined;
   return {
     publicKey: m.publicKey,
+    ...(m.observation === undefined ? {} : {observation:normalizeObservation(m.observation)}),
     ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}),
     ...(m.pqWrapKey ? { pqWrapKey: m.pqWrapKey } : {}),
     ...(typeof m.label === 'string' && m.label.length > 0 ? { label: m.label } : {}),
@@ -229,12 +230,39 @@ function normalizeMember(m, keepAttested) {
     ...(scopes && scopes.length > 0 ? { scopes } : {}),
     ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
     ...(typeof m.admittedBy === 'string' && HEX32.test(m.admittedBy) ? { admittedBy: m.admittedBy } : {}),
+    ...(keepAttested === true && typeof m.accountId==='string' ? {accountId:m.accountId} : {}),
+    ...(keepAttested === true && typeof m.membershipId==='string' ? {membershipId:m.membershipId} : {}),
     ...(keepAttested === true && attestedRecord(m.attested, m.publicKey) ? { attested: attestedRecord(m.attested, m.publicKey) } : {}),
     reader: Boolean(m.reader),
     writer: Boolean(m.writer),
     administrator: Boolean(m.administrator),
     publisher: Boolean(m.publisher),
   };
+}
+
+// A maintained condition is independently verified by the kernel on every replay.
+function observationSatisfied(member, ctx) {
+  const c=member && member.observation;
+  if (!c) return true;
+  if (!ctx || typeof ctx.observe!=='function') return false;
+  const o=ctx.observe(c.source,c.projection);
+  return o.status==='verified' && o.result && o.result.present &&
+    canonicalJson(o.result.value)===canonicalJson(c.expected) &&
+    (!c.exportName || (o.disclosures || []).some(d=>d.permitted && d.target===ctx.logId && d.exportName===c.exportName));
+}
+function normalizeObservation(c) {
+  const p=c && c.projection;
+  if (!c || !HEX32.test(c.source || '') || !p || c.expected===undefined ||
+      (c.exportName!==undefined && !/^[a-z][a-z0-9_-]{0,63}$/.test(c.exportName))) throw new Error('INVALID_MEMBER_OBSERVATION');
+  let projection;
+  if (p.kind==='device-authorized' && HEX32.test(p.target || '') && HEX32.test(p.publicKey || '') && HEX32.test(p.wrapKey || ''))
+    projection={kind:p.kind,target:p.target,publicKey:p.publicKey,wrapKey:p.wrapKey};
+  else if (typeof p.topic==='string' && p.kind==='json-path' && Array.isArray(p.path) && p.path.length<=32 && p.path.every(k=>typeof k==='string' && k.length<=256))
+    projection={kind:p.kind,topic:p.topic,path:p.path};
+  else if (typeof p.topic==='string' && p.kind==='query' && p.input!==undefined && JSON.stringify(p.input).length<=16384)
+    projection={kind:p.kind,topic:p.topic,input:p.input};
+  else throw new Error('INVALID_MEMBER_OBSERVATION');
+  return {source:c.source,projection,expected:c.expected,...(c.exportName===undefined?{}:{exportName:c.exportName})};
 }
 
 function isMemberExpired(member, atMs) {
@@ -847,6 +875,7 @@ function passGrants(cur, att, capability, actor, atMs, ctx, memo) {
   const p = att.payload;
   if (!p || typeof p !== 'object' || Array.isArray(p) || p.grant !== 'pass') return false;
   if (p.logId !== ctx.logId || p.publicKey !== actor) return false;
+  if (Object.values(adm.observationSources || {}).some(row=>row.accountId===p.accountId)) return false;
   if (!Array.isArray(p.capabilities) || p.capabilities.length === 0 || p.capabilities.length > 8) return false;
   const carried = p.capabilities.filter(c => passes.capabilities.includes(c));
   if (!(carried.includes(capability) || ((capability === 'member' || capability === 'reader') && carried.includes('writer')))) return false;
@@ -1088,6 +1117,7 @@ function preauthorizedGrant(cur, attPayload, member, tx) {
   if (!adm || typeof adm !== 'object' || isParanoid(adm)) return { ok: false, code: 'attestation_policy_mismatch' };
   if (Array.isArray(adm.removed) && adm.removed.includes(member.publicKey)) return { ok: false, code: 'member_removed' };
   if (memberIn(cur.members, member.publicKey)) return { ok: false, code: 'attestation_policy_mismatch' };
+  if (Object.values(adm.observationSources || {}).some(p=>p.accountId===attPayload.accountId) && attPayload.subject!=='agent') return {ok:false,code:'observation_required'};
   const attestedSubject = typeof attPayload.subject === 'string' && attPayload.subject.length > 0 ? attPayload.subject : null;
   if ((member.subject || null) !== attestedSubject) return { ok: false, code: 'attestation_subject_mismatch' };
   const accounts = Array.isArray(adm.accounts) ? adm.accounts : [];
@@ -1298,7 +1328,8 @@ export function defineAdmission(model) {
       : capability === 'guardian'
         ? Boolean(cur.guardians && Array.isArray(cur.guardians.members) && cur.guardians.members.some(g => g.publicKey === actor))
         : memberHasCapability(model.member(cur, actor), capability, o);
-    if (base) return true;
+    if (base) return observationSatisfied(model.member(cur, actor), o.ctx);
+    if (model.member(cur, actor)?.observation) return false;
     if (o.attestation && HOST_PASS_SATISFIES.includes(capability) && !canOf(cur, 'blocked', actor, { atMs: o.atMs })) {
       return passGrants(cur, o.attestation, capability, actor, o.atMs, o.ctx, o.passMemo);
     }
@@ -1335,10 +1366,11 @@ export function defineAdmission(model) {
         // still observe the evolving transaction state.
         can: (capability, actor, opts) => tx.historyInclusion !== undefined
           ? ctx.can(capability, actor)
-          : canOf(cur, capability, actor, { atMs, ...(opts || {}) }),
+          : canOf(cur, capability, actor, { atMs, ...(opts || {}), ctx }),
       };
 
       if (input.action === 'rotateWrapKey') {
+        if (!canOf(cur, 'member', tx.author, {atMs,ctx}) || model.member(cur,tx.author)?.observation) return {ok:false,code:'member_required'};
         const invalid = validWrapKeyInput(input);
         if (invalid) return invalid;
         const keys = {
@@ -1399,12 +1431,12 @@ export function defineAdmission(model) {
           const out = {};
           for (const pk of input.publicKeys) {
             if (typeof pk !== 'string' || hasOwn(out, pk)) continue;
-            out[pk] = { member: model.member(cur, pk), reader: canOf(cur, 'reader', pk, {}) };
+            out[pk] = { member: model.member(cur, pk), reader: canOf(cur, 'reader', pk, {ctx}) };
           }
           return out;
         }
         if (input.kind === 'roster') {
-          const roster = rosterOf(cur, model.members(cur));
+          const roster = rosterOf(cur, model.members(cur).map(m => observationSatisfied(m,ctx) ? m : {...m,reader:false,writer:false,administrator:false,publisher:false,scopes:[]}));
           if (typeof input.role === 'string') {
             if (input.role === 'guardians') return roster.guardians && Array.isArray(roster.guardians.members) ? roster.guardians.members.map(g => g.publicKey) : [];
             const value = Object.prototype.hasOwnProperty.call(roster, input.role) ? roster[input.role] : null;
@@ -1416,7 +1448,7 @@ export function defineAdmission(model) {
           const rules = signalRulesOf(cur);
           if (input.author === undefined) return { rules };
           const atMs = Number.isSafeInteger(input.atMs) ? input.atMs : 0;
-          return { rules: resolveSignalRules(rules, input.author, (capability, actor) => canOf(cur, capability, actor, { atMs })) };
+          return { rules: resolveSignalRules(rules, input.author, (capability, actor) => canOf(cur, capability, actor, { atMs,ctx })) };
         }
         if (input.kind === 'schedule') return normalizeSchedule(cur.schedule);
         if (input.kind === 'snapshotTrust') return snapshotTrustOf(cur);
@@ -1518,13 +1550,52 @@ export const attestedAdmission = defineAdmission({
       return { ok: false, code: 'paranoid_downgrade_forbidden' };
     }
 
+    if (input.action === 'setObservationSource') {
+      if (!authorIsAdmin) return {ok:false,code:'admin_required'};
+      if (!HEX32.test(input.source || '')) return {ok:false,code:'observation_source_invalid'};
+      const sources={...(cur.admission?.observationSources || {})};
+      if (input.policy===null) delete sources[input.source];
+      else {
+        const p=input.policy;
+        if (!p || typeof p.topic!=='string' || !p.topic.startsWith('$') || p.topic.length>128 ||
+            !Array.isArray(p.scopes || []) || (p.scopes || []).some(x=>typeof x!=='string' || x.length>128)) return {ok:false,code:'observation_policy_invalid'};
+        if (!hasOwn(sources,input.source) && Object.keys(sources).length>=64) return {ok:false,code:'observation_source_limit'};
+        sources[input.source]={...(typeof p.accountId==='string' && p.accountId.length>0 && p.accountId.length<=128?{accountId:p.accountId}:{}),topic:p.topic,reader:true,writer:p.writer===true,administrator:p.administrator===true,publisher:p.publisher===true,scopes:sortedKeys(p.scopes || [])};
+      }
+      if (input.replaceDevices!==undefined && (!Array.isArray(input.replaceDevices) || input.replaceDevices.length>1024 || input.replaceDevices.some(pk=>!HEX32.test(pk || '')))) return {ok:false,code:'observation_migration_invalid'};
+      if (input.policy===null && input.replaceDevices?.length) return {ok:false,code:'observation_migration_invalid'};
+      let members=cur.members;
+      for (const pk of input.replaceDevices || []) members=kmDelete(members,pk);
+      // Explicit target-admin handover removes old grants permanently. Source admission can
+      // restore them under a fresh maintained condition, including via a reader custodian.
+      return setPolicyField({...cur,members},'observationSources',sources,{source:input.source});
+    }
+    if (input.action === 'admitObserved') {
+      const p=cur.admission?.observationSources?.[input.source];
+      const m=input.member;
+      if (!p || !m || !/^[0-9a-f]{32}$/.test(input.generation || '') || !HEX32.test(m.publicKey || '') || !HEX32.test(m.wrapKey || '')) return {ok:false,code:'observed_grant_invalid'};
+      if (tx.author!==m.publicKey && !env.can('reader',tx.author)) return {ok:false,code:'observed_grant_author_invalid'};
+      if (Array.isArray(cur.admission?.removed) && cur.admission.removed.includes(m.publicKey)) return {ok:false,code:'author_blocked'};
+      // An existing ordinary membership is never silently replaced by a foreign condition.
+      const previous=memberIn(cur.members,m.publicKey);
+      if (previous && !authorIsAdmin && tx.author!==m.publicKey && (!previous.observation || previous.observation.source!==input.source || observationSatisfied(previous,ctx))) return {ok:false,code:'member_exists'};
+      const expected={target:ctx.logId,publicKey:m.publicKey,wrapKey:m.wrapKey,generation:input.generation,...(m.pqWrapKey===undefined?{}:{pqWrapKey:m.pqWrapKey})};
+      const observation={source:input.source,projection:{kind:'query',topic:p.topic,input:{generation:input.generation}},expected,exportName:'grant-'+input.generation};
+      const next={...normalizeMember({...m,...p,subject:'device',observation,admittedBy:tx.author}),membershipId:tx.opId,...(p.accountId ? {accountId:p.accountId} : {})};
+      if (!observationSatisfied(next,ctx)) return {ok:false,code:'observed_grant_unavailable'};
+      return {ok:true,state:{...cur,members:putMember(cur.members,next)},events:[{topic:'$admission.member',payload:{publicKey:next.publicKey}}]};
+    }
+
     if (input.action === 'setMember') {
       // An administrator admits anyone. Any other reader admits only a host-attested newcomer, and
       // only with exactly the grant the on-log policy pre-authorizes for it (administrator included).
       if (!authorIsAdmin && (!env.can('reader', tx.author) || !input.attestation)) return { ok: false, code: 'admin_required' };
       if (!input.member || typeof input.member !== 'object') return { ok: false, code: 'invalid_member' };
+      if (!authorIsAdmin && input.member.observation !== undefined) return {ok:false,code:'admin_required'};
       let next = normalizeMember({ ...input.member, admittedBy: tx.author });
       const prev = memberIn(cur.members, next.publicKey);
+      next={...next,membershipId:prev ? prev.membershipId || 'genesis' : tx.opId,...(prev?.accountId && next.observation?.source===prev.observation?.source ? {accountId:prev.accountId} : {})};
+      if (!authorIsAdmin && prev?.observation) return {ok:false,code:'observed_member_requires_admin'};
       if (input.attestation) {
         const rejected = verifyHostAttestation(cur, input.attestation, input.member, tx, ctx);
         if (rejected) return rejected;
@@ -1632,7 +1703,7 @@ export const attestedAdmission = defineAdmission({
       requests[input.requestId] = { ...req, approvals, status: completed ? 'completed' : 'pending' };
       let members = cur.members;
       if (completed) {
-        members = putMember(cur.members, normalizeMember({
+        members = putMember(cur.members, {...normalizeMember({
           publicKey: req.newPublicKey,
           ...(req.newWrapKey ? { wrapKey: req.newWrapKey } : {}),
           ...(req.newPqWrapKey ? { pqWrapKey: req.newPqWrapKey } : {}),
@@ -1642,7 +1713,7 @@ export const attestedAdmission = defineAdmission({
           writer: true,
           administrator: true,
           publisher: true,
-        }));
+        }),membershipId:tx.opId});
       }
       return {
         ok: true,
@@ -1845,6 +1916,8 @@ function openMember(cur, pk) {
     publicKey: pk,
     ...(existing && existing.wrapKey ? { wrapKey: existing.wrapKey } : {}),
     ...(existing && existing.pqWrapKey ? { pqWrapKey: existing.pqWrapKey } : {}),
+    ...(existing && existing.membershipId ? {membershipId:existing.membershipId} : {}),
+    ...(existing && existing.observation ? {observation:existing.observation} : {}),
     ...(existing && existing.admittedBy ? { admittedBy: existing.admittedBy } : {}),
     reader: true,
     writer: true,
@@ -1906,7 +1979,7 @@ export const openAdmission = defineAdmission({
     const isAdmin = cur.admins.includes(author);
     if ((!existing || isMemberExpired(existing, atMs)) && !isAdmin) return null;
     const base = existing || { publicKey: author, reader: true, writer: true, administrator: isAdmin, publisher: isAdmin };
-    return { ...cur, members: putMember(cur.members, normalizeMember({ ...base, ...keys })) };
+    return { ...cur, members: putMember(cur.members, normalizeMember({ ...base, ...keys },true)) };
   },
   roster: (cur, members) => ({
     readers: cur.openRead ? ['*'] : queryMembersList(members, 'readers'),
@@ -1981,7 +2054,7 @@ export const openAdmission = defineAdmission({
       const admins = input.enabled === false ? cur.admins.filter(k => k !== input.publicKey) : sortedKeys(cur.admins.concat([input.publicKey]));
       if (admins.length === 0) return { ok: false, code: 'last_admin_required' };
       const blockedAuthors = input.enabled === false ? cur.blockedAuthors : kmDelete(keySetToMap(cur.blockedAuthors), input.publicKey);
-      return { ok: true, state: { ...cur, admins, blockedAuthors }, events: [{ topic: '$admission.admin', payload: { publicKey: input.publicKey, enabled: input.enabled !== false } }] };
+      return { ok: true, state: { ...cur, admins, blockedAuthors,members:putMember(cur.members,{...(memberIn(cur.members,input.publicKey)||{publicKey:input.publicKey,reader:false,writer:false}),membershipId:tx.opId}) }, events: [{ topic: '$admission.admin', payload: { publicKey: input.publicKey, enabled: input.enabled !== false } }] };
     }
 
     if (input.action === 'setOpen') {
@@ -1997,7 +2070,9 @@ export const openAdmission = defineAdmission({
 
     if (input.action === 'setMember') {
       if (!input.member || typeof input.member !== 'object') return { ok: false, code: 'invalid_member' };
-      const next = normalizeMember({ ...input.member, admittedBy: tx.author });
+      const normalized = normalizeMember({ ...input.member, admittedBy: tx.author });
+      const previous=memberIn(cur.members,normalized.publicKey);
+      const next={...normalized,membershipId:previous ? previous.membershipId || 'genesis' : tx.opId};
       const lost = checkReaderLoss(ctx, memberIn(cur.members, next.publicKey), next, next.publicKey);
       if (lost) return lost;
       const admins = next.administrator ? sortedKeys(cur.admins.concat([next.publicKey])) : cur.admins;
@@ -2041,6 +2116,8 @@ function multisigMemberRecord(cur, pk) {
   }
   return {
     publicKey: pk,
+    ...(entry.membershipId ? {membershipId:entry.membershipId} : {}),
+    ...(entry.observation ? {observation:entry.observation} : {}),
     ...(entry.wrapKey ? { wrapKey: entry.wrapKey } : {}),
     ...(entry.pqWrapKey ? { pqWrapKey: entry.pqWrapKey } : {}),
     ...(Array.isArray(entry.scopes) && entry.scopes.length > 0 ? { scopes: entry.scopes } : {}),
@@ -2067,7 +2144,10 @@ function applyMultisigProposal(cur, prop, tx, ctx) {
     const m = normalizeMember(prop.member);
     const lost = checkReaderLoss(ctx, records.find(r => r.publicKey === m.publicKey), m, m.publicKey);
     if (lost) return lost;
+    const previous=records.find(r=>r.publicKey===m.publicKey);
     const nextMembers = kmPut(cur.members, m.publicKey, {
+      membershipId:previous ? previous.membershipId || 'genesis' : tx.opId,
+      ...(m.observation ? {observation:m.observation} : {}),
       ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}),
       ...(m.pqWrapKey ? { pqWrapKey: m.pqWrapKey } : {}),
       ...(m.scopes ? { scopes: m.scopes } : {}),

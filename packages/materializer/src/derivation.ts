@@ -89,9 +89,11 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   const partition: CasPartition = options.partition ?? 'public'
   // A memo entry certifies a complete recomputation from content-addressed inputs alone.
   // Skipping ancestor verification OR supplying caller-side custom import maps must never
-  // populate or read a cache keyed only by `drvHash`.
+  // populate or read a cache keyed only by `drvHash`. Strict ancestry also bypasses this
+  // legacy cache: older entries can originate in a replay rooted in an asserted state.
   const hasCustomImports = options.imports !== undefined && Object.keys(options.imports).length > 0
-  const memoEligible = (options.replayOptions?.trustedReplayBases?.length ?? 0) === 0 && !hasCustomImports
+  const memoEligible = options.replayOptions?.requireVerifiedAncestry !== true &&
+    (options.replayOptions?.trustedReplayBases?.length ?? 0) === 0 && !hasCustomImports
 
   if (memoEligible && !options.skipMemo && options.memo !== undefined) {
     const cached = await options.memo.get(drvHash)

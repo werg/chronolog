@@ -142,8 +142,10 @@ export class AdmissionRosterView {
 
   constructor(privateLog: boolean) { this.#privateLog = privateLog }
 
+  clear(): void { this.#roster = null; this.#hash = '' }
+
   async refresh(kernel: TopicKernel): Promise<void> {
-    const hash = `${kernel.topicHash('$admission') ?? ''}:${kernel.topicHash('$reducers') ?? ''}`
+    const hash = `${kernel.topicHash('$admission') ?? ''}:${kernel.topicHash('$reducers') ?? ''}:${kernel.observationContext?.digest ?? ''}`
     if (this.#roster !== null && hash === this.#hash) return
     this.#roster = await evaluateRoster(kernel)
     this.#hash = hash
@@ -664,6 +666,7 @@ export function memberUpdate(options: {
   readonly writer?: boolean
   readonly administrator?: boolean
   readonly publisher?: boolean
+  readonly observation?: MemberRecord['observation']
   readonly attestation?: { readonly payload: JsonValue; readonly signature: string }
 }): TopicUpdate {
   const member: Record<string, JsonValue> = {
@@ -674,6 +677,7 @@ export function memberUpdate(options: {
     ...(options.subject ? { subject: options.subject } : {}),
     ...(options.scopes && options.scopes.length > 0 ? { scopes: [...options.scopes] } : {}),
     ...(options.expiresAtMs !== undefined ? { expiresAtMs: options.expiresAtMs } : {}),
+    ...(options.observation === undefined ? {} : { observation: options.observation }),
     reader: options.reader ?? true,
     writer: options.writer ?? true,
     administrator: options.administrator ?? false,

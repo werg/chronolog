@@ -42,6 +42,8 @@ export interface MemberPolicy {
 
 /** A member as the policy sees it: roles, subject and the recorded host attestation. */
 export interface PolicyMember {
+  /** Account identity assigned by a target policy to a verified source grant. */
+  readonly accountId?: string
   readonly publicKey: string
   readonly wrapKey?: string
   readonly pqWrapKey?: string
@@ -91,7 +93,7 @@ export function isAgentMember(m: PolicyMember): boolean {
 
 /** The account a member's recorded host attestation names, or null. */
 export function memberAccount(m: PolicyMember): string | null {
-  const id = m.attested?.accountId
+  const id = m.accountId ?? m.attested?.accountId
   return typeof id === 'string' && id.length > 0 ? id : null
 }
 
