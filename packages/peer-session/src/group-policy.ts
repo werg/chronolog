@@ -64,6 +64,14 @@ export function isMemberSelector(value: unknown): value is string {
   return typeof value === 'string' && SELECTOR.test(value)
 }
 
+/** Validate before creating a group or binding its encrypted policy topic. */
+export function validMemberPolicy(policy: MemberPolicy): boolean {
+  return policy != null && Array.isArray(policy.members) && policy.members.length <= 256 &&
+    policy.members.every(isMemberSelector) &&
+    (policy.label === undefined || (typeof policy.label === 'string' && policy.label.length >= 1 && policy.label.length <= 64)) &&
+    (policy.agents === undefined || typeof policy.agents === 'boolean')
+}
+
 /** A policy read from its topic state, or null. */
 export function memberPolicyOf(state: JsonValue | null | undefined): MemberPolicy | null {
   if (state === null || state === undefined || typeof state !== 'object' || Array.isArray(state)) return null

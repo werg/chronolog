@@ -74,6 +74,7 @@ import {
   matchesPolicy,
   memberAccount,
   memberPolicyOf,
+  validMemberPolicy,
   memberPolicyTopic,
   ownerAccountsOf,
   policyHolders,
@@ -1588,6 +1589,7 @@ export class KeyGroups {
 
     /** Set a group's member policy (administrators holding the group; written encrypted under it). */
     setPolicy: async (group: string, policy: MemberPolicy, options: OpOptions = {}): Promise<ApplicationOperation> => {
+      check(validMemberPolicy(policy), 'MEMBER_POLICY_INVALID')
       check(group !== DEFAULT_KEY_GROUP && this.keysState().groups[group] !== undefined, 'GROUP_NOT_FOUND')
       const ep = this.currentGroupEpoch(group)
       check(ep >= 0 && this.groupKey(group, ep) !== undefined, 'GROUP_KEY_MISSING')
@@ -1658,6 +1660,7 @@ export class KeyGroups {
       check(this.#o.privateLog, 'GROUPS_PRIVATE_LOG_ONLY')
       await this.#o.flush()
       const registry = options.registry ?? KEYS_REGISTRY
+      if (options.memberPolicy !== undefined) check(validMemberPolicy(options.memberPolicy), 'MEMBER_POLICY_INVALID')
       const memberPks = options.members.map(m => typeof m === 'string' ? m : m.publicKey)
       if (registry !== KEYS_REGISTRY) {
         const group = options.id ?? bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
@@ -1701,7 +1704,11 @@ export class KeyGroups {
           ...(options.authorTimestampMs === undefined ? {} : { authorTimestampMs: options.authorTimestampMs + offset }),
         })
         await this.#bindGroupTopics(group, topics, options.imports ?? {}, options.memberPolicy !== undefined, followup('topics', 1n))
-        if (options.memberPolicy !== undefined) await this.api.setPolicy(group, options.memberPolicy, followup('policy', 2n))
+        if (options.memberPolicy !== undefined) {
+          const policyOp = await this.api.setPolicy(group, options.memberPolicy, followup('policy', 2n))
+          const result = await policyOp.materialized()
+          check(result.outcome === 'accepted', `GROUP_POLICY_FAILED:${group}:${result.rejectionCode ?? result.outcome}`)
+        }
       }
       return { groupId: group, epoch: built.epoch, operation }
     },
