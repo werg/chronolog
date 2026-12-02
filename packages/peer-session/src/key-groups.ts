@@ -1292,7 +1292,7 @@ export class KeyGroups {
     topics: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue }>>,
     imports: Readonly<Record<string, string>>,
     withPolicy: boolean,
-    operationId?: string,
+    options: OpOptions = {},
   ): Promise<void> {
     const bindings: Record<string, JsonValue> = {}
     for (const [name, b] of Object.entries(topics)) {
@@ -1313,7 +1313,7 @@ export class KeyGroups {
     }
     const op = await this.#o.submit({
       awaitMaterialized: true,
-      ...(operationId === undefined ? {} : { operationId: `${operationId}:topics` }),
+      ...options,
       updates: [{
         topic: privateReducersTopic(group),
         input: { imports: pinned, topics: bindings, ...(Object.keys(modules).length > 0 ? { modules } : {}) },
@@ -1591,7 +1591,14 @@ export class KeyGroups {
       check(group !== DEFAULT_KEY_GROUP && this.keysState().groups[group] !== undefined, 'GROUP_NOT_FOUND')
       const ep = this.currentGroupEpoch(group)
       check(ep >= 0 && this.groupKey(group, ep) !== undefined, 'GROUP_KEY_MISSING')
-      if (!Object.hasOwn(this.#o.kernel().allReducerTopics(), memberPolicyTopic(group))) await this.#bindGroupTopics(group, {}, {}, true)
+      if (!Object.hasOwn(this.#o.kernel().allReducerTopics(), memberPolicyTopic(group))) {
+        // Keep the caller's signed policy time; its prerequisite must sort before it.
+        if (options.authorTimestampMs !== undefined) check(options.authorTimestampMs > 0n, 'GROUP_POLICY_TIMESTAMP_TOO_EARLY')
+        await this.#bindGroupTopics(group, {}, {}, true, {
+          ...(options.operationId === undefined ? {} : { operationId: `${options.operationId}:topics` }),
+          ...(options.authorTimestampMs === undefined ? {} : { authorTimestampMs: options.authorTimestampMs - 1n }),
+        })
+      }
       const op = await this.#o.submit({
         awaitMaterialized: true,
         ...opFields(options),
@@ -1628,8 +1635,9 @@ export class KeyGroups {
 
     /**
      * Create a key group sealed to `members` (the author is always included). Envelope groups get a
-     * fresh opaque id unless `id` (64-hex) is given; `topics` binds NEW topics to the group in the
-     * same atomic op (bindings are immutable, so existing topics cannot move between groups).
+     * fresh opaque id unless `id` (64-hex) is given. With an explicit timestamp t, creation signs
+     * the group at t, its encrypted topic bindings at t + 1 and its optional member policy at t + 2.
+     * Give subsequent writes a timestamp after their prerequisites.
      */
     create: async (options: {
       readonly registry?: string
@@ -1688,8 +1696,12 @@ export class KeyGroups {
       const topics = options.topics ?? {}
       if (Object.keys(topics).length > 0 || options.memberPolicy !== undefined) {
         if ((await operation.materialized()).outcome !== 'accepted') return { groupId: group, epoch: built.epoch, operation }
-        await this.#bindGroupTopics(group, topics, options.imports ?? {}, options.memberPolicy !== undefined, opFields(options).operationId)
-        if (options.memberPolicy !== undefined) await this.api.setPolicy(group, options.memberPolicy, opFields(options).operationId === undefined ? {} : { operationId: `${opFields(options).operationId}:policy` })
+        const followup = (suffix: string, offset: bigint): OpOptions => ({
+          ...(options.operationId === undefined ? {} : { operationId: `${options.operationId}:${suffix}` }),
+          ...(options.authorTimestampMs === undefined ? {} : { authorTimestampMs: options.authorTimestampMs + offset }),
+        })
+        await this.#bindGroupTopics(group, topics, options.imports ?? {}, options.memberPolicy !== undefined, followup('topics', 1n))
+        if (options.memberPolicy !== undefined) await this.api.setPolicy(group, options.memberPolicy, followup('policy', 2n))
       }
       return { groupId: group, epoch: built.epoch, operation }
     },

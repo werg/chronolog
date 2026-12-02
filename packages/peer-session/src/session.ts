@@ -1074,16 +1074,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   async syncFromStore(): Promise<boolean> {
     if (this.#closed || !this.#storeFeed.supported) return false
     return this.#serial(async () => {
-      const changed = await syncStoreChanges(this.#storeFeed, this.#store, {
+      return syncStoreChanges(this.#storeFeed, this.#store, {
         holds: key => this.#holdsStoreKey(key),
         indexCas: entry => { this.cas.indexPersistedEntry(entry, { verifyHash: false }) },
         ingest: entry => this.#ingestStoreEntry(entry, FACTS_SOURCE_STORE),
+        materialize: async () => {
+          await this.#rematerialize()
+          this.#facts.emit()
+        },
       })
-      if (changed) {
-        await this.#rematerialize()
-        this.#facts.emit()
-      }
-      return changed
     })
   }
 
