@@ -304,20 +304,32 @@ the same and `eventsFrom` drops to 0: the session emits a change and `createLive
 since a readable revision is `(digest, eventsFrom)` (tendriller#166). Only verified state is
 exported: the exporter ships the state at its latest verified checkpoint, or nothing.
 
-**HTTP sync, one new op = one request.** `connectHttpSync` pushes the facts created locally since
-the link's last completed round in the first request (optimistic push), and the host replies with
+**HTTP sync, one new op = one request.** `connectHttpSync` pushes locally created facts that the
+host has not acknowledged in the first request (optimistic push), and the host replies with
 its root summary; a range that differs by exactly one id is resolved from the XOR fingerprint
 (`soleSurplus`) and sent in the first reply instead of being split. One new op on either side
 converges in exactly one request (`http-sync-and-hosted.test.ts`).
 
 **HTTP sync, small sets = one round trip.** A local set of at most `ROOT_ID_LIST_MAX` (512) ids
-opens each pass with the ids themselves instead of the root summary: an `ids` range at prefix
-`''`, a shape every sync-v3 handler has decoded since v3, so no protocol bump and no host change.
+opens each pass with the ids themselves when that list fits the request byte budget: an `ids`
+range at prefix `''`. Otherwise it starts with the root summary.
 The host answers with every fact the client lacks (up to its reply limits, else `more`) and wants
 every fact it lacks, so a host superset settles in one request and a host subset in two (the
 second pushes what was wanted), with no range descent; larger sets keep the summary path
 (`http-sync-root-list.test.ts`). A fresh device reconciling its mailbox after a snapshot import
 (held plus covered envelope digests) is the case this serves.
+
+**HTTP sync, bounded whole messages.** Requests count exact encoded CBOR bytes, including ids,
+ranges, fact and CAS pairs, and their container headers, against `maxRequestBytes` (8 MiB by
+default). Existing fact-byte and item-count quotas still apply. Replies use `maxResponseBytes`
+(at most the existing 16 MiB decoder limit); `more` restarts fact reconciliation and `casMore`
+explicitly continues requested CAS hashes omitted from a page. An unavailable CAS hash stops
+being requested when the available nodes are exhausted. Oversized individual entries fail
+explicitly, while unsent entries and retryable refusals stay queued. A call that exhausts
+`maxRounds` is not converged and does not clear the link's unsent delivery count. Received CAS
+bytes also count toward the session stage's 32 MiB flush threshold. The Layer 3 byte-budget suite
+checks generated limits/refusals/loss, range pagination and a real 256-leaf 16 MiB CAS DAG in both
+directions (`packages/verify/src/http-sync-byte-budget.test.ts`).
 
 **Frontier rewinds.** A folding kernel keeps a fold checkpoint every 1024 folded ops: topic values
 and complete partitioned execution roots, stored in CAS with the local outcome archive. Receipts,

@@ -293,6 +293,12 @@ const link = connectHttpSync(session, { baseUrl: 'https://host.example/_sync', m
 const { control } = await link.synchronize()   // { converged, pushed, pulled, rejected?, casRejected? }
 ```
 
+Requests page complete CBOR messages to 8 MiB by default, including facts, CAS nodes, ids and
+ranges. The handler pages replies to the existing 16 MiB decoder limit and explicitly continues
+unanswered CAS requests. Set the client's `maxRequestBytes` to a host's lower request limit when
+needed; the handler's `maxResponseBytes` can lower its reply budget. An individual item that cannot
+fit fails explicitly. Facts left by `maxRounds` remain pending for a subsequent synchronization.
+
 ### 4. Packing TypeScript/npm Reducers with `@chronolog/pack`
 
 ```ts

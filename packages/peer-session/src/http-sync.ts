@@ -36,6 +36,8 @@ export interface HttpSyncPayload {
   readonly meta?: Readonly<Record<string, unknown>>
   /** Reply only: the server held back facts or ranges (reply limits); reconcile again from the root. */
   readonly more?: boolean
+  /** Reply only: some requested CAS nodes did not fit; request the unanswered hashes again. */
+  readonly casMore?: boolean
   /** Reply only: how many of the request's pushed facts the server stored. */
   readonly accepted?: number
   /** Reply only: pushed facts the store refused (absent ids were stored or already held). */
@@ -92,6 +94,8 @@ export const HTTP_SYNC_MAX_ITEMS = 512
 export const ROOT_ID_LIST_MAX = HTTP_SYNC_MAX_ITEMS
 /** Summary ranges a client sends per request, so a 16-way split reply stays within `HTTP_SYNC_MAX_RANGES`. */
 const CLIENT_SUMMARIES_PER_REQUEST = HTTP_SYNC_MAX_RANGES / 16
+const DEFAULT_MAX_REQUEST_BYTES = 8 * 1024 * 1024
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 function encodeRanges(ranges: readonly ReconcileRange[]): CborValue[] {
   return ranges.map(r => {
@@ -213,6 +217,7 @@ export function encodeHttpSyncPayload(payload: HttpSyncPayload): Uint8Array {
     map.set('meta', unknownToCbor(payload.meta))
   }
   if (payload.more === true) map.set('more', true)
+  if (payload.casMore === true) map.set('casMore', true)
   if (payload.accepted !== undefined) map.set('accepted', BigInt(payload.accepted))
   if (payload.rejected !== undefined && payload.rejected.length > 0) map.set('rejected', encodeRejections(payload.rejected.map(r => [r.id, r.code, r.retryable === true])))
   if (payload.casRejected !== undefined && payload.casRejected.length > 0) map.set('casRejected', encodeRejections(payload.casRejected.map(r => [r.hash, r.code, r.retryable === true])))
@@ -221,7 +226,7 @@ export function encodeHttpSyncPayload(payload: HttpSyncPayload): Uint8Array {
   return encodeCanonicalCbor(map)
 }
 
-export function decodeHttpSyncPayload(bytes: Uint8Array, maxBytes = 16 * 1024 * 1024): HttpSyncPayload {
+export function decodeHttpSyncPayload(bytes: Uint8Array, maxBytes = MAX_RESPONSE_BYTES): HttpSyncPayload {
   const decoded = assertCanonicalCbor(bytes, { ...DEFAULT_DECODE_LIMITS, maxBytes })
   if (!(decoded instanceof Map)) throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
   const map = decoded as ReadonlyMap<CborMapKey, CborValue>
@@ -233,8 +238,9 @@ export function decodeHttpSyncPayload(bytes: Uint8Array, maxBytes = 16 * 1024 * 
   const casPush = casPushRaw.map(item => ({ hash: item.id, bytes: item.bytes }))
   const casWant = decodeStringList(map.get('casWant'), 256)
   const meta = cborToMeta(map.get('meta'))
-  const more = map.get('more'), accepted = map.get('accepted')
+  const more = map.get('more'), casMore = map.get('casMore'), accepted = map.get('accepted')
   if (more !== undefined && more !== true) throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
+  if (casMore !== undefined && casMore !== true) throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
   if (accepted !== undefined && (typeof accepted !== 'bigint' || accepted < 0n || accepted > BigInt(HTTP_SYNC_MAX_ITEMS))) throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
   const rejected = decodeRejections(map.get('rejected'), HTTP_SYNC_MAX_ITEMS).map(([id, code, retryable]) => ({ id, code, ...(retryable ? { retryable: true } : {}) }))
   const casRejected = decodeRejections(map.get('casRejected'), 256).map(([hash, code, retryable]) => ({ hash, code, ...(retryable ? { retryable: true } : {}) }))
@@ -258,12 +264,65 @@ export function decodeHttpSyncPayload(bytes: Uint8Array, maxBytes = 16 * 1024 * 
     ...(casWant.length > 0 ? { casWant } : {}),
     ...(meta !== undefined ? { meta } : {}),
     ...(more === true ? { more: true } : {}),
+    ...(casMore === true ? { casMore: true } : {}),
     ...(accepted === undefined ? {} : { accepted: Number(accepted) }),
     ...(rejected.length > 0 ? { rejected } : {}),
     ...(casRejected.length > 0 ? { casRejected } : {}),
     ...(root === undefined ? {} : { root }),
     ...(unavailable.length > 0 ? { unavailable } : {}),
   }
+}
+
+/** CBOR's definite byte-string header; the transport's data arrays are always definite. */
+function cborByteStringHeadBytes(length: number): number {
+  return length < 24 ? 1 : length <= 0xff ? 2 : length <= 0xffff ? 3 : length <= 0xffff_ffff ? 5 : 9
+}
+
+/**
+ * Exact wire size without repeatedly copying megabytes of fact/CAS data while paging. The
+ * ordinary encoder measures every map key, array header, id, range and metadata field. Only
+ * byte-string bodies are replaced by empty strings, then their exact CBOR lengths restored.
+ */
+function httpSyncPayloadBytes(payload: HttpSyncPayload): number {
+  let bytes = 0
+  const empty = new Uint8Array(0)
+  const omitBytes = <T extends { readonly bytes: Uint8Array }>(items: readonly T[]): T[] => items.map(item => {
+    bytes += item.bytes.byteLength + cborByteStringHeadBytes(item.bytes.byteLength) - 1
+    return { ...item, bytes: empty }
+  })
+  const skeleton = {
+    ...payload,
+    push: omitBytes(payload.push),
+    ...(payload.casPush === undefined ? {} : { casPush: omitBytes(payload.casPush) }),
+  }
+  return encodeHttpSyncPayload(skeleton).byteLength + bytes
+}
+
+type PagedField = 'ranges' | 'want' | 'casWant' | 'unavailable' | 'push' | 'casPush'
+const PAGED_FIELDS: readonly PagedField[] = ['ranges', 'want', 'casWant', 'unavailable', 'push', 'casPush']
+
+/** Page whole entries, retaining every omitted entry in the caller's queues. */
+function pageHttpSyncPayload(payload: HttpSyncPayload, maxBytes: number): HttpSyncPayload {
+  if (httpSyncPayloadBytes(payload) <= maxBytes) return payload
+  const empty: HttpSyncPayload = { ...payload, ranges: [], want: [], casWant: [], unavailable: [], push: [], casPush: [] }
+  if (httpSyncPayloadBytes(empty) > maxBytes) throw new Error('HTTP_SYNC_METADATA_TOO_LARGE')
+  let page = empty
+  for (const field of PAGED_FIELDS) {
+    const items = payload[field] ?? []
+    // An individually impossible entry must fail explicitly, rather than silently disappear
+    // or occupy a queue forever. The other fields may get their own request/reply page.
+    for (const item of items) {
+      if (httpSyncPayloadBytes({ ...empty, [field]: [item] }) > maxBytes) throw new Error(`HTTP_SYNC_ITEM_TOO_LARGE:${field}`)
+    }
+    let lo = 0, hi = items.length
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2)
+      if (httpSyncPayloadBytes({ ...page, [field]: items.slice(0, mid) }) <= maxBytes) lo = mid
+      else hi = mid - 1
+    }
+    page = { ...page, [field]: items.slice(0, lo) }
+  }
+  return page
 }
 
 function encodeRejections(list: readonly (readonly [string, string, boolean])[]): CborValue[] {
@@ -318,6 +377,8 @@ export interface HttpSyncHandlerOptions {
   readonly store: BlindSyncStore
   readonly basePath?: string
   readonly maxRequestBytes?: number
+  /** Complete encoded reply budget, including CAS nodes and ranges (default and maximum 16 MiB). */
+  readonly maxResponseBytes?: number
   readonly maxPushPerReply?: number
   readonly maxPushBytesPerReply?: number
   readonly headers?: Readonly<Record<string, string>>
@@ -337,7 +398,9 @@ function toFactIdSet(ids: FactIdSet | readonly string[]): FactIdSet {
  */
 export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request: Request) => Promise<Response> {
   const basePath = (options.basePath ?? '').replace(/\/+$/u, '')
-  const maxRequestBytes = options.maxRequestBytes ?? 8 * 1024 * 1024
+  const maxRequestBytes = options.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES
+  const maxResponseBytes = options.maxResponseBytes ?? MAX_RESPONSE_BYTES
+  if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes <= 0 || maxResponseBytes > MAX_RESPONSE_BYTES) throw new RangeError('HTTP_SYNC_RESPONSE_LIMIT_INVALID')
   const maxPushPerReply = options.maxPushPerReply ?? 256
   const maxPushBytesPerReply = options.maxPushBytesPerReply ?? 4 * 1024 * 1024
 
@@ -436,12 +499,17 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
     const replyUnavailable = unavailable.slice(0, HTTP_SYNC_MAX_ITEMS)
     if (replyUnavailable.length < unavailable.length) more = true
 
-    const casNodes = incoming.casWant !== undefined && incoming.casWant.length > 0 && options.store.getCasNodes !== undefined
+    const offeredCas = incoming.casWant !== undefined && incoming.casWant.length > 0 && options.store.getCasNodes !== undefined
       ? await options.store.getCasNodes(scope, incoming.casWant)
       : []
+    const casByHash = new Map(offeredCas.map(node => [node.hash, node]))
+    const casNodes = [...new Set(incoming.casWant ?? [])].flatMap(hash => {
+      const node = casByHash.get(hash)
+      return node === undefined ? [] : [node]
+    })
 
     const meta = putMeta ?? (options.store.getMeta !== undefined ? await options.store.getMeta(scope) : undefined)
-    const reply = encodeHttpSyncPayload({
+    const candidate: HttpSyncPayload = {
       format: 'chronolog-http-sync/v3',
       ranges: replyRanges,
       push: boundedPush,
@@ -454,7 +522,37 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
       ...(casRejected.length > 0 ? { casRejected } : {}),
       root: localIds.summary(''),
       ...(replyUnavailable.length > 0 ? { unavailable: replyUnavailable } : {}),
-    })
+    }
+    let outgoing = candidate
+    if (httpSyncPayloadBytes(candidate) > maxResponseBytes) {
+      // Try the four small continuation-header shapes. Reserving an unnecessary flag can
+      // make an otherwise valid boundary-sized item appear impossible. A page is valid
+      // only when its reserved flags cover every kind of entry it actually deferred.
+      try {
+        let failure = new Error('HTTP_SYNC_RESPONSE_TOO_LARGE'), selected: HttpSyncPayload | undefined
+        for (const [reserveFacts, reserveCas] of [[false, false], [false, true], [true, false], [true, true]] as const) {
+          let page: HttpSyncPayload
+          try {
+            page = pageHttpSyncPayload({ ...candidate, ...(more || reserveFacts ? { more: true } : {}), ...(reserveCas ? { casMore: true } : {}) }, maxResponseBytes)
+          } catch (error) { failure = error instanceof Error ? error : failure; continue }
+          const deferredFacts = more || page.ranges.length < replyRanges.length || page.want.length < replyWant.length ||
+            page.push.length < boundedPush.length || (page.unavailable?.length ?? 0) < replyUnavailable.length
+          const deferredCas = (page.casPush?.length ?? 0) < casNodes.length
+          if ((deferredFacts && !more && !reserveFacts) || (deferredCas && !reserveCas)) continue
+          const { more: _more, casMore: _casMore, ...body } = page
+          selected = { ...body, ...(deferredFacts ? { more: true } : {}), ...(deferredCas ? { casMore: true } : {}) }
+          break
+        }
+        if (selected === undefined) throw failure
+        outgoing = selected
+      } catch (error) {
+        return new Response(JSON.stringify({ error: error instanceof Error ? error.message : 'HTTP_SYNC_RESPONSE_TOO_LARGE' }), {
+          status: 422, headers: { ...extraHeaders, 'Content-Type': 'application/json' },
+        })
+      }
+    }
+    const reply = encodeHttpSyncPayload(outgoing)
+    if (reply.byteLength > maxResponseBytes) return new Response('HTTP_SYNC_RESPONSE_TOO_LARGE', { status: 422, headers: extraHeaders })
     const headers = new Headers(options.headers)
     headers.set('Content-Type', HTTP_SYNC_V3_MEDIA_TYPE)
     headers.set('Cache-Control', 'no-store')
@@ -472,6 +570,8 @@ export interface HttpSyncClientOptions {
   readonly maxPushPerRequest?: number
   /** Pushed bytes per request (default 4 MiB). */
   readonly maxPushBytesPerRequest?: number
+  /** Complete encoded request budget, including CAS nodes, ids and ranges (default 8 MiB). */
+  readonly maxRequestBytes?: number
   /** Re-sends of a retryable refused fact or CAS node per `reconcile` call (default 3). */
   readonly maxRetries?: number
   /** Base backoff before re-sending retryable refusals, doubled per attempt (default 100 ms). */
@@ -602,6 +702,8 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
   const maxRounds = options.maxRounds ?? 256
   const maxPush = Math.min(options.maxPushPerRequest ?? 256, HTTP_SYNC_MAX_ITEMS)
   const maxPushBytes = options.maxPushBytesPerRequest ?? 4 * 1024 * 1024
+  const maxRequestBytes = options.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES
+  if (!Number.isSafeInteger(maxRequestBytes) || maxRequestBytes <= 0) throw new RangeError('HTTP_SYNC_REQUEST_LIMIT_INVALID')
   const maxRetries = options.maxRetries ?? 3
   const retryDelayMs = options.retryDelayMs ?? 100
   const headersFor = async (): Promise<Readonly<Record<string, string>>> =>
@@ -699,12 +801,14 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
       // A small set sends its ids themselves as the root range (a v3 `ids` range at prefix ''),
       // so the server answers with everything either side lacks in one round trip; a larger
       // set starts from the root summary and descends.
-      if (ids.count('') <= ROOT_ID_LIST_MAX) lists.push({ prefix: '', ids: ids.ids('') })
+      const rootList: ReconcileRange | undefined = ids.count('') <= ROOT_ID_LIST_MAX ? { prefix: '', ids: ids.ids('') } : undefined
+      if (rootList !== undefined && httpSyncPayloadBytes({ format: 'chronolog-http-sync/v3', ranges: [rootList], push: [], want: [] }) <= maxRequestBytes) lists.push(rootList)
       else summaries.push(ids.summary(''))
       let passRounds = 0, progress = 0, more = false, exchanged = false, newlyRefused = false
-      while (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length > 0 && rounds < maxRounds) {
+      const queued = (): number => summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + pendingCasWant.length
+      while (queued() + retryFacts.size + retryCas.length > 0 && rounds < maxRounds) {
         local.signal?.throwIfAborted()
-        if (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length === 0) {
+        if (queued() === 0) {
           // Only refused items are left: back off, then re-send them.
           await sleep(backoffMs, local.signal)
           backoffMs = 0
@@ -718,29 +822,33 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
         ranges.push(...lists.splice(0, HTTP_SYNC_MAX_RANGES - ranges.length))
         const pushIds = take(pushQueue, maxPush)
         const want = take(wantQueue, HTTP_SYNC_MAX_ITEMS)
-        const pushItems: HttpSyncFactItem[] = []
+        const offeredPush: HttpSyncFactItem[] = []
         let pushBytes = 0
         const produced = new Set<string>()
         for (const item of pushIds.length > 0 ? await local.getFacts(pushIds) : []) {
           produced.add(item.id)
-          if (pushItems.length > 0 && pushBytes + item.bytes.byteLength > maxPushBytes) { pushQueue.add(item.id); continue }
-          pushItems.push(item); pushBytes += item.bytes.byteLength
+          if (offeredPush.length > 0 && pushBytes + item.bytes.byteLength > maxPushBytes) { pushQueue.add(item.id); continue }
+          offeredPush.push(item); pushBytes += item.bytes.byteLength
         }
         // An id this side lists but cannot produce: the server lacks it and never will get it
         // from here. Compare without it, or the roots never match (`converged` stays false).
         let withheldNow = false
         for (const id of pushIds) if (!produced.has(id) && local.ids.has(id) && !withheld.has(id)) { withheld.add(id); withheldNow = true }
         if (withheldNow) { rebuild(); newlyRefused = true }
-        const sentCas = pendingCasPush.slice(0, 256)
-        const sentCasWant = pendingCasWant.slice(0, 256)
-        const body = encodeHttpSyncPayload({
+        const page = pageHttpSyncPayload({
           format: 'chronolog-http-sync/v3',
           ranges,
-          push: pushItems,
+          push: offeredPush,
           want,
-          ...(sentCas.length > 0 ? { casPush: sentCas } : {}),
-          ...(sentCasWant.length > 0 ? { casWant: sentCasWant } : {}),
-        })
+          casPush: pendingCasPush.slice(0, 256),
+          casWant: pendingCasWant.slice(0, 256),
+        }, maxRequestBytes)
+        for (const range of ranges.slice(page.ranges.length).reverse()) ('ids' in range ? lists : summaries).unshift(range)
+        for (const id of want.slice(page.want.length)) wantQueue.add(id)
+        for (const item of offeredPush.slice(page.push.length)) pushQueue.add(item.id)
+        const pushItems = page.push, sentCas = page.casPush ?? [], sentCasWant = page.casWant ?? []
+        const body = encodeHttpSyncPayload(page)
+        if (body.byteLength > maxRequestBytes) throw new Error('HTTP_SYNC_REQUEST_TOO_LARGE')
 
         const resp = await doFetch(`${base}/sync/${scope}`, {
           method: 'POST',
@@ -758,9 +866,19 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
         const reply = decodeHttpSyncPayload(new Uint8Array(await resp.arrayBuffer()))
         if (reply.meta !== undefined) lastMeta = reply.meta
         if (reply.more === true) more = true
+        if (reply.more === true) {
+          // A wanted settled fact is already in the comparison root. If its body was held
+          // back by reply pagination, range reconciliation cannot rediscover it for us.
+          const answered = new Set([...reply.push.map(item => item.id), ...(reply.unavailable ?? [])])
+          for (const id of page.want) if (!answered.has(id)) wantQueue.add(id)
+        }
         // Only now is the request delivered: refused nodes and facts are never counted as sent.
         pendingCasPush = pendingCasPush.slice(sentCas.length)
         pendingCasWant = pendingCasWant.slice(sentCasWant.length)
+        if (reply.casMore === true) {
+          const received = new Set((reply.casPush ?? []).map(node => node.hash))
+          pendingCasWant = [...new Set([...pendingCasWant, ...sentCasWant.filter(hash => !received.has(hash))])]
+        }
         for (const node of sentCas) answeredCas.add(node.hash)
         const casWant = reply.meta?.casWant
         if (local.getCasNodes !== undefined && Array.isArray(casWant)) {
@@ -817,12 +935,11 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
         for (const id of [...reply.want, ...step.push]) if (!rejected.has(id) && !retryFacts.has(id) && !refused.has(id) && !nameOnly(id)) pushQueue.add(id)
         for (const id of step.want) if (!ids.has(id)) wantQueue.add(id)
         // The server's post-request root equals ours and nothing is queued: converged, no confirming request.
-        if (reply.root !== undefined && sameSummary(reply.root, ids.summary('')) &&
-          summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length === 0) {
+        if (reply.root !== undefined && sameSummary(reply.root, ids.summary('')) && queued() + retryFacts.size + retryCas.length === 0) {
           return finish(rejected.size === 0 && casRejected.size === 0)
         }
       }
-      if (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length > 0) break // budget exhausted mid-pass
+      if (queued() + retryFacts.size + retryCas.length > 0) break // budget exhausted mid-pass
       // A single round with nothing exchanged means the root fingerprints matched.
       if (passRounds === 1 && !exchanged && !more) return finish(rejected.size === 0 && casRejected.size === 0)
       // Nothing new can move (rejected or unverifiable facts). A pass that refused facts for good

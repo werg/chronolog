@@ -85,7 +85,7 @@ export function stageHttpSyncFacts(session: ApplicationSession, scope: FactScope
       if (id !== item.id) continue
       items.push(item); bytes += item.bytes.byteLength; accepted.push(id)
     }
-    casNodes.push(...nodes)
+    for (const node of nodes) { casNodes.push(node); bytes += node.bytes.byteLength }
     if (items.length >= STAGE_MAX_FACTS || bytes >= STAGE_MAX_BYTES) await merge()
     return accepted
   }
@@ -208,8 +208,10 @@ export function connectHttpSync(session: ApplicationSession, options: HttpSyncLi
         ...(covered.size > 0 ? { covered } : {}),
         ...(casWant.length === 0 ? {} : { casWant }),
       })
-      // The round completed: those facts were delivered or reported refused.
-      for (const id of optimisticPush) fresh[scope].delete(id)
+      // Reaching the request budget is still a completed call. Only acknowledged facts (or
+      // permanent refusals) leave the delivery queue; paged or retryable facts remain pending.
+      const completed = result.converged ? optimisticPush : [...(result.delivered ?? []), ...(result.refused ?? []).map(item => item.id)]
+      for (const id of completed) fresh[scope].delete(id)
       reportPending()
       // Own envelopes the host now stores are settled: a later rotation does not rewrap them.
       if (scope === 'private' && result.delivered !== undefined) await session.settleDelivered(result.delivered)
