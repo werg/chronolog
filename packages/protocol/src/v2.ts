@@ -42,7 +42,12 @@ export type OperationVisibility = 'public' | 'encrypted'
 export type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue }
 export type EventPayload = JsonValue
 
-export const MAX_EVENT_BYTES = 16_384
+/**
+ * Maximum canonical JSON byte length for one application event payload or command/query input.
+ * Matches `canonicalJson`'s 64 KiB default bound so post-quantum payloads carrying multiple
+ * ML-DSA-65 public keys (3,904 hex chars each) and X-Wing sealed boxes fit without clipping.
+ */
+export const MAX_EVENT_BYTES = 65_536
 
 /**
  * The bound on one signed control operation (a public op whose updates all target `$*` topics),
@@ -360,7 +365,7 @@ export interface OperationAttestation {
   readonly signature: string
 }
 
-export const MAX_OP_ATTESTATION_BYTES = 8 * 1024
+export const MAX_OP_ATTESTATION_BYTES = 16 * 1024
 
 export interface OperationCore {
   readonly version: 1
