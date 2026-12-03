@@ -12,6 +12,7 @@ import {
   type BytesStore,
   type BytesStoreEntry,
   type CasPartition,
+  type CasPublication,
   type PutPackageInput,
 } from '@chronolog/records'
 import {
@@ -77,6 +78,7 @@ import { FactIdSet } from './reconcile.js'
 import { standardModuleHashes, standardModulesDigest } from './standard-modules.js'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
 import type { KeysPolicy } from './genesis.js'
+import { inputOwnership, inputRetentionDigest, retainDeclaredInputs } from './cas-ownership.js'
 import { decodeFactHeads, FACT_HEADS_KEY, FactStore } from './fact-store.js'
 import { FACT_PACK_OPS, FACT_PACKS_KEY } from './fact-packs.js'
 
@@ -302,6 +304,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   #gcMark = { written: 0, kept: 0 }
 
   readonly #replayCheckpoint: ReplayCheckpointCompiler
+  readonly #retainedInputs = new Set<string>()
   readonly #facts: FactStore
   readonly #keyGroups: KeyGroups
   readonly #roster: AdmissionRosterView
@@ -476,6 +479,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     }
     this.#casApi = new SessionContent({
       cas,
+      logId: this.logId,
       store: this.#store,
       prefix: this.#prefix,
       privateLog,
@@ -487,18 +491,25 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       submit,
       derivations: () => this.derivations,
     })
-    this.#replayCheckpoint = request => createReplayCheckpoint({
-      genesis: this.genesisBytes, cas: this.cas, inputs: request.inputs,
-      signedOperation: opId => this.#facts.signedOperation(opId), scope: request.scope,
-      evidence: request.evidence ?? this.#facts.evidenceList(),
-      pinnedFrontier: request.pinnedFrontier === undefined ? this.#admission.pinnedFrontier : request.pinnedFrontier,
-      ...(request.base === undefined ? {} : { base: request.base }),
-      ...(request.stateBase === undefined ? {} : { stateBase: request.stateBase }),
-      ...(request.throughMs === undefined ? {} : { throughMs: request.throughMs }),
-      ...(request.materialized === undefined ? {} : { materialized: request.materialized }),
-      ...(request.scope === 'control' ? {} : { branchInitialState: this.#kernels.branchInitialState }),
-      sandboxOptions: { ...sandboxOptions, ...(this.#kernels.sqliteDriver === undefined ? {} : { sqliteDriver: this.#kernels.sqliteDriver }) },
-    })
+    this.#replayCheckpoint = async request => {
+      const publication = await this.cas.beginPublication()
+      try {
+        const checkpoint = await createReplayCheckpoint({
+          genesis: this.genesisBytes, cas: publication.cas, inputs: request.inputs,
+          signedOperation: opId => this.#facts.signedOperation(opId), scope: request.scope,
+          evidence: request.evidence ?? this.#facts.evidenceList(),
+          pinnedFrontier: request.pinnedFrontier === undefined ? this.#admission.pinnedFrontier : request.pinnedFrontier,
+          ...(request.base === undefined ? {} : { base: request.base }),
+          ...(request.stateBase === undefined ? {} : { stateBase: request.stateBase }),
+          ...(request.throughMs === undefined ? {} : { throughMs: request.throughMs }),
+          ...(request.materialized === undefined ? {} : { materialized: request.materialized }),
+          ...(request.scope === 'control' ? {} : { branchInitialState: this.#kernels.branchInitialState }),
+          sandboxOptions: { ...sandboxOptions, ...(this.#kernels.sqliteDriver === undefined ? {} : { sqliteDriver: this.#kernels.sqliteDriver }) },
+        })
+        await publication.finish({ owners: inputOwnership(this.logId, [checkpoint.historyRef, checkpoint.derivation.drvRef, checkpoint.derivation.outputRef]) })
+        return checkpoint
+      } catch (error) { await publication.abort(); throw error }
+    }
     this.observations = new SessionObservations({
       logId: this.logId, session: this, evidence: () => this.#facts.evidenceList(),
       genesis: this.genesis, cas: this.cas,
@@ -659,8 +670,36 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   static async open<D extends ApplicationDefinition = ApplicationDefinition>(
     options: OpenApplicationSessionOptions<D>,
   ): Promise<ApplicationSession<D>> {
-    const cas = new ContentAddressedStore({ store: options.store })
     const initialSeq = (await options.store.latestChangeSeq?.()) ?? 0
+    let stored: readonly StoredItem[] | null = null
+    const initialWrites: { readonly key: string; readonly value: Uint8Array }[] = []
+
+    // Private CAS grants are bound to the verified log identity before any stored nodes are
+    // indexed or supplied nodes imported. The host-facing applicationId is only an alias.
+    let genesisBytes: Uint8Array | null
+    let storedGenesisKey: string | undefined
+    if (options.genesis !== undefined) {
+      genesisBytes = options.genesis instanceof Uint8Array ? options.genesis.slice() : encodeLogGenesis(options.genesis)
+    } else {
+      if (options.logId !== undefined) storedGenesisKey = `v2/${options.logId}/genesis`
+      else {
+        stored = await readStoreKeysOrEntries(options.store)
+        storedGenesisKey = stored.find(item => item.key.startsWith('v2/') && item.key.endsWith('/genesis'))?.key
+      }
+      const item = stored?.find(entry => entry.key === storedGenesisKey)
+      genesisBytes = storedGenesisKey === undefined ? null : item?.value ?? await options.store.get(storedGenesisKey)
+    }
+    if (genesisBytes === null) throw new Error('SESSION_GENESIS_NOT_FOUND')
+    const knownLogId = bytesToHex(genesisLogId(genesisBytes))
+    const genesisKey = `v2/${knownLogId}/genesis`
+    if ((options.logId !== undefined && options.logId !== knownLogId) ||
+      (storedGenesisKey !== undefined && storedGenesisKey !== genesisKey)) throw new Error('SESSION_CHAIN_ID_MISMATCH')
+    if (options.genesis !== undefined) {
+      const existing = await options.store.get(genesisKey)
+      if (existing !== null && !sameBytes(existing, genesisBytes)) throw new Error('SESSION_GENESIS_MISMATCH')
+      if (existing === null) initialWrites.push({ key: genesisKey, value: genesisBytes })
+    }
+    const cas = new ContentAddressedStore({ store: options.store, scope: knownLogId })
 
     // Warm open reads keys, not history: CAS nodes are indexed from their keys (read on first
     // use), and facts the sealed local cache folded are held from their keys too (see #hydrate).
@@ -668,11 +707,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     // A device that has opened this log before (its sealed local cache is listed under the log's
     // prefix) lists only the log's keys: CAS nodes stay unlisted and are read on first use
     // (`markPartial`), so the listing does not grow with the CAS.
-    const knownLogId = options.genesis !== undefined
-      ? bytesToHex(genesisLogId(options.genesis instanceof Uint8Array ? options.genesis : encodeLogGenesis(options.genesis)))
-      : options.logId
-    let stored: readonly StoredItem[] | null = null
-    if (knownLogId !== undefined && options.store.keys !== undefined) {
+    if (stored === null && options.store.keys !== undefined) {
       const logKeys = await options.store.keys(`v2/${knownLogId}/`)
       if (logKeys.includes(`v2/${knownLogId}/materialized-cache`)) {
         stored = logKeys.map(key => ({ key }))
@@ -682,62 +717,71 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     stored ??= await readStoreKeysOrEntries(options.store)
     perfCount('session.open.listed', stored.length)
     const logItems: StoredItem[] = []
-    let discoveredGenesisKey: string | null = null
     for (const item of stored) {
       if (item.value === undefined ? cas.indexPersistedKey(item.key) : cas.indexPersistedEntry(item as BytesStoreEntry, { verifyHash: false })) continue
+      // These records are checked by open itself; neither is a fact to hydrate or replay.
+      if (item.key === genesisKey || item.key === `v2/${knownLogId}/retained-initial-inputs`) continue
       logItems.push(item)
-      if (discoveredGenesisKey === null && item.key.startsWith('v2/') && item.key.endsWith('/genesis')) discoveredGenesisKey = item.key
-    }
-    const valueOf = async (key: string): Promise<Uint8Array | null> => {
-      const item = logItems.find(e => e.key === key)
-      return item === undefined ? null : item.value ?? await options.store.get(key)
     }
 
-    if (options.casNodes !== undefined && options.casNodes.length > 0) {
-      await cas.putManyVerified(options.casNodes)
-    }
-    // The audited standard modules are part of every replica; peers never ship them (sync v3).
-    // A marker key names the set seeded, so a warm open (CAS unlisted) need not probe each node.
-    const standardMarker = knownLogId === undefined ? null : `v2/${knownLogId}/standard-modules/${standardModulesDigest()}`
-    if (standardMarker === null || !stored.some(item => item.key === standardMarker)) {
-      const missingStandard = Object.values(STANDARD_MODULE_SOURCES)
-        .map(src => utf8(src))
-        .filter(bytes => !cas.hasSync(computeCasHash(bytes, []), 'public'))
-      for (const bytes of missingStandard) await cas.put(bytes, [], 'public')
-      if (standardMarker !== null) await options.store.put(standardMarker, new Uint8Array([1]), { durability: 'relaxed' })
-    }
-
-    let genesisBytes: Uint8Array | null
-    if (options.genesis !== undefined) {
-      genesisBytes = options.genesis instanceof Uint8Array
-        ? options.genesis.slice()
-        : encodeLogGenesis(options.genesis)
-      const logId = bytesToHex(genesisLogId(genesisBytes))
-      if (options.logId !== undefined && options.logId !== logId) {
-        throw new Error('SESSION_CHAIN_ID_MISMATCH')
+    const publication = await cas.beginPublication()
+    let openedSession: ApplicationSession<D> | undefined
+    try {
+      if (options.casNodes !== undefined && options.casNodes.length > 0) {
+        await publication.cas.putManyVerified(options.casNodes)
       }
-      const existing = await valueOf(`v2/${logId}/genesis`)
-      if (existing !== null && !sameBytes(existing, genesisBytes)) {
-        throw new Error('SESSION_GENESIS_MISMATCH')
+      // The audited standard modules are part of every replica; peers never ship them (sync v3).
+      // A marker key names the set seeded, so a warm open (CAS unlisted) need not probe each node.
+      const standardMarker = `v2/${knownLogId}/standard-modules/${standardModulesDigest()}`
+      if (!stored.some(item => item.key === standardMarker)) {
+        const missingStandard = Object.values(STANDARD_MODULE_SOURCES)
+          .map(src => utf8(src))
+          .filter(bytes => !cas.hasSync(computeCasHash(bytes, []), 'public'))
+        for (const bytes of missingStandard) await publication.cas.put(bytes, [], 'public')
+        initialWrites.push({ key: standardMarker, value: new Uint8Array([1]) })
       }
-      if (existing === null) await options.store.put(`v2/${logId}/genesis`, genesisBytes, { durability: 'strict' })
-    } else if (options.logId !== undefined) {
-      genesisBytes = await valueOf(`v2/${options.logId}/genesis`)
-    } else {
-      genesisBytes = discoveredGenesisKey === null ? null : await valueOf(discoveredGenesisKey)
-    }
-    if (genesisBytes === null) throw new Error('SESSION_GENESIS_NOT_FOUND')
 
-    const session = new ApplicationSession<D>(options, genesisBytes, cas, initialSeq)
-    if (options.epochKeys !== undefined) {
-      for (const [epoch, key] of options.epochKeys) await session.installEpochKey(epoch, key)
+      const session = new ApplicationSession<D>(options, genesisBytes, cas, initialSeq)
+      openedSession = session
+      const roots = new Set([...standardModuleHashes(), ...session.#kernel.inputRoots(), ...(options.casNodes ?? []).map(node => node.hash)])
+      if (cas.retention.supported) {
+        // Input ownership only grows. One bounded receipt records the last complete initial
+        // set, avoiding a reread of every ownership bucket on an unchanged warm open. A changed
+        // set must finish all durable unions before its receipt is published. Concurrent opens
+        // may replace this hint, but cannot remove each other's already retained inputs.
+        const receiptKey = `v2/${knownLogId}/retained-initial-inputs`
+        const receipt = inputRetentionDigest(roots)
+        const prior = stored.find(item => item.key === receiptKey)
+        const priorBytes = prior === undefined ? null : prior.value ?? await options.store.get(receiptKey)
+        if (priorBytes === null || !sameBytes(priorBytes, receipt)) {
+          await retainDeclaredInputs(cas, session.logId, roots)
+          initialWrites.push({ key: receiptKey, value: receipt })
+        }
+      }
+      await publication.finish({ writes: initialWrites })
+      for (const root of roots) session.#retainedInputs.add(root)
+      if (options.epochKeys !== undefined) {
+        for (const [epoch, key] of options.epochKeys) await session.installEpochKey(epoch, key)
+      }
+      for (const [group, key] of Object.entries(options.groupEpochKeys ?? {})) await session.installEpochKey(0, key, group)
+      await session.#hydrate(logItems)
+      session.#facts.clearDelta() // facts loaded from local storage are not news to any peer
+      await session.#rematerialize()
+      await session.#facts.settleLocalPending(pk => session.isMember(pk))
+      return session
+    } catch (error) {
+      if (openedSession !== undefined) {
+        openedSession.#closed = true
+        openedSession.#lifetime.abort(new Error('SESSION_OPEN_FAILED'))
+        if (openedSession.#cachePersistTimer !== undefined) clearTimeout(openedSession.#cachePersistTimer)
+        openedSession.#kernels.dispose()
+        await openedSession.#kernels.retentionSettled
+        await openedSession.#snapshots.close()
+        await openedSession.content.close()
+      }
+      await publication.abort()
+      throw error
     }
-    for (const [group, key] of Object.entries(options.groupEpochKeys ?? {})) await session.installEpochKey(0, key, group)
-    await session.#hydrate(logItems)
-    session.#facts.clearDelta() // facts loaded from local storage are not news to any peer
-    await session.#rematerialize()
-    await session.#facts.settleLocalPending(pk => session.isMember(pk))
-    return session
   }
 
   get signal(): AbortSignal { return this.#lifetime.signal }
@@ -1161,9 +1205,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     perfCount('session.open.warm')
     const packsKey = `${prefix}${FACT_PACKS_KEY}`
     let heads = new Map<string, EnvelopeHead>()
-    for (const entry of await read(items.filter(i => i.key === cacheKey || i.key === headsKey || i.key === packsKey).map(i => i.key))) {
-      if (entry.key === cacheKey) await this.#ingestStoreEntry(entry)
-      else if (entry.key === packsKey) this.#facts.adoptPacks(entry.value, { defer: true })
+    // The cache reader acquires the current pointer and its graph under a retention revision.
+    // Do not fetch a stale copy here first: it cannot be reused across that ownership fence.
+    await this.#snapshots.hydrateLocalCache()
+    for (const entry of await read(items.filter(i => i.key === headsKey || i.key === packsKey).map(i => i.key))) {
+      if (entry.key === packsKey) this.#facts.adoptPacks(entry.value, { defer: true })
       else { try { heads = decodeFactHeads(entry.value) } catch { /* rebuilt below */ } }
     }
     const logIds = new Map<string, Uint8Array>([[this.logId, hexToBytes(this.logId)]])
@@ -1229,7 +1275,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       }
       return false
     }
-    if (rest === 'materialized-cache') { await this.#snapshots.hydrateLocalCache(entry.value); return false }
+    if (rest === 'materialized-cache') { await this.#snapshots.hydrateLocalCache(); return false }
     if (rest === PENDING_SNAPSHOT_KEY) { this.#snapshots.restagePendingBundle(entry.value); return false }
     if (rest === PENDING_CONTROL_SNAPSHOT_KEY) { this.#controlSnapshots.restagePendingBundle(entry.value); return false }
     if (rest === CONTROL_CACHE_KEY) { await this.#controlSnapshots.hydrateOwn(entry.value); return false }
@@ -1978,7 +2024,18 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   async #rematerialize(): Promise<void> {
-    return perfTimeAsync('session.rematerialize', () => this.#rematerializeNow())
+    return perfTimeAsync('session.rematerialize', async () => {
+      try { await this.#rematerializeNow() } finally { await this.#retainInputs() }
+    })
+  }
+
+  async #retainInputs(): Promise<void> {
+    if (!this.cas.retention.supported) return
+    const added = new Set<string>()
+    for (const kernel of this.#kernels.all()) for (const root of kernel.inputRoots()) if (!this.#retainedInputs.has(root)) added.add(root)
+    if (added.size === 0) return
+    await retainDeclaredInputs(this.cas, this.logId, added)
+    for (const root of added) this.#retainedInputs.add(root)
   }
 
   async #rematerializeNow(): Promise<void> {
@@ -2428,21 +2485,18 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   async forkSql(topic: string): Promise<SqlBranch> {
     await this.#flushPendingMaterialization()
     this.#assertObservationHistory()
-    const topicState = this.#kernel.topic(topic) as { readonly dbRoot?: unknown } | null
-    const baseRoot = topicState !== null && typeof topicState === 'object' && typeof topicState.dbRoot === 'string'
-      ? topicState.dbRoot
-      : null
-    // The partition the kernel writes this topic's pages to: public only for `$*` topics of a
-    // private log (public ops), private otherwise (TopicKernel `casPartition`).
-    const partition: CasPartition = (this.genesis.privateLog && isControlTopic(topic)) ? 'public' : 'private'
-    return openSqlBranch({
-      topic,
-      baseRoot,
-      cas: this.cas,
-      partition,
-      driver: await this.#kernels.loadSqlite(),
-      actor: this.identity.publicKey,
-    })
+    const driver = await this.#kernels.loadSqlite()
+    const kernel = this.#kernel
+    const releaseKernel = this.#kernels.retain(kernel)
+    let releaseGraph: (() => void) | undefined
+    try {
+      const held = await kernel.pinState(() => kernel.topic(topic) as { readonly dbRoot?: unknown } | null)
+      releaseGraph = held.release
+      const baseRoot = held.value !== null && typeof held.value.dbRoot === 'string' ? held.value.dbRoot : null
+      const branch = openSqlBranch({ topic, baseRoot, cas: this.cas,
+        partition: this.genesis.privateLog && isControlTopic(topic) ? 'public' : 'private', driver, actor: this.identity.publicKey })
+      return { ...branch, close: () => { try { branch.close() } finally { held.release(); releaseKernel() } } }
+    } catch (error) { releaseGraph?.(); releaseKernel(); throw error }
   }
 
   #finalityGuard(view: 'local' | 'final'): void {
@@ -2467,8 +2521,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const kernel = viewKind === 'final' ? this.#kernels.final : this.#kernel
     // The view pins its kernel: a swap while the view is held (snapshot settlement, SQLite upgrade)
     // must not dispose the kernel its queries run on.
-    const release = kernel === null ? undefined : this.#kernels.retain(kernel)
-    return createReadView(this.applicationId, kernel, kernel === null ? this.revision(viewKind) : toMaterializedRevision(kernel.revision(viewKind), this.#basis()), release)
+    if (kernel === null) return createReadView(this.applicationId, null, this.revision(viewKind))
+    const releaseKernel = this.#kernels.retain(kernel)
+    let releaseGraph: (() => void) | undefined
+    try {
+      const held = await kernel.pinState(() => createReadView(this.applicationId, kernel,
+        toMaterializedRevision(kernel.revision(viewKind), this.#basis()), () => { releaseGraph?.(); releaseKernel() }))
+      releaseGraph = held.release
+      return held.value
+    } catch (error) { releaseKernel(); throw error }
   }
 
   /** Capture a coherent read view, run `fn`, and release retained GC pins automatically. */
@@ -2591,21 +2652,30 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     }
     const updates: TopicUpdate[] = [options.observed === undefined ? memberUpdate(options) : {topic:'$admission',input:{action:'admitObserved',...options.observed,member:{publicKey:options.publicKey,wrapKey:options.wrapKey ?? null}}}]
     const unlinkedGroups: string[] = []
-    if (this.genesis.privateLog && (options.reader ?? true) && options.wrapKey) {
-      const effectiveDefaultHistory = options.history ?? this.#keyGroups.keysPolicy().history ?? 'visible'
-      const defaultUpdates = await this.#keyGroups.admissionKeyUpdates({
-        publicKey: options.publicKey,
-        ...(options.wrapKey ? { wrapKey: options.wrapKey } : {}),
-      }, options.history)
-      updates.push(...defaultUpdates)
-      if (effectiveDefaultHistory === 'from-join' && defaultUpdates.length > 0) unlinkedGroups.push(DEFAULT_KEY_GROUP)
-      // Every held key group whose member policy selects the newcomer (`group-policy.ts`).
-      const sourcePolicy=options.observed === undefined ? undefined : (this.topic('$admission') as {admission?:{observationSources?:Record<string,{accountId?:string}>}} | null)?.admission?.observationSources?.[options.observed.source]
-      const policyGrants = await this.#keyGroups.policyGrantUpdates({...policyMemberOf(options),...(sourcePolicy?.accountId ? {accountId:sourcePolicy.accountId} : {})})
-      updates.push(...policyGrants.updates)
-      unlinkedGroups.push(...policyGrants.unlinkedGroups)
+    const publications: CasPublication[] = []
+    try {
+      if (this.genesis.privateLog && (options.reader ?? true) && options.wrapKey) {
+        const effectiveDefaultHistory = options.history ?? this.#keyGroups.keysPolicy().history ?? 'visible'
+        const defaultUpdates = await this.#keyGroups.admissionKeyUpdates({
+          publicKey: options.publicKey,
+          ...(options.wrapKey ? { wrapKey: options.wrapKey } : {}),
+        }, options.history)
+        updates.push(...defaultUpdates.updates)
+        publications.push(...defaultUpdates.publications)
+        if (effectiveDefaultHistory === 'from-join' && defaultUpdates.updates.length > 0) unlinkedGroups.push(DEFAULT_KEY_GROUP)
+        // Every held key group whose member policy selects the newcomer (`group-policy.ts`).
+        const sourcePolicy=options.observed === undefined ? undefined : (this.topic('$admission') as {admission?:{observationSources?:Record<string,{accountId?:string}>}} | null)?.admission?.observationSources?.[options.observed.source]
+        const policyGrants = await this.#keyGroups.policyGrantUpdates({...policyMemberOf(options),...(sourcePolicy?.accountId ? {accountId:sourcePolicy.accountId} : {})})
+        updates.push(...policyGrants.updates)
+        publications.push(...policyGrants.publications)
+        unlinkedGroups.push(...policyGrants.unlinkedGroups)
+      }
+    } catch (error) {
+      await Promise.all(publications.map(publication => publication.abort()))
+      throw error
     }
     const op = await this.submit({ visibility: 'public', awaitMaterialized: true, updates, ...opFields(options) })
+    for (const publication of publications) await publication.finish()
     if (unlinkedGroups.length > 0 && (await op.materialized()).outcome === 'accepted') {
       for (const group of unlinkedGroups) {
         await this.#keyGroups.reanchorGroupMetadata(group, op.id)
@@ -2677,9 +2747,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     await this.#flushPendingMaterialization()
     // `$admission` only lets a reader lose access after an EARLIER update of the same op rotated
     // every key group (with `rotateOnRemove`) whose latest epoch it holds, so rotations go first.
-    const updates = await this.#keyGroups.removalRotations(publicKey, options.rotateEpoch)
-    updates.push({ topic: '$admission', input: { action: 'removeMember', publicKey } })
-    return this.submit({ visibility: 'public', awaitMaterialized: true, updates, ...opFields(options) })
+    const prepared = await this.#keyGroups.removalRotations(publicKey, options.rotateEpoch)
+    const updates = [...prepared.updates, { topic: '$admission', input: { action: 'removeMember', publicKey } }]
+    const operation = await this.submit({ visibility: 'public', awaitMaterialized: true, updates, ...opFields(options) })
+    for (const publication of prepared.publications) await publication.finish()
+    return operation
   }
 
   publishRelease(options: Parameters<SessionContent['publishRelease']>[0]): Promise<ApplicationOperation> {
@@ -3009,20 +3081,27 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     check(Object.keys(executionState).every(partition => partition === 'public'), 'MOUNT_PRIVATE_EXECUTION_FORBIDDEN')
     check(!privateLog || Object.keys(topics).every(isControlTopic), 'MOUNT_PRIVATE_TOPICS_FORBIDDEN')
     check(computeStateRoot(topics, privateLog, executionState) === stateRoot, 'MOUNT_STATE_ROOT_MISMATCH')
-    if (casNodes.length > 0) await this.cas.putManyVerified(casNodes)
-    const payload: Record<string, JsonValue> = {
-      action: 'update',
-      name,
-      logId,
-      privateLog,
-      stateRoot,
-      topics,
-      executionState,
-      casRoots: [...new Set(casNodes.map(n => n.hash))].sort(),
-      ...(options.trustedSigners !== undefined ? { trustedSigners: [...options.trustedSigners] } : {}),
-      ...(signer !== undefined && signature !== undefined ? { signer, signature } : {}),
-    }
-    return this.submit({ visibility: 'public', awaitMaterialized: true, ...opFields(options), updates: [{ topic: '$mounts', input: payload }] })
+    const publication = await this.cas.beginPublication()
+    let submitting = false
+    try {
+      if (casNodes.length > 0) await publication.cas.putManyVerified(casNodes)
+      const payload: Record<string, JsonValue> = {
+        action: 'update',
+        name,
+        logId,
+        privateLog,
+        stateRoot,
+        topics,
+        executionState,
+        casRoots: [...new Set(casNodes.map(n => n.hash))].sort(),
+        ...(options.trustedSigners !== undefined ? { trustedSigners: [...options.trustedSigners] } : {}),
+        ...(signer !== undefined && signature !== undefined ? { signer, signature } : {}),
+      }
+      submitting = true
+      const operation = await this.submit({ visibility: 'public', awaitMaterialized: true, ...opFields(options), updates: [{ topic: '$mounts', input: payload }] })
+      await publication.finish()
+      return operation
+    } catch (error) { if (!submitting) await publication.abort(); throw error }
   }
 
   /**
@@ -3090,20 +3169,28 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const ingested = await this.#factsLock.run(async () => {
       if (this.#closed) throw new Error('SESSION_CLOSED')
       if (facts.genesisBytes !== undefined) check(sameBytes(facts.genesisBytes, this.genesisBytes), 'FACTS_GENESIS_MISMATCH')
-      const addedCas = facts.casNodes !== undefined && facts.casNodes.length > 0 ? await this.cas.putManyVerified(facts.casNodes) : 0
-      const result = await this.#facts.ingest(facts, source, pk => this.isMember(pk))
+      const publication = facts.casNodes !== undefined && facts.casNodes.length > 0 ? await this.cas.beginPublication() : null
+      let persistenceStarted = false
+      try {
+      const addedCas = publication === null ? 0 : await publication.cas.putManyVerified(facts.casNodes)
+      const result = await this.#facts.ingest(facts, source, pk => this.isMember(pk), () => { persistenceStarted = true })
       const materialize = result.materialize || addedCas > 0
       // The attestations and checkpoint signatures the reducers will check, verified in parallel now.
       if (materialize) await prewarmReducerSignatures(facts.publicOps ?? [], facts.evidence ?? [], this.#hostKeys())
       const announce = result.changed || addedCas > 0
       if (announce && announceNow) this.#facts.emit()
-      return { materialize, changed: result.changed, announce, retained: result.retainedOpIds }
+      return { materialize, changed: result.changed, announce, retained: result.retainedOpIds, publication }
+      } catch (error) {
+        if (!persistenceStarted) await publication?.abort()
+        throw error
+      }
     })
     const materialized = (async () => {
       if (ingested.materialize) await this.#scheduleMaterialize()
       else if (ingested.changed) this.#emitStatus()
       if (ingested.retained.length > 0) await this.#factsLock.run(() => this.#facts.settleLocalPending(pk => this.isMember(pk), ingested.retained))
       if (ingested.announce) this.#facts.emit()
+      await ingested.publication?.finish()
     })()
     return { materialized }
   }
@@ -3119,6 +3206,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     await this.#flushPendingMaterialization()
     return this.#serial(async () => {
       if (this.#materializeDirty) await this.#rematerialize()
+      await this.#persistLocal()
+      await this.#kernels.retentionSettled
       return this.#collectNow()
     })
   }
@@ -3158,12 +3247,14 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         try { await this.#persistLocal() } catch { /* ignore on close */ }
       }
       await Promise.all([this.#snapshots.pendingBundleWrites, this.#controlSnapshots.pendingBundleWrites])
+      await this.#snapshots.close()
       this.#visibilityCleanup?.()
       this.#closed = true
       this.observations.close()
       this.#lifetime.abort(new Error('SESSION_CLOSED'))
       this.#emitStatus()
       this.#kernels.dispose()
+      await this.#kernels.retentionSettled
       await this.wipeSecrets()
       await this.content.close()
       await this.#release()

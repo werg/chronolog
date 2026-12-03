@@ -26,6 +26,12 @@ Every structured node is canonical CBOR (or canonical JSON for nodes reducers pa
 | `chronolog-attestation/v1` | The claim envelope: ML-DSA-65-signed `drvRef -> outputRef` for `kind` `build`, `publication`, `state`, `control` or `checkpoint`, or an `audit` verdict on an `outputRef`. See [Derivations](DERIVATIONS.md#claims). |
 | `chronolog-keytree-dag/v1` | TreeKEM epoch root, with `chronolog-keytree-subtree/v1` and `chronolog-keytree-leaves/v1` children ([group rotation](SUBLINEAR_GROUP_ROTATION.md)). |
 
+### Local retention and publication
+
+Logs sharing a device store also share CAS bytes. Garbage collection uses the store's durable ownership catalogue, including closed logs, retained content, pending publications and captured reads. Content eviction retires only that cache generation; it cannot delete another log's resources. A stale download cannot republish into a discarded generation.
+
+Session package installation, reducer updates and releases hold intermediate CAS nodes through signed submission. `session.evaluateDerivation()` publishes its memo pointer and the exact derivation/output roots atomically, keeps an already captured memo readable across concurrent changes, and leaves unrelated build intermediates collectible. Direct low-level CAS writes create unrooted values: producers must use a scoped publication and transfer its final roots to durable ownership before releasing it. The [records package](../packages/records/README.md) documents that API; [session producer tests](../packages/peer-session/src/session-content-retention.test.ts) cover close, concurrent collection and cold memo reuse.
+
 ### Execution state and replay history
 
 Both execution state (`chronolog-exec/v2`) and replay history (`chronolog-history/v3`) use deterministic 256-bucket binary CBOR maps keyed by 32-byte digests, omitting empty buckets so roots are canonical and independent of insertion order:

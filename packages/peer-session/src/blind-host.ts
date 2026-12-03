@@ -573,9 +573,9 @@ export class BlindHostControl {
   }
 
   /**
-   * Forget public CAS nodes this replica holds (a node the host refused for quota, or deleted as
-   * unreferenced). Returns how many were dropped. Ops that still need a dropped node report it in
-   * `pendingDependencies` on their next fold until it is added again.
+   * Drop unused public CAS nodes (for example, a transferred node refused for quota). Shared
+   * retention protects live state, captured views and declared durable dependencies. Returns
+   * how many unretained nodes were removed; it never evicts a live reducer to satisfy a quota.
    */
   dropCasNodes(hashes: readonly string[]): Promise<number> {
     return this.#serial(() => this.#cas.deleteNodes(hashes, 'public'))

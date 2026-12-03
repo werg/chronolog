@@ -1,5 +1,5 @@
 import { bytesToHex, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
-import { assertValidReducersConfig, encodeCanonicalJsonCbor, isControlTopic, isKeyGroupId, normalizeJsonValue, type ExecutionState, type JsonValue, type LogGenesis } from '@chronolog/protocol'
+import { assertValidPrivateReducersConfig, assertValidReducersConfig, encodeCanonicalJsonCbor, isControlTopic, isKeyGroupId, normalizeJsonValue, privatePublicationsGroupOf, privateReducersGroupOf, privateSealsGroupOf, selfIdentifiedGroupOf, type ExecutionState, type JsonValue, type LogGenesis, type TopicBinding } from '@chronolog/protocol'
 
 /** Encrypted initial state of one branch partition. The immutable genesis commits this descriptor. */
 export interface BranchBootstrapGroup {
@@ -38,14 +38,40 @@ export function branchBootstrapGroups(genesis: LogGenesis): Readonly<Record<stri
   return out
 }
 
+/** Resolve branch bindings with the same public precedence and private namespaces as the kernel. */
+export function branchTopicBindings(topics: Readonly<Record<string, JsonValue>>, privateLog: boolean): Readonly<Record<string, TopicBinding>> {
+  const pub = assertValidReducersConfig(topics.$reducers)
+  const bindings: Record<string, TopicBinding> = { ...pub.topics }
+  if (!privateLog) return bindings
+  for (const [name, raw] of Object.entries(topics)) {
+    const group = privateReducersGroupOf(name)
+    if (group === null || raw === null) continue
+    const config = assertValidPrivateReducersConfig(raw, pub.imports, group)
+    for (const [topic, binding] of Object.entries(config.topics)) if (!Object.hasOwn(bindings, topic)) bindings[topic] = binding
+  }
+  for (const topic of Object.keys(topics)) {
+    if (Object.hasOwn(bindings, topic)) continue
+    const reducers = privateReducersGroupOf(topic), seals = privateSealsGroupOf(topic), publications = privatePublicationsGroupOf(topic)
+    const group = reducers ?? seals ?? publications
+    if (group === null) continue
+    const module = reducers !== null ? 'chronolog/admission' : seals !== null ? 'chronolog/seals' : 'chronolog/publications'
+    if (!Object.hasOwn(pub.imports, module)) continue
+    bindings[topic] = { module, export: reducers !== null ? 'privateReducers' : seals !== null ? 'privateSeals' : 'signedReleases',
+      ...(publications === null ? {} : { config: { contentGroup: group } }), ...(group === 'default' ? {} : { group }) }
+  }
+  return bindings
+}
+
 /** Validate decrypted origin state before a kernel treats it as genesis state. */
-export function verifyBranchInitialState(genesis: LogGenesis, state: BranchInitialState): BranchInitialState {
+export function verifyBranchInitialState(genesis: LogGenesis, state: BranchInitialState, expectedGroup?: string): BranchInitialState {
   const descriptors = branchBootstrapGroups(genesis)
-  const config = assertValidReducersConfig(genesis.initialTopics.$reducers)
+  if (Object.keys(state.topics).some(isControlTopic)) throw new Error('BRANCH_BOOTSTRAP_TOPIC_INVALID')
+  const bindings = branchTopicBindings({ ...genesis.initialTopics, ...state.topics }, genesis.privateLog)
   const groups: Record<string, Record<string, JsonValue>> = {}
   for (const [topic, value] of Object.entries(state.topics)) {
-    if (isControlTopic(topic) || config.topics[topic] === undefined) throw new Error('BRANCH_BOOTSTRAP_TOPIC_INVALID')
-    const group = config.topics[topic].group ?? 'default'
+    if (isControlTopic(topic) || bindings[topic] === undefined) throw new Error('BRANCH_BOOTSTRAP_TOPIC_INVALID')
+    const group = bindings[topic].group ?? selfIdentifiedGroupOf(topic) ?? 'default'
+    if (expectedGroup !== undefined && group !== expectedGroup) throw new Error('BRANCH_BOOTSTRAP_GROUP_MISMATCH')
     if (descriptors[group] === undefined) throw new Error('BRANCH_BOOTSTRAP_GROUP_INVALID')
     const normalized = normalizeJsonValue(value)
     if (encodeCanonicalJsonCbor(normalized).length > genesis.limits.maxTopicStateBytes) throw new Error('BRANCH_BOOTSTRAP_TOPIC_TOO_LARGE')
@@ -53,6 +79,7 @@ export function verifyBranchInitialState(genesis: LogGenesis, state: BranchIniti
   }
   const executionState: Record<string, string> = {}
   for (const [group, root] of Object.entries(state.executionState)) {
+    if (expectedGroup !== undefined && group !== expectedGroup) throw new Error('BRANCH_BOOTSTRAP_GROUP_MISMATCH')
     if (!isKeyGroupId(group) || descriptors[group] === undefined || typeof root !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(root)) {
       throw new Error('BRANCH_BOOTSTRAP_EXECUTION_INVALID')
     }

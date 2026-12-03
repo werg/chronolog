@@ -401,6 +401,14 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       if (ids.length === 0 || (scope === 'private' && !privateAllowed())) return Promise.resolve()
       return session.exportFactsById(scope, ids).then(sendFactBatches)
     }
+    // Preparing local bytes may yield, but every selected fact must enter the ordered outbox
+    // before the reconciliation reply that accounts for it. Do not wait for wire drain here:
+    // the receive pump must remain available while the peer is sending its own fact batches.
+    const queueFactIds = async (scope: FactScope, ids: readonly string[], requestId = ''): Promise<void> => {
+      const allowed = scope === 'public' || privateAllowed()
+      const facts = allowed ? await session.exportFactsById(scope, ids) : { publicOps: [], encryptedEnvelopes: [], evidence: [] }
+      void sendFactBatches(facts, requestId).catch(error => { lifetime.abort(error) })
+    }
 
     // ---- live push of new facts (never echo facts back to the link that delivered them) ----
     const livePending: { scope: FactScope; id: string }[] = []
@@ -470,17 +478,26 @@ export async function connectApplicationPeer(session: ApplicationSession, option
     const requestedPublicCas = new Set<string>()
     const requestedPrivateCas = new Set<string>()
     let peerVerified = !session.genesis.privateLog
-    const pullMissingCas = async (): Promise<void> => {
-      for (let attempt = 0; attempt < 8 && !signal.aborted; attempt++) {
-        const asked = privateAllowed() && peerVerified ? requestedPrivateCas : requestedPublicCas
-        const missing = session.missingCasDependencies().filter(hash => !asked.has(hash))
-        if (missing.length === 0) return
-        for (const hash of missing) asked.add(hash)
-        const requestId = crypto.randomUUID()
-        const done = new Promise<void>((resolve, reject) => casRequests.set(requestId, { resolve, reject }))
-        void post({ kind: 'cas-want', requestId, hashes: missing.slice(0, 1024), subgraph: true })
-        await done
-      }
+    let casPull: Promise<void> | undefined
+    const pullMissingCas = (): Promise<void> => {
+      if (casPull !== undefined) return casPull
+      const task = (async () => {
+        for (let attempt = 0; attempt < 8 && !signal.aborted; attempt++) {
+          const asked = privateAllowed() && peerVerified ? requestedPrivateCas : requestedPublicCas
+          const missing = session.missingCasDependencies().filter(hash => !asked.has(hash)).slice(0, 1024)
+          if (missing.length === 0) return
+          // Mark only the batch actually requested. Remaining dependencies stay eligible.
+          for (const hash of missing) asked.add(hash)
+          const requestId = crypto.randomUUID()
+          const done = new Promise<void>((resolve, reject) => casRequests.set(requestId, { resolve, reject }))
+          void post({ kind: 'cas-want', requestId, hashes: missing, subgraph: true })
+          await interruptibleWait(done, signal)
+        }
+      })()
+      casPull = task
+      const clear = (): void => { if (casPull === task) casPull = undefined }
+      void task.then(clear, clear)
+      return task
     }
     const markPeerVerified = (): void => {
       if (peerVerified) return
@@ -513,22 +530,58 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       })
     }
 
+    // Ingestion is durable before replay finishes. A round must join every earlier receive's
+    // materialization before checking for dependencies: a worker can discover missing CAS only
+    // after that background replay runs. These joins never occupy the receive processor.
+    let receivedMaterialization: Promise<void> = Promise.resolve()
+    const trackMaterialization = (task: Promise<void>): void => {
+      receivedMaterialization = Promise.all([receivedMaterialization, task]).then(() => undefined)
+      void receivedMaterialization.catch(error => { lifetime.abort(error) })
+    }
+    const settleReceived = async (): Promise<void> => {
+      await interruptibleWait(receivedMaterialization, signal)
+      await pullMissingCas()
+    }
+
     // ---- reconciliation rounds ----
-    interface Round { readonly scope: FactScope; outstanding: number; readonly wants: Set<string>; ended: boolean; resolve(): void; reject(error: unknown): void }
+    interface Round { readonly scope: FactScope; outstanding: number; readonly wants: Set<string>; finishing: boolean; ended: boolean; resolve(): void; reject(error: unknown): void }
     const rounds = new Map<string, Round>()
     const wantRequests = new Map<string, string>() // want requestId -> round id
-    const maybeFinishRound = async (id: string): Promise<void> => {
+    const acknowledgements = new Map<string, FactScope>()
+    const acknowledgeRound = (id: string, scope: FactScope): void => {
+      const pending = acknowledgements.get(id)
+      if (pending !== undefined) { check(pending === scope, 'PEER_REQUEST_INVALID'); return }
+      check(acknowledgements.size < 8, 'PEER_REQUEST_LIMIT')
+      acknowledgements.set(id, scope)
+      // The responder must also finish processing dependency replies before acknowledging.
+      // Keeping this continuation outside the receive pump lets those replies be consumed.
+      void settleReceived().then(async () => {
+        if (signal.aborted) return
+        if (scope === 'public') {
+          verifyMember()
+          // Posted before the ack, so the peer serves it before starting the private round.
+          if (session.genesis.privateLog) void requestSnapshot()
+        } else queueOutOfBandReceipts()
+        await post({ kind: 'ack', requestId: id })
+      }).catch(error => { lifetime.abort(error) }).finally(() => { acknowledgements.delete(id) })
+    }
+    const maybeFinishRound = (id: string): void => {
       const round = rounds.get(id)
-      if (round === undefined || round.ended || round.outstanding > 0 || round.wants.size > 0) return
-      round.ended = true
-      await pullMissingCas()
-      void post({ kind: 'recon-end', round: id, scope: round.scope })
+      if (round === undefined || round.finishing || round.outstanding > 0 || round.wants.size > 0) return
+      round.finishing = true
+      // CAS replies need the receive loop too. Finish outside that loop, but keep the round
+      // pending until the shared pull has merged its response (including an empty response).
+      void settleReceived().then(async () => {
+        if (signal.aborted || rounds.get(id) !== round) return
+        round.ended = true
+        await post({ kind: 'recon-end', round: id, scope: round.scope })
+      }).catch(error => { round.reject(error); lifetime.abort(error) })
     }
     const applyStep = async (roundId: string, scope: FactScope, ranges: readonly ReconcileRange[], owner: boolean): Promise<void> => {
       const allowed = scope === 'public' || privateAllowed()
       const local = allowed ? session.syncFactIds(scope) : undefined
       const step = local === undefined ? { reply: ranges.filter(r => !('ids' in r)).map(r => ({ prefix: r.prefix, ids: [] })), push: [], want: [] } : reconcileRanges(local, ranges)
-      if (allowed) void pushIds(scope, step.push).catch(() => { void close() })
+      if (allowed && step.push.length > 0) await queueFactIds(scope, step.push)
       if (allowed && step.want.length > 0) {
         const requestId = crypto.randomUUID()
         if (owner) { wantRequests.set(requestId, roundId); rounds.get(roundId)?.wants.add(requestId) }
@@ -542,7 +595,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
           round.outstanding++
           void post({ kind: 'recon', round: roundId, scope, owner: true, ranges: step.reply })
         }
-        void maybeFinishRound(roundId).catch(() => undefined)
+        maybeFinishRound(roundId)
       } else {
         // Peer's round: always answer so the owner can count outstanding exchanges.
         void post({ kind: 'recon', round: roundId, scope, owner: false, ranges: step.reply })
@@ -554,7 +607,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       return new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => { rounds.delete(id); reject(new Error('PEER_SYNC_TIMEOUT')); void close() }, 60_000)
         rounds.set(id, {
-          scope, outstanding: 1, wants: new Set(), ended: false,
+          scope, outstanding: 1, wants: new Set(), finishing: false, ended: false,
           resolve: () => { clearTimeout(timer); rounds.delete(id); resolve() },
           reject: (error) => { clearTimeout(timer); rounds.delete(id); reject(error) },
         })
@@ -640,24 +693,16 @@ export async function connectApplicationPeer(session: ApplicationSession, option
               break
             }
             case 'recon-end': {
-              if (message.scope === 'public') {
-                verifyMember()
-                // Posted before the ack, so the peer serves it before starting the private round.
-                if (session.genesis.privateLog) void requestSnapshot()
-              } else if (message.scope === 'private') {
-                markPeerVerified()
-                if (session.missingCasDependencies().length > 0) void pullMissingCas().catch(() => undefined)
-                queueOutOfBandReceipts()
-              }
-              void post({ kind: 'ack', requestId: message.round })
+              check(typeof message.round === 'string' && message.round.length <= 64 && (message.scope === 'public' || message.scope === 'private'), 'PEER_REQUEST_INVALID')
+              if (message.scope === 'private') markPeerVerified()
+              acknowledgeRound(message.round, message.scope)
               break
             }
             case 'ready': markPeerVerified(); markReady(); break
             case 'want': {
               check(Array.isArray(message.ids) && message.ids.length <= 100_000, 'PEER_REQUEST_INVALID')
-              const allowed = message.scope === 'public' || privateAllowed()
-              void (allowed ? session.exportFactsById(message.scope, message.ids) : Promise.resolve({ publicOps: [], encryptedEnvelopes: [], evidence: [] }))
-                .then(facts => sendFactBatches(facts, message.requestId)).catch(() => undefined)
+              check(message.scope === 'public' || message.scope === 'private', 'PEER_REQUEST_INVALID')
+              await queueFactIds(message.scope, message.ids, message.requestId)
               break
             }
             case 'facts': {
@@ -667,12 +712,13 @@ export async function connectApplicationPeer(session: ApplicationSession, option
               // Stored (and receipted) now; replayed in the background, so a long reducer call never
               // holds up this link (docs/KERNEL_WORKER.md).
               const { materialized } = await session.ingestFacts({ publicOps: facts.publicOps, encryptedEnvelopes, casNodes: [], retentions: [], evidence: facts.evidence }, { source: connectionId })
+              trackMaterialization(materialized)
               queueReceipts({ publicOps: facts.publicOps, encryptedEnvelopes, evidence: [] })
               if (message.requestId !== '') {
                 const roundId = wantRequests.get(message.requestId)
                 wantRequests.delete(message.requestId)
                 const round = roundId === undefined ? undefined : rounds.get(roundId)
-                if (round !== undefined) { round.wants.delete(message.requestId); void maybeFinishRound(roundId!).catch(() => undefined) }
+                if (round !== undefined) { round.wants.delete(message.requestId); maybeFinishRound(roundId!) }
               }
               if (facts.publicOps.length > 0 || encryptedEnvelopes.length > 0) {
                 requestedPublicCas.clear()
@@ -699,11 +745,13 @@ export async function connectApplicationPeer(session: ApplicationSession, option
               const materialized = nodes.length > 0
                 ? (await session.ingestFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: nodes, retentions: [], evidence: [] }, { source: connectionId })).materialized
                 : Promise.resolve()
-              void materialized.catch(() => undefined).then(() => { waiter?.resolve() })
+              trackMaterialization(materialized)
+              void materialized.then(() => { waiter?.resolve() }, error => { waiter?.reject(error) })
               break
             }
             case 'receipt': {
-              await session.ingestFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [message.evidence], evidence: [] }, { source: connectionId })
+              const { materialized } = await session.ingestFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [message.evidence], evidence: [] }, { source: connectionId })
+              trackMaterialization(materialized)
               break
             }
             case 'content': {
@@ -739,7 +787,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
             }
             case 'ack': {
               const round = rounds.get(message.requestId)
-              if (round !== undefined) round.resolve()
+              if (round?.ended === true) round.resolve()
               break
             }
             default: throw new Error('PEER_MESSAGE_INVALID')

@@ -35,11 +35,12 @@ import { snapshotIndependentEvidence, snapshotRequiresReplayHistory } from './sn
 import type { DerivationTrust } from './derivation-trust.js'
 import { parseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { StoredSnapshotBundle } from './snapshot-bundle-store.js'
+import { holdOwnedRead, inputOwnership, snapshotRoots } from './cas-ownership.js'
 import type { ReplicaKernels } from './replica-kernels.js'
 import type { SessionContent } from './session-content.js'
 import { compareInputs } from './session-model.js'
 import { attestingEvidence, stillAdministrator, type SnapshotRejection, type SnapshotTrustMode } from './snapshot.js'
-import { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage } from './snapshot-codec.js'
+import { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage, type OpenedSnapshotBundle } from './snapshot-codec.js'
 
 export interface ControlSnapshotsOptions {
   readonly logId: string
@@ -116,7 +117,7 @@ export class ControlSnapshots {
 
   constructor(options: ControlSnapshotsOptions) {
     this.#o = options
-    this.#storedBundle = new StoredSnapshotBundle(options.store, options.pendingBundleKey)
+    this.#storedBundle = new StoredSnapshotBundle(options.store, options.pendingBundleKey, options.cas)
   }
 
   restagePendingBundle(bytes: Uint8Array): void {
@@ -127,10 +128,18 @@ export class ControlSnapshots {
 
   /** Restore before the control admission pass; its original signer and current policy are rechecked. */
   async restorePending(): Promise<void> {
-    const bytes = this.#pendingBundle
-    if (bytes === null) return
+    if (this.#pendingBundle === null) return
     this.#pendingBundle = null
-    if (!await this.adopt(bytes)) this.#storedBundle.save(null)
+    const held = await holdOwnedRead(this.#o.cas, `pending-control/${this.#o.logId}`, async () => {
+      const bytes = await this.#o.store.get(this.#o.pendingBundleKey)
+      const opened = bytes === null ? null : await openSnapshotBundle(bytes, this.#o.logId, true, () => undefined)
+      return { value: { bytes, opened }, roots: opened === null ? [] : snapshotRoots(opened.cache, opened.header.derivation) }
+    })
+    try {
+      const { bytes, opened } = held.value
+      if (bytes === null) return
+      if (opened === null || opened.header.scope !== 'control' || !await this.#adoptOpened(bytes, opened)) this.#storedBundle.save(null)
+    } finally { await held.release() }
   }
 
   get pendingBundleWrites(): Promise<void> { return this.#storedBundle.writes }
@@ -381,11 +390,16 @@ export class ControlSnapshots {
    * its state cannot be restored here (a CAS node it names is missing).
    */
   async adopt(bytes: Uint8Array): Promise<boolean> {
+    if (this.#o.kernels.control === null) return false
+    const opened = await openSnapshotBundle(bytes, this.#o.logId, true, () => undefined)
+    if (opened === null || opened.header.scope !== 'control') return false
+    return this.#adoptOpened(bytes, opened)
+  }
+
+  async #adoptOpened(bytes: Uint8Array, opened: OpenedSnapshotBundle): Promise<boolean> {
     const kernels = this.#o.kernels
     let control = kernels.control
     if (control === null) return false
-    const opened = await openSnapshotBundle(bytes, this.#o.logId, true, () => undefined)
-    if (opened === null || opened.header.scope !== 'control') return false
     await this.#importEvidence(opened)
     control = kernels.control
     if (control === null || !this.#historyHeld(opened.cache)) return false
@@ -401,46 +415,56 @@ export class ControlSnapshots {
     const sealedHere = header.sealer === this.#o.identity.publicKey
     // An administrator in this replica's own current control state (never removed since).
     const adminSealer = ownMode === 'administrators' && await stillAdministrator(control, header.sealer)
-    if (opened.casNodes.length > 0) await this.#o.cas.putManyVerified(opened.casNodes)
-    // Load SQLite first when the reducers need it, so the restored main kernel is not replaced.
-    await kernels.upgradeForSqlite(cache.topics.$reducers)
-    const main = kernels.main
-    const mainCache = this.#mainCache(main, cache)
-    if (mainCache === null || !await main.restoreSnapshotFrontier(mainCache)) return false
-    // A bundle can only make the policy stricter: an honest bundle that turned trust down is obeyed.
-    const claimed = await trustMode(main)
-    const mode: SnapshotTrustMode = STRICTNESS[claimed] > STRICTNESS[ownMode] ? claimed : ownMode
-    const frontier: Frontier = {
-      sealer: header.sealer,
-      stateRoot: cache.stateRoot,
-      historyDigest: cache.historyDigest,
-      frontierMaxTimestampMs: BigInt(cache.frontierMaxTimestampMs ?? 0n),
-      opIds: header.ops.ids,
-      claim: header.claim,
-    }
-    if (mode === 'none' && !sealedHere) {
-      kernels.replace(kernels.newKernel())
-      return false
-    }
-    const derivations = this.#o.derivations
-    const cautious = derivations !== undefined && (derivations.mode === 'full' || derivations.isDistrusted(header.sealer))
-    const trusted = sealedHere || (mode === 'administrators' && adminSealer && !cautious)
-    if (trusted && !await control.restoreSnapshotFrontier(cache)) {
-      kernels.replace(kernels.newKernel())
-      return false
-    }
-    this.#mainAnchor = { kernel: main, restores: main.cacheRestores }
-    this.#replayBase = header.derivation === null ? null : {
-      computation: header.derivation, verification: !trusted ? null : sealedHere ? 'admitted' : 'administrator-trusted',
-    }
-    if (trusted && header.derivation === null) this.#acceptState(control, sealedHere ? 'admitted' : 'administrator-trusted')
-    else this.#stateBase = null
-    this.#provisional = trusted ? null : frontier
-    this.#trusted = trusted && !sealedHere ? frontier : null
-    if (!sealedHere) await this.#o.invalidateLocalCache()
-    this.#storedBundle.save(sealedHere ? null : bytes)
-    this.#adopted++
-    return true
+    const publication = await this.#o.cas.beginPublication([...snapshotRoots(cache, header.derivation)])
+    let restored = false
+    try {
+      if (opened.casNodes.length > 0) await publication.cas.putManyVerified(opened.casNodes)
+      // Load SQLite first when the reducers need it, so the restored main kernel is not replaced.
+      await kernels.upgradeForSqlite(cache.topics.$reducers)
+      const main = kernels.main
+      const mainCache = this.#mainCache(main, cache)
+      if (mainCache === null || !await main.restoreSnapshotFrontier(mainCache)) { await publication.abort(); return false }
+      restored = true
+      // A bundle can only make the policy stricter: an honest bundle that turned trust down is obeyed.
+      const claimed = await trustMode(main)
+      const mode: SnapshotTrustMode = STRICTNESS[claimed] > STRICTNESS[ownMode] ? claimed : ownMode
+      const frontier: Frontier = {
+        sealer: header.sealer,
+        stateRoot: cache.stateRoot,
+        historyDigest: cache.historyDigest,
+        frontierMaxTimestampMs: BigInt(cache.frontierMaxTimestampMs ?? 0n),
+        opIds: header.ops.ids,
+        claim: header.claim,
+      }
+      if (mode === 'none' && !sealedHere) {
+        kernels.replace(kernels.newKernel())
+        await publication.abort()
+        return false
+      }
+      const derivations = this.#o.derivations
+      const cautious = derivations !== undefined && (derivations.mode === 'full' || derivations.isDistrusted(header.sealer))
+      const trusted = sealedHere || (mode === 'administrators' && adminSealer && !cautious)
+      if (trusted && !await control.restoreSnapshotFrontier(cache)) {
+        kernels.replace(kernels.newKernel())
+        await publication.abort()
+        return false
+      }
+      this.#mainAnchor = { kernel: main, restores: main.cacheRestores }
+      this.#replayBase = header.derivation === null ? null : {
+        computation: header.derivation, verification: !trusted ? null : sealedHere ? 'admitted' : 'administrator-trusted',
+      }
+      if (trusted && header.derivation === null) this.#acceptState(control, sealedHere ? 'admitted' : 'administrator-trusted')
+      else this.#stateBase = null
+      this.#provisional = trusted ? null : frontier
+      this.#trusted = trusted && !sealedHere ? frontier : null
+      if (!sealedHere) await this.#o.invalidateLocalCache()
+      this.#storedBundle.save(sealedHere ? null : bytes, snapshotRoots(cache, header.derivation))
+      await this.#storedBundle.writes
+      await publication.finish({ owners: sealedHere && header.derivation !== null
+        ? inputOwnership(this.#o.logId, [header.derivation.drvRef, header.derivation.outputRef]) : [] })
+      this.#adopted++
+      return true
+    } catch (error) { if (!restored) await publication.abort(); throw error }
   }
 
   #historyHeld(cache: KernelMaterializedCache): boolean {

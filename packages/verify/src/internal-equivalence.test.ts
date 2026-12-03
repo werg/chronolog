@@ -120,9 +120,9 @@ describe('Phase 0 — Stateful fast-check equivalence suites', () => {
             live.rewind(liveMarks.pop()!)
             naive = naiveMarks.pop()!
           } else if (act.kind === 'stage') {
-            casLive.beginBatch()
+            const batch = casLive.beginBatch()
             live.stageSync(casLive, 'public')
-            await casLive.flushBatch()
+            await casLive.flushBatch(batch)
           }
         }
 

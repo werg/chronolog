@@ -87,16 +87,21 @@ async function runChromium() {
   const req = createRequire(join(root, 'packages/materializer/package.json'))
   let playwright = null
   try {
-    const loaded = await import(req.resolve('playwright', { paths: [root] }))
-    playwright = loaded.chromium ? loaded : loaded.default
+    playwright = await import('@playwright/test')
   } catch {
-    const store = join(root, 'node_modules/.pnpm')
-    const dirName = existsSync(store) ? readdirSync(store).filter(d => /^playwright@\d/u.test(d)).sort().at(-1) : undefined
-    if (dirName !== undefined) {
-      const loaded = await import(join(store, dirName, 'node_modules/playwright/index.mjs'))
+    try {
+      const loaded = await import(req.resolve('playwright', { paths: [root] }))
       playwright = loaded.chromium ? loaded : loaded.default
+    } catch {
+      const store = join(root, 'node_modules/.pnpm')
+      const dirName = existsSync(store) ? readdirSync(store).filter(d => /^playwright@\d/u.test(d)).sort().at(-1) : undefined
+      if (dirName !== undefined) {
+        const loaded = await import(join(store, dirName, 'node_modules/playwright/index.mjs'))
+        playwright = loaded.chromium ? loaded : loaded.default
+      }
     }
   }
+  playwright = playwright?.chromium === undefined ? playwright?.default ?? null : playwright
   if (playwright === null) return { skipped: 'playwright not installed' }
 
   const wasmPath = join(req.resolve('@jitl/quickjs-ng-wasmfile-release-sync/package.json'), '../dist/emscripten-module.wasm')

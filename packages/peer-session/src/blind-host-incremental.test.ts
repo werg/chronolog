@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { bytesToHex } from '@chronolog/canonical'
-import { MemoryBytesStore } from '@chronolog/records'
+import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { MemoryBytesStore, encodeCasNode, hashCasNode } from '@chronolog/records'
 import { createSigningIdentity } from '@chronolog/authority'
 import { decodeOperationCore, decodeSignedOperation, operationIdDigest } from '@chronolog/protocol'
 import { createLogGenesis } from './genesis.js'
@@ -65,9 +65,13 @@ describe('BlindHostControl (incremental blind-host control replica)', () => {
     // The cheap roster read matches the summary's, and tracks the admission decision.
     expect(await host.roster()).toEqual(oneShot.roster)
     expect(host.admission).not.toBeNull()
-    // A kept replica forgets CAS nodes it was given (e.g. refused for quota) and takes them back.
+    // Quota cleanup can drop unused transferred nodes, while live reducer dependencies remain
+    // protected. Re-adding the same graph leaves the control replay unchanged.
     const given = created.casNodes.map(n => n.hash)
-    expect(await host.dropCasNodes([...given, 'f'.repeat(64)])).toBe(given.length)
+    const unusedBytes = encodeCasNode(utf8('unused quota candidate'))
+    const unusedHash = hashCasNode(unusedBytes)
+    await host.addCasNodes([{ hash: unusedHash, bytes: unusedBytes }])
+    expect(await host.dropCasNodes([...given, unusedHash, 'f'.repeat(64)])).toBe(1)
     expect(await host.dropCasNodes(given)).toBe(0)
     await host.addCasNodes(created.casNodes)
     expect((await host.retract([])).fingerprint).toBe(last?.fingerprint)

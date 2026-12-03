@@ -1,5 +1,6 @@
 export * from './bytes-store.js'
 export * from './cas.js'
+export * from './cas-retention.js'
 export * from './cas-objects.js'
 export * from './verification-objects.js'
 export * from './git-source.js'
