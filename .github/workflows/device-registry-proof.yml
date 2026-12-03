@@ -214,6 +214,20 @@ jobs:
           export RISC0_SERVER_PATH="$PWD/artifacts/proof-runtime/risc0/r0vm"
           artifacts/proof-runtime/prover assemble "artifacts/proof-work/$PROOF_FIXTURE" "artifacts/proof-receipts/$PROOF_FIXTURE.bin" "artifacts/proof-receipts/$PROOF_FIXTURE.json"
           cp "artifacts/proof-work/$PROOF_FIXTURE/unresolved.receipt" "artifacts/proof-receipts/$PROOF_FIXTURE-unresolved.bin"
+      # Retain verified compression stages if a final resolve/qualification step
+      # fails. Resume only with this run's original proof-fixture-work artifact.
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: proof-assembly-checkpoints-${{ matrix.fixture }}
+          path: |
+            artifacts/proof-work/${{ matrix.fixture }}/manifest.json
+            artifacts/proof-work/${{ matrix.fixture }}/join-*.bin
+            artifacts/proof-work/${{ matrix.fixture }}/union-*.bin
+            artifacts/proof-work/${{ matrix.fixture }}/resolved.bin
+            artifacts/proof-work/${{ matrix.fixture }}/unresolved.receipt
+          if-no-files-found: warn
+          retention-days: 7
       - uses: actions/upload-artifact@v6
         with:
           name: proof-receipt-${{ matrix.fixture }}

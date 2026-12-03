@@ -18,7 +18,7 @@ import { unsupportedDeviceProofFixture } from './unsupported-device-proof-fixtur
 
 const root = new URL('../../../', import.meta.url)
 const read = async (path: string) => new Uint8Array(await readFile(new URL(path, root)))
-const changed = (value: string) => (value.startsWith('0') ? '1' : '0') + value.slice(1)
+const changed = (value: string) => value.slice(0, -1) + (value.endsWith('0') ? '1' : '0')
 
 describe.runIf(!DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED)('unqualified proof observation boundary', () => {
   it('rejects statements and restored evidence before reading proof material or compiling a verifier', async () => {
@@ -200,6 +200,24 @@ describe.runIf(DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED)('qualified proof observa
       expect(get.mock.calls.map(call => call[0])).toEqual([parseCasRef(journalRef)])
     } finally { get.mockRestore() }
   })
+
+  it('rejects incorrect child byte lengths even when the complete proof bytes and root total match', async () => {
+    const f = await fixture()
+    const verifier = await createDeviceRegistryCasProofVerifier({ cas: f.cas, wasm, precompiledModules: sandboxOptions().observationProofModules })
+    const first = await f.cas.put(f.journal.slice(0, 1), [], 'public')
+    const remaining = await f.cas.put(f.journal.slice(1), [], 'public')
+    const tailBytes = BigInt(f.journal.length - 1)
+    const tree = async (children: [string, bigint][]) => f.cas.put(encodeCanonicalCbor(new Map<string, CborValue>([
+      ['format', 'chronolog-blob/v1'], ['bytes', children.reduce((sum, [, bytes]) => sum + bytes, 0n)], ['children', children],
+    ])), [...new Set(children.map(([hash]) => hash))].sort(), 'public')
+    const valid = await tree([[first, 1n], [remaining, tailBytes]])
+    await expect(verifier.verify({ ...f.certificate.proof, journalRef: casRef(valid) }, f.statement)).resolves.toEqual(f.statement)
+    const nestedFirst = await tree([[first, 1n]])
+    for (const head of [first, nestedFirst]) {
+      const swapped = await tree([[head, tailBytes], [remaining, 1n]])
+      await expect(verifier.verify({ ...f.certificate.proof, journalRef: casRef(swapped) }, f.statement)).rejects.toThrow('DEVICE_PROOF_DAG_SIZE')
+    }
+  }, 30_000)
 
   it('retains a signed revocation across proof redelivery, cold restoration and target replay', async () => {
     const f = await fixture(), c = f.certificate

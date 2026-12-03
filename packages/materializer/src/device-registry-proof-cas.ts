@@ -47,19 +47,21 @@ async function readBoundedBlob(cas: ContentAddressedStore, ref: string, maxBytes
   const firstTree = proofBlobTree(first.bytes, first.links)
   const size = firstTree?.bytes ?? first.bytes.length
   if (size > maxBytes) throw new Error('DEVICE_PROOF_BYTES_INVALID')
-  const out = new Uint8Array(size), stack = [root]
+  const out = new Uint8Array(size), stack = [{ hash: root, bytes: size }]
   let offset = 0, visited = 0
   while (stack.length > 0) {
     if (++visited > 4096) throw new Error('DEVICE_PROOF_DAG_LIMIT')
-    const hash = stack.pop()!
+    const { hash, bytes } = stack.pop()!
     const node = hash === root ? first : await cas.get(hash, 'public')
     if (node === null) throw new MissingDependencyError(hash, 'cas')
     if (node.bytes.length > maxBytes) throw new Error('DEVICE_PROOF_BYTES_INVALID')
     if (hash !== root) fuel.charge(hostBytesFuel(node.bytes.length))
     const tree = hash === root ? firstTree : proofBlobTree(node.bytes, node.links)
+    // Every edge commits its child's byte length, not only the root total.
+    if ((tree?.bytes ?? node.bytes.length) !== bytes) throw new Error('DEVICE_PROOF_DAG_SIZE')
     if (tree !== null) {
       if (tree.bytes > size || stack.length + tree.children.length > 4096) throw new Error('DEVICE_PROOF_DAG_LIMIT')
-      for (let i = tree.children.length - 1; i >= 0; i--) stack.push(tree.children[i]!.hash)
+      for (let i = tree.children.length - 1; i >= 0; i--) stack.push(tree.children[i]!)
     } else {
       if (offset + node.bytes.length > size) throw new Error('DEVICE_PROOF_DAG_SIZE')
       out.set(node.bytes, offset)

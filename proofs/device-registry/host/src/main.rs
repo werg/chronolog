@@ -292,14 +292,18 @@ fn prove_checkpointed(witness_bytes: &[u8], checkpoint: &Path) -> Result<(Receip
     }
     let (conditional, proved_claim) = prefix.ok_or("missing execution receipt")?;
     if proved_claim.digest() != claim.digest() { return Err("proved continuation differs from pinned image and native statement".into()); }
+    // Recursive resolve needs the initial SystemState opening. The canonical
+    // ReceiptClaim::ok used for authority binding deliberately prunes it to the
+    // image digest. Retain the opening from the verified segment chain after
+    // checking that its entire claim has exactly the canonical digest above.
     if assumption_receipt.is_some() {
-        let receipt = Receipt::new(InnerReceipt::Succinct(hydrate(&conditional, &claim)?), journal.clone());
+        let receipt = Receipt::new(InnerReceipt::Succinct(hydrate(&conditional, &proved_claim)?), journal.clone());
         parallel::reject_conditional(&receipt, checkpoint)?;
     }
     let expected = ReceiptClaim::ok(IMAGE, journal.clone());
     let final_receipt = if let Some(assumption) = assumption_receipt {
         cached_succinct(&checkpoint.join("resolved.bin"), expected.digest(), RECURSION_ROOT, || {
-            Ok(client.resolve(&ProverOpts::succinct(), Asset::Inline(bincode::serialize(&hydrate(&conditional, &claim)?)?.into()),
+            Ok(client.resolve(&ProverOpts::succinct(), Asset::Inline(bincode::serialize(&hydrate(&conditional, &proved_claim)?)?.into()),
                 Asset::Inline(bincode::serialize(&assumption.receipt)?.into()), AssetRequest::Inline)?.into_unknown())
         })?
     } else { conditional };

@@ -27,7 +27,7 @@ const mode = values.preliminary ? 'preliminary-rejection' : 'final-receipts'
 const output = resolve(values.output ?? join(artifacts, `qualification-${mode}`))
 await mkdir(output, { recursive: true })
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
-const fuel = Number(values.fuel ?? 8_000_000)
+const fuel = Number(values.fuel ?? 2_000_000)
 assert(Number.isSafeInteger(fuel) && fuel >= 1 && fuel <= 1_000_000_000, 'Invalid fuel-unit budget')
 const wasm = await readFile(resolve(values.wasm ?? join(artifacts, 'device-registry-verifier-metered.wasm')))
 const artifactSource = await readFile(join(root, 'packages/materializer/src/device-registry-proof-artifact.ts'), 'utf8')
@@ -72,6 +72,12 @@ async function fixture(label, receiptPath, journalPath) {
   assert(receipt.length > 1024 && receipt.length <= 1024 * 1024, 'Fixture receipt width is invalid')
   assert(journal.length > 0 && journal.length <= 32 * 1024, 'Fixture journal width is invalid')
   assert.equal(receipt.readUInt32LE(0), 1, 'Fixture must use the pinned succinct receipt encoding')
+  if (!values.preliminary) {
+    const expectedPath = join(root, 'proofs/device-registry/fixtures', ...(label === 'admission' ? ['admission'] : []), 'expected.json')
+    const expected = JSON.parse(await readFile(expectedPath, 'utf8'))
+    assert.equal(expected.valid, true, `${label}: positive fixture must prove authorization`)
+    assert.deepEqual(JSON.parse(journal.toString('utf8')), expected, `${label}: journal differs from the independently replayed fixture`)
+  }
   return { label, receipt: receipt.toString('base64'), journal: journal.toString('base64'),
     receiptSha256: hash(receipt), journalSha256: hash(journal), receiptBytes: receipt.length, journalBytes: journal.length,
     expected: values.preliminary ? 0 : 1 }
