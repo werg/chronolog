@@ -1,14 +1,30 @@
-import type { ContentAddressedStore } from '@chronolog/records'
-import { rejectDeviceRegistryProofProfile } from './device-registry-proof.js'
+import { DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED, rejectDeviceRegistryProofProfile } from './device-registry-proof.js'
+import { OBSERVATION_LIMITS } from './observation-limits.js'
+import { canonicalJson } from '@chronolog/protocol'
+import { parseCasRef, type ContentAddressedStore } from '@chronolog/records'
+import { createDeviceRegistryCasProofVerifier } from './device-registry-proof-cas.js'
+import { DEVICE_REGISTRY_VERIFIER_CAS_REF } from './device-registry-proof-artifact.js'
 import type { ProofObservationCertificate } from './observations.js'
-import type { QuickJsSandboxOptions } from './quickjs-sandbox.js'
+import { MissingDependencyError, type QuickJsSandboxOptions } from './quickjs-sandbox.js'
+import { FuelMeter } from './wasm-sandbox.js'
 
-/** Unqualified proof evidence never grants a predicate, membership or a trusted context. */
-export async function verifyProofObservation(_certificate: ProofObservationCertificate, _options: {
+/** Fixed supported semantics: a publisher cannot supply a different verifier or program. */
+export async function verifyProofObservation(certificate: ProofObservationCertificate, options: {
   readonly cas: ContentAddressedStore
   readonly fuelBudget: number
   readonly maxMemoryBytes: number
   readonly sandboxOptions?: QuickJsSandboxOptions
 }): Promise<void> {
-  return rejectDeviceRegistryProofProfile()
+  if (!DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED) return rejectDeviceRegistryProofProfile()
+  if (certificate.proof.verifierRef !== DEVICE_REGISTRY_VERIFIER_CAS_REF) throw new Error('OBSERVATION_PROOF_VERIFIER_MISMATCH')
+  const hash = parseCasRef(certificate.proof.verifierRef)
+  const node = await options.cas.get(hash, 'public')
+  if (node === null) throw new MissingDependencyError(hash, 'cas')
+  const modules = options.sandboxOptions?.observationProofModules
+  const verifier = await createDeviceRegistryCasProofVerifier({cas:options.cas,wasm:node.bytes,
+    ...(modules === undefined ? {} : {precompiledModules:modules})})
+  const statement = await verifier.verify(certificate.proof, {source:certificate.source,
+    target:certificate.projection.target,publicKey:certificate.projection.publicKey,wrapKey:certificate.projection.wrapKey,
+    coverage:certificate.coverage}, {fuel:new FuelMeter(Math.min(options.fuelBudget,OBSERVATION_LIMITS.maxProofFuel)),maxMemoryBytes:options.maxMemoryBytes})
+  if (canonicalJson(statement.coverage) !== canonicalJson(certificate.coverage) || certificate.result.value !== statement.valid) throw new Error('OBSERVATION_STATEMENT_MISMATCH')
 }

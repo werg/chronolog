@@ -240,7 +240,7 @@ and run the applicable gates, with missing tools and unexecuted platform tests
 reported explicitly. Passing repository tests is not a cryptographic audit,
 FIPS validation or a guarantee about external infrastructure.
 
-## Device-registry proofs pending ML-DSA qualification
+## Device-registry proof upgrade
 
 This optional privacy feature proves device authorization without publishing the
 registry's signed history. Its previous RISC Zero guest checked Ed25519 operations;
@@ -256,20 +256,34 @@ keys, immutable recipient bindings, permanent removals, admission, revocation,
 blind-host parity and rejection of unsupported proof packets. This full-replay
 route remains the supported authorization mechanism.
 
-The experimental Rust guest now verifies ML-DSA-65 using the exact Chronolog FIPS
-204 context, accepts full-size signer/recipient keys and uses a 16 KiB operation
-decoder limit. Eight native tests and 24 native/guest/QuickJS differential histories
-passed. The new guest and verifier compile, but complete replacement proof receipts
-have not been produced. One CPU proof segment took approximately seven minutes in
-the qualification environment; the representative fixture has 64 segments. That
-measurement is evidence about this environment, not a deployment performance bound.
+Completing the replacement backend is required work in this cutover. The Rust
+guest verifies ML-DSA-65 using the exact Chronolog FIPS 204 context, accepts
+full-size signer/recipient keys and uses a 16 KiB operation decoder limit. Eight
+native tests and 24 native/actual-guest/QuickJS differential histories passed.
+The production image also checks the exact commitments to its deferred Keccak
+proof obligations. A narrowly scoped adapter to RISC Zero's high-level Keccak
+API passed 144 independent SHAKE vector and streaming comparisons in native code
+and in the actual guest at two batch sizes; ML-DSA and SHAKE remain unchanged.
+
+The selected public proof is a single succinct STARK from patched RISC Zero and
+`r0vm` 3.1.0, with exact circuit roots, Poseidon2, resolved assumptions and a
+pinned image. The verifier rejects composite, fake/dev and Groth16 receipts
+before recursive deserialization. New receipts are being generated with durable,
+individually verified checkpoints. The accelerated fixtures each use 31 execution
+segments, down from 64 for the original single-operation fixture. Two clean
+checkouts produced the same guest image and ELF. These results establish execution
+and build parity; they do not yet qualify complete proof acceptance.
 
 Enabling private-witness proofs still requires complete receipts, proof-system
 security-parameter review, reproducible artifact qualification, browser/workerd
 verification, and measured verifier fuel and memory budgets. ML-DSA signatures
 inside a guest do not by themselves establish the security of its enclosing proof
-system. See [the experimental guest and remaining qualification work](../proofs/device-registry/README.md).
-No active post-quantum RISC Zero authorization backend is claimed by this change.
+system. In particular, RISC Zero's documented conjectural 96-bit execution and
+99-bit recursion soundness targets are separate from ML-DSA-65's category. They
+are not a claim about a measured quantum attack cost. See
+[the proof profile and remaining qualification work](../proofs/device-registry/README.md).
+At this checkpoint, the runtime guard remains in place until the complete new
+receipts and all supported verification runtimes pass.
 
 ## References
 

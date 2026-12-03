@@ -8,8 +8,21 @@ if [[ -n "${CARGO_MANIFEST_DIR:-}" && -n "${CARGO_PKG_NAME:-}" ]]; then
   proof_flags+=("--remap-path-prefix=${CARGO_MANIFEST_DIR}=/chronolog/rust/${CARGO_PKG_NAME}-${CARGO_PKG_VERSION:-0}")
 fi
 # Cargo hashes absolute path dependency IDs into -C metadata. Normalize our own
-# unpublished crates too; panic-path remapping alone cannot stabilize guest code.
-if [[ "${CARGO_PKG_NAME:-}" == chronolog-device-registry-* ]]; then
+# unpublished crates and the local Keccak adapter; panic-path remapping alone
+# cannot stabilize guest code. Cargo also propagates that path into SHAKE and
+# ML-DSA metadata, so normalize these exact guest-side reverse dependencies.
+# Other registry crates and native crypto retain Cargo's normal metadata.
+proof_local_keccak=false
+if [[ "${CARGO_PKG_NAME:-}" == keccak && "${CARGO_PKG_VERSION:-}" == 0.2.2 && "${CARGO_MANIFEST_DIR:-}" == */vendor/keccak ]]; then
+  proof_local_keccak=true
+fi
+proof_keccak_dependent=false
+if [[ "${CARGO_PKG_NAME:-}:${CARGO_PKG_VERSION:-}" == shake:0.1.0 || "${CARGO_PKG_NAME:-}:${CARGO_PKG_VERSION:-}" == ml-dsa:0.1.2 ]]; then
+  for proof_arg in "$@"; do
+    if [[ "$proof_arg" == riscv32im-risc0-zkvm-elf ]]; then proof_keccak_dependent=true; fi
+  done
+fi
+if [[ "${CARGO_PKG_NAME:-}" == chronolog-device-registry-* || "$proof_local_keccak" == true || "$proof_keccak_dependent" == true ]]; then
   # Unlike many rustc flags, metadata values accumulate rather than override.
   proof_args=()
   while (( $# )); do

@@ -513,10 +513,12 @@ dependencies = [
 name = "chronolog-device-registry-prover"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bincode",
  "chronolog-device-registry-core",
  "chronolog-device-registry-methods",
  "risc0-zkvm",
+ "serde",
  "serde_json",
 ]
 

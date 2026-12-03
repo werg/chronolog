@@ -2,7 +2,7 @@ import console from 'node:console'
 import process from 'node:process'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFile, writeFile, mkdir, copyFile, chmod } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, copyFile, chmod, rm } from 'node:fs/promises'
 import { fileURLToPath, URL } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -15,6 +15,17 @@ function run(args, options = {}) {
   return result.stdout
 }
 const manifest = fileURLToPath(new URL('Cargo.toml', workspace))
+// Cargo fingerprints RUSTC_WRAPPER's path, not its contents. A normalization
+// change must rebuild the nested guest and its methods embedding, while keeping
+// unrelated native dependency caches. Save the stamp only after a full build.
+const wrapperHash = createHash('sha256').update(await readFile(reproducibleEnv.RUSTC_WRAPPER)).digest('hex')
+const wrapperStamp = new URL('target/reproducible/guest-wrapper-sha256', workspace)
+let previousWrapperHash
+try { previousWrapperHash = (await readFile(wrapperStamp, 'utf8')).trim() } catch (error) { if (error.code !== 'ENOENT') throw error }
+if (previousWrapperHash !== wrapperHash) {
+  await rm(new URL('target/reproducible/riscv-guest/', workspace), { recursive: true, force: true })
+  run(['+1.93.1', 'clean', '--manifest-path', manifest, '-p', 'chronolog-device-registry-methods', '--release'], { env: reproducibleEnv })
+}
 run(['+1.93.1', 'build', '--locked', '--manifest-path', manifest, '-p', 'chronolog-device-registry-prover', '--release'], {
   env: { ...reproducibleEnv, RISC0_BUILD_LOCKED: '1' },
 })
@@ -41,3 +52,4 @@ console.log(`Built experimental import-free verifier (profile remains disabled):
 
 const instrumented = spawnSync(process.execPath, ['--import', 'tsx', 'tools/instrument-device-registry-proof.ts'], { cwd: root, stdio: 'inherit' })
 if (instrumented.status !== 0) throw new Error('Proof instrumentation failed')
+await writeFile(wrapperStamp, `${wrapperHash}\n`)

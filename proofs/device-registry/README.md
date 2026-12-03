@@ -17,8 +17,9 @@ reveals its public verification closure; do not use it to disclose a sensitive
 witness merely because private proofs are unavailable.
 
 The Rust source below is an experimental ML-DSA-65 replacement, with working
-native and actual guest execution. No complete v2 receipt was generated during
-this cutover. The previous receipt/journal fixtures and active WASM package assets
+native and actual guest execution. Completing the v2 receipts and portable
+verification qualification is part of this cutover and is still in progress at
+this checkpoint. The previous receipt/journal fixtures and active WASM package assets
 have been removed. There is no old verifier, migration or mixed-format acceptance.
 Experimental builds write WASM into ignored `proofs/device-registry/artifacts/`;
 build metadata does not enable the runtime backend.
@@ -51,8 +52,9 @@ Signing public keys are 1,952 bytes, signatures 3,309 bytes, and X-Wing public k
 Canonical order is `(authorTimestampMs, author, opId)`. Idempotency consumes the
 first `(author, operationId)` even when that operation is rejected. Every supplied
 operation is signature-checked and must have the supported shape. Imports,
-history inclusions, attestations, assumptions, encrypted updates and governance
-changes are unsupported. Every contributing author must be the fixed source
+history inclusions, log-level attestations or assumptions, encrypted updates and
+governance changes are unsupported. The guest's internal Keccak proof obligations
+are separately captured and cryptographically resolved by the producer. Every contributing author must be the fixed source
 administrator; outsiders cannot expand required coverage. An independently
 learned eligible operation outside this subset requires full replay or a broader
 qualified proof profile. An authorized contributor can exhaust a finite work
@@ -63,8 +65,9 @@ The candidate public journal is `chronolog-device-registry-projection/v2` with
 and `valid`. A proved false predicate must still teach the receiver its coverage.
 The target must require accumulated coverage, so old or incomparable evidence
 cannot erase newer revocation knowledge. The source, target, queried device,
-wrapping key, operation IDs/count and computation-size information are public.
-Zero knowledge would hide witness bytes from a proof recipient; it cannot erase
+wrapping key and operation IDs/count are public. Succinct receipts hide the raw
+segment count, but cannot hide that already disclosed coverage. Zero knowledge
+would hide witness bytes from a proof recipient; it cannot erase
 facts already disclosed or make a publicly retrievable source log private.
 
 ## Signature verification and dependencies
@@ -78,19 +81,51 @@ purpose, malformed sizes and repeated hint indices. JavaScript independently
 produces the signatures checked by Rust.
 
 RISC Zero and `r0vm` are pinned to 3.1.0; the complete dependency graphs are
-locked. The prototype uses transparent composite ZK-STARK receipts, without a
-Groth16 wrapper or trusted setup. Its native verifier rejects fake/dev receipts,
-succinct/wrapper forms, unexpected journals and unfinished assumptions through
-`Receipt::verify` against the compiled-in image. Dev mode is disabled at compile
-time. This construction still requires an independent proof-system parameter,
-soundness and zero-knowledge review; using ML-DSA inside a guest does not assign
-its security category to the proof system.
+locked. The final public format is a single transparent **succinct ZK-STARK**,
+with no Groth16 wrapper or trusted setup. The portable verifier rejects raw
+composites, fake/dev receipts, unsupported hash suites, malformed proof bounds,
+unexpected journals and unresolved assumptions. `Receipt::verify` binds the
+compiled-in image and successful exit. Dev mode is disabled at compile time.
+
+The recursion control root is
+`e6feef13db7aed4a731c7b0852de1f5c89b137726073f625d05333184d3a551d`.
+The Keccak control root is
+`abd93866a6878528f29ffc6ea6d9e428cc9ad020a540dd11f1d45e5e9bb6db71`.
+The producer uses RV32 segments up to po2=18, Keccak batches at po2=16, and
+recursion proofs at exactly po2=18. It verifies every proof against its exact
+root before reuse. Only the completely resolved succinct receipt becomes public;
+no nested receipt type can bypass the final format check.
+
+The pinned [RISC Zero 3.1 security model](https://dev.risczero.com/api/security-model)
+states 96-bit RISC-V and 99-bit recursion soundness targets under the Random
+Oracle Model and Toy Problem conjecture. These hash-based STARK assumptions are
+independent of ML-DSA-65: this profile does not claim 192-bit or category-3 proof
+security. Prover diagnostics report a separate conservative proven bound and a
+conjectured estimate; neither is a measured quantum attack cost. Groth16's
+pairing-based wrapper is outside this profile. Upstream also qualifies its
+zero-knowledge argument; using succinct receipts removes raw execution-length
+disclosure without turning that qualification into a completed mathematical proof.
+
+[Version 3.1.0 fixes soundness and zero-knowledge issues across receipt formats](https://github.com/risc0/risc0/releases/tag/v3.1.0).
+Both the guest SDK and native prover must use that patched release, with its
+locked circuit versions and newly generated receipts. The generic hash-selection
+API does not make other suites supported: the pinned RISC-V proof path accepts
+Poseidon2 only.
 
 The guest uses the official commit-pinned RISC Zero SHA-2 precompile patch for
-Chronolog hashes. ML-DSA uses the pinned RustCrypto implementation. No curve25519
-or crypto-bigint patch remains. The native reference uses ordinary SHA-2 for
-comparison. The rustc wrapper normalizes source/cache paths and local-crate
-metadata; builds use an isolated `target/reproducible` directory.
+Chronolog hashes. A project-owned adapter for RustCrypto `keccak = 0.2.2` routes
+only the zkVM's full 24-round f1600 permutation through the official high-level
+Keccak batcher. ML-DSA 0.1.2 and SHAKE 0.1.0 are unchanged, as are native and other
+Keccak backends. This adapter is **not an upstream-audited crate patch**. The
+[upstream precompile documentation](https://dev.risczero.com/api/zkvm/precompiles)
+currently lists the older tiny-keccak patch and cautions that precompile timing
+is not necessarily constant. The permanent qualification gate checks vendor
+provenance and 144 SHAKE stream/clone comparisons in native and actual guest code.
+
+No curve25519 or crypto-bigint patch remains. The native reference uses ordinary
+SHA-2 for comparison. The rustc wrapper normalizes source/cache paths and the
+metadata of local crates and the vendored Keccak crate; builds use an isolated
+`target/reproducible` directory.
 
 ## Reproduce the experimental work
 
@@ -106,13 +141,43 @@ cargo +1.93.1 test --locked --manifest-path proofs/device-registry/Cargo.toml -p
 cargo +1.93.1 build --locked --manifest-path proofs/device-registry/Cargo.toml -p chronolog-device-registry-core --bin replay
 node --import tsx packages/verify/src/device-registry-replay-differential.ts
 CHRONOLOG_ZK_EXECUTOR=proofs/device-registry/target/reproducible/release/chronolog-device-registry-prover node --import tsx packages/verify/src/device-registry-replay-differential.ts
-RAYON_NUM_THREADS=1 RISC0_PROVER=ipc proofs/device-registry/target/reproducible/release/chronolog-device-registry-prover proofs/device-registry/fixtures/witness.json proofs/device-registry/artifacts/receipt.bin proofs/device-registry/artifacts/journal.json
+RAYON_NUM_THREADS=8 RISC0_PROVER=ipc proofs/device-registry/target/reproducible/release/chronolog-device-registry-prover proofs/device-registry/fixtures/witness.json proofs/device-registry/artifacts/receipt.bin proofs/device-registry/artifacts/journal.json proofs/device-registry/artifacts/succinct-registry-checkpoints
 node tools/test-device-registry-proof-browser.mjs
 ```
 
 The differential command's optional executor must find `r0vm` through the selected
 toolchain. The browser command tests **disabled-profile rejection only**. It does
 not verify a receipt or qualify proof acceptance.
+
+The producer checkpoints every independently verified RV32 segment, Keccak
+receipt, lift, join, union and final resolution through the official SDK APIs.
+Re-run the same command with the same checkpoint directory to resume. Its
+manifest binds the exact witness, guest ELF, image, proof roots/options and
+original execution assets, including every Keccak transcript. RISC Zero
+randomizes memory for privacy, so resume preserves that original execution
+instead of mixing segments from another run. Protect the checkpoint directory:
+its execution and Keccak assets contain the private witness and are never package
+assets. Use one writer per directory. A different witness/image needs a new
+directory.
+
+The producer rejects more than 4,096 RV32 segments or 128 Keccak batches before
+proving. Each execution asset is at most 32 MiB, total retained execution assets
+at most 8 GiB, and the witness JSON at most 8 MiB. These finite work/storage limits
+are independent of the guest's operation parser bound and practical CPU time.
+The manifest is at most 1 MiB and cannot select filesystem paths. Each batch is
+proven under the exact Keccak root; multiple batches use the SDK guest's
+height-merging Merkle mountain structure, with verified union receipts and a
+final commitment comparison. Merely producing or recording a coprocessor request
+never discharges the guest's assumption.
+
+Every cached proof is byte-bounded and cryptographically verified against its
+expected claim/root before reuse. Corrupt cached proofs are re-proved; modified
+execution assets or input manifests fail closed. Every compression step is
+verified and saved atomically. Final verification binds continuation, the exact
+image, successful exit, journal and absence of assumptions before writing the
+public receipt. A cache or a prepared execution is never proof evidence. The
+`prepare <witness.json> <checkpoint-directory>` command checks or creates only
+original execution assets and explicitly asserts no proof.
 
 `tools/device-registry-zk-fixture.ts` generates the signed witness, expected replay
 statement and pinned template. `tools/device-registry-admission-fixture.ts`
@@ -123,12 +188,12 @@ are retained for reproducible comparison. No fixture asserts a completed proof.
 
 The build generates import-free raw and instrumented WASM only under `artifacts/`
 and records its image/hashes in `device-registry-proof-artifact.ts`. The prototype
-has a 64 MiB declared memory maximum, a 32 MiB receipt input cap and a 32 KiB
+has a 64 MiB declared memory maximum, a 1 MiB receipt input cap and a 32 KiB
 journal cap. Verification fuel and memory must be measured with complete new
 receipts before any runtime budget is selected. The 128-operation witness cap is
 not a promise that every history fits those separate limits.
 
-## Completed checks and measured blocker
+## Completed checks and ongoing qualification
 
 During the December 2026 cutover:
 
@@ -140,10 +205,18 @@ During the December 2026 cutover:
   RISC Zero guest execution and full QuickJS replay. Cases cover backdating,
   equal timestamps, duplicate handles, removals, unauthorized authors and reversed
   delivery.
-- Both current fixture generators ran. Guest execution of the single-add witness
-  used 64 segments and 13,678,040 user cycles with a 2^18-cycle segment bound.
-- The raw verifier built at 1,585,745 bytes and the metered verifier at 1,700,539
-  bytes. Their recorded hashes identify experimental builds, not qualified assets.
+- Both current fixture generators ran. The baseline single-add witness used 64
+  segments and 13,678,040 user cycles. With the reviewed accelerator, the same
+  witness uses 31 segments and 6,241,552 cycles; admission uses 31 segments and
+  6,230,543 cycles. Each has one 237-permutation Keccak batch at po2=16.
+- All 144 SHAKE comparisons and 24 native/QuickJS/isolated accelerated guest
+  history cases passed. The production producer checks the captured Keccak
+  assumption root against the exact guest execution claim, including multi-batch
+  histories. All 24 histories also passed against the final normalized production
+  image, including its explicit conditional-claim and Merkle mountain checks.
+- The current strict raw verifier built at 1,576,536 bytes and the metered
+  verifier at 1,689,302 bytes. Their recorded hashes identify experimental builds,
+  not qualified assets.
 - Concurrent four-thread and three-thread proving attempts lost the prover IPC
   channel after approximately 195 and 353 seconds. The cause was not established;
   those failures are not reported as proof verification failures or confirmed OOM.
@@ -151,6 +224,16 @@ During the December 2026 cutover:
   seconds, then entered the second. It was stopped with SIGINT (exit 130) because
   the 64-segment fixture and second admission fixture require substantial further
   CPU work. No complete receipt or measured full-verifier fuel result exists.
+- After pausing other workers, a single three-thread prover completed its first
+  segment in about 167 seconds, with a measured 2,416,640 KiB (about 2.30 GiB)
+  RSS high-water mark.
+  CPU usage approached three complete cores. This established a CPU-bound cost
+  and motivated a single eight-thread run with durable segment checkpoints;
+  neither the guest workload nor proof security parameters were reduced.
+- The accelerated checkpoint driver prepared and reopened the same 31-segment
+  execution without altering its randomized assets. A different witness,
+  modified Keccak transcript and excessive segment count were rejected before
+  proving. Reusing actual proved work still requires the complete receipt run.
 
 The ordinary test suite checks fail-closed proof boundaries, the candidate
 source/template relationship, actual strict replay, cold observation contexts,

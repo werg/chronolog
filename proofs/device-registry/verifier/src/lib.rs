@@ -1,15 +1,27 @@
 //! Portable verifier: the image ID is compiled in, never supplied by an observation publisher.
 use bincode::Options;
 use risc0_zkvm::{InnerReceipt, Receipt};
+#[path = "../../profile.rs"] mod profile;
 include!("image-id.rs");
-const MAX_RECEIPT: usize = 32 * 1024 * 1024;
-const MAX_JOURNAL: usize = 32 * 1024;
+const MAX_RECEIPT: usize = profile::MAX_RECEIPT_BYTES;
+const MAX_JOURNAL: usize = profile::MAX_JOURNAL_BYTES;
 
 pub fn verify(receipt: &[u8], journal: &[u8]) -> bool {
     if IMAGE_ID == [0;8] || receipt.len() > MAX_RECEIPT || journal.len() > MAX_JOURNAL { return false; }
+    // Pinned bincode fixed-int LE layout: Receipt starts with InnerReceipt, whose
+    // Succinct discriminant is 1. Reject other variants before Serde can descend
+    // into an attacker-controlled recursive Composite assumption tree.
+    if receipt.get(..4) != Some(&[1, 0, 0, 0]) { return false; }
     let Ok(receipt) = bincode::DefaultOptions::new().with_fixint_encoding().with_limit(MAX_RECEIPT as u64)
         .reject_trailing_bytes().deserialize::<Receipt>(receipt) else { return false; };
-    matches!(receipt.inner, InnerReceipt::Composite(_)) && receipt.journal.bytes == journal && receipt.verify(IMAGE_ID).is_ok()
+    let InnerReceipt::Succinct(succinct) = &receipt.inner else { return false; };
+    // The public format contains a single resolved STARK, so nested composites,
+    // Groth16 and fake receipts cannot enter through an assumption receipt.
+    // Receipt::verify additionally pins the image, Halted(0), exact journal and
+    // empty assumptions, including when the supplied claim is pruned.
+    receipt.journal.bytes == journal
+        && profile::check_succinct_shape(succinct)
+        && receipt.verify_with_context(&profile::context(profile::RECURSION_ROOT), IMAGE_ID).is_ok()
 }
 
 /// wasm32 ABI: allocate two buffers, write receipt and exact journal, call verify, then free.
@@ -46,4 +58,15 @@ mod tests {
     }
     #[test]
     fn invalid_bytes_fail_closed() { assert!(!super::verify(&[0;32], b"{}")); }
+    #[test]
+    fn recursive_composite_prefix_is_rejected_before_deserialization() {
+        let mut bytes = 0u32.to_le_bytes().to_vec();
+        for _ in 0..10_000 {
+            bytes.extend(0u64.to_le_bytes()); // no execution segments
+            bytes.extend(1u64.to_le_bytes()); // one assumption receipt
+            bytes.extend(0u32.to_le_bytes()); // another composite
+        }
+        assert!(bytes.len() < super::MAX_RECEIPT);
+        assert!(!super::verify(&bytes, b"{}"));
+    }
 }
