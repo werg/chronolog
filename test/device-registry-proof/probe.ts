@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { createDeviceRegistryProofVerifier } from '../../packages/materializer/src/device-registry-proof.js'
+import { createDeviceRegistryProofVerifier, DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED } from '../../packages/materializer/src/device-registry-proof.js'
 import { DEVICE_REGISTRY_METERED_VERIFIER_SHA256, DEVICE_REGISTRY_VERIFIER_SHA256 } from '../../packages/materializer/src/device-registry-proof-artifact.js'
 import type { DeviceRegistryProjection } from '../../packages/materializer/src/device-registry-proof.js'
 import { FuelMeter, hostBytesFuel } from '../../packages/materializer/src/wasm-sandbox.js'
@@ -36,6 +36,7 @@ async function rejectsAsync(run: () => Promise<unknown>, code: string): Promise<
 
 /** Real receipt qualification, also bundled unchanged into Chromium and workerd. */
 export async function runProofPlatformProbe(input: ProofPlatformInput, mode: 'dynamic' | 'static', compiled?: WebAssembly.Module) {
+  require(DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED === true, 'Qualified public proof profile must remain enabled')
   const raw = Uint8Array.from(input.wasm), metered = Uint8Array.from(input.metered)
   require(bytesToHex(sha256Sync(raw)) === DEVICE_REGISTRY_VERIFIER_SHA256, 'Raw verifier pin mismatch')
   require(bytesToHex(sha256Sync(metered)) === DEVICE_REGISTRY_METERED_VERIFIER_SHA256, 'Metered verifier pin mismatch')
@@ -53,6 +54,7 @@ export async function runProofPlatformProbe(input: ProofPlatformInput, mode: 'dy
       module === undefined ? {} : { precompiledModules: { [DEVICE_REGISTRY_METERED_VERIFIER_SHA256]: module } })
     const results = []
     for (const fixture of input.fixtures) {
+      require(fixture.expected.valid === true, `${fixture.name}: positive qualification requires an authorized device`)
       const proof = { receipt: Uint8Array.from(fixture.receipt), journal: Uint8Array.from(fixture.journal) }
       const fuel = new FuelMeter(2_000_000)
       const actual = verifier.verify(proof, fixture.expected, { fuel, maxMemoryBytes: 16 * 1024 * 1024 })
