@@ -27,3 +27,14 @@ export {
 } from './browser-profile.js'
 
 export { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, SIGNING_ALGORITHM, isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol/primitives'
+export {
+  createCrossLogWatcher,
+  type CrossLogWatchMode,
+  type CrossLogWatchPhase,
+  type CrossLogHint,
+  type CrossLogCheckResult,
+  type CrossLogSourceSpec,
+  type CrossLogSourceState,
+  type CrossLogWatcherOptions,
+  type CrossLogWatcher,
+} from './cross-log.js'

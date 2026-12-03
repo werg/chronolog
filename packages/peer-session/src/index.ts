@@ -248,3 +248,14 @@ export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_S
 
 export { XWING_PUBLIC_KEY_BYTES, XWING_SECRET_KEY_BYTES, XWING_ENCAPSULATED_KEY_BYTES, generateXWingKeyPair, xwingPublicKeyFromSeed, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
 export { followObservation } from './sharing.js'
+export {
+  createCrossLogWatcher,
+  type CrossLogWatchMode,
+  type CrossLogWatchPhase,
+  type CrossLogHint,
+  type CrossLogCheckResult,
+  type CrossLogSourceSpec,
+  type CrossLogSourceState,
+  type CrossLogWatcherOptions,
+  type CrossLogWatcher,
+} from './cross-log.js'

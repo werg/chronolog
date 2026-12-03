@@ -1,6 +1,5 @@
 import { claimId, createDerivationChallenge, verifyClaim, type DerivationChallenge, type SignedClaim } from '@chronolog/protocol'
 import { casRef, parseCasRef } from '@chronolog/records'
-import { DerivationNotVerifiableError } from './derivation.js'
 
 /**
  * How much a client re-derives before it uses a claimed output.
@@ -125,17 +124,11 @@ export class ClaimVerifier {
     if (!mustVerify && candidate !== null) {
       return { drvRef: ref, verification: 'admitted', outputRef: candidate.payload.outputRef, source: 'claim', claim: candidate, verified: false, mismatches: [] }
     }
-    let recomputed: string
-    try {
-      this.#recomputations++
-      recomputed = casRef(parseCasRef(await this.#o.recompute(ref)))
-    } catch (error) {
-      // An `external` build cannot be re-derived: only an authorized claim vouches for it.
-      if (error instanceof DerivationNotVerifiableError && candidate !== null) {
-        return { drvRef: ref, verification: 'admitted', outputRef: candidate.payload.outputRef, source: 'claim', claim: candidate, verified: false, mismatches: [] }
-      }
-      throw error
-    }
+    // A selected verification must establish computation correctness. External publisher
+    // attestations stay explicitly unverified in trust mode; full verification never
+    // silently degrades to a signer's authority when recomputation is unavailable.
+    this.#recomputations++
+    const recomputed = casRef(parseCasRef(await this.#o.recompute(ref)))
     this.#verified.set(ref, recomputed)
     return this.#settle(ref, usable, recomputed)
   }
