@@ -3,7 +3,9 @@ import { coverageConfigDefaults, defineConfig } from 'vitest/config'
 export default defineConfig({
   test: {
     coverage: {
-      provider: 'v8',
+      // Avoid process-wide V8 collection in excluded crypto dependencies.
+      provider: 'istanbul',
+      all: true,
       reporter: ['text', 'json-summary'],
       exclude: [
         ...coverageConfigDefaults.exclude,
