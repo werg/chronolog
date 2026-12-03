@@ -102,7 +102,7 @@ describe('Verification Islands 1 & 2 — vm-json-bridge & sqlite-cas/RLS', () =>
     const imports = { 'probe/bridge': `cas:sha256-${modHash}` }
     const sandbox = new QuickJsSandbox()
 
-    // Generate states that deliberately cross VIEW_INLINE_NODES (64) & VIEW_INLINE_SIZE (4096)
+    // Generate states that deliberately cross VIEW_INLINE_NODES (64) to force lazy views.
     const leafArb: fc.Arbitrary<JsonValue> = fc.oneof(
       fc.constant(null),
       fc.boolean(),

@@ -232,6 +232,34 @@ describe('JSON views across the QuickJS boundary', () => {
     expect(await fuelOf(new QuickJsSandbox(), input({ state: shared, payload: { key } }))).toBe(await fuelOf(new QuickJsSandbox(), input({ state: copied, payload: { key } })))
   })
 
+  it('read a complete post-quantum member as one bounded record inside a lazy roster', async () => {
+    const input = await setup(`export default { reduce(state, tx) {
+      const r = state.members[tx.payload.key];
+      return { ok: true, state: [r.publicKey, r.wrapKey, r.admittedBy, r.reader, r.writer,
+        r.administrator, r.publisher, r.label, r.subject, r.accountId, r.membershipId,
+        r.missing === undefined, Object.isFrozen(r), r.attested.attestation.payload.publicKey,
+        r.attested.attestation.signature] };
+    } }`)
+    const members: Record<string, JsonValue> = {}
+    for (let i = 0; i < 150; i++) {
+      const publicKey = i.toString(16).padStart(3904, '0')
+      members[publicKey] = { publicKey, wrapKey: 'b'.repeat(2432), admittedBy: 'c'.repeat(3904),
+        reader: true, writer: true, administrator: false, publisher: false,
+        label: 'Device', subject: 'device', accountId: 'owner', membershipId: 'd'.repeat(64),
+        attested: { accountId: 'owner', subject: 'device', attestation: {
+          payload: { publicKey, wrapKey: 'b'.repeat(2432), accountId: 'owner', subject: 'device', issuedAtMs: 5 },
+          signature: 'e'.repeat(6618),
+        } } }
+    }
+    const key = (7).toString(16).padStart(3904, '0')
+    const before = perfCounters()['vm.bridge.view'] ?? 0
+    const res = await new QuickJsSandbox().invoke(input({ state: normalizeJsonValue({ members }), payload: { key } }))
+    expect(res).toEqual({ ok: true, value: expect.objectContaining({ state: [key, 'b'.repeat(2432), 'c'.repeat(3904),
+      true, true, false, false, 'Device', 'device', 'owner', 'd'.repeat(64), true, true, key, 'e'.repeat(6618)] }) })
+    // The full keys survive; the unrelated multi-megabyte roster remains behind lazy views.
+    expect((perfCounters()['vm.bridge.view'] ?? 0) - before).toBeLessThanOrEqual(3)
+  })
+
   it('report invalid outputs exactly as before, counting shared subtrees toward the limits', { timeout: 120_000 }, async () => {
     const input = await setup(REDUCER)
     const sandbox = new QuickJsSandbox()

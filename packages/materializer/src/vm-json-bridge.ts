@@ -31,7 +31,10 @@ import { adoptJsonShape, entrySize, jsonShape, JSON_LIMITS_DETAIL, JSON_MAX_NODE
  * (`jsonShape(v).size`), are sent to the VM whole rather than as lazy views.
  */
 export const VIEW_INLINE_NODES = 64
-export const VIEW_INLINE_SIZE = 4096
+// A complete ML-DSA-65/X-Wing member with its signed host attestation is about
+// 24 KiB. Keep one bounded record together; the independent node cap keeps
+// collections behind lazy views. Every transferred byte still consumes fuel.
+export const VIEW_INLINE_SIZE = 32 * 1024
 /**
  * A fill inlines small children only when the filled container itself has at most this many
  * values and `VIEW_FILL_INLINE_SIZE` units of text; a larger one (a big keyed map, or a map of
@@ -39,7 +42,7 @@ export const VIEW_INLINE_SIZE = 4096
  * entries never transfers the rest: a fill costs O(keys), not O(subtree text).
  */
 export const VIEW_FILL_INLINE_NODES = 256
-export const VIEW_FILL_INLINE_SIZE = 8192
+export const VIEW_FILL_INLINE_SIZE = 64 * 1024
 /**
  * The lookup of this many distinct keys of one small object view (at most
  * `VIEW_FILL_INLINE_NODES` values and `VIEW_FILL_INLINE_SIZE` units) fills the whole object
