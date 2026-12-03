@@ -1,5 +1,7 @@
 # Performance: sync v3, kernel cost model and benchmarks
 
+> Historical measurements below predate the ML-DSA-65 / mandatory X-Wing cutover. They are retained as a baseline, not qualification of current key sizes or signature performance. Re-run the checked-in benchmarks on the new suite before making capacity claims; see [post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md).
+
 ## Measure
 
 ```sh
@@ -23,7 +25,7 @@ replay) and enabled. `--profile <dir>` writes a `.cpuprofile` per measured phase
 growth with N is visible), reopen, cold sync to a fresh peer (wall time and wire bytes each way),
 steady-state live latency A→B, and reconnect with nothing new. Each phase also records
 `perfCounters()` from `@chronolog/canonical`: SHA-256 calls and bytes, CBOR encode/decode,
-Ed25519 sign/verify, QuickJS contexts and calls by method, kernel/session timings and wire
+ML-DSA-65 sign/verify, QuickJS contexts and calls by method, kernel/session timings and wire
 messages by kind. Counters are deterministic, so compare them when wall time is noisy.
 
 ## Sync v3 wire protocol
@@ -110,21 +112,7 @@ copying the keyed maps an op extends (`{ ...members, [pk]: record }`, a group ep
 the VM copies N references and the host hashes one N-entry node (≈ 100 B per entry). Bucketed maps
 removed most of that term (below).
 
-**Platform Ed25519.** The Ed25519 rule (CRDT contract, "Signatures") is strict RFC 8032
-cofactorless verification behind byte-level prechecks (`S < L`, canonical `A` and `R`, neither
-of small order), on which every correct cofactorless verifier agrees, so the backend cannot change
-consensus. Async paths (incoming operations, records, decrypted envelopes) use WebCrypto
-`crypto.subtle.verify('Ed25519')` with cached `CryptoKey`s where available; a merge batch also
-pre-verifies the host attestations and checkpoint signatures the std reducers will check
-(`signature-prewarm.ts`), and the synchronous rule (kernel, `chronolog:crypto`) reads those results
-from its memo, computing a miss in pure JS. `tools/test-ed25519-differential.mjs` (990 vectors:
-Wycheproof, "Taming the many EdDSAs", 768 generated mixed-order cases) found no disagreement on
-Node, Chromium, Firefox, WebKit or workerd. Per verification (distinct honest signatures,
-sequential): pure JS 1.53 / 0.76 / 1.53 / 0.78 / 0.85 ms, platform 0.11 / 0.07 / 0.09 / 0.11 /
-0.07 ms (Node / Chromium / Firefox / WebKit / workerd). Cold first visit (`coldmerge.bench.ts`,
-PQ member, memory store, memo cleared): 80/200 notes 260/582 → 133/296 ms private, 236/573 →
-99/232 ms page-worker shape; attested PQ admission merge (`admission.bench.ts --attested`, N=30/77)
-6.7–7.3 / 7.5–7.7 → 4.2–4.4 / 4.0–4.3 ms per op.
+**Signature verification after the PQ cutover.** The current verifier is the portable FIPS 204 ML-DSA-65 implementation, with a bounded digest-keyed memo shared by asynchronous entrypoints and synchronous reducers. `pnpm test:mldsa65-differential` checks it against native OpenSSL; the old curve-specific benchmark and differential harness have been removed. Re-measure signing, verification, cold merge and large-group costs with full-size PQ keys.
 
 **Bucketed keyed maps.** `$admission.members` and each flat epoch's `boxes` are stored as
 `{ [pk.slice(0, 2)]: { [pk]: record } }` (CRDT contract, "Member and lockbox maps"; helpers in
@@ -143,10 +131,10 @@ members, `chronolog:*` builtins, view reads, the interrupt handler) is a plain s
 `quickjs-emscripten-core` routes every C→host callback through `handleAsyncify(asyncify, fn)`,
 which without asyncify just calls `fn()`: its inclusive time in a profile is the host work beneath
 it, not unwinding (a profile of the attested `admission.bench.ts --attested` merge: 96 ms inclusive
-`handleAsyncify`, 0 ms `handleSleep`, 107 ms `verifyEd25519Sync`). `vm.bridge.{host,member,view}`
+`handleAsyncify`, 0 ms `handleSleep`, 107 ms `verifyMLDSA65Sync`). `vm.bridge.{host,member,view}`
 count the calls. Three host-side reductions:
 
-- **Verify memo.** `chronolog:crypto` `verifyEd25519`/`verifyP256` results are remembered
+- **Verify memo.** `chronolog:crypto` `verifyMLDSA65`/`verifyP256` results are remembered
   process-wide (LRU, 8,192 entries) by algorithm, key, signature and the message's SHA-256; a
   check is pure, and fuel is charged before the lookup, so results and fuel never depend on a
   hit (`vm.verify.run` / `vm.verify.memo`). The same checkpoint evidence or attestation checked

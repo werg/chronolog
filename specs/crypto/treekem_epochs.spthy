@@ -2,6 +2,10 @@
  * Tamarin Prover model: Chronolog Key-Tagged TreeKEM Epoch Rotation & Healing
  * (docs/SUBLINEAR_GROUP_ROTATION.md, packages/crypto/src/keytree.ts).
  *
+ * The abstract aenc primitive represents X-Wing for leaves AND internal nodes.
+ * There is no classical-only internal-node suite or mixed leaf downgrade.
+ * This is a symbolic protocol model, not a proof of the X-Wing combiner.
+ *
  * Run with: tamarin-prover --prove specs/crypto/treekem_epochs.spthy
  */
 theory ChronologTreeKEMEpochs

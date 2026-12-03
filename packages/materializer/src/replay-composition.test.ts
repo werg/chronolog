@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { decodeRecord, encodeRecord } from '@chronolog/authority'
 import {
-  assertValidReducersConfig, DEFAULT_RUNTIME_MANIFEST, effectiveGenesisHash, generateEd25519KeyPair, genesisLogId,
+  assertValidReducersConfig, DEFAULT_RUNTIME_MANIFEST, effectiveGenesisHash, generateSigningKeyPair, genesisLogId,
   operationIdDigest, signBranchOrigin, signOperationCore,
   type ComputationResult, type LogGenesis, type OperationCore, type SignedOperation,
 } from '@chronolog/protocol'
@@ -35,7 +35,7 @@ async function fixture(privateLog = false, policy = false) {
       } }, counter: 0, $mounts: 0, ...(admission === null ? {} : { $admission: 0 }),
     },
   }
-  const key = await generateEd25519KeyPair()
+  const key = await generateSigningKeyPair()
   const signed = new Map<string, SignedOperation>()
   async function op(time: number, amount = time, topic = 'counter', origin = genesis): Promise<KernelOperationInput> {
     const visibility = privateLog && !topic.startsWith('$') ? 'encrypted' : 'public'

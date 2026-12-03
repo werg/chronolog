@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "builtinId": "sqlite-cas@1#sha256-e6f4f92908e5d4c21d89520b2c586f35b9ba92e6ce25b31b5246b7055b0ec9ef",
-  "wasmSha256": "e6f4f92908e5d4c21d89520b2c586f35b9ba92e6ce25b31b5246b7055b0ec9ef",
-  "wasmBytes": 1348504
+  "builtinId": "sqlite-cas@1#sha256-4efd11cfeee830f3775b7010d10022325644d6499daa663bcfa1c5505a12e3c1",
+  "wasmSha256": "4efd11cfeee830f3775b7010d10022325644d6499daa663bcfa1c5505a12e3c1",
+  "wasmBytes": 1352690
 }

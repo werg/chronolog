@@ -31,7 +31,7 @@ const publicFacts = (publicOps: readonly Uint8Array[], casNodes: SessionFacts['c
 async function fixture(options: { readonly snapshotTrust?: 'verify' | 'administrators' | 'none'; readonly members?: number } = {}) {
   const [a, b] = await Promise.all([device(), device()])
   const created = await createLogGenesis({
-    creator: { publicKey: a.identity.publicKey, wrapKey: a.wrapKey.publicKey, pqWrapKey: a.pqWrapKey!.publicKey, reader: true, writer: true, administrator: true },
+    creator: { publicKey: a.identity.publicKey, wrapKey: a.wrapKey.publicKey, reader: true, writer: true, administrator: true },
     privateLog: true,
     topics: { notes: { module: 'chronolog/crdt', export: 'lwwMap' } },
     ...(options.snapshotTrust === undefined ? {} : { snapshotTrust: options.snapshotTrust }),
@@ -47,10 +47,10 @@ async function fixture(options: { readonly snapshotTrust?: 'verify' | 'administr
   const source = await open(a, true)
   let ts = 1_000n
   const tick = (): bigint => (ts += 10n)
-  await (await source.admitMember({ publicKey: b.identity.publicKey, wrapKey: b.wrapKey.publicKey, pqWrapKey: b.pqWrapKey!.publicKey, reader: true, writer: true, authorTimestampMs: tick() })).materialized()
+  await (await source.admitMember({ publicKey: b.identity.publicKey, wrapKey: b.wrapKey.publicKey, reader: true, writer: true, authorTimestampMs: tick() })).materialized()
   for (let i = 0; i < (options.members ?? 4); i++) {
     const m = await device()
-    await (await source.admitMember({ publicKey: m.identity.publicKey, wrapKey: m.wrapKey.publicKey, pqWrapKey: m.pqWrapKey!.publicKey, reader: true, writer: false, authorTimestampMs: tick() })).materialized()
+    await (await source.admitMember({ publicKey: m.identity.publicKey, wrapKey: m.wrapKey.publicKey, reader: true, writer: false, authorTimestampMs: tick() })).materialized()
     await m.close()
   }
   for (let i = 0; i < 3; i++) await (await source.command('set', { key: `n${i}`, value: i }, { authorTimestampMs: tick() })).materialized()
@@ -124,7 +124,7 @@ describe('snapshotTrust: administrators', () => {
     const covered = new Set((await readSnapshotBundleHeader(bundle, source.logId))!.ops.ids)
     // A device admitted after the bundle's frontier.
     const late = await device()
-    await (await source.admitMember({ publicKey: late.identity.publicKey, wrapKey: late.wrapKey.publicKey, pqWrapKey: late.pqWrapKey!.publicKey, reader: true, writer: true, authorTimestampMs: tick() })).materialized()
+    await (await source.admitMember({ publicKey: late.identity.publicKey, wrapKey: late.wrapKey.publicKey, reader: true, writer: true, authorTimestampMs: tick() })).materialized()
     const all = (await source.exportPublicControlFacts()).publicOps
     const newer = all.filter(raw => !covered.has(opIdOf(raw)))
     expect(newer).toHaveLength(1)
@@ -178,7 +178,6 @@ describe('snapshotTrust: verify (default)', () => {
     const returningOwner = await openApplicationDevice({
       store: new MemoryBytesStore(), create: true,
       managedSigner: a.identity, managedWrapKey: a.wrapKey,
-      ...(a.pqWrapKey === undefined ? {} : { managedPqWrapKey: a.pqWrapKey }),
     })
     const victim = await open(returningOwner, true)
     expect(victim.isReader(a.identity.publicKey)).toBe(true)
@@ -195,7 +194,7 @@ describe('snapshotTrust: verify (default)', () => {
     const admissionAtBundle = source.topic('$admission')
     const covered = new Set((await readSnapshotBundleHeader(bundle, source.logId))!.ops.ids)
     const late = await device()
-    await (await source.admitMember({ publicKey: late.identity.publicKey, wrapKey: late.wrapKey.publicKey, pqWrapKey: late.pqWrapKey!.publicKey, reader: true, writer: true, authorTimestampMs: tick() })).materialized()
+    await (await source.admitMember({ publicKey: late.identity.publicKey, wrapKey: late.wrapKey.publicKey, reader: true, writer: true, authorTimestampMs: tick() })).materialized()
     const all = (await source.exportPublicControlFacts()).publicOps
     const newer = all.filter(raw => !covered.has(opIdOf(raw)))
 
@@ -229,7 +228,7 @@ describe('snapshotTrust: verify (default)', () => {
     const bundle = (await source.exportControlSnapshot())!
     const covered = new Set((await readSnapshotBundleHeader(bundle, source.logId))!.ops.ids)
     const late = await device()
-    await (await source.admitMember({ publicKey: late.identity.publicKey, wrapKey: late.wrapKey.publicKey, pqWrapKey: late.pqWrapKey!.publicKey, reader: true, writer: true, authorTimestampMs: tick() })).materialized()
+    await (await source.admitMember({ publicKey: late.identity.publicKey, wrapKey: late.wrapKey.publicKey, reader: true, writer: true, authorTimestampMs: tick() })).materialized()
     const all = (await source.exportPublicControlFacts()).publicOps
     const fresh = await open(late)
     expect(await fresh.importControlSnapshot(bundle)).toBe(true)

@@ -1,11 +1,11 @@
 /**
- * Membership at scale: one administrator admits hybrid-PQ members (Ed25519 + X25519 + X-Wing)
+ * Membership at scale: one administrator admits hybrid-PQ members (ML-DSA-65 + X-Wing)
  * up to each count of the ladder, then removes one (a key rotation of the default group). Reports
  * per step the admitMember op size and time, the removal op size and time (against
  * MAX_CONTROL_OP_BYTES, the per-op bound hosts enforce), the CAS the rotation wrote, and whether a
  * sample of remaining members opens the new epoch.
  *
- *   pnpm tsx bench/members.bench.ts --members 100,250,500,1000 [--no-pq] [--json out.json]
+ *   pnpm tsx bench/members.bench.ts --members 100,250,500,1000 [--json out.json]
  */
 import { performance } from 'node:perf_hooks'
 import { writeFile } from 'node:fs/promises'
@@ -16,7 +16,7 @@ import { MAX_CONTROL_OP_BYTES } from '@chronolog/protocol'
 import { createLogGenesis, hpkeOpenEpochKey } from '../packages/peer-session/src/genesis.js'
 import { openApplicationDevice } from '../packages/peer-session/src/device.js'
 import { createApplicationSession } from '../packages/peer-session/src/runtime.js'
-import { createPqWrapKeyPair, createWrapKeyPair, importWrapPrivateKey } from '../packages/peer-session/src/wrap-keys.js'
+import { createWrapKeyPair, importWrapPrivateKey } from '../packages/peer-session/src/wrap-keys.js'
 import { keyedMapGet } from '../packages/peer-session/src/keyed-map.js'
 import { readLockboxFromSet, resolveGrantedBox } from '../packages/peer-session/src/lockbox-set.js'
 
@@ -25,23 +25,21 @@ function arg(name: string, fallback: string): string {
   return i >= 0 && process.argv[i + 1] !== undefined ? process.argv[i + 1]! : fallback
 }
 const ladder = arg('members', '100,250,500,1000').split(',').map(Number)
-const pq = !process.argv.includes('--no-pq')
+const pq = true
 const jsonOut = process.argv.includes('--json') ? arg('json', 'members-results.json') : undefined
 
-interface Member { readonly publicKey: string; readonly wrapKey: string; readonly wrapPrivate: CryptoKey; readonly pqWrapKey?: string; readonly pqSecret?: Uint8Array }
+interface Member { readonly publicKey: string; readonly wrapKey: string; readonly wrapPrivate: Uint8Array }
 async function member(): Promise<Member> {
   const identity = await createSigningIdentity()
   const wrap = await createWrapKeyPair()
-  const pqPair = pq ? createPqWrapKeyPair() : null
   return {
     publicKey: identity.publicKey, wrapKey: wrap.publicKey, wrapPrivate: await importWrapPrivateKey(wrap.privateKey),
-    ...(pqPair === null ? {} : { pqWrapKey: pqPair.publicKey, pqSecret: pqPair.secretKey }),
   }
 }
 
 const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
 const created = await createLogGenesis({
-  creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, ...(pq && device.pqWrapKey ? { pqWrapKey: device.pqWrapKey.publicKey } : {}), reader: true, writer: true, administrator: true },
+  creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true, administrator: true },
   privateLog: true,
   imports: { 'app/kv': 'export default { reduce(s, tx) { return { ok: true, state: tx.payload } } }' },
   topics: { kv: { module: 'app/kv', initialState: null } },
@@ -63,7 +61,7 @@ for (const target of ladder) {
     const m = await member()
     const before = new Set(session.factIds('public').ids(''))
     const started = performance.now()
-    const done = await (await session.admitMember({ publicKey: m.publicKey, wrapKey: m.wrapKey, ...(m.pqWrapKey ? { pqWrapKey: m.pqWrapKey } : {}), reader: true, writer: true, label: 'bench' })).materialized()
+    const done = await (await session.admitMember({ publicKey: m.publicKey, wrapKey: m.wrapKey, reader: true, writer: true, label: 'bench' })).materialized()
     if (done.outcome !== 'accepted') throw new Error(`admit rejected: ${done.rejectionCode}`)
     admitMs.push(performance.now() - started)
     if (members.length === target - 1) lastAdmitOp = await newPublicOps(before)
@@ -88,7 +86,7 @@ for (const target of ladder) {
       const found = inline !== undefined ? await resolveGrantedBox(inline, epoch, get) : entry.boxesRef !== undefined ? await readLockboxFromSet(entry.boxesRef, m.publicKey, get) : { box: null }
       const box = 'box' in found ? found.box : null
       if (box === null) continue
-      const key = await hpkeOpenEpochKey(m.wrapPrivate, m.wrapKey, box as never, session.logId, epoch, m.pqSecret)
+      const key = await hpkeOpenEpochKey(m.wrapPrivate, m.wrapKey, box as never, session.logId, epoch)
       if (epochKeyCommitment(key) === entry.keyCommitment) opened++
     }
     const keysBytes = JSON.stringify(session.topic('$keys')).length

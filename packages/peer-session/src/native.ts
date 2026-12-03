@@ -8,7 +8,7 @@ import type { SigningIdentity } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
 import { NativeBytesStore, type NativeBytesStoreOptions } from '@chronolog/records/native'
 
-import { openApplicationDevice, type ApplicationDevice, type DevicePqWrapKey, type DeviceWrapKey } from './device.js'
+import { openApplicationDevice, type ApplicationDevice, type DeviceWrapKey } from './device.js'
 import { registerExitCleanup } from './exit-cleanup.js'
 import { createNodeReducerHostAt, type NodeReducerHostOptions } from './reducer-host-node.js'
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
@@ -37,7 +37,7 @@ export interface DisposableNativeDevice extends ApplicationDevice {
 
 /**
  * The SQLite file is the exclusive history owner; a second owner receives a busy error.
- * Without `managedSigner` the file holds its own device-local Ed25519 key. With
+ * Without `managedSigner` the file holds its own device-local ML-DSA-65 key. With
  * `managedSigner` (the agent path) the file records only that identity's public key,
  * so one agent signer can own many application devices in one process; every
  * resume must supply the same signer.
@@ -47,7 +47,6 @@ export async function openNativeDevice(options: {
   readonly create?: true
   readonly managedSigner?: SigningIdentity
   readonly managedWrapKey?: DeviceWrapKey
-  readonly managedPqWrapKey?: DevicePqWrapKey
   readonly quotaBytes?: number
   readonly maxValueBytes?: number
 }): Promise<ApplicationDevice> {
@@ -61,7 +60,6 @@ export async function openNativeDevice(options: {
       ...(options.create === undefined ? {} : { create: options.create }),
       ...(options.managedSigner === undefined ? {} : { managedSigner: options.managedSigner }),
       ...(options.managedWrapKey === undefined ? {} : { managedWrapKey: options.managedWrapKey }),
-      ...(options.managedPqWrapKey === undefined ? {} : { managedPqWrapKey: options.managedPqWrapKey }),
       close: () => store.close() })
   }
   catch (error) { await store.close(); throw error }
@@ -76,14 +74,12 @@ export async function openDisposableNativeDevice(options: {
   readonly sql?: boolean
   readonly managedSigner?: SigningIdentity
   readonly managedWrapKey?: DeviceWrapKey
-  readonly managedPqWrapKey?: DevicePqWrapKey
   readonly quotaBytes?: number
   readonly maxValueBytes?: number
 } = {}): Promise<DisposableNativeDevice> {
   const signer = {
     ...(options.managedSigner === undefined ? {} : { managedSigner: options.managedSigner }),
     ...(options.managedWrapKey === undefined ? {} : { managedWrapKey: options.managedWrapKey }),
-    ...(options.managedPqWrapKey === undefined ? {} : { managedPqWrapKey: options.managedPqWrapKey }),
   }
   if (options.sql !== true) {
     const store = new MemoryBytesStore(options)

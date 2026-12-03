@@ -79,4 +79,13 @@ const manifest = {
   wasmBytes: wasmBytes.byteLength,
 }
 writeFileSync(join(distDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
+const driverPath = join(pkgDir, 'src/driver.ts')
+const driver = readFileSync(driverPath, 'utf8')
+if (!/export const SQLITE_CAS_BUILTIN_ID = '[^']+'/.test(driver)) throw new Error('SQLITE_BUILTIN_ID_DECLARATION_MISSING')
+writeFileSync(driverPath, driver.replace(/export const SQLITE_CAS_BUILTIN_ID = '[^']+'/, `export const SQLITE_CAS_BUILTIN_ID = '${manifest.builtinId}'`))
+const protocolPath = join(workspace, 'packages/protocol/src/v2.ts')
+const protocol = readFileSync(protocolPath, 'utf8')
+const sqlitePin = /'chronolog:sqlite': 'sqlite-cas@1#sha256-[0-9a-f]{64}'/
+if (!sqlitePin.test(protocol)) throw new Error('SQLITE_DEFAULT_RUNTIME_PIN_MISSING')
+writeFileSync(protocolPath, protocol.replace(sqlitePin, `'chronolog:sqlite': '${manifest.builtinId}'`))
 console.log('Built sqlite-cas.wasm:', manifest)

@@ -55,7 +55,6 @@ export class SocialRecovery {
           members: options.guardians.map(g => ({
             publicKey: g.publicKey,
             ...(g.wrapKey ? { wrapKey: g.wrapKey } : {}),
-            ...(g.pqWrapKey ? { pqWrapKey: g.pqWrapKey } : {}),
             ...(g.label ? { label: g.label } : {}),
           })),
         },
@@ -106,7 +105,6 @@ export class SocialRecovery {
         requestId,
         newPublicKey: device.identity.publicKey,
         newWrapKey: device.wrapKey.publicKey,
-        ...(device.pqWrapKey ? { newPqWrapKey: device.pqWrapKey.publicKey } : {}),
         label: options.label ?? 'Recovered device',
         verificationCode,
       },
@@ -130,7 +128,7 @@ export class SocialRecovery {
       check(myShare !== null, 'GUARDIAN_SHARE_MISSING')
       const shareBytes = await this.#o.keyGroups.openBox(myShare.box, `${this.#o.logId}:recovery-share`, myShare.index)
       const resealedBox = await this.#o.keyGroups.sealBoxForMember(
-        { ...(req.newWrapKey ? { wrapKey: req.newWrapKey } : {}), ...(req.newPqWrapKey ? { pqWrapKey: req.newPqWrapKey } : {}) },
+        { ...(req.newWrapKey ? { wrapKey: req.newWrapKey } : {}) },
         shareBytes,
         `${this.#o.logId}:recovery-grant`,
         myShare.index,

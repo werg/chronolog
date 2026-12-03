@@ -1,3 +1,4 @@
+import { isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
 import {
   ContentAddressedStore,
   blobDagIndex,
@@ -122,7 +123,7 @@ export function assertContentManifest(value: unknown): asserts value is ContentM
 }
 export function assertContentRetention(value: unknown): asserts value is ContentRetention {
   object(value, ['payload', 'signer', 'signature'])
-  check(digest(value.signer) && typeof value.signature === 'string' && /^[0-9a-f]{128}$/u.test(value.signature), 'CONTENT_RETENTION_INVALID')
+  check(isSigningPublicKeyHex(value.signer) && typeof value.signature === 'string' && isSignatureHex(value.signature), 'CONTENT_RETENTION_INVALID')
   object(value.payload, ['reference', 'peer', 'storageId'])
   assertContentReference(value.payload.reference)
   check(value.payload.peer === value.signer && typeof value.payload.storageId === 'string' && value.payload.storageId.length > 0 && value.payload.storageId.length <= 256, 'CONTENT_RETENTION_INVALID')

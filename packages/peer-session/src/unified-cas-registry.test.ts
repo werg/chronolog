@@ -1,3 +1,4 @@
+import { generateSigningKeyPair } from '@chronolog/protocol'
 import { createServer } from 'node:http'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
@@ -11,11 +12,6 @@ import {
 } from './index.js'
 import { createFramedPeerConnectionPair } from './network-wire.js'
 
-async function generateEd25519KeyPair(): Promise<{ readonly privateKey: CryptoKey; readonly publicKeyBytes: Uint8Array }> {
-  const kp = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])
-  const publicKeyBytes = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey))
-  return { privateKey: kp.privateKey, publicKeyBytes }
-}
 
 function newMemoryDevice() {
   return openApplicationDevice({ store: new MemoryBytesStore(), create: true })
@@ -226,9 +222,9 @@ describe('Unified CAS, subgraph peer pull, HTTP CAS mirrors, private app code, R
     const regDev = await newMemoryDevice()
     const appAdminDev = await newMemoryDevice()
     const appUserDev = await newMemoryDevice()
-    const builder1 = await generateEd25519KeyPair()
-    const builder2 = await generateEd25519KeyPair()
-    const auditor = await generateEd25519KeyPair()
+    const builder1 = await generateSigningKeyPair()
+    const builder2 = await generateSigningKeyPair()
+    const auditor = await generateSigningKeyPair()
 
     // 1. Spin up a public Chronolog Registry log
     const regCreated = await createRegistryGenesis({

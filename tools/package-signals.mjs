@@ -21,7 +21,8 @@ const bundled = await build({ entryPoints: [entry], outfile: join(output, 'index
 const runtimeInputs = Object.keys(bundled.metafile.inputs).sort();
 const unexpected = runtimeInputs.filter(path => !(/^packages\/(signals|canonical)\/src\//u.test(path) ||
   /^packages\/protocol\/src\/(?:primitives|bytes|errors)\.ts$/u.test(path) ||
-  /(?:^|\/)node_modules\/@noble\/(?:ed25519|hashes)\//u.test(path)));
+  /(?:^|\/)node_modules\/@noble\/(?:post-quantum|hashes)\//u.test(path) ||
+  /(?:^|\/)node_modules\/@noble\/curves\/(?:abstract\/(?:fft|modular)|utils)\.js$/u.test(path)));
 assert.equal(unexpected.length, 0, `Signals artifact must contain only signal, canonical codec and shared signature primitives: ${unexpected.join(', ')}`);
 assert(Object.values(bundled.metafile.outputs).every(value => value.imports.length === 0), 'Signals ESM must have no external imports');
 
@@ -35,7 +36,7 @@ const declarationFiles = [...declarations.keys()].sort();
 const readme = await readFile(join(root, 'packages/signals/README.md'));
 for (const text of declarations.values()) {
   const imports = ts.preProcessFile(text, true).importedFiles.map(value => value.fileName);
-  assert(imports.every(name => name === './payload.js' || name === './rules.js') && !/reference\s+(?:types|path)=/u.test(text),
+  assert(imports.every(name => name === './payload.js' || name === './rules.js' || name === './signing-key.js') && !/reference\s+(?:types|path)=/u.test(text),
     'Signals declarations must be self-contained and portable');
 }
 assert.equal(git(['rev-parse', 'HEAD']).trim(), source, 'Signals source commit changed during packaging');
@@ -68,7 +69,7 @@ function emitDeclarations() {
   const config = ts.readConfigFile(join(root, 'tsconfig.base.json'), ts.sys.readFile);
   if (config.error) throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText, '\n'));
   const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, root);
-  const program = ts.createProgram([entry], { ...parsed.options, types: [], noEmit: false,
+  const program = ts.createProgram([entry, join(root, 'packages/protocol/src/primitives.ts')], { ...parsed.options, types: [], noEmit: false,
     declaration: true, declarationMap: false, sourceMap: false, emitDeclarationOnly: true, noEmitOnError: true });
   const diagnostics = [...parsed.errors, ...ts.getPreEmitDiagnostics(program)];
   if (diagnostics.length) throw new Error(ts.formatDiagnosticsWithColorAndContext(diagnostics, {
@@ -82,6 +83,20 @@ function emitDeclarations() {
     assert(!result.emitSkipped, `Signals declaration emit failed: ${relative(root, file.fileName)}`);
   }
   assert.deepEqual([...files.keys()].sort(), declarationNames.map(name => `${name}.d.ts`).sort());
+  // Inline only the portable signing capability type. Runtime signing stays in the owning
+  // package, and consumers never need a workspace-only @chronolog/protocol dependency.
+  const primitives = program.getSourceFile(join(root, 'packages/protocol/src/primitives.ts'));
+  assert(primitives, 'Signing capability source missing');
+  let capability;
+  program.emit(primitives, (_path, text) => {
+    const parsed = ts.createSourceFile('primitives.d.ts', text, ts.ScriptTarget.Latest, true);
+    const declaration = parsed.statements.find(value => ts.isInterfaceDeclaration(value) && value.name.text === 'SigningPrivateKey');
+    assert(declaration, 'Signing capability declaration missing');
+    capability = declaration.getFullText(parsed).trim() + '\n';
+  }, undefined, true);
+  assert(capability, 'Signing capability declaration emit failed');
+  files.set('signing-key.d.ts', capability);
+  files.set('index.d.ts', files.get('index.d.ts').replace(/(['"])@chronolog\/protocol\/primitives\1/gu, "'./signing-key.js'"));
   return files;
 }
 function git(args) { return execFileSync('git', args, { cwd: root, encoding: 'utf8' }); }

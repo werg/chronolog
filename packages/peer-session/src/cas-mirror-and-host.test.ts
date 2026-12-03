@@ -151,7 +151,7 @@ describe('Reusable WinterCG CAS Mirror, Trusted Derivation Caching & Blind-Host 
       expect(audits[0]!.payload.verdict).toBe('approved')
 
       // Forged signature must be rejected by mirror
-      const forged = { ...audit, signature: '00'.repeat(64) }
+      const forged = { ...audit, signature: '00'.repeat(3309) }
       expect(await client.publishAuditAttestation(forged)).toBe(false)
     } finally {
       await srv.close()
@@ -223,7 +223,7 @@ describe('Reusable WinterCG CAS Mirror, Trusted Derivation Caching & Blind-Host 
       })
       try {
         // Note: consumer does NOT even have the builder or derivation inputs locally —
-        // it trusts the 2-of-2 Ed25519 builder attestations and pulls the verified output subgraph!
+        // it trusts the 2-of-2 ML-DSA-65 builder attestations and pulls the verified output subgraph!
         const res = await session.evaluateDerivation(drv.ref)
         expect(res.fromCache).toBe(true)
         expect(res.outputRef).toBe(outPkg.ref)

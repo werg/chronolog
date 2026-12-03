@@ -1,3 +1,5 @@
+import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, isSigningPublicKeyHex, isSignatureHex } from './primitives.js'
+import type { SigningPrivateKey } from './primitives.js'
 import {
   assertCanonicalCbor,
   compareBytes,
@@ -11,7 +13,7 @@ import {
   type CborValue,
 } from '@chronolog/canonical'
 import { ProtocolError, protocolInvariant } from './errors.js'
-import { domainSeparatedBytes, signDomain, verifyDomain, verifyEd25519Sync, type ProtocolDomain } from './primitives.js'
+import { domainSeparatedBytes, signDomain, verifyDomain, verifyMLDSA65Sync, type ProtocolDomain } from './primitives.js'
 import { bytesToHex, hexToBytes } from './bytes.js'
 import { branchLineageFromCbor, branchLineageToCbor, verifyBranchLineage, type BranchLineage, type GenesisLineage } from './branches.js'
 
@@ -412,7 +414,7 @@ export interface SignedOperation {
 /** Envelope `nonce` length: the 192-bit HKDF salt of the single `hkdf-aes-256-gcm` payload suite. */
 export const ENVELOPE_NONCE_BYTES = 24
 
-export const ANONYMOUS_AUTHOR: Uint8Array = new Uint8Array(32)
+export const ANONYMOUS_AUTHOR: Uint8Array = new Uint8Array(MLDSA65_PUBLIC_KEY_BYTES)
 
 export interface EncryptedOperationEnvelope {
   readonly version: 1
@@ -427,7 +429,7 @@ export interface EncryptedOperationEnvelope {
    * for the log's `default` group. Encoded as a 32-byte CBOR byte string and bound in the AEAD AAD.
    */
   readonly group?: string
-  /** Optional 64-byte Ed25519 epoch mailbox tag authenticating anonymous-author envelopes to blind hosts. */
+  /** Optional 3309-byte ML-DSA-65 epoch mailbox tag authenticating anonymous-author envelopes to blind hosts. */
   readonly mailboxTag?: Uint8Array
 }
 
@@ -960,7 +962,7 @@ export function normalizeAssumptionsConfig(raw: unknown): OperationAssumptionsCo
     }
     if (rec.kind === 'author_last_op') {
       if (rec.author !== undefined) {
-        protocolInvariant(typeof rec.author === 'string' && HEX32.test(rec.author), 'SCHEMA_INVALID', 'Invalid assumption author')
+        protocolInvariant(typeof rec.author === 'string' && isSigningPublicKeyHex(rec.author), 'SCHEMA_INVALID', 'Invalid assumption author')
       }
       protocolInvariant(rec.lastOpId === null || (typeof rec.lastOpId === 'string' && HEX32.test(rec.lastOpId)), 'SCHEMA_INVALID', 'Invalid assumption lastOpId')
       return {
@@ -990,7 +992,7 @@ export function normalizeAssumptionsConfig(raw: unknown): OperationAssumptionsCo
 export function encodeOperationCore(core: OperationCore): Uint8Array {
   protocolInvariant(core.version === 1, 'UNSUPPORTED_VERSION', 'Operation version must be 1')
   protocolInvariant(core.logId instanceof Uint8Array && core.logId.length === 32, 'SCHEMA_INVALID', 'logId must be 32 bytes')
-  protocolInvariant(core.author instanceof Uint8Array && core.author.length === 32, 'SCHEMA_INVALID', 'author must be 32 bytes')
+  protocolInvariant(core.author instanceof Uint8Array && core.author.length === MLDSA65_PUBLIC_KEY_BYTES, 'SCHEMA_INVALID', 'author must be a 1952-byte ML-DSA-65 public key')
   protocolInvariant(
     typeof core.operationId === 'string' && core.operationId.length > 0 && utf8(core.operationId).length <= MAX_OP_ID_BYTES &&
       [...core.operationId].every(c => c.charCodeAt(0) >= 32),
@@ -1044,7 +1046,7 @@ export function encodeOperationCore(core: OperationCore): Uint8Array {
   if (core.attestation !== undefined) {
     protocolInvariant(
       core.attestation !== null && typeof core.attestation === 'object' &&
-      typeof core.attestation.signature === 'string' && /^[0-9a-f]{128}$/u.test(core.attestation.signature),
+      typeof core.attestation.signature === 'string' && isSignatureHex(core.attestation.signature),
       'SCHEMA_INVALID', 'Invalid operation attestation',
     )
     const normPayload = normalizeJsonValue(core.attestation.payload)
@@ -1103,7 +1105,7 @@ function decodeOperationCoreFields(raw: CborValue, allowImport = true): Operatio
   const vis = map.get(6n)
   const rawUpdates = map.get(7n)
   protocolInvariant(logId instanceof Uint8Array && logId.length === 32, 'SCHEMA_INVALID', 'Invalid logId')
-  protocolInvariant(author instanceof Uint8Array && author.length === 32, 'SCHEMA_INVALID', 'Invalid author')
+  protocolInvariant(author instanceof Uint8Array && author.length === MLDSA65_PUBLIC_KEY_BYTES, 'SCHEMA_INVALID', 'Invalid author')
   protocolInvariant(typeof operationId === 'string' && operationId.length > 0 && utf8(operationId).length <= MAX_OP_ID_BYTES && !hasControlChar(operationId), 'SCHEMA_INVALID', 'Invalid operationId')
   protocolInvariant(typeof authorTimestampMs === 'bigint' && authorTimestampMs >= 0n && authorTimestampMs <= MAX_INT64, 'SCHEMA_INVALID', 'Invalid authorTimestampMs')
   protocolInvariant(nonce instanceof Uint8Array && nonce.length >= 16 && nonce.length <= 64, 'SCHEMA_INVALID', 'Invalid nonce')
@@ -1120,7 +1122,7 @@ function decodeOperationCoreFields(raw: CborValue, allowImport = true): Operatio
   const rawImport = map.get(9n)
   let importedFrom: SignedOperation | undefined
   if (rawImport !== undefined) {
-    protocolInvariant(Array.isArray(rawImport) && rawImport.length === 2 && rawImport[0] instanceof Uint8Array && rawImport[1] instanceof Uint8Array && rawImport[1].length === 64,
+    protocolInvariant(Array.isArray(rawImport) && rawImport.length === 2 && rawImport[0] instanceof Uint8Array && rawImport[1] instanceof Uint8Array && rawImport[1].length === MLDSA65_SIGNATURE_BYTES,
       'SCHEMA_INVALID', 'Invalid imported operation')
     importedFrom = { coreBytes: rawImport[0].slice(), signature: rawImport[1].slice() }
   }
@@ -1151,7 +1153,7 @@ function decodeOperationCoreFields(raw: CborValue, allowImport = true): Operatio
   if (rawAttestation !== undefined) {
     protocolInvariant(
       Array.isArray(rawAttestation) && rawAttestation.length === 2 &&
-      rawAttestation[1] instanceof Uint8Array && rawAttestation[1].length === 64,
+      rawAttestation[1] instanceof Uint8Array && rawAttestation[1].length === MLDSA65_SIGNATURE_BYTES,
       'SCHEMA_INVALID', 'Invalid operation attestation',
     )
     const payload = cborToJson(rawAttestation[0] as CborValue)
@@ -1181,7 +1183,7 @@ export function operationIdDigest(coreOrBytes: OperationCore | Uint8Array): Uint
   return hashDomainSync('op', bytes)
 }
 
-export async function signOperationCore(core: OperationCore, privateKey: CryptoKey): Promise<SignedOperation> {
+export async function signOperationCore(core: OperationCore, privateKey: SigningPrivateKey): Promise<SignedOperation> {
   const coreBytes = encodeOperationCore(core)
   const signature = await signDomain(V2_OP_DOMAIN, coreBytes, privateKey)
   return { coreBytes, signature }
@@ -1189,7 +1191,7 @@ export async function signOperationCore(core: OperationCore, privateKey: CryptoK
 
 export async function verifySignedOperation(op: SignedOperation): Promise<{ readonly core: OperationCore; readonly opId: Uint8Array }> {
   const core = decodeOperationCore(op.coreBytes)
-  protocolInvariant(op.signature instanceof Uint8Array && op.signature.length === 64, 'INVALID_SIGNATURE', 'Signature must be 64 bytes')
+  protocolInvariant(op.signature instanceof Uint8Array && op.signature.length === MLDSA65_SIGNATURE_BYTES, 'INVALID_SIGNATURE', 'Signature must be a 3309-byte ML-DSA-65 signature')
   const valid = await verifyDomain(V2_OP_DOMAIN, op.coreBytes, op.signature, core.author)
   protocolInvariant(valid, 'INVALID_SIGNATURE', 'Operation signature verification failed')
   verifyImportedOperation(core)
@@ -1209,7 +1211,7 @@ export function verifyImportedOperation(core: OperationCore): ImportedOperation 
 function importedOperationOf(core: OperationCore, verifySignature: boolean): ImportedOperation | null {
   const source = core.importedFrom
   if (source === undefined) return null
-  protocolInvariant(source.coreBytes instanceof Uint8Array && source.signature instanceof Uint8Array && source.signature.length === 64,
+  protocolInvariant(source.coreBytes instanceof Uint8Array && source.signature instanceof Uint8Array && source.signature.length === MLDSA65_SIGNATURE_BYTES,
     'SCHEMA_INVALID', 'Invalid imported operation')
   // Check the nesting bit before decoding another source: malicious chains cannot recurse.
   const original = decodeOperationCoreFields(assertCanonicalCbor(source.coreBytes, DEFAULT_DECODE_LIMITS), false)
@@ -1219,7 +1221,7 @@ function importedOperationOf(core: OperationCore, verifySignature: boolean): Imp
   const updates = (value: OperationCore): Uint8Array => encodeCanonicalCbor(value.updates.map(u => [u.topic, jsonToCbor(normalizeJsonValue(u.input))]))
   protocolInvariant(equalBytes(updates(core), updates(original)), 'DIGEST_MISMATCH', 'Imported operation updates must be unchanged')
   if (verifySignature) {
-    protocolInvariant(verifyEd25519Sync(original.author, domainSeparatedBytes(V2_OP_DOMAIN, source.coreBytes), source.signature),
+    protocolInvariant(verifyMLDSA65Sync(original.author, domainSeparatedBytes(V2_OP_DOMAIN, source.coreBytes), source.signature),
       'INVALID_SIGNATURE', 'Imported operation signature verification failed')
   }
   return { core: original, opId: operationIdDigest(source.coreBytes) }
@@ -1240,13 +1242,13 @@ function signedOperationFields(raw: CborValue): SignedOperation {
   protocolInvariant(raw instanceof Map && raw.size === 2, 'SCHEMA_INVALID', 'SignedOperation invalid')
   const map = raw as ReadonlyMap<CborMapKey, CborValue>
   const coreBytes = map.get(0n), signature = map.get(1n)
-  protocolInvariant(coreBytes instanceof Uint8Array && signature instanceof Uint8Array && signature.length === 64, 'SCHEMA_INVALID', 'SignedOperation fields invalid')
+  protocolInvariant(coreBytes instanceof Uint8Array && signature instanceof Uint8Array && signature.length === MLDSA65_SIGNATURE_BYTES, 'SCHEMA_INVALID', 'SignedOperation fields invalid')
   return { coreBytes: coreBytes.slice(), signature: signature.slice() }
 }
 
 function buildEnvelopeBodyMap(env: EncryptedOperationEnvelope): Map<CborMapKey, CborValue> {
   protocolInvariant(env.version === 1, 'UNSUPPORTED_VERSION', 'Envelope version must be 1')
-  protocolInvariant(env.logId.length === 32 && env.opId.length === 32 && env.author.length === 32, 'SCHEMA_INVALID', 'Invalid envelope 32-byte field')
+  protocolInvariant(env.logId.length === 32 && env.opId.length === 32 && env.author.length === MLDSA65_PUBLIC_KEY_BYTES, 'SCHEMA_INVALID', 'Invalid envelope identity/hash field')
   protocolInvariant(Number.isSafeInteger(env.epoch) && env.epoch >= 0, 'SCHEMA_INVALID', 'Invalid epoch')
   protocolInvariant(env.nonce.length === ENVELOPE_NONCE_BYTES && env.ciphertext.length > 0, 'SCHEMA_INVALID', 'Invalid ciphertext/nonce')
   const map = new Map<CborMapKey, CborValue>([
@@ -1265,7 +1267,7 @@ function buildEnvelopeBodyMap(env: EncryptedOperationEnvelope): Map<CborMapKey, 
   return map
 }
 
-/** Canonical bytes signed by an epoch's derived Ed25519 mailbox auth key for anonymous-author envelopes. */
+/** Canonical bytes signed by an epoch's derived ML-DSA-65 mailbox auth key for anonymous-author envelopes. */
 export function envelopeMailboxSigningBytes(env: EncryptedOperationEnvelope): Uint8Array {
   return encodeCanonicalCbor(new Map<CborMapKey, CborValue>([
     [0n, 'chronolog/mailbox-tag/v1'],
@@ -1276,7 +1278,7 @@ export function envelopeMailboxSigningBytes(env: EncryptedOperationEnvelope): Ui
 export function encodeEncryptedEnvelope(env: EncryptedOperationEnvelope): Uint8Array {
   const map = buildEnvelopeBodyMap(env)
   if (env.mailboxTag !== undefined) {
-    protocolInvariant(env.mailboxTag instanceof Uint8Array && env.mailboxTag.length === 64, 'SCHEMA_INVALID', 'Invalid envelope mailboxTag')
+    protocolInvariant(env.mailboxTag instanceof Uint8Array && env.mailboxTag.length === MLDSA65_SIGNATURE_BYTES, 'SCHEMA_INVALID', 'Invalid envelope mailboxTag')
     map.set(8n, env.mailboxTag)
   }
   return encodeCanonicalCbor(map)
@@ -1299,7 +1301,7 @@ function encryptedEnvelopeFields(raw: CborValue): EncryptedOperationEnvelope {
   protocolInvariant(
     logId instanceof Uint8Array && logId.length === 32 &&
       opId instanceof Uint8Array && opId.length === 32 &&
-      author instanceof Uint8Array && author.length === 32 &&
+      author instanceof Uint8Array && author.length === MLDSA65_PUBLIC_KEY_BYTES &&
       typeof epoch === 'bigint' && epoch >= 0n && epoch <= BigInt(Number.MAX_SAFE_INTEGER) &&
       nonce instanceof Uint8Array && nonce.length === ENVELOPE_NONCE_BYTES &&
       ciphertext instanceof Uint8Array && ciphertext.length > 0,
@@ -1310,7 +1312,7 @@ function encryptedEnvelopeFields(raw: CborValue): EncryptedOperationEnvelope {
     protocolInvariant(rawGroup instanceof Uint8Array && rawGroup.length === 32, 'SCHEMA_INVALID', 'Invalid envelope key group')
   }
   if (rawMailboxTag !== undefined) {
-    protocolInvariant(rawMailboxTag instanceof Uint8Array && rawMailboxTag.length === 64, 'SCHEMA_INVALID', 'Invalid envelope mailboxTag')
+    protocolInvariant(rawMailboxTag instanceof Uint8Array && rawMailboxTag.length === MLDSA65_SIGNATURE_BYTES, 'SCHEMA_INVALID', 'Invalid envelope mailboxTag')
   }
   return {
     version: 1,
@@ -1357,9 +1359,9 @@ export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
   // The suffix versions Chronolog's host bridge and kernel semantics independently of QuickJS.
   js: 'quickjs-ng@0.32.0-chronolog.1',
   builtins: Object.freeze({
-    'chronolog:crypto': 'crypto@2',
+    'chronolog:crypto': 'crypto@3',
     'chronolog:cas': 'cas@1',
-    'chronolog:sqlite': 'sqlite-cas@1#sha256-a01d70697dcf727d631ffe292979bc5c1c5c4ec4c9ba53fa1ed8400c51dbbee1',
+    'chronolog:sqlite': 'sqlite-cas@1#sha256-4efd11cfeee830f3775b7010d10022325644d6499daa663bcfa1c5505a12e3c1',
     'chronolog:wasm': 'wasm@1',
   }),
 })

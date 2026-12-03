@@ -129,7 +129,9 @@ struct tm* localtime(const time_t* timer) {
 }
 
 /* Kernel-bound execution context (never set from JS reducer arguments) */
-static char g_actor[65] = "0000000000000000000000000000000000000000000000000000000000000000";
+/* ML-DSA-65 public keys are 1952 bytes, represented as lowercase hex. */
+#define CHRONOLOG_ACTOR_HEX_LEN (1952 * 2)
+static char g_actor[CHRONOLOG_ACTOR_HEX_LEN + 1];
 static char g_op_id[65] = "0000000000000000000000000000000000000000000000000000000000000000";
 static char g_operation_id[257] = "";
 static char g_visibility[17] = "";
@@ -254,7 +256,7 @@ static void returnMallocTextOrNull(sqlite3_context* ctx, char* ptr) {
 }
 static void fnActor(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
   (void)argc; (void)argv;
-  sqlite3_result_text(ctx, g_actor, 64, SQLITE_TRANSIENT);
+  sqlite3_result_text(ctx, g_actor, CHRONOLOG_ACTOR_HEX_LEN, SQLITE_TRANSIENT);
 }
 static void fnOpId(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
   (void)argc; (void)argv;
@@ -392,7 +394,7 @@ static int cvColumn(sqlite3_vtab_cursor* pCur, sqlite3_context* ctx, int col) {
   ChronologCursor* cur = (ChronologCursor*)pCur;
   if (cur->kind == 0) {
     if (col == 0) sqlite3_result_text(ctx, g_op_id, 64, SQLITE_TRANSIENT);
-    else if (col == 1) sqlite3_result_text(ctx, g_actor, 64, SQLITE_TRANSIENT);
+    else if (col == 1) sqlite3_result_text(ctx, g_actor, CHRONOLOG_ACTOR_HEX_LEN, SQLITE_TRANSIENT);
     else if (col == 2) sqlite3_result_int64(ctx, g_op_time_ms);
     else if (col == 3) { if (g_operation_id[0]) sqlite3_result_text(ctx, g_operation_id, -1, SQLITE_TRANSIENT); else sqlite3_result_null(ctx); }
     else if (col == 4) { if (g_visibility[0]) sqlite3_result_text(ctx, g_visibility, -1, SQLITE_TRANSIENT); else sqlite3_result_null(ctx); }
@@ -556,14 +558,16 @@ static int chronologProgress(void* arg) { (void)arg; return js_progress(); }
 /* ── Exported C API ───────────────────────────────────────────────────────── */
 
 EMSCRIPTEN_KEEPALIVE int chronolog_init(void) {
+  memset(g_actor, '0', CHRONOLOG_ACTOR_HEX_LEN);
+  g_actor[CHRONOLOG_ACTOR_HEX_LEN] = '\0';
   int rc = sqlite3_vfs_register(&g_cas_vfs, 1);
   if (rc != SQLITE_OK) return rc;
   return sqlite3_auto_extension((void(*)(void))sqlite3_vec_init);
 }
 
 EMSCRIPTEN_KEEPALIVE void chronolog_set_context(const char* actor, const char* opId, double opTimeMs) {
-  if (actor && strlen(actor) == 64) { memcpy(g_actor, actor, 65); }
-  else { memset(g_actor, '0', 64); g_actor[64] = '\0'; }
+  if (actor && strlen(actor) == CHRONOLOG_ACTOR_HEX_LEN) { memcpy(g_actor, actor, sizeof(g_actor)); }
+  else { memset(g_actor, '0', CHRONOLOG_ACTOR_HEX_LEN); g_actor[CHRONOLOG_ACTOR_HEX_LEN] = '\0'; }
   if (opId && strlen(opId) == 64) { memcpy(g_op_id, opId, 65); }
   else { memset(g_op_id, '0', 64); g_op_id[64] = '\0'; }
   g_op_time_ms = (sqlite3_int64)opTimeMs;

@@ -28,6 +28,7 @@ import {
   verifyImportedOperation,
   verifyBranchOrigin,
   isControlTopic,
+  isSigningPublicKeyHex,
   MAX_PRIVATE_REDUCER_CAS_NODES,
   MAX_PRIVATE_REDUCER_INLINE_BYTES,
   normalizeJsonValue,
@@ -1103,7 +1104,7 @@ function collectAdmissionAdmins(admissionRaw: JsonValue | undefined): Set<string
     : undefined
   const removed = new Set<string>(Array.isArray(removedRaw) ? (removedRaw as readonly JsonValue[]).filter((x): x is string => typeof x === 'string') : [])
   const addIfAdmin = (pk: string, val: JsonValue): void => {
-    if (!SPEC_HEX32_RE.test(pk) || removed.has(pk)) return
+    if (!isSigningPublicKeyHex(pk) || removed.has(pk)) return
     if (val !== null && typeof val === 'object' && !Array.isArray(val) && (val as Readonly<Record<string, JsonValue>>).administrator === true) {
       admins.add(pk)
     }
@@ -1117,10 +1118,15 @@ function collectAdmissionAdmins(admissionRaw: JsonValue | undefined): Set<string
     }
   } else if (members !== null && members !== undefined && typeof members === 'object') {
     for (const [k, v] of Object.entries(members as Readonly<Record<string, JsonValue>>)) {
-      if (SPEC_HEX32_RE.test(k)) {
+      if (/^[0-9a-f]{2}$/u.test(k) && v !== null && typeof v === 'object' && !Array.isArray(v)) {
+        for (const [pk, mv] of Object.entries(v as Readonly<Record<string, JsonValue>>)) if (pk.slice(0, 2) === k) addIfAdmin(pk, mv)
+      } else if (/^[0-9a-f]$/u.test(k) && v !== null && typeof v === 'object' && !Array.isArray(v)) {
+        for (const [k2, leaf] of Object.entries(v as Readonly<Record<string, JsonValue>>)) {
+          if (!/^[0-9a-f]$/u.test(k2) || leaf === null || typeof leaf !== 'object' || Array.isArray(leaf)) continue
+          for (const [pk, mv] of Object.entries(leaf)) if (pk.slice(0, 2) === k + k2) addIfAdmin(pk, mv)
+        }
+      } else if (isSigningPublicKeyHex(k)) {
         addIfAdmin(k, v)
-      } else if (k.length === 2 && v !== null && typeof v === 'object' && !Array.isArray(v)) {
-        for (const [pk, mv] of Object.entries(v as Readonly<Record<string, JsonValue>>)) addIfAdmin(pk, mv)
       }
     }
   }
@@ -3831,7 +3837,7 @@ export class TopicKernel {
     for (const role of ['builders', 'auditors', 'verifiers'] as const) {
       const list = buildersObj[role]
       if (Array.isArray(list)) {
-        for (const pk of list) if (typeof pk === 'string' && SPEC_HEX32_RE.test(pk)) buildersEligible.add(pk)
+        for (const pk of list) if (isSigningPublicKeyHex(pk)) buildersEligible.add(pk)
       }
     }
     const buildersThreshold = typeof buildersObj.threshold === 'number' && Number.isSafeInteger(buildersObj.threshold) && buildersObj.threshold >= 1

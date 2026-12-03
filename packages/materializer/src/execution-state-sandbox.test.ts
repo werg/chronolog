@@ -5,7 +5,7 @@ import { commitExecutionPartition, executionView, type ExecutionStateView } from
 import { QUICKJS_RUNTIME_ID, QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
 
 const PUBLIC_OP = 'a'.repeat(64), PRIVATE_OP = 'b'.repeat(64), OTHER_OP = 'c'.repeat(64)
-const AUTHOR = '1'.repeat(64), LOG = '2'.repeat(64)
+const AUTHOR = '1'.repeat(3904), LOG = '2'.repeat(64)
 const PROBE = `
 function read(ctx) {
   return {

@@ -11,7 +11,7 @@ for await (const msg of signals.subscribe({ topics: ['typing'], mode: 'latest', 
 
 ## Key properties
 
-- Every message carries `scope`, `authorId`, `sessionId`, `sequence`, `topic`, `payload`, `issuedAtMs`, and `expiresAtMs`, signed with Ed25519 (`chronolog/signal/v1`, or `chronolog/signal/v2` with stream context) and checked with the same strict `verifyEd25519Sync` that verifies operations.
+- Every message carries `scope`, `authorId`, `sessionId`, `sequence`, `topic`, `payload`, `issuedAtMs`, and `expiresAtMs`, signed with ML-DSA-65 (`chronolog/signal/v1`, or `chronolog/signal/v2` with stream context) and checked with the same strict `verifyMLDSA65Sync` that verifies operations.
 - Payloads are bounded canonical JSON (max 16 KiB frame, 32 depth, 4,096 nodes).
 - `mode: 'all'` delivers bounded FIFO; `mode: 'latest'` coalesces to the highest sequence per `(author, session, topic, stream)`. Overflow fails with `SIGNAL_SUBSCRIPTION_OVERFLOW`.
 - Busy routes return `false` immediately; if all routes refuse, `send()` rejects with `SIGNAL_BACKPRESSURE` without queuing retries.

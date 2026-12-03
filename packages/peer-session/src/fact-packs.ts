@@ -10,6 +10,7 @@
  */
 import { bytesToHex, decodeCanonicalCbor, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { check } from '@chronolog/authority'
+import { isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
 
 /** Store key (below `v2/<logId>/`) of the fact-pack index. */
 export const FACT_PACKS_KEY = 'fact-packs'
@@ -58,7 +59,7 @@ export function factPackHash(bytes: Uint8Array): string { return bytesToHex(sha2
 function sameMetadata(a: PackedEnvelopeMetadata, b: PackedEnvelopeMetadata): boolean {
   return a.opId === b.opId && a.digest === b.digest && a.authorTimestampMs === b.authorTimestampMs &&
     a.group === b.group && a.epoch === b.epoch && a.operationId === b.operationId &&
-    compareBytes(a.logId, 0, b.logId, 0, 32) === 0 && compareBytes(a.author, 0, b.author, 0, 32) === 0
+    compareBytes(a.logId, 0, b.logId, 0, 32) === 0 && compareBytes(a.author, 0, b.author, 0, MLDSA65_PUBLIC_KEY_BYTES) === 0
 }
 
 /** Decode a pack node into digest -> raw envelope bytes. */
@@ -113,7 +114,7 @@ export class PackedFacts {
   opIdAt(i: number): string { return bytesToHex(this.#records.subarray(i * REC, i * REC + 32)) }
   digestAt(i: number): string { return bytesToHex(this.#records.subarray(i * REC + 32, i * REC + 64)) }
   timestampAt(i: number): bigint { return this.#view.getBigUint64(i * REC + 64, false) }
-  authorAt(i: number): Uint8Array { const a = this.#view.getUint16(i * REC + 72, false); return this.#authors.subarray(a * 32, a * 32 + 32) }
+  authorAt(i: number): Uint8Array { const a = this.#view.getUint16(i * REC + 72, false); return this.#authors.subarray(a * MLDSA65_PUBLIC_KEY_BYTES, (a + 1) * MLDSA65_PUBLIC_KEY_BYTES) }
   groupAt(i: number): string { return this.groups[this.#view.getUint16(i * REC + 74, false)]! }
   epochAt(i: number): number { return this.#view.getUint32(i * REC + 76, false) }
   packAt(i: number): string { return this.packs[this.#view.getUint32(i * REC + 80, false)]! }
@@ -177,13 +178,14 @@ export class PackedFacts {
 
   /** Op id of an op `self` authored for `logId` with `operationId` (built on first use). */
   ownOpId(logId: string, self: string, operationId: string): string | undefined {
+    if (!/^[0-9a-f]{64}$/u.test(logId) || !isSigningPublicKeyHex(self)) return undefined
     const scope = `${logId}\0${self}`
     if (this.#ownByOperationId === null || this.#ownScope !== scope) {
       const own = new Map<string, string>()
       const me = hexToBytes(self)
       const target = hexToBytes(logId)
       for (let i = 0; i < this.size; i++) {
-        if (compareBytes(this.authorAt(i), 0, me, 0, 32) === 0 && compareBytes(this.logIdAt(i), 0, target, 0, 32) === 0) own.set(this.operationIdAt(i), this.opIdAt(i))
+        if (compareBytes(this.authorAt(i), 0, me, 0, MLDSA65_PUBLIC_KEY_BYTES) === 0 && compareBytes(this.logIdAt(i), 0, target, 0, 32) === 0) own.set(this.operationIdAt(i), this.opIdAt(i))
       }
       this.#ownByOperationId = own
       this.#ownScope = scope
@@ -217,7 +219,7 @@ export class PackedFacts {
     const groupIdx = new Map(groups.map((g, i) => [g, i]))
     const authorIdx = new Map<string, number>()
     const authorList: Uint8Array[] = []
-    for (let a = 0; a < this.#authors.length / 32; a++) { const au = this.#authors.subarray(a * 32, a * 32 + 32); authorIdx.set(bytesToHex(au), a); authorList.push(au) }
+    for (let a = 0; a < this.#authors.length / MLDSA65_PUBLIC_KEY_BYTES; a++) { const au = this.#authors.subarray(a * MLDSA65_PUBLIC_KEY_BYTES, (a + 1) * MLDSA65_PUBLIC_KEY_BYTES); authorIdx.set(bytesToHex(au), a); authorList.push(au) }
     const targetIdx = new Map<string, number>()
     const targetList: Uint8Array[] = []
     for (let i = 0; i < this.#logIds.length / 32; i++) { const target = this.#logIds.subarray(i * 32, i * 32 + 32); targetIdx.set(bytesToHex(target), i); targetList.push(target) }
@@ -226,7 +228,7 @@ export class PackedFacts {
       const hash = hashes[k]!
       check(/^[0-9a-f]{64}$/u.test(hash), 'FACT_PACKS_INVALID')
       pack.forEach(e => {
-        check(e.author.byteLength === 32 && e.logId.byteLength === 32 && /^[0-9a-f]{64}$/u.test(e.opId) && /^[0-9a-f]{64}$/u.test(e.digest) &&
+        check(e.author.byteLength === MLDSA65_PUBLIC_KEY_BYTES && e.logId.byteLength === 32 && /^[0-9a-f]{64}$/u.test(e.opId) && /^[0-9a-f]{64}$/u.test(e.digest) &&
           (e.group === 'default' || /^[0-9a-f]{64}$/u.test(e.group)) && Number.isInteger(e.epoch) && e.epoch >= 0 && e.epoch <= 0xffffffff &&
           e.authorTimestampMs >= 0n && e.authorTimestampMs <= 0xffffffffffffffffn, 'FACT_PACKS_INVALID')
         const known = this.recordOfDigest(e.digest)
@@ -274,8 +276,8 @@ export class PackedFacts {
     const operationIds = new Uint8Array(total)
     let at = 0
     all.forEach((item, i) => { records.set(item.rec, i * REC); operationIds.set(item.operationId, at); at += item.operationId.length; ends[i] = at })
-    const authors = new Uint8Array(authorList.length * 32)
-    authorList.forEach((au, i) => authors.set(au, i * 32))
+    const authors = new Uint8Array(authorList.length * MLDSA65_PUBLIC_KEY_BYTES)
+    authorList.forEach((au, i) => authors.set(au, i * MLDSA65_PUBLIC_KEY_BYTES))
     const logIds = new Uint8Array(targetList.length * 32)
     targetList.forEach((target, i) => logIds.set(target, i * 32))
     return new PackedFacts(packs, groups, authors, logIds, records, operationIds, ends)
@@ -294,7 +296,7 @@ export class PackedFacts {
       value.slice(3).every(item => item instanceof Uint8Array), 'FACT_PACKS_INVALID')
     const [, packs, groups, authors, logIds, records, operationIds, endsRaw] = value as unknown as readonly [bigint, string[], string[], Uint8Array, Uint8Array, Uint8Array, Uint8Array, Uint8Array]
     check(packs.every(h => typeof h === 'string' && /^[0-9a-f]{64}$/u.test(h)) && groups.every(g => typeof g === 'string' && (g === 'default' || /^[0-9a-f]{64}$/u.test(g))), 'FACT_PACKS_INVALID')
-    check(authors.length % 32 === 0 && logIds.length % 32 === 0 && records.length % REC === 0 && endsRaw.length === (records.length / REC) * 4, 'FACT_PACKS_INVALID')
+    check(authors.length % MLDSA65_PUBLIC_KEY_BYTES === 0 && logIds.length % 32 === 0 && records.length % REC === 0 && endsRaw.length === (records.length / REC) * 4, 'FACT_PACKS_INVALID')
     const ends = new Uint32Array(endsRaw.length / 4)
     const offsets = new DataView(endsRaw.buffer, endsRaw.byteOffset, endsRaw.byteLength)
     const view = new DataView(records.buffer, records.byteOffset, records.byteLength)
@@ -303,7 +305,7 @@ export class PackedFacts {
     for (let i = 0; i < ends.length; i++) {
       const end = offsets.getUint32(i * 4, false)
       check(end > previousEnd && end <= operationIds.length && end - previousEnd <= 512, 'FACT_PACKS_INVALID')
-      check(view.getUint16(i * REC + 72, false) < authors.length / 32 && view.getUint16(i * REC + 74, false) < groups.length &&
+      check(view.getUint16(i * REC + 72, false) < authors.length / MLDSA65_PUBLIC_KEY_BYTES && view.getUint16(i * REC + 74, false) < groups.length &&
         view.getUint32(i * REC + 80, false) < packs.length && view.getUint16(i * REC + 84, false) < logIds.length / 32, 'FACT_PACKS_INVALID')
       check(i === 0 || compareBytes(records, (i - 1) * REC, records, i * REC, 64) < 0, 'FACT_PACKS_INVALID')
       const digest = bytesToHex(records.subarray(i * REC + 32, i * REC + 64))

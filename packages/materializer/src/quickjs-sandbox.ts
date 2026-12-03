@@ -1,3 +1,4 @@
+import { isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
 import {
   newQuickJSWASMModuleFromVariant,
   newVariant,
@@ -9,8 +10,8 @@ import {
 } from 'quickjs-emscripten-core'
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
 import { bytesToHex, decodeUtf8, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
-import { hmacSha256Sync, verifyEd25519Sync, verifyP256Sync } from '@chronolog/crypto'
-import { clearEd25519Memo, HOST_PASS_SATISFIES } from '@chronolog/protocol'
+import { hmacSha256Sync, verifyMLDSA65Sync, verifyP256Sync } from '@chronolog/crypto'
+import { clearMLDSA65Memo, HOST_PASS_SATISFIES } from '@chronolog/protocol'
 import {
   assertValidReducersConfig,
   canonicalEventPayload,
@@ -52,9 +53,9 @@ import { MissingDependencyError, OperationalTimeoutError } from './sandbox-error
 export { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 
 export const QUICKJS_RUNTIME_ID = DEFAULT_RUNTIME_MANIFEST.js
-export const CRYPTO_BUILTIN_ID = 'crypto@2'
+export const CRYPTO_BUILTIN_ID = 'crypto@3'
 
-/** Verified P-256 results the `chronolog:crypto` builtin remembers (Ed25519 results live in `verifyEd25519Sync`). */
+/** Verified P-256 results the `chronolog:crypto` builtin remembers (ML-DSA-65 results live in `verifyMLDSA65Sync`). */
 const VERIFY_MEMO_ENTRIES = 8192
 const verifyMemo = new Map<string, boolean>()
 
@@ -64,8 +65,8 @@ const verifyMemo = new Map<string, boolean>()
  * authorize, verify and every nested query costs one verification. The caller charges fuel
  * before asking, so fuel and results never depend on a hit. Keyed by the message's SHA-256.
  */
-/** Forget remembered signature results, P-256 and Ed25519 (benches measuring first verifications; tests). */
-export function clearVerifyMemo(): void { verifyMemo.clear(); clearEd25519Memo() }
+/** Forget remembered signature results, P-256 and ML-DSA-65 (benches measuring first verifications; tests). */
+export function clearVerifyMemo(): void { verifyMemo.clear(); clearMLDSA65Memo() }
 
 function memoVerify(key: string, message: Uint8Array, verify: () => boolean): boolean {
   const full = `${key}:${bytesToHex(sha256Sync(message))}`
@@ -125,7 +126,7 @@ function collectGarbage(runtime: QuickJSRuntime, ctx: QuickJSContext, limit: num
   ctx.newObject().dispose()
   return words[base + RT_GC_THRESHOLD] !== 0
 }
-/** Fuel per Ed25519 verification (P-256 costs twice this), on top of the per-call/byte cost. */
+/** Fuel per ML-DSA-65 verification (P-256 costs twice this), on top of the per-call/byte cost. */
 export const SIGNATURE_VERIFY_FUEL = 20
 export { WASM_BUILTIN_ID }
 
@@ -364,11 +365,11 @@ export type ReducerInvocationResult =
 
 const CRYPTO_MODULE_SHIM = `
 const _h = globalThis.__chronologHost;
-const _sha256 = _h.sha256, _hmacSha256 = _h.hmacSha256, _verifyEd25519 = _h.verifyEd25519, _verifyP256 = _h.verifyP256, _canonicalJson = _h.canonicalJson, _Str = String;
-delete _h.sha256; delete _h.hmacSha256; delete _h.verifyEd25519; delete _h.verifyP256; delete _h.canonicalJson;
+const _sha256 = _h.sha256, _hmacSha256 = _h.hmacSha256, _verifyMLDSA65 = _h.verifyMLDSA65, _verifyP256 = _h.verifyP256, _canonicalJson = _h.canonicalJson, _Str = String;
+delete _h.sha256; delete _h.hmacSha256; delete _h.verifyMLDSA65; delete _h.verifyP256; delete _h.canonicalJson;
 export function sha256(input) { return _sha256(input); }
 export function hmacSha256(keyHex, message) { return _hmacSha256(keyHex, message); }
-export function verifyEd25519(pubKeyHex, message, sigHex) { return _verifyEd25519(pubKeyHex, message, sigHex); }
+export function verifyMLDSA65(pubKeyHex, message, sigHex) { return _verifyMLDSA65(pubKeyHex, message, sigHex); }
 export function verifyP256(pubKeyHex, message, sigHex, format) { return _verifyP256(pubKeyHex, message, sigHex, _Str(format)); }
 export function canonicalJson(value) { return _canonicalJson(value); }
 `
@@ -574,7 +575,7 @@ function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinI
 }
 /** `globalThis.__chronologHost` methods installed when the corresponding builtin shim is loaded. */
 const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> = {
-  'chronolog:crypto': ['sha256', 'hmacSha256', 'verifyEd25519', 'verifyP256', 'canonicalJson'],
+  'chronolog:crypto': ['sha256', 'hmacSha256', 'verifyMLDSA65', 'verifyP256', 'canonicalJson'],
   'chronolog:cas': ['casPut', 'casGet'],
   'chronolog:wasm': ['wasmInvoke', 'wasmInvokeJson'],
   'chronolog:sqlite': ['sqlOpen', 'sqlExec', 'sqlQuery', 'sqlValidateExpr', 'sqlCommit', 'sqlClose'],
@@ -1454,16 +1455,16 @@ export class QuickJsSandbox {
           return ctx.newString(bytesToHex(hmacSha256Sync(hexToBytes(keyHex), msgBytes)))
         })
 
-        bindFn('verifyEd25519', (pubH, msgH, sigH) => {
+        bindFn('verifyMLDSA65', (pubH, msgH, sigH) => {
           const pubHex = exactString(pubH)
           const msgRaw = exactDump(msgH)
           const sigHex = exactString(sigH)
-          if (!/^[0-9a-f]{64}$/u.test(pubHex) || !/^[0-9a-f]{128}$/u.test(sigHex)) return ctx.false
+          if (!isSigningPublicKeyHex(pubHex) || !isSignatureHex(sigHex)) return ctx.false
           const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
           fuel.charge(SIGNATURE_VERIFY_FUEL)
           chargeBytes(msgBytes.byteLength)
           // The rule remembers results (and the platform pre-verifies a merge batch into them).
-          return verifyEd25519Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex)) ? ctx.true : ctx.false
+          return verifyMLDSA65Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex)) ? ctx.true : ctx.false
         })
 
         // verifyP256(pubKeyHex, message, sigHex, format): format is 'der' (WebAuthn) or 'compact' (r||s).
@@ -1608,7 +1609,7 @@ export class QuickJsSandbox {
               dbRoot,
               cas: input.cas,
               partition: input.casPartition,
-              actor: input.tx?.author ?? '0'.repeat(64),
+              actor: input.tx?.author ?? '0'.repeat(3904),
               opId: input.tx?.opId ?? '0'.repeat(64),
               opTimeMs: BigInt(input.tx?.authorTimestampMs ?? 0),
               readOnly: input.readOnly,

@@ -106,16 +106,15 @@ for (const n of sizes) {
   const pair = await createWrapKeyPair()
   const wrap = { publicKey: pair.publicKey, privateKey: await importWrapPrivateKey(pair.privateKey) }
   const xwing = generateXWingKeyPair()
-  const pqWrapKey = { publicKey: bytesToHex(xwing.publicKey), secretKey: xwing.secretKey }
   const created = await createLogGenesis({
-    creator: { publicKey: identity.publicKey, wrapKey: wrap.publicKey, pqWrapKey: pqWrapKey.publicKey, reader: true, writer: true, administrator: true },
+    creator: { publicKey: identity.publicKey, wrapKey: wrap.publicKey, reader: true, writer: true, administrator: true },
     privateLog: !publicLog,
     imports: { 'app/notes': NOTES },
     topics: { notes: { module: 'app/notes', initialState: null } },
   })
   const epochKeys = created.epoch0Key === undefined ? undefined : new Map([[0, created.epoch0Key]])
   const open = async (store: BytesStore, casNodes = created.casNodes) => createApplicationSession({
-    device: await openApplicationDevice({ store, create: true, managedSigner: identity, managedWrapKey: wrap, managedPqWrapKey: pqWrapKey }),
+    device: await openApplicationDevice({ store, create: true, managedSigner: identity, managedWrapKey: wrap, }),
     genesis: created.genesisBytes, casNodes, ...(epochKeys === undefined ? {} : { epochKeys }),
   })
   const author = await open(new MemoryBytesStore())
@@ -125,7 +124,7 @@ for (const n of sizes) {
   for (let i = 0; i < membersCount; i++) {
     const m = await pqDevice()
     visitor = m
-    await author.admitMember({ publicKey: m.identity.publicKey, wrapKey: m.wrap.publicKey, pqWrapKey: m.pq.publicKey, reader: true, writer: true, authorTimestampMs: BigInt(500 + 2 * i) })
+    await author.admitMember({ publicKey: m.identity.publicKey, wrapKey: m.wrap.publicKey, reader: true, writer: true, authorTimestampMs: BigInt(500 + 2 * i) })
     // `--rotate`: a key rotation after every admission (every epoch boxes every member).
     if (rotateEach) await author.rotateEpoch({ authorTimestampMs: BigInt(501 + 2 * i) })
   }
@@ -149,7 +148,7 @@ for (const n of sizes) {
       const t0 = performance.now()
       const session = asMember && visitor !== null
         ? await createApplicationSession({
-            device: await openApplicationDevice({ store, create: true, managedSigner: visitor.identity, managedWrapKey: visitor.wrap, managedPqWrapKey: visitor.pq }),
+            device: await openApplicationDevice({ store, create: true, managedSigner: visitor.identity, managedWrapKey: visitor.wrap, }),
             genesis: created.genesisBytes, casNodes: created.casNodes,
           })
         : await open(store, genesisShape ? [...created.casNodes, ...facts.casNodes] : created.casNodes)
@@ -177,7 +176,7 @@ for (const n of sizes) {
 }
 if (jsonOut !== undefined) await writeFile(jsonOut, JSON.stringify(results, null, 2))
 
-async function pqDevice(): Promise<{ readonly identity: Awaited<ReturnType<typeof createSigningIdentity>>; readonly wrap: { readonly publicKey: string; readonly privateKey: CryptoKey }; readonly pq: { readonly publicKey: string; readonly secretKey: Uint8Array } }> {
+async function pqDevice(): Promise<{ readonly identity: Awaited<ReturnType<typeof createSigningIdentity>>; readonly wrap: { readonly publicKey: string; readonly privateKey: Uint8Array }; readonly pq: { readonly publicKey: string; readonly secretKey: Uint8Array } }> {
   const identity = await createSigningIdentity()
   const pair = await createWrapKeyPair()
   const xwing = generateXWingKeyPair()
@@ -187,20 +186,20 @@ async function pqDevice(): Promise<{ readonly identity: Awaited<ReturnType<typeo
 async function controlRow(n: number): Promise<Record<string, unknown>> {
   const admin = await pqDevice()
   const created = await createLogGenesis({
-    creator: { publicKey: admin.identity.publicKey, wrapKey: admin.wrap.publicKey, pqWrapKey: admin.pq.publicKey, reader: true, writer: true, administrator: true },
+    creator: { publicKey: admin.identity.publicKey, wrapKey: admin.wrap.publicKey, reader: true, writer: true, administrator: true },
     privateLog: true,
     snapshotTrust: 'administrators',
     imports: { 'app/notes': NOTES },
     topics: { notes: { module: 'app/notes', initialState: null } },
   })
   const open = async (d: Awaited<ReturnType<typeof pqDevice>>, withKey: boolean) => createApplicationSession({
-    device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: d.identity, managedWrapKey: d.wrap, managedPqWrapKey: d.pq }),
+    device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: d.identity, managedWrapKey: d.wrap, }),
     genesis: created.genesisBytes, casNodes: created.casNodes, ...(withKey ? { epochKeys: new Map([[0, created.epoch0Key!]]) } : {}),
   })
   const author = await open(admin, true)
   const admit = async (i: number) => {
     const m = await pqDevice()
-    await author.admitMember({ publicKey: m.identity.publicKey, wrapKey: m.wrap.publicKey, pqWrapKey: m.pq.publicKey, reader: true, writer: true, authorTimestampMs: BigInt(1_000 + i) })
+    await author.admitMember({ publicKey: m.identity.publicKey, wrapKey: m.wrap.publicKey, reader: true, writer: true, authorTimestampMs: BigInt(1_000 + i) })
   }
   const newer = Math.min(3, n - 1)
   for (let i = 1; i < n - newer; i++) await admit(i)

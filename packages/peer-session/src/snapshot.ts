@@ -33,7 +33,7 @@ import {
   type SigningIdentity,
 } from '@chronolog/authority'
 import { computePartitionRoots, encodeMaterializedCache, loadOutcomeArchive, putCoverage, readCheckpointCoverage, readCoverageIds, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type LoadedOutcomeArchive, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
-import { DEFAULT_KEY_GROUP, selfIdentifiedGroupOf, type ComputationResult, type SignedClaim } from '@chronolog/protocol'
+import { DEFAULT_KEY_GROUP, isSigningPublicKeyHex, selfIdentifiedGroupOf, type ComputationResult, type SignedClaim } from '@chronolog/protocol'
 import type { DerivationTrust } from './derivation-trust.js'
 import { decodeCasNode, parseCasRef, writeBytesMany, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { standardModuleHashes } from './standard-modules.js'
@@ -143,7 +143,7 @@ function evidenceSigners(header: SnapshotBundleHeader): readonly string[] {
     if (depth > 4 || value === null || typeof value !== 'object') return
     if (Array.isArray(value)) { for (const v of value) visit(v, depth + 1); return }
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (k === 'signer' && typeof v === 'string' && /^[0-9a-f]{64}$/u.test(v)) out.push(v)
+      if (k === 'signer' && isSigningPublicKeyHex(v)) out.push(v)
       else visit(v, depth + 1)
     }
   }

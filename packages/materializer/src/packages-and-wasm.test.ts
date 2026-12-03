@@ -1,3 +1,4 @@
+import { generateSigningKeyPair, type SigningKeyPair } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
@@ -13,11 +14,6 @@ import {
   type OperationCore,
 } from '@chronolog/protocol'
 
-async function generateEd25519KeyPair(): Promise<{ readonly privateKey: CryptoKey; readonly publicKey: CryptoKey; readonly publicKeyBytes: Uint8Array }> {
-  const kp = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])
-  const publicKeyBytes = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey))
-  return { privateKey: kp.privateKey, publicKey: kp.publicKey, publicKeyBytes }
-}
 import {
   casRef,
   ContentAddressedStore,
@@ -128,7 +124,7 @@ function buildPureWasmReducerBytes(jsonResponse: string): Uint8Array {
 
 async function makeOp(
   logId: Uint8Array,
-  author: CryptoKeyPair,
+  author: SigningKeyPair,
   authorPub: Uint8Array,
   operationId: string,
   authorTimestampMs: bigint,
@@ -237,7 +233,7 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
       builtins: [], // Capability NOT declared!
     })
 
-    const kp = await generateEd25519KeyPair()
+    const kp = await generateSigningKeyPair()
     const genesis: LogGenesis = {
       version: 1,
       privateLog: false,
@@ -278,7 +274,7 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
   it('enforces deterministic fuel metering (vm:fuel_exhausted) and preserves historical $reducers across GC', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const stdImports = await seedStandardModules(cas)
-    const kp = await generateEd25519KeyPair()
+    const kp = await generateSigningKeyPair()
     const pubHex = bytesToHex(kp.publicKeyBytes)
 
     const v1 = await putPackageDag(cas, { files: { 'index.js': 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + tx.payload.n }; } };' } })
@@ -339,7 +335,7 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
   it('executes both chronolog:wasm libraries from JS and standalone pure-WASM topic reducers (cached once per hash)', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const stdImports = await seedStandardModules(cas)
-    const kp = await generateEd25519KeyPair()
+    const kp = await generateSigningKeyPair()
 
     const addWasmHash = await cas.put(WASM_ADD_BYTES, [], 'public')
     const hybridPkg = await putPackageDag(cas, {
@@ -454,11 +450,11 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
     expect(verified.valid).toBe(true)
 
     // Test M-of-N attestedReducers governance with 2 builders + 1 auditor (non-admin submits upgrade!)
-    const admin = await generateEd25519KeyPair()
-    const nonAdmin = await generateEd25519KeyPair()
-    const b1 = await generateEd25519KeyPair()
-    const b2 = await generateEd25519KeyPair()
-    const auditor = await generateEd25519KeyPair()
+    const admin = await generateSigningKeyPair()
+    const nonAdmin = await generateSigningKeyPair()
+    const b1 = await generateSigningKeyPair()
+    const b2 = await generateSigningKeyPair()
+    const auditor = await generateSigningKeyPair()
 
     const stdImports = await seedStandardModules(cas)
     const genesis: LogGenesis = {

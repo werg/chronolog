@@ -1,10 +1,10 @@
 export const STD_REGISTRY_SOURCE = `
 import { openDb } from 'chronolog:sqlite';
-import { verifyEd25519, canonicalJson, sha256 } from 'chronolog:crypto';
+import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
 
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
-const HEX32 = /^[0-9a-f]{64}$/;
-const HEX64 = /^[0-9a-f]{128}$/;
+const SIGNING_KEY_HEX = /^[0-9a-f]{3904}$/;
+const SIGNATURE_HEX = /^[0-9a-f]{6618}$/;
 
 function isWriter(ctx, actor) {
   return ctx.can('writer', actor);
@@ -120,11 +120,11 @@ export const packageRegistry = {
           return { ok: false, code: 'invalid_attestation' };
         }
         if (att.payload.format !== 'chronolog-attestation/v1') return { ok: false, code: 'invalid_attestation_format' };
-        if (typeof att.signer !== 'string' || !HEX32.test(att.signer) || typeof att.signature !== 'string' || !HEX64.test(att.signature)) {
+        if (typeof att.signer !== 'string' || !SIGNING_KEY_HEX.test(att.signer) || typeof att.signature !== 'string' || !SIGNATURE_HEX.test(att.signature)) {
           return { ok: false, code: 'invalid_attestation_signature' };
         }
         const msg = 'chronolog/attestation/v1:' + canonicalJson(att.payload);
-        if (!verifyEd25519(att.signer, msg, att.signature)) {
+        if (!verifyMLDSA65(att.signer, msg, att.signature)) {
           return { ok: false, code: 'attestation_signature_failed' };
         }
         const kind = att.payload.kind;
@@ -270,7 +270,7 @@ export const packageRegistry = {
     return {
       commands: [
         { name: 'publish', description: 'Publish a content-addressed package release (pkgRef + optional drvRef).' },
-        { name: 'attest', description: 'Record a signed Ed25519 reproducible-build or security audit attestation.' },
+        { name: 'attest', description: 'Record a signed ML-DSA-65 reproducible-build or security audit attestation.' },
         { name: 'revoke', description: 'Revoke a published package version.' },
       ],
       queries: [

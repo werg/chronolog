@@ -7,9 +7,9 @@ import { seedStandardModules } from '../std-modules.js'
 
 const DESTINATION = '10'.repeat(32)
 const SOURCE = '20'.repeat(32)
-const OWNER = '30'.repeat(32)
-const MEMBER = '40'.repeat(32)
-const STRANGER = '50'.repeat(32)
+const OWNER = '30'.repeat(1952)
+const MEMBER = '40'.repeat(1952)
+const STRANGER = '50'.repeat(1952)
 const OP_ID = '60'.repeat(32)
 const OTHER_OP_ID = '70'.repeat(32)
 const ORIGIN = '80'.repeat(32)

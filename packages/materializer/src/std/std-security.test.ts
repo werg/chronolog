@@ -1,14 +1,16 @@
+import type { SigningPrivateKey } from '@chronolog/protocol'
+import { signMLDSA65 } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
   buildTreeEpochUpdate,
   epochKeyCommitment,
-  generateX25519KeyPair,
+  generateXWingKeyPair,
   writeKeyTreeToCas,
 } from '@chronolog/crypto'
 import {
   canonicalEventPayload,
-  generateEd25519KeyPair,
+  generateSigningKeyPair,
   operationIdDigest,
   type JsonValue,
   type LogGenesis,
@@ -21,15 +23,15 @@ import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from '../quickj
 import { seedStandardModules } from '../std-modules.js'
 
 const hex = (byte: number, bytes = 32) => byte.toString(16).padStart(2, '0').repeat(bytes)
-const box = (byte: number) => ({ suite: 'hpke-x25519-aes256gcm', encapsulatedKey: hex(byte), ciphertext: hex(byte, 48) })
+const box = (byte: number) => ({ suite: 'hpke-xwing-aes256gcm', encapsulatedKey: hex(byte, 1120), ciphertext: hex(byte, 48) })
 const LIMITS = { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1_048_576, maxUpdatesPerOp: 16, maxFuel: 400_000 }
 
-interface Party { readonly pk: string; readonly bytes: Uint8Array; readonly wrapKey: string; readonly privateKey: CryptoKey }
+interface Party { readonly pk: string; readonly bytes: Uint8Array; readonly wrapKey: string; readonly privateKey: SigningPrivateKey }
 
 async function party(): Promise<Party> {
-  const sig = await generateEd25519KeyPair()
-  const wrap = await generateX25519KeyPair(false)
-  return { pk: bytesToHex(sig.publicKeyBytes), bytes: sig.publicKeyBytes, wrapKey: bytesToHex(wrap.publicKeyBytes), privateKey: sig.privateKey }
+  const sig = await generateSigningKeyPair()
+  const wrap = generateXWingKeyPair()
+  return { pk: bytesToHex(sig.publicKeyBytes), bytes: sig.publicKeyBytes, wrapKey: bytesToHex(wrap.publicKey), privateKey: sig.privateKey }
 }
 
 function member(p: Party, roles: { reader?: boolean; writer?: boolean; administrator?: boolean; publisher?: boolean; scopes?: string[] } = {}): JsonValue {
@@ -90,7 +92,7 @@ async function privateLog(admin: Party, extraMembers: readonly JsonValue[] = [],
           $keys: { module: 'chronolog/groups', export: 'keyGroups' },
         },
       },
-      $admission: { members: keyed([member(admin, { administrator: true, publisher: true }), ...extraMembers]), admission: { hostKey: hex(0), ...admissionExtra } },
+      $admission: { members: keyed([member(admin, { administrator: true, publisher: true }), ...extraMembers]), admission: { hostKey: hex(0, 1952), ...admissionExtra } },
       $keys: { groups: { default: { currentEpoch: -1, epochs: {} } } },
     },
     limits: LIMITS,
@@ -104,7 +106,7 @@ describe('chronolog/groups lockbox eligibility and write-once grants', () => {
   it('requires each epoch to bind its cryptographic scope to the signed source log and returns that scope to readers', async () => {
     const admin = await party()
     const { h, kernel } = await privateLog(admin)
-    const input = { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-x25519-aes256gcm', keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1) } }
+    const input = { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-xwing-aes256gcm', keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1) } }
     expect(await h.submit(admin, [{ topic: '$keys', input }])).toMatchObject({ outcome: 'rejected', code: 'epoch_scope_invalid' })
     expect(await h.submit(admin, [{ topic: '$keys', input: { ...input, scopeLogId: hex(0x42) } }]))
       .toMatchObject({ outcome: 'rejected', code: 'epoch_scope_mismatch' })
@@ -114,42 +116,44 @@ describe('chronolog/groups lockbox eligibility and write-once grants', () => {
   })
 
   it('rejects flat epoch boxes addressed to non-readers and enforces recipient wrap-key suites', async () => {
-    const admin = await party(), bob = await party(), outsider = await party()
-    const { h } = await privateLog(admin, [member(bob)])
+    const admin = await party(), bob = await party(), outsider = await party(), noKey = await party()
+    const { h } = await privateLog(admin, [member(bob), { publicKey: noKey.pk, reader: true, writer: true }])
     const commitment = hex(0xc0)
-    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: commitment, boxes: { [admin.pk]: box(1), [outsider.pk]: box(2) } } }]))
+    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: commitment, boxes: { [admin.pk]: box(1), [outsider.pk]: box(2) } } }]))
       .toMatchObject({ outcome: 'rejected', code: 'box_recipient_not_eligible' })
-    // An X-Wing box to a member without a pqWrapKey is rejected.
+    // An X-Wing box to a member without a wrap key is rejected.
     const xwing = { suite: 'hpke-xwing-aes256gcm', encapsulatedKey: hex(3, 1120), ciphertext: hex(3, 48) }
-    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: commitment, boxes: { [bob.pk]: xwing } } }]))
+    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: commitment, boxes: { [noKey.pk]: xwing } } }]))
       .toMatchObject({ outcome: 'rejected', code: 'box_recipient_key_missing' })
-    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: commitment, boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } }]))
+    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: commitment, boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } }]))
       .toMatchObject({ outcome: 'accepted' })
   })
 
-  it('never relabels a box with the epoch or group suite: suites are explicit, and classical boxes below minSuite are rejected', async () => {
+  it('rejects suite omission, classical boxes, header downgrades and policy downgrades', async () => {
     const admin = await party(), bob = await party()
-    const { h, kernel } = await privateLog(admin, [{ ...(member(bob) as Record<string, JsonValue>), pqWrapKey: hex(5, 1216) }])
-    const xwing = (byte: number) => ({ suite: 'hpke-xwing-aes256gcm', encapsulatedKey: hex(byte, 1120), ciphertext: hex(byte, 48) })
-    // A suite-less box is ambiguous and rejected outright.
-    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [admin.pk]: { encapsulatedKey: hex(1), ciphertext: hex(1, 48) } } } }]))
+    const { h, kernel } = await privateLog(admin, [member(bob)])
+    const base = { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0) }
+    const classical = { suite: 'hpke-x25519-aes256gcm', encapsulatedKey: hex(1), ciphertext: hex(1, 48) }
+    for (const badBox of [{ encapsulatedKey: hex(1, 1120), ciphertext: hex(1, 48) }, classical]) {
+      expect(await h.submit(admin, [{ topic: '$keys', input: { ...base, boxes: { [admin.pk]: badBox } } }]))
+        .toMatchObject({ outcome: 'rejected', code: 'box_suite_invalid' })
+    }
+    expect(await h.submit(admin, [{ topic: '$keys', input: { ...base, suite: 'hpke-x25519-aes256gcm', boxes: { [admin.pk]: box(1) } } }]))
+      .toMatchObject({ outcome: 'rejected', code: 'suite_invalid' })
+    expect((await h.submit(admin, [{ topic: '$keys', input: { ...base, boxes: { [bob.pk]: box(2) } } }])).outcome).toBe('accepted')
+    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: admin.pk, epochBoxes: { 0: classical } } }]))
       .toMatchObject({ outcome: 'rejected', code: 'box_suite_invalid' })
-    // An X-Wing epoch keeps a classical grant classical (it opens with the recipient's X25519 key)...
-    expect((await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [bob.pk]: xwing(2) } } }])).outcome).toBe('accepted')
     expect((await h.submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: admin.pk, epochBoxes: { 0: box(1) } } }])).outcome).toBe('accepted')
     const keys = kernel.topic('$keys') as { groups: { default: { epochs: Record<string, { boxes: Record<string, Record<string, { suite: string; encapsulatedKey: string }>> }> } } }
-    // Boxes are a bucketed keyed map: { [pk.slice(0, 2)]: { [pk]: box } }.
-    expect(keys.groups.default.epochs['0']!.boxes[admin.pk.slice(0, 2)]![admin.pk]).toMatchObject({ suite: 'hpke-x25519-aes256gcm', encapsulatedKey: hex(1) })
-    // ...and once the group requires PQ, a classical box is rejected rather than relabeled X-Wing.
-    expect((await h.submit(admin, [{ topic: '$keys', input: { action: 'setPolicy', policy: { minSuite: 'hpke-xwing-aes256gcm' } } }])).outcome).toBe('accepted')
-    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: bob.pk, replace: true, epochBoxes: { 0: box(3) } } }]))
-      .toMatchObject({ outcome: 'rejected', code: 'suite_below_minimum' })
+    expect(keys.groups.default.epochs['0']!.boxes[admin.pk.slice(0, 2)]![admin.pk]).toMatchObject({ suite: 'hpke-xwing-aes256gcm', encapsulatedKey: hex(1, 1120) })
+    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'setPolicy', policy: { minSuite: 'hpke-x25519-aes256gcm' } } }]))
+      .toMatchObject({ outcome: 'rejected', code: 'invalid_keys_policy' })
   })
 
   it('stops other readers from front-running a newcomer with write-once garbage boxes', async () => {
     const admin = await party(), bob = await party(), carol = await party()
     const { h, kernel } = await privateLog(admin, [member(bob)])
-    await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } }])
+    await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } }])
     // Admin admits carol (admittedBy = admin); bob is a reader but not carol's admitter.
     expect((await h.submit(admin, [{ topic: '$admission', input: { action: 'setMember', member: member(carol) } }])).outcome).toBe('accepted')
     expect(await kernel.query('$admission', { publicKey: carol.pk })).toMatchObject({ admittedBy: admin.pk })
@@ -165,20 +169,20 @@ describe('chronolog/groups lockbox eligibility and write-once grants', () => {
     const { h, kernel } = await privateLog(admin, [member(bob), member(carol)])
     const G = hex(0x42)
     // Group ids are opaque 64-hex ids: readable labels never reach public state.
-    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'createGroup', group: 'finance', epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1) } } }]))
+    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'createGroup', group: 'finance', epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1) } } }]))
       .toMatchObject({ outcome: 'rejected', code: 'group_id_invalid' })
-    expect(await h.submit(bob, [{ topic: '$keys', input: { action: 'createGroup', group: G, epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [bob.pk]: box(1) } } }]))
+    expect(await h.submit(bob, [{ topic: '$keys', input: { action: 'createGroup', group: G, epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [bob.pk]: box(1) } } }]))
       .toMatchObject({ outcome: 'rejected', code: 'admin_required' })
     expect((await h.submit(admin, [{ topic: '$keys', input: {
-      action: 'createGroup', group: G, epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), mailboxVerifyKey: hex(0x77), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) },
+      action: 'createGroup', group: G, epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), mailboxVerifyKey: hex(0x77, 1952), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) },
       policy: { maxOpsPerEpoch: 5 },
     } }])).outcome).toBe('accepted')
-    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'createGroup', group: G, epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1) } } }]))
+    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'createGroup', group: G, epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1) } } }]))
       .toMatchObject({ outcome: 'rejected', code: 'group_exists' })
     expect(await kernel.query('$keys', { kind: 'policy', group: G })).toMatchObject({ distribution: 'flat', maxOpsPerEpoch: 5 })
-    expect(await kernel.query('$keys', { kind: 'mailboxKeys' })).toEqual({ default: {}, [G]: { 0: hex(0x77) } })
+    expect(await kernel.query('$keys', { kind: 'mailboxKeys' })).toEqual({ default: {}, [G]: { 0: hex(0x77, 1952) } })
     // The group's epochs are independent of the default group's.
-    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', group: G, epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc1), boxes: { [admin.pk]: box(3) } } }]))
+    expect(await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', group: G, epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc1), boxes: { [admin.pk]: box(3) } } }]))
       .toMatchObject({ outcome: 'rejected', code: 'epoch_sequence_invalid' })
     expect((await h.submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', group: G, member: carol.pk, epochBoxes: { 0: box(4) } } }])).outcome).toBe('accepted')
     expect(await kernel.query('$keys', { group: G, member: carol.pk })).toMatchObject({ group: G, currentEpoch: 0, memberEpochs: { 0: { scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0) } } })
@@ -186,7 +190,7 @@ describe('chronolog/groups lockbox eligibility and write-once grants', () => {
     expect(await h.submit(admin, [{ topic: '$admission', input: { action: 'removeMember', publicKey: carol.pk } }]))
       .toMatchObject({ outcome: 'rejected', code: 'rotation_required' })
     expect((await h.submit(admin, [
-      { topic: '$keys', input: { action: 'rotateGroupEpoch', group: G, epoch: 1, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc1), boxes: { [admin.pk]: box(5), [bob.pk]: box(6) } } },
+      { topic: '$keys', input: { action: 'rotateGroupEpoch', group: G, epoch: 1, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc1), boxes: { [admin.pk]: box(5), [bob.pk]: box(6) } } },
       { topic: '$admission', input: { action: 'removeMember', publicKey: carol.pk } },
     ])).outcome).toBe('accepted')
     expect(await kernel.query('$keys', { kind: 'needsRotation' })).toMatchObject({ needsRotation: false, staleGroups: [] })
@@ -239,7 +243,7 @@ describe('chronolog/admission removal requires rotation (per-group policy.rotate
   it('rejects removing a key holder unless the same op first rotates it out', async () => {
     const admin = await party(), bob = await party()
     const { h, kernel } = await privateLog(admin, [member(bob)])
-    await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } }])
+    await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } }])
     expect(await h.submit(admin, [{ topic: '$admission', input: { action: 'removeMember', publicKey: bob.pk } }]))
       .toMatchObject({ outcome: 'rejected', code: 'rotation_required' })
     // Demoting reader -> non-reader is a removal too.
@@ -248,10 +252,10 @@ describe('chronolog/admission removal requires rotation (per-group policy.rotate
     // Rotation ordered after the removal does not count.
     expect(await h.submit(admin, [
       { topic: '$admission', input: { action: 'removeMember', publicKey: bob.pk } },
-      { topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 1, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc1), boxes: { [admin.pk]: box(3) } } },
+      { topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 1, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc1), boxes: { [admin.pk]: box(3) } } },
     ])).toMatchObject({ outcome: 'rejected', code: 'rotation_required' })
     expect(await h.submit(admin, [
-      { topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 1, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc1), boxes: { [admin.pk]: box(3) } } },
+      { topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 1, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc1), boxes: { [admin.pk]: box(3) } } },
       { topic: '$admission', input: { action: 'removeMember', publicKey: bob.pk } },
     ])).toMatchObject({ outcome: 'accepted' })
     expect(await kernel.query('$keys', { kind: 'needsRotation' })).toMatchObject({ needsRotation: false })
@@ -261,7 +265,7 @@ describe('chronolog/admission removal requires rotation (per-group policy.rotate
     const admin = await party(), bob = await party()
     const { h, kernel } = await privateLog(admin, [member(bob)])
     await h.submit(admin, [{ topic: '$keys', input: { action: 'setPolicy', policy: { rotateOnRemove: false } } }])
-    await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } }])
+    await h.submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } }])
     expect((await h.submit(admin, [{ topic: '$admission', input: { action: 'removeMember', publicKey: bob.pk } }])).outcome).toBe('accepted')
     expect(await kernel.query('$keys', { kind: 'needsRotation' })).toMatchObject({ needsRotation: true, staleMembers: [bob.pk] })
   })
@@ -270,7 +274,7 @@ describe('chronolog/admission removal requires rotation (per-group policy.rotate
 describe('chronolog/admission host attestations are bound to log and time', () => {
   async function sign(host: Party, payload: JsonValue, domain = 'chronolog/host-attestation/v2') {
     const msg = utf8(canonicalEventPayload([domain, payload]))
-    return bytesToHex(new Uint8Array(await crypto.subtle.sign('Ed25519', host.privateKey, Uint8Array.from(msg).buffer)))
+    return bytesToHex(new Uint8Array(await signMLDSA65(host.privateKey, new Uint8Array(Uint8Array.from(msg).buffer))))
   }
 
   it('rejects attestations for another log, expired attestations, legacy domains, and wrap-key substitution', async () => {
@@ -309,7 +313,7 @@ describe('chronolog/admission host attestations are bound to log and time', () =
     expect(await admit({ ...base, issuedAt: 200_000, expiresAtMs: 900_000 })).toMatchObject({ outcome: 'rejected', code: 'attestation_not_yet_valid' })
     expect(await admit({ ...base, issuedAt: -3_700_000 })).toMatchObject({ outcome: 'rejected', code: 'attestation_issued_invalid' })
     expect(await admit(base, 'chronolog/host-attestation/v1')).toMatchObject({ outcome: 'rejected', code: 'attestation_signature_invalid' })
-    expect(await admit(base, undefined, { ...(member(newcomer) as Record<string, JsonValue>), wrapKey: hex(0x77) }))
+    expect(await admit(base, undefined, { ...(member(newcomer) as Record<string, JsonValue>), wrapKey: hex(0x77, 1216) }))
       .toMatchObject({ outcome: 'rejected', code: 'attestation_wrap_key_mismatch' })
     expect((await admit(base)).outcome).toBe('accepted')
   })
@@ -393,18 +397,18 @@ describe('chronolog/groups private registry (privateGroups)', () => {
     })
     const h = new Harness(kernel)
     const v = (input: Record<string, JsonValue>) => [{ topic: 'groups', input: { group: 'team', ...input } }]
-    expect((await h.submit(admin, v({ action: 'createGroup', suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xa0), members: [bob.pk, carol.pk], boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } }))).outcome).toBe('accepted')
+    expect((await h.submit(admin, v({ action: 'createGroup', suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xa0), members: [bob.pk, carol.pk], boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } }))).outcome).toBe('accepted')
     expect(await kernel.query('groups', { kind: 'canAccess', group: 'team', actor: carol.pk })).toBe(true)
     // Bob (a member) cannot pre-empt carol's write-once box; carol can write her own.
     expect(await h.submit(bob, v({ action: 'grantGroupBoxes', member: carol.pk, epochBoxes: { 0: box(9) } })))
       .toMatchObject({ outcome: 'rejected', code: 'group_admin_required' })
     expect((await h.submit(carol, v({ action: 'grantGroupBoxes', member: carol.pk, epochBoxes: { 0: box(3) } }))).outcome).toBe('accepted')
     // Removal must not seal the new epoch to the removed member (or any non-member).
-    expect(await h.submit(admin, v({ action: 'removeMember', member: bob.pk, epoch: 1, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xa1), boxes: { [admin.pk]: box(4), [bob.pk]: box(5) } })))
+    expect(await h.submit(admin, v({ action: 'removeMember', member: bob.pk, epoch: 1, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xa1), boxes: { [admin.pk]: box(4), [bob.pk]: box(5) } })))
       .toMatchObject({ outcome: 'rejected', code: 'box_recipient_not_eligible' })
-    expect(await h.submit(admin, v({ action: 'rotateGroupEpoch', epoch: 1, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xa1), boxes: { [admin.pk]: box(4), [hex(0x99)]: box(5) } })))
+    expect(await h.submit(admin, v({ action: 'rotateGroupEpoch', epoch: 1, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xa1), boxes: { [admin.pk]: box(4), [hex(0x99, 1952)]: box(5) } })))
       .toMatchObject({ outcome: 'rejected', code: 'box_recipient_not_eligible' })
-    expect((await h.submit(admin, v({ action: 'removeMember', member: bob.pk, epoch: 1, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xa1), boxes: { [admin.pk]: box(4), [carol.pk]: box(6) } }))).outcome).toBe('accepted')
+    expect((await h.submit(admin, v({ action: 'removeMember', member: bob.pk, epoch: 1, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(h.kernel.logId), keyCommitment: hex(0xa1), boxes: { [admin.pk]: box(4), [carol.pk]: box(6) } }))).outcome).toBe('accepted')
     expect(await kernel.query('groups', { kind: 'members', group: 'team' })).toEqual([admin.pk, carol.pk].sort())
   })
 })

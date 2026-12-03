@@ -5,7 +5,7 @@
  * the `$seals` readers.
  */
 import { bytesToHex } from '@chronolog/canonical'
-import { privateSealsTopic, isControlTopic, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
+import { privateSealsTopic, isControlTopic, isSigningPublicKeyHex, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
 import {
   check,
   computeAdmissionScopeId,
@@ -38,7 +38,6 @@ import type {
 } from './session-model.js'
 
 type OpOptions = { readonly operationId?: string; readonly authorTimestampMs?: bigint }
-const HEX32 = /^[0-9a-f]{64}$/u
 
 interface EvaluatedAdmissionRoster {
   readonly mode: 'attested' | 'open' | 'multisig' | 'custom'
@@ -186,7 +185,7 @@ export class AdmissionRosterView {
   isMember(publicKey: string): boolean {
     const r = this.#roster
     if (r === null) return false
-    if (r.openWriters || r.openReaders) return HEX32.test(publicKey)
+    if (r.openWriters || r.openReaders) return isSigningPublicKeyHex(publicKey)
     return r.members.some(m => m.publicKey === publicKey) || r.readers.has(publicKey) || r.writers.has(publicKey) || r.administrators.has(publicKey)
   }
 
@@ -194,14 +193,14 @@ export class AdmissionRosterView {
     if (!this.#privateLog) return true
     const r = this.#roster
     if (r === null) return false
-    if (r.openReaders) return HEX32.test(publicKey)
+    if (r.openReaders) return isSigningPublicKeyHex(publicKey)
     return r.readers.has(publicKey)
   }
 
   isWriter(publicKey: string): boolean {
     const r = this.#roster
     if (r === null || r.blockedAuthors.has(publicKey)) return false
-    if (r.openWriters) return HEX32.test(publicKey)
+    if (r.openWriters) return isSigningPublicKeyHex(publicKey)
     return r.writers.has(publicKey) || r.administrators.has(publicKey)
   }
 
@@ -655,7 +654,6 @@ export class SessionAdmission {
 export function memberUpdate(options: {
   readonly publicKey: string
   readonly wrapKey?: string
-  readonly pqWrapKey?: string
   readonly label?: string
   readonly subject?: string
   readonly scopes?: readonly string[]
@@ -669,7 +667,6 @@ export function memberUpdate(options: {
   const member: Record<string, JsonValue> = {
     publicKey: options.publicKey,
     ...(options.wrapKey ? { wrapKey: options.wrapKey } : {}),
-    ...(options.pqWrapKey ? { pqWrapKey: options.pqWrapKey } : {}),
     ...(options.label ? { label: options.label } : {}),
     ...(options.subject ? { subject: options.subject } : {}),
     ...(options.scopes && options.scopes.length > 0 ? { scopes: [...options.scopes] } : {}),

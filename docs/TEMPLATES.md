@@ -77,7 +77,7 @@ A log can choose its upgrade posture per topic:
   template and standard-module upgrades.
 - **Trusted-authority-only (per topic or whole log):** configure `builders.topicPolicies` on
   `$builders` (`chronolog/builders:attestedReducers`). Listing a topic (or `'*'`) with
-  `allowAdminBypass: false` (the default for listed entries) requires valid Ed25519 build (and
+  `allowAdminBypass: false` (the default for listed entries) requires valid ML-DSA-65 build (and
   optional audit) claims from that topic's `authorities` even when an administrator submits the
   upgrade, and blocks topic deletion (`protected_topic_cannot_delete`). Seal `$reducers` and
   path-seal `$builders.topicPolicies` (`'frozen'` or `'append-only'`) in `$seals` so administrators

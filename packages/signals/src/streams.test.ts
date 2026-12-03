@@ -52,7 +52,7 @@ describe('signed logical signal streams', () => {
     const { sender, receiver, frames } = await fixture()
     await expect(sender.send('progress', 1, { stream: { streamId: 'run', endpointId: 'spoof' } })).rejects.toThrow('SIGNAL_STREAM_INVALID')
     await sender.send('progress', 1, { stream: { streamId: 'run', endpointId: 'page', endpointIncarnation: 'one' } })
-    const decoded = assertCanonicalCbor(frames[0]!, { maxBytes: 16384, maxDepth: 2, maxArrayItems: 13, maxMapItems: 0, maxTextBytes: 16384, maxBlobBytes: 1024 }) as unknown[]
+    const decoded = assertCanonicalCbor(frames[0]!, { maxBytes: 16384, maxDepth: 2, maxArrayItems: 13, maxMapItems: 0, maxTextBytes: 16384, maxBlobBytes: 3309 }) as unknown[]
     decoded[11] = JSON.stringify({ streamId: 'other', endpointId: 'page', endpointIncarnation: 'one' })
     await expect(receiver.receive(encodeCanonicalCbor(decoded as Parameters<typeof encodeCanonicalCbor>[0]))).rejects.toThrow('SIGNAL_SIGNATURE_INVALID')
   })

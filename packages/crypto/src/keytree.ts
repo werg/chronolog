@@ -1,11 +1,9 @@
-import { x25519 } from '@noble/curves/ed25519.js'
 import { hkdf } from '@noble/hashes/hkdf'
 import { sha256 } from '@noble/hashes/sha256'
-import { bytesToHex, canonicalJson, concatBytes, hexToBytes, protocolInvariant, utf8, type JsonValue } from '@chronolog/protocol'
+import { bytesToHex, canonicalJson, concatBytes, hexToBytes, isSigningPublicKeyHex, protocolInvariant, utf8, type JsonValue } from '@chronolog/protocol'
 import { epochKeyCommitment } from './epoch.js'
-import { hpkeOpenBase, hpkeSealBase, importX25519PrivateKey } from './hpke.js'
+import { hpkeOpenBase } from './hpke.js'
 import {
-  KEY_BOX_SUITE_X25519,
   KEY_BOX_SUITE_XWING,
   xwingOpenBase,
   xwingPublicKeyFromSeed,
@@ -13,15 +11,8 @@ import {
   type KeyBoxSuite,
 } from './xwing.js'
 
-export const KEY_TREE_SUITE_X25519 = 'hpke-tree-x25519-aes256gcm' as const
 export const KEY_TREE_SUITE_XWING = 'hpke-tree-xwing-aes256gcm' as const
-export type KeyTreeSuite = typeof KEY_TREE_SUITE_X25519 | typeof KEY_TREE_SUITE_XWING
-
-/** RFC 8410 ASN.1 PKCS#8 prefix for a raw 32-byte X25519 private scalar. */
-const X25519_PKCS8_PREFIX = Uint8Array.of(
-  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
-  0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20,
-)
+export type KeyTreeSuite = typeof KEY_TREE_SUITE_XWING
 
 const TREE_PARENT_INFO = utf8('chronolog/tree-parent/v1')
 const TREE_EPOCH_KEY_PREFIX = utf8('chronolog/tree-epoch-key/v1:')
@@ -32,7 +23,7 @@ const HEX_DATA_RE = /^[0-9a-f]+$/u
 /** Maximum subtree height packed inline into a single CAS node (<= 7 nodes, < 24 KiB even for X-Wing). */
 const MAX_INLINE_SUBTREE_HEIGHT = 2
 /** Leaf-directory chunk width (slots per `chronolog-keytree-leaves/v1` CAS node). */
-export const KEY_TREE_LEAF_CHUNK_SLOTS = 256
+export const KEY_TREE_LEAF_CHUNK_SLOTS = 16
 /** Largest supported tree (2^20 leaves). */
 const MAX_LEAF_COUNT = 1 << 20
 
@@ -48,14 +39,13 @@ const KEY_TREE_INLINE_BOXES_MAX_BYTES = 128 * 1024
 export interface TreeMemberLeafInput {
   readonly publicKey: string
   readonly wrapKey?: string
-  readonly pqWrapKey?: string
 }
 
 export interface KeyTreeNodePublic {
   /** Heap index (1 = root, 2i/2i+1 = children, leafCount + k = leaf k). */
   readonly index: number
   readonly suite: KeyBoxSuite
-  /** Lowercase hex public key (64 hex for X25519, 2432 hex for X-Wing). */
+  /** Lowercase hex X-Wing public key (2432 hex). */
   readonly pubKey: string
   /** SHA-256 hex digest of raw public key bytes (used for Key-Tagged box lookup under undo-do-redo). */
   readonly pubKeyHash: string
@@ -78,7 +68,7 @@ export interface KeyTaggedBox {
  * Enables O(log N) group key rotation under Chronolog's flat leaderless undo-do-redo order:
  * - Decoupled per-epoch root seeds (no linear transcript chain).
  * - Boxes tagged by `targetPubKeyHash` so out-of-order concurrent commits still decrypt cleanly.
- * - Deterministic X-Wing & X25519 internal node key derivation from 32-byte seeds.
+ * - Deterministic X-Wing internal node key derivation from 32-byte seeds.
  */
 export interface KeyTreeEpochPayload {
   readonly format: 'chronolog-keytree/v1'
@@ -139,9 +129,8 @@ export function pubKeyHashHex(pubKeyHex: string): string {
 
 export function deriveTreeNodePublicKey(seed32: Uint8Array, suite: KeyBoxSuite): { readonly pubKey: string; readonly pubKeyHash: string } {
   protocolInvariant(seed32.length === 32, 'INVALID_KEY', 'Tree node seed must be 32 bytes')
-  const raw = suite === KEY_BOX_SUITE_XWING
-    ? xwingPublicKeyFromSeed(seed32)
-    : Uint8Array.from(x25519.getPublicKey(seed32))
+  protocolInvariant(suite === KEY_BOX_SUITE_XWING, 'INVALID_KEY', 'Unknown key box suite')
+  const raw = xwingPublicKeyFromSeed(seed32)
   const pubKey = bytesToHex(raw)
   return { pubKey, pubKeyHash: bytesToHex(sha256(raw)) }
 }
@@ -159,7 +148,8 @@ export function deriveTreeEpochKey(rootSeed32: Uint8Array, scope: string, epoch:
 
 /** Box suite of every internal (non-leaf) node of a tree suite. */
 export function keyTreeInternalSuite(suite: KeyTreeSuite): KeyBoxSuite {
-  return suite === KEY_TREE_SUITE_XWING ? KEY_BOX_SUITE_XWING : KEY_BOX_SUITE_X25519
+  protocolInvariant(suite === KEY_TREE_SUITE_XWING, 'INVALID_KEY', 'Unknown key tree suite')
+  return KEY_BOX_SUITE_XWING
 }
 
 function compareHex(a: string, b: string): number {
@@ -186,21 +176,11 @@ function isStrictAncestor(ancestor: number, node: number): boolean {
   return false
 }
 
-/**
- * Select the leaf key for a member under a tree suite.
- * - X-Wing trees require every member to have a valid X-Wing `pqWrapKey` (members are rejected, never dropped).
- * - X25519 trees use the member's X25519 `wrapKey`, falling back to `pqWrapKey` for PQ-only devices.
- */
+/** Every member requires an X-Wing wrap key; missing keys reject the update. */
 function selectMemberLeafKey(m: TreeMemberLeafInput, treeSuite: KeyTreeSuite): { readonly suite: KeyBoxSuite; readonly pubKey: string } {
-  const pq = typeof m.pqWrapKey === 'string' && HEX_XWING_RE.test(m.pqWrapKey) ? m.pqWrapKey : null
-  const x = typeof m.wrapKey === 'string' && HEX32_RE.test(m.wrapKey) ? m.wrapKey : null
-  if (treeSuite === KEY_TREE_SUITE_XWING) {
-    protocolInvariant(pq !== null, 'INVALID_KEY', `Member ${m.publicKey} lacks an X-Wing pqWrapKey required by ${KEY_TREE_SUITE_XWING}`)
-    return { suite: KEY_BOX_SUITE_XWING, pubKey: pq }
-  }
-  if (x !== null) return { suite: KEY_BOX_SUITE_X25519, pubKey: x }
-  protocolInvariant(pq !== null, 'INVALID_KEY', `Member ${m.publicKey} lacks a valid wrapKey or pqWrapKey`)
-  return { suite: KEY_BOX_SUITE_XWING, pubKey: pq }
+  protocolInvariant(treeSuite === KEY_TREE_SUITE_XWING, 'INVALID_KEY', 'Unknown key tree suite')
+  protocolInvariant(typeof m.wrapKey === 'string' && HEX_XWING_RE.test(m.wrapKey), 'INVALID_KEY', `Member ${m.publicKey} lacks an X-Wing wrapKey`)
+  return { suite: KEY_BOX_SUITE_XWING, pubKey: m.wrapKey }
 }
 
 /** Collect the highest non-blank nodes covering the subtree rooted at `startIndex` (its resolution). */
@@ -240,9 +220,8 @@ async function sealToTreeNode(
 ): Promise<KeyTaggedBox> {
   const info = boxInfo(scope, epoch, pathNode)
   const aad = boxAad(target.index, target.pubKeyHash)
-  const sealed = target.suite === KEY_BOX_SUITE_XWING
-    ? await xwingSealBase(hexToBytes(target.pubKey), seed32, info, aad)
-    : await hpkeSealBase(hexToBytes(target.pubKey), seed32, info, aad)
+  protocolInvariant(target.suite === KEY_BOX_SUITE_XWING, 'INVALID_KEY', 'Unknown key box suite')
+  const sealed = await xwingSealBase(hexToBytes(target.pubKey), seed32, info, aad)
   return {
     targetNode: target.index,
     targetPubKeyHash: target.pubKeyHash,
@@ -256,12 +235,8 @@ async function sealToTreeNode(
 async function openFromSeed(seed32: Uint8Array, suite: KeyBoxSuite, box: KeyTaggedBox, scope: string, epoch: number): Promise<Uint8Array> {
   const info = boxInfo(scope, epoch, box.pathNode)
   const aad = boxAad(box.targetNode, box.targetPubKeyHash)
-  if (suite === KEY_BOX_SUITE_XWING) {
-    return xwingOpenBase(seed32, hexToBytes(box.encapsulatedKey), hexToBytes(box.ciphertext), info, aad)
-  }
-  const pubRaw = Uint8Array.from(x25519.getPublicKey(seed32))
-  const privKey = await importX25519PrivateKey(concatBytes(X25519_PKCS8_PREFIX, seed32), false)
-  return hpkeOpenBase(privKey, pubRaw, hexToBytes(box.encapsulatedKey), hexToBytes(box.ciphertext), info, aad)
+  protocolInvariant(suite === KEY_BOX_SUITE_XWING, 'INVALID_KEY', 'Unknown key box suite')
+  return xwingOpenBase(seed32, hexToBytes(box.encapsulatedKey), hexToBytes(box.ciphertext), info, aad)
 }
 
 function blankAncestors(nodes: Record<string, KeyTreeNodePublic>, heapIndex: number): void {
@@ -298,15 +273,13 @@ export async function buildTreeEpochUpdate(options: {
   readonly derivedSeeds: ReadonlyMap<string, Uint8Array>
 }> {
   protocolInvariant(Number.isSafeInteger(options.epoch) && options.epoch >= 0, 'INVALID_KEY', 'Tree epoch must be a non-negative safe integer')
-  const allHavePq = options.activeMembers.length > 0 &&
-    options.activeMembers.every(m => typeof m.pqWrapKey === 'string' && HEX_XWING_RE.test(m.pqWrapKey))
-  const treeSuite: KeyTreeSuite = options.suite ?? (allHavePq ? KEY_TREE_SUITE_XWING : KEY_TREE_SUITE_X25519)
-  protocolInvariant(treeSuite === KEY_TREE_SUITE_X25519 || treeSuite === KEY_TREE_SUITE_XWING, 'INVALID_KEY', 'Unknown key tree suite')
+  const treeSuite: KeyTreeSuite = options.suite ?? KEY_TREE_SUITE_XWING
+  protocolInvariant(treeSuite === KEY_TREE_SUITE_XWING, 'INVALID_KEY', 'Unknown key tree suite')
   const internalBoxSuite = keyTreeInternalSuite(treeSuite)
 
   const activeByPk = new Map<string, { readonly suite: KeyBoxSuite; readonly pubKey: string }>()
   for (const m of options.activeMembers) {
-    protocolInvariant(typeof m.publicKey === 'string' && HEX32_RE.test(m.publicKey), 'INVALID_KEY', 'Tree member publicKey must be 32-byte hex')
+    protocolInvariant(isSigningPublicKeyHex(m.publicKey), 'INVALID_KEY', 'Tree member publicKey must be an ML-DSA-65 public key')
     protocolInvariant(!activeByPk.has(m.publicKey), 'INVALID_KEY', `Duplicate tree member ${m.publicKey}`)
     activeByPk.set(m.publicKey, selectMemberLeafKey(m, treeSuite))
   }
@@ -567,7 +540,7 @@ function parseJsonBytes(bytes: Uint8Array): unknown {
 }
 
 function validBoxSuite(v: unknown): v is KeyBoxSuite {
-  return v === KEY_BOX_SUITE_X25519 || v === KEY_BOX_SUITE_XWING
+  return v === KEY_BOX_SUITE_XWING
 }
 
 /** Structural + cryptographic validation of a published node (pubKeyHash must equal SHA-256(pubKey)). */
@@ -576,9 +549,9 @@ function validNode(n: unknown, leafCount: number): n is KeyTreeNodePublic {
   const { index, suite, pubKey, pubKeyHash, member } = n
   if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 1 || index >= leafCount * 2) return false
   if (!validBoxSuite(suite) || typeof pubKey !== 'string' || typeof pubKeyHash !== 'string' || !HEX32_RE.test(pubKeyHash)) return false
-  if (suite === KEY_BOX_SUITE_XWING ? !HEX_XWING_RE.test(pubKey) : !HEX32_RE.test(pubKey)) return false
+  if (!HEX_XWING_RE.test(pubKey)) return false
   const isLeaf = index >= leafCount
-  if (isLeaf ? (typeof member !== 'string' || !HEX32_RE.test(member)) : member !== undefined) return false
+  if (isLeaf ? (!isSigningPublicKeyHex(member)) : member !== undefined) return false
   return pubKeyHashHex(pubKey) === pubKeyHash
 }
 
@@ -591,7 +564,7 @@ function validBox(b: unknown, leafCount: number): b is KeyTaggedBox {
     typeof targetPubKeyHash !== 'string' || !HEX32_RE.test(targetPubKeyHash) || !validBoxSuite(suite) ||
     typeof encapsulatedKey !== 'string' || typeof ciphertext !== 'string'
   ) return false
-  const expectedEncLen = suite === KEY_BOX_SUITE_XWING ? 2240 : 64
+  const expectedEncLen = 2240
   return encapsulatedKey.length === expectedEncLen && HEX_DATA_RE.test(encapsulatedKey) &&
     ciphertext.length === 96 && HEX_DATA_RE.test(ciphertext)
 }
@@ -623,7 +596,7 @@ export async function readKeyTreeFromCas(
   const parsed = parseJsonBytes(rootBytes)
   if (!isObject(parsed) || parsed.format !== KEY_TREE_DAG_FORMAT) return corrupt
   const { suite, epoch, leafCount } = parsed
-  if (suite !== KEY_TREE_SUITE_X25519 && suite !== KEY_TREE_SUITE_XWING) return corrupt
+  if (suite !== KEY_TREE_SUITE_XWING) return corrupt
   if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0 || !isPowerOfTwoLeafCount(leafCount)) return corrupt
   const treeRootHash = parseCasRefHash(parsed.treeRootRef)
   if (treeRootHash === null || !Array.isArray(parsed.leafChunkRefs) || !Array.isArray(parsed.copathBoxes)) return corrupt
@@ -721,7 +694,7 @@ export async function readKeyTreeFromCas(
       if (!Array.isArray(entry) || entry.length !== 3) return corrupt
       const [slot, member, hash] = entry as unknown[]
       if (typeof slot !== 'number' || !Number.isSafeInteger(slot) || slot < 0 || slot >= leafCount || directory.has(slot)) return corrupt
-      if (typeof member !== 'string' || !HEX32_RE.test(member) || directoryMembers.has(member)) return corrupt
+      if (!isSigningPublicKeyHex(member) || directoryMembers.has(member)) return corrupt
       if (typeof hash !== 'string' || !HEX32_RE.test(hash)) return corrupt
       directory.set(slot, [member, hash])
       directoryMembers.add(member)
@@ -761,28 +734,22 @@ export async function openTreeEpoch(options: {
   readonly payload: KeyTreeEpochPayload
   /** `$keys` epoch `keyCommitment` (`epochKeyCommitment(epochKey)`). */
   readonly keyCommitment: string
-  readonly wrapPrivateKey: CryptoKey
+  readonly wrapPrivateKey: Uint8Array
   readonly wrapPublicKeyHex: string
-  readonly pqSecretKey?: Uint8Array
-  readonly pqPublicKeyHex?: string
   readonly cachedNodeSeeds?: ReadonlyMap<string, Uint8Array>
 }): Promise<{
   readonly epochKey: Uint8Array
   readonly derivedSeeds: ReadonlyMap<string, Uint8Array>
 } | null> {
   const { payload, scope } = options
-  if (payload.format !== 'chronolog-keytree/v1' || !isPowerOfTwoLeafCount(payload.leafCount)) return null
+  if (payload.format !== 'chronolog-keytree/v1' || payload.suite !== KEY_TREE_SUITE_XWING || !isPowerOfTwoLeafCount(payload.leafCount)) return null
   const internalSuite = keyTreeInternalSuite(payload.suite)
   const wrapHash = pubKeyHashHex(options.wrapPublicKeyHex)
-  const pqHash = options.pqPublicKeyHex !== undefined && options.pqSecretKey !== undefined ? pubKeyHashHex(options.pqPublicKeyHex) : null
 
   const openCandidate = async (box: KeyTaggedBox): Promise<Uint8Array | null> => {
     const info = boxInfo(scope, payload.epoch, box.pathNode)
     const aad = boxAad(box.targetNode, box.targetPubKeyHash)
-    if (pqHash !== null && box.targetPubKeyHash === pqHash && box.suite === KEY_BOX_SUITE_XWING) {
-      return xwingOpenBase(options.pqSecretKey!, hexToBytes(box.encapsulatedKey), hexToBytes(box.ciphertext), info, aad)
-    }
-    if (box.targetPubKeyHash === wrapHash && box.suite === KEY_BOX_SUITE_X25519) {
+    if (box.targetPubKeyHash === wrapHash && box.suite === KEY_BOX_SUITE_XWING) {
       return hpkeOpenBase(
         options.wrapPrivateKey,
         hexToBytes(options.wrapPublicKeyHex),
@@ -804,8 +771,7 @@ export async function openTreeEpoch(options: {
   for (const box of payload.copathBoxes) {
     if (!isStrictAncestor(box.pathNode, box.targetNode)) continue
     const matchesTarget =
-      (pqHash !== null && box.targetPubKeyHash === pqHash && box.suite === KEY_BOX_SUITE_XWING) ||
-      (box.targetPubKeyHash === wrapHash && box.suite === KEY_BOX_SUITE_X25519) ||
+      (box.targetPubKeyHash === wrapHash && box.suite === KEY_BOX_SUITE_XWING) ||
       (options.cachedNodeSeeds?.has(box.targetPubKeyHash) === true && box.suite === internalSuite && box.targetNode < payload.leafCount)
     if (!matchesTarget) continue
     if (++attempts > MAX_DECRYPT_ATTEMPTS) break
@@ -857,10 +823,8 @@ export async function openTreeEpochFromCas(options: {
   readonly getCas: (hash: string) => Promise<Uint8Array | null>
   readonly scope: string
   readonly keyCommitment: string
-  readonly wrapPrivateKey: CryptoKey
+  readonly wrapPrivateKey: Uint8Array
   readonly wrapPublicKeyHex: string
-  readonly pqSecretKey?: Uint8Array
-  readonly pqPublicKeyHex?: string
   readonly cachedNodeSeeds?: ReadonlyMap<string, Uint8Array>
 }): Promise<
   | { readonly ok: true; readonly epochKey: Uint8Array; readonly derivedSeeds: ReadonlyMap<string, Uint8Array> }
@@ -873,7 +837,7 @@ export async function openTreeEpochFromCas(options: {
   const parsed = parseJsonBytes(rootBytes)
   if (!isObject(parsed) || parsed.format !== KEY_TREE_DAG_FORMAT) return corrupt
   const { suite, epoch, leafCount } = parsed
-  if (suite !== KEY_TREE_SUITE_X25519 && suite !== KEY_TREE_SUITE_XWING) return corrupt
+  if (suite !== KEY_TREE_SUITE_XWING) return corrupt
   if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0 || !isPowerOfTwoLeafCount(leafCount)) return corrupt
   const treeRootHash = parseCasRefHash(parsed.treeRootRef)
   if (treeRootHash === null || !Array.isArray(parsed.leafChunkRefs) || !Array.isArray(parsed.copathBoxes)) return corrupt
@@ -910,15 +874,11 @@ export async function openTreeEpochFromCas(options: {
 
   const internalSuite = keyTreeInternalSuite(suite)
   const wrapHash = pubKeyHashHex(options.wrapPublicKeyHex)
-  const pqHash = options.pqPublicKeyHex !== undefined && options.pqSecretKey !== undefined ? pubKeyHashHex(options.pqPublicKeyHex) : null
 
   const openCandidate = async (box: KeyTaggedBox): Promise<Uint8Array | null> => {
     const info = boxInfo(options.scope, epoch, box.pathNode)
     const aad = boxAad(box.targetNode, box.targetPubKeyHash)
-    if (pqHash !== null && box.targetPubKeyHash === pqHash && box.suite === KEY_BOX_SUITE_XWING) {
-      return xwingOpenBase(options.pqSecretKey!, hexToBytes(box.encapsulatedKey), hexToBytes(box.ciphertext), info, aad)
-    }
-    if (box.targetPubKeyHash === wrapHash && box.suite === KEY_BOX_SUITE_X25519) {
+    if (box.targetPubKeyHash === wrapHash && box.suite === KEY_BOX_SUITE_XWING) {
       return hpkeOpenBase(
         options.wrapPrivateKey,
         hexToBytes(options.wrapPublicKeyHex),
@@ -998,8 +958,7 @@ export async function openTreeEpochFromCas(options: {
   for (const box of copathBoxes) {
     if (!isStrictAncestor(box.pathNode, box.targetNode)) continue
     const matchesTarget =
-      (pqHash !== null && box.targetPubKeyHash === pqHash && box.suite === KEY_BOX_SUITE_XWING) ||
-      (box.targetPubKeyHash === wrapHash && box.suite === KEY_BOX_SUITE_X25519) ||
+      (box.targetPubKeyHash === wrapHash && box.suite === KEY_BOX_SUITE_XWING) ||
       (options.cachedNodeSeeds?.has(box.targetPubKeyHash) === true && box.suite === internalSuite && box.targetNode < leafCount)
     if (!matchesTarget) continue
     if (++attempts > MAX_DECRYPT_ATTEMPTS) break

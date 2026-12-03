@@ -36,12 +36,12 @@ import { probeBrowserCapabilities } from '@chronolog/peer-session/worker'
 
 const report = await probeBrowserCapabilities()
 // report.indexedDb: { supported, writable }
-// report.crypto: { ed25519, x25519 }
+// report.crypto: { mldsa65, xwing }
 // report.events: { supported, backend: 'indexeddb' | null, reason? }
 // report.sql: { apiEligible, qualified, reason }
 ```
 
-The probe checks for a secure context, a dedicated or shared Worker, native WebCrypto Ed25519 and X25519, Web Locks, WebAssembly, and a writable scratch IndexedDB database. It never touches the device's real databases.
+The probe checks for a secure context, a dedicated or shared Worker, portable ML-DSA-65 and X-Wing encryption, Web Locks, WebAssembly, and a writable scratch IndexedDB database. It never touches the device's real databases.
 
 ## Browser matrix
 
@@ -50,7 +50,7 @@ The probe checks for a secure context, a dedicated or shared Worker, native WebC
 | Chromium desktop | Covered by Playwright Worker tests |
 | Chrome for Android | Physical-device verification is separate |
 | Safari 18.4+ / iPadOS | Native X25519 is required (absent in Safari 17) |
-| Missing Ed25519/X25519, writable IndexedDB, or a Worker | Unsupported; fails closed with no fallback |
+| Missing ML-DSA-65/X-Wing, writable IndexedDB, or a Worker | Unsupported; fails closed with no fallback |
 
 ## Error codes
 

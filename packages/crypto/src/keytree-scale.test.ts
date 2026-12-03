@@ -1,13 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { sha256 } from '@noble/hashes/sha256'
-import { bytesToHex } from '@chronolog/protocol'
+import { bytesToHex, mldsa65PublicKeyFromSeedSync } from '@chronolog/protocol'
 import {
   buildTreeEpochUpdate,
   epochKeyCommitment,
-  generateX25519KeyPair,
   generateXWingKeyPair,
   KEY_TREE_BOXES_FORMAT,
-  KEY_TREE_SUITE_X25519,
   KEY_TREE_SUITE_XWING,
   openTreeEpochFromCas,
   readKeyTreeFromCas,
@@ -15,7 +13,7 @@ import {
 } from './index.js'
 
 function hexKey(n: number): string {
-  return bytesToHex(sha256(new TextEncoder().encode(`member:${n}`)))
+  return bytesToHex(mldsa65PublicKeyFromSeedSync(sha256(new TextEncoder().encode(`member:${n}`))))
 }
 
 describe('Key-Tagged TreeKEM scaling (O(log N) open & chunked copath boxes)', () => {
@@ -24,7 +22,7 @@ describe('Key-Tagged TreeKEM scaling (O(log N) open & chunked copath boxes)', ()
     const devices = await Promise.all(
       Array.from({ length: 64 }, async (_, i) => ({
         publicKey: hexKey(i),
-        wrap: await generateX25519KeyPair(),
+        wrap: generateXWingKeyPair(),
       })),
     )
 
@@ -32,8 +30,8 @@ describe('Key-Tagged TreeKEM scaling (O(log N) open & chunked copath boxes)', ()
       scope,
       epoch: 0,
       updaterPublicKey: devices[0]!.publicKey,
-      activeMembers: devices.map(d => ({ publicKey: d.publicKey, wrapKey: bytesToHex(d.wrap.publicKeyBytes) })),
-      suite: KEY_TREE_SUITE_X25519,
+      activeMembers: devices.map(d => ({ publicKey: d.publicKey, wrapKey: bytesToHex(d.wrap.publicKey) })),
+      suite: KEY_TREE_SUITE_XWING,
     })
 
     const cas = new Map<string, Uint8Array>()
@@ -64,14 +62,14 @@ describe('Key-Tagged TreeKEM scaling (O(log N) open & chunked copath boxes)', ()
       },
       scope,
       keyCommitment: epochKeyCommitment(built.epochKey),
-      wrapPrivateKey: reader.wrap.privateKey,
-      wrapPublicKeyHex: bytesToHex(reader.wrap.publicKeyBytes),
+      wrapPrivateKey: reader.wrap.secretKey,
+      wrapPublicKeyHex: bytesToHex(reader.wrap.publicKey),
     })
     expect(opened.ok).toBe(true)
     if (!opened.ok) return
     expect(bytesToHex(opened.epochKey)).toBe(bytesToHex(built.epochKey))
     expect(targetedReads).toBeLessThan(fullReads)
-    expect(targetedReads).toBeLessThanOrEqual(8) // root + <= 6 levels for 64 leaves
+    expect(targetedReads).toBeLessThanOrEqual(12) // root + copath chunks + <= 6 subtree levels
 
     // Drop every CAS node NOT on reader's path: reader STILL opens without needing unrelated subtrees!
     const prunedCas = new Map<string, Uint8Array>()
@@ -81,21 +79,21 @@ describe('Key-Tagged TreeKEM scaling (O(log N) open & chunked copath boxes)', ()
       getCas: async h => prunedCas.get(h) ?? null,
       scope,
       keyCommitment: epochKeyCommitment(built.epochKey),
-      wrapPrivateKey: reader.wrap.privateKey,
-      wrapPublicKeyHex: bytesToHex(reader.wrap.publicKeyBytes),
+      wrapPrivateKey: reader.wrap.secretKey,
+      wrapPublicKeyHex: bytesToHex(reader.wrap.publicKey),
     })
     expect(openedPruned.ok).toBe(true)
 
     // Drop one node on reader's path (not the root): reports ONLY that missing hash.
-    const pathNodeHash = [...touched].find(h => h !== rootHash)!
+    const pathNodeHash = (JSON.parse(new TextDecoder().decode(cas.get(rootHash))) as { treeRootRef: string }).treeRootRef.slice('cas:sha256-'.length)
     prunedCas.delete(pathNodeHash)
     const missing = await openTreeEpochFromCas({
       rootHash,
       getCas: async h => prunedCas.get(h) ?? null,
       scope,
       keyCommitment: epochKeyCommitment(built.epochKey),
-      wrapPrivateKey: reader.wrap.privateKey,
-      wrapPublicKeyHex: bytesToHex(reader.wrap.publicKeyBytes),
+      wrapPrivateKey: reader.wrap.secretKey,
+      wrapPublicKeyHex: bytesToHex(reader.wrap.publicKey),
     })
     expect(missing.ok).toBe(false)
     if (missing.ok) return
@@ -114,7 +112,7 @@ describe('Key-Tagged TreeKEM scaling (O(log N) open & chunked copath boxes)', ()
       scope,
       epoch: 0,
       updaterPublicKey: members[0]!.publicKey,
-      activeMembers: members.map(m => ({ publicKey: m.publicKey, pqWrapKey: bytesToHex(m.pq.publicKey) })),
+      activeMembers: members.map(m => ({ publicKey: m.publicKey, wrapKey: bytesToHex(m.pq.publicKey) })),
       suite: KEY_TREE_SUITE_XWING,
     })
     expect(built.payload.copathBoxes.length).toBeGreaterThanOrEqual(64)
@@ -143,16 +141,13 @@ describe('Key-Tagged TreeKEM scaling (O(log N) open & chunked copath boxes)', ()
     if (full.ok) expect(full.payload.copathBoxes.length).toBe(built.payload.copathBoxes.length)
 
     const sample = members[33]!
-    const dummyWrap = await generateX25519KeyPair()
     const opened = await openTreeEpochFromCas({
       rootHash,
       getCas: async h => cas.get(h) ?? null,
       scope,
       keyCommitment: epochKeyCommitment(built.epochKey),
-      wrapPrivateKey: dummyWrap.privateKey,
-      wrapPublicKeyHex: bytesToHex(dummyWrap.publicKeyBytes),
-      pqSecretKey: sample.pq.secretKey,
-      pqPublicKeyHex: bytesToHex(sample.pq.publicKey),
+      wrapPrivateKey: sample.pq.secretKey,
+      wrapPublicKeyHex: bytesToHex(sample.pq.publicKey),
     })
     expect(opened.ok).toBe(true)
     if (opened.ok) expect(bytesToHex(opened.epochKey)).toBe(bytesToHex(built.epochKey))

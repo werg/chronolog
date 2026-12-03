@@ -5,6 +5,7 @@ import {
   type RtcPeerConnection, type RtcSignalMessage, type WebRtcOptions, type WebRtcRoute,
 } from '@chronolog/transport-webrtc'
 import type { FramedPeerConnection } from '@chronolog/records'
+import { isSigningPublicKeyHex } from '@chronolog/protocol'
 import { awaitOwnedTask } from './lifetime.js'
 import { workerRtcLanes, type Lane } from './worker-transport-lanes.js'
 
@@ -42,7 +43,7 @@ export interface WorkerWebRtcServer {
 type Wire = Record<string, unknown>
 const clients = new WeakMap<ApplicationWorkerEndpoint, Set<string>>()
 const validId = (id: unknown): id is string => typeof id === 'string' && /^[0-9a-f-]{36}$/u.test(id)
-const validPeerId = (id: unknown): id is string => typeof id === 'string' && /^[0-9a-f]{64}$/u.test(id)
+const validPeerId = isSigningPublicKeyHex
 const payload = ({ type: _type, id: _id, from: _from, ...value }: Wire): Wire => value
 const envelope = (data: unknown, from: string): Wire | null => {
   const value = message(data)

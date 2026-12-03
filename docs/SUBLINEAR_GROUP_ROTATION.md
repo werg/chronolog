@@ -45,7 +45,7 @@ Instead of storing an inline `boxes: { [pk]: Box }` map of size $O(N)$ in `$keys
   "epoch": 42,
   "suite": "hpke-tree-xwing-aes256gcm",
   "keyCommitment": "<sha256>",
-  "mailboxVerifyKey": "<ed25519-pub>",
+  "mailboxVerifyKey": "<mldsa65-public-key>",
   "treeRef": "cas:sha256-...",
   "leafCount": 4096,
   "activeMembers": ["..."],
@@ -82,7 +82,7 @@ Standard MLS breaks under undo-do-redo because:
 1. **Decouple epoch roots (no linear transcript chain):**
    Each epoch derives `epochKey` from a fresh random `rootSeed` (not chained from the previous epoch's secret). A late-arriving epoch commit never invalidates decryption of another epoch. History reaches backwards separately: each epoch's `$keys` header carries a backward chain link (`prev`, the previous epoch key sealed under this one), so a device holding the current key derives every older key, and a `history: 'from-join'` admission simply rotates without a link.
 2. **LWW-per-node public ratchet tree over CAS:**
-   Each leaf `(memberPk, wrapKey / pqWrapKey)` and each internal node `(nodePubKey, updatedAtMs, opId)` merges via Last-Write-Wins under Chronolog's exact `(authorTimestampMs, author, opId)` total order. Every replica and blind host converges bit-for-bit on the same public ratchet tree via standard undo-do-redo replay.
+   Each leaf `(memberPk, X-Wing wrapKey)` and each internal node `(nodePubKey, updatedAtMs, opId)` merges via Last-Write-Wins under Chronolog's exact `(authorTimestampMs, author, opId)` total order. Every replica and blind host converges bit-for-bit on the same public ratchet tree via standard undo-do-redo replay.
 3. **Tag every HPKE copath box by `targetPubKeyHash` (not fragile tree slot version):**
    Each copath lockbox is indexed by `H(targetNodePubKey)` rather than assuming a single linear tree version. Devices retain a small rolling window of their recent node private keys (pruned once the epoch is retired). When Commit B arrives out-of-order and updates overlapping nodes, every remaining member who held `targetNodePubKey` **still decrypts Commit A's box in $O(1)$** during undo-do-redo!
 4. **Deterministic `needsRotation` healing + reconnect rewrapping:**

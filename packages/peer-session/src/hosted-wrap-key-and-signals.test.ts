@@ -7,7 +7,7 @@ import { runEphemeralHostedSession } from './hosted-runner.js'
 import { keyedMapGet } from './keyed-map.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationSession } from './session.js'
-import { createPqWrapKeyPair, createWrapKeyPair } from './wrap-keys.js'
+import { createWrapKeyPair } from './wrap-keys.js'
 
 const NOTES = `export default {
   reduce(state, tx) { return { ok: true, state: (Array.isArray(state) ? state : []).concat([tx.payload.text]) }; },
@@ -20,9 +20,8 @@ describe('runEphemeralHostedSession opens its own lockboxes with the hosted wrap
       const owner = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
       const hostedSigner = await createSigningIdentity()
       const wrapKey = await createWrapKeyPair()
-      const pqWrapKey = createPqWrapKeyPair()
       const created = await createLogGenesis({
-        creator: { publicKey: owner.identity.publicKey, wrapKey: owner.wrapKey.publicKey, pqWrapKey: owner.pqWrapKey!.publicKey, reader: true, writer: true, administrator: true },
+        creator: { publicKey: owner.identity.publicKey, wrapKey: owner.wrapKey.publicKey, reader: true, writer: true, administrator: true },
         privateLog: true,
         keysPolicy: { distribution },
         imports: { 'app/notes': NOTES },
@@ -31,7 +30,7 @@ describe('runEphemeralHostedSession opens its own lockboxes with the hosted wrap
       const sOwner = await createApplicationSession({ device: owner, genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, created.epoch0Key!]]) })
       try {
         await (await sOwner.rotateEpoch({ newEpochKey: created.epoch0Key! })).operation.materialized()
-        expect((await (await sOwner.admitMember({ publicKey: hostedSigner.publicKey, wrapKey: wrapKey.publicKey, pqWrapKey: pqWrapKey.publicKey, reader: true, writer: true })).materialized()).outcome).toBe('accepted')
+        expect((await (await sOwner.admitMember({ publicKey: hostedSigner.publicKey, wrapKey: wrapKey.publicKey, reader: true, writer: true })).materialized()).outcome).toBe('accepted')
         await (await sOwner.submit({ updates: [{ topic: 'notes', input: { text: 'epoch 0' } }] })).materialized()
         const rotated = await sOwner.rotateEpoch()
         await rotated.operation.materialized()
@@ -53,7 +52,6 @@ describe('runEphemeralHostedSession opens its own lockboxes with the hosted wrap
           genesisBytes: created.genesisBytes,
           signer: hostedSigner,
           wrapKey,
-          pqWrapKey,
           publicOps: facts.publicOps,
           encryptedEnvelopes: facts.encryptedEnvelopes,
           publicCasNodes: facts.casNodes.filter(n => n.partition === 'public').map(n => ({ hash: n.hash, bytes: n.bytes })),
@@ -94,14 +92,17 @@ describe('runEphemeralHostedSession opens its own lockboxes with the hosted wrap
       await (await sOwner.admitMember({ publicKey: hostedSigner.publicKey, wrapKey: wrapKey.publicKey, reader: true, writer: true })).materialized()
       await (await sOwner.submit({ updates: [{ topic: 'notes', input: { text: 'secret' } }] })).materialized()
       const facts = await sOwner.exportFacts()
-      const { value } = await runEphemeralHostedSession({
+      const input = {
         genesisBytes: created.genesisBytes,
         signer: hostedSigner,
-        wrapKey: { publicKey: wrapKey.publicKey, privateKey: otherWrapKey.privateKey },
         publicOps: facts.publicOps,
         encryptedEnvelopes: facts.encryptedEnvelopes,
         publicCasNodes: facts.casNodes.filter(n => n.partition === 'public').map(n => ({ hash: n.hash, bytes: n.bytes })),
-      }, async session => session.hasEpochKey(0))
+      }
+      await expect(runEphemeralHostedSession({
+        ...input, wrapKey: { publicKey: wrapKey.publicKey, privateKey: otherWrapKey.privateKey },
+      }, async session => session.hasEpochKey(0))).rejects.toThrow('APPLICATION_DEVICE_WRAP_KEY_INVALID')
+      const { value } = await runEphemeralHostedSession({ ...input, wrapKey: otherWrapKey }, async session => session.hasEpochKey(0))
       expect(value).toBe(false)
     } finally {
       await sOwner.close()

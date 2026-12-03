@@ -31,7 +31,7 @@ afterEach(async () => { for (const close of closes.splice(0).reverse()) await cl
 
 const device = (store = new MemoryBytesStore()): Promise<ApplicationDevice> => openApplicationDevice({ store, create: true })
 const memberOf = (d: ApplicationDevice, administrator: boolean) => ({
-  publicKey: d.identity.publicKey, wrapKey: d.wrapKey.publicKey, pqWrapKey: d.pqWrapKey!.publicKey, reader: true, writer: true, administrator,
+  publicKey: d.identity.publicKey, wrapKey: d.wrapKey.publicKey, reader: true, writer: true, administrator,
 })
 
 /** Admin `a`, writers `b` and `c` (the fresh device), on a page that trusts administrators' bundles. */

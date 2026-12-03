@@ -22,7 +22,7 @@ it.each([false, true])('rewinds omitted folded inputs with complete cold executi
   const op = (index: number, time: bigint, ref: string | null = null): KernelOperationInput => {
     const nonce = new Uint8Array(16); new DataView(nonce.buffer).setUint32(0, index + 1)
     const core: OperationCore = {
-      version: 1, logId: source.logId, author: new Uint8Array(32).fill(7), operationId: `packed-${index}`, nonce,
+      version: 1, logId: source.logId, author: new Uint8Array(1952).fill(7), operationId: `packed-${index}`, nonce,
       authorTimestampMs: time, visibility: privateLog ? 'encrypted' : 'public',
       ...(privateLog ? { encryptionContext: { group: 'default', epoch: 0 } } : {}),
       updates: [{ topic: 'x', input: { ref } }],

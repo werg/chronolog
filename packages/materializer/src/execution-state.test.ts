@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
-  DEFAULT_RUNTIME_MANIFEST, effectiveGenesisHash, generateEd25519KeyPair, genesisLogId,
+  DEFAULT_RUNTIME_MANIFEST, effectiveGenesisHash, generateSigningKeyPair, genesisLogId,
   operationIdDigest, signBranchOrigin,
   type ExecutionState, type JsonValue, type LogGenesis, type OperationCore,
 } from '@chronolog/protocol'
@@ -38,7 +38,7 @@ async function fixture(privateLog = true) {
       $mounts: 0, notes: 0, elsewhere: 0,
     },
   }
-  const author = await generateEd25519KeyPair()
+  const author = await generateSigningKeyPair()
   function op(logId: Uint8Array, id: string, time: bigint, topic: string, extra: Partial<OperationCore> = {}): KernelOperationInput {
     const encrypted = privateLog && !topic.startsWith('$')
     const group = topic === 'elsewhere' ? GROUP : 'default'

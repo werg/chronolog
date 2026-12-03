@@ -15,6 +15,7 @@ const SPECS = [
   'SnapshotTrust',
   'PartitionParity',
   'KeyGroupsAndRewrap',
+  'PostQuantumKeyPolicy',
   'BranchingAndInclusion',
   'BuildersAndSpecSeals',
   'UpgradeGovernance',
@@ -32,6 +33,19 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
       expect(res.distinctStates).toBeGreaterThan(5)
     })
   }
+
+  it.each([
+    ['classical suite acceptance', 'IF requested = "xwing"', 'IF requested \\in Schemes', 'InvNoClassicalSuite'],
+    ['active wrap-key downgrade', 'IF m \\in members /\\ requested # "xwing"', 'IF FALSE', 'InvEveryReaderHasPostQuantumKey'],
+    ['silently omitted reader', "holders' = members", "holders' = {}", 'InvNoReaderSilentlyDropped'],
+  ])('refutes a deliberately weakened post-quantum policy: %s', async (_name, guarded, weakened, invariant) => {
+    const source = await readFile(resolve(root, 'specs/tla/PostQuantumKeyPolicy.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/PostQuantumKeyPolicy.cfg'), 'utf8')
+    expect(source).toContain(guarded)
+    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
+    expect(res.verdict).toBe('refuted')
+    expect(res.violationName).toBe(invariant)
+  })
 
   it('marks unchecked obligations as inconclusive (never proved) and records livenessCheck in scope', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

@@ -24,7 +24,7 @@
 export const STD_SEALS_SOURCE = `
 const SPEC_CAS_OR_SALTED = /^(?:cas|salted):sha256-[0-9a-f]{64}$/;
 const SPEC_CAS_ONLY = /^cas:sha256-[0-9a-f]{64}$/;
-const SPEC_HEX32 = /^[0-9a-f]{64}$/;
+const SIGNING_KEY_HEX = /^[0-9a-f]{3904}$/;
 const SPEC_KINDS = ['prop-suite', 'tla-check', 'tla-prove', 'lean-cert', 'external-audit'];
 
 function normalizeSpecEntry(raw) {
@@ -51,7 +51,7 @@ function normalizeSpecEntry(raw) {
     out.scope = raw.scope;
   }
   if (Array.isArray(raw.verifierKeys)) {
-    const keys = Array.from(new Set(raw.verifierKeys.filter(k => typeof k === 'string' && SPEC_HEX32.test(k)))).sort();
+    const keys = Array.from(new Set(raw.verifierKeys.filter(k => typeof k === 'string' && SIGNING_KEY_HEX.test(k)))).sort();
     if (keys.length > 0) out.verifierKeys = keys;
   }
   if (typeof raw.threshold === 'number' && Number.isSafeInteger(raw.threshold) && raw.threshold >= 1) {

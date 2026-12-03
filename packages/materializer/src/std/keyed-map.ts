@@ -13,7 +13,7 @@
  * Crossing the threshold regroups the existing buckets without reading them.
  *
  * Reads accept every form, including the flat form (`{ [pk]: record }`) written by older modules
- * and genesis documents: a key's length tells them apart (1 hex digit: a node, 2: a bucket, 64: a
+ * and genesis documents: a key's length tells them apart (1 hex digit: a node, 2: a bucket, 3904: a
  * record), and lookups try each in O(1). The first write to a map holding a flat or stray key
  * stores the whole map in its canonical form, so a pinned older module keeps writing its own shape
  * and this one reads all. Iteration is in public-key order in every form.
@@ -21,7 +21,7 @@
 export const KEYED_MAP_JS = String.raw`
 const KM_DIGIT = /^[0-9a-f]$/;
 const KM_BUCKET = /^[0-9a-f]{2}$/;
-const KM_KEY = /^[0-9a-f]{64}$/;
+const KM_KEY = /^[0-9a-f]{3904}$/;
 const KM_SPLIT = 128;
 function kmIsMap(v) { return Boolean(v) && typeof v === 'object' && !Array.isArray(v); }
 function kmHas(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
@@ -39,7 +39,7 @@ function kmVisit(map, visit) {
   if (!kmIsMap(map)) return false;
   for (const k of Object.keys(map)) {
     const v = map[k];
-    if (k.length === 64) { if (KM_KEY.test(k) && visit(v, k)) return true; }
+    if (k.length === 3904) { if (KM_KEY.test(k) && visit(v, k)) return true; }
     else if (k.length === 2) {
       if (KM_BUCKET.test(k) && kmIsMap(v)) {
         for (const pk of Object.keys(v)) if (KM_KEY.test(pk) && pk.slice(0, 2) === k && visit(v[pk], pk)) return true;

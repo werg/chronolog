@@ -495,7 +495,7 @@ export function createPeerMediaAndStreams(
     activeTracks.set(raw.track, trackEvent)
     const maybeTrack = raw.track as { addEventListener?: (t: string, fn: () => void, o?: { once?: boolean }) => void }
     maybeTrack.addEventListener?.('ended', () => { activeTracks.delete(raw.track) }, { once: true })
-    if (!inBand) return // Hold track notifications until Ed25519 peer auth completes.
+    if (!inBand) return // Hold track notifications until ML-DSA-65 peer auth completes.
     for (const listener of trackListeners) {
       try { listener(trackEvent) } catch { /* Listener failure stays isolated. */ }
     }

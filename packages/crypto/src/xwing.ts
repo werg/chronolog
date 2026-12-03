@@ -2,9 +2,8 @@ import { ml_kem768_x25519 } from '@noble/post-quantum/hybrid.js'
 import { ProtocolError, concatBytes, protocolInvariant, utf8 } from '@chronolog/protocol'
 import { hpkeBaseKeySchedule, type HpkeCiphertext } from './hpke.js'
 
-export const KEY_BOX_SUITE_X25519 = 'hpke-x25519-aes256gcm' as const
 export const KEY_BOX_SUITE_XWING = 'hpke-xwing-aes256gcm' as const
-export type KeyBoxSuite = typeof KEY_BOX_SUITE_X25519 | typeof KEY_BOX_SUITE_XWING
+export type KeyBoxSuite = typeof KEY_BOX_SUITE_XWING
 
 export const XWING_PUBLIC_KEY_BYTES = 1216
 export const XWING_SECRET_KEY_BYTES = 32

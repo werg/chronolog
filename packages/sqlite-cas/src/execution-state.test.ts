@@ -5,7 +5,7 @@ import { commitExecutionPartition, executionView } from '../../materializer/src/
 import { QuickJsSandbox, type ReducerInvocationInput } from '../../materializer/src/quickjs-sandbox.js'
 import { createSqliteCasDriver } from './driver.js'
 
-const OP = 'a'.repeat(64), AUTHOR = 'b'.repeat(64), LOG = 'c'.repeat(64)
+const OP = 'a'.repeat(64), AUTHOR = 'b'.repeat(3904), LOG = 'c'.repeat(64)
 const SQL = `
 import { openDb } from 'chronolog:sqlite';
 function read() {

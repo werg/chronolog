@@ -13,13 +13,16 @@ functions:
   hkdf/2,
   commit/1,
   aad_chain/6,
-  suite_x25519/0,
   suite_xwing/0
 
-/* Register a device with its persistent wrap key */
+/* The abstract asymmetric encryption primitive represents the sole X-Wing KEM.
+ * Pure X25519 is not an allowed suite. This model assumes X-Wing security;
+ * xwing_classical_break.pv states the independent classical-component compromise model.
+ */
+/* Register a device with its persistent X-Wing wrap key */
 rule RegisterDevice:
   [ Fr(~sk) ]
-  --[ Device($D, pk(~sk)) ]->
+  --[ Device($D, pk(~sk)), WrapSuite($D, suite_xwing) ]->
   [ !DeviceKey($D, ~sk), !DevicePub($D, pk(~sk)), Out(pk(~sk)) ]
 
 /* Compromise a device's wrap key */
@@ -73,5 +76,9 @@ lemma from_join_backward_secrecy:
   "All G k0 N #i #j #m.
     EpochKey(G, 'e0', k0) @ #i & JoinedAt(G, N, 'eJoin') @ #m & K(k0) @ #j
     ==> Ex A #c. Compromised(A) @ #c & not (A = N)"
+
+/* No recorded device may negotiate a classical-only wrap suite. */
+lemma sole_post_quantum_suite:
+  "All D suite #i. WrapSuite(D, suite) @ #i ==> suite = suite_xwing"
 
 end

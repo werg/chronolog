@@ -18,7 +18,7 @@
 - [`@chronolog/materializer`](../packages/materializer/README.md): `TopicKernel`, `QuickJsSandbox`, `WasmSandbox`, fuel and stack limits, derivations, attestations and the standard modules.
 - [`chronolog-db`](../packages/sqlite-cas/README.md): Merkle-paged SQLite + FTS5 + `sqlite-vec`, the deterministic profile, introspection functions and virtual tables.
 - [`@chronolog/authority`](../packages/authority/README.md): signed records, application descriptions, admission evidence and host attestations.
-- [`@chronolog/crypto`](../packages/crypto/README.md): Ed25519/P-256, RFC 9180 HPKE with X25519 and X-Wing, TreeKEM, the epoch AEAD suite and Shamir sharing.
+- [`@chronolog/crypto`](../packages/crypto/README.md): ML-DSA-65, external P-256 verification, RFC 9180 HPKE with mandatory X-Wing, TreeKEM, the epoch AEAD suite and Shamir sharing.
 - [`@chronolog/protocol`](../packages/protocol/README.md): genesis, operations, encrypted envelopes and canonical order.
 - [`@chronolog/canonical`](../packages/canonical/README.md): canonical CBOR and domain-separated hashing.
 - [`@chronolog/records`](../packages/records/README.md): byte stores, the content-addressed store and framed channels.
@@ -27,3 +27,5 @@
 - [`@chronolog/transport-websocket`](../packages/transport-websocket/README.md): two-lane WebSocket transport.
 - [`@chronolog/pack`](../packages/pack/README.md): reducer packer, determinism linter, tarball ingester, lockfile and registry client.
 - [`@chronolog/verify`](../packages/verify/README.md): shared deterministic verification engines (`tla-ts`, `chronolog-prop-qjs`, `fast-check`, `DstCluster`, and Lean 4 / `nanoda` proof-certificate checking).
+
+- [Post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md): hard cutover, verification and deployment boundaries.

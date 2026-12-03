@@ -2,24 +2,26 @@ import { describe, expect, it } from 'vitest'
 import { planBranchGroupRecipients } from './branch-recipients.js'
 import type { KeysTopicState } from './session-model.js'
 
-const CREATOR = '10'.repeat(32)
-const EXISTING = '20'.repeat(32)
-const NEW_READER = '30'.repeat(32)
-const REMOVED = '40'.repeat(32)
+const CREATOR = '10'.repeat(1952)
+const EXISTING = '20'.repeat(1952)
+const NEW_READER = '30'.repeat(1952)
+const REMOVED = '40'.repeat(1952)
+const SCOPE = 'd1'.repeat(32)
+const COMMITMENT = 'e1'.repeat(32)
 const FLAT_GROUP = 'a1'.repeat(32)
 const TREE_GROUP = 'b2'.repeat(32)
 const NEW_GROUP = 'c3'.repeat(32)
-const box = { suite: 'hpke-x25519-aes256gcm' as const, encapsulatedKey: '11'.repeat(32), ciphertext: '22'.repeat(48) }
+const box = { suite: 'hpke-xwing-aes256gcm' as const, encapsulatedKey: '11'.repeat(1120), ciphertext: '22'.repeat(48) }
 const sourceKeys: KeysTopicState = {
   groups: {
     [FLAT_GROUP]: { currentEpoch: 1, epochs: {
-      '0': { epoch: 0, scopeLogId: CREATOR, keyCommitment: CREATOR, boxes: { [NEW_READER.slice(0, 2)]: { [NEW_READER]: box } } },
-      '1': { epoch: 1, scopeLogId: CREATOR, keyCommitment: EXISTING, boxes: {
+      '0': { epoch: 0, scopeLogId: SCOPE, keyCommitment: COMMITMENT, boxes: { [NEW_READER.slice(0, 2)]: { [NEW_READER]: box } } },
+      '1': { epoch: 1, scopeLogId: SCOPE, keyCommitment: COMMITMENT, boxes: {
         [EXISTING.slice(0, 2)]: { [EXISTING]: box }, [REMOVED.slice(0, 2)]: { [REMOVED]: box },
       } },
     } },
     [TREE_GROUP]: { currentEpoch: 0, epochs: {
-      '0': { epoch: 0, scopeLogId: CREATOR, keyCommitment: CREATOR, boxes: {}, activeMembers: [EXISTING, REMOVED] },
+      '0': { epoch: 0, scopeLogId: SCOPE, keyCommitment: COMMITMENT, boxes: {}, activeMembers: [EXISTING, REMOVED] },
     } },
   },
 }

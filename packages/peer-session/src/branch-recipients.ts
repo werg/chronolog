@@ -1,4 +1,5 @@
 import { latestEpochHolders } from './key-groups.js'
+import { isSigningPublicKeyHex } from '@chronolog/protocol'
 import type { KeysTopicState } from './session-model.js'
 
 const HASH = /^[0-9a-f]{64}$/u
@@ -7,7 +8,7 @@ function normalizedKeys(value: unknown, code: string, allowDefault = false): str
   if (!Array.isArray(value)) throw new Error(code)
   const keys: string[] = []
   for (const key of value) {
-    if (typeof key !== 'string' || (!(allowDefault && key === 'default') && !HASH.test(key))) throw new Error(code)
+    if (typeof key !== 'string' || (allowDefault ? key !== 'default' && !HASH.test(key) : !isSigningPublicKeyHex(key))) throw new Error(code)
     keys.push(key)
   }
   return [...new Set(keys)].sort()
@@ -25,7 +26,7 @@ export function planBranchGroupRecipients(options: {
   readonly sourceKeys?: KeysTopicState
   readonly overrides?: Readonly<Record<string, readonly string[]>>
 }): Readonly<Record<string, readonly string[]>> {
-  if (options.creator !== undefined && (typeof options.creator !== 'string' || !HASH.test(options.creator))) throw new Error('BRANCH_CREATOR_INVALID')
+  if (options.creator !== undefined && !isSigningPublicKeyHex(options.creator)) throw new Error('BRANCH_CREATOR_INVALID')
   const readers = normalizedKeys(options.childReaders, 'BRANCH_READERS_INVALID')
   const readerSet = new Set(readers)
   if (options.creator !== undefined && !readerSet.has(options.creator)) throw new Error('BRANCH_CREATOR_READER_REQUIRED')

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST, decodeOperationCore, encodeOperationCore, generateEd25519KeyPair, operationIdDigest, signOperationCore, verifySignedOperation, type Ed25519KeyPair, type LogGenesis, type OperationCore, type SignedOperation, type TopicUpdate } from '@chronolog/protocol'
+import { DEFAULT_RUNTIME_MANIFEST, decodeOperationCore, encodeOperationCore, generateSigningKeyPair, operationIdDigest, signOperationCore, verifySignedOperation, type SigningKeyPair, type LogGenesis, type OperationCore, type SignedOperation, type TopicUpdate } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { TopicKernel } from './kernel.js'
 import { putReplayHistory, readReplayHistory, resolveHistoryInclusion } from './history.js'
@@ -21,8 +21,8 @@ async function fixture(privateLog = false) {
       return {ok:true,state:{values:[...state.values,tx.payload.value]},events:[{topic:'added',payload:{source:tx.importedFrom||null,actor:tx.author,time:tx.authorTimestampMs}}]};
     }
   };`), [], 'public')
-  const [owner, other, writer] = await Promise.all([generateEd25519KeyPair(), generateEd25519KeyPair(), generateEd25519KeyPair()])
-  const member = (key: Ed25519KeyPair, administrator: boolean) => ({ publicKey: bytesToHex(key.publicKeyBytes), reader: true, writer: true, administrator, publisher: administrator })
+  const [owner, other, writer] = await Promise.all([generateSigningKeyPair(), generateSigningKeyPair(), generateSigningKeyPair()])
+  const member = (key: SigningKeyPair, administrator: boolean) => ({ publicKey: bytesToHex(key.publicKeyBytes), reader: true, writer: true, administrator, publisher: administrator })
   const genesis: LogGenesis = {
     version: 1, privateLog, salt: new Uint8Array(16).fill(6),
     limits: { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1_048_576, maxUpdatesPerOp: 64, maxFuel: 1_000_000 },
@@ -45,7 +45,7 @@ async function fixture(privateLog = false) {
     return kernel
   }
   const kernel = open()
-  async function signed(options: { readonly id: string; readonly time: bigint; readonly updates?: readonly TopicUpdate[]; readonly historyRef?: string; readonly opIds?: readonly string[]; readonly key?: Ed25519KeyPair; readonly target?: Uint8Array; readonly context?: { readonly group: string; readonly epoch: number } }) {
+  async function signed(options: { readonly id: string; readonly time: bigint; readonly updates?: readonly TopicUpdate[]; readonly historyRef?: string; readonly opIds?: readonly string[]; readonly key?: SigningKeyPair; readonly target?: Uint8Array; readonly context?: { readonly group: string; readonly epoch: number } }) {
     const key = options.key ?? owner
     const core: OperationCore = {
       version: 1, logId: options.target ?? SOURCE, author: key.publicKeyBytes, authorTimestampMs: options.time,

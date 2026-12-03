@@ -38,7 +38,7 @@ describe('Phase 0 — Stateful fast-check equivalence suites', () => {
 
     const opIds = Array.from({ length: 8 }, (_, i) => hex32(`op-${String(i)}`))
     const handleIds = Array.from({ length: 8 }, (_, i) => hex32(`handle-${String(i)}`))
-    const authors = Array.from({ length: 4 }, (_, i) => hex32(`author-${String(i)}`))
+    const authors = Array.from({ length: 4 }, (_, i) => hex32(`author-${String(i)}`).repeat(61))
     const topics = ['t0', 't1', 't2', '$admission']
     const epochKeys = ['default:0', 'default:1', 'g1:0']
 
@@ -148,7 +148,7 @@ describe('Phase 0 — Stateful fast-check equivalence suites', () => {
   })
 
   it('KeyedMap reads identically across flat and 256-bucket forms regardless of insertion order', () => {
-    const pkArb = fc.integer({ min: 0, max: 63 }).map(i => hex32(`pk-${String(i)}`))
+    const pkArb = fc.integer({ min: 0, max: 63 }).map(i => hex32(`pk-${String(i)}`).repeat(61))
     const entriesArb = fc.uniqueArray(fc.tuple(pkArb, fc.integer({ min: 0, max: 1000 })), {
       selector: ([k]) => k,
       minLength: 0,

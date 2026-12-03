@@ -23,13 +23,11 @@ import {
   epochKeyCommitment,
   openEpochChainLink,
   wrapEpochChainLink,
-  KEY_BOX_SUITE_X25519,
   KEY_BOX_SUITE_XWING,
-  KEY_TREE_SUITE_X25519,
   KEY_TREE_SUITE_XWING,
   openTreeEpochFromCas,
   readKeyTreeFromCas,
-  signEd25519Sync,
+  signMLDSA65Sync,
   writeKeyTreeToCas,
   type EpochChainContext,
   type EpochChainLink,
@@ -106,11 +104,6 @@ function sealedKeySlot(logId: string, registry: string, group: string): string {
 }
 
 /** Holders (box recipients and tree leaves) of a key group's latest epoch. */
-/** The suite a flat epoch header names: X-Wing under an X-Wing floor or when every box is X-Wing. */
-function flatEpochSuite(minSuite: KeyBoxSuite, allBoxesPq: boolean): KeyBoxSuite {
-  return minSuite === KEY_BOX_SUITE_XWING || allBoxesPq ? KEY_BOX_SUITE_XWING : KEY_BOX_SUITE_X25519
-}
-
 export function latestEpochHolders(state: KeyGroupState | undefined): string[] {
   const entry = state !== undefined && state.currentEpoch >= 0 ? state.epochs[String(state.currentEpoch)] : undefined
   if (entry === undefined) return []
@@ -120,7 +113,6 @@ export function latestEpochHolders(state: KeyGroupState | undefined): string[] {
 function isTreeEpochEntry(entry: KeyGroupEpoch | undefined): boolean {
   return entry !== undefined && (
     typeof entry.treeRef === 'string' ||
-    entry.suite === KEY_TREE_SUITE_X25519 ||
     entry.suite === KEY_TREE_SUITE_XWING
   )
 }
@@ -264,9 +256,10 @@ export class KeyGroups {
   keysPolicy(group: string = DEFAULT_KEY_GROUP): EffectiveKeysPolicy {
     const state = this.keysState().groups[group]
     const raw = state?.policy
+    check(raw?.minSuite === undefined || raw.minSuite === KEY_BOX_SUITE_XWING, 'KEY_BOX_SUITE_INVALID')
     return {
       rotateOnRemove: raw?.rotateOnRemove !== false,
-      minSuite: raw?.minSuite === KEY_BOX_SUITE_XWING ? KEY_BOX_SUITE_XWING : KEY_BOX_SUITE_X25519,
+      minSuite: KEY_BOX_SUITE_XWING,
       paddingBucketBytes:
         typeof raw?.paddingBucketBytes === 'number' && Number.isSafeInteger(raw.paddingBucketBytes) && raw.paddingBucketBytes >= 0
           ? raw.paddingBucketBytes
@@ -338,7 +331,7 @@ export class KeyGroups {
   async retainedReadScope(): Promise<KeysTopicState> {
     const groups: Record<string, KeyGroupState> = {}
     const device = this.#o.device
-    const self = { wrapKey: device.wrapKey.publicKey, ...(device.pqWrapKey ? { pqWrapKey: device.pqWrapKey.publicKey } : {}) }
+    const self = { wrapKey: device.wrapKey.publicKey }
     for (const [group, state] of Object.entries(this.keysState().groups)) {
       const epochs: Record<string, KeyGroupEpoch> = structuredClone(state.epochs)
       let currentEpoch = state.currentEpoch
@@ -452,31 +445,22 @@ export class KeyGroups {
   // ---- sealing & envelopes ----
 
   async sealBoxForMember(
-    member: { readonly wrapKey?: string; readonly pqWrapKey?: string },
+    member: { readonly wrapKey?: string },
     key: Uint8Array,
     scope: string,
     epoch: number,
     requestedSuite?: KeyBoxSuite,
     minSuite: KeyBoxSuite = this.keysPolicy().minSuite,
   ): Promise<EpochKeyBox | null> {
-    const requirePq = requestedSuite === KEY_BOX_SUITE_XWING || minSuite === KEY_BOX_SUITE_XWING
-    if (requirePq) {
-      if (!member.pqWrapKey) return null
-      return hpkeSealEpochKey(member.pqWrapKey, key, scope, epoch, KEY_BOX_SUITE_XWING)
-    }
-    if (member.pqWrapKey && requestedSuite !== KEY_BOX_SUITE_X25519) {
-      return hpkeSealEpochKey(member.pqWrapKey, key, scope, epoch, KEY_BOX_SUITE_XWING)
-    }
-    if (member.wrapKey) {
-      return hpkeSealEpochKey(member.wrapKey, key, scope, epoch, KEY_BOX_SUITE_X25519)
-    }
-    return null
+    check((requestedSuite === undefined || requestedSuite === KEY_BOX_SUITE_XWING) && minSuite === KEY_BOX_SUITE_XWING, 'KEY_BOX_SUITE_INVALID')
+    check(typeof member.wrapKey === 'string' && /^[0-9a-f]{2432}$/u.test(member.wrapKey), 'XWING_WRAP_KEY_REQUIRED')
+    return hpkeSealEpochKey(member.wrapKey, key, scope, epoch)
   }
 
   /** Open an HPKE box addressed to this device. */
   openBox(box: EpochKeyBox, scope: string, epoch: number): Promise<Uint8Array> {
     const device = this.#o.device
-    return hpkeOpenEpochKey(device.wrapKey.privateKey, device.wrapKey.publicKey, box, scope, epoch, device.pqWrapKey?.secretKey)
+    return hpkeOpenEpochKey(device.wrapKey.privateKey, device.wrapKey.publicKey, box, scope, epoch)
   }
 
   async encryptOperationEnvelope(options: {
@@ -514,7 +498,7 @@ export class KeyGroups {
     // destination group's key; ordered replay decides original permissions.
     if (!policy.hideEnvelopeAuthor && bytesToHex(options.logIdBytes) === this.#o.logId) return baseEnv
     const mailboxKp = deriveEpochMailboxKeyPair(options.epochKey)
-    const mailboxTag = signEd25519Sync(mailboxKp.seed, envelopeMailboxSigningBytes(baseEnv))
+    const mailboxTag = signMLDSA65Sync(mailboxKp.seed, envelopeMailboxSigningBytes(baseEnv))
     return { ...baseEnv, mailboxTag }
   }
 
@@ -664,10 +648,6 @@ export class KeyGroups {
               keyCommitment: commitment,
               wrapPrivateKey: device.wrapKey.privateKey,
               wrapPublicKeyHex: device.wrapKey.publicKey,
-              ...(device.pqWrapKey === undefined ? {} : {
-                pqSecretKey: device.pqWrapKey.secretKey,
-                pqPublicKeyHex: device.pqWrapKey.publicKey,
-              }),
               cachedNodeSeeds: this.#keys.view(TREE_SEED_GROUP, 0),
             })
             if (opened.ok && epochKeyCommitment(opened.epochKey) === commitment) {
@@ -862,12 +842,13 @@ export class KeyGroups {
     const out: GroupMemberKeys[] = []
     for (const pk of publicKeys) {
       const m = this.#o.member(pk)
-      const rec: GroupMemberKeys | null = m !== null && (m.wrapKey !== undefined || m.pqWrapKey !== undefined)
-        ? { publicKey: pk, ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}), ...(m.pqWrapKey ? { pqWrapKey: m.pqWrapKey } : {}) }
+      const rec: GroupMemberKeys | null = m !== null && m.wrapKey !== undefined
+        ? { publicKey: pk, ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}) }
         : pk === this.#self
-          ? { publicKey: pk, wrapKey: device.wrapKey.publicKey, ...(device.pqWrapKey ? { pqWrapKey: device.pqWrapKey.publicKey } : {}) }
+          ? { publicKey: pk, wrapKey: device.wrapKey.publicKey }
           : null
-      if (rec !== null) out.push(rec)
+      check(rec !== null, 'GROUP_MEMBER_WRAP_KEY_MISSING')
+      out.push(rec)
     }
     return out
   }
@@ -895,6 +876,7 @@ export class KeyGroups {
     readonly copathBoxes?: number
     readonly update: TopicUpdate
   }> {
+    check(options.suite === undefined || options.suite === KEY_BOX_SUITE_XWING || options.suite === KEY_TREE_SUITE_XWING, 'KEY_BOX_SUITE_INVALID')
     const state = this.keysState().groups[group]
     const policy = options.create !== undefined
       ? { ...this.keysPolicy(), ...(options.create.policy ?? {}), distribution: options.create.distribution ?? 'flat' }
@@ -907,11 +889,11 @@ export class KeyGroups {
       ? this.#o.roster().members.filter(m => m.reader)
       : this.memberKeys(latestEpochHolders(state)))
     for (const m of [...base, ...(options.extraMembers ?? [])]) {
-      if ((!m.wrapKey && !m.pqWrapKey) || exclude.has(m.publicKey)) continue
+      if (exclude.has(m.publicKey)) continue
+      check(typeof m.wrapKey === 'string' && /^[0-9a-f]{2432}$/u.test(m.wrapKey), 'XWING_WRAP_KEY_REQUIRED')
       recipients.set(m.publicKey, {
         publicKey: m.publicKey,
         ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}),
-        ...(m.pqWrapKey ? { pqWrapKey: m.pqWrapKey } : {}),
       })
     }
     const autoTree = policy.autoTreeThreshold !== undefined && recipients.size >= policy.autoTreeThreshold
@@ -946,12 +928,7 @@ export class KeyGroups {
           if (readRes.ok) previousTree = readRes.payload
         }
       }
-      const requestedSuite: KeyTreeSuite | undefined =
-        options.suite === KEY_TREE_SUITE_XWING || options.suite === KEY_BOX_SUITE_XWING
-          ? KEY_TREE_SUITE_XWING
-          : options.suite === KEY_TREE_SUITE_X25519 || options.suite === KEY_BOX_SUITE_X25519
-            ? KEY_TREE_SUITE_X25519
-            : (policy.minSuite === KEY_BOX_SUITE_XWING ? KEY_TREE_SUITE_XWING : undefined)
+      const requestedSuite = KEY_TREE_SUITE_XWING
       const built = await buildTreeEpochUpdate({
         scope,
         epoch: nextEpoch,
@@ -982,19 +959,15 @@ export class KeyGroups {
     const key = options.newEpochKey ?? crypto.getRandomValues(new Uint8Array(32))
     await this.installEpochKey(nextEpoch, key, group)
     const flatRequestedSuite: KeyBoxSuite | undefined =
-      options.suite === KEY_BOX_SUITE_XWING || options.suite === KEY_BOX_SUITE_X25519 ? options.suite : undefined
+      options.suite === KEY_BOX_SUITE_XWING ? options.suite : undefined
     const boxes: Record<string, EpochKeyBox> = {}
-    let boxCount = 0
-    let allPq = true
     for (const m of recipients.values()) {
       const box = await this.sealBoxForMember(m, key, scope, nextEpoch, flatRequestedSuite, policy.minSuite)
       if (box !== null) {
         boxes[m.publicKey] = box
-        boxCount++
-        if (box.suite !== KEY_BOX_SUITE_XWING) allPq = false
       }
     }
-    const epochSuite = flatRequestedSuite ?? flatEpochSuite(policy.minSuite, boxCount > 0 && allPq)
+    const epochSuite = KEY_BOX_SUITE_XWING
     // A large recipient set moves to a public-CAS lockbox set the op names (`boxesRef`), so the
     // rotation op stays far below MAX_CONTROL_OP_BYTES for any group size.
     const inline = JSON.stringify(boxes).length <= INLINE_LOCKBOX_BYTES
@@ -1113,7 +1086,7 @@ export class KeyGroups {
     const baseOp = opFields(options)
     let sealedMembers = 0
     for (const member of roster.members) {
-      if (!member.reader || (!member.wrapKey && !member.pqWrapKey)) continue
+      if (!member.reader) continue
       if (!isAdmin && member.admittedBy !== this.#self) continue
       if (keyedMapGet(current.boxes, member.publicKey) !== undefined || current.activeMembers?.includes(member.publicKey) === true) continue
       if (fromJoin && (!isAdmin || !heldSinceBreak(member.publicKey))) continue
@@ -1201,7 +1174,7 @@ export class KeyGroups {
   // ---- selective sealing ----
 
   async sealFor(
-    recipients: readonly (string | { readonly publicKey: string; readonly wrapKey?: string; readonly pqWrapKey?: string })[],
+    recipients: readonly (string | { readonly publicKey: string; readonly wrapKey?: string })[],
     payload: JsonValue | Uint8Array,
   ): Promise<SealedRecipientBox> {
     check(recipients.length > 0, 'SEAL_RECIPIENTS_REQUIRED')
@@ -1213,7 +1186,7 @@ export class KeyGroups {
     const boxes: Record<string, EpochKeyBox> = {}
     for (const r of recipients) {
       const target = typeof r === 'string' ? this.#o.member(r) : r
-      check(target !== null && (target.wrapKey !== undefined || target.pqWrapKey !== undefined), 'SEAL_RECIPIENT_WRAP_KEY_MISSING')
+      check(target !== null && target.wrapKey !== undefined, 'SEAL_RECIPIENT_WRAP_KEY_MISSING')
       const box = await this.sealBoxForMember(target, dek, `${logId}:sealed`, 0)
       check(box !== null, 'SEAL_RECIPIENT_WRAP_KEY_MISSING')
       boxes[target.publicKey] = box
@@ -1269,17 +1242,15 @@ export class KeyGroups {
     const minSuite = this.#groupMinSuite(group, registry)
     const boxes: Record<string, EpochKeyBox> = {}
     const records = new Map(this.memberKeys(members).map(m => [m.publicKey, m]))
-    let allPq = members.length > 0
     for (const pk of members) {
       const m = records.get(pk)
       check(m !== undefined, 'GROUP_MEMBER_WRAP_KEY_MISSING')
       const box = await this.sealBoxForMember(m, key, this.#groupScope(group, registry), epoch, undefined, minSuite)
       check(box !== null, 'GROUP_MEMBER_PQ_KEY_REQUIRED')
-      if (box.suite !== KEY_BOX_SUITE_XWING) allPq = false
       boxes[pk] = box
     }
     return {
-      epoch, scopeLogId: this.#o.logId, suite: flatEpochSuite(minSuite, allPq), keyCommitment: epochKeyCommitment(key), boxes: boxes as unknown as JsonValue,
+      epoch, scopeLogId: this.#o.logId, suite: KEY_BOX_SUITE_XWING, keyCommitment: epochKeyCommitment(key), boxes: boxes as unknown as JsonValue,
       ...await this.#chainLinkField(group, registry, epoch, key, link),
     }
   }

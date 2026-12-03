@@ -44,7 +44,6 @@ export interface MemberPolicy {
 export interface PolicyMember {
   readonly publicKey: string
   readonly wrapKey?: string
-  readonly pqWrapKey?: string
   readonly label?: string
   readonly subject?: string
   readonly reader?: boolean
@@ -58,7 +57,7 @@ export interface PolicyMember {
   }
 }
 
-const SELECTOR = /^(?:owner|agents|role:(?:admin|writer|reader)|account:[A-Za-z0-9._:@+-]{1,128}|pk:[0-9a-f]{64})$/u
+const SELECTOR = /^(?:owner|agents|role:(?:admin|writer|reader)|account:[A-Za-z0-9._:@+-]{1,128}|pk:[0-9a-f]{3904})$/u
 
 export function isMemberSelector(value: unknown): value is string {
   return typeof value === 'string' && SELECTOR.test(value)
@@ -126,7 +125,7 @@ export function ownerAccountsOf(admission: unknown): string[] {
 /** Public keys a policy currently selects among `members` (readers with a wrap key), sorted. */
 export function policyHolders(policy: MemberPolicy, members: readonly PolicyMember[], ownerAccounts: readonly string[]): string[] {
   return members
-    .filter(m => m.reader !== false && (m.wrapKey !== undefined || m.pqWrapKey !== undefined) && matchesPolicy(policy, m, ownerAccounts))
+    .filter(m => m.reader !== false && m.wrapKey !== undefined && matchesPolicy(policy, m, ownerAccounts))
     .map(m => m.publicKey)
     .sort()
 }

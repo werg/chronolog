@@ -9,7 +9,7 @@ import {
   type CborMapKey,
   type CborValue,
 } from '@chronolog/canonical'
-import { canonicalJson, isDerivationClaimKind, verifyClaim, type JsonValue, type SignedClaim } from '@chronolog/protocol'
+import { canonicalJson, isDerivationClaimKind, isSigningPublicKeyHex, verifyClaim, type JsonValue, type SignedClaim } from '@chronolog/protocol'
 import {
   casRef,
   computeCasHash,
@@ -587,7 +587,7 @@ export function createCasMirrorHandler(options: CasMirrorHandlerOptions): (reque
         : []
       const buildersParam = url.searchParams.get('builders')
       const builders = buildersParam !== null && buildersParam.length > 0
-        ? buildersParam.split(',').map(s => s.trim()).filter(s => HEX32.test(s))
+        ? buildersParam.split(',').map(s => s.trim()).filter(isSigningPublicKeyHex)
         : null
       const filtered = builders !== null ? all.filter(a => builders.includes(a.signer)) : all
       const threshold = Number(url.searchParams.get('threshold') ?? '1') || 1

@@ -76,7 +76,7 @@ async function workersReady(target: WorkerReducerHost): Promise<WorkerReducerHos
 }
 afterAll(async () => { await Promise.all(hosts.map(h => h.close())) })
 
-async function member(): Promise<{ readonly identity: SigningIdentity; readonly wrap: { readonly publicKey: string; readonly privateKey: CryptoKey } }> {
+async function member(): Promise<{ readonly identity: SigningIdentity; readonly wrap: { readonly publicKey: string; readonly privateKey: Uint8Array } }> {
   const identity = await createSigningIdentity()
   const pair = await createWrapKeyPair()
   return { identity, wrap: { publicKey: pair.publicKey, privateKey: await importWrapPrivateKey(pair.privateKey) } }

@@ -73,9 +73,9 @@ describe('cold open and snapshot bootstrap', () => {
       frontierOpIds: ['02'.repeat(32)], frontierMaxTimestampMs: 7n, orderOpIds: ['03'.repeat(32)],
       outcomes: [{
         logId: 'ab'.repeat(32),
-        opId: '03'.repeat(32), author: '04'.repeat(32), operationId: 'op-1', authorTimestampMs: 9n, visibility: 'encrypted' as const,
+        opId: '03'.repeat(32), author: '04'.repeat(1952), operationId: 'op-1', authorTimestampMs: 9n, visibility: 'encrypted' as const,
         outcome: 'rejected' as const, rejectionCode: 'x', rejectionDetail: 'why', conflictRecorded: true,
-        events: [{ opId: '03'.repeat(32), eventOrdinal: 0, topic: 't', payload: { k: 1 }, author: '04'.repeat(32), operationId: 'op-1', authorTimestampMs: 9n }],
+        events: [{ opId: '03'.repeat(32), eventOrdinal: 0, topic: 't', payload: { k: 1 }, author: '04'.repeat(1952), operationId: 'op-1', authorTimestampMs: 9n }],
       }],
     }
     expect(decodeMaterializedCache(encodeMaterializedCache(cache))).toEqual(cache)
@@ -98,7 +98,7 @@ describe('cold open and snapshot bootstrap', () => {
       expect(reopened.revision().digest).toBe(digest)
       // Own-store envelopes covered by the cache are neither replayed nor re-verified.
       expect(perfCounters()['vm.reduce'] ?? 0).toBe(0)
-      expect(perfCounters()['ed25519.verify'] ?? 0).toBe(0)
+      expect(perfCounters()['mldsa65.verify'] ?? 0).toBe(0)
       expect(reopened.readEvents({ limit: 512 }).events).toHaveLength(5)
     } finally {
       await reopened.close()

@@ -84,7 +84,7 @@ describe('@chronolog/authority admission', () => {
 
   it('signs and verifies host attestations bound to a log and an expiry (chronolog/host-attestation/v2)', async () => {
     const host = await createSigningIdentity()
-    const att = await signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(64), issuedAt: 500, expiresAtMs: 1_000, accountId: 'acct-1' }, host)
+    const att = await signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(3904), issuedAt: 500, expiresAtMs: 1_000, accountId: 'acct-1' }, host)
     expect(await verifyHostAttestationV2(att, host.publicKey, { logId: LOG_ID, atMs: 999 })).toBe(true)
     const other = await createSigningIdentity()
     expect(await verifyHostAttestationV2(att, other.publicKey, { logId: LOG_ID, atMs: 999 })).toBe(false)
@@ -92,14 +92,14 @@ describe('@chronolog/authority admission', () => {
     expect(await verifyHostAttestationV2(att, host.publicKey, { logId: 'b'.repeat(64), atMs: 999 })).toBe(false)
     expect(await verifyHostAttestationV2(att, host.publicKey, { logId: LOG_ID, atMs: 1_000 })).toBe(false)
     // Unbound payloads cannot be signed at all.
-    await expect(signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(64), issuedAt: 1, expiresAtMs: 0 }, host)).rejects.toThrow('HOST_ATTESTATION_EXPIRY_INVALID')
-    await expect(signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(64), expiresAtMs: 5 } as unknown as HostAttestationPayload, host)).rejects.toThrow('HOST_ATTESTATION_ISSUED_INVALID')
-    await expect(signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(64), issuedAt: 5, expiresAtMs: 5 }, host)).rejects.toThrow('HOST_ATTESTATION_ISSUED_INVALID')
-    await expect(signHostAttestationV2({ logId: 'nope', publicKey: 'f'.repeat(64), issuedAt: 1, expiresAtMs: 5 }, host)).rejects.toThrow()
+    await expect(signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(3904), issuedAt: 1, expiresAtMs: 0 }, host)).rejects.toThrow('HOST_ATTESTATION_EXPIRY_INVALID')
+    await expect(signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(3904), expiresAtMs: 5 } as unknown as HostAttestationPayload, host)).rejects.toThrow('HOST_ATTESTATION_ISSUED_INVALID')
+    await expect(signHostAttestationV2({ logId: LOG_ID, publicKey: 'f'.repeat(3904), issuedAt: 5, expiresAtMs: 5 }, host)).rejects.toThrow('HOST_ATTESTATION_ISSUED_INVALID')
+    await expect(signHostAttestationV2({ logId: 'nope', publicKey: 'f'.repeat(3904), issuedAt: 1, expiresAtMs: 5 }, host)).rejects.toThrow()
   })
 
   it('confines a public policy decision to its scope while preserving explicit local frontier authority', async () => {
-    const control = { opId: 'b'.repeat(64), author: 'f'.repeat(64), authorTimestampMs: 1n, visibility: 'public' as const }
+    const control = { opId: 'b'.repeat(64), author: 'f'.repeat(3904), authorTimestampMs: 1n, visibility: 'public' as const }
     const privateFact = { opId: 'c'.repeat(64), author: control.author, authorTimestampMs: 2n, visibility: 'encrypted' as const }
     const request = {
       logId: LOG_ID, ops: [control, privateFact], policyOps: [control], evidence: [],

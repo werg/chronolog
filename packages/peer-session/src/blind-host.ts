@@ -1,3 +1,4 @@
+import { isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
 import {
   bytesToHex,
   decodeUtf8,
@@ -168,7 +169,7 @@ export interface ControlAdmissionSummary {
 
 function stringList(v: unknown): string[] {
   if (!Array.isArray(v)) return []
-  return [...new Set(v.filter((x): x is string => typeof x === 'string' && HEX32.test(x)))].sort()
+  return [...new Set(v.filter(isSigningPublicKeyHex))].sort()
 }
 
 /**
@@ -246,7 +247,7 @@ export interface BlindHostControlResult {
   readonly admission: AdmissionDecision
   readonly finalizedTopics: Readonly<Record<string, JsonValue>> | null
   readonly referencedCasHashes: ReadonlySet<string>
-  /** Per-key-group per-epoch Ed25519 mailbox verification keys from `$keys` (`{ default: { '0': hex }, <groupId>: {...} }`). */
+  /** Per-key-group per-epoch ML-DSA-65 mailbox verification keys from `$keys` (`{ default: { '0': hex }, <groupId>: {...} }`). */
   readonly mailboxVerifyKeys: Readonly<Record<string, Readonly<Record<string, string>>>>
   /** Public guard receipts, revisions, handles and counters, committed inside `stateRoot`. */
   readonly executionState: ExecutionState
@@ -728,7 +729,7 @@ export class BlindHostControl {
             if (epochs !== null && typeof epochs === 'object' && !Array.isArray(epochs)) {
               const epMap: Record<string, string> = {}
               for (const [ep, keyHex] of Object.entries(epochs as Record<string, unknown>)) {
-                if (typeof keyHex === 'string' && HEX32.test(keyHex)) epMap[ep] = keyHex
+                if (typeof keyHex === 'string' && isSigningPublicKeyHex(keyHex)) epMap[ep] = keyHex
               }
               cleaned[group] = epMap
             }
@@ -892,7 +893,7 @@ export async function dryRunReducerUpgrade(options: DryRunReducerUpgradeOptions)
   const ref = `cas:sha256-${rootHash}`
   const subgraph = await cas.collectSubgraph([rootHash], { allowedPartition: 'public', maxNodes: 512, maxBytes: 16 * 1024 * 1024 })
   const topicName = options.topic ?? 'dry_run'
-  const authorHex = '11'.repeat(32)
+  const authorHex = '11'.repeat(MLDSA65_PUBLIC_KEY_BYTES)
   const genesis: LogGenesis = {
     version: 1,
     privateLog: false,
@@ -937,9 +938,9 @@ export async function dryRunReducerUpgrade(options: DryRunReducerUpgradeOptions)
         idx += 1
         const opId = new Uint8Array(32)
         opId[31] = idx
-        const authorBytes = new Uint8Array(32)
+        const authorBytes = new Uint8Array(MLDSA65_PUBLIC_KEY_BYTES)
         const hex = sample.author ?? authorHex
-        for (let i = 0; i < 32; i++) authorBytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16)
+        for (let i = 0; i < MLDSA65_PUBLIC_KEY_BYTES; i++) authorBytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16)
         return {
           opId,
           verified: true,

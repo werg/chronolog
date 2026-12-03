@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hashDomainSync, type CborMapKey, type CborValue } from '@chronolog/canonical'
-import { generateEd25519KeyPair, type Ed25519KeyPair } from './primitives.js'
+import { generateSigningKeyPair, type SigningKeyPair } from './primitives.js'
 import {
   branchLogId, decodeBranchOrigin, encodeBranchOrigin, MAX_BRANCH_DEPTH,
   signBranchOrigin, verifyBranchOrigin, type BranchOrigin,
@@ -22,7 +22,7 @@ const rootGenesis = (): LogGenesis => ({
   salt: new Uint8Array(16).fill(7),
 })
 
-async function fork(parent: LogGenesis, keys: Ed25519KeyPair, value: number): Promise<LogGenesis> {
+async function fork(parent: LogGenesis, keys: SigningKeyPair, value: number): Promise<LogGenesis> {
   const effective: LogGenesis = { ...rootGenesis(), initialTopics: { ...rootGenesis().initialTopics, counter: value } }
   const origin = await signBranchOrigin({
     version: 1, parentLogId: genesisLogId(parent), author: keys.publicKeyBytes,
@@ -47,7 +47,7 @@ describe('signed Merkle branch origins', () => {
   })
 
   it('derives nested identities from every ordinary origin', async () => {
-    const keys = await generateEd25519KeyPair()
+    const keys = await generateSigningKeyPair()
     const root = rootGenesis()
     const first = await fork(root, keys, 10)
     const second = await fork(first, keys, 11)
@@ -63,7 +63,7 @@ describe('signed Merkle branch origins', () => {
   })
 
   it('binds arbitrary rewrites, including control state, to the final signed origin', async () => {
-    const keys = await generateEd25519KeyPair()
+    const keys = await generateSigningKeyPair()
     const child = await fork(rootGenesis(), keys, 10)
     const edited = { ...child, initialTopics: { ...child.initialTopics, $admission: { open: true }, counter: 999 } }
     expect(() => encodeLogGenesis(edited)).toThrow(/genesis commitment mismatch/)
@@ -75,19 +75,19 @@ describe('signed Merkle branch origins', () => {
   })
 
   it('rejects forged signatures, broken parent links, and substituted roots', async () => {
-    const keys = await generateEd25519KeyPair()
+    const keys = await generateSigningKeyPair()
     const first = await fork(rootGenesis(), keys, 10)
     const second = await fork(first, keys, 11)
     const origin = first.branch!.origins[0]!
-    expect(() => verifyBranchOrigin({ ...origin, signature: new Uint8Array(64) })).toThrow(/signature verification failed/)
+    expect(() => verifyBranchOrigin({ ...origin, signature: new Uint8Array(3309) })).toThrow(/signature verification failed/)
     expect(() => genesisLogId({ ...first, branch: { ...first.branch!, rootLogId: hash(9) } })).toThrow(/parent identity mismatch/)
     expect(() => encodeLogGenesis({ ...second, branch: { ...second.branch!, origins: second.branch!.origins.slice(1) } })).toThrow(/parent identity mismatch/)
-    const wrongKeys = await generateEd25519KeyPair()
+    const wrongKeys = await generateSigningKeyPair()
     await expect(signBranchOrigin(verifyBranchOrigin(origin).core, wrongKeys.privateKey)).rejects.toThrow(/signature verification failed/)
   })
 
   it('validates branch origin bounds and canonical schema', async () => {
-    const keys = await generateEd25519KeyPair()
+    const keys = await generateSigningKeyPair()
     const child = await fork(rootGenesis(), keys, 10)
     const signed = child.branch!.origins[0]!
     const origin = verifyBranchOrigin(signed).core
@@ -120,7 +120,7 @@ describe('signed Merkle branch origins', () => {
   })
 })
 
-function operation(keys: Ed25519KeyPair, target = 1): OperationCore {
+function operation(keys: SigningKeyPair, target = 1): OperationCore {
   return {
     version: 1, logId: hash(target), author: keys.publicKeyBytes, operationId: 'edit', authorTimestampMs: 100n,
     nonce: new Uint8Array(16).fill(2), visibility: 'public',
@@ -130,8 +130,8 @@ function operation(keys: Ed25519KeyPair, target = 1): OperationCore {
 
 describe('signed import provenance', () => {
   it('keeps source author, target, timestamp and signature while admitting a new destination operation', async () => {
-    const sourceKeys = await generateEd25519KeyPair()
-    const importingKeys = await generateEd25519KeyPair()
+    const sourceKeys = await generateSigningKeyPair()
+    const importingKeys = await generateSigningKeyPair()
     const original = operation(sourceKeys)
     const source = await signOperationCore(original, sourceKeys.privateKey)
     const imported: OperationCore = { ...original, logId: hash(2), author: importingKeys.publicKeyBytes, authorTimestampMs: 200n, operationId: 'pick-edit', importedFrom: source }
@@ -145,17 +145,17 @@ describe('signed import provenance', () => {
   })
 
   it('rejects forged source signatures even when the importer signed correctly', async () => {
-    const keys = await generateEd25519KeyPair()
+    const keys = await generateSigningKeyPair()
     const original = operation(keys)
     const source = await signOperationCore(original, keys.privateKey)
-    const imported = { ...original, logId: hash(2), importedFrom: { ...source, signature: new Uint8Array(64) } }
+    const imported = { ...original, logId: hash(2), importedFrom: { ...source, signature: new Uint8Array(3309) } }
     const signed = await signOperationCore(imported, keys.privateKey)
     await expect(verifySignedOperation(signed)).rejects.toThrow(/Imported operation signature verification failed/)
     expect(() => verifyImportedOperation(imported)).toThrow(/Imported operation signature verification failed/)
   })
 
   it('forbids dropping, changing or reordering source updates and changing source visibility', async () => {
-    const keys = await generateEd25519KeyPair()
+    const keys = await generateSigningKeyPair()
     const original = operation(keys)
     const source = await signOperationCore(original, keys.privateKey)
     const imported = { ...original, logId: hash(2), importedFrom: source }
@@ -166,7 +166,7 @@ describe('signed import provenance', () => {
   })
 
   it('rejects nested imports before following their embedded source', async () => {
-    const keys = await generateEd25519KeyPair()
+    const keys = await generateSigningKeyPair()
     const original = operation(keys)
     const source = await signOperationCore(original, keys.privateKey)
     const once = await signOperationCore({ ...original, logId: hash(2), importedFrom: source }, keys.privateKey)

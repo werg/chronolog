@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import {
-  effectiveGenesisHash, generateEd25519KeyPair, genesisLogId,
+  effectiveGenesisHash, generateSigningKeyPair, genesisLogId,
   operationIdDigest, signBranchOrigin, type LogGenesis, type OperationCore,
 } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -12,7 +12,7 @@ import { QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
 
 it('pins immutable private origin data and source history after registry edits and cache compaction', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const keys = await generateEd25519KeyPair()
+  const keys = await generateSigningKeyPair()
   const reducer = await cas.put(utf8('export default { reduce(_state, tx) { return { ok: true, state: tx.payload }; } };'), [], 'public')
   const privatePayload = await cas.put(utf8('private source attachment'), [], 'private')
   const encryptedBootstrap = await cas.put(utf8('encrypted immutable origin payload'), [], 'public')

@@ -50,7 +50,7 @@
  *   a payload whose `logId` must equal `ctx.logId` and whose `expiresAtMs` must exceed the admitting
  *   operation's `authorTimestampMs`, and its `issuedAt` must satisfy
  *   `issuedAt - HOST_ATTESTATION_SKEW_MS <= authorTimestampMs <= issuedAt + HOST_ATTESTATION_MAX_AGE_MS`
- *   (`@chronolog/protocol`; 2 min and 1 h); attested `wrapKey` / `pqWrapKey` must match the member record.
+ *   (`@chronolog/protocol`; 2 min and 1 h); attested `wrapKey` must match the member record.
  * - Host passes: a host-attestation/v2 record with `grant: 'pass'`, `capabilities` and
  *   `expiresAtMs`, carried in `OperationCore.attestation` (`tx.attestation`), lets its `publicKey`
  *   act as a writer without becoming a member, when the policy's `passes`
@@ -77,10 +77,11 @@ import { REDUCERS_STATE_JS } from './reducers-state.js'
 import { LOG_TARGET_POLICY_JS } from './log-targets.js'
 
 export const STD_ADMISSION_SOURCE = `
-import { verifyEd25519, canonicalJson, sha256 } from 'chronolog:crypto';
+import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
 
+const HEX_PUBLIC_KEY = /^[0-9a-f]{3904}$/;
 const HEX32 = /^[0-9a-f]{64}$/;
-const HEX64 = /^[0-9a-f]{128}$/;
+const HEX_SIGNATURE = /^[0-9a-f]{6618}$/;
 const HEX_XWING = /^[0-9a-f]{2432}$/;
 const HOST_ATTESTATION_DOMAIN = 'chronolog/host-attestation/v2';
 const HOST_PASS_CAPABILITIES = ${JSON.stringify(HOST_PASS_CAPABILITIES)};
@@ -175,7 +176,7 @@ function memberList(map) {
 function membersMap(raw) {
   if (Array.isArray(raw)) {
     const byKey = new Map();
-    for (const m of raw) if (m && typeof m === 'object' && HEX32.test(m.publicKey || '')) byKey.set(m.publicKey, m);
+    for (const m of raw) if (m && typeof m === 'object' && HEX_PUBLIC_KEY.test(m.publicKey || '')) byKey.set(m.publicKey, m);
     return kmFrom([...byKey.entries()]);
   }
   return isPlainMap(raw) ? raw : {};
@@ -190,7 +191,7 @@ function attestedRecord(raw, publicKey) {
   const att = raw.attestation;
   if (typeof raw.accountId !== 'string' || raw.accountId.length < 1 || raw.accountId.length > 256) return null;
   if (typeof raw.subject !== 'string' || raw.subject.length < 1 || raw.subject.length > 64) return null;
-  if (!att || typeof att !== 'object' || !HEX64.test(att.signature || '') || !att.payload || typeof att.payload !== 'object' || Array.isArray(att.payload)) return null;
+  if (!att || typeof att !== 'object' || !HEX_SIGNATURE.test(att.signature || '') || !att.payload || typeof att.payload !== 'object' || Array.isArray(att.payload)) return null;
   if (att.payload.publicKey !== publicKey || att.payload.accountId !== raw.accountId) return null;
   return { accountId: raw.accountId, subject: raw.subject, attestation: { payload: att.payload, signature: att.signature } };
 }
@@ -209,9 +210,8 @@ function attestedFrom(attestation, publicKey) {
  * attestation records one.
  */
 function normalizeMember(m, keepAttested) {
-  if (!m || typeof m !== 'object' || !HEX32.test(m.publicKey || '') ||
-      (m.wrapKey !== undefined && m.wrapKey !== null && !HEX32.test(m.wrapKey)) ||
-      (m.pqWrapKey !== undefined && m.pqWrapKey !== null && !HEX_XWING.test(m.pqWrapKey))) {
+  if (!m || typeof m !== 'object' || !HEX_PUBLIC_KEY.test(m.publicKey || '') ||
+      (m.wrapKey !== undefined && m.wrapKey !== null && !HEX_XWING.test(m.wrapKey))) {
     throw new Error('INVALID_MEMBER');
   }
   const scopes = Array.isArray(m.scopes)
@@ -223,12 +223,11 @@ function normalizeMember(m, keepAttested) {
   return {
     publicKey: m.publicKey,
     ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}),
-    ...(m.pqWrapKey ? { pqWrapKey: m.pqWrapKey } : {}),
     ...(typeof m.label === 'string' && m.label.length > 0 ? { label: m.label } : {}),
     ...(typeof m.subject === 'string' && m.subject.length > 0 ? { subject: m.subject } : {}),
     ...(scopes && scopes.length > 0 ? { scopes } : {}),
     ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
-    ...(typeof m.admittedBy === 'string' && HEX32.test(m.admittedBy) ? { admittedBy: m.admittedBy } : {}),
+    ...(typeof m.admittedBy === 'string' && HEX_PUBLIC_KEY.test(m.admittedBy) ? { admittedBy: m.admittedBy } : {}),
     ...(keepAttested === true && attestedRecord(m.attested, m.publicKey) ? { attested: attestedRecord(m.attested, m.publicKey) } : {}),
     reader: Boolean(m.reader),
     writer: Boolean(m.writer),
@@ -300,16 +299,16 @@ function normalizeSchedule(raw) {
 function validHistoryPolicy(policy) {
   if (!policy || typeof policy !== 'object') return false;
   if (policy.kind === 'open') return true;
-  if (policy.kind === 'signed-frontier') return typeof policy.signer === 'string' && HEX32.test(policy.signer);
+  if (policy.kind === 'signed-frontier') return typeof policy.signer === 'string' && HEX_PUBLIC_KEY.test(policy.signer);
   if (policy.kind === 'threshold-quorum') {
     const threshold = Number(policy.threshold);
     if (!Number.isFinite(threshold) || threshold < 1) return false;
     if (Array.isArray(policy.validators)) {
-      return policy.validators.length > 0 && policy.validators.every(v => typeof v === 'string' && HEX32.test(v)) && threshold <= policy.validators.length;
+      return policy.validators.length > 0 && policy.validators.every(v => typeof v === 'string' && HEX_PUBLIC_KEY.test(v)) && threshold <= policy.validators.length;
     }
     if (policy.validators && typeof policy.validators === 'object') {
       const entries = Object.entries(policy.validators);
-      return entries.length > 0 && entries.every(([k, w]) => HEX32.test(k) && typeof w === 'number' && Number.isFinite(w) && w > 0);
+      return entries.length > 0 && entries.every(([k, w]) => HEX_PUBLIC_KEY.test(k) && typeof w === 'number' && Number.isFinite(w) && w > 0);
     }
     return false;
   }
@@ -321,11 +320,11 @@ function validHistoryPolicy(policy) {
   }
   if (policy.kind === 'optimistic-challenge') {
     return Array.isArray(policy.proposers) && policy.proposers.length > 0 &&
-      policy.proposers.every(v => typeof v === 'string' && HEX32.test(v)) &&
+      policy.proposers.every(v => typeof v === 'string' && HEX_PUBLIC_KEY.test(v)) &&
       Number.isFinite(Number(policy.challengeWindowMs)) && Number(policy.challengeWindowMs) >= 0;
   }
   if (policy.kind === 'merkle-anchor') {
-    const hasSigners = Array.isArray(policy.anchorSigners) && policy.anchorSigners.every(v => typeof v === 'string' && HEX32.test(v));
+    const hasSigners = Array.isArray(policy.anchorSigners) && policy.anchorSigners.every(v => typeof v === 'string' && HEX_PUBLIC_KEY.test(v));
     const hasRoots = Array.isArray(policy.trustedRoots) && policy.trustedRoots.every(v => typeof v === 'string' && HEX32.test(v));
     return hasSigners || hasRoots;
   }
@@ -357,10 +356,10 @@ function canonicalCheckpointMessage(payload) {
 
 function verifyCheckpointSig(entry, payload) {
   if (!entry || typeof entry !== 'object') return false;
-  if (typeof entry.signer !== 'string' || !HEX32.test(entry.signer)) return false;
-  if (typeof entry.signature !== 'string' || !HEX64.test(entry.signature)) return false;
+  if (typeof entry.signer !== 'string' || !HEX_PUBLIC_KEY.test(entry.signer)) return false;
+  if (typeof entry.signature !== 'string' || !HEX_SIGNATURE.test(entry.signature)) return false;
   const message = canonicalCheckpointMessage(payload);
-  return message !== null && verifyEd25519(entry.signer, message, entry.signature);
+  return message !== null && verifyMLDSA65(entry.signer, message, entry.signature);
 }
 
 function verifyEvidenceForRule(rule, ev, membersOf) {
@@ -427,14 +426,14 @@ function verifyEvidenceForRule(rule, ev, membersOf) {
     }
     const challenges = Array.isArray(data.challenges) ? data.challenges : [];
     for (const ch of challenges) {
-      if (!ch || !challengers.includes(ch.signer) || !HEX64.test(ch.signature || '')) continue;
+      if (!ch || !challengers.includes(ch.signer) || !HEX_SIGNATURE.test(ch.signature || '')) continue;
       const chMsg = canonicalJson(['chronolog/admission-challenge/v1', {
         logId: payload.logId,
         scopeId: payload.scopeId || null,
         closedThroughMs: payload.closedThroughMs,
         reason: ch.reason || 'fraud',
       }]);
-      if (verifyEd25519(ch.signer, chMsg, ch.signature)) {
+      if (verifyMLDSA65(ch.signer, chMsg, ch.signature)) {
         return { ok: false, signers: [] };
       }
     }
@@ -457,9 +456,9 @@ function verifyEvidenceForRule(rule, ev, membersOf) {
     if (trustedRoots.includes(root)) return { ok: true, signers: [] };
     const signers = Array.isArray(rule.anchorSigners) ? rule.anchorSigners : [];
     const anchorSig = data.anchorSignature;
-    if (anchorSig && signers.includes(anchorSig.signer) && HEX64.test(anchorSig.signature || '')) {
+    if (anchorSig && signers.includes(anchorSig.signer) && HEX_SIGNATURE.test(anchorSig.signature || '')) {
       const msg = canonicalJson(['chronolog/merkle-anchor/v1', root]);
-      if (verifyEd25519(anchorSig.signer, msg, anchorSig.signature)) {
+      if (verifyMLDSA65(anchorSig.signer, msg, anchorSig.signature)) {
         return { ok: true, signers: [anchorSig.signer] };
       }
     }
@@ -794,7 +793,7 @@ function applyCommonAdminControlActions(cur, input, tx, mode) {
   // The host attestation key and the pass policy live in the attested policy object
   // (\`$admission.admission\`) on every preset; each is a last-writer-wins register.
   if (input.action === 'pinHostKey') {
-    if (typeof input.hostKey !== 'string' || !HEX32.test(input.hostKey)) return { ok: false, code: 'invalid_host_key' };
+    if (typeof input.hostKey !== 'string' || !HEX_PUBLIC_KEY.test(input.hostKey)) return { ok: false, code: 'invalid_host_key' };
     return setPolicyField(cur, 'hostKey', input.hostKey, { hostKey: input.hostKey }, mode);
   }
 
@@ -842,8 +841,8 @@ function passGrants(cur, att, capability, actor, atMs, ctx, memo) {
   const adm = cur.admission;
   if (!adm || typeof adm !== 'object' || Array.isArray(adm) || isParanoid(adm)) return false;
   const passes = normalizePasses(adm.passes);
-  if (!passes || !HEX32.test(adm.hostKey || '')) return false;
-  if (!att || typeof att !== 'object' || !HEX64.test(att.signature || '') || !ctx || typeof ctx.logId !== 'string') return false;
+  if (!passes || !HEX_PUBLIC_KEY.test(adm.hostKey || '')) return false;
+  if (!att || typeof att !== 'object' || !HEX_SIGNATURE.test(att.signature || '') || !ctx || typeof ctx.logId !== 'string') return false;
   const p = att.payload;
   if (!p || typeof p !== 'object' || Array.isArray(p) || p.grant !== 'pass') return false;
   if (p.logId !== ctx.logId || p.publicKey !== actor) return false;
@@ -856,7 +855,7 @@ function passGrants(cur, att, capability, actor, atMs, ctx, memo) {
   if (passes.minIssuedAtMs !== undefined && p.issuedAt < passes.minIssuedAtMs) return false;
   if (t < p.issuedAt - ${HOST_ATTESTATION_SKEW_MS} || t > p.issuedAt + passes.maxAgeMs) return false;
   if (memo && memo.att === att && memo.hostKey === adm.hostKey) return memo.ok;
-  const ok = verifyEd25519(adm.hostKey, hostAttestationMessage(p), att.signature);
+  const ok = verifyMLDSA65(adm.hostKey, hostAttestationMessage(p), att.signature);
   if (memo) { memo.att = att; memo.hostKey = adm.hostKey; memo.ok = ok; }
   return ok;
 }
@@ -936,7 +935,7 @@ function defaultAuthorizeOp(canFn, state, tx) {
 
 // ---- signal rules -------------------------------------------------------------------------
 // A rule is { topicPattern, effect: 'allow' | 'deny', authors: matcher[], maxTtlMs?, allowRelay? }.
-// topicPattern: an exact topic, '*', or a 'prefix*' glob. A matcher is '*' (anyone), a 64-hex
+// topicPattern: an exact topic, '*', or a 'prefix*' glob. A matcher is '*' (anyone), an ML-DSA-65 public key
 // public key (one subject), a capability of the shared grammar, or an array of those (all must
 // hold). Rules are evaluated in order; the first rule whose topic AND authors match decides, and
 // a signal no rule matches is denied.
@@ -946,7 +945,7 @@ const DEFAULT_SIGNAL_RULES = [{ topicPattern: '*', effect: 'allow', authors: ['r
 
 function validSignalTerm(term) {
   if (typeof term !== 'string') return false;
-  if (HEX32.test(term)) return true;
+  if (HEX_PUBLIC_KEY.test(term)) return true;
   const parsed = parseCapability(term);
   return parsed !== null && (parsed.capability === 'scope' || SIGNAL_CAPABILITIES.has(parsed.capability));
 }
@@ -997,8 +996,8 @@ function signalRulesOf(state) {
 
 /** The rules whose authors match \`author\`, in order, for first-match topic evaluation by the verifier. */
 function resolveSignalRules(rules, author, can) {
-  if (typeof author !== 'string' || !HEX32.test(author)) return [];
-  const term = t => (HEX32.test(t) ? t === author : can(t, author));
+  if (typeof author !== 'string' || !HEX_PUBLIC_KEY.test(author)) return [];
+  const term = t => (HEX_PUBLIC_KEY.test(t) ? t === author : can(t, author));
   const matches = m => m === '*' || (Array.isArray(m) ? m.every(term) : term(m));
   return rules
     .filter(r => r.authors.some(matches))
@@ -1167,7 +1166,7 @@ function countInviteUse(admission, attPayload) {
  */
 function verifyHostAttestation(cur, att, member, tx, ctx) {
   const hostKey = cur.admission && cur.admission.hostKey;
-  if (!hostKey || !HEX32.test(hostKey) || !att || typeof att !== 'object' || !HEX64.test(att.signature || '')) {
+  if (!hostKey || !HEX_PUBLIC_KEY.test(hostKey) || !att || typeof att !== 'object' || !HEX_SIGNATURE.test(att.signature || '')) {
     return { ok: false, code: 'attestation_invalid' };
   }
   const p = att.payload;
@@ -1188,14 +1187,11 @@ function verifyHostAttestation(cur, att, member, tx, ctx) {
   }
   if (atMs < p.issuedAt - ${HOST_ATTESTATION_SKEW_MS}) return { ok: false, code: 'attestation_not_yet_valid' };
   if (atMs > p.issuedAt + ${HOST_ATTESTATION_MAX_AGE_MS}) return { ok: false, code: 'attestation_stale' };
-  if (!verifyEd25519(hostKey, hostAttestationMessage(p), att.signature)) {
+  if (!verifyMLDSA65(hostKey, hostAttestationMessage(p), att.signature)) {
     return { ok: false, code: 'attestation_signature_invalid' };
   }
   if (!member || p.publicKey !== member.publicKey) return { ok: false, code: 'attestation_subject_mismatch' };
   if (p.wrapKey !== undefined && p.wrapKey !== null && p.wrapKey !== member.wrapKey) {
-    return { ok: false, code: 'attestation_wrap_key_mismatch' };
-  }
-  if (p.pqWrapKey !== undefined && p.pqWrapKey !== null && p.pqWrapKey !== member.pqWrapKey) {
     return { ok: false, code: 'attestation_wrap_key_mismatch' };
   }
   if (p.groups !== undefined && !attestedGroupsValid(p.groups)) return { ok: false, code: 'attestation_groups_invalid' };
@@ -1250,9 +1246,7 @@ function checkReaderLoss(ctx, before, after, pk) {
 }
 
 function validWrapKeyInput(input) {
-  if (input.wrapKey !== undefined && input.wrapKey !== null && !HEX32.test(input.wrapKey)) return { ok: false, code: 'invalid_wrap_key' };
-  if (input.pqWrapKey !== undefined && input.pqWrapKey !== null && !HEX_XWING.test(input.pqWrapKey)) return { ok: false, code: 'invalid_pq_wrap_key' };
-  if (input.wrapKey === undefined && input.pqWrapKey === undefined) return { ok: false, code: 'invalid_wrap_key' };
+  if (typeof input.wrapKey !== 'string' || !HEX_XWING.test(input.wrapKey)) return { ok: false, code: 'invalid_wrap_key' };
   return null;
 }
 
@@ -1343,7 +1337,6 @@ export function defineAdmission(model) {
         if (invalid) return invalid;
         const keys = {
           ...(input.wrapKey !== undefined ? { wrapKey: input.wrapKey } : {}),
-          ...(input.pqWrapKey !== undefined ? { pqWrapKey: input.pqWrapKey } : {}),
         };
         const next = model.setWrapKeys(cur, tx.author, keys, atMs);
         if (!next) return { ok: false, code: 'member_required' };
@@ -1470,8 +1463,8 @@ function ownerDevice(cur, actor, ctx) {
   if ((typeof p.subject === 'string' && p.subject.length > 0 ? p.subject : 'device') !== 'device') return false;
   if (typeof ctx.logId !== 'string' || p.logId !== ctx.logId) return false;
   const hostKey = adm.hostKey;
-  if (!hostKey || !HEX32.test(hostKey)) return false;
-  return verifyEd25519(hostKey, hostAttestationMessage(p), rec.attestation.signature);
+  if (!hostKey || !HEX_PUBLIC_KEY.test(hostKey)) return false;
+  return verifyMLDSA65(hostKey, hostAttestationMessage(p), rec.attestation.signature);
 }
 
 /** Last-writer-wins (canonical order) update of one single-valued attested policy field. */
@@ -1581,12 +1574,8 @@ export const attestedAdmission = defineAdmission({
       if (!guardians || !Array.isArray(guardians.members) || guardians.members.length === 0) {
         return { ok: false, code: 'guardians_not_configured' };
       }
-      if (!HEX32.test(input.newPublicKey || '')) return { ok: false, code: 'invalid_recovery_key' };
-      const hasX25519 = typeof input.newWrapKey === 'string' && HEX32.test(input.newWrapKey);
-      const hasPq = typeof input.newPqWrapKey === 'string' && HEX_XWING.test(input.newPqWrapKey);
-      if (!hasX25519 && !hasPq) return { ok: false, code: 'invalid_recovery_key' };
-      if (input.newWrapKey !== undefined && input.newWrapKey !== null && !hasX25519) return { ok: false, code: 'invalid_recovery_key' };
-      if (input.newPqWrapKey !== undefined && input.newPqWrapKey !== null && !hasPq) return { ok: false, code: 'invalid_recovery_key' };
+      if (!HEX_PUBLIC_KEY.test(input.newPublicKey || '')) return { ok: false, code: 'invalid_recovery_key' };
+      if (typeof input.newWrapKey !== 'string' || !HEX_XWING.test(input.newWrapKey)) return { ok: false, code: 'invalid_recovery_key' };
       if (tx.author !== input.newPublicKey && !authorIsAdmin) return { ok: false, code: 'recovery_author_mismatch' };
       const requestId = typeof input.requestId === 'string' && input.requestId.length > 0 && input.requestId.length <= 128 ? input.requestId : tx.opId;
       const requests = { ...(cur.recoveryRequests || {}) };
@@ -1600,8 +1589,7 @@ export const attestedAdmission = defineAdmission({
       requests[requestId] = {
         requestId,
         newPublicKey: input.newPublicKey,
-        ...(hasX25519 ? { newWrapKey: input.newWrapKey } : {}),
-        ...(hasPq ? { newPqWrapKey: input.newPqWrapKey } : {}),
+        newWrapKey: input.newWrapKey,
         label: typeof input.label === 'string' ? input.label.slice(0, 80) : 'Recovered device',
         verificationCode: typeof input.verificationCode === 'string' ? input.verificationCode.slice(0, 32) : '',
         approvals: [],
@@ -1635,7 +1623,6 @@ export const attestedAdmission = defineAdmission({
         members = putMember(cur.members, normalizeMember({
           publicKey: req.newPublicKey,
           ...(req.newWrapKey ? { wrapKey: req.newWrapKey } : {}),
-          ...(req.newPqWrapKey ? { pqWrapKey: req.newPqWrapKey } : {}),
           label: req.label,
           admittedBy: tx.author,
           reader: true,
@@ -1668,14 +1655,11 @@ export const attestedAdmission = defineAdmission({
       const cleaned = [];
       const seen = new Set();
       for (const item of g.members) {
-        const hasX = typeof item?.wrapKey === 'string' && HEX32.test(item.wrapKey);
-        const hasP = typeof item?.pqWrapKey === 'string' && HEX_XWING.test(item.pqWrapKey);
+        const hasWrap = typeof item?.wrapKey === 'string' && HEX_XWING.test(item.wrapKey);
         if (
           !item ||
-          !HEX32.test(item.publicKey || '') ||
-          (!hasX && !hasP) ||
-          (item.wrapKey !== undefined && item.wrapKey !== null && !hasX) ||
-          (item.pqWrapKey !== undefined && item.pqWrapKey !== null && !hasP) ||
+          !HEX_PUBLIC_KEY.test(item.publicKey || '') ||
+          !hasWrap ||
           seen.has(item.publicKey)
         ) {
           return { ok: false, code: 'invalid_guardian' };
@@ -1683,8 +1667,7 @@ export const attestedAdmission = defineAdmission({
         seen.add(item.publicKey);
         cleaned.push({
           publicKey: item.publicKey,
-          ...(hasX ? { wrapKey: item.wrapKey } : {}),
-          ...(hasP ? { pqWrapKey: item.pqWrapKey } : {}),
+          wrapKey: item.wrapKey,
           ...(typeof item.label === 'string' && item.label.length > 0 ? { label: item.label.slice(0, 80) } : {}),
         });
       }
@@ -1701,7 +1684,7 @@ export const attestedAdmission = defineAdmission({
     }
 
     if (input.action === 'removeMember') {
-      if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
+      if (!HEX_PUBLIC_KEY.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
       const members = kmDelete(cur.members, input.publicKey);
       if (!kmSome(members, m => m.administrator)) return { ok: false, code: 'last_admin_required' };
       const lost = checkReaderLoss(ctx, memberIn(cur.members, input.publicKey), null, input.publicKey);
@@ -1799,20 +1782,20 @@ export const attestedAdmission = defineAdmission({
 // ---------------------------------------------------------------------------------------------
 
 function keySetHas(set, pk) {
-  if (!HEX32.test(pk || '')) return false;
+  if (!HEX_PUBLIC_KEY.test(pk || '')) return false;
   if (Array.isArray(set)) return set.includes(pk);
   return kmGet(set, pk) === true;
 }
 
 function keySetKeys(set) {
-  if (Array.isArray(set)) return sortedKeys(set.filter(k => HEX32.test(k || '')));
+  if (Array.isArray(set)) return sortedKeys(set.filter(k => HEX_PUBLIC_KEY.test(k || '')));
   return kmKeys(set).filter(k => kmGet(set, k) === true);
 }
 
 function keySetToMap(set) {
   if (Array.isArray(set)) {
     let out = {};
-    for (const k of set) if (HEX32.test(k || '')) out = kmPut(out, k, true);
+    for (const k of set) if (HEX_PUBLIC_KEY.test(k || '')) out = kmPut(out, k, true);
     return out;
   }
   return set && typeof set === 'object' ? set : {};
@@ -1821,13 +1804,13 @@ function keySetToMap(set) {
 function normalizeOpen(state) {
   const s = state && typeof state === 'object' ? state : {};
   return {
-    admins: Array.isArray(s.admins) ? sortedKeys(s.admins.filter(k => HEX32.test(k || ''))) : [],
-    ...(Array.isArray(s.moderators) && s.moderators.length > 0 ? { moderators: sortedKeys(s.moderators.filter(k => HEX32.test(k || ''))) } : {}),
+    admins: Array.isArray(s.admins) ? sortedKeys(s.admins.filter(k => HEX_PUBLIC_KEY.test(k || ''))) : [],
+    ...(Array.isArray(s.moderators) && s.moderators.length > 0 ? { moderators: sortedKeys(s.moderators.filter(k => HEX_PUBLIC_KEY.test(k || ''))) } : {}),
     members: membersMap(s.members),
     openRead: s.openRead !== false,
     openWrite: s.openWrite !== false,
-    blockedAuthors: Array.isArray(s.blockedAuthors) ? sortedKeys(s.blockedAuthors.filter(k => HEX32.test(k || ''))) : keySetToMap(s.blockedAuthors),
-    vouchedAuthors: Array.isArray(s.vouchedAuthors) ? sortedKeys(s.vouchedAuthors.filter(k => HEX32.test(k || ''))) : keySetToMap(s.vouchedAuthors),
+    blockedAuthors: Array.isArray(s.blockedAuthors) ? sortedKeys(s.blockedAuthors.filter(k => HEX_PUBLIC_KEY.test(k || ''))) : keySetToMap(s.blockedAuthors),
+    vouchedAuthors: Array.isArray(s.vouchedAuthors) ? sortedKeys(s.vouchedAuthors.filter(k => HEX_PUBLIC_KEY.test(k || ''))) : keySetToMap(s.vouchedAuthors),
     antiSpam: s.antiSpam && typeof s.antiSpam === 'object' ? s.antiSpam : null,
     admission: s.admission ?? null,
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
@@ -1844,7 +1827,6 @@ function openMember(cur, pk) {
   return {
     publicKey: pk,
     ...(existing && existing.wrapKey ? { wrapKey: existing.wrapKey } : {}),
-    ...(existing && existing.pqWrapKey ? { pqWrapKey: existing.pqWrapKey } : {}),
     ...(existing && existing.admittedBy ? { admittedBy: existing.admittedBy } : {}),
     reader: true,
     writer: true,
@@ -1864,7 +1846,7 @@ export const openAdmission = defineAdmission({
   member: openMember,
   members: openMembers,
   can(cur, member, capability, actor, opts) {
-    if (!HEX32.test(actor || '')) return false;
+    if (!HEX_PUBLIC_KEY.test(actor || '')) return false;
     const admin = cur.admins.includes(actor);
     const moderator = Array.isArray(cur.moderators) && cur.moderators.includes(actor);
     const blocked = keySetHas(cur.blockedAuthors, actor);
@@ -1924,14 +1906,14 @@ export const openAdmission = defineAdmission({
     if (input.action === 'vouchAuthor') {
       const canVouch = env.can('administrator', tx.author) || env.can('scope:moderate', tx.author) || keySetHas(cur.vouchedAuthors, tx.author);
       if (!canVouch) return { ok: false, code: 'vouch_permission_required' };
-      if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
+      if (!HEX_PUBLIC_KEY.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
       if (keySetHas(cur.blockedAuthors, input.publicKey)) return { ok: false, code: 'author_blocked' };
       const vouchedAuthors = kmPut(keySetToMap(cur.vouchedAuthors), input.publicKey, true);
       return { ok: true, state: { ...cur, vouchedAuthors }, events: [{ topic: '$admission.author_vouched', payload: { publicKey: input.publicKey, by: tx.author } }] };
     }
     if (input.action === 'blockAuthor') {
       if (!env.can('administrator', tx.author) && !env.can('scope:moderate', tx.author)) return { ok: false, code: 'moderator_required' };
-      if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
+      if (!HEX_PUBLIC_KEY.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
       if (cur.admins.includes(input.publicKey)) return { ok: false, code: 'cannot_block_admin' };
       const blockedAuthors = kmPut(keySetToMap(cur.blockedAuthors), input.publicKey, true);
       return {
@@ -1942,7 +1924,7 @@ export const openAdmission = defineAdmission({
     }
     if (input.action === 'unblockAuthor') {
       if (!env.can('administrator', tx.author) && !env.can('scope:moderate', tx.author)) return { ok: false, code: 'moderator_required' };
-      if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
+      if (!HEX_PUBLIC_KEY.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
       const blockedAuthors = kmDelete(keySetToMap(cur.blockedAuthors), input.publicKey);
       return { ok: true, state: { ...cur, blockedAuthors }, events: [{ topic: '$admission.author_unblocked', payload: { publicKey: input.publicKey } }] };
     }
@@ -1967,7 +1949,7 @@ export const openAdmission = defineAdmission({
     }
 
     if (input.action === 'setModerator') {
-      if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
+      if (!HEX_PUBLIC_KEY.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
       const existing = Array.isArray(cur.moderators) ? cur.moderators : [];
       const moderators = input.enabled === false ? existing.filter(k => k !== input.publicKey) : sortedKeys(existing.concat([input.publicKey]));
       const next = { ...cur };
@@ -1977,7 +1959,7 @@ export const openAdmission = defineAdmission({
     }
 
     if (input.action === 'setAdmin') {
-      if (!HEX32.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
+      if (!HEX_PUBLIC_KEY.test(input.publicKey || '')) return { ok: false, code: 'invalid_member' };
       const admins = input.enabled === false ? cur.admins.filter(k => k !== input.publicKey) : sortedKeys(cur.admins.concat([input.publicKey]));
       if (admins.length === 0) return { ok: false, code: 'last_admin_required' };
       const blockedAuthors = input.enabled === false ? cur.blockedAuthors : kmDelete(keySetToMap(cur.blockedAuthors), input.publicKey);
@@ -2015,7 +1997,7 @@ export const openAdmission = defineAdmission({
 
 function normalizeMultisigState(state) {
   const s = state && typeof state === 'object' ? state : {};
-  const signers = sortedKeys(Array.isArray(s.signers) ? s.signers.filter(k => HEX32.test(k || '')) : []);
+  const signers = sortedKeys(Array.isArray(s.signers) ? s.signers.filter(k => HEX_PUBLIC_KEY.test(k || '')) : []);
   const threshold = Number.isSafeInteger(s.threshold) && s.threshold >= 1 ? Math.min(s.threshold, Math.max(1, signers.length)) : 1;
   const members = membersMap(s.members);
   const proposals = s.proposals && typeof s.proposals === 'object' && !Array.isArray(s.proposals) ? { ...s.proposals } : {};
@@ -2033,7 +2015,7 @@ function normalizeMultisigState(state) {
 }
 
 function multisigMemberRecord(cur, pk) {
-  if (typeof pk !== 'string' || !HEX32.test(pk)) return null;
+  if (typeof pk !== 'string' || !HEX_PUBLIC_KEY.test(pk)) return null;
   const entry = memberIn(cur.members, pk);
   const signer = cur.signers.includes(pk);
   if (!entry || typeof entry !== 'object') {
@@ -2042,7 +2024,6 @@ function multisigMemberRecord(cur, pk) {
   return {
     publicKey: pk,
     ...(entry.wrapKey ? { wrapKey: entry.wrapKey } : {}),
-    ...(entry.pqWrapKey ? { pqWrapKey: entry.pqWrapKey } : {}),
     ...(Array.isArray(entry.scopes) && entry.scopes.length > 0 ? { scopes: entry.scopes } : {}),
     reader: Boolean(entry.reader),
     writer: Boolean(entry.writer),
@@ -2069,7 +2050,6 @@ function applyMultisigProposal(cur, prop, tx, ctx) {
     if (lost) return lost;
     const nextMembers = kmPut(cur.members, m.publicKey, {
       ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}),
-      ...(m.pqWrapKey ? { pqWrapKey: m.pqWrapKey } : {}),
       ...(m.scopes ? { scopes: m.scopes } : {}),
       reader: m.reader,
       writer: m.writer,
@@ -2082,7 +2062,7 @@ function applyMultisigProposal(cur, prop, tx, ctx) {
     return { ok: true, state: { ...cur, signers: nextSigners, members: nextMembers }, event: { topic: '$admission.member', payload: { publicKey: m.publicKey } } };
   }
   if (prop.kind === 'removeMember') {
-    if (!HEX32.test(prop.publicKey || '')) return { ok: false, code: 'invalid_member' };
+    if (!HEX_PUBLIC_KEY.test(prop.publicKey || '')) return { ok: false, code: 'invalid_member' };
     const lost = checkReaderLoss(ctx, records.find(r => r.publicKey === prop.publicKey), null, prop.publicKey);
     if (lost) return lost;
     const nextMembers = kmDelete(cur.members, prop.publicKey);
@@ -2150,7 +2130,6 @@ export const multisigAdmission = defineAdmission({
       members: kmPut(cur.members, author, {
         ...prev,
         ...(keys.wrapKey ? { wrapKey: keys.wrapKey } : {}),
-        ...(keys.pqWrapKey ? { pqWrapKey: keys.pqWrapKey } : {}),
       }),
     };
   },

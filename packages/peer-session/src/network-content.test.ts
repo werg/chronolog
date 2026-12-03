@@ -46,7 +46,7 @@ describe('bounded content protocol on an authenticated channel', () => {
       if (side === 0 && mode === 'chunk' && message.type === 'chunk-response' && message.bytes !== null) {
         return { ...message, bytes: new Uint8Array(message.bytes.length) }
       }
-      if (side === 1 && mode === 'receipt' && message.type === 'retain-response') return { ...message, receipt: { ...message.receipt, signature: '00'.repeat(64) } }
+      if (side === 1 && mode === 'receipt' && message.type === 'retain-response') return { ...message, receipt: { ...message.receipt, signature: '00'.repeat(3309) } }
       return message
     })
     await expect(f.contents[1]!.get(reference, { maxBytes: 5 })).rejects.toThrow('CONTENT_CHUNK_INVALID')

@@ -267,7 +267,7 @@ export class FactStore {
   /**
    * Op ids this replica already verified (signature + id) before folding them into a sealed local
    * cache, plus ops it authored. Trust shortcut on cold open: an envelope re-read from the device's
-   * own store whose decrypted op id is in this set skips Ed25519 re-verification.
+   * own store whose decrypted op id is in this set skips ML-DSA-65 re-verification.
    */
   readonly #trustedOpIds = new Set<string>()
   /** Stable kernel input objects per op (lets the kernel memoize id/validation work by identity). */
@@ -1418,7 +1418,7 @@ export class FactStore {
     let projectedOpCount = this.#publicOps.size + this.envelopeCount
 
     // Dedupe on the content-derived id before paying for signature verification, then verify
-    // the batch concurrently (WebCrypto Ed25519 where the platform has it). Order is unchanged.
+    // the batch concurrently (WebCrypto ML-DSA-65 where the platform has it). Order is unchanged.
     const candidates: { readonly raw: Uint8Array; readonly signed: SignedOperation }[] = []
     const candidateIds = new Set<string>()
     for (const raw of facts.publicOps ?? []) {
@@ -1526,7 +1526,7 @@ export class FactStore {
       const opId = rest.slice('public-op/'.length)
       if (this.#publicOps.has(opId) || !HEX32.test(opId)) return false
       try {
-        // Trust shortcut: public ops in this device's own store were Ed25519-verified and keyed by
+        // Trust shortcut: public ops in this device's own store were ML-DSA-65-verified and keyed by
         // their verified op id at ingress, so cold open neither re-hashes nor re-verifies them.
         const signed = decodeTrustedSignedOperation(value)
         const core = decodeTrustedOperationCore(signed.coreBytes)
@@ -1666,7 +1666,7 @@ export class FactStore {
       if (trustedId !== null && this.#trustedOpIds.has(trustedId)) {
         // Trust shortcut (cold open): this envelope came from our own store and its op id was
         // verified before. Binding the plaintext to that id (op id = hash of the core bytes)
-        // is enough; the Ed25519 signature over identical core bytes was already checked.
+        // is enough; the ML-DSA-65 signature over identical core bytes was already checked.
         signed = decodeTrustedSignedOperation(plaintext)
         const opId = operationIdDigest(signed.coreBytes)
         if (bytesToHex(opId) !== trustedId) return

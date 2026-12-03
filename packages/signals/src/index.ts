@@ -1,5 +1,9 @@
+import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, isSigningPublicKeyHex } from '@chronolog/protocol/primitives'
+import type { SigningPrivateKey } from '@chronolog/protocol/primitives'
+import { signMLDSA65 } from '@chronolog/protocol/primitives'
+import { generateSigningKeyPair } from '@chronolog/protocol/primitives'
 import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, type CborValue } from '@chronolog/canonical'
-import { verifyEd25519Sync } from '@chronolog/protocol/primitives'
+import { verifyMLDSA65Sync } from '@chronolog/protocol/primitives'
 import { assertSignalTopic, canonicalSignalPayload, type SignalPayload } from './payload.js'
 export { assertSignalTopic, canonicalSignalPayload, type SignalPayload } from './payload.js'
 export { firstMatchingSignalRule, signalRulesAllow, signalTopicMatches, type ResolvedSignalRule } from './rules.js'
@@ -8,11 +12,11 @@ export const SIGNAL_DOMAIN = 'chronolog/signal/v1'
 export const SIGNAL_STREAM_DOMAIN = 'chronolog/signal/v2'
 export const MAX_SIGNAL_BYTES = 16_384
 
-export interface SignalIdentity { readonly publicKeyBytes: Uint8Array; readonly privateKey: CryptoKey }
+export interface SignalIdentity { readonly publicKeyBytes: Uint8Array; readonly privateKey: SigningPrivateKey }
 /** A standalone identity; persistence is an explicit application responsibility. */
 export async function generateSignalIdentity(): Promise<SignalIdentity> {
-  const keys = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])
-  return { publicKeyBytes: new Uint8Array(await crypto.subtle.exportKey('raw', keys.publicKey)), privateKey: keys.privateKey }
+  const keys = await generateSigningKeyPair(true)
+  return { publicKeyBytes: keys.publicKeyBytes, privateKey: keys.privateKey }
 }
 export interface EphemeralSignal {
   readonly scope: string
@@ -191,7 +195,7 @@ export class SignalChannel implements Signals {
 
   constructor(options: SignalChannelOptions) {
     if (typeof options.scope !== 'string' || options.scope.length === 0 || new TextEncoder().encode(options.scope).length > 256 ||
-        !(options.identity.publicKeyBytes instanceof Uint8Array) || options.identity.publicKeyBytes.length !== 32 ||
+        !(options.identity.publicKeyBytes instanceof Uint8Array) || options.identity.publicKeyBytes.length !== MLDSA65_PUBLIC_KEY_BYTES ||
         typeof options.authorize !== 'function') throw new SignalError('SIGNAL_CONFIGURATION_INVALID')
     const credential = typeof options.credential === 'function' ? options.credential : credentialBytes(options.credential)
     this.#options = { ...options, identity: { ...options.identity, publicKeyBytes: options.identity.publicKeyBytes.slice() },
@@ -258,8 +262,7 @@ export class SignalChannel implements Signals {
           const sequence = ++this.#sequence
           const fields = [stream === undefined ? 1n : 2n, stream === undefined ? SIGNAL_DOMAIN : SIGNAL_STREAM_DOMAIN, this.#options.scope, this.#options.identity.publicKeyBytes, credential ?? null, this.#session,
             BigInt(sequence), BigInt(issuedAtMs), BigInt(expiresAtMs), topic, encodedPayload, ...(stream === undefined ? [] : [JSON.stringify(stream)])] as const
-          const signature = new Uint8Array(await crypto.subtle.sign('Ed25519', this.#options.identity.privateKey,
-            encodeCanonicalCbor(fields).slice().buffer))
+          const signature = new Uint8Array(await signMLDSA65(this.#options.identity.privateKey, new Uint8Array(encodeCanonicalCbor(fields).slice().buffer)))
           const frame = encodeCanonicalCbor([...fields, signature])
           if (frame.length > MAX_SIGNAL_BYTES) throw new SignalError('SIGNAL_FRAME_TOO_LARGE')
           const value: EphemeralSignal = { scope: this.#options.scope, authorId: this.#authorId, sessionId: bytesToHex(this.#session),
@@ -319,17 +322,17 @@ export class SignalChannel implements Signals {
     let frame: CborValue
     try {
       frame = assertCanonicalCbor(bytes, { maxBytes: MAX_SIGNAL_BYTES, maxDepth: 2, maxArrayItems: 13,
-        maxMapItems: 0, maxTextBytes: MAX_SIGNAL_BYTES, maxBlobBytes: 1024 })
+        maxMapItems: 0, maxTextBytes: MAX_SIGNAL_BYTES, maxBlobBytes: MLDSA65_SIGNATURE_BYTES })
     } catch {
       throw new SignalError('SIGNAL_FRAME_INVALID')
     }
     if (!Array.isArray(frame) || !(frame.length === 12 && frame[0] === 1n && frame[1] === SIGNAL_DOMAIN || frame.length === 13 && frame[0] === 2n && frame[1] === SIGNAL_STREAM_DOMAIN) || frame[2] !== this.#options.scope ||
-        !(frame[3] instanceof Uint8Array) || frame[3].length !== 32 ||
+        !(frame[3] instanceof Uint8Array) || frame[3].length !== MLDSA65_PUBLIC_KEY_BYTES ||
         (frame[4] !== null && (!(frame[4] instanceof Uint8Array) || frame[4].length > 1024)) ||
         !(frame[5] instanceof Uint8Array) || frame[5].length !== 32 ||
         typeof frame[6] !== 'bigint' || typeof frame[7] !== 'bigint' || typeof frame[8] !== 'bigint' ||
         typeof frame[9] !== 'string' || typeof frame[10] !== 'string' ||
-        !(frame[frame.length - 1] instanceof Uint8Array) || (frame[frame.length - 1] as Uint8Array).length !== 64) throw new SignalError('SIGNAL_FRAME_INVALID')
+        !(frame[frame.length - 1] instanceof Uint8Array) || (frame[frame.length - 1] as Uint8Array).length !== MLDSA65_SIGNATURE_BYTES) throw new SignalError('SIGNAL_FRAME_INVALID')
     try { assertSignalTopic(frame[9]) } catch { throw new SignalError('SIGNAL_TOPIC_INVALID') }
     const stream = frame.length === 13 ? decodeStream(frame[11]) : undefined
     let payload: SignalPayload
@@ -345,7 +348,7 @@ export class SignalChannel implements Signals {
     // Reject malformed numeric fields before crypto, but classify wall-clock
     // skew only after signature and current authorization have been verified.
     this.#assertClockFields(value)
-    if (!verifyEd25519Sync(frame[3], encodeCanonicalCbor(frame.slice(0, -1)), frame[frame.length - 1] as Uint8Array)) {
+    if (!verifyMLDSA65Sync(frame[3], encodeCanonicalCbor(frame.slice(0, -1)), frame[frame.length - 1] as Uint8Array)) {
       throw new SignalError('SIGNAL_SIGNATURE_INVALID')
     }
     const credential = frame[4] as Uint8Array | null
@@ -663,7 +666,7 @@ function checkedStream(value: SignalStream): SignalStream {
       (value.endpointId === undefined) !== (value.endpointIncarnation === undefined) ||
       value.endpointId !== undefined && !boundedLabel(value.endpointId) ||
       value.endpointIncarnation !== undefined && !boundedLabel(value.endpointIncarnation) ||
-      value.target !== undefined && !boundedLabel(value.target) ||
+      value.target !== undefined && !boundedLabel(value.target) && !isSigningPublicKeyHex(value.target) ||
       value.stateRoot !== undefined && !/^[0-9a-f]{64}$/u.test(value.stateRoot) ||
       value.supersedesStream !== undefined && !boundedLabel(value.supersedesStream)) throw new SignalError('SIGNAL_STREAM_INVALID')
   return {
@@ -675,7 +678,7 @@ function checkedStream(value: SignalStream): SignalStream {
   }
 }
 function decodeStream(value: unknown): SignalStream {
-  if (typeof value !== 'string' || value.length > 2048) throw new SignalError('SIGNAL_STREAM_INVALID')
+  if (typeof value !== 'string' || value.length > MLDSA65_PUBLIC_KEY_BYTES * 2 + 1024) throw new SignalError('SIGNAL_STREAM_INVALID')
   let parsed: unknown
   try { parsed = JSON.parse(value) as unknown } catch { throw new SignalError('SIGNAL_STREAM_INVALID') }
   const stream = checkedStream(parsed as SignalStream)
@@ -688,7 +691,7 @@ function boundedLabel(value: unknown): value is string {
 function checkedSelectors(value: readonly SignalStreamSelector[]): readonly SignalStreamSelector[] {
   const keys = ['authorId', 'sessionId', 'streamId', 'endpointId', 'endpointIncarnation', 'target']
   if (!Array.isArray(value) || value.length > 64 || value.some((selector: unknown) => selector === null || typeof selector !== 'object' ||
-      Array.isArray(selector) || Object.entries(selector as Record<string, unknown>).some(([key, item]) => !keys.includes(key) || (item !== undefined && !boundedLabel(item))))) {
+      Array.isArray(selector) || Object.entries(selector as Record<string, unknown>).some(([key, item]) => !keys.includes(key) || (item !== undefined && !(key === 'authorId' ? isSigningPublicKeyHex(item) : key === 'target' ? boundedLabel(item) || isSigningPublicKeyHex(item) : boundedLabel(item)))))) {
     throw new SignalError('SIGNAL_STREAM_FILTER_INVALID')
   }
   return structuredClone(value as readonly SignalStreamSelector[])

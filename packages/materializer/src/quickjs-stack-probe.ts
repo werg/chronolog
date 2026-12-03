@@ -75,7 +75,7 @@ export async function runStackProbe(wasmModule?: WebAssembly.Module): Promise<St
     const res = await sandbox.invoke({
       imports: { 'app/m': `cas:sha256-${hash}` }, builtins: {}, moduleSpecifier: 'app/m', exportName, logId: 'ab'.repeat(32),
       method: 'reduce', state: null, payload: null,
-      tx: { opId: '0'.repeat(64), author: '1'.repeat(64), authorTimestampMs: 5, operationId: 'op' },
+      tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 5, operationId: 'op' },
       topics: { t: null }, topicBindings: { t: { module: 'app/m', export: 'nested' } },
       cas, casPartition: 'private', readOnly: false, executionState: null, publicOnly: false, maxMemoryBytes: 256 * 1024 * 1024, maxFuel: 500_000_000,
     })

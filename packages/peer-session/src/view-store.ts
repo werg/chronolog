@@ -1,3 +1,5 @@
+import { isSigningPublicKeyHex } from '@chronolog/protocol'
+
 export class SessionError extends Error { constructor(readonly code: string, message = code) { super(message); this.name = 'SessionError' } }
 export function canonicalJson(value: unknown, maxBytes = 8192): string {
   let nodes = 0
@@ -21,7 +23,7 @@ export function createViewStore<Draft = unknown>(options: { readonly storage: Vi
   const segment = (value: string): string => { if (typeof value !== 'string' || value.length === 0 || value.length > 512) throw new SessionError('INVALID_IDENTITY'); return encodeURIComponent(value) }
   const prefix = `chronolog:view:${segment(applicationId)}:${segment(profileId)}:`, draftPrefix = `${prefix}${segment(viewId)}:draft:`
   const read = <T>(key: string): T | null => { const raw = storage.getItem(key); if (raw === null) return null; try { return JSON.parse(raw) as T } catch { throw new SessionError('LOCAL_REFERENCE_CORRUPT') } }
-  const operationKey = (reference: OperationReference, owner = viewId): string => { if (reference.applicationId !== applicationId || !/^[0-9a-f]{64}$/u.test(reference.author) || !/^[0-9a-f]{64}$/u.test(reference.opId)) throw new SessionError('OPERATION_SCOPE_MISMATCH'); return `${prefix}operation:${segment(owner)}:${reference.opId}` }
+  const operationKey = (reference: OperationReference, owner = viewId): string => { if (reference.applicationId !== applicationId || !isSigningPublicKeyHex(reference.author) || !/^[0-9a-f]{64}$/u.test(reference.opId)) throw new SessionError('OPERATION_SCOPE_MISMATCH'); return `${prefix}operation:${segment(owner)}:${reference.opId}` }
   return { viewId, readDraft: (id = 'default') => read<Draft>(draftPrefix + segment(id)), writeDraft(value, id = 'default') { storage.setItem(draftPrefix + segment(id), canonicalJson(value, 65536)) }, removeDraft(id = 'default') { storage.removeItem(draftPrefix + segment(id)) },
     retainOperation(reference, context) {
       const key = operationKey(reference), existing = read<RetainedOperation>(key)

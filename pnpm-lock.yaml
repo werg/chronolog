@@ -104,14 +104,11 @@ importers:
       '@noble/curves':
         specifier: ^2.4.0
         version: 2.4.0
-      '@noble/ed25519':
-        specifier: ^3.2.0
-        version: 3.2.0
       '@noble/hashes':
         specifier: 1.8.0
         version: 1.8.0
       '@noble/post-quantum':
-        specifier: ^0.7.1
+        specifier: 0.7.1
         version: 0.7.1
 
   packages/materializer:
@@ -197,12 +194,12 @@ importers:
       '@chronolog/canonical':
         specifier: workspace:*
         version: link:../canonical
-      '@noble/ed25519':
-        specifier: ^3.2.0
-        version: 3.2.0
       '@noble/hashes':
         specifier: 1.8.0
         version: 1.8.0
+      '@noble/post-quantum':
+        specifier: 0.7.1
+        version: 0.7.1
 
   packages/records:
     dependencies:
@@ -556,9 +553,6 @@ packages:
   '@noble/curves@2.4.0':
     resolution: {integrity: sha512-P4/62zrgfH33CneE3Dn4WhJVA22YUU0eR51wKIan4NVRvwsA0YnPTwWGpNbpuacSujmSFLvyzpyuR30+fbq2Ew==}
     engines: {node: '>= 20.19.0'}
-
-  '@noble/ed25519@3.2.0':
-    resolution: {integrity: sha512-criDgRlnUA09hchYrTy/JUWPIEap5rZxQe6wDWzRx51oWWpDRcUpuNzlgPxDJaOK6AsW9c0wKcj3rKRv6t+bPQ==}
 
   '@noble/hashes@1.8.0':
     resolution: {integrity: sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A==}
@@ -1691,8 +1685,6 @@ snapshots:
   '@noble/curves@2.4.0':
     dependencies:
       '@noble/hashes': 2.4.0
-
-  '@noble/ed25519@3.2.0': {}
 
   '@noble/hashes@1.8.0': {}
 

@@ -1,3 +1,5 @@
+import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES } from './primitives.js'
+import type { SigningPrivateKey } from './primitives.js'
 import {
   assertCanonicalCbor,
   DEFAULT_DECODE_LIMITS,
@@ -8,7 +10,7 @@ import {
   type CborValue,
 } from '@chronolog/canonical'
 import { protocolInvariant } from './errors.js'
-import { domainSeparatedBytes, signDomain, verifyEd25519Sync, type ProtocolDomain } from './primitives.js'
+import { domainSeparatedBytes, signDomain, verifyMLDSA65Sync, type ProtocolDomain } from './primitives.js'
 import type { ComputationResult } from './claims.js'
 
 /** Branch origins are signed separately from ordinary state-reducer operations. */
@@ -67,7 +69,7 @@ export function encodeBranchOrigin(origin: BranchOrigin): Uint8Array {
     typeof derivation.runtime === 'string' && derivation.runtime.length > 0 && derivation.runtime.length <= 256,
   'SCHEMA_INVALID', 'Branches require a source computation descriptor')
   hashBytes(origin.parentLogId, 'parentLogId')
-  hashBytes(origin.author, 'author')
+  protocolInvariant(origin.author instanceof Uint8Array && origin.author.length === MLDSA65_PUBLIC_KEY_BYTES, 'SCHEMA_INVALID', 'author must be a 1952-byte ML-DSA-65 public key')
   hashBytes(origin.genesisHash, 'genesisHash')
   protocolInvariant(typeof origin.authorTimestampMs === 'bigint' && origin.authorTimestampMs >= 0n && origin.authorTimestampMs <= MAX_INT64,
     'SCHEMA_INVALID', 'Invalid branch origin timestamp')
@@ -97,7 +99,7 @@ export function decodeBranchOrigin(bytes: Uint8Array): BranchOrigin {
   protocolInvariant(map.get(0n) === 1n, 'UNSUPPORTED_VERSION', 'Unsupported branch origin version')
   const parentLogId = map.get(1n), author = map.get(2n), timestamp = map.get(3n), nonce = map.get(4n), genesisHash = map.get(5n)
   hashBytes(parentLogId, 'parentLogId')
-  hashBytes(author, 'author')
+  protocolInvariant(author instanceof Uint8Array && author.length === MLDSA65_PUBLIC_KEY_BYTES, 'SCHEMA_INVALID', 'author must be a 1952-byte ML-DSA-65 public key')
   hashBytes(genesisHash, 'genesisHash')
   protocolInvariant(typeof timestamp === 'bigint', 'SCHEMA_INVALID', 'Invalid branch origin timestamp')
   protocolInvariant(nonce instanceof Uint8Array, 'SCHEMA_INVALID', 'Invalid branch origin nonce')
@@ -118,7 +120,7 @@ export function decodeBranchOrigin(bytes: Uint8Array): BranchOrigin {
   return origin
 }
 
-export async function signBranchOrigin(origin: BranchOrigin, privateKey: CryptoKey): Promise<SignedBranchOrigin> {
+export async function signBranchOrigin(origin: BranchOrigin, privateKey: SigningPrivateKey): Promise<SignedBranchOrigin> {
   const coreBytes = encodeBranchOrigin(origin)
   const signature = await signDomain(BRANCH_ORIGIN_DOMAIN, coreBytes, privateKey)
   const signed = { coreBytes, signature }
@@ -127,7 +129,7 @@ export async function signBranchOrigin(origin: BranchOrigin, privateKey: CryptoK
 }
 
 export function encodeSignedBranchOrigin(origin: SignedBranchOrigin): Uint8Array {
-  protocolInvariant(origin.coreBytes instanceof Uint8Array && origin.signature instanceof Uint8Array && origin.signature.length === 64,
+  protocolInvariant(origin.coreBytes instanceof Uint8Array && origin.signature instanceof Uint8Array && origin.signature.length === MLDSA65_SIGNATURE_BYTES,
     'SCHEMA_INVALID', 'Invalid signed branch origin')
   return encodeCanonicalCbor([origin.coreBytes, origin.signature])
 }
@@ -137,16 +139,16 @@ export function decodeSignedBranchOrigin(bytes: Uint8Array): SignedBranchOrigin 
 }
 
 function signedOriginFields(raw: CborValue): SignedBranchOrigin {
-  protocolInvariant(Array.isArray(raw) && raw.length === 2 && raw[0] instanceof Uint8Array && raw[1] instanceof Uint8Array && raw[1].length === 64,
+  protocolInvariant(Array.isArray(raw) && raw.length === 2 && raw[0] instanceof Uint8Array && raw[1] instanceof Uint8Array && raw[1].length === MLDSA65_SIGNATURE_BYTES,
     'SCHEMA_INVALID', 'Invalid signed branch origin')
   return { coreBytes: raw[0].slice(), signature: raw[1].slice() }
 }
 
-/** The same strict Ed25519 rule as every other Chronolog signature, available synchronously. */
+/** The same strict ML-DSA-65 rule as every other Chronolog signature, available synchronously. */
 export function verifyBranchOrigin(origin: SignedBranchOrigin): { readonly core: BranchOrigin; readonly originId: Uint8Array } {
   const signedBytes = encodeSignedBranchOrigin(origin)
   const core = decodeBranchOrigin(origin.coreBytes)
-  protocolInvariant(verifyEd25519Sync(core.author, domainSeparatedBytes(BRANCH_ORIGIN_DOMAIN, origin.coreBytes), origin.signature),
+  protocolInvariant(verifyMLDSA65Sync(core.author, domainSeparatedBytes(BRANCH_ORIGIN_DOMAIN, origin.coreBytes), origin.signature),
     'INVALID_SIGNATURE', 'Branch origin signature verification failed')
   return { core, originId: hashDomainSync('branchOrigin', signedBytes) }
 }
@@ -167,7 +169,7 @@ export function verifyBranchLineage(branch: BranchLineage, genesisHash?: Uint8Ar
   const origins: readonly SignedBranchOrigin[] = branch.origins
   let proofBytes = 0
   for (const origin of origins) {
-    protocolInvariant(origin.coreBytes instanceof Uint8Array && origin.signature instanceof Uint8Array && origin.signature.length === 64,
+    protocolInvariant(origin.coreBytes instanceof Uint8Array && origin.signature instanceof Uint8Array && origin.signature.length === MLDSA65_SIGNATURE_BYTES,
       'SCHEMA_INVALID', 'Invalid signed branch origin')
     proofBytes += origin.coreBytes.length + origin.signature.length
     protocolInvariant(proofBytes <= MAX_BRANCH_PROOF_BYTES, 'SCHEMA_INVALID', 'Branch lineage proof is too large')

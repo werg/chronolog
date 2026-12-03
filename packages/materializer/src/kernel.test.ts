@@ -1,8 +1,9 @@
+import { signMLDSA65 } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
   canonicalEventPayload,
-  generateEd25519KeyPair,
+  generateSigningKeyPair,
   genesisLogId,
   operationIdDigest,
   type LogGenesis,
@@ -64,8 +65,8 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
       };
     `), [], 'public')
 
-    const admin = await generateEd25519KeyPair()
-    const bob = await generateEd25519KeyPair()
+    const admin = await generateSigningKeyPair()
+    const bob = await generateSigningKeyPair()
     const adminHex = bytesToHex(admin.publicKeyBytes)
     const bobHex = bytesToHex(bob.publicKeyBytes)
 
@@ -150,7 +151,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
         },
       };
     `), [], 'public')
-    const author = await generateEd25519KeyPair()
+    const author = await generateSigningKeyPair()
     const genesis: LogGenesis = {
       version: 1,
       privateLog: false,
@@ -196,7 +197,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
       };
     `), [], 'public')
 
-    const author = await generateEd25519KeyPair()
+    const author = await generateSigningKeyPair()
     const genesis: LogGenesis = {
       version: 1,
       privateLog: false,
@@ -239,8 +240,8 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
       };
     `), [], 'private')
 
-    const admin = await generateEd25519KeyPair()
-    const user = await generateEd25519KeyPair()
+    const admin = await generateSigningKeyPair()
+    const user = await generateSigningKeyPair()
     const adminHex = bytesToHex(admin.publicKeyBytes)
     const userHex = bytesToHex(user.publicKeyBytes)
 
@@ -317,7 +318,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
     const modHash = await cas1.put(modSrc, [], 'public')
     await cas2.put(modSrc, [], 'public')
 
-    const author = await generateEd25519KeyPair()
+    const author = await generateSigningKeyPair()
     const genesis: LogGenesis = {
       version: 1,
       privateLog: false,
@@ -390,12 +391,12 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
     expect(fast.revision('local').digest).toBe(full.revision('local').digest)
   })
 
-  it('verifies Ed25519 HostAttestation synchronously inside $admission via chronolog:crypto', async () => {
+  it('verifies ML-DSA-65 HostAttestation synchronously inside $admission via chronolog:crypto', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const stdImports = await seedStandardModules(cas)
-    const admin = await generateEd25519KeyPair()
-    const host = await generateEd25519KeyPair()
-    const newcomer = await generateEd25519KeyPair()
+    const admin = await generateSigningKeyPair()
+    const host = await generateSigningKeyPair()
+    const newcomer = await generateSigningKeyPair()
     const adminHex = bytesToHex(admin.publicKeyBytes)
     const hostHex = bytesToHex(host.publicKeyBytes)
     const newcomerHex = bytesToHex(newcomer.publicKeyBytes)
@@ -423,7 +424,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
     const T = 1_700_000_000_000
     const attPayload = { logId: bytesToHex(kernel.logId), publicKey: newcomerHex, accountId: 'acct-1', issuedAt: T, expiresAtMs: T + 7_200_000 }
     const msg = utf8(canonicalEventPayload(['chronolog/host-attestation/v2', attPayload]))
-    const sigBytes = new Uint8Array(await crypto.subtle.sign('Ed25519', host.privateKey, Uint8Array.from(msg).buffer))
+    const sigBytes = new Uint8Array(await signMLDSA65(host.privateKey, new Uint8Array(Uint8Array.from(msg).buffer)))
     const admitAt = (id: string, ts: number) => makeOp(kernel.logId, admin.publicKeyBytes, id, BigInt(ts), 'public', [{
       topic: '$admission',
       input: {
@@ -446,10 +447,10 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
   it('enforces public-only partition on ctx.query() and supports multisigAdmission + openAdmission without hardcoded state shape', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const stdImports = await seedStandardModules(cas)
-    const s1 = await generateEd25519KeyPair()
-    const s2 = await generateEd25519KeyPair()
-    const s3 = await generateEd25519KeyPair()
-    const guest = await generateEd25519KeyPair()
+    const s1 = await generateSigningKeyPair()
+    const s2 = await generateSigningKeyPair()
+    const s3 = await generateSigningKeyPair()
+    const guest = await generateSigningKeyPair()
     const s1Hex = bytesToHex(s1.publicKeyBytes)
     const s2Hex = bytesToHex(s2.publicKeyBytes)
     const s3Hex = bytesToHex(s3.publicKeyBytes)

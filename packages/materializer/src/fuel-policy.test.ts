@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
   assertValidReducersConfig,
-  generateEd25519KeyPair,
+  generateSigningKeyPair,
   operationIdDigest,
   type JsonValue,
   type LogGenesis,
@@ -34,8 +34,8 @@ async function fixture(options: { readonly reducers?: (imports: Record<string, s
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const std = await seedStandardModules(cas)
   const loop = `cas:sha256-${await cas.put(utf8(LOOP_SOURCE), [], 'public')}`
-  const admin = await generateEd25519KeyPair()
-  const bob = await generateEd25519KeyPair()
+  const admin = await generateSigningKeyPair()
+  const bob = await generateSigningKeyPair()
   const adminHex = bytesToHex(admin.publicKeyBytes)
   const bobHex = bytesToHex(bob.publicKeyBytes)
   const imports = { ...std, '@app/loop': loop }

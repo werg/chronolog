@@ -5,7 +5,7 @@ import type { OperationCore } from '@chronolog/protocol'
 import { coreExecutionHandle, executionHandle } from './execution-state.js'
 
 const LOG = 'ab'.repeat(32)
-const AUTHOR = 'cd'.repeat(32)
+const AUTHOR = 'cd'.repeat(1952)
 const reference = (logId: string, visibility: 'public' | 'encrypted', author: string, operationId: string): string =>
   createHash('sha256').update(JSON.stringify([logId, visibility, author, operationId]), 'utf8').digest('hex')
 

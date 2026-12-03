@@ -1,16 +1,14 @@
-import { ProtocolError, concatBytes, protocolInvariant, utf8 } from '@chronolog/protocol'
+import { ml_kem768_x25519 } from '@noble/post-quantum/hybrid.js'
+import { ProtocolError, concatBytes, equalBytes, protocolInvariant, utf8 } from '@chronolog/protocol'
 
-export const HPKE_SUITE = 'DHKEM(X25519,HKDF-SHA256)/HKDF-SHA256/AES-256-GCM' as const
+export const HPKE_SUITE = 'X-Wing/HKDF-SHA256/AES-256-GCM' as const
 
-const KEM_ID = Uint8Array.of(0x00, 0x20)
+const KEM_ID = Uint8Array.of(0x64, 0x7a)
 const KDF_ID = Uint8Array.of(0x00, 0x01)
 const AEAD_ID = Uint8Array.of(0x00, 0x02)
-const KEM_SUITE_ID = concatBytes(utf8('KEM'), KEM_ID)
 const HPKE_SUITE_ID = concatBytes(utf8('HPKE'), KEM_ID, KDF_ID, AEAD_ID)
 const HPKE_VERSION = utf8('HPKE-v1')
 const HASH_SIZE = 32
-
-const X25519: AlgorithmIdentifier = { name: 'X25519' }
 
 function source(value: Uint8Array): ArrayBuffer {
   // A Node Buffer may be a small view into a larger shared allocation.
@@ -69,66 +67,9 @@ async function labeledExpand(
   return hkdfExpand(prk, concatBytes(i2osp(length, 2), HPKE_VERSION, suiteId, utf8(label), info), length)
 }
 
-export interface X25519KeyPair {
-  readonly publicKey: CryptoKey
-  readonly privateKey: CryptoKey
-  readonly publicKeyBytes: Uint8Array
-}
-
 export interface HpkeCiphertext {
   readonly encapsulatedKey: Uint8Array
   readonly ciphertext: Uint8Array
-}
-
-export async function generateX25519KeyPair(extractable = true): Promise<X25519KeyPair> {
-  const pair = await globalThis.crypto.subtle.generateKey(X25519, extractable, ['deriveBits']) as CryptoKeyPair
-  return {
-    publicKey: pair.publicKey,
-    privateKey: pair.privateKey,
-    publicKeyBytes: new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', pair.publicKey)),
-  }
-}
-
-export async function importX25519PublicKey(raw: Uint8Array): Promise<CryptoKey> {
-  protocolInvariant(raw.length === 32, 'INVALID_KEY', 'X25519 public key must contain 32 bytes')
-  try {
-    return await globalThis.crypto.subtle.importKey('raw', source(raw), X25519, true, [])
-  } catch {
-    throw new ProtocolError('INVALID_KEY', 'Unable to import X25519 public key')
-  }
-}
-
-export async function importX25519PrivateKey(pkcs8: Uint8Array, extractable = true): Promise<CryptoKey> {
-  try {
-    return await globalThis.crypto.subtle.importKey('pkcs8', source(pkcs8), X25519, extractable, ['deriveBits'])
-  } catch {
-    throw new ProtocolError('INVALID_KEY', 'Unable to import X25519 private key')
-  }
-}
-
-export async function exportX25519PrivateKey(privateKey: CryptoKey): Promise<Uint8Array> {
-  try {
-    return new Uint8Array(await globalThis.crypto.subtle.exportKey('pkcs8', privateKey))
-  } catch {
-    throw new ProtocolError('INVALID_KEY', 'X25519 private key is not extractable')
-  }
-}
-
-async function dh(privateKey: CryptoKey, publicKey: CryptoKey): Promise<Uint8Array> {
-  try {
-    const bits = await globalThis.crypto.subtle.deriveBits({ name: 'X25519', public: publicKey }, privateKey, 256)
-    const result = new Uint8Array(bits)
-    protocolInvariant(result.some((byte) => byte !== 0), 'INVALID_KEY', 'X25519 produced the prohibited all-zero shared secret')
-    return result
-  } catch (error) {
-    if (error instanceof ProtocolError) throw error
-    throw new ProtocolError('INVALID_KEY', 'X25519 key agreement failed')
-  }
-}
-
-async function extractAndExpand(dhValue: Uint8Array, kemContext: Uint8Array): Promise<Uint8Array> {
-  const eaePrk = await labeledExtract(KEM_SUITE_ID, new Uint8Array(), 'eae_prk', dhValue)
-  return labeledExpand(KEM_SUITE_ID, eaePrk, 'shared_secret', kemContext, HASH_SIZE)
 }
 
 export interface HpkeKeySchedule { readonly key: Uint8Array; readonly nonce: Uint8Array; readonly exporterSecret: Uint8Array }
@@ -179,26 +120,24 @@ async function aesGcmOpen(keyBytes: Uint8Array, nonce: Uint8Array, ciphertext: U
   }
 }
 
+/** X-Wing is the sole KEM: neither endpoint can negotiate a classical-only downgrade. */
 async function senderContext(recipientPublicKeyBytes: Uint8Array, info: Uint8Array): Promise<{ encapsulatedKey: Uint8Array; context: HpkeKeySchedule }> {
-  const recipientPublicKey = await importX25519PublicKey(recipientPublicKeyBytes)
-  const ephemeral = await generateX25519KeyPair(false)
-  const sharedSecret = await extractAndExpand(
-    await dh(ephemeral.privateKey, recipientPublicKey),
-    concatBytes(ephemeral.publicKeyBytes, recipientPublicKeyBytes),
-  )
-  try { return { encapsulatedKey: ephemeral.publicKeyBytes, context: await keySchedule(sharedSecret, info) } }
+  protocolInvariant(recipientPublicKeyBytes.length === 1216, 'INVALID_KEY', 'X-Wing public key must contain 1216 bytes')
+  const { cipherText, sharedSecret } = ml_kem768_x25519.encapsulate(recipientPublicKeyBytes)
+  try { return { encapsulatedKey: Uint8Array.from(cipherText), context: await keySchedule(sharedSecret, info) } }
   finally { sharedSecret.fill(0) }
 }
 
 async function recipientContext(
-  recipientPrivateKey: CryptoKey, recipientPublicKeyBytes: Uint8Array, encapsulatedKey: Uint8Array, info: Uint8Array,
+  recipientPrivateKey: Uint8Array, recipientPublicKeyBytes: Uint8Array, encapsulatedKey: Uint8Array, info: Uint8Array,
 ): Promise<HpkeKeySchedule> {
-  protocolInvariant(recipientPublicKeyBytes.length === 32 && encapsulatedKey.length === 32, 'INVALID_KEY', 'HPKE X25519 keys must contain 32 bytes')
-  const ephemeralPublicKey = await importX25519PublicKey(encapsulatedKey)
-  const sharedSecret = await extractAndExpand(
-    await dh(recipientPrivateKey, ephemeralPublicKey),
-    concatBytes(encapsulatedKey, recipientPublicKeyBytes),
-  )
+  protocolInvariant(recipientPrivateKey.length === 32 && recipientPublicKeyBytes.length === 1216 && encapsulatedKey.length === 1120,
+    'INVALID_KEY', 'Invalid X-Wing seed, public key, or encapsulation length')
+  const pair = ml_kem768_x25519.keygen(recipientPrivateKey.slice())
+  try {
+    protocolInvariant(equalBytes(pair.publicKey, recipientPublicKeyBytes), 'INVALID_KEY', 'X-Wing key pair does not match')
+  } finally { pair.secretKey.fill(0) }
+  const sharedSecret = ml_kem768_x25519.decapsulate(encapsulatedKey, recipientPrivateKey)
   try { return await keySchedule(sharedSecret, info) }
   finally { sharedSecret.fill(0) }
 }
@@ -219,7 +158,7 @@ export async function hpkeSealBase(
 }
 
 export async function hpkeOpenBase(
-  recipientPrivateKey: CryptoKey,
+  recipientPrivateKey: Uint8Array,
   recipientPublicKeyBytes: Uint8Array,
   encapsulatedKey: Uint8Array,
   ciphertext: Uint8Array,
@@ -243,7 +182,7 @@ export async function hpkeSendExportBase(
 
 /** The caller authenticates the encapsulation and its complete application context. */
 export async function hpkeReceiveExportBase(
-  recipientPrivateKey: CryptoKey, recipientPublicKeyBytes: Uint8Array, encapsulatedKey: Uint8Array,
+  recipientPrivateKey: Uint8Array, recipientPublicKeyBytes: Uint8Array, encapsulatedKey: Uint8Array,
   info: Uint8Array, exporterContext: Uint8Array, length: number,
 ): Promise<Uint8Array> {
   const context = await recipientContext(recipientPrivateKey, recipientPublicKeyBytes, encapsulatedKey, info)

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { generateEd25519KeyPair, operationIdDigest, type LogGenesis, type OperationCore } from '@chronolog/protocol'
+import { generateSigningKeyPair, operationIdDigest, type LogGenesis, type OperationCore } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { TopicKernel } from './kernel.js'
 import { loadQuickJsModule, QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
@@ -10,7 +10,7 @@ const COUNTER = `export default { reduce(state, tx) { return { ok: true, state: 
 async function counterKernel(): Promise<{ kernel: TopicKernel; op: (id: string, ts: bigint) => { opId: Uint8Array; core: OperationCore } }> {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const hash = await cas.put(utf8(COUNTER), [], 'public')
-  const author = await generateEd25519KeyPair()
+  const author = await generateSigningKeyPair()
   const genesis: LogGenesis = {
     version: 1,
     privateLog: false,

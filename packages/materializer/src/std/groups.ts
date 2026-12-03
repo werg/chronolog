@@ -26,7 +26,7 @@
  *   their recipients must be private-group members. Private groups are flat.
  *
  * `policy` per group: `rotateOnRemove`, `maxOpsPerEpoch` (kernel-enforced per (group, epoch) for
- * envelope groups), `minSuite` (X25519 or hybrid X-Wing), `paddingBucketBytes`, `hideEnvelopeAuthor`,
+ * envelope groups), `minSuite` (hybrid X-Wing), `paddingBucketBytes`, `hideEnvelopeAuthor`,
  * `history` (`'visible'` default | `'from-join'`). Private groups take `minSuite` from the default
  * envelope group's policy.
  *
@@ -45,8 +45,9 @@ export const STD_GROUPS_SOURCE = `
 import { get as casGet } from 'chronolog:cas';
 import {
   HEX32,
+  HEX_PUBLIC_KEY,
   CAS_REF,
-  SUITE_X25519,
+  SUITE_XWING,
   FLAT_SUITES,
   isTreeSuite,
   normalizeSuite,
@@ -60,7 +61,7 @@ import {
 ${KEYED_MAP_JS}
 export const DEFAULT_GROUP = 'default';
 const PRIVATE_GROUP_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
-const DEFAULT_POLICY = { rotateOnRemove: true, minSuite: SUITE_X25519, paddingBucketBytes: 0, hideEnvelopeAuthor: false };
+const DEFAULT_POLICY = { rotateOnRemove: true, minSuite: SUITE_XWING, paddingBucketBytes: 0, hideEnvelopeAuthor: false };
 const MAX_LEAF_COUNT = 1048576;
 const LOCKBOX_SET_FORMAT = 'chronolog-lockbox-set/v1';
 const LOCKBOX_BUCKET_FORMAT = 'chronolog-lockboxes/v1';
@@ -96,7 +97,7 @@ function readLockboxSet(ref, epoch) {
     const keys = Object.keys(node.boxes);
     if (keys.length === 0) return { ok: false, code: 'boxes_ref_invalid' };
     for (const pk of keys) {
-      if (!HEX32.test(pk) || pk.slice(0, 2) !== b) return { ok: false, code: 'boxes_ref_invalid', detail: pk };
+      if (!HEX_PUBLIC_KEY.test(pk) || pk.slice(0, 2) !== b) return { ok: false, code: 'boxes_ref_invalid', detail: pk };
       boxes[pk] = node.boxes[pk];
     }
   }
@@ -114,7 +115,7 @@ export function isPrivateGroupId(id) {
 
 export function normalizePolicy(raw) {
   const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  const minSuite = normalizeSuite(p.minSuite, SUITE_X25519);
+  const minSuite = normalizeSuite(p.minSuite, SUITE_XWING);
   if (!minSuite || isTreeSuite(minSuite)) return null;
   const paddingBucketBytes = p.paddingBucketBytes === undefined ? 0 : Number(p.paddingBucketBytes);
   if (!Number.isSafeInteger(paddingBucketBytes) || paddingBucketBytes < 0 || paddingBucketBytes > 65536) return null;
@@ -161,7 +162,7 @@ function epochHeader(input, policy, scopeLogId) {
   if (typeof input.scopeLogId !== 'string' || !HEX32.test(input.scopeLogId)) return { ok: false, code: 'epoch_scope_invalid' };
   if (input.scopeLogId !== scopeLogId) return { ok: false, code: 'epoch_scope_mismatch' };
   if (!HEX32.test(input.keyCommitment || '')) return { ok: false, code: 'key_commitment_invalid' };
-  if (input.mailboxVerifyKey !== undefined && !HEX32.test(input.mailboxVerifyKey || '')) return { ok: false, code: 'mailbox_key_invalid' };
+  if (input.mailboxVerifyKey !== undefined && !HEX_PUBLIC_KEY.test(input.mailboxVerifyKey || '')) return { ok: false, code: 'mailbox_key_invalid' };
   if (input.suite === undefined || input.suite === null) return { ok: false, code: 'suite_required' };
   const suite = normalizeSuite(input.suite, null);
   if (!suite) return { ok: false, code: 'suite_invalid' };
@@ -209,7 +210,7 @@ function readTreeMembers(treeRef, epoch, suite) {
       if (!Array.isArray(entry) || entry.length !== 3) return { ok: false, code: 'tree_invalid' };
       const [slot, member, hash] = entry;
       if (!Number.isSafeInteger(slot) || slot < 0 || slot >= leafCount || slots.has(slot)) return { ok: false, code: 'tree_invalid' };
-      if (typeof member !== 'string' || !HEX32.test(member) || seen.has(member) || typeof hash !== 'string' || !HEX32.test(hash)) {
+      if (typeof member !== 'string' || !HEX_PUBLIC_KEY.test(member) || seen.has(member) || typeof hash !== 'string' || !HEX32.test(hash)) {
         return { ok: false, code: 'tree_invalid' };
       }
       slots.add(slot);
@@ -356,7 +357,7 @@ export function grantGroup(group, input, options) {
     epochBoxes = node.boxes;
     stored = { ref: input.epochBoxesRef };
   }
-  if (!HEX32.test(input.member || '') || !epochBoxes || typeof epochBoxes !== 'object' || Array.isArray(epochBoxes)) {
+  if (!HEX_PUBLIC_KEY.test(input.member || '') || !epochBoxes || typeof epochBoxes !== 'object' || Array.isArray(epochBoxes)) {
     return { ok: false, code: 'grant_boxes_invalid' };
   }
   const epochs = { ...group.epochs };
@@ -419,7 +420,7 @@ export function memberEpochs(group, member) {
 }
 
 function sortedKeys(list) {
-  return Array.from(new Set(list.filter(k => typeof k === 'string' && HEX32.test(k)))).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return Array.from(new Set(list.filter(k => typeof k === 'string' && HEX_PUBLIC_KEY.test(k)))).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -560,7 +561,7 @@ export const keyGroups = {
     if (input.action === 'grantGroupBoxes') {
       const gid = groupIdOf(input);
       if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
-      if (!HEX32.test(input.member || '')) return { ok: false, code: 'grant_boxes_invalid' };
+      if (!HEX_PUBLIC_KEY.test(input.member || '')) return { ok: false, code: 'grant_boxes_invalid' };
       const roster = rosterOf(ctx, [input.member]);
       if (!roster.isReader(input.member)) return { ok: false, code: 'member_not_authorized' };
       const view = groupView(cur.groups[gid]);
@@ -594,10 +595,10 @@ export const keyGroups = {
       }
       const guardianShares = {};
       for (const [pk, item] of Object.entries(input.guardianShares)) {
-        if (!HEX32.test(pk) || !item || !Number.isSafeInteger(item.index) || item.index < 1 || item.index > 255) {
+        if (!HEX_PUBLIC_KEY.test(pk) || !item || !Number.isSafeInteger(item.index) || item.index < 1 || item.index > 255) {
           return { ok: false, code: 'guardian_share_invalid' };
         }
-        const res = validateBox(item.box, SUITE_X25519);
+        const res = validateBox(item.box, SUITE_XWING);
         if (!res.ok) return { ok: false, code: 'guardian_share_invalid' };
         guardianShares[pk] = { index: item.index, box: res.box };
       }
@@ -610,8 +611,8 @@ export const keyGroups = {
 
     if (input.action === 'submitRecoveryShare') {
       if (!isGuardian(ctx, tx.author)) return { ok: false, code: 'guardian_required' };
-      const res = validateBox(input.box, SUITE_X25519);
-      if (!HEX32.test(input.member || '') || !Number.isSafeInteger(input.index) || input.index < 1 || input.index > 255 || !res.ok) {
+      const res = validateBox(input.box, SUITE_XWING);
+      if (!HEX_PUBLIC_KEY.test(input.member || '') || !Number.isSafeInteger(input.index) || input.index < 1 || input.index > 255 || !res.ok) {
         return { ok: false, code: 'recovery_share_invalid' };
       }
       const recoveryGrants = { ...(cur.recoveryGrants || {}) };
@@ -692,7 +693,7 @@ function privateMinSuite(ctx) {
     const p = ctx.query('$keys', { kind: 'policy' });
     if (p && typeof p === 'object' && FLAT_SUITES.includes(p.minSuite)) return p.minSuite;
   } catch { /* custom $keys without the policy query */ }
-  return SUITE_X25519;
+  return SUITE_XWING;
 }
 
 /** Log member records (wrap keys) of the keys a box check names (\`get(pk)\`: record or null). */
@@ -738,7 +739,7 @@ export const privateGroups = {
 
     if (input.action === 'addMember') {
       if (!isGroupAdmin) return { ok: false, code: 'group_admin_required' };
-      if (!HEX32.test(input.member || '')) return { ok: false, code: 'invalid_member' };
+      if (!HEX_PUBLIC_KEY.test(input.member || '')) return { ok: false, code: 'invalid_member' };
       let next = { ...group, members: sortedKeys([...members, input.member]), admins: input.admin === true ? sortedKeys([...admins, input.member]) : admins };
       if (input.epochBoxes !== undefined && Object.keys(input.epochBoxes || {}).length > 0) {
         // Under 'from-join' a newcomer is keyed by a fresh unlinked epoch, never by a current box.
@@ -765,7 +766,7 @@ export const privateGroups = {
       let nextMembers = members;
       let nextAdmins = admins;
       if (input.action === 'removeMember') {
-        if (!HEX32.test(input.member || '')) return { ok: false, code: 'invalid_member' };
+        if (!HEX_PUBLIC_KEY.test(input.member || '')) return { ok: false, code: 'invalid_member' };
         nextMembers = members.filter(m => m !== input.member);
         nextAdmins = admins.filter(a => a !== input.member);
         if (nextAdmins.length === 0) return { ok: false, code: 'last_group_admin_required' };
@@ -799,7 +800,7 @@ export const privateGroups = {
 // Member policy of one envelope group (\`g.<id>.members\`, inside the group's own partition).
 // ---------------------------------------------------------------------------------------------
 
-const MEMBER_SELECTOR = /^(?:owner|agents|role:(?:admin|writer|reader)|account:[A-Za-z0-9._:@+-]{1,128}|pk:[0-9a-f]{64})$/;
+const MEMBER_SELECTOR = /^(?:owner|agents|role:(?:admin|writer|reader)|account:[A-Za-z0-9._:@+-]{1,128}|pk:[0-9a-f]{3904})$/;
 const MAX_POLICY_SELECTORS = 256;
 
 /** A normalized policy \`{ label?, members, agents? }\` (selectors sorted, deduplicated), or null when invalid. */

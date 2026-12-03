@@ -72,7 +72,7 @@ runVerifyProbe().then(r => console.log(JSON.stringify(r))).catch(err => { consol
 `
 
 function runNodeOnce() {
-  const out = execFileSync('pnpm', ['exec', 'tsx', '-e', NODE_ENTRY], { cwd: root, encoding: 'utf8' })
+  const out = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', NODE_ENTRY], { cwd: root, encoding: 'utf8' })
   return JSON.parse(out.trim().split('\n').pop())
 }
 
@@ -80,11 +80,15 @@ async function runChromium() {
   const req = createRequire(join(root, 'packages/materializer/package.json'))
   let playwright = null
   try {
-    playwright = await import(req.resolve('playwright', { paths: [root] }))
+    const loaded = await import(req.resolve('playwright', { paths: [root] }))
+    playwright = loaded.chromium ? loaded : loaded.default
   } catch {
     const store = join(root, 'node_modules/.pnpm')
     const dirName = existsSync(store) ? readdirSync(store).filter(d => /^playwright@\d/u.test(d)).sort().at(-1) : undefined
-    if (dirName !== undefined) playwright = await import(join(store, dirName, 'node_modules/playwright/index.mjs'))
+    if (dirName !== undefined) {
+      const loaded = await import(join(store, dirName, 'node_modules/playwright/index.mjs'))
+      playwright = loaded.chromium ? loaded : loaded.default
+    }
   }
   if (playwright === null) return { skipped: 'playwright not installed' }
 

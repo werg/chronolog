@@ -11,7 +11,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { projectBranchExecutionState } from './branch-execution.js'
 
 const id = (n: number): string => n.toString(16).padStart(64, '0')
-const author = id(7), logId = id(8)
+const author = '07'.repeat(1952), logId = id(8)
 const reducers = (topics: readonly string[], groups: Readonly<Record<string, string>> = {}): JsonValue => ({
   runtime: { js: 'quickjs-ng@1', builtins: {} }, imports: { app: 'cas:sha256-' + id(9) },
   topics: Object.fromEntries(topics.map(topic => [topic, { module: 'app', ...(groups[topic] === undefined ? {} : { group: groups[topic] }) }])),

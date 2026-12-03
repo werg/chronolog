@@ -1,4 +1,5 @@
 import { check } from '@chronolog/authority'
+import { isSigningPublicKeyHex } from '@chronolog/protocol'
 import {
   assertContentManifest, assertContentReference, assertContentRetention, CONTENT_CHUNK_BYTES,
   MAX_BLOB_BYTES, MAX_BLOB_CHUNKS, MAX_CONTENT_CHUNKS, MAX_CONTENT_ENCRYPTED_CHUNK_BYTES,
@@ -93,7 +94,7 @@ export function createNetworkContent(options: {
   readonly peerId: string
 }): { handle(message: ContentWireMessage): Promise<void>; close(): void } {
   options.signal.throwIfAborted()
-  check(/^[0-9a-f]{64}$/u.test(options.peerId), 'CONTENT_PEER_INVALID')
+  check(isSigningPublicKeyHex(options.peerId), 'CONTENT_PEER_INVALID')
   const lifetime = new AbortController(), signal = AbortSignal.any([options.signal, lifetime.signal])
   const pending = new Map<string, Pending>(), active = new Map<string, AbortController>()
   const local = options.content.source()
@@ -163,7 +164,8 @@ export function createNetworkContent(options: {
     allowed(); input.signal?.throwIfAborted()
     return response.bytes === null ? null : { hash, bytes: response.bytes, nodes: response.nodes }
   }
-  const detach = options.content.attachSource(`network:${options.peerId}:${crypto.randomUUID()}`, {
+  // Source IDs are bounded local handles; authentication uses the full peerId captured above.
+  const detach = options.content.attachSource(`network:${crypto.randomUUID()}`, {
     async manifest(reference, input = {}) {
       assertContentReference(reference)
       const response = await sendRequest('manifest', id => ({ type: 'manifest-request', id, reference: { ...reference } }), input)

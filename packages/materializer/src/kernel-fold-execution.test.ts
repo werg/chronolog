@@ -7,7 +7,7 @@ import { TopicKernel, type KernelOperationInput } from './kernel.js'
 import { decodeMaterializedCache, decodeOutcomePage, encodeMaterializedCache, encodeOutcomePage, type KernelMaterializedCache } from './materialized-cache.js'
 import { MissingDependencyError, QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
 
-const AUTHOR = new Uint8Array(32).fill(0xa1)
+const AUTHOR = new Uint8Array(1952).fill(0xa1)
 const GROUP = 'e'.repeat(64)
 const REDUCER = `export default { reduce(s, tx, ctx) {
   return { ok: true, state: { count: (s && s.count || 0) + 1,

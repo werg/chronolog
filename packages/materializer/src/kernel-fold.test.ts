@@ -13,7 +13,7 @@ import { hydrateExecutionRead } from './execution-state.js'
 import { decodeMaterializedCache, encodeMaterializedCache } from './materialized-cache.js'
 import { CAS_BUILTIN_ID, QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
 
-const AUTHORS = [new Uint8Array(32).fill(0xa1), new Uint8Array(32).fill(0xb2)]
+const AUTHORS = [new Uint8Array(1952).fill(0xa1), new Uint8Array(1952).fill(0xb2)]
 const LIMITS = { maxMemoryBytes: 16 * 1024 * 1024, maxTopicStateBytes: 65_536, maxUpdatesPerOp: 2, maxFuel: 400_000 }
 const FOLD = { high: 24, keep: 8 }
 

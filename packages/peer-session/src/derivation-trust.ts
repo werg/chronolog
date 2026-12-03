@@ -1,3 +1,5 @@
+import { isSigningPublicKeyHex } from '@chronolog/protocol'
+import type { SigningPrivateKey } from '@chronolog/protocol'
 import { ClaimVerifier, derivationInputs, type ClaimVerifierOptions, type VerificationMode } from '@chronolog/materializer'
 import { signClaim, type JsonValue, type SignedClaim } from '@chronolog/protocol'
 import { putDerivationNode, type ContentAddressedStore, type DerivationProfile } from '@chronolog/records'
@@ -46,7 +48,7 @@ export class DerivationTrust {
 
   /** Distrust a signer on this client (it refuted one of their claims or snapshots itself). */
   distrust(signer: string, reason: string): void {
-    if (/^[0-9a-f]{64}$/u.test(signer) && !this.#local.has(signer)) this.#local.set(signer, reason)
+    if (isSigningPublicKeyHex(signer) && !this.#local.has(signer)) this.#local.set(signer, reason)
   }
 
   /** Signers this client distrusts on its own evidence (signer -> reason). */
@@ -152,7 +154,7 @@ export async function putPublicationDerivation(cas: ContentAddressedStore, input
 /** The `$publications` publish fields `{ treeRoot, derivation, claim }` for a release built from source. */
 export async function publicationProvenance(
   options: { readonly derivation: string; readonly treeRoot: string; readonly runtime: string },
-  signer: { readonly publicKey: string; readonly privateKey: CryptoKey },
+  signer: { readonly publicKey: string; readonly privateKey: SigningPrivateKey },
 ): Promise<{ readonly treeRoot: string; readonly derivation: string; readonly claim: SignedClaim<'publication'> }> {
   const claim = await signClaim<'publication'>({ kind: 'publication', drvRef: options.derivation, outputRef: options.treeRoot, runtime: options.runtime }, signer.publicKey, signer.privateKey)
   return { treeRoot: options.treeRoot, derivation: options.derivation, claim }

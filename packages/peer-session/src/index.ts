@@ -160,11 +160,8 @@ export type * from './owner-types.js'
 export {
   createWrapKeyPair,
   importWrapPrivateKey,
-  createPqWrapKeyPair,
-  KEY_BOX_SUITE_X25519,
   KEY_BOX_SUITE_XWING,
   type WrapKeyPair,
-  type PqWrapKeyPair,
   type KeyBoxSuite,
 } from './wrap-keys.js'
 export * from './multi-session.js'
@@ -180,8 +177,7 @@ export {
   splitSecret,
   combineShares,
   deriveEpochMailboxKeyPair,
-  verifyEd25519Sync,
-  KEY_TREE_SUITE_X25519,
+  verifyMLDSA65Sync,
   KEY_TREE_SUITE_XWING,
   buildTreeEpochUpdate,
   openTreeEpoch,
@@ -245,3 +241,7 @@ export async function queryFederatedSql(
 ): ReturnType<typeof QueryFederatedSqlFn> {
   return (await import('./sql-extensions.js')).queryFederatedSql(...args)
 }
+
+export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isSigningPublicKeyHex, isSignatureHex, generateSigningKeyPair, importSigningPrivateKey, exportSigningPrivateKey, importSigningPublicKey, signingPublicKey, destroySigningPrivateKey, signMLDSA65, verifyMLDSA65, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync, type SigningPrivateKey, type SigningKeyPair } from '@chronolog/protocol'
+
+export { XWING_PUBLIC_KEY_BYTES, XWING_SECRET_KEY_BYTES, XWING_ENCAPSULATED_KEY_BYTES, generateXWingKeyPair, xwingPublicKeyFromSeed, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'

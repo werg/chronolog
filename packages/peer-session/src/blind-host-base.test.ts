@@ -11,7 +11,7 @@ import { bytesToHex } from '@chronolog/canonical'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
-import { createPqWrapKeyPair, createWrapKeyPair } from './wrap-keys.js'
+import { createWrapKeyPair } from './wrap-keys.js'
 import { controlStateBaseFromBundle, openBlindHostControl, replayBlindHostControl, type BlindHostControl } from './blind-host.js'
 import type { ApplicationSession } from './session.js'
 
@@ -26,7 +26,7 @@ const input = (raw: Uint8Array) => {
 async function member() {
   const identity = await createSigningIdentity()
   const wrap = await createWrapKeyPair()
-  return { publicKey: identity.publicKey, wrapKey: wrap.publicKey, pqWrapKey: createPqWrapKeyPair().publicKey }
+  return { publicKey: identity.publicKey, wrapKey: wrap.publicKey, }
 }
 
 type Epoch = { readonly boxesRef?: string }
@@ -36,7 +36,7 @@ const epochOf = (session: ApplicationSession, epoch: number): Epoch =>
 async function page() {
   const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
   const created = await createLogGenesis({
-    creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, ...(device.pqWrapKey ? { pqWrapKey: device.pqWrapKey.publicKey } : {}), reader: true, writer: true, administrator: true },
+    creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true, administrator: true },
     privateLog: true,
     snapshotTrust: 'administrators',
     topics: { notes: { module: 'chronolog/crdt', export: 'lwwMap' } },
