@@ -5,6 +5,7 @@ import { decodeLogGenesis, encodeLogGenesis, generateSigningKeyPair, genesisLogI
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createDeviceRegistryGenesis } from '../../materializer/src/std/device-registry.js'
 import { createReplayCheckpoint } from '../../materializer/src/replay-derivation.js'
+import { createDeviceRegistryCasProofVerifier, putDeviceRegistryProjectionProof } from '../../materializer/src/device-registry-proof-cas.js'
 import { createDeviceRegistryProofVerifier, DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED } from '../../materializer/src/device-registry-proof.js'
 import { DEVICE_REGISTRY_METERED_VERIFIER_SHA256 } from '../../materializer/src/device-registry-proof-artifact.js'
 import { FuelMeter } from '../../materializer/src/wasm-sandbox.js'
@@ -110,8 +111,23 @@ describe('qualified device registry proofs and independent replay', () => {
       }
       await expect(createDeviceRegistryProofVerifier(Uint8Array.of(0))).rejects.toThrow('DEVICE_PROOF_VERIFIER_MISMATCH')
       const empty = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0))
+      await expect(createDeviceRegistryProofVerifier(undefined, { precompiledModules: { ['00'.repeat(32)]: module } })).rejects.toThrow('DEVICE_PROOF_VERIFIER_MISMATCH')
       await expect(createDeviceRegistryProofVerifier(undefined, { precompiledModules: { [DEVICE_REGISTRY_METERED_VERIFIER_SHA256]: empty } })).rejects.toThrow('DEVICE_PROOF_ABI_INVALID')
       expect(compile).not.toHaveBeenCalled()
     } finally { compile.mockRestore() }
   }, 30000)
+
+  it('rejects oversized proof publication and unpinned CAS verifier construction before storage work', async () => {
+    const proof = { receipt: await load('receipt.bin'), journal: await load('journal.json') }
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const put = vi.spyOn(cas, 'put'), get = vi.spyOn(cas, 'get')
+    for (const candidate of [
+      { ...proof, receipt: new Uint8Array() },
+      { ...proof, receipt: new Uint8Array(1024 * 1024 + 1) },
+      { ...proof, journal: new Uint8Array(32769) },
+    ]) await expect(putDeviceRegistryProjectionProof(cas, candidate)).rejects.toThrow('DEVICE_PROOF_BYTES_INVALID')
+    await expect(createDeviceRegistryCasProofVerifier({ cas, wasm: Uint8Array.of(0) })).rejects.toThrow('DEVICE_PROOF_VERIFIER_MISMATCH')
+    expect(put).not.toHaveBeenCalled()
+    expect(get).not.toHaveBeenCalled()
+  })
 })

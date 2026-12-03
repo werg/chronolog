@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { createPinnedDeviceRegistryProofVerifier } from '../../packages/materializer/src/device-registry-proof-runtime.js'
+import { createDeviceRegistryProofVerifier } from '../../packages/materializer/src/device-registry-proof.js'
 import { DEVICE_REGISTRY_METERED_VERIFIER_SHA256, DEVICE_REGISTRY_VERIFIER_SHA256 } from '../../packages/materializer/src/device-registry-proof-artifact.js'
 import type { DeviceRegistryProjection } from '../../packages/materializer/src/device-registry-proof.js'
 import { FuelMeter, hostBytesFuel } from '../../packages/materializer/src/wasm-sandbox.js'
@@ -39,7 +39,7 @@ export async function runProofPlatformProbe(input: ProofPlatformInput, mode: 'dy
   const raw = Uint8Array.from(input.wasm), metered = Uint8Array.from(input.metered)
   require(bytesToHex(sha256Sync(raw)) === DEVICE_REGISTRY_VERIFIER_SHA256, 'Raw verifier pin mismatch')
   require(bytesToHex(sha256Sync(metered)) === DEVICE_REGISTRY_METERED_VERIFIER_SHA256, 'Metered verifier pin mismatch')
-  await rejectsAsync(() => createPinnedDeviceRegistryProofVerifier(Uint8Array.of(0)), 'DEVICE_PROOF_VERIFIER_MISMATCH')
+  await rejectsAsync(() => createDeviceRegistryProofVerifier(Uint8Array.of(0)), 'DEVICE_PROOF_VERIFIER_MISMATCH')
   const module = mode === 'static' ? compiled : undefined
   require(mode !== 'static' || module instanceof WebAssembly.Module, 'Static verifier module required')
   const originalCompile = WebAssembly.compile
@@ -49,7 +49,7 @@ export async function runProofPlatformProbe(input: ProofPlatformInput, mode: 'dy
     throw new Error('Runtime WASM compilation forbidden in the static qualification path')
   })
   try {
-    const verifier = await createPinnedDeviceRegistryProofVerifier(mode === 'dynamic' ? raw : undefined,
+    const verifier = await createDeviceRegistryProofVerifier(mode === 'dynamic' ? raw : undefined,
       module === undefined ? {} : { precompiledModules: { [DEVICE_REGISTRY_METERED_VERIFIER_SHA256]: module } })
     const results = []
     for (const fixture of input.fixtures) {

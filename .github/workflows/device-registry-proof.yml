@@ -2,32 +2,23 @@ name: Real device registry STARKs
 
 on:
   pull_request:
-    paths:
-      - 'proofs/device-registry/**'
-      - 'packages/materializer/src/device-registry-proof*'
-      - 'packages/materializer/src/observation-proof-verifier.ts'
-      - 'packages/materializer/src/observations.ts'
-      - 'packages/materializer/src/std/device-registry.ts'
-      - 'packages/materializer/src/wasm-sandbox.ts'
-      - 'packages/verify/src/device-registry*'
-      - 'test/device-registry-proof/**'
-      - 'tools/*device-registry*'
-      - 'packages/canonical/**'
-      - 'packages/protocol/**'
-      - 'packages/crypto/**'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - '.github/workflows/device-registry-proof.yml'
   workflow_dispatch:
+    inputs:
+      regenerate:
+        description: Generate fresh real receipts, including all segment and Keccak proofs
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
-# Preserve the in-flight fresh receipt run while consumer fixes are published.
+# Qualification runs on every PR; unchanged committed receipts still undergo
+# fresh native, Node, Chromium and workerd verification against rebuilt pins.
 # Completed build and proof-stage artifacts remain available for diagnosis.
 concurrency:
   group: device-registry-proof-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   RAYON_NUM_THREADS: '2'
@@ -38,6 +29,9 @@ jobs:
     name: Reproducible build (${{ matrix.layout }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      # Both independent checkouts select the same path from the same commit.
+      regenerate: ${{ steps.fixtures.outputs.regenerate }}
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +44,20 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: ${{ matrix.layout }}
+      - id: fixtures
+        name: Select committed receipts or fresh regeneration
+        env:
+          FORCE_REGENERATION: ${{ github.event_name == 'workflow_dispatch' && inputs.regenerate }}
+        run: |
+          regenerate=false
+          if [ "$FORCE_REGENERATION" = true ]; then regenerate=true; fi
+          for directory in proofs/device-registry/fixtures proofs/device-registry/fixtures/admission; do
+            for file in receipt.bin journal.json unresolved-receipt.bin; do
+              if [ ! -f "$directory/$file" ]; then regenerate=true; fi
+            done
+          done
+          printf 'regenerate=%s\n' "$regenerate" >> "$GITHUB_OUTPUT"
+          printf 'Fresh receipt generation required: %s\n' "$regenerate"
       - uses: pnpm/action-setup@v6
         with:
           package_json_file: ${{ matrix.layout }}/package.json
@@ -107,6 +115,7 @@ jobs:
 
   prepare:
     needs: build
+    if: ${{ needs.build.outputs.regenerate == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -145,7 +154,8 @@ jobs:
           retention-days: 7
 
   prove:
-    needs: prepare
+    needs: [build, prepare]
+    if: ${{ needs.build.outputs.regenerate == 'true' && needs.prepare.result == 'success' }}
     name: Prove ${{ matrix.fixture }} ${{ matrix.kind }} ${{ matrix.index }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -185,6 +195,7 @@ jobs:
 
   assemble:
     needs: [build, prepare, prove]
+    if: ${{ needs.build.outputs.regenerate == 'true' && needs.prepare.result == 'success' && needs.prove.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -236,10 +247,35 @@ jobs:
           retention-days: 30
 
   portable-verification:
-    needs: assemble
+    needs: [build, prepare, prove, assemble]
+    # A committed receipt deliberately skips proving jobs. Their skip must not
+    # skip the acceptance gate, and an actual prerequisite failure must fail it.
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Require successful prerequisites for the selected receipt path
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          PROVE_RESULT: ${{ needs.prove.result }}
+          ASSEMBLE_RESULT: ${{ needs.assemble.result }}
+          REGENERATE: ${{ needs.build.outputs.regenerate }}
+        run: |
+          test "$BUILD_RESULT" = success
+          case "$REGENERATE" in
+            true)
+              test "$PREPARE_RESULT" = success
+              test "$PROVE_RESULT" = success
+              test "$ASSEMBLE_RESULT" = success
+              ;;
+            false)
+              test "$PREPARE_RESULT" = skipped
+              test "$PROVE_RESULT" = skipped
+              test "$ASSEMBLE_RESULT" = skipped
+              ;;
+            *) exit 1 ;;
+          esac
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -253,23 +289,55 @@ jobs:
       - run: npm install --prefix artifacts/pq-runtime --ignore-scripts --no-audit --no-fund --save-exact workerd@1.20261110.1
       - uses: actions/download-artifact@v6
         with:
-          name: proof-build-reference
-          path: artifacts/proof-build
+          pattern: proof-build-*
+          path: artifacts/builds
       - uses: actions/download-artifact@v6
+        if: ${{ needs.build.outputs.regenerate == 'true' }}
         with:
           pattern: proof-receipt-*
           merge-multiple: true
           path: artifacts/proof-receipts
-      - name: Test the exact freshly built pinned verifier
+      - name: Select the committed real receipts
+        if: ${{ needs.build.outputs.regenerate == 'false' }}
         run: |
-          test "$(cat artifacts/proof-build/source.txt)" = "$(git rev-parse HEAD)"
-          cmp artifacts/proof-build/device-registry-proof-artifact.ts packages/materializer/src/device-registry-proof-artifact.ts
-          cmp artifacts/proof-build/image-id.rs proofs/device-registry/verifier/src/image-id.rs
-          node tools/test-device-registry-proof-platforms.mjs --build artifacts/proof-build --receipts artifacts/proof-receipts --workerd-package artifacts/pq-runtime/node_modules/workerd
+          mkdir -p artifacts/proof-receipts
+          for fixture in projection admission; do
+            directory=proofs/device-registry/fixtures
+            if [ "$fixture" = admission ]; then directory="$directory/admission"; fi
+            cp "$directory/receipt.bin" "artifacts/proof-receipts/$fixture.bin"
+            cp "$directory/journal.json" "artifacts/proof-receipts/$fixture.json"
+            cp "$directory/unresolved-receipt.bin" "artifacts/proof-receipts/$fixture-unresolved.bin"
+          done
+      - name: Require reproducible builds and the exact committed verifier assets
+        run: |
+          for file in device-registry-verifier.wasm device-registry-verifier-metered.wasm device-registry-proof-artifact.ts image-id.rs source.txt; do
+            cmp "artifacts/builds/proof-build-reference/$file" "artifacts/builds/proof-build-independent-path/$file"
+          done
+          test "$(cat artifacts/builds/proof-build-reference/source.txt)" = "$(git rev-parse HEAD)"
+          cmp artifacts/builds/proof-build-reference/device-registry-proof-artifact.ts packages/materializer/src/device-registry-proof-artifact.ts
+          cmp artifacts/builds/proof-build-reference/image-id.rs proofs/device-registry/verifier/src/image-id.rs
+          for file in device-registry-verifier.wasm device-registry-verifier-metered.wasm; do
+            cmp "artifacts/builds/proof-build-reference/$file" "packages/materializer/assets/$file"
+          done
+      - name: Verify the selected receipts with the freshly built native verifier
+        run: |
+          mkdir -p artifacts/proof-runtime
+          tar -xzf artifacts/builds/proof-build-reference/runtime.tar.gz -C artifacts/proof-runtime
+          for fixture in projection admission; do
+            artifacts/proof-runtime/prover verify "artifacts/proof-receipts/$fixture.bin" "artifacts/proof-receipts/$fixture.json"
+            artifacts/proof-runtime/prover verify-conditional "artifacts/proof-receipts/$fixture-unresolved.bin" "artifacts/proof-receipts/$fixture.json"
+          done
+      - id: qualify
+        name: Require actual acceptance and negative cases in Node, Chromium and workerd
+        run: >-
+          node tools/test-device-registry-proof-platforms.mjs
+          --build artifacts/builds/proof-build-reference
+          --receipts artifacts/proof-receipts
+          --workerd-package artifacts/pq-runtime/node_modules/workerd
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: proof-platform-qualification
           path: artifacts/device-registry-proof-platforms/
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30

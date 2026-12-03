@@ -79,20 +79,21 @@ The profile bounds signed history to 1,024 operations and 16 MiB. A conservative
 
 Every contributing author must have membership witnessed at a canonical prefix of the same verified source replay, including genesis. Former members' rejected and backdated operations are retained. This prevents never-enrolled outsiders from expanding the source knowledge set merely by signing meaningless histories. Open sources remain sybil-open; authorized/former-member flooding and finite storage/transport quotas remain availability limits. Invalid or unavailable references do not exhaust a consensus-wide raw-reference count and invalidate the whole context.
 
-The former optional `risc0-device-registry/v1` ZK profile is retired. Its pinned
-guest and receipts verify classical Ed25519/X25519 semantics and cannot establish
-current ML-DSA/X-Wing device authorization. Active proof APIs reject it with
-`DEVICE_PROOF_PROFILE_UNSUPPORTED`, including genuine historical receipts and
-precompiled verifier modules. Session packages do not ship the old verifier WASM.
+The fixed `risc0-device-registry/v2` profile proves the bounded
+`chronolog-device-registry/v2` predicate with a succinct RISC Zero 3.1.0 STARK.
+It checks full ML-DSA-65 signing identities and X-Wing recipients, binds the
+source and target, and keeps permanent device tombstones. The public journal
+reveals the exact query, covered operation IDs and Boolean result; the signed
+history witness stays with its holder. Independently verified full replay can
+establish the same predicate when sharing that history is appropriate.
 
-The ordinary `chronolog-device-registry/v2` registry remains available through
-independently verified full replay. It checks full ML-DSA-65 signing identities
-and X-Wing recipients, binds the target, and keeps permanent device tombstones.
-An experimental Rust guest now checks ML-DSA operations and agrees with native
-and QuickJS replay, but it has no completed qualified proof receipts. See
-[the guest and remaining proof qualification work](../proofs/device-registry/README.md)
-for the exact scope. Private-witness authorization remains disabled pending
-complete receipts, proof-system review and measured verifier/runtime qualification.
+The receiver pins the verifier and program image locally and checks exact journal
+bytes, query binding, successful execution and resolved assumptions. Proofs of
+false predicates still contribute coverage. A later source removal learned
+through full replay dominates an older true proof, including after redelivery or
+cold restoration. Target governance still decides the granted role. Static
+Worker modules are trusted build inputs, never selected by a proof publisher.
+See [the supported statement and verification limits](../proofs/device-registry/README.md).
 
 ## Snapshots and retained history
 
@@ -104,7 +105,7 @@ If new evidence reaches an older history-free frontier, the session discards the
 
 ## Verification
 
-The tests cover forged statements, strict ancestry, union laws, cross-projection knowledge, cold replay, blind-host parity, source disclosure withdrawal, maintained device admission, source-controller removal/re-admission, independent key exposure, PQ device-registry replay, and rejection of unqualified proof evidence at every authorization boundary. The wider verification suite includes finite-state models and adversarial/differential tests. These checks do not constitute a formal proof that the full implementation is correct or an external cryptographic audit.
+The tests cover forged statements, strict ancestry, union laws, cross-projection knowledge, cold replay, blind-host parity, source disclosure withdrawal, maintained device admission, source-controller removal/re-admission, independent key exposure, PQ device-registry replay, real private-proof admission and revocation, exact proof/journal/query binding, and bounded verification at every authorization boundary. The wider verification suite includes finite-state models and adversarial/differential tests. These checks do not constitute a formal proof that the full implementation is correct or an external cryptographic audit.
 
 ## Runtime pin
 

@@ -1,213 +1,261 @@
 {
-  "format": "chronolog-device-registry-qualification/v2",
-  "date": "2026-12-03",
-  "profile": "risc0-device-registry/v2",
-  "receiptFormat": "RISC Zero 3.1.0 succinct STARK, Poseidon2, resolved assumptions",
-  "guest": {
-    "imageId": [
-      216537276,
-      2590366450,
-      800383062,
-      525832797,
-      433236301,
-      3757992203,
-      1656928145,
-      279144432
-    ],
-    "elfSha256": "787b5775342922fddc9bd3ab2fd1cff56db8ed74d8498f7f9ef97a29df6c0ecd",
-    "recursionControlRoot": "e6feef13db7aed4a731c7b0852de1f5c89b137726073f625d05333184d3a551d",
-    "keccakControlRoot": "abd93866a6878528f29ffc6ea6d9e428cc9ad020a540dd11f1d45e5e9bb6db71",
-    "rv32MaximumPo2": 18,
-    "keccakPo2": 16,
-    "recursionPo2": 18
-  },
-  "verifier": {
-    "raw": {
-      "bytes": 1576536,
-      "sha256": "7893587e2485987a6d390bf89876eabee3b13ada011a01078fb93f651de600b0"
-    },
-    "metered": {
-      "bytes": 1689302,
-      "sha256": "1c2d9c2db3a323112a140c9c62817b077f0fce0ccb092ac527a59e70c02c40a0"
-    },
-    "nativeVerifier": {
-      "bytes": 2131872,
-      "sha256": "a81f591f92dc3539340292fc2e512e2510aa7765e6c5f6e72af3f80559952458"
-    },
-    "nativeProducer": {
-      "bytes": 5375464,
-      "sha256": "4ebe92f1a68a0df050503a9ebc8aff900eb4af672b6e7479675c4d3433e6553b"
-    }
-  },
-  "limits": {
-    "receiptBytes": 1048576,
-    "journalBytes": 32768,
-    "linearMemoryBytes": 16777216,
-    "proofFuel": 2000000
-  },
-  "fixtures": [
-    {
-      "name": "registry",
-      "directory": "proofs/device-registry/fixtures",
-      "receipt": {
-        "bytes": 236537,
-        "sha256": "34c691484c018c84db5e8c2a5599585e78a5a8d0438e66a97c4f7c37de028a27"
-      },
-      "journal": {
-        "bytes": 6661,
-        "sha256": "480ff2e69ad84ee3369fa5cdb2d681c23a4c9a6238aa011f4b9418cc38b1b064"
-      },
-      "unresolvedReceipt": {
-        "bytes": 236616,
-        "sha256": "75f4b7c7912c2e8697e0faeeec1d3fafc78db0234e2a07773ac3c52546d3ef48"
-      },
-      "witness": {
-        "bytes": 63695,
-        "sha256": "701ede245a8c54dcc4ed727ad8f31eaff62b3596153954b1c5be4b4a69626d57"
-      },
-      "expectedStatement": {
-        "bytes": 6662,
-        "sha256": "72c8b2d1eca3b8abc095699efeb9d54d513e3ac68b440d8ef5ae7bb48caf7068"
-      },
-      "segments": 31,
-      "userCycles": 6241552,
-      "keccakBatches": 1
-    },
-    {
-      "name": "admission",
-      "directory": "proofs/device-registry/fixtures/admission",
-      "receipt": {
-        "bytes": 236537,
-        "sha256": "b987e67256cadc4ab8547d552ffcadf454bacc9c3887cfe708998a5ddc23da62"
-      },
-      "journal": {
-        "bytes": 6661,
-        "sha256": "ba3bbd57c0ebba2fc596d4b44202575ad897e24ab1b372ba50550e15f7c34f4b"
-      },
-      "unresolvedReceipt": {
-        "bytes": 236616,
-        "sha256": "02ecafc76af0d043c556e2c93e546b4f9aebd82b99efeceebdad685dab5c8a6b"
-      },
-      "witness": {
-        "bytes": 60368,
-        "sha256": "043d9205c1d013362d3d09e8faf89dc73523873f858c55b9aa0e7860dcd80048"
-      },
-      "expectedStatement": {
-        "bytes": 6662,
-        "sha256": "14f948de79da51a778297a38e94a33cbfc3cc8cdc75e333587ba2d67f540fb4c"
-      },
-      "segments": 31,
-      "userCycles": 6222892,
-      "keccakBatches": 1
-    }
-  ],
+  "format": "chronolog-device-registry-proof-qualification/v2",
+  "source": "9f43d0e6d6a0b852c47ad71c3a09e816bb457a5a",
+  "sourceTree": "2d19c58c1e2bbf851affc2d5876170a0b0e80e12",
+  "dirty": false,
+  "artifactSource": "provided-build-directory",
+  "receiptSource": "provided-receipt-directory",
+  "artifactDirectory": "artifacts/build",
+  "receiptDirectory": "artifacts/proof-receipts",
+  "receiptProfile": "risc0-3.1.0-succinct-stark",
+  "verifierSha256": "7893587e2485987a6d390bf89876eabee3b13ada011a01078fb93f651de600b0",
+  "meteredVerifierSha256": "1c2d9c2db3a323112a140c9c62817b077f0fce0ccb092ac527a59e70c02c40a0",
   "runtimes": [
     {
-      "name": "node",
+      "runtime": "node",
+      "status": "passed",
+      "response": {
+        "mode": "dynamic",
+        "compilationAttempted": false,
+        "results": [
+          {
+            "fixture": "projection",
+            "fuelUsed": 51645,
+            "receiptBytes": 236537,
+            "journalBytes": 6661,
+            "receiptSha256": "193ed9187511f57a0159b95fbb60033d554bc3255d453c72c0b0b7b68e306914",
+            "journalSha256": "480ff2e69ad84ee3369fa5cdb2d681c23a4c9a6238aa011f4b9418cc38b1b064",
+            "statement": {
+              "format": "chronolog-device-registry-projection/v2",
+              "source": "4f6209547f8f57eaee03d0c41c4480343b7142197e440df13ac38d983d6e5865",
+              "target": "abababababababababababababababababababababababababababababababab",
+              "publicKey": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+              "wrapKey": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+              "coverage": [
+                "7e051d4fed270b801dc64c7d30241db6fd2ec485d4499d5cb30e4f6d5dbc6d01"
+              ],
+              "valid": true
+            }
+          },
+          {
+            "fixture": "admission",
+            "fuelUsed": 51644,
+            "receiptBytes": 236537,
+            "journalBytes": 6661,
+            "receiptSha256": "372ed368344d2dc4dd39d1c5eb4d216d181bb2afce061819bd0b442415ba33ea",
+            "journalSha256": "ba3bbd57c0ebba2fc596d4b44202575ad897e24ab1b372ba50550e15f7c34f4b",
+            "statement": {
+              "format": "chronolog-device-registry-projection/v2",
+              "source": "d4f07ad64281664eec76343c44a98f9c70142650448497acd075b8283f0cfb92",
+              "target": "371f17e9f75d78e19487db876245a897cd28aeeb142ec90cc8e8f9ecc0225445",
+              "publicKey": "ea4c95c055f2bca9ea515d3ae0535168a5448b7a688ffd607c02f2d1e3fc8f5fb472f48909b8b6cf6a3cbef265b1af759dc3aea1c17abe2e8f353d0deb199ebbba52ad8d17414c16a00ac454a2656624e2bd108569167d27e5832efe884e3d1912c6ff2c97b6bc7474453eeeeb087796398ec103a8473487ac7a6656a7ba51674984262bd4ecfaad55d13858229ea6c760c845d57ad3afb1761890139fecbc3325614d59e6c3437afd64f9da4a08301fa774c23268de816e0ad472ccf885837001da70617f5ca11db78d753c2f7fbb4f531af43b0ef2ff4fad5b12977ea96701e7464264bc797095c4667d6f9a1ac45171aa744e58aa7622ff356ff63e225a87cf66f7b7226add93fcdce9d29f61405085fbf445919fc7c164e504fe0d7e93349ce51557e4f7ccc94918dafaaa4302fa50e36a9766d74791000305651c6a2a0bc8b7cb604b3954c6012d2d7f20fa7fcbbb34b68ab37ea37f1f03fe9543b8eae671609a52643cfa4247e0bde084f9128119813af3c6e201b11c853eb7bfa2bf981ac9553c8d24c728a7f03245df7c3ff3bbf24914839ea00cec372afb1ac80a6c1ef40cfa760220e25eb8986a52df121372b90571a195f552a9d72e65a242abff9b58af48d67de909366cc26db3eb7be3f9c8000438cebaa9e04330a5fc536ede90aa93996f3d61d01d30cbcdef1f74b9cee4bc1dc6f3e7216acb6bff2e48e600bf2cbbd987c471ca06ee74d18b9ac3baed4eb3f030576bdd0adf7560943fd494b4456671db797ec78a3342c489d66bd872ef382cba4dcbcbdea5b374b1bb53d7936945027c230a608152418551c41200785e6dc20ca02fd9743327c7c5cb90be4e6bb6a1b121f98b838abc1673295e34add90e4d9db6cfc22f8a083827f506e884c7f1ee5a7a22274d2b3cf1ca653ad6ceb16149d93f483993b45be1b49649d05a47bd28198ae94d0ccf49a8e8344331363fc4c6f7294fe375d0552af2b24e28fc6d64afd741e064bb62af3b7e0e6eef66fb1df984d8abf2d6c13b3c5102ca77315bdb7b55f742a6618b12743a369cf24533de5a4509183b4fde87ff48ab1178e958dce68fe9f8088e1ecdf155b36539e7fc12a5b50b4381067b80564ab69e12b529cabdf0ec580b610d969e0253d0a49efe8eacfc4ca39512977ece35e560fceba2728b8991b819593e58536f75515d35375171c499be59744f154a99aad5697a98fa83ee51ff20c39fc62f7517f2f1a3b4aebc0f295386ce250e1462288b0ed15688b96fe45c51c078bf5ecedba2a92928efaca6a84a6479ea61969ced2193fa6dadcef5682c12aac341603a4ad9127c59d29a54c5ee84da24f9bdf6a5147a309e3da7e3e1b048a6f3ea21caaac941de5b5d0066313d2be53fba27a3a46035143d12ee87cbf7a9d58aa5b612d2dd36f91d964b5d2b65a2630d947fd0e049402e5d20442360d3aec88635ebca0b10cbf75abaf47cbdf8dc330889898de2c0c112f599eac446ff666e0e44d4fbbd59e411e5b9ab46a751a04b386551f0f961d42b8e87bc6e51607d448b2688695dedddd09a6524253f4b27e9a045786d009be3b6900263ccd7f0eb1005cf5d8615b46583b9f9be3090e6f35231003e261c82831aa6a776ff196356e594ae3e364551a1fdc4718be8d6085da9a39d7fc7bb1415ba37e339dc7bf5bdd4d723eddf722a7cb5a5ba048fd9e2e468ca11dfda0a0b6ffae05964ec17199bb8871a0254bf457fb1b115ca159749678e549efbe42f4abe71635541d492dff921621419cd7ef088719240ec573a6af7554b884a234ee4905bb44ee8ee89170266966c2e0848f28c49485ad5bcd31cc40c197b2bd4ce188473d7dadf874a053a189b0212556b3c989c63a9e90aa215a288bcafa1b7f5b3913d5e383a7fc1a4d51aeedd565bc88a0be1d166ad81d030b7dc1b4ba0e75924b4acae56c94b79bb2e8abb1d40f1131e114534b40e41651cc8502f9e2d89461942ffd72c8497f03cb7257c7c33a9fd7f235aa130ade0c227bb2612b2d6ffeabb0a5f7c41dcf5d887b644f7f6b00d6ab7bf687c16650d9efcddbf521a4898948f133b1b0d67d29fe5bc127731d3d972dd9c77d16225f1860f22c4dc1a2c5af839f54501b6efbf27ffd294a4139236f13684453df4618838b5fc12f009cd6d4d86f197ac89f8f3e208cb47a3e96754e76181f2cd43fe16f58635ddeb6469e1231f2adec932e8b35c58f9929067f0947be15f99d957123cc2b178fe8e166163bf94bbb2ed67422415fe49602f2e2b301dd7a428b29b831d810f395c72116386b77e2797865a56087cfddeb86b4ab9513b5382b9f703a12eb1958ce0898ca71f88d7de80d0fa8876b3988f9928daadbad772ef350cd3ebd3677dde853f689c40dd0cc6254c13e533cfd2e81b39a85ca05d743a9656bc38d3250a95a9113458ffe934b1ff5691ef5a0aa59de0cc147046b466a2f9cbd60b02114e62984ec6e433891294197ff68fe88775320994d5f7a652c16d99603bcc545c719737f6b424da059a680bafccd25ff1f767ae9972103fbd93d5c4faf08460795f27c9a1057862c2c8af1eb7b2f614c4c65d88272cc2b21cad12b3d15c176c6a9df6f568893617931fffcfc814ae360e9bf2951a8e19581376a314c81aff172642a6a7d6c94a6094b1ce764d65d9c9cb2aaad0b8da28ff1934b7942bb650f813e44b754688576ab21526e8afc300b4b4127c1abcbad5588ecb0e5d6c12e412f4b861660b1da31c56735a",
+              "wrapKey": "4800a82e23042e906be7ec0277da359b3c01c7d4253751b5d59629061569065742d002c22bfbcd243772afcc2a32e7c2928614a3a942fc114147160b90c973634b58ce886ac631c4dee625891b394c7a548fb10a05ac1ca5b99a56053d3390138a015465736a7ba30c42bc8e2fc681a7c7928efc91a27ac85d8121cce6330fa69ae7b2bb139a05d1803a1ed4c68d952b8a7720c8e90867796801f520f60bbc2d9c205ddc559e2bb204c19b3c8c887e8329b56135ad7a9d21e638b7a144d370ab3433671dc9aa01a1b2d12a01ae7017883263eeb9888935b154008d96e7b17a031ba6a26055c49985c768777bccd94c5d678c8ac4dca2e88979e9a23e7bea2e86a8cd0dc32d7827cac1a903c48b6c49856f0bf9cf3029cd30a84d664b0ee6c77e3ee58347a01328e22b0f2273de418f29eb3995b27d8cc28793c098c60a015b195b13a6bb6ab9092d524c40965e3ad77135f090885170e9c576d6a03f6208cf728a276a46c3c2f69fe5f342559aca377cb0f528857965ac5310cc0b0b7ac0129124b02bb11b9cb650c23e057e154810f9802763ec7a594a0f227b4147105dcea1403f23827a5b0f02d0299cb8ce24185534a23151b8c5a81a841c7314765944fda2c6d4405996f4adc1a2c8e291aacd531355b9cbe36b006f6520f51b4ea8b22f94c186a8e55ad54661cf2c3659ea68f7db6c8fd77893c30a59d834fb11a6ab2a122571a4cda63a34b147376895d621bb5837846691c88e2824d75a2c7463675396404c5a80b3a20e4bf9906b84c52769b9f5c085faf2482734c636941e17b06c79a66b52aa6baff211a7620c65fc7612d2baba387d6d45c7ad22c72ef15583b4a1890a93dd3358381922c56b54c8629392103aa48191994b9ebc282b845c7d9b380d3dd9bf5dc5bf38e843cd0b82da68919d34020916375724c64d363164120a392a6fb7f14b2d75a0ecc366ce28bb80d4778f0a4c5ae05235f4c161e14634d760d0c47961eb791ae77fc30902194a5129a38a41132c10a05dfedc31f43c4424b0908502c68bcba823902c4c7b5793b2a420926e95a39d247091b2c20c5cd21b17c1622cd1be528678c3309730738355477e38d3b4df1278316025c2e2103465ccab64b259b2a1d4424361006a02e3115f715348fa6e781ca7b0fb1ff2e134a9181a2c0aa8d7d83c07b324587061b2c84154418d7dd4425f0c7c28851dfdf7c4989a0902d90a780a3c99cb64e3b7138c03796faa3f705a70bc8a05f2127a231c13e863ca67d03c9e552468e7282119643680ce2b71aa0e581e4f30ab2b14bb90e333f960cb9ba5b81ec5acf238761a7937774614c1aa82d46ca5d74cc41141574ee4931ccbc63f995770778862a2cbd6d239ef15815815584c2c155c86875b5b76bfb100da3701f5c0209ee73365d9119df63ea4d6cbeb3cc1ab432ae2f62b7e291c0fc832f080b9352469b5e64c6a839f0c8b05936b6f962b5d86f23ea23b6437125176926545ca41256185f68babb63787f6f688d49c6f5cec990755977a2b15019518ff54041e331a1ce403d4d4a3a8a9b35fea2f89137def9b81a6a098a10390e596221d4156972799d92545fd0b845a50baec3244de4902c9bc67d59c4298653eae3c4441f1b390f86ad9858ee502a3a71242691bc2108275d0d5dc86b850134fb6a052f3e15493c965b765960297aad1751b0b57f9ea41d15eab0aba25",
+              "coverage": [
+                "598c6fbcced0c4fb550a0dcaafc2e40885e7bf6d755d9674a9af72829f58368b"
+              ],
+              "valid": true
+            }
+          }
+        ]
+      },
       "version": "v24.22.3",
-      "abiCasesPassed": 25,
-      "trustedStaticModule": false,
-      "maximumObservedLinearMemoryBytes": 2490368,
-      "positiveReceipts": [
-        {
-          "fixture": "registry",
-          "meteredAbiInstructions": "516360836",
-          "meteredAbiFuel": 51637,
-          "adapterFuel": 51645,
-          "peakLinearMemoryBytes": 2490368
-        },
-        {
-          "fixture": "admission",
-          "meteredAbiInstructions": "516355010",
-          "meteredAbiFuel": 51636,
-          "adapterFuel": 51644,
-          "peakLinearMemoryBytes": 2490368
-        }
-      ]
+      "staticResponse": {
+        "mode": "static",
+        "compilationAttempted": false,
+        "results": [
+          {
+            "fixture": "projection",
+            "fuelUsed": 51645,
+            "receiptBytes": 236537,
+            "journalBytes": 6661,
+            "receiptSha256": "193ed9187511f57a0159b95fbb60033d554bc3255d453c72c0b0b7b68e306914",
+            "journalSha256": "480ff2e69ad84ee3369fa5cdb2d681c23a4c9a6238aa011f4b9418cc38b1b064",
+            "statement": {
+              "format": "chronolog-device-registry-projection/v2",
+              "source": "4f6209547f8f57eaee03d0c41c4480343b7142197e440df13ac38d983d6e5865",
+              "target": "abababababababababababababababababababababababababababababababab",
+              "publicKey": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+              "wrapKey": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+              "coverage": [
+                "7e051d4fed270b801dc64c7d30241db6fd2ec485d4499d5cb30e4f6d5dbc6d01"
+              ],
+              "valid": true
+            }
+          },
+          {
+            "fixture": "admission",
+            "fuelUsed": 51644,
+            "receiptBytes": 236537,
+            "journalBytes": 6661,
+            "receiptSha256": "372ed368344d2dc4dd39d1c5eb4d216d181bb2afce061819bd0b442415ba33ea",
+            "journalSha256": "ba3bbd57c0ebba2fc596d4b44202575ad897e24ab1b372ba50550e15f7c34f4b",
+            "statement": {
+              "format": "chronolog-device-registry-projection/v2",
+              "source": "d4f07ad64281664eec76343c44a98f9c70142650448497acd075b8283f0cfb92",
+              "target": "371f17e9f75d78e19487db876245a897cd28aeeb142ec90cc8e8f9ecc0225445",
+              "publicKey": "ea4c95c055f2bca9ea515d3ae0535168a5448b7a688ffd607c02f2d1e3fc8f5fb472f48909b8b6cf6a3cbef265b1af759dc3aea1c17abe2e8f353d0deb199ebbba52ad8d17414c16a00ac454a2656624e2bd108569167d27e5832efe884e3d1912c6ff2c97b6bc7474453eeeeb087796398ec103a8473487ac7a6656a7ba51674984262bd4ecfaad55d13858229ea6c760c845d57ad3afb1761890139fecbc3325614d59e6c3437afd64f9da4a08301fa774c23268de816e0ad472ccf885837001da70617f5ca11db78d753c2f7fbb4f531af43b0ef2ff4fad5b12977ea96701e7464264bc797095c4667d6f9a1ac45171aa744e58aa7622ff356ff63e225a87cf66f7b7226add93fcdce9d29f61405085fbf445919fc7c164e504fe0d7e93349ce51557e4f7ccc94918dafaaa4302fa50e36a9766d74791000305651c6a2a0bc8b7cb604b3954c6012d2d7f20fa7fcbbb34b68ab37ea37f1f03fe9543b8eae671609a52643cfa4247e0bde084f9128119813af3c6e201b11c853eb7bfa2bf981ac9553c8d24c728a7f03245df7c3ff3bbf24914839ea00cec372afb1ac80a6c1ef40cfa760220e25eb8986a52df121372b90571a195f552a9d72e65a242abff9b58af48d67de909366cc26db3eb7be3f9c8000438cebaa9e04330a5fc536ede90aa93996f3d61d01d30cbcdef1f74b9cee4bc1dc6f3e7216acb6bff2e48e600bf2cbbd987c471ca06ee74d18b9ac3baed4eb3f030576bdd0adf7560943fd494b4456671db797ec78a3342c489d66bd872ef382cba4dcbcbdea5b374b1bb53d7936945027c230a608152418551c41200785e6dc20ca02fd9743327c7c5cb90be4e6bb6a1b121f98b838abc1673295e34add90e4d9db6cfc22f8a083827f506e884c7f1ee5a7a22274d2b3cf1ca653ad6ceb16149d93f483993b45be1b49649d05a47bd28198ae94d0ccf49a8e8344331363fc4c6f7294fe375d0552af2b24e28fc6d64afd741e064bb62af3b7e0e6eef66fb1df984d8abf2d6c13b3c5102ca77315bdb7b55f742a6618b12743a369cf24533de5a4509183b4fde87ff48ab1178e958dce68fe9f8088e1ecdf155b36539e7fc12a5b50b4381067b80564ab69e12b529cabdf0ec580b610d969e0253d0a49efe8eacfc4ca39512977ece35e560fceba2728b8991b819593e58536f75515d35375171c499be59744f154a99aad5697a98fa83ee51ff20c39fc62f7517f2f1a3b4aebc0f295386ce250e1462288b0ed15688b96fe45c51c078bf5ecedba2a92928efaca6a84a6479ea61969ced2193fa6dadcef5682c12aac341603a4ad9127c59d29a54c5ee84da24f9bdf6a5147a309e3da7e3e1b048a6f3ea21caaac941de5b5d0066313d2be53fba27a3a46035143d12ee87cbf7a9d58aa5b612d2dd36f91d964b5d2b65a2630d947fd0e049402e5d20442360d3aec88635ebca0b10cbf75abaf47cbdf8dc330889898de2c0c112f599eac446ff666e0e44d4fbbd59e411e5b9ab46a751a04b386551f0f961d42b8e87bc6e51607d448b2688695dedddd09a6524253f4b27e9a045786d009be3b6900263ccd7f0eb1005cf5d8615b46583b9f9be3090e6f35231003e261c82831aa6a776ff196356e594ae3e364551a1fdc4718be8d6085da9a39d7fc7bb1415ba37e339dc7bf5bdd4d723eddf722a7cb5a5ba048fd9e2e468ca11dfda0a0b6ffae05964ec17199bb8871a0254bf457fb1b115ca159749678e549efbe42f4abe71635541d492dff921621419cd7ef088719240ec573a6af7554b884a234ee4905bb44ee8ee89170266966c2e0848f28c49485ad5bcd31cc40c197b2bd4ce188473d7dadf874a053a189b0212556b3c989c63a9e90aa215a288bcafa1b7f5b3913d5e383a7fc1a4d51aeedd565bc88a0be1d166ad81d030b7dc1b4ba0e75924b4acae56c94b79bb2e8abb1d40f1131e114534b40e41651cc8502f9e2d89461942ffd72c8497f03cb7257c7c33a9fd7f235aa130ade0c227bb2612b2d6ffeabb0a5f7c41dcf5d887b644f7f6b00d6ab7bf687c16650d9efcddbf521a4898948f133b1b0d67d29fe5bc127731d3d972dd9c77d16225f1860f22c4dc1a2c5af839f54501b6efbf27ffd294a4139236f13684453df4618838b5fc12f009cd6d4d86f197ac89f8f3e208cb47a3e96754e76181f2cd43fe16f58635ddeb6469e1231f2adec932e8b35c58f9929067f0947be15f99d957123cc2b178fe8e166163bf94bbb2ed67422415fe49602f2e2b301dd7a428b29b831d810f395c72116386b77e2797865a56087cfddeb86b4ab9513b5382b9f703a12eb1958ce0898ca71f88d7de80d0fa8876b3988f9928daadbad772ef350cd3ebd3677dde853f689c40dd0cc6254c13e533cfd2e81b39a85ca05d743a9656bc38d3250a95a9113458ffe934b1ff5691ef5a0aa59de0cc147046b466a2f9cbd60b02114e62984ec6e433891294197ff68fe88775320994d5f7a652c16d99603bcc545c719737f6b424da059a680bafccd25ff1f767ae9972103fbd93d5c4faf08460795f27c9a1057862c2c8af1eb7b2f614c4c65d88272cc2b21cad12b3d15c176c6a9df6f568893617931fffcfc814ae360e9bf2951a8e19581376a314c81aff172642a6a7d6c94a6094b1ce764d65d9c9cb2aaad0b8da28ff1934b7942bb650f813e44b754688576ab21526e8afc300b4b4127c1abcbad5588ecb0e5d6c12e412f4b861660b1da31c56735a",
+              "wrapKey": "4800a82e23042e906be7ec0277da359b3c01c7d4253751b5d59629061569065742d002c22bfbcd243772afcc2a32e7c2928614a3a942fc114147160b90c973634b58ce886ac631c4dee625891b394c7a548fb10a05ac1ca5b99a56053d3390138a015465736a7ba30c42bc8e2fc681a7c7928efc91a27ac85d8121cce6330fa69ae7b2bb139a05d1803a1ed4c68d952b8a7720c8e90867796801f520f60bbc2d9c205ddc559e2bb204c19b3c8c887e8329b56135ad7a9d21e638b7a144d370ab3433671dc9aa01a1b2d12a01ae7017883263eeb9888935b154008d96e7b17a031ba6a26055c49985c768777bccd94c5d678c8ac4dca2e88979e9a23e7bea2e86a8cd0dc32d7827cac1a903c48b6c49856f0bf9cf3029cd30a84d664b0ee6c77e3ee58347a01328e22b0f2273de418f29eb3995b27d8cc28793c098c60a015b195b13a6bb6ab9092d524c40965e3ad77135f090885170e9c576d6a03f6208cf728a276a46c3c2f69fe5f342559aca377cb0f528857965ac5310cc0b0b7ac0129124b02bb11b9cb650c23e057e154810f9802763ec7a594a0f227b4147105dcea1403f23827a5b0f02d0299cb8ce24185534a23151b8c5a81a841c7314765944fda2c6d4405996f4adc1a2c8e291aacd531355b9cbe36b006f6520f51b4ea8b22f94c186a8e55ad54661cf2c3659ea68f7db6c8fd77893c30a59d834fb11a6ab2a122571a4cda63a34b147376895d621bb5837846691c88e2824d75a2c7463675396404c5a80b3a20e4bf9906b84c52769b9f5c085faf2482734c636941e17b06c79a66b52aa6baff211a7620c65fc7612d2baba387d6d45c7ad22c72ef15583b4a1890a93dd3358381922c56b54c8629392103aa48191994b9ebc282b845c7d9b380d3dd9bf5dc5bf38e843cd0b82da68919d34020916375724c64d363164120a392a6fb7f14b2d75a0ecc366ce28bb80d4778f0a4c5ae05235f4c161e14634d760d0c47961eb791ae77fc30902194a5129a38a41132c10a05dfedc31f43c4424b0908502c68bcba823902c4c7b5793b2a420926e95a39d247091b2c20c5cd21b17c1622cd1be528678c3309730738355477e38d3b4df1278316025c2e2103465ccab64b259b2a1d4424361006a02e3115f715348fa6e781ca7b0fb1ff2e134a9181a2c0aa8d7d83c07b324587061b2c84154418d7dd4425f0c7c28851dfdf7c4989a0902d90a780a3c99cb64e3b7138c03796faa3f705a70bc8a05f2127a231c13e863ca67d03c9e552468e7282119643680ce2b71aa0e581e4f30ab2b14bb90e333f960cb9ba5b81ec5acf238761a7937774614c1aa82d46ca5d74cc41141574ee4931ccbc63f995770778862a2cbd6d239ef15815815584c2c155c86875b5b76bfb100da3701f5c0209ee73365d9119df63ea4d6cbeb3cc1ab432ae2f62b7e291c0fc832f080b9352469b5e64c6a839f0c8b05936b6f962b5d86f23ea23b6437125176926545ca41256185f68babb63787f6f688d49c6f5cec990755977a2b15019518ff54041e331a1ce403d4d4a3a8a9b35fea2f89137def9b81a6a098a10390e596221d4156972799d92545fd0b845a50baec3244de4902c9bc67d59c4298653eae3c4441f1b390f86ad9858ee502a3a71242691bc2108275d0d5dc86b850134fb6a052f3e15493c965b765960297aad1751b0b57f9ea41d15eab0aba25",
+              "coverage": [
+                "598c6fbcced0c4fb550a0dcaafc2e40885e7bf6d755d9674a9af72829f58368b"
+              ],
+              "valid": true
+            }
+          }
+        ]
+      }
     },
     {
-      "name": "chromium",
-      "version": "158.0.8127.0",
-      "abiCasesPassed": 25,
-      "trustedStaticModule": false,
-      "maximumObservedLinearMemoryBytes": 2490368,
-      "positiveReceipts": [
-        {
-          "fixture": "registry",
-          "meteredAbiInstructions": "516360836",
-          "meteredAbiFuel": 51637,
-          "adapterFuel": 51645,
-          "peakLinearMemoryBytes": 2490368
-        },
-        {
-          "fixture": "admission",
-          "meteredAbiInstructions": "516355010",
-          "meteredAbiFuel": 51636,
-          "adapterFuel": 51644,
-          "peakLinearMemoryBytes": 2490368
-        }
-      ]
+      "runtime": "chromium",
+      "status": "passed",
+      "response": {
+        "mode": "dynamic",
+        "compilationAttempted": false,
+        "results": [
+          {
+            "fixture": "projection",
+            "fuelUsed": 51645,
+            "receiptBytes": 236537,
+            "journalBytes": 6661,
+            "receiptSha256": "193ed9187511f57a0159b95fbb60033d554bc3255d453c72c0b0b7b68e306914",
+            "journalSha256": "480ff2e69ad84ee3369fa5cdb2d681c23a4c9a6238aa011f4b9418cc38b1b064",
+            "statement": {
+              "format": "chronolog-device-registry-projection/v2",
+              "source": "4f6209547f8f57eaee03d0c41c4480343b7142197e440df13ac38d983d6e5865",
+              "target": "abababababababababababababababababababababababababababababababab",
+              "publicKey": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+              "wrapKey": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+              "coverage": [
+                "7e051d4fed270b801dc64c7d30241db6fd2ec485d4499d5cb30e4f6d5dbc6d01"
+              ],
+              "valid": true
+            }
+          },
+          {
+            "fixture": "admission",
+            "fuelUsed": 51644,
+            "receiptBytes": 236537,
+            "journalBytes": 6661,
+            "receiptSha256": "372ed368344d2dc4dd39d1c5eb4d216d181bb2afce061819bd0b442415ba33ea",
+            "journalSha256": "ba3bbd57c0ebba2fc596d4b44202575ad897e24ab1b372ba50550e15f7c34f4b",
+            "statement": {
+              "format": "chronolog-device-registry-projection/v2",
+              "source": "d4f07ad64281664eec76343c44a98f9c70142650448497acd075b8283f0cfb92",
+              "target": "371f17e9f75d78e19487db876245a897cd28aeeb142ec90cc8e8f9ecc0225445",
+              "publicKey": "ea4c95c055f2bca9ea515d3ae0535168a5448b7a688ffd607c02f2d1e3fc8f5fb472f48909b8b6cf6a3cbef265b1af759dc3aea1c17abe2e8f353d0deb199ebbba52ad8d17414c16a00ac454a2656624e2bd108569167d27e5832efe884e3d1912c6ff2c97b6bc7474453eeeeb087796398ec103a8473487ac7a6656a7ba51674984262bd4ecfaad55d13858229ea6c760c845d57ad3afb1761890139fecbc3325614d59e6c3437afd64f9da4a08301fa774c23268de816e0ad472ccf885837001da70617f5ca11db78d753c2f7fbb4f531af43b0ef2ff4fad5b12977ea96701e7464264bc797095c4667d6f9a1ac45171aa744e58aa7622ff356ff63e225a87cf66f7b7226add93fcdce9d29f61405085fbf445919fc7c164e504fe0d7e93349ce51557e4f7ccc94918dafaaa4302fa50e36a9766d74791000305651c6a2a0bc8b7cb604b3954c6012d2d7f20fa7fcbbb34b68ab37ea37f1f03fe9543b8eae671609a52643cfa4247e0bde084f9128119813af3c6e201b11c853eb7bfa2bf981ac9553c8d24c728a7f03245df7c3ff3bbf24914839ea00cec372afb1ac80a6c1ef40cfa760220e25eb8986a52df121372b90571a195f552a9d72e65a242abff9b58af48d67de909366cc26db3eb7be3f9c8000438cebaa9e04330a5fc536ede90aa93996f3d61d01d30cbcdef1f74b9cee4bc1dc6f3e7216acb6bff2e48e600bf2cbbd987c471ca06ee74d18b9ac3baed4eb3f030576bdd0adf7560943fd494b4456671db797ec78a3342c489d66bd872ef382cba4dcbcbdea5b374b1bb53d7936945027c230a608152418551c41200785e6dc20ca02fd9743327c7c5cb90be4e6bb6a1b121f98b838abc1673295e34add90e4d9db6cfc22f8a083827f506e884c7f1ee5a7a22274d2b3cf1ca653ad6ceb16149d93f483993b45be1b49649d05a47bd28198ae94d0ccf49a8e8344331363fc4c6f7294fe375d0552af2b24e28fc6d64afd741e064bb62af3b7e0e6eef66fb1df984d8abf2d6c13b3c5102ca77315bdb7b55f742a6618b12743a369cf24533de5a4509183b4fde87ff48ab1178e958dce68fe9f8088e1ecdf155b36539e7fc12a5b50b4381067b80564ab69e12b529cabdf0ec580b610d969e0253d0a49efe8eacfc4ca39512977ece35e560fceba2728b8991b819593e58536f75515d35375171c499be59744f154a99aad5697a98fa83ee51ff20c39fc62f7517f2f1a3b4aebc0f295386ce250e1462288b0ed15688b96fe45c51c078bf5ecedba2a92928efaca6a84a6479ea61969ced2193fa6dadcef5682c12aac341603a4ad9127c59d29a54c5ee84da24f9bdf6a5147a309e3da7e3e1b048a6f3ea21caaac941de5b5d0066313d2be53fba27a3a46035143d12ee87cbf7a9d58aa5b612d2dd36f91d964b5d2b65a2630d947fd0e049402e5d20442360d3aec88635ebca0b10cbf75abaf47cbdf8dc330889898de2c0c112f599eac446ff666e0e44d4fbbd59e411e5b9ab46a751a04b386551f0f961d42b8e87bc6e51607d448b2688695dedddd09a6524253f4b27e9a045786d009be3b6900263ccd7f0eb1005cf5d8615b46583b9f9be3090e6f35231003e261c82831aa6a776ff196356e594ae3e364551a1fdc4718be8d6085da9a39d7fc7bb1415ba37e339dc7bf5bdd4d723eddf722a7cb5a5ba048fd9e2e468ca11dfda0a0b6ffae05964ec17199bb8871a0254bf457fb1b115ca159749678e549efbe42f4abe71635541d492dff921621419cd7ef088719240ec573a6af7554b884a234ee4905bb44ee8ee89170266966c2e0848f28c49485ad5bcd31cc40c197b2bd4ce188473d7dadf874a053a189b0212556b3c989c63a9e90aa215a288bcafa1b7f5b3913d5e383a7fc1a4d51aeedd565bc88a0be1d166ad81d030b7dc1b4ba0e75924b4acae56c94b79bb2e8abb1d40f1131e114534b40e41651cc8502f9e2d89461942ffd72c8497f03cb7257c7c33a9fd7f235aa130ade0c227bb2612b2d6ffeabb0a5f7c41dcf5d887b644f7f6b00d6ab7bf687c16650d9efcddbf521a4898948f133b1b0d67d29fe5bc127731d3d972dd9c77d16225f1860f22c4dc1a2c5af839f54501b6efbf27ffd294a4139236f13684453df4618838b5fc12f009cd6d4d86f197ac89f8f3e208cb47a3e96754e76181f2cd43fe16f58635ddeb6469e1231f2adec932e8b35c58f9929067f0947be15f99d957123cc2b178fe8e166163bf94bbb2ed67422415fe49602f2e2b301dd7a428b29b831d810f395c72116386b77e2797865a56087cfddeb86b4ab9513b5382b9f703a12eb1958ce0898ca71f88d7de80d0fa8876b3988f9928daadbad772ef350cd3ebd3677dde853f689c40dd0cc6254c13e533cfd2e81b39a85ca05d743a9656bc38d3250a95a9113458ffe934b1ff5691ef5a0aa59de0cc147046b466a2f9cbd60b02114e62984ec6e433891294197ff68fe88775320994d5f7a652c16d99603bcc545c719737f6b424da059a680bafccd25ff1f767ae9972103fbd93d5c4faf08460795f27c9a1057862c2c8af1eb7b2f614c4c65d88272cc2b21cad12b3d15c176c6a9df6f568893617931fffcfc814ae360e9bf2951a8e19581376a314c81aff172642a6a7d6c94a6094b1ce764d65d9c9cb2aaad0b8da28ff1934b7942bb650f813e44b754688576ab21526e8afc300b4b4127c1abcbad5588ecb0e5d6c12e412f4b861660b1da31c56735a",
+              "wrapKey": "4800a82e23042e906be7ec0277da359b3c01c7d4253751b5d59629061569065742d002c22bfbcd243772afcc2a32e7c2928614a3a942fc114147160b90c973634b58ce886ac631c4dee625891b394c7a548fb10a05ac1ca5b99a56053d3390138a015465736a7ba30c42bc8e2fc681a7c7928efc91a27ac85d8121cce6330fa69ae7b2bb139a05d1803a1ed4c68d952b8a7720c8e90867796801f520f60bbc2d9c205ddc559e2bb204c19b3c8c887e8329b56135ad7a9d21e638b7a144d370ab3433671dc9aa01a1b2d12a01ae7017883263eeb9888935b154008d96e7b17a031ba6a26055c49985c768777bccd94c5d678c8ac4dca2e88979e9a23e7bea2e86a8cd0dc32d7827cac1a903c48b6c49856f0bf9cf3029cd30a84d664b0ee6c77e3ee58347a01328e22b0f2273de418f29eb3995b27d8cc28793c098c60a015b195b13a6bb6ab9092d524c40965e3ad77135f090885170e9c576d6a03f6208cf728a276a46c3c2f69fe5f342559aca377cb0f528857965ac5310cc0b0b7ac0129124b02bb11b9cb650c23e057e154810f9802763ec7a594a0f227b4147105dcea1403f23827a5b0f02d0299cb8ce24185534a23151b8c5a81a841c7314765944fda2c6d4405996f4adc1a2c8e291aacd531355b9cbe36b006f6520f51b4ea8b22f94c186a8e55ad54661cf2c3659ea68f7db6c8fd77893c30a59d834fb11a6ab2a122571a4cda63a34b147376895d621bb5837846691c88e2824d75a2c7463675396404c5a80b3a20e4bf9906b84c52769b9f5c085faf2482734c636941e17b06c79a66b52aa6baff211a7620c65fc7612d2baba387d6d45c7ad22c72ef15583b4a1890a93dd3358381922c56b54c8629392103aa48191994b9ebc282b845c7d9b380d3dd9bf5dc5bf38e843cd0b82da68919d34020916375724c64d363164120a392a6fb7f14b2d75a0ecc366ce28bb80d4778f0a4c5ae05235f4c161e14634d760d0c47961eb791ae77fc30902194a5129a38a41132c10a05dfedc31f43c4424b0908502c68bcba823902c4c7b5793b2a420926e95a39d247091b2c20c5cd21b17c1622cd1be528678c3309730738355477e38d3b4df1278316025c2e2103465ccab64b259b2a1d4424361006a02e3115f715348fa6e781ca7b0fb1ff2e134a9181a2c0aa8d7d83c07b324587061b2c84154418d7dd4425f0c7c28851dfdf7c4989a0902d90a780a3c99cb64e3b7138c03796faa3f705a70bc8a05f2127a231c13e863ca67d03c9e552468e7282119643680ce2b71aa0e581e4f30ab2b14bb90e333f960cb9ba5b81ec5acf238761a7937774614c1aa82d46ca5d74cc41141574ee4931ccbc63f995770778862a2cbd6d239ef15815815584c2c155c86875b5b76bfb100da3701f5c0209ee73365d9119df63ea4d6cbeb3cc1ab432ae2f62b7e291c0fc832f080b9352469b5e64c6a839f0c8b05936b6f962b5d86f23ea23b6437125176926545ca41256185f68babb63787f6f688d49c6f5cec990755977a2b15019518ff54041e331a1ce403d4d4a3a8a9b35fea2f89137def9b81a6a098a10390e596221d4156972799d92545fd0b845a50baec3244de4902c9bc67d59c4298653eae3c4441f1b390f86ad9858ee502a3a71242691bc2108275d0d5dc86b850134fb6a052f3e15493c965b765960297aad1751b0b57f9ea41d15eab0aba25",
+              "coverage": [
+                "598c6fbcced0c4fb550a0dcaafc2e40885e7bf6d755d9674a9af72829f58368b"
+              ],
+              "valid": true
+            }
+          }
+        ]
+      },
+      "version": "158.0.8127.18",
+      "staticResponse": {
+        "mode": "static",
+        "compilationAttempted": false,
+        "results": [
+          {
+            "fixture": "projection",
+            "fuelUsed": 51645,
+            "receiptBytes": 236537,
+            "journalBytes": 6661,
+            "receiptSha256": "193ed9187511f57a0159b95fbb60033d554bc3255d453c72c0b0b7b68e306914",
+            "journalSha256": "480ff2e69ad84ee3369fa5cdb2d681c23a4c9a6238aa011f4b9418cc38b1b064",
+            "statement": {
+              "format": "chronolog-device-registry-projection/v2",
+              "source": "4f6209547f8f57eaee03d0c41c4480343b7142197e440df13ac38d983d6e5865",
+              "target": "abababababababababababababababababababababababababababababababab",
+              "publicKey": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+              "wrapKey": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+              "coverage": [
+                "7e051d4fed270b801dc64c7d30241db6fd2ec485d4499d5cb30e4f6d5dbc6d01"
+              ],
+              "valid": true
+            }
+          },
+          {
+            "fixture": "admission",
+            "fuelUsed": 51644,
+            "receiptBytes": 236537,
+            "journalBytes": 6661,
+            "receiptSha256": "372ed368344d2dc4dd39d1c5eb4d216d181bb2afce061819bd0b442415ba33ea",
+            "journalSha256": "ba3bbd57c0ebba2fc596d4b44202575ad897e24ab1b372ba50550e15f7c34f4b",
+            "statement": {
+              "format": "chronolog-device-registry-projection/v2",
+              "source": "d4f07ad64281664eec76343c44a98f9c70142650448497acd075b8283f0cfb92",
+              "target": "371f17e9f75d78e19487db876245a897cd28aeeb142ec90cc8e8f9ecc0225445",
+              "publicKey": "ea4c95c055f2bca9ea515d3ae0535168a5448b7a688ffd607c02f2d1e3fc8f5fb472f48909b8b6cf6a3cbef265b1af759dc3aea1c17abe2e8f353d0deb199ebbba52ad8d17414c16a00ac454a2656624e2bd108569167d27e5832efe884e3d1912c6ff2c97b6bc7474453eeeeb087796398ec103a8473487ac7a6656a7ba51674984262bd4ecfaad55d13858229ea6c760c845d57ad3afb1761890139fecbc3325614d59e6c3437afd64f9da4a08301fa774c23268de816e0ad472ccf885837001da70617f5ca11db78d753c2f7fbb4f531af43b0ef2ff4fad5b12977ea96701e7464264bc797095c4667d6f9a1ac45171aa744e58aa7622ff356ff63e225a87cf66f7b7226add93fcdce9d29f61405085fbf445919fc7c164e504fe0d7e93349ce51557e4f7ccc94918dafaaa4302fa50e36a9766d74791000305651c6a2a0bc8b7cb604b3954c6012d2d7f20fa7fcbbb34b68ab37ea37f1f03fe9543b8eae671609a52643cfa4247e0bde084f9128119813af3c6e201b11c853eb7bfa2bf981ac9553c8d24c728a7f03245df7c3ff3bbf24914839ea00cec372afb1ac80a6c1ef40cfa760220e25eb8986a52df121372b90571a195f552a9d72e65a242abff9b58af48d67de909366cc26db3eb7be3f9c8000438cebaa9e04330a5fc536ede90aa93996f3d61d01d30cbcdef1f74b9cee4bc1dc6f3e7216acb6bff2e48e600bf2cbbd987c471ca06ee74d18b9ac3baed4eb3f030576bdd0adf7560943fd494b4456671db797ec78a3342c489d66bd872ef382cba4dcbcbdea5b374b1bb53d7936945027c230a608152418551c41200785e6dc20ca02fd9743327c7c5cb90be4e6bb6a1b121f98b838abc1673295e34add90e4d9db6cfc22f8a083827f506e884c7f1ee5a7a22274d2b3cf1ca653ad6ceb16149d93f483993b45be1b49649d05a47bd28198ae94d0ccf49a8e8344331363fc4c6f7294fe375d0552af2b24e28fc6d64afd741e064bb62af3b7e0e6eef66fb1df984d8abf2d6c13b3c5102ca77315bdb7b55f742a6618b12743a369cf24533de5a4509183b4fde87ff48ab1178e958dce68fe9f8088e1ecdf155b36539e7fc12a5b50b4381067b80564ab69e12b529cabdf0ec580b610d969e0253d0a49efe8eacfc4ca39512977ece35e560fceba2728b8991b819593e58536f75515d35375171c499be59744f154a99aad5697a98fa83ee51ff20c39fc62f7517f2f1a3b4aebc0f295386ce250e1462288b0ed15688b96fe45c51c078bf5ecedba2a92928efaca6a84a6479ea61969ced2193fa6dadcef5682c12aac341603a4ad9127c59d29a54c5ee84da24f9bdf6a5147a309e3da7e3e1b048a6f3ea21caaac941de5b5d0066313d2be53fba27a3a46035143d12ee87cbf7a9d58aa5b612d2dd36f91d964b5d2b65a2630d947fd0e049402e5d20442360d3aec88635ebca0b10cbf75abaf47cbdf8dc330889898de2c0c112f599eac446ff666e0e44d4fbbd59e411e5b9ab46a751a04b386551f0f961d42b8e87bc6e51607d448b2688695dedddd09a6524253f4b27e9a045786d009be3b6900263ccd7f0eb1005cf5d8615b46583b9f9be3090e6f35231003e261c82831aa6a776ff196356e594ae3e364551a1fdc4718be8d6085da9a39d7fc7bb1415ba37e339dc7bf5bdd4d723eddf722a7cb5a5ba048fd9e2e468ca11dfda0a0b6ffae05964ec17199bb8871a0254bf457fb1b115ca159749678e549efbe42f4abe71635541d492dff921621419cd7ef088719240ec573a6af7554b884a234ee4905bb44ee8ee89170266966c2e0848f28c49485ad5bcd31cc40c197b2bd4ce188473d7dadf874a053a189b0212556b3c989c63a9e90aa215a288bcafa1b7f5b3913d5e383a7fc1a4d51aeedd565bc88a0be1d166ad81d030b7dc1b4ba0e75924b4acae56c94b79bb2e8abb1d40f1131e114534b40e41651cc8502f9e2d89461942ffd72c8497f03cb7257c7c33a9fd7f235aa130ade0c227bb2612b2d6ffeabb0a5f7c41dcf5d887b644f7f6b00d6ab7bf687c16650d9efcddbf521a4898948f133b1b0d67d29fe5bc127731d3d972dd9c77d16225f1860f22c4dc1a2c5af839f54501b6efbf27ffd294a4139236f13684453df4618838b5fc12f009cd6d4d86f197ac89f8f3e208cb47a3e96754e76181f2cd43fe16f58635ddeb6469e1231f2adec932e8b35c58f9929067f0947be15f99d957123cc2b178fe8e166163bf94bbb2ed67422415fe49602f2e2b301dd7a428b29b831d810f395c72116386b77e2797865a56087cfddeb86b4ab9513b5382b9f703a12eb1958ce0898ca71f88d7de80d0fa8876b3988f9928daadbad772ef350cd3ebd3677dde853f689c40dd0cc6254c13e533cfd2e81b39a85ca05d743a9656bc38d3250a95a9113458ffe934b1ff5691ef5a0aa59de0cc147046b466a2f9cbd60b02114e62984ec6e433891294197ff68fe88775320994d5f7a652c16d99603bcc545c719737f6b424da059a680bafccd25ff1f767ae9972103fbd93d5c4faf08460795f27c9a1057862c2c8af1eb7b2f614c4c65d88272cc2b21cad12b3d15c176c6a9df6f568893617931fffcfc814ae360e9bf2951a8e19581376a314c81aff172642a6a7d6c94a6094b1ce764d65d9c9cb2aaad0b8da28ff1934b7942bb650f813e44b754688576ab21526e8afc300b4b4127c1abcbad5588ecb0e5d6c12e412f4b861660b1da31c56735a",
+              "wrapKey": "4800a82e23042e906be7ec0277da359b3c01c7d4253751b5d59629061569065742d002c22bfbcd243772afcc2a32e7c2928614a3a942fc114147160b90c973634b58ce886ac631c4dee625891b394c7a548fb10a05ac1ca5b99a56053d3390138a015465736a7ba30c42bc8e2fc681a7c7928efc91a27ac85d8121cce6330fa69ae7b2bb139a05d1803a1ed4c68d952b8a7720c8e90867796801f520f60bbc2d9c205ddc559e2bb204c19b3c8c887e8329b56135ad7a9d21e638b7a144d370ab3433671dc9aa01a1b2d12a01ae7017883263eeb9888935b154008d96e7b17a031ba6a26055c49985c768777bccd94c5d678c8ac4dca2e88979e9a23e7bea2e86a8cd0dc32d7827cac1a903c48b6c49856f0bf9cf3029cd30a84d664b0ee6c77e3ee58347a01328e22b0f2273de418f29eb3995b27d8cc28793c098c60a015b195b13a6bb6ab9092d524c40965e3ad77135f090885170e9c576d6a03f6208cf728a276a46c3c2f69fe5f342559aca377cb0f528857965ac5310cc0b0b7ac0129124b02bb11b9cb650c23e057e154810f9802763ec7a594a0f227b4147105dcea1403f23827a5b0f02d0299cb8ce24185534a23151b8c5a81a841c7314765944fda2c6d4405996f4adc1a2c8e291aacd531355b9cbe36b006f6520f51b4ea8b22f94c186a8e55ad54661cf2c3659ea68f7db6c8fd77893c30a59d834fb11a6ab2a122571a4cda63a34b147376895d621bb5837846691c88e2824d75a2c7463675396404c5a80b3a20e4bf9906b84c52769b9f5c085faf2482734c636941e17b06c79a66b52aa6baff211a7620c65fc7612d2baba387d6d45c7ad22c72ef15583b4a1890a93dd3358381922c56b54c8629392103aa48191994b9ebc282b845c7d9b380d3dd9bf5dc5bf38e843cd0b82da68919d34020916375724c64d363164120a392a6fb7f14b2d75a0ecc366ce28bb80d4778f0a4c5ae05235f4c161e14634d760d0c47961eb791ae77fc30902194a5129a38a41132c10a05dfedc31f43c4424b0908502c68bcba823902c4c7b5793b2a420926e95a39d247091b2c20c5cd21b17c1622cd1be528678c3309730738355477e38d3b4df1278316025c2e2103465ccab64b259b2a1d4424361006a02e3115f715348fa6e781ca7b0fb1ff2e134a9181a2c0aa8d7d83c07b324587061b2c84154418d7dd4425f0c7c28851dfdf7c4989a0902d90a780a3c99cb64e3b7138c03796faa3f705a70bc8a05f2127a231c13e863ca67d03c9e552468e7282119643680ce2b71aa0e581e4f30ab2b14bb90e333f960cb9ba5b81ec5acf238761a7937774614c1aa82d46ca5d74cc41141574ee4931ccbc63f995770778862a2cbd6d239ef15815815584c2c155c86875b5b76bfb100da3701f5c0209ee73365d9119df63ea4d6cbeb3cc1ab432ae2f62b7e291c0fc832f080b9352469b5e64c6a839f0c8b05936b6f962b5d86f23ea23b6437125176926545ca41256185f68babb63787f6f688d49c6f5cec990755977a2b15019518ff54041e331a1ce403d4d4a3a8a9b35fea2f89137def9b81a6a098a10390e596221d4156972799d92545fd0b845a50baec3244de4902c9bc67d59c4298653eae3c4441f1b390f86ad9858ee502a3a71242691bc2108275d0d5dc86b850134fb6a052f3e15493c965b765960297aad1751b0b57f9ea41d15eab0aba25",
+              "coverage": [
+                "598c6fbcced0c4fb550a0dcaafc2e40885e7bf6d755d9674a9af72829f58368b"
+              ],
+              "valid": true
+            }
+          }
+        ]
+      }
     },
     {
-      "name": "workerd",
-      "version": "workerd 2026-11-10",
-      "abiCasesPassed": 25,
-      "trustedStaticModule": true,
-      "maximumObservedLinearMemoryBytes": 2490368,
-      "positiveReceipts": [
-        {
-          "fixture": "registry",
-          "meteredAbiInstructions": "516360836",
-          "meteredAbiFuel": 51637,
-          "adapterFuel": 51645,
-          "peakLinearMemoryBytes": 2490368
-        },
-        {
-          "fixture": "admission",
-          "meteredAbiInstructions": "516355010",
-          "meteredAbiFuel": 51636,
-          "adapterFuel": 51644,
-          "peakLinearMemoryBytes": 2490368
-        }
-      ]
+      "runtime": "workerd",
+      "status": "passed",
+      "response": {
+        "mode": "static",
+        "compilationAttempted": false,
+        "results": [
+          {
+            "fixture": "projection",
+            "fuelUsed": 51645,
+            "receiptBytes": 236537,
+            "journalBytes": 6661,
+            "receiptSha256": "193ed9187511f57a0159b95fbb60033d554bc3255d453c72c0b0b7b68e306914",
+            "journalSha256": "480ff2e69ad84ee3369fa5cdb2d681c23a4c9a6238aa011f4b9418cc38b1b064",
+            "statement": {
+              "format": "chronolog-device-registry-projection/v2",
+              "source": "4f6209547f8f57eaee03d0c41c4480343b7142197e440df13ac38d983d6e5865",
+              "target": "abababababababababababababababababababababababababababababababab",
+              "publicKey": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+              "wrapKey": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+              "coverage": [
+                "7e051d4fed270b801dc64c7d30241db6fd2ec485d4499d5cb30e4f6d5dbc6d01"
+              ],
+              "valid": true
+            }
+          },
+          {
+            "fixture": "admission",
+            "fuelUsed": 51644,
+            "receiptBytes": 236537,
+            "journalBytes": 6661,
+            "receiptSha256": "372ed368344d2dc4dd39d1c5eb4d216d181bb2afce061819bd0b442415ba33ea",
+            "journalSha256": "ba3bbd57c0ebba2fc596d4b44202575ad897e24ab1b372ba50550e15f7c34f4b",
+            "statement": {
+              "format": "chronolog-device-registry-projection/v2",
+              "source": "d4f07ad64281664eec76343c44a98f9c70142650448497acd075b8283f0cfb92",
+              "target": "371f17e9f75d78e19487db876245a897cd28aeeb142ec90cc8e8f9ecc0225445",
+              "publicKey": "ea4c95c055f2bca9ea515d3ae0535168a5448b7a688ffd607c02f2d1e3fc8f5fb472f48909b8b6cf6a3cbef265b1af759dc3aea1c17abe2e8f353d0deb199ebbba52ad8d17414c16a00ac454a2656624e2bd108569167d27e5832efe884e3d1912c6ff2c97b6bc7474453eeeeb087796398ec103a8473487ac7a6656a7ba51674984262bd4ecfaad55d13858229ea6c760c845d57ad3afb1761890139fecbc3325614d59e6c3437afd64f9da4a08301fa774c23268de816e0ad472ccf885837001da70617f5ca11db78d753c2f7fbb4f531af43b0ef2ff4fad5b12977ea96701e7464264bc797095c4667d6f9a1ac45171aa744e58aa7622ff356ff63e225a87cf66f7b7226add93fcdce9d29f61405085fbf445919fc7c164e504fe0d7e93349ce51557e4f7ccc94918dafaaa4302fa50e36a9766d74791000305651c6a2a0bc8b7cb604b3954c6012d2d7f20fa7fcbbb34b68ab37ea37f1f03fe9543b8eae671609a52643cfa4247e0bde084f9128119813af3c6e201b11c853eb7bfa2bf981ac9553c8d24c728a7f03245df7c3ff3bbf24914839ea00cec372afb1ac80a6c1ef40cfa760220e25eb8986a52df121372b90571a195f552a9d72e65a242abff9b58af48d67de909366cc26db3eb7be3f9c8000438cebaa9e04330a5fc536ede90aa93996f3d61d01d30cbcdef1f74b9cee4bc1dc6f3e7216acb6bff2e48e600bf2cbbd987c471ca06ee74d18b9ac3baed4eb3f030576bdd0adf7560943fd494b4456671db797ec78a3342c489d66bd872ef382cba4dcbcbdea5b374b1bb53d7936945027c230a608152418551c41200785e6dc20ca02fd9743327c7c5cb90be4e6bb6a1b121f98b838abc1673295e34add90e4d9db6cfc22f8a083827f506e884c7f1ee5a7a22274d2b3cf1ca653ad6ceb16149d93f483993b45be1b49649d05a47bd28198ae94d0ccf49a8e8344331363fc4c6f7294fe375d0552af2b24e28fc6d64afd741e064bb62af3b7e0e6eef66fb1df984d8abf2d6c13b3c5102ca77315bdb7b55f742a6618b12743a369cf24533de5a4509183b4fde87ff48ab1178e958dce68fe9f8088e1ecdf155b36539e7fc12a5b50b4381067b80564ab69e12b529cabdf0ec580b610d969e0253d0a49efe8eacfc4ca39512977ece35e560fceba2728b8991b819593e58536f75515d35375171c499be59744f154a99aad5697a98fa83ee51ff20c39fc62f7517f2f1a3b4aebc0f295386ce250e1462288b0ed15688b96fe45c51c078bf5ecedba2a92928efaca6a84a6479ea61969ced2193fa6dadcef5682c12aac341603a4ad9127c59d29a54c5ee84da24f9bdf6a5147a309e3da7e3e1b048a6f3ea21caaac941de5b5d0066313d2be53fba27a3a46035143d12ee87cbf7a9d58aa5b612d2dd36f91d964b5d2b65a2630d947fd0e049402e5d20442360d3aec88635ebca0b10cbf75abaf47cbdf8dc330889898de2c0c112f599eac446ff666e0e44d4fbbd59e411e5b9ab46a751a04b386551f0f961d42b8e87bc6e51607d448b2688695dedddd09a6524253f4b27e9a045786d009be3b6900263ccd7f0eb1005cf5d8615b46583b9f9be3090e6f35231003e261c82831aa6a776ff196356e594ae3e364551a1fdc4718be8d6085da9a39d7fc7bb1415ba37e339dc7bf5bdd4d723eddf722a7cb5a5ba048fd9e2e468ca11dfda0a0b6ffae05964ec17199bb8871a0254bf457fb1b115ca159749678e549efbe42f4abe71635541d492dff921621419cd7ef088719240ec573a6af7554b884a234ee4905bb44ee8ee89170266966c2e0848f28c49485ad5bcd31cc40c197b2bd4ce188473d7dadf874a053a189b0212556b3c989c63a9e90aa215a288bcafa1b7f5b3913d5e383a7fc1a4d51aeedd565bc88a0be1d166ad81d030b7dc1b4ba0e75924b4acae56c94b79bb2e8abb1d40f1131e114534b40e41651cc8502f9e2d89461942ffd72c8497f03cb7257c7c33a9fd7f235aa130ade0c227bb2612b2d6ffeabb0a5f7c41dcf5d887b644f7f6b00d6ab7bf687c16650d9efcddbf521a4898948f133b1b0d67d29fe5bc127731d3d972dd9c77d16225f1860f22c4dc1a2c5af839f54501b6efbf27ffd294a4139236f13684453df4618838b5fc12f009cd6d4d86f197ac89f8f3e208cb47a3e96754e76181f2cd43fe16f58635ddeb6469e1231f2adec932e8b35c58f9929067f0947be15f99d957123cc2b178fe8e166163bf94bbb2ed67422415fe49602f2e2b301dd7a428b29b831d810f395c72116386b77e2797865a56087cfddeb86b4ab9513b5382b9f703a12eb1958ce0898ca71f88d7de80d0fa8876b3988f9928daadbad772ef350cd3ebd3677dde853f689c40dd0cc6254c13e533cfd2e81b39a85ca05d743a9656bc38d3250a95a9113458ffe934b1ff5691ef5a0aa59de0cc147046b466a2f9cbd60b02114e62984ec6e433891294197ff68fe88775320994d5f7a652c16d99603bcc545c719737f6b424da059a680bafccd25ff1f767ae9972103fbd93d5c4faf08460795f27c9a1057862c2c8af1eb7b2f614c4c65d88272cc2b21cad12b3d15c176c6a9df6f568893617931fffcfc814ae360e9bf2951a8e19581376a314c81aff172642a6a7d6c94a6094b1ce764d65d9c9cb2aaad0b8da28ff1934b7942bb650f813e44b754688576ab21526e8afc300b4b4127c1abcbad5588ecb0e5d6c12e412f4b861660b1da31c56735a",
+              "wrapKey": "4800a82e23042e906be7ec0277da359b3c01c7d4253751b5d59629061569065742d002c22bfbcd243772afcc2a32e7c2928614a3a942fc114147160b90c973634b58ce886ac631c4dee625891b394c7a548fb10a05ac1ca5b99a56053d3390138a015465736a7ba30c42bc8e2fc681a7c7928efc91a27ac85d8121cce6330fa69ae7b2bb139a05d1803a1ed4c68d952b8a7720c8e90867796801f520f60bbc2d9c205ddc559e2bb204c19b3c8c887e8329b56135ad7a9d21e638b7a144d370ab3433671dc9aa01a1b2d12a01ae7017883263eeb9888935b154008d96e7b17a031ba6a26055c49985c768777bccd94c5d678c8ac4dca2e88979e9a23e7bea2e86a8cd0dc32d7827cac1a903c48b6c49856f0bf9cf3029cd30a84d664b0ee6c77e3ee58347a01328e22b0f2273de418f29eb3995b27d8cc28793c098c60a015b195b13a6bb6ab9092d524c40965e3ad77135f090885170e9c576d6a03f6208cf728a276a46c3c2f69fe5f342559aca377cb0f528857965ac5310cc0b0b7ac0129124b02bb11b9cb650c23e057e154810f9802763ec7a594a0f227b4147105dcea1403f23827a5b0f02d0299cb8ce24185534a23151b8c5a81a841c7314765944fda2c6d4405996f4adc1a2c8e291aacd531355b9cbe36b006f6520f51b4ea8b22f94c186a8e55ad54661cf2c3659ea68f7db6c8fd77893c30a59d834fb11a6ab2a122571a4cda63a34b147376895d621bb5837846691c88e2824d75a2c7463675396404c5a80b3a20e4bf9906b84c52769b9f5c085faf2482734c636941e17b06c79a66b52aa6baff211a7620c65fc7612d2baba387d6d45c7ad22c72ef15583b4a1890a93dd3358381922c56b54c8629392103aa48191994b9ebc282b845c7d9b380d3dd9bf5dc5bf38e843cd0b82da68919d34020916375724c64d363164120a392a6fb7f14b2d75a0ecc366ce28bb80d4778f0a4c5ae05235f4c161e14634d760d0c47961eb791ae77fc30902194a5129a38a41132c10a05dfedc31f43c4424b0908502c68bcba823902c4c7b5793b2a420926e95a39d247091b2c20c5cd21b17c1622cd1be528678c3309730738355477e38d3b4df1278316025c2e2103465ccab64b259b2a1d4424361006a02e3115f715348fa6e781ca7b0fb1ff2e134a9181a2c0aa8d7d83c07b324587061b2c84154418d7dd4425f0c7c28851dfdf7c4989a0902d90a780a3c99cb64e3b7138c03796faa3f705a70bc8a05f2127a231c13e863ca67d03c9e552468e7282119643680ce2b71aa0e581e4f30ab2b14bb90e333f960cb9ba5b81ec5acf238761a7937774614c1aa82d46ca5d74cc41141574ee4931ccbc63f995770778862a2cbd6d239ef15815815584c2c155c86875b5b76bfb100da3701f5c0209ee73365d9119df63ea4d6cbeb3cc1ab432ae2f62b7e291c0fc832f080b9352469b5e64c6a839f0c8b05936b6f962b5d86f23ea23b6437125176926545ca41256185f68babb63787f6f688d49c6f5cec990755977a2b15019518ff54041e331a1ce403d4d4a3a8a9b35fea2f89137def9b81a6a098a10390e596221d4156972799d92545fd0b845a50baec3244de4902c9bc67d59c4298653eae3c4441f1b390f86ad9858ee502a3a71242691bc2108275d0d5dc86b850134fb6a052f3e15493c965b765960297aad1751b0b57f9ea41d15eab0aba25",
+              "coverage": [
+                "598c6fbcced0c4fb550a0dcaafc2e40885e7bf6d755d9674a9af72829f58368b"
+              ],
+              "valid": true
+            }
+          }
+        ]
+      },
+      "version": "workerd 2026-11-10"
     }
   ],
-  "verificationSources": {
-    "packages/materializer/src/device-registry-proof.ts": "9e37669c1314a8be1775911b19b92d3af124f0e1e30a5fe552528af16738593d",
-    "packages/materializer/src/device-registry-proof-runtime.ts": "b26febec1dbf8481de57ada5973c6275afca3546edf5b58da86c0dfd5e9d6c7a",
-    "packages/materializer/src/device-registry-proof-cas.ts": "09fae51e5a549e2e6cbb29571730f3076d776b132ce04bd958e718ac4a68dace",
-    "packages/materializer/src/observation-proof-verifier.ts": "c1b7d4181307ef04d2b447800b48ea96c5b86f8123116476991a30b61b85f2bb",
-    "packages/materializer/src/observation-limits.ts": "dc554b9229abffd78eac0adb6d86c788b8183cfbb8289d743c279072b16a8eae",
-    "packages/materializer/src/observations.ts": "e0e2908b94b9baea0e56622e14b768f3588c05fb4103412cdf66fa98cb8626c4",
-    "tools/qualify-device-registry-proof.mjs": "5119ce72b4e074171c668d3f8353aded23c69c256368c3220435db45f8554870",
-    "tools/test-device-registry-proof-platforms.mjs": "a5df7b241a638f105a187ff561505c8431719610d012192dc4a7d2a6e9fba4d3",
-    "test/device-registry-proof/probe.ts": "1c9e1c8b2d6ee5332bc603a456808b7c2011c4c03747368f8c9afcc998f32de7"
-  },
-  "publicApiTests": {
-    "passed": 17,
-    "skipped": 0,
-    "logSha256": "db03e426d9f522ed554cff0a987d1eafb6952e7a7a0e3709b09a161e8fbaf396",
-    "scope": "Direct dynamic/static verification; public and cold CAS observations; exact query/coverage/result; replay equivalence; application admission and signed revocation; genuine unresolved receipt rejection"
-  },
-  "generation": {
-    "registryLocal": {
-      "successfulRawStageSeconds": 2378.099,
-      "successfulCompressionStageSeconds": 1839.724,
-      "recordedSuccessfulNativeProcesses": 103,
-      "recordedCpuSecondsIncludingResumeChecks": 23430.943777,
-      "maximumRecordedRssKiB": 2421888,
-      "threads": 8,
-      "scope": "Implementation-session diagnostics under varying contention, not a clean hardware benchmark"
+  "rawVerifier": [
+    {
+      "fixture": "projection",
+      "peakLinearMemoryBytes": 2490368
     },
-    "admissionHostedExecution": {
-      "repository": "werg/chronolog",
-      "run": 47070022224,
-      "source": "b4e280e7032bdcd0e57c4b8fa02d7bff51d7f37d",
-      "manifestSha256": "0f88624a9c4276f616fc547f99c00e130fdfc79769525b465d6e5ccb64a30504",
-      "preparedZipSha256": "63e8c4502d291162df1adce7be06506564a876c86adf76f83b265f0af08a31c5",
-      "validation": "Complete original execution and all bound stages; ZIP/asset hashes plus independent pinned native cryptographic verification and local final composition; no mixing randomized executions"
-    },
-    "full128OperationCapacityBenchmarked": false
-  },
-  "securityQualification": "Hash-based STARK assumptions are independent of ML-DSA-65. Upstream targets are conjectural 96-bit RISC-V/99-bit recursion soundness, not signature category 3 or measured quantum work factors. Project-owned Keccak adapter and upstream zero-knowledge/timing qualifications are documented in README.md."
+    {
+      "fixture": "admission",
+      "peakLinearMemoryBytes": 2490368
+    }
+  ],
+  "passed": true
 }

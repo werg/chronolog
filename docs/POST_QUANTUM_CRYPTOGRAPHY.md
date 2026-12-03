@@ -242,48 +242,54 @@ FIPS validation or a guarantee about external infrastructure.
 
 ## Device-registry proof upgrade
 
-This optional privacy feature proves device authorization without publishing the
-registry's signed history. Its previous RISC Zero guest checked Ed25519 operations;
-changing the application's signature verifier cannot update a pinned proof program.
-Active proof APIs and observation ingestion therefore reject private-witness proof
-profiles with `DEVICE_PROOF_PROFILE_UNSUPPORTED`. Session packages contain no
-device-registry proof verifier assets, and injecting a precompiled module cannot
-enable proof-based authorization.
+The private-witness device-registry profile proves authorization without publishing
+its signed history. Its guest verifies ML-DSA-65 with the exact Chronolog FIPS 204
+context, complete 1,952-byte signer and 1,216-byte X-Wing recipient keys, and a
+16 KiB operation decoder limit. The supported statement binds the source genesis,
+exact target, signer, wrapping key, sorted operation coverage and Boolean result.
+Full signed-history replay implements the same registry and remains available
+when disclosure of that history is appropriate.
 
-The ordinary `chronolog-device-registry/v2` uses complete ML-DSA/X-Wing keys and
-strict replay from signed history. Current tests cover target binding, malformed
-keys, immutable recipient bindings, permanent removals, admission, revocation,
-blind-host parity and rejection of unsupported proof packets. This full-replay
-route remains the supported authorization mechanism.
+The public format is one succinct STARK from patched RISC Zero and `r0vm` 3.1.0,
+with pinned circuit roots, Poseidon2, successful execution, a fixed image and
+resolved assumptions. Fake/dev, raw composite and Groth16 receipts are rejected
+before recursive deserialization. The runtime verifies owned receipt/journal
+bytes, requires the guest's exact journal encoding, and checks the requested
+query and accumulated coverage. A publisher cannot select another verifier or
+program image.
 
-Completing the replacement backend is required work in this cutover. The Rust
-guest verifies ML-DSA-65 using the exact Chronolog FIPS 204 context, accepts
-full-size signer/recipient keys and uses a 16 KiB operation decoder limit. Eight
-native tests and 24 native/actual-guest/QuickJS differential histories passed.
-The production image also checks the exact commitments to its deferred Keccak
-proof obligations. A narrowly scoped adapter to RISC Zero's high-level Keccak
-API passed 144 independent SHAKE vector and streaming comparisons in native code
-and in the actual guest at two batch sizes; ML-DSA and SHAKE remain unchanged.
+A narrowly scoped project-owned adapter routes RustCrypto Keccak's full-round
+permutation through RISC Zero's official deferred-proof API. ML-DSA 0.1.2 and
+SHAKE 0.1.0 remain unchanged. The production image checks the exact commitments
+to its Keccak proof obligations, and the producer cryptographically resolves them
+before releasing the receipt. The qualification gates include 144 SHAKE stream
+and vector comparisons and 24 native/actual-guest/QuickJS history comparisons.
+This adapter has pinned provenance and retained licenses; it is not an
+upstream-audited crate patch.
 
-The selected public proof is a single succinct STARK from patched RISC Zero and
-`r0vm` 3.1.0, with exact circuit roots, Poseidon2, resolved assumptions and a
-pinned image. The verifier rejects composite, fake/dev and Groth16 receipts
-before recursive deserialization. New receipts are being generated with durable,
-individually verified checkpoints. The accelerated fixtures each use 31 execution
-segments, down from 64 for the original single-operation fixture. Two clean
-checkouts produced the same guest image and ELF. These results establish execution
-and build parity; they do not yet qualify complete proof acceptance.
+Both committed synthetic fixtures have complete replacement receipts and exact
+journals, plus genuine conditional receipts that must fail authorization. CI
+rebuilds the verifier in two independent paths, verifies both positive and
+conditional fixtures natively, and checks actual Node, Chromium and workerd
+verdicts and deterministic fuel. Public integration tests cover authenticated CAS
+transfer, cold restoration, admission, blind-host parity and revocation retracting
+previously admitted membership and writes. The package exports both pinned raw
+and metered WASM; Workers supply the metered module through trusted static imports.
 
-Enabling private-witness proofs still requires complete receipts, proof-system
-security-parameter review, reproducible artifact qualification, browser/workerd
-verification, and measured verifier fuel and memory budgets. ML-DSA signatures
-inside a guest do not by themselves establish the security of its enclosing proof
-system. In particular, RISC Zero's documented conjectural 96-bit execution and
-99-bit recursion soundness targets are separate from ML-DSA-65's category. They
-are not a claim about a measured quantum attack cost. See
-[the proof profile and remaining qualification work](../proofs/device-registry/README.md).
-At this checkpoint, the runtime guard remains in place until the complete new
-receipts and all supported verification runtimes pass.
+Portable verification enforces a 16 MiB WASM linear-memory ceiling, a 1 MiB receipt
+cap and a 32 KiB journal cap. Direct and CAS verification default to 2,000,000
+fuel units, or use the caller's shared invocation meter. The qualification report
+records actual fixture measurements separately from these enforced limits.
+Native generation retains independently verified checkpoints, preserving the
+original randomized execution when resuming.
+
+The enclosing proof system has its own assumptions. RISC Zero's documented
+conjectural 96-bit execution and 99-bit recursion soundness targets are separate
+from ML-DSA-65's category; neither is a measured quantum attack cost. The
+hash-based proof avoids a pairing-based wrapper, but ML-DSA inside the guest does
+not increase the proof system's security parameter. Upstream also qualifies its
+zero-knowledge argument. See [the exact proof profile, reproduction commands and
+qualification limits](../proofs/device-registry/README.md).
 
 ## References
 

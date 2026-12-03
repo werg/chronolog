@@ -178,18 +178,18 @@ const sqliteManifestBytes = await readFile(sqliteManifestPath);
 const sqliteManifest = JSON.parse(sqliteManifestBytes.toString('utf8'));
 assert.equal(hash(sqliteWasmBytes), sqliteManifest.wasmSha256, 'sqlite-cas.wasm digest mismatch against manifest.json');
 
-// Package only the qualified, locally pinned proof artifacts.
-const proofArtifactSource = await readFile(join(root, 'packages/materializer/src/device-registry-proof-artifact.ts'), 'utf8');
-const proofVerifiers = new Map();
-for (const [name, constant] of [
+// Package only the checked-in verifier bytes matching the local runtime pins.
+// Rebuilt artifacts must pass qualification before replacing these release inputs.
+const proofDescriptorPath = 'packages/materializer/src/device-registry-proof-artifact.ts';
+const proofDescriptor = ts.createSourceFile(proofDescriptorPath, await readFile(join(root, proofDescriptorPath), 'utf8'), ts.ScriptTarget.Latest, true);
+const proofAssets = new Map();
+for (const [name, pin] of [
   ['device-registry-verifier.wasm', 'DEVICE_REGISTRY_VERIFIER_SHA256'],
   ['device-registry-verifier-metered.wasm', 'DEVICE_REGISTRY_METERED_VERIFIER_SHA256'],
 ]) {
-  const expected = proofArtifactSource.match(new RegExp("export const " + constant + " = '([0-9a-f]{64})'", 'u'))?.[1];
-  assert(expected, 'Missing pinned digest: ' + constant);
   const bytes = await readFile(join(root, 'packages/materializer/assets', name));
-  assert.equal(hash(bytes), expected, name + ' digest mismatch against the pinned proof profile');
-  proofVerifiers.set(name, bytes);
+  assert.equal(hash(bytes), proofArtifactPin(proofDescriptor, pin), `${name} digest mismatch against ${proofDescriptorPath}`);
+  proofAssets.set(name, bytes);
 }
 
 const declaration = declarations(Object.values(entries));
@@ -198,8 +198,8 @@ const inputs = [...new Set([
   'package.json', 'pnpm-lock.yaml', 'tsconfig.base.json',
   'packages/peer-session/package.json', 'packages/peer-session/README.md',
   'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
-  'packages/materializer/src/device-registry-proof-artifact.ts',
-  ...[...proofVerifiers.keys()].map(name => 'packages/materializer/assets/' + name),
+  proofDescriptorPath,
+  ...[...proofAssets.keys()].map(name => `packages/materializer/assets/${name}`),
   'tools/package-peer-session.mjs', 'tools/lib/npm-cli.mjs',
 ])].sort();
 
@@ -218,7 +218,7 @@ for (const [path, content] of declaration.files) files.set(path, content);
 for (const name of Object.keys(entries)) files.set(`${name}.d.ts`, `export * from './types/packages/peer-session/src/${name}.js';\n`);
 files.set('wasm/sqlite-cas.wasm', sqliteWasmBytes);
 files.set('wasm/manifest.json', sqliteManifestBytes);
-for (const [name, bytes] of proofVerifiers) files.set('wasm/' + name, bytes);
+for (const [name, bytes] of proofAssets) files.set(`wasm/${name}`, bytes);
 files.set('README.md', await readFile(join(root, 'packages/peer-session/README.md')));
 
 const exportsMap = {
@@ -227,9 +227,9 @@ const exportsMap = {
     { types: `./${name}.d.ts`, import: `./${name}.mjs` },
   ])),
   './sqlite-cas.wasm': './wasm/sqlite-cas.wasm',
+  './sqlite-cas-manifest.json': './wasm/manifest.json',
   './device-registry-verifier.wasm': './wasm/device-registry-verifier.wasm',
   './device-registry-verifier-metered.wasm': './wasm/device-registry-verifier-metered.wasm',
-  './sqlite-cas-manifest.json': './wasm/manifest.json',
 };
 
 const weriftDir = nativeRtc ? join(root, 'packages/transport-webrtc/node_modules/werift') : null;
@@ -386,3 +386,15 @@ function declarations(entryPoints) {
 }
 function git(args) { return execFileSync('git', args, { cwd: root, encoding: 'utf8' }); }
 function hash(bytes) { return createHash('sha256').update(bytes).digest('hex'); }
+
+function proofArtifactPin(descriptor, name) {
+  const matches = descriptor.statements.flatMap(statement => {
+    if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const) ||
+        !statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword)) return [];
+    return statement.declarationList.declarations.filter(declaration => ts.isIdentifier(declaration.name) && declaration.name.text === name);
+  });
+  assert.equal(matches.length, 1, `Missing or ambiguous verifier pin: ${name}`);
+  const value = matches[0].initializer;
+  assert(value && ts.isStringLiteral(value) && /^[0-9a-f]{64}$/.test(value.text), `Invalid verifier pin: ${name}`);
+  return value.text;
+}

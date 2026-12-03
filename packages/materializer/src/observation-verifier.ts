@@ -24,7 +24,11 @@ export async function verifyPublicObservation(options: {
     if (node === null) throw new MissingDependencyError(hash, 'cas')
     return node.bytes
   }
-  const root = JSON.parse(new TextDecoder().decode(await read(options.ref))) as {format?:unknown}
+  const rootBytes = await read(options.ref)
+  // Certificate and disclosure IDs use canonicalJson's 64 KiB limit. Bound
+  // their untrusted encoding before allocating the decoded JSON object graph.
+  if (rootBytes.byteLength > 65_536) throw new Error('OBSERVATION_BYTES_LIMIT')
+  const root = JSON.parse(new TextDecoder().decode(rootBytes)) as {format?:unknown}
   if (root?.format === 'chronolog-disclosure/v1') {
     const disclosure = normalizeObservationDisclosure(root)
     if (observationDisclosureId(disclosure) !== options.ref) throw new Error('OBSERVATION_ENCODING_INVALID')

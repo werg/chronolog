@@ -177,6 +177,9 @@ export async function readObservationCertificate(cas: ContentAddressedStore, ref
   const hash = parseCasRef(ref)
   const node = await cas.get(hash, partition)
   if (node === null) throw new MissingDependencyError(hash, 'cas')
+  // Enforce the existing canonical certificate limit before JSON parsing,
+  // including certificates reached through a disclosure wrapper.
+  if (node.bytes.byteLength > 65_536) throw new Error('OBSERVATION_BYTES_LIMIT')
   const value = normalizeObservationCertificate(JSON.parse(new TextDecoder().decode(node.bytes)))
   if (observationId(value) !== ref) throw new Error('OBSERVATION_ENCODING_INVALID')
   return value

@@ -1,9 +1,9 @@
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
-import { bytesToHex, encodeCanonicalCbor, utf8, type CborValue } from '@chronolog/canonical'
-import { canonicalJson, decodeLogGenesis, decodeSignedOperation, genesisLogId, verifySignedOperation, type JsonValue, type SignedOperation } from '@chronolog/protocol'
+import { bytesToHex, encodeCanonicalCbor, sha256Sync, utf8, type CborValue } from '@chronolog/canonical'
+import { canonicalJson, decodeLogGenesis, decodeSignedOperation, generateSigningKeyPair, genesisLogId, verifySignedOperation, type JsonValue, type SignedOperation } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
-import { DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED, type DeviceRegistryProjection } from '../../materializer/src/device-registry-proof.js'
+import type { DeviceRegistryProjection } from '../../materializer/src/device-registry-proof.js'
 import { DEVICE_REGISTRY_METERED_VERIFIER_SHA256, DEVICE_REGISTRY_VERIFIER_CAS_REF } from '../../materializer/src/device-registry-proof-artifact.js'
 import { createDeviceRegistryCasProofVerifier, putDeviceRegistryProjectionProof } from '../../materializer/src/device-registry-proof-cas.js'
 import { normalizeObservationCertificate, ObservationEvidence, putObservationCertificate, readObservationCertificate, verifyObservationCertificate, createObservationCertificate, type ProofObservationCertificate } from '../../materializer/src/observations.js'
@@ -14,14 +14,11 @@ import { createReplayCheckpoint } from '../../materializer/src/replay-derivation
 import { createDeviceRegistryGenesis } from '../../materializer/src/std/device-registry.js'
 import { TopicKernel } from '../../materializer/src/kernel.js'
 import { FuelMeter } from '../../materializer/src/wasm-sandbox.js'
+import { runEphemeralHostedSession } from '../../peer-session/src/hosted-runner.js'
 
 const root = new URL('../../../', import.meta.url)
 const read = async (path: string) => new Uint8Array(await readFile(new URL(path, root)))
 const changed = (value: string) => value.slice(0, -1) + (value.endsWith('0') ? '1' : '0')
-
-it('keeps the qualified ML-DSA proof profile enabled', () => {
-  expect(DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED).toBe(true)
-})
 
 interface Fixture {
   readonly receipt: Uint8Array
@@ -39,9 +36,8 @@ interface AdmissionTarget {
   readonly ops: readonly number[][]
 }
 
-// Missing or invalid qualified assets fail these required tests. No fake verifier,
-// mocked verdict, or test-only enablement can authenticate a proof.
-describe('qualified proof observations', () => {
+// These are required tests: absent or invalid final assets fail. No fake verifier, mocked verdict, or test-only enablement can authenticate a proof.
+describe('ML-DSA private-proof observations', () => {
   let wasm: Uint8Array
   let module: WebAssembly.Module
   const fixtures = new Map<string, Fixture>()
@@ -99,7 +95,7 @@ describe('qualified proof observations', () => {
       [{ ...c, extra: true }, 'OBSERVATION_INVALID'],
       [{ ...c, replay: {} }, 'OBSERVATION_INVALID'],
       [{ ...c, source: 'not-a-source' }, 'OBSERVATION_INVALID'],
-      [{ ...c, proof: { ...c.proof, profile: 'risc0-device-registry/v1' } }, 'OBSERVATION_INVALID'],
+      [{ ...c, proof: { ...c.proof, profile: 'publisher-selected-profile' } }, 'OBSERVATION_INVALID'],
       [{ ...c, proof: { ...c.proof, verifierRef: `cas:sha256-${'00'.repeat(32)}` } }, 'OBSERVATION_PROOF_VERIFIER_MISMATCH'],
       [{ ...c, proof: { ...c.proof, receiptRef: 'not-a-ref' } }, 'OBSERVATION_INVALID'],
       [{ ...c, proof: { ...c.proof, imageId: 'publisher-selected' } }, 'OBSERVATION_INVALID'],
@@ -121,6 +117,37 @@ describe('qualified proof observations', () => {
     // matching receipt. Learning its coverage must never be conditional on true.
     expect(normalizeObservationCertificate({ ...c, result: { present: true, value: false } }).result).toEqual({ present: true, value: false })
   })
+
+  it('uses the trusted static proof module during ephemeral hosted admission', async () => {
+    const f = await fixture()
+    const target = JSON.parse(new TextDecoder().decode(await read('proofs/device-registry/fixtures/admission/target.json'))) as AdmissionTarget
+    const ref = await putObservationCertificate(f.cas, f.certificate)
+    const proofNodes = await f.cas.collectSubgraph([parseCasRef(ref)], { allowedPartition: 'public' })
+    const signer = await generateSigningKeyPair()
+    const originalCompile = WebAssembly.compile
+    let proofCompilationAttempted = false
+    const compile = vi.spyOn(WebAssembly, 'compile').mockImplementation(async bytes => {
+      const input = ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes)
+      if (bytesToHex(sha256Sync(input)) === DEVICE_REGISTRY_METERED_VERIFIER_SHA256) {
+        proofCompilationAttempted = true
+        throw new Error('Runtime proof compilation is unavailable on this host')
+      }
+      return originalCompile(bytes)
+    })
+    try {
+      const result = await runEphemeralHostedSession({
+        genesisBytes: Uint8Array.from(target.genesis),
+        signer: { publicKey: bytesToHex(signer.publicKeyBytes), privateKey: signer.privateKey },
+        publicOps: target.ops.map(raw => Uint8Array.from(raw)), encryptedEnvelopes: [],
+        publicCasNodes: [...target.casNodes.map(node => ({ ...node, bytes: Uint8Array.from(node.bytes) })), ...proofNodes],
+        evidence: [{ kind: 'observation', payload: { logId: f.statement.target, certificate: ref }, data: null }],
+        observationProofModules: sandboxOptions().observationProofModules,
+        maxSnapshotBytes: 0,
+      }, async session => session.topic('app'))
+      expect(result.value).toBe('proof-admitted write')
+      expect(proofCompilationAttempted).toBe(false)
+    } finally { compile.mockRestore() }
+  }, 90_000)
 
   it('binds source, target, both PQ keys, exact coverage and result to the authenticated journal', async () => {
     const f = await fixture(), c = f.certificate

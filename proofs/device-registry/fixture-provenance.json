@@ -1,0 +1,75 @@
+{
+  "format": "chronolog-device-registry-fixture-provenance/v1",
+  "qualificationRun": "https://github.com/werg/chronolog/actions/runs/47076529618",
+  "qualificationSource": "9f43d0e6d6a0b852c47ad71c3a09e816bb457a5a",
+  "originalExecutionSource": "b4e280e7032bdcd0e57c4b8fa02d7bff51d7f37d",
+  "originalExecutionRun": "https://github.com/werg/chronolog/actions/runs/47070022224",
+  "artifactZipSha256": {
+    "build": "ed9706b4460357800facca6fc654d9d00b67763ba6890c88cdb25896f34c69b9",
+    "projection": "aeb786e754887d3ad15cf4b1f6f308b9f1d4e18f2bf8713cbf7f0a9d904cb8d8",
+    "admission": "57eda90bb6df00f7621af34a18a79d35805297a372ca2178e51040a50bf530a1",
+    "qualification": "f2b56cc8820865988b38bdb93f99d22a6f31a7c14b6d9f0fd75ab5be8a93fd1e"
+  },
+  "fixtures": [
+    {
+      "name": "projection",
+      "files": {
+        "witness.json": {
+          "bytes": 63695,
+          "sha256": "701ede245a8c54dcc4ed727ad8f31eaff62b3596153954b1c5be4b4a69626d57"
+        },
+        "expected.json": {
+          "bytes": 6662,
+          "sha256": "72c8b2d1eca3b8abc095699efeb9d54d513e3ac68b440d8ef5ae7bb48caf7068"
+        },
+        "receipt.bin": {
+          "bytes": 236537,
+          "sha256": "193ed9187511f57a0159b95fbb60033d554bc3255d453c72c0b0b7b68e306914"
+        },
+        "journal.json": {
+          "bytes": 6661,
+          "sha256": "480ff2e69ad84ee3369fa5cdb2d681c23a4c9a6238aa011f4b9418cc38b1b064"
+        },
+        "unresolved-receipt.bin": {
+          "bytes": 236616,
+          "sha256": "4158e82dc0b0622ae336f70974787748f20c4302c5c67c73f7a2324100d1026e"
+        }
+      }
+    },
+    {
+      "name": "admission",
+      "files": {
+        "witness.json": {
+          "bytes": 60368,
+          "sha256": "043d9205c1d013362d3d09e8faf89dc73523873f858c55b9aa0e7860dcd80048"
+        },
+        "expected.json": {
+          "bytes": 6662,
+          "sha256": "14f948de79da51a778297a38e94a33cbfc3cc8cdc75e333587ba2d67f540fb4c"
+        },
+        "receipt.bin": {
+          "bytes": 236537,
+          "sha256": "372ed368344d2dc4dd39d1c5eb4d216d181bb2afce061819bd0b442415ba33ea"
+        },
+        "journal.json": {
+          "bytes": 6661,
+          "sha256": "ba3bbd57c0ebba2fc596d4b44202575ad897e24ab1b372ba50550e15f7c34f4b"
+        },
+        "unresolved-receipt.bin": {
+          "bytes": 236616,
+          "sha256": "d3f694d56a1a948de1d8e5e70bd17298f65594721e54ba725f3bbebb964e56e6"
+        }
+      }
+    }
+  ],
+  "assemblerAndNativeVerifier": {
+    "source": "9f43d0e6d6a0b852c47ad71c3a09e816bb457a5a",
+    "bytes": 5382064,
+    "sha256": "9654e65c53392c6d7528da344d05f0a3084e5ff0e0fb94234e96d15ba77071c9",
+    "commands": [
+      "assemble",
+      "verify",
+      "verify-conditional"
+    ]
+  }
+}

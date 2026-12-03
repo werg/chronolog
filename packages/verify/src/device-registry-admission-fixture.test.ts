@@ -11,7 +11,7 @@ import { VerifiedObservationContext } from '../../materializer/src/observation-c
 import { observationVerificationBudget } from '../../materializer/src/observation-limits.js'
 import { TopicKernel } from '../../materializer/src/kernel.js'
 
-/** This runs before proving, including while the proof profile remains disabled. */
+/** This independently validates the committed source and target before proving. */
 it('independently replays the committed PQ admission fixture, source revocation and embedded target code', async () => {
   const directory = new URL('../../../proofs/device-registry/fixtures/admission/', import.meta.url)
   const witness = JSON.parse(await readFile(new URL('witness.json', directory), 'utf8')) as {
