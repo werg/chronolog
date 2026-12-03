@@ -45,7 +45,10 @@ export function verifiedKeyExposures(evidence:readonly AdmissionEvidence[],logId
        !e.data||Object.keys(e.data).length!==1||!isSignatureHex(s))continue
     if(!verifyMLDSA65Sync(hexToBytes(p.mailboxVerifyKey),message(p),hexToBytes(s)))continue
     const value:KeyExposure={kind:'key-exposure',payload:{...p,recipient:{...r}},data:{signature:s}}
-    out.set(canonicalJson(p as unknown as JsonValue),value)
+    const id=canonicalJson(p as unknown as JsonValue),previous=out.get(id)
+    // Hedged signatures can authenticate the same fact with different bytes. Select one
+    // deterministically so delivery order cannot change revision/cache commitments.
+    if(previous===undefined||s<previous.data.signature)out.set(id,value)
   }
   return [...out.entries()].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([,e])=>e)
 }

@@ -1,5 +1,6 @@
 import { XWING_PUBLIC_KEY_BYTES } from '@chronolog/crypto'
 import { rejectDeviceRegistryProofProfile } from './device-registry-proof.js'
+import { jsonDigest } from './json-tree.js'
 import { OBSERVATION_LIMITS } from './observation-limits.js'
 import { TopicKernel } from './kernel.js'
 import { readReplayHistoryHeaders } from './history.js'
@@ -275,7 +276,8 @@ export class ObservationEvidence {
   }
 
   digest(): string {
-    return casRef(computeCasHash(utf8(canonicalJson({ format: 'chronolog-observation-evidence/v1', certificates: this.manifest() as unknown as JsonValue }))))
+    const certificatesRoot=jsonDigest([...this.#entries.keys()].sort()).hash
+    return casRef(computeCasHash(utf8(canonicalJson({format:'chronolog-observation-evidence/v2',certificatesRoot}))))
   }
 
   resolve(source: string, projection: ObservationProjection): ReturnType<typeof resolveObservationCoverage> {

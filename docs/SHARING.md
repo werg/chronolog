@@ -69,6 +69,8 @@ Exposure facts remain after membership and grant outcomes disappear. When a hist
 
 The session checks known debt before new encrypted authoring. An authorized administrator browser rotates affected groups locally; another writer gets `KEY_ROTATION_REQUIRED` until an authorized key holder repairs them. Repair does not require an agent process. This protects future writes made through the session API; it cannot protect old ciphertext or prevent an authorized member deliberately leaking plaintext.
 
+Exposure and observation contexts can retain many independently verified records. Their revision digests use Merkle commitments, and cache restoration compares each bounded evidence record separately; the collection is not restricted to the 64 KiB limit of one protocol message. Repeated randomized signatures of the same exposure have a deterministic representative, so delivery order cannot select a different revision. Individual certificate and message bounds remain enforced.
+
 ## Supported verification profiles and limits
 
 The first public replay profile supports root logs, public operations (or the public control partition of a private log), open source history admission, and one hop of source evidence. It rejects trusted state-only bases, unsupported branch provenance, nested imports/history inclusions, and sources whose result depends on foreign evidence. Extending composition requires committing external evidence identities in source coverage; silently relaxing this restriction would be unsound.

@@ -12,6 +12,16 @@ const evidence = (value: KeyExposure) => value as unknown as AdmissionEvidence
 const different = (hex: string) => (hex[0] === '0' ? '1' : '0') + hex.slice(1)
 
 describe('independently authenticated key exposure', () => {
+  it('canonicalizes independently randomized signatures for the same exposure regardless of delivery order', () => {
+    const key=new Uint8Array(32).fill(71)
+    const notices=Array.from({length:3},()=>signKeyExposure(logId,group,key,recipient))
+    expect(new Set(notices.map(e=>e.data.signature)).size).toBe(3)
+    const expected=[...notices].sort((a,b)=>a.data.signature<b.data.signature?-1:1)[0]!
+    fc.assert(fc.property(fc.shuffledSubarray(notices,{minLength:3,maxLength:3}),order=>{
+      expect(verifiedKeyExposures([...order,...order].map(evidence),logId)).toEqual([expected])
+    }),{numRuns:12,seed:7101})
+  })
+
   it('binds log, group, exact key commitment, verifier and recipient keys', () => {
     fc.assert(fc.property(fc.uint8Array({ minLength: 32, maxLength: 32 }), key => {
       const valid = signKeyExposure(logId, group, key, recipient)

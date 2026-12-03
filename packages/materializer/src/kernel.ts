@@ -907,6 +907,19 @@ function computeRevisionDigest(
   return bytesToHex(hashDomainSync('revision', payload))
 }
 
+/** Evidence accumulates across epochs; only each individual record is a bounded JSON payload. */
+function sameBoundedJsonEntries(actual: unknown, expected: readonly JsonValue[]): boolean {
+  if (!Array.isArray(actual) || actual.length !== expected.length || Reflect.ownKeys(actual).length !== actual.length + 1) return false
+  for (let i = 0; i < expected.length; i++) {
+    const entry = Object.getOwnPropertyDescriptor(actual, i)
+    if (entry === undefined || !('value' in entry) || entry.enumerable !== true) return false
+    try {
+      if (canonicalJson(entry.value as JsonValue) !== canonicalJson(expected[i]!)) return false
+    } catch { return false }
+  }
+  return true
+}
+
 function topicNamesOf(reducersRaw: JsonValue | undefined): Set<string> {
   if (reducersRaw === null || reducersRaw === undefined || typeof reducersRaw !== 'object' || Array.isArray(reducersRaw)) return new Set()
   const topics = (reducersRaw as Readonly<Record<string, JsonValue>>).topics
@@ -1648,8 +1661,9 @@ export class TopicKernel {
     this.observationContext = options.observationContext
     this.keyExposures = verifiedKeyExposures((options.keyExposures ?? []) as unknown as AdmissionEvidence[], this.logIdHex)
     this.#keyExposureValues = keyExposureValues(this.keyExposures)
+    // Commit the full normalized evidence tree without encoding it as one 64 KiB message.
     this.#policyContextDigest = options.observationContext?.refs.length || this.keyExposures.length
-      ? bytesToHex(hashDomainSync('revision', encodeCanonicalCbor(['evidence-context', options.policyContextDigest ?? ZERO_HASH, options.observationContext?.digest ?? null, canonicalJson(this.keyExposures as unknown as JsonValue)])))
+      ? bytesToHex(hashDomainSync('revision', encodeCanonicalCbor(['evidence-context', options.policyContextDigest ?? ZERO_HASH, options.observationContext?.digest ?? null, jsonDigest(this.keyExposures as unknown as JsonValue).hash])))
       : options.policyContextDigest ?? ZERO_HASH
     this.#publicEvaluations = options.publicEvaluations
     this.#supportedRuntime = options.supportedRuntime ?? (
@@ -2401,8 +2415,8 @@ export class TopicKernel {
 
   /** Validate complete state commitments; code, data and execution-map dependencies fault on access. */
   async #loadCacheBase(cache: KernelMaterializedCache): Promise<boolean> {
-    if (canonicalJson((cache.keyExposures ?? []) as unknown as JsonValue) !== canonicalJson(this.keyExposures as unknown as JsonValue)) return false
-    if (canonicalJson(cache.observationEvidence ?? []) !== canonicalJson(this.observationContext?.refs ?? [])) return false
+    if (!sameBoundedJsonEntries(cache.keyExposures ?? [], this.keyExposures as unknown as readonly JsonValue[])) return false
+    if (!sameBoundedJsonEntries(cache.observationEvidence ?? [], this.observationContext?.refs ?? [])) return false
     if (cache.v !== 5 || cache.logId !== this.logIdHex || cache.blindHostMode !== this.blindHostMode ||
         !validRetainedRoots(cache.retainedRoots) ||
         !Array.isArray(cache.orderOpIds) || !Array.isArray(cache.frontierOpIds) || !Array.isArray(cache.outcomes) ||
