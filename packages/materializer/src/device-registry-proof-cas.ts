@@ -1,6 +1,6 @@
 import { assertCanonicalCbor } from '@chronolog/canonical'
 import { casRef, parseCasRef, putBlobDag, type ContentAddressedStore } from '@chronolog/records'
-import { createDeviceRegistryProofVerifier, DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED, rejectDeviceRegistryProofProfile, type DeviceRegistryProjectionProof, type DeviceRegistryProjectionRequirement, type DeviceRegistryProofLimits, type DeviceRegistryProofVerifierOptions } from './device-registry-proof.js'
+import { createDeviceRegistryProofVerifier, type DeviceRegistryProjectionProof, type DeviceRegistryProjectionRequirement, type DeviceRegistryProofLimits, type DeviceRegistryProofVerifierOptions } from './device-registry-proof.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { FuelMeter, hostBytesFuel } from './wasm-sandbox.js'
 
@@ -11,7 +11,6 @@ export interface DeviceRegistryProofRefs {
 
 /** Public proof material uses ordinary chunked CAS blobs, never the source replay witness. */
 export async function putDeviceRegistryProjectionProof(cas: ContentAddressedStore, proof: DeviceRegistryProjectionProof): Promise<DeviceRegistryProofRefs> {
-  if (!DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED) return rejectDeviceRegistryProofProfile()
   if (proof.receipt.length === 0 || proof.receipt.length > 1024 * 1024 || proof.journal.length > 32768) throw new Error('DEVICE_PROOF_BYTES_INVALID')
   const receipt = await putBlobDag(cas, proof.receipt, 'public')
   const journal = await putBlobDag(cas, proof.journal, 'public')
@@ -77,7 +76,6 @@ export async function createDeviceRegistryCasProofVerifier(options: DeviceRegist
   readonly cas: ContentAddressedStore
   readonly wasm?: Uint8Array
 }) {
-  if (!DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED) return rejectDeviceRegistryProofProfile()
   const verifier = await createDeviceRegistryProofVerifier(options.wasm, options)
   return {
     async verify(refs: DeviceRegistryProofRefs, requirement: DeviceRegistryProjectionRequirement, limits: DeviceRegistryProofLimits = {}) {

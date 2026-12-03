@@ -32,21 +32,8 @@ export interface DeviceRegistryProjectionRequirement {
   readonly coverage: readonly string[]
 }
 
-/** Experimental ML-DSA guest execution is not a qualified proof backend. */
-export const DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED = false
-export class UnsupportedDeviceRegistryProofError extends Error {
-  readonly code = 'DEVICE_PROOF_PROFILE_UNSUPPORTED'
-  readonly profile = 'risc0-device-registry/v2'
-  constructor() {
-    super('DEVICE_PROOF_PROFILE_UNSUPPORTED: the ML-DSA device-registry proof backend is not qualified; use independently verified full replay')
-    this.name = 'UnsupportedDeviceRegistryProofError'
-  }
-}
-
-/** No caller-supplied bytes, receipt or static module can enable this unqualified profile. */
-export function rejectDeviceRegistryProofProfile(): never {
-  throw new UnsupportedDeviceRegistryProofError()
-}
+/** Qualified ML-DSA-65 registry proof profile with a pinned succinct STARK verifier. */
+export const DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED = true
 
 export interface DeviceRegistryProofVerifierOptions {
   /** Trusted build-time host imports, keyed by DEVICE_REGISTRY_METERED_VERIFIER_SHA256.
@@ -55,10 +42,9 @@ export interface DeviceRegistryProofVerifierOptions {
   readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
 }
 
-/** The public entrypoint remains unavailable until complete receipt qualification. */
+/** Verify the exact pinned program, complete statement and resolved STARK proof. */
 export async function createDeviceRegistryProofVerifier(wasm: Uint8Array | undefined, options: DeviceRegistryProofVerifierOptions = {}): Promise<{
   verify(proof: DeviceRegistryProjectionProof, requirement: DeviceRegistryProjectionRequirement, limits?: DeviceRegistryProofLimits): DeviceRegistryProjection
 }> {
-  if (!DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED) return rejectDeviceRegistryProofProfile()
   return createPinnedDeviceRegistryProofVerifier(wasm, options)
 }

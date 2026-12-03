@@ -1,40 +1,26 @@
-# Experimental ML-DSA device registry proofs
+# ML-DSA device registry proofs
 
-## Current status: proof backend disabled
+## Qualified pinned proof profile
 
-The optional private-witness proof backend is **not qualified and cannot authorize
-anything**. Public verifier construction, CAS proof publication/verification,
-observation normalization and observation verification all fail with
-`DEVICE_PROOF_PROFILE_UNSUPPORTED`. Supplying WASM bytes, a statically compiled
-module, an asserted journal or a receipt cannot enable it.
+The private-witness device-registry backend verifies ML-DSA-65 signed histories
+inside the pinned guest and authenticates a fully resolved **succinct ZK-STARK**.
+The two committed fixtures contain newly generated real receipts, independently
+checked by the native verifier, the public observation APIs, Node, Chromium and
+workerd. Public tests require the profile to remain enabled: disabling it cannot
+turn the positive checks into skipped tests.
 
-The first complete ML-DSA replacement [registry receipt](fixtures/receipt.bin)
-and its [exact journal](fixtures/journal.json) are now retained in the repository.
-The 236,537-byte receipt resolves all 31 execution segments and the Keccak
-obligation. Independent native verification and the shared Node verifier's
-dynamic/static positive and negative checks pass, using 51,645 deterministic
-fuel units within the 2,000,000-unit budget. The genuine
-[unresolved receipt](fixtures/unresolved-receipt.bin) is a negative fixture: its
-STARK is valid, but its remaining Keccak assumption prevents authorization.
-The separate real admission receipt and combined Node/Chromium/workerd
-qualification are still required before public proof activation.
+The standard registry also supports independently verified ML-DSA-65
+signed-history replay. Both paths bind the selected source, exact target and
+complete signing/wrapping keys, accumulate coverage, enforce permanent removals,
+and apply the target's local admission policy. Source revocation retracts
+dependent membership and writes. Replay reveals its public verification closure;
+private proofs omit that witness while retaining the public statement below.
 
-Ordinary `chronolog-device-registry/v2` authorization remains available through
-independently verified ML-DSA-65 signed-history replay. That path checks the
-selected source, exact target and complete signing/wrapping keys, accumulates
-coverage, enforces permanent removals, and applies the target's local admission
-policy. Source revocation retracts dependent membership and writes. Replay
-reveals its public verification closure; do not use it to disclose a sensitive
-witness merely because private proofs are unavailable.
-
-The Rust source below is an experimental ML-DSA-65 replacement, with working
-native and actual guest execution. Completing the v2 receipts and portable
-verification qualification is part of this cutover and is still in progress at
-this checkpoint. The previous v1 receipt/journal fixtures and active WASM package
-assets have been removed; the new registry fixtures above support qualification.
-There is no old verifier, migration or mixed-format acceptance.
-Experimental builds write WASM into ignored `proofs/device-registry/artifacts/`;
-build metadata does not enable the runtime backend.
+The only proof profile is `risc0-device-registry/v2`. The public format never
+accepts a legacy verifier, mixed signing scheme, fake/dev proof, raw composite or
+Groth16 wrapper. A publisher cannot choose another guest image, control root,
+verifier program, hash suite or proof budget. Static Worker imports are trusted
+host configuration, keyed by the exact packaged metered verifier hash.
 
 ## Exact statement and supported program
 
@@ -54,7 +40,7 @@ uses a fresh signing identity. This is a deliberately bounded specialization,
 not a proof of arbitrary QuickJS execution or a finality claim about an incomplete
 operation set.
 
-The prototype accepts at most 128 signed public operations, one update per
+The guest accepts at most 128 signed public operations, one update per
 operation, 1–256 ASCII bytes per operation handle, and 64 ever-issued scoped
 entries including tombstones. Genesis and operation cores have a 16 KiB CBOR
 limit: a full-size device-add operation exceeds the former 8 KiB bound.
@@ -70,16 +56,16 @@ are separately captured and cryptographically resolved by the producer. Every co
 administrator; outsiders cannot expand required coverage. An independently
 learned eligible operation outside this subset requires full replay or a broader
 qualified proof profile. An authorized contributor can exhaust a finite work
-budget; this prototype does not guarantee availability against unsupported input.
+budget; this profile does not guarantee availability against unsupported input.
 
-The candidate public journal is `chronolog-device-registry-projection/v2` with
+The public journal is `chronolog-device-registry-projection/v2` with
 `source`, `target`, `publicKey`, `wrapKey`, sorted exact `coverage` operation IDs,
 and `valid`. A proved false predicate must still teach the receiver its coverage.
 The target must require accumulated coverage, so old or incomparable evidence
 cannot erase newer revocation knowledge. The source, target, queried device,
 wrapping key and operation IDs/count are public. Succinct receipts hide the raw
 segment count, but cannot hide that already disclosed coverage. Zero knowledge
-would hide witness bytes from a proof recipient; it cannot erase
+hides witness bytes from a proof recipient subject to the upstream qualifications below; it cannot erase
 facts already disclosed or make a publicly retrievable source log private.
 
 ## Signature verification and dependencies
@@ -139,7 +125,7 @@ SHA-2 for comparison. The rustc wrapper normalizes source/cache paths and the
 metadata of local crates and the vendored Keccak crate; builds use an isolated
 `target/reproducible` directory.
 
-## Reproduce the experimental work
+## Reproduce and qualify
 
 Native tooling is optional and adds no npm runtime dependency. Use Rust 1.93.1
 with `wasm32-unknown-unknown`, RISC Zero Rust 1.97.0 and `r0vm` 3.1.0. Select the
@@ -153,13 +139,19 @@ cargo +1.93.1 test --locked --manifest-path proofs/device-registry/Cargo.toml -p
 cargo +1.93.1 build --locked --manifest-path proofs/device-registry/Cargo.toml -p chronolog-device-registry-core --bin replay
 node --import tsx packages/verify/src/device-registry-replay-differential.ts
 CHRONOLOG_ZK_EXECUTOR=proofs/device-registry/target/reproducible/release/chronolog-device-registry-prover node --import tsx packages/verify/src/device-registry-replay-differential.ts
-RAYON_NUM_THREADS=8 RISC0_PROVER=ipc proofs/device-registry/target/reproducible/release/chronolog-device-registry-prover proofs/device-registry/fixtures/witness.json proofs/device-registry/artifacts/receipt.bin proofs/device-registry/artifacts/journal.json proofs/device-registry/artifacts/succinct-registry-checkpoints
+RAYON_NUM_THREADS=8 RISC0_PROVER=ipc proofs/device-registry/target/reproducible/release/chronolog-device-registry-prover proofs/device-registry/fixtures/witness.json proofs/device-registry/artifacts/succinct-registry-receipt.bin proofs/device-registry/artifacts/succinct-registry-journal.json proofs/device-registry/artifacts/registry-work
+RAYON_NUM_THREADS=8 RISC0_PROVER=ipc proofs/device-registry/target/reproducible/release/chronolog-device-registry-prover proofs/device-registry/fixtures/admission/witness.json proofs/device-registry/artifacts/succinct-admission-receipt.bin proofs/device-registry/artifacts/succinct-admission-journal.json proofs/device-registry/artifacts/admission-work
+node tools/qualify-device-registry-proof.mjs --fuel 2000000
 node tools/test-device-registry-proof-browser.mjs
 ```
 
 The differential command's optional executor must find `r0vm` through the selected
-toolchain. The browser command tests **disabled-profile rejection only**. It does
-not verify a receipt or qualify proof acceptance.
+toolchain. The ABI qualification command requires both distinct positive receipts and their
+independently replayed statements in all three runtimes. The browser command
+checks the committed public assets through the enabled public API, with both
+dynamic and static loading. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` when using a
+specific Chromium installation. Native verifier-only tests and public fixture
+checks run without rebuilding a guest or generating another proof.
 
 The producer checkpoints every independently verified RV32 segment, Keccak
 receipt, lift, join, union and final resolution through the official SDK APIs.
@@ -182,8 +174,11 @@ standalone SHAKE and signed-history differential checks, and prepares the two
 committed synthetic witnesses once. Before building, an independent QuickJS
 replay must admit the committed target write and retract it after the signed
 source removal. This catches stale embedded target reducers before expensive
-proving. A new source checkpoint cancels superseded qualification; completed
-stage artifacts remain available for diagnosis. Separate workers then run:
+proving. Qualification runs retain completed stages and do not automatically cancel an
+in-progress proof when another source checkpoint is published. Artifact reuse
+requires the exact original prepared execution, matching guest and statement,
+and independent cryptographic verification; stages from independently randomized
+executions cannot be mixed. Separate workers then run:
 
 ```sh
 prover prepare witness.json work
@@ -206,8 +201,10 @@ requires its rejection before resolving Keccak. The final receipts and that
 negative fixture then run through the same pinned, metered verification
 implementation in Node, Chromium and workerd. The gate checks query/coverage
 substitution, altered proof/journal bytes, unwanted receipt forms, deterministic
-fuel, bounded memory and static Worker imports. This internal qualification route
-does not enable the guarded public authorization APIs.
+fuel, bounded memory and static Worker imports. Public tests separately require
+successful observation verification, cold restoration, application admission,
+blind-host parity and revocation. A build or execution result alone never
+constitutes proof evidence.
 
 Prepared directories contain private witness and execution data. The CI artifact
 uploads are appropriate only for the already-public committed synthetic fixtures;
@@ -239,84 +236,102 @@ those generators creates fresh signing identities and signatures; it requires ne
 receipts and, if the template changes, a new guest image. Existing fixture bytes
 are retained for reproducible comparison. The admission generator verifies both
 source replay states and target admission/retraction before writing any output.
-No fixture asserts a completed proof.
+The committed `receipt.bin` and `journal.json` files separately carry the
+qualified real proofs. Freshly generated witness/expected files do not themselves
+assert that proving succeeded.
 
-The build generates import-free raw and instrumented WASM only under `artifacts/`
-and records its image/hashes in `device-registry-proof-artifact.ts`. The prototype
-has a 16 MiB declared memory maximum, a 1 MiB receipt input cap and a 32 KiB
-journal cap. Verification fuel and memory must be measured with complete new
-receipts before any runtime budget is selected. The 128-operation witness cap is
-not a promise that every history fits those separate limits.
+The build generates import-free raw and instrumented WASM under ignored
+`artifacts/` and records its image/hashes in `device-registry-proof-artifact.ts`.
+The qualified public copies live in `packages/materializer/assets/`. The
+verifier declares a hard **16 MiB** linear-memory maximum, accepts at most a
+**1 MiB** receipt and **32 KiB** journal, and has a **2,000,000-unit** default and
+observation verification fuel ceiling. A caller's 8 MiB limit is rejected before
+verification; 16 MiB is sufficient for the qualified receipts. A bounded trap or
+failed check cannot poison the next fresh verifier instance.
 
-## Completed checks and ongoing qualification
+These verification bounds are separate from producer cost. The 128-operation
+parser cap is not a claim that every supported history fits the segment/storage
+limits or completes within a practical latency. Full-capacity proving has not
+been benchmarked. Succinct proof verification does not require the recipient to
+replay the private history or traverse a raw execution-segment list.
 
-During the December 2026 cutover:
+## Qualification record
 
-- Eight native core tests passed, including full QuickJS fixture parity,
-  mutations, source/query substitution, omitted coverage, duplicate operations,
-  unsupported genesis, exact signature widths, context separation and canonical
-  ML-DSA hints.
-- Four fixed plus twenty seeded histories agreed between native Rust, actual
-  RISC Zero guest execution and full QuickJS replay. Cases cover backdating,
+The compact checked-in [qualification record](qualification.json) pins both
+receipt/journal pairs, raw and metered verifiers, the exact guest ELF/image,
+runtime versions, positive verification fuel and peak linear memory. It records
+measurements from the actual real receipts; it is not a replacement for the
+maintained tests or an independent cryptographic audit.
+
+| Fixture | Receipt bytes | Journal bytes | Adapter fuel | Metered ABI fuel | Peak WASM bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Registry | 236,537 | 6,661 | 51,645 | 51,637 | 2,490,368 |
+| Admission | 236,537 | 6,661 | 51,644 | 51,636 | 2,490,368 |
+
+Positive results, deterministic fuel and memory agree in Node `v24.22.3`, Chromium `158.0.8127.0` and workerd `2026-11-10`.
+Adapter fuel includes its input copying and metered WASM execution; the direct
+ABI measurement includes allocation, verification and free. CAS reads and
+target policy checks are separately charged within the public observation budget.
+
+The implementation checks include:
+
+- Eight native core tests for source/query binding, canonical ML-DSA hints,
+  signature lengths, context separation, coverage, duplicate operations and
+  unsupported genesis shapes; three bounded verifier tests and a fake-receipt
+  rejection test in the native producer.
+- Four fixed and twenty seeded histories agree between native Rust, the exact
+  normalized RISC Zero guest and full QuickJS replay. They include backdating,
   equal timestamps, duplicate handles, removals, unauthorized authors and reversed
-  delivery.
-- Both current fixture generators ran. The baseline single-add witness used 64
-  segments and 13,678,040 user cycles. With the reviewed accelerator, the same
-  witness uses 31 segments and 6,241,552 cycles; admission uses 31 segments and
-  6,222,892 cycles. Each has one Keccak batch at po2=16.
-  The admission fixture embeds the current full-width admission validator and
-  a generated X-Wing public key; its target admission, write, blind-host parity
-  and revocation also pass independently through strict signed-history replay.
-- All 144 SHAKE comparisons and 24 native/QuickJS/isolated accelerated guest
-  history cases passed. The production producer checks the captured Keccak
-  assumption root against the exact guest execution claim, including multi-batch
-  histories. All 24 histories also passed against the final normalized production
-  image, including its explicit conditional-claim and Merkle mountain checks.
-- The current strict raw verifier built at 1,576,536 bytes and the metered
-  verifier at 1,689,302 bytes. Their recorded hashes identify experimental builds,
-  not qualified assets.
-- The exact 16 MiB verifier build passed thirteen preliminary checks each in
-  Node, Chromium and workerd with a two-million-unit fuel budget. The probe
-  contains a real independently verified intermediate STARK and must reject its
-  incomplete final claim. Its expensive verification path consumed 51,474 fuel
-  units and peaked at 2,490,368 bytes of linear memory in all three runtimes.
-  These measurements do not substitute for the two complete positive receipts.
-- Concurrent four-thread and three-thread proving attempts lost the prover IPC
-  channel after approximately 195 and 353 seconds. The cause was not established;
-  those failures are not reported as proof verification failures or confirmed OOM.
-- A sequential one-thread retry completed its first segment after about 431
-  seconds, then entered the second. It was stopped with SIGINT (exit 130) because
-  the 64-segment fixture and second admission fixture require substantial further
-  CPU work. No complete receipt or measured full-verifier fuel result exists.
-- After pausing other workers, a single three-thread prover completed its first
-  segment in about 167 seconds, with a measured 2,416,640 KiB (about 2.30 GiB)
-  RSS high-water mark.
-  CPU usage approached three complete cores. This established a CPU-bound cost
-  and motivated a single eight-thread run with durable segment checkpoints;
-  neither the guest workload nor proof security parameters were reduced.
-- The accelerated checkpoint driver prepared and reopened the same 31-segment
-  execution without altering its randomized assets. A different witness,
-  modified Keccak transcript and excessive segment count were rejected before
-  proving. After a disk-space interruption and a coordinated pause, it verified
-  and reused the saved real Keccak, segment, lift and prefix-join receipts before
-  continuing. The complete receipt run is still in progress.
+  delivery. Conditional Keccak claims and multi-batch Merkle mountain roots are
+  checked against the actual guest output.
+- All 144 SHAKE stream/clone comparisons pass natively and inside the guest at
+  Keccak po2=16 and 17, exercising three and two batches respectively. Independent
+  clean build locations reproduce the same complete guest ELF and image.
+- Both full receipts pass native verification, the metered WASM ABI checks and
+  the shared public-runtime adapter in Node, Chromium and workerd. Tests reject
+  unresolved Keccak assumptions, altered image/control/seal/journal data, fake,
+  Groth16 and composite tags, malformed/trailing data, query-key suffix changes,
+  incomplete coverage, insufficient memory and exhausted verification fuel.
+  Static Worker verification forbids runtime WASM compilation.
+- Public observations survive cold CAS restoration, preserve authenticated
+  source-wide coverage, and reject malformed bounded DAGs and alternate
+  certificate encodings. Real application admission and blind-host replay agree;
+  signed source revocation retracts dependent membership and writes, including
+  after an older genuine proof is redelivered.
 
-The ordinary test suite checks fail-closed proof boundaries, the candidate
-source/template relationship, actual strict replay, cold observation contexts,
-conditional admission, blind-host parity and revocation without private proofs.
 The `PrivateProjectionCoverage` TLA model separates cryptographic validity,
 predicate truth and accumulated coverage, with a mutation check that refutes
 forgetting verified coverage. Cryptographic soundness is an assumption of that
 model, not a theorem proved by its finite state exploration.
 
-## Required before enabling proof authorization
+### Generation cost and operational limits
 
-Complete both real receipts and independently verify their exact journals,
-image IDs, query binding, coverage and tamper rejection. Qualify reproducibility,
-proof-system parameters, worst-case resource bounds, metered fuel, native/browser
-execution and static Worker imports. Restore an active adapter only after those
-checks, with a locally pinned verifier and the target's normal disclosure,
-coverage and grant policy. Preserve negative tests for fake/dev receipts,
-substituted queries, stale coverage and revoked authority. Until then all proof
-entrypoints remain explicitly unsupported; strict signed-history replay is the
-working authorization path.
+The original single-add witness used 64 unaccelerated RV32 segments and
+13,678,040 user cycles. The qualified Keccak adapter reduces the registry fixture
+to 31 segments and 6,241,552 user cycles; the admission fixture uses 31 segments and
+6,222,892 cycles. Each fixture has one Keccak batch at po2=16. Neither the signed
+workload nor proof security parameters were reduced to obtain those measurements.
+
+On the local CPU environment, registry generation's successful saved raw stages
+totaled 2,378 seconds and its 63 compression/Keccak stages totaled 1,840 seconds:
+approximately 70 minutes of recorded stage time under varying CPU contention.
+The resource log's 103 successful native processes, including resume/rechecks,
+used 23,431 CPU-seconds and peaked at 2,421,888 KiB RSS. This is diagnostic evidence
+from the implementation session, not a clean hardware benchmark or a promised
+service latency. Two concurrent four-thread admission workers each completed an
+initial raw stage in about 116 seconds plus 39 seconds for its lift, with about
+2.30 GiB peak RSS per process; the extra parallelism did not remove the CPU cost.
+
+The private checkpoint driver survived an interrupted run and a disk-space
+failure by revalidating and reusing complete saved stages. The final resolver
+retains the initial SystemState opening from the verified continuation chain,
+only after checking its whole claim digest against the canonical image,
+statement and obligations. This supplies the official recursion API's required
+preimage without changing the statement or re-proving the execution.
+
+The parser's 128-operation maximum and the producer's 4,096-segment/128-batch caps
+have not been benchmarked at full capacity. A deployment must budget generation
+CPU, private checkpoint storage and queue capacity separately from
+bounded verification. Protect private witness checkpoints, keep current source
+coverage, and preserve the target's disclosure/grant policy. A valid proof
+cannot assert that withheld newer operations do not exist.

@@ -1,0 +1,213 @@
+{
+  "format": "chronolog-device-registry-qualification/v2",
+  "date": "2026-12-03",
+  "profile": "risc0-device-registry/v2",
+  "receiptFormat": "RISC Zero 3.1.0 succinct STARK, Poseidon2, resolved assumptions",
+  "guest": {
+    "imageId": [
+      216537276,
+      2590366450,
+      800383062,
+      525832797,
+      433236301,
+      3757992203,
+      1656928145,
+      279144432
+    ],
+    "elfSha256": "787b5775342922fddc9bd3ab2fd1cff56db8ed74d8498f7f9ef97a29df6c0ecd",
+    "recursionControlRoot": "e6feef13db7aed4a731c7b0852de1f5c89b137726073f625d05333184d3a551d",
+    "keccakControlRoot": "abd93866a6878528f29ffc6ea6d9e428cc9ad020a540dd11f1d45e5e9bb6db71",
+    "rv32MaximumPo2": 18,
+    "keccakPo2": 16,
+    "recursionPo2": 18
+  },
+  "verifier": {
+    "raw": {
+      "bytes": 1576536,
+      "sha256": "7893587e2485987a6d390bf89876eabee3b13ada011a01078fb93f651de600b0"
+    },
+    "metered": {
+      "bytes": 1689302,
+      "sha256": "1c2d9c2db3a323112a140c9c62817b077f0fce0ccb092ac527a59e70c02c40a0"
+    },
+    "nativeVerifier": {
+      "bytes": 2131872,
+      "sha256": "a81f591f92dc3539340292fc2e512e2510aa7765e6c5f6e72af3f80559952458"
+    },
+    "nativeProducer": {
+      "bytes": 5375464,
+      "sha256": "4ebe92f1a68a0df050503a9ebc8aff900eb4af672b6e7479675c4d3433e6553b"
+    }
+  },
+  "limits": {
+    "receiptBytes": 1048576,
+    "journalBytes": 32768,
+    "linearMemoryBytes": 16777216,
+    "proofFuel": 2000000
+  },
+  "fixtures": [
+    {
+      "name": "registry",
+      "directory": "proofs/device-registry/fixtures",
+      "receipt": {
+        "bytes": 236537,
+        "sha256": "34c691484c018c84db5e8c2a5599585e78a5a8d0438e66a97c4f7c37de028a27"
+      },
+      "journal": {
+        "bytes": 6661,
+        "sha256": "480ff2e69ad84ee3369fa5cdb2d681c23a4c9a6238aa011f4b9418cc38b1b064"
+      },
+      "unresolvedReceipt": {
+        "bytes": 236616,
+        "sha256": "75f4b7c7912c2e8697e0faeeec1d3fafc78db0234e2a07773ac3c52546d3ef48"
+      },
+      "witness": {
+        "bytes": 63695,
+        "sha256": "701ede245a8c54dcc4ed727ad8f31eaff62b3596153954b1c5be4b4a69626d57"
+      },
+      "expectedStatement": {
+        "bytes": 6662,
+        "sha256": "72c8b2d1eca3b8abc095699efeb9d54d513e3ac68b440d8ef5ae7bb48caf7068"
+      },
+      "segments": 31,
+      "userCycles": 6241552,
+      "keccakBatches": 1
+    },
+    {
+      "name": "admission",
+      "directory": "proofs/device-registry/fixtures/admission",
+      "receipt": {
+        "bytes": 236537,
+        "sha256": "b987e67256cadc4ab8547d552ffcadf454bacc9c3887cfe708998a5ddc23da62"
+      },
+      "journal": {
+        "bytes": 6661,
+        "sha256": "ba3bbd57c0ebba2fc596d4b44202575ad897e24ab1b372ba50550e15f7c34f4b"
+      },
+      "unresolvedReceipt": {
+        "bytes": 236616,
+        "sha256": "02ecafc76af0d043c556e2c93e546b4f9aebd82b99efeceebdad685dab5c8a6b"
+      },
+      "witness": {
+        "bytes": 60368,
+        "sha256": "043d9205c1d013362d3d09e8faf89dc73523873f858c55b9aa0e7860dcd80048"
+      },
+      "expectedStatement": {
+        "bytes": 6662,
+        "sha256": "14f948de79da51a778297a38e94a33cbfc3cc8cdc75e333587ba2d67f540fb4c"
+      },
+      "segments": 31,
+      "userCycles": 6222892,
+      "keccakBatches": 1
+    }
+  ],
+  "runtimes": [
+    {
+      "name": "node",
+      "version": "v24.22.3",
+      "abiCasesPassed": 25,
+      "trustedStaticModule": false,
+      "maximumObservedLinearMemoryBytes": 2490368,
+      "positiveReceipts": [
+        {
+          "fixture": "registry",
+          "meteredAbiInstructions": "516360836",
+          "meteredAbiFuel": 51637,
+          "adapterFuel": 51645,
+          "peakLinearMemoryBytes": 2490368
+        },
+        {
+          "fixture": "admission",
+          "meteredAbiInstructions": "516355010",
+          "meteredAbiFuel": 51636,
+          "adapterFuel": 51644,
+          "peakLinearMemoryBytes": 2490368
+        }
+      ]
+    },
+    {
+      "name": "chromium",
+      "version": "158.0.8127.0",
+      "abiCasesPassed": 25,
+      "trustedStaticModule": false,
+      "maximumObservedLinearMemoryBytes": 2490368,
+      "positiveReceipts": [
+        {
+          "fixture": "registry",
+          "meteredAbiInstructions": "516360836",
+          "meteredAbiFuel": 51637,
+          "adapterFuel": 51645,
+          "peakLinearMemoryBytes": 2490368
+        },
+        {
+          "fixture": "admission",
+          "meteredAbiInstructions": "516355010",
+          "meteredAbiFuel": 51636,
+          "adapterFuel": 51644,
+          "peakLinearMemoryBytes": 2490368
+        }
+      ]
+    },
+    {
+      "name": "workerd",
+      "version": "workerd 2026-11-10",
+      "abiCasesPassed": 25,
+      "trustedStaticModule": true,
+      "maximumObservedLinearMemoryBytes": 2490368,
+      "positiveReceipts": [
+        {
+          "fixture": "registry",
+          "meteredAbiInstructions": "516360836",
+          "meteredAbiFuel": 51637,
+          "adapterFuel": 51645,
+          "peakLinearMemoryBytes": 2490368
+        },
+        {
+          "fixture": "admission",
+          "meteredAbiInstructions": "516355010",
+          "meteredAbiFuel": 51636,
+          "adapterFuel": 51644,
+          "peakLinearMemoryBytes": 2490368
+        }
+      ]
+    }
+  ],
+  "verificationSources": {
+    "packages/materializer/src/device-registry-proof.ts": "9e37669c1314a8be1775911b19b92d3af124f0e1e30a5fe552528af16738593d",
+    "packages/materializer/src/device-registry-proof-runtime.ts": "b26febec1dbf8481de57ada5973c6275afca3546edf5b58da86c0dfd5e9d6c7a",
+    "packages/materializer/src/device-registry-proof-cas.ts": "09fae51e5a549e2e6cbb29571730f3076d776b132ce04bd958e718ac4a68dace",
+    "packages/materializer/src/observation-proof-verifier.ts": "c1b7d4181307ef04d2b447800b48ea96c5b86f8123116476991a30b61b85f2bb",
+    "packages/materializer/src/observation-limits.ts": "dc554b9229abffd78eac0adb6d86c788b8183cfbb8289d743c279072b16a8eae",
+    "packages/materializer/src/observations.ts": "e0e2908b94b9baea0e56622e14b768f3588c05fb4103412cdf66fa98cb8626c4",
+    "tools/qualify-device-registry-proof.mjs": "5119ce72b4e074171c668d3f8353aded23c69c256368c3220435db45f8554870",
+    "tools/test-device-registry-proof-platforms.mjs": "a5df7b241a638f105a187ff561505c8431719610d012192dc4a7d2a6e9fba4d3",
+    "test/device-registry-proof/probe.ts": "1c9e1c8b2d6ee5332bc603a456808b7c2011c4c03747368f8c9afcc998f32de7"
+  },
+  "publicApiTests": {
+    "passed": 17,
+    "skipped": 0,
+    "logSha256": "db03e426d9f522ed554cff0a987d1eafb6952e7a7a0e3709b09a161e8fbaf396",
+    "scope": "Direct dynamic/static verification; public and cold CAS observations; exact query/coverage/result; replay equivalence; application admission and signed revocation; genuine unresolved receipt rejection"
+  },
+  "generation": {
+    "registryLocal": {
+      "successfulRawStageSeconds": 2378.099,
+      "successfulCompressionStageSeconds": 1839.724,
+      "recordedSuccessfulNativeProcesses": 103,
+      "recordedCpuSecondsIncludingResumeChecks": 23430.943777,
+      "maximumRecordedRssKiB": 2421888,
+      "threads": 8,
+      "scope": "Implementation-session diagnostics under varying contention, not a clean hardware benchmark"
+    },
+    "admissionHostedExecution": {
+      "repository": "werg/chronolog",
+      "run": 47070022224,
+      "source": "b4e280e7032bdcd0e57c4b8fa02d7bff51d7f37d",
+      "manifestSha256": "0f88624a9c4276f616fc547f99c00e130fdfc79769525b465d6e5ccb64a30504",
+      "preparedZipSha256": "63e8c4502d291162df1adce7be06506564a876c86adf76f83b265f0af08a31c5",
+      "validation": "Complete original execution and all bound stages; ZIP/asset hashes plus independent pinned native cryptographic verification and local final composition; no mixing randomized executions"
+    },
+    "full128OperationCapacityBenchmarked": false
+  },
+  "securityQualification": "Hash-based STARK assumptions are independent of ML-DSA-65. Upstream targets are conjectural 96-bit RISC-V/99-bit recursion soundness, not signature category 3 or measured quantum work factors. Project-owned Keccak adapter and upstream zero-knowledge/timing qualifications are documented in README.md."
+}

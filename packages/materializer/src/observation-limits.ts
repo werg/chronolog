@@ -5,7 +5,7 @@ import type { KernelOperationInput } from './kernel.js'
 export const OBSERVATION_LIMITS = Object.freeze({
   maxOperations: 1024,
   maxHistoryBytes: 16 * 1024 * 1024,
-  maxProofFuel: 8_000_000,
+  maxProofFuel: 2_000_000,
   replayFuelMultiplier: 16384,
 })
 export function observationVerificationBudget(maxFuel: number): number {

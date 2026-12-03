@@ -1,6 +1,5 @@
-/** Internal qualification adapter for the pinned ML-DSA guest.
- * Not exported by the package and not an observation authorization entrypoint.
- * The public profile remains disabled until real receipt qualification succeeds. */
+/** Shared metered runtime for the pinned ML-DSA-65 succinct-STARK verifier.
+ * Public verification and cross-runtime qualification use this same adapter. */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import { UnsupportedReducerRuntimeError } from './sandbox-errors.js'

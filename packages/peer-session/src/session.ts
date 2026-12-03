@@ -504,6 +504,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       genesis: this.genesis, cas: this.cas,
       sandboxOptions: () => ({ ...sandboxOptions, ...(this.#kernels.sqliteDriver === undefined ? {} : { sqliteDriver: this.#kernels.sqliteDriver }) }),
       publicOperations: () => this.#facts.publicOpsRaw(),
+      signedOperation: opId => this.#facts.signedOperation(opId),
       requiredCoverage: () => {
         const kernel = this.genesis.privateLog ? (this.#kernels.control ?? this.#kernel) : this.#kernel
         const cache = kernel.exportMaterializedCache({ suffix: false })

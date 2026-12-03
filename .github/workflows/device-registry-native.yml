@@ -1,0 +1,60 @@
+name: Native device-registry proof verification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: device-registry-native-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native-verifier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_TARGET_DIR: artifacts/device-registry-native
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install the pinned native Rust toolchain
+        run: rustup toolchain install 1.93.1 --profile minimal
+      - name: Bind both positive journals to independently replayed fixture statements
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path('proofs/device-registry/fixtures')
+          for directory in (root, root / 'admission'):
+              expected = json.loads((directory / 'expected.json').read_text())
+              journal = json.loads((directory / 'journal.json').read_text())
+              assert expected['valid'] is True, f'{directory}: expected authorization'
+              assert journal == expected, f'{directory}: journal differs from independently replayed fixture'
+          PY
+      - name: Verify native signature rules and strict receipt rejection
+        run: >-
+          cargo +1.93.1 test --release --locked
+          --manifest-path proofs/device-registry/Cargo.toml
+          -p chronolog-device-registry-core
+          -p chronolog-device-registry-verifier --lib
+      - name: Independently verify the registry receipt
+        run: >-
+          cargo +1.93.1 run --release --locked
+          --manifest-path proofs/device-registry/Cargo.toml
+          -p chronolog-device-registry-verifier --example verify --
+          proofs/device-registry/fixtures/receipt.bin
+          proofs/device-registry/fixtures/journal.json
+      - name: Independently verify the admission receipt
+        run: >-
+          cargo +1.93.1 run --release --locked
+          --manifest-path proofs/device-registry/Cargo.toml
+          -p chronolog-device-registry-verifier --example verify --
+          proofs/device-registry/fixtures/admission/receipt.bin
+          proofs/device-registry/fixtures/admission/journal.json

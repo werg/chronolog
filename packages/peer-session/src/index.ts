@@ -34,7 +34,7 @@ export type {
   CheckpointBootstrapSnapshot,
 } from './session.js'
 export type * from './session-types.js'
-export type { SessionObservations, ObservationPacket } from './observations.js'
+export type { SessionObservations, ObservationPacket, ObservationAuthoringOptions } from './observations.js'
 export type { ObservationCertificate, ObservationProjection, VerifiedObservation } from '@chronolog/materializer'
 export type { SnapshotDelta, SnapshotRejection, SnapshotTraceEvent, SnapshotTrustMode } from './snapshot.js'
 export type { KeyGroupTraceEvent, GroupVisibility, VisibleMember } from './key-groups.js'

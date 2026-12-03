@@ -47,8 +47,8 @@ await chmod(new URL('device-registry-verifier.wasm', artifactDir), 0o644)
 const hash = createHash('sha256').update(bytes).digest('hex')
 const words = image.stdout.match(/= (\[[0-9, ]+\]);/)[1]
 await writeFile(new URL('../packages/materializer/src/device-registry-proof-artifact.ts', import.meta.url),
-  `/** Experimental v2 build metadata; the runtime rejects all device-registry proofs.\n * Rebuilding these artifacts does not enable or qualify a proof backend. */\nexport const DEVICE_REGISTRY_VERIFIER_SHA256 = '${hash}'\nexport const DEVICE_REGISTRY_IMAGE_ID: readonly number[] = ${words}\n`)
-console.log(`Built experimental import-free verifier (profile remains disabled): ${bytes.length} bytes, sha256 ${hash}`)
+  `/** Generated identity of the pinned ML-DSA-65 succinct-STARK verifier.\n * Update only with reproduced artifacts and complete receipt qualification. */\nexport const DEVICE_REGISTRY_VERIFIER_SHA256 = '${hash}'\nexport const DEVICE_REGISTRY_IMAGE_ID: readonly number[] = ${words}\n`)
+console.log(`Built pinned import-free verifier: ${bytes.length} bytes, sha256 ${hash}`)
 
 const instrumented = spawnSync(process.execPath, ['--import', 'tsx', 'tools/instrument-device-registry-proof.ts'], { cwd: root, stdio: 'inherit' })
 if (instrumented.status !== 0) throw new Error('Proof instrumentation failed')

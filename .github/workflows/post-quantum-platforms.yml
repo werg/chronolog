@@ -34,12 +34,24 @@ jobs:
         run: pnpm test:mldsa65-differential
       - name: Require bidirectional Node, Chromium and workerd interoperability
         run: pnpm test:pq-platforms --workerd-package artifacts/pq-runtime/node_modules/workerd
+      - name: Require both real STARK receipts and identical portable verification
+        run: >-
+          node tools/qualify-device-registry-proof.mjs
+          --fuel 2000000
+          --wasm packages/materializer/assets/device-registry-verifier-metered.wasm
+          --receipt proofs/device-registry/fixtures/receipt.bin
+          --journal proofs/device-registry/fixtures/journal.json
+          --admission-receipt proofs/device-registry/fixtures/admission/receipt.bin
+          --admission-journal proofs/device-registry/fixtures/admission/journal.json
+          --workerd-package artifacts/pq-runtime/node_modules/workerd
+          --output artifacts/device-registry-proof-qualification
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: pq-platforms-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             artifacts/post-quantum-platforms/
+            artifacts/device-registry-proof-qualification/
             artifacts/pq-runtime/package-lock.json
           if-no-files-found: warn
           retention-days: 30

@@ -1,4 +1,3 @@
-import { DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED, rejectDeviceRegistryProofProfile } from './device-registry-proof.js'
 import { OBSERVATION_LIMITS } from './observation-limits.js'
 import { canonicalJson } from '@chronolog/protocol'
 import { parseCasRef, type ContentAddressedStore } from '@chronolog/records'
@@ -15,7 +14,6 @@ export async function verifyProofObservation(raw: ProofObservationCertificate, o
   readonly maxMemoryBytes: number
   readonly sandboxOptions?: QuickJsSandboxOptions
 }): Promise<void> {
-  if (!DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED) return rejectDeviceRegistryProofProfile()
   const certificate = normalizeObservationCertificate(raw)
   if (!('proof' in certificate)) throw new Error('OBSERVATION_INVALID')
   if (certificate.proof.verifierRef !== DEVICE_REGISTRY_VERIFIER_CAS_REF) throw new Error('OBSERVATION_PROOF_VERIFIER_MISMATCH')

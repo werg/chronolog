@@ -60,6 +60,7 @@ export interface RunEphemeralHostedSessionOptions {
 export interface EphemeralHostedSessionDelta {
   readonly newEnvelopes: readonly HostedEncryptedEnvelopeExport[]
   readonly newPublicOps: readonly Uint8Array[]
+  readonly newEvidence: readonly AdmissionEvidence[]
   readonly newPublicCasNodes: readonly { readonly hash: string; readonly bytes: Uint8Array }[]
   readonly newSealedPrivateCas: readonly HostedSealedCasItem[]
   readonly prunedPrivateCasHashes: readonly string[]
@@ -161,6 +162,7 @@ export async function runEphemeralHostedSession<T>(
   let value!: T
   const newEnvelopes: HostedEncryptedEnvelopeExport[] = []
   const newPublicOps: Uint8Array[] = []
+  const newEvidence: AdmissionEvidence[] = []
   const newPublicCasNodes: { readonly hash: string; readonly bytes: Uint8Array }[] = []
   const newSealedPrivateCas: HostedSealedCasItem[] = []
   const prunedPrivateCasHashes: string[] = []
@@ -207,9 +209,12 @@ export async function runEphemeralHostedSession<T>(
       newEnvelopes.push({ digest, epoch: decoded.epoch, author: bytesToHex(decoded.author), raw: rawEnv })
       hydratedEnvDigests.add(digest)
     }
-    // Ids in the public scope are op ids and evidence digests; hydrated public ops were merged
-    // before tracking started, so every public op here is new.
-    newPublicOps.push(...(await session.exportFactsById('public', [...touched.public])).publicOps)
+    // Both operation ids and evidence digests share the public scope. Preserve the
+    // complete learned fact set so the next invocation can verify the same authority.
+    // Hydrated facts were merged before tracking started and are not exported again.
+    const publicFacts = await session.exportFactsById('public', [...touched.public])
+    newPublicOps.push(...publicFacts.publicOps)
+    newEvidence.push(...publicFacts.evidence)
 
     await session.cas.indexAll()
     for (const hash of session.cas.listKnownHashes('public')) {
@@ -257,6 +262,7 @@ export async function runEphemeralHostedSession<T>(
     delta: {
       newEnvelopes,
       newPublicOps,
+      newEvidence,
       newPublicCasNodes,
       newSealedPrivateCas,
       prunedPrivateCasHashes,

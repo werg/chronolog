@@ -52,7 +52,7 @@ async function fixture(options: { readonly flush?: () => Promise<void>; readonly
     await options.materialize?.()
   }
   const service = new SessionObservations({ logId, genesis, cas, evidence: () => evidence,
-    sandboxOptions: () => ({}), publicOperations: async () => [], requiredCoverage: () => [], flush: options.flush ?? (async () => {}),
+    sandboxOptions: () => ({}), publicOperations: async () => [], signedOperation: async () => null, requiredCoverage: () => [], flush: options.flush ?? (async () => {}),
     session: { submit: unused, updateReducers: unused, query: unused, topic: () => null,
       recordKeyExposures: unused, admitMember: unused, rotateEpoch: unused, mergeFacts },
   })

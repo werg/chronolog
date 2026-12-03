@@ -31,6 +31,8 @@ assert.equal(metadata.dependencies['better-sqlite3'], undefined, 'v2 package mus
 assert.equal(metadata.dependencies['quickjs-emscripten-core'], '0.32.0');
 assert.equal(metadata.dependencies['@jitl/quickjs-ng-wasmfile-release-sync'], '0.32.0');
 assert.ok(metadata.exports['./sqlite-cas.wasm']);
+assert.ok(metadata.exports['./device-registry-verifier.wasm']);
+assert.ok(metadata.exports['./device-registry-verifier-metered.wasm']);
 const proof = JSON.parse(await readFile(join(packageRoot, 'provenance.json'), 'utf8'));
 assert.equal(proof.zeroNativeBuild, true);
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -117,6 +119,21 @@ assert.equal(v2Result.code, 0, v2Result.stderr);
 const v2Out = JSON.parse(v2Result.stdout.trim());
 assert.equal(v2Out.passed, true);
 
+// Both receipts are public synthetic fixtures, never packaged private witnesses.
+await mkdir(join(consumer, 'proof-fixtures'), { recursive: true });
+for (const [name, directory] of [['projection', ''], ['admission', 'admission/']]) {
+  for (const [source, extension] of [['receipt.bin', '.bin'], ['journal.json', '.json'], ['expected.json', '.expected.json']]) {
+    await copyFile(new URL('../proofs/device-registry/fixtures/' + directory + source, import.meta.url),
+      join(consumer, 'proof-fixtures', name + extension));
+  }
+}
+await copyFile(new URL('./lib/device-registry-package-probe.mjs', import.meta.url), join(consumer, 'device-proof-probe.mjs'));
+const proofResult = await runProbe('device-proof-probe.mjs');
+assert.equal(proofResult.timedOut, false, 'Installed device-registry proof verification timed out');
+assert.equal(proofResult.code, 0, proofResult.stderr);
+const deviceRegistryProof = JSON.parse(proofResult.stdout.trim());
+assert.equal(deviceRegistryProof.passed, true);
+
 let nativeRtcOut = null;
 if (proof.nativeRtc) {
   await copyFile(new URL('./lib/native-rtc-package-probe.mjs', import.meta.url), join(consumer, 'probe.mjs'));
@@ -135,6 +152,7 @@ const report = {
   dirty: proof.dirty,
   artifact: { path: artifact, sha256: hash(await readFile(artifact)) },
   v2OfflineSqliteCas: v2Out,
+  deviceRegistryProof,
   nativeRtc: nativeRtcOut,
 };
 await writeFile(join(output, 'report.json'), JSON.stringify(report, null, 2) + '\n');

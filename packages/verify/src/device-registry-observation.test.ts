@@ -8,8 +8,6 @@ import { createReplayCheckpoint } from '../../materializer/src/replay-derivation
 import { createObservationCertificate, putObservationCertificate, verifyObservationCertificate } from '../../materializer/src/observations.js'
 import { VerifiedObservationContext, observationContextKey } from '../../materializer/src/observation-context.js'
 import { TopicKernel } from '../../materializer/src/kernel.js'
-import { verifyProofObservation } from '../../materializer/src/observation-proof-verifier.js'
-import { unsupportedDeviceProofFixture } from './unsupported-device-proof-fixture.js'
 
 it('feeds a real ML-DSA/X-Wing registry through strict replay and deterministic ctx.observe', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -58,15 +56,3 @@ it('feeds a real ML-DSA/X-Wing registry through strict replay and deterministic 
     expect(cold.topic('app')).toBe('strictly replayed device fact')
   } finally { warm.dispose(); cold.dispose(); absent.dispose() }
 }, 30000)
-
-it('rejects unsupported proof evidence at public, direct and cold observation boundaries', async () => {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const fixture = await unsupportedDeviceProofFixture(cas)
-  const options = { cas, fuelBudget: 8000000, maxMemoryBytes: 64 * 1024 * 1024 }
-  await expect(putObservationCertificate(cas, fixture.certificate)).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
-  await expect(verifyObservationCertificate(fixture.certificate, { cas })).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
-  await expect(verifyProofObservation(fixture.certificate, options)).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
-  await expect(VerifiedObservationContext.verify([fixture.ref], options)).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
-  const rewritten = { ...fixture.certificate, projection: { ...fixture.certificate.projection, publicKey: 'ab'.repeat(1952), wrapKey: 'cd'.repeat(1216) } }
-  await expect(verifyObservationCertificate(rewritten, { cas })).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
-})

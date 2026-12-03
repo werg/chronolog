@@ -1,5 +1,4 @@
 import { XWING_PUBLIC_KEY_BYTES } from '@chronolog/crypto'
-import { DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED, rejectDeviceRegistryProofProfile } from './device-registry-proof.js'
 import { DEVICE_REGISTRY_VERIFIER_CAS_REF } from './device-registry-proof-artifact.js'
 import { jsonDigest } from './json-tree.js'
 import { OBSERVATION_LIMITS } from './observation-limits.js'
@@ -124,9 +123,7 @@ export function normalizeObservationProjection(raw: unknown): ObservationProject
 export function normalizeObservationCertificate(raw: unknown): ObservationCertificate {
   const c = record(raw)
   if (Object.hasOwn(c, 'proof')) {
-    // Keep every proof boundary closed until the locally pinned backend qualifies.
     // Normalization validates the statement's shape; it never authenticates it.
-    if (!DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED) return rejectDeviceRegistryProofProfile()
     keys(c, ['format', 'source', 'proof', 'projection', 'coverage', 'result'])
     const proof = record(c.proof), result = record(c.result)
     keys(proof, ['profile', 'receiptRef', 'journalRef', 'verifierRef'])
@@ -244,7 +241,7 @@ export async function verifyObservationCertificate(raw: unknown, options: Observ
   const candidate = normalizeObservationCertificate(raw)
   if ('proof' in candidate) {
     const { verifyProofObservation } = await import('./observation-proof-verifier.js')
-    await verifyProofObservation(candidate, {cas:options.cas,fuelBudget:OBSERVATION_LIMITS.maxProofFuel,maxMemoryBytes:256*1024*1024,...(options.sandboxOptions === undefined ? {} : {sandboxOptions:options.sandboxOptions})})
+    await verifyProofObservation(candidate, {cas:options.cas,fuelBudget:OBSERVATION_LIMITS.maxProofFuel,maxMemoryBytes:16*1024*1024,...(options.sandboxOptions === undefined ? {} : {sandboxOptions:options.sandboxOptions})})
     return {certificate:candidate,id:observationId(candidate),assurance:'proved-from-genesis'}
   }
   const actual = await replayObservation(candidate.replay, candidate.projection, options)

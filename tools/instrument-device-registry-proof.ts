@@ -11,4 +11,4 @@ const descriptor = new URL('../packages/materializer/src/device-registry-proof-a
 const text = (await readFile(descriptor, 'utf8')).replace(/^export const DEVICE_REGISTRY_(?:METERED_VERIFIER_SHA256|VERIFIER_CAS_REF).*\n/gm, '')
 await writeFile(descriptor, text)
 await appendFile(descriptor, `export const DEVICE_REGISTRY_METERED_VERIFIER_SHA256 = '${hash}'\nexport const DEVICE_REGISTRY_VERIFIER_CAS_REF = '${casRef(computeCasHash(raw))}'\n`)
-console.log(`Built experimental instrumented verifier (profile remains disabled): ${result.bytes.length} bytes, sha256 ${hash}`)
+console.log(`Built pinned instrumented verifier: ${result.bytes.length} bytes, sha256 ${hash}`)

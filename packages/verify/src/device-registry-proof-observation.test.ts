@@ -6,7 +6,7 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@c
 import { DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED, type DeviceRegistryProjection } from '../../materializer/src/device-registry-proof.js'
 import { DEVICE_REGISTRY_METERED_VERIFIER_SHA256, DEVICE_REGISTRY_VERIFIER_CAS_REF } from '../../materializer/src/device-registry-proof-artifact.js'
 import { createDeviceRegistryCasProofVerifier, putDeviceRegistryProjectionProof } from '../../materializer/src/device-registry-proof-cas.js'
-import { normalizeObservationCertificate, observationId, ObservationEvidence, putObservationCertificate, readObservationCertificate, verifyObservationCertificate, createObservationCertificate, type ProofObservationCertificate } from '../../materializer/src/observations.js'
+import { normalizeObservationCertificate, ObservationEvidence, putObservationCertificate, readObservationCertificate, verifyObservationCertificate, createObservationCertificate, type ProofObservationCertificate } from '../../materializer/src/observations.js'
 import { VerifiedObservationContext, observationContextKey } from '../../materializer/src/observation-context.js'
 import { verifyProofObservation } from '../../materializer/src/observation-proof-verifier.js'
 import { observationVerificationBudget } from '../../materializer/src/observation-limits.js'
@@ -14,36 +14,13 @@ import { createReplayCheckpoint } from '../../materializer/src/replay-derivation
 import { createDeviceRegistryGenesis } from '../../materializer/src/std/device-registry.js'
 import { TopicKernel } from '../../materializer/src/kernel.js'
 import { FuelMeter } from '../../materializer/src/wasm-sandbox.js'
-import { unsupportedDeviceProofFixture } from './unsupported-device-proof-fixture.js'
 
 const root = new URL('../../../', import.meta.url)
 const read = async (path: string) => new Uint8Array(await readFile(new URL(path, root)))
 const changed = (value: string) => value.slice(0, -1) + (value.endsWith('0') ? '1' : '0')
 
-describe.runIf(!DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED)('unqualified proof observation boundary', () => {
-  it('rejects statements and restored evidence before reading proof material or compiling a verifier', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const fixture = await unsupportedDeviceProofFixture(cas)
-    const get = vi.spyOn(cas, 'get'), put = vi.spyOn(cas, 'put'), compile = vi.spyOn(WebAssembly, 'compile')
-    const evidence = new ObservationEvidence({ cas })
-    try {
-      for (const certificate of [fixture.certificate, { ...fixture.certificate, proof: null },
-        { ...fixture.certificate, result: { present: true, value: false } }]) {
-        expect(() => normalizeObservationCertificate(certificate)).toThrow('DEVICE_PROOF_PROFILE_UNSUPPORTED')
-        await expect(evidence.ingest(certificate)).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
-        await expect(verifyObservationCertificate(certificate, { cas })).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
-      }
-      expect(() => observationId(fixture.certificate)).toThrow('DEVICE_PROOF_PROFILE_UNSUPPORTED')
-      await expect(putObservationCertificate(cas, fixture.certificate)).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
-      expect(get).not.toHaveBeenCalled()
-      expect(put).not.toHaveBeenCalled()
-      expect(evidence.manifest()).toEqual([])
-      await expect(readObservationCertificate(cas, fixture.ref)).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
-      expect(get).toHaveBeenCalledTimes(1)
-      expect(get.mock.calls[0]?.[0]).toBe(parseCasRef(fixture.ref))
-      expect(compile).not.toHaveBeenCalled()
-    } finally { get.mockRestore(); put.mockRestore(); compile.mockRestore() }
-  })
+it('keeps the qualified ML-DSA proof profile enabled', () => {
+  expect(DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED).toBe(true)
 })
 
 interface Fixture {
@@ -62,9 +39,9 @@ interface AdmissionTarget {
   readonly ops: readonly number[][]
 }
 
-// Activation makes these ordinary required tests: absent or invalid final assets
-// fail. No fake verifier, mocked verdict, or test-only enablement can authenticate a proof.
-describe.runIf(DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED)('qualified proof observations', () => {
+// Missing or invalid qualified assets fail these required tests. No fake verifier,
+// mocked verdict, or test-only enablement can authenticate a proof.
+describe('qualified proof observations', () => {
   let wasm: Uint8Array
   let module: WebAssembly.Module
   const fixtures = new Map<string, Fixture>()

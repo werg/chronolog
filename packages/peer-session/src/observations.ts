@@ -1,6 +1,6 @@
 import { observationVerificationBudget } from '@chronolog/materializer'
-import { bytesToHex } from '@chronolog/canonical'
-import { decodeSignedOperation, verifySignedOperation, type JsonValue, type LogGenesis, type SignedOperation } from '@chronolog/protocol'
+import { bytesToHex, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
+import { decodeOperationCore, decodeSignedOperation, verifySignedOperation, type JsonValue, type LogGenesis, type SignedOperation } from '@chronolog/protocol'
 import { decodeCasNode, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import {
   reconcileReplayObservations, resolveObservationCoverage, joinObservationCoverage, verifyPublicObservation, observationEvidenceRefs, observationContextKey, VerifiedObservationContext, normalizeObservationDisclosure, observationDisclosureId, observationId, putObservationDisclosure, createObservationCertificate, createReplayCheckpoint, normalizeObservationCertificate,
@@ -10,6 +10,26 @@ import {
 import type { ApplicationSession } from './session.js'
 import type { AdmissionEvidence } from '@chronolog/authority'
 import type { SessionCasNode } from './session-model.js'
+import type { ApplicationSubmission } from './operation.js'
+import { opFields } from './key-groups.js'
+
+/** Identity and timestamp of the primary operation; retries keep its original signed intent. */
+export type ObservationAuthoringOptions = Pick<ApplicationSubmission, 'operationId' | 'authorTimestampMs'>
+
+function relatedTimestamp(value: bigint | undefined, offset: bigint): bigint | undefined {
+  const timestamp = value === undefined ? undefined : value + offset
+  if (timestamp !== undefined && timestamp < 0n) throw new Error('OBSERVATION_PREREQUISITE_TIMESTAMP_REQUIRED')
+  if (timestamp !== undefined && timestamp > (1n << 63n) - 1n) throw new Error('OBSERVATION_TIMESTAMP_OUT_OF_RANGE')
+  return timestamp
+}
+
+function relatedOperation(options: ObservationAuthoringOptions, step: string, offset: bigint): ObservationAuthoringOptions {
+  const timestamp = relatedTimestamp(options.authorTimestampMs, offset)
+  return {
+    ...(options.operationId === undefined ? {} : {operationId: `observation:${bytesToHex(sha256Sync(encodeCanonicalCbor(['chronolog/observation-operation/v1',options.operationId,step])))}`}),
+    ...(timestamp === undefined ? {} : {authorTimestampMs: timestamp}),
+  }
+}
 
 export interface ObservationPacket {
   readonly certificate: ObservationCertificate
@@ -27,6 +47,7 @@ interface SessionObservationOptions {
   readonly cas: ContentAddressedStore
   readonly sandboxOptions: () => QuickJsSandboxOptions
   readonly publicOperations: () => Promise<readonly Uint8Array[]>
+  readonly signedOperation: (opId: string) => Promise<SignedOperation | null>
   readonly requiredCoverage: () => readonly string[]
   readonly flush: () => Promise<void>
 }
@@ -53,44 +74,53 @@ export class SessionObservations {
   close():void { this.#closed=true;clearTimeout(this.#maintenanceTimer) }
 
   /** Bind a source's device-grant semantics to target-local roles. */
-  async trustDevices(input:{readonly source:string;readonly replaceDevices?:readonly string[];readonly policy:{readonly topic:string;readonly accountId?:string;readonly writer?:boolean;readonly administrator?:boolean;readonly publisher?:boolean;readonly scopes?:readonly string[]}}) {
+  async trustDevices(input:{readonly source:string;readonly replaceDevices?:readonly string[];readonly policy:{readonly topic:string;readonly accountId?:string;readonly writer?:boolean;readonly administrator?:boolean;readonly publisher?:boolean;readonly scopes?:readonly string[]}}, options: ObservationAuthoringOptions = {}) {
     await this.options.session.recordKeyExposures()
     const keys=this.options.session.topic('$keys') as {groups?:Record<string,{currentEpoch:number;epochs:Record<string,{mailboxVerifyKey?:string}>}>} | null
     for (const [group,state] of Object.entries(keys?.groups??{})) {
       if(state.currentEpoch>=0 && !state.epochs[String(state.currentEpoch)]?.mailboxVerifyKey) {
-        const repair=await this.options.session.rotateEpoch({group})
+        const repair=await this.options.session.rotateEpoch({group,...relatedOperation(options,`repair:${group}`,-1n)})
         if((await repair.operation.materialized()).outcome!=='accepted')throw new Error('OBSERVATION_KEY_MIGRATION_REQUIRED')
       }
     }
-    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$admission',input:{source:input.source,policy:input.policy,...(input.replaceDevices ? {replaceDevices:input.replaceDevices} : {}),action:'setObservationSource'}}]})
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,...opFields(options),updates:[{topic:'$admission',input:{source:input.source,policy:input.policy,...(input.replaceDevices ? {replaceDevices:input.replaceDevices} : {}),action:'setObservationSource'}}]})
   }
 
   /** A source-controlled grant is specific to one target, key set and permanent generation. */
-  async authorizeDevice(input:{readonly target:string;readonly publicKey:string;readonly wrapKey:string;readonly generation?:string}) {
+  async authorizeDevice(input:{readonly target:string;readonly publicKey:string;readonly wrapKey:string;readonly generation?:string}, options: ObservationAuthoringOptions = {}) {
     await this.options.flush()
-    const generation=input.generation ?? bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
+    // Reserve room for the disclosure before writing any part of an explicitly dated grant.
+    relatedTimestamp(options.authorTimestampMs,2n)
+    const proposedGeneration=input.generation ?? bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
     const reducers=this.options.session.topic('$reducers') as {topics?:Record<string,{module?:string}>} | null
     if (!reducers?.topics?.$devices) {
-      const op=await this.options.session.updateReducers({topics:{$devices:{module:'chronolog/device-grants'}}})
+      const op=await this.options.session.updateReducers({topics:{$devices:{module:'chronolog/device-grants'}},...relatedOperation(options,'device-binding',-1n)})
       if ((await op.materialized()).outcome!=='accepted') throw new Error('DEVICE_GRANTS_BINDING_REJECTED')
     } else if (reducers.topics.$devices.module!=='chronolog/device-grants') throw new Error('DEVICE_GRANTS_BINDING_CONFLICT')
-    const issued=await this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$devices',input:{target:input.target,publicKey:input.publicKey,wrapKey:input.wrapKey,generation,action:'issue'}}]})
+    const issued=await this.options.session.submit({visibility:'public',awaitMaterialized:true,...opFields(options),updates:[{topic:'$devices',input:{target:input.target,publicKey:input.publicKey,wrapKey:input.wrapKey,generation:proposedGeneration,action:'issue'}}]})
     if ((await issued.materialized()).outcome!=='accepted') throw new Error('DEVICE_GRANT_REJECTED')
-    const defined=await this.defineExport({name:'grant-'+generation,projection:{kind:'query',topic:'$devices',input:{generation}},recipients:[input.target],disclosure:'full-replay'})
+    // submit may return a prior signed operation, even after restart or revocation. Read its
+    // original intent before doing dependent writes, rather than exporting a newly generated grant.
+    const signed=await this.options.signedOperation(issued.id)
+    const core=signed===null ? null : decodeOperationCore(signed.coreBytes), update=core?.updates[0]
+    const grant=update?.input as {action?:unknown;generation?:unknown;target?:unknown} | null
+    if (core?.updates.length!==1 || update?.topic!=='$devices' || grant?.action!=='issue' || typeof grant.generation!=='string' || typeof grant.target!=='string') throw new Error('DEVICE_GRANT_HISTORY_REQUIRED')
+    const {generation,target}=grant
+    const defined=await this.defineExport({name:'grant-'+generation,projection:{kind:'query',topic:'$devices',input:{generation}},recipients:[target],disclosure:'full-replay'},relatedOperation({operationId:issued.operationId,authorTimestampMs:core.authorTimestampMs},'grant-export',2n))
     if ((await defined.materialized()).outcome!=='accepted') throw new Error('DEVICE_GRANT_DISCLOSURE_REJECTED')
-    return {source:this.options.logId,generation,packet:await this.share('grant-'+generation,input.target)}
+    return {source:this.options.logId,generation,operation:issued,packet:await this.share('grant-'+generation,target)}
   }
 
-  async revokeDevice(generation:string) {
-    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$devices',input:{action:'revoke',generation}}]})
+  async revokeDevice(generation:string, options: ObservationAuthoringOptions = {}) {
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,...opFields(options),updates:[{topic:'$devices',input:{action:'revoke',generation}}]})
   }
 
-  async admitDevice(input:{readonly packet:ObservationPacket;readonly source:string;readonly generation:string;readonly publicKey:string;readonly wrapKey:string}) {
+  async admitDevice(input:{readonly packet:ObservationPacket;readonly source:string;readonly generation:string;readonly publicKey:string;readonly wrapKey:string}, options: ObservationAuthoringOptions = {}) {
     await this.receive(input.packet)
     const state=this.options.session.topic('$admission') as {admission?:{observationSources?:Record<string,{reader?:boolean;writer?:boolean;administrator?:boolean;publisher?:boolean;scopes?:string[]}>}} | null
     const grant=state?.admission?.observationSources?.[input.source]
     if (!grant) throw new Error('OBSERVATION_SOURCE_NOT_CONFIGURED')
-    return this.options.session.admitMember({...grant,publicKey:input.publicKey,wrapKey:input.wrapKey,observed:{source:input.source,generation:input.generation}})
+    return this.options.session.admitMember({...grant,publicKey:input.publicKey,wrapKey:input.wrapKey,observed:{source:input.source,generation:input.generation},...opFields(options)})
   }
 
   async export(projection: ObservationProjection): Promise<ObservationPacket> {
@@ -128,16 +158,16 @@ export class SessionObservations {
   }
 
   /** A target-local grant to observe. It conveys no source membership or key material. */
-  async connect(input: { readonly name: string; readonly source: string; readonly projection: ObservationProjection; readonly exportName?: string }) {
+  async connect(input: { readonly name: string; readonly source: string; readonly projection: ObservationProjection; readonly exportName?: string }, options: ObservationAuthoringOptions = {}) {
     await this.options.flush()
     const reducers = this.options.session.topic('$reducers') as { topics?: Record<string, {module?: string}> } | null
     const binding = reducers?.topics?.$observations
     if (binding === undefined) {
-      const op = await this.options.session.updateReducers({topics: {$observations:{module:'chronolog/observations'}}})
+      const op = await this.options.session.updateReducers({topics: {$observations:{module:'chronolog/observations'}},...relatedOperation(options,'observation-binding',-1n)})
       const result = await op.materialized()
       if (result.outcome !== 'accepted') throw new Error(`OBSERVATION_BINDING_REJECTED:${result.rejectionCode}`)
     } else if (binding.module !== 'chronolog/observations') throw new Error('OBSERVATION_BINDING_CONFLICT')
-    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$observations',input:{name:input.name,source:input.source,projection:input.projection,...(input.exportName ? {exportName:input.exportName} : {}),action:'configure'} as unknown as JsonValue}]})
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,...opFields(options),updates:[{topic:'$observations',input:{name:input.name,source:input.source,projection:input.projection,...(input.exportName ? {exportName:input.exportName} : {}),action:'configure'} as unknown as JsonValue}]})
   }
 
   /** Durable evidence is independent of the operation outcomes it may retract. */
@@ -159,27 +189,27 @@ export class SessionObservations {
 
   async get(name: string) { return (await this.options.session.query('$observations',{name})).value }
 
-  async disconnect(name: string) {
-    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$observations',input:{action:'disable',name}}]})
+  async disconnect(name: string, options: ObservationAuthoringOptions = {}) {
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,...opFields(options),updates:[{topic:'$observations',input:{action:'disable',name}}]})
   }
 
 
   /** Full-replay consent includes verification history, not just the projected value. */
-  async defineExport(input: {readonly name:string;readonly projection:ObservationProjection;readonly recipients:readonly string[];readonly disclosure:'full-replay'}) {
+  async defineExport(input: {readonly name:string;readonly projection:ObservationProjection;readonly recipients:readonly string[];readonly disclosure:'full-replay'}, options: ObservationAuthoringOptions = {}) {
     await this.options.flush()
     const reducers = this.options.session.topic('$reducers') as {topics?:Record<string,{module?:string}>} | null
     const binding = reducers?.topics?.$exports
     if (binding === undefined) {
-      const op = await this.options.session.updateReducers({topics:{$exports:{module:'chronolog/exports'}}})
+      const op = await this.options.session.updateReducers({topics:{$exports:{module:'chronolog/exports'}},...relatedOperation(options,'export-binding',-1n)})
       const result = await op.materialized()
       if (result.outcome !== 'accepted') throw new Error(`OBSERVATION_BINDING_REJECTED:${result.rejectionCode}`)
     } else if (binding.module !== 'chronolog/exports') throw new Error('OBSERVATION_BINDING_CONFLICT')
-    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$exports',input:{name:input.name,projection:input.projection,recipients:input.recipients,disclosure:input.disclosure,action:'define'} as unknown as JsonValue}]})
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,...opFields(options),updates:[{topic:'$exports',input:{name:input.name,projection:input.projection,recipients:input.recipients,disclosure:input.disclosure,action:'define'} as unknown as JsonValue}]})
   }
 
   /** Disable reliance on an export; retained replay witnesses can still prove its withdrawal. */
-  async withdrawExport(name:string) {
-    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$exports',input:{action:'withdraw',name}}]})
+  async withdrawExport(name:string, options: ObservationAuthoringOptions = {}) {
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,...opFields(options),updates:[{topic:'$exports',input:{action:'withdraw',name}}]})
   }
 
   async share(name:string,target:string):Promise<ObservationPacket> {
