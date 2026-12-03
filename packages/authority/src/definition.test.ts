@@ -26,3 +26,27 @@ it('still rejects reversed or nonfinite bounds before hashing public description
   await expect(applicationDescriptionDigest(changed(Number.NaN, 1.75))).rejects.toThrow()
   await expect(applicationDescriptionDigest(changed(0.25, Number.POSITIVE_INFINITY))).rejects.toThrow()
 })
+it('accepts post-quantum command payloads and string bounds up to 64 KiB while failing closed above it', async () => {
+  const pqSchema = {
+    type: 'object' as const,
+    properties: {
+      recipients: { type: 'array' as const, items: { type: 'string' as const, minLength: 3904, maxLength: 3904 }, maxItems: 16 },
+      sealedBox: { type: 'string' as const, maxLength: 65_536 },
+    },
+    required: ['recipients', 'sealedBox'],
+    additionalProperties: false as const,
+  }
+  const validated = validateApplicationDescription({
+    id: 'pq-envelope', version: '1',
+    commands: [{ name: 'putHandoff', description: 'Post-quantum handoff', input: pqSchema }],
+    queries: [],
+  })
+  const input = { recipients: ['a'.repeat(3904), 'b'.repeat(3904), 'c'.repeat(3904)], sealedBox: 'x'.repeat(24_000) }
+  expect(parseApplicationInput(validated.commands[0]!.input, input)).toEqual(input)
+  expect(() => parseApplicationInput(validated.commands[0]!.input, { ...input, sealedBox: 'x'.repeat(60_000) })).toThrow('JSON payload is too large')
+  await expect(applicationDescriptionDigest({
+    id: 'pq-envelope', version: '1',
+    commands: [{ name: 'putHandoff', description: 'Too large schema bound', input: { type: 'string', maxLength: 65_537 } }],
+    queries: [],
+  })).rejects.toThrow('APPLICATION_SCHEMA_INVALID')
+})
