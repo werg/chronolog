@@ -23,11 +23,11 @@ on:
 permissions:
   contents: read
 
-# A replaced signed fixture needs its own receipts; stop superseded qualification.
+# Preserve the in-flight fresh receipt run while consumer fixes are published.
 # Completed build and proof-stage artifacts remain available for diagnosis.
 concurrency:
   group: device-registry-proof-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   RAYON_NUM_THREADS: '2'

@@ -245,6 +245,9 @@ export class SessionObservations {
         evidence:out.map(ref=>({kind:'observation',payload:{logId:this.options.logId,certificate:ref},data:null}))})
       reconciled++
     }
+    // Another receive or reconciliation can persist sufficient evidence while its
+    // target materialization is still pending, even when no new union is needed here.
+    await this.options.flush()
     return {reconciled,pending}
   }
 

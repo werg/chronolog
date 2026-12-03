@@ -10,10 +10,17 @@ import { createObservationCertificate, putObservationCertificate } from '../../m
 import { observationContextKey, VerifiedObservationContext } from '../../materializer/src/observation-context.js'
 import { observationVerificationBudget } from '../../materializer/src/observation-limits.js'
 import { SessionObservations } from '../../peer-session/src/observations.js'
+import type { SessionFacts } from '../../peer-session/src/session-model.js'
 
 afterEach(() => vi.restoreAllMocks())
 
-async function fixture() {
+function deferred() {
+  let resolve!: () => void
+  const promise = new Promise<void>(r => { resolve = r })
+  return { promise, resolve }
+}
+
+async function fixture(options: { readonly flush?: () => Promise<void>; readonly materialize?: () => Promise<void> } = {}) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const administrator = await generateSigningKeyPair()
   const publicKey = bytesToHex(administrator.publicKeyBytes)
@@ -40,13 +47,16 @@ async function fixture() {
     return ref
   }
   const unused = async (): Promise<never> => { throw new Error('Unexpected authoring during evidence reconciliation') }
+  const mergeFacts = async (facts: SessionFacts) => {
+    evidence.push(...facts.evidence)
+    await options.materialize?.()
+  }
   const service = new SessionObservations({ logId, genesis, cas, evidence: () => evidence,
-    sandboxOptions: () => ({}), publicOperations: async () => [], requiredCoverage: () => [], flush: async () => {},
+    sandboxOptions: () => ({}), publicOperations: async () => [], requiredCoverage: () => [], flush: options.flush ?? (async () => {}),
     session: { submit: unused, updateReducers: unused, query: unused, topic: () => null,
-      recordKeyExposures: unused, admitMember: unused, rotateEpoch: unused,
-      mergeFacts: async facts => { evidence.push(...facts.evidence) } },
+      recordKeyExposures: unused, admitMember: unused, rotateEpoch: unused, mergeFacts },
   })
-  return { cas, genesis, logId, projection, other, inputs, history, old, oldOther, evidence, keep, service }
+  return { cas, genesis, logId, projection, other, inputs, history, old, oldOther, evidence, keep, service, mergeFacts }
 }
 
 it('strictly verifies settled evidence once per reconciliation without replaying it for each projection', async () => {
@@ -65,6 +75,49 @@ it('strictly verifies settled evidence once per reconciliation without replaying
       expect(reads).toBeLessThanOrEqual(2)
     }
     expect(f.evidence).toHaveLength(3)
+  }
+})
+
+it('waits for concurrently persisted sufficient evidence to finish materializing before it returns', async () => {
+  const releaseMaterialization = deferred(), waitingForMaterialization = deferred()
+  let pendingMaterialization: Promise<void> | null = null
+  let materialized = false, reconciled = false
+  const f = await fixture({
+    flush: async () => {
+      const pending = pendingMaterialization
+      if (pending !== null) {
+        waitingForMaterialization.resolve()
+        await pending
+      }
+    },
+    materialize: () => {
+      pendingMaterialization = releaseMaterialization.promise.then(() => { materialized = true })
+      return pendingMaterialization
+    },
+  })
+  await f.keep(f.old)
+  const ref = await putObservationCertificate(f.cas, f.oldOther)
+  // The initial flush sees no pending work. Another merge persists a genuine,
+  // already sufficient certificate before reconciliation takes its evidence
+  // snapshot, while the target's materialization of that evidence is paused.
+  const reconciliation = f.service.reconcile().then(result => { reconciled = true; return result })
+  const merge = f.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [],
+    evidence: [{ kind: 'observation', payload: { logId: f.logId, certificate: ref }, data: null }] })
+  try {
+    expect(await Promise.race([
+      waitingForMaterialization.promise.then(() => 'waiting'),
+      reconciliation.then(() => 'returned'),
+    ])).toBe('waiting')
+    expect(materialized).toBe(false)
+    expect(reconciled).toBe(false)
+    releaseMaterialization.resolve()
+    await merge
+    expect(await reconciliation).toEqual({ reconciled: 0, pending: 0 })
+    expect(materialized).toBe(true)
+    expect(f.evidence).toHaveLength(2)
+  } finally {
+    releaseMaterialization.resolve()
+    await Promise.allSettled([merge, reconciliation])
   }
 })
 
