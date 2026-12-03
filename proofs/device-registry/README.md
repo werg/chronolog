@@ -8,6 +8,17 @@ observation normalization and observation verification all fail with
 `DEVICE_PROOF_PROFILE_UNSUPPORTED`. Supplying WASM bytes, a statically compiled
 module, an asserted journal or a receipt cannot enable it.
 
+The first complete ML-DSA replacement [registry receipt](fixtures/receipt.bin)
+and its [exact journal](fixtures/journal.json) are now retained in the repository.
+The 236,537-byte receipt resolves all 31 execution segments and the Keccak
+obligation. Independent native verification and the shared Node verifier's
+dynamic/static positive and negative checks pass, using 51,645 deterministic
+fuel units within the 2,000,000-unit budget. The genuine
+[unresolved receipt](fixtures/unresolved-receipt.bin) is a negative fixture: its
+STARK is valid, but its remaining Keccak assumption prevents authorization.
+The separate real admission receipt and combined Node/Chromium/workerd
+qualification are still required before public proof activation.
+
 Ordinary `chronolog-device-registry/v2` authorization remains available through
 independently verified ML-DSA-65 signed-history replay. That path checks the
 selected source, exact target and complete signing/wrapping keys, accumulates
@@ -19,8 +30,9 @@ witness merely because private proofs are unavailable.
 The Rust source below is an experimental ML-DSA-65 replacement, with working
 native and actual guest execution. Completing the v2 receipts and portable
 verification qualification is part of this cutover and is still in progress at
-this checkpoint. The previous receipt/journal fixtures and active WASM package assets
-have been removed. There is no old verifier, migration or mixed-format acceptance.
+this checkpoint. The previous v1 receipt/journal fixtures and active WASM package
+assets have been removed; the new registry fixtures above support qualification.
+There is no old verifier, migration or mixed-format acceptance.
 Experimental builds write WASM into ignored `proofs/device-registry/artifacts/`;
 build metadata does not enable the runtime backend.
 

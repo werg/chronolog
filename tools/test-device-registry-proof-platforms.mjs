@@ -51,7 +51,7 @@ const fixtures = await Promise.all(['projection', 'admission'].map(async name =>
   const directory = join(root, 'proofs/device-registry/fixtures', name === 'admission' ? 'admission' : '')
   const [receipt, unresolved, journal, independentBytes] = await Promise.all([
     readFile(receipts === undefined ? join(directory, 'receipt.bin') : join(receipts, `${name}.bin`)),
-    readFile(receipts === undefined ? join(directory, 'unresolved.bin') : join(receipts, `${name}-unresolved.bin`)),
+    readFile(receipts === undefined ? join(directory, 'unresolved-receipt.bin') : join(receipts, `${name}-unresolved.bin`)),
     readFile(receipts === undefined ? join(directory, 'journal.json') : join(receipts, `${name}.json`)),
     readFile(join(directory, 'expected.json'), 'utf8'),
   ])

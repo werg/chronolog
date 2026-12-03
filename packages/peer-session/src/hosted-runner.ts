@@ -49,6 +49,8 @@ export interface RunEphemeralHostedSessionOptions {
   readonly admittedCheckpoint?: { readonly evidence: AdmissionEvidence }
   readonly casMirrors?: readonly string[]
   readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
+  /** Pinned build-time proof modules for hosts that prohibit runtime WASM compilation. */
+  readonly observationProofModules?: QuickJsSandboxOptions['observationProofModules']
   readonly sqliteWasmModule?: WebAssembly.Module
   readonly maxSnapshotBytes?: number
   readonly unsealPrivateCas?: (hash: string, sealed: Uint8Array) => Promise<Uint8Array | null>
@@ -149,6 +151,7 @@ export async function runEphemeralHostedSession<T>(
     ...(options.materializedSnapshot === undefined ? {} : { materializedSnapshot: options.materializedSnapshot }),
     ...(options.casMirrors === undefined ? {} : { casMirrors: options.casMirrors }),
     ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
+    ...(options.observationProofModules === undefined ? {} : { observationProofModules: options.observationProofModules }),
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
   })
 
