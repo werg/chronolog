@@ -369,6 +369,7 @@ export interface BlindSyncStore {
     items: readonly HttpSyncFactItem[],
     casPush: readonly MirrorCasNode[],
   ): Promise<BlindSyncPutResult>
+  /** Requested nodes, optionally followed by authorized descendants for bounded subgraph prefetch. */
   getCasNodes?(scope: HttpSyncScope, hashes: readonly string[]): Promise<readonly MirrorCasNode[]>
   getMeta?(scope: HttpSyncScope): Promise<Readonly<Record<string, unknown>> | undefined>
 }
@@ -503,7 +504,8 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
       ? await options.store.getCasNodes(scope, incoming.casWant)
       : []
     const casByHash = new Map(offeredCas.map(node => [node.hash, node]))
-    const casNodes = [...new Set(incoming.casWant ?? [])].flatMap(hash => {
+    const requestedCas = new Set(incoming.casWant ?? [])
+    const casNodes = [...requestedCas].flatMap(hash => {
       const node = casByHash.get(hash)
       return node === undefined ? [] : [node]
     })
@@ -551,6 +553,18 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
         })
       }
     }
+    // A store may prefetch authorized descendants after the requested roots. Keep that
+    // optimization without letting supplements displace a requested node or consume more
+    // than the wire's shared count/byte limits. Omitted supplements are not outstanding wants.
+    const replyCas = [...(outgoing.casPush ?? [])]
+    for (const node of casByHash.values()) {
+      if (replyCas.length >= 256) break
+      if (requestedCas.has(node.hash)) continue
+      const next = { ...outgoing, casPush: [...replyCas, node] }
+      if (httpSyncPayloadBytes(next) > maxResponseBytes) continue
+      replyCas.push(node)
+    }
+    if (replyCas.length > 0) outgoing = { ...outgoing, casPush: replyCas }
     const reply = encodeHttpSyncPayload(outgoing)
     if (reply.byteLength > maxResponseBytes) return new Response('HTTP_SYNC_RESPONSE_TOO_LARGE', { status: 422, headers: extraHeaders })
     const headers = new Headers(options.headers)

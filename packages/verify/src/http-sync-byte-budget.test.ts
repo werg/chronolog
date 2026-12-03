@@ -30,6 +30,7 @@ function transport(options: {
   readonly localFacts?: readonly HttpSyncFactItem[]
   readonly serverNodes?: readonly MirrorCasNode[]
   readonly neededNodes?: readonly string[]
+  readonly casSubgraphs?: boolean
   readonly requestBytes?: number
   readonly responseBytes?: number
   readonly retryFact?: string
@@ -45,7 +46,16 @@ function transport(options: {
   const store: BlindSyncStore = {
     listIds: async () => [...serverFacts.keys()],
     getFacts: async (_scope, ids) => ids.flatMap(id => serverFacts.has(id) ? [{ id, bytes: serverFacts.get(id)! }] : []),
-    getCasNodes: async (_scope, hashes) => hashes.flatMap(hash => serverNodes.has(hash) ? [{ hash, bytes: serverNodes.get(hash)! }] : []),
+    getCasNodes: async (_scope, hashes) => {
+      const queue = [...hashes], seen = new Set<string>(), nodes: MirrorCasNode[] = []
+      for (let i = 0; i < queue.length; i++) {
+        const hash = queue[i]!, bytes = serverNodes.get(hash)
+        if (seen.has(hash) || bytes === undefined) continue
+        seen.add(hash); nodes.push({ hash, bytes })
+        if (options.casSubgraphs) queue.push(...decodeCasNode(bytes).links)
+      }
+      return nodes
+    },
     getMeta: async () => ({ casWant: (options.neededNodes ?? []).filter(hash => !serverNodes.has(hash)).slice(0, 256) }),
     async putFacts(_scope, items, nodes) {
       const rejected: { id: string; code: string; retryable?: boolean }[] = []
@@ -178,6 +188,31 @@ describe('Layer 3: byte-bounded HTTP fact and CAS reconciliation', () => {
     expect([...p.serverFacts.keys()].sort()).toEqual(expected)
     expect(p.requests.some(request => request.ranges.some(range => 'ids' in range))).toBe(true)
     expect(p.requests.some(request => request.want.length > 0)).toBe(true)
+  })
+
+  it('preserves authorized BFS descendants within the shared byte/count budget without continuing omitted supplements', async () => {
+    const leaves = Array.from({ length: 300 }, (_, i) => node(`prefetched-leaf-${i}`, i === 0 ? 32_000 : 128))
+    const rootBytes = encodeCasNode(utf8('authorized-prefetch-root'), leaves.map(item => item.hash))
+    const root = { hash: hashCasNode(rootBytes), bytes: rootBytes }
+    const nodes = [root, ...leaves]
+    for (const responseBytes of [16 * 1024 * 1024, rootBytes.byteLength + 2048]) {
+      const p = transport({ responseBytes, serverNodes: nodes, casSubgraphs: true })
+      expect(await p.http.reconcile('control', { ...p.local, casWant: [root.hash] })).toMatchObject({ converged: true, rounds: 1 })
+      expect(p.replies[0]!.casPush?.[0]?.hash).toBe(root.hash)
+      expect(p.replies[0]!.casMore).toBeUndefined()
+      expect(p.localNodes.has(root.hash)).toBe(true)
+      expect(p.localNodes.size).toBeGreaterThan(1)
+      expect(p.localNodes.size).toBeLessThanOrEqual(256)
+      expect(p.localNodes.size).toBeLessThan(nodes.length)
+      if (responseBytes === 16 * 1024 * 1024) {
+        expect(p.localNodes.size).toBe(256)
+        const remaining = leaves.filter(item => !p.localNodes.has(item.hash)).map(item => item.hash)
+        expect(await p.http.reconcile('control', { ...p.local, casWant: remaining })).toMatchObject({ converged: true })
+        expect(p.localNodes.size).toBe(nodes.length)
+      } else {
+        expect(p.localNodes.has(leaves[0]!.hash)).toBe(false)
+      }
+    }
   })
 
   it('fits exact CBOR byte-string header boundaries and rejects an impossible item before fetching', async () => {
