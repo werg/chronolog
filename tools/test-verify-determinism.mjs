@@ -8,6 +8,8 @@
  *   - Two independent Node subprocesses
  *   - Real Chromium via Playwright (when installed in node_modules/.pnpm)
  *
+ * Pass --require-browser to fail if Chromium cannot run.
+ *
  * Fails unless EVERY host produces byte-identical `drvRef` and `outputRef` CAS hashes.
  */
 import { execFileSync } from 'node:child_process'
@@ -22,7 +24,10 @@ import { build } from 'esbuild'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
-const { values } = parseArgs({ options: { 'chromium-executable': { type: 'string' } } })
+const { values } = parseArgs({ options: {
+  'chromium-executable': { type: 'string' },
+  'require-browser': { type: 'boolean', default: false },
+} })
 
 const PROBE_FN = `
 import { utf8 } from '@chronolog/canonical';
@@ -162,6 +167,7 @@ if (JSON.stringify(nodeA) !== JSON.stringify(nodeB)) {
 
 const chromium = await runChromium()
 if (chromium && typeof chromium === 'object' && 'skipped' in chromium) {
+  if (values['require-browser']) throw new Error(`Chromium is required but unavailable: ${chromium.skipped}`)
   console.log('Cross-process Node verification determinism OK (Chromium skipped:', chromium.skipped, '):', nodeA)
 } else if (JSON.stringify(nodeA) !== JSON.stringify(chromium)) {
   console.error('Node vs Chromium determinism mismatch:', { node: nodeA, chromium })
