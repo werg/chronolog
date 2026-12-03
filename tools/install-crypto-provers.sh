@@ -8,8 +8,16 @@ cd "$crypto_tools_dir"
 mkdir -p tmp
 
 download() {
-  local url="$1" archive="$2" digest="$3"
-  curl --fail --location --retry 3 "$url" --output "$archive"
+  local url="$1" archive="$2" digest="$3" mirror="${4:-}"
+  if curl --fail --location --retry 3 "$url" --output "$archive"; then
+    :
+  else
+    local status=$?
+    [[ -n "$mirror" ]] || return "$status"
+    printf 'Download failed; trying pinned archive mirror: %s\n' "$mirror" >&2
+    curl --fail --location --retry 3 "$mirror" --output "$archive" || return $?
+  fi
+  # A successful download with the wrong digest must fail without a mirror retry.
   printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status
 }
 
@@ -36,9 +44,12 @@ tar -xzf ocaml.tar.gz
   make install
 )
 
+# ProVerif recommends OPAM; its official cache serves the identical pinned source.
+# https://opam.ocaml.org/packages/proverif/proverif.2.05/
 download \
   https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz \
-  proverif.tar.gz 4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4
+  proverif.tar.gz 4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4 \
+  https://opam.ocaml.org/cache/sha256/48/4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4
 tar -xzf proverif.tar.gz
 (
   cd proverif2.05
