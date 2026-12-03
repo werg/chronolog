@@ -4,6 +4,7 @@
  * a reopen, and sync counts the covered ops as held.
  */
 import { afterEach, describe, expect, it } from 'vitest'
+import { coverageTimeout } from '../../../test/coverage-profile.js'
 import { MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
 import { computeIncludedSetDigest, createSigningIdentity, encodeRecord, hasCheckpointCoverage } from '@chronolog/authority'
 import { readCoverageIds } from '@chronolog/materializer'
@@ -16,7 +17,7 @@ import { createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
 import type { ApplicationSession } from './session.js'
 
 const closes: (() => Promise<void>)[] = []
-afterEach(async () => { for (const close of closes.splice(0).reverse()) await close().catch(() => undefined) })
+afterEach(async () => { for (const close of closes.splice(0).reverse()) await close().catch(() => undefined) }, coverageTimeout('snapshot-coverage-cleanup', 10_000))
 
 describe('adopted frontier coverage and state base', () => {
   it('signs paged coverage for a member checkpoint over more than 2,000 ops', async () => {
@@ -55,7 +56,7 @@ describe('adopted frontier coverage and state base', () => {
     expect(encodeRecord(evidence).byteLength).toBeLessThan(2048 + 2 * (MLDSA65_PUBLIC_KEY_BYTES + MLDSA65_SIGNATURE_BYTES))
     expect((await session.cas.get(parseCasRef(evidence.payload.coverageRef), 'public'))?.links.length).toBeGreaterThan(1)
     expect(snapshot.topics.counter).toBe(count)
-  }, 180_000)
+  }, coverageTimeout('snapshot-paged-coverage', 180_000))
 
   it('survive a reopen; covered ops count as held for sync', async () => {
     const identity = await createSigningIdentity()

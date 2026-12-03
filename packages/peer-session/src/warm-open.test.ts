@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { coverageTimeout } from '../../../test/coverage-profile.js'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
@@ -307,5 +308,5 @@ describe('warm open lists what did not fold', () => {
     // Five times the history: at most one fold suffix plus one partial pack more keys listed.
     expect(large.listed - small.listed).toBeLessThanOrEqual(fold.high + fold.pack)
     expect(large.reads - small.reads).toBeLessThanOrEqual(fold.high + fold.pack)
-  })
+  }, coverageTimeout('warm-history-listing', 30_000))
 })

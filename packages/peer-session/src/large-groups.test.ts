@@ -6,6 +6,7 @@
  * a control op over the bound fails at authoring (`CONTROL_OP_TOO_LARGE`); and tree groups admit.
  */
 import { afterEach, describe, expect, it } from 'vitest'
+import { coverageTimeout } from '../../../test/coverage-profile.js'
 import { MemoryBytesStore } from '@chronolog/records'
 import { createSigningIdentity } from '@chronolog/authority'
 import { epochKeyCommitment, openEpochChainLink, type EpochChainLink } from '@chronolog/crypto'
@@ -151,7 +152,7 @@ describe('large key groups', () => {
     expect(blind.outcomes.every(o => o.outcome === 'accepted')).toBe(true)
     expect(blind.publicPartition.stateRoot).toBe(session.partitionRoots().public?.stateRoot)
     expect(blind.referencedCasHashes.has(entry.boxesRef!.slice('cas:sha256-'.length))).toBe(true)
-  }, 600_000)
+  }, coverageTimeout('large-group-removal', 600_000))
 
   it('member devices unseal epochs from a CAS lockbox set and from CAS grant nodes', async () => {
     const { session, created } = await adminPage()

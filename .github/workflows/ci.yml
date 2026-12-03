@@ -27,13 +27,13 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: node --test tools/run-fast-tests.test.mjs tools/npm-cli.test.mjs
+      - run: node --test tools/run-fast-tests.test.mjs tools/npm-cli.test.mjs tools/coverage-*.test.mjs
       # Reducer responsiveness tests spin dedicated workers while checking strict
       # event-loop deadlines. Keep other CPU-heavy suites off those same cores.
       # All test files still run; none of their timing assertions are relaxed.
       - run: pnpm test:fast --no-file-parallelism
 
-  verify:
+  build-and-packages:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -49,7 +49,6 @@ jobs:
       - run: pnpm lint
       - run: pnpm docs:check
       - run: pnpm typecheck
-      - run: pnpm test:coverage --no-file-parallelism
       - run: pnpm build
       - name: Verify public signal, authority, and session artifacts
         run: |
@@ -63,7 +62,6 @@ jobs:
         with:
           name: quality-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            coverage/coverage-summary.json
             artifacts/signals/*.tgz
             artifacts/signals/*.consumer.json
             artifacts/authority/*.tgz
@@ -71,6 +69,71 @@ jobs:
             artifacts/peer-session/package/provenance.json
             artifacts/peer-session-relay/*.tgz
             artifacts/peer-session-relay/package/provenance.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  coverage-shards:
+    name: Coverage shard (${{ matrix.shard }}/4)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Run one complete serial coverage assignment
+        run: node tools/coverage-qualification.mjs shard ${{ matrix.shard }}
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: coverage-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: artifacts/coverage-shard-${{ matrix.shard }}/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Keep the required status truthful: it qualifies the complete coverage map,
+  # packages, and the unchanged uninstrumented responsiveness assertions together.
+  verify:
+    if: always()
+    needs: [build-and-packages, coverage-shards, fast-js, cross-platform]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      COVERAGE_QUALIFICATION_NEEDS: ${{ toJSON(needs) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Require every logical and uninstrumented qualification
+        run: node tools/coverage-qualification.mjs check-needs
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: coverage-shard-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: artifacts/coverage-shards
+      - name: Validate exact receipts and merge native coverage with original thresholds
+        run: node tools/coverage-qualification.mjs merge artifacts/coverage-shards
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: coverage-qualified-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            coverage/coverage-summary.json
+            artifacts/coverage-qualification/
           if-no-files-found: warn
           retention-days: 30
 

@@ -44,6 +44,8 @@ Defined in `@chronolog/records` (`verification-objects.ts`):
 
 ## 4. Shared Tooling (`@chronolog/verify`) & Chronolog's Internal 4-Layer Suite
 
+Repository CI combines complete, validated serial coverage shards with all full uninstrumented runtime suites. See [CI coverage and runtime qualification](CI_COVERAGE.md) for the unchanged aggregate thresholds, exact receipt checks, instrumentation-specific harness allowances, and separate strict responsiveness qualification.
+
 `@chronolog/verify` shares the same verification engines between Chronolog's own repository and downstream applications:
 
 1. **Layer 1 — TLA+ Protocol Models (`specs/tla/`, checked via bounded `tla-ts` in `pnpm test`):**

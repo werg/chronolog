@@ -23,6 +23,11 @@ export function assertPrerequisites(needs) {
   }
 }
 
+export function assertMergedTotals(merged, shards) {
+  requireThat(merged.passed === shards.reduce((sum, shard) => sum + shard.passed, 0), 'COVERAGE_MERGED_PASSED_MISMATCH');
+  equal([...merged.skipped].sort(), shards.flatMap(shard => shard.skipped).sort(), 'COVERAGE_MERGED_SKIPPED_MISMATCH');
+}
+
 function assertCoverageMap(coverage) {
   requireThat(coverage && !Array.isArray(coverage) && typeof coverage === 'object' && Object.keys(coverage).length > 0, 'COVERAGE_MAP_EMPTY');
   let hits = 0;

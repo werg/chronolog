@@ -6,7 +6,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import process from 'node:process';
 import { COVERAGE_SHARD_COUNT, normalizeInventory, planCoverage, readCoverageCosts } from './coverage-plan.mjs';
-import { assertPrerequisites, canonical, digest, sha256, validateBlob, validateShardSet, validateTestReport } from './coverage-receipts.mjs';
+import { assertMergedTotals, assertPrerequisites, canonical, digest, sha256, validateBlob, validateShardSet, validateTestReport } from './coverage-receipts.mjs';
+import { validateCoverageProfile } from './coverage-profile-setup.mjs';
 
 const configFiles = ['vitest.config.ts', 'tools/coverage-shards.config.mjs', 'tools/coverage-profile.json', 'tools/coverage-profile-setup.mjs', 'test/coverage-profile.ts', 'tools/coverage-skips.json'];
 const plannerFiles = ['tools/coverage-plan.mjs', 'tools/coverage-sequencer.mjs', 'tools/coverage-costs.json', 'tools/coverage-receipts.mjs', 'tools/coverage-qualification.mjs'];
@@ -63,6 +64,7 @@ export function runShard(root, index, count = COVERAGE_SHARD_COUNT) {
   const identity = sourceIdentity(root, inventory);
   const plan = planCoverage(inventory, readCoverageCosts(root), count);
   const profile = readJson(join(root, 'tools/coverage-profile.json'));
+  validateCoverageProfile(profile);
   const allowedSkips = readJson(join(root, 'tools/coverage-skips.json'));
   writeJson(join(output, 'plan.json'), plan);
   const assignedFiles = plan.shards[index - 1].files;
@@ -100,6 +102,7 @@ export function mergeShards(root, inputDirectory, count = COVERAGE_SHARD_COUNT) 
   const identity = sourceIdentity(root, inventory);
   const plan = planCoverage(inventory, readCoverageCosts(root), count);
   const profile = readJson(join(root, 'tools/coverage-profile.json'));
+  validateCoverageProfile(profile);
   const allowedSkips = readJson(join(root, 'tools/coverage-skips.json'));
   const entries = readdirSync(inputDirectory, { withFileTypes: true });
   if (entries.length !== count || entries.some(entry => !entry.isDirectory())) throw new Error('COVERAGE_ARTIFACT_SET_INVALID');
@@ -121,7 +124,7 @@ export function mergeShards(root, inputDirectory, count = COVERAGE_SHARD_COUNT) 
   sameIdentity(root, inventory, identity);
   let validationError = child.error?.message ?? null;
   if (child.status === 0 && !child.signal && existsSync(mergedTests)) {
-    try { validateTestReport(readJson(mergedTests), root, inventory, allowedSkips, false); }
+    try { assertMergedTotals(validateTestReport(readJson(mergedTests), root, inventory, allowedSkips, false), checked); }
     catch (error) { validationError = error instanceof Error ? error.message : String(error); }
   }
   const result = { format: 'chronolog-coverage-qualification/v1', identity, profile, shards: checked,

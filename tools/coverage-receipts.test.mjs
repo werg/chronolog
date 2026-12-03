@@ -3,7 +3,7 @@ import { Buffer } from 'node:buffer';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import { planCoverage } from './coverage-plan.mjs';
-import { assertPrerequisites, sha256, validateShardSet } from './coverage-receipts.mjs';
+import { assertMergedTotals, assertPrerequisites, sha256, validateShardSet } from './coverage-receipts.mjs';
 
 const require = createRequire(import.meta.url);
 const { parse, stringify } = createRequire(require.resolve('vitest/package.json'))('flatted');
@@ -140,4 +140,11 @@ test('required verify refuses a missing or failed uninstrumented, build, or cove
     const absent = { ...good }; delete absent[name];
     assert.throws(() => assertPrerequisites(absent), /PREREQUISITE_FAILED/);
   }
+});
+
+test('a locally consistent merged report cannot omit a passed case or change the shard skip union', () => {
+  const shards = [{ passed: 2, skipped: ['one'] }, { passed: 3, skipped: ['two'] }];
+  assert.doesNotThrow(() => assertMergedTotals({ passed: 5, skipped: ['two', 'one'] }, shards));
+  assert.throws(() => assertMergedTotals({ passed: 4, skipped: ['one', 'two'] }, shards), /MERGED_PASSED_MISMATCH/);
+  assert.throws(() => assertMergedTotals({ passed: 5, skipped: ['one'] }, shards), /MERGED_SKIPPED_MISMATCH/);
 });

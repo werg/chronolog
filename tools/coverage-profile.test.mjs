@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import process from 'node:process';
-import { resolvedTestProfile } from './coverage-profile-setup.mjs';
+import { resolvedTestProfile, validateCoverageProfile } from './coverage-profile-setup.mjs';
 
 test('only actual resolved V8 instrumentation selects the coverage harness profile', () => {
   const previous = process.env.CHRONOLOG_COVERAGE_PROFILE;
@@ -15,4 +15,10 @@ test('only actual resolved V8 instrumentation selects the coverage harness profi
     if (previous === undefined) delete process.env.CHRONOLOG_COVERAGE_PROFILE;
     else process.env.CHRONOLOG_COVERAGE_PROFILE = previous;
   }
+});
+
+test('instrumented harness allowances must remain finite positive deadlines', () => {
+  const profile = instrumentedMs => ({ format: 'chronolog-coverage-profile/v1', provider: 'v8', allowances: { case: { ordinaryMs: 30000, instrumentedMs } } });
+  assert.doesNotThrow(() => validateCoverageProfile(profile(60000)));
+  for (const invalid of [0, -1, Infinity, NaN, 29999]) assert.throws(() => validateCoverageProfile(profile(invalid)), /DEADLINE_INVALID/);
 });

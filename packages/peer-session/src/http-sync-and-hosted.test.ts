@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { coverageTimeout } from '../../../test/coverage-profile.js'
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { computeCasHash, ContentAddressedStore, decodeDerivationNode, derivationInput, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import {
@@ -601,7 +602,7 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
       linkA.close(); linkB.close()
       await Promise.all([a.close(), b.close()])
     }
-  })
+  }, coverageTimeout('http-multipage-catchup', 30_000))
 
   it('a mailbox round that fails while the control round is still in flight never becomes an unhandled rejection', async () => {
     const dev = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })

@@ -6,6 +6,7 @@
  * migrate once.
  */
 import { afterEach, describe, expect, it } from 'vitest'
+import { coverageTimeout } from '../../../test/coverage-profile.js'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { createSigningIdentity } from '@chronolog/authority'
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, type CborValue } from '@chronolog/canonical'
@@ -206,5 +207,5 @@ describe('fact packs', () => {
     const small = await listedAt(40)
     const large = await listedAt(160)
     expect(large - small).toBeLessThan(FOLD.high + FOLD.pack)
-  })
+  }, coverageTimeout('fact-pack-history-listing', 30_000))
 })

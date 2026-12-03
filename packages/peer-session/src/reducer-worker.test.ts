@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import { qualifiesUninstrumentedTiming } from '../../../test/coverage-profile.js'
 import { createSigningIdentity, type SigningIdentity } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
 import { createWorkerReducerHost, serveReducerWorker, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer'
@@ -377,8 +378,10 @@ describe('reducer worker host', () => {
     } finally {
       clearInterval(ticker)
     }
-    // The event loop never stalled while the worker spun.
-    expect(maxGap).toBeLessThan(200)
+    // V8 precise coverage disables optimized JS execution. The full scenario above
+    // still runs with coverage; this exact responsiveness ceiling is qualified by
+    // the mandatory uninstrumented full-suite jobs on Linux and macOS.
+    if (qualifiesUninstrumentedTiming()) expect(maxGap).toBeLessThan(200)
   }, 120_000)
   it('a process exits promptly once its session closes with a reducer call running on a worker (host never closed)', async () => {
     const url = (path: string): string => new URL(path, import.meta.url).href

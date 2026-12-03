@@ -5,6 +5,7 @@
  * snapshots and fold checkpoints, automatic CAS GC) still rematerializes a late earlier op exactly.
  */
 import { afterEach, describe, expect, it } from 'vitest'
+import { coverageTimeout } from '../../../test/coverage-profile.js'
 import { MemoryBytesStore } from '@chronolog/records'
 import { perfCounters } from '@chronolog/canonical'
 import { createSigningIdentity } from '@chronolog/authority'
@@ -33,7 +34,7 @@ export default {
 `
 
 const closes: (() => Promise<void>)[] = []
-afterEach(async () => { for (const close of closes.splice(0).reverse()) await close().catch(() => undefined) })
+afterEach(async () => { for (const close of closes.splice(0).reverse()) await close().catch(() => undefined) }, coverageTimeout('snapshot-export-cleanup', 10_000))
 
 async function member() {
   const identity = await createSigningIdentity()
@@ -107,7 +108,7 @@ describe('snapshot export size', () => {
     // or the 3309-byte operation signature. Bound that measured per-op cost.
     expect((late - early) / 2_700).toBeLessThan(MLDSA65_PUBLIC_KEY_BYTES + 512)
     // This exercises 3000 actual writes, including post-quantum signatures.
-  }, 600_000)
+  }, coverageTimeout('snapshot-long-lived-export', 600_000))
 
   it('after automatic GC and thinned checkpoints, a late op rematerializes exactly; the bundle imports and verifies', async () => {
     const { a, b, open } = await fixture()
