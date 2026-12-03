@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from './bytes-store.js'
+import { NativeBytesStore } from './native.js'
 import { ContentAddressedStore, encodeCasNode, hashCasNode, prepareCasNode } from './cas.js'
 import { decodePrivateCasEnvelope, encodePrivateCasEnvelope } from './private-cas-envelope.js'
 
@@ -125,6 +126,20 @@ describe('private CAS access scopes', () => {
     expect(decodePrivateCasEnvelope((await store.get(`cas/priv/${prepared.hash}`))!, limits).scopes).toEqual([parentId])
   })
 
+  it('does not retain a public fallback under an ungranted private partition', async () => {
+    const store = new MemoryBytesStore(), parent = new ContentAddressedStore({ store, scope: parentId })
+    const child = new ContentAddressedStore({ store, scope: childId }), bytes = utf8('partition-specific retained reads')
+    const hash = await parent.put(bytes, [], 'private')
+    await child.put(bytes, [], 'public')
+    child.indexPersistedKey(`cas/priv/${hash}`)
+    const release = child.retainReads()
+    try {
+      expect(await child.ensureLoaded(hash)).toBe(true)
+      expect(child.getSync(hash, 'public')?.bytes).toEqual(bytes)
+      expect(child.getSync(hash, 'private')).toBeNull()
+    } finally { release() }
+  })
+
   it('repairs a corrupt physical body from verified bytes while preserving existing log grants', async () => {
     const store = new MemoryBytesStore(), prepared = prepareCasNode(utf8('verified repair'))
     const parent = new ContentAddressedStore({ store, scope: parentId })
@@ -134,6 +149,30 @@ describe('private CAS access scopes', () => {
     await new ContentAddressedStore({ store, scope: childId }).putPrepared(prepared)
     expect(decodePrivateCasEnvelope((await store.get(`cas/priv/${prepared.hash}`))!, limits).scopes).toEqual([parentId, childId])
     for (const scope of [parentId, childId]) expect((await new ContentAddressedStore({ store, scope }).get(prepared.hash))?.bytes).toEqual(utf8('verified repair'))
+  })
+
+  it.each(['memory', 'native'] as const)('repairs both partitions on %s after warm-cache corruption while preserving private grants', async kind => {
+    const store = kind === 'memory' ? new MemoryBytesStore() : await NativeBytesStore.open(':memory:')
+    try {
+      const raw = encodeCasNode(utf8('verified immutable repair')), hash = hashCasNode(raw)
+      const parent = new ContentAddressedStore({ store, scope: parentId })
+      const child = new ContentAddressedStore({ store, scope: childId })
+      await parent.putRaw(hash, raw, 'private')
+      await child.putRaw(hash, raw, 'private')
+      await parent.putRaw(hash, raw, 'public')
+      const corrupt = encodeCasNode(utf8('corrupt persisted content'))
+      await store.put(`cas/pub/${hash}`, corrupt)
+      await store.put(`cas/priv/${hash}`, encodePrivateCasEnvelope(corrupt, [parentId, childId], limits))
+      await expect(new ContentAddressedStore({ store, scope: parentId }).getRaw(hash, 'private')).rejects.toThrow('CAS_CORRUPT')
+      await expect(new ContentAddressedStore({ store }).getRaw(hash, 'public')).rejects.toThrow('CAS_CORRUPT')
+      // Cached known hashes cannot suppress an explicit verified repair.
+      await parent.putRaw(hash, raw, 'private')
+      await parent.putRaw(hash, raw, 'public')
+      expect(await store.get(`cas/pub/${hash}`)).toEqual(raw)
+      expect(decodePrivateCasEnvelope((await store.get(`cas/priv/${hash}`))!, limits)).toEqual({ body: raw, scopes: [parentId, childId] })
+      for (const scope of [parentId, childId]) expect(await new ContentAddressedStore({ store, scope }).getRaw(hash, 'private')).toEqual(raw)
+      expect(await new ContentAddressedStore({ store, scope: 'ff'.repeat(32) }).getRaw(hash, 'private')).toBeNull()
+    } finally { if (store instanceof NativeBytesStore) await store.close() }
   })
 
   it('treats compact host-only records as ungranted and requires atomic storage for private grants', async () => {

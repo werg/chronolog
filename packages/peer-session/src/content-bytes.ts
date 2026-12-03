@@ -5,7 +5,7 @@ export const CONTENT_CHUNK_BYTES = 65_536
 export const MAX_CONTENT_BYTES = 128 * 1024 * 1024
 export const MAX_BLOB_BYTES = 16 * 1024 * 1024
 export const MAX_BLOB_CHUNKS = MAX_BLOB_BYTES / CONTENT_CHUNK_BYTES
-export interface ContentPutBytesOptions { readonly mediaType?: string; readonly signal?: AbortSignal }
+export interface ContentPutBytesOptions { readonly mediaType?: string; readonly signal?: AbortSignal; readonly group?: string }
 export interface ContentReadBytesOptions { readonly maxBytes: number; readonly signal?: AbortSignal }
 export interface BlobInfo { readonly hash: string; readonly bytes: number }
 export interface BlobPutOptions { readonly signal?: AbortSignal }
@@ -33,6 +33,11 @@ export interface ContentPutOptions {
   readonly deduplicate?: boolean
   /** Streamed input: total length, so private content is written chunk by chunk. */
   readonly totalBytes?: number
+  /**
+   * Private content only: the key group (64-hex id) whose current epoch key encrypts it (default:
+   * the default group). Requires `deduplicate: true`; readers need that group's epoch key.
+   */
+  readonly group?: string
   readonly signal?: AbortSignal
 }
 export interface ContentGetOptions {

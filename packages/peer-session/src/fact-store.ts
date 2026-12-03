@@ -5,8 +5,9 @@
  * the trusted-op-id set (ops this replica verified or authored itself).
  *
  * It owns ingest (peer merges and store hydration), the `local-pending` lifecycle (authored
- * offline, rewrapped on rotation, settled once a remote member retains the op) and envelope
- * decryption; it never touches kernels. `ApplicationSession` decides when to materialize.
+ * offline, rewrapped on rotation, settled once a remote member retains the op or a host or peer
+ * stores its current envelope) and envelope decryption; it never touches kernels.
+ * `ApplicationSession` decides when to materialize.
  */
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, perfCount } from '@chronolog/canonical'
 import { decryptEpochPayload } from '@chronolog/crypto'
@@ -87,6 +88,11 @@ class FactMap<V> extends Map<string, V> {
   }
   override delete(key: string): boolean {
     this.ids.delete(key)
+    this.onChange(key, super.get(key))
+    return super.delete(key)
+  }
+  /** Drop the value but keep its id held (a tombstone sync counts as held). */
+  drop(key: string): boolean {
     this.onChange(key, super.get(key))
     return super.delete(key)
   }
@@ -237,6 +243,8 @@ export class FactStore {
   readonly #publicOps = new FactMap<StoredPublicOp>(this.#publicIds, (id, source) => this.#recordDelta('public', id, source), opId => { this.#touch(opId) })
   readonly #envelopes = new EnvelopeFactMap(this.#privateIds, (id, source) => this.#recordDelta('private', id, source), (_digest, entry) => { if (entry !== undefined) this.#touch(entry.head.opId) })
   readonly #evidence = new FactMap<AdmissionEvidence>(this.#publicIds, (id, source) => this.#recordDelta('public', id, source))
+  /** Digests of evidence a later verified record supersedes: ids stay held, bodies are gone. */
+  readonly #supersededEvidence = new Set<string>()
   readonly #undecrypted = new Set<string>()
   /**
    * Envelopes re-read from this device's store whose ops the sealed local cache already folded:
@@ -253,6 +261,8 @@ export class FactStore {
   /** Key candidates of the last `decryptPending` (what a deferred input decrypts with). */
   #candidates: ((group: string, epoch: number) => readonly Uint8Array[]) | null = null
   readonly #localPending = new Map<string, LocalPendingOp>()
+  /** Envelope digests of own ops a host or peer stored (`noteDelivered`), not yet settled. RAM only. */
+  readonly #delivered = new Set<string>()
   readonly #retentions = new Map<string, Map<string, RetentionEvidence>>()
   /**
    * Op ids this replica already verified (signature + id) before folding them into a sealed local
@@ -479,6 +489,9 @@ export class FactStore {
   }
 
   /** Locate an op by op id, envelope digest or (own) operation id. */
+  /** Op ids of the ops this identity authored here (by operation id), in authoring order. */
+  ownOpIds(): readonly string[] { return [...this.#ownOperationIds.values()] }
+
   /**
    * Locate an op by op id, envelope digest or (own) operation id. A deferred op (held, folded from
    * the local cache, still encrypted) is found too: its core is decoded on demand when this device
@@ -1129,6 +1142,30 @@ export class FactStore {
     if (operationId !== undefined && this.#ownOpsByIdempotencyKey.get(`encrypted\0${operationId}`) === opId) this.#ownOpsByIdempotencyKey.delete(`encrypted\0${operationId}`)
   }
 
+  /**
+   * Compact held public operations already covered by a verified/pinned checkpoint frontier.
+   * Deletes them from both memory (`#publicOps` / `#publicIds`) and durable storage (`public-op/*`).
+   * Never drops an op still in `#localPending`. Returns the count of compacted ops.
+   */
+  async compactPublicOps(opIds: Iterable<string>): Promise<number> {
+    const keys: string[] = []
+    for (const opId of opIds) {
+      if (this.#localPending.has(opId)) continue
+      const entry = this.#publicOps.get(opId)
+      if (entry === undefined) continue
+      const operationId = entry.body?.core.operationId ?? entry.held?.operationId
+      this.#publicOps.delete(opId)
+      this.#kernelInputs.delete(opId)
+      if (operationId !== undefined && this.#ownOperationIds.get(operationId) === opId) this.#ownOperationIds.delete(operationId)
+      if (operationId !== undefined && this.#ownOpsByIdempotencyKey.get(`public\0${operationId}`) === opId) this.#ownOpsByIdempotencyKey.delete(`public\0${operationId}`)
+      keys.push(`${this.#prefix}/public-op/${opId}`)
+    }
+    if (keys.length === 0) return 0
+    if (this.#store.deleteMany !== undefined) await this.#store.deleteMany(keys)
+    else for (const key of keys) await this.#store.delete?.(key)
+    return keys.length
+  }
+
   // ---- trusted op ids ----
 
   trust(opIds: Iterable<string>): void { for (const id of opIds) this.#trustedOpIds.add(id) }
@@ -1237,9 +1274,51 @@ export class FactStore {
         if (signer !== this.#identity.publicKey && isMember(signer)) { settled.push(opId); break }
       }
     }
-    if (settled.length === 0) return
-    for (const opId of settled) this.#localPending.delete(opId)
-    const keys = settled.map(opId => `${this.#prefix}/local-pending/${opId}`)
+    await this.#dropLocalPending(settled)
+  }
+
+  /**
+   * Note envelopes (by digest) of own ops that a host or peer has stored. A sent envelope cannot
+   * be recalled, so rewrapping it on a later rotation hides nothing from a removed member; it only
+   * adds a second envelope of the same op for every reader to fetch. Noting is synchronous and
+   * writes nothing: the records are dropped when a rotation would otherwise rewrap them
+   * (`dropSettled`), or in bulk once many are noted (`settleDelivered`). Returns how many are noted.
+   */
+  noteDelivered(digests: Iterable<string>): number {
+    for (const digest of digests) this.#delivered.add(digest)
+    return this.#delivered.size
+  }
+
+  /** True when `noteDelivered` named this envelope digest and it is not settled yet. */
+  isDelivered(envelopeDigest: string): boolean { return this.#delivered.has(envelopeDigest) }
+
+  /** Drop the `local-pending` records of these delivered own ops (the rewrap pass found them settled). */
+  async dropSettled(opIds: readonly string[]): Promise<void> {
+    for (const opId of opIds) {
+      const pending = this.#localPending.get(opId)
+      if (pending !== undefined) this.#delivered.delete(pending.currentEnvelopeDigest)
+    }
+    await this.#dropLocalPending(opIds)
+  }
+
+  /**
+   * Drop the `local-pending` records of every own op whose current envelope was noted delivered,
+   * unless `keep` says otherwise, and forget the noted digests. Returns how many were settled.
+   */
+  async settleDelivered(keep: (pending: Readonly<LocalPendingOp>) => boolean): Promise<number> {
+    const settled: string[] = []
+    for (const [opId, pending] of this.#localPending) {
+      if (this.#delivered.has(pending.currentEnvelopeDigest) && !keep(pending)) settled.push(opId)
+    }
+    this.#delivered.clear()
+    await this.#dropLocalPending(settled)
+    return settled.length
+  }
+
+  async #dropLocalPending(opIds: readonly string[]): Promise<void> {
+    if (opIds.length === 0) return
+    for (const opId of opIds) this.#localPending.delete(opId)
+    const keys = opIds.map(opId => `${this.#prefix}/local-pending/${opId}`)
     if (this.#store.deleteMany !== undefined) await this.#store.deleteMany(keys)
     else for (const key of keys) await this.#store.delete?.(key)
   }
@@ -1253,6 +1332,32 @@ export class FactStore {
     await writeBytesMany(this.#store, [{ key: `${this.#prefix}/evidence/${key}`, value: encodeRecord(evidence) }, ...extra], { durability: 'strict' })
     return key
   }
+
+  /**
+   * Drop superseded admission evidence (`AdmissionDecision.supersededEvidence`): its body leaves
+   * memory and the store, its digest stays a held fact id, so sync never pulls it back and a
+   * reopen never re-evaluates it. Returns how many were dropped.
+   */
+  async supersedeEvidence(evidence: readonly AdmissionEvidence[]): Promise<number> {
+    const keys: string[] = []
+    for (const ev of evidence) {
+      const key = await evidenceDigest(ev)
+      if (this.#evidence.has(key) && !this.#supersededEvidence.has(key)) keys.push(key)
+    }
+    if (keys.length === 0) return 0
+    // The tombstone lands first: a crash in between leaves a tombstone beside a body, which hydrate drops.
+    await writeBytesMany(this.#store, keys.map(key => ({ key: `${this.#prefix}/superseded-evidence/${key}`, value: new Uint8Array(0) })), { durability: 'strict' })
+    for (const key of keys) {
+      this.#supersededEvidence.add(key)
+      this.#evidence.drop(key)
+    }
+    const stale = keys.map(key => `${this.#prefix}/evidence/${key}`)
+    if (this.#store.deleteMany !== undefined) await this.#store.deleteMany(stale)
+    else for (const key of stale) await this.#store.delete?.(key)
+    return keys.length
+  }
+
+  get supersededEvidenceCount(): number { return this.#supersededEvidence.size }
 
   /** Index a (batch) retention receipt under every op it covers; true if anything was new. */
   #indexRetention(ev: RetentionEvidence): boolean {
@@ -1373,7 +1478,7 @@ export class FactStore {
       const payloadLogId = (ev.payload as { readonly logId?: unknown } | null)?.logId
       if (typeof payloadLogId === 'string' && payloadLogId !== this.#logId) continue
       const key = await evidenceDigest(ev)
-      if (this.#evidence.has(key) || seenNewEvidence.has(key)) continue
+      if (this.#evidence.has(key) || this.#supersededEvidence.has(key) || seenNewEvidence.has(key)) continue
       check(projectedEvidenceCount < this.#maxOperations, 'SESSION_EVIDENCE_LIMIT')
       projectedEvidenceCount++
       seenNewEvidence.add(key)
@@ -1473,12 +1578,20 @@ export class FactStore {
         return Array.isArray(ev.payload.items) && this.#indexRetention(ev)
       } catch { return false }
     }
+    if (rest.startsWith('superseded-evidence/')) {
+      const key = rest.slice('superseded-evidence/'.length)
+      if (!HEX32.test(key) || this.#supersededEvidence.has(key)) return false
+      this.#supersededEvidence.add(key)
+      if (this.#evidence.has(key)) this.#evidence.drop(key)
+      else this.#publicIds.add(key)
+      return true
+    }
     if (rest.startsWith('evidence/')) {
       if (this.#evidence.has(rest.slice('evidence/'.length))) return false
       try {
         const ev = decodeRecord<AdmissionEvidence>(value)
         const key = await evidenceDigest(ev)
-        if (this.#evidence.has(key)) return false
+        if (this.#evidence.has(key) || this.#supersededEvidence.has(key)) return false
         this.#evidence.setFrom(key, ev, source)
         return true
       } catch { return false }
@@ -1492,6 +1605,7 @@ export class FactStore {
     if (rest.startsWith('enc-env/')) return this.#envelopes.has(rest.slice('enc-env/'.length)) || this.#packed.holdsDigest(rest.slice('enc-env/'.length))
     if (rest.startsWith('local-pending/')) return this.#localPending.has(rest.slice('local-pending/'.length))
     if (rest.startsWith('evidence/')) return this.#evidence.has(rest.slice('evidence/'.length))
+    if (rest.startsWith('superseded-evidence/')) return this.#supersededEvidence.has(rest.slice('superseded-evidence/'.length))
     return false
   }
 

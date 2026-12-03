@@ -1,0 +1,25 @@
+{
+  "tendriller-session": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "command -v tendril >/dev/null 2>&1 && exec tendril session hook --harness antigravity session-start || exit 0",
+        "timeout": 30
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "command -v tendril >/dev/null 2>&1 && exec tendril session hook --harness antigravity pre-invocation || exit 0",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "command -v tendril >/dev/null 2>&1 && exec tendril session hook --harness antigravity stop || exit 0",
+        "timeout": 10
+      }
+    ]
+  }
+}

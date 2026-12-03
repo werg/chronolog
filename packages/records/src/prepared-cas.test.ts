@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { encodeCanonicalCbor, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
+import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from './bytes-store.js'
 import { ContentAddressedStore, computeCasHash, hashCasNode, prepareCasNode, type PreparedCasNode } from './cas.js'
-import { putSharedValue, readSharedValue, sharedRef } from './shared-values.js'
 
 describe('prepared canonical CAS nodes', () => {
   it.each(['Uint8Array', 'Buffer'])('copies %s inputs, preserves canonical hashes and refuses forged handles or oversized nodes', async kind => {
@@ -97,45 +96,5 @@ describe('prepared canonical CAS nodes', () => {
     const other = new ContentAddressedStore({ store: new MemoryBytesStore() })
     await other.putPrepared(prepared, 'private')
     expect(hashCasNode((await other.getRaw(prepared.hash, 'private'))!)).toBe(prepared.hash)
-  })
-})
-
-describe('memoized shared-value writes', () => {
-  it('reuses encoding and hashing without changing scalar roots or write limits', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const value = { accepted: true, code: null, count: 17, topics: ['memoized-writer-fixture'] }
-    const first = await putSharedValue(cas, value, 'public')
-    resetPerfCounters()
-    expect(await putSharedValue(cas, value, 'public')).toBe(first)
-    expect(perfCounters()['cbor.encode'] ?? 0).toBe(0)
-    expect(perfCounters().sha256Sync ?? 0).toBe(0)
-    expect(await readSharedValue(cas, first, 'public')).toEqual(value)
-    const scalar = await putSharedValue(cas, '17', 'public')
-    expect(scalar).toBe(`cas:sha256-${computeCasHash(encodeCanonicalCbor(['chronolog-shared/v2', 'string', '17']))}`)
-    expect(await putSharedValue(cas, 17, 'public')).not.toBe(scalar)
-    await expect(putSharedValue(cas, value, 'public', { maxNodes: 1 })).rejects.toThrow('SHARED_VALUE_NODES_EXCEEDED')
-    await expect(putSharedValue(cas, value, 'public', { maxDepth: 1 })).rejects.toThrow('SHARED_VALUE_DEPTH_EXCEEDED')
-    await expect(putSharedValue(cas, '17', 'public', { maxBytes: 1 })).rejects.toThrow('SHARED_VALUE_BYTES_EXCEEDED')
-  })
-
-  it('persists warm nodes in a new store and never turns a private reference into a public one', async () => {
-    const value = { note: 'reusable scoped value', count: 9 }
-    const first = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const ref = await putSharedValue(first, value, 'private')
-    await expect(putSharedValue(first, sharedRef(ref), 'public')).rejects.toThrow('SHARED_VALUE_MISSING_DEPENDENCY')
-    const store = new MemoryBytesStore()
-    const second = new ContentAddressedStore({ store })
-    const batch = second.beginBatch()
-    expect(await putSharedValue(second, value, 'private', { staged: true })).toBe(ref)
-    second.rollbackBatch(batch)
-    expect(await store.keys('cas/')).toEqual([])
-    expect(await putSharedValue(second, value, 'public')).toBe(ref)
-    const reopened = new ContentAddressedStore({ store })
-    expect(await readSharedValue(reopened, ref, 'public')).toEqual(value)
-    await expect(readSharedValue(reopened, ref, 'private')).rejects.toThrow('SHARED_VALUE_MISSING_DEPENDENCY')
-    await second.collectGarbage([])
-    expect(await store.keys('cas/')).toEqual([])
-    expect(await putSharedValue(second, value, 'public')).toBe(ref)
-    expect(await readSharedValue(new ContentAddressedStore({ store }), ref, 'public')).toEqual(value)
   })
 })

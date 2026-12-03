@@ -30,7 +30,7 @@ async function fixture() {
     query(state, input, ctx) { return ctx.query('notes', null); },
   };`), [], 'public')}`
   const execution = await commitExecutionPartition(cas, {}, 'default', {
-    outcomes: { [OP]: { outcome: 'accepted', code: null, stamp: { generation: 0, opId: OP, author: AUTHOR, authorTimestampMs: '1' }, topics: ['notes'], logId: LOG, operationId: 'write' } },
+    ops: { [OP]: { receipt: { outcome: 'accepted', code: null, stamp: { generation: 0, opId: OP, author: AUTHOR, authorTimestampMs: '1' }, topics: ['notes'], logId: LOG, operationId: 'write' } } },
     topicHeads: { notes: OP }, authorHeads: { [AUTHOR]: { generation: 0, opId: OP, author: AUTHOR, authorTimestampMs: '1' } },
   })
   const driver = await createSqliteCasDriver()
@@ -43,7 +43,7 @@ async function fixture() {
     cas, casPartition: 'private', readOnly: true, local: true,
     maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 100_000, ...over,
   })
-  return { store, input, sandbox: new QuickJsSandbox({ sqliteDriver: driver, nativeJets: 'off' }) }
+  return { store, input, sandbox: new QuickJsSandbox({ sqliteDriver: driver }) }
 }
 
 describe('SQLite explicit execution state and read-side history', () => {

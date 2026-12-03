@@ -1,8 +1,12 @@
 import type { LogGenesis } from '@chronolog/protocol'
-import type { QuickJsSandboxOptions } from '@chronolog/materializer'
+import type { KernelTraceEvent, QuickJsSandboxOptions, VerificationMode, WasiDerivationRunner } from '@chronolog/materializer'
 import { claimApplicationDevice, type ApplicationDevice } from './device.js'
 import type { ApplicationDefinition } from './definition.js'
 import { ApplicationSession, type SessionCasNode } from './session.js'
+import type { SnapshotTraceEvent } from './snapshot.js'
+import type { KeyGroupTraceEvent } from './key-groups.js'
+
+export { serveReducerWorkerScope } from './reducer-worker-serve.js'
 
 export interface CreateApplicationSessionOptions<D extends ApplicationDefinition = ApplicationDefinition> extends QuickJsSandboxOptions {
   readonly device: ApplicationDevice
@@ -20,6 +24,12 @@ export interface CreateApplicationSessionOptions<D extends ApplicationDefinition
   readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>
   readonly sqliteWasmBytes?: Uint8Array
   readonly materializedSnapshot?: Uint8Array
+  /** Optional zero-overhead trace observer for snapshot-trust transitions (used by TLA+ trace validation). */
+  readonly onSnapshotTrace?: (event: SnapshotTraceEvent) => void
+  /** Optional zero-overhead trace observer for key-group epoch/rewrap transitions (used by TLA+ trace validation). */
+  readonly onKeyGroupTrace?: (event: KeyGroupTraceEvent) => void
+  /** Optional zero-overhead trace observer for kernel operation transitions (used by TLA+ trace validation). */
+  readonly onKernelTrace?: (event: KernelTraceEvent) => void
   readonly maxOperations?: number
   /**
    * Suffix folding of the main kernel (default `{ high: 1024, keep: 256 }`): once the replayable
@@ -34,8 +44,22 @@ export interface CreateApplicationSessionOptions<D extends ApplicationDefinition
    * Local only; never changes state or digests.
    */
   readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number; readonly pack?: number }
+  /**
+   * Automatic local CAS garbage collection (default on): once the CAS has written `afterBytes`
+   * (default 32 MiB, or the live node count x 4 KiB when larger) since the last collection, the
+   * session runs `collectGarbage()` right after persisting its local cache, so superseded state
+   * pages (every op writes new SQLite pages) do not pile up in the store between explicit
+   * collections. `false` leaves collection to the caller.
+   */
+  readonly autoGc?: false | { readonly afterBytes?: number }
   /** Optional read-only untrusted HTTP CAS mirror URLs (GET <mirror>/cas/sha256-<hex>). */
   readonly casMirrors?: readonly string[]
+  /** This client's derivation verification mode (default `trust`); see `session.derivations`. */
+  readonly derivationVerification?: VerificationMode | { readonly mode: VerificationMode; readonly sampleRate?: number }
+  /** Optional WASI runners used when `sample`/`full` background auditing evaluates `wasi-cas-v1` verifications. */
+  readonly verificationWasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
+  /** Override this client's SemVer used for advisory `$admission.minClientVersion` checks (defaults to `CHRONOLOG_VERSION`). */
+  readonly clientVersion?: string
 }
 
 /** Opens a local-first ApplicationSession on the claimed device. */

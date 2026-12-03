@@ -20,6 +20,20 @@ export default {
     if (p.mode === 'throw') throw new Error('boom ' + calls);
     if (p.mode === 'reject') ctx.reject('nope', 'detail ' + calls);
     if (p.mode === 'oom') { const a = []; for (;;) a.push(new Array(10000).fill(calls)); }
+    if (p.mode === 'boundary') {
+      const live = [];
+      for (let i = 0; i < p.k; i++) live.push(new Array(120).fill(i));
+      for (let i = 0; i < (p.garbage ?? 0); i++) { const o = { pad: new Array(60).fill(i) }; o.self = o; }
+      let x = 0;
+      for (let i = 0; i < 700000; i++) x += i & 3;
+      return { ok: true, state: live.length };
+    }
+    if (p.mode === 'arrays') {
+      const a = [];
+      let x = 0;
+      for (let i = 0; i < p.k; i++) { a.push(new Array(10000).fill(i)); for (let j = 0; j < 200; j++) x += j; }
+      return { ok: true, state: a.length };
+    }
     if (p.mode === 'deep') { const f = (n) => f(n + 1) + 1; return f(0); }
     if (p.mode === 'invalid') return { ok: true, state: { bad: () => 1 } };
     if (p.mode === 'query') return { ok: true, state: ctx.query('other', { n: p.n }) };
@@ -91,6 +105,44 @@ describe('warm QuickJS images', () => {
         .toMatchObject({ ok: true, value: { ok: true, state: { calls: 1, leak: 1 } } })
     } finally { fresh.dispose(); warm.dispose() }
   })
+
+  it('bound the heap in bytes, not allocations: large arrays past maxMemoryBytes end vm:limit on every path', async () => {
+    // Each array holds 10,000 elements (~80 KB), kept live across several interrupt ticks. QuickJS's
+    // own limit counts allocations in this build, so 32 MB of arrays used to pass an 8 MiB limit
+    // (and an endless loop ran to gigabytes).
+    const input = await setup()
+    const fresh = new QuickJsSandbox({ vmImages: false })
+    const warm = new QuickJsSandbox()
+    try {
+      expect(await threeWays(fresh, warm, input({ payload: { mode: 'arrays', k: 50 } }))).toMatchObject({ ok: true, value: { ok: true, state: 50 } })
+      expect(await threeWays(fresh, warm, input({ payload: { mode: 'arrays', k: 400 } }))).toMatchObject({ ok: false, code: 'vm:limit' })
+    } finally { fresh.dispose(); warm.dispose() }
+  })
+
+  it('decide the heap limit identically on every path, to within one ~1 KB array, by live data only', async () => {
+    const input = await setup()
+    const fresh = new QuickJsSandbox({ vmImages: false })
+    const warm = new QuickJsSandbox()
+    try {
+      const at = (k: number, garbage = 0) => input({ payload: { mode: 'boundary', k, garbage } })
+      // The largest live array count that fits (each ~1 KB), by bisection on the fresh path.
+      let lo = 0
+      let hi = 16_384
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >> 1
+        if ((await fresh.invoke(at(mid))).ok) lo = mid
+        else hi = mid
+      }
+      expect(lo).toBeGreaterThan(1000)
+      expect(await threeWays(fresh, warm, at(lo))).toMatchObject({ ok: true, value: { ok: true, state: lo } })
+      expect(await threeWays(fresh, warm, at(hi))).toMatchObject({ ok: false, code: 'vm:limit' })
+      // ~300 KB of cyclic garbage on top of a live heap just under the limit: the heap measures over
+      // the limit, but a full GC runs before any verdict, so only live data decides. (The boundary
+      // may move by less than one array: the garbage's object shape outlives it.)
+      expect(await threeWays(fresh, warm, at(lo - 1, 2000))).toMatchObject({ ok: true, value: { ok: true, state: lo - 1 } })
+      expect(await threeWays(fresh, warm, at(hi + 1, 2000))).toMatchObject({ ok: false, code: 'vm:limit' })
+    } finally { fresh.dispose(); warm.dispose() }
+  }, 120_000)
 
   it('preserve the exact fresh phase-1 and phase-2 fuel boundary', async () => {
     const input = await setup()

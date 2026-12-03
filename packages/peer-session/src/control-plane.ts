@@ -46,6 +46,12 @@ export interface MaterializeControlOptions {
    * - `'caller'`: the caller folds the admitted ops itself (a public-log replica's main kernel).
    */
   readonly admitted?: (() => TopicKernel) | 'probe' | 'caller'
+  /**
+   * The kernels start from an adopted frontier whose ops the caller does not hold (a blind host
+   * replaying from an accepted control state): an op that may sort before it and that it does not
+   * cover is parked (`history/<opId>` pending dependency) instead of rewinding (`parkBeforeFrontier`).
+   */
+  readonly parkBeforeFrontier?: boolean
 }
 
 export interface ControlPlaneResult {
@@ -65,7 +71,17 @@ export interface ControlPlaneResult {
  * excludes operations.
  */
 export async function materializeControl(options: MaterializeControlOptions): Promise<ControlPlaneResult> {
-  const probeResult = await options.probe.materialize(options.publicOps)
+  let probeOps = options.publicOps
+  if (options.pinnedFrontier !== null && options.probe.frontierOrderLength > 0) {
+    const pf = options.pinnedFrontier
+    const included = new Set(pf.includedOpIds)
+    probeOps = options.publicOps.filter(op => {
+      const ref = admissionOpRef(op)
+      return !(ref.authorTimestampMs <= pf.closedThroughMs && !included.has(ref.opId))
+    })
+  }
+  const park = options.parkBeforeFrontier === true ? { parkBeforeFrontier: true } : {}
+  const probeResult = await options.probe.materialize(probeOps, park)
   const publicRefs = options.publicOps.map(admissionOpRef)
   const admission = await evaluateAdmission({
     logId: options.logId,
@@ -76,13 +92,13 @@ export async function materializeControl(options: MaterializeControlOptions): Pr
     evaluator: options.probe.createAdmissionEvaluator(),
   })
   const admittedPublicOps = admission.excludedOpIds.size === 0
-    ? options.publicOps
-    : options.publicOps.filter(op => !admission.excludedOpIds.has(bytesToHex(op.opId)))
-  if (admittedPublicOps.length === options.publicOps.length || options.admitted === 'caller') {
+    ? probeOps
+    : probeOps.filter(op => !admission.excludedOpIds.has(bytesToHex(op.opId)))
+  if (admittedPublicOps.length === probeOps.length || options.admitted === 'caller') {
     return { admission, control: options.probe, result: probeResult, admittedPublicOps }
   }
   const control = typeof options.admitted === 'function' ? options.admitted() : options.probe
-  const result = await control.materialize(admittedPublicOps)
+  const result = await control.materialize(admittedPublicOps, park)
   return { admission, control, result, admittedPublicOps }
 }
 

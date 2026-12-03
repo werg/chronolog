@@ -45,8 +45,9 @@ export interface ContentReadScope {
 export interface ContentAuthority {
   readonly applicationId: string
   isReader(publicKey: string): boolean
-  currentEpoch(): number
-  epochKey(epoch: number): Uint8Array | null
+  /** Current epoch of `group` (64-hex key group id; the default group when omitted). */
+  currentEpoch(group?: string): number
+  epochKey(epoch: number, group?: string): Uint8Array | null
   /** Resolve an explicitly retained source application from immutable branch provenance. */
   inheritedScope?(applicationId: string): ContentReadScope | null
 }
@@ -64,7 +65,8 @@ export const MAX_CONTENT_MANIFEST_BYTES = 256 * 1024
 /** Bytes a single lazy pull keeps in flight ahead of its consumer (sliding window over all sources). */
 export const CONTENT_FETCH_WINDOW_BYTES = 4 * 1024 * 1024
 /** `id` is the encrypted manifest's CAS root, whose links retain every ciphertext chunk. */
-export interface ContentReference { readonly profile: 'authored-content-v1'; readonly applicationId: string; readonly id: string; readonly epoch: number; readonly bytes: number; readonly mediaType: string }
+/** `group`: the key group (64-hex) whose epoch key encrypts it; absent for the default group. */
+export interface ContentReference { readonly profile: 'authored-content-v1'; readonly applicationId: string; readonly id: string; readonly epoch: number; readonly bytes: number; readonly mediaType: string; readonly group?: string }
 export interface ContentManifest { readonly stageId: string; readonly reference: Omit<ContentReference, 'id'>; readonly chunks: readonly { readonly hash: string; readonly bytes: number }[] }
 export type ContentRetention = Signed<{ readonly reference: ContentReference; readonly peer: string; readonly storageId: string }>
 export interface ContentOptions { readonly signal?: AbortSignal }
@@ -97,14 +99,16 @@ const stageId = (value: unknown): value is string => typeof value === 'string' &
 function object(value: unknown, keys: readonly string[]): asserts value is Record<string, unknown> {
   check(value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)), 'CONTENT_SHAPE_INVALID')
 }
+const hasGroup = (value: unknown): boolean => value !== null && typeof value === 'object' && Object.hasOwn(value, 'group')
 function assertReferenceBody(value: unknown): asserts value is Omit<ContentReference, 'id'> {
-  object(value, ['profile', 'applicationId', 'epoch', 'bytes', 'mediaType'])
+  object(value, ['profile', 'applicationId', 'epoch', 'bytes', 'mediaType', ...(hasGroup(value) ? ['group'] : [])])
+  check(!hasGroup(value) || digest(value.group), 'CONTENT_REFERENCE_INVALID')
   check(value.profile === 'authored-content-v1' && digest(value.applicationId) && Number.isSafeInteger(value.epoch) && Number(value.epoch) >= 0 &&
     Number.isSafeInteger(value.bytes) && Number(value.bytes) >= 0 && Number(value.bytes) <= MAX_CONTENT_BYTES &&
     typeof value.mediaType === 'string' && value.mediaType.length > 0 && value.mediaType.length <= 256 && /^[\x20-\x7e]+$/u.test(value.mediaType), 'CONTENT_REFERENCE_INVALID')
 }
 export function assertContentReference(value: unknown): asserts value is ContentReference {
-  object(value, ['profile', 'applicationId', 'id', 'epoch', 'bytes', 'mediaType'])
+  object(value, ['profile', 'applicationId', 'id', 'epoch', 'bytes', 'mediaType', ...(hasGroup(value) ? ['group'] : [])])
   check(digest(value.id), 'CONTENT_REFERENCE_INVALID')
   const { id: _id, ...body } = value
   assertReferenceBody(body)
@@ -156,6 +160,7 @@ function encodeContentManifest(manifest: ContentManifest): ReturnType<typeof enc
     bytes: manifest.reference.bytes,
     mediaType: manifest.reference.mediaType,
     stageId: manifest.stageId,
+    ...(manifest.reference.group === undefined ? {} : { group: manifest.reference.group }),
     chunks: manifest.chunks.map((chunk, index) => ({ ...chunk, plainBytes: plainBytesAt(manifest.reference, index) })),
   })
 }
@@ -163,13 +168,15 @@ function contentManifestHash(manifest: ContentManifest): string {
   const encoded = encodeContentManifest(manifest)
   return computeCasHash(encoded.bytes, encoded.links)
 }
-function decodeContentManifest(raw: Uint8Array): ContentManifest {
+/** A `chronolog-enc-blob/v1` manifest node's payload as a content manifest (shape-checked). */
+export function decodeContentManifest(raw: Uint8Array): ContentManifest {
   check(raw.length <= MAX_CONTENT_MANIFEST_BYTES, 'CONTENT_MANIFEST_INVALID')
   const decoded = decodeEncBlobManifest(raw)
   check(typeof decoded.stageId === 'string', 'CONTENT_MANIFEST_INVALID')
   const reference: Omit<ContentReference, 'id'> = {
     profile: 'authored-content-v1', applicationId: decoded.applicationId,
     epoch: decoded.epoch, bytes: decoded.bytes, mediaType: decoded.mediaType,
+    ...(decoded.group === undefined ? {} : { group: decoded.group }),
   }
   const manifest: ContentManifest = {
     stageId: decoded.stageId,
@@ -389,7 +396,8 @@ export class ApplicationContent {
   }
   #readEpochKey(reference: ContentReference): Uint8Array | null {
     const authority = this.#options.authority
-    if (reference.applicationId === authority.applicationId) return authority.epochKey(reference.epoch)
+    if (reference.applicationId === authority.applicationId) return authority.epochKey(reference.epoch, reference.group)
+    if (reference.group !== undefined) return null
     const inherited = authority.inheritedScope?.(reference.applicationId)
     check(inherited != null, 'CONTENT_SCOPE_INVALID')
     return inherited.epochKey(reference.epoch)
@@ -979,7 +987,8 @@ export class ApplicationContent {
     const signal = options.signal === undefined ? this.#lifetime.signal : AbortSignal.any([this.#lifetime.signal, options.signal])
     signal.throwIfAborted()
     const bytes = input.slice()
-    const epoch = this.#options.authority.currentEpoch()
+    const group = options.group
+    const epoch = this.#options.authority.currentEpoch(group)
     const mediaType = options.mediaType ?? 'application/octet-stream'
     const refBody: Omit<ContentReference, 'id'> = {
       profile: 'authored-content-v1',
@@ -987,9 +996,10 @@ export class ApplicationContent {
       epoch,
       bytes: bytes.byteLength,
       mediaType,
+      ...(group === undefined ? {} : { group }),
     }
     assertReferenceBody(refBody)
-    const epochKey = this.#options.authority.epochKey(epoch)
+    const epochKey = this.#options.authority.epochKey(epoch, group)
     check(epochKey !== null, 'CONTENT_KEY_MISSING')
     const plainDigest = await awaitOwnedTask(signal, () => sha256(bytes))
     const stageBytes = await awaitOwnedTask(signal, () =>
@@ -1172,6 +1182,7 @@ export class ApplicationContent {
   put(input: ContentPutInput, options: ContentPutOptions = {}): Promise<BlobReference> {
     if (input instanceof Uint8Array) return this.#putBuffer(input, options)
     check(options.deduplicate !== true || options.visibility === 'public', 'CONTENT_DEDUPLICATE_REQUIRES_BYTES')
+    check(options.group === undefined || options.group === 'default', 'CONTENT_GROUP_REQUIRES_DEDUPLICATE')
     return this.#putStream(input, options)
   }
   async #putBuffer(bytes: Uint8Array, options: ContentPutOptions): Promise<BlobReference> {
@@ -1182,8 +1193,12 @@ export class ApplicationContent {
       const info = await this.#putBlob(bytes, options.signal === undefined ? {} : { signal: options.signal })
       return { profile: 'chronolog-blob-v2', visibility: 'public', hash: info.hash, bytes: info.bytes, mediaType }
     }
+    // A key group other than the default: convergent content only (its id commits to the group).
+    const group = options.group === 'default' ? undefined : options.group
+    check(group === undefined || (options.deduplicate === true && /^[0-9a-f]{64}$/u.test(group)), 'CONTENT_GROUP_REQUIRES_DEDUPLICATE')
     const putOpts: ContentPutBytesOptions = {
       mediaType,
+      ...(group === undefined ? {} : { group }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     }
     return options.deduplicate === true ? this.#putPrivateConvergent(bytes, putOpts) : this.#putBytes(bytes, putOpts)

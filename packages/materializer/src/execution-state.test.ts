@@ -5,12 +5,9 @@ import {
   operationIdDigest, signBranchOrigin,
   type ExecutionState, type JsonValue, type LogGenesis, type OperationCore,
 } from '@chronolog/protocol'
-import {
-  casRef, ContentAddressedStore, lookupSharedMapSync, MemoryBytesStore, parseCasRef,
-  type SharedValueInput,
-} from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { branchStateHash } from './branch-bootstrap.js'
-import { commitExecutionPartition, readExecutionPartitionSync } from './execution-state.js'
+import { commitExecutionPartition, readExecutionPartitionSync, type OpExecutionEntry } from './execution-state.js'
 import { TopicKernel, type KernelOperationInput, type TopicKernelOptions } from './kernel.js'
 
 const GROUP = 'b'.repeat(64)
@@ -99,20 +96,40 @@ describe('committed partitioned execution state', () => {
     expect(restored.snapshot()).toEqual(full.snapshot())
   })
 
-  it('hydrates only addressed receipt paths, leaving unrelated missing state values independent', async () => {
+  it('hydrates only addressed receipt buckets, leaving unrelated missing buckets independent', async () => {
     const f = await fixture(false)
     const author = bytesToHex(f.author.publicKeyBytes)
-    const receipts: Record<string, SharedValueInput> = {}
+    const ops: Record<string, OpExecutionEntry> = {}
     const id = (n: number): string => n.toString(16).padStart(64, '0')
-    for (let n = 0; n < 512; n++) receipts[id(n)] = {
-      outcome: 'accepted', code: null,
-      stamp: { generation: 0, opId: id(n), author, authorTimestampMs: String(n) },
-      topics: ['notes'], logId: bytesToHex(genesisLogId(f.genesis)), operationId: `seed-${n}`,
+    for (let n = 0; n < 512; n++) ops[id(n)] = {
+      receipt: {
+        outcome: 'accepted', code: null,
+        stamp: { generation: 0, opId: id(n), author, authorTimestampMs: String(n) },
+        topics: ['notes'], logId: bytesToHex(genesisLogId(f.genesis)), operationId: `seed-${n}`,
+      },
     }
-    const executionState = await commitExecutionPartition(f.cas, {}, 'public', { outcomes: receipts })
-    const maps = readExecutionPartitionSync(f.cas, executionState.public!, 'public')
-    const missingRef = lookupSharedMapSync(f.cas, maps.outcomes, id(511), 'public')!
-    const missingHash = parseCasRef(missingRef.ref)
+    const executionState = await commitExecutionPartition(f.cas, {}, 'public', { ops })
+    const desc = readExecutionPartitionSync(f.cas, executionState.public!, 'public')
+    const rootNode = (await f.cas.get(parseCasRef(desc.opsRoot!), 'public'))!
+    // Pick a bucket that does NOT contain id(0) and find an id inside that bucket.
+    const coldCheck = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    await coldCheck.putRaw(parseCasRef(executionState.public!), (await f.cas.getRaw(parseCasRef(executionState.public!), 'public'))!, 'public')
+    await coldCheck.putRaw(parseCasRef(desc.opsRoot!), (await f.cas.getRaw(parseCasRef(desc.opsRoot!), 'public'))!, 'public')
+    let missingHash = ''
+    let missingId = ''
+    const keepId = id(0)
+    // Find the bucket hash for id(511) by letting read fail on empty cold store.
+    const probeKernel = open({ genesis: { ...f.genesis, executionState }, cas: coldCheck })
+    await coldCheck.putRaw(parseCasRef((f.genesis.initialTopics.$reducers as { topics: { notes: { module: string } } }).topics.notes.module), (await f.cas.getRaw(parseCasRef((f.genesis.initialTopics.$reducers as { topics: { notes: { module: string } } }).topics.notes.module), 'public'))!, 'public')
+    let zeroBucket = ''
+    try { await probeKernel.query('notes', keepId) } catch (e) { zeroBucket = (e as { hash: string }).hash }
+    for (let n = 511; n >= 1; n--) {
+      try { await probeKernel.query('notes', id(n)) } catch (e) {
+        const h = (e as { hash: string }).hash
+        if (h !== zeroBucket) { missingHash = h; missingId = id(n); break }
+      }
+    }
+    expect(rootNode.links).toContain(missingHash)
     const missingBytes = (await f.cas.getRaw(missingHash, 'public'))!
     await f.store.delete(`cas/pub/${missingHash}`)
     let reads = 0
@@ -122,11 +139,11 @@ describe('committed partitioned execution state', () => {
     } })
     const kernel = open({ genesis: { ...f.genesis, executionState }, cas: cold })
     expect(reads).toBe(0)
-    expect(await kernel.query('notes', id(0))).toBe('accepted')
-    expect(reads).toBeLessThan(150)
-    await expect(kernel.query('notes', id(511))).rejects.toMatchObject({ name: 'MissingDependencyError', hash: missingHash })
+    expect(await kernel.query('notes', keepId)).toBe('accepted')
+    expect(reads).toBeLessThan(20)
+    await expect(kernel.query('notes', missingId)).rejects.toMatchObject({ name: 'MissingDependencyError', hash: missingHash })
     await cold.putRaw(missingHash, missingBytes, 'public')
-    expect(await kernel.query('notes', id(511))).toBe('accepted')
+    expect(await kernel.query('notes', missingId)).toBe('accepted')
   })
 
   it('accepts an authenticated private execution seed with no copied application topics', async () => {
@@ -134,7 +151,7 @@ describe('committed partitioned execution state', () => {
     const inherited = 'e'.repeat(64)
     const author = bytesToHex(f.author.publicKeyBytes)
     const executionState = await commitExecutionPartition(f.cas, {}, 'default', {
-      coverage: { [inherited]: true },
+      ops: { [inherited]: {} },
       authorHeads: { [author]: { generation: 0, opId: inherited, author, authorTimestampMs: '10' } },
     })
     const bootstrap = casRef(await f.cas.put(utf8('authenticated encrypted origin payload'), [], 'public'))

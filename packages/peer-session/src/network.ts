@@ -14,6 +14,7 @@ import { createNetworkContent, type ContentWireMessage } from './network-content
 import { ApplicationSecureChannel, type ApplicationChannelHello } from './secure-channel.js'
 import type { SignalRoute, SignalReceiveDiagnostics } from '@chronolog/signals'
 import { APPLICATION_NETWORK_LIMITS, ApplicationMessageWire, interruptible as interruptibleWait } from './network-wire.js'
+import { RtcSignalInbox, type RtcSignalInboxDiagnostics } from './rtc-signal-inbox.js'
 
 export interface PeerLinkTransportCapabilities {
   readonly session?: WebRtcSession
@@ -36,6 +37,8 @@ export interface ApplicationPeerLiveDiagnostics {
 export interface ApplicationPeerLinkStats extends Partial<ApplicationPeerLiveDiagnostics> {
   readonly sentBytes: number
   readonly receivedBytes: number
+  /** In-band WebRTC signal delivery (absent on links without in-band signaling). */
+  readonly rtcSignals?: RtcSignalInboxDiagnostics
 }
 
 export interface ApplicationPeerLink {
@@ -56,6 +59,7 @@ export interface ApplicationPeerDiagnostics extends Partial<ApplicationPeerLiveD
   readonly kind: 'unknown'
   readonly sentReliableBytes: number
   readonly receivedReliableBytes: number
+  readonly rtcSignals?: RtcSignalInboxDiagnostics
 }
 
 const tracked = new WeakMap<ApplicationSession, Map<string, () => ApplicationPeerDiagnostics>>()
@@ -92,6 +96,7 @@ const unavailableMedia: PeerMediaController = Object.freeze({
   getTransceivers() { return [] },
   onTrack() { return () => {} },
   async restartIce() { throw new Error('WEBRTC_MEDIA_UNAVAILABLE') },
+  onNegotiationFailed() { return () => {} },
 })
 
 const unavailableStreams: PeerStreamsController = Object.freeze({
@@ -176,17 +181,21 @@ export async function connectApplicationPeer(session: ApplicationSession, option
   let authenticated = false
   let stopping: Promise<void> | undefined
   let stopFacts: (() => void) | undefined
+  let stopStatus: (() => void) | undefined
   let signalRoute: SignalRoute | undefined
   let contentLink: ReturnType<typeof createNetworkContent> | undefined
   let inBandRtc: InBandSignalingHandle | undefined
+  let rtcInbox: RtcSignalInbox | undefined
   let createdLink: ApplicationPeerLink | undefined
   let sentLiveBytes = 0, receivedLiveBytes = 0
-  const liveDiagnostics = (): Partial<ApplicationPeerLiveDiagnostics> =>
-    signalRoute === undefined ? {} : { sentLiveBytes, receivedLiveBytes, signalRejections: signalRoute.diagnostics }
+  const liveDiagnostics = (): Partial<ApplicationPeerLiveDiagnostics> & { readonly rtcSignals?: RtcSignalInboxDiagnostics } => ({
+    ...(signalRoute === undefined ? {} : { sentLiveBytes, receivedLiveBytes, signalRejections: signalRoute.diagnostics }),
+    ...(rtcInbox === undefined ? {} : { rtcSignals: rtcInbox.diagnostics }),
+  })
 
   const close = (): Promise<void> => stopping ??= (async () => {
     lifetime.abort(new Error('PEER_CLOSED'))
-    stopFacts?.(); signalRoute?.close(); contentLink?.close(); inBandRtc?.close(); secure.clear()
+    stopFacts?.(); stopStatus?.(); signalRoute?.close(); contentLink?.close(); rtcInbox?.close(); inBandRtc?.close(); secure.clear()
     if (authenticated) {
       authenticated = false
       tracked.get(session)?.delete(connectionId)
@@ -294,6 +303,16 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       inBandRtc = options.connection.attachInBandSignaling({ peerId, polite, send: sendRtc })
     }
     const transportKind: 'direct' | 'relay' = rtcSession !== undefined || typeof options.connection.attachInBandSignaling === 'function' ? 'direct' : 'relay'
+    // The peer may renegotiate as soon as the channel is up, before this side has verified it as a
+    // member: its signals wait in the inbox (bounded, short TTL) and are delivered in order once
+    // `verifyMember` passes. They are read off the wire ahead of sync work (see the receive pump).
+    if (inBandRtc !== undefined) {
+      const handle = inBandRtc
+      rtcInbox = new RtcSignalInbox({
+        allowed: () => session.isMember(peerId) && session.isReader(peerId),
+        deliver: message => { void handle.receive(message).catch(() => undefined) },
+      })
+    }
 
     if (secure.connection.live !== undefined && session.isReader(peerId)) {
       const live = secure.connection.live
@@ -353,6 +372,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       check(session.isMember(peerId), 'PEER_MEMBER_REQUIRED')
       memberVerified = true
       markMember()
+      rtcInbox?.open()
     }
 
     // ---- outgoing facts (batched, size-bounded) ----
@@ -451,20 +471,27 @@ export async function connectApplicationPeer(session: ApplicationSession, option
     }
 
     // ---- on-demand CAS pull (modules, packages, reducer-read nodes, SQLite pages); derived CAS is never pushed ----
+    // Track public-only and private-authorized asks separately: an ask sent before both peers have
+    // completed `verifyMember()` only sees public CAS, so private CAS hashes must be eligible again
+    // once membership is verified on both sides.
     const casRequests = new Map<string, { resolve(): void; reject(error: unknown): void }>()
-    const requestedCas = new Set<string>()
+    const requestedPublicCas = new Set<string>()
+    const requestedPrivateCas = new Set<string>()
+    let peerVerified = !session.genesis.privateLog
     let casPull: Promise<void> | undefined
     const pullMissingCas = (): Promise<void> => {
       if (casPull !== undefined) return casPull
       const task = (async () => {
         for (let attempt = 0; attempt < 8 && !signal.aborted; attempt++) {
-          const missing = session.missingCasDependencies().filter(hash => !requestedCas.has(hash)).slice(0, 1024)
+          const asked = privateAllowed() && peerVerified ? requestedPrivateCas : requestedPublicCas
+          const missing = session.missingCasDependencies().filter(hash => !asked.has(hash)).slice(0, 1024)
           if (missing.length === 0) return
-          for (const hash of missing) requestedCas.add(hash)
+          // Mark only the batch actually requested. Remaining dependencies stay eligible.
+          for (const hash of missing) asked.add(hash)
           const requestId = crypto.randomUUID()
           const done = new Promise<void>((resolve, reject) => casRequests.set(requestId, { resolve, reject }))
           void post({ kind: 'cas-want', requestId, hashes: missing, subgraph: true })
-          await done
+          await interruptibleWait(done, signal)
         }
       })()
       casPull = task
@@ -472,6 +499,16 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       void task.then(clear, clear)
       return task
     }
+    const markPeerVerified = (): void => {
+      if (peerVerified) return
+      peerVerified = true
+      if (session.missingCasDependencies().length > 0) void pullMissingCas().catch(() => undefined)
+    }
+    // Pull immediately when local authoring or replay introduces a missing CAS dependency (e.g. an
+    // operation referencing a module or blob already held by a connected peer).
+    stopStatus = session.onStatus(() => {
+      if (session.missingCasDependencies().length > 0) void pullMissingCas().catch(() => undefined)
+    })
 
     // ---- snapshot bootstrap: a replica with no history adopts a member-signed snapshot as its
     // frontier, then reconciles facts as usual (frontier ops are not replayed). The request goes
@@ -493,6 +530,19 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       })
     }
 
+    // Ingestion is durable before replay finishes. A round must join every earlier receive's
+    // materialization before checking for dependencies: a worker can discover missing CAS only
+    // after that background replay runs. These joins never occupy the receive processor.
+    let receivedMaterialization: Promise<void> = Promise.resolve()
+    const trackMaterialization = (task: Promise<void>): void => {
+      receivedMaterialization = Promise.all([receivedMaterialization, task]).then(() => undefined)
+      void receivedMaterialization.catch(error => { lifetime.abort(error) })
+    }
+    const settleReceived = async (): Promise<void> => {
+      await interruptibleWait(receivedMaterialization, signal)
+      await pullMissingCas()
+    }
+
     // ---- reconciliation rounds ----
     interface Round { readonly scope: FactScope; outstanding: number; readonly wants: Set<string>; finishing: boolean; ended: boolean; resolve(): void; reject(error: unknown): void }
     const rounds = new Map<string, Round>()
@@ -505,7 +555,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       acknowledgements.set(id, scope)
       // The responder must also finish processing dependency replies before acknowledging.
       // Keeping this continuation outside the receive pump lets those replies be consumed.
-      void pullMissingCas().then(async () => {
+      void settleReceived().then(async () => {
         if (signal.aborted) return
         if (scope === 'public') {
           verifyMember()
@@ -521,7 +571,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       round.finishing = true
       // CAS replies need the receive loop too. Finish outside that loop, but keep the round
       // pending until the shared pull has merged its response (including an empty response).
-      void pullMissingCas().then(async () => {
+      void settleReceived().then(async () => {
         if (signal.aborted || rounds.get(id) !== round) return
         round.ended = true
         await post({ kind: 'recon-end', round: id, scope: round.scope })
@@ -529,7 +579,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
     }
     const applyStep = async (roundId: string, scope: FactScope, ranges: readonly ReconcileRange[], owner: boolean): Promise<void> => {
       const allowed = scope === 'public' || privateAllowed()
-      const local = allowed ? session.factIds(scope) : undefined
+      const local = allowed ? session.syncFactIds(scope) : undefined
       const step = local === undefined ? { reply: ranges.filter(r => !('ids' in r)).map(r => ({ prefix: r.prefix, ids: [] })), push: [], want: [] } : reconcileRanges(local, ranges)
       if (allowed && step.push.length > 0) await queueFactIds(scope, step.push)
       if (allowed && step.want.length > 0) {
@@ -561,7 +611,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
           resolve: () => { clearTimeout(timer); rounds.delete(id); resolve() },
           reject: (error) => { clearTimeout(timer); rounds.delete(id); reject(error) },
         })
-        const local = scope === 'private' && !privateAllowed() ? undefined : session.factIds(scope)
+        const local = scope === 'private' && !privateAllowed() ? undefined : session.syncFactIds(scope)
         const root: ReconcileRange = local === undefined ? { prefix: '', count: 0, fp: new Uint8Array(16) } : local.summary('')
         void post({ kind: 'recon', round: id, scope, owner: false, ranges: [root] })
           .catch(error => { rounds.get(id)?.reject(error) })
@@ -578,6 +628,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       if (!session.genesis.privateLog) await requestSnapshot()
       await runRound('public')
       verifyMember()
+      markPeerVerified()
       if (session.genesis.privateLog) await requestSnapshot()
       await runRound('private')
       // Reconciliation is complete: a snapshot adopted provisionally that replay still cannot
@@ -588,16 +639,49 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       markReady()
     }
     let contentTail: Promise<void> = Promise.resolve()
+    // ---- receive pump: signals take their own path, everything else queues for the processor ----
+    // The processor awaits sync work (merges, exports, snapshot imports). WebRTC signals must not
+    // wait behind it, so the pump reads the wire, hands `rtc` messages to the inbox at once, and
+    // queues the rest (bounded: a full queue pauses reading, which keeps the wire's backpressure).
+    const INBOUND_QUEUE = 32
+    const inbound: Message[] = []
+    let inboundEnded = false
+    let wakeProcessor: (() => void) | undefined, wakePump: (() => void) | undefined
+    const wakeAll = (): void => { wakeProcessor?.(); wakeProcessor = undefined; wakePump?.(); wakePump = undefined }
+    signal.addEventListener('abort', wakeAll, { once: true })
     void (async () => {
       try {
         while (!signal.aborted) {
           const incoming = await iterator.next(); if (incoming.done) break
           const message = incoming.value as Message
+          if (typeof message === 'object' && message !== null && message.kind === 'rtc') {
+            rtcInbox?.push(message.message)
+            continue
+          }
+          while (inbound.length >= INBOUND_QUEUE && !signal.aborted) await new Promise<void>(resolve => { wakePump = resolve })
+          if (signal.aborted) break
+          inbound.push(message)
+          wakeProcessor?.(); wakeProcessor = undefined
+        }
+      } catch (error) { lifetime.abort(error) }
+      finally { inboundEnded = true; wakeAll() }
+    })()
+    void (async () => {
+      try {
+        while (!signal.aborted) {
+          if (inbound.length === 0) {
+            if (inboundEnded) break
+            await new Promise<void>(resolve => { wakeProcessor = resolve })
+            continue
+          }
+          const message = inbound.shift()!
+          wakePump?.(); wakePump = undefined
           if (memberVerified) check(session.isMember(peerId), 'PEER_REVOKED')
           switch (message.kind) {
             case 'recon': {
               check(typeof message.round === 'string' && message.round.length <= 64 && Array.isArray(message.ranges) && message.ranges.length <= 4096, 'PEER_REQUEST_INVALID')
               check(message.scope === 'public' || message.scope === 'private', 'PEER_REQUEST_INVALID')
+              if (message.scope === 'private') markPeerVerified()
               const round = rounds.get(message.round)
               // A message flagged owner:false addressed to one of OUR rounds is the peer's reply.
               if (round !== undefined && !message.owner) {
@@ -610,10 +694,11 @@ export async function connectApplicationPeer(session: ApplicationSession, option
             }
             case 'recon-end': {
               check(typeof message.round === 'string' && message.round.length <= 64 && (message.scope === 'public' || message.scope === 'private'), 'PEER_REQUEST_INVALID')
+              if (message.scope === 'private') markPeerVerified()
               acknowledgeRound(message.round, message.scope)
               break
             }
-            case 'ready': markReady(); break
+            case 'ready': markPeerVerified(); markReady(); break
             case 'want': {
               check(Array.isArray(message.ids) && message.ids.length <= 100_000, 'PEER_REQUEST_INVALID')
               check(message.scope === 'public' || message.scope === 'private', 'PEER_REQUEST_INVALID')
@@ -624,7 +709,10 @@ export async function connectApplicationPeer(session: ApplicationSession, option
               check(typeof message.requestId === 'string' && message.requestId.length <= 128, 'PEER_REQUEST_INVALID')
               const facts = message.facts
               const encryptedEnvelopes = privateAllowed() ? facts.encryptedEnvelopes : []
-              await session.mergeFacts({ publicOps: facts.publicOps, encryptedEnvelopes, casNodes: [], retentions: [], evidence: facts.evidence }, { source: connectionId })
+              // Stored (and receipted) now; replayed in the background, so a long reducer call never
+              // holds up this link (docs/KERNEL_WORKER.md).
+              const { materialized } = await session.ingestFacts({ publicOps: facts.publicOps, encryptedEnvelopes, casNodes: [], retentions: [], evidence: facts.evidence }, { source: connectionId })
+              trackMaterialization(materialized)
               queueReceipts({ publicOps: facts.publicOps, encryptedEnvelopes, evidence: [] })
               if (message.requestId !== '') {
                 const roundId = wantRequests.get(message.requestId)
@@ -632,7 +720,11 @@ export async function connectApplicationPeer(session: ApplicationSession, option
                 const round = roundId === undefined ? undefined : rounds.get(roundId)
                 if (round !== undefined) { round.wants.delete(message.requestId); maybeFinishRound(roundId!) }
               }
-              if (session.missingCasDependencies().length > 0) void pullMissingCas().catch(() => undefined)
+              if (facts.publicOps.length > 0 || encryptedEnvelopes.length > 0) {
+                requestedPublicCas.clear()
+                requestedPrivateCas.clear()
+              }
+              void materialized.then(() => session.missingCasDependencies().length > 0 ? pullMissingCas() : undefined).catch(() => undefined)
               break
             }
             case 'cas-want': {
@@ -647,13 +739,19 @@ export async function connectApplicationPeer(session: ApplicationSession, option
             }
             case 'cas': {
               const nodes = message.nodes.filter(node => node.partition === 'public' || privateAllowed())
-              if (nodes.length > 0) await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: nodes, retentions: [], evidence: [] }, { source: connectionId })
               const waiter = casRequests.get(message.requestId)
-              casRequests.delete(message.requestId); waiter?.resolve()
+              casRequests.delete(message.requestId)
+              // The puller asks again for what the replay of these nodes still misses.
+              const materialized = nodes.length > 0
+                ? (await session.ingestFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: nodes, retentions: [], evidence: [] }, { source: connectionId })).materialized
+                : Promise.resolve()
+              trackMaterialization(materialized)
+              void materialized.then(() => { waiter?.resolve() }, error => { waiter?.reject(error) })
               break
             }
             case 'receipt': {
-              await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [message.evidence], evidence: [] }, { source: connectionId })
+              const { materialized } = await session.ingestFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [message.evidence], evidence: [] }, { source: connectionId })
+              trackMaterialization(materialized)
               break
             }
             case 'content': {
@@ -662,11 +760,6 @@ export async function connectApplicationPeer(session: ApplicationSession, option
               else contentTail = contentTail.then(() => memberReady).then(() => contentLink!.handle(content)).catch(() => undefined)
               break
             }
-            case 'rtc':
-              if (memberVerified && inBandRtc !== undefined && session.isReader(peerId)) {
-                void inBandRtc.receive(message.message).catch(() => undefined)
-              }
-              break
             case 'snapshot-want': {
               check(typeof message.requestId === 'string' && message.requestId.length <= 64, 'PEER_REQUEST_INVALID')
               let bytes: Uint8Array | null = null
@@ -725,6 +818,8 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       async synchronize() {
         check(!signal.aborted, 'PEER_REQUEST_LIMIT')
         await interruptibleWait(initialSync, signal)
+        requestedPublicCas.clear()
+        requestedPrivateCas.clear()
         await runRound('public')
         await runRound('private')
       },

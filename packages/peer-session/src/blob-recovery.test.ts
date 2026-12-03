@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { computeBlobDagHash } from '@chronolog/records'
+import { casRef, computeBlobDagHash, decodeTreeNode, parseCasRef } from '@chronolog/records'
+import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { computeCasHash } from '@chronolog/records'
 import { CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_BLOB_CHUNKS } from './content.js'
 import { assertContentWireMessage, createNetworkContent, type ContentWireMessage } from './network-content.js'
@@ -261,17 +262,21 @@ describe('SHA-256 hash-addressed P2P historical blob recovery', () => {
     await linkA.synchronize()
     await linkB.synchronize()
 
-    // Peer B queries historical revision 1 from $publications and recovers its exact bytes over the lazy P2P blob pipe
-    const rev1 = (await b.query('$publications', { revision: 1 })).value as { files: { hash: string; size: number }[] }
-    expect(rev1.files[0]?.hash).toBe(expectedV1Hash)
-    expect(await b.content.get(rev1.files[0]!.hash, { expectedBytes: rev1.files[0]!.size })).toEqual(v1Html)
+    // Peer B queries historical revision 1 from $publications and recovers its exact bytes over the
+    // lazy P2P blob pipe, addressed through the release's treeRoot; `hash` is the bytes' SHA-256.
+    const rev1 = (await b.query('$publications', { revision: 1 })).value as { treeRoot: string; files: { path: string; hash: string; size: number }[] }
+    expect(rev1.files[0]?.hash).toBe(bytesToHex(sha256Sync(v1Html)))
+    // (The tree node is the publisher's; B resolves the blob it names over the P2P blob pipe.)
+    const tree = decodeTreeNode((await a.cas.get(parseCasRef(rev1.treeRoot), 'public'))!.bytes)
+    expect(tree.entries['index.html']).toBe(casRef(expectedV1Hash))
+    expect(await b.content.get(expectedV1Hash, { expectedBytes: rev1.files[0]!.size })).toEqual(v1Html)
 
     // Rollback to revision 1 creates revision 3 pointing to v1 files
     await (await a.rollbackRelease({ revision: 1, authorTimestampMs: 300n })).materialized()
-    const pubState = a.topic('$publications') as { revision: number; current: { entry: string; rollbackOf: number; files: { hash: string }[] } }
+    const pubState = (await a.query('$publications', {})).value as { revision: number; current: { entry: string; rollbackOf: number; files: { hash: string }[] } }
     expect(pubState.revision).toBe(3)
     expect(pubState.current.rollbackOf).toBe(1)
-    expect(pubState.current.files[0]?.hash).toBe(expectedV1Hash)
+    expect(pubState.current.files[0]?.hash).toBe(bytesToHex(sha256Sync(v1Html)))
   })
 })
 

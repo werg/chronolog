@@ -201,3 +201,29 @@ describe('live views re-derive whenever state becomes readable', () => {
     await until(() => live.snapshot?.value === 4 ? true : undefined)
   })
 })
+
+it('reports release errors and can refresh again', async () => {
+  const { a, open } = await fixture()
+  const session = await open(a)
+  let fail = true
+  const failure = Error('temporary release failure')
+  const reported: unknown[] = []
+  const live = createLiveView({
+    onChange: () => () => {},
+    onStatus: () => () => {},
+    async readView() {
+      const view = await session.readView()
+      return { revision: view.revision, async release() {
+        view.release()
+        if (fail) throw failure
+      } }
+    },
+  }, () => 'ready', { onError: err => { reported.push(err) } })
+  try {
+    await until(() => reported.length > 0 || undefined)
+    expect(live.error).toBe(failure)
+    fail = false
+    expect((await live.refresh()).value).toBe('ready')
+    expect(live.error).toBeNull()
+  } finally { live.close() }
+})

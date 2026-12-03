@@ -28,24 +28,30 @@
  * Ops newer than the frontier fold on top as usual; an op that sorts at or before the frontier and
  * is not covered drops the frontier and the replica replays every op it holds.
  */
-import type { SigningIdentity } from '@chronolog/authority'
-import { combineHistoryDigests, computeStateRoot, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
-import { isControlTopic, type ComputationResult } from '@chronolog/protocol'
+import type { AdmissionEvidence, SigningIdentity } from '@chronolog/authority'
+import { combineHistoryDigests, computePartitionRoots, computeStateRoot, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel, type ReplayStateBase } from '@chronolog/materializer'
+import { isControlTopic, type ComputationResult, type SignedClaim } from '@chronolog/protocol'
+import { snapshotIndependentEvidence, snapshotRequiresReplayHistory } from './snapshot-evidence.js'
+import type { DerivationTrust } from './derivation-trust.js'
 import { parseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
 import { StoredSnapshotBundle } from './snapshot-bundle-store.js'
 import { holdOwnedRead, inputOwnership, snapshotRoots } from './cas-ownership.js'
 import type { ReplicaKernels } from './replica-kernels.js'
 import type { SessionContent } from './session-content.js'
 import { compareInputs } from './session-model.js'
-import { stillAdministrator, type SnapshotRejection, type SnapshotTrustMode } from './snapshot.js'
+import { attestingEvidence, stillAdministrator, type SnapshotRejection, type SnapshotTrustMode } from './snapshot.js'
 import { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage, type OpenedSnapshotBundle } from './snapshot-codec.js'
 
 export interface ControlSnapshotsOptions {
   readonly logId: string
+  readonly importEvidence?: (evidence: readonly AdmissionEvidence[]) => Promise<void>
+  readonly holdsOperation?: (id: string) => boolean
   readonly identity: SigningIdentity
   readonly cas: ContentAddressedStore
   readonly store: BytesStore
   readonly pendingBundleKey: string
+  /** Store key of this device's own control frontier, persisted with the local cache (`CONTROL_CACHE_KEY`). */
+  readonly cacheKey: string
   readonly invalidateLocalCache: () => Promise<void>
   readonly kernels: ReplicaKernels
   readonly content: SessionContent
@@ -53,9 +59,13 @@ export interface ControlSnapshotsOptions {
   readonly inputs: () => ReadonlyMap<string, KernelOperationInput>
   /** Report a disproved bundle (`status.snapshotRejections`). */
   readonly reject: (rejection: SnapshotRejection) => void
+  /** Verification mode and distrusted signers (see `SessionSnapshotsOptions.derivations`). */
+  readonly derivations?: DerivationTrust
 }
 
 export const PENDING_CONTROL_SNAPSHOT_KEY = 'pending-control-snapshot'
+/** This device's own control frontier (a control bundle it sealed), restored on open. */
+export const CONTROL_CACHE_KEY = 'control-cache'
 
 interface Frontier {
   readonly sealer: string
@@ -64,6 +74,8 @@ interface Frontier {
   readonly historyDigest: string
   readonly frontierMaxTimestampMs: bigint
   readonly opIds: readonly string[]
+  /** The sealer's derivation claim, when the bundle carried one. */
+  readonly claim: SignedClaim | null
 }
 
 /** A provisional or trusted control frontier ready to be replayed, with its covered public ops. */
@@ -99,6 +111,9 @@ export class ControlSnapshots {
   #replayBase: { readonly computation: ComputationResult; readonly verification: ReplayCheckpointBase['verification'] | null } | null = null
   readonly #storedBundle: StoredSnapshotBundle
   #pendingBundle: Uint8Array | null = null
+  /** Op ids the persisted own control frontier covers (what compaction may drop). */
+  #persistedCover: ReadonlySet<string> = new Set()
+  #persistedRoot = ''
 
   constructor(options: ControlSnapshotsOptions) {
     this.#o = options
@@ -131,6 +146,27 @@ export class ControlSnapshots {
 
   #invalidateComputation(): void {
     if (this.#replayBase !== null) this.#replayBase = { ...this.#replayBase, verification: null }
+    this.#stateBase = null
+  }
+
+  /**
+   * The control kernel's adopted frontier, accepted without a derivation (own control bundle,
+   * a verified state bundle's public partition, an administrator-trusted control bundle): the
+   * base for history-free control checkpoints. Valid while that kernel still rests on it.
+   */
+  #stateBase: { readonly kernel: TopicKernel; readonly restores: number; readonly verification: ReplayStateBase['verification'] } | null = null
+
+  #acceptState(kernel: TopicKernel, verification: ReplayStateBase['verification']): void {
+    this.#stateBase = { kernel, restores: kernel.cacheRestores, verification }
+  }
+
+  /** The control frontier as a state-only replay base, or null (see `#stateBase`). */
+  async checkpointStateBase(): Promise<ReplayStateBase | null> {
+    const base = this.#stateBase, control = this.#o.kernels.control
+    if (base === null || control === null || base.kernel !== control || base.restores !== control.cacheRestores) return null
+    if (this.#replayBase !== null || this.#provisional !== null) return null
+    const cache = await control.adoptedFrontierCache()
+    return cache === null ? null : { cache, verification: base.verification }
   }
 
   get provisional(): boolean { return this.#provisional !== null }
@@ -166,6 +202,122 @@ export class ControlSnapshots {
     this.#trusted = null
     this.#invalidateComputation()
     this.#storedBundle.save(null)
+    void this.dropOwn().catch(() => undefined)
+  }
+
+  /**
+   * Promote an administrator-trusted control frontier to verified once checkpoint evidence this
+   * replica's own control replay verifies attests exactly its state. True when it did. (A
+   * provisional one settles by replay: its state never reached the control kernel.)
+   */
+  promoteAttested(verified: readonly AdmissionEvidence[]): boolean {
+    const frontier = this.#trusted
+    if (frontier === null || attestingEvidence(frontier, verified) === null) return false
+    this.#trusted = null
+    if (this.#replayBase !== null) this.#replayBase = { ...this.#replayBase, verification: 'admitted' }
+    if (this.#stateBase !== null) this.#stateBase = { ...this.#stateBase, verification: 'admitted' }
+    this.#storedBundle.save(null)
+    return true
+  }
+
+  /** True when the persisted own control frontier covers `opId` (a compacted public op can be dropped). */
+  persistedCovers(opId: string): boolean { return this.#persistedCover.has(opId) }
+
+  /**
+   * Persist the control kernel's state as this device's own control frontier (every public op it
+   * folded becomes frontier), next to the local cache. A replica booted from a checkpoint holds
+   * no history to rebuild it from, so on open the control kernel restores it instead of replaying
+   * the held public ops from genesis. Only own verified control state is persisted: never while a
+   * control bundle is provisional or trusted, or a dependency other than parked history is open.
+   */
+  async persistOwn(): Promise<void> {
+    const control = this.#o.kernels.control
+    if (control === null || this.#provisional !== null || this.#trusted !== null) return
+    if (control.pendingDependencies.some(dep => !dep.startsWith('history/'))) return
+    if (control.materializedOutcomes.length + control.frontierOrderLength === 0) return
+    const root = control.revision('local').digest
+    if (root === this.#persistedRoot) return
+    await control.commitExecutionState()
+    const cache = control.exportMaterializedCache({ suffix: false })
+    const bytes = await encodeSnapshotBundle({
+      logId: this.#o.logId,
+      scope: 'control',
+      cache,
+      casNodes: [],
+      partitions: control.partitionRoots(),
+      envelopes: snapshotCoverage([]),
+      evidence: snapshotIndependentEvidence(cache),
+      sealer: this.#o.identity,
+    })
+    await this.#o.store.put(this.#o.cacheKey, bytes, { durability: 'relaxed' })
+    this.#persistedCover = new Set(cache.frontierOpIds)
+    this.#persistedRoot = root
+  }
+
+  /** Forget the persisted own control frontier (its state no longer stands). */
+  async dropOwn(): Promise<void> {
+    this.#persistedCover = new Set()
+    this.#persistedRoot = ''
+    if (this.#o.store.delete !== undefined) await this.#o.store.delete(this.#o.cacheKey, { durability: 'relaxed' })
+    else await this.#o.store.put(this.#o.cacheKey, new Uint8Array(0), { durability: 'relaxed' })
+  }
+
+  /** Restore the control kernel from this device's own persisted control frontier (on open). */
+  async hydrateOwn(bytes: Uint8Array): Promise<void> {
+    let control = this.#o.kernels.control
+    if (control === null || bytes.length === 0) return
+    if (control.frontierOrderLength > 0 || control.materializedOutcomes.length > 0) return
+    const opened = await openSnapshotBundle(bytes, this.#o.logId, true, () => undefined, { ownStore: true })
+    if (opened === null || opened.header.scope !== 'control' || opened.header.sealer !== this.#o.identity.publicKey) return
+    await this.#importEvidence(opened)
+    control = this.#o.kernels.control
+    if (control === null || !this.#historyHeld(opened.cache) || !await control.restoreSnapshotFrontier(opened.cache)) return
+    // This device's own sealed control state: a checkpoint base without its history.
+    this.#acceptState(control, 'admitted')
+    this.#persistedCover = new Set(opened.cache.frontierOpIds)
+    this.#persistedRoot = control.revision('local').digest
+  }
+
+  /**
+   * Restore the control kernel from the public partition of a state bundle this replica adopted
+   * as verified (sealed here, or attested by evidence its own policy verifies), so a private-log
+   * replica booted from a checkpoint decides roles, keys and admission from that state, not from
+   * genesis plus the few public ops it holds. Provisional and administrator-trusted bundles never
+   * reach the control kernel. False when the public partition cannot be restored.
+   */
+  async adoptVerifiedState(cache: KernelMaterializedCache, publicRoots: { readonly stateRoot: string | null; readonly historyDigest: string | null } | undefined): Promise<boolean> {
+    const control = this.#o.kernels.control
+    if (control === null || this.#provisional !== null || this.#trusted !== null || !this.#historyHeld(cache)) return false
+    const topics = Object.fromEntries(Object.entries(cache.topics).filter(([t]) => isControlTopic(t)))
+    const executionState = cache.executionState.public === undefined ? {} : { public: cache.executionState.public }
+    const historyDigests = cache.historyDigests.public === undefined ? {} : { public: cache.historyDigests.public }
+    // The public partition of the bundle must be exactly the one its header commits to.
+    if (publicRoots !== undefined && publicRoots.stateRoot !== null && computePartitionRoots(topics, true, executionState).public !== publicRoots.stateRoot) return false
+    const stateRoot = computeStateRoot(topics, true, executionState)
+    let maxTs = BigInt(cache.frontierMaxTimestampMs ?? 0n)
+    for (const o of cache.outcomes) if (o.authorTimestampMs > maxTs) maxTs = o.authorTimestampMs
+    const next = this.#o.kernels.newKernel({ blind: true })
+    const restored = await next.restoreSnapshotFrontier({
+      v: cache.v,
+      logId: cache.logId,
+      blindHostMode: true,
+      topics,
+      executionState,
+      historyDigests,
+      historyDigest: combineHistoryDigests(historyDigests),
+      stateRoot,
+      frontierOpIds: [...cache.frontierOpIds, ...cache.orderOpIds],
+      frontierMaxTimestampMs: maxTs,
+      orderOpIds: [],
+      outcomes: [],
+      retainedRoots: [],
+      ...(cache.observationEvidence === undefined ? {} : { observationEvidence: cache.observationEvidence }),
+      ...(cache.keyExposures === undefined ? {} : { keyExposures: cache.keyExposures }),
+    })
+    if (!restored) { next.dispose(); return false }
+    this.#o.kernels.replaceControl(next)
+    this.#acceptState(next, 'admitted')
+    return true
   }
 
   /**
@@ -175,35 +327,59 @@ export class ControlSnapshots {
    * Null when there is no verified control state to share: a provisional bundle in use, missing
    * dependencies, history admission that excludes public ops, or fewer than `minOps` ops.
    */
-  async export(options: { readonly includeReachableCas?: boolean; readonly minOps?: number; readonly excludesPublicOps: boolean }): Promise<Uint8Array | null> {
+  async export(options: { readonly includeReachableCas?: boolean; readonly minOps?: number; readonly includeDerivation?: boolean; readonly excludesPublicOps: boolean }): Promise<Uint8Array | null> {
     const control = this.#o.kernels.control
     if (control === null || this.#provisional !== null || this.#trusted !== null || options.excludesPublicOps) return null
     if (control.pendingDependencies.length > 0) return null
     const total = control.materializedOutcomes.length + control.frontierOrderLength
     if (total < Math.max(1, options.minOps ?? 1)) return null
-    const base = this.checkpointBase
-    const checkpoint = await this.#o.replayCheckpoint({
-      inputs: [...this.#o.inputs().values()].filter(i => i.core.visibility === 'public'), scope: 'control',
-      materialized: control,
-      ...(base === null ? {} : { base }),
-    })
-    const { cache, derivation } = checkpoint
-    const current = control.snapshot()
-    if (cache.stateRoot !== current.stateRoot || cache.historyDigest !== current.historyDigest) throw new Error('CONTROL_SNAPSHOT_REPLAY_MISMATCH')
-    this.#replayBase = { computation: derivation, verification: base?.verification ?? 'replayed' }
-    const roots = new Set([parseCasRef(derivation.drvRef), parseCasRef(derivation.outputRef)])
-    const casNodes = options.includeReachableCas === false
-      ? [{ hash: parseCasRef(derivation.outputRef), bytes: (await this.#o.cas.getRaw(parseCasRef(derivation.outputRef), 'public'))!, partition: 'public' as const }]
-      : (await this.#o.content.exportReachable(roots)).filter(node => node.partition === 'public')
+    let derivation: ComputationResult | null = null
+    if (options.includeDerivation === true) {
+      const base = this.checkpointBase
+      const stateBase = base === null ? await this.checkpointStateBase() : null
+      const checkpoint = await this.#o.replayCheckpoint({
+        inputs: [...this.#o.inputs().values()],
+        scope: 'control',
+        materialized: control,
+        ...(base !== null ? { base } : stateBase !== null ? { stateBase } : {}),
+      })
+      if (checkpoint.snapshot.stateRoot !== control.revision('local').stateRoot || checkpoint.snapshot.historyDigest !== control.revision('local').historyDigest) return null
+      this.#replayBase = { computation: checkpoint.derivation, verification: 'admitted' }
+      this.#stateBase = null
+      derivation = checkpoint.derivation
+    }
+    await control.commitExecutionState()
+    const cache = control.exportMaterializedCache({ suffix: false })
+    let casNodes: { readonly hash: string; readonly bytes: Uint8Array; readonly partition: 'public' }[]
+    if (options.includeReachableCas === false) {
+      casNodes = []
+      if (derivation !== null) {
+        const hash = parseCasRef(derivation.outputRef)
+        const bytes = await this.#o.cas.getRaw(hash, 'public')
+        if (bytes !== null) casNodes.push({ hash, bytes, partition: 'public' })
+      }
+      for (const ref of Object.values(cache.executionState)) {
+        const hash = parseCasRef(ref)
+        const bytes = await this.#o.cas.getRaw(hash, 'public')
+        if (bytes !== null) casNodes.push({ hash, bytes, partition: 'public' })
+      }
+    } else {
+      const roots = control.exportRoots()
+      if (derivation !== null) {
+        roots.add(parseCasRef(derivation.drvRef))
+        roots.add(parseCasRef(derivation.outputRef))
+      }
+      casNodes = (await this.#o.content.exportReachable(roots)).filter((node): node is { readonly hash: string; readonly bytes: Uint8Array; readonly partition: 'public' } => node.partition === 'public')
+    }
     return encodeSnapshotBundle({
       logId: this.#o.logId,
       scope: 'control',
       cache,
-      derivation,
+      ...(derivation === null ? {} : { derivation }),
       casNodes,
-      partitions: checkpoint.partitions,
+      partitions: control.partitionRoots(),
       envelopes: snapshotCoverage([]),
-      evidence: [],
+      evidence: snapshotIndependentEvidence(cache),
       sealer: this.#o.identity,
     })
   }
@@ -222,11 +398,18 @@ export class ControlSnapshots {
 
   async #adoptOpened(bytes: Uint8Array, opened: OpenedSnapshotBundle): Promise<boolean> {
     const kernels = this.#o.kernels
-    const control = kernels.control
+    let control = kernels.control
     if (control === null) return false
+    await this.#importEvidence(opened)
+    control = kernels.control
+    if (control === null || !this.#historyHeld(opened.cache)) return false
     const { header, cache } = opened
     if (this.#rejectedBundles.has(rejectionKey(header.sealer, cache.stateRoot, cache.historyDigest))) return false
     // Trust from this replica's own verified control state (genesis on a never-opened device).
+    if (snapshotRequiresReplayHistory(cache)) {
+      const replay = await control.materialize([...this.#o.inputs().values()])
+      if (replay.pendingDependencies.length > 0 || replay.stuck !== undefined) return false
+    }
     const ownMode = await trustMode(control)
     if (ownMode === 'none') return false
     const sealedHere = header.sealer === this.#o.identity.publicKey
@@ -251,13 +434,16 @@ export class ControlSnapshots {
         historyDigest: cache.historyDigest,
         frontierMaxTimestampMs: BigInt(cache.frontierMaxTimestampMs ?? 0n),
         opIds: header.ops.ids,
+        claim: header.claim,
       }
       if (mode === 'none' && !sealedHere) {
         kernels.replace(kernels.newKernel())
         await publication.abort()
         return false
       }
-      const trusted = sealedHere || (mode === 'administrators' && adminSealer)
+      const derivations = this.#o.derivations
+      const cautious = derivations !== undefined && (derivations.mode === 'full' || derivations.isDistrusted(header.sealer))
+      const trusted = sealedHere || (mode === 'administrators' && adminSealer && !cautious)
       if (trusted && !await control.restoreSnapshotFrontier(cache)) {
         kernels.replace(kernels.newKernel())
         await publication.abort()
@@ -267,6 +453,8 @@ export class ControlSnapshots {
       this.#replayBase = header.derivation === null ? null : {
         computation: header.derivation, verification: !trusted ? null : sealedHere ? 'admitted' : 'administrator-trusted',
       }
+      if (trusted && header.derivation === null) this.#acceptState(control, sealedHere ? 'admitted' : 'administrator-trusted')
+      else this.#stateBase = null
       this.#provisional = trusted ? null : frontier
       this.#trusted = trusted && !sealedHere ? frontier : null
       if (!sealedHere) await this.#o.invalidateLocalCache()
@@ -277,6 +465,17 @@ export class ControlSnapshots {
       this.#adopted++
       return true
     } catch (error) { if (!restored) await publication.abort(); throw error }
+  }
+
+  #historyHeld(cache: KernelMaterializedCache): boolean {
+    return !snapshotRequiresReplayHistory(cache) || [...cache.frontierOpIds, ...cache.orderOpIds].every(id => this.#o.holdsOperation?.(id) === true)
+  }
+
+  async #importEvidence(opened: NonNullable<Awaited<ReturnType<typeof openSnapshotBundle>>>): Promise<void> {
+    const evidence = snapshotIndependentEvidence(opened.cache)
+    if (evidence.length === 0) return
+    await this.#o.cas.putManyVerified(opened.casNodes.filter(node => node.partition === 'public'))
+    await this.#o.importEvidence?.(evidence)
   }
 
   /**
@@ -310,7 +509,8 @@ export class ControlSnapshots {
     const trusted = this.#trusted
     const control = this.#o.kernels.control
     if (trusted === null || control === null) return false
-    if (await trustMode(control) === 'administrators' && await stillAdministrator(control, trusted.sealer)) return false
+    if (await trustMode(control) === 'administrators' && await stillAdministrator(control, trusted.sealer) &&
+        this.#o.derivations?.isDistrusted(trusted.sealer) !== true && this.#o.derivations?.mode !== 'full') return false
     if (this.#trusted !== trusted) return false
     this.#trusted = null
     this.#mainAnchor = null
@@ -377,6 +577,7 @@ export class ControlSnapshots {
     this.#o.kernels.replaceControl(verifier)
     if (forged) {
       this.#replayBase = null
+      this.#stateBase = null
       this.#rejectedBundles.add(rejectionKey(job.pending.sealer, job.pending.stateRoot, job.pending.historyDigest))
       this.#mainAnchor = null
       this.#o.kernels.replace(this.#o.kernels.newKernel())
@@ -392,6 +593,7 @@ export class ControlSnapshots {
         },
         reason: 'replay_mismatch',
         trusted: audit,
+        ...(job.pending.claim === null ? {} : { claim: job.pending.claim }),
       })
     }
     return true

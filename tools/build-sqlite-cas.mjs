@@ -46,7 +46,10 @@ const args = [
   '-sMODULARIZE=1',
   '-sEXPORT_ES6=1',
   '-sEXPORT_NAME=createSqliteCasWasm',
-  '-sENVIRONMENT=web,worker,node',
+  // Web and worker only: a Node branch imports node:module with createRequire(import.meta.url),
+  // which throws in workerd (nodejs_compat reports Node; a bundled Worker has no import.meta.url).
+  // The driver reads the wasm itself where it sits on disk.
+  '-sENVIRONMENT=web,worker',
   '-sALLOW_MEMORY_GROWTH=1',
   '-sINITIAL_MEMORY=16777216',
   '-sMAXIMUM_MEMORY=134217728',
@@ -66,10 +69,6 @@ console.log('Compiling sqlite-cas.wasm with emcc...')
 const res = spawnSync(emcc, args, { stdio: 'inherit', cwd: pkgDir })
 if (res.error) throw res.error
 if (res.status !== 0) process.exit(res.status ?? 1)
-
-const mjsPath = join(distDir, 'sqlite-cas.mjs')
-const mjsText = readFileSync(mjsPath, 'utf8').replaceAll('import("module")', 'import(["mod","ule"].join(""))')
-writeFileSync(mjsPath, mjsText)
 
 const wasmBytes = readFileSync(join(distDir, 'sqlite-cas.wasm'))
 const sha256 = createHash('sha256').update(wasmBytes).digest('hex')

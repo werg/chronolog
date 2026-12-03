@@ -42,7 +42,7 @@ describe('Unified CAS, subgraph peer pull, HTTP CAS mirrors, private app code, R
       expect(await session.cas.get(info.hash, 'public')).not.toBeNull()
       expect(await session.content.get(info.hash)).toEqual(bytes)
 
-      // 2. publishRelease stores release files using the exact same CAS hash!
+      // 2. publishRelease stores release files as the same CAS blobs (addressed by treeRoot)
       const html = utf8('<h1>Unified CAS</h1>')
       await session.publishRelease({
         entry: 'index.html',

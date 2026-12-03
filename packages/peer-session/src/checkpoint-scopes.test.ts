@@ -1,6 +1,7 @@
 import { afterEach, expect, it } from 'vitest'
 import { createSigningIdentity, type AdmissionCheckpointPayload } from '@chronolog/authority'
 import { parseCasRef } from '@chronolog/records'
+import { readCoverageIds } from '@chronolog/materializer'
 import { sessionFixture } from './test-fixture.js'
 
 const closes: Array<() => Promise<void>> = []
@@ -20,7 +21,9 @@ it('public control checkpoints neither reveal, finalize nor exclude private hist
   await control.materialized()
   const { evidence, snapshot } = await session.admission.createCheckpoint({ throughMs: 10n })
   const payload = evidence.payload as AdmissionCheckpointPayload
-  expect(payload.inclusions.map(item => item.opId)).toEqual([control.id])
+  expect(await readCoverageIds(session.cas, payload.coverageRef, 'public')).toEqual([control.id])
+  // Coverage is public CAS the blind host can read; it names only public control ops.
+  expect(await session.cas.get(parseCasRef(payload.coverageRef), 'public')).not.toBeNull()
   expect((await control.inspect()).finalized).toBe(true)
   expect((await secret.inspect()).finalized).toBe(false)
   expect(snapshot.topics.messages).toBeUndefined()

@@ -6,6 +6,7 @@ import {
   encodeLogGenesis,
   genesisLogId,
   operationIdDigest,
+  signClaim,
   signOperationCore,
   type JsonValue,
   type LogGenesis,
@@ -29,8 +30,6 @@ import {
   evaluateDerivation,
   QuickJsSandbox,
   seedStandardModules,
-  signAuditAttestation,
-  signBuildAttestation,
   TopicKernel,
   verifyDerivationOutput,
 } from './index.js'
@@ -398,7 +397,7 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
     expect(kernel.topic('hybrid')).toBe(42)
     expect(kernel.topic('purewasm')).toEqual({ fromWasm: 42 })
     // Both WASM modules compiled once and cached by hash!
-    expect(kernel.sandbox.wasmSandbox.cachedModuleCount).toBe(2)
+    expect((kernel.sandbox as QuickJsSandbox).wasmSandbox.cachedModuleCount).toBe(2)
     kernel.sandbox.dispose()
   })
 
@@ -430,12 +429,13 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
     })
     const exprHash = await cas.put(utf8('(s || 0) + tx.payload.v * 2'), [], 'public')
     const drv = await putDerivationNode(cas, {
-      format: 'chronolog-drv/v1',
+      format: 'chronolog-drv/v2',
       profile: 'quickjs-inline',
-      builder: builderPkg.ref,
-      inputs: { expr: casRef(exprHash) },
-      args: {},
+      fn: builderPkg.ref,
+      inputs: [{ name: 'expr', ref: casRef(exprHash) }],
+      params: {},
       limits: { maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 50_000 },
+      verifiable: true,
     })
 
     const memo = createBytesStoreDerivationMemo(store)
@@ -494,9 +494,9 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
     const logId = genesisLogId(encodeLogGenesis(genesis))
     const kernel = new TopicKernel({ genesis, cas })
 
-    const att1 = await signBuildAttestation({ drvRef: drv.ref, outputRef: first.outputRef, runtime: 'quickjs-ng@0.32.0' }, bytesToHex(b1.publicKeyBytes), b1.privateKey)
-    const att2 = await signBuildAttestation({ drvRef: drv.ref, outputRef: first.outputRef, runtime: 'quickjs-ng@0.32.0' }, bytesToHex(b2.publicKeyBytes), b2.privateKey)
-    const aud = await signAuditAttestation({ pkgRef: first.outputRef, verdict: 'approved', notes: 'LGTM' }, bytesToHex(auditor.publicKeyBytes), auditor.privateKey)
+    const att1 = await signClaim({ kind: 'build', drvRef: drv.ref, outputRef: first.outputRef, runtime: 'quickjs-ng@0.32.0' }, bytesToHex(b1.publicKeyBytes), b1.privateKey)
+    const att2 = await signClaim({ kind: 'build', drvRef: drv.ref, outputRef: first.outputRef, runtime: 'quickjs-ng@0.32.0' }, bytesToHex(b2.publicKeyBytes), b2.privateKey)
+    const aud = await signClaim({ kind: 'audit', outputRef: first.outputRef, verdict: 'approved', notes: 'LGTM' }, bytesToHex(auditor.publicKeyBytes), auditor.privateKey)
 
     // Only 1 attestation -> rejected!
     const failOp = await makeOp(logId, nonAdmin, nonAdmin.publicKeyBytes, 'up-fail', 100n, [{

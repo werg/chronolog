@@ -4,7 +4,8 @@ import { syncBuiltinESMExports } from 'node:module'
 import { describe, expect, it, vi } from 'vitest'
 import { RtpHeader, RtpPacket } from 'werift'
 
-import { createNativePeerConnection, MediaStreamTrack } from './native.js'
+import { MediaStreamTrack } from 'werift'
+import { createNativePeerConnection } from './native.js'
 import { openWebRtcConnection } from './negotiation.js'
 import type { PeerDescription, PeerSignaling, PeerSignalingMessage } from './types.js'
 

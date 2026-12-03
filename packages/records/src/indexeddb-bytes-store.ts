@@ -450,33 +450,42 @@ export class IndexedDbBytesStore implements BytesStore {
     return this.#enqueue(async () => {
       const empty = await this.#readTx(TABLE, table => { const count = table.count(); return () => count.result === 0 })
       if (!empty) return false
-      const clear = () => this.#writeTx([STAGING], 'relaxed', tx => { tx.objectStore(STAGING).clear(); return () => undefined })
-      await clear()
+      // Multiple handles can stream restores to the same database. Only the final
+      // transaction checks and initializes the live store; staging is per restore.
+      const restoreId = crypto.randomUUID()
+      const prefix = restoreId + ':'
+      const range = IDBKeyRange.bound(prefix, restoreId + ';', false, true)
+      const clear = () => this.#writeTx([STAGING], 'relaxed', tx => { tx.objectStore(STAGING).delete(range); return () => undefined })
+      let committed = false
       try {
         for await (const entry of entries) {
           assertRecordKey(entry.key)
           const raw = encodeRecordValueSync(entry.key, entry.value)
-          await this.#writeTx([STAGING], 'relaxed', tx => { tx.objectStore(STAGING).add(raw, entry.key); return () => undefined })
+          await this.#writeTx([STAGING], 'relaxed', tx => { tx.objectStore(STAGING).add(raw, prefix + entry.key); return () => undefined })
         }
-        return await this.#writeTx([TABLE, STAGING, CHANGELOG], 'strict', tx => {
+        committed = await this.#writeTx([TABLE, STAGING, CHANGELOG], 'strict', tx => {
           const table = tx.objectStore(TABLE), staging = tx.objectStore(STAGING), log = tx.objectStore(CHANGELOG)
           let initialized = false
           const count = table.count()
           count.onsuccess = () => {
             if (count.result !== 0) return
             initialized = true
-            const cursor = staging.openCursor()
+            const cursor = staging.openCursor(range)
             cursor.onsuccess = () => {
               const entry = cursor.result
-              if (entry === null) { staging.clear(); return }
-              table.add(entry.value, entry.key)
-              if (typeof entry.key === 'string') log.add({ key: entry.key, deleted: false })
+              if (entry === null) { staging.delete(range); return }
+              const key = (entry.key as string).slice(prefix.length)
+              table.add(entry.value, key)
+              log.add({ key, deleted: false })
               entry.continue()
             }
           }
           return () => initialized
         })
-      } finally { await clear() }
+        return committed
+      } finally {
+        if (!committed) await clear().catch(() => undefined)
+      }
     })
   }
 

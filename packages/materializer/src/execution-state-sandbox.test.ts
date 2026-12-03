@@ -1,11 +1,8 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { commitExecutionPartition, executionView, type ExecutionStateView } from './execution-state.js'
-import { JetAccount, runJet } from './native-jets.js'
-import { MissingDependencyError, QUICKJS_RUNTIME_ID, QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
-import { STD_JETS } from './std/jets.generated.js'
+import { QUICKJS_RUNTIME_ID, QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
 
 const PUBLIC_OP = 'a'.repeat(64), PRIVATE_OP = 'b'.repeat(64), OTHER_OP = 'c'.repeat(64)
 const AUTHOR = '1'.repeat(64), LOG = '2'.repeat(64)
@@ -23,19 +20,19 @@ async function fixture(source = PROBE) {
   const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
   const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`
   const receipt = (opId: string, time: string, topics: string[]) => ({
-    outcome: 'accepted', code: null, stamp: { generation: 0, opId, author: AUTHOR, authorTimestampMs: time },
+    outcome: 'accepted' as const, code: null, stamp: { generation: 0, opId, author: AUTHOR, authorTimestampMs: time },
     topics, logId: LOG, operationId: opId,
   })
   const publicState = await commitExecutionPartition(cas, {}, 'public', {
-    outcomes: { [PUBLIC_OP]: receipt(PUBLIC_OP, '10', ['$admission']) },
+    ops: { [PUBLIC_OP]: { receipt: receipt(PUBLIC_OP, '10', ['$admission']) } },
     topicHeads: { $admission: PUBLIC_OP }, authorHeads: { [AUTHOR]: { generation: 0, opId: PUBLIC_OP, author: AUTHOR, authorTimestampMs: '10' } },
   })
   const own = await commitExecutionPartition(cas, publicState, 'default', {
-    outcomes: { [PRIVATE_OP]: receipt(PRIVATE_OP, '11', ['notes']) },
+    ops: { [PRIVATE_OP]: { receipt: receipt(PRIVATE_OP, '11', ['notes']) } },
     topicHeads: { notes: PRIVATE_OP }, authorHeads: { [AUTHOR]: { generation: 0, opId: PRIVATE_OP, author: AUTHOR, authorTimestampMs: '11' } },
   })
   const state = await commitExecutionPartition(cas, own, '3'.repeat(64), {
-    outcomes: { [OTHER_OP]: receipt(OTHER_OP, '12', ['elsewhere']) },
+    ops: { [OTHER_OP]: { receipt: receipt(OTHER_OP, '12', ['elsewhere']) } },
     topicHeads: { elsewhere: OTHER_OP }, authorHeads: { [AUTHOR]: { generation: 0, opId: OTHER_OP, author: AUTHOR, authorTimestampMs: '12' } },
   })
   const input = (overrides: Partial<ReducerInvocationInput> = {}): ReducerInvocationInput => ({
@@ -55,7 +52,7 @@ describe('state-backed reducer introspection', () => {
   it('reads only the declared execution partitions after a cold restart, without operation history', async () => {
     const { store, input } = await fixture()
     const cold = new ContentAddressedStore({ store })
-    const sandbox = new QuickJsSandbox({ nativeJets: 'off' })
+    const sandbox = new QuickJsSandbox()
     expect(await sandbox.invoke(input({ cas: cold }))).toEqual({ ok: true, value: { ok: true, state: ownResult } })
     expect(await sandbox.invoke(input({ cas: cold, casPartition: 'public', publicOnly: true }))).toEqual({ ok: true, value: {
       ok: true, state: { public: 'accepted', own: null, other: null, topic: null, author: PUBLIC_OP },
@@ -68,7 +65,7 @@ describe('state-backed reducer introspection', () => {
       catch { return { ok: true, state: 'caught' }; }
     } };`)
     const missing: ExecutionStateView = { partitions: [{ id: 'default', root: `cas:sha256-${'e'.repeat(64)}` }] }
-    await expect(new QuickJsSandbox({ nativeJets: 'off' }).invoke(input({ executionState: missing })))
+    await expect(new QuickJsSandbox().invoke(input({ executionState: missing })))
       .rejects.toMatchObject({ name: 'MissingDependencyError', hash: 'e'.repeat(64), kind: 'cas' })
   })
 
@@ -81,40 +78,18 @@ describe('state-backed reducer introspection', () => {
       return ctx.opOutcome('${PUBLIC_OP}') === 'accepted';
     } };`), [], 'public')}`
     const changed = await commitExecutionPartition(cas, state, 'public', {
-      outcomes: { [PUBLIC_OP]: {
+      ops: { [PUBLIC_OP]: { receipt: {
         outcome: 'rejected', code: 'changed', stamp: { generation: 0, opId: PUBLIC_OP, author: AUTHOR, authorTimestampMs: '10' },
         topics: ['$admission'], logId: LOG, operationId: PUBLIC_OP,
-      } },
+      } } },
     })
     const imports = { ...input().imports, 'app/nested': nested, 'app/admission': admission }
     const topicBindings = { notes: { module: 'app/nested' }, $admission: { module: 'app/admission' } }
-    const result = await new QuickJsSandbox({ nativeJets: 'off' }).invoke(input({
+    const result = await new QuickJsSandbox().invoke(input({
       imports, topicBindings, executionState: executionView(changed, 'default', true),
       capabilityView: { imports, builtins: {}, topicBindings, topics: {}, executionState: executionView(publicState, 'public', true), publicOnly: true },
     }))
     expect(result).toEqual({ ok: true, value: { ok: true, state: { nested: { ...ownResult, public: 'rejected' }, allowed: true } } })
-  })
-
-  it('gives native and VM context readers the same scoped results and missing-dependency signals', async () => {
-    const { input } = await fixture()
-    const vm = await new QuickJsSandbox({ nativeJets: 'off' }).invoke(input())
-    type Context = { opOutcome(id: string): JsonValue; topicLastOpId(topic: string): JsonValue; authorLastOpId(author: string): JsonValue }
-    const jet = STD_JETS['chronolog/admission']!
-    const replacement = vi.spyOn(jet, 'instantiate').mockReturnValue({ default: { reduce(_state: JsonValue, _tx: JsonValue, ctx: Context) {
-      return { ok: true, state: {
-        public: ctx.opOutcome(PUBLIC_OP), own: ctx.opOutcome(PRIVATE_OP), other: ctx.opOutcome(OTHER_OP),
-        topic: ctx.topicLastOpId('notes'), author: ctx.authorLastOpId(AUTHOR),
-      } }
-    } } })
-    try {
-      const account = new JetAccount()
-      const host = { query: (): JsonValue => null, missing: (hash: string): never => { throw new MissingDependencyError(hash) }, isAbort: (error: unknown) => error instanceof MissingDependencyError, touch: () => undefined }
-      expect(runJet(jet, input(), host, { account, maxDepth: 48, deadlineMs: Infinity }).result).toEqual(vm)
-      expect(account.lower).toBeGreaterThan(0)
-      const executionState = { partitions: [{ id: 'default', root: `cas:sha256-${'e'.repeat(64)}` }] }
-      expect(() => runJet(jet, input({ executionState }), host, { account: null, maxDepth: 48, deadlineMs: Infinity }))
-        .toThrow(MissingDependencyError)
-    } finally { replacement.mockRestore() }
   })
 
   it('uses a mounted public log identity and execution roots without reading the destination state', async () => {
@@ -132,7 +107,7 @@ describe('state-backed reducer introspection', () => {
         items: {}, other: 'source public data',
       },
     }
-    const result = await new QuickJsSandbox({ nativeJets: 'off' }).invoke(input({
+    const result = await new QuickJsSandbox().invoke(input({
       casPartition: 'public', publicOnly: true, executionState: null,
       topics: { $mounts: { mounts: { source: mounted } }, other: 'destination data' },
     }))

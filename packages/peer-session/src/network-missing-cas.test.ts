@@ -74,8 +74,8 @@ async function fixture(privateLog: boolean, availability: 'available' | 'unavail
   }
   const casMerge = deferred<void>(), releaseMerge = deferred<void>()
   if (options.holdCasMerge === true) {
-    const merge = receiver.mergeFacts.bind(receiver)
-    vi.spyOn(receiver, 'mergeFacts').mockImplementation(async (facts, mergeOptions) => {
+    const merge = receiver.ingestFacts.bind(receiver)
+    vi.spyOn(receiver, 'ingestFacts').mockImplementation(async (facts, mergeOptions) => {
       if (facts.casNodes.some(node => node.hash === hash)) {
         casMerge.resolve()
         await releaseMerge.promise

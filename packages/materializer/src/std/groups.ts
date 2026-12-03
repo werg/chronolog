@@ -5,8 +5,9 @@
  *   { distribution: 'flat' | 'tree', policy, currentEpoch, epochs: { [n]: epoch }, admins?, members? }
  *
  * where a flat epoch carries one write-once HPKE lockbox per recipient (`boxes`, a bucketed keyed
- * map `{ [pk.slice(0, 2)]: { [pk]: box } }` per `keyed-map.ts`; the flat `{ [pk]: box }` form of
- * older states is read as it is and rebuilt on the next grant) and a tree epoch
+ * map `{ [pk.slice(0, 2)]: { [pk]: box } }`, two-level `{ [pk[0]]: { [pk[1]]: ... } }` beyond 128
+ * buckets, per `keyed-map.ts`; the flat `{ [pk]: box }` form of older states is read as it is and
+ * rebuilt on the next grant) and a tree epoch
  * references a public-CAS Key-Tagged TreeKEM DAG (`treeRef`, `chronolog-keytree-dag/v1`). Every epoch
  * commits to its key (`keyCommitment`), names the signed source log that scopes its cryptography
  * (`scopeLogId`), and may publish a derived `mailboxVerifyKey`.
@@ -25,8 +26,18 @@
  *   their recipients must be private-group members. Private groups are flat.
  *
  * `policy` per group: `rotateOnRemove`, `maxOpsPerEpoch` (kernel-enforced per (group, epoch) for
- * envelope groups), `minSuite` (X25519 or hybrid X-Wing), `paddingBucketBytes`, `hideEnvelopeAuthor`.
- * Private groups take `minSuite` from the default envelope group's policy.
+ * envelope groups), `minSuite` (X25519 or hybrid X-Wing), `paddingBucketBytes`, `hideEnvelopeAuthor`,
+ * `history` (`'visible'` default | `'from-join'`). Private groups take `minSuite` from the default
+ * envelope group's policy.
+ *
+ * Backward key chain: a rotation to epoch N may carry `prev`, K_{N-1} sealed under K_N
+ * (`chronolog-key-chain/v1`, `@chronolog/crypto` `wrapEpochChainLink`; constant size). Holders of
+ * the current key derive every older key locally, so a member needs a lockbox for the current epoch
+ * only, an admission seals one box, and a linked rotation prunes the previous epoch's per-member
+ * material (boxes, CAS lockbox set, tree) for every holder of the new epoch: `$keys` keeps a small
+ * header per epoch plus the current epoch's holders. A rotation without `prev` is a chain break
+ * whose previous epoch keeps its boxes. `history: 'from-join'` forbids `prev` on a rotation that
+ * adds a recipient, so a newcomer never reaches an epoch older than its join.
  */
 import { KEYED_MAP_JS } from './keyed-map.js'
 
@@ -51,6 +62,46 @@ export const DEFAULT_GROUP = 'default';
 const PRIVATE_GROUP_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
 const DEFAULT_POLICY = { rotateOnRemove: true, minSuite: SUITE_X25519, paddingBucketBytes: 0, hideEnvelopeAuthor: false };
 const MAX_LEAF_COUNT = 1048576;
+const LOCKBOX_SET_FORMAT = 'chronolog-lockbox-set/v1';
+const LOCKBOX_BUCKET_FORMAT = 'chronolog-lockboxes/v1';
+const BUCKET_KEY = /^[0-9a-f]{2}$/;
+/** A grant's boxes in public CAS: \`{ format, member, boxes: { [epoch]: box } }\` (\`grantGroupBoxes.epochBoxesRef\`). */
+const LOCKBOX_GRANT_FORMAT = 'chronolog-lockbox-grant/v1';
+
+/**
+ * Read a flat epoch's lockboxes from a public-CAS lockbox set (\`boxesRef\`): a root
+ * \`{ format: 'chronolog-lockbox-set/v1', epoch, buckets: { [pk.slice(0, 2)]: ref } }\` linking one
+ * node \`{ format: 'chronolog-lockboxes/v1', boxes: { [pk]: box } }\` per first public-key byte.
+ * The op names only the root (content-addressed: it commits to every box), so a rotation over N
+ * recipients is O(1) in op bytes; the boxes are validated exactly as inline ones, and a reader
+ * finds its own box by reading the root and one bucket. A missing node suspends the op
+ * (MissingDependency) until it syncs.
+ */
+function readLockboxSet(ref, epoch) {
+  if (typeof ref !== 'string' || !CAS_REF.test(ref)) return { ok: false, code: 'boxes_ref_invalid' };
+  const root = readCasJson(ref);
+  if (!root || typeof root !== 'object' || Array.isArray(root) || root.format !== LOCKBOX_SET_FORMAT || root.epoch !== epoch) {
+    return { ok: false, code: 'boxes_ref_invalid' };
+  }
+  const buckets = root.buckets;
+  if (!buckets || typeof buckets !== 'object' || Array.isArray(buckets)) return { ok: false, code: 'boxes_ref_invalid' };
+  const boxes = {};
+  for (const b of Object.keys(buckets).sort()) {
+    const bucketRef = buckets[b];
+    if (!BUCKET_KEY.test(b) || typeof bucketRef !== 'string' || !CAS_REF.test(bucketRef)) return { ok: false, code: 'boxes_ref_invalid' };
+    const node = readCasJson(bucketRef);
+    if (!node || node.format !== LOCKBOX_BUCKET_FORMAT || !node.boxes || typeof node.boxes !== 'object' || Array.isArray(node.boxes)) {
+      return { ok: false, code: 'boxes_ref_invalid' };
+    }
+    const keys = Object.keys(node.boxes);
+    if (keys.length === 0) return { ok: false, code: 'boxes_ref_invalid' };
+    for (const pk of keys) {
+      if (!HEX32.test(pk) || pk.slice(0, 2) !== b) return { ok: false, code: 'boxes_ref_invalid', detail: pk };
+      boxes[pk] = node.boxes[pk];
+    }
+  }
+  return { ok: true, boxes };
+}
 
 /** Envelope (\`$keys\`) group ids: \`default\` or an opaque lowercase 64-hex id. */
 export function isPublicGroupId(id) {
@@ -69,9 +120,15 @@ export function normalizePolicy(raw) {
   if (!Number.isSafeInteger(paddingBucketBytes) || paddingBucketBytes < 0 || paddingBucketBytes > 65536) return null;
   const maxOpsPerEpoch = p.maxOpsPerEpoch === undefined || p.maxOpsPerEpoch === null ? null : Number(p.maxOpsPerEpoch);
   if (maxOpsPerEpoch !== null && (!Number.isSafeInteger(maxOpsPerEpoch) || maxOpsPerEpoch < 1)) return null;
+  const autoTreeThreshold = p.autoTreeThreshold === undefined || p.autoTreeThreshold === null ? null : Number(p.autoTreeThreshold);
+  if (autoTreeThreshold !== null && (!Number.isSafeInteger(autoTreeThreshold) || autoTreeThreshold < 2 || autoTreeThreshold > MAX_LEAF_COUNT)) return null;
+  const history = p.history === undefined || p.history === null ? 'visible' : p.history;
+  if (history !== 'visible' && history !== 'from-join') return null;
   return {
     rotateOnRemove: p.rotateOnRemove !== false,
     ...(maxOpsPerEpoch !== null ? { maxOpsPerEpoch } : {}),
+    ...(autoTreeThreshold !== null ? { autoTreeThreshold } : {}),
+    ...(history !== 'visible' ? { history } : {}),
     minSuite,
     paddingBucketBytes,
     hideEnvelopeAuthor: p.hideEnvelopeAuthor === true,
@@ -135,6 +192,12 @@ function readTreeMembers(treeRef, epoch, suite) {
   if (typeof root.treeRootRef !== 'string' || !CAS_REF.test(root.treeRootRef) || !Array.isArray(root.leafChunkRefs) || !Array.isArray(root.copathBoxes)) {
     return { ok: false, code: 'tree_invalid' };
   }
+  if (root.copathBoxChunkRefs !== undefined) {
+    if (!Array.isArray(root.copathBoxChunkRefs)) return { ok: false, code: 'tree_invalid' };
+    for (const ref of root.copathBoxChunkRefs) {
+      if (typeof ref !== 'string' || !CAS_REF.test(ref)) return { ok: false, code: 'tree_invalid' };
+    }
+  }
   const slots = new Set();
   const members = [];
   const seen = new Set();
@@ -169,6 +232,8 @@ function readTreeMembers(treeRef, epoch, suite) {
 export function rotateGroup(group, input, options) {
   const epoch = input.epoch;
   if (!Number.isSafeInteger(epoch) || epoch !== group.currentEpoch + 1) return { ok: false, code: 'epoch_sequence_invalid' };
+  const prevEntry = epoch > 0 ? group.epochs[String(epoch - 1)] || null : null;
+  if (input.prev !== undefined && (!prevEntry || !isChainLink(input.prev))) return { ok: false, code: 'chain_link_invalid' };
   let entry;
   let suite;
   if (input.treeRef !== undefined) {
@@ -199,7 +264,15 @@ export function rotateGroup(group, input, options) {
     const header = epochHeader(input, group.policy, options.scopeLogId);
     if (!header.ok) return header;
     if (isTreeSuite(header.suite)) return { ok: false, code: 'suite_invalid' };
-    const boxesRes = validateBoxesMap(input.boxes, { minSuite: group.policy.minSuite, recipient: options.recipient });
+    let rawBoxes = input.boxes;
+    if (input.boxesRef !== undefined) {
+      if (input.boxes !== undefined) return { ok: false, code: 'boxes_ref_invalid' };
+      const set = readLockboxSet(input.boxesRef, epoch);
+      if (!set.ok) return set;
+      rawBoxes = set.boxes;
+      if (typeof options.prefetch === 'function') options.prefetch(Object.keys(rawBoxes));
+    }
+    const boxesRes = validateBoxesMap(rawBoxes, { minSuite: group.policy.minSuite, recipient: options.recipient });
     if (!boxesRes.ok) return boxesRes;
     suite = header.suite;
     entry = {
@@ -208,15 +281,62 @@ export function rotateGroup(group, input, options) {
       scopeLogId: input.scopeLogId,
       keyCommitment: input.keyCommitment,
       ...(input.mailboxVerifyKey ? { mailboxVerifyKey: input.mailboxVerifyKey } : {}),
-      boxes: kmFrom(Object.keys(boxesRes.boxes).sort().map(pk => [pk, boxesRes.boxes[pk]])),
+      // A CAS set stays named (hosts keep its nodes: control state references them) and the state
+      // records only who holds the epoch (\`activeMembers\`, sorted); later grants are inline.
+      ...(input.boxesRef !== undefined
+        ? { boxesRef: input.boxesRef, activeMembers: Object.keys(boxesRes.boxes).sort(), boxes: {} }
+        : { boxes: kmFrom(Object.keys(boxesRes.boxes).sort().map(pk => [pk, boxesRes.boxes[pk]])) }),
     };
   }
-  return {
-    ok: true,
-    epoch,
-    suite,
-    group: { ...group, currentEpoch: epoch, epochs: { ...group.epochs, [String(epoch)]: entry } },
+  const holders = epochHolders(entry);
+  const epochs = { ...group.epochs };
+  if (input.prev !== undefined) {
+    // A newcomer under \`history: 'from-join'\` must not reach older epochs through the chain.
+    if (group.policy.history === 'from-join') {
+      const before = epochHolders(prevEntry);
+      for (const pk of holders) if (!before.has(pk)) return { ok: false, code: 'history_from_join', detail: pk };
+    }
+    entry = { ...entry, prev: { nonce: input.prev.nonce, ciphertext: input.prev.ciphertext } };
+    epochs[String(epoch - 1)] = pruneEpoch(prevEntry, holders);
+  }
+  epochs[String(epoch)] = entry;
+  return { ok: true, epoch, suite, group: { ...group, currentEpoch: epoch, epochs } };
+}
+
+const CHAIN_NONCE = /^[0-9a-f]{48}$/;
+const CHAIN_CIPHERTEXT = /^[0-9a-f]{98}$/;
+/** A \`chronolog-key-chain/v1\` link: exactly \`{ nonce, ciphertext }\` (24-byte salt, 49-byte AEAD of a 32-byte key). */
+function isChainLink(link) {
+  return Boolean(link) && typeof link === 'object' && !Array.isArray(link) && Object.keys(link).length === 2 &&
+    typeof link.nonce === 'string' && CHAIN_NONCE.test(link.nonce) &&
+    typeof link.ciphertext === 'string' && CHAIN_CIPHERTEXT.test(link.ciphertext);
+}
+
+/**
+ * The previous epoch after a linked rotation: its header (commitment, scope, suite, mailbox key,
+ * own chain link) plus the per-member material of only those holders that do NOT hold the new
+ * epoch (removed or concurrently-missed members keep what they already held; everyone else reaches
+ * this epoch through the new epoch's chain link). Old lockbox sets and trees are no longer named
+ * once nobody depends on them, so hosts may collect them.
+ */
+function pruneEpoch(entry, nextHolders) {
+  const residualBoxes = kmEntries(entry.boxes).filter(e => !nextHolders.has(e[0]));
+  const residualActive = Array.isArray(entry.activeMembers) ? entry.activeMembers.filter(pk => !nextHolders.has(pk)) : [];
+  const out = {
+    epoch: entry.epoch,
+    suite: entry.suite,
+    scopeLogId: entry.scopeLogId,
+    keyCommitment: entry.keyCommitment,
+    ...(entry.mailboxVerifyKey ? { mailboxVerifyKey: entry.mailboxVerifyKey } : {}),
+    ...(entry.prev ? { prev: entry.prev } : {}),
+    boxes: kmFrom(residualBoxes),
   };
+  if (residualActive.length > 0) {
+    out.activeMembers = residualActive;
+    if (entry.treeRef) { out.treeRef = entry.treeRef; out.leafCount = entry.leafCount; }
+    if (entry.boxesRef) out.boxesRef = entry.boxesRef;
+  }
+  return out;
 }
 
 /**
@@ -225,26 +345,45 @@ export function rotateGroup(group, input, options) {
  * administrator overwrite a box.
  */
 export function grantGroup(group, input, options) {
-  if (!HEX32.test(input.member || '') || !input.epochBoxes || typeof input.epochBoxes !== 'object' || Array.isArray(input.epochBoxes)) {
+  let epochBoxes = input.epochBoxes;
+  let stored = null;
+  if (input.epochBoxesRef !== undefined) {
+    // Boxes in a public-CAS grant node; the state keeps only \`{ ref }\` per (epoch, member), so
+    // admissions into a large group grow \`$keys\` by ~150 bytes per held epoch, not a box.
+    if (input.epochBoxes !== undefined || typeof input.epochBoxesRef !== 'string' || !CAS_REF.test(input.epochBoxesRef)) return { ok: false, code: 'grant_boxes_invalid' };
+    const node = readCasJson(input.epochBoxesRef);
+    if (!node || node.format !== LOCKBOX_GRANT_FORMAT || node.member !== input.member) return { ok: false, code: 'grant_boxes_invalid' };
+    epochBoxes = node.boxes;
+    stored = { ref: input.epochBoxesRef };
+  }
+  if (!HEX32.test(input.member || '') || !epochBoxes || typeof epochBoxes !== 'object' || Array.isArray(epochBoxes)) {
     return { ok: false, code: 'grant_boxes_invalid' };
   }
   const epochs = { ...group.epochs };
-  for (const [epKey, rawBox] of Object.entries(input.epochBoxes)) {
+  const skipped = [];
+  for (const [epKey, rawBox] of Object.entries(epochBoxes)) {
     const existing = epochs[epKey];
     if (!existing) return { ok: false, code: 'epoch_missing' };
-    if (isTreeSuite(existing.suite)) return { ok: false, code: 'tree_epoch_grant_invalid' };
-    if (kmGet(existing.boxes, input.member) !== undefined && options.allowReplace !== true) {
+    // The chain reaches older epochs from the current one, so only the current epoch takes boxes.
+    // A box for an older epoch (a grant authored before a concurrent rotation) is skipped, not an
+    // error, so the admission carrying it still applies; an administrator may still repair one.
+    if (existing.epoch !== group.currentEpoch && options.allowHistory !== true) { skipped.push(existing.epoch); continue; }
+    // A tree epoch takes write-once flat boxes too (a reader admitted after it, until the next
+    // tree rotation adds its leaf): the box seals the same epoch key under the same grant rules.
+    const holds = kmGet(existing.boxes, input.member) !== undefined ||
+      (Array.isArray(existing.activeMembers) && existing.activeMembers.includes(input.member));
+    if (holds && options.allowReplace !== true) {
       return { ok: false, code: 'box_already_exists' };
     }
     const res = validateBox(rawBox, group.policy.minSuite);
     if (!res.ok) return res;
     if (!recipientHoldsSuiteKey(options.memberRecord, res.suite)) return { ok: false, code: 'box_recipient_key_missing', detail: input.member };
-    epochs[epKey] = { ...existing, boxes: kmPut(existing.boxes, input.member, res.box) };
+    epochs[epKey] = { ...existing, boxes: kmPut(existing.boxes, input.member, stored || res.box) };
   }
-  return { ok: true, group: { ...group, epochs } };
+  return { ok: true, group: { ...group, epochs }, skipped };
 }
 
-/** Members holding an epoch (flat box recipients and tree leaves). */
+/** Members holding an epoch (flat box recipients, tree leaves, recipients of a CAS lockbox set). */
 export function epochHolders(entry) {
   const out = new Set();
   if (!entry) return out;
@@ -257,7 +396,7 @@ export function latestEpoch(group) {
   return group && group.currentEpoch >= 0 && group.epochs ? group.epochs[String(group.currentEpoch)] || null : null;
 }
 
-/** Epochs of \`group\` addressed to \`member\` (box and/or tree leaf). */
+/** Epochs of \`group\` addressed to \`member\` (box, tree leaf, or a box in the epoch's CAS lockbox set). */
 export function memberEpochs(group, member) {
   const out = {};
   for (const [ep, entry] of Object.entries(group.epochs || {})) {
@@ -272,6 +411,7 @@ export function memberEpochs(group, member) {
         keyCommitment: entry.keyCommitment,
         ...(hasBox ? { box } : {}),
         ...(entry.treeRef ? { treeRef: entry.treeRef } : {}),
+        ...(entry.boxesRef && inTree ? { boxesRef: entry.boxesRef } : {}),
       };
     }
   }
@@ -423,16 +563,23 @@ export const keyGroups = {
       if (!HEX32.test(input.member || '')) return { ok: false, code: 'grant_boxes_invalid' };
       const roster = rosterOf(ctx, [input.member]);
       if (!roster.isReader(input.member)) return { ok: false, code: 'member_not_authorized' };
-      if (!canGrantFor(ctx, roster, tx.author, input.member)) return { ok: false, code: 'grant_not_authorized' };
-      const granted = grantGroup(groupView(cur.groups[gid]), input, {
+      const view = groupView(cur.groups[gid]);
+      // A reader holding a non-default group's latest epoch may also grant it (it could share the key anyway).
+      const holderGrant = gid !== DEFAULT_GROUP && isReader(ctx, tx.author) && epochHolders(latestEpoch(view)).has(tx.author);
+      if (!holderGrant && !canGrantFor(ctx, roster, tx.author, input.member)) return { ok: false, code: 'grant_not_authorized' };
+      // Under \`history: 'from-join'\` a current-epoch box opens the whole chain below it, so only an
+      // administrator (trusted to know the member's join) or the member itself may grant one.
+      if (view.policy.history === 'from-join' && !isAdmin(ctx, tx.author) && tx.author !== input.member) return { ok: false, code: 'history_from_join' };
+      const granted = grantGroup(view, input, {
         memberRecord: roster.member(input.member),
         allowReplace: input.replace === true && isAdmin(ctx, tx.author),
+        allowHistory: isAdmin(ctx, tx.author),
       });
       if (!granted.ok) return granted;
       return {
         ok: true,
         state: { ...cur, groups: { ...cur.groups, [gid]: granted.group } },
-        events: [{ topic: '$keys.group_granted', payload: { group: gid, member: input.member } }],
+        events: [{ topic: '$keys.group_granted', payload: { group: gid, member: input.member, ...(granted.skipped.length > 0 ? { skipped: granted.skipped } : {}) } }],
       };
     }
 
@@ -493,6 +640,13 @@ export const keyGroups = {
       const gid = groupIdOf(input);
       return cur.groups[gid] ? groupView(cur.groups[gid]) : null;
     }
+    if (input.kind === 'currentEpoch') {
+      const gid = groupIdOf(input), g = cur.groups[gid] ? groupView(cur.groups[gid]) : null;
+      const epoch = g ? latestEpoch(g) : null;
+      return epoch ? {group:gid,epoch:g.currentEpoch,keyCommitment:epoch.keyCommitment,
+        mailboxVerifyKey:epoch.mailboxVerifyKey || null,scopeLogId:epoch.scopeLogId,
+        rotateOnRemove:g.policy.rotateOnRemove === true} : null;
+    }
     if (input.kind === 'groups') return Object.keys(cur.groups).sort();
     if (input.kind === 'needsRotation') {
       // Members still holding a group's latest epoch but no longer readers in $admission.
@@ -500,7 +654,15 @@ export const keyGroups = {
       const staleGroups = [];
       for (const gid of Object.keys(cur.groups).sort()) {
         let groupStale = false;
-        for (const pk of epochHolders(latestEpoch(groupView(cur.groups[gid])))) {
+        const epoch = latestEpoch(groupView(cur.groups[gid]));
+        const exposed = epoch && typeof ctx.keyExposures === 'function' ? ctx.keyExposures(gid,epoch.keyCommitment,epoch.mailboxVerifyKey) : [];
+        const recipients = new Set([...epochHolders(epoch), ...exposed.map(r => r.publicKey)]);
+        const roster = rosterOf(ctx,[...recipients]);
+        for (const r of exposed) {
+          const member = roster.member(r.publicKey);
+          if (member && ((r.wrapKey && member.wrapKey !== r.wrapKey) || (r.pqWrapKey && member.pqWrapKey !== r.pqWrapKey))) { stale.add(r.publicKey); groupStale = true; }
+        }
+        for (const pk of recipients) {
           if (!isReader(ctx, pk)) { stale.add(pk); groupStale = true; }
         }
         if (groupStale) staleGroups.push(gid);
@@ -574,7 +736,9 @@ export const privateGroups = {
       if (groups[gid]) return { ok: false, code: 'group_exists' };
       const admins = sortedKeys([tx.author, ...(Array.isArray(input.admins) ? input.admins : [])]);
       const members = sortedKeys([...admins, ...(Array.isArray(input.members) ? input.members : [])]);
-      const base = { ...emptyGroup({ ...DEFAULT_POLICY, minSuite }, 'flat'), admins, members };
+      if (input.history !== undefined && input.history !== 'visible' && input.history !== 'from-join') return { ok: false, code: 'invalid_keys_policy' };
+      const policy = { ...DEFAULT_POLICY, minSuite, ...(input.history === 'from-join' ? { history: 'from-join' } : {}) };
+      const base = { ...emptyGroup(policy, 'flat'), admins, members };
       const rotated = rotateGroup(base, { ...input, epoch: 0 }, { scopeLogId: epochScope(tx), recipient: memberRecipient(new Set(members), logMembers(ctx, boxKeys(input))) });
       if (!rotated.ok) return rotated;
       return done(rotated.group, { topic: 'groups.created', payload: { group: gid, members: members.length } });
@@ -591,8 +755,10 @@ export const privateGroups = {
       if (!isGroupAdmin) return { ok: false, code: 'group_admin_required' };
       if (!HEX32.test(input.member || '')) return { ok: false, code: 'invalid_member' };
       let next = { ...group, members: sortedKeys([...members, input.member]), admins: input.admin === true ? sortedKeys([...admins, input.member]) : admins };
-      if (input.epochBoxes !== undefined) {
-        const granted = grantGroup(next, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: false });
+      if (input.epochBoxes !== undefined && Object.keys(input.epochBoxes || {}).length > 0) {
+        // Under 'from-join' a newcomer is keyed by a fresh unlinked epoch, never by a current box.
+        if (group.policy.history === 'from-join' && !members.includes(input.member)) return { ok: false, code: 'history_from_join' };
+        const granted = grantGroup(next, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: false, allowHistory: true });
         if (!granted.ok) return granted;
         next = granted.group;
       }
@@ -604,7 +770,7 @@ export const privateGroups = {
     if (input.action === 'grantGroupBoxes') {
       if (!isGroupAdmin && !(members.includes(tx.author) && tx.author === input.member)) return { ok: false, code: 'group_admin_required' };
       if (!members.includes(input.member)) return { ok: false, code: 'member_not_in_group' };
-      const granted = grantGroup(group, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: isGroupAdmin && input.replace === true });
+      const granted = grantGroup(group, input, { memberRecord: logMembers(ctx, [input.member]).get(input.member), allowReplace: isGroupAdmin && input.replace === true, allowHistory: isGroupAdmin });
       if (!granted.ok) return granted;
       return done(granted.group, { topic: 'groups.boxes_granted', payload: { group: gid, member: input.member } });
     }
@@ -641,6 +807,80 @@ export const privateGroups = {
     if (input.kind === 'canAccess' && typeof input.actor === 'string') return Boolean(g && Array.isArray(g.members) && g.members.includes(input.actor));
     if (input.kind === 'isAdmin' && typeof input.actor === 'string') return Boolean(g && Array.isArray(g.admins) && g.admins.includes(input.actor));
     return { groups };
+  },
+};
+
+// ---------------------------------------------------------------------------------------------
+// Member policy of one envelope group (\`g.<id>.members\`, inside the group's own partition).
+// ---------------------------------------------------------------------------------------------
+
+const MEMBER_SELECTOR = /^(?:owner|agents|role:(?:admin|writer|reader)|account:[A-Za-z0-9._:@+-]{1,128}|pk:[0-9a-f]{64})$/;
+const MAX_POLICY_SELECTORS = 256;
+
+/** A normalized policy \`{ label?, members, agents? }\` (selectors sorted, deduplicated), or null when invalid. */
+export function normalizeMemberPolicy(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.label !== undefined && (typeof raw.label !== 'string' || raw.label.length < 1 || raw.label.length > 64)) return null;
+  if (!Array.isArray(raw.members) || raw.members.length > MAX_POLICY_SELECTORS) return null;
+  for (const m of raw.members) if (typeof m !== 'string' || !MEMBER_SELECTOR.test(m)) return null;
+  if (raw.agents !== undefined && typeof raw.agents !== 'boolean') return null;
+  const members = Array.from(new Set(raw.members)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return { ...(raw.label === undefined ? {} : { label: raw.label }), members, ...(raw.agents === false ? { agents: false } : {}) };
+}
+
+/**
+ * Who a key group is meant for, kept encrypted under the group itself so only its members read
+ * it (the label and the selectors never reach the public log). Selectors: \`owner\` (the owner
+ * accounts), \`role:admin|writer|reader\` (members holding at least that role), \`account:<id>\`,
+ * \`agents\` (agent members) and \`pk:<hex>\`; \`agents: false\` keeps every agent out except by
+ * \`pk:\`. Peer-session \`group-policy.ts\` resolves them.
+ * Administrators write it (\`setPolicy\`, last writer wins in canonical
+ * order); admitting members evaluate it to grant the group's key (\`session.admitMember\`).
+ */
+export const memberPolicy = {
+  reduce(state, tx, ctx) {
+    if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
+    const input = tx.payload;
+    if (!input || typeof input !== 'object' || input.action !== 'setPolicy') return { ok: false, code: 'unknown_action' };
+    const policy = normalizeMemberPolicy(input.policy);
+    if (!policy) return { ok: false, code: 'member_policy_invalid' };
+    const revision = (state && Number.isSafeInteger(state.revision) ? state.revision : -1) + 1;
+    return { ok: true, state: { ...policy, revision }, events: [{ topic: 'groups.policy_set', payload: { revision } }] };
+  },
+  query(state) {
+    return state && typeof state === 'object' ? state : null;
+  },
+};
+
+/**
+ * Pending key-group work for members who hold (or are meant to hold) a group, written by an
+ * administrator that must not learn the group's key (a page agent excluded from it): each request
+ * is a \`chronolog-sealed/v1\` box addressed to the devices that can act on it (\`put\`), removed once
+ * done (\`resolve\`). Bound to an encrypted default-group topic; ids are opaque 64-hex.
+ */
+export const groupRequests = {
+  reduce(state, tx, ctx) {
+    if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
+    const input = tx.payload;
+    const requests = state && typeof state === 'object' && state.requests && typeof state.requests === 'object' ? { ...state.requests } : {};
+    if (!input || typeof input !== 'object' || !HEX32.test(input.id || '')) return { ok: false, code: 'invalid_input' };
+    if (input.action === 'put') {
+      const box = input.box;
+      if (!box || typeof box !== 'object' || Array.isArray(box) || box.format !== 'chronolog-sealed/v1' || !box.boxes || typeof box.boxes !== 'object') {
+        return { ok: false, code: 'request_box_invalid' };
+      }
+      requests[input.id] = { box, author: tx.author, atMs: Number(tx.authorTimestampMs) };
+      return { ok: true, state: { requests }, events: [{ topic: 'groups.request_put', payload: { id: input.id } }] };
+    }
+    if (input.action === 'resolve') {
+      if (!requests[input.id]) return { ok: true, state: { requests }, events: [] };
+      delete requests[input.id];
+      return { ok: true, state: { requests }, events: [{ topic: 'groups.request_resolved', payload: { id: input.id } }] };
+    }
+    return { ok: false, code: 'unknown_action' };
+  },
+  query(state) {
+    return state && typeof state === 'object' && state.requests && typeof state.requests === 'object' ? state.requests : {};
   },
 };
 `.trimStart()

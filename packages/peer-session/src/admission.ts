@@ -4,6 +4,7 @@
  * `session.admission.*` API (status, policies, checkpoints, evidence, checkpoint bootstrap) and
  * the `$seals` readers.
  */
+import { bytesToHex } from '@chronolog/canonical'
 import { privateSealsTopic, isControlTopic, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
 import {
   check,
@@ -12,6 +13,7 @@ import {
   decodeRecord,
   encodeRecord,
   signAdmissionCheckpoint,
+  hasCheckpointCoverage,
   type AdmissionCheckpointPayload,
   type AdmissionDecision,
   type AdmissionEquivocation,
@@ -19,10 +21,9 @@ import {
   type PinnedFrontier,
   type SigningIdentity,
 } from '@chronolog/authority'
-import type { KernelOperationInput, ReplayCheckpointBase, ReplayCheckpointCompiler, TopicKernel } from '@chronolog/materializer'
+import { putCoverage, readCheckpointCoverage, readReplayCheckpoint, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type ReplayStateBase, type TopicKernel } from '@chronolog/materializer'
 import { compareInputs, inputOrder } from './session-model.js'
 import type { BytesStore } from '@chronolog/records'
-import { DEFAULT_KEY_GROUP } from './key-store.js'
 import { opFields } from './key-groups.js'
 import type { ApplicationOperation, ApplicationSubmission } from './operation.js'
 import type {
@@ -62,6 +63,7 @@ const EMPTY_DECISION: AdmissionDecision = {
   latestCheckpoint: null,
   verifiedEvidence: [],
   equivocations: [],
+  supersededEvidence: [],
 }
 
 /** Normalized `$admission.schedule` of a kernel (an implicit open policy when none is set). */
@@ -140,8 +142,10 @@ export class AdmissionRosterView {
 
   constructor(privateLog: boolean) { this.#privateLog = privateLog }
 
+  clear(): void { this.#roster = null; this.#hash = '' }
+
   async refresh(kernel: TopicKernel): Promise<void> {
-    const hash = `${kernel.topicHash('$admission') ?? ''}:${kernel.topicHash('$reducers') ?? ''}`
+    const hash = `${kernel.topicHash('$admission') ?? ''}:${kernel.topicHash('$reducers') ?? ''}:${kernel.observationContext?.digest ?? ''}`
     if (this.#roster !== null && hash === this.#hash) return
     this.#roster = await evaluateRoster(kernel)
     this.#hash = hash
@@ -259,35 +263,40 @@ export async function submitSeals(deps: {
   readonly paths?: readonly { readonly topic: string; readonly path: string; readonly mode?: 'frozen' | 'append-only'; readonly allowMutableReducer?: boolean }[]
 } & OpOptions): Promise<ApplicationOperation> {
   const at = options.authorTimestampMs === undefined ? {} : { authorTimestampMs: options.authorTimestampMs }
+  const publicBoundTopics = (deps.kernel.topic('$reducers') as { readonly topics?: Record<string, unknown> } | null)?.topics ?? {}
   const publicPaths = (options.paths ?? []).filter(p => !deps.privateLog || isControlTopic(p.topic))
   const privatePaths = (options.paths ?? []).filter(p => deps.privateLog && !isControlTopic(p.topic))
-  const reducers = [...new Set([...(options.reducers ?? []), ...privatePaths.filter(p => p.allowMutableReducer !== true).map(p => p.topic)])]
-  const byGroup = new Map<string, typeof privatePaths[number][]>()
+  const allReducers = [...new Set([...(options.reducers ?? []), ...privatePaths.filter(p => p.allowMutableReducer !== true).map(p => p.topic)])]
+  const publicReducers: string[] = []
+  const privateReducersByGroup = new Map<string, string[]>()
+  for (const topic of allReducers) {
+    // On private logs, a topic bound privately (not in public `$reducers.topics`) seals its reducer
+    // inside `chronolog.seals.<group>` so its name never leaks into public `$seals`.
+    if (deps.privateLog && !isControlTopic(topic) && !Object.hasOwn(publicBoundTopics, topic)) {
+      const group = deps.topicGroup(topic)
+      privateReducersByGroup.set(group, [...(privateReducersByGroup.get(group) ?? []), topic])
+    } else {
+      publicReducers.push(topic)
+    }
+  }
+  const pathsByGroup = new Map<string, typeof privatePaths[number][]>()
   for (const p of privatePaths) {
     const group = deps.topicGroup(p.topic)
-    byGroup.set(group, [...(byGroup.get(group) ?? []), p])
+    pathsByGroup.set(group, [...(pathsByGroup.get(group) ?? []), p])
   }
+  const allPrivateGroups = [...new Set([...pathsByGroup.keys(), ...privateReducersByGroup.keys()])].sort()
   const publicUpdates: TopicUpdate[] = []
   // An empty request still goes to `$seals`, whose reducer rejects it (`invalid_seal`).
-  if (reducers.length > 0 || publicPaths.length > 0 || byGroup.size === 0) {
+  if (publicReducers.length > 0 || publicPaths.length > 0 || allPrivateGroups.length === 0) {
     publicUpdates.push({
       topic: '$seals',
       input: {
         action: 'seal',
-        ...(reducers.length === 0 ? {} : { reducers }),
+        ...(publicReducers.length === 0 ? {} : { reducers: publicReducers }),
         ...(publicPaths.length === 0 ? {} : { paths: publicPaths as unknown as JsonValue }),
       },
     })
   }
-  const bound = (deps.kernel.topic('$reducers') as { readonly topics?: Record<string, unknown> } | null)?.topics ?? {}
-  const bindings: Record<string, JsonValue> = {}
-  for (const group of byGroup.keys()) {
-    const topic = privateSealsTopic(group)
-    if (!Object.hasOwn(bound, topic)) {
-      bindings[topic] = { module: 'chronolog/seals', export: 'privateSeals', ...(group === DEFAULT_KEY_GROUP ? {} : { group }) }
-    }
-  }
-  if (Object.keys(bindings).length > 0) publicUpdates.push({ topic: '$reducers', input: { topics: bindings } })
   let last: ApplicationOperation | null = null
   if (publicUpdates.length > 0) {
     last = await deps.submit({
@@ -297,16 +306,22 @@ export async function submitSeals(deps: {
       ...at,
       updates: publicUpdates,
     })
-    if (byGroup.size > 0) check((await last.materialized()).outcome === 'accepted', 'SEAL_REDUCER_PIN_REJECTED')
+    if (allPrivateGroups.length > 0) check((await last.materialized()).outcome === 'accepted', 'SEAL_REDUCER_PIN_REJECTED')
   }
-  for (const [group, paths] of [...byGroup].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+  for (const group of allPrivateGroups) {
+    const paths = pathsByGroup.get(group) ?? []
+    const reducers = privateReducersByGroup.get(group) ?? []
     last = await deps.submit({
       awaitMaterialized: true,
       ...(options.operationId === undefined ? {} : { operationId: `${options.operationId}:${group}` }),
       ...at,
       updates: [{
         topic: privateSealsTopic(group),
-        input: { action: 'seal', paths: paths.map(p => ({ topic: p.topic, path: p.path, ...(p.mode === undefined ? {} : { mode: p.mode }) })) as unknown as JsonValue },
+        input: {
+          action: 'seal',
+          ...(reducers.length === 0 ? {} : { reducers }),
+          ...(paths.length === 0 ? {} : { paths: paths.map(p => ({ topic: p.topic, path: p.path, ...(p.mode === undefined ? {} : { mode: p.mode }) })) as unknown as JsonValue }),
+        },
       }],
     })
   }
@@ -325,6 +340,9 @@ export interface SessionAdmissionOptions {
   readonly replayCheckpoint: ReplayCheckpointCompiler
   /** Exact history retained by an adopted checkpoint, including after fact compaction. */
   readonly replayBase: () => ReplayCheckpointBase | null
+  readonly replayStateBase: () => ReplayStateBase | null | Promise<ReplayStateBase | null>
+  /** True while the session rests on an unaudited provisional or administrator-trusted snapshot. */
+  readonly hasUnauditedSnapshot?: () => boolean
   /** Every held op as kernel input (public plus decrypted). */
   readonly inputs: () => ReadonlyMap<string, KernelOperationInput>
   readonly retained: (opId: string) => boolean
@@ -350,6 +368,39 @@ export class SessionAdmission {
   get decision(): AdmissionDecision { return this.#decision }
   set decision(next: AdmissionDecision) { this.#decision = next }
   get pinnedFrontier(): PinnedFrontier | null { return this.#pinnedFrontier }
+
+  /**
+   * Store a verified checkpoint's evidence chain (oldest first, the target checkpoint last) and pin
+   * the target's frontier, unless a later frontier is already pinned: the admission state a
+   * replica booted from that checkpoint needs instead of the history before it.
+   */
+  async adoptEvidenceChain(chain: readonly AdmissionEvidence[]): Promise<void> {
+    const target = chain.at(-1)
+    if (target === undefined) return
+    for (const ev of chain.slice(0, -1)) await this.#o.addEvidence(ev)
+    const payload = target.payload
+    // The bundle carried the coverage subgraph; a replica that cannot read it keeps the evidence unpinned.
+    const includedOpIds = hasCheckpointCoverage(payload) && payload.logId === this.#o.logId &&
+        typeof payload.stateRoot === 'string' && typeof payload.historyDigest === 'string'
+      ? await readCheckpointCoverage(this.#o.kernel().cas, payload, this.#o.logId).catch(() => null)
+      : null
+    if (!hasCheckpointCoverage(payload) || includedOpIds === null) {
+      await this.#o.addEvidence(target)
+      return
+    }
+    const frontier: PinnedFrontier = {
+      closedThroughMs: typeof payload.closedThroughMs === 'bigint' ? payload.closedThroughMs : BigInt(Number(payload.closedThroughMs)),
+      stateRoot: payload.stateRoot,
+      historyDigest: payload.historyDigest,
+      includedOpIds,
+    }
+    if (this.#pinnedFrontier !== null && this.#pinnedFrontier.closedThroughMs >= frontier.closedThroughMs) {
+      await this.#o.addEvidence(target)
+      return
+    }
+    this.#pinnedFrontier = frontier
+    await this.#o.addEvidence(target, [{ key: `${this.#o.prefix}/pinned-frontier`, value: encodeRecord(frontier) }])
+  }
 
   /** Load a persisted `pinned-frontier` entry; true when it was one. */
   hydrate(rest: string, value: Uint8Array): boolean {
@@ -495,27 +546,73 @@ export class SessionAdmission {
       // Admission evidence is blind-readable. Its checkpoint is the public control partition;
       // full private state checkpoints are separate private CAS computations, never public evidence.
       const included = this.#admittedThrough(options.throughMs).filter(i => !privateLog || i.core.visibility === 'public')
+      const kernel = this.#o.kernel()
       const base = this.#o.replayBase()
-      // A new signature must not turn a revocable administrator-trust shortcut into an
-      // independently admitted computation. A state audit permits fresh local compilation.
-      check(base?.verification !== 'administrator-trusted', 'CHECKPOINT_BASE_AUDIT_REQUIRED')
-      const checkpoint = await this.#o.replayCheckpoint({
-        inputs: included, scope: privateLog ? 'control' : 'state',
-        evidence: this.#decision.verifiedEvidence, pinnedFrontier: this.#pinnedFrontier,
-        throughMs: options.throughMs,
-        ...(base === null ? {} : { base }),
-      })
+      // A new signature must not turn a revocable administrator-trust shortcut (or provisional
+      // snapshot) into an independently admitted computation.
+      check(!this.#o.hasUnauditedSnapshot?.() && base?.verification !== 'administrator-trusted', 'CHECKPOINT_BASE_AUDIT_REQUIRED')
+      const prior = this.#decision.closedThroughMs
+      const advancing = prior !== null && options.throughMs >= prior
+      const previous = this.#decision.latestCheckpoint?.payload as Partial<AdmissionCheckpointPayload> | undefined
+      let stateBase = base === null ? await this.#o.replayStateBase() : null
+      // Each frontier closes from the previously admitted state plus the suffix: replay is bounded
+      // per step, not by the whole history, and works after the covered bodies are evicted.
+      if (advancing && previous?.derivation !== undefined) {
+        const adopted = await kernel.adoptedFrontierCache()
+        const cache = adopted !== null && adopted.stateRoot === previous.stateRoot && adopted.historyDigest === previous.historyDigest
+          ? adopted
+          : await readReplayCheckpoint(kernel.cas, previous.derivation.outputRef, 'public').catch((error: unknown) => {
+            // Without the admitted output, only a history base that still holds every covered body can close.
+            const held = this.#o.inputs()
+            if (base === null || [...this.#decision.includedOpIds].some(id => !held.has(id))) throw error
+            return null
+          })
+        if (cache !== null && cache.logId === this.#o.logId && cache.blindHostMode === privateLog &&
+            cache.stateRoot === previous.stateRoot && cache.historyDigest === previous.historyDigest &&
+            computeIncludedSetDigest(cache.frontierOpIds) === previous.includedSetDigest) {
+          stateBase = { cache, verification: 'admitted' }
+        }
+      }
+      if (stateBase !== null) {
+        check(stateBase.verification !== 'administrator-trusted', 'CHECKPOINT_BASE_AUDIT_REQUIRED')
+        check(stateBase.cache.frontierMaxTimestampMs <= options.throughMs && stateBase.cache.frontierOpIds.every(id =>
+          this.#decision.includedOpIds.has(id) && !this.#decision.excludedOpIds.has(id)), 'CHECKPOINT_BASE_NOT_FINALIZED')
+      }
+      const checkpoint = await (async () => {
+        const req = {
+          inputs: included, scope: privateLog ? 'control' : 'state',
+          evidence: this.#decision.verifiedEvidence, pinnedFrontier: this.#pinnedFrontier,
+          throughMs: options.throughMs,
+        } as const
+        if (stateBase === null) return this.#o.replayCheckpoint({ ...req, ...(base === null ? {} : { base }) })
+        try {
+          return await this.#o.replayCheckpoint({ ...req, stateBase })
+        } catch (error) {
+          // A concurrent or equivocating checkpoint at the same frontier can admit an op at or
+          // before `stateBase.cache.frontierMaxTimestampMs`. Fall back to full replay (or history
+          // base) when every covered op is still held locally, instead of bricking checkpointing.
+          const includedIds = new Set(included.map(i => bytesToHex(i.opId)))
+          const rewind = error instanceof Error &&
+            ['KERNEL_FRONTIER_REWIND', 'REPLAY_BASE_ADMISSION_CHANGED', 'REPLAY_BASE_THROUGH_REWIND'].includes(error.message)
+          if (!rewind || !stateBase.cache.frontierOpIds.every(id => includedIds.has(id))) throw error
+          return this.#o.replayCheckpoint({ ...req, ...(base === null ? {} : { base }) })
+        }
+      })()
       const snapshot: CheckpointBootstrapSnapshot = { ...checkpoint.snapshot, derivation: checkpoint.derivation }
-      const inclusions = checkpoint.inclusions
+      const { opIds } = checkpoint
+      if (advancing) {
+        const covered = new Set(opIds)
+        check([...this.#decision.includedOpIds].every(id => covered.has(id)), 'CHECKPOINT_HISTORY_INCOMPLETE')
+      }
       const payload: AdmissionCheckpointPayload = {
         logId: this.#o.logId,
         scopeId: options.scopeId ?? active.scopeId,
         closedThroughMs: options.throughMs,
-        includedSetDigest: computeIncludedSetDigest(inclusions.map(i => i.opId)),
+        includedSetDigest: computeIncludedSetDigest(opIds),
         historyDigest: snapshot.historyDigest,
         stateRoot: snapshot.stateRoot,
         derivation: checkpoint.derivation,
-        inclusions,
+        coverageRef: await putCoverage(kernel.cas, opIds, 'public'),
       }
       const data: JsonValue = options.data === undefined
         ? { signatures: [await signAdmissionCheckpoint(payload, this.#o.identity)] }
@@ -536,7 +633,7 @@ export class SessionAdmission {
      */
     bootstrapFromCheckpoint: (evidence: AdmissionEvidence, snapshot: CheckpointBootstrapSnapshot): Promise<void> => this.#o.serial(async () => {
       const payload = evidence.payload as AdmissionCheckpointPayload
-      check(payload !== null && typeof payload === 'object' && payload.logId === this.#o.logId, 'CHECKPOINT_CHAIN_MISMATCH')
+      check(hasCheckpointCoverage(payload) && payload.logId === this.#o.logId, 'CHECKPOINT_CHAIN_MISMATCH')
       check(payload.stateRoot === snapshot.stateRoot && payload.historyDigest === snapshot.historyDigest, 'CHECKPOINT_SNAPSHOT_MISMATCH')
       check(payload.derivation?.drvRef === snapshot.derivation.drvRef && payload.derivation.outputRef === snapshot.derivation.outputRef && payload.derivation.runtime === snapshot.derivation.runtime, 'CHECKPOINT_DERIVATION_MISMATCH')
       // A control frontier cannot replace private application state or close unseen private
@@ -546,7 +643,7 @@ export class SessionAdmission {
         closedThroughMs: typeof payload.closedThroughMs === 'bigint' ? payload.closedThroughMs : BigInt(Number(payload.closedThroughMs)),
         stateRoot: payload.stateRoot,
         historyDigest: payload.historyDigest,
-        includedOpIds: payload.inclusions.map(i => i.opId).sort(),
+        includedOpIds: await readCheckpointCoverage(this.#o.kernel().cas, payload, this.#o.logId),
       }
       await this.#o.adoptCheckpoint(snapshot, frontier)
       this.#pinnedFrontier = frontier
@@ -569,6 +666,7 @@ export function memberUpdate(options: {
   readonly writer?: boolean
   readonly administrator?: boolean
   readonly publisher?: boolean
+  readonly observation?: MemberRecord['observation']
   readonly attestation?: { readonly payload: JsonValue; readonly signature: string }
 }): TopicUpdate {
   const member: Record<string, JsonValue> = {
@@ -579,6 +677,7 @@ export function memberUpdate(options: {
     ...(options.subject ? { subject: options.subject } : {}),
     ...(options.scopes && options.scopes.length > 0 ? { scopes: [...options.scopes] } : {}),
     ...(options.expiresAtMs !== undefined ? { expiresAtMs: options.expiresAtMs } : {}),
+    ...(options.observation === undefined ? {} : { observation: options.observation }),
     reader: options.reader ?? true,
     writer: options.writer ?? true,
     administrator: options.administrator ?? false,

@@ -25,13 +25,6 @@ export class FuelExhaustedError extends Error {
  * the thrown error cannot continue: the invocation still ends as `vm:fuel_exhausted`.
  */
 export class FuelMeter {
-  /**
-   * Optimistic native calls (`native-jets.ts`): the sum of their `upper - lower` fuel bounds. The
-   * invocation's actual VM fuel lies in [used, used + slack].
-   */
-  slack = 0
-  /** A native jet ran under this meter (its result is accepted, exhausted or re-run by the sandbox). */
-  native = false
   #remaining: number
   #exhausted = false
   #stuck = false
@@ -54,7 +47,7 @@ export class FuelMeter {
   get stuck(): boolean { return this.#stuck }
   /** Wall-clock deadline of the local watchdog (Infinity when there is none). */
   get deadlineMs(): number { return this.#deadlineMs }
-  /** Latch the watchdog's stop (a native jet's own watchdog check fired). */
+  /** Latch the watchdog's stop when a local wall-clock watchdog check fires. */
   trip(): void { this.#stuck = true; this.#exhausted = true }
   /** Debit `units`; throws `FuelExhaustedError` (and latches exhaustion) when over budget. */
   charge(units: number): void {
@@ -539,7 +532,16 @@ export interface InstrumentedWasm {
  * NaN canonicalization (see the profile description above). Pure function of `bytes`; throws
  * `WasmModuleRejectedError` for anything outside the profile.
  */
-export function instrumentWasmModule(bytes: Uint8Array): InstrumentedWasm {
+export interface InstrumentWasmOptions {
+  /** Allow `wasi_snapshot_preview1` function imports (for `wasi-cas-v1` derivations). */
+  readonly allowWasiImports?: boolean
+  /** Require an explicit memory maximum in the WASM memory section (default: true). */
+  readonly requireMemoryMax?: boolean
+}
+
+export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}): InstrumentedWasm {
+  const allowWasiImports = options.allowWasiImports === true
+  const requireMemoryMax = options.requireMemoryMax !== false
   if (bytes.byteLength < 8 || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
     throw new WasmModuleRejectedError('bad_magic')
   }
@@ -589,7 +591,9 @@ export function instrumentWasmModule(bytes: Uint8Array): InstrumentedWasm {
         const mod = s.name()
         const field = s.name()
         const kind = s.byte()
-        if (mod !== ALLOWED_IMPORT_MODULE || kind !== 0x00 || !ALLOWED_CHRONOLOG_IMPORTS.has(field)) {
+        const allowedChronolog = mod === ALLOWED_IMPORT_MODULE && kind === 0x00 && ALLOWED_CHRONOLOG_IMPORTS.has(field)
+        const allowedWasi = allowWasiImports && mod === 'wasi_snapshot_preview1' && kind === 0x00
+        if (!allowedChronolog && !allowedWasi) {
           throw new WasmModuleRejectedError(`import_forbidden:${mod}.${field}`)
         }
         funcTypes.push(s.u32())
@@ -610,8 +614,12 @@ export function instrumentWasmModule(bytes: Uint8Array): InstrumentedWasm {
       if (memories > 1) throw new WasmModuleRejectedError('multi_memory')
       for (let i = 0; i < n; i++) {
         const lim = readLimits(s, 'memory')
-        if (lim.max === null) throw new WasmModuleRejectedError('memory_max_required')
-        memoryMaxBytes = lim.max * 65_536
+        if (lim.max === null) {
+          if (requireMemoryMax) throw new WasmModuleRejectedError('memory_max_required')
+          memoryMaxBytes = lim.min * 65_536
+        } else {
+          memoryMaxBytes = lim.max * 65_536
+        }
       }
     } else if (id === 6) {
       const n = s.u32()

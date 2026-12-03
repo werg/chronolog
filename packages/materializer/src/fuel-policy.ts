@@ -1,4 +1,5 @@
 import type { FuelPolicy, ReducersConfig, TopicBinding } from '@chronolog/protocol'
+import { CONTROL_INHERITED_MAX_FUEL, isControlTopic } from '@chronolog/protocol'
 import { STANDARD_MODULE_IMPORTS } from './std-modules.js'
 import { STD_MODULE_HASH_HISTORY } from './std/hash-history.js'
 
@@ -10,10 +11,11 @@ import { STD_MODULE_HASH_HISTORY } from './std/hash-history.js'
  * calls (whatever their own bindings say), host bridges, SQLite and WASM all charge the same meter.
  * There is no per-call or per-query cap.
  *
- * - `'inherit'` (or no `fuel`): metered at genesis `limits.maxFuel`.
+ * - `'inherit'` (or no `fuel`): metered at genesis `limits.maxFuel`; on a control topic (`$*`), at
+ *   `min(limits.maxFuel, CONTROL_INHERITED_MAX_FUEL)`.
  * - `{ mode: 'metered', max }`: metered at `max`.
  * - `{ mode: 'unmetered' }`: unmetered, when the binding's resolved module hash is a standard
- *   module or listed on `$reducers.unmetered`; otherwise metered at genesis `limits.maxFuel`.
+ *   module or listed on `$reducers.unmetered`; otherwise metered as `'inherit'`.
  *
  * The policy is part of `$reducers` state, so it changes at its canonical log position, like a
  * reducer upgrade, and `$seals` can freeze it (`paths: { $reducers: { unmetered: 'frozen' } }`).
@@ -50,9 +52,10 @@ export function mayRunUnmetered(config: ReducersConfig, ref: string): boolean {
 }
 
 /** The budget an invocation of `binding` runs under (see the module comment). */
-export function resolveFuel(config: ReducersConfig, binding: TopicBinding, genesisMaxFuel: number): ResolvedFuel {
+export function resolveFuel(config: ReducersConfig, binding: TopicBinding, genesisMaxFuel: number, topic: string): ResolvedFuel {
   const policy: FuelPolicy = binding.fuel ?? 'inherit'
-  if (policy === 'inherit') return { mode: 'metered', max: genesisMaxFuel }
+  const inherited: ResolvedFuel = { mode: 'metered', max: isControlTopic(topic) ? Math.min(genesisMaxFuel, CONTROL_INHERITED_MAX_FUEL) : genesisMaxFuel }
+  if (policy === 'inherit') return inherited
   if (policy.mode === 'metered') return { mode: 'metered', max: policy.max }
-  return mayRunUnmetered(config, resolvedModuleRef(config, binding)) ? { mode: 'unmetered' } : { mode: 'metered', max: genesisMaxFuel }
+  return mayRunUnmetered(config, resolvedModuleRef(config, binding)) ? { mode: 'unmetered' } : inherited
 }

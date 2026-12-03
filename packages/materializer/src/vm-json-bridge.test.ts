@@ -232,7 +232,7 @@ describe('JSON views across the QuickJS boundary', () => {
     expect(await fuelOf(new QuickJsSandbox(), input({ state: shared, payload: { key } }))).toBe(await fuelOf(new QuickJsSandbox(), input({ state: copied, payload: { key } })))
   })
 
-  it('report invalid outputs exactly as before, counting shared subtrees toward the limits', async () => {
+  it('report invalid outputs exactly as before, counting shared subtrees toward the limits', { timeout: 120_000 }, async () => {
     const input = await setup(REDUCER)
     const sandbox = new QuickJsSandbox()
     const run = (payload: JsonValue, state: JsonValue = bigState(4)) => sandbox.invoke(input({ state, payload }))
@@ -241,10 +241,11 @@ describe('JSON views across the QuickJS boundary', () => {
     expect(await run({ kind: 'class' })).toMatchObject({ ok: false, code: 'vm:invalid_output', detail: expect.stringContaining('Non-plain object') })
     expect(await run({ kind: 'deep' })).toMatchObject({ ok: false, code: 'vm:invalid_output' })
     expect(await run({ kind: 'undef' })).toMatchObject({ ok: false, code: 'vm:invalid_output' })
-    // 1,300 members x 7 values: one copy fits the 16,384-value output limit, two references do not.
-    const large = bigState(1_300)
-    expect((await run({ kind: 'same' }, large)).ok).toBe(true)
-    expect(await run({ kind: 'twice' }, large)).toMatchObject({ ok: false, code: 'vm:invalid_output', detail: 'Value exceeds depth/node limits' })
+    // 80,000 members x 7 values: one copy fits the 1,000,000-value output limit, two references do not.
+    const large = bigState(80_000)
+    const runLarge = (payload: JsonValue) => sandbox.invoke(input({ state: large, payload, maxMemoryBytes: 256 * 1024 * 1024 }))
+    expect((await runLarge({ kind: 'same' })).ok).toBe(true)
+    expect(await runLarge({ kind: 'twice' })).toMatchObject({ ok: false, code: 'vm:invalid_output', detail: 'Value exceeds depth/node limits' })
   })
 
   it('meter materialized bytes deterministically and end a starved call as vm:fuel_exhausted', async () => {

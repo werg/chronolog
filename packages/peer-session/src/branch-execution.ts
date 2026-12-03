@@ -1,9 +1,21 @@
 import { assertValidReducersConfig, isControlTopic, type ExecutionState, type JsonValue } from '@chronolog/protocol'
 import {
-  compareExecutionStamps, executionHandle, parseExecutionReceipt, EXECUTION_MAP_NAMES, putExecutionPartition,
-  readExecutionMap, readExecutionPartitionSync, type ExecutionEffect, type ExecutionPartition, type ExecutionStamp,
+  compareExecutionStamps,
+  executionHandle,
+  hydrateExecutionRead,
+  putExecutionHandlesMap,
+  putExecutionOpsMap,
+  putExecutionPartition,
+  readAllExecutionHandles,
+  readAllExecutionOps,
+  readExecutionPartitionSync,
+  type ExecutionEffect,
+  type ExecutionPartitionDescriptor,
+  type ExecutionStamp,
+  type HandleExecutionEntry,
+  type OpExecutionEntry,
 } from '@chronolog/materializer'
-import { parseCasRef, putSharedMap, readSharedMap, type CasPartition, type ContentAddressedStore, type SharedJsonValue, type SharedValueInput } from '@chronolog/records'
+import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 
 interface ProjectionOptions {
   readonly source: ExecutionState
@@ -18,19 +30,32 @@ interface ProjectionOptions {
   readonly guards: 'project' | 'reset'
 }
 
-function effectOf(value: unknown): ExecutionEffect {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('EXECUTION_STATE_INVALID')
-  const effect = value as Record<string, unknown>
-  if ((effect.kind !== 'operation' && effect.kind !== 'history') || !Array.isArray(effect.topics) || effect.topics.some(topic => typeof topic !== 'string')) throw new Error('EXECUTION_STATE_INVALID')
-  return { kind: effect.kind, topics: effect.topics as string[] }
+function mergeEffects(previous: ExecutionEffect | undefined, next: ExecutionEffect | undefined): ExecutionEffect | undefined {
+  if (previous === undefined) return next
+  if (next === undefined) return previous
+  return {
+    kind: previous.kind === 'operation' || next.kind === 'operation' ? 'operation' : 'history',
+    topics: [...new Set([...previous.topics, ...next.topics])].sort(),
+  }
+}
+
+function filterEffect(effect: ExecutionEffect | undefined, targetTopics: ReadonlySet<string>): ExecutionEffect | undefined {
+  if (effect === undefined) return undefined
+  const kept = effect.topics.filter(topic => targetTopics.has(topic))
+  // A leaf is atomic: importing it again would repeat its retained part. A history
+  // container may be revisited to bring in omitted leaves, whose own receipts deduplicate.
+  if (kept.length > 0 && (effect.kind === 'operation' || kept.length === effect.topics.length)) {
+    return { kind: effect.kind, topics: kept }
+  }
+  return undefined
 }
 
 /**
  * Project explicit execution state, never audit history. Complete private partitions share their
- * maps; selecting a subset enumerates compact receipts, without fetching signed operations or
- * application payloads. Atomic receipts survive only when all their touched topics were copied.
- * Opaque coverage is independent of guard context, so omitted/rejected source facts stay in the
- * source prefix instead of being unexpectedly re-executed under a following branch's new rules.
+ * bucket roots zero-copy; selecting a subset filters compact bucketed records without fetching
+ * signed operations or application payloads. Atomic receipts survive only when all their touched
+ * topics were copied unchanged. Opaque coverage survives partial copies so omitted/rejected source
+ * facts stay in the represented prefix instead of being re-executed under a following branch.
  */
 export async function projectBranchExecutionState(cas: ContentAddressedStore, options: ProjectionOptions): Promise<ExecutionState> {
   const sourceBindings = assertValidReducersConfig(options.sourceTopics.$reducers).topics
@@ -39,24 +64,24 @@ export async function projectBranchExecutionState(cas: ContentAddressedStore, op
   const destinationPartition = (topic: string): string => !options.destinationPrivate || isControlTopic(topic) ? 'public' : destinationBindings[topic]?.group ?? 'default'
   const selected = new Set(options.topics)
   const guarded = new Set(options.guardTopics)
-  const slices = new Map<string, ExecutionPartition[]>()
-  const empty = new Map<CasPartition, string>()
-  const emptyMap = async (partition: CasPartition): Promise<string> => {
-    const prior = empty.get(partition)
-    if (prior !== undefined) return prior
-    const root = await putSharedMap(cas, {}, partition)
-    empty.set(partition, root)
-    return root
+
+  interface Slice {
+    readonly shared?: ExecutionPartitionDescriptor
+    readonly ops?: Map<string, OpExecutionEntry>
+    readonly handles?: Map<string, HandleExecutionEntry>
+    readonly topicHeads: Record<string, string>
+    readonly authorHeads: Record<string, ExecutionStamp>
   }
-  const add = (id: string, maps: ExecutionPartition): void => {
+  const slices = new Map<string, Slice[]>()
+  const add = (id: string, slice: Slice): void => {
     const list = slices.get(id) ?? []
-    list.push(maps)
+    list.push(slice)
     slices.set(id, list)
   }
+
   for (const [sourceId, root] of Object.entries(options.source)) {
-    const readPartition = sourceId === 'public' ? 'public' : 'any'
-    await cas.get(parseCasRef(root), readPartition)
-    const descriptor = readExecutionPartitionSync(cas, root, readPartition)
+    const readPartition: CasPartition | 'any' = sourceId === 'public' ? 'public' : 'any'
+    const descriptor = await hydrateExecutionRead(cas, () => readExecutionPartitionSync(cas, root, readPartition))
     const sourceSelection = [...selected].filter(topic => sourcePartition(topic) === sourceId)
     const targetIds = new Set(sourceSelection.map(destinationPartition))
     // Public prefix IDs never carry private metadata, even when all application topics are omitted.
@@ -65,109 +90,131 @@ export async function projectBranchExecutionState(cas: ContentAddressedStore, op
     const sourceTopicNames = Object.keys(options.sourceTopics).filter(topic => sourcePartition(topic) === sourceId)
     if (options.guards === 'project' && targetIds.size === 1 && sourceTopicNames.length > 0 &&
         sourceTopicNames.every(topic => guarded.has(topic)) && sourceSelection.every(topic => destinationPartition(topic) === sourceId)) {
-      const partition: CasPartition = sourceId === 'public' ? 'public' : 'private'
-      add(sourceId, { ...descriptor, epochCounts: await emptyMap(partition) })
+      add(sourceId, {
+        shared: { ...descriptor, epochCounts: {} },
+        topicHeads: { ...descriptor.topicHeads },
+        authorHeads: { ...descriptor.authorHeads },
+      })
       continue
     }
-    const [outcomes, topicHeads, effects] = await Promise.all([
-      options.guards === 'project' ? readExecutionMap(cas, root, 'outcomes', readPartition) : Promise.resolve({}),
-      options.guards === 'project' ? readExecutionMap(cas, root, 'topicHeads', readPartition) : Promise.resolve({}),
-      readExecutionMap(cas, root, 'effects', readPartition),
+    const [sourceOps, sourceHandles] = await Promise.all([
+      readAllExecutionOps(cas, root, readPartition),
+      readAllExecutionHandles(cas, root, readPartition),
     ])
     for (const targetId of targetIds) {
-      const partition: CasPartition = targetId === 'public' ? 'public' : 'private'
-      const none = await emptyMap(partition)
       const targetTopics = new Set(sourceSelection.filter(topic => destinationPartition(topic) === targetId))
       const targetGuards = new Set([...targetTopics].filter(topic => guarded.has(topic)))
-      const retainedOutcomes: Record<string, SharedValueInput> = {}
-      const retainedHandles: Record<string, SharedValueInput> = {}
+      const retainedOps = new Map<string, OpExecutionEntry>()
+      const retainedHandles = new Map<string, HandleExecutionEntry>()
+      const retainedReceiptIds = new Set<string>()
       const candidateHandles = new Set<string>()
-      const retainedTopicHeads: Record<string, SharedValueInput> = {}
+      const retainedTopicHeads: Record<string, string> = {}
       const retainedAuthorHeads: Record<string, ExecutionStamp> = {}
-      const retainedEffects: Record<string, SharedValueInput> = {}
-      if (options.guards === 'project') {
-        for (const opId of Object.keys(outcomes)) {
-          const receipt = parseExecutionReceipt(opId, (outcomes as Record<string, SharedJsonValue>)[opId]!)
-          if (receipt.topics.length === 0 || !receipt.topics.every(topic => targetGuards.has(topic))) continue
-          retainedOutcomes[opId] = receipt as unknown as SharedValueInput
-          const handle = executionHandle(receipt.logId, sourceId === 'public' ? 'public' : 'encrypted', receipt.stamp.author, receipt.operationId)
-          // Retain only the first operation claiming a logical handle, even if a later duplicate
-          // has a recorded rejection. The source handle map is authoritative for that choice.
-          candidateHandles.add(handle)
+
+      for (const [opId, entry] of sourceOps) {
+        const effect = filterEffect(entry.effect, targetTopics)
+        let receipt = undefined
+        if (options.guards === 'project' && entry.receipt !== undefined &&
+            entry.receipt.topics.length > 0 && entry.receipt.topics.every(topic => targetGuards.has(topic))) {
+          receipt = entry.receipt
+          retainedReceiptIds.add(opId)
+          candidateHandles.add(executionHandle(receipt.logId, sourceId === 'public' ? 'public' : 'encrypted', receipt.stamp.author, receipt.operationId))
           if (receipt.outcome === 'accepted') {
             const prior = retainedAuthorHeads[receipt.stamp.author]
-            if (prior === undefined || compareExecutionStamps(receipt.stamp, prior) > 0) retainedAuthorHeads[receipt.stamp.author] = receipt.stamp
+            if (prior === undefined || compareExecutionStamps(receipt.stamp, prior) > 0) {
+              retainedAuthorHeads[receipt.stamp.author] = receipt.stamp
+            }
           }
         }
-        if (candidateHandles.size > 0) {
-          const sourceHandles = await readExecutionMap(cas, root, 'handles', readPartition)
-          for (const handle of candidateHandles) {
-            const id = sourceHandles[handle]
-            if (typeof id === 'string' && Object.hasOwn(retainedOutcomes, id)) retainedHandles[handle] = id
-          }
+        // Preserve opId presence (coverage) alongside retained receipt/effect.
+        retainedOps.set(opId, {
+          ...(receipt === undefined ? {} : { receipt }),
+          ...(effect === undefined ? {} : { effect }),
+        })
+      }
+
+      for (const [handle, entry] of sourceHandles) {
+        const opId = options.guards === 'project' && entry.opId !== undefined && candidateHandles.has(handle) && retainedReceiptIds.has(entry.opId)
+          ? entry.opId : undefined
+        const effect = filterEffect(entry.effect, targetTopics)
+        if (opId !== undefined || effect !== undefined) {
+          retainedHandles.set(handle, {
+            ...(opId === undefined ? {} : { opId }),
+            ...(effect === undefined ? {} : { effect }),
+          })
         }
+      }
+
+      if (options.guards === 'project') {
         for (const topic of targetGuards) {
-          const head = (topicHeads as Record<string, SharedJsonValue>)[topic]
+          const head = descriptor.topicHeads[topic]
           if (head !== undefined) retainedTopicHeads[topic] = head
         }
       }
-      for (const [key, value] of Object.entries(effects)) {
-        const effect = effectOf(value)
-        const touched = effect.topics
-        const kept = touched.filter(topic => targetTopics.has(topic))
-        // A leaf is atomic: importing it again would repeat its retained part. A history
-        // container may be revisited to bring in omitted leaves, whose own receipts deduplicate.
-        if (kept.length > 0 && (effect.kind === 'operation' || kept.length === touched.length)) retainedEffects[key] = { kind: effect.kind, topics: kept }
-      }
-      const maps: ExecutionPartition = {
-        outcomes: await putSharedMap(cas, retainedOutcomes, partition),
-        handles: await putSharedMap(cas, retainedHandles, partition),
-        effects: await putSharedMap(cas, retainedEffects, partition),
-        topicHeads: await putSharedMap(cas, retainedTopicHeads, partition),
-        authorHeads: await putSharedMap(cas, retainedAuthorHeads as unknown as Record<string, SharedValueInput>, partition),
-        epochCounts: none,
-        coverage: descriptor.coverage,
-      }
-      add(targetId, maps)
+
+      add(targetId, { ops: retainedOps, handles: retainedHandles, topicHeads: retainedTopicHeads, authorHeads: retainedAuthorHeads })
     }
   }
+
   const projected: Record<string, string> = {}
-  for (const [id, partitions] of slices) {
+  for (const [id, parts] of slices) {
     const partition: CasPartition = id === 'public' ? 'public' : 'private'
-    let maps = partitions[0]!
-    if (partitions.length > 1) {
-      const combined = { ...maps }
-      for (const field of EXECUTION_MAP_NAMES) {
-        const refs = [...new Set(partitions.map(part => part[field]))]
-        if (refs.length === 1) continue
-        const values = await Promise.all(refs.map(ref => readSharedMap(cas, ref, 'any')))
-        const merged: Record<string, SharedValueInput> = {}
-        for (const value of values) {
-          for (const [key, entry] of Object.entries(value)) {
-            if (field === 'effects' && merged[key] !== undefined) {
-              // A prior fork can split an atomic effect across groups. Joining those groups
-              // must retain every represented topic so a later selective fork cannot lose
-              // its duplicate-import protection. A shared logical handle may also name
-              // different operation kinds in independent groups; atomic protection wins.
-              const previous = effectOf(merged[key]), next = effectOf(entry)
-              merged[key] = {
-                kind: previous.kind === 'operation' || next.kind === 'operation' ? 'operation' : 'history',
-                topics: [...new Set([...previous.topics, ...next.topics])].sort(),
-              }
-              continue
-            }
-            if (field === 'authorHeads' && merged[key] !== undefined) {
-              const previous = merged[key] as unknown as ExecutionStamp
-              if (compareExecutionStamps(entry as unknown as ExecutionStamp, previous) <= 0) continue
-            }
-            merged[key] = entry
-          }
-        }
-        combined[field] = await putSharedMap(cas, merged, partition)
-      }
-      maps = combined
+    if (parts.length === 1 && parts[0]!.shared !== undefined) {
+      projected[id] = await putExecutionPartition(cas, parts[0]!.shared, partition)
+      continue
     }
-    projected[id] = await putExecutionPartition(cas, maps, partition)
+    if (parts.length === 1) {
+      const only = parts[0]!
+      const opsRoot = await putExecutionOpsMap(cas, only.ops!, partition)
+      const handlesRoot = await putExecutionHandlesMap(cas, only.handles!, partition)
+      projected[id] = await putExecutionPartition(cas, {
+        opsRoot, handlesRoot, topicHeads: only.topicHeads, authorHeads: only.authorHeads, epochCounts: {},
+      }, partition)
+      continue
+    }
+    // Multiple source partitions merged into one destination partition.
+    const mergedOps = new Map<string, OpExecutionEntry>()
+    const mergedHandles = new Map<string, HandleExecutionEntry>()
+    const mergedTopicHeads: Record<string, string> = {}
+    const mergedAuthorHeads: Record<string, ExecutionStamp> = {}
+    for (const part of parts) {
+      const ops = part.ops ?? (part.shared?.opsRoot === null || part.shared?.opsRoot === undefined
+        ? new Map<string, OpExecutionEntry>()
+        : await readAllExecutionOps(cas, await putExecutionPartition(cas, part.shared, partition), 'any'))
+      const handles = part.handles ?? (part.shared?.handlesRoot === null || part.shared?.handlesRoot === undefined
+        ? new Map<string, HandleExecutionEntry>()
+        : await readAllExecutionHandles(cas, await putExecutionPartition(cas, part.shared, partition), 'any'))
+      for (const [opId, entry] of ops) {
+        const prev = mergedOps.get(opId)
+        const receipt = entry.receipt ?? prev?.receipt
+        const effect = mergeEffects(prev?.effect, entry.effect)
+        mergedOps.set(opId, {
+          ...(receipt === undefined ? {} : { receipt }),
+          ...(effect === undefined ? {} : { effect }),
+        })
+      }
+      for (const [handle, entry] of handles) {
+        const prev = mergedHandles.get(handle)
+        const opId = entry.opId ?? prev?.opId
+        const effect = mergeEffects(prev?.effect, entry.effect)
+        if (opId !== undefined || effect !== undefined) {
+          mergedHandles.set(handle, {
+            ...(opId === undefined ? {} : { opId }),
+            ...(effect === undefined ? {} : { effect }),
+          })
+        }
+      }
+      Object.assign(mergedTopicHeads, part.topicHeads)
+      for (const [author, stamp] of Object.entries(part.authorHeads)) {
+        const prev = mergedAuthorHeads[author]
+        if (prev === undefined || compareExecutionStamps(stamp, prev) > 0) mergedAuthorHeads[author] = stamp
+      }
+    }
+    const opsRoot = await putExecutionOpsMap(cas, mergedOps, partition)
+    const handlesRoot = await putExecutionHandlesMap(cas, mergedHandles, partition)
+    projected[id] = await putExecutionPartition(cas, {
+      opsRoot, handlesRoot, topicHeads: mergedTopicHeads, authorHeads: mergedAuthorHeads, epochCounts: {},
+    }, partition)
   }
   return projected
 }

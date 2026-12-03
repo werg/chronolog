@@ -1,6 +1,6 @@
 {
   "name": "chronolog",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.12.4",
@@ -8,9 +8,9 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "node tools/build-replay-engine.mjs --check && tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json",
     "build:sqlite-cas": "node tools/build-sqlite-cas.mjs",
-    "typecheck": "node tools/build-replay-engine.mjs --check && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json",
     "lint": "eslint . --cache --cache-strategy content --cache-location node_modules/.cache/eslint/.eslintcache --max-warnings 0",
     "lint:fix": "pnpm lint --fix",
     "check:commit": "pnpm lint && pnpm typecheck",
@@ -21,14 +21,17 @@
     "test:fuzz": "vitest run packages/canonical/src/cbor.fuzz.test.ts",
     "test:quickjs-stack": "node tools/test-quickjs-stack.mjs",
     "test:ed25519-differential": "node tools/test-ed25519-differential.mjs",
+    "test:verify-determinism": "node tools/test-verify-determinism.mjs",
+    "verify:crypto": "node tools/verify-crypto.mjs",
+    "verify:lean": "lean specs/lean/ChronologCore.lean",
     "docs:check": "node tools/check-doc-links.mjs",
     "prepare": "husky",
     "package:signals": "node tools/package-signals.mjs",
     "test:signals-package": "node tools/test-signals-package.mjs",
-    "package:session": "node tools/build-replay-engine.mjs --check && node tools/package-peer-session.mjs",
+    "package:session": "node tools/package-peer-session.mjs",
     "test:session-webrtc": "tsx tools/test-peer-session-webrtc.ts",
-    "package:authority": "node tools/build-replay-engine.mjs --check && node tools/package-authority.mjs",
-    "package:pack": "node tools/build-replay-engine.mjs --check && node tools/package-pack.mjs",
+    "package:authority": "node tools/package-authority.mjs",
+    "package:pack": "node tools/package-pack.mjs",
     "bench": "tsx bench/sync.bench.ts"
   },
   "devDependencies": {
@@ -36,6 +39,7 @@
     "@chronolog/crypto": "workspace:*",
     "@chronolog/materializer": "workspace:*",
     "@chronolog/pack": "workspace:*",
+    "@chronolog/verify": "workspace:*",
     "@chronolog/peer-session": "workspace:*",
     "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*",

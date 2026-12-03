@@ -1,0 +1,61 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v tendril >/dev/null 2>&1 && exec tendril session hook --harness codex session-start || exit 0",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v tendril >/dev/null 2>&1 && exec tendril session hook --harness codex prompt || exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v tendril >/dev/null 2>&1 && exec tendril session hook --harness codex post-tool || exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v tendril >/dev/null 2>&1 && exec tendril session hook --harness codex stop || exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v tendril >/dev/null 2>&1 && exec tendril session hook --harness codex session-end || exit 0",
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  }
+}

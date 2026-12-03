@@ -2,7 +2,7 @@ import { WEBRTC_LIMITS } from './channel.js'
 import { guarded } from './types.js'
 import type {
   InBandSignalingHandle, InBandSignalingOptions, PeerDataStream, PeerDataStreamOptions,
-  PeerDescription, PeerIceCandidate, PeerMediaController, PeerStreamsController,
+  PeerDescription, PeerIceCandidate, PeerMediaController, PeerNegotiationFailure, PeerStreamsController,
   PeerTrackEvent, RtcDataChannel, RtcPeerConnection, RtcSignalMessage,
 } from './types.js'
 
@@ -13,10 +13,17 @@ export const MAX_APP_STREAM_MESSAGE_BYTES = 1024 * 1024
 export const MAX_APP_STREAM_QUEUE = 256
 export const MAX_APP_STREAM_QUEUE_BYTES = 16 * 1024 * 1024
 export const MAX_ICE_CANDIDATE_BYTES = 2048
-export const RENEGOTIATION_TIMEOUT_MS = 5000
+/**
+ * A renegotiation is given up only after this long without progress: any signaling, ICE
+ * gathering, ICE or connection state change, local or remote ICE candidate, incoming signal, or
+ * completed negotiation step resets the clock, so a slow negotiation that is still moving is
+ * never abandoned.
+ */
+export const RENEGOTIATION_STALL_MS = 10_000
 export const ICE_RESTART_DEBOUNCE_MS = 2000
 
 const utf8Bytes = (value: string): number => new TextEncoder().encode(value).length
+const isStall = (error: unknown): boolean => error instanceof Error && error.message === 'WEBRTC_RENEGOTIATION_STALLED'
 
 export function validatePeerDescription(value: unknown, expectedType?: PeerDescription['type']): PeerDescription {
   if (typeof value !== 'object' || value === null || !('type' in value) || !('sdp' in value)) {
@@ -218,17 +225,6 @@ function wrapDataStream(channel: RtcDataChannel, label: string, parentSignal: Ab
   }
 }
 
-function withTimeout<T>(operation: Promise<T>, ms: number, signal: AbortSignal, code: string): Promise<T> {
-  if (signal.aborted) { void operation.catch(() => undefined); return Promise.reject(signal.reason) }
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => { cleanup(); reject(new Error(code)) }, ms)
-    const onAbort = () => { cleanup(); reject(signal.reason) }
-    const cleanup = () => { clearTimeout(timer); signal.removeEventListener('abort', onAbort) }
-    signal.addEventListener('abort', onAbort, { once: true })
-    void operation.then(value => { cleanup(); resolve(value) }, error => { cleanup(); reject(error) })
-  })
-}
-
 export interface PeerMediaAndStreamsRuntime {
   readonly media: PeerMediaController
   readonly streams: PeerStreamsController
@@ -249,6 +245,7 @@ export function createPeerMediaAndStreams(
   const activeStreams = new Set<PeerDataStream>()
   const streamListeners = new Set<(stream: PeerDataStream) => void>()
   const trackListeners = new Set<(event: PeerTrackEvent) => void>()
+  const failureListeners = new Set<(event: PeerNegotiationFailure) => void>()
   const activeTracks = new Map<unknown, PeerTrackEvent>()
 
   let inBand: InBandSignalingOptions | null = null
@@ -260,6 +257,12 @@ export function createPeerMediaAndStreams(
   let restartTimer: ReturnType<typeof setTimeout> | undefined
   let lastRestartAt = 0
   let closed = false
+  // Progress-aware stall watchdog: armed while a negotiation step is in flight or the connection
+  // is not `stable`, re-armed on every sign of progress, fires only after a full quiet window.
+  let stallTimer: ReturnType<typeof setTimeout> | undefined
+  let stepsInFlight = 0
+  let failures = 0
+  const stallWaiters = new Set<(error: Error) => void>()
 
   const supportsMedia = typeof connection.addTrack === 'function' && typeof connection.addTransceiver === 'function'
 
@@ -268,21 +271,81 @@ export function createPeerMediaAndStreams(
     try { inBand?.onError?.(error) } catch { /* Observer error cannot tear down sync. */ }
   }
 
+  const pendingNegotiation = (): boolean => {
+    const state = connection.signalingState
+    return stepsInFlight > 0 || (state !== undefined && state !== 'stable' && state !== 'closed')
+  }
+  const disarmStall = (): void => {
+    if (stallTimer !== undefined) { clearTimeout(stallTimer); stallTimer = undefined }
+  }
+  /** Any sign of negotiation progress: restart the quiet window (or stop it when settled). */
+  const progress = (): void => {
+    disarmStall()
+    if (!inBand || closed || sessionSignal.aborted || !pendingNegotiation()) return
+    stallTimer = setTimeout(onStall, RENEGOTIATION_STALL_MS)
+    if (typeof stallTimer === 'object' && 'unref' in stallTimer) (stallTimer as { unref(): void }).unref()
+  }
+  const rollbackPending = async (): Promise<void> => {
+    try {
+      if (connection.signalingState === 'have-local-offer') await connection.setLocalDescription({ type: 'rollback' })
+      else if (connection.signalingState === 'have-remote-offer') await connection.setRemoteDescription({ type: 'rollback' })
+    } catch { /* Best-effort rollback; the next offer starts over. */ }
+  }
+  const onStall = (): void => {
+    stallTimer = undefined
+    if (!inBand || closed || sessionSignal.aborted || !pendingNegotiation()) return
+    const event: PeerNegotiationFailure = Object.freeze({ reason: 'stalled', signalingState: connection.signalingState ?? 'unknown', failures: ++failures })
+    const error = new Error('WEBRTC_RENEGOTIATION_STALLED')
+    // Release the steps stuck on this negotiation so later signals are not queued behind them.
+    for (const fail of [...stallWaiters]) fail(error)
+    // Roll the stuck offer back to `stable` (after the released steps unwind), so the next
+    // `negotiationneeded` or retry starts a fresh offer, then tell the application.
+    negotiateTail = negotiateTail.then(rollbackPending).then(() => {
+      if (closed || sessionSignal.aborted) return
+      reportError(error)
+      for (const listener of failureListeners) {
+        try { listener(event) } catch { /* Listener failure stays isolated. */ }
+      }
+    }).catch(reportError)
+  }
+  /** One negotiation step: counts as progress when it settles, fails only on a stall or abort. */
+  const step = <T>(operation: Promise<T>): Promise<T> => {
+    if (sessionSignal.aborted) { void operation.catch(() => undefined); return Promise.reject(sessionSignal.reason) }
+    stepsInFlight++
+    progress()
+    return new Promise<T>((resolve, reject) => {
+      let done = false
+      const finish = (): void => {
+        done = true
+        stallWaiters.delete(onStalled); sessionSignal.removeEventListener('abort', onAbort)
+        stepsInFlight--
+        progress()
+      }
+      const onStalled = (error: Error): void => { if (!done) { finish(); reject(error) } }
+      const onAbort = (): void => { if (!done) { finish(); reject(sessionSignal.reason) } }
+      stallWaiters.add(onStalled)
+      sessionSignal.addEventListener('abort', onAbort, { once: true })
+      void operation.then(
+        value => { if (!done) { finish(); resolve(value) } },
+        error => { if (!done) { finish(); reject(error) } },
+      )
+    })
+  }
+
   const runOffer = async (iceRestart = false): Promise<void> => {
     if (!inBand || closed || sessionSignal.aborted) return
     makingOffer = true
     let local: PeerDescription | undefined
     try {
-      const offer = await withTimeout(
-        connection.createOffer(iceRestart ? { iceRestart: true } : undefined),
-        RENEGOTIATION_TIMEOUT_MS, sessionSignal, 'WEBRTC_RENEGOTIATION_TIMEOUT',
-      )
+      const offer = await step(connection.createOffer(iceRestart ? { iceRestart: true } : undefined))
       if (closed || sessionSignal.aborted || !inBand) return
       if (connection.signalingState !== undefined && connection.signalingState !== 'stable') return
-      await withTimeout(connection.setLocalDescription(offer), RENEGOTIATION_TIMEOUT_MS, sessionSignal, 'WEBRTC_RENEGOTIATION_TIMEOUT')
+      await step(connection.setLocalDescription(offer))
       local = validatePeerDescription(connection.localDescription, 'offer')
     } catch (error) {
-      // Roll back a half-applied local offer so channels 0/1 remain unaffected.
+      // Roll back a half-applied local offer so channels 0/1 remain unaffected. A stalled
+      // negotiation is rolled back by the watchdog, which also reports it.
+      if (isStall(error)) return
       if (!closed && connection.signalingState === 'have-local-offer') {
         try { await connection.setLocalDescription({ type: 'rollback' }) } catch { /* Best-effort rollback. */ }
       }
@@ -292,7 +355,9 @@ export function createPeerMediaAndStreams(
       makingOffer = false
     }
     if (local !== undefined && inBand && !closed && !sessionSignal.aborted) {
-      void withTimeout(inBand.send({ kind: 'description', description: local }), RENEGOTIATION_TIMEOUT_MS, sessionSignal, 'WEBRTC_RENEGOTIATION_TIMEOUT').catch(reportError)
+      // Sending runs beside the queue: the answer to this offer arrives as an incoming signal.
+      const link = inBand
+      void step(Promise.resolve().then(() => link.send({ kind: 'description', description: local }))).catch(error => { if (!isStall(error)) reportError(error) })
     }
   }
 
@@ -339,20 +404,24 @@ export function createPeerMediaAndStreams(
       if (offerCollision && inBand.polite && connection.signalingState === 'have-local-offer') {
         try { await connection.setLocalDescription({ type: 'rollback' }) } catch { /* Implicit rollback if supported. */ }
       }
-      await withTimeout(connection.setRemoteDescription(description), RENEGOTIATION_TIMEOUT_MS, sessionSignal, 'WEBRTC_RENEGOTIATION_TIMEOUT')
+      await step(connection.setRemoteDescription(description))
       await flushPendingCandidates()
       if (description.type === 'offer') {
-        const answer = await withTimeout(connection.createAnswer(), RENEGOTIATION_TIMEOUT_MS, sessionSignal, 'WEBRTC_RENEGOTIATION_TIMEOUT')
-        await withTimeout(connection.setLocalDescription(answer), RENEGOTIATION_TIMEOUT_MS, sessionSignal, 'WEBRTC_RENEGOTIATION_TIMEOUT')
+        const answer = await step(connection.createAnswer())
+        await step(connection.setLocalDescription(answer))
         const local = validatePeerDescription(connection.localDescription, 'answer')
-        await withTimeout(inBand.send({ kind: 'description', description: local }), RENEGOTIATION_TIMEOUT_MS, sessionSignal, 'WEBRTC_RENEGOTIATION_TIMEOUT')
+        const link = inBand
+        await step(Promise.resolve().then(() => link.send({ kind: 'description', description: local })))
       }
     } catch (error) {
-      reportError(error)
+      if (!isStall(error)) reportError(error)
     } finally {
       isSettingRemoteAnswerPending = false
     }
   }
+
+  const onProgress: EventListener = guarded(() => { progress() }, reportError)
+  const progressEvents = ['signalingstatechange', 'icegatheringstatechange', 'connectionstatechange'] as const
 
   const onNegotiationNeeded: EventListener = guarded(() => {
     if (!inBand || closed || sessionSignal.aborted) return
@@ -361,6 +430,7 @@ export function createPeerMediaAndStreams(
 
   const onIceCandidate: EventListener = guarded((event: Event) => {
     if (!inBand || closed || sessionSignal.aborted) return
+    progress()
     const raw = (event as { candidate?: unknown }).candidate
     let candidate: PeerIceCandidate | null
     try { candidate = serializeIceCandidate(raw) } catch { return }
@@ -371,6 +441,7 @@ export function createPeerMediaAndStreams(
 
   const onIceConnectionStateChange: EventListener = guarded(() => {
     if (!inBand || closed || sessionSignal.aborted) return
+    progress()
     const state = connection.iceConnectionState
     if (state === 'connected' || state === 'completed') {
       if (restartTimer !== undefined) { clearTimeout(restartTimer); restartTimer = undefined }
@@ -435,6 +506,7 @@ export function createPeerMediaAndStreams(
   connection.addEventListener('negotiationneeded', onNegotiationNeeded)
   connection.addEventListener('icecandidate', onIceCandidate)
   connection.addEventListener('iceconnectionstatechange', onIceConnectionStateChange)
+  for (const type of progressEvents) connection.addEventListener(type, onProgress)
 
   const close = (): void => {
     if (closed) return
@@ -446,6 +518,10 @@ export function createPeerMediaAndStreams(
     connection.removeEventListener('negotiationneeded', onNegotiationNeeded)
     connection.removeEventListener('icecandidate', onIceCandidate)
     connection.removeEventListener('iceconnectionstatechange', onIceConnectionStateChange)
+    for (const type of progressEvents) connection.removeEventListener(type, onProgress)
+    disarmStall()
+    stallWaiters.clear()
+    failureListeners.clear()
     for (const stream of [...activeStreams]) stream.close()
     activeStreams.clear()
     activeTracks.clear()
@@ -492,6 +568,10 @@ export function createPeerMediaAndStreams(
       try { connection.restartIce?.() } catch { /* Fall back to explicit offer flag. */ }
       await enqueueOffer(true)
     },
+    onNegotiationFailed(listener) {
+      failureListeners.add(listener)
+      return () => { failureListeners.delete(listener) }
+    },
   }
 
   const streams: PeerStreamsController = {
@@ -534,6 +614,7 @@ export function createPeerMediaAndStreams(
       }
       return {
         receive(message: RtcSignalMessage): Promise<void> {
+          progress()
           negotiateTail = negotiateTail.then(() => handleIncomingSignal(message)).catch(reportError)
           return negotiateTail
         },

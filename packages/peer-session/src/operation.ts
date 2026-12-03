@@ -1,4 +1,4 @@
-import type { OperationAssumptionsConfig, OperationCore, OperationVisibility, SignedOperation, TopicUpdate } from '@chronolog/protocol'
+import type { OperationAssumptionsConfig, OperationAttestation, OperationCore, OperationVisibility, SignedOperation, TopicUpdate } from '@chronolog/protocol'
 import type { Signed } from '@chronolog/authority'
 import type { MaterializedRevision, WaitOptions } from './session-types.js'
 
@@ -64,4 +64,6 @@ export interface ApplicationSubmission {
   readonly historyInclusion?: OperationCore['historyInclusion']
   /** Encrypted inclusion transport group; ordinary updates infer it from their topic bindings. */
   readonly keyGroup?: string
+  /** Optional issuer-signed capability attestation verified by `$admission` (stateless public writers). */
+  readonly attestation?: OperationAttestation
 }

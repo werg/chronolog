@@ -4,6 +4,7 @@ import {
   computeBlobDagHash,
   ContentAddressedStore,
   decodeDerivationNode,
+  derivationInput,
   decodeEncBlobManifest,
   decodePackageNode,
   decodeTreeNode,
@@ -53,7 +54,7 @@ describe('Unified CAS Merkle-DAG objects', () => {
     expect(streamed.reduce((a, b) => a + b.byteLength, 0)).toBe(large.byteLength)
   })
 
-  it('encodes chronolog-pkg/v1 with transitive links for files+deps while excluding derivation back-links', async () => {
+  it('encodes chronolog-pkg/v1 with transitive links for files+deps; provenance lives outside the package', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const dep = await putPackageDag(cas, {
       name: 'helper-lib',
@@ -63,12 +64,13 @@ describe('Unified CAS Merkle-DAG objects', () => {
     })
     const srcTree = await putTreeDag(cas, { 'src/index.ts': 'export const x: number = 1;' })
     const drv = await putDerivationNode(cas, {
-      format: 'chronolog-drv/v1',
+      format: 'chronolog-drv/v2',
       profile: 'wasi-cas-v1',
-      builder: dep.ref,
-      inputs: { src: srcTree.ref },
-      args: { mode: 'prod' },
+      fn: dep.ref,
+      inputs: [{ name: 'src', ref: srcTree.ref }],
+      params: { mode: 'prod' },
       limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 100_000 },
+      verifiable: true,
     })
 
     const appPkg = await putPackageDag(cas, {
@@ -81,14 +83,12 @@ describe('Unified CAS Merkle-DAG objects', () => {
       exports: { '.': 'index.js', './util': 'sub/util.js' },
       dependencies: { 'helper-lib': dep.ref },
       builtins: ['chronolog:crypto'],
-      derivation: drv.ref,
     })
 
     const rawNode = await cas.get(appPkg.hash, 'public')
     expect(rawNode).not.toBeNull()
     const decoded = decodePackageNode(rawNode!.bytes)
     expect(decoded.name).toBe('@app/demo')
-    expect(decoded.derivation).toBe(drv.ref)
     expect(decoded.builtins).toEqual(['chronolog:crypto'])
 
     // Reachable executable subgraph includes files + dependency pkg + dependency files, NOT derivation/source tree!
@@ -105,7 +105,8 @@ describe('Unified CAS Merkle-DAG objects', () => {
 
     // Derivation and tree roundtrip cleanly
     const drvNode = await cas.get(drv.hash, 'public')
-    expect(decodeDerivationNode(drvNode!.bytes).inputs.src).toBe(srcTree.ref)
+    expect(derivationInput(decodeDerivationNode(drvNode!.bytes), 'src')).toBe(srcTree.ref)
+    expect(reachable.has(drv.hash)).toBe(false)
     const treeNode = await cas.get(srcTree.hash, 'public')
     expect(Object.keys(decodeTreeNode(treeNode!.bytes).entries)).toEqual(['src/index.ts'])
 

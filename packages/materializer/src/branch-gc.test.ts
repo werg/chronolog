@@ -4,8 +4,9 @@ import {
   effectiveGenesisHash, generateEd25519KeyPair, genesisLogId,
   operationIdDigest, signBranchOrigin, type LogGenesis, type OperationCore,
 } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putSharedValue } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { branchStateHash } from './branch-bootstrap.js'
+import { putReplayHistory } from './history.js'
 import { TopicKernel } from './kernel.js'
 import { QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
 
@@ -15,7 +16,7 @@ it('pins immutable private origin data and source history after registry edits a
   const reducer = await cas.put(utf8('export default { reduce(_state, tx) { return { ok: true, state: tx.payload }; } };'), [], 'public')
   const privatePayload = await cas.put(utf8('private source attachment'), [], 'private')
   const encryptedBootstrap = await cas.put(utf8('encrypted immutable origin payload'), [], 'public')
-  const historyRef = await putSharedValue(cas, { format: 'chronolog-replay-history/v1', operations: {} }, 'private')
+  const historyRef = await putReplayHistory(cas, [], 'private')
   const derivation = await cas.put(utf8('source replay derivation'), [], 'private')
   const output = await cas.put(utf8('source replay output'), [], 'private')
   const privateState = { notes: { ref: casRef(privatePayload) } }

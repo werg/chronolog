@@ -1,0 +1,38 @@
+# Changelog
+
+Chronolog separates changes into two categories so applications and coding agents can tell at a
+glance whether an upgrade only requires updating the **Outer Shell** packages (SemVer) or also
+upgrading **On-Log** pinned standard modules / deterministic-core versions.
+
+## [0.1.0] - 2026-12-01
+
+### Outer Shell (SemVer: `0.1.0`)
+- Exported `CHRONOLOG_VERSION`, `CHRONOLOG_PROTOCOL_VERSIONS`, `CHRONOLOG_RUNTIME_INFO`,
+  `isValidSemver`, `parseSemver`, `compareSemver`, and `checkRuntimeManifestCompatibility` from
+  `@chronolog/protocol`, `@chronolog/peer-session`, and `@chronolog/peer-session/kernel`.
+- Enforced strict `$reducers.runtime` compatibility in `TopicKernel` (`UnsupportedReducerRuntimeError`
+  on open, `$reducers` transitions, and cache/checkpoint restore) so older clients never silently
+  diverge when opening logs created for a newer deterministic runtime.
+- Added `session.minClientVersion()`, `session.setMinClientVersion()`, and advisory
+  `session.status.minClientVersion` / `session.status.clientUpgradeRecommended`.
+- Enhanced `planReducerSync` with `includeStandardModules` and `seals` (`blockedBySeals`).
+
+### On-Log (Standard Modules & Deterministic Core)
+- **Deterministic core (`DEFAULT_RUNTIME_MANIFEST`):** `quickjs-ng@0.32.0-chronolog.1` pins the
+  Chronolog string bridge and kernel semantics and changes the replay-engine hash. The former
+  `quickjs-ng@0.32.0` identifier was used by builds with differing replay semantics. This build
+  refuses that identifier. Move legacy logs through a coordinated state migration before
+  switching their hosts and peers to this runtime.
+- **`chronolog/builders` (`attestedBuilders`, `attestedReducers`):** added per-topic (and `'*'`)
+  `topicPolicies` with `allowAdminBypass: false` (trusted-authority-only upgrades enforced even
+  against log administrators, including alias swaps and deletions). A path seal on the policy map
+  also pins inherited defaults and prevents new exact entries from shadowing a sealed wildcard.
+  Added `setTopicPolicy`,
+  `removeTopicPolicy`, and `topicPolicies` / `topicPolicy` queries.
+- **`chronolog/admission`:** added advisory `minClientVersion` register (`setMinClientVersion`,
+  `{ kind: 'minClientVersion' }`) across all admission presets.
+- Logs on the supported runtime that want these control-topic actions can upgrade their pinned
+  `chronolog/admission` and `chronolog/builders` modules using
+  `planReducerSync({ current, seals, includeStandardModules: true })`.
+- Forward-only key-group joins carry linked private reducer package nodes in the new epoch so
+  newcomers can resolve reducers from encrypted mailbox facts.

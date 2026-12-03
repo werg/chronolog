@@ -145,4 +145,39 @@ describe('ContentAddressedStore', () => {
     expect(cas.getSync(hashes[19]!)?.bytes[0]).toBe(19)
     expect(cas.cacheBytes).toBeLessThanOrEqual(200_000)
   })
+
+  it('counts bytes written; spareRecent GC keeps nodes written since the previous collection for one more round', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    cas.trackRecentWrites()
+    const enc = (text: string): Uint8Array => new TextEncoder().encode(text)
+    const live = await cas.put(enc('live'))
+    const old = await cas.put(enc('old garbage'))
+    expect(cas.bytesWritten).toBeGreaterThan(0)
+    // Everything was written since tracking began: a spareRecent collection keeps it all...
+    expect(await cas.collectGarbage([live], { spareRecent: true })).toEqual({ kept: 1, deleted: 0 })
+    const fresh = await cas.put(enc('pulled before its op commits'))
+    // ...and the next one deletes only what was already unreferenced at the previous one.
+    expect((await cas.collectGarbage([live], { spareRecent: true })).deleted).toBe(1)
+    expect(await cas.get(old)).toBeNull()
+    expect(await cas.get(fresh)).not.toBeNull()
+    // A plain collection deletes every unreferenced node.
+    expect((await cas.collectGarbage([live])).deleted).toBe(1)
+    expect(await cas.get(live)).not.toBeNull()
+  })
+
+  it('explicit deletion ignores recent-write grace while respecting durable graph owners', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    cas.trackRecentWrites()
+    const unowned = await cas.put(new TextEncoder().encode('discard now'), [], 'public')
+    const leaf = await cas.put(new TextEncoder().encode('held child'), [], 'public')
+    const root = await cas.put(new TextEncoder().encode('held root'), [leaf], 'public')
+    const owner = await cas.retention.createOwner({ label: 'other-log', roots: [root] })
+    expect(await cas.deleteNodes([unowned, leaf, root], 'public')).toBe(1)
+    expect(await cas.get(unowned, 'public')).toBeNull()
+    expect(await cas.get(leaf, 'public')).not.toBeNull()
+    expect(await cas.get(root, 'public')).not.toBeNull()
+    await cas.retention.commit({ owners: [{ owner: owner.owner, release: true }] })
+    expect(await cas.deleteNodes([leaf, root], 'public')).toBe(2)
+    expect(await cas.get(root, 'public')).toBeNull()
+  })
 })

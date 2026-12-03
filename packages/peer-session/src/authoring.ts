@@ -12,6 +12,7 @@ import {
   encodeSignedOperation,
   encryptedEnvelopeDigest,
   isControlTopic,
+  MAX_CONTROL_OP_BYTES,
   normalizeAssumptionsConfig,
   normalizeJsonValue,
   operationIdDigest,
@@ -25,7 +26,7 @@ import {
   type TopicUpdate,
 } from '@chronolog/protocol'
 import { check } from '@chronolog/authority'
-import { executionHandle, executionView, readExecutionReceipt, readExecutionValue, type KernelOperationInput } from '@chronolog/materializer'
+import { executionHandle, executionView, readExecutionHandle, readExecutionReceipt, type KernelOperationInput } from '@chronolog/materializer'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { ApplicationDevice } from './device.js'
 import type { FactStore } from './fact-store.js'
@@ -39,6 +40,7 @@ interface PreparedOperation {
   readonly importedFrom: SignedOperation | undefined
   readonly historyInclusion: OperationCore['historyInclusion']
   readonly encryptionContext: OperationCore['encryptionContext']
+  readonly attestation: OperationCore['attestation']
   /** Key group of an encrypted op (undefined for public ops). */
   readonly group: string | undefined
 }
@@ -52,8 +54,22 @@ export class OperationAuthor {
   readonly #originFloorMs: bigint
   readonly #cas: ContentAddressedStore
   readonly #executionState: () => ExecutionState
+  readonly #frontierFloorMs: () => bigint
+  readonly #authorityOpIds: () => Promise<readonly string[]>
+  /** This device's last automatic stamp: its next op sorts after it, never tied with it. */
+  #lastStampMs = 0n
 
-  constructor(options: { readonly logId: string; readonly privateLog: boolean; readonly device: ApplicationDevice; readonly facts: FactStore; readonly keyGroups: KeyGroups; readonly cas: ContentAddressedStore; readonly executionState: () => ExecutionState; readonly originFloorMs?: bigint }) {
+  /**
+   * `frontierFloorMs`: the earliest timestamp an op may carry so it orders after the kernel's
+   * adopted or folded frontier. A replica booted from a snapshot holds no ops before it, so an op
+   * stamped at or below it (a clock behind the snapshot's newest op) would force a rewind that only
+   * history could serve.
+   *
+   * `authorityOpIds`: the latest accepted ops that define who may author (`$admission`, `$keys`).
+   * An op is stamped after each of them, so it never sorts before the admission or grant it relies
+   * on, even when the admitting device's clock ran ahead of this one.
+   */
+  constructor(options: { readonly logId: string; readonly privateLog: boolean; readonly device: ApplicationDevice; readonly facts: FactStore; readonly keyGroups: KeyGroups; readonly cas: ContentAddressedStore; readonly executionState: () => ExecutionState; readonly originFloorMs?: bigint; readonly frontierFloorMs?: () => bigint; readonly authorityOpIds?: () => Promise<readonly string[]> }) {
     this.#logId = options.logId
     this.#privateLog = options.privateLog
     this.#device = options.device
@@ -62,6 +78,22 @@ export class OperationAuthor {
     this.#originFloorMs = options.originFloorMs ?? 0n
     this.#cas = options.cas
     this.#executionState = options.executionState
+    this.#frontierFloorMs = options.frontierFloorMs ?? (() => 0n)
+    this.#authorityOpIds = options.authorityOpIds ?? (async () => [])
+  }
+
+  /** One past the newest accepted authority op (`$admission`, `$keys`) this replica holds; 0 when none. */
+  async authorityFloorMs(): Promise<bigint> {
+    const view = executionView(this.#executionState(), 'public', this.#privateLog)
+    let floor = 0n
+    for (const id of await this.#authorityOpIds()) {
+      const receipt = await readExecutionReceipt(this.#cas, view, id)
+      if (receipt !== null && receipt.outcome === 'accepted') {
+        const after = BigInt(receipt.stamp.authorTimestampMs) + 1n
+        if (after > floor) floor = after
+      }
+    }
+    return floor
   }
 
   async #timestamp(prepared: PreparedOperation, explicit?: bigint): Promise<bigint> {
@@ -73,6 +105,10 @@ export class OperationAuthor {
     }
     const view = executionView(this.#executionState(), prepared.group ?? 'public', this.#privateLog)
     let floor = this.#originFloorMs
+    const frontierFloor = this.#frontierFloorMs()
+    if (frontierFloor > floor) floor = frontierFloor
+    const authorityFloor = await this.authorityFloorMs()
+    if (authorityFloor > floor) floor = authorityFloor
     for (const id of referenced) {
       const receipt = await readExecutionReceipt(this.#cas, view, id)
       if (receipt !== null) {
@@ -84,8 +120,11 @@ export class OperationAuthor {
     // authoring facts supplement its timestamp; restored checkpoints never need historical facts.
     const pendingFloor = this.#facts.causalFloorMs(referenced)
     if (pendingFloor > floor) floor = pendingFloor
+    if (this.#lastStampMs + 1n > floor) floor = this.#lastStampMs + 1n
     const now = BigInt(Date.now())
-    return now > floor ? now : floor
+    const stamp = now > floor ? now : floor
+    this.#lastStampMs = stamp
+    return stamp
   }
 
   /** Visibility, normalized assumptions and the key group of an op about to be authored. */
@@ -113,7 +152,7 @@ export class OperationAuthor {
     }
     const epoch = group === undefined ? undefined : this.#keyGroups.currentEpoch(group)
     if (epoch !== undefined) check(epoch >= 0, 'EPOCH_KEY_REQUIRED')
-    return { updates, visibility, assumptions, group, importedFrom: input.importedFrom, historyInclusion: input.historyInclusion, encryptionContext: group === undefined ? undefined : { group, epoch: epoch! } }
+    return { updates, visibility, assumptions, group, importedFrom: input.importedFrom, historyInclusion: input.historyInclusion, encryptionContext: group === undefined ? undefined : { group, epoch: epoch! }, attestation: input.attestation }
   }
 
   #core(prepared: PreparedOperation, operationId: string, authorTimestampMs: bigint): OperationCore {
@@ -130,6 +169,7 @@ export class OperationAuthor {
       ...(prepared.importedFrom === undefined ? {} : { importedFrom: prepared.importedFrom }),
       ...(prepared.historyInclusion === undefined ? {} : { historyInclusion: prepared.historyInclusion }),
       ...(prepared.encryptionContext === undefined ? {} : { encryptionContext: prepared.encryptionContext }),
+      ...(prepared.attestation === undefined ? {} : { attestation: prepared.attestation }),
     }
   }
 
@@ -141,14 +181,18 @@ export class OperationAuthor {
     const existing = this.#facts.ownOpId(prepared.visibility, operationId)
     if (existing !== undefined) return { opId: existing, operationId, created: false }
     const handle = executionHandle(this.#logId, prepared.visibility, this.#device.identity.publicKey, operationId)
-    const settled = await readExecutionValue(this.#cas, executionView(this.#executionState(), prepared.group ?? 'public', this.#privateLog), 'handles', handle)
-    if (settled !== undefined) {
-      check(typeof settled === 'string' && /^[0-9a-f]{64}$/u.test(settled), 'EXECUTION_STATE_INVALID')
-      return { opId: settled, operationId, created: false }
+    const settled = await readExecutionHandle(this.#cas, executionView(this.#executionState(), prepared.group ?? 'public', this.#privateLog), handle)
+    if (settled?.opId !== undefined) {
+      return { opId: settled.opId, operationId, created: false }
     }
     const core = this.#core(prepared, operationId, await this.#timestamp(prepared, input.authorTimestampMs))
     const signed = await signOperationCore(core, this.#device.identity.privateKey)
     const opBytes = encodeSignedOperation(signed)
+    // No host stores (and no peer receives through one) a control op over the shared bound:
+    // refuse it here, before it is stored and offered in every later sync round.
+    if (prepared.visibility === 'public' && prepared.updates.every(u => isControlTopic(u.topic))) {
+      check(opBytes.byteLength <= MAX_CONTROL_OP_BYTES, 'CONTROL_OP_TOO_LARGE')
+    }
     const opIdBytes = operationIdDigest(signed.coreBytes)
     const opId = bytesToHex(opIdBytes)
     const group = prepared.group

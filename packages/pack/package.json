@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/pack",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -12,6 +12,6 @@
     "@chronolog/peer-session": "workspace:*",
     "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*",
-    "esbuild": "0.28.2"
+    "esbuild-wasm": "0.28.2"
   }
 }

@@ -1,0 +1,47 @@
+(*
+  Independent epoch-key exposure receipts. Run: proverif specs/crypto/key_exposure.pv
+  This symbolic model assumes ideal signatures, domain separation and one-way key
+  derivation. It proves origin of a potential-exposure notice, not actual delivery,
+  receipt deletion resistance, implementation correctness or eventual key rotation.
+  The committed encryption-key hash and mailbox key are derived from the SAME key;
+  key-holding clients must enforce that relationship before using an epoch.
+*)
+free c: channel.
+type skey.
+type pkey.
+fun mailbox(bitstring): skey.
+fun pk(skey): pkey.
+fun commitment(bitstring): bitstring.
+fun sign(bitstring, skey): bitstring.
+reduc forall m:bitstring, sk:skey; checksign(sign(m,sk),pk(sk)) = m.
+free exposureDomain, envelopeDomain, issueCommand, envelopeCommand, compromiseCommand: bitstring.
+event Issued(bitstring,bitstring,bitstring,bitstring).
+event Compromised(bitstring).
+event Accepted(bitstring,bitstring,bitstring,bitstring).
+query log:bitstring, group:bitstring, epoch:bitstring, recipient:bitstring;
+  event(Accepted(log,group,epoch,recipient)) ==>
+  event(Issued(log,group,epoch,recipient)) || event(Compromised(epoch)).
+
+process
+  ! new epoch:bitstring;
+    in(c,(log:bitstring,group:bitstring));
+    let sk=mailbox(epoch) in
+    let public=pk(sk) in
+    let committed=commitment(epoch) in
+    out(c,(log,group,committed,public));
+    (
+      (! in(c,(=issueCommand,=committed,recipient:bitstring));
+         event Issued(log,group,epoch,recipient);
+         out(c,sign((exposureDomain,log,group,committed,public,recipient),sk)))
+      |
+      (* Same mailbox signer can service another protocol without authorizing notices. *)
+      (! in(c,(=envelopeCommand,=committed,payload:bitstring));
+         out(c,sign((envelopeDomain,payload),sk)))
+      |
+      (in(c,(=compromiseCommand,=committed));
+       event Compromised(epoch); out(c,epoch))
+      |
+      (! in(c,signature:bitstring);
+         let (=exposureDomain,=log,=group,=committed,=public,recipient:bitstring)=checksign(signature,public) in
+         event Accepted(log,group,epoch,recipient))
+    )

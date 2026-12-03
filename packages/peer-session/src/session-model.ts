@@ -57,6 +57,9 @@ export interface SimulationResult {
 }
 
 export interface MemberRecord {
+  readonly accountId?: string
+  readonly membershipId?: string
+  readonly observation?: {readonly source:string;readonly projection:JsonValue;readonly expected:JsonValue;readonly exportName?:string}
   readonly publicKey: string
   readonly wrapKey?: string
   readonly pqWrapKey?: string
@@ -127,9 +130,17 @@ export interface KeyGroupEpoch {
   readonly mailboxVerifyKey?: string
   readonly treeRef?: string
   readonly leafCount?: number
+  /** Members holding the epoch: tree leaves, or the recipients of a CAS lockbox set (`boxesRef`). */
   readonly activeMembers?: readonly string[]
+  /** A public-CAS lockbox set (`chronolog-lockbox-set/v1`, `lockbox-set.ts`) holding the rotation's boxes. */
+  readonly boxesRef?: string
   /** Lockboxes by recipient, a bucketed keyed map (`keyed-map.ts`): read with `keyedMapGet` / `keyedMapKeys`. */
   readonly boxes: KeyedMap<EpochKeyBox>
+  /**
+   * Backward chain link (`chronolog-key-chain/v1`): the previous epoch's key sealed under this
+   * epoch's key. Absent on epoch 0 and on a chain break (an unlinked `history: 'from-join'` admission).
+   */
+  readonly prev?: { readonly nonce: string; readonly ciphertext: string }
 }
 
 /**

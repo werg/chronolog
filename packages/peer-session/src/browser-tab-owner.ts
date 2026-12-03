@@ -4,176 +4,6 @@ import type { WorkerApplicationSession } from './worker-application.js'
 
 export const TAB_OWNER_PROTOCOL = 'chronolog/tab-owner/v1'
 
-export interface NetworkLeaderOptions {
-  readonly tabId?: string
-  readonly namespace?: string
-  readonly signal?: AbortSignal
-  readonly hiddenGraceMs?: number
-  readonly pingTimeoutMs?: number
-  readonly onRole: (active: boolean) => void
-}
-
-/**
- * Non-blocking, stealable networking leader election across concurrent tabs/PWAs of the same
- * profile using Web Locks (`navigator.locks`) + `BroadcastChannel` liveness probing.
- *
- * Never blocks local IndexedDB reads or writes — follower tabs stay interactive via shared
- * storage + BroadcastChannel `syncFromStore()`, while at most one live tab maintains host
- * discovery/relay sockets. Frozen or hidden holders are cleanly stolen by visible tabs.
- */
-export function coordinateNetworkLeader(profileId: string, options: NetworkLeaderOptions): () => void {
-  const ns = options.namespace ?? 'chronolog'
-  const tabId = options.tabId ?? (typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : String(Math.random()))
-  const hiddenGraceMs = options.hiddenGraceMs ?? 10_000
-  const pingTimeoutMs = options.pingTimeoutMs ?? 500
-  const nav = (globalThis as { navigator?: { locks?: { request?: (name: string, opts: Record<string, unknown>, cb: (lock: unknown) => Promise<void>) => Promise<void> } } }).navigator
-  const locks = nav?.locks
-  const doc = (globalThis as { document?: { visibilityState?: string; addEventListener?: (t: string, fn: () => void) => void; removeEventListener?: (t: string, fn: () => void) => void } }).document
-  if (typeof locks?.request !== 'function') {
-    options.onRole(true)
-    return () => {}
-  }
-
-  const lockName = `${ns}:net:${profileId}`
-  const channel = typeof globalThis.BroadcastChannel === 'function' ? new BroadcastChannel(`${ns}:net:${profileId}`) : null
-  let stopped = false
-  let holding = false
-  // Whether onRole has reported any role yet. A tab that never wins the lock must still hear
-  // `false` once, or its owner keeps its default (active) participation under the shared peer id.
-  let announced = false
-  let releaseHeld: (() => void) | null = null
-  let hiddenTimer: ReturnType<typeof setTimeout> | undefined
-  let trying = false
-
-  const isVisible = (): boolean => doc === undefined || doc.visibilityState !== 'hidden'
-  const setHolding = (next: boolean): void => {
-    if (announced && holding === next) return
-    announced = true
-    holding = next
-    try { options.onRole(next) } catch { /* caller callback error */ }
-  }
-  const dropLeadership = (): void => {
-    if (hiddenTimer !== undefined) { clearTimeout(hiddenTimer); hiddenTimer = undefined }
-    if (releaseHeld === null) return
-    const rel = releaseHeld
-    releaseHeld = null
-    setHolding(false)
-    rel()
-    try { channel?.postMessage({ type: 'net-released', from: tabId }) } catch { /* ignore */ }
-  }
-
-  const pingHolder = (): Promise<{ readonly visible: boolean } | null> => new Promise(resolve => {
-    if (channel === null) { resolve(null); return }
-    const id = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : String(Math.random())
-    const timer = setTimeout(() => {
-      channel.removeEventListener('message', onPong)
-      resolve(null)
-    }, pingTimeoutMs)
-    const onPong = (event: MessageEvent): void => {
-      const data = event.data as { type?: string; id?: string; visible?: boolean } | null
-      if (data?.type !== 'net-pong' || data.id !== id) return
-      clearTimeout(timer)
-      channel.removeEventListener('message', onPong)
-      resolve({ visible: Boolean(data.visible) })
-    }
-    channel.addEventListener('message', onPong)
-    try {
-      channel.postMessage({ type: 'net-ping', id, from: tabId })
-    } catch {
-      clearTimeout(timer)
-      channel.removeEventListener('message', onPong)
-      resolve(null)
-    }
-  })
-
-  const holdLock = (lockOpts: Record<string, unknown>): Promise<boolean> => new Promise(resolve => {
-    let resolved = false
-    const finish = (acquired: boolean): void => {
-      if (!resolved) { resolved = true; resolve(acquired) }
-    }
-    void locks.request!(lockName, lockOpts, lock => {
-      if (!lock || stopped || options.signal?.aborted) {
-        finish(false)
-        return Promise.resolve()
-      }
-      return new Promise<void>(release => {
-        releaseHeld = release
-        setHolding(true)
-        finish(true)
-      })
-    }).catch(() => {
-      if (releaseHeld !== null) { releaseHeld = null; setHolding(false) }
-      finish(false)
-    })
-  })
-
-  const tryAcquire = async (): Promise<void> => {
-    if (stopped || options.signal?.aborted || holding || trying) return
-    trying = true
-    try {
-      if (await holdLock({ ifAvailable: true })) return
-      if (!isVisible() || stopped || options.signal?.aborted) return
-      const holder = await pingHolder()
-      if (stopped || options.signal?.aborted || holding) return
-      if (holder === null || !holder.visible) {
-        await holdLock({ steal: true })
-      }
-    } finally {
-      trying = false
-    }
-  }
-
-  const onChannel = (event: MessageEvent): void => {
-    const data = event.data as { type?: string; id?: string; from?: string } | null
-    if (stopped || data === null || data.from === tabId) return
-    if (data.type === 'net-ping' && holding) {
-      try { channel?.postMessage({ type: 'net-pong', id: data.id, from: tabId, visible: isVisible() }) } catch { /* ignore */ }
-    } else if (data.type === 'net-released' && !holding && isVisible()) {
-      void tryAcquire()
-    }
-  }
-  channel?.addEventListener('message', onChannel)
-
-  const onVisibility = (): void => {
-    if (stopped) return
-    if (isVisible()) {
-      if (hiddenTimer !== undefined) { clearTimeout(hiddenTimer); hiddenTimer = undefined }
-      if (!holding) void tryAcquire()
-    } else if (holding) {
-      if (hiddenTimer !== undefined) clearTimeout(hiddenTimer)
-      hiddenTimer = setTimeout(() => { hiddenTimer = undefined; if (!isVisible()) dropLeadership() }, hiddenGraceMs)
-    }
-  }
-  const onFreeze = (): void => dropLeadership()
-  const onFocus = (): void => { if (!stopped && !holding && isVisible()) void tryAcquire() }
-
-  doc?.addEventListener?.('visibilitychange', onVisibility)
-  doc?.addEventListener?.('freeze', onFreeze)
-  doc?.addEventListener?.('resume', onFocus)
-  globalThis.addEventListener?.('focus', onFocus)
-  globalThis.addEventListener?.('pagehide', onFreeze)
-
-  // The first attempt settles quickly (ifAvailable, or a short ping before stealing); if it
-  // ends without the lock, report the follower role once.
-  void tryAcquire().then(() => { if (!stopped && !announced) setHolding(false) })
-
-  const stop = (): void => {
-    if (stopped) return
-    stopped = true
-    if (hiddenTimer !== undefined) { clearTimeout(hiddenTimer); hiddenTimer = undefined }
-    doc?.removeEventListener?.('visibilitychange', onVisibility)
-    doc?.removeEventListener?.('freeze', onFreeze)
-    doc?.removeEventListener?.('resume', onFocus)
-    globalThis.removeEventListener?.('focus', onFocus)
-    globalThis.removeEventListener?.('pagehide', onFreeze)
-    channel?.removeEventListener('message', onChannel)
-    dropLeadership()
-    channel?.close()
-  }
-  options.signal?.addEventListener('abort', stop, { once: true })
-  return stop
-}
-
 /**
  * Tab-side services bound to the owner Worker (for example an in-tab WebRTC host the Worker
  * relays to, or a listener for Worker diagnostics). `closeNow` runs synchronously first on
@@ -191,7 +21,6 @@ export interface ConnectTabWorkerOwnerOptions<S extends TabWorkerServicesHandle 
   readonly configuration?: unknown
   readonly context?: Readonly<Record<string, unknown>>
   readonly protocol?: string
-  readonly namespace?: string
   /** Dedicated Worker name (default `chronolog-owner:<profileId>`). */
   readonly workerName?: string
   /**
@@ -202,8 +31,6 @@ export interface ConnectTabWorkerOwnerOptions<S extends TabWorkerServicesHandle 
    * reported before this call is not observed; the boot then ends with `BOOT_TIMEOUT`.
    */
   readonly worker?: Worker
-  /** Stable id of this tab for network leader election. */
-  readonly tabId?: string
   readonly timeoutMs?: number
   /** Aborting closes the attachment at any point, including after it opened. */
   readonly signal?: AbortSignal
@@ -291,7 +118,7 @@ export async function connectTabWorkerOwner<S extends TabWorkerServicesHandle | 
   const lifetime = new AbortController()
   const worker = options.worker ?? new Worker(url, { type: 'module', name: options.workerName ?? `chronolog-owner:${options.profileId}` })
   const channel = new MessageChannel()
-  let services: S | undefined, session: WorkerApplicationSession | undefined, stopLeader: (() => void) | undefined
+  let services: S | undefined, session: WorkerApplicationSession | undefined
   let releasing: Promise<void> | undefined
 
   const postRetire = (): string | null => {
@@ -301,7 +128,6 @@ export async function connectTabWorkerOwner<S extends TabWorkerServicesHandle | 
   const release = (reason: unknown, unloading = false): Promise<void> => {
     if (releasing !== undefined) return releasing
     try { services?.closeNow?.() } catch { /* best effort */ }
-    try { stopLeader?.() } catch { /* ignore */ }
     globalThis.removeEventListener?.('pagehide', onPageHide)
     options.signal?.removeEventListener('abort', onExternalAbort)
     lifetime.abort(reason)
@@ -338,14 +164,6 @@ export async function connectTabWorkerOwner<S extends TabWorkerServicesHandle | 
     channel.port1.start()
     session = await attachWithin(channel.port1, options, lifetime.signal, timeoutMs)
     lifetime.signal.throwIfAborted()
-    stopLeader = coordinateNetworkLeader(options.profileId, {
-      ...(options.namespace === undefined ? {} : { namespace: options.namespace }),
-      ...(options.tabId === undefined ? {} : { tabId: options.tabId }),
-      signal: lifetime.signal,
-      onRole: active => {
-        try { worker.postMessage({ protocol, type: 'network-role', active }) } catch { /* ignore */ }
-      },
-    })
     if (options.pagehide !== 'ignore') globalThis.addEventListener?.('pagehide', onPageHide)
     const attached = session
     return Object.freeze({

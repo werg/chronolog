@@ -1,3 +1,4 @@
+import { observationVerificationBudget } from '@chronolog/materializer'
 /**
  * The kernel set of one replica and the history-admission (control) pass that feeds it:
  * - `main`: folds every admitted op this replica holds (its local state);
@@ -11,8 +12,8 @@
  * reducers need it, and a kernel built before it loaded is swapped for one that has it.
  */
 import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
-import { createPublicEvaluationStore, TopicKernel, type KernelOperationInput, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
-import { decodeLogGenesis, isControlTopic, type JsonValue } from '@chronolog/protocol'
+import { verifiedKeyExposures, type KeyExposure, ObservationContextTracker, observationEvidenceRefs, type VerifiedObservationContext, createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
+import { decodeLogGenesis, isControlTopic, PRIVATE_REDUCERS_PREFIX, type JsonValue } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { admissionOpRef, finalizedInputs, materializeControl } from './control-plane.js'
 import type { FactStore } from './fact-store.js'
@@ -35,6 +36,8 @@ export interface ReplicaKernelsOptions {
   readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>
   /** Called whenever the main kernel is replaced (its snapshot frontier goes with it). */
   readonly onReplace: () => void
+  /** Optional zero-overhead trace observer for main kernel operation outcomes. */
+  readonly onKernelTrace?: (event: KernelTraceEvent) => void
 }
 
 /** Inputs of one control pass. */
@@ -55,10 +58,27 @@ export interface ControlPassDeps {
   readonly holdControl?: boolean
   /** The control kernel dropped a restored frontier because an op sorted before it. */
   readonly onControlReset?: () => void
+  /** Wraps kernel materialization (the session lets fact ingestion run meanwhile). */
+  readonly whileMaterializing?: <T>(work: () => Promise<T>) => Promise<T>
+}
+
+function hasNonOpenSchedule(admission: JsonValue | null): boolean {
+  if (admission === null || typeof admission !== 'object' || Array.isArray(admission)) return false
+  const schedule = (admission as Readonly<Record<string, JsonValue>>).schedule
+  if (!Array.isArray(schedule) || schedule.length === 0) return false
+  return schedule.some(entry => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return true
+    const policy = (entry as Readonly<Record<string, JsonValue>>).policy
+    return policy === null || typeof policy !== 'object' || Array.isArray(policy) || (policy as Readonly<Record<string, JsonValue>>).mode !== 'open'
+  })
 }
 
 export class ReplicaKernels {
   readonly #o: ReplicaKernelsOptions
+  readonly #observations = new ObservationContextTracker()
+  #observationContext: VerifiedObservationContext | undefined
+  #keyExposures: readonly KeyExposure[] = []
+  get observationMissing(): readonly string[] { return [...this.#observations.missing] }
   #driver: SqliteBuiltinDriver | undefined
   #loading: Promise<SqliteBuiltinDriver> | undefined
   /** `$reducers` / `$mounts` configurations already scanned and found not to need SQLite. */
@@ -119,15 +139,44 @@ export class ReplicaKernels {
   /** A fresh kernel for this log (session blind mode unless `blind` is set; SQLite once loaded). */
   newKernel(options: { readonly blind?: boolean; readonly replaySliceMs?: number } = {}): TopicKernel {
     return new TopicKernel({
+      keyExposures: this.#keyExposures,
+      ...(this.#observationContext === undefined ? {} : { observationContext: this.#observationContext }),
       genesis: this.#o.genesisBytes,
       cas: this.#o.cas,
       branchInitialState: this.#branchInitialState,
       blindHostMode: options.blind ?? this.#o.blindHostMode,
+      ...(options.blind !== true && this.#o.onKernelTrace !== undefined ? { onKernelTrace: this.#o.onKernelTrace } : {}),
       ...(options.replaySliceMs === undefined ? {} : { replaySliceMs: options.replaySliceMs }),
       publicEvaluations: this.#publicEvaluations,
       ...this.#o.sandboxOptions,
       ...(this.#driver === undefined ? {} : { sqliteDriver: this.#driver }),
     })
+  }
+
+  readonly observationHistoryMissing = new Set<string>()
+
+  async refreshObservations(logId: string, facts: FactStore): Promise<void> {
+    for (const id of this.observationHistoryMissing) if (facts.holdsOp(id)) this.observationHistoryMissing.delete(id)
+    const refs = observationEvidenceRefs(facts.evidenceList(), logId)
+    const genesis = decodeLogGenesis(this.#o.genesisBytes)
+    const context = await this.#observations.update(refs, { cas: this.#o.cas,
+      fuelBudget: observationVerificationBudget(genesis.limits.maxFuel), maxMemoryBytes: genesis.limits.maxMemoryBytes,
+      sandboxOptions: { ...this.#o.sandboxOptions, ...(this.#driver === undefined ? {} : { sqliteDriver: this.#driver }) } })
+    const exposures = verifiedKeyExposures(facts.evidenceList(), logId)
+    if (JSON.stringify(exposures) === JSON.stringify(this.#keyExposures) && JSON.stringify(context.refs) === JSON.stringify(this.#observationContext?.refs ?? [])) return
+    // Evidence is not an arrival event applied to old state. It is an explicit new replay input.
+    // Never use an old frontier or a cached public evaluation under the new context.
+    facts.unpackAll()
+    for (const kernel of this.all()) for (const id of kernel.adoptedFrontierOpIds()) {
+      if (!facts.holdsOp(id)) this.observationHistoryMissing.add(id)
+    }
+    this.#observationContext = context
+    this.#keyExposures = exposures
+    for (const kernel of [this.#probe, this.#admittedControl]) if (kernel !== null) this.#retire(kernel)
+    this.#probe = null
+    this.#admittedControl = null
+    this.resetControl()
+    this.replace(this.newKernel())
   }
 
   /** Replace the control kernel by a fresh one that replays every held public op (private full replicas). */
@@ -144,15 +193,43 @@ export class ReplicaKernels {
     this.#control = next
   }
 
-  /** Swap the main kernel (frontier, final view and provisional snapshot state go with it). */
-  replace(next: TopicKernel): void {
+  /**
+   * Swap the main kernel (frontier, final view and provisional snapshot state go with it).
+   * `keepFrontier`: `next` resumes from the replaced kernel's adopted snapshot frontier
+   * (`rebuiltMain`), so the snapshot's trust state stays as it was.
+   */
+  replace(next: TopicKernel, options: { readonly keepFrontier?: boolean } = {}): void {
     next.enableFolding(this.#o.fold)
     if (next !== this.#main) this.#retire(this.#main)
     this.#main = next
     this.#mainHasSqlite = this.#driver !== undefined
     if (this.#final !== null) this.#retire(this.#final)
     this.#final = null
-    this.#o.onReplace()
+    if (options.keepFrontier !== true) this.#o.onReplace()
+  }
+
+  /**
+   * A fresh main kernel to rebuild into. When the current one rests on an adopted snapshot
+   * frontier whose ops this replica does not all hold (`held`), the new kernel resumes from that
+   * frontier and later ops are applied again on top of it (`resumed`): a replica that trusted a
+   * checkpoint never falls back to genesis plus the few ops it holds. Otherwise it starts from
+   * genesis and every held op replays exactly.
+   */
+  async rebuiltMain(held: (opId: string) => boolean): Promise<{ readonly kernel: TopicKernel; readonly resumed: boolean }> {
+    const next = this.newKernel()
+    const main = this.#main
+    if (main.hasAdoptedFrontier && !main.frontierHeld(held)) {
+      const base = await main.adoptedFrontierCache()
+      if (base !== null && await next.restoreSnapshotFrontier(base)) return { kernel: next, resumed: true }
+    }
+    return { kernel: next, resumed: false }
+  }
+
+  /** Replace the main kernel by `rebuiltMain(held)`; true when it resumed from the adopted frontier. */
+  async rebuildMain(held: (opId: string) => boolean): Promise<boolean> {
+    const { kernel, resumed } = await this.rebuiltMain(held)
+    this.replace(kernel, { keepFrontier: resumed })
+    return resumed
   }
 
   /**
@@ -202,6 +279,8 @@ export class ReplicaKernels {
     const loader = this.#loading ??= (async () => {
       const { createSqliteCasDriver } = await import('chronolog-db')
       const wasmModule = this.#o.sqliteWasmModule ?? (this.#o.sqliteWasmLoader !== undefined ? await this.#o.sqliteWasmLoader() : undefined)
+      // A reducer worker opens its own driver from the same compiled module.
+      this.#o.sandboxOptions.reducerHost?.useSqliteWasm?.(wasmModule)
       return createSqliteCasDriver({ ...(wasmModule === undefined ? {} : { wasmModule }) })
     })()
     try {
@@ -217,13 +296,25 @@ export class ReplicaKernels {
   async ensureSqlite(reducersOverride?: JsonValue | null, mountsOverride?: JsonValue | null): Promise<boolean> {
     if (this.#driver !== undefined) return !this.#mainHasSqlite
     const main = this.#main
-    const memoKey = `${reducersOverride !== undefined ? JSON.stringify(reducersOverride) : `hash:${main.topicHash('$reducers') ?? ''}`}\0${mountsOverride !== undefined ? JSON.stringify(mountsOverride) : `mhash:${main.topicHash('$mounts') ?? ''}`}`
+    const extraReducers: JsonValue[] = []
+    const extraHashes: string[] = []
+    if (!this.#o.blindHostMode && this.#o.privateLog) {
+      for (const name of Object.keys(main.topics)) {
+        if (!name.startsWith(PRIVATE_REDUCERS_PREFIX)) continue
+        const val = main.topic(name)
+        if (val !== null) {
+          extraReducers.push(val)
+          extraHashes.push(`${name}=${main.topicHash(name) ?? ''}`)
+        }
+      }
+    }
+    const memoKey = `${reducersOverride !== undefined ? JSON.stringify(reducersOverride) : `hash:${main.topicHash('$reducers') ?? ''}`}\0${mountsOverride !== undefined ? JSON.stringify(mountsOverride) : `mhash:${main.topicHash('$mounts') ?? ''}`}\0${extraHashes.sort().join(';')}`
     if (this.#negative.has(memoKey)) return false
     const reducersRaw = reducersOverride !== undefined ? reducersOverride : main.topic('$reducers')
     if (reducersRaw === null) return false
     const mountsRaw = mountsOverride !== undefined ? mountsOverride : main.topic('$mounts')
     const skip = (topic: string): boolean => this.#o.blindHostMode && this.#o.privateLog && !isControlTopic(topic)
-    const { needs, incomplete } = await reducersNeedSqlite(this.#o.cas, reducersRaw, mountsRaw, skip)
+    const { needs, incomplete } = await reducersNeedSqlite(this.#o.cas, reducersRaw, mountsRaw, skip, extraReducers)
     if (!needs) {
       if (!incomplete) {
         if (this.#negative.size > 64) this.#negative.clear()
@@ -263,16 +354,39 @@ export class ReplicaKernels {
       // kernel (the admission probe), so the main kernel never loses private ops or suffix
       // snapshots mid-rematerialization. Lockboxes are opened from the probe state (a superset;
       // keys are commitment-bound, so a key from an excluded rotation is never selected).
-      const controlOps = d.holdControl === true ? [] : publicOps
+      let controlOps = d.holdControl === true ? [] : publicOps
+      if (d.admission.pinnedFrontier !== null && this.#control.frontierOrderLength > 0 && controlOps.length > 0) {
+        const pf = d.admission.pinnedFrontier
+        const included = new Set(pf.includedOpIds)
+        controlOps = controlOps.filter(op => {
+          const ref = admissionOpRef(op)
+          return !(ref.authorTimestampMs <= pf.closedThroughMs && !included.has(ref.opId))
+        })
+      }
+      const meanwhile = d.whileMaterializing ?? (<T>(work: () => Promise<T>): Promise<T> => work())
+      const control = this.#control
       try {
-        await this.#control.materialize(controlOps)
+        await meanwhile(() => control.materialize(controlOps))
       } catch (error) {
         if (!(error instanceof Error) || error.message !== 'KERNEL_FRONTIER_REWIND') throw error
-        // An op sorts before a restored control frontier: replay every public op held.
-        this.#retire(this.#control)
-        this.#control = this.newKernel({ blind: true })
-        d.onControlReset?.()
-        await this.#control.materialize(controlOps)
+        // An op sorts before a restored control frontier. Without that frontier's public ops the
+        // control kernel keeps it and parks the op (`history/<opId>`) until they or a newer
+        // checkpoint arrive; with them it replays every public op held.
+        let parked = false
+        if (this.#control.hasAdoptedFrontier && !this.#control.frontierHeld(opId => d.facts.holdsOp(opId))) {
+          try {
+            await meanwhile(() => control.materialize(controlOps, { parkBeforeFrontier: true }))
+            parked = true
+          } catch (again) {
+            if (!(again instanceof Error) || again.message !== 'KERNEL_FRONTIER_REWIND') throw again
+          }
+        }
+        if (!parked) {
+          this.#retire(this.#control)
+          const fresh = this.#control = this.newKernel({ blind: true })
+          d.onControlReset?.()
+          await meanwhile(() => fresh.materialize(controlOps))
+        }
       }
       await d.keyGroups.unsealAvailable(this.#control)
       for (let hop = 0; hop < 8 && d.keyGroups.missingTreeCount > 0 && d.hasMirrors; hop++) {
@@ -284,20 +398,26 @@ export class ReplicaKernels {
       if (Object.keys(initial.topics).some(topic => !Object.hasOwn(this.#branchInitialState.topics, topic)) ||
           Object.keys(initial.executionState).some(group => !Object.hasOwn(this.#branchInitialState.executionState, group))) {
         this.#branchInitialState = initial
-        this.replace(this.newKernel())
+        await this.rebuildMain(opId => d.facts.holdsOp(opId))
       }
       await d.facts.decryptPending((group, epoch) => d.keyGroups.candidates(group, epoch))
       const all = d.facts.kernelInputs(this.#o.blindHostMode)
-      const pass = await materializeControl({
+      const evidence = d.facts.evidenceList()
+      const needAll = evidence.length > 0 || d.admission.pinnedFrontier !== null || hasNonOpenSchedule(this.#control.topic('$admission'))
+      const probe = this.#control
+      // Read from the facts before ingestion may run (`meanwhile`).
+      const admissionOps = [...(needAll ? d.facts.allKernelInputs(this.#o.blindHostMode) : all).values()].map(admissionOpRef)
+      const pass = await meanwhile(() => materializeControl({
         logId: d.logId,
-        probe: this.#control,
+        probe,
         publicOps: controlOps,
-        admissionOps: [...d.facts.allKernelInputs(this.#o.blindHostMode).values()].map(admissionOpRef),
-        evidence: d.facts.evidenceList(),
+        admissionOps,
+        evidence,
         pinnedFrontier: d.admission.pinnedFrontier,
         admitted: () => this.#admittedControl ??= this.newKernel({ blind: true }),
-      })
+      }))
       d.admission.decision = pass.admission
+      await d.facts.supersedeEvidence(pass.admission.supersededEvidence)
       await d.roster.refresh(pass.control)
       return { control: pass.control, all, rewrapped: await d.keyGroups.rewrapPendingLocalOps(pass.control) }
     }
@@ -325,6 +445,7 @@ export class ReplicaKernels {
         admitted: 'caller',
       })
       d.admission.decision = pass.admission
+      await d.facts.supersedeEvidence(pass.admission.supersededEvidence)
       return { control: pass.control, all, rewrapped: false }
     }
     d.admission.decision = await evaluateAdmission({
@@ -337,12 +458,29 @@ export class ReplicaKernels {
     return { control: this.#main, all, rewrapped: false }
   }
 
+  /** Restore both public history-admission passes when a caller vouches for a replay checkpoint. */
+  async restorePublicCheckpoint(policy: KernelMaterializedCache, finalized: KernelMaterializedCache): Promise<void> {
+    if (this.#probe !== null) this.#retire(this.#probe)
+    if (this.#final !== null) this.#retire(this.#final)
+    this.#probe = this.newKernel()
+    this.#probeHasSqlite = this.#driver !== undefined
+    this.#final = this.newKernel()
+    if (!await this.#probe.restoreSnapshotFrontier(policy) || !await this.#final.restoreSnapshotFrontier(finalized)) {
+      throw new Error('CHECKPOINT_POLICY_STATE_INVALID')
+    }
+  }
+
   /** Fold the finalized view under a closed history frontier (null clears it). */
   async materializeFinal(all: Iterable<KernelOperationInput>, decision: AdmissionDecision): Promise<TopicKernel | null> {
     if (decision.closedThroughMs === null) return null
     this.#final ??= this.newKernel()
     await this.#final.materialize(finalizedInputs(all, decision))
     return this.#final
+  }
+
+  /** The session is closing: no kernel waits for (or starts) a reducer call on a worker. */
+  abortReducerCalls(): void {
+    for (const kernel of [...this.all(), ...this.#retired]) kernel.abortReducerCalls()
   }
 
   dispose(): void {

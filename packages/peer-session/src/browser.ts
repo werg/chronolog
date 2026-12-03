@@ -11,10 +11,8 @@ export * from './definition.js'
 export { createApplicationBackend } from './application-backend.js'
 export {
   TAB_OWNER_PROTOCOL,
-  coordinateNetworkLeader,
   connectTabWorkerOwner,
   createTabWorkerIdentity,
-  type NetworkLeaderOptions,
   type ConnectTabWorkerOwnerOptions,
   type TabWorkerAttachment,
   type TabWorkerServicesHandle,

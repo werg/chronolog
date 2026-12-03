@@ -7,7 +7,7 @@ import {
   type ComputationResult, type LogGenesis, type OperationCore, type SignedOperation,
 } from '@chronolog/protocol'
 import {
-  casRef, ContentAddressedStore, decodeDerivationNode, lookupSharedPath, MemoryBytesStore,
+  casRef, ContentAddressedStore, decodeDerivationNode, derivationInput, MemoryBytesStore,
   parseCasRef, putBlobDag, putDerivationNode,
 } from '@chronolog/records'
 import { branchStateHash } from './branch-bootstrap.js'
@@ -61,10 +61,15 @@ function base(checkpoint: ReplayCheckpoint): ReplayCheckpointBase {
 
 async function removeSignedBody(cas: ContentAddressedStore, checkpoint: ReplayCheckpoint, opId: string): Promise<void> {
   const index = await readReplayHistoryIndex(cas, checkpoint.historyRef)
-  const value = await lookupSharedPath(cas, index.operationsRef, [opId, 'signed', 'coreBytes'])
-  expect(value).toBeDefined()
-  await cas.deleteNodes([parseCasRef(value!.ref)], 'public')
-  await cas.deleteNodes([parseCasRef(value!.ref)], 'private')
+  let h = 0x811c9dc5
+  for (let i = 0; i < opId.length; i++) { h ^= opId.charCodeAt(i); h = Math.imul(h, 0x01000193) }
+  const bucketHash = index.buckets[(h >>> 0) % 256]
+  expect(bucketHash).not.toBeNull()
+  const bucketNode = await cas.get(bucketHash!)
+  expect(bucketNode).not.toBeNull()
+  // Delete every signed-op body node linked by this bucket so readReplayHistory fails while headers remain readable.
+  await cas.deleteNodes(bucketNode!.links, 'public')
+  await cas.deleteNodes(bucketNode!.links, 'private')
 }
 
 async function evaluate(cas: ContentAddressedStore, computation: ComputationResult, trustedReplayBases: readonly ComputationResult[] = [], partition: 'public' | 'private' = 'public') {
@@ -132,12 +137,12 @@ describe('composed replay checkpoints', () => {
     })
     expect(requested).toEqual([bytesToHex(b.opId)])
     expect(composed.cache).toEqual(expected.cache)
-    expect(composed.inclusions).toEqual(expected.inclusions)
+    expect(composed.opIds).toEqual(expected.opIds)
     expect(composed.historyRef).toBe(expected.historyRef)
     expect(composed.derivation.outputRef).toBe(expected.derivation.outputRef)
     const drv = decodeDerivationNode((await f.cas.get(parseCasRef(composed.derivation.drvRef)))!.bytes)
-    expect(drv.inputs.base).toBeDefined()
-    expect((await readReplayHistory(f.cas, drv.inputs.operations!)).map(entry => bytesToHex(entry.opId))).toEqual([bytesToHex(b.opId)])
+    expect(derivationInput(drv, 'base')).toBeDefined()
+    expect((await readReplayHistory(f.cas, derivationInput(drv, 'operations')!)).map(entry => bytesToHex(entry.opId))).toEqual([bytesToHex(b.opId)])
     expect((await evaluate(f.cas, composed.derivation, [first.derivation])).outputRef).toBe(composed.derivation.outputRef)
     await expect(evaluate(f.cas, composed.derivation)).rejects.toThrow()
     await expect(evaluate(f.cas, composed.derivation, [{ ...first.derivation, outputRef: expected.derivation.outputRef }])).rejects.toThrow()
@@ -186,7 +191,7 @@ describe('composed replay checkpoints', () => {
     const drv = decodeDerivationNode((await f.cas.get(parseCasRef(composed.derivation.drvRef)))!.bytes)
     const forgedBase = casRef(await f.cas.put(encodeRecord({ format: 'chronolog-replay-base/v1', computation: forged, verification: 'replayed' }),
       [parseCasRef(forged.drvRef), parseCasRef(forged.outputRef)], 'public'))
-    const altered = await putDerivationNode(f.cas, { ...drv, inputs: { ...drv.inputs, base: forgedBase } }, 'public')
+    const altered = await putDerivationNode(f.cas, { ...drv, inputs: drv.inputs.map(i => i.name === 'base' ? { name: 'base', ref: forgedBase } : i) }, 'public')
     await expect(evaluate(f.cas, { ...composed.derivation, drvRef: altered.ref }, [forged])).rejects.toThrow('REPLAY_BASE_INVALID')
   })
 
@@ -216,7 +221,7 @@ describe('composed replay checkpoints', () => {
     const full = await f.compile([later, earlier])
     expect(composed.derivation).toEqual(full.derivation)
     const drv = decodeDerivationNode((await f.cas.get(parseCasRef(composed.derivation.drvRef)))!.bytes)
-    expect(drv.inputs.base).toBeUndefined()
+    expect(derivationInput(drv, 'base')).toBeUndefined()
     await removeSignedBody(f.cas, first, bytesToHex(later.opId))
     f.signed.delete(bytesToHex(later.opId))
     await expect(f.compile([earlier], base(first))).rejects.toThrow('KERNEL_FRONTIER_REWIND')
@@ -252,7 +257,7 @@ describe('composed replay checkpoints', () => {
     for (let i = 0; i < 65; i++) current = await f.compile([await f.op(3 + i)], base(current))
     await expect(evaluate(f.cas, current.derivation)).rejects.toThrow('REPLAY_BASE_DEPTH_LIMIT')
     const drv = decodeDerivationNode((await f.cas.get(parseCasRef(current.derivation.drvRef)))!.bytes)
-    const boundary = decodeRecord<{ computation: ComputationResult }>((await f.cas.get(parseCasRef(drv.inputs.base!)))!.bytes).computation
+    const boundary = decodeRecord<{ computation: ComputationResult }>((await f.cas.get(parseCasRef(derivationInput(drv, 'base')!)))!.bytes).computation
     expect((await evaluate(f.cas, current.derivation, [boundary])).outputRef).toBe(current.derivation.outputRef)
   })
 
@@ -294,7 +299,7 @@ describe('composed replay checkpoints', () => {
     const first = await createReplayCheckpoint({ genesis, cas: f.cas, inputs: [a], signedOperation: f.signedOperation,
       branchInitialState: { topics: { counter: 7 }, executionState: {} } })
     const drv = decodeDerivationNode((await f.cas.get(parseCasRef(first.derivation.drvRef)))!.bytes)
-    await f.cas.deleteNodes([parseCasRef(drv.inputs.origin!)], 'private')
+    await f.cas.deleteNodes([parseCasRef(derivationInput(drv, 'origin')!)], 'private')
     await removeSignedBody(f.cas, first, bytesToHex(a.opId))
     f.signed.delete(bytesToHex(a.opId))
     const composed = await createReplayCheckpoint({ genesis, cas: f.cas, inputs: [b], signedOperation: f.signedOperation, base: base(first) })

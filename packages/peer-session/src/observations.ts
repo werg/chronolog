@@ -1,0 +1,244 @@
+import { observationVerificationBudget } from '@chronolog/materializer'
+import { bytesToHex } from '@chronolog/canonical'
+import { decodeSignedOperation, verifySignedOperation, type JsonValue, type LogGenesis, type SignedOperation } from '@chronolog/protocol'
+import { decodeCasNode, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
+import {
+  reconcileReplayObservations, verifyPublicObservation, observationEvidenceRefs, observationContextKey, VerifiedObservationContext, normalizeObservationDisclosure, observationDisclosureId, observationId, putObservationDisclosure, createObservationCertificate, createReplayCheckpoint, normalizeObservationCertificate,
+  putObservationCertificate,
+  type ObservationCertificate, type ObservationDisclosure, type ObservationProjection, type QuickJsSandboxOptions, type VerifiedObservation,
+} from '@chronolog/materializer'
+import type { ApplicationSession } from './session.js'
+import type { AdmissionEvidence } from '@chronolog/authority'
+import type { SessionCasNode } from './session-model.js'
+
+export interface ObservationPacket {
+  readonly certificate: ObservationCertificate
+  readonly disclosure?: ObservationDisclosure
+  readonly casNodes: readonly SessionCasNode[]
+}
+
+function isArray(value: unknown): boolean { return Array.isArray(value) }
+
+interface SessionObservationOptions {
+  readonly logId: string
+  readonly session: Pick<ApplicationSession, 'submit' | 'updateReducers' | 'query' | 'topic' | 'mergeFacts' | 'recordKeyExposures' | 'admitMember' | 'rotateEpoch'>
+  readonly evidence: () => readonly AdmissionEvidence[]
+  readonly genesis: LogGenesis
+  readonly cas: ContentAddressedStore
+  readonly sandboxOptions: () => QuickJsSandboxOptions
+  readonly publicOperations: () => Promise<readonly Uint8Array[]>
+  readonly requiredCoverage: () => readonly string[]
+  readonly flush: () => Promise<void>
+}
+
+/** Public/control export and independent verification; no membership or disclosure grant is implied. */
+export class SessionObservations {
+  constructor(private readonly options: SessionObservationOptions) {}
+  #attempted = ''
+  #reconciling = false
+  #closed = false
+  #maintenanceTimer: ReturnType<typeof setTimeout> | undefined
+  /** Local background work only; evidence, never completion order, determines consensus. */
+  maintain(context: VerifiedObservationContext | undefined): void {
+    if (this.#closed || !context || this.#reconciling || !Object.values(context.values).some(v => v !== null && typeof v === 'object' && !Array.isArray(v) && (v as Record<string,JsonValue>).status === 'reconciling')) return
+    const key = context.refs.join(',')
+    if (key === this.#attempted) return
+    this.#attempted = key
+    this.#reconciling = true
+    // Run after the current materialization lane, since reconcile itself waits for that lane.
+    this.#maintenanceTimer=setTimeout(() => { if(this.#closed)return; void this.reconcile().catch(() => { this.#attempted='' }).finally(() => { this.#reconciling = false }) }, 0)
+  }
+
+
+  close():void { this.#closed=true;clearTimeout(this.#maintenanceTimer) }
+
+  /** Bind a source's device-grant semantics to target-local roles. */
+  async trustDevices(input:{readonly source:string;readonly replaceDevices?:readonly string[];readonly policy:{readonly topic:string;readonly accountId?:string;readonly writer?:boolean;readonly administrator?:boolean;readonly publisher?:boolean;readonly scopes?:readonly string[]}}) {
+    await this.options.session.recordKeyExposures()
+    const keys=this.options.session.topic('$keys') as {groups?:Record<string,{currentEpoch:number;epochs:Record<string,{mailboxVerifyKey?:string}>}>} | null
+    for (const [group,state] of Object.entries(keys?.groups??{})) {
+      if(state.currentEpoch>=0 && !state.epochs[String(state.currentEpoch)]?.mailboxVerifyKey) {
+        const repair=await this.options.session.rotateEpoch({group})
+        if((await repair.operation.materialized()).outcome!=='accepted')throw new Error('OBSERVATION_KEY_MIGRATION_REQUIRED')
+      }
+    }
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$admission',input:{source:input.source,policy:input.policy,...(input.replaceDevices ? {replaceDevices:input.replaceDevices} : {}),action:'setObservationSource'}}]})
+  }
+
+  /** A source-controlled grant is specific to one target, key set and permanent generation. */
+  async authorizeDevice(input:{readonly target:string;readonly publicKey:string;readonly wrapKey:string;readonly pqWrapKey?:string;readonly generation?:string}) {
+    await this.options.flush()
+    const generation=input.generation ?? bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
+    const reducers=this.options.session.topic('$reducers') as {topics?:Record<string,{module?:string}>} | null
+    if (!reducers?.topics?.$devices) {
+      const op=await this.options.session.updateReducers({topics:{$devices:{module:'chronolog/device-grants'}}})
+      if ((await op.materialized()).outcome!=='accepted') throw new Error('DEVICE_GRANTS_BINDING_REJECTED')
+    } else if (reducers.topics.$devices.module!=='chronolog/device-grants') throw new Error('DEVICE_GRANTS_BINDING_CONFLICT')
+    const issued=await this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$devices',input:{target:input.target,publicKey:input.publicKey,wrapKey:input.wrapKey,...(input.pqWrapKey ? {pqWrapKey:input.pqWrapKey} : {}),generation,action:'issue'}}]})
+    if ((await issued.materialized()).outcome!=='accepted') throw new Error('DEVICE_GRANT_REJECTED')
+    const defined=await this.defineExport({name:'grant-'+generation,projection:{kind:'query',topic:'$devices',input:{generation}},recipients:[input.target],disclosure:'full-replay'})
+    if ((await defined.materialized()).outcome!=='accepted') throw new Error('DEVICE_GRANT_DISCLOSURE_REJECTED')
+    return {source:this.options.logId,generation,packet:await this.share('grant-'+generation,input.target)}
+  }
+
+  async revokeDevice(generation:string) {
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$devices',input:{action:'revoke',generation}}]})
+  }
+
+  async admitDevice(input:{readonly packet:ObservationPacket;readonly source:string;readonly generation:string;readonly publicKey:string;readonly wrapKey:string;readonly pqWrapKey?:string}) {
+    await this.receive(input.packet)
+    const state=this.options.session.topic('$admission') as {admission?:{observationSources?:Record<string,{reader?:boolean;writer?:boolean;administrator?:boolean;publisher?:boolean;scopes?:string[]}>}} | null
+    const grant=state?.admission?.observationSources?.[input.source]
+    if (!grant) throw new Error('OBSERVATION_SOURCE_NOT_CONFIGURED')
+    return this.options.session.admitMember({...grant,publicKey:input.publicKey,wrapKey:input.wrapKey,...(input.pqWrapKey ? {pqWrapKey:input.pqWrapKey} : {}),observed:{source:input.source,generation:input.generation}})
+  }
+
+  async export(projection: ObservationProjection): Promise<ObservationPacket> {
+    await this.options.flush()
+    if (this.options.genesis.privateLog && (projection.kind === 'device-authorized' || !projection.topic.startsWith('$'))) throw new Error('OBSERVATION_PRIVATE_EXPORT_UNSUPPORTED')
+    const raw = await this.options.publicOperations()
+    const signed = new Map<string, SignedOperation>()
+    const inputs = []
+    for (const bytes of raw) {
+      const op = decodeSignedOperation(bytes), verified = await verifySignedOperation(op)
+      if (verified.core.visibility !== 'public') throw new Error('OBSERVATION_PUBLIC_SCOPE_REQUIRED')
+      signed.set(bytesToHex(verified.opId), op)
+      inputs.push(verified)
+    }
+    if (this.options.requiredCoverage().some(id => !signed.has(id))) throw new Error('OBSERVATION_HISTORY_UNAVAILABLE')
+    const scope = this.options.genesis.privateLog ? 'control' : 'state'
+    const checkpoint = await createReplayCheckpoint({ genesis: this.options.genesis, cas: this.options.cas, inputs,
+      scope, evidence: this.options.evidence(), signedOperation: async id => signed.get(id) ?? null, sandboxOptions: this.options.sandboxOptions() })
+    const certificate = await createObservationCertificate(checkpoint.derivation, projection, { cas: this.options.cas, sandboxOptions: this.options.sandboxOptions() })
+    const ref = await putObservationCertificate(this.options.cas, certificate)
+    const nodes = await this.options.cas.collectSubgraph([parseCasRef(ref)], { allowedPartition: 'public', maxNodes: 100_000, maxBytes: 64 * 1024 * 1024 })
+    const held = new Set(nodes.map(node => node.hash))
+    if (nodes.reduce((sum, node) => sum + node.bytes.byteLength, 0) > 64 * 1024 * 1024 || nodes.some(node => decodeCasNode(node.bytes).links.some(link => !held.has(link)))) throw new Error('OBSERVATION_PACKET_INCOMPLETE')
+    return { certificate, casNodes: nodes.map(node => ({ hash: node.hash, bytes: node.bytes, partition: 'public' })) }
+  }
+
+  async verify(packet: ObservationPacket): Promise<VerifiedObservation> {
+    const certificate=normalizeObservationCertificate(packet.certificate)
+    if (!isArray(packet.casNodes) || packet.casNodes.length > 100_000 || packet.casNodes.some(node => node.partition !== 'public')) throw new Error('OBSERVATION_PACKET_INVALID')
+    if (packet.casNodes.reduce((sum, node) => sum + node.bytes.byteLength, 0) > 64 * 1024 * 1024) throw new Error('OBSERVATION_PACKET_TOO_LARGE')
+    await this.options.cas.putManyVerified(packet.casNodes)
+    const id=await putObservationCertificate(this.options.cas,certificate)
+    await verifyPublicObservation({ref:id,cas:this.options.cas,fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,sandboxOptions:this.options.sandboxOptions()})
+    return {certificate,id,assurance:'proof' in certificate?'proved-from-genesis':'replayed-from-genesis'}
+  }
+
+  /** A target-local grant to observe. It conveys no source membership or key material. */
+  async connect(input: { readonly name: string; readonly source: string; readonly projection: ObservationProjection; readonly exportName?: string }) {
+    await this.options.flush()
+    const reducers = this.options.session.topic('$reducers') as { topics?: Record<string, {module?: string}> } | null
+    const binding = reducers?.topics?.$observations
+    if (binding === undefined) {
+      const op = await this.options.session.updateReducers({topics: {$observations:{module:'chronolog/observations'}}})
+      const result = await op.materialized()
+      if (result.outcome !== 'accepted') throw new Error(`OBSERVATION_BINDING_REJECTED:${result.rejectionCode}`)
+    } else if (binding.module !== 'chronolog/observations') throw new Error('OBSERVATION_BINDING_CONFLICT')
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$observations',input:{name:input.name,source:input.source,projection:input.projection,...(input.exportName ? {exportName:input.exportName} : {}),action:'configure'} as unknown as JsonValue}]})
+  }
+
+  /** Durable evidence is independent of the operation outcomes it may retract. */
+  async receive(packet: ObservationPacket): Promise<VerifiedObservation> {
+    const verified = await this.verify(packet)
+    let ref = await putObservationCertificate(this.options.cas, verified.certificate)
+    if (packet.disclosure !== undefined) {
+      const d = normalizeObservationDisclosure(packet.disclosure)
+      if (d.target !== this.options.logId || d.computationRef !== observationId(verified.certificate)) throw new Error('OBSERVATION_RECIPIENT_MISMATCH')
+      ref = observationDisclosureId(d)
+    }
+    await VerifiedObservationContext.verify([ref], {cas:this.options.cas,
+      fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,
+      sandboxOptions:this.options.sandboxOptions()})
+    await this.options.session.mergeFacts({publicOps:[],encryptedEnvelopes:[],casNodes:[],retentions:[],
+      evidence:[{kind:'observation',payload:{logId:this.options.logId,certificate:ref},data:null}]})
+    return verified
+  }
+
+  async get(name: string) { return (await this.options.session.query('$observations',{name})).value }
+
+  async disconnect(name: string) {
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$observations',input:{action:'disable',name}}]})
+  }
+
+
+  /** Full-replay consent includes verification history, not just the projected value. */
+  async defineExport(input: {readonly name:string;readonly projection:ObservationProjection;readonly recipients:readonly string[];readonly disclosure:'full-replay'}) {
+    await this.options.flush()
+    const reducers = this.options.session.topic('$reducers') as {topics?:Record<string,{module?:string}>} | null
+    const binding = reducers?.topics?.$exports
+    if (binding === undefined) {
+      const op = await this.options.session.updateReducers({topics:{$exports:{module:'chronolog/exports'}}})
+      const result = await op.materialized()
+      if (result.outcome !== 'accepted') throw new Error(`OBSERVATION_BINDING_REJECTED:${result.rejectionCode}`)
+    } else if (binding.module !== 'chronolog/exports') throw new Error('OBSERVATION_BINDING_CONFLICT')
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$exports',input:{name:input.name,projection:input.projection,recipients:input.recipients,disclosure:input.disclosure,action:'define'} as unknown as JsonValue}]})
+  }
+
+  /** Disable reliance on an export; retained replay witnesses can still prove its withdrawal. */
+  async withdrawExport(name:string) {
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$exports',input:{action:'withdraw',name}}]})
+  }
+
+  async share(name:string,target:string):Promise<ObservationPacket> {
+    await this.options.flush()
+    const policy = (await this.options.session.query('$exports',{name})).value as {projection?:ObservationProjection;recipients?:string[];disclosure?:string} | null
+    if (!policy?.projection || policy.disclosure !== 'full-replay' || !policy.recipients?.includes(target)) throw new Error('OBSERVATION_DISCLOSURE_DENIED')
+    const packet = await this.export(policy.projection)
+    if (!('replay' in packet.certificate)) throw new Error('OBSERVATION_REPLAY_REQUIRED')
+    const permission = await createObservationCertificate(packet.certificate.replay,{kind:'json-path',topic:'$exports',path:[name]},
+      {cas:this.options.cas,sandboxOptions:this.options.sandboxOptions()})
+    // Re-check the permission from the exact exported replay, even if source state moved meanwhile.
+    const value = permission.result.value as {recipients?:string[];disclosure?:string;projection?:JsonValue} | null
+    if (value?.disclosure !== 'full-replay' || !value.recipients?.includes(target)) throw new Error('OBSERVATION_DISCLOSURE_DENIED')
+    const ref = await putObservationDisclosure(this.options.cas,packet.certificate,permission,target,name)
+    const disclosure = normalizeObservationDisclosure({format:'chronolog-disclosure/v1',target,exportName:name,
+      computationRef:observationId(packet.certificate),policyRef:observationId(permission)})
+    const nodes = await this.options.cas.collectSubgraph([parseCasRef(ref)],{allowedPartition:'public',maxNodes:100000,maxBytes:64*1024*1024})
+    const held = new Set(nodes.map(n=>n.hash))
+    if (nodes.reduce((sum,n)=>sum+n.bytes.length,0)>64*1024*1024 || nodes.some(n=>decodeCasNode(n.bytes).links.some(link=>!held.has(link)))) throw new Error('OBSERVATION_PACKET_INCOMPLETE')
+    return {certificate:packet.certificate,disclosure,casNodes:nodes}
+  }
+
+
+  /** Reconcile disclosed replay witnesses locally. Proof-only unions wait for a witness holder. */
+  async reconcile():Promise<{readonly reconciled:number;readonly pending:number}> {
+    await this.options.flush()
+    const groups = new Map<string,{certificates:ObservationCertificate[];exports:Set<string>}>()
+    const refs = observationEvidenceRefs(this.options.evidence(),this.options.logId)
+    for (const ref of refs) {
+      let verdict
+      try {
+        const value:unknown = await verifyPublicObservation({ref,cas:this.options.cas,fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),
+          maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,sandboxOptions:this.options.sandboxOptions()})
+        verdict=value as {certificate:ObservationCertificate;disclosure?:{target:string;exportName:string}}
+      } catch { continue }
+      const c = verdict.certificate, key = observationContextKey(c.source,c.projection)
+      const group = groups.get(key) ?? {certificates:[],exports:new Set<string>()}
+      group.certificates.push(c)
+      if (verdict.disclosure?.target === this.options.logId) group.exports.add(verdict.disclosure.exportName)
+      groups.set(key,group)
+    }
+    let reconciled=0,pending=0
+    for (const group of groups.values()) {
+      let certificate
+      try {certificate=await reconcileReplayObservations(group.certificates,{fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,cas:this.options.cas,sandboxOptions:this.options.sandboxOptions(),support:[...groups.values()].flatMap(g=>g.certificates).filter(c=>c.source===group.certificates[0]!.source)})}
+      catch {pending++;continue}
+      if (certificate === null) continue
+      const out:string[]=[]
+      if (group.exports.size === 0) out.push(await putObservationCertificate(this.options.cas,certificate))
+      else for (const name of group.exports) {
+        const policy=await createObservationCertificate(certificate.replay,{kind:'json-path',topic:'$exports',path:[name]},
+          {cas:this.options.cas,sandboxOptions:this.options.sandboxOptions()})
+        out.push(await putObservationDisclosure(this.options.cas,certificate,policy,this.options.logId,name))
+      }
+      await this.options.session.mergeFacts({publicOps:[],encryptedEnvelopes:[],casNodes:[],retentions:[],
+        evidence:out.map(ref=>({kind:'observation',payload:{logId:this.options.logId,certificate:ref},data:null}))})
+      reconciled++
+    }
+    return {reconciled,pending}
+  }
+
+}

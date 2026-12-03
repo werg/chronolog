@@ -42,7 +42,8 @@ assert.equal(git(['rev-parse', 'HEAD']).trim(), source, 'Signals source commit c
 assert.equal(git(['status', '--porcelain', '--untracked-files=all', '--', ...inputs]).trim(), changed,
   'Signals package inputs changed during packaging');
 
-const dirty = Boolean(changed), suffix = `${source.slice(0, 8)}${dirty ? '-dirty' : ''}`, version = `0.0.0-g${suffix}`;
+const baseVersion = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
+const dirty = Boolean(changed), suffix = `${source.slice(0, 8)}${dirty ? '-dirty' : ''}`, version = `${baseVersion}-g${suffix}`;
 await mkdir(output, { recursive: true });
 await writeFile(join(output, 'index.mjs'), bundled.outputFiles[0].contents);
 for (const [name, text] of declarations) await writeFile(join(output, name), text);

@@ -34,7 +34,36 @@ export type {
   CheckpointBootstrapSnapshot,
 } from './session.js'
 export type * from './session-types.js'
-export type { SnapshotDelta, SnapshotRejection, SnapshotTrustMode } from './snapshot.js'
+export type { SessionObservations, ObservationPacket } from './observations.js'
+export type { ObservationCertificate, ObservationProjection, VerifiedObservation } from '@chronolog/materializer'
+export type { SnapshotDelta, SnapshotRejection, SnapshotTraceEvent, SnapshotTrustMode } from './snapshot.js'
+export type { KeyGroupTraceEvent, GroupVisibility, VisibleMember } from './key-groups.js'
+export { resolveTopicName, plainTopicName, groupsBindingName } from './topic-names.js'
+export {
+  MEMBER_POLICY_BINDING,
+  MEMBER_POLICY_TOPIC_NAME,
+  isAgentMember,
+  isMemberSelector,
+  isOwnerMember,
+  matchesPolicy,
+  memberAccount,
+  memberPolicyOf,
+  memberPolicyTopic,
+  ownerAccountsOf,
+  policyHolders,
+  type MemberPolicy,
+  type PolicyMember,
+} from './group-policy.js'
+export {
+  assertSnapshotFsmInvariants,
+  effectiveSnapshotTrust,
+  isCurrentAdmin,
+  stepSnapshotFsm,
+  type SnapshotFsmAction,
+  type SnapshotFsmState,
+} from './snapshot-fsm.js'
+// Runtime derivation helpers live in './kernel' (they load the materializer); the passive index re-exports types only.
+export type { DerivationTrust, DerivationSanction, DerivationTrustOptions, PublicationDerivationInput, VerificationMode } from './derivation-trust.js'
 export type * from './operation.js'
 export * from './genesis.js'
 export * from './branches.js'
@@ -49,6 +78,7 @@ export * from '@chronolog/authority'
  */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 export { keyedMapEntries, keyedMapGet, keyedMapKeys, type KeyedMap } from './keyed-map.js'
+export { CAS_GRANT_MIN_HOLDERS, INLINE_LOCKBOX_BYTES, LOCKBOX_BUCKET_FORMAT, LOCKBOX_GRANT_FORMAT, LOCKBOX_SET_FORMAT, readLockboxFromSet, resolveGrantedBox, writeLockboxGrant, writeLockboxSet } from './lockbox-set.js'
 export {
   bytesToHex,
   hexToBytes,
@@ -68,18 +98,41 @@ export {
   operationIdDigest,
   compareOperationOrder,
   isControlTopic,
+  isApplicationTopic,
+  DEFAULT_KEY_GROUP,
+  PRIVATE_REDUCERS_PREFIX,
+  PRIVATE_SEALS_PREFIX,
+  PRIVATE_PUBLICATIONS_PREFIX,
+  privateReducersTopic,
+  privateSealsTopic,
+  privatePublicationsTopic,
+  privateGroupTopic,
+  selfIdentifiedGroupOf,
   normalizeJsonValue,
   DEFAULT_RUNTIME_MANIFEST,
   DEFAULT_GENESIS_LIMITS,
   FUEL_POLICY_VERSION,
+  MAX_CONTROL_OP_BYTES,
+  CHRONOLOG_VERSION,
+  CHRONOLOG_PROTOCOL_VERSIONS,
+  CHRONOLOG_RUNTIME_INFO,
+  isValidSemver,
+  parseSemver,
+  compareSemver,
+  checkRuntimeManifestCompatibility,
 } from '@chronolog/protocol'
 export type {
+  ChronologRuntimeInfo,
+  ParsedSemver,
+  RuntimeCompatibilityResult,
+  TopicUpgradePolicy,
   EventPayload,
   FuelPolicy,
   LogGenesis,
   JsonValue,
   OperationAssumption,
   OperationAssumptionsConfig,
+  OperationAttestation,
   OperationCore,
   OperationVisibility,
   ReducersConfig,
@@ -90,6 +143,7 @@ export type {
   TopicUpdate,
 } from '@chronolog/protocol'
 export { STANDARD_MODULE_SOURCES, STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
+export { createWorkerReducerHost, WorkerReducerHost, type ReducerHost, type ReducerLane, type ReducerSandbox, type ReducerWorkerEndpoint, type WorkerReducerHostOptions } from '@chronolog/materializer/reducer-host'
 export type { ApplicationPeerLink, ApplicationPeerConnectOptions, ApplicationPeerDiagnostics, ApplicationPeerLinkStats, ApplicationPeerLiveDiagnostics } from './network.js'
 export type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
 export * from './live-view.js'
@@ -102,7 +156,7 @@ export * from './ergonomics.js'
 export * from './guarded-tx.js'
 export type * from './content.js'
 export { createApplicationBackend } from './application-backend.js'
-export { connectHttpSync, httpSyncFactId, HTTP_SYNC_SOURCE, type HttpSyncLink, type HttpSyncLinkOptions, type HttpSyncLinkResult } from './http-sync-link.js'
+export { connectHttpSync, httpSyncFactId, HTTP_SYNC_SOURCE, stageHttpSyncFacts, type HttpSyncLink, type HttpSyncLinkOptions, type HttpSyncLinkResult } from './http-sync-link.js'
 export { createApplicationOwner } from './session-owner.js'
 export type * from './owner-types.js'
 export {
@@ -149,12 +203,23 @@ export {
   parseCasRef,
   tryParseCasRef,
   computeBlobDagHash,
+  sha1Bytes,
+  sha1Hex,
+  gitBlobHash,
+  gitBlobHashBytes,
+  gitTreeHashFromFiles,
+  encodeGitCommitPayload,
+  computeGitCommitSha1,
   type BytesStore,
   type CasPartition,
   type PutPackageInput,
   type ChronologPackageNode,
   type ChronologTreeNode,
   type ChronologDerivationNode,
+  type GitFileMode,
+  type GitSpecialFileMode,
+  type GitIdentity,
+  type GitCommitHashInput,
 } from '@chronolog/records'
 export {
   collectCasRefsFromValue,
@@ -182,3 +247,5 @@ export async function queryFederatedSql(
 ): ReturnType<typeof QueryFederatedSqlFn> {
   return (await import('./sql-extensions.js')).queryFederatedSql(...args)
 }
+
+export { followObservation } from './sharing.js'

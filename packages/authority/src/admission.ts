@@ -1,16 +1,13 @@
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { canonicalComputationAttestationMessage, canonicalEventPayload, canonicalJson, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, signComputationAttestation, verifyEd25519, type ComputationResult, type JsonValue } from '@chronolog/protocol'
+import { canonicalClaimMessage, canonicalEventPayload, canonicalJson, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, HOST_PASS_CAPABILITIES, signClaim, verifyEd25519, type ComputationResult, type JsonValue } from '@chronolog/protocol'
 import { hex, recordDigest, signRecord, verifyRecord, type Signed, type SigningIdentity } from './codec.js'
-
-export interface AdmissionInclusion {
-  readonly opId: string
-  readonly authorTimestampMs: bigint
-  readonly author: string
-}
 
 /**
  * Canonical checkpoint payload attested by external evidence (notary signature,
  * M-of-N quorum, optimistic proposal, Merkle/L1 anchor, or surgical descent anchor).
+ * Its covered operation IDs live in public CAS in the one shared coverage format
+ * (`putCoverage` / `readCoverageIds`: a `chronolog-coverage/v1` blob or a history root),
+ * so the signed record stays small at any history size and is never re-encoded inline.
  */
 export interface AdmissionCheckpointPayload {
   readonly logId: string
@@ -21,7 +18,14 @@ export interface AdmissionCheckpointPayload {
   readonly stateRoot: string
   /** The exact CAS input computation and its claimed state output. Hashes identify, replay verifies. */
   readonly derivation: ComputationResult
-  readonly inclusions: readonly AdmissionInclusion[]
+  /** `cas:sha256-…` of the exact covered op IDs; their set digest is `includedSetDigest`. */
+  readonly coverageRef: string
+}
+
+/** Is this a checkpoint payload with a well-formed coverage reference? */
+export function hasCheckpointCoverage(payload: unknown): payload is AdmissionCheckpointPayload {
+  const ref = (payload as Partial<AdmissionCheckpointPayload> | null)?.coverageRef
+  return typeof ref === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(ref)
 }
 
 /**
@@ -58,6 +62,12 @@ export interface AdmissionDecision {
   readonly latestCheckpoint: AdmissionEvidence | null
   readonly verifiedEvidence: readonly AdmissionEvidence[]
   readonly equivocations: readonly AdmissionEquivocation[]
+  /**
+   * Verified evidence a later verified record of the same scope contains, signed by at least its
+   * signers (never for an equivocating signer). It changes nothing in this decision, so replicas
+   * drop it: evaluation then costs the latest coverage, not checkpoints x history.
+   */
+  readonly supersededEvidence: readonly AdmissionEvidence[]
 }
 
 export interface AdmissionEvaluatorInput {
@@ -79,6 +89,7 @@ export interface RawAdmissionEvaluation {
   readonly verifiedEvidenceIndices?: readonly number[]
   readonly latestCheckpointIndex?: number | null
   readonly equivocations?: readonly AdmissionEquivocation[]
+  readonly supersededEvidenceIndices?: readonly number[]
 }
 
 export type AdmissionEvaluator = (
@@ -106,6 +117,7 @@ export function computeAdmissionScopeId(
 }
 
 export function checkpointPayloadToJson(payload: AdmissionCheckpointPayload): JsonValue {
+  if (!hasCheckpointCoverage(payload)) throw new Error('CHECKPOINT_COVERAGE_REF_INVALID')
   return {
     logId: payload.logId,
     ...(payload.scopeId === undefined ? {} : { scopeId: payload.scopeId }),
@@ -114,11 +126,7 @@ export function checkpointPayloadToJson(payload: AdmissionCheckpointPayload): Js
     historyDigest: payload.historyDigest,
     stateRoot: payload.stateRoot,
     derivation: { ...payload.derivation },
-    inclusions: payload.inclusions.map(i => ({
-      opId: i.opId,
-      authorTimestampMs: Number(i.authorTimestampMs),
-      author: i.author,
-    })),
+    coverageRef: payload.coverageRef,
   }
 }
 
@@ -126,7 +134,7 @@ export function canonicalAdmissionCheckpointMessage(payload: AdmissionCheckpoint
   hex(payload.logId)
   hex(payload.stateRoot)
   hex(payload.historyDigest)
-  return canonicalComputationAttestationMessage({
+  return canonicalClaimMessage({
     format: 'chronolog-attestation/v1', kind: 'checkpoint',
     ...payload.derivation, context: checkpointPayloadToJson(payload),
   })
@@ -138,7 +146,7 @@ export async function signAdmissionCheckpoint(
   signer: SigningIdentity,
 ): Promise<{ readonly signer: string; readonly signature: string }> {
   canonicalAdmissionCheckpointMessage(payload)
-  const signed = await signComputationAttestation({
+  const signed = await signClaim({
     kind: 'checkpoint', ...payload.derivation, context: checkpointPayloadToJson(payload),
   }, signer.publicKey, signer.privateKey)
   return { signer: signed.signer, signature: signed.signature }
@@ -263,6 +271,9 @@ export async function evaluateAdmission(options: {
     latestCheckpoint,
     verifiedEvidence,
     equivocations: raw?.equivocations ?? [],
+    supersededEvidence: [...new Set(raw?.supersededEvidenceIndices ?? [])]
+      .filter(idx => verifiedIndices.has(idx) && options.evidence[idx] !== latestCheckpoint)
+      .map(idx => options.evidence[idx]!),
   }
 }
 
@@ -275,13 +286,22 @@ export const HOST_ATTESTATION_DOMAIN = 'chronolog/host-attestation/v2'
  * materializing log, whose `expiresAtMs` is not after the admitting operation's
  * `authorTimestampMs`, or whose `issuedAt` puts that timestamp outside
  * `[issuedAt - HOST_ATTESTATION_SKEW_MS, issuedAt + HOST_ATTESTATION_MAX_AGE_MS]`
- * (`hostAttestationTimeError`).
+ * (`hostAttestationTimeError`). `grant` names what the record is: `member` (the default when
+ * absent) admits a member through `setMember`; `pass` is a host pass (`HostPassPayload`), which
+ * never admits a member. A member record may carry `groups`, the account's host-verified org groups
+ * (at most 256 distinct lowercase ids, ascending), which `read.groups` branch policies read and
+ * `refreshAttestation` updates.
  */
 export interface HostAttestationPayload {
   readonly logId: string
   readonly publicKey: string
   readonly issuedAt: number
   readonly expiresAtMs: number
+  /**
+   * `'member'` (or absent) admits a member; `'pass'` is a host pass (`HostPassPayload`). Typed
+   * through the index signature: an optional named property would add `undefined`, which
+   * `JsonValue` does not allow for consumers without `exactOptionalPropertyTypes`.
+   */
   readonly [field: string]: JsonValue
 }
 
@@ -337,10 +357,43 @@ export async function verifyHostAttestationV2<T extends HostAttestationPayload>(
   if (!/^[0-9a-f]{64}$/u.test(hostPublicKeyHex) || !/^[0-9a-f]{128}$/u.test(attestation.signature)) return false
   const p = attestation.payload
   if (p === null || typeof p !== 'object' || p.logId !== expected.logId) return false
+  if (p.grant !== undefined && p.grant !== 'member') return false
   if (hostAttestationTimeError(p, expected.atMs) !== null) return false
   let msg: Uint8Array
   try { msg = hostAttestationMessage(p) } catch { return false }
   return verifyEd25519(hexToBytes(hostPublicKeyHex), msg, hexToBytes(attestation.signature))
+}
+
+/**
+ * A host pass: the same `chronolog/host-attestation/v2` record with `grant: 'pass'`, the
+ * `capabilities` it carries (a subset of `HOST_PASS_CAPABILITIES`, i.e. `writer`) and its
+ * `expiresAtMs`, attached to `OperationCore.attestation`. `chronolog/admission` honours it per
+ * operation under the policy's `passes`, never on a private log, and never as a member admission.
+ */
+export interface HostPassPayload extends HostAttestationPayload {
+  readonly grant: 'pass'
+  readonly capabilities: readonly string[]
+}
+
+/** Sign a host pass (`grant: 'pass'`) with the page's host attestation key. */
+export async function signHostPass(
+  payload: {
+    readonly logId: string
+    readonly publicKey: string
+    readonly capabilities: readonly string[]
+    readonly issuedAt: number
+    readonly expiresAtMs: number
+    readonly [field: string]: JsonValue
+  },
+  hostIdentity: SigningIdentity,
+): Promise<{ readonly payload: HostPassPayload; readonly signature: string }> {
+  const raw: unknown = payload.capabilities
+  const caps: readonly string[] = Array.isArray(raw) ? raw.filter((c): c is string => typeof c === 'string') : []
+  if (!Array.isArray(raw) || caps.length !== raw.length || caps.length === 0 || caps.some(c => !HOST_PASS_CAPABILITIES.includes(c))) {
+    throw Object.assign(new Error('HOST_PASS_CAPABILITIES_INVALID'), { code: 'HOST_PASS_CAPABILITIES_INVALID' })
+  }
+  const full: HostPassPayload = { ...payload, capabilities: [...caps], grant: 'pass' }
+  return signHostAttestationV2(full, hostIdentity)
 }
 
 /** Verify a signed CBOR record (helper re-exported for host/client consumers). */

@@ -47,6 +47,12 @@ export interface HttpSyncPayload {
    * root equals it has converged without another request.
    */
   readonly root?: RangeSummary
+  /**
+   * Reply only: owed ids (wanted by the client, or found missing on its side) the server lists as
+   * held but cannot serve (a host tombstone: evicted, or covered by a checkpoint). The client
+   * counts them as settled instead of asking again.
+   */
+  readonly unavailable?: readonly string[]
 }
 
 /** A pushed fact the store refused. `retryable` refusals (quota, transient) may succeed later. */
@@ -73,6 +79,8 @@ export interface BlindSyncPutResult {
 
 const MAX_REJECTION_CODE = 64
 
+/** Owed ids a handler reads per reply while filling it past unservable ones. */
+const MAX_OWED_SCAN = 4 * 512
 /** Range entries per message (both directions). */
 export const HTTP_SYNC_MAX_RANGES = 256
 /** Fact pairs / wanted ids per message. */
@@ -209,6 +217,7 @@ export function encodeHttpSyncPayload(payload: HttpSyncPayload): Uint8Array {
   if (payload.rejected !== undefined && payload.rejected.length > 0) map.set('rejected', encodeRejections(payload.rejected.map(r => [r.id, r.code, r.retryable === true])))
   if (payload.casRejected !== undefined && payload.casRejected.length > 0) map.set('casRejected', encodeRejections(payload.casRejected.map(r => [r.hash, r.code, r.retryable === true])))
   if (payload.root !== undefined) map.set('root', [BigInt(payload.root.count), payload.root.fp])
+  if (payload.unavailable !== undefined && payload.unavailable.length > 0) map.set('unavailable', [...payload.unavailable])
   return encodeCanonicalCbor(map)
 }
 
@@ -229,6 +238,7 @@ export function decodeHttpSyncPayload(bytes: Uint8Array, maxBytes = 16 * 1024 * 
   if (accepted !== undefined && (typeof accepted !== 'bigint' || accepted < 0n || accepted > BigInt(HTTP_SYNC_MAX_ITEMS))) throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
   const rejected = decodeRejections(map.get('rejected'), HTTP_SYNC_MAX_ITEMS).map(([id, code, retryable]) => ({ id, code, ...(retryable ? { retryable: true } : {}) }))
   const casRejected = decodeRejections(map.get('casRejected'), 256).map(([hash, code, retryable]) => ({ hash, code, ...(retryable ? { retryable: true } : {}) }))
+  const unavailable = decodeStringList(map.get('unavailable'), HTTP_SYNC_MAX_ITEMS)
   const rootRaw = map.get('root')
   let root: RangeSummary | undefined
   if (rootRaw !== undefined) {
@@ -252,6 +262,7 @@ export function decodeHttpSyncPayload(bytes: Uint8Array, maxBytes = 16 * 1024 * 
     ...(rejected.length > 0 ? { rejected } : {}),
     ...(casRejected.length > 0 ? { casRejected } : {}),
     ...(root === undefined ? {} : { root }),
+    ...(unavailable.length > 0 ? { unavailable } : {}),
   }
 }
 
@@ -278,10 +289,22 @@ function decodeRejections(raw: CborValue | undefined, max: number): [string, str
  * Implementations verify incoming signatures / permissions / CAS reachability inside `putFacts`
  * and report every fact or CAS node they refuse (with a reason code, and `retryable` when a later
  * attempt may succeed) so the client never counts a refused node as delivered.
+ *
+ * `listIds` may list ids the store holds but cannot serve (tombstones: evicted, or covered by a
+ * checkpoint), so replicas that hold them never offer them again. `getFacts` leaves such ids out;
+ * the handler then fills the reply with servable facts past them and reports them `unavailable`.
  */
 export interface BlindSyncStore {
   listIds(scope: HttpSyncScope): Promise<FactIdSet | readonly string[]>
+  /** The facts of `ids` the store can serve; an id it leaves out is reported `unavailable`. */
   getFacts(scope: HttpSyncScope, ids: readonly string[]): Promise<readonly HttpSyncFactItem[]>
+  /**
+   * Order the ids one reply owes the client (all of them, deduplicated, in digest order) before
+   * the handler takes the first reply-limit's worth: oldest first (for example by store sequence)
+   * lets the client materialize in near author-time order across replies. Ids left out are
+   * reported `unavailable` (known unservable without reading them); ids not owed are ignored.
+   */
+  orderOwed?(scope: HttpSyncScope, ids: readonly string[]): readonly string[] | Promise<readonly string[]>
   putFacts(
     scope: HttpSyncScope,
     items: readonly HttpSyncFactItem[],
@@ -379,17 +402,39 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
     const replyWant = step.want.slice(0, HTTP_SYNC_MAX_ITEMS)
     if (replyWant.length < step.want.length) more = true
 
-    const owed = [...new Set([...incoming.want, ...step.push])]
-    const toSendIds = owed.slice(0, Math.min(maxPushPerReply, HTTP_SYNC_MAX_ITEMS))
-    if (toSendIds.length < owed.length) more = true
-    const rawItems = toSendIds.length > 0 ? await options.store.getFacts(scope, toSendIds) : []
-    const boundedPush: HttpSyncFactItem[] = []
-    let pushBytes = 0
-    for (const item of rawItems) {
-      if (pushBytes + item.bytes.byteLength > maxPushBytesPerReply && boundedPush.length > 0) { more = true; break }
-      boundedPush.push(item)
-      pushBytes += item.bytes.byteLength
+    const owedSet = new Set([...incoming.want, ...step.push])
+    let owed = [...owedSet]
+    const unavailable: string[] = []
+    if (options.store.orderOwed !== undefined && owed.length > 0) {
+      const ordered: string[] = []
+      for (const id of await options.store.orderOwed(scope, owed)) if (owedSet.delete(id)) ordered.push(id)
+      // Owed ids the store's order left out are known unservable.
+      unavailable.push(...owedSet)
+      owed = ordered
     }
+    // Fill the reply with servable facts, reading past ids the store lists but cannot serve
+    // (reported `unavailable`, so the client stops asking for them) up to a bounded scan.
+    const maxItems = Math.min(maxPushPerReply, HTTP_SYNC_MAX_ITEMS)
+    const boundedPush: HttpSyncFactItem[] = []
+    let pushBytes = 0, scanned = 0, full = false
+    while (!full && scanned < owed.length && scanned < MAX_OWED_SCAN && unavailable.length < HTTP_SYNC_MAX_ITEMS) {
+      const chunk = owed.slice(scanned, scanned + Math.min(maxItems - boundedPush.length, HTTP_SYNC_MAX_ITEMS - unavailable.length))
+      const byId = new Map((await options.store.getFacts(scope, chunk)).map(item => [item.id, item]))
+      let used = 0
+      for (const id of chunk) {
+        const item = byId.get(id)
+        if (item === undefined) { unavailable.push(id); used++; continue }
+        if (boundedPush.length >= maxItems || (pushBytes + item.bytes.byteLength > maxPushBytesPerReply && boundedPush.length > 0)) { full = true; break }
+        boundedPush.push(item)
+        pushBytes += item.bytes.byteLength
+        used++
+      }
+      scanned += used
+      if (boundedPush.length >= maxItems) full = true
+    }
+    if (scanned < owed.length) more = true
+    const replyUnavailable = unavailable.slice(0, HTTP_SYNC_MAX_ITEMS)
+    if (replyUnavailable.length < unavailable.length) more = true
 
     const casNodes = incoming.casWant !== undefined && incoming.casWant.length > 0 && options.store.getCasNodes !== undefined
       ? await options.store.getCasNodes(scope, incoming.casWant)
@@ -408,6 +453,7 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
       ...(rejected.length > 0 ? { rejected } : {}),
       ...(casRejected.length > 0 ? { casRejected } : {}),
       root: localIds.summary(''),
+      ...(replyUnavailable.length > 0 ? { unavailable: replyUnavailable } : {}),
     })
     const headers = new Headers(options.headers)
     headers.set('Content-Type', HTTP_SYNC_V3_MEDIA_TYPE)
@@ -442,12 +488,31 @@ export interface HttpSyncLocalFacts {
   readonly onReceive: (items: readonly HttpSyncFactItem[], casNodes: readonly MirrorCasNode[]) => Promise<readonly string[]>
   readonly casPush?: readonly MirrorCasNode[]
   readonly casWant?: readonly string[]
+  /** Supply CAS nodes the host asks for while reconciling a fact. */
+  readonly getCasNodes?: (hashes: readonly string[]) => Promise<readonly MirrorCasNode[]>
   /**
    * Ids known to be missing on the server (for example facts authored locally since the last
    * completed round). They ride in the first request next to the root summary, so one new fact
    * costs one request instead of a range descent.
    */
   readonly optimisticPush?: readonly string[]
+  /**
+   * Ids this side counts as held without holding them (for example the envelopes an adopted,
+   * not yet settled snapshot covers): compared as held, never offered. They are asked for once
+   * by id (no range descent) until the server serves them or reports them `unavailable`.
+   */
+  readonly settled?: Iterable<string>
+  /**
+   * Ids this side counts as held for good without holding them (the ops a settled adopted frontier
+   * covers): compared as held, never offered, never asked for.
+   */
+  readonly covered?: Iterable<string>
+  /**
+   * Called before the call returns (also when it fails) when `onReceive` only staged what it
+   * accepted: store it now (one merge per call, or per bounded chunk) and return the staged ids
+   * that were not stored after all. Any such id fails `converged`.
+   */
+  readonly flush?: () => Promise<readonly string[]>
   readonly signal?: AbortSignal
 }
 
@@ -458,15 +523,51 @@ export interface HttpSyncReconcileResult {
   /** True when the final root fingerprints matched; false when the budget ran out or no progress was possible. */
   readonly converged: boolean
   readonly meta?: Readonly<Record<string, unknown>>
-  /** Pushed facts the server refused permanently (or after `maxRetries` retryable refusals). */
+  /**
+   * Pushed facts the server still refused after `maxRetries` retryable refusals. They fail
+   * `converged`: a later call may deliver them.
+   */
   readonly rejected?: readonly HttpSyncRejection[]
+  /**
+   * Facts of `local.ids` the server refused for good (a non-retryable refusal, such as `auth` for
+   * a read-only member's write), in this call or an earlier one on this client. They are left out
+   * of the comparison and never offered again until `resetRefused`, so they do not fail
+   * `converged`: it then means the server holds everything else this side holds, and this side
+   * holds everything the server holds.
+   */
+  readonly refused?: readonly HttpSyncRejection[]
   /** Pushed CAS nodes the server refused permanently (or after `maxRetries` retryable refusals). */
   readonly casRejected?: readonly HttpSyncCasRejection[]
+  /**
+   * Ids the server lists as held but cannot serve (`HttpSyncPayload.unavailable`), in this call
+   * or an earlier one on this client, that this side does not hold. They count as held in the
+   * comparison and are never asked for again until `resetUnavailable`, so they do not fail
+   * `converged`: it then means this side holds everything the server can serve.
+   */
+  readonly unavailable?: readonly string[]
+  /** Ids this call pushed that the server took (its reply did not refuse them): now held there. */
+  readonly delivered?: readonly string[]
 }
 
 export interface HttpSyncClient {
   readonly baseUrl: string
   reconcile(scope: HttpSyncScope, local: HttpSyncLocalFacts): Promise<HttpSyncReconcileResult>
+  /** Facts the server refused for good on this client (`HttpSyncReconcileResult.refused`), per scope. */
+  refused(scope: HttpSyncScope): readonly HttpSyncRejection[]
+  /**
+   * Forget the facts the server refused for good (one scope, or both), so the next `reconcile`
+   * compares and offers them again. Call it when the author's standing may have changed (its
+   * membership or roles): a fact refused for `auth` may be accepted now.
+   */
+  resetRefused(scope?: HttpSyncScope): void
+  /** Ids the server reported it cannot serve on this client (`HttpSyncReconcileResult.unavailable`), per scope. */
+  unavailable(scope: HttpSyncScope): readonly string[]
+  /**
+   * Forget the ids the server reported unavailable (one scope, or both), so the next `reconcile`
+   * asks for them again. Call it when what the server serves this side may have changed (its
+   * membership or roles).
+   */
+  resetUnavailable(scope?: HttpSyncScope): void
 }
 
 /**
@@ -486,6 +587,14 @@ export interface HttpSyncClient {
  * server lacks (`optimisticPush`) with the root summary, the server pushes a sole surplus fact it
  * can name from the fingerprints (`soleSurplus`), and every reply carries the server's root so
  * matching roots end the call without a confirming request.
+ *
+ * The client remembers, per scope, the facts the server refused for good (non-retryable
+ * refusals) and leaves them out of every later comparison and offer until `resetRefused`, so a
+ * fact the server never stores neither fails `converged` nor is pushed again every round. Likewise
+ * it remembers the ids the server lists but cannot serve (`unavailable`) and counts them as held
+ * until `resetUnavailable`, so a host's tombstones neither fail `converged` nor are asked for again.
+ * Ids this side lists but `getFacts` cannot produce (held in name only: superseded admission
+ * evidence) that the server lacks are left out of the comparison too, so they never fail `converged`.
  */
 export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOptions = {}): HttpSyncClient {
   const base = baseUrl.replace(/\/+$/u, '')
@@ -497,139 +606,230 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
   const retryDelayMs = options.retryDelayMs ?? 100
   const headersFor = async (): Promise<Readonly<Record<string, string>>> =>
     typeof options.headers === 'function' ? await options.headers() : options.headers ?? {}
+  const refusedByScope: Record<HttpSyncScope, Map<string, HttpSyncRejection>> = { control: new Map(), mailbox: new Map() }
+  // Ids `local.ids` lists that `getFacts` cannot produce (held in name only, such as superseded
+  // admission evidence whose body was dropped) and the server lacks: left out of the comparison,
+  // like a refusal for good, until this side delivers the body or stops listing the id.
+  const withheldByScope: Record<HttpSyncScope, Set<string>> = { control: new Set(), mailbox: new Set() }
+  const unavailableByScope: Record<HttpSyncScope, Set<string>> = { control: new Set(), mailbox: new Set() }
 
   return {
     baseUrl: base,
-    async reconcile(scope, local) {
-      let rounds = 0, pushed = 0, pulled = 0
-      let lastMeta: Readonly<Record<string, unknown>> | undefined
-      let pendingCasPush: readonly MirrorCasNode[] = local.casPush ?? [], pendingCasWant = local.casWant ?? []
-      const summaries: ReconcileRange[] = [], lists: ReconcileRange[] = []
-      const pushQueue = new Set<string>(), wantQueue = new Set<string>()
-      for (const id of local.optimisticPush ?? []) if (local.ids.has(id)) pushQueue.add(id)
-      // Retryable refusals wait here (with backoff) and are re-sent; permanent ones are reported.
-      const retryFacts = new Set<string>()
-      let retryCas: MirrorCasNode[] = []
-      const attempts = new Map<string, number>()
-      const rejected = new Map<string, HttpSyncRejection>(), casRejected = new Map<string, HttpSyncCasRejection>()
-      let backoffMs = 0
-      const retry = (key: string, retryable: boolean | undefined): boolean => {
-        const n = (attempts.get(key) ?? 0) + 1
-        attempts.set(key, n)
-        if (retryable !== true || n > maxRetries) return false
-        backoffMs = Math.max(backoffMs, retryDelayMs * 2 ** (n - 1))
-        return true
-      }
-      const finish = (converged: boolean): HttpSyncReconcileResult => ({
-        rounds, pushed, pulled, converged,
-        ...(lastMeta === undefined ? {} : { meta: lastMeta }),
-        ...(rejected.size > 0 ? { rejected: [...rejected.values()] } : {}),
-        ...(casRejected.size > 0 ? { casRejected: [...casRejected.values()] } : {}),
-      })
-
-      while (rounds < maxRounds) {
-        // ---- one pass, starting from the root ----
-        // A small set sends its ids themselves as the root range (a v3 `ids` range at prefix ''),
-        // so the server answers with everything either side lacks in one round trip; a larger
-        // set starts from the root summary and descends.
-        if (local.ids.count('') <= ROOT_ID_LIST_MAX) lists.push({ prefix: '', ids: local.ids.ids('') })
-        else summaries.push(local.ids.summary(''))
-        let passRounds = 0, progress = 0, more = false, exchanged = false
-        while (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length > 0 && rounds < maxRounds) {
-          local.signal?.throwIfAborted()
-          if (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length === 0) {
-            // Only refused items are left: back off, then re-send them.
-            await sleep(backoffMs, local.signal)
-            backoffMs = 0
-            for (const id of retryFacts) pushQueue.add(id)
-            retryFacts.clear()
-            pendingCasPush = retryCas
-            retryCas = []
-          }
-          rounds++; passRounds++
-          const ranges = summaries.splice(0, CLIENT_SUMMARIES_PER_REQUEST)
-          ranges.push(...lists.splice(0, HTTP_SYNC_MAX_RANGES - ranges.length))
-          const pushIds = take(pushQueue, maxPush)
-          const want = take(wantQueue, HTTP_SYNC_MAX_ITEMS)
-          const pushItems: HttpSyncFactItem[] = []
-          let pushBytes = 0
-          for (const item of pushIds.length > 0 ? await local.getFacts(pushIds) : []) {
-            if (pushItems.length > 0 && pushBytes + item.bytes.byteLength > maxPushBytes) { pushQueue.add(item.id); continue }
-            pushItems.push(item); pushBytes += item.bytes.byteLength
-          }
-          const sentCas = pendingCasPush.slice(0, 256)
-          const sentCasWant = pendingCasWant.slice(0, 256)
-          const body = encodeHttpSyncPayload({
-            format: 'chronolog-http-sync/v3',
-            ranges,
-            push: pushItems,
-            want,
-            ...(sentCas.length > 0 ? { casPush: sentCas } : {}),
-            ...(sentCasWant.length > 0 ? { casWant: sentCasWant } : {}),
-          })
-
-          const resp = await doFetch(`${base}/sync/${scope}`, {
-            method: 'POST',
-            headers: { ...await headersFor(), 'Content-Type': HTTP_SYNC_V3_MEDIA_TYPE },
-            body: body.slice(),
-            ...(local.signal === undefined ? {} : { signal: local.signal }),
-          })
-          if (!resp.ok) {
-            const failure = new Error(`HTTP_SYNC_FAILED:${resp.status}`) as Error & { status?: number; retryAfterMs?: number }
-            failure.status = resp.status
-            const retryAfter = retryAfterMs(resp.headers.get('Retry-After'))
-            if (retryAfter !== undefined) failure.retryAfterMs = retryAfter
-            throw failure
-          }
-          const reply = decodeHttpSyncPayload(new Uint8Array(await resp.arrayBuffer()))
-          if (reply.meta !== undefined) lastMeta = reply.meta
-          if (reply.more === true) more = true
-          // Only now is the request delivered: refused nodes and facts are never counted as sent.
-          pendingCasPush = pendingCasPush.slice(sentCas.length)
-          pendingCasWant = pendingCasWant.slice(sentCasWant.length)
-          const sentById = new Map(sentCas.map(node => [node.hash, node]))
-          let casStored = sentCas.length
-          for (const r of reply.casRejected ?? []) {
-            const node = sentById.get(r.hash)
-            if (node === undefined) continue
-            casStored--
-            if (retry(`cas:${r.hash}`, r.retryable)) retryCas.push(node)
-            else casRejected.set(r.hash, { hash: r.hash, code: r.code, ...(r.retryable === true ? { retryable: true } : {}) })
-          }
-          const pushedIds = new Set(pushItems.map(item => item.id))
-          for (const r of reply.rejected ?? []) {
-            if (!pushedIds.has(r.id)) continue
-            if (retry(`fact:${r.id}`, r.retryable)) retryFacts.add(r.id)
-            else rejected.set(r.id, { id: r.id, code: r.code, ...(r.retryable === true ? { retryable: true } : {}) })
-          }
-          pushed += pushItems.length
-          progress += Math.min(pushItems.length, reply.accepted ?? 0) + Math.max(0, casStored)
-
-          if (reply.push.length > 0 || (reply.casPush?.length ?? 0) > 0) {
-            const offered = new Set(reply.push.map(item => item.id))
-            const accepted = (await local.onReceive(reply.push, reply.casPush ?? [])).filter(id => offered.has(id) && !local.ids.has(id))
-            for (const id of accepted) local.ids.add(id)
-            pulled += accepted.length; progress += accepted.length
-          }
-          if (reply.ranges.length > 0 || reply.push.length > 0 || reply.want.length > 0) exchanged = true
-
-          const step = reconcileRanges(local.ids, reply.ranges)
-          for (const range of step.reply) ('ids' in range ? lists : summaries).push(range)
-          for (const id of [...reply.want, ...step.push]) if (!rejected.has(id) && !retryFacts.has(id)) pushQueue.add(id)
-          for (const id of step.want) if (!local.ids.has(id)) wantQueue.add(id)
-          // The server's post-request root equals ours and nothing is queued: converged, no confirming request.
-          if (reply.root !== undefined && sameSummary(reply.root, local.ids.summary('')) &&
-            summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length === 0) {
-            return finish(rejected.size === 0 && casRejected.size === 0)
-          }
-        }
-        if (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length > 0) break // budget exhausted mid-pass
-        // A single round with nothing exchanged means the root fingerprints matched.
-        if (passRounds === 1 && !exchanged && !more) return finish(rejected.size === 0 && casRejected.size === 0)
-        if (progress === 0) break // nothing new can move (rejected or unverifiable facts)
-      }
-      return finish(false)
+    refused: scope => [...refusedByScope[scope].values()],
+    resetRefused(scope) {
+      if (scope === undefined) { refusedByScope.control.clear(); refusedByScope.mailbox.clear() }
+      else refusedByScope[scope].clear()
     },
+    unavailable: scope => [...unavailableByScope[scope]],
+    resetUnavailable(scope) {
+      if (scope === undefined) { unavailableByScope.control.clear(); unavailableByScope.mailbox.clear() }
+      else unavailableByScope[scope].clear()
+    },
+    async reconcile(scope, local) {
+      let result: HttpSyncReconcileResult
+      try {
+        result = await reconcileOnce(scope, local)
+      } catch (error) {
+        await local.flush?.().catch(() => undefined)
+        throw error
+      }
+      const lost = await local.flush?.() ?? []
+      return lost.length === 0 ? result : { ...result, converged: false }
+    },
+  }
+
+  async function reconcileOnce(scope: HttpSyncScope, local: HttpSyncLocalFacts): Promise<HttpSyncReconcileResult> {
+    let rounds = 0, pushed = 0, pulled = 0
+    let lastMeta: Readonly<Record<string, unknown>> | undefined
+    let pendingCasPush: readonly MirrorCasNode[] = local.casPush ?? [], pendingCasWant = local.casWant ?? []
+    const answeredCas = new Set<string>()
+    const summaries: ReconcileRange[] = [], lists: ReconcileRange[] = []
+    const pushQueue = new Set<string>(), wantQueue = new Set<string>()
+    // The comparison view `ids` is `local.ids`, or a copy while it differs: without the facts the
+    // server refused for good, with the ids it cannot serve and the ids this side counts as
+    // settled (both held in name only: never offered).
+    const refused = refusedByScope[scope], unavailable = unavailableByScope[scope], withheld = withheldByScope[scope]
+    for (const id of withheld) if (!local.ids.has(id)) withheld.delete(id)
+    const settled = new Set<string>()
+    for (const id of local.settled ?? []) if (!local.ids.has(id)) settled.add(id)
+    const covered = new Set<string>()
+    for (const id of local.covered ?? []) if (!local.ids.has(id) && !settled.has(id)) covered.add(id)
+    let ids = local.ids
+    const nameOnly = (id: string): boolean => (unavailable.has(id) || settled.has(id) || covered.has(id)) && !local.ids.has(id)
+    const rebuild = (): void => {
+      const view = new FactIdSet()
+      for (const id of local.ids.ids('')) if (!refused.has(id) && !withheld.has(id)) view.add(id)
+      for (const id of unavailable) view.add(id)
+      for (const id of settled) view.add(id)
+      for (const id of covered) view.add(id)
+      ids = view
+    }
+    if (unavailable.size > 0 || settled.size > 0 || covered.size > 0 || withheld.size > 0 || [...refused.keys()].some(id => local.ids.has(id))) rebuild()
+    // Settled ids are asked for once by id; those the server cannot serve come back `unavailable`.
+    for (const id of settled) if (!unavailable.has(id)) wantQueue.add(id)
+    for (const id of local.optimisticPush ?? []) if (ids.has(id) && !nameOnly(id)) pushQueue.add(id)
+    // Retryable refusals wait here (with backoff) and are re-sent; permanent ones are reported.
+    const retryFacts = new Set<string>()
+    let retryCas: MirrorCasNode[] = []
+    const attempts = new Map<string, number>()
+    const rejected = new Map<string, HttpSyncRejection>(), casRejected = new Map<string, HttpSyncCasRejection>()
+    const delivered = new Set<string>()
+    let backoffMs = 0
+    const retry = (key: string, retryable: boolean | undefined): boolean => {
+      const n = (attempts.get(key) ?? 0) + 1
+      attempts.set(key, n)
+      if (retryable !== true || n > maxRetries) return false
+      backoffMs = Math.max(backoffMs, retryDelayMs * 2 ** (n - 1))
+      return true
+    }
+    const refusedHeld = (): HttpSyncRejection[] => [...refused.values()].filter(r => local.ids.has(r.id))
+    const unavailableHeld = (): string[] => [...unavailable].filter(id => !local.ids.has(id))
+    const finish = (converged: boolean): HttpSyncReconcileResult => ({
+      rounds, pushed, pulled, converged,
+      ...(lastMeta === undefined ? {} : { meta: lastMeta }),
+      ...(rejected.size > 0 ? { rejected: [...rejected.values()] } : {}),
+      ...(casRejected.size > 0 ? { casRejected: [...casRejected.values()] } : {}),
+      ...(refusedHeld().length > 0 ? { refused: refusedHeld() } : {}),
+      ...(unavailableHeld().length > 0 ? { unavailable: unavailableHeld() } : {}),
+      ...(delivered.size > 0 ? { delivered: [...delivered] } : {}),
+    })
+
+    while (rounds < maxRounds) {
+      // ---- one pass, starting from the root ----
+      // A small set sends its ids themselves as the root range (a v3 `ids` range at prefix ''),
+      // so the server answers with everything either side lacks in one round trip; a larger
+      // set starts from the root summary and descends.
+      if (ids.count('') <= ROOT_ID_LIST_MAX) lists.push({ prefix: '', ids: ids.ids('') })
+      else summaries.push(ids.summary(''))
+      let passRounds = 0, progress = 0, more = false, exchanged = false, newlyRefused = false
+      while (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length > 0 && rounds < maxRounds) {
+        local.signal?.throwIfAborted()
+        if (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length === 0) {
+          // Only refused items are left: back off, then re-send them.
+          await sleep(backoffMs, local.signal)
+          backoffMs = 0
+          for (const id of retryFacts) pushQueue.add(id)
+          retryFacts.clear()
+          pendingCasPush = retryCas
+          retryCas = []
+        }
+        rounds++; passRounds++
+        const ranges = summaries.splice(0, CLIENT_SUMMARIES_PER_REQUEST)
+        ranges.push(...lists.splice(0, HTTP_SYNC_MAX_RANGES - ranges.length))
+        const pushIds = take(pushQueue, maxPush)
+        const want = take(wantQueue, HTTP_SYNC_MAX_ITEMS)
+        const pushItems: HttpSyncFactItem[] = []
+        let pushBytes = 0
+        const produced = new Set<string>()
+        for (const item of pushIds.length > 0 ? await local.getFacts(pushIds) : []) {
+          produced.add(item.id)
+          if (pushItems.length > 0 && pushBytes + item.bytes.byteLength > maxPushBytes) { pushQueue.add(item.id); continue }
+          pushItems.push(item); pushBytes += item.bytes.byteLength
+        }
+        // An id this side lists but cannot produce: the server lacks it and never will get it
+        // from here. Compare without it, or the roots never match (`converged` stays false).
+        let withheldNow = false
+        for (const id of pushIds) if (!produced.has(id) && local.ids.has(id) && !withheld.has(id)) { withheld.add(id); withheldNow = true }
+        if (withheldNow) { rebuild(); newlyRefused = true }
+        const sentCas = pendingCasPush.slice(0, 256)
+        const sentCasWant = pendingCasWant.slice(0, 256)
+        const body = encodeHttpSyncPayload({
+          format: 'chronolog-http-sync/v3',
+          ranges,
+          push: pushItems,
+          want,
+          ...(sentCas.length > 0 ? { casPush: sentCas } : {}),
+          ...(sentCasWant.length > 0 ? { casWant: sentCasWant } : {}),
+        })
+
+        const resp = await doFetch(`${base}/sync/${scope}`, {
+          method: 'POST',
+          headers: { ...await headersFor(), 'Content-Type': HTTP_SYNC_V3_MEDIA_TYPE },
+          body: body.slice(),
+          ...(local.signal === undefined ? {} : { signal: local.signal }),
+        })
+        if (!resp.ok) {
+          const failure = new Error(`HTTP_SYNC_FAILED:${resp.status}`) as Error & { status?: number; retryAfterMs?: number }
+          failure.status = resp.status
+          const retryAfter = retryAfterMs(resp.headers.get('Retry-After'))
+          if (retryAfter !== undefined) failure.retryAfterMs = retryAfter
+          throw failure
+        }
+        const reply = decodeHttpSyncPayload(new Uint8Array(await resp.arrayBuffer()))
+        if (reply.meta !== undefined) lastMeta = reply.meta
+        if (reply.more === true) more = true
+        // Only now is the request delivered: refused nodes and facts are never counted as sent.
+        pendingCasPush = pendingCasPush.slice(sentCas.length)
+        pendingCasWant = pendingCasWant.slice(sentCasWant.length)
+        for (const node of sentCas) answeredCas.add(node.hash)
+        const casWant = reply.meta?.casWant
+        if (local.getCasNodes !== undefined && Array.isArray(casWant)) {
+          const pending = new Set(pendingCasPush.map(node => node.hash))
+          const hashes = [...new Set(casWant.filter((hash): hash is string =>
+            typeof hash === 'string' && /^[0-9a-f]{64}$/u.test(hash) && !answeredCas.has(hash) && !pending.has(hash)))].slice(0, 256)
+          if (hashes.length > 0) pendingCasPush = [...pendingCasPush, ...await local.getCasNodes(hashes)]
+        }
+        const sentById = new Map(sentCas.map(node => [node.hash, node]))
+        let casStored = sentCas.length
+        for (const r of reply.casRejected ?? []) {
+          const node = sentById.get(r.hash)
+          if (node === undefined) continue
+          casStored--
+          if (retry(`cas:${r.hash}`, r.retryable)) retryCas.push(node)
+          else casRejected.set(r.hash, { hash: r.hash, code: r.code, ...(r.retryable === true ? { retryable: true } : {}) })
+        }
+        const pushedIds = new Set(pushItems.map(item => item.id))
+        let refusedNow = false
+        const refusedIds = new Set((reply.rejected ?? []).map(r => r.id))
+        for (const id of pushedIds) if (!refusedIds.has(id)) delivered.add(id)
+        for (const r of reply.rejected ?? []) {
+          if (!pushedIds.has(r.id)) continue
+          if (retry(`fact:${r.id}`, r.retryable)) retryFacts.add(r.id)
+          else if (r.retryable === true) rejected.set(r.id, { id: r.id, code: r.code, retryable: true })
+          else { refused.set(r.id, { id: r.id, code: r.code }); refusedNow = true }
+        }
+        // Compare the rest of the call without the facts refused for good.
+        if (refusedNow) { rebuild(); newlyRefused = true }
+        // Ids the server cannot serve count as held from now on (and are not asked for again).
+        let unavailableNow = 0
+        for (const id of reply.unavailable ?? []) {
+          if (local.ids.has(id) || unavailable.has(id)) continue
+          unavailable.add(id); wantQueue.delete(id); unavailableNow++
+          if (ids === local.ids) rebuild()
+          else ids.add(id)
+        }
+        progress += unavailableNow
+        pushed += pushItems.length
+        progress += Math.min(pushItems.length, reply.accepted ?? 0) + Math.max(0, casStored)
+
+        if (reply.push.length > 0 || (reply.casPush?.length ?? 0) > 0) {
+          const offered = new Set(reply.push.map(item => item.id))
+          const accepted = (await local.onReceive(reply.push, reply.casPush ?? [])).filter(id => offered.has(id) && (!ids.has(id) || nameOnly(id)))
+          // A refused fact the server now holds (another author delivered it) is refused no longer;
+          // an id held in name only (settled, unavailable) is now held for real.
+          for (const id of accepted) { refused.delete(id); unavailable.delete(id); withheld.delete(id); ids.add(id); if (ids !== local.ids) local.ids.add(id) }
+          pulled += accepted.length; progress += accepted.length
+        }
+        if (reply.ranges.length > 0 || reply.push.length > 0 || reply.want.length > 0) exchanged = true
+
+        const step = reconcileRanges(ids, reply.ranges)
+        for (const range of step.reply) ('ids' in range ? lists : summaries).push(range)
+        for (const id of [...reply.want, ...step.push]) if (!rejected.has(id) && !retryFacts.has(id) && !refused.has(id) && !nameOnly(id)) pushQueue.add(id)
+        for (const id of step.want) if (!ids.has(id)) wantQueue.add(id)
+        // The server's post-request root equals ours and nothing is queued: converged, no confirming request.
+        if (reply.root !== undefined && sameSummary(reply.root, ids.summary('')) &&
+          summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length === 0) {
+          return finish(rejected.size === 0 && casRejected.size === 0)
+        }
+      }
+      if (summaries.length + lists.length + pushQueue.size + wantQueue.size + pendingCasPush.length + retryFacts.size + retryCas.length > 0) break // budget exhausted mid-pass
+      // A single round with nothing exchanged means the root fingerprints matched.
+      if (passRounds === 1 && !exchanged && !more) return finish(rejected.size === 0 && casRejected.size === 0)
+      // Nothing new can move (rejected or unverifiable facts). A pass that refused facts for good
+      // changed the comparison, so the next pass, without them, may still converge.
+      if (progress === 0 && !newlyRefused) break
+    }
+    return finish(false)
   }
 }
 

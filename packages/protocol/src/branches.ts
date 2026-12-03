@@ -9,7 +9,7 @@ import {
 } from '@chronolog/canonical'
 import { protocolInvariant } from './errors.js'
 import { domainSeparatedBytes, signDomain, verifyEd25519Sync, type ProtocolDomain } from './primitives.js'
-import type { ComputationResult } from './computation.js'
+import type { ComputationResult } from './claims.js'
 
 /** Branch origins are signed separately from ordinary state-reducer operations. */
 export const BRANCH_ORIGIN_DOMAIN = 'chronolog/branch-origin-signature/v1' as unknown as ProtocolDomain
@@ -190,17 +190,17 @@ export function verifyBranchLineage(branch: BranchLineage, genesisHash?: Uint8Ar
 }
 
 /** Canonical CBOR value used by the optional sixth genesis field. */
-export function branchLineageToCbor(branch: BranchLineage): CborValue {
+export function branchLineageToCbor(branch: BranchLineage, verify = true): CborValue {
   protocolInvariant(Object.keys(branch).length === 2, 'SCHEMA_INVALID', 'Invalid branch lineage fields')
-  verifyBranchLineage(branch)
+  if (verify) verifyBranchLineage(branch)
   return [branch.rootLogId, branch.origins.map(origin => [origin.coreBytes, origin.signature])]
 }
 
-export function branchLineageFromCbor(raw: CborValue): BranchLineage {
+export function branchLineageFromCbor(raw: CborValue, verify = true): BranchLineage {
   protocolInvariant(Array.isArray(raw) && raw.length === 2 && Array.isArray(raw[1]), 'SCHEMA_INVALID', 'Invalid branch lineage')
   hashBytes(raw[0], 'rootLogId')
   protocolInvariant(raw[1].length > 0 && raw[1].length <= MAX_BRANCH_DEPTH, 'SCHEMA_INVALID', 'Branch lineage must contain 1..64 origins')
   const branch: BranchLineage = { rootLogId: raw[0].slice(), origins: raw[1].map(signedOriginFields) }
-  verifyBranchLineage(branch)
+  if (verify) verifyBranchLineage(branch)
   return branch
 }

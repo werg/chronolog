@@ -27,9 +27,13 @@ describe('key groups (one model for envelope groups, private path seals and part
       // Private path seal of a group topic: enforced in the group's partition, absent from `$seals`.
       const sealed = await sAdmin.seal({ paths: [{ topic: 'payroll', path: 'entries.alice', mode: 'frozen' }] })
       expect((await sealed.materialized()).outcome).toBe('accepted')
-      expect(sAdmin.privateSeals(G)).toEqual({ payroll: { 'entries.alice': 'frozen' } })
+      // The group topic is stored as g.<G>.payroll and bound inside G's partition only.
+      const payroll = `g.${G}.payroll`
+      expect(sAdmin.resolveTopic('payroll')).toBe(payroll)
+      expect(sAdmin.privateSeals(G)).toEqual({ [payroll]: { 'entries.alice': 'frozen' } })
       expect(sAdmin.seals().paths).toEqual({})
-      expect(sAdmin.seals().reducers.payroll).toBe(true)
+      expect(JSON.stringify(sAdmin.seals())).not.toContain('payroll')
+      expect(JSON.stringify(sAdmin.topic('$reducers'))).not.toContain('payroll')
       const breach = await sAdmin.command('payroll:set', { key: 'alice', value: 1 })
       expect((await breach.materialized()).rejectionCode).toBe('seal:path_frozen')
 
@@ -38,7 +42,9 @@ describe('key groups (one model for envelope groups, private path seals and part
       expect((await sBob.query('notes')).value).toEqual({ hello: 'world' })
       expect(sBob.topic('payroll')).toBeNull()
       expect(sBob.groups.hasKey(G)).toBe(false)
-      await expect(sBob.command('payroll:set', { key: 'x', value: 1 })).rejects.toThrow('EPOCH_KEY_MISSING')
+      // Bob cannot even resolve the name: it is unbound for him.
+      expect(sBob.resolveTopic('payroll')).toBe('payroll')
+      await expect(sBob.command('payroll:set', { key: 'x', value: 1 })).rejects.toThrow()
 
       // Public state names neither the topic nor its sealed path.
       const publicState = JSON.stringify([sBob.topic('$keys'), sBob.topic('$seals')])

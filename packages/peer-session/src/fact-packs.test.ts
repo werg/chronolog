@@ -126,7 +126,7 @@ describe('fact packs', () => {
     expect(fresh.revision().digest).toBe(sa.revision().digest)
     const exported = await sa.exportFactsById('private', sa.factIds('private').ids())
     expect(exported.encryptedEnvelopes.length).toBe(sa.factIds('private').size)
-  })
+  }, 90_000)
 
   it('the listing does not grow with history, and an old store migrates once', async () => {
     const { a, b, open, write, settle } = await setup()

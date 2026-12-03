@@ -1,0 +1,23 @@
+{
+  "name": "@chronolog/verify",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./reducer": "./src/reducer.ts",
+    "./tla": "./src/tla.ts",
+    "./dst": "./src/dst.ts",
+    "./lean": "./src/lean.ts"
+  },
+  "dependencies": {
+    "@chronolog/canonical": "workspace:*",
+    "@chronolog/crypto": "workspace:*",
+    "@chronolog/materializer": "workspace:*",
+    "@chronolog/peer-session": "workspace:*",
+    "@chronolog/protocol": "workspace:*",
+    "@chronolog/records": "workspace:*",
+    "fast-check": "4.11.0",
+    "tla-ts": "0.0.10"
+  }
+}

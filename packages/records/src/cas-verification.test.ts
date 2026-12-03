@@ -41,6 +41,18 @@ describe('exact-byte CAS verification reuse', () => {
     expect(await store.get(`cas/priv/${hash}`)).toEqual(encoded)
   })
 
+  it.each([false, true])('repairs corrupt public bytes despite indexed presence (previouslyWritten=%s)', async previouslyWritten => {
+    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
+    const raw = encodeCasNode(utf8('verified replacement bytes')), hash = hashCasNode(raw)
+    await cas.retention.commit({})
+    if (previouslyWritten) await cas.putRaw(hash, raw, 'public')
+    await store.put(`cas/pub/${hash}`, encodeCasNode(utf8('corrupt persisted content')))
+    cas.indexPersistedKey(`cas/pub/${hash}`)
+    await cas.putRaw(hash, raw, 'public')
+    expect(await store.get(`cas/pub/${hash}`)).toEqual(raw)
+    expect(await new ContentAddressedStore({ store }).getRaw(hash, 'public')).toEqual(raw)
+  })
+
   it('captures verified bytes and rejects changed ingress or corrupted storage', async () => {
     const encoded = encodeCasNode(utf8('immutable verification evidence'))
     const original = encoded.slice()

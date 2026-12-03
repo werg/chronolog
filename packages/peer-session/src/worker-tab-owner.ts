@@ -1,4 +1,6 @@
 import { createApplicationOwner } from './session-owner.js'
+import { isReducerWorkerScope } from './reducer-host-browser.js'
+import type { ReducerWorkerScope } from './reducer-worker-serve.js'
 import type { ApplicationOwnerOptions, ApplicationSessionOwner } from './owner-types.js'
 import type { ApplicationSession, FactsDelta } from './session.js'
 import { FACTS_SOURCE_STORE } from './session-types.js'
@@ -7,7 +9,6 @@ import { TAB_OWNER_PROTOCOL } from './browser-tab-owner.js'
 export interface TabWorkerOwnedSession {
   readonly session: ApplicationSession
   readonly extensions?: ApplicationOwnerOptions['extensions']
-  setNetworkActive?(active: boolean): void
   /** Called after the Worker wakes (network change, tab resume, `wake()`), after a store sync was started. */
   onWake?(): void | Promise<void>
   close?(): void | Promise<void>
@@ -20,7 +21,7 @@ export interface TabWorkerScope {
 }
 
 /** Context passed to `openSession`: owner basics plus whatever `services` contributed. */
-export type TabWorkerOpenContext<C extends object = object> = C & { readonly signal: AbortSignal; readonly initialNetworkActive: boolean }
+export type TabWorkerOpenContext<C extends object = object> = C & { readonly signal: AbortSignal }
 
 /**
  * Worker-scope services started before the session opens (for example a WebRTC opener that
@@ -69,11 +70,21 @@ const errorCode = (error: unknown): string => {
  * - Attaches transferred `MessagePort` directly to `createApplicationOwner`.
  * - Broadcasts `facts-updated` across sibling tabs on `BroadcastChannel` for every fact
  *   delta not ingested from the shared store, and calls `session.syncFromStore()` on receipt.
- * - Forwards stealable `network-role` messages to `owned.setNetworkActive`.
  * - Answers `identity` requests through `createIdentity` without opening a session.
+ * - Started under a reducer worker name (`createBrowserReducerHost`), serves reducer calls instead.
  */
 export function serveTabWorkerOwner<C extends object = object>(options: ServeTabWorkerOwnerOptions<C>): TabWorkerOwnerHandle {
   const scope = options.scope ?? globalThis
+  // A reducer worker the owner started from this same script (`createBrowserReducerHost`).
+  if (isReducerWorkerScope(scope)) {
+    // A failed load (a dropped or truncated chunk) is thrown from a task, so it reaches the owner as
+    // the Worker's `error` event at once rather than as a startup timeout.
+    // Through the session runtime chunk every page already loads, so serving reducer calls adds no
+    // lazy chunk of its own (a page build preloads each lazy chunk on every boot).
+    void import('./runtime.js').then(m => { m.serveReducerWorkerScope(scope as unknown as ReducerWorkerScope) },
+      (error: unknown) => { setTimeout(() => { throw error }, 0) })
+    return { owner: undefined, wake: () => undefined, close: async () => undefined }
+  }
   const protocol = options.protocol ?? TAB_OWNER_PROTOCOL
   const ns = options.namespace ?? 'chronolog'
   const lifetime = new AbortController()
@@ -88,7 +99,6 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
   let stopFacts: () => void = () => {}
   let closing: Promise<void> | undefined
   let closed = false
-  let latestNetworkActive: boolean | null = null
   // Store syncs coalesce: at most one running and one queued, so bursts of sibling notices
   // never pile up, and a notice that arrives mid-sync still gets a full pass afterwards.
   let syncRunning = false, syncQueued = false
@@ -157,7 +167,6 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
         owned = await config.openSession({
           ...(services?.context ?? {} as C),
           signal: lifetime.signal,
-          initialNetworkActive: latestNetworkActive !== false,
         })
         lifetime.signal.throwIfAborted()
         const ownerOptions = config.ownerOptions ?? {}
@@ -175,9 +184,6 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
             syncFromStore()
           })
           stopFacts = owned.session.onFacts(broadcast)
-        }
-        if (latestNetworkActive !== null) {
-          try { owned.setNetworkActive?.(latestNetworkActive) } catch { /* ignore */ }
         }
         owned.session.signal.addEventListener('abort', () => { void close().catch(() => {}) }, { once: true })
         if (owned.session.signal.aborted) void close().catch(() => {})
@@ -211,11 +217,6 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
         const activeOwner = await ensureOpen(data.configuration, ports[0] ?? null)
         post({ protocol, type: 'ready', id: data.id, profileId: config.profileId, ownerInstanceId: activeOwner.ownerInstanceId })
       } catch (err) { fail(data.id, err) }
-      return
-    }
-    if (data.type === 'network-role') {
-      latestNetworkActive = Boolean(data.active)
-      try { owned?.setNetworkActive?.(latestNetworkActive) } catch { /* ignore */ }
       return
     }
     if (data.type === 'wake') { wake(); return }

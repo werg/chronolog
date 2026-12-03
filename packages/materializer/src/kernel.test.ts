@@ -260,7 +260,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
         },
         $admission: { members: { [adminHex]: { publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true } } },
         $keys: { groups: { default: { currentEpoch: -1, epochs: {} } } },
-        $publications: { revision: 0, current: null, history: [] },
+        $publications: { format: 'chronolog-publications/v2', defaultBranch: 'main', branches: {}, routes: {} },
         priv: 0,
       },
       limits: { maxMemoryBytes: 16 * 1024 * 1024, maxTopicStateBytes: 65_536, maxUpdatesPerOp: 16, maxFuel: 200_000 },
@@ -286,7 +286,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
     ], 4)
     // 5. Valid publication by newly granted user
     const pubRelease = makeOp(full.logId, user.publicKeyBytes, 'rel-1', 50n, 'public', [
-      { topic: '$publications', input: { action: 'publish', entry: 'index.html', files: [{ path: 'index.html', hash: 'b'.repeat(64), size: 42, type: 'text/html' }] } },
+      { topic: '$publications', input: { action: 'publish', entry: 'index.html', files: [{ path: 'index.html', hash: 'b'.repeat(64), size: 42, type: 'text/html' }], treeRoot: `cas:sha256-${'c'.repeat(64)}` } },
     ], 5)
 
     const allOps = [encOp, pubGrant, badEncControl, badPubPriv, pubRelease]
@@ -300,7 +300,7 @@ describe('Chronolog v2 TopicKernel (Phase 1 Gate 1)', () => {
     // Blind host and full replica MUST derive identical control topics!
     expect(blind.topic('$admission')).toEqual(full.topic('$admission'))
     expect(blind.topic('$publications')).toEqual(full.topic('$publications'))
-    expect((blind.topic('$publications') as { revision: number }).revision).toBe(1)
+    expect((blind.topic('$publications') as { branches: { main: { revision: number } } }).branches.main.revision).toBe(1)
   })
 
   it('rolls back multi-topic operations atomically and verifies checkpoint bootstrap revision parity', async () => {

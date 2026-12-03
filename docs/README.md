@@ -2,12 +2,15 @@
 
 - [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots and history digests, the public/encrypted partition, scoped QuickJS-NG and pure-WASM reducers, deterministic SQLite-CAS, write RLS, key groups, admission, seals, mounts, builders, signals and snapshot trust.
 - [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md): the CAS DAG formats, scoped execution, the single fuel budget and WASM instrumentation, `$mounts`, `$builders`, WinterCG CAS mirrors, `@chronolog/pack` and the registry log.
+- [Derivations, claims, challenges and sanctions](DERIVATIONS.md): one derivation model for builds, publications, snapshots and checkpoints; salted private inputs; client verification modes; quorum-resolved challenges; sanctions.
+- [Verification Architecture](VERIFICATION.md): attested on-log verification derivations (`chronolog-verify-result/v1`, `kind: 'verify'`), `$seals.specs` monotonic specification seals, Tier 0 `packReducers` verification, TLA+ (`tla-ts`), Byzantine DST, cryptographic models, and Lean 4 proof-carrying reducers.
 - [Authored Operation-Set Guide](authored-operation-set.md): authoring, dry runs, idempotency, replication, reconnect rewrapping, retention, reactive views, snapshots and checkpoints.
 - [Browser Storage Architecture](browser-storage.md): multi-tab IndexedDB, tab-owner Workers, network leader election and capability probing.
 - [Sub-Linear Group Key Rotation](SUBLINEAR_GROUP_ROTATION.md): CRDT-native O(log N) Key-Tagged TreeKEM over structural-sharing CAS DAGs.
 - [Log templates](TEMPLATES.md): many logs from one pinned reducer set, cheap per-session genesis, and upgrading logs with `planReducerSync`.
 - [Branching and merging](BRANCHING.md): Merkle branch identities, source-target admission, closed/open branches, registration, cherry-picks and selective merges.
 - [Performance](PERFORMANCE.md): the sync-v3 protocol, kernel cost model and the `pnpm bench` harness.
+- [Reducer worker](KERNEL_WORKER.md): reducer calls off the session thread (`reducerHost`), so a long call never stalls sync, storage, queries or signing.
 
 ## Package Guides
 
@@ -23,3 +26,4 @@
 - [`@chronolog/transport-webrtc`](../packages/transport-webrtc/README.md): WebRTC data-channel and media transport.
 - [`@chronolog/transport-websocket`](../packages/transport-websocket/README.md): two-lane WebSocket transport.
 - [`@chronolog/pack`](../packages/pack/README.md): reducer packer, determinism linter, tarball ingester, lockfile and registry client.
+- [`@chronolog/verify`](../packages/verify/README.md): shared deterministic verification engines (`tla-ts`, `chronolog-prop-qjs`, `fast-check`, `DstCluster`, and Lean 4 / `nanoda` proof-certificate checking).

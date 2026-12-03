@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { createSigningIdentity, decodeRecord, encodeRecord } from '@chronolog/authority'
 import { decodeSignedOperation, operationIdDigest, type ComputationResult } from '@chronolog/protocol'
-import { casRef, decodeDerivationNode, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
-import { computeStateRoot, decodeMaterializedCache, encodeMaterializedCache, evaluateDerivation, QuickJsSandbox } from '@chronolog/materializer'
+import { casRef, decodeDerivationNode, derivationInput, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
+import { computeStateRoot, decodeMaterializedCache, replayHistoryIds, encodeMaterializedCache, evaluateDerivation, QuickJsSandbox } from '@chronolog/materializer'
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
+import { inspectBranch } from './branches.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationSession } from './session.js'
 import { createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
@@ -44,7 +45,9 @@ async function fixture(scope: 'state' | 'control', snapshotTrust: 'verify' | 'ad
     await (await source.admitMember({ publicKey: added.identity.publicKey, wrapKey: added.wrap.publicKey, reader: true, writer: false, authorTimestampMs: 1000n })).materialized()
   }
   await (await source.command('set', { key: 'note', value: 7 }, { authorTimestampMs: 2000n })).materialized()
-  const bundle = (scope === 'state' ? await source.exportMaterializedSnapshot() : await source.exportControlSnapshot())!
+  const bundle = (scope === 'state'
+    ? await source.exportMaterializedSnapshot({ includeDerivation: true })
+    : await source.exportControlSnapshot({ includeDerivation: true }))!
   const facts = scope === 'state' ? await source.exportFacts() : await source.exportPublicControlFacts()
   const mergedFacts = { publicOps: facts.publicOps, encryptedEnvelopes: [], casNodes: facts.casNodes, retentions: [], evidence: [] }
   return { scope, privateLog, created, author, writer, visitor, otherAdmin, source, open, bundle, facts: mergedFacts }
@@ -90,10 +93,10 @@ describe('snapshot computation trust boundaries', () => {
     await expect.poll(() => scope === 'state' ? victim.snapshotProvisional : victim.controlSnapshot !== null).toBe(false)
     expect(victim.rejectedSnapshots).toBe(0) // Its application state was correct; only its computation metadata was forged.
     if (scope === 'control') {
-      const fresh = (await victim.exportControlSnapshot())!
+      const fresh = (await victim.exportControlSnapshot({ includeDerivation: true }))!
       const derivation = (await readSnapshotBundleHeader(fresh, victim.logId))!.derivation!
       await verifyComputation(victim, derivation)
-      expect(decodeDerivationNode((await victim.cas.get(parseCasRef(derivation.drvRef)))!.bytes).inputs.base).toBeUndefined()
+      expect(derivationInput(decodeDerivationNode((await victim.cas.get(parseCasRef(derivation.drvRef)))!.bytes), 'base')).toBeUndefined()
     }
     await victim.close()
     const cached = await store.get(`v2/${victim.logId}/materialized-cache`)
@@ -104,11 +107,39 @@ describe('snapshot computation trust boundaries', () => {
     if (scope === 'state') {
       const checkpoint = await reopened.checkpoint()
       await verifyComputation(reopened, checkpoint.derivation)
-      expect(decodeDerivationNode((await reopened.cas.get(parseCasRef(checkpoint.derivation.drvRef)))!.bytes).inputs.base).toBeUndefined()
+      expect(derivationInput(decodeDerivationNode((await reopened.cas.get(parseCasRef(checkpoint.derivation.drvRef)))!.bytes), 'base')).toBeUndefined()
     } else {
-      const fresh = (await reopened.exportControlSnapshot())!
+      const fresh = (await reopened.exportControlSnapshot({ includeDerivation: true }))!
       await verifyComputation(reopened, (await readSnapshotBundleHeader(fresh, reopened.logId))!.derivation!)
     }
+  })
+
+  it('a replica booted from a snapshot without history checkpoints and forks by replaying only later ops', async () => {
+    const f = await fixture('state', 'administrators')
+    const bundle = (await f.source.exportMaterializedSnapshot())!
+    expect((await readSnapshotBundleHeader(bundle, f.source.logId))!.derivation).toBeNull()
+    const booted = await f.open(f.writer)
+    expect(await booted.importMaterializedSnapshot(bundle)).toBe(true)
+    expect(booted.snapshotTrusted).toBe(true)
+    await (await booted.command('set', { key: 'later', value: 8 }, { authorTimestampMs: 3000n })).materialized()
+    const checkpoint = await booted.checkpoint()
+    expect(checkpoint.snapshot.stateRoot).toBe(booted.revision().stateRoot)
+    const drv = decodeDerivationNode((await booted.cas.get(parseCasRef(checkpoint.derivation.drvRef)))!.bytes)
+    // Its base is the adopted state (and its coverage), not history it never held.
+    expect(derivationInput(drv, 'state')).toBeDefined()
+    expect(derivationInput(drv, 'base')).toBeUndefined()
+    const covered = (await readSnapshotBundleHeader(bundle, f.source.logId))!.ops.ids
+    expect(covered.length).toBeGreaterThan(0)
+    // The step's operations are only those after the adopted state; the frontier covers both.
+    const replayed = await replayHistoryIds(booted.cas, derivationInput(drv, 'operations')!)
+    expect(replayed.length).toBeGreaterThan(0)
+    expect(replayed.some(id => covered.includes(id))).toBe(false)
+    expect(covered.every(id => checkpoint.opIds.includes(id))).toBe(true)
+    await verifyComputation(booted, checkpoint.derivation)
+    const branch = await booted.fork({ authorTimestampMs: 4000n })
+    const source = inspectBranch(branch.genesisBytes).sourceCheckpoint!
+    await verifyComputation(booted, source.derivation)
+    expect(derivationInput(decodeDerivationNode((await booted.cas.get(parseCasRef(source.derivation.drvRef)))!.bytes), 'state')).toBeDefined()
   })
 
   it.each(['state', 'control'] as const)('retains the original administrator seal for %s reloads and revokes its composition trust', async scope => {
@@ -147,10 +178,12 @@ describe('snapshot computation trust boundaries', () => {
     await afterRevocation.mergeFacts(scope === 'state' ? await admin.exportFacts() : { publicOps: all.publicOps, encryptedEnvelopes: [], casNodes: all.casNodes, retentions: [], evidence: [] })
     await expect.poll(() => scope === 'state' ? afterRevocation.snapshotProvisional : afterRevocation.controlSnapshot !== null).toBe(false)
     expect(afterRevocation.isAdministrator(f.author.identity.publicKey)).toBe(false)
-    const fresh = (scope === 'state' ? await afterRevocation.exportMaterializedSnapshot() : await afterRevocation.exportControlSnapshot())!
+    const fresh = (scope === 'state'
+      ? await afterRevocation.exportMaterializedSnapshot({ includeDerivation: true })
+      : await afterRevocation.exportControlSnapshot({ includeDerivation: true }))!
     expect(fresh).not.toBeNull()
     const derivation = (await readSnapshotBundleHeader(fresh, afterRevocation.logId))!.derivation!
     await verifyComputation(afterRevocation, derivation)
-    expect(decodeDerivationNode((await afterRevocation.cas.get(parseCasRef(derivation.drvRef)))!.bytes).inputs.base).toBeUndefined()
+    expect(derivationInput(decodeDerivationNode((await afterRevocation.cas.get(parseCasRef(derivation.drvRef)))!.bytes), 'base')).toBeUndefined()
   })
 })

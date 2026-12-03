@@ -19,7 +19,7 @@ This guide follows an operation from local authoring through replication, suffix
 
 - Public control updates (`$*` topics) are stored as `SignedOperation` bytes.
 - Application updates on private logs are encrypted under the current epoch key of the topics' key group into an `EncryptedOperationEnvelope` (single suite `hkdf-aes-256-gcm`, 24-byte nonce, the group id bound in the AAD, optional bucket padding). With `hideEnvelopeAuthor`, the envelope names `ANONYMOUS_AUTHOR` and carries a `mailboxTag` signed by the epoch's mailbox key.
-- The signed plaintext of an own encrypted operation is kept in a `local-pending` record, so it can be rewrapped if the group rotates before the operation reaches another member.
+- The signed plaintext of an own encrypted operation is kept in a `local-pending` record, so it can be rewrapped if the group rotates before the operation reaches another member or a host.
 - Repeating `submit()` / `command()` with the same `operationId` returns the original durable operation without changing its timestamp or bytes. Every rejection except `operation_conflict` consumes the idempotency key. Use `session.operations.retry(id)` to resend an uncertain operation with its original bytes.
 
 To test an operation first, `session.simulate(submission)` runs it against current state with zero side effects and returns the outcome, rejection code, events, changed topics and resulting `stateRoot`.
@@ -31,6 +31,7 @@ Peers exchange facts over authenticated `ApplicationSecureChannel` connections (
 - Encrypted envelopes are identified by `encryptedEnvelopeDigest`, never by `opId` alone.
 - If Peer B authored offline at epoch 0 while Peer A rotated the group to epoch 1, Peer B unseals epoch 1 from `$keys` on reconnect, re-encrypts its exact original signed bytes under epoch 1, and syncs the new envelope. Every peer converges on the same `opId` and `stateRoot`.
 - Peers send batched retention receipts for what they hold. A replica signs receipts only for operations it holds and counts receipts only from members. Once another member retains an own operation, its `local-pending` record is dropped.
+- A blind host signs no receipts, so delivery counts too: once a host (or peer) stores an own envelope, `connectHttpSync` settles it (`session.settleDelivered(envelopeDigests)`, fed by `HttpSyncReconcileResult.delivered`). A sent envelope cannot be recalled, so rewrapping it would hide nothing from a removed member and only add a second envelope for every reader to fetch, on every rotation. An envelope sealed under a key that lost a concurrent rotation stays pending and is rewrapped. Noting a delivery writes nothing and never waits for the session's queue: the next rotation's rewrap pass drops the records it would otherwise rewrap (or a bulk settle does, once 4,096 digests are noted). Noted digests live in RAM, so after a restart an unsettled op is rewrapped once more.
 
 ## 4. Reactive Views & Event Forwarding
 

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { createPeerMediaAndStreams } from './renegotiation.js'
-import type { PeerIceCandidate, RtcDataChannel, RtcPeerConnection, RtcSignalMessage } from './types.js'
+import { createPeerMediaAndStreams, RENEGOTIATION_STALL_MS } from './renegotiation.js'
+import type { PeerIceCandidate, PeerNegotiationFailure, RtcDataChannel, RtcPeerConnection, RtcSignalMessage } from './types.js'
 
 class MockChannel extends EventTarget implements RtcDataChannel {
   readonly maxPacketLifeTime = null
@@ -160,5 +160,88 @@ describe('W3C Perfect Negotiation and dynamic app:* streams', () => {
       process.off('unhandledRejection', onUncaught)
     }
     expect(uncaught).toEqual([])
+  })
+
+  it('never abandons a slow renegotiation that is still progressing', async () => {
+    vi.useFakeTimers()
+    const stop = new AbortController()
+    const pc = new MockPeerConnection()
+    const sent: RtcSignalMessage[] = [], errors: unknown[] = [], failures: PeerNegotiationFailure[] = []
+    const runtime = createPeerMediaAndStreams(pc, stop.signal, { onUnexpectedPreAuthChannel() {} })
+    runtime.media.onNegotiationFailed(event => failures.push(event))
+    const handle = runtime.attachInBandSignaling({ polite: true, async send(msg) { sent.push(msg) }, onError(error) { errors.push(error) } })
+    // Applying the remote offer takes four stall windows, but ICE gathering keeps reporting.
+    let apply!: () => void
+    pc.setRemoteDescription = desc => new Promise<void>(resolve => {
+      apply = () => { pc.signalingState = desc.type === 'offer' ? 'have-remote-offer' : 'stable'; resolve() }
+    })
+    const done = handle.receive({ kind: 'description', description: { type: 'offer', sdp: 'v=0\r\no=slow\r\n' } })
+    for (let elapsed = 0; elapsed < RENEGOTIATION_STALL_MS * 4; elapsed += RENEGOTIATION_STALL_MS / 2) {
+      await vi.advanceTimersByTimeAsync(RENEGOTIATION_STALL_MS / 2)
+      pc.dispatchEvent(new Event('icegatheringstatechange'))
+    }
+    apply()
+    await done
+    expect(sent).toEqual([{ kind: 'description', description: { type: 'answer', sdp: 'v=0\r\no=answer\r\n' } }])
+    expect(pc.signalingState).toBe('stable')
+    await vi.advanceTimersByTimeAsync(RENEGOTIATION_STALL_MS * 2)
+    expect(failures).toEqual([])
+    expect(errors).toEqual([])
+    stop.abort()
+  })
+
+  it('gives up an unanswered offer only after a full quiet window, rolls it back and reports it', async () => {
+    vi.useFakeTimers()
+    const stop = new AbortController()
+    const pc = new MockPeerConnection()
+    const sent: RtcSignalMessage[] = [], errors: unknown[] = [], failures: PeerNegotiationFailure[] = []
+    const runtime = createPeerMediaAndStreams(pc, stop.signal, { onUnexpectedPreAuthChannel() {} })
+    runtime.media.onNegotiationFailed(event => failures.push(event))
+    const handle = runtime.attachInBandSignaling({ polite: false, async send(msg) { sent.push(msg) }, onError(error) { errors.push(error) } })
+    pc.dispatchEvent(new Event('negotiationneeded'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(sent).toEqual([{ kind: 'description', description: { type: 'offer', sdp: 'v=0\r\no=offer\r\n' } }])
+    expect(pc.signalingState).toBe('have-local-offer')
+
+    // A remote candidate just before the deadline is progress: the window starts over.
+    await vi.advanceTimersByTimeAsync(RENEGOTIATION_STALL_MS - 1)
+    await handle.receive({ kind: 'candidate', candidate: { candidate: 'candidate:1' } })
+    await vi.advanceTimersByTimeAsync(RENEGOTIATION_STALL_MS - 1)
+    expect(failures).toEqual([])
+    expect(pc.rollbacks).toBe(0)
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(pc.rollbacks).toBe(1)
+    expect(pc.signalingState).toBe('stable')
+    expect(failures).toEqual([{ reason: 'stalled', signalingState: 'have-local-offer', failures: 1 }])
+    expect(errors.map(error => (error as Error).message)).toEqual(['WEBRTC_RENEGOTIATION_STALLED'])
+
+    // The application retries: a fresh offer goes out from the stable connection.
+    await runtime.media.restartIce()
+    expect(sent.at(-1)).toEqual({ kind: 'description', description: { type: 'offer', sdp: 'v=0\r\no=restart\r\n' } })
+    stop.abort()
+  })
+
+  it('releases a negotiation step that hangs without progress, so later signals still apply', async () => {
+    vi.useFakeTimers()
+    const stop = new AbortController()
+    const pc = new MockPeerConnection()
+    const sent: RtcSignalMessage[] = [], failures: PeerNegotiationFailure[] = []
+    const runtime = createPeerMediaAndStreams(pc, stop.signal, { onUnexpectedPreAuthChannel() {} })
+    runtime.media.onNegotiationFailed(event => failures.push(event))
+    const handle = runtime.attachInBandSignaling({ polite: true, async send(msg) { sent.push(msg) } })
+    const setRemote = pc.setRemoteDescription.bind(pc)
+    pc.setRemoteDescription = desc => {
+      if (desc.type === 'offer' && desc.sdp?.includes('hang')) { pc.signalingState = 'have-remote-offer'; return new Promise<void>(() => {}) }
+      if (desc.type === 'rollback') { pc.signalingState = 'stable'; return Promise.resolve() }
+      return setRemote(desc)
+    }
+    void handle.receive({ kind: 'description', description: { type: 'offer', sdp: 'v=0\r\no=hang\r\n' } })
+    const next = handle.receive({ kind: 'description', description: { type: 'offer', sdp: 'v=0\r\no=next\r\n' } })
+    await vi.advanceTimersByTimeAsync(RENEGOTIATION_STALL_MS)
+    await next
+    expect(failures).toEqual([{ reason: 'stalled', signalingState: 'have-remote-offer', failures: 1 }])
+    expect(sent).toEqual([{ kind: 'description', description: { type: 'answer', sdp: 'v=0\r\no=answer\r\n' } }])
+    stop.abort()
   })
 })

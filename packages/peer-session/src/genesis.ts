@@ -22,12 +22,14 @@ import {
   encodeLogGenesis,
   FUEL_POLICY_VERSION,
   genesisLogId,
+  isValidSemver,
   type LogGenesis,
   type GenesisLimits,
   type JsonValue,
   type RuntimeManifest,
   type FuelPolicy,
   type TopicBinding,
+  type TopicUpgradePolicy,
   type ExecutionState,
 } from '@chronolog/protocol'
 import type { LogTargetPolicy } from './branches.js'
@@ -48,6 +50,15 @@ export interface KeysPolicy {
   readonly paddingBucketBytes?: number
   readonly hideEnvelopeAuthor?: boolean
   readonly distribution?: 'flat' | 'tree'
+  /** Automatically switch rotations from flat lockboxes to TreeKEM once member count reaches this threshold. */
+  readonly autoTreeThreshold?: number
+  /**
+   * Who reads the group's history. `'visible'` (default): every rotation links back
+   * (`chronolog-key-chain/v1`), so a member admitted with one current-epoch lockbox reads every
+   * older epoch. `'from-join'`: admitting a member rotates into a fresh epoch without a chain link,
+   * so the member never reaches an epoch older than its join.
+   */
+  readonly history?: 'visible' | 'from-join'
 }
 
 export async function hpkeSealEpochKey(
@@ -130,6 +141,9 @@ export interface LogTopicSeed {
   readonly group?: string
   /** This binding's fuel policy (`$reducers.topics[t].fuel`); overrides the `fuel` preset. */
   readonly fuel?: FuelPolicy
+  readonly derivation?: string
+  readonly closedImports?: boolean
+  readonly verifications?: Readonly<Record<string, { readonly drvRef: string; readonly outputRef: string }>>
   readonly initialState?: JsonValue
 }
 
@@ -137,7 +151,7 @@ export interface LogTopicSeed {
  * Fuel defaults for a new log (`CreateLogGenesisOptions.fuel`):
  * - `'metered'` (the default): every binding inherits genesis `limits.maxFuel`;
  * - `'trusted'`: the standard control bindings (`$admission`, `$keys`, `$reducers`, `$seals`,
- *   `$publications`, `$mounts`, `$builders`) run unmetered (as native jets where one exists), every
+ *   `$publications`, `$mounts`, `$builders`) run unmetered in QuickJS-NG (warm images), every
  *   module and package this genesis pins (`imports`, `privateImports`, `packages`, `bundle`) is put
  *   on `$reducers.unmetered`, and application topics bound to them run unmetered; any other code
  *   (added later, or referenced by a direct hash) stays metered. Unmetered code keeps the
@@ -162,6 +176,8 @@ function keysPolicyRecord(policy: KeysPolicy | undefined): JsonValue {
   return {
     rotateOnRemove: policy?.rotateOnRemove !== false,
     ...(policy?.maxOpsPerEpoch === undefined ? {} : { maxOpsPerEpoch: policy.maxOpsPerEpoch }),
+    ...(policy?.autoTreeThreshold === undefined ? {} : { autoTreeThreshold: policy.autoTreeThreshold }),
+    ...(policy?.history === 'from-join' ? { history: 'from-join' } : {}),
     minSuite: policy?.minSuite ?? 'hpke-x25519-aes256gcm',
     paddingBucketBytes: policy?.paddingBucketBytes ?? 0,
     hideEnvelopeAuthor: policy?.hideEnvelopeAuthor === true,
@@ -182,9 +198,13 @@ export interface PackedBundleInput {
 export interface BuildersSeed {
   readonly builders: readonly string[]
   readonly auditors?: readonly string[]
+  readonly verifiers?: readonly string[]
   readonly threshold?: number
   readonly requireAudit?: boolean
   readonly requireMountApproval?: string | null
+  readonly requireVerifiable?: { readonly reducers?: boolean; readonly publications?: boolean; readonly verifications?: boolean }
+  /** Per-topic (or `'*'`) authority-only reducer upgrade policies enforced even against administrators. */
+  readonly topicPolicies?: Readonly<Record<string, TopicUpgradePolicy>>
 }
 
 export interface CreateLogGenesisOptions {
@@ -228,6 +248,8 @@ export interface CreateLogGenesisOptions {
    * - `none`: never adopt another device's bundle (replay before reads).
    */
   readonly snapshotTrust?: 'verify' | 'administrators' | 'none'
+  /** Optional advisory minimum Chronolog client SemVer (`$admission.minClientVersion`, changed later via `setMinClientVersion`). */
+  readonly minClientVersion?: string
   /** Initial `$admission.schedule` history-admission schedule (defaults to open CRDT `{ kind: 'open' }`). */
   readonly admissionSchedule?: readonly { readonly effectiveAfterMs: bigint | number; readonly policy: JsonValue }[]
   /**
@@ -237,6 +259,14 @@ export interface CreateLogGenesisOptions {
   readonly signalPolicy?: JsonValue
   /** Optional initial `$admission.topicAccess` map (explicit public-write or scoped topic rules). */
   readonly topicAccess?: Readonly<Record<string, { readonly allowPublicWrite?: boolean; readonly requiredCapability?: string; readonly requiredScope?: string }>>
+  /**
+   * Host passes (`$admission.admission.passes`, changed later by an administrator's `setPasses`):
+   * stateless per-op writer passes signed by the host attestation key (`hostPublicKey` /
+   * `admission.hostKey`) as `chronolog/host-attestation/v2` records with `grant: 'pass'`
+   * (`signHostPass`). `capabilities` is a subset of `['writer']`; `maxAgeMs` defaults to 24 h.
+   * Public logs only (`GENESIS_PRIVATE_PASSES`): the kernel rejects attestations on private logs.
+   */
+  readonly passes?: { readonly maxAgeMs?: number; readonly minIssuedAtMs?: number; readonly capabilities: readonly 'writer'[] }
   /** Optional initial kernel-enforced monotonic `$seals` (reducer hash pins + frozen/append-only JSON paths). */
   readonly seals?: {
     readonly reducers?: readonly string[]
@@ -368,9 +398,18 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     policy: entry.policy,
   }))
 
-  const admissionPolicy: JsonValue = options.admission !== undefined
+  const basePolicy: JsonValue = options.admission !== undefined
     ? options.admission
     : (options.hostPublicKey ? { hostKey: options.hostPublicKey } : null)
+  if (options.passes !== undefined && privateLog) throw new Error('GENESIS_PRIVATE_PASSES')
+  const admissionPolicy: JsonValue = options.passes === undefined ? basePolicy : {
+    ...(basePolicy !== null && typeof basePolicy === 'object' && !Array.isArray(basePolicy) ? basePolicy : {}),
+    passes: {
+      ...(options.passes.maxAgeMs === undefined ? {} : { maxAgeMs: options.passes.maxAgeMs }),
+      ...(options.passes.minIssuedAtMs === undefined ? {} : { minIssuedAtMs: options.passes.minIssuedAtMs }),
+      capabilities: [...options.passes.capabilities],
+    },
+  }
 
   const sealReducers: Record<string, true> = {}
   const sealPaths: Record<string, Record<string, 'frozen' | 'append-only'>> = {}
@@ -390,6 +429,9 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     if (p.allowMutableReducer !== true) sealReducers[p.topic] = true
   }
 
+  if (options.minClientVersion !== undefined && !isValidSemver(options.minClientVersion)) {
+    throw new Error('GENESIS_INVALID_CLIENT_VERSION')
+  }
   const initialTopics: Record<string, JsonValue> = {
     $admission: {
       members,
@@ -397,6 +439,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
       schedule,
       ...(options.logTargets !== undefined ? { logTargets: options.logTargets as unknown as JsonValue } : options.enableBranches === true ? { logTargets: { sources: [], registryTopic: '$branches' } } : {}),
       ...(options.snapshotTrust === undefined ? {} : { snapshotTrust: options.snapshotTrust }),
+      ...(options.minClientVersion === undefined ? {} : { minClientVersion: options.minClientVersion }),
       ...(options.signalPolicy === undefined ? {} : { signals: options.signalPolicy }),
       ...(options.topicAccess === undefined ? {} : { topicAccess: options.topicAccess as unknown as JsonValue }),
     },
@@ -415,7 +458,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
         },
       },
     },
-    $publications: { revision: 0, current: null, history: [] },
+    $publications: { format: 'chronolog-publications/v2', defaultBranch: 'main', branches: {}, routes: {} },
   }
   if (options.enableMounts === true || options.builders?.requireMountApproval != null) {
     initialTopics.$mounts = { mounts: {} }
@@ -424,9 +467,14 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     initialTopics.$builders = {
       builders: [...new Set(options.builders.builders)].sort(),
       auditors: [...new Set(options.builders.auditors ?? [])].sort(),
+      ...(options.builders.verifiers === undefined ? {} : { verifiers: [...new Set(options.builders.verifiers)].sort() }),
       threshold: options.builders.threshold ?? 1,
       requireAudit: options.builders.requireAudit ?? false,
       requireMountApproval: options.builders.requireMountApproval ?? null,
+      ...(options.builders.requireVerifiable === undefined ? {} : { requireVerifiable: options.builders.requireVerifiable as unknown as JsonValue }),
+      ...(options.builders.topicPolicies === undefined || Object.keys(options.builders.topicPolicies).length === 0
+        ? {}
+        : { topicPolicies: options.builders.topicPolicies as unknown as JsonValue }),
     }
   }
 
@@ -437,6 +485,9 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
         ...(seed.export === undefined ? {} : { export: seed.export }),
         ...(seed.config === undefined ? {} : { config: seed.config }),
         ...(seed.group === undefined ? {} : { group: seed.group }),
+        ...(seed.derivation === undefined ? {} : { derivation: seed.derivation }),
+        ...(seed.closedImports === undefined ? {} : { closedImports: seed.closedImports }),
+        ...(seed.verifications === undefined ? {} : { verifications: seed.verifications }),
       }
       if (seed.initialState !== undefined) {
         initialTopics[topicName] = seed.initialState
@@ -518,8 +569,7 @@ function fuelDefaultsOf(fuel: GenesisFuelDefaults | undefined): { readonly contr
 
 /**
  * Test knob: `CHRONOLOG_GENESIS_FUEL=trusted` makes `'trusted'` the default of every genesis that
- * sets no `fuel`, so a whole suite can run its std calls as native jets (together with
- * `CHRONOLOG_NATIVE_JETS=shadow`, a full-suite differential against QuickJS).
+ * sets no `fuel`.
  */
 function fuelDefaultFromEnv(): GenesisFuelDefaults | undefined {
   const raw = (globalThis as { readonly process?: { readonly env?: Record<string, string | undefined> } }).process?.env?.CHRONOLOG_GENESIS_FUEL

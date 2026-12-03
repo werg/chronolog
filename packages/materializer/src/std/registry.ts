@@ -138,7 +138,8 @@ export const packageRegistry = {
           drvRef = typeof att.payload.drvRef === 'string' ? att.payload.drvRef : null;
           runtime = typeof att.payload.runtime === 'string' ? att.payload.runtime : null;
         } else if (kind === 'audit') {
-          targetRef = typeof att.payload.pkgRef === 'string' ? att.payload.pkgRef : '';
+          targetRef = typeof att.payload.outputRef === 'string' ? att.payload.outputRef : '';
+          drvRef = typeof att.payload.drvRef === 'string' ? att.payload.drvRef : null;
           verdict = typeof att.payload.verdict === 'string' ? att.payload.verdict : null;
           notes = typeof att.payload.notes === 'string' ? att.payload.notes : null;
         } else {
