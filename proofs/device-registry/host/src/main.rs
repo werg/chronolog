@@ -7,6 +7,7 @@ use risc0_zkvm::{ApiClient, Asset, AssetRequest, Assumption, CoprocessorCallback
 use risc0_zkvm::sha::{Digest, Digestible, Impl, Sha256};
 #[path = "../../profile.rs"] mod profile;
 use profile::{KECCAK_PO2, KECCAK_ROOT, MAX_RECEIPT_BYTES, RECURSION_ROOT, SEGMENT_PO2};
+mod parallel;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 // The guest parser admits at most 128 operations. These separate producer limits
@@ -154,7 +155,7 @@ fn prepare_checkpoint(witness_bytes: &[u8], checkpoint: &Path) -> Result<Checkpo
     }
     let execution = checkpoint.join(format!("execution-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()));
     fs::create_dir(&execution)?;
-    let client = ApiClient::from_env()?;
+    let client = parallel::client()?;
     let requests = Requests::default();
     let mut builder = ExecutorEnv::builder();
     builder.segment_limit_po2(SEGMENT_PO2).session_limit(Some((MAX_SEGMENTS as u64) << SEGMENT_PO2))
@@ -237,7 +238,7 @@ fn prove_checkpointed(witness_bytes: &[u8], checkpoint: &Path) -> Result<(Receip
     let Checkpoint { assets, requests, claim, journal, cycles } = prepare_checkpoint(witness_bytes, checkpoint)?;
     let count = assets.len();
     println!("Guest execution: {count} segments, {cycles} user cycles, {} Keccak batches; checkpoint {}", requests.len(), checkpoint.display());
-    let client = ApiClient::from_env()?;
+    let client = parallel::client()?;
     let mut peaks: Vec<Peak> = Vec::new();
     for (index, request) in requests.into_iter().enumerate() {
         let assumption = request_assumption(&request)?;
@@ -291,6 +292,10 @@ fn prove_checkpointed(witness_bytes: &[u8], checkpoint: &Path) -> Result<(Receip
     }
     let (conditional, proved_claim) = prefix.ok_or("missing execution receipt")?;
     if proved_claim.digest() != claim.digest() { return Err("proved continuation differs from pinned image and native statement".into()); }
+    if assumption_receipt.is_some() {
+        let receipt = Receipt::new(InnerReceipt::Succinct(hydrate(&conditional, &claim)?), journal.clone());
+        parallel::reject_conditional(&receipt, checkpoint)?;
+    }
     let expected = ReceiptClaim::ok(IMAGE, journal.clone());
     let final_receipt = if let Some(assumption) = assumption_receipt {
         cached_succinct(&checkpoint.join("resolved.bin"), expected.digest(), RECURSION_ROOT, || {
@@ -300,6 +305,7 @@ fn prove_checkpointed(witness_bytes: &[u8], checkpoint: &Path) -> Result<(Receip
     } else { conditional };
     let receipt = Receipt::new(InnerReceipt::Succinct(hydrate(&final_receipt, &expected)?), journal);
     receipt.verify_with_context(&profile::context(RECURSION_ROOT), IMAGE)?;
+    parallel::qualify_rejections(&receipt)?;
     Ok((receipt, count, cycles))
 }
 fn main() -> Result<()> {
@@ -307,15 +313,16 @@ fn main() -> Result<()> {
     if args.get(1).map(String::as_str) == Some("image") && args.len() == 2 {
         println!("pub const IMAGE_ID: [u32; 8] = {:?};", IMAGE); return Ok(());
     }
+    if parallel::dispatch(&args)? { return Ok(()); }
     if args.get(1).map(String::as_str) == Some("prepare") && args.len() == 4 {
-        let checkpoint = prepare_checkpoint(&read_bounded(Path::new(&args[2]), MAX_WITNESS_BYTES)?, Path::new(&args[3]))?;
-        println!("Prepared {} exact execution segments, {} user cycles, {} Keccak batches; no proof asserted", checkpoint.assets.len(), checkpoint.cycles, checkpoint.requests.len()); return Ok(());
+        parallel::prepare(Path::new(&args[2]), Path::new(&args[3]))?; return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("execute") && args.len() == 3 {
         let witness: chronolog_device_registry_core::Witness = serde_json::from_slice(&read_bounded(Path::new(&args[2]), MAX_WITNESS_BYTES)?)?;
         let requests = Requests::default(); let mut builder = ExecutorEnv::builder();
         builder.segment_limit_po2(SEGMENT_PO2).session_limit(Some((MAX_SEGMENTS as u64) << SEGMENT_PO2)).keccak_max_po2(KECCAK_PO2)?.coprocessor_callback(requests.clone()).write(&witness)?;
-        let session = risc0_zkvm::default_executor().execute(builder.build()?, ELF)?;
+        let env = builder.build()?;
+        let session = parallel::client()?.execute(&env, Asset::Inline(ELF.into()), AssetRequest::Inline, |_, _| Ok(()))?;
         let expected = chronolog_device_registry_core::replay(&witness)?;
         if session.exit_code != ExitCode::Halted(0) || session.journal.bytes != expected || session.segments.len() > MAX_SEGMENTS
             || session.receipt_claim.as_ref().ok_or("missing guest claim")?.digest() != conditional_claim(&expected, &requests.0.borrow())?.digest() {

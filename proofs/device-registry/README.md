@@ -157,8 +157,45 @@ original execution assets, including every Keccak transcript. RISC Zero
 randomizes memory for privacy, so resume preserves that original execution
 instead of mixing segments from another run. Protect the checkpoint directory:
 its execution and Keccak assets contain the private witness and are never package
-assets. Use one writer per directory. A different witness/image needs a new
+assets. The all-in-one producer needs exclusive access to its directory. The
+parallel commands below require one writer per segment or Keccak index, with
+assembly after every worker finishes. A different witness/image needs a new
 directory.
+
+### Parallel fixture qualification
+
+The [real-proof CI workflow](../../.github/workflows/device-registry-proof.yml)
+builds the same guest and verifier in two independent paths, executes the
+standalone SHAKE and signed-history differential checks, and prepares the two
+committed synthetic witnesses once. Separate workers then run:
+
+```sh
+prover prepare witness.json work
+prover segment work 0
+prover keccak work 0
+prover assemble work receipt.bin journal.json
+prover verify receipt.bin journal.json
+```
+
+Run `segment` for every zero-based entry in `manifest.segments` and `keccak`
+for every entry in `manifest.keccak`. The workers use the same checked execution
+assets and proof profile as the all-in-one command. Each segment cache also binds
+the manifest, execution asset and receipt hashes; assembly requires these
+bindings. CI uses isolated copies of the prepared directory and collects only
+the verified result files before assembly. The exact `r0vm` patch version is
+checked independently of the SDK's broader IPC version negotiation.
+
+Assembly retains a real, cryptographically valid but unresolved receipt and
+requires its rejection before resolving Keccak. The final receipts and that
+negative fixture then run through the same pinned, metered verification
+implementation in Node, Chromium and workerd. The gate checks query/coverage
+substitution, altered proof/journal bytes, unwanted receipt forms, deterministic
+fuel, bounded memory and static Worker imports. This internal qualification route
+does not enable the guarded public authorization APIs.
+
+Prepared directories contain private witness and execution data. The CI artifact
+uploads are appropriate only for the already-public committed synthetic fixtures;
+never supply a real user's private witness to this workflow.
 
 The producer rejects more than 4,096 RV32 segments or 128 Keccak batches before
 proving. Each execution asset is at most 32 MiB, total retained execution assets
