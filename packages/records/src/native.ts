@@ -77,6 +77,7 @@ let pool: NativeStorePool | undefined
  * Await open() for acquisition and close() for release; each store keeps its own file and exclusive lock.
  */
 export class NativeBytesStore implements BytesStore {
+  readonly legacyCasUpgradeSafe = true as const
   readonly #pool: NativeStorePool
   readonly #handle: number
   readonly #ready: Promise<void>

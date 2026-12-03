@@ -3,6 +3,7 @@ import { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
 import { browserProfileDatabases, openBrowserDevice, probeBrowserCapabilities, wipeBrowserProfile } from '@chronolog/peer-session/worker'
 import { createIndexedDbSnapshotStorage } from '@chronolog/peer-session/browser'
 import { ContentAddressedStore, encodeCasNode, hashCasNode, type BytesStore } from '@chronolog/records'
+import { encodeRecordValueSync } from '../../packages/records/src/record-envelope.js'
 
 const endpoint = globalThis as unknown as {
   addEventListener(type: 'message', listener: (event: MessageEvent) => void): void
@@ -182,7 +183,7 @@ async function idbConformance(name: string): Promise<void> {
 
   // Corrupt envelope detection
   const database = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('chronolog-data:' + name, 4)
+    const request = indexedDB.open('chronolog-data:' + name)
     request.onsuccess = () => { resolve(request.result) }
     request.onerror = () => { reject(request.error) }
   })
@@ -200,6 +201,51 @@ async function idbConformance(name: string): Promise<void> {
   check(await store.latestChangeSeq() === corruptSeq, 'corrupt CAS comparison publishes no change')
   await fails(store.get('ordering'), 'INDEXEDDB_VALUE_CORRUPT')
   await store.close()
+}
+
+async function idbUpgradeFence(name: string): Promise<void> {
+  const legacyOpen = (profile: string): Promise<IDBDatabase> => new Promise((resolve, reject) => {
+    const request = indexedDB.open('chronolog-data:' + profile, 4)
+    request.onupgradeneeded = () => { request.result.createObjectStore('values') }
+    request.onsuccess = () => { resolve(request.result) }
+    request.onerror = () => { reject(request.error) }
+  })
+  const seed = (database: IDBDatabase): Promise<void> => new Promise((resolve, reject) => {
+    const tx = database.transaction('values', 'readwrite', { durability: 'strict' })
+    tx.objectStore('values').put(encodeRecordValueSync('legacy', Uint8Array.of(7, 9)), 'legacy')
+    tx.oncomplete = () => { resolve() }
+    tx.onabort = () => { reject(tx.error) }
+  })
+
+  const legacy = await legacyOpen(name)
+  await seed(legacy)
+  let closed = false
+  // The actual ce8 backend closes its connection on versionchange too.
+  legacy.onversionchange = () => { closed = true; legacy.close() }
+  const upgraded = await IndexedDbBytesStore.open(name)
+  try {
+    check(closed, 'old connection closed before scoped-store open')
+    check((await upgraded.get('legacy'))?.[1] === 9, 'version fence preserves legacy bytes')
+    let oldWriteRefused = false
+    try { legacy.transaction('values', 'readwrite') } catch { oldWriteRefused = true }
+    check(oldWriteRefused, 'closed old connection cannot write after upgrade')
+    let downgradeRefused = false
+    try { (await legacyOpen(name)).close() }
+    catch (error) { downgradeRefused = error instanceof DOMException && error.name === 'VersionError' }
+    check(downgradeRefused, 'old version-four binary cannot reopen upgraded storage')
+  } finally { await upgraded.close() }
+
+  // A noncooperating connection cannot be bypassed. The failed open request
+  // may later receive upgradeneeded, but must abort rather than upgrade then.
+  const blockedName = name + '-blocked', blocker = await legacyOpen(blockedName)
+  await seed(blocker)
+  try {
+    await fails(IndexedDbBytesStore.open(blockedName), 'INDEXEDDB_STORE_BLOCKED')
+    check(blocker.version === 4, 'blocked upgrade leaves old database version intact')
+  } finally { blocker.close() }
+  const retried = await IndexedDbBytesStore.open(blockedName)
+  try { check((await retried.get('legacy'))?.[0] === 7, 'retry after blocker closes preserves legacy bytes') }
+  finally { await retried.close() }
 }
 
 async function wipeProfile(name: string): Promise<void> {
@@ -244,6 +290,7 @@ async function run(name: string): Promise<{ id: string; storageId: string; backe
   await idbCompareAndSwap(name + '-cas')
   await idbConditionalBatch(name + '-batch')
   await idbPrivateScopes(name + '-private-scopes')
+  await idbUpgradeFence(name + '-upgrade-fence')
   await wipeProfile(name + '-wipe')
   return { id: device.identity.publicKey, storageId: device.storageId, backend: report.events.backend }
 }

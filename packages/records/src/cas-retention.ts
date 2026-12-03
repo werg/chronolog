@@ -1,4 +1,4 @@
-import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import {
   BYTES_STORE_CONDITIONAL_BATCH_LIMIT,
   type BytesStore,
@@ -32,6 +32,16 @@ export interface CasRetentionSnapshot {
   readonly obsoleteOwners: readonly string[]
 }
 export interface CasRetentionNode { readonly hash: string; readonly partition: 'public' | 'private' }
+export interface CasLegacyBootstrapOptions {
+  /** Pure, repeatable host exclusion check, called only for legacy stores and before mutation. */
+  readonly beforePrepare?: () => void
+  /**
+   * Trusted maintenance only: freeze the old store's per-log evidence without writing application
+   * records or CAS. Concurrent new-runtime initializers select exactly one returned payload.
+   * All legacy-runtime writers must already be stopped (including other tabs/processes).
+   */
+  readonly prepare: (nodes: readonly CasRetentionNode[]) => Uint8Array | Promise<Uint8Array>
+}
 
 export const CAS_RETENTION_MAX_ROOTS = 65_536
 const NAMESPACE = 'cas-retention/v1/'
@@ -40,8 +50,74 @@ const MAX_U64 = (1n << 64n) - 1n
 const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { fatal: true })
 const HEX = /^[0-9a-f]{64}$/
 const ALLOCATED = /^@([0-9a-f]{16})\/.+$/u
+const LEGACY_NODE_CHUNK = 512
+const LEGACY_PAYLOAD_CHUNK = 65_536
+const LEGACY_MAX_PAYLOAD = 256 * 1024 * 1024
+const LEGACY_MAX_HEADER = 4 * 1024 * 1024
+interface LegacyManifest {
+  readonly payloadBytes: number
+  readonly payloadHash: string
+  readonly payloadChunks: readonly string[]
+  readonly nodeCount: number
+  readonly nodeChunks: readonly string[]
+}
+type LegacyBootstrapState = { readonly kind: 'preparing' } | { readonly kind: 'installing'; readonly manifest: string; readonly next: number }
 const zero = Object.freeze({ revision: 0n, sweep: 0n })
 const equalRevision = (a: CasRetentionRevision, b: CasRetentionRevision): boolean => a.revision === b.revision && a.sweep === b.sweep
+const legacyHash = (bytes: Uint8Array): string => bytesToHex(sha256Sync(bytes))
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((byte, index) => byte === b[index])
+
+function legacyState(bytes: Uint8Array | null): LegacyBootstrapState | null {
+  if (bytes === null || bytes.length < 4 || bytes[0] !== 67 || bytes[1] !== 82 || bytes[2] !== 85 || bytes[3] !== 1) return null
+  if (bytes.length === 5 && bytes[4] === 0) return { kind: 'preparing' }
+  if (bytes.length === 41 && bytes[4] === 1) return {
+    kind: 'installing', manifest: bytesToHex(bytes.subarray(5, 37)), next: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(37),
+  }
+  throw new Error('CAS_RETENTION_LEGACY_CORRUPT')
+}
+function legacyStateBytes(state: LegacyBootstrapState): Uint8Array {
+  if (state.kind === 'preparing') return Uint8Array.of(67, 82, 85, 1, 0)
+  const bytes = new Uint8Array(41)
+  bytes.set([67, 82, 85, 1, 1]); bytes.set(hexToBytes(state.manifest), 5)
+  new DataView(bytes.buffer).setUint32(37, state.next)
+  return bytes
+}
+function legacyManifestBytes(manifest: LegacyManifest): Uint8Array {
+  return encoder.encode(JSON.stringify({ payloadBytes: manifest.payloadBytes, payloadHash: manifest.payloadHash,
+    payloadChunks: manifest.payloadChunks, nodeCount: manifest.nodeCount, nodeChunks: manifest.nodeChunks }))
+}
+function decodeLegacyManifest(bytes: Uint8Array): LegacyManifest {
+  try {
+    if (bytes.length > LEGACY_MAX_HEADER) throw new Error()
+    const value = JSON.parse(decoder.decode(bytes)) as LegacyManifest
+    const hashes = (array: unknown): array is readonly string[] => Array.isArray(array) && array.every(hash => typeof hash === 'string' && HEX.test(hash))
+    if (value === null || typeof value !== 'object' || !Number.isSafeInteger(value.payloadBytes) || value.payloadBytes < 0 || value.payloadBytes > LEGACY_MAX_PAYLOAD ||
+      typeof value.payloadHash !== 'string' || !HEX.test(value.payloadHash) || !hashes(value.payloadChunks) ||
+      value.payloadChunks.length !== Math.ceil(value.payloadBytes / LEGACY_PAYLOAD_CHUNK) ||
+      !Number.isSafeInteger(value.nodeCount) || value.nodeCount <= 0 || !hashes(value.nodeChunks) ||
+      value.nodeChunks.length !== Math.ceil(value.nodeCount / LEGACY_NODE_CHUNK) ||
+      !sameBytes(bytes, legacyManifestBytes(value))) throw new Error()
+    return value
+  } catch { throw new Error('CAS_RETENTION_LEGACY_CORRUPT') }
+}
+function legacyNodeKey(node: CasRetentionNode): string { return (node.partition === 'public' ? 'pub/' : 'priv/') + node.hash }
+function legacyNodeBytes(nodes: readonly CasRetentionNode[]): Uint8Array {
+  const bytes = new Uint8Array(nodes.length * 33)
+  nodes.forEach((node, index) => { bytes[index * 33] = node.partition === 'public' ? 0 : 1; bytes.set(hexToBytes(node.hash), index * 33 + 1) })
+  return bytes
+}
+function decodeLegacyNodes(bytes: Uint8Array, count: number): readonly CasRetentionNode[] {
+  if (bytes.length !== count * 33) throw new Error('CAS_RETENTION_LEGACY_CORRUPT')
+  const nodes: CasRetentionNode[] = []
+  for (let index = 0; index < count; index++) {
+    const partition = bytes[index * 33]
+    if (partition !== 0 && partition !== 1) throw new Error('CAS_RETENTION_LEGACY_CORRUPT')
+    const node: CasRetentionNode = { partition: partition === 0 ? 'public' : 'private', hash: bytesToHex(bytes.subarray(index * 33 + 1, index * 33 + 33)) }
+    if (index > 0 && legacyNodeKey(nodes[index - 1]!) >= legacyNodeKey(node)) throw new Error('CAS_RETENTION_LEGACY_CORRUPT')
+    nodes.push(node)
+  }
+  return nodes
+}
 
 function validName(value: string): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > 512 || [...value].some(character => character.charCodeAt(0) < 32) ||
@@ -76,6 +152,7 @@ function revisionBytes(value: CasRetentionRevision): Uint8Array | null {
 }
 function decodeRevision(bytes: Uint8Array | null): CasRetentionRevision {
   if (bytes === null) return zero
+  if (legacyState(bytes) !== null) throw new Error('CAS_RETENTION_LEGACY_IN_PROGRESS')
   if (bytes.length !== 20 || bytes[0] !== 67 || bytes[1] !== 82 || bytes[2] !== 82 || bytes[3] !== 1) throw new Error('CAS_RETENTION_REVISION_CORRUPT')
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   const result = Object.freeze({ revision: view.getBigUint64(4), sweep: view.getBigUint64(12) })
@@ -210,6 +287,155 @@ export class CasRetention {
     if (this.#store.keys !== undefined) {
       if ((await this.#store.keys(this.#casPrefix)).length !== 0) throw new Error('CAS_RETENTION_UNINITIALIZED')
     } else if ((await this.#entries(this.#casPrefix)).length !== 0) throw new Error('CAS_RETENTION_UNINITIALIZED')
+  }
+  async #legacyInventory(): Promise<readonly CasRetentionNode[]> {
+    const keys = this.#store.keys !== undefined ? await this.#store.keys(this.#casPrefix) : (await this.#entries(this.#casPrefix)).map(entry => entry.key)
+    const nodes = keys.map(key => {
+      const local = key.slice(this.#casPrefix.length), partition = local.startsWith('pub/') ? 'public' : local.startsWith('priv/') ? 'private' : null
+      const hash = local.slice(partition === 'public' ? 4 : 5)
+      if (!key.startsWith(this.#casPrefix) || partition === null || !HEX.test(hash)) throw new Error('CAS_RETENTION_LEGACY_NODE_INVALID')
+      return Object.freeze({ hash, partition })
+    }).sort((a, b) => legacyNodeKey(a) < legacyNodeKey(b) ? -1 : 1)
+    for (let index = 1; index < nodes.length; index++) if (legacyNodeKey(nodes[index - 1]!) === legacyNodeKey(nodes[index]!)) throw new Error('CAS_RETENTION_LEGACY_NODE_INVALID')
+    return Object.freeze(nodes)
+  }
+  #legacyBlobKey(hash: string): string { return this.#prefix + 'legacy/blobs/' + hash }
+  async #readLegacyBlob(hash: string): Promise<Uint8Array> {
+    const bytes = await this.#store.get(this.#legacyBlobKey(hash))
+    if (bytes === null || legacyHash(bytes) !== hash) throw new Error('CAS_RETENTION_LEGACY_CORRUPT')
+    return bytes
+  }
+  async #stageLegacyBlob(bytes: Uint8Array): Promise<string> {
+    const hash = legacyHash(bytes)
+    // Content-named staging is idempotent and outside CAS. Only a fully durable candidate can
+    // be selected by the revision sentinel; interrupted, unselected candidates grant nothing.
+    await this.#store.put(this.#legacyBlobKey(hash), bytes, { durability: 'strict' })
+    return hash
+  }
+  async #readLegacyPayload(manifest: LegacyManifest): Promise<Uint8Array> {
+    const payload = new Uint8Array(manifest.payloadBytes)
+    for (let index = 0; index < manifest.payloadChunks.length; index++) {
+      const bytes = await this.#readLegacyBlob(manifest.payloadChunks[index]!)
+      if (bytes.length !== Math.min(LEGACY_PAYLOAD_CHUNK, payload.length - index * LEGACY_PAYLOAD_CHUNK)) throw new Error('CAS_RETENTION_LEGACY_CORRUPT')
+      payload.set(bytes, index * LEGACY_PAYLOAD_CHUNK)
+    }
+    if (legacyHash(payload) !== manifest.payloadHash) throw new Error('CAS_RETENTION_LEGACY_CORRUPT')
+    return payload
+  }
+  async #readLegacyNodeChunk(manifest: LegacyManifest, index: number): Promise<readonly CasRetentionNode[]> {
+    return decodeLegacyNodes(await this.#readLegacyBlob(manifest.nodeChunks[index]!), Math.min(LEGACY_NODE_CHUNK, manifest.nodeCount - index * LEGACY_NODE_CHUNK))
+  }
+  async #checkLegacyInventory(manifest: LegacyManifest, manifestHash: string): Promise<void> {
+    const nodes = await this.#legacyInventory()
+    if (nodes.length !== manifest.nodeCount) throw new Error('CAS_RETENTION_LEGACY_CHANGED')
+    for (let index = 0; index < manifest.nodeChunks.length; index++) {
+      const chunk = await this.#readLegacyNodeChunk(manifest, index)
+      if (chunk.some((node, offset) => legacyNodeKey(node) !== legacyNodeKey(nodes[index * LEGACY_NODE_CHUNK + offset]!))) throw new Error('CAS_RETENTION_LEGACY_CHANGED')
+      const owner = `legacy/${manifestHash}/${index}`, saved = await this.#store.get(this.#ownerKey(owner))
+      const expected = encodeOwner({ owner, roots: rootsOf(chunk.map(node => node.hash)), parent: null, released: false })
+      if (saved === null || !sameBytes(saved, expected)) throw new Error('CAS_RETENTION_LEGACY_CORRUPT')
+    }
+  }
+  /**
+   * Resume a trusted, exclusive upgrade of an old nonempty CAS. This only preserves physical
+   * availability; the opaque selected payload grants no reads. The host must authenticate its
+   * frozen per-log evidence and perform explicit scoped imports separately.
+   *
+   * Stop all old-runtime writers first: their format predates this fence. New-runtime contenders
+   * are fenced across objects/tabs by a sentinel in the revision key. No ready revision exists
+   * until every conservative owner bucket is durable. A restart resumes the selected immutable
+   * payload rather than consulting newer application records. Failure never removes old bytes.
+   *
+   * Returns null on empty or ordinary already-initialized stores. A completed legacy store
+   * returns the same digest-verified payload without enumerating CAS or invoking prepare again.
+   */
+  async bootstrapLegacy(options: CasLegacyBootstrapOptions): Promise<Uint8Array | null> {
+    this.#assertSupported()
+    return this.#enqueue(async () => {
+      this.#revisionHint = null
+      const completedKey = this.#prefix + 'legacy/completed'
+      // Progress monotonically advances across arbitrarily many bounded owner batches. A CAS
+      // loser rereads the winning stage; this is not bounded by the ordinary mutation retry cap.
+      for (;;) {
+        const raw = await this.#store.get(this.#revisionKey), state = legacyState(raw)
+        if (state === null) {
+          const revision = decodeRevision(raw)
+          if (revision.revision !== 0n) {
+            this.#revisionHint = revision
+            const selected = await this.#store.get(completedKey)
+            if (selected === null) return null
+            options.beforePrepare?.()
+            if (selected.length !== 32) throw new Error('CAS_RETENTION_LEGACY_CORRUPT')
+            const manifest = decodeLegacyManifest(await this.#readLegacyBlob(bytesToHex(selected)))
+            return this.#readLegacyPayload(manifest)
+          }
+          const nodes = await this.#legacyInventory()
+          if (nodes.length === 0) return null
+          options.beforePrepare?.()
+          if ((await this.#entries(this.#prefix + 'owners/')).length !== 0) {
+            if (await this.#store.get(this.#revisionKey) !== null) continue
+            throw new Error('CAS_RETENTION_LEGACY_OWNER_CONFLICT')
+          }
+          await this.#store.conditionalBatch!({ key: this.#revisionKey, expected: null }, [
+            { key: this.#revisionKey, value: legacyStateBytes({ kind: 'preparing' }) },
+          ], { durability: 'strict' })
+          continue
+        }
+        options.beforePrepare?.()
+        if (state.kind === 'preparing') {
+          const nodes = await this.#legacyInventory()
+          if (nodes.length === 0) throw new Error('CAS_RETENTION_LEGACY_CHANGED')
+          const prepared = await options.prepare(nodes)
+          if (!(prepared instanceof Uint8Array) || prepared.length > LEGACY_MAX_PAYLOAD) throw new Error('CAS_RETENTION_LEGACY_PAYLOAD_INVALID')
+          const payload = Uint8Array.from(prepared)
+          const after = await this.#legacyInventory()
+          if (after.length !== nodes.length || after.some((node, index) => legacyNodeKey(node) !== legacyNodeKey(nodes[index]!))) {
+            // A completed competing initializer may already have admitted new-runtime writes.
+            const current = await this.#store.get(this.#revisionKey)
+            if (current === null || !sameBytes(current, raw!)) continue
+            throw new Error('CAS_RETENTION_LEGACY_CHANGED')
+          }
+          const payloadChunks: string[] = [], nodeChunks: string[] = []
+          for (let offset = 0; offset < payload.length; offset += LEGACY_PAYLOAD_CHUNK) payloadChunks.push(await this.#stageLegacyBlob(payload.slice(offset, offset + LEGACY_PAYLOAD_CHUNK)))
+          for (let offset = 0; offset < nodes.length; offset += LEGACY_NODE_CHUNK) nodeChunks.push(await this.#stageLegacyBlob(legacyNodeBytes(nodes.slice(offset, offset + LEGACY_NODE_CHUNK))))
+          const manifestBytes = legacyManifestBytes({ payloadBytes: payload.length, payloadHash: legacyHash(payload), payloadChunks, nodeCount: nodes.length, nodeChunks })
+          if (manifestBytes.length > LEGACY_MAX_HEADER) throw new Error('CAS_RETENTION_LEGACY_PAYLOAD_INVALID')
+          const manifest = await this.#stageLegacyBlob(manifestBytes)
+          await this.#store.conditionalBatch!({ key: this.#revisionKey, expected: raw }, [
+            { key: this.#revisionKey, value: legacyStateBytes({ kind: 'installing', manifest, next: 0 }) },
+          ], { durability: 'strict' })
+          continue
+        }
+        const manifest = decodeLegacyManifest(await this.#readLegacyBlob(state.manifest))
+        if (state.next > manifest.nodeChunks.length) throw new Error('CAS_RETENTION_LEGACY_CORRUPT')
+        if (state.next < manifest.nodeChunks.length) {
+          const next = Math.min(state.next + BYTES_STORE_CONDITIONAL_BATCH_LIMIT - 1, manifest.nodeChunks.length)
+          const changes: BytesStoreMutation[] = []
+          for (let index = state.next; index < next; index++) {
+            const nodes = await this.#readLegacyNodeChunk(manifest, index), owner = `legacy/${state.manifest}/${index}`
+            changes.push({ key: this.#ownerKey(owner), value: encodeOwner({ owner, roots: rootsOf(nodes.map(node => node.hash)), parent: null, released: false }) })
+          }
+          changes.push({ key: this.#revisionKey, value: legacyStateBytes({ ...state, next }) })
+          await this.#store.conditionalBatch!({ key: this.#revisionKey, expected: raw }, changes, { durability: 'strict' })
+          continue
+        }
+        const payload = await this.#readLegacyPayload(manifest)
+        try { await this.#checkLegacyInventory(manifest, state.manifest) }
+        catch (error) {
+          const current = await this.#store.get(this.#revisionKey)
+          if (current === null || !sameBytes(current, raw!)) continue
+          throw error
+        }
+        const ready = nextRevision(zero, false)
+        if (await this.#store.conditionalBatch!({ key: this.#revisionKey, expected: raw }, [
+          { key: completedKey, value: hexToBytes(state.manifest) },
+          { key: this.#revisionKey, value: revisionBytes(ready) },
+        ], { durability: 'strict' })) {
+          this.#revisionHint = ready
+          return payload
+        }
+      }
+    })
   }
   /** Stable cross-log ownership snapshot; any concurrent publication invalidates its guard. */
   async snapshot(): Promise<CasRetentionSnapshot> {

@@ -14,7 +14,10 @@ const CHANGELOG = 'changelog'
 const CHANGELOG_META = 'changelog-meta'
 const FLOOR_KEY = 'floor'
 const CURSOR_PREFIX = 'cursor:'
-const VERSION = 4
+// Version 5 fences pre-retention/private-scope writers before session migration.
+// The tables are unchanged: older connections must close on versionchange, and
+// an old version-4 binary must not reopen this database after the upgrade.
+const VERSION = 5
 const DEFAULT_CHANGELOG_WINDOW = 65_536
 const DEFAULT_CURSOR_TTL_MS = 24 * 60 * 60 * 1000
 
@@ -45,6 +48,7 @@ export interface IndexedDbChangesResult {
  * rescan the store instead of applying deltas.
  */
 export class IndexedDbBytesStore implements BytesStore {
+  readonly legacyCasUpgradeSafe = true as const
   readonly #database: IDBDatabase
   readonly #cursorKey = CURSOR_PREFIX + crypto.randomUUID()
   readonly #changelogWindow: number

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { IndexedDbBytesStore } from './indexeddb-bytes-store.js'
+import { encodeRecordValueSync } from './record-envelope.js'
 
 // Minimal in-memory IndexedDB covering exactly the surface IndexedDbBytesStore
 // uses (fake-indexeddb is not a workspace dependency). Transactions run one at
@@ -25,6 +26,7 @@ class FakeKeyRange {
 interface StoreData { rows: Map<Key, unknown>; autoIncrement: boolean; next: number }
 interface DbData { version: number; stores: Map<string, StoreData> }
 const databases = new Map<string, DbData>()
+const connections = new Map<DbData, Set<FakeDatabase>>()
 let lock: Promise<void> = Promise.resolve()
 
 class FakeRequest {
@@ -126,17 +128,23 @@ class FakeObjectStore {
 
 class FakeDatabase {
   onversionchange: (() => void) | null = null
-  constructor(readonly data: DbData) {}
+  #closed = false
+  constructor(readonly data: DbData) {
+    let active = connections.get(data)
+    if (active === undefined) { active = new Set(); connections.set(data, active) }
+    active.add(this)
+  }
   get objectStoreNames() { return { contains: (name: string) => this.data.stores.has(name) } }
   createObjectStore(name: string, options: { autoIncrement?: boolean } = {}) {
     this.data.stores.set(name, { rows: new Map(), autoIncrement: options.autoIncrement === true, next: 1 })
   }
   transaction(names: string | readonly string[]) {
+    if (this.#closed) throw new DOMException('closed', 'InvalidStateError')
     const list = typeof names === 'string' ? [names] : [...names]
     for (const name of list) if (!this.data.stores.has(name)) throw new DOMException(name, 'NotFoundError')
     return new FakeTransaction(this.data, list)
   }
-  close(): void { /* nothing to release */ }
+  close(): void { this.#closed = true; connections.get(this.data)?.delete(this) }
 }
 
 const fakeIndexedDb = {
@@ -149,12 +157,17 @@ const fakeIndexedDb = {
     setTimeout(() => {
       const existing = databases.get(name)
       const data: DbData = existing ?? { version: 0, stores: new Map() }
+      if (version < data.version) { request.error = new DOMException('downgrade', 'VersionError'); request.onerror?.(); return }
+      if (version > data.version) {
+        for (const connection of [...connections.get(data) ?? []]) connection.onversionchange?.()
+        if ((connections.get(data)?.size ?? 0) > 0) { request.onblocked?.(); return }
+      }
       request.result = new FakeDatabase(data)
       if (version > data.version) {
         let aborted = false
         request.transaction = { abort: () => { aborted = true } }
         request.onupgradeneeded?.({ oldVersion: data.version })
-        if (aborted) { request.error = new DOMException('aborted', 'AbortError'); request.onerror?.(); return }
+        if (aborted) { (request.result as FakeDatabase).close(); request.error = new DOMException('aborted', 'AbortError'); request.onerror?.(); return }
         data.version = version
         databases.set(name, data)
       }
@@ -170,6 +183,7 @@ describe('IndexedDbBytesStore', () => {
   let now = 1_000_000
   beforeEach(() => {
     databases.clear()
+    connections.clear()
     vi.stubGlobal('indexedDB', fakeIndexedDb)
     vi.stubGlobal('IDBKeyRange', FakeKeyRange)
     vi.spyOn(Date, 'now').mockImplementation(() => now)
@@ -182,6 +196,54 @@ describe('IndexedDbBytesStore', () => {
     const promise = new Promise<void>(ready => { resolve = ready })
     return { resolve, promise }
   }
+
+  const rawOpen = (name: string, version: number): Promise<FakeDatabase> => new Promise((resolve, reject) => {
+    const request = fakeIndexedDb.open('chronolog-data:' + name, version)
+    request.onupgradeneeded = () => {
+      const db = request.result as FakeDatabase
+      if (!db.objectStoreNames.contains('values')) db.createObjectStore('values')
+    }
+    request.onsuccess = () => { resolve(request.result as FakeDatabase) }
+    request.onerror = () => { reject(request.error) }
+  })
+
+  it('closes version-four connections before opening the scoped backend and rejects a downgrade', async () => {
+    const legacy = await rawOpen('upgrade-fence', 4)
+    const saved = encodeRecordValueSync('saved', bytes(7))
+    legacy.data.stores.get('values')!.rows.set('saved', saved)
+    let closed = false
+    legacy.onversionchange = () => { closed = true; legacy.close() }
+    const upgraded = await IndexedDbBytesStore.open('upgrade-fence')
+    expect(closed).toBe(true)
+    expect(legacy.data.version).toBe(5)
+    expect(() => legacy.transaction('values')).toThrow('closed')
+    expect(await upgraded.get('saved')).toEqual(bytes(7))
+    await expect(rawOpen('upgrade-fence', 4)).rejects.toMatchObject({ name: 'VersionError' })
+    await upgraded.close()
+  })
+
+  it('fails a blocked version upgrade without changing the legacy database', async () => {
+    const legacy = await rawOpen('blocked-upgrade', 4)
+    const saved = encodeRecordValueSync('saved', bytes(9))
+    legacy.data.stores.get('values')!.rows.set('saved', saved)
+    await expect(IndexedDbBytesStore.open('blocked-upgrade')).rejects.toThrow('INDEXEDDB_STORE_BLOCKED')
+    expect(legacy.data.version).toBe(4)
+    expect(legacy.data.stores.get('values')!.rows.get('saved')).toEqual(saved)
+    legacy.close()
+    const retried = await IndexedDbBytesStore.open('blocked-upgrade')
+    expect(await retried.get('saved')).toEqual(bytes(9))
+    await retried.close()
+  })
+
+  it('invalidates an open handle on versionchange before subsequent reads or writes', async () => {
+    const store = await IndexedDbBytesStore.open('newer-version')
+    await store.put('saved', bytes(1))
+    const newer = await rawOpen('newer-version', 6)
+    await expect(store.put('saved', bytes(2))).rejects.toThrow('INDEXEDDB_STORE_VERSION_CHANGED')
+    await expect(store.get('saved')).rejects.toThrow('INDEXEDDB_STORE_VERSION_CHANGED')
+    expect(newer.data.stores.get('values')!.rows.get('saved')).toEqual(encodeRecordValueSync('saved', bytes(1)))
+    newer.close(); await store.close()
+  })
 
   it('initializes an empty store from just one of two concurrent restore streams', async () => {
     const a = await IndexedDbBytesStore.open('restore'), b = await IndexedDbBytesStore.open('restore')

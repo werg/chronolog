@@ -97,6 +97,7 @@ import { SessionObservations } from './observations.js'
 import { ADOPTED_BASE_KEY, PENDING_SNAPSHOT_KEY, REJECTED_SNAPSHOTS_KEY, SessionSnapshots, type SnapshotDelta, type SnapshotRejection, type SnapshotTraceEvent } from './snapshot.js'
 import { CONTROL_CACHE_KEY, ControlSnapshots, PENDING_CONTROL_SNAPSHOT_KEY, type ControlSnapshotState } from './control-snapshot.js'
 import { readStoreKeysOrEntries, StoreChangeFeed, syncStoreChanges, type StoredItem } from './store-sync.js'
+import { upgradeLegacySessionStore } from './legacy-store-upgrade.js'
 import { ReplicaKernels } from './replica-kernels.js'
 import { createSessionSignals, onPageHidden } from './lifetime.js'
 import { createReadView, describeReducers, kernelEvents, revisedOutcomes, routeNamed, sameReadableRevision, sliceEvents, toApplicationEvent, toMaterializedRevision, waitUntil } from './session-views.js'
@@ -696,21 +697,31 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       if (existing !== null && !sameBytes(existing, genesisBytes)) throw new Error('SESSION_GENESIS_MISMATCH')
       if (existing === null) initialWrites.push({ key: genesisKey, value: genesisBytes })
     }
-    const cas = new ContentAddressedStore({ store: options.store, scope: knownLogId })
-
     // Warm open reads keys, not history: CAS nodes are indexed from their keys (read on first
     // use), and facts the sealed local cache folded are held from their keys too (see #hydrate).
     // A store that cannot list keys is scanned once with its values.
     // A device that has opened this log before (its sealed local cache is listed under the log's
     // prefix) lists only the log's keys: CAS nodes stay unlisted and are read on first use
     // (`markPartial`), so the listing does not grow with the CAS.
+    let partialCasIndex = false
     if (stored === null && options.store.keys !== undefined) {
       const logKeys = await options.store.keys(`v2/${knownLogId}/`)
       if (logKeys.includes(`v2/${knownLogId}/materialized-cache`)) {
         stored = logKeys.map(key => ({ key }))
-        cas.markPartial()
+        partialCasIndex = true
       }
     }
+    // This receipt exists only after a new-format open has finished migration and atomically
+    // published its initial ownership. Reuse the ordinary key listing on warm opens; no extra
+    // migration receipt read or whole-store scan is needed. It never grants any private reads.
+    if (!stored?.some(item => item.key === `v2/${knownLogId}/retained-initial-inputs`)) {
+      await upgradeLegacySessionStore({ store: options.store, device: options.device, logId: knownLogId })
+      // Entry-only backends may have read raw legacy bodies before the upgrade wrapped their
+      // grants. Index their keys and demand-read the current envelope instead of stale values.
+      stored = stored?.map(item => item.key.startsWith('cas/') ? { key: item.key } : item) ?? null
+    }
+    const cas = new ContentAddressedStore({ store: options.store, scope: knownLogId })
+    if (partialCasIndex) cas.markPartial()
     stored ??= await readStoreKeysOrEntries(options.store)
     perfCount('session.open.listed', stored.length)
     const logItems: StoredItem[] = []

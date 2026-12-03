@@ -34,6 +34,16 @@ export interface BytesStoreChange {
 }
 
 export interface BytesStore {
+  /**
+   * Trusted maintenance capability: writers from before scoped CAS/retention are
+   * excluded from this physical store for this handle's lifetime. This permits
+   * automatic migration of authenticated legacy records; it grants no access to
+   * arbitrary bytes. Atomic batches or an instance-local queue alone are not a
+   * fence against old code. Custom adapters may expose true only while enforcing
+   * equivalent ownership across every process/tab sharing their backing store.
+   * Opening migrated storage with a pre-migration runtime is unsupported.
+   */
+  readonly legacyCasUpgradeSafe?: true
   get(key: string): Promise<Uint8Array | null>
   put(key: string, bytes: Uint8Array, options?: BytesStoreWriteOptions): Promise<void>
   /**
@@ -80,6 +90,7 @@ export interface BytesStore {
 
 /** Independent ephemeral storage for disposable peers and tests; not a durability claim. */
 export class MemoryBytesStore implements BytesStore {
+  readonly legacyCasUpgradeSafe = true as const
   readonly #values = new Map<string, Uint8Array>()
   readonly #changelog: BytesStoreChange[] = []
   #seq = 0
