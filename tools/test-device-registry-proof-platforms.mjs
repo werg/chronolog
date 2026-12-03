@@ -7,36 +7,65 @@ import console from 'node:console'
 import { createHash } from 'node:crypto'
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import process from 'node:process'
 import { createInterface } from 'node:readline'
 import { clearTimeout, setTimeout } from 'node:timers'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { build } from 'esbuild'
+import ts from 'typescript'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const { values } = parseArgs({ options: {
   build: { type: 'string' }, receipts: { type: 'string' }, output: { type: 'string' },
   'workerd-package': { type: 'string' }, 'chromium-executable': { type: 'string' },
 } })
-const buildDir = resolve(values.build ?? 'proofs/device-registry/artifacts')
-const receipts = resolve(values.receipts ?? 'artifacts/proof-receipts')
+const buildDir = values.build === undefined ? join(root, 'packages/materializer/assets') : resolve(values.build)
+const receipts = values.receipts === undefined ? undefined : resolve(values.receipts)
 const output = resolve(values.output ?? 'artifacts/device-registry-proof-platforms')
 await mkdir(output, { recursive: true })
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
+const git = args => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+const source = git(['rev-parse', 'HEAD']), sourceTree = git(['rev-parse', 'HEAD^{tree}'])
+const initialDirty = git(['status', '--porcelain', '--untracked-files=all']).length > 0
 const raw = await readFile(join(buildDir, 'device-registry-verifier.wasm'))
 const metered = await readFile(join(buildDir, 'device-registry-verifier-metered.wasm'))
+const descriptorPath = join(root, 'packages/materializer/src/device-registry-proof-artifact.ts')
+const descriptor = ts.createSourceFile(descriptorPath, await readFile(descriptorPath, 'utf8'), ts.ScriptTarget.Latest, true)
+function artifactPin(name) {
+  const declarations = descriptor.statements.flatMap(statement => {
+    if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const) ||
+        !statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword)) return []
+    return statement.declarationList.declarations.filter(declaration => ts.isIdentifier(declaration.name) && declaration.name.text === name)
+  })
+  assert.equal(declarations.length, 1, `Missing or ambiguous verifier pin: ${name}`)
+  const value = declarations[0].initializer
+  assert(value && ts.isStringLiteral(value) && /^[0-9a-f]{64}$/.test(value.text), `Invalid verifier pin: ${name}`)
+  return value.text
+}
+// Pin checks precede even the unmetered raw-WASM memory measurement.
+assert.equal(hash(raw), artifactPin('DEVICE_REGISTRY_VERIFIER_SHA256'), 'Raw verifier differs from the committed descriptor')
+assert.equal(hash(metered), artifactPin('DEVICE_REGISTRY_METERED_VERIFIER_SHA256'), 'Metered verifier differs from the committed descriptor')
 const fixtures = await Promise.all(['projection', 'admission'].map(async name => {
-  const receipt = await readFile(join(receipts, `${name}.bin`))
-  const unresolved = await readFile(join(receipts, `${name}-unresolved.bin`))
-  const journal = await readFile(join(receipts, `${name}.json`))
+  const directory = join(root, 'proofs/device-registry/fixtures', name === 'admission' ? 'admission' : '')
+  const [receipt, unresolved, journal, independentBytes] = await Promise.all([
+    readFile(receipts === undefined ? join(directory, 'receipt.bin') : join(receipts, `${name}.bin`)),
+    readFile(receipts === undefined ? join(directory, 'unresolved.bin') : join(receipts, `${name}-unresolved.bin`)),
+    readFile(receipts === undefined ? join(directory, 'journal.json') : join(receipts, `${name}.json`)),
+    readFile(join(directory, 'expected.json'), 'utf8'),
+  ])
+  assert(receipt.length > 0 && receipt.length <= 1024 * 1024, `${name}: missing or oversized succinct receipt`)
+  assert(unresolved.length > 0 && unresolved.length <= 1024 * 1024, `${name}: missing or oversized unresolved receipt`)
+  assert(journal.length > 0 && journal.length <= 32768, `${name}: invalid journal size`)
   const expected = JSON.parse(journal.toString('utf8'))
-  const independent = JSON.parse(await readFile(join(root, 'proofs/device-registry/fixtures', name === 'admission' ? 'admission/expected.json' : 'expected.json'), 'utf8'))
+  const independent = JSON.parse(independentBytes)
   assert.deepEqual(expected, independent, `${name}: actual journal must match independently replayed fixture`)
   assert.equal(expected.valid, true, `${name}: the positive fixture must prove authorization`)
   return { name, receipt: [...receipt], unresolved: [...unresolved], journal: [...journal], expected }
 }))
+assert.notEqual(hash(Buffer.from(fixtures[0].receipt)), hash(Buffer.from(fixtures[1].receipt)), 'Two independent real receipt fixtures are required')
+assert.notEqual(hash(Buffer.from(fixtures[0].journal)), hash(Buffer.from(fixtures[1].journal)), 'Two independent exact journals are required')
 const input = { wasm: [...raw], metered: [...metered], fixtures }
 const bundles = {}
 for (const [platform, entry, name] of [
@@ -51,7 +80,11 @@ for (const [platform, entry, name] of [
 await copyFile(join(buildDir, 'device-registry-verifier-metered.wasm'), join(output, 'verifier.wasm'))
 const report = {
   format: 'chronolog-device-registry-proof-qualification/v2',
-  source: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
+  source, sourceTree, dirty: initialDirty,
+  artifactSource: values.build === undefined ? 'committed-assets' : 'provided-build-directory',
+  receiptSource: receipts === undefined ? 'committed-fixtures' : 'provided-receipt-directory',
+  artifactDirectory: relative(root, buildDir),
+  receiptDirectory: relative(root, receipts ?? join(root, 'proofs/device-registry/fixtures')),
   receiptProfile: 'risc0-3.1.0-succinct-stark',
   verifierSha256: hash(raw), meteredVerifierSha256: hash(metered),
   runtimes: [], rawVerifier: [],
@@ -85,15 +118,26 @@ async function chromiumProbe() {
   const browser = await chromium.launch({ headless: true,
     ...(values['chromium-executable'] ? { executablePath: values['chromium-executable'] } : {}) })
   try {
-    const page = await browser.newPage()
-    await page.route('https://chronolog-zk.test/**', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Chronolog STARK qualification</title>' }))
-    await page.route('https://chronolog-zk.test/probe.mjs', route => route.fulfill({ contentType: 'text/javascript', body: Buffer.from(bundles['browser-probe.mjs']) }))
-    await page.goto('https://chronolog-zk.test/')
-    const response = await page.evaluate(async data => {
-      const { runProofPlatformProbe } = await import('https://chronolog-zk.test/probe.mjs')
-      return runProofPlatformProbe(data, 'dynamic')
-    }, input)
-    return { response, version: browser.version() }
+    const results = []
+    for (const mode of ['dynamic', 'static']) {
+      const page = await browser.newPage()
+      try {
+        await page.route('https://chronolog-zk.test/**', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Chronolog STARK qualification</title>' }))
+        await page.route('https://chronolog-zk.test/probe.mjs', route => route.fulfill({ contentType: 'text/javascript', body: Buffer.from(bundles['browser-probe.mjs']) }))
+        await page.goto('https://chronolog-zk.test/')
+        results.push(await page.evaluate(async ({ data, mode }) => {
+          const { runProofPlatformProbe } = await import('https://chronolog-zk.test/probe.mjs')
+          const compiled = mode === 'static' ? await globalThis.WebAssembly.compile(Uint8Array.from(data.metered)) : undefined
+          return runProofPlatformProbe(data, mode, compiled)
+        }, { data: input, mode }))
+      } finally { await page.close() }
+    }
+    const [response, staticResponse] = results
+    assert.equal(response.mode, 'dynamic')
+    assert.equal(staticResponse.mode, 'static')
+    assert.equal(staticResponse.compilationAttempted, false)
+    assert.deepEqual(response.results, staticResponse.results)
+    return { response, version: browser.version(), staticResponse }
   } finally { await browser.close() }
 }
 
@@ -152,11 +196,16 @@ for (const [runtime, run] of [['node', nodeProbe], ['chromium', chromiumProbe], 
     console.error(`${runtime}: ${error.message}`)
   }
 }
-report.passed = report.runtimes.every(runtime => runtime.status === 'passed')
+report.passed = report.runtimes.length === 3 && report.runtimes.every(runtime => runtime.status === 'passed')
 if (report.passed) {
   try {
     for (const runtime of report.runtimes.slice(1)) assert.deepEqual(runtime.response.results, report.runtimes[0].response.results)
   } catch (error) { report.passed = false; report.determinismError = String(error) }
+}
+report.dirty ||= git(['status', '--porcelain', '--untracked-files=all']).length > 0
+if (git(['rev-parse', 'HEAD']) !== source) {
+  report.passed = false
+  report.sourceChanged = true
 }
 await writeFile(join(output, 'report.json'), JSON.stringify(report, null, 2) + '\n')
 if (!report.passed) process.exitCode = 1

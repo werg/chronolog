@@ -172,6 +172,54 @@ fn verify(receipt_path: &Path, journal_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Committed negative fixtures must be genuine conditional proofs, not corrupt
+/// bytes which merely fail authorization. Require the exact hydrated claim
+/// emitted by the verified segment chain, including the initial state opening
+/// needed by recursive resolve and its single accumulated assumption.
+fn check_conditional_claim(claim: &ReceiptClaim, image: Digest, journal: &[u8]) -> Result<()> {
+    let pre = claim.pre.as_value()?;
+    if pre.digest() != image { return Err("conditional initial state differs from the pinned image".into()); }
+    let output = claim.output.as_value()?.as_ref().ok_or("conditional output required")?;
+    if output.journal.as_value()?.as_slice() != journal { return Err("conditional claim journal mismatch".into()); }
+    let assumptions = output.assumptions.as_value()?;
+    if assumptions.len() != 1 { return Err("one opened conditional assumption required".into()); }
+    let assumption = assumptions[0].as_value()?;
+    if assumption.claim == Digest::ZERO ||
+        (assumption.control_root != profile::digest(KECCAK_ROOT) && assumption.control_root != profile::digest(RECURSION_ROOT)) {
+        return Err("conditional assumption differs from the pinned accumulator profile".into());
+    }
+    let mut expected = ReceiptClaim::ok(image, journal.to_vec());
+    expected.pre = MaybePruned::Value(pre.clone());
+    // RISC Zero 3.1's segment decoder represents the absent input commitment
+    // as Pruned(ZERO). This is the exact form retained by ReceiptClaim::join.
+    expected.input = MaybePruned::Pruned(Digest::ZERO);
+    expected.output.as_value_mut()?.as_mut().ok_or("expected output required")?.assumptions = output.assumptions.clone();
+    // Equality of the serialized opened fields is deliberately stricter than
+    // digest equality. Apart from the independently pinned initial opening and
+    // exact absent-input encoding above, require the canonical successful claim.
+    if bincode::serialize(claim)? != bincode::serialize(&expected)? {
+        return Err("conditional claim differs from the pinned successful execution".into());
+    }
+    Ok(())
+}
+
+fn verify_conditional(receipt_path: &Path, journal_path: &Path) -> Result<()> {
+    let bytes = read_bounded(receipt_path, MAX_RECEIPT_BYTES as u64)?;
+    if bytes.get(..4) != Some(&[1, 0, 0, 0]) { return Err("succinct receipt encoding required".into()); }
+    let receipt: Receipt = decode(&bytes, MAX_RECEIPT_BYTES as u64)?;
+    let journal = read_bounded(journal_path, profile::MAX_JOURNAL_BYTES as u64)?;
+    let InnerReceipt::Succinct(succinct) = &receipt.inner else { return Err("conditional succinct receipt required".into()); };
+    if IMAGE == [0; 8] || receipt.journal.bytes != journal || !profile::check_succinct_shape(succinct) {
+        return Err("conditional receipt image, journal or profile mismatch".into());
+    }
+    check_conditional_claim(succinct.claim.as_value()?, IMAGE.into(), &journal)?;
+    // Verify the original, unchanged conditional claim under the pinned root.
+    succinct.verify_integrity_with_context(&profile::context(RECURSION_ROOT))?;
+    if accepts(&receipt, IMAGE, &journal) { return Err("conditional receipt incorrectly authorized".into()); }
+    println!("Verified genuine conditional STARK and rejected unresolved authorization");
+    Ok(())
+}
+
 pub(super) fn dispatch(args: &[String]) -> Result<bool> {
     let command = args.get(1).map(String::as_str);
     match (command, args.len()) {
@@ -179,7 +227,8 @@ pub(super) fn dispatch(args: &[String]) -> Result<bool> {
         (Some("keccak"), 4) => keccak(Path::new(&args[2]), args[3].parse()?)?,
         (Some("assemble"), 5) => assemble(Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]))?,
         (Some("verify"), 4) => verify(Path::new(&args[2]), Path::new(&args[3]))?,
-        (Some("segment" | "keccak" | "assemble" | "verify"), _) => return Err("usage: prover segment|keccak <work-dir> <index> | assemble <work-dir> <receipt.bin> <journal.json> | verify <receipt.bin> <journal.json>".into()),
+        (Some("verify-conditional"), 4) => verify_conditional(Path::new(&args[2]), Path::new(&args[3]))?,
+        (Some("segment" | "keccak" | "assemble" | "verify" | "verify-conditional"), _) => return Err("usage: prover segment|keccak <work-dir> <index> | assemble <work-dir> <receipt.bin> <journal.json> | verify|verify-conditional <receipt.bin> <journal.json>".into()),
         _ => return Ok(false),
     }
     Ok(true)
@@ -194,5 +243,51 @@ mod tests {
         let journal = b"{}".to_vec();
         let receipt = Receipt::new(InnerReceipt::Fake(risc0_zkvm::FakeReceipt::new(ReceiptClaim::ok([1; 8], journal.clone()))), journal.clone());
         assert!(!accepts(&receipt, [1; 8], &journal));
+    }
+
+    #[test]
+    fn conditional_fixture_requires_the_exact_opened_claim_shape() {
+        // This checks statement syntax only. No fabricated receipt is accepted
+        // as a cryptographic proof; CI verifies the real conditional fixtures.
+        let journal = b"{}".to_vec();
+        let pre = risc0_zkvm::SystemState { pc: 0, merkle_root: [7; 8].into() };
+        let image = pre.digest();
+        let mut claim = ReceiptClaim::ok(image, journal.clone());
+        claim.pre = pre.into();
+        claim.input = MaybePruned::Pruned(Digest::ZERO);
+        assert!(check_conditional_claim(&claim, image, &journal).is_err());
+        claim.output.as_value_mut().unwrap().as_mut().unwrap().assumptions = vec![Assumption {
+            claim: [1; 8].into(), control_root: profile::digest(KECCAK_ROOT),
+        }].into();
+        assert!(check_conditional_claim(&claim, image, &journal).is_ok());
+        assert!(check_conditional_claim(&claim, [2; 8].into(), &journal).is_err());
+        assert!(check_conditional_claim(&claim, image, b"[]").is_err());
+        let mut changed = claim.clone(); changed.exit_code = ExitCode::Paused(0);
+        assert!(check_conditional_claim(&changed, image, &journal).is_err());
+        let mut changed = claim.clone(); changed.pre = MaybePruned::Pruned(image);
+        assert!(check_conditional_claim(&changed, image, &journal).is_err());
+        let mut changed = claim.clone(); changed.pre.as_value_mut().unwrap().pc ^= 1;
+        assert!(check_conditional_claim(&changed, image, &journal).is_err());
+        let mut changed = claim.clone(); changed.pre.as_value_mut().unwrap().merkle_root = Digest::ZERO;
+        assert!(check_conditional_claim(&changed, image, &journal).is_err());
+        let mut changed = claim.clone(); changed.post = MaybePruned::Pruned(changed.post.digest());
+        assert!(check_conditional_claim(&changed, image, &journal).is_err());
+        let mut changed = claim.clone(); changed.input = MaybePruned::Value(None);
+        assert!(check_conditional_claim(&changed, image, &journal).is_err());
+        let mut changed = claim.clone(); changed.input = MaybePruned::Pruned([1; 8].into());
+        assert!(check_conditional_claim(&changed, image, &journal).is_err());
+        let mut changed = claim.clone();
+        let output = changed.output.as_value_mut().unwrap().as_mut().unwrap();
+        output.assumptions = MaybePruned::Pruned(output.assumptions.digest());
+        assert!(check_conditional_claim(&changed, image, &journal).is_err());
+        let mut changed = claim.clone(); changed.output = MaybePruned::Pruned(changed.output.digest());
+        assert!(check_conditional_claim(&changed, image, &journal).is_err());
+        for field in ["claim", "control_root"] {
+            let mut changed = claim.clone();
+            let assumption = changed.output.as_value_mut().unwrap().as_mut().unwrap()
+                .assumptions.as_value_mut().unwrap().0[0].as_value_mut().unwrap();
+            if field == "claim" { assumption.claim = Digest::ZERO; } else { assumption.control_root = Digest::ZERO; }
+            assert!(check_conditional_claim(&changed, image, &journal).is_err());
+        }
     }
 }
