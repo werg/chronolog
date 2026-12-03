@@ -18,60 +18,71 @@ functions:
 
 /* Register a device with its persistent wrap key */
 rule RegisterDevice:
-  [ Fr(~sk) ]
-  --[ Device($D, pk(~sk)) ]->
-  [ !DeviceKey($D, ~sk), !DevicePub($D, pk(~sk)), Out(pk(~sk)) ]
+  [ Fr(~D), Fr(~sk) ]
+  --[ Device(~D, pk(~sk)) ]->
+  [ !DeviceKey(~D, ~sk), !DevicePub(~D, pk(~sk)), Out(pk(~sk)) ]
 
 /* Compromise a device's wrap key */
 rule CompromiseDevice:
-  [ !DeviceKey($D, ~sk) ]
-  --[ Compromised($D) ]->
+  [ !DeviceKey(D, ~sk) ]
+  --[ Compromised(D) ]->
   [ Out(~sk) ]
 
 /* Genesis epoch 0 for key group $G on log $L */
 rule InitEpoch0:
-  [ Fr(~k0), !DevicePub($Admin, pkA) ]
-  --[ EpochKey($G, 'e0', ~k0),
-      MemberInEpoch($G, 'e0', $Admin),
+  [ Fr(~k0), !DevicePub(Admin, pkA), !DevicePub(Removed, pkR) ]
+  --[ Neq(Admin, Removed), EpochKey($G, 'e0', ~k0),
+      MemberInEpoch($G, 'e0', Admin), MemberInEpoch($G, 'e0', Removed),
       EpochPolicy($G, 'from_join') ]->
-  [ !GroupEpoch($G, $L, 'e0', ~k0, commit(~k0)),
-    Out(aenc(<'e0', $G, $L, ~k0>, pkA)) ]
+  [ !GroupEpoch($G, $L, 'e0', ~k0, commit(~k0), Admin, Removed),
+    Out(aenc(<'e0', $G, $L, ~k0>, pkA)), Out(aenc(<'e0', $G, $L, ~k0>, pkR)) ]
 
-/* Linked rotation: e0 -> e1 (existing member $Admin rotates, removing $Removed) */
+/* Linked rotation: e0 -> e1 (existing member Admin rotates, removing Removed) */
 rule RotateRemove:
-  [ !GroupEpoch($G, $L, 'e0', ~k0, c0),
-    !DevicePub($Admin, pkA),
+  [ !GroupEpoch($G, $L, 'e0', ~k0, c0, Admin, Removed),
+    !DevicePub(Admin, pkA), !DevicePub(Removed, pkR),
     Fr(~k1) ]
-  --[ EpochKey($G, 'e1', ~k1),
-      RemovedBefore($G, $Removed, 'e1'),
+  --[ Neq(Admin, Removed), EpochKey($G, 'e1', ~k1),
+      RemovedBefore($G, Removed, 'e1'), RevokedEpoch($G, Removed, ~k0, ~k1),
       ChainLink($G, 'e0', 'e1', c0, commit(~k1)) ]->
-  [ !GroupEpoch($G, $L, 'e1', ~k1, commit(~k1)),
+  [ !RotatedEpoch($G, $L, 'e1', ~k1, commit(~k1), Admin),
     Out(aenc(<'e1', $G, $L, ~k1>, pkA)),
     Out(senc(~k0, hkdf(~k1, aad_chain($G, 'e0', 'e1', $L, c0, commit(~k1))))) ]
 
-/* Unlinked rotation for history: 'from-join' when admitting newcomer $New */
+/* Unlinked rotation for history: 'from-join' when admitting newcomer New */
 rule AdmitFromJoin:
-  [ !GroupEpoch($G, $L, 'e0', ~k0, c0),
-    !DevicePub($Admin, pkA),
-    !DevicePub($New, pkN),
+  [ !GroupEpoch($G, $L, 'e0', ~k0, c0, Admin, Removed),
+    !DevicePub(Admin, pkA),
+    !DevicePub(New, pkN),
     Fr(~kJoin) ]
-  --[ EpochKey($G, 'eJoin', ~kJoin),
-      JoinedAt($G, $New, 'eJoin'),
+  --[ Neq(Admin, New), Neq(Removed, New), EpochKey($G, 'eJoin', ~kJoin),
+      JoinedAt($G, New, 'eJoin', ~k0),
       NoPrevLink($G, 'eJoin') ]->
-  [ !GroupEpoch($G, $L, 'eJoin', ~kJoin, commit(~kJoin)),
+  [ !JoinedEpoch($G, $L, 'eJoin', ~kJoin, commit(~kJoin), Admin),
     Out(aenc(<'eJoin', $G, $L, ~kJoin>, pkA)),
     Out(aenc(<'eJoin', $G, $L, ~kJoin>, pkN)) ]
+
+/* Device identities are unique, a rotation retains the actual administrator,
+ * and removed/newcomer identities are distinct from that surviving member. */
+restriction distinct_roles:
+  "All x y #i. Neq(x,y) @ #i ==> not (x = y)"
+
+lemma removed_device_can_decrypt_old_epoch: exists-trace
+  "Ex G R old fresh #i #j #k. RevokedEpoch(G, R, old, fresh) @ #i & Compromised(R) @ #j & K(old) @ #k"
+
+lemma newcomer_can_decrypt_join_epoch: exists-trace
+  "Ex G N k old #i #j #c. JoinedAt(G, N, 'eJoin', old) @ #i & EpochKey(G, 'eJoin', k) @ #i & Compromised(N) @ #c & K(k) @ #j"
 
 /* Lemma 1: Post-revocation forward secrecy (compromising removed member does not leak e1 key) */
 lemma post_revocation_forward_secrecy:
   "All G k1 R #i #j.
     EpochKey(G, 'e1', k1) @ #i & RemovedBefore(G, R, 'e1') @ #i & K(k1) @ #j
-    ==> Ex A #c. Device(A, pkA) @ #c & Compromised(A) @ #c & not (A = R)"
+    ==> Ex A #c. Compromised(A) @ #c & not (A = R)"
 
 /* Lemma 2: Under history: 'from-join', compromising the newcomer reveals ZERO pre-join keys */
 lemma from_join_backward_secrecy:
   "All G k0 N #i #j #m.
-    EpochKey(G, 'e0', k0) @ #i & JoinedAt(G, N, 'eJoin') @ #m & K(k0) @ #j
+    EpochKey(G, 'e0', k0) @ #i & JoinedAt(G, N, 'eJoin', k0) @ #m & K(k0) @ #j
     ==> Ex A #c. Compromised(A) @ #c & not (A = N)"
 
 end

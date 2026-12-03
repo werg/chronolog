@@ -24,7 +24,7 @@ Receive(c, v, p, q) ==
   /\ v \in BOOLEAN /\ p \in BOOLEAN /\ q \in BOOLEAN
   /\ covered' = c /\ proofValid' = v /\ predicate' = p /\ queryMatches' = q
   /\ accepted' = v /\ p /\ q /\ known \subseteq c
-  /\ UNCHANGED known
+  /\ known' = IF v /\ q THEN known \cup c ELSE known
 
 Next ==
   \/ \E o \in Ops : Learn(o)
@@ -33,6 +33,7 @@ Next ==
 TypeOK == /\ known \subseteq Ops /\ covered \subseteq Ops
           /\ proofValid \in BOOLEAN /\ predicate \in BOOLEAN
           /\ queryMatches \in BOOLEAN /\ accepted \in BOOLEAN
+VerifiedCoverageLearned == (proofValid /\ queryMatches) => covered \subseteq known
 AcceptedRequiresProof == accepted => (proofValid /\ predicate /\ queryMatches)
 AcceptedCoversKnowledge == accepted => known \subseteq covered
 LearnedRemovalInvalidatesAddOnly == ("remove" \in known /\ ~("remove" \in covered)) => ~accepted

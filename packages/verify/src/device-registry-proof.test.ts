@@ -29,6 +29,13 @@ describe('real transparent device registry projection proofs', () => {
     const result = await runTlaCheck({ source, config, maxStates: 10000, maxDepth: 32 })
     expect(result.verdict, result.reason ?? undefined).toBe('proved')
     expect(result.distinctStates).toBeGreaterThan(10)
+    // Mutation check: accepting valid evidence without learning its source-wide
+    // coverage must be refuted, even when its predicate is false (a revocation).
+    const forgotten = source.replace("known' = IF v /\\ q THEN known \\cup c ELSE known", 'UNCHANGED known')
+    expect(forgotten).not.toBe(source)
+    const counterexample = await runTlaCheck({ source: forgotten, config, maxStates: 10000, maxDepth: 32 })
+    expect(counterexample.verdict).toBe('refuted')
+    expect(counterexample.violationName).toBe('VerifiedCoverageLearned')
   })
 
   it('pins exactly the genesis/module profile executed by the ZK guest', async () => {

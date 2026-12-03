@@ -41,6 +41,38 @@ describe('rotation debt remains enforced across retained execution reload', () =
     } finally { await session.close() }
   })
 
+  it('retains exposure to an unauthorized recipient and rotates before the next offline write', async () => {
+    const store = new MemoryBytesStore()
+    const device = await openApplicationDevice({ store, create: true })
+    const created = await createLogGenesis({ privateLog: true,
+      creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true, administrator: true },
+      imports: { app: `export default {reduce(state,tx,ctx){return ctx.can('writer')?{ok:true,state:tx.payload}:{ok:false,code:'writer'}},query(state){return state}}` },
+      topics: { app: { module: 'app', initialState: null } },
+    })
+    let session = await createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes,
+      epochKeys: new Map([[0, created.epoch0Key!]]) })
+    try {
+      const key = new Uint8Array(32).fill(94)
+      const rotation = await session.rotateEpoch({ newEpochKey: key })
+      expect((await rotation.operation.materialized()).outcome).toBe('accepted')
+      const exposedEpoch = session.currentEpoch()
+      const exposure = signKeyExposure(session.logId, 'default', key, { publicKey: '44'.repeat(32), wrapKey: '55'.repeat(32) }) as unknown as AdmissionEvidence
+      await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [], evidence: [exposure] })
+      expect((await session.keysNeedsRotation()).staleGroups).toContain('default')
+      await session.close()
+      session = await createApplicationSession({ device: await openApplicationDevice({ store }), genesis: created.genesisBytes, casNodes: created.casNodes })
+      expect((await session.keysNeedsRotation()).staleGroups).toContain('default')
+      const written = await session.submit({ awaitMaterialized: true, updates: [{ topic: 'app', input: 'after exposure' }] })
+      expect((await written.materialized()).outcome).toBe('accepted')
+      expect(session.currentEpoch()).toBeGreaterThan(exposedEpoch)
+      expect((await session.keysNeedsRotation()).staleGroups).not.toContain('default')
+      expect((await session.query('app')).value).toBe('after exposure')
+      // Redelivering the original valid notice cannot taint an unrelated new epoch.
+      await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [], evidence: [exposure] })
+      expect((await session.keysNeedsRotation()).staleGroups).not.toContain('default')
+    } finally { await session.close() }
+  })
+
   it('does not turn a failed debt query into permission to release new ciphertext', async () => {
     const failure = new Error('verification dependency unavailable')
     const keys = new KeyGroups({device:{identity:{publicKey:'11'.repeat(32)}},store:new MemoryBytesStore(),prefix:'test',

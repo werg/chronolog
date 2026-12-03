@@ -7,7 +7,7 @@ import type { AdmissionEvidence } from '@chronolog/authority'
 import { keyExposureKey, keyExposureValues, signKeyExposure, verifiedKeyExposures, type KeyExposure } from '../../materializer/src/key-exposure.js'
 
 const logId = '11'.repeat(32), group = '22'.repeat(32)
-const recipient = { publicKey: '33'.repeat(32), wrapKey: '44'.repeat(32) }
+const recipient = { publicKey: '33'.repeat(32), wrapKey: '44'.repeat(32), pqWrapKey: '66'.repeat(1216) }
 const evidence = (value: KeyExposure) => value as unknown as AdmissionEvidence
 const different = (hex: string) => (hex[0] === '0' ? '1' : '0') + hex.slice(1)
 
@@ -20,7 +20,7 @@ describe('independently authenticated key exposure', () => {
         const changed = { ...valid, payload: { ...valid.payload, [field]: different(valid.payload[field]) } }
         expect(verifiedKeyExposures([evidence(changed)], changed.payload.logId)).toEqual([])
       }
-      for (const field of ['publicKey', 'wrapKey'] as const) {
+      for (const field of ['publicKey', 'wrapKey', 'pqWrapKey'] as const) {
         const changed = { ...valid, payload: { ...valid.payload, recipient: { ...recipient, [field]: different(recipient[field]) } } }
         expect(verifiedKeyExposures([evidence(changed)], logId)).toEqual([])
       }
