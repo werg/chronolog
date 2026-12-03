@@ -1,0 +1,42 @@
+name: Symbolic cryptographic verification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crypto-proofs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  crypto-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Install pinned native proof checkers from official releases
+        run: bash tools/install-crypto-provers.sh "$RUNNER_TEMP/crypto-provers"
+      - name: Verify every symbolic model and require all native tools
+        shell: bash
+        run: |
+          set -o pipefail
+          export PATH="$RUNNER_TEMP/crypto-provers:$RUNNER_TEMP/crypto-provers/maude:$RUNNER_TEMP/crypto-provers/proverif2.05:$PATH"
+          tamarin-prover --version
+          node tools/verify-crypto.mjs --require-tools | tee crypto-proof-results.log
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: crypto-proofs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: crypto-proof-results.log
+          if-no-files-found: warn
+          retention-days: 30

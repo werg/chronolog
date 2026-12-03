@@ -13,13 +13,15 @@ functions:
   hkdf/2,
   commit/1,
   aad_chain/6,
-  suite_x25519/0,
   suite_xwing/0
 
-/* Register a device with its persistent wrap key */
+/* Ideal asymmetric encryption represents mandatory X-Wing.
+ * xwing_classical_break.pv separately states the hybrid component assumption.
+ * There is no classical-only suite or negotiation in this model. */
+/* Register a device with its persistent X-Wing wrap key */
 rule RegisterDevice:
   [ Fr(~D), Fr(~sk) ]
-  --[ Device(~D, pk(~sk)) ]->
+  --[ Device(~D, pk(~sk)), WrapSuite(~D, suite_xwing) ]->
   [ !DeviceKey(~D, ~sk), !DevicePub(~D, pk(~sk)), Out(pk(~sk)) ]
 
 /* Compromise a device's wrap key */
@@ -84,5 +86,9 @@ lemma from_join_backward_secrecy:
   "All G k0 N #i #j #m.
     EpochKey(G, 'e0', k0) @ #i & JoinedAt(G, N, 'eJoin', k0) @ #m & K(k0) @ #j
     ==> Ex A #c. Compromised(A) @ #c & not (A = N)"
+
+/* Every recorded wrapping identity uses the sole post-quantum suite. */
+lemma sole_post_quantum_suite:
+  "All D suite #i. WrapSuite(D, suite) @ #i ==> suite = suite_xwing"
 
 end

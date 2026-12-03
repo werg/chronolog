@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { perfCounters } from '@chronolog/canonical'
 import { createSigningIdentity } from '@chronolog/authority'
+import { MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession, type CreateApplicationSessionOptions } from './runtime.js'
@@ -101,9 +102,11 @@ describe('snapshot export size', () => {
     // Same state, same bundle: nothing of the long-lived replica's rollback state rides along
     // (before: 64 retained suffix snapshots, each pinning ~16 ops of superseded 8 KB rows).
     expect(late).toBeLessThanOrEqual(Math.ceil(restarted * 1.01))
-    // 10x the history, same 64-row state: only the covered-op lists grow (~0.2 KB per op).
-    expect(late).toBeLessThan(2.5 * early)
-    // ~60 s alone; the full suite runs it beside other heavy files on all cores.
+    // The same 64 rows remain. Each additional execution receipt contains the
+    // full 1952-byte author plus hashes/index metadata, never the 8 KB payload
+    // or the 3309-byte operation signature. Bound that measured per-op cost.
+    expect((late - early) / 2_700).toBeLessThan(MLDSA65_PUBLIC_KEY_BYTES + 512)
+    // This exercises 3000 actual writes, including post-quantum signatures.
   }, 600_000)
 
   it('after automatic GC and thinned checkpoints, a late op rematerializes exactly; the bundle imports and verifies', async () => {

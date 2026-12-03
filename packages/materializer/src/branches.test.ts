@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
-  effectiveGenesisHash, generateEd25519KeyPair, genesisLineage, genesisLogId, operationIdDigest,
-  signBranchOrigin, signOperationCore, type Ed25519KeyPair, type JsonValue, type LogGenesis,
+  effectiveGenesisHash, generateSigningKeyPair, genesisLineage, genesisLogId, operationIdDigest,
+  signBranchOrigin, signOperationCore, type SigningKeyPair, type JsonValue, type LogGenesis,
   type OperationCore, type SignedOperation, type TopicUpdate,
 } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -55,9 +55,9 @@ async function fixture(options: { readonly logTargets?: JsonValue; readonly seal
       query(state) { return state; },
     };
   `), [], 'public')
-  const owner = await generateEd25519KeyPair()
-  const writer = await generateEd25519KeyPair()
-  const member = (keys: Ed25519KeyPair, administrator: boolean) => ({
+  const owner = await generateSigningKeyPair()
+  const writer = await generateSigningKeyPair()
+  const member = (keys: SigningKeyPair, administrator: boolean) => ({
     publicKey: bytesToHex(keys.publicKeyBytes), reader: true, writer: true, administrator, publisher: administrator,
   })
   const genesis: LogGenesis = {
@@ -99,7 +99,7 @@ function codes(kernel: TopicKernel): readonly (readonly [string, string | null])
   return kernel.outcomes.map(o => [o.operationId, o.rejectionCode] as const)
 }
 
-async function branch(parent: LogGenesis, base: LogGenesis, signer: Ed25519KeyPair): Promise<LogGenesis> {
+async function branch(parent: LogGenesis, base: LogGenesis, signer: SigningKeyPair): Promise<LogGenesis> {
   const origin = await signBranchOrigin({
     version: 1, parentLogId: genesisLogId(parent), author: signer.publicKeyBytes,
     authorTimestampMs: 100n, nonce: new Uint8Array(16).fill(7),
@@ -132,7 +132,7 @@ describe('branch-aware kernel admission and replay', () => {
 
   it('guards admission-only operations and still enforces roles after a source is admitted', async () => {
     const h = await fixture({ logTargets: { sources: [{ logId: SOURCE_HEX }] } })
-    const stranger = await generateEd25519KeyPair()
+    const stranger = await generateSigningKeyPair()
     const foreignPolicy = input(operation(SOURCE, h.owner.publicKeyBytes, 'foreign-policy', 10n, [{ topic: '$admission', input: { action: 'setLogTargets', policy: { sources: [{ logId: SOURCE_HEX, topics: ['$admission'] }] } } }]))
     const deniedAuthor = increment(SOURCE, stranger.publicKeyBytes, 'stranger', 20n, 5)
     const localRepair = input(operation(h.kernel.logId, h.owner.publicKeyBytes, 'local-policy', 30n, [{ topic: '$admission', input: { action: 'setLogTargets', policy: { sources: [] } } }]))

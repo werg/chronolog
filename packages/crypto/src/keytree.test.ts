@@ -1,12 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { sha256 } from '@noble/hashes/sha256'
-import { bytesToHex, utf8 } from '@chronolog/protocol'
+import { bytesToHex, utf8, mldsa65PublicKeyFromSeedSync } from '@chronolog/protocol'
 import {
-  KEY_TREE_SUITE_X25519,
   KEY_TREE_SUITE_XWING,
   buildTreeEpochUpdate,
   epochKeyCommitment,
-  generateX25519KeyPair,
   generateXWingKeyPair,
   openTreeEpoch,
   readKeyTreeFromCas,
@@ -19,29 +17,23 @@ const SCOPE = 'a'.repeat(64)
 
 interface Member {
   readonly publicKey: string
-  readonly wrap: Awaited<ReturnType<typeof generateX25519KeyPair>>
-  readonly pq?: ReturnType<typeof generateXWingKeyPair>
+  readonly wrap: ReturnType<typeof generateXWingKeyPair>
   readonly seeds: Map<string, Uint8Array>
 }
 
 let counter = 0
-async function makeMember(options: { readonly pq?: boolean; readonly publicKey?: string } = {}): Promise<Member> {
+async function makeMember(options: { readonly publicKey?: string } = {}): Promise<Member> {
   counter++
-  const publicKey = options.publicKey ?? bytesToHex(sha256(utf8(`member-${counter}-${Math.random()}`)))
+  const publicKey = options.publicKey ?? bytesToHex(mldsa65PublicKeyFromSeedSync(sha256(utf8(`member-${counter}`))))
   return {
     publicKey,
-    wrap: await generateX25519KeyPair(false),
-    ...(options.pq ? { pq: generateXWingKeyPair() } : {}),
+    wrap: generateXWingKeyPair(),
     seeds: new Map(),
   }
 }
 
-function leafInput(m: Member, opts: { readonly x25519?: boolean; readonly pq?: boolean } = { x25519: true, pq: true }) {
-  return {
-    publicKey: m.publicKey,
-    ...(opts.x25519 !== false ? { wrapKey: bytesToHex(m.wrap.publicKeyBytes) } : {}),
-    ...(opts.pq !== false && m.pq ? { pqWrapKey: bytesToHex(m.pq.publicKey) } : {}),
-  }
+function leafInput(m: Member) {
+  return { publicKey: m.publicKey, wrapKey: bytesToHex(m.wrap.publicKey) }
 }
 
 async function open(m: Member, payload: KeyTreeEpochPayload, keyCommitment: string) {
@@ -49,9 +41,8 @@ async function open(m: Member, payload: KeyTreeEpochPayload, keyCommitment: stri
     scope: SCOPE,
     payload,
     keyCommitment,
-    wrapPrivateKey: m.wrap.privateKey,
-    wrapPublicKeyHex: bytesToHex(m.wrap.publicKeyBytes),
-    ...(m.pq ? { pqSecretKey: m.pq.secretKey, pqPublicKeyHex: bytesToHex(m.pq.publicKey) } : {}),
+    wrapPrivateKey: m.wrap.secretKey,
+    wrapPublicKeyHex: bytesToHex(m.wrap.publicKey),
     cachedNodeSeeds: m.seeds,
   })
   if (opened !== null) for (const [h, s] of opened.derivedSeeds) m.seeds.set(h, s)
@@ -136,25 +127,21 @@ describe('Key-Tagged TreeKEM', () => {
     expect(await open(members[2]!, { ...built.payload, nodes }, commitment)).toBeNull()
   })
 
-  it('rejects (never drops) members that do not fit the tree suite, and accepts PQ-only members in X25519 trees', async () => {
-    const plain = await makeMember()
-    const pq = await makeMember({ pq: true })
+  it('rejects missing and classical wrap keys and never selects a classical tree suite', async () => {
+    const member = await makeMember()
+    for (const badLeaf of [{ publicKey: member.publicKey }, { publicKey: member.publicKey, wrapKey: '11'.repeat(32) }]) {
+      await expect(buildTreeEpochUpdate({
+        scope: SCOPE, epoch: 0, updaterPublicKey: member.publicKey, activeMembers: [badLeaf],
+      })).rejects.toMatchObject({ code: 'INVALID_KEY' })
+    }
     await expect(buildTreeEpochUpdate({
-      scope: SCOPE, epoch: 0, updaterPublicKey: pq.publicKey, suite: KEY_TREE_SUITE_XWING,
-      activeMembers: [leafInput(pq), leafInput(plain)],
+      scope: SCOPE, epoch: 0, updaterPublicKey: member.publicKey,
+      suite: 'hpke-tree-x25519-aes256gcm' as KeyTreeSuite, activeMembers: [leafInput(member)],
     })).rejects.toMatchObject({ code: 'INVALID_KEY' })
-
-    const pqOnly = await makeMember({ pq: true })
-    const built = await buildTreeEpochUpdate({
-      scope: SCOPE, epoch: 0, updaterPublicKey: plain.publicKey, suite: KEY_TREE_SUITE_X25519,
-      activeMembers: [leafInput(plain), leafInput(pqOnly, { x25519: false, pq: true })],
-    })
-    expect(Object.keys(built.payload.memberLeaves).sort()).toEqual([plain.publicKey, pqOnly.publicKey].sort())
-    expect((await open(pqOnly, built.payload, epochKeyCommitment(built.epochKey)))?.epochKey).toEqual(built.epochKey)
   })
 
   it('builds hybrid PQ X-Wing trees that every member opens', async () => {
-    const members = await Promise.all([0, 1, 2].map(() => makeMember({ pq: true })))
+    const members = await Promise.all([0, 1, 2].map(() => makeMember()))
     const built = await buildTreeEpochUpdate({
       scope: SCOPE, epoch: 0, updaterPublicKey: members[0]!.publicKey, activeMembers: members.map(m => leafInput(m)),
     })
@@ -167,7 +154,7 @@ describe('Key-Tagged TreeKEM', () => {
   })
 
   it('assigns new slots in bytewise publicKey order and gives a non-member updater a full member path', async () => {
-    const keys = ['0'.repeat(64), '1'.repeat(64), 'a'.repeat(64), 'f'.repeat(64)]
+    const keys = ['0'.repeat(3904), '1'.repeat(3904), 'a'.repeat(3904), 'f'.repeat(3904)]
     const members = await Promise.all([...keys].reverse().map(k => makeMember({ publicKey: k })))
     const outsider = await makeMember()
     const built = await buildTreeEpochUpdate({
@@ -184,12 +171,15 @@ describe('Key-Tagged TreeKEM', () => {
     })
     const cas = memoryCas()
     const rootHash = await writeKeyTreeToCas(built.payload, cas.put)
-    const root = JSON.parse(new TextDecoder().decode(cas.store.get(rootHash))) as { leafChunkRefs: string[] }
+    const root = JSON.parse(new TextDecoder().decode(cas.store.get(rootHash))) as { leafDirectoryRefs: string[] }
+    const pageHash = root.leafDirectoryRefs[0]!.slice('cas:sha256-'.length)
+    const page = JSON.parse(new TextDecoder().decode(cas.store.get(pageHash))) as { refs: string[] }
     // Leaf directory that omits a member that still holds a leaf.
-    const chunkHash = root.leafChunkRefs[0]!.slice('cas:sha256-'.length)
+    const chunkHash = page.refs[0]!.slice('cas:sha256-'.length)
     const chunk = JSON.parse(new TextDecoder().decode(cas.store.get(chunkHash))) as { format: string; leaves: unknown[] }
     const forgedChunk = await cas.put(utf8(JSON.stringify({ ...chunk, leaves: chunk.leaves.slice(1) })))
-    const forgedRoot = await cas.put(utf8(JSON.stringify({ ...root, leafChunkRefs: [`cas:sha256-${forgedChunk}`] })))
+    const forgedPage = await cas.put(utf8(JSON.stringify({ ...page, refs: [`cas:sha256-${forgedChunk}`] })))
+    const forgedRoot = await cas.put(utf8(JSON.stringify({ ...root, leafDirectoryRefs: [`cas:sha256-${forgedPage}`] })))
     expect(await readKeyTreeFromCas(forgedRoot, cas.get)).toMatchObject({ ok: false, corrupt: true })
     // Missing chunk reports the exact hash.
     const missing = await readKeyTreeFromCas(rootHash, async h => (h === chunkHash ? null : cas.store.get(h) ?? null))
@@ -204,7 +194,7 @@ describe('Key-Tagged TreeKEM', () => {
       const removed: Member[] = []
       let previousTree: KeyTreeEpochPayload | null = null
       const cas = memoryCas()
-      const suite: KeyTreeSuite = KEY_TREE_SUITE_X25519
+      const suite: KeyTreeSuite = KEY_TREE_SUITE_XWING
       for (let epoch = 0; epoch < 14; epoch++) {
         const r = rand()
         const candidates = pool.filter(m => !active.includes(m) && !removed.includes(m))

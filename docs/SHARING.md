@@ -44,7 +44,7 @@ Reducers consume the shared context with `ctx.observe(source, projection)`, or q
 
 ## Device authority as a first application
 
-`chronolog/device-grants` stores grants specific to one target, signing key, wrap-key set and fresh generation. Revocation permanently retires the generation. Its query also checks the issuing controller's current source membership and membership lifetime. Removing a controller and readmitting the same key cannot restore its previous grants. Temporary policy suspension is a maintained predicate and may resume; use explicit grant revocation for permanent retirement.
+`chronolog/device-grants` stores grants specific to one target, signing key, X-Wing wrap key and fresh generation. Revocation permanently retires the generation. Its query also checks the issuing controller's current source membership and membership lifetime. Removing a controller and readmitting the same key cannot restore its previous grants. Temporary policy suspension is a maintained predicate and may resume; use explicit grant revocation for permanent retirement.
 
 ```ts
 await target.observations.trustDevices({
@@ -52,9 +52,9 @@ await target.observations.trustDevices({
   policy: {topic: '$devices', writer: true, accountId: ownerAccountId},
 });
 const grant = await authority.observations.authorizeDevice({
-  target: target.logId, publicKey, wrapKey, pqWrapKey,
+  target: target.logId, publicKey, wrapKey,
 });
-await target.observations.admitDevice({ ...grant, publicKey, wrapKey, pqWrapKey });
+await target.observations.admitDevice({ ...grant, publicKey, wrapKey });
 ```
 
 The target's `$admission` source policy supplies the roles. The newcomer cannot choose them. An optional account identity comes from that target policy, and disables parallel host-attested device auto-admission for that account. Agents and explicitly administered target membership remain separate. Admission checks bind the target log and the exact device keys. Source condition changes revise target capabilities, rosters and dependent writes.
@@ -63,11 +63,13 @@ Source computation is not vouched for by a person, agent, relay or quorum. The s
 
 ## Keys after rollback
 
-Rolling back a grant does not undo key exposure. Before distributing envelope keys, sharing-enabled sessions persist a domain-separated `key-exposure` fact signed with the existing epoch-derived mailbox key. It binds the target log, group, key commitment and recipient key set. The notice is useful only against a matching committed epoch and mailbox verification key. Key-holding clients check that the mailbox key and encryption-key commitment describe the same secret.
+Rolling back a grant does not undo key exposure. Before distributing envelope keys, sharing-enabled sessions persist a domain-separated `key-exposure` fact signed with the existing epoch-derived mailbox key. It binds the target log, group, key commitment and ML-DSA-65 signing and X-Wing recipient keys. The notice is useful only against a matching committed epoch and mailbox verification key. Key-holding clients check that the mailbox key and encryption-key commitment describe the same secret.
 
-Exposure facts remain after membership and grant outcomes disappear. Rotation debt is derived from the current committed key and currently authorized recipients. Fresh keys clear current debt; reusing an exposed commitment brings it back. A key holder can assert potential exposure and force repair; that holder could already leak the key itself. The notice does not claim that anyone actually decrypted a box.
+Exposure facts remain after membership and grant outcomes disappear. When a historical recipient has left the roster, exposure recording retains its signing identity without inventing a wrapping key; new grants still require the recipient's current wrapping key. Rotation debt is derived from the current committed key and currently authorized recipients. Fresh keys clear current debt; reusing an exposed commitment brings it back. A key holder can assert potential exposure and force repair; that holder could already leak the key itself. The notice does not claim that anyone actually decrypted a box.
 
 The session checks known debt before new encrypted authoring. An authorized administrator browser rotates affected groups locally; another writer gets `KEY_ROTATION_REQUIRED` until an authorized key holder repairs them. Repair does not require an agent process. This protects future writes made through the session API; it cannot protect old ciphertext or prevent an authorized member deliberately leaking plaintext.
+
+Exposure and observation contexts can retain many independently verified records. Their revision digests use Merkle commitments, and cache restoration compares each bounded evidence record separately; the collection is not restricted to the 64 KiB limit of one protocol message. Repeated randomized signatures of the same exposure have a deterministic representative, so delivery order cannot select a different revision. Individual certificate and message bounds remain enforced.
 
 ## Supported verification profiles and limits
 
@@ -77,9 +79,20 @@ The profile bounds signed history to 1,024 operations and 16 MiB. A conservative
 
 Every contributing author must have membership witnessed at a canonical prefix of the same verified source replay, including genesis. Former members' rejected and backdated operations are retained. This prevents never-enrolled outsiders from expanding the source knowledge set merely by signing meaningless histories. Open sources remain sybil-open; authorized/former-member flooding and finite storage/transport quotas remain availability limits. Invalid or unavailable references do not exhaust a consensus-wide raw-reference count and invalidate the whole context.
 
-The maintained ZK profile is `risc0-device-registry/v1`, a fixed transparent RISC Zero program for a small immutable registry, with strict Ed25519 verification, canonical operation processing and permanent target/device tombstones. It supports at most 128 operations, an immutable genesis administrator, X25519 wrap-key predicates and no arbitrary reducer upgrades or SQL. Its witnesses' authors must be the pinned administrator. These are source-governance restrictions, not a trusted answer signer. Receivers verify the program image, receipt, exact query and exact coverage; a publisher cannot supply a different verifier.
+The former optional `risc0-device-registry/v1` ZK profile is retired. Its pinned
+guest and receipts verify classical Ed25519/X25519 semantics and cannot establish
+current ML-DSA/X-Wing device authorization. Active proof APIs reject it with
+`DEVICE_PROOF_PROFILE_UNSUPPORTED`, including genuine historical receipts and
+precompiled verifier modules. Session packages do not ship the old verifier WASM.
 
-The public journal reveals the source, target, queried device/wrap keys, operation IDs and boolean result. It hides the remaining witness, not all metadata. See [the proof implementation and reproducible qualification](../proofs/device-registry/README.md) for precise pins, measurements and limitations. Proof verification shares deterministic fuel, caps memory at 64 MiB, and supports a statically imported metered WASM module in Workers. Home uses replay; this proof profile is an optional limited backend, not a general proof of QuickJS execution.
+The ordinary `chronolog-device-registry/v2` registry remains available through
+independently verified full replay. It checks full ML-DSA-65 signing identities
+and X-Wing recipients, binds the target, and keeps permanent device tombstones.
+An experimental Rust guest now checks ML-DSA operations and agrees with native
+and QuickJS replay, but it has no completed qualified proof receipts. See
+[the guest and remaining proof qualification work](../proofs/device-registry/README.md)
+for the exact scope. Private-witness authorization remains disabled pending
+complete receipts, proof-system review and measured verifier/runtime qualification.
 
 ## Snapshots and retained history
 
@@ -91,8 +104,11 @@ If new evidence reaches an older history-free frontier, the session discards the
 
 ## Verification
 
-The tests cover forged statements, strict ancestry, union laws, cross-projection knowledge, cold replay, blind-host parity, source disclosure withdrawal, maintained device admission, source-controller removal/re-admission, independent key exposure and real proof verification. The wider verification suite includes finite-state models and adversarial/differential tests. These checks do not constitute a formal proof that the full implementation is correct or an external cryptographic audit.
+The tests cover forged statements, strict ancestry, union laws, cross-projection knowledge, cold replay, blind-host parity, source disclosure withdrawal, maintained device admission, source-controller removal/re-admission, independent key exposure, PQ device-registry replay, and rejection of unqualified proof evidence at every authorization boundary. The wider verification suite includes finite-state models and adversarial/differential tests. These checks do not constitute a formal proof that the full implementation is correct or an external cryptographic audit.
 
-## Runtime migration
+## Runtime pin
 
-These semantics are pinned by `quickjs-ng@0.32.0-chronolog.2`. The current prerelease runtime rejects `.1` histories rather than silently changing their execution. Keep old logs on the old pinned client, or explicitly recreate/migrate their data into a new `.2` root. A root rewrite is an authorized new initial state, not independent proof of the old history. No automatic deployed-data migration is performed by installing these libraries.
+These semantics are pinned by the current runtime manifest and mandatory
+ML-DSA-65/X-Wing protocol. This unreleased project makes a direct cutover; no
+legacy signature, wrapping or proof profile is accepted and no migration or
+upgrade path is provided.

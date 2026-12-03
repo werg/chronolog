@@ -1,0 +1,22 @@
+(*
+ * Chronolog's fixed X-Wing wrap suite under complete classical-component compromise.
+ * ML-KEM remains an ideal secure KEM in this symbolic model. The classical secret is
+ * deliberately public: confidentiality must not depend on X25519 alone.
+ * This states the implementation's hybrid assumption, not a computational proof of X-Wing.
+ * Run with: proverif specs/crypto/xwing_classical_break.pv
+ *)
+free network: channel.
+type secretkey.
+type publickey.
+fun pk(secretkey): publickey.
+fun box(bitstring, publickey, publickey): bitstring.
+reduc forall plaintext: bitstring, classical: secretkey, postquantum: secretkey;
+  unbox(box(plaintext, pk(classical), pk(postquantum)), classical, postquantum) = plaintext.
+free epochkey: bitstring [private].
+query attacker(epochkey).
+
+process
+  new classical: secretkey;
+  new postquantum: secretkey;
+  out(network, (pk(classical), pk(postquantum), classical));
+  out(network, box(epochkey, pk(classical), pk(postquantum)))

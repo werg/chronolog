@@ -5,7 +5,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { MissingDependencyError, QUICKJS_RUNTIME_ID, QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
 
-const TX = { opId: '0'.repeat(64), author: '1'.repeat(64), authorTimestampMs: 5, operationId: 'op' }
+const TX = { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 5, operationId: 'op' }
 
 /** Phase 1 does real work (top-level loop and tables); phase 2 a payload-sized loop. */
 const WORKER = `
@@ -215,7 +215,7 @@ describe('warm QuickJS images', () => {
       limits: { maxMemoryBytes: 8 * 1024 * 1024, maxTopicStateBytes: 65_536, maxUpdatesPerOp: 2, maxFuel: 60 },
       salt: new Uint8Array(16).fill(3),
     }
-    const author = new Uint8Array(32).fill(0xa1)
+    const author = new Uint8Array(1952).fill(0xa1)
     const kernels = [new TopicKernel({ genesis: g, cas, vmImages: false }), new TopicKernel({ genesis: g, cas })]
     const op = (kernel: TopicKernel, i: number, payload: JsonValue): KernelOperationInput => {
       const updates: TopicUpdate[] = [{ topic: 'w', input: payload }]

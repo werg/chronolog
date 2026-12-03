@@ -12,7 +12,7 @@ import type { SealedRecipientBox } from './session-model.js'
  * The original log scope is authenticated by both HPKE and the payload AEAD.
  */
 export async function unsealRecipientBox<T = JsonValue>(
-  device: Pick<ApplicationDevice, 'identity' | 'wrapKey' | 'pqWrapKey'>,
+  device: Pick<ApplicationDevice, 'identity' | 'wrapKey'>,
   box: SealedRecipientBox | string,
 ): Promise<T> {
   const parsed: unknown = typeof box === 'string' ? JSON.parse(box) : box
@@ -23,7 +23,7 @@ export async function unsealRecipientBox<T = JsonValue>(
   check(sb.boxes !== null && typeof sb.boxes === 'object', 'SEALED_BOX_INVALID')
   const myBox = sb.boxes[device.identity.publicKey]
   check(myBox !== undefined, 'SEALED_BOX_NOT_A_RECIPIENT')
-  const dek = await hpkeOpenEpochKey(device.wrapKey.privateKey, device.wrapKey.publicKey, myBox, `${sb.logId}:sealed`, 0, device.pqWrapKey?.secretKey)
+  const dek = await hpkeOpenEpochKey(device.wrapKey.privateKey, device.wrapKey.publicKey, myBox, `${sb.logId}:sealed`, 0)
   try {
     const plaintext = await decryptEpochPayload(dek, {
       epoch: 0n, nonce: hexToBytes(sb.nonce), ciphertext: hexToBytes(sb.ciphertext),

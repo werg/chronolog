@@ -7,7 +7,7 @@ import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationSession, SessionCasNode } from './session.js'
 import { standardModuleHashes } from './standard-modules.js'
-import { importWrapPrivateKey, type PqWrapKeyPair, type WrapKeyPair } from './wrap-keys.js'
+import type { WrapKeyPair } from './wrap-keys.js'
 
 export interface HostedEncryptedEnvelopeExport {
   readonly digest: string
@@ -25,14 +25,12 @@ export interface RunEphemeralHostedSessionOptions {
   readonly genesisBytes: Uint8Array
   readonly signer: SigningIdentity
   /**
-   * The hosted identity's X25519 wrap key (PKCS#8 private bytes). With it the runner opens the
+   * The hosted identity's X-Wing wrap key (compact 32-byte private seed). With it the runner opens the
    * identity's `$keys` lockboxes itself (flat boxes and Key-Tagged TreeKEM paths, every group
    * and epoch addressed to it), so the host never unwraps epoch keys. The runner works on a copy
    * and zeroes it, and every key it opened, before returning.
    */
   readonly wrapKey?: WrapKeyPair
-  /** The hosted identity's hybrid X-Wing wrap key, for lockboxes sealed under `hpke-xwing-aes256gcm`. */
-  readonly pqWrapKey?: PqWrapKeyPair
   /** Default-group epoch keys the caller already holds (e.g. a creator's epoch-0 key); optional with `wrapKey`. */
   readonly epochKeys?: ReadonlyMap<number, Uint8Array>
   readonly publicOps: readonly Uint8Array[]
@@ -51,6 +49,8 @@ export interface RunEphemeralHostedSessionOptions {
   readonly admittedCheckpoint?: { readonly evidence: AdmissionEvidence }
   readonly casMirrors?: readonly string[]
   readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
+  /** Pinned build-time proof modules for hosts that prohibit runtime WASM compilation. */
+  readonly observationProofModules?: QuickJsSandboxOptions['observationProofModules']
   readonly sqliteWasmModule?: WebAssembly.Module
   readonly maxSnapshotBytes?: number
   readonly unsealPrivateCas?: (hash: string, sealed: Uint8Array) => Promise<Uint8Array | null>
@@ -71,7 +71,7 @@ export interface EphemeralHostedSessionDelta {
  * hosted MCP gateways, and serverless webhooks.
  *
  * Hydrates an ephemeral `MemoryBytesStore` `ApplicationSession` using the caller-supplied
- * RAM-only `signer` and its `wrapKey`/`pqWrapKey` (the session opens its own lockboxes; optional
+ * RAM-only `signer` and its `wrapKey` (the session opens its own lockboxes; optional
  * pre-opened `epochKeys`), executes `work(session)`, exports only encrypted
  * delta envelopes, newly sealed private CAS nodes, pruned private CAS hashes, and an
  * opaque epoch-AEAD materialized snapshot, and zeroes/discards RAM keys in `finally`.
@@ -87,8 +87,7 @@ export async function runEphemeralHostedSession<T>(
   const epochKeys = new Map<number, Uint8Array>()
   for (const [epoch, key] of options.epochKeys ?? []) epochKeys.set(epoch, key.slice())
   // RAM copies of the wrap secrets; zeroed in `finally` with everything else.
-  const wrapPkcs8 = options.wrapKey?.privateKey.slice()
-  const pqSecret = options.pqWrapKey?.secretKey.slice()
+  const wrapSeed = options.wrapKey?.privateKey.slice()
 
   const hydratedPubHashes = new Set<string>(standardModuleHashes())
   const loadPublicCas = options.loadPublicCas
@@ -109,21 +108,18 @@ export async function runEphemeralHostedSession<T>(
     device = await openApplicationDevice({
       store: memStore,
       managedSigner: options.signer,
-      ...(options.wrapKey === undefined || wrapPkcs8 === undefined ? {} : {
-        managedWrapKey: { publicKey: options.wrapKey.publicKey, privateKey: await importWrapPrivateKey(wrapPkcs8) },
-      }),
-      ...(options.pqWrapKey === undefined || pqSecret === undefined ? {} : {
-        managedPqWrapKey: { publicKey: options.pqWrapKey.publicKey, secretKey: pqSecret },
+      ...(options.wrapKey === undefined || wrapSeed === undefined ? {} : {
+        managedWrapKey: { publicKey: options.wrapKey.publicKey, privateKey: wrapSeed },
       }),
       create: true,
     })
   } catch (error) {
-    wrapPkcs8?.fill(0); pqSecret?.fill(0)
+    wrapSeed?.fill(0)
     for (const key of epochKeys.values()) key.fill(0)
     throw error
   }
-  // The device made its own copy of the PQ seed; the PKCS#8 bytes now live only in a non-extractable CryptoKey.
-  wrapPkcs8?.fill(0); pqSecret?.fill(0)
+  // The device holds its own seed copy and clears it on close.
+  wrapSeed?.fill(0)
 
   for (const n of options.publicCasNodes) hydratedPubHashes.add(n.hash)
   const casNodes: SessionCasNode[] = options.publicCasNodes.map(n => ({
@@ -155,6 +151,7 @@ export async function runEphemeralHostedSession<T>(
     ...(options.materializedSnapshot === undefined ? {} : { materializedSnapshot: options.materializedSnapshot }),
     ...(options.casMirrors === undefined ? {} : { casMirrors: options.casMirrors }),
     ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
+    ...(options.observationProofModules === undefined ? {} : { observationProofModules: options.observationProofModules }),
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
   })
 
@@ -245,7 +242,7 @@ export async function runEphemeralHostedSession<T>(
     // their persisted copies, close, then drop the rest of the RAM store (device wrap keys).
     try { await session.wipeSecrets({ purgeStore: true }) } catch { /* ignore */ }
     try { await session.close() } catch { /* ignore */ }
-    device.pqWrapKey?.secretKey.fill(0)
+    device.wrapKey.privateKey.fill(0)
     try {
       const keys: string[] = []
       for await (const entry of memStore.iterateEntries()) { entry.value.fill(0); keys.push(entry.key) }

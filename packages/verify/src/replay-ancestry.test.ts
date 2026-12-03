@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
-  DEFAULT_RUNTIME_MANIFEST, generateEd25519KeyPair, genesisLogId, operationIdDigest, signOperationCore,
+  DEFAULT_RUNTIME_MANIFEST, generateSigningKeyPair, genesisLogId, operationIdDigest, signOperationCore,
   type LogGenesis, type OperationCore, type SignedOperation,
 } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -13,7 +13,7 @@ import {
 
 describe('Layer 3 — strict replay ancestry', () => {
   it('agrees with full replay for arbitrary signed suffixes, but rejects asserted prefixes even after memoized compatibility replay', async () => {
-    const key = await generateEd25519KeyPair()
+    const key = await generateSigningKeyPair()
     await fc.assert(fc.asyncProperty(
       fc.array(fc.integer({ min: -20, max: 20 }), { minLength: 2, maxLength: 6 }),
       fc.integer({ min: 1, max: 500 }),

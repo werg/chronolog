@@ -19,7 +19,6 @@ async function open(created: CreatedLogGenesis, identity: ApplicationDevice): Pr
   const keys = (created as Partial<CreatedLogBranch>).groupEpochKeys
   const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true,
     managedSigner: identity.identity, managedWrapKey: identity.wrapKey,
-    ...(identity.pqWrapKey === undefined ? {} : { managedPqWrapKey: identity.pqWrapKey }),
   })
   const session = await createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes,
     ...(keys === undefined ? { epochKeys: new Map([[0, created.epoch0Key!]]) } : { groupEpochKeys: keys }),

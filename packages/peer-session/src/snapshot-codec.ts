@@ -1,3 +1,4 @@
+import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES } from '@chronolog/protocol'
 /**
  * Snapshot bundle v6: the one self-verifying format a replica adopts as its starting state (the
  * sync-v3 `snapshot` message, a host-cached `materializedSnapshot`, a checkpoint bootstrap) and
@@ -7,8 +8,8 @@
  *   logId     = bstr(32)
  *   sealing   = 0 (body is plaintext) | 1 (body is AES-256-GCM under the default key group's epoch key)
  *   epoch     = uint (sealing 1) | null (sealing 0)
- *   sealer    = bstr(32) Ed25519 public key of the device that produced the bundle
- *   signature = bstr(64) Ed25519 over domain `chronolog/snapshot-bundle/v6` of
+ *   sealer    = bstr(1952) ML-DSA-65 public key of the device that produced the bundle
+ *   signature = bstr(3309) ML-DSA-65 over domain `chronolog/snapshot-bundle/v6` of
  *               CBOR [logId, sealing, epoch, header, SHA-256(body)]
  *   header    = bstr: canonical CBOR map, plaintext on every log (blind-readable):
  *     "scope":     0 (state: every partition this replica holds) | 1 (control: the public `$*`
@@ -17,7 +18,7 @@
  *     "stateRoot" / "historyDigest": bstr(32)
  *     "partitions": { partition: [stateRoot bstr(32) | null, historyDigest bstr(32) | null] }
  *     "derivation": null | [drvRef, outputRef, runtime]  exact computation claim
- *     "claim":     null | bstr(64)  the sealer's Ed25519 signature of the derivation claim
+ *     "claim":     null | bstr(3309)  the sealer's ML-DSA-65 signature of the derivation claim
  *                  `{ kind: scope, drvRef, outputRef, runtime }` (`chronolog-attestation/v1`),
  *                  present exactly when "derivation" is: the seal as a claim anyone can
  *                  challenge in `$builders`
@@ -243,7 +244,7 @@ function decodeHeaderBody(raw: Uint8Array, verify = true): HeaderFields | null {
   const derivation = decodeComputation(m.get('derivation'))
   const partsRaw = m.get('partitions'), evRaw = m.get('evidence'), scopeRaw = m.get('scope'), claimRaw = m.get('claim')
   if (scopeRaw !== 0n && scopeRaw !== 1n) return null
-  if (m.size !== 9 || (claimRaw !== null && !(claimRaw instanceof Uint8Array && claimRaw.length === 64))) return null
+  if (m.size !== 9 || (claimRaw !== null && !(claimRaw instanceof Uint8Array && claimRaw.length === MLDSA65_SIGNATURE_BYTES))) return null
   const claimSignature = claimRaw instanceof Uint8Array ? bytesToHex(claimRaw) : null
   if (stateRoot === null || historyDigest === null || ops === null || envelopes === null || derivation === undefined) return null
   if (!(partsRaw instanceof Map) || !Array.isArray(evRaw)) return null
@@ -348,7 +349,7 @@ async function parseOuter(bytes: Uint8Array, logId: string, verifySeal = true): 
   const [, logIdRaw, sealing, epochRaw, sealer, signature, headerBytes, body] = outer as readonly CborValue[]
   if (!(logIdRaw instanceof Uint8Array) || bytesToHex(logIdRaw) !== logId) return null
   if ((sealing !== 0n && sealing !== 1n) || (sealing === 0n ? epochRaw !== null : typeof epochRaw !== 'bigint' || epochRaw < 0n)) return null
-  if (!(sealer instanceof Uint8Array) || sealer.length !== 32 || !(signature instanceof Uint8Array) || signature.length !== 64) return null
+  if (!(sealer instanceof Uint8Array) || sealer.length !== MLDSA65_PUBLIC_KEY_BYTES || !(signature instanceof Uint8Array) || signature.length !== MLDSA65_SIGNATURE_BYTES) return null
   if (!(headerBytes instanceof Uint8Array) || !(body instanceof Uint8Array)) return null
   if (verifySeal && !await verifyDomain(DOMAINS.snapshotBundle, signedMessage(logIdRaw, sealing, epochRaw ?? null, headerBytes, body), signature, sealer)) return null
   const decoded = decodeHeaderBody(headerBytes, verifySeal)
@@ -375,7 +376,7 @@ async function parseOuter(bytes: Uint8Array, logId: string, verifySeal = true): 
 }
 
 /**
- * Read and verify a bundle's blind-readable header without any key: the seal (Ed25519 over the
+ * Read and verify a bundle's blind-readable header without any key: the seal (ML-DSA-65 over the
  * header and the body hash), the coverage digests, and that the partition roots combine to the
  * combined roots. Null for anything malformed or for another log. Blind hosts use the coverage
  * (`ops.ids`, `envelopes.ids`) of a bundle whose evidence they verified (`snapshotEvidence`) to

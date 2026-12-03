@@ -1,27 +1,18 @@
 import { readFile } from 'node:fs/promises'
 import { describe, expect, it, vi } from 'vitest'
-import fc from 'fast-check'
-import { FuelMeter } from '../../materializer/src/wasm-sandbox.js'
-import { DEVICE_REGISTRY_METERED_VERIFIER_SHA256 } from '../../materializer/src/device-registry-proof-artifact.js'
-import { createDeviceRegistryCasProofVerifier, putDeviceRegistryProjectionProof } from '../../materializer/src/device-registry-proof-cas.js'
-import { runTlaCheck } from './tla.js'
 import { bytesToHex } from '@chronolog/canonical'
-import { decodeLogGenesis, encodeLogGenesis, generateEd25519KeyPair, genesisLogId, operationIdDigest, signOperationCore, verifySignedOperation, type OperationCore, type SignedOperation } from '@chronolog/protocol'
+import { decodeLogGenesis, encodeLogGenesis, generateSigningKeyPair, genesisLogId, operationIdDigest, signOperationCore, verifySignedOperation, type OperationCore, type SignedOperation } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createDeviceRegistryGenesis } from '../../materializer/src/std/device-registry.js'
 import { createReplayCheckpoint } from '../../materializer/src/replay-derivation.js'
-import { createDeviceRegistryProofVerifier, type DeviceRegistryProjection } from '../../materializer/src/device-registry-proof.js'
+import { createDeviceRegistryCasProofVerifier, putDeviceRegistryProjectionProof } from '../../materializer/src/device-registry-proof-cas.js'
+import { createDeviceRegistryProofVerifier, DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED } from '../../materializer/src/device-registry-proof.js'
+import { unsupportedDeviceProofFixture } from './unsupported-device-proof-fixture.js'
+import { runTlaCheck } from './tla.js'
 
-const files = new URL('../../../proofs/device-registry/fixtures/', import.meta.url)
-const load = async (name: string) => new Uint8Array(await readFile(new URL(name, files)))
-const wasm = () => readFile(new URL('../../materializer/assets/device-registry-verifier.wasm', import.meta.url))
-async function fixture() {
-  const [receipt, journal, verifier] = await Promise.all([load('receipt.bin'), load('journal.json'), wasm().then(createDeviceRegistryProofVerifier)])
-  const expected = JSON.parse(new TextDecoder().decode(journal)) as DeviceRegistryProjection
-  return { proof: { receipt, journal }, verifier, expected }
-}
+const load = async (name: string) => new Uint8Array(await readFile(new URL(`../../../proofs/device-registry/fixtures/${name}`, import.meta.url)))
 
-describe('real transparent device registry projection proofs', () => {
+describe('device registry replay and unqualified proof rejection', () => {
   it('models cryptographic validity separately from coverage and local acceptance', async () => {
     const spec = new URL('../../../specs/tla/PrivateProjectionCoverage.', import.meta.url)
     const source = await readFile(new URL(`${spec.href}tla`), 'utf8')
@@ -38,14 +29,14 @@ describe('real transparent device registry projection proofs', () => {
     expect(counterexample.violationName).toBe('VerifiedCoverageLearned')
   })
 
-  it('pins exactly the genesis/module profile executed by the ZK guest', async () => {
+  it('keeps the experimental guest template byte-identical to the current registry source', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const template = await createDeviceRegistryGenesis({ cas, administrator: '00'.repeat(32), salt: new Uint8Array(16) })
+    const template = await createDeviceRegistryGenesis({ cas, administrator: '00'.repeat(1952), salt: new Uint8Array(16) })
     expect(encodeLogGenesis(template)).toEqual(await load('template-genesis.cbor'))
   })
 
-  it('matches full signed QuickJS replay and verifies the actual proof without witness disclosure', async () => {
-    const f = await fixture()
+  it('checks the experimental signed witness against independent full QuickJS replay', async () => {
+    const expected = JSON.parse(new TextDecoder().decode(await load('expected.json'))) as { source: string; target: string; publicKey: string; wrapKey: string; coverage: string[]; valid: boolean }
     const witness = JSON.parse(new TextDecoder().decode(await load('witness.json'))) as { genesis: number[]; operations: { core: number[]; signature: number[] }[] }
     const genesis = decodeLogGenesis(Uint8Array.from(witness.genesis))
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -58,20 +49,20 @@ describe('real transparent device registry projection proofs', () => {
       return verified
     }))
     const replay = await createReplayCheckpoint({ genesis, cas, inputs, signedOperation: async id => signed.get(id) ?? null })
-    const result = f.verifier.verify(f.proof, f.expected)
-    expect(result.coverage).toEqual([...signed.keys()].sort())
-    expect(result.valid).toBe((replay.cache.topics.devices as Record<string, unknown>)[`${result.target}:${result.publicKey}`] === result.wrapKey)
-    expect(result.valid).toBe(true)
+    expect(expected.source).toBe(bytesToHex(genesisLogId(genesis)))
+    expect(expected.coverage).toEqual([...signed.keys()].sort())
+    expect(expected.valid).toBe((replay.cache.topics.devices as Record<string, unknown>)[`${expected.target}:${expected.publicKey}`] === expected.wrapKey)
+    expect(expected.valid).toBe(true)
   }, 30000)
 
   it('keeps target/device removals permanent and wrapping keys immutable in the pinned source', async () => {
-    const administrator = await generateEd25519KeyPair()
+    const administrator = await generateSigningKeyPair()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const genesis = await createDeviceRegistryGenesis({ cas, administrator: bytesToHex(administrator.publicKeyBytes), salt: new Uint8Array(16) })
-    const target = '11'.repeat(32), publicKey = '22'.repeat(32), wrapKey = '33'.repeat(32)
+    const target = '11'.repeat(32), publicKey = '22'.repeat(1952), wrapKey = '33'.repeat(1216)
     const actions = [
       { action: 'add', target, publicKey, wrapKey },
-      { action: 'add', target, publicKey, wrapKey: '44'.repeat(32) },
+      { action: 'add', target, publicKey, wrapKey: '44'.repeat(1216) },
       { action: 'remove', target, publicKey },
       { action: 'add', target, publicKey, wrapKey },
     ]
@@ -89,51 +80,28 @@ describe('real transparent device registry projection proofs', () => {
     expect((after.cache.topics.devices as Record<string, unknown>)[`${target}:${publicKey}`]).toBe('')
   })
 
-  it('refuses arbitrary verifier bytes, source/query substitution and incomplete coverage', async () => {
-    const f = await fixture()
-    await expect(createDeviceRegistryProofVerifier(new Uint8Array([0]))).rejects.toThrow('DEVICE_PROOF_VERIFIER_MISMATCH')
-    for (const key of ['source', 'target', 'publicKey', 'wrapKey'] as const) {
-      expect(() => f.verifier.verify(f.proof, { ...f.expected, [key]: '00'.repeat(32) })).toThrow('DEVICE_PROOF_QUERY_MISMATCH')
-    }
-    expect(() => f.verifier.verify(f.proof, { ...f.expected, coverage: [...f.expected.coverage, '11'.repeat(32)] })).toThrow('DEVICE_PROOF_COVERAGE_INCOMPLETE')
-  })
-
-  it('reports forbidden local compilation as runtime unavailability, never an invalid source proof', async () => {
-    const bytes = await wasm()
-    const compile = vi.spyOn(WebAssembly, 'compile').mockImplementation(() => { throw new Error('Runtime compilation forbidden') })
-    try {
-      await expect(createDeviceRegistryProofVerifier(bytes)).rejects.toMatchObject({ code: 'UNSUPPORTED_REDUCER_RUNTIME' })
-    } finally { compile.mockRestore() }
-  })
-
-  it('uses the same metered verifier through chunked CAS and static Worker module imports', async () => {
-    const f = await fixture()
+  it('rejects dynamic and static verifier injection before any runtime compilation', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const refs = await putDeviceRegistryProjectionProof(cas, f.proof)
-    const compiled = await WebAssembly.compile(await readFile(new URL('../../materializer/assets/device-registry-verifier-metered.wasm', import.meta.url)))
-    const compile = vi.spyOn(WebAssembly, 'compile').mockImplementation(() => { throw new Error('Runtime compilation forbidden') })
+    const fixture = await unsupportedDeviceProofFixture(cas)
+    expect(DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED).toBe(false)
+    const module = new WebAssembly.Module(fixture.wasm)
+    const compile = vi.spyOn(WebAssembly, 'compile')
     try {
-      const verifier = await createDeviceRegistryCasProofVerifier({ cas, precompiledModules: { [DEVICE_REGISTRY_METERED_VERIFIER_SHA256]: compiled } })
-      const fuel = new FuelMeter(2000000)
-      expect(await verifier.verify(refs, f.expected, { fuel })).toEqual(f.expected)
-      expect(fuel.used).toBeGreaterThan(100)
-      const short = new FuelMeter(100)
-      await expect(verifier.verify(refs, f.expected, { fuel: short })).rejects.toThrow('FUEL_EXHAUSTED')
-      expect(short.exhausted).toBe(true)
-      await expect(verifier.verify(refs, f.expected, { maxMemoryBytes: 16 * 1024 * 1024 })).rejects.toThrow('DEVICE_PROOF_MEMORY_LIMIT')
+      await expect(createDeviceRegistryProofVerifier(fixture.wasm)).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
+      await expect(createDeviceRegistryProofVerifier(undefined, { precompiledModules: { ['00'.repeat(32)]: module } })).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
+      await expect(createDeviceRegistryProofVerifier(new Uint8Array([0]))).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
+      expect(compile).not.toHaveBeenCalled()
     } finally { compile.mockRestore() }
-  }, 30000)
+  })
 
-  it('cryptographically binds journal and proof bytes, including the claimed boolean', async () => {
-    const f = await fixture()
-    const journal = new TextEncoder().encode(new TextDecoder().decode(f.proof.journal).replace('"valid":true', '"valid":false'))
-    expect(() => f.verifier.verify({ ...f.proof, journal }, f.expected)).toThrow('DEVICE_PROOF_INVALID')
-    fc.assert(fc.property(fc.integer({ min: 0, max: f.proof.receipt.length - 1 }), fc.integer({ min: 1, max: 255 }), (position, mask) => {
-      const receipt = f.proof.receipt.slice()
-      receipt[position]! ^= mask
-      // Receipt contains non-cryptographic metadata; mutating every arbitrary byte is not necessarily invalid.
-      // Truncation is always invalid and probes parser bounds at many offsets.
-      expect(() => f.verifier.verify({ ...f.proof, receipt: receipt.subarray(0, position) }, f.expected)).toThrow()
-    }), { numRuns: 12 })
-  }, 30000)
+  it('rejects proof publication and CAS verifier construction before any storage work', async () => {
+    const fixtureCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const fixture = await unsupportedDeviceProofFixture(fixtureCas)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const put = vi.spyOn(cas, 'put'), get = vi.spyOn(cas, 'get')
+    await expect(putDeviceRegistryProjectionProof(cas, fixture)).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
+    await expect(createDeviceRegistryCasProofVerifier({ cas, wasm: fixture.wasm })).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
+    expect(put).not.toHaveBeenCalled()
+    expect(get).not.toHaveBeenCalled()
+  })
 })

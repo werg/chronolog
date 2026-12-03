@@ -1,6 +1,7 @@
+import { signMLDSA65 } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { canonicalJson, generateEd25519KeyPair, signClaim, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, generateSigningKeyPair, signClaim, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CRYPTO_BUILTIN_ID, QuickJsSandbox } from '../quickjs-sandbox.js'
 import { seedStandardModules } from '../std-modules.js'
@@ -14,7 +15,7 @@ const COVERAGE = `cas:sha256-${'88'.repeat(32)}`
 
 describe('standard checkpoint computation attestations', () => {
   it('requires the shared computation envelope with checkpoint purpose and the exact derivation context', async () => {
-    const keys = await generateEd25519KeyPair()
+    const keys = await generateSigningKeyPair()
     const signer = bytesToHex(keys.publicKeyBytes)
     const derivation = { drvRef: REF, outputRef: OUTPUT, runtime: 'chronolog-replay-v1' }
     const payload = {
@@ -58,13 +59,13 @@ describe('standard checkpoint computation attestations', () => {
     expect(await evaluate({ ...payload, derivation: { ...derivation, outputRef: REF } }, checkpoint.signature)).toMatchObject({ verifiedEvidenceIndices: [] })
     const { derivation: _removed, ...rootsOnly } = payload
     const oldMessage = utf8(canonicalJson(['chronolog/admission-checkpoint/v1', rootsOnly]))
-    const oldSignature = bytesToHex(new Uint8Array(await crypto.subtle.sign('Ed25519', keys.privateKey, new Uint8Array(oldMessage))))
+    const oldSignature = bytesToHex(new Uint8Array(await signMLDSA65(keys.privateKey, new Uint8Array(new Uint8Array(oldMessage)))))
     expect(await evaluate(rootsOnly, oldSignature)).toMatchObject({ verifiedEvidenceIndices: [], latestCheckpointIndex: null })
   })
 
   /** A signed-frontier signer's checkpoints with the given coverages (closed 10, 20, ...), admitted in one call. */
   async function admitChain(covers: readonly (readonly string[])[], options: { readonly sign?: readonly number[] } = {}) {
-    const keys = await generateEd25519KeyPair()
+    const keys = await generateSigningKeyPair()
     const signer = bytesToHex(keys.publicKeyBytes)
     const derivation = { drvRef: REF, outputRef: OUTPUT, runtime: 'chronolog-replay-v1' }
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

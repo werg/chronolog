@@ -17,10 +17,12 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
 import { build } from 'esbuild'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
+const { values } = parseArgs({ options: { 'chromium-executable': { type: 'string' } } })
 
 const PROBE_FN = `
 import { utf8 } from '@chronolog/canonical';
@@ -82,9 +84,17 @@ async function runChromium() {
   try {
     playwright = await import('@playwright/test')
   } catch {
-    const store = join(root, 'node_modules/.pnpm')
-    const dirName = existsSync(store) ? readdirSync(store).filter(d => /^playwright@\d/u.test(d)).sort().at(-1) : undefined
-    if (dirName !== undefined) playwright = await import(join(store, dirName, 'node_modules/playwright/index.mjs'))
+    try {
+      const loaded = await import(req.resolve('playwright', { paths: [root] }))
+      playwright = loaded.chromium ? loaded : loaded.default
+    } catch {
+      const store = join(root, 'node_modules/.pnpm')
+      const dirName = existsSync(store) ? readdirSync(store).filter(d => /^playwright@\d/u.test(d)).sort().at(-1) : undefined
+      if (dirName !== undefined) {
+        const loaded = await import(join(store, dirName, 'node_modules/playwright/index.mjs'))
+        playwright = loaded.chromium ? loaded : loaded.default
+      }
+    }
   }
   playwright = playwright?.chromium === undefined ? playwright?.default ?? null : playwright
   if (playwright === null) return { skipped: 'playwright not installed' }
@@ -124,7 +134,7 @@ globalThis.__verifyResult = runVerifyProbe(mod).then(r => JSON.stringify(r), e =
 
   let browser
   try {
-    browser = await playwright.chromium.launch()
+    browser = await playwright.chromium.launch(values['chromium-executable'] ? { executablePath: resolve(values['chromium-executable']) } : {})
   } catch (e) {
     return { skipped: String(e).split('\n')[0] }
   }

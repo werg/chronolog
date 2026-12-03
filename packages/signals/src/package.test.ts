@@ -9,7 +9,7 @@ describe('standalone signal package boundary', () => {
     })
     const inputs = Object.keys(result.metafile.inputs)
     expect(inputs).toContain('packages/signals/src/index.ts')
-    // Signature checks use the protocol's single strict Ed25519 verifier (pure, no storage or session code).
+    // Signature checks use the protocol's single strict ML-DSA-65 verifier (pure, no storage or session code).
     expect(inputs.filter(path => path.startsWith('packages/protocol/')).sort()).toEqual([
       'packages/protocol/src/bytes.ts',
       'packages/protocol/src/errors.ts',

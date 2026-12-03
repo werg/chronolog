@@ -12,7 +12,7 @@ describe('sealed data across branch origins', () => {
     const reader = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const imports = { '@app/refs': 'export default { reduce(_state, tx) { return { ok: true, state: tx.payload }; }, query(state) { return state; } };' }
     const topics = { refs: { module: '@app/refs' } }
-    const creator = { publicKey: owner.identity.publicKey, wrapKey: owner.wrapKey.publicKey, pqWrapKey: owner.pqWrapKey!.publicKey,
+    const creator = { publicKey: owner.identity.publicKey, wrapKey: owner.wrapKey.publicKey,
       reader: true, writer: true, administrator: true }
     const created = await createLogGenesis({ creator, privateLog: true, imports, topics })
     const source = await createApplicationSession({ device: owner, genesis: created.genesisBytes, casNodes: created.casNodes,
@@ -27,7 +27,7 @@ describe('sealed data across branch origins', () => {
       const origin = await createLogGenesis({ creator, privateLog: false, imports, topics })
       const branch = await source.fork({ origin: origin.genesisBytes, casNodes: origin.casNodes })
       const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true,
-        managedSigner: owner.identity, managedWrapKey: owner.wrapKey, managedPqWrapKey: owner.pqWrapKey! })
+        managedSigner: owner.identity, managedWrapKey: owner.wrapKey, })
       child = await createApplicationSession({ device, genesis: branch.genesisBytes, casNodes: branch.casNodes })
       expect(child.genesis.privateLog).toBe(false)
       expect(child.hasEpochKey(0)).toBe(false)
@@ -46,7 +46,7 @@ describe('sealed data across branch origins', () => {
     const owner = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const newcomer = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const created = await createLogGenesis({
-      creator: { publicKey: owner.identity.publicKey, wrapKey: owner.wrapKey.publicKey, pqWrapKey: owner.pqWrapKey!.publicKey,
+      creator: { publicKey: owner.identity.publicKey, wrapKey: owner.wrapKey.publicKey,
         reader: true, writer: true, administrator: true, publisher: true },
       privateLog: true,
       topics: { db: { module: 'chronolog/sql' }, groups: { module: 'chronolog/groups', export: 'privateGroups' } },
@@ -68,7 +68,7 @@ describe('sealed data across branch origins', () => {
       // Separate store: this child can only reopen source epochs from the
       // original recipient boxes retained by the signed branch origin.
       const childDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true,
-        managedSigner: owner.identity, managedWrapKey: owner.wrapKey, managedPqWrapKey: owner.pqWrapKey! })
+        managedSigner: owner.identity, managedWrapKey: owner.wrapKey, })
       child = await createApplicationSession({ device: childDevice, genesis: branch.genesisBytes, casNodes: branch.casNodes,
         epochKeys: new Map([[0, branch.epoch0Key!]]) })
       await child.initializeBranchKeys(branch.groupEpochKeys)
@@ -77,8 +77,7 @@ describe('sealed data across branch origins', () => {
       expect(child.keysState().groups.default!.epochs['0']!.scopeLogId).toBe(branch.logId)
       expect(child.keysState().groups.default!.epochs['0']!.keyCommitment).not.toBe(envelopeGroup.keyCommitment)
 
-      await child.admitMember({ publicKey: newcomer.identity.publicKey, wrapKey: newcomer.wrapKey.publicKey,
-        pqWrapKey: newcomer.pqWrapKey!.publicKey, reader: true, writer: true })
+      await child.admitMember({ publicKey: newcomer.identity.publicKey, wrapKey: newcomer.wrapKey.publicKey, reader: true, writer: true })
       guest = await createApplicationSession({ device: newcomer, genesis: branch.genesisBytes, casNodes: branch.casNodes })
       await guest.mergeFacts(await child.exportFacts())
       expect(guest.hasEpochKey(0)).toBe(true)

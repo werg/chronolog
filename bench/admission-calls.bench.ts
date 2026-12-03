@@ -34,7 +34,7 @@ import { createWrapKeyPair, importWrapPrivateKey } from '../packages/peer-sessio
 import { perfCounters, resetPerfCounters } from '../packages/canonical/src/perf.js'
 import { QuickJsSandbox, clearVerifyMemo, type ReducerInvocationInput } from '../packages/materializer/src/quickjs-sandbox.js'
 import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from '../packages/materializer/src/std-modules.js'
-import { verifyEd25519Sync } from '@chronolog/crypto'
+import { verifyMLDSA65Sync } from '@chronolog/crypto'
 import { canonicalEventPayload, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 
 function arg(name: string, fallback: string): string {
@@ -179,7 +179,7 @@ async function nativeProxy(calls: readonly ReducerInvocationInput[]): Promise<vo
   const src = variantFile === undefined ? STANDARD_MODULE_SOURCES['chronolog/admission']! : await readFile(variantFile, 'utf8')
   ;(globalThis as Record<string, unknown>).__benchCrypto = {
     sha256: (v: unknown) => bytesToHex(sha256Sync(typeof v === 'string' ? utf8(v) : utf8(JSON.stringify(v)))),
-    verifyEd25519: (pk: string, msg: string, sig: string) => process.argv.includes('--real-verify') ? verifyEd25519Sync(hexToBytes(pk), utf8(msg), hexToBytes(sig)) : typeof pk === 'string' && typeof msg === 'string' && typeof sig === 'string',
+    verifyMLDSA65: (pk: string, msg: string, sig: string) => process.argv.includes('--real-verify') ? verifyMLDSA65Sync(hexToBytes(pk), utf8(msg), hexToBytes(sig)) : typeof pk === 'string' && typeof msg === 'string' && typeof sig === 'string',
     canonicalJson: (v: unknown) => canonicalEventPayload(normalizeJsonValue(v as JsonValue)),
   }
   const shim = src.replace(/import \{ ([^}]+) \} from 'chronolog:crypto';/, (_m, names: string) => `const { ${names} } = globalThis.__benchCrypto;`)

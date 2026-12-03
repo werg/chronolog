@@ -1,4 +1,4 @@
-import { generateX25519KeyPair, HPKE_SUITE, hpkeReceiveExportBase, hpkeSendExportBase, type X25519KeyPair } from '@chronolog/crypto'
+import { generateXWingKeyPair, HPKE_SUITE, hpkeReceiveExportBase, hpkeSendExportBase, type XWingKeyPair } from '@chronolog/crypto'
 import { encodeRecord } from '@chronolog/authority'
 import { bytesToHex, hexToBytes } from '@chronolog/protocol'
 import type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
@@ -80,12 +80,12 @@ function clear(value: Direction | undefined): void { value?.reliable.clear(); va
 /**
  * Transport-independent channel beneath the single application wire. Public
  * hello/proof messages establish fresh keys; every following record is encrypted.
- * Ed25519 proof verification is owned by NetworkPeer, before accepting an export.
+ * ML-DSA-65 proof verification is owned by NetworkPeer, before accepting an export.
  */
 export class ApplicationSecureChannel {
   readonly connection: FramedPeerConnection
   readonly #signal: AbortSignal
-  #receiver: X25519KeyPair | undefined
+  #receiver: XWingKeyPair | undefined
   #outbound: Direction | undefined
   #inbound: Direction | undefined
   #hello = false
@@ -159,9 +159,9 @@ export class ApplicationSecureChannel {
   #open(): void { this.#signal.throwIfAborted(); requireNetwork(!this.#closed, 'APPLICATION_CHANNEL_CLOSED') }
   async hello(): Promise<ApplicationChannelHello> {
     this.#open(); requireNetwork(!this.#hello, 'APPLICATION_NETWORK_HANDSHAKE_ORDER'); this.#hello = true
-    const receiver = await generateX25519KeyPair(false)
+    const receiver = generateXWingKeyPair()
     this.#open(); this.#receiver = receiver
-    return { suite: APPLICATION_CHANNEL_SUITE, receiverKey: bytesToHex(receiver.publicKeyBytes) }
+    return { suite: APPLICATION_CHANNEL_SUITE, receiverKey: bytesToHex(receiver.publicKey) }
   }
   async prepare(peerReceiverKey: string, sender: unknown, receiver: unknown): Promise<string> {
     this.#open(); requireNetwork(!this.#preparing, 'APPLICATION_NETWORK_HANDSHAKE_ORDER'); this.#preparing = true
@@ -181,7 +181,9 @@ export class ApplicationSecureChannel {
   async accept(encapsulatedKey: string, sender: unknown, receiver: unknown): Promise<void> {
     this.#open(); requireNetwork(this.#receiver !== undefined && this.#inbound === undefined, 'APPLICATION_NETWORK_HANDSHAKE_ORDER')
     const key = this.#receiver; this.#receiver = undefined
-    const secret = await hpkeReceiveExportBase(key.privateKey, key.publicKeyBytes, hexToBytes(encapsulatedKey), context(sender, receiver), EXPORT_CONTEXT, 88)
+    let secret: Uint8Array
+    try { secret = await hpkeReceiveExportBase(key.secretKey, key.publicKey, hexToBytes(encapsulatedKey), context(sender, receiver), EXPORT_CONTEXT, 88) }
+    finally { key.secretKey.fill(0) }
     try {
       this.#open()
       const inbound = await direction(secret, 'decrypt')
@@ -191,7 +193,7 @@ export class ApplicationSecureChannel {
   }
   clear(): void {
     if (this.#closed) return
-    this.#closed = true; this.#receiver = undefined
+    this.#closed = true; this.#receiver?.secretKey.fill(0); this.#receiver = undefined
     this.#signal.removeEventListener('abort', this.#onAbort)
     clear(this.#outbound); clear(this.#inbound); this.#outbound = undefined; this.#inbound = undefined
   }

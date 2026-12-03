@@ -108,7 +108,7 @@ it('retains large flat lockbox sets and grant manifests before signed publicatio
   }
   const store = new CollectingStore(), owner = await openApplicationDevice({ store, create: true })
   const newcomer = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-  const wrap = { wrapKey: owner.wrapKey.publicKey, pqWrapKey: owner.pqWrapKey!.publicKey }
+  const wrap = { wrapKey: owner.wrapKey.publicKey }
   // Distinct valid signing identities reuse one test wrapping key: enough holders to exercise
   // both CAS representations without creating dozens of otherwise unused devices.
   const members = await Promise.all(Array.from({ length: 64 }, async () => ({
@@ -126,7 +126,7 @@ it('retains large flat lockbox sets and grant manifests before signed publicatio
     const rotation = await session.rotateEpoch({ mode: 'flat' })
     expect((await rotation.operation.materialized()).outcome).toBe('accepted')
     const admission = await session.admitMember({ publicKey: newcomer.identity.publicKey, wrapKey: newcomer.wrapKey.publicKey,
-      pqWrapKey: newcomer.pqWrapKey!.publicKey, history: 'visible' })
+      history: 'visible' })
     expect((await admission.materialized()).outcome).toBe('accepted')
     const epoch = session.keysState().groups.default!.epochs[String(rotation.epoch)]!
     expect(epoch.boxesRef).toBeDefined()

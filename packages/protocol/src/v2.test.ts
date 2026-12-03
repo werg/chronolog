@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, type CborMapKey, type CborValue } from '@chronolog/canonical'
-import { generateEd25519KeyPair } from './primitives.js'
+import { generateSigningKeyPair } from './primitives.js'
 import {
   compareOperationOrder,
   decodeEncryptedEnvelope,
@@ -64,7 +64,7 @@ describe('protocol v2 codecs', () => {
   })
 
   it('signs, verifies, and orders flat timestamp operations', async () => {
-    const keys = await generateEd25519KeyPair()
+    const keys = await generateSigningKeyPair()
     const logId = new Uint8Array(32).fill(1)
     const opA: OperationCore = {
       version: 1,
@@ -94,7 +94,7 @@ describe('protocol v2 codecs', () => {
   it('produces distinct envelopeDigests for rewrapped epochs of the same opId', () => {
     const logId = new Uint8Array(32).fill(3)
     const opId = new Uint8Array(32).fill(4)
-    const author = new Uint8Array(32).fill(5)
+    const author = new Uint8Array(1952).fill(5)
     const env0 = { version: 1 as const, logId, opId, author, epoch: 0, nonce: new Uint8Array(24).fill(1), ciphertext: new Uint8Array([1, 2, 3]) }
     const env1 = { version: 1 as const, logId, opId, author, epoch: 1, nonce: new Uint8Array(24).fill(2), ciphertext: new Uint8Array([4, 5, 6]) }
     expect(decodeEncryptedEnvelope(encodeEncryptedEnvelope(env0))).toEqual(env0)
@@ -104,7 +104,7 @@ describe('protocol v2 codecs', () => {
   it('has one envelope AEAD suite: only 24-byte HKDF salts, no suite field, key group bound into the AAD', () => {
     const logId = new Uint8Array(32).fill(3)
     const opId = new Uint8Array(32).fill(4)
-    const author = new Uint8Array(32).fill(5)
+    const author = new Uint8Array(1952).fill(5)
     const legacy = { version: 1 as const, logId, opId, author, epoch: 0, nonce: new Uint8Array(12).fill(1), ciphertext: new Uint8Array([1]) }
     expect(() => encodeEncryptedEnvelope(legacy)).toThrow('Invalid ciphertext/nonce')
     // A field-8 suite string (the removed legacy selector) is not a valid mailbox tag.
@@ -113,7 +113,7 @@ describe('protocol v2 codecs', () => {
     map.set(8n, 'hkdf-aes-256-gcm')
     expect(() => decodeEncryptedEnvelope(encodeCanonicalCbor(map))).toThrow()
     const group = 'ab'.repeat(32)
-    const grouped = { ...env, group, mailboxTag: new Uint8Array(64).fill(9) }
+    const grouped = { ...env, group, mailboxTag: new Uint8Array(3309).fill(9) }
     expect(decodeEncryptedEnvelope(encodeEncryptedEnvelope(grouped))).toEqual(grouped)
     // The group travels as an opaque 32-byte id; readable labels are not valid group ids.
     const groupMap = assertCanonicalCbor(encodeEncryptedEnvelope(grouped), DEFAULT_DECODE_LIMITS) as Map<CborMapKey, CborValue>

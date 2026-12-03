@@ -307,7 +307,7 @@ describe('Public & large-group scaling primitives', () => {
     const dave = await mkDevice()
 
     const gen = await createLogGenesis({
-      creator: { publicKey: admin.identity.publicKey, wrapKey: admin.wrapKey.publicKey, ...(admin.pqWrapKey ? { pqWrapKey: admin.pqWrapKey.publicKey } : {}) },
+      creator: { publicKey: admin.identity.publicKey, wrapKey: admin.wrapKey.publicKey, },
       privateLog: true,
       keysPolicy: {
         autoTreeThreshold: 3,
@@ -333,7 +333,6 @@ describe('Public & large-group scaling primitives', () => {
       const admitBob = await sAdmin.admitMember({
         publicKey: bob.identity.publicKey,
         wrapKey: bob.wrapKey.publicKey,
-        ...(bob.pqWrapKey ? { pqWrapKey: bob.pqWrapKey.publicKey } : {}),
       })
       expect((await admitBob.materialized()).outcome).toBe('accepted')
       expect(sAdmin.currentEpoch()).toBe(1)
@@ -359,7 +358,6 @@ describe('Public & large-group scaling primitives', () => {
       const admitCarol = await sAdmin.admitMember({
         publicKey: carol.identity.publicKey,
         wrapKey: carol.wrapKey.publicKey,
-        ...(carol.pqWrapKey ? { pqWrapKey: carol.pqWrapKey.publicKey } : {}),
       })
       expect((await admitCarol.materialized()).outcome).toBe('accepted')
       expect(sAdmin.currentEpoch()).toBe(2)
@@ -370,7 +368,6 @@ describe('Public & large-group scaling primitives', () => {
       const admitDave = await sAdmin.admitMember({
         publicKey: dave.identity.publicKey,
         wrapKey: dave.wrapKey.publicKey,
-        ...(dave.pqWrapKey ? { pqWrapKey: dave.pqWrapKey.publicKey } : {}),
         history: 'visible',
       })
       expect((await admitDave.materialized()).outcome).toBe('accepted')

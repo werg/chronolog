@@ -222,7 +222,7 @@ async function wipeProfile(name: string): Promise<void> {
 async function run(name: string): Promise<{ id: string; storageId: string; backend: string }> {
   const report = await probeBrowserCapabilities()
   check(report.secureContext && report.dedicatedWorker, 'worker available')
-  check(report.crypto.ed25519 && report.crypto.x25519, 'native crypto available')
+  check(report.crypto.mldsa65 && report.crypto.xwing, 'native crypto available')
   check(report.indexedDb.writable && report.events.supported && report.events.backend === 'indexeddb', 'indexeddb backend available')
   check(report.sql.qualified, 'SQLite-CAS over IndexedDB is qualified')
   const device = await openBrowserDevice({ name, create: true })

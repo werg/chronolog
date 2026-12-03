@@ -1,8 +1,9 @@
 export const STD_MOUNTS_SOURCE = `
-import { verifyEd25519, canonicalJson } from 'chronolog:crypto';
+import { verifyMLDSA65, canonicalJson } from 'chronolog:crypto';
 
 const HEX32 = /^[0-9a-f]{64}$/;
-const HEX64 = /^[0-9a-f]{128}$/;
+const SIGNATURE_HEX = /^[0-9a-f]{6618}$/;
+const SIGNING_KEY_HEX = /^[0-9a-f]{3904}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 
 function isAdmin(ctx, actor) {
@@ -30,7 +31,7 @@ export const verifiedMounts = {
       if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
       if (typeof input.logId !== 'string' || !HEX32.test(input.logId)) return { ok: false, code: 'invalid_log_id' };
       const signers = Array.isArray(input.trustedSigners)
-        ? Array.from(new Set(input.trustedSigners.filter(k => typeof k === 'string' && HEX32.test(k)))).sort()
+        ? Array.from(new Set(input.trustedSigners.filter(k => typeof k === 'string' && SIGNING_KEY_HEX.test(k)))).sort()
         : [];
       const candidate = Object.prototype.hasOwnProperty.call(cur.mounts, name) ? cur.mounts[name] : null;
       const prev = candidate && candidate.logId === input.logId ? candidate : null;
@@ -65,12 +66,12 @@ export const verifiedMounts = {
       if (prev && prev.logId !== logId) return { ok: false, code: 'mount_log_id_mismatch' };
       const authorIsAdmin = isAdmin(ctx, tx.author);
       const trustedSigners = Array.isArray(input.trustedSigners) && authorIsAdmin
-        ? Array.from(new Set(input.trustedSigners.filter(k => typeof k === 'string' && HEX32.test(k)))).sort()
+        ? Array.from(new Set(input.trustedSigners.filter(k => typeof k === 'string' && SIGNING_KEY_HEX.test(k)))).sort()
         : (prev && Array.isArray(prev.trustedSigners) ? prev.trustedSigners : []);
 
       let attestedBy = null;
       if (typeof input.signer === 'string' && typeof input.signature === 'string') {
-        if (!HEX32.test(input.signer) || !HEX64.test(input.signature)) {
+        if (!SIGNING_KEY_HEX.test(input.signer) || !SIGNATURE_HEX.test(input.signature)) {
           return { ok: false, code: 'invalid_mount_signature' };
         }
         if (!authorIsAdmin && (!prev || trustedSigners.length === 0 || !trustedSigners.includes(input.signer))) {
@@ -80,7 +81,7 @@ export const verifiedMounts = {
           return { ok: false, code: 'untrusted_mount_signer' };
         }
         const msg = 'chronolog/mount/v2:' + canonicalJson({ logId, privateLog, stateRoot, topics, executionState });
-        if (!verifyEd25519(input.signer, msg, input.signature)) {
+        if (!verifyMLDSA65(input.signer, msg, input.signature)) {
           return { ok: false, code: 'mount_signature_failed' };
         }
         attestedBy = input.signer;

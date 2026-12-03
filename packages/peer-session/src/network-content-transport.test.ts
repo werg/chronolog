@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
+import { syncBuiltinESMExports } from 'node:module'
+import os from 'node:os'
 import type { Socket } from 'node:net'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { FramedPeerConnection } from '@chronolog/records'
 import { openWebRtcConnection, type PeerSignaling, type PeerSignalingMessage } from '@chronolog/transport-webrtc'
 import { createNativePeerConnection } from '@chronolog/transport-webrtc/native'
@@ -37,10 +39,13 @@ function signaling(): readonly [PeerSignaling, PeerSignaling] {
 async function rtc(): Promise<readonly [FramedPeerConnection, FramedPeerConnection]> {
   const [a, b] = signaling()
   const factory = () => createNativePeerConnection({}, { iceInterfaceAddresses: { udp4: '127.0.0.1' }, iceAdditionalHostAddresses: ['127.0.0.1'], iceUseIpv6: false, iceUseTcp: false })
+  // Keep the real UDP/DTLS/SCTP exchange independent of ambient host interfaces.
+  const interfaces = vi.spyOn(os, 'networkInterfaces').mockReturnValue({})
+  syncBuiltinESMExports()
   const pair = await Promise.all([
     openWebRtcConnection({ role: 'offerer', signaling: a, createPeerConnection: factory, timeoutMs: 15_000 }),
     openWebRtcConnection({ role: 'answerer', signaling: b, createPeerConnection: factory, timeoutMs: 15_000 }),
-  ])
+  ]).finally(() => { interfaces.mockRestore(); syncBuiltinESMExports() })
   expect(await pair[0].session.getRoute()).toMatchObject({ route: 'direct' })
   return pair
 }

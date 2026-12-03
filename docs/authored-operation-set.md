@@ -15,7 +15,7 @@ This guide follows an operation from local authoring through replication, suffix
 
 ## 2. Local Durable Authoring
 
-`session.submit()` / `session.command()` signs an `OperationCore` with the device's Ed25519 key and stores it before any network I/O:
+`session.submit()` / `session.command()` signs an `OperationCore` with the device's ML-DSA-65 key and stores it before any network I/O:
 
 - Public control updates (`$*` topics) are stored as `SignedOperation` bytes.
 - Application updates on private logs are encrypted under the current epoch key of the topics' key group into an `EncryptedOperationEnvelope` (single suite `hkdf-aes-256-gcm`, 24-byte nonce, the group id bound in the AAD, optional bucket padding). With `hideEnvelopeAuthor`, the envelope names `ANONYMOUS_AUTHOR` and carries a `mailboxTag` signed by the epoch's mailbox key.

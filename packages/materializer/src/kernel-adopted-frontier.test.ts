@@ -12,7 +12,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
 import { CAS_BUILTIN_ID, QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
 
-const AUTHOR = new Uint8Array(32).fill(0xa1)
+const AUTHOR = new Uint8Array(1952).fill(0xa1)
 const LIMITS = { maxMemoryBytes: 16 * 1024 * 1024, maxTopicStateBytes: 65_536, maxUpdatesPerOp: 2, maxFuel: 400_000 }
 // Order-sensitive: the state is the sequence of applied values.
 const REDUCER = `export default { reduce(s, tx) { return { ok: true, state: { seq: [...((s && s.seq) || []), tx.payload.v] } } } };`

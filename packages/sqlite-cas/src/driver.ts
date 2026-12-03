@@ -10,7 +10,7 @@ import type {
   SqliteQueryResult,
 } from '@chronolog/materializer'
 
-export const SQLITE_CAS_BUILTIN_ID = 'sqlite-cas@1#sha256-a01d70697dcf727d631ffe292979bc5c1c5c4ec4c9ba53fa1ed8400c51dbbee1'
+export const SQLITE_CAS_BUILTIN_ID = 'sqlite-cas@1#sha256-4efd11cfeee830f3775b7010d10022325644d6499daa663bcfa1c5505a12e3c1'
 import type { JsonValue } from '@chronolog/protocol'
 import { MerklePageFile } from './merkle-pages.js'
 

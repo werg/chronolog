@@ -1,5 +1,7 @@
 # Performance: sync v3, kernel cost model and benchmarks
 
+> Historical measurements below predate the ML-DSA-65 / mandatory X-Wing cutover. They are retained as a baseline, not qualification of current key sizes or signature performance. Re-run the checked-in benchmarks on the new suite before making capacity claims; see [post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md).
+
 ## Measure
 
 ```sh
@@ -23,7 +25,7 @@ replay) and enabled. `--profile <dir>` writes a `.cpuprofile` per measured phase
 growth with N is visible), reopen, cold sync to a fresh peer (wall time and wire bytes each way),
 steady-state live latency A→B, and reconnect with nothing new. Each phase also records
 `perfCounters()` from `@chronolog/canonical`: SHA-256 calls and bytes, CBOR encode/decode,
-Ed25519 sign/verify, QuickJS contexts and calls by method, kernel/session timings and wire
+ML-DSA-65 sign/verify, QuickJS contexts and calls by method, kernel/session timings and wire
 messages by kind. Counters are deterministic, so compare them when wall time is noisy.
 
 ## Sync v3 wire protocol
@@ -110,21 +112,7 @@ copying the keyed maps an op extends (`{ ...members, [pk]: record }`, a group ep
 the VM copies N references and the host hashes one N-entry node (≈ 100 B per entry). Bucketed maps
 removed most of that term (below).
 
-**Platform Ed25519.** The Ed25519 rule (CRDT contract, "Signatures") is strict RFC 8032
-cofactorless verification behind byte-level prechecks (`S < L`, canonical `A` and `R`, neither
-of small order), on which every correct cofactorless verifier agrees, so the backend cannot change
-consensus. Async paths (incoming operations, records, decrypted envelopes) use WebCrypto
-`crypto.subtle.verify('Ed25519')` with cached `CryptoKey`s where available; a merge batch also
-pre-verifies the host attestations and checkpoint signatures the std reducers will check
-(`signature-prewarm.ts`), and the synchronous rule (kernel, `chronolog:crypto`) reads those results
-from its memo, computing a miss in pure JS. `tools/test-ed25519-differential.mjs` (990 vectors:
-Wycheproof, "Taming the many EdDSAs", 768 generated mixed-order cases) found no disagreement on
-Node, Chromium, Firefox, WebKit or workerd. Per verification (distinct honest signatures,
-sequential): pure JS 1.53 / 0.76 / 1.53 / 0.78 / 0.85 ms, platform 0.11 / 0.07 / 0.09 / 0.11 /
-0.07 ms (Node / Chromium / Firefox / WebKit / workerd). Cold first visit (`coldmerge.bench.ts`,
-PQ member, memory store, memo cleared): 80/200 notes 260/582 → 133/296 ms private, 236/573 →
-99/232 ms page-worker shape; attested PQ admission merge (`admission.bench.ts --attested`, N=30/77)
-6.7–7.3 / 7.5–7.7 → 4.2–4.4 / 4.0–4.3 ms per op.
+**Signature verification after the PQ cutover.** The current verifier is the portable FIPS 204 ML-DSA-65 implementation, with a bounded digest-keyed memo shared by asynchronous entrypoints and synchronous reducers. `pnpm test:mldsa65-differential` checks it against native OpenSSL; the old curve-specific benchmark and differential harness have been removed. Re-measure signing, verification, cold merge and large-group costs with full-size PQ keys.
 
 **Bucketed keyed maps.** `$admission.members` and each flat epoch's `boxes` are stored as
 `{ [pk.slice(0, 2)]: { [pk]: record } }` (CRDT contract, "Member and lockbox maps"; helpers in
@@ -143,10 +131,10 @@ members, `chronolog:*` builtins, view reads, the interrupt handler) is a plain s
 `quickjs-emscripten-core` routes every C→host callback through `handleAsyncify(asyncify, fn)`,
 which without asyncify just calls `fn()`: its inclusive time in a profile is the host work beneath
 it, not unwinding (a profile of the attested `admission.bench.ts --attested` merge: 96 ms inclusive
-`handleAsyncify`, 0 ms `handleSleep`, 107 ms `verifyEd25519Sync`). `vm.bridge.{host,member,view}`
+`handleAsyncify`, 0 ms `handleSleep`, 107 ms `verifyMLDSA65Sync`). `vm.bridge.{host,member,view}`
 count the calls. Three host-side reductions:
 
-- **Verify memo.** `chronolog:crypto` `verifyEd25519`/`verifyP256` results are remembered
+- **Verify memo.** `chronolog:crypto` `verifyMLDSA65`/`verifyP256` results are remembered
   process-wide (LRU, 8,192 entries) by algorithm, key, signature and the message's SHA-256; a
   check is pure, and fuel is charged before the lookup, so results and fuel never depend on a
   hit (`vm.verify.run` / `vm.verify.memo`). The same checkpoint evidence or attestation checked
@@ -275,7 +263,7 @@ store read, one on receipt); private 16 MiB `put` fell from ~3–4.8 s to ~0.5 s
   reopen uses the key and a structural decode (`decodeTrusted*` in `@chronolog/protocol`: no
   canonical re-encode, no SHA-256). Encrypted envelopes are keyed by their digest. An envelope
   re-read from the store whose op id is in a persisted materialized cache, or is a pending op this
-  device authored, is bound to that id by hashing its core bytes but not Ed25519-verified again;
+  device authored, is bound to that id by hashing its core bytes but not ML-DSA-65-verified again;
   own pending ops reuse the plaintext kept in their `local-pending` record and are not decrypted.
   Envelopes received from peers are always decrypted and fully verified.
 - *CAS preload* indexes nodes by key and decodes them on first read (hash = key).
@@ -284,7 +272,7 @@ store read, one on receipt); private 16 MiB `put` fell from ~3–4.8 s to ~0.5 s
 - *Device open* batches its metadata reads into one `getMany` and runs the signer sign/verify
   self-test once per key per process instead of on every activation.
 - *Snapshot adoption.* A fresh replica adopts a snapshot bundle as its frontier without replaying
-  the history it summarizes. The seal (Ed25519, domain `chronolog/snapshot-bundle/v6`) and the
+  the history it summarizes. The seal (ML-DSA-65, domain `chronolog/snapshot-bundle/v6`) and the
   header invariants are always checked, CAS nodes are re-hashed, and the body must match the
   header. The bundle is *verified* when its embedded checkpoint evidence is verified and attests
   exactly its header; otherwise it is *provisional* until replay settles it (CRDT contract §4,
@@ -316,20 +304,32 @@ the same and `eventsFrom` drops to 0: the session emits a change and `createLive
 since a readable revision is `(digest, eventsFrom)` (tendriller#166). Only verified state is
 exported: the exporter ships the state at its latest verified checkpoint, or nothing.
 
-**HTTP sync, one new op = one request.** `connectHttpSync` pushes the facts created locally since
-the link's last completed round in the first request (optimistic push), and the host replies with
+**HTTP sync, one new op = one request.** `connectHttpSync` pushes locally created facts that the
+host has not acknowledged in the first request (optimistic push), and the host replies with
 its root summary; a range that differs by exactly one id is resolved from the XOR fingerprint
 (`soleSurplus`) and sent in the first reply instead of being split. One new op on either side
 converges in exactly one request (`http-sync-and-hosted.test.ts`).
 
 **HTTP sync, small sets = one round trip.** A local set of at most `ROOT_ID_LIST_MAX` (512) ids
-opens each pass with the ids themselves instead of the root summary: an `ids` range at prefix
-`''`, a shape every sync-v3 handler has decoded since v3, so no protocol bump and no host change.
+opens each pass with the ids themselves when that list fits the request byte budget: an `ids`
+range at prefix `''`. Otherwise it starts with the root summary.
 The host answers with every fact the client lacks (up to its reply limits, else `more`) and wants
 every fact it lacks, so a host superset settles in one request and a host subset in two (the
 second pushes what was wanted), with no range descent; larger sets keep the summary path
 (`http-sync-root-list.test.ts`). A fresh device reconciling its mailbox after a snapshot import
 (held plus covered envelope digests) is the case this serves.
+
+**HTTP sync, bounded whole messages.** Requests count exact encoded CBOR bytes, including ids,
+ranges, fact and CAS pairs, and their container headers, against `maxRequestBytes` (8 MiB by
+default). Existing fact-byte and item-count quotas still apply. Replies use `maxResponseBytes`
+(at most the existing 16 MiB decoder limit); `more` restarts fact reconciliation and `casMore`
+explicitly continues requested CAS hashes omitted from a page. An unavailable CAS hash stops
+being requested when the available nodes are exhausted. Oversized individual entries fail
+explicitly, while unsent entries and retryable refusals stay queued. A call that exhausts
+`maxRounds` is not converged and does not clear the link's unsent delivery count. Received CAS
+bytes also count toward the session stage's 32 MiB flush threshold. The Layer 3 byte-budget suite
+checks generated limits/refusals/loss, range pagination and a real 256-leaf 16 MiB CAS DAG in both
+directions (`packages/verify/src/http-sync-byte-budget.test.ts`).
 
 **Frontier rewinds.** A folding kernel keeps a fold checkpoint every 1024 folded ops: topic values
 and complete partitioned execution roots, stored in CAS with the local outcome archive. Receipts,

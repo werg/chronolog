@@ -12,7 +12,7 @@ import { KEY_BOX_SUITE_XWING } from '@chronolog/crypto'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
-import { createPqWrapKeyPair, createWrapKeyPair } from './wrap-keys.js'
+import { createWrapKeyPair } from './wrap-keys.js'
 import type { ApplicationSession } from './session.js'
 
 const [MEMBERS, ROTATIONS] = (process.env.CHRONOLOG_KEY_CHAIN_SCALE ?? '70x6').split('x').map(Number) as [number, number]
@@ -26,14 +26,14 @@ async function newOps(s: ApplicationSession, before: ReadonlySet<string>): Promi
 
 async function pqMember() {
   const identity = await createSigningIdentity()
-  return { publicKey: identity.publicKey, wrapKey: (await createWrapKeyPair()).publicKey, pqWrapKey: createPqWrapKeyPair().publicKey }
+  return { publicKey: identity.publicKey, wrapKey: (await createWrapKeyPair()).publicKey, }
 }
 
 describe('key chain at scale', () => {
   it(`${MEMBERS} PQ members x ${ROTATIONS} rotations: $keys grows O(epochs x constant); admission is one box`, async () => {
     const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const created = await createLogGenesis({
-      creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, pqWrapKey: device.pqWrapKey!.publicKey, reader: true, writer: true, administrator: true },
+      creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true, administrator: true },
       privateLog: true,
       keysPolicy: { minSuite: KEY_BOX_SUITE_XWING },
       topics: { notes: { module: 'chronolog/crdt', export: 'lwwMap' } },
@@ -73,12 +73,15 @@ describe('key chain at scale', () => {
         admissionOpBytes: admitOp!.byteLength,
       }
       console.log('key-chain scale', JSON.stringify(summary))
-      // Per-rotation growth is a constant header (~0.4 KB), whatever the member count.
-      expect(perRotation).toBeLessThan(600)
+      // The constant header contains a 3904-character ML-DSA-65 mailbox public
+      // key plus metadata; it never repeats recipient lockboxes from past epochs.
+      expect(perRotation).toBeLessThan(3904 + 600)
       // The admission seals exactly one (current-epoch) box: inline, or one CAS grant node.
       if (grant.epochBoxes !== undefined) expect(Object.keys(grant.epochBoxes)).toEqual([String(session.currentEpoch())])
       else expect(grant.epochBoxesRef).toMatch(/^cas:sha256-/u)
-      expect(admitOp!.byteLength).toBeLessThan(8 * 1024)
+      // One admission carries the fixed-size signer/signature, one new member,
+      // and one current-epoch grant, independent of the number of old epochs.
+      expect(admitOp!.byteLength).toBeLessThan(24 * 1024)
     } finally {
       await session.close()
     }

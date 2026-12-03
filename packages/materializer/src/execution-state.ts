@@ -1,3 +1,4 @@
+import { isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
 import {
   assertCanonicalCbor,
   bytesToHex,
@@ -164,6 +165,11 @@ function assertHex32(value: unknown): string {
   return value
 }
 
+function assertSigningKey(value: unknown): string {
+  if (!(value instanceof Uint8Array) || value.byteLength !== MLDSA65_PUBLIC_KEY_BYTES) return invalid()
+  return bytesToHex(value)
+}
+
 function assertBytes32(value: unknown): string {
   if (!(value instanceof Uint8Array) || value.byteLength !== 32) return invalid()
   return bytesToHex(value)
@@ -209,7 +215,7 @@ function decodeEffect(raw: unknown): ExecutionEffect {
 function encodeReceipt(opId: string, receipt: ExecutionReceipt): CborValue {
   if ((receipt.outcome !== 'accepted' && receipt.outcome !== 'rejected') ||
       (receipt.code !== null && typeof receipt.code !== 'string') ||
-      receipt.stamp.opId !== opId || !HEX.test(receipt.stamp.author) || !HEX.test(receipt.logId) ||
+      receipt.stamp.opId !== opId || !isSigningPublicKeyHex(receipt.stamp.author) || !HEX.test(receipt.logId) ||
       !Number.isSafeInteger(receipt.stamp.generation) || receipt.stamp.generation < 0 ||
       !DECIMAL.test(receipt.stamp.authorTimestampMs) || receipt.stamp.authorTimestampMs.length > 20) return invalid()
   const ts = BigInt(receipt.stamp.authorTimestampMs)
@@ -232,7 +238,7 @@ function decodeReceipt(opId: string, raw: unknown): ExecutionReceipt {
   const outcome = raw[0] === 0n ? 'accepted' : raw[0] === 1n ? 'rejected' : invalid()
   const code = raw[1] === null ? null : typeof raw[1] === 'string' ? raw[1] : invalid()
   const generation = assertNonNegSafeInt(raw[2])
-  const author = assertBytes32(raw[3])
+  const author = assertSigningKey(raw[3])
   const authorTimestampMs = assertBigIntTimestamp(raw[4])
   const topics = assertSortedTopics(raw[5])
   const logId = assertBytes32(raw[6])
@@ -353,7 +359,7 @@ function encodeDescriptor(desc: ExecutionPartitionDescriptor): { readonly bytes:
   const topicPairs: CborValue[] = Object.keys(desc.topicHeads).sort().map(t => [t, hexToBytes(assertHex32(desc.topicHeads[t]))])
   const authorPairs: CborValue[] = Object.keys(desc.authorHeads).sort().map(author => {
     const s = desc.authorHeads[author]!
-    if (s.author !== author || !HEX.test(author) || !HEX.test(s.opId) ||
+    if (s.author !== author || !isSigningPublicKeyHex(author) || !HEX.test(s.opId) ||
         !Number.isSafeInteger(s.generation) || s.generation < 0 || !DECIMAL.test(s.authorTimestampMs)) return invalid()
     const ts = BigInt(s.authorTimestampMs)
     if (ts > MAX_INT64) return invalid()
@@ -392,7 +398,7 @@ function decodeDescriptor(bytes: Uint8Array, nodeLinks: readonly string[]): Exec
   let prevAuthor = ''
   for (const item of raw[4]) {
     if (!Array.isArray(item) || item.length !== 2 || !Array.isArray(item[1]) || item[1].length !== 3) return invalid()
-    const author = assertBytes32(item[0])
+    const author = assertSigningKey(item[0])
     if (prevAuthor.length > 0 && prevAuthor >= author) return invalid()
     prevAuthor = author
     authorHeads[author] = {

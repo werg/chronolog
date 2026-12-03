@@ -6,7 +6,7 @@ import { matchesPolicy, policyHolders, type PolicyMember } from './group-policy.
 import { createApplicationSession } from './runtime.js'
 
 const OWNER = 'acct-owner'
-const pk = (c: string): string => c.repeat(64)
+const pk = (c: string): string => c.repeat(3904)
 const att = (accountId: string, subject = 'device') => ({ accountId, subject })
 
 describe('member policy selectors', () => {

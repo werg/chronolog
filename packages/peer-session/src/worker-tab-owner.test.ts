@@ -93,12 +93,12 @@ it('answers identity requests through createIdentity without opening a session a
     scope,
     profileId: 'p',
     services: () => ({ context: { openDirectConnection: 'rtc' }, close: () => { servicesClosed = true } }),
-    createIdentity: async () => 'a'.repeat(64),
+    createIdentity: async () => 'a'.repeat(3904),
     openSession: async ctx => { opened = ctx; return { session: fake.session } },
   })
   scope.deliver({ protocol: TAB_OWNER_PROTOCOL, type: 'identity', id: 'i', profileId: 'p' })
   await tick()
-  expect(scope.posted.at(-1)).toMatchObject({ type: 'identity', id: 'i', publicKey: 'a'.repeat(64) })
+  expect(scope.posted.at(-1)).toMatchObject({ type: 'identity', id: 'i', publicKey: 'a'.repeat(3904) })
   expect(opened).toBeUndefined()
   scope.deliver({ protocol: TAB_OWNER_PROTOCOL, type: 'boot', id: 'b', profileId: 'p' })
   await tick()

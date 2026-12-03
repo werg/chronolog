@@ -1,3 +1,5 @@
+import type { SigningPrivateKey } from '@chronolog/protocol'
+import { generateSigningKeyPair } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, encodeCanonicalCbor, utf8, type CborValue } from '@chronolog/canonical'
 import {
@@ -37,10 +39,10 @@ import {
   type KernelOperationInput,
 } from './index.js'
 
-interface Key { readonly privateKey: CryptoKey; readonly pk: string }
+interface Key { readonly privateKey: SigningPrivateKey; readonly pk: string }
 async function key(): Promise<Key> {
-  const kp = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])
-  return { privateKey: kp.privateKey, pk: bytesToHex(new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey))) }
+  const kp = await generateSigningKeyPair(true)
+  return { privateKey: kp.privateKey, pk: bytesToHex(kp.publicKeyBytes) }
 }
 
 let nonce = 1

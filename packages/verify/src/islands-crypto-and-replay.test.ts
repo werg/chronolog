@@ -5,7 +5,6 @@ import { createSigningIdentity } from '@chronolog/authority'
 import {
   buildTreeEpochUpdate,
   epochKeyCommitment,
-  KEY_TREE_SUITE_X25519,
   KEY_TREE_SUITE_XWING,
   openTreeEpoch,
   openTreeEpochFromCas,
@@ -34,7 +33,7 @@ import {
   verifyReplayStep,
   type ReplayHistoryEntry,
 } from '@chronolog/materializer'
-import { createLogGenesis, createPqWrapKeyPair, createWrapKeyPair, importWrapPrivateKey } from '@chronolog/peer-session'
+import { createLogGenesis, createWrapKeyPair, importWrapPrivateKey } from '@chronolog/peer-session'
 import {
   firstMatchingSignalRule,
   signalRulesAllow,
@@ -45,9 +44,7 @@ import {
 interface TestTreeMember {
   readonly publicKey: string
   readonly wrapPublicKey: string
-  readonly wrapPrivateKey: CryptoKey
-  readonly pqPublicKey: string
-  readonly pqSecretKey: Uint8Array
+  readonly wrapPrivateKey: Uint8Array
   cachedSeeds: Map<string, Uint8Array>
 }
 
@@ -56,13 +53,10 @@ async function createTreeMembers(count: number): Promise<TestTreeMember[]> {
   for (let i = 0; i < count; i++) {
     const id = await createSigningIdentity()
     const wrap = await createWrapKeyPair()
-    const pq = createPqWrapKeyPair()
     out.push({
       publicKey: id.publicKey,
       wrapPublicKey: wrap.publicKey,
       wrapPrivateKey: await importWrapPrivateKey(wrap.privateKey),
-      pqPublicKey: pq.publicKey,
-      pqSecretKey: pq.secretKey,
       cachedSeeds: new Map(),
     })
   }
@@ -81,7 +75,7 @@ export default {
 `
 
 describe('Verification Islands 3, 4, 5 — Key-Tagged TreeKEM, Replay-Steps Prover/Challenger & Signal Rules', () => {
-  it.each([KEY_TREE_SUITE_X25519, KEY_TREE_SUITE_XWING])(
+  it.each([KEY_TREE_SUITE_XWING])(
     'fast-check: TreeKEM (%s) satisfies active-member availability, removed-member forward secrecy, CAS round-trip, and junk-box resilience',
     async suite => {
       const members = await createTreeMembers(5)
@@ -121,7 +115,6 @@ describe('Verification Islands 3, 4, 5 — Key-Tagged TreeKEM, Replay-Steps Prov
             const leafInputs: TreeMemberLeafInput[] = activeList.map(i => ({
               publicKey: members[i]!.publicKey,
               wrapKey: members[i]!.wrapPublicKey,
-              ...(suite === KEY_TREE_SUITE_XWING ? { pqWrapKey: members[i]!.pqPublicKey } : {}),
             }))
 
             const updated = await buildTreeEpochUpdate({
@@ -169,7 +162,6 @@ describe('Verification Islands 3, 4, 5 — Key-Tagged TreeKEM, Replay-Steps Prov
                 keyCommitment: commitment,
                 wrapPrivateKey: m.wrapPrivateKey,
                 wrapPublicKeyHex: m.wrapPublicKey,
-                ...(suite === KEY_TREE_SUITE_XWING ? { pqSecretKey: m.pqSecretKey, pqPublicKeyHex: m.pqPublicKey } : {}),
                 cachedNodeSeeds: m.cachedSeeds,
               })
               expect(opened).not.toBeNull()
@@ -186,7 +178,6 @@ describe('Verification Islands 3, 4, 5 — Key-Tagged TreeKEM, Replay-Steps Prov
                   keyCommitment: commitment,
                   wrapPrivateKey: m.wrapPrivateKey,
                   wrapPublicKeyHex: m.wrapPublicKey,
-                  ...(suite === KEY_TREE_SUITE_XWING ? { pqSecretKey: m.pqSecretKey, pqPublicKeyHex: m.pqPublicKey } : {}),
                   cachedNodeSeeds: m.cachedSeeds,
                 })
                 expect(casOpened.ok).toBe(true)
@@ -206,7 +197,6 @@ describe('Verification Islands 3, 4, 5 — Key-Tagged TreeKEM, Replay-Steps Prov
                 keyCommitment: commitment,
                 wrapPrivateKey: removed.wrapPrivateKey,
                 wrapPublicKeyHex: removed.wrapPublicKey,
-                ...(suite === KEY_TREE_SUITE_XWING ? { pqSecretKey: removed.pqSecretKey, pqPublicKeyHex: removed.pqPublicKey } : {}),
                 cachedNodeSeeds: removed.cachedSeeds,
               })
               expect(attempt).toBeNull()

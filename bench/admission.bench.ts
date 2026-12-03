@@ -51,7 +51,6 @@ async function member() {
   return {
     identity,
     wrap: { publicKey: pair.publicKey, privateKey: await importWrapPrivateKey(pair.privateKey) },
-    pqWrapKey: xwing === undefined ? undefined : { publicKey: bytesToHex(xwing.publicKey), secretKey: xwing.secretKey },
   }
 }
 
@@ -77,7 +76,6 @@ for (const n of sizes) {
   const created = await createLogGenesis({
     creator: {
       publicKey: creator.identity.publicKey, wrapKey: creator.wrap.publicKey, reader: true, writer: true, administrator: true,
-      ...(creator.pqWrapKey === undefined ? {} : { pqWrapKey: creator.pqWrapKey.publicKey }),
     },
     privateLog: true,
     topics: { notes: { module: 'chronolog/reducer' } },
@@ -85,7 +83,7 @@ for (const n of sizes) {
   })
   const epochKeys = new Map([[0, created.epoch0Key!]])
   const author = await createApplicationSession({
-    device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: creator.identity, managedWrapKey: creator.wrap, ...(creator.pqWrapKey === undefined ? {} : { managedPqWrapKey: creator.pqWrapKey }) }),
+    device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: creator.identity, managedWrapKey: creator.wrap, }),
     genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys,
   })
   const tb = performance.now()
@@ -93,12 +91,6 @@ for (const n of sizes) {
     const m = await member()
     const admitted = await author.admitMember({
       publicKey: m.identity.publicKey, wrapKey: m.wrap.publicKey, writer: true, authorTimestampMs: BigInt(1_000 + i),
-      ...(m.pqWrapKey === undefined ? {} : { pqWrapKey: m.pqWrapKey.publicKey }),
-      ...(attested ? { attestation: await signHostAttestationV2({
-        logId: created.logId, publicKey: m.identity.publicKey, wrapKey: m.wrap.publicKey,
-        ...(m.pqWrapKey === undefined ? {} : { pqWrapKey: m.pqWrapKey.publicKey }),
-        accountId: ACCOUNT, issuedAt: 1_000 + i, expiresAtMs: 1_000 + i + 600_000,
-      }, host) } : {}),
     })
     if ((await admitted.materialized()).outcome !== 'accepted') throw new Error('admission rejected')
   }
@@ -113,7 +105,7 @@ for (const n of sizes) {
   for (let r = 0; r < reps; r++) {
     const fresh = await member()
     const session = await createApplicationSession({
-      device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: fresh.identity, managedWrapKey: fresh.wrap, ...(fresh.pqWrapKey === undefined ? {} : { managedPqWrapKey: fresh.pqWrapKey }) }),
+      device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: fresh.identity, managedWrapKey: fresh.wrap, }),
       genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys,
     })
     resetPerfCounters()

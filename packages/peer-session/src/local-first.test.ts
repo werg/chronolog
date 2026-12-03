@@ -281,7 +281,7 @@ describe('persistent storage', () => {
         this.posted.push(message.type ?? '')
         const reply = (data: Record<string, unknown>) => setTimeout(() => this.dispatchEvent(new MessageEvent('message', { data: { protocol: message.protocol, id: message.id, ...data } })), 0)
         if (message.type === 'retire') reply({ type: 'retired' })
-        if (message.type === 'identity') reply({ type: 'identity', publicKey: 'ab'.repeat(32) })
+        if (message.type === 'identity') reply({ type: 'identity', publicKey: 'ab'.repeat(1952) })
       }
       terminate() { this.terminated++ }
     }
@@ -292,7 +292,7 @@ describe('persistent storage', () => {
     expect(owner.posted).toEqual(['boot', 'retire'])
     expect(owner.terminated).toBe(1)
     const identity = new PrestartedWorker()
-    expect(await createTabWorkerIdentity({ profileId: 'p1', workerUrl: 'https://app.test/w.js', worker: identity as unknown as Worker })).toBe('ab'.repeat(32))
+    expect(await createTabWorkerIdentity({ profileId: 'p1', workerUrl: 'https://app.test/w.js', worker: identity as unknown as Worker })).toBe('ab'.repeat(1952))
     expect(identity.posted).toEqual(['identity'])
     expect(identity.terminated).toBe(1)
     expect(constructed).not.toHaveBeenCalled()

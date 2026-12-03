@@ -1,5 +1,6 @@
 import type { EventPayload } from './v2.js'
 import { base64UrlToBytes, bytesToBase64Url } from './bytes.js'
+import { isSigningPublicKeyHex } from './primitives.js'
 
 /** Authenticated proposal facts, supplied by the replica rather than an emit payload. */
 export interface ChronologEventOrigin {
@@ -20,7 +21,7 @@ export interface ChronologEventOrigin {
 /** Validate and copy a serialized origin. Authentication remains the source's responsibility. */
 export function cloneEventOrigin(value: ChronologEventOrigin): ChronologEventOrigin {
   if (value === null || typeof value !== 'object' || value.kind !== 'chronolog' ||
-      typeof value.authorId !== 'string' || !/^[0-9a-f]{64}$/u.test(value.authorId) ||
+      !isSigningPublicKeyHex(value.authorId) ||
       typeof value.operationId !== 'string' || value.operationId.length === 0 || value.operationId.length > 512 ||
       [...value.operationId].some(character => { const code = character.codePointAt(0)!; return code < 32 || code >= 0xd800 && code <= 0xdfff }) ||
       typeof value.authorTimestampMs !== 'string' || !/^(?:0|[1-9][0-9]{0,18})$/u.test(value.authorTimestampMs) ||

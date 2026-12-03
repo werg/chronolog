@@ -6,6 +6,7 @@ import { joinObservationCoverage, observationId, normalizeObservationCertificate
 import { verifyPublicObservation } from './observation-verifier.js'
 import { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, type QuickJsSandboxOptions } from './quickjs-sandbox.js'
 import { ReducerStuckError } from './wasm-sandbox.js'
+import { jsonDigest } from './json-tree.js'
 
 export function observationContextKey(source: string, projection: ObservationProjection): string {
   if (!/^[0-9a-f]{64}$/u.test(source)) throw new Error('OBSERVATION_SOURCE_INVALID')
@@ -63,7 +64,10 @@ export class VerifiedObservationContext {
         required: [...resolved.required], result: sufficient === undefined ? null : sufficient.result,
         disclosures: [...new Set(disclosures.filter(d => resolved.sufficient.some(c => observationId(c) === d.id)).map(d => canonicalJson(d.verdict as unknown as JsonValue)))].sort().map(text => JSON.parse(text) as JsonValue) }
     }
-    return new VerifiedObservationContext(Object.freeze(canonical), computeCasHash(utf8(canonicalJson(Object.fromEntries(Object.keys(values).sort().map(key=>[key,values[key]!]))))), Object.freeze(values), Object.freeze([...certificates]), Object.freeze([...disclosures]))
+    // Verified contexts accumulate many independently bounded certificates. Their combined
+    // values are a Merkle tree, not another single 64 KiB protocol message.
+    const digest=computeCasHash(utf8(canonicalJson({format:'chronolog-observation-context/v1',valuesRoot:jsonDigest(values).hash})))
+    return new VerifiedObservationContext(Object.freeze(canonical), digest, Object.freeze(values), Object.freeze([...certificates]), Object.freeze([...disclosures]))
   }
 }
 

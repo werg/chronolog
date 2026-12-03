@@ -1,0 +1,276 @@
+name: Resume verified device STARK assembly
+
+# Temporary qualification checkpoint: reuse this exact original execution after
+# the host-only claim-opening fix. Removed once qualified fixtures are committed.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: device-registry-proof-resume-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RAYON_NUM_THREADS: '2'
+  RISC0_PROVER: ipc
+  PROOF_SOURCE_RUN: '47070022224'
+  PROOF_SOURCE_COMMIT: b4e280e7032bdcd0e57c4b8fa02d7bff51d7f37d
+
+jobs:
+  build:
+    name: Reproducible build (${{ matrix.layout }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [reference, independent-path]
+    defaults:
+      run:
+        working-directory: ${{ matrix.layout }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ matrix.layout }}
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: ${{ matrix.layout }}/package.json
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ${{ matrix.layout }}/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Replay the committed admission fixture with current reducers
+        run: pnpm exec vitest run packages/verify/src/device-registry-admission-fixture.test.ts --no-file-parallelism
+      - name: Install checksum-pinned proof tools
+        run: tools/install-device-registry-toolchain.sh "$RUNNER_TEMP/chronolog-risc0" all
+      - name: Build guest and portable verifier; run native checks
+        run: |
+          source "$RUNNER_TEMP/chronolog-risc0/env.sh"
+          node tools/build-device-registry-proof.mjs
+          export CARGO_TARGET_DIR="$PWD/proofs/device-registry/target/reproducible"
+          export RUSTC_WRAPPER="$PWD/proofs/device-registry/scripts/rustc-reproducible.sh"
+          export RISC0_BUILD_LOCKED=1
+          cargo test --locked --manifest-path proofs/device-registry/Cargo.toml --workspace --release
+          node tools/test-device-registry-keccak.mjs
+          cargo build --locked --manifest-path proofs/device-registry/Cargo.toml -p chronolog-device-registry-core --bin replay
+          mkdir -p proofs/device-registry/target/debug
+          cp proofs/device-registry/target/reproducible/debug/replay proofs/device-registry/target/debug/replay
+          CHRONOLOG_ZK_EXECUTOR=proofs/device-registry/target/reproducible/release/chronolog-device-registry-prover node --import tsx packages/verify/src/device-registry-replay-differential.ts
+      - name: Require freshly built artifacts to match the committed verifier and image pins
+        run: >-
+          git diff --exit-code --
+          packages/materializer/src/device-registry-proof-artifact.ts
+          proofs/device-registry/verifier/src/image-id.rs
+      - name: Preserve exact native runtime and verifier artifacts
+        run: |
+          source "$RUNNER_TEMP/chronolog-risc0/env.sh"
+          mkdir -p artifacts/device-proof-build/runtime
+          cp proofs/device-registry/target/reproducible/release/chronolog-device-registry-prover artifacts/device-proof-build/runtime/prover
+          cp -a "$RISC0_HOME/extensions/v3.1.0-cargo-risczero-x86_64-unknown-linux-gnu" artifacts/device-proof-build/runtime/risc0
+          tar -czf artifacts/device-proof-build/runtime.tar.gz -C artifacts/device-proof-build/runtime .
+          cp proofs/device-registry/artifacts/*.wasm artifacts/device-proof-build/
+          cp packages/materializer/src/device-registry-proof-artifact.ts artifacts/device-proof-build/
+          cp proofs/device-registry/verifier/src/image-id.rs artifacts/device-proof-build/
+          git rev-parse HEAD > artifacts/device-proof-build/source.txt
+          sha256sum artifacts/device-proof-build/*.wasm > artifacts/device-proof-build/wasm.sha256
+      - uses: actions/upload-artifact@v6
+        with:
+          name: proof-build-${{ matrix.layout }}
+          path: |
+            ${{ matrix.layout }}/artifacts/device-proof-build/*.tar.gz
+            ${{ matrix.layout }}/artifacts/device-proof-build/*.wasm
+            ${{ matrix.layout }}/artifacts/device-proof-build/*.ts
+            ${{ matrix.layout }}/artifacts/device-proof-build/*.rs
+            ${{ matrix.layout }}/artifacts/device-proof-build/*.txt
+            ${{ matrix.layout }}/artifacts/device-proof-build/*.sha256
+          retention-days: 7
+
+  assemble:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [projection, admission]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: proof-build-*
+          path: artifacts/builds
+      - uses: actions/download-artifact@v6
+        with:
+          name: proof-build-reference
+          run-id: ${{ env.PROOF_SOURCE_RUN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/original-build
+      - uses: actions/download-artifact@v6
+        with:
+          name: proof-fixture-work
+          run-id: ${{ env.PROOF_SOURCE_RUN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/proof-work
+      - name: Require unchanged program, verifier and original witness
+        env:
+          PROOF_FIXTURE: ${{ matrix.fixture }}
+        run: |
+          for file in device-registry-verifier.wasm device-registry-verifier-metered.wasm device-registry-proof-artifact.ts image-id.rs; do
+            cmp "artifacts/builds/proof-build-reference/$file" "artifacts/builds/proof-build-independent-path/$file"
+            cmp "artifacts/original-build/$file" "artifacts/builds/proof-build-reference/$file"
+          done
+          cmp artifacts/builds/proof-build-reference/source.txt artifacts/builds/proof-build-independent-path/source.txt
+          test "$(cat artifacts/builds/proof-build-reference/source.txt)" = "$(git rev-parse HEAD)"
+          test "$(cat artifacts/original-build/source.txt)" = "$PROOF_SOURCE_COMMIT"
+          directory=proofs/device-registry/fixtures
+          if [ "$PROOF_FIXTURE" = admission ]; then directory="$directory/admission"; fi
+          cmp "$directory/witness.json" "artifacts/proof-work/$PROOF_FIXTURE/witness.json"
+      - id: proofs
+        name: Wait for this original execution's independently verified proof artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PROOF_FIXTURE: ${{ matrix.fixture }}
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { appendFile, readFile } from 'node:fs/promises';
+          const { GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, PROOF_SOURCE_RUN, PROOF_SOURCE_COMMIT, PROOF_FIXTURE } = process.env;
+          assert(/^[0-9]+$/.test(PROOF_SOURCE_RUN));
+          assert(['projection', 'admission'].includes(PROOF_FIXTURE));
+          const base = `${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${PROOF_SOURCE_RUN}`;
+          const api = async suffix => {
+            const response = await fetch(base + suffix, { headers: { Authorization: `Bearer ${GH_TOKEN}`, Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(30_000) });
+            assert.equal(response.status, 200, `Source workflow request failed: ${response.status}`);
+            return response.json();
+          };
+          const source = await api('');
+          assert.equal(source.head_sha, PROOF_SOURCE_COMMIT);
+          assert.equal(source.repository.full_name, GITHUB_REPOSITORY);
+          assert.equal(source.path, '.github/workflows/device-registry-proof.yml');
+          assert.equal(source.event, 'pull_request');
+          assert.equal(source.run_attempt, 1);
+          const manifest = JSON.parse(await readFile(`artifacts/proof-work/${PROOF_FIXTURE}/manifest.json`, 'utf8'));
+          assert(Array.isArray(manifest.segments) && manifest.segments.length > 0);
+          assert(Array.isArray(manifest.keccak) && manifest.keccak.length > 0);
+          const expected = [];
+          for (const [kind, assets] of [['segment', manifest.segments], ['keccak', manifest.keccak]]) {
+            for (let index = 0; index < assets.length; index++) expected.push({ job: `Prove ${PROOF_FIXTURE} ${kind} ${index}`, artifact: `proof-result-${PROOF_FIXTURE}-${kind}-${index}` });
+          }
+          assert(expected.length <= 64);
+          for (let attempt = 0; attempt < 160; attempt++) {
+            const jobs = await api('/jobs?per_page=100&page=1');
+            const artifacts = await api('/artifacts?per_page=100&page=1');
+            assert(jobs.total_count <= 100 && artifacts.total_count <= 100, 'Source run exceeds bounded page');
+            let complete = 0;
+            const ids = [];
+            for (const item of expected) {
+              const matches = jobs.jobs.filter(job => job.name === item.job);
+              assert.equal(matches.length, 1, `Missing or ambiguous source job ${item.job}`);
+              const job = matches[0];
+              if (job.status === 'completed') assert.equal(job.conclusion, 'success', `${item.job} failed`);
+              const files = artifacts.artifacts.filter(artifact => artifact.name === item.artifact && !artifact.expired);
+              assert(files.length <= 1, `Ambiguous artifact ${item.artifact}`);
+              if (job.conclusion === 'success' && files.length === 1) {
+                assert(Number.isSafeInteger(files[0].id) && files[0].id > 0);
+                ids.push(files[0].id);
+                complete++;
+              }
+            }
+            console.log(`${PROOF_FIXTURE}: ${complete}/${expected.length} original proof artifacts ready`);
+            if (complete === expected.length) {
+              const latest = await api('');
+              assert.equal(latest.head_sha, PROOF_SOURCE_COMMIT);
+              assert.equal(latest.run_attempt, 1);
+              await appendFile(process.env.GITHUB_OUTPUT, `artifact_ids=${ids.join(',')}\n`);
+              break;
+            }
+            assert(attempt < 159, 'Timed out waiting for original proof obligations');
+            await new Promise(resolve => setTimeout(resolve, 15_000));
+          }
+          JS
+      - uses: actions/download-artifact@v6
+        with:
+          artifact-ids: ${{ steps.proofs.outputs.artifact_ids }}
+          run-id: ${{ env.PROOF_SOURCE_RUN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          merge-multiple: true
+          path: artifacts/proof-work/${{ matrix.fixture }}
+      - name: Verify original execution and cached proofs, then assemble with corrected host
+        env:
+          PROOF_FIXTURE: ${{ matrix.fixture }}
+        run: |
+          mkdir -p artifacts/proof-runtime artifacts/proof-receipts
+          tar -xzf artifacts/builds/proof-build-reference/runtime.tar.gz -C artifacts/proof-runtime
+          export RISC0_SERVER_PATH="$PWD/artifacts/proof-runtime/risc0/r0vm"
+          artifacts/proof-runtime/prover assemble "artifacts/proof-work/$PROOF_FIXTURE" "artifacts/proof-receipts/$PROOF_FIXTURE.bin" "artifacts/proof-receipts/$PROOF_FIXTURE.json"
+          cp "artifacts/proof-work/$PROOF_FIXTURE/unresolved.receipt" "artifacts/proof-receipts/$PROOF_FIXTURE-unresolved.bin"
+          artifacts/proof-runtime/prover verify "artifacts/proof-receipts/$PROOF_FIXTURE.bin" "artifacts/proof-receipts/$PROOF_FIXTURE.json"
+          artifacts/proof-runtime/prover verify-conditional "artifacts/proof-receipts/$PROOF_FIXTURE-unresolved.bin" "artifacts/proof-receipts/$PROOF_FIXTURE.json"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: proof-assembly-checkpoints-${{ matrix.fixture }}
+          path: |
+            artifacts/proof-work/${{ matrix.fixture }}/manifest.json
+            artifacts/proof-work/${{ matrix.fixture }}/join-*.bin
+            artifacts/proof-work/${{ matrix.fixture }}/union-*.bin
+            artifacts/proof-work/${{ matrix.fixture }}/resolved.bin
+            artifacts/proof-work/${{ matrix.fixture }}/unresolved.receipt
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@v6
+        with:
+          name: proof-receipt-${{ matrix.fixture }}
+          path: artifacts/proof-receipts/
+          if-no-files-found: error
+          retention-days: 30
+
+  portable-verification:
+    needs: assemble
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: npm install --prefix artifacts/pq-runtime --ignore-scripts --no-audit --no-fund --save-exact workerd@1.20261110.1
+      - uses: actions/download-artifact@v6
+        with:
+          name: proof-build-reference
+          path: artifacts/build
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: proof-receipt-*
+          merge-multiple: true
+          path: artifacts/proof-receipts
+      - name: Require actual acceptance and negative cases in Node, Chromium and workerd
+        run: >-
+          node tools/test-device-registry-proof-platforms.mjs
+          --build artifacts/build
+          --receipts artifacts/proof-receipts
+          --workerd-package artifacts/pq-runtime/node_modules/workerd
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: proof-platform-qualification
+          path: artifacts/device-registry-proof-platforms/
+          if-no-files-found: warn
+          retention-days: 30

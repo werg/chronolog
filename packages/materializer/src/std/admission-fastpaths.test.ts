@@ -1,8 +1,10 @@
+import type { SigningPrivateKey } from '@chronolog/protocol'
+import { signMLDSA65 } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
   canonicalEventPayload,
-  generateEd25519KeyPair,
+  generateSigningKeyPair,
   operationIdDigest,
   type JsonValue,
   type LogGenesis,
@@ -22,15 +24,15 @@ import { seedStandardModules, STD_ADMISSION_SOURCE } from '../std-modules.js'
 
 const LIMITS = { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1_048_576, maxUpdatesPerOp: 16, maxFuel: 400_000 }
 
-interface Party { readonly pk: string; readonly bytes: Uint8Array; readonly privateKey: CryptoKey }
+interface Party { readonly pk: string; readonly bytes: Uint8Array; readonly privateKey: SigningPrivateKey }
 async function party(): Promise<Party> {
-  const sig = await generateEd25519KeyPair()
+  const sig = await generateSigningKeyPair()
   return { pk: bytesToHex(sig.publicKeyBytes), bytes: sig.publicKeyBytes, privateKey: sig.privateKey }
 }
 
 async function attest(host: Party, payload: Record<string, JsonValue>): Promise<OperationAttestation & { readonly [key: string]: JsonValue }> {
   const msg = utf8(canonicalEventPayload(['chronolog/host-attestation/v2', payload]))
-  return { payload, signature: bytesToHex(new Uint8Array(await crypto.subtle.sign('Ed25519', host.privateKey, Uint8Array.from(msg).buffer))) }
+  return { payload, signature: bytesToHex(new Uint8Array(await signMLDSA65(host.privateKey, new Uint8Array(Uint8Array.from(msg).buffer)))) }
 }
 
 const COUNTER = 'export default { reduce(state, tx) { return { ok: true, state: (typeof state === "number" ? state : 0) + 1 }; } };'
@@ -106,8 +108,8 @@ export default {
       null, true, false, 0, 7, -12, 9_007_199_254_740_991, -9_007_199_254_740_991, 1.25, -0.1, 1e300,
       '', 'plain ascii', 'quote " and backslash \\', 'tab\there', 'line\nbreak', 'nul \u0000', 'del \u007f', 'é accent', 'emoji 😀', 'lone \ud800',
       [], {}, [1, 'two', [3, { four: 4 }]], { b: 2, a: 1, c: { e: [], d: {} } }, { 'clé': 1 }, { 'a\nb': 1 }, { '10': 1, '9': 2, 'a': 3, 'B': 4 },
-      ['chronolog/host-attestation/v2', { logId: 'ab'.repeat(32), publicKey: 'cd'.repeat(32), accountId: 'acct-1', issuedAt: 1, expiresAtMs: 2, groups: ['g:a', 'g:b'] }],
-      ['chronolog/host-attestation/v2', { publicKey: 'cd'.repeat(32), email: 'zoë@example.com' }],
+      ['chronolog/host-attestation/v2', { logId: 'ab'.repeat(32), publicKey: 'cd'.repeat(1952), accountId: 'acct-1', issuedAt: 1, expiresAtMs: 2, groups: ['g:a', 'g:b'] }],
+      ['chronolog/host-attestation/v2', { publicKey: 'cd'.repeat(1952), email: 'zoë@example.com' }],
       deep, deepest, 'x'.repeat(9000), Array.from({ length: 1500 }, (_, i) => i), Array.from({ length: 5000 }, (_, i) => i),
     ]
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -177,7 +179,7 @@ export default {
     const recordOf = (p: Party, roles: Record<string, JsonValue>, accountId: string, subject = 'device'): Record<string, JsonValue> => ({
       ...member(p, roles),
       ...(subject === 'device' ? {} : { subject }),
-      attested: { accountId, subject, attestation: { payload: { logId: 'ab'.repeat(32), publicKey: p.pk, accountId }, signature: '00'.repeat(64) } },
+      attested: { accountId, subject, attestation: { payload: { logId: 'ab'.repeat(32), publicKey: p.pk, accountId }, signature: '00'.repeat(3309) } },
     })
     const devices = [
       recordOf(readerDev!, { writer: false }, 'acct-d'),

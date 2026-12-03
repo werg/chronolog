@@ -20,13 +20,13 @@ import { REDUCERS_STATE_JS } from './reducers-state.js'
  *   publications, challenges, votes) and by clients (snapshots, checkpoints, claims).
  */
 export const STD_BUILDERS_SOURCE = `
-import { verifyEd25519, canonicalJson, sha256 } from 'chronolog:crypto';
+import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
 import { get as casGet } from 'chronolog:cas';
 ${REDUCERS_STATE_JS}
 ${DRV_NODE_JS}
 
-const HEX32 = /^[0-9a-f]{64}$/;
-const HEX64 = /^[0-9a-f]{128}$/;
+const SIGNING_KEY_HEX = /^[0-9a-f]{3904}$/;
+const SIGNATURE_HEX = /^[0-9a-f]{6618}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const CLAIM_FORMAT = 'chronolog-attestation/v1';
 const DERIVATION_KINDS = ['build', 'publication', 'state', 'control', 'checkpoint', 'verify'];
@@ -46,7 +46,7 @@ function isAdmin(ctx, actor) {
 }
 
 function uniqueSortedHex(list) {
-  return Array.from(new Set((Array.isArray(list) ? list : []).filter(k => typeof k === 'string' && HEX32.test(k)))).sort();
+  return Array.from(new Set((Array.isArray(list) ? list : []).filter(k => typeof k === 'string' && SIGNING_KEY_HEX.test(k)))).sort();
 }
 
 function validPolicyTopicName(topic) {
@@ -59,11 +59,11 @@ function normalizeTopicPolicy(raw, strict) {
   if (strict && Object.keys(raw).some(k => !TOPIC_POLICY_KEYS.includes(k))) return null;
   const out = {};
   if (raw.authorities !== undefined) {
-    if (!Array.isArray(raw.authorities) || (strict && raw.authorities.some(k => typeof k !== 'string' || !HEX32.test(k)))) return null;
+    if (!Array.isArray(raw.authorities) || (strict && raw.authorities.some(k => typeof k !== 'string' || !SIGNING_KEY_HEX.test(k)))) return null;
     out.authorities = uniqueSortedHex(raw.authorities);
   }
   if (raw.auditors !== undefined) {
-    if (!Array.isArray(raw.auditors) || (strict && raw.auditors.some(k => typeof k !== 'string' || !HEX32.test(k)))) return null;
+    if (!Array.isArray(raw.auditors) || (strict && raw.auditors.some(k => typeof k !== 'string' || !SIGNING_KEY_HEX.test(k)))) return null;
     out.auditors = uniqueSortedHex(raw.auditors);
   }
   if (raw.threshold !== undefined) {
@@ -151,10 +151,10 @@ function claimMessage(p) {
 /** The claim's message when its signature verifies, else null. */
 function verifiedClaim(att) {
   if (!att || typeof att !== 'object') return null;
-  if (typeof att.signer !== 'string' || !HEX32.test(att.signer)) return null;
-  if (typeof att.signature !== 'string' || !HEX64.test(att.signature)) return null;
+  if (typeof att.signer !== 'string' || !SIGNING_KEY_HEX.test(att.signer)) return null;
+  if (typeof att.signature !== 'string' || !SIGNATURE_HEX.test(att.signature)) return null;
   const msg = claimMessage(att.payload);
-  if (msg === null || !verifyEd25519(att.signer, msg, att.signature)) return null;
+  if (msg === null || !verifyMLDSA65(att.signer, msg, att.signature)) return null;
   return msg;
 }
 
@@ -648,7 +648,7 @@ export const attestedBuilders = {
       return { ok: true, state: next, events: [{ topic: '$builders.pardoned', payload: { signer: input.signer } }] };
     }
     if (action === 'addBuilder' || action === 'removeBuilder') {
-      if (typeof input.publicKey !== 'string' || !HEX32.test(input.publicKey)) return { ok: false, code: 'invalid_builder_key' };
+      if (typeof input.publicKey !== 'string' || !SIGNING_KEY_HEX.test(input.publicKey)) return { ok: false, code: 'invalid_builder_key' };
       const builders = action === 'addBuilder'
         ? uniqueSortedHex(cur.builders.concat([input.publicKey]))
         : cur.builders.filter(k => k !== input.publicKey);

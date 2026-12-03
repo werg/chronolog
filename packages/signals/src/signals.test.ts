@@ -1,4 +1,4 @@
-import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, generateEd25519KeyPair, type CborValue } from '@chronolog/protocol'
+import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, generateSigningKeyPair, type CborValue } from '@chronolog/protocol'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { SignalChannel, type SignalAuthorization, type SignalChannelOptions, type SignalPolicyContext, type SignalRoute } from './index.js'
@@ -6,7 +6,7 @@ import { SignalChannel, type SignalAuthorization, type SignalChannelOptions, typ
 const channels: SignalChannel[] = []
 afterEach(() => { for (const channel of channels.splice(0)) channel.close() })
 async function channel(input: Partial<SignalChannelOptions> = {}) {
-  const opened = new SignalChannel({ scope: 'standalone:test', identity: await generateEd25519KeyPair(), authorize: () => true, ...input })
+  const opened = new SignalChannel({ scope: 'standalone:test', identity: await generateSigningKeyPair(), authorize: () => true, ...input })
   channels.push(opened)
   return opened
 }
@@ -240,7 +240,7 @@ describe('standalone live signals', () => {
   })
 
   it('authenticates scoped JSON without a group, grant, database or finality provider', async () => {
-    const identity = await generateEd25519KeyPair()
+    const identity = await generateSigningKeyPair()
     const { sender, receiver, frames } = await fixture({}, { identity })
     const source = { text: 'before', samples: [1, 2] }
     const sending = sender.send('preview', source)
@@ -297,7 +297,7 @@ describe('standalone live signals', () => {
   })
 
   it('coalesces latest values by author, session and topic while retaining other sessions', async () => {
-    const identity = await generateEd25519KeyPair(), frames: Uint8Array[] = []
+    const identity = await generateSigningKeyPair(), frames: Uint8Array[] = []
     const trySend = async (frame: Uint8Array) => { frames.push(frame); return true }
     const one = await channel({ identity, trySend }), two = await channel({ identity, trySend }), receiver = await channel()
     const iterator = receiver.subscribe({ mode: 'latest' })[Symbol.asyncIterator](), first = iterator.next()

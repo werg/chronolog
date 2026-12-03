@@ -8,7 +8,7 @@
 import { performance } from 'node:perf_hooks'
 import { bytesToHex, perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import {
-  DEFAULT_GENESIS_LIMITS, DEFAULT_RUNTIME_MANIFEST, encodeLogGenesis, generateEd25519KeyPair, genesisLogId,
+  DEFAULT_GENESIS_LIMITS, DEFAULT_RUNTIME_MANIFEST, encodeLogGenesis, generateSigningKeyPair, genesisLogId,
   operationIdDigest, signOperationCore, type JsonValue, type LogGenesis, type OperationCore,
 } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronolog/records'
@@ -27,7 +27,7 @@ const memo = !process.argv.includes('--no-memo')
 for (const n of ladder) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const std = await seedStandardModules(cas)
-  const keys = await Promise.all(Array.from({ length: writers }, () => generateEd25519KeyPair()))
+  const keys = await Promise.all(Array.from({ length: writers }, () => generateSigningKeyPair()))
   const members: Record<string, Record<string, JsonValue>> = {}
   const put = (pk: string, rec: JsonValue): void => { (members[pk.slice(0, 2)] ??= {})[pk] = rec }
   for (const k of keys) { const pk = bytesToHex(k.publicKeyBytes); put(pk, { publicKey: pk, wrapKey: 'b'.repeat(64), reader: true, writer: true }) }

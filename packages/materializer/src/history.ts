@@ -1,3 +1,4 @@
+import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES } from '@chronolog/protocol'
 import {
   assertCanonicalCbor,
   bytesToHex,
@@ -188,7 +189,7 @@ async function readBucket(
     if (!Array.isArray(item) || item.length !== 8 ||
         !(item[0] instanceof Uint8Array) || item[0].byteLength !== 32 ||
         !(item[1] instanceof Uint8Array) || item[1].byteLength !== 32 ||
-        !(item[2] instanceof Uint8Array) || item[2].byteLength !== 32 ||
+        !(item[2] instanceof Uint8Array) || item[2].byteLength !== MLDSA65_PUBLIC_KEY_BYTES ||
         typeof item[3] !== 'bigint' || item[3] < 0n || item[3] > MAX_INT64 ||
         (item[4] !== 0n && item[4] !== 1n) ||
         !(item[7] instanceof Uint8Array) || item[7].byteLength !== 32) {
@@ -489,7 +490,7 @@ export async function readReplayHistory(
       if (options.maxBytes !== undefined && bytesRead > options.maxBytes) throw new Error('REPLAY_HISTORY_BYTE_LIMIT')
       const raw = assertCanonicalCbor(bodyNode.bytes, DEFAULT_DECODE_LIMITS)
       if (!Array.isArray(raw) || raw.length !== 3 || raw[0] !== HISTORY_BODY_TAG ||
-          !(raw[1] instanceof Uint8Array) || !(raw[2] instanceof Uint8Array) || raw[2].byteLength !== 64) {
+          !(raw[1] instanceof Uint8Array) || !(raw[2] instanceof Uint8Array) || raw[2].byteLength !== MLDSA65_SIGNATURE_BYTES) {
         throw new Error('REPLAY_HISTORY_INVALID')
       }
       const signed: SignedOperation = { coreBytes: raw[1].slice(), signature: raw[2].slice() }

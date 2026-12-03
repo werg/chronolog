@@ -56,7 +56,7 @@ describe('rotation debt remains enforced across retained execution reload', () =
       const rotation = await session.rotateEpoch({ newEpochKey: key })
       expect((await rotation.operation.materialized()).outcome).toBe('accepted')
       const exposedEpoch = session.currentEpoch()
-      const exposure = signKeyExposure(session.logId, 'default', key, { publicKey: '44'.repeat(32), wrapKey: '55'.repeat(32) }) as unknown as AdmissionEvidence
+      const exposure = signKeyExposure(session.logId, 'default', key, { publicKey: '44'.repeat(1952), wrapKey: '55'.repeat(1216) }) as unknown as AdmissionEvidence
       await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [], retentions: [], evidence: [exposure] })
       expect((await session.keysNeedsRotation()).staleGroups).toContain('default')
       await session.close()
@@ -75,7 +75,7 @@ describe('rotation debt remains enforced across retained execution reload', () =
 
   it('does not turn a failed debt query into permission to release new ciphertext', async () => {
     const failure = new Error('verification dependency unavailable')
-    const keys = new KeyGroups({device:{identity:{publicKey:'11'.repeat(32)}},store:new MemoryBytesStore(),prefix:'test',
+    const keys = new KeyGroups({device:{identity:{publicKey:'11'.repeat(1952)}},store:new MemoryBytesStore(),prefix:'test',
       flush:async()=>{},kernel:()=>({query:async()=>{throw failure}})} as unknown as KeyGroupsOptions)
     await expect(keys.keysNeedsRotation()).rejects.toBe(failure)
   })

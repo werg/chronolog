@@ -1,6 +1,6 @@
 import { bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import { decodeRecord, encodeRecord } from '@chronolog/authority'
-import { compareOperationOrder, decodeLogGenesis, type ComputationResult, type SignedOperation } from '@chronolog/protocol'
+import { compareOperationOrder, decodeLogGenesis, isSigningPublicKeyHex, type ComputationResult, type SignedOperation } from '@chronolog/protocol'
 import { casRef, parseCasRef, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { compareInputOrder, type KernelOperationInput } from './kernel.js'
 import { putReplayHistory, readReplayHistory, readReplayHistoryIndex, replayHistoryHas, replayHistoryHeader, type ReplayHistoryEntry } from './history.js'
@@ -269,7 +269,7 @@ function validLeaf(leaf: ReplayStepLeaf, index: number): boolean {
     leaf.index === index && Number.isSafeInteger(leaf.count) && leaf.count >= 0 && HEX32.test(leaf.stateRoot) && CAS_REF.test(leaf.state) &&
     (index === 0
       ? leaf.last === null && leaf.chunk === null && leaf.count === 0
-      : Array.isArray(leaf.last) && leaf.last.length === 3 && /^\d{1,20}$/u.test(leaf.last[0]) && HEX32.test(leaf.last[1]) && HEX32.test(leaf.last[2]) &&
+      : Array.isArray(leaf.last) && leaf.last.length === 3 && /^\d{1,20}$/u.test(leaf.last[0]) && isSigningPublicKeyHex(leaf.last[1]) && HEX32.test(leaf.last[2]) &&
         typeof leaf.chunk === 'string' && CAS_REF.test(leaf.chunk))
 }
 

@@ -1,7 +1,8 @@
+import type { SigningPrivateKey } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { decodeRecord, encodeRecord } from '@chronolog/authority'
-import { claimId, DEFAULT_GENESIS_LIMITS, DEFAULT_RUNTIME_MANIFEST, encodeLogGenesis, generateEd25519KeyPair, genesisLogId, operationIdDigest, signClaim, signOperationCore, type ComputationResult, type JsonValue, type LogGenesis, type OperationCore, type SignedClaim, type SignedOperation } from '@chronolog/protocol'
+import { claimId, DEFAULT_GENESIS_LIMITS, DEFAULT_RUNTIME_MANIFEST, encodeLogGenesis, generateSigningKeyPair, genesisLogId, operationIdDigest, signClaim, signOperationCore, type ComputationResult, type JsonValue, type LogGenesis, type OperationCore, type SignedClaim, type SignedOperation } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, casRef, parseCasRef, type BytesStore } from '@chronolog/records'
 import { computeStateRoot, TopicKernel, type KernelOperationInput } from './kernel.js'
 import { seedStandardModules } from './std-modules.js'
@@ -23,7 +24,7 @@ async function fixture(store: BytesStore = new MemoryBytesStore()) {
       counter: 0,
     },
   }
-  const key = await generateEd25519KeyPair()
+  const key = await generateSigningKeyPair()
   const signed = new Map<string, SignedOperation>()
   async function op(n: number): Promise<KernelOperationInput> {
     const core: OperationCore = {
@@ -169,10 +170,10 @@ describe('replay step commitments and one-step proofs', () => {
     const f = await fixture()
     const forged = await forgedSteps(f, 2, 2)
     const honestSteps = await createReplaySteps({ cas: f.cas, derivation: f.derivation, every: 2 })
-    type K = { readonly privateKey: CryptoKey; readonly pk: string }
+    type K = { readonly privateKey: SigningPrivateKey; readonly pk: string }
     const key = async (): Promise<K> => {
-      const kp = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])
-      return { privateKey: kp.privateKey, pk: bytesToHex(new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey))) }
+      const kp = await generateSigningKeyPair(true)
+      return { privateKey: kp.privateKey, pk: bytesToHex(kp.publicKeyBytes) }
     }
     const [admin, sealer, honest, challenger] = await Promise.all([key(), key(), key(), key()])
     const member = (k: K, administrator = false) => [k.pk, { publicKey: k.pk, reader: true, writer: true, administrator }]

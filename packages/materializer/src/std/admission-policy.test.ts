@@ -1,8 +1,10 @@
+import { signMLDSA65 } from '@chronolog/protocol'
+import type { SigningPrivateKey } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
   canonicalEventPayload,
-  generateEd25519KeyPair,
+  generateSigningKeyPair,
   operationIdDigest,
   type JsonValue,
   type LogGenesis,
@@ -15,11 +17,11 @@ import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from '../quickj
 import { seedStandardModules } from '../std-modules.js'
 
 const LIMITS = { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1_048_576, maxUpdatesPerOp: 16, maxFuel: 400_000 }
-const hex = (byte: number) => byte.toString(16).padStart(2, '0').repeat(32)
+const hex = (byte: number) => byte.toString(16).padStart(2, '0').repeat(1952)
 
-interface Party { readonly pk: string; readonly bytes: Uint8Array; readonly privateKey: CryptoKey }
+interface Party { readonly pk: string; readonly bytes: Uint8Array; readonly privateKey: SigningPrivateKey }
 async function party(): Promise<Party> {
-  const sig = await generateEd25519KeyPair()
+  const sig = await generateSigningKeyPair()
   return { pk: bytesToHex(sig.publicKeyBytes), bytes: sig.publicKeyBytes, privateKey: sig.privateKey }
 }
 
@@ -90,7 +92,7 @@ async function log(state: JsonValue, salt = 7) {
 
 async function attest(host: Party, payload: Record<string, JsonValue>) {
   const msg = utf8(canonicalEventPayload(['chronolog/host-attestation/v2', payload]))
-  return { payload, signature: bytesToHex(new Uint8Array(await crypto.subtle.sign('Ed25519', host.privateKey, Uint8Array.from(msg).buffer))) }
+  return { payload, signature: bytesToHex(new Uint8Array(await signMLDSA65(host.privateKey, new Uint8Array(Uint8Array.from(msg).buffer)))) }
 }
 
 type Policy = Record<string, JsonValue>
@@ -268,7 +270,7 @@ describe('chronolog/admission attestation-backed admission', () => {
     // A later role change and a wrap-key rotation keep the recorded attestation.
     expect((await run(admin, adm({ action: 'setMember', member: member(owner, { administrator: true, publisher: false }) }))).outcome).toBe('accepted')
     expect(rec(owner)?.attested).toMatchObject({ accountId: 'acct-owner', subject: 'device' })
-    expect((await run(owner, adm({ action: 'rotateWrapKey', wrapKey: hex(5) }))).outcome).toBe('accepted')
+    expect((await run(owner, adm({ action: 'rotateWrapKey', wrapKey: '05'.repeat(1216) }))).outcome).toBe('accepted')
     expect(rec(owner)?.attested).toMatchObject({ accountId: 'acct-owner', subject: 'device' })
     expect(host.pk).toBeTruthy()
   })

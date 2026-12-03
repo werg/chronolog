@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
-  generateEd25519KeyPair,
+  generateSigningKeyPair,
   operationIdDigest,
   type JsonValue,
   type LogGenesis,
@@ -22,7 +22,7 @@ import { seedStandardModules, STD_ADMISSION_SOURCE } from './std-modules.js'
 
 interface Party { readonly pk: string; readonly bytes: Uint8Array }
 async function party(): Promise<Party> {
-  const sig = await generateEd25519KeyPair()
+  const sig = await generateSigningKeyPair()
   return { pk: bytesToHex(sig.publicKeyBytes), bytes: sig.publicKeyBytes }
 }
 

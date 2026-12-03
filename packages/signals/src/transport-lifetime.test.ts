@@ -1,10 +1,10 @@
-import { assertCanonicalCbor, encodeCanonicalCbor, generateEd25519KeyPair } from '@chronolog/protocol'
+import { assertCanonicalCbor, encodeCanonicalCbor, generateSigningKeyPair } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
 
 import { SignalChannel, type SignalTransport } from './index.js'
 
 async function fixture() {
-  const identity = await generateEd25519KeyPair(), receiverIdentity = await generateEd25519KeyPair()
+  const identity = await generateSigningKeyPair(), receiverIdentity = await generateSigningKeyPair()
   const scope = 'standalone-room'
   let now = 100, active = true
   const frames: Uint8Array[] = []
@@ -370,7 +370,7 @@ describe('authorized ephemeral peer signals', () => {
   })
 
   it('relays original authenticated frames across live routes without replay loops', async () => {
-    const identity = await generateEd25519KeyPair(), middleIdentity = await generateEd25519KeyPair(), rightIdentity = await generateEd25519KeyPair()
+    const identity = await generateSigningKeyPair(), middleIdentity = await generateSigningKeyPair(), rightIdentity = await generateSigningKeyPair()
     const options = { scope: 'standalone-mesh', authorize: () => true }
     const left = new SignalChannel({ ...options, identity })
     const middle = new SignalChannel({ ...options, identity: middleIdentity, relay: true })

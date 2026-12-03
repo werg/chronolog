@@ -6,13 +6,13 @@ import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import fc from 'fast-check'
 import { bytesToHex } from '@chronolog/canonical'
-import { encodeLogGenesis, generateEd25519KeyPair, genesisLogId, operationIdDigest, signOperationCore, type OperationCore, type SignedOperation } from '@chronolog/protocol'
+import { encodeLogGenesis, generateSigningKeyPair, genesisLogId, operationIdDigest, signOperationCore, type OperationCore, type SignedOperation } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createDeviceRegistryGenesis } from '../../materializer/src/std/device-registry.js'
 import { createReplayCheckpoint } from '../../materializer/src/replay-derivation.js'
 
 const native = fileURLToPath(new URL('../../../proofs/device-registry/target/debug/replay', import.meta.url))
-const administrator = await generateEd25519KeyPair(), outsider = await generateEd25519KeyPair()
+const administrator = await generateSigningKeyPair(), outsider = await generateSigningKeyPair()
 const dir = await mkdtemp(join(tmpdir(), 'chronolog-proof-replay-'))
 const witnessPath = join(dir, 'witness.json')
 try {
@@ -20,19 +20,19 @@ try {
   const check = async (actions: (typeof action)[], expectedValidity?: boolean) => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const genesis = await createDeviceRegistryGenesis({ cas, administrator: bytesToHex(administrator.publicKeyBytes), salt: new Uint8Array(16).fill(83) })
-    const key = (n: number) => n.toString(16).padStart(2, '0').repeat(32)
+    const key = (n: number, bytes = 32) => n.toString(16).padStart(2, '0').repeat(bytes)
     const signed = new Map<string, SignedOperation>()
     const inputs = await Promise.all(actions.map(async (action, i) => {
       const author = action.unauthorized ? outsider : administrator
       const core: OperationCore = { version: 1, logId: genesisLogId(genesis), author: author.publicKeyBytes,
         operationId: `handle-${action.handle}`, authorTimestampMs: BigInt(action.time), nonce: new Uint8Array(16).fill(i), visibility: 'public',
-        updates: [{ topic: 'devices', input: { action: action.remove ? 'remove' : 'add', target: key(action.target), publicKey: key(action.device), ...(action.remove ? {} : { wrapKey: key(action.wrap) }) } }] }
+        updates: [{ topic: 'devices', input: { action: action.remove ? 'remove' : 'add', target: key(action.target), publicKey: key(action.device, 1952), ...(action.remove ? {} : { wrapKey: key(action.wrap, 1216) }) } }] }
       const opId = operationIdDigest(core)
       signed.set(bytesToHex(opId), await signOperationCore(core, author.privateKey))
       return { core, opId }
     }))
     const expected = await createReplayCheckpoint({ genesis, cas, inputs, signedOperation: async id => signed.get(id) ?? null })
-    const target = key(1), publicKey = key(1), wrapKey = key(19)
+    const target = key(1), publicKey = key(1, 1952), wrapKey = key(19, 1216)
     const witness = { genesis: [...encodeLogGenesis(genesis)], operations: [...signed.values()].reverse().map(s => ({ core: [...s.coreBytes], signature: [...s.signature] })), target, publicKey, wrapKey }
     await writeFile(witnessPath, JSON.stringify(witness), { mode: 0o600 })
     if (actions.some(a => a.unauthorized)) {

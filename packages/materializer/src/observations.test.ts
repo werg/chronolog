@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST, generateEd25519KeyPair, genesisLogId, operationIdDigest, signOperationCore, type LogGenesis, type OperationCore, type SignedOperation } from '@chronolog/protocol'
+import { DEFAULT_RUNTIME_MANIFEST, generateSigningKeyPair, genesisLogId, operationIdDigest, signOperationCore, type LogGenesis, type OperationCore, type SignedOperation } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createReplayCheckpoint } from './replay-derivation.js'
 import { createObservationCertificate, ObservationEvidence, projectObservation, verifyObservationCertificate, type ObservationProjection } from './observations.js'
@@ -20,7 +20,7 @@ async function fixture() {
       registry: { active: true, unrelated: 'not the projection' },
     },
   }
-  const key = await generateEd25519KeyPair()
+  const key = await generateSigningKeyPair()
   const signed = new Map<string, SignedOperation>()
   const projection: ObservationProjection = { kind: 'json-path', topic: 'registry', path: ['active'] }
   async function op(time: number, active: boolean): Promise<KernelOperationInput> {
@@ -96,7 +96,7 @@ describe('maintained observation context', () => {
       limits: { maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 500000, maxTopicStateBytes: 262144, maxUpdatesPerOp: 32 },
       initialTopics: { $reducers: { runtime: {...DEFAULT_RUNTIME_MANIFEST}, imports: {app:casRef(module)}, topics: {app:{module:'app'}} }, app: null },
     }
-    const key = await generateEd25519KeyPair()
+    const key = await generateSigningKeyPair()
     const core: OperationCore = {version:1,logId:genesisLogId(genesis),author:key.publicKeyBytes,operationId:'dependent',authorTimestampMs:3n,nonce:new Uint8Array(16),visibility:'public',updates:[{topic:'app',input:'retained only while condition holds'}]}
     const input = {core,opId:operationIdDigest(core)}
     const initial = new TopicKernel({...options,genesis,observationContext:before})

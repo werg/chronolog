@@ -1,11 +1,12 @@
+import { signMLDSA65 } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { canonicalJson, generateEd25519KeyPair, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, generateSigningKeyPair, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CRYPTO_BUILTIN_ID, QuickJsSandbox } from '../quickjs-sandbox.js'
 import { seedStandardModules } from '../std-modules.js'
 
-const LOG = '1'.repeat(64), SOURCE = '2'.repeat(64), OWNER = '3'.repeat(64), MEMBER = '4'.repeat(64)
+const LOG = '1'.repeat(64), SOURCE = '2'.repeat(64), OWNER = '3'.repeat(3904), MEMBER = '4'.repeat(3904)
 const ROOT = '5'.repeat(64), EXECUTION = `cas:sha256-${'6'.repeat(64)}`
 
 async function harness() {
@@ -29,9 +30,9 @@ async function harness() {
 
 describe('mounted state v2', () => {
   it('binds source scope and execution roots in the signed snapshot', async () => {
-    const keys = await generateEd25519KeyPair(), signer = bytesToHex(keys.publicKeyBytes)
+    const keys = await generateSigningKeyPair(), signer = bytesToHex(keys.publicKeyBytes)
     const snapshot = { logId: SOURCE, privateLog: false, stateRoot: ROOT, topics: { notes: { text: 'public' } }, executionState: { public: EXECUTION } }
-    const signature = bytesToHex(new Uint8Array(await crypto.subtle.sign('Ed25519', keys.privateKey, Uint8Array.from(utf8(`chronolog/mount/v2:${canonicalJson(snapshot)}`)).buffer)))
+    const signature = bytesToHex(new Uint8Array(await signMLDSA65(keys.privateKey, new Uint8Array(Uint8Array.from(utf8(`chronolog/mount/v2:${canonicalJson(snapshot)}`)).buffer))))
     const invoke = await harness()
     const configured = await invoke({}, { action: 'configure', name: 'source', logId: SOURCE, trustedSigners: [signer] })
     const payload = { action: 'update', name: 'source', ...snapshot, signer, signature }

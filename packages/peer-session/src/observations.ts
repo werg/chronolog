@@ -3,7 +3,7 @@ import { bytesToHex } from '@chronolog/canonical'
 import { decodeSignedOperation, verifySignedOperation, type JsonValue, type LogGenesis, type SignedOperation } from '@chronolog/protocol'
 import { decodeCasNode, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import {
-  reconcileReplayObservations, verifyPublicObservation, observationEvidenceRefs, observationContextKey, VerifiedObservationContext, normalizeObservationDisclosure, observationDisclosureId, observationId, putObservationDisclosure, createObservationCertificate, createReplayCheckpoint, normalizeObservationCertificate,
+  reconcileReplayObservations, resolveObservationCoverage, joinObservationCoverage, verifyPublicObservation, observationEvidenceRefs, observationContextKey, VerifiedObservationContext, normalizeObservationDisclosure, observationDisclosureId, observationId, putObservationDisclosure, createObservationCertificate, createReplayCheckpoint, normalizeObservationCertificate,
   putObservationCertificate,
   type ObservationCertificate, type ObservationDisclosure, type ObservationProjection, type QuickJsSandboxOptions, type VerifiedObservation,
 } from '@chronolog/materializer'
@@ -66,7 +66,7 @@ export class SessionObservations {
   }
 
   /** A source-controlled grant is specific to one target, key set and permanent generation. */
-  async authorizeDevice(input:{readonly target:string;readonly publicKey:string;readonly wrapKey:string;readonly pqWrapKey?:string;readonly generation?:string}) {
+  async authorizeDevice(input:{readonly target:string;readonly publicKey:string;readonly wrapKey:string;readonly generation?:string}) {
     await this.options.flush()
     const generation=input.generation ?? bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
     const reducers=this.options.session.topic('$reducers') as {topics?:Record<string,{module?:string}>} | null
@@ -74,7 +74,7 @@ export class SessionObservations {
       const op=await this.options.session.updateReducers({topics:{$devices:{module:'chronolog/device-grants'}}})
       if ((await op.materialized()).outcome!=='accepted') throw new Error('DEVICE_GRANTS_BINDING_REJECTED')
     } else if (reducers.topics.$devices.module!=='chronolog/device-grants') throw new Error('DEVICE_GRANTS_BINDING_CONFLICT')
-    const issued=await this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$devices',input:{target:input.target,publicKey:input.publicKey,wrapKey:input.wrapKey,...(input.pqWrapKey ? {pqWrapKey:input.pqWrapKey} : {}),generation,action:'issue'}}]})
+    const issued=await this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$devices',input:{target:input.target,publicKey:input.publicKey,wrapKey:input.wrapKey,generation,action:'issue'}}]})
     if ((await issued.materialized()).outcome!=='accepted') throw new Error('DEVICE_GRANT_REJECTED')
     const defined=await this.defineExport({name:'grant-'+generation,projection:{kind:'query',topic:'$devices',input:{generation}},recipients:[input.target],disclosure:'full-replay'})
     if ((await defined.materialized()).outcome!=='accepted') throw new Error('DEVICE_GRANT_DISCLOSURE_REJECTED')
@@ -85,12 +85,12 @@ export class SessionObservations {
     return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$devices',input:{action:'revoke',generation}}]})
   }
 
-  async admitDevice(input:{readonly packet:ObservationPacket;readonly source:string;readonly generation:string;readonly publicKey:string;readonly wrapKey:string;readonly pqWrapKey?:string}) {
+  async admitDevice(input:{readonly packet:ObservationPacket;readonly source:string;readonly generation:string;readonly publicKey:string;readonly wrapKey:string}) {
     await this.receive(input.packet)
     const state=this.options.session.topic('$admission') as {admission?:{observationSources?:Record<string,{reader?:boolean;writer?:boolean;administrator?:boolean;publisher?:boolean;scopes?:string[]}>}} | null
     const grant=state?.admission?.observationSources?.[input.source]
     if (!grant) throw new Error('OBSERVATION_SOURCE_NOT_CONFIGURED')
-    return this.options.session.admitMember({...grant,publicKey:input.publicKey,wrapKey:input.wrapKey,...(input.pqWrapKey ? {pqWrapKey:input.pqWrapKey} : {}),observed:{source:input.source,generation:input.generation}})
+    return this.options.session.admitMember({...grant,publicKey:input.publicKey,wrapKey:input.wrapKey,observed:{source:input.source,generation:input.generation}})
   }
 
   async export(projection: ObservationProjection): Promise<ObservationPacket> {
@@ -224,7 +224,14 @@ export class SessionObservations {
     let reconciled=0,pending=0
     for (const group of groups.values()) {
       let certificate
-      try {certificate=await reconcileReplayObservations(group.certificates,{fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,cas:this.options.cas,sandboxOptions:this.options.sandboxOptions(),support:[...groups.values()].flatMap(g=>g.certificates).filter(c=>c.source===group.certificates[0]!.source)})}
+      try {
+        const support=[...groups.values()].flatMap(g=>g.certificates).filter(c=>c.source===group.certificates[0]!.source)
+        // Every input above was strictly verified in this call. A settled projection
+        // needs no new union proof; avoid replaying the source again for each such
+        // projection. New coverage from any projection still forces reconciliation.
+        if (resolveObservationCoverage(group.certificates,joinObservationCoverage(support.map(c=>c.coverage))).status !== 'reconciling') continue
+        certificate=await reconcileReplayObservations(group.certificates,{fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,cas:this.options.cas,sandboxOptions:this.options.sandboxOptions(),support})
+      }
       catch {pending++;continue}
       if (certificate === null) continue
       const out:string[]=[]
@@ -238,6 +245,9 @@ export class SessionObservations {
         evidence:out.map(ref=>({kind:'observation',payload:{logId:this.options.logId,certificate:ref},data:null}))})
       reconciled++
     }
+    // Another receive or reconciliation can persist sufficient evidence while its
+    // target materialization is still pending, even when no new union is needed here.
+    await this.options.flush()
     return {reconciled,pending}
   }
 

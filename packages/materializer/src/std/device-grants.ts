@@ -1,6 +1,8 @@
 /** Target-scoped grants with permanent tombstones. Governance is the source log's admission. */
 export const STD_DEVICE_GRANTS_SOURCE = `
 const HEX = /^[0-9a-f]{64}$/;
+const SIGNING_KEY = /^[0-9a-f]{3904}$/;
+const WRAP_KEY = /^[0-9a-f]{2432}$/;
 const ID = /^[0-9a-f]{32}$/;
 const own = (o,k) => Object.prototype.hasOwnProperty.call(o,k);
 export default {
@@ -11,10 +13,10 @@ export default {
     if (!i || !ID.test(i.generation || '')) return {ok:false,code:'grant_generation_invalid'};
     if (i.action==='issue') {
       if (own(cur.grants,i.generation) || own(cur.retired,i.generation)) return {ok:false,code:'grant_generation_used'};
-      if (![i.target,i.publicKey,i.wrapKey].every(x=>typeof x==='string' && HEX.test(x)) ||
-          (i.pqWrapKey!==undefined && (typeof i.pqWrapKey!=='string' || !/^[0-9a-f]{2432}$/.test(i.pqWrapKey)))) return {ok:false,code:'grant_keys_invalid'};
+      if (typeof i.target!=='string' || !HEX.test(i.target) || typeof i.publicKey!=='string' || !SIGNING_KEY.test(i.publicKey) ||
+          typeof i.wrapKey!=='string' || !WRAP_KEY.test(i.wrapKey) || Object.keys(i).length!==5) return {ok:false,code:'grant_keys_invalid'};
       if (Object.keys(cur.grants).length>=1024) return {ok:false,code:'grant_limit'};
-      const grant={target:i.target,publicKey:i.publicKey,wrapKey:i.wrapKey,generation:i.generation,...(i.pqWrapKey===undefined?{}:{pqWrapKey:i.pqWrapKey})};
+      const grant={target:i.target,publicKey:i.publicKey,wrapKey:i.wrapKey,generation:i.generation};
       const controller=ctx.query('$admission',{kind:'members',publicKeys:[tx.author]})[tx.author];
       if (!controller?.reader || !controller.member) return {ok:false,code:'controller_required'};
       return {ok:true,state:{...cur,grants:{...cur.grants,[i.generation]:grant},controllers:{...cur.controllers,[i.generation]:{publicKey:tx.author,membershipId:controller.member.membershipId || 'genesis'}}}};

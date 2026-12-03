@@ -467,7 +467,7 @@ describe('Layer 3 — Upgrade Primitives & Recent Invariant Properties (fast-che
           const twoLevel: Record<string, Record<string, Record<string, number>>> = {}
           for (let i = 0; i < bucketCount; i++) {
             const b = ((i * 7 + seed) % 256).toString(16).padStart(2, '0')
-            const pk = `${b}${i.toString(16).padStart(62, '0')}`
+            const pk = `${b}${i.toString(16).padStart(3902, '0')}`
             const val = i + 1
             flat[pk] = val
             const d0 = pk[0]!
@@ -524,7 +524,7 @@ describe('Layer 3 — Upgrade Primitives & Recent Invariant Properties (fast-che
               logId: '00'.repeat(32),
               opId: '11'.repeat(32),
               operationId: 'op-1',
-              author: '22'.repeat(32),
+              author: '22'.repeat(1952),
               authorTimestampMs: 1,
               visibility: 'public',
             },
@@ -550,8 +550,8 @@ describe('Layer 3 — Upgrade Primitives & Recent Invariant Properties (fast-che
   })
 
   it('evaluateBranchRead and resolveBranchForPrincipal fail closed for unauthorized principals (commit 16a424b)', () => {
-    const pkAllowed = 'aa'.repeat(32)
-    const pkStranger = 'bb'.repeat(32)
+    const pkAllowed = 'aa'.repeat(1952)
+    const pkStranger = 'bb'.repeat(1952)
     const members: readonly BranchAdmissionMemberLike[] = [
       {
         publicKey: pkAllowed,

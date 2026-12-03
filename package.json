@@ -20,7 +20,6 @@
     "test:coverage": "vitest run --coverage",
     "test:fuzz": "vitest run packages/canonical/src/cbor.fuzz.test.ts",
     "test:quickjs-stack": "node tools/test-quickjs-stack.mjs",
-    "test:ed25519-differential": "node tools/test-ed25519-differential.mjs",
     "test:verify-determinism": "node tools/test-verify-determinism.mjs",
     "verify:crypto": "node tools/verify-crypto.mjs",
     "verify:lean": "lean specs/lean/ChronologCore.lean",
@@ -32,7 +31,9 @@
     "test:session-webrtc": "tsx tools/test-peer-session-webrtc.ts",
     "package:authority": "node tools/package-authority.mjs",
     "package:pack": "node tools/package-pack.mjs",
-    "bench": "tsx bench/sync.bench.ts"
+    "bench": "tsx bench/sync.bench.ts",
+    "test:mldsa65-differential": "vitest run packages/protocol/src/mldsa65-differential.test.ts",
+    "test:pq-platforms": "node tools/test-post-quantum-platforms.mjs"
   },
   "devDependencies": {
     "@chronolog/authority": "workspace:*",

@@ -27,7 +27,7 @@ Builds and replay checkpoints share `ComputationResult` (`{ drvRef, outputRef, r
 
 - `group` is the opaque 32-byte key-group id (omitted for the log's `default` group, `DEFAULT_KEY_GROUP`). It is bound into the AEAD associated data (`envelopeAad`, `chronolog/envelope-aad/v2`), so an envelope cannot be moved to another group. `isKeyGroupId` validates ids.
 - `nonce` is the 24-byte HKDF salt of the single AEAD suite (`ENVELOPE_NONCE_BYTES`).
-- `author` may be `ANONYMOUS_AUTHOR`; the envelope then carries a 64-byte `mailboxTag`, an Ed25519 signature over `envelopeMailboxSigningBytes` by the epoch's mailbox key, which a blind host checks against the published `mailboxVerifyKey`.
+- `author` may be `ANONYMOUS_AUTHOR`; the envelope then carries a 3309-byte `mailboxTag`, an ML-DSA-65 signature over `envelopeMailboxSigningBytes` by the epoch's mailbox key, which a blind host checks against the published `mailboxVerifyKey`.
 
 `encodeEncryptedEnvelope`, `decodeEncryptedEnvelope`, `encryptedEnvelopeDigest` (the fact id of an envelope).
 
@@ -39,6 +39,6 @@ The signed operation's `encryptionContext` records its original group and author
 
 ## Primitives
 
-- **Ed25519:** one rule everywhere (operations, attestations, signals, reducers; CRDT contract "Signatures"): `ed25519Precheck` (`S < L`, canonical `A`/`R`, no small-order `A`/`R`) then cofactorless `[S]B = R + [k]A`. `verifyEd25519` (async) uses WebCrypto Ed25519 when the platform has it (`hasPlatformEd25519`), `verifyEd25519Sync` reads remembered results and computes misses in pure JS, `prewarmEd25519(items)` pre-verifies a batch, `clearEd25519Memo()` resets the memo. `verifyEd25519`, `signDomain`, `verifyDomain`, `generateEd25519KeyPair`, `importEd25519PublicKey`, `importEd25519PrivateKey`, `exportEd25519PrivateKey`.
+- **ML-DSA-65:** one FIPS 204 external verification rule everywhere (`verifyMLDSA65Sync`, `verifyMLDSA65`), with exact 1952-byte public keys, 3309-byte signatures and the fixed `SIGNING_CONTEXT`. `signMLDSA65` and `signDomain` use hedged randomness. `generateSigningKeyPair`, `importSigningPrivateKey` and `exportSigningPrivateKey` use compact 32-byte private seeds. `prewarmMLDSA65` and `clearMLDSA65Memo` manage a bounded verification cache; no classical fallback exists.
 - **Canonical JSON in CBOR:** `canonicalJson`, `normalizeJsonValue`, `jsonToCbor`, `cborToJson`, `encodeCanonicalJsonCbor`, `decodeCanonicalJsonCbor`, `canonicalEventPayload`.
 - **Bytes, CBOR, schema and errors:** re-exports from `@chronolog/canonical` plus `ProtocolError` / `protocolInvariant`.

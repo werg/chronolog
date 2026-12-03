@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
-  DEFAULT_RUNTIME_MANIFEST, effectiveGenesisHash, generateEd25519KeyPair, genesisLogId,
+  DEFAULT_RUNTIME_MANIFEST, effectiveGenesisHash, generateSigningKeyPair, genesisLogId,
   operationIdDigest, signBranchOrigin, signOperationCore,
   type ComputationResult, type LogGenesis, type OperationCore, type SignedOperation,
 } from '@chronolog/protocol'
@@ -22,7 +22,7 @@ async function fixture() {
       counter: 0,
     },
   }
-  const key = await generateEd25519KeyPair()
+  const key = await generateSigningKeyPair()
   const signed = new Map<string, SignedOperation>()
   async function op(time: number, origin = genesis): Promise<KernelOperationInput> {
     const core: OperationCore = {

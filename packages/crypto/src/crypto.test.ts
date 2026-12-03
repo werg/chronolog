@@ -1,26 +1,24 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { p256 } from '@noble/curves/nist.js'
 import { ml_kem768_x25519 } from '@noble/post-quantum/hybrid.js'
-import { bytesToHex, utf8 } from '@chronolog/protocol'
+import { bytesToHex, hexToBytes, utf8, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES } from '@chronolog/protocol'
 import {
   decryptEpochPayload,
   deriveEpochMailboxKeyPair,
-  ed25519PublicKeyFromSeedSync,
+  mldsa65PublicKeyFromSeedSync,
   hpkeBaseKeySchedule,
   encryptEpochPayload,
-  exportX25519PrivateKey,
-  generateX25519KeyPair,
   generateXWingKeyPair,
   hmacSha256Sync,
   hpkeOpenBase,
   hpkeSealBase,
   hpkeSendExportBase,
   hpkeReceiveExportBase,
-  importX25519PrivateKey,
   padPlaintext,
-  signEd25519Sync,
+  signMLDSA65Sync,
   unpadPlaintext,
-  verifyEd25519Sync,
+  verifyMLDSA65Sync,
   verifyP256Sync,
   xwingOpenBase,
   xwingPublicKeyFromSeed,
@@ -28,13 +26,27 @@ import {
 } from './index.js'
 
 const bytes = (value: number, length = 32) => new Uint8Array(length).fill(value)
-const hex = (value: string) => Uint8Array.from(Buffer.from(value, 'hex'))
+
+interface XWingVector { readonly seed: string; readonly sk: string; readonly pk: string; readonly eseed: string; readonly ct: string; readonly ss: string }
+const xwingVectors = JSON.parse(readFileSync(new URL('../../../test/fixtures/xwing/test-vectors.json', import.meta.url), 'utf8')) as readonly XWingVector[]
+
+describe('published X-Wing known-answer vectors (draft-connolly-cfrg-xwing-kem-11 Appendix C)', () => {
+  it.each(xwingVectors.map((vector, index) => ({ index, vector })))('matches independent reference vector $index', ({ vector }) => {
+    const pair = generateXWingKeyPair(hexToBytes(vector.seed))
+    expect(bytesToHex(pair.secretKey)).toBe(vector.sk)
+    expect(bytesToHex(pair.publicKey)).toBe(vector.pk)
+    const encapsulated = ml_kem768_x25519.encapsulate(pair.publicKey, hexToBytes(vector.eseed))
+    expect(bytesToHex(encapsulated.cipherText)).toBe(vector.ct)
+    expect(bytesToHex(encapsulated.sharedSecret)).toBe(vector.ss)
+    expect(bytesToHex(ml_kem768_x25519.decapsulate(hexToBytes(vector.ct), pair.secretKey))).toBe(vector.ss)
+  })
+})
 
 describe('RFC 9180 base-mode adapter', () => {
   it('imports pooled Buffer keys and opens only the supplied Buffer payload/AAD ranges', async () => {
-    const recipient = await generateX25519KeyPair()
-    const privateKey = await importX25519PrivateKey(Buffer.from(await exportX25519PrivateKey(recipient.privateKey)))
-    const publicKey = Buffer.from(recipient.publicKeyBytes)
+    const recipient = generateXWingKeyPair()
+    const privateKey = Buffer.from(recipient.secretKey)
+    const publicKey = Buffer.from(recipient.publicKey)
     const backing = Buffer.allocUnsafe(96).fill(0xa5)
     const plaintext = backing.subarray(20, 31)
     plaintext.set(utf8('private row'))
@@ -49,68 +61,37 @@ describe('RFC 9180 base-mode adapter', () => {
     expect(Uint8Array.from(plaintext)).toEqual(expected)
   })
 
-  it('opens the published CFRG X25519/HKDF-SHA256/AES-256-GCM vector', async () => {
-    const privateKey = await importX25519PrivateKey(hex(
-      '302e020100300506032b656e04220420' +
-      '497b4502664cfea5d5af0b39934dac72242a74f8480451e1aee7d6a53320333d',
-    ))
-    const plaintext = await hpkeOpenBase(
-      privateKey,
-      hex('430f4b9859665145a6b1ba274024487bd66f03a2dd577d7753c68d7d7d00c00c'),
-      hex('6c93e09869df3402d7bf231bf540fadd35cd56be14f97178f0954db94b7fc256'),
-      hex('e5d84cd531cfb583096e7cfa9641bd3079cf3a91cda813c52deb5f512be9931980a41de125a925cdad859d5b7a'),
-      hex('4f6465206f6e2061204772656369616e2055726e'),
-      hex('436f756e742d30'),
-    )
-    expect(plaintext).toEqual(hex('4265617574792069732074727574682c20747275746820626561757479'))
-  })
-
-  it('matches all published CFRG AES-256-GCM exported-secret vectors', async () => {
-    const privateKey = await importX25519PrivateKey(hex('302e020100300506032b656e04220420' +
-      '497b4502664cfea5d5af0b39934dac72242a74f8480451e1aee7d6a53320333d'))
-    for (const [context, expected] of [
-      ['', 'ded6cffafaea6b812cbf3e241e88332adbc077aca81512914213810ee291770a'],
-      ['00', '04d3cb6cc116b28ffd22ad5bc276c60d31fec71ceb87ae24db811c64b7507339'],
-      ['54657374436f6e74657874', '7c5ded445732c14fe09727d29b4251c0fd38455fe8440571e687f0886aac94d2'],
-    ]) {
-      expect(await hpkeReceiveExportBase(privateKey,
-        hex('430f4b9859665145a6b1ba274024487bd66f03a2dd577d7753c68d7d7d00c00c'),
-        hex('6c93e09869df3402d7bf231bf540fadd35cd56be14f97178f0954db94b7fc256'),
-        hex('4f6465206f6e2061204772656369616e2055726e'), hex(context!), 32)).toEqual(hex(expected!))
-    }
-  })
-
   it('exports matching application secrets bound to context, recipient and fresh encapsulation', async () => {
-    const recipient = await generateX25519KeyPair(false), other = await generateX25519KeyPair(false)
+    const recipient = generateXWingKeyPair(), other = generateXWingKeyPair()
     const info = utf8('signed peer transcript'), label = utf8('independent reliable/live keys')
-    const sent = await hpkeSendExportBase(recipient.publicKeyBytes, info, label, 88)
+    const sent = await hpkeSendExportBase(recipient.publicKey, info, label, 88)
     const receive = (context = label, transcript = info, key = recipient) => hpkeReceiveExportBase(
-      key.privateKey, key.publicKeyBytes, sent.encapsulatedKey, transcript, context, 88)
+      key.secretKey, key.publicKey, sent.encapsulatedKey, transcript, context, 88)
     expect(await receive()).toEqual(sent.exportedSecret)
     expect(await receive(utf8('another purpose'))).not.toEqual(sent.exportedSecret)
     expect(await receive(label, utf8('another connection'))).not.toEqual(sent.exportedSecret)
     expect(await receive(label, info, other)).not.toEqual(sent.exportedSecret)
-    expect((await hpkeSendExportBase(recipient.publicKeyBytes, info, label, 88)).exportedSecret).not.toEqual(sent.exportedSecret)
-    await expect(hpkeSendExportBase(recipient.publicKeyBytes, info, label, 8161)).rejects.toThrow('HKDF output is too long')
-    await expect(hpkeReceiveExportBase(recipient.privateKey, recipient.publicKeyBytes, new Uint8Array(32), info, label, 88)).rejects.toThrow('X25519')
+    expect((await hpkeSendExportBase(recipient.publicKey, info, label, 88)).exportedSecret).not.toEqual(sent.exportedSecret)
+    await expect(hpkeSendExportBase(recipient.publicKey, info, label, 8161)).rejects.toThrow('HKDF output is too long')
+    await expect(hpkeReceiveExportBase(recipient.secretKey, recipient.publicKey, new Uint8Array(32), info, label, 88)).rejects.toThrow('X-Wing')
   })
 
-  it('seals to an X25519 recipient and authenticates info and AAD', async () => {
-    const recipient = await generateX25519KeyPair()
+  it('seals to an X-Wing recipient and authenticates info and AAD', async () => {
+    const recipient = generateXWingKeyPair()
     const info = utf8('chronolog epoch context')
     const aad = utf8('group/epoch/recipient')
     const plaintext = bytes(7)
-    const sealed = await hpkeSealBase(recipient.publicKeyBytes, plaintext, info, aad)
-    expect(sealed.encapsulatedKey).toHaveLength(32)
-    expect(await hpkeOpenBase(recipient.privateKey, recipient.publicKeyBytes, sealed.encapsulatedKey, sealed.ciphertext, info, aad)).toEqual(plaintext)
-    await expect(hpkeOpenBase(recipient.privateKey, recipient.publicKeyBytes, sealed.encapsulatedKey, sealed.ciphertext, info, utf8('wrong'))).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' })
+    const sealed = await hpkeSealBase(recipient.publicKey, plaintext, info, aad)
+    expect(sealed.encapsulatedKey).toHaveLength(1120)
+    expect(await hpkeOpenBase(recipient.secretKey, recipient.publicKey, sealed.encapsulatedKey, sealed.ciphertext, info, aad)).toEqual(plaintext)
+    await expect(hpkeOpenBase(recipient.secretKey, recipient.publicKey, sealed.encapsulatedKey, sealed.ciphertext, info, utf8('wrong'))).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' })
   })
 
   it('does not open to another recipient', async () => {
-    const recipient = await generateX25519KeyPair()
-    const other = await generateX25519KeyPair()
-    const sealed = await hpkeSealBase(recipient.publicKeyBytes, bytes(1), new Uint8Array(), new Uint8Array())
-    await expect(hpkeOpenBase(other.privateKey, other.publicKeyBytes, sealed.encapsulatedKey, sealed.ciphertext, new Uint8Array(), new Uint8Array())).rejects.toBeDefined()
+    const recipient = generateXWingKeyPair()
+    const other = generateXWingKeyPair()
+    const sealed = await hpkeSealBase(recipient.publicKey, bytes(1), new Uint8Array(), new Uint8Array())
+    await expect(hpkeOpenBase(other.secretKey, other.publicKey, sealed.encapsulatedKey, sealed.ciphertext, new Uint8Array(), new Uint8Array())).rejects.toBeDefined()
   })
 })
 
@@ -234,36 +215,24 @@ describe('hybrid post-quantum X-Wing HPKE, P-256, HMAC, and mailbox derivation',
 
     const epochKey = bytes(0x77, 32)
     const mb = deriveEpochMailboxKeyPair(epochKey)
-    expect(mb.publicKey).toHaveLength(32)
-    const tag = signEd25519Sync(mb.seed, utf8('envelope-header'))
-    expect(verifyEd25519Sync(mb.publicKey, utf8('envelope-header'), tag)).toBe(true)
-    expect(verifyEd25519Sync(mb.publicKey, utf8('other'), tag)).toBe(false)
+    expect(mb.publicKey).toHaveLength(MLDSA65_PUBLIC_KEY_BYTES)
+    const tag = signMLDSA65Sync(mb.seed, utf8('envelope-header'))
+    expect(verifyMLDSA65Sync(mb.publicKey, utf8('envelope-header'), tag)).toBe(true)
+    expect(verifyMLDSA65Sync(mb.publicKey, utf8('other'), tag)).toBe(false)
   })
 
-  it('verifies Ed25519 under one strict rule set (non-canonical S and small-order keys rejected)', () => {
-    const seed = bytes(0x42, 32)
-    const pub = ed25519PublicKeyFromSeedSync(seed)
-    const msg = utf8('strict-ed25519')
-    const sig = signEd25519Sync(seed, msg)
-    expect(verifyEd25519Sync(pub, msg, sig)).toBe(true)
-
-    // S + L (non-canonical scalar) must be rejected.
-    const L = (1n << 252n) + 27742317777372353535851937790883648493n
-    let s = 0n
-    for (let i = 63; i >= 32; i--) s = (s << 8n) | BigInt(sig[i]!)
-    const sPlusL = s + L
-    if (sPlusL < (1n << 256n)) {
-      const malleated = sig.slice()
-      let v = sPlusL
-      for (let i = 32; i < 64; i++) { malleated[i] = Number(v & 0xffn); v >>= 8n }
-      expect(verifyEd25519Sync(pub, msg, malleated)).toBe(false)
-    }
-
-    // Small-order public key (identity point) with identity R and S = 0 verifies under ZIP-215 but not here.
-    const identity = new Uint8Array(32)
-    identity[0] = 1
-    const forged = new Uint8Array(64)
-    forged[0] = 1
-    expect(verifyEd25519Sync(identity, msg, forged)).toBe(false)
+  it('uses ML-DSA-65 mailbox signatures and rejects mutation, truncation and classical sizes', () => {
+    const seed = bytes(0x42)
+    const pub = mldsa65PublicKeyFromSeedSync(seed)
+    const msg = utf8('mailbox-authentication')
+    const sig = signMLDSA65Sync(seed, msg)
+    expect(pub).toHaveLength(MLDSA65_PUBLIC_KEY_BYTES)
+    expect(sig).toHaveLength(MLDSA65_SIGNATURE_BYTES)
+    expect(verifyMLDSA65Sync(pub, msg, sig)).toBe(true)
+    const damaged = sig.slice()
+    damaged[0]! ^= 1
+    expect(verifyMLDSA65Sync(pub, msg, damaged)).toBe(false)
+    expect(verifyMLDSA65Sync(pub, msg, sig.subarray(1))).toBe(false)
+    expect(verifyMLDSA65Sync(bytes(1, 32), msg, bytes(1, 64))).toBe(false)
   })
 })

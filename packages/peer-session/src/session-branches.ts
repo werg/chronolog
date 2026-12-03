@@ -174,7 +174,6 @@ export class SessionBranches {
       try {
         const creator = {
           publicKey: this.#d.device.identity.publicKey, wrapKey: this.#d.device.wrapKey.publicKey,
-          ...(this.#d.device.pqWrapKey === undefined ? {} : { pqWrapKey: this.#d.device.pqWrapKey.publicKey }),
           reader: true, writer: true, administrator: true, publisher: true,
         }
         const fresh = options.origin === undefined ? await createLogGenesis({ creator, privateLog: this.#d.genesis.privateLog, enableBranches: true }) : null

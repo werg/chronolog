@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex } from '@chronolog/canonical'
 import {
-  canonicalJson,
-  generateEd25519KeyPair,
+  canonicalJson as canonicalJsonProtocol,
+  generateSigningKeyPair,
   operationIdDigest,
   type JsonValue,
   type LogGenesis,
@@ -14,6 +14,9 @@ import { TopicKernel, type KernelOperationInput } from '../kernel.js'
 import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from '../quickjs-sandbox.js'
 import { admissionActorIsTimeIndependent, seedStandardModules } from '../std-modules.js'
 import { KEYED_MAP_JS } from './keyed-map.js'
+
+// These are topic states with hundreds of full public keys, not 16 KiB event payloads.
+const canonicalJson = (value: JsonValue) => canonicalJsonProtocol(value, { maxBytes: 4 * 1024 * 1024, maxNodes: 1_000_000, maxDepth: 64 })
 
 type Map_ = Record<string, unknown>
 interface Km {
@@ -45,7 +48,7 @@ function keyPool(rand: () => number, n: number): string[] {
   while (out.size < n) {
     const bucket = ['00', '0a', '7f', 'ff'][Math.floor(rand() * 4)]!
     let rest = ''
-    for (let i = 0; i < 62; i++) rest += Math.floor(rand() * 16).toString(16)
+    for (let i = 0; i < 3902; i++) rest += Math.floor(rand() * 16).toString(16)
     out.add(bucket + rest)
   }
   return [...out]
@@ -108,7 +111,7 @@ describe('bucketed keyed maps (std keyed-map)', () => {
       const rand = rng(1000 + seed)
       // Two keys per bucket prefix: the bucket count moves only when a bucket's first key comes or
       // its last key goes, so puts and deletes inside a bucket never change the level.
-      const key = (prefix: number) => { let rest = ''; for (let i = 0; i < 62; i++) rest += Math.floor(rand() * 16).toString(16); return prefix.toString(16).padStart(2, '0') + rest }
+      const key = (prefix: number) => { let rest = ''; for (let i = 0; i < 3902; i++) rest += Math.floor(rand() * 16).toString(16); return prefix.toString(16).padStart(2, '0') + rest }
       const pool = Array.from({ length: 256 }, (_, i) => [key(i), key(i)] as const)
       const ref = new Map<string, number>()
       // Start just below the threshold, built in one go.
@@ -140,7 +143,7 @@ describe('bucketed keyed maps (std keyed-map)', () => {
   })
 
   it('let the nested-query memo see an expiring member record in every form', () => {
-    const pk = 'ab'.repeat(32)
+    const pk = 'ab'.repeat(1952)
     const rec = { publicKey: pk, reader: true, expiresAtMs: 5 }
     for (const members of [{ [pk]: rec }, { ab: { [pk]: rec } }, { a: { b: { [pk]: rec } } }, [rec]]) {
       expect(admissionActorIsTimeIndependent({ members }, pk)).toBe(false)
@@ -173,7 +176,7 @@ describe('bucketed keyed maps (std keyed-map)', () => {
     const flat = Object.fromEntries(pool.map((pk, i) => [pk, i]))
     for (const [i, pk] of pool.entries()) expect(km.kmGet(flat, pk)).toBe(i)
     expect(km.kmKeys(flat)).toEqual([...pool].sort())
-    const extra = 'ab'.repeat(32)
+    const extra = 'ab'.repeat(1952)
     const next = km.kmPut(flat, extra, 'x')
     checkShape(next)
     expect(km.kmKeys(next)).toEqual([...pool, extra].sort())
@@ -186,12 +189,12 @@ describe('bucketed keyed maps (std keyed-map)', () => {
 
 interface Party { readonly pk: string; readonly bytes: Uint8Array }
 async function party(): Promise<Party> {
-  const sig = await generateEd25519KeyPair()
+  const sig = await generateSigningKeyPair()
   return { pk: bytesToHex(sig.publicKeyBytes), bytes: sig.publicKeyBytes }
 }
-const record = (p: Party, administrator = false): JsonValue => ({ publicKey: p.pk, wrapKey: '5a'.repeat(32), reader: true, writer: true, administrator, publisher: administrator })
+const record = (p: Party, administrator = false): JsonValue => ({ publicKey: p.pk, wrapKey: '5a'.repeat(1216), reader: true, writer: true, administrator, publisher: administrator })
 const hex = (byte: number, bytes = 32) => byte.toString(16).padStart(2, '0').repeat(bytes)
-const box = (byte: number) => ({ suite: 'hpke-x25519-aes256gcm', encapsulatedKey: hex(byte), ciphertext: hex(byte, 48) })
+const box = (byte: number) => ({ suite: 'hpke-xwing-aes256gcm', encapsulatedKey: hex(byte, 1120), ciphertext: hex(byte, 48) })
 
 async function log(admin: Party, initialMembers: JsonValue, keys: JsonValue = { groups: { default: { currentEpoch: -1, epochs: {} } } }) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -268,7 +271,7 @@ describe('chronolog/admission and chronolog/groups store bucketed maps', () => {
     const admin = await party(), bob = await party(), carol = await party(), dave = await party()
     const members = { [admin.pk]: record(admin, true), [bob.pk]: record(bob), [carol.pk]: record(carol), [dave.pk]: record(dave) }
     // Epoch 0 in the flat form an older module wrote.
-    const older = { groups: { default: { currentEpoch: 0, epochs: { 0: { epoch: 0, suite: 'hpke-x25519-aes256gcm', scopeLogId: hex(0x42), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } } } } }
+    const older = { groups: { default: { currentEpoch: 0, epochs: { 0: { epoch: 0, suite: 'hpke-xwing-aes256gcm', scopeLogId: hex(0x42), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } } } } }
     const { kernel, submit } = await log(admin, members, older)
     const epochBoxes = (ep: string) => (kernel.topic('$keys') as { groups: { default: { epochs: Record<string, { boxes: Map_ }> } } }).groups.default.epochs[ep]!.boxes
     // The flat epoch answers write-once checks, then the first grant stores it bucketed.
@@ -277,7 +280,7 @@ describe('chronolog/admission and chronolog/groups store bucketed maps', () => {
     checkShape(epochBoxes('0'))
     expect(canonicalJson(epochBoxes('0') as JsonValue)).toBe(canonicalJson(km.kmFrom([[admin.pk, box(1)], [bob.pk, box(2)], [carol.pk, box(3)]]) as JsonValue))
     // A new epoch is stored bucketed; a grant lands in its bucket; write-once still holds.
-    expect(await submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 1, suite: 'hpke-x25519-aes256gcm', scopeLogId: bytesToHex(kernel.logId), keyCommitment: hex(0xc1), boxes: { [bob.pk]: box(5), [admin.pk]: box(4) } } }])).toBe('accepted')
+    expect(await submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 1, suite: 'hpke-xwing-aes256gcm', scopeLogId: bytesToHex(kernel.logId), keyCommitment: hex(0xc1), boxes: { [bob.pk]: box(5), [admin.pk]: box(4) } } }])).toBe('accepted')
     expect(await submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: dave.pk, epochBoxes: { 1: box(6) } } }])).toBe('accepted')
     expect(await submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: dave.pk, epochBoxes: { 1: box(7) } } }])).toBe('rejected:box_already_exists')
     checkShape(epochBoxes('1'))

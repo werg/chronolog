@@ -1,15 +1,21 @@
+import { XWING_PUBLIC_KEY_BYTES } from '@chronolog/crypto'
+import { DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED, rejectDeviceRegistryProofProfile } from './device-registry-proof.js'
+import { DEVICE_REGISTRY_VERIFIER_CAS_REF } from './device-registry-proof-artifact.js'
+import { jsonDigest } from './json-tree.js'
 import { OBSERVATION_LIMITS } from './observation-limits.js'
 import { TopicKernel } from './kernel.js'
 import { readReplayHistoryHeaders } from './history.js'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { canonicalJson, genesisLogId, normalizeJsonValue, type ComputationResult, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, genesisLogId, isSigningPublicKeyHex, normalizeJsonValue, type ComputationResult, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, decodeDerivationNode, derivationInput, parseCasRef, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { readReplayCheckpoint, readReplayDerivationShape, runReplayDerivation, REPLAY_RUNTIME } from './replay-derivation.js'
 import { MissingDependencyError, type QuickJsSandboxOptions } from './quickjs-sandbox.js'
 
 const HASH = /^[0-9a-f]{64}$/u
 const REF = /^cas:sha256-[0-9a-f]{64}$/u
+const WRAP_KEY = new RegExp(`^[0-9a-f]{${XWING_PUBLIC_KEY_BYTES * 2}}$`, 'u')
 const MAX_COVERAGE = 1_000_000
+const MAX_PROOF_COVERAGE = 128
 const MAX_PATH = 32
 
 /** A projection has no host callbacks, ambient imports, diagnostics or hidden query state. */
@@ -48,7 +54,7 @@ export interface ProofObservationCertificate {
   readonly format: 'chronolog-observation/v1'
   readonly source: string
   readonly proof: {
-    readonly profile: 'risc0-device-registry/v1'
+    readonly profile: 'risc0-device-registry/v2'
     readonly receiptRef: string
     readonly journalRef: string
     readonly verifierRef: string
@@ -97,8 +103,9 @@ export function normalizeObservationProjection(raw: unknown): ObservationProject
   const p = record(raw)
   if (p.kind === 'device-authorized') {
     keys(p, ['kind','target','publicKey','wrapKey'])
-    if ([p.target,p.publicKey,p.wrapKey].some(v => typeof v !== 'string' || !HASH.test(v))) throw new Error('OBSERVATION_PROJECTION_INVALID')
-    return {kind:'device-authorized',target:p.target as string,publicKey:p.publicKey as string,wrapKey:p.wrapKey as string}
+    if (typeof p.target !== 'string' || !HASH.test(p.target) || !isSigningPublicKeyHex(p.publicKey) ||
+        typeof p.wrapKey !== 'string' || !WRAP_KEY.test(p.wrapKey)) throw new Error('OBSERVATION_PROJECTION_INVALID')
+    return {kind:'device-authorized',target:p.target,publicKey:p.publicKey,wrapKey:p.wrapKey}
   }
   if (p.kind === 'query') {
     keys(p,['kind','topic','input'])
@@ -117,18 +124,27 @@ export function normalizeObservationProjection(raw: unknown): ObservationProject
 export function normalizeObservationCertificate(raw: unknown): ObservationCertificate {
   const c = record(raw)
   if (Object.hasOwn(c, 'proof')) {
-    keys(c, ['format','source','proof','projection','coverage','result'])
+    // Keep every proof boundary closed until the locally pinned backend qualifies.
+    // Normalization validates the statement's shape; it never authenticates it.
+    if (!DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED) return rejectDeviceRegistryProofProfile()
+    keys(c, ['format', 'source', 'proof', 'projection', 'coverage', 'result'])
     const proof = record(c.proof), result = record(c.result)
-    keys(proof, ['profile','receiptRef','journalRef','verifierRef'])
-    keys(result, ['present','value'])
+    keys(proof, ['profile', 'receiptRef', 'journalRef', 'verifierRef'])
+    keys(result, ['present', 'value'])
     const projection = normalizeObservationProjection(c.projection)
     if (c.format !== 'chronolog-observation/v1' || typeof c.source !== 'string' || !HASH.test(c.source) ||
-        proof.profile !== 'risc0-device-registry/v1' || [proof.receiptRef,proof.journalRef,proof.verifierRef].some(v => typeof v !== 'string' || !REF.test(v)) ||
-        projection.kind !== 'device-authorized' || result.present !== true || typeof result.value !== 'boolean' || !Array.isArray(c.coverage)) throw new Error('OBSERVATION_INVALID')
+        proof.profile !== 'risc0-device-registry/v2' ||
+        typeof proof.receiptRef !== 'string' || !REF.test(proof.receiptRef) ||
+        typeof proof.journalRef !== 'string' || !REF.test(proof.journalRef) ||
+        typeof proof.verifierRef !== 'string' || !REF.test(proof.verifierRef) ||
+        projection.kind !== 'device-authorized' || result.present !== true || typeof result.value !== 'boolean' ||
+        !Array.isArray(c.coverage) || c.coverage.length > MAX_PROOF_COVERAGE) throw new Error('OBSERVATION_INVALID')
+    if (proof.verifierRef !== DEVICE_REGISTRY_VERIFIER_CAS_REF) throw new Error('OBSERVATION_PROOF_VERIFIER_MISMATCH')
     const coverage = observationCoverage(c.coverage as string[])
     if (canonicalJson(coverage) !== canonicalJson(c.coverage as JsonValue)) throw new Error('OBSERVATION_COVERAGE_NOT_CANONICAL')
-    return {format:'chronolog-observation/v1',source:c.source,projection,coverage,result:{present:true,value:result.value},
-      proof:{profile:'risc0-device-registry/v1',receiptRef:proof.receiptRef as string,journalRef:proof.journalRef as string,verifierRef:proof.verifierRef as string}}
+    return { format: 'chronolog-observation/v1', source: c.source, projection, coverage,
+      proof: { profile: 'risc0-device-registry/v2', receiptRef: proof.receiptRef, journalRef: proof.journalRef, verifierRef: proof.verifierRef },
+      result: { present: true, value: result.value } }
   }
   keys(c, ['format', 'source', 'replay', 'projection', 'coverage', 'result'])
   const replay = record(c.replay), result = record(c.result)
@@ -284,7 +300,8 @@ export class ObservationEvidence {
   }
 
   digest(): string {
-    return casRef(computeCasHash(utf8(canonicalJson({ format: 'chronolog-observation-evidence/v1', certificates: this.manifest() as unknown as JsonValue }))))
+    const certificatesRoot=jsonDigest([...this.#entries.keys()].sort()).hash
+    return casRef(computeCasHash(utf8(canonicalJson({format:'chronolog-observation-evidence/v2',certificatesRoot}))))
   }
 
   resolve(source: string, projection: ObservationProjection): ReturnType<typeof resolveObservationCoverage> {

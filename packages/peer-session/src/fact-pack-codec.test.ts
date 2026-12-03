@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes } from '@chronolog/canonical'
 import { decodeFactPack, FACT_PACK_TAG, PackedFacts, type PackedEnvelope } from './fact-packs.js'
 
-const author = 'aa'.repeat(32)
+const author = 'aa'.repeat(1952)
 const parent = 'bb'.repeat(32)
 const child = 'cc'.repeat(32)
 const packHash = 'dd'.repeat(32)
@@ -14,7 +14,7 @@ const record = (op: number, logId: string, key = 'shared-name', signer = author)
 
 describe('fact-pack index metadata', () => {
   it('preserves the signed target and keeps own retry namespaces separate after decoding', () => {
-    const other = 'ee'.repeat(32)
+    const other = 'ee'.repeat(1952)
     const facts = PackedFacts.decode(PackedFacts.empty().with([packHash], [[
       record(1, parent), record(2, child), record(3, child, 'shared-name', other),
     ]]).encode())
@@ -57,7 +57,7 @@ describe('fact-pack index metadata', () => {
     expect(merged.merge(right)).toBe(merged)
     expect(merged.with(['ff'.repeat(32)], [[first, first]])).toBe(merged)
     for (const changed of [
-      { logId: hexToBytes(child) }, { author: hexToBytes(child) }, { operationId: 'other' },
+      { logId: hexToBytes(child) }, { author: hexToBytes('cc'.repeat(1952)) }, { operationId: 'other' },
       { authorTimestampMs: 9n }, { group: child }, { epoch: 1 }, { opId: second.opId },
     ]) {
       expect(() => left.with([packHash], [[{ ...first, ...changed }]])).toThrow('FACT_PACK_METADATA_MISMATCH')

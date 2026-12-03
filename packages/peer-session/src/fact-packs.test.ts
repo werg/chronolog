@@ -8,6 +8,9 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { createSigningIdentity } from '@chronolog/authority'
+import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, type CborValue } from '@chronolog/canonical'
+import { MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
+import { PackedFacts, type PackedEnvelopeMetadata } from './fact-packs.js'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
@@ -80,6 +83,56 @@ async function setup() {
 }
 
 const envKeys = async (store: MemoryBytesStore): Promise<number> => (await store.keys()).filter(k => k.includes('/enc-env/')).length
+
+describe('packed identity table', () => {
+  const hash = (byte: number): string => bytesToHex(new Uint8Array(32).fill(byte))
+  const author = (last: number): Uint8Array => {
+    const bytes = new Uint8Array(MLDSA65_PUBLIC_KEY_BYTES).fill(7)
+    bytes[bytes.length - 1] = last
+    return bytes
+  }
+  const metadata = (id: number, signer: Uint8Array): PackedEnvelopeMetadata => ({
+    opId: hash(id), digest: hash(id + 10), logId: new Uint8Array(32).fill(5),
+    authorTimestampMs: BigInt(id), author: signer, group: 'default', epoch: 0, operationId: 'save',
+  })
+
+  it('round-trips full signer keys and separates authors sharing the first 32 bytes', () => {
+    const a = author(1), b = author(2), first = metadata(1, a), second = metadata(2, b)
+    const packed = PackedFacts.empty().with([hash(20)], [[first]])
+    const added = PackedFacts.decode(packed.encode()).with([hash(21)], [[second]])
+    const restored = PackedFacts.decode(added.encode())
+    expect(restored.metadataAt(0)).toEqual(first)
+    expect(restored.metadataAt(1)).toEqual(second)
+    expect(restored.ownOpId(hash(5), bytesToHex(a), 'save')).toBe(first.opId)
+    expect(restored.ownOpId(hash(5), bytesToHex(b), 'save')).toBe(second.opId)
+    expect(restored.ownOpId(hash(5), bytesToHex(author(3)), 'save')).toBeUndefined()
+    expect(restored.ownOpId(hash(5), bytesToHex(a.subarray(0, 32)), 'save')).toBeUndefined()
+    expect(restored.logIdAt(0)).toHaveLength(32)
+  })
+
+  it('rejects duplicate envelope metadata with a different signer beyond byte 32', () => {
+    const original = metadata(1, author(1)), forged = { ...original, author: author(2) }
+    const a = PackedFacts.empty().with([hash(20)], [[original]])
+    const b = PackedFacts.empty().with([hash(21)], [[forged]])
+    expect(() => a.with([hash(21)], [[forged]])).toThrow('FACT_PACK_METADATA_MISMATCH')
+    expect(() => a.merge(b)).toThrow('FACT_PACK_METADATA_MISMATCH')
+  })
+
+  it('rejects malformed author tables while preserving the 32-byte target and digest fields', () => {
+    for (const length of [32, MLDSA65_PUBLIC_KEY_BYTES - 1, MLDSA65_PUBLIC_KEY_BYTES + 1]) {
+      expect(() => PackedFacts.empty().with([hash(20)], [[metadata(1, new Uint8Array(length))]])).toThrow('FACT_PACKS_INVALID')
+    }
+    const packed = PackedFacts.empty().with([hash(20)], [[metadata(1, author(1))]])
+    const value = decodeCanonicalCbor(packed.encode(), DEFAULT_DECODE_LIMITS) as CborValue[]
+    value[3] = new Uint8Array(32)
+    expect(() => PackedFacts.decode(encodeCanonicalCbor(value))).toThrow('FACT_PACKS_INVALID')
+    value[3] = author(1)
+    const records = (value[5] as Uint8Array).slice()
+    new DataView(records.buffer).setUint16(72, 1, false)
+    value[5] = records
+    expect(() => PackedFacts.decode(encodeCanonicalCbor(value))).toThrow('FACT_PACKS_INVALID')
+  })
+})
 
 describe('fact packs', () => {
   for (const seed0 of [7, 23, 101]) it(`a packing replica equals a full replay under random writes, late ops and warm reopens (seed ${seed0})`, async () => {
