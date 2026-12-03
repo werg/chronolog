@@ -167,7 +167,11 @@ directory.
 The [real-proof CI workflow](../../.github/workflows/device-registry-proof.yml)
 builds the same guest and verifier in two independent paths, executes the
 standalone SHAKE and signed-history differential checks, and prepares the two
-committed synthetic witnesses once. Separate workers then run:
+committed synthetic witnesses once. Before building, an independent QuickJS
+replay must admit the committed target write and retract it after the signed
+source removal. This catches stale embedded target reducers before expensive
+proving. A new source checkpoint cancels superseded qualification; completed
+stage artifacts remain available for diagnosis. Separate workers then run:
 
 ```sh
 prover prepare witness.json work
@@ -221,7 +225,9 @@ statement and pinned template. `tools/device-registry-admission-fixture.ts`
 generates a separate witness and real target genesis/signed operations. Re-running
 those generators creates fresh signing identities and signatures; it requires new
 receipts and, if the template changes, a new guest image. Existing fixture bytes
-are retained for reproducible comparison. No fixture asserts a completed proof.
+are retained for reproducible comparison. The admission generator verifies both
+source replay states and target admission/retraction before writing any output.
+No fixture asserts a completed proof.
 
 The build generates import-free raw and instrumented WASM only under `artifacts/`
 and records its image/hashes in `device-registry-proof-artifact.ts`. The prototype

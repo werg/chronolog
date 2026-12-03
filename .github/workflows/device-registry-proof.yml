@@ -23,10 +23,11 @@ on:
 permissions:
   contents: read
 
-# Do not discard hours of real proving when another checkpoint is pushed.
+# A replaced signed fixture needs its own receipts; stop superseded qualification.
+# Completed build and proof-stage artifacts remain available for diagnosis.
 concurrency:
   group: device-registry-proof-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   RAYON_NUM_THREADS: '2'
@@ -58,6 +59,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: ${{ matrix.layout }}/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Replay the committed admission fixture with current reducers
+        run: pnpm exec vitest run packages/verify/src/device-registry-admission-fixture.test.ts --no-file-parallelism
       - name: Install checksum-pinned proof tools
         run: tools/install-device-registry-toolchain.sh "$RUNNER_TEMP/chronolog-risc0" all
       - name: Build guest and portable verifier; run native checks

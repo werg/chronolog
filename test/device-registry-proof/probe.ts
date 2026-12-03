@@ -2,7 +2,7 @@ import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { createPinnedDeviceRegistryProofVerifier } from '../../packages/materializer/src/device-registry-proof-runtime.js'
 import { DEVICE_REGISTRY_METERED_VERIFIER_SHA256, DEVICE_REGISTRY_VERIFIER_SHA256 } from '../../packages/materializer/src/device-registry-proof-artifact.js'
 import type { DeviceRegistryProjection } from '../../packages/materializer/src/device-registry-proof.js'
-import { FuelMeter } from '../../packages/materializer/src/wasm-sandbox.js'
+import { FuelMeter, hostBytesFuel } from '../../packages/materializer/src/wasm-sandbox.js'
 
 export interface ProofPlatformInput {
   readonly wasm: readonly number[]
@@ -71,6 +71,11 @@ export async function runProofPlatformProbe(input: ProofPlatformInput, mode: 'dy
       const exhausted = new FuelMeter(1)
       rejects(() => verifier.verify(proof, fixture.expected, { fuel: exhausted }), 'FUEL_EXHAUSTED')
       require(exhausted.exhausted, 'Exhaustion did not latch')
+      // Leave enough fuel to copy the input, then exhaust the instrumented
+      // verifier itself. This exercises trap accounting, not just host charging.
+      const trapped = new FuelMeter(hostBytesFuel(proof.receipt.length + proof.journal.length) + 1)
+      rejects(() => verifier.verify(proof, fixture.expected, { fuel: trapped }), 'FUEL_EXHAUSTED')
+      require(trapped.exhausted, 'WASM exhaustion did not latch')
       const altered = { ...fixture.expected, valid: !fixture.expected.valid }
       rejects(() => verifier.verify({ ...proof, journal: new TextEncoder().encode(JSON.stringify(altered)) }, fixture.expected), 'DEVICE_PROOF_INVALID')
       const duplicate = new TextEncoder().encode(new TextDecoder().decode(proof.journal).replace('{', '{"valid":false,'))

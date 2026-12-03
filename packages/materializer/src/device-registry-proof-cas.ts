@@ -1,4 +1,4 @@
-import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS } from '@chronolog/canonical'
+import { assertCanonicalCbor } from '@chronolog/canonical'
 import { casRef, parseCasRef, putBlobDag, type ContentAddressedStore } from '@chronolog/records'
 import { createDeviceRegistryProofVerifier, DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED, rejectDeviceRegistryProofProfile, type DeviceRegistryProjectionProof, type DeviceRegistryProjectionRequirement, type DeviceRegistryProofLimits, type DeviceRegistryProofVerifierOptions } from './device-registry-proof.js'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -20,8 +20,12 @@ export async function putDeviceRegistryProjectionProof(cas: ContentAddressedStor
 
 function proofBlobTree(bytes: Uint8Array, links: readonly string[]) {
   if (links.length === 0) return null
-  const value = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
-  if (!(value instanceof Map) || value.get('format') !== 'chronolog-blob/v1') throw new Error('DEVICE_PROOF_DAG_INVALID')
+  if (links.length > 64) throw new Error('DEVICE_PROOF_DAG_INVALID')
+  const value = assertCanonicalCbor(bytes, {
+    maxBytes: 8192, maxDepth: 4, maxArrayItems: 64, maxMapItems: 3,
+    maxTextBytes: 64, maxBlobBytes: 0, maxBignumBytes: 0,
+  })
+  if (!(value instanceof Map) || value.size !== 3 || value.get('format') !== 'chronolog-blob/v1') throw new Error('DEVICE_PROOF_DAG_INVALID')
   const size: unknown = value.get('bytes'), children: unknown = value.get('children')
   if (typeof size !== 'bigint' || size < 0n || size > 1048576n || !Array.isArray(children) || children.length === 0 || children.length > 64) throw new Error('DEVICE_PROOF_DAG_INVALID')
   const rows = children.map(child => {
@@ -38,6 +42,8 @@ async function readBoundedBlob(cas: ContentAddressedStore, ref: string, maxBytes
   const root = parseCasRef(ref)
   const first = await cas.get(root, 'public')
   if (first === null) throw new MissingDependencyError(root, 'cas')
+  if (first.bytes.length > maxBytes) throw new Error('DEVICE_PROOF_BYTES_INVALID')
+  fuel.charge(hostBytesFuel(first.bytes.length))
   const firstTree = proofBlobTree(first.bytes, first.links)
   const size = firstTree?.bytes ?? first.bytes.length
   if (size > maxBytes) throw new Error('DEVICE_PROOF_BYTES_INVALID')
@@ -49,8 +55,8 @@ async function readBoundedBlob(cas: ContentAddressedStore, ref: string, maxBytes
     const node = hash === root ? first : await cas.get(hash, 'public')
     if (node === null) throw new MissingDependencyError(hash, 'cas')
     if (node.bytes.length > maxBytes) throw new Error('DEVICE_PROOF_BYTES_INVALID')
-    fuel.charge(hostBytesFuel(node.bytes.length))
-    const tree = proofBlobTree(node.bytes, node.links)
+    if (hash !== root) fuel.charge(hostBytesFuel(node.bytes.length))
+    const tree = hash === root ? firstTree : proofBlobTree(node.bytes, node.links)
     if (tree !== null) {
       if (tree.bytes > size || stack.length + tree.children.length > 4096) throw new Error('DEVICE_PROOF_DAG_LIMIT')
       for (let i = tree.children.length - 1; i >= 0; i--) stack.push(tree.children[i]!.hash)
@@ -73,7 +79,7 @@ export async function createDeviceRegistryCasProofVerifier(options: DeviceRegist
   const verifier = await createDeviceRegistryProofVerifier(options.wasm, options)
   return {
     async verify(refs: DeviceRegistryProofRefs, requirement: DeviceRegistryProjectionRequirement, limits: DeviceRegistryProofLimits = {}) {
-      const fuel = limits.fuel ?? new FuelMeter(2000000)
+      const fuel = limits.fuel ?? new FuelMeter(2_000_000)
       const journal = await readBoundedBlob(options.cas, refs.journalRef, 32768, fuel)
       const receipt = await readBoundedBlob(options.cas, refs.receiptRef, 1024 * 1024, fuel)
       return verifier.verify({ receipt, journal }, requirement, { ...limits, fuel })
