@@ -1,4 +1,4 @@
-import { assertValidReducersConfig, isControlTopic, type ExecutionState, type JsonValue } from '@chronolog/protocol'
+import { isControlTopic, selfIdentifiedGroupOf, type ExecutionState, type JsonValue } from '@chronolog/protocol'
 import {
   compareExecutionStamps,
   executionHandle,
@@ -15,6 +15,7 @@ import {
   type HandleExecutionEntry,
   type OpExecutionEntry,
 } from '@chronolog/materializer'
+import { branchTopicBindings } from '@chronolog/materializer/branch-bootstrap'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 
 interface ProjectionOptions {
@@ -58,10 +59,10 @@ function filterEffect(effect: ExecutionEffect | undefined, targetTopics: Readonl
  * facts stay in the represented prefix instead of being re-executed under a following branch.
  */
 export async function projectBranchExecutionState(cas: ContentAddressedStore, options: ProjectionOptions): Promise<ExecutionState> {
-  const sourceBindings = assertValidReducersConfig(options.sourceTopics.$reducers).topics
-  const destinationBindings = assertValidReducersConfig(options.destinationTopics.$reducers).topics
-  const sourcePartition = (topic: string): string => !options.sourcePrivate || isControlTopic(topic) ? 'public' : sourceBindings[topic]?.group ?? 'default'
-  const destinationPartition = (topic: string): string => !options.destinationPrivate || isControlTopic(topic) ? 'public' : destinationBindings[topic]?.group ?? 'default'
+  const sourceBindings = branchTopicBindings(options.sourceTopics, options.sourcePrivate)
+  const destinationBindings = branchTopicBindings(options.destinationTopics, options.destinationPrivate)
+  const sourcePartition = (topic: string): string => !options.sourcePrivate || isControlTopic(topic) ? 'public' : sourceBindings[topic]?.group ?? selfIdentifiedGroupOf(topic) ?? 'default'
+  const destinationPartition = (topic: string): string => !options.destinationPrivate || isControlTopic(topic) ? 'public' : destinationBindings[topic]?.group ?? selfIdentifiedGroupOf(topic) ?? 'default'
   const selected = new Set(options.topics)
   const guarded = new Set(options.guardTopics)
 

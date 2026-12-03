@@ -151,7 +151,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     const recorded = new Map<string, WirePut>()
     const reads = new Set<string>()
     cas.recorder = recorded
-    cas.beginBatch()
+    const batch = cas.beginBatch()
     let value: unknown, error: ReturnType<typeof toWireError> | undefined
     try {
       value = await call(reads)
@@ -160,7 +160,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     } finally {
       cas.recorder = null
       // Keep what the call wrote cached for the next one (the store itself persists nothing).
-      await cas.flushBatch().catch(() => cas.rollbackBatch())
+      await cas.flushBatch(batch).catch(() => cas.rollbackBatch(batch))
     }
     const perf = perfCounters()
     resetPerfCounters()

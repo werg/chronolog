@@ -3,11 +3,11 @@ import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@c
 import { check, type SigningIdentity } from '@chronolog/authority'
 import {
   assertValidReducersConfig, canonicalJson, decodeLogGenesis, effectiveGenesisHash, encodeLogGenesis,
-  genesisLineage, genesisLogId, isControlTopic, isKeyGroupId, normalizeJsonValue, signBranchOrigin, verifyBranchOrigin,
+  genesisLineage, genesisLogId, isControlTopic, isKeyGroupId, normalizeJsonValue, selfIdentifiedGroupOf, signBranchOrigin, verifyBranchOrigin,
   type ComputationResult, type ExecutionState, type GenesisLimits, type JsonValue, type LogGenesis,
 } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
-import { branchBootstrapGroups, branchStateHash, verifyBranchInitialState, type BranchBootstrapGroup, type BranchInitialState } from '@chronolog/materializer/branch-bootstrap'
+import { branchBootstrapGroups, branchStateHash, branchTopicBindings, verifyBranchInitialState, type BranchBootstrapGroup, type BranchInitialState } from '@chronolog/materializer/branch-bootstrap'
 import type { CreatedLogGenesis } from './genesis.js'
 import type { SessionCasNode } from './session-model.js'
 
@@ -134,27 +134,31 @@ export async function createBranchGenesis(options: CreateBranchGenesisOptions): 
   check(mode === 'closed' || mode === 'open', 'BRANCH_MODE_INVALID')
   check(options.label === undefined || (typeof options.label === 'string' && options.label.length <= 128), 'BRANCH_LABEL_INVALID')
   const topics = structuredClone(options.initialTopics) as Record<string, JsonValue>
-  const config = assertValidReducersConfig(topics.$reducers)
+  const privateLog = options.privateLog ?? parent.privateLog
+  const bindings = branchTopicBindings(topics, privateLog)
+  const publicNames = new Set([...Object.keys(assertValidReducersConfig(parent.initialTopics.$reducers).topics), ...Object.keys(assertValidReducersConfig(topics.$reducers).topics)])
+  // Origin annotations are public; hidden removed names remain committed only by the
+  // encrypted effective state and source checkpoint, never by a plaintext change list.
+  const annotatedRemovals = options.removeTopics?.filter(topic => (!parent.privateLog && !privateLog) || isControlTopic(topic) || publicNames.has(topic))
   const registry: Record<string, JsonValue> = {
     ...record(topics.$branches),
     ...(options.sealedKeyScopes === undefined ? {} : { sealedKeyScopes: options.sealedKeyScopes }),
     ...(options.contentScopes === undefined ? {} : { contentScopes: { ...options.contentScopes } }),
-    origin: { parentLogId, mode, ...(options.removeTopics === undefined ? {} : { removeTopics: [...options.removeTopics] }), ...(options.label === undefined ? {} : { label: options.label }),
+    origin: { parentLogId, mode, ...(annotatedRemovals === undefined ? {} : { removeTopics: annotatedRemovals }), ...(options.label === undefined ? {} : { label: options.label }),
       sourceCheckpoint: { historyRef: options.sourceCheckpoint.historyRef, derivation: { ...options.sourceCheckpoint.derivation } } },
   }
   topics.$branches = registry
   const salt = options.salt?.slice() ?? crypto.getRandomValues(new Uint8Array(16))
   const extraCas: SessionCasNode[] = []
   const groupEpochKeys: Record<string, Uint8Array> = {}
-  const privateLog = options.privateLog ?? parent.privateLog
   const executionState: Record<string, string> = { ...options.executionState }
   check(Object.entries(executionState).every(([group, root]) => (group === 'public' || (privateLog && isKeyGroupId(group))) && /^cas:sha256-[0-9a-f]{64}$/u.test(root)), 'BRANCH_EXECUTION_STATE_INVALID')
   if (privateLog) {
     const byGroup: Record<string, Record<string, JsonValue>> = {}
     for (const [topic, value] of Object.entries(topics)) {
       if (isControlTopic(topic)) continue
-      check(config.topics[topic] !== undefined, `BRANCH_UNBOUND_TOPIC:${topic}`)
-      const group = config.topics[topic].group ?? 'default'
+      check(bindings[topic] !== undefined, `BRANCH_UNBOUND_TOPIC:${topic}`)
+      const group = bindings[topic].group ?? selfIdentifiedGroupOf(topic) ?? 'default'
       ;(byGroup[group] ??= {})[topic] = value
       delete topics[topic]
     }
@@ -223,9 +227,9 @@ export async function openBranchInitialState(options: {
 }): Promise<BranchInitialState> {
   const opened: Record<string, JsonValue> = { ...options.known?.topics }
   const executionState: Record<string, string> = { ...options.known?.executionState }
-  const config = assertValidReducersConfig(options.genesis.initialTopics.$reducers)
+  const bindings = branchTopicBindings({ ...options.genesis.initialTopics, ...opened }, options.genesis.privateLog)
   for (const [group, descriptor] of Object.entries(branchBootstrapGroups(options.genesis))) {
-    if (executionState[group] !== undefined || Object.keys(opened).some(topic => (config.topics[topic]?.group ?? 'default') === group)) continue
+    if (executionState[group] !== undefined || Object.keys(opened).some(topic => (bindings[topic]?.group ?? selfIdentifiedGroupOf(topic) ?? 'default') === group)) continue
     const key = options.keys(group, 0).find(k => epochKeyCommitment(k) === descriptor.keyCommitment)
     if (key === undefined) continue
     let raw: Uint8Array | null
@@ -248,7 +252,7 @@ export async function openBranchInitialState(options: {
     for (const [topic, state] of Object.entries(payload.topics)) clean[topic] = normalizeJsonValue(state)
     const root = payload.executionRoot
     check(branchStateHash(clean, root ?? undefined) === descriptor.stateHash, 'BRANCH_BOOTSTRAP_STATE_MISMATCH')
-    const verified = verifyBranchInitialState(options.genesis, { topics: clean, executionState: root === null ? {} : { [group]: root } })
+    const verified = verifyBranchInitialState(options.genesis, { topics: clean, executionState: root === null ? {} : { [group]: root } }, group)
     Object.assign(opened, verified.topics)
     Object.assign(executionState, verified.executionState)
   }

@@ -36,13 +36,18 @@ describe('folded explicit execution state', () => {
     const exported = source.exportMaterializedCache()
     const unavailableResource = '8'.repeat(64)
     const cache = { ...exported, retainedRoots: [...new Set([...exported.retainedRoots, unavailableResource])].sort() }
-    const restored = new TopicKernel({ genesis, cas: new ContentAddressedStore({ store }) })
+    // A cold replica received the cache graph but not the reducer. Shared retention correctly
+    // prevents a collector from evicting the source replica's live reducer to create this case.
+    const coldCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    for (const hash of cas.listKnownHashes('public')) {
+      if (hash !== moduleHash) await coldCas.putRaw(hash, (await cas.getRaw(hash, 'public'))!, 'public')
+    }
+    const restored = new TopicKernel({ genesis, cas: coldCas })
     try {
       expect(await restored.restoreMaterializedCache(cache, [input])).toBe(true)
       expect(restored.gcRoots().has(unavailableResource)).toBe(true)
       expect(await restored.cas.get(unavailableResource)).toBeNull()
       expect(await restored.query('metadata', null)).toEqual(genesis.initialTopics.metadata)
-      await cas.deleteNodes([moduleHash], 'public')
       await expect(restored.query('x', null)).rejects.toBeInstanceOf(MissingDependencyError)
     } finally { source.dispose(); restored.dispose() }
   })

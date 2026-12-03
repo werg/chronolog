@@ -37,7 +37,7 @@ import {
   type KeyTreeEpochPayload,
   type KeyTreeSuite,
 } from '@chronolog/crypto'
-import { casRef, decodeCasNode, tryParseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, decodeCasNode, tryParseCasRef, type BytesStore, type CasPublication, type ContentAddressedStore } from '@chronolog/records'
 import { bytesToBase64 } from './reducer-sync.js'
 import {
   ANONYMOUS_AUTHOR,
@@ -148,6 +148,17 @@ export type EffectiveKeysPolicy = Required<Pick<KeysPolicy, 'rotateOnRemove' | '
 export type GroupHistory = 'visible' | 'from-join'
 
 type OpOptions = { readonly operationId?: string; readonly authorTimestampMs?: bigint }
+
+/** CAS inputs remain held until the enclosing signed operation owns their graph durably. */
+export interface PreparedKeyUpdates {
+  readonly updates: TopicUpdate[]
+  readonly publications: readonly CasPublication[]
+}
+
+interface PreparedKeyUpdate {
+  readonly update: TopicUpdate
+  readonly publication?: CasPublication
+}
 
 export interface KeyGroupTraceEvent {
   readonly action: 'install-key' | 'rotate-epoch' | 'rewrap-pending'
@@ -827,10 +838,20 @@ export class KeyGroups {
    * the public `$keys` state keeps a small `{ ref }` per granted epoch instead of a ~2.4 KB box
    * and stays far below the topic-state limit; smaller groups grant inline.
    */
-  async #grantBoxes(member: string, epochBoxes: Record<string, EpochKeyBox>, group: string = DEFAULT_KEY_GROUP): Promise<Record<string, JsonValue>> {
+  async #grantUpdate(member: string, epochBoxes: Record<string, EpochKeyBox>, group: string = DEFAULT_KEY_GROUP): Promise<PreparedKeyUpdate> {
+    const header = (fields: Record<string, JsonValue>): TopicUpdate => ({
+      topic: '$keys', input: { action: 'grantGroupBoxes', ...(group === DEFAULT_KEY_GROUP ? {} : { group }), member, ...fields },
+    })
     if (latestEpochHolders(this.keysState().groups[group]).length < CAS_GRANT_MIN_HOLDERS &&
-        JSON.stringify(epochBoxes).length <= INLINE_LOCKBOX_BYTES) return { epochBoxes: epochBoxes as unknown as JsonValue }
-    return { epochBoxesRef: await writeLockboxGrant(member, epochBoxes, (bytes, links) => this.#o.cas.put(bytes, links, 'public')) }
+        JSON.stringify(epochBoxes).length <= INLINE_LOCKBOX_BYTES) return { update: header({ epochBoxes: epochBoxes as unknown as JsonValue }) }
+    const publication = await this.#o.cas.beginPublication()
+    try {
+      const epochBoxesRef = await writeLockboxGrant(member, epochBoxes, (bytes, links) => publication.cas.put(bytes, links, 'public'))
+      return { update: header({ epochBoxesRef }), publication }
+    } catch (error) {
+      await publication.abort().catch(() => {})
+      throw error
+    }
   }
 
   /** A `$keys` epoch's box for `publicKey`: inline, behind a grant `{ ref }`, or in the epoch's lockbox set. */
@@ -941,6 +962,7 @@ export class KeyGroups {
     readonly epoch: number
     readonly treeRef?: string
     readonly copathBoxes?: number
+    readonly publication?: CasPublication
     readonly update: TopicUpdate
   }> {
     const state = this.keysState().groups[group]
@@ -1008,22 +1030,30 @@ export class KeyGroups {
         ...(requestedSuite === undefined ? {} : { suite: requestedSuite }),
       })
       await this.#recordExposures(group,built.epochKey,recipients.values())
-      const treeHash = await writeKeyTreeToCas(built.payload, (bytes, links) => this.#o.cas.put(bytes, links, 'public'))
-      const treeRef = casRef(treeHash)
-      await this.installEpochKey(nextEpoch, built.epochKey, group)
-      await this.#storeTreeNodeSeeds(built.derivedSeeds)
-      return {
-        epoch: nextEpoch,
-        treeRef,
-        copathBoxes: built.payload.copathBoxes.length,
-        update: header({
+      const publication = await this.#o.cas.beginPublication()
+      try {
+        const treeHash = await writeKeyTreeToCas(built.payload, (bytes, links) => publication.cas.put(bytes, links, 'public'))
+        const treeRef = casRef(treeHash)
+        await this.installEpochKey(nextEpoch, built.epochKey, group)
+        await this.#storeTreeNodeSeeds(built.derivedSeeds)
+        return {
           epoch: nextEpoch,
-          suite: built.payload.suite,
-          keyCommitment: epochKeyCommitment(built.epochKey),
-          mailboxVerifyKey: mailboxVerifyKey(built.epochKey),
+          publication,
           treeRef,
-          ...await this.#chainLinkField(group, KEYS_REGISTRY, nextEpoch, built.epochKey, link),
-        }),
+          copathBoxes: built.payload.copathBoxes.length,
+          update: header({
+            epoch: nextEpoch,
+            suite: built.payload.suite,
+            keyCommitment: epochKeyCommitment(built.epochKey),
+            mailboxVerifyKey: mailboxVerifyKey(built.epochKey),
+            treeRef,
+            ...await this.#chainLinkField(group, KEYS_REGISTRY, nextEpoch, built.epochKey, link),
+          }),
+        }
+      } catch (error) {
+        // The builder has not published a signed reference yet.
+        await publication.abort().catch(() => {})
+        throw error
       }
     }
 
@@ -1047,19 +1077,26 @@ export class KeyGroups {
     // A large recipient set moves to a public-CAS lockbox set the op names (`boxesRef`), so the
     // rotation op stays far below MAX_CONTROL_OP_BYTES for any group size.
     const inline = JSON.stringify(boxes).length <= INLINE_LOCKBOX_BYTES
-    const boxesField: Record<string, JsonValue> = inline
-      ? { boxes: boxes as unknown as JsonValue }
-      : { boxesRef: await writeLockboxSet(nextEpoch, boxes, (bytes, links) => this.#o.cas.put(bytes, links, 'public')) }
-    return {
-      epoch: nextEpoch,
-      update: header({
+    const publication = inline ? undefined : await this.#o.cas.beginPublication()
+    try {
+      const boxesField: Record<string, JsonValue> = publication === undefined
+        ? { boxes: boxes as unknown as JsonValue }
+        : { boxesRef: await writeLockboxSet(nextEpoch, boxes, (bytes, links) => publication.cas.put(bytes, links, 'public')) }
+      return {
         epoch: nextEpoch,
-        suite: epochSuite,
-        keyCommitment: epochKeyCommitment(key),
-        mailboxVerifyKey: mailboxVerifyKey(key),
-        ...boxesField,
-        ...await this.#chainLinkField(group, KEYS_REGISTRY, nextEpoch, key, link),
-      }),
+        ...(publication === undefined ? {} : { publication }),
+        update: header({
+          epoch: nextEpoch,
+          suite: epochSuite,
+          keyCommitment: epochKeyCommitment(key),
+          mailboxVerifyKey: mailboxVerifyKey(key),
+          ...boxesField,
+          ...await this.#chainLinkField(group, KEYS_REGISTRY, nextEpoch, key, link),
+        }),
+      }
+    } catch (error) {
+      await publication?.abort().catch(() => {})
+      throw error
     }
   }
 
@@ -1070,67 +1107,82 @@ export class KeyGroups {
    * fresh unlinked epoch that includes the reader (a non-administrator admitter leaves the reader to
    * the next administrator rotation). An empty group gets its epoch 0 first.
    */
-  async admissionKeyUpdates(target: GroupMemberKeys, history?: GroupHistory): Promise<TopicUpdate[]> {
-    const updates: TopicUpdate[] = []
-    const group = this.keysState().groups[DEFAULT_KEY_GROUP]
-    const policy = this.keysPolicy()
-    const effective: GroupHistory = history ?? policy.history ?? 'visible'
-    const isAdmin = this.#o.isAdministrator(this.#self)
-    if (group === undefined || group.currentEpoch < 0) {
-      const existingEpoch0 = this.#keys.get(DEFAULT_KEY_GROUP, 0)
-      if (effective === 'from-join' && existingEpoch0 !== undefined && isAdmin) {
-        const ep0 = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { epoch: 0, newEpochKey: existingEpoch0 })
-        const ep1 = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { epoch: 1, extraMembers: [target], link: false })
-        updates.push(ep0.update, ep1.update)
-        return updates
+  async admissionKeyUpdates(target: GroupMemberKeys, history?: GroupHistory): Promise<PreparedKeyUpdates> {
+    const updates: TopicUpdate[] = [], publications: CasPublication[] = []
+    const append = (built: PreparedKeyUpdate): void => {
+      updates.push(built.update)
+      if (built.publication !== undefined) publications.push(built.publication)
+    }
+    try {
+      const group = this.keysState().groups[DEFAULT_KEY_GROUP]
+      const policy = this.keysPolicy()
+      const effective: GroupHistory = history ?? policy.history ?? 'visible'
+      const isAdmin = this.#o.isAdministrator(this.#self)
+      if (group === undefined || group.currentEpoch < 0) {
+        const existingEpoch0 = this.#keys.get(DEFAULT_KEY_GROUP, 0)
+        if (effective === 'from-join' && existingEpoch0 !== undefined && isAdmin) {
+          append(await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { epoch: 0, newEpochKey: existingEpoch0 }))
+          append(await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { epoch: 1, extraMembers: [target], link: false }))
+          return { updates, publications }
+        }
+        append(await this.buildRotationUpdate(DEFAULT_KEY_GROUP, {
+          extraMembers: [target],
+          ...(existingEpoch0 === undefined ? {} : { newEpochKey: existingEpoch0 }),
+        }))
+        return { updates, publications }
       }
-      const built = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, {
-        extraMembers: [target],
-        ...(existingEpoch0 === undefined ? {} : { newEpochKey: existingEpoch0 }),
-      })
-      updates.push(built.update)
-      return updates
+      const latestIsTree = isTreeEpochEntry(group.epochs[String(group.currentEpoch)])
+      const readerCount = this.#o.roster().members.filter(m => m.reader && m.publicKey !== target.publicKey).length + 1
+      const wantsTree = policy.distribution === 'tree' || latestIsTree || (policy.autoTreeThreshold !== undefined && readerCount >= policy.autoTreeThreshold)
+      if (effective === 'from-join') {
+        if (isAdmin) append(await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { extraMembers: [target], link: false, ...(wantsTree ? { mode: 'tree' as const } : {}) }))
+        return { updates, publications }
+      }
+      // A linked tree rotation adds the reader's leaf; a 'from-join' group cannot link to a newcomer
+      // (an explicit 'visible' admission there gets the current epoch's box instead).
+      if (isAdmin && wantsTree && policy.history !== 'from-join') {
+        const built = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { mode: 'tree', extraMembers: [target] })
+        if (built.treeRef !== undefined) {
+          append(built)
+          return { updates, publications }
+        }
+        await built.publication?.abort()
+      }
+      const epochBoxes = await this.sealCurrentEpoch(DEFAULT_KEY_GROUP, KEYS_REGISTRY, target)
+      if (Object.keys(epochBoxes).length > 0) append(await this.#grantUpdate(target.publicKey, epochBoxes))
+      return { updates, publications }
+    } catch (error) {
+      // None of these companion updates has a signed operation yet.
+      await Promise.all(publications.map(publication => publication.abort().catch(() => {})))
+      throw error
     }
-    const latestIsTree = isTreeEpochEntry(group.epochs[String(group.currentEpoch)])
-    const readerCount = this.#o.roster().members.filter(m => m.reader && m.publicKey !== target.publicKey).length + 1
-    const wantsTree = policy.distribution === 'tree' || latestIsTree || (policy.autoTreeThreshold !== undefined && readerCount >= policy.autoTreeThreshold)
-    if (effective === 'from-join') {
-      if (!isAdmin) return updates
-      const built = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { extraMembers: [target], link: false, ...(wantsTree ? { mode: 'tree' as const } : {}) })
-      updates.push(built.update)
-      return updates
-    }
-    // A linked tree rotation adds the reader's leaf; a 'from-join' group cannot link to a newcomer
-    // (an explicit 'visible' admission there gets the current epoch's box instead).
-    if (isAdmin && wantsTree && policy.history !== 'from-join') {
-      const built = await this.buildRotationUpdate(DEFAULT_KEY_GROUP, { mode: 'tree', extraMembers: [target] })
-      if (built.treeRef !== undefined) return [built.update]
-    }
-    const epochBoxes = await this.sealCurrentEpoch(DEFAULT_KEY_GROUP, KEYS_REGISTRY, target)
-    if (Object.keys(epochBoxes).length > 0) {
-      updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', member: target.publicKey, ...await this.#grantBoxes(target.publicKey, epochBoxes) } })
-    }
-    return updates
   }
 
   /** Rotations a member removal must carry first (every group whose latest epoch the member holds). */
-  async removalRotations(publicKey: string, rotateEpoch: boolean | undefined): Promise<TopicUpdate[]> {
-    const updates: TopicUpdate[] = []
-    if (!this.#o.privateLog) return updates
-    const unheld: string[] = []
-    for (const group of Object.keys(this.keysState().groups).sort()) {
-      const state = this.keysState().groups[group]
-      const holds = latestEpochHolders(state).includes(publicKey)
-      const shouldRotate = group === DEFAULT_KEY_GROUP
-        ? (rotateEpoch ?? this.keysPolicy(group).rotateOnRemove)
-        : holds && this.keysPolicy(group).rotateOnRemove && rotateEpoch !== false
-      if (!shouldRotate || (group === DEFAULT_KEY_GROUP && state !== undefined && state.currentEpoch < 0 && !holds)) continue
-      // Rotating teaches the author the new key: a replica outside the group never rotates it.
-      if (group !== DEFAULT_KEY_GROUP && this.groupKey(group, state?.currentEpoch ?? -1) === undefined) { unheld.push(group); continue }
-      updates.push((await this.buildRotationUpdate(group, { excludeMembers: [publicKey] })).update)
+  async removalRotations(publicKey: string, rotateEpoch: boolean | undefined): Promise<PreparedKeyUpdates> {
+    const updates: TopicUpdate[] = [], publications: CasPublication[] = []
+    if (!this.#o.privateLog) return { updates, publications }
+    try {
+      const unheld: string[] = []
+      for (const group of Object.keys(this.keysState().groups).sort()) {
+        const state = this.keysState().groups[group]
+        const holds = latestEpochHolders(state).includes(publicKey)
+        const shouldRotate = group === DEFAULT_KEY_GROUP
+          ? (rotateEpoch ?? this.keysPolicy(group).rotateOnRemove)
+          : holds && this.keysPolicy(group).rotateOnRemove && rotateEpoch !== false
+        if (!shouldRotate || (group === DEFAULT_KEY_GROUP && state !== undefined && state.currentEpoch < 0 && !holds)) continue
+        // Rotating teaches the author the new key: a replica outside the group never rotates it.
+        if (group !== DEFAULT_KEY_GROUP && this.groupKey(group, state?.currentEpoch ?? -1) === undefined) { unheld.push(group); continue }
+        const built = await this.buildRotationUpdate(group, { excludeMembers: [publicKey] })
+        updates.push(built.update)
+        if (built.publication !== undefined) publications.push(built.publication)
+      }
+      if (unheld.length > 0) throw Object.assign(new Error(`REMOVAL_NEEDS_GROUP_HOLDER:${unheld.join(',')}`), { code: 'REMOVAL_NEEDS_GROUP_HOLDER', groups: unheld })
+      return { updates, publications }
+    } catch (error) {
+      await Promise.all(publications.map(publication => publication.abort().catch(() => {})))
+      throw error
     }
-    if (unheld.length > 0) throw Object.assign(new Error(`REMOVAL_NEEDS_GROUP_HOLDER:${unheld.join(',')}`), { code: 'REMOVAL_NEEDS_GROUP_HOLDER', groups: unheld })
-    return updates
   }
 
   /**
@@ -1171,12 +1223,7 @@ export class KeyGroups {
       const perMemberOp: OpOptions = baseOp.operationId === undefined
         ? baseOp
         : { ...baseOp, operationId: `${baseOp.operationId}:${member.publicKey.slice(0, 16)}` }
-      await this.#o.submit({
-        visibility: 'public',
-        awaitMaterialized: true,
-        ...perMemberOp,
-        updates: [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: member.publicKey, ...await this.#grantBoxes(member.publicKey, epochBoxes) } }],
-      })
+      await this.#submitPreparedKeyUpdate(await this.#grantUpdate(member.publicKey, epochBoxes), perMemberOp)
       sealedMembers++
     }
     return sealedMembers
@@ -1196,12 +1243,7 @@ export class KeyGroups {
     const group = options.group ?? DEFAULT_KEY_GROUP
     check(group === DEFAULT_KEY_GROUP || this.keysState().groups[group] !== undefined, 'GROUP_NOT_FOUND')
     const built = await this.buildRotationUpdate(group, options)
-    const operation = await this.#o.submit({
-      visibility: 'public',
-      awaitMaterialized: true,
-      ...opFields(options),
-      updates: [built.update],
-    })
+    const operation = await this.#submitPreparedKeyUpdate(built, options)
     this.#emitTrace({ action: 'rotate-epoch', group, epoch: built.epoch })
     return {
       epoch: built.epoch,
@@ -1316,6 +1358,15 @@ export class KeyGroups {
     })
   }
 
+  /** Transfer prepared CAS ownership only after the signed operation's inputs are durable. */
+  async #submitPreparedKeyUpdate(prepared: PreparedKeyUpdate, options: OpOptions): Promise<ApplicationOperation> {
+    const operation = await this.#submitGroupOp([prepared.update], options)
+    // An uncertain submit failure leaves the publication recoverable. A successful submit waits
+    // for materialization and durable input ownership, even when the reducer rejects the update.
+    await prepared.publication?.finish()
+    return operation
+  }
+
   /** Seal a fresh epoch key of a private group to `members` (flat lockboxes); the key is installed first. */
   async #privateGroupEpoch(group: string, registry: string, epoch: number, members: readonly string[], link: boolean): Promise<Record<string, JsonValue>> {
     const key = crypto.getRandomValues(new Uint8Array(32))
@@ -1359,11 +1410,18 @@ export class KeyGroups {
     if (withPolicy) bindings[memberPolicyTopic(group)] = { ...MEMBER_POLICY_BINDING }
     const pinned: Record<string, JsonValue> = {}
     const modules: Record<string, string> = {}
-    for (const [spec, val] of Object.entries(imports)) {
-      if (val.startsWith('cas:sha256-')) { pinned[spec] = val; continue }
-      const hash = await this.#o.cas.put(utf8(val), [], 'private')
-      pinned[spec] = `cas:sha256-${hash}`
-      modules[`cas:sha256-${hash}`] = val
+    let publication: CasPublication | undefined
+    try {
+      for (const [spec, val] of Object.entries(imports)) {
+        if (val.startsWith('cas:sha256-')) { pinned[spec] = val; continue }
+        publication ??= await this.#o.cas.beginPublication()
+        const hash = await publication.cas.put(utf8(val), [], 'private')
+        pinned[spec] = `cas:sha256-${hash}`
+        modules[`cas:sha256-${hash}`] = val
+      }
+    } catch (error) {
+      await publication?.abort().catch(() => {})
+      throw error
     }
     const op = await this.#o.submit({
       awaitMaterialized: true,
@@ -1373,6 +1431,7 @@ export class KeyGroups {
         input: { imports: pinned, topics: bindings, ...(Object.keys(modules).length > 0 ? { modules } : {}) },
       }],
     })
+    await publication?.finish()
     const outcome = await op.materialized()
     check(outcome.outcome === 'accepted', `GROUP_TOPICS_BIND_FAILED:${outcome.rejectionCode ?? outcome.outcome}`)
   }
@@ -1467,30 +1526,38 @@ export class KeyGroups {
    * Returns both the public `$keys` updates and any groups that rotated unlinked (needing metadata
    * re-anchored under their new epoch once the admission op materializes).
    */
-  async policyGrantUpdates(target: PolicyMember & GroupMemberKeys): Promise<{ readonly updates: TopicUpdate[]; readonly unlinkedGroups: readonly string[] }> {
-    const updates: TopicUpdate[] = []
+  async policyGrantUpdates(target: PolicyMember & GroupMemberKeys): Promise<PreparedKeyUpdates & { readonly unlinkedGroups: readonly string[] }> {
+    const updates: TopicUpdate[] = [], publications: CasPublication[] = []
     const unlinkedGroups: string[] = []
-    if (!this.#o.privateLog || this.#o.blindHostMode) return { updates, unlinkedGroups }
-    const owners = this.#ownerAccounts()
-    const isAdmin = this.#o.isAdministrator(this.#self)
-    for (const { group, policy } of this.#heldPolicies()) {
-      if (!matchesPolicy(policy, target, owners)) continue
-      const gp = this.keysPolicy(group)
-      if (gp.history === 'from-join') {
-        if (!isAdmin) continue
-        const state = this.keysState().groups[group]
-        const latestIsTree = state !== undefined && isTreeEpochEntry(state.epochs[String(state.currentEpoch)])
-        const wantsTree = gp.distribution === 'tree' || latestIsTree
-        const built = await this.buildRotationUpdate(group, { extraMembers: [target], link: false, ...(wantsTree ? { mode: 'tree' as const } : {}) })
-        updates.push(built.update)
-        unlinkedGroups.push(group)
-        continue
-      }
-      const epochBoxes = await this.sealCurrentEpoch(group, KEYS_REGISTRY, target)
-      if (Object.keys(epochBoxes).length === 0) continue
-      updates.push({ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: target.publicKey, ...await this.#grantBoxes(target.publicKey, epochBoxes, group) } })
+    if (!this.#o.privateLog || this.#o.blindHostMode) return { updates, unlinkedGroups, publications }
+    const append = (built: PreparedKeyUpdate): void => {
+      updates.push(built.update)
+      if (built.publication !== undefined) publications.push(built.publication)
     }
-    return { updates, unlinkedGroups }
+    try {
+      const owners = this.#ownerAccounts()
+      const isAdmin = this.#o.isAdministrator(this.#self)
+      for (const { group, policy } of this.#heldPolicies()) {
+        if (!matchesPolicy(policy, target, owners)) continue
+        const gp = this.keysPolicy(group)
+        if (gp.history === 'from-join') {
+          if (!isAdmin) continue
+          const state = this.keysState().groups[group]
+          const latestIsTree = state !== undefined && isTreeEpochEntry(state.epochs[String(state.currentEpoch)])
+          const wantsTree = gp.distribution === 'tree' || latestIsTree
+          append(await this.buildRotationUpdate(group, { extraMembers: [target], link: false, ...(wantsTree ? { mode: 'tree' as const } : {}) }))
+          unlinkedGroups.push(group)
+          continue
+        }
+        const epochBoxes = await this.sealCurrentEpoch(group, KEYS_REGISTRY, target)
+        if (Object.keys(epochBoxes).length === 0) continue
+        append(await this.#grantUpdate(target.publicKey, epochBoxes, group))
+      }
+      return { updates, unlinkedGroups, publications }
+    } catch (error) {
+      await Promise.all(publications.map(publication => publication.abort().catch(() => {})))
+      throw error
+    }
   }
 
   /**
@@ -1532,7 +1599,7 @@ export class KeyGroups {
       if (plan.remove.length > 0 && isAdmin && plan.desired.includes(this.#self) && gp.rotateOnRemove) {
         const unlinked = gp.history === 'from-join' && plan.grant.length > 0
         const built = await this.buildRotationUpdate(group, { members: this.memberKeys(plan.desired), ...(unlinked ? { link: false } : {}) })
-        const rotation = await this.#submitGroupOp([built.update], scoped(`rot:${group.slice(0, 12)}`))
+        const rotation = await this.#submitPreparedKeyUpdate(built, scoped(`rot:${group.slice(0, 12)}`))
         if ((await rotation.materialized()).outcome !== 'accepted') continue
         if (unlinked) await this.reanchorGroupMetadata(group, rotation.id)
         rotated.push(group)
@@ -1548,7 +1615,7 @@ export class KeyGroups {
         const members = this.memberKeys([...new Set([...plan.holders, ...plan.grant])])
         const op = scoped(`join:${group.slice(0, 12)}`)
         const built = await this.buildRotationUpdate(group, { members, link: false, ...(wantsTree ? { mode: 'tree' as const } : {}) })
-        const rotation = await this.#submitGroupOp([built.update], op)
+        const rotation = await this.#submitPreparedKeyUpdate(built, op)
         if ((await rotation.materialized()).outcome !== 'accepted') continue
         await this.reanchorGroupMetadata(group, rotation.id)
         granted += plan.grant.length
@@ -1560,7 +1627,7 @@ export class KeyGroups {
         if (holdsTree && isAdmin) { await this.api.addMember(group, target.publicKey, op); granted++; continue }
         const epochBoxes = await this.sealCurrentEpoch(group, KEYS_REGISTRY, target)
         if (Object.keys(epochBoxes).length === 0) continue
-        await this.#submitGroupOp([{ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: target.publicKey, ...await this.#grantBoxes(target.publicKey, epochBoxes, group) } }], op)
+        await this.#submitPreparedKeyUpdate(await this.#grantUpdate(target.publicKey, epochBoxes, group), op)
         granted++
       }
     }
@@ -1746,7 +1813,7 @@ export class KeyGroups {
           ...(options.policy === undefined ? {} : { policy: options.policy }),
         },
       })
-      const operation = await this.#submitGroupOp([built.update], options)
+      const operation = await this.#submitPreparedKeyUpdate(built, options)
       // Topics and the member policy are bound inside the group's own encrypted partition
       // (\`chronolog.reducers.<group>\`, names \`g.<group>.<name>\`), never in public \`$reducers\`.
       const topics = options.topics ?? {}
@@ -1842,7 +1909,7 @@ export class KeyGroups {
       if (history === 'from-join') {
         check(isAdmin, 'GROUP_ADMIN_REQUIRED')
         const built = await this.buildRotationUpdate(group, { extraMembers: [target], link: false, ...(wantsTree ? { mode: 'tree' as const } : {}) })
-        const op = await this.#submitGroupOp([built.update], options)
+        const op = await this.#submitPreparedKeyUpdate(built, options)
         if ((await op.materialized()).outcome === 'accepted') {
           await this.reanchorGroupMetadata(group, op.id)
         }
@@ -1850,11 +1917,12 @@ export class KeyGroups {
       }
       if (isAdmin && wantsTree && policy.history !== 'from-join') {
         const built = await this.buildRotationUpdate(group, { mode: 'tree', extraMembers: [target] })
-        if (built.treeRef !== undefined) return this.#submitGroupOp([built.update], options)
+        if (built.treeRef !== undefined) return this.#submitPreparedKeyUpdate(built, options)
+        await built.publication?.abort()
       }
       const epochBoxes = await this.sealCurrentEpoch(group, registry, target)
       check(Object.keys(epochBoxes).length > 0, 'GROUP_KEY_MISSING')
-      return this.#submitGroupOp([{ topic: '$keys', input: { action: 'grantGroupBoxes', group, member: memberPublicKey, ...await this.#grantBoxes(memberPublicKey, epochBoxes, group) } }], options)
+      return this.#submitPreparedKeyUpdate(await this.#grantUpdate(memberPublicKey, epochBoxes, group), options)
     },
 
     /** Remove a member and rotate (forward secrecy): the new epoch is sealed to the remaining members only. */

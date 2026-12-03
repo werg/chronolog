@@ -72,7 +72,7 @@ runVerifyProbe().then(r => console.log(JSON.stringify(r))).catch(err => { consol
 `
 
 function runNodeOnce() {
-  const out = execFileSync('pnpm', ['exec', 'tsx', '-e', NODE_ENTRY], { cwd: root, encoding: 'utf8' })
+  const out = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', NODE_ENTRY], { cwd: root, encoding: 'utf8' })
   return JSON.parse(out.trim().split('\n').pop())
 }
 
@@ -80,12 +80,13 @@ async function runChromium() {
   const req = createRequire(join(root, 'packages/materializer/package.json'))
   let playwright = null
   try {
-    playwright = await import(req.resolve('playwright', { paths: [root] }))
+    playwright = await import('@playwright/test')
   } catch {
     const store = join(root, 'node_modules/.pnpm')
     const dirName = existsSync(store) ? readdirSync(store).filter(d => /^playwright@\d/u.test(d)).sort().at(-1) : undefined
     if (dirName !== undefined) playwright = await import(join(store, dirName, 'node_modules/playwright/index.mjs'))
   }
+  playwright = playwright?.chromium === undefined ? playwright?.default ?? null : playwright
   if (playwright === null) return { skipped: 'playwright not installed' }
 
   const wasmPath = join(req.resolve('@jitl/quickjs-ng-wasmfile-release-sync/package.json'), '../dist/emscripten-module.wasm')
@@ -156,6 +157,7 @@ if (JSON.stringify(nodeA) !== JSON.stringify(nodeB)) {
 
 const chromium = await runChromium()
 if (chromium && typeof chromium === 'object' && 'skipped' in chromium) {
+  if (process.argv.includes('--require-browser')) throw new Error(`Chromium verification is required: ${chromium.skipped}`)
   console.log('Cross-process Node verification determinism OK (Chromium skipped:', chromium.skipped, '):', nodeA)
 } else if (JSON.stringify(nodeA) !== JSON.stringify(chromium)) {
   console.error('Node vs Chromium determinism mismatch:', { node: nodeA, chromium })

@@ -58,6 +58,7 @@ import {
   type SignedClaim,
 } from '@chronolog/protocol'
 import {
+  casRetentionOwner,
   computeCasHash,
   decodeCasNode,
   decodeDerivationNode,
@@ -664,6 +665,15 @@ interface KernelMutableState {
   stateRoot: string
 }
 
+/** Committed fields are replaced together, so a read can hold their references during replay. */
+interface KernelReadState {
+  readonly topics: Readonly<Record<string, JsonValue>>
+  readonly topicHashes: ReadonlyMap<string, string>
+  readonly executionState: ExecutionState
+  readonly liveExecution: Map<string, LiveExecutionPartition>
+  readonly stateRoot: string
+}
+
 export interface KernelMaterializeOptions {
   /**
    * The caller holds every folded op it leaves out of `inputs` (they stay eligible): the kernel
@@ -938,6 +948,17 @@ function extractCasHashes(value: JsonValue, out: Set<string>): void {
   if (value !== null && typeof value === 'object') {
     for (const v of Object.values(value)) extractCasHashes(v, out)
   }
+}
+
+/** Availability roots declared by a complete local cache; no graph traversal or execution. */
+export function materializedCacheRoots(cache: KernelMaterializedCache): ReadonlySet<string> {
+  const roots = new Set<string>(cache.retainedRoots)
+  for (const ref of cache.observationEvidence ?? []) roots.add(ref.slice(11))
+  extractCasHashes(cache.topics, roots)
+  for (const ref of Object.values(cache.executionState)) roots.add(ref.slice(11))
+  for (const hash of cache.archive ?? []) roots.add(hash)
+  for (const checkpoint of cache.checkpoints ?? []) roots.add(checkpoint.hash)
+  return roots
 }
 
 export type { NormalizedSpecSeal } from '@chronolog/protocol'
@@ -1751,12 +1772,15 @@ export class TopicKernel {
 
   /** Persist all dirty execution-state buckets and descriptors durably to CAS. */
   async #commitExecutionNow(): Promise<ExecutionState> {
+    const publication = await this.cas.beginPublication()
     const next: Record<string, string> = { ...this.#executionState }
     for (const [id, part] of this.#liveExecution) {
       if (part.isEmpty) { delete next[id]; continue }
       const wp: CasPartition = id === PUBLIC_PARTITION ? 'public' : 'private'
-      next[id] = await part.commitDurable(this.cas, wp)
+      next[id] = await part.commitDurable(publication.cas, wp)
     }
+    const roots = this.#stateRoots(this.#topics, next, this.#snapshots.values())
+    await publication.finish({ owners: this.#liveOwner === null ? [] : [{ owner: this.#liveOwner, roots: [...this.#withPendingViews(roots)] }] })
     this.#executionState = next
     this.#stateRoot = stateRootFromHashes(this.genesis.privateLog, this.#topics, this.#topicHashes, this.#executionState)
     return { ...this.#executionState }
@@ -1829,8 +1853,10 @@ export class TopicKernel {
   commitMaterializedCache(): Promise<void> {
     return this.#exclusive(async () => {
       await this.#commitExecutionNow()
-      await this.#commitArchive()
-      await this.#commitCheckpoints(this.#cachePartition)
+      const publication = await this.cas.beginPublication()
+      await this.#commitArchive(publication.cas)
+      await this.#commitCheckpoints(this.#cachePartition, publication.cas)
+      await publication.finish({ owners: this.#liveOwner === null ? [] : [{ owner: this.#liveOwner, roots: [...this.#withPendingViews(this.gcRoots())] }] })
     })
   }
 
@@ -1840,6 +1866,11 @@ export class TopicKernel {
 
   #disposed = false
   #mutating: Promise<void> = Promise.resolve()
+  #liveOwner: string | null = null
+  #liveOwnerOpening: Promise<void> | null = null
+  #retentionWrites: Promise<void> = Promise.resolve()
+  readonly #viewReleases = new Set<() => void>()
+  readonly #pendingViewRoots = new Set<ReadonlySet<string>>()
 
   get disposed(): boolean { return this.#disposed }
 
@@ -1859,6 +1890,79 @@ export class TopicKernel {
     this.#describeCache.clear()
     this.#outcomeLog.clear()
     this.#logsDirty = true
+    for (const release of [...this.#viewReleases]) release()
+    this.#retentionWrites = Promise.all([this.#mutating, this.#retentionWrites, this.#liveOwnerOpening]).then(async () => {
+      if (this.#liveOwner !== null) {
+        await this.cas.retention.commit({ owners: [{ owner: this.#liveOwner, release: true }] })
+        this.#liveOwner = null
+      }
+    }).catch(() => undefined) // A failed retirement conservatively retains the graph.
+  }
+
+  /** Wait for queued availability changes; disposal never discards a durable cache or input owner. */
+  get retentionSettled(): Promise<void> { return this.#mutating.then(() => this.#retentionWrites) }
+
+  /**
+   * Capture the last committed state immediately, even while replay is running. A live-owner
+   * transition keeps the old graph until these pending captures have independent durable holds.
+   */
+  async pinState<T>(capture: () => T): Promise<{ readonly value: T; readonly release: () => void }> {
+    if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
+    const roots = this.gcRoots()
+    const value = capture()
+    this.#pendingViewRoots.add(roots)
+    try {
+      await this.#ensureLiveOwner()
+      const held = await this.#createViewOwner(roots)
+      let released = false
+      const release = (): void => {
+        if (released) return
+        released = true
+        this.#viewReleases.delete(release)
+        if (held !== null) this.#retentionWrites = this.#retentionWrites.then(async () => {
+          await this.cas.retention.commit({ owners: [{ owner: held, release: true }] })
+        }).catch(() => undefined)
+      }
+      this.#viewReleases.add(release)
+      if (this.#disposed) { release(); throw new Error('SANDBOX_DISPOSED') }
+      return { value, release }
+    } finally {
+      this.#pendingViewRoots.delete(roots)
+      // Drop the temporary overlap only after publication. This queues behind any replay that
+      // is still preparing its next live roots; the separate view owner now protects the graph.
+      if (!this.#disposed) void this.#exclusive(() => this.#retainStateRoots(this.gcRoots())).catch(() => undefined)
+    }
+  }
+
+  async #createViewOwner(roots: ReadonlySet<string>): Promise<string | null> {
+    if (!this.cas.retention.supported) return null
+    // A capture may arrive while the same helper is waiting to publish a new live owner. It
+    // contends on the revision directly, rather than waiting behind that convenience queue.
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const revision = await this.cas.retention.revision()
+      const owner = casRetentionOwner(revision, `view/${this.logIdHex}`)
+      if (await this.cas.retention.tryCommit(revision, { owners: [{ owner, create: true, roots: [...roots] }] }) !== null) return owner
+    }
+    throw new Error('CAS_RETENTION_CONTENTION')
+  }
+
+  async #ensureLiveOwner(): Promise<void> {
+    if (this.#liveOwner === null && this.cas.retention.supported) {
+      this.#liveOwnerOpening ??= (async () => {
+        this.#liveOwner = (await this.cas.retention.createOwner({ label: `kernel/${this.logIdHex}`, roots: [...this.#withPendingViews(this.gcRoots())] })).owner
+      })()
+      try { await this.#liveOwnerOpening } finally { this.#liveOwnerOpening = null }
+    }
+  }
+
+  #withPendingViews(roots: ReadonlySet<string>): ReadonlySet<string> {
+    const held = new Set(roots)
+    for (const capture of this.#pendingViewRoots) for (const hash of capture) held.add(hash)
+    return held
+  }
+
+  async #retainStateRoots(roots: ReadonlySet<string>): Promise<void> {
+    if (this.#liveOwner !== null) await this.cas.retention.commit({ owners: [{ owner: this.#liveOwner, roots: [...this.#withPendingViews(roots)] }] })
   }
 
   /** Content hash of a committed topic state (or undefined when absent). */
@@ -1915,12 +2019,12 @@ export class TopicKernel {
     return Object.keys(this.#topics)
   }
 
-  #allLiveExecutionView(): ExecutionStateView {
-    const partitions = Object.keys(this.#executionState).sort()
+  #allLiveExecutionView(map = this.#liveExecution, roots = this.#executionState): ExecutionStateView {
+    const partitions = Object.keys(roots).sort()
     const list = []
     for (const id of partitions) {
-      const live = this.#liveExecution.get(id)
-      list.push(live !== undefined ? { id, live } : { id, root: this.#executionState[id]! })
+      const live = map.get(id)
+      list.push(live !== undefined ? { id, live } : { id, root: roots[id]! })
     }
     return { partitions: list }
   }
@@ -2110,14 +2214,24 @@ export class TopicKernel {
     return new Set<string>([...this.#restoredRetainedRoots, ...this.#historicalReducerRoots, ...this.#operationInputRoots])
   }
 
+  /** Immutable declared replay inputs: safe to union across concurrent writers of this log. */
+  inputRoots(): ReadonlySet<string> {
+    return new Set([...this.#immutableInputRoots, ...this.#historicalReducerRoots, ...this.#operationInputRoots,
+      ...(this.observationContext?.refs ?? []).map(ref => ref.slice(11))])
+  }
+
   /** Collect all CAS root hashes reachable from current state + retained suffix snapshots + historical $reducers (for local GC). */
   gcRoots(options: { readonly includeArchive?: boolean } = {}): Set<string> {
+    return this.#stateRoots(this.#topics, this.#executionState, this.#snapshots.values(), options)
+  }
+
+  #stateRoots(topics: Readonly<Record<string, JsonValue>>, executionState: ExecutionState, snapshots: Iterable<KernelSnapshot>, options: { readonly includeArchive?: boolean } = {}): Set<string> {
     const roots = this.#retainedRoots()
     for (const ref of this.observationContext?.refs ?? []) roots.add(ref.slice(11))
     for (const root of this.#immutableInputRoots) roots.add(root)
-    for (const ref of Object.values(this.#executionState)) roots.add(ref.slice(11))
-    extractCasHashes(this.#topics, roots)
-    for (const snap of this.#snapshots.values()) {
+    for (const ref of Object.values(executionState)) roots.add(ref.slice(11))
+    extractCasHashes(topics, roots)
+    for (const snap of snapshots) {
       extractCasHashes(snap.topics, roots)
       for (const ref of Object.values(snap.executionState)) roots.add(ref.slice(11))
     }
@@ -2135,6 +2249,7 @@ export class TopicKernel {
    */
   exportRoots(): Set<string> {
     const roots = this.#retainedRoots()
+    for (const ref of this.observationContext?.refs ?? []) roots.add(ref.slice(11))
     for (const root of this.#immutableInputRoots) roots.add(root)
     for (const ref of Object.values(this.#executionState)) roots.add(ref.slice(11))
     extractCasHashes(this.#topics, roots)
@@ -2189,12 +2304,12 @@ export class TopicKernel {
   }
 
   /** Durably store every archive page not yet stored. */
-  async #commitArchive(): Promise<void> {
+  async #commitArchive(cas: ContentAddressedStore): Promise<void> {
     const pages = this.#pageArchive()
     for (let i = 0; i < pages.length; i++) {
       const page = pages[i]!
       if (page.bytes === null) continue
-      await this.cas.put(page.bytes, [], this.#cachePartition)
+      await cas.put(page.bytes, [], this.#cachePartition)
       if (this.#archivePages[i] === page) this.#archivePages[i] = { ...page, bytes: null }
     }
     this.#committedPages = pages.map(page => page.hash)
@@ -2206,7 +2321,7 @@ export class TopicKernel {
    * content, shared across checkpoints; each links the CAS hashes its value names, so GC keeps
    * the state a checkpoint rewinds to).
    */
-  async #commitCheckpoints(partition: CasPartition): Promise<void> {
+  async #commitCheckpoints(partition: CasPartition, cas: ContentAddressedStore): Promise<void> {
     for (const cp of this.#checkpoints) {
       if (cp.hash !== null || cp.unstorable === true || cp.snapshot === null) continue
       const snap = cp.snapshot
@@ -2219,7 +2334,7 @@ export class TopicKernel {
           if (node === undefined) {
             const refs = new Set<string>()
             extractCasHashes(snap.topics[name]!, refs)
-            node = await this.cas.put(utf8(JSON.stringify(snap.topics[name])), [...refs].sort(), partition)
+            node = await cas.put(utf8(JSON.stringify(snap.topics[name])), [...refs].sort(), partition)
             this.#topicNodes.set(memoKey, node)
           }
           topics[name] = node
@@ -2231,7 +2346,7 @@ export class TopicKernel {
           maxTs: cp.maxTs.toString(), executionState: snap.executionState, stateRoot: snap.stateRoot,
           historyDigests: sorted(snap.historyDigests), topics,
         }
-        cp.hash = await this.cas.put(utf8(JSON.stringify(body)), [...new Set([...Object.values(snap.executionState).map(ref => ref.slice(11)), ...Object.values(topics)])].sort(), partition)
+        cp.hash = await cas.put(utf8(JSON.stringify(body)), [...new Set([...Object.values(snap.executionState).map(ref => ref.slice(11)), ...Object.values(topics)])].sort(), partition)
       } catch (error) {
         if (!(error instanceof Error) || error.message !== 'CAS_CHUNK_TOO_LARGE') throw error
         cp.unstorable = true
@@ -2464,6 +2579,12 @@ export class TopicKernel {
     }
 
     this.#assertSupportedRuntime(reducersConfigOf(cache.topics.$reducers))
+    const retained = this.#stateRoots(cache.topics, cache.executionState, [])
+    for (const root of cache.retainedRoots) retained.add(root)
+    for (const root of cache.archive ?? []) retained.add(root)
+    for (const checkpoint of cache.checkpoints ?? []) retained.add(checkpoint.hash)
+    await this.#retainStateRoots(new Set([...this.gcRoots(), ...retained]))
+
     this.#order = order
     this.#outcomes = cache.outcomes.slice()
     this.#topics = this.blindHostMode && this.genesis.privateLog ? filterPublicTopics(structuredClone(cache.topics)) : structuredClone(cache.topics)
@@ -2510,6 +2631,7 @@ export class TopicKernel {
     if (this.#frontierOrderLength === 0) this.#snapshots.set(0, this.#genesisSnapshot)
     this.#snapshots.set(prefixLen, this.#captureSnapshot(prefixLen))
     this.#cacheRestores++
+    await this.#retainStateRoots(this.gcRoots()).catch(() => undefined)
     return true
   }
 
@@ -2526,6 +2648,16 @@ export class TopicKernel {
     readonly historyDigests: Readonly<Record<string, string>>
     readonly stateRoot: string
   }): Promise<void> {
+    return this.#exclusive(() => this.#bootstrapFromCheckpointNow(checkpoint))
+  }
+
+  async #bootstrapFromCheckpointNow(checkpoint: {
+    readonly topics: Readonly<Record<string, JsonValue>>
+    readonly executionState: ExecutionState
+    readonly historyDigest: string
+    readonly historyDigests: Readonly<Record<string, string>>
+    readonly stateRoot: string
+  }): Promise<void> {
     const computedStateRoot = computeStateRoot(checkpoint.topics, this.genesis.privateLog, checkpoint.executionState)
     if (computedStateRoot !== checkpoint.stateRoot) {
       throw new Error(`CHECKPOINT_STATE_ROOT_MISMATCH: expected ${checkpoint.stateRoot}, got ${computedStateRoot}`)
@@ -2534,6 +2666,7 @@ export class TopicKernel {
       throw new Error('CHECKPOINT_HISTORY_DIGEST_MISMATCH')
     }
     this.#assertSupportedRuntime(reducersConfigOf(checkpoint.topics.$reducers))
+    await this.#retainStateRoots(new Set([...this.gcRoots(), ...this.#stateRoots(checkpoint.topics, checkpoint.executionState, [])]))
     this.#order = []
     this.#outcomes = []
     this.#executionState = { ...checkpoint.executionState }
@@ -2549,6 +2682,7 @@ export class TopicKernel {
     this.#snapshots.set(0, this.#captureSnapshot(0))
     this.#historicalReducerRoots.clear()
     extractReducerCasHashes(this.#topics, this.#historicalReducerRoots)
+    await this.#retainStateRoots(this.gcRoots()).catch(() => undefined)
   }
 
   /**
@@ -2562,6 +2696,7 @@ export class TopicKernel {
 
   async #restoreSnapshotFrontierNow(cache: KernelMaterializedCache): Promise<boolean> {
     if (!await this.#loadCacheBase(cache)) return false
+    await this.#retainStateRoots(new Set([...this.gcRoots(), ...this.#stateRoots(cache.topics, cache.executionState, [])]))
     let maxTs = BigInt(cache.frontierMaxTimestampMs ?? 0n)
     for (const o of cache.outcomes) if (o.authorTimestampMs > maxTs) maxTs = o.authorTimestampMs
     this.#assertSupportedRuntime(reducersConfigOf(cache.topics.$reducers))
@@ -2598,6 +2733,7 @@ export class TopicKernel {
     this.#checkpoints = [{ pos: 0, maxTs, snapshot: this.#captureSnapshot(0), hash: null, last: { authorTimestampMs: maxTs, author: ORDER_KEY_MAX, opId: ORDER_KEY_MAX } }]
     this.#committedCheckpoints = []
     this.#cacheRestores++
+    await this.#retainStateRoots(this.gcRoots()).catch(() => undefined)
     return true
   }
 
@@ -2614,7 +2750,12 @@ export class TopicKernel {
    * second pass must not interleave with it on the shared idempotency and outcome logs.
    */
   #exclusive<T>(work: () => Promise<T>): Promise<T> {
-    const run = this.#mutating.then(work)
+    const run = this.#mutating.then(async () => {
+      if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
+      await this.#ensureLiveOwner()
+      if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
+      return work()
+    })
     this.#mutating = run.then(() => undefined, () => undefined)
     return run
   }
@@ -2796,7 +2937,7 @@ export class TopicKernel {
     let stuck: KernelStuckOp | null = null
     let stuckIndex = this.#stuckIndex
 
-    this.cas.beginBatch()
+    const batch = this.cas.beginBatch()
     try {
       let sliceStart = performance.now()
       for (let i = snapIndex; i < eligible.length; i++) {
@@ -2864,7 +3005,14 @@ export class TopicKernel {
         nextSnapshots.set(nextOrder.length, this.#captureSnapshotFrom(work, nextOrder.length))
       }
       this.#thinSnapshots(nextSnapshots, nextOrder.length, unfold?.cp.pos ?? this.#archive.length)
-      await this.cas.flushBatch()
+      await this.cas.flushBatch(batch, {
+        ...(this.#liveOwner === null ? {} : { retention: {
+          owner: this.#liveOwner,
+          // Captures remain possible while flush awaits storage. Retain both committed states
+          // until the fields below switch synchronously, then trim with pending captures intact.
+          roots: [...new Set([...this.gcRoots(), ...this.#stateRoots(work.topics, work.executionState, nextSnapshots.values())])],
+        } }),
+      })
       // Atomically commit all derived state once replay and CAS flush succeed so concurrent
       // readers never observe a rewound or partially materialized kernel.
       if (unfold !== null) this.#commitUnfold(unfold)
@@ -2883,8 +3031,9 @@ export class TopicKernel {
       this.#stuck = stuck
       this.#stuckIndex = stuck === null ? -1 : stuckIndex
       this.#stuckRetry = false
+      await this.#retainStateRoots(this.gcRoots()).catch(() => undefined)
     } catch (err) {
-      this.cas.rollbackBatch()
+      this.cas.rollbackBatch(batch)
       if (unfold !== null) this.#unfoldFailed = true
       throw err
     }
@@ -4237,11 +4386,21 @@ export class TopicKernel {
 
   /** Execute a pure read-only query against a topic's query() export (or return raw topic state if no query export). */
   async query(topic: string, input: JsonValue = null, topicsOverride?: Readonly<Record<string, JsonValue>>, executionOverride?: ExecutionState, options: {readonly consensus?:boolean} = {}): Promise<JsonValue> {
-    const sourceTopics = topicsOverride ?? this.#topics
+    const held = await this.pinState(() => ({
+      state: this.#captureReadState(),
+      outcomes: this.outcomes,
+      eventsFrom: this.#frontierOrderLength - this.#archive.length,
+    }))
+    try { return await this.#queryNow(topic, input, held.value, topicsOverride, executionOverride, options) }
+    finally { held.release() }
+  }
+
+  async #queryNow(topic: string, input: JsonValue, captured: { readonly state: KernelReadState; readonly outcomes: readonly KernelOperationOutcome[]; readonly eventsFrom: number }, topicsOverride?: Readonly<Record<string, JsonValue>>, executionOverride?: ExecutionState, options: {readonly consensus?:boolean} = {}): Promise<JsonValue> {
+    const sourceTopics = topicsOverride ?? captured.state.topics
     const normalizedInput = normalizeJsonValue(input)
     let cacheKey: string | null = null
     if (topicsOverride === undefined) {
-      cacheKey = `${topic}\0${this.#queryScope(topic)}\0${bytesToHex(encodeCanonicalJsonCbor(normalizedInput))}`
+      cacheKey = `${topic}\0${this.#queryScope(topic, captured.state)}\0${bytesToHex(encodeCanonicalJsonCbor(normalizedInput))}`
       const hit = this.#queryCache.get(cacheKey)
       if (hit !== undefined) {
         // Refresh LRU order and return a defensive clone so callers cannot mutate cached snapshots.
@@ -4262,12 +4421,11 @@ export class TopicKernel {
       : sourceTopics
     const executionState = executionOverride !== undefined
       ? (isPublicOnly ? executionView(executionOverride, PUBLIC_PARTITION, this.genesis.privateLog) : allExecutionView(executionOverride))
-      : (isPublicOnly ? this.#executionViewOf(this.#liveExecution, this.#executionState, PUBLIC_PARTITION) : this.#allLiveExecutionView())
-    const eventsFrom = this.#frontierOrderLength - this.#archive.length
-    const historyRows = this.outcomes
+      : (isPublicOnly ? this.#executionViewOf(captured.state.liveExecution, captured.state.executionState, PUBLIC_PARTITION) : this.#allLiveExecutionView(captured.state.liveExecution, captured.state.executionState))
+    const historyRows = captured.outcomes
       .filter(o => !isPublicOnly || o.visibility === 'public')
       .map((o, idx) => ({
-        seq: eventsFrom + idx,
+        seq: captured.eventsFrom + idx,
         opId: o.opId,
         author: o.author,
         operationId: o.operationId,
@@ -4377,7 +4535,7 @@ export class TopicKernel {
       stateRoot: snap.stateRoot,
     }
 
-    this.cas.beginBatch()
+    const batch = this.cas.beginBatch()
     try {
       for (let i = snapIndex; i < targetLen; i++) {
         const entry = this.#order[i]!
@@ -4399,9 +4557,9 @@ export class TopicKernel {
       }
       await this.#syncExecutionState(work)
       // Keep ephemeral replay writes out of persisted CAS (rollbackBatch discards uncommitted staging)
-      this.cas.rollbackBatch()
+      this.cas.rollbackBatch(batch)
     } catch (err) {
-      this.cas.rollbackBatch()
+      this.cas.rollbackBatch(batch)
       throw err
     }
 
@@ -4458,7 +4616,14 @@ export class TopicKernel {
 
   /** Collect exported command/query descriptions across all bound topics (for MCP & scoped tools). */
   async describe(): Promise<Readonly<Record<string, JsonValue>>> {
-    const pubConfig = reducersConfigOf(this.#topics.$reducers)
+    const held = await this.pinState(() => this.#captureReadState())
+    try { return await this.#describeNow(held.value) }
+    finally { held.release() }
+  }
+
+  async #describeNow(captured: KernelReadState): Promise<Readonly<Record<string, JsonValue>>> {
+    const sourceTopics = captured.topics
+    const pubConfig = reducersConfigOf(sourceTopics.$reducers)
     const entries: { readonly topic: string; readonly binding: TopicBindingConfig; readonly cfg: ReducersConfig }[] = []
     const seen = new Set<string>()
     for (const [topic, binding] of Object.entries(pubConfig.topics)) {
@@ -4466,11 +4631,11 @@ export class TopicKernel {
       entries.push({ topic, binding, cfg: pubConfig })
     }
     if (this.genesis.privateLog && !this.blindHostMode) {
-      for (const name of Object.keys(this.#topics)) {
+      for (const name of Object.keys(sourceTopics)) {
         const group = privateReducersGroupOf(name)
         if (group === null) continue
         let cfg: ReducersConfig
-        try { cfg = effectiveReducersConfigOf(this.#topics, group, true) } catch { continue }
+        try { cfg = effectiveReducersConfigOf(sourceTopics, group, true) } catch { continue }
         for (const [topic, binding] of Object.entries(cfg.topics)) {
           if (seen.has(topic) || topic.startsWith(PRIVATE_REDUCERS_PREFIX) || topic.startsWith(PRIVATE_SEALS_PREFIX) || topic.startsWith(PRIVATE_PUBLICATIONS_PREFIX)) continue
           seen.add(topic)
@@ -4482,14 +4647,14 @@ export class TopicKernel {
     const liveKeys = new Set<string>()
     for (const { topic, binding, cfg: reducersConfig } of entries) {
       if (this.blindHostMode && this.genesis.privateLog && !isControlTopic(topic)) continue
-      const key = `${topic}\0${this.#queryScope(topic)}`
+      const key = `${topic}\0${this.#queryScope(topic, captured)}`
       liveKeys.add(key)
       if (this.#describeCache.has(key)) {
         const hit = this.#describeCache.get(key)
         if (hit !== undefined) out[topic] = structuredClone(hit)
         continue
       }
-      const state = Object.hasOwn(this.#topics, topic) ? this.#topics[topic]! : null
+      const state = Object.hasOwn(sourceTopics, topic) ? sourceTopics[topic]! : null
       const publicOnly = this.genesis.privateLog && isControlTopic(topic)
       const casPartition: CasPartition = !this.genesis.privateLog || publicOnly ? 'public' : 'private'
       const res = await this.sandbox.invoke({
@@ -4502,11 +4667,11 @@ export class TopicKernel {
         moduleSpecifier: binding.module,
         exportName: binding.export ?? 'default',
         method: 'describe',
-        executionState: executionView(this.#executionState, casPartition === 'public' ? PUBLIC_PARTITION : partitionOfTopic(this.genesis.privateLog, this.#topics, topic), this.genesis.privateLog),
+        executionState: executionView(captured.executionState, casPartition === 'public' ? PUBLIC_PARTITION : partitionOfTopic(this.genesis.privateLog, sourceTopics, topic), this.genesis.privateLog),
         publicOnly,
         state,
         payload: null,
-        topics: publicOnly ? filterPublicTopics(this.#topics) : this.#topics,
+        topics: publicOnly ? filterPublicTopics(sourceTopics) : sourceTopics,
         ...(binding.config === undefined ? {} : { config: binding.config }),
         cas: this.cas,
         casPartition,
@@ -4516,23 +4681,30 @@ export class TopicKernel {
         local: true,
       })
       if (res.ok) out[topic] = res.value
-      this.#describeCache.set(key, res.ok ? structuredClone(res.value) : undefined)
+      if (this.#topics === sourceTopics) this.#describeCache.set(key, res.ok ? structuredClone(res.value) : undefined)
     }
-    for (const key of [...this.#describeCache.keys()]) if (!liveKeys.has(key)) this.#describeCache.delete(key)
+    if (this.#topics === sourceTopics) {
+      for (const key of [...this.#describeCache.keys()]) if (!liveKeys.has(key)) this.#describeCache.delete(key)
+    }
     return out
+  }
+
+  #captureReadState(): KernelReadState {
+    return { topics: this.#topics, topicHashes: this.#topicHashes, executionState: this.#executionState,
+      liveExecution: this.#liveExecution, stateRoot: this.#stateRoot }
   }
 
   /**
    * Cache scope for read-only calls on `topic`: everything such a call can observe. Control topics on
    * private logs can only observe control topics (partition rule), so app writes never invalidate them.
    */
-  #queryScope(topic: string): string {
+  #queryScope(topic: string, captured: KernelReadState): string {
     if (this.genesis.privateLog && isControlTopic(topic)) {
       let scope = ''
-      for (const [name, hash] of this.#topicHashes) if (isControlTopic(name)) scope += `${name}=${hash};`
-      return `${scope}execution:${this.#executionState[PUBLIC_PARTITION] ?? ''}`
+      for (const [name, hash] of captured.topicHashes) if (isControlTopic(name)) scope += `${name}=${hash};`
+      return `${scope}execution:${captured.executionState[PUBLIC_PARTITION] ?? ''}`
     }
-    return this.#stateRoot
+    return captured.stateRoot
   }
 
   /**
@@ -4540,6 +4712,18 @@ export class TopicKernel {
    * persisted CAS, kernel state, or outcomes (ephemeral dry-run).
    */
   async simulate(entry: KernelOperationInput): Promise<{
+    readonly ok: boolean
+    readonly outcome: 'accepted' | 'rejected'
+    readonly rejectionCode: string | null
+    readonly rejectionDetail?: string
+    readonly events: readonly EmittedKernelEvent[]
+    readonly changedTopics: readonly string[]
+    readonly stateRoot: string
+  }> {
+    return this.#exclusive(() => this.#simulateNow(entry))
+  }
+
+  async #simulateNow(entry: KernelOperationInput): Promise<{
     readonly ok: boolean
     readonly outcome: 'accepted' | 'rejected'
     readonly rejectionCode: string | null
@@ -4562,7 +4746,7 @@ export class TopicKernel {
     }
     const opIdHex = bytesToHex(entry.opId)
     const authorHex = bytesToHex(entry.core.author)
-    this.cas.beginBatch()
+    const batch = this.cas.beginBatch()
     try {
       let step = await this.#applyOne(work, entry, opIdHex, authorHex)
       while (step.kind === 'missing' && step.dependency.startsWith('cas/')) {
@@ -4590,7 +4774,7 @@ export class TopicKernel {
         stateRoot: work.stateRoot,
       }
     } finally {
-      this.cas.rollbackBatch()
+      this.cas.rollbackBatch(batch)
     }
   }
 

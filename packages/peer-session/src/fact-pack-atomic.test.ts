@@ -18,6 +18,7 @@ function adapter(store: MemoryBytesStore, overrides: Partial<BytesStore> = {}): 
   return {
     get: key => store.get(key), put: (key, bytes) => store.put(key, bytes),
     compareAndSwap: (key, expected, next, options) => store.compareAndSwap(key, expected, next, options),
+    conditionalBatch: (condition, changes, options) => store.conditionalBatch(condition, changes, options),
     delete: key => store.delete(key), deleteMany: keys => store.deleteMany(keys),
     putMany: entries => store.putMany(entries), keys: prefix => store.keys(prefix),
     latestChangeSeq: () => store.latestChangeSeq(), readChangesSince: seq => store.readChangesSince(seq),

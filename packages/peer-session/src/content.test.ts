@@ -36,13 +36,20 @@ describe('encrypted resumable content', () => {
 
   it('retains exact encrypted bytes after uncertain writes and uncertain commit acknowledgments', async () => {
     const f = await contentFixture(); cleanup.push(f.close)
-    const content = f.contents[0]!, store = f.stores[0]!, put = store.put.bind(store)
+    const content = f.contents[0]!, store = f.stores[0]!, put = store.put.bind(store), conditionalBatch = store.conditionalBatch.bind(store)
     const upload = await content.stage({ bytes: 5 }), bytes = payload(5)
     let failWrite = true, failCommit = true
     store.put = async (key, value) => {
       await put(key, value)
       if (failWrite && key.endsWith('/chunk/0')) { failWrite = false; throw new Error('LOST_WRITE_REPLY') }
-      if (failCommit && key.endsWith(`/stage/${upload.id}`) && decodeRecord<{ committed: unknown }>(value).committed !== null) { failCommit = false; throw new Error('LOST_COMMIT_REPLY') }
+    }
+    store.conditionalBatch = async (condition, changes, options) => {
+      const committed = await conditionalBatch(condition, changes, options)
+      const stage = changes.find(change => change.key.endsWith(`/stage/${upload.id}`))
+      if (committed && failCommit && stage?.value && decodeRecord<{ committed: unknown }>(stage.value).committed !== null) {
+        failCommit = false; throw new Error('LOST_COMMIT_REPLY')
+      }
+      return committed
     }
     await expect(upload.write(0, bytes)).rejects.toThrow('LOST_WRITE_REPLY')
     const before = await store.get(`content/${f.applicationId}/stage/${upload.id}/chunk/0`)

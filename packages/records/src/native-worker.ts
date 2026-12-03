@@ -62,19 +62,31 @@ function run(store, method, args) {
     store.put.run(args.key, blob(args.value)); store.used = next
     return undefined
   }
-  if (method === 'compareAndSwap') {
-    validate(store, args.key, args.value)
-    if (args.expected !== null && !(args.expected instanceof Uint8Array)) error('BYTES_STORE_COMPARE_INVALID')
+  if (method === 'conditionalBatch') {
+    const { key, expected } = args.condition
+    validate(store, key)
+    if (expected !== null && !(expected instanceof Uint8Array)) error('BYTES_STORE_COMPARE_INVALID')
+    if (!Array.isArray(args.changes) || args.changes.length > 128) error('BYTES_STORE_BATCH_LIMIT')
+    const seen = new Set()
+    for (const change of args.changes) {
+      validate(store, change.key, change.value === null ? undefined : change.value)
+      if (seen.has(change.key)) error('BYTES_STORE_DUPLICATE_KEY')
+      seen.add(change.key)
+    }
     db.exec('BEGIN IMMEDIATE')
     try {
-      const current = store.get.get(args.key)?.value ?? null
-      if (args.expected === null ? current !== null : current === null || args.expected.length !== current.length ||
-        !args.expected.every((byte, index) => byte === current[index])) {
+      const current = store.get.get(key)?.value ?? null
+      if (expected === null ? current !== null : current === null || expected.length !== current.length ||
+        !expected.every((byte, index) => byte === current[index])) {
         db.exec('ROLLBACK'); return false
       }
-      const next = store.used - (current?.length ?? 0) + args.value.length
+      let next = store.used
+      for (const change of args.changes) next = next - Number(store.size.get(change.key)?.bytes ?? 0) + (change.value?.length ?? 0)
       if (next > store.quota) error('BYTES_STORE_QUOTA_EXCEEDED')
-      store.put.run(args.key, blob(args.value))
+      for (const change of args.changes) {
+        if (change.value === null) store.remove.run(change.key)
+        else store.put.run(change.key, blob(change.value))
+      }
       db.exec('COMMIT'); store.used = next
       return true
     } catch (cause) { try { db.exec('ROLLBACK') } catch {} throw cause }

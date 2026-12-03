@@ -41,6 +41,9 @@ jobs:
         id: chromium
         if: ${{ !cancelled() && steps.session_artifacts.outcome == 'success' }}
         run: pnpm exec playwright install --with-deps chromium webkit
+      - name: Verify identical computation hashes in Node and Chromium
+        if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
+        run: pnpm test:verify-determinism --require-browser
       - name: Qualify portable SharedWorker and DedicatedWorker RTC endpoints
         if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
         run: pnpm exec tsx tools/test-worker-webrtc-endpoint.ts

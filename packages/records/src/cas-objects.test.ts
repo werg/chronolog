@@ -135,14 +135,14 @@ describe('Unified CAS Merkle-DAG objects', () => {
     expect(decoded.chunks.map(c => c.hash)).toEqual([c1, c2])
 
     // Pin root -> GC with empty roots still keeps root + both chunks!
-    cas.pin(root)
+    await cas.pin(root)
     const gc1 = await cas.collectGarbage([])
     expect(gc1.kept).toBe(3)
     expect(gc1.deleted).toBe(0)
     expect(casRef(root)).toBe(`cas:sha256-${root}`)
 
     // Unpin -> deleteNodes removes them cleanly
-    cas.unpin(root)
+    await cas.unpin(root)
     const deleted = await cas.deleteNodes([root, c1, c2], 'public')
     expect(deleted).toBe(3)
     expect(await cas.get(root, 'public')).toBeNull()

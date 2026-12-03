@@ -128,6 +128,7 @@ function recording(store: MemoryBytesStore): { store: BytesStore; reads: string[
     getMany: async keys => { const vs = await Promise.all(keys.map(k => store.get(k))); keys.forEach((k, i) => { if (vs[i] !== null) reads.push(k) }); return vs },
     put: (k, v) => store.put(k, v),
     compareAndSwap: (key, expected, next, options) => store.compareAndSwap(key, expected, next, options),
+    conditionalBatch: (condition, changes, options) => store.conditionalBatch(condition, changes, options),
     putMany: entries => store.putMany(entries),
     delete: k => store.delete(k),
     deleteMany: ks => store.deleteMany(ks),
@@ -197,7 +198,7 @@ describe('warm open reads keys, not history', () => {
       // (the modules of the calls it makes, a root or two), whatever the history length.
       expect(reads.filter(factKey)).toEqual([])
       expect(reads.filter(k => k.startsWith('cas/')).length).toBeLessThan(12)
-      expect(reads.length).toBeLessThan(25)
+      expect(reads.length, reads.join('\n')).toBeLessThan(25)
       expect(perfCounters()['envelope.decrypt'] ?? 0).toBe(0)
 
       // Held means stored: inspection, get and retry describe the unread ops exactly.
