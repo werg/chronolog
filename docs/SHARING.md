@@ -34,6 +34,8 @@ await target.observations.connect({
 await target.observations.receive(await source.observations.share('device-access', target.logId));
 ```
 
+Observation methods that return an operation accept a second `{operationId, authorTimestampMs}` argument. Keep the chosen `operationId` to inspect or retry the same signed operation through `session.operations`. By default, native owner attachments scope that ID to the authenticated client, including observation calls; returned handles support the usual `materialized()` and `inspect()` methods. A trusted attachment explicitly configured to preserve operation IDs keeps that separate policy.
+
 `full-replay` is explicit consent to disclose the **verification history**, not merely the resulting field. Public-control exports of private logs exclude encrypted application history. Never use full replay to promise hidden source inputs.
 
 A disclosure wrapper binds a reusable computation certificate to the target, export name and source policy projection from the **same replay and coverage**. `$exports` definitions have immutable projection and audience; withdraw the definition and create a new name to change either. Withdrawal disables reliance; retained witnesses can still prove withdrawal. It cannot erase plaintext or keys already shared. Target `disconnect` returns a disabled relationship with no usable result.

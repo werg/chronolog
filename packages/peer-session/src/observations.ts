@@ -10,6 +10,9 @@ import {
 import type { ApplicationSession } from './session.js'
 import type { AdmissionEvidence } from '@chronolog/authority'
 import type { SessionCasNode } from './session-model.js'
+import { opFields } from './key-groups.js'
+
+type OpOptions = { readonly operationId?: string; readonly authorTimestampMs?: bigint }
 
 export interface ObservationPacket {
   readonly certificate: ObservationCertificate
@@ -53,7 +56,7 @@ export class SessionObservations {
   close():void { this.#closed=true;clearTimeout(this.#maintenanceTimer) }
 
   /** Bind a source's device-grant semantics to target-local roles. */
-  async trustDevices(input:{readonly source:string;readonly replaceDevices?:readonly string[];readonly policy:{readonly topic:string;readonly accountId?:string;readonly writer?:boolean;readonly administrator?:boolean;readonly publisher?:boolean;readonly scopes?:readonly string[]}}) {
+  async trustDevices(input:{readonly source:string;readonly replaceDevices?:readonly string[];readonly policy:{readonly topic:string;readonly accountId?:string;readonly writer?:boolean;readonly administrator?:boolean;readonly publisher?:boolean;readonly scopes?:readonly string[]}}, options: OpOptions = {}) {
     await this.options.session.recordKeyExposures()
     const keys=this.options.session.topic('$keys') as {groups?:Record<string,{currentEpoch:number;epochs:Record<string,{mailboxVerifyKey?:string}>}>} | null
     for (const [group,state] of Object.entries(keys?.groups??{})) {
@@ -62,7 +65,7 @@ export class SessionObservations {
         if((await repair.operation.materialized()).outcome!=='accepted')throw new Error('OBSERVATION_KEY_MIGRATION_REQUIRED')
       }
     }
-    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$admission',input:{source:input.source,policy:input.policy,...(input.replaceDevices ? {replaceDevices:input.replaceDevices} : {}),action:'setObservationSource'}}]})
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,...opFields(options),updates:[{topic:'$admission',input:{source:input.source,policy:input.policy,...(input.replaceDevices ? {replaceDevices:input.replaceDevices} : {}),action:'setObservationSource'}}]})
   }
 
   /** A source-controlled grant is specific to one target, key set and permanent generation. */
@@ -81,16 +84,16 @@ export class SessionObservations {
     return {source:this.options.logId,generation,packet:await this.share('grant-'+generation,input.target)}
   }
 
-  async revokeDevice(generation:string) {
-    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$devices',input:{action:'revoke',generation}}]})
+  async revokeDevice(generation:string, options: OpOptions = {}) {
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,...opFields(options),updates:[{topic:'$devices',input:{action:'revoke',generation}}]})
   }
 
-  async admitDevice(input:{readonly packet:ObservationPacket;readonly source:string;readonly generation:string;readonly publicKey:string;readonly wrapKey:string;readonly pqWrapKey?:string}) {
+  async admitDevice(input:{readonly packet:ObservationPacket;readonly source:string;readonly generation:string;readonly publicKey:string;readonly wrapKey:string;readonly pqWrapKey?:string}, options: OpOptions = {}) {
     await this.receive(input.packet)
     const state=this.options.session.topic('$admission') as {admission?:{observationSources?:Record<string,{reader?:boolean;writer?:boolean;administrator?:boolean;publisher?:boolean;scopes?:string[]}>}} | null
     const grant=state?.admission?.observationSources?.[input.source]
     if (!grant) throw new Error('OBSERVATION_SOURCE_NOT_CONFIGURED')
-    return this.options.session.admitMember({...grant,publicKey:input.publicKey,wrapKey:input.wrapKey,...(input.pqWrapKey ? {pqWrapKey:input.pqWrapKey} : {}),observed:{source:input.source,generation:input.generation}})
+    return this.options.session.admitMember({...grant,...opFields(options),publicKey:input.publicKey,wrapKey:input.wrapKey,...(input.pqWrapKey ? {pqWrapKey:input.pqWrapKey} : {}),observed:{source:input.source,generation:input.generation}})
   }
 
   async export(projection: ObservationProjection): Promise<ObservationPacket> {
@@ -128,7 +131,7 @@ export class SessionObservations {
   }
 
   /** A target-local grant to observe. It conveys no source membership or key material. */
-  async connect(input: { readonly name: string; readonly source: string; readonly projection: ObservationProjection; readonly exportName?: string }) {
+  async connect(input: { readonly name: string; readonly source: string; readonly projection: ObservationProjection; readonly exportName?: string }, options: OpOptions = {}) {
     await this.options.flush()
     const reducers = this.options.session.topic('$reducers') as { topics?: Record<string, {module?: string}> } | null
     const binding = reducers?.topics?.$observations
@@ -137,7 +140,7 @@ export class SessionObservations {
       const result = await op.materialized()
       if (result.outcome !== 'accepted') throw new Error(`OBSERVATION_BINDING_REJECTED:${result.rejectionCode}`)
     } else if (binding.module !== 'chronolog/observations') throw new Error('OBSERVATION_BINDING_CONFLICT')
-    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$observations',input:{name:input.name,source:input.source,projection:input.projection,...(input.exportName ? {exportName:input.exportName} : {}),action:'configure'} as unknown as JsonValue}]})
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,...opFields(options),updates:[{topic:'$observations',input:{name:input.name,source:input.source,projection:input.projection,...(input.exportName ? {exportName:input.exportName} : {}),action:'configure'} as unknown as JsonValue}]})
   }
 
   /** Durable evidence is independent of the operation outcomes it may retract. */
@@ -159,13 +162,13 @@ export class SessionObservations {
 
   async get(name: string) { return (await this.options.session.query('$observations',{name})).value }
 
-  async disconnect(name: string) {
-    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$observations',input:{action:'disable',name}}]})
+  async disconnect(name: string, options: OpOptions = {}) {
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,...opFields(options),updates:[{topic:'$observations',input:{action:'disable',name}}]})
   }
 
 
   /** Full-replay consent includes verification history, not just the projected value. */
-  async defineExport(input: {readonly name:string;readonly projection:ObservationProjection;readonly recipients:readonly string[];readonly disclosure:'full-replay'}) {
+  async defineExport(input: {readonly name:string;readonly projection:ObservationProjection;readonly recipients:readonly string[];readonly disclosure:'full-replay'}, options: OpOptions = {}) {
     await this.options.flush()
     const reducers = this.options.session.topic('$reducers') as {topics?:Record<string,{module?:string}>} | null
     const binding = reducers?.topics?.$exports
@@ -174,12 +177,12 @@ export class SessionObservations {
       const result = await op.materialized()
       if (result.outcome !== 'accepted') throw new Error(`OBSERVATION_BINDING_REJECTED:${result.rejectionCode}`)
     } else if (binding.module !== 'chronolog/exports') throw new Error('OBSERVATION_BINDING_CONFLICT')
-    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$exports',input:{name:input.name,projection:input.projection,recipients:input.recipients,disclosure:input.disclosure,action:'define'} as unknown as JsonValue}]})
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,...opFields(options),updates:[{topic:'$exports',input:{name:input.name,projection:input.projection,recipients:input.recipients,disclosure:input.disclosure,action:'define'} as unknown as JsonValue}]})
   }
 
   /** Disable reliance on an export; retained replay witnesses can still prove its withdrawal. */
-  async withdrawExport(name:string) {
-    return this.options.session.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$exports',input:{action:'withdraw',name}}]})
+  async withdrawExport(name:string, options: OpOptions = {}) {
+    return this.options.session.submit({visibility:'public',awaitMaterialized:true,...opFields(options),updates:[{topic:'$exports',input:{action:'withdraw',name}}]})
   }
 
   async share(name:string,target:string):Promise<ObservationPacket> {

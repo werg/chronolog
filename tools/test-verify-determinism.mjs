@@ -124,7 +124,7 @@ globalThis.__verifyResult = runVerifyProbe(mod).then(r => JSON.stringify(r), e =
 
   let browser
   try {
-    browser = await playwright.chromium.launch()
+    browser = await playwright.chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined })
   } catch (e) {
     return { skipped: String(e).split('\n')[0] }
   }
