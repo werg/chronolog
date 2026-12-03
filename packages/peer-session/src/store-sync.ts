@@ -38,6 +38,7 @@ export class StoreChangeFeed {
   readonly #prefix: string
   readonly #ignore: ReadonlySet<string>
   #lastSeq: number
+  pendingMaterialization = false
 
   /**
    * @param prefix log key prefix with trailing slash (`v2/<logId>/`)
@@ -59,32 +60,34 @@ export class StoreChangeFeed {
 
   /**
    * Drain the change feed. Stores may page it (IndexedDB returns at most 4096 changes per call).
-   * The cursor advances only over changes actually read here, never past a sibling's commit; this
+   * Acknowledge the cursor only after the caller applies the complete batch. This
    * replica's own writes are in the feed too (callers skip keys they already hold). When the store
    * pruned its changelog below the cursor, every entry is returned for a rescan.
    */
-  async drain(): Promise<StoreChanges> {
+  async drain(): Promise<StoreChanges & { acknowledge(): void }> {
     const store = this.#store
-    if (store.readChangesSince === undefined) return { kind: 'keys', keys: [] }
+    let cursor = this.#lastSeq
+    const acknowledge = (): void => { this.#lastSeq = cursor }
+    if (store.readChangesSince === undefined) return { kind: 'keys', keys: [], acknowledge }
     const keys = new Set<string>()
     for (;;) {
-      const { latestSeq, changes, reset } = await store.readChangesSince(this.#lastSeq)
+      const { latestSeq, changes, reset } = await store.readChangesSince(cursor)
       if (reset === true) {
         const entries = await readAllStoreEntries(this.#store)
-        this.#lastSeq = latestSeq
-        return { kind: 'rescan', entries: entries.filter(entry => this.relevant(entry.key)) }
+        cursor = latestSeq
+        return { acknowledge, kind: 'rescan', entries: entries.filter(entry => this.relevant(entry.key)) }
       }
-      let next = this.#lastSeq
+      let next = cursor
       for (const ch of changes) {
         if (ch.seq > next) next = ch.seq
         if (!ch.deleted && this.relevant(ch.key)) keys.add(ch.key)
       }
       if (changes.length === 0) next = Math.max(next, latestSeq)
-      if (next <= this.#lastSeq) break
-      this.#lastSeq = next
+      if (next <= cursor) break
+      cursor = next
       if (changes.length === 0) break
     }
-    return { kind: 'keys', keys: [...keys] }
+    return { acknowledge, kind: 'keys', keys: [...keys] }
   }
 }
 
@@ -96,16 +99,16 @@ export async function syncStoreChanges(feed: StoreChangeFeed, store: BytesStore,
   readonly holds: (key: string) => boolean
   readonly indexCas: (entry: BytesStoreEntry) => void
   readonly ingest: (entry: BytesStoreEntry) => Promise<boolean>
+  readonly materialize: () => Promise<void>
 }): Promise<boolean> {
   const changes = await feed.drain()
-  let changed = false
   const ingest = async (entry: BytesStoreEntry): Promise<void> => {
     if (deps.holds(entry.key)) return
     if (entry.key.startsWith('cas/')) {
       deps.indexCas(entry)
-      if (deps.holds(entry.key)) changed = true
+      if (deps.holds(entry.key)) feed.pendingMaterialization = true
     } else if (await deps.ingest(entry)) {
-      changed = true
+      feed.pendingMaterialization = true
     }
   }
   if (changes.kind === 'rescan') {
@@ -117,5 +120,9 @@ export async function syncStoreChanges(feed: StoreChangeFeed, store: BytesStore,
       if (value !== null) await ingest({ key, value })
     }
   }
+  const changed = feed.pendingMaterialization
+  if (changed) await deps.materialize()
+  changes.acknowledge()
+  feed.pendingMaterialization = false
   return changed
 }

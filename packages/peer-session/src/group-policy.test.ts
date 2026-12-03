@@ -44,6 +44,11 @@ describe('key groups by policy', () => {
     const open = (d: typeof admin) => createApplicationSession({ device: d!, genesis: created.genesisBytes, casNodes: created.casNodes, ...(d === admin ? { epochKeys } : {}) })
     const [sA, sW, sR] = await Promise.all([open(admin), open(writer), open(reader)])
     try {
+      const initialGroups = sA.groups.list()
+      await expect(sA.groups.create({ members: [], memberPolicy: { label: 'x'.repeat(65), members: ['owner'] } }))
+        .rejects.toThrow('MEMBER_POLICY_INVALID')
+      expect(sA.groups.list()).toEqual(initialGroups)
+
       // A group for writers (and up), with its topic bound privately.
       const stats = await sA.groups.create({
         members: [],

@@ -17,34 +17,42 @@ functions:
   content_aad/2
 
 rule InitIdentities:
-  [ Fr(~skParent), Fr(~skChildOnly) ]
-  --[ ParentMember($P), ChildOnlyMember($C) ]->
-  [ !Key($P, ~skParent), !Pub($P, pk(~skParent)),
-    !Key($C, ~skChildOnly), !Pub($C, pk(~skChildOnly)),
+  [ Fr(~P), Fr(~C), Fr(~skParent), Fr(~skChildOnly) ]
+  --[ ParentMember(~P), ChildOnlyMember(~C) ]->
+  [ !ParentKey(~P, ~skParent), !ParentPub(~P, pk(~skParent)),
+    !ChildKey(~C, ~skChildOnly), !ChildPub(~C, pk(~skChildOnly)),
     Out(pk(~skParent)), Out(pk(~skChildOnly)) ]
 
 rule CompromiseChildOnlyMember:
-  [ !Key($C, ~skC) ]
-  --[ Compromised($C) ]->
+  [ !ChildKey(C, ~skC) ]
+  --[ Compromised(C) ]->
   [ Out(~skC) ]
+
+rule CompromiseParentMember:
+  [ !ParentKey(P, ~skP) ]
+  --[ Compromised(P) ]->
+  [ Out(~skP) ]
 
 /* Parent encrypts attachment under parent logId ($LParent) and seals epoch key only to parent member */
 rule ParentEncryptAttachment:
-  [ !Pub($P, pkP), Fr(~kParent), Fr(~secretDoc) ]
+  [ !ParentPub(P, pkP), Fr(~kParent), Fr(~secretDoc) ]
   --[ ParentSecret($LParent, ~secretDoc) ]->
   [ !ParentScope($LParent, ~kParent),
     Out(aenc(<$LParent, ~kParent>, pkP)),
     Out(senc(~secretDoc, hkdf(~kParent, content_aad($LParent, 'app')))) ]
 
-/* Branch creates fresh child epoch key ($LChild) and grants it to child-only member $C */
+/* Branch creates fresh child epoch key ($LChild) and grants it to child-only member C */
 rule BranchChildGrant:
   [ !ParentScope($LParent, ~kParent),
-    !Pub($P, pkP),
-    !Pub($C, pkC),
+    !ParentPub(P, pkP),
+    !ChildPub(C, pkC),
     Fr(~kChild) ]
-  --[ ChildGrant($LChild, $C) ]->
+  --[ ChildGrant($LChild, C, ~kChild) ]->
   [ Out(aenc(<$LChild, ~kChild>, pkP)),
     Out(aenc(<$LChild, ~kChild>, pkC)) ]
+
+lemma child_member_can_decrypt_child_epoch: exists-trace
+  "Ex L C k #i #j #c. ChildGrant(L, C, k) @ #i & Compromised(C) @ #c & K(k) @ #j"
 
 /* Child membership (even if compromised) NEVER reveals parent attachment plaintext */
 lemma child_grant_never_leaks_parent_content:

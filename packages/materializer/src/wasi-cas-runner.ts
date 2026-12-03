@@ -40,13 +40,7 @@ interface VirtualFd {
   readonly writable: boolean
   offset: number
   data: Uint8Array
-}
-
-function concatChunks(a: Uint8Array, b: Uint8Array): Uint8Array {
-  const out = new Uint8Array(a.byteLength + b.byteLength)
-  out.set(a, 0)
-  out.set(b, a.byteLength)
-  return out
+  append?: boolean
 }
 
 export interface WasiCasRunnerOptions {
@@ -159,6 +153,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
     }
 
     const outFiles = new Map<string, Uint8Array>()
+    const dataOf = (entry: VirtualFd): Uint8Array => entry.kind === 'file' && entry.writable ? outFiles.get(entry.path.slice('out/'.length))! : entry.data
     const fds = new Map<number, VirtualFd>([
       [0, { kind: 'stdio', path: '/dev/stdin', writable: false, offset: 0, data: new Uint8Array(0) }],
       [1, { kind: 'stdio', path: '/dev/stdout', writable: true, offset: 0, data: new Uint8Array(0) }],
@@ -252,7 +247,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
         oflags: number,
         _rightsBase: bigint,
         _rightsInheriting: bigint,
-        _fdFlags: number,
+        fdFlags: number,
         outFdPtr: number,
       ): number {
         const dir = fds.get(dirFd)
@@ -268,10 +263,10 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
           if (outKey.length === 0) return ERRNO_INVAL
           const existing = outFiles.get(outKey)
           if (existing === undefined && !wantsCreate) return ERRNO_NOENT
-          const initial = wantsTrunc || existing === undefined ? new Uint8Array(0) : existing.slice()
+          const initial = wantsTrunc || existing === undefined ? new Uint8Array(0) : existing
           outFiles.set(outKey, initial)
           const fd = nextFd++
-          fds.set(fd, { kind: 'file', path: norm, writable: true, offset: 0, data: initial })
+          fds.set(fd, { kind: 'file', path: norm, writable: true, offset: 0, append: (fdFlags & 1) !== 0, data: new Uint8Array(0) })
           memView().setUint32(outFdPtr, fd, true)
           return ERRNO_SUCCESS
         }
@@ -292,10 +287,11 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
         for (let i = 0; i < iovsLen; i++) {
           const ptr = dv.getUint32(iovsPtr + i * 8, true)
           const len = dv.getUint32(iovsPtr + i * 8 + 4, true)
-          const avail = Math.max(0, entry.data.byteLength - entry.offset)
+          const data = dataOf(entry)
+          const avail = Math.max(0, data.byteLength - entry.offset)
           const toRead = Math.min(len, avail)
           if (toRead > 0) {
-            u8.set(entry.data.subarray(entry.offset, entry.offset + toRead), ptr)
+            u8.set(data.subarray(entry.offset, entry.offset + toRead), ptr)
             entry.offset += toRead
             total += toRead
           }
@@ -313,12 +309,16 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
           const ptr = dv.getUint32(iovsPtr + i * 8, true)
           const len = dv.getUint32(iovsPtr + i * 8 + 4, true)
           const slice = u8.slice(ptr, ptr + len)
-          entry.data = concatChunks(entry.data, slice)
-          entry.offset = entry.data.byteLength
-          total += len
-        }
-        if (entry.kind === 'file' && entry.path.startsWith('out/')) {
-          outFiles.set(entry.path.slice('out/'.length), entry.data)
+          const current = dataOf(entry)
+          const offset = entry.append === true ? current.length : entry.offset
+          const end = offset + slice.length
+          const data = end > current.length ? new Uint8Array(end) : current
+          if (data !== current) data.set(current)
+          data.set(slice, offset)
+          if (entry.kind === 'file') outFiles.set(entry.path.slice('out/'.length), data)
+          else entry.data = data
+          entry.offset = end
+          total += slice.length
         }
         dv.setUint32(nwrittenPtr, total, true)
         return ERRNO_SUCCESS
@@ -342,7 +342,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
         dv.setBigUint64(bufPtr + 8, BigInt(fd), true) // ino
         dv.setUint8(bufPtr + 16, entry.kind === 'preopen' ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE)
         dv.setBigUint64(bufPtr + 24, 1n, true) // nlink
-        dv.setBigUint64(bufPtr + 32, entry.kind === 'file' ? BigInt(entry.data.byteLength) : 0n, true) // size
+        dv.setBigUint64(bufPtr + 32, entry.kind === 'file' ? BigInt(dataOf(entry).byteLength) : 0n, true) // size
         // atim, mtim, ctim all pinned to 0n for strict determinism
         return ERRNO_SUCCESS
       },

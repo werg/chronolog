@@ -94,6 +94,25 @@ How a client accepted an output is one vocabulary (`ClaimVerification`, also `Re
 
 **On a mismatch a client uses its own recomputed output, never the claimed one.** It distrusts the signer locally (`session.derivations.locallyDistrusted`), and it can publish a challenge (`ClaimVerifier.challengeFor(mismatch, me)`). A snapshot that replay disproves is discarded, reported in `session.snapshotRejections`, and its sealer is distrusted. From then on that sealer's bundles are only provisional.
 
+### Strict replay ancestry for independent verification
+
+Call `evaluateDerivation({ ..., replayOptions: { requireVerifiedAncestry: true } })`
+or `runReplayDerivation(drv, cas, partition, { requireVerifiedAncestry: true })`
+when a foreign computation must be independently verified from its root genesis.
+The evaluator recursively replays every base computation and rejects state-only
+bases anywhere in the ancestry, even if a caller previously labeled their state
+`replayed`. It also rejects nonempty `trustedReplayBases` and currently rejects
+branched genesis/origin provenance: a signed rewrite or origin state commitment
+does not independently establish the branch's source computation.
+
+Strict evaluation bypasses both reads and writes of the legacy derivation memo.
+That memo may contain compatibility replay results rooted in asserted state, so
+an existing cached output cannot establish the stronger ancestry guarantee.
+The option belongs to the evaluator; a declaration inside a CAS object cannot
+enable a trust shortcut or certify its own provenance. Default evaluation keeps
+the existing compatibility behavior. This verifies computation over the named
+history; it does not prove that the history includes every operation in existence.
+
 ## Challenges
 
 A challenge is a signed control op on `$builders`:

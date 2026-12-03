@@ -16,6 +16,7 @@ export * from './derivation-salt.js'
 export * from './claim-verifier.js'
 export * from './replay-derivation.js'
 export * from './replay-steps.js'
+export * from './observations.js'
 export * from './history.js'
 export * from './wasi-cas-runner.js'
 export * from './kernel.js'
@@ -31,3 +32,21 @@ export * from './kernel-core.js'
 export * from './reducer-host.js'
 export * from './reducer-host-local.js'
 export * from './reducer-worker.js'
+
+export { VerifiedObservationContext, ObservationContextTracker, observationContextKey, observationEvidenceRefs } from './observation-context.js'
+
+export * from './observation-disclosure.js'
+
+export { verifyPublicObservation } from './observation-verifier.js'
+
+export { reconcileReplayObservations } from './observation-reconcile.js'
+
+export * from './key-exposure.js'
+
+export * from './device-registry-proof-artifact.js'
+export * from './device-registry-proof.js'
+export * from './device-registry-proof-cas.js'
+
+export * from './observation-limits.js'
+
+export { createDeviceRegistryGenesis, DEVICE_REGISTRY_PROFILE } from './std/device-registry.js'

@@ -106,7 +106,10 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
           }
           for (const waiter of waiters) waiter.resolve(snapshot!); waiters.clear()
         } catch (failure) { error = failure; notify(() => options.onError?.(failure)); for (const waiter of waiters) waiter.reject(failure); waiters.clear() }
-        finally { await view?.release() }
+        finally {
+          try { await view?.release() }
+          catch (failure) { if (!closed) { error = failure; notify(() => options.onError?.(failure)) } }
+        }
       }
     } finally { running = false; if (dirty && !closed) void run() }
   }

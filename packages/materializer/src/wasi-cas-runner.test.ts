@@ -130,6 +130,15 @@ function buildWasiCopyModule(): Uint8Array {
     0x41, ...sleb(104), 0x28, 0x02, 0x00,
     0x41, ...sleb(128), 0x41, ...sleb(1), 0x41, ...sleb(112),
     0x10, 2, 0x1a,
+    // Reopen without truncation and overwrite from this descriptor's initial offset.
+    // path_open(3, 0, 32, 14, 0, 0n, 0n, 0, 104); drop
+    0x41, ...sleb(3), 0x41, ...sleb(0), 0x41, ...sleb(32), 0x41, ...sleb(outPath.length),
+    0x41, ...sleb(0), 0x42, 0x00, 0x42, 0x00, 0x41, ...sleb(0), 0x41, ...sleb(104),
+    0x10, 0, 0x1a,
+    // fd_write(mem[104], 128, 1, 112); drop
+    0x41, ...sleb(104), 0x28, 0x02, 0x00,
+    0x41, ...sleb(128), 0x41, ...sleb(1), 0x41, ...sleb(112),
+    0x10, 2, 0x1a,
     // proc_exit(0)
     0x41, ...sleb(0), 0x10, 3,
     0x0b,

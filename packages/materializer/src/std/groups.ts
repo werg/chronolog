@@ -641,6 +641,13 @@ export const keyGroups = {
       const gid = groupIdOf(input);
       return cur.groups[gid] ? groupView(cur.groups[gid]) : null;
     }
+    if (input.kind === 'currentEpoch') {
+      const gid = groupIdOf(input), g = cur.groups[gid] ? groupView(cur.groups[gid]) : null;
+      const epoch = g ? latestEpoch(g) : null;
+      return epoch ? {group:gid,epoch:g.currentEpoch,keyCommitment:epoch.keyCommitment,
+        mailboxVerifyKey:epoch.mailboxVerifyKey || null,scopeLogId:epoch.scopeLogId,
+        rotateOnRemove:g.policy.rotateOnRemove === true} : null;
+    }
     if (input.kind === 'groups') return Object.keys(cur.groups).sort();
     if (input.kind === 'needsRotation') {
       // Members still holding a group's latest epoch but no longer readers in $admission.
@@ -648,7 +655,15 @@ export const keyGroups = {
       const staleGroups = [];
       for (const gid of Object.keys(cur.groups).sort()) {
         let groupStale = false;
-        for (const pk of epochHolders(latestEpoch(groupView(cur.groups[gid])))) {
+        const epoch = latestEpoch(groupView(cur.groups[gid]));
+        const exposed = epoch && typeof ctx.keyExposures === 'function' ? ctx.keyExposures(gid,epoch.keyCommitment,epoch.mailboxVerifyKey) : [];
+        const recipients = new Set([...epochHolders(epoch), ...exposed.map(r => r.publicKey)]);
+        const roster = rosterOf(ctx,[...recipients]);
+        for (const r of exposed) {
+          const member = roster.member(r.publicKey);
+          if (member && r.wrapKey && member.wrapKey !== r.wrapKey) { stale.add(r.publicKey); groupStale = true; }
+        }
+        for (const pk of recipients) {
           if (!isReader(ctx, pk)) { stale.add(pk); groupStale = true; }
         }
         if (groupStale) staleGroups.push(gid);

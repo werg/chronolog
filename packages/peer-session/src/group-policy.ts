@@ -42,6 +42,8 @@ export interface MemberPolicy {
 
 /** A member as the policy sees it: roles, subject and the recorded host attestation. */
 export interface PolicyMember {
+  /** Account identity assigned by a target policy to a verified source grant. */
+  readonly accountId?: string
   readonly publicKey: string
   readonly wrapKey?: string
   readonly label?: string
@@ -63,6 +65,14 @@ export function isMemberSelector(value: unknown): value is string {
   return typeof value === 'string' && SELECTOR.test(value)
 }
 
+/** Validate before creating a group or binding its encrypted policy topic. */
+export function validMemberPolicy(policy: MemberPolicy): boolean {
+  return policy != null && Array.isArray(policy.members) && policy.members.length <= 256 &&
+    policy.members.every(isMemberSelector) &&
+    (policy.label === undefined || (typeof policy.label === 'string' && policy.label.length >= 1 && policy.label.length <= 64)) &&
+    (policy.agents === undefined || typeof policy.agents === 'boolean')
+}
+
 /** A policy read from its topic state, or null. */
 export function memberPolicyOf(state: JsonValue | null | undefined): MemberPolicy | null {
   if (state === null || state === undefined || typeof state !== 'object' || Array.isArray(state)) return null
@@ -82,7 +92,7 @@ export function isAgentMember(m: PolicyMember): boolean {
 
 /** The account a member's recorded host attestation names, or null. */
 export function memberAccount(m: PolicyMember): string | null {
-  const id = m.attested?.accountId
+  const id = m.accountId ?? m.attested?.accountId
   return typeof id === 'string' && id.length > 0 ? id : null
 }
 

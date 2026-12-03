@@ -87,6 +87,11 @@ Replica replay verifies retained bytes and remains deterministic. Seeds are
 private keys: persist, scope, derive and erase them with the same care as an
 expanded secret key; never put them in participant metadata or logs.
 
+Signing handles are frozen capabilities whose methods execute in their owning
+bundle. Separately packaged sessions, authority and signals can share a handle;
+secret bytes remain inside its closure, export honors extractability, and
+destruction invalidates all consumers.
+
 Storage and authorization compare the complete public key. Fact-pack author
 tables store 1,952-byte entries separately from 32-byte operation/log digests;
 branch policies, event origins, checkpoint metadata and retained operation
@@ -98,9 +103,36 @@ in `test/fixtures/xwing/`, ML-DSA differential checks against Node/OpenSSL, and
 seeded properties for mutation rejection, message-purpose binding, cached
 verification parity and deterministic replay from an isolated signed CAS graph.
 The mandatory-suite TLA+ model and adversarial key-box properties cover downgrade
-and scope/recipient binding. Symbolic X-Wing models make the hybrid security
-assumption explicit; results from symbolic tools must be reported separately
-from models that were only parsed or inspected.
+and scope/recipient binding. Exposure receipts bind the ML-DSA recipient identity,
+its sole X-Wing wrap key, log/group/commitment and derived mailbox verifier;
+mutation tests reject classical keys, cross-protocol signatures and the removed
+parallel wrap-key field.
+
+### Native symbolic proof results
+
+On 2026-12-03, **Tamarin 1.12.0 with Maude 3.5.1** verified all nine lemmas in
+the three key-group, TreeKEM and branch models, including four executable
+compromise/decryption witnesses. **ProVerif 2.05** proved anonymous-envelope
+observational equivalence, exposure-notice authenticity and epoch-key secrecy
+under disclosure of the classical X-Wing component. Deliberately leaking the
+post-quantum component, granting a removed member its new epoch, or granting a
+child-only member the parent key produced the expected native counterexamples.
+
+These are symbolic results for the stated ideal primitives and role models.
+The X-Wing model assumes that decryption requires both component secrets; it
+does not establish the real combiner's computational security or prove that the
+implementation refines the model. The anonymity model does not cover traffic
+analysis, and the exposure correspondence proves potential disclosure rather
+than delivery. The [model README](../specs/crypto/README.md) records the exact
+scope, proof output, model corrections, native negative controls and pinned
+installation instructions.
+
+`pnpm verify:crypto` requires all native tools and successful proof verdicts,
+including Tamarin wellformedness checks. The dedicated CI job installs pinned,
+checksum-verified official tools and runs the same gate. An explicit
+`--allow-missing-tools` diagnostic reports `INCOMPLETE`; it is not a successful
+verification gate. Local native runs have completed; a queued CI job is separate
+evidence until its result is available.
 
 ## Downstream composition
 
@@ -207,6 +239,30 @@ symbolic/property/differential verification infrastructure; update its models
 and run the applicable gates, with missing tools and unexecuted platform tests
 reported explicitly. Passing repository tests is not a cryptographic audit,
 FIPS validation or a guarantee about external infrastructure.
+
+## Retired optional device-registry proof backend
+
+The optional `risc0-device-registry/v1` guest and its pinned verifier implement
+the previous Ed25519/X25519 protocol. Their source, WASM and receipts are kept
+as inactive qualification references and negative tests. Active proof APIs and
+observation ingestion reject this profile with
+`DEVICE_PROOF_PROFILE_UNSUPPORTED`, and session packages exclude the historical
+verifier assets. Supplying an authentic receipt or a precompiled verifier cannot
+enable classical authorization.
+
+The ordinary `chronolog-device-registry/v2` uses complete ML-DSA/X-Wing keys and
+strict replay from signed history. Current tests cover target binding, malformed
+keys, immutable recipient bindings, permanent removals, admission, revocation,
+blind-host parity and rejection of historical receipts.
+
+A future private-witness proof backend needs an ML-DSA-65 Rust guest with the
+exact FIPS context, revised input and resource limits, a new pinned guest image,
+new raw/metered verifier WASM and new receipts. It must pass independent signature
+and replay comparisons, real prover execution, reproducibility checks and browser
+and Workers qualification. The old guest's 8 KiB CBOR limit is already too small
+for a current device-add operation. See the
+[retirement scope and historical qualification record](../proofs/device-registry/README.md).
+No post-quantum RISC Zero backend is claimed by this change.
 
 ## References
 

@@ -1,3 +1,4 @@
+import { observationVerificationBudget } from '@chronolog/materializer'
 /**
  * The kernel set of one replica and the history-admission (control) pass that feeds it:
  * - `main`: folds every admitted op this replica holds (its local state);
@@ -11,7 +12,7 @@
  * reducers need it, and a kernel built before it loaded is swapped for one that has it.
  */
 import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
-import { createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
+import { verifiedKeyExposures, type KeyExposure, ObservationContextTracker, observationEvidenceRefs, type VerifiedObservationContext, createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
 import { decodeLogGenesis, isControlTopic, PRIVATE_REDUCERS_PREFIX, type JsonValue } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { admissionOpRef, finalizedInputs, materializeControl } from './control-plane.js'
@@ -74,6 +75,10 @@ function hasNonOpenSchedule(admission: JsonValue | null): boolean {
 
 export class ReplicaKernels {
   readonly #o: ReplicaKernelsOptions
+  readonly #observations = new ObservationContextTracker()
+  #observationContext: VerifiedObservationContext | undefined
+  #keyExposures: readonly KeyExposure[] = []
+  get observationMissing(): readonly string[] { return [...this.#observations.missing] }
   #driver: SqliteBuiltinDriver | undefined
   #loading: Promise<SqliteBuiltinDriver> | undefined
   /** `$reducers` / `$mounts` configurations already scanned and found not to need SQLite. */
@@ -133,6 +138,8 @@ export class ReplicaKernels {
   /** A fresh kernel for this log (session blind mode unless `blind` is set; SQLite once loaded). */
   newKernel(options: { readonly blind?: boolean; readonly replaySliceMs?: number } = {}): TopicKernel {
     return new TopicKernel({
+      keyExposures: this.#keyExposures,
+      ...(this.#observationContext === undefined ? {} : { observationContext: this.#observationContext }),
       genesis: this.#o.genesisBytes,
       cas: this.#o.cas,
       branchInitialState: this.#branchInitialState,
@@ -143,6 +150,32 @@ export class ReplicaKernels {
       ...this.#o.sandboxOptions,
       ...(this.#driver === undefined ? {} : { sqliteDriver: this.#driver }),
     })
+  }
+
+  readonly observationHistoryMissing = new Set<string>()
+
+  async refreshObservations(logId: string, facts: FactStore): Promise<void> {
+    for (const id of this.observationHistoryMissing) if (facts.holdsOp(id)) this.observationHistoryMissing.delete(id)
+    const refs = observationEvidenceRefs(facts.evidenceList(), logId)
+    const genesis = decodeLogGenesis(this.#o.genesisBytes)
+    const context = await this.#observations.update(refs, { cas: this.#o.cas,
+      fuelBudget: observationVerificationBudget(genesis.limits.maxFuel), maxMemoryBytes: genesis.limits.maxMemoryBytes,
+      sandboxOptions: { ...this.#o.sandboxOptions, ...(this.#driver === undefined ? {} : { sqliteDriver: this.#driver }) } })
+    const exposures = verifiedKeyExposures(facts.evidenceList(), logId)
+    if (JSON.stringify(exposures) === JSON.stringify(this.#keyExposures) && JSON.stringify(context.refs) === JSON.stringify(this.#observationContext?.refs ?? [])) return
+    // Evidence is not an arrival event applied to old state. It is an explicit new replay input.
+    // Never use an old frontier or a cached public evaluation under the new context.
+    facts.unpackAll()
+    for (const kernel of this.all()) for (const id of kernel.adoptedFrontierOpIds()) {
+      if (!facts.holdsOp(id)) this.observationHistoryMissing.add(id)
+    }
+    this.#observationContext = context
+    this.#keyExposures = exposures
+    for (const kernel of [this.#probe, this.#admittedControl]) if (kernel !== null) this.#retire(kernel)
+    this.#probe = null
+    this.#admittedControl = null
+    this.resetControl()
+    this.replace(this.newKernel())
   }
 
   /** Replace the control kernel by a fresh one that replays every held public op (private full replicas). */

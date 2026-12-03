@@ -57,6 +57,9 @@ export interface SimulationResult {
 }
 
 export interface MemberRecord {
+  readonly accountId?: string
+  readonly membershipId?: string
+  readonly observation?: {readonly source:string;readonly projection:JsonValue;readonly expected:JsonValue;readonly exportName?:string}
   readonly publicKey: string
   readonly wrapKey?: string
   readonly label?: string

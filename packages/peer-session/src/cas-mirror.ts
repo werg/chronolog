@@ -414,7 +414,7 @@ function jsonResponse(body: unknown, status = 200, extra?: Readonly<Record<strin
 
 /**
  * Create a reusable, WinterCG-native (Cloudflare Workers, Deno, Bun, Node 22+) HTTP handler
- * serving content-addressed CAS nodes, BFS subgraphs (`?subgraph=1`), Ed25519-verified
+ * serving content-addressed CAS nodes, BFS subgraphs (`?subgraph=1`), ML-DSA-65-verified
  * derivation/audit attestations, and `chronolog-tree/v1` static files with metadata-first 304 & Range/206.
  */
 export function createCasMirrorHandler(options: CasMirrorHandlerOptions): (request: Request) => Promise<Response> {
@@ -727,7 +727,7 @@ export interface CasMirrorClient {
 
 /**
  * Zero-trust HTTP client for any Chronolog CAS & derivation mirror.
- * Every CAS node hash and every Ed25519 attestation signature is re-verified locally.
+ * Every CAS node hash and every ML-DSA-65 attestation signature is re-verified locally.
  */
 export function createCasMirrorClient(baseUrl: string, options: CasMirrorClientOptions = {}): CasMirrorClient {
   const base = baseUrl.replace(/\/+$/u, '')

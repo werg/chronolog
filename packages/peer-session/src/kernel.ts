@@ -1,5 +1,16 @@
 export {
   TopicKernel,
+  createObservationCertificate,
+  verifyObservationCertificate,
+  putObservationCertificate,
+  readObservationCertificate,
+  ObservationEvidence,
+  observationCoverageRelation,
+  joinObservationCoverage,
+  resolveObservationCoverage,
+  type ObservationCertificate,
+  type ObservationProjection,
+  type VerifiedObservation,
   QuickJsSandbox,
   WasmSandbox,
   MissingDependencyError,
@@ -232,3 +243,18 @@ export async function createReplaySqliteDriver(wasmModule: WebAssembly.Module) {
   const { createSqliteCasDriver } = await import('chronolog-db')
   return createSqliteCasDriver({ wasmModule })
 }
+
+export { observationVerificationBudget, verifyPublicObservation, verifiedKeyExposures, signKeyExposure, DEVICE_REGISTRY_METERED_VERIFIER_SHA256 } from '@chronolog/materializer'
+
+// Optional fixed proof profile. Importing the ordinary page facade does not load its WASM.
+export {
+  createDeviceRegistryProofVerifier,
+  createDeviceRegistryCasProofVerifier,
+  putDeviceRegistryProjectionProof,
+  DEVICE_REGISTRY_VERIFIER_CAS_REF,
+  DEVICE_REGISTRY_VERIFIER_SHA256,
+  type DeviceRegistryProjection,
+  type DeviceRegistryProjectionProof,
+  type ProofObservationCertificate,
+} from '@chronolog/materializer'
+export { createDeviceRegistryGenesis, DEVICE_REGISTRY_PROFILE } from '@chronolog/materializer'

@@ -1,4 +1,7 @@
 import { isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
+import { normalizeObservationProjection } from './observations.js'
+import { keyExposureKey } from './key-exposure.js'
+import { observationContextKey } from './observation-context.js'
 import {
   newQuickJSWASMModuleFromVariant,
   newVariant,
@@ -246,6 +249,10 @@ export interface SqliteBuiltinDriver {
 }
 
 export interface QuickJsSandboxOptions {
+  /** Optional verifier profile: reject a larger/unmetered resolved invocation without executing it. */
+  readonly verificationMaxFuel?: number
+  /** Trusted build-time imports of supported proof verifiers, keyed by their instrumented code hash. */
+  readonly observationProofModules?: Readonly<Record<string, WebAssembly.Module>>
   /**
    * Where kernels run reducer calls (`reducer-host.ts`): default in process; a worker host keeps
    * long calls off the session thread. Kernels and replays built from these options inherit it.
@@ -277,6 +284,8 @@ export interface AssumptionFailureInfo {
 }
 
 export interface ReducerInvocationInput {
+  readonly keyExposureValues?: Readonly<Record<string, JsonValue>> | undefined
+  readonly observationValues?: Readonly<Record<string, JsonValue>> | undefined
   readonly imports: Readonly<Record<string, string>>
   readonly builtins: Readonly<Record<string, string>>
   readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean }>>
@@ -477,7 +486,7 @@ const __reject = (code, detail) => {
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, config, logId) => _freeze({ logId, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, config }),
+  (keyExposures, observe, topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, config, logId) => _freeze({ logId, keyExposures, observe, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, config }),
   __viewExport, __viewRoot, __viewBind];
 `
 
@@ -508,7 +517,7 @@ function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloa
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   return JSON.stringify([
     depth, input.local === true, input.closedImports === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
-    input.maxMemoryBytes, input.maxFuel, jsonDigest(input.state).hash,
+    input.maxMemoryBytes, input.maxFuel, jsonDigest(input.state).hash, configJson(input.observationValues), configJson(input.keyExposureValues),
   ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) + '\u0000' + payloadJson
 }
 
@@ -530,7 +539,7 @@ const MOUNT_HELPER_SOURCE = `(m, name) => m && typeof m === 'object' && m.mounts
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime'] as const
+const CTX_MEMBER_NAMES = ['keyExposures', 'observe', 'topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -919,6 +928,8 @@ export class QuickJsSandbox {
       exportName: binding.export ?? 'default',
       method: 'query',
       logId: input.logId,
+      observationValues: input.observationValues,
+      keyExposureValues: input.keyExposureValues,
       state: topicState,
       payload: normalizeJsonValue(rawQueryInput),
       topics: input.topics,
@@ -1734,6 +1745,11 @@ export class QuickJsSandbox {
 
         // ctx: same members, order, freezing and coercions as the former in-VM stub, built from host
         // functions (created in phase 1) so nothing has to be compiled per invocation.
+        ctxMethod('keyExposures', (groupH, commitmentH, verifyKeyH) => vmView(input.keyExposureValues?.[keyExposureKey(vmString(groupH),vmString(commitmentH),vmString(verifyKeyH))] ?? []))
+        ctxMethod('observe', (sourceH, projectionH) => {
+          const key = observationContextKey(vmString(sourceH), normalizeObservationProjection(JSON.parse(vmStringifyInput(projectionH)) as unknown))
+          return vmView(input.observationValues?.[key] ?? { status: 'pending', required: [], result: null })
+        })
         ctxMethod('topic', (nameH) => readTopicCached(vmString(nameH)).dup())
         ctxMethod('query', (nameH, inputH) => {
           const name = vmString(nameH)

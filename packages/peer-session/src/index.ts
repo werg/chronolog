@@ -34,6 +34,8 @@ export type {
   CheckpointBootstrapSnapshot,
 } from './session.js'
 export type * from './session-types.js'
+export type { SessionObservations, ObservationPacket } from './observations.js'
+export type { ObservationCertificate, ObservationProjection, VerifiedObservation } from '@chronolog/materializer'
 export type { SnapshotDelta, SnapshotRejection, SnapshotTraceEvent, SnapshotTrustMode } from './snapshot.js'
 export type { KeyGroupTraceEvent, GroupVisibility, VisibleMember } from './key-groups.js'
 export { resolveTopicName, plainTopicName, groupsBindingName } from './topic-names.js'
@@ -245,3 +247,4 @@ export async function queryFederatedSql(
 export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isSigningPublicKeyHex, isSignatureHex, generateSigningKeyPair, importSigningPrivateKey, exportSigningPrivateKey, importSigningPublicKey, signingPublicKey, destroySigningPrivateKey, signMLDSA65, verifyMLDSA65, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync, type SigningPrivateKey, type SigningKeyPair } from '@chronolog/protocol'
 
 export { XWING_PUBLIC_KEY_BYTES, XWING_SECRET_KEY_BYTES, XWING_ENCAPSULATED_KEY_BYTES, generateXWingKeyPair, xwingPublicKeyFromSeed, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
+export { followObservation } from './sharing.js'

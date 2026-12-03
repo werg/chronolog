@@ -1,4 +1,5 @@
 import { isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
+import { observationVerificationBudget } from '@chronolog/materializer'
 import {
   bytesToHex,
   decodeUtf8,
@@ -6,6 +7,7 @@ import {
 } from '@chronolog/canonical'
 import type { AdmissionCheckpointPayload, AdmissionDecision, AdmissionEvidence, PinnedFrontier } from '@chronolog/authority'
 import {
+  verifiedKeyExposures, type KeyExposure, ObservationContextTracker, observationEvidenceRefs, type VerifiedObservationContext,
   decodeMaterializedCache,
   encodeMaterializedCache,
   putReplayState,
@@ -224,6 +226,7 @@ export interface ReplayBlindHostOptions {
   readonly publicCasNodes: readonly BlindHostCasNode[]
   readonly evidence?: readonly AdmissionEvidence[]
   readonly pinnedFrontier?: PinnedFrontier | null
+  readonly observationProofModules?: QuickJsSandboxOptions['observationProofModules']
   readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
   /** When true (default), replays finalized control topics if admission evidence closes a frontier. */
   readonly includeFinalized?: boolean
@@ -247,6 +250,8 @@ export interface BlindHostControlResult {
   readonly admission: AdmissionDecision
   readonly finalizedTopics: Readonly<Record<string, JsonValue>> | null
   readonly referencedCasHashes: ReadonlySet<string>
+  /** Independently verified observation and key-exposure facts, never checkpoint authority. */
+  readonly verifiedFactEvidence: readonly AdmissionEvidence[]
   /** Per-key-group per-epoch ML-DSA-65 mailbox verification keys from `$keys` (`{ default: { '0': hex }, <groupId>: {...} }`). */
   readonly mailboxVerifyKeys: Readonly<Record<string, Readonly<Record<string, string>>>>
   /** Public guard receipts, revisions, handles and counters, committed inside `stateRoot`. */
@@ -268,6 +273,7 @@ export interface BlindHostScheduleEntry {
 export interface BlindHostControlOptions {
   readonly genesis: LogGenesis
   readonly publicCasNodes?: readonly BlindHostCasNode[]
+  readonly observationProofModules?: QuickJsSandboxOptions['observationProofModules']
   readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
   /**
    * Resume from `exportState()` bytes this host wrote earlier: the replica loads the state and folds
@@ -376,6 +382,9 @@ export interface BlindHostApplyResult {
 export class BlindHostControl {
   readonly genesis: LogGenesis
   readonly #cas: ContentAddressedStore
+  readonly #observations = new ObservationContextTracker()
+  #observationContext: VerifiedObservationContext | undefined
+  #keyExposures: readonly KeyExposure[] = []
   #probe: TopicKernel
   #admitted: TopicKernel | null = null
   readonly #ops = new Map<string, KernelOperationInput>()
@@ -386,12 +395,14 @@ export class BlindHostControl {
   #queue: Promise<unknown> = Promise.resolve()
   #disposed = false
   #base: { readonly ref: string; readonly cache: KernelMaterializedCache; readonly ids: ReadonlySet<string> } | null = null
+  readonly #proofModules: QuickJsSandboxOptions['observationProofModules']
   readonly #wasmModule: QuickJsSandboxOptions['wasmModule']
 
-  private constructor(genesis: LogGenesis, cas: ContentAddressedStore, wasmModule: QuickJsSandboxOptions['wasmModule']) {
+  private constructor(genesis: LogGenesis, cas: ContentAddressedStore, wasmModule: QuickJsSandboxOptions['wasmModule'], proofModules: QuickJsSandboxOptions['observationProofModules']) {
     this.genesis = genesis
     this.#cas = cas
     this.#wasmModule = wasmModule
+    this.#proofModules = proofModules
     this.#probe = this.#newKernel()
     this.#control = this.#probe
   }
@@ -399,7 +410,7 @@ export class BlindHostControl {
   static async open(options: BlindHostControlOptions): Promise<BlindHostControl> {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     await seedStandardModules(cas)
-    const control = new BlindHostControl(options.genesis, cas, options.wasmModule)
+    const control = new BlindHostControl(options.genesis, cas, options.wasmModule, options.observationProofModules)
     await control.addCasNodes(options.publicCasNodes ?? [])
     if (options.base !== undefined) {
       try { await control.#adoptBase(options.base) } catch (error) { control.dispose(); throw error }
@@ -524,9 +535,12 @@ export class BlindHostControl {
 
   #newKernel(): TopicKernel {
     return new TopicKernel({
+      keyExposures: this.#keyExposures,
+      ...(this.#observationContext === undefined ? {} : { observationContext: this.#observationContext }),
       genesis: this.genesis,
       cas: this.#cas,
       blindHostMode: true,
+      ...(this.#proofModules === undefined ? {} : {observationProofModules:this.#proofModules}),
       ...(this.#wasmModule === undefined ? {} : { wasmModule: this.#wasmModule }),
     })
   }
@@ -653,6 +667,24 @@ export class BlindHostControl {
   }
 
   async #fold(reported: readonly string[]): Promise<BlindHostApplyResult> {
+    // A failed refresh must not leave an old permission summary available.
+    this.#admission = null
+    const context = await this.#observations.update(observationEvidenceRefs(this.#evidence, bytesToHex(this.#probe.logId)), {
+      cas: this.#cas, fuelBudget: observationVerificationBudget(this.genesis.limits.maxFuel), maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
+      sandboxOptions: {...(this.#wasmModule === undefined ? {} : {wasmModule:this.#wasmModule}),...(this.#proofModules === undefined ? {} : {observationProofModules:this.#proofModules})},
+    })
+    const exposures = verifiedKeyExposures(this.#evidence, bytesToHex(this.#probe.logId))
+    if (JSON.stringify(exposures) !== JSON.stringify(this.#keyExposures) || JSON.stringify(context.refs) !== JSON.stringify(this.#observationContext?.refs ?? [])) {
+      if (this.#base !== null && [...this.#base.ids].some(id => !this.#ops.has(id))) throw new Error('OBSERVATION_REPLAY_HISTORY_UNAVAILABLE')
+      this.#observationContext = context
+      this.#keyExposures = exposures
+      this.#base = null
+      this.#probe.dispose()
+      this.#admitted?.dispose()
+      this.#admitted = null
+      this.#probe = this.#newKernel()
+      this.#control = this.#probe
+    }
     const publicOps = [...this.#ops.values()]
     const pass = await materializeControl({
       logId: bytesToHex(this.#probe.logId),
@@ -716,7 +748,7 @@ export class BlindHostControl {
         topics: snap.topics,
         executionState: kernel.executionState,
         publicOps: (base === null ? publicOps : publicOps.filter(op => !base.ids.has(bytesToHex(op.opId)))).map(op => op.core),
-        ...(base === null ? {} : { roots: [base.ref] }),
+        roots: [...(base === null ? [] : [base.ref]), ...(this.#observationContext?.refs ?? [])],
         verifiedEvidence: admission.verifiedEvidence,
         cas: this.#cas,
       })
@@ -757,7 +789,11 @@ export class BlindHostControl {
         admissionSchedule,
         topics: snap.topics,
         outcomes: kernel.materializedOutcomes,
-        pendingDependencies: kernel.pendingDependencies,
+        pendingDependencies: [...kernel.pendingDependencies, ...[...this.#observations.missing].map(hash => 'cas/'+hash)],
+        verifiedFactEvidence: [
+          ...this.#evidence.filter(e => observationEvidenceRefs([e],bytesToHex(kernel.logId)).some(ref => this.#observationContext?.refs.includes(ref))),
+          ...this.#keyExposures as unknown as AdmissionEvidence[],
+        ],
         roster,
         initialRoster,
         admission,
@@ -797,6 +833,7 @@ export async function controlStateBaseFromBundle(options: {
   readonly genesis: LogGenesis
   readonly bundle: Uint8Array
   readonly publicCasNodes?: readonly BlindHostCasNode[]
+  readonly observationProofModules?: QuickJsSandboxOptions['observationProofModules']
   readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
 }): Promise<BlindHostStateBase> {
   const logId = bytesToHex(genesisLogId(encodeLogGenesis(options.genesis)))
@@ -834,6 +871,7 @@ export async function replayBlindHostControl(options: ReplayBlindHostOptions): P
   const control = await openBlindHostControl({
     genesis: options.genesis,
     publicCasNodes: options.publicCasNodes,
+    ...(options.observationProofModules === undefined ? {} : {observationProofModules:options.observationProofModules}),
     ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
   })
   try {
@@ -855,6 +893,7 @@ export interface DryRunReducerUpgradeOptions {
   readonly initialState?: JsonValue
   readonly sampleInputs?: readonly { readonly payload: JsonValue; readonly author?: string; readonly timestampMs?: bigint }[]
   readonly sampleQuery?: JsonValue
+  readonly observationProofModules?: QuickJsSandboxOptions['observationProofModules']
   readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
 }
 
@@ -917,6 +956,7 @@ export async function dryRunReducerUpgrade(options: DryRunReducerUpgradeOptions)
   const kernel = new TopicKernel({
     genesis,
     cas,
+    ...(options.observationProofModules === undefined ? {} : {observationProofModules:options.observationProofModules}),
     ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
   })
   const sampleOutcomes: { readonly ok: boolean; readonly code?: string; readonly state?: JsonValue }[] = []

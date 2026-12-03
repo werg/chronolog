@@ -43,4 +43,10 @@ lemma treekem_epoch_secrecy:
     TreeEpochRoot(G, E, k) @ #i & TreeMembers(G, E, U, S) @ #i & K(k) @ #j
     ==> (Ex #c. LeafCompromised(U) @ #c) | (Ex #c. LeafCompromised(S) @ #c)"
 
+/* A published box is usable: disclosing a recipient key really reveals its epoch. */
+lemma recipient_can_decrypt_tree_epoch: exists-trace
+  "Ex G E k U S #i #j #c.
+    TreeEpochRoot(G, E, k) @ #i & TreeMembers(G, E, U, S) @ #i
+    & LeafCompromised(S) @ #c & K(k) @ #j"
+
 end

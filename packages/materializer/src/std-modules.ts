@@ -1,3 +1,5 @@
+import { STD_DEVICE_GRANTS_SOURCE } from './std/device-grants.js'
+import { STD_EXPORTS_SOURCE } from './std/exports.js'
 import { utf8 } from '@chronolog/canonical'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, type JsonValue } from '@chronolog/protocol'
 import {
@@ -14,6 +16,7 @@ import { STD_FS_SOURCE } from './std/fs.js'
 import { STD_SOURCE_SOURCE } from './std/source.js'
 import { BRANCH_POLICY_JS, BRANCH_READ_AND_ROUTING_JS } from './std/branch-policy.js'
 import { STD_MOUNTS_SOURCE } from './std/mounts.js'
+import { STD_OBSERVATIONS_SOURCE } from './std/observations.js'
 import { STD_BUILDERS_SOURCE } from './std/builders.js'
 import { DRV_NODE_JS } from './std/drv-node.js'
 import { STD_REGISTRY_SOURCE } from './std/registry.js'
@@ -1697,6 +1700,9 @@ export const STANDARD_MODULE_SOURCES: Readonly<Record<string, string>> = Object.
   'chronolog/fs': STD_FS_SOURCE,
   'chronolog/source': STD_SOURCE_SOURCE,
   'chronolog/mounts': STD_MOUNTS_SOURCE,
+  'chronolog/observations': STD_OBSERVATIONS_SOURCE,
+  'chronolog/device-grants': STD_DEVICE_GRANTS_SOURCE,
+  'chronolog/exports': STD_EXPORTS_SOURCE,
   'chronolog/builders': STD_BUILDERS_SOURCE,
   'chronolog/registry': STD_REGISTRY_SOURCE,
   'chronolog/guards': STD_GUARDS_SOURCE,
@@ -1725,6 +1731,7 @@ export const STANDARD_MODULE_BUILTINS: Readonly<Record<string, readonly Chronolo
   'chronolog/fs': ['chronolog:cas'],
   'chronolog/source': [],
   'chronolog/mounts': ['chronolog:crypto'],
+  'chronolog/observations': ['chronolog:crypto'],
   'chronolog/builders': ['chronolog:crypto', 'chronolog:cas'],
   'chronolog/registry': ['chronolog:sqlite', 'chronolog:crypto'],
   'chronolog/guards': [],

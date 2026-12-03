@@ -103,7 +103,7 @@ patch/minor versions as long as a client supports the log's exact deterministic
 normally while surfacing `session.status.clientUpgradeRecommended`.
 
 The unqualified `quickjs-ng@0.32.0` manifest was used with different string-bridge semantics.
-Before moving an existing log to `quickjs-ng@0.32.0-chronolog.1`, use the log's original deployment
+Before moving an existing log to `quickjs-ng@0.32.0-chronolog.2`, use the log's original deployment
 to establish its trusted state and migrate that state into a new log with the new manifest.
 Coordinate the rollout across hosts and clients. An ordinary template sync updates module pins
 within a log's existing runtime.

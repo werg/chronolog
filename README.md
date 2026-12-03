@@ -11,7 +11,11 @@ Chronolog is a **local-first, freely programmable deterministic CRDT runtime** f
 
 ## Core Architecture
 
-### 1. A Flat, Timestamp-Ordered Operation Set
+### Verified cross-log sharing
+
+[Observations](docs/SHARING.md) connect independently governed logs through strict replay exports or a fixed transparent proof-backed device predicate. Every receiver verifies the computation; source disclosure and target permissions remain separate. Evidence joins by exact source coverage and can retract maintained permissions and dependent writes. The initial profiles are bounded and single-hop; see the guide for privacy, retention and proof limits.
+
+## 1. A Flat, Timestamp-Ordered Operation Set
 
 A log is an **unordered set** of standalone, ML-DSA-65-signed operations. A root log's identity is its genesis hash; a branch extends that identity with a Merkle chain of signed branch origins. Every operation signs its target `logId`, and state-defined admission decides whether a destination also accepts selected source logs. Ordinary operations carry no causal parent links.
 

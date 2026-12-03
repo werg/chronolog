@@ -1,4 +1,7 @@
-import { hasCheckpointCoverage, type AdmissionCheckpointPayload } from '@chronolog/authority'
+import { observationVerificationBudget } from './observation-limits.js'
+import { verifiedKeyExposures, keyExposureValues, type KeyExposure } from './key-exposure.js'
+import type { VerifiedObservationContext } from './observation-context.js'
+import { hasCheckpointCoverage, type AdmissionCheckpointPayload, type AdmissionEvidence } from '@chronolog/authority'
 import { perfCount, perfTimeAsync, utf8 } from '@chronolog/canonical'
 import type { ReplayStepProof } from './replay-steps.js'
 import type { ComputationResult } from '@chronolog/protocol'
@@ -101,6 +104,7 @@ import { decodeOutcomePage, encodeOutcomePage, validRetainedRoots, type EmittedK
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
 import {
   MissingDependencyError,
+  OperationalTimeoutError,
   UnsupportedReducerRuntimeError,
   type QuickJsSandboxOptions,
   type ReducerInvocationResult,
@@ -708,6 +712,8 @@ export interface TopicKernelOptions extends QuickJsSandboxOptions {
   readonly branchInitialState?: BranchInitialState
   readonly snapshotInterval?: number
   readonly policyContextDigest?: string
+  readonly observationContext?: VerifiedObservationContext
+  readonly keyExposures?: readonly KeyExposure[]
   /** Optional override for the local supported reducer runtime manifest (defaults to `DEFAULT_RUNTIME_MANIFEST`). */
   readonly supportedRuntime?: RuntimeManifest
   /** Optional zero-overhead trace observer emitted on every applied operation outcome (for TLA+ trace validation). */
@@ -1554,6 +1560,9 @@ export class TopicKernel {
   readonly #verifiedTopicSealCache = new Set<string>()
   readonly blindHostMode: boolean
   readonly #snapshotInterval: number
+  readonly keyExposures: readonly KeyExposure[]
+  readonly #keyExposureValues: Readonly<Record<string, JsonValue>>
+  readonly observationContext: VerifiedObservationContext | undefined
   readonly #policyContextDigest: string
   readonly #missingBranchGroups: Map<string, string>
 
@@ -1624,6 +1633,7 @@ export class TopicKernel {
   readonly #publicEvaluations: PublicEvaluationStore | undefined
   readonly #supportedRuntime: RuntimeManifest
 
+  readonly #verificationMaxFuel: number | undefined
   readonly #onKernelTrace: ((event: KernelTraceEvent) => void) | undefined
   constructor(options: TopicKernelOptions) {
     this.genesisBytes = options.genesis instanceof Uint8Array
@@ -1635,7 +1645,12 @@ export class TopicKernel {
     this.cas = options.cas
     this.blindHostMode = options.blindHostMode ?? false
     this.#snapshotInterval = options.snapshotInterval ?? 16
-    this.#policyContextDigest = options.policyContextDigest ?? ZERO_HASH
+    this.observationContext = options.observationContext
+    this.keyExposures = verifiedKeyExposures((options.keyExposures ?? []) as unknown as AdmissionEvidence[], this.logIdHex)
+    this.#keyExposureValues = keyExposureValues(this.keyExposures)
+    this.#policyContextDigest = options.observationContext?.refs.length || this.keyExposures.length
+      ? bytesToHex(hashDomainSync('revision', encodeCanonicalCbor(['evidence-context', options.policyContextDigest ?? ZERO_HASH, options.observationContext?.digest ?? null, canonicalJson(this.keyExposures as unknown as JsonValue)])))
+      : options.policyContextDigest ?? ZERO_HASH
     this.#publicEvaluations = options.publicEvaluations
     this.#supportedRuntime = options.supportedRuntime ?? (
       options.sqliteDriver === undefined
@@ -1649,8 +1664,10 @@ export class TopicKernel {
     if (options.fold !== undefined && options.fold !== false) this.enableFolding(options.fold === true ? undefined : options.fold)
     this.#reducerHost = options.reducerHost ?? inProcessReducerHost
     this.sandbox = this.#reducerHost.sandbox(options)
+    this.#verificationMaxFuel = options.verificationMaxFuel
     this.#onKernelTrace = options.onKernelTrace
     this.#verifierSandboxOptions = {
+      ...(options.observationProofModules === undefined ? {} : { observationProofModules: options.observationProofModules }),
       ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
       ...(options.sqliteDriver === undefined ? {} : { sqliteDriver: options.sqliteDriver }),
       ...(options.watchdogMs === undefined ? {} : { watchdogMs: options.watchdogMs }),
@@ -2052,6 +2069,8 @@ export class TopicKernel {
       v: 5,
       logId: this.logIdHex,
       blindHostMode: this.blindHostMode,
+      ...(this.observationContext?.refs.length ? { observationEvidence: this.observationContext.refs } : {}),
+      ...(this.keyExposures.length ? {keyExposures:this.keyExposures} : {}),
       topics: snap.topics,
       executionState: { ...snap.executionState },
       retainedRoots: [],
@@ -2100,6 +2119,7 @@ export class TopicKernel {
   /** Collect all CAS root hashes reachable from current state + retained suffix snapshots + historical $reducers (for local GC). */
   gcRoots(options: { readonly includeArchive?: boolean } = {}): Set<string> {
     const roots = this.#retainedRoots()
+    for (const ref of this.observationContext?.refs ?? []) roots.add(ref.slice(11))
     for (const root of this.#immutableInputRoots) roots.add(root)
     for (const ref of Object.values(this.#executionState)) roots.add(ref.slice(11))
     extractCasHashes(this.#topics, roots)
@@ -2357,6 +2377,8 @@ export class TopicKernel {
       v: 5,
       logId: this.logIdHex,
       blindHostMode: this.blindHostMode,
+      ...(this.observationContext?.refs.length ? { observationEvidence: this.observationContext.refs } : {}),
+      ...(this.keyExposures.length ? {keyExposures:this.keyExposures} : {}),
       topics: this.#topics,
       executionState: this.executionState,
       retainedRoots: includeSuffix ? [...this.#retainedRoots()].sort() : [],
@@ -2379,6 +2401,8 @@ export class TopicKernel {
 
   /** Validate complete state commitments; code, data and execution-map dependencies fault on access. */
   async #loadCacheBase(cache: KernelMaterializedCache): Promise<boolean> {
+    if (canonicalJson((cache.keyExposures ?? []) as unknown as JsonValue) !== canonicalJson(this.keyExposures as unknown as JsonValue)) return false
+    if (canonicalJson(cache.observationEvidence ?? []) !== canonicalJson(this.observationContext?.refs ?? [])) return false
     if (cache.v !== 5 || cache.logId !== this.logIdHex || cache.blindHostMode !== this.blindHostMode ||
         !validRetainedRoots(cache.retainedRoots) ||
         !Array.isArray(cache.orderOpIds) || !Array.isArray(cache.frontierOpIds) || !Array.isArray(cache.outcomes) ||
@@ -3402,6 +3426,8 @@ export class TopicKernel {
     const attestation = core.attestation === undefined ? {} : { attestation: core.attestation }
     try {
       return await this.sandbox.invoke({
+      observationValues: this.observationContext?.values,
+      keyExposureValues: this.#keyExposureValues,
       logId: this.logIdHex,
       imports: config.imports,
       builtins: config.runtime.builtins,
@@ -3469,6 +3495,7 @@ export class TopicKernel {
    */
   #fuelOf(config: ReducersConfig, binding: TopicBindingConfig, topic: string): { readonly maxFuel: number; readonly unmetered?: true; readonly perfLabel: string } {
     const fuel = resolveFuel(config, binding, this.genesis.limits.maxFuel, topic)
+    if (this.#verificationMaxFuel !== undefined && (fuel.mode==='unmetered' || fuel.max>this.#verificationMaxFuel)) throw new Error('OBSERVATION_KERNEL_UNBOUNDED_FUEL')
     const ref = resolvedModuleRef(config, binding)
     const perfLabel = `${ref.startsWith('cas:sha256-') ? ref.slice(11, 19) : ref}:${binding.export ?? 'default'}`
     return fuel.mode === 'metered' ? { maxFuel: fuel.max, perfLabel } : { maxFuel: UNMETERED_FUEL, unmetered: true, perfLabel }
@@ -3624,6 +3651,25 @@ export class TopicKernel {
     const invalid = (reason: string): JsonValue => ({ status: 'proof-invalid', reason })
     if (request === null || typeof request !== 'object' || request instanceof Array) return invalid('verify_kind_unknown')
     const req = request
+    if (req.kind === 'observation') {
+      if (typeof req.certificate !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(req.certificate)) return invalid('observation_reference_invalid')
+      const fuel = config.verifierFuel ?? 'inherit'
+      const budget = fuel === 'inherit' ? observationVerificationBudget(this.genesis.limits.maxFuel) : fuel.mode === 'unmetered' ? Number.MAX_SAFE_INTEGER : fuel.max
+      const key = canonicalJson({ request, budget, memory: this.genesis.limits.maxMemoryBytes })
+      const cached = this.#verdicts.get(key)
+      if (cached !== undefined) return cached
+      try {
+        const { verifyPublicObservation } = await import('./observation-verifier.js')
+        const verdict = await verifyPublicObservation({ ref: req.certificate, cas: this.cas, fuelBudget: budget,
+          maxMemoryBytes: this.genesis.limits.maxMemoryBytes, sandboxOptions: this.#verifierSandboxOptions })
+        this.#verdicts.set(key, verdict)
+        if (this.#verdicts.size > 256) this.#verdicts.delete(this.#verdicts.keys().next().value!)
+        return verdict
+      } catch (error) {
+        if (error instanceof MissingDependencyError || error instanceof ExecutionMissingDependencyError || error instanceof OperationalTimeoutError || error instanceof UnsupportedReducerRuntimeError || error instanceof ReducerStuckError) throw error
+        return invalid(error instanceof Error ? error.message : 'observation_invalid')
+      }
+    }
     if (req.kind !== 'replay-step') return invalid('verify_kind_unknown')
     if (this.genesis.privateLog) return invalid('private_log_unsupported')
     const fuel = config.verifierFuel ?? 'inherit'
@@ -4196,7 +4242,7 @@ export class TopicKernel {
   }
 
   /** Execute a pure read-only query against a topic's query() export (or return raw topic state if no query export). */
-  async query(topic: string, input: JsonValue = null, topicsOverride?: Readonly<Record<string, JsonValue>>, executionOverride?: ExecutionState): Promise<JsonValue> {
+  async query(topic: string, input: JsonValue = null, topicsOverride?: Readonly<Record<string, JsonValue>>, executionOverride?: ExecutionState, options: {readonly consensus?:boolean} = {}): Promise<JsonValue> {
     const sourceTopics = topicsOverride ?? this.#topics
     const normalizedInput = normalizeJsonValue(input)
     let cacheKey: string | null = null
@@ -4237,6 +4283,8 @@ export class TopicKernel {
         rejectionCode: o.rejectionCode,
       }))
     const res = await this.sandbox.invoke({
+      observationValues: this.observationContext?.values,
+      keyExposureValues: this.#keyExposureValues,
       logId: this.logIdHex,
       imports: reducersConfig.imports,
       builtins: reducersConfig.runtime.builtins,
@@ -4249,7 +4297,7 @@ export class TopicKernel {
       payload: normalizedInput,
       executionState,
       publicOnly: isPublicOnly,
-      historyRows,
+      ...(options.consensus ? {} : {historyRows}),
       topics: visibleTopics,
       ...(binding.config === undefined ? {} : { config: binding.config }),
       cas: this.cas,
@@ -4257,7 +4305,7 @@ export class TopicKernel {
       readOnly: true,
       maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
       ...this.#fuelOf(reducersConfig, binding, topic),
-      local: true,
+      local: options.consensus !== true,
     })
     if (!res.ok) {
       if (res.code === 'vm:missing_method:query') return structuredClone(state)
@@ -4451,6 +4499,8 @@ export class TopicKernel {
       const publicOnly = this.genesis.privateLog && isControlTopic(topic)
       const casPartition: CasPartition = !this.genesis.privateLog || publicOnly ? 'public' : 'private'
       const res = await this.sandbox.invoke({
+      observationValues: this.observationContext?.values,
+      keyExposureValues: this.#keyExposureValues,
         logId: this.logIdHex,
         imports: reducersConfig.imports,
         builtins: reducersConfig.runtime.builtins,
@@ -4610,6 +4660,8 @@ export class TopicKernel {
       }
       const payload = toJsonSafe(resolvedCoverage === undefined ? input : { ...input, resolvedCoverage })
       const res = await this.sandbox.invoke({
+      observationValues: this.observationContext?.values,
+      keyExposureValues: this.#keyExposureValues,
         logId: this.logIdHex,
         imports: reducersConfig.imports,
         builtins: reducersConfig.runtime.builtins,
