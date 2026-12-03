@@ -22,7 +22,7 @@ import { build } from 'esbuild'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
-const { values } = parseArgs({ options: { 'chromium-executable': { type: 'string' } } })
+const { values } = parseArgs({ options: { 'chromium-executable': { type: 'string' }, 'require-browser': { type: 'boolean', default: false } } })
 
 const PROBE_FN = `
 import { utf8 } from '@chronolog/canonical';
@@ -167,7 +167,7 @@ if (JSON.stringify(nodeA) !== JSON.stringify(nodeB)) {
 
 const chromium = await runChromium()
 if (chromium && typeof chromium === 'object' && 'skipped' in chromium) {
-  if (process.argv.includes('--require-browser')) throw new Error(`Chromium verification is required: ${chromium.skipped}`)
+  if (values['require-browser']) throw new Error(`Chromium verification is required: ${chromium.skipped}`)
   console.log('Cross-process Node verification determinism OK (Chromium skipped:', chromium.skipped, '):', nodeA)
 } else if (JSON.stringify(nodeA) !== JSON.stringify(chromium)) {
   console.error('Node vs Chromium determinism mismatch:', { node: nodeA, chromium })

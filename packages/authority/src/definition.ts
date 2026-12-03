@@ -1,4 +1,4 @@
-import { canonicalEventPayload, canonicalJson, type EventPayload } from '@chronolog/protocol'
+import { canonicalEventPayload, canonicalJson, MAX_EVENT_BYTES, type EventPayload } from '@chronolog/protocol'
 import { check, recordDigest } from './codec.js'
 function isArray(value: unknown): value is unknown[] { return Array.isArray(value) }
 function object(value: unknown, keys: readonly string[]): void { check(value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)), 'APPLICATION_DESCRIPTION_INVALID') }
@@ -41,7 +41,7 @@ export function parseApplicationInput(schema: ApplicationInputSchema, value: unk
     else if (spec.type === 'string') {
       if (typeof item !== 'string') return invalid()
       const length = [...item].length
-      if (length < (spec.minLength ?? 0) || length > (spec.maxLength ?? 16_384) || spec.enum !== undefined && !spec.enum.includes(item)) invalid()
+      if (length < (spec.minLength ?? 0) || length > (spec.maxLength ?? MAX_EVENT_BYTES) || spec.enum !== undefined && !spec.enum.includes(item)) invalid()
     } else if (spec.type === 'number' || spec.type === 'integer') {
       if (typeof item !== 'number' || spec.type === 'integer' && !Number.isSafeInteger(item) ||
           item < (spec.minimum ?? -Infinity) || item > (spec.maximum ?? Infinity)) invalid()
@@ -83,8 +83,8 @@ export function checkedApplicationInputSchema(value: ApplicationInputSchema): Ap
       allow('type')
       switch (schema.type) {
         case 'string':
-          allow('minLength', 'maxLength', 'enum'); bound(schema.minLength, 16_384); bound(schema.maxLength, 16_384)
-          if ((schema.minLength ?? 0) > (schema.maxLength ?? 16_384) || schema.enum !== undefined &&
+          allow('minLength', 'maxLength', 'enum'); bound(schema.minLength, MAX_EVENT_BYTES); bound(schema.maxLength, MAX_EVENT_BYTES)
+          if ((schema.minLength ?? 0) > (schema.maxLength ?? MAX_EVENT_BYTES) || schema.enum !== undefined &&
             (!Array.isArray(schema.enum) || schema.enum.length === 0 || schema.enum.length > 256 || schema.enum.some(item => typeof item !== 'string'))) throw new Error('APPLICATION_SCHEMA_INVALID')
           break
         case 'number': case 'integer':
