@@ -171,12 +171,15 @@ describe('Key-Tagged TreeKEM', () => {
     })
     const cas = memoryCas()
     const rootHash = await writeKeyTreeToCas(built.payload, cas.put)
-    const root = JSON.parse(new TextDecoder().decode(cas.store.get(rootHash))) as { leafChunkRefs: string[] }
+    const root = JSON.parse(new TextDecoder().decode(cas.store.get(rootHash))) as { leafDirectoryRefs: string[] }
+    const pageHash = root.leafDirectoryRefs[0]!.slice('cas:sha256-'.length)
+    const page = JSON.parse(new TextDecoder().decode(cas.store.get(pageHash))) as { refs: string[] }
     // Leaf directory that omits a member that still holds a leaf.
-    const chunkHash = root.leafChunkRefs[0]!.slice('cas:sha256-'.length)
+    const chunkHash = page.refs[0]!.slice('cas:sha256-'.length)
     const chunk = JSON.parse(new TextDecoder().decode(cas.store.get(chunkHash))) as { format: string; leaves: unknown[] }
     const forgedChunk = await cas.put(utf8(JSON.stringify({ ...chunk, leaves: chunk.leaves.slice(1) })))
-    const forgedRoot = await cas.put(utf8(JSON.stringify({ ...root, leafChunkRefs: [`cas:sha256-${forgedChunk}`] })))
+    const forgedPage = await cas.put(utf8(JSON.stringify({ ...page, refs: [`cas:sha256-${forgedChunk}`] })))
+    const forgedRoot = await cas.put(utf8(JSON.stringify({ ...root, leafDirectoryRefs: [`cas:sha256-${forgedPage}`] })))
     expect(await readKeyTreeFromCas(forgedRoot, cas.get)).toMatchObject({ ok: false, corrupt: true })
     // Missing chunk reports the exact hash.
     const missing = await readKeyTreeFromCas(rootHash, async h => (h === chunkHash ? null : cas.store.get(h) ?? null))

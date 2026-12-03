@@ -1,3 +1,43 @@
-// The committed guest, WASM and receipts are inactive Ed25519/X25519 qualification references.
-// See proofs/device-registry/README.md for the required ML-DSA guest and qualification work.
-throw new Error('DEVICE_PROOF_PROFILE_UNSUPPORTED: classical device-registry proofs are retired; use independently verified full replay')
+import console from 'node:console'
+import process from 'node:process'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { readFile, writeFile, mkdir, copyFile, chmod } from 'node:fs/promises'
+import { fileURLToPath, URL } from 'node:url'
+
+const root = fileURLToPath(new URL('../', import.meta.url))
+const workspace = new URL('../proofs/device-registry/', import.meta.url)
+const cargo = process.env.CHRONOLOG_PROOF_CARGO ?? 'cargo'
+const reproducibleEnv = { ...process.env, CARGO_TARGET_DIR: fileURLToPath(new URL('target/reproducible/', workspace)), RUSTC_WRAPPER: fileURLToPath(new URL('scripts/rustc-reproducible.sh', workspace)) }
+function run(args, options = {}) {
+  const result = spawnSync(cargo, args, { cwd: root, encoding: 'utf8', stdio: 'inherit', ...options })
+  if (result.status !== 0) throw new Error(`Proof build failed (${result.status}): ${args.join(' ')}`)
+  return result.stdout
+}
+const manifest = fileURLToPath(new URL('Cargo.toml', workspace))
+run(['+1.93.1', 'build', '--locked', '--manifest-path', manifest, '-p', 'chronolog-device-registry-prover', '--release'], {
+  env: { ...reproducibleEnv, RISC0_BUILD_LOCKED: '1' },
+})
+const prover = fileURLToPath(new URL('target/reproducible/release/chronolog-device-registry-prover', workspace))
+const image = spawnSync(prover, ['image'], { encoding: 'utf8' })
+if (image.status !== 0 || !/^pub const IMAGE_ID: \[u32; 8\] = \[[0-9, ]+\];\s*$/.test(image.stdout)) throw new Error('Invalid guest image ID output')
+await writeFile(new URL('verifier/src/image-id.rs', workspace), `// Generated from the pinned guest; never supplied by a proof publisher.\n${image.stdout}`)
+run(['+1.93.1', 'build', '--locked', '--manifest-path', manifest, '-p', 'chronolog-device-registry-verifier', '--target', 'wasm32-unknown-unknown', '--release'], {
+  env: { ...reproducibleEnv, RUSTFLAGS: '-C link-arg=--max-memory=67108864' },
+})
+const wasmPath = new URL('target/reproducible/wasm32-unknown-unknown/release/chronolog_device_registry_verifier.wasm', workspace)
+const bytes = await readFile(wasmPath)
+const module = await globalThis.WebAssembly.compile(bytes)
+if (globalThis.WebAssembly.Module.imports(module).length !== 0) throw new Error('Verifier has ambient imports')
+const artifactDir = new URL('artifacts/', workspace)
+await mkdir(artifactDir, { recursive: true })
+await copyFile(wasmPath, new URL('device-registry-verifier.wasm', artifactDir))
+await chmod(new URL('device-registry-verifier.wasm', artifactDir), 0o644)
+const hash = createHash('sha256').update(bytes).digest('hex')
+const words = image.stdout.match(/= (\[[0-9, ]+\]);/)[1]
+await writeFile(new URL('../packages/materializer/src/device-registry-proof-artifact.ts', import.meta.url),
+  `/** Experimental v2 build metadata; the runtime rejects all device-registry proofs.\n * Rebuilding these artifacts does not enable or qualify a proof backend. */\nexport const DEVICE_REGISTRY_VERIFIER_SHA256 = '${hash}'\nexport const DEVICE_REGISTRY_IMAGE_ID: readonly number[] = ${words}\n`)
+console.log(`Built experimental import-free verifier (profile remains disabled): ${bytes.length} bytes, sha256 ${hash}`)
+
+const instrumented = spawnSync(process.execPath, ['--import', 'tsx', 'tools/instrument-device-registry-proof.ts'], { cwd: root, stdio: 'inherit' })
+if (instrumented.status !== 0) throw new Error('Proof instrumentation failed')

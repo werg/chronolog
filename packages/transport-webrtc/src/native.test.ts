@@ -162,6 +162,9 @@ describe('native WebRTC interoperability', () => {
 describe('native STUN gathering budget', () => {
   it('keeps an unreachable configured STUN server within the five-second direct attempt', async () => {
     const signals = signalingPair(), stop = new AbortController(), started = performance.now()
+    // This is a loopback transport test; host-interface enumeration is unrelated to its budget.
+    const interfaces = vi.spyOn(os, 'networkInterfaces').mockReturnValue({})
+    syncBuiltinESMExports()
     const configuration: RTCConfiguration = { iceServers: [{ urls: 'stun:127.0.0.1:9' }] }
     Object.freeze(configuration.iceServers); Object.freeze(configuration)
     const factory = (configuration: RTCConfiguration) => createNativePeerConnection(configuration, {
@@ -179,6 +182,7 @@ describe('native STUN gathering budget', () => {
       expect((await reader.next()).value).toEqual(new Uint8Array([1, 2, 3]))
       await reader.return?.()
     } finally {
+      interfaces.mockRestore(); syncBuiltinESMExports()
       stop.abort()
       const settled = await Promise.allSettled(opening)
       await Promise.all(settled.filter(value => value.status === 'fulfilled').map(value => value.value.close()))

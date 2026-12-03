@@ -17,10 +17,12 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
 import { build } from 'esbuild'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
+const { values } = parseArgs({ options: { 'chromium-executable': { type: 'string' } } })
 
 const PROBE_FN = `
 import { utf8 } from '@chronolog/canonical';
@@ -127,7 +129,7 @@ globalThis.__verifyResult = runVerifyProbe(mod).then(r => JSON.stringify(r), e =
 
   let browser
   try {
-    browser = await playwright.chromium.launch()
+    browser = await playwright.chromium.launch(values['chromium-executable'] ? { executablePath: resolve(values['chromium-executable']) } : {})
   } catch (e) {
     return { skipped: String(e).split('\n')[0] }
   }

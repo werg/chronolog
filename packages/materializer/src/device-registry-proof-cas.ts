@@ -6,12 +6,12 @@ export interface DeviceRegistryProofRefs {
   readonly journalRef: string
 }
 
-/** The retired classical profile cannot publish proof material as a supported capability. */
+/** An unqualified profile cannot publish proof material as a supported capability. */
 export async function putDeviceRegistryProjectionProof(_cas: ContentAddressedStore, _proof: DeviceRegistryProjectionProof): Promise<DeviceRegistryProofRefs> {
   return rejectDeviceRegistryProofProfile()
 }
 
-/** Fail before loading CAS blobs or compiling a historical verifier. Strict replay remains available. */
+/** Fail before loading CAS blobs or compiling an unqualified verifier. Strict replay remains available. */
 export async function createDeviceRegistryCasProofVerifier(_options: DeviceRegistryProofVerifierOptions & {
   readonly cas: ContentAddressedStore
   readonly wasm?: Uint8Array

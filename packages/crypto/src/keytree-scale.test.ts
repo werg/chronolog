@@ -8,6 +8,7 @@ import {
   KEY_TREE_BOXES_FORMAT,
   KEY_TREE_SUITE_XWING,
   openTreeEpochFromCas,
+  pubKeyHashHex,
   readKeyTreeFromCas,
   writeKeyTreeToCas,
 } from './index.js'
@@ -98,6 +99,18 @@ describe('Key-Tagged TreeKEM scaling (O(log N) open & chunked copath boxes)', ()
     expect(missing.ok).toBe(false)
     if (missing.ok) return
     expect(missing.missingHashes).toEqual([pathNodeHash])
+
+    // Two decryptable candidates sharing an unavailable path remain a missing dependency,
+    // not a false cycle/corruption report on the second attempt.
+    const candidate = built.payload.copathBoxes.find(box => box.targetPubKeyHash === pubKeyHashHex(bytesToHex(reader.wrap.publicKey)))!
+    const duplicatedRoot = await writeKeyTreeToCas({ ...built.payload, copathBoxes: [candidate, candidate] }, async bytes => {
+      const h = bytesToHex(sha256(bytes)); cas.set(h, bytes); return h
+    })
+    expect(await openTreeEpochFromCas({
+      rootHash: duplicatedRoot, getCas: async h => h === pathNodeHash ? null : cas.get(h) ?? null,
+      scope, keyCommitment: epochKeyCommitment(built.epochKey), wrapPrivateKey: reader.wrap.secretKey,
+      wrapPublicKeyHex: bytesToHex(reader.wrap.publicKey),
+    })).toEqual({ ok: false, missingHashes: [pathNodeHash] })
   })
 
   it('chunks large hybrid PQ X-Wing copathBoxes into chronolog-keytree-boxes/v1 CAS nodes', async () => {
@@ -126,14 +139,27 @@ describe('Key-Tagged TreeKEM scaling (O(log N) open & chunked copath boxes)', ()
 
     const rootJson = JSON.parse(new TextDecoder().decode(cas.get(rootHash))) as {
       copathBoxes: unknown[]
-      copathBoxChunkRefs?: string[]
+      copathBoxDirectoryRefs?: string[]
     }
     expect(rootJson.copathBoxes).toEqual([])
-    expect(Array.isArray(rootJson.copathBoxChunkRefs)).toBe(true)
-    expect(rootJson.copathBoxChunkRefs!.length).toBeGreaterThanOrEqual(4)
-    const firstChunkHash = rootJson.copathBoxChunkRefs![0]!.slice('cas:sha256-'.length)
+    expect(rootJson.copathBoxDirectoryRefs).toHaveLength(1)
+    const pageHash = rootJson.copathBoxDirectoryRefs![0]!.slice('cas:sha256-'.length)
+    const page = JSON.parse(new TextDecoder().decode(cas.get(pageHash))) as { refs: string[] }
+    expect(page.refs.length).toBeGreaterThanOrEqual(4)
+    const firstChunkHash = page.refs[0]!.slice('cas:sha256-'.length)
     const firstChunk = JSON.parse(new TextDecoder().decode(cas.get(firstChunkHash))) as { format: string; boxes: unknown[] }
     expect(firstChunk.format).toBe(KEY_TREE_BOXES_FORMAT)
+    // Box directory pages are bounded, typed and cannot alias a ciphertext chunk twice.
+    for (const changes of [{ kind: 'leaves' }, { refs: [...page.refs, page.refs[0]] }, { index: 1 }]) {
+      const forgedPageBytes = new TextEncoder().encode(JSON.stringify({ ...page, ...changes }))
+      const forgedPageHash = bytesToHex(sha256(forgedPageBytes)); cas.set(forgedPageHash, forgedPageBytes)
+      const forgedRootBytes = new TextEncoder().encode(JSON.stringify({ ...rootJson, copathBoxDirectoryRefs: [`cas:sha256-${forgedPageHash}`] }))
+      const forgedRootHash = bytesToHex(sha256(forgedRootBytes)); cas.set(forgedRootHash, forgedRootBytes)
+      expect(await readKeyTreeFromCas(forgedRootHash, async h => cas.get(h) ?? null)).toMatchObject({ ok: false, corrupt: true })
+      expect(await openTreeEpochFromCas({ rootHash: forgedRootHash, getCas: async h => cas.get(h) ?? null,
+        scope, keyCommitment: epochKeyCommitment(built.epochKey), wrapPrivateKey: members[0]!.pq.secretKey,
+        wrapPublicKeyHex: bytesToHex(members[0]!.pq.publicKey) })).toMatchObject({ ok: false, corrupt: true })
+    }
 
     // Both full readKeyTreeFromCas and targeted openTreeEpochFromCas work seamlessly.
     const full = await readKeyTreeFromCas(rootHash, async h => cas.get(h) ?? null)

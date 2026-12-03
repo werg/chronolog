@@ -51,7 +51,7 @@ export interface ProofObservationCertificate {
   readonly format: 'chronolog-observation/v1'
   readonly source: string
   readonly proof: {
-    readonly profile: 'risc0-device-registry/v1'
+    readonly profile: 'risc0-device-registry/v2'
     readonly receiptRef: string
     readonly journalRef: string
     readonly verifierRef: string

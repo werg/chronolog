@@ -1,7 +1,5 @@
-//! INACTIVE CLASSICAL QUALIFICATION REFERENCE: never used by the current application or packages.
-//! See ../README.md; active APIs reject this guest image and its historical receipts.
 //! A bounded specialization of the pinned device registry, not a general Chronolog VM.
-use ed25519_dalek::{Signature, VerifyingKey};
+use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_cbor::Value;
 use sha2::{Digest, Sha256};
@@ -9,6 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, String>;
 const MAX_OPS: usize = 128;
+const MAX_CBOR_BYTES: usize = 16 * 1024;
+const SIGNING_PUBLIC_KEY_BYTES: usize = 1952;
+const SIGNATURE_BYTES: usize = 3309;
+const WRAP_PUBLIC_KEY_BYTES: usize = 1216;
+const SIGNING_CONTEXT: &[u8] = b"chronolog/ML-DSA-65/v1";
 const TEMPLATE: &[u8] = include_bytes!("../../fixtures/template-genesis.cbor");
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -38,7 +41,7 @@ struct Statement {
 }
 fn require(condition: bool, code: &str) -> Result<()> { if condition { Ok(()) } else { Err(code.into()) } }
 fn decode(bytes: &[u8]) -> Result<Value> {
-    require(bytes.len() <= 8192, "bytes_limit")?;
+    require(bytes.len() <= MAX_CBOR_BYTES, "bytes_limit")?;
     let value: Value = serde_cbor::from_slice(bytes).map_err(|_| "invalid_cbor")?;
     require(serde_cbor::to_vec(&value).map_err(|_| "invalid_cbor")? == bytes, "noncanonical_cbor")?;
     Ok(value)
@@ -50,36 +53,27 @@ fn int_field(v: &Value, key: i128) -> Result<&Value> { map(v)?.get(&Value::Integ
 fn bytes(v: &Value) -> Result<&[u8]> { if let Value::Bytes(b) = v { Ok(b) } else { Err("bytes_required".into()) } }
 fn text(v: &Value) -> Result<&str> { if let Value::Text(s) = v { Ok(s) } else { Err("text_required".into()) } }
 fn number(v: &Value) -> Result<i128> { if let Value::Integer(n) = v { Ok(*n) } else { Err("integer_required".into()) } }
-fn key(s: &str) -> Result<()> { require(s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)), "invalid_key") }
+fn key(s: &str, bytes: usize) -> Result<()> { require(s.len() == bytes * 2 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)), "invalid_key") }
 fn hash(domain: &str, bytes: &[u8]) -> String {
     let mut sha = Sha256::new();
     sha.update((domain.len() as u32).to_be_bytes()); sha.update(domain); sha.update([0]); sha.update(bytes);
     hex::encode(sha.finalize())
 }
-fn canonical_point(point: &[u8]) -> bool {
-    if point.len() != 32 { return false; }
-    let mut y: [u8;32] = point.try_into().unwrap();
-    let sign = y[31] >> 7; y[31] &= 127;
-    let mut p = [255u8;32]; p[0] = 237; p[31] = 127;
-    if y.iter().rev().cmp(p.iter().rev()).is_ge() { return false; }
-    let mut one = [0u8;32]; one[0] = 1;
-    p[0] -= 1;
-    sign == 0 || (y != one && y != p)
-}
 fn verify_signature(author: &[u8], core: &[u8], signature: &[u8]) -> Result<()> {
-    require(signature.len() == 64 && canonical_point(author) && canonical_point(&signature[..32]), "signature_encoding")?;
-    let public = VerifyingKey::from_bytes(author.try_into().map_err(|_| "author_length")?).map_err(|_| "invalid_author")?;
-    let signature = Signature::from_slice(signature).map_err(|_| "signature_length")?;
+    require(author.len() == SIGNING_PUBLIC_KEY_BYTES && signature.len() == SIGNATURE_BYTES, "signature_encoding")?;
+    let encoded = EncodedVerifyingKey::<MlDsa65>::try_from(author).map_err(|_| "author_length")?;
+    let public = VerifyingKey::<MlDsa65>::decode(&encoded);
+    // RustCrypto's FIPS 204 decoder rejects noncanonical hints and out-of-range responses.
+    let signature = Signature::<MlDsa65>::try_from(signature).map_err(|_| "signature_encoding")?;
     let mut message = b"chronolog/op/v1\0".to_vec(); message.extend_from_slice(core);
-    // Strict dalek rejects noncanonical S and small-order A/R, and uses the cofactorless equation.
-    public.verify_strict(&message, &signature).map_err(|_| "invalid_signature".into())
+    require(public.verify_with_context(&message, SIGNING_CONTEXT, &signature), "invalid_signature")
 }
 struct Op { id: String, author: String, time: i128, handle: String, input: Value }
 
 /// Returns the exact public journal bytes. Every covered op is signature-checked before replay.
 /// Unsupported operations fail the profile; they are never silently omitted from coverage.
 pub fn replay(witness: &Witness) -> Result<Vec<u8>> {
-    key(&witness.target)?; key(&witness.public_key)?; key(&witness.wrap_key)?;
+    key(&witness.target, 32)?; key(&witness.public_key, SIGNING_PUBLIC_KEY_BYTES)?; key(&witness.wrap_key, WRAP_PUBLIC_KEY_BYTES)?;
     require(witness.operations.len() <= MAX_OPS, "operation_limit")?;
     let mut genesis = decode(&witness.genesis)?;
     let source = hash("chronolog/genesis/v1", &witness.genesis);
@@ -88,14 +82,14 @@ pub fn replay(witness: &Witness) -> Result<Vec<u8>> {
     let admission = field(int_field(&genesis, 2)?, "$admission")?;
     require(map(admission)?.len() == 1, "unsupported_governance")?;
     let admin = text(field(admission, "administrator")?)?.to_string();
-    key(&admin)?;
+    key(&admin, SIGNING_PUBLIC_KEY_BYTES)?;
     // Compare every genesis field, including module CAS hash, runtime, limits and empty initial state.
     // Only the administrator key and salt are variable. The expected source comes from the signed genesis hash.
     if let Value::Map(g) = &mut genesis {
         g.insert(Value::Integer(4), Value::Bytes(vec![0;16]));
         if let Some(Value::Map(topics)) = g.get_mut(&Value::Integer(2)) {
             topics.insert(Value::Text("$admission".into()), Value::Map(BTreeMap::from([
-                (Value::Text("administrator".into()), Value::Text("00".repeat(32)))
+                (Value::Text("administrator".into()), Value::Text("00".repeat(SIGNING_PUBLIC_KEY_BYTES)))
             ])));
         }
     }
@@ -124,8 +118,8 @@ pub fn replay(witness: &Witness) -> Result<Vec<u8>> {
         let action = text(field(input, "action")?)?;
         require(action == "add" || action == "remove", "unsupported_action")?;
         require(map(input)?.len() == if action == "add" {4} else {3}, "unsupported_input")?;
-        key(text(field(input, "target")?)?)?; key(text(field(input, "publicKey")?)?)?;
-        if action == "add" { key(text(field(input, "wrapKey")?)?)?; }
+        key(text(field(input, "target")?)?, 32)?; key(text(field(input, "publicKey")?)?, SIGNING_PUBLIC_KEY_BYTES)?;
+        if action == "add" { key(text(field(input, "wrapKey")?)?, WRAP_PUBLIC_KEY_BYTES)?; }
         let id = hash("chronolog/op/v1", &signed.core);
         require(coverage.insert(id.clone()), "duplicate_operation")?;
         ops.push(Op { id, author: hex::encode(author), time, handle: handle.to_string(), input: input.clone() });
@@ -144,7 +138,7 @@ pub fn replay(witness: &Witness) -> Result<Vec<u8>> {
         }
     }
     let statement = Statement {
-        format: "chronolog-device-registry-projection/v1", source,
+        format: "chronolog-device-registry-projection/v2", source,
         target: witness.target.clone(), public_key: witness.public_key.clone(), wrap_key: witness.wrap_key.clone(),
         coverage: coverage.into_iter().collect(),
         valid: state.get(&format!("{}:{}", witness.target, witness.public_key)) == Some(&witness.wrap_key),
@@ -155,6 +149,7 @@ pub fn replay(witness: &Witness) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ml_dsa::Keypair;
     fn fixture() -> Witness { serde_json::from_slice(include_bytes!("../../fixtures/witness.json")).unwrap() }
     #[test]
     fn signed_fixture_matches_independent_quickjs_replay() {
@@ -184,7 +179,7 @@ mod tests {
     fn altered_target_or_keys_cannot_reuse_projection() {
         for field in 0..3 {
             let mut witness = fixture();
-            match field { 0 => witness.target = "11".repeat(32), 1 => witness.public_key = "11".repeat(32), _ => witness.wrap_key = "11".repeat(32) }
+            match field { 0 => witness.target = "11".repeat(32), 1 => witness.public_key = "11".repeat(SIGNING_PUBLIC_KEY_BYTES), _ => witness.wrap_key = "11".repeat(WRAP_PUBLIC_KEY_BYTES) }
             let value: serde_json::Value = serde_json::from_slice(&replay(&witness).unwrap()).unwrap();
             assert_eq!(value["valid"], false);
         }
@@ -205,16 +200,24 @@ mod tests {
         }
     }
     #[test]
-    fn weak_points_and_noncanonical_signatures_follow_chronolog_rules() {
-        let weak = [0u8;32];
-        let mut signature = [0u8;64]; signature[0] = 1;
-        assert!(verify_signature(&weak, b"message", &signature).is_err());
-        let mut noncanonical = [255u8;32]; noncanonical[0] = 237; noncanonical[31] = 127;
-        assert!(!canonical_point(&noncanonical));
-        let mut signed_identity = [0u8;32]; signed_identity[0] = 1; signed_identity[31] = 128;
-        assert!(!canonical_point(&signed_identity));
-        signature[63] = 255;
-        assert!(verify_signature(&weak, b"message", &signature).is_err());
+    fn signatures_require_exact_sizes_canonical_hints_and_the_fixed_context() {
+        let signing = ml_dsa::SigningKey::<MlDsa65>::from_seed(&[7u8;32].into());
+        let public = signing.verifying_key().encode();
+        let mut message = b"chronolog/op/v1\0".to_vec(); message.extend_from_slice(b"message");
+        let signature = signing.expanded_key().sign_deterministic(&message, SIGNING_CONTEXT).unwrap().encode();
+        assert!(verify_signature(public.as_slice(), b"message", signature.as_slice()).is_ok());
+        let wrong_context = signing.expanded_key().sign_deterministic(&message, b"other-context").unwrap().encode();
+        assert!(verify_signature(public.as_slice(), b"message", wrong_context.as_slice()).is_err());
+        assert!(verify_signature(&public[..SIGNING_PUBLIC_KEY_BYTES-1], b"message", signature.as_slice()).is_err());
+        assert!(verify_signature(public.as_slice(), b"message", &signature[..SIGNATURE_BYTES-1]).is_err());
+        assert!(verify_signature(public.as_slice(), b"another-purpose", signature.as_slice()).is_err());
+        // ML-DSA-65 ends with 55 hint indices and 6 cumulative counters.
+        // A claimed two-entry first polynomial with duplicate indices must be rejected.
+        let mut duplicate_hints = signature.to_vec();
+        duplicate_hints[SIGNATURE_BYTES-61..SIGNATURE_BYTES-6].fill(0);
+        duplicate_hints[SIGNATURE_BYTES-6..].fill(2);
+        assert!(Signature::<MlDsa65>::try_from(duplicate_hints.as_slice()).is_err());
+        assert!(verify_signature(public.as_slice(), b"message", &duplicate_hints).is_err());
     }
     #[test]
     fn duplicate_witness_is_rejected_not_silently_removed() {

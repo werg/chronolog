@@ -240,29 +240,36 @@ and run the applicable gates, with missing tools and unexecuted platform tests
 reported explicitly. Passing repository tests is not a cryptographic audit,
 FIPS validation or a guarantee about external infrastructure.
 
-## Retired optional device-registry proof backend
+## Device-registry proofs pending ML-DSA qualification
 
-The optional `risc0-device-registry/v1` guest and its pinned verifier implement
-the previous Ed25519/X25519 protocol. Their source, WASM and receipts are kept
-as inactive qualification references and negative tests. Active proof APIs and
-observation ingestion reject this profile with
-`DEVICE_PROOF_PROFILE_UNSUPPORTED`, and session packages exclude the historical
-verifier assets. Supplying an authentic receipt or a precompiled verifier cannot
-enable classical authorization.
+This optional privacy feature proves device authorization without publishing the
+registry's signed history. Its previous RISC Zero guest checked Ed25519 operations;
+changing the application's signature verifier cannot update a pinned proof program.
+Active proof APIs and observation ingestion therefore reject private-witness proof
+profiles with `DEVICE_PROOF_PROFILE_UNSUPPORTED`. Session packages contain no
+device-registry proof verifier assets, and injecting a precompiled module cannot
+enable proof-based authorization.
 
 The ordinary `chronolog-device-registry/v2` uses complete ML-DSA/X-Wing keys and
 strict replay from signed history. Current tests cover target binding, malformed
 keys, immutable recipient bindings, permanent removals, admission, revocation,
-blind-host parity and rejection of historical receipts.
+blind-host parity and rejection of unsupported proof packets. This full-replay
+route remains the supported authorization mechanism.
 
-A future private-witness proof backend needs an ML-DSA-65 Rust guest with the
-exact FIPS context, revised input and resource limits, a new pinned guest image,
-new raw/metered verifier WASM and new receipts. It must pass independent signature
-and replay comparisons, real prover execution, reproducibility checks and browser
-and Workers qualification. The old guest's 8 KiB CBOR limit is already too small
-for a current device-add operation. See the
-[retirement scope and historical qualification record](../proofs/device-registry/README.md).
-No post-quantum RISC Zero backend is claimed by this change.
+The experimental Rust guest now verifies ML-DSA-65 using the exact Chronolog FIPS
+204 context, accepts full-size signer/recipient keys and uses a 16 KiB operation
+decoder limit. Eight native tests and 24 native/guest/QuickJS differential histories
+passed. The new guest and verifier compile, but complete replacement proof receipts
+have not been produced. One CPU proof segment took approximately seven minutes in
+the qualification environment; the representative fixture has 64 segments. That
+measurement is evidence about this environment, not a deployment performance bound.
+
+Enabling private-witness proofs still requires complete receipts, proof-system
+security-parameter review, reproducible artifact qualification, browser/workerd
+verification, and measured verifier fuel and memory budgets. ML-DSA signatures
+inside a guest do not by themselves establish the security of its enclosing proof
+system. See [the experimental guest and remaining qualification work](../proofs/device-registry/README.md).
+No active post-quantum RISC Zero authorization backend is claimed by this change.
 
 ## References
 

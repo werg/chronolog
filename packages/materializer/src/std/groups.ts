@@ -170,11 +170,12 @@ function epochHeader(input, policy, scopeLogId) {
   return { ok: true, suite };
 }
 
-function readCasJson(ref) {
+function readCasJson(ref, maxBytes) {
   // casGet trips an uncatchable host-level MissingDependency interrupt when the node has not synced yet.
   const raw = casGet(ref);
   let node;
   try { node = JSON.parse(raw); } catch { return null; }
+  if (maxBytes !== undefined && (!node || typeof node.bytesHex !== 'string' || node.bytesHex.length > maxBytes * 2)) return null;
   return node && typeof node === 'object' ? parseHexJson(node.bytesHex) : null;
 }
 
@@ -183,39 +184,66 @@ function readCasJson(ref) {
  * The full tree (internal nodes, copath boxes) is validated by readers in @chronolog/crypto.
  */
 function readTreeMembers(treeRef, epoch, suite) {
-  const root = readCasJson(treeRef);
+  const root = readCasJson(treeRef, 256 * 1024);
   if (!root || typeof root !== 'object' || Array.isArray(root) || root.format !== 'chronolog-keytree-dag/v1') return { ok: false, code: 'tree_invalid' };
   if (root.epoch !== epoch || root.suite !== suite) return { ok: false, code: 'tree_header_mismatch' };
   const leafCount = root.leafCount;
   if (!Number.isSafeInteger(leafCount) || leafCount < 2 || leafCount > MAX_LEAF_COUNT || (leafCount & (leafCount - 1)) !== 0) {
     return { ok: false, code: 'tree_invalid' };
   }
-  if (typeof root.treeRootRef !== 'string' || !CAS_REF.test(root.treeRootRef) || !Array.isArray(root.leafChunkRefs) || !Array.isArray(root.copathBoxes)) {
+  const maxLeafChunks = Math.ceil(leafCount / 16);
+  const maxLeafPages = Math.ceil(maxLeafChunks / 256);
+  if (typeof root.treeRootRef !== 'string' || !CAS_REF.test(root.treeRootRef) || !Array.isArray(root.leafDirectoryRefs) ||
+      root.leafDirectoryRefs.length < 1 || root.leafDirectoryRefs.length > maxLeafPages || !Array.isArray(root.copathBoxes) || root.copathBoxes.length > leafCount * 2) {
     return { ok: false, code: 'tree_invalid' };
   }
-  if (root.copathBoxChunkRefs !== undefined) {
-    if (!Array.isArray(root.copathBoxChunkRefs)) return { ok: false, code: 'tree_invalid' };
-    for (const ref of root.copathBoxChunkRefs) {
+  if (root.copathBoxDirectoryRefs !== undefined) {
+    if (root.copathBoxes.length !== 0 || !Array.isArray(root.copathBoxDirectoryRefs) || root.copathBoxDirectoryRefs.length < 1 ||
+        root.copathBoxDirectoryRefs.length > Math.ceil(Math.ceil(leafCount * 2 / 16) / 256) ||
+        new Set(root.copathBoxDirectoryRefs).size !== root.copathBoxDirectoryRefs.length) return { ok: false, code: 'tree_invalid' };
+    for (const ref of root.copathBoxDirectoryRefs) {
       if (typeof ref !== 'string' || !CAS_REF.test(ref)) return { ok: false, code: 'tree_invalid' };
     }
   }
   const slots = new Set();
   const members = [];
   const seen = new Set();
-  for (const ref of root.leafChunkRefs) {
-    if (typeof ref !== 'string' || !CAS_REF.test(ref)) return { ok: false, code: 'tree_invalid' };
-    const chunk = readCasJson(ref);
-    if (!chunk || chunk.format !== 'chronolog-keytree-leaves/v1' || !Array.isArray(chunk.leaves)) return { ok: false, code: 'tree_invalid' };
+  const pageRefs = new Set();
+  const chunkRefs = new Set();
+  let previousPage = -1;
+  let previousSlot = -1;
+  let previousChunkIndex = -1;
+  for (const pageRef of root.leafDirectoryRefs) {
+    if (typeof pageRef !== 'string' || !CAS_REF.test(pageRef) || pageRefs.has(pageRef)) return { ok: false, code: 'tree_invalid' };
+    pageRefs.add(pageRef);
+    const page = readCasJson(pageRef, 64 * 1024);
+    if (!page || page.format !== 'chronolog-keytree-directory/v1' || page.kind !== 'leaves' ||
+        !Number.isSafeInteger(page.index) || page.index <= previousPage || page.index >= maxLeafPages ||
+        !Array.isArray(page.refs) || page.refs.length < 1 || page.refs.length > 256) return { ok: false, code: 'tree_invalid' };
+    previousPage = page.index;
+    for (const ref of page.refs) {
+    if (typeof ref !== 'string' || !CAS_REF.test(ref) || chunkRefs.has(ref)) return { ok: false, code: 'tree_invalid' };
+    chunkRefs.add(ref);
+    if (chunkRefs.size > maxLeafChunks) return { ok: false, code: 'tree_invalid' };
+    const chunk = readCasJson(ref, 64 * 1024);
+    if (!chunk || chunk.format !== 'chronolog-keytree-leaves/v1' || !Array.isArray(chunk.leaves) || chunk.leaves.length < 1 || chunk.leaves.length > 16) return { ok: false, code: 'tree_invalid' };
+    let chunkIndex;
     for (const entry of chunk.leaves) {
       if (!Array.isArray(entry) || entry.length !== 3) return { ok: false, code: 'tree_invalid' };
       const [slot, member, hash] = entry;
-      if (!Number.isSafeInteger(slot) || slot < 0 || slot >= leafCount || slots.has(slot)) return { ok: false, code: 'tree_invalid' };
+      if (!Number.isSafeInteger(slot) || slot <= previousSlot || slot >= leafCount || slots.has(slot)) return { ok: false, code: 'tree_invalid' };
+      const entryChunk = Math.floor(slot / 16);
+      if (entryChunk <= previousChunkIndex || Math.floor(entryChunk / 256) !== page.index || (chunkIndex !== undefined && chunkIndex !== entryChunk)) return { ok: false, code: 'tree_invalid' };
+      chunkIndex = entryChunk;
+      previousSlot = slot;
       if (typeof member !== 'string' || !HEX_PUBLIC_KEY.test(member) || seen.has(member) || typeof hash !== 'string' || !HEX32.test(hash)) {
         return { ok: false, code: 'tree_invalid' };
       }
       slots.add(slot);
       seen.add(member);
       members.push(member);
+    }
+    previousChunkIndex = chunkIndex;
     }
   }
   if (members.length === 0) return { ok: false, code: 'tree_empty' };

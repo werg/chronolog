@@ -6,7 +6,7 @@ A browser device keeps two IndexedDB databases per device name (the profile id):
 
 | Database | Contents | Opened by |
 | --- | --- | --- |
-| `chronolog-metadata:<name>` | Signer identity, wrap keys (X25519 and X-Wing), device binding, retirement marker | `openBrowserDevice({ name })` |
+| `chronolog-metadata:<name>` | ML-DSA-65 signer identity, one X-Wing wrap key, device binding, retirement marker | `openBrowserDevice({ name })` |
 | `chronolog-data:<name>` | `IndexedDbBytesStore`: values, an atomic delta changelog, and per-tab changelog cursors | First durable access (`device.openStorage()`) |
 | `chronolog-views:<name>` | Persisted `createLiveView` snapshots | `createLiveView({ persistKey, profileId })` |
 
@@ -49,7 +49,7 @@ The probe checks for a secure context, a dedicated or shared Worker, portable ML
 | --- | --- |
 | Chromium desktop | Covered by Playwright Worker tests |
 | Chrome for Android | Physical-device verification is separate |
-| Safari 18.4+ / iPadOS | Native X25519 is required (absent in Safari 17) |
+| Safari / iPadOS | Uses portable ML-DSA-65/X-Wing; Worker and storage qualification on these devices remains separate |
 | Missing ML-DSA-65/X-Wing, writable IndexedDB, or a Worker | Unsupported; fails closed with no fallback |
 
 ## Error codes

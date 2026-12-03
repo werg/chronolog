@@ -1,7 +1,7 @@
 import type { FuelMeter } from './wasm-sandbox.js'
 
 export interface DeviceRegistryProjection {
-  readonly format: 'chronolog-device-registry-projection/v1'
+  readonly format: 'chronolog-device-registry-projection/v2'
   readonly source: string
   readonly target: string
   readonly publicKey: string
@@ -31,24 +31,24 @@ export interface DeviceRegistryProjectionRequirement {
   readonly coverage: readonly string[]
 }
 
-/** The retained RISC Zero image verifies classical Ed25519/X25519 semantics only. */
+/** Experimental ML-DSA guest execution is not a qualified proof backend. */
 export const DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED = false
 export class UnsupportedDeviceRegistryProofError extends Error {
   readonly code = 'DEVICE_PROOF_PROFILE_UNSUPPORTED'
-  readonly profile = 'risc0-device-registry/v1'
+  readonly profile = 'risc0-device-registry/v2'
   constructor() {
-    super('DEVICE_PROOF_PROFILE_UNSUPPORTED: the classical device-registry proof profile is retired; use independently verified full replay')
+    super('DEVICE_PROOF_PROFILE_UNSUPPORTED: the ML-DSA device-registry proof backend is not qualified; use independently verified full replay')
     this.name = 'UnsupportedDeviceRegistryProofError'
   }
 }
 
-/** No caller-supplied bytes, static module or historical receipt can enable this profile. */
+/** No caller-supplied bytes, receipt or static module can enable this unqualified profile. */
 export function rejectDeviceRegistryProofProfile(): never {
   throw new UnsupportedDeviceRegistryProofError()
 }
 
 export interface DeviceRegistryProofVerifierOptions {
-  /** Inactive historical configuration. A supplied module cannot enable the retired profile. */
+  /** Inactive experimental configuration. Supplied modules cannot enable an unqualified backend. */
   readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
 }
 

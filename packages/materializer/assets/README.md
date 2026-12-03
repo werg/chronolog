@@ -1,9 +1,10 @@
-# Inactive classical proof artifacts
+# Device-registry proof artifacts
 
-`device-registry-verifier.wasm` and `device-registry-verifier-metered.wasm` are
-historical RISC Zero verifier artifacts for the retired Ed25519/X25519
-`risc0-device-registry/v1` profile. They are retained only as qualification
-references and rejection-test inputs. The active APIs reject this profile and
-`tools/package-peer-session.mjs` does not export either asset.
+No device-registry proof verifier is shipped here. The old Ed25519 verifier
+assets have been removed; the ML-DSA guest remains experimental pending complete
+proof and runtime qualification. Active proof APIs reject proof-based
+authorization, and `tools/package-peer-session.mjs` exports no verifier asset.
 
-See [the retirement scope and required new qualification](../../../proofs/device-registry/README.md).
+Prototype builds write raw and metered WASM into the ignored
+`proofs/device-registry/artifacts/` directory. See
+[the guest and required qualification](../../../proofs/device-registry/README.md).

@@ -35,14 +35,14 @@ pub unsafe extern "C" fn chronolog_zk_verify(receipt: *const u8, receipt_len: us
 #[cfg(test)]
 mod tests {
     #[test]
-    fn dev_receipts_never_authorize_even_with_an_authentic_claim() {
-        let bytes = std::fs::read("../fixtures/receipt.bin").expect("generate the actual proof fixture first");
-        let receipt: risc0_zkvm::Receipt = bincode::deserialize(&bytes).unwrap();
+    fn dev_receipts_never_authorize_even_with_the_current_image_and_journal() {
+        let journal = br#"{"format":"chronolog-device-registry-projection/v2","valid":true}"#.to_vec();
+        let claim = risc0_zkvm::ReceiptClaim::ok(super::IMAGE_ID, journal.clone());
         let fake = risc0_zkvm::Receipt::new(
-            risc0_zkvm::InnerReceipt::Fake(risc0_zkvm::FakeReceipt::new(receipt.claim().unwrap())),
-            receipt.journal.bytes.clone(),
+            risc0_zkvm::InnerReceipt::Fake(risc0_zkvm::FakeReceipt::new(claim)),
+            journal.clone(),
         );
-        assert!(!super::verify(&bincode::serialize(&fake).unwrap(), &receipt.journal.bytes));
+        assert!(!super::verify(&bincode::serialize(&fake).unwrap(), &journal));
     }
     #[test]
     fn invalid_bytes_fail_closed() { assert!(!super::verify(&[0;32], b"{}")); }

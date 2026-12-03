@@ -1,17 +1,14 @@
-import { XWING_PUBLIC_KEY_BYTES } from '@chronolog/crypto'
 import { utf8 } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST, isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES, type LogGenesis } from '@chronolog/protocol'
+import { DEFAULT_RUNTIME_MANIFEST, isSigningPublicKeyHex, type LogGenesis } from '@chronolog/protocol'
 import { casRef, type ContentAddressedStore } from '@chronolog/records'
 
-/** Fixed ML-DSA/X-Wing registry for independently verified full replay; no ZK backend is enabled. */
+/** Fixed, deliberately small replay profile shared by QuickJS and the ZK guest. */
 export const DEVICE_REGISTRY_PROFILE = 'chronolog-device-registry/v2'
 export const DEVICE_REGISTRY_SOURCE = `
-const HASH = /^[0-9a-f]{64}$/;
-const SIGNER = /^[0-9a-f]{${MLDSA65_PUBLIC_KEY_BYTES * 2}}$/;
-const WRAP = /^[0-9a-f]{${XWING_PUBLIC_KEY_BYTES * 2}}$/;
-const hash = v => typeof v === 'string' && HASH.test(v);
-const signer = v => typeof v === 'string' && SIGNER.test(v);
-const wrap = v => typeof v === 'string' && WRAP.test(v);
+const HEX = /^[0-9a-f]{64}$/;
+const hex = v => typeof v === 'string' && HEX.test(v);
+const signingKey = v => typeof v === 'string' && /^[0-9a-f]{3904}$/.test(v);
+const wrapKey = v => typeof v === 'string' && /^[0-9a-f]{2432}$/.test(v);
 const caps = ['writer', 'administrator', 'publisher', 'member', 'reader'];
 export const governance = {
   reduce() { return { ok: false, code: 'immutable_governance' }; },
@@ -26,10 +23,10 @@ export const devices = {
     if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'administrator_required' };
     const p = tx.payload;
     if (!p || typeof p !== 'object' || Array.isArray(p) ||
-        !hash(p.target) || !signer(p.publicKey) ||
+        !hex(p.target) || !signingKey(p.publicKey) ||
         (p.action !== 'add' && p.action !== 'remove') ||
         Object.keys(p).length !== (p.action === 'add' ? 4 : 3) ||
-        (p.action === 'add' && !wrap(p.wrapKey))) return { ok: false, code: 'invalid_device' };
+        (p.action === 'add' && !wrapKey(p.wrapKey))) return { ok: false, code: 'invalid_device' };
     const key = p.target + ':' + p.publicKey;
     const next = { ...s };
     if (!(key in next) && Object.keys(next).length >= 64) return { ok: false, code: 'registry_full' };
@@ -41,8 +38,8 @@ export const devices = {
     return { ok: true, state: next };
   },
   query(s, q) {
-    return !!q && q.kind === 'device' && hash(q.target) && signer(q.publicKey) &&
-      wrap(q.wrapKey) && s[q.target + ':' + q.publicKey] === q.wrapKey;
+    return !!q && q.kind === 'device' && hex(q.target) && signingKey(q.publicKey) &&
+      wrapKey(q.wrapKey) && s[q.target + ':' + q.publicKey] === q.wrapKey;
   }
 };
 `

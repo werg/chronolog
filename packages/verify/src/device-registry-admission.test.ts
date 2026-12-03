@@ -7,9 +7,9 @@ import { replayBlindHostControl } from '../../peer-session/src/blind-host.js'
 import { createDeviceRegistryGenesis } from '../../materializer/src/std/device-registry.js'
 import { createObservationCertificate, putObservationCertificate } from '../../materializer/src/observations.js'
 import { createReplayCheckpoint } from '../../materializer/src/replay-derivation.js'
-import { historicalDeviceProofFixture } from './historical-device-proof-fixture.js'
+import { unsupportedDeviceProofFixture } from './unsupported-device-proof-fixture.js'
 
-it('admits through PQ strict replay, retracts after revocation, and never accepts a historical proof', async () => {
+it('admits through PQ strict replay, retracts after revocation, and never accepts an unqualified proof', async () => {
   const administrator = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
   const newcomer = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -25,10 +25,10 @@ it('admits through PQ strict replay, retracts after revocation, and never accept
     const source = bytesToHex(genesisLogId(sourceGenesis))
     const publicKey = newcomer.identity.publicKey, wrapKey = newcomer.wrapKey.publicKey
     const projection = { kind: 'device-authorized' as const, target: target.logId, publicKey, wrapKey }
-    const historical = await historicalDeviceProofFixture(cas, true)
-    // Even a genuine old proof with its query rewritten to this current device cannot establish authority.
-    const oldPacket = { certificate: { ...historical.certificate, projection }, casNodes: historical.casNodes }
-    await expect(target.observations.receive(oldPacket)).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
+    const unsupported = await unsupportedDeviceProofFixture(cas)
+    // Claimed proof output for the exact current device cannot establish authority before qualification.
+    const unsupportedPacket = { certificate: { ...unsupported.certificate, projection }, casNodes: unsupported.casNodes }
+    await expect(target.observations.receive(unsupportedPacket)).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
     expect((await target.query('$admission', { kind: 'can', capability: 'writer', actor: publicKey })).value).toBe(false)
     expect((await target.exportFacts()).evidence.filter(e => e.kind === 'observation')).toHaveLength(0)
 
@@ -72,7 +72,7 @@ it('admits through PQ strict replay, retracts after revocation, and never accept
     expect((await target.query('$admission', { kind: 'can', capability: 'writer', actor: publicKey })).value).toBe(false)
     expect(target.topic('app')).toBe(null)
     await target.observations.receive(allowed)
-    await expect(target.observations.receive(oldPacket)).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
+    await expect(target.observations.receive(unsupportedPacket)).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
     expect(target.topic('app')).toBe(null)
     expect((await target.query('$admission', { kind: 'can', capability: 'writer', actor: publicKey })).value).toBe(false)
   } finally { await member.close(); await target.close(); await newcomer.close(); await administrator.close() }

@@ -263,7 +263,7 @@ store read, one on receipt); private 16 MiB `put` fell from ~3–4.8 s to ~0.5 s
   reopen uses the key and a structural decode (`decodeTrusted*` in `@chronolog/protocol`: no
   canonical re-encode, no SHA-256). Encrypted envelopes are keyed by their digest. An envelope
   re-read from the store whose op id is in a persisted materialized cache, or is a pending op this
-  device authored, is bound to that id by hashing its core bytes but not Ed25519-verified again;
+  device authored, is bound to that id by hashing its core bytes but not ML-DSA-65-verified again;
   own pending ops reuse the plaintext kept in their `local-pending` record and are not decrypted.
   Envelopes received from peers are always decrypted and fully verified.
 - *CAS preload* indexes nodes by key and decodes them on first read (hash = key).
@@ -272,7 +272,7 @@ store read, one on receipt); private 16 MiB `put` fell from ~3–4.8 s to ~0.5 s
 - *Device open* batches its metadata reads into one `getMany` and runs the signer sign/verify
   self-test once per key per process instead of on every activation.
 - *Snapshot adoption.* A fresh replica adopts a snapshot bundle as its frontier without replaying
-  the history it summarizes. The seal (Ed25519, domain `chronolog/snapshot-bundle/v6`) and the
+  the history it summarizes. The seal (ML-DSA-65, domain `chronolog/snapshot-bundle/v6`) and the
   header invariants are always checked, CAS nodes are re-hashed, and the body must match the
   header. The bundle is *verified* when its embedded checkpoint evidence is verified and attests
   exactly its header; otherwise it is *provisional* until replay settles it (CRDT contract §4,

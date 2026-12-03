@@ -20,10 +20,12 @@ const CAS_REF_PREFIX = 'cas:sha256-'
 const HEX32_RE = /^[0-9a-f]{64}$/u
 const HEX_XWING_RE = /^[0-9a-f]{2432}$/u
 const HEX_DATA_RE = /^[0-9a-f]+$/u
-/** Maximum subtree height packed inline into a single CAS node (<= 7 nodes, < 24 KiB even for X-Wing). */
+/** Maximum subtree height packed inline into a single CAS node (<= 7 nodes, < 40 KiB with full identities). */
 const MAX_INLINE_SUBTREE_HEIGHT = 2
 /** Leaf-directory chunk width (slots per `chronolog-keytree-leaves/v1` CAS node). */
 export const KEY_TREE_LEAF_CHUNK_SLOTS = 16
+/** References per directory page; pages cover fixed slot ranges so insertions preserve sharing. */
+export const KEY_TREE_DIRECTORY_CHUNK_REFS = 256
 /** Largest supported tree (2^20 leaves). */
 const MAX_LEAF_COUNT = 1 << 20
 
@@ -31,6 +33,7 @@ export const KEY_TREE_DAG_FORMAT = 'chronolog-keytree-dag/v1' as const
 export const KEY_TREE_SUBTREE_FORMAT = 'chronolog-keytree-subtree/v1' as const
 export const KEY_TREE_LEAVES_FORMAT = 'chronolog-keytree-leaves/v1' as const
 export const KEY_TREE_BOXES_FORMAT = 'chronolog-keytree-boxes/v1' as const
+export const KEY_TREE_DIRECTORY_FORMAT = 'chronolog-keytree-directory/v1' as const
 /** Max copath boxes per `chronolog-keytree-boxes/v1` CAS chunk (16 X-Wing boxes ~= 40 KiB < 64 KiB limit). */
 export const KEY_TREE_BOX_CHUNK_SIZE = 16
 /** Inline copath boxes in `dagRoot` up to this serialized byte budget; chunk above it. */
@@ -84,8 +87,8 @@ export interface KeyTreeEpochPayload {
 }
 
 /**
- * Root CAS node (canonical JSON) of a Key-Tagged TreeKEM epoch. `leafChunkRefs` point to the
- * compact leaf directory (`chronolog-keytree-leaves/v1`) that `chronolog/groups` reads to derive the
+ * Root CAS node (canonical JSON) of a Key-Tagged TreeKEM epoch. `leafDirectoryRefs` point to
+ * bounded index pages above the compact leaf chunks that `chronolog/groups` reads to derive the
  * epoch's member set without walking the full tree; `readKeyTreeFromCas` rejects any tree whose
  * leaf nodes disagree with that directory.
  */
@@ -95,10 +98,18 @@ export interface KeyTreeDagRootNode {
   readonly epoch: number
   readonly leafCount: number
   readonly treeRootRef: string
-  readonly leafChunkRefs: readonly string[]
+  readonly leafDirectoryRefs: readonly string[]
   readonly copathBoxes: readonly KeyTaggedBox[]
   /** Present when `copathBoxes` exceeded the inline root byte budget; chunks hold `chronolog-keytree-boxes/v1`. */
-  readonly copathBoxChunkRefs?: readonly string[]
+  readonly copathBoxDirectoryRefs?: readonly string[]
+}
+
+/** A bounded page of leaf or copath-box chunk references. `index` identifies its fixed chunk range. */
+export interface KeyTreeDirectoryNode {
+  readonly format: typeof KEY_TREE_DIRECTORY_FORMAT
+  readonly kind: 'leaves' | 'boxes'
+  readonly index: number
+  readonly refs: readonly string[]
 }
 
 /** One copath-box CAS chunk for large or blank-heavy trees (especially hybrid PQ X-Wing). */
@@ -441,9 +452,9 @@ const ROOT_JSON_LIMITS = { maxBytes: 256 * 1024, maxNodes: 32_768, maxDepth: 8 }
  * Persist a `KeyTreeEpochPayload` into public CAS as a structural-sharing binary Merkle-DAG of
  * canonical-JSON nodes (canonical JSON so `chronolog/groups` can parse it natively inside QuickJS):
  * - Unchanged subtrees and leaf-directory chunks reuse existing CAS hashes (zero bytes rewritten).
- * - Every CAS node stays well below 64 KiB even for 100,000+ hybrid PQ X-Wing members.
- * - The root (`chronolog-keytree-dag/v1`) is O(log N + N/256) bytes with explicit CAS links to the
- *   tree root and every leaf-directory chunk.
+ * - Chunk and directory nodes stay below 64 KiB; the bounded root stays below 256 KiB.
+ * - Fixed directory pages keep the root bounded through 2^20 leaves, including blank-heavy
+ *   copath boxes. Inserting a leaf rewrites only its chunk, directory page and root references.
  */
 export async function writeKeyTreeToCas(
   payload: KeyTreeEpochPayload,
@@ -489,17 +500,20 @@ export async function writeKeyTreeToCas(
     if (list === undefined) chunks.set(chunkIndex, list = [])
     list.push([slot, member, leaf.pubKeyHash])
   }
-  const leafChunkHashes: string[] = []
+  const leafPages = new Map<number, string[]>()
   for (const chunkIndex of [...chunks.keys()].sort((a, b) => a - b)) {
     const leaves = chunks.get(chunkIndex)!.sort((a, b) => a[0] - b[0])
     const node: KeyTreeLeavesNode = { format: KEY_TREE_LEAVES_FORMAT, leaves }
-    leafChunkHashes.push(await putCas(utf8(canonicalJson(node as unknown as JsonValue, JSON_LIMITS)), []))
+    const pageIndex = Math.floor(chunkIndex / KEY_TREE_DIRECTORY_CHUNK_REFS)
+    let page = leafPages.get(pageIndex)
+    if (page === undefined) leafPages.set(pageIndex, page = [])
+    page.push(await putCas(utf8(canonicalJson(node as unknown as JsonValue, JSON_LIMITS)), []))
   }
 
-  // Keep copathBoxes inline in dagRoot when small (100% compatible with compact trees);
+  // Keep copathBoxes inline in dagRoot when small;
   // chunk into `chronolog-keytree-boxes/v1` CAS nodes when large (e.g. >50 X-Wing boxes).
   let inlineBoxes: readonly KeyTaggedBox[] = payload.copathBoxes
-  const copathBoxChunkHashes: string[] = []
+  const boxPages = new Map<number, string[]>()
   let estimatedBoxBytes = 2
   for (const b of payload.copathBoxes) {
     estimatedBoxBytes += b.encapsulatedKey.length + b.ciphertext.length + 180
@@ -511,23 +525,36 @@ export async function writeKeyTreeToCas(
         format: KEY_TREE_BOXES_FORMAT,
         boxes: payload.copathBoxes.slice(i, i + KEY_TREE_BOX_CHUNK_SIZE),
       }
-      copathBoxChunkHashes.push(await putCas(utf8(canonicalJson(chunk as unknown as JsonValue, JSON_LIMITS)), []))
+      const pageIndex = Math.floor(i / KEY_TREE_BOX_CHUNK_SIZE / KEY_TREE_DIRECTORY_CHUNK_REFS)
+      let page = boxPages.get(pageIndex)
+      if (page === undefined) boxPages.set(pageIndex, page = [])
+      page.push(await putCas(utf8(canonicalJson(chunk as unknown as JsonValue, JSON_LIMITS)), []))
     }
   }
 
+  const writePages = async (kind: KeyTreeDirectoryNode['kind'], pages: Map<number, string[]>): Promise<string[]> => {
+    const hashes: string[] = []
+    for (const [index, links] of pages) {
+      const page: KeyTreeDirectoryNode = { format: KEY_TREE_DIRECTORY_FORMAT, kind, index, refs: links.map(h => `${CAS_REF_PREFIX}${h}`) }
+      hashes.push(await putCas(utf8(canonicalJson(page as unknown as JsonValue, JSON_LIMITS)), links))
+    }
+    return hashes
+  }
+  const leafDirectoryHashes = await writePages('leaves', leafPages)
+  const boxDirectoryHashes = await writePages('boxes', boxPages)
   const dagRoot: KeyTreeDagRootNode = {
     format: KEY_TREE_DAG_FORMAT,
     suite: payload.suite,
     epoch: payload.epoch,
     leafCount: payload.leafCount,
     treeRootRef: `${CAS_REF_PREFIX}${treeRootHash}`,
-    leafChunkRefs: leafChunkHashes.map(h => `${CAS_REF_PREFIX}${h}`),
+    leafDirectoryRefs: leafDirectoryHashes.map(h => `${CAS_REF_PREFIX}${h}`),
     copathBoxes: inlineBoxes,
-    ...(copathBoxChunkHashes.length > 0 ? { copathBoxChunkRefs: copathBoxChunkHashes.map(h => `${CAS_REF_PREFIX}${h}`) } : {}),
+    ...(boxDirectoryHashes.length > 0 ? { copathBoxDirectoryRefs: boxDirectoryHashes.map(h => `${CAS_REF_PREFIX}${h}`) } : {}),
   }
   return putCas(
     utf8(canonicalJson(dagRoot as unknown as JsonValue, ROOT_JSON_LIMITS)),
-    [treeRootHash, ...leafChunkHashes, ...copathBoxChunkHashes],
+    [treeRootHash, ...leafDirectoryHashes, ...boxDirectoryHashes],
   )
 }
 
@@ -537,6 +564,45 @@ function isObject(v: unknown): v is Record<string, unknown> {
 
 function parseJsonBytes(bytes: Uint8Array): unknown {
   try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) } catch { return undefined }
+}
+
+function validDirectoryRefs(refs: unknown, maxChunks: number): refs is string[] {
+  return Array.isArray(refs) && refs.length > 0 && refs.length <= Math.ceil(maxChunks / KEY_TREE_DIRECTORY_CHUNK_REFS) &&
+    new Set(refs).size === refs.length && refs.every(ref => parseCasRefHash(ref) !== null)
+}
+
+/** Resolve one bounded level only: directory nodes cannot recurse or alias a chunk twice. */
+async function readDirectoryChunks(
+  refs: unknown,
+  kind: KeyTreeDirectoryNode['kind'],
+  maxChunks: number,
+  getCas: (hash: string) => Promise<Uint8Array | null>,
+  missing: (hash: string) => void,
+): Promise<{ readonly hash: string; readonly directoryIndex: number }[] | null> {
+  if (!validDirectoryRefs(refs, maxChunks)) return null
+  const chunks: { hash: string; directoryIndex: number }[] = []
+  const seen = new Set<string>()
+  let previousIndex = -1
+  for (const ref of refs) {
+    const hash = parseCasRefHash(ref)!
+    const bytes = await getCas(hash)
+    if (bytes === null) { missing(hash); continue }
+    if (bytes.byteLength > JSON_LIMITS.maxBytes) return null
+    const page = parseJsonBytes(bytes)
+    if (!isObject(page) || page.format !== KEY_TREE_DIRECTORY_FORMAT || page.kind !== kind ||
+      typeof page.index !== 'number' || !Number.isSafeInteger(page.index) || page.index <= previousIndex ||
+      page.index >= Math.ceil(maxChunks / KEY_TREE_DIRECTORY_CHUNK_REFS) ||
+      !Array.isArray(page.refs) || page.refs.length < 1 || page.refs.length > KEY_TREE_DIRECTORY_CHUNK_REFS) return null
+    previousIndex = page.index
+    for (const chunkRef of page.refs) {
+      const chunkHash = parseCasRefHash(chunkRef)
+      if (chunkHash === null || seen.has(chunkHash)) return null
+      seen.add(chunkHash)
+      chunks.push({ hash: chunkHash, directoryIndex: page.index })
+    }
+    if (chunks.length > maxChunks) return null
+  }
+  return chunks
 }
 
 function validBoxSuite(v: unknown): v is KeyBoxSuite {
@@ -599,37 +665,30 @@ export async function readKeyTreeFromCas(
   if (suite !== KEY_TREE_SUITE_XWING) return corrupt
   if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0 || !isPowerOfTwoLeafCount(leafCount)) return corrupt
   const treeRootHash = parseCasRefHash(parsed.treeRootRef)
-  if (treeRootHash === null || !Array.isArray(parsed.leafChunkRefs) || !Array.isArray(parsed.copathBoxes)) return corrupt
+  if (treeRootHash === null || !Array.isArray(parsed.copathBoxes)) return corrupt
   const maxLeafChunks = Math.ceil(leafCount / KEY_TREE_LEAF_CHUNK_SLOTS)
-  if (parsed.leafChunkRefs.length > maxLeafChunks || parsed.copathBoxes.length > leafCount * 2) return corrupt
-  const leafChunkHashes: string[] = []
-  const seenLeafChunks = new Set<string>()
-  for (const ref of parsed.leafChunkRefs) {
-    const h = parseCasRefHash(ref)
-    if (h === null || seenLeafChunks.has(h)) return corrupt
-    seenLeafChunks.add(h)
-    leafChunkHashes.push(h)
-  }
+  if (parsed.copathBoxes.length > leafCount * 2) return corrupt
+  const missingHashes: string[] = []
+  const leafChunks = await readDirectoryChunks(parsed.leafDirectoryRefs, 'leaves', maxLeafChunks, getCas, h => missingHashes.push(h))
+  if (leafChunks === null) return corrupt
   const copathBoxes: KeyTaggedBox[] = []
   for (const b of parsed.copathBoxes) {
     if (!validBox(b, leafCount)) return corrupt
     copathBoxes.push(b)
   }
-  const missingHashes: string[] = []
-  if (parsed.copathBoxChunkRefs !== undefined) {
-    if (!Array.isArray(parsed.copathBoxChunkRefs)) return corrupt
-    const seenBoxChunks = new Set<string>()
-    for (const ref of parsed.copathBoxChunkRefs) {
-      const h = parseCasRefHash(ref)
-      if (h === null || seenBoxChunks.has(h)) return corrupt
-      seenBoxChunks.add(h)
+  if (parsed.copathBoxDirectoryRefs !== undefined) {
+    if (copathBoxes.length !== 0) return corrupt
+    const boxChunks = await readDirectoryChunks(parsed.copathBoxDirectoryRefs, 'boxes', Math.ceil(leafCount * 2 / KEY_TREE_BOX_CHUNK_SIZE), getCas, h => missingHashes.push(h))
+    if (boxChunks === null) return corrupt
+    for (const { hash: h } of boxChunks) {
       const chunkBytes = await getCas(h)
       if (chunkBytes === null) {
         missingHashes.push(h)
         continue
       }
+      if (chunkBytes.byteLength > JSON_LIMITS.maxBytes) return corrupt
       const chunk = parseJsonBytes(chunkBytes)
-      if (!isObject(chunk) || chunk.format !== KEY_TREE_BOXES_FORMAT || !Array.isArray(chunk.boxes)) return corrupt
+      if (!isObject(chunk) || chunk.format !== KEY_TREE_BOXES_FORMAT || !Array.isArray(chunk.boxes) || chunk.boxes.length < 1 || chunk.boxes.length > KEY_TREE_BOX_CHUNK_SIZE) return corrupt
       for (const b of chunk.boxes) {
         if (!validBox(b, leafCount)) return corrupt
         copathBoxes.push(b)
@@ -657,6 +716,7 @@ export async function readKeyTreeFromCas(
       missingHashes.push(hash)
       return true
     }
+    if (bytes.byteLength > JSON_LIMITS.maxBytes) return false
     const sub = parseJsonBytes(bytes)
     if (!isObject(sub) || sub.format !== KEY_TREE_SUBTREE_FORMAT || sub.rootIndex !== expectedRoot) return false
     if (sub.inlineNodes !== undefined) {
@@ -682,23 +742,32 @@ export async function readKeyTreeFromCas(
   // Leaf directory: exactly the leaf nodes, by slot, member, and leaf key hash.
   const directory = new Map<number, readonly [string, string]>()
   const directoryMembers = new Set<string>()
-  for (const h of leafChunkHashes) {
+  let previousSlot = -1
+  let previousChunkIndex = -1
+  for (const { hash: h, directoryIndex } of leafChunks) {
     const bytes = await getCas(h)
     if (bytes === null) {
       missingHashes.push(h)
       continue
     }
+    if (bytes.byteLength > JSON_LIMITS.maxBytes) return corrupt
     const chunk = parseJsonBytes(bytes)
-    if (!isObject(chunk) || chunk.format !== KEY_TREE_LEAVES_FORMAT || !Array.isArray(chunk.leaves)) return corrupt
+    if (!isObject(chunk) || chunk.format !== KEY_TREE_LEAVES_FORMAT || !Array.isArray(chunk.leaves) || chunk.leaves.length < 1 || chunk.leaves.length > KEY_TREE_LEAF_CHUNK_SLOTS) return corrupt
+    let chunkIndex: number | undefined
     for (const entry of chunk.leaves) {
       if (!Array.isArray(entry) || entry.length !== 3) return corrupt
       const [slot, member, hash] = entry as unknown[]
-      if (typeof slot !== 'number' || !Number.isSafeInteger(slot) || slot < 0 || slot >= leafCount || directory.has(slot)) return corrupt
+      if (typeof slot !== 'number' || !Number.isSafeInteger(slot) || slot <= previousSlot || slot >= leafCount || directory.has(slot)) return corrupt
+      const entryChunk = Math.floor(slot / KEY_TREE_LEAF_CHUNK_SLOTS)
+      if (entryChunk <= previousChunkIndex || Math.floor(entryChunk / KEY_TREE_DIRECTORY_CHUNK_REFS) !== directoryIndex || (chunkIndex !== undefined && chunkIndex !== entryChunk)) return corrupt
+      chunkIndex = entryChunk
+      previousSlot = slot
       if (!isSigningPublicKeyHex(member) || directoryMembers.has(member)) return corrupt
       if (typeof hash !== 'string' || !HEX32_RE.test(hash)) return corrupt
       directory.set(slot, [member, hash])
       directoryMembers.add(member)
     }
+    previousChunkIndex = chunkIndex!
   }
   if (missingHashes.length > 0) return { ok: false, missingHashes }
 
@@ -809,14 +878,15 @@ export async function openTreeEpoch(options: {
 }
 
 /**
- * Unseal a Key-Tagged TreeKEM epoch directly from public CAS in O(log N) CAS reads:
- * - Reads only `dagRoot`, any `copathBoxChunkRefs`, and the O(log N) subtree nodes along the
+ * Unseal a Key-Tagged TreeKEM epoch using O(log N) subtree reads plus all copath-box pages/chunks:
+ * - Reads only `dagRoot`, any copath-box directory pages/chunks, and the O(log N) subtree nodes along the
  *   direct path from the tree root (`1`) down to each candidate box's `pathNode` (never fetches
  *   unrelated subtrees or leaf-directory chunks).
  * - Validates every touched subtree node (`pubKeyHash === sha256(pubKey)`, exact heap index,
  *   `internalSuite`), every derived ancestor seed up to root `1`, and the on-log `keyCommitment`.
- * - Returns `{ ok: false, missingHashes }` with ONLY the missing hashes along this device's path
- *   when nodes have not synced yet.
+ * - Never reads leaf-directory pages. Blank-heavy trees can have O(N) copath boxes; those
+ *   pages/chunks are scanned before matching a recipient, so total reads need not be O(log N).
+ * - Missing dependencies include unavailable box pages/chunks and this device's subtree path.
  */
 export async function openTreeEpochFromCas(options: {
   readonly rootHash: string
@@ -840,9 +910,9 @@ export async function openTreeEpochFromCas(options: {
   if (suite !== KEY_TREE_SUITE_XWING) return corrupt
   if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0 || !isPowerOfTwoLeafCount(leafCount)) return corrupt
   const treeRootHash = parseCasRefHash(parsed.treeRootRef)
-  if (treeRootHash === null || !Array.isArray(parsed.leafChunkRefs) || !Array.isArray(parsed.copathBoxes)) return corrupt
+  if (treeRootHash === null || !Array.isArray(parsed.copathBoxes)) return corrupt
   const maxLeafChunks = Math.ceil(leafCount / KEY_TREE_LEAF_CHUNK_SLOTS)
-  if (parsed.leafChunkRefs.length > maxLeafChunks || parsed.copathBoxes.length > leafCount * 2) return corrupt
+  if (!validDirectoryRefs(parsed.leafDirectoryRefs, maxLeafChunks) || parsed.copathBoxes.length > leafCount * 2) return corrupt
 
   const copathBoxes: KeyTaggedBox[] = []
   for (const b of parsed.copathBoxes) {
@@ -850,20 +920,19 @@ export async function openTreeEpochFromCas(options: {
     copathBoxes.push(b)
   }
   const missingHashes = new Set<string>()
-  if (parsed.copathBoxChunkRefs !== undefined) {
-    if (!Array.isArray(parsed.copathBoxChunkRefs)) return corrupt
-    const seenBoxChunks = new Set<string>()
-    for (const ref of parsed.copathBoxChunkRefs) {
-      const h = parseCasRefHash(ref)
-      if (h === null || seenBoxChunks.has(h)) return corrupt
-      seenBoxChunks.add(h)
+  if (parsed.copathBoxDirectoryRefs !== undefined) {
+    if (copathBoxes.length !== 0) return corrupt
+    const boxChunks = await readDirectoryChunks(parsed.copathBoxDirectoryRefs, 'boxes', Math.ceil(leafCount * 2 / KEY_TREE_BOX_CHUNK_SIZE), options.getCas, h => missingHashes.add(h))
+    if (boxChunks === null) return corrupt
+    for (const { hash: h } of boxChunks) {
       const chunkBytes = await options.getCas(h)
       if (chunkBytes === null) {
         missingHashes.add(h)
         continue
       }
+      if (chunkBytes.byteLength > JSON_LIMITS.maxBytes) return corrupt
       const chunk = parseJsonBytes(chunkBytes)
-      if (!isObject(chunk) || chunk.format !== KEY_TREE_BOXES_FORMAT || !Array.isArray(chunk.boxes)) return corrupt
+      if (!isObject(chunk) || chunk.format !== KEY_TREE_BOXES_FORMAT || !Array.isArray(chunk.boxes) || chunk.boxes.length < 1 || chunk.boxes.length > KEY_TREE_BOX_CHUNK_SIZE) return corrupt
       for (const b of chunk.boxes) {
         if (!validBox(b, leafCount)) return corrupt
         copathBoxes.push(b)
@@ -907,12 +976,13 @@ export async function openTreeEpochFromCas(options: {
       if (cached === undefined) {
         if (curHash === null) return 'ok'
         if (visitedHashes.has(curHash)) return 'corrupt'
-        visitedHashes.add(curHash)
         const bytes = await options.getCas(curHash)
         if (bytes === null) {
           missingHashes.add(curHash)
           return 'missing'
         }
+        visitedHashes.add(curHash)
+        if (bytes.byteLength > JSON_LIMITS.maxBytes) return 'corrupt'
         const sub = parseJsonBytes(bytes)
         if (!isObject(sub) || sub.format !== KEY_TREE_SUBTREE_FORMAT || sub.rootIndex !== curRoot) return 'corrupt'
         if (sub.inlineNodes !== undefined) {

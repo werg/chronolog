@@ -87,12 +87,17 @@ export async function hpkeBaseKeySchedule(
   const infoHash = await labeledExtract(hpkeSuiteId, new Uint8Array(), 'info_hash', info)
   const keyScheduleContext = concatBytes(Uint8Array.of(0), pskIdHash, infoHash)
   const secret = await labeledExtract(hpkeSuiteId, sharedSecret, 'secret', new Uint8Array())
+  let key: Uint8Array | undefined
+  let nonce: Uint8Array | undefined
   try {
-    return {
-      key: await labeledExpand(hpkeSuiteId, secret, 'key', keyScheduleContext, 32),
-      nonce: await labeledExpand(hpkeSuiteId, secret, 'base_nonce', keyScheduleContext, 12),
-      exporterSecret: await labeledExpand(hpkeSuiteId, secret, 'exp', keyScheduleContext, HASH_SIZE),
-    }
+    key = await labeledExpand(hpkeSuiteId, secret, 'key', keyScheduleContext, 32)
+    nonce = await labeledExpand(hpkeSuiteId, secret, 'base_nonce', keyScheduleContext, 12)
+    const exporterSecret = await labeledExpand(hpkeSuiteId, secret, 'exp', keyScheduleContext, HASH_SIZE)
+    return { key, nonce, exporterSecret }
+  } catch (error) {
+    key?.fill(0)
+    nonce?.fill(0)
+    throw error
   } finally {
     secret.fill(0)
   }

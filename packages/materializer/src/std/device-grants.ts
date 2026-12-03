@@ -14,7 +14,7 @@ export default {
     if (i.action==='issue') {
       if (own(cur.grants,i.generation) || own(cur.retired,i.generation)) return {ok:false,code:'grant_generation_used'};
       if (typeof i.target!=='string' || !HEX.test(i.target) || typeof i.publicKey!=='string' || !SIGNING_KEY.test(i.publicKey) ||
-          typeof i.wrapKey!=='string' || !WRAP_KEY.test(i.wrapKey) || i.pqWrapKey!==undefined) return {ok:false,code:'grant_keys_invalid'};
+          typeof i.wrapKey!=='string' || !WRAP_KEY.test(i.wrapKey) || Object.keys(i).length!==5) return {ok:false,code:'grant_keys_invalid'};
       if (Object.keys(cur.grants).length>=1024) return {ok:false,code:'grant_limit'};
       const grant={target:i.target,publicKey:i.publicKey,wrapKey:i.wrapKey,generation:i.generation};
       const controller=ctx.query('$admission',{kind:'members',publicKeys:[tx.author]})[tx.author];

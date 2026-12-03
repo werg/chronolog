@@ -7,6 +7,7 @@ import { expect, it } from 'vitest'
 function run(mode: string) {
   const dir = mkdtempSync(join(tmpdir(), 'crypto-runner-'))
   try {
+    writeFileSync(join(dir, 'package.json'), '{"type":"commonjs"}\n')
     const stub = `#!${process.execPath}
 const fs = require('node:fs');
 const path = process.argv.at(-1);
@@ -27,7 +28,8 @@ if (mode === 'exit-error') process.exit(1);
 }
 
 it('requires explicit successful proof results, even when native tools exit zero', () => {
-  expect(run('true').status).toBe(0)
+  const success = run('true')
+  expect(success.status, success.stdout + success.stderr).toBe(0)
   for (const mode of ['false', 'warning', 'stderr-warning', 'unknown', 'false-query', 'missing-lemma', 'missing-query', 'exit-error']) expect(run(mode).status, mode).not.toBe(0)
 })
 

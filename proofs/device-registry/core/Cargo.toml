@@ -8,5 +8,5 @@ serde = { version = "1", features = ["derive"] }
 serde_cbor = "=0.11.2"
 serde_json = "1"
 sha2 = "=0.10.9"
-ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc"] }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
 hex = "=0.4.3"

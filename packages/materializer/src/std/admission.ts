@@ -1566,7 +1566,7 @@ export const attestedAdmission = defineAdmission({
     if (input.action === 'admitObserved') {
       const p=cur.admission?.observationSources?.[input.source];
       const m=input.member;
-      if (!p || !m || !/^[0-9a-f]{32}$/.test(input.generation || '') || !HEX_PUBLIC_KEY.test(m.publicKey || '') || !HEX_XWING.test(m.wrapKey || '') || m.pqWrapKey!==undefined) return {ok:false,code:'observed_grant_invalid'};
+      if (!p || !m || !/^[0-9a-f]{32}$/.test(input.generation || '') || !HEX_PUBLIC_KEY.test(m.publicKey || '') || !HEX_XWING.test(m.wrapKey || '') || Object.keys(m).length!==2) return {ok:false,code:'observed_grant_invalid'};
       if (tx.author!==m.publicKey && !env.can('reader',tx.author)) return {ok:false,code:'observed_grant_author_invalid'};
       if (Array.isArray(cur.admission?.removed) && cur.admission.removed.includes(m.publicKey)) return {ok:false,code:'author_blocked'};
       // An existing ordinary membership is never silently replaced by a foreign condition.

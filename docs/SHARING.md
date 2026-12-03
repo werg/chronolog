@@ -44,7 +44,7 @@ Reducers consume the shared context with `ctx.observe(source, projection)`, or q
 
 ## Device authority as a first application
 
-`chronolog/device-grants` stores grants specific to one target, signing key, wrap-key set and fresh generation. Revocation permanently retires the generation. Its query also checks the issuing controller's current source membership and membership lifetime. Removing a controller and readmitting the same key cannot restore its previous grants. Temporary policy suspension is a maintained predicate and may resume; use explicit grant revocation for permanent retirement.
+`chronolog/device-grants` stores grants specific to one target, signing key, X-Wing wrap key and fresh generation. Revocation permanently retires the generation. Its query also checks the issuing controller's current source membership and membership lifetime. Removing a controller and readmitting the same key cannot restore its previous grants. Temporary policy suspension is a maintained predicate and may resume; use explicit grant revocation for permanent retirement.
 
 ```ts
 await target.observations.trustDevices({
@@ -63,7 +63,7 @@ Source computation is not vouched for by a person, agent, relay or quorum. The s
 
 ## Keys after rollback
 
-Rolling back a grant does not undo key exposure. Before distributing envelope keys, sharing-enabled sessions persist a domain-separated `key-exposure` fact signed with the existing epoch-derived mailbox key. It binds the target log, group, key commitment and recipient key set. The notice is useful only against a matching committed epoch and mailbox verification key. Key-holding clients check that the mailbox key and encryption-key commitment describe the same secret.
+Rolling back a grant does not undo key exposure. Before distributing envelope keys, sharing-enabled sessions persist a domain-separated `key-exposure` fact signed with the existing epoch-derived mailbox key. It binds the target log, group, key commitment and ML-DSA-65 signing and X-Wing recipient keys. The notice is useful only against a matching committed epoch and mailbox verification key. Key-holding clients check that the mailbox key and encryption-key commitment describe the same secret.
 
 Exposure facts remain after membership and grant outcomes disappear. Rotation debt is derived from the current committed key and currently authorized recipients. Fresh keys clear current debt; reusing an exposed commitment brings it back. A key holder can assert potential exposure and force repair; that holder could already leak the key itself. The notice does not claim that anyone actually decrypted a box.
 
@@ -86,10 +86,11 @@ precompiled verifier modules. Session packages do not ship the old verifier WASM
 The ordinary `chronolog-device-registry/v2` registry remains available through
 independently verified full replay. It checks full ML-DSA-65 signing identities
 and X-Wing recipients, binds the target, and keeps permanent device tombstones.
-See [the inactive qualification record and required PQ guest work](../proofs/device-registry/README.md)
-for the exact remaining scope. A new private-witness proof backend needs its own
-reviewed profile, guest image, verifier artifacts, receipts and measured runtime
-qualification; historical proof measurements do not qualify the current protocol.
+An experimental Rust guest now checks ML-DSA operations and agrees with native
+and QuickJS replay, but it has no completed qualified proof receipts. See
+[the guest and remaining proof qualification work](../proofs/device-registry/README.md)
+for the exact scope. Private-witness authorization remains disabled pending
+complete receipts, proof-system review and measured verifier/runtime qualification.
 
 ## Snapshots and retained history
 
@@ -101,7 +102,7 @@ If new evidence reaches an older history-free frontier, the session discards the
 
 ## Verification
 
-The tests cover forged statements, strict ancestry, union laws, cross-projection knowledge, cold replay, blind-host parity, source disclosure withdrawal, maintained device admission, source-controller removal/re-admission, independent key exposure, PQ device-registry replay, and rejection of historical classical proofs. The wider verification suite includes finite-state models and adversarial/differential tests. These checks do not constitute a formal proof that the full implementation is correct or an external cryptographic audit.
+The tests cover forged statements, strict ancestry, union laws, cross-projection knowledge, cold replay, blind-host parity, source disclosure withdrawal, maintained device admission, source-controller removal/re-admission, independent key exposure, PQ device-registry replay, and rejection of unqualified proof evidence at every authorization boundary. The wider verification suite includes finite-state models and adversarial/differential tests. These checks do not constitute a formal proof that the full implementation is correct or an external cryptographic audit.
 
 ## Runtime pin
 

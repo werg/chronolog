@@ -9,7 +9,7 @@ import { createObservationCertificate, putObservationCertificate, verifyObservat
 import { VerifiedObservationContext, observationContextKey } from '../../materializer/src/observation-context.js'
 import { TopicKernel } from '../../materializer/src/kernel.js'
 import { verifyProofObservation } from '../../materializer/src/observation-proof-verifier.js'
-import { historicalDeviceProofFixture } from './historical-device-proof-fixture.js'
+import { unsupportedDeviceProofFixture } from './unsupported-device-proof-fixture.js'
 
 it('feeds a real ML-DSA/X-Wing registry through strict replay and deterministic ctx.observe', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -59,9 +59,9 @@ it('feeds a real ML-DSA/X-Wing registry through strict replay and deterministic 
   } finally { warm.dispose(); cold.dispose(); absent.dispose() }
 }, 30000)
 
-it('rejects genuine old receipts at public, direct and cold observation boundaries', async () => {
+it('rejects unsupported proof evidence at public, direct and cold observation boundaries', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const fixture = await historicalDeviceProofFixture(cas)
+  const fixture = await unsupportedDeviceProofFixture(cas)
   const options = { cas, fuelBudget: 8000000, maxMemoryBytes: 64 * 1024 * 1024 }
   await expect(putObservationCertificate(cas, fixture.certificate)).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })
   await expect(verifyObservationCertificate(fixture.certificate, { cas })).rejects.toMatchObject({ code: 'DEVICE_PROOF_PROFILE_UNSUPPORTED' })

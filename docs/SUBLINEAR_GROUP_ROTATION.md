@@ -1,20 +1,15 @@
 # CRDT-Native Sub-Linear Group Key Rotation (`chronolog-keytree-dag/v1`)
 
 > **Status:** Implemented for every envelope key group (`chronolog-keytree-dag/v1` / `chronolog-keytree-subtree/v1` via `@chronolog/crypto`, `chronolog/groups` `rotateGroupEpoch` / `createGroup` with a `treeRef`, per-group `distribution: 'tree'`, and `session.rotateTreeEpoch({ group })`).
-> **Goal:** Reduce member-removal / epoch-rotation overhead from $O(N)$ HPKE lockboxes per rotation to $O(\log N)$ while preserving Chronolog's leaderless flat-CRDT convergence, blind-host verifiability, and hybrid post-quantum (`X-Wing`) security.
+> **Goal:** Reduce steady-state member-removal / epoch-rotation overhead from $O(N)$ HPKE lockboxes per rotation to $O(\log N)$ while preserving Chronolog's leaderless flat-CRDT convergence, blind-host verifiability, and hybrid post-quantum (`X-Wing`) security. Initial and blank-heavy trees can still require $O(N)$ boxes.
 
 ---
 
 ## 1. Why Flat HPKE Lockboxes Are the Right Default Today — and Where They Hit Their Limit
 
-Flat key groups (`chronolog/groups`, `distribution: 'flat'`) publish, for each epoch $e$, one HPKE lockbox (`hpke-x25519-aes256gcm` or hybrid PQ `hpke-xwing-aes256gcm`) per admitted reader:
+Flat key groups (`chronolog/groups`, `distribution: 'flat'`) publish one mandatory X-Wing HPKE lockbox (`hpke-xwing-aes256gcm`) per admitted reader for each epoch. A 32-byte epoch key needs a 1,120-byte encapsulation and a 48-byte authenticated ciphertext. Its recipient also has a 1,952-byte ML-DSA-65 identity; lowercase hex and JSON add further wire overhead.
 
-- For personal, family, team, and workspace logs ($N \le 500$ members):
-  - X25519 boxes are ~96 bytes each (~48 KiB for 500 members).
-  - Hybrid PQ X-Wing boxes are ~1,184 bytes each (~590 KiB for 500 members; still well under a single control op for $N \le 100$, and chunkable via CAS nodes).
-- Beyond ~500 members—especially with hybrid PQ X-Wing (1,120-byte KEM ciphertexts) and frequent membership churn—flat $O(N)$ lockboxes become a bandwidth bottleneck:
-  - Removing 1 member from a 5,000-member hybrid-PQ group would publish ~6 MB of ciphertext on every removal.
-  - Worse, in a leaderless CRDT, two concurrent removals could produce two competing $O(N)$ rotations.
+Sessions move flat lockbox sets to CAS above the 32 KiB serialized inline budget. This keeps control operations bounded, but a flat rotation still creates $O(N)$ recipient boxes. Frequent membership changes in large groups therefore benefit from sharing internal tree keys. Concurrent removals can each publish a rotation, so their cost matters even when replicas eventually converge.
 
 ---
 
@@ -55,19 +50,20 @@ Instead of storing an inline `boxes: { [pk]: Box }` map of size $O(N)$ in `$keys
 
 The tree itself is stored as a **structural-sharing binary Merkle-DAG of public CAS nodes** (`writeKeyTreeToCas` / `readKeyTreeFromCas` in `@chronolog/crypto`):
 
-- **Root manifest (`chronolog-keytree-dag/v1`):** Holds `suite`, `epoch`, `leafCount` (a power of two), `treeRootRef`, `leafChunkRefs`, and `copathBoxes` ($O(\log N)$ sibling boxes plus 1 self-box for the updater's own leaf so cold boot and 1-member groups recover statelessly).
-- **Leaf directory (`chronolog-keytree-leaves/v1`):** Chunks of `[slot, member, leafPubKeyHash]` triples sorted by slot, referenced by `leafChunkRefs`. `chronolog/groups` derives the epoch's member set (`activeMembers`) from this directory, never from caller claims, and checks every member's eligibility.
-- **Subtree nodes (`chronolog-keytree-subtree/v1`):** Subtrees of height $\le 2$ pack inline ($\le 7$ nodes, always $< 24\text{ KiB}$ even with 1,216-byte X-Wing keys); higher internal nodes store their own `KeyTreeNodePublic` plus `leftRef`/`rightRef` with explicit `CasNode.links`.
-- **Structural sharing & P2P pull:** Updating a member's direct path from leaf $\ell$ to root writes only $\lceil \log_2 N \rceil$ small CAS nodes. Unchanged subtrees keep identical `cas:sha256-...` hashes, `missingCasDependencies()` reports missing `treeRef`/subtree hashes to `sync-v3` (`cas-want` `{ subgraph: true }`) and HTTP `casMirrors`, and `collectControlReferencedCasHashes()` keeps active tree DAGs pinned across GC.
+- **Root manifest (`chronolog-keytree-dag/v1`):** Holds `suite`, `epoch`, `leafCount` (a power of two), `treeRootRef`, `leafDirectoryRefs`, and `copathBoxes`. Boxes remain inline within a 128 KiB budget; larger sets use `copathBoxDirectoryRefs`. An updater self-box permits cold boot and one-member recovery.
+- **Directory pages (`chronolog-keytree-directory/v1`):** Each typed page (`kind: 'leaves'` or `'boxes'`) holds at most 256 chunk references. Leaf pages cover fixed ranges of 4,096 slots, so inserting one member preserves other pages. At the maximum supported capacity of $2^{20}$ leaves, the root holds at most 256 leaf-page references and 512 box-page references and stays within its 256 KiB budget.
+- **Leaf chunks (`chronolog-keytree-leaves/v1`):** Up to 16 `[slot, member, leafPubKeyHash]` triples per fixed slot range, sorted by slot. `chronolog/groups` derives the epoch's member set (`activeMembers`) from these full-size identities, checks eligibility, and rejects duplicate or malformed directory entries.
+- **Subtree nodes (`chronolog-keytree-subtree/v1`):** Subtrees of height $\le 2$ pack inline ($\le 7$ nodes, less than 40 KiB including full member identities); higher internal nodes store their own `KeyTreeNodePublic` plus `leftRef`/`rightRef`. Subtrees, directory pages, leaf chunks and 16-box chunks remain within 64 KiB, with explicit `CasNode.links` for the whole closure.
+- **Structural sharing & P2P pull:** Changed direct-path nodes, leaf chunks, directory pages and the root receive new hashes. Other pages and subtrees retain their hashes. `missingCasDependencies()` reports missing dependencies to `sync-v3` and HTTP mirrors, and `collectControlReferencedCasHashes()` keeps active tree DAGs pinned across GC. Targeted opening reads the recipient's $O(\log N)$ subtree path and all box pages/chunks, but no leaf directory. Total reads can therefore grow with the number of box chunks in a blank-heavy tree.
 
 ### 3.2 Member Removal (Forward Secrecy & PCS) in $O(\log N)$
 
 When an admin removes member at leaf $\ell$:
 1. Blank leaf $\ell$ and every node along its direct path to the root.
 2. Pick a fresh random `pathSeed` for the updater's own leaf.
-3. Walk up the direct path, deriving each parent's `(seed, pubKey)` via `HKDF(childSeed, "chronolog/tree-parent/v1")` and HPKE-sealing each new parent seed **strictly to the copath resolution** (at most $\log_2 N$ sibling subtrees, plus 1 self-box for the updater's leaf).
+3. Walk up the direct path, deriving each parent's `(seed, pubKey)` via `HKDF(childSeed, "chronolog/tree-parent/v1")` and HPKE-sealing each new parent seed **strictly to the copath resolution**. There are at most $\log_2 N$ sibling subtrees, but a blank sibling can resolve to many descendant keys. Include one self-box for the updater's leaf.
 4. Derive `epochKey = HKDF(rootSeed, "chronolog/tree-epoch-key/v1:" + scope + ":" + epoch)` and `mailboxVerifyKey = deriveEpochMailboxKeyPair(epochKey).publicKey`.
-5. Publish the $O(\log N)$ new CAS nodes + one compact `$keys` `rotateGroupEpoch` op carrying the `treeRef`.
+5. Publish the changed path nodes, directory pages and required box chunks, plus one compact `$keys` `rotateGroupEpoch` op carrying the `treeRef`.
 
 Every remaining member holds the private seed for at least one node in the copath resolution, decrypts the single box for their ancestor, verifies each derived intermediate `pubKeyHash` against the tree up to `rootSeed`, and obtains `epochKey` in $O(\log N)$ symmetric operations.
 
@@ -104,6 +100,6 @@ Standard MLS breaks under undo-do-redo because:
 
 All components are live in `@chronolog/crypto`, `@chronolog/materializer`, and `@chronolog/peer-session`:
 
-1. **Structural-sharing CAS Merkle-DAG (`@chronolog/crypto`):** `buildTreeEpochUpdate()`, `openTreeEpoch()`, targeted $O(\log N)$-read `openTreeEpochFromCas()`, `writeKeyTreeToCas()`, and `readKeyTreeFromCas()` support both `hpke-tree-x25519-aes256gcm` and hybrid PQ `hpke-tree-xwing-aes256gcm` (including mixed PQ + X25519 member rosters) with explicit `CasNode.links`, optional `copathBoxChunkRefs` (`chronolog-keytree-boxes/v1`) for large blank-heavy X-Wing trees, and updater self-recovery boxes.
+1. **Structural-sharing CAS Merkle-DAG (`@chronolog/crypto`):** `buildTreeEpochUpdate()`, `openTreeEpoch()`, targeted `openTreeEpochFromCas()`, `writeKeyTreeToCas()`, and `readKeyTreeFromCas()` require `hpke-tree-xwing-aes256gcm` for all leaves and internal nodes. Explicit `CasNode.links`, bounded directory pages, copath-box chunks and updater self-recovery boxes preserve the complete retained graph. Targeted opening traverses logarithmic subtree paths plus the box directories/chunks described above.
 2. **On-log key groups (`chronolog/groups`):** per-group `distribution: 'flat' | 'tree'`, `policy.autoTreeThreshold` (automatic flat-to-tree switch once member count reaches the threshold), and `policy.history` (`'visible'` default, or `'from-join'` for joins without a backward chain link). Private groups (`chronolog/groups:privateGroups`) are flat only. Also `rotateGroupEpoch` / `createGroup` with a `treeRef` (members derived from the CAS leaf directory, never from caller claims), `needsRotation` (checking `activeMembers ∪ boxes` of every group's latest epoch, reporting `staleGroups`), and `query({ group, member })`.
 3. **Unified session API (`@chronolog/peer-session`):** `session.rotateTreeEpoch({ group })`, `session.rotateEpoch({ group })` / `session.removeMember()` / `session.admitMember({ history })` / `session.groups.*` respecting the group's distribution, `autoTreeThreshold`, and `history`, `session.keysNeedsRotation()` (stale members, `staleGroups`, and per-group `maxOpsPerEpoch`), automatic `missingCasDependencies()` + P2P/mirror pull of `treeRef` DAGs, and blind-host per-group `mailboxVerifyKeys` + GC parity.
