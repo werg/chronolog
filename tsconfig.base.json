@@ -21,6 +21,7 @@
     "paths": {
       "@chronolog/canonical": ["packages/canonical/src/index.ts"],
       "@chronolog/protocol": ["packages/protocol/src/index.ts"],
+      "@chronolog/protocol/primitives": ["packages/protocol/src/primitives.ts"],
       "@chronolog/crypto": ["packages/crypto/src/index.ts"],
       "@chronolog/materializer": ["packages/materializer/src/index.ts"],
       "@chronolog/materializer/branch-bootstrap": ["packages/materializer/src/branch-bootstrap.ts"],
