@@ -164,8 +164,8 @@ describe('session sharing', () => {
     expect(target.session.isReader(custodian.identity.publicKey)).toBe(false)
     expect(await target.session.keysNeedsRotation()).toMatchObject({needsRotation:true,staleMembers:[custodian.identity.publicKey]})
     await target.session.rotateEpoch({newEpochKey:new Uint8Array(32).fill(84)})
-    const grants=(await target.session.query('$keys',{member:custodian.identity.publicKey})).value as {currentEpoch:number;memberEpochs:number[]}
-    expect(grants.memberEpochs).not.toContain(grants.currentEpoch)
+    const grants=(await target.session.query('$keys',{member:custodian.identity.publicKey})).value as {currentEpoch:number;memberEpochs:Record<string,unknown>}
+    expect(grants.memberEpochs).not.toHaveProperty(String(grants.currentEpoch))
     // The superseded true certificate never restores a retired custody key.
     await target.session.observations.receive(packet)
     expect(target.session.isReader(custodian.identity.publicKey)).toBe(false)

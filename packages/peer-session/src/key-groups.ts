@@ -58,7 +58,7 @@ import {
   type TopicUpdate,
 } from '@chronolog/protocol'
 import { check } from '@chronolog/authority'
-import { signKeyExposure, type TopicKernel } from '@chronolog/materializer'
+import { hydrateExecutionRead, signKeyExposure, type TopicKernel } from '@chronolog/materializer'
 import type { AdmissionEvidence } from '@chronolog/authority'
 import type { ApplicationDevice } from './device.js'
 import { hpkeOpenEpochKey, hpkeSealEpochKey, type EpochKeyBox, type KeysPolicy } from './genesis.js'
@@ -1219,7 +1219,10 @@ export class KeyGroups {
     readonly groups: Readonly<Record<string, { readonly needsRotation: boolean; readonly epochOpsCount: number; readonly maxOpsPerEpoch: number | null }>>
   }> {
     await this.#o.flush()
-    const res = await this.#o.kernel().query('$keys', { kind: 'needsRotation' }).catch(() => null) as {
+    const kernel = this.#o.kernel()
+    // Rotation debt guards new encrypted writes. Missing verification dependencies
+    // must propagate instead of being mistaken for an empty debt set.
+    const res = await kernel.query('$keys', { kind: 'needsRotation' }) as {
       readonly staleMembers?: unknown
       readonly staleGroups?: unknown
     } | null
@@ -1229,7 +1232,9 @@ export class KeyGroups {
     for (const group of Object.keys(this.keysState().groups).sort()) {
       const maxOpsPerEpoch = this.keysPolicy(group).maxOpsPerEpoch ?? null
       const current = this.currentEpoch(group)
-      const epochOpsCount = current >= 0 ? this.#o.kernel().epochOperationCount(this.#o.logId, group, current) : 0
+      const epochOpsCount = current >= 0
+        ? await hydrateExecutionRead(this.#o.cas, () => kernel.epochOperationCount(this.#o.logId, group, current))
+        : 0
       groups[group] = {
         needsRotation: staleGroups.includes(group) || (maxOpsPerEpoch !== null && epochOpsCount >= maxOpsPerEpoch),
         epochOpsCount,
