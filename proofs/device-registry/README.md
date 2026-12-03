@@ -226,12 +226,14 @@ height-merging Merkle mountain structure, with verified union receipts and a
 final commitment comparison. Merely producing or recording a coprocessor request
 never discharges the guest's assumption.
 
-Every cached proof is byte-bounded and cryptographically verified against its
-expected claim/root before reuse. Corrupt cached proofs are re-proved; modified
-execution assets or input manifests fail closed. Every compression step is
-verified and saved atomically. Final verification binds continuation, the exact
-image, successful exit, journal and absence of assumptions before writing the
-public receipt. A cache or a prepared execution is never proof evidence. The
+Every cached proof is byte-bounded and cryptographically verified before reuse.
+Succinct caches additionally match the expected claim and pinned root; parallel
+segment caches bind the manifest, execution asset and receipt bytes. Corrupt
+cached proofs are re-proved; modified execution assets or input manifests fail
+closed. Every compression step is verified and saved atomically. Final
+verification binds continuation, the exact image, successful exit, journal and
+absence of assumptions before writing the public receipt. A cache or a prepared
+execution is never proof evidence. The
 `prepare <witness.json> <checkpoint-directory>` command checks or creates only
 original execution assets and explicitly asserts no proof.
 
