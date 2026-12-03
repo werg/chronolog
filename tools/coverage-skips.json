@@ -1,0 +1,12 @@
+{
+  "packages/verify/src/device-registry-proof-observation.test.ts": [
+    "qualified proof observations authenticates the real projection receipt through public and cold CAS observation paths",
+    "qualified proof observations authenticates the real admission receipt through public and cold CAS observation paths",
+    "qualified proof observations requires exact certificate fields, fixed verifier identity, canonical bounded coverage and Boolean predicates",
+    "qualified proof observations binds source, target, both PQ keys, exact coverage and result to the authenticated journal",
+    "qualified proof observations rejects alternate certificate encodings and extra CAS links on cold read",
+    "qualified proof observations bounds untrusted CAS roots and tree decoding before proof verification or child traversal",
+    "qualified proof observations rejects incorrect child byte lengths even when the complete proof bytes and root total match",
+    "qualified proof observations retains a signed revocation across proof redelivery, cold restoration and target replay"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "format": "chronolog-coverage-profile/v1",
+  "provider": "v8",
+  "instrumentation": "precise coverage with call counts disables optimized JavaScript execution",
+  "allowances": {
+    "http-multipage-catchup": { "ordinaryMs": 30000, "instrumentedMs": 60000 },
+    "fact-pack-history-listing": { "ordinaryMs": 30000, "instrumentedMs": 60000 },
+    "warm-history-listing": { "ordinaryMs": 30000, "instrumentedMs": 90000 },
+    "large-group-removal": { "ordinaryMs": 600000, "instrumentedMs": 900000 },
+    "snapshot-paged-coverage": { "ordinaryMs": 180000, "instrumentedMs": 420000 },
+    "snapshot-long-lived-export": { "ordinaryMs": 600000, "instrumentedMs": 900000 },
+    "snapshot-coverage-cleanup": { "ordinaryMs": 10000, "instrumentedMs": 30000 },
+    "snapshot-export-cleanup": { "ordinaryMs": 10000, "instrumentedMs": 30000 }
+  },
+  "timingNotQualifiedByCoverage": [
+    {
+      "file": "packages/peer-session/src/reducer-worker.test.ts",
+      "test": "reducer worker host keeps the session live while a reducer call runs for seconds",
+      "assertion": "maxGap < 200ms",
+      "qualifiedBy": ["fast-js", "Portable runtime (ubuntu-latest)", "Portable runtime (macos-15)"],
+      "functionalScenarioStillRuns": true
+    }
+  ]
+}
