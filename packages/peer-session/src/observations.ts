@@ -59,19 +59,34 @@ export class SessionObservations {
   #reconciling = false
   #closed = false
   #maintenanceTimer: ReturnType<typeof setTimeout> | undefined
+  #maintenanceContext: VerifiedObservationContext | undefined
   /** Local background work only; evidence, never completion order, determines consensus. */
   maintain(context: VerifiedObservationContext | undefined): void {
-    if (this.#closed || !context || this.#reconciling || !Object.values(context.values).some(v => v !== null && typeof v === 'object' && !Array.isArray(v) && (v as Record<string,JsonValue>).status === 'reconciling')) return
+    if (this.#closed) return
+    // Materialization may learn more coverage while an earlier pass awaits replay.
+    // Remember even settled contexts so completion cannot revive obsolete work.
+    this.#maintenanceContext = context
+    if (!context || this.#reconciling || !Object.values(context.values).some(v => v !== null && typeof v === 'object' && !Array.isArray(v) && (v as Record<string,JsonValue>).status === 'reconciling')) return
     const key = context.refs.join(',')
     if (key === this.#attempted) return
     this.#attempted = key
     this.#reconciling = true
     // Run after the current materialization lane, since reconcile itself waits for that lane.
-    this.#maintenanceTimer=setTimeout(() => { if(this.#closed)return; void this.reconcile().catch(() => { this.#attempted='' }).finally(() => { this.#reconciling = false }) }, 0)
+    this.#maintenanceTimer=setTimeout(() => {
+      this.#maintenanceTimer = undefined
+      if (this.#closed) return
+      void this.reconcile().catch(() => { this.#attempted='' }).finally(() => {
+        this.#reconciling = false
+        const latest = this.#maintenanceContext
+        // Only changed inputs request a trailing pass. An unchanged unavailable
+        // witness or failed replay must not become an immediate retry loop.
+        if (latest && latest.refs.join(',') !== key) this.maintain(latest)
+      })
+    }, 0)
   }
 
 
-  close():void { this.#closed=true;clearTimeout(this.#maintenanceTimer) }
+  close():void { this.#closed=true;clearTimeout(this.#maintenanceTimer);this.#maintenanceContext=undefined }
 
   /** Keep generated/imported proof graphs until copied out or durably owned by materialized evidence. */
   async #publishing<T>(work: (cas: ContentAddressedStore, mergeFacts: SessionObservationOptions['session']['mergeFacts']) => Promise<T>): Promise<T> {

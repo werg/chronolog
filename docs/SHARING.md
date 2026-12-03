@@ -8,6 +8,8 @@ An observation certificate binds the source genesis, exact projection, authentic
 
 Knowledge joins **per source**, across every projection. A result is usable only if its independently verified coverage includes all source inputs already established by the receiver. Incomparable input sets produce `reconciling`, not a timestamp-selected winner. Any holder of replay witnesses can replay their union and regenerate the projections and disclosure decisions. Proof-only unions require a witness holder to produce the expanded proof.
 
+Background reconciliation remembers newer coverage that arrives during an active pass and schedules a further pass after it finishes. It coalesces intermediate contexts and does not repeatedly retry unchanged unavailable input. A session's ordinary ready status does not establish that each observation is verified; consumers still require the projection's verified result and effective permission before relying on it.
+
 A verified result is provisional about the source's eventual history, not provisional about whether computation was checked. Nothing here proves that no undiscovered operation exists. Eventual convergence requires delivery of the relevant finite evidence, available replay/proof dependencies, deterministic compatible runtimes, and a witness holder when reproving is necessary. A disconnected peer can keep an older provisional view. Irreversible actions need an application-specific settlement policy.
 
 Observation references are independent public evidence facts:
