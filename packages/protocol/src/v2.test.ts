@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, type CborMapKey, type CborValue } from '@chronolog/canonical'
-import { generateSigningKeyPair } from './primitives.js'
+import { generateSigningKeyPair, MLDSA65_SIGNATURE_BYTES } from './primitives.js'
 import {
+  canonicalEventPayload,
   compareOperationOrder,
   decodeEncryptedEnvelope,
   decodeLogGenesis,
@@ -11,10 +12,13 @@ import {
   encodeOperationCore,
   encryptedEnvelopeDigest,
   envelopeAad,
+  encodeCanonicalJsonCbor,
   genesisLogId,
   normalizeJsonValue,
   JSON_MAX_VALUES,
   DEFAULT_GENESIS_LIMITS,
+  MAX_EVENT_BYTES,
+  MAX_OP_ATTESTATION_BYTES,
   operationIdDigest,
   signOperationCore,
   verifySignedOperation,
@@ -133,6 +137,32 @@ describe('protocol v2 codecs', () => {
     expect(() => normalizeJsonValue(Number.NaN)).toThrow()
     expect(() => normalizeJsonValue(Number.POSITIVE_INFINITY)).toThrow()
     expect(() => normalizeJsonValue(undefined)).toThrow()
+  })
+
+  it('bounds canonical event payloads by UTF-8 bytes at the 64 KiB boundary', () => {
+    const payload = 'é'.repeat((MAX_EVENT_BYTES - 2) / 2)
+    expect(new TextEncoder().encode(canonicalEventPayload(payload))).toHaveLength(MAX_EVENT_BYTES)
+    expect(() => canonicalEventPayload(payload + 'é')).toThrow('JSON payload is too large')
+  })
+
+  it('accepts a boundary-sized attestation payload and rejects oversized encoded and received payloads', async () => {
+    const keys = await generateSigningKeyPair()
+    const payload = 'x'.repeat(MAX_OP_ATTESTATION_BYTES - 3)
+    expect(encodeCanonicalJsonCbor(payload)).toHaveLength(MAX_OP_ATTESTATION_BYTES)
+    const core: OperationCore = {
+      version: 1, logId: new Uint8Array(32).fill(1), author: keys.publicKeyBytes,
+      operationId: 'bounded-attestation', authorTimestampMs: 1n, nonce: new Uint8Array(16).fill(2),
+      visibility: 'public', updates: [{ topic: 'counter', input: { delta: 1 } }],
+      // This codec test checks the payload/ML-DSA signature encoding, not claim authorization.
+      attestation: { payload, signature: bytesToHex(new Uint8Array(MLDSA65_SIGNATURE_BYTES).fill(7)) },
+    }
+    const encoded = encodeOperationCore(core)
+    expect(decodeOperationCore(encoded)).toEqual(core)
+    expect(() => encodeOperationCore({ ...core, attestation: { ...core.attestation!, payload: payload + 'x' } }))
+      .toThrow('Operation attestation exceeds size limit')
+    const fields = assertCanonicalCbor(encoded, DEFAULT_DECODE_LIMITS) as Map<CborMapKey, CborValue>
+    fields.set(12n, [payload + 'x', new Uint8Array(MLDSA65_SIGNATURE_BYTES).fill(7)])
+    expect(() => decodeOperationCore(encodeCanonicalCbor(fields))).toThrow('Operation attestation exceeds size limit')
   })
 
   it('bounds JSON values generously: by values far past the old 16,384, under the byte limits', () => {
