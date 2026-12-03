@@ -1,3 +1,5 @@
+import { isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
+
 /**
  * The one branch write rule, shared by `chronolog/publications` (publishing a branch release) and
  * `chronolog/source` (moving a branch ref). The JS below is spliced into both module sources, so a
@@ -16,7 +18,7 @@
  */
 export const BRANCH_POLICY_JS = String.raw`
 function branchAttestedAccount(ctx, author) {
-  if (typeof author !== 'string' || !/^[0-9a-f]{64}$/.test(author)) return null;
+  if (typeof author !== 'string' || !/^[0-9a-f]{${MLDSA65_PUBLIC_KEY_BYTES * 2}}$/.test(author)) return null;
   const adm = ctx.topic('$admission');
   const members = adm && typeof adm === 'object' ? adm.members : null;
   if (!members || typeof members !== 'object') return null;
@@ -72,6 +74,7 @@ function branchAttestedGroups(ctx, principal) {
   const keys = Array.isArray(principal.keys) ? principal.keys : [];
   const accountId = typeof principal.accountId === 'string' && principal.accountId ? principal.accountId : null;
   const visit = (pk, rec) => {
+    if (typeof pk !== 'string' || !/^[0-9a-f]{${MLDSA65_PUBLIC_KEY_BYTES * 2}}$/.test(pk)) return;
     const att = rec && typeof rec === 'object' ? rec.attested : null;
     const payload = att && att.attestation && att.attestation.payload;
     if (!payload || !Array.isArray(payload.groups) || payload.publicKey !== pk) return;
@@ -81,9 +84,10 @@ function branchAttestedGroups(ctx, principal) {
   };
   for (const k of Object.keys(members)) {
     const v = members[k];
-    if (/^[0-9a-f]{64}$/.test(k)) visit(k, v);
-    else if (/^[0-9a-f]{2}$/.test(k) && v && typeof v === 'object') for (const pk of Object.keys(v)) if (pk.slice(0, 2) === k) visit(pk, v[pk]);
-    else if (!Array.isArray(members) && /^[0-9a-f]$/.test(k) && v && typeof v === 'object') {
+    if (/^[0-9a-f]{${MLDSA65_PUBLIC_KEY_BYTES * 2}}$/.test(k)) visit(k, v);
+    else if (/^[0-9a-f]{2}$/.test(k) && v && typeof v === 'object') {
+      for (const pk of Object.keys(v)) if (pk.slice(0, 2) === k) visit(pk, v[pk]);
+    } else if (!Array.isArray(members) && /^[0-9a-f]$/.test(k) && v && typeof v === 'object') {
       for (const k2 of Object.keys(v)) {
         const leaf = v[k2];
         if (/^[0-9a-f]$/.test(k2) && leaf && typeof leaf === 'object') for (const pk of Object.keys(leaf)) if (pk.slice(0, 2) === k + k2) visit(pk, leaf[pk]);
@@ -233,6 +237,7 @@ export function attestedBranchGroups(
   const keys = principal.keys ?? []
   const accountId = principal.accountId || null
   for (const m of members) {
+    if (!isSigningPublicKeyHex(m.publicKey)) continue
     const payload = m.attested?.attestation?.payload
     if (!payload || !Array.isArray(payload.groups) || payload.publicKey !== m.publicKey) continue
     if (keys.includes(m.publicKey) || (accountId !== null && m.attested?.accountId === accountId)) {

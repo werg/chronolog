@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { combineShares, epochKeyCommitment, KEY_BOX_SUITE_XWING, splitSecret, verifyEd25519Sync } from '@chronolog/crypto'
+import { combineShares, epochKeyCommitment, KEY_BOX_SUITE_XWING, splitSecret, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { ANONYMOUS_AUTHOR, decodeEncryptedEnvelope, decodeSignedOperation, envelopeMailboxSigningBytes, verifySignedOperation } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
 import { replayBlindHostControl } from './blind-host.js'
@@ -259,7 +259,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
     const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const alice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const created = await createLogGenesis({
-      creator: { publicKey: admin.identity.publicKey, wrapKey: admin.wrapKey.publicKey, pqWrapKey: admin.pqWrapKey!.publicKey, reader: true, writer: true, administrator: true },
+      creator: { publicKey: admin.identity.publicKey, wrapKey: admin.wrapKey.publicKey, reader: true, writer: true, administrator: true },
       privateLog: true,
       keysPolicy: { minSuite: KEY_BOX_SUITE_XWING },
       topics: { groups: { module: 'chronolog/groups', export: 'privateGroups' } },
@@ -267,7 +267,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
     const sAdmin = await createApplicationSession({ device: admin, genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, created.epoch0Key!]]) })
     const sAlice = await createApplicationSession({ device: alice, genesis: created.genesisBytes, casNodes: created.casNodes })
     try {
-      await (await sAdmin.admitMember({ publicKey: alice.identity.publicKey, wrapKey: alice.wrapKey.publicKey, pqWrapKey: alice.pqWrapKey!.publicKey })).materialized()
+      await (await sAdmin.admitMember({ publicKey: alice.identity.publicKey, wrapKey: alice.wrapKey.publicKey, })).materialized()
       expect(sAdmin.keysState().groups.default!.epochs['0']?.suite).toBe(KEY_BOX_SUITE_XWING)
       const made = await sAdmin.groups.create({ registry: 'groups', id: 'pq-deal', members: [alice.identity.publicKey] })
       expect((await made.operation.materialized()).outcome).toBe('accepted')
@@ -287,13 +287,12 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
     const bob = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const carol = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
 
-    expect(admin.pqWrapKey?.publicKey).toMatch(/^[0-9a-f]{2432}$/u)
+    expect(admin.wrapKey.publicKey).toMatch(/^[0-9a-f]{2432}$/u)
 
     const created = await createLogGenesis({
       creator: {
         publicKey: admin.identity.publicKey,
         wrapKey: admin.wrapKey.publicKey,
-        pqWrapKey: admin.pqWrapKey!.publicKey,
         reader: true,
         writer: true,
         administrator: true,
@@ -324,11 +323,10 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       const admitBob = await sAdmin.admitMember({
         publicKey: bob.identity.publicKey,
         wrapKey: bob.wrapKey.publicKey,
-        pqWrapKey: bob.pqWrapKey!.publicKey,
       })
       expect((await admitBob.materialized()).outcome).toBe('accepted')
       expect(sAdmin.keysState().groups.default!.epochs['0']?.suite).toBe(KEY_BOX_SUITE_XWING)
-      expect(sAdmin.keysState().groups.default!.epochs['0']?.mailboxVerifyKey).toMatch(/^[0-9a-f]{64}$/u)
+      expect(sAdmin.keysState().groups.default!.epochs['0']?.mailboxVerifyKey).toMatch(/^[0-9a-f]{3904}$/u)
 
       // Downgrade attempt below minSuite must be rejected by $keys
       const badRotate = await sAdmin.submit({
@@ -346,7 +344,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
           },
         }],
       })
-      expect((await badRotate.materialized()).rejectionCode).toBe('suite_below_minimum')
+      expect((await badRotate.materialized()).rejectionCode).toBe('suite_invalid')
 
       // Sync to Bob; Bob unseals PQ X-Wing epoch 0 and writes a private note
       await sBob.mergeFacts(await sAdmin.exportFacts())
@@ -362,7 +360,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       expect(rawEnv.author).toEqual(ANONYMOUS_AUTHOR)
       expect(rawEnv.nonce).toHaveLength(24)
       expect(rawEnv.ciphertext.byteLength % 512).toBe(16) // 512-byte padded plaintext + 16-byte GCM tag
-      expect(rawEnv.mailboxTag).toHaveLength(64)
+      expect(rawEnv.mailboxTag).toHaveLength(3309)
 
       // Blind host replays public control ops and verifies mailboxTag strictly against derived mailboxVerifyKey without knowing Bob wrote it!
       const ctrl = await sAdmin.exportPublicControlFacts()
@@ -377,7 +375,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       })
       const mbKeyHex = blind.mailboxVerifyKeys.default?.['0']
       expect(mbKeyHex).toBe(sAdmin.keysState().groups.default!.epochs['0']!.mailboxVerifyKey!)
-      expect(verifyEd25519Sync(
+      expect(verifyMLDSA65Sync(
         Uint8Array.from(Buffer.from(mbKeyHex!, 'hex')),
         envelopeMailboxSigningBytes(rawEnv),
         rawEnv.mailboxTag!,
@@ -425,7 +423,6 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       await sAdmin.admitMember({
         publicKey: carol.identity.publicKey,
         wrapKey: carol.wrapKey.publicKey,
-        pqWrapKey: carol.pqWrapKey!.publicKey,
       })
       const sealed = await sAdmin.sealFor([bob.identity.publicKey], { ssn: '000-00-0000' })
       expect(sealed.logId).toBe(created.logId)
@@ -455,7 +452,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       // Key-group isolation enforced at kernel level: a new `vault` topic is bound to an opaque group
       const comp = await sAdmin.groups.create({
         topics: { vault: { module: 'chronolog/crdt', export: 'lwwMap' } },
-        members: [{ publicKey: admin.identity.publicKey, pqWrapKey: admin.pqWrapKey!.publicKey }],
+        members: [{ publicKey: admin.identity.publicKey, wrapKey: admin.wrapKey.publicKey }],
       })
       expect((await comp.operation.materialized()).outcome).toBe('accepted')
       expect(sAdmin.groups.groupOf('vault')).toBe(comp.groupId)
@@ -478,11 +475,11 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
     }
   })
 
-  it('supports mixed X-Wing + X25519 epoch admission, Key-Tagged TreeKEM, Private Vaults, and SQL write-time RLS crypto helpers', async () => {
+  it('supports mandatory X-Wing epoch admission, Key-Tagged TreeKEM, Private Vaults, and SQL write-time RLS crypto helpers', async () => {
     const admin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const alice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const bob = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-    const x25519OnlyAgent = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const nativeAgent = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const extraPeers = await Promise.all(Array.from({ length: 5 }, () => openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
 
     const sqlReducer = `
@@ -528,7 +525,6 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       creator: {
         publicKey: admin.identity.publicKey,
         wrapKey: admin.wrapKey.publicKey,
-        pqWrapKey: admin.pqWrapKey!.publicKey,
         reader: true,
         writer: true,
         administrator: true,
@@ -550,21 +546,21 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
     })
     const sAlice = await createApplicationSession({ device: alice, genesis: created.genesisBytes, casNodes: created.casNodes })
     const sBob = await createApplicationSession({ device: bob, genesis: created.genesisBytes, casNodes: created.casNodes })
-    const sAgent = await createApplicationSession({ device: x25519OnlyAgent, genesis: created.genesisBytes, casNodes: created.casNodes })
+    const sAgent = await createApplicationSession({ device: nativeAgent, genesis: created.genesisBytes, casNodes: created.casNodes })
     const sExtras = await Promise.all(extraPeers.map(d => createApplicationSession({ device: d, genesis: created.genesisBytes, casNodes: created.casNodes })))
 
     try {
-      // 1. Mixed X-Wing + X25519 epoch 0 admission (regression test for native agent with wrapKey only!)
-      await (await sAdmin.admitMember({ publicKey: alice.identity.publicKey, wrapKey: alice.wrapKey.publicKey, pqWrapKey: alice.pqWrapKey!.publicKey })).materialized()
+      // 1. X-Wing epoch 0 admission (regression test for native agent with wrapKey only!)
+      await (await sAdmin.admitMember({ publicKey: alice.identity.publicKey, wrapKey: alice.wrapKey.publicKey, })).materialized()
       expect(sAdmin.keysState().groups.default!.epochs['0']?.suite).toBe(KEY_BOX_SUITE_XWING)
-      await (await sAdmin.admitMember({ publicKey: bob.identity.publicKey, wrapKey: bob.wrapKey.publicKey, pqWrapKey: bob.pqWrapKey!.publicKey })).materialized()
-      // Native agent has ONLY X25519 wrapKey (no pqWrapKey) — must still open epoch 0 cleanly!
-      await (await sAdmin.admitMember({ publicKey: x25519OnlyAgent.identity.publicKey, wrapKey: x25519OnlyAgent.wrapKey.publicKey })).materialized()
+      await (await sAdmin.admitMember({ publicKey: bob.identity.publicKey, wrapKey: bob.wrapKey.publicKey, })).materialized()
+      // Native agents use the same mandatory X-Wing wrap key as browser peers.
+      await (await sAdmin.admitMember({ publicKey: nativeAgent.identity.publicKey, wrapKey: nativeAgent.wrapKey.publicKey })).materialized()
       await sAgent.mergeFacts(await sAdmin.exportFacts())
       expect(sAgent.hasEpochKey(0)).toBe(true)
 
       for (const p of extraPeers) {
-        await (await sAdmin.admitMember({ publicKey: p.identity.publicKey, wrapKey: p.wrapKey.publicKey, pqWrapKey: p.pqWrapKey!.publicKey })).materialized()
+        await (await sAdmin.admitMember({ publicKey: p.identity.publicKey, wrapKey: p.wrapKey.publicKey, })).materialized()
       }
 
       // 2. Key-Tagged TreeKEM rotation over 9 members (fresh tree: one box per other member + self-box)
@@ -705,16 +701,13 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       // Verify 16-member X-Wing structural-sharing TreeKEM DAG (>64 KiB if monolithic) + stateless updater self-recovery
       const { bytesToHex } = await import('@chronolog/canonical')
       const { buildTreeEpochUpdate, openTreeEpoch, writeKeyTreeToCas, readKeyTreeFromCas, KEY_TREE_SUITE_XWING } = await import('@chronolog/crypto')
-      const { createPqWrapKeyPair } = await import('./wrap-keys.js')
-      const bigMembers = Array.from({ length: 16 }, () => {
-        const pq = createPqWrapKeyPair()
-        return {
-          publicKey: bytesToHex(crypto.getRandomValues(new Uint8Array(32))),
-          wrapKey: bytesToHex(crypto.getRandomValues(new Uint8Array(32))),
-          pqWrapKey: pq.publicKey,
-          pqSecretKey: pq.secretKey,
-        }
-      })
+      const { createWrapKeyPair } = await import('./wrap-keys.js')
+      const { createSigningIdentity } = await import('@chronolog/authority')
+      const bigMembers = await Promise.all(Array.from({ length: 16 }, async () => {
+        const identity = await createSigningIdentity()
+        const wrap = await createWrapKeyPair()
+        return { publicKey: identity.publicKey, wrapKey: wrap.publicKey, wrapPrivateKey: wrap.privateKey }
+      }))
       const bigTree = await buildTreeEpochUpdate({
         scope: 'big-scope',
         epoch: 1,
@@ -738,10 +731,8 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
           scope: 'big-scope',
           payload: roundTripped.payload,
           keyCommitment: epochKeyCommitment(bigTree.epochKey),
-          wrapPrivateKey: admin.wrapKey.privateKey,
+          wrapPrivateKey: bigMembers[0]!.wrapPrivateKey,
           wrapPublicKeyHex: bigMembers[0]!.wrapKey,
-          pqSecretKey: bigMembers[0]!.pqSecretKey,
-          pqPublicKeyHex: bigMembers[0]!.pqWrapKey,
         })
         expect(selfOpen).not.toBeNull()
         expect(bytesToHex(selfOpen!.epochKey)).toBe(bytesToHex(bigTree.epochKey))

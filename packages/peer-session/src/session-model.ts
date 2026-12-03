@@ -62,7 +62,6 @@ export interface MemberRecord {
   readonly observation?: {readonly source:string;readonly projection:JsonValue;readonly expected:JsonValue;readonly exportName?:string}
   readonly publicKey: string
   readonly wrapKey?: string
-  readonly pqWrapKey?: string
   readonly label?: string
   readonly scopes?: readonly string[]
   readonly expiresAtMs?: number
@@ -77,7 +76,6 @@ export interface MemberRecord {
 export interface GuardianMember {
   readonly publicKey: string
   readonly wrapKey?: string
-  readonly pqWrapKey?: string
   readonly label?: string
 }
 
@@ -90,7 +88,6 @@ export interface RecoveryRequestRecord {
   readonly requestId: string
   readonly newPublicKey: string
   readonly newWrapKey?: string
-  readonly newPqWrapKey?: string
   readonly label: string
   readonly verificationCode: string
   readonly approvals: readonly string[]
@@ -169,7 +166,6 @@ export interface KeysTopicState {
 export interface GroupMemberKeys {
   readonly publicKey: string
   readonly wrapKey?: string
-  readonly pqWrapKey?: string
 }
 
 export interface SealedRecipientBox {

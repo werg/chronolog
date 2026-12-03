@@ -32,12 +32,12 @@ try {
   const tree = JSON.parse(execNpmSync(['ls', '--all', '--json'], { cwd: directory, encoding: 'utf8' }));
   assert.deepEqual(Object.keys(tree.dependencies), ['@chronolog/signals']);
   assert.deepEqual(tree.dependencies['@chronolog/signals'].dependencies ?? {}, {});
-  assert.deepEqual((await readdir(installed)).sort(), ['README.md', 'index.d.ts', 'index.mjs', 'package.json', 'payload.d.ts', 'provenance.json', 'rules.d.ts']);
+  assert.deepEqual((await readdir(installed)).sort(), ['README.md', 'index.d.ts', 'index.mjs', 'package.json', 'payload.d.ts', 'provenance.json', 'rules.d.ts', 'signing-key.d.ts']);
   const provenance = JSON.parse(await readFile(join(installed, 'provenance.json'), 'utf8'));
   assert.equal(provenance.format, 'chronolog-signals-package/v1');
   assert.match(provenance.source, /^[0-9a-f]{40}$/u);
   if (!values['allow-dirty']) assert.equal(provenance.dirty, false, 'Use a clean-source artifact for release qualification');
-  for (const name of ['index.mjs', 'index.d.ts', 'payload.d.ts', 'rules.d.ts', 'README.md', 'package.json']) {
+  for (const name of ['index.mjs', 'index.d.ts', 'payload.d.ts', 'rules.d.ts', 'signing-key.d.ts', 'README.md', 'package.json']) {
     assert.equal(hash(await readFile(join(installed, name))), provenance.sha256[name], `Artifact hash mismatch: ${name}`);
   }
   report.source = { commit: provenance.source, dirty: provenance.dirty, version: metadata.version };
@@ -64,7 +64,7 @@ const first = await sender.send('typing', { active: true }, { ttlMs: 5000 });
 const second = await sender.send('typing', { active: false }, { ttlMs: 5000 });
 assert.deepEqual((await next).value, first);
 assert.deepEqual((await iterator.next()).value, second);
-assert.match(first.authorId, /^[0-9a-f]{64}$/);
+assert.match(first.authorId, /^[0-9a-f]{3904}$/);
 assert.equal(first.scope, 'isolated-artifact');
 assert.equal(first.expiresAtMs - first.issuedAtMs, 5000);
 const idle = iterator.next();
@@ -88,7 +88,7 @@ const permitted: boolean = signalRulesAllow(rules, 'preview/cursor');
 const matched: boolean = signalTopicMatches('preview/*', 'preview/cursor');
 void [match, permitted, matched];
 const signalChannel = new SignalChannel({ scope: 'typed-artifact', identity: await generateSignalIdentity(),
-  authorize: ({ scope, authorId, credential, topic }) => scope.length > 0 && authorId.length === 32 && credential === null && topic.length > 0 });
+  authorize: ({ scope, authorId, credential, topic }) => scope.length > 0 && authorId.length === 1952 && credential === null && topic.length > 0 });
 const route = signalChannel.attachRoute({ trySend: async (frame, { signal }) => { signal.throwIfAborted(); void frame; return true; } });
 const channel: Signals = signalChannel;
 const payload: SignalPayload = { values: [null, true, 2, 'preview'] };

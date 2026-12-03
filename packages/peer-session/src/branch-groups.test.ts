@@ -58,7 +58,7 @@ describe('branch reads restricted to host-attested org groups', () => {
     // Nor is an `attested` field an administrator writes into a member record by hand.
     const forged = await (await sAdmin.submit({ visibility: 'public', updates: [{ topic: '$admission', input: {
       action: 'setMember', member: { publicKey: keys.plain, wrapKey: devices.plain!.wrapKey.publicKey, reader: true, writer: true,
-        attested: { accountId: 'acct-p', subject: 'device', attestation: { payload: { publicKey: keys.plain, accountId: 'acct-p', groups: [ACME] }, signature: 'ab'.repeat(64) } } },
+        attested: { accountId: 'acct-p', subject: 'device', attestation: { payload: { publicKey: keys.plain, accountId: 'acct-p', groups: [ACME] }, signature: 'ab'.repeat(3309) } } },
     } }] })).materialized()
     expect(forged.outcome).toBe('accepted')
     expect(await canRead(sAdmin, { keys: [keys.plain] })).toEqual({ allowed: false, hidden: true })

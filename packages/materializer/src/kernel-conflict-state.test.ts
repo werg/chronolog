@@ -6,7 +6,7 @@ import { coreExecutionHandle, readAllExecutionHandles, readAllExecutionOps } fro
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
 import { QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
 
-const AUTHOR = new Uint8Array(32).fill(1)
+const AUTHOR = new Uint8Array(1952).fill(1)
 
 describe('conflict recording execution state', () => {
   it('advances the changed topic revision and records only committed effects while keeping a rejected outcome', async () => {

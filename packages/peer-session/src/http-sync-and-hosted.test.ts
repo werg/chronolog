@@ -18,7 +18,7 @@ import {
 } from './mirror.js'
 import { createReplayCheckpoint, putCoverage, runEphemeralHostedSession } from './kernel.js'
 import { computeIncludedSetDigest, encodeRecord, signAdmissionCheckpoint, type AdmissionCheckpointPayload, type AdmissionEvidence } from '@chronolog/authority'
-import { encodeSignedOperation, genesisLogId, operationIdDigest, signOperationCore } from '@chronolog/protocol'
+import { encodeSignedOperation, genesisLogId, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, operationIdDigest, signOperationCore } from '@chronolog/protocol'
 import { connectHttpSync, httpSyncFactId } from './http-sync-link.js'
 import { retryAfterMs } from './http-sync.js'
 import {
@@ -811,7 +811,9 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
     const evidence: AdmissionEvidence = {
       kind: 'checkpoint', payload, data: { signatures: [await signAdmissionCheckpoint(payload, device.identity)] },
     }
-    expect(encodeRecord(evidence).byteLength).toBeLessThan(1024)
+    // Coverage stays a CAS reference; the fixed cost is one hex-encoded signer
+    // and signature plus the checkpoint's compact metadata.
+    expect(encodeRecord(evidence).byteLength).toBeLessThan(1024 + 2 * (MLDSA65_PUBLIC_KEY_BYTES + MLDSA65_SIGNATURE_BYTES))
     const hashes = new Set([...cas.listKnownHashes('public')])
     const publicCasNodes = await Promise.all([...hashes].map(async hash => ({ hash, bytes: (await cas.getRaw(hash, 'public'))! })))
     const rawFirst = encodeSignedOperation(first.signed)

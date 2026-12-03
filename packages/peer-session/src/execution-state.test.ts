@@ -55,7 +55,6 @@ describe('checkpoint-only session execution', () => {
     const withheld = new Set(provenanceNodes.filter(node => oldCoreBytes.some(body => Buffer.from(node.bytes).includes(Buffer.from(body)))).map(node => node.hash))
     expect(withheld.size).toBeGreaterThan(0)
     const fresh = await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: device.identity, managedWrapKey: device.wrapKey,
-      ...(device.pqWrapKey === undefined ? {} : { managedPqWrapKey: device.pqWrapKey }),
     })
     const restored = await createApplicationSession({ device: fresh, genesis: created.genesisBytes,
       casNodes: [...created.casNodes, ...executionNodes, ...provenanceNodes.filter(node => !withheld.has(node.hash))],

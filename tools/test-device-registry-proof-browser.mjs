@@ -1,51 +1,40 @@
-import { readFile, readdir } from 'node:fs/promises'
+import { readdir } from 'node:fs/promises'
 import { fileURLToPath, URL } from 'node:url'
 import console from 'node:console'
-import { performance } from 'node:perf_hooks'
+import process from 'node:process'
 import { build } from 'esbuild'
 
+// This gate qualifies the disabled boundary only, not a private proof verifier.
 const root = fileURLToPath(new URL('../', import.meta.url))
 const entries = await readdir(new URL('../node_modules/.pnpm/', import.meta.url))
 const playwrightDir = entries.filter(n => /^playwright@\d/.test(n)).sort().at(-1)
-if (!playwrightDir) throw new Error('Playwright is required for the proof browser gate')
+if (!playwrightDir) throw new Error('Playwright is required for the proof rejection browser gate')
 const { chromium } = await import(new URL(`../node_modules/.pnpm/${playwrightDir}/node_modules/playwright/index.mjs`, import.meta.url))
-const wasm = await readFile(new URL('../packages/materializer/assets/device-registry-verifier.wasm', import.meta.url))
-const receipt = await readFile(new URL('../proofs/device-registry/fixtures/receipt.bin', import.meta.url))
-const journal = await readFile(new URL('../proofs/device-registry/fixtures/journal.json', import.meta.url))
 const code = await build({ stdin: { contents: `
-import { createDeviceRegistryProofVerifier } from './packages/materializer/src/device-registry-proof.ts';
-import { FuelMeter } from './packages/materializer/src/wasm-sandbox.ts';
+import { createDeviceRegistryProofVerifier, DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED } from './packages/materializer/src/device-registry-proof.ts';
 globalThis.proofResult = (async () => {
-  const [wasm, receipt, journal] = await Promise.all(['verifier.wasm', 'receipt.bin', 'journal.json'].map(async path => new Uint8Array(await (await fetch('/' + path)).arrayBuffer())));
-  const expected = JSON.parse(new TextDecoder().decode(journal));
-  const start = performance.now();
-  const verifier = await createDeviceRegistryProofVerifier(wasm);
-  const compiledMs = performance.now() - start;
-  const verifiedAt = performance.now();
-  const fuel = new FuelMeter(2000000);
-  const actual = verifier.verify({ receipt, journal }, expected, { fuel });
-  const verifiedMs = performance.now() - verifiedAt;
-  const altered = new TextEncoder().encode(new TextDecoder().decode(journal).replace('"valid":true', '"valid":false'));
-  let refused = false;
-  try { verifier.verify({ receipt, journal: altered }, expected); } catch { refused = true; }
-  if (!actual.valid || !refused) throw new Error('Browser proof verification failed');
-  return { actual, compiledMs, verifiedMs, verifiedFuel: fuel.used, tamperedJournalRejected: refused };
+  const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+  const module = new WebAssembly.Module(wasm);
+  const original = WebAssembly.compile;
+  let compilationAttempted = false, rejected = 0;
+  WebAssembly.compile = () => { compilationAttempted = true; throw new Error('Unexpected runtime compilation'); };
+  try {
+    for (const [bytes, options] of [[wasm, {}], [undefined, {precompiledModules: {untrusted: module}}]]) {
+      try { await createDeviceRegistryProofVerifier(bytes, options); }
+      catch (error) { if (error.code !== 'DEVICE_PROOF_PROFILE_UNSUPPORTED') throw error; rejected++; }
+    }
+  } finally { WebAssembly.compile = original; }
+  if (DEVICE_REGISTRY_PROOF_PROFILE_SUPPORTED || rejected !== 2 || compilationAttempted) throw new Error('Unqualified proof boundary enabled');
+  return { mode: 'disabled-proof-rejection-only', profileSupported: false, dynamicRejected: true, staticRejected: true, compilationAttempted };
 })();
 `, loader: 'ts', resolveDir: root }, bundle: true, format: 'esm', platform: 'browser', write: false, logLevel: 'error' })
-const browser = await chromium.launch()
-const start = performance.now()
+const browser = await chromium.launch(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } : {})
 try {
   const page = await browser.newPage()
-  await page.route('https://chronolog-proof.test/**', route => {
-    const url = route.request().url()
-    if (url.endsWith('probe.js')) return route.fulfill({ body: code.outputFiles[0].text, contentType: 'text/javascript' })
-    if (url.endsWith('verifier.wasm')) return route.fulfill({ body: wasm, contentType: 'application/wasm' })
-    if (url.endsWith('receipt.bin')) return route.fulfill({ body: receipt, contentType: 'application/octet-stream' })
-    if (url.endsWith('journal.json')) return route.fulfill({ body: journal, contentType: 'application/json' })
-    return route.fulfill({ body: '<!doctype html><script type="module" src="/probe.js"></script>', contentType: 'text/html' })
-  })
+  await page.route('https://chronolog-proof.test/**', route => route.fulfill(route.request().url().endsWith('probe.js')
+    ? { body: code.outputFiles[0].text, contentType: 'text/javascript' }
+    : { body: '<!doctype html><script type="module" src="/probe.js"></script>', contentType: 'text/html' }))
   await page.goto('https://chronolog-proof.test/')
   await page.waitForFunction(() => globalThis.proofResult !== undefined, null, { timeout: 60000 })
-  const result = await page.evaluate(() => globalThis.proofResult)
-  console.log(JSON.stringify({ browser: 'Chromium', ...result, totalMs: performance.now() - start, receiptBytes: receipt.length, wasmBytes: wasm.length }))
+  console.log(JSON.stringify({ browser: 'Chromium', ...await page.evaluate(() => globalThis.proofResult) }))
 } finally { await browser.close() }

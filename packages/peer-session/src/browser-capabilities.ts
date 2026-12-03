@@ -6,29 +6,32 @@ export interface BrowserCapabilityReport {
   readonly sharedWorker: boolean
   readonly indexedDb: { readonly supported: boolean; readonly writable: boolean }
   readonly webLocks: boolean
-  readonly crypto: { readonly ed25519: boolean; readonly x25519: boolean }
+  readonly crypto: { readonly mldsa65: boolean; readonly xwing: boolean }
   readonly wasm: boolean
   readonly events: { readonly supported: boolean; readonly backend: 'indexeddb' | null; readonly reason?: string }
   readonly sql: { readonly apiEligible: boolean; readonly qualified: boolean; readonly reason: string }
 }
 
-async function ed25519(): Promise<boolean> {
+async function mldsa65(): Promise<boolean> {
+  const { generateSigningKeyPair, signMLDSA65, verifyMLDSA65, destroySigningPrivateKey } = await import('@chronolog/protocol')
   try {
-    const generated = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])
-    const exported = await crypto.subtle.exportKey('pkcs8', generated.privateKey)
-    const signer = await crypto.subtle.importKey('pkcs8', exported, 'Ed25519', false, ['sign'])
-    const bytes = Uint8Array.of(1, 2, 3)
-    return crypto.subtle.verify('Ed25519', generated.publicKey, await crypto.subtle.sign('Ed25519', signer, bytes), bytes)
+    const pair = await generateSigningKeyPair(false)
+    try {
+      const message = Uint8Array.of(1, 2, 3)
+      return await verifyMLDSA65(pair.publicKeyBytes, message, await signMLDSA65(pair.privateKey, message))
+    } finally { destroySigningPrivateKey(pair.privateKey) }
   } catch { return false }
 }
-async function x25519(): Promise<boolean> {
+async function xwing(): Promise<boolean> {
+  const { generateXWingKeyPair, hpkeSealBase, hpkeOpenBase } = await import('@chronolog/crypto')
   try {
-    const first = await crypto.subtle.generateKey('X25519', true, ['deriveBits']) as CryptoKeyPair
-    const second = await crypto.subtle.generateKey('X25519', true, ['deriveBits']) as CryptoKeyPair
-    const publicRaw = await crypto.subtle.exportKey('raw', second.publicKey)
-    const publicKey = await crypto.subtle.importKey('raw', publicRaw, 'X25519', false, [])
-    const bits = await crypto.subtle.deriveBits({ name: 'X25519', public: publicKey }, first.privateKey, 256)
-    return bits.byteLength === 32
+    const pair = generateXWingKeyPair()
+    try {
+      const message = Uint8Array.of(1, 2, 3), context = new TextEncoder().encode('chronolog/browser-capability')
+      const box = await hpkeSealBase(pair.publicKey, message, context, context)
+      const plain = await hpkeOpenBase(pair.secretKey, pair.publicKey, box.encapsulatedKey, box.ciphertext, context, context)
+      return plain.length === message.length && plain.every((b, i) => b === message[i])
+    } finally { pair.secretKey.fill(0) }
   } catch { return false }
 }
 
@@ -46,7 +49,7 @@ export async function probeBrowserCapabilities(): Promise<BrowserCapabilityRepor
   const indexedSupported = typeof indexedDB !== 'undefined'
   const wasm = typeof WebAssembly !== 'undefined'
 
-  const [ed, x] = await Promise.all([ed25519(), x25519()])
+  const [ed, x] = await Promise.all([mldsa65(), xwing()])
   let idbWritable = false, reason: string | undefined
   try {
     if (indexedSupported) idbWritable = await probeIndexedDbBytesStore()
@@ -56,12 +59,12 @@ export async function probeBrowserCapabilities(): Promise<BrowserCapabilityRepor
   const backend = reason === undefined && idbWritable ? 'indexeddb' : null
   const supported = secureContext && ownerWorker && ed && x && backend !== null
   const unavailable = reason ?? (!secureContext ? 'Secure context required' : !ownerWorker ? 'Dedicated owner Worker required'
-    : !ed || !x ? 'Required native WebCrypto algorithms unavailable'
+    : !ed || !x ? 'Required post-quantum cryptography unavailable'
     : !idbWritable ? 'Writable IndexedDB is required for device and application storage' : undefined)
   const eligible = ownerWorker && wasm && idbWritable
   return {
     secureContext, dedicatedWorker, sharedWorker, indexedDb: { supported: indexedSupported, writable: idbWritable },
-    webLocks, crypto: { ed25519: ed, x25519: x }, wasm,
+    webLocks, crypto: { mldsa65: ed, xwing: x }, wasm,
     events: { supported, backend: supported ? backend : null, ...(supported ? {} : { reason: unavailable ?? 'Event prerequisites unavailable' }) },
     sql: {
       apiEligible: eligible,

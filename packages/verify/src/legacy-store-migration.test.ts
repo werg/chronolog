@@ -13,7 +13,7 @@ interface LegacyFixture {
   readonly publicPointer: string
   readonly entries: readonly { readonly key: string; readonly value: string }[]
 }
-const fixture = JSON.parse(gunzipSync(readFileSync(new URL('../../../test/fixtures/legacy-store/ce8-shared-store.json.gz', import.meta.url))).toString()) as LegacyFixture
+const fixture = JSON.parse(gunzipSync(readFileSync(new URL('../../../test/fixtures/legacy-store/pq650-shared-store.json.gz', import.meta.url))).toString()) as LegacyFixture
 
 describe('frozen private grants during a legacy store upgrade', () => {
   it('refutes model mutations that enroll a new scope or collect before every old body is retained', async () => {

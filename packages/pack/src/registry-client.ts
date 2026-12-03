@@ -1,3 +1,4 @@
+import type { SigningPrivateKey } from '@chronolog/protocol'
 import type { ApplicationOperation, ApplicationSession, SessionCasNode } from '@chronolog/peer-session'
 import { CLAIM_FORMAT, signClaim, verifyClaim, type JsonValue, type SignedClaim } from '@chronolog/protocol'
 import { parseCasRef, type ChronologBuiltinName, type ChronologPackageRuntime } from '@chronolog/records'
@@ -78,7 +79,7 @@ export class RegistryClient {
     readonly outputRef: string
     readonly runtime: string
     readonly signer?: string
-    readonly privateKey?: CryptoKey
+    readonly privateKey?: SigningPrivateKey
   }): Promise<{ readonly attestation: SignedClaim<'build'>; readonly operation: ApplicationOperation }> {
     const attestation = await signClaim<'build'>(
       { kind: 'build', drvRef: options.drvRef, outputRef: options.outputRef, runtime: options.runtime },
@@ -101,7 +102,7 @@ export class RegistryClient {
     readonly verdict: 'approved' | 'revoked'
     readonly notes?: string
     readonly signer?: string
-    readonly privateKey?: CryptoKey
+    readonly privateKey?: SigningPrivateKey
   }): Promise<{ readonly attestation: SignedClaim<'audit'>; readonly operation: ApplicationOperation }> {
     const attestation = await signClaim<'audit'>(
       {

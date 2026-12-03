@@ -21,7 +21,7 @@ const closes: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close().catch(() => undefined) })
 
 const device = (): Promise<ApplicationDevice> => openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-const seed = (d: ApplicationDevice) => ({ publicKey: d.identity.publicKey, wrapKey: d.wrapKey.publicKey, pqWrapKey: d.pqWrapKey!.publicKey })
+const seed = (d: ApplicationDevice) => ({ publicKey: d.identity.publicKey, wrapKey: d.wrapKey.publicKey, })
 
 async function fixture(keysPolicy?: KeysPolicy, extraAdmin = false) {
   const admin = await device()
@@ -147,7 +147,7 @@ describe('backward key chain', () => {
     expect(sa.currentEpoch()).toBe(1)
     const rotation = (prev?: JsonValue) => ({
       topic: '$keys',
-      input: { action: 'rotateGroupEpoch', epoch: 2, scopeLogId: sa.logId, suite: 'hpke-x25519-aes256gcm', keyCommitment: epochKeyCommitment(key), boxes, ...(prev === undefined ? {} : { prev }) } as unknown as JsonValue,
+      input: { action: 'rotateGroupEpoch', epoch: 2, scopeLogId: sa.logId, suite: 'hpke-xwing-aes256gcm', keyCommitment: epochKeyCommitment(key), boxes, ...(prev === undefined ? {} : { prev }) } as unknown as JsonValue,
     })
     const linked = await (await sa.submit({ visibility: 'public', awaitMaterialized: true, updates: [rotation({ nonce: '00'.repeat(24), ciphertext: '00'.repeat(49) })] })).materialized()
     expect(linked).toMatchObject({ outcome: 'rejected', rejectionCode: 'history_from_join' })

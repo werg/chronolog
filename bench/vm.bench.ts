@@ -83,7 +83,7 @@ rt.setMemoryLimit(64 * 1024 * 1024)
 rt.setMaxStackSize(512 * 1024)
 rt.setInterruptHandler(() => false)
 rt.setModuleLoader((name: string) => name === 'perm' ? STD_ADMISSION_SOURCE
-  : name === 'chronolog:crypto' ? 'export function sha256() {} export function verifyEd25519() {} export function canonicalJson() {}'
+  : name === 'chronolog:crypto' ? 'export function sha256() {} export function verifyMLDSA65() {} export function canonicalJson() {}'
     : SOURCE)
 // quickjs-emscripten DefaultIntrinsics minus Date (what QuickJsSandbox uses).
 const NO_DATE = { intrinsics: { BaseObjects: true, Date: false, Eval: true, StringNormalize: true, RegExp: true, JSON: true, Proxy: true, MapSet: true, TypedArrays: true, Promise: true } }

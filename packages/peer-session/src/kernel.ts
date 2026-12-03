@@ -156,7 +156,7 @@ export {
   type JsonValue,
 } from '@chronolog/protocol'
 export {
-  verifyEd25519Sync,
+  verifyMLDSA65Sync,
   deriveEpochMailboxKeyPair,
 } from '@chronolog/crypto'
 export {

@@ -1,3 +1,4 @@
+import { signMLDSA65 } from '@chronolog/protocol'
 import { createServer } from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
 import fc from 'fast-check'
@@ -7,13 +8,13 @@ import {
   DEFAULT_GENESIS_LIMITS,
   DEFAULT_RUNTIME_MANIFEST,
   encodeLogGenesis,
-  generateEd25519KeyPair,
+  generateSigningKeyPair,
   genesisLogId,
   operationIdDigest,
   signClaim,
   signOperationCore,
   type ComputationResult,
-  type Ed25519KeyPair,
+  type SigningKeyPair,
   type JsonValue,
   type LogGenesis,
   type OperationCore,
@@ -102,7 +103,6 @@ async function openChildDevice(parent: ApplicationDevice, store = new MemoryByte
     create: true,
     managedSigner: parent.identity,
     managedWrapKey: parent.wrapKey,
-    ...(parent.pqWrapKey === undefined ? {} : { managedPqWrapKey: parent.pqWrapKey }),
   })
 }
 
@@ -209,7 +209,7 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
             const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
             const imports = await seedStandardModules(cas)
             const ledgerHash = await cas.put(utf8(LEDGER_MOD), [], 'public')
-            const [owner, backupAdmin, importer] = await Promise.all([generateEd25519KeyPair(), generateEd25519KeyPair(), generateEd25519KeyPair()])
+            const [owner, backupAdmin, importer] = await Promise.all([generateSigningKeyPair(), generateSigningKeyPair(), generateSigningKeyPair()])
             const ownerPk = bytesToHex(owner.publicKeyBytes)
             const backupAdminPk = bytesToHex(backupAdmin.publicKeyBytes)
             const importerPk = bytesToHex(importer.publicKeyBytes)
@@ -262,7 +262,7 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
             const makeOp = async (opts: {
               readonly id: string
               readonly time: bigint
-              readonly key: Ed25519KeyPair
+              readonly key: SigningKeyPair
               readonly target: Uint8Array
               readonly updates?: readonly TopicUpdate[]
               readonly historyRef?: string
@@ -597,7 +597,6 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
       creator: {
         publicKey: ownerDev.identity.publicKey,
         wrapKey: ownerDev.wrapKey.publicKey,
-        pqWrapKey: ownerDev.pqWrapKey!.publicKey,
         reader: true,
         writer: true,
         administrator: true,
@@ -607,7 +606,6 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
         {
           publicKey: peerADev.identity.publicKey,
           wrapKey: peerADev.wrapKey.publicKey,
-          pqWrapKey: peerADev.pqWrapKey!.publicKey,
           reader: true,
           writer: true,
         },
@@ -665,7 +663,6 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
     await (await childOwner.admitMember({
       publicKey: peerADev.identity.publicKey,
       wrapKey: peerADev.wrapKey.publicKey,
-      pqWrapKey: peerADev.pqWrapKey!.publicKey,
       reader: true,
       writer: true,
       administrator: true,
@@ -674,7 +671,6 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
     await (await childOwner.admitMember({
       publicKey: strangerDev.identity.publicKey,
       wrapKey: strangerDev.wrapKey.publicKey,
-      pqWrapKey: strangerDev.pqWrapKey!.publicKey,
       reader: true,
       writer: true,
       administrator: true,
@@ -1142,7 +1138,7 @@ describe('Verification Island 8 — Bridge Descriptors, Omitted-Op Replay Proofs
           logId: '0'.repeat(64),
           state,
           payload: { keys: probeKeys },
-          tx: { opId: '1'.repeat(64), author: '2'.repeat(64), authorTimestampMs: 1_000, operationId: 'gopd', visibility: 'public' },
+          tx: { opId: '1'.repeat(64), author: '2'.repeat(3904), authorTimestampMs: 1_000, operationId: 'gopd', visibility: 'public' },
           executionState: null,
           publicOnly: true,
           topics: { probe: state },
@@ -1227,7 +1223,7 @@ describe('Verification Island 8 — Bridge Descriptors, Omitted-Op Replay Proofs
                 counter: 0,
               },
             }
-            const key = await generateEd25519KeyPair()
+            const key = await generateSigningKeyPair()
             const signed = new Map<string, SignedOperation>()
             const ops: KernelOperationInput[] = []
             for (let n = 1; n <= totalOps; n++) {
@@ -1479,7 +1475,7 @@ describe('Verification Island 8 — Bridge Descriptors, Omitted-Op Replay Proofs
       })
 
       const matchesActor = (matcher: MatcherSpec, pk: string, caps: ReadonlySet<string>): boolean => {
-        const term = (t: string): boolean => (/^[0-9a-f]{64}$/u.test(t) ? t === pk : caps.has(t))
+        const term = (t: string): boolean => (/^[0-9a-f]{3904}$/u.test(t) ? t === pk : caps.has(t))
         if (matcher === '*') return true
         if (Array.isArray(matcher)) return (matcher as readonly string[]).every(term)
         return term(matcher as string)
@@ -1560,7 +1556,7 @@ describe('Verification Island 8 — Bridge Descriptors, Omitted-Op Replay Proofs
                   topic,
                   '{"forged":true}',
                 ] as const
-                const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', actor.dev.identity.privateKey, encodeCanonicalCbor(fields).slice().buffer))
+                const sig = new Uint8Array(await signMLDSA65(actor.dev.identity.privateKey, new Uint8Array(encodeCanonicalCbor(fields).slice().buffer)))
                 const forgedFrame = encodeCanonicalCbor([...fields, sig])
                 expect(await route.receive(forgedFrame)).toBeNull()
                 expect(route.diagnostics.unauthorized).toBe(beforeUnauth + 1)

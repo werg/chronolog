@@ -31,6 +31,7 @@ import {
   verifyImportedOperation,
   verifyBranchOrigin,
   isControlTopic,
+  isSigningPublicKeyHex,
   MAX_PRIVATE_REDUCER_CAS_NODES,
   MAX_PRIVATE_REDUCER_INLINE_BYTES,
   normalizeJsonValue,
@@ -916,6 +917,19 @@ function computeRevisionDigest(
   return bytesToHex(hashDomainSync('revision', payload))
 }
 
+/** Evidence accumulates across epochs; only each individual record is a bounded JSON payload. */
+function sameBoundedJsonEntries(actual: unknown, expected: readonly JsonValue[]): boolean {
+  if (!Array.isArray(actual) || actual.length !== expected.length || Reflect.ownKeys(actual).length !== actual.length + 1) return false
+  for (let i = 0; i < expected.length; i++) {
+    const entry = Object.getOwnPropertyDescriptor(actual, i)
+    if (entry === undefined || !('value' in entry) || entry.enumerable !== true) return false
+    try {
+      if (canonicalJson(entry.value as JsonValue) !== canonicalJson(expected[i]!)) return false
+    } catch { return false }
+  }
+  return true
+}
+
 function topicNamesOf(reducersRaw: JsonValue | undefined): Set<string> {
   if (reducersRaw === null || reducersRaw === undefined || typeof reducersRaw !== 'object' || Array.isArray(reducersRaw)) return new Set()
   const topics = (reducersRaw as Readonly<Record<string, JsonValue>>).topics
@@ -1130,7 +1144,7 @@ function collectAdmissionAdmins(admissionRaw: JsonValue | undefined): Set<string
     : undefined
   const removed = new Set<string>(Array.isArray(removedRaw) ? (removedRaw as readonly JsonValue[]).filter((x): x is string => typeof x === 'string') : [])
   const addIfAdmin = (pk: string, val: JsonValue): void => {
-    if (!SPEC_HEX32_RE.test(pk) || removed.has(pk)) return
+    if (!isSigningPublicKeyHex(pk) || removed.has(pk)) return
     if (val !== null && typeof val === 'object' && !Array.isArray(val) && (val as Readonly<Record<string, JsonValue>>).administrator === true) {
       admins.add(pk)
     }
@@ -1144,10 +1158,15 @@ function collectAdmissionAdmins(admissionRaw: JsonValue | undefined): Set<string
     }
   } else if (members !== null && members !== undefined && typeof members === 'object') {
     for (const [k, v] of Object.entries(members as Readonly<Record<string, JsonValue>>)) {
-      if (SPEC_HEX32_RE.test(k)) {
+      if (/^[0-9a-f]{2}$/u.test(k) && v !== null && typeof v === 'object' && !Array.isArray(v)) {
+        for (const [pk, mv] of Object.entries(v as Readonly<Record<string, JsonValue>>)) if (pk.slice(0, 2) === k) addIfAdmin(pk, mv)
+      } else if (/^[0-9a-f]$/u.test(k) && v !== null && typeof v === 'object' && !Array.isArray(v)) {
+        for (const [k2, leaf] of Object.entries(v as Readonly<Record<string, JsonValue>>)) {
+          if (!/^[0-9a-f]$/u.test(k2) || leaf === null || typeof leaf !== 'object' || Array.isArray(leaf)) continue
+          for (const [pk, mv] of Object.entries(leaf)) if (pk.slice(0, 2) === k + k2) addIfAdmin(pk, mv)
+        }
+      } else if (isSigningPublicKeyHex(k)) {
         addIfAdmin(k, v)
-      } else if (k.length === 2 && v !== null && typeof v === 'object' && !Array.isArray(v)) {
-        for (const [pk, mv] of Object.entries(v as Readonly<Record<string, JsonValue>>)) addIfAdmin(pk, mv)
       }
     }
   }
@@ -1663,8 +1682,9 @@ export class TopicKernel {
     this.observationContext = options.observationContext
     this.keyExposures = verifiedKeyExposures((options.keyExposures ?? []) as unknown as AdmissionEvidence[], this.logIdHex)
     this.#keyExposureValues = keyExposureValues(this.keyExposures)
+    // Commit the full normalized evidence tree without encoding it as one 64 KiB message.
     this.#policyContextDigest = options.observationContext?.refs.length || this.keyExposures.length
-      ? bytesToHex(hashDomainSync('revision', encodeCanonicalCbor(['evidence-context', options.policyContextDigest ?? ZERO_HASH, options.observationContext?.digest ?? null, canonicalJson(this.keyExposures as unknown as JsonValue)])))
+      ? bytesToHex(hashDomainSync('revision', encodeCanonicalCbor(['evidence-context', options.policyContextDigest ?? ZERO_HASH, options.observationContext?.digest ?? null, jsonDigest(this.keyExposures as unknown as JsonValue).hash])))
       : options.policyContextDigest ?? ZERO_HASH
     this.#publicEvaluations = options.publicEvaluations
     this.#supportedRuntime = options.supportedRuntime ?? (
@@ -2510,8 +2530,8 @@ export class TopicKernel {
 
   /** Validate complete state commitments; code, data and execution-map dependencies fault on access. */
   async #loadCacheBase(cache: KernelMaterializedCache): Promise<boolean> {
-    if (canonicalJson((cache.keyExposures ?? []) as unknown as JsonValue) !== canonicalJson(this.keyExposures as unknown as JsonValue)) return false
-    if (canonicalJson(cache.observationEvidence ?? []) !== canonicalJson(this.observationContext?.refs ?? [])) return false
+    if (!sameBoundedJsonEntries(cache.keyExposures ?? [], this.keyExposures as unknown as readonly JsonValue[])) return false
+    if (!sameBoundedJsonEntries(cache.observationEvidence ?? [], this.observationContext?.refs ?? [])) return false
     if (cache.v !== 5 || cache.logId !== this.logIdHex || cache.blindHostMode !== this.blindHostMode ||
         !validRetainedRoots(cache.retainedRoots) ||
         !Array.isArray(cache.orderOpIds) || !Array.isArray(cache.frontierOpIds) || !Array.isArray(cache.outcomes) ||
@@ -4026,7 +4046,7 @@ export class TopicKernel {
     for (const role of ['builders', 'auditors', 'verifiers'] as const) {
       const list = buildersObj[role]
       if (Array.isArray(list)) {
-        for (const pk of list) if (typeof pk === 'string' && SPEC_HEX32_RE.test(pk)) buildersEligible.add(pk)
+        for (const pk of list) if (isSigningPublicKeyHex(pk)) buildersEligible.add(pk)
       }
     }
     const buildersThreshold = typeof buildersObj.threshold === 'number' && Number.isSafeInteger(buildersObj.threshold) && buildersObj.threshold >= 1

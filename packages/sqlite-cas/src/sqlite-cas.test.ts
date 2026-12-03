@@ -3,7 +3,7 @@ import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
-  generateEd25519KeyPair,
+  generateSigningKeyPair,
   operationIdDigest,
   type LogGenesis,
   type OperationCore,
@@ -92,7 +92,7 @@ describe('sqlite-cas.wasm + RLS', () => {
       };
     `), [], 'public')
 
-    const author = await generateEd25519KeyPair()
+    const author = await generateSigningKeyPair()
     const genesis: LogGenesis = {
       version: 1,
       privateLog: false,
@@ -233,9 +233,9 @@ describe('sqlite-cas.wasm + RLS', () => {
       };
     `), [], 'public')
 
-    const admin = await generateEd25519KeyPair()
-    const alice = await generateEd25519KeyPair()
-    const bob = await generateEd25519KeyPair()
+    const admin = await generateSigningKeyPair()
+    const alice = await generateSigningKeyPair()
+    const bob = await generateSigningKeyPair()
     const adminHex = bytesToHex(admin.publicKeyBytes)
     const aliceHex = bytesToHex(alice.publicKeyBytes)
     const bobHex = bytesToHex(bob.publicKeyBytes)
@@ -403,7 +403,7 @@ describe('sqlite-cas.wasm + RLS', () => {
       method: 'reduce',
       state: null,
       payload: { n },
-      tx: { opId: '0'.repeat(64), author: '1'.repeat(64), authorTimestampMs: 1, operationId: 'sql' },
+      tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 1, operationId: 'sql' },
       topics: {},
       cas,
       casPartition: 'private',
@@ -453,7 +453,7 @@ describe('sqlite-cas.wasm + RLS', () => {
         query(state) { return state === null ? [] : openDb(state.dbRoot).query('SELECT v FROM t ORDER BY rowid').rows.map(r => r[0]); },
       };
     `), [], 'public')
-    const author = await generateEd25519KeyPair()
+    const author = await generateSigningKeyPair()
     const genesis: LogGenesis = {
       version: 1,
       privateLog: false,

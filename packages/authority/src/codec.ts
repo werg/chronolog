@@ -1,7 +1,10 @@
+import { isSigningPublicKeyHex, isSignatureHex, signingPublicKey, destroySigningPrivateKey } from '@chronolog/protocol'
+import type { SigningPrivateKey } from '@chronolog/protocol'
+import { signMLDSA65 } from '@chronolog/protocol'
 import { bytesToHex, hexToBytes, equalBytes, sha256 } from '@chronolog/canonical'
-import { generateEd25519KeyPair, exportEd25519PrivateKey, importEd25519PrivateKey, verifyEd25519 } from '@chronolog/protocol'
+import { generateSigningKeyPair, exportSigningPrivateKey, importSigningPrivateKey, verifyMLDSA65 } from '@chronolog/protocol'
 export { bytesToHex, hexToBytes }
-export interface SigningIdentity { readonly publicKey: string; readonly privateKey: CryptoKey }
+export interface SigningIdentity { readonly publicKey: string; readonly privateKey: SigningPrivateKey }
 export interface Signed<T> { readonly payload: T; readonly signer: string; readonly signature: string }
 export function check(condition: unknown, code: string): asserts condition { if (!condition) throw Object.assign(new Error(code), { code }) }
 export function hex(value: unknown, length = 32): asserts value is string { check(typeof value === 'string' && new RegExp(`^[0-9a-f]{${length * 2}}$`, 'u').test(value), 'AUTHORITY_HEX_INVALID') }
@@ -38,17 +41,26 @@ export function equalRecord(a: unknown, b: unknown): boolean { return equalBytes
 export async function recordDigest(value: unknown): Promise<string> { return bytesToHex(await sha256(encodeRecord(value))) }
 function signedBytes(domain: string, payload: unknown): Uint8Array { return encodeRecord(['chronolog/authored/v1', domain, payload]) }
 export async function signRecord<T>(domain: string, payload: T, identity: SigningIdentity): Promise<Signed<T>> {
-  hex(identity.publicKey)
+  check(isSigningPublicKeyHex(identity.publicKey), 'AUTHORITY_HEX_INVALID')
   const captured = structuredClone(payload)
-  const signature = bytesToHex(new Uint8Array(await crypto.subtle.sign('Ed25519', identity.privateKey, Uint8Array.from(signedBytes(domain, captured)).buffer)))
+  const signature = bytesToHex(new Uint8Array(await signMLDSA65(identity.privateKey, new Uint8Array(Uint8Array.from(signedBytes(domain, captured)).buffer))))
   const result = { payload: captured, signer: identity.publicKey, signature }
   await verifyRecord(domain, result, identity.publicKey); return result
 }
 export async function verifyRecord<T>(domain: string, signed: Signed<T>, expectedSigner?: string): Promise<void> {
-  hex(signed.signer); hex(signed.signature, 64)
+  check(isSigningPublicKeyHex(signed.signer) && isSignatureHex(signed.signature), 'AUTHORITY_HEX_INVALID')
   check(expectedSigner === undefined || signed.signer === expectedSigner, 'AUTHORITY_SIGNER_MISMATCH')
-  check(await verifyEd25519(hexToBytes(signed.signer), signedBytes(domain, signed.payload), hexToBytes(signed.signature)), 'AUTHORITY_SIGNATURE_INVALID')
+  check(await verifyMLDSA65(hexToBytes(signed.signer), signedBytes(domain, signed.payload), hexToBytes(signed.signature)), 'AUTHORITY_SIGNATURE_INVALID')
 }
-export async function createSigningIdentity(): Promise<SigningIdentity> { const pair = await generateEd25519KeyPair(); return { publicKey: bytesToHex(pair.publicKeyBytes), privateKey: pair.privateKey } }
-export async function exportSigningIdentity(identity: SigningIdentity): Promise<{ publicKey: string; privateKey: string }> { return { publicKey: identity.publicKey, privateKey: bytesToHex(await exportEd25519PrivateKey(identity.privateKey)) } }
-export async function importSigningIdentity(value: { readonly publicKey: string; readonly privateKey: string }): Promise<SigningIdentity> { hex(value.publicKey); return { publicKey: value.publicKey, privateKey: await importEd25519PrivateKey(hexToBytes(value.privateKey)) } }
+export async function createSigningIdentity(): Promise<SigningIdentity> { const pair = await generateSigningKeyPair(); return { publicKey: bytesToHex(pair.publicKeyBytes), privateKey: pair.privateKey } }
+export async function exportSigningIdentity(identity: SigningIdentity): Promise<{ publicKey: string; privateKey: string }> { return { publicKey: identity.publicKey, privateKey: bytesToHex(await exportSigningPrivateKey(identity.privateKey)) } }
+export async function importSigningIdentity(value: { readonly publicKey: string; readonly privateKey: string }): Promise<SigningIdentity> {
+  check(isSigningPublicKeyHex(value.publicKey), 'AUTHORITY_HEX_INVALID')
+  hex(value.privateKey)
+  const privateKey = await importSigningPrivateKey(hexToBytes(value.privateKey))
+  if (bytesToHex(signingPublicKey(privateKey)) !== value.publicKey) {
+    destroySigningPrivateKey(privateKey)
+    throw Object.assign(new Error('AUTHORITY_SIGNER_MISMATCH'), { code: 'AUTHORITY_SIGNER_MISMATCH' })
+  }
+  return { publicKey: value.publicKey, privateKey }
+}

@@ -1,12 +1,14 @@
 import { utf8 } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST, type LogGenesis } from '@chronolog/protocol'
+import { DEFAULT_RUNTIME_MANIFEST, isSigningPublicKeyHex, type LogGenesis } from '@chronolog/protocol'
 import { casRef, type ContentAddressedStore } from '@chronolog/records'
 
 /** Fixed, deliberately small replay profile shared by QuickJS and the ZK guest. */
-export const DEVICE_REGISTRY_PROFILE = 'chronolog-device-registry/v1'
+export const DEVICE_REGISTRY_PROFILE = 'chronolog-device-registry/v2'
 export const DEVICE_REGISTRY_SOURCE = `
 const HEX = /^[0-9a-f]{64}$/;
 const hex = v => typeof v === 'string' && HEX.test(v);
+const signingKey = v => typeof v === 'string' && /^[0-9a-f]{3904}$/.test(v);
+const wrapKey = v => typeof v === 'string' && /^[0-9a-f]{2432}$/.test(v);
 const caps = ['writer', 'administrator', 'publisher', 'member', 'reader'];
 export const governance = {
   reduce() { return { ok: false, code: 'immutable_governance' }; },
@@ -21,10 +23,10 @@ export const devices = {
     if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'administrator_required' };
     const p = tx.payload;
     if (!p || typeof p !== 'object' || Array.isArray(p) ||
-        !hex(p.target) || !hex(p.publicKey) ||
+        !hex(p.target) || !signingKey(p.publicKey) ||
         (p.action !== 'add' && p.action !== 'remove') ||
         Object.keys(p).length !== (p.action === 'add' ? 4 : 3) ||
-        (p.action === 'add' && !hex(p.wrapKey))) return { ok: false, code: 'invalid_device' };
+        (p.action === 'add' && !wrapKey(p.wrapKey))) return { ok: false, code: 'invalid_device' };
     const key = p.target + ':' + p.publicKey;
     const next = { ...s };
     if (!(key in next) && Object.keys(next).length >= 64) return { ok: false, code: 'registry_full' };
@@ -36,8 +38,8 @@ export const devices = {
     return { ok: true, state: next };
   },
   query(s, q) {
-    return !!q && q.kind === 'device' && hex(q.target) && hex(q.publicKey) &&
-      hex(q.wrapKey) && s[q.target + ':' + q.publicKey] === q.wrapKey;
+    return !!q && q.kind === 'device' && hex(q.target) && signingKey(q.publicKey) &&
+      wrapKey(q.wrapKey) && s[q.target + ':' + q.publicKey] === q.wrapKey;
   }
 };
 `
@@ -48,7 +50,7 @@ export async function createDeviceRegistryGenesis(input: {
   readonly administrator: string
   readonly salt: Uint8Array
 }): Promise<LogGenesis> {
-  if (!/^[0-9a-f]{64}$/.test(input.administrator) || input.salt.length !== 16) throw new Error('DEVICE_REGISTRY_GENESIS_INVALID')
+  if (!isSigningPublicKeyHex(input.administrator) || input.salt.length !== 16) throw new Error('DEVICE_REGISTRY_GENESIS_INVALID')
   const moduleRef = casRef(await input.cas.put(utf8(DEVICE_REGISTRY_SOURCE), [], 'public'))
   return {
     version: 1, privateLog: false, salt: input.salt.slice(),
@@ -56,10 +58,10 @@ export async function createDeviceRegistryGenesis(input: {
     initialTopics: {
       $reducers: {
         runtime: { ...DEFAULT_RUNTIME_MANIFEST },
-        imports: { 'chronolog/device-registry/v1': moduleRef },
+        imports: { 'chronolog/device-registry/v2': moduleRef },
         topics: {
-          $admission: { module: 'chronolog/device-registry/v1', export: 'governance' },
-          devices: { module: 'chronolog/device-registry/v1', export: 'devices' },
+          $admission: { module: 'chronolog/device-registry/v2', export: 'governance' },
+          devices: { module: 'chronolog/device-registry/v2', export: 'devices' },
         },
       },
       $admission: { administrator: input.administrator },

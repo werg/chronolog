@@ -17,10 +17,15 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
 import { build } from 'esbuild'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
+const { values } = parseArgs({ options: {
+  'chromium-executable': { type: 'string' },
+  'require-browser': { type: 'boolean', default: false },
+} })
 
 const PROBE_FN = `
 import { utf8 } from '@chronolog/canonical';
@@ -82,9 +87,17 @@ async function runChromium() {
   try {
     playwright = await import('@playwright/test')
   } catch {
-    const store = join(root, 'node_modules/.pnpm')
-    const dirName = existsSync(store) ? readdirSync(store).filter(d => /^playwright@\d/u.test(d)).sort().at(-1) : undefined
-    if (dirName !== undefined) playwright = await import(join(store, dirName, 'node_modules/playwright/index.mjs'))
+    try {
+      const loaded = await import(req.resolve('playwright', { paths: [root] }))
+      playwright = loaded.chromium ? loaded : loaded.default
+    } catch {
+      const store = join(root, 'node_modules/.pnpm')
+      const dirName = existsSync(store) ? readdirSync(store).filter(d => /^playwright@\d/u.test(d)).sort().at(-1) : undefined
+      if (dirName !== undefined) {
+        const loaded = await import(join(store, dirName, 'node_modules/playwright/index.mjs'))
+        playwright = loaded.chromium ? loaded : loaded.default
+      }
+    }
   }
   playwright = playwright?.chromium === undefined ? playwright?.default ?? null : playwright
   if (playwright === null) return { skipped: 'playwright not installed' }
@@ -124,7 +137,8 @@ globalThis.__verifyResult = runVerifyProbe(mod).then(r => JSON.stringify(r), e =
 
   let browser
   try {
-    browser = await playwright.chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined })
+    const executable = values['chromium-executable'] || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+    browser = await playwright.chromium.launch(executable ? { executablePath: resolve(executable) } : {})
   } catch (e) {
     return { skipped: String(e).split('\n')[0] }
   }
@@ -157,7 +171,7 @@ if (JSON.stringify(nodeA) !== JSON.stringify(nodeB)) {
 
 const chromium = await runChromium()
 if (chromium && typeof chromium === 'object' && 'skipped' in chromium) {
-  if (process.argv.includes('--require-browser')) throw new Error(`Chromium verification is required: ${chromium.skipped}`)
+  if (values['require-browser']) throw new Error(`Chromium verification is required: ${chromium.skipped}`)
   console.log('Cross-process Node verification determinism OK (Chromium skipped:', chromium.skipped, '):', nodeA)
 } else if (JSON.stringify(nodeA) !== JSON.stringify(chromium)) {
   console.error('Node vs Chromium determinism mismatch:', { node: nodeA, chromium })

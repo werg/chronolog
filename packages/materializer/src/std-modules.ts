@@ -1,7 +1,7 @@
 import { STD_DEVICE_GRANTS_SOURCE } from './std/device-grants.js'
 import { STD_EXPORTS_SOURCE } from './std/exports.js'
 import { utf8 } from '@chronolog/canonical'
-import type { JsonValue } from '@chronolog/protocol'
+import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, type JsonValue } from '@chronolog/protocol'
 import {
   computeCasHash,
   putPackageDag,
@@ -60,13 +60,14 @@ export {
 }
 
 export const STD_PUBLICATIONS_SOURCE = `
-import { verifyEd25519, canonicalJson } from 'chronolog:crypto';
+import { verifyMLDSA65, canonicalJson } from 'chronolog:crypto';
 import { get as casGet } from 'chronolog:cas';
 const HEX32 = /^[0-9a-f]{64}$/;
-const HEX64 = /^[0-9a-f]{128}$/;
+const SIGNER_KEY = /^[0-9a-f]{${MLDSA65_PUBLIC_KEY_BYTES * 2}}$/;
+const SIGNATURE = /^[0-9a-f]{${MLDSA65_SIGNATURE_BYTES * 2}}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const BRANCH_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
-const ROUTE_TARGET = /^(?:account:[A-Za-z0-9_.:-]{1,128}|pk:[0-9a-f]{64}|invite:[0-9a-f]{32}|link:[A-Za-z0-9_.:-]{1,128})$/;
+const ROUTE_TARGET = /^(?:account:[A-Za-z0-9_.:-]{1,128}|pk:[0-9a-f]{${MLDSA65_PUBLIC_KEY_BYTES * 2}}|invite:[0-9a-f]{32}|link:[A-Za-z0-9_.:-]{1,128})$/;
 const SCOPE_NAME = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const OPAQUE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 // An org group a host attests (e.g. \`github-team:acme/infra\`, \`google-domain:acme.com\`); lowercase.
@@ -106,8 +107,8 @@ function checkProvenance(input, tx, builders) {
       typeof p.runtime !== 'string' || Object.keys(p).some(k => !['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'context'].includes(k))) {
     return { ok: false, code: 'publication_claim_mismatch' };
   }
-  if (typeof c.signer !== 'string' || !HEX32.test(c.signer) || typeof c.signature !== 'string' || !HEX64.test(c.signature) ||
-      !verifyEd25519(c.signer, 'chronolog/attestation/v1:' + canonicalJson(p), c.signature)) {
+  if (typeof c.signer !== 'string' || !SIGNER_KEY.test(c.signer) || typeof c.signature !== 'string' || !SIGNATURE.test(c.signature) ||
+      !verifyMLDSA65(c.signer, 'chronolog/attestation/v1:' + canonicalJson(p), c.signature)) {
     return { ok: false, code: 'publication_claim_signature' };
   }
   const listed = Array.isArray(builders.builders) ? builders.builders : [];
@@ -149,7 +150,7 @@ function cleanBranchPolicy(raw) {
       owner.accountId = raw.owner.accountId;
     }
     if (raw.owner.publicKey !== undefined) {
-      if (typeof raw.owner.publicKey !== 'string' || !HEX32.test(raw.owner.publicKey)) return null;
+      if (typeof raw.owner.publicKey !== 'string' || !SIGNER_KEY.test(raw.owner.publicKey)) return null;
       owner.publicKey = raw.owner.publicKey;
     }
     if (Object.keys(owner).length > 0) out.owner = owner;
@@ -165,7 +166,7 @@ function cleanBranchPolicy(raw) {
   const wIn = raw.write && typeof raw.write === 'object' && !Array.isArray(raw.write) ? raw.write : defaultBranchPolicy(kind).write;
   if (!['admins', 'publishers', 'restricted'].includes(wIn.mode)) return null;
   const write = { mode: wIn.mode };
-  const wKeys = cleanStringList(wIn.keys, HEX32, 64);
+  const wKeys = cleanStringList(wIn.keys, SIGNER_KEY, 64);
   if (wKeys === null) return null;
   if (wKeys && wKeys.length) write.keys = wKeys;
   const wScopes = cleanStringList(wIn.scopes, SCOPE_NAME, 32);
@@ -177,7 +178,7 @@ function cleanBranchPolicy(raw) {
   const rIn = raw.read && typeof raw.read === 'object' && !Array.isArray(raw.read) ? raw.read : defaultBranchPolicy(kind).read;
   if (!['all', 'members', 'restricted'].includes(rIn.mode)) return null;
   const read = { mode: rIn.mode };
-  const rKeys = cleanStringList(rIn.keys, HEX32, 128);
+  const rKeys = cleanStringList(rIn.keys, SIGNER_KEY, 128);
   if (rKeys === null) return null;
   if (rKeys && rKeys.length) read.keys = rKeys;
   const rAccounts = cleanStringList(rIn.accounts, OPAQUE_ID, 128);

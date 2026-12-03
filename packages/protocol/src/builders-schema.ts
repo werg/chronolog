@@ -1,6 +1,6 @@
 import type { JsonValue } from './v2.js'
 
-const HEX32_RE = /^[0-9a-f]{64}$/u
+const SIGNING_KEY_HEX = /^[0-9a-f]{3904}$/u
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
 export type ChallengeStatus = 'open' | 'claim-upheld' | 'claim-refuted' | 'both-refuted' | 'faulted'
@@ -27,9 +27,9 @@ export interface NormalizedChallenge {
 }
 
 export interface TopicUpgradePolicy {
-  /** Authorized release-authority / builder public keys (64-hex). Defaults to `$builders.builders`. */
+  /** Authorized release-authority / builder ML-DSA-65 public keys (3904-hex). Defaults to `$builders.builders`. */
   readonly authorities?: readonly string[]
-  /** Authorized auditor public keys (64-hex). Defaults to `$builders.auditors`. */
+  /** Authorized auditor ML-DSA-65 public keys (3904-hex). Defaults to `$builders.auditors`. */
   readonly auditors?: readonly string[]
   /** Minimum distinct valid build attestations required. Defaults to `$builders.threshold`. */
   readonly threshold?: number
@@ -66,14 +66,14 @@ export interface NormalizedBuildersState {
 
 function cleanHexList(raw: JsonValue | undefined): readonly string[] {
   if (!Array.isArray(raw)) return []
-  return [...new Set((raw as readonly JsonValue[]).filter((x): x is string => typeof x === 'string' && HEX32_RE.test(x)))].sort()
+  return [...new Set((raw as readonly JsonValue[]).filter((x): x is string => typeof x === 'string' && SIGNING_KEY_HEX.test(x)))].sort()
 }
 
 function cleanVotes(raw: JsonValue | undefined): Readonly<Record<string, string>> {
   if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) return {}
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(raw as Readonly<Record<string, JsonValue>>)) {
-    if (HEX32_RE.test(k) && typeof v === 'string' && CAS_REF_RE.test(v)) out[k] = v
+    if (SIGNING_KEY_HEX.test(k) && typeof v === 'string' && CAS_REF_RE.test(v)) out[k] = v
   }
   return out
 }
@@ -92,7 +92,7 @@ export function normalizeBuildersState(raw: JsonValue | undefined): NormalizedBu
   const distrusted: Record<string, true> = {}
   if (obj.distrusted && typeof obj.distrusted === 'object' && !Array.isArray(obj.distrusted)) {
     for (const k of Object.keys(obj.distrusted)) {
-      if (HEX32_RE.test(k)) distrusted[k] = true
+      if (SIGNING_KEY_HEX.test(k)) distrusted[k] = true
     }
   }
   const faults: Record<string, readonly string[]> = {}

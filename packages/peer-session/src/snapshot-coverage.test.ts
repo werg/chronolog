@@ -8,7 +8,7 @@ import { MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/recor
 import { computeIncludedSetDigest, createSigningIdentity, encodeRecord, hasCheckpointCoverage } from '@chronolog/authority'
 import { readCoverageIds } from '@chronolog/materializer'
 import { hexToBytes } from '@chronolog/canonical'
-import { encodeSignedOperation, genesisLogId, signOperationCore } from '@chronolog/protocol'
+import { encodeSignedOperation, genesisLogId, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, signOperationCore } from '@chronolog/protocol'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
@@ -52,10 +52,10 @@ describe('adopted frontier coverage and state base', () => {
     expect(ids).toEqual([...session.admission.status().includedOpIds].sort())
     expect(evidence.payload.includedSetDigest).toBe(computeIncludedSetDigest(ids))
     expect(encodeRecord(ids.map(opId => ({ opId, author: identity.publicKey, authorTimestampMs: 1n }))).byteLength).toBeGreaterThan(256 * 1024)
-    expect(encodeRecord(evidence).byteLength).toBeLessThan(2048)
+    expect(encodeRecord(evidence).byteLength).toBeLessThan(2048 + 2 * (MLDSA65_PUBLIC_KEY_BYTES + MLDSA65_SIGNATURE_BYTES))
     expect((await session.cas.get(parseCasRef(evidence.payload.coverageRef), 'public'))?.links.length).toBeGreaterThan(1)
     expect(snapshot.topics.counter).toBe(count)
-  }, 90_000)
+  }, 180_000)
 
   it('survive a reopen; covered ops count as held for sync', async () => {
     const identity = await createSigningIdentity()

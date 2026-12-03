@@ -16,7 +16,7 @@ const closes: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close().catch(() => undefined) })
 
 const device = (): Promise<ApplicationDevice> => openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-const seed = (d: ApplicationDevice) => ({ publicKey: d.identity.publicKey, wrapKey: d.wrapKey.publicKey, pqWrapKey: d.pqWrapKey!.publicKey })
+const seed = (d: ApplicationDevice) => ({ publicKey: d.identity.publicKey, wrapKey: d.wrapKey.publicKey, })
 
 async function bootFixture() {
   const [admin, writer] = await Promise.all([device(), device()])

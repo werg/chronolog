@@ -4,7 +4,7 @@ import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { operationIdDigest, type OperationCore } from '@chronolog/protocol'
 import { inProcessReducerHost, TopicKernel, type KernelOperationInput, type ReducerHost } from '@chronolog/materializer'
-import { createLogGenesis } from '@chronolog/peer-session'
+import { createLogGenesis, createSigningIdentity } from '@chronolog/peer-session'
 import { deferred } from '../../peer-session/src/content-test-fixture.js'
 
 const MODULE = `import { put, get } from 'chronolog:cas';
@@ -16,6 +16,7 @@ export default {
 };`
 
 it('query and multi-topic describe keep one collected-safe revision while consensus replay advances independently', async () => {
+  const author = (await createSigningIdentity()).publicKey
   await fc.assert(fc.asyncProperty(fc.record({
     values: fc.uniqueArray(fc.integer({ min: 1, max: 1_000_000 }), { minLength: 4, maxLength: 8 }),
     queryFirst: fc.boolean(),
@@ -51,7 +52,6 @@ it('query and multi-topic describe keep one collected-safe revision while consen
       },
     }
     const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
-    const author = '12'.repeat(32)
     const created = await createLogGenesis({
       creator: { publicKey: author }, privateLog: false,
       imports: { 'app/read': MODULE },

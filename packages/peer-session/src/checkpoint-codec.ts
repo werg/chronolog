@@ -1,4 +1,5 @@
 import type { CheckpointMetadata, CheckpointOutboxRecord } from './checkpoint.js'
+import { isSigningPublicKeyHex } from '@chronolog/protocol'
 const PBKDF2_ITERATIONS = 600_000
 const encoder = new TextEncoder()
 function fail(code: string, message: string): Error { return Object.assign(new Error(message), { code }) }
@@ -27,7 +28,8 @@ export async function deriveAesKey(secret: Uint8Array | string, salt: Uint8Array
 
 export function validateMetadata(metadata: CheckpointMetadata, outbox: readonly CheckpointOutboxRecord[]): void {
   if (typeof metadata.createdAt !== 'string' || !Number.isFinite(Date.parse(metadata.createdAt)) ||
-      [metadata.applicationId, metadata.deviceId].some(id => id !== null && (typeof id !== 'string' || !/^[a-f0-9]{64}$/u.test(id))) ||
+      metadata.applicationId !== null && (typeof metadata.applicationId !== 'string' || !/^[a-f0-9]{64}$/u.test(metadata.applicationId)) ||
+      metadata.deviceId !== null && !isSigningPublicKeyHex(metadata.deviceId) ||
       typeof metadata.manifestSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(metadata.manifestSha256) || outbox.length > 1024) throw fail('CHECKPOINT_CORRUPT', 'Invalid checkpoint metadata.')
   const seen = new Set<string>()
   for (const entry of outbox) {

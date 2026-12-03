@@ -3,7 +3,7 @@ import { canonicalJson, type JsonValue } from './v2.js'
 const SPEC_SEAL_KINDS = new Set(['prop-suite', 'tla-check', 'tla-prove', 'lean-cert', 'external-audit'])
 const SPEC_CAS_OR_SALTED_RE = /^(?:cas|salted):sha256-[0-9a-f]{64}$/u
 const SPEC_CAS_ONLY_RE = /^cas:sha256-[0-9a-f]{64}$/u
-const SPEC_HEX32_RE = /^[0-9a-f]{64}$/u
+const SIGNING_KEY_HEX = /^[0-9a-f]{3904}$/u
 
 export type SpecSealKind = 'prop-suite' | 'tla-check' | 'tla-prove' | 'lean-cert' | 'external-audit'
 
@@ -42,7 +42,7 @@ export function normalizeSpecSeal(raw: JsonValue | undefined): NormalizedSpecSea
   const onRefuted: 'advisory' | 'freeze' = obj.onRefuted === 'freeze' ? 'freeze' : 'advisory'
   const requireVerifiable = obj.requireVerifiable === true
   const verifierKeys = Array.isArray(obj.verifierKeys)
-    ? [...new Set((obj.verifierKeys as readonly JsonValue[]).filter((k): k is string => typeof k === 'string' && SPEC_HEX32_RE.test(k)))].sort()
+    ? [...new Set((obj.verifierKeys as readonly JsonValue[]).filter((k): k is string => typeof k === 'string' && SIGNING_KEY_HEX.test(k)))].sort()
     : undefined
   const threshold = typeof obj.threshold === 'number' && Number.isSafeInteger(obj.threshold) && obj.threshold >= 1 ? obj.threshold : undefined
   const scope = obj.scope !== null && obj.scope !== undefined && typeof obj.scope === 'object' && !Array.isArray(obj.scope)

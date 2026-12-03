@@ -5,7 +5,7 @@ Chronolog has one model for every derived value: reducer packages built from sou
 ## The model in brief
 
 1. **Derivation.** A `chronolog-drv/v2` node names a pinned `fn`, pinned inputs (private ones salted), params and limits. `profile` says how to re-run it: `quickjs-inline`, `wasi-cas-v1` (including the pinned esbuild-wasm packer), `chronolog-replay-v1` (snapshots and checkpoints), or `external` (not re-runnable, so `verifiable: false`).
-2. **Claim.** A signer vouches `{ kind, drvRef, outputRef, runtime, steps? }` with an Ed25519 signature. Sealed snapshots carry their sealer's claim in the bundle header.
+2. **Claim.** A signer vouches `{ kind, drvRef, outputRef, runtime, steps? }` with an ML-DSA-65 signature. Sealed snapshots carry their sealer's claim in the bundle header.
 3. **Use.** Clients choose `trust`, `sample` or `full`. A trust client uses authorized claims and state without history, with no recomputation on the fast path. A cautious client re-derives, and its own output wins.
 4. **Replay derivations step from state.** They step from a previous computation (`base`) or from an accepted state without history (`state`), replaying only later ops. Coverage has one format: a history v3 root or a `chronolog-coverage/v1` blob.
 5. **Challenge.** Anyone who re-derives a different output can dispute the claim in `$builders` in one of two ways:

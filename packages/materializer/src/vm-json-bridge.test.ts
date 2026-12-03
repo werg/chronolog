@@ -5,7 +5,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { jsonDigest, jsonShape } from './json-tree.js'
 import { QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
 
-const TX = { opId: '0'.repeat(64), author: '1'.repeat(64), authorTimestampMs: 5, operationId: 'op' }
+const TX = { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 5, operationId: 'op' }
 
 /** A roster-like state: a large keyed map of small records plus a few scalars and arrays. */
 function bigState(n: number): JsonValue {

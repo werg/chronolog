@@ -11,10 +11,10 @@ for await (const msg of signals.subscribe({ topics: ['typing'], mode: 'latest', 
 
 ## Key properties
 
-- Every message carries `scope`, `authorId`, `sessionId`, `sequence`, `topic`, `payload`, `issuedAtMs`, and `expiresAtMs`, signed with Ed25519 (`chronolog/signal/v1`, or `chronolog/signal/v2` with stream context) and checked with the same strict `verifyEd25519Sync` that verifies operations.
+- Every message carries `scope`, `authorId`, `sessionId`, `sequence`, `topic`, `payload`, `issuedAtMs`, and `expiresAtMs`, signed with ML-DSA-65 (`chronolog/signal/v1`, or `chronolog/signal/v2` with stream context) and checked with the same strict `verifyMLDSA65Sync` that verifies operations.
 - Payloads are bounded canonical JSON (max 16 KiB frame, 32 depth, 4,096 nodes).
 - `mode: 'all'` delivers bounded FIFO; `mode: 'latest'` coalesces to the highest sequence per `(author, session, topic, stream)`. Overflow fails with `SIGNAL_SUBSCRIPTION_OVERFLOW`.
-- Busy routes return `false` immediately; if all routes refuse, `send()` rejects with `SIGNAL_BACKPRESSURE` without queuing retries.
+- Busy routes return `false` immediately. When route dispatch is required, all routes refusing makes `send()` reject with `SIGNAL_BACKPRESSURE` without queuing retries.
 - Replay caches and pending budgets are strictly bounded. Unauthorized, duplicate, or expired valid frames return `null` without tearing down the route.
 
 ## Standalone usage
@@ -57,6 +57,19 @@ A successful `send()` confirms only the configured local/route dispatch.
 it never establishes remote receipt or processing. Work that must survive an
 absent receiver belongs in durable application commands/events.
 
+Pass `{ awaitDispatch: true }` when the caller must wait for at least one live
+route's `trySend()` to accept the frame, including before publishing the next
+presence state or closing a session. Local subscribers still receive the value
+immediately; the returned promise waits for the route handoff. This does not
+acknowledge receipt, verification or processing by a remote peer, or delivery to
+every route. A slow peer cannot delay a successful handoff through another route.
+With no route the promise rejects with `SIGNAL_ROUTE_UNAVAILABLE`; if every route
+refuses it rejects with `SIGNAL_BACKPRESSURE`. The existing deadline and caller
+cancellation still apply. A rejected send may already have reached local
+subscribers, so its replay protection remains retained and local delivery is not
+rolled back. Omitting the option or passing `false` preserves local-first promise
+completion. There is no automatic resend or durable delivery guarantee.
+
 ## Worker presence
 
 A presence signal is an expiring statement by its authenticated signer, not proof
@@ -69,7 +82,8 @@ session and other workers remain connected.
 Filter availability by verified `authorId` plus the intended consumer and handled
 topic; never let a payload's `author` replace authenticated origin. Bind timers,
 subscriptions and sends to the worker's cancellation scope. Send a stopped state
-on graceful shutdown when possible, and expire stale observations after a crash.
+on graceful shutdown when possible, awaiting `{ awaitDispatch: true }` before
+closing the route, and expire stale observations after a crash.
 Use receipt and answer commands for durable handling evidence; periodic durable
 heartbeats are unnecessary for an idle presence indicator. Neither a delivered
 signal nor an open peer route wakes an ended model conversation.

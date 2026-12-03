@@ -134,7 +134,7 @@ describe('Verification Islands 1 & 2 — vm-json-bridge & sqlite-cas/RLS', () =>
             payload,
             tx: {
               opId: '1'.repeat(64),
-              author: '2'.repeat(64),
+              author: '2'.repeat(3904),
               authorTimestampMs: 1_000,
               operationId: 'op-bridge',
               visibility: 'public',
@@ -169,7 +169,7 @@ describe('Verification Islands 1 & 2 — vm-json-bridge & sqlite-cas/RLS', () =>
       dbRoot: null,
       cas,
       partition: 'public',
-      actor: 'a'.repeat(64),
+      actor: 'a'.repeat(3904),
       opId: 'b'.repeat(64),
       opTimeMs: 1_700_000_000_000n,
       readOnly: false,
@@ -262,7 +262,7 @@ describe('Verification Islands 1 & 2 — vm-json-bridge & sqlite-cas/RLS', () =>
     // Create initial schema once
     let root: string | null = null
     {
-      const db = driver.openDb({ dbRoot: null, cas, partition: 'public', actor: 'a'.repeat(64), opId: '0'.repeat(64), opTimeMs: 1000n, readOnly: false, onMissingCas })
+      const db = driver.openDb({ dbRoot: null, cas, partition: 'public', actor: 'a'.repeat(3904), opId: '0'.repeat(64), opTimeMs: 1000n, readOnly: false, onMissingCas })
       db.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL)', [], { mode: 'admin', ddl: { createTable: true } })
       root = db.commit()
       db.close()
@@ -279,7 +279,7 @@ describe('Verification Islands 1 & 2 — vm-json-bridge & sqlite-cas/RLS', () =>
             dbRoot: curRoot,
             cas,
             partition: 'public',
-            actor: 'a'.repeat(64),
+            actor: 'a'.repeat(3904),
             opId: step.toString(16).padStart(64, '0'),
             opTimeMs: BigInt(1000 + step),
             readOnly: false,
@@ -303,7 +303,7 @@ describe('Verification Islands 1 & 2 — vm-json-bridge & sqlite-cas/RLS', () =>
           dbRoot: curRoot,
           cas,
           partition: 'public',
-          actor: 'a'.repeat(64),
+          actor: 'a'.repeat(3904),
           opId: 'f'.repeat(64),
           opTimeMs: 9999n,
           readOnly: true,

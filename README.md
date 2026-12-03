@@ -17,7 +17,7 @@ Chronolog is a **local-first, freely programmable deterministic CRDT runtime** f
 
 ## 1. A Flat, Timestamp-Ordered Operation Set
 
-A log is an **unordered set** of standalone, Ed25519-signed operations. A root log's identity is its genesis hash; a branch extends that identity with a Merkle chain of signed branch origins. Every operation signs its target `logId`, and state-defined admission decides whether a destination also accepts selected source logs. Ordinary operations carry no causal parent links.
+A log is an **unordered set** of standalone, ML-DSA-65-signed operations. A root log's identity is its genesis hash; a branch extends that identity with a Merkle chain of signed branch origins. Every operation signs its target `logId`, and state-defined admission decides whether a destination also accepts selected source logs. Ordinary operations carry no causal parent links.
 
 Every replica derives the same total order by sorting the operations it has seen:
 
@@ -49,14 +49,14 @@ Kernel : (State, Operation) -> State
 | `chronolog-enc-blob/v1` | Encrypted chunked blob | Chunks encrypted under a key-group epoch key in `private` CAS, pulled lazily over P2P. |
 | `chronolog-keytree-dag/v1` | TreeKEM key tree | Structural-sharing ratchet tree for O(log N) group rotation, with subtree and leaf-directory nodes. |
 | `chronolog-drv/v2` | Derivation | Pure `CAS -> CAS` spec: pinned `fn`, `inputs[]` (private ones salted per key-group epoch), canonical `params`, memory and fuel `limits`, `verifiable`; `quickjs-inline`, `wasi-cas-v1`, `chronolog-replay-v1` or `external` profile. |
-| `chronolog-attestation/v1` | Signed claim | Ed25519 claim binding `drvRef -> outputRef` (`kind`: `build`, `publication`, `state`, `control`, `checkpoint`) or an `audit` verdict on an output. |
+| `chronolog-attestation/v1` | Signed claim | ML-DSA-65 claim binding `drvRef -> outputRef` (`kind`: `build`, `publication`, `state`, `control`, `checkpoint`) or an `audit` verdict on an output. |
 
 ### 3. Self-Describing Kernel, Scoped Packages & Pure WASM
 
 State is a map of named **topics**. The control topic `$reducers` maps specifiers to hash-pinned ES modules or `chronolog-pkg/v1` packages and binds each topic to its reducer and, on private logs, to its key group.
 
 - **Scoped resolution and attenuation:** QuickJS-NG resolves `pkg:<pkgHash>/<path>`, relative imports and per-package `dependencies` (two packages can depend on incompatible versions of a library). Each package receives only the builtins in its `builtins` allowlist (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`).
-- **Reducer context:** reducers see deep-frozen inputs and a `ctx` with `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can('writer' | 'scope:x'[, actor])`, `ctx.reject()`, `ctx.mount()` and `ctx.mountQuery()`. `Date`, `Math.random` and `Intl` are removed. `chronolog:crypto` is `crypto@2`: SHA-256, HMAC-SHA256, Ed25519 and P-256 (`verifyP256(pub, msg, sig, 'der' | 'compact')`; the format is required).
+- **Reducer context:** reducers see deep-frozen inputs and a `ctx` with `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can('writer' | 'scope:x'[, actor])`, `ctx.reject()`, `ctx.mount()` and `ctx.mountQuery()`. `Date`, `Math.random` and `Intl` are removed. `chronolog:crypto` is `crypto@3`: SHA-256, HMAC-SHA256, ML-DSA-65 and P-256 (`verifyP256(pub, msg, sig, 'der' | 'compact')`; the format is required).
 - **One deterministic fuel budget:** `GenesisLimits.maxFuel` is required and part of the signed genesis (genesis builders fill in a default). One `FuelMeter` per call covers QuickJS, nested `ctx.query()` calls, host bridges (charged per byte), metered WASM and SQLite (VDBE steps and page reads). QuickJS also has a deterministic stack limit. The outcome is `vm:fuel_exhausted` or `vm:stack_exhausted` at the same point on every replica. A wall-clock watchdog applies only to local reads (`local: true`), never to consensus calls, which run in a fresh runtime. A missing CAS node raises an uncatchable `MissingDependencyError` until it is fetched.
 - **Instrumented pure WASM:** every module is rewritten once per hash with injected fuel metering, a call-depth cap of 1024, NaN canonicalization and a required memory maximum. SIMD, threads and other non-deterministic features are rejected (`vm:module_rejected`). Modules run from JS through `chronolog:wasm` (`invoke`, `invokeJson`) or as standalone `chronolog-wasm/v1` topic reducers without entering QuickJS.
 - **Evolving or frozen rules:** binding `$reducers` to `adminOnlyReducers` or `attestedReducers` lets schemas and logic change at exact points in history, and unwinds cleanly on suffix replay. Leaving `$reducers` unbound (`frozenReducers: true`) freezes the rules permanently. Sealing any reducer in `$seals` freezes the whole import map; unsealed topics are then upgraded with direct `cas:` references in `$reducers.topics`.
@@ -150,10 +150,12 @@ Every symmetric key a log distributes belongs to a **key group**: `$keys.groups[
 
 ### Cryptography
 
-- **Lockboxes:** real RFC 9180 HPKE with either classical X25519 (`hpke-x25519-aes256gcm`) or hybrid post-quantum X-Wing, ML-KEM-768 + X25519 (`hpke-xwing-aes256gcm`). Devices hold Ed25519 signing, X25519 `wrapKey` and X-Wing `pqWrapKey` identities. Every lockbox names its suite, and boxes below the group's `minSuite` are rejected.
+See [Post-quantum cryptography](docs/POST_QUANTUM_CRYPTOGRAPHY.md) for the threat assessment, fixed schemes, verification, and deployment work.
+
+- **Lockboxes:** RFC 9180 HPKE with mandatory X-Wing, ML-KEM-768 + X25519 (`hpke-xwing-aes256gcm`). Devices hold one ML-DSA-65 signing identity and one X-Wing `wrapKey`; every flat/tree lockbox and live secure channel uses that post-quantum construction.
 - **Envelopes:** one AEAD suite, `hkdf-aes-256-gcm`: a per-operation AES-256-GCM key derived with HKDF-SHA256 from the epoch key and a 192-bit salt (the 24-byte nonce). The envelope's `group` is bound into the AAD (`chronolog/envelope-aad/v2`).
 - **Padded anonymous envelopes:** `paddingBucketBytes` pads payloads to power-of-two buckets; `hideEnvelopeAuthor` replaces the author with `ANONYMOUS_AUTHOR` and adds a `mailboxTag` that a blind host verifies against the epoch's published `mailboxVerifyKey`.
-- **Signatures:** one strict Ed25519 verifier (`verifyEd25519Sync`) everywhere, including signals and reducers.
+- **Signatures:** one strict ML-DSA-65 verifier (`verifyMLDSA65Sync`) everywhere, including signals and reducers.
 - **Reconnect rewrapping:** an offline peer re-encrypts its original signed bytes under the newest epoch, keeping `opId`, `authorTimestampMs` and the signature.
 
 ### Blind hosting
@@ -216,7 +218,6 @@ const created = await createLogGenesis({
   creator: {
     publicKey: device.identity.publicKey,
     wrapKey: device.wrapKey.publicKey,
-    pqWrapKey: device.pqWrapKey?.publicKey,
     reader: true,
     writer: true,
     administrator: true,
@@ -292,6 +293,12 @@ const link = connectHttpSync(session, { baseUrl: 'https://host.example/_sync', m
 const { control } = await link.synchronize()   // { converged, pushed, pulled, rejected?, casRejected? }
 ```
 
+Requests page complete CBOR messages to 8 MiB by default, including facts, CAS nodes, ids and
+ranges. The handler pages replies to the existing 16 MiB decoder limit and explicitly continues
+unanswered CAS requests. Set the client's `maxRequestBytes` to a host's lower request limit when
+needed; the handler's `maxResponseBytes` can lower its reply budget. An individual item that cannot
+fit fails explicitly. Facts left by `maxRounds` remain pending for a subsequent synchronization.
+
 ### 4. Packing TypeScript/npm Reducers with `@chronolog/pack`
 
 ```ts
@@ -316,7 +323,7 @@ Signed Operations (flat set ordered by authorTimestampMs, author, opId)
         │        ├── chronolog/sql        (declarative SQL, preconditions, RLS)
         │        ├── chronolog:sqlite     (SQLite + FTS5 + sqlite-vec on 4 KiB Merkle CAS)
         │        ├── chronolog:wasm       (instrumented pure WASM modules)
-        │        ├── chronolog:crypto     (crypto@2: sha256, hmacSha256, verifyEd25519, verifyP256, canonicalJson)
+        │        ├── chronolog:crypto     (crypto@3: sha256, hmacSha256, verifyMLDSA65, verifyP256, canonicalJson)
         │        ├── chronolog:cas        (explicit-link content-addressed put/get)
         │        └── ctx.mountQuery()     (verified cross-log $mounts)
         └──► WasmSandbox (standalone runtime: 'wasm-pure')
@@ -340,7 +347,7 @@ Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependen
 | Package | Responsibility |
 | --- | --- |
 | [`@chronolog/canonical`](packages/canonical/README.md) | Canonical CBOR, domain-separated hashing, bytes and schema helpers. |
-| [`@chronolog/crypto`](packages/crypto/README.md) | Ed25519 and P-256 verification, HMAC, RFC 9180 HPKE with X25519 and hybrid X-Wing, Key-Tagged TreeKEM, the epoch AEAD suite, mailbox keys, Shamir sharing. |
+| [`@chronolog/crypto`](packages/crypto/README.md) | ML-DSA-65 and P-256 verification, HMAC, RFC 9180 HPKE with mandatory X-Wing, Key-Tagged TreeKEM, the epoch AEAD suite, mailbox keys, Shamir sharing. |
 | [`@chronolog/protocol`](packages/protocol/README.md) | Genesis, operation and encrypted-envelope formats, topic configuration, canonical order. |
 | [`@chronolog/records`](packages/records/README.md) | `BytesStore` implementations, the Merkle-DAG `ContentAddressedStore` and its codecs, framed peer channels. |
 | [`@chronolog/authority`](packages/authority/README.md) | Signed records, application input schemas, admission evidence, host attestations. |

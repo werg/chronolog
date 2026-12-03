@@ -3,7 +3,7 @@ import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, type C
 import { decodeOperationCore, encodeOperationCore, operationIdDigest, type OperationCore } from './v2.js'
 
 const encrypted: OperationCore = {
-  version: 1, logId: new Uint8Array(32).fill(1), author: new Uint8Array(32).fill(2),
+  version: 1, logId: new Uint8Array(32).fill(1), author: new Uint8Array(1952).fill(2),
   nonce: new Uint8Array(16).fill(3), authorTimestampMs: 1n, operationId: 'context',
   visibility: 'encrypted', encryptionContext: { group: 'default', epoch: 7 },
   updates: [{ topic: 'counter', input: { delta: 1 } }],

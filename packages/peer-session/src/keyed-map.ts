@@ -7,7 +7,7 @@
  */
 export type KeyedMap<T> = Readonly<Record<string, T | Readonly<Record<string, unknown>>>>
 
-const KEY = /^[0-9a-f]{64}$/
+const KEY = /^[0-9a-f]{3904}$/
 const BUCKET = /^[0-9a-f]{2}$/
 const DIGIT = /^[0-9a-f]$/
 

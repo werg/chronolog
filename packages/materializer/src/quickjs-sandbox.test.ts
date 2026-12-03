@@ -5,7 +5,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CRYPTO_BUILTIN_ID, OperationalTimeoutError, QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
 import { commitExecutionPartition, executionView } from './execution-state.js'
 
-const TX = { opId: '0'.repeat(64), author: '1'.repeat(64), authorTimestampMs: 5, operationId: 'op' }
+const TX = { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 5, operationId: 'op' }
 
 async function setup(source: string, sandbox = new QuickJsSandbox()): Promise<{ sandbox: QuickJsSandbox; input: (over?: Partial<ReducerInvocationInput>) => ReducerInvocationInput }> {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -187,7 +187,7 @@ describe('QuickJsSandbox ctx', () => {
     expect(await sandbox.invoke(input({ exportName: 'badMap' }))).toMatchObject({ ok: false, code: 'vm:invalid_output', detail: expect.stringContaining('$.state.items') })
   })
 
-  it('exposes deterministic hmacSha256 and verifyP256 on chronolog:crypto (crypto@2)', async () => {
+  it('exposes deterministic hmacSha256 and verifyP256 on chronolog:crypto (crypto@3)', async () => {
     const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
     const pubHex = bytesToHex(new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey)))
     const msg = 'passkey-assertion-v1'
@@ -229,36 +229,36 @@ describe('QuickJsSandbox ctx', () => {
 
 describe('QuickJsSandbox signature verification memo', () => {
   it('verifies a signature once across calls and invocations, with identical results and fuel', async () => {
-    const { signEd25519Sync, ed25519PublicKeyFromSeedSync } = await import('@chronolog/crypto')
+    const { signMLDSA65Sync, mldsa65PublicKeyFromSeedSync } = await import('@chronolog/crypto')
     const seed = new Uint8Array(32).fill(7)
-    const pub = bytesToHex(ed25519PublicKeyFromSeedSync(seed))
+    const pub = bytesToHex(mldsa65PublicKeyFromSeedSync(seed))
     const msg = `attestation-${Math.random()}`
-    const sig = bytesToHex(signEd25519Sync(seed, utf8(msg)))
+    const sig = bytesToHex(signMLDSA65Sync(seed, utf8(msg)))
     const { input } = await setup(`
-      import { verifyEd25519 } from 'chronolog:crypto';
+      import { verifyMLDSA65 } from 'chronolog:crypto';
       export default {
         reduce(_state, tx) {
           const { pub, msg, sig } = tx.payload;
-          return { ok: true, state: [verifyEd25519(pub, msg, sig), verifyEd25519(pub, msg, sig), verifyEd25519(pub, msg + '!', sig), verifyEd25519(pub, msg + '!', sig)] };
+          return { ok: true, state: [verifyMLDSA65(pub, msg, sig), verifyMLDSA65(pub, msg, sig), verifyMLDSA65(pub, msg + '!', sig), verifyMLDSA65(pub, msg + '!', sig)] };
         },
       };
     `)
     const call = input({ builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID }, payload: { pub, msg, sig } })
-    const run = (perfCounters()['ed25519.verify'] ?? 0)
+    const run = (perfCounters()['mldsa65.verify'] ?? 0)
     const first = await new QuickJsSandbox().invoke(call)
     expect(first).toMatchObject({ ok: true, value: { state: [true, true, false, false] } })
     // Two distinct (key, signature, message) triples were verified; every repeat was remembered.
-    expect((perfCounters()['ed25519.verify'] ?? 0) - run).toBe(2)
+    expect((perfCounters()['mldsa65.verify'] ?? 0) - run).toBe(2)
     const second = await new QuickJsSandbox().invoke(call)
     expect(second).toEqual(first)
-    expect((perfCounters()['ed25519.verify'] ?? 0) - run).toBe(2)
+    expect((perfCounters()['mldsa65.verify'] ?? 0) - run).toBe(2)
     // A result the platform pre-verified (async) is what the synchronous builtin then reads.
-    const { prewarmEd25519, clearEd25519Memo } = await import('@chronolog/protocol')
-    clearEd25519Memo()
-    await prewarmEd25519([{ publicKey: hexToBytes(pub), message: utf8(msg), signature: hexToBytes(sig) }])
-    const warmed = perfCounters()['ed25519.verify'] ?? 0
+    const { prewarmMLDSA65, clearMLDSA65Memo } = await import('@chronolog/protocol')
+    clearMLDSA65Memo()
+    await prewarmMLDSA65([{ publicKey: hexToBytes(pub), message: utf8(msg), signature: hexToBytes(sig) }])
+    const warmed = perfCounters()['mldsa65.verify'] ?? 0
     expect(await new QuickJsSandbox().invoke(call)).toEqual(first)
-    expect((perfCounters()['ed25519.verify'] ?? 0) - warmed).toBe(1)
+    expect((perfCounters()['mldsa65.verify'] ?? 0) - warmed).toBe(1)
   })
 })
 

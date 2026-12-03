@@ -24,7 +24,6 @@ async function open(created: CreatedLogGenesis, device: ApplicationDevice): Prom
   const session = await createApplicationSession({
     device: await openApplicationDevice({
       store: new MemoryBytesStore(), create: true, managedSigner: device.identity, managedWrapKey: device.wrapKey,
-      ...(device.pqWrapKey === undefined ? {} : { managedPqWrapKey: device.pqWrapKey }),
     }), genesis: created.genesisBytes, casNodes: created.casNodes,
     ...(keys === undefined ? created.epoch0Key === undefined ? {} : { epochKeys: new Map([[0, created.epoch0Key]]) } : { groupEpochKeys: keys }),
   })

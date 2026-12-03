@@ -4,7 +4,7 @@ import {
   DEFAULT_GENESIS_LIMITS,
   DEFAULT_RUNTIME_MANIFEST,
   encodeLogGenesis,
-  generateEd25519KeyPair,
+  generateSigningKeyPair,
   genesisLogId,
   operationIdDigest,
   signOperationCore,
@@ -17,7 +17,7 @@ import { ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronol
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
 import { admissionActorIsTimeIndependent, seedStandardModules } from './std-modules.js'
 
-type KeyPair = Awaited<ReturnType<typeof generateEd25519KeyPair>>
+type KeyPair = Awaited<ReturnType<typeof generateSigningKeyPair>>
 
 async function makeOp(logId: Uint8Array, kp: KeyPair, operationId: string, ts: bigint, updates: TopicUpdate[]): Promise<KernelOperationInput> {
   const core: OperationCore = {
@@ -69,12 +69,12 @@ async function runScenario(scenario: Scenario, seed: number): Promise<{ readonly
   const rand = rng(seed)
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const std = await seedStandardModules(cas)
-  const [admin, steady, expiring, outsider] = await Promise.all([0, 1, 2, 3].map(() => generateEd25519KeyPair()))
+  const [admin, steady, expiring, outsider] = await Promise.all([0, 1, 2, 3].map(() => generateSigningKeyPair()))
   const hex = (k: KeyPair): string => bytesToHex(k.publicKeyBytes)
   const records = [
-    { publicKey: hex(admin!), wrapKey: 'a'.repeat(64), reader: true, writer: true, administrator: true, publisher: true },
-    { publicKey: hex(steady!), wrapKey: 'b'.repeat(64), reader: true, writer: true, administrator: false, publisher: false, scopes: ['ops'] },
-    { publicKey: hex(expiring!), wrapKey: 'c'.repeat(64), reader: true, writer: true, administrator: false, publisher: true, expiresAtMs: 5_000 },
+    { publicKey: hex(admin!), wrapKey: 'a'.repeat(2432), reader: true, writer: true, administrator: true, publisher: true },
+    { publicKey: hex(steady!), wrapKey: 'b'.repeat(2432), reader: true, writer: true, administrator: false, publisher: false, scopes: ['ops'] },
+    { publicKey: hex(expiring!), wrapKey: 'c'.repeat(2432), reader: true, writer: true, administrator: false, publisher: true, expiresAtMs: 5_000 },
   ]
   const members: JsonValue = scenario.arrayMembers ? records : Object.fromEntries(records.map(r => [r.publicKey, r]))
   const admission: JsonValue = scenario.preset === 'openAdmission'
@@ -189,8 +189,8 @@ describe('standard $admission memoization', () => {
   it('replays nested ctx.can() and invalidates immediately when $admission changes', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const std = await seedStandardModules(cas)
-    const admin = await generateEd25519KeyPair()
-    const writer = await generateEd25519KeyPair()
+    const admin = await generateSigningKeyPair()
+    const writer = await generateSigningKeyPair()
     const adminHex = bytesToHex(admin.publicKeyBytes)
     const writerHex = bytesToHex(writer.publicKeyBytes)
     const appPkg = await putPackageDag(cas, {
@@ -206,8 +206,8 @@ describe('standard $admission memoization', () => {
       initialTopics: {
         $admission: {
           members: {
-            [adminHex]: { publicKey: adminHex, wrapKey: 'a'.repeat(64), reader: true, writer: true, administrator: true, publisher: true },
-            [writerHex]: { publicKey: writerHex, wrapKey: 'b'.repeat(64), reader: true, writer: true, administrator: false, publisher: false },
+            [adminHex]: { publicKey: adminHex, wrapKey: 'a'.repeat(2432), reader: true, writer: true, administrator: true, publisher: true },
+            [writerHex]: { publicKey: writerHex, wrapKey: 'b'.repeat(2432), reader: true, writer: true, administrator: false, publisher: false },
           },
           admission: null,
         },
@@ -245,7 +245,7 @@ describe('standard $admission memoization', () => {
   })
 
   it('treats an actor as time-dependent when any record of it carries expiresAtMs, in every members shape', () => {
-    const pk = 'ab'.repeat(32)
+    const pk = 'ab'.repeat(1952)
     const rec = { publicKey: pk, writer: true, expiresAtMs: 5_000 }
     expect(admissionActorIsTimeIndependent({ members: { ab: { [pk]: rec } } }, pk)).toBe(false)
     expect(admissionActorIsTimeIndependent({ members: { [pk]: rec } }, pk)).toBe(false)

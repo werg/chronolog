@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST, generateEd25519KeyPair, genesisLogId, operationIdDigest, signOperationCore, type LogGenesis, type OperationCore, type SignedOperation } from '@chronolog/protocol'
+import { DEFAULT_RUNTIME_MANIFEST, generateSigningKeyPair, genesisLogId, operationIdDigest, signOperationCore, type LogGenesis, type OperationCore, type SignedOperation } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, casRef, decodeDerivationNode, derivationInput, parseCasRef, putDerivationNode, type CasPartition } from '@chronolog/records'
 import { evaluateDerivation } from './derivation.js'
 import { CAS_BUILTIN_ID, QuickJsSandbox } from './quickjs-sandbox.js'
@@ -19,7 +19,7 @@ async function fixture(privateLog = false) {
       counter: 0, $mounts: 0,
     },
   }
-  const key = await generateEd25519KeyPair()
+  const key = await generateSigningKeyPair()
   const signed = new Map<string, SignedOperation>()
   async function op(n: number, visibility: 'public' | 'encrypted' = privateLog ? 'encrypted' : 'public'): Promise<KernelOperationInput> {
     const core: OperationCore = {
@@ -124,7 +124,7 @@ describe('checkpoint replay derivations', () => {
     const signed = f.signed.get(id)!
     f.signed.delete(id)
     await expect(f.compile([a])).rejects.toThrow('REPLAY_SIGNED_OPERATION_MISSING')
-    f.signed.set(id, { ...signed, signature: new Uint8Array(64) })
+    f.signed.set(id, { ...signed, signature: new Uint8Array(3309) })
     await expect(f.compile([a])).rejects.toThrow()
   })
 

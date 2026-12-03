@@ -1,6 +1,8 @@
+import type { SigningPrivateKey } from './primitives.js'
+import { signMLDSA65 } from './primitives.js'
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from './v2.js'
-import { verifyEd25519Sync } from './primitives.js'
+import { verifyMLDSA65Sync } from './primitives.js'
 
 /**
  * One derivation's exact identity and result: the `chronolog-drv/v2` node, the output it
@@ -63,8 +65,8 @@ export interface SignedClaim<K extends ClaimKind = ClaimKind> {
 }
 
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/u
-const HEX32 = /^[0-9a-f]{64}$/u
-const HEX64 = /^[0-9a-f]{128}$/u
+const SIGNING_KEY_HEX = /^[0-9a-f]{3904}$/u
+const SIGNATURE_HEX = /^[0-9a-f]{6618}$/u
 const PAYLOAD_KEYS = new Set(['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context', 'steps'])
 
 export function isDerivationClaimKind(kind: unknown): kind is DerivationClaimKind {
@@ -94,12 +96,12 @@ export function canonicalClaimMessage(payload: ClaimPayload): string {
 export async function signClaim<K extends ClaimKind>(
   payload: Omit<ClaimPayload<K>, 'format'>,
   signer: string,
-  privateKey: CryptoKey,
+  privateKey: SigningPrivateKey,
 ): Promise<SignedClaim<K>> {
-  if (!HEX32.test(signer)) throw new Error('CLAIM_SIGNER_INVALID')
+  if (!SIGNING_KEY_HEX.test(signer)) throw new Error('CLAIM_SIGNER_INVALID')
   const full = structuredClone({ ...payload, format: CLAIM_FORMAT }) as ClaimPayload<K>
   const message = utf8(canonicalClaimMessage(full))
-  const signature = bytesToHex(new Uint8Array(await crypto.subtle.sign('Ed25519', privateKey, new Uint8Array(message))))
+  const signature = bytesToHex(new Uint8Array(await signMLDSA65(privateKey, new Uint8Array(new Uint8Array(message)))))
   const signed = { payload: full, signer, signature }
   if (!verifyClaim(signed)) throw new Error('CLAIM_SIGNER_KEY_MISMATCH')
   return signed
@@ -110,8 +112,8 @@ export function verifyClaim(claim: SignedClaim, kind?: ClaimKind): claim is Sign
   try {
     if (claim === null || typeof claim !== 'object') return false
     if (kind !== undefined && claim.payload.kind !== kind) return false
-    if (typeof claim.signer !== 'string' || !HEX32.test(claim.signer) || typeof claim.signature !== 'string' || !HEX64.test(claim.signature)) return false
-    return verifyEd25519Sync(hexToBytes(claim.signer), utf8(canonicalClaimMessage(claim.payload)), hexToBytes(claim.signature))
+    if (typeof claim.signer !== 'string' || !SIGNING_KEY_HEX.test(claim.signer) || typeof claim.signature !== 'string' || !SIGNATURE_HEX.test(claim.signature)) return false
+    return verifyMLDSA65Sync(hexToBytes(claim.signer), utf8(canonicalClaimMessage(claim.payload)), hexToBytes(claim.signature))
   } catch { return false }
 }
 
@@ -146,7 +148,7 @@ export interface DerivationChallenge {
 export function createDerivationChallenge(claim: SignedClaim, recomputedOutput: string, challenger: string): DerivationChallenge {
   if (!verifyClaim(claim) || claim.payload.kind === 'audit') throw new Error('CHALLENGE_CLAIM_INVALID')
   if (!CAS_REF.test(recomputedOutput) || recomputedOutput === claim.payload.outputRef) throw new Error('CHALLENGE_OUTPUT_INVALID')
-  if (!HEX32.test(challenger) || challenger === claim.signer) throw new Error('CHALLENGE_CHALLENGER_INVALID')
+  if (!SIGNING_KEY_HEX.test(challenger) || challenger === claim.signer) throw new Error('CHALLENGE_CHALLENGER_INVALID')
   return {
     action: 'challenge', drvRef: claim.payload.drvRef!, claimedOutput: claim.payload.outputRef, recomputedOutput, challenger,
     claim: structuredClone(claim),

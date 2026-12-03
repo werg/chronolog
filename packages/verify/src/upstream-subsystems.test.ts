@@ -640,10 +640,10 @@ describe('Upstream Verification 3 — Branch ACL TS↔QuickJS differential fuzzi
     await cas.putManyVerified(created.casNodes)
 
     const pks = [
-      'aa'.repeat(32),
-      'bb'.repeat(32),
-      'cc'.repeat(32),
-      'dd'.repeat(32),
+      'aa'.repeat(1952),
+      'bb'.repeat(1952),
+      'cc'.repeat(1952),
+      'dd'.repeat(1952),
     ]
     const accounts = ['acc-1', 'acc-2', 'acc-3']
     const groups = ['eng', 'Ops', 'design', 'VIP']

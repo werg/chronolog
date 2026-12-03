@@ -111,7 +111,7 @@ describe('First-principles Chronolog refactor verification', () => {
     const cas = new ContentAddressedStore({ store, maxCacheEntries: 4 })
     const driver = await createSqliteCasDriver()
     const { genesis, casNodes } = await createLogGenesis({
-      creator: { publicKey: 'a'.repeat(64) },
+      creator: { publicKey: 'a'.repeat(3904) },
       privateLog: false,
       topics: { items: { module: 'chronolog/sql' } },
     })

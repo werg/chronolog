@@ -117,8 +117,8 @@ describe('session sharing', () => {
     const source=await open(false,true),target=await open(false);
     const admin=await openApplicationDevice({store:new MemoryBytesStore(),create:true});
     await source.session.admitMember({publicKey:admin.identity.publicKey,wrapKey:admin.wrapKey.publicKey,reader:true,writer:true,administrator:true});
-    const grant=await source.session.observations.authorizeDevice({target:target.session.logId,publicKey:'a'.repeat(64),wrapKey:'b'.repeat(64)});
-    expect(grant.packet.certificate.result.value).toMatchObject({publicKey:'a'.repeat(64)});
+    const grant=await source.session.observations.authorizeDevice({target:target.session.logId,publicKey:'a'.repeat(3904),wrapKey:'b'.repeat(2432)});
+    expect(grant.packet.certificate.result.value).toMatchObject({publicKey:'a'.repeat(3904)});
     const survivor=await createApplicationSession({device:admin,genesis:source.created.genesisBytes,casNodes:source.created.casNodes});sessions.push(survivor);
     await survivor.mergeFacts(await source.session.exportFacts());
     await survivor.removeMember(source.device.identity.publicKey);
@@ -127,11 +127,28 @@ describe('session sharing', () => {
     expect((await survivor.observations.share('grant-'+grant.generation,target.session.logId)).certificate.result.value).toBe(null);
   });
 
+  it('rejects classical recipient keys and the removed parallel wrapping identity in source grants', async () => {
+    const source = await open(false, true)
+    await source.session.updateReducers({ topics: { $devices: { module: 'chronolog/device-grants' } } })
+    const recipient = { publicKey: source.device.identity.publicKey, wrapKey: source.device.wrapKey.publicKey }
+    const invalid: Record<string, string>[] = [
+      { ...recipient, publicKey: 'aa'.repeat(32) },
+      { ...recipient, wrapKey: 'bb'.repeat(32) },
+      { ...recipient, pqWrapKey: recipient.wrapKey },
+    ]
+    for (const keys of invalid) {
+      const op = await source.session.submit({ visibility: 'public', awaitMaterialized: true, updates: [{
+        topic: '$devices', input: { action: 'issue', generation: '12'.repeat(16), target: source.session.logId, ...keys },
+      }] })
+      expect(await op.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'grant_keys_invalid' })
+    }
+  })
+
   it('retains independently authenticated key exposure after the granting operation is absent', async () => {
     const target=await open(true)
-    const key=new Uint8Array(32).fill(42), removed='a'.repeat(64)
+    const key=new Uint8Array(32).fill(42), removed='a'.repeat(3904)
     await target.session.rotateEpoch({newEpochKey:key})
-    const evidence=signKeyExposure(target.session.logId,'default',key,{publicKey:removed,wrapKey:'b'.repeat(64)}) as unknown as AdmissionEvidence
+    const evidence=signKeyExposure(target.session.logId,'default',key,{publicKey:removed,wrapKey:'b'.repeat(2432)}) as unknown as AdmissionEvidence
     await target.session.mergeFacts({publicOps:[],encryptedEnvelopes:[],casNodes:[],retentions:[],evidence:[evidence]})
     expect(await target.session.keysNeedsRotation()).toMatchObject({needsRotation:true,staleMembers:[removed],staleGroups:['default']})
     await target.session.rotateEpoch({newEpochKey:new Uint8Array(32).fill(43)})
@@ -140,6 +157,30 @@ describe('session sharing', () => {
     // Reusing a compromised commitment cannot erase the exposure obligation.
     await target.session.rotateEpoch({newEpochKey:key})
     expect((await target.session.keysNeedsRotation()).needsRotation).toBe(true)
+  })
+
+  it('records removed historical recipients without requiring a current wrapping key', async () => {
+    const target=await open(true)
+    const removed=await openApplicationDevice({store:new MemoryBytesStore(),create:true})
+    const exposedKey=new Uint8Array(32).fill(91)
+    try {
+      await target.session.rotateEpoch({newEpochKey:exposedKey})
+      await target.session.admitMember({publicKey:removed.identity.publicKey,wrapKey:removed.wrapKey.publicKey,reader:true})
+      await target.session.removeMember(removed.identity.publicKey)
+      expect(target.session.member(removed.identity.publicKey)).toBeNull()
+      await expect(target.session.recordKeyExposures()).resolves.toBeUndefined()
+      const exposures=(await target.session.exportFacts()).evidence.filter(e=>e.kind==='key-exposure')
+      expect(exposures.some(e=>{
+        const recipient=(e.payload as {recipient?:{publicKey?:string;wrapKey?:string}}).recipient
+        return recipient?.publicKey===removed.identity.publicKey && recipient.wrapKey===undefined
+      })).toBe(true)
+      // Recording an old exposure neither readmits its holder nor grants a fresh epoch.
+      expect(target.session.isReader(removed.identity.publicKey)).toBe(false)
+      expect((await target.session.keysNeedsRotation()).needsRotation).toBe(false)
+      await expect(target.session.groups.addMember('default',removed.identity.publicKey)).rejects.toThrow('GROUP_MEMBER_WRAP_KEY_MISSING')
+      await target.session.rotateEpoch({newEpochKey:exposedKey})
+      expect(await target.session.keysNeedsRotation()).toMatchObject({needsRotation:true,staleMembers:[removed.identity.publicKey],staleGroups:['default']})
+    } finally { await removed.close() }
   })
 
   it('retires generic epoch-conditioned custodians and excludes their compromised keys from later rotations', async () => {

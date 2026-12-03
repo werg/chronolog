@@ -2,10 +2,7 @@ import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import {
   hpkeOpenBase,
   hpkeSealBase,
-  KEY_BOX_SUITE_X25519,
   KEY_BOX_SUITE_XWING,
-  xwingOpenBase,
-  xwingSealBase,
   type KeyBoxSuite,
 } from '@chronolog/crypto'
 import {
@@ -22,6 +19,7 @@ import {
   encodeLogGenesis,
   FUEL_POLICY_VERSION,
   genesisLogId,
+  isSigningPublicKeyHex,
   isValidSemver,
   type LogGenesis,
   type GenesisLimits,
@@ -66,49 +64,29 @@ export async function hpkeSealEpochKey(
   epochKey: Uint8Array,
   logIdHex: string,
   epoch: number,
-  suite: KeyBoxSuite = KEY_BOX_SUITE_X25519,
+  suite: KeyBoxSuite = KEY_BOX_SUITE_XWING,
 ): Promise<EpochKeyBox> {
   const info = utf8(`chronolog/epoch-key/v2:${logIdHex}:${epoch}`)
   const aad = utf8(`epoch:${epoch}`)
-  if (suite === KEY_BOX_SUITE_XWING) {
-    const sealed = await xwingSealBase(hexToBytes(recipientWrapPublicKeyHex), epochKey, info, aad)
-    return {
-      suite: KEY_BOX_SUITE_XWING,
-      encapsulatedKey: bytesToHex(sealed.encapsulatedKey),
-      ciphertext: bytesToHex(sealed.ciphertext),
-    }
-  }
+  if (suite !== KEY_BOX_SUITE_XWING) throw new Error('KEY_BOX_SUITE_INVALID')
   const sealed = await hpkeSealBase(hexToBytes(recipientWrapPublicKeyHex), epochKey, info, aad)
   return {
-    suite: KEY_BOX_SUITE_X25519,
+    suite: KEY_BOX_SUITE_XWING,
     encapsulatedKey: bytesToHex(sealed.encapsulatedKey),
     ciphertext: bytesToHex(sealed.ciphertext),
   }
 }
 
 export async function hpkeOpenEpochKey(
-  recipientWrapPrivateKey: CryptoKey,
+  recipientWrapPrivateKey: Uint8Array,
   recipientWrapPublicKeyHex: string,
   box: EpochKeyBox,
   logIdHex: string,
   epoch: number,
-  recipientPqSecretKey?: Uint8Array,
 ): Promise<Uint8Array> {
   const info = utf8(`chronolog/epoch-key/v2:${logIdHex}:${epoch}`)
   const aad = utf8(`epoch:${epoch}`)
-  if (box.suite === KEY_BOX_SUITE_XWING) {
-    if (recipientPqSecretKey === undefined) {
-      throw new Error('PQ_WRAP_KEY_REQUIRED')
-    }
-    return xwingOpenBase(
-      recipientPqSecretKey,
-      hexToBytes(box.encapsulatedKey),
-      hexToBytes(box.ciphertext),
-      info,
-      aad,
-    )
-  }
-  if (box.suite !== KEY_BOX_SUITE_X25519) throw new Error('KEY_BOX_SUITE_INVALID')
+  if (box.suite !== KEY_BOX_SUITE_XWING) throw new Error('KEY_BOX_SUITE_INVALID')
   return hpkeOpenBase(
     recipientWrapPrivateKey,
     hexToBytes(recipientWrapPublicKeyHex),
@@ -122,7 +100,6 @@ export async function hpkeOpenEpochKey(
 export interface LogMemberSeed {
   readonly publicKey: string
   readonly wrapKey?: string
-  readonly pqWrapKey?: string
   readonly label?: string
   readonly subject?: string
   readonly scopes?: readonly string[]
@@ -173,12 +150,13 @@ export type GenesisFuelDefaults =
     }
 
 function keysPolicyRecord(policy: KeysPolicy | undefined): JsonValue {
+  if (policy?.minSuite !== undefined && policy.minSuite !== KEY_BOX_SUITE_XWING) throw new Error('KEY_BOX_SUITE_INVALID')
   return {
     rotateOnRemove: policy?.rotateOnRemove !== false,
     ...(policy?.maxOpsPerEpoch === undefined ? {} : { maxOpsPerEpoch: policy.maxOpsPerEpoch }),
     ...(policy?.autoTreeThreshold === undefined ? {} : { autoTreeThreshold: policy.autoTreeThreshold }),
     ...(policy?.history === 'from-join' ? { history: 'from-join' } : {}),
-    minSuite: policy?.minSuite ?? 'hpke-x25519-aes256gcm',
+    minSuite: policy?.minSuite ?? 'hpke-xwing-aes256gcm',
     paddingBucketBytes: policy?.paddingBucketBytes ?? 0,
     hideEnvelopeAuthor: policy?.hideEnvelopeAuthor === true,
   }
@@ -232,7 +210,7 @@ export interface CreateLogGenesisOptions {
   readonly builders?: BuildersSeed
   /** Application topics to register in `$reducers.topics` alongside standard `$*` control topics. */
   readonly topics?: Readonly<Record<string, LogTopicSeed>>
-  /** Optional host public key for `chronolog/admission` Ed25519 admission attestations. */
+  /** Optional host public key for `chronolog/admission` ML-DSA-65 admission attestations. */
   readonly hostPublicKey?: string
   /**
    * Optional full initial `$admission.admission` policy object (overrides `hostPublicKey` default):
@@ -375,10 +353,13 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
   const allMembers = [options.creator, ...(options.members ?? [])]
   const memberByKey = new Map<string, LogMemberSeed>()
   for (const m of allMembers) {
+    if (!isSigningPublicKeyHex(m.publicKey)) throw new Error('GENESIS_MEMBER_SIGNING_KEY_INVALID')
+    if (m.wrapKey !== undefined && (typeof m.wrapKey !== 'string' || !/^[0-9a-f]{2432}$/u.test(m.wrapKey))) {
+      throw new Error('GENESIS_MEMBER_WRAP_KEY_INVALID')
+    }
     memberByKey.set(m.publicKey, {
       publicKey: m.publicKey,
       ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}),
-      ...(m.pqWrapKey ? { pqWrapKey: m.pqWrapKey } : {}),
       ...(m.label ? { label: m.label } : {}),
       ...(m.subject ? { subject: m.subject } : {}),
       ...(m.scopes && m.scopes.length > 0 ? { scopes: [...m.scopes] } : {}),

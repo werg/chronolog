@@ -96,7 +96,7 @@ describe('snapshot independent evidence', () => {
     const target=await fixture(true)
     const key=new Uint8Array(32).fill(81)
     await target.session.rotateEpoch({newEpochKey:key})
-    const exposure=signKeyExposure(target.session.logId,'default',key,{publicKey:'ab'.repeat(32)}) as unknown as AdmissionEvidence
+    const exposure=signKeyExposure(target.session.logId,'default',key,{publicKey:'ab'.repeat(1952)}) as unknown as AdmissionEvidence
     await target.session.mergeFacts({publicOps:[],encryptedEnvelopes:[],casNodes:[],retentions:[],evidence:[exposure]})
     const bundle=(await target.session.exportControlSnapshot())!
     const opened=await openSnapshotBundle(bundle,target.session.logId,true,()=>undefined)
@@ -106,7 +106,7 @@ describe('snapshot independent evidence', () => {
     expect((await cold.exportFacts()).evidence).toContainEqual(exposure)
     const facts=await target.session.exportFacts({includePrivateCas:true})
     await cold.mergeFacts({...facts,evidence:[]})
-    expect(await cold.keysNeedsRotation()).toMatchObject({needsRotation:true,staleMembers:['ab'.repeat(32)]})
+    expect(await cold.keysNeedsRotation()).toMatchObject({needsRotation:true,staleMembers:['ab'.repeat(1952)]})
   })
 
   it.each([false,true])('blocks a legacy history-free frontier across reload until history recovers (private=%s)', async privateLog => {

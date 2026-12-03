@@ -1,6 +1,6 @@
 /**
  * Key groups past ~100 hybrid-PQ members: a removal's rotation names a public-CAS lockbox set
- * (`boxesRef`) instead of carrying ~2.4 KB per member inline, admissions grant through CAS grant
+ * (`boxesRef`) instead of carrying ~6.3 KB per member inline, admissions grant through CAS grant
  * nodes (`epochBoxesRef`), so every control op stays far below MAX_CONTROL_OP_BYTES and `$keys`
  * below the topic-state limit; a blind host replays the same control state from the public CAS;
  * a control op over the bound fails at authoring (`CONTROL_OP_TOO_LARGE`); and tree groups admit.
@@ -13,7 +13,7 @@ import { decodeOperationCore, decodeSignedOperation, MAX_CONTROL_OP_BYTES, opera
 import { createLogGenesis, hpkeOpenEpochKey } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
-import { createPqWrapKeyPair, createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
+import { createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
 import { keyedMapGet } from './keyed-map.js'
 import { readLockboxFromSet, resolveGrantedBox } from './lockbox-set.js'
 import { replayBlindHostControl } from './blind-host.js'
@@ -23,18 +23,17 @@ import type { EpochKeyBox } from './genesis.js'
 const closes: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close().catch(() => undefined) })
 
-interface Member { readonly publicKey: string; readonly wrapKey: string; readonly wrapPrivate: CryptoKey; readonly pqWrapKey: string; readonly pqSecret: Uint8Array }
+interface Member { readonly publicKey: string; readonly wrapKey: string; readonly wrapPrivate: Uint8Array }
 async function member(): Promise<Member> {
   const identity = await createSigningIdentity()
   const wrap = await createWrapKeyPair()
-  const pq = createPqWrapKeyPair()
-  return { publicKey: identity.publicKey, wrapKey: wrap.publicKey, wrapPrivate: await importWrapPrivateKey(wrap.privateKey), pqWrapKey: pq.publicKey, pqSecret: pq.secretKey }
+  return { publicKey: identity.publicKey, wrapKey: wrap.publicKey, wrapPrivate: await importWrapPrivateKey(wrap.privateKey) }
 }
 
 async function adminPage() {
   const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
   const created = await createLogGenesis({
-    creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, ...(device.pqWrapKey ? { pqWrapKey: device.pqWrapKey.publicKey } : {}), reader: true, writer: true, administrator: true },
+    creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true, administrator: true },
     privateLog: true,
     imports: { 'app/kv': 'export default { reduce(s, tx) { return { ok: true, state: tx.payload } } }' },
     topics: { kv: { module: 'app/kv', initialState: null } },
@@ -68,7 +67,7 @@ async function boxFor(session: ApplicationSession, epoch: number, publicKey: str
 async function openKey(session: ApplicationSession, epoch: number, m: Member): Promise<Uint8Array | null> {
   const box = await boxFor(session, epoch, m.publicKey)
   if (box === null) return null
-  const key = await hpkeOpenEpochKey(m.wrapPrivate, m.wrapKey, box, session.logId, epoch, m.pqSecret)
+  const key = await hpkeOpenEpochKey(m.wrapPrivate, m.wrapKey, box, session.logId, epoch)
   return epochKeyCommitment(key) === epochOf(session, epoch).keyCommitment ? key : null
 }
 
@@ -96,19 +95,19 @@ describe('large key groups', () => {
     for (let i = 0; i < 500; i++) {
       const m = await member()
       const before = new Set(session.factIds('public').ids(''))
-      const done = await (await session.admitMember({ publicKey: m.publicKey, wrapKey: m.wrapKey, pqWrapKey: m.pqWrapKey, reader: true, writer: true })).materialized()
+      const done = await (await session.admitMember({ publicKey: m.publicKey, wrapKey: m.wrapKey, reader: true, writer: true })).materialized()
       expect(done.outcome).toBe('accepted')
       for (const op of await newPublicOps(session, before)) maxAdmitOp = Math.max(maxAdmitOp, op.byteLength)
       members.push(m)
     }
-    // Inline, the removal's rotation would be ~1.2 MB (~2.46 KB per member).
+    // Inline, this rotation would repeat ~3.1 MB of signer IDs and lockboxes.
     const victim = members.shift()!
     const before = new Set(session.factIds('public').ids(''))
     const removal = await (await session.removeMember(victim.publicKey, { rotateEpoch: true })).materialized()
     expect(removal.outcome).toBe('accepted')
     const ops = await newPublicOps(session, before)
     expect(ops).toHaveLength(1)
-    expect(ops[0]!.byteLength).toBeLessThan(4 * 1024)
+    expect(ops[0]!.byteLength).toBeLessThan(20 * 1024)
     const epoch = session.currentEpoch()
     expect(epoch).toBe(1)
     const entry = epochOf(session, epoch)
@@ -129,15 +128,17 @@ describe('large key groups', () => {
     // the chain reaches epoch 0.
     const late = await member()
     const beforeAdmit = new Set(session.factIds('public').ids(''))
-    expect((await (await session.admitMember({ publicKey: late.publicKey, wrapKey: late.wrapKey, pqWrapKey: late.pqWrapKey, reader: true })).materialized()).outcome).toBe('accepted')
+    expect((await (await session.admitMember({ publicKey: late.publicKey, wrapKey: late.wrapKey, reader: true })).materialized()).outcome).toBe('accepted')
     for (const op of await newPublicOps(session, beforeAdmit)) maxAdmitOp = Math.max(maxAdmitOp, op.byteLength)
     expect(await opens(session, 0, late)).toBe(false)
     const lateKey = await openKey(session, 1, late)
     expect(lateKey).not.toBeNull()
     expect(epochKeyCommitment((await chainDown(session, 1, lateKey!))!)).toBe(epochOf(session, 0).keyCommitment)
-    expect(maxAdmitOp).toBeLessThan(8 * 1024)
+    // The first admission also creates the creator's epoch-0 lockbox and
+    // mailbox key. That fixed setup cost is still independent of group size.
+    expect(maxAdmitOp).toBeLessThan(32 * 1024)
     // `$keys` keeps the current epoch's holders (refs, not boxes) and small headers for older epochs.
-    expect(JSON.stringify(session.topic('$keys')).length).toBeLessThan(200_000)
+    expect(JSON.stringify(session.topic('$keys')).length).toBeLessThan(502 * 3904 + 200_000)
 
     // A blind host holding only the public ops and public CAS derives the same control state.
     const control = await session.exportPublicControlFacts()
@@ -156,15 +157,15 @@ describe('large key groups', () => {
     const { session, created } = await adminPage()
     const deviceOf = () => openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const admit = async (d: Awaited<ReturnType<typeof deviceOf>>) => (await (await session.admitMember({
-      publicKey: d.identity.publicKey, wrapKey: d.wrapKey.publicKey, ...(d.pqWrapKey ? { pqWrapKey: d.pqWrapKey.publicKey } : {}), reader: true, writer: true,
+      publicKey: d.identity.publicKey, wrapKey: d.wrapKey.publicKey, reader: true, writer: true,
     })).materialized()).outcome
     const early = await deviceOf()
     expect(await admit(early)).toBe('accepted')
-    // Enough PQ members (~2.4 KB each) that the rotation's boxes exceed INLINE_LOCKBOX_BYTES.
+    // Enough PQ members (signer IDs plus X-Wing boxes) to exceed INLINE_LOCKBOX_BYTES.
     const others: Member[] = []
     for (let i = 0; i < 20; i++) {
       const m = await member()
-      expect((await (await session.admitMember({ publicKey: m.publicKey, wrapKey: m.wrapKey, pqWrapKey: m.pqWrapKey, reader: true })).materialized()).outcome).toBe('accepted')
+      expect((await (await session.admitMember({ publicKey: m.publicKey, wrapKey: m.wrapKey, reader: true })).materialized()).outcome).toBe('accepted')
       others.push(m)
     }
     expect((await (await session.removeMember(others[0]!.publicKey, { rotateEpoch: true })).materialized()).outcome).toBe('accepted')
@@ -198,13 +199,13 @@ describe('large key groups', () => {
     const { session } = await adminPage()
     for (let i = 0; i < 3; i++) {
       const m = await member()
-      expect((await (await session.admitMember({ publicKey: m.publicKey, wrapKey: m.wrapKey, pqWrapKey: m.pqWrapKey, reader: true })).materialized()).outcome).toBe('accepted')
+      expect((await (await session.admitMember({ publicKey: m.publicKey, wrapKey: m.wrapKey, reader: true })).materialized()).outcome).toBe('accepted')
     }
     expect((await (await session.setKeysPolicy({ distribution: 'tree' })).materialized()).outcome).toBe('accepted')
     await (await session.rotateTreeEpoch()).operation.materialized()
     const treeEpoch = session.currentEpoch()
     const late = await member()
-    const done = await (await session.admitMember({ publicKey: late.publicKey, wrapKey: late.wrapKey, pqWrapKey: late.pqWrapKey, reader: true })).materialized()
+    const done = await (await session.admitMember({ publicKey: late.publicKey, wrapKey: late.wrapKey, reader: true })).materialized()
     expect(done.outcome).toBe('accepted')
     // The admitter (an administrator) rotated the new reader into a linked tree epoch: the chain
     // reaches the earlier tree epoch, whose tree is no longer named (every holder moved on).

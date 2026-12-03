@@ -26,7 +26,7 @@
  *   their recipients must be private-group members. Private groups are flat.
  *
  * `policy` per group: `rotateOnRemove`, `maxOpsPerEpoch` (kernel-enforced per (group, epoch) for
- * envelope groups), `minSuite` (X25519 or hybrid X-Wing), `paddingBucketBytes`, `hideEnvelopeAuthor`,
+ * envelope groups), `minSuite` (hybrid X-Wing), `paddingBucketBytes`, `hideEnvelopeAuthor`,
  * `history` (`'visible'` default | `'from-join'`). Private groups take `minSuite` from the default
  * envelope group's policy.
  *
@@ -45,8 +45,9 @@ export const STD_GROUPS_SOURCE = `
 import { get as casGet } from 'chronolog:cas';
 import {
   HEX32,
+  HEX_PUBLIC_KEY,
   CAS_REF,
-  SUITE_X25519,
+  SUITE_XWING,
   FLAT_SUITES,
   isTreeSuite,
   normalizeSuite,
@@ -60,7 +61,7 @@ import {
 ${KEYED_MAP_JS}
 export const DEFAULT_GROUP = 'default';
 const PRIVATE_GROUP_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
-const DEFAULT_POLICY = { rotateOnRemove: true, minSuite: SUITE_X25519, paddingBucketBytes: 0, hideEnvelopeAuthor: false };
+const DEFAULT_POLICY = { rotateOnRemove: true, minSuite: SUITE_XWING, paddingBucketBytes: 0, hideEnvelopeAuthor: false };
 const MAX_LEAF_COUNT = 1048576;
 const LOCKBOX_SET_FORMAT = 'chronolog-lockbox-set/v1';
 const LOCKBOX_BUCKET_FORMAT = 'chronolog-lockboxes/v1';
@@ -96,7 +97,7 @@ function readLockboxSet(ref, epoch) {
     const keys = Object.keys(node.boxes);
     if (keys.length === 0) return { ok: false, code: 'boxes_ref_invalid' };
     for (const pk of keys) {
-      if (!HEX32.test(pk) || pk.slice(0, 2) !== b) return { ok: false, code: 'boxes_ref_invalid', detail: pk };
+      if (!HEX_PUBLIC_KEY.test(pk) || pk.slice(0, 2) !== b) return { ok: false, code: 'boxes_ref_invalid', detail: pk };
       boxes[pk] = node.boxes[pk];
     }
   }
@@ -114,7 +115,7 @@ export function isPrivateGroupId(id) {
 
 export function normalizePolicy(raw) {
   const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  const minSuite = normalizeSuite(p.minSuite, SUITE_X25519);
+  const minSuite = normalizeSuite(p.minSuite, SUITE_XWING);
   if (!minSuite || isTreeSuite(minSuite)) return null;
   const paddingBucketBytes = p.paddingBucketBytes === undefined ? 0 : Number(p.paddingBucketBytes);
   if (!Number.isSafeInteger(paddingBucketBytes) || paddingBucketBytes < 0 || paddingBucketBytes > 65536) return null;
@@ -161,7 +162,7 @@ function epochHeader(input, policy, scopeLogId) {
   if (typeof input.scopeLogId !== 'string' || !HEX32.test(input.scopeLogId)) return { ok: false, code: 'epoch_scope_invalid' };
   if (input.scopeLogId !== scopeLogId) return { ok: false, code: 'epoch_scope_mismatch' };
   if (!HEX32.test(input.keyCommitment || '')) return { ok: false, code: 'key_commitment_invalid' };
-  if (input.mailboxVerifyKey !== undefined && !HEX32.test(input.mailboxVerifyKey || '')) return { ok: false, code: 'mailbox_key_invalid' };
+  if (input.mailboxVerifyKey !== undefined && !HEX_PUBLIC_KEY.test(input.mailboxVerifyKey || '')) return { ok: false, code: 'mailbox_key_invalid' };
   if (input.suite === undefined || input.suite === null) return { ok: false, code: 'suite_required' };
   const suite = normalizeSuite(input.suite, null);
   if (!suite) return { ok: false, code: 'suite_invalid' };
@@ -169,11 +170,12 @@ function epochHeader(input, policy, scopeLogId) {
   return { ok: true, suite };
 }
 
-function readCasJson(ref) {
+function readCasJson(ref, maxBytes) {
   // casGet trips an uncatchable host-level MissingDependency interrupt when the node has not synced yet.
   const raw = casGet(ref);
   let node;
   try { node = JSON.parse(raw); } catch { return null; }
+  if (maxBytes !== undefined && (!node || typeof node.bytesHex !== 'string' || node.bytesHex.length > maxBytes * 2)) return null;
   return node && typeof node === 'object' ? parseHexJson(node.bytesHex) : null;
 }
 
@@ -182,39 +184,66 @@ function readCasJson(ref) {
  * The full tree (internal nodes, copath boxes) is validated by readers in @chronolog/crypto.
  */
 function readTreeMembers(treeRef, epoch, suite) {
-  const root = readCasJson(treeRef);
+  const root = readCasJson(treeRef, 256 * 1024);
   if (!root || typeof root !== 'object' || Array.isArray(root) || root.format !== 'chronolog-keytree-dag/v1') return { ok: false, code: 'tree_invalid' };
   if (root.epoch !== epoch || root.suite !== suite) return { ok: false, code: 'tree_header_mismatch' };
   const leafCount = root.leafCount;
   if (!Number.isSafeInteger(leafCount) || leafCount < 2 || leafCount > MAX_LEAF_COUNT || (leafCount & (leafCount - 1)) !== 0) {
     return { ok: false, code: 'tree_invalid' };
   }
-  if (typeof root.treeRootRef !== 'string' || !CAS_REF.test(root.treeRootRef) || !Array.isArray(root.leafChunkRefs) || !Array.isArray(root.copathBoxes)) {
+  const maxLeafChunks = Math.ceil(leafCount / 16);
+  const maxLeafPages = Math.ceil(maxLeafChunks / 256);
+  if (typeof root.treeRootRef !== 'string' || !CAS_REF.test(root.treeRootRef) || !Array.isArray(root.leafDirectoryRefs) ||
+      root.leafDirectoryRefs.length < 1 || root.leafDirectoryRefs.length > maxLeafPages || !Array.isArray(root.copathBoxes) || root.copathBoxes.length > leafCount * 2) {
     return { ok: false, code: 'tree_invalid' };
   }
-  if (root.copathBoxChunkRefs !== undefined) {
-    if (!Array.isArray(root.copathBoxChunkRefs)) return { ok: false, code: 'tree_invalid' };
-    for (const ref of root.copathBoxChunkRefs) {
+  if (root.copathBoxDirectoryRefs !== undefined) {
+    if (root.copathBoxes.length !== 0 || !Array.isArray(root.copathBoxDirectoryRefs) || root.copathBoxDirectoryRefs.length < 1 ||
+        root.copathBoxDirectoryRefs.length > Math.ceil(Math.ceil(leafCount * 2 / 16) / 256) ||
+        new Set(root.copathBoxDirectoryRefs).size !== root.copathBoxDirectoryRefs.length) return { ok: false, code: 'tree_invalid' };
+    for (const ref of root.copathBoxDirectoryRefs) {
       if (typeof ref !== 'string' || !CAS_REF.test(ref)) return { ok: false, code: 'tree_invalid' };
     }
   }
   const slots = new Set();
   const members = [];
   const seen = new Set();
-  for (const ref of root.leafChunkRefs) {
-    if (typeof ref !== 'string' || !CAS_REF.test(ref)) return { ok: false, code: 'tree_invalid' };
-    const chunk = readCasJson(ref);
-    if (!chunk || chunk.format !== 'chronolog-keytree-leaves/v1' || !Array.isArray(chunk.leaves)) return { ok: false, code: 'tree_invalid' };
+  const pageRefs = new Set();
+  const chunkRefs = new Set();
+  let previousPage = -1;
+  let previousSlot = -1;
+  let previousChunkIndex = -1;
+  for (const pageRef of root.leafDirectoryRefs) {
+    if (typeof pageRef !== 'string' || !CAS_REF.test(pageRef) || pageRefs.has(pageRef)) return { ok: false, code: 'tree_invalid' };
+    pageRefs.add(pageRef);
+    const page = readCasJson(pageRef, 64 * 1024);
+    if (!page || page.format !== 'chronolog-keytree-directory/v1' || page.kind !== 'leaves' ||
+        !Number.isSafeInteger(page.index) || page.index <= previousPage || page.index >= maxLeafPages ||
+        !Array.isArray(page.refs) || page.refs.length < 1 || page.refs.length > 256) return { ok: false, code: 'tree_invalid' };
+    previousPage = page.index;
+    for (const ref of page.refs) {
+    if (typeof ref !== 'string' || !CAS_REF.test(ref) || chunkRefs.has(ref)) return { ok: false, code: 'tree_invalid' };
+    chunkRefs.add(ref);
+    if (chunkRefs.size > maxLeafChunks) return { ok: false, code: 'tree_invalid' };
+    const chunk = readCasJson(ref, 64 * 1024);
+    if (!chunk || chunk.format !== 'chronolog-keytree-leaves/v1' || !Array.isArray(chunk.leaves) || chunk.leaves.length < 1 || chunk.leaves.length > 16) return { ok: false, code: 'tree_invalid' };
+    let chunkIndex;
     for (const entry of chunk.leaves) {
       if (!Array.isArray(entry) || entry.length !== 3) return { ok: false, code: 'tree_invalid' };
       const [slot, member, hash] = entry;
-      if (!Number.isSafeInteger(slot) || slot < 0 || slot >= leafCount || slots.has(slot)) return { ok: false, code: 'tree_invalid' };
-      if (typeof member !== 'string' || !HEX32.test(member) || seen.has(member) || typeof hash !== 'string' || !HEX32.test(hash)) {
+      if (!Number.isSafeInteger(slot) || slot <= previousSlot || slot >= leafCount || slots.has(slot)) return { ok: false, code: 'tree_invalid' };
+      const entryChunk = Math.floor(slot / 16);
+      if (entryChunk <= previousChunkIndex || Math.floor(entryChunk / 256) !== page.index || (chunkIndex !== undefined && chunkIndex !== entryChunk)) return { ok: false, code: 'tree_invalid' };
+      chunkIndex = entryChunk;
+      previousSlot = slot;
+      if (typeof member !== 'string' || !HEX_PUBLIC_KEY.test(member) || seen.has(member) || typeof hash !== 'string' || !HEX32.test(hash)) {
         return { ok: false, code: 'tree_invalid' };
       }
       slots.add(slot);
       seen.add(member);
       members.push(member);
+    }
+    previousChunkIndex = chunkIndex;
     }
   }
   if (members.length === 0) return { ok: false, code: 'tree_empty' };
@@ -356,7 +385,7 @@ export function grantGroup(group, input, options) {
     epochBoxes = node.boxes;
     stored = { ref: input.epochBoxesRef };
   }
-  if (!HEX32.test(input.member || '') || !epochBoxes || typeof epochBoxes !== 'object' || Array.isArray(epochBoxes)) {
+  if (!HEX_PUBLIC_KEY.test(input.member || '') || !epochBoxes || typeof epochBoxes !== 'object' || Array.isArray(epochBoxes)) {
     return { ok: false, code: 'grant_boxes_invalid' };
   }
   const epochs = { ...group.epochs };
@@ -419,7 +448,7 @@ export function memberEpochs(group, member) {
 }
 
 function sortedKeys(list) {
-  return Array.from(new Set(list.filter(k => typeof k === 'string' && HEX32.test(k)))).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return Array.from(new Set(list.filter(k => typeof k === 'string' && HEX_PUBLIC_KEY.test(k)))).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -560,7 +589,7 @@ export const keyGroups = {
     if (input.action === 'grantGroupBoxes') {
       const gid = groupIdOf(input);
       if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
-      if (!HEX32.test(input.member || '')) return { ok: false, code: 'grant_boxes_invalid' };
+      if (!HEX_PUBLIC_KEY.test(input.member || '')) return { ok: false, code: 'grant_boxes_invalid' };
       const roster = rosterOf(ctx, [input.member]);
       if (!roster.isReader(input.member)) return { ok: false, code: 'member_not_authorized' };
       const view = groupView(cur.groups[gid]);
@@ -594,10 +623,10 @@ export const keyGroups = {
       }
       const guardianShares = {};
       for (const [pk, item] of Object.entries(input.guardianShares)) {
-        if (!HEX32.test(pk) || !item || !Number.isSafeInteger(item.index) || item.index < 1 || item.index > 255) {
+        if (!HEX_PUBLIC_KEY.test(pk) || !item || !Number.isSafeInteger(item.index) || item.index < 1 || item.index > 255) {
           return { ok: false, code: 'guardian_share_invalid' };
         }
-        const res = validateBox(item.box, SUITE_X25519);
+        const res = validateBox(item.box, SUITE_XWING);
         if (!res.ok) return { ok: false, code: 'guardian_share_invalid' };
         guardianShares[pk] = { index: item.index, box: res.box };
       }
@@ -610,8 +639,8 @@ export const keyGroups = {
 
     if (input.action === 'submitRecoveryShare') {
       if (!isGuardian(ctx, tx.author)) return { ok: false, code: 'guardian_required' };
-      const res = validateBox(input.box, SUITE_X25519);
-      if (!HEX32.test(input.member || '') || !Number.isSafeInteger(input.index) || input.index < 1 || input.index > 255 || !res.ok) {
+      const res = validateBox(input.box, SUITE_XWING);
+      if (!HEX_PUBLIC_KEY.test(input.member || '') || !Number.isSafeInteger(input.index) || input.index < 1 || input.index > 255 || !res.ok) {
         return { ok: false, code: 'recovery_share_invalid' };
       }
       const recoveryGrants = { ...(cur.recoveryGrants || {}) };
@@ -660,7 +689,7 @@ export const keyGroups = {
         const roster = rosterOf(ctx,[...recipients]);
         for (const r of exposed) {
           const member = roster.member(r.publicKey);
-          if (member && ((r.wrapKey && member.wrapKey !== r.wrapKey) || (r.pqWrapKey && member.pqWrapKey !== r.pqWrapKey))) { stale.add(r.publicKey); groupStale = true; }
+          if (member && r.wrapKey && member.wrapKey !== r.wrapKey) { stale.add(r.publicKey); groupStale = true; }
         }
         for (const pk of recipients) {
           if (!isReader(ctx, pk)) { stale.add(pk); groupStale = true; }
@@ -707,7 +736,7 @@ function privateMinSuite(ctx) {
     const p = ctx.query('$keys', { kind: 'policy' });
     if (p && typeof p === 'object' && FLAT_SUITES.includes(p.minSuite)) return p.minSuite;
   } catch { /* custom $keys without the policy query */ }
-  return SUITE_X25519;
+  return SUITE_XWING;
 }
 
 /** Log member records (wrap keys) of the keys a box check names (\`get(pk)\`: record or null). */
@@ -753,7 +782,7 @@ export const privateGroups = {
 
     if (input.action === 'addMember') {
       if (!isGroupAdmin) return { ok: false, code: 'group_admin_required' };
-      if (!HEX32.test(input.member || '')) return { ok: false, code: 'invalid_member' };
+      if (!HEX_PUBLIC_KEY.test(input.member || '')) return { ok: false, code: 'invalid_member' };
       let next = { ...group, members: sortedKeys([...members, input.member]), admins: input.admin === true ? sortedKeys([...admins, input.member]) : admins };
       if (input.epochBoxes !== undefined && Object.keys(input.epochBoxes || {}).length > 0) {
         // Under 'from-join' a newcomer is keyed by a fresh unlinked epoch, never by a current box.
@@ -780,7 +809,7 @@ export const privateGroups = {
       let nextMembers = members;
       let nextAdmins = admins;
       if (input.action === 'removeMember') {
-        if (!HEX32.test(input.member || '')) return { ok: false, code: 'invalid_member' };
+        if (!HEX_PUBLIC_KEY.test(input.member || '')) return { ok: false, code: 'invalid_member' };
         nextMembers = members.filter(m => m !== input.member);
         nextAdmins = admins.filter(a => a !== input.member);
         if (nextAdmins.length === 0) return { ok: false, code: 'last_group_admin_required' };
@@ -814,7 +843,7 @@ export const privateGroups = {
 // Member policy of one envelope group (\`g.<id>.members\`, inside the group's own partition).
 // ---------------------------------------------------------------------------------------------
 
-const MEMBER_SELECTOR = /^(?:owner|agents|role:(?:admin|writer|reader)|account:[A-Za-z0-9._:@+-]{1,128}|pk:[0-9a-f]{64})$/;
+const MEMBER_SELECTOR = /^(?:owner|agents|role:(?:admin|writer|reader)|account:[A-Za-z0-9._:@+-]{1,128}|pk:[0-9a-f]{3904})$/;
 const MAX_POLICY_SELECTORS = 256;
 
 /** A normalized policy \`{ label?, members, agents? }\` (selectors sorted, deduplicated), or null when invalid. */

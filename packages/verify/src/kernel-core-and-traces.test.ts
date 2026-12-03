@@ -49,8 +49,8 @@ describe('Pure Synchronous Kernel Core + Live BuildersAndSpecSeals & KeyGroupsAn
   it('fast-check: stepOperationCore satisfies atomicity, partition isolation, monotonic $seals, and freeze-on-refutation across 500 random histories', () => {
     const casA = `cas:sha256-${'a'.repeat(64)}`
     const casB = `cas:sha256-${'b'.repeat(64)}`
-    const key1 = '1'.repeat(64)
-    const key2 = '2'.repeat(64)
+    const key1 = '1'.repeat(3904)
+    const key2 = '2'.repeat(3904)
 
     const opArb = fc.record({
       visibility: fc.constantFrom<'public' | 'encrypted'>('public', 'encrypted'),

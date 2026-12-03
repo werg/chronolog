@@ -16,7 +16,7 @@ concurrency:
 jobs:
   fast-js:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
         with:
@@ -28,11 +28,14 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: node --test tools/run-fast-tests.test.mjs tools/npm-cli.test.mjs
-      - run: pnpm test:fast
+      # Reducer responsiveness tests spin dedicated workers while checking strict
+      # event-loop deadlines. Keep other CPU-heavy suites off those same cores.
+      # All test files still run; none of their timing assertions are relaxed.
+      - run: pnpm test:fast --no-file-parallelism
 
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with:
@@ -46,7 +49,7 @@ jobs:
       - run: pnpm lint
       - run: pnpm docs:check
       - run: pnpm typecheck
-      - run: pnpm test:coverage
+      - run: pnpm test:coverage --no-file-parallelism
       - run: pnpm build
       - name: Verify public signal, authority, and session artifacts
         run: |
@@ -78,7 +81,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
@@ -89,5 +92,5 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm test:fast
+      - run: pnpm test:fast --no-file-parallelism
       - run: pnpm test:fuzz

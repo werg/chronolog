@@ -87,6 +87,25 @@ describe('CAS mirror tree serving is inert unless allowlisted', () => {
 })
 
 describe('CAS mirror attestation storage', () => {
+  it('filters trusted builders by complete signing identity without mistaking it for a digest', async () => {
+    const store = createBytesStoreCasMirrorStore(new MemoryBytesStore())
+    const a = await buildAttestation(), b = await buildAttestation()
+    await store.putAttestation!(drvHash, a)
+    await store.putAttestation!(drvHash, b)
+    const handler = createCasMirrorHandler({ store })
+    const query = async (builder: string) => {
+      const response = await handler(new Request(`https://mirror.test/derivations/sha256-${drvHash}?builders=${builder}`))
+      expect(response.status).toBe(200)
+      return response.json() as Promise<{ attestations: MirrorDerivationClaim[]; trustedOutputRef?: string; trustedSigners?: string[] }>
+    }
+    expect(await query(a.signer)).toMatchObject({ attestations: [a], trustedOutputRef: a.payload.outputRef, trustedSigners: [a.signer] })
+    for (const malformed of [a.signer.slice(0, 64), a.signer.toUpperCase(), 'zz' + a.signer.slice(2)]) {
+      const result = await query(malformed)
+      expect(result.attestations).toEqual([])
+      expect(result.trustedOutputRef).toBeUndefined()
+    }
+  })
+
   it('keeps every attestation under concurrent writers', async () => {
     const store = createBytesStoreCasMirrorStore(new MemoryBytesStore())
     const atts = await Promise.all(Array.from({ length: 8 }, () => buildAttestation()))

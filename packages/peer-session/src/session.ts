@@ -1,3 +1,5 @@
+import { isSigningPublicKeyHex } from '@chronolog/protocol'
+import { signMLDSA65 } from '@chronolog/protocol'
 import { bytesToHex, hexToBytes, perfCount, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casMirrorContentSource } from './content-mirror.js'
 import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
@@ -1092,25 +1094,23 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     })
   }
 
-  /** Self-service member wrap-key rotation (X25519 `wrapKey` and/or hybrid PQ X-Wing `pqWrapKey`). */
-  rotateWrapKey(options: { readonly wrapKey?: string; readonly pqWrapKey?: string } & OpOptions = {}): Promise<ApplicationOperation> {
+  /** Self-service member wrap-key rotation (hybrid post-quantum X-Wing `wrapKey`). */
+  rotateWrapKey(options: { readonly wrapKey?: string; } & OpOptions = {}): Promise<ApplicationOperation> {
     const wrapKey = options.wrapKey ?? this.device.wrapKey.publicKey
-    const pqWrapKey = options.pqWrapKey ?? this.device.pqWrapKey?.publicKey
     return this.submit({
       visibility: 'public',
       awaitMaterialized: true,
       ...opFields(options),
-      updates: [{ topic: '$admission', input: { action: 'rotateWrapKey', wrapKey, ...(pqWrapKey === undefined ? {} : { pqWrapKey }) } }],
+      updates: [{ topic: '$admission', input: { action: 'rotateWrapKey', wrapKey, } }],
     })
   }
 
   /**
    * Selective per-recipient encryption: encrypts a JSON value or raw bytes to a chosen subset of
-   * members (by publicKey resolved from `$admission`, or explicit wrapKey/pqWrapKey), upgrading to
-   * hybrid PQ X-Wing for recipients with `pqWrapKey`.
+   * members (by publicKey resolved from `$admission`, or explicit X-Wing wrapKey).
    */
   sealFor(
-    recipients: readonly (string | { readonly publicKey: string; readonly wrapKey?: string; readonly pqWrapKey?: string })[],
+    recipients: readonly (string | { readonly publicKey: string; readonly wrapKey?: string; })[],
     payload: JsonValue | Uint8Array,
   ): Promise<SealedRecipientBox> {
     return this.#keyGroups.sealFor(recipients, payload)
@@ -1228,7 +1228,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     for (const o of this.#snapshots.pendingLocalOutcomes) {
       let author = authors.get(o.author)
       if (author === undefined) {
-        if (!/^[0-9a-f]{64}$/u.test(o.author)) continue
+        if (!isSigningPublicKeyHex(o.author)) continue
         author = hexToBytes(o.author)
         authors.set(o.author, author)
       }
@@ -2630,7 +2630,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   async admitMember(options: {
     readonly publicKey: string
     readonly wrapKey?: string
-    readonly pqWrapKey?: string
     readonly label?: string
     readonly subject?: string
     readonly scopes?: readonly string[]
@@ -2661,16 +2660,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         }
       }
     }
-    const updates: TopicUpdate[] = [options.observed === undefined ? memberUpdate(options) : {topic:'$admission',input:{action:'admitObserved',...options.observed,member:{publicKey:options.publicKey,wrapKey:options.wrapKey ?? null,...(options.pqWrapKey ? {pqWrapKey:options.pqWrapKey} : {})}}}]
+    const updates: TopicUpdate[] = [options.observed === undefined ? memberUpdate(options) : {topic:'$admission',input:{action:'admitObserved',...options.observed,member:{publicKey:options.publicKey,wrapKey:options.wrapKey ?? null}}}]
     const unlinkedGroups: string[] = []
     const publications: CasPublication[] = []
     try {
-      if (this.genesis.privateLog && (options.reader ?? true) && (options.wrapKey || options.pqWrapKey)) {
+      if (this.genesis.privateLog && (options.reader ?? true) && options.wrapKey) {
         const effectiveDefaultHistory = options.history ?? this.#keyGroups.keysPolicy().history ?? 'visible'
         const defaultUpdates = await this.#keyGroups.admissionKeyUpdates({
           publicKey: options.publicKey,
           ...(options.wrapKey ? { wrapKey: options.wrapKey } : {}),
-          ...(options.pqWrapKey ? { pqWrapKey: options.pqWrapKey } : {}),
         }, options.history)
         updates.push(...defaultUpdates.updates)
         publications.push(...defaultUpdates.publications)
@@ -3083,7 +3081,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       casNodes = exported.casNodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const }))
       const msg = utf8(`chronolog/mount/v2:${canonicalJson({ logId, privateLog, stateRoot, topics, executionState })}`)
       signer = source.device.identity.publicKey
-      signature = bytesToHex(new Uint8Array(await crypto.subtle.sign('Ed25519', source.device.identity.privateKey, new Uint8Array(msg))))
+      signature = bytesToHex(new Uint8Array(await signMLDSA65(source.device.identity.privateKey, new Uint8Array(new Uint8Array(msg)))))
     } else {
       ;({ logId, privateLog, stateRoot, topics, executionState } = source)
       casNodes = source.casNodes ?? []
@@ -3302,7 +3300,6 @@ class FactsLock {
 function policyMemberOf(options: {
   readonly publicKey: string
   readonly wrapKey?: string
-  readonly pqWrapKey?: string
   readonly label?: string
   readonly subject?: string
   readonly reader?: boolean
@@ -3317,7 +3314,6 @@ function policyMemberOf(options: {
   return {
     publicKey: options.publicKey,
     ...(options.wrapKey ? { wrapKey: options.wrapKey } : {}),
-    ...(options.pqWrapKey ? { pqWrapKey: options.pqWrapKey } : {}),
     ...(options.label === undefined ? {} : { label: options.label }),
     ...(options.subject === undefined ? {} : { subject: options.subject }),
     reader: options.reader ?? true,

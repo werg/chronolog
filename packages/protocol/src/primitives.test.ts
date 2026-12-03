@@ -1,24 +1,21 @@
 import { describe, expect, it } from 'vitest'
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
 import {
-  DOMAINS,
-  generateEd25519KeyPair,
-  exportEd25519PrivateKey,
-  hashDomain,
-  importEd25519PrivateKey,
-  importEd25519PublicKey,
-  signDomain,
-  utf8,
-  verifyDomain,
-  verifyEd25519,
-  verifyEd25519Sync,
+  DOMAINS, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, SIGNING_CONTEXT,
+  generateSigningKeyPair, exportSigningPrivateKey, hashDomain,
+  importSigningPrivateKey, importSigningPublicKey, destroySigningPrivateKey,
+  signDomain, signMLDSA65, signMLDSA65Sync, signingPublicKey, utf8,
+  verifyDomain, verifyMLDSA65, verifyMLDSA65Sync, clearMLDSA65Memo,
+  isSigningPublicKeyHex, isSignatureHex, bytesToHex,
 } from './index.js'
 
-describe('domain-separated protocol cryptography', () => {
-  it('signs and verifies only under the exact domain', async () => {
-    const pair = await generateEd25519KeyPair()
+describe('ML-DSA-65 protocol signatures', () => {
+  it('signs and verifies only under the exact domain and message', async () => {
+    const pair = await generateSigningKeyPair()
     const payload = utf8('canonical protocol bytes')
     const signature = await signDomain(DOMAINS.transaction, payload, pair.privateKey)
-    expect(signature).toHaveLength(64)
+    expect(pair.publicKeyBytes).toHaveLength(MLDSA65_PUBLIC_KEY_BYTES)
+    expect(signature).toHaveLength(MLDSA65_SIGNATURE_BYTES)
     expect(await verifyDomain(DOMAINS.transaction, payload, signature, pair.publicKeyBytes)).toBe(true)
     expect(await verifyDomain(DOMAINS.materializedLog, payload, signature, pair.publicKeyBytes)).toBe(false)
     expect(await verifyDomain(DOMAINS.transaction, utf8('changed'), signature, pair.publicKeyBytes)).toBe(false)
@@ -26,13 +23,11 @@ describe('domain-separated protocol cryptography', () => {
 
   it('separates hashes for identical bytes in different structures', async () => {
     const payload = utf8('same')
-    expect(await hashDomain(DOMAINS.materializedLog, payload)).not.toEqual(
-      await hashDomain(DOMAINS.transaction, payload),
-    )
+    expect(await hashDomain(DOMAINS.materializedLog, payload)).not.toEqual(await hashDomain(DOMAINS.transaction, payload))
   })
 
-  it('imports Buffer key views and verifies a Buffer signature without consuming surrounding bytes', async () => {
-    const pair = await generateEd25519KeyPair()
+  it('imports exact Buffer views, captures seeds and returns copies', async () => {
+    const pair = await generateSigningKeyPair()
     const view = (bytes: Uint8Array): Buffer => {
       const allocation = Buffer.alloc(bytes.length + 40, 0x5a)
       const selected = allocation.subarray(17, 17 + bytes.length)
@@ -40,54 +35,68 @@ describe('domain-separated protocol cryptography', () => {
       return selected
     }
     const publicKeyBytes = view(pair.publicKeyBytes)
-    const privateKeyBytes = view(await exportEd25519PrivateKey(pair.privateKey))
-    const originalPrivate = Uint8Array.from(privateKeyBytes)
-    const publicKey = await importEd25519PublicKey(publicKeyBytes)
-    const privateKey = await importEd25519PrivateKey(privateKeyBytes)
+    const privateSeed = view(await exportSigningPrivateKey(pair.privateKey))
+    const originalSeed = Uint8Array.from(privateSeed)
+    const publicKey = await importSigningPublicKey(publicKeyBytes)
+    const privateKey = await importSigningPrivateKey(privateSeed)
+    privateSeed.fill(0)
+    expect(await exportSigningPrivateKey(privateKey)).toEqual(originalSeed)
+    const exported = await exportSigningPrivateKey(privateKey)
+    exported.fill(0)
+    expect(await exportSigningPrivateKey(privateKey)).toEqual(originalSeed)
     const payload = view(utf8('exact signing bytes'))
     const signature = view(await signDomain(DOMAINS.transaction, payload, privateKey))
     expect(await verifyDomain(DOMAINS.transaction, payload, signature, publicKey)).toBe(true)
-    expect(await verifyDomain(DOMAINS.transaction, payload, signature, publicKeyBytes)).toBe(true)
-    expect(Uint8Array.from(privateKeyBytes)).toEqual(originalPrivate)
     signature[0]! ^= 1
     expect(await verifyDomain(DOMAINS.transaction, payload, signature, publicKeyBytes)).toBe(false)
   })
-})
 
-const L = (1n << 252n) + 27742317777372353535851937790883648493n
-
-function leBytes(value: bigint, length: number): Uint8Array {
-  const out = new Uint8Array(length)
-  for (let i = 0; i < length; i++) { out[i] = Number(value & 0xffn); value >>= 8n }
-  return out
-}
-
-describe('protocol Ed25519 verifier (single strict rule set)', () => {
-  it('accepts honest signatures for raw and CryptoKey public keys', async () => {
-    const pair = await generateEd25519KeyPair()
-    const msg = new TextEncoder().encode('chronolog')
-    const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', pair.privateKey, msg))
-    expect(verifyEd25519Sync(pair.publicKeyBytes, msg, sig)).toBe(true)
-    expect(await verifyEd25519(pair.publicKeyBytes, msg, sig)).toBe(true)
-    expect(await verifyEd25519(pair.publicKey, msg, sig)).toBe(true)
-    expect(verifyEd25519Sync(pair.publicKeyBytes, new TextEncoder().encode('other'), sig)).toBe(false)
+  it('uses the FIPS external context and hedged signing', async () => {
+    const pair = await generateSigningKeyPair()
+    const msg = utf8('chronolog')
+    const first = await signMLDSA65(pair.privateKey, msg)
+    const second = await signMLDSA65(pair.privateKey, msg)
+    expect(first).not.toEqual(second)
+    expect(ml_dsa65.verify(first, msg, pair.publicKeyBytes, { context: utf8(SIGNING_CONTEXT) })).toBe(true)
+    expect(ml_dsa65.verify(first, msg, pair.publicKeyBytes)).toBe(false)
+    expect(ml_dsa65.verify(first, msg, pair.publicKeyBytes, { context: utf8('another protocol') })).toBe(false)
+    const seed = await exportSigningPrivateKey(pair.privateKey)
+    expect(verifyMLDSA65Sync(pair.publicKeyBytes, msg, signMLDSA65Sync(seed, msg))).toBe(true)
   })
 
-  it('rejects non-canonical S, small-order keys, and malformed lengths', async () => {
-    const pair = await generateEd25519KeyPair()
-    const msg = new TextEncoder().encode('chronolog')
-    const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', pair.privateKey, msg))
-    // S + L verifies under a lax equation check but is not canonical.
-    let s = 0n
-    for (let i = 31; i >= 0; i--) s = (s << 8n) | BigInt(sig[32 + i]!)
-    const malleated = Uint8Array.from(sig)
-    malleated.set(leBytes(s + L, 32), 32)
-    expect(verifyEd25519Sync(pair.publicKeyBytes, msg, malleated)).toBe(false)
-    // Identity public key with identity R and S = 0 satisfies the group equation for any message.
-    const identity = new Uint8Array(32); identity[0] = 1
-    const trivial = new Uint8Array(64); trivial[0] = 1
-    expect(verifyEd25519Sync(identity, msg, trivial)).toBe(false)
-    expect(verifyEd25519Sync(pair.publicKeyBytes.subarray(0, 31), msg, sig)).toBe(false)
-    expect(verifyEd25519Sync(pair.publicKeyBytes, msg, sig.subarray(0, 63))).toBe(false)
+  it('rejects malformed, oversized and corrupted values identically in async and sync paths', async () => {
+    const pair = await generateSigningKeyPair(), other = await generateSigningKeyPair()
+    const message = utf8('authenticated bytes')
+    const signature = await signMLDSA65(pair.privateKey, message)
+    const changed = signature.slice(); changed[100]! ^= 1
+    const cases: readonly [Uint8Array, Uint8Array, Uint8Array][] = [
+      [pair.publicKeyBytes.subarray(1), message, signature],
+      [new Uint8Array(MLDSA65_PUBLIC_KEY_BYTES + 1), message, signature],
+      [new Uint8Array(32), message, new Uint8Array(64)],
+      [pair.publicKeyBytes, message, signature.subarray(1)],
+      [pair.publicKeyBytes, message, new Uint8Array(MLDSA65_SIGNATURE_BYTES + 1)],
+      [pair.publicKeyBytes, message, changed],
+      [other.publicKeyBytes, message, signature],
+      [pair.publicKeyBytes, utf8('other'), signature],
+    ]
+    for (const [key, msg, sig] of cases) {
+      clearMLDSA65Memo()
+      expect(verifyMLDSA65Sync(key, msg, sig)).toBe(false)
+      expect(await verifyMLDSA65(key, msg, sig)).toBe(false)
+    }
+    expect(isSigningPublicKeyHex(bytesToHex(pair.publicKeyBytes))).toBe(true)
+    expect(isSigningPublicKeyHex(bytesToHex(pair.publicKeyBytes).toUpperCase())).toBe(false)
+    expect(isSignatureHex(bytesToHex(signature))).toBe(true)
+    expect(isSignatureHex('00'.repeat(64))).toBe(false)
+  })
+
+  it('enforces extraction policy and erases revoked key handles', async () => {
+    const pair = await generateSigningKeyPair(false)
+    await expect(exportSigningPrivateKey(pair.privateKey)).rejects.toThrow('not extractable')
+    expect(signingPublicKey(pair.privateKey)).toEqual(pair.publicKeyBytes)
+    destroySigningPrivateKey(pair.privateKey)
+    await expect(signMLDSA65(pair.privateKey, utf8('after erase'))).rejects.toMatchObject({ code: 'INVALID_KEY' })
+    await expect(importSigningPrivateKey(new Uint8Array(31))).rejects.toThrow('32 bytes')
+    await expect(importSigningPublicKey(new Uint8Array(32))).rejects.toThrow('1952 bytes')
   })
 })

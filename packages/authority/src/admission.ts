@@ -1,5 +1,7 @@
+import { MLDSA65_PUBLIC_KEY_BYTES, isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
+import { signMLDSA65 } from '@chronolog/protocol'
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { canonicalClaimMessage, canonicalEventPayload, canonicalJson, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, HOST_PASS_CAPABILITIES, signClaim, verifyEd25519, type ComputationResult, type JsonValue } from '@chronolog/protocol'
+import { canonicalClaimMessage, canonicalEventPayload, canonicalJson, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, HOST_PASS_CAPABILITIES, signClaim, verifyMLDSA65, type ComputationResult, type JsonValue } from '@chronolog/protocol'
 import { hex, recordDigest, signRecord, verifyRecord, type Signed, type SigningIdentity } from './codec.js'
 
 /**
@@ -159,7 +161,7 @@ export async function signAdmissionMessage(
   signer: SigningIdentity,
 ): Promise<{ readonly signer: string; readonly signature: string }> {
   const msg = utf8(canonicalJson([domain, value]))
-  const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', signer.privateKey, new Uint8Array(msg)))
+  const sig = new Uint8Array(await signMLDSA65(signer.privateKey, new Uint8Array(new Uint8Array(msg))))
   return { signer: signer.publicKey, signature: bytesToHex(sig) }
 }
 
@@ -308,7 +310,7 @@ export interface HostAttestationPayload {
 /** The bytes a host attestation signs (what `chronolog/admission` verifies). */
 export function hostAttestationMessage(payload: HostAttestationPayload): Uint8Array {
   hex(payload.logId)
-  hex(payload.publicKey)
+  hex(payload.publicKey, MLDSA65_PUBLIC_KEY_BYTES)
   if (!Number.isSafeInteger(payload.expiresAtMs) || payload.expiresAtMs <= 0) {
     throw Object.assign(new Error('HOST_ATTESTATION_EXPIRY_INVALID'), { code: 'HOST_ATTESTATION_EXPIRY_INVALID' })
   }
@@ -325,7 +327,7 @@ export async function signHostAttestationV2<T extends HostAttestationPayload>(
 ): Promise<{ readonly payload: T; readonly signature: string }> {
   const captured = structuredClone(payload)
   const msg = hostAttestationMessage(captured)
-  const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', hostIdentity.privateKey, Uint8Array.from(msg).buffer))
+  const sig = new Uint8Array(await signMLDSA65(hostIdentity.privateKey, new Uint8Array(Uint8Array.from(msg).buffer)))
   return { payload: captured, signature: bytesToHex(sig) }
 }
 
@@ -354,14 +356,14 @@ export async function verifyHostAttestationV2<T extends HostAttestationPayload>(
   hostPublicKeyHex: string,
   expected: { readonly logId: string; readonly atMs: number },
 ): Promise<boolean> {
-  if (!/^[0-9a-f]{64}$/u.test(hostPublicKeyHex) || !/^[0-9a-f]{128}$/u.test(attestation.signature)) return false
+  if (!isSigningPublicKeyHex(hostPublicKeyHex) || !isSignatureHex(attestation.signature)) return false
   const p = attestation.payload
   if (p === null || typeof p !== 'object' || p.logId !== expected.logId) return false
   if (p.grant !== undefined && p.grant !== 'member') return false
   if (hostAttestationTimeError(p, expected.atMs) !== null) return false
   let msg: Uint8Array
   try { msg = hostAttestationMessage(p) } catch { return false }
-  return verifyEd25519(hexToBytes(hostPublicKeyHex), msg, hexToBytes(attestation.signature))
+  return verifyMLDSA65(hexToBytes(hostPublicKeyHex), msg, hexToBytes(attestation.signature))
 }
 
 /**

@@ -4,7 +4,7 @@ import { verifyObservationContributors } from './observation-contributors.js'
 import { OBSERVATION_LIMITS, assertObservationReplayBudget } from './observation-limits.js'
 import { normalizeObservationDisclosure, observationDisclosureId, readDisclosureComputations, disclosureVerdict } from './observation-disclosure.js'
 import { readReplayCheckpoint, readReplayDerivationShape } from './replay-derivation.js'
-import { canonicalJson, decodeLogGenesis, encodeLogGenesis, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, decodeLogGenesis, encodeLogGenesis, isSigningPublicKeyHex, type JsonValue } from '@chronolog/protocol'
 import { decodeDerivationNode, derivationInput, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import { readReplayHistory, readReplayHistoryIndex } from './history.js'
 import { projectObservation, readObservationCertificate, verifyObservationCertificate } from './observations.js'
@@ -75,7 +75,7 @@ export async function verifyPublicObservation(options: {
   let disclosure:JsonValue | undefined
   if(certificate.projection.kind==='device-authorized') {
     const administrator=(genesis.initialTopics.$admission as {administrator?:unknown} | null)?.administrator
-    if(typeof administrator==='string' && /^[0-9a-f]{64}$/.test(administrator)) {
+    if(isSigningPublicKeyHex(administrator)) {
       const fixed=await createDeviceRegistryGenesis({cas,administrator,salt:genesis.salt})
       if(equalBytes(encodeLogGenesis(genesis),encodeLogGenesis(fixed))) disclosure={target:certificate.projection.target,exportName:'device-registry',permitted:true,disclosure:'predicate'}
     }

@@ -11,10 +11,10 @@ import { createApplicationSession } from './runtime.js'
 import { openSnapshotBundle, type SnapshotBundleHeader } from './snapshot-codec.js'
 
 interface SavedEntry { readonly key: string; readonly value: string }
-const base = JSON.parse(gunzipSync(readFileSync(new URL('../../../test/fixtures/legacy-store/ce8-shared-store.json.gz', import.meta.url))).toString()) as {
+const base = JSON.parse(gunzipSync(readFileSync(new URL('../../../test/fixtures/legacy-store/pq650-shared-store.json.gz', import.meta.url))).toString()) as {
   readonly entriesSha256: string; readonly entries: readonly SavedEntry[]; readonly logs: readonly { readonly logId: string }[]
 }
-const delta = JSON.parse(gunzipSync(readFileSync(new URL('../../../test/fixtures/legacy-store/ce8-stale-cache-delta.json.gz', import.meta.url))).toString()) as {
+const delta = JSON.parse(gunzipSync(readFileSync(new URL('../../../test/fixtures/legacy-store/pq650-stale-cache-delta.json.gz', import.meta.url))).toString()) as {
   readonly source: string; readonly baseEntriesSha256: string; readonly changesSha256: string
   readonly logId: string; readonly moduleHash: string; readonly currentCache: string
   readonly changes: readonly SavedEntry[]; readonly deleted: readonly string[]
@@ -50,9 +50,9 @@ async function expectStale(store: MemoryBytesStore): Promise<void> {
   expect(await new ContentAddressedStore({ store }).get(delta.moduleHash, 'private')).not.toBeNull()
 }
 
-describe('saved ce8 facts newer than the own signed cache', () => {
+describe('saved current-suite legacy facts newer than the own signed cache', () => {
   it('freezes an explicit diagnostic before granting a partial state, while preserving other logs', async () => {
-    expect(delta.source).toBe('ce8f010b514f5fbcc69fa7e05a716e8c15d22427')
+    expect(delta.source).toBe('650ceada0a63fa8d6626f7423e6c1a057294e152')
     expect(delta.baseEntriesSha256).toBe(base.entriesSha256)
     expect(createHash('sha256').update(JSON.stringify([delta.changes, delta.deleted])).digest('hex')).toBe(delta.changesSha256)
     const { store, header } = await saved()

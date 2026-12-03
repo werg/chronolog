@@ -28,8 +28,8 @@ const publicFacts = (publicOps: readonly Uint8Array[]): SessionFacts => ({ publi
 async function fixture() {
   const [a, x] = await Promise.all([device(), device()])
   const created = await createLogGenesis({
-    creator: { publicKey: x.identity.publicKey, wrapKey: x.wrapKey.publicKey, pqWrapKey: x.pqWrapKey!.publicKey, reader: true, writer: true, administrator: true },
-    members: [{ publicKey: a.identity.publicKey, wrapKey: a.wrapKey.publicKey, pqWrapKey: a.pqWrapKey!.publicKey, reader: true, writer: true, administrator: true }],
+    creator: { publicKey: x.identity.publicKey, wrapKey: x.wrapKey.publicKey, reader: true, writer: true, administrator: true },
+    members: [{ publicKey: a.identity.publicKey, wrapKey: a.wrapKey.publicKey, reader: true, writer: true, administrator: true }],
     privateLog: true,
     topics: { notes: { module: 'chronolog/crdt', export: 'lwwMap' } },
     snapshotTrust: 'administrators',
@@ -47,7 +47,7 @@ async function fixture() {
   let ts = 1_000n
   const tick = (): bigint => (ts += 10n)
   const reader = await device()
-  await (await sa.admitMember({ publicKey: reader.identity.publicKey, wrapKey: reader.wrapKey.publicKey, pqWrapKey: reader.pqWrapKey!.publicKey, reader: true, writer: false, authorTimestampMs: tick() })).materialized()
+  await (await sa.admitMember({ publicKey: reader.identity.publicKey, wrapKey: reader.wrapKey.publicKey, reader: true, writer: false, authorTimestampMs: tick() })).materialized()
   for (let i = 0; i < 3; i++) await (await sa.command('set', { key: `n${i}`, value: i }, { authorTimestampMs: tick() })).materialized()
   // Bundles `a` seals while it is still an administrator (an old frontier, once `a` is removed).
   const appBundle = (await sa.exportMaterializedSnapshot())!

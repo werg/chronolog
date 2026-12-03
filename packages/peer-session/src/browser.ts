@@ -25,3 +25,5 @@ export {
   createIndexedDbSnapshotStorage,
   type ProfileViewStorage,
 } from './browser-profile.js'
+
+export { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, SIGNING_ALGORITHM, isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol/primitives'

@@ -37,7 +37,8 @@ interface LegacyFixture {
 
 // Actual old-package output, including synthetic device keys and signed local caches. It must
 // never be recreated using current production code: that would erase the upgrade regression.
-const fixture = JSON.parse(gunzipSync(readFileSync(new URL('../../../test/fixtures/legacy-store/ce8-shared-store.json.gz', import.meta.url))).toString()) as LegacyFixture
+const fixture = JSON.parse(gunzipSync(readFileSync(new URL('../../../test/fixtures/legacy-store/pq650-shared-store.json.gz', import.meta.url))).toString()) as LegacyFixture
+const classicalFixture = JSON.parse(gunzipSync(readFileSync(new URL('../../../test/fixtures/legacy-store/ce8-shared-store.json.gz', import.meta.url))).toString()) as LegacyFixture
 const closes = new Set<ApplicationSession>()
 afterEach(async () => { for (const session of closes) await session.close(); closes.clear() })
 
@@ -66,9 +67,34 @@ async function close(session: ApplicationSession): Promise<void> {
   closes.delete(session)
 }
 
-describe('saved stores written by ce8f010b', () => {
+describe('saved pre-cutover identities', () => {
+  it.each([false, true])('rejects the real Ed25519 device without replacing or modifying any saved bytes (create=%s)', async create => {
+    expect(classicalFixture.source).toBe('ce8f010b514f5fbcc69fa7e05a716e8c15d22427')
+    expect(createHash('sha256').update(JSON.stringify(classicalFixture.entries)).digest('hex')).toBe(classicalFixture.entriesSha256)
+    const store = new MemoryBytesStore()
+    await store.putMany(classicalFixture.entries.map(({ key, value }) => ({ key, value: Uint8Array.from(Buffer.from(value, 'base64')) })))
+    const before = await store.entries()
+    await expect(openApplicationDevice({ store, ...(create ? { create: true as const } : {}) })).rejects.toThrow('APPLICATION_DEVICE_INVALID')
+    expect(await store.entries()).toEqual(before)
+    expect(await store.keys('cas-retention/')).toEqual([])
+  })
+
+  it('does not rebind a saved classical data store to a newly created post-quantum device', async () => {
+    const store = new MemoryBytesStore()
+    await store.putMany(classicalFixture.entries.map(({ key, value }) => ({ key, value: Uint8Array.from(Buffer.from(value, 'base64')) })))
+    const before = await store.entries()
+    const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true,
+      openStorage: () => ({ store, close() {} }),
+    })
+    try { await expect(device.openStorage()).rejects.toThrow('APPLICATION_DATA_STORAGE_BINDING_INVALID') }
+    finally { await device.close() }
+    expect(await store.entries()).toEqual(before)
+  })
+})
+
+describe('saved stores written by 650ceada', () => {
   it('contains authentic pre-grant bytes and two independently signed, folded local caches', async () => {
-    expect(fixture.source).toBe('ce8f010b514f5fbcc69fa7e05a716e8c15d22427')
+    expect(fixture.source).toBe('650ceada0a63fa8d6626f7423e6c1a057294e152')
     expect(createHash('sha256').update(JSON.stringify(fixture.entries)).digest('hex')).toBe(fixture.entriesSha256)
     const store = await savedStore(new MemoryBytesStore()), device = await openApplicationDevice({ store })
     try {

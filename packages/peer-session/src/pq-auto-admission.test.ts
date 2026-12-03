@@ -19,10 +19,10 @@ describe('host-attested auto-admission into an X-Wing epoch', () => {
     const [creator, member, device, host] = await Promise.all([0, 1, 2, 3].map(() => openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
     const created = await createLogGenesis({
       creator: {
-        publicKey: creator!.identity.publicKey, wrapKey: creator!.wrapKey.publicKey, pqWrapKey: creator!.pqWrapKey!.publicKey,
+        publicKey: creator!.identity.publicKey, wrapKey: creator!.wrapKey.publicKey,
         reader: true, writer: true, administrator: true, publisher: true,
       },
-      members: [{ publicKey: member!.identity.publicKey, wrapKey: member!.wrapKey.publicKey, pqWrapKey: member!.pqWrapKey!.publicKey, reader: true, writer: true }],
+      members: [{ publicKey: member!.identity.publicKey, wrapKey: member!.wrapKey.publicKey, reader: true, writer: true }],
       privateLog: true,
       admission: { hostKey: host!.identity.publicKey, accounts: [ACCOUNT], grant: { reader: true, writer: true, administrator: false } },
       keysPolicy: { minSuite: KEY_BOX_SUITE_XWING },
@@ -42,7 +42,6 @@ describe('host-attested auto-admission into an X-Wing epoch', () => {
       logId: created.logId,
       publicKey: device!.identity.publicKey,
       wrapKey: device!.wrapKey.publicKey,
-      pqWrapKey: device!.pqWrapKey!.publicKey,
       accountId: ACCOUNT,
       issuedAt: Date.now(),
       expiresAtMs: Date.now() + 600_000,
@@ -50,7 +49,6 @@ describe('host-attested auto-admission into an X-Wing epoch', () => {
     const admission = {
       publicKey: device!.identity.publicKey,
       wrapKey: device!.wrapKey.publicKey,
-      pqWrapKey: device!.pqWrapKey!.publicKey,
       reader: true, writer: true, administrator: false,
       attestation,
     }

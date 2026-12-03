@@ -1,6 +1,12 @@
 # Upgrading existing device stores
 
-The shared-CAS ownership and private-scope format can reopen stores with complete device-signed local caches written by the earlier `ce8f010b` peer-session package, without supplying their genesis, reducer code, content or CAS nodes again. The upgrade keeps original CAS hashes, signed operations, device keys, application state and encrypted attachment references. It runs before a session imports supplied nodes or publishes a new genesis.
+The shared-CAS ownership and private-scope format can reopen **current-cryptography stores** with complete device-signed local caches and an older unscoped CAS layout. The clean `650ceada` post-quantum package is a verified example: it already uses ML-DSA-65 identities and mandatory X-Wing wrapping, but writes raw private CAS bodies without a retention catalogue. Such stores can reopen without supplying their genesis, reducer code, content or CAS nodes again. The upgrade keeps original CAS hashes, signed operations, device keys, application state and encrypted attachment references. It runs before a session imports supplied nodes or publishes a new genesis.
+
+## Cryptographic cutover
+
+This is a storage-ownership upgrade within the current cryptographic contract. It does not convert or accept Ed25519 identities, classical-only wrapping keys, or old signatures. The [post-quantum cutover](POST_QUANTUM_CRYPTOGRAPHY.md) intentionally provides no old-key migration or verification fallback.
+
+A saved pre-cutover device, including the actual `ce8f010b` fixture, is rejected by `openApplicationDevice` with `APPLICATION_DEVICE_INVALID` before storage migration or writes. Passing `create: true` does not replace that device. A fresh post-quantum identity cannot take over its data store: the existing storage binding rejects the mismatch with `APPLICATION_DATA_STORAGE_BINDING_INVALID`. Original records remain unchanged for separate recovery or export with a compatible historical runtime; they are not silently relabeled as post-quantum data. Keep that recovery separate from current-format stores and never clear identity or migration metadata to force an open.
 
 ## The upgrade boundary
 
@@ -62,6 +68,6 @@ For host-maintained non-session stores, `CasRetention.bootstrapLegacy({ beforePr
 
 ## Verification
 
-The checked-in [historical fixture](../test/fixtures/legacy-store/README.md) was produced and reopened by the actual clean `ce8f010b` package. It contains two private logs, shared and distinct private modules, encrypted reducer registries, application state, attachments, folded outcome pages and checkpoints, plus unattributed private bytes and a public pointer to private content.
+The checked-in [current-suite historical fixture](../test/fixtures/legacy-store/README.md) was produced and reopened by the actual clean `650ceada` package. It contains two private logs, shared and distinct private modules, encrypted reducer registries, application state, attachments, folded outcome pages and checkpoints, plus unattributed private bytes and a public pointer to private content. A separate original `ce8f010b` fixture checks rejection without replacing its identity or changing any stored byte; it is not a successful post-quantum upgrade fixture.
 
 Session regressions verify the fixture's original signatures before exercising current-version reopen, new writes, cross-log isolation, conservative collection, lost acknowledgements and recovery errors. The generated `@chronolog/verify` property tries new origins, application aliases, bare hashes, CAS references and linked pointers before and after reopening. `LegacyStoreMigration.tla` checks frozen selection, complete physical retention before collection, crash/resume and the absence of grants for new scopes; mutation tests require the checker to reject widened selection and premature collection. Records tests also interrupt a 65,537-node bootstrap across backend transaction limits. Browser storage qualification exercises the old-connection fence, blocked upgrade, downgrade rejection and retained bytes after retry.

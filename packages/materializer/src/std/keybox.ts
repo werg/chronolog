@@ -2,32 +2,29 @@
  * Standard `chronolog/keybox` module: the one shared definition of HPKE lockbox suites and lockbox
  * validation used by `chronolog/groups` (both the public `$keys` and private key-group registries).
  *
- * - Flat lockbox suites: `hpke-x25519-aes256gcm` (RFC 9180 DHKEM(X25519)) and `hpke-xwing-aes256gcm`
- *   (RFC 9180 with the X-Wing KEM 0x647a). Every box names its suite explicitly and never inherits
- *   an epoch's suite; the encapsulated key length must match it (32 / 1120 bytes), and a box below
- *   the group's \`minSuite\` is rejected, never relabeled.
+ * - The sole flat suite is `hpke-xwing-aes256gcm` (RFC 9180 with X-Wing KEM 0x647a).
+ *   Every box names its suite explicitly; encapsulations are exactly 1120 bytes.
+ *   Classical-only and unknown suites are rejected, never relabeled.
  * - Tree suites (`hpke-tree-*`) describe key-group tree epochs and are never valid for a single box.
  * - `validateBoxesMap` enforces that every recipient is eligible (callback) and holds a wrap key of
  *   the box's suite, so writers cannot address lockboxes to non-members.
  */
 export const STD_KEYBOX_SOURCE = `
 export const HEX32 = /^[0-9a-f]{64}$/;
+export const HEX_PUBLIC_KEY = /^[0-9a-f]{3904}$/;
+const HEX_WRAP_KEY = /^[0-9a-f]{2432}$/;
 export const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const HEX_DATA = /^(?:[0-9a-f]{2})+$/;
 
-export const SUITE_X25519 = 'hpke-x25519-aes256gcm';
 export const SUITE_XWING = 'hpke-xwing-aes256gcm';
-export const TREE_SUITE_X25519 = 'hpke-tree-x25519-aes256gcm';
 export const TREE_SUITE_XWING = 'hpke-tree-xwing-aes256gcm';
-export const FLAT_SUITES = [SUITE_X25519, SUITE_XWING];
-export const TREE_SUITES = [TREE_SUITE_X25519, TREE_SUITE_XWING];
+export const FLAT_SUITES = [SUITE_XWING];
+export const TREE_SUITES = [TREE_SUITE_XWING];
 export const SUITE_RANK = {
-  [SUITE_X25519]: 1,
-  [TREE_SUITE_X25519]: 1,
   [SUITE_XWING]: 2,
   [TREE_SUITE_XWING]: 2,
 };
-const ENC_HEX_LENGTH = { [SUITE_X25519]: 64, [SUITE_XWING]: 2240 };
+const ENC_HEX_LENGTH = { [SUITE_XWING]: 2240 };
 
 export function isTreeSuite(suite) {
   return TREE_SUITES.includes(suite);
@@ -41,7 +38,7 @@ export function normalizeSuite(raw, fallback) {
 }
 
 export function suiteAtLeast(suite, minSuite) {
-  return SUITE_RANK[suite] >= SUITE_RANK[minSuite || SUITE_X25519];
+  return SUITE_RANK[suite] >= SUITE_RANK[minSuite || SUITE_XWING];
 }
 
 /**
@@ -65,7 +62,7 @@ export function validateBox(box, minSuite) {
 /** A recipient must hold a wrap key of the box's suite (when its member record is known). */
 export function recipientHoldsSuiteKey(member, suite) {
   if (!member) return true;
-  return suite === SUITE_XWING ? typeof member.pqWrapKey === 'string' : typeof member.wrapKey === 'string';
+  return suite === SUITE_XWING && typeof member.wrapKey === 'string' && HEX_WRAP_KEY.test(member.wrapKey);
 }
 
 /**
@@ -78,7 +75,7 @@ export function validateBoxesMap(raw, options) {
   const recipient = options && typeof options.recipient === 'function' ? options.recipient : () => true;
   const out = {};
   for (const [pk, rawBox] of Object.entries(raw)) {
-    if (!HEX32.test(pk)) return { ok: false, code: 'boxes_invalid' };
+    if (!HEX_PUBLIC_KEY.test(pk)) return { ok: false, code: 'boxes_invalid' };
     const res = validateBox(rawBox, minSuite);
     if (!res.ok) return res;
     const rec = recipient(pk);

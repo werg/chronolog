@@ -766,8 +766,8 @@ describe('Phase 1 & 2 — Tier 0 Pack DX, $seals.specs Ratchets, closedImports, 
     const casA = `cas:sha256-${'a'.repeat(64)}`
     const casB = `cas:sha256-${'b'.repeat(64)}`
     const casC = `cas:sha256-${'c'.repeat(64)}`
-    const key1 = '1'.repeat(64)
-    const key2 = '2'.repeat(64)
+    const key1 = '1'.repeat(3904)
+    const key2 = '2'.repeat(3904)
 
     const payloadArb: fc.Arbitrary<JsonValue> = fc.oneof(
       fc.record({ action: fc.constant('sealReducer'), topic: fc.constantFrom('orders', 'ledger', '') }),

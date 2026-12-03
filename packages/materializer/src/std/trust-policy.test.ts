@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex } from '@chronolog/canonical'
-import { generateEd25519KeyPair, operationIdDigest, type JsonValue, type LogGenesis, type OperationCore } from '@chronolog/protocol'
+import { generateSigningKeyPair, operationIdDigest, type JsonValue, type LogGenesis, type OperationCore } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { TopicKernel } from '../kernel.js'
 import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from '../quickjs-sandbox.js'
@@ -14,7 +14,7 @@ const LIMITS = { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1_048_576
  */
 describe('page trust policy (snapshotTrust) across admission presets', () => {
   it.each(['openAdmission', 'attestedAdmission', 'multisigAdmission'] as const)('%s keeps snapshotTrust through queries and writes', async preset => {
-    const admin = await generateEd25519KeyPair()
+    const admin = await generateSigningKeyPair()
     const pk = bytesToHex(admin.publicKeyBytes)
     const member = { publicKey: pk, reader: true, writer: true, administrator: true, publisher: true }
     const state: Record<string, JsonValue> = preset === 'openAdmission'
