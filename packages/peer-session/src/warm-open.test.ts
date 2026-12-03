@@ -259,7 +259,9 @@ describe('warm open reads keys, not history', () => {
 })
 
 describe('warm open lists what did not fold', () => {
-  it('lists the same number of store keys whatever the history length (fact packs)', async () => {
+  // V8 coverage instruments 288 signed/encrypted setup operations; the assertions
+  // bound store I/O, so allow their setup cost without changing those bounds.
+  it('lists the same number of store keys whatever the history length (fact packs)', { timeout: 120_000 }, async () => {
     const [a, b] = await Promise.all([member(), member()])
     const created = await createLogGenesis({
       creator: { publicKey: a.identity.publicKey, wrapKey: a.wrap.publicKey, reader: true, writer: true, administrator: true },
