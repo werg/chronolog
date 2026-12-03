@@ -73,6 +73,11 @@ jobs:
           mkdir -p proofs/device-registry/target/debug
           cp proofs/device-registry/target/reproducible/debug/replay proofs/device-registry/target/debug/replay
           CHRONOLOG_ZK_EXECUTOR=proofs/device-registry/target/reproducible/release/chronolog-device-registry-prover node --import tsx packages/verify/src/device-registry-replay-differential.ts
+      - name: Require freshly built artifacts to match the committed verifier and image pins
+        run: >-
+          git diff --exit-code --
+          packages/materializer/src/device-registry-proof-artifact.ts
+          proofs/device-registry/verifier/src/image-id.rs
       - name: Preserve exact native runtime and verifier artifacts
         run: |
           source "$RUNNER_TEMP/chronolog-risc0/env.sh"
@@ -241,7 +246,8 @@ jobs:
       - name: Test the exact freshly built pinned verifier
         run: |
           test "$(cat artifacts/proof-build/source.txt)" = "$(git rev-parse HEAD)"
-          cp artifacts/proof-build/device-registry-proof-artifact.ts packages/materializer/src/device-registry-proof-artifact.ts
+          cmp artifacts/proof-build/device-registry-proof-artifact.ts packages/materializer/src/device-registry-proof-artifact.ts
+          cmp artifacts/proof-build/image-id.rs proofs/device-registry/verifier/src/image-id.rs
           node tools/test-device-registry-proof-platforms.mjs --build artifacts/proof-build --receipts artifacts/proof-receipts --workerd-package artifacts/pq-runtime/node_modules/workerd
       - uses: actions/upload-artifact@v6
         if: always()

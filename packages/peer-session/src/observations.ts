@@ -3,7 +3,7 @@ import { bytesToHex } from '@chronolog/canonical'
 import { decodeSignedOperation, verifySignedOperation, type JsonValue, type LogGenesis, type SignedOperation } from '@chronolog/protocol'
 import { decodeCasNode, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import {
-  reconcileReplayObservations, verifyPublicObservation, observationEvidenceRefs, observationContextKey, VerifiedObservationContext, normalizeObservationDisclosure, observationDisclosureId, observationId, putObservationDisclosure, createObservationCertificate, createReplayCheckpoint, normalizeObservationCertificate,
+  reconcileReplayObservations, resolveObservationCoverage, joinObservationCoverage, verifyPublicObservation, observationEvidenceRefs, observationContextKey, VerifiedObservationContext, normalizeObservationDisclosure, observationDisclosureId, observationId, putObservationDisclosure, createObservationCertificate, createReplayCheckpoint, normalizeObservationCertificate,
   putObservationCertificate,
   type ObservationCertificate, type ObservationDisclosure, type ObservationProjection, type QuickJsSandboxOptions, type VerifiedObservation,
 } from '@chronolog/materializer'
@@ -224,7 +224,14 @@ export class SessionObservations {
     let reconciled=0,pending=0
     for (const group of groups.values()) {
       let certificate
-      try {certificate=await reconcileReplayObservations(group.certificates,{fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,cas:this.options.cas,sandboxOptions:this.options.sandboxOptions(),support:[...groups.values()].flatMap(g=>g.certificates).filter(c=>c.source===group.certificates[0]!.source)})}
+      try {
+        const support=[...groups.values()].flatMap(g=>g.certificates).filter(c=>c.source===group.certificates[0]!.source)
+        // Every input above was strictly verified in this call. A settled projection
+        // needs no new union proof; avoid replaying the source again for each such
+        // projection. New coverage from any projection still forces reconciliation.
+        if (resolveObservationCoverage(group.certificates,joinObservationCoverage(support.map(c=>c.coverage))).status !== 'reconciling') continue
+        certificate=await reconcileReplayObservations(group.certificates,{fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,cas:this.options.cas,sandboxOptions:this.options.sandboxOptions(),support})
+      }
       catch {pending++;continue}
       if (certificate === null) continue
       const out:string[]=[]

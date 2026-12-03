@@ -34,6 +34,7 @@ const fixtures = await Promise.all(['projection', 'admission'].map(async name =>
   const expected = JSON.parse(journal.toString('utf8'))
   const independent = JSON.parse(await readFile(join(root, 'proofs/device-registry/fixtures', name === 'admission' ? 'admission/expected.json' : 'expected.json'), 'utf8'))
   assert.deepEqual(expected, independent, `${name}: actual journal must match independently replayed fixture`)
+  assert.equal(expected.valid, true, `${name}: the positive fixture must prove authorization`)
   return { name, receipt: [...receipt], unresolved: [...unresolved], journal: [...journal], expected }
 }))
 const input = { wasm: [...raw], metered: [...metered], fixtures }
@@ -66,7 +67,7 @@ for (const fixture of fixtures) {
   new Uint8Array(e.memory.buffer, receipt, fixture.receipt.length).set(fixture.receipt)
   new Uint8Array(e.memory.buffer, journal, fixture.journal.length).set(fixture.journal)
   assert.equal(e.chronolog_zk_verify(receipt, fixture.receipt.length, journal, fixture.journal.length), 1)
-  assert.ok(e.memory.buffer.byteLength <= 64 * 1024 * 1024)
+  assert.ok(e.memory.buffer.byteLength <= 16 * 1024 * 1024)
   report.rawVerifier.push({ fixture: fixture.name, peakLinearMemoryBytes: e.memory.buffer.byteLength })
 }
 

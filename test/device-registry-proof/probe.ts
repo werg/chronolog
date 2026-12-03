@@ -54,8 +54,8 @@ export async function runProofPlatformProbe(input: ProofPlatformInput, mode: 'dy
     const results = []
     for (const fixture of input.fixtures) {
       const proof = { receipt: Uint8Array.from(fixture.receipt), journal: Uint8Array.from(fixture.journal) }
-      const fuel = new FuelMeter(8_000_000)
-      const actual = verifier.verify(proof, fixture.expected, { fuel, maxMemoryBytes: 64 * 1024 * 1024 })
+      const fuel = new FuelMeter(2_000_000)
+      const actual = verifier.verify(proof, fixture.expected, { fuel, maxMemoryBytes: 16 * 1024 * 1024 })
       require(JSON.stringify(actual) === JSON.stringify(fixture.expected), `${fixture.name}: wrong public statement`)
       require(fuel.used > 100 && !fuel.exhausted, `${fixture.name}: proof verification was not metered`)
       rejects(() => verifier.verify({ ...proof, receipt: Uint8Array.from(fixture.unresolved) }, fixture.expected), 'DEVICE_PROOF_INVALID')
@@ -67,7 +67,7 @@ export async function runProofPlatformProbe(input: ProofPlatformInput, mode: 'dy
       let unknown = '00'.repeat(32)
       while (fixture.expected.coverage.includes(unknown)) unknown = sha256Sync(new TextEncoder().encode(unknown)).reduce((s, b) => s + b.toString(16).padStart(2, '0'), '')
       rejects(() => verifier.verify(proof, { ...fixture.expected, coverage: [...fixture.expected.coverage, unknown] }), 'DEVICE_PROOF_COVERAGE_INCOMPLETE')
-      rejects(() => verifier.verify(proof, fixture.expected, { maxMemoryBytes: 32 * 1024 * 1024 }), 'DEVICE_PROOF_MEMORY_LIMIT')
+      rejects(() => verifier.verify(proof, fixture.expected, { maxMemoryBytes: 8 * 1024 * 1024 }), 'DEVICE_PROOF_MEMORY_LIMIT')
       const exhausted = new FuelMeter(1)
       rejects(() => verifier.verify(proof, fixture.expected, { fuel: exhausted }), 'FUEL_EXHAUSTED')
       require(exhausted.exhausted, 'Exhaustion did not latch')
@@ -90,7 +90,7 @@ export async function runProofPlatformProbe(input: ProofPlatformInput, mode: 'dy
       const trailing = new Uint8Array(proof.receipt.length + 1); trailing.set(proof.receipt)
       rejects(() => verifier.verify({ ...proof, receipt: trailing }, fixture.expected), 'DEVICE_PROOF_INVALID')
       // A failed/trapped verification must not poison the next fresh instance.
-      const again = new FuelMeter(8_000_000)
+      const again = new FuelMeter(2_000_000)
       require(JSON.stringify(verifier.verify(proof, fixture.expected, { fuel: again })) === JSON.stringify(actual), 'Recovery after rejection failed')
       require(again.used === fuel.used, 'Fuel use was not deterministic across invocations')
       results.push({ fixture: fixture.name, fuelUsed: fuel.used, receiptBytes: proof.receipt.length,

@@ -225,7 +225,7 @@ are retained for reproducible comparison. No fixture asserts a completed proof.
 
 The build generates import-free raw and instrumented WASM only under `artifacts/`
 and records its image/hashes in `device-registry-proof-artifact.ts`. The prototype
-has a 64 MiB declared memory maximum, a 1 MiB receipt input cap and a 32 KiB
+has a 16 MiB declared memory maximum, a 1 MiB receipt input cap and a 32 KiB
 journal cap. Verification fuel and memory must be measured with complete new
 receipts before any runtime budget is selected. The 128-operation witness cap is
 not a promise that every history fits those separate limits.
@@ -245,7 +245,10 @@ During the December 2026 cutover:
 - Both current fixture generators ran. The baseline single-add witness used 64
   segments and 13,678,040 user cycles. With the reviewed accelerator, the same
   witness uses 31 segments and 6,241,552 cycles; admission uses 31 segments and
-  6,230,543 cycles. Each has one 237-permutation Keccak batch at po2=16.
+  6,222,892 cycles. Each has one Keccak batch at po2=16.
+  The admission fixture embeds the current full-width admission validator and
+  a generated X-Wing public key; its target admission, write, blind-host parity
+  and revocation also pass independently through strict signed-history replay.
 - All 144 SHAKE comparisons and 24 native/QuickJS/isolated accelerated guest
   history cases passed. The production producer checks the captured Keccak
   assumption root against the exact guest execution claim, including multi-batch
@@ -254,6 +257,12 @@ During the December 2026 cutover:
 - The current strict raw verifier built at 1,576,536 bytes and the metered
   verifier at 1,689,302 bytes. Their recorded hashes identify experimental builds,
   not qualified assets.
+- The exact 16 MiB verifier build passed thirteen preliminary checks each in
+  Node, Chromium and workerd with a two-million-unit fuel budget. The probe
+  contains a real independently verified intermediate STARK and must reject its
+  incomplete final claim. Its expensive verification path consumed 51,474 fuel
+  units and peaked at 2,490,368 bytes of linear memory in all three runtimes.
+  These measurements do not substitute for the two complete positive receipts.
 - Concurrent four-thread and three-thread proving attempts lost the prover IPC
   channel after approximately 195 and 353 seconds. The cause was not established;
   those failures are not reported as proof verification failures or confirmed OOM.
@@ -270,7 +279,9 @@ During the December 2026 cutover:
 - The accelerated checkpoint driver prepared and reopened the same 31-segment
   execution without altering its randomized assets. A different witness,
   modified Keccak transcript and excessive segment count were rejected before
-  proving. Reusing actual proved work still requires the complete receipt run.
+  proving. After a disk-space interruption and a coordinated pause, it verified
+  and reused the saved real Keccak, segment, lift and prefix-join receipts before
+  continuing. The complete receipt run is still in progress.
 
 The ordinary test suite checks fail-closed proof boundaries, the candidate
 source/template relationship, actual strict replay, cold observation contexts,

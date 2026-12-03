@@ -34,7 +34,7 @@ const image = spawnSync(prover, ['image'], { encoding: 'utf8' })
 if (image.status !== 0 || !/^pub const IMAGE_ID: \[u32; 8\] = \[[0-9, ]+\];\s*$/.test(image.stdout)) throw new Error('Invalid guest image ID output')
 await writeFile(new URL('verifier/src/image-id.rs', workspace), `// Generated from the pinned guest; never supplied by a proof publisher.\n${image.stdout}`)
 run(['+1.93.1', 'build', '--locked', '--manifest-path', manifest, '-p', 'chronolog-device-registry-verifier', '--target', 'wasm32-unknown-unknown', '--release'], {
-  env: { ...reproducibleEnv, RUSTFLAGS: '-C link-arg=--max-memory=67108864' },
+  env: { ...reproducibleEnv, RUSTFLAGS: '-C link-arg=--max-memory=16777216' },
 })
 const wasmPath = new URL('target/reproducible/wasm32-unknown-unknown/release/chronolog_device_registry_verifier.wasm', workspace)
 const bytes = await readFile(wasmPath)

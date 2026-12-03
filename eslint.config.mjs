@@ -9,6 +9,7 @@ export default tseslint.config(
       ".chronolog/**",
       "coverage/**",
       "artifacts/**",
+      "proofs/device-registry/artifacts/**",
       "bench/**",
       "dist/**",
       "node_modules/**",

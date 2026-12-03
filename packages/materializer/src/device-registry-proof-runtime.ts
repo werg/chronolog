@@ -67,8 +67,8 @@ export async function createPinnedDeviceRegistryProofVerifier(wasm: Uint8Array |
   if (WebAssembly.Module.imports(module).length !== 0) throw new Error('DEVICE_PROOF_AMBIENT_IMPORTS')
   return {
     verify(input, requirement, limits = {}) {
-      if (!Number.isSafeInteger(limits.maxMemoryBytes ?? 64 * 1024 * 1024) || (limits.maxMemoryBytes ?? 64 * 1024 * 1024) < 64 * 1024 * 1024) throw new Error('DEVICE_PROOF_MEMORY_LIMIT')
-      const fuel = limits.fuel ?? new FuelMeter(8_000_000)
+      if (!Number.isSafeInteger(limits.maxMemoryBytes ?? 16 * 1024 * 1024) || (limits.maxMemoryBytes ?? 16 * 1024 * 1024) < 16 * 1024 * 1024) throw new Error('DEVICE_PROOF_MEMORY_LIMIT')
+      const fuel = limits.fuel ?? new FuelMeter(2_000_000)
       const receiptInput = input.receipt, journalInput = input.journal
       if (!(receiptInput instanceof Uint8Array) || receiptInput.length === 0 || receiptInput.length > 1024 * 1024 || !(journalInput instanceof Uint8Array) || journalInput.length > 32768) throw new Error('DEVICE_PROOF_BYTES_INVALID')
       // Parse and verify the same owned bytes, even if a caller uses a shared
