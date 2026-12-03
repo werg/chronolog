@@ -49,7 +49,13 @@ export interface SignalStreamSelector {
   readonly endpointIncarnation?: string
   readonly target?: string
 }
-export interface SignalSendOptions { readonly ttlMs?: number; readonly signal?: AbortSignal; readonly stream?: SignalStream }
+export interface SignalSendOptions {
+  readonly ttlMs?: number
+  readonly signal?: AbortSignal
+  readonly stream?: SignalStream
+  /** Await at least one route handoff even with local echo; never a remote receipt or processing acknowledgement. */
+  readonly awaitDispatch?: boolean
+}
 export interface SignalSubscribeOptions {
   readonly topics?: readonly string[]
   /** OR of bounded exact selectors, applied before latest coalescing. */
@@ -234,6 +240,8 @@ export class SignalChannel implements Signals {
   send(topic: string, payload: SignalPayload, options: SignalSendOptions = {}): Promise<EphemeralSignal> {
     try {
       if (typeof options !== 'object' || options === null) throw new SignalError('SIGNAL_OPTIONS_INVALID')
+      if (options.awaitDispatch !== undefined && typeof options.awaitDispatch !== 'boolean') throw new SignalError('SIGNAL_OPTIONS_INVALID')
+      const awaitDispatch = options.awaitDispatch === true
       this.#assertOpen(); options.signal?.throwIfAborted()
       if (this.#routes.size === 0 && this.#options.localEcho !== true) throw new SignalError('SIGNAL_ROUTE_UNAVAILABLE')
       const routes = [...this.#routes]
@@ -271,15 +279,14 @@ export class SignalChannel implements Signals {
           this.#assertFresh(value)
           if (!this.#remember(value)) throw new SignalError('SIGNAL_BACKPRESSURE')
           const local = this.#options.localEcho === true
-          if (local) {
-            this.#deliver(value, frame.length)
+          if (local) this.#deliver(value, frame.length)
+          if (local && !awaitDispatch) {
             // Local attachments must not wait behind an unavailable network route.
             if (routes.length > 0) void this.#dispatch({ value, authorization, frame }, routes, signal, false).catch(() => undefined)
-          }
-          if (!local && !await this.#dispatch({ value, authorization, frame }, routes, signal, true)) {
-            // Every route explicitly refused before dispatch. No future loop can
-            // replay this intent; retain its sequence but release replay budget.
-            this.#forget(value)
+          } else if (!await this.#dispatch({ value, authorization, frame }, routes, signal, true)) {
+            // Only an intent that nobody observed can release replay budget.
+            // Local echo remains delivered even when the required route refuses.
+            if (!local) this.#forget(value)
             throw new SignalError('SIGNAL_BACKPRESSURE')
           }
           return structuredClone(value)

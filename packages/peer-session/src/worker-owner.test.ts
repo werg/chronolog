@@ -158,6 +158,28 @@ it('live signals cross bounded facade subscriptions with authenticated endpoint 
   expect((await f.client.readEvents()).events).toHaveLength(0)
 })
 
+it('the owner facade preserves explicit route-dispatch waiting and immediate authenticated local echo', async () => {
+  const f = await fixture()
+  await expect(f.client.signals.send('typing', 'no route', { awaitDispatch: true })).rejects.toThrow('SIGNAL_ROUTE_UNAVAILABLE')
+  let release!: () => void, entered!: () => void, completed = false
+  const gate = new Promise<void>(resolve => { release = resolve }), started = new Promise<void>(resolve => { entered = resolve })
+  const route = f.session.signals.attachRoute({ async trySend() { entered(); await gate; return true } })
+  const iterator = f.session.signals.subscribe()[Symbol.asyncIterator]()
+  try {
+    const next = iterator.next()
+    const sending = f.client.signals.send('typing', 'await route', { awaitDispatch: true, stream: { streamId: 'draft', endpointId: 'forged' } })
+    void sending.then(() => { completed = true }, () => undefined)
+    const echoed = (await next).value
+    expect(echoed?.payload).toBe('await route')
+    expect(echoed?.stream?.endpointId).toBe(f.client.endpoint?.endpointId)
+    await started
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(completed).toBe(false)
+    release()
+    expect(await sending).toEqual(echoed)
+  } finally { release(); route.close(); await iterator.return?.() }
+})
+
 it('diagnostic-only attachments cannot exercise owner admission or extension authority', async () => {
   const f = await fixture({ capabilities: ['diagnostics'] })
   expect(f.client.status.canAuthor).toBe(false)
