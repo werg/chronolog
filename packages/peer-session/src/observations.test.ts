@@ -159,6 +159,30 @@ describe('session sharing', () => {
     expect((await target.session.keysNeedsRotation()).needsRotation).toBe(true)
   })
 
+  it('records removed historical recipients without requiring a current wrapping key', async () => {
+    const target=await open(true)
+    const removed=await openApplicationDevice({store:new MemoryBytesStore(),create:true})
+    const exposedKey=new Uint8Array(32).fill(91)
+    try {
+      await target.session.rotateEpoch({newEpochKey:exposedKey})
+      await target.session.admitMember({publicKey:removed.identity.publicKey,wrapKey:removed.wrapKey.publicKey,reader:true})
+      await target.session.removeMember(removed.identity.publicKey)
+      expect(target.session.member(removed.identity.publicKey)).toBeNull()
+      await expect(target.session.recordKeyExposures()).resolves.toBeUndefined()
+      const exposures=(await target.session.exportFacts()).evidence.filter(e=>e.kind==='key-exposure')
+      expect(exposures.some(e=>{
+        const recipient=(e.payload as {recipient?:{publicKey?:string;wrapKey?:string}}).recipient
+        return recipient?.publicKey===removed.identity.publicKey && recipient.wrapKey===undefined
+      })).toBe(true)
+      // Recording an old exposure neither readmits its holder nor grants a fresh epoch.
+      expect(target.session.isReader(removed.identity.publicKey)).toBe(false)
+      expect((await target.session.keysNeedsRotation()).needsRotation).toBe(false)
+      await expect(target.session.groups.addMember('default',removed.identity.publicKey)).rejects.toThrow('GROUP_MEMBER_WRAP_KEY_MISSING')
+      await target.session.rotateEpoch({newEpochKey:exposedKey})
+      expect(await target.session.keysNeedsRotation()).toMatchObject({needsRotation:true,staleMembers:[removed.identity.publicKey],staleGroups:['default']})
+    } finally { await removed.close() }
+  })
+
   it('retires generic epoch-conditioned custodians and excludes their compromised keys from later rotations', async () => {
     const source=await open(true,true),target=await open(true)
     await source.session.rotateEpoch({newEpochKey:new Uint8Array(32).fill(82)})

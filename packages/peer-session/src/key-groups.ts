@@ -850,7 +850,7 @@ export class KeyGroups {
     this.#o.facts.emit()
   }
 
-  /** Migration preflight: retain exposure of every currently known envelope-group key holder. */
+  /** Retain exposure of every known envelope-group key holder before maintained admission. */
   async recordKnownExposures(): Promise<void> {
     this.#trackExposures = true
     await this.#o.flush()
@@ -859,7 +859,14 @@ export class KeyGroups {
         const key=this.groupKey(group,entry.epoch)
         if (key === undefined) continue
         const recipients=[...new Set([...keyedMapKeys(entry.boxes),...(entry.activeMembers??[])])]
-        await this.#recordExposures(group,key,recipients.map(publicKey=>this.memberKeys([publicKey])[0]??{publicKey}),true)
+        // Historical boxes outlive roster membership. A removed recipient still represents
+        // potential disclosure even when its wrapping key is no longer available. Evidence
+        // can name that signing identity alone; new grants still require memberKeys().
+        await this.#recordExposures(group,key,recipients.map(publicKey=>{
+          const wrapKey=this.#o.member(publicKey)?.wrapKey ??
+            (publicKey===this.#self ? this.#o.device.wrapKey.publicKey : undefined)
+          return {publicKey,...(wrapKey ? {wrapKey} : {})}
+        }),true)
       }
     }
   }

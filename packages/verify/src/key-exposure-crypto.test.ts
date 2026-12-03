@@ -39,6 +39,22 @@ describe('independently authenticated key exposure', () => {
     } finally { signer.seed.fill(0) }
   })
 
+  it('retains authenticated historical exposure when a removed recipient has no current wrapping key', () => {
+    fc.assert(fc.property(fc.uint8Array({ minLength: 32, maxLength: 32 }), key => {
+      const identityOnly={publicKey:recipient.publicKey}
+      const valid=signKeyExposure(logId,group,key,identityOnly)
+      const verified=verifiedKeyExposures([evidence(valid),evidence(valid)],logId)
+      expect(verified).toHaveLength(1)
+      const slot=keyExposureKey(group,valid.payload.keyCommitment,valid.payload.mailboxVerifyKey)
+      expect(keyExposureValues(verified)[slot]).toEqual([identityOnly])
+      // A later roster record cannot relabel an already signed exposure.
+      const relabeled={...valid,payload:{...valid.payload,recipient}}
+      expect(verifiedKeyExposures([evidence(relabeled)],logId)).toEqual([])
+      const changed={...valid,payload:{...valid.payload,recipient:{publicKey:different(recipient.publicKey)}}}
+      expect(verifiedKeyExposures([evidence(changed)],logId)).toEqual([])
+    }), { numRuns: 20 })
+  })
+
   it('cannot taint a different committed epoch; actual holders can declare potential disclosure', () => {
     const a = signKeyExposure(logId, group, new Uint8Array(32).fill(1), recipient)
     const b = signKeyExposure(logId, group, new Uint8Array(32).fill(2), recipient)
