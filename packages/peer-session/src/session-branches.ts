@@ -6,13 +6,20 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { check } from '@chronolog/authority'
 import {
+  assertValidPrivateReducersConfig,
   assertValidReducersConfig,
+  canonicalJson,
   compareOperationOrder,
   decodeLogGenesis,
   decodeSignedOperation,
   encodeEncryptedEnvelope,
   encodeSignedOperation,
+  isApplicationTopic,
   isControlTopic,
+  normalizeSealsState,
+  privateReducersGroupOf,
+  privateSealsTopic,
+  selfIdentifiedGroupOf,
   verifyBranchOrigin,
   verifySignedOperation,
   type JsonValue,
@@ -32,6 +39,7 @@ import {
   type ReplayHistoryEntry,
   type TopicKernel,
 } from '@chronolog/materializer'
+import { branchTopicBindings } from '@chronolog/materializer/branch-bootstrap'
 import { decodeDerivationNode, derivationInput, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import type { ApplicationDevice } from './device.js'
 import type { FactStore } from './fact-store.js'
@@ -147,6 +155,15 @@ export class SessionBranches {
       const snapshot = kernel.snapshot()
       check(options.expectedStateRoot === undefined || snapshot.stateRoot === options.expectedStateRoot, 'BRANCH_SOURCE_CHANGED')
       const mode = options.mode ?? 'closed'
+      const sourceConfig = assertValidReducersConfig(snapshot.topics.$reducers)
+      const sourceBindings = branchTopicBindings(snapshot.topics, this.#d.genesis.privateLog)
+      const suppliedOrigin = options.origin === undefined ? null : options.origin instanceof Uint8Array ? decodeLogGenesis(options.origin) : options.origin
+      const originBindings = suppliedOrigin === null ? {} : branchTopicBindings(suppliedOrigin.initialTopics, suppliedOrigin.privateLog)
+      const selected: readonly string[] = options.topics ?? Object.keys(sourceBindings).filter(topic => isApplicationTopic(topic) && (suppliedOrigin === null || originBindings[topic] !== undefined))
+      check(selected.length === new Set(selected).size && selected.every(topic => !isControlTopic(topic) && sourceBindings[topic] !== undefined), 'BRANCH_TOPIC_SELECTION_INVALID')
+      // The standard follow rule stores its exact topic allowlist in public admission state.
+      // Hidden bindings need an explicitly designed private target policy, never that preset.
+      check(mode !== 'open' || !this.#d.genesis.privateLog || selected.every(topic => options.removeTopics?.includes(topic) || sourceConfig.topics[topic] !== undefined), 'BRANCH_PRIVATE_FOLLOW_REQUIRES_TARGET_POLICY')
       const checkpoint = await this.#d.replayCheckpoint({
         scope: 'state', inputs: [...this.#d.facts.allKernelInputs(false).values()], materialized: kernel,
         ...this.#base(),
@@ -155,41 +172,49 @@ export class SessionBranches {
       const sourceCheckpoint: BranchCheckpoint = { historyRef: checkpoint.historyRef, derivation: { ...checkpoint.derivation } }
       const publication = await this.#d.cas.beginPublication()
       try {
-        const sourceConfig = assertValidReducersConfig(snapshot.topics.$reducers)
         const creator = {
           publicKey: this.#d.device.identity.publicKey, wrapKey: this.#d.device.wrapKey.publicKey,
           ...(this.#d.device.pqWrapKey === undefined ? {} : { pqWrapKey: this.#d.device.pqWrapKey.publicKey }),
           reader: true, writer: true, administrator: true, publisher: true,
         }
         const fresh = options.origin === undefined ? await createLogGenesis({ creator, privateLog: this.#d.genesis.privateLog, enableBranches: true }) : null
-        const origin = fresh?.genesis ?? (options.origin instanceof Uint8Array ? decodeLogGenesis(options.origin) : options.origin!)
+        const origin = fresh?.genesis ?? suppliedOrigin!
         check(mode !== 'open' || origin.privateLog === this.#d.genesis.privateLog, 'BRANCH_FOLLOW_PARTITION_MISMATCH')
         if (fresh !== null) await publication.cas.putManyVerified(fresh.casNodes)
         if (options.casNodes !== undefined) await publication.cas.putManyVerified(options.casNodes)
         const originConfig = assertValidReducersConfig(origin.initialTopics.$reducers)
-        const selected: readonly string[] = options.topics ?? Object.keys(sourceConfig.topics).filter(topic => !isControlTopic(topic) && (fresh !== null || originConfig.topics[topic] !== undefined))
-        check(selected.length === new Set(selected).size && selected.every(topic => !isControlTopic(topic) && sourceConfig.topics[topic] !== undefined), 'BRANCH_TOPIC_SELECTION_INVALID')
         const topics: Record<string, JsonValue> = structuredClone(origin.initialTopics)
         if (fresh !== null) {
           topics.$reducers = {
             ...originConfig, imports: { ...sourceConfig.imports, ...originConfig.imports },
-            topics: { ...originConfig.topics, ...Object.fromEntries(selected.map(topic => [topic, sourceConfig.topics[topic]!])) },
+            topics: { ...originConfig.topics, ...Object.fromEntries(selected.filter(topic => sourceConfig.topics[topic] !== undefined).map(topic => [topic, sourceConfig.topics[topic]!])) },
           } as unknown as JsonValue
-          const sourceKeys = snapshot.topics.$keys as unknown as KeysTopicState | undefined
-          const keys = topics.$keys as unknown as KeysTopicState
-          const groups: Record<string, JsonValue> = { ...keys.groups } as unknown as Record<string, JsonValue>
-          for (const topic of selected) {
-            const group = sourceConfig.topics[topic]!.group ?? 'default'
-            if (groups[group] === undefined) {
-              const source = sourceKeys?.groups[group]
-              groups[group] = { distribution: source?.distribution ?? 'flat', policy: { ...source?.policy }, currentEpoch: -1, epochs: {} }
-            }
-          }
-          topics.$keys = { groups }
         }
         for (const topic of selected) {
-          check(assertValidReducersConfig(topics.$reducers).topics[topic] !== undefined, `BRANCH_DESTINATION_REDUCER_REQUIRED:${topic}`)
           if (snapshot.topics[topic] !== undefined) topics[topic] = snapshot.topics[topic]!
+        }
+        const inheritedMetadata = new Set<string>()
+        // Private application bindings are selected from decrypted state, never moved into
+        // public $reducers. A supplied destination binding wins; a control-only destination
+        // may inherit the selected binding in its encrypted group registry.
+        if (origin.privateLog) for (const [name, raw] of Object.entries(snapshot.topics)) {
+          const group = privateReducersGroupOf(name)
+          if (group === null || raw === null) continue
+          const source = assertValidPrivateReducersConfig(raw, sourceConfig.imports, group)
+          const inherited = Object.fromEntries(selected.filter(topic => !options.removeTopics?.includes(topic) && source.topics[topic] !== undefined && originBindings[topic] === undefined)
+            .map(topic => [topic, source.topics[topic]!]))
+          if (Object.keys(inherited).length === 0) continue
+          const destination = topics[name] === undefined ? null : assertValidPrivateReducersConfig(topics[name], originConfig.imports, group)
+          topics[name] = { ...source, ...destination, imports: { ...source.imports, ...destination?.imports },
+            topics: { ...inherited, ...destination?.topics } } as unknown as JsonValue
+          inheritedMetadata.add(name)
+          const sealsName = privateSealsTopic(group)
+          if (snapshot.topics[sealsName] !== undefined && topics[sealsName] === undefined) {
+            const seals = normalizeSealsState(snapshot.topics[sealsName])
+            topics[sealsName] = { reducers: Object.fromEntries(Object.entries(seals.reducers).filter(([topic]) => Object.hasOwn(inherited, topic))),
+              paths: Object.fromEntries(Object.entries(seals.paths).filter(([topic]) => Object.hasOwn(inherited, topic))) }
+            inheritedMetadata.add(sealsName)
+          }
         }
         Object.assign(topics, structuredClone(options.rewrite ?? {}))
         for (const topic of options.removeTopics ?? []) delete topics[topic]
@@ -203,12 +228,31 @@ export class SessionBranches {
           config = { ...config, topics: Object.fromEntries(Object.entries(config.topics).filter(([topic]) => !options.removeTopics!.includes(topic))) }
         }
         const closure = await collectReducerModuleImports(config, Object.keys(config.topics), this.#d.cas, this.#d.sandboxOptions)
-        topics.$reducers = { ...config, imports: closure.imports } as unknown as JsonValue
+        const privateRoots = new Set<string>(), publicImports = { ...closure.imports }
+        if (origin.privateLog) for (const [name, raw] of Object.entries(topics)) {
+          const group = privateReducersGroupOf(name)
+          if (group === null || raw === null) continue
+          const privateConfig = assertValidPrivateReducersConfig(raw, config.imports, group)
+          const bindings = Object.fromEntries(Object.entries(privateConfig.topics).filter(([topic]) => !options.removeTopics?.includes(topic)))
+          const privateClosure = await collectReducerModuleImports({ ...config, imports: { ...privateConfig.imports, ...config.imports }, topics: bindings },
+            Object.keys(bindings), this.#d.cas, this.#d.sandboxOptions)
+          for (const root of privateClosure.roots) privateRoots.add(root)
+          // Standard modules remain shared; application specifiers and source bytes stay private.
+          for (const [specifier, ref] of Object.entries(privateClosure.imports)) if (specifier.startsWith('chronolog/')) publicImports[specifier] = ref
+          const imports = Object.fromEntries(Object.entries(privateClosure.imports).filter(([specifier]) => !Object.hasOwn(publicImports, specifier)))
+          topics[name] = { ...privateConfig, imports, topics: bindings,
+            ...(privateConfig.unmetered === undefined ? {} : { unmetered: privateConfig.unmetered.filter(ref => privateRoots.has(parseCasRef(ref))) }) } as unknown as JsonValue
+        }
+        topics.$reducers = { ...config, imports: publicImports } as unknown as JsonValue
+        const destinationBindings = branchTopicBindings(topics, origin.privateLog)
+        for (const topic of selected) if (!options.removeTopics?.includes(topic)) {
+          check(destinationBindings[topic] !== undefined, `BRANCH_DESTINATION_REDUCER_REQUIRED:${topic}`)
+        }
         const admission = topics.$admission as Readonly<Record<string, JsonValue>> | undefined
         if (options.mode !== undefined) {
           check(config.topics.$admission?.module === 'chronolog/admission', 'BRANCH_CUSTOM_ADMISSION_REQUIRES_TARGET_POLICY')
           topics.$admission = { ...admission, logTargets: {
-            sources: mode === 'open' ? [{ logId: this.#d.logId, topics: selected.filter(topic => config.topics[topic] !== undefined) }] : [],
+            sources: mode === 'open' ? [{ logId: this.#d.logId, topics: selected.filter(topic => destinationBindings[topic] !== undefined) }] : [],
             ...(config.topics.$branches === undefined ? {} : { registryTopic: '$branches' }),
           } }
         }
@@ -223,10 +267,11 @@ export class SessionBranches {
           ])]
           const keys = topics.$keys as unknown as KeysTopicState
           const groups = { ...keys?.groups }
-          for (const [topic, binding] of Object.entries(config.topics)) {
+          for (const [topic, binding] of Object.entries(destinationBindings)) {
             if (isControlTopic(topic)) continue
-            const group = binding.group ?? 'default'
-            groups[group] ??= { currentEpoch: -1, epochs: {} }
+            const group = binding.group ?? selfIdentifiedGroupOf(topic) ?? 'default'
+            const source = (snapshot.topics.$keys as unknown as KeysTopicState | undefined)?.groups[group]
+            groups[group] ??= { distribution: source?.distribution ?? 'flat', policy: { ...source?.policy }, currentEpoch: -1, epochs: {} }
           }
           groups.default ??= { currentEpoch: -1, epochs: {} }
           const recipients = planBranchGroupRecipients({
@@ -238,17 +283,17 @@ export class SessionBranches {
           topics.$keys = { ...keys, groups: Object.fromEntries(Object.entries(groups).map(([group, state]) => [group, { ...state, members: recipients[group] ?? [] }])) } as unknown as JsonValue
         }
         check(options.execution === undefined || options.execution === 'project' || options.execution === 'reset', 'BRANCH_EXECUTION_POLICY_INVALID')
-        const copied = selected.filter(topic => config.topics[topic] !== undefined)
+        const copied = [...new Set([...selected, ...inheritedMetadata])].filter(topic => destinationBindings[topic] !== undefined && !options.removeTopics?.includes(topic))
         await kernel.commitExecutionState()
         const projectedExecution = await projectBranchExecutionState(publication.cas, {
           source: kernel.executionState, sourceTopics: snapshot.topics, sourcePrivate: this.#d.genesis.privateLog,
           destinationTopics: topics, destinationPrivate: origin.privateLog, topics: copied,
-          guardTopics: copied.filter(topic => !Object.hasOwn(options.rewrite ?? {}, topic)),
+          guardTopics: copied.filter(topic => snapshot.topics[topic] !== undefined && topics[topic] !== undefined && canonicalJson(snapshot.topics[topic]) === canonicalJson(topics[topic])),
           guards: options.execution ?? 'project',
         })
         const executionState: Record<string, string> = { ...projectedExecution, ...origin.executionState }
         const selectedNodes = await branchDataNodes(this.#d.cas, { ...topics, retainedKeyScopes: sealedKeyScopes }, [
-          ...closure.roots, ...Object.values(executionState).map(parseCasRef), ...(options.resourceRoots ?? []).map(parseCasRef),
+          ...closure.roots, ...privateRoots, ...Object.values(executionState).map(parseCasRef), ...(options.resourceRoots ?? []).map(parseCasRef),
         ])
         const casNodes = origin.privateLog ? selectedNodes : selectedNodes.map(node => ({ ...node, partition: 'public' as const }))
         const maxTimestamp = kernel.exportMaterializedCache({ suffix: false }).frontierMaxTimestampMs
@@ -268,6 +313,7 @@ export class SessionBranches {
           ...(options.label === undefined ? {} : { label: options.label }),
           ...(options.epoch0Key === undefined ? {} : { epoch0Key: options.epoch0Key }),
         })
+        // The returned origin owns its serialized bytes; source audit inputs have separate owners.
         await publication.finish()
         return branch
       } catch (error) { await publication.abort(); throw error }
