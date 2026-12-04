@@ -1,0 +1,190 @@
+name: Release and publish
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+# Serialize pushes before their platform tests start so overlapping releases
+# cannot race to update the same npm dist-tag.
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  release-plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      publish: ${{ steps.version.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v6
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          fetch-depth: 0
+      - id: version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          manifest=packages/peer-session/package.json
+          old=$(git show "$BEFORE:$manifest" | jq -er .version)
+          new=$(jq -er .version "$manifest")
+          if [[ "$old" != "$new" ]]; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
+
+  portable-evidence:
+    needs: release-plan
+    if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x64-gnu
+            os: ubuntu-24.04
+          - id: darwin-arm64
+            os: macos-15
+          - id: win32-x64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm test:fast
+      - run: pnpm package:signals
+      - run: pnpm test:signals-package
+      - run: pnpm package:authority
+      - run: pnpm package:pack
+      - name: Package universal and relay-only peer-session profiles
+        shell: bash
+        env:
+          RELEASE: ${{ needs.release-plan.outputs.publish }}
+        run: |
+          flags=()
+          if [[ "$RELEASE" == true ]]; then flags+=(--release); fi
+          node tools/package-peer-session.mjs "${flags[@]}" --output artifacts/peer-session
+          node tools/package-peer-session.mjs --no-native-rtc --output artifacts/peer-session-relay
+      - name: Verify standard peer-session archive
+        if: ${{ matrix.id == 'linux-x64-gnu' }}
+        shell: bash
+        run: |
+          archives=(artifacts/peer-session/chronolog-peer-session-*.tgz)
+          test "${#archives[@]}" -eq 1
+          node tools/test-peer-session-package.mjs --artifact "${archives[0]}" --output "$RUNNER_TEMP/peer-session-check"
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            artifacts/peer-session/*.tgz
+            artifacts/peer-session-relay/*.tgz
+            artifacts/authority/*.tgz
+            artifacts/pack/*.tgz
+            artifacts/signals/*.tgz
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-evidence-${{ matrix.id }}-${{ github.sha }}
+          path: |
+            artifacts/peer-session/*.tgz
+            artifacts/peer-session-relay/*.tgz
+            artifacts/authority/*.tgz
+            artifacts/pack/*.tgz
+            artifacts/signals/*.tgz
+            artifacts/signals/*.consumer.json
+          if-no-files-found: error
+          retention-days: 90
+
+  publish-peer-session:
+    needs: [release-plan, portable-evidence]
+    if: needs.release-plan.outputs.publish == 'true' && github.repository == 'werg/chronolog'
+    outputs:
+      version: ${{ steps.publish.outputs.version }}
+      integrity: ${{ steps.publish.outputs.integrity }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: release-evidence-linux-x64-gnu-${{ github.sha }}
+          path: evidence
+      - name: Publish tested archive using GitHub OIDC
+        id: publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(evidence/peer-session/chronolog-peer-session-*.tgz)
+          test "${#archives[@]}" -eq 1
+          archive="${archives[0]}"
+          tar -xOzf "$archive" package/provenance.json | jq -e --arg sha "$GITHUB_SHA" '.source == $sha and .dirty == false'
+          tar -xOzf "$archive" package/package.json | jq -e '.name == "@chronolog/peer-session" and .repository.url == "git+https://github.com/werg/chronolog.git"'
+          npm install --global npm@11.15.0 --ignore-scripts --registry=https://registry.npmjs.org
+          version=$(tar -xOzf "$archive" package/package.json | jq -er .version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          integrity="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+          echo "integrity=$integrity" >> "$GITHUB_OUTPUT"
+          # A retried job may already have published these exact bytes.
+          url="https://registry.npmjs.org/@chronolog%2fpeer-session/$version"
+          status=$(curl --silent --show-error --retry 3 --output existing.json --write-out '%{http_code}' "$url")
+          case "$status" in
+            200)
+              jq -e --arg integrity "$integrity" '.dist.integrity == $integrity' existing.json
+              ;;
+            404)
+              flags=()
+              if [[ "$version" == *-* ]]; then flags+=(--tag next); fi
+              npm publish "$archive" --access public "${flags[@]}" --registry=https://registry.npmjs.org
+              ;;
+            *) echo "Unexpected registry status $status"; exit 1 ;;
+          esac
+
+  verify-registry:
+    needs: publish-peer-session
+    runs-on: ubuntu-24.04
+    permissions: {}
+    env:
+      PUBLISHED_VERSION: ${{ needs.publish-peer-session.outputs.version }}
+      EXPECTED_INTEGRITY: ${{ needs.publish-peer-session.outputs.integrity }}
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install exact published version from the public registry
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          spec="@chronolog/peer-session@$PUBLISHED_VERSION"
+          for delay in 1 2 4 8 16; do
+            if integrity=$(npm view "$spec" dist.integrity --prefer-online --registry=https://registry.npmjs.org); then
+              break
+            fi
+            sleep "$delay"
+          done
+          test "$integrity" = "$EXPECTED_INTEGRITY"
+          mkdir consumer
+          cd consumer
+          npm init -y
+          npm install --registry=https://registry.npmjs.org "@chronolog/peer-session@$PUBLISHED_VERSION" @number0/iroh@1.2.0
+          node node_modules/@chronolog/peer-session/examples/reducer.mjs
+          node node_modules/@chronolog/peer-session/examples/reservations.mjs
+          node node_modules/@chronolog/peer-session/examples/admission-trace.mjs

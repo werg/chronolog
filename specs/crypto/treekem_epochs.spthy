@@ -1,0 +1,52 @@
+/*
+ * Tamarin Prover model: Chronolog Key-Tagged TreeKEM Epoch Rotation & Healing
+ * (docs/SUBLINEAR_GROUP_ROTATION.md, packages/crypto/src/keytree.ts).
+ *
+ * The abstract aenc primitive represents ML-KEM-768 for leaves AND internal nodes.
+ * There is no classical-only internal-node suite or mixed leaf downgrade.
+ * This is a symbolic protocol model, not a proof of the ML-KEM-768 combiner.
+ *
+ * Run with: tamarin-prover --prove specs/crypto/treekem_epochs.spthy
+ */
+theory ChronologTreeKEMEpochs
+begin
+
+builtins: hashing, symmetric-encryption, asymmetric-encryption
+
+functions:
+  hkdf/2,
+  pubhash/1
+
+rule RegisterLeaf:
+  [ Fr(~leafSk) ]
+  --[ Leaf($M, pk(~leafSk)) ]->
+  [ !LeafKey($M, ~leafSk), !LeafPub($M, pk(~leafSk)), Out(pk(~leafSk)) ]
+
+rule CompromiseLeaf:
+  [ !LeafKey($M, ~leafSk) ]
+  --[ LeafCompromised($M) ]->
+  [ Out(~leafSk) ]
+
+/* Updater generates fresh path secret, encrypts tagged copath box to sibling & self-box to updater */
+rule TreeUpdateEpoch:
+  [ !LeafPub($Updater, pkU),
+    !LeafPub($Sibling, pkS),
+    Fr(~pathSecret) ]
+  --[ TreeEpochRoot($G, $E, hkdf(~pathSecret, <$G, $E>)),
+      TreeMembers($G, $E, $Updater, $Sibling) ]->
+  [ Out(<pubhash(pkS), aenc(<$G, $E, ~pathSecret>, pkS)>),
+    Out(<pubhash(pkU), aenc(<$G, $E, ~pathSecret>, pkU)>) ]
+
+/* Post-compromise / exclusion secrecy: uncompromised updater & sibling keep epoch key secret */
+lemma treekem_epoch_secrecy:
+  "All G E k U S #i #j.
+    TreeEpochRoot(G, E, k) @ #i & TreeMembers(G, E, U, S) @ #i & K(k) @ #j
+    ==> (Ex #c. LeafCompromised(U) @ #c) | (Ex #c. LeafCompromised(S) @ #c)"
+
+/* A published box is usable: disclosing a recipient key really reveals its epoch. */
+lemma recipient_can_decrypt_tree_epoch: exists-trace
+  "Ex G E k U S #i #j #c.
+    TreeEpochRoot(G, E, k) @ #i & TreeMembers(G, E, U, S) @ #i
+    & LeafCompromised(S) @ #c & K(k) @ #j"
+
+end

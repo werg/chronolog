@@ -1,0 +1,110 @@
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { utf8 } from '@chronolog/canonical'
+import {
+  computeGitCommitSha1,
+  gitBlobHash,
+  gitTreeHashFromFiles,
+  sha1Hex,
+} from './git-source.js'
+
+function git(cwd: string, args: string[], input?: string): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', input }).trim()
+}
+
+describe('git-source canonical Git SHA-1 compatibility', () => {
+  it('computes RFC 3174 SHA-1 matching test vectors', () => {
+    expect(sha1Hex(utf8(''))).toBe('da39a3ee5e6b4b0d3255bfef95601890afd80709')
+    expect(sha1Hex(utf8('abc'))).toBe('a9993e364706816aba3e25717850c26c9cd0d89d')
+    expect(sha1Hex(utf8('The quick brown fox jumps over the lazy dog'))).toBe(
+      '2fd4e1c67a2d28fced849ee1bb76e7391b93eb12',
+    )
+  })
+
+  it('produces bit-identical blob, nested tree (with Git sort rules), executable, symlink, and merge commit SHAs vs real git', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'chronolog-git-sha-'))
+    try {
+      git(dir, ['init', '-b', 'main'])
+      // Test Git's subtle directory sorting: 'foo-bar' < 'foo/' < 'foo0' because '-' (45) < '/' (47) < '0' (48)
+      const files: Record<string, string> = {
+        'foo-bar': 'dash\n',
+        'foo/inner.txt': 'inside foo\n',
+        'foo0': 'zero\n',
+        'bin/run.sh': '#!/bin/sh\necho hi\n',
+        'link.txt': 'foo/inner.txt',
+      }
+      const fileModes = {
+        'bin/run.sh': '100755' as const,
+        'link.txt': '120000' as const,
+      }
+      // Set modes in Git's index so host filesystem permissions and symlink support cannot change them.
+      const blobs = new Map<string, string>()
+      for (const [path, content] of Object.entries(files)) {
+        const blob = git(dir, ['hash-object', '-w', '--stdin'], content)
+        const mode = fileModes[path as keyof typeof fileModes] ?? '100644'
+        git(dir, ['update-index', '--add', '--cacheinfo', `${mode},${blob},${path}`])
+        blobs.set(path, blob)
+      }
+      const realTreeSha = git(dir, ['write-tree'])
+      const realBlobSha = blobs.get('bin/run.sh')
+
+      expect(gitBlobHash(utf8('#!/bin/sh\necho hi\n'))).toBe(realBlobSha)
+      expect(gitTreeHashFromFiles(files, fileModes)).toBe(realTreeSha)
+
+      const author = { name: 'Alice Dev', email: 'alice@example.com', timestampSec: 1700000000, tzOffset: '+0100' }
+      const committer = { name: 'Bob Bot', email: 'bob@example.com', timestampSec: 1700000123, tzOffset: '-0500' }
+      const commitEnv = {
+        GIT_AUTHOR_NAME: author.name,
+        GIT_AUTHOR_EMAIL: author.email,
+        GIT_AUTHOR_DATE: `${author.timestampSec} ${author.tzOffset}`,
+        GIT_COMMITTER_NAME: committer.name,
+        GIT_COMMITTER_EMAIL: committer.email,
+        GIT_COMMITTER_DATE: `${committer.timestampSec} ${committer.tzOffset}`,
+      }
+      const message = 'Initial commit\n\nWith body.\n'
+      const realCommit1 = execFileSync('git', ['commit-tree', realTreeSha], {
+        cwd: dir,
+        input: message,
+        encoding: 'utf8',
+        env: { ...process.env, ...commitEnv },
+      }).trim()
+
+      const computedCommit1 = computeGitCommitSha1({
+        treeSha: realTreeSha,
+        parents: [],
+        author,
+        committer,
+        message,
+      })
+      expect(computedCommit1).toBe(realCommit1)
+
+      // Test 2-parent merge commit SHA parity
+      const realCommit2 = execFileSync('git', ['commit-tree', realTreeSha, '-p', realCommit1], {
+        cwd: dir,
+        input: 'Second\n',
+        encoding: 'utf8',
+        env: { ...process.env, ...commitEnv },
+      }).trim()
+      const realMerge = execFileSync('git', ['commit-tree', realTreeSha, '-p', realCommit1, '-p', realCommit2], {
+        cwd: dir,
+        input: 'Merge branch\n',
+        encoding: 'utf8',
+        env: { ...process.env, ...commitEnv },
+      }).trim()
+      const computedMerge = computeGitCommitSha1({
+        treeSha: realTreeSha,
+        parents: [realCommit1, realCommit2],
+        author,
+        committer,
+        message: 'Merge branch\n',
+      })
+      expect(computedMerge).toBe(realMerge)
+
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

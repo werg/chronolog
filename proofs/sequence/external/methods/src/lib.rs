@@ -1,0 +1,3 @@
+include!(concat!(env!("OUT_DIR"), "/methods.rs"));
+pub use CHRONOLOG_SEQUENCE_EXTERNAL_GUEST_ELF as GUEST_ELF;
+pub use CHRONOLOG_SEQUENCE_EXTERNAL_GUEST_ID as GUEST_ID;

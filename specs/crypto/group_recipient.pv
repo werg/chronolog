@@ -1,0 +1,22 @@
+(* Shared epoch inboxes under ideal HKDF/KEM abstractions. A former member knows
+ * the previous epoch secret. Public context and both inbox keys reveal neither
+ * the independently rotated epoch nor a new message. No computational claim. *)
+free network: channel.
+type secretkey.
+type publickey.
+fun derive(bitstring, bitstring): secretkey.
+fun pk(secretkey): publickey.
+fun box(bitstring, publickey): bitstring.
+reduc forall plaintext: bitstring, recipient: secretkey;
+  unbox(box(plaintext, pk(recipient)), recipient) = plaintext.
+free oldEpoch: bitstring.
+free newEpoch: bitstring [private].
+free oldContext: bitstring.
+free newContext: bitstring.
+free message: bitstring [private].
+query attacker(newEpoch).
+query attacker(message).
+process
+  out(network, pk(derive(oldEpoch, oldContext)));
+  out(network, pk(derive(newEpoch, newContext)));
+  out(network, box(message, pk(derive(newEpoch, newContext))))

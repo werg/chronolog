@@ -1,0 +1,199 @@
+import { readFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import {
+  ContentAddressedStore,
+  decodeVerifyResultNode,
+  MemoryBytesStore,
+  putDerivationNode,
+  putTreeDag,
+} from '@chronolog/records'
+import { evaluateDerivation, QuickJsSandbox } from '@chronolog/materializer'
+import { createTlaTsDerivationRunner, loadPinnedTlaTsDescriptor, runTlaCheck } from './tla.js'
+
+const SPECS = [
+  'SnapshotTrust',
+  'SpeculativePresentation',
+  'StrictReplayAncestry',
+  'SequenceProofComposition',
+  'ControlMirrorDelivery',
+  'OwnershipFences',
+  'SharingEligibility',
+  'InvitationCapsules',
+  'AuthoritySequencePages',
+  'BridgeExposureClosure',
+  'PartitionParity',
+  'KeyGroupsAndRewrap',
+  'DeferredRotation',
+  'PostQuantumKeyPolicy',
+  'BranchingAndInclusion',
+  'BuildersAndSpecSeals',
+  'UpgradeGovernance',
+] as const
+
+describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {
+  const root = resolve(import.meta.dirname, '../../..')
+
+  for (const name of SPECS) {
+    it(`exhaustively verifies specs/tla/${name}.tla`, async () => {
+      const source = await readFile(resolve(root, `specs/tla/${name}.tla`), 'utf8')
+      const config = await readFile(resolve(root, `specs/tla/${name}.cfg`), 'utf8')
+      const res = await runTlaCheck({ source, config, maxStates: 100_000, maxDepth: 48 })
+      expect(res.verdict, `${name} failed: ${res.reason ?? ''} (${res.violationName ?? ''})`).toBe('proved')
+      expect(res.distinctStates).toBeGreaterThan(5)
+    })
+  }
+
+  it.each([
+    ['preview-authorized exports', "authority' = IF originals THEN 1 ELSE 0", "authority' = IF originals \\/ candidate # 0 THEN 1 ELSE 0", 'NoAuthorityFromPreview'],
+    ['persisted speculative data', "cached' = Verified", "cached' = shown", 'NoCandidateExport'],
+  ])('refutes presentation mutation: %s', async (_name, guarded, weakened, invariant) => {
+    const source = await readFile(resolve(root, 'specs/tla/SpeculativePresentation.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/SpeculativePresentation.cfg'), 'utf8')
+    expect(source).toContain(guarded)
+    const result = await runTlaCheck({source:source.replace(guarded,weakened),config,maxStates:100_000,maxDepth:48})
+    expect(result.verdict).toBe('refuted')
+    expect(result.violationName).toBe(invariant)
+  })
+
+  it.each([
+    ["unfenced remote writes", "IF v > remote THEN v ELSE remote", "v", "NoStaleMirrorAfterAcknowledgment"],
+    ["stale acknowledgments", "IF v = desired THEN FALSE ELSE wanted", "FALSE", "IntentSurvivesCrash"],
+    ["non-durable intent", "wanted' = TRUE", "wanted' = FALSE", "IntentSurvivesCrash"],
+  ])('refutes control-mirror mutation: %s', async (_name, guarded, weakened, invariant) => {
+    const source = await readFile(resolve(root, 'specs/tla/ControlMirrorDelivery.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/ControlMirrorDelivery.cfg'), 'utf8')
+    expect(source).toContain(guarded)
+    const result = await runTlaCheck({source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48})
+    expect(result.verdict).toBe('refuted')
+    expect(result.violationName).toBe(invariant)
+  })
+
+  it('refutes accepting cryptographically valid computation for an unqualified program', async () => {
+    const source = await readFile(resolve(root, 'specs/tla/SequenceProofComposition.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/SequenceProofComposition.cfg'), 'utf8')
+    const guarded = "/\\ accepted' = q /\\ v"
+    expect(source).toContain(guarded)
+    const result = await runTlaCheck({source:source.replace(guarded,"/\\ accepted' = v"),config,maxStates:100_000,maxDepth:48})
+    expect(result.verdict).toBe('refuted')
+    expect(result.violationName).toBe('NoUnqualifiedProgram')
+  })
+
+  it.each([
+    ['owner value comparison', '(readEpoch = epoch)', '(readOwner = owner)', 'NoStaleOwnershipRead'],
+    ['read-cache identity coupling', '(readEpoch = epoch)', '(readEpoch = epoch /\\ readCache = cache)', 'CacheMaintenanceCannotDeny'],
+  ])('refutes ownership-fence mutation: %s', async (_name, guarded, weakened, invariant) => {
+    const source = await readFile(resolve(root, 'specs/tla/OwnershipFences.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/OwnershipFences.cfg'), 'utf8')
+    expect(source).toContain(guarded)
+    const result = await runTlaCheck({source:source.replace(guarded,weakened),config,maxStates:100_000,maxDepth:48})
+    expect(result.verdict).toBe('refuted')
+    expect(result.violationName).toBe(invariant)
+  })
+
+  it('refutes a signed-claim shortcut to independent replay verification', async () => {
+    const source = await readFile(resolve(root, 'specs/tla/StrictReplayAncestry.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/StrictReplayAncestry.cfg'), 'utf8')
+    const guarded = "accepted' = recomputed"
+    expect(source).toContain(guarded)
+    const result = await runTlaCheck({ source: source.replace(guarded, "accepted' = (recomputed \\/ signedClaim)"), config, maxStates: 100_000, maxDepth: 48 })
+    expect(result.verdict).toBe('refuted')
+    expect(result.violationName).toBe('StrictRequiresRoot')
+  })
+
+  it.each([
+    ['classical suite acceptance', 'IF requested = "mlkem"', 'IF requested \\in Schemes', 'InvNoClassicalSuite'],
+    ['active wrap-key downgrade', 'IF m \\in members /\\ requested # "mlkem"', 'IF FALSE', 'InvEveryReaderHasPostQuantumKey'],
+    ['silently omitted reader', "holders' = members", "holders' = {}", 'InvNoReaderSilentlyDropped'],
+  ])('refutes a deliberately weakened post-quantum policy: %s', async (_name, guarded, weakened, invariant) => {
+    const source = await readFile(resolve(root, 'specs/tla/PostQuantumKeyPolicy.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/PostQuantumKeyPolicy.cfg'), 'utf8')
+    expect(source).toContain(guarded)
+    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
+    expect(res.verdict).toBe('refuted')
+    expect(res.violationName).toBe(invariant)
+  })
+
+  it('refutes promoting historical native eligibility into permission for unrelated operations', async () => {
+    const source=await readFile(resolve(root,'specs/tla/SharingEligibility.tla'),'utf8')
+    const config=await readFile(resolve(root,'specs/tla/SharingEligibility.cfg'),'utf8')
+    const weakened=source.replace('o \\in historical','historical # {}')
+    expect(weakened).not.toBe(source)
+    const res=await runTlaCheck({source:weakened,config,maxStates:100_000,maxDepth:48})
+    expect(res.verdict).toBe('refuted')
+    expect(res.violationName).toBe('NoUnrelatedOperationEligibility')
+  })
+
+  it('refutes treating a pending invitation as permission to write',async()=>{
+    const source=await readFile(resolve(root,'specs/tla/InvitationCapsules.tla'),'utf8')
+    const config=await readFile(resolve(root,'specs/tla/InvitationCapsules.cfg'),'utf8')
+    const weakened=source.replace('Write == /\\ MemberAllowed','Write == /\\ (MemberAllowed \\/ ReceiveAllowed)')
+    expect(weakened).not.toBe(source)
+    const res=await runTlaCheck({source:weakened,config,maxStates:10000,maxDepth:32})
+    expect(res.verdict).toBe('refuted')
+    expect(res.violationName).toBe('NoPermissionByPossession')
+  })
+
+  it('refutes reusing a checked suffix after a newly discovered earlier authority operation',async()=>{
+    const source=await readFile(resolve(root,'specs/tla/AuthoritySequencePages.tla'),'utf8')
+    const config=await readFile(resolve(root,'specs/tla/AuthoritySequencePages.cfg'),'utf8')
+    const weakened=source.replace("/\\ cursor' = 0 /\\ revoked' = FALSE", "/\\ cursor' = cursor /\\ revoked' = revoked")
+    expect(weakened).not.toBe(source)
+    const res=await runTlaCheck({source:weakened,config,maxStates:10000,maxDepth:32})
+    expect(res.verdict).toBe('refuted')
+    expect(res.violationName).toBe('NoStalePrefixPermission')
+  })
+
+  it('refutes generic replay prefix reuse after the complete authority context changes',async()=>{
+    const source=await readFile(resolve(root,'specs/tla/AuthoritySequencePages.tla'),'utf8')
+    const config=await readFile(resolve(root,'specs/tla/AuthoritySequencePages.cfg'),'utf8')
+    const weakened=source.replace('ReuseCachedPrefix == /\\ version = 0 /\\ context = 0','ReuseCachedPrefix == /\\ version = 0')
+    expect(weakened).not.toBe(source)
+    const res=await runTlaCheck({source:weakened,config,maxStates:10000,maxDepth:32})
+    expect(res.verdict).toBe('refuted')
+    expect(res.violationName).toBe('NoStaleContextPermission')
+  })
+
+  it('marks unchecked obligations as inconclusive (never proved) and records livenessCheck in scope', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const desc = await loadPinnedTlaTsDescriptor()
+    const tree = await putTreeDag(cas, {
+      'M.tla': '---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x\' = x + 1\nCheckedInv == x <= 3\nUncheckedInv == x = 999\n====\n',
+      'M.cfg': 'INIT Init\nNEXT Next\nINVARIANT CheckedInv\nCHECK_DEADLOCK FALSE\n',
+    })
+    const drv = await putDerivationNode(cas, {
+      format: 'chronolog-drv/v2',
+      profile: 'wasi-cas-v1',
+      fn: desc.ref,
+      inputs: [{ name: 'spec', ref: tree.ref }],
+      params: {
+        mode: 'check',
+        mainModule: 'M.tla',
+        configFile: 'M.cfg',
+        livenessCheck: 'off',
+        obligations: ['CheckedInv', 'UncheckedInv'],
+      },
+      limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1_000_000 },
+      verifiable: true,
+    })
+    const sandbox = new QuickJsSandbox()
+    try {
+      const evaluated = await evaluateDerivation({
+        drvRefOrHash: drv.ref,
+        cas,
+        sandbox,
+        wasiRunners: { [desc.ref]: createTlaTsDerivationRunner() },
+      })
+      const resultNode = decodeVerifyResultNode((await cas.get(evaluated.outputHash, 'public'))!.bytes)
+      expect(resultNode.verdict).toBe('inconclusive')
+      expect(resultNode.reason).toBe('unchecked_obligation')
+      expect(resultNode.scope.livenessCheck).toBe('off')
+      expect(resultNode.obligations).toEqual([
+        { name: 'CheckedInv', status: 'proved' },
+        { name: 'UncheckedInv', status: 'inconclusive' },
+      ])
+    } finally {
+      sandbox.dispose()
+    }
+  })
+})

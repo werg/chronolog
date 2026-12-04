@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SQLite replay walkthrough · Chronolog</title><link rel="stylesheet" href="style.css"></head><body><main class="reading">
+<header><strong>Chronolog</strong><nav><a href="./">Playground</a><a href="tutorial.html">Tutorial</a></nav></header>
+<h1>SQLite replay walkthrough</h1>
+<p>Follow two independent replicas as they author, exchange and replay signed SQLite reservations. The captioned recording runs for about one minute.</p>
+<video controls playsinline preload="metadata" aria-label="Captioned demonstration of real SQLite replicas"><source src="reservations.mp4" type="video/mp4"></video>
+<p><a href="./">Run the experiment</a> · <a href="reservations.mp4" download>Download the captioned clip</a> · <a href="transcript.txt">Read the transcript</a></p>
+<h2>Reading the result</h2><p>Under the strict policy Bob’s receipt changes from accepted to <code>already_reserved</code>. Under the waitlist policy both requests are accepted. Expand “Signed IDs and state root” on each device to compare the original IDs in both runs. <a href="article.html">Implementation and ordering guarantees</a>.</p>
+<footer><a href="./">Back to the playground</a></footer></main></body></html>

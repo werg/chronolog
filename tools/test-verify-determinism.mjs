@@ -1,0 +1,177 @@
+#!/usr/bin/env node
+/**
+ * Cross-host determinism gate for Chronolog's on-log verification engines:
+ *   1. `chronolog-prop-qjs` over `quickjs-inline`
+ *   2. Bounded `tla-ts` (`workers: 1`, `seed: 0n`, `maxStates`, `maxDepth`)
+ *
+ * Runs the EXACT same verification workload across:
+ *   - Two independent Node subprocesses
+ *   - Real Chromium via Playwright (when installed in node_modules/.pnpm)
+ *
+ * Fails unless EVERY host produces byte-identical `drvRef` and `outputRef` CAS hashes.
+ */
+import { execFileSync } from 'node:child_process'
+import console from 'node:console'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join, resolve } from 'node:path'
+import process from 'node:process'
+import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
+import { build } from 'esbuild'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const root = resolve(here, '..')
+const { values } = parseArgs({ options: { 'chromium-executable': { type: 'string' }, 'require-browser': { type: 'boolean', default: false } } })
+
+const PROBE_FN = `
+import { utf8 } from '@chronolog/canonical';
+import { ContentAddressedStore, MemoryBytesStore, putDerivationNode, putPackageDag, putTreeDag } from '@chronolog/records';
+import { evaluateDerivation, QuickJsSandbox, verifyReducerPackage } from '@chronolog/materializer';
+import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
+
+const PINNED_TLA_REF = 'cas:sha256-' + '42'.repeat(32);
+
+export async function runVerifyProbe(wasmModule) {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() });
+  const pkg = await putPackageDag(cas, {
+    name: 'det-probe',
+    files: { 'index.js': utf8('export default { reduce(s, tx) { const n = typeof s === "number" ? s : 0; return { ok: true, state: n + 1 }; } };') },
+    exports: { '.': 'index.js' },
+    builtins: [],
+  });
+  const sandbox = new QuickJsSandbox(wasmModule ? { wasmModule } : undefined);
+  try {
+    const qjs = await verifyReducerPackage({ cas, sandbox, targetRef: pkg.ref, seeds: [1, 2], runsPerSeed: 4, maxSteps: 4 });
+    const tree = await putTreeDag(cas, {
+      'M.tla': '---- MODULE M ----\\nEXTENDS Naturals\\nVARIABLE x\\nInit == x = 0\\nNext == x < 4 /\\\\ x\\' = x + 1\\nSafe == x <= 4\\n====\\n',
+      'M.cfg': 'INIT Init\\nNEXT Next\\nINVARIANT Safe\\nCHECK_DEADLOCK FALSE\\n',
+    });
+    const drv = await putDerivationNode(cas, {
+      format: 'chronolog-drv/v2',
+      profile: 'wasi-cas-v1',
+      fn: PINNED_TLA_REF,
+      inputs: [{ name: 'spec', ref: tree.ref }],
+      params: { mode: 'check', mainModule: 'M.tla', configFile: 'M.cfg', maxStates: 64, maxDepth: 16, obligations: ['Safe'] },
+      limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1000000 },
+      verifiable: true,
+    });
+    const tla = await evaluateDerivation({
+      drvRefOrHash: drv.ref,
+      cas,
+      sandbox,
+      wasiRunners: { [PINNED_TLA_REF]: createTlaTsDerivationRunner({ engineRef: PINNED_TLA_REF }) },
+    });
+    return { qjsDrv: qjs.drvRef, qjsOut: qjs.outputRef, tlaDrv: tla.drvRef, tlaOut: tla.outputRef };
+  } finally {
+    sandbox.dispose();
+  }
+}
+`
+
+const NODE_ENTRY = `${PROBE_FN}
+runVerifyProbe().then(r => console.log(JSON.stringify(r))).catch(err => { console.error(err); process.exit(1); });
+`
+
+function runNodeOnce() {
+  const out = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', NODE_ENTRY], { cwd: root, encoding: 'utf8' })
+  return JSON.parse(out.trim().split('\n').pop())
+}
+
+async function runChromium() {
+  const req = createRequire(join(root, 'packages/materializer/package.json'))
+  let playwright = null
+  try {
+    playwright = await import('@playwright/test')
+  } catch {
+    try {
+      const loaded = await import(req.resolve('playwright', { paths: [root] }))
+      playwright = loaded.chromium ? loaded : loaded.default
+    } catch {
+      const store = join(root, 'node_modules/.pnpm')
+      const dirName = existsSync(store) ? readdirSync(store).filter(d => /^playwright@\d/u.test(d)).sort().at(-1) : undefined
+      if (dirName !== undefined) {
+        const loaded = await import(join(store, dirName, 'node_modules/playwright/index.mjs'))
+        playwright = loaded.chromium ? loaded : loaded.default
+      }
+    }
+  }
+  playwright = playwright?.chromium === undefined ? playwright?.default ?? null : playwright
+  if (playwright === null) return { skipped: 'playwright not installed' }
+
+  const wasmPath = join(req.resolve('@jitl/quickjs-ng-wasmfile-release-sync/package.json'), '../dist/emscripten-module.wasm')
+  const wasm = readFileSync(wasmPath)
+
+  const bundled = await build({
+    stdin: {
+      contents: `${PROBE_FN}
+const res = await fetch('/quickjs.wasm');
+const mod = await WebAssembly.compile(await res.arrayBuffer());
+globalThis.__verifyResult = runVerifyProbe(mod).then(r => JSON.stringify(r), e => 'ERR ' + String(e));
+`,
+      resolveDir: root,
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    plugins: [{
+      name: 'node-unused-shim',
+      setup(b) {
+        b.onResolve({ filter: /^(?:node:|bun:)/ }, args => ({ path: args.path, namespace: 'shim' }))
+        b.onLoad({ filter: /.*/, namespace: 'shim' }, () => ({
+          contents: 'export default {}; export const gzipSync = () => { throw new Error("unused"); }; export const gunzipSync = () => { throw new Error("unused"); }; export const Worker = class {}; export const parentPort = null; export const workerData = null; export const isMainThread = true; export const cpus = () => [{}]; export const readFile = () => { throw new Error("unused"); }; export const readFileSync = () => { throw new Error("unused"); }; export const existsSync = () => false; export const createRequire = () => () => ({}); export const dirname = s => s; export const join = (...p) => p.join("/"); export const resolve = (...p) => p.join("/"); export const fileURLToPath = u => String(u); export const randomBytes = n => crypto.getRandomValues(new Uint8Array(n));',
+          loader: 'js',
+        }))
+      },
+    }],
+    write: false,
+    logLevel: 'error',
+    mainFields: ['browser', 'module', 'main'],
+    define: { 'process.env.NODE_ENV': '"production"' },
+  })
+  const browserCode = bundled.outputFiles[0].text
+
+  let browser
+  try {
+    browser = await playwright.chromium.launch(values['chromium-executable'] ? { executablePath: resolve(values['chromium-executable']) } : {})
+  } catch (e) {
+    return { skipped: String(e).split('\n')[0] }
+  }
+  try {
+    const page = await browser.newPage()
+    await page.route('https://chronolog-verify.test/**', route => {
+      const url = route.request().url()
+      if (url.endsWith('/probe.js')) return route.fulfill({ body: browserCode, contentType: 'text/javascript' })
+      if (url.endsWith('/quickjs.wasm')) return route.fulfill({ body: wasm, contentType: 'application/wasm' })
+      return route.fulfill({ body: '<!doctype html><script type="module" src="/probe.js"></script>', contentType: 'text/html' })
+    })
+    await page.goto('https://chronolog-verify.test/')
+    await page.waitForFunction(() => globalThis.__verifyResult !== undefined, null, { timeout: 60_000 })
+    const raw = await page.evaluate(() => globalThis.__verifyResult)
+    if (typeof raw === 'string' && raw.startsWith('ERR ')) {
+      throw new Error(`Chromium probe failed: ${raw}`)
+    }
+    return JSON.parse(raw)
+  } finally {
+    await browser.close()
+  }
+}
+
+const nodeA = runNodeOnce()
+const nodeB = runNodeOnce()
+if (JSON.stringify(nodeA) !== JSON.stringify(nodeB)) {
+  console.error('Node cross-process determinism mismatch:', { nodeA, nodeB })
+  process.exit(1)
+}
+
+const chromium = await runChromium()
+if (chromium && typeof chromium === 'object' && 'skipped' in chromium) {
+  if (values['require-browser']) throw new Error(`Chromium verification is required: ${chromium.skipped}`)
+  console.log('Cross-process Node verification determinism OK (Chromium skipped:', chromium.skipped, '):', nodeA)
+} else if (JSON.stringify(nodeA) !== JSON.stringify(chromium)) {
+  console.error('Node vs Chromium determinism mismatch:', { node: nodeA, chromium })
+  process.exit(1)
+} else {
+  console.log('Cross-host (Node x2 + Chromium) verification determinism OK:', nodeA)
+}

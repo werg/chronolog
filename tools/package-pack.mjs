@@ -1,0 +1,171 @@
+import { bundledNpmNotices } from './lib/bundled-notices.mjs';
+import { execNpmSync } from './lib/npm-cli.mjs';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative, resolve } from 'node:path';
+import process from 'node:process';
+import { parseArgs } from 'node:util';
+
+import { build } from 'esbuild';
+import ts from 'typescript';
+
+const root = resolve(import.meta.dirname, '..');
+const { values } = parseArgs({
+  options: {
+    output: { type: 'string', default: 'artifacts/pack' },
+    'allow-dirty': { type: 'boolean', default: false },
+  },
+});
+const output = resolve(values.output), packageRoot = join(output, 'package');
+const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse', 'HEAD^{tree}']).trim();
+const entry = join(root, 'packages/pack/src/index.ts');
+// The pinned bundler is a runtime dependency at the exact version its hashes were taken from.
+const esbuildWasm = JSON.parse(await readFile(join(root, 'packages/pack/package.json'), 'utf8')).dependencies['esbuild-wasm'];
+assert.match(esbuildWasm, /^\d+\.\d+\.\d+$/u, 'esbuild-wasm must be pinned to an exact version');
+
+const bundled = await build({
+  entryPoints: { index: entry },
+  outdir: packageRoot,
+  write: false,
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  metafile: true,
+  absWorkingDir: root,
+  external: ['node:*', 'esbuild-wasm', 'esbuild-wasm/*', '@chronolog/peer-session', '@chronolog/peer-session/*'],
+  outExtension: { '.js': '.mjs' },
+});
+
+const runtimeInputs = Object.keys(bundled.metafile.inputs).sort();
+const declaration = declarations([entry]);
+const inputs = [...new Set([
+  ...runtimeInputs, ...declaration.inputs,
+  'LICENSE', 'package.json', 'pnpm-lock.yaml', 'tsconfig.base.json',
+  'packages/pack/package.json', 'packages/pack/README.md', 'tools/package-pack.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs',
+])].sort();
+
+const changed = git(['status', '--porcelain', '--untracked-files=all', '--', ...inputs]).trim();
+if (changed && !values['allow-dirty']) throw new Error('PACK_PACKAGE_REQUIRES_CLEAN_INPUTS');
+const dirty = Boolean(changed);
+const baseVersion = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
+const suffix = `${source.slice(0, 8)}${dirty ? '-dirty' : ''}`;
+const version = `${baseVersion}-g${suffix}`;
+
+await rm(packageRoot, { force: true, recursive: true });
+await mkdir(packageRoot, { recursive: true });
+const files = new Map();
+for (const file of bundled.outputFiles) files.set(relative(packageRoot, file.path).replaceAll('\\', '/'), file.contents);
+for (const [path, content] of declaration.files) files.set(path, content);
+files.set('index.d.ts', `export * from './types/packages/pack/src/index.js';\n`);
+files.set('THIRD_PARTY_NOTICES.txt', await bundledNpmNotices(root, runtimeInputs));
+files.set('LICENSE', await readFile(join(root, 'LICENSE')));
+files.set('README.md', await readFile(join(root, 'packages/pack/README.md')));
+
+files.set('package.json', JSON.stringify({
+  name: '@chronolog/pack',
+  version,
+  license: 'MIT',
+  type: 'module',
+  description: 'Deterministic Chronolog reducer packer, determinism linter, npm/JSR tarball ingester, and lockfile tool',
+  exports: {
+    '.': { types: './index.d.ts', import: './index.mjs' },
+  },
+  files: ['LICENSE', 'THIRD_PARTY_NOTICES.txt', '*.mjs', '*.d.ts', 'types', 'README.md', 'provenance.json'],
+  dependencies: {
+    'esbuild-wasm': esbuildWasm,
+  },
+  peerDependencies: {
+    '@chronolog/peer-session': '*',
+  },
+  engines: { node: '>=22.15' },
+}, null, 2) + '\n');
+
+for (const [path, content] of files) {
+  await mkdir(dirname(join(packageRoot, path)), { recursive: true });
+  await writeFile(join(packageRoot, path), content);
+}
+assert.equal(git(['rev-parse', 'HEAD']).trim(), source, 'Source commit changed during packaging');
+const sha256 = Object.fromEntries([...files].map(([path, content]) => [path, hash(content)]));
+await writeFile(join(packageRoot, 'provenance.json'), JSON.stringify({
+  format: 'chronolog-pack-package/v1',
+  repository: 'werg/chronolog',
+  source,
+  sourceTree,
+  dirty,
+  inputs,
+  runtimeInputs,
+  sha256,
+}, null, 2) + '\n');
+
+const packed = JSON.parse(execNpmSync(['pack', '--ignore-scripts', '--json', '--pack-destination', output], {
+  cwd: packageRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+}))[0];
+const artifact = join(output, `chronolog-pack-${suffix}.tgz`);
+await rename(join(output, packed.filename), artifact);
+await smokeTest(artifact);
+process.stdout.write(JSON.stringify({ artifact, version, source, sourceTree, dirty, sha256: hash(await readFile(artifact)) }) + '\n');
+
+function declarations(entryPoints) {
+  const configuration = ts.readConfigFile(join(root, 'tsconfig.base.json'), ts.sys.readFile);
+  if (configuration.error) throw new Error(ts.flattenDiagnosticMessageText(configuration.error.messageText, '\n'));
+  const parsed = ts.parseJsonConfigFileContent(configuration.config, ts.sys, root);
+  const out = join(packageRoot, 'types');
+  const options = {
+    ...parsed.options, rootDir: root, outDir: out, types: ['node'], noEmit: false,
+    declaration: true, declarationMap: false, sourceMap: false, emitDeclarationOnly: true, noEmitOnError: true,
+  };
+  const compiler = ts.createProgram([...entryPoints], options);
+  const diagnostics = [...parsed.errors, ...ts.getPreEmitDiagnostics(compiler)];
+  if (diagnostics.length) {
+    throw new Error(ts.formatDiagnosticsWithColorAndContext(diagnostics, {
+      getCurrentDirectory: () => root, getCanonicalFileName: name => name, getNewLine: () => '\n',
+    }));
+  }
+  const files = new Map(), inputs = new Set();
+  const result = compiler.emit(undefined, (path, content, _bom, _error, sourceFiles) => {
+    if (!path.endsWith('.d.ts')) return;
+    for (const file of sourceFiles ?? []) inputs.add(relative(root, file.fileName).replaceAll('\\', '/'));
+    const rewritten = content.replace(/(['"])(@chronolog\/[^'"]+|chronolog-db)\1/gu, (_match, quote, name) => {
+      const sourcePath = parsed.options.paths?.[name]?.[0];
+      assert(sourcePath, `Missing declaration alias: ${name}`);
+      const destination = join(out, sourcePath.replace(/\.ts$/u, '.js'));
+      let local = relative(dirname(path), destination).replaceAll('\\', '/');
+      if (!local.startsWith('.')) local = `./${local}`;
+      return `${quote}${local}${quote}`;
+    });
+    files.set(relative(packageRoot, path).replaceAll('\\', '/'), rewritten);
+  });
+  if (result.emitSkipped || result.diagnostics.length) {
+    throw new Error('Pack declaration emit failed');
+  }
+  return { files, inputs: [...inputs] };
+}
+/** Install the tarball alone in an empty directory and pack a reducer with it once. */
+async function smokeTest(tarball) {
+  const dir = await mkdtemp(join(tmpdir(), 'chronolog-pack-smoke-'));
+  try {
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'pack-smoke', private: true, type: 'module' }));
+    execNpmSync(['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline', '--legacy-peer-deps', tarball], {
+      cwd: dir, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await mkdir(join(dir, 'src'), { recursive: true });
+    await writeFile(join(dir, 'src', 'reducer.js'), 'export function apply(state, input) { return { ok: true, state: { n: (state?.n ?? 0) + 1 } } }\n');
+    await writeFile(join(dir, 'smoke.mjs'), [
+      "import { packReducers } from '@chronolog/pack'",
+      "const packed = await packReducers({ cwd: process.cwd(), entries: { app: { path: 'src/reducer.js', name: 'app', version: '1.0.0' } } })",
+      "const entry = packed.entries.app",
+      "if (!entry || !/^cas:sha256-[0-9a-f]{64}$/u.test(entry.pkgRef) || !entry.drvRef) throw new Error('PACK_SMOKE_FAILED')",
+      "process.stdout.write(entry.pkgRef)",
+    ].join('\n'));
+    const pkgRef = execFileSync(process.execPath, ['smoke.mjs'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    assert.match(pkgRef, /^cas:sha256-[0-9a-f]{64}$/u, 'Pack smoke test produced no package');
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+}
+function git(args) { return execFileSync('git', args, { cwd: root, encoding: 'utf8' }); }
+function hash(value) { return createHash('sha256').update(value).digest('hex'); }

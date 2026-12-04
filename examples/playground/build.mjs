@@ -1,0 +1,42 @@
+import { bundledNpmNotices } from '../../tools/lib/bundled-notices.mjs'
+import { build, context } from 'esbuild'
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { join, resolve } from 'node:path'
+import process from 'node:process'
+import console from 'node:console'
+
+const root = resolve(import.meta.dirname, '../..'), output = join(root, 'artifacts/playground')
+const require = createRequire(join(root, 'packages/materializer/package.json'))
+await mkdir(output, { recursive: true })
+for (const file of ['index.html', 'style.css', 'app.mjs', 'article.html', 'starter.mjs', 'walkthrough.html']) await copyFile(join(import.meta.dirname, file), join(output, file))
+for (const file of ['reservations.mp4', 'transcript.txt']) {
+  await copyFile(join(import.meta.dirname, 'media', file), join(output, file))
+}
+const starter = await readFile(join(import.meta.dirname, 'starter.mjs'), 'utf8')
+const tutorial = await readFile(join(import.meta.dirname, 'tutorial.html'), 'utf8')
+await writeFile(join(output, 'tutorial.html'), tutorial.replace('<!-- STARTER -->', () =>
+  starter.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')))
+await copyFile(join(root, 'bench/results/ordered-replay.json'), join(output, 'benchmarks.json'))
+await copyFile(join(root, 'packages/sqlite-cas/wasm/sqlite-cas.wasm'), join(output, 'sqlite-cas.wasm'))
+await copyFile(join(require.resolve('@jitl/quickjs-ng-wasmfile-release-sync/package.json'), '../dist/emscripten-module.wasm'), join(output, 'quickjs.wasm'))
+// Publish readable experiment and benchmark sources alongside the optimized worker.
+for (const path of ['bench/ordered-replay.mjs', 'examples/local-log.mjs', 'examples/seat-log.mjs',
+  'examples/playground/peer.mjs', 'examples/playground/policies.mjs', 'examples/playground/app.mjs']) {
+  const target = join(output, 'source', path)
+  await mkdir(resolve(target, '..'), { recursive: true })
+  await copyFile(join(root, path), target)
+}
+const options = { absWorkingDir: root, metafile: true, entryPoints: [join(import.meta.dirname, 'peer.mjs')], outfile: join(output, 'peer.mjs'),
+  bundle: true, platform: 'browser', format: 'esm', external: ['module'], minify: true }
+const server = process.argv.includes('--serve') ? await context(options) : null
+const { metafile } = server ? await server.rebuild() : await build(options)
+const notices = await bundledNpmNotices(root, Object.keys(metafile.inputs))
+await copyFile(join(root, 'LICENSE'), join(output, 'LICENSE'))
+await writeFile(join(output, 'THIRD_PARTY_NOTICES.txt'), notices + '\nsqlite-vec v0.1.9 (MIT OR Apache-2.0)\n'
+  + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT'), 'utf8')
+  + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE'), 'utf8'))
+if (server) {
+  const { port } = await server.serve({ servedir: output, host: '127.0.0.1', port: Number(process.env.PORT ?? 0) })
+  console.log(`Open http://127.0.0.1:${port}/`)
+} else { console.log(output) }

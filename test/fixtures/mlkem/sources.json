@@ -1,0 +1,76 @@
+[
+  {
+    "source": "https://raw.githubusercontent.com/usnistgov/ACVP-Server/975de31/gen-val/json-files/ML-KEM-keyGen-FIPS203/internalProjection.json",
+    "sourceSha256": "d7a62a2c3476957f56dd8d24f9004ea6776ccfe995ffe71a65bb9506dc9c7b1b",
+    "groups": [
+      {
+        "function": null,
+        "tests": 3,
+        "fields": [
+          "tcId",
+          "deferred",
+          "z",
+          "d",
+          "ek",
+          "dk"
+        ]
+      }
+    ]
+  },
+  {
+    "source": "https://raw.githubusercontent.com/usnistgov/ACVP-Server/975de31/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json",
+    "sourceSha256": "a556952ce869bb89c3a3196a701dad89647c193a34c86eafb61a9d710d5b810f",
+    "groups": [
+      {
+        "function": "encapsulation",
+        "tests": 3,
+        "fields": [
+          "tcId",
+          "deferred",
+          "ek",
+          "dk",
+          "c",
+          "k",
+          "m"
+        ]
+      },
+      {
+        "function": "decapsulation",
+        "tests": 3,
+        "fields": [
+          "tcId",
+          "deferred",
+          "ek",
+          "dk",
+          "c",
+          "k",
+          "reason"
+        ]
+      },
+      {
+        "function": "decapsulationKeyCheck",
+        "tests": 3,
+        "fields": [
+          "tcId",
+          "testPassed",
+          "deferred",
+          "ek",
+          "dk",
+          "reason"
+        ]
+      },
+      {
+        "function": "encapsulationKeyCheck",
+        "tests": 3,
+        "fields": [
+          "tcId",
+          "testPassed",
+          "deferred",
+          "ek",
+          "dk",
+          "reason"
+        ]
+      }
+    ]
+  }
+]

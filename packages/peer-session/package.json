@@ -1,0 +1,42 @@
+{
+  "name": "@chronolog/peer-session",
+  "version": "0.1.2",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./native": "./src/native.ts",
+    "./browser": "./src/browser.ts",
+    "./worker": "./src/worker.ts",
+    "./webrtc": "./src/webrtc.ts",
+    "./webrtc-native": "./src/webrtc-native.ts",
+    "./websocket": "./src/websocket.ts",
+    "./kernel": "./src/kernel.ts",
+    "./testing": "./src/testing.ts",
+    "./mirror": "./src/mirror.ts",
+    "./workerd-plugin": "./src/workerd-plugin.ts",
+    "./reducer-worker": "./src/reducer-worker.ts",
+    "./iroh": "./src/iroh.ts"
+  },
+  "dependencies": {
+    "@chronolog/authority": "workspace:*",
+    "@chronolog/canonical": "workspace:*",
+    "@chronolog/crypto": "workspace:*",
+    "@chronolog/materializer": "workspace:*",
+    "@chronolog/protocol": "workspace:*",
+    "@chronolog/records": "workspace:*",
+    "@chronolog/signals": "workspace:*",
+    "chronolog-db": "workspace:*",
+    "@chronolog/transport-webrtc": "workspace:*",
+    "@chronolog/transport-websocket": "workspace:*"
+  },
+  "license": "MIT",
+  "peerDependencies": {
+    "@number0/iroh": "1.2.0"
+  },
+  "peerDependenciesMeta": {
+    "@number0/iroh": {
+      "optional": true
+    }
+  }
+}

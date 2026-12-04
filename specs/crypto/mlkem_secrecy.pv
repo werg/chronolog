@@ -1,0 +1,16 @@
+(* Pure ML-KEM recipient confidentiality under an ideal KEM/AEAD abstraction.
+ * This model has no classical component and makes no computational security claim.
+ * A negative control disclosing the recipient secret must falsify the query. *)
+free network: channel.
+type secretkey.
+type publickey.
+fun pk(secretkey): publickey.
+fun box(bitstring, publickey): bitstring.
+reduc forall plaintext: bitstring, recipient: secretkey;
+  unbox(box(plaintext, pk(recipient)), recipient) = plaintext.
+free epochkey: bitstring [private].
+query attacker(epochkey).
+process
+  new recipient: secretkey;
+  out(network, pk(recipient));
+  out(network, box(epochkey, pk(recipient)))

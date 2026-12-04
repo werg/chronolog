@@ -1,0 +1,56 @@
+# Chronolog Documentation
+
+## Start here
+
+- [Getting started](GETTING_STARTED.md): install the runtime, run a counter reducer, then the offline seat-reservation demo with two peers, a restart and the admission trace.
+- [Chronolog architecture](ARCHITECTURE.md): the full reference behind the main README, with usage examples and the package map.
+- [A programmable CRDT from a set of signed operations](https://werg.github.io/chronolog/article.html): a worked SQL example, its ordering guarantees and its replay costs.
+
+## Guides
+
+- [Lifecycle of an operation](authored-operation-set.md): what happens to a write, from authoring offline to replication, replay after a late arrival, key rotation, snapshots and checkpoints.
+- [Log templates](TEMPLATES.md): creating many logs of one kind from one set of reducers, and upgrading them later.
+- [Branching and merging](BRANCHING.md): forking a log, deciding whether the fork keeps accepting parent operations, and cherry-picking or merging operations back.
+- [Verified sharing between logs](SHARING.md): letting one log use a result from another without trusting whoever relays it.
+- [Replication over Iroh](IROH.md): connecting two devices directly over QUIC.
+- [Browser storage](browser-storage.md): how a browser profile keeps its data in IndexedDB, shared safely across tabs.
+- [Reducer worker](KERNEL_WORKER.md): running reducers off the session thread so a long call doesn't stall sync, storage or queries.
+
+## Reference
+
+- [CRDT contract](CRDT_CONTRACT.md): the formal invariants every replica must uphold, covering ordering, state roots, encryption partitions, reducers, SQLite, key groups, admission, seals and snapshot trust.
+- [Derivations, claims, challenges and sanctions](DERIVATIONS.md): how builds, published sites, snapshots and checkpoints can be recomputed by anyone, and how a wrong result is challenged.
+- [Packages and the content store](PACKAGES_AND_DERIVATIONS.md): the content-addressed storage formats, reducer packages and their dependencies, cross-log mounts, content mirrors and the package registry.
+- [Sub-linear group key rotation](SUBLINEAR_GROUP_ROTATION.md): how tree key groups remove a member with O(log N) work instead of re-encrypting for everyone.
+- [Post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md): the signature and encryption schemes, the threat assessment and the remaining deployment work.
+- [Performance](PERFORMANCE.md): the sync protocol, the cost of replay, and the benchmark harness. Its measurements predate the post-quantum cutover.
+- [Verification architecture](VERIFICATION.md): how Chronolog and its applications are checked, from model checking and property tests to machine-checked proofs.
+
+## Design proposals and work in progress
+
+These describe intended changes. Parts may not be implemented yet; each document states its own status.
+
+- [Verified sharing: one protocol, several verification costs](VERIFIED_SHARING.md) (in progress): a breaking redesign of cross-log sharing in which every shared result is checked against the exact signed operations it came from, by replay or by proof.
+- [Sequence-based private proofs](SEQUENCE_PROOFS.md) (in progress): proofs that a result was computed correctly from an exact set of signed operations, checked without replaying them.
+- [Temporal closure](FINALITY_DESIGN.md) (proposal): one rule for deciding when a result can no longer change, whether a receipt authority, external consensus or the log's own committee closes history.
+- [Scoped consensus](SCOPED_CONSENSUS.md) (proposal): closing the history of some topics while others keep accepting offline edits.
+
+## Package guides
+
+- [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API, key groups, admission, HTTP sync, browser tab owners, blind hosting and content mirrors.
+- [`@chronolog/materializer`](../packages/materializer/README.md): the kernel, the JavaScript and WebAssembly sandboxes, fuel and stack limits, derivations and the standard modules.
+- [`chronolog-db`](../packages/sqlite-cas/README.md): Merkle-paged SQLite with full-text and vector search, and its deterministic profile.
+- [`@chronolog/authority`](../packages/authority/README.md): signed records, application descriptions, admission evidence and host attestations.
+- [`@chronolog/crypto`](../packages/crypto/README.md): signatures, key encapsulation, TreeKEM, envelope encryption and secret sharing.
+- [`@chronolog/protocol`](../packages/protocol/README.md): genesis, operations, encrypted envelopes and canonical order.
+- [`@chronolog/canonical`](../packages/canonical/README.md): canonical CBOR and domain-separated hashing.
+- [`@chronolog/records`](../packages/records/README.md): byte stores, the content-addressed store and framed channels.
+- [`@chronolog/signals`](../packages/signals/README.md): signed ephemeral live messages.
+- [`@chronolog/transport-webrtc`](../packages/transport-webrtc/README.md): WebRTC data-channel and media transport.
+- [`@chronolog/transport-websocket`](../packages/transport-websocket/README.md): WebSocket transport.
+- [`@chronolog/pack`](../packages/pack/README.md): deterministic reducer packing, the determinism linter, npm/JSR ingestion and the registry client.
+- [`@chronolog/verify`](../packages/verify/README.md): the shared verification engines used by Chronolog's own test suite.
+
+## Maintainers
+
+- [Playground release and package verification](PLAYGROUND_RELEASE.md): publishing the browser playground and the npm packages.

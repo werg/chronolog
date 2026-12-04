@@ -1,0 +1,48 @@
+# Dependencies and generated output
+node_modules/
+dist/
+build/
+coverage/
+artifacts/
+*.tsbuildinfo
+*.tgz
+proofs/**/target/
+
+# Local Chronolog state and test artifacts
+.chronolog/
+.chaos/
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal
+*.doltlite
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+
+# Tool caches, logs, and temporary files
+.cache/
+.eslintcache
+.tmp/
+tmp/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Claude Code agent worktrees & local Tendriller workspace pointer
+.claude/worktrees/
+.tendriller-workspace

@@ -1,0 +1,267 @@
+import type { ApplicationDefinition } from './definition.js'
+import type { CreateApplicationSessionOptions } from './runtime.js'
+import type { ApplicationSession } from './session.js'
+import type { queryFederatedSql as QueryFederatedSqlFn } from './sql-extensions.js'
+import type { dryRunReducerUpgrade as DryRunReducerUpgradeFn } from './blind-host.js'
+
+/** Passive import; actual storage and execution modules load only on explicit local open. */
+export async function createApplicationSession<const D extends ApplicationDefinition = ApplicationDefinition>(
+  options: CreateApplicationSessionOptions<D>,
+): Promise<ApplicationSession<D>> {
+  return (await import('./runtime.js')).createApplicationSession(options)
+}
+
+export type { CreateApplicationSessionOptions } from './runtime.js'
+export type {
+  ApplicationSession,
+  SessionFacts,
+  SessionCasNode,
+  AdmissionScheduleEntry,
+  SealsTopicState,
+  SimulationResult,
+  MemberRecord,
+  GuardianMember,
+  GuardiansConfig,
+  RecoveryRequestRecord,
+  KeyGroupState,
+  KeyGroupEpoch,
+  GroupMemberKeys,
+  AdmissionMultisigInfo,
+  AdmissionRoster,
+  KeysTopicState,
+  SealedRecipientBox,
+  GroupSealedBox,
+  CheckpointBootstrapSnapshot,
+} from './session.js'
+export type * from './session-types.js'
+export type { SessionObservations, ObservationPacket } from './observations.js'
+export type { ObservationCertificate, ObservationProjection, VerifiedObservation } from '@chronolog/materializer'
+export type { SnapshotDelta, SnapshotRejection, SnapshotTraceEvent } from './snapshot.js'
+export type { KeyGroupTraceEvent, GroupVisibility, VisibleMember, InvitationCapsule, PrepareInvitationInput, ReceiveBridgeCapsule, DeviceBridgeCapsule } from './key-groups.js'
+export { resolveTopicName, plainTopicName, groupsBindingName } from './topic-names.js'
+export {
+  MEMBER_POLICY_BINDING,
+  MEMBER_POLICY_TOPIC_NAME,
+  isAgentMember,
+  isMemberSelector,
+  isOwnerMember,
+  matchesPolicy,
+  memberAccount,
+  memberPolicyOf,
+  memberPolicyTopic,
+  ownerAccountsOf,
+  policyHolders,
+  type MemberPolicy,
+  type PolicyMember,
+} from './group-policy.js'
+export {
+  assertSnapshotFsmInvariants,
+  stepSnapshotFsm,
+  type SnapshotFsmAction,
+  type SnapshotFsmState,
+} from './snapshot-fsm.js'
+// Runtime derivation helpers live in './kernel' (they load the materializer); the passive index re-exports types only.
+export type { DerivationVerification, DerivationSanction, DerivationVerificationOptions, PublicationDerivationInput } from './derivation-verification.js'
+export type * from './operation.js'
+export * from './genesis.js'
+export * from './branches.js'
+export * from './sealed-boxes.js'
+export * from './definition.js'
+export * from './device.js'
+export * from '@chronolog/authority'
+/**
+ * Process-wide Chronolog performance counters (`vm.*` invocations and verify memo hits,
+ * `session.open.*`, `kernel.*` timings, `envelope.decrypt`, ...) for diagnostics and benches.
+ * Read them in the realm that runs the session (its Worker).
+ */
+export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+export { keyedMapEntries, keyedMapGet, keyedMapKeys, type KeyedMap } from './keyed-map.js'
+export { CAS_GRANT_MIN_HOLDERS, INLINE_LOCKBOX_BYTES, LOCKBOX_BUCKET_FORMAT, LOCKBOX_GRANT_FORMAT, LOCKBOX_SET_FORMAT, readLockboxFromSet, resolveGrantedBox, writeLockboxGrant, writeLockboxSet } from './lockbox-set.js'
+export {
+  bytesToHex,
+  hexToBytes,
+  encodeLogGenesis,
+  decodeLogGenesis,
+  genesisLogId,
+  encodeSignedOperation,
+  decodeSignedOperation,
+  signOperationCore,
+  verifySignedOperation,
+  encodeEncryptedEnvelope,
+  decodeEncryptedEnvelope,
+  encryptedEnvelopeDigest,
+  envelopeAad,
+  envelopeMailboxSigningBytes,
+  ANONYMOUS_AUTHOR,
+  operationIdDigest,
+  compareOperationOrder,
+  isControlTopic,
+  isApplicationTopic,
+  DEFAULT_KEY_GROUP,
+  PRIVATE_REDUCERS_PREFIX,
+  PRIVATE_SEALS_PREFIX,
+  PRIVATE_PUBLICATIONS_PREFIX,
+  privateReducersTopic,
+  privateSealsTopic,
+  privatePublicationsTopic,
+  privateGroupTopic,
+  selfIdentifiedGroupOf,
+  normalizeJsonValue,
+  DEFAULT_RUNTIME_MANIFEST,
+  DEFAULT_GENESIS_LIMITS,
+  FUEL_POLICY_VERSION,
+  MAX_CONTROL_OP_BYTES,
+  CHRONOLOG_VERSION,
+  CHRONOLOG_PROTOCOL_VERSIONS,
+  CHRONOLOG_RUNTIME_INFO,
+  isValidSemver,
+  parseSemver,
+  compareSemver,
+  checkRuntimeManifestCompatibility,
+} from '@chronolog/protocol'
+export type {
+  ChronologRuntimeInfo,
+  ParsedSemver,
+  RuntimeCompatibilityResult,
+  TopicUpgradePolicy,
+  EventPayload,
+  FuelPolicy,
+  LogGenesis,
+  JsonValue,
+  OperationAssumption,
+  OperationAssumptionsConfig,
+  OperationAttestation,
+  OperationCore,
+  OperationVisibility,
+  ReducersConfig,
+  RuntimeManifest,
+  SignedOperation,
+  EncryptedOperationEnvelope,
+  TopicBinding,
+  TopicUpdate,
+} from '@chronolog/protocol'
+export { STANDARD_MODULE_SOURCES, STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
+export { createWorkerReducerHost, WorkerReducerHost, type ReducerHost, type ReducerLane, type ReducerSandbox, type ReducerWorkerEndpoint, type WorkerReducerHostOptions } from '@chronolog/materializer/reducer-host'
+export type { ApplicationPeerLink, ApplicationPeerConnectOptions, ApplicationPeerDiagnostics, ApplicationPeerLinkStats, ApplicationPeerLiveDiagnostics } from './network.js'
+export type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
+export * from './live-view.js'
+export * from './projection.js'
+export * from './view-store.js'
+export * from './event-forwarder.js'
+export * from './checkpoint.js'
+export * from './tools.js'
+export * from './ergonomics.js'
+export * from './guarded-tx.js'
+export type * from './content.js'
+export { createApplicationBackend } from './application-backend.js'
+export { connectHttpSync, httpSyncFactId, HTTP_SYNC_SOURCE, stageHttpSyncFacts, type HttpSyncLink, type HttpSyncLinkOptions, type HttpSyncLinkResult } from './http-sync-link.js'
+export { createApplicationOwner } from './session-owner.js'
+export type * from './owner-types.js'
+export {
+  createWrapKeyPair,
+  importWrapPrivateKey,
+  KEY_BOX_SUITE_MLKEM,
+  type WrapKeyPair,
+  type KeyBoxSuite,
+} from './wrap-keys.js'
+export * from './multi-session.js'
+export type {
+  FederatedSqlSource,
+  SqlBranch,
+  SqlBranchDiff,
+  SqlBranchProposal,
+  TableRowDiff,
+} from './sql-extensions.js'
+export type { MerkleDbDiff } from 'chronolog-db'
+export {
+  splitSecret,
+  combineShares,
+  deriveEpochMailboxKeyPair,
+  verifyMLDSA65Sync,
+  KEY_TREE_SUITE_MLKEM,
+  buildTreeEpochUpdate,
+  openTreeEpoch,
+  writeKeyTreeToCas,
+  readKeyTreeFromCas,
+  type KeyTreeSuite,
+  type KeyTreeEpochPayload,
+  type KeyTreeDagRootNode,
+  type KeyTreeSubtreeNode,
+  type ShamirShare,
+} from '@chronolog/crypto'
+
+export {
+  MemoryBytesStore,
+  computeCasHash,
+  casRef,
+  parseCasRef,
+  tryParseCasRef,
+  computeBlobDagHash,
+  sha1Bytes,
+  sha1Hex,
+  gitBlobHash,
+  gitBlobHashBytes,
+  gitTreeHashFromFiles,
+  encodeGitCommitPayload,
+  computeGitCommitSha1,
+  type BytesStore,
+  type CasPartition,
+  type PutPackageInput,
+  type ChronologPackageNode,
+  type ChronologTreeNode,
+  type ChronologDerivationNode,
+  type GitFileMode,
+  type GitSpecialFileMode,
+  type GitIdentity,
+  type GitCommitHashInput,
+} from '@chronolog/records'
+export {
+  collectCasRefsFromValue,
+  exportLogBlueprint,
+  validateLogBlueprint,
+  attachCasPinner,
+  type BlueprintSqlSchema,
+  type LogBlueprintV1,
+} from './utilities.js'
+export type {
+  DryRunReducerUpgradeOptions,
+  DryRunReducerUpgradeResult,
+} from './blind-host.js'
+
+/** Lazy passive wrapper so importing @chronolog/peer-session never eagerly pulls QuickJS. */
+export async function dryRunReducerUpgrade(
+  ...args: Parameters<typeof DryRunReducerUpgradeFn>
+): ReturnType<typeof DryRunReducerUpgradeFn> {
+  return (await import('./blind-host.js')).dryRunReducerUpgrade(...args)
+}
+
+/** Lazy passive wrapper so importing @chronolog/peer-session never eagerly pulls sqlite-cas WASM. */
+export async function queryFederatedSql(
+  ...args: Parameters<typeof QueryFederatedSqlFn>
+): ReturnType<typeof QueryFederatedSqlFn> {
+  return (await import('./sql-extensions.js')).queryFederatedSql(...args)
+}
+
+export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isSigningPublicKeyHex, isSignatureHex, generateSigningKeyPair, importSigningPrivateKey, exportSigningPrivateKey, importSigningPublicKey, signingPublicKey, destroySigningPrivateKey, signMLDSA65, verifyMLDSA65, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync, type SigningPrivateKey, type SigningKeyPair } from '@chronolog/protocol'
+
+export { MLKEM_PUBLIC_KEY_BYTES, MLKEM_SEED_BYTES, MLKEM_ENCAPSULATED_KEY_BYTES, generateMlKemKeyPair, mlkemPublicKeyFromSeed, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
+export { followObservation } from './sharing.js'
+
+export type { SessionOutbox, OutboxMessageInput } from './outbox.js'
+export { sealOutboxBatch, openOutboxMessage } from '@chronolog/crypto'
+
+export type {SessionAuthority} from './native-authority.js'
+export {authorityCommandId,normalizeAuthorityCommand,normalizeAuthorityQuery,
+  type AuthorityCommand,type AuthorityQuery,type NativeAuthorityPolicy} from '@chronolog/protocol'
+export {
+  createCrossLogWatcher,
+  type CrossLogWatchMode,
+  type CrossLogWatchPhase,
+  type CrossLogHint,
+  type CrossLogCheckResult,
+  type CrossLogSourceSpec,
+  type CrossLogSourceState,
+  type CrossLogWatcherOptions,
+  type CrossLogWatcher,
+} from './cross-log.js'
+

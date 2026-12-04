@@ -1,0 +1,41 @@
+name: Ordered replay performance
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'bench/replay-*.mjs'
+      - '.github/workflows/replay-performance.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'bench/replay-*.mjs'
+      - '.github/workflows/replay-performance.yml'
+permissions:
+  contents: read
+jobs:
+  replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [memory, sqlite, indexeddb]
+        length: [32, 128, 512]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - if: matrix.backend == 'indexeddb'
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          pnpm demo:build
+      - run: pnpm tsx bench/replay-ci.mjs ${{ matrix.backend }} ${{ matrix.length }} 5
+      - uses: actions/upload-artifact@v6
+        with:
+          name: replay-${{ matrix.backend }}-${{ matrix.length }}-${{ github.sha }}
+          path: replay-*.json
+          if-no-files-found: error

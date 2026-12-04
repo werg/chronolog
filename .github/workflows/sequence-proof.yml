@@ -1,0 +1,79 @@
+name: Sequence proof qualification
+
+on:
+  pull_request:
+    paths:
+      - 'proofs/sequence/**'
+      - 'proofs/common/**'
+      - 'packages/materializer/src/sequence-*'
+      - 'packages/materializer/src/std/sequence-records.ts'
+      - 'packages/materializer/src/wasm-sandbox.ts'
+      - 'packages/materializer/assets/sequence-*.wasm'
+      - 'packages/verify/src/sequence-*'
+      - 'packages/protocol/**'
+      - 'packages/crypto/src/signatures.ts'
+      - 'packages/crypto/src/signature-representative.test.ts'
+      - 'test/fixtures/mldsa/**'
+      - 'packages/canonical/**'
+      - 'test/sequence-proof/**'
+      - 'tools/*sequence*'
+      - 'tools/install-proof-toolchain.sh'
+      - 'tools/test-proof-keccak.mjs'
+      - 'packages/verify/src/authority-profile-differential.test.ts'
+      - 'packages/verify/src/proof-keccak.test.ts'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/sequence-proof.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [reference, independent-path]
+    defaults:
+      run:
+        working-directory: ${{ matrix.layout }}
+    env:
+      CARGO_BUILD_JOBS: '2'
+      RAYON_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: ${{ matrix.layout }}
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: ${{ matrix.layout }}/package.json
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ${{ matrix.layout }}/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: tools/install-proof-toolchain.sh "$RUNNER_TEMP/chronolog-risc0" all
+      - name: Rebuild pinned guests and verifiers
+        run: |
+          source "$RUNNER_TEMP/chronolog-risc0/env.sh"
+          node tools/build-sequence-proof.mjs
+          git diff --exit-code -- proofs/sequence/verifier/src/image-id.rs packages/materializer/src/sequence-proof-artifact.ts packages/materializer/assets/sequence-verifier.wasm packages/materializer/assets/sequence-verifier-metered.wasm
+          cargo test --locked --manifest-path proofs/sequence/Cargo.toml -p chronolog-sequence-core -p chronolog-sequence-verifier
+          cargo test --locked --manifest-path proofs/sequence/external/Cargo.toml -p chronolog-sequence-external-core
+          cargo build --locked --manifest-path proofs/sequence/Cargo.toml -p chronolog-sequence-core --bin replay
+          pnpm exec tsx packages/verify/src/sequence-replay-differential.ts
+          pnpm exec vitest run packages/verify/src/authority-profile-differential.test.ts packages/verify/src/proof-keccak.test.ts
+      - name: Verify genuine committed receipts across runtimes
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/sequence-workerd" workerd@1.20261110.1
+          export CHRONOLOG_WORKERD="$(node -p "require('$RUNNER_TEMP/sequence-workerd/node_modules/workerd').default")"
+          node tools/test-sequence-proof.mjs
+      - uses: actions/upload-artifact@v6
+        with:
+          name: sequence-verification-${{ matrix.layout }}
+          path: ${{ matrix.layout }}/artifacts/sequence-proof/report.json

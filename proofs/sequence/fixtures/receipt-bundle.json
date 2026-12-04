@@ -1,0 +1,33 @@
+{
+  "format": "chronolog-proof-fixture-bundle/v1",
+  "source": "62ffa16671493d72c469377b99661b229862c873",
+  "scope": "Receipts for the pinned compiled verifier; later native device-group and delegation guest source changes require rebuilt images and new receipts.",
+  "files": {
+    "authenticate.receipt": "525cc1326cc96cef17e77cb03850b2f65fc732bea3cf66d2fcc708d9e3122110",
+    "authenticate.journal": "0be8a7bebde931faf22987b1dc0f00bc4ee563abad535d34d1a9159cd55671ee",
+    "attribute.receipt": "1246c597b1b15ab44a561c591cac452124c0a7a470be1f9bd836dd7f476ec6e2",
+    "attribute.journal": "58c77fab6996d0356487302d758802f24c5b52368b7874f34f18905040e3f391",
+    "authorization.receipt": "4b78c37916d17decc626eda3b67a10133a0d90df7a490337a217afdb676eab1e",
+    "authorization.journal": "453cd238b1022ef5d52aa08d777decad956376a3d25bfd4a8d56379782a42b9d",
+    "snapshot.receipt": "c784c40d6e40e71d12bde6d9c1bf55142a1c733e1e5d6c05234f4d49c03342d7",
+    "snapshot.journal": "d97f937d1d1a0f702bffa02256f4e9e09da9244d92af7a24d955ff231bbf01c8",
+    "external.receipt": "7e050383bb96c51ccb836cc16831cc8b280d5ecc25064e7b5fba1e8e509783ae",
+    "external.journal": "f52705fbff15f7f6a618da9edabe5bd120c465eab28d9a23094e7b49d987105e",
+    "authority-authenticate.receipt": "7ce7be26106c899af9abd7c8de24889002c5b1f4fee283128e601d386c3b27b3",
+    "authority-authenticate.journal": "878267b9e31474e0adf3337215803d3b6fcfd8132194b5f8693765f04bd60910",
+    "authority-authorization.receipt": "e824cd57dbca54189a39edc3653edf850cb46412718470586344ee61e4137228",
+    "authority-authorization.journal": "bb70385ddcd03ffae4da5b2c531a7e076752cdf9a1158cb803d0a50f9b45d29c",
+    "authority-snapshot.receipt": "996362785106488ca4c6a91ab48c6e404fb4ff2ec726013c6f7357196bb84f9a",
+    "authority-snapshot.journal": "bd015f2950bc0b80e32b1548913686b7adb633cb4c90a4381fc2d739adea217d",
+    "authority-external.receipt": "8a11a2042f9c6f542736771fb133b9c5be9721d63ff596bd473ff53494dc8fe4",
+    "authority-external.journal": "acf6564ad3d66a757064db2d89fef7281658ad4420e6d167f5dc311d74e587fb",
+    "authenticate-unresolved.receipt": "67d2c50f16cc46990dc386cdf75e3fb75b4ae9779ee20db24cb7a8455bad762a",
+    "expected-state.json": "19533ce5e99ab34f302fa0f8cfb58f227d0ec386a90519c84a62ae89281b1c05",
+    "snapshot.json": "11cbcf631cbe5038f7a5b0e125316843c42d49df978add25dd4ea53cd12d04ee",
+    "authority-expected-state.json": "d2a74eb7d632f8a485f2df761274ca84d8248bbfc9af59e10e6d4cbfb0b47247",
+    "authority-snapshot.json": "cf8932e8c7ad96e679c34046b158f7da1261213f15ff785ac0b117a62dd1c289",
+    "external.signatures.json": "c90de10c3d52b9237467653d9ee20a77d20f73c44c3a607ff59a4ee7a73eca21",
+    "authority-external.signatures.json": "bed2e9e0985b6e83e96c913541d18649f3ae9945a22387b3749c10d199a8446a"
+  },
+  "verifierSha256": "fc68365a988cb486a6e44c0ceb896187a1d009aeb827f7e28d01192311c9f770"
+}

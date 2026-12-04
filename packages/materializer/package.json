@@ -1,0 +1,21 @@
+{
+  "name": "@chronolog/materializer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./std-modules": "./src/std-modules.ts",
+    "./branch-bootstrap": "./src/branch-bootstrap.ts",
+    "./reducer-host": "./src/reducer-host.ts"
+  },
+  "dependencies": {
+    "@chronolog/authority": "workspace:*",
+    "@chronolog/canonical": "workspace:*",
+    "@chronolog/crypto": "workspace:*",
+    "@chronolog/protocol": "workspace:*",
+    "@chronolog/records": "workspace:*",
+    "@jitl/quickjs-ng-wasmfile-release-sync": "0.32.0",
+    "quickjs-emscripten-core": "0.32.0"
+  }
+}

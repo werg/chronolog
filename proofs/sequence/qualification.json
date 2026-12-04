@@ -1,0 +1,201 @@
+{
+  "status": "historical-benchmark",
+  "scope": "Historical image measurements. Current fixture identities are in fixtures/receipt-bundle.json; later device-group and delegation guest changes require new images and receipts.",
+  "date": "2026-12-03",
+  "runtime": "v22.22.1",
+  "cpu": "13th Gen Intel(R) Core(TM) i7-1360P",
+  "logicalCpus": 16,
+  "hostMemoryBytes": 32702779392,
+  "verification": {
+    "node": {
+      "compileMs": 227.5354329999999,
+      "coldMs": 126.54285200000004,
+      "warmMs": 48.09089199999994,
+      "fuel": 102786,
+      "rejected": 11,
+      "snapshot": "c769e5038a9a41328284d15f87069e36ba53afcb6691a14910a1a305c205e895"
+    },
+    "static": {
+      "compileMs": 41.415314999999964,
+      "coldMs": 121.85562100000016,
+      "warmMs": 61.61532299999999,
+      "fuel": 102786,
+      "rejected": 10,
+      "snapshot": "c769e5038a9a41328284d15f87069e36ba53afcb6691a14910a1a305c205e895"
+    },
+    "chromium": {
+      "compileMs": 140.69999999995343,
+      "coldMs": 71.30000000004657,
+      "warmMs": 32.5,
+      "fuel": 102786,
+      "rejected": 11,
+      "snapshot": "c769e5038a9a41328284d15f87069e36ba53afcb6691a14910a1a305c205e895"
+    },
+    "workerd": {
+      "compileMs": 1,
+      "coldMs": 87,
+      "warmMs": 36,
+      "fuel": 102786,
+      "rejected": 10,
+      "snapshot": "c769e5038a9a41328284d15f87069e36ba53afcb6691a14910a1a305c205e895",
+      "version": "workerd 2026-11-10"
+    }
+  },
+  "fixtures": {
+    "authenticate": {
+      "receiptBytes": 223765,
+      "receiptSha256": "1e207de69a45e73feeb98417d3a740b6540e3c3643ce69df89867230b10e5366",
+      "journalSha256": "c9cb327bb8f035eb0835ac8551ab8775ca021b52d5c1208c8e07bb58ee922022"
+    },
+    "attribute": {
+      "receiptBytes": 224537,
+      "receiptSha256": "09aa2b12ab263a262f734bdf67ef8f4216e3c1077f183134e758368d3a22a6c3",
+      "journalSha256": "af7be489bd76a4178e26a969427a6bb339d993651f8ae3ad51db34d23bb126c1"
+    },
+    "authorization": {
+      "receiptBytes": 224733,
+      "receiptSha256": "bc3c9b047ee47eed3f92aa89de5dc784b0130d47e5562dc719e1d2f5010ec04e",
+      "journalSha256": "faf2c41e2d5ecdace29f20138bbe86f5a858f95eb9878062b1de82ef0e7bb225"
+    },
+    "snapshot": {
+      "receiptBytes": 224607,
+      "receiptSha256": "0d829475d50f7730024e7f072c56a3f25dcf9d1683b32d21c3cb1b44e09bca02",
+      "journalSha256": "23fae4f030be9b07a8ddbb3bc551786a32ea5883d0e13c900d7824efeff3ca40"
+    }
+  },
+  "proving": {
+    "segmentPo2": 20,
+    "attribute": {
+      "userCycles": 655621,
+      "segments": 1,
+      "segmentSeconds": 314.132,
+      "liftSeconds": 26.439,
+      "wallSeconds": 340.81,
+      "peakRssKiB": 9593368
+    },
+    "snapshot": {
+      "userCycles": 662287,
+      "segments": 1,
+      "segmentSeconds": 274.22,
+      "liftSeconds": 27.962
+    },
+    "authentication": {
+      "userCycles": 3023443,
+      "segments": 4,
+      "keccakBatches": 1,
+      "completeWallSeconds": null,
+      "note": "Resumed after machine reboot. No uninterrupted end-to-end timing."
+    }
+  },
+  "limits": "Single shared-host samples; no throughput SLA, GPU measurement, or mobile prover qualification. authorization fixture is a private records aggregate threshold; device-registry semantics have separate native checks.",
+  "finalApiVerification": {
+    "node": {
+      "compileMs": 271.01412600000003,
+      "coldMs": 160.6126260000001,
+      "warmMs": 74.43248599999993,
+      "fuel": 102786,
+      "rejected": 12,
+      "snapshot": "c769e5038a9a41328284d15f87069e36ba53afcb6691a14910a1a305c205e895"
+    },
+    "static": {
+      "compileMs": 45.149209000000155,
+      "coldMs": 111.0532019999996,
+      "warmMs": 69.0671339999999,
+      "fuel": 102786,
+      "rejected": 11,
+      "snapshot": "c769e5038a9a41328284d15f87069e36ba53afcb6691a14910a1a305c205e895"
+    },
+    "chromium": {
+      "compileMs": 241.1999999997206,
+      "coldMs": 120.59999999962747,
+      "warmMs": 38.60000000009313,
+      "fuel": 102786,
+      "rejected": 12,
+      "snapshot": "c769e5038a9a41328284d15f87069e36ba53afcb6691a14910a1a305c205e895"
+    },
+    "workerd": {
+      "compileMs": 1,
+      "coldMs": 118,
+      "warmMs": 44,
+      "fuel": 102786,
+      "rejected": 11,
+      "snapshot": "c769e5038a9a41328284d15f87069e36ba53afcb6691a14910a1a305c205e895",
+      "version": "workerd 2026-11-10"
+    }
+  },
+  "packedApiVerification": {
+    "node": {
+      "compileMs": 411.362928,
+      "coldMs": 273.43353400000024,
+      "warmMs": 129.71325099999967,
+      "fuel": 102786,
+      "rejected": 12,
+      "snapshot": "c769e5038a9a41328284d15f87069e36ba53afcb6691a14910a1a305c205e895"
+    },
+    "static": {
+      "compileMs": 83.73329000000012,
+      "coldMs": 226.35840899999948,
+      "warmMs": 121.32060300000012,
+      "fuel": 102786,
+      "rejected": 11,
+      "snapshot": "c769e5038a9a41328284d15f87069e36ba53afcb6691a14910a1a305c205e895"
+    },
+    "chromium": {
+      "compileMs": 276.89999999990687,
+      "coldMs": 162,
+      "warmMs": 78,
+      "fuel": 102786,
+      "rejected": 12,
+      "snapshot": "c769e5038a9a41328284d15f87069e36ba53afcb6691a14910a1a305c205e895"
+    },
+    "workerd": {
+      "compileMs": 2,
+      "coldMs": 138,
+      "warmMs": 81,
+      "fuel": 102786,
+      "rejected": 11,
+      "snapshot": "c769e5038a9a41328284d15f87069e36ba53afcb6691a14910a1a305c205e895",
+      "version": "workerd 2026-11-10"
+    }
+  },
+  "guestExecutionScaling": {
+    "kind": "guest-execution-only",
+    "measurements": [
+      {
+        "operations": 1,
+        "stage": "authenticate",
+        "segments": 4,
+        "cycles": 3020094,
+        "keccakBatches": 1
+      },
+      {
+        "operations": 1,
+        "stage": "project",
+        "segments": 1,
+        "cycles": 664814,
+        "keccakBatches": 0
+      },
+      {
+        "operations": 8,
+        "stage": "authenticate",
+        "segments": 25,
+        "cycles": 23456353,
+        "keccakBatches": 5
+      },
+      {
+        "operations": 8,
+        "stage": "project",
+        "segments": 4,
+        "cycles": 3280809,
+        "keccakBatches": 0
+      },
+      {
+        "operations": 32,
+        "stage": "project",
+        "segments": 17,
+        "cycles": 15253670,
+        "keccakBatches": 0
+      }
+    ]
+  }
+}

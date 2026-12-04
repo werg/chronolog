@@ -1,0 +1,1313 @@
+{
+  "workflowRun": "https://github.com/werg/chronolog/actions/runs/47351254660",
+  "runs": [
+    {
+      "backend": "memory",
+      "length": 32,
+      "repeats": 5,
+      "node": "v24.22.3",
+      "cpu": "AMD EPYC 9V45 96-Core Processor",
+      "commit": "b88213f76d2a7aa3c1274c7f628bc1c28aa6168c",
+      "samples": [
+        {
+          "run": 0,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 11.262369000000035,
+          "logicalBytesWritten": 76189,
+          "baselineRssKiB": 439552,
+          "peakSampledRssKiB": 439604
+        },
+        {
+          "run": 0,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 39.73084599999993,
+          "logicalBytesWritten": 85937,
+          "baselineRssKiB": 439972,
+          "peakSampledRssKiB": 439972
+        },
+        {
+          "run": 0,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 89.11329100000012,
+          "logicalBytesWritten": 95696,
+          "baselineRssKiB": 441624,
+          "peakSampledRssKiB": 445588
+        },
+        {
+          "run": 1,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 39.62206400000014,
+          "logicalBytesWritten": 85937,
+          "baselineRssKiB": 452648,
+          "peakSampledRssKiB": 453112
+        },
+        {
+          "run": 1,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 82.570831,
+          "logicalBytesWritten": 95696,
+          "baselineRssKiB": 463348,
+          "peakSampledRssKiB": 467096
+        },
+        {
+          "run": 1,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 9.869235000000117,
+          "logicalBytesWritten": 76189,
+          "baselineRssKiB": 484488,
+          "peakSampledRssKiB": 484548
+        },
+        {
+          "run": 2,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 79.99448500000017,
+          "logicalBytesWritten": 95696,
+          "baselineRssKiB": 489112,
+          "peakSampledRssKiB": 489112
+        },
+        {
+          "run": 2,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 7.137567000000217,
+          "logicalBytesWritten": 76189,
+          "baselineRssKiB": 488060,
+          "peakSampledRssKiB": 488060
+        },
+        {
+          "run": 2,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 54.295120000000225,
+          "logicalBytesWritten": 85937,
+          "baselineRssKiB": 488276,
+          "peakSampledRssKiB": 488324
+        },
+        {
+          "run": 3,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 10.224329000000125,
+          "logicalBytesWritten": 76189,
+          "baselineRssKiB": 488576,
+          "peakSampledRssKiB": 488600
+        },
+        {
+          "run": 3,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 40.72807300000022,
+          "logicalBytesWritten": 85937,
+          "baselineRssKiB": 488612,
+          "peakSampledRssKiB": 488652
+        },
+        {
+          "run": 3,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 71.70655299999999,
+          "logicalBytesWritten": 95696,
+          "baselineRssKiB": 488952,
+          "peakSampledRssKiB": 489020
+        },
+        {
+          "run": 4,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 37.88239599999997,
+          "logicalBytesWritten": 85937,
+          "baselineRssKiB": 489760,
+          "peakSampledRssKiB": 490920
+        },
+        {
+          "run": 4,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 67.40609099999983,
+          "logicalBytesWritten": 95696,
+          "baselineRssKiB": 501224,
+          "peakSampledRssKiB": 502100
+        },
+        {
+          "run": 4,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 9.48058299999957,
+          "logicalBytesWritten": 76189,
+          "baselineRssKiB": 508820,
+          "peakSampledRssKiB": 511552
+        }
+      ]
+    },
+    {
+      "backend": "memory",
+      "length": 128,
+      "repeats": 5,
+      "node": "v24.22.3",
+      "cpu": "Intel(R) Xeon(R) 6975P-C",
+      "commit": "b88213f76d2a7aa3c1274c7f628bc1c28aa6168c",
+      "samples": [
+        {
+          "run": 0,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 12.896939000000202,
+          "logicalBytesWritten": 127824,
+          "baselineRssKiB": 486432,
+          "peakSampledRssKiB": 486696
+        },
+        {
+          "run": 0,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 180.15723499999967,
+          "logicalBytesWritten": 198941,
+          "baselineRssKiB": 513068,
+          "peakSampledRssKiB": 519196
+        },
+        {
+          "run": 0,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 349.18131300000005,
+          "logicalBytesWritten": 246112,
+          "baselineRssKiB": 539000,
+          "peakSampledRssKiB": 540244
+        },
+        {
+          "run": 1,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 168.3215570000002,
+          "logicalBytesWritten": 198941,
+          "baselineRssKiB": 541180,
+          "peakSampledRssKiB": 543784
+        },
+        {
+          "run": 1,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 340.4603069999994,
+          "logicalBytesWritten": 246112,
+          "baselineRssKiB": 575948,
+          "peakSampledRssKiB": 588640
+        },
+        {
+          "run": 1,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 15.293281999999635,
+          "logicalBytesWritten": 127824,
+          "baselineRssKiB": 595000,
+          "peakSampledRssKiB": 595444
+        },
+        {
+          "run": 2,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 322.10259900000165,
+          "logicalBytesWritten": 246112,
+          "baselineRssKiB": 595748,
+          "peakSampledRssKiB": 595868
+        },
+        {
+          "run": 2,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 11.487676000000647,
+          "logicalBytesWritten": 127824,
+          "baselineRssKiB": 595908,
+          "peakSampledRssKiB": 595908
+        },
+        {
+          "run": 2,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 169.6020470000003,
+          "logicalBytesWritten": 198941,
+          "baselineRssKiB": 596080,
+          "peakSampledRssKiB": 596100
+        },
+        {
+          "run": 3,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 8.768272999999681,
+          "logicalBytesWritten": 127824,
+          "baselineRssKiB": 597932,
+          "peakSampledRssKiB": 598184
+        },
+        {
+          "run": 3,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 184.8606409999993,
+          "logicalBytesWritten": 198941,
+          "baselineRssKiB": 597928,
+          "peakSampledRssKiB": 597948
+        },
+        {
+          "run": 3,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 325.12403300000005,
+          "logicalBytesWritten": 246112,
+          "baselineRssKiB": 598100,
+          "peakSampledRssKiB": 598120
+        },
+        {
+          "run": 4,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 165.02511099999901,
+          "logicalBytesWritten": 198941,
+          "baselineRssKiB": 596712,
+          "peakSampledRssKiB": 596716
+        },
+        {
+          "run": 4,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 316.8871820000004,
+          "logicalBytesWritten": 246112,
+          "baselineRssKiB": 596876,
+          "peakSampledRssKiB": 596880
+        },
+        {
+          "run": 4,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 8.34610099999918,
+          "logicalBytesWritten": 127824,
+          "baselineRssKiB": 601836,
+          "peakSampledRssKiB": 602640
+        }
+      ]
+    },
+    {
+      "backend": "memory",
+      "length": 512,
+      "repeats": 5,
+      "node": "v24.22.3",
+      "cpu": "AMD EPYC 7763 64-Core Processor",
+      "commit": "b88213f76d2a7aa3c1274c7f628bc1c28aa6168c",
+      "samples": [
+        {
+          "run": 0,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 25.82618100000036,
+          "logicalBytesWritten": 271829,
+          "baselineRssKiB": 743220,
+          "peakSampledRssKiB": 743480
+        },
+        {
+          "run": 0,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 962.2277250000006,
+          "logicalBytesWritten": 800075,
+          "baselineRssKiB": 807144,
+          "peakSampledRssKiB": 841636
+        },
+        {
+          "run": 0,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1806.8529039999994,
+          "logicalBytesWritten": 1106939,
+          "baselineRssKiB": 860900,
+          "peakSampledRssKiB": 877212
+        },
+        {
+          "run": 1,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 917.2397710000005,
+          "logicalBytesWritten": 800075,
+          "baselineRssKiB": 876868,
+          "peakSampledRssKiB": 877156
+        },
+        {
+          "run": 1,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1813.307514,
+          "logicalBytesWritten": 1106939,
+          "baselineRssKiB": 877176,
+          "peakSampledRssKiB": 879768
+        },
+        {
+          "run": 1,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 17.95191700000578,
+          "logicalBytesWritten": 271829,
+          "baselineRssKiB": 879252,
+          "peakSampledRssKiB": 879484
+        },
+        {
+          "run": 2,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1690.9269089999943,
+          "logicalBytesWritten": 1106939,
+          "baselineRssKiB": 879500,
+          "peakSampledRssKiB": 883240
+        },
+        {
+          "run": 2,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 17.348595000003115,
+          "logicalBytesWritten": 271829,
+          "baselineRssKiB": 882596,
+          "peakSampledRssKiB": 882824
+        },
+        {
+          "run": 2,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 876.6550010000065,
+          "logicalBytesWritten": 800075,
+          "baselineRssKiB": 882604,
+          "peakSampledRssKiB": 883520
+        },
+        {
+          "run": 3,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 17.53959699999541,
+          "logicalBytesWritten": 271829,
+          "baselineRssKiB": 883252,
+          "peakSampledRssKiB": 883512
+        },
+        {
+          "run": 3,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 857.2723819999956,
+          "logicalBytesWritten": 800075,
+          "baselineRssKiB": 883296,
+          "peakSampledRssKiB": 883728
+        },
+        {
+          "run": 3,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1700.1348890000008,
+          "logicalBytesWritten": 1106939,
+          "baselineRssKiB": 883564,
+          "peakSampledRssKiB": 884244
+        },
+        {
+          "run": 4,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 863.2522360000003,
+          "logicalBytesWritten": 800075,
+          "baselineRssKiB": 883568,
+          "peakSampledRssKiB": 883808
+        },
+        {
+          "run": 4,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1675.5457430000097,
+          "logicalBytesWritten": 1106939,
+          "baselineRssKiB": 883528,
+          "peakSampledRssKiB": 884348
+        },
+        {
+          "run": 4,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 14.396565000002738,
+          "logicalBytesWritten": 271829,
+          "baselineRssKiB": 883628,
+          "peakSampledRssKiB": 883856
+        }
+      ]
+    },
+    {
+      "backend": "sqlite",
+      "length": 32,
+      "repeats": 5,
+      "node": "v24.22.3",
+      "cpu": "Intel(R) Xeon(R) 6975P-C",
+      "commit": "b88213f76d2a7aa3c1274c7f628bc1c28aa6168c",
+      "samples": [
+        {
+          "run": 0,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 20.989168999999947,
+          "logicalBytesWritten": 70695,
+          "baselineRssKiB": 433340,
+          "peakSampledRssKiB": 433356
+        },
+        {
+          "run": 0,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 77.89041300000008,
+          "logicalBytesWritten": 80619,
+          "baselineRssKiB": 449708,
+          "peakSampledRssKiB": 454308
+        },
+        {
+          "run": 0,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 138.7308850000004,
+          "logicalBytesWritten": 88460,
+          "baselineRssKiB": 457712,
+          "peakSampledRssKiB": 462940
+        },
+        {
+          "run": 1,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 87.74465599999985,
+          "logicalBytesWritten": 80639,
+          "baselineRssKiB": 466856,
+          "peakSampledRssKiB": 472468
+        },
+        {
+          "run": 1,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 118.71041100000002,
+          "logicalBytesWritten": 88460,
+          "baselineRssKiB": 477496,
+          "peakSampledRssKiB": 483408
+        },
+        {
+          "run": 1,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 26.11792299999979,
+          "logicalBytesWritten": 70695,
+          "baselineRssKiB": 492260,
+          "peakSampledRssKiB": 492324
+        },
+        {
+          "run": 2,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 123.04738100000031,
+          "logicalBytesWritten": 88460,
+          "baselineRssKiB": 499684,
+          "peakSampledRssKiB": 505380
+        },
+        {
+          "run": 2,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 22.331245000000308,
+          "logicalBytesWritten": 70787,
+          "baselineRssKiB": 518256,
+          "peakSampledRssKiB": 518308
+        },
+        {
+          "run": 2,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 88.85375099999965,
+          "logicalBytesWritten": 80731,
+          "baselineRssKiB": 522316,
+          "peakSampledRssKiB": 522316
+        },
+        {
+          "run": 3,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 20.885580000000118,
+          "logicalBytesWritten": 70695,
+          "baselineRssKiB": 522152,
+          "peakSampledRssKiB": 522192
+        },
+        {
+          "run": 3,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 80.42552299999988,
+          "logicalBytesWritten": 80639,
+          "baselineRssKiB": 521620,
+          "peakSampledRssKiB": 521668
+        },
+        {
+          "run": 3,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 128.91579400000046,
+          "logicalBytesWritten": 88460,
+          "baselineRssKiB": 521084,
+          "peakSampledRssKiB": 521216
+        },
+        {
+          "run": 4,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 65.22509900000023,
+          "logicalBytesWritten": 80639,
+          "baselineRssKiB": 520876,
+          "peakSampledRssKiB": 520888
+        },
+        {
+          "run": 4,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 125.243109,
+          "logicalBytesWritten": 88460,
+          "baselineRssKiB": 520304,
+          "peakSampledRssKiB": 520328
+        },
+        {
+          "run": 4,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 28.761288999999124,
+          "logicalBytesWritten": 70695,
+          "baselineRssKiB": 522960,
+          "peakSampledRssKiB": 523000
+        }
+      ]
+    },
+    {
+      "backend": "sqlite",
+      "length": 128,
+      "repeats": 5,
+      "node": "v24.22.3",
+      "cpu": "AMD EPYC 7763 64-Core Processor",
+      "commit": "b88213f76d2a7aa3c1274c7f628bc1c28aa6168c",
+      "samples": [
+        {
+          "run": 0,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 73.01075599999967,
+          "logicalBytesWritten": 112410,
+          "baselineRssKiB": 493392,
+          "peakSampledRssKiB": 494620
+        },
+        {
+          "run": 0,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 352.3995190000005,
+          "logicalBytesWritten": 180081,
+          "baselineRssKiB": 535192,
+          "peakSampledRssKiB": 539756
+        },
+        {
+          "run": 0,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 572.2182670000002,
+          "logicalBytesWritten": 226116,
+          "baselineRssKiB": 577716,
+          "peakSampledRssKiB": 583472
+        },
+        {
+          "run": 1,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 338.42113600000084,
+          "logicalBytesWritten": 180081,
+          "baselineRssKiB": 589940,
+          "peakSampledRssKiB": 590456
+        },
+        {
+          "run": 1,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 544.9727910000001,
+          "logicalBytesWritten": 226116,
+          "baselineRssKiB": 590656,
+          "peakSampledRssKiB": 590792
+        },
+        {
+          "run": 1,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 68.43870900000002,
+          "logicalBytesWritten": 112410,
+          "baselineRssKiB": 595640,
+          "peakSampledRssKiB": 596204
+        },
+        {
+          "run": 2,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 537.2537769999999,
+          "logicalBytesWritten": 226116,
+          "baselineRssKiB": 598760,
+          "peakSampledRssKiB": 599180
+        },
+        {
+          "run": 2,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 79.8266560000011,
+          "logicalBytesWritten": 112410,
+          "baselineRssKiB": 598948,
+          "peakSampledRssKiB": 598948
+        },
+        {
+          "run": 2,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 294.10840800000005,
+          "logicalBytesWritten": 180081,
+          "baselineRssKiB": 598608,
+          "peakSampledRssKiB": 598640
+        },
+        {
+          "run": 3,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 67.76991899999848,
+          "logicalBytesWritten": 112410,
+          "baselineRssKiB": 598268,
+          "peakSampledRssKiB": 598580
+        },
+        {
+          "run": 3,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 351.85636800000066,
+          "logicalBytesWritten": 180081,
+          "baselineRssKiB": 598084,
+          "peakSampledRssKiB": 598096
+        },
+        {
+          "run": 3,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 503.3509840000006,
+          "logicalBytesWritten": 226116,
+          "baselineRssKiB": 596948,
+          "peakSampledRssKiB": 596960
+        },
+        {
+          "run": 4,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 301.99633900000117,
+          "logicalBytesWritten": 180081,
+          "baselineRssKiB": 596620,
+          "peakSampledRssKiB": 596624
+        },
+        {
+          "run": 4,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 517.2840090000027,
+          "logicalBytesWritten": 226116,
+          "baselineRssKiB": 597168,
+          "peakSampledRssKiB": 597484
+        },
+        {
+          "run": 4,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 77.58729500000118,
+          "logicalBytesWritten": 112410,
+          "baselineRssKiB": 596876,
+          "peakSampledRssKiB": 596876
+        }
+      ]
+    },
+    {
+      "backend": "sqlite",
+      "length": 512,
+      "repeats": 5,
+      "node": "v24.22.3",
+      "cpu": "AMD EPYC 9V45 96-Core Processor",
+      "commit": "b88213f76d2a7aa3c1274c7f628bc1c28aa6168c",
+      "samples": [
+        {
+          "run": 0,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 79.70309199999974,
+          "logicalBytesWritten": 226407,
+          "baselineRssKiB": 755380,
+          "peakSampledRssKiB": 755984
+        },
+        {
+          "run": 0,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 652.1856900000002,
+          "logicalBytesWritten": 774218,
+          "baselineRssKiB": 806772,
+          "peakSampledRssKiB": 823384
+        },
+        {
+          "run": 0,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1169.662676,
+          "logicalBytesWritten": 1076345,
+          "baselineRssKiB": 843176,
+          "peakSampledRssKiB": 848040
+        },
+        {
+          "run": 1,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 652.3417609999997,
+          "logicalBytesWritten": 774218,
+          "baselineRssKiB": 855556,
+          "peakSampledRssKiB": 856068
+        },
+        {
+          "run": 1,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1223.7853600000017,
+          "logicalBytesWritten": 1076345,
+          "baselineRssKiB": 855608,
+          "peakSampledRssKiB": 857604
+        },
+        {
+          "run": 1,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 61.03762699999788,
+          "logicalBytesWritten": 226407,
+          "baselineRssKiB": 857236,
+          "peakSampledRssKiB": 857308
+        },
+        {
+          "run": 2,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1150.934540000002,
+          "logicalBytesWritten": 1076345,
+          "baselineRssKiB": 865792,
+          "peakSampledRssKiB": 873520
+        },
+        {
+          "run": 2,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 63.39678499999718,
+          "logicalBytesWritten": 226407,
+          "baselineRssKiB": 872324,
+          "peakSampledRssKiB": 872328
+        },
+        {
+          "run": 2,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 592.5005610000007,
+          "logicalBytesWritten": 774218,
+          "baselineRssKiB": 874288,
+          "peakSampledRssKiB": 874812
+        },
+        {
+          "run": 3,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 61.25606799999514,
+          "logicalBytesWritten": 226407,
+          "baselineRssKiB": 873872,
+          "peakSampledRssKiB": 876568
+        },
+        {
+          "run": 3,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 587.6554729999989,
+          "logicalBytesWritten": 774218,
+          "baselineRssKiB": 875836,
+          "peakSampledRssKiB": 876456
+        },
+        {
+          "run": 3,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1149.5023969999966,
+          "logicalBytesWritten": 1076345,
+          "baselineRssKiB": 875264,
+          "peakSampledRssKiB": 875724
+        },
+        {
+          "run": 4,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 585.739744999999,
+          "logicalBytesWritten": 774218,
+          "baselineRssKiB": 874496,
+          "peakSampledRssKiB": 875020
+        },
+        {
+          "run": 4,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1068.2118710000068,
+          "logicalBytesWritten": 1076345,
+          "baselineRssKiB": 873776,
+          "peakSampledRssKiB": 874272
+        },
+        {
+          "run": 4,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 60.54220399999758,
+          "logicalBytesWritten": 226407,
+          "baselineRssKiB": 873472,
+          "peakSampledRssKiB": 873548
+        }
+      ]
+    },
+    {
+      "backend": "indexeddb",
+      "length": 32,
+      "repeats": 5,
+      "node": "v24.22.3",
+      "cpu": "Intel(R) Xeon(R) 6975P-C",
+      "commit": "b88213f76d2a7aa3c1274c7f628bc1c28aa6168c",
+      "browser": "158.0.8127.18",
+      "samples": [
+        {
+          "run": 0,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 53.39999999999418,
+          "logicalBytesWritten": 70525,
+          "baselineRssKiB": 597788,
+          "peakSampledRssKiB": 599844
+        },
+        {
+          "run": 0,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 90.09999999999127,
+          "logicalBytesWritten": 80477,
+          "baselineRssKiB": 619820,
+          "peakSampledRssKiB": 623144
+        },
+        {
+          "run": 0,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 151.60000000000582,
+          "logicalBytesWritten": 90139,
+          "baselineRssKiB": 648592,
+          "peakSampledRssKiB": 668464
+        },
+        {
+          "run": 1,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 86.30000000000291,
+          "logicalBytesWritten": 80477,
+          "baselineRssKiB": 713796,
+          "peakSampledRssKiB": 716212
+        },
+        {
+          "run": 1,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 138.39999999999418,
+          "logicalBytesWritten": 90139,
+          "baselineRssKiB": 735764,
+          "peakSampledRssKiB": 741440
+        },
+        {
+          "run": 1,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 61.89999999999418,
+          "logicalBytesWritten": 70525,
+          "baselineRssKiB": 695444,
+          "peakSampledRssKiB": 697720
+        },
+        {
+          "run": 2,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 117.69999999999709,
+          "logicalBytesWritten": 90139,
+          "baselineRssKiB": 706272,
+          "peakSampledRssKiB": 708780
+        },
+        {
+          "run": 2,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 60.30000000000291,
+          "logicalBytesWritten": 70525,
+          "baselineRssKiB": 722552,
+          "peakSampledRssKiB": 723940
+        },
+        {
+          "run": 2,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 109.39999999999418,
+          "logicalBytesWritten": 80477,
+          "baselineRssKiB": 734160,
+          "peakSampledRssKiB": 736672
+        },
+        {
+          "run": 3,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 57.09999999999127,
+          "logicalBytesWritten": 70525,
+          "baselineRssKiB": 753040,
+          "peakSampledRssKiB": 753216
+        },
+        {
+          "run": 3,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 80.10000000000582,
+          "logicalBytesWritten": 80477,
+          "baselineRssKiB": 763012,
+          "peakSampledRssKiB": 764768
+        },
+        {
+          "run": 3,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 137.3000000000029,
+          "logicalBytesWritten": 90139,
+          "baselineRssKiB": 713128,
+          "peakSampledRssKiB": 715016
+        },
+        {
+          "run": 4,
+          "length": 32,
+          "replayDistance": 16,
+          "queryReadyMs": 87.90000000000873,
+          "logicalBytesWritten": 80477,
+          "baselineRssKiB": 707208,
+          "peakSampledRssKiB": 709120
+        },
+        {
+          "run": 4,
+          "length": 32,
+          "replayDistance": 32,
+          "queryReadyMs": 146.1999999999971,
+          "logicalBytesWritten": 90139,
+          "baselineRssKiB": 719996,
+          "peakSampledRssKiB": 721980
+        },
+        {
+          "run": 4,
+          "length": 32,
+          "replayDistance": 0,
+          "queryReadyMs": 42,
+          "logicalBytesWritten": 70525,
+          "baselineRssKiB": 711364,
+          "peakSampledRssKiB": 712656
+        }
+      ]
+    },
+    {
+      "backend": "indexeddb",
+      "length": 128,
+      "repeats": 5,
+      "node": "v24.22.3",
+      "cpu": "AMD EPYC 9V45 96-Core Processor",
+      "commit": "b88213f76d2a7aa3c1274c7f628bc1c28aa6168c",
+      "browser": "158.0.8127.18",
+      "samples": [
+        {
+          "run": 0,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 143.89999999999418,
+          "logicalBytesWritten": 111044,
+          "baselineRssKiB": 714328,
+          "peakSampledRssKiB": 722220
+        },
+        {
+          "run": 0,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 287.30000000001746,
+          "logicalBytesWritten": 182186,
+          "baselineRssKiB": 777620,
+          "peakSampledRssKiB": 792608
+        },
+        {
+          "run": 0,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 540.6000000000058,
+          "logicalBytesWritten": 224940,
+          "baselineRssKiB": 856472,
+          "peakSampledRssKiB": 857528
+        },
+        {
+          "run": 1,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 397,
+          "logicalBytesWritten": 182186,
+          "baselineRssKiB": 810776,
+          "peakSampledRssKiB": 827832
+        },
+        {
+          "run": 1,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 364.6000000000058,
+          "logicalBytesWritten": 224940,
+          "baselineRssKiB": 800224,
+          "peakSampledRssKiB": 809104
+        },
+        {
+          "run": 1,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 113.39999999999418,
+          "logicalBytesWritten": 111044,
+          "baselineRssKiB": 794152,
+          "peakSampledRssKiB": 798608
+        },
+        {
+          "run": 2,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 373.5,
+          "logicalBytesWritten": 224940,
+          "baselineRssKiB": 792668,
+          "peakSampledRssKiB": 797368
+        },
+        {
+          "run": 2,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 126.89999999999418,
+          "logicalBytesWritten": 111044,
+          "baselineRssKiB": 814108,
+          "peakSampledRssKiB": 817164
+        },
+        {
+          "run": 2,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 267.70000000001164,
+          "logicalBytesWritten": 182186,
+          "baselineRssKiB": 791080,
+          "peakSampledRssKiB": 798320
+        },
+        {
+          "run": 3,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 114.79999999998836,
+          "logicalBytesWritten": 111044,
+          "baselineRssKiB": 787628,
+          "peakSampledRssKiB": 791832
+        },
+        {
+          "run": 3,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 247.80000000001746,
+          "logicalBytesWritten": 182186,
+          "baselineRssKiB": 788000,
+          "peakSampledRssKiB": 792304
+        },
+        {
+          "run": 3,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 479.5,
+          "logicalBytesWritten": 224940,
+          "baselineRssKiB": 808536,
+          "peakSampledRssKiB": 829552
+        },
+        {
+          "run": 4,
+          "length": 128,
+          "replayDistance": 64,
+          "queryReadyMs": 253.70000000001164,
+          "logicalBytesWritten": 182186,
+          "baselineRssKiB": 802684,
+          "peakSampledRssKiB": 809324
+        },
+        {
+          "run": 4,
+          "length": 128,
+          "replayDistance": 128,
+          "queryReadyMs": 368.3999999999942,
+          "logicalBytesWritten": 224940,
+          "baselineRssKiB": 793416,
+          "peakSampledRssKiB": 804912
+        },
+        {
+          "run": 4,
+          "length": 128,
+          "replayDistance": 0,
+          "queryReadyMs": 134.5,
+          "logicalBytesWritten": 111044,
+          "baselineRssKiB": 798880,
+          "peakSampledRssKiB": 804428
+        }
+      ]
+    },
+    {
+      "backend": "indexeddb",
+      "length": 512,
+      "repeats": 5,
+      "node": "v24.22.3",
+      "cpu": "AMD EPYC 9V74 80-Core Processor",
+      "commit": "b88213f76d2a7aa3c1274c7f628bc1c28aa6168c",
+      "browser": "158.0.8127.18",
+      "samples": [
+        {
+          "run": 0,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 329.59999999999127,
+          "logicalBytesWritten": 224107,
+          "baselineRssKiB": 971676,
+          "peakSampledRssKiB": 986400
+        },
+        {
+          "run": 0,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 1144.2000000000116,
+          "logicalBytesWritten": 776491,
+          "baselineRssKiB": 1169424,
+          "peakSampledRssKiB": 1195968
+        },
+        {
+          "run": 0,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1647.800000000003,
+          "logicalBytesWritten": 1089490,
+          "baselineRssKiB": 1174960,
+          "peakSampledRssKiB": 1238708
+        },
+        {
+          "run": 1,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 1098.6000000000058,
+          "logicalBytesWritten": 776491,
+          "baselineRssKiB": 1178060,
+          "peakSampledRssKiB": 1203560
+        },
+        {
+          "run": 1,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1798.3999999999942,
+          "logicalBytesWritten": 1089490,
+          "baselineRssKiB": 1190656,
+          "peakSampledRssKiB": 1222604
+        },
+        {
+          "run": 1,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 293.1000000000058,
+          "logicalBytesWritten": 224107,
+          "baselineRssKiB": 1201132,
+          "peakSampledRssKiB": 1210380
+        },
+        {
+          "run": 2,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1610.8999999999942,
+          "logicalBytesWritten": 1089490,
+          "baselineRssKiB": 1283552,
+          "peakSampledRssKiB": 1343808
+        },
+        {
+          "run": 2,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 334.8000000000029,
+          "logicalBytesWritten": 224107,
+          "baselineRssKiB": 1582780,
+          "peakSampledRssKiB": 1596848
+        },
+        {
+          "run": 2,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 937,
+          "logicalBytesWritten": 776491,
+          "baselineRssKiB": 1314204,
+          "peakSampledRssKiB": 1340892
+        },
+        {
+          "run": 3,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 288.20000000001164,
+          "logicalBytesWritten": 224107,
+          "baselineRssKiB": 1198540,
+          "peakSampledRssKiB": 1209208
+        },
+        {
+          "run": 3,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 989.5999999999767,
+          "logicalBytesWritten": 776491,
+          "baselineRssKiB": 1189340,
+          "peakSampledRssKiB": 1223116
+        },
+        {
+          "run": 3,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1736.8999999999942,
+          "logicalBytesWritten": 1089490,
+          "baselineRssKiB": 1206492,
+          "peakSampledRssKiB": 1270840
+        },
+        {
+          "run": 4,
+          "length": 512,
+          "replayDistance": 256,
+          "queryReadyMs": 1021.2000000000116,
+          "logicalBytesWritten": 776491,
+          "baselineRssKiB": 1239664,
+          "peakSampledRssKiB": 1270720
+        },
+        {
+          "run": 4,
+          "length": 512,
+          "replayDistance": 512,
+          "queryReadyMs": 1783.3999999999942,
+          "logicalBytesWritten": 1089490,
+          "baselineRssKiB": 1216344,
+          "peakSampledRssKiB": 1252864
+        },
+        {
+          "run": 4,
+          "length": 512,
+          "replayDistance": 0,
+          "queryReadyMs": 282.5,
+          "logicalBytesWritten": 224107,
+          "baselineRssKiB": 1230240,
+          "peakSampledRssKiB": 1239944
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Write a two-peer reducer · Chronolog</title><link rel="stylesheet" href="style.css"></head><body><main class="reading">
+<header><strong>Chronolog</strong><nav><a href="./">Playground</a><a href="article.html">How it works</a></nav></header>
+<h1>Write a two-peer reducer</h1>
+<p>In about ten minutes you’ll give two offline peers a scoring rule, exchange signed operations, and change what those same inputs mean. Use Node.js 22.15 or newer and npm in a fresh directory.</p>
+<h2>Install the release candidate</h2>
+<p>The npm package includes the deterministic runtime, SQLite WASM, runnable examples and a source provenance record.</p>
+<pre><code>mkdir chronolog-score
+cd chronolog-score
+npm init -y
+npm install @chronolog/peer-session@0.1.0-gfc33752e
+curl -fsSLo score.mjs https://werg.github.io/chronolog/starter.mjs
+node score.mjs</code></pre>
+<p>You can also <a href="starter.mjs" download="score.mjs">download score.mjs</a> in your browser. Open it in your editor. The reducer starts with zero. Alice submits 2 and Bob submits 3. The two in-memory devices exchange their signed facts, and the program checks that their partition roots match.</p>
+<pre><code>Offline scores [ 2, 3 ]
+After exchange [ 5, 5 ]</code></pre>
+<h2>Make the rule yours</h2>
+<p>In <code>score.mjs</code>, replace <code>total + tx.payload</code> with <code>Math.max(total, tx.payload)</code>. Save it and run <code>node score.mjs</code> again. Both offline scores are still 2 and 3. Once the peers exchange requests both show 3, the highest submitted score. Each invocation creates a fresh genesis that pins the reducer you chose.</p>
+<details><summary>Read the complete program</summary><pre><code><!-- STARTER --></code></pre></details>
+<h2>Connect two processes over Iroh</h2>
+<pre><code>npm install @number0/iroh@1.2.0
+node node_modules/@chronolog/peer-session/examples/reservations.mjs --interactive</code></pre>
+<p>Press Enter after both reservations succeed locally. The two Node processes synchronize over loopback QUIC. The CLI checks their SQL result and roots. Run again with <code>--bob-first --bob-dials</code> to change the winner and the dialing peer. The examples use disposable in-memory devices; rerunning starts a new log.</p>
+<footer><a href="./">Try the SQLite experiment</a></footer></main></body></html>

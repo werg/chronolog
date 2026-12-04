@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "rootDir": ".",
+    "outDir": "dist"
+  },
+  "include": [
+    "packages/**/*.ts",
+    "tools/**/*.ts"
+  ],
+  "exclude": [
+    "**/*.test.ts"
+  ]
+}

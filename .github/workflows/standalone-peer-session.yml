@@ -1,0 +1,36 @@
+name: Standalone peer session without bundled WebRTC
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  standalone-peer-session:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Package the portable peer-session runtime
+        run: node tools/package-peer-session.mjs --no-native-rtc --output artifacts/standalone-peer-session
+      - name: Attest the portable peer-session runtime
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: artifacts/standalone-peer-session/*.tgz
+      - name: Upload the portable peer-session runtime
+        uses: actions/upload-artifact@v6
+        with:
+          name: standalone-peer-session-${{ github.sha }}
+          path: artifacts/standalone-peer-session/*.tgz
+          if-no-files-found: error
+          retention-days: 90

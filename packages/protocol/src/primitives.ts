@@ -1,0 +1,181 @@
+import { perfCount, sha256, sha256Sync } from '@chronolog/canonical'
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
+
+import { concatBytes, utf8 } from './bytes.js'
+import { ProtocolError, protocolInvariant } from './errors.js'
+
+/** Chronolog has one signature scheme; there is no algorithm negotiation or classical fallback. */
+export const SIGNING_ALGORITHM = 'ML-DSA-65' as const
+export const MLDSA65_PUBLIC_KEY_BYTES = 1952
+export const MLDSA65_SIGNATURE_BYTES = 3309
+export const MLDSA65_SEED_BYTES = 32
+/** FIPS 204 external ML-DSA context, in addition to each record's signed purpose/domain. */
+export const SIGNING_CONTEXT = 'chronolog/ML-DSA-65/v1'
+const signingContext = utf8(SIGNING_CONTEXT)
+const PUBLIC_KEY_HEX = new RegExp(`^[0-9a-f]{${MLDSA65_PUBLIC_KEY_BYTES * 2}}$`, 'u')
+const SIGNATURE_HEX = new RegExp(`^[0-9a-f]{${MLDSA65_SIGNATURE_BYTES * 2}}$`, 'u')
+
+export function isSigningPublicKeyHex(value: unknown): value is string {
+  return typeof value === 'string' && PUBLIC_KEY_HEX.test(value)
+}
+export function isSignatureHex(value: unknown): value is string {
+  return typeof value === 'string' && SIGNATURE_HEX.test(value)
+}
+
+export const DOMAINS = {
+  transaction: 'chronolog/transaction-core/v1',
+  materializedLog: 'chronolog/materialized-log/v1',
+  publication: 'chronolog/publication/v1',
+  snapshotBundle: 'chronolog/snapshot-bundle/v6',
+} as const
+export type ProtocolDomain = (typeof DOMAINS)[keyof typeof DOMAINS]
+
+export function domainSeparatedBytes(domain: ProtocolDomain, payload: Uint8Array): Uint8Array {
+  return concatBytes(utf8(domain), Uint8Array.of(0), payload)
+}
+export async function hashDomain(domain: ProtocolDomain, payload: Uint8Array): Promise<Uint8Array> {
+  return sha256(domainSeparatedBytes(domain, payload))
+}
+
+/**
+ * Opaque signing capability. Methods execute in the owning module, so separately bundled
+ * authority, signals and session packages can use one handle without sharing private bytes.
+ * Sign always applies Chronolog's fixed FIPS 204 context; no caller-selected scheme exists.
+ */
+export interface SigningPrivateKey {
+  readonly algorithm: 'ML-DSA-65'
+  readonly type: 'private'
+  readonly extractable: boolean
+  sign(message: Uint8Array): Uint8Array
+  publicKey(): Uint8Array
+  exportSeed(): Uint8Array
+  destroy(): void
+}
+export interface SigningKeyPair {
+  readonly publicKey: Uint8Array
+  readonly privateKey: SigningPrivateKey
+  readonly publicKeyBytes: Uint8Array
+}
+
+function assertPrivateKey(key: SigningPrivateKey): void {
+  protocolInvariant(typeof key === 'object' && key !== null && key.algorithm === SIGNING_ALGORITHM &&
+    key.type === 'private' && typeof key.sign === 'function' && typeof key.publicKey === 'function' &&
+    typeof key.exportSeed === 'function' && typeof key.destroy === 'function', 'INVALID_KEY', 'Invalid ML-DSA-65 private key')
+}
+
+export async function generateSigningKeyPair(extractable = true): Promise<SigningKeyPair> {
+  const seed = globalThis.crypto.getRandomValues(new Uint8Array(MLDSA65_SEED_BYTES))
+  try {
+    const privateKey = await importSigningPrivateKey(seed, extractable)
+    const publicKeyBytes = privateKey.publicKey()
+    return { privateKey, publicKey: publicKeyBytes.slice(), publicKeyBytes }
+  } finally {
+    seed.fill(0)
+  }
+}
+export async function importSigningPublicKey(raw: Uint8Array): Promise<Uint8Array> {
+  protocolInvariant(raw.length === MLDSA65_PUBLIC_KEY_BYTES, 'INVALID_KEY', 'ML-DSA-65 public key must contain 1952 bytes')
+  return Uint8Array.from(raw)
+}
+export async function importSigningPrivateKey(seed: Uint8Array, extractable = true): Promise<SigningPrivateKey> {
+  protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')
+  const captured = Uint8Array.from(seed)
+  const pair = ml_dsa65.keygen(captured)
+  let alive = true
+  const requireAlive = () => protocolInvariant(alive, 'INVALID_KEY', 'Invalid ML-DSA-65 private key')
+  return Object.freeze({
+    algorithm: SIGNING_ALGORITHM,
+    type: 'private' as const,
+    extractable,
+    sign(message: Uint8Array): Uint8Array {
+      requireAlive()
+      return Uint8Array.from(ml_dsa65.sign(message, pair.secretKey, { context: signingContext }))
+    },
+    publicKey(): Uint8Array { requireAlive(); return pair.publicKey.slice() },
+    exportSeed(): Uint8Array {
+      requireAlive()
+      protocolInvariant(extractable, 'INVALID_KEY', 'ML-DSA-65 private key is not extractable')
+      return captured.slice()
+    },
+    destroy(): void {
+      alive = false
+      captured.fill(0)
+      pair.secretKey.fill(0)
+    },
+  })
+}
+export async function exportSigningPrivateKey(privateKey: SigningPrivateKey): Promise<Uint8Array> {
+  assertPrivateKey(privateKey)
+  return privateKey.exportSeed()
+}
+export function signingPublicKey(privateKey: SigningPrivateKey): Uint8Array {
+  assertPrivateKey(privateKey)
+  return privateKey.publicKey()
+}
+/** Erase the library-owned private material and invalidate this key handle in every consumer. */
+export function destroySigningPrivateKey(privateKey: SigningPrivateKey): void {
+  assertPrivateKey(privateKey)
+  privateKey.destroy()
+}
+
+/** Hedged FIPS 204 signing: fresh randomness for every signature, using the external API. */
+export async function signMLDSA65(privateKey: SigningPrivateKey, message: Uint8Array): Promise<Uint8Array> {
+  perfCount('mldsa65.sign')
+  assertPrivateKey(privateKey)
+  try { return privateKey.sign(message) }
+  catch { throw new ProtocolError('INVALID_KEY', 'Unable to sign with ML-DSA-65 key') }
+}
+export function signMLDSA65Sync(seed: Uint8Array, message: Uint8Array): Uint8Array {
+  protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')
+  const { secretKey } = ml_dsa65.keygen(seed)
+  try { return Uint8Array.from(ml_dsa65.sign(message, secretKey, { context: signingContext })) }
+  finally { secretKey.fill(0) }
+}
+export function mldsa65PublicKeyFromSeedSync(seed: Uint8Array): Uint8Array {
+  protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')
+  const { secretKey, publicKey } = ml_dsa65.keygen(seed)
+  secretKey.fill(0)
+  return Uint8Array.from(publicKey)
+}
+export async function signDomain(domain: ProtocolDomain, payload: Uint8Array, privateKey: SigningPrivateKey): Promise<Uint8Array> {
+  return signMLDSA65(privateKey, domainSeparatedBytes(domain, payload))
+}
+
+// Fixed-size digest cache keys keep large PQ keys/signatures from multiplying cache memory.
+const VERIFY_MEMO_ENTRIES = 4096
+const verifyMemo = new Map<string, boolean>()
+function memoKey(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): string {
+  const digest = sha256Sync(concatBytes(publicKey, signature, sha256Sync(message)))
+  let out = ''
+  for (const byte of digest) out += byte.toString(16).padStart(2, '0')
+  return out
+}
+export function clearMLDSA65Memo(): void { verifyMemo.clear() }
+
+/** The one deterministic signature acceptance rule used by every host, reducer and replica. */
+export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
+  if (publicKey.length !== MLDSA65_PUBLIC_KEY_BYTES || signature.length !== MLDSA65_SIGNATURE_BYTES) return false
+  const key = memoKey(publicKey, message, signature)
+  const known = verifyMemo.get(key)
+  if (known !== undefined) {
+    verifyMemo.delete(key); verifyMemo.set(key, known)
+    perfCount('mldsa65.memo')
+    return known
+  }
+  let ok = false
+  try { ok = ml_dsa65.verify(signature, message, publicKey, { context: signingContext }) }
+  catch { /* Invalid encodings fail closed on every runtime. */ }
+  perfCount('mldsa65.verify')
+  verifyMemo.set(key, ok)
+  if (verifyMemo.size > VERIFY_MEMO_ENTRIES) verifyMemo.delete(verifyMemo.keys().next().value!)
+  return ok
+}
+export async function verifyMLDSA65(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): Promise<boolean> {
+  return verifyMLDSA65Sync(publicKey, message, signature)
+}
+export async function prewarmMLDSA65(items: Iterable<{ readonly publicKey: Uint8Array; readonly message: Uint8Array; readonly signature: Uint8Array }>): Promise<void> {
+  for (const item of items) verifyMLDSA65Sync(item.publicKey, item.message, item.signature)
+}
+export async function verifyDomain(domain: ProtocolDomain, payload: Uint8Array, signature: Uint8Array, publicKey: Uint8Array): Promise<boolean> {
+  return verifyMLDSA65(publicKey, domainSeparatedBytes(domain, payload), signature)
+}
