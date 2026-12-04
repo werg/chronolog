@@ -32,6 +32,10 @@ jobs:
         run: |
           set -euo pipefail
           manifest=packages/peer-session/package.json
+          # A branch rewrite can leave the prior commit outside the checkout history.
+          if ! git cat-file -e "$BEFORE:$manifest" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BEFORE"
+          fi
           old=$(git show "$BEFORE:$manifest" | jq -er .version)
           new=$(jq -er .version "$manifest")
           if [[ "$old" != "$new" ]]; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
