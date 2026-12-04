@@ -3,11 +3,11 @@
 <h1>Write a two-peer reducer</h1>
 <p>In about ten minutes you’ll give two offline peers a scoring rule, exchange signed operations, and change what those same inputs mean. Use Node.js 22.15 or newer and npm in a fresh directory.</p>
 <h2>Install the release candidate</h2>
-<p>This pre-registry install uses the public, versioned npm archive. It includes the deterministic runtime, SQLite WASM, runnable examples and a source provenance record.</p>
+<p>The npm package includes the deterministic runtime, SQLite WASM, runnable examples and a source provenance record.</p>
 <pre><code>mkdir chronolog-score
 cd chronolog-score
 npm init -y
-npm install https://werg.github.io/chronolog/downloads/chronolog-peer-session-fc33752e.tgz
+npm install @chronolog/peer-session@0.1.0-gfc33752e
 curl -fsSLo score.mjs https://werg.github.io/chronolog/starter.mjs
 node score.mjs</code></pre>
 <p>You can also <a href="starter.mjs" download="score.mjs">download score.mjs</a> in your browser. Open it in your editor. The reducer starts with zero. Alice submits 2 and Bob submits 3. The two in-memory devices exchange their signed facts, and the program checks that their partition roots match.</p>
