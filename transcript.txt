@@ -1,0 +1,17 @@
+Two disconnected devices. One seat. Each runs its own SQLite replica.
+
+Alice signs her reservation at time 10. Her local transaction succeeds.
+
+Bob signs at time 20. His device also shows a successful booking.
+
+Deliver Bob’s request to Alice. She already knows about the earlier booking.
+
+Now deliver Alice’s request. Bob replays both. His receipt changes to already_reserved.
+
+Both hold the same state root, although each saw its own request arrive first.
+
+Switch the SQL policy. Replay the very same signed requests in the waitlist run.
+
+Alice holds the seat. Bob is on the waitlist. Both requests are accepted.
+
+What transaction would you run offline? Try it at werg.github.io/chronolog.

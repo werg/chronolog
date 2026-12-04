@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>One seat, two replicas · Chronolog</title><meta name="description" content="Run two real SQLite replicas offline, exchange signed operations, and replay the same requests under two reservation policies.">
+<link rel="stylesheet" href="style.css"></head><body><main>
+<header><strong>Chronolog</strong><nav><a href="article.html">How it works</a> <a href="tutorial.html">Build a reducer</a> <a href="launch.html">Watch the demo</a></nav></header>
+<h1>One seat, two replicas</h1>
+<p>Reserve the last seat on both devices while they’re offline. Deliver their signed requests and see who gets the seat.</p>
+<div class="controls"><label>When the seat is taken <select id="policy" disabled><option value="strict">Reject the request</option><option value="waitlist">Join the waitlist</option></select></label><button id="restart">Start over</button></div>
+<section class="peers" aria-label="Local replicas"></section>
+<div class="exchange"><button id="ab" disabled>Deliver Alice → Bob</button><button id="ba" disabled>Deliver Bob → Alice</button></div>
+<p role="status" id="status">Opening two independent devices…</p>
+<details id="rules"><summary>Compare the SQL rules</summary>
+<p>Both runs start at the same genesis. Each gets its own signed schema migration. The reservation bytes and operation IDs stay identical when you switch rules.</p>
+<p>The transaction reads the <code>admission</code> view. If allowed, it adds the requester to the waitlist when the seat is occupied, then claims any empty seat.</p>
+<pre><code id="diff"></code></pre></details>
+<p>Try giving Bob the earlier author time in a fresh run. The signed author time determines replay order, with the author key and operation ID breaking ties.</p>
+<footer><a href="launch.html#feedback">What would you run offline?</a> · <a href="https://github.com/werg/chronolog">Source on GitHub</a></footer>
+<template id="peer"><article><h2></h2>
+<dl class="result"><div><dt>Seat holder</dt><dd class="holder">Opening…</dd></div><div><dt>Waitlist</dt><dd class="waitlist">—</dd></div></dl>
+<label>Author time (ms) <input type="number" required min="2" max="9999999" step="1"></label>
+<button class="reserve" disabled>Reserve seat</button>
+<table><caption>Requests in local arrival order</caption><thead><tr><th>Arrival</th><th>Author</th><th>Time</th><th>Outcome</th></tr></thead><tbody></tbody></table>
+<details><summary>Signed IDs and state root</summary><dl class="ids"></dl><small>State root</small><code class="root"></code></details>
+</article></template></main><script type="module" src="app.mjs"></script></body></html>
