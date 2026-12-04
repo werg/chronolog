@@ -14,4 +14,4 @@ Switch the SQL policy. Replay the very same signed requests in the waitlist run.
 
 Alice holds the seat. Bob is on the waitlist. Both requests are accepted.
 
-What transaction would you run offline? Try it at werg.github.io/chronolog.
+Start a fresh run and give Bob the earlier author time to reverse the winner.
