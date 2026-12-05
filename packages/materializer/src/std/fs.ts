@@ -1,4 +1,5 @@
 export const STD_FS_SOURCE = `
+import { componentProgram } from 'chronolog/reducer';
 function hasWriter(ctx, author) {
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
   if (cfg.allowPublicWrite === true) return true;
@@ -57,7 +58,7 @@ function ensureParents(entries, path, nowMs, author) {
  * Stores directory tree & metadata in the log while file bodies are lazy-pulled via session.content.
  * Concurrent edits to a file with a mismatched expectedOpId automatically create a non-destructive conflict fork.
  */
-export const virtualFs = {
+export const virtualFsComponent = {
   reduce(state, tx, ctx) {
     if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
     const cur = normalizeFs(state);
@@ -185,7 +186,7 @@ export const virtualFs = {
   query(state, input) {
     const cur = normalizeFs(state);
     const q = input && typeof input === 'object' ? input : {};
-    const kind = q.query || q.kind || 'list';
+    const kind = q.query || 'list';
     if (kind === 'stat') {
       const p = normalizePath(q.path || '/');
       return p ? (cur.entries[p] || null) : null;
@@ -209,11 +210,11 @@ export const virtualFs = {
 
   describe() {
     const optStr = { anyOf: [{ type: 'string' }, { type: 'null' }] };
-    const optRef = { anyOf: [{ type: 'object', properties: {} }, { type: 'string' }, { type: 'null' }] };
+    const optRef = { anyOf: [{ type: 'object', properties: {}, additionalProperties: true }, { type: 'string' }, { type: 'null' }] };
     return {
       commands: [
         { name: 'mkdir', description: 'Create a directory.', input: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } },
-        { name: 'writeFile', description: 'Write file metadata and content ref (auto-forks on concurrent version mismatch).', input: { type: 'object', properties: { path: { type: 'string' }, ref: optRef, bytes: { type: 'integer' }, mediaType: { type: 'string' }, expectedOpId: optStr }, required: ['path'] } },
+        { name: 'writeFile', description: 'Write file metadata and content ref (auto-forks on concurrent version mismatch).', input: { type: 'object', properties: { path: { type: 'string' }, ref: optRef, bytes: { type: 'integer' }, mediaType: { type: 'string' }, sha256: { type: 'string' }, onConflict: { type: 'string', enum: ['reject'] }, expectedOpId: optStr }, required: ['path'] } },
         { name: 'move', description: 'Move or rename a file or directory.', input: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'] } },
         { name: 'delete', description: 'Delete a file or directory recursively.', input: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } },
         { name: 'resolveConflict', description: 'Resolve an auto-forked conflict file.', input: { type: 'object', properties: { conflictPath: { type: 'string' }, strategy: { type: 'string', enum: ['keep_original', 'replace_original', 'keep_both'] } }, required: ['conflictPath'] } },
@@ -227,4 +228,6 @@ export const virtualFs = {
     };
   },
 };
+
+export const virtualFs = componentProgram(virtualFsComponent);
 `.trimStart()

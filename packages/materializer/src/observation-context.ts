@@ -41,6 +41,15 @@ export class VerifiedObservationContext {
 
   knowledge(source:string,domain:string):readonly string[] {return [...this.#sourceCoverage.get(source+':'+domain)??[]]}
 
+  /** Authenticated knowledge for an exact source, supplied as immutable interpretation input. */
+  knowledgeFor(source: string): Readonly<Record<string, readonly string[]>> {
+    if (!/^[0-9a-f]{64}$/u.test(source)) throw new Error('OBSERVATION_SOURCE_INVALID')
+    const prefix = source + ':'
+    return Object.fromEntries([...this.#sourceCoverage].filter(([key]) => key.startsWith(prefix))
+      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+      .map(([key, coverage]) => [key.slice(prefix.length), [...coverage]]))
+  }
+
   resolve(source: string, projection: ObservationProjection): {
     readonly required: readonly string[]; readonly sufficient: readonly ObservationCertificate[]; readonly status: 'pending' | 'sufficient' | 'reconciling'
   } {
@@ -70,7 +79,7 @@ export class VerifiedObservationContext {
     const disclosures: {id:string;verdict:ObservationDisclosureVerdict}[] = []
     const dependencies = new Map<string, readonly string[]>()
     const footprints = new Map<string, Readonly<Record<string, JsonValue>>>()
-    interface Verdict { id: string; certificate: JsonValue; disclosure?: ObservationDisclosureVerdict; dependencies?: readonly JsonValue[]; eligibility?: readonly JsonValue[]; contextFootprint?: Readonly<Record<string, JsonValue>>; knowledge?:readonly {readonly domain:string;readonly coverage:readonly string[]}[] }
+    interface Verdict { id: string; certificate: JsonValue; disclosure?: ObservationDisclosureVerdict; dependencies?: readonly JsonValue[]; contextFootprint?: Readonly<Record<string, JsonValue>>; knowledge?:readonly {readonly domain:string;readonly coverage:readonly string[]}[] }
     const knowledge=new Map<string,readonly {readonly domain:string;readonly coverage:readonly string[]}[]>()
     const collected = new WeakMap<object, string>()
     const collect = (raw: JsonValue): string => {
@@ -81,13 +90,12 @@ export class VerifiedObservationContext {
       const c = normalizeObservationCertificate(verdict.certificate), id = observationId(c)
       collected.set(raw as object, id)
       certificates.push(c)
-      const derived='authority' in c || 'replay' in c?observationKnowledgeContributions(c).map(domain=>({domain,coverage:verifiedObservationCoverage(raw)})):[]
+      const derived='replay' in c || 'outbox' in c?observationKnowledgeContributions(c).map(domain=>({domain,coverage:verifiedObservationCoverage(raw)})):[]
       if(verdict.knowledge!==undefined || derived.length)knowledge.set(id,[...derived,...verdict.knowledge??[]])
       if (verdict.disclosure !== undefined) disclosures.push({id,verdict:verdict.disclosure})
       dependencies.set(id, (verdict.dependencies ?? []).map(collect))
       // Historical witnesses contribute authenticated knowledge, without making
       // the new execution result depend on the old result remaining usable.
-      for (const historical of verdict.eligibility ?? []) collect(historical)
       if (verdict.contextFootprint !== undefined) footprints.set(id, verdict.contextFootprint)
       return id
     }
@@ -105,7 +113,7 @@ export class VerifiedObservationContext {
   private static build(canonical: readonly string[], certificates: readonly ObservationCertificate[], disclosures: readonly {readonly id:string;readonly verdict:ObservationDisclosureVerdict}[], dependencies: ReadonlyMap<string, readonly string[]>, footprints: ReadonlyMap<string, Readonly<Record<string, JsonValue>>>, knowledge: ReadonlyMap<string,readonly {readonly domain:string;readonly coverage:readonly string[]}[]>): VerifiedObservationContext {
     const groups = new Map<string, ObservationCertificate[]>()
     const sourceCoverage=new Map<string,readonly string[]>()
-    const coverageOf=(c:ObservationCertificate):readonly string[]=>'authority' in c || 'replay' in c?knowledge.get(observationId(c))?.find(k=>k.domain===observationKnowledgeDomain(c))?.coverage??[]:c.coverage
+    const coverageOf=(c:ObservationCertificate):readonly string[]=>'replay' in c || 'outbox' in c?knowledge.get(observationId(c))?.find(k=>k.domain===observationKnowledgeDomain(c))?.coverage??[]:c.coverage
     for (const c of certificates) for(const domain of observationKnowledgeContributions(c)) sourceCoverage.set(c.source + ':' + domain,joinObservationCoverage([sourceCoverage.get(c.source + ':' + domain)??[],coverageOf(c)]))
     for (const c of certificates) for(const entry of knowledge.get(observationId(c))??[]) sourceCoverage.set(c.source+':'+entry.domain,joinObservationCoverage([sourceCoverage.get(c.source+':'+entry.domain)??[],entry.coverage]))
     for (const c of certificates) {
@@ -171,19 +179,33 @@ export function observationEvidenceRefs(evidence: readonly { readonly kind: stri
 export class ObservationContextTracker {
   readonly #verified = new Map<string, VerifiedObservationContext>()
   readonly #invalid = new Set<string>()
+  readonly #requiresInputs = new Map<string, MissingDependencyError>()
+  #activeRefs = new Set<string>()
+  /** CAS objects that can complete the existing immutable evidence. */
   readonly missing = new Set<string>()
+
+  /** Original facts require a replacement certificate with an expanded cut, not a CAS pull. */
+  get inputRequirements(): readonly { readonly certificate: string; readonly source?: string; readonly factIds: readonly string[] }[] {
+    return [...this.#requiresInputs].filter(([ref]) => this.#activeRefs.has(ref)).map(([certificate, error]) => ({
+      certificate, ...(error.source === undefined ? {} : { source: error.source }), factIds: [error.hash],
+    }))
+  }
 
   async update(refs: readonly string[], options: Parameters<typeof VerifiedObservationContext.verify>[1], allowMissing = true): Promise<VerifiedObservationContext> {
     const canonical = [...new Set(refs)].sort()
     this.missing.clear()
+    this.#activeRefs = new Set(canonical)
     for (const ref of canonical) {
-      if (this.#verified.has(ref) || this.#invalid.has(ref)) continue
+      const requiresInputs = this.#requiresInputs.get(ref)
+      if (requiresInputs !== undefined && !allowMissing) throw requiresInputs
+      if (this.#verified.has(ref) || this.#invalid.has(ref) || requiresInputs !== undefined) continue
       try {
         this.#verified.set(ref, await VerifiedObservationContext.verify([ref], options))
       } catch (error) {
         if (error instanceof MissingDependencyError) {
           if (!allowMissing) throw error
-          this.missing.add(error.hash)
+          if (error.kind === 'op') this.#requiresInputs.set(ref, error)
+          else this.missing.add(error.hash)
         } else if (error instanceof OperationalTimeoutError || error instanceof UnsupportedReducerRuntimeError || error instanceof ReducerStuckError ||
             (error instanceof Error && ['REPLAY_REDUCER_STUCK', 'SANDBOX_DISPOSED'].includes(error.message))) throw error
         else this.#invalid.add(ref)

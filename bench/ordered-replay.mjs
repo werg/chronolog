@@ -15,10 +15,10 @@ for (let run = 0; run < repeats; run++) {
       assert.equal((await op.materialized()).outcome, 'accepted')
       return op
     }
-    await write(base, 1, { action: 'migrate', statements: ['CREATE TABLE journal(value INTEGER)'] })
+    await write(base, 1, { command: 'migrate', arguments: { statements: ['CREATE TABLE journal(value INTEGER)'] } })
     const schema = await base.exportFacts()
     for (const peer of [tail, late]) await peer.mergeFacts(schema)
-    const insert = { statements: ['INSERT INTO journal VALUES(1)'] }
+    const insert = { command: 'exec', arguments: { statements: ['INSERT INTO journal VALUES(1)'] } }
     const last = await write(tail, length * 2 + 3, insert)
     const middle = await write(late, Math.floor(length / 2) * 2 + 3, insert)
     for (let i = 1; i <= length; ++i) await write(base, i * 2 + 2, insert)
@@ -41,7 +41,7 @@ for (let run = 0; run < repeats; run++) {
         await observer.mergeFacts(fact)
         await observer.waitOperation(id, 'materialized')
         samples[label].push(performance.now() - start)
-        const rows = await observer.query('journal', { sql: 'SELECT count(*) FROM journal' })
+        const rows = await observer.query('journal.sql', { sql: 'SELECT count(*) FROM journal' })
         assert.equal(rows.value.rows[0][0], length + 1)
       } finally { await observer.close() }
     }

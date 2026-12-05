@@ -64,31 +64,23 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       updates: [
         {
           topic: 'inventory',
-          input: {
-            action: 'migrate',
-            statements: [
+          input: { command: 'migrate', arguments: { statements: [
               'CREATE TABLE items (id TEXT PRIMARY KEY, owner TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty >= 0))',
-            ],
-            policies: {
+            ], policies: {
               items: {
                 insert: 'NEW.owner = actor()',
                 update: 'OLD.owner = actor() AND NEW.owner = actor()',
                 delete: 'OLD.owner = actor()',
               },
-            },
-          },
+            } } },
         },
         {
           topic: 'audit',
-          input: {
-            action: 'migrate',
-            statements: [
+          input: { command: 'migrate', arguments: { statements: [
               'CREATE TABLE log (id TEXT PRIMARY KEY, actor TEXT NOT NULL, note TEXT NOT NULL)',
-            ],
-            policies: {
+            ], policies: {
               log: { insert: 'NEW.actor = actor()' },
-            },
-          },
+            } } },
         },
       ],
     })
@@ -105,16 +97,11 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       updates: [
         {
           topic: 'inventory',
-          input: {
-            statements: [{ sql: 'INSERT INTO items (id, owner, qty) VALUES (?, actor(), ?)', params: ['widget', 5] }],
-            events: [{ topic: 'inventory.created', payload: { id: 'widget', qty: 5 } }],
-          },
+          input: { command: "exec", arguments: { statements: [{ sql: 'INSERT INTO items (id, owner, qty) VALUES (?, actor(), ?)', params: ['widget', 5] }], events: [{ topic: 'inventory.created', payload: { id: 'widget', qty: 5 } }] } },
         },
         {
           topic: 'audit',
-          input: {
-            statements: [{ sql: 'INSERT INTO log (id, actor, note) VALUES (?, actor(), ?)', params: ['e1', 'created widget'] }],
-          },
+          input: { command: "exec", arguments: { statements: [{ sql: 'INSERT INTO log (id, actor, note) VALUES (?, actor(), ?)', params: ['e1', 'created widget'] }] } },
         },
       ],
     })
@@ -125,14 +112,11 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       authorTimestampMs: 300n,
       updates: [{
         topic: 'inventory',
-        input: {
-          preconditions: [{
+        input: { command: "exec", arguments: { preconditions: [{
             sql: 'SELECT qty >= ? FROM items WHERE id = ?',
             params: [3, 'widget'],
             code: 'insufficient_stock',
-          }],
-          statements: [{ sql: 'UPDATE items SET qty = qty - ? WHERE id = ?', params: [3, 'widget'] }],
-        },
+          }], statements: [{ sql: 'UPDATE items SET qty = qty - ? WHERE id = ?', params: [3, 'widget'] }] } },
       }],
     })
     expect((await decOk.materialized()).outcome).toBe('accepted')
@@ -142,14 +126,11 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       authorTimestampMs: 400n,
       updates: [{
         topic: 'inventory',
-        input: {
-          preconditions: [{
+        input: { command: "exec", arguments: { preconditions: [{
             sql: 'SELECT qty >= ? FROM items WHERE id = ?',
             params: [10, 'widget'],
             code: 'insufficient_stock',
-          }],
-          statements: [{ sql: 'UPDATE items SET qty = qty - ? WHERE id = ?', params: [10, 'widget'] }],
-        },
+          }], statements: [{ sql: 'UPDATE items SET qty = qty - ? WHERE id = ?', params: [10, 'widget'] }] } },
       }],
     })
     const decFailRes = await decFail.materialized()
@@ -162,13 +143,11 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       authorTimestampMs: 500n,
       updates: [{
         topic: 'inventory',
-        input: {
-          statements: [
+        input: { command: "exec", arguments: { statements: [
             'CREATE TABLE alice_notes (id TEXT PRIMARY KEY, body TEXT NOT NULL)',
             { sql: 'INSERT INTO alice_notes (id, body) VALUES (?, ?)', params: ['n1', 'hello'] },
             'ALTER TABLE alice_notes ADD COLUMN tag TEXT',
-          ],
-        },
+          ] } },
       }],
     })
     expect((await userTableOp.materialized()).outcome).toBe('accepted')
@@ -177,7 +156,7 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       authorTimestampMs: 510n,
       updates: [{
         topic: 'audit',
-        input: { statements: ['CREATE TABLE nope (id TEXT PRIMARY KEY)'] },
+        input: { command: "exec", arguments: { statements: ['CREATE TABLE nope (id TEXT PRIMARY KEY)'] } },
       }],
     })
     expect((await deniedDdlOp.materialized()).outcome).toBe('rejected')
@@ -190,9 +169,7 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       authorTimestampMs: 600n,
       updates: [{
         topic: 'inventory',
-        input: {
-          statements: [{ sql: 'UPDATE items SET qty = 999 WHERE id = ?', params: ['widget'] }],
-        },
+        input: { command: "exec", arguments: { statements: [{ sql: 'UPDATE items SET qty = 999 WHERE id = ?', params: ['widget'] }] } },
       }],
     })
     const stealRes = await stealOp.materialized()
@@ -204,19 +181,19 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       authorTimestampMs: 610n,
       updates: [{
         topic: 'inventory',
-        input: { statements: ['DROP TABLE alice_notes'] },
+        input: { command: "exec", arguments: { statements: ['DROP TABLE alice_notes'] } },
       }],
     })
     expect((await dropAliceOp.materialized()).outcome).toBe('rejected')
 
     // 8. Query both independent databases + verify describe()
-    const invQ = await sessBob.query('inventory', { sql: 'SELECT id, qty FROM items', format: 'objects' })
+    const invQ = await sessBob.query('inventory', { query: "sql", arguments: { sql: 'SELECT id, qty FROM items', format: 'objects' } })
     expect(invQ.value).toEqual({ columns: ['id', 'qty'], rows: [{ id: 'widget', qty: 2 }] })
 
-    const auditQ = await sessBob.query('audit', { sql: 'SELECT id, note FROM log', format: 'objects' })
+    const auditQ = await sessBob.query('audit', { query: "sql", arguments: { sql: 'SELECT id, note FROM log', format: 'objects' } })
     expect(auditQ.value).toEqual({ columns: ['id', 'note'], rows: [{ id: 'e1', note: 'created widget' }] })
 
-    const tablesQ = await sessBob.query('inventory', { kind: 'tables' })
+    const tablesQ = await sessBob.query('inventory', { query: 'tables', arguments: {  } })
     expect((tablesQ.value as { tables: { name: string }[] }).tables.map(t => t.name)).toEqual(['alice_notes', 'items'])
 
     const desc = await sessBob.describe()
@@ -232,15 +209,11 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       authorTimestampMs: 700n,
       updates: [{
         topic: 'inventory',
-        input: {
-          preconditions: [{ sql: 'SELECT 1 FROM items WHERE id = ?', params: ['widget'], expect: { exists: true } }],
-          statements: [{ sql: 'UPDATE items SET qty = 999 WHERE id = ?', params: ['widget'] }],
-          postconditions: [{ sql: 'SELECT SUM(qty) <= 10 FROM items', code: 'cap_exceeded' }],
-        },
+        input: { command: "exec", arguments: { preconditions: [{ sql: 'SELECT 1 FROM items WHERE id = ?', params: ['widget'], expect: { exists: true } }], statements: [{ sql: 'UPDATE items SET qty = 999 WHERE id = ?', params: ['widget'] }], postconditions: [{ sql: 'SELECT SUM(qty) <= 10 FROM items', code: 'cap_exceeded' }] } },
       }],
     })
     expect((await postFail.materialized()).rejectionCode).toBe('cap_exceeded')
-    expect((await sessAlice.query('inventory', { sql: 'SELECT qty FROM items WHERE id = ?', params: ['widget'] })).value).toEqual({
+    expect((await sessAlice.query('inventory', { query: "sql", arguments: { sql: 'SELECT qty FROM items WHERE id = ?', params: ['widget'] } })).value).toEqual({
       columns: ['qty'],
       rows: [[2]],
     })
@@ -250,19 +223,19 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       authorTimestampMs: 710n,
       updates: [{
         topic: 'inventory',
-        input: { statements: ['CREATE VIEW alice_view AS SELECT id, qty FROM items'] },
+        input: { command: "exec", arguments: { statements: ['CREATE VIEW alice_view AS SELECT id, qty FROM items'] } },
       }],
     })
     expect((await createViewOp.materialized()).outcome).toBe('accepted')
     await sessBob.mergeFacts(await sessAlice.exportFacts())
     const bobDropView = await sessBob.submit({
       authorTimestampMs: 720n,
-      updates: [{ topic: 'inventory', input: { statements: ['DROP VIEW alice_view'] } }],
+      updates: [{ topic: 'inventory', input: { command: "exec", arguments: { statements: ['DROP VIEW alice_view'] } } }],
     })
     expect((await bobDropView.materialized()).outcome).toBe('rejected')
     const aliceDropView = await sessAlice.submit({
       authorTimestampMs: 730n,
-      updates: [{ topic: 'inventory', input: { statements: ['DROP VIEW alice_view'] } }],
+      updates: [{ topic: 'inventory', input: { command: "exec", arguments: { statements: ['DROP VIEW alice_view'] } } }],
     })
     expect((await aliceDropView.materialized()).outcome).toBe('accepted')
 
@@ -272,10 +245,7 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       authorTimestampMs: 740n,
       updates: [{
         topic: 'inventory',
-        input: {
-          action: 'setRls',
-          policies: { items: { delete: 'OLD.owner = actor() AND OLD.qty = 0' } },
-        },
+        input: { command: 'setRls', arguments: { policies: { items: { delete: 'OLD.owner = actor() AND OLD.qty = 0' } } } },
       }],
     })
     expect((await partialRls.materialized()).outcome).toBe('accepted')
@@ -283,18 +253,18 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
     // Bob STILL cannot update Alice's item because the existing `update` trigger was preserved!
     const stillBlocked = await sessBob.submit({
       authorTimestampMs: 750n,
-      updates: [{ topic: 'inventory', input: { statements: [{ sql: 'UPDATE items SET qty = 50 WHERE id = ?', params: ['widget'] }] } }],
+      updates: [{ topic: 'inventory', input: { command: "exec", arguments: { statements: [{ sql: 'UPDATE items SET qty = 50 WHERE id = ?', params: ['widget'] }] } } }],
     })
     expect((await stillBlocked.materialized()).rejectionCode).toBe('rls_denied:items:update')
 
     // 12. Rich `schema` introspection returns tables, columns, user owners, and active RLS policies (and caches per stateRoot)
-    const schema1 = await sessBob.query('inventory', { action: 'schema' })
+    const schema1 = await sessBob.query('inventory', { query: 'schema', arguments: {  } })
     const schemaVal = schema1.value as {
       readonly dbRoot: string
       readonly userOwnedObjects: Record<string, string>
       readonly tables: { readonly name: string; readonly type: string; readonly owner: string | null; readonly columns: readonly string[]; readonly rls: { readonly insert?: string | null; readonly update?: string | null; readonly delete?: string | null } | null }[]
     }
-    expect(schemaVal.dbRoot).toMatch(/^[0-9a-f]{64}$/u)
+    expect(schemaVal.dbRoot).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
     expect(schemaVal.userOwnedObjects.alice_notes).toBe(devAlice.identity.publicKey)
     const itemsMeta = schemaVal.tables.find(t => t.name === 'items')
     expect(itemsMeta).toBeDefined()
@@ -305,7 +275,7 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
     const aliceNotesMeta = schemaVal.tables.find(t => t.name === 'alice_notes')
     expect(aliceNotesMeta?.owner).toBe(devAlice.identity.publicKey)
     // Repeated identical query & describe return isolated defensive clones from the stateRoot cache
-    const schema2 = await sessBob.query('inventory', { action: 'schema' })
+    const schema2 = await sessBob.query('inventory', { query: 'schema', arguments: {  } })
     expect(schema2.value).toEqual(schema1.value)
     expect(await sessBob.describe()).toEqual(desc)
   })
@@ -357,11 +327,7 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       authorTimestampMs: 10n,
       updates: [{
         topic: 'board',
-        input: {
-          action: 'migrate',
-          statements: ['CREATE TABLE posts (id TEXT PRIMARY KEY, author TEXT NOT NULL, body TEXT NOT NULL)'],
-          policies: { posts: { insert: 'NEW.author = actor()', update: 'OLD.author = actor()' } },
-        },
+        input: { command: 'migrate', arguments: { statements: ['CREATE TABLE posts (id TEXT PRIMARY KEY, author TEXT NOT NULL, body TEXT NOT NULL)'], policies: { posts: { insert: 'NEW.author = actor()', update: 'OLD.author = actor()' } } } },
       }],
     })
     expect((await mig.materialized()).outcome).toBe('accepted')
@@ -379,9 +345,7 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       authorTimestampMs: 20n,
       updates: [{
         topic: 'board',
-        input: {
-          statements: [{ sql: 'INSERT INTO posts (id, author, body) VALUES (?, actor(), ?)', params: ['p1', 'hi from stranger'] }],
-        },
+        input: { command: "exec", arguments: { statements: [{ sql: 'INSERT INTO posts (id, author, body) VALUES (?, actor(), ?)', params: ['p1', 'hi from stranger'] }] } },
       }],
     })
     expect((await postOp.materialized()).outcome).toBe('accepted')
@@ -391,7 +355,7 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
       authorTimestampMs: 30n,
       updates: [{
         topic: 'board',
-        input: { action: 'migrate', statements: ['DROP TABLE posts'] },
+        input: { command: 'migrate', arguments: { statements: ['DROP TABLE posts'] } },
       }],
     })
     expect((await badAdmin.materialized()).rejectionCode).toBe('admin_required')
@@ -400,7 +364,7 @@ describe('Chronolog v2 first-class chronolog/sql & pluggable $permissions', () =
     for (let i = 0; i < 40 && sessCreator.revision().stateRoot !== sessStranger.revision().stateRoot; i++) {
       await new Promise(r => setTimeout(r, 50))
     }
-    const q = await sessCreator.query('board', { sql: 'SELECT id, body FROM posts', format: 'objects' })
+    const q = await sessCreator.query('board', { query: "sql", arguments: { sql: 'SELECT id, body FROM posts', format: 'objects' } })
     expect(q.value).toEqual({ columns: ['id', 'body'], rows: [{ id: 'p1', body: 'hi from stranger' }] })
     expect(sessCreator.revision().stateRoot).toBe(sessStranger.revision().stateRoot)
   })

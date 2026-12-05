@@ -2,11 +2,13 @@
  * Local authoring of an `ApplicationSession`: validate an operation's partition, visibility and
  * key group, sign it, and store it durably — a public op, or an encrypted envelope sealed under its
  * key group's current epoch plus its `local-pending` record — before any network delivery.
- * Idempotent per `(visibility, author, operationId)`.
+ * Idempotent per `(log, application owner, request scope, author, operationId)`.
  */
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import {
+  applicationRequestScope,
+  decodeTrustedOperationCore,
   encodeEncryptedEnvelope,
   encodeOperationCore,
   encodeSignedOperation,
@@ -26,7 +28,7 @@ import {
   type TopicUpdate,
 } from '@chronolog/protocol'
 import { check } from '@chronolog/authority'
-import { executionHandle, executionView, readExecutionHandle, readExecutionReceipt, type KernelOperationInput } from '@chronolog/materializer'
+import { coreExecutionHandle, coreExecutionIntent, executionHandle, executionView, readExecutionHandle, readExecutionReceipt, type KernelOperationInput } from '@chronolog/materializer'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { ApplicationDevice } from './device.js'
 import type { FactStore } from './fact-store.js'
@@ -96,7 +98,7 @@ export class OperationAuthor {
     return floor
   }
 
-  async #timestamp(prepared: PreparedOperation, explicit?: bigint): Promise<bigint> {
+  async #timestamp(prepared: PreparedOperation, explicit: bigint | undefined, remember: boolean): Promise<bigint> {
     if (explicit !== undefined) return explicit
     const referenced = new Set<string>()
     for (const chk of prepared.assumptions?.checks ?? []) {
@@ -123,7 +125,7 @@ export class OperationAuthor {
     if (this.#lastStampMs + 1n > floor) floor = this.#lastStampMs + 1n
     const now = BigInt(Date.now())
     const stamp = now > floor ? now : floor
-    this.#lastStampMs = stamp
+    if (remember) this.#lastStampMs = stamp
     return stamp
   }
 
@@ -150,9 +152,15 @@ export class OperationAuthor {
       check(groups.size === 1, 'OPERATION_CROSS_GROUP_FORBIDDEN')
       group = [...groups][0]!
     }
-    const epoch = group === undefined ? undefined : this.#keyGroups.writableEpoch(group)
-    if (epoch !== undefined) check(epoch >= 0, 'EPOCH_KEY_REQUIRED')
-    return { updates, visibility, assumptions, group, importedFrom: input.importedFrom, historyInclusion: input.historyInclusion, encryptionContext: group === undefined ? undefined : { group, epoch: epoch! }, attestation: input.attestation }
+    return { updates, visibility, assumptions, group, importedFrom: input.importedFrom, historyInclusion: input.historyInclusion, encryptionContext: undefined, attestation: input.attestation }
+  }
+
+  /** Fresh work needs today's write epoch. An exact retry retains its original signed epoch. */
+  #freshContext(prepared: PreparedOperation): PreparedOperation {
+    if (prepared.group === undefined) return prepared
+    const epoch = this.#keyGroups.writableEpoch(prepared.group)
+    check(epoch >= 0, 'EPOCH_KEY_REQUIRED')
+    return { ...prepared, encryptionContext: { group: prepared.group, epoch } }
   }
 
   #core(prepared: PreparedOperation, operationId: string, authorTimestampMs: bigint): OperationCore {
@@ -173,29 +181,46 @@ export class OperationAuthor {
     }
   }
 
+  /** Shared authoring/preview preparation; only genuinely fresh work selects a new time and epoch. */
+  async #resolveIntent(input: ApplicationSubmission, simulation: boolean): Promise<{ readonly core: OperationCore; readonly existing?: string }> {
+    const prepared = this.#prepare(input)
+    const operationId = input.operationId ?? (simulation ? `sim:${crypto.randomUUID()}` : crypto.randomUUID())
+    // Retries bind the original confidentiality group, including cold settled operations.
+    const scope = applicationRequestScope(prepared.visibility, prepared.group)
+    const handle = executionHandle(this.#logId, scope, this.#device.identity.publicKey, operationId)
+    const settled = await readExecutionHandle(this.#cas, executionView(this.#executionState(), prepared.group ?? 'public', this.#privateLog), handle)
+    const existing = settled?.opId ?? this.#facts.ownOpId(scope, operationId)
+    if (existing !== undefined) {
+      const signed = await this.#facts.signedOperation(existing)
+      check(signed !== null, 'OPERATION_RETRY_ORIGINAL_REQUIRED')
+      const original = decodeTrustedOperationCore(signed.coreBytes)
+      check(coreExecutionHandle(original) === handle, 'OPERATION_RETRY_IDENTITY_MISMATCH')
+      // Omitted author time and the current transport epoch never rewrite an existing intent.
+      // Explicitly changed time, payload, assumptions or imported evidence is a conflict.
+      const retry = this.#core({ ...prepared, encryptionContext: original.encryptionContext }, operationId,
+        input.authorTimestampMs ?? original.authorTimestampMs)
+      check(coreExecutionIntent(retry) === coreExecutionIntent(original), 'operation_conflict')
+      return { core: original, existing }
+    }
+    const fresh = this.#freshContext(prepared)
+    return { core: this.#core(fresh, operationId, await this.#timestamp(fresh, input.authorTimestampMs, !simulation)) }
+  }
+
   /** Sign and durably store a new operation; returns its ids (`created: false` for an idempotent repeat). */
   async author(input: ApplicationSubmission): Promise<{ readonly opId: string; readonly operationId: string; readonly created: boolean }> {
-    const prepared = this.#prepare(input)
-    const operationId = input.operationId ?? crypto.randomUUID()
-    // Idempotent per (visibility, author, operationId), including ops already settled remotely.
-    const existing = this.#facts.ownOpId(prepared.visibility, operationId)
+    const { core, existing } = await this.#resolveIntent(input, false)
+    const operationId = core.operationId
     if (existing !== undefined) return { opId: existing, operationId, created: false }
-    const handle = executionHandle(this.#logId, prepared.visibility, this.#device.identity.publicKey, operationId)
-    const settled = await readExecutionHandle(this.#cas, executionView(this.#executionState(), prepared.group ?? 'public', this.#privateLog), handle)
-    if (settled?.opId !== undefined) {
-      return { opId: settled.opId, operationId, created: false }
-    }
-    const core = this.#core(prepared, operationId, await this.#timestamp(prepared, input.authorTimestampMs))
     const signed = await signOperationCore(core, this.#device.identity.privateKey)
     const opBytes = encodeSignedOperation(signed)
     // No host stores (and no peer receives through one) a control op over the shared bound:
     // refuse it here, before it is stored and offered in every later sync round.
-    if (prepared.visibility === 'public' && prepared.updates.every(u => isControlTopic(u.topic))) {
+    if (core.visibility === 'public' && core.updates.every(u => isControlTopic(u.topic))) {
       check(opBytes.byteLength <= MAX_CONTROL_OP_BYTES, 'CONTROL_OP_TOO_LARGE')
     }
     const opIdBytes = operationIdDigest(signed.coreBytes)
     const opId = bytesToHex(opIdBytes)
-    const group = prepared.group
+    const group = core.encryptionContext?.group
     if (group === undefined) {
       await this.#facts.addOwnPublicOp(opId, opBytes, signed, core)
       return { opId, operationId, created: true }
@@ -230,11 +255,10 @@ export class OperationAuthor {
 
   /** The kernel input `submit` would produce, unsigned, for a dry run. */
   async simulationInput(input: ApplicationSubmission): Promise<KernelOperationInput> {
-    const prepared = this.#prepare(input)
-    const core = this.#core(prepared, input.operationId ?? `sim:${crypto.randomUUID()}`, await this.#timestamp(prepared, input.authorTimestampMs))
-    // The epoch submit() would seal under, so a simulation sees the same `maxOpsPerEpoch` budget.
-    const group = prepared.group
-    const epoch = group === undefined ? -1 : this.#keyGroups.currentEpoch(group)
+    const { core } = await this.#resolveIntent(input, true)
+    // Retries reuse their original core; fresh work sees the same epoch budget as submit().
+    const group = core.encryptionContext?.group
+    const epoch = core.encryptionContext?.epoch ?? -1
     return {
       opId: operationIdDigest(encodeOperationCore(core)),
       core,

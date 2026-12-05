@@ -1,5 +1,5 @@
-import { createAuthorityObservation, reconcileAuthorityObservations,MissingDependencyError,AuthoritySequencePendingError,ReplaySequencePendingError,createSequenceObservation,reprojectSequenceObservation } from '@chronolog/materializer'
-import { replayAuthority } from '@chronolog/protocol'
+import { ObservationInputsRequiredError } from './observation-errors.js'
+import { MissingDependencyError,ReplaySequencePendingError,createSequenceObservation,reprojectSequenceObservation } from '@chronolog/materializer'
 import { observationVerificationBudget } from '@chronolog/materializer'
 import { bytesToHex } from '@chronolog/canonical'
 import { decodeSignedOperation, decodeOperationCore,operationIdDigest, type JsonValue, type LogGenesis, type SignedOperation } from '@chronolog/protocol'
@@ -26,6 +26,7 @@ export interface ObservationPacket {
 export type ObservationVerificationStep =
   | {readonly status:'pending';readonly missing:readonly string[];readonly verification:string}
   | {readonly status:'verified';readonly verified:VerifiedObservation;readonly verification:string}
+  | {readonly status:'requires-inputs';readonly source:string;readonly factIds:readonly string[]}
 
 interface VerificationLease {readonly root:string;readonly mode:'receive'|'verify';readonly publication:CasPublication;busy:boolean;pending?:Promise<void>}
 
@@ -38,7 +39,7 @@ interface SessionObservationOptions {
   readonly evidence: () => readonly AdmissionEvidence[]
   readonly genesis: LogGenesis
   readonly cas: ContentAddressedStore
-  readonly sandboxOptions: () => QuickJsSandboxOptions
+  readonly sandboxOptions: () => Promise<QuickJsSandboxOptions>
   readonly publicOperations: () => Promise<readonly Uint8Array[]>
   readonly requiredCoverage: () => readonly string[]
   readonly flush: () => Promise<void>
@@ -85,27 +86,19 @@ export class SessionObservations {
     if (this.options.genesis.privateLog && (projection.kind !== 'authority' && (projection.kind === 'sequence' || projection.kind === 'outbox-message' || !projection.topic.startsWith('$')))) throw new Error('OBSERVATION_PRIVATE_EXPORT_UNSUPPORTED')
     const raw = await this.options.publicOperations()
     const signed = new Map<string, SignedOperation>()
-    const inputs = []
     for (const bytes of raw) {
       const op = decodeSignedOperation(bytes), verified = {core:decodeOperationCore(op.coreBytes),opId:operationIdDigest(op.coreBytes)}
       if (verified.core.visibility !== 'public') throw new Error('OBSERVATION_PUBLIC_SCOPE_REQUIRED')
       signed.set(bytesToHex(verified.opId), op)
-      inputs.push(verified)
     }
     if (this.options.requiredCoverage().some(id => !signed.has(id))) throw new Error('OBSERVATION_HISTORY_UNAVAILABLE')
     const publication=await this.options.cas.beginPublication()
     let transfer:ObservationTransfer|undefined
     try{
-    let certificate: ObservationCertificate
-    if(projection.kind==='authority') {
-      const eligible=new Set(replayAuthority(this.options.genesis,inputs).view.coverage)
-      certificate=await createAuthorityObservation({cas:publication.cas,verificationCas:this.options.cas,genesis:this.options.genesis,operations:[...signed].filter(([id])=>eligible.has(id)).map(([,op])=>op),query:projection.query,fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel)})
-    } else {
     const scope = this.options.genesis.privateLog ? 'control' : 'state'
-    certificate = await createSequenceObservation({genesis:this.options.genesis,operations:[...signed.values()],projection,scope,
+    const certificate = await createSequenceObservation({genesis:this.options.genesis,operations:[...signed.values()],projection,scope,
       observationRefs:observationEvidenceRefs(this.options.evidence(),this.options.logId),cas:publication.cas,verificationCas:this.options.cas,
-      sandboxOptions:this.options.sandboxOptions(),fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes})
-    }
+      sandboxOptions:await this.options.sandboxOptions(),fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes})
     const ref = await putObservationCertificate(publication.cas, certificate)
     if(generation!==this.#closeGeneration)throw new Error('OBSERVATION_PREPARATION_CLOSED')
     transfer=await this.#transfers.acquire(ref)
@@ -179,12 +172,16 @@ export class SessionObservations {
       lease.pending=(async()=>{await held.publication.cas.putManyVerified(packet.casNodes);await putObservationCertificate(held.publication.cas,certificate)})()
       await lease.pending
       if(!this.#verifications.has(token!))throw new Error('OBSERVATION_VERIFICATION_CANCELLED')
-      const verified=await (mode==='receive'?this.#receive({...packet,casNodes:[]},{authorityWorkUnits:1,replayWorkUnits:1},this.options.cas):this.#verify({...packet,casNodes:[]},{authorityWorkUnits:1,replayWorkUnits:1},this.options.cas))
+      const verified=await (mode==='receive'?this.#receive({...packet,casNodes:[]},{replayWorkUnits:1},this.options.cas):this.#verify({...packet,casNodes:[]},{replayWorkUnits:1},this.options.cas))
       if(mode==='receive')await this.cancelVerification(token!)
       return {status:'verified',verified,verification:token!}
     }catch(error){
+      if(error instanceof ObservationInputsRequiredError || (error instanceof MissingDependencyError&&error.kind==='op')) {
+        await this.cancelVerification(token!)
+        return {status:'requires-inputs',source:error.source??certificate.source,factIds:error instanceof ObservationInputsRequiredError?error.factIds:[error.hash]}
+      }
       if(error instanceof MissingDependencyError)return {status:'pending',missing:[error.hash],verification:token!}
-      if(error instanceof AuthoritySequencePendingError || error instanceof ReplaySequencePendingError)return {status:'pending',missing:[],verification:token!}
+      if(error instanceof ReplaySequencePendingError)return {status:'pending',missing:[],verification:token!}
       await this.cancelVerification(token!);throw error
     }finally{lease.busy=false}
   }
@@ -193,17 +190,22 @@ export class SessionObservations {
     if (packet.casNodes.reduce((sum, node) => sum + node.bytes.byteLength, 0) > 64 * 1024 * 1024) throw new Error('OBSERVATION_PACKET_TOO_LARGE')
   }
 
-  async verify(packet:ObservationPacket,work:{readonly authorityWorkUnits?:number;readonly replayWorkUnits?:number}={}):Promise<VerifiedObservation>{
+  async verify(packet:ObservationPacket,work:{readonly replayWorkUnits?:number}={}):Promise<VerifiedObservation>{
     const publication=await this.options.cas.beginPublication()
     try{return await this.#verify(packet,work,publication.cas)}finally{await publication.abort()}
   }
-  async #verify(packet: ObservationPacket,work:{readonly authorityWorkUnits?:number;readonly replayWorkUnits?:number},writer:ContentAddressedStore): Promise<VerifiedObservation> {
+  async #verify(packet: ObservationPacket,work:{readonly replayWorkUnits?:number},writer:ContentAddressedStore): Promise<VerifiedObservation> {
     const certificate=normalizeObservationCertificate(packet.certificate)
     this.#validatePacket(packet)
     await writer.putManyVerified(packet.casNodes)
     const id=await putObservationCertificate(writer,certificate)
-    await verifyPublicObservation({ref:id,cas:this.options.cas,fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,sandboxOptions:this.options.sandboxOptions(),...work})
-    return {certificate,id,assurance:'authority' in certificate?'native-authority':'proof' in certificate?'proved-from-genesis':'native' in certificate?'native-outbox':'replayed-from-genesis'}
+    try {
+    await verifyPublicObservation({ref:id,cas:this.options.cas,fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,sandboxOptions:await this.options.sandboxOptions(),...(work.replayWorkUnits===undefined?{}:{replayWorkUnits:work.replayWorkUnits})})
+    } catch(error) {
+      if(error instanceof MissingDependencyError&&error.kind==='op')throw new ObservationInputsRequiredError({source:error.source??certificate.source,factIds:[error.hash]})
+      throw error
+    }
+    return {certificate,id,assurance:'proof' in certificate?'proved-from-genesis':'outbox' in certificate?'replayed-outbox':'replayed-from-genesis'}
   }
 
   /** A target-local grant to observe. It conveys no source membership or key material. */
@@ -220,12 +222,12 @@ export class SessionObservations {
   }
 
   /** Durable evidence is independent of the operation outcomes it may retract. */
-  async receive(packet:ObservationPacket,work:{readonly authorityWorkUnits?:number;readonly replayWorkUnits?:number}={}):Promise<VerifiedObservation>{
+  async receive(packet:ObservationPacket,work:{readonly replayWorkUnits?:number}={}):Promise<VerifiedObservation>{
     const roots=packet.disclosure===undefined?[]:[parseCasRef(observationDisclosureId(normalizeObservationDisclosure(packet.disclosure)))]
     const publication=await this.options.cas.beginPublication(roots)
     try{return await this.#receive(packet,work,publication.cas)}finally{await publication.abort()}
   }
-  async #receive(packet: ObservationPacket,work:{readonly authorityWorkUnits?:number;readonly replayWorkUnits?:number},writer:ContentAddressedStore): Promise<VerifiedObservation> {
+  async #receive(packet: ObservationPacket,work:{readonly replayWorkUnits?:number},writer:ContentAddressedStore): Promise<VerifiedObservation> {
     const verified = await this.#verify(packet,work,writer)
     let ref = await putObservationCertificate(writer, verified.certificate)
     if (packet.disclosure !== undefined) {
@@ -235,7 +237,7 @@ export class SessionObservations {
     }
     await VerifiedObservationContext.verify([ref], {cas:this.options.cas,
       fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,
-      sandboxOptions:this.options.sandboxOptions()})
+      sandboxOptions:await this.options.sandboxOptions()})
     await this.options.session.mergeFacts({publicOps:[],encryptedEnvelopes:[],casNodes:[],retentions:[],
       evidence:[{kind:'observation',payload:{logId:this.options.logId,certificate:ref},data:null}]})
     return verified
@@ -278,7 +280,7 @@ export class SessionObservations {
       if(!('replay' in packet.certificate))throw new Error('OBSERVATION_REPLAY_REQUIRED')
       publication=await this.options.cas.beginPublication()
       const permission=await reprojectSequenceObservation(packet.certificate,{kind:'json-path',topic:'$exports',path:[name]},
-        {cas:publication.cas,verificationCas:this.options.cas,sandboxOptions:this.options.sandboxOptions(),fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes})
+        {cas:publication.cas,verificationCas:this.options.cas,sandboxOptions:await this.options.sandboxOptions(),fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes})
       // Source changes during transport cannot substitute a different policy history.
       const value=permission.result.value as {recipients?:string[];disclosure?:string}|null
       if(value?.disclosure!=='full-replay'||!value.recipients?.includes(target))throw new Error('OBSERVATION_DISCLOSURE_DENIED')
@@ -306,7 +308,9 @@ export class SessionObservations {
   /** Reconcile disclosed replay witnesses locally. Proof-only unions wait for a witness holder. */
   async reconcile():Promise<{readonly reconciled:number;readonly pending:number}> {
     await this.options.flush()
-    interface Node { id:string; certificate:ObservationCertificate; disclosure?:{target:string;exportName:string}; dependencies?:readonly JsonValue[]; eligibility?:readonly JsonValue[]; contextFootprint?:Record<string,JsonValue> }
+    const refs = observationEvidenceRefs(this.options.evidence(),this.options.logId)
+    if (refs.length === 0) return { reconciled: 0, pending: 0 }
+    interface Node { id:string; certificate:ObservationCertificate; disclosure?:{target:string;exportName:string}; dependencies?:readonly JsonValue[]; contextFootprint?:Record<string,JsonValue> }
     const roots = new Map<string,JsonValue>(), nodes = new Map<string,Node>()
     const groups = new Map<string,{certificates:ObservationCertificate[];exports:Set<string>;nodes:Node[]}>()
     const collect = (raw:JsonValue):void => {
@@ -314,7 +318,7 @@ export class SessionObservations {
       if(nodes.has(verdict.id))return
       nodes.set(verdict.id,verdict)
       // Dependencies first gives the common DAG case one bottom-up pass.
-      for(const dependency of [...verdict.dependencies??[],...verdict.eligibility??[]])collect(dependency)
+      for(const dependency of verdict.dependencies??[])collect(dependency)
       const c=verdict.certificate,key=observationContextKey(c.source,c.projection)
       const group=groups.get(key)??{certificates:[],exports:new Set<string>(),nodes:[]}
       group.certificates.push(c);group.nodes.push(verdict)
@@ -322,8 +326,7 @@ export class SessionObservations {
       groups.set(key,group)
     }
     const limits={cas:this.options.cas,fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),
-      maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,sandboxOptions:this.options.sandboxOptions()}
-    const refs = observationEvidenceRefs(this.options.evidence(),this.options.logId)
+      maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,sandboxOptions:await this.options.sandboxOptions()}
     for (const ref of refs) {
       try {
         const verdict=await verifyPublicObservation({...limits,ref})
@@ -338,21 +341,13 @@ export class SessionObservations {
         const first=group.certificates[0]!
         if(context().resolve(first.source,first.projection).status!=='reconciling')continue
         try {
-          if('authority' in first) {
-            const certificate=await reconcileAuthorityObservations(first,[...nodes.values()].map(n=>n.certificate).filter(c=>c.source===first.source),limits)
-            const ref=await putObservationCertificate(this.options.cas,certificate)
-            if(roots.has(ref))continue
-            const verdict=await verifyPublicObservation({...limits,ref})
-            await this.options.session.mergeFacts({publicOps:[],encryptedEnvelopes:[],casNodes:[],retentions:[],evidence:[{kind:'observation',payload:{logId:this.options.logId,certificate:ref},data:null}]})
-            roots.set(ref,verdict);collect(verdict);reconciled++;advanced=true
-            continue
-          }
-          if('native' in first) {
-            const authority=group.nodes[0]?.dependencies?.[0] as unknown as Node | undefined
-            if(authority===undefined)continue
-            const current=context().resolve(authority.certificate.source,authority.certificate.projection).sufficient[0]
+
+          if('outbox' in first) {
+            const execution=group.nodes[0]?.dependencies?.[0] as unknown as Node | undefined
+            if(execution===undefined)continue
+            const current=context().resolve(execution.certificate.source,execution.certificate.projection).sufficient[0]
             if(current===undefined)continue
-            const certificate=await createOutboxObservation({...first,native:{...first.native,authorityRef:await putObservationCertificate(this.options.cas,current)}},limits)
+            const certificate=await createOutboxObservation({...first,outbox:{...first.outbox,executionRef:await putObservationCertificate(this.options.cas,current)}},limits)
             const ref=await putObservationCertificate(this.options.cas,certificate)
             if(roots.has(ref))continue
             const verdict=await verifyPublicObservation({...limits,ref})
@@ -365,11 +360,6 @@ export class SessionObservations {
             const [source,projection]=JSON.parse(key) as [string,ObservationProjection]
             return source+':'+observationProjectionDomain(projection)
           }))
-          // All authority carried by newly learned native inputs is relevant too.
-          for(const c of support) if('native' in c) {
-            const authority=nodes.get(c.native.authorityRef)
-            if(authority)domains.add(authority.certificate.source+':'+observationKnowledgeDomain(authority.certificate))
-          }
           const observationRefs=[...nodes.values()].filter(n=>observationKnowledgeContributions(n.certificate).some(domain=>domains.has(n.certificate.source+':'+domain))).map(n=>n.id).sort()
           const certificate=await reconcileReplayObservations(group.certificates,{...limits,support,observationRefs})
           if(certificate===null)continue

@@ -194,13 +194,13 @@ describe('@chronolog/pack — determinism linter, npm tarball ingester, lockfile
 import { defineReducer } from 'chronolog/reducer';
 export default defineReducer({
   initialState: 0,
-  actions: {
+  commands: {
     inc(state: number, payload: { d?: number }) {
       const d = typeof payload?.d === 'number' ? Math.trunc(payload.d) : 1;
       return { ok: true, state: (typeof state === 'number' ? state : 0) + d };
     },
   },
-  query(state: number) { return typeof state === 'number' ? state : 0; },
+  queries: { default: { run(state: number) { return typeof state === 'number' ? state : 0; } } },
 });
 `,
       )

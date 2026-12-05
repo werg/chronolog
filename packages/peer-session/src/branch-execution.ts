@@ -1,7 +1,6 @@
 import { isControlTopic, selfIdentifiedGroupOf, type ExecutionState, type JsonValue } from '@chronolog/protocol'
 import {
   compareExecutionStamps,
-  executionHandle,
   hydrateExecutionRead,
   putExecutionHandlesMap,
   putExecutionOpsMap,
@@ -38,6 +37,14 @@ function mergeEffects(previous: ExecutionEffect | undefined, next: ExecutionEffe
     kind: previous.kind === 'operation' || next.kind === 'operation' ? 'operation' : 'history',
     topics: [...new Set([...previous.topics, ...next.topics])].sort(),
   }
+}
+
+/** A retained retry binding includes its exact semantic intent, even after a partition move. */
+function handleWithEffect(binding: HandleExecutionEntry | undefined, effect: ExecutionEffect | undefined): HandleExecutionEntry | undefined {
+  if (binding?.opId !== undefined) {
+    return { opId: binding.opId, payload: binding.payload, ...(effect === undefined ? {} : { effect }) }
+  }
+  return effect === undefined ? undefined : { effect }
 }
 
 function filterEffect(effect: ExecutionEffect | undefined, targetTopics: ReadonlySet<string>): ExecutionEffect | undefined {
@@ -119,7 +126,7 @@ export async function projectBranchExecutionState(cas: ContentAddressedStore, op
             entry.receipt.topics.length > 0 && entry.receipt.topics.every(topic => targetGuards.has(topic))) {
           receipt = entry.receipt
           retainedReceiptIds.add(opId)
-          candidateHandles.add(executionHandle(receipt.logId, sourceId === 'public' ? 'public' : 'encrypted', receipt.stamp.author, receipt.operationId))
+          candidateHandles.add(receipt.requestKey)
           if (receipt.outcome === 'accepted') {
             const prior = retainedAuthorHeads[receipt.stamp.author]
             if (prior === undefined || compareExecutionStamps(receipt.stamp, prior) > 0) {
@@ -138,12 +145,8 @@ export async function projectBranchExecutionState(cas: ContentAddressedStore, op
         const opId = options.guards === 'project' && entry.opId !== undefined && candidateHandles.has(handle) && retainedReceiptIds.has(entry.opId)
           ? entry.opId : undefined
         const effect = filterEffect(entry.effect, targetTopics)
-        if (opId !== undefined || effect !== undefined) {
-          retainedHandles.set(handle, {
-            ...(opId === undefined ? {} : { opId }),
-            ...(effect === undefined ? {} : { effect }),
-          })
-        }
+        const retained = handleWithEffect(opId === undefined ? undefined : entry, effect)
+        if (retained !== undefined) retainedHandles.set(handle, retained)
       }
 
       if (options.guards === 'project') {
@@ -196,14 +199,11 @@ export async function projectBranchExecutionState(cas: ContentAddressedStore, op
       }
       for (const [handle, entry] of handles) {
         const prev = mergedHandles.get(handle)
-        const opId = entry.opId ?? prev?.opId
+        if (entry.opId !== undefined && prev?.opId !== undefined &&
+            (entry.opId !== prev.opId || entry.payload !== prev.payload)) throw new Error('BRANCH_REQUEST_CONFLICT')
         const effect = mergeEffects(prev?.effect, entry.effect)
-        if (opId !== undefined || effect !== undefined) {
-          mergedHandles.set(handle, {
-            ...(opId === undefined ? {} : { opId }),
-            ...(effect === undefined ? {} : { effect }),
-          })
-        }
+        const retained = handleWithEffect(entry.opId === undefined ? prev : entry, effect)
+        if (retained !== undefined) mergedHandles.set(handle, retained)
       }
       Object.assign(mergedTopicHeads, part.topicHeads)
       for (const [author, stamp] of Object.entries(part.authorHeads)) {

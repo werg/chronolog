@@ -57,7 +57,7 @@ describe('Phase 2 standard reducers: crdt, text, ledger, workflow, fs', () => {
       const t1 = await sA.command('doc:insert', { afterId: null, text: 'Hello ' }, { authorTimestampMs: 1000n })
       expect((await t1.materialized()).outcome).toBe('accepted')
       await sB.mergeFacts(await sA.exportFacts())
-      const snapA = (await sA.query('doc', { kind: 'text' })).value as { text: string; lastNodeId: string }
+      const snapA = (await sA.query('doc:text', {})).value as { text: string; lastNodeId: string }
       expect(snapA.text).toBe('Hello ')
       await sA.command('doc:insert', { afterId: snapA.lastNodeId, text: 'Alice' }, { authorTimestampMs: 2000n })
       await sB.command('doc:insert', { afterId: snapA.lastNodeId, text: 'Bob' }, { authorTimestampMs: 2100n })
@@ -180,7 +180,7 @@ describe('Phase 2 standard reducers: crdt, text, ledger, workflow, fs', () => {
       expect((await lateCapture.materialized()).rejectionCode).toBe('ledger:hold_expired')
 
       await sAdmin.mergeFacts(await sAgent.exportFacts())
-      const balances = (await sAdmin.query('ledger', { kind: 'balances', atMs: 2600 })).value as {
+      const balances = (await sAdmin.query('ledger:balances', { atMs: 2600 })).value as {
         balances: Record<string, { balance: number; available: number }>
       }
       expect(balances.balances.treasury?.balance).toBe(7300) // 10000 - 2700
@@ -254,17 +254,17 @@ describe('Phase 2 standard reducers: crdt, text, ledger, workflow, fs', () => {
       await s1.mergeFacts(await sAgent.exportFacts())
       const ap1 = await s1.command('proposals:transition', { id: 'pr-1', transition: 'approve' }, { authorTimestampMs: 1200n })
       expect((await ap1.materialized()).outcome).toBe('accepted')
-      expect(((await s1.query('proposals', { kind: 'item', id: 'pr-1' })).value as { state: string }).state).toBe('proposed')
+      expect(((await s1.query('proposals:item', { id: 'pr-1' })).value as { state: string }).state).toBe('proposed')
 
       await s2.mergeFacts(await s1.exportFacts())
       const ap2 = await s2.command('proposals:transition', { id: 'pr-1', transition: 'approve' }, { authorTimestampMs: 1300n })
       expect((await ap2.materialized()).outcome).toBe('accepted')
-      expect(((await s2.query('proposals', { kind: 'item', id: 'pr-1' })).value as { state: string }).state).toBe('approved')
+      expect(((await s2.query('proposals:item', { id: 'pr-1' })).value as { state: string }).state).toBe('approved')
 
       // SLA expiry on pr-self after 5000ms
       const exp = await s1.command('proposals:expire', { id: 'pr-self' }, { authorTimestampMs: 7000n })
       expect((await exp.materialized()).outcome).toBe('accepted')
-      expect(((await s1.query('proposals', { kind: 'item', id: 'pr-self' })).value as { state: string }).state).toBe('expired')
+      expect(((await s1.query('proposals:item', { id: 'pr-self' })).value as { state: string }).state).toBe('expired')
 
       // Virtual FS: write v1, then two concurrent edits referencing v1 -> second auto-forks into conflict sibling!
       const w1 = await s1.command('files:writeFile', { path: '/docs/plan.md', ref: { id: 'hash-v1' }, bytes: 100, mediaType: 'text/markdown' }, { authorTimestampMs: 1000n })
@@ -277,7 +277,7 @@ describe('Phase 2 standard reducers: crdt, text, ledger, workflow, fs', () => {
       expect(await w2b.materialized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
 
       await s1.mergeFacts(await s2.exportFacts())
-      const conflicts = (await s1.query('files', { kind: 'conflicts' })).value as { conflicts: Array<{ path: string; conflictOf: string }> }
+      const conflicts = (await s1.query('files:conflicts', {})).value as { conflicts: Array<{ path: string; conflictOf: string }> }
       expect(conflicts.conflicts).toHaveLength(1)
       expect(conflicts.conflicts[0]?.conflictOf).toBe('/docs/plan.md')
 
@@ -287,7 +287,7 @@ describe('Phase 2 standard reducers: crdt, text, ledger, workflow, fs', () => {
         strategy: 'replace_original',
       }, { authorTimestampMs: 3000n })
       expect((await resolve.materialized()).outcome).toBe('accepted')
-      const finalStat = (await s1.query('files', { kind: 'stat', path: '/docs/plan.md' })).value as { ref: { id: string } }
+      const finalStat = (await s1.query('files:stat', { path: '/docs/plan.md' })).value as { ref: { id: string } }
       expect(finalStat.ref.id).toBe('hash-v2b')
     } finally {
       await s1.close()

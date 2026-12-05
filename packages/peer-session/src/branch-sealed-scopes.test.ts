@@ -72,7 +72,7 @@ describe('sealed data across branch origins', () => {
       child = await createApplicationSession({ device: childDevice, genesis: branch.genesisBytes, casNodes: branch.casNodes,
         epochKeys: new Map([[0, branch.epoch0Key!]]) })
       await child.initializeBranchKeys(branch.groupEpochKeys)
-      const rows = ((await child.query('db', { sql: 'SELECT recipient, private_group, envelope_group FROM docs' })).value as { rows: JsonValue[][] }).rows
+      const rows = ((await child.query('db', { query: "sql", arguments: { sql: 'SELECT recipient, private_group, envelope_group FROM docs' } })).value as { rows: JsonValue[][] }).rows
       expect(await child.groups.unsealRows(rows)).toEqual([[{ secret: 'recipient' }, { secret: 'private-group' }, { secret: 'envelope-group' }]])
       expect(child.keysState().groups.default!.epochs['0']!.scopeLogId).toBe(branch.logId)
       expect(child.keysState().groups.default!.epochs['0']!.keyCommitment).not.toBe(envelopeGroup.keyCommitment)

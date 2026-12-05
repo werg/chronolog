@@ -1,6 +1,9 @@
-import { AUTHORITY_TOPIC, initialAuthorityState, normalizeNativeAuthorityPolicy, replayAuthority, queryAuthority, type AuthorityView } from '@chronolog/protocol'
-import { OUTBOX_TOPIC, outboxAuthority, normalizeOutboxPolicy, validateOutboxOperation, outboxGrantProjection, outboxGrantMatches } from '@chronolog/protocol'
-import { observationContextKey } from './observation-context.js'
+import { invocationEffectIdentity, invocationEffectId } from './effect-identity.js'
+import { contentResourceHashes } from './resource-refs.js'
+import { STD_INTERPRETATION_SOURCE } from './std/interpretation.js'
+import { assertSupportedInterpretation, interpretationBinding, deriveInterpretation, describeKernelInterpretation, usesChronologicalInterpretation, type InterpretationEnvironment, type KernelInterpretation, type DerivedInterpretation } from './interpretation-program.js'
+import { interpretationCommitment, interpretationInputId, executionPlanId, topicRevisionId, type TopicRevision } from '@chronolog/protocol'
+import { classifyRequestAttempt, operationRequestIdentity, type CommandRequestIdentity } from '@chronolog/protocol'
 import { observationVerificationBudget } from './observation-limits.js'
 import { verifiedKeyExposures, keyExposureValues, type KeyExposure } from './key-exposure.js'
 import type { VerifiedObservationContext } from './observation-context.js'
@@ -77,12 +80,14 @@ import {
   type VerifyResultNode,
 } from '@chronolog/records'
 import { expectedPropHarnessEntry } from './prop-verify.js'
-import { computeFrozenTopicsPure, type KernelTraceEvent } from './kernel-core.js'
+import { computeFrozenTopicsPure } from './topic-constraints.js'
+import type { KernelTraceEvent } from './kernel-trace.js'
 import { jsonDigest } from './json-tree.js'
 import { branchBootstrapGroups, verifyBranchInitialState, type BranchInitialState } from './branch-bootstrap.js'
 import {
   allExecutionView,
   coreExecutionHandle,
+  coreExecutionIntent,
   executionAuthorHead,
   executionCovered,
   executionEpochKey,
@@ -153,6 +158,9 @@ export interface KernelOperationInput {
 }
 
 export interface KernelRevision {
+  /** Complete computation identity is independent of evidence, local discovery and cache history. */
+  readonly computation?: TopicRevision
+  readonly complete?: boolean
   /** Combined commitment over every held partition's state root (`partitionRoots`). */
   readonly stateRoot: string
   /** Combined commitment over every held partition's rolling history digest. */
@@ -194,7 +202,15 @@ export interface KernelStuckOp {
   readonly authorTimestampMs: bigint
 }
 
-/** Thrown out of an evaluation when an unmetered invocation is stopped by the watchdog. */
+/** A deterministic query rejection retains its program-defined recovery code. */
+export class KernelQueryError extends Error {
+  constructor(readonly code: string, readonly detail?: string) {
+    super(detail || code)
+    this.name = 'KernelQueryError'
+  }
+}
+
+/** An unmetered invocation was stopped by the local watchdog. */
 export class KernelStuckError extends Error {
   constructor(readonly opId: string, readonly topic: string, readonly method: string, readonly authorTimestampMs: bigint) {
     super(`KERNEL_STUCK:${opId}:${topic}`)
@@ -233,6 +249,12 @@ interface OpView {
 
 interface OpContext {
   readonly core: OperationCore
+  /** Canonical signed request, preserved when a history maps execution updates. */
+  readonly authoredRequest: {
+    readonly identity: CommandRequestIdentity
+    readonly key: string
+    readonly intent: string
+  }
   readonly opIdHex: string
   readonly authorHex: string
   readonly view: OpView
@@ -671,6 +693,8 @@ interface KernelMutableState {
 
 /** Committed fields are replaced together, so a read can hold their references during replay. */
 interface KernelReadState {
+  readonly interpretationContext: JsonValue
+  readonly interpretationContextId: string
   readonly topics: Readonly<Record<string, JsonValue>>
   readonly topicHashes: ReadonlyMap<string, string>
   readonly executionState: ExecutionState
@@ -717,6 +741,7 @@ export interface KernelMaterializeResult {
 }
 
 export interface TopicKernelOptions extends QuickJsSandboxOptions {
+  readonly interpretationEnvironment?: InterpretationEnvironment
   readonly genesis: LogGenesis | Uint8Array
   readonly cas: ContentAddressedStore
   /** When true (e.g. blind Cloudflare Worker), only public-control operations are replayed. */
@@ -904,20 +929,10 @@ function advanceHistoryDigest(
   events: readonly EmittedKernelEvent[],
 ): string {
   const eventsBytes = encodeCanonicalJsonCbor(
-    events.map(e => ({ o: e.eventOrdinal, t: e.topic, p: e.payload })),
+    events.map(e => ({ id: e.id, o: e.eventOrdinal, t: e.topic, p: e.payload })),
   )
   const payload = encodeCanonicalCbor([partition, prev, opId, outcome, rejectionCode ?? '', eventsBytes])
   return bytesToHex(hashDomainSync('partitionHistory', payload))
-}
-
-function computeRevisionDigest(
-  historyDigest: string,
-  stateRoot: string,
-  view: 'local' | 'final',
-  policyContextDigest: string,
-): string {
-  const payload = encodeCanonicalCbor([historyDigest, stateRoot, view, policyContextDigest])
-  return bytesToHex(hashDomainSync('revision', payload))
 }
 
 /** Evidence accumulates across epochs; only each individual record is a bounded JSON payload. */
@@ -953,18 +968,7 @@ function filterPublicTopics(topics: Readonly<Record<string, JsonValue>>): Record
 }
 
 function extractCasHashes(value: JsonValue, out: Set<string>): void {
-  if (typeof value === 'string') {
-    if (/^[0-9a-f]{64}$/u.test(value)) out.add(value)
-    else if (value.startsWith('cas:sha256-') && value.length === 75) out.add(value.slice(11))
-    return
-  }
-  if (Array.isArray(value)) {
-    for (const item of value as readonly JsonValue[]) extractCasHashes(item, out)
-    return
-  }
-  if (value !== null && typeof value === 'object') {
-    for (const v of Object.values(value)) extractCasHashes(v, out)
-  }
+  for (const hash of contentResourceHashes([value])) out.add(hash)
 }
 
 /** Availability roots declared by a complete local cache; no graph traversal or execution. */
@@ -1602,8 +1606,7 @@ export class TopicKernel {
   async speculativeView(candidate: KernelMaterializedCache, inputs: readonly KernelOperationInput[], control: TopicKernel = this): Promise<SpeculativeKernelView> {
     if (candidate.logId !== this.logIdHex || candidate.blindHostMode || this.blindHostMode) throw new Error('SNAPSHOT_PREVIEW_INVALID')
     const held = await this.pinState(() => this.#captureReadState())
-    const controls = await control.pinState(() => ({...control.#captureReadState(),
-      nativeAuthority: control.#fixedNativeAuthority ?? control.#nativeAuthority})).catch(error => { held.release(); throw error })
+    const controls = await control.pinState(() => control.#captureReadState()).catch(error => { held.release(); throw error })
     const { onKernelTrace: _trace, publicEvaluations: _memo, ...options } = this.#creationOptions
     const preview = new TopicKernel({ ...options, fold: false })
     try {
@@ -1620,12 +1623,16 @@ export class TopicKernel {
       const executionState = { ...candidate.executionState }
       const verifiedExecution = { ...held.value.executionState, ...controls.value.executionState }
       if (this.genesis.privateLog && verifiedExecution.public !== undefined) executionState.public = verifiedExecution.public
-      preview.#fixedNativeAuthority = controls.value.nativeAuthority
       const seed: KernelMaterializedCache = { ...candidate, topics, executionState,
         stateRoot: computeStateRoot(topics, this.genesis.privateLog, executionState), outcomes: [], orderOpIds: [],
         frontierOpIds: [...candidate.frontierOpIds, ...candidate.orderOpIds], retainedRoots: [], archive: [], archivedCount: 0, checkpoints: [],
         keyExposures: this.keyExposures, observationEvidence: this.observationContext?.refs ?? [] }
       if (!await preview.#restoreSnapshotFrontierNow(seed)) throw new Error('SNAPSHOT_PREVIEW_INVALID')
+      // Presentation uses verified interpretation context. Unverified candidate bytes cannot
+      // manufacture authority, and arbitrary programs cannot select an unverified suffix.
+      preview.#interpretationContext = controls.value.interpretationContext
+      preview.#executingContext = controls.value.interpretationContext
+      preview.#interpretationContextId = controls.value.interpretationContextId
       const covered = new Set(seed.frontierOpIds)
       const suffix: KernelOperationInput[] = []
       for (const input of inputs) {
@@ -1633,7 +1640,7 @@ export class TopicKernel {
         await input.load?.()
         if (input.core.updates.length > 0 && input.core.updates.every(update => allowed(update.topic)) && input.core.historyInclusion === undefined) suffix.push(input)
       }
-      if (suffix.length > 0) await preview.materialize(suffix)
+      if (suffix.length > 0 && usesChronologicalInterpretation(this.genesis)) await preview.materialize(suffix)
       let released = false
       return {
         topics: preview.topics,
@@ -1665,19 +1672,28 @@ export class TopicKernel {
     } finally { kernel.dispose() }
   }
 
-  /** Isolated canonical replay under one complete known native-authority subsequence.
-   * Inputs are original operations, never an asserted authority state. Normal replicas keep
-   * deriving this view from their live fact set; segmented verification pins it for one job. */
+  /** Conditional prefix replay under one exact, independently authenticated fact cut.
+   * The pinned interpreter derives its context through the ordinary production sandbox.
+   * Prefix checkpoints remain local capabilities; only a complete selected sequence is a
+   * complete computation of this cut. Segmented verification owns this isolated lifetime. */
   static forFixedReplay(options: TopicKernelOptions, inputs: readonly KernelOperationInput[]): TopicKernel {
-    const kernel = new TopicKernel({...options,fold:false})
-    if (kernel.genesis.initialTopics[AUTHORITY_TOPIC] !== undefined) kernel.#fixedNativeAuthority = replayAuthority(kernel.genesis,inputs)
+    const kernel = new TopicKernel({ ...options, fold: false })
+    kernel.#fixedInterpretationInputs = [...inputs]
     return kernel
   }
 
-  /** A fresh isolated kernel under the same fixed original-authority inputs and context. */
+  /** The pinned selection for this complete cut, never inferred from transport page order. */
+  async fixedReplayCommandIds(): Promise<readonly string[]> {
+    if (this.#fixedInterpretationInputs === null) throw new Error('INTERPRETATION_FIXED_INPUTS_REQUIRED')
+    if (usesChronologicalInterpretation(this.genesis)) await this.cas.put(utf8(STD_INTERPRETATION_SOURCE), [], 'public')
+    return [...(await this.#fixedPlan()).commands]
+  }
+
+  /** A fresh isolated prefix evaluator sharing only immutable interpretation results. */
   forkFixedReplay(): TopicKernel {
-    const next = new TopicKernel({...this.#creationOptions,fold:false})
-    next.#fixedNativeAuthority = this.#fixedNativeAuthority
+    const next = new TopicKernel({ ...this.#creationOptions, fold: false })
+    next.#fixedInterpretationInputs = this.#fixedInterpretationInputs
+    next.#fixedInterpretationResult = this.#fixedInterpretationResult
     return next
   }
 
@@ -1698,11 +1714,18 @@ export class TopicKernel {
   readonly #snapshotInterval: number
   readonly keyExposures: readonly KeyExposure[]
   readonly #keyExposureValues: Readonly<Record<string, JsonValue>>
-  readonly #onObservationRead: QuickJsSandboxOptions['onObservationRead']
   readonly observationContext: VerifiedObservationContext | undefined
   readonly #policyContextDigest: string
   readonly #missingBranchGroups: Map<string, string>
 
+  readonly #interpretationEnvironment: InterpretationEnvironment
+  #interpretationContext: JsonValue = {}
+  #executingContext: JsonValue = {}
+  #interpretationContextId = interpretationCommitment('context', {})
+  #interpretationFailure: Error | null = null
+  #interpretation: KernelInterpretation | null = null
+  #lastInputIds: readonly string[] = []
+  readonly #knownInputs = new Map<string, KernelOperationInput>()
   #order: KernelOperationInput[] = []
   readonly #sortedInputs = new SortedInputIndex<KernelOperationInput>(compareInputOrder)
   readonly #replaySliceMs: number
@@ -1733,6 +1756,7 @@ export class TopicKernel {
   #frontierOpIds = new Set<string>()
   #frontierOrderLength = 0
   #frontierMaxTimestampMs = 0n
+  #adoptedOrder: OrderKey | null = null
   /** Canonical order key of the last op this kernel folded (null: no fold since the frontier was adopted). */
   #foldedLast: { readonly authorTimestampMs: bigint; readonly author: Uint8Array; readonly opId: Uint8Array } | null = null
   /** Max timestamp of an adopted snapshot frontier (ops with no outcomes); folded ops are ordered precisely. */
@@ -1750,8 +1774,8 @@ export class TopicKernel {
   #committedPages: string[] = []
   /** Fold checkpoint hashes of the last durable commit (a persisted cache may name a since-thinned one). */
   #committedCheckpoints: string[] = []
-  #nativeAuthority: ReturnType<typeof replayAuthority> | null = null
-  #fixedNativeAuthority: ReturnType<typeof replayAuthority> | null = null
+  #fixedInterpretationInputs: readonly KernelOperationInput[] | null = null
+  #fixedInterpretationResult: DerivedInterpretation | null = null
   #foldHigh = 0
   #foldKeep = 0
   #foldCheckpoint = FOLD_CHECKPOINT
@@ -1777,18 +1801,21 @@ export class TopicKernel {
   readonly #creationOptions: TopicKernelOptions
   constructor(options: TopicKernelOptions) {
     this.#creationOptions = options
+    this.#interpretationEnvironment = structuredClone(options.interpretationEnvironment ?? {})
+    this.#interpretationContext = this.#interpretationEnvironment.views ?? {}
+    this.#executingContext = this.#interpretationContext
+    this.#interpretationContextId = interpretationCommitment('context', this.#interpretationContext)
     this.genesisBytes = options.genesis instanceof Uint8Array
       ? options.genesis.slice()
       : encodeLogGenesis(options.genesis)
     this.genesis = decodeLogGenesis(this.genesisBytes)
+    assertSupportedInterpretation(this.genesis)
     this.logId = genesisLogId(this.genesisBytes)
     this.logIdHex = bytesToHex(this.logId)
     this.cas = options.cas
     this.blindHostMode = options.blindHostMode ?? false
     this.#snapshotInterval = options.snapshotInterval ?? 16
     this.observationContext = options.observationContext
-    this.#onObservationRead = options.onObservationRead
-    if (this.genesis.initialTopics[OUTBOX_TOPIC] !== undefined) normalizeOutboxPolicy(this.genesis.initialTopics[OUTBOX_TOPIC])
     this.keyExposures = verifiedKeyExposures((options.keyExposures ?? []) as unknown as AdmissionEvidence[], this.logIdHex)
     this.#keyExposureValues = keyExposureValues(this.keyExposures)
     // Commit the full normalized evidence tree without encoding it as one 64 KiB message.
@@ -1831,6 +1858,7 @@ export class TopicKernel {
     for (const ref of Object.values(this.#executionState)) this.#immutableInputRoots.add(ref.slice(11))
     const missing = new Map<string, string>()
     extractCasHashes(this.#topics, this.#immutableInputRoots)
+    this.#immutableInputRoots.add(interpretationBinding(this.genesis).module.slice(11))
     for (const signed of this.genesis.branch?.origins ?? []) {
       const origin = verifyBranchOrigin(signed).core
       this.#immutableInputRoots.add(origin.sourceHistoryRef.slice(11))
@@ -1845,12 +1873,13 @@ export class TopicKernel {
       if (!seededGroups.has(group)) missing.set(group, descriptor.ref.slice(11))
     }
     this.#missingBranchGroups = missing
-    if (this.genesis.initialTopics[AUTHORITY_TOPIC] !== undefined) this.#topics[AUTHORITY_TOPIC] = {format: 'chronolog-authority-state/v1', available: true, ...initialAuthorityState(normalizeNativeAuthorityPolicy(this.genesis.initialTopics[AUTHORITY_TOPIC])), coverage: []} as unknown as JsonValue
     this.#topicHashes = computeTopicHashes(this.#topics)
     this.#stateRoot = stateRootFromHashes(this.genesis.privateLog, this.#topics, this.#topicHashes, this.#executionState)
     extractReducerCasHashes(this.#topics, this.#historicalReducerRoots)
     this.#genesisSnapshot = this.#captureSnapshot(0)
     this.#snapshots.set(0, this.#genesisSnapshot)
+    this.#interpretation = usesChronologicalInterpretation(this.genesis)
+      ? this.#describeInterpretation([], [], this.#interpretationContext) : null
   }
 
   /** Ensure this build supports the log's declared `$reducers.runtime` before executing any reducer. */
@@ -1972,7 +2001,7 @@ export class TopicKernel {
 
   /** Start folding the suffix (TopicKernelOptions.fold) from the next materialize on. */
   enableFolding(options: { readonly high: number; readonly keep: number; readonly checkpoint?: number } = { high: FOLD_HIGH, keep: FOLD_KEEP }): void {
-    if (this.genesis.initialTopics[AUTHORITY_TOPIC] !== undefined) return
+    if (!usesChronologicalInterpretation(this.genesis)) return
     this.#foldHigh = Math.max(1, Math.floor(options.high))
     this.#foldKeep = Math.max(0, Math.min(this.#foldHigh, Math.floor(options.keep)))
     this.#foldCheckpoint = Math.max(1, Math.ceil(Math.floor(options.checkpoint ?? FOLD_CHECKPOINT) / this.#snapshotInterval)) * this.#snapshotInterval
@@ -2308,13 +2337,33 @@ export class TopicKernel {
     }
   }
 
-  revision(view: 'local' | 'final' = 'local', policyContextDigest = this.#policyContextDigest): KernelRevision {
+  #describeInterpretation(facts: readonly string[], commands: readonly string[], context: JsonValue): KernelInterpretation {
+    return describeKernelInterpretation({ genesis: this.genesis, logId: this.logIdHex,
+      semanticBase: this.initialStateRoot, facts, commands, context,
+      environment: this.#interpretationEnvironment, evidenceContext: this.#policyContextDigest,
+      visibility: { privateLog: this.genesis.privateLog, blind: this.blindHostMode },
+    })
+  }
+
+  /** Inspect the exact semantic computation. Returned values cannot mutate a live candidate. */
+  get interpretation(): KernelInterpretation | null { return structuredClone(this.#interpretation) }
+
+  revision(view: 'local' | 'final' = 'local', _policyContextDigest = this.#policyContextDigest): KernelRevision {
     const historyDigest = this.historyDigest
+    const complete = this.#pendingDependencies.size === 0 && this.#stuck === null && this.#interpretation !== null && this.#interpretationFailure === null
+    const computation: TopicRevision | undefined = !complete ? undefined : {
+      format: 'chronolog-topic-revision/v1', logId: this.logIdHex, topic: this.#interpretation!.input.topic,
+      definition: this.#interpretation!.input.definition, input: this.#interpretation!.inputId,
+      plan: this.#interpretation!.planId, completeState: this.#stateRoot,
+      outcomes: historyDigest, effectIntentions: interpretationCommitment('effects', { historyDigest }),
+      visibility: { privateLog: this.genesis.privateLog, blind: this.blindHostMode },
+    }
     return {
-      stateRoot: this.#stateRoot,
-      historyDigest,
-      digest: computeRevisionDigest(historyDigest, this.#stateRoot, view, policyContextDigest),
-      view,
+      stateRoot: this.#stateRoot, historyDigest,
+      digest: computation === undefined
+        ? interpretationCommitment('pending-materialization', { historyDigest, stateRoot: this.#stateRoot, context: this.#policyContextDigest })
+        : topicRevisionId(computation),
+      ...(computation === undefined ? {} : { computation }), complete, view,
       orderLength: this.#frontierOrderLength + this.#order.length,
       eventsFrom: this.#frontierOrderLength - this.#archive.length,
     }
@@ -2608,8 +2657,11 @@ export class TopicKernel {
     const includeSuffix = options.suffix !== false
     let maxTs = this.#frontierMaxTimestampMs
     if (!includeSuffix) for (const o of this.#outcomes) if (o.authorTimestampMs > maxTs) maxTs = o.authorTimestampMs
+    const lastInput = !includeSuffix ? this.#order.at(-1) : undefined
+    const last = lastInput === undefined ? this.#foldedLast : { ...operationOrderOf(lastInput), opId: lastInput.opId }
     return structuredClone<KernelMaterializedCache>({
       v: 5,
+      ...(this.#interpretation === null ? {} : { interpretation: this.#interpretation }),
       logId: this.logIdHex,
       blindHostMode: this.blindHostMode,
       ...(this.observationContext?.refs.length ? { observationEvidence: this.observationContext.refs } : {}),
@@ -2622,6 +2674,7 @@ export class TopicKernel {
       stateRoot: this.#stateRoot,
       frontierOpIds: includeSuffix ? [...this.#frontierOpIds] : [...this.#frontierOpIds, ...orderOpIds],
       frontierMaxTimestampMs: maxTs,
+      ...(usesChronologicalInterpretation(this.genesis) && last !== null ? { frontierLast: { authorTimestampMs: last.authorTimestampMs, author: bytesToHex(last.author), opId: bytesToHex(last.opId) } } : {}),
       orderOpIds: includeSuffix ? orderOpIds : [],
       outcomes: includeSuffix ? this.#outcomes : [],
       ...(includeSuffix && this.#archive.length > 0 ? { archive: this.#pageArchive().map(page => page.hash), archivedCount: this.#archive.length } : {}),
@@ -2636,8 +2689,6 @@ export class TopicKernel {
 
   /** Validate complete state commitments; code, data and execution-map dependencies fault on access. */
   async #loadCacheBase(cache: KernelMaterializedCache): Promise<boolean> {
-    if (this.genesis.initialTopics[AUTHORITY_TOPIC] !== undefined &&
-        (this.#fixedNativeAuthority === null || topicHashOf(cache.topics[AUTHORITY_TOPIC] ?? null) !== topicHashOf(this.#fixedNativeAuthority.view as unknown as JsonValue))) return false
     if (!sameBoundedJsonEntries(cache.keyExposures ?? [], this.keyExposures as unknown as readonly JsonValue[])) return false
     if (!sameBoundedJsonEntries(cache.observationEvidence ?? [], this.observationContext?.refs ?? [])) return false
     if (cache.v !== 5 || cache.logId !== this.logIdHex || cache.blindHostMode !== this.blindHostMode ||
@@ -2650,6 +2701,28 @@ export class TopicKernel {
         Object.entries(cache.executionState).some(([partition, ref]) =>
           (partition !== 'public' && partition !== 'default' && !/^[0-9a-f]{64}$/u.test(partition)) ||
           (this.blindHostMode && partition !== 'public') || typeof ref !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(ref))) return false
+    if (cache.interpretation !== undefined) {
+      try {
+        const descriptor = cache.interpretation
+        if (descriptor.inputId !== interpretationInputId(descriptor.input) || descriptor.planId !== executionPlanId(descriptor.plan) ||
+            descriptor.plan.interpretation !== descriptor.inputId || descriptor.input.logId !== this.logIdHex ||
+            descriptor.plan.semanticBase !== this.initialStateRoot ||
+            descriptor.input.definition !== this.#describeInterpretation([], [], {}).input.definition) return false
+      } catch { return false }
+    }
+    if (!usesChronologicalInterpretation(this.genesis) && this.#fixedInterpretationInputs !== null) {
+      const plan = await this.#fixedPlan()
+      if (plan.requirements.length > 0) return false
+      const descriptor = cache.interpretation
+      const held = new Set<string>(cache.frontierOpIds as readonly string[])
+      for (const id of cache.orderOpIds as readonly string[]) held.add(id)
+      if (descriptor === undefined || interpretationCommitment('context', descriptor.plan.context) !==
+          interpretationCommitment('context', plan.context) ||
+          plan.commands.slice(0, held.size).some(id => !held.has(id)) || held.size > plan.commands.length) return false
+      const expectedFacts = [...new Set(this.#fixedInterpretationInputs.map(input => metaOf(input).opIdHex))].sort()
+      if (descriptor.input.facts.length !== expectedFacts.length ||
+          descriptor.input.facts.some((id, index) => id !== expectedFacts[index])) return false
+    }
     if (computeStateRoot(cache.topics, this.genesis.privateLog, cache.executionState) !== cache.stateRoot ||
         !validDigestMap(cache.historyDigests) || combineHistoryDigests(cache.historyDigests) !== cache.historyDigest) return false
     return true
@@ -2676,7 +2749,7 @@ export class TopicKernel {
       const ids = [...cache.frontierOpIds, ...cache.orderOpIds]
       if (ids.some(id => !byId.has(id))) return false
       // A cache is not allowed to hide an input the caller supplied, including late earlier ops.
-      const replay = await this.#materializeNow(inputs)
+      const replay = await this.#interpretNow(inputs)
       if (replay.pendingDependencies.length > 0 || replay.stuck !== undefined) return false
       const matched = this.#stateRoot === cache.stateRoot && this.historyDigest === cache.historyDigest
       if (matched) this.#cacheRestores++
@@ -2686,7 +2759,7 @@ export class TopicKernel {
 
   /** A non-serializable receipt for this kernel's independently computed current frontier. */
   exportVerifiedFrontier(): VerifiedKernelFrontier {
-    if (this.#pendingDependencies.size > 0 || this.#stuck !== null) throw new Error('VERIFIED_FRONTIER_INCOMPLETE')
+    if (this.#pendingDependencies.size > 0 || this.#stuck !== null || this.#interpretationFailure !== null) throw new Error('VERIFIED_FRONTIER_INCOMPLETE')
     const token: VerifiedKernelFrontier = Object.freeze({ kind: 'chronolog-verified-kernel-frontier/v1' })
     verifiedKernelFrontiers.set(token, structuredClone(this.exportMaterializedCache({ suffix: false })))
     return token
@@ -2723,20 +2796,29 @@ export class TopicKernel {
     this.#frontierOrderLength = this.#frontierOpIds.size
     this.#frontierMaxTimestampMs = maxTs
     this.#adoptedMaxTimestampMs = maxTs
+    this.#adoptedOrder = cache.frontierLast === undefined ? null : { authorTimestampMs: cache.frontierLast.authorTimestampMs, author: hexToBytes(cache.frontierLast.author), opId: hexToBytes(cache.frontierLast.opId) }
+    if (cache.interpretation !== undefined) {
+      this.#interpretation = structuredClone(cache.interpretation)
+      this.#interpretationContext = this.#interpretation.plan.context
+      this.#executingContext = this.#interpretationContext
+      this.#interpretationContextId = interpretationCommitment('context', this.#interpretationContext)
+      this.#lastInputIds = this.#interpretation.input.facts
+    }
     this.#pendingDependencies.clear()
+    this.#interpretationFailure = null
     this.#skippedOpIds.clear()
     this.#parked.clear()
     this.#snapshots.clear()
     this.#snapshots.set(0, this.#captureSnapshot(0))
     // The adopted frontier is fold checkpoint 0 (stored with the next durable commit), so a late
     // op after it rewinds here once later ops are folded or the suffix base is not restored. It is
-    // known only by its max timestamp: the checkpoint's order key sorts after every op at that time.
+    // committed with its exact chronological boundary, including author and operation ID.
     this.#archive = []
     this.#archiveGroups = []
     this.#archivePages = []
     this.#committedPages = []
-    this.#foldedLast = null
-    this.#checkpoints = [{ pos: 0, maxTs, snapshot: this.#captureSnapshot(0), hash: null, last: { authorTimestampMs: maxTs, author: ORDER_KEY_MAX, opId: ORDER_KEY_MAX } }]
+    this.#foldedLast = this.#adoptedOrder
+    this.#checkpoints = [{ pos: 0, maxTs, snapshot: this.#captureSnapshot(0), hash: null, last: this.#adoptedOrder ?? { authorTimestampMs: maxTs, author: ORDER_KEY_MAX, opId: ORDER_KEY_MAX } }]
     this.#committedCheckpoints = []
     this.#cacheRestores++
     await this.#retainStateRoots(this.gcRoots()).catch(() => undefined)
@@ -2748,7 +2830,74 @@ export class TopicKernel {
    * Rewinds only to the earliest snapshot before the first changed position (suffix replay).
    */
   async materialize(inputs: readonly KernelOperationInput[], options: KernelMaterializeOptions = {}): Promise<KernelMaterializeResult> {
-    return this.#exclusive(() => perfTimeAsync('kernel.materialize', () => this.#materializeNow(inputs, options.folded, options.parkBeforeFrontier === true)))
+    return this.#exclusive(() => perfTimeAsync('kernel.materialize', () => this.#interpretNow(inputs, options)))
+  }
+
+  /** Derive one immutable plan from an explicitly fixed, authenticated cut. */
+  async #fixedPlan(): Promise<DerivedInterpretation> {
+    if (this.#fixedInterpretationResult !== null) return this.#fixedInterpretationResult
+    if (this.#fixedInterpretationInputs === null) throw new Error('INTERPRETATION_FIXED_INPUTS_REQUIRED')
+    const result = await deriveInterpretation({ genesis: this.genesis, logId: this.logIdHex,
+      sandbox: this.sandbox, cas: this.cas, facts: this.#fixedInterpretationInputs,
+      environment: this.#interpretationEnvironment,
+      ...(this.observationContext === undefined ? {} : { observations: this.observationContext }) })
+    this.#fixedInterpretationResult = result
+    return result
+  }
+
+  /** One production interpretation entry point for replay, cache verification, and candidates. */
+  async #interpretNow(inputs: readonly KernelOperationInput[], options: KernelMaterializeOptions = {}): Promise<KernelMaterializeResult> {
+    const chronological = usesChronologicalInterpretation(this.genesis)
+    if (chronological) await this.cas.put(utf8(STD_INTERPRETATION_SOURCE), [], 'public')
+    let selection: readonly string[] | undefined
+    let requirements: readonly string[] = []
+    let context: JsonValue = this.#interpretationEnvironment.views ?? {}
+    const originalInputs = this.#fixedInterpretationInputs ?? inputs
+    if (!chronological) {
+      // A conditional prefix may reuse only a plan derived from its complete original cut.
+      // General replay must retain omitted facts too; a physical fold is not that knowledge.
+      if (this.#frontierOrderLength > 0 && this.#fixedInterpretationInputs === null) {
+        throw new Error('INTERPRETATION_COMPLETE_INPUTS_REQUIRED')
+      }
+      try {
+        const derived = this.#fixedInterpretationInputs !== null ? await this.#fixedPlan()
+          : await deriveInterpretation({ genesis: this.genesis, logId: this.logIdHex,
+            sandbox: this.sandbox, cas: this.cas, facts: originalInputs,
+            environment: this.#interpretationEnvironment,
+            ...(this.observationContext === undefined ? {} : { observations: this.observationContext }) })
+        selection = derived.commands
+        context = derived.context
+        requirements = derived.requirements
+        if (this.#fixedInterpretationInputs !== null) {
+          const selected = new Set(selection)
+          const held = this.#frontierOpIds
+          const incoming = new Set(inputs.map(input => metaOf(input).opIdHex).filter(id => selected.has(id) && !held.has(id)))
+          if (selection.slice(0, held.size).some(id => !held.has(id)) ||
+              selection.slice(held.size, held.size + incoming.size).some(id => !incoming.has(id))) {
+            throw new Error('INTERPRETATION_PREFIX_REQUIRED')
+          }
+        }
+      } catch (error) {
+        this.#interpretationFailure = error instanceof Error ? error : new Error('INTERPRETATION_FAILED', { cause: error })
+        if (!(error instanceof MissingDependencyError)) throw error
+        this.#pendingDependencies = new Set([`${error.kind}/${error.hash}`])
+        return { revision: this.revision(), outcomes: this.#outcomes,
+          pendingDependencies: this.pendingDependencies, skippedOpIds: [] }
+      }
+    }
+    for (const input of originalInputs) this.#knownInputs.set(metaOf(input).opIdHex, input)
+    for (const id of this.#frontierOpIds) {
+      const held = options.folded?.(id)
+      if (held !== undefined) this.#knownInputs.set(id, held)
+    }
+    if (selection !== undefined) for (const input of originalInputs) {
+      for (const hash of replayHistoryResourceHashes([input.core])) this.#operationInputRoots.add(hash)
+    }
+    extractCasHashes(context, this.#operationInputRoots)
+    this.#executingContext = context
+    const result = await this.#materializeNow(inputs, options.folded, options.parkBeforeFrontier === true, selection, requirements)
+    if (this.#interpretationContextId === interpretationCommitment('context', context)) this.#interpretationFailure = null
+    return { ...result, revision: this.revision('local') }
   }
 
   /**
@@ -2766,27 +2915,18 @@ export class TopicKernel {
     return run
   }
 
-  async #materializeNow(inputs: readonly KernelOperationInput[], heldFolded?: (opId: string) => KernelOperationInput | undefined, park = false): Promise<KernelMaterializeResult> {
+  async #materializeNow(inputs: readonly KernelOperationInput[], heldFolded?: (opId: string) => KernelOperationInput | undefined, park = false, selection?: readonly string[], requirements: readonly string[] = []): Promise<KernelMaterializeResult> {
     if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
     // A pass that rewound into folded history failed mid-way: its live logs reach below the
     // frontier, so only a full replay by the caller is exact.
     if (this.#unfoldFailed) throw new Error('KERNEL_FRONTIER_REWIND')
-    // Native authority is a complete-subsequence view. A later revocation must also
-    // retract an earlier self-authority send. Its public operations are always retained.
-    let authorityChanged = false
-    let missingAuthority: readonly string[] = []
-    if (this.genesis.initialTopics[AUTHORITY_TOPIC] !== undefined) {
-      if (this.#frontierOrderLength > 0 && this.#fixedNativeAuthority === null) throw new Error('AUTHORITY_COMPLETE_HISTORY_REQUIRED')
-      const publicInputs = inputs.filter(input => operationOrderOf(input).visibility === 'public')
-      for (const input of publicInputs) await input.load?.()
-      this.#nativeAuthority = this.#fixedNativeAuthority ?? replayAuthority(this.genesis, publicInputs)
-      missingAuthority = (this.observationContext?.knowledge(this.logIdHex, 'authority') ?? []).filter(id => !this.#nativeAuthority!.view.coverage.includes(id))
-      if (missingAuthority.length) this.#nativeAuthority = {...this.#nativeAuthority, view: {...this.#nativeAuthority.view, available: false}}
-      authorityChanged = topicHashOf(this.#nativeAuthority.view as unknown as JsonValue) !== this.#topicHashes.get(AUTHORITY_TOPIC)
-    }
+    const contextId = interpretationCommitment('context', this.#executingContext)
+    const contextChanged = contextId !== this.#interpretationContextId
+    if (contextChanged && this.#frontierOrderLength > 0) throw new Error('KERNEL_FRONTIER_REWIND')
     // Filter for blindHostMode and logId, sort strictly by canonical comparator
     const entries: SortedInputEntry<KernelOperationInput>[] = []
     const seenIds = new Set<string>()
+    const selected = selection === undefined ? null : new Map(selection.map((id, index) => [id, index]))
     let archivedHeld = 0
     this.#parked = new Set()
     const parkAtOrBefore = park && this.hasAdoptedFrontier ? this.#adoptedMaxTimestampMs : -1n
@@ -2818,7 +2958,7 @@ export class TopicKernel {
       }
       if (covered) continue
       if (operationOrderOf(item).authorTimestampMs <= parkAtOrBefore) { this.#parked.add(opIdHex); continue }
-      entries.push({ id: opIdHex, item })
+      if (selected === null || selected.has(opIdHex)) entries.push({ id: opIdHex, item })
     }
     // A folded op left the eligible set (e.g. history admission now excludes it): rewind to a
     // fold checkpoint before it, as an unfolded kernel would have rewound to before it.
@@ -2829,7 +2969,16 @@ export class TopicKernel {
       missingAt = Math.max(0, this.#archive.findIndex(o => !held.has(o.opId)))
     }
     // Canonical order, reusing the previous pass's order (exactly a full sort; sorted-inputs.ts).
-    let eligible = this.#sortedInputs.update(entries)
+    let eligible = selected === null ? this.#sortedInputs.update(entries)
+      : [...entries].sort((a, b) => selected.get(a.id)! - selected.get(b.id)!).map(entry => entry.item)
+    const retainedFacts = heldFolded === undefined
+      ? [...this.#frontierOpIds].filter(id => seenIds.has(id) || this.#outcomeLog.positionBefore(id, this.#archive.length) === undefined)
+      : [...this.#frontierOpIds]
+    const facts = [...new Set([...retainedFacts, ...seenIds, ...(this.#fixedInterpretationInputs ?? []).map(input => metaOf(input).opIdHex)])]
+    const commands = [...this.#frontierOpIds, ...eligible.map(entry => metaOf(entry).opIdHex)]
+    // Validate the complete cut before execution; reuse this immutable description when
+    // execution reaches exactly the selected sequence, including ordinary rejections.
+    const nextInterpretation = this.#describeInterpretation(facts, commands, this.#executingContext)
 
     // Find first divergence point from current materialized prefix
     let diff = 0
@@ -2838,14 +2987,14 @@ export class TopicKernel {
       if (prev !== next && metaOf(prev).opIdHex !== metaOf(next).opIdHex) break
       diff++
     }
-    if (authorityChanged) {
+    if (contextChanged) {
       diff = 0
       for (const index of [...this.#snapshots.keys()]) if (index !== 0) this.#snapshots.delete(index)
     }
     // Fold the settled prefix of a long suffix (unchanged by this pass: k <= diff; also
     // on an otherwise idle pass, so a full replay's long suffix folds on the next materialize) into the frontier.
     let folded = 0
-    if (missingAt === null && !this.#logsDirty && this.#foldHigh > 0 && this.#order.length > this.#foldHigh) {
+    if (selected === null && missingAt === null && !this.#logsDirty && this.#foldHigh > 0 && this.#order.length > this.#foldHigh) {
       // The latest interval-aligned snapshot at or below the bound (older snapshots are thinned).
       const bound = Math.min(diff, this.#order.length - this.#foldKeep)
       let k = 0
@@ -2859,7 +3008,10 @@ export class TopicKernel {
       }
     }
     // Fast path: identical eligible set and no pending dependencies — nothing to re-evaluate
-    if (!authorityChanged && missingAt === null && diff === eligible.length && this.#order.length === eligible.length && this.#pendingDependencies.size === 0) {
+    if (!contextChanged && missingAt === null && diff === eligible.length && this.#order.length === eligible.length && this.#pendingDependencies.size === 0) {
+      this.#interpretation = nextInterpretation
+      this.#lastInputIds = facts
+      this.#pendingDependencies = new Set(requirements.map(id => `history/${id}`))
       return {
         revision: this.revision('local'),
         outcomes: this.#outcomes,
@@ -2884,7 +3036,7 @@ export class TopicKernel {
     }
     let snapshotAt = this.#snapshots.get(snapIndex)
     let unfold: Unfold | null = null
-    if (this.#frontierOrderLength > 0 && (missingAt !== null || diff < eligible.length)) {
+    if (selected === null && this.#frontierOrderLength > 0 && (missingAt !== null || diff < eligible.length)) {
       // Folded ops are ordered precisely (eligible is sorted, so its first changed op decides):
       // an op that sorts before the last folded op rewinds to the nearest fold checkpoint
       // before it (a full replay by the caller when there is none); an adopted frontier is
@@ -2907,7 +3059,11 @@ export class TopicKernel {
       }
       if (this.#frontierOrderLength > this.#archive.length) {
         for (let i = diff; i < eligible.length; i++) {
-          if (operationOrderOf(eligible[i]!).authorTimestampMs <= this.#adoptedMaxTimestampMs) throw new Error('KERNEL_FRONTIER_REWIND')
+          const entry = eligible[i]!
+          const before = this.#adoptedOrder === null
+            ? operationOrderOf(entry).authorTimestampMs <= this.#adoptedMaxTimestampMs
+            : compareOperationOrder({ ...operationOrderOf(entry), opId: entry.opId }, this.#adoptedOrder) <= 0
+          if (before) throw new Error('KERNEL_FRONTIER_REWIND')
         }
       }
     }
@@ -2943,11 +3099,6 @@ export class TopicKernel {
       historyDigests: new Map(snap.historyDigests),
       stateRoot: snap.stateRoot,
     }
-    if (this.#nativeAuthority !== null) {
-      work.topics[AUTHORITY_TOPIC] = this.#nativeAuthority.view as unknown as JsonValue
-      work.topicHashes.set(AUTHORITY_TOPIC, topicHashOf(work.topics[AUTHORITY_TOPIC]))
-      work.stateRoot = stateRootFromHashes(this.genesis.privateLog, work.topics, work.topicHashes, work.executionState)
-    }
     const nextSnapshots = new Map<number, KernelSnapshot>()
     if (unfold !== null) nextSnapshots.set(0, { ...snap, orderLength: 0 })
     else {
@@ -2960,7 +3111,7 @@ export class TopicKernel {
 
     const nextOutcomes = unfold !== null ? [] : this.#outcomes.slice(0, snapIndex)
     const nextOrder = unfold !== null ? [] : this.#order.slice(0, snapIndex)
-    const nextPendingDeps = new Set<string>(missingAuthority.map(id => 'history/' + id))
+    const nextPendingDeps = new Set(requirements.map(id => `history/${id}`))
     const nextSkippedOps = new Set<string>()
     let stuck: KernelStuckOp | null = null
     let stuckIndex = this.#stuckIndex
@@ -3033,6 +3184,16 @@ export class TopicKernel {
         nextSnapshots.set(nextOrder.length, this.#captureSnapshotFrom(work, nextOrder.length))
       }
       this.#thinSnapshots(nextSnapshots, nextOrder.length, unfold?.cp.pos ?? this.#archive.length)
+      const unfolding = new Set(unfold?.moved.map(outcome => outcome.opId) ?? [])
+      const committedCommands = [
+        ...[...this.#frontierOpIds].filter(id => !unfolding.has(id)),
+        ...nextOrder.map(entry => metaOf(entry).opIdHex),
+      ]
+      // A partial replay or a rewind can change the executed prefix. Prepare its exact
+      // descriptor before durability or publication; ordinary appends need no second hash.
+      const committedInterpretation = commands.length === committedCommands.length &&
+        commands.every((id, index) => id === committedCommands[index])
+        ? nextInterpretation : this.#describeInterpretation(facts, committedCommands, this.#executingContext)
       await this.cas.flushBatch(batch, {
         ...(this.#liveOwner === null ? {} : { retention: {
           owner: this.#liveOwner,
@@ -3050,6 +3211,10 @@ export class TopicKernel {
       this.#liveExecution = work.liveExecution
       this.#historyDigests = work.historyDigests
       this.#stateRoot = work.stateRoot
+      this.#interpretation = committedInterpretation
+      this.#interpretationContext = this.#executingContext
+      this.#interpretationContextId = contextId
+      this.#lastInputIds = facts
       this.#order = nextOrder
       this.#outcomes = nextOutcomes
       this.#logsDirty = false
@@ -3173,9 +3338,10 @@ export class TopicKernel {
       mutatedPart = part
       execMark = part.mark()
       const order = { generation: this.genesis.branch?.origins.length ?? 0, opId: opIdHex, author: authorHex, authorTimestampMs: core.authorTimestampMs.toString() }
+      const ownHandle = coreExecutionHandle(core)
       const receipt: ExecutionReceipt = {
         outcome: step.outcome.outcome, code: step.outcome.rejectionCode, stamp: order,
-        topics: [...delta.topics].sort(), logId: bytesToHex(core.logId), operationId: core.operationId,
+        topics: [...delta.topics].sort(), logId: bytesToHex(core.logId), operationId: core.operationId, requestKey: ownHandle,
       }
       const ownOpEffect = delta.opEffects.get(opIdHex)
       part.setOp(opIdHex, { receipt, ...(ownOpEffect === undefined ? {} : { effect: ownOpEffect }) })
@@ -3184,19 +3350,18 @@ export class TopicKernel {
         const prior = part.opEntrySync(id)
         part.setOp(id, { ...(prior?.receipt === undefined ? {} : { receipt: prior.receipt }), effect })
       }
-      const ownHandle = coreExecutionHandle(core)
       if (delta.consumeHandle) {
         const prior = part.handleEntrySync(ownHandle)
         const effect = delta.handleEffects.get(ownHandle) ?? prior?.effect
-        part.setHandle(ownHandle, { opId: opIdHex, ...(effect === undefined ? {} : { effect }) })
+        part.setHandle(ownHandle, { opId: opIdHex, payload: coreExecutionIntent(core), ...(effect === undefined ? {} : { effect }) })
       }
       for (const [handle, effect] of delta.handleEffects) {
         if (delta.consumeHandle && handle === ownHandle) continue
         const prior = part.handleEntrySync(handle)
-        part.setHandle(handle, { ...(prior?.opId === undefined ? {} : { opId: prior.opId }), effect })
+        part.setHandle(handle, prior?.opId === undefined ? { effect } : { ...prior, effect })
       }
       for (const topic of delta.revisions) part.setTopicHead(topic, opIdHex)
-      if (step.outcome.outcome === 'accepted') {
+      if (step.outcome.outcome === 'accepted' && step.outcome.retryOf === undefined) {
         part.setAuthorHead(authorHex, order)
         if (this.genesis.privateLog && core.visibility === 'encrypted') {
           const epochKey = executionEpochKey(bytesToHex(core.logId), partition, core.encryptionContext!.epoch)
@@ -3284,50 +3449,21 @@ export class TopicKernel {
       }
     }
 
-    if (core.updates.some(update => update.topic === AUTHORITY_TOPIC)) {
-      const result = this.#nativeAuthority?.outcomes.get(opIdHex)
-      if (!result?.accepted) return reject(result?.code ?? 'authority:invalid')
-      delta.opEffects.set(opIdHex, {kind: 'operation', topics: [AUTHORITY_TOPIC]})
-      delta.revisions = [AUTHORITY_TOPIC]
-      delta.topics.add(AUTHORITY_TOPIC)
-      work.outcomes.add(opIdHex, {outcome: 'accepted', visibility: 'public', group: null})
-      advance('accepted', null, [])
-      return {kind: 'done', outcome: {opId: opIdHex, logId: this.logIdHex, author: authorHex, operationId: core.operationId,
-        authorTimestampMs: core.authorTimestampMs, visibility: 'public', outcome: 'accepted', rejectionCode: null, events: []}}
-    }
-
-    // Native outboxes are a separate protocol lane. Ordinary app admission,
-    // retry handles, quarantine, imported effects and mutable reducer bindings
-    // cannot change the acceptance predicate checked by foreign recipients.
-    if (core.updates.some(update => update.topic === OUTBOX_TOPIC)) {
-      let native: ReturnType<typeof validateOutboxOperation>
-      try { native = validateOutboxOperation(this.genesis, core) } catch { return reject('outbox:invalid') }
-      const { policy, batch } = native
-      const authority = outboxAuthority(policy, this.logIdHex)
-      let observed: {status?: unknown; result?: {present?: unknown; value?: unknown}} | undefined
-      if (policy.authority === 'self') {
-        observed = {status:'verified',result:{present:true,value:queryAuthority(work.topics[AUTHORITY_TOPIC] as unknown as AuthorityView,this.logIdHex,{kind:'grant',generation:batch.generation})}}
-      } else {
-        const observationKey = observationContextKey(authority, outboxGrantProjection(policy, batch))
-        const value = this.observationContext?.values[observationKey]
-        this.#onObservationRead?.(observationKey, value ?? {status:'pending',required:[],result:null})
-        observed = value as typeof observed
-      }
-      if (observed?.status !== 'verified' || observed.result?.present !== true ||
-          !outboxGrantMatches(observed.result.value, this.logIdHex, authorHex, batch, authority)) return reject('outbox:authority_unavailable')
-      delta.opEffects.set(opIdHex, { kind: 'operation', topics: [OUTBOX_TOPIC] })
-      work.outcomes.add(opIdHex, { outcome: 'accepted', visibility: 'public', group: null })
-      advance('accepted', null, [])
-      return { kind: 'done', outcome: { opId: opIdHex, logId: this.logIdHex, author: authorHex,
-        operationId: core.operationId, authorTimestampMs: core.authorTimestampMs, visibility: 'public',
-        outcome: 'accepted', rejectionCode: null, events: [] } }
-    }
-
-    // Scoped idempotency (signed log, visibility, author, operationId). Every outcome other than this duplicate
+    // Scoped idempotency (signed log, application owner, privacy scope, author, command ID). Every outcome other than this duplicate
     // rejection consumes the key, so the consumed set is a pure function of the ordered history.
     const sourceLogId = bytesToHex(core.logId)
     const stateView = this.#executionViewOf(work.liveExecution, work.executionState, partition)
-    if (executionHandleEntry(this.cas, stateView, coreExecutionHandle(core))?.opId !== undefined) return reject('operation_conflict')
+    const previousRequest = executionHandleEntry(this.cas, stateView, coreExecutionHandle(core))
+    if (previousRequest?.opId !== undefined) {
+      if (classifyRequestAttempt(previousRequest, coreExecutionIntent(core)) === 'conflict') return reject('operation_conflict')
+      const previous = executionReceipt(this.cas, stateView, previousRequest.opId)
+      if (previous === null) throw new Error('EXECUTION_REQUEST_RECEIPT_MISSING')
+      work.outcomes.add(opIdHex, { outcome: previous.outcome, visibility: core.visibility, group })
+      advance(previous.outcome, previous.code, [])
+      return { kind: 'done', outcome: { opId: opIdHex, logId: sourceLogId, author: authorHex,
+        operationId: core.operationId, authorTimestampMs: core.authorTimestampMs, visibility: core.visibility,
+        outcome: previous.outcome, rejectionCode: previous.code, retryOf: previousRequest.opId, events: [] } }
+    }
     delta.consumeHandle = true
 
     // Quarantined by an administrator (an earlier `$reducers` or `chronolog.reducers.<group>` op): never evaluated.
@@ -3373,6 +3509,11 @@ export class TopicKernel {
     const view = this.#opView(work, core.visibility, group)
     const op: OpContext = {
       core,
+      authoredRequest: Object.freeze({
+        identity: Object.freeze(operationRequestIdentity(core)),
+        key: coreExecutionHandle(core),
+        intent: coreExecutionIntent(core),
+      }),
       opIdHex,
       authorHex,
       view,
@@ -3391,12 +3532,16 @@ export class TopicKernel {
           const evaluated = await this.#evaluate(work, op, failure)
           if (evaluated.kind === 'commit') {
             this.#commitTopics(work, evaluated)
-            // A rejected operation can still commit its primary onConflict update. Its revision
-            // and effect footprint describe that committed state, not the unexecuted updates.
+            // Recording a business conflict is a successful alternative command outcome.
+            // Application rejection never commits attempted state or new effect intentions.
             delta.revisions = [...evaluated.hashes.keys()]
             delta.topics = new Set(delta.revisions)
             this.#mergeEffects(delta, this.#effectUpdates(core, opIdHex, delta.revisions))
-            return reject(failure.code, failure.detail, { conflictRecorded: true, events: evaluated.events })
+            work.outcomes.add(opIdHex, { outcome: 'accepted', visibility: core.visibility, group })
+            advance('accepted', null, evaluated.events)
+            return { kind: 'done', outcome: { opId: opIdHex, logId: sourceLogId, author: authorHex,
+              operationId: core.operationId, authorTimestampMs: core.authorTimestampMs, visibility: core.visibility,
+              outcome: 'accepted', rejectionCode: null, conflictRecorded: true, events: evaluated.events } }
           }
         }
         return reject(failure.code, failure.detail)
@@ -3547,7 +3692,7 @@ export class TopicKernel {
     for (const [name, hash] of work.topicHashes) if (isControlTopic(name)) controlHashes.push(`${name}=${hash}`)
     controlHashes.sort()
     const sqliteKey = op.core.updates.some(u => u.topic === '$reducers') || controlMayUseSqlite(work.topics.$reducers) ? this.sandbox.sqliteBuiltinId ?? '' : ''
-    const key = [this.logIdHex, op.opIdHex, this.#basePublicExecutionRef, work.historyDigests.get(PUBLIC_PARTITION) ?? ZERO_HASH, sqliteKey, this.#policyContextDigest, ...controlHashes].join('\0')
+    const key = [this.logIdHex, op.opIdHex, this.#basePublicExecutionRef, work.historyDigests.get(PUBLIC_PARTITION) ?? ZERO_HASH, sqliteKey, this.#policyContextDigest, interpretationCommitment('context', this.#executingContext), ...controlHashes].join('\0')
     const hit = store.get(key)
     if (hit !== undefined) {
       perfCount('kernel.publicEvaluation.shared')
@@ -3620,8 +3765,8 @@ export class TopicKernel {
       readonly topics: Readonly<Record<string, JsonValue>>
       readonly casPartition: CasPartition
       readonly readOnly: boolean
-      readonly controlTx?: boolean
       readonly conflict?: AssumptionFailure
+      readonly updateIndex?: number
     },
   ): Promise<ReducerInvocationResult> {
     const core = op.core
@@ -3638,6 +3783,8 @@ export class TopicKernel {
     const attestation = core.attestation === undefined ? {} : { attestation: core.attestation }
     try {
       return await this.sandbox.invoke({
+      interpretationContext: this.#executingContext,
+      effectIdentity: invocationEffectIdentity(core, op.source?.core),
       observationValues: this.observationContext?.values,
       keyExposureValues: this.#keyExposureValues,
       logId: this.logIdHex,
@@ -3650,20 +3797,22 @@ export class TopicKernel {
       method: call.method,
       state: call.state,
       payload: call.payload,
-      tx: call.controlTx === true
-        ? {
-            opId: op.opIdHex,
-            logId: bytesToHex(core.logId),
-            ...provenance,
-            ...history,
-            ...attestation,
-            author: op.authorHex,
-            authorTimestampMs: Number(core.authorTimestampMs),
-            operationId: core.operationId,
-            visibility: core.visibility,
-            updates: core.updates,
-          }
-        : { opId: op.opIdHex, logId: bytesToHex(core.logId), ...provenance, ...history, ...attestation, author: op.authorHex, authorTimestampMs: Number(core.authorTimestampMs), operationId: core.operationId },
+      tx: {
+        opId: op.opIdHex,
+        logId: bytesToHex(core.logId),
+        request: op.authoredRequest.identity,
+        requestKey: op.authoredRequest.key,
+        intent: op.authoredRequest.intent,
+        ...provenance,
+        ...history,
+        ...attestation,
+        author: op.authorHex,
+        authorTimestampMs: Number(core.authorTimestampMs),
+        operationId: core.operationId,
+        visibility: core.visibility,
+        updates: core.updates,
+        ...(call.updateIndex === undefined ? {} : { updateIndex: call.updateIndex }),
+      },
       ...(op.capabilityView === undefined ? {} : { capabilityView: op.capabilityView }),
       ...(call.conflict === undefined ? {} : { conflict: call.conflict }),
       executionState: op.view.executionState,
@@ -3783,8 +3932,6 @@ export class TopicKernel {
   /** Global gates can be checked against a fixed pre-state before an atomic history evolves. */
   async #authorize(work: KernelMutableState, op: OpContext): Promise<Extract<EvaluateResult, { kind: 'rejected' }> | null> {
     const core = op.core
-    // Nested histories/imports and onConflict cannot enter the native lane.
-    if (core.updates.some(update => update.topic === OUTBOX_TOPIC || update.topic === AUTHORITY_TOPIC)) return { kind: 'rejected', code: 'native:isolated_operation_required' }
     let config: ReducersConfig
     try { config = reducersConfigOf(work.topics.$reducers) } catch (error) {
       return { kind: 'rejected', code: 'reducers_config_invalid', detail: error instanceof Error ? error.message : String(error) }
@@ -3805,7 +3952,7 @@ export class TopicKernel {
           topic: '$admission', method: 'authorizeLogTarget',
           state: Object.hasOwn(work.topics, '$admission') ? work.topics.$admission! : null,
           payload: null, topics: this.genesis.privateLog ? filterPublicTopics(work.topics) : work.topics, casPartition: 'public',
-          readOnly: true, controlTx: true,
+          readOnly: true,
         })
         const missing = !target.ok && target.code === 'vm:missing_method:authorizeLogTarget'
         this.#admissionHasLogTarget.set(targetKey, !missing)
@@ -3831,7 +3978,6 @@ export class TopicKernel {
         topics: this.genesis.privateLog ? filterPublicTopics(work.topics) : work.topics,
         casPartition: 'public',
         readOnly: true,
-        controlTx: true,
       })
       const denied = decisionDenial(authRes, 'authorize', 'admission_denied')
       if (denied !== null) return denied
@@ -4263,7 +4409,7 @@ export class TopicKernel {
     const opGroup = this.genesis.privateLog && core.visibility === 'encrypted'
       ? (core.encryptionContext?.group ?? DEFAULT_GROUP)
       : null
-    for (const update of updates) {
+    for (const [updateIndex, update] of updates.entries()) {
       let stepConfig: ReducersConfig
       try {
         stepConfig = effectiveReducersConfigOf(workingTopics, opGroup, this.genesis.privateLog)
@@ -4280,6 +4426,7 @@ export class TopicKernel {
       const res = await this.#invokeFor(op, stepConfig, binding, {
         topic: update.topic,
         method: conflict === null ? 'reduce' : 'onConflict',
+        updateIndex,
         state: Object.hasOwn(workingTopics, update.topic) ? workingTopics[update.topic]! : null,
         payload: await this.#withVerdict(update.input, stepConfig),
         topics: op.view.filter(workingTopics),
@@ -4347,11 +4494,17 @@ export class TopicKernel {
         if (specDenial !== null) return specDenial
       }
       if (Array.isArray(outRec.events)) {
-        for (const rawEv of outRec.events as readonly JsonValue[]) {
+        for (const [localOrdinal, rawEv] of (outRec.events as readonly JsonValue[]).entries()) {
           if (rawEv === null || typeof rawEv !== 'object' || Array.isArray(rawEv)) continue
           const ev = rawEv as Readonly<Record<string, JsonValue>>
           if (typeof ev.topic !== 'string') continue
+          let id: string
+          try {
+            id = invocationEffectId(invocationEffectIdentity(core, op.source?.core), ev.slot === undefined ? `update/${updateIndex}/event/${localOrdinal}` : ev.slot, ev.generation === undefined ? 0 : ev.generation)
+          } catch { return { kind: 'rejected', code: 'effect:identity_invalid' } }
+          if (events.some(event => event.id === id)) return { kind: 'rejected', code: 'effect:duplicate_slot' }
           events.push({
+            id,
             opId: op.opIdHex,
             eventOrdinal: events.length,
             topic: ev.topic,
@@ -4392,8 +4545,7 @@ export class TopicKernel {
           topics: visibleAfter,
           casPartition: op.casPartition,
           readOnly: true,
-          controlTx: true,
-        })
+          })
         const missing = !vRes.ok && vRes.code === 'vm:missing_method:verify'
         this.#admissionHasVerify.set(verifyKey, !missing)
         const denied = decisionDenial(vRes, 'verify', 'verify:rejected')
@@ -4472,7 +4624,6 @@ export class TopicKernel {
   async #queryNow(topic: string, input: JsonValue, captured: { readonly state: KernelReadState; readonly outcomes: readonly KernelOperationOutcome[]; readonly eventsFrom: number }, topicsOverride?: Readonly<Record<string, JsonValue>>, executionOverride?: ExecutionState, options: {readonly consensus?:boolean} = {}): Promise<JsonValue> {
     const sourceTopics = topicsOverride ?? captured.state.topics
     const normalizedInput = normalizeJsonValue(input)
-    if (topic === AUTHORITY_TOPIC && this.genesis.initialTopics[AUTHORITY_TOPIC] !== undefined) return structuredClone(queryAuthority(sourceTopics[AUTHORITY_TOPIC] as unknown as AuthorityView, this.logIdHex, normalizedInput))
     let cacheKey: string | null = null
     if (topicsOverride === undefined) {
       cacheKey = `${topic}\0${this.#queryScope(topic, captured.state)}\0${bytesToHex(encodeCanonicalJsonCbor(normalizedInput))}`
@@ -4510,6 +4661,7 @@ export class TopicKernel {
         rejectionCode: o.rejectionCode,
       }))
     const res = await this.sandbox.invoke({
+      interpretationContext: captured.state.interpretationContext,
       observationValues: this.observationContext?.values,
       keyExposureValues: this.#keyExposureValues,
       logId: this.logIdHex,
@@ -4536,7 +4688,7 @@ export class TopicKernel {
     })
     if (!res.ok) {
       if (res.code === 'vm:missing_method:query') return structuredClone(state)
-      throw new Error(`KERNEL_QUERY_FAILED:${res.code}:${res.detail ?? ''}`)
+      throw new KernelQueryError(res.code, res.detail)
     }
     if (cacheKey !== null && this.#topics === sourceTopics) {
       this.#queryCache.set(cacheKey, res.value)
@@ -4565,6 +4717,43 @@ export class TopicKernel {
     return this.#exclusive(() => this.#materializeAtNow(target))
   }
 
+  async #historicalCandidate(
+    target: { readonly opId: string } | { readonly atTimestampMs: bigint },
+    isolated = true,
+  ): Promise<{ readonly kernel: TopicKernel; readonly targetOpId: string | null }> {
+    if (this.#logsDirty) throw new Error('KERNEL_REPLAY_IN_PROGRESS')
+    if ('opId' in target ? this.#frontierOpIds.has(target.opId) :
+        this.#frontierOrderLength > 0 && target.atTimestampMs < this.#frontierMaxTimestampMs) {
+      throw new Error('TIME_TRAVEL_BEFORE_FRONTIER')
+    }
+    const inputs: KernelOperationInput[] = []
+    for (const id of this.#lastInputIds) {
+      const input = this.#knownInputs.get(id)
+      if (input === undefined) throw new Error('TIME_TRAVEL_BEFORE_FRONTIER')
+      inputs.push(input)
+    }
+    // As-of names a fact cut through a signed authored-order boundary. The pinned program
+    // derives that cut afresh; a prefix of today's selected sequence is not an older revision.
+    inputs.sort(compareInputOrder)
+    const boundary = 'opId' in target ? inputs.find(input => bytesToHex(input.opId) === target.opId) : null
+    if ('opId' in target && boundary === undefined) throw new Error(`TIME_TRAVEL_OP_NOT_FOUND:${target.opId}`)
+    const cut = inputs.filter(input => 'atTimestampMs' in target
+      ? operationOrderOf(input).authorTimestampMs <= target.atTimestampMs
+      : compareInputOrder(input, boundary!) <= 0)
+    const { onKernelTrace: _trace, publicEvaluations: _memo, ...options } = this.#creationOptions
+    const candidate = new TopicKernel({ ...options, cas: isolated ? this.cas.createOverlay() : this.cas, fold: false })
+    try {
+      const result = await candidate.materialize(cut)
+      if (result.stuck !== undefined) throw new KernelStuckError(result.stuck.opId, result.stuck.topic, result.stuck.method, result.stuck.authorTimestampMs)
+      if (result.pendingDependencies.length) {
+        const dependency = result.pendingDependencies[0]!
+        const [kind, hash] = dependency.split('/')
+        throw new MissingDependencyError(hash ?? dependency, kind === 'op' || kind === 'module' || kind === 'sqlite' ? kind : 'cas')
+      }
+      return { kernel: candidate, targetOpId: cut.length === 0 ? null : bytesToHex(cut.at(-1)!.opId) }
+    } catch (error) { candidate.dispose(); throw error }
+  }
+
   async #materializeAtNow(
     target: { readonly opId: string } | { readonly atTimestampMs: bigint },
   ): Promise<{
@@ -4574,88 +4763,15 @@ export class TopicKernel {
     readonly orderLength: number
     readonly targetOpId: string | null
   }> {
-    let targetLen = 0
-    // Folded state has no rewind base: the caller replays every op on an unfolded kernel.
-    if ('opId' in target ? this.#frontierOpIds.has(target.opId) : this.#frontierOrderLength > 0 && target.atTimestampMs < this.#frontierMaxTimestampMs) {
-      throw new Error('TIME_TRAVEL_BEFORE_FRONTIER')
-    }
-    if ('opId' in target) {
-      const idx = this.#order.findIndex(item => bytesToHex(item.opId) === target.opId)
-      if (idx < 0) throw new Error(`TIME_TRAVEL_OP_NOT_FOUND:${target.opId}`)
-      targetLen = idx + 1
-    } else {
-      for (let i = 0; i < this.#order.length; i++) {
-        if (operationOrderOf(this.#order[i]!).authorTimestampMs <= target.atTimestampMs) {
-          targetLen = i + 1
-        } else {
-          break
-        }
-      }
-    }
-
-    let snapIndex = 0
-    for (const idx of this.#snapshots.keys()) {
-      if (idx <= targetLen && idx > snapIndex) snapIndex = idx
-    }
-    const snap = this.#snapshots.get(snapIndex)
-    if (snap === undefined) throw new Error('TIME_TRAVEL_BEFORE_FRONTIER')
-    if (this.#logsDirty) throw new Error('KERNEL_REPLAY_IN_PROGRESS')
-    const work: KernelMutableState = {
-      topics: { ...snap.topics },
-      topicHashes: new Map(snap.topicHashes),
-      executionState: { ...snap.executionState },
-      liveExecution: new Map(),
-      outcomes: this.#outcomeLog.clone(this.#archive.length + snapIndex),
-      historyDigests: new Map(snap.historyDigests),
-      stateRoot: snap.stateRoot,
-    }
-
-    const batch = this.cas.beginBatch()
+    // Persist immutable content so returned execution roots remain usable by the caller.
+    const { kernel, targetOpId } = await this.#historicalCandidate(target, false)
     try {
-      for (let i = snapIndex; i < targetLen; i++) {
-        const entry = this.#order[i]!
-        const opIdHex = bytesToHex(entry.opId)
-        const authorHex = bytesToHex(operationOrderOf(entry).author)
-        let step = await this.#applyOne(work, entry, opIdHex, authorHex)
-        const faulted = new Set<string>()
-        while (step.kind === 'missing' && step.dependency.startsWith('cas/')) {
-          if (faulted.has(step.dependency)) break
-          faulted.add(step.dependency)
-          const partition = !this.genesis.privateLog || operationOrderOf(entry).visibility === 'public' ? 'public' : 'any'
-          if (!await this.cas.ensureLoaded(step.dependency.slice(4), partition)) break
-          step = await this.#applyOne(work, entry, opIdHex, authorHex)
-        }
-        if (step.kind === 'stuck') throw new KernelStuckError(step.stuck.opId, step.stuck.topic, step.stuck.method, step.stuck.authorTimestampMs)
-        if (step.kind === 'missing') {
-          throw new MissingDependencyError(step.dependency.split('/')[1] ?? step.dependency, 'cas')
-        }
-      }
-      await this.#syncExecutionState(work)
-      // Keep ephemeral replay writes out of persisted CAS (rollbackBatch discards uncommitted staging)
-      this.cas.rollbackBatch(batch)
-    } catch (err) {
-      this.cas.rollbackBatch(batch)
-      throw err
-    }
-
-    const revision: KernelRevision = {
-      stateRoot: work.stateRoot,
-      historyDigest: combineHistoryDigests(work.historyDigests),
-      digest: computeRevisionDigest(combineHistoryDigests(work.historyDigests), work.stateRoot, 'local', this.#policyContextDigest),
-      view: 'local',
-      orderLength: targetLen,
-      eventsFrom: this.#frontierOrderLength - this.#archive.length,
-    }
-    return {
-      revision,
-      topics: structuredClone(work.topics),
-      executionState: { ...work.executionState },
-      orderLength: targetLen,
-      targetOpId: targetLen > 0 ? bytesToHex(this.#order[targetLen - 1]!.opId) : null,
-    }
+      return { revision: kernel.revision(), topics: structuredClone(kernel.#topics),
+        executionState: kernel.executionState, orderLength: kernel.revision().orderLength, targetOpId }
+    } finally { kernel.dispose() }
   }
 
-  /** Execute a read-only query against a historical revision (by opId or timestamp). */
+  /** Execute a query inside the exact historical interpretation, including its derived context. */
   async queryAt(
     topic: string,
     input: JsonValue,
@@ -4665,9 +4781,11 @@ export class TopicKernel {
     readonly targetOpId: string | null
     readonly value: JsonValue
   }> {
-    const snap = await this.materializeAt(target)
-    const value = await this.query(topic, input, snap.topics, snap.executionState)
-    return { revision: snap.revision, targetOpId: snap.targetOpId, value }
+    return this.#exclusive(async () => {
+      const { kernel, targetOpId } = await this.#historicalCandidate(target)
+      try { return { revision: kernel.revision(), targetOpId, value: await kernel.query(topic, input) } }
+      finally { kernel.dispose() }
+    })
   }
 
   /** All currently bound topics across public `$reducers` and decrypted `chronolog.reducers.*` partitions. */
@@ -4733,8 +4851,9 @@ export class TopicKernel {
       const publicOnly = this.genesis.privateLog && isControlTopic(topic)
       const casPartition: CasPartition = !this.genesis.privateLog || publicOnly ? 'public' : 'private'
       const res = await this.sandbox.invoke({
-      observationValues: this.observationContext?.values,
-      keyExposureValues: this.#keyExposureValues,
+        interpretationContext: captured.interpretationContext,
+        observationValues: this.observationContext?.values,
+        keyExposureValues: this.#keyExposureValues,
         logId: this.logIdHex,
         imports: reducersConfig.imports,
         builtins: reducersConfig.runtime.builtins,
@@ -4765,8 +4884,9 @@ export class TopicKernel {
   }
 
   #captureReadState(): KernelReadState {
+    if (this.#interpretationFailure !== null) throw this.#interpretationFailure
     return { topics: this.#topics, topicHashes: this.#topicHashes, executionState: this.#executionState,
-      liveExecution: this.#liveExecution, stateRoot: this.#stateRoot }
+      liveExecution: this.#liveExecution, stateRoot: this.#stateRoot, interpretationContext: this.#interpretationContext, interpretationContextId: this.#interpretationContextId }
   }
 
   /**
@@ -4777,9 +4897,9 @@ export class TopicKernel {
     if (this.genesis.privateLog && isControlTopic(topic)) {
       let scope = ''
       for (const [name, hash] of captured.topicHashes) if (isControlTopic(name)) scope += `${name}=${hash};`
-      return `${scope}execution:${captured.executionState[PUBLIC_PARTITION] ?? ''}`
+      return `${scope}execution:${captured.executionState[PUBLIC_PARTITION] ?? ''}:context:${captured.interpretationContextId}`
     }
-    return captured.stateRoot
+    return `${captured.stateRoot}:context:${captured.interpretationContextId}`
   }
 
   /**
@@ -4791,6 +4911,7 @@ export class TopicKernel {
     readonly outcome: 'accepted' | 'rejected'
     readonly rejectionCode: string | null
     readonly rejectionDetail?: string
+    readonly conflictRecorded?: true
     readonly events: readonly EmittedKernelEvent[]
     readonly changedTopics: readonly string[]
     readonly stateRoot: string
@@ -4803,54 +4924,45 @@ export class TopicKernel {
     readonly outcome: 'accepted' | 'rejected'
     readonly rejectionCode: string | null
     readonly rejectionDetail?: string
+    readonly conflictRecorded?: true
     readonly events: readonly EmittedKernelEvent[]
     readonly changedTopics: readonly string[]
     readonly stateRoot: string
   }> {
     if (this.#logsDirty) throw new Error('KERNEL_REPLAY_IN_PROGRESS')
-    const clonedLive = new Map<string, LiveExecutionPartition>()
-    for (const [id, part] of this.#liveExecution) clonedLive.set(id, part.clone())
-    const work: KernelMutableState = {
-      topics: { ...this.#topics },
-      topicHashes: new Map(this.#topicHashes),
-      executionState: { ...this.#executionState },
-      liveExecution: clonedLive,
-      outcomes: this.#outcomeLog.clone(this.#archive.length + this.#outcomes.length),
-      historyDigests: new Map(this.#historyDigests),
-      stateRoot: this.#stateRoot,
-    }
-    const opIdHex = bytesToHex(entry.opId)
-    const authorHex = bytesToHex(entry.core.author)
-    const batch = this.cas.beginBatch()
+    const { onKernelTrace: _trace, publicEvaluations: _memo, ...options } = this.#creationOptions
+    const candidate = new TopicKernel({ ...options, cas: this.cas.createOverlay(), fold: false })
     try {
-      let step = await this.#applyOne(work, entry, opIdHex, authorHex)
-      while (step.kind === 'missing' && step.dependency.startsWith('cas/')) {
-        const partition = !this.genesis.privateLog || operationOrderOf(entry).visibility === 'public' ? 'public' : 'any'
-        if (!await this.cas.ensureLoaded(step.dependency.slice(4), partition)) break
-        step = await this.#applyOne(work, entry, opIdHex, authorHex)
+      const inputs: KernelOperationInput[] = []
+      let complete = true
+      for (const id of this.#lastInputIds) {
+        const input = this.#knownInputs.get(id)
+        if (input === undefined) { complete = false; break }
+        inputs.push(input)
       }
-      if (step.kind === 'stuck') throw new KernelStuckError(step.stuck.opId, step.stuck.topic, step.stuck.method, step.stuck.authorTimestampMs)
-      if (step.kind === 'missing') {
-        throw new MissingDependencyError(step.dependency.split('/')[1] ?? step.dependency, 'cas')
+      if (!complete) {
+        if (!usesChronologicalInterpretation(this.genesis)) throw new Error('INTERPRETATION_COMPLETE_INPUTS_REQUIRED')
+        if (!await candidate.restoreVerifiedFrontier(this.exportVerifiedFrontier())) throw new Error('SIMULATION_BASE_UNAVAILABLE')
+        inputs.length = 0
       }
-      await this.#syncExecutionState(work)
-      const changedTopics: string[] = []
-      for (const [name, hash] of work.topicHashes) {
-        if (this.#topicHashes.get(name) !== hash) changedTopics.push(name)
+      inputs.push(entry)
+      const result = await candidate.materialize(inputs)
+      if (result.pendingDependencies.length > 0) {
+        const dependency = result.pendingDependencies[0]!
+        throw new MissingDependencyError(dependency.slice(dependency.indexOf('/') + 1), 'cas')
       }
-      changedTopics.sort()
+      const outcome = result.outcomes.find(item => item.opId === bytesToHex(entry.opId))
+      if (outcome === undefined) throw new Error('SIMULATION_COMMAND_UNSELECTED')
+      const changedTopics = [...new Set([...this.#topicHashes.keys(), ...candidate.#topicHashes.keys()])]
+        .filter(name => this.#topicHashes.get(name) !== candidate.#topicHashes.get(name)).sort()
       return {
-        ok: step.outcome.outcome === 'accepted',
-        outcome: step.outcome.outcome,
-        rejectionCode: step.outcome.rejectionCode,
-        ...(step.outcome.rejectionDetail === undefined ? {} : { rejectionDetail: step.outcome.rejectionDetail }),
-        events: step.outcome.events,
-        changedTopics,
-        stateRoot: work.stateRoot,
+        ok: outcome.outcome === 'accepted', outcome: outcome.outcome,
+        rejectionCode: outcome.rejectionCode,
+        ...(outcome.rejectionDetail === undefined ? {} : { rejectionDetail: outcome.rejectionDetail }),
+        ...(outcome.conflictRecorded === true ? { conflictRecorded: true as const } : {}),
+        events: outcome.events, changedTopics, stateRoot: candidate.#stateRoot,
       }
-    } finally {
-      this.cas.rollbackBatch(batch)
-    }
+    } finally { candidate.dispose() }
   }
 
   /**
@@ -4913,6 +5025,7 @@ export class TopicKernel {
       }
       const payload = toJsonSafe(resolvedCoverage === undefined ? input : { ...input, resolvedCoverage })
       const res = await this.sandbox.invoke({
+      interpretationContext: this.#executingContext,
       observationValues: this.observationContext?.values,
       keyExposureValues: this.#keyExposureValues,
         logId: this.logIdHex,

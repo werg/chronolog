@@ -1,4 +1,3 @@
-import { nativeOperationIds, type LogGenesis } from '@chronolog/protocol'
 import { bytesToHex } from '@chronolog/canonical'
 import {
   evaluateAdmission,
@@ -28,14 +27,6 @@ export function admissionOpRef(input: KernelOperationInput): AdmissionOpRef {
     opRefs.set(input, ref)
   }
   return ref
-}
-
-/** Load only authenticated public bodies before native-lane classification. */
-export async function loadedNativeOperationIds(genesis: LogGenesis, inputs: readonly KernelOperationInput[]): Promise<ReadonlySet<string>> {
-  if (genesis.initialTopics.$outbox === undefined && genesis.initialTopics.$authority === undefined) return new Set()
-  const publicInputs = inputs.filter(input => admissionOpRef(input).visibility === 'public')
-  for (const input of publicInputs) await input.load?.()
-  return nativeOperationIds(genesis, publicInputs)
 }
 
 export interface MaterializeControlOptions {
@@ -81,13 +72,12 @@ export interface ControlPlaneResult {
  */
 export async function materializeControl(options: MaterializeControlOptions): Promise<ControlPlaneResult> {
   let probeOps = options.publicOps
-  const nativeIds = await loadedNativeOperationIds(options.probe.genesis, options.publicOps)
   if (options.pinnedFrontier !== null && options.probe.frontierOrderLength > 0) {
     const pf = options.pinnedFrontier
     const included = new Set(pf.includedOpIds)
     probeOps = options.publicOps.filter(op => {
       const ref = admissionOpRef(op)
-      return nativeIds.has(ref.opId) || !(ref.authorTimestampMs <= pf.closedThroughMs && !included.has(ref.opId))
+      return !(ref.authorTimestampMs <= pf.closedThroughMs && !included.has(ref.opId))
     })
   }
   const park = options.parkBeforeFrontier === true ? { parkBeforeFrontier: true } : {}
@@ -95,7 +85,6 @@ export async function materializeControl(options: MaterializeControlOptions): Pr
   const publicRefs = options.publicOps.map(admissionOpRef)
   const admission = await evaluateAdmission({
     logId: options.logId,
-    unfilteredOpIds: nativeIds,
     ops: options.admissionOps ?? publicRefs,
     policyOps: publicRefs,
     evidence: options.evidence,

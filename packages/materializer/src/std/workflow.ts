@@ -1,4 +1,5 @@
 export const STD_WORKFLOW_SOURCE = `
+import { componentProgram } from 'chronolog/reducer';
 function hasCap(ctx, cap, author) {
   return ctx.can(cap, author);
 }
@@ -27,7 +28,7 @@ function normalizeWorkflow(state, config) {
  * Supports role guards, separation of duties (reviewer !== creator), M-of-N item sign-offs,
  * SLA expiry, and AI-agent proposal review queues.
  */
-export const stateMachine = {
+export const stateMachineComponent = {
   reduce(state, tx, ctx) {
     const cur = normalizeWorkflow(state, ctx.config);
     const input = tx.payload;
@@ -155,7 +156,7 @@ export const stateMachine = {
   query(state, input) {
     const cur = normalizeWorkflow(state, null);
     const q = input && typeof input === 'object' ? input : {};
-    const kind = q.query || q.kind || 'list';
+    const kind = q.query || 'list';
     if (kind === 'config') return cur.definition;
     if (kind === 'item' && typeof q.id === 'string') return cur.items[q.id] || null;
     const all = Object.values(cur.items);
@@ -165,12 +166,12 @@ export const stateMachine = {
   },
 
   describe() {
-    const anyPayload = { anyOf: [{ type: 'object', properties: {} }, { type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }] };
+    const anyPayload = true;
     return {
       commands: [
-        { name: 'configure', description: 'Configure states, transitions, role guards, and SLA rules.', input: { type: 'object', properties: { definition: { type: 'object', properties: {} } }, required: ['definition'] } },
-        { name: 'create', description: 'Create a workflow item or AI proposal.', input: { type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' }, payload: anyPayload } } },
-        { name: 'transition', description: 'Approve or execute a state transition.', input: { type: 'object', properties: { id: { type: 'string' }, transition: { type: 'string' }, note: { type: 'string' } }, required: ['id', 'transition'] } },
+        { name: 'configure', description: 'Configure states, transitions, role guards, and SLA rules.', input: { type: 'object', properties: { definition: { type: 'object', properties: {}, additionalProperties: true } }, required: ['definition'] } },
+        { name: 'create', description: 'Create a workflow item or AI proposal.', input: { type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' }, initialState: { type: 'string' }, payload: anyPayload } } },
+        { name: 'transition', description: 'Approve or execute a state transition.', input: { type: 'object', properties: { id: { type: 'string' }, transition: { type: 'string' }, note: { type: 'string' }, payload: anyPayload }, required: ['id', 'transition'] } },
         { name: 'expire', description: 'Transition an item past its SLA deadline.', input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
       ],
       queries: [
@@ -181,4 +182,6 @@ export const stateMachine = {
     };
   },
 };
+
+export const stateMachine = componentProgram(stateMachineComponent);
 `.trimStart()

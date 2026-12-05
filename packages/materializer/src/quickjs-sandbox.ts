@@ -1,4 +1,5 @@
-import { queryAuthority, type AuthorityView } from '@chronolog/protocol'
+import { invocationEffectId, type InvocationEffectIdentity } from './effect-identity.js'
+import { REDUCER_REJECTION_PRELUDE } from './reducer-rejection.js'
 import { verifyP256Sync } from '@chronolog/crypto/standards'
 import { isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
 import { normalizeObservationProjection } from './observations.js'
@@ -18,12 +19,16 @@ import { bytesToHex, decodeUtf8, hexToBytes, perfCount, sha256Sync, utf8 } from 
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { clearMLDSA65Memo, HOST_PASS_SATISFIES } from '@chronolog/protocol'
 import {
+  applicationEffectId,
+  commandRequestKey,
+  checkRuntimeManifestCompatibility,
   assertValidReducersConfig,
   canonicalEventPayload,
   DEFAULT_RUNTIME_MANIFEST,
   isControlTopic,
   normalizeJsonValue,
   type JsonValue,
+  type CommandRequestIdentity,
 } from '@chronolog/protocol'
 import {
   casRef,
@@ -54,8 +59,8 @@ import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './st
 import { ensureVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 import { executionAuthorHead, ExecutionMissingDependencyError, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
 import type { ReducerHost } from './reducer-host.js'
-import { MissingDependencyError, OperationalTimeoutError } from './sandbox-errors.js'
-export { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
+import { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
+export { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
 
 export const QUICKJS_RUNTIME_ID = DEFAULT_RUNTIME_MANIFEST.js
 export const CRYPTO_BUILTIN_ID = 'crypto@4'
@@ -290,6 +295,10 @@ export interface AssumptionFailureInfo {
 }
 
 export interface ReducerInvocationInput {
+  /** Exact immutable context produced by the interpretation program; never ambient host state. */
+  readonly interpretationContext?: JsonValue | undefined
+  /** Logical request identity for pure stable effect IDs; never a release authorization. */
+  readonly effectIdentity?: InvocationEffectIdentity | undefined
   readonly keyExposureValues?: Readonly<Record<string, JsonValue>> | undefined
   readonly observationValues?: Readonly<Record<string, JsonValue>> | undefined
   readonly imports: Readonly<Record<string, string>>
@@ -318,6 +327,10 @@ export interface ReducerInvocationInput {
   readonly payload: JsonValue
   readonly tx?: {
     readonly logId?: string
+    readonly request?: CommandRequestIdentity
+    readonly requestKey?: string
+    readonly intent?: string
+    readonly updateIndex?: number
     readonly importedFrom?: JsonValue
     readonly historyInclusion?: JsonValue
     readonly attestation?: { readonly payload: JsonValue; readonly signature: string }
@@ -380,13 +393,15 @@ export type ReducerInvocationResult =
 
 const CRYPTO_MODULE_SHIM = `
 const _h = globalThis.__chronologHost;
-const _sha256 = _h.sha256, _hmacSha256 = _h.hmacSha256, _verifyMLDSA65 = _h.verifyMLDSA65, _verifyP256 = _h.verifyP256, _canonicalJson = _h.canonicalJson, _Str = String;
-delete _h.sha256; delete _h.hmacSha256; delete _h.verifyMLDSA65; delete _h.verifyP256; delete _h.canonicalJson;
+const _sha256 = _h.sha256, _hmacSha256 = _h.hmacSha256, _verifyMLDSA65 = _h.verifyMLDSA65, _verifyP256 = _h.verifyP256, _canonicalJson = _h.canonicalJson, _applicationEffectId = _h.applicationEffectId, _commandRequestKey = _h.commandRequestKey, _Str = String;
+delete _h.sha256; delete _h.hmacSha256; delete _h.verifyMLDSA65; delete _h.verifyP256; delete _h.canonicalJson; delete _h.applicationEffectId; delete _h.commandRequestKey;
 export function sha256(input) { return input instanceof Uint8Array ? _sha256(Array.from(input), true) : _sha256(input); }
 export function hmacSha256(keyHex, message) { return _hmacSha256(keyHex, message); }
 export function verifyMLDSA65(pubKeyHex, message, sigHex) { return _verifyMLDSA65(pubKeyHex, message, sigHex); }
 export function verifyP256(pubKeyHex, message, sigHex, format) { return _verifyP256(pubKeyHex, message, sigHex, _Str(format)); }
 export function canonicalJson(value) { return _canonicalJson(value); }
+export function applicationEffectId(request, slot, generation = 0) { return _applicationEffectId(request, slot, generation); }
+export function commandRequestKey(request) { return _commandRequestKey(request); }
 `
 
 const CAS_MODULE_SHIM = `
@@ -482,17 +497,17 @@ const __deepFreeze = (val) => {
   }
   return val;
 };
-const __reject = (code, detail) => {
-  const err = new Error(detail !== undefined ? String(detail) : String(code || 'rejected'));
-  err.__chronologReject = true;
-  err.code = typeof code === 'string' && code.length > 0 ? code : 'rejected';
-  if (detail !== undefined && detail !== null) err.detail = String(detail);
-  throw err;
-};
+${REDUCER_REJECTION_PRELUDE}
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (keyExposures, observe, topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, config, logId) => _freeze({ logId, keyExposures, observe, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, config }),
+  (keyExposures, observe, topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, config, logId, views) => _freeze({ views, logId, keyExposures, observe, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, config,
+    effectId(slot, generation = 0) {
+      const result = effectId(slot, generation);
+      if (result.code) __reject(result.code);
+      return result.id;
+    }
+  }),
   __viewExport, __viewRoot, __viewBind];
 `
 
@@ -523,7 +538,7 @@ function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloa
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   return JSON.stringify([
     depth, input.local === true, input.closedImports === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
-    input.maxMemoryBytes, input.maxFuel, jsonDigest(input.state).hash, configJson(input.observationValues), configJson(input.keyExposureValues),
+    input.maxMemoryBytes, input.maxFuel, jsonDigest(input.state).hash, configJson(input.observationValues), configJson(input.keyExposureValues), configJson(input.interpretationContext),
   ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) + '\u0000' + payloadJson
 }
 
@@ -545,7 +560,7 @@ const MOUNT_HELPER_SOURCE = `(m, name) => m && typeof m === 'object' && m.mounts
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['keyExposures', 'observe', 'topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime'] as const
+const CTX_MEMBER_NAMES = ['keyExposures', 'observe', 'topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -590,7 +605,7 @@ function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinI
 }
 /** `globalThis.__chronologHost` methods installed when the corresponding builtin shim is loaded. */
 const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> = {
-  'chronolog:crypto': ['sha256', 'hmacSha256', 'verifyMLDSA65', 'verifyP256', 'canonicalJson'],
+  'chronolog:crypto': ['sha256', 'hmacSha256', 'verifyMLDSA65', 'verifyP256', 'canonicalJson', 'applicationEffectId', 'commandRequestKey'],
   'chronolog:cas': ['casPut', 'casGet'],
   'chronolog:wasm': ['wasmInvoke', 'wasmInvokeJson'],
   'chronolog:sqlite': ['sqlOpen', 'sqlExec', 'sqlQuery', 'sqlValidateExpr', 'sqlCommit', 'sqlClose'],
@@ -598,7 +613,9 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
 
 /** The `tx` argument as the reducer sees it (`payload` included), or null. */
 function txJson(input: ReducerInvocationInput): JsonValue {
-  return input.tx === undefined ? null : { ...input.tx, payload: input.payload }
+  if (input.tx === undefined) return null
+  const { request, ...tx } = input.tx
+  return { ...tx, payload: input.payload, ...(request === undefined ? {} : { request: { ...request } }) }
 }
 
 /**
@@ -923,11 +940,6 @@ export class QuickJsSandbox {
       return null
     }
     const topicState: JsonValue = Object.hasOwn(input.topics, topicName) ? input.topics[topicName]! : null
-    if (topicName === '$authority' && (topicState as {format?:unknown} | null)?.format === 'chronolog-authority-state/v1') {
-      fuel.charge(hostBytesFuel(utf8(JSON.stringify(topicState)).length))
-      if (input.logId === null) throw new Error('AUTHORITY_SOURCE_REQUIRED')
-      return queryAuthority(topicState as unknown as AuthorityView, input.logId, rawQueryInput)
-    }
     const binding = input.topicBindings?.[topicName]
     if (binding === undefined) {
       return topicState
@@ -943,6 +955,8 @@ export class QuickJsSandbox {
       exportName: binding.export ?? 'default',
       method: 'query',
       logId: input.logId,
+      interpretationContext: input.interpretationContext,
+      effectIdentity: input.effectIdentity,
       observationValues: input.observationValues,
       keyExposureValues: input.keyExposureValues,
       state: topicState,
@@ -1071,7 +1085,10 @@ export class QuickJsSandbox {
     let phase1Dirty = false
     const openDbs = new Map<number, SqliteDbHandle>()
     let nextDbId = 1
-    let missingDep: MissingDependencyError | null = null
+    let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | null = null
+    const latchInterruption = (error: unknown): void => {
+      if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError) interruption ??= error
+    }
     const moduleLoadState: { error: Error | null } = { error: null }
     let timedOut = false
     /** The heap outgrew `maxMemoryBytes` (see `heapUsedBytes`); the call ends `vm:limit`. */
@@ -1086,7 +1103,7 @@ export class QuickJsSandbox {
 
     const tripMissing = (hash: string, kind: 'cas' | 'module' | 'sqlite', parent?: string): never => {
       const err = new MissingDependencyError(hash, kind, parent)
-      missingDep ??= err
+      interruption ??= err
       throw err
     }
     const executionState = (readPartition === 'public' || input.publicOnly) && input.executionState !== null
@@ -1139,7 +1156,7 @@ export class QuickJsSandbox {
       // Deterministic fuel metering: one unit per interrupt tick (the tick counter lives in the fresh
       // context, so tick positions are identical on every replica). Wall clock only for local reads.
       const interrupt = (): boolean => {
-        if (missingDep !== null || fuel.exhausted || stack.exhausted || memoryExceeded) return true
+        if (interruption !== null || fuel.exhausted || stack.exhausted || memoryExceeded) return true
         try { fuel.charge(1) } catch { return true }
         // QuickJS's own limit cannot see most bytes in this build (see `heapUsedBytes`), so the heap
         // is measured here, at deterministic fuel positions: every power of two up to 64, then every
@@ -1181,8 +1198,20 @@ export class QuickJsSandbox {
             return WASM_MODULE_SHIM
           }
           if (moduleName === 'chronolog:sqlite') {
-            if (!Object.hasOwn(input.builtins, 'chronolog:sqlite') || this.#sqliteDriver === undefined) {
+            if (!Object.hasOwn(input.builtins, 'chronolog:sqlite')) {
               return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:sqlite') }
+            }
+            // A declared capability that this host cannot provide is unavailable execution,
+            // not a reproducible program failure. Latch it outside the VM so nested queries
+            // and reducer catch blocks cannot turn it into a complete alternative result.
+            const compatibility = checkRuntimeManifestCompatibility(
+              { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:sqlite': input.builtins['chronolog:sqlite']! } },
+              { js: QUICKJS_RUNTIME_ID, builtins: this.#sqliteDriver === undefined ? {} : { 'chronolog:sqlite': this.#sqliteDriver.builtinId } },
+            )
+            if (!compatibility.ok) {
+              const error = new UnsupportedReducerRuntimeError(compatibility.reason, compatibility.required, compatibility.supported)
+              latchInterruption(error)
+              return { error }
             }
             installHost('chronolog:sqlite')
             return SQLITE_MODULE_SHIM
@@ -1334,7 +1363,7 @@ export class QuickJsSandbox {
       const own = (h: QuickJSHandle): QuickJSHandle => { owned.push(h); return h }
       try {
         const preludeFailure = (): ReducerInvocationResult => {
-          if (missingDep !== null) throw missingDep as Error
+          if (interruption !== null) throw interruption as Error
           if (timedOut) throw new OperationalTimeoutError()
           if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
           if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
@@ -1349,13 +1378,14 @@ export class QuickJsSandbox {
         let hostObj: QuickJSHandle
         const installed = new Set<HostBuiltin>(image?.shell.installed)
         const callHost = (name: string, args: QuickJSHandle[]): QuickJSHandle | void => {
-          if (missingDep !== null) throw missingDep
+          if (interruption !== null) throw interruption
           if (stack.exhausted) throw new StackExhaustedSignal()
           if (phase1) phase1Dirty = true
           fuel.charge(HOST_CALL_FUEL)
           try {
             return hostImpls.get(name)!(...args)
           } catch (err) {
+            latchInterruption(err)
             if (isHostStackOverflow(err)) stack.exhausted = true
             throw err
           }
@@ -1378,7 +1408,7 @@ export class QuickJsSandbox {
           try {
             return this.#nestedQuery(qjs, input, depth, fuel, stack, topicName, inputJson)
           } catch (err) {
-            if (err instanceof MissingDependencyError) missingDep ??= err
+            latchInterruption(err)
             throw err
           }
         }
@@ -1449,10 +1479,7 @@ export class QuickJsSandbox {
               ...(local ? { local } : {}),
             }, depth + 1, fuel, stack)
           } catch (err) {
-            if (err instanceof MissingDependencyError) {
-              missingDep ??= err
-              throw err
-            }
+            latchInterruption(err)
             throw err
           }
           if (fuel.exhausted) throw new FuelExhaustedError()
@@ -1472,6 +1499,26 @@ export class QuickJsSandbox {
           const bytes = binary ? Uint8Array.from(raw as number[]) : typeof raw === 'string' ? utf8(raw) : utf8(JSON.stringify(raw))
           chargeBytes(bytes.byteLength)
           return ctx.newString(bytesToHex(sha256Sync(bytes)))
+        })
+
+        const requestIdentity = (handle: QuickJSHandle): CommandRequestIdentity => {
+          const request = exactDump(handle)
+          if (request === null || typeof request !== 'object' || Array.isArray(request) ||
+              Object.keys(request).length !== 5 || ['logId', 'topic', 'scope', 'author', 'commandId'].some(key =>
+                typeof (request as Record<string, unknown>)[key] !== 'string')) throw new Error('EFFECT_REQUEST_INVALID')
+          return request as CommandRequestIdentity
+        }
+        bindFn('commandRequestKey', requestH => {
+          const request = requestIdentity(requestH)
+          chargeBytes(utf8(JSON.stringify(request)).length)
+          return ctx.newString(commandRequestKey(request))
+        })
+        bindFn('applicationEffectId', (requestH, slotH, generationH) => {
+          const request = requestIdentity(requestH)
+          const slot = ctx.typeof(slotH) === 'string' ? exactString(slotH) : ''
+          const generation = generationH !== undefined && ctx.typeof(generationH) === 'number' ? ctx.getNumber(generationH) : NaN
+          chargeBytes(utf8(JSON.stringify(request)).length + utf8(slot).length)
+          return ctx.newString(applicationEffectId(request, slot, generation))
         })
 
         bindFn('hmacSha256', (keyH, msgH) => {
@@ -1599,7 +1646,7 @@ export class QuickJsSandbox {
             authorLastOpId,
             topicQueryJson: (topic: string, inputJson: string) => {
               try { return JSON.stringify(queryTopic(topic, inputJson)) } catch (err) {
-                if (err instanceof MissingDependencyError) throw err
+                if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError) throw err
                 return null
               }
             },
@@ -1611,7 +1658,7 @@ export class QuickJsSandbox {
                 }
                 return queryTopic('$admission', JSON.stringify(qInput)) === true
               } catch (err) {
-                if (err instanceof MissingDependencyError) throw err
+                if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError) throw err
                 return false
               }
             },
@@ -1632,7 +1679,8 @@ export class QuickJsSandbox {
           }
           bindFn('sqlOpen', (rootH) => {
             const rawRoot = exactDump(rootH)
-            const dbRoot = typeof rawRoot === 'string' ? rawRoot : null
+            if (rawRoot !== null && rawRoot !== undefined && typeof rawRoot !== 'string') throw new Error('SQLITE_ROOT_INVALID')
+            const dbRoot = typeof rawRoot === 'string' ? parseCasRef(rawRoot) : null
             const db = driver.openDb({
               dbRoot,
               cas: input.cas,
@@ -1674,7 +1722,7 @@ export class QuickJsSandbox {
           bindFn('sqlCommit', (idH) => {
             const db = openDbs.get(ctx.getNumber(idH))
             if (db === undefined) throw new Error('SQLITE_HANDLE_CLOSED')
-            return ctx.newString(db.commit())
+            return ctx.newString(casRef(db.commit()))
           })
           bindFn('sqlClose', (idH) => {
             const id = ctx.getNumber(idH)
@@ -1732,7 +1780,7 @@ export class QuickJsSandbox {
         /** Host-implemented `ctx` method: VM exceptions from coercions propagate as-is. */
         const ctxMethod = (name: CtxMemberName, fn: MemberFn): void => { memberImpls.set(name, fn) }
         const callMember = (name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle } => {
-          if (missingDep !== null) throw missingDep
+          if (interruption !== null) throw interruption
           if (stack.exhausted) throw new StackExhaustedSignal()
           if (phase1) phase1Dirty = true
           // Every ctx member reads replica state beyond (state, input, config, logId).
@@ -1741,6 +1789,7 @@ export class QuickJsSandbox {
           try {
             return memberImpls.get(name)!(...args)
           } catch (err) {
+            latchInterruption(err)
             if (err instanceof VmThrow) return { error: err.error }
             if (err instanceof StackExhaustedSignal || isHostStackOverflow(err)) stack.exhausted = true
             throw err
@@ -1766,19 +1815,18 @@ export class QuickJsSandbox {
         ctxMethod('observe', (sourceH, projectionH) => {
           const source = vmString(sourceH)
           const projection = normalizeObservationProjection(JSON.parse(vmStringifyInput(projectionH)) as unknown)
-          if (source === input.logId && projection.kind === 'authority') {
-            // The local native lane is already independently replayed. Requiring
-            // a certificate for this same history would create a circular export.
-            const authority = input.topics.$authority as unknown as AuthorityView | undefined
-            if (authority?.available !== true) return vmView({status:'pending',required:[],result:null})
-            const result = {present:true,value:queryAuthority(authority,source,projection.query)}
-            fuel.charge(hostBytesFuel(utf8(JSON.stringify(result)).length))
-            return vmView({status:'verified',required:[],result})
-          }
           const key = observationContextKey(source, projection)
           const value = input.observationValues?.[key] ?? { status: 'pending', required: [], result: null }
           this.#onObservationRead?.(key, value)
           return vmView(value)
+        })
+        ctxMethod('effectId', (slotH, generationH) => {
+          if (input.effectIdentity === undefined) return vmView({ code: 'effect:command_required' })
+          const slot = slotH !== undefined && ctx.typeof(slotH) === 'string' ? exactString(slotH) : null
+          const generation = generationH !== undefined && ctx.typeof(generationH) === 'number' ? ctx.getNumber(generationH) : NaN
+          fuel.charge(hostBytesFuel(utf8(slot ?? '').length))
+          try { return vmView({ id: invocationEffectId(input.effectIdentity, slot, generation) }) }
+          catch { return vmView({ code: 'effect:identity_invalid' }) }
         })
         ctxMethod('topic', (nameH) => readTopicCached(vmString(nameH)).dup())
         ctxMethod('query', (nameH, inputH) => {
@@ -1801,7 +1849,7 @@ export class QuickJsSandbox {
           try {
             return queryTopic('$admission', JSON.stringify(qInput)) === true ? ctx.true : ctx.false
           } catch (err) {
-            if (err instanceof MissingDependencyError) throw err
+            if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError) throw err
             return ctx.false
           }
         })
@@ -1846,12 +1894,13 @@ export class QuickJsSandbox {
         })
         // Lazy view fills read only this invocation's arguments: neither phase-1 dirt nor impurity.
         const callView = (idH: QuickJSHandle, keyH: QuickJSHandle | undefined): QuickJSHandle => {
-          if (missingDep !== null) throw missingDep
+          if (interruption !== null) throw interruption
           if (stack.exhausted) throw new StackExhaustedSignal()
           try {
             const id = ctx.getNumber(idH)
             return ctx.newString(keyH === undefined ? bridge.node(id) : bridge.key(id, exactString(keyH)))
           } catch (err) {
+            latchInterruption(err)
             if (isHostStackOverflow(err)) stack.exhausted = true
             throw err
           }
@@ -1886,14 +1935,14 @@ export class QuickJsSandbox {
           if (loadRes.error) {
             const dumped = ctx.dump(loadRes.error) as unknown
             loadRes.error.dispose()
-            if (missingDep !== null) throw missingDep as Error
+            if (interruption !== null) throw interruption as Error
             if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
             if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
             if (timedOut) throw new OperationalTimeoutError()
             return { ok: false, code: 'vm:module_load_error', detail: moduleLoadState.error !== null ? moduleLoadState.error.message : formatJsError(dumped) }
           }
           entry = own(loadRes.value)
-          if (missingDep !== null) throw missingDep as Error
+          if (interruption !== null) throw interruption as Error
           if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
           if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
           if (timedOut) throw new OperationalTimeoutError()
@@ -1929,7 +1978,9 @@ export class QuickJsSandbox {
         // Phase 2.
         const configRes = vmView(input.config ?? null)
         if (configRes.error) { configRes.error.dispose(); return preludeFailure() }
-        const ctxMembers: QuickJSHandle[] = [...members, own(configRes.value), input.logId === null ? ctx.null : own(ctx.newString(input.logId))]
+        const viewsRes = vmView(input.interpretationContext ?? {})
+        if (viewsRes.error) { viewsRes.error.dispose(); return preludeFailure() }
+        const ctxMembers: QuickJSHandle[] = [...members, own(configRes.value), input.logId === null ? ctx.null : own(ctx.newString(input.logId)), own(viewsRes.value)]
         const ctxRes = ctx.callFunction(makeCtxH, ctx.undefined, ...ctxMembers)
         if (ctxRes.error) { ctxRes.error.dispose(); return preludeFailure() }
         const ctxObj = own(ctxRes.value)
@@ -1983,7 +2034,7 @@ export class QuickJsSandbox {
         if (runResult.kind === 'error') {
           const dumped = ctx.dump(runResult.error) as unknown
           runResult.error.dispose()
-          if (missingDep !== null) throw missingDep as Error
+          if (interruption !== null) throw interruption as Error
           if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
           if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
           if (timedOut) throw new OperationalTimeoutError()
@@ -2013,7 +2064,7 @@ export class QuickJsSandbox {
                 : 'reducer:crash'
           return { ok: false, code, detail }
         }
-        if (missingDep !== null) throw missingDep as Error
+        if (interruption !== null) throw interruption as Error
         if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
         if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
         if (timedOut) throw new OperationalTimeoutError()
@@ -2049,7 +2100,7 @@ export class QuickJsSandbox {
       throw err
     } finally {
       cell.call = UNBOUND_CALL
-      if (timedOut || fuel.exhausted || missingDep !== null || stack.exhausted || memoryExceeded) healthy = false
+      if (timedOut || fuel.exhausted || interruption !== null || stack.exhausted || memoryExceeded) healthy = false
       if (slot !== undefined) {
         slot.busy = false
         if (stack.corrupted) retireVmImageSlot(slot)

@@ -56,7 +56,7 @@ describe('one capability grammar for reducers, SQL, sessions and $admission', ()
     const sql = async (cap: string): Promise<string | undefined> => {
       const op = await sAlice.submit({
         awaitMaterialized: true,
-        updates: [{ topic: 'db', input: { action: 'exec', sql: 'SELECT 1', preconditions: [{ sql: `SELECT chronolog_can('${cap}')`, expect: { firstValue: 1 } }] } }],
+        updates: [{ topic: 'db', input: { command: 'exec', arguments: { sql: 'SELECT 1', preconditions: [{ sql: `SELECT chronolog_can('${cap}')`, expect: { firstValue: 1 } }] } } }],
       })
       const res = await op.materialized()
       return res.outcome === 'accepted' ? 'granted' : res.rejectionCode ?? 'rejected'

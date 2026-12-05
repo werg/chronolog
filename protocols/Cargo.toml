@@ -1,0 +1,19 @@
+[package]
+name = "chronolog-consensus-cores"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+raft = { version = "=0.7.0", default-features = false, features = ["protobuf-codec"] }
+protobuf = "=2.28.0"
+slog = "=2.8.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+malachite-state-machine = { package = "informalsystems-malachitebft-core-state-machine", version = "=0.5.0" }
+malachite-core-types = { package = "informalsystems-malachitebft-core-types", version = "=0.5.0" }
+malachite-driver = { package = "informalsystems-malachitebft-core-driver", version = "=0.5.0" }
+
+[dev-dependencies]
+stateright = "=0.31.0"

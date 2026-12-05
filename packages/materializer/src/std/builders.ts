@@ -712,7 +712,7 @@ export const attestedBuilders = {
 
 function verifyRefAgainstPolicy(cfg, ctx, ref, drvRef, policy, attestations, detailPrefix) {
   if (policy.requireMountApproval) {
-    const found = ctx.mountQuery(policy.requireMountApproval, 'packages', { query: 'resolveByHash', pkgRef: ref });
+    const found = ctx.mountQuery(policy.requireMountApproval, 'packages', { query: 'resolveByHash', arguments: { pkgRef: ref } });
     if (!found || found.revoked) {
       return { ok: false, code: 'mount_approval_required', detail: 'Package not approved in mount ' + policy.requireMountApproval + ': ' + ref };
     }
@@ -900,7 +900,7 @@ export const attestedReducers = {
     // Global mount approval applies to every unprotected new ref (admins and non-admins alike).
     if (cfg.requireMountApproval && unprotectedNewRefs.length > 0) {
       for (const item of unprotectedNewRefs) {
-        const found = ctx.mountQuery(cfg.requireMountApproval, 'packages', { query: 'resolveByHash', pkgRef: item.ref });
+        const found = ctx.mountQuery(cfg.requireMountApproval, 'packages', { query: 'resolveByHash', arguments: { pkgRef: item.ref } });
         if (!found || found.revoked) {
           return { ok: false, code: 'mount_approval_required', detail: 'Package not approved in mount ' + cfg.requireMountApproval + ': ' + item.ref };
         }

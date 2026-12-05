@@ -13,8 +13,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
 import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
 import { STANDARD_MODULE_IMPORTS, seedStandardModules } from './std-modules.js'
-import { STD_MODULE_HASH_HISTORY } from './std/hash-history.js'
-import { IMPLICITLY_UNMETERED, resolveFuel } from './fuel-policy.js'
+import { mayRunUnmetered, resolveFuel } from './fuel-policy.js'
 import { CONTROL_INHERITED_MAX_FUEL, DEFAULT_GENESIS_LIMITS } from '@chronolog/protocol'
 import { perfCounters } from '@chronolog/canonical'
 
@@ -75,11 +74,14 @@ async function fixture(options: { readonly reducers?: (imports: Record<string, s
 }
 
 describe('fuel policy schema (v1)', () => {
-  it('lists every shipped standard-module hash in the append-only history', () => {
-    const missing = Object.entries(STANDARD_MODULE_IMPORTS).filter(([, ref]) => !STD_MODULE_HASH_HISTORY.includes(ref))
-    expect(missing, `append these to std/hash-history.ts: ${JSON.stringify(missing)}`).toEqual([])
-    expect([...STD_MODULE_HASH_HISTORY].sort()).toEqual([...new Set(STD_MODULE_HASH_HISTORY)].sort())
-    for (const ref of Object.values(STANDARD_MODULE_IMPORTS)) expect(IMPLICITLY_UNMETERED.has(ref)).toBe(true)
+  it('derives unmetered permission only from the pinned application definition', () => {
+    const refs = Object.values(STANDARD_MODULE_IMPORTS)
+    const metered = assertValidReducersConfig({ runtime: RUNTIME, imports: STANDARD_MODULE_IMPORTS, topics: {} })
+    const trusted = assertValidReducersConfig({ runtime: RUNTIME, imports: STANDARD_MODULE_IMPORTS, topics: {}, unmetered: [...new Set(refs)].sort() })
+    for (const ref of refs) {
+      expect(mayRunUnmetered(metered, ref)).toBe(false)
+      expect(mayRunUnmetered(trusted, ref)).toBe(true)
+    }
   })
 
   it('validates binding policies, the allowlist and the quarantine list', () => {
@@ -109,7 +111,7 @@ describe('fuel policy schema (v1)', () => {
     expect(resolveFuel(cfg, { module: 'app' }, 77, 't')).toEqual({ mode: 'metered', max: 77 })
     expect(resolveFuel(cfg, { module: 'app', fuel: { mode: 'metered', max: 5 } }, 77, 't')).toEqual({ mode: 'metered', max: 5 })
     expect(resolveFuel(cfg, { module: 'app', fuel: { mode: 'unmetered' } }, 77, 't')).toEqual({ mode: 'unmetered' })
-    expect(resolveFuel(cfg, { module: 'chronolog/admission', fuel: { mode: 'unmetered' } }, 77, 't')).toEqual({ mode: 'unmetered' })
+    expect(resolveFuel(cfg, { module: 'chronolog/admission', fuel: { mode: 'unmetered' } }, 77, 't')).toEqual({ mode: 'metered', max: 77 })
     const other = `cas:sha256-${'4'.repeat(64)}`
     expect(resolveFuel(cfg, { module: other, fuel: { mode: 'unmetered' } }, 77, 't')).toEqual({ mode: 'metered', max: 77 })
   })
@@ -125,7 +127,7 @@ describe('fuel policy schema (v1)', () => {
     // A smaller genesis budget still applies; an explicit policy is the binding's own.
     expect(resolveFuel(cfg, { module: 'chronolog/admission' }, 77, '$admission')).toEqual({ mode: 'metered', max: 77 })
     expect(resolveFuel(cfg, { module: 'chronolog/admission', fuel: { mode: 'metered', max: big } }, big, '$admission')).toEqual({ mode: 'metered', max: big })
-    expect(resolveFuel(cfg, { module: 'chronolog/admission', fuel: { mode: 'unmetered' } }, big, '$admission')).toEqual({ mode: 'unmetered' })
+    expect(resolveFuel(cfg, { module: 'chronolog/admission', fuel: { mode: 'unmetered' } }, big, '$admission')).toEqual({ mode: 'metered', max: CONTROL_INHERITED_MAX_FUEL })
     // Unmetered refused (not allowlisted) falls back to the capped inherited budget.
     expect(resolveFuel(cfg, { module: 'app', fuel: { mode: 'unmetered' } }, big, '$builders')).toEqual({ mode: 'metered', max: CONTROL_INHERITED_MAX_FUEL })
   })

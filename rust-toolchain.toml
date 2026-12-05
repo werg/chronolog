@@ -1,0 +1,5 @@
+# Native protocol artifacts and their verification use the same release compiler.
+[toolchain]
+channel = "1.94.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

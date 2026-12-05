@@ -1,3 +1,5 @@
+import { APPLICATION_INPUT_SCHEMA_SOURCE } from './input-schema.generated.js'
+
 /**
  * Extended audited standard library modules seeded into CAS as `chronolog/*`:
  * - `chronolog/guards`: composable pre/post condition helpers + OCC/causal-chain guards
@@ -433,65 +435,8 @@ export default weightedVotes;
 `.trimStart()
 
 export const STD_SCHEMA_SOURCE = `
-/**
- * Lightweight deterministic JSON schema validator and state migration helper for JS reducers.
- */
-
-export function validate(schema, value, path = '$') {
-  if (!schema || typeof schema !== 'object') return { ok: true };
-  if (schema.enum && !schema.enum.some(v => JSON.stringify(v) === JSON.stringify(value))) {
-    return { ok: false, code: 'schema:enum', detail: path + ' must be one of enum values' };
-  }
-  if (schema.type) {
-    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
-    const actual = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
-    const matched = types.some(t => t === actual || (t === 'integer' && typeof value === 'number' && Number.isInteger(value)));
-    if (!matched) return { ok: false, code: 'schema:type', detail: path + ' expected ' + types.join('|') + ', got ' + actual };
-  }
-  if (typeof value === 'string') {
-    if (typeof schema.minLength === 'number' && value.length < schema.minLength) return { ok: false, code: 'schema:min_length', detail: path + ' too short' };
-    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) return { ok: false, code: 'schema:max_length', detail: path + ' too long' };
-  }
-  if (typeof value === 'number') {
-    if (typeof schema.minimum === 'number' && value < schema.minimum) return { ok: false, code: 'schema:minimum', detail: path + ' below minimum' };
-    if (typeof schema.maximum === 'number' && value > schema.maximum) return { ok: false, code: 'schema:maximum', detail: path + ' above maximum' };
-  }
-  if (Array.isArray(value)) {
-    if (typeof schema.minItems === 'number' && value.length < schema.minItems) return { ok: false, code: 'schema:min_items', detail: path + ' too few items' };
-    if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) return { ok: false, code: 'schema:max_items', detail: path + ' too many items' };
-    if (schema.items) {
-      for (let i = 0; i < value.length; i++) {
-        const res = validate(schema.items, value[i], path + '[' + i + ']');
-        if (!res.ok) return res;
-      }
-    }
-  }
-  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-    if (Array.isArray(schema.required)) {
-      for (const req of schema.required) {
-        if (!Object.prototype.hasOwnProperty.call(value, req) || value[req] === undefined) {
-          return { ok: false, code: 'schema:required', detail: path + '.' + req + ' is required' };
-        }
-      }
-    }
-    if (schema.properties && typeof schema.properties === 'object') {
-      for (const [k, propSchema] of Object.entries(schema.properties)) {
-        if (Object.prototype.hasOwnProperty.call(value, k)) {
-          const res = validate(propSchema, value[k], path + '.' + k);
-          if (!res.ok) return res;
-        }
-      }
-    }
-    if (schema.additionalProperties === false && schema.properties) {
-      for (const k of Object.keys(value)) {
-        if (!Object.prototype.hasOwnProperty.call(schema.properties, k)) {
-          return { ok: false, code: 'schema:additional_property', detail: path + '.' + k + ' is not allowed' };
-        }
-      }
-    }
-  }
-  return { ok: true };
-}
+${APPLICATION_INPUT_SCHEMA_SOURCE}
+export const validate = validateInput;
 
 export function migrateState(state, migrations, targetVersion) {
   let cur = state && typeof state === 'object' ? state : { schemaVersion: 0 };

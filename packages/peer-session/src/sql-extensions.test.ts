@@ -53,18 +53,18 @@ describe('Phase 3 P2P Merkle-paged SQL extensions', () => {
       expect((await op2.materialized()).outcome).toBe('accepted')
 
       // 1. Time-travel queryAsOf by opId and by timestamp!
-      const atOp1 = await s.queryAsOf('db', { sql: 'SELECT qty FROM items WHERE id = ?', params: ['sku-1'] }, { opId: op1.id })
+      const atOp1 = await s.queryAsOf('db', { query: "sql", arguments: { sql: 'SELECT qty FROM items WHERE id = ?', params: ['sku-1'] } }, { opId: op1.id })
       expect((atOp1.value as { rows: unknown[][] }).rows).toEqual([[10]])
 
-      const atT2500 = await s.queryAsOf('db', { sql: 'SELECT qty FROM items WHERE id = ?', params: ['sku-1'] }, { atTimestampMs: 2500n })
+      const atT2500 = await s.queryAsOf('db', { query: "sql", arguments: { sql: 'SELECT qty FROM items WHERE id = ?', params: ['sku-1'] } }, { atTimestampMs: 2500n })
       expect((atT2500.value as { rows: unknown[][] }).rows).toEqual([[10]])
 
       // Live state is still untouched at 25!
-      const liveNow = (await s.query('db', { sql: 'SELECT qty FROM items WHERE id = ?', params: ['sku-1'] })).value as { rows: unknown[][] }
+      const liveNow = (await s.query('db', { query: "sql", arguments: { sql: 'SELECT qty FROM items WHERE id = ?', params: ['sku-1'] } })).value as { rows: unknown[][] }
       expect(liveNow.rows).toEqual([[25]])
 
       // 2. Cryptographic audit log recorded actor(), op_id(), before/after JSON!
-      const audit = (await s.query('db', { kind: 'audit', table: 'items' })).value as {
+      const audit = (await s.query('db', { query: 'audit', arguments: { table: 'items' } })).value as {
         audit: Array<{ action: string; actor: string; opId: string; before: Record<string, unknown> | null; after: Record<string, unknown> | null }>
       }
       expect(audit.audit.length).toBeGreaterThanOrEqual(2)
@@ -88,7 +88,7 @@ describe('Phase 3 P2P Merkle-paged SQL extensions', () => {
         expect(proposal.preconditions.length).toBe(1) // automatic based_on_row precondition!
 
         // Real DB is completely untouched by the branch!
-        const stillLive = (await s.query('db', { sql: 'SELECT id, qty FROM items ORDER BY id' })).value as { rows: unknown[][] }
+        const stillLive = (await s.query('db', { query: "sql", arguments: { sql: 'SELECT id, qty FROM items ORDER BY id' } })).value as { rows: unknown[][] }
         expect(stillLive.rows).toEqual([['sku-1', 25]])
 
         // Apply the generated proposal cleanly!
@@ -98,7 +98,7 @@ describe('Phase 3 P2P Merkle-paged SQL extensions', () => {
         }, { authorTimestampMs: 4000n })
         expect((await applied.materialized()).outcome).toBe('accepted')
 
-        const afterApply = (await s.query('db', { sql: 'SELECT id, qty FROM items ORDER BY id' })).value as { rows: unknown[][] }
+        const afterApply = (await s.query('db', { query: "sql", arguments: { sql: 'SELECT id, qty FROM items ORDER BY id' } })).value as { rows: unknown[][] }
         expect(afterApply.rows).toEqual([['sku-1', 40], ['sku-2', 15]])
       } finally {
         branch.close()
@@ -110,7 +110,7 @@ describe('Phase 3 P2P Merkle-paged SQL extensions', () => {
         s,
         async (v) => {
           deriveCount++
-          return v.query('db', { sql: 'SELECT count(*) FROM items' })
+          return v.query('db', { query: "sql", arguments: { sql: 'SELECT count(*) FROM items' } })
         },
         { watchTables: ['items'] },
       )

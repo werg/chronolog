@@ -13,7 +13,7 @@ afterEach(async () => {
 async function fixture(privateLog: boolean) {
   const owner = await openApplicationDevice({store:new MemoryBytesStore(),create:true})
   const created = await createLogGenesis({creator:{publicKey:owner.identity.publicKey,wrapKey:owner.wrapKey.publicKey,reader:true,writer:true,administrator:true},privateLog,
-    imports:{kv:`export default {reduce(state,tx){return {ok:true,state:{...state,[tx.payload.key]:tx.payload.value}}},query(state,input){return state?.[input.key]??null}}`},
+    imports:{kv:`export default {reduce(state,tx){return {ok:true,state:{...state,[tx.payload.arguments.key]:tx.payload.arguments.value}}},query(state,input){return state?.[input.key]??null}}`},
     topics:{notes:{module:'kv',initialState:{}}}})
   const open = async () => {
     const device = await openApplicationDevice({store:new MemoryBytesStore(),create:true,managedSigner:owner.identity,managedWrapKey:owner.wrapKey})

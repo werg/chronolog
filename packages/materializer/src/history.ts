@@ -1,3 +1,4 @@
+import { contentResourceHashes } from './resource-refs.js'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES } from '@chronolog/protocol'
 import {
   assertCanonicalCbor,
@@ -130,24 +131,13 @@ export async function resolveHistoryInclusion(cas: ContentAddressedStore, inclus
 
 /** Raw resources named by decoded signed payloads, including nested histories and original imports. */
 export function replayHistoryResourceHashes(cores: readonly OperationCore[]): readonly string[] {
-  const hashes = new Set<string>()
-  const scan = (value: unknown): void => {
-    if (typeof value === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(value)) hashes.add(parseCasRef(value))
-    else if (Array.isArray(value)) for (const child of value) scan(child)
-    else if (value !== null && typeof value === 'object') {
-      const record = value as Record<string, unknown>
-      if (record.profile === 'authored-content-v1' && typeof record.applicationId === 'string' && HASH.test(record.applicationId) && typeof record.id === 'string' && HASH.test(record.id)) hashes.add(record.id)
-      if (record.profile === 'chronolog-blob-v2' && typeof record.hash === 'string' && HASH.test(record.hash)) hashes.add(record.hash)
-      for (const child of Object.values(value)) scan(child)
-    }
-  }
+  const values: unknown[] = []
   for (const core of cores) {
-    scan(core.updates)
-    scan(core.historyInclusion)
+    values.push(core.updates, core.historyInclusion)
     const original = verifyImportedOperation(core)
-    if (original !== null) scan(original.core.updates)
+    if (original !== null) values.push(original.core.updates)
   }
-  return [...hashes].sort()
+  return contentResourceHashes(values)
 }
 
 function encodeBucket(entries: ReadonlyMap<string, BucketHeaderEntry>): { readonly bytes: Uint8Array; readonly links: readonly string[] } {

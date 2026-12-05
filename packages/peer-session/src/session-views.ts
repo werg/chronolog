@@ -24,6 +24,7 @@ import {
   type RevisionBasis,
 } from './session-types.js'
 import { resolveTopicName } from './topic-names.js'
+import { applicationCommand, applicationQuery } from './definition.js'
 
 export const REPLAYED_BASIS: RevisionBasis = Object.freeze({ state: 'replayed', control: 'replayed' })
 export const PROVISIONAL_BASIS: RevisionBasis = Object.freeze({ state: 'provisional', control: 'replayed' })
@@ -65,7 +66,7 @@ export function sameReadableRevision(a: MaterializedRevision, b: MaterializedRev
 
 export function toApplicationEvent(ev: EmittedKernelEvent): ApplicationEvent {
   return Object.freeze({
-    id: `${ev.opId}:${ev.eventOrdinal}`,
+    id: ev.id,
     opId: ev.opId,
     operationId: ev.operationId,
     author: ev.author,
@@ -165,41 +166,56 @@ export function createReadView(applicationId: string, kernel: TopicKernel | null
 }
 
 /**
- * Resolve a command (`key: 'action'`) or query (`key: 'query'`) name to a topic and its input:
- * a topic name, `topic.verb` / `topic:verb`, or a bare verb on a log with one application topic
- * (validated against the described surface when it lists any).
+ * Resolve a command (`key: 'command'`) or query (`key: 'query'`) name to a topic and its input:
+ * a topic name, `topic.verb` / `topic:verb`, or a uniquely described bare verb.
+ * Described inputs always pass through the shared application compiler.
  */
 export async function routeNamed(
   kernel: TopicKernel,
   name: string,
   input: unknown,
-  key: 'action' | 'query',
+  key: 'command' | 'query',
   describe: () => Promise<ApplicationDescription | null>,
 ): Promise<{ readonly topic: string; readonly body: JsonValue } | null> {
   const topics = kernel.allReducerTopics()
   name = resolveTopicName(kernel, name)
-  if(key==='query' && name==='$authority' && kernel.genesis.initialTopics.$authority!==undefined)
-    return {topic:name,body:normalizeJsonValue(input)}
   if (Object.hasOwn(topics, name) || privateReducersGroupOf(name) !== null || privateSealsGroupOf(name) !== null || privatePublicationsGroupOf(name) !== null) {
     return { topic: name, body: normalizeJsonValue(input) }
   }
-  const wrap = (verb: string): JsonValue => (input !== null && typeof input === 'object' && !Array.isArray(input))
-    ? { [key]: verb, ...(input as Record<string, JsonValue>) }
-    : { [key]: verb, input: normalizeJsonValue(input) }
-  const sep = name.includes('.') ? name.indexOf('.') : name.indexOf(':')
-  if (sep > 0) {
-    // `journal:add` -> `g.<group>.journal` with action `add` (a held group topic's plain name).
-    const prefix = resolveTopicName(kernel, name.slice(0, sep))
-    if (Object.hasOwn(topics, prefix)) return { topic: prefix, body: wrap(name.slice(sep + 1)) }
-  }
-  const appTopics = Object.keys(topics).filter(t => isApplicationTopic(t) && (topics[t] as { readonly module?: unknown } | undefined)?.module !== 'chronolog/source')
-  if (appTopics.length !== 1) return null
-  const topic = appTopics[0]!
+  const appTopics = applicationReducerTopics(kernel)
   const described = await describe()
-  const list = described === null ? [] : key === 'action' ? described.commands : described.queries
-  const matches = (n: string): boolean => n === name || n === `${topic}.${name}` || n === `${topic}:${name}`
-  if (list.length > 0 && !list.some(c => matches(c.name))) return null
-  return { topic, body: wrap(name) }
+  const entries = described === null ? [] : key === 'command' ? described.commands : described.queries
+  type Entry = (typeof entries)[number]
+  const descriptor = (topic: string, verb: string): Entry | undefined => entries.find(entry =>
+    entry.name === `${topic}.${verb}` || entry.name === `${topic}:${verb}` || (appTopics.length === 1 && entry.name === verb))
+  const route = (topic: string, verb: string, entry?: Entry): { readonly topic: string; readonly body: JsonValue } => {
+    if (entry === undefined) return { topic, body: { [key]: verb, arguments: normalizeJsonValue(input) } }
+    const invocation = key === 'command'
+      ? applicationCommand({ ...entry, topic, command: verb }, input)
+      : applicationQuery({ ...entry, topic, query: verb }, input)
+    return { topic, body: invocation.input }
+  }
+  // Longest topic prefix wins, including held private topics whose canonical names contain dots.
+  for (let separator = name.length - 1; separator > 0; separator--) {
+    if (name[separator] !== '.' && name[separator] !== ':') continue
+    const topic = resolveTopicName(kernel, name.slice(0, separator))
+    if (!Object.hasOwn(topics, topic)) continue
+    const verb = name.slice(separator + 1), entry = descriptor(topic, verb)
+    return entries.length > 0 && entry === undefined ? null : route(topic, verb, entry)
+  }
+  const matches = appTopics.flatMap(topic => {
+    const entry = descriptor(topic, name)
+    return entry === undefined ? [] : [{ topic, entry }]
+  })
+  if (matches.length === 1) return route(matches[0]!.topic, name, matches[0]!.entry)
+  if (matches.length > 1 || appTopics.length !== 1 || entries.length > 0) return null
+  return route(appTopics[0]!, name)
+
+}
+
+function applicationReducerTopics(kernel: TopicKernel): string[] {
+  return Object.entries(kernel.allReducerTopics()).filter(([topic, binding]) =>
+    isApplicationTopic(topic) && binding.module !== 'chronolog/source').map(([topic]) => topic)
 }
 
 /** The application surface the log's reducers describe (`describe()` exports), validated. */
@@ -208,7 +224,7 @@ export async function describeReducers(kernel: TopicKernel, logId: string): Prom
   type Entry = { readonly name: string; readonly description: string; readonly input: ApplicationDescription['commands'][number]['input'] }
   const commands: Entry[] = []
   const queries: Entry[] = []
-  const multiTopic = Object.keys(raw).filter(isApplicationTopic).length > 1
+  const multiTopic = applicationReducerTopics(kernel).length > 1
   const collect = (list: unknown, out: Entry[], prefix: string): void => {
     if (!Array.isArray(list)) return
     for (const c of list) {
@@ -228,8 +244,8 @@ export async function describeReducers(kernel: TopicKernel, logId: string): Prom
     collect(obj.commands, commands, prefix)
     collect(obj.queries, queries, prefix)
   }
-  commands.sort((a, b) => a.name.localeCompare(b.name))
-  queries.sort((a, b) => a.name.localeCompare(b.name))
+  commands.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  queries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
   return validateApplicationDescription({ id: `chain-${logId.slice(0, 16)}`, version: '2.0.0', commands, queries })
 }
 
@@ -255,12 +271,12 @@ export function revisedOutcomes(
   const folded = sameKernel ? (result.folded ?? 0) : 0
   const prev = new Map<string, string>()
   // A rewind to a fold checkpoint replayed archived outcomes again: they are earlier outcomes too.
-  for (const o of sameKernel ? result.unfolded ?? [] : []) prev.set(o.opId, `${o.outcome}:${o.rejectionCode ?? ''}`)
-  for (let i = replayedFrom + folded; i < previous.length; i++) prev.set(previous[i]!.opId, `${previous[i]!.outcome}:${previous[i]!.rejectionCode ?? ''}`)
+  for (const o of sameKernel ? result.unfolded ?? [] : []) prev.set(o.opId, `${o.outcome}:${o.rejectionCode ?? ''}:${o.conflictRecorded === true}`)
+  for (let i = replayedFrom + folded; i < previous.length; i++) prev.set(previous[i]!.opId, `${previous[i]!.outcome}:${previous[i]!.rejectionCode ?? ''}:${previous[i]!.conflictRecorded === true}`)
   for (let i = replayedFrom; i < result.outcomes.length; i++) {
     const o = result.outcomes[i]!
     const prevKey = prev.get(o.opId)
-    if (prevKey === `${o.outcome}:${o.rejectionCode ?? ''}`) continue
+    if (prevKey === `${o.outcome}:${o.rejectionCode ?? ''}:${o.conflictRecorded === true}`) continue
     revisedOpIds.push(o.opId)
     if (prevKey !== undefined) { historyRevised = true; continue }
     if (o.outcome !== 'accepted') continue

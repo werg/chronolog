@@ -39,14 +39,14 @@ export async function replayWorkload({ length, repeats, runtime = {}, makeStore,
     wrapKey: device.wrapKey.publicKey, administrator: true, reader: true, writer: true }, topics: { journal: { module: 'chronolog/sql' } } })
   const options = { ...runtime, genesis: log.genesisBytes, casNodes: log.casNodes }
   const base = await createApplicationSession({ ...options, device })
-  const sql = { statements: ['INSERT INTO journal VALUES(1)'] }
+  const sql = { command: 'exec', arguments: { statements: ['INSERT INTO journal VALUES(1)'] } }
   async function write(session, time, input) {
     const op = await session.submit({ authorTimestampMs: BigInt(time), updates: [{ topic: 'journal', input }] })
     if ((await op.materialized()).outcome !== 'accepted') throw Error('SQL fixture rejected')
     return op.id
   }
   try {
-    await write(base, 1, { action: 'migrate', statements: ['CREATE TABLE journal(value INTEGER)'] })
+    await write(base, 1, { command: 'migrate', arguments: { statements: ['CREATE TABLE journal(value INTEGER)'] } })
     const schema = await base.exportFacts()
     for (let i = 0; i < length; i++) await write(base, 4 + 2 * i, sql)
     const history = await base.exportFacts()
@@ -79,7 +79,7 @@ export async function replayWorkload({ length, repeats, runtime = {}, makeStore,
             const start = performance.now()
             await session.mergeFacts(facts)
             await session.waitOperation(id, 'materialized')
-            const { value } = await session.query('journal', { sql: 'SELECT count(*) FROM journal' })
+            const { value } = await session.query('journal.sql', { sql: 'SELECT count(*) FROM journal' })
             elapsed = performance.now() - start
             if (value.rows[0][0] !== length + 1) throw Error('Wrong query result')
           } finally { memory = await end() }

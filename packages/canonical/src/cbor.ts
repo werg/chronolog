@@ -1,3 +1,4 @@
+import { JSON_VALUE_LIMITS } from './json-limits.js'
 import { bytesToHex, compareBytes, concatBytes, decodeUtf8, equalBytes, hexToBytes, utf8 } from './bytes.js'
 import { CanonicalError, canonicalInvariant } from './errors.js'
 import { perfCount } from './perf.js'
@@ -16,12 +17,12 @@ export interface DecodeLimits {
 }
 
 export const DEFAULT_DECODE_LIMITS: Readonly<DecodeLimits> = Object.freeze({
-  maxBytes: 16 * 1024 * 1024,
+  maxBytes: JSON_VALUE_LIMITS.maxBytes,
   maxDepth: 64,
-  maxArrayItems: 1_000_000,
+  maxArrayItems: JSON_VALUE_LIMITS.maxNodes,
   maxMapItems: 100_000,
   maxTextBytes: 4 * 1024 * 1024,
-  maxBlobBytes: 16 * 1024 * 1024,
+  maxBlobBytes: JSON_VALUE_LIMITS.maxBytes,
   maxBignumBytes: 1024,
 })
 

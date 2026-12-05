@@ -14,7 +14,7 @@ it('retains and joins independently verified full-key observations beyond a sing
   const administrator = await generateSigningKeyPair()
   const publicKey = bytesToHex(administrator.publicKeyBytes)
   const wrapKey = bytesToHex(generateMlKemKeyPair(new Uint8Array(64).fill(82)).publicKey)
-  const {genesis,casNodes}=await createLogGenesis({creator:{publicKey},privateLog:false,authority:{format:'chronolog-authority/v1',controllers:[publicKey],threshold:1}})
+  const {genesis,casNodes}=await createLogGenesis({creator:{publicKey},privateLog:false,limits:{maxFuel:200000,maxMemoryBytes:64*1024*1024},authority:{format:'chronolog-authority/v1',controllers:[publicKey],threshold:1}})
   await cas.putManyVerified(casNodes)
   const options = { cas, fuelBudget: 8_000_000, maxMemoryBytes: 64 * 1024 * 1024 }
   const contexts: VerifiedObservationContext[] = []

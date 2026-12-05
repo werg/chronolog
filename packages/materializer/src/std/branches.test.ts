@@ -81,8 +81,10 @@ async function setup() {
     'test/target', 'default', 'query', state, tx,
     registry === undefined ? {} : { topics: { $branches: registry } },
   )
-  const mutate = async (state: JsonValue, input: JsonValue, tx = localTx): Promise<Decision> =>
-    await invoke('chronolog/branches', 'registeredBranches', 'reduce', state, input, { tx }) as unknown as Decision
+  const mutate = async (state: JsonValue, input: JsonValue, tx = localTx): Promise<Decision> => {
+    const { action, ...args } = input as Readonly<Record<string, JsonValue>>
+    return await invoke('chronolog/branches', 'registeredBranches', 'reduce', state, { command: action!, arguments: args }, { tx }) as unknown as Decision
+  }
   return { invoke, target, mutate }
 }
 
@@ -225,8 +227,8 @@ describe('cooperative branch registry', () => {
     expect(await h.mutate(state, input)).toMatchObject({ ok: false, code: 'branch_exists' })
     expect(await h.mutate(state, { action: 'include', logId: SOURCE }, { ...localTx, author: MEMBER })).toMatchObject({ ok: false, code: 'admin_required' })
     expect(await h.mutate(state, { action: 'include', logId: SOURCE }, { ...localTx, logId: SOURCE })).toMatchObject({ ok: false, code: 'branch_management_local_only' })
-    expect(await h.invoke('chronolog/branches', 'registeredBranches', 'reduce', state, { action: 'include', logId: SOURCE }, { tx: { ...localTx, importedFrom: sourceTx } })).toMatchObject({ ok: false, code: 'branch_management_local_only' })
-    expect(await h.invoke('chronolog/branches', 'registeredBranches', 'query', state, { kind: 'list' })).toHaveLength(1)
+    expect(await h.invoke('chronolog/branches', 'registeredBranches', 'reduce', state, { command: 'include', arguments: { logId: SOURCE } }, { tx: { ...localTx, importedFrom: sourceTx } })).toMatchObject({ ok: false, code: 'branch_management_local_only' })
+    expect(await h.invoke('chronolog/branches', 'registeredBranches', 'query', state, { query: 'list', arguments: {} })).toHaveLength(1)
   })
 
   it('changes selective and whole-branch permissions only at explicit destination management steps', async () => {

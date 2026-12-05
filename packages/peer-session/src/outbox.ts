@@ -1,10 +1,11 @@
+import { ObservationInputsRequiredError } from './observation-errors.js'
 import { sha256Sync } from '@chronolog/canonical'
 import { sealOutboxBatch, openOutboxMessage,deriveEpochRecipientKeyPair } from '@chronolog/crypto'
-import { bytesToHex, hexToBytes, utf8, canonicalJson, encodeLogGenesis, encodeSignedOperation, normalizeOutboxPolicy, verifySignedOperation, validateOutboxOperation, outboxGrantProjection, outboxGrantMatches, outboxAuthority,
+import { bytesToHex, hexToBytes, utf8, canonicalJson, encodeSignedOperation, verifySignedOperation, validateOutboxOperation, outboxAuthority, outboxPolicyOf, commandRequestKey, operationRequestIdentity,
   normalizeOutboxBatch, normalizeOutboxLeaf, outboxLeafNode, type JsonValue, type LogGenesis, type SignedOperation } from '@chronolog/protocol'
 import { casRef, parseCasRef, putBlobDag, decodeCasNode, type ContentAddressedStore, type BytesStore } from '@chronolog/records'
 import { observationId, putObservationCertificate,
-  readSharingBlob, FuelMeter, type NativeObservationCertificate, type VerifiedObservationContext } from '@chronolog/materializer'
+  readSharingBlob, FuelMeter, observationVerificationBudget, coreExecutionIntent, createOutboxObservation, VerifiedObservationContext, MissingDependencyError, type QuickJsSandboxOptions } from '@chronolog/materializer'
 import type { ApplicationSession } from './session.js'
 import type { ObservationPacket } from './observations.js'
 import {ObservationTransfers,type ObservationTransfer} from './observation-transfers.js'
@@ -18,11 +19,12 @@ interface OutboxOptions {
   readonly genesis: LogGenesis
   readonly signedOperation: (id: string) => Promise<SignedOperation | null>
   readonly context: () => VerifiedObservationContext | undefined
+  readonly sandboxOptions: () => Promise<QuickJsSandboxOptions>
   readonly flush: () => Promise<void>
 }
 export interface OutboxMessageInput {
   readonly source: string
-  readonly operation: string
+  readonly requestKey: string
   readonly index: number
   readonly salt: string
   readonly value: JsonValue
@@ -53,21 +55,42 @@ export class SessionOutbox {
     return groupRecipient(value,group)
   }
 
-  /** Address the current locally known, replay-verified recipient group. A newer unseen rotation
-   * can change its readers; no delivery or proof can establish global freshness in an offline log. */
+  /** Verify the addressed group epoch without creating a reciprocal authorization dependency.
+   * Any already retained target knowledge still constrains the supplied source cut. */
   async sendToGroup(input:Omit<Parameters<SessionOutbox['send']>[0],'recipientPublicKey'|'recipientEpoch'> & {readonly group:string;readonly recipientEvidence:ObservationPacket}) {
     const {recipientEvidence,group,...send}=input
     if(group!=='default' && !/^[0-9a-f]{64}$/u.test(group))throw new Error('OUTBOX_GROUP_INVALID')
     if(recipientEvidence.certificate.source!==input.target)throw new Error('OUTBOX_TARGET_MISMATCH')
-    await this.options.session.observations.receive(recipientEvidence)
-    await this.options.flush()
-    const result=this.options.context()?.resolve(input.target,{kind:'query',topic:'$keys',input:{kind:'currentEpoch',group}}).sufficient[0]?.result
-    if(result?.present!==true)throw new Error('OUTBOX_GROUP_RECIPIENT_UNAVAILABLE')
-    const value=groupRecipient(result.value,group)
-    return this.send({...send,recipientPublicKey:value.recipientKey,recipientEpoch:value.epoch})
+    let verification:string|undefined
+    let packet=recipientEvidence
+    let recipient:{readonly recipientKey:string;readonly epoch:number}
+    try {
+      for(;;) {
+        const step=await this.options.session.observations.verifyStep(packet,{verification})
+        if(step.status==='requires-inputs')throw new ObservationInputsRequiredError(step)
+        verification=step.verification
+        if(step.status==='pending') {
+          if(step.missing.length)throw new MissingDependencyError(step.missing[0]!,'cas')
+          packet={...recipientEvidence,casNodes:[]}
+          continue
+        }
+        await this.options.flush()
+        const supplied=await VerifiedObservationContext.verify([step.verified.id],{
+          cas:this.options.cas,fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),
+          maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes,sandboxOptions:await this.options.sandboxOptions()})
+        const held=this.options.context(),joined=held===undefined?supplied:VerifiedObservationContext.join([held,supplied])
+        const projection={kind:'query' as const,topic:'$keys',input:{kind:'currentEpoch',group}}
+        const adequate=joined.resolve(input.target,projection).sufficient.find(c=>observationId(c)===step.verified.id)
+        if(adequate===undefined)throw new Error('OUTBOX_GROUP_RECIPIENT_STALE')
+        if(adequate.result.present!==true)throw new Error('OUTBOX_GROUP_RECIPIENT_UNAVAILABLE')
+        recipient=groupRecipient(adequate.result.value,group)
+        break
+      }
+    } finally { if(verification!==undefined)await this.options.session.observations.cancelVerification(verification) }
+    return this.send({...send,recipientPublicKey:recipient.recipientKey,recipientEpoch:recipient.epoch})
   }
 
-  /** operationId is a durable local idempotency key. Reusing it returns the first prepared batch. */
+  /** An exact retry reuses the original encrypted batch. Changed intent requires a new operationId. */
   async send(input: {
     readonly operationId: string
     readonly authority?: ObservationPacket
@@ -78,12 +101,19 @@ export class SessionOutbox {
     readonly recipientEpoch: number
     readonly messages: readonly JsonValue[]
   }) {
-    const { session, genesis } = this.options, policy = normalizeOutboxPolicy(genesis.initialTopics.$outbox)
+    const { session, genesis } = this.options, policy = outboxPolicyOf(genesis)
+    if (policy === null) throw new Error('OUTBOX_POLICY_UNAVAILABLE')
     if (!policy.channels.includes(input.channel) || (input.authority !== undefined && input.authority.certificate.source !== outboxAuthority(policy,session.logId)) || (policy.authority !== 'self' && input.authority === undefined)) throw new Error('OUTBOX_POLICY_MISMATCH')
     if(input.authority!==undefined)await session.observations.receive(input.authority)
     const key = this.#preparedKey(input.operationId)
+    const intent = bytesToHex(sha256Sync(utf8(canonicalJson({ generation: input.generation, target: input.target, channel: input.channel,
+      recipientPublicKey: input.recipientPublicKey, recipientEpoch: input.recipientEpoch, messages: [...input.messages] }))))
+    const existing = await this.#prepared(input.operationId)
+    if (existing !== null) {
+      if (existing.intent !== intent) throw new Error('OUTBOX_OPERATION_ID_CONFLICT')
+      return this.retry(input.operationId)
+    }
     if (!this.options.cas.retention.supported) throw new Error('OUTBOX_ATOMIC_STORAGE_REQUIRED')
-    if (await this.options.store.get(key) !== null) return this.retry(input.operationId)
     const messages = input.messages.map(value => utf8(canonicalJson(value)))
     let sealed: Awaited<ReturnType<typeof sealOutboxBatch>>
     try {
@@ -101,9 +131,14 @@ export class SessionOutbox {
       // revision serializes competing preparations in separate browser owners.
       for (;;) {
         const revision = await this.options.cas.retention.revision()
-        if (await this.options.store.get(key) !== null) { await publication.abort(); break }
+        const competing = await this.#prepared(input.operationId)
+        if (competing !== null) {
+          await publication.abort()
+          if (competing.intent !== intent) throw new Error('OUTBOX_OPERATION_ID_CONFLICT')
+          break
+        }
         if (await publication.finish({ owners: inputOwnership(session.logId, [sealed.batch.root]),
-          writes: [{ key, value: utf8(canonicalJson(sealed.batch as unknown as JsonValue)) }] }, { revision })) break
+          writes: [{ key, value: utf8(canonicalJson({ format: 'chronolog-outbox-prepared/v2', intent, batch: sealed.batch as unknown as JsonValue })) }] }, { revision })) break
       }
     } catch (error) { await publication.abort(); throw error }
     return this.retry(input.operationId)
@@ -114,20 +149,30 @@ export class SessionOutbox {
     return this.options.prefix + '/outbox-prepared/' + bytesToHex(sha256Sync(utf8(operationId)))
   }
 
+  async #prepared(operationId: string) {
+    const raw = await this.options.store.get(this.#preparedKey(operationId))
+    if (raw === null) return null
+    const record = JSON.parse(new TextDecoder().decode(raw)) as { format?: unknown; intent?: unknown; batch?: unknown }
+    if (record.format !== 'chronolog-outbox-prepared/v2' || typeof record.intent !== 'string' || !/^[0-9a-f]{64}$/u.test(record.intent) || Object.keys(record).length !== 3)
+      throw new Error('OUTBOX_PREPARATION_INVALID')
+    return { intent: record.intent, batch: normalizeOutboxBatch(record.batch) }
+  }
+
   /** Retry the original batch after any ambiguous storage/transport reply, including restart. */
   async retry(operationId: string, authority?: ObservationPacket) {
-    const raw = await this.options.store.get(this.#preparedKey(operationId))
-    if (raw === null) throw new Error('OUTBOX_PREPARATION_UNAVAILABLE')
+    const prepared = await this.#prepared(operationId)
+    if (prepared === null) throw new Error('OUTBOX_PREPARATION_UNAVAILABLE')
     if (authority !== undefined) await this.options.session.observations.receive(authority)
-    const batch = normalizeOutboxBatch(JSON.parse(new TextDecoder().decode(raw)))
+    const { batch } = prepared
     const operation = await this.options.session.submit({ operationId,
-      visibility: 'public', awaitMaterialized: true, updates: [{ topic: '$outbox', input: batch as unknown as JsonValue }] })
+      visibility: 'public', awaitMaterialized: true, updates: [{ topic: '$outbox', input: { command: 'send', arguments: batch as unknown as JsonValue } }] })
     const signed = await this.options.signedOperation(operation.id)
     if (signed === null) throw new Error('OUTBOX_OPERATION_UNAVAILABLE')
     const { core } = await verifySignedOperation(signed)
     const original = validateOutboxOperation(this.options.genesis, core).batch
     if (canonicalJson(original as unknown as JsonValue) !== canonicalJson(batch as unknown as JsonValue)) throw new Error('OUTBOX_OPERATION_ID_CONFLICT')
-    if ((await operation.materialized()).outcome !== 'accepted') throw new Error('OUTBOX_SEND_REJECTED')
+    const receipt = await operation.materialized()
+    if (receipt.outcome !== 'accepted') throw new Error('OUTBOX_SEND_REJECTED:' + (receipt.rejectionCode ?? 'unknown'))
     return { operation, count: batch.count }
   }
 
@@ -139,19 +184,23 @@ export class SessionOutbox {
     if (!/^[0-9a-f]{64}$/u.test(operation) || !Number.isInteger(index) || index < 0 || index >= 256) throw new Error('OUTBOX_DELIVERY_INVALID')
     if (authority !== undefined) await this.options.session.observations.receive(authority)
     await this.options.flush()
-    const signed = await this.options.signedOperation(operation)
+    let signed = await this.options.signedOperation(operation)
     if (signed === null) throw new Error('OUTBOX_OPERATION_UNAVAILABLE')
     const { core, opId } = await verifySignedOperation(signed)
     if (bytesToHex(opId) !== operation) throw new Error('OUTBOX_OPERATION_MISMATCH')
-    const { policy, batch } = validateOutboxOperation(this.options.genesis, core)
+    const { batch } = validateOutboxOperation(this.options.genesis, core)
     if (index >= batch.count) throw new Error('OUTBOX_DELIVERY_INVALID')
-    if(policy.authority==='self') {
-      const packet=await this.options.session.observations.prepare(outboxGrantProjection(policy,batch))
-      try{await this.options.session.observations.receive(packet)}finally{await this.options.session.observations.releasePrepared(packet.transfer!)}
-      await this.options.flush()
+    const requestKey = commandRequestKey(operationRequestIdentity(core))
+    const execution = await this.options.session.observations.prepare({ kind: 'query', topic: '$outbox', input: { query: 'message', arguments: { requestKey, index } } })
+    try {
+    const rawRecord = execution.certificate.result.present ? execution.certificate.result.value : null
+    if (rawRecord !== null && typeof rawRecord === 'object' && !Array.isArray(rawRecord)) {
+      const record = rawRecord as Record<string, JsonValue>
+      if (record.intent !== coreExecutionIntent(core) || typeof record.operation !== 'string') throw new Error('OUTBOX_OPERATION_ID_CONFLICT')
+      operation = record.operation
+      signed = await this.options.signedOperation(operation)
+      if (signed === null) throw new Error('OUTBOX_OPERATION_UNAVAILABLE')
     }
-    const grant = this.options.context()?.resolve(outboxAuthority(policy,this.options.session.logId), outboxGrantProjection(policy, batch)).sufficient[0]
-    if (grant === undefined) throw new Error('OUTBOX_AUTHORITY_UNAVAILABLE')
     const publication=await this.options.cas.beginPublication(),cas=publication.cas
     let transfer:ObservationTransfer|undefined
     try{
@@ -170,19 +219,18 @@ export class SessionOutbox {
     if (raw.format !== 'chronolog-outbox-leaf/v1' || raw.index !== index) throw new Error('OUTBOX_CONTENT_INVALID')
     const leaf = normalizeOutboxLeaf(raw.leaf)
     if (outboxLeafNode(leaf,index).ref !== leafRef) throw new Error('OUTBOX_CONTENT_INVALID')
-    const present = grant.result.present && outboxGrantMatches(grant.result.value, this.options.session.logId, bytesToHex(core.author), batch, outboxAuthority(policy,this.options.session.logId))
-    const genesisRef = casRef((await putBlobDag(cas, encodeLogGenesis(this.options.genesis), 'public')).hash)
     const operationRef = casRef((await putBlobDag(cas, encodeSignedOperation(signed), 'public')).hash)
-    const certificate: NativeObservationCertificate = { format: 'chronolog-observation/v1', source: this.options.session.logId,
-      native: { profile: 'outbox/v1', genesisRef, operationRef, authorityRef: observationId(grant), leafRef, siblings },
-      projection: { kind: 'outbox-message', operation, index }, coverage: [operation],
-      result: { present, value: present ? { author: bytesToHex(core.author), batch: batch as unknown as JsonValue, index, commitment: leaf.commitment } : null } }
+    const certificate = await createOutboxObservation({ source: this.options.session.logId,
+      outbox: { profile: 'outbox-opening/v2', operationRef, executionRef: observationId(execution.certificate), leafRef, siblings },
+      projection: { kind: 'outbox-message', requestKey, index } }, {
+      cas, sandboxOptions: await this.options.sandboxOptions(), fuelBudget: observationVerificationBudget(this.options.genesis.limits.maxFuel), maxMemoryBytes: this.options.genesis.limits.maxMemoryBytes })
     const ref = await putObservationCertificate(cas, certificate)
     transfer=await this.#transfers.acquire(ref)
     if(this.#closed)throw new Error('OBSERVATION_PREPARATION_CLOSED')
     await publication.finish()
     return {certificate,transfer,casNodes:await this.readNodes([parseCasRef(ref)])}
     }catch(error){if(transfer)await this.#transfers.release(transfer);await publication.abort();throw error}
+    } finally { if (execution.transfer) await this.options.session.observations.releasePrepared(execution.transfer) }
   }
 
   /** Full-DAG convenience for bounded offline deliveries. Long histories use prepare/readNodes. */
@@ -199,14 +247,17 @@ export class SessionOutbox {
   /** Returns a commitment opening for a target reducer, after maintained authorization and decryption. */
   async open(packet: ObservationPacket,options:{readonly group?:string}={}): Promise<OutboxMessageInput> {
     const recipient = this.options.session.device.wrapKey
-    const verified = await this.options.session.observations.receive(packet), c = verified.certificate
-    if (!('native' in c)) throw new Error('OUTBOX_DELIVERY_INVALID')
+    const local = packet.certificate.source === this.options.session.logId
+    const verified = await (local ? this.options.session.observations.verify(packet) : this.options.session.observations.receive(packet)), c = verified.certificate
+    if (!('outbox' in c)) throw new Error('OUTBOX_DELIVERY_INVALID')
     await this.options.flush()
-    const usable = this.options.context()?.resolve(c.source, c.projection).sufficient[0]
-    if (usable?.result.present !== true || usable.result.value === null || typeof usable.result.value !== 'object' || Array.isArray(usable.result.value)) throw new Error('OUTBOX_AUTHORITY_UNAVAILABLE')
-    const claim = usable.result.value as { author: string; batch: unknown; commitment: string }, batch = normalizeOutboxBatch(claim.batch)
+    const result = local
+      ? { present: true, value: (await this.options.session.query('$outbox', { query: 'message', arguments: { requestKey: c.projection.requestKey, index: c.projection.index } })).value }
+      : this.options.context()?.resolve(c.source, c.projection).sufficient[0]?.result
+    if (result?.present !== true || result.value === null || typeof result.value !== 'object' || Array.isArray(result.value)) throw new Error('OUTBOX_AUTHORITY_UNAVAILABLE')
+    const claim = result.value as { author: string; requestKey: string; batch: unknown; commitment: string }, batch = normalizeOutboxBatch(claim.batch)
     if (batch.target !== this.options.session.logId) throw new Error('OUTBOX_TARGET_MISMATCH')
-    const rawLeaf = JSON.parse(new TextDecoder().decode(await readSharingBlob(this.options.cas, c.native.leafRef, 132096, new FuelMeter(1000000)))) as { leaf?: unknown }
+    const rawLeaf = JSON.parse(new TextDecoder().decode(await readSharingBlob(this.options.cas, c.outbox.leafRef, 132096, new FuelMeter(1000000)))) as { leaf?: unknown }
     const leaf = normalizeOutboxLeaf(rawLeaf.leaf)
     let shared:ReturnType<typeof deriveEpochRecipientKeyPair>|undefined
     if(options.group!==undefined) {
@@ -223,13 +274,13 @@ export class SessionOutbox {
       } catch(error) {shared?.secretKey.fill(0);throw error} finally {key.fill(0)}
     }
     let message:Awaited<ReturnType<typeof openOutboxMessage>>
-    try {message = await openOutboxMessage({ source: c.source, author: claim.author, batch, leaf, path: { index: c.projection.index, siblings: c.native.siblings },
+    try {message = await openOutboxMessage({ source: c.source, author: claim.author, batch, leaf, path: { index: c.projection.index, siblings: c.outbox.siblings },
       recipientPublicKey: shared?.publicKey??hexToBytes(recipient.publicKey), recipientPrivateKey: shared?.secretKey??recipient.privateKey })}
     finally {shared?.secretKey.fill(0)}
     try {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(message.bytes), value = JSON.parse(text) as JsonValue
       if (canonicalJson(value) !== text) throw new Error('OUTBOX_JSON_NOT_CANONICAL')
-      return { source: c.source, operation: c.projection.operation, index: c.projection.index, salt: bytesToHex(message.salt), value }
+      return { source: c.source, requestKey: claim.requestKey, index: c.projection.index, salt: bytesToHex(message.salt), value }
     } finally { message.bytes.fill(0); message.salt.fill(0) }
   }
 }

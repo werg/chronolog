@@ -1,4 +1,5 @@
 export const STD_REGISTRY_SOURCE = `
+import { componentProgram } from 'chronolog/reducer';
 import { openDb } from 'chronolog:sqlite';
 import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
 
@@ -63,7 +64,7 @@ function withDb(dbRoot, fn) {
   }
 }
 
-export const packageRegistry = {
+export const packageRegistryComponent = {
   reduce(state, tx, ctx) {
     if (!isWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
     const input = tx.payload;
@@ -267,20 +268,27 @@ export const packageRegistry = {
     });
   },
   describe() {
+    const text = { type: 'string' };
+    const ref = { type: 'string', pattern: '^cas:sha256-[0-9a-f]{64}$' };
+    const object = (properties, required = []) => ({ type: 'object', properties, required });
+    const attestation = object({ payload: { ...object({}), additionalProperties: true }, signer: text, signature: text }, ['payload', 'signer', 'signature']);
     return {
       commands: [
-        { name: 'publish', description: 'Publish a content-addressed package release (pkgRef + optional drvRef).' },
-        { name: 'attest', description: 'Record a signed ML-DSA-65 reproducible-build or security audit attestation.' },
-        { name: 'revoke', description: 'Revoke a published package version.' },
+        { name: 'publish', description: 'Publish a content-addressed package release and its provenance.',
+          input: object({ name: text, version: text, pkgRef: ref, drvRef: ref, runtime: text, description: text, builtins: { type: 'array', items: text }, describeSchema: true }, ['name', 'version', 'pkgRef']) },
+        { name: 'attest', description: 'Record a signed ML-DSA-65 build or audit attestation.', input: object({ attestation }, ['attestation']) },
+        { name: 'revoke', description: 'Revoke a published package version.', input: object({ name: text, version: text }, ['name', 'version']) },
       ],
       queries: [
-        { name: 'search', description: 'Full-text search packages via SQLite FTS5.' },
-        { name: 'resolve', description: 'Resolve package name/version to its CAS root and attestations.' },
-        { name: 'resolveByHash', description: 'Look up package provenance and attestations by cas:sha256-... root.' },
-        { name: 'attestations', description: 'List verified attestations for a package CAS root.' },
-        { name: 'list', description: 'List published packages.' },
+        { name: 'search', description: 'Full-text search packages.', input: object({ q: text, limit: { type: 'integer', minimum: 1, maximum: 100 } }) },
+        { name: 'resolve', description: 'Resolve a package name/version to its CAS root and attestations.', input: object({ name: text, version: text }, ['name']) },
+        { name: 'resolveByHash', description: 'Look up package provenance by its CAS root.', input: object({ pkgRef: ref }, ['pkgRef']) },
+        { name: 'attestations', description: 'List verified attestations for a CAS root.', input: object({ targetRef: ref }, ['targetRef']) },
+        { name: 'list', description: 'List published packages.', input: object({ limit: { type: 'integer', minimum: 1, maximum: 200 } }) },
       ],
     };
   },
 };
+
+export const packageRegistry = componentProgram(packageRegistryComponent);
 `.trimStart()

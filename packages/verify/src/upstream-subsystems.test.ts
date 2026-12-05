@@ -226,7 +226,7 @@ describe('Upstream Verification 1 — WorkerReducerHost parity, closedImports, C
     const ops: Array<{ readonly ts: bigint; readonly opId: string; readonly topic: string; readonly input: JsonValue }> = [
       { ts: 100n, opId: 'open-1', topic: 'openLeak', input: 'hi' },
       { ts: 110n, opId: 'closed-leak-1', topic: 'closedLeak', input: 'hi' },
-      { ts: 120n, opId: 'closed-ok-1', topic: 'closedOk', input: { action: 'inc', delta: 7 } },
+      { ts: 120n, opId: 'closed-ok-1', topic: 'closedOk', input: { delta: 7 } },
       { ts: 130n, opId: 'caller-open', topic: 'caller', input: 'call-open' },
       { ts: 140n, opId: 'caller-closed-ok', topic: 'caller', input: 'call-closed-ok' },
       { ts: 150n, opId: 'caller-closed-leak', topic: 'caller', input: 'call-closed-leaker' },

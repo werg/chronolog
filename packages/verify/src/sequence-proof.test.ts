@@ -18,14 +18,12 @@ async function input(): Promise<ProbeInput> {
     readFile(new URL('expected-state.json', fixture), 'utf8'), readFile(new URL('snapshot.json', fixture), 'utf8'),
   ])
   const external={...await get('external'),signatures:JSON.parse(await readFile(new URL('external.signatures.json',fixture),'utf8')) as ProbeInput['external']['signatures']}
-  const authority:ProbeInput['authority']={
-    authentication:await get('authority-authenticate'), authorization:await get('authority-authorization'), snapshot:await get('authority-snapshot'),
-    external:{...await get('authority-external'),signatures:JSON.parse(await readFile(new URL('authority-external.signatures.json',fixture),'utf8')) as ProbeInput['external']['signatures']},
-    state:JSON.parse(await readFile(new URL('authority-expected-state.json',fixture),'utf8')) as ProbeInput['authority']['state'],
-    salt:(JSON.parse(await readFile(new URL('authority-snapshot.json',fixture),'utf8')) as {snapshot_salt:number[]}).snapshot_salt,
+  const historicalAuthority = {
+    authentication: await get('authority-authenticate'), projection: await get('authority-authorization'),
   }
+
   return { wasm: [...wasm], metered: [...metered], authentication, external, attribute, authorization, snapshot,
-    authority,
+    historicalAuthority,
     unresolved: { receipt: [...unresolved], journal: authentication.journal },
     state: JSON.parse(state) as ProbeInput['state'], salt: (JSON.parse(witness) as { snapshot_salt: number[] }).snapshot_salt }
 }

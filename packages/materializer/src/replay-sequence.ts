@@ -1,13 +1,14 @@
 import {evaluateAdmission} from '@chronolog/authority'
 import {projectObservation,type ObservationProjection} from './observations.js'
-import {nativeOperationIds,bytesToHex,canonicalJson,replayAuthority,queryAuthority,validateOutboxOperation,outboxAuthority,outboxGrantProjection,outboxGrantMatches,type JsonValue,type LogGenesis} from '@chronolog/protocol'
+import {bytesToHex,canonicalJson,authorityPolicyOf,type JsonValue,type LogGenesis} from '@chronolog/protocol'
 import type {ContentAddressedStore} from '@chronolog/records'
 import {TopicKernel,type VerifiedKernelFrontier} from './kernel.js'
 import {FuelMeter} from './wasm-sandbox.js'
 import {MissingDependencyError,type QuickJsSandboxOptions} from './quickjs-sandbox.js'
 import {readOperationSequenceRoot,readOperationSequenceGenesis,readOperationSequencePage,readOperationSequenceEntry,compareOperationSequenceEntries,type OperationSequenceRoot,type OperationSequencePage,type OperationSequenceEntry} from './operation-sequence.js'
-import {observationContextKey,type VerifiedObservationContext} from './observation-context.js'
+import type {VerifiedObservationContext} from './observation-context.js'
 import {jsonDigest} from './json-tree.js'
+import {sandboxOptionsOf} from './sandbox-options.js'
 import {assertObservationReplayStepBudget} from './observation-limits.js'
 
 export class ReplaySequencePendingError extends Error {constructor(readonly historyRef:string){super('REPLAY_SEQUENCE_WORK_PENDING');this.name='ReplaySequencePendingError'}}
@@ -18,12 +19,11 @@ export interface ReplaySequenceOptions {
   readonly source:string
   readonly scope:'state'|'control'
   readonly observationContext:VerifiedObservationContext
-  readonly eligibleOperations?:ReadonlySet<string>
   readonly sandboxOptions?:QuickJsSandboxOptions
   readonly fuelBudget:number
   readonly maxMemoryBytes:number
 }
-interface Prefix {readonly token:VerifiedKernelFrontier;readonly eligible:readonly string[];readonly footprint:Readonly<Record<string,JsonValue>>;readonly count:number;readonly bytes:number}
+interface Prefix {readonly token:VerifiedKernelFrontier;readonly footprint:Readonly<Record<string,JsonValue>>;readonly count:number;readonly bytes:number}
 interface LocalCache {readonly authenticated:Map<string,{entries:readonly OperationSequenceEntry[];bytes:number}>;readonly prefixes:Map<string,Prefix>}
 const localCaches=new WeakMap<ContentAddressedStore,LocalCache>()
 function localCache(cas:ContentAddressedStore):LocalCache {let c=localCaches.get(cas);if(!c){c={authenticated:new Map(),prefixes:new Map()};localCaches.set(cas,c)}return c}
@@ -37,8 +37,8 @@ function boundedBindings(raw:unknown,maximum:number):boolean {
 }
 
 /** A verifier-owned continuation. Each advance authenticates one bounded operation,
- * performs one deterministic reducer operation, or one contributor query. No claimed
- * state enters the prefix cache; source authority and external context bind every key. */
+ * or executes at most 64 selected commands within the declared work budget. No claimed
+ * state enters the prefix cache; the complete input cut and external context bind every key. */
 export class ReplaySequenceVerifier {
   readonly #cache:LocalCache
   #root:OperationSequenceRoot|undefined;#genesis:LogGenesis|undefined
@@ -46,10 +46,9 @@ export class ReplaySequenceVerifier {
   #pages:{ref:string;page:OperationSequencePage}[]=[]
   #authPage=0;#authEntry=0;#pageEntries:OperationSequenceEntry[]=[]
   #entries:OperationSequenceEntry[]=[]
-  #factory: (()=>TopicKernel)|undefined
+  #commands:OperationSequenceEntry[]=[]
   #resumed=false
   #kernel:TopicKernel|undefined;#position=0;#key=''
-  #eligible=new Set<string>();#pending:string[]=[];#queryAt=0;#check=true
   #footprint:Record<string,JsonValue>={};#exposureRead=false
   #authorityCoverage:readonly string[]=[]
   #done=false;#working:Promise<boolean>|undefined
@@ -61,7 +60,14 @@ export class ReplaySequenceVerifier {
   get authorityCoverage():readonly string[]{if(!this.#done)throw new ReplaySequencePendingError(this.options.historyRef);return [...this.#authorityCoverage]}
   async project(projection:ObservationProjection){
     const kernel=this.kernel
-    if(this.options.scope==='control' && ((projection.kind!=='query'&&projection.kind!=='json-path') || !projection.topic.startsWith('$')))throw new Error('OBSERVATION_SCOPE_MISMATCH')
+    if(this.options.scope==='control' && projection.kind!=='authority' && ((projection.kind!=='query'&&projection.kind!=='json-path') || !projection.topic.startsWith('$')))throw new Error('OBSERVATION_SCOPE_MISMATCH')
+    if(projection.kind==='authority') {
+      if(authorityPolicyOf(this.#genesis!)===undefined)throw new Error('AUTHORITY_PROFILE_REQUIRED')
+      const {kind,...arguments_}=projection.query
+      const value=await kernel.query('$authority',{query:kind,arguments:arguments_},undefined,undefined,{consensus:true})
+      if(this.#exposureRead)throw new Error('OBSERVATION_EXPOSURE_DEPENDENCY_UNSUPPORTED')
+      return {present:true,value}
+    }
     const result=projection.kind==='query'?{present:true,value:await kernel.query(projection.topic,projection.input,undefined,undefined,{consensus:true})}:projectObservation(kernel.snapshot().topics,projection)
     if(this.#exposureRead)throw new Error('OBSERVATION_EXPOSURE_DEPENDENCY_UNSUPPORTED')
     return result
@@ -100,79 +106,78 @@ export class ReplaySequenceVerifier {
     }
     if(this.#entries.length!==this.#root.count)throw new Error('OPERATION_SEQUENCE_INVALID')
     if(!this.#kernel){
-      const native=genesis.initialTopics.$authority===undefined?null:replayAuthority(genesis,this.#entries)
-      this.#authorityCoverage=native?.view.coverage??[]
-      this.#eligible=new Set(o.eligibleOperations??[])
-      for(const id of native?.view.coverage??[])this.#eligible.add(id)
-      for(const entry of this.#entries)try{
-        const {policy,batch}=validateOutboxOperation(genesis,entry.core)
-        const authority=outboxAuthority(policy,o.source)
-        const observed=o.observationContext.values[observationContextKey(authority,outboxGrantProjection(policy,batch))] as {status?:unknown;result?:{present?:unknown;value?:unknown}}|undefined
-        const value=policy.authority==='self'&&native?queryAuthority(native.view,o.source,{kind:'grant',generation:batch.generation}):observed?.status==='verified'&&observed.result?.present===true?observed.result.value:null
-        if(outboxGrantMatches(value,o.source,bytesToHex(entry.core.author),batch,authority))this.#eligible.add(bytesToHex(entry.opId))
-      }catch{/* ordinary source operation requires replayed membership */}
-      this.#pending=[...new Set(this.#entries.filter(e=>!this.#eligible.has(bytesToHex(e.opId))).map(e=>bytesToHex(e.core.author)))].sort()
+      this.#authorityCoverage=authorityPolicyOf(genesis)===undefined?[]:this.#entries.map(entry=>bytesToHex(entry.opId)).sort()
       this.#footprint={...o.observationContext.values}
-      this.#key=canonicalJson({source:o.source,genesisRef:o.genesisRef,scope:o.scope,context:o.observationContext.digest,eligibility:jsonDigest([...o.eligibleOperations??[]].sort()).hash,authority:native===null?null:jsonDigest(native.view as unknown as JsonValue).hash})
-      this.#kernel=this.#newKernel()
-      await this.#kernel.materialize([])
-      // Only a prefix recomputed locally under identical complete authority/context can resume.
-      for(let i=this.#pages.length-1;i>=0;i--){const p=this.#pages[i]!,known=this.#cache.prefixes.get(this.#key+':'+p.ref);if(known&&known.count===p.page.start+p.page.operations.length&&await this.#kernel.restoreVerifiedFrontier(known.token)){this.#resumed=true;this.#position=known.count;this.#eligible=new Set([...this.#eligible,...known.eligible]);Object.assign(this.#footprint,known.footprint);break}}
+      this.#key=canonicalJson({source:o.source,genesisRef:o.genesisRef,scope:o.scope,context:o.observationContext.digest,input:jsonDigest(this.#entries.map(entry=>bytesToHex(entry.opId))).hash})
+      const initial=this.#newKernel()
+      try { await this.#materialize(initial,[]) }
+      catch(error) { initial.dispose();throw error }
+      this.#kernel=initial
+      const entriesById=new Map(this.#entries.map(entry=>[bytesToHex(entry.opId),entry]))
+      this.#commands=(await initial.fixedReplayCommandIds()).map(id=>{
+        const entry=entriesById.get(id)
+        if(entry===undefined)throw new MissingDependencyError(id,'op',undefined,o.source)
+        return entry
+      })
+      // A prefix capability is reusable only for this exact full input cut, context and selected plan.
+      const candidates=[...this.#cache.prefixes].filter(([key,value])=>key.startsWith(this.#key+':')&&value.count<=this.#commands.length)
+        .sort((a,b)=>b[1].count-a[1].count)
+      for(const [,known] of candidates)if(await initial.restoreVerifiedFrontier(known.token)) {
+        this.#resumed=true;this.#position=known.count;Object.assign(this.#footprint,known.footprint);break
+      }
       return false
     }
-    if(this.#check){
-      const reducers=this.#kernel.topic('$reducers') as {topics?:Record<string,unknown>}|null
-      if(!reducers?.topics?.$admission){for(const author of this.#pending)this.#eligible.add('author:'+author);this.#queryAt=this.#pending.length}
-      if(this.#queryAt<this.#pending.length){
-        const author=this.#pending[this.#queryAt++]!
-        if(!this.#eligible.has('author:'+author)&&await this.#kernel.query('$admission',{kind:'can',capability:'member',actor:author},undefined,undefined,{consensus:true})===true)this.#eligible.add('author:'+author)
-        if(this.#exposureRead)throw new Error('OBSERVATION_EXPOSURE_DEPENDENCY_UNSUPPORTED')
-        return false
+    if(this.#position<this.#commands.length){
+      const pageEnd=Math.min(this.#commands.length,(Math.floor(this.#position/64)+1)*64)
+      let end=this.#position,remaining=o.fuelBudget
+      while(end<pageEnd) {
+        const entry=this.#commands[end]!
+        const cost=assertObservationReplayStepBudget(genesis,entry,o.fuelBudget,o.maxMemoryBytes)
+        if(cost>remaining)break
+        remaining-=cost;end++
       }
-      this.#check=false;this.#queryAt=0
-    }
-    if(this.#position<this.#entries.length){
-      const entry=this.#entries[this.#position]!
-      assertObservationReplayStepBudget(genesis,entry,o.fuelBudget,o.maxMemoryBytes)
-      // Fold only through opaque local capabilities, keeping this work unit one original op.
-      const token=this.#kernel.exportVerifiedFrontier(),next=this.#newKernel()
-      try{
-        if(!await next.restoreVerifiedFrontier(token))throw new Error('OBSERVATION_PREFIX_INVALID')
-        for(;;){
-          const result=await next.materialize([entry])
-          if(result.stuck)throw new Error('REPLAY_REDUCER_STUCK')
-          if(!result.pendingDependencies.length)break
-          for(const dependency of result.pendingDependencies){const hash=dependency.slice(dependency.indexOf('/')+1);if(!await o.cas.ensureLoaded(hash,'public'))throw new MissingDependencyError(hash,'cas')}
-        }
-      }catch(error){
-        next.dispose()
-        if(this.recoverMissingCache(error))return false
-        throw error
-      }
-      this.#kernel.dispose();this.#kernel=next;this.#position++;this.#check=true
+      // Reusing the same sandbox keeps module compilation and immutable interpretation state warm.
+      // The supplied inputs are always the cumulative selected prefix; omitted original facts remain
+      // bound by the fixed interpretation cut and authenticated coverage.
+      try { await this.#materialize(this.#kernel,this.#commands.slice(0,end)) }
+      catch(error) { if(this.recoverMissingCache(error))return false;throw error }
+      this.#position=end
       if(this.#exposureRead)throw new Error('OBSERVATION_EXPOSURE_DEPENDENCY_UNSUPPORTED')
-      const page=this.#pages.find(p=>p.page.start+p.page.operations.length===this.#position)
-      if(page){this.#cache.prefixes.set(this.#key+':'+page.ref,{token:next.exportVerifiedFrontier(),eligible:[...this.#eligible],footprint:structuredClone(this.#footprint),count:this.#position,bytes:JSON.stringify(next.exportMaterializedCache({suffix:false}),(_key:string,value:unknown)=>typeof value==='bigint'?value.toString():value).length*2+JSON.stringify(this.#footprint).length*2+this.#eligible.size*140});trim(this.#cache.prefixes,32)}
+      if(end===pageEnd) {
+        this.#cache.prefixes.set(this.#key+':'+end,{token:this.#kernel.exportVerifiedFrontier(),
+          footprint:structuredClone(this.#footprint),count:end,
+          bytes:JSON.stringify(this.#kernel.exportMaterializedCache({suffix:false}),(_key:string,value:unknown)=>typeof value==='bigint'?value.toString():value).length*2+JSON.stringify(this.#footprint).length*2})
+        trim(this.#cache.prefixes,32)
+      }
       return false
     }
-    if(this.#pending.some(author=>!this.#eligible.has('author:'+author)))throw new Error('OBSERVATION_CONTRIBUTOR_NOT_ADMITTED')
     const headers=this.#entries.map(e=>({opId:bytesToHex(e.opId),author:bytesToHex(e.core.author),authorTimestampMs:e.core.authorTimestampMs,visibility:e.core.visibility}))
-    const decision=await evaluateAdmission({logId:o.source,ops:headers,policyOps:headers,evidence:[],pinnedFrontier:null,evaluator:this.#kernel.createAdmissionEvaluator(),unfilteredOpIds:nativeOperationIds(genesis,this.#entries)})
+    const decision=await evaluateAdmission({logId:o.source,ops:headers,policyOps:headers,evidence:[],pinnedFrontier:null,evaluator:this.#kernel.createAdmissionEvaluator()})
     if(decision.excludedOpIds.size)throw new Error('OBSERVATION_HISTORY_POLICY_UNSUPPORTED')
     if(this.#exposureRead)throw new Error('OBSERVATION_EXPOSURE_DEPENDENCY_UNSUPPORTED')
     this.#done=true;return true
   }
+  async #materialize(kernel:TopicKernel,inputs:readonly OperationSequenceEntry[]):Promise<void> {
+    for(;;) {
+      const result=await kernel.materialize(inputs)
+      if(result.stuck)throw new Error('REPLAY_REDUCER_STUCK')
+      if(!result.pendingDependencies.length)return
+      for(const dependency of result.pendingDependencies) {
+        const at=dependency.indexOf('/'),kind=dependency.slice(0,at),hash=dependency.slice(at+1)
+        if(kind==='history'||kind==='op')throw new MissingDependencyError(hash,'op',undefined,this.options.source)
+        if(kind!=='cas'&&kind!=='module'&&kind!=='sqlite')throw new Error('OBSERVATION_DEPENDENCY_UNSUPPORTED:'+dependency)
+        if(!await this.options.cas.ensureLoaded(hash,'public'))throw new MissingDependencyError(hash,kind)
+      }
+    }
+  }
   #newKernel():TopicKernel {
     const o=this.options
-    if(this.#factory)return this.#factory()
-    const kernel=TopicKernel.forFixedReplay({genesis:this.#genesis!,cas:o.cas,...o.sandboxOptions,observationContext:o.observationContext,blindHostMode:o.scope==='control',verificationMaxFuel:this.#genesis!.limits.maxFuel,nestedQueryMemo:false,
+    return TopicKernel.forFixedReplay({...sandboxOptionsOf(o.sandboxOptions??{}),genesis:this.#genesis!,cas:o.cas,observationContext:o.observationContext,blindHostMode:o.scope==='control',verificationMaxFuel:this.#genesis!.limits.maxFuel,nestedQueryMemo:false,
       onKeyExposureRead:()=>{this.#exposureRead=true},onObservationRead:(key,value)=>{this.#footprint[key]=structuredClone(value)}},this.#entries)
-    this.#factory=()=>kernel.forkFixedReplay()
-    return kernel
   }
   recoverMissingCache(error:unknown):boolean {
     if(!this.#resumed || !(error instanceof MissingDependencyError))return false
-    this.#kernel?.dispose();this.#kernel=undefined;this.#factory=undefined;this.#position=0;this.#queryAt=0;this.#check=true;this.#resumed=false;this.#done=false
+    this.#kernel?.dispose();this.#kernel=undefined;this.#commands=[];this.#position=0;this.#resumed=false;this.#done=false
     for(const key of this.#cache.prefixes.keys())if(key.startsWith(this.#key+':'))this.#cache.prefixes.delete(key)
     return true
   }

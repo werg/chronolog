@@ -35,14 +35,21 @@ export {
 } from '@chronolog/protocol/primitives'
 export {
   MAX_AUTHORITY_DELEGATION_DEPTH,
+  AUTHORITY_PROGRAM_REF,
+  AUTHORITY_INTERPRETATION_REF,
+  OUTBOX_PROGRAM_REF,
+  normalizeAuthorityPolicy,
+  normalizeOutboxPolicy,
   authorityCommandId,
+  authorityPolicyOf,
+  outboxPolicyOf,
   authorityDelegation,
   normalizeAuthorityCommand,
   normalizeAuthorityQuery,
   type AuthorityCommand,
   type AuthorityDelegateGrant,
   type AuthorityQuery,
-  type NativeAuthorityPolicy,
+  type AuthorityPolicy,
 } from '@chronolog/protocol'
 export { followObservation } from './sharing.js'
 export {
@@ -57,3 +64,8 @@ export {
   type CrossLogWatcher,
 } from './cross-log.js'
 
+
+export * from './application-binding.js'
+
+export { ObservationInputsRequiredError } from './observation-errors.js'
+export type { ObservationPacket, ObservationVerificationStep } from './observations.js'

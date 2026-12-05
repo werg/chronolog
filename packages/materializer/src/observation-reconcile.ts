@@ -1,10 +1,8 @@
 import {verifyPublicObservation,verifiedObservationCoverage} from './observation-verifier.js'
-import {verifyAuthoritySequence} from './authority-sequence.js'
 import {bytesToHex} from '@chronolog/canonical'
-import {decodeSignedOperation,verifySignedOperation,canonicalJson,type JsonValue,type SignedOperation} from '@chronolog/protocol'
+import {canonicalJson,type JsonValue,type SignedOperation} from '@chronolog/protocol'
 import {joinObservationCoverage,normalizeObservationCertificate,putObservationCertificate,observationKnowledgeDomain,observationCoverageRelation,type ObservationCertificate,type ObservationVerifierOptions,type ReplayObservationCertificate,readObservationCertificate,observationId,observationKnowledgeContributions} from './observations.js'
 import {VerifiedObservationContext} from './observation-context.js'
-import {readProofBlob} from './proof-blobs.js'
 import {FuelMeter} from './wasm-sandbox.js'
 import {readOperationSequenceRoot,readOperationSequenceGenesis,readOperationSequencePage,readOperationSequenceEntry,type OperationSequenceEntry} from './operation-sequence.js'
 import {createSequenceObservation} from './observation-sequence-verifier.js'
@@ -30,7 +28,13 @@ export async function reconcileReplayObservations(raw:readonly ObservationCertif
   const coverages=new Map<string,readonly string[]>(),verdicts:JsonValue[]=[]
   for(const c of support){const verdict=await verifyPublicObservation({...options,ref:await putObservationCertificate(options.cas,c)});coverages.set(observationId(c),verifiedObservationCoverage(verdict));verdicts.push(verdict)}
   const coverageOf=(c:ObservationCertificate)=>coverages.get(observationId(c))??[]
-  const required=joinObservationCoverage(support.map(coverageOf)),replayable=support.filter((c):c is ReplayObservationCertificate=>'replay' in c),first=replayable[0]
+  const required=joinObservationCoverage(support.map(coverageOf)),replayable=support.filter((c):c is ReplayObservationCertificate=>'replay' in c)
+  for(const certificate of support) if('outbox' in certificate) {
+    const execution=await readObservationCertificate(options.cas,certificate.outbox.executionRef)
+    if(!('replay' in execution))throw new Error('OUTBOX_EXECUTION_REQUIRED')
+    if(!replayable.some(c=>observationId(c)===observationId(execution)))replayable.push(execution)
+  }
+  const first=replayable[0]
   if(!first){if(certificates.some(c=>observationCoverageRelation(coverageOf(c),required)==='equal'))return null;throw new Error('OBSERVATION_UNION_WITNESS_UNAVAILABLE')}
   const observationRefs=[...new Set(options.observationRefs??first.replay.observationRefs)].sort()
   const context=VerifiedObservationContext.fromVerifiedVerdicts(support.map(observationId),verdicts)
@@ -41,20 +45,7 @@ export async function reconcileReplayObservations(raw:readonly ObservationCertif
     const read=await readReplaySequenceWitness(c,options);genesis=read.genesis
     for(const entry of read.entries){const id=bytesToHex(entry.opId),previous=entries.get(id);if(!previous || bytesToHex(entry.signed.signature)<bytesToHex(previous.signed.signature))entries.set(id,entry)}
   }
-  for(const c of support)if('native' in c && c.result.present){const signed=decodeSignedOperation(await readProofBlob(options.cas,c.native.operationRef,65536,new FuelMeter(options.fuelBudget)));const input=await verifySignedOperation(signed);entries.set(bytesToHex(input.opId),{...input,signed})}
-  for(const c of support)if('authority' in c)for(const entry of(await verifyAuthoritySequence(options.cas,c.authority.historyRef,options.fuelBudget)).operations)entries.set(bytesToHex(entry.opId),entry)
   if(required.some(id=>!entries.has(id)))throw new Error('OBSERVATION_UNION_WITNESS_UNAVAILABLE')
-  const eligibilityRefs=new Set<string>(),eligible=new Set<string>()
-  for(const c of replayable)for(const ref of c.eligibilityRefs??[]){
-    const support=await readObservationCertificate(options.cas,ref),verdict=await verifyPublicObservation({...options,ref}),coverage=verifiedObservationCoverage(verdict)
-    coverages.set(observationId(support),coverage);eligibilityRefs.add(ref);for(const id of coverage)eligible.add(id)
-  }
-  for(const c of [...support].sort((a,b)=>coverageOf(b).length-coverageOf(a).length || observationId(a).localeCompare(observationId(b)))){
-    if(!('replay' in c) && !('authority' in c) && !('native' in c&&c.result.present))continue
-    const coverage=coverageOf(c)
-    if(coverage.some(id=>!eligible.has(id))){eligibilityRefs.add(await putObservationCertificate(options.cas,c));for(const id of coverage)eligible.add(id)}
-  }
-  if(eligibilityRefs.size>16)throw new Error('OBSERVATION_ELIGIBILITY_REFS_INVALID')
   const operations:SignedOperation[]=[...entries.values()].map(e=>e.signed)
-  return createSequenceObservation({...options,genesis:genesis!,operations,scope:first.replay.scope,projection:firstCertificate.projection,observationRefs,eligibilityRefs:[...eligibilityRefs].sort()})
+  return createSequenceObservation({...options,genesis:genesis!,operations,scope:first.replay.scope,projection:firstCertificate.projection,observationRefs})
 }

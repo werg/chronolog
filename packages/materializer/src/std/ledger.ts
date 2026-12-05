@@ -1,4 +1,5 @@
 export const STD_LEDGER_SOURCE = `
+import { componentProgram } from 'chronolog/reducer';
 function hasCap(ctx, cap, author) {
   return ctx.can(cap, author);
 }
@@ -40,7 +41,7 @@ function availableBalance(state, accountId, nowMs) {
  * - Expiring holds/escrows (automatically release when authorTimestampMs > expiresAtMs)
  * - Offline Escrow CRDT allowances (grantee spends autonomously offline up to reserved quota)
  */
-export const doubleEntryLedger = {
+export const doubleEntryLedgerComponent = {
   reduce(state, tx, ctx) {
     const cur = normalizeState(state);
     const input = tx.payload;
@@ -245,7 +246,7 @@ export const doubleEntryLedger = {
     const cur = normalizeState(state);
     const q = input && typeof input === 'object' ? input : {};
     const atMs = Number.isSafeInteger(q.atMs) ? q.atMs : 0;
-    const kind = q.query || q.kind || 'balances';
+    const kind = q.query || 'balances';
     if (kind === 'account' && typeof q.id === 'string') {
       const a = cur.accounts[q.id];
       if (!a) return null;
@@ -270,7 +271,7 @@ export const doubleEntryLedger = {
     const postingItem = { type: 'object', properties: { account: { type: 'string' }, delta: { type: 'integer' } }, required: ['account', 'delta'] };
     return {
       commands: [
-        { name: 'createAccount', description: 'Create a ledger account.', input: { type: 'object', properties: { id: { type: 'string' }, currency: { type: 'string' }, allowNegative: { type: 'boolean' } }, required: ['id'] } },
+        { name: 'createAccount', description: 'Create a ledger account.', input: { type: 'object', properties: { id: { type: 'string' }, currency: { type: 'string' }, allowNegative: { type: 'boolean' }, owner: { type: 'string' } }, required: ['id'] } },
         { name: 'post', description: 'Submit balanced double-entry postings.', input: { type: 'object', properties: { postings: { type: 'array', items: postingItem }, memo: { type: 'string' } }, required: ['postings'] } },
         { name: 'hold', description: 'Reserve funds in an expiring hold/escrow.', input: { type: 'object', properties: { holdId: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' }, amount: { type: 'integer' }, expiresAtMs: optInt }, required: ['from', 'to', 'amount'] } },
         { name: 'captureHold', description: 'Settle an active hold.', input: { type: 'object', properties: { holdId: { type: 'string' }, amount: { type: 'integer' } }, required: ['holdId'] } },
@@ -280,6 +281,7 @@ export const doubleEntryLedger = {
         { name: 'reclaimAllowance', description: 'Reclaim unused funds from an allowance.', input: { type: 'object', properties: { allowanceId: { type: 'string' } }, required: ['allowanceId'] } },
       ],
       queries: [
+        { name: 'account', description: 'Read one account and its available balance.', input: { type: 'object', properties: { id: { type: 'string' }, atMs: { type: 'integer' } }, required: ['id'] } },
         { name: 'balances', description: 'Read posted and available balances.', input: { type: 'object', properties: { atMs: { type: 'integer' } } } },
         { name: 'allowances', description: 'List active offline spending allowances.', input: { type: 'object', properties: { grantee: { type: 'string' } } } },
         { name: 'holds', description: 'List holds and escrows.', input: { type: 'object', properties: {} } },
@@ -288,4 +290,6 @@ export const doubleEntryLedger = {
     };
   },
 };
+
+export const doubleEntryLedger = componentProgram(doubleEntryLedgerComponent);
 `.trimStart()

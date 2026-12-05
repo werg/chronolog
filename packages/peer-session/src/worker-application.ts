@@ -1,3 +1,4 @@
+import { observeOperation } from './operation-observer.js'
 import type { EphemeralSignal, SignalSubscribeOptions, SignalSendOptions, SignalPayload } from '@chronolog/signals'
 import type { JsonValue } from '@chronolog/protocol'
 import type { ApplicationEndpointBinding as InlineApplicationEndpointBinding, ApplicationEndpointContext as InlineApplicationEndpointContext } from './owner-types.js'
@@ -36,6 +37,7 @@ export interface WorkerApplicationReadView {
   readonly applicationId: string
   readonly revision: MaterializedRevision
   topic(name: string): Promise<JsonValue | null>
+  topicLastOpId(topic: string): Promise<string | null>
   query(topic: string, input?: JsonValue): Promise<JsonValue>
   readEvents(options?: ApplicationEventOptions): Promise<ReturnType<ApplicationReadView['readEvents']>>
   release(): Promise<void>
@@ -83,6 +85,7 @@ export class WorkerApplicationSession {
   readonly #statuses = new Set<(value: SessionStatus) => void>()
   readonly #changes = new Set<(value: ApplicationChange) => void>()
   readonly #extensions = new Set<(value: unknown) => void>()
+  readonly #facts = new Set<() => void>()
   readonly #ownedViews = new Set<string>()
   #next = 0
   #binding: InlineApplicationEndpointBinding | undefined
@@ -129,6 +132,7 @@ export class WorkerApplicationSession {
       const notice = message as OwnerNotice
       if (notice.topic === 'closed') { this.#detach(new Error(String(notice.value))); return }
       if (notice.topic === 'status') { this.#status = notice.value as SessionStatus; for (const listener of this.#statuses) { try { listener(this.status) } catch { /* ignore */ } } }
+      if (notice.topic === 'facts') for (const listener of this.#facts) { try { listener() } catch { /* ignore */ } }
       if (notice.topic === 'extension') for (const listener of this.#extensions) { try { listener(notice.value) } catch { /* ignore */ } }
       if (notice.topic === 'change') for (const listener of this.#changes) { try { listener(notice.value as ApplicationChange) } catch { /* ignore */ } }
     }
@@ -212,6 +216,7 @@ export class WorkerApplicationSession {
       applicationId: this.applicationId,
       revision: captured.revision,
       topic: name => { if (released) return Promise.reject(new Error('READ_VIEW_RELEASED')); return this.request('view.topic', [captured.id, name]) },
+      topicLastOpId: topic => { if (released) return Promise.reject(new Error('READ_VIEW_RELEASED')); return this.request('view.topicLastOpId', [captured.id, topic]) },
       query: (topic, input = null) => { if (released) return Promise.reject(new Error('READ_VIEW_RELEASED')); return this.request('view.query', [captured.id, topic, input]) },
       readEvents: evOptions => { if (released) return Promise.reject(new Error('READ_VIEW_RELEASED')); return this.request('view.events', [captured.id, evOptions ?? {}]) },
       release: () => { if (releasing !== undefined) return releasing; released = true; this.#ownedViews.delete(captured.id); return releasing = this.request<void>('view.release', [captured.id]) },
@@ -223,14 +228,11 @@ export class WorkerApplicationSession {
     return {
       async retry(id: string): Promise<WorkerApplicationOperation> { const value = await session.request<OperationIds>('operation.retry', [id]); return new WorkerApplicationOperation(value.id, value.operationId, session, value.stored) },
       async get(id: string): Promise<WorkerApplicationOperation | null> { const value = await session.request<OperationIds | null>('operation.get', [id]); return value === null ? null : new WorkerApplicationOperation(value.id, value.operationId, session, value.stored) },
-      async *subscribe(options: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<OperationInspection> {
-        const signal = options.signal === undefined ? session.signal : AbortSignal.any([session.signal, options.signal]); let dirty = true, wake: (() => void) | undefined
-        const invalidate = (): void => { dirty = true; wake?.() }; const stop = session.onChange(invalidate), stopStatus = session.onStatus(invalidate); signal.addEventListener('abort', invalidate)
-        try { while (!signal.aborted) { if (!dirty) await new Promise<void>(resolve => { wake = resolve }); if (signal.aborted) break; dirty = false; const operation = await session.operations.get(options.operationId); if (operation !== null) yield await operation.inspect() } } finally { stop(); stopStatus(); signal.removeEventListener('abort', invalidate) }
-      },
+      subscribe: (options: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<OperationInspection> => observeOperation(session, options),
     }
   }
 
+  onFacts(listener: () => void): () => void { this.#facts.add(listener); return () => { this.#facts.delete(listener) } }
   onStatus(listener: (status: SessionStatus) => void): () => void { this.#statuses.add(listener); listener(this.status); return () => { this.#statuses.delete(listener) } }
   onChange(listener: (change: ApplicationChange) => void): () => void { this.#changes.add(listener); return () => { this.#changes.delete(listener) } }
 

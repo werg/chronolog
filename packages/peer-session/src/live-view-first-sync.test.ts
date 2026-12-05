@@ -13,14 +13,15 @@ import type { ApplicationReadView } from './session-types.js'
 const reducer = (topic: string) => `
 export default {
   reduce(state, tx) {
-    return { ok: true, state: { count: ((state && state.count) || 0) + 1 }, events: [{ topic: '${topic}', payload: tx.payload }] };
+    return { ok: true, state: { count: ((state && state.count) || 0) + 1 }, events: [{ topic: '${topic}', payload: tx.payload.arguments }] };
   },
+  query(state, input, ctx) { return { obligations: (ctx.topic('obligation') || {}).count || 0, threads: (ctx.topic('thread') || {}).count || 0 }; },
 };
 `
 const command = (topic: string) => defineCommand({
   description: `Add ${topic}`,
   input: { type: 'object', properties: { i: { type: 'integer' } }, required: ['i'], additionalProperties: false },
-  prepare: input => [{ topic, input }],
+  topic, command: 'add',
 })
 async function readAll(view: ApplicationReadView, topic: string, pause: boolean): Promise<unknown[]> {
   const out: unknown[] = []
@@ -40,7 +41,7 @@ const dashboard = async (view: ApplicationReadView, pause = false) => ({
 const definition = defineApplication({
   id: 'live-view-first-sync', version: '1',
   commands: { addObligation: command('obligation'), addThread: command('thread'), addFixture: command('fixture') },
-  queries: { dashboard: defineQuery({ description: 'Counts', input: { type: 'null' }, read: (view: ApplicationReadView) => dashboard(view) }) },
+  queries: { dashboard: defineQuery({ description: 'Counts', input: { type: 'null' }, topic: 'fixture', query: 'dashboard' }) },
 })
 
 const closes: (() => Promise<void> | void)[] = []

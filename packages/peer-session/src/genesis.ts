@@ -1,4 +1,4 @@
-import { normalizeNativeAuthorityPolicy, type NativeAuthorityPolicy } from '@chronolog/protocol'
+import { normalizeAuthorityPolicy, type AuthorityPolicy } from '@chronolog/protocol'
 import { normalizeOutboxPolicy, type OutboxPolicy } from '@chronolog/protocol'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import {
@@ -16,6 +16,7 @@ import {
   type PutPackageInput,
 } from '@chronolog/records'
 import {
+  canonicalJson,
   DEFAULT_GENESIS_LIMITS,
   DEFAULT_RUNTIME_MANIFEST,
   encodeLogGenesis,
@@ -188,6 +189,8 @@ export interface BuildersSeed {
 }
 
 export interface CreateLogGenesisOptions {
+  /** Pinned selection/order/context program; defaults to chronological, or authorityChronological with `authority`. */
+  readonly interpretation?: { readonly module: string; readonly export?: string; readonly config?: JsonValue }
   readonly creator: LogMemberSeed
   readonly members?: readonly LogMemberSeed[]
   readonly privateLog?: boolean
@@ -249,9 +252,11 @@ export interface CreateLogGenesisOptions {
       readonly allowMutableReducer?: boolean
     }[]
   }
-  /** Optional initial on-log `$keys.policy` (minSuite, paddingBucketBytes, hideEnvelopeAuthor, rotateOnRemove, maxOpsPerEpoch). */
-  readonly authority?: NativeAuthorityPolicy
+  /** Install a sealed authority program and its pinned chronological interpretation/admission composition. */
+  readonly authority?: AuthorityPolicy
+  /** Install a sealed sender program with grant-based admission; `self` requires an authority policy. */
   readonly outbox?: OutboxPolicy
+  /** Optional initial on-log `$keys.policy` (minSuite, paddingBucketBytes, hideEnvelopeAuthor, rotateOnRemove, maxOpsPerEpoch). */
   readonly keysPolicy?: KeysPolicy
   readonly runtime?: RuntimeManifest
   /** Fuel defaults (`GenesisFuelDefaults`); `'metered'` when omitted. */
@@ -279,6 +284,12 @@ export interface CreatedLogGenesis {
 export async function createLogGenesis(options: CreateLogGenesisOptions): Promise<CreatedLogGenesis> {
   const privateLog = options.privateLog ?? true
   const runtime = options.runtime ?? DEFAULT_RUNTIME_MANIFEST
+  const authority = options.authority === undefined ? undefined : normalizeAuthorityPolicy(options.authority)
+  const outbox = options.outbox === undefined ? undefined : normalizeOutboxPolicy(options.outbox)
+  if (outbox?.authority === 'self' && authority === undefined) throw new Error('GENESIS_OUTBOX_AUTHORITY_REQUIRED')
+  if ((authority !== undefined || outbox !== undefined) && options.topics?.$admission !== undefined) {
+    throw new Error('GENESIS_AUTHORITY_ADMISSION_COMPOSITION_REQUIRED: authority/outbox options install a pinned admission composition; use its standard policy options or provide an explicit composition without these helpers')
+  }
   const casNodesMap = new Map<string, GenesisCasNode>()
   const imports: Record<string, string> = {}
 
@@ -473,16 +484,53 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     }
   }
 
+  // These programs have closed, builtin-only dependency graphs. Their seals bind executable
+  // code, policy and runtime without freezing unrelated application imports.
+  if (authority !== undefined) {
+    if (topicBindings.$authority !== undefined || initialTopics.$authority !== undefined) throw new Error('GENESIS_AUTHORITY_RESERVED')
+    topicBindings.$authority = {
+      module: STANDARD_IMPORT_REFS['chronolog/authority']!, export: 'authority', closedImports: true,
+      config: { policy: authority } as unknown as JsonValue,
+    }
+    initialTopics.$authority = {}
+    sealReducers.$authority = true
+  }
+  if (outbox !== undefined) {
+    if (topicBindings.$outbox !== undefined || initialTopics.$outbox !== undefined) throw new Error('GENESIS_OUTBOX_RESERVED')
+    topicBindings.$outbox = {
+      module: STANDARD_IMPORT_REFS['chronolog/outbox']!, export: 'sender', closedImports: true,
+      config: { policy: outbox } as unknown as JsonValue,
+    }
+    initialTopics.$outbox = {}
+    sealReducers.$outbox = true
+  }
+  if (authority !== undefined || outbox !== undefined) {
+    topicBindings.$admission = {
+      module: STANDARD_IMPORT_REFS[outbox === undefined ? 'chronolog/authority' : 'chronolog/outbox']!,
+      export: 'admission', closedImports: true,
+      config: {
+        ...(authority === undefined ? {} : { authority }),
+        ...(outbox === undefined ? {} : { outbox }),
+      } as unknown as JsonValue,
+    }
+    sealReducers.$admission = true
+  }
+
   const fuel = fuelDefaultsOf(options.fuel ?? fuelDefaultFromEnv())
   // Code this genesis pins: every import that is not a standard module of the same hash.
   const ownRefs = new Set(Object.entries(imports).filter(([spec, ref]) => !standardSpecs.has(spec) || STANDARD_IMPORT_REFS[spec] !== ref).map(([, ref]) => ref))
   const unmetered = new Set(fuel.unmetered)
-  if (fuel.allowOwnCode) for (const ref of ownRefs) unmetered.add(ref)
+  // Compile resource policy into the signed definition. Runtime permission never depends on
+  // the host release's current or historical standard-library registry.
+  if (fuel.allowOwnCode) for (const ref of Object.values(imports)) unmetered.add(ref)
   for (const [topicName, binding] of Object.entries(topicBindings)) {
     const explicit = topicName.startsWith('$') ? undefined : options.topics?.[topicName]?.fuel
     const ref = imports[binding.module] ?? binding.module
     const policy = explicit ?? (topicName.startsWith('$') ? fuel.control : ownRefs.has(ref) ? fuel.application : 'inherit')
-    if (policy !== 'inherit') topicBindings[topicName] = { ...binding, fuel: policy }
+    if (policy !== 'inherit') {
+      topicBindings[topicName] = { ...binding, fuel: policy }
+      if (policy.mode === 'unmetered' && (fuel.allowOwnCode || Object.values(STANDARD_IMPORT_REFS).includes(ref))) unmetered.add(ref)
+    }
   }
   const fuelPolicyUsed = unmetered.size > 0 || Object.values(topicBindings).some(b => b.fuel !== undefined)
   initialTopics.$reducers = {
@@ -493,18 +541,24 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     ...(unmetered.size > 0 ? { unmetered: [...unmetered].sort() } : {}),
   }
 
-  if (options.authority !== undefined) {
-    if (topicBindings.$authority !== undefined || initialTopics.$authority !== undefined) throw new Error('GENESIS_AUTHORITY_RESERVED')
-    initialTopics.$authority = normalizeNativeAuthorityPolicy(options.authority) as unknown as JsonValue
+  const requestedInterpretation = options.interpretation ?? (authority === undefined
+    ? { module: 'chronolog/interpretation', export: 'chronological' }
+    : { module: 'chronolog/interpretation', export: 'authorityChronological', config: { authority } as unknown as JsonValue })
+  const interpretation = {
+    module: imports[requestedInterpretation.module] ?? requestedInterpretation.module,
+    export: requestedInterpretation.export ?? 'chronological',
+    ...(requestedInterpretation.config === undefined ? {} : { config: requestedInterpretation.config }),
   }
-  if (options.outbox !== undefined) {
-    if (topicBindings.$outbox !== undefined || initialTopics.$outbox !== undefined) throw new Error('GENESIS_OUTBOX_RESERVED')
-    initialTopics.$outbox = normalizeOutboxPolicy(options.outbox) as unknown as JsonValue
+  if (authority !== undefined && (interpretation.module !== STANDARD_IMPORT_REFS['chronolog/interpretation'] ||
+      interpretation.export !== 'authorityChronological' ||
+      canonicalJson(interpretation.config ?? null) !== canonicalJson({ authority } as unknown as JsonValue))) {
+    throw new Error('GENESIS_AUTHORITY_INTERPRETATION: authority requires the pinned authorityChronological interpretation and matching policy')
   }
   const salt = options.salt ?? crypto.getRandomValues(new Uint8Array(16))
   const genesis: LogGenesis = {
     version: 1,
     privateLog,
+    interpretation,
     initialTopics,
     limits: { ...DEFAULT_GENESIS_LIMITS, ...options.limits },
     salt,

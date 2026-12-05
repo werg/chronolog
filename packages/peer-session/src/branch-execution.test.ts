@@ -21,7 +21,7 @@ async function fixture() {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const receipt = (n: number, topics: readonly string[], outcome: 'accepted' | 'rejected' = 'accepted') => ({
     outcome, code: outcome === 'rejected' ? 'denied' : null,
-    stamp: { opId: id(n), author, authorTimestampMs: String(n), generation: 0 }, topics, logId, operationId: `op-${n}`,
+    stamp: { opId: id(n), author, authorTimestampMs: String(n), generation: 0 }, topics, logId, operationId: `op-${n}`, requestKey: executionHandle(logId, 'encrypted/default', author, `op-${n}`),
   })
   const source = await commitExecutionPartition(cas, {}, 'default', {
     ops: {
@@ -32,7 +32,7 @@ async function fixture() {
       [id(12)]: { effect: { kind: 'operation', topics: ['secret'] } },
       [id(13)]: { effect: { kind: 'history', topics: ['notes', 'secret'] } },
     },
-    handles: Object.fromEntries([1, 2, 3].map(n => [executionHandle(logId, 'encrypted', author, `op-${n}`), { opId: id(n) }])),
+    handles: Object.fromEntries([1, 2, 3].map(n => [executionHandle(logId, 'encrypted/default', author, `op-${n}`), { opId: id(n), payload: id(n + 100) }])),
     topicHeads: { notes: id(3), secret: id(3) },
     authorHeads: { [author]: receipt(3, ['notes', 'secret']).stamp },
     epochCounts: { [`${logId}:default:0`]: 2 },
@@ -55,6 +55,7 @@ describe('fork execution-state projection', () => {
         topics: ['notes', 'secret'], guardTopics: ['notes', 'secret'], guards: 'project',
       })
       expect((await readAllExecutionOps(cas, joined.default!)).get(id(11))?.effect).toEqual({ kind: 'operation', topics: ['notes', 'secret'] })
+      expect((await readAllExecutionHandles(cas, joined.default!)).get(executionHandle(logId, 'encrypted/default', author, 'op-1'))).toEqual({ opId: id(1), payload: id(101) })
       for (const topic of ['notes', 'secret'] as const) {
         const selected = await projectBranchExecutionState(cas, {
           source: joined, sourceTopics, sourcePrivate: true,
@@ -66,9 +67,9 @@ describe('fork execution-state projection', () => {
     }
   })
 
-  it('retains atomic protection for a logical handle shared by independent groups', async () => {
+  it('retains the original logical handle when one inherited request footprint spans projected groups', async () => {
     const { cas, sourceTopics } = await fixture()
-    const handle = executionHandle(logId, 'encrypted', author, 'shared')
+    const handle = executionHandle(logId, 'encrypted/default', author, 'shared')
     const first = await commitExecutionPartition(cas, {}, id(21), { handles: { [handle]: { effect: { kind: 'history', topics: ['notes'] } } } })
     const source = await commitExecutionPartition(cas, first, id(22), { handles: { [handle]: { effect: { kind: 'operation', topics: ['secret'] } } } })
     const groupedTopics = { ...sourceTopics, $reducers: reducers(['notes', 'secret'], { notes: id(21), secret: id(22) }) }
@@ -95,7 +96,7 @@ describe('fork execution-state projection', () => {
     const handles = await readAllExecutionHandles(cas, root)
     const desc = readExecutionPartitionSync(cas, root)
     expect([...ops.entries()].filter(([, e]) => e.receipt !== undefined).map(([k]) => k)).toEqual([id(1)])
-    expect(Object.fromEntries(handles)).toEqual({ [executionHandle(logId, 'encrypted', author, 'op-1')]: { opId: id(1) } })
+    expect(Object.fromEntries(handles)).toEqual({ [executionHandle(logId, 'encrypted/default', author, 'op-1')]: { opId: id(1), payload: id(101) } })
     expect(desc.topicHeads).toEqual({ notes: id(3) })
     expect(desc.authorHeads).toEqual({ [author]: { opId: id(1), author, authorTimestampMs: '1', generation: 0 } })
     expect(ops.get(id(11))?.effect).toEqual({ kind: 'operation', topics: ['notes'] })

@@ -14,7 +14,7 @@ it('presentation never becomes authority and converges independently of candidat
       try{
         const owner=await openApplicationDevice({store:new MemoryBytesStore(),create:true})
         const gen=await createLogGenesis({creator:{publicKey:owner.identity.publicKey,wrapKey:owner.wrapKey.publicKey,administrator:true,writer:true,reader:true},privateLog:false,
-          admission:{mode:paranoid?'paranoid':'attested'},imports:{kv:`export default {reduce(state,tx){return {ok:true,state:{...state,[tx.payload.key]:tx.payload.value}}},query(state){return state??{}}}`},topics:{notes:{module:'kv',initialState:{}}}})
+          admission:{mode:paranoid?'paranoid':'attested'},imports:{kv:`export default {reduce(state,tx){return {ok:true,state:{...state,[tx.payload.arguments.key]:tx.payload.arguments.value}}},query(state){return state??{}}}`},topics:{notes:{module:'kv',initialState:{}}}})
         const open=async()=>{
           const device=await openApplicationDevice({store:new MemoryBytesStore(),create:true,managedSigner:owner.identity,managedWrapKey:owner.wrapKey})
           const session=await createApplicationSession({device,genesis:gen.genesisBytes,casNodes:gen.casNodes});sessions.push(session);return session

@@ -21,7 +21,7 @@ export default {
   reduce(state, tx) {
     const db = openDb(state);
     db.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)', [], { mode: 'admin' });
-    db.exec('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v', [tx.payload.k, tx.payload.v], { mode: 'admin' });
+    db.exec('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v', [tx.payload.arguments.k, tx.payload.arguments.v], { mode: 'admin' });
     return { ok: true, state: db.commit() };
   },
   query(state) {

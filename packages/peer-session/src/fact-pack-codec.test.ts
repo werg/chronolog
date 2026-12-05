@@ -19,11 +19,11 @@ describe('fact-pack index metadata', () => {
       record(1, parent), record(2, child), record(3, child, 'shared-name', other),
     ]]).encode())
     expect(bytesToHex(facts.logIdAt(facts.recordsOf(record(1, parent).opId)[0]!))).toBe(parent)
-    expect(facts.ownOpId(parent, author, 'shared-name')).toBe(record(1, parent).opId)
-    expect(facts.ownOpId(child, author, 'shared-name')).toBe(record(2, child).opId)
-    expect(facts.ownOpId(child, other, 'shared-name')).toBe(record(3, child).opId)
-    expect(facts.ownOpId(parent, author, 'shared-name')).toBe(record(1, parent).opId)
-    expect(facts.ownOpId(parent, other, 'shared-name')).toBeUndefined()
+    expect(facts.ownOpId(parent, author, 'encrypted/default', 'shared-name')).toBe(record(1, parent).opId)
+    expect(facts.ownOpId(child, author, 'encrypted/default', 'shared-name')).toBe(record(2, child).opId)
+    expect(facts.ownOpId(child, other, 'encrypted/default', 'shared-name')).toBe(record(3, child).opId)
+    expect(facts.ownOpId(parent, author, 'encrypted/default', 'shared-name')).toBe(record(1, parent).opId)
+    expect(facts.ownOpId(parent, other, 'encrypted/default', 'shared-name')).toBeUndefined()
   })
 
   it('round-trips UTF-8 operation names and rejects an invalid target index or offset', () => {

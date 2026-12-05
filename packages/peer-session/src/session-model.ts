@@ -51,6 +51,8 @@ export interface SimulationResult {
   readonly outcome: 'accepted' | 'rejected'
   readonly rejectionCode: string | null
   readonly rejectionDetail?: string
+  /** The accepted effect records a conflict instead of the proposed update. */
+  readonly conflictRecorded?: boolean
   readonly events: readonly ApplicationEvent[]
   readonly changedTopics: readonly string[]
   readonly stateRoot: string

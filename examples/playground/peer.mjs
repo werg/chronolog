@@ -58,7 +58,7 @@ async function handle({ action, input }) {
         const op = await session.inspectOperation(id)
         return { id, name, time: String(op.authorTimestampMs), outcome: op.materialized.rejectionCode ?? op.materialized.outcome }
       }))
-      const waitlist = await session.query('seats', { sql: 'SELECT name FROM waitlist ORDER BY name', format: 'objects' })
+      const waitlist = await session.query('seats.sql', { sql: 'SELECT name FROM waitlist ORDER BY name', format: 'objects' })
       return { holder: await seatHolder(session), waitlist: waitlist.value.rows.map(row => row.name),
         history, root: session.partitionRoots().public.stateRoot, rule: admissionQuery[input] }
     }

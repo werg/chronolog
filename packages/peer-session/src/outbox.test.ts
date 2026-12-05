@@ -6,7 +6,7 @@ import { createApplicationSession } from './runtime.js'
 import { createLogGenesis } from './genesis.js'
 import { createApplicationOwner } from './session-owner.js'
 import { WorkerApplicationSession } from './worker-application.js'
-import {authorityCommandId,type AuthorityCommand} from '@chronolog/protocol'
+import {authorityCommandId,decodeSignedOperation,decodeOperationCore,operationIdDigest,signOperationCore,encodeSignedOperation,bytesToHex,type AuthorityCommand} from '@chronolog/protocol'
 
 const sessions: ApplicationSession[] = []
 const attachments: (() => Promise<void>)[] = []
@@ -48,6 +48,7 @@ describe('Outbox session delivery', () => {
       recipientPublicKey: targetDevice.wrapKey.publicKey, recipientEpoch: 0, messages: [{ kind: 'hello', text: 'Grüße 🌿' }, { kind: 'secret-sibling', text: 'never delivered' }] })
     expect(sent.count).toBe(2)
     expect((await source.outbox.retry('hello-1')).operation.id).toBe(sent.operation.id)
+    await expect(source.outbox.send({ operationId: 'hello-1', authority: grant.packet, generation: grant.generation, target: target.logId, channel: 'messages', recipientPublicKey: targetDevice.wrapKey.publicKey, recipientEpoch: 0, messages: ['changed intent'] })).rejects.toThrow('OUTBOX_OPERATION_ID_CONFLICT')
     await source.close()
     source = await createApplicationSession({ device: await openApplicationDevice({ store: sourceStore }), genesis: sourceGenesis.genesisBytes })
     sessions.push(source)
@@ -56,7 +57,7 @@ describe('Outbox session delivery', () => {
     let chunk:typeof packet={...packet,casNodes:packet.casNodes.slice(0,1)}
     let verification:string|undefined,turns=0
     for(;;){
-      const step=await client.observations.verifyStep(chunk,{verification});verification=step.verification
+      const step=await client.observations.verifyStep(chunk,{verification});if(step.status==='requires-inputs')throw new Error(JSON.stringify(step));verification=step.verification
       if(step.status==='verified')break
       if(++turns>256)throw new Error('test hydration did not finish')
       chunk={...packet,casNodes:await source.outbox.readNodes(step.missing)}
@@ -68,21 +69,41 @@ describe('Outbox session delivery', () => {
     expect(await source.outbox.preparedTransfers()).toEqual([])
     expect(opening.value).toEqual({ kind: 'hello', text: 'Grüße 🌿' })
     for (let i = 0; i < 2; i++) {
-      const op = await client.submit({ awaitMaterialized: true, updates: [{ topic: 'inbox', input: { ...opening } }] })
+      const op = await client.submit({ awaitMaterialized: true, updates: [{ topic: 'inbox', input: { command: 'receive', arguments: { ...opening } } }] })
       expect(await op.materialized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
     }
-    const rows = (await target.query('inbox')).value as Record<string, unknown>
+    const rows = (await target.query('inbox', { query: 'messages', arguments: {} })).value as Record<string, unknown>
     expect(Object.keys(rows)).toHaveLength(1)
     expect(Object.values(rows)[0]).toMatchObject({ value: opening.value, source: source.logId, channel: 'messages' })
-    // Ordinary execution can depend on its own isolated native message domain.
+    // A lower-hash equivalent nonce arrives after the recipient has committed the effect.
+    // Full-cut reconciliation may change provenance, but never the logical projection or row ID.
+    const original = (await source.exportFacts()).publicOps.map(decodeSignedOperation).find(signed => bytesToHex(operationIdDigest(signed.coreBytes)) === sent.operation.id)!
+    const core = decodeOperationCore(original.coreBytes)
+    let alias = original
+    for (let nonce = 1; bytesToHex(operationIdDigest(alias.coreBytes)) >= sent.operation.id; nonce++) {
+      if (nonce > 128) throw new Error('test could not construct lower nonce alias')
+      alias = await signOperationCore({ ...core, nonce: new Uint8Array(16).fill(nonce) }, source.device.identity.privateKey)
+    }
+    await source.mergeFacts({ publicOps: [encodeSignedOperation(alias)], encryptedEnvelopes: [], casNodes: [], retentions: [], evidence: [] })
+    const aliasPacket = await source.outbox.export(bytesToHex(operationIdDigest(alias.coreBytes)), 0)
+    expect(aliasPacket.certificate.projection).toEqual(packet.certificate.projection)
+    await target.observations.receive(aliasPacket)
+    expect(await target.observations.reconcile()).toMatchObject({ pending: 0 })
+    expect((await target.query('inbox', { query: 'messages', arguments: {} })).value).toEqual(rows)
+    expect(await target.outbox.open(aliasPacket)).toEqual(opening)
+    const repeated = await target.submit({ awaitMaterialized: true, updates: [{ topic: 'inbox', input: { command: 'receive', arguments: { ...opening } } }] })
+    expect((await repeated.materialized()).outcome).toBe('accepted')
+    expect((await target.query('inbox', { query: 'messages', arguments: {} })).value).toEqual(rows)
+    // Same-owner consumption reads the accepted sender program at the same immutable cut.
     const selfSend = await source.outbox.send({ operationId: 'self-inbox', authority: grant.packet, generation: grant.generation,
       target: source.logId, channel: 'messages', recipientPublicKey: source.device.wrapKey.publicKey, recipientEpoch: 0,
-      messages: ['same-origin independent lane'] })
+      messages: ['same-owner certified message'] })
     const selfOpening = await source.outbox.open(await source.outbox.export(selfSend.operation.id, 0))
-    const selfConsume = await source.submit({ awaitMaterialized: true, updates: [{ topic: 'inbox', input: { ...selfOpening } }] })
+    const selfConsume = await source.submit({ awaitMaterialized: true, updates: [{ topic: 'inbox', input: { command: 'receive', arguments: { ...selfOpening } } }] })
     expect((await selfConsume.materialized()).outcome).toBe('accepted')
     await target.observations.receive(await source.observations.export({ kind: 'json-path', topic: 'inbox', path: [] }))
-    const forged = await target.submit({ awaitMaterialized: true, updates: [{ topic: 'inbox', input: { ...opening, value: 'forged' } }] })
+    expect(await target.observations.reconcile()).toMatchObject({ pending: 0 })
+    const forged = await target.submit({ awaitMaterialized: true, updates: [{ topic: 'inbox', input: { command: 'receive', arguments: { ...opening, value: 'forged' } } }] })
     expect((await forged.materialized()).rejectionCode).toBe('message_commitment_mismatch')
     // A reply lost after durable append must never author a replacement ciphertext batch.
     const submit = source.submit.bind(source)
@@ -115,18 +136,18 @@ describe('Outbox session delivery', () => {
     expect((await revocation.materialized()).outcome).toBe('accepted')
     const removal = await authority.authority.export({kind:'grant',generation})
     await target.observations.receive({ certificate: removal.certificate, casNodes: removal.casNodes })
-    expect((await target.query('inbox')).value).toEqual({})
+    expect((await target.query('inbox', { query: 'messages', arguments: {} })).value).toEqual({})
     await expect(target.outbox.open(packet)).rejects.toThrow('OUTBOX_AUTHORITY_UNAVAILABLE')
     const revised = await source.outbox.export(sent.operation.id, 0, removal)
     expect(revised.certificate.result.present).toBe(false)
     await target.observations.receive(revised)
     expect(await target.observations.reconcile()).toMatchObject({pending:0})
-    expect((await target.query('inbox')).value).toEqual({})
+    expect((await target.query('inbox', { query: 'messages', arguments: {} })).value).toEqual({})
     const cold = await createApplicationSession({ device: await device(), genesis: targetGenesis.genesisBytes, casNodes: targetGenesis.casNodes })
     cold.observations.stopMaintenance()
     sessions.push(cold)
     await cold.mergeFacts(await target.exportFacts())
-    expect((await cold.query('inbox')).value).toEqual({})
+    expect((await cold.query('inbox', { query: 'messages', arguments: {} })).value).toEqual({})
     expect(cold.revision().digest).toBe(target.revision().digest)
   })
 })

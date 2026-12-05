@@ -1,4 +1,4 @@
-import { nativeOperationIds } from '@chronolog/protocol'
+import { sandboxOptionsOf } from './sandbox-options.js'
 import { observationVerificationBudget } from './observation-limits.js'
 import { verifiedKeyExposures } from './key-exposure.js'
 import { ObservationContextTracker, type VerifiedObservationContext, observationEvidenceRefs } from './observation-context.js'
@@ -28,7 +28,7 @@ const ENGINE_BYTES = utf8(canonicalJson({
   operationOrder: ['authorTimestampMs', 'author', 'opId'],
   protocol: 'chronolog-op/v1',
   state: 'chronolog-state/v2',
-  execution: 'chronolog-exec/v2',
+  execution: 'chronolog-exec/v3',
   observations: 'chronolog-observation-context/v1',
   ancestry: 'independent-root-replay/v1',
   reducerRuntime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue,
@@ -190,7 +190,7 @@ async function replay(
   const refs = observationEvidenceRefs(context.evidence, bytesToHex(genesisLogId(genesis)))
   if (verifiedContext !== undefined && JSON.stringify(verifiedContext.refs) !== JSON.stringify(refs)) throw new Error('REPLAY_OBSERVATION_CONTEXT_MISMATCH')
   const observationContext = verifiedContext ?? (refs.length === 0 ? undefined : await new ObservationContextTracker().update(refs, { cas, fuelBudget: observationVerificationBudget(genesis.limits.maxFuel), maxMemoryBytes: genesis.limits.maxMemoryBytes, sandboxOptions }, false))
-  const opts = { ...sandboxOptions, keyExposures: verifiedKeyExposures(context.evidence, bytesToHex(genesisLogId(genesis))), ...(observationContext === undefined ? {} : { observationContext }), genesis, cas, ...(branchInitialState === undefined ? {} : { branchInitialState }) }
+  const opts = { ...sandboxOptionsOf(sandboxOptions), keyExposures: verifiedKeyExposures(context.evidence, bytesToHex(genesisLogId(genesis))), ...(observationContext === undefined ? {} : { observationContext }), genesis, cas, ...(branchInitialState === undefined ? {} : { branchInitialState }) }
   const probe = new TopicKernel({ ...opts, blindHostMode: genesis.privateLog || context.scope === 'control' })
   const kernel = genesis.privateLog || base !== undefined ? new TopicKernel({ ...opts, blindHostMode: context.scope === 'control' }) : probe
   try {
@@ -206,7 +206,6 @@ async function replay(
     const policyRoots = probe.gcRoots({ includeArchive: false })
     const headers = orderedHeaders(base?.headers ?? [], inputs)
     const decision = await evaluateAdmission({
-      unfilteredOpIds: nativeOperationIds(genesis, inputs),
       logId: bytesToHex(genesisLogId(genesis)), ops: headers, policyOps: headers.filter(header => header.visibility === 'public'),
       evidence: context.evidence, pinnedFrontier: context.pinnedFrontier, evaluator: probe.createAdmissionEvaluator(),
     })
@@ -253,7 +252,6 @@ async function reuseMaterialized(
   if (cache.frontierOpIds.length !== expected.length || cache.frontierOpIds.some((id, index) => id !== expected[index])) return null
   const refs = inputs.map(input => ({ opId: bytesToHex(input.opId), author: bytesToHex(input.core.author), authorTimestampMs: input.core.authorTimestampMs, visibility: input.core.visibility }))
   const decision = await evaluateAdmission({
-    unfilteredOpIds: nativeOperationIds(genesis, inputs),
     logId: kernel.logIdHex, ops: refs, policyOps: refs.filter(input => input.visibility === 'public'),
     evidence: context.evidence, pinnedFrontier: context.pinnedFrontier, evaluator: kernel.createAdmissionEvaluator(),
   })

@@ -1,344 +1,194 @@
-# Verified sharing: one protocol, several verification costs
+# Verified sharing through pinned execution
 
-Status: implementation in progress. This document defines the breaking cutover;
-existing APIs are not evidence that every path below is integrated or qualified.
-No deployment or backward compatibility is promised by this change.
+Chronolog verifies a source computation before another log relies on it. The source's exact
+interpretation, command/query programs, logical requests and dependencies determine that computation.
+The recipient independently chooses which source and result may confer permission. A relay,
+publisher signature, transport address or source administrator's asserted snapshot does not prove
+that the computation was performed.
 
-## What the recipient establishes
+This document describes the common execution and evidence architecture. The [sharing API](SHARING.md)
+covers enrollment, transfer handles, disclosure, key exposure, invitations and recovery. The
+[interpretation contract](INTERPRETATION.md) defines exact cuts, revisions and acceptance.
 
-A claim is a deterministic function of authenticated **operation sequences**,
-with genesis-pinned semantics, exact declared input coverage and explicit external
-dependencies. A snapshot is an output of that computation, never an authority's
-substitute for the sequence. Signatures authenticate inputs; they do not prove a
-checkpoint, projection, authorization decision or build correct.
+## One semantic path
 
-A receipt binds source log, statement/profile, input commitments and coverage,
-dependency receipts, result commitment and verifier identity. Transport routing,
-local relationship names and the party carrying the receipt are not trust anchors.
-The recipient pins acceptable origins and semantics independently. A public key
-can locate candidate authority evidence but cannot establish which authority the
-recipient should trust.
+Authority and outboxes are pinned programs. Their convenient session APIs produce ordinary named
+command envelopes and query the ordinary kernel. They have no reserved host execution branch,
+second retry ledger or history-admission exemption.
 
-One verifier returns verified claims and dependencies. Evidence forms are:
+| Component | Semantic source | Evidence used by a recipient |
+| --- | --- | --- |
+| Application command/query | Pinned interpreter and program under the source runtime | Independently authenticated replay of the exact source cut |
+| Authority | Pinned `authorityChronological` composition and authority queries | The same complete public replay, including ordinary facts that can bind requests |
+| Outbox | Pinned `sender` command/query program and declared authority dependency | An ordinary verified `message` query plus the selected ciphertext's inclusion path |
+| Narrow private computation | Qualified `signed-updates` or `records` sequence-proof profile | Pinned transparent STARK receipts with linked operation authentication |
+| Local state checkpoint | Previously computed complete execution state | A process-local verified capability, or independent replay of original facts |
 
-| Form | Work | Disclosure | What establishes correctness |
-| --- | --- | --- | --- |
-| Native outbox | Original signature, authority evidence, Merkle path | Opaque batch header, selected ciphertext, authority disclosure policy | Kernel-isolated, immutable, bounded outbox semantics |
-| Replay | Authenticate and execute the relevant signed history | Full relevant inputs, or a formally independent slice | The same pinned reducer/runtime and canonical operation order |
-| ZK sequence | Verify pinned transparent STARK receipts | Statement, coverage/commitments, output; other inputs private | Signature authentication linked to execution of the bounded program |
-| Snapshot/derivation | Replay or ZK as supported by its exact runtime profile | Chosen by evidence form | Correct execution from the declared history/input commitment |
+A Merkle path proves inclusion in a committed batch. It does not prove that the source accepted the
+batch. An original signature authenticates a fact. Its acceptance still depends on the pinned
+program, shared request ledger and source history admission. The outbox wrapper therefore adds
+framing and a selected ciphertext opening to a query certificate; it adds no second acceptance rule.
+The ordinary replay witness includes the full public verification closure, which may contain other
+batch ciphertexts as well as their commitments.
 
-These are cost and disclosure choices, not a hierarchy of personal trust. Full
-replay can establish the same statement as ZK. A Merkle path proves inclusion,
-not execution. A publisher signature proves publisher choice, not a reproducible
-build. An unproved snapshot is a cache, not verified remote state.
+## Exact inputs, requests and knowledge
 
-## Provisional validity and convergence
+Every source fact has a signed log, author, command ID and visibility scope. The canonical logical
+request identity includes those fields and the atomic application owner. Random nonce bytes and
+signature randomness do not create a new logical request. The first selected fact binds its semantic
+intent, including when its command is rejected. An equivalent retry reuses that result; conflicting
+intent under the same request key is rejected.
 
-Every source has an append-only knowledge set of authenticated input identifiers.
-Receipts never erase that knowledge, including when their result is false or the
-target operation carrying them is later rolled back. Generic sequence claims must
-cover the union already known to the verifier. Concurrent incomparable receipts
-cause pending/recomputation, not arbitrary winner selection. Unknown is distinct
-from false. Nodes with equal authenticated knowledge and target inputs converge.
+This rule crosses components. An earlier ordinary command can consume the request identity of a
+later authority endorsement or send. Consequently authority evidence cannot disclose only endorsement
+facts, and message evidence cannot prove only a signature and grant. Both require the complete
+public execution cut and its verified dependencies.
 
-Revocations and late earlier operations invalidate dependent claims and trigger
-target replay. No wall-clock freshness oracle or claim that a disconnected peer
-knows all revocations is made. Already disclosed plaintext cannot be revoked.
-A grant generation, once removed, cannot be resurrected by a stale delivery;
-regranting creates a new generation. New authority knowledge invalidates cached
-claims; caching never suppresses knowledge ingestion.
+Authenticated knowledge joins monotonically per source and semantic domain. Coverage records input
+knowledge, not a list of accepted effects or eligible transport contributors. Rejected facts remain
+relevant. Results are usable only when their evidence covers the receiver's accumulated requirements.
+Incomparable cuts require reconciliation; no timestamp selects an arbitrary winner. Negative results
+retain their knowledge too.
 
-Dependencies form a bounded, anchored DAG. The verifier checks each receipt once
-per content identity/context and rejects cycles, excessive depth, excessive total
-work and unanchored authority. A target cannot bootstrap its own authority by a
-circular cross-log claim. Application messages may flow in both directions;
-authority dependencies still need an acyclic foundation.
+The pinned interpreter can declare missing original fact IDs. The kernel reports those requirements
+as pending history dependencies and refuses to certify a complete frontier. It still applies a
+conservative provisional context so previously materialized rights do not remain active while their
+known revocation history is absent. Missing evidence is distinct from a verified false predicate.
 
-## Composed replay and remaining authority work
+A witness holder can union disclosed original facts, refresh dependencies, replay the pinned programs
+and issue a new query certificate. Previously accepted facts do not receive a host eligibility bypass.
+All facts undergo ordinary history admission and execution under the new cut. Transport anti-abuse
+policy and storage quotas remain availability controls rather than another computation semantics.
 
-Implemented composed replay is a root-genesis replay whose declared context
-contains only independently verified observation evidence. The verifier derives
-an immutable context from the exact declared references and supplies it to source
-replay, projection queries and contributor checks. Every `ctx.observe` read,
-including absent keys and nested capability queries, contributes a semantic
-footprint. Nested query memoization is disabled while collecting that footprint.
-A recipient compares the footprint against its own recursively resolved knowledge;
-it retains superseded evidence without demanding that every old receipt remain
-usable. Disclosure wrappers preserve the computation's dependencies and footprint.
-Graph memoization preserves origin checks and subtree depth, with one shared work
-budget and bounded public metadata reads.
+## Authority composition
 
-Historical input eligibility is carried separately in bounded `eligibilityRefs`.
-Each referenced, independently reverified same-source execution receipt must cover
-only exact operation IDs present in the new replay. A previously valid native
-message receipt is also an exact-operation witness. Neither witness grants current
-membership or copies an old effect. Historical edges retain CAS cycle, depth, work
-and fuel guards but do not require the historical result to remain currently usable.
-Their authenticated knowledge is retained without adding their historical reads to
-the new execution footprint. Reconciliation forwards independent eligibility roots
-instead of growing a predecessor chain on every refresh.
+`createLogGenesis({ authority })` installs the exact closed authority interpretation and command/query
+programs, their normalized policy, and a sealed admission composition. Closed builtin-only bundles
+pin their behavior without freezing unrelated application imports. A custom interpreter or admission
+policy must explicitly compose these requirements; the helper rejects ambiguous combinations.
 
-A recipient can reconcile disclosed multi-hop history without its original producer:
-refresh dependencies, union signed inputs, replay them against the fresh context,
-and regenerate the projection and disclosure policy. Footprint invalidation triggers
-this even when the source's operation coverage has not changed. Native predicates
-can be refreshed directly against sufficient current authority evidence. A valid
-native message contributes both point knowledge and its operation ID to execution
-knowledge; a never-authorized false native claim cannot expand execution coverage.
-An outbox-only sender gets exact-operation eligibility, not permission to insert
-unrelated application operations.
+The interpreter selects the public chronological facts, binds logical requests with the shared
+classifier, and folds valid controller endorsements through the common authority model inside the
+metered sandbox. Its immutable context contains the derived view and endorsement outcomes. The
+`$authority` component's state is inert; named queries expose the context instead of maintaining a
+second materialized authority snapshot. Private application facts do not change this public context,
+so full peers and blind hosts derive the same control result.
 
-## Native authority and same-log outboxes
+Grants bind complete ML-DSA-65 signing and ML-KEM-768 wrapping keys, capabilities, audiences and explicit
+outbox rights. Grant generations commit to their complete issuance commands. Threshold endorsements,
+epoch-scoped revocation, explicit carry and controller rotation are interpreted by that pinned model.
+Revocation can precede issuance on the applicable epoch path. Unknown carry descriptors confer no
+rights. Conflicting approved successors make grants unavailable rather than selecting a hash winner.
+This provisional governance model does not promise cryptographic erasure of old controller keys.
 
-Implemented: `$authority` is an immutable-genesis protocol lane. Controllers
-endorse exact commands; distinct original ML-DSA-65 signatures satisfy the
-configured quorum. Grants bind a device signing key, ML-KEM wrap key, capabilities,
-audiences and explicit outbox source/destination rights. A generation is the
-source-domain hash of its complete issuance command. One grant can serve many
-independently configured recipient logs; it is not rewritten per target.
+The `view` query includes the complete public cut as coverage. The separate `contributors` query
+returns eligible endorsement operation IDs for transport admission, including eligible inert
+endorsements. These are different questions and never share an implicit allowlist.
 
-Ordinary commands execute only in the unique current controller epoch. Revocations
-are permanent **epoch-scoped** generation tombstones: they apply only on the
-issuance-to-current carry path of that generation. They can precede issuance.
-An old epoch cannot preemptively revoke a generation issued by its replacement.
-Rotation quorum activates governance independently of the liveness of carried
-grants; otherwise a backdated revocation could undo controller retirement. Carry
-names immutable generation commitments; unknown descriptors confer no authority,
-and revoked generations remain unusable. Historical competing quorum-approved
-successors make grants unavailable rather than selecting a winner by timestamp
-or hash. Retained old keys can therefore still cause denial through a historical
-fork. Strong cryptographic retirement needs forward-secure keys or explicit
-finality; this provisional profile does not claim either.
+Local programs query the authority component directly. Foreign authority uses independently verified
+observations. Self-certificates are unnecessary and cannot create circular authority. The session
+facade preserves `endorse`, `view`, `query`, `prepare`, `export`, target-local `trust`, and conditional
+`join` workflows; callers need no host-side authority evaluator.
 
-The source kernel and foreign verifier share `replayAuthority`: only the isolated
-public authority subsequence is folded, in canonical order, with no ordinary
-admission, application reducer, observation, host or clock dependency. Every
-self-authority outbox send consults the complete current authority view, including
-revocations sorting after the send. Changed authority rewinds source execution.
-Authority kernels currently disable folding, cache restoration and state-only
-bootstrap, and sessions retain the original history. Missing authenticated
-coverage makes authority queries unavailable and retracts dependent effects.
+## Outbox commands and stable delivery
 
-Knowledge domains are `(source, authority)`, `(source, outbox:operation)` and
-`(source, execution)`. Authority certificates contribute exact eligible endorsement
-IDs to authority and execution knowledge. Whole-log replay contributes its eligible
-authority subset too, so another query cannot conceal a discovered revocation.
-Any witness holder can merge disclosed authority histories and refresh predicates,
-then dependent native messages. The SDK exposes `authority.endorse/query/export`,
-target-local `authority.trust`, and source-conditioned `authority.join`.
+A genesis outbox option installs the exact closed `sender` program and policy, with a pinned admission
+composition. A valid grant can authorize the exact isolated send without granting generic application
+writer access. Other commands continue through ordinary admission. The program itself checks channel,
+source, destination, authority generation and sender constraints.
 
-Native authority and generic replay certificates reference canonical 64-operation
-CAS pages. `prepare` returns a compact certificate and bounded initial nodes;
-`readNodes` supplies missing pages and `verifyStep` / `receiveStep` continue
-bounded verification work. Empty missing sets mean local work remains. Per-transfer
-retention leases and local verification handles keep evidence available through
-verification and dependent consumption; release or cancel them explicitly.
+A send binds an ordered encrypted batch with a recipient epoch, nonce, leaf count and Merkle root.
+Each leaf has independent framing and authentication. The current batch permits up to 256 leaves and
+24,528 plaintext bytes per leaf; larger content belongs in encrypted CAS referenced by a message.
+The source command records its canonical request key, semantic intent and stable effect identities.
+Its `message` query is addressed by logical request key and leaf index.
 
-The current sequence and exact knowledge-set profile is limited to 1,000,000
-operations. This removes small whole-packet lifetime ceilings, not all resource
-limits. Full `export` remains an explicitly bounded convenience. Proof queries
-have separate smaller batch and journal limits. Missing evidence leaves claims
-unavailable; it never becomes a proof of absence. Compact knowledge joins and
-streamed state would be needed before claiming unbounded lifetime.
+A recipient verifies all of the following through one evidence graph:
 
-Home bootstrap now allocates a page without a host-held founding key; the owner
-browser constructs and signs genesis. Organization controller keys and threshold
-require explicit confirmation. OAuth may authorize claiming the allocated page,
-but it cannot manufacture controller signatures. Downstream policies pin that
-native log identity. The browser authority panel reviews exact proposals for
-issuance, revocation and controller rotation, including quorum handoff.
+1. The source genesis and exact sealed sender program/configuration.
+2. The ordinary source replay and the result of its pinned `message` query.
+3. The declared authority observations and their coverage against current knowledge.
+4. The selected ciphertext leaf and path against the query's accepted batch commitment.
+5. The expected recipient, channel and target policy before dependent application effects.
 
-Home stores group receive-bridge descriptors rather than bearer credentials or
-shared signing members. Target administrators choose the source epoch and target
-groups. A source group holder verifies the target's replay, checks independent
-native device authority, and rewraps keys to that exact device inside its Worker.
-The device signs its own admission and durable key receipts. Replacing an existing
-ordinary administrator grant retires that grant independently before conditional
-admission, so revocation cannot restore the old grant. Exact-recipient invitation
-capsules and outbox delivery use the same permission/evidence separation.
+The wrapper uses the `outbox-opening/v2` observation profile; there is no signature-plus-grant fallback. Source fact
+IDs retain provenance but do not identify a logical message. The certified effect ID derives from the
+canonical request and leaf slot. Re-signing with another nonce, or later discovering an equivalent
+attempt earlier in canonical order, cannot create a second logical delivery.
 
-Bridge installation is an explicit target administrator decision. Its descriptor
-remains in replay when the source epoch changes, while its live predicate becomes
-false. A descriptor grants no independent membership. Every key delivery records
-signed exposure for the actual reachable backward key chain before releasing the
-capsule, both for the source-group recipient and the exact device. Compact chain
-headers are authenticated by an incremental commitment in the target projection;
-the source verifies their links and key commitments. The recipient checks complete
-notice coverage against its own authenticated chain before installing any key.
-A broken chain stops exposure propagation. Retained exposure evidence survives
-rollback, so selecting an older exposed key still creates rotation debt after
-permission loss. Current bounds are 1,024 chain entries per group and 4,096 notices
-per capsule; oversized deliveries fail closed.
+The SDK persists ciphertext retention and its local retry record before authoring. `outbox.retry`
+resumes the same batch and request after a lost acknowledgment or restart. The receiver deduplicates
+by the certified logical effect ID. A local same-source inbox queries the pinned sender directly;
+foreign delivery uses the verified query certificate. Revocation or changed dependency knowledge
+can retract provisional messages through normal replay.
 
-Replay exports in the current execution profile must be independent of retained
-key-exposure evidence. Export and verification both reject any projection that
-reads that evidence, including nested or caught reads. Local rotation-debt queries
-continue to use it; it cannot silently alter a replay answer with the same signed
-operation coverage.
+The inbox requires reader authority; installations that permit reader relays also set the inbox's
+`topicAccess.requiredCapability` to `reader`. Browser attachments decrypt through the owning Worker,
+which retains device secret material. A verified transport message proves its source send, not an
+unrelated payment, business condition or assertion carried as encrypted text.
 
-## Native outbox: the inexpensive useful special case
+## Encryption and group recipients
 
-An origin opts into a genesis-pinned native outbox profile. Its immutable policy
-names an authority origin and an allowed role/channel vocabulary. The authority
-log carries low-frequency grants and removals for complete ML-DSA signing keys,
-ML-KEM recipient keys, capabilities and immutable grant generations. Individual
-and organization Home logs are the first consumers of this general facility.
+ML-KEM-768 establishes batch key material; domain-separated HKDF-SHA256 and AES-256-GCM bind the
+ciphertext to its origins, channel, grant generation and recipient epoch. Encryption grants read
+access only. Send authority comes from the independently checked signing key and source program.
 
-A send commits to an ordered batch of independently valid encrypted leaves. Its
-signed public header binds source, destination, channel, grant generation,
-recipient key epoch, batch nonce, leaf count and Merkle root. The source grant
-also names explicit channel/source/destination `outbox` rights; a participation grant defaults to none,
-and cannot be promoted into an invitation or other message capability. Delivery includes
-the original signed source operation, one selected leaf/path and the authority
-claim/dependencies needed to authorize the sender. A malicious sibling leaf
-cannot invalidate a correctly framed selected leaf. Bounds and domain separation
-apply to the header, leaves, tree and ciphertext. Version one permits 256 leaves
-and at most 24,528 plaintext bytes per leaf (24 KiB ciphertext including the
-32-byte commitment salt and 16-byte AEAD tag). Larger content belongs in an
-encrypted CAS blob referenced by the message.
+Each public group epoch publishes a `recipientKey` derived from the group's secret and scoped to the
+log, group and epoch. An ordinary verified `$keys.currentEpoch` query supplies that recipient
+directory. `sendToGroup` checks its evidence and uses the same sender program, batch and proof path as
+device sends. `open(packet, { group })` derives the receiving secret in the owner. Rotation changes
+the recipient key; anyone who learned an older epoch can still decrypt its older ciphertext.
 
-The SDK requires a caller-retained `operationId`. It atomically publishes the
-ciphertext retention and local retry record before authoring; `outbox.retry`
-resumes that same batch and operation after ambiguous replies or restart.
-Reusing an operation ID returns the first prepared batch. This local retry contract
-never adds consensus ordering or global idempotency to the native lane.
-The inbox reducer requires a reader; its installation must also set the target's
-`topicAccess[inbox].requiredCapability` to `reader` when reader relays are desired.
-Browser attachments call `outbox.open` in the owning Worker; the device secret
-never travels across the attachment message port.
+Knowledge of an epoch is not proof that no newer epoch exists. Offline delivery is governed by known
+history. Exposure records, rotation debt, receive bridges and recipient-bound invitation capsules
+retain their separate roles described in [sharing](SHARING.md). A rolled-back grant cannot undo
+plaintext or key exposure, and a computation certificate cannot erase a retained secret.
 
-Every newly created or rotated public key-group epoch also publishes a
-`recipientKey`: a pure ML-KEM key derived by HKDF from its epoch secret, scoped
-to the originating log, group and epoch. The header survives backward-chain
-pruning. A holder checks it against its own key before use. An ordinary verified
-`$keys` `currentEpoch` query is the recipient directory; it grants no send rights.
-`outbox.sendToGroup({group, recipientEvidence, ...})` checks that evidence against
-accumulated target knowledge and then uses the same batch format as device sends.
-`outbox.open(packet, {group})` derives the receiving secret inside the Worker.
-Members sharing the epoch decrypt the same ciphertext; a rotation changes the
-recipient key and excludes removed members from new messages. Older ciphertext
-remains readable by anyone who learned that older epoch key. An unseen target
-rotation cannot be detected offline, so this is known-history authorization,
-not a promise that a sender knows the target's globally newest membership.
+## Bounded replay and transport
 
-The native lane has point semantics: source acceptance is a function of this
-signed operation and its explicit authority dependencies. It cannot depend on
-balances, arbitrary reducers, mutable source admission, source-wide quotas,
-history inclusion policy, quarantine, imported provenance, app-topic seals or
-operationId collisions. Mixed writes, assumptions and imports are forbidden.
-Ordinary operations cannot write the reserved lane. Delivery identity is
-(source origin, source opId, leaf index), never randomized signature bytes alone
-or a caller-selected retry name. The opId commits the canonical operation core; randomized signatures do not change it.
+Replay certificates use `operation-sequence/v1`, with canonical CAS pages of at most 64 signed
+operation references and an exact verified observation context. The same executor serves source
+execution, foreign replay, historical queries, simulation and candidate verification. Conditional
+prefixes are evaluated under a plan derived from the entire original cut; a checkpoint cannot
+silently derive a different authority view from only its prefix.
 
-Both source and recipient use the same validation rule. If those independence
-conditions cannot be established, the message requires replay/ZK of its source
-acceptance. The implementation must not silently label ordinary signed payloads
-as native accepted messages. A payment outcome, business constraint or computed
-assertion needs its own computation evidence even if transported in an outbox.
+Local prefix capabilities bind source, genesis, program, complete cut, observation footprint and
+predecessor. Serialized remote snapshots are never accepted as those capabilities. Changed facts
+or context invalidate reuse. Replayed observation reads, including absent reads, form a maintained
+semantic footprint, so dependency changes can invalidate a result even when source facts are unchanged.
 
-A source's unrelated operations do not invalidate native point claims because
-this independence is enforced by the protocol. Authority-log coverage remains a
-full dependency. General snapshots and arbitrary reducers receive no such
-exemption from complete relevant coverage. An adopted snapshot missing its
-original history can still delay a source's local materialization; that is an
-availability limitation, not an additional condition on the native point
-predicate. Recipients can verify that predicate independently. Outbox-enabled
-sessions retain history from genesis to keep authority-driven rollback possible.
+`prepare` acquires an independent retention lease and supplies a compact initial packet. `readNodes`
+serves bounded requests; `verifyStep` and `receiveStep` continue bounded work and report missing
+hashes. An empty missing list can mean more local work remains. `requires-inputs` instead names a
+source and missing original fact IDs: the producer must expand the evidence cut, so CAS polling cannot
+repair that immutable certificate. Release each transfer and cancel each
+verification handle after completion or abandonment. `export` is the bounded whole-packet convenience.
 
-## Confidential channels and reducer inputs
+Memory, fact-set, interpretation, proof and transfer limits remain explicit. Segmentation avoids
+small packet lifetime ceilings; it does not make cold replay constant-cost or permit unlimited input.
+Original facts remain retained when retrospective interpretation requires them. Irreversible
+application effects need a separate explicit acceptance and settlement policy.
 
-ML-KEM-768 establishes a recipient/channel epoch secret. Domain-separated HKDF
-and AES-256-GCM encrypt per-message or per-batch content, amortizing encapsulation.
-Key holders can read; only independently authorized source signing keys can send.
-Binding includes both origins, channel, authority generation and recipient epoch.
-Derive independent per-message keys from unique committed context; do not form
-circular dependencies between ciphertext hashes and their AAD. Initial versions
-may use one KEM per batch until reusable channel state is qualified.
+## Proof scope
 
-A local target operation imports a verified message. Target policy selects allowed
-sources/channels, maps roles, validates the plaintext schema and updates its own
-reducers. Source time never assigns target operation order. Deduplication is by
-source delivery identity; retries retain the original signed input. Revocation or
-new dependency knowledge replays target effects. Hosting and relaying supply
-availability, not computation authority.
+Qualified sequence proofs support authored-update attributes and the bounded records program.
+Authentication receipts link original signed operations to projection receipts; all assumptions must
+be resolved, the verifier and program must match, and coverage must satisfy the recipient's requirement.
+The system rejects development receipts, unresolved proofs and unsupported formats.
 
-## Peerless invitations
+The retired authority Rust fold and public proof profile have been removed. Historical authority
+receipts are genuine negative-test inputs: cryptographic validity for an old guest does not establish
+current pinned authority execution. General QuickJS/SQLite state proofs are not supplied by the
+narrow sequence profiles. [Sequence proof qualification](SEQUENCE_PROOFS.md) records the exact scope,
+proof-system assumptions and actual receipt evidence.
 
-Invitation creation must prepare both an authorization grant and a cryptographic
-key capsule before the recipient arrives. A prebound recipient ML-KEM key or a
-high-entropy bearer invitation secret can protect the capsule. An email address
-alone is not a PQ encryption key. An external identity adapter may help discover
-or attest a recipient, but that is an explicit policy dependency.
+## Qualification
 
-Redemption proves possession, binds the new complete device keys and invitation
-generation, and is replayable by every peer without an online administrator.
-Revocation and one-use semantics must remain deterministic under concurrent
-redemptions and late knowledge. Access to current and permitted historical key
-epochs is part of completion; accepting a member who cannot decrypt is not a
-successful invitation. A blind mailbox may deliver prepositioned bytes.
+Correctness checks exercise shared request conflicts, equivalent nonce retries, cold continuation,
+private/public authority parity, grant-only senders, revocation, complete-cut reconciliation, malformed
+query bindings, source substitutions and ciphertext tampering. Qualification of a source checkout is
+separate from qualification of clean packaged archives and their downstream composition. Each release
+archive records source provenance; downstream native and browser checks run against those exact bytes.
 
-## Cryptographic boundary
-
-The application protocol uses ML-DSA-65, pure FIPS 203 ML-KEM-768, HKDF-SHA256,
-AES-256-GCM and hash-based proof receipts. No X25519, RSA, EC proof or classical
-fallback is negotiated in it. ML-KEM keys are 1184-byte public keys, 64-byte d||z
-stored seeds and 1088-byte encapsulations (expanded decapsulation keys are 2400
-bytes). The HPKE KEM identifier is 0x0041. Seed and expanded-key lifetimes are
-owned and erased on success and error paths.
-
-Explicit classical interoperability adapters remain: WebAuthn/P-256, browser Web
-Push and external/owned interoperable OAuth signing. They do not become PQ by
-wrapping their output in a PQ signature. Their policy influence is explicit.
-Upgrade only where actual standards and consumers support the new algorithm;
-retain interoperability otherwise. Transport TLS is a separate deployment fact.
-
-## ZK scope and desktop CPU constraints
-
-Authentication receipts verify original canonical signed operations once and can
-be reused across bounded projections. Projection receipts must cryptographically
-link the exact authenticated private inputs, coverage and program. Private input
-commitments need high-entropy blinding. Resolve all proof assumptions before
-acceptance; reject development, unresolved, composite and curve-based receipts.
-
-The current bounded DSL supports narrow authorization/attributes and a records
-state profile. It does not establish arbitrary QuickJS/SQLite snapshot correctness.
-General execution requires a qualified deterministic runtime guest, not a profile
-name or trusted state compiler. Typed compact witnesses, frozen semantics,
-precommitted indexes, batching and reusable authentication reduce CPU work.
-Proof-system security parameters are distinct from ML-DSA's security category;
-the current RISC Zero soundness target and ZK assumptions must remain explicit.
-
-## Cutover and qualification checklist
-
-1. Replace hybrid wrapping end to end; independent NIST known answers, malformed
-   inputs, erasure, key-tree rotation, storage, Node/Chromium/workerd interop.
-2. Implement one evidence validator/dependency model and isolate the native lane;
-   differential source/recipient tests, coverage races, rollback and substitution.
-3. Connect replay and qualified sequence proofs to the same evidence ingestion;
-   remove disabled obsolete proof routes and attestor-as-computation authority.
-4. Migrate Home device/org authorization and downstream admission to claims;
-   prepare and redeem peerless invitation capsules with offline-browser tests.
-5. Rebuild proof images after semantics stabilize. Produce real desktop CPU
-   receipts one at a time under memory limits; test rejection of mutated inputs,
-   dependencies, outputs and proofs in every supported verifier runtime.
-6. Build clean source-provenance archives; update downstream pins, metadata,
-   cookbooks and docs; run repository gates and browser convergence scenarios.
-
-Implementation and qualification records must distinguish design, implemented
-code, executed tests and remaining gaps. No previous fixture qualifies a changed
-pinned guest image or a newly composed downstream archive.
-
-## Independent design review incorporated
-
-The review confirmed that a frozen reducer is insufficient for the native lane:
-history inclusion, quarantine and global retry handles are also dependencies.
-Dependency knowledge must be indexed by source and protocol-defined domain;
-outsider-authenticated authored content cannot poison execution/authorization
-coverage. Cryptographic validity is immutable; usability is recomputed against
-the joined dependency context. Logical authority cycles are rejected even when
-CAS references happen to form an acyclic graph.
-
-Bearer invitation single-use is provisional canonical admission, not exclusive
-plaintext access. Two holders can decrypt a prepositioned bearer capsule before
-convergence. Prefer recipient-bound capsules and record exposure/rotation debt.
+These tests support the stated boundaries. They do not prove global freshness, cryptographic key
+erasure, arbitrary guest execution, automatic validator deployment or an external security audit.

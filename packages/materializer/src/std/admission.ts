@@ -242,7 +242,14 @@ function normalizeMember(m, keepAttested) {
 // A maintained condition (1-hop or bounded N-hop via 'require', up to 4 delegation links) is independently verified by the kernel on every replay.
 const MAX_DELEGATION_DEPTH = 4;
 function singleObservationSatisfied(c, ctx) {
-  if (!c || !ctx || typeof ctx.observe !== 'function') return false;
+  if (!c || !ctx) return false;
+  if (c.source === ctx.logId && c.projection?.kind === 'authority') {
+    if (c.exportName || typeof ctx.query !== 'function') return false;
+    const { kind, ...args } = c.projection.query;
+    const value = ctx.query('$authority', { query: kind, arguments: args });
+    return canonicalJson(value) === canonicalJson(c.expected);
+  }
+  if (typeof ctx.observe !== 'function') return false;
   const o = ctx.observe(c.source, c.projection);
   return o.status === 'verified' && o.result && o.result.present &&
     canonicalJson(o.result.value) === canonicalJson(c.expected) &&
@@ -253,8 +260,8 @@ function observationSatisfied(member, ctx) {
   // its native authorization is disabled or its controller epoch is replaced.
   if (member?.subject === 'keyring' && member.scopes?.includes('keyring:recovery')) {
     if (!ctx || typeof ctx.query !== 'function') return false;
-    const authority = ctx.query('$authority', null);
-    const policy = ctx.query('$authority', { kind: 'controllers' });
+    const authority = ctx.query('$authority', { query: 'view', arguments: {} });
+    const policy = ctx.query('$authority', { query: 'controllers', arguments: {} });
     if (!authority?.available || !authority.recovery || authority.recovery.key !== member.publicKey || authority.recovery.epoch !== policy?.epoch) return false;
   }
   const c = member && member.observation;
@@ -1439,7 +1446,7 @@ export function defineAdmission(model) {
         // Per-key lookups for reducers that need a few members (wrap keys, reader eligibility)
         // without reading the whole roster: { [publicKey]: { member: record | null, reader } }.
         if (input.kind === 'recoveryRecipient') {
-          const kit = ctx.query('$authority', null)?.recovery;
+          const kit = ctx.query('$authority', { query: 'view', arguments: {} })?.recovery;
           const member = kit && model.member(cur, kit.key);
           if (!member || member.subject !== 'keyring' || !member.scopes?.includes('keyring:recovery') ||
               !canOf(cur, 'reader', kit.key, {ctx})) return null;

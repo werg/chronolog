@@ -1,5 +1,6 @@
+import { observeOperation } from './operation-observer.js'
 import { createCasMirrorClient, type CasMirrorClient } from './cas-mirror.js'
-import { SessionAuthority } from './native-authority.js'
+import { SessionAuthority } from './authority.js'
 import { SessionOutbox } from './outbox.js'
 import { isSigningPublicKeyHex } from '@chronolog/protocol'
 import { signMLDSA65 } from '@chronolog/protocol'
@@ -19,6 +20,7 @@ import {
   type PutPackageInput,
 } from '@chronolog/records'
 import {
+  applicationRequestScope,
   canonicalJson,
   CHRONOLOG_VERSION,
   compareSemver,
@@ -79,7 +81,7 @@ import type { BranchInfo, CreatedLogBranch, ForkOptions, LogTargetPolicy } from 
 import { SessionBranches } from './session-branches.js'
 import { ApplicationContent } from './content.js'
 import type { ApplicationDevice } from './device.js'
-import { describeApplication, type ApplicationDefinition } from './definition.js'
+import { applicationCommand, applicationQuery, describeApplication, type ApplicationDefinition } from './definition.js'
 import { FactIdSet } from './reconcile.js'
 import { standardModuleHashes, standardModulesDigest } from './standard-modules.js'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
@@ -184,17 +186,6 @@ type OpOptions = { readonly operationId?: string; readonly authorTimestampMs?: b
 
 /** Control topics that decide who may author: an op is stamped after their newest accepted op. */
 const AUTHORITY_TOPICS = ['$admission', '$keys'] as const
-
-/** Does a JSON value name `key` (as a string or a map key), at any depth? */
-function mentions(value: unknown, key: string, depth = 0): boolean {
-  if (depth > 32) return false
-  if (typeof value === 'string') return value === key
-  if (Array.isArray(value)) return value.some(item => mentions(item, key, depth + 1))
-  if (value !== null && typeof value === 'object' && !(value instanceof Uint8Array)) {
-    for (const [k, v] of Object.entries(value)) if (k === key || mentions(v, key, depth + 1)) return true
-  }
-  return false
-}
 
 /** A read stops waiting for materialization once one reducer call has run this long (`#settleForRead`). */
 const LONG_CALL_READ_MS = 250
@@ -508,7 +499,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
           ...(request.throughMs === undefined ? {} : { throughMs: request.throughMs }),
           ...(request.materialized === undefined ? {} : { materialized: request.materialized }),
           ...(request.scope === 'control' ? {} : { branchInitialState: this.#kernels.branchInitialState }),
-          sandboxOptions: { ...sandboxOptions, ...(this.#kernels.sqliteDriver === undefined ? {} : { sqliteDriver: this.#kernels.sqliteDriver }) },
+          sandboxOptions: await this.#kernels.replaySandboxOptions(),
         })
         await publication.finish({ owners: inputOwnership(this.logId, [checkpoint.historyRef, checkpoint.derivation.drvRef, checkpoint.derivation.outputRef]) })
         return checkpoint
@@ -518,7 +509,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       store:this.#store,
       logId: this.logId, session: this, evidence: () => this.#facts.evidenceList(),
       genesis: this.genesis, cas: this.cas,
-      sandboxOptions: () => ({ ...sandboxOptions, ...(this.#kernels.sqliteDriver === undefined ? {} : { sqliteDriver: this.#kernels.sqliteDriver }) }),
+      sandboxOptions: () => this.#kernels.replaySandboxOptions(),
       publicOperations: () => this.#facts.publicOpsRaw(),
       requiredCoverage: () => {
         const kernel = this.genesis.privateLog ? (this.#kernels.control ?? this.#kernel) : this.#kernel
@@ -529,6 +520,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     })
     this.authority = new SessionAuthority(this)
     this.outbox = new SessionOutbox({ session: this, cas: this.cas, genesis: this.genesis, store: this.#store, prefix: this.#prefix,
+      sandboxOptions: () => this.#kernels.replaySandboxOptions(),
       signedOperation: id => this.#facts.signedOperation(id), context: () => this.#kernel.observationContext, flush })
     this.#admission = new SessionAdmission({
       logId: this.logId,
@@ -2235,8 +2227,20 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       // not hold, so ops that may sort before it wait as `history/<opId>` dependencies.
       let park = this.#parkFor === this.#kernel && this.#parkFacts === this.#facts.publicOpCount + this.#facts.envelopeCount
       const parkOptions = (): { readonly parkBeforeFrontier?: true } => (park ? { parkBeforeFrontier: true } : {})
+      const materialize = async (options?: Parameters<TopicKernel['materialize']>[1]): Promise<Awaited<ReturnType<TopicKernel['materialize']>>> => {
+        let replayOptions = options
+        return this.#kernels.withSupportedRuntime(
+          () => this.#whileMaterializing(() => this.#kernel.materialize(eligibleLocal, replayOptions)),
+          async () => {
+            park = await this.#kernels.rebuildMain(held)
+            everyOp()
+            this.#packedMode = packedFolded
+            replayOptions = parkOptions()
+          },
+        )
+      }
       try {
-        localResult = await this.#whileMaterializing(() => this.#kernel.materialize(eligibleLocal, { ...folded, ...parkOptions() }))
+        localResult = await materialize({ ...folded, ...parkOptions() })
       } catch (error) {
         if (!rewind(error)) throw error
         if (this.#kernel.hasAdoptedFrontier && !this.#kernel.frontierHeld(held)) {
@@ -2245,12 +2249,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
           // arrives, instead of rebuilding from genesis plus the few ops held.
           park = true
           try {
-            localResult = await this.#whileMaterializing(() => this.#kernel.materialize(eligibleLocal, { ...folded, parkBeforeFrontier: true }))
+            localResult = await materialize({ ...folded, parkBeforeFrontier: true })
           } catch (again) {
             if (!rewind(again)) throw again
             await this.#kernels.rebuildMain(held)
             everyOp()
-            localResult = await this.#whileMaterializing(() => this.#kernel.materialize(eligibleLocal, { parkBeforeFrontier: true }))
+            localResult = await materialize({ parkBeforeFrontier: true })
           }
         } else {
           // An op sorts before state folded into a snapshot frontier: drop the frontier and replay
@@ -2258,12 +2262,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
           park = false
           this.#kernels.replace(this.#kernels.newKernel())
           everyOp()
-          localResult = await this.#whileMaterializing(() => this.#kernel.materialize(eligibleLocal))
+          localResult = await materialize()
         }
       }
       const foldedNow = this.#kernel.frontierOrderLength > 0 ? folded : undefined
       if (localResult.pendingDependencies.some(dep => !dep.startsWith('history/')) && this.#casApi.hasMirrors) {
-        if (await this.#casApi.pullMissingFromMirrors(this.missingCasDependencies()) > 0) localResult = await this.#whileMaterializing(() => this.#kernel.materialize(eligibleLocal, { ...foldedNow, ...parkOptions() }))
+        if (await this.#casApi.pullMissingFromMirrors(this.missingCasDependencies()) > 0) localResult = await materialize({ ...foldedNow, ...parkOptions() })
       }
       if (await this.#kernels.needsRebuild(this.#kernel.topic('$reducers'))) {
         // Rebuild with the SQLite driver: from the adopted frontier when its history is not held.
@@ -2307,7 +2311,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       if (this.#lastFinalRevision !== null && this.#lastFinalRevision.digest !== prevFinalDigest) {
         this.#emitChange({ kind: 'finalized', revision: this.#lastFinalRevision, revisedOpIds: [] })
       }
-      this.#queueReauthor()
       this.#emitBasisChange()
       this.#emitStatus()
       if (rewrapped) this.#facts.emit()
@@ -2342,60 +2345,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   // ---- authoring ----
 
-  /** Author locally and durably before network delivery (fast local-append lane; materializes in background unless awaitMaterialized is true). */
-  #reauthorFloorMs = 0n
-  #reauthoring: Promise<unknown> | null = null
-
-  /** After a materialization, re-author own writes an authority op arriving later now precedes. */
-  #queueReauthor(): void {
-    if (this.#reauthoring !== null || this.#blindHostMode || this.#closed) return
-    this.#reauthoring = Promise.resolve().then(() => this.reauthorRejected()).catch(() => undefined)
-      .finally(() => { this.#reauthoring = null })
-  }
-
-  /**
-   * Re-author, once each, this device's own ops that were rejected and sort before the newest
-   * accepted authority op naming this device (`$admission`, `$keys`): writes authored offline before this device's
-   * admission (or a grant) reached it, or before a skewed admitter's future-stamped admission.
-   * Each becomes the same updates as a new op stamped after that authority op, with the derived
-   * operation id `<operationId>~a1` (idempotent across restarts). The rejected original stays
-   * inspectable. Only while this device may write now; runs automatically after materializing
-   * whenever the authority frontier advanced. Returns the new operations.
-   */
-  async reauthorRejected(): Promise<readonly ApplicationOperation[]> {
-    if (this.#blindHostMode || this.#closed) return []
-    const floor = await this.#author.authorityFloorMs()
-    if (floor <= this.#reauthorFloorMs) return []
-    const pk = this.identity.publicKey
-    if (!this.isWriter(pk)) return []
-    const kernel = this.#kernel
-    // Only ops older than an accepted authority op naming this device (its admission, a role
-    // change, a grant): rejected for lack of the authority that op gave. Others stay rejected.
-    let own = -1n
-    for (const input of this.#facts.publicInputs()) {
-      if (input.load !== undefined) continue
-      const { core } = input
-      if (core.authorTimestampMs <= own || !core.updates.some(update => AUTHORITY_TOPICS.includes(update.topic as typeof AUTHORITY_TOPICS[number]) && mentions(update.input, pk))) continue
-      const opId = bytesToHex(input.opId)
-      if ((await hydrateExecutionRead(this.cas, () => kernel.opOutcome(opId))) === 'accepted') own = core.authorTimestampMs
-    }
-    const out: ApplicationOperation[] = []
-    for (const opId of own < 0n ? [] : this.#facts.ownOpIds()) {
-      const core = this.#facts.lookup(opId)?.core ?? null
-      if (core === null || core.authorTimestampMs >= own || core.historyInclusion !== undefined || bytesToHex(core.author) !== pk) continue
-      if (core.updates.some(update => isControlTopic(update.topic)) || /~a\d+$/u.test(core.operationId)) continue
-      if ((await hydrateExecutionRead(this.cas, () => kernel.opOutcome(opId))) !== 'rejected') continue
-      out.push(await this.submit({
-        operationId: `${core.operationId}~a1`,
-        visibility: core.visibility,
-        updates: core.updates,
-        ...(core.attestation === undefined ? {} : { attestation: core.attestation }),
-      }))
-    }
-    this.#reauthorFloorMs = floor
-    return out
-  }
-
+  /** Author a deliberate new submission durably before delivery; materialization never rewrites intent. */
   async submit(input: ApplicationSubmission): Promise<ApplicationOperation> {
     this.#assertObservationHistory()
     input = this.#resolveUpdates(input)
@@ -2418,7 +2368,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         if (this.#canPresentSnapshot()) this.#emitChange({kind:'dependency',revision:this.#lastLocalRevision,revisedOpIds:[]})
         void this.#scheduleMaterialize().catch(() => undefined)
       }
-      return new ApplicationOperation(authored.opId, authored.operationId, this, this.#facts.lookup(authored.opId) !== null)
+      return new ApplicationOperation(authored.opId, authored.operationId, this, this.#facts.lookupFact(authored.opId) !== null)
     })
     if (input.awaitMaterialized === true) await this.#flushPendingMaterialization()
     return op
@@ -2437,23 +2387,24 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       outcome: res.outcome,
       rejectionCode: res.rejectionCode,
       ...(res.rejectionDetail === undefined ? {} : { rejectionDetail: res.rejectionDetail }),
+      ...(res.conflictRecorded === true ? { conflictRecorded: true } : {}),
       events: res.events.map(toApplicationEvent),
       changedTopics: res.changedTopics,
       stateRoot: res.stateRoot,
     }
   }
 
-  /** Execute a named command (via local ApplicationDefinition if present, else direct topic dispatch). */
+  /** Invoke the pinned topic program through a declared command or its on-log description. */
   async command(name: string, input: unknown = {}, options: CommandOptions = {}): Promise<ApplicationOperation> {
     if (this.definition !== undefined && Object.hasOwn(this.definition.commands, name)) {
-      return this.submit({ ...options, updates: this.definition.commands[name]!.prepare(input as never) })
+      return this.submit({ ...options, updates: [applicationCommand(this.definition.commands[name]!, input)] })
     }
-    const route = await routeNamed(this.#kernel, name, input, 'action', () => this.#describeForValidation())
+    const route = await routeNamed(this.#kernel, name, input, 'command', () => this.#describeForValidation())
     if (route === null) throw new Error(`APPLICATION_COMMAND_UNKNOWN:${name}`)
     return this.submit({ ...options, updates: [{ topic: route.topic, input: route.body }] })
   }
 
-  /** Execute a named query (via local ApplicationDefinition if present, else reducer query()). */
+  /** Invoke the pinned query program at one immutable revision. */
   async query(name: string, input: unknown = null, options?: { readonly signal?: AbortSignal; readonly provisional?: boolean }): Promise<{
     readonly applicationId: string
     readonly revision: MaterializedRevision
@@ -2461,10 +2412,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }> {
     const presentation = options?.provisional === true && this.#canPresentSnapshot()
     if (!presentation) await this.#settleForRead()
-    if (name!=='$authority' && this.definition !== undefined && Object.hasOwn(this.definition.queries, name)) {
+    if (this.definition !== undefined && Object.hasOwn(this.definition.queries, name)) {
       const view = await this.readView({ settled: false, provisional: presentation })
       try {
-        const value = await this.definition.queries[name]!.read(view as never, input as never)
+        const route = applicationQuery(this.definition.queries[name]!, input)
+        const value = await view.query(route.topic, route.input)
         return { applicationId: this.applicationId, revision: view.revision, value }
       } finally {
         view.release()
@@ -2492,7 +2444,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (this.#validationDescription !== null && this.#validationDescription.key === key) return this.#validationDescription.value
     // Routing needs verified code, not completed application replay. In particular a new edit
     // must not queue behind a background snapshot check merely to discover its command name.
-    const value = this.definition !== undefined ? describeApplication(this.definition) : await describeReducers(kernel, this.logId).catch(() => null)
+    const value = await describeReducers(kernel, this.logId)
     this.#validationDescription = { key, value }
     return value
   }
@@ -2875,43 +2827,53 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   // ---- operation inspection & waiting ----
 
   async inspectOperation(idOrOperationId: string): Promise<OperationInspection> {
-    const found = this.#facts.lookup(idOrOperationId)
-    let opIdHex = found?.opId ?? idOrOperationId
-    const core = found?.core ?? null
-    // A held op whose envelope stays encrypted until a replay needs it (warm open): the cached
-    // order fields and operation id describe it, and it is stored like any other.
-    const deferred = core === null ? found?.deferred : undefined
-    const stored = core !== null || deferred !== undefined
-    // A cold receipt is not an absent receipt. Load only its requested state paths, retrying
-    // if materialization changes the revision while those paths are being read.
+    const exact = this.#facts.lookupFact(idOrOperationId)
+    let found = exact
+    let opIdHex = exact?.opId ?? idOrOperationId
+    // Cold receipts and scoped aliases are read at one captured revision. Exact historical
+    // fact IDs take precedence over a caller-chosen request ID with the same spelling.
     let revision: MaterializedRevision
     let outcome: ReturnType<TopicKernel['outcomeOf']>
     do {
       revision = this.#lastLocalRevision
       const kernel = this.#kernel
       outcome = await hydrateExecutionRead(this.cas, () => {
-        opIdHex = found?.opId ?? idOrOperationId
+        found = exact
+        opIdHex = exact?.opId ?? idOrOperationId
         const direct = kernel.outcomeOf(opIdHex)
-        if (direct !== undefined || found !== null) return direct
+        if (direct !== undefined || exact !== null) return direct
+        const requests = this.#facts.ownRequests(idOrOperationId)
         const view = allExecutionView(kernel.executionState)
-        for (const visibility of ['public', 'encrypted'] as const) {
-          if (visibility === 'encrypted' && !this.genesis.privateLog) continue
-          const handle = executionHandle(this.logId, visibility, this.identity.publicKey, idOrOperationId)
+        const scopes = new Set(requests.keys())
+        for (const partition of view.partitions) scopes.add(partition.id === 'public' ? 'public' : applicationRequestScope('encrypted', partition.id))
+        for (const scope of scopes) {
+          const handle = executionHandle(this.logId, scope, this.identity.publicKey, idOrOperationId)
           const settled = executionHandleEntry(this.cas, view, handle)?.opId
-          if (settled !== undefined) {
-            opIdHex = settled
-            return kernel.outcomeOf(settled)
-          }
+          // Several signed nonce attempts in one scope denote one request. The consumed handle
+          // chooses its canonical original; another scope is a genuinely distinct request.
+          if (settled !== undefined) requests.set(scope, new Set([settled]))
         }
-        return undefined
+        check(requests.size <= 1, 'OPERATION_ID_AMBIGUOUS')
+        const attempts = requests.values().next().value
+        check(attempts === undefined || attempts.size <= 1, 'OPERATION_ID_AMBIGUOUS')
+        const match = attempts?.values().next().value
+        if (match === undefined) return undefined
+        opIdHex = match
+        found = this.#facts.lookupFact(match)
+        return kernel.outcomeOf(match)
       })
     } while (revision !== this.#lastLocalRevision)
+    const core = found?.core ?? null
+    // Held folded envelopes expose their cached identity without eagerly decrypting history.
+    const deferred = core === null ? found?.deferred : undefined
+    const stored = core !== null || deferred !== undefined
     const materialized: MaterializedOperation | null = outcome === undefined ? null : {
       opId: opIdHex,
       revision,
       outcome: outcome.outcome,
       rejectionCode: outcome.rejectionCode,
       ...(outcome.rejectionDetail === undefined ? {} : { rejectionDetail: outcome.rejectionDetail }),
+      ...(outcome.conflictRecorded === true ? { conflictRecorded: true } : {}),
     }
     let pending: 'dependency' | 'key' | null = null
     if (materialized === null) {
@@ -2959,6 +2921,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   readonly operations = {
+    subscribe: (options: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<OperationInspection> => observeOperation(this, options),
     get: async (idOrOperationId: string): Promise<ApplicationOperation | null> => {
       const info = await this.inspectOperation(idOrOperationId)
       return info.stored || info.materialized !== null ? new ApplicationOperation(info.opId, info.operationId, this, info.stored) : null

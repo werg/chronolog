@@ -35,7 +35,7 @@ async function adminPage() {
   const created = await createLogGenesis({
     creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true, administrator: true },
     privateLog: true,
-    imports: { 'app/kv': 'export default { reduce(s, tx) { return { ok: true, state: tx.payload } } }' },
+    imports: { 'app/kv': 'export default { reduce(s, tx) { return { ok: true, state: tx.payload.arguments } } }' },
     topics: { kv: { module: 'app/kv', initialState: null } },
   })
   const session = await createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, created.epoch0Key!]]) })

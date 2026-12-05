@@ -63,7 +63,7 @@ it.each([
     const kernel = query.mock.contexts.at(-1) as TopicKernel
     expect(kernel.archivedCount > 0).toBe(folded)
     const executionHash = parseCasRef(kernel.executionState[privateLog ? 'default' : 'public']!)
-    const sqlRoot = (captured.topic('slot') as { readonly dbRoot: string }).dbRoot
+    const sqlRoot = parseCasRef((captured.topic('slot') as { readonly dbRoot: string }).dbRoot)
 
     // The earlier operation changes the first operation's outcome and replaces its SQL state,
     // execution descriptor and suffix snapshots. A folded frontier before its first rewind

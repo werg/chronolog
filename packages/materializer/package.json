@@ -7,7 +7,9 @@
     ".": "./src/index.ts",
     "./std-modules": "./src/std-modules.ts",
     "./branch-bootstrap": "./src/branch-bootstrap.ts",
-    "./reducer-host": "./src/reducer-host.ts"
+    "./reducer-host": "./src/reducer-host.ts",
+    "./native-raft": "./src/native-raft.ts",
+    "./native-bft": "./src/native-bft.ts"
   },
   "dependencies": {
     "@chronolog/authority": "workspace:*",

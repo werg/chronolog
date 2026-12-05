@@ -1,9 +1,12 @@
+import type { KernelInterpretation } from './interpretation-program.js'
 import type { KeyExposure } from './key-exposure.js'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import type { ExecutionState, JsonValue, OperationVisibility } from '@chronolog/protocol'
 
 /** One committed operation outcome as kept by the kernel (and its materialized cache). */
 export interface EmittedKernelEvent {
+  /** Stable logical effect identity; independent of the selected signed attempt or revision. */
+  readonly id: string
   readonly opId: string
   readonly eventOrdinal: number
   readonly topic: string
@@ -14,6 +17,8 @@ export interface EmittedKernelEvent {
 }
 
 export interface KernelOperationOutcome {
+  /** An identical logical request resolved to its already recorded result without new effects. */
+  readonly retryOf?: string
   readonly opId: string
   /** Target of the original signed operation (a raw followed operation keeps its source log). */
   readonly logId: string
@@ -36,6 +41,7 @@ export interface KernelOperationOutcome {
  * locally for an exact restore. A wire snapshot carries an empty suffix (frontier only).
  */
 export interface KernelMaterializedCache {
+  readonly interpretation?: KernelInterpretation
   readonly keyExposures?: readonly KeyExposure[]
   readonly observationEvidence?: readonly string[]
   readonly v: 5
@@ -55,6 +61,8 @@ export interface KernelMaterializedCache {
   readonly stateRoot: string
   readonly frontierOpIds: readonly string[]
   readonly frontierMaxTimestampMs: bigint
+  /** Exact chronological continuation boundary; absent for a nonchronological plan. */
+  readonly frontierLast?: { readonly authorTimestampMs: bigint; readonly author: string; readonly opId: string }
   readonly orderOpIds: readonly string[]
   readonly outcomes: readonly KernelOperationOutcome[]
   /**
@@ -85,10 +93,10 @@ export interface OutcomePage {
   readonly groups: readonly (string | null)[]
 }
 
-type OutcomeRow = [number, number, string, string, number, string | null, string | null, [number, string, JsonValue][]]
+type OutcomeRow = [number, number, string, string, number, string | null, string | null, [string, number, string, JsonValue][], string | null]
 
 const MAGIC = 0x434c4d43 // 'CLMC'
-const FORMAT = 6
+const FORMAT = 8
 
 const F_ENCRYPTED = 1
 const F_REJECTED = 2
@@ -108,6 +116,7 @@ export function encodeMaterializedCache(cache: KernelMaterializedCache): Uint8Ar
   const header = utf8(JSON.stringify({
     ...(cache.keyExposures?.length ? {keyExposures:cache.keyExposures} : {}),
     ...(cache.observationEvidence?.length ? { observationEvidence: cache.observationEvidence } : {}),
+    ...(cache.interpretation === undefined ? {} : { interpretation: cache.interpretation }),
     logId: cache.logId,
     blindHostMode: cache.blindHostMode,
     topics: cache.topics,
@@ -117,6 +126,7 @@ export function encodeMaterializedCache(cache: KernelMaterializedCache): Uint8Ar
     historyDigests: cache.historyDigests,
     stateRoot: cache.stateRoot,
     frontierMaxTimestampMs: cache.frontierMaxTimestampMs.toString(),
+    ...(cache.frontierLast === undefined ? {} : { frontierLast: { ...cache.frontierLast, authorTimestampMs: cache.frontierLast.authorTimestampMs.toString() } }),
     ...(cache.archive === undefined || cache.archive.length === 0 ? {} : { archive: cache.archive, archivedCount: cache.archivedCount ?? 0 }),
     ...(cache.checkpoints === undefined || cache.checkpoints.length === 0 ? {} : {
       checkpoints: cache.checkpoints.map(c => [c.hash, c.pos, c.last.authorTimestampMs.toString(), c.last.author, c.last.opId, c.maxTs.toString()]),
@@ -153,10 +163,12 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
     const text = new TextDecoder('utf-8', { fatal: true })
     const headerLen = view.getUint32(at); at += 4
     const header = JSON.parse(text.decode(bytes.subarray(at, at + headerLen))) as {
+      interpretation?: KernelInterpretation
       keyExposures?: KeyExposure[]
       observationEvidence?: string[]
       logId: string; blindHostMode: boolean; topics: Record<string, JsonValue>; executionState: ExecutionState; retainedRoots: string[]
       historyDigest: string; historyDigests: Record<string, string>; stateRoot: string; frontierMaxTimestampMs: string
+      frontierLast?: { authorTimestampMs: string; author: string; opId: string }
       archive?: string[]; archivedCount?: number; authors: string[]; logIds: string[]
       checkpoints?: [string, number, string, string, string, string][]
     }
@@ -194,6 +206,7 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
     }
     return {
       v: 5,
+      ...(header.interpretation === undefined ? {} : { interpretation: header.interpretation }),
       ...(header.keyExposures === undefined ? {} : {keyExposures:header.keyExposures}),
       ...(header.observationEvidence === undefined ? {} : { observationEvidence: header.observationEvidence }),
       logId: header.logId,
@@ -206,6 +219,7 @@ export function decodeMaterializedCache(bytes: Uint8Array): KernelMaterializedCa
       stateRoot: header.stateRoot,
       frontierOpIds,
       frontierMaxTimestampMs: BigInt(header.frontierMaxTimestampMs),
+      ...(header.frontierLast === undefined ? {} : { frontierLast: { ...header.frontierLast, authorTimestampMs: BigInt(header.frontierLast.authorTimestampMs) } }),
       orderOpIds,
       outcomes,
       ...(archive.length === 0 ? {} : { archive, archivedCount }),
@@ -240,12 +254,13 @@ function outcomeRow(o: KernelOperationOutcome, authorOf: (hex: string) => number
   const flags = (o.visibility === 'encrypted' ? F_ENCRYPTED : 0) | (o.outcome === 'rejected' ? F_REJECTED : 0) | (o.conflictRecorded === true ? F_CONFLICT : 0)
   return [
     authorOf(o.author), logOf(o.logId), o.operationId, o.authorTimestampMs.toString(), flags, o.rejectionCode, o.rejectionDetail ?? null,
-    o.events.map(e => [e.eventOrdinal, e.topic, e.payload]),
+    o.events.map(e => [e.id, e.eventOrdinal, e.topic, e.payload]),
+    o.retryOf ?? null,
   ]
 }
 
 function outcomeOfRow(row: OutcomeRow, opId: string, authors: readonly string[], logIds: readonly string[]): KernelOperationOutcome {
-  const [authorIdx, logIdx, operationId, ts, flags, rejectionCode, rejectionDetail, events] = row
+  const [authorIdx, logIdx, operationId, ts, flags, rejectionCode, rejectionDetail, events, retryOf] = row
   const author = authors[authorIdx]
   if (typeof author !== 'string') throw new Error('CACHE_AUTHOR_INVALID')
   const logId = logIds[logIdx]
@@ -253,6 +268,7 @@ function outcomeOfRow(row: OutcomeRow, opId: string, authors: readonly string[],
   const authorTimestampMs = BigInt(ts)
   return {
     opId,
+    ...(retryOf === null ? {} : { retryOf }),
     logId,
     author,
     operationId,
@@ -262,11 +278,14 @@ function outcomeOfRow(row: OutcomeRow, opId: string, authors: readonly string[],
     rejectionCode,
     ...(rejectionDetail === null ? {} : { rejectionDetail }),
     ...((flags & F_CONFLICT) !== 0 ? { conflictRecorded: true } : {}),
-    events: events.map(([eventOrdinal, topic, payload]) => ({ opId, eventOrdinal, topic, payload, author, operationId, authorTimestampMs })),
+    events: events.map(([id, eventOrdinal, topic, payload]) => {
+      if (!/^[0-9a-f]{64}$/u.test(id)) throw new Error('CACHE_EFFECT_ID_INVALID')
+      return { id, opId, eventOrdinal, topic, payload, author, operationId, authorTimestampMs }
+    }),
   }
 }
 
-const PAGE_TAG = 'chronolog-outcome-page/v2'
+const PAGE_TAG = 'chronolog-outcome-page/v4'
 
 /** Encode archived outcomes (with their key groups) as one immutable CAS page (JSON, utf-8). */
 export function encodeOutcomePage(page: OutcomePage): Uint8Array {

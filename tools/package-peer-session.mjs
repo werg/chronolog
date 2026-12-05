@@ -266,12 +266,12 @@ assert.equal(git(['rev-parse', 'HEAD']).trim(), source, 'Source commit changed d
 assert.equal(git(['status', '--porcelain', '--untracked-files=all', '--', ...inputs]).trim(), changed, 'Package inputs changed during packaging');
 const sha256 = Object.fromEntries([...files].map(([path, content]) => [path, hash(content)]));
 await writeFile(join(packageRoot, 'provenance.json'), JSON.stringify({
-  format: 'chronolog-peer-session-package/v2',
+  format: 'chronolog-peer-session-package/v3',
   repository: 'werg/chronolog',
   source,
   sourceTree,
   dirty,
-  profile: 'chronolog-crdt-v2',
+  profile: 'chronolog-interpretation-v1',
   zeroNativeBuild: true,
   inputs,
   runtimeInputs,

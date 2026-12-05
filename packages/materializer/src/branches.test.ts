@@ -86,7 +86,10 @@ async function fixture(options: { readonly logTargets?: JsonValue; readonly seal
     },
   }
   const kernel = open({ genesis, cas })
-  const manage = (id: string, time: bigint, payload: JsonValue) => input(operation(kernel.logId, owner.publicKeyBytes, id, time, [{ topic: '$branches', input: payload }]))
+  const manage = (id: string, time: bigint, payload: JsonValue) => {
+    const { action, ...args } = payload as Readonly<Record<string, JsonValue>>
+    return input(operation(kernel.logId, owner.publicKeyBytes, id, time, [{ topic: '$branches', input: { command: action!, arguments: args } }]))
+  }
   const register = (time = 10n) => manage('register', time, { action: 'register', logId: SOURCE_HEX, parentLogId: kernel.logIdHex, originHash: bytesToHex(hash(72)), label: 'Experiment' })
   async function pick(source: SignedOperation, id: string, time: bigint, sourceCore: OperationCore): Promise<KernelOperationInput> {
     const core = operation(kernel.logId, owner.publicKeyBytes, id, time, sourceCore.updates, { visibility: sourceCore.visibility, importedFrom: source })

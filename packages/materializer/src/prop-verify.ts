@@ -1,3 +1,4 @@
+import { REDUCER_REJECTION_PRELUDE } from './reducer-rejection.js'
 import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
@@ -32,8 +33,9 @@ export function expectedPropHarnessEntry(hasSuite: boolean): string {
  * `chronolog-verify-result/v1` JSON CAS node (`verdict: 'passed-bounded' | 'refuted' | 'inconclusive'`).
  */
 export const CHRONOLOG_PROP_QJS_SOURCE = `
-import { canonicalJson, sha256 } from 'chronolog:crypto';
+import { applicationEffectId, canonicalJson, sha256 } from 'chronolog:crypto';
 import { put as casPut } from 'chronolog:cas';
+${REDUCER_REJECTION_PRELUDE}
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -64,15 +66,17 @@ function deepCloneJson(v) {
   return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
 }
 
-function makeFakeCtx(author, logId, config) {
+function makeFakeCtx(author, logId, config, commandId) {
   return Object.freeze({
     logId: logId || '0'.repeat(64),
     config: config === undefined ? null : config,
     can(cap) {
       return cap === 'writer' || cap === 'reader' || cap === 'member' || cap === 'administrator';
     },
-    reject(code, detail) {
-      return detail === undefined ? { ok: false, code: String(code) } : { ok: false, code: String(code), detail: String(detail) };
+    reject: __reject,
+    effectId(slot, generation = 0) {
+      if (typeof slot !== 'string' || slot.length === 0 || slot.length > 128 || !Number.isSafeInteger(generation) || generation < 0) __reject('effect:identity_invalid');
+      return applicationEffectId({ logId: logId || '0'.repeat(64), topic: 'application', scope: 'public', author, commandId }, slot, generation);
     },
     topic() { return null; },
     query() { return null; },
@@ -82,6 +86,56 @@ function makeFakeCtx(author, logId, config) {
     topicLastOpId() { return null; },
     authorLastOpId() { return null; },
   });
+}
+
+// Match the production call boundary: a deliberate rejection is an outcome, while any
+// other exception refutes crash safety. Rejected calls do not advance application state.
+function invokeReducer(reducer, state, tx, ctx) {
+  try { return reducer.reduce(state, tx, ctx); }
+  catch (error) {
+    if (!error || error.__chronologReject !== true) throw error;
+    return { ok: false, code: error.code,
+      ...(error.detail === undefined ? {} : { detail: error.detail }) };
+  }
+}
+
+// A bounded sampler, not a schema satisfiability solver. Explicit suites can provide
+// domain-aware generators; the default interleaves described commands with malformed inputs.
+function sampleSchema(schema, rng, depth = 0) {
+  if (!schema || typeof schema !== 'object' || depth > 6) return null;
+  if (Object.prototype.hasOwnProperty.call(schema, 'const')) return deepCloneJson(schema.const);
+  if (Array.isArray(schema.enum) && schema.enum.length) return deepCloneJson(schema.enum[Math.floor(rng() * schema.enum.length)]);
+  const choices = schema.oneOf || schema.anyOf;
+  if (Array.isArray(choices) && choices.length) return sampleSchema(choices[Math.floor(rng() * choices.length)], rng, depth + 1);
+  const type = Array.isArray(schema.type) ? schema.type[Math.floor(rng() * schema.type.length)] : schema.type;
+  if (type === 'boolean') return rng() >= 0.5;
+  if (type === 'null') return null;
+  if (type === 'integer' || type === 'number') {
+    const min = Math.ceil(typeof schema.minimum === 'number' ? schema.minimum : 0);
+    const max = Math.floor(typeof schema.maximum === 'number' ? schema.maximum : min + 16);
+    const span = Math.max(0, Math.min(1024, max - min));
+    return min + Math.floor(rng() * (span + 1));
+  }
+  if (type === 'string') {
+    const min = Math.min(128, Math.max(0, Math.ceil(schema.minLength || 0)));
+    const max = Math.min(128, Math.max(min, schema.maxLength === undefined ? min + 8 : schema.maxLength));
+    return 'x'.repeat(min + Math.floor(rng() * (max - min + 1)));
+  }
+  if (type === 'array') {
+    const min = Math.min(8, Math.max(0, Math.ceil(schema.minItems || 0)));
+    const max = Math.min(8, Math.max(min, schema.maxItems === undefined ? min + 2 : schema.maxItems));
+    return Array.from({ length: min + Math.floor(rng() * (max - min + 1)) }, () => sampleSchema(schema.items, rng, depth + 1));
+  }
+  const properties = schema.properties;
+  if (type === 'object' || properties) {
+    const result = {};
+    const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+    for (const key of Object.keys(properties || {}).sort().slice(0, 64)) {
+      if (required.has(key) || rng() >= 0.5) result[key] = sampleSchema(properties[key], rng, depth + 1);
+    }
+    return result;
+  }
+  return null;
 }
 
 function validateReducerResult(res) {
@@ -152,9 +206,22 @@ export function runPropSuite(targetMod, suiteMod, payload) {
   for (const name of customNames) obligationMap[name] = 'passed-bounded';
 
   let failure = null;
+  let describedCommands = [];
+  try {
+    const description = typeof reducer.describe === 'function' ? reducer.describe() : null;
+    if (description && Array.isArray(description.commands)) {
+      describedCommands = description.commands.filter(entry => entry && typeof entry.name === 'string')
+        .slice().sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    }
+  } catch (error) {
+    obligationMap.no_crash_on_fuzz = 'failed';
+    failure = { reason: 'describe_threw:' + String(error && error.message || error) };
+  }
+  let accepted = 0, rejected = 0, namedInvocations = 0;
 
   outer:
   for (const seed of seeds) {
+    if (failure !== null) break;
     const rng = mulberry32(Number(seed) || 1);
     for (let run = 0; run < runsPerSeed; run++) {
       const baseState = suite && typeof suite.initialState === 'function'
@@ -162,9 +229,13 @@ export function runPropSuite(targetMod, suiteMod, payload) {
         : initialStates[run % initialStates.length];
       let state = deepCloneJson(baseState);
       for (let step = 0; step < maxSteps; step++) {
+        const described = describedCommands.length > 0 && step % 2 === 0
+          ? describedCommands[(run + Math.floor(step / 2)) % describedCommands.length] : null;
         const payloadIn = suite && typeof suite.generateInput === 'function'
           ? suite.generateInput(rng, deepCloneJson(state), step)
+          : described ? { command: described.name, arguments: sampleSchema(described.input || { type: 'object' }, rng) }
           : genAdversarialPayload(rng, step);
+        if (payloadIn && typeof payloadIn.command === 'string') namedInvocations++;
         const author = sha256('author:' + seed + ':' + (step % 3));
         const opId = sha256('op:' + seed + ':' + run + ':' + step);
         const txObj = Object.freeze({
@@ -173,13 +244,15 @@ export function runPropSuite(targetMod, suiteMod, payload) {
           opId,
           operationId: 'op-' + seed + '-' + run + '-' + step,
           visibility: 'public',
+          updateIndex: 0,
+          updates: [{ topic: 'target', input: deepCloneJson(payloadIn) }],
           payload: deepCloneJson(payloadIn),
         });
-        const ctx = makeFakeCtx(author, null, config);
+        const ctx = makeFakeCtx(author, null, config, txObj.operationId);
         let res1, res2;
         try {
-          res1 = reducer.reduce(deepCloneJson(state), txObj, ctx);
-          res2 = reducer.reduce(deepCloneJson(state), txObj, ctx);
+          res1 = invokeReducer(reducer, deepCloneJson(state), txObj, ctx);
+          res2 = invokeReducer(reducer, deepCloneJson(state), txObj, ctx);
         } catch (err) {
           obligationMap.no_crash_on_fuzz = 'failed';
           failure = { reason: 'reducer_threw:' + String(err && err.message || err), seed, run, step, payload: payloadIn };
@@ -196,6 +269,7 @@ export function runPropSuite(targetMod, suiteMod, payload) {
           failure = { reason: 'nondeterministic_reduce', seed, run, step, payload: payloadIn };
           break outer;
         }
+        if (res1.ok) accepted++; else rejected++;
         const nextState = res1.ok ? res1.state : state;
         for (const invName of customNames) {
           let ok = false;
@@ -229,7 +303,8 @@ export function runPropSuite(targetMod, suiteMod, payload) {
     bindingIdentity,
     targetRef: publicTargetRef,
     specRef: publicSpecRef,
-    scope: { exportName, seeds, runsPerSeed, maxSteps, maxFuel },
+    scope: { exportName, seeds, runsPerSeed, maxSteps, maxFuel,
+      coverage: { accepted, rejected, namedInvocations } },
     obligations,
     counterexampleRef,
   });

@@ -1,6 +1,7 @@
 import {afterEach,expect,it} from 'vitest'
 import fc from 'fast-check'
 import {MessageChannel} from 'node:worker_threads'
+import {readFile} from 'node:fs/promises'
 import {createApplicationOwner} from '../../peer-session/src/session-owner.js'
 import {connectApplicationOwner} from '../../peer-session/src/worker-application.js'
 import type {ApplicationWorkerEndpoint} from '../../peer-session/src/worker-transport.js'
@@ -28,7 +29,7 @@ async function fixture() {
   expect((await (await target.authority.trust({source:source.logId,writer:true})).materialized()).outcome).toBe('accepted')
   const command:AuthorityCommand={action:'issue',epoch:'root',grant:{nonce:'11'.repeat(16),publicKey:receiver.identity.publicKey,wrapKey:receiver.wrapKey.publicKey,capabilities:['member'],audiences:[target.logId],outbox:[]}}
   const generation=authorityCommandId(source.logId,command)
-  expect((await (await source.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$authority',input:{action:'endorse',command} as unknown as JsonValue}]})).materialized()).outcome).toBe('accepted')
+  expect((await (await source.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$authority',input:{command:'endorse',arguments:{command}} as unknown as JsonValue}]})).materialized()).outcome).toBe('accepted')
   const projection={kind:'authority' as const,query:{kind:'authorized' as const,generation,publicKey:receiver.identity.publicKey,wrapKey:receiver.wrapKey.publicKey,target:target.logId,capability:'member'}}
   const authority=await source.observations.export(projection)
   const capsule=await target.prepareInvitation({id:'aa'.repeat(32),source:source.logId,generation,publicKey:receiver.identity.publicKey,wrapKey:receiver.wrapKey.publicKey,authority})
@@ -39,7 +40,7 @@ async function fixture() {
   return {owner,receiver,receiverStore,source,target,created,generation,projection,authority,capsule,openReceiver}
 }
 
-it('delivers an encrypted invitation through the native outbox and admits with the inviter offline',async()=>{
+it('delivers an encrypted invitation through the pinned outbox and admits with the inviter offline',async()=>{
   const f=await fixture()
   const command:AuthorityCommand={action:'issue',epoch:'root',grant:{nonce:'42'.repeat(16),publicKey:f.owner.identity.publicKey,
     wrapKey:f.owner.wrapKey.publicKey,capabilities:['member'],audiences:'self',
@@ -50,12 +51,18 @@ it('delivers an encrypted invitation through the native outbox and admits with t
     recipientPublicKey:f.receiver.wrapKey.publicKey,recipientEpoch:0,messages:[f.capsule as unknown as JsonValue]})
   const packet=await f.target.outbox.export(sent.operation.id,0)
   const sourceFacts=await f.source.exportFacts()
-  const mailbox=await createApplicationSession({device:await openApplicationDevice({store:f.receiverStore}),genesis:f.source.genesisBytes,casNodes:sourceFacts.casNodes})
+  let replayLoads=0
+  const mailbox=await createApplicationSession({device:await openApplicationDevice({store:f.receiverStore}),genesis:f.source.genesisBytes,casNodes:sourceFacts.casNodes,
+    sqliteWasmLoader:async()=>{replayLoads++;return WebAssembly.compile(await readFile(new URL('../../sqlite-cas/wasm/sqlite-cas.wasm',import.meta.url)))}})
+  expect(replayLoads).toBe(0)
   sessions.push(mailbox);mailbox.observations.stopMaintenance()
   await mailbox.mergeFacts(sourceFacts)
   const recipient=await f.openReceiver()
   await f.source.close();await f.target.close()
   const opening=await mailbox.outbox.open(packet)
+  expect(replayLoads).toBe(1)
+  expect(await mailbox.outbox.open(packet)).toEqual(opening)
+  expect(replayLoads).toBe(1)
   expect(opening.source).toBe(f.target.logId)
   expect(opening.value).toEqual(f.capsule)
   const accepted=await recipient.acceptInvitation(opening.value as unknown as typeof f.capsule)
@@ -128,7 +135,7 @@ it('tracks native grant revocation and rejects substituted recipient and epoch b
     await expect(recipient.acceptInvitation({...f.capsule,permit:{...f.capsule.permit,epochs:f.capsule.permit.epochs.map(e=>({...e,keyCommitment:commitment}))}})).rejects.toThrow('INVITATION_PERMISSION_UNAVAILABLE')
     expect(recipient.hasEpochKey(f.capsule.permit.epochs[0]!.epoch)).toBe(false)
   }),{numRuns:8})
-  await f.source.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$authority',input:{action:'endorse',command:{action:'revoke',epoch:'root',generation:f.generation}}}]})
+  await f.source.submit({visibility:'public',awaitMaterialized:true,updates:[{topic:'$authority',input:{command:'endorse',arguments:{command:{action:'revoke',epoch:'root',generation:f.generation}}}}]})
   const removed=await f.source.observations.export(f.projection)
   await f.target.observations.receive(removed)
   expect(await f.target.keysNeedsRotation()).toMatchObject({needsRotation:true,staleMembers:[f.receiver.identity.publicKey]})

@@ -9,7 +9,7 @@ import { QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
 const AUTHOR = new Uint8Array(1952).fill(1)
 
 describe('conflict recording execution state', () => {
-  it('advances the changed topic revision and records only committed effects while keeping a rejected outcome', async () => {
+  it('advances the changed topic revision and records only committed effects as an accepted conflict alternative', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const module = `cas:sha256-${await cas.put(utf8(`export default {
       reduce(_state, tx) { return { ok: true, state: tx.payload }; },
@@ -38,17 +38,23 @@ describe('conflict recording execution state', () => {
     })
     const firstId = bytesToHex(first.opId), conflictId = bytesToHex(conflict.opId)
     try {
+      await kernel.materialize([first])
+      const preview = await kernel.simulate(conflict)
+      expect(preview).toMatchObject({ ok: true, outcome: 'accepted', rejectionCode: null, conflictRecorded: true, changedTopics: ['note'] })
+      expect(kernel.topic('note')).toBe('before conflict')
+      expect(kernel.topic('other')).toBe('untouched')
       const recorded = await kernel.materialize([first, conflict])
-      expect(recorded.outcomes[1]).toMatchObject({ outcome: 'rejected', rejectionCode: 'assumption:topic_modified', conflictRecorded: true })
+      expect(recorded.revision.stateRoot).toBe(preview.stateRoot)
+      expect(recorded.outcomes[1]).toMatchObject({ outcome: 'accepted', rejectionCode: null, conflictRecorded: true })
       expect(kernel.topic('note')).toBe('conflict recorded')
       expect(kernel.topic('other')).toBe('untouched')
       expect(kernel.topicLastOpId('note')).toBe(conflictId)
       expect(kernel.topicLastOpId('other')).toBeNull()
-      expect(kernel.authorLastOpId(bytesToHex(AUTHOR))).toBe(firstId)
+      expect(kernel.authorLastOpId(bytesToHex(AUTHOR))).toBe(conflictId)
       const root = kernel.executionState.public!
       const ops = await readAllExecutionOps(cas, root)
       const handles = await readAllExecutionHandles(cas, root)
-      expect(ops.get(conflictId)?.receipt).toMatchObject({ outcome: 'rejected', topics: ['note'] })
+      expect(ops.get(conflictId)?.receipt).toMatchObject({ outcome: 'accepted', topics: ['note'] })
       expect(ops.get(conflictId)?.effect).toEqual({ kind: 'operation', topics: ['note'] })
       expect(handles.get(coreExecutionHandle(conflict.core))?.effect).toEqual({ kind: 'operation', topics: ['note'] })
 

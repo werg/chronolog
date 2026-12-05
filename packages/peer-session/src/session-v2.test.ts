@@ -22,8 +22,8 @@ const KV_REDUCER = `
 export default {
   reduce(state, tx) {
     const map = state && typeof state === 'object' ? { ...state } : {};
-    const { action, key, value } = tx.payload || {};
-    if (action === 'set') {
+    const { key, value } = tx.payload.arguments;
+    if (tx.payload.command === 'set') {
       map[key] = { value, author: tx.author, ts: tx.authorTimestampMs };
       return { ok: true, state: map, events: [{ topic: 'kv.set', payload: { key, value } }] };
     }
@@ -31,7 +31,7 @@ export default {
   },
   query(state, input) {
     const map = state && typeof state === 'object' ? state : {};
-    if (input && input.key) return map[input.key] ?? null;
+    if (input?.arguments?.key) return map[input.arguments.key] ?? null;
     return map;
   },
   describe() {
@@ -66,12 +66,12 @@ export default {
         delete: 'OLD.owner = actor()',
       },
     });
-    const p = tx.payload || {};
-    if (p.action === 'addTask') {
+    const p = tx.payload.arguments;
+    if (tx.payload.command === 'addTask') {
       db.exec('INSERT INTO tasks (id, owner, title) VALUES (?, actor(), ?)', [p.id, p.title], { mode: 'user' });
       return { ok: true, state: db.commit(), events: [{ topic: 'task.added', payload: { id: p.id, title: p.title } }] };
     }
-    if (p.action === 'renameTask') {
+    if (tx.payload.command === 'renameTask') {
       db.exec('UPDATE tasks SET title = ? WHERE id = ?', [p.title, p.id], { mode: 'user' });
       return { ok: true, state: db.commit(), events: [{ topic: 'task.renamed', payload: { id: p.id, title: p.title } }] };
     }
@@ -383,19 +383,19 @@ describe('Chronolog v2 ApplicationSession (Gate 3)', () => {
     // Scoped tools work directly against session.describe()
     const tools = createScopedApplicationTools(sessA, { description })
     await tools.execute({ kind: 'command', name: 'addTask', input: { id: 't1', title: 'Ship v2' }, operationId: 'tool-1' }, { caller: 'mcp-agent' })
-    expect((await sessA.query('listTasks')).value).toEqual([{ id: 't1', owner: devA.identity.publicKey, title: 'Ship v2' }])
+    expect((await sessA.query('listTasks', {})).value).toEqual([{ id: 't1', owner: devA.identity.publicKey, title: 'Ship v2' }])
 
     // Sync to B; B attempts to rename A's task -> rejected by chronolog/rls BEFORE UPDATE trigger!
     await sessB.mergeFacts(await sessA.exportFacts())
     const badRename = await sessB.command('renameTask', { id: 't1', title: 'Hijacked' }, { authorTimestampMs: BigInt(Date.now() + 100) })
     const res = await badRename.materialized()
     expect(res.outcome).toBe('rejected')
-    expect((await sessB.query('listTasks')).value).toEqual([{ id: 't1', owner: devA.identity.publicKey, title: 'Ship v2' }])
+    expect((await sessB.query('listTasks', {})).value).toEqual([{ id: 't1', owner: devA.identity.publicKey, title: 'Ship v2' }])
 
     // CAS garbage collection keeps live SQLite page tree intact!
     const gc = await sessA.collectGarbage()
     expect(gc.kept).toBeGreaterThan(0)
-    expect((await sessA.query('listTasks')).value).toEqual([{ id: 't1', owner: devA.identity.publicKey, title: 'Ship v2' }])
+    expect((await sessA.query('listTasks', {})).value).toEqual([{ id: 't1', owner: devA.identity.publicKey, title: 'Ship v2' }])
   })
 
   it('never drops private events or exposes torn readViews during concurrent rematerialization on private logs', async () => {

@@ -8,3 +8,5 @@ export type * from './connection.js'
 export * from './stream.js'
 export * from './message-channel.js'
 export * from './live-channel.js'
+
+export { OverlayBytesStore } from './overlay-store.js'

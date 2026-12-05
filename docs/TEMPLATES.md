@@ -94,19 +94,17 @@ blocked import edits even when the changed alias belongs to a different topic. S
 import edits.
 
 For the **outer shell** (the Chronolog runtime itself), inspect `CHRONOLOG_RUNTIME_INFO`
-(`{ version, protocol, runtime }`). Outer-shell releases follow SemVer and interoperate across
-patch/minor versions as long as a client supports the log's exact deterministic
-`$reducers.runtime` manifest (`TopicKernel` rejects unsupported JS/builtin versions with
-`UnsupportedReducerRuntimeError` rather than diverging). Administrators can also set an advisory
-`$admission.minClientVersion` (`createLogGenesis({ minClientVersion })` or
-`session.setMinClientVersion('0.2.0')`); clients running an older SemVer still read and replay
-normally while surfacing `session.status.clientUpgradeRecommended`.
+(`{ version, protocol, runtime }`). A log pins exact deterministic runtime semantics;
+`TopicKernel` rejects unsupported JS or builtin versions with
+`UnsupportedReducerRuntimeError`. The current profile is
+`quickjs-ng@0.32.0-chronolog.4`, with named application commands/queries, explicit SQLite CAS
+references and `chronolog-exec/v3` continuation state. This pre-public transition provides no
+legacy decoder or automatic rewrite of old application intent. Create fresh definitions with
+the current pins, or declare an explicit reviewed state migration when preserving application
+state is required. Ordinary template sync updates module pins within a log's existing runtime.
 
-The unqualified `quickjs-ng@0.32.0` manifest was used with different string-bridge semantics.
-Before moving an existing log to `quickjs-ng@0.32.0-chronolog.3`, use the log's original deployment
-to establish its trusted state and migrate that state into a new log with the new manifest.
-Coordinate the rollout across hosts and clients. An ordinary template sync updates module pins
-within a log's existing runtime.
+Administrators can set advisory `$admission.minClientVersion`; this surfaces an upgrade
+recommendation and does not change pinned execution semantics.
 
 ## Agents
 
@@ -114,6 +112,6 @@ Agents that produce logs from templates should: check `CHANGELOG.md` (split into
 On-Log notes) and `CHRONOLOG_RUNTIME_INFO`, keep the template in the repository next to its
 consumers, version it, create one log per unit of work rather than reusing a log for unrelated
 work, upgrade existing logs with `planReducerSync({ current, seals, includeStandardModules, ... })`
-after a dry run, and never change the meaning of rows a previous version wrote. Tendriller builds
+after a dry run, and declare state migrations and their intended meaning explicitly. Tendriller builds
 its page templates and per-session companion pages on this (`tendril page new --template`,
 `tendril page sync-template`).

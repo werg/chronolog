@@ -75,6 +75,7 @@ export {
 // bucket level, or two levels beyond 128 buckets. Hosts read control state with these.
 export { keyedMapEntries, keyedMapGet, keyedMapKeys, type KeyedMap } from './keyed-map.js'
 export { DerivationVerification, putPublicationDerivation, publicationProvenance, type DerivationSanction, type DerivationVerificationOptions, type PublicationDerivationInput } from './derivation-verification.js'
+export { authorityPolicyOf, outboxPolicyOf } from '@chronolog/protocol'
 export {
   ContentAddressedStore,
   MemoryBytesStore,
@@ -236,6 +237,8 @@ export {
   type ReplayHistoryEntry,
   type ResolvedHistoryNode,
   collectReducerModuleImports,
+  interpretationBinding,
+  assertSupportedInterpretation,
   UnsupportedReducerRuntimeError,
   type ReducerModuleImports,
 } from '@chronolog/materializer'

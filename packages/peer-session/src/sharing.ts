@@ -1,5 +1,6 @@
+import { ObservationInputsRequiredError } from './observation-errors.js'
 import type { ApplicationChange } from './session-types.js'
-import type { ObservationPacket,ObservationVerificationStep } from './observations.js'
+import type { ObservationPacket, ObservationVerificationStep } from './observations.js'
 import type {ObservationTransfer} from './observation-transfers.js'
 import type {SessionCasNode} from './session-model.js'
 
@@ -37,7 +38,9 @@ export function followObservation(options: {
         let chunk=packet,verification:string|undefined
         try{
           while(!stopped){
-            const step=await options.target.observations.receiveStep(chunk,{verification});verification=step.verification
+            const step=await options.target.observations.receiveStep(chunk,{verification})
+            if(step.status==='requires-inputs')throw new ObservationInputsRequiredError(step)
+            verification=step.verification
             if(step.status==='verified')break
             chunk={...packet,casNodes:step.missing.length?await options.source.observations.readNodes(step.missing):[]}
             await new Promise<void>(resolve=>setTimeout(resolve,0))
@@ -49,7 +52,7 @@ export function followObservation(options: {
         delay = 250
       }
     }).catch(error => {
-      if (!stopped) {
+      if (!stopped && !(error instanceof ObservationInputsRequiredError)) {
         dirty = true
         retry = setTimeout(() => { void sync().catch(next => options.onError?.(next)) }, delay)
         delay = Math.min(30000, delay * 2)

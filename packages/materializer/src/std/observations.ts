@@ -15,7 +15,7 @@ export default {
       const p = input.projection;
       const valid = p && (p.kind === 'json-path'
         ? typeof p.topic === 'string' && Array.isArray(p.path) && p.path.length <= 32 && p.path.every(k => (typeof k === 'string' && k.length <= 256) || (Number.isSafeInteger(k) && k >= 0))
-        : p.kind === 'outbox-message' ? HEX.test(p.operation||'') && Number.isInteger(p.index) && p.index>=0 && p.index<256
+        : p.kind === 'outbox-message' ? HEX.test(p.requestKey||'') && Number.isInteger(p.index) && p.index>=0 && p.index<256
         : p.kind === 'sequence' ? p.program && JSON.stringify(p.program).length <= 16384
         : p.kind === 'query' ? typeof p.topic==='string' && p.input!==undefined && JSON.stringify(p.input).length<=16384
         : p.kind === 'authority' && p.query && JSON.stringify(p.query).length<=16384);

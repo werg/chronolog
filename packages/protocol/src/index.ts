@@ -11,7 +11,16 @@ export * from './seals-schema.js'
 export * from './builders-schema.js'
 export * from './version.js'
 export * from './outbox.js'
-export * from './native-authority.js'
+export * from './authority.js'
 export * from './invitation.js'
 export * from './receive-bridge.js'
-export * from './native-lanes.js'
+export * from './interpretation.js'
+export * from './revision-evidence.js'
+export * from './epoch-handoff.js'
+
+export * from './protocol-message.js'
+
+export * from './protocol-value.js'
+
+export * from './protocol-checkpoint.js'
+export * from './request-selection.js'

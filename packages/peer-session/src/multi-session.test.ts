@@ -20,8 +20,8 @@ export default {
     const notes = Array.isArray(state) ? state : [];
     return {
       ok: true,
-      state: notes.concat([tx.payload]),
-      events: [{ topic: 'note', payload: tx.payload }],
+      state: notes.concat([tx.payload.arguments]),
+      events: [{ topic: 'note', payload: tx.payload.arguments }],
     };
   },
 };
@@ -34,7 +34,7 @@ const definition = defineApplication({
     addNote: defineCommand({
       description: 'Add a note',
       input: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
-      prepare: ({ text }) => [{ topic: 'notes', input: { text } }],
+      topic: 'notes', command: 'addNote',
     }),
   },
   queries: {},

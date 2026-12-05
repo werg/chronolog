@@ -195,8 +195,6 @@ export async function evaluateAdmission(options: {
   readonly evidence: readonly AdmissionEvidence[]
   readonly pinnedFrontier?: PinnedFrontier | null
   readonly evaluator?: AdmissionEvaluator | null
-  /** Kernel-derived native lane identities; never taken from reducer/peer assertions. */
-  readonly unfilteredOpIds?: ReadonlySet<string>
 }): Promise<AdmissionDecision> {
   hex(options.logId)
   const raw = options.evaluator
@@ -268,9 +266,6 @@ export async function evaluateAdmission(options: {
     }
   }
 
-  // The genesis-pinned native lane has no history-admission dependency. Neither a
-  // mutable source policy nor a pinned application frontier can suppress its inputs.
-  for (const id of options.unfilteredOpIds ?? []) { includedOpIds.delete(id); excludedOpIds.delete(id) }
   return {
     closedThroughMs,
     includedOpIds,

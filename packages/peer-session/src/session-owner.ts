@@ -89,7 +89,7 @@ export function createApplicationOwner(session: ApplicationSession, options: App
       const views = new Map<string, ApplicationReadView>(), branches = new Map<string, SqlBranch>(), uploads = new Map<string, ContentUpload>(), completedUploads = new Map<string, ContentUpload>(), readers = new Map<string, Reader>(), blobWrites = new Map<string, BlobWrite>(), blobReads = new Map<string, BlobRead>(), streams = new Map<string, SignalStream>(), pending = new Map<number, RequestContext>()
       let effective = policy, attachment = '', initialized = false, detached = false, suspended = false, highestRequest = 0, viewReservations = 0, uploadReservations = 0, lastReceived = performance.now(), context: ApplicationEndpointContext = policy.context ?? {}
       let claimedViewId: string | undefined
-      let stopStatus: (() => void) | undefined, stopChange: (() => void) | undefined, stopExtension: (() => void) | undefined
+      let stopStatus: (() => void) | undefined, stopChange: (() => void) | undefined, stopExtension: (() => void) | undefined, stopFacts: (() => void) | undefined
       const physical = endpoint as unknown as { addEventListener(type: string, listener: EventListener): void; removeEventListener(type: string, listener: EventListener): void; on?(type: string, listener: () => void): void; off?(type: string, listener: () => void): void }
       const binding = (): ApplicationEndpointBinding => ({
         ownerInstanceId,
@@ -118,7 +118,7 @@ export function createApplicationOwner(session: ApplicationSession, options: App
         for (const request of pending.values()) request.lifetime.abort(new Error('ENDPOINT_CLOSED')); pending.clear()
         endpoint.removeEventListener('message', receive); physical.removeEventListener('close', physicalClose); physical.removeEventListener('messageerror', physicalClose); physical.off?.('close', close); physical.off?.('messageerror', close)
         if (claimedViewId !== undefined && heldViewIds.get(claimedViewId) === endpointId) heldViewIds.delete(claimedViewId)
-        stopStatus?.(); stopChange?.(); stopExtension?.(); releaseResources(); uploads.clear(); completedUploads.clear(); attachments.delete(endpointId); endpoint.close?.()
+        stopStatus?.(); stopChange?.(); stopExtension?.(); stopFacts?.(); releaseResources(); uploads.clear(); completedUploads.clear(); attachments.delete(endpointId); endpoint.close?.()
         if (!closed && attachments.size === 0 && options.lastClient === 'shutdown') void owner.close()
       }
       const physicalClose: EventListener = () => close()
@@ -147,6 +147,7 @@ export function createApplicationOwner(session: ApplicationSession, options: App
           context = { ...requested, viewId }; initialized = true
           stopStatus = session.onStatus(value => { if (!suspended) post({ protocol: APPLICATION_OWNER_PROTOCOL, attachment, kind: 'notice', topic: 'status', value }) })
           stopChange = session.onChange(value => { if (!suspended) post({ protocol: APPLICATION_OWNER_PROTOCOL, attachment, kind: 'notice', topic: 'change', value }) })
+          if (has('operations')) stopFacts = session.onFacts(() => { if (!suspended) post({ protocol: APPLICATION_OWNER_PROTOCOL, attachment, kind: 'notice', topic: 'facts', value: null }) })
           if (has('extensions')) stopExtension = options.extensions?.subscribe?.(value => { if (!suspended) post({ protocol: APPLICATION_OWNER_PROTOCOL, attachment, kind: 'notice', topic: 'extension', value }) })
           const description = await session.describe()
           return { applicationId: session.applicationId, identity: session.identity, definition: description, status: session.status, binding: binding() }
@@ -239,9 +240,13 @@ export function createApplicationOwner(session: ApplicationSession, options: App
             view?.release()
           }
         }
-        if (method === 'view.topic' || method === 'view.query' || method === 'view.events') {
+        if (method === 'view.topic' || method === 'view.topicLastOpId' || method === 'view.query' || method === 'view.events') {
           const view = views.get(String(args[0])); check(view !== undefined, 'ENDPOINT_VIEW_STALE')
           if (method === 'view.topic') { allow('queries'); rawQuery(); return view.topic(String(args[1])) }
+          if (method === 'view.topicLastOpId') {
+            allow('queries'); rawQuery(); check(view.topicLastOpId !== undefined, 'REVISION_NOT_VERIFIED')
+            return view.topicLastOpId(String(args[1]))
+          }
           if (method === 'view.query') {
             allow('queries')
             const qName = String(args[1])

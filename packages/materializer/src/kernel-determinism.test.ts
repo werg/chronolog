@@ -170,7 +170,7 @@ describe('TopicKernel consensus determinism', () => {
     ]
     const res = await kernel.materialize(ops)
     expect(res.outcomes.map(o => [o.rejectionCode, o.conflictRecorded ?? false])).toEqual([
-      ['assumption:topic_modified', true],
+      [null, true],
       ['assumption:topic_modified', false],
       ['assumption:topic_modified', false],
     ])
@@ -206,7 +206,7 @@ describe('TopicKernel consensus determinism', () => {
     expect(first.pendingDependencies.length).toBe(1)
     await cas.put(blob, [], 'public')
     const second = await kernel.materialize(ops)
-    expect(second.outcomes.map(o => [o.rejectionCode, o.conflictRecorded ?? false])).toEqual([['assumption:topic_modified', true]])
+    expect(second.outcomes.map(o => [o.rejectionCode, o.conflictRecorded ?? false])).toEqual([[null, true]])
     expect(kernel.topic('note')).toBe('conflict')
   })
 

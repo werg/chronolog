@@ -38,7 +38,7 @@ export interface EventForwarderOptions<Projected extends EventProjection> {
   readonly signal?: AbortSignal
 }
 interface Entry<Projected> { readonly event: ApplicationEvent; readonly projected: Projected; readonly observation: EventDeliveryObservation; readonly revision: MaterializedRevision; readonly present: boolean; readonly acknowledged: boolean }
-interface Checkpoint<Projected> { readonly format: 'authored-event-outbox-v1'; readonly scope: string; readonly entries: Readonly<Record<string, Entry<Projected>>> }
+interface Checkpoint<Projected> { readonly format: 'authored-event-outbox-v2'; readonly scope: string; readonly entries: Readonly<Record<string, Entry<Projected>>> }
 function check(condition: unknown, code: string): asserts condition { if (!condition) throw Object.assign(new Error(code), { code }) }
 /**
  * Reconciles effective snapshots by stable event ID. Late SQL outcome changes retract prior provisional
@@ -56,7 +56,7 @@ export async function forwardSessionEvents<Projected extends EventProjection>(op
   let entries = new Map<string, Entry<Projected>>(), dirty = true, ended = false, wake: (() => void) | undefined
   const invalidate = (): void => { dirty = true; wake?.() }
   let stopStatus: (() => void) | undefined, iterator: AsyncIterator<ApplicationChange> | undefined
-  const save = async (): Promise<void> => { check(entries.size <= maxEvents * 2, 'EVENT_FORWARDER_ENTRY_LIMIT'); const state: Checkpoint<Projected> = { format: 'authored-event-outbox-v1', scope, entries: Object.fromEntries([...entries].sort(([a], [b]) => a.localeCompare(b))) }; await awaitOwnedTask(signal, () => checkpoint.save(serialize(state))) }
+  const save = async (): Promise<void> => { check(entries.size <= maxEvents * 2, 'EVENT_FORWARDER_ENTRY_LIMIT'); const state: Checkpoint<Projected> = { format: 'authored-event-outbox-v2', scope, entries: Object.fromEntries([...entries].sort(([a], [b]) => a.localeCompare(b))) }; await awaitOwnedTask(signal, () => checkpoint.save(serialize(state))) }
   const observation = async (event: ApplicationEvent, revision: MaterializedRevision, present: boolean): Promise<EventDeliveryObservation> => {
     const operation = await session.operations.get(event.opId)
     check(operation !== null, 'EVENT_FORWARDER_OPERATION_MISSING')
@@ -70,7 +70,7 @@ export async function forwardSessionEvents<Projected extends EventProjection>(op
       check(typeof raw === 'string' && new TextEncoder().encode(raw).length <= maxBytes, 'EVENT_FORWARDER_CHECKPOINT_LIMIT')
       let parsed: Checkpoint<Projected>
       try { parsed = JSON.parse(raw) as Checkpoint<Projected> } catch { throw Object.assign(new Error('EVENT_FORWARDER_CHECKPOINT_INVALID'), { code: 'EVENT_FORWARDER_CHECKPOINT_INVALID' }) }
-      check(parsed.format === 'authored-event-outbox-v1' && parsed.scope === scope && parsed.entries !== null && typeof parsed.entries === 'object' && !Array.isArray(parsed.entries), 'EVENT_FORWARDER_CHECKPOINT_SCOPE_INVALID')
+      check(parsed.format === 'authored-event-outbox-v2' && parsed.scope === scope && parsed.entries !== null && typeof parsed.entries === 'object' && !Array.isArray(parsed.entries), 'EVENT_FORWARDER_CHECKPOINT_SCOPE_INVALID')
       entries = new Map(Object.entries(parsed.entries)); check(entries.size <= maxEvents * 2, 'EVENT_FORWARDER_ENTRY_LIMIT'); serialize(parsed)
       for (const [id, entry] of entries) check(entry.event?.id === id && typeof entry.event.opId === 'string' && entry.projected !== null && typeof entry.projected === 'object' && typeof entry.present === 'boolean' && typeof entry.acknowledged === 'boolean', 'EVENT_FORWARDER_CHECKPOINT_INVALID')
     }

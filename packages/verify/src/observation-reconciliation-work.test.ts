@@ -34,7 +34,7 @@ async function fixture(options: { readonly flush?: () => Promise<void>; readonly
   const projection={kind:'authority' as const,query:{kind:'authorized' as const,generation,target,publicKey,wrapKey,capability:'member'}}
   const other={...projection,query:{...projection.query,target:'34'.repeat(32)}}
   const commands:AuthorityCommand[]=[issue,{action:'revoke',epoch:'root',generation}]
-  const signed=await Promise.all(commands.map((command,index)=>signOperationCore({version:1,logId:genesisLogId(genesis),author:administrator.publicKeyBytes,authorTimestampMs:BigInt(index+1),operationId:String(index),nonce:new Uint8Array(16),visibility:'public',updates:[{topic:'$authority',input:{action:'endorse',command} as unknown as JsonValue}]} satisfies OperationCore,administrator.privateKey)))
+  const signed=await Promise.all(commands.map((command,index)=>signOperationCore({version:1,logId:genesisLogId(genesis),author:administrator.publicKeyBytes,authorTimestampMs:BigInt(index+1),operationId:String(index),nonce:new Uint8Array(16),visibility:'public',updates:[{topic:'$authority',input:{command:'endorse',arguments:{command}} as unknown as JsonValue}]} satisfies OperationCore,administrator.privateKey)))
   const inputs=await Promise.all(signed.map(verifySignedOperation))
   const history=new Map(inputs.map((input,index)=>[bytesToHex(input.opId),signed[index]!]))
   const old=await createAuthorityObservation({cas,genesis,operations:signed.slice(0,1),query:projection.query,fuelBudget:8_000_000})
@@ -51,7 +51,7 @@ async function fixture(options: { readonly flush?: () => Promise<void>; readonly
     await options.materialize?.()
   }
   const service = new SessionObservations({ store,logId, genesis, cas, evidence: () => evidence,
-    sandboxOptions: () => ({}), publicOperations: async () => [], requiredCoverage: () => [], flush: options.flush ?? (async () => {}),
+    sandboxOptions: async () => ({}), publicOperations: async () => [], requiredCoverage: () => [], flush: options.flush ?? (async () => {}),
     session: { submit: unused, updateReducers: unused, query: unused, topic: () => null,
       recordKeyExposures: unused, admitMember: unused, rotateEpoch: unused, mergeFacts },
   })

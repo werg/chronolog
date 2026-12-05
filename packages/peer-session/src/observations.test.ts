@@ -46,6 +46,20 @@ async function revoke(source:ApplicationSession,generation:string) {
 }
 
 describe('session sharing', () => {
+  it('does not let structurally wider work options replace the certificate being verified', async () => {
+    const source = (await open(false, true)).session, target = (await open(false)).session
+    const packet = await source.observations.export({kind:'json-path',topic:'$registry',path:['active']})
+    const original = await target.observations.verify(packet)
+    expect(original.certificate.result).toEqual({present:true,value:false})
+    const forged = {...packet,certificate:{...packet.certificate,result:{present:true as const,value:true}}}
+    await expect(target.observations.verify(forged)).rejects.toThrow('OBSERVATION_STATEMENT_MISMATCH')
+    // Structural typing permits extra fields on a variable. Previously the final
+    // work spread verified the known good ref, then returned this forged statement.
+    const widerWork = {replayWorkUnits:1000000,ref:original.id}
+    await expect(target.observations.verify(forged,widerWork)).rejects.toThrow('OBSERVATION_STATEMENT_MISMATCH')
+    expect((await target.exportFacts()).evidence).toEqual([])
+  })
+
   it('follows recipient-bound disclosures with bounded hydration and releases transport holds on failure',async()=>{
     const source=(await open(false,true)).session,target=(await open(false)).session
     const projection={kind:'json-path' as const,topic:'$registry',path:['active']}
@@ -262,7 +276,7 @@ describe('session sharing', () => {
     ]
     for (const keys of invalid) {
       const op = await source.session.submit({ visibility: 'public', awaitMaterialized: true, updates: [{
-        topic: '$authority', input: { action: 'endorse', command: {action:'issue',epoch:'root',grant:{nonce:'12'.repeat(16),capabilities:['member'],audiences:[source.session.logId],outbox:[],...keys}} },
+        topic: '$authority', input: { command: 'endorse', arguments: {command: {action:'issue',epoch:'root',grant:{nonce:'12'.repeat(16),capabilities:['member'],audiences:[source.session.logId],outbox:[],...keys}}} },
       }] })
       expect(await op.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'authority:invalid' })
     }

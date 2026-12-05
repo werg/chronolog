@@ -14,6 +14,10 @@ import { decryptEpochPayload } from '@chronolog/crypto'
 import { writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import {
   ANONYMOUS_AUTHOR,
+  applicationRequestScope,
+  commandRequestKey,
+  operationRequestIdentity,
+  type CommandRequestScope,
   decodeEncryptedEnvelope,
   decodeSignedOperation,
   decodeTrustedEncryptedEnvelope,
@@ -25,7 +29,6 @@ import {
   verifySignedOperation,
   type EncryptedOperationEnvelope,
   type OperationCore,
-  type OperationVisibility,
   type SignedOperation,
 } from '@chronolog/protocol'
 import {
@@ -274,9 +277,9 @@ export class FactStore {
   readonly #trustedOpIds = new Set<string>()
   /** Stable kernel input objects per op (lets the kernel memoize id/validation work by identity). */
   readonly #kernelInputs = new Map<string, KernelOperationInput>()
-  /** operationId -> opId for ops authored by this identity (O(1) inspect by caller-chosen id). */
-  readonly #ownOperationIds = new Map<string, string>()
-  /** `${visibility}\0${operationId}` -> opId for ops authored by this identity (submit idempotency). */
+  /** All own originals for an unqualified request ID; no group may silently win inspection. */
+  readonly #ownOperationIds = new Map<string, Map<CommandRequestScope, Set<string>>>()
+  /** Canonical complete request key -> own fact ID (scoped submit idempotency). */
   readonly #ownOpsByIdempotencyKey = new Map<string, string>()
   readonly #listeners = new Set<(delta: FactsDelta) => void>()
   /**
@@ -495,70 +498,101 @@ export class FactStore {
     return floor
   }
 
-  /** Op id of an op this identity authored with `(visibility, operationId)`, if any. */
-  ownOpId(visibility: OperationVisibility, operationId: string): string | undefined {
-    return this.#ownOpsByIdempotencyKey.get(`${visibility}\0${operationId}`) ??
-      (visibility === 'encrypted' && this.#packed.size > 0 ? this.#packed.ownOpId(this.#logId, this.#identity.publicKey, operationId) : undefined)
+  #requestKey(scope: CommandRequestScope, operationId: string): string {
+    return commandRequestKey({ logId: this.#logId, topic: 'application', scope, author: this.#identity.publicKey, commandId: operationId })
   }
 
-  /** Locate an op by op id, envelope digest or (own) operation id. */
-  /** Op ids of the ops this identity authored here (by operation id), in authoring order. */
-  ownOpIds(): readonly string[] { return [...this.#ownOperationIds.values()] }
+  #rememberOwn(scope: CommandRequestScope, operationId: string, opId: string): void {
+    this.#ownOpsByIdempotencyKey.set(this.#requestKey(scope, operationId), opId)
+    const scopes = this.#ownOperationIds.get(operationId) ?? new Map<CommandRequestScope, Set<string>>()
+    const matches = scopes.get(scope) ?? new Set<string>()
+    matches.add(opId)
+    scopes.set(scope, matches)
+    this.#ownOperationIds.set(operationId, scopes)
+  }
 
-  /**
-   * Locate an op by op id, envelope digest or (own) operation id. A deferred op (held, folded from
-   * the local cache, still encrypted) is found too: its core is decoded on demand when this device
-   * holds its plaintext (own pending ops), otherwise `deferred` carries the cached order fields and
-   * operation id, so callers never see a held op as missing.
-   */
-  lookup(idOrOperationId: string): {
+  #forgetOwn(scope: CommandRequestScope, operationId: string, opId: string): void {
+    const key = this.#requestKey(scope, operationId)
+    if (this.#ownOpsByIdempotencyKey.get(key) === opId) this.#ownOpsByIdempotencyKey.delete(key)
+    const scopes = this.#ownOperationIds.get(operationId)
+    const matches = scopes?.get(scope)
+    matches?.delete(opId)
+    if (matches?.size === 0) scopes?.delete(scope)
+    if (scopes?.size === 0) this.#ownOperationIds.delete(operationId)
+  }
+
+  /** Own original for one exact request, including the authored encryption group. */
+  ownOpId(scope: CommandRequestScope, operationId: string): string | undefined {
+    return this.#ownOpsByIdempotencyKey.get(this.#requestKey(scope, operationId)) ??
+      (scope !== 'public' && this.#packed.size > 0 ? this.#packed.ownOpId(this.#logId, this.#identity.publicKey, scope, operationId) : undefined)
+  }
+
+  ownOpIds(): readonly string[] {
+    return [...new Set([...this.#ownOperationIds.values()].flatMap(scopes => [...scopes.values()].flatMap(ids => [...ids]))
+      .concat([...this.#packed.ownOpIds(this.#logId, this.#identity.publicKey)]))]
+  }
+
+  /** Resolve exact fact IDs/envelope digests before attempting any request-ID alias. */
+  lookupFact(id: string): {
     readonly opId: string
     readonly core: OperationCore | null
     readonly deferred?: { readonly order: KernelOperationOrder; readonly operationId: string }
   } | null {
-    const self = this.#identity.publicKey
-    const pub = this.#publicOps.get(idOrOperationId)
-    if (pub !== undefined) return this.#publicHit(idOrOperationId, pub)
-    const known = this.#kernelInputs.get(idOrOperationId) ?? this.#kernelInputs.get(this.#ownOperationIds.get(idOrOperationId) ?? '')
-    if (known !== undefined) return { opId: bytesToHex(known.opId), core: known.core }
-    const deferredHit = this.#lookupDeferred(idOrOperationId)
-    if (deferredHit !== null) return deferredHit
-    // Indexed: an envelope holding the op (by op id, or by an own op's operation id).
-    for (const opId of [idOrOperationId, this.#ownOperationIds.get(idOrOperationId)]) {
-      if (opId === undefined) continue
-      for (const digest of this.#envelopes.digestsOf(opId) ?? []) {
-        const entry = this.#envelopes.get(digest)
-        if (entry?.decrypted?.opId === opId) return { opId, core: entry.decrypted.core }
-      }
+    const pub = this.#publicOps.get(id)
+    if (pub !== undefined) return this.#publicHit(id, pub)
+    const known = this.#kernelInputs.get(id)
+    if (known !== undefined) return { opId: id, core: known.core }
+    const deferred = this.#lookupDeferred(id)
+    if (deferred !== null) return deferred
+    for (const digest of this.#envelopes.digestsOf(id) ?? []) {
+      const entry = this.#envelopes.get(digest)
+      if (entry?.decrypted?.opId === id) return { opId: id, core: entry.decrypted.core }
     }
-    for (const [k, v] of this.#publicOps) {
-      const operationId = v.body?.core.operationId ?? v.held?.operationId
-      const author = v.body?.core.author ?? v.held?.order.author
-      const target = v.body?.core.logId ?? v.held?.order.logId
-      if (operationId === idOrOperationId && author !== undefined && bytesToHex(author) === self && target !== undefined && bytesToHex(target) === this.#logId) return this.#publicHit(k, v)
-    }
-    const byDigest = this.#envelopes.get(idOrOperationId)
+    const byDigest = this.#envelopes.get(id)
     if (byDigest?.decrypted !== undefined) return { opId: byDigest.decrypted.opId, core: byDigest.decrypted.core }
-    for (const entry of this.#envelopes.values()) {
-      if (entry.decrypted?.opId === idOrOperationId) return { opId: entry.decrypted.opId, core: entry.decrypted.core }
-      if (entry.decrypted?.core.operationId === idOrOperationId && bytesToHex(entry.decrypted.core.author) === self && bytesToHex(entry.decrypted.core.logId) === this.#logId) {
-        return { opId: entry.decrypted.opId, core: entry.decrypted.core }
-      }
-    }
-    const pend = this.#localPending.get(idOrOperationId)
-    if (pend !== undefined) return { opId: idOrOperationId, core: pend.core }
-    for (const [k, v] of this.#localPending) if (v.core.operationId === idOrOperationId) return { opId: k, core: v.core }
-    return this.#lookupPacked(idOrOperationId)
+    const pending = this.#localPending.get(id)
+    if (pending !== undefined) return { opId: id, core: pending.core }
+    return this.#lookupPacked(id)
   }
 
-  /** A packed op by op id, envelope digest or own operation id: its index fields (core unread). */
+  /** Original attempts grouped by authored scope; the session resolves each settled request handle. */
+  ownRequests(operationId: string): Map<CommandRequestScope, Set<string>> {
+    const requests = new Map<CommandRequestScope, Set<string>>()
+    const add = (scope: CommandRequestScope, opId: string): void => {
+      const attempts = requests.get(scope) ?? new Set<string>()
+      attempts.add(opId)
+      requests.set(scope, attempts)
+    }
+    for (const [scope, attempts] of this.#ownOperationIds.get(operationId) ?? []) {
+      for (const opId of attempts) add(scope, opId)
+    }
+    for (const id of this.#packed.ownOpIds(this.#logId, this.#identity.publicKey, operationId)) {
+      const index = this.#packed.recordsOf(id)[0]!
+      add(applicationRequestScope('encrypted', this.#packed.groupAt(index)), id)
+    }
+    // Facts may arrive before materialization populates the own-operation index. Retain the
+    // original author and signed-target checks, including unread public checkpoint bodies.
+    const self = this.#identity.publicKey
+    for (const [opId, entry] of this.#publicOps) {
+      if ((entry.body?.core.operationId ?? entry.held?.operationId) !== operationId) continue
+      const author = entry.body?.core.author ?? entry.held?.order.author
+      const target = entry.body?.core.logId ?? entry.held?.order.logId
+      if (author !== undefined && target !== undefined && bytesToHex(author) === self && bytesToHex(target) === this.#logId) add('public', opId)
+    }
+    for (const entry of this.#envelopes.values()) {
+      const core = entry.decrypted?.core
+      if (core?.operationId === operationId && bytesToHex(core.author) === self && bytesToHex(core.logId) === this.#logId) add(operationRequestIdentity(core).scope, entry.head.opId)
+    }
+    for (const [opId, entry] of this.#localPending) {
+      if (entry.core.operationId === operationId && bytesToHex(entry.core.author) === self && bytesToHex(entry.core.logId) === this.#logId) add(operationRequestIdentity(entry.core).scope, opId)
+    }
+    return requests
+  }
+
+  /** A packed original by exact fact ID or envelope digest; its body remains unread. */
   #lookupPacked(id: string): { readonly opId: string; readonly core: null; readonly deferred: { readonly order: KernelOperationOrder; readonly operationId: string } } | null {
     if (this.#packed.size === 0) return null
-    let i = this.#packed.recordsOf(id)[0] ?? this.#packed.recordOfDigest(id)
-    if (i < 0) {
-      const own = this.#packed.ownOpId(this.#logId, this.#identity.publicKey, id)
-      i = own === undefined ? -1 : this.#packed.recordsOf(own)[0] ?? -1
-    }
+    const i = this.#packed.recordsOf(id)[0] ?? this.#packed.recordOfDigest(id)
     if (i < 0) return null
     return { opId: this.#packed.opIdAt(i), core: null, deferred: { order: this.#packedOrder(i), operationId: this.#packed.operationIdAt(i) } }
   }
@@ -651,8 +685,7 @@ export class FactStore {
       input = { opId: hexToBytes(opId), core, verified: true, ...(core.encryptionContext === undefined ? {} : { ...core.encryptionContext }) }
       this.#kernelInputs.set(opId, input)
       if (bytesToHex(core.author) === this.#identity.publicKey && bytesToHex(core.logId) === this.#logId) {
-        this.#ownOperationIds.set(core.operationId, opId)
-        this.#ownOpsByIdempotencyKey.set(`${core.visibility}\0${core.operationId}`, opId)
+        this.#rememberOwn(operationRequestIdentity(core).scope, core.operationId, opId)
       }
     }
     return input
@@ -667,7 +700,7 @@ export class FactStore {
   #lookupDeferred(idOrOperationId: string): { readonly opId: string; readonly core: OperationCore | null; readonly deferred: { readonly order: KernelOperationOrder; readonly operationId: string } } | null {
     const byDigest = this.#deferred.has(idOrOperationId) ? this.#envelopes.get(idOrOperationId) : undefined
     const opId = byDigest !== undefined ? byDigest.head.opId
-      : this.#deferredByOp.has(idOrOperationId) ? idOrOperationId : this.#ownOperationIds.get(idOrOperationId)
+      : this.#deferredByOp.has(idOrOperationId) ? idOrOperationId : undefined
     const digest = opId === undefined ? undefined : this.#deferredByOp.get(opId)
     const order = digest === undefined ? undefined : this.#deferred.get(digest)
     if (opId === undefined || order === undefined) return null
@@ -817,8 +850,7 @@ export class FactStore {
     this.#publicOps.set(opId, { body: null, held })
     this.#trustedOpIds.add(opId)
     if (bytesToHex(held.order.author) === this.#identity.publicKey && bytesToHex(held.order.logId) === this.#logId) {
-      this.#ownOperationIds.set(held.operationId, opId)
-      this.#ownOpsByIdempotencyKey.set(`public\0${held.operationId}`, opId)
+      this.#rememberOwn('public', held.operationId, opId)
     }
   }
 
@@ -836,8 +868,7 @@ export class FactStore {
     this.#deferredOperationIds.set(head.opId, held.operationId)
     this.#deferredByOp.set(head.opId, digest)
     if (bytesToHex(held.order.author) === this.#identity.publicKey && bytesToHex(held.order.logId) === this.#logId) {
-      this.#ownOperationIds.set(held.operationId, head.opId)
-      this.#ownOpsByIdempotencyKey.set(`encrypted\0${held.operationId}`, head.opId)
+      this.#rememberOwn(applicationRequestScope('encrypted', head.group), held.operationId, head.opId)
     }
   }
 
@@ -862,8 +893,7 @@ export class FactStore {
       this.#deferredOperationIds.set(opId, known.operationId)
       this.#deferredByOp.set(opId, digest)
       if (bytesToHex(known.order.author) === self && bytesToHex(known.order.logId) === this.#logId) {
-        this.#ownOperationIds.set(known.operationId, opId)
-        this.#ownOpsByIdempotencyKey.set(`encrypted\0${known.operationId}`, opId)
+        this.#rememberOwn(applicationRequestScope('encrypted', entry.head.group), known.operationId, opId)
       }
     }
   }
@@ -1153,8 +1183,7 @@ export class FactStore {
     this.#deferredInputs.delete(opId)
     this.#kernelInputs.delete(opId)
     this.#deferredOperationIds.delete(opId)
-    if (operationId !== undefined && this.#ownOperationIds.get(operationId) === opId) this.#ownOperationIds.delete(operationId)
-    if (operationId !== undefined && this.#ownOpsByIdempotencyKey.get(`encrypted\0${operationId}`) === opId) this.#ownOpsByIdempotencyKey.delete(`encrypted\0${operationId}`)
+    if (operationId !== undefined) this.#forgetOwn(applicationRequestScope('encrypted', entry.head.group), operationId, opId)
   }
 
   /**
@@ -1171,8 +1200,7 @@ export class FactStore {
       const operationId = entry.body?.core.operationId ?? entry.held?.operationId
       this.#publicOps.delete(opId)
       this.#kernelInputs.delete(opId)
-      if (operationId !== undefined && this.#ownOperationIds.get(operationId) === opId) this.#ownOperationIds.delete(operationId)
-      if (operationId !== undefined && this.#ownOpsByIdempotencyKey.get(`public\0${operationId}`) === opId) this.#ownOpsByIdempotencyKey.delete(`public\0${operationId}`)
+      if (operationId !== undefined) this.#forgetOwn('public', operationId, opId)
       keys.push(`${this.#prefix}/public-op/${opId}`)
     }
     if (keys.length === 0) return 0
@@ -1191,8 +1219,7 @@ export class FactStore {
   async addOwnPublicOp(opId: string, raw: Uint8Array, signed: SignedOperation, core: OperationCore): Promise<void> {
     await this.#store.put(`${this.#prefix}/public-op/${opId}`, raw, { durability: 'strict' })
     this.#publicOps.set(opId, { body: { raw, signed, core } })
-    this.#ownOpsByIdempotencyKey.set(`${core.visibility}\0${core.operationId}`, opId)
-    this.#ownOperationIds.set(core.operationId, opId)
+    this.#rememberOwn(operationRequestIdentity(core).scope, core.operationId, opId)
   }
 
   /** Durably store an encrypted op this identity authored: its envelope plus its `local-pending` record. */
@@ -1212,8 +1239,7 @@ export class FactStore {
       { key: `${this.#prefix}/enc-env/${input.envelopeDigest}`, value: input.envelopeBytes },
       { key: `${this.#prefix}/local-pending/${input.opId}`, value: encodeLocalPending(input.raw, input.envelopeDigest, input.epoch, input.commitment) },
     ], { durability: 'strict' })
-    this.#ownOpsByIdempotencyKey.set(`${input.core.visibility}\0${input.core.operationId}`, input.opId)
-    this.#ownOperationIds.set(input.core.operationId, input.opId)
+    this.#rememberOwn(operationRequestIdentity(input.core).scope, input.core.operationId, input.opId)
     this.#envelopes.set(input.envelopeDigest, {
       digest: input.envelopeDigest,
       head: envelopeHead(input.envelope),

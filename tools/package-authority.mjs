@@ -13,7 +13,7 @@ const root = resolve(import.meta.dirname, '..');
 const args = process.argv.slice(2);
 const outputFlag = args.indexOf('--output');
 const output = resolve(outputFlag >= 0 ? args[outputFlag + 1] : args.find(value => !value.startsWith('--')) ?? join(root, 'artifacts/authority'));
-const names = ['index', 'codec', 'definition', 'admission'];
+const names = ['index', 'codec', 'definition', 'admission', 'interpretation'];
 const authorityRoot = join(root, 'packages/authority');
 const workspace = JSON.parse(await readFile(join(authorityRoot, 'package.json'), 'utf8'));
 const entries = Object.fromEntries(names.map(name => {
@@ -75,8 +75,8 @@ const digest = async name => createHash('sha256').update(await readFile(join(out
 const runtimeModules = Object.fromEntries(Object.entries(result.metafile.outputs).map(([path, module]) =>
   [relative(output, resolve(root, path)).replaceAll('\\', '/'), { inputs: Object.keys(module.inputs).sort(), imports: module.imports }]));
 await writeFile(join(output, 'provenance.json'), JSON.stringify({
-  format: 'chronolog-authority-package/v2',
-  repository: 'werg/chronolog', source, sourceTree, profile: 'chronolog-crdt-v2', dirty: Boolean(changed), inputs, runtimeModules,
+  format: 'chronolog-authority-package/v3',
+  repository: 'werg/chronolog', source, sourceTree, profile: 'chronolog-interpretation-v1', dirty: Boolean(changed), inputs, runtimeModules,
   sha256: Object.fromEntries(await Promise.all(files.map(async name => [name, await digest(name)]))),
 }, null, 2) + '\n');
 const packed = JSON.parse(execNpmSync(['pack', '--ignore-scripts', '--json', '--pack-destination', output], {

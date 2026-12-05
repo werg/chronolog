@@ -155,3 +155,21 @@ export function createNodeReducerHost(options: Omit<NodeReducerHostOptions, 'wor
     workerUrl: `import(${JSON.stringify(tsx)}).then(m => m.register()).then(() => import(${JSON.stringify(entry)}))`,
   })
 }
+
+export { NativeRaftReplica, nativeRaftProtocol, type OpenNativeRaftOptions, type NativeRaftStatus, type NativeRaftAttestation, type NativeRaftDeferred } from '@chronolog/materializer/native-raft'
+
+export { NativeBftReplica, nativeBftProtocol, type OpenNativeBftOptions, type NativeBftStatus, type NativeBftAttestation, type NativeBftTimer, type NativeBftDeferred, type NativeBftCheckpoint } from '@chronolog/materializer/native-bft'
+
+// These execution capabilities and verifiers share one bundle owner. Cross-package callers
+// transfer original certificates/proposal bytes; serialized or foreign verified tokens confer no authority.
+export { ContentAddressedStore } from '@chronolog/records'
+export {
+  PreparedInterpretation, prepareInterpretationProposal, preparePublishedInterpretationProposal, restorePreparedInterpretation,
+  ProtocolInterpretationHost, RevisionFrontierStore,
+  type InterpretationKernelOptions, type InterpretationProposal, type InterpretationStorageBudget,
+  type PreparedInterpretationAdoptionOptions, type PreparedInterpretationCheckpointOptions,
+  type ProtocolInterpretationHostOptions, type RevisionFrontierReader, type AcceptedRevisionFrontier,
+} from '@chronolog/materializer'
+export { verifyDecisionCertificate, verifyReplayedRevision, isVerifiedRevision,
+  type DecisionCertificate, type DecisionConfiguration, type ProtocolCheckpoint, type VerifiedRevision,
+} from '@chronolog/protocol'

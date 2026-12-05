@@ -28,7 +28,7 @@ export * from './reducer-imports.js'
 export * from './execution-state.js'
 export * from './prop-verify.js'
 export * from './std/seals-core.js'
-export * from './kernel-core.js'
+export * from './reference-model.js'
 export * from './reducer-host.js'
 export * from './reducer-host-local.js'
 export * from './reducer-worker.js'
@@ -54,14 +54,25 @@ export { createSequenceRecordsGenesis } from './std/sequence-records.js'
 
 export * from './sequence-proof-cas.js'
 export * from './sequence-program.js'
-export { createOutboxObservation } from './observation-native-verifier.js'
+export { createOutboxObservation } from './observation-outbox-verifier.js'
 export { readProofBlob as readSharingBlob } from './proof-blobs.js'
 
 export {createAuthorityObservation, verifyAuthorityObservation, reconcileAuthorityObservations} from './observation-authority-verifier.js'
-export {AuthoritySequenceVerifier,AuthoritySequencePendingError,verifyAuthoritySequence,putAuthoritySequence,AUTHORITY_SEQUENCE_PAGE_OPERATIONS} from './authority-sequence.js'
 export {OPERATION_SEQUENCE_PAGE_OPERATIONS,OPERATION_SEQUENCE_MAX_OPERATIONS,OPERATION_SEQUENCE_MAX_ENTRY_BYTES,putOperationSequence,readOperationSequenceRoot,readOperationSequenceGenesis,readOperationSequencePage,readOperationSequenceNode,readOperationSequenceEntry,authenticateOperationSequenceBytes,authenticateOperationSequenceNode,compareOperationSequenceEntries,type OperationSequenceRoot,type OperationSequencePage,type OperationSequenceEntry} from './operation-sequence.js'
 
 export {createSequenceObservation,reprojectSequenceObservation,computeSequenceProjection,type CreateSequenceObservationOptions} from './observation-sequence-verifier.js'
 export {ReplaySequencePendingError,ReplaySequenceVerifier,type ReplaySequenceOptions} from './replay-sequence.js'
 
 export {readReplaySequenceWitness} from './observation-reconcile.js'
+
+export { CHRONOLOGICAL_INTERPRETATION, interpretationBinding, assertSupportedInterpretation, deriveInterpretation, describeKernelInterpretation, kernelDefinitionId, type InterpretationEnvironment, type KernelInterpretation } from './interpretation-program.js'
+export * from './protocol-host.js'
+export * from './revision-adoption.js'
+
+export * from './interpretation-host.js'
+
+export * from './protocol-interpretation-host.js'
+
+export * from './protocol-runtime-journal.js'
+
+export * from './decision-evidence-store.js'

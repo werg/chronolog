@@ -1,7 +1,6 @@
 import { createSequenceProofVerifier, sequenceSnapshotCommitment, type SequenceProgram, type SequenceProof, type SequenceAuthenticationProof } from '../../packages/materializer/src/sequence-proof.js'
 import { SEQUENCE_METERED_VERIFIER_SHA256 } from '../../packages/materializer/src/sequence-proof-artifact.js'
 import { FuelMeter } from '../../packages/materializer/src/wasm-sandbox.js'
-import type {JsonValue} from '../../packages/protocol/src/index.js'
 
 interface SerializedProof { receipt: number[]; journal: number[] }
 export interface ProbeInput {
@@ -15,13 +14,9 @@ export interface ProbeInput {
   unresolved: SerializedProof
   state: Record<string, Record<string, string | boolean | number | null>>
   salt: number[]
-  authority: {
+  historicalAuthority: {
     authentication: SerializedProof
-    external: SerializedProof & {signatures:NonNullable<SequenceAuthenticationProof['signatures']>}
-    authorization: SerializedProof
-    snapshot: SerializedProof
-    state: JsonValue
-    salt: number[]
+    projection: SerializedProof
   }
 }
 function proof(p: SerializedProof): SequenceProof { return { receipt: Uint8Array.from(p.receipt), journal: Uint8Array.from(p.journal) } }
@@ -87,33 +82,16 @@ export async function probe(input: ProbeInput, staticModule?: WebAssembly.Module
   reject(() => verifier.verify({ ...bundle, projection: { ...attribute, receipt: altered } }, requirement))
   reject(() => verifier.verify({ ...bundle, projection: { ...attribute, receipt: attribute.receipt.slice(0, 40) } }, requirement))
   reject(() => verifier.verify(bundle, requirement, { fuel: new FuelMeter(1) }))
-  const nativeAuth=proof(input.authority.authentication),nativeQuery=proof(input.authority.authorization)
-  const nativeStatement=JSON.parse(new TextDecoder().decode(nativeQuery.journal)) as typeof query
-  const nativeRequirement={source:nativeStatement.source,program:nativeStatement.program,coverage:nativeStatement.coverage}
-  const nativeBundle={projection:nativeQuery,authentication:[nativeAuth]}
-  time=performance.now()
-  const authorityFuel=new FuelMeter(2_000_000)
-  assert(verifier.verify(nativeBundle,nativeRequirement,{fuel:authorityFuel}).output===true,'native authority authorization')
-  const authorityMs=performance.now()-time
-  assert(verifier.verify({...nativeBundle,authentication:[{...proof(input.authority.external),signatures:input.authority.external.signatures}]},nativeRequirement).output===true,'disclosed native authority authorization')
-  const nativeSnapshot=proof(input.authority.snapshot)
-  const nativeSnapshotStatement=JSON.parse(new TextDecoder().decode(nativeSnapshot.journal)) as typeof query
-  const nativeState=verifier.verify({projection:nativeSnapshot,authentication:[nativeAuth]},{...nativeRequirement,program:nativeSnapshotStatement.program})
-  const authorityCommitment=sequenceSnapshotCommitment({source:nativeState.source,coverage:nativeState.coverage,state:input.authority.state,salt:Uint8Array.from(input.authority.salt)})
-  assert(typeof nativeState.output==='object' && nativeState.output!==null && nativeState.output.commitment===authorityCommitment,'native authority snapshot differs from replay')
-  assert(sequenceSnapshotCommitment({source:nativeState.source,coverage:nativeState.coverage,state:{},salt:Uint8Array.from(input.authority.salt)})!==authorityCommitment,'empty authority snapshot accepted')
-  reject(()=>verifier.verify({...nativeBundle,authentication:[authentication]},nativeRequirement))
-  reject(()=>verifier.verify({...bundle,authentication:[nativeAuth]},requirement))
-  assert(nativeRequirement.program.profile.kind==='authority','authority fixture profile')
-  const authorityQuery=nativeRequirement.program.profile.query
-  assert(authorityQuery.kind==='authorized','authority fixture query')
-  for(const field of ['generation','publicKey','wrapKey','target','capability'] as const) {
-    const changed={...authorityQuery,[field]:field==='capability'?'scope:forged':(authorityQuery[field][0]==='0'?'1':'0')+authorityQuery[field].slice(1)}
-    reject(()=>verifier.verify(nativeBundle,{...nativeRequirement,program:{...nativeRequirement.program,profile:{kind:'authority',query:changed}}}))
-  }
+  // These genuine receipts certify a retired endorsement-only profile. The public
+  // API rejects the profile even though its historical cryptographic proof is valid.
+  const historicalAuth = proof(input.historicalAuthority.authentication)
+  const historicalQuery = proof(input.historicalAuthority.projection)
+  const historicalStatement = JSON.parse(new TextDecoder().decode(historicalQuery.journal)) as typeof query
+  reject(() => verifier.verify({ projection: historicalQuery, authentication: [historicalAuth] }, historicalStatement))
+  reject(() => verifier.verify({ ...bundle, authentication: [historicalAuth] }, requirement))
   if (!staticModule) {
     const corrupt = wasm.slice(); corrupt[corrupt.length - 1] = corrupt[corrupt.length - 1]! ^ 1
     let failed = false; try { await createSequenceProofVerifier(corrupt) } catch { failed = true }; assert(failed, 'wrong verifier accepted'); rejected++
   }
-  return { compileMs, coldMs, warmMs, fuel: cold.used, externalColdMs, externalWarmMs, externalFuel:externalCold.used, authorityMs, authorityFuel:authorityFuel.used, rejected, snapshot: commitment, authoritySnapshot:authorityCommitment }
+  return { compileMs, coldMs, warmMs, fuel: cold.used, externalColdMs, externalWarmMs, externalFuel:externalCold.used, rejected, snapshot: commitment }
 }

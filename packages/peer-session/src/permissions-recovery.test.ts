@@ -80,7 +80,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       await sFresh.mergeFacts(ownerFacts)
 
       // Verify guardian g1 CANNOT read private app data!
-      const g1Tables = (await sG1.query('db', { kind: 'tables' })).value as { tables: unknown[] }
+      const g1Tables = (await sG1.query('db', { query: 'tables', arguments: {  } })).value as { tables: unknown[] }
       expect(g1Tables.tables).toEqual([])
       expect(sG1.hasEpochKey(0)).toBe(false)
 
@@ -104,7 +104,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       expect(restored.restoredEpochs).toBe(1)
       expect(sFresh.isAdministrator(freshDevice.identity.publicKey)).toBe(true)
 
-      const recoveredRows = (await sFresh.query('db', { sql: 'SELECT id, val FROM secrets' })).value as { rows: unknown[][] }
+      const recoveredRows = (await sFresh.query('db', { query: "sql", arguments: { sql: 'SELECT id, val FROM secrets' } })).value as { rows: unknown[][] }
       expect(recoveredRows.rows).toEqual([['k1', 'family-heirloom-recipe']])
     } finally {
       await sOwner.close()
@@ -467,8 +467,8 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       // Mixing the default group (`notes`) and another group (`vault`) fails fast
       await expect(sAdmin.submit({
         updates: [
-          { topic: 'notes', input: { action: 'set', key: 'a', value: 1 } },
-          { topic: 'vault', input: { action: 'set', key: 'b', value: 2 } },
+          { topic: 'notes', input: { command: 'set', arguments: { key: 'a', value: 1 } } },
+          { topic: 'vault', input: { command: 'set', arguments: { key: 'b', value: 2 } } },
         ],
       })).rejects.toThrow('OPERATION_CROSS_GROUP_FORBIDDEN')
     } finally {
@@ -492,8 +492,8 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
         reduce(state, tx, ctx) {
           if (!ctx.can('writer')) return { ok: false, code: 'writer_required' };
           const db = openDb(state && state.dbRoot ? state.dbRoot : null);
-          const input = tx.payload || {};
-          if (input.action === 'init') {
+          const input = tx.payload.arguments;
+          if (tx.payload.command === 'init') {
             db.exec('CREATE TABLE allowed_readers (pk TEXT PRIMARY KEY)', [], { mode: 'admin' });
             db.exec('CREATE TABLE secrets (id TEXT PRIMARY KEY, secret_box TEXT NOT NULL)', [], { mode: 'admin' });
             db.exec('CREATE TABLE vault_docs (id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, payload TEXT NOT NULL)', [], { mode: 'admin' });
@@ -506,11 +506,11 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
             }
             return { ok: true, state: { dbRoot: db.commit() } };
           }
-          if (input.action === 'putSecret') {
+          if (tx.payload.command === 'putSecret') {
             db.exec('INSERT INTO secrets (id, secret_box) VALUES (?, ?)', [input.id, input.secretBox], { mode: 'user' });
             return { ok: true, state: { dbRoot: db.commit() } };
           }
-          if (input.action === 'putVaultDoc') {
+          if (tx.payload.command === 'putVaultDoc') {
             db.exec('INSERT INTO vault_docs (id, vault_id, payload) VALUES (?, ?, ?)', [input.id, input.vaultId, input.payload], { mode: 'user' });
             return { ok: true, state: { dbRoot: db.commit() } };
           }
@@ -619,21 +619,21 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       // 3. Private key groups + SQL write-time RLS (sealRecipientsPolicy & groupBoxPolicy)
       await (await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{ topic: 'db', input: { action: 'init', allowed: [admin.identity.publicKey, alice.identity.publicKey] } }],
+        updates: [{ topic: 'db', input: { command: 'init', arguments: { allowed: [admin.identity.publicKey, alice.identity.publicKey] } } }],
       })).materialized()
 
       // sealRecipientsPolicy: sealing strictly to Alice succeeds; leaking to Bob is rejected by SQLite RLS!
       const okSealed = await sAdmin.sealFor([alice.identity.publicKey], { salary: 200_000 })
       const okSec = await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{ topic: 'db', input: { action: 'putSecret', id: 's1', secretBox: JSON.stringify(okSealed) } }],
+        updates: [{ topic: 'db', input: { command: 'putSecret', arguments: { id: 's1', secretBox: JSON.stringify(okSealed) } } }],
       })
-      expect((await okSec.materialized()).outcome).toBe('accepted')
+      expect(await okSec.materialized()).toMatchObject({ outcome: 'accepted' })
 
       const badSealed = await sAdmin.sealFor([alice.identity.publicKey, bob.identity.publicKey], { salary: 200_000 })
       const badSec = await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{ topic: 'db', input: { action: 'putSecret', id: 's2', secretBox: JSON.stringify(badSealed) } }],
+        updates: [{ topic: 'db', input: { command: 'putSecret', arguments: { id: 's2', secretBox: JSON.stringify(badSealed) } } }],
       })
       expect((await badSec.materialized()).outcome).toBe('rejected')
 
@@ -644,7 +644,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       expect(vBox0.keyCommitment).toMatch(/^[0-9a-f]{64}$/u)
       expect((await (await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{ topic: 'db', input: { action: 'putVaultDoc', id: 'd1', vaultId: 'deal:acme', payload: JSON.stringify(vBox0) } }],
+        updates: [{ topic: 'db', input: { command: 'putVaultDoc', arguments: { id: 'd1', vaultId: 'deal:acme', payload: JSON.stringify(vBox0) } } }],
       })).materialized()).outcome).toBe('accepted')
 
       // Sync to Alice & Bob: Alice unseals d1; Bob cannot unseal d1 AND cannot write to deal:acme (groupBoxPolicy)!
@@ -666,7 +666,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
 
       const bobForbiddenWrite = await sBob.submit({
         awaitMaterialized: true,
-        updates: [{ topic: 'db', input: { action: 'putVaultDoc', id: 'd-forged', vaultId: 'deal:acme', payload: JSON.stringify(vBox0) } }],
+        updates: [{ topic: 'db', input: { command: 'putVaultDoc', arguments: { id: 'd-forged', vaultId: 'deal:acme', payload: JSON.stringify(vBox0) } } }],
       })
       expect((await bobForbiddenWrite.materialized()).outcome).toBe('rejected')
 
@@ -682,7 +682,7 @@ describe('Phase 4: Scoped/expiring permissions, compartments, anti-spam, and thr
       const vBox1 = await sAdmin.groups.seal('deal:acme', { price: '$3M' }, { registry: 'groups' })
       expect((await (await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{ topic: 'db', input: { action: 'putVaultDoc', id: 'd2', vaultId: 'deal:acme', payload: JSON.stringify(vBox1) } }],
+        updates: [{ topic: 'db', input: { command: 'putVaultDoc', arguments: { id: 'd2', vaultId: 'deal:acme', payload: JSON.stringify(vBox1) } } }],
       })).materialized()).outcome).toBe('accepted')
 
       const vFacts2 = await sAdmin.exportFacts()

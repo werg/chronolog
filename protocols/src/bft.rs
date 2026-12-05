@@ -1,0 +1,763 @@
+//! Durable fixed-epoch adapter to the pinned Malachite Tendermint driver.
+//!
+//! The upstream driver owns vote accounting, round changes, locks, valid values and decisions.
+//! Incoming votes/proposals are authenticated by the configured host service before the driver;
+//! proposal validation calls the common interpretation executor. Missing input suspends a step.
+use malachite_core_types::{
+    Context, Height, NilOrVal, Proposal, Round, SignedProposal, SignedVote, Timeout, Validator,
+    ValidatorSet, Validity, Value, ValueId, Vote, VoteType,
+};
+use malachite_driver::{Driver, Input, Output, ThresholdParams};
+use std::fmt::Debug;
+
+/// Far-future traffic remains a sender retry obligation until this bounded window advances.
+pub const FUTURE_ROUND_WINDOW: u32 = 16;
+
+#[derive(Clone, Debug)]
+pub enum BftEvent<C: Context + Debug> {
+    Start,
+    Propose(Round, C::Value),
+    Proposal(SignedProposal<C>),
+    Vote(SignedVote<C>),
+    Timeout(C::Height, Timeout),
+    Advance(ValueId<C>),
+}
+
+/// A completed-height certificate. Original authenticated messages, not a serialized
+/// decided flag, justify restarting the driver at the following height.
+#[derive(Clone, Debug)]
+pub struct BftDecisionAnchor<C: Context + Debug> {
+    pub height: C::Height,
+    pub round: Round,
+    pub proposal: SignedProposal<C>,
+    pub precommits: Vec<SignedVote<C>>,
+    /// Original portable application certificate for explicit state transfer. Ordinary local
+    /// Advance uses None; imports retain bytes for independent validation on every recovery.
+    pub checkpoint: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DurableBftState<C: Context + Debug> {
+    pub revision: u64,
+    /// Global journal/effect counters survive completed-height compaction.
+    pub base_revision: u64,
+    pub effect_offset: u64,
+    pub anchor: Option<BftDecisionAnchor<C>>,
+    pub events: Vec<BftEvent<C>>,
+    /// Includes unsigned publication intents as well as deterministic timer/execution requests.
+    /// The host signs/publishes only after this record has crossed its strict durability fence.
+    pub effects: Vec<Output<C>>,
+}
+impl<C: Context + Debug> Default for DurableBftState<C> {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            base_revision: 0,
+            effect_offset: 0,
+            anchor: None,
+            events: Vec::new(),
+            effects: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BftError {
+    Invalid(String),
+    Missing(Vec<String>),
+    Unsupported(String),
+    Deferred {
+        height: u64,
+        current_round: u32,
+        maximum_round: u32,
+    },
+    Storage(String),
+}
+
+/// Receiver-owned services. No serialized "valid" flag is accepted as application assurance.
+pub trait BftVerification<C: Context + Debug> {
+    fn authenticate_proposal(&self, proposal: &SignedProposal<C>, validator: &C::Validator)
+    -> bool;
+    fn authenticate_vote(&self, vote: &SignedVote<C>, validator: &C::Validator) -> bool;
+    fn validate_value(&self, height: C::Height, value: &C::Value) -> Result<Validity, BftError>;
+    fn authenticate_checkpoint_proposal(
+        &self,
+        proposal: &SignedProposal<C>,
+        validator: &C::Validator,
+    ) -> bool {
+        self.authenticate_proposal(proposal, validator)
+    }
+    fn authenticate_checkpoint_vote(&self, vote: &SignedVote<C>, validator: &C::Validator) -> bool {
+        self.authenticate_vote(vote, validator)
+    }
+    /// A portable checkpoint is not a trusted serialized validation result. The host must
+    /// authenticate its certificate and replay its complete published interpretation first.
+    fn validate_checkpoint(&self, anchor: &BftDecisionAnchor<C>) -> Result<(), BftError> {
+        if anchor.checkpoint.is_some() {
+            return Err(BftError::Unsupported(
+                "portable checkpoint verifier required".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub trait BftPersistence<C: Context + Debug> {
+    fn commit(&mut self, expected_revision: u64, next: &DurableBftState<C>) -> Result<(), String>;
+}
+
+pub struct BftHost<C: Context + Debug> {
+    context: C,
+    initial_height: C::Height,
+    transition_started: bool,
+    members: C::ValidatorSet,
+    driver: Driver<C>,
+    durable: DurableBftState<C>,
+    poisoned: bool,
+    scheduled: Vec<(C::Height, Timeout)>,
+}
+
+impl<C: Context + Debug> BftHost<C> {
+    /// Recover with the complete safety transcript. Missing safety state must be handled as
+    /// identity recovery by the caller, never silently replaced with Default.
+    pub fn recover(
+        context: C,
+        height: C::Height,
+        members: C::ValidatorSet,
+        address: C::Address,
+        faults: usize,
+        durable: DurableBftState<C>,
+        verification: &impl BftVerification<C>,
+    ) -> Result<Self, BftError> {
+        if members.count()
+            != faults
+                .checked_mul(3)
+                .and_then(|n| n.checked_add(1))
+                .unwrap_or(0)
+            || members.get_by_address(&address).is_none()
+        {
+            return Err(BftError::Invalid(
+                "equal-weight n = 3f + 1 committee required".into(),
+            ));
+        }
+        let mut addresses = std::collections::BTreeSet::new();
+        for index in 0..members.count() {
+            let validator = members
+                .get_by_index(index)
+                .ok_or_else(|| BftError::Invalid("committee index".into()))?;
+            if validator.voting_power() != 1 || !addresses.insert(validator.address().clone()) {
+                return Err(BftError::Invalid(
+                    "duplicate or non-unit voting power".into(),
+                ));
+            }
+        }
+        if durable.anchor.is_none() && (durable.base_revision != 0 || durable.effect_offset != 0) {
+            return Err(BftError::Invalid("unanchored compacted transcript".into()));
+        }
+        let driver_height = if let Some(anchor) = &durable.anchor {
+            Self::verify_anchor(&context, height, &members, anchor, verification)?;
+            anchor.height.increment()
+        } else {
+            height
+        };
+        let driver = Driver::new(
+            context.clone(),
+            driver_height,
+            members.clone(),
+            address,
+            ThresholdParams::default(),
+        );
+        let mut host = Self {
+            context,
+            initial_height: height,
+            transition_started: false,
+            members,
+            driver,
+            durable: DurableBftState::default(),
+            poisoned: false,
+            scheduled: Vec::new(),
+        };
+        let mut effects = Vec::new();
+        for event in &durable.events {
+            if matches!(event, BftEvent::Advance(_)) {
+                return Err(BftError::Invalid(
+                    "completed height requires a verified anchor".into(),
+                ));
+            }
+            if host.duplicate(event, verification)? {
+                return Err(BftError::Invalid(
+                    "duplicate safety transcript input".into(),
+                ));
+            }
+            effects.extend(host.transition(event.clone(), verification)?);
+            host.durable.events.push(event.clone());
+        }
+        if effects != durable.effects
+            || durable
+                .base_revision
+                .checked_add(durable.events.len() as u64)
+                != Some(durable.revision)
+        {
+            return Err(BftError::Invalid(
+                "safety transcript/effect mismatch".into(),
+            ));
+        }
+        host.durable = durable;
+        host.transition_started = false;
+        Ok(host)
+    }
+
+    fn verify_anchor(
+        context: &C,
+        initial_height: C::Height,
+        members: &C::ValidatorSet,
+        anchor: &BftDecisionAnchor<C>,
+        verification: &impl BftVerification<C>,
+    ) -> Result<(), BftError> {
+        let proposal = &anchor.proposal;
+        if anchor.height < initial_height
+            || anchor.round.is_nil()
+            || proposal.height() != anchor.height
+            || proposal.round() != anchor.round
+            || proposal.pol_round() >= anchor.round
+            || proposal.validator_address()
+                != context
+                    .select_proposer(members, anchor.height, anchor.round)
+                    .address()
+        {
+            return Err(BftError::Invalid("decision anchor proposal context".into()));
+        }
+        let proposer = members
+            .get_by_address(proposal.validator_address())
+            .ok_or_else(|| BftError::Invalid("decision anchor proposer".into()))?;
+        if !verification.authenticate_checkpoint_proposal(proposal, proposer) {
+            return Err(BftError::Invalid(
+                "decision anchor proposal signature".into(),
+            ));
+        }
+        let quorum = (members.count() - 1) / 3 * 2 + 1;
+        if anchor.precommits.len() != quorum {
+            return Err(BftError::Invalid(
+                "exact decision anchor quorum required".into(),
+            ));
+        }
+        let mut previous = None;
+        for vote in &anchor.precommits {
+            if vote.height() != anchor.height
+                || vote.round() != anchor.round
+                || vote.vote_type() != VoteType::Precommit
+                || vote.value() != &NilOrVal::Val(proposal.value().id())
+                || previous
+                    .as_ref()
+                    .is_some_and(|peer| peer >= vote.validator_address())
+            {
+                return Err(BftError::Invalid(
+                    "decision anchor precommit context".into(),
+                ));
+            }
+            let validator = members
+                .get_by_address(vote.validator_address())
+                .ok_or_else(|| BftError::Invalid("decision anchor voter".into()))?;
+            if !verification.authenticate_checkpoint_vote(vote, validator) {
+                return Err(BftError::Invalid(
+                    "decision anchor precommit signature".into(),
+                ));
+            }
+            previous = Some(vote.validator_address().clone());
+        }
+        verification.validate_checkpoint(anchor)?;
+        if verification.validate_value(anchor.height, proposal.value())? != Validity::Valid {
+            return Err(BftError::Invalid("decision anchor interpretation".into()));
+        }
+        Ok(())
+    }
+
+    fn decision_anchor(&self, expected: &ValueId<C>) -> Result<BftDecisionAnchor<C>, BftError> {
+        let (round, value) = self
+            .driver
+            .decided_value()
+            .ok_or_else(|| BftError::Invalid("no committed value".into()))?;
+        if &value.id() != expected {
+            return Err(BftError::Invalid("wrong committed value".into()));
+        }
+        let height = self.driver.height();
+        let proposal = self
+            .durable
+            .events
+            .iter()
+            .find_map(|event| match event {
+                BftEvent::Proposal(proposal)
+                    if proposal.height() == height
+                        && proposal.round() == round
+                        && proposal.value().id() == *expected =>
+                {
+                    Some(proposal.clone())
+                }
+                _ => None,
+            })
+            .ok_or_else(|| BftError::Missing(vec!["protocol/signed-decided-proposal".into()]))?;
+        let mut votes = std::collections::BTreeMap::new();
+        for event in &self.durable.events {
+            if let BftEvent::Vote(vote) = event
+                && vote.height() == height
+                && vote.round() == round
+                && vote.vote_type() == VoteType::Precommit
+                && vote.value() == &NilOrVal::Val(expected.clone())
+            {
+                votes
+                    .entry(vote.validator_address().clone())
+                    .or_insert_with(|| vote.clone());
+            }
+        }
+        let quorum = (self.members.count() - 1) / 3 * 2 + 1;
+        if votes.len() < quorum {
+            return Err(BftError::Missing(vec![
+                "protocol/decision-precommits".into(),
+            ]));
+        }
+        Ok(BftDecisionAnchor {
+            height,
+            round,
+            proposal,
+            precommits: votes.into_values().take(quorum).collect(),
+            checkpoint: None,
+        })
+    }
+
+    /// Export original signed evidence only. A parent attaches the matching portable
+    /// application certificate before another node may import this decision.
+    pub fn checkpoint_anchor(&self) -> Result<BftDecisionAnchor<C>, BftError> {
+        if let Some((_, value)) = self.driver.decided_value() {
+            self.decision_anchor(&value.id())
+        } else {
+            self.durable
+                .anchor
+                .clone()
+                .ok_or_else(|| BftError::Missing(vec!["protocol/decision-anchor".into()]))
+        }
+    }
+
+    /// Install a genuinely certified decision at or above the active height. This closes
+    /// lower positions without copying a foreign node's counters, signing history or effects.
+    /// The process adapter withholds these next-height effects until application adoption.
+    pub fn install_checkpoint(
+        &mut self,
+        anchor: BftDecisionAnchor<C>,
+        verification: &impl BftVerification<C>,
+        persistence: &mut impl BftPersistence<C>,
+    ) -> Result<Vec<Output<C>>, BftError> {
+        if self.poisoned {
+            return Err(BftError::Storage("recovery required".into()));
+        }
+        if anchor.checkpoint.as_ref().is_none_or(Vec::is_empty) {
+            return Err(BftError::Invalid(
+                "portable checkpoint evidence required".into(),
+            ));
+        }
+        Self::verify_anchor(
+            &self.context,
+            self.initial_height,
+            &self.members,
+            &anchor,
+            verification,
+        )?;
+        if anchor.height < self.driver.height() {
+            if self.durable.anchor.as_ref().is_some_and(|existing| {
+                existing.height == anchor.height
+                    && existing.proposal.value().id() == anchor.proposal.value().id()
+                    && existing.checkpoint == anchor.checkpoint
+            }) {
+                return Ok(Vec::new());
+            }
+            return Err(BftError::Invalid(
+                "checkpoint cannot roll back active height".into(),
+            ));
+        }
+        if anchor.height == self.driver.height()
+            && self
+                .driver
+                .decided_value()
+                .is_some_and(|(_, value)| value.id() != anchor.proposal.value().id())
+        {
+            return Err(BftError::Invalid(
+                "checkpoint conflicts with local decision".into(),
+            ));
+        }
+        let mut candidate = Self {
+            context: self.context.clone(),
+            initial_height: self.initial_height,
+            transition_started: false,
+            members: self.members.clone(),
+            driver: Driver::new(
+                self.context.clone(),
+                anchor.height.increment(),
+                self.members.clone(),
+                self.driver.address().clone(),
+                ThresholdParams::default(),
+            ),
+            durable: DurableBftState::default(),
+            poisoned: false,
+            scheduled: Vec::new(),
+        };
+        let output = candidate.transition(BftEvent::Start, verification)?;
+        let next = DurableBftState {
+            revision: self
+                .durable
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| BftError::Storage("journal exhausted".into()))?,
+            base_revision: self.durable.revision,
+            effect_offset: self
+                .durable
+                .effect_offset
+                .checked_add(self.durable.effects.len() as u64)
+                .ok_or_else(|| BftError::Storage("effect sequence exhausted".into()))?,
+            anchor: Some(anchor),
+            events: vec![BftEvent::Start],
+            effects: output.clone(),
+        };
+        if let Err(error) = persistence.commit(self.durable.revision, &next) {
+            self.poisoned = true;
+            return Err(BftError::Storage(error));
+        }
+        candidate.durable = next;
+        candidate.transition_started = false;
+        *self = candidate;
+        Ok(output)
+    }
+
+    /// Authenticate retries, then omit messages whose one-vote/proposal slot has already
+    /// been consumed. Equivocation remains an explicit rejection, never extra voting power.
+    fn duplicate(
+        &self,
+        event: &BftEvent<C>,
+        verification: &impl BftVerification<C>,
+    ) -> Result<bool, BftError> {
+        match event {
+            BftEvent::Proposal(proposal) => {
+                if let Some(old) = self.durable.events.iter().find_map(|event| match event {
+                    BftEvent::Proposal(old)
+                        if old.height() == proposal.height()
+                            && old.round() == proposal.round()
+                            && old.validator_address() == proposal.validator_address() =>
+                    {
+                        Some(old)
+                    }
+                    _ => None,
+                }) {
+                    let member = self
+                        .members
+                        .get_by_address(proposal.validator_address())
+                        .ok_or_else(|| BftError::Invalid("unknown proposer".into()))?;
+                    if !verification.authenticate_proposal(proposal, member) {
+                        return Err(BftError::Invalid("proposal signature".into()));
+                    }
+                    return if old.message == proposal.message {
+                        Ok(true)
+                    } else {
+                        Err(BftError::Invalid("equivocating proposal".into()))
+                    };
+                }
+            }
+            BftEvent::Vote(vote) => {
+                if let Some(old) = self.durable.events.iter().find_map(|event| match event {
+                    BftEvent::Vote(old)
+                        if old.height() == vote.height()
+                            && old.round() == vote.round()
+                            && old.vote_type() == vote.vote_type()
+                            && old.validator_address() == vote.validator_address() =>
+                    {
+                        Some(old)
+                    }
+                    _ => None,
+                }) {
+                    let member = self
+                        .members
+                        .get_by_address(vote.validator_address())
+                        .ok_or_else(|| BftError::Invalid("unknown voter".into()))?;
+                    if !verification.authenticate_vote(vote, member) {
+                        return Err(BftError::Invalid("vote signature".into()));
+                    }
+                    return if old.message == vote.message {
+                        Ok(true)
+                    } else {
+                        Err(BftError::Invalid("equivocating vote".into()))
+                    };
+                }
+            }
+            BftEvent::Propose(round, value) => {
+                if let Some(old) = self.durable.events.iter().find_map(|event| match event {
+                    BftEvent::Propose(old_round, old) if old_round == round => Some(old),
+                    _ => None,
+                }) {
+                    return if old == value {
+                        Ok(true)
+                    } else {
+                        Err(BftError::Invalid("already proposed this round".into()))
+                    };
+                }
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    pub fn height(&self) -> C::Height {
+        self.driver.height()
+    }
+    pub fn round(&self) -> Round {
+        self.driver.round()
+    }
+    pub fn decided(&self) -> Option<(Round, C::Value)> {
+        self.driver.decided_value()
+    }
+    pub fn locked(&self) -> Option<(Round, C::Value)> {
+        self.driver
+            .round_state()
+            .locked
+            .as_ref()
+            .map(|locked| (locked.round, locked.value.clone()))
+    }
+    pub fn durable(&self) -> &DurableBftState<C> {
+        &self.durable
+    }
+
+    pub fn scheduled(&self) -> &[(C::Height, Timeout)] {
+        &self.scheduled
+    }
+
+    pub fn proposer(&self, round: Round) -> C::Address {
+        self.context
+            .select_proposer(&self.members, self.driver.height(), round)
+            .address()
+            .clone()
+    }
+
+    fn admit_round(&self, round: Round) -> Result<(), BftError> {
+        let current_round = self.driver.round().as_u32().unwrap_or(0);
+        let maximum_round = current_round.saturating_add(FUTURE_ROUND_WINDOW);
+        if round.as_u32().is_some_and(|round| round > maximum_round) {
+            return Err(BftError::Deferred {
+                height: self.driver.height().as_u64(),
+                current_round,
+                maximum_round,
+            });
+        }
+        Ok(())
+    }
+
+    fn transition(
+        &mut self,
+        event: BftEvent<C>,
+        verification: &impl BftVerification<C>,
+    ) -> Result<Vec<Output<C>>, BftError> {
+        let input = match event {
+            BftEvent::Start => {
+                if self.driver.round().is_defined() {
+                    return Err(BftError::Invalid("height already started".into()));
+                }
+                Input::NewRound(
+                    self.driver.height(),
+                    Round::ZERO,
+                    self.proposer(Round::ZERO),
+                )
+            }
+            BftEvent::Propose(round, value) => {
+                if round != self.driver.round() || &self.proposer(round) != self.driver.address() {
+                    return Err(BftError::Invalid("not current proposer".into()));
+                }
+                if verification.validate_value(self.driver.height(), &value)? != Validity::Valid {
+                    return Err(BftError::Invalid(
+                        "invalid locally proposed interpretation".into(),
+                    ));
+                }
+                Input::ProposeValue(round, value)
+            }
+            BftEvent::Proposal(proposal) => {
+                if proposal.height() != self.driver.height()
+                    || proposal.round().is_nil()
+                    || proposal.pol_round() >= proposal.round()
+                    || proposal.validator_address() != &self.proposer(proposal.round())
+                {
+                    return Err(BftError::Invalid("proposal context".into()));
+                }
+                let validator = self
+                    .members
+                    .get_by_address(proposal.validator_address())
+                    .ok_or_else(|| BftError::Invalid("unknown proposer".into()))?;
+                if !verification.authenticate_proposal(&proposal, validator) {
+                    return Err(BftError::Invalid("proposal signature".into()));
+                }
+                self.admit_round(proposal.round())?;
+                let validity = verification.validate_value(proposal.height(), proposal.value())?;
+                Input::Proposal(proposal, validity)
+            }
+            BftEvent::Vote(vote) => {
+                if vote.height() != self.driver.height() || vote.round().is_nil() {
+                    return Err(BftError::Invalid("vote context".into()));
+                }
+                let validator = self
+                    .members
+                    .get_by_address(vote.validator_address())
+                    .ok_or_else(|| BftError::Invalid("unknown voter".into()))?;
+                if !verification.authenticate_vote(&vote, validator) {
+                    return Err(BftError::Invalid("vote signature".into()));
+                }
+                self.admit_round(vote.round())?;
+                Input::Vote(vote)
+            }
+            BftEvent::Timeout(height, timeout) => {
+                if height != self.driver.height() {
+                    return Err(BftError::Invalid("stale timeout height".into()));
+                }
+                let index = self
+                    .scheduled
+                    .iter()
+                    .position(|scheduled| scheduled == &(height, timeout))
+                    .ok_or_else(|| BftError::Invalid("unscheduled or stale timeout".into()))?;
+                self.transition_started = true;
+                self.scheduled.remove(index);
+                Input::TimeoutElapsed(timeout)
+            }
+            BftEvent::Advance(expected) => {
+                let (_, decided) = self
+                    .driver
+                    .decided_value()
+                    .ok_or_else(|| BftError::Invalid("no committed value".into()))?;
+                if decided.id() != expected {
+                    return Err(BftError::Invalid("wrong committed value".into()));
+                }
+                self.transition_started = true;
+                self.scheduled.clear();
+                self.driver
+                    .move_to_height(self.driver.height().increment(), self.members.clone());
+                Input::NewRound(
+                    self.driver.height(),
+                    Round::ZERO,
+                    self.proposer(Round::ZERO),
+                )
+            }
+        };
+        self.transition_started = true;
+        let mut outputs = self
+            .driver
+            .process(input)
+            .map_err(|error| BftError::Invalid(error.to_string()))?;
+        let mut index = 0;
+        while index < outputs.len() {
+            if let Output::NewRound(height, round) = outputs[index] {
+                let extra = self
+                    .driver
+                    .process(Input::NewRound(height, round, self.proposer(round)))
+                    .map_err(|error| BftError::Invalid(error.to_string()))?;
+                outputs.extend(extra);
+            }
+            index += 1;
+            if index > 4096 {
+                return Err(BftError::Invalid("transition work limit".into()));
+            }
+        }
+        for output in &outputs {
+            if let Output::ScheduleTimeout(timeout) = output {
+                let timer = (self.driver.height(), *timeout);
+                if !self.scheduled.contains(&timer) {
+                    self.scheduled.push(timer);
+                }
+            }
+        }
+        Ok(outputs)
+    }
+
+    /// The production driver is the only transition implementation. Effects are returned only
+    /// after the safety transcript and their exact intents have been atomically persisted.
+    pub fn step(
+        &mut self,
+        event: BftEvent<C>,
+        verification: &impl BftVerification<C>,
+        persistence: &mut impl BftPersistence<C>,
+    ) -> Result<Vec<Output<C>>, BftError> {
+        if self.poisoned {
+            return Err(BftError::Storage("recovery required".into()));
+        }
+        if self.duplicate(&event, verification)? {
+            return Ok(Vec::new());
+        }
+        let anchor = match &event {
+            BftEvent::Advance(expected) => Some(self.decision_anchor(expected)?),
+            _ => None,
+        };
+        self.transition_started = false;
+        let output = match self.transition(event.clone(), verification) {
+            Ok(output) => output,
+            Err(error) => {
+                // Input authentication/availability errors leave the driver untouched. If an
+                // upstream transition failed after mutation, rebuild only from committed events.
+                if self.transition_started {
+                    let recovered = Self::recover(
+                        self.context.clone(),
+                        self.initial_height,
+                        self.members.clone(),
+                        self.driver.address().clone(),
+                        (self.members.count() - 1) / 3,
+                        self.durable.clone(),
+                        verification,
+                    );
+                    match recovered {
+                        Ok(recovered) => *self = recovered,
+                        Err(_) => {
+                            self.poisoned = true;
+                            return Err(BftError::Storage(
+                                "transition recovery unavailable".into(),
+                            ));
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let mut next = self.durable.clone();
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| BftError::Storage("journal exhausted".into()))?;
+        if let Some(anchor) = anchor {
+            next.base_revision = self.durable.revision;
+            next.effect_offset = self
+                .durable
+                .effect_offset
+                .checked_add(self.durable.effects.len() as u64)
+                .ok_or_else(|| BftError::Storage("effect sequence exhausted".into()))?;
+            next.anchor = Some(anchor);
+            next.events = vec![BftEvent::Start];
+            next.effects = output.clone();
+        } else {
+            next.events.push(event);
+            next.effects.extend(output.clone());
+        }
+        if let Err(error) = persistence.commit(self.durable.revision, &next) {
+            self.poisoned = true;
+            return Err(BftError::Storage(error));
+        }
+        self.durable = next;
+        self.transition_started = false;
+        Ok(output)
+    }
+}
+
+/// Simulation only. A deployment supplies a fenced physical persistence adapter.
+#[derive(Clone, Debug)]
+pub struct MemoryBftJournal<C: Context + Debug>(pub DurableBftState<C>);
+impl<C: Context + Debug> Default for MemoryBftJournal<C> {
+    fn default() -> Self {
+        Self(DurableBftState::default())
+    }
+}
+impl<C: Context + Debug> BftPersistence<C> for MemoryBftJournal<C> {
+    fn commit(&mut self, expected_revision: u64, next: &DurableBftState<C>) -> Result<(), String> {
+        if self.0.revision != expected_revision {
+            return Err("fenced journal revision".into());
+        }
+        self.0 = next.clone();
+        Ok(())
+    }
+}

@@ -1,10 +1,10 @@
 # `@chronolog/materializer`
 
-The deterministic Chronolog kernel: `TopicKernel`, the QuickJS-NG and pure-WASM sandboxes, the derivation evaluator, and the 24 standard ES modules. Every peer (browser, Node, Worker, blind host) runs this exact code over the same `$reducers`.
+The deterministic Chronolog kernel: `TopicKernel`, the QuickJS-NG and pure-WASM sandboxes, the derivation evaluator, and the pinned standard module library. Peers, browser Workers, candidate verifiers and native protocol hosts share this executor. See [pinned interpretation and complete revisions](../../docs/INTERPRETATION.md).
 
 ## `TopicKernel` (`kernel.ts`)
 
-- **Ordering and replay:** folds a flat set of signed operations in `(authorTimestampMs, author, opId)` order and replays only the suffix after a late earlier arrival (`materialize`, `materializeAt`, `queryAt`, `gcRoots` pins every reducer package active in the replay window).
+- **Interpretation and replay:** a pinned program selects exact facts and derives immutable context. The chronological default uses `(authorTimestampMs, author, opId)`; custom public interpreters execute in the same deterministic sandbox. `materialize`, simulation, historical queries, cache verification and prepared candidates all use the shared kernel. A changed context reexecutes affected computation, and retained roots include every required original and code dependency.
 - **Partitioned roots:** each partition root commits its topic hashes and explicit execution-state root (`public`, `default`, and each key group), and those combine into the log's `stateRoot` (`chronolog/state/v4`). The execution state holds receipt, idempotency, effect-coverage, revision, author-head and epoch-counter maps. History digests remain separate audit commitments (`chronolog/history/v2`). `partitionRoots()` exposes both; a blind host and a full replica agree on `public`.
 - **Control partition and key groups:** on private logs, `public` ops may touch only `$*` topics, and encrypted ops only application topics. Each application topic belongs to one key group (`$reducers.topics[t].group`, immutable on private logs: `reducers:group_binding_immutable`). An encrypted op must use its topics' group (`group:mismatch`), may read only `$*` topics plus its own group (`group:foreign_assumption`), and is limited by the group's `maxOpsPerEpoch` (`epoch_op_budget_exhausted`).
 - **Branch targeting:** `$admission.authorizeLogTarget(state, tx, ctx)` runs for every operation, including admission-only changes. `tx.logId` is the signed target and `ctx.logId` the destination. Missing hooks preserve exact-log matching. Standard rules and `$branches` status admit explicit foreign sources without granting author roles. Verified imports expose `tx.importedFrom`; their original operation hashes deduplicate accepted imports. See [Branching and merging](../../docs/BRANCHING.md).
@@ -13,23 +13,23 @@ The deterministic Chronolog kernel: `TopicKernel`, the QuickJS-NG and pure-WASM 
 - **Replay:** passes run one at a time per kernel and yield to the event loop every ~20 ms (nothing commits until a pass ends, so yielding never changes an outcome). Kernels of one replica can share a `publicEvaluations` store (`createPublicEvaluationStore()`): on a private log a public op's evaluation depends only on the public partition, so it runs in QuickJS once per pre-state. Pure nested queries (`ctx.can`) are memoized with their exact fuel.
 - **Also:** `simulate(op)` (zero side effects), `query`, `describe`, `snapshot`, `bootstrapFromCheckpoint`, `exportMaterializedCache` / `restoreMaterializedCache`, and the committed `executionState` roots.
 
-`executionHandle()` preserves the SHA-256 of the exact JSON tuple `(logId, visibility, author,
-operationId)`. Repeated authoring and replay checks reuse that pure digest through a process-local
-LRU bounded to 4,096 entries and 4 MiB of accounted storage (two bytes per tuple character plus
-256 bytes per entry). Entries above 4 KiB are hashed without being retained, so oversized direct
-API inputs cannot evict normal operation handles. The key uses string values; mutating a core's
-byte arrays cannot reuse another tuple's digest. Receipt reads retain their CAS partition checks,
-missing-dependency behavior, and deterministic read charges.
+`executionHandle()` delegates to the canonical `commandRequestKey`: signed log, application owner,
+immutable privacy scope, author and command ID. The scope is `public` or `encrypted/<group>`; key
+epochs and signed attempts do not create a new logical request. The execution ledger stores the
+original request key with each receipt so partition projections cannot change its namespace.
+Equivalent retries reuse their receipt, while conflicting semantic inputs reject. Effects derive
+from that exact key plus a declared slot and generation. Receipt reads retain their CAS partition
+checks, missing-dependency behavior and deterministic read charges.
 
 ## `QuickJsSandbox` (`quickjs-sandbox.ts`)
 
-- Deep-frozen inputs and `ctx` with `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can(capability[, actor])` (for example `ctx.can('writer')` or `ctx.can('scope:billing')`), `ctx.reject()`, `ctx.mount()`, `ctx.mountQuery()`, `ctx.opOutcome()`, `ctx.topicLastOpId()`, `ctx.authorLastOpId()`, `ctx.config`. `Date`, `Math.random` and `Intl` are removed.
+- Deep-frozen inputs and `ctx` with `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can(capability[, actor])` (for example `ctx.can('writer')` or `ctx.can('scope:billing')`), `ctx.reject()`, `ctx.effectId(slot, generation = 0)`, immutable `ctx.views`, `ctx.mount()`, `ctx.mountQuery()`, `ctx.opOutcome()`, `ctx.topicLastOpId()`, `ctx.authorLastOpId()`, `ctx.config`. `Date`, `Math.random` and `Intl` are removed.
 - Reducers and their nested queries are functions of the operation and explicit visible state. `ReducerInvocationInput.executionState` supplies immutable partition roots; it contains no operation-history callback. `ctx.opOutcome`, topic revisions and author heads are lazy lookups into those committed maps. Standard guards and SQL scalar equivalents use the same values. SQL `chronolog_history` is a local top-level query diagnostic and is empty during consensus or nested queries.
 - Two-argument scoped loader for `chronolog-pkg/v1` packages (`pkg:<hash>/<path>`, relative imports, package-scoped `dependencies`) with per-package `builtins` attenuation. A missing CAS node raises an uncatchable `MissingDependencyError` until it is fetched.
-- Builtins: `chronolog:crypto` (`crypto@4`: `sha256`, `hmacSha256`, `verifyMLDSA65`, `verifyP256(pub, msg, sig, 'der' | 'compact')`, `canonicalJson`), `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`.
+- Builtins: `chronolog:crypto` (`crypto@4`: `sha256`, `hmacSha256`, `verifyMLDSA65`, `verifyP256(pub, msg, sig, 'der' | 'compact')`, `canonicalJson`, `applicationEffectId`), `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`.
 - **Fuel:** one `FuelMeter` per invocation, sized by the binding's fuel policy (by default the signed genesis `limits.maxFuel`, capped at `CONTROL_INHERITED_MAX_FUEL` for control topics), is shared by QuickJS interrupt ticks, nested `ctx.query()` calls, host bridges (charged per byte), WASM instructions, and SQLite (one unit per 1,000 VDBE opcodes and per 32 KiB of page I/O). Exhaustion ends the call as `vm:fuel_exhausted`.
 - **Stack:** a deterministic QuickJS stack budget (`QUICKJS_STACK_BYTES`, `QUICKJS_NESTED_STACK_BYTES`) ends deep recursion as `vm:stack_exhausted` at the same point on every engine.
-- **Watchdog:** only local reads (`local: true`, such as UI `query()` and `describe()`) get a wall-clock watchdog (`OperationalTimeoutError`) and pooled runtimes. Consensus calls (reduce, authorizeLogTarget, authorize, verify, admit, assumption queries) are bounded by fuel alone and run in a fresh runtime.
+- **Watchdog:** deterministic calls use their pinned fuel and memory budgets. Explicitly allowlisted unmetered code also has a local wall-clock watchdog; a timeout suspends progress and never becomes a deterministic rejection. Local reads may use operational deadlines. Warm VM images preserve the same isolated-call semantics and exact fuel boundary as fresh contexts.
 
 ## `WasmSandbox` (`wasm-sandbox.ts`)
 
@@ -55,6 +55,11 @@ Replay ancestry is bounded to 64 recursive levels. An evaluator does not accept 
 
 ## Standard modules (`@chronolog/materializer/std-modules`)
 
-`STANDARD_MODULE_SOURCES`, `STANDARD_MODULE_IMPORTS`, `STANDARD_MODULE_BUILTINS`, `seedStandardModules()` and `seedStandardPackages()` cover the 24 modules: `chronolog/{admission, branches, seals, reducer, groups, keybox, publications, mounts, builders, registry, sql, rls, sqlite-helpers, guards, quotas, queue, votes, schema, audit, crdt, text, ledger, workflow, fs}`. See the [standard module catalog](../../docs/ARCHITECTURE.md#standard-modules) for what each provides.
+`STANDARD_MODULE_SOURCES`, `STANDARD_MODULE_IMPORTS`, `STANDARD_MODULE_BUILTINS`,
+`seedStandardModules()` and `seedStandardPackages()` expose pinned application, control and
+interpretation modules. Application exports use named commands/queries and the shared executable
+schema validator; explicit `*Component` exports provide reusable internal logic. See the
+[standard module catalog](../../docs/ARCHITECTURE.md#standard-modules) for the complete list.
+
 
 Bounded replay step proofs currently require a source without `$admission` state or binding and refuse `$admission`/`$reducers` mutations. An empty evidence list alone does not establish open history admission; custom admission needs an exact policy-state witness before this proof profile can support it. Full independent replay still supports history-admission policies.

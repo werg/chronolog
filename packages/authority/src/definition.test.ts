@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { canonicalJson, type EventPayload } from '@chronolog/protocol'
+import { canonicalJson, JSON_VALUE_LIMITS, type EventPayload } from '@chronolog/protocol'
 import { recordDigest } from './codec.js'
 import { applicationDescriptionDigest, parseApplicationInput, validateApplicationDescription, type ApplicationDescription } from './definition.js'
 
@@ -26,7 +26,7 @@ it('still rejects reversed or nonfinite bounds before hashing public description
   await expect(applicationDescriptionDigest(changed(Number.NaN, 1.75))).rejects.toThrow()
   await expect(applicationDescriptionDigest(changed(0.25, Number.POSITIVE_INFINITY))).rejects.toThrow()
 })
-it('accepts post-quantum command payloads and string bounds up to 64 KiB while failing closed above it', async () => {
+it('validates post-quantum arguments against their declared bounds independently of small event and schema metadata limits', async () => {
   const pqSchema = {
     type: 'object' as const,
     properties: {
@@ -43,10 +43,12 @@ it('accepts post-quantum command payloads and string bounds up to 64 KiB while f
   })
   const input = { recipients: ['a'.repeat(3904), 'b'.repeat(3904), 'c'.repeat(3904)], sealedBox: 'x'.repeat(24_000) }
   expect(parseApplicationInput(validated.commands[0]!.input, input)).toEqual(input)
-  expect(() => parseApplicationInput(validated.commands[0]!.input, { ...input, sealedBox: 'x'.repeat(60_000) })).toThrow('JSON payload is too large')
+  const larger = { ...input, sealedBox: 'x'.repeat(60_000) }
+  expect(parseApplicationInput(validated.commands[0]!.input, larger)).toEqual(larger)
+  expect(() => parseApplicationInput(validated.commands[0]!.input, { ...input, sealedBox: 'x'.repeat(65_537) })).toThrow('APPLICATION_INPUT_INVALID')
   await expect(applicationDescriptionDigest({
     id: 'pq-envelope', version: '1',
-    commands: [{ name: 'putHandoff', description: 'Too large schema bound', input: { type: 'string', maxLength: 65_537 } }],
+    commands: [{ name: 'putHandoff', description: 'Too large schema bound', input: { type: 'string', maxLength: JSON_VALUE_LIMITS.maxBytes + 1 } }],
     queries: [],
   })).rejects.toThrow('APPLICATION_SCHEMA_INVALID')
 })

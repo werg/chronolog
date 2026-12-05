@@ -22,11 +22,11 @@ describe('SQLite scans over a cold, small CAS cache', () => {
     const session = await createApplicationSession({ device, genesis, casNodes })
     const rows = 2_400
     try {
-      await session.submit({ awaitMaterialized: true, updates: [{ topic: 'items', input: { action: 'migrate', statements: ['CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL)'] } }] })
+      await session.submit({ awaitMaterialized: true, updates: [{ topic: 'items', input: { command: 'migrate', arguments: { statements: ['CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL)'] } } }] })
       for (let from = 0; from < rows; from += 400) {
         const statements = Array.from({ length: 400 }, (_, i) => ({ sql: 'INSERT INTO items VALUES (?, ?)', params: [from + i, `${'x'.repeat(900)}${from + i}`] }))
-        const done = await (await session.submit({ updates: [{ topic: 'items', input: { statements } }] })).materialized()
-        expect(done.outcome).toBe('accepted')
+        const done = await (await session.submit({ updates: [{ topic: 'items', input: { command: "exec", arguments: { statements } } }] })).materialized()
+        expect(done.outcome, JSON.stringify(done)).toBe('accepted')
       }
       const state = session.topic('items')
       // A fresh reader over the same store, with a read cache far smaller than the table (~600 pages).
@@ -35,7 +35,7 @@ describe('SQLite scans over a cold, small CAS cache', () => {
       await cas.putManyVerified(casNodes)
       const kernel = new TopicKernel({ genesis, cas, sqliteDriver: await createSqliteCasDriver() })
       try {
-        const result = await kernel.query('items', { sql: 'SELECT count(*) AS n, sum(length(body)) AS bytes FROM items', format: 'objects' }, { ...kernel.topics, items: state }) as { rows: { n: number; bytes: number }[] }
+        const result = await kernel.query('items', { query: "sql", arguments: { sql: 'SELECT count(*) AS n, sum(length(body)) AS bytes FROM items', format: 'objects' } }, { ...kernel.topics, items: state }) as { rows: { n: number; bytes: number }[] }
         expect(result.rows[0]!.n).toBe(rows)
       } finally {
         kernel.sandbox.dispose()

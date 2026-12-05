@@ -39,6 +39,7 @@ it('holds out-of-order received nodes through pending verification, enforces han
     expect(leaf).toBeDefined()
     const first=await target.observations.verifyStep({certificate:packet.certificate,casNodes:[{...leaf,partition:'public'}]})
     expect(first.status).toBe('pending')
+    if(first.status==='requires-inputs')throw new Error(JSON.stringify(first))
     await target.cas.collectGarbage([])
     expect(await target.cas.get(leaf.hash,'public')).not.toBeNull()
     await expect(target.observations.receiveStep({certificate:packet.certificate,casNodes:[]},{verification:first.verification})).rejects.toThrow('HANDLE_MISMATCH')
@@ -49,7 +50,7 @@ it('holds out-of-order received nodes through pending verification, enforces han
     await expect(target.observations.verifyStep({certificate:packet.certificate,casNodes:[]},{verification:first.verification})).rejects.toThrow('HANDLE_MISMATCH')
     let chunk=packet,verification:string|undefined
     for(let i=0;i<100;i++){
-      const step=await target.observations.verifyStep(chunk,{verification});verification=step.verification
+      const step=await target.observations.verifyStep(chunk,{verification});if(step.status==='requires-inputs')throw new Error(JSON.stringify(step));verification=step.verification
       await target.cas.collectGarbage([])
       if(step.status==='verified')break
       chunk={certificate:packet.certificate,casNodes:await source.observations.readNodes(step.missing)}

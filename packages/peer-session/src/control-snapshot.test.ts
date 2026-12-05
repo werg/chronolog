@@ -340,6 +340,6 @@ describe('frontier, removal and fallback', () => {
     // Encrypted ops sort before the frontier: the main kernel replays them with every held op.
     await fresh.mergeFacts(await source.exportFacts())
     expectSameState(fresh, await replayed(open, source, true))
-    expect((await fresh.query('notes', { key: 'n2' })).value).toEqual((await source.query('notes', { key: 'n2' })).value)
+    expect((await fresh.query('notes', { query: "get", arguments: { key: 'n2' } })).value).toEqual((await source.query('notes', { query: "get", arguments: { key: 'n2' } })).value)
   })
 })

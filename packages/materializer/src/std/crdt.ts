@@ -1,4 +1,5 @@
 export const STD_CRDT_SOURCE = `
+import { componentProgram } from 'chronolog/reducer';
 function hasWriter(ctx, author) {
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
   if (cfg.allowPublicWrite === true) return true;
@@ -16,7 +17,7 @@ function compareStamp(a, b) {
  * Out-of-order-safe Last-Write-Wins Map CRDT.
  * Each key resolves deterministically by (authorTimestampMs, author, opId).
  */
-export const lwwMap = {
+export const lwwMapComponent = {
   reduce(state, tx, ctx) {
     if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
     const cur = state && typeof state === 'object' && state.entries && typeof state.entries === 'object'
@@ -76,12 +77,12 @@ export const lwwMap = {
     return out;
   },
   describe() {
-    const anyScalar = { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }] };
+    const anyValue = true;
     return {
       commands: [
-        { name: 'set', description: 'Set a key in the LWW map.', input: { type: 'object', properties: { key: { type: 'string' }, value: anyScalar }, required: ['key'] } },
+        { name: 'set', description: 'Set a key in the LWW map.', input: { type: 'object', properties: { key: { type: 'string' }, value: anyValue }, required: ['key'] } },
         { name: 'delete', description: 'Tombstone a key in the LWW map.', input: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] } },
-        { name: 'merge', description: 'Merge multiple key-value pairs into the LWW map.', input: { type: 'object', properties: { values: { type: 'object', properties: {} } }, required: ['values'] } },
+        { name: 'merge', description: 'Merge multiple key-value pairs into the LWW map.', input: { type: 'object', properties: { values: { type: 'object', properties: {}, additionalProperties: true } }, required: ['values'] } },
       ],
       queries: [
         { name: 'get', description: 'Read all live entries or a single key.', input: { type: 'object', properties: { key: { type: 'string' } } } },
@@ -94,7 +95,7 @@ export const lwwMap = {
  * Observed-Remove Set (OR-Set) CRDT.
  * Each add receives a unique opId tag; remove clears either explicitly observed tags or all tags present at replay time.
  */
-export const orSet = {
+export const orSetComponent = {
   reduce(state, tx, ctx) {
     if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
     const cur = state && typeof state === 'object' && state.tags && typeof state.tags === 'object'
@@ -156,7 +157,7 @@ export const orSet = {
 /**
  * Positive-Negative Counter (PN-Counter) CRDT.
  */
-export const pnCounter = {
+export const pnCounterComponent = {
   reduce(state, tx, ctx) {
     if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
     const cur = state && typeof state === 'object' && state.p && state.n ? state : { p: {}, n: {} };
@@ -234,7 +235,7 @@ function linearizeOrderedNodes(nodes) {
 /**
  * RGA Ordered List CRDT with deterministic concurrent insert and move support (Kanban / checklists).
  */
-export const orderedList = {
+export const orderedListComponent = {
   reduce(state, tx, ctx) {
     if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
     const cur = state && typeof state === 'object' && state.nodes && typeof state.nodes === 'object'
@@ -295,13 +296,13 @@ export const orderedList = {
     return { items };
   },
   describe() {
-    const anyScalar = { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }] };
+    const anyValue = true;
     const optStr = { anyOf: [{ type: 'string' }, { type: 'null' }] };
     return {
       commands: [
-        { name: 'insert', description: 'Insert an item after an anchor ID (or null for head).', input: { type: 'object', properties: { id: { type: 'string' }, afterId: optStr, value: anyScalar } } },
+        { name: 'insert', description: 'Insert an item after an anchor ID (or null for head).', input: { type: 'object', properties: { id: { type: 'string' }, afterId: optStr, value: anyValue } } },
         { name: 'move', description: 'Move an existing item after another anchor ID.', input: { type: 'object', properties: { id: { type: 'string' }, afterId: optStr }, required: ['id'] } },
-        { name: 'update', description: 'Update an item value.', input: { type: 'object', properties: { id: { type: 'string' }, value: anyScalar }, required: ['id'] } },
+        { name: 'update', description: 'Update an item value.', input: { type: 'object', properties: { id: { type: 'string' }, value: anyValue }, required: ['id'] } },
         { name: 'delete', description: 'Tombstone an item.', input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
       ],
       queries: [
@@ -310,4 +311,9 @@ export const orderedList = {
     };
   },
 };
+
+export const lwwMap = componentProgram(lwwMapComponent);
+export const orSet = componentProgram(orSetComponent);
+export const pnCounter = componentProgram(pnCounterComponent);
+export const orderedList = componentProgram(orderedListComponent);
 `.trimStart()

@@ -40,7 +40,7 @@ it('group topic bindings precede subsequent explicit-time writes', async () => {
     await session.rotateEpoch({ authorTimestampMs: 1n })
     const group = await session.groups.create({ members: [], authorTimestampMs: 200n, topics: { notes: { module: 'chronolog/crdt', export: 'lwwMap' } } })
     expect((await group.operation.materialized()).outcome).toBe('accepted')
-    const put = await session.submit({ authorTimestampMs: 210n, updates: [{ topic: 'notes', input: { action: 'set', key: 'name', value: 'ready' } }] })
+    const put = await session.submit({ authorTimestampMs: 210n, updates: [{ topic: 'notes', input: { command: 'set', arguments: { key: 'name', value: 'ready' } } }] })
     expect((await put.materialized()).outcome).toBe('accepted')
   } finally { await session.close() }
 })

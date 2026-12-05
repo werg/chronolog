@@ -67,7 +67,7 @@ describe('host-attested auto-admission into an ML-KEM-768 epoch', () => {
       await sDevice.mergeFacts(await sMember.exportFacts())
       expect(sDevice.hasEpochKey(0)).toBe(true)
       expect(sDevice.status.keyState).toBe('ready')
-      const write = await sDevice.submit({ updates: [{ topic: 'notes', input: { action: 'set', key: 'k', value: 'v' } }] })
+      const write = await sDevice.submit({ updates: [{ topic: 'notes', input: { command: 'set', arguments: { key: 'k', value: 'v' } } }] })
       expect((await write.materialized()).outcome).toBe('accepted')
     } finally {
       await Promise.all([sCreator.close(), sMember.close(), sDevice.close()])

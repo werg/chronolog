@@ -8,6 +8,8 @@ export interface MaterializedOperation {
   readonly outcome: 'accepted' | 'rejected'
   readonly rejectionCode: string | null
   readonly rejectionDetail?: string
+  /** The accepted effect records a conflict instead of the proposed update. */
+  readonly conflictRecorded?: boolean
 }
 
 /** One signed receipt covers a batch of retained operations (sync v3). */

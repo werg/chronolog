@@ -15,7 +15,7 @@ const KV = `
 export default {
   reduce(state, tx) {
     const next = Object.assign({}, state || {});
-    next[tx.payload.key] = tx.payload.value;
+    next[tx.payload.arguments.key] = tx.payload.arguments.value;
     return { ok: true, state: next };
   },
   query(state, input) { return input && input.key ? (state || {})[input.key] ?? null : null; },

@@ -92,10 +92,12 @@ describe('independently replayed checkpoint execution', () => {
       expect((await restored.exportFacts()).publicOps).toHaveLength(2)
     } finally { await remote.detach() }
 
-    const repeat = await restored.submit({ operationId: 'first', updates: [{ topic: 'counter', input: { changed: true } }], awaitMaterialized: true })
+    await expect(restored.submit({ operationId: 'first', updates: [{ topic: 'counter', input: { changed: true } }], awaitMaterialized: true })).rejects.toThrow('operation_conflict')
+    const repeat = await restored.submit({ operationId: 'first', updates: [{ topic: 'counter', input: {} }], awaitMaterialized: true })
     expect(repeat.id).toBe(accepted.id)
     expect((await repeat.materialized()).outcome).toBe('accepted')
-    const repeatRefusal = await restored.submit({ operationId: 'refused', updates: [{ topic: 'counter', input: {} }], awaitMaterialized: true })
+    await expect(restored.submit({ operationId: 'refused', updates: [{ topic: 'counter', input: {} }], awaitMaterialized: true })).rejects.toThrow('operation_conflict')
+    const repeatRefusal = await restored.submit({ operationId: 'refused', updates: [{ topic: 'counter', input: { reject: true } }], awaitMaterialized: true })
     expect(repeatRefusal.id).toBe(rejected.id)
     expect(await repeatRefusal.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'deliberate' })
     expect((await restored.exportFacts()).publicOps).toHaveLength(2)

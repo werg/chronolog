@@ -19,3 +19,5 @@ export {
 export { FACTS_SOURCE_STORE } from './session-types.js'
 export { connectHttpSync, httpSyncFactId, HTTP_SYNC_SOURCE, stageHttpSyncFacts, type HttpSyncLink, type HttpSyncLinkOptions, type HttpSyncLinkResult } from './http-sync-link.js'
 export { createBrowserReducerHost, browserReducerEndpoint, isReducerWorkerScope, REDUCER_WORKER_NAME_PREFIX, type BrowserReducerHostOptions } from './reducer-host-browser.js'
+
+export * from './application-binding.js'

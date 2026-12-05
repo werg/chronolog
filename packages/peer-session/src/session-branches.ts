@@ -390,13 +390,14 @@ export class SessionBranches {
     const info = inspectBranch(input.genesisBytes)
     check(info.parentLogId === this.#d.logId && info.originHash !== undefined, 'BRANCH_PARENT_MISMATCH')
     return this.#d.submit({ visibility: 'public', awaitMaterialized: true, ...opFields(options), updates: [{ topic: '$branches', input: {
-      action: 'register', logId: info.logId, parentLogId: info.parentLogId, originHash: info.originHash,
-      ...(input.label === undefined ? {} : { label: input.label }),
+      command: 'register', arguments: { logId: info.logId, parentLogId: info.parentLogId, originHash: info.originHash,
+        ...(input.label === undefined ? {} : { label: input.label }),
+      },
     } }] })
   }
 
   setStatus(input: { readonly logId: string; readonly action: 'include' | 'close' | 'select'; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<ApplicationOperation> {
-    return this.#d.submit({ visibility: 'public', awaitMaterialized: true, ...opFields(options), updates: [{ topic: '$branches', input }] })
+    return this.#d.submit({ visibility: 'public', awaitMaterialized: true, ...opFields(options), updates: [{ topic: '$branches', input: { command: input.action, arguments: { logId: input.logId, ...(input.opIds === undefined ? {} : { opIds: input.opIds }) } } }] })
   }
 
   /** Export immutable signed originals, in canonical order, without shipping unrelated history. */

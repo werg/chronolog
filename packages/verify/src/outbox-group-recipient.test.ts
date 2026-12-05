@@ -9,13 +9,14 @@ it('addresses a verified group epoch once, converges across recipients and exclu
     authority:{format:'chronolog-authority/v1',controllers:[sender!.identity.publicKey],threshold:1},
     outbox:{format:'chronolog-outbox/v1',authority:'self',channels:['messages']}})
   const destination=await createLogGenesis({creator:{publicKey:owner!.identity.publicKey,wrapKey:owner!.wrapKey.publicKey},
-    members:[{publicKey:reader!.identity.publicKey,wrapKey:reader!.wrapKey.publicKey,reader:true}],privateLog:true,limits})
+    members:[{publicKey:reader!.identity.publicKey,wrapKey:reader!.wrapKey.publicKey,reader:true}],privateLog:true,limits,
+    topicAccess:{inbox:{requiredCapability:'reader'}},
+    topics:{inbox:{module:'chronolog/outbox',config:{sources:{[origin.logId]:['messages']}},initialState:{}}}})
   const sessions:ApplicationSession[]=[]
   const source=await createApplicationSession({device:sender!,genesis:origin.genesisBytes,casNodes:origin.casNodes});sessions.push(source)
   const target=await createApplicationSession({device:owner!,genesis:destination.genesisBytes,casNodes:destination.casNodes,epochKeys:new Map([[0,destination.epoch0Key!]])});sessions.push(target)
   const peer=await createApplicationSession({device:reader!,genesis:destination.genesisBytes,casNodes:destination.casNodes});sessions.push(peer)
   const stranger=await createApplicationSession({device:outsider!,genesis:destination.genesisBytes,casNodes:destination.casNodes});sessions.push(stranger)
-  for(const session of sessions)session.observations.stopMaintenance()
   try {
     const issued=await source.authority.endorse({operationId:'group-sender',command:{action:'issue',epoch:'root',grant:{nonce:'77'.repeat(16),publicKey:sender!.identity.publicKey,wrapKey:sender!.wrapKey.publicKey,capabilities:['member'],audiences:'any',outbox:[{channel:'messages',sources:'self',destinations:'any'}]}}})
     expect((await issued.operation.materialized()).outcome).toBe('accepted')
@@ -33,6 +34,12 @@ it('addresses a verified group epoch once, converges across recipients and exclu
     const a=await target.outbox.open(packet,{group:'default'}),b=await peer.outbox.open(packet,{group:'default'})
     expect(a).toEqual(b)
     expect(a.value).toEqual({text:'everyone in this epoch'})
+    const consume=await target.submit({operationId:'consume-group-message',visibility:'encrypted',awaitMaterialized:true,updates:[{topic:'inbox',input:{command:'receive',arguments:{...a}}}]})
+    expect((await consume.materialized()).outcome).toBe('accepted')
+    await sync()
+    const received=(await target.query('inbox',{query:'messages',arguments:{}})).value
+    expect(Object.keys(received as object)).toHaveLength(1)
+    expect((await peer.query('inbox',{query:'messages',arguments:{}})).value).toEqual(received)
     await expect(stranger.outbox.open(packet,{group:'default'})).rejects.toThrow('OUTBOX_GROUP_KEY_UNAVAILABLE')
     await expect(peer.outbox.open(packet)).rejects.toThrow()
     const removed=await target.removeMember(reader!.identity.publicKey)
@@ -44,8 +51,20 @@ it('addresses a verified group epoch once, converges across recipients and exclu
     const nextPacket=await source.outbox.export(next.operation.id,0)
     expect((await target.outbox.open(nextPacket,{group:'default'})).value).toBe('remaining members')
     await expect(peer.outbox.open(nextPacket,{group:'default'})).rejects.toThrow('OUTBOX_GROUP_KEY_UNAVAILABLE')
+    // A newer complete source cut invalidates older projections. Ordinary maintenance
+    // must rebuild retained witnesses and restore the already consumed first message
+    // without an explicit reconcile call or another delivery of that old packet.
+    for (const recipientSession of [target, peer]) {
+      await expect.poll(async () => (await recipientSession.query('inbox',{query:'messages',arguments:{}})).value,
+        {timeout:15000,interval:100}).toEqual(received)
+    }
     // Rotation cannot erase already learned keys or retract confidentiality of old ciphertext.
     expect((await peer.outbox.open(packet,{group:'default'})).value).toEqual(a.value)
+    // Address discovery alone retained no reciprocal relationship; explicitly learned newer
+    // target knowledge still prevents an old supplied epoch from silently winning.
+    expect((await source.exportFacts()).evidence.filter(e=>e.kind==='observation')).toHaveLength(0)
+    await source.observations.receive(nextEvidence)
+    await expect(source.outbox.sendToGroup({operationId:'stale-recipient',generation:issued.id,target:target.logId,channel:'messages',group:'default',recipientEvidence:evidence,messages:['must use newer known epoch']})).rejects.toThrow('OUTBOX_GROUP_RECIPIENT_STALE')
     const forged=structuredClone(nextEvidence)
     ;(forged.certificate.result as {value:unknown}).value={...(nextEvidence.certificate.result.value as object),recipientKey:outsider!.wrapKey.publicKey}
     await expect(source.outbox.sendToGroup({operationId:'forged-recipient',generation:issued.id,target:target.logId,channel:'messages',group:'default',recipientEvidence:forged,messages:['secret']})).rejects.toThrow()

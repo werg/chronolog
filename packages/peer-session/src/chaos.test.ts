@@ -150,22 +150,18 @@ describe('Chronolog v2 Multi-Replica Chaos Suite', () => {
         authorTimestampMs: 20n,
         updates: [{
           topic: 'ledger',
-          input: {
-            action: 'migrate',
-            statements: [
+          input: { command: 'migrate', arguments: { statements: [
               'CREATE TABLE accounts (id TEXT PRIMARY KEY, owner TEXT NOT NULL, balance INTEGER NOT NULL CHECK(balance >= 0))',
               `INSERT INTO accounts (id, owner, balance) VALUES ('shared', '${devAdmin.identity.publicKey}', 50)`,
               `INSERT INTO accounts (id, owner, balance) VALUES ('acctB', '${devB.identity.publicKey}', 50)`,
               `INSERT INTO accounts (id, owner, balance) VALUES ('acctC', '${devC.identity.publicKey}', 50)`,
-            ],
-            policies: {
+            ], policies: {
               accounts: {
                 insert: 'NEW.owner = actor()',
                 update: 'OLD.owner = actor() AND NEW.owner = actor()',
                 delete: 'OLD.owner = actor()',
               },
-            },
-          },
+            } } },
         }],
       })
       expect((await mig.materialized()).outcome).toBe('accepted')
@@ -239,12 +235,10 @@ describe('Chronolog v2 Multi-Replica Chaos Suite', () => {
             authorTimestampMs: ts,
             updates: [{
               topic: 'ledger',
-              input: {
-                statements: [
+              input: { command: "exec", arguments: { statements: [
                   `CREATE TABLE IF NOT EXISTS ${tbl} (k TEXT PRIMARY KEY, v INTEGER)`,
                   { sql: `INSERT OR REPLACE INTO ${tbl} (k, v) VALUES (?, ?)`, params: ['x', step] },
-                ],
-              },
+                ] } },
             }],
           })
         }
@@ -265,9 +259,7 @@ describe('Chronolog v2 Multi-Replica Chaos Suite', () => {
         authorTimestampMs: 210n,
         updates: [{
           topic: 'ledger',
-          input: {
-            statements: [{ sql: 'UPDATE accounts SET balance = balance + 7 WHERE id = ?', params: ['acctB'] }],
-          },
+          input: { command: "exec", arguments: { statements: [{ sql: 'UPDATE accounts SET balance = balance + 7 WHERE id = ?', params: ['acctB'] }] } },
         }],
       })
 
@@ -296,7 +288,7 @@ describe('Chronolog v2 Multi-Replica Chaos Suite', () => {
 
       // Assert exact bit-for-bit convergence across admin, peerB, peerC AND settled pendingOperations === 0!
       const refRev = admin.revision()
-      const refAccounts = await admin.query('ledger', { sql: 'SELECT id, balance FROM accounts ORDER BY id', format: 'objects' })
+      const refAccounts = await admin.query('ledger', { query: "sql", arguments: { sql: 'SELECT id, balance FROM accounts ORDER BY id', format: 'objects' } })
       const refCounter = admin.topic('counter')
       const refSecret = (await admin.query('secret')).value
 
@@ -311,10 +303,10 @@ describe('Chronolog v2 Multi-Replica Chaos Suite', () => {
       expect(peerC.revision().stateRoot).toBe(refRev.stateRoot)
       expect(peerC.revision().historyDigest).toBe(refRev.historyDigest)
       expect(peerC.revision().digest).toBe(refRev.digest)
-      expect(await peerC.query('ledger', { sql: 'SELECT id, balance FROM accounts ORDER BY id', format: 'objects' })).toEqual(refAccounts)
+      expect(await peerC.query('ledger', { query: "sql", arguments: { sql: 'SELECT id, balance FROM accounts ORDER BY id', format: 'objects' } })).toEqual(refAccounts)
       for (const peer of [peerB, peerC]) {
         expect(peer.topic('counter')).toEqual(refCounter)
-        expect((await peer.query('ledger', { sql: 'SELECT id, balance FROM accounts ORDER BY id', format: 'objects' })).value).toEqual(refAccounts.value)
+        expect((await peer.query('ledger', { query: "sql", arguments: { sql: 'SELECT id, balance FROM accounts ORDER BY id', format: 'objects' } })).value).toEqual(refAccounts.value)
       }
 
       // Assert Blind Host derived IDENTICAL control topics ($admission, $keys, $reducers) without holding any epoch keys!
@@ -338,7 +330,7 @@ describe('Chronolog v2 Multi-Replica Chaos Suite', () => {
       await fresh.mergeFacts(shuffleFacts(await admin.exportFacts(), rng))
       expect(fresh.status.pendingOperations).toBe(0)
       expect(fresh.topic('counter')).toEqual(refCounter)
-      expect((await fresh.query('ledger', { sql: 'SELECT id, balance FROM accounts ORDER BY id', format: 'objects' })).value).toEqual(refAccounts.value)
+      expect((await fresh.query('ledger', { query: "sql", arguments: { sql: 'SELECT id, balance FROM accounts ORDER BY id', format: 'objects' } })).value).toEqual(refAccounts.value)
 
       const devFromJoin = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
       const fromJoin = await createApplicationSession({

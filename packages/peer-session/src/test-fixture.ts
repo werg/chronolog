@@ -5,14 +5,14 @@ import { defineApplication, defineCommand, defineQuery } from './definition.js'
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis, type GenesisFuelDefaults } from './genesis.js'
 import { createApplicationSession } from './runtime.js'
-import type { ApplicationReadView } from './session-types.js'
 import { createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
 
 const MESSAGES_REDUCER_SOURCE = `
 export default {
   reduce(state, tx) {
     const items = Array.isArray(state) ? state : [];
-    const text = typeof tx.payload === 'string' ? tx.payload : (tx.payload && tx.payload.text);
+    const input = tx.payload && tx.payload.command === 'say' ? tx.payload.arguments : tx.payload;
+    const text = typeof input === 'string' ? input : (input && input.text);
     return {
       ok: true,
       state: items.concat([{ opId: tx.opId, author: tx.author, text }]),
@@ -20,7 +20,7 @@ export default {
     };
   },
   query(state) {
-    return Array.isArray(state) ? state : [];
+    return { events: (Array.isArray(state) ? state : []).map(item => ({ ...item, topic: 'message', payload: item.text })), hasMore: false, cursor: '' };
   },
   describe() {
     return {
@@ -38,14 +38,14 @@ export const fixtureDefinition = defineApplication({
     say: defineCommand({
       description: 'Emit a message',
       input: { type: 'string' },
-      prepare: text => [{ topic: 'messages', input: text }],
+      topic: 'messages', command: 'say',
     }),
   },
   queries: {
     messages: defineQuery({
       description: 'Read emitted messages',
       input: { type: 'null' },
-      read: (view: ApplicationReadView) => view.readEvents({ topics: ['message'] }),
+      topic: 'messages', query: 'messages',
     }),
   },
 })

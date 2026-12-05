@@ -7,6 +7,7 @@ import { encodeCanonicalJsonCbor, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronolog/records'
 import {
   commitExecutionPartition,
+  executionHandle,
   LiveExecutionPartition,
   readAllExecutionHandles,
   readAllExecutionOps,
@@ -94,13 +95,14 @@ describe('Phase 0 — Stateful fast-check equivalence suites', () => {
                 topics: ['t0'],
                 logId: hex32('log-0'),
                 operationId: 'op-id-0',
+                requestKey: executionHandle(hex32('log-0'), 'public', stamp.author, 'op-id-0'),
               },
               ...(act.accepted ? { effect: { kind: 'operation' as const, topics: ['t0'] } } : {}),
             }
             live.setOp(act.id, entry)
             naive.ops.set(act.id, entry)
           } else if (act.kind === 'setHandle') {
-            const entry: HandleExecutionEntry = { opId: act.opId, effect: { kind: 'operation', topics: ['t0'] } }
+            const entry: HandleExecutionEntry = { opId: act.opId, payload: hex32(`intent-${act.opId}`), effect: { kind: 'operation', topics: ['t0'] } }
             live.setHandle(act.id, entry)
             naive.handles.set(act.id, entry)
           } else if (act.kind === 'setTopicHead') {

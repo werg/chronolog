@@ -1,108 +1,112 @@
-/**
- * Declarative, self-describing JS reducer helper (`chronolog/reducer`):
- * Define `commands` and `queries` once to get automatic `chronolog/schema` input validation,
- * `action` dispatch, `ctx.reject(...)` support, and auto-generated `describe()` schemas
- * for MCP tools, CLIs, and AI agents.
- */
+/** One command/query envelope from SDK construction through pinned execution and introspection. */
 export const STD_REDUCER_SOURCE = `
 import { validate } from 'chronolog/schema';
+const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const list = value => Array.isArray(value) ? value : value ? [value] : [];
+
+function invocation(envelope, field, entries, ctx) {
+  if (!object(envelope) || Object.keys(envelope).length !== 2 || !own(envelope, field) || !own(envelope, 'arguments'))
+    ctx.reject('invalid_invocation');
+  const name = envelope[field];
+  if (typeof name !== 'string' || !own(entries, name)) ctx.reject('unknown_' + field, String(name));
+  const entry = entries[name];
+  const run = typeof entry === 'function' ? entry : entry && entry.run;
+  if (typeof run !== 'function') ctx.reject('invalid_' + field);
+  const result = validate(entry.input === undefined ? { type: 'object', properties: {} } : entry.input, envelope.arguments);
+  if (!result.ok) ctx.reject(result.code, result.detail);
+  if (typeof entry.requiredCapability === 'string' && !ctx.can(entry.requiredCapability)) ctx.reject(entry.requiredCapability + '_required');
+  if (typeof entry.requiredScope === 'string' && !ctx.can('scope:' + entry.requiredScope)) ctx.reject('scope_required', entry.requiredScope);
+  return { entry, run, args: envelope.arguments };
+}
 
 export function defineReducer(spec) {
-  if (!spec || typeof spec !== 'object') throw new Error('REDUCER_SPEC_INVALID');
+  if (!object(spec) || Object.keys(spec).some(key => !['initialState', 'commands', 'queries', 'pre', 'post'].includes(key))) throw new Error('REDUCER_SPEC_INVALID');
   const initialState = spec.initialState === undefined ? {} : spec.initialState;
-  const commands = spec.commands && typeof spec.commands === 'object' ? spec.commands : {};
-  const queries = spec.queries && typeof spec.queries === 'object' ? spec.queries : {};
-  const pre = Array.isArray(spec.pre) ? spec.pre : (spec.pre ? [spec.pre] : []);
-  const post = Array.isArray(spec.post) ? spec.post : (spec.post ? [spec.post] : []);
-
+  const commands = object(spec.commands) ? spec.commands : {};
+  const queries = object(spec.queries) ? spec.queries : {};
   return {
     reduce(state, tx, ctx) {
-      const cur = state === null || state === undefined ? initialState : state;
-      const input = tx.payload;
-      if (!input || typeof input !== 'object' || Array.isArray(input)) {
-        return { ok: false, code: 'invalid_input' };
+      const current = state === null || state === undefined ? initialState : state;
+      const { entry, run, args } = invocation(tx.payload, 'command', commands, ctx);
+      for (const check of list(spec.pre).concat(list(entry.pre))) {
+        const result = check(current, args, tx, ctx);
+        if (result === false) ctx.reject('precondition_failed');
+        if (result && result.ok === false) return result;
       }
-      const action = typeof input.action === 'string' ? input.action : null;
-      if (!action || !Object.prototype.hasOwnProperty.call(commands, action)) {
-        return { ok: false, code: 'unknown_action', detail: String(action) };
+      const result = run(current, args, tx, ctx);
+      if (result && result.ok === false) return result;
+      const nextState = object(result) && own(result, 'state') ? result.state : result;
+      const events = object(result) && Array.isArray(result.events) ? result.events : [];
+      for (const check of list(spec.post).concat(list(entry.post))) {
+        const checked = check(nextState, args, tx, ctx, current);
+        if (checked === false) ctx.reject('postcondition_failed');
+        if (checked && checked.ok === false) return checked;
       }
-      const entry = commands[action];
-      const run = typeof entry === 'function' ? entry : entry.run;
-      if (typeof run !== 'function') return { ok: false, code: 'unknown_action' };
-      if (entry && entry.input) {
-        const schema =
-          entry.input &&
-          typeof entry.input === 'object' &&
-          entry.input.additionalProperties === false &&
-          !(entry.input.properties && Object.prototype.hasOwnProperty.call(entry.input.properties, 'action'))
-            ? { ...entry.input, properties: { action: { type: 'string' }, ...(entry.input.properties || {}) } }
-            : entry.input;
-        const v = validate(schema, input);
-        if (!v.ok) return v;
-      }
-      if (entry && typeof entry.requiredCapability === 'string') {
-        if (!ctx.can(entry.requiredCapability)) {
-          return { ok: false, code: entry.requiredCapability + '_required' };
-        }
-      }
-      if (entry && typeof entry.requiredScope === 'string') {
-        if (!ctx.can('scope:' + entry.requiredScope, tx.author)) {
-          return { ok: false, code: 'scope_required', detail: entry.requiredScope };
-        }
-      }
-      const cmdPre = entry && entry.pre ? (Array.isArray(entry.pre) ? entry.pre : [entry.pre]) : [];
-      for (const check of pre.concat(cmdPre)) {
-        const r = check(cur, input, tx, ctx);
-        if (r === false) return { ok: false, code: 'precondition_failed' };
-        if (r && r.ok === false) return r;
-      }
-      const out = run(cur, input, tx, ctx);
-      if (out && typeof out === 'object' && out.ok === false) return out;
-      const nextState = out && typeof out === 'object' && Object.prototype.hasOwnProperty.call(out, 'state') ? out.state : out;
-      const events = out && typeof out === 'object' && Array.isArray(out.events) ? out.events : [];
-      const cmdPost = entry && entry.post ? (Array.isArray(entry.post) ? entry.post : [entry.post]) : [];
-      for (const check of post.concat(cmdPost)) {
-        const r = check(nextState, input, tx, ctx, cur);
-        if (r === false) return { ok: false, code: 'postcondition_failed' };
-        if (r && r.ok === false) return r;
-      }
-      return { ok: true, state: nextState, ...(events.length > 0 ? { events } : {}) };
+      return { ok: true, state: nextState, ...(events.length ? { events } : {}) };
     },
-    query(state, input, ctx) {
-      const cur = state === null || state === undefined ? initialState : state;
-      if (input === null || input === undefined) {
-        if (Object.prototype.hasOwnProperty.call(queries, 'default')) {
-          const entry = queries.default;
-          const run = typeof entry === 'function' ? entry : entry.run;
-          return run(cur, {}, ctx);
-        }
-        return cur;
+    query(state, envelope, ctx) {
+      const current = state === null || state === undefined ? initialState : state;
+      if (envelope === null || envelope === undefined) {
+        if (!own(queries, 'default')) return current;
+        envelope = { query: 'default', arguments: {} };
       }
-      const qObj = typeof input === 'object' && !Array.isArray(input) ? input : { query: String(input) };
-      const qName = typeof qObj.query === 'string' ? qObj.query : (typeof qObj.kind === 'string' ? qObj.kind : null);
-      if (qName && Object.prototype.hasOwnProperty.call(queries, qName)) {
-        const entry = queries[qName];
-        const run = typeof entry === 'function' ? entry : entry.run;
-        return run(cur, qObj, ctx);
-      }
-      return cur;
+      const { run, args } = invocation(envelope, 'query', queries, ctx);
+      return run(current, args, ctx);
     },
     describe() {
-      return {
-        commands: Object.entries(commands).map(([name, entry]) => ({
-          name,
-          description: (entry && entry.description) || '',
-          input: (entry && entry.input) || { type: 'object', properties: {} },
-        })),
-        queries: Object.entries(queries).map(([name, entry]) => ({
-          name,
-          description: (entry && entry.description) || '',
-          input: (entry && entry.input) || { type: 'object', properties: {} },
-        })),
-      };
+      const describe = entries => Object.entries(entries).map(([name, entry]) => ({
+        name, description: entry.description || '',
+        input: entry.input || { type: 'object', properties: {} },
+      }));
+      return { commands: describe(commands), queries: describe(queries) };
     },
   };
 }
-
+/** Lift one explicitly raw component into the canonical named application ABI. */
+export function componentProgram(component) {
+  if (!object(component) || typeof component.describe !== 'function') throw new Error('COMPONENT_DESCRIPTION_REQUIRED');
+  const description = component.describe();
+  if (!object(description)) throw new Error('COMPONENT_DESCRIPTION_INVALID');
+  const commands = Object.create(null);
+  const queries = Object.create(null);
+  const argumentsObject = (args, ctx) => {
+    if (!object(args)) ctx.reject('invalid_arguments');
+    return args;
+  };
+  const declare = (entries, target, makeRun) => {
+    if (!Array.isArray(entries)) throw new Error('COMPONENT_DESCRIPTION_INVALID');
+    for (const entry of entries) {
+      if (!object(entry) || typeof entry.name !== 'string' || entry.name.length === 0 || own(target, entry.name))
+        throw new Error('COMPONENT_DESCRIPTION_INVALID');
+      target[entry.name] = { ...entry, run: makeRun(entry.name) };
+    }
+  };
+  declare(description.commands, commands, name => (state, args, tx, ctx) => {
+    if (typeof component.reduce !== 'function') ctx.reject('component_command_unavailable');
+    return component.reduce(state, { ...tx, payload: { ...argumentsObject(args, ctx), action: name } }, ctx);
+  });
+  declare(description.queries, queries, name => (state, args, ctx) => {
+    if (typeof component.query !== 'function') ctx.reject('component_query_unavailable');
+    return component.query(state, { ...argumentsObject(args, ctx), query: name }, ctx);
+  });
+  const program = defineReducer({ initialState: null, commands, queries });
+  return {
+    ...program,
+    query(state, envelope, ctx) {
+      // A null topic read is a deliberate diagnostic view, outside named query dispatch.
+      if (envelope === null || envelope === undefined) {
+        return typeof component.query === 'function' ? component.query(state, null, ctx) : state;
+      }
+      return program.query(state, envelope, ctx);
+    },
+    ...(typeof component.onConflict !== 'function' ? {} : {
+      onConflict(state, tx, ctx, failure) {
+        const { args } = invocation(tx.payload, 'command', commands, ctx);
+        return component.onConflict(state, { ...tx, payload: { ...argumentsObject(args, ctx), action: tx.payload.command } }, ctx, failure);
+      },
+    }),
+  };
+}
 export default defineReducer;
 `.trimStart()

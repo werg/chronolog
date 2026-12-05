@@ -21,7 +21,7 @@ const KV = `
 export default {
   reduce(state, tx) {
     const next = Object.assign({}, state || {});
-    const p = tx.payload || {};
+    const p = tx.payload.arguments;
     next[p.key] = p.value;
     return { ok: true, state: next, events: [{ topic: 'kv.set', payload: { key: p.key, value: p.value } }] };
   },
@@ -118,7 +118,7 @@ describe('folded frontier (session)', () => {
         expect(child.topic('kv')).toEqual(session.topic('kv'))
         expect(await child.opOutcome(first.id)).toBe('accepted')
         expect(await child.topicLastOpId('kv')).toBe(await session.topicLastOpId('kv'))
-        const guarded = await child.submit({ updates: [{ topic: 'kv', input: { key: 'guarded', value: true } }], assumptions: { checks: [
+        const guarded = await child.submit({ updates: [{ topic: 'kv', input: { command: 'set', arguments: { key: 'guarded', value: true } } }], assumptions: { checks: [
           { kind: 'op_accepted', opId: first.id }, { kind: 'topic_revision', topic: 'kv', lastOpId: await session.topicLastOpId('kv') },
         ] } })
         expect((await guarded.materialized()).outcome).toBe('accepted')

@@ -57,7 +57,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     const setOp = await sess.submit({
       awaitMaterialized: true,
       operationId: 'set-theme-1',
-      updates: [{ topic: 'settings', input: { action: 'set', key: 'theme', value: 'solarized' } }],
+      updates: [{ topic: 'settings', input: { command: 'set', arguments: { key: 'theme', value: 'solarized' } } }],
     })
     expect((await setOp.materialized()).outcome).toBe('accepted')
 
@@ -67,13 +67,9 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
       operationId: 'mig-introspect-1',
       updates: [{
         topic: 'db',
-        input: {
-          action: 'migrate',
-          statements: [
+        input: { command: 'migrate', arguments: { statements: [
             'CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT NOT NULL, created_by TEXT NOT NULL, created_op TEXT NOT NULL, created_operation_id TEXT NOT NULL, vis TEXT NOT NULL, prev_author_op TEXT, theme_snapshot TEXT, _last_op_id TEXT)',
-          ],
-          stampTables: ['notes'],
-        },
+          ], stampTables: ['notes'] } },
       }],
     })
     expect((await mig.materialized()).outcome).toBe('accepted')
@@ -84,25 +80,21 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
       operationId: 'insert-note-42',
       updates: [{
         topic: 'db',
-        input: {
-          action: 'exec',
-          sql: `INSERT INTO notes (id, body, created_by, created_op, created_operation_id, vis, prev_author_op, theme_snapshot)
+        input: { command: 'exec', arguments: { sql: `INSERT INTO notes (id, body, created_by, created_op, created_operation_id, vis, prev_author_op, theme_snapshot)
                 SELECT 'n1', 'hello', author, op_id, operation_id(), tx_visibility(), chronolog_author_last_op(), json_extract(chronolog_topic('settings'), '$.entries.theme.value')
-                FROM chronolog_tx`,
-          preconditions: [
+                FROM chronolog_tx`, preconditions: [
             { sql: "SELECT chronolog_can('writer')", expect: { firstValue: 1 } },
             { sql: "SELECT chronolog_topic_query('$admission', ?)", params: [JSON.stringify({ kind: 'can', capability: 'writer', actor: devAdmin.identity.publicKey })], expect: { firstValue: 'true' } },
             { sql: 'SELECT chronolog_op(?)', params: [setOp.id], expect: { firstValue: 'accepted' } },
             { sql: "SELECT chronolog_topic_last_op('settings')", expect: { firstValue: setOp.id } },
-          ],
-        },
+          ] } },
       }],
     })
     const insRes = await ins.materialized()
     expect(insRes.outcome, `${insRes.rejectionCode}: ${insRes.rejectionDetail}`).toBe('accepted')
 
     // Query back the stored row and verify every introspected field
-    const noteRes = await sess.query('db', { sql: 'SELECT id, created_by, created_op, created_operation_id, vis, prev_author_op, theme_snapshot, _last_op_id FROM notes WHERE id = ?', params: ['n1'], format: 'objects' })
+    const noteRes = await sess.query('db', { query: "sql", arguments: { sql: 'SELECT id, created_by, created_op, created_operation_id, vis, prev_author_op, theme_snapshot, _last_op_id FROM notes WHERE id = ?', params: ['n1'], format: 'objects' } })
     const row = (noteRes.value as { rows: Record<string, JsonValue>[] }).rows[0]!
     expect(row.created_by).toBe(devAdmin.identity.publicKey)
     expect(row.created_op).toBe(ins.id)
@@ -121,7 +113,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     ]) {
       const bad = await sess.submit({
         awaitMaterialized: true,
-        updates: [{ topic: 'db', input: { action: 'exec', sql: badSql } }],
+        updates: [{ topic: 'db', input: { command: 'exec', arguments: { sql: badSql } } }],
       })
       expect((await bad.materialized()).outcome).toBe('rejected')
     }
@@ -131,23 +123,20 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
       awaitMaterialized: true,
       updates: [{
         topic: 'db',
-        input: {
-          action: 'exec',
-          sql: "INSERT INTO notes (id, body, created_by, created_op, created_operation_id, vis) SELECT 'bad', CAST(COUNT(*) AS TEXT), actor(), op_id(), operation_id(), tx_visibility() FROM chronolog_history",
-        },
+        input: { command: 'exec', arguments: { sql: "INSERT INTO notes (id, body, created_by, created_op, created_operation_id, vis) SELECT 'bad', CAST(COUNT(*) AS TEXT), actor(), op_id(), operation_id(), tx_visibility() FROM chronolog_history" } },
       }],
     })
     const histInReduceOut = await histInReduce.materialized()
     expect(histInReduceOut.outcome).toBe('rejected')
 
     // Inside query(), chronolog_topics and chronolog_history work read-only with full cross-topic state & history!
-    const topicsRes = await sess.query('db', { sql: 'SELECT topic, last_op_id FROM chronolog_topics ORDER BY topic', format: 'objects' })
+    const topicsRes = await sess.query('db', { query: "sql", arguments: { sql: 'SELECT topic, last_op_id FROM chronolog_topics ORDER BY topic', format: 'objects' } })
     const topicRows = (topicsRes.value as { rows: { topic: string; last_op_id: string | null }[] }).rows
     expect(topicRows.map(r => r.topic)).toContain('$admission')
     expect(topicRows.map(r => r.topic)).toContain('settings')
     expect(topicRows.find(r => r.topic === 'settings')?.last_op_id).toBe(setOp.id)
 
-    const histRes = await sess.query('db', { sql: 'SELECT seq, op_id, author, operation_id, visibility, outcome, rejection_code FROM chronolog_history ORDER BY seq', format: 'objects' })
+    const histRes = await sess.query('db', { query: "sql", arguments: { sql: 'SELECT seq, op_id, author, operation_id, visibility, outcome, rejection_code FROM chronolog_history ORDER BY seq', format: 'objects' } })
     const histRows = (histRes.value as { rows: { seq: number; op_id: string; author: string; operation_id: string; visibility: string; outcome: string; rejection_code: string | null }[] }).rows
     expect(histRows.length).toBeGreaterThanOrEqual(4)
     expect(histRows.some(r => r.op_id === ins.id && r.operation_id === 'insert-note-42' && r.outcome === 'accepted' && r.visibility === 'encrypted')).toBe(true)
@@ -196,16 +185,12 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
       awaitMaterialized: true,
       updates: [{
         topic: 'sql',
-        input: {
-          action: 'migrate',
-          statements: [
+        input: { command: 'migrate', arguments: { statements: [
             'CREATE TABLE accounts (id TEXT PRIMARY KEY, balance INTEGER NOT NULL, _last_op_id TEXT)',
             'CREATE TABLE tags (id TEXT PRIMARY KEY, label TEXT NOT NULL)',
             "INSERT INTO accounts (id, balance) VALUES ('alice', 100), ('bob', 50)",
             "INSERT INTO tags (id, label) VALUES ('t1', 'initial')",
-          ],
-          stampTables: ['accounts'],
-        },
+          ], stampTables: ['accounts'] } },
       }],
     })).materialized()
     await sessB.mergeFacts(await sessA.exportFacts({ includePrivateCas: true }))
@@ -220,13 +205,10 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     const op1 = await tx1.submit({
       updates: [{
         topic: 'sql',
-        input: {
-          action: 'exec',
-          statements: [
+        input: { command: 'exec', arguments: { statements: [
             { sql: 'UPDATE accounts SET balance = balance - 30 WHERE id = ?', params: ['alice'] },
             { sql: 'UPDATE accounts SET balance = balance + 30 WHERE id = ?', params: ['bob'] },
-          ],
-        },
+          ] } },
       }],
     })
     expect((await op1.materialized()).outcome).toBe('accepted')
@@ -238,7 +220,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     expect(tagRow?.label).toBe('initial')
     expect(tx2.sqlPreconditions('sql')[0]?.kind).toBe('row_matches')
     const op2 = await tx2.submit({
-      updates: [{ topic: 'sql', input: { action: 'exec', sql: "UPDATE tags SET label = 'v2' WHERE id = 't1'" } }],
+      updates: [{ topic: 'sql', input: { command: 'exec', arguments: { sql: "UPDATE tags SET label = 'v2' WHERE id = 't1'" } } }],
     })
     expect((await op2.materialized()).outcome).toBe('accepted')
 
@@ -246,7 +228,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     const txBadPost = createGuardedTx(sessA)
     txBadPost.addSqlPostcondition({ sql: 'SELECT SUM(balance) FROM accounts', expect: { firstValue: 150 }, code: 'sql:conservation_violated' })
     const opBadPost = await txBadPost.submit({
-      updates: [{ topic: 'sql', input: { action: 'exec', sql: "UPDATE accounts SET balance = balance - 10 WHERE id = 'alice'" } }],
+      updates: [{ topic: 'sql', input: { command: 'exec', arguments: { sql: "UPDATE accounts SET balance = balance - 10 WHERE id = 'alice'" } } }],
     })
     const badPostRes = await opBadPost.materialized()
     expect(badPostRes.outcome).toBe('rejected')
@@ -258,7 +240,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     expect(staleAlice?.balance).toBe(100)
     const opStale = await txStale.submit({
       authorTimestampMs: BigInt(Date.now() + 5_000),
-      updates: [{ topic: 'sql', input: { action: 'exec', sql: "UPDATE accounts SET balance = 999 WHERE id = 'alice'" } }],
+      updates: [{ topic: 'sql', input: { command: 'exec', arguments: { sql: "UPDATE accounts SET balance = 999 WHERE id = 'alice'" } } }],
     })
     expect((await opStale.materialized()).outcome).toBe('accepted') // accepted optimistically locally
 
@@ -267,9 +249,9 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     await sessB.mergeFacts(await sessA.exportFacts({ includePrivateCas: true }))
     expect(sessA.revision('local').stateRoot).toBe(sessB.revision('local').stateRoot)
 
-    const balRes = await sessA.query('sql', { sql: "SELECT balance FROM accounts WHERE id = 'alice'" })
+    const balRes = await sessA.query('sql', { query: "sql", arguments: { sql: "SELECT balance FROM accounts WHERE id = 'alice'" } })
     expect((balRes.value as { rows: number[][] }).rows[0]![0]).toBe(70)
-    const conflictsRes = await sessA.query('sql', { kind: 'conflicts' })
+    const conflictsRes = await sessA.query('sql', { query: 'conflicts', arguments: {  } })
     const conflicts = (conflictsRes.value as { conflicts: { opId: string; code: string }[] }).conflicts
     expect(conflicts.some(c => c.opId === opStale.id && c.code === 'sql:row_modified')).toBe(true)
 
@@ -290,7 +272,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     expect(forkedTx.assumptions()).toEqual({ checks: [{ kind: 'author_last_op', lastOpId: null }] })
     const forkedOp = await forkedTx.submit({
       authorTimestampMs: BigInt(Date.now() + 10_000),
-      updates: [{ topic: 'meta', input: { action: 'set', key: 'fork', value: 'bad' } }],
+      updates: [{ topic: 'meta', input: { command: 'set', arguments: { key: 'fork', value: 'bad' } } }],
     })
     await sessA.mergeFacts(await sessA2.exportFacts({ includePrivateCas: true }))
     await sessA2.mergeFacts(await sessA.exportFacts({ includePrivateCas: true }))
@@ -332,7 +314,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     const opEarly = await sess.submit({
       awaitMaterialized: true,
       authorTimestampMs: t1 + 10n,
-      updates: [{ topic: 'notes', input: { action: 'set', key: 'k1', value: 'included' } }],
+      updates: [{ topic: 'notes', input: { command: 'set', arguments: { key: 'k1', value: 'included' } } }],
     })
     expect((await opEarly.materialized()).outcome).toBe('accepted')
 
@@ -499,7 +481,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     const backdated = await sess.submit({
       awaitMaterialized: true,
       authorTimestampMs: t1 + 5n,
-      updates: [{ topic: 'notes', input: { action: 'set', key: 'backdated', value: 'excluded' } }],
+      updates: [{ topic: 'notes', input: { command: 'set', arguments: { key: 'backdated', value: 'excluded' } } }],
     })
     expect(sess.admissionStatus(backdated.id)).toBe('excluded')
     expect(await sess.opOutcome(backdated.id)).toBeNull()
@@ -592,7 +574,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     // 2. Monotonic per-topic tightening: devWriter is a global writer, but counter.increment requires scope 'billing:write'!
     const writerNoScope = await sessWriter.submit({
       awaitMaterialized: true,
-      updates: [{ topic: 'counter', input: { action: 'increment', step: 5 } }],
+      updates: [{ topic: 'counter', input: { command: 'increment', arguments: { step: 5 } } }],
     })
     const writerRes = await writerNoScope.materialized()
     expect(writerRes.outcome).toBe('rejected')
@@ -600,22 +582,22 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
 
     // 3. defineReducer auto-generates describe() metadata!
     const desc = await sessAdmin.describe()
-    expect(desc.commands.some(c => c.name === 'increment')).toBe(true)
-    expect(desc.queries.some(q => q.name === 'total')).toBe(true)
+    expect(desc.commands.some(c => c.name === 'counter.increment')).toBe(true)
+    expect(desc.queries.some(q => q.name === 'counter.total')).toBe(true)
 
     // 4. session.simulate() performs ephemeral dry-run without mutating state or persisting ops
     const beforeRev = sessAdmin.revision().digest
     const simOk = await sessAdmin.simulate({
-      updates: [{ topic: 'counter', input: { action: 'increment', step: 10 } }],
+      updates: [{ topic: 'counter', input: { command: 'increment', arguments: { step: 10 } } }],
     })
     expect(simOk.ok).toBe(true)
     expect(simOk.changedTopics).toEqual(['counter'])
     expect(simOk.events).toHaveLength(1)
     expect(sessAdmin.revision().digest).toBe(beforeRev)
-    expect((await sessAdmin.query('counter.total', null)).value).toBe(0)
+    expect((await sessAdmin.query('counter:total', null)).value).toBe(0)
 
     const simBadSchema = await sessAdmin.simulate({
-      updates: [{ topic: 'counter', input: { action: 'increment', step: 99 } }],
+      updates: [{ topic: 'counter', input: { command: 'increment', arguments: { step: 99 } } }],
     })
     expect(simBadSchema.ok).toBe(false)
     expect(simBadSchema.rejectionCode).toBe('schema:maximum')
@@ -623,15 +605,15 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     // Commit real +10, then simulate +6 -> hits pre() ctx.reject('cap_exceeded')
     await (await sessAdmin.submit({
       awaitMaterialized: true,
-      updates: [{ topic: 'counter', input: { action: 'increment', step: 10 } }],
+      updates: [{ topic: 'counter', input: { command: 'increment', arguments: { step: 10 } } }],
     })).materialized()
     const simCap = await sessAdmin.simulate({
-      updates: [{ topic: 'counter', input: { action: 'increment', step: 6 } }],
+      updates: [{ topic: 'counter', input: { command: 'increment', arguments: { step: 6 } } }],
     })
     expect(simCap.ok).toBe(false)
     expect(simCap.rejectionCode).toBe('cap_exceeded')
     expect(simCap.rejectionDetail).toBe('max 15')
-    expect((await sessAdmin.query('counter.total', null)).value).toBe(10)
+    expect((await sessAdmin.query('counter:total', null)).value).toBe(10)
   })
 
   it('enforces kernel-level monotonic $seals (resolved reducer pins, frozen/append-only paths) and $admission.verify() cross-topic post-conditions', async () => {
@@ -822,7 +804,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
       const ITEM_SCHEMA = {
         type: 'object',
         required: ['amount'],
-        properties: { amount: { type: 'integer', minimum: 1 } },
+        properties: { amount: { type: 'integer', minimum: 1 }, expectedLastOp: { type: 'string' } },
       };
 
       const base = {

@@ -8,7 +8,7 @@
  *   reducer call never stalls the thread that runs sync, network, storage and signing.
  */
 import { perfCount } from '@chronolog/canonical'
-import type { ComputationResult, JsonValue } from '@chronolog/protocol'
+import type { ComputationResult, JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import {
   ExecutionMissingDependencyError,
@@ -17,7 +17,7 @@ import {
   type PortableExecutionPartition,
 } from './execution-state.js'
 import type { QuickJsSandboxOptions, ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
-import { MissingDependencyError, OperationalTimeoutError } from './sandbox-errors.js'
+import { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import type { ReplayStepProof, ReplayStepVerdict } from './replay-steps.js'
 import { ReducerStuckError } from './wasm-sandbox.js'
 
@@ -78,15 +78,17 @@ export interface ReducerWorkerEndpoint {
 
 /** A serialized error crossing the worker boundary (kinds the kernel tests with `instanceof`). */
 export type WireError =
-  | { readonly kind: 'missing'; readonly hash: string; readonly dep: 'cas' | 'module' | 'sqlite'; readonly parent?: string }
+  | { readonly kind: 'missing'; readonly hash: string; readonly dep: 'cas' | 'module' | 'sqlite' | 'op'; readonly parent?: string; readonly source?: string }
   | { readonly kind: 'exec-missing'; readonly hash: string; readonly partition: CasPartition | 'any' }
+  | { readonly kind: 'unsupported-runtime'; readonly reason: string; readonly required: RuntimeManifest; readonly supported: RuntimeManifest }
   | { readonly kind: 'stuck' }
   | { readonly kind: 'timeout'; readonly message: string }
   | { readonly kind: 'error'; readonly name: string; readonly message: string; readonly code?: string }
 
 export function toWireError(error: unknown): WireError {
-  if (error instanceof MissingDependencyError) return { kind: 'missing', hash: error.hash, dep: error.kind, ...(error.parent === undefined ? {} : { parent: error.parent }) }
+  if (error instanceof MissingDependencyError) return { kind: 'missing', hash: error.hash, dep: error.kind, ...(error.parent === undefined ? {} : { parent: error.parent }), ...(error.source === undefined ? {} : { source: error.source }) }
   if (error instanceof ExecutionMissingDependencyError) return { kind: 'exec-missing', hash: error.hash, partition: error.partition }
+  if (error instanceof UnsupportedReducerRuntimeError) return { kind: 'unsupported-runtime', reason: error.reason, required: error.required, supported: error.supported }
   if (error instanceof ReducerStuckError) return { kind: 'stuck' }
   if (error instanceof OperationalTimeoutError) return { kind: 'timeout', message: error.message }
   if (error instanceof Error) {
@@ -98,8 +100,9 @@ export function toWireError(error: unknown): WireError {
 
 export function fromWireError(wire: WireError): Error {
   switch (wire.kind) {
-    case 'missing': return new MissingDependencyError(wire.hash, wire.dep, wire.parent)
+    case 'missing': return new MissingDependencyError(wire.hash, wire.dep, wire.parent, wire.source)
     case 'exec-missing': return new ExecutionMissingDependencyError(wire.hash, wire.partition)
+    case 'unsupported-runtime': return new UnsupportedReducerRuntimeError(wire.reason, wire.required, wire.supported)
     case 'stuck': return new ReducerStuckError()
     case 'timeout': return new OperationalTimeoutError(wire.message)
     case 'error': {

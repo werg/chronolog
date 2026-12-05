@@ -7,6 +7,7 @@ export function createApplicationBackend(session: ApplicationSession) {
   return {
     applicationId: session.applicationId,
     identity: session.identity,
+    get definition() { return session.definition },
     get status() { return session.status },
     signal: session.signal,
     onStatus: session.onStatus.bind(session),

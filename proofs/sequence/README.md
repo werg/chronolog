@@ -11,10 +11,7 @@ coverage, authentication/computation linking and supported claims.
   that application reducers accepted them.
 - `records`: complete execution of the pinned bounded records profile; numeric,
   boolean and string predicates, aggregates and salted state commitments.
-- `authority`: native controller quorum, generation grants, scoped revocation,
-  controller rotation/carry and fail-closed governance conflicts. Fixed authorization
-  queries bind recipient origin and both device keys. Snapshot commitments cover
-  the complete derived authority view.
+
 
 The bounded expression language supports filters, comparisons, arithmetic, boolean
 composition, string predicates and final predicates over aggregate results.
@@ -35,8 +32,8 @@ Use the [shared pinned toolchain](../common/README.md), then run from the reposi
 
 ```sh
 node tools/build-sequence-proof.mjs
-cargo +1.93.1 test --locked --manifest-path proofs/sequence/Cargo.toml -p chronolog-sequence-core -p chronolog-sequence-verifier
-cargo +1.93.1 test --locked --manifest-path proofs/sequence/external/Cargo.toml -p chronolog-sequence-external-core
+node tools/protocol-cargo.mjs test --locked --manifest-path proofs/sequence/Cargo.toml -p chronolog-sequence-core -p chronolog-sequence-verifier
+node tools/protocol-cargo.mjs test --locked --manifest-path proofs/sequence/external/Cargo.toml -p chronolog-sequence-external-core
 pnpm exec vitest run packages/verify/src/authority-profile-differential.test.ts packages/verify/src/proof-keccak.test.ts
 node tools/test-sequence-proof.mjs
 ```
@@ -75,19 +72,16 @@ or identities between stages.
 
 ## Qualification status
 
-The updated authority guest source needs new images and receipts before release.
-Existing `qualification.json` and receipts describe earlier images and must be
-replaced. They are not evidence that a changed guest or new source archive
-has passed. Native Rust and TypeScript kernel agree on 33 persisted authority histories,
-including full Home recovery, lost-manager replacement, scoped linked devices
-and parent revocation; the records differential suite covers its own histories.
-Those execution checks are separate from actual STARK receipt verification.
+The supported public profiles are `signed-updates` and `records`. The old Rust authority
+fold has been removed. Authority now uses ordinary replay of the exact pinned interpretation,
+command/query programs and shared request ledger, including ordinary facts that can consume an
+endorsement's request identity. A separate endorsement-only guest cannot prove that computation.
 
-The observation protocol rejects native authority proof statements with
-`OBSERVATION_AUTHORITY_PROOF_UNQUALIFIED`, including authority programs hidden
-inside sequence projections. Native authority replay remains available. The
-low-level verifier can still check historical receipts as frozen computations;
-that does not admit them as current native authorization evidence.
+Historical authority receipts remain only as cryptographic negative-test fixtures in the coherent
+receipt manifest. The public sequence verifier rejects their removed program profile; observation
+verification rejects them as current authority evidence. Qualified record/attribute receipts remain
+pinned to their existing guest images. Rebuilding any guest requires fresh receipts and independent
+portable verification before a changed image can be qualified.
 
 The [shared cryptographic profile](../common/README.md) records exact roots and
 assumptions. In particular, proof soundness targets are independent of ML-DSA-65's

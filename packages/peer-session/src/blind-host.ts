@@ -1,4 +1,4 @@
-import { isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
+import { authorityPolicyOf, isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
 import { observationVerificationBudget } from '@chronolog/materializer'
 import {
   bytesToHex,
@@ -237,6 +237,8 @@ export interface BlindHostControlResult {
    */
   readonly publicPartition: { readonly stateRoot: string | null; readonly historyDigest: string | null }
   readonly topics: Readonly<Record<string, JsonValue>>
+  /** Current authority projection evaluated by the pinned program; null on logs without that composition. */
+  readonly authority: JsonValue | null
   readonly outcomes: readonly KernelOperationOutcome[]
   readonly pendingDependencies: readonly string[]
   /** Admitted control state: ops excluded by `admission` are not folded (identical to full replicas). */
@@ -357,15 +359,21 @@ export interface BlindHostApplyResult {
  */
 export class BlindHostControl {
   readonly genesis: LogGenesis
-  /** Eligible native endorsements remain authority history even when an epoch-scoped
-   * command is inert and its controller has no ordinary application membership. */
-  isAuthorityContributor(opId:string):boolean {
-    if(this.genesis.initialTopics.$authority===undefined)return false
-    const coverage=(this.#control.topic('$authority') as {coverage?:readonly string[]}|null)?.coverage??[]
-    let lo=0,hi=coverage.length
-    while(lo<hi){const mid=(lo+hi)>>>1;if(coverage[mid]!<opId)lo=mid+1;else hi=mid}
-    return coverage[lo]===opId
+  /** Eligible endorsements remain authority history even when an epoch-scoped command
+   * is inert and its controller has no ordinary application membership. */
+  isAuthorityContributor(opId:string):Promise<boolean> {
+    return this.#serial(async()=>{
+      if(authorityPolicyOf(this.genesis)===undefined)return false
+      const revision=this.#control.revision().digest
+      if(this.#authorityContributors?.revision!==revision){
+        const contributors=await this.#control.query('$authority',{query:'contributors',arguments:{}})
+        if(!Array.isArray(contributors)||!contributors.every(id=>typeof id==='string'&&HEX32.test(id)))throw new Error('AUTHORITY_CONTRIBUTORS_INVALID')
+        this.#authorityContributors={revision,ids:new Set(contributors as string[])}
+      }
+      return this.#authorityContributors.ids.has(opId)
+    })
   }
+  #authorityContributors:{readonly revision:string;readonly ids:ReadonlySet<string>}|null=null
   readonly #cas: ContentAddressedStore
   readonly #observations = new ObservationContextTracker()
   #observationContext: VerifiedObservationContext | undefined
@@ -673,6 +681,8 @@ export class BlindHostControl {
       try { initialRoster = await extractControlAdmission(genesisKernel) } finally { genesisKernel.dispose() }
       const snap = kernel.snapshot()
       const roster = await extractControlAdmission(kernel)
+      const authority = authorityPolicyOf(this.genesis) === undefined ? null
+        : await kernel.query('$authority', {query:'view',arguments:{}})
       let finalizedTopics: Readonly<Record<string, JsonValue>> | null = null
       if (options.includeFinalized !== false && admission.closedThroughMs !== null) {
         const finalKernel = this.#newKernel()
@@ -728,6 +738,7 @@ export class BlindHostControl {
         executionState: kernel.executionState,
         admissionSchedule,
         topics: snap.topics,
+        authority,
         outcomes: kernel.materializedOutcomes,
         pendingDependencies: [...kernel.pendingDependencies, ...[...this.#observations.missing].map(hash => 'cas/'+hash)],
         verifiedFactEvidence: [

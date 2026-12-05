@@ -1,4 +1,4 @@
-import { observationVerificationBudget } from '@chronolog/materializer'
+import { observationVerificationBudget, UnsupportedReducerRuntimeError } from '@chronolog/materializer'
 /**
  * The kernel set of one replica and the history-admission (control) pass that feeds it:
  * - `main`: folds every admitted op this replica holds (its local state);
@@ -15,7 +15,7 @@ import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
 import { verifiedKeyExposures, type KeyExposure, ObservationContextTracker, observationEvidenceRefs, type VerifiedObservationContext, createPublicEvaluationStore, TopicKernel, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
 import { decodeLogGenesis, isControlTopic, PRIVATE_REDUCERS_PREFIX, type JsonValue } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { admissionOpRef, finalizedInputs, materializeControl, loadedNativeOperationIds } from './control-plane.js'
+import { admissionOpRef, finalizedInputs, materializeControl } from './control-plane.js'
 import type { FactStore } from './fact-store.js'
 import type { KeyGroups } from './key-groups.js'
 import type { AdmissionRosterView, SessionAdmission } from './admission.js'
@@ -160,7 +160,7 @@ export class ReplicaKernels {
     const genesis = decodeLogGenesis(this.#o.genesisBytes)
     const context = await this.#observations.update(refs, { cas: this.#o.cas,
       fuelBudget: observationVerificationBudget(genesis.limits.maxFuel), maxMemoryBytes: genesis.limits.maxMemoryBytes,
-      sandboxOptions: { ...this.#o.sandboxOptions, ...(this.#driver === undefined ? {} : { sqliteDriver: this.#driver }) } })
+      sandboxOptions: refs.length === 0 ? this.#o.sandboxOptions : await this.replaySandboxOptions() })
     const exposures = verifiedKeyExposures(facts.evidenceList(), logId)
     if (JSON.stringify(exposures) === JSON.stringify(this.#keyExposures) && JSON.stringify(context.refs) === JSON.stringify(this.#observationContext?.refs ?? [])) return
     // Evidence is not an arrival event applied to old state. It is an explicit new replay input.
@@ -286,6 +286,36 @@ export class ReplicaKernels {
     return this.#driver
   }
 
+  /**
+   * Retry a replay once after provisioning a builtin this SDK actually supplies.
+   * A received batch can install a program and invoke it before configuration discovery
+   * sees the new binding. Availability is a host concern; the original facts replay
+   * unchanged on a fresh owner, never as rejected commands or with a substitute pin.
+   */
+  async withSupportedRuntime<T>(work: () => Promise<T>, rebuild: () => Promise<void>): Promise<T> {
+    try {
+      return await work()
+    } catch (error) {
+      if (!(error instanceof UnsupportedReducerRuntimeError) ||
+          error.required.js !== error.supported.js ||
+          Object.keys(error.required.builtins ?? {}).length !== 1 ||
+          error.supported.builtins?.['chronolog:sqlite'] !== undefined) throw error
+      const required = error.required.builtins?.['chronolog:sqlite']
+      const { SQLITE_CAS_BUILTIN_ID } = await import('chronolog-db')
+      if (required !== SQLITE_CAS_BUILTIN_ID ||
+          (this.#driver !== undefined && this.#driver.builtinId !== required)) throw error
+      await this.loadSqlite()
+      await rebuild()
+      // Deliberately outside the catch: a second failure remains unavailable.
+      return work()
+    }
+  }
+
+  /** Prepare the shared lazy runtime for an explicitly requested foreign replay. */
+  async replaySandboxOptions(): Promise<QuickJsSandboxOptions> {
+    return { ...this.#o.sandboxOptions, sqliteDriver: await this.loadSqlite() }
+  }
+
   /** Load the driver when the reducers (default: the main kernel's) need it; true when the main kernel must be rebuilt. */
   async ensureSqlite(reducersOverride?: JsonValue | null, mountsOverride?: JsonValue | null): Promise<boolean> {
     if (this.#driver !== undefined) return !this.#mainHasSqlite
@@ -331,6 +361,23 @@ export class ReplicaKernels {
     return !this.#mainHasSqlite && await this.ensureSqlite(reducers, mounts) && this.#driver !== undefined
   }
 
+  /** Recreate private control evaluators when their declared program closure first requires SQLite. */
+  async #prepareControlRuntime(d: ControlPassDeps): Promise<boolean> {
+    if (this.#control === null || this.#control.sandbox.sqliteBuiltinId !== null) return false
+    await this.ensureSqlite(this.#control.topic('$reducers'), this.#control.topic('$mounts'))
+    if (this.#driver === undefined) return false
+    // The old public outcomes used a different builtin set. Replaying all held facts under
+    // the prepared runtime gives control and application kernels the same execution meaning.
+    d.facts.unpackAll()
+    this.resetControl()
+    if (this.#admittedControl !== null) {
+      this.#retire(this.#admittedControl)
+      this.#admittedControl = null
+    }
+    d.onControlReset?.()
+    return true
+  }
+
   /**
    * The history-admission pass: fold public ops on the control kernel(s), open lockboxes, decrypt
    * envelopes, decide admission, refresh the roster and rewrap pending own ops. Returns the kernel
@@ -342,6 +389,23 @@ export class ReplicaKernels {
     readonly all: ReadonlyMap<string, KernelOperationInput>
     readonly rewrapped: boolean
   }> {
+    return this.withSupportedRuntime(() => this.#admitHistory(d), async () => {
+      d.facts.unpackAll()
+      this.resetControl()
+      for (const kernel of [this.#probe, this.#admittedControl]) if (kernel !== null) this.#retire(kernel)
+      this.#probe = null
+      this.#admittedControl = null
+      await this.rebuildMain(id => d.facts.holdsOp(id))
+      d.onControlReset?.()
+    })
+  }
+
+  async #admitHistory(d: ControlPassDeps): Promise<{
+    readonly control: TopicKernel
+    readonly all: ReadonlyMap<string, KernelOperationInput>
+    readonly rewrapped: boolean
+  }> {
+    await this.#prepareControlRuntime(d)
     const publicOps = d.facts.publicInputs()
     if (this.#control !== null) {
       // Private log full replica: the public control pass runs on the isolated blind control
@@ -352,10 +416,9 @@ export class ReplicaKernels {
       if (d.admission.pinnedFrontier !== null && this.#control.frontierOrderLength > 0 && controlOps.length > 0) {
         const pf = d.admission.pinnedFrontier
         const included = new Set(pf.includedOpIds)
-        const nativeIds = await loadedNativeOperationIds(this.#control.genesis, controlOps)
         controlOps = controlOps.filter(op => {
           const ref = admissionOpRef(op)
-          return nativeIds.has(ref.opId) || !(ref.authorTimestampMs <= pf.closedThroughMs && !included.has(ref.opId))
+          return !(ref.authorTimestampMs <= pf.closedThroughMs && !included.has(ref.opId))
         })
       }
       const meanwhile = d.whileMaterializing ?? (<T>(work: () => Promise<T>): Promise<T> => work())
@@ -383,6 +446,9 @@ export class ReplicaKernels {
           await meanwhile(() => fresh.materialize(controlOps))
         }
       }
+      // A reducer installation in this pass can introduce SQLite. This restart happens
+      // at most once: the replacement control kernel keeps the one loaded driver.
+      if (await this.#prepareControlRuntime(d)) return this.#admitHistory(d)
       await d.keyGroups.unsealAvailable(this.#control)
       for (let hop = 0; hop < 8 && d.keyGroups.missingTreeCount > 0 && d.hasMirrors; hop++) {
         if (await d.pullMissing() === 0) break
@@ -416,12 +482,16 @@ export class ReplicaKernels {
       await d.roster.refresh(pass.control)
       return { control: pass.control, all, rewrapped: await d.keyGroups.rewrapPendingLocalOps(pass.control) }
     }
-    // Public log or blind host: only public ops exist in the main kernel. With admission evidence
-    // or a pinned frontier, a persistent probe kernel judges history so the main kernel never
-    // transiently exposes excluded operations (it folds only the admitted ops).
+    // Public log or blind host: admission itself can import SQLite. Prepare the same
+    // declared runtime before either the main evaluator or a history probe executes.
+    if (await this.ensureSqlite()) {
+      d.facts.unpackAll()
+      await this.rebuildMain(id => d.facts.holdsOp(id))
+    }
+    // With evidence or a pinned frontier, a persistent probe judges history so the
+    // main kernel never transiently exposes excluded operations.
     const all = d.facts.kernelInputs(this.#o.blindHostMode)
     if (d.facts.evidenceCount > 0 || d.admission.pinnedFrontier !== null) {
-      await this.ensureSqlite()
       if (this.#probe !== null && this.#driver !== undefined && !this.#probeHasSqlite) {
         this.#dispose(this.#probe)
         this.#probe = null
@@ -445,7 +515,6 @@ export class ReplicaKernels {
     }
     d.admission.decision = await evaluateAdmission({
       logId: d.logId,
-      unfilteredOpIds: await loadedNativeOperationIds(this.#main.genesis, publicOps),
       ops: [...all.values()].map(admissionOpRef),
       evidence: [],
       pinnedFrontier: null,

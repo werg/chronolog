@@ -7,7 +7,7 @@ import {
 } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { branchStateHash } from './branch-bootstrap.js'
-import { commitExecutionPartition, readExecutionPartitionSync, type OpExecutionEntry } from './execution-state.js'
+import { commitExecutionPartition, executionHandle, readExecutionPartitionSync, type OpExecutionEntry } from './execution-state.js'
 import { TopicKernel, type KernelOperationInput, type TopicKernelOptions } from './kernel.js'
 
 const GROUP = 'b'.repeat(64)
@@ -105,6 +105,7 @@ describe('committed partitioned execution state', () => {
         outcome: 'accepted', code: null,
         stamp: { generation: 0, opId: id(n), author, authorTimestampMs: String(n) },
         topics: ['notes'], logId: bytesToHex(genesisLogId(f.genesis)), operationId: `seed-${n}`,
+        requestKey: executionHandle(bytesToHex(genesisLogId(f.genesis)), 'public', author, `seed-${n}`),
       },
     }
     const executionState = await commitExecutionPartition(f.cas, {}, 'public', { ops })

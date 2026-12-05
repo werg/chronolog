@@ -127,7 +127,7 @@ describe('Chronolog v2 ergonomics & platform upgrades', () => {
       const badWrite = await sSpam.submit({
         visibility: 'public',
         operationId: 'spam-1',
-        updates: [{ topic: 'db', input: { action: 'exec', statements: ['CREATE TABLE bad (x INT)'] } }],
+        updates: [{ topic: 'db', input: { command: 'exec', arguments: { statements: ['CREATE TABLE bad (x INT)'] } } }],
       })
       expect((await badWrite.materialized()).outcome).toBe('rejected')
       expect((await badWrite.materialized()).rejectionCode).toBe('writer_required')
@@ -161,6 +161,7 @@ describe('Chronolog v2 ergonomics & platform upgrades', () => {
         commands: {
           add: {
             description: 'Add a todo',
+            input: { type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' } }, required: ['id', 'title'] },
             run(db, input) {
               db.exec('INSERT INTO todos(id, title, owner) VALUES (?, ?, actor())', [input.id, input.title], { mode: 'user' });
             },

@@ -13,7 +13,17 @@ import {decodeOperationCore,decodeSignedOperation} from '@chronolog/protocol'
 
 const sessions:ApplicationSession[]=[]
 afterEach(async()=>{vi.restoreAllMocks();for(const session of sessions.splice(0).reverse())await session.close()})
-const KV=`export default {reduce(state,tx){return {ok:true,state:{...state,[tx.payload.key]:tx.payload.value}}},query(state){return state??{}}}`
+const KV=`
+import { defineReducer } from 'chronolog/reducer';
+const program = defineReducer({
+  initialState: {},
+  commands: { set: {
+    input: { type: 'object', properties: { key: { type: 'string' }, value: true }, required: ['key', 'value'] },
+    run(state, input) { return { state: { ...state, [input.key]: input.value } }; },
+  } },
+});
+export default { ...program, query(state) { return state ?? {}; } };
+`;
 async function fixture(privateLog=false,paranoid=false,sql=false,native=false){
   const [a,b]=await Promise.all([openApplicationDevice({store:new MemoryBytesStore(),create:true}),openApplicationDevice({store:new MemoryBytesStore(),create:true})])
   const gen=await createLogGenesis({creator:{publicKey:a.identity.publicKey,wrapKey:a.wrapKey.publicKey,reader:true,writer:true,administrator:true},
@@ -150,7 +160,7 @@ describe('provisional snapshot presentation',()=>{
     await(await f.source.command('db:migrate',{statements:['CREATE TABLE items (id TEXT PRIMARY KEY, qty INTEGER)']},{authorTimestampMs:2100n})).materialized()
     await(await f.source.command('db:exec',{sql:"INSERT INTO items VALUES ('source',7)"},{authorTimestampMs:2200n})).materialized()
     await f.target.importMaterializedSnapshot((await f.source.exportMaterializedSnapshot())!)
-    const sql={sql:'SELECT id,qty FROM items ORDER BY id'}
+    const sql={query:'sql',arguments:{sql:'SELECT id,qty FROM items ORDER BY id'}}
     const held=await f.target.readView({provisional:true})
     try{
       expect(await held.query('db',sql)).toMatchObject({rows:[['source',7]]})

@@ -25,6 +25,7 @@ export const HASH_DOMAINS = Object.freeze({
   outboxMessage: 'chronolog/outbox/message/v1',
   outboxRecipient: 'chronolog/outbox/recipient/v1',
   authorityCommand: 'chronolog/authority/command/v1',
+  interpretation: 'chronolog/interpretation/v1',
 } as const)
 
 export type HashDomainKey = keyof typeof HASH_DOMAINS

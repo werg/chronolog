@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST, decodeOperationCore, encodeOperationCore, generateSigningKeyPair, operationIdDigest, signOperationCore, verifySignedOperation, type SigningKeyPair, type LogGenesis, type OperationCore, type SignedOperation, type TopicUpdate } from '@chronolog/protocol'
+import { DEFAULT_RUNTIME_MANIFEST, applicationEffectId, commandRequestKey, operationRequestIdentity, operationRequestIntent, decodeOperationCore, encodeOperationCore, generateSigningKeyPair, operationIdDigest, signOperationCore, verifySignedOperation, type SigningKeyPair, type LogGenesis, type OperationCore, type SignedOperation, type TopicUpdate } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { TopicKernel } from './kernel.js'
 import { putReplayHistory, readReplayHistory, resolveHistoryInclusion } from './history.js'
@@ -18,7 +18,7 @@ async function fixture(privateLog = false) {
     reduce(state, tx, ctx) {
       if (!ctx.can('writer')) return {ok:false,code:'writer_required'};
       if (tx.payload.fail) return {ok:false,code:'deliberate_failure'};
-      return {ok:true,state:{values:[...state.values,tx.payload.value]},events:[{topic:'added',payload:{source:tx.importedFrom||null,actor:tx.author,time:tx.authorTimestampMs}}]};
+      return {ok:true,state:{values:[...state.values,tx.payload.value]},events:[{topic:'added',slot:'entry',payload:{source:tx.importedFrom||null,actor:tx.author,time:tx.authorTimestampMs,request:tx.request,requestKey:tx.requestKey,intent:tx.intent,effectId:ctx.effectId('entry')}}]};
     }
   };`), [], 'public')
   const [owner, other, writer] = await Promise.all([generateSigningKeyPair(), generateSigningKeyPair(), generateSigningKeyPair()])
@@ -83,6 +83,40 @@ describe('atomic history inclusion', () => {
     expect(h.kernel.outcomes[1]!.events[0]!.payload).toMatchObject({ actor: bytesToHex(h.writer.publicKeyBytes), time: 20, source: { opId: bytesToHex(b.opId), author: bytesToHex(h.owner.publicKeyBytes), authorTimestampMs: 1, logId: SOURCE_ID } })
     expect(decodeOperationCore(inclusion.signed.coreBytes).historyInclusion).toEqual({ historyRef: ref })
     expect(await verifySignedOperation(inclusion.signed)).toMatchObject({ opId: inclusion.opId })
+  })
+
+  it('preserves the authored request through nested mapping and nonce retries without duplicating imported effects', async () => {
+    const h = await fixture()
+    const source = await h.change('source', 1n, 'A')
+    const nested = await h.signed({ id: 'nested', time: 2n, historyRef: await h.history([source]) })
+    const inclusion = await h.include('deliver', 10n, await h.history([nested]), { key: h.writer })
+    const request = operationRequestIdentity(inclusion.core)
+    const expectedEffect = applicationEffectId(request, 'import/' + commandRequestKey(operationRequestIdentity(source.core)) + '/entry')
+    const original = await h.kernel.materialize([inclusion])
+    expect(original.outcomes[0]?.outcome).toBe('accepted')
+    expect(original.outcomes[0]?.events[0]).toMatchObject({
+      id: expectedEffect,
+      payload: { request, requestKey: commandRequestKey(request), intent: operationRequestIntent(inclusion.core),
+        effectId: expectedEffect, source: { opId: bytesToHex(source.opId) } },
+    })
+    const retryCore: OperationCore = { ...inclusion.core, nonce: new Uint8Array(16).fill(7) }
+    const retrySigned = await signOperationCore(retryCore, h.writer.privateKey)
+    const retry = { core: retryCore, signed: retrySigned, opId: operationIdDigest(retrySigned.coreBytes) }
+    expect(bytesToHex(retry.opId)).not.toBe(bytesToHex(inclusion.opId))
+    const retried = await h.kernel.materialize([retry, inclusion])
+    expect(values(h.kernel)).toEqual(['A'])
+    expect(retried.outcomes.map(outcome => outcome.outcome)).toEqual(['accepted', 'accepted'])
+    expect(retried.outcomes.filter(outcome => outcome.retryOf !== undefined)).toHaveLength(1)
+    expect(retried.outcomes.flatMap(outcome => outcome.events).map(event => event.id)).toEqual([expectedEffect])
+    expect(h.kernel.sourceConsumed(bytesToHex(source.opId))).toBe(true)
+    expect(h.kernel.sourceConsumed(bytesToHex(nested.opId))).toBe(true)
+
+    const changedCore: OperationCore = { ...inclusion.core, authorTimestampMs: 20n }
+    const changedSigned = await signOperationCore(changedCore, h.writer.privateKey)
+    const changed = { core: changedCore, signed: changedSigned, opId: operationIdDigest(changedSigned.coreBytes) }
+    const conflicting = await h.kernel.materialize([changed, retry, inclusion])
+    expect(conflicting.outcomes.at(-1)).toMatchObject({ outcome: 'rejected', rejectionCode: 'operation_conflict', events: [] })
+    expect(values(h.kernel)).toEqual(['A'])
   })
 
   it('links typed public attachments into the history CAS graph', async () => {

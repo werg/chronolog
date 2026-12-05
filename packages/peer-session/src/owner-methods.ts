@@ -28,6 +28,7 @@ export const OWNER_FORWARDED_METHODS = {
   'authority.join': { capability: 'admission', raw: true },
   'authority.endorse': { capability: 'admission', raw: true },
   'authority.query': { capability: 'queries' },
+  'authority.view': { capability: 'queries' },
   'authority.export': { capability: 'replication' },
   'authority.prepare': { capability: 'replication' },
   'authority.readNodes': { capability: 'replication' },

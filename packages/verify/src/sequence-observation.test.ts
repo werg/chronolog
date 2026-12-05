@@ -19,7 +19,7 @@ async function setup(external=false) {
   const authentication = external ? {...await get('external'),signatures:normalizeSequenceSignatures(JSON.parse(await readFile(new URL('external.signatures.json',fixture),'utf8')))} : await get('authenticate'), projection = await get('authorization')
   const statement = JSON.parse(new TextDecoder().decode(projection.journal)) as SequenceProjection
   const profile = statement.program.profile
-  if (profile.kind === 'authority') throw new Error('Current observation fixtures require a qualified closed profile')
+  expect(['records', 'signed-updates']).toContain(profile.kind)
   const refs = await putSequenceProof(cas, { projection, authentication: [authentication] })
   const certificate: ProofObservationCertificate = {
     format: 'chronolog-observation/v1', source: statement.source,

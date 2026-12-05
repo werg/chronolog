@@ -3,6 +3,7 @@
 ## Start here
 
 - [Getting started](GETTING_STARTED.md): install the runtime, run a counter reducer, then the offline seat-reservation demo with two peers, a restart and the admission trace.
+- [Pinned interpretation and complete revisions](INTERPRETATION.md): executable composition, named commands, stable effects and protocol acceptance.
 - [Chronolog architecture](ARCHITECTURE.md): the full reference behind the main README, with usage examples and the package map.
 - [A programmable CRDT from a set of signed operations](https://werg.github.io/chronolog/article.html): a worked SQL example, its ordering guarantees and its replay costs.
 

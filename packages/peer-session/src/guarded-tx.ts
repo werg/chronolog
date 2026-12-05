@@ -150,7 +150,7 @@ export function createGuardedTx(session: ApplicationSession, options: GuardedTxO
       const colsSql = opts.columns !== undefined && opts.columns.length > 0
         ? opts.columns.map(quoteIdent).join(', ')
         : '*'
-      const raw = await session.query(topic, { sql: `SELECT ${colsSql} FROM ${quoteIdent(table)} WHERE ${clause}`, params })
+      const raw = await session.query(topic, { query: 'sql', arguments: { sql: `SELECT ${colsSql} FROM ${quoteIdent(table)} WHERE ${clause}`, params } })
       const val = raw.value as { readonly columns?: readonly string[]; readonly rows?: readonly (readonly JsonValue[])[] } | null
       const columns: readonly string[] = Array.isArray(val?.columns) ? (val.columns as readonly string[]) : []
       const rows: readonly (readonly JsonValue[])[] = Array.isArray(val?.rows) ? (val.rows as readonly (readonly JsonValue[])[]) : []
@@ -192,7 +192,7 @@ export function createGuardedTx(session: ApplicationSession, options: GuardedTxO
     async readSql(sql, params = [], opts = {}) {
       const topic = opts.topic ?? defaultSqlTopic
       const mode = opts.mode ?? 'rows'
-      const raw = await session.query(topic, { sql, params: [...params] })
+      const raw = await session.query(topic, { query: 'sql', arguments: { sql, params: [...params] } })
       const val = raw.value as { readonly columns?: readonly string[]; readonly rows?: readonly (readonly JsonValue[])[] } | null
       const columns = Array.isArray(val?.columns) ? val.columns : []
       const rows = Array.isArray(val?.rows) ? val.rows : []
@@ -286,19 +286,23 @@ export function createGuardedTx(session: ApplicationSession, options: GuardedTxO
         if (update.input === null || typeof update.input !== 'object' || Array.isArray(update.input)) {
           return update
         }
-        const obj = update.input as Readonly<Record<string, JsonValue>>
+        const envelope = update.input as Readonly<Record<string, JsonValue>>
+        if (typeof envelope.command !== 'string' || envelope.arguments === null || typeof envelope.arguments !== 'object' || Array.isArray(envelope.arguments)) {
+          throw new Error('GUARDED_SQL_NAMED_COMMAND_REQUIRED')
+        }
+        const obj = envelope.arguments as Readonly<Record<string, JsonValue>>
         const existingPre: readonly JsonValue[] = Array.isArray(obj.preconditions) ? (obj.preconditions as readonly JsonValue[]) : []
         const existingPost: readonly JsonValue[] = Array.isArray(obj.postconditions) ? (obj.postconditions as readonly JsonValue[]) : []
         const nextPre: JsonValue[] = [...(pre ?? []) as unknown as JsonValue[], ...existingPre]
         const nextPost: JsonValue[] = [...existingPost, ...(post ?? []) as unknown as JsonValue[]]
         return {
           topic: update.topic,
-          input: {
+          input: { ...envelope, arguments: {
             ...obj,
             ...(nextPre.length > 0 ? { preconditions: nextPre } : {}),
             ...(nextPost.length > 0 ? { postconditions: nextPost } : {}),
             ...(onFailed === 'record_conflict' && obj.onPreconditionFailed === undefined ? { onPreconditionFailed: 'record_conflict' } : {}),
-          },
+          } },
         }
       })
       let assumptions = tx.assumptions({ onFailed })

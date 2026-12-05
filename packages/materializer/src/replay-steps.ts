@@ -1,3 +1,4 @@
+import { sandboxOptionsOf } from './sandbox-options.js'
 import { bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import { decodeRecord, encodeRecord } from '@chronolog/authority'
 import { compareOperationOrder, decodeLogGenesis, isSigningPublicKeyHex, type ComputationResult } from '@chronolog/protocol'
@@ -184,7 +185,7 @@ async function step(
   chunk: readonly ReplayHistoryEntry[], sandboxOptions?: QuickJsSandboxOptions,
 ): Promise<KernelMaterializedCache> {
   const genesis = decodeLogGenesis(genesisBytes)
-  return TopicKernel.evaluateTransition({ genesis, cas, blindHostMode: scope === 'control', ...sandboxOptions }, pre, chunk)
+  return TopicKernel.evaluateTransition({ ...sandboxOptionsOf(sandboxOptions), genesis, cas, blindHostMode: scope === 'control' }, pre, chunk)
 
 }
 

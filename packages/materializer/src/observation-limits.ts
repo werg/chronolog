@@ -10,7 +10,9 @@ export function observationVerificationBudget(maxFuel: number): number {
 }
 
 /** One scheduled reducer work unit, independent of source lifetime history size. */
-export function assertObservationReplayStepBudget(genesis:LogGenesis, operation:KernelOperationInput, fuelBudget:number, maxMemoryBytes:number):void {
+export function assertObservationReplayStepBudget(genesis:LogGenesis, operation:KernelOperationInput, fuelBudget:number, maxMemoryBytes:number):number {
   const calls=32+2*operation.core.updates.length
-  if(genesis.limits.maxMemoryBytes>maxMemoryBytes || genesis.limits.maxFuel*calls>fuelBudget)throw new Error('OBSERVATION_KERNEL_BUDGET_EXCEEDED')
+  const fuel=genesis.limits.maxFuel*calls
+  if(genesis.limits.maxMemoryBytes>maxMemoryBytes || fuel>fuelBudget)throw new Error('OBSERVATION_KERNEL_BUDGET_EXCEEDED')
+  return fuel
 }

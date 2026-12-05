@@ -27,7 +27,7 @@ it('requests verified reads and refuses a facade that returns speculative presen
   expect(delivered).not.toHaveBeenCalled()
 })
 
-it('rederives effective event sets, retracts late-rejected proposals, exports independent facts and resumes acknowledged IDs', async () => {
+it('rederives effective event sets under stable request identity, exports independent facts and resumes acknowledged IDs', async () => {
   const f = await sessionFixture({ count: 2 }), session = await f.open(0), peer = await f.open(1)
   closes.push(() => session.close(), () => peer.close())
   const durable = checkpoint(), abort = new AbortController(), active = new Map<string, unknown>()
@@ -58,11 +58,12 @@ it('rederives effective event sets, retracts late-rejected proposals, exports in
   const late = await session.command('say', 'late accepted', { operationId: 'same-handle', authorTimestampMs: 10n })
   await late.materialized()
   await expect.poll(() => active.size).toBe(1)
+  const effectId = [...active.keys()][0]!
 
   await peer.mergeFacts(await session.exportFacts())
   await peer.retain(late.id, { author: f.identities[0]!.publicKey, envelopeDigest: 'aa'.repeat(32) })
   await session.mergeFacts(await peer.exportFacts())
-  await expect.poll(() => deliveries.some(delivery => delivery.id.startsWith(late.id) && delivery.retained === 1)).toBe(true)
+  await expect.poll(() => deliveries.some(delivery => delivery.id === effectId && delivery.retained === 1)).toBe(true)
 
   // Author an earlier conflicting operation with the same operationId handle (t=5 < t=10)
   const logIdBytes = hexToBytes(f.logId)
@@ -76,7 +77,7 @@ it('rederives effective event sets, retracts late-rejected proposals, exports in
     nonce: crypto.getRandomValues(new Uint8Array(16)),
     visibility: 'encrypted',
     encryptionContext: { group: 'default', epoch: 0 },
-    updates: [{ topic: 'messages', input: 'earlier canonical winner' }],
+    updates: [{ topic: 'messages', input: { command: 'say', arguments: 'earlier canonical winner' } }],
   }
   const earlierSigned = await signOperationCore(earlierCore, f.identities[0]!.privateKey)
   const earlierBytes = encodeSignedOperation(earlierSigned)
@@ -94,7 +95,9 @@ it('rederives effective event sets, retracts late-rejected proposals, exports in
   await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [envBytes], casNodes: [], retentions: [], evidence: [] })
 
   await expect.poll(() => [...active.values()]).toEqual(['earlier canonical winner'])
-  expect(deliveries.some(delivery => delivery.change === 'retract' && delivery.id.startsWith(late.id) && delivery.outcome === 'rejected')).toBe(true)
+  expect([...active.keys()]).toEqual([effectId])
+  expect(deliveries.filter(delivery => delivery.id === effectId).every(delivery => delivery.change === 'upsert')).toBe(true)
+  expect((await late.inspect()).materialized?.outcome).toBe('rejected')
 
   abort.abort(new Error('stop exporter'))
   await expect(running).rejects.toThrow('stop exporter')

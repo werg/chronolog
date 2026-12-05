@@ -15,7 +15,7 @@ const definition = defineApplication({
     add: defineCommand({
       description: 'Add',
       input: { type: 'object', properties: { i: { type: 'integer' } }, required: ['i'], additionalProperties: false },
-      prepare: input => [{ topic: 'items', input }],
+      topic: 'items', command: 'add',
     }),
   },
   queries: {},

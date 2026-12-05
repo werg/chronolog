@@ -104,9 +104,9 @@ describe('Universal operation assumptions & ergonomic SQL row guards', () => {
       expect(await sBob.opOutcome(bobNote.id)).toBe('rejected')
       expect(await sBob.opOutcome(bobFallback.id)).toBe('accepted')
 
-      const rows = (await sAlice.query('db', { sql: 'SELECT slot, owner FROM bookings ORDER BY slot' })).value as { rows: unknown[][] }
+      const rows = (await sAlice.query('db', { query: "sql", arguments: { sql: 'SELECT slot, owner FROM bookings ORDER BY slot' } })).value as { rows: unknown[][] }
       expect(rows.rows).toEqual([['14:00', 'alice'], ['14:30', 'bob']])
-      const notes = (await sAlice.query('db', { sql: 'SELECT id FROM notes' })).value as { rows: unknown[][] }
+      const notes = (await sAlice.query('db', { query: "sql", arguments: { sql: 'SELECT id FROM notes' } })).value as { rows: unknown[][] }
       expect(notes.rows).toEqual([])
     } finally {
       await sAlice.close()
@@ -159,7 +159,7 @@ describe('Universal operation assumptions & ergonomic SQL row guards', () => {
       expect((await ins.materialized()).outcome).toBe('accepted')
 
       // Trigger stamped _last_op_id automatically!
-      const rowRes = (await s.query('db', { sql: 'SELECT id, total, _last_op_id FROM invoices WHERE id = ?', params: ['inv-1'], format: 'objects' })).value as {
+      const rowRes = (await s.query('db', { query: "sql", arguments: { sql: 'SELECT id, total, _last_op_id FROM invoices WHERE id = ?', params: ['inv-1'], format: 'objects' } })).value as {
         rows: Array<{ id: string; total: number; _last_op_id: string }>
       }
       expect(rowRes.rows[0]?._last_op_id).toBe(ins.id)
@@ -177,7 +177,7 @@ describe('Universal operation assumptions & ergonomic SQL row guards', () => {
       expect((await upd1.materialized()).outcome).toBe('accepted')
 
       // Stale topic_revision with onAssumptionFailed: 'record_conflict' records into _chronolog_conflicts
-      // while still marking opOutcome as 'rejected' so downstream afterOps do not treat it as applied!
+      // as an accepted alternative; consumers inspect conflictRecorded to distinguish application.
       const staleApprove = await s.command('db:exec', {
         sql: 'UPDATE invoices SET status = ? WHERE id = ?',
         params: ['approved', 'inv-1'],
@@ -190,15 +190,16 @@ describe('Universal operation assumptions & ergonomic SQL row guards', () => {
         },
       })
       const mat = await staleApprove.materialized()
-      expect(mat.outcome).toBe('rejected')
-      expect(mat.rejectionCode).toBe('assumption:topic_modified')
-      expect(await s.opOutcome(staleApprove.id)).toBe('rejected')
+      expect(mat.outcome).toBe('accepted')
+      expect(mat.rejectionCode).toBeNull()
+      expect(mat.conflictRecorded).toBe(true)
+      expect(await s.opOutcome(staleApprove.id)).toBe('accepted')
 
       // Verify invoice stayed 'draft' AND conflict was recorded in _chronolog_conflicts!
-      const invAfter = (await s.query('db', { sql: 'SELECT total, status FROM invoices WHERE id = ?', params: ['inv-1'] })).value as { rows: unknown[][] }
+      const invAfter = (await s.query('db', { query: "sql", arguments: { sql: 'SELECT total, status FROM invoices WHERE id = ?', params: ['inv-1'] } })).value as { rows: unknown[][] }
       expect(invAfter.rows).toEqual([[7500, 'draft']])
 
-      const conflicts = (await s.query('db', { kind: 'conflicts' })).value as { conflicts: Array<{ opId: string; code: string; resolved: boolean }> }
+      const conflicts = (await s.query('db', { query: 'conflicts', arguments: {  } })).value as { conflicts: Array<{ opId: string; code: string; resolved: boolean }> }
       expect(conflicts.conflicts).toHaveLength(1)
       expect(conflicts.conflicts[0]?.opId).toBe(staleApprove.id)
       expect(conflicts.conflicts[0]?.code).toBe('assumption:topic_modified')
@@ -207,7 +208,7 @@ describe('Universal operation assumptions & ergonomic SQL row guards', () => {
       // Resolve conflict cleanly
       const res = await s.command('db:resolveConflict', { opId: staleApprove.id, resolution: 'reapplied-at-7500' })
       expect((await res.materialized()).outcome).toBe('accepted')
-      const remaining = (await s.query('db', { kind: 'conflicts', unresolvedOnly: true })).value as { conflicts: unknown[] }
+      const remaining = (await s.query('db', { query: 'conflicts', arguments: { unresolvedOnly: true } })).value as { conflicts: unknown[] }
       expect(remaining.conflicts).toHaveLength(0)
 
       // Test query_match universal assumption
@@ -220,7 +221,7 @@ describe('Universal operation assumptions & ergonomic SQL row guards', () => {
             {
               kind: 'query_match',
               topic: 'db',
-              query: { sql: 'SELECT total FROM invoices WHERE id = ?', params: ['inv-1'] },
+              query: { query: "sql", arguments: { sql: 'SELECT total FROM invoices WHERE id = ?', params: ['inv-1'] } },
               expect: { columns: ['total'], rows: [[7500]] },
             },
           ],

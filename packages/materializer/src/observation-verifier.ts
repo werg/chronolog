@@ -4,7 +4,7 @@ import { normalizeObservationDisclosure, observationDisclosureId, readDisclosure
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import { readObservationCertificate, observationProjectionDomain, type ObservationProjection, type ObservationCertificate } from './observations.js'
-import { MissingDependencyError, SIGNATURE_VERIFY_FUEL, type QuickJsSandboxOptions } from './quickjs-sandbox.js'
+import { MissingDependencyError, type QuickJsSandboxOptions } from './quickjs-sandbox.js'
 
 /** Bounded public evidence verifier; identical in public logs and private-log blind hosts. */
 interface PublicObservationOptions {
@@ -13,7 +13,6 @@ interface PublicObservationOptions {
   readonly fuelBudget: number
   readonly maxMemoryBytes: number
   readonly sandboxOptions?: QuickJsSandboxOptions
-  readonly authorityWorkUnits?:number
   readonly replayWorkUnits?:number
   /** Deterministic total-work budget for an inline reducer verification request. */
   readonly inline?:boolean
@@ -30,10 +29,7 @@ interface VerificationGraph {
 const verifiedVerdicts = new WeakSet<object>()
 interface CachedVerdict {value:JsonValue;height:number;nodes:number;bytes:number}
 const completedVerdicts=new WeakMap<ContentAddressedStore,Map<string,CachedVerdict>>()
-// Native authority has no observation dependencies or configurable reducer VM.
-// A completed immutable verdict is reusable for this exact CAS certificate even
-// when its larger temporary fold state has left the bounded prefix cache.
-const authorityVerdicts=new WeakMap<ContentAddressedStore,Map<string,{value:JsonValue;bytes:number}>>()
+// A completed immutable verdict is reusable for its exact certificate, dependencies and bounded profile.
 /** Only immutable outputs produced by this verifier may become replay inputs without rechecking. */
 export function isVerifiedObservationVerdict(value: unknown): value is JsonValue {
   return value !== null && typeof value === 'object' && verifiedVerdicts.has(value)
@@ -43,7 +39,7 @@ export function isVerifiedObservationVerdict(value: unknown): value is JsonValue
 export function verifiedObservationCoverage(value:JsonValue):readonly string[]{
   if(!isVerifiedObservationVerdict(value))throw new Error('OBSERVATION_VERIFIED_VERDICT_REQUIRED')
   const v=value as unknown as {certificate:ObservationCertificate;coverage?:readonly string[]}
-  if('authority' in v.certificate || 'replay' in v.certificate){if(!v.coverage)throw new Error('OBSERVATION_VERIFIED_COVERAGE_REQUIRED');return v.coverage}
+  if('replay' in v.certificate || 'outbox' in v.certificate){if(!v.coverage)throw new Error('OBSERVATION_VERIFIED_COVERAGE_REQUIRED');return v.coverage}
   return v.certificate.coverage
 }
 function sealVerdict(value: JsonValue): JsonValue {
@@ -117,42 +113,24 @@ async function verifyBody(options: PublicObservationOptions, graph: Verification
   const certificate = await readObservationCertificate(cas, options.ref)
   const origin = certificate.source + ':' + observationProjectionDomain(certificate.projection)
   if (graph.origins.has(origin)) throw new Error('OBSERVATION_AUTHORITY_CYCLE')
-  if(options.inline && ('authority' in certificate || 'replay' in certificate)){
+  if(options.inline && 'replay' in certificate){
     const {readOperationSequenceRoot,readOperationSequenceGenesis}=await import('./operation-sequence.js')
-    const descriptor='authority' in certificate?certificate.authority:certificate.replay
+    const descriptor=certificate.replay
     const root=await readOperationSequenceRoot(cas,descriptor.historyRef,graph.fuel)
     if('replay' in certificate){
       const genesis=await readOperationSequenceGenesis(cas,root,graph.fuel)
-      // Contributor eligibility may inspect each author at each canonical prefix.
+      // Reserve the bounded common replay and nested pinned-query work for the claimed cut.
       // Inline requests reserve that worst-case work; maintained observations use
       // independently scheduled continuations instead.
       const cost=genesis.limits.maxFuel*(32+64*root.count+(root.count+1)*(root.count+1))
       if(!Number.isSafeInteger(cost) || cost>graph.fuel.remaining)throw new Error('OBSERVATION_KERNEL_BUDGET_EXCEEDED')
       graph.fuel.charge(cost)
-    }else graph.fuel.charge(root.count*(SIGNATURE_VERIFY_FUEL+hostBytesFuel(65536)))
-  }
-  if ('authority' in certificate) {
-    let cache=authorityVerdicts.get(cas)
-    if(!cache){cache=new Map();authorityVerdicts.set(cas,cache)}
-    const known=cache.get(options.ref)
-    if(known)return known.value
-    const {verifyAuthorityObservation}=await import('./observation-authority-verifier.js')
-    await verifyAuthorityObservation(certificate,{...options,fuel:graph.fuel})
-    const {verifyAuthoritySequence}=await import('./authority-sequence.js')
-    const replay=await verifyAuthoritySequence(options.cas,certificate.authority.historyRef,options.fuelBudget)
-    const value=sealVerdict({status:'observation-verified',id:options.ref,certificate:certificate as unknown as JsonValue,coverage:replay.view.coverage as string[]})
-    const bytes=replay.view.coverage.length*80+canonicalJson(certificate as unknown as JsonValue).length*2
-    if(bytes<=16*1024*1024){
-      cache.set(options.ref,{value,bytes})
-      let total=[...cache.values()].reduce((sum,item)=>sum+item.bytes,0)
-      while(total>16*1024*1024 || cache.size>32){const first=cache.keys().next().value!;total-=cache.get(first)!.bytes;cache.delete(first)}
     }
-    return value
   }
-  if ('native' in certificate) {
-    const { verifyNativeObservation } = await import('./observation-native-verifier.js')
-    const next = { ...graph, origins: new Set([...graph.origins, origin]) }
-    const verdict = await verifyNativeObservation(certificate, { ...options, fuel: graph.fuel }, ref => verifyNode({ ...options, ref }, next))
+  if ('outbox' in certificate) {
+    const { verifyOutboxObservation } = await import('./observation-outbox-verifier.js')
+    // A ciphertext witness adds no semantic origin: its ordinary query dependency owns that origin.
+    const verdict = await verifyOutboxObservation(certificate, { ...options, fuel: graph.fuel }, ref => verifyNode({ ...options, ref }, graph))
     return { ...(verdict as Record<string, JsonValue>), id: options.ref }
   }
   if ('proof' in certificate) {
@@ -163,25 +141,15 @@ async function verifyBody(options: PublicObservationOptions, graph: Verification
   const next={...graph,origins:new Set([...graph.origins,origin])}
   const dependencies:JsonValue[]=[]
   for(const ref of certificate.replay.observationRefs)dependencies.push(await verifyNode({...options,ref},next))
-  const eligibility:JsonValue[]=[],eligibleOperations=new Set<string>()
-  for(const ref of certificate.eligibilityRefs??[]){
-    const verdict=await verifyNode({...options,ref},{...graph,origins:new Set()})
-    const support=(verdict as unknown as {certificate:ObservationCertificate}).certificate
-    if(support.source!==certificate.source || (!('replay' in support) && !('authority' in support) && !('native' in support && support.result.present)))throw new Error('OBSERVATION_ELIGIBILITY_SCOPE_MISMATCH')
-    for(const id of verifiedObservationCoverage(verdict))eligibleOperations.add(id)
-    eligibility.push(verdict)
-  }
   const observationContext=VerifiedObservationContext.fromVerifiedVerdicts(certificate.replay.observationRefs,dependencies)
   const {computeSequenceProjection}=await import('./observation-sequence-verifier.js')
   const computed=await computeSequenceProjection({...options,historyRef:certificate.replay.historyRef,genesisRef:certificate.replay.genesisRef,source:certificate.source,
-    scope:certificate.replay.scope,observationContext,eligibleOperations,projection:certificate.projection,...(options.replayWorkUnits===undefined?{}:{maxWorkUnits:options.replayWorkUnits})})
+    scope:certificate.replay.scope,observationContext,projection:certificate.projection,...(options.replayWorkUnits===undefined?{}:{maxWorkUnits:options.replayWorkUnits})})
   if(computed.coverage.length!==certificate.coverage.count || canonicalJson(computed.result)!==canonicalJson(certificate.result))throw new Error('OBSERVATION_STATEMENT_MISMATCH')
-  const covered=new Set(computed.coverage)
-  if([...eligibleOperations].some(id=>!covered.has(id)))throw new Error('OBSERVATION_ELIGIBILITY_SCOPE_MISMATCH')
   for(const key of Object.keys(computed.footprint)){
     const [source,projection]=JSON.parse(key) as [string,ObservationProjection]
     if(next.origins.has(source+':'+observationProjectionDomain(projection)))throw new Error('OBSERVATION_AUTHORITY_CYCLE')
   }
-  return {status:'observation-verified',id:options.ref,certificate:certificate as unknown as JsonValue,coverage:computed.coverage,dependencies,eligibility,
+  return {status:'observation-verified',id:options.ref,certificate:certificate as unknown as JsonValue,coverage:computed.coverage,dependencies,
     knowledge:[{domain:'authority',coverage:[...computed.authorityCoverage]}],contextFootprint:computed.footprint}
 }

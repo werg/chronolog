@@ -3,7 +3,7 @@ import { bytesToHex, hexToBytes, perfCounters, utf8 } from '@chronolog/canonical
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CRYPTO_BUILTIN_ID, OperationalTimeoutError, QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
-import { commitExecutionPartition, executionView } from './execution-state.js'
+import { commitExecutionPartition, executionHandle, executionView } from './execution-state.js'
 
 const TX = { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 5, operationId: 'op' }
 
@@ -126,7 +126,7 @@ describe('QuickJsSandbox ctx', () => {
     const { sandbox, input } = await setup(CTX_PROBE)
     const receipt = (opId: string, outcome: 'accepted' | 'rejected') => ({
       outcome, code: null, stamp: { generation: 0, opId, author: TX.author, authorTimestampMs: '1' },
-      topics: ['t'], logId: 'ab'.repeat(32), operationId: opId,
+      topics: ['t'], logId: 'ab'.repeat(32), operationId: opId, requestKey: executionHandle('ab'.repeat(32), 'encrypted/default', TX.author, opId),
     })
     const execution = await commitExecutionPartition(input().cas, {}, 'default', {
       ops: {
@@ -142,7 +142,7 @@ describe('QuickJsSandbox ctx', () => {
     }))
     expect(out).toEqual({ ok: true, state: {
       frozen: true,
-      keys: ['logId', 'keyExposures', 'observe', 'topic', 'query', 'can', 'reject', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'config'],
+      keys: ['views', 'logId', 'keyExposures', 'observe', 'topic', 'query', 'can', 'reject', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'config', 'effectId'],
       logId: 'ab'.repeat(32),
       sameTopic: true,
       topic: { v: 1 }, missing: null,

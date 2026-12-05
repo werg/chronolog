@@ -4,7 +4,7 @@ import {
   diffMerkleDbRoots,
   type MerkleDbDiff,
 } from 'chronolog-db'
-import { ContentAddressedStore, MemoryBytesStore, type CasPartition } from '@chronolog/records'
+import { casRef, parseCasRef, ContentAddressedStore, MemoryBytesStore, type CasPartition } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import type { SqliteBuiltinDriver, SqliteDbHandle, SqliteExecOptions, SqliteExecResult, SqliteQueryResult } from '@chronolog/materializer'
 
@@ -107,7 +107,7 @@ export function openSqlBranch(options: {
   const openCurrentDb = (): SqliteDbHandle => {
     if (db === null) {
       db = options.driver.openDb({
-        dbRoot: currentBranchRoot,
+        dbRoot: currentBranchRoot === null ? null : parseCasRef(currentBranchRoot),
         cas: overlayCas,
         partition: options.partition,
         actor: options.actor,
@@ -127,7 +127,7 @@ export function openSqlBranch(options: {
   const commitBranch = (): string => {
     ensureOpen()
     if (db !== null) {
-      currentBranchRoot = db.commit()
+      currentBranchRoot = casRef(db.commit())
       db = null
     }
     return currentBranchRoot ?? ''
@@ -136,13 +136,13 @@ export function openSqlBranch(options: {
   const computeDiff = (): SqlBranchDiff => {
     ensureOpen()
     const branchRoot = commitBranch() || null
-    const merkle = diffMerkleDbRoots(overlayCas, options.baseRoot, branchRoot, 'any')
+    const merkle = diffMerkleDbRoots(overlayCas, options.baseRoot === null ? null : parseCasRef(options.baseRoot), branchRoot === null ? null : parseCasRef(branchRoot), 'any')
     if (merkle.totalChangedPages === 0) {
       return { baseRoot: options.baseRoot, branchRoot, merkle, tables: [] }
     }
 
     const baseDb = options.driver.openDb({
-      dbRoot: options.baseRoot,
+      dbRoot: options.baseRoot === null ? null : parseCasRef(options.baseRoot),
       cas: options.cas,
       partition: options.partition,
       actor: options.actor,
@@ -152,7 +152,7 @@ export function openSqlBranch(options: {
       onMissingCas: (hash) => { throw new Error(`SQL_BRANCH_MISSING_CAS:${hash}`) },
     })
     const branchDb = options.driver.openDb({
-      dbRoot: branchRoot,
+      dbRoot: branchRoot === null ? null : parseCasRef(branchRoot),
       cas: overlayCas,
       partition: options.partition,
       actor: options.actor,
@@ -336,7 +336,7 @@ export async function queryFederatedSql(
       if (src.tables !== undefined && src.tables.length > 0) {
         tableNames = [...src.tables]
       } else {
-        const listed = (await src.session.query(src.topic, { kind: 'tables' })).value as {
+        const listed = (await src.session.query(src.topic, { query: 'tables', arguments: {} })).value as {
           readonly tables?: readonly { readonly name: string; readonly type: string }[]
         }
         tableNames = (listed?.tables ?? []).filter(t => t.type === 'table').map(t => t.name)
@@ -344,9 +344,9 @@ export async function queryFederatedSql(
 
       for (const tbl of tableNames) {
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(tbl)) continue
-        const data = (await src.session.query(src.topic, {
+        const data = (await src.session.query(src.topic, { query: 'sql', arguments: {
           sql: `SELECT * FROM ${quoteIdent(tbl)}`,
-        })).value as SqliteQueryResult
+        } })).value as SqliteQueryResult
         if (!data || !Array.isArray(data.columns) || data.columns.length === 0) continue
         const mountedName = `${alias}__${tbl}`
         const colDefs = data.columns.map((c: string) => quoteIdent(c)).join(', ')

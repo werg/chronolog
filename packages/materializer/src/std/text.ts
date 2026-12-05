@@ -1,4 +1,5 @@
 export const STD_TEXT_SOURCE = `
+import { componentProgram } from 'chronolog/reducer';
 function hasWriter(ctx, author) {
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
   if (cfg.allowPublicWrite === true) return true;
@@ -57,7 +58,7 @@ function visibleNodes(nodes) {
  * Deterministic RGA Collaborative Text CRDT for prose, notes, and code co-editing.
  * Supports stable node-anchored edits (insert/delete) and index convenience helpers (insertAt/deleteRange).
  */
-export const collaborativeText = {
+export const collaborativeTextComponent = {
   reduce(state, tx, ctx) {
     if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
     const cur = state && typeof state === 'object' && state.nodes && typeof state.nodes === 'object'
@@ -156,7 +157,7 @@ export const collaborativeText = {
     const nodes = state && state.nodes && typeof state.nodes === 'object' ? state.nodes : {};
     const anchors = state && state.anchors && typeof state.anchors === 'object' ? state.anchors : {};
     const vis = visibleNodes(nodes);
-    const kind = input && typeof input === 'object' ? (input.query || input.kind) : 'text';
+    const kind = input && typeof input === 'object' ? input.query : 'text';
     if (kind === 'nodes') {
       return { nodes: vis.map(n => ({ id: n.id, ch: n.ch })) };
     }
@@ -198,4 +199,6 @@ export const collaborativeText = {
     };
   },
 };
+
+export const collaborativeText = componentProgram(collaborativeTextComponent);
 `.trimStart()

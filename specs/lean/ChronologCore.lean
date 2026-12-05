@@ -1,7 +1,9 @@
 /-
   Chronolog Core Unbounded Theorems (Lean 4 — verified with zero `sorry`)
 
-  Machine-checked unbounded invariants holding for ALL log sizes, epochs, keys, and partitions:
+  Machine-checked unbounded contracts over the abstract structures below; implementation
+  correspondence is tested separately against production code. These are not a proof of all
+  executable hosts or of cryptographic assumptions:
   1. Strict total order of `(authorTimestampMs, author, opId)` (`OpKey.lt`: irreflexive,
      transitive, trichotomous) -> canonical flat-op order uniqueness.
   2. Partition projection idempotence & foreign-group isolation (CRDT_CONTRACT.md §4):
@@ -271,5 +273,118 @@ theorem signed_provenance_cannot_authorize_pending {s : SnapshotState}
     have replayed := checkpointRequiresReplay checkpoint
     rw [pending] at replayed
     contradiction
+
+/-! ## 6. Interpretation, Atomic Outcomes, and Request Continuation
+
+These are contracts over abstract deterministic functions, not a proof of the TypeScript or
+Rust implementation. Differential production tests establish the implementation correspondence.
+The chronological order above is one supplied interpreter; it is not an axiom for every program.
+-/
+
+structure ComputationRevision (Cut Plan Result : Type) where
+  cut : Cut
+  plan : Plan
+  result : Result
+  deriving DecidableEq
+
+def interpret {Cut Plan Result : Type} (derive : Cut → Plan) (execute : Plan → Result)
+    (cut : Cut) : ComputationRevision Cut Plan Result :=
+  ⟨cut, derive cut, execute (derive cut)⟩
+
+structure AcceptedComputation (Revision Evidence : Type) where
+  revision : Revision
+  predecessor : Option Revision
+  position : Nat
+  evidence : List Evidence
+
+theorem evidence_enrichment_preserves_computation {Revision Evidence : Type}
+    (accepted : AcceptedComputation Revision Evidence) (more : List Evidence) :
+    ({ accepted with evidence := accepted.evidence ++ more }).revision = accepted.revision := rfl
+
+theorem identical_cut_identical_revision {Cut Plan Result : Type}
+    (derive : Cut → Plan) (execute : Plan → Result) {a b : Cut} (same : a = b) :
+    interpret derive execute a = interpret derive execute b := by rw [same]
+
+-- A physical resumption point preserves semantics only under the SAME transition function.
+-- A changed interpretation context therefore requires a new proof of reusable work.
+theorem checkpoint_fold_equivalence {State Command : Type} (step : State → Command → State)
+    (initial : State) (initialPrefix suffix : List Command) :
+    foldOps step (foldOps step initial initialPrefix) suffix = foldOps step initial (initialPrefix ++ suffix) := by
+  induction initialPrefix generalizing initial with
+  | nil => rfl
+  | cons command rest induction => exact induction (step initial command)
+
+inductive ApplicationDecision (State Effect : Type) where
+  | accepted (state : State) (effects : List Effect)
+  | rejected (code : Nat)
+
+def decisionState {State Effect : Type} (before : State) : ApplicationDecision State Effect → State
+  | .accepted state _ => state
+  | .rejected _ => before
+
+def decisionEffects {State Effect : Type} : ApplicationDecision State Effect → List Effect
+  | .accepted _ effects => effects
+  | .rejected _ => []
+
+theorem rejected_command_preserves_application {State Effect : Type} (before : State) (code : Nat) :
+    decisionState before (ApplicationDecision.rejected (Effect := Effect) code) = before := rfl
+
+theorem rejected_command_has_no_effects {State Effect : Type} (code : Nat) :
+    decisionEffects (ApplicationDecision.rejected (State := State) (Effect := Effect) code) = [] := rfl
+
+-- The receipt contains a semantic payload binding and its revision-relative outcome.
+abbrev RequestLedger := Nat → Option (Nat × Nat)
+
+def bindRequest (ledger : RequestLedger) (key payload outcome : Nat) : RequestLedger :=
+  match ledger key with
+  | some _ => ledger
+  | none => fun other => if other = key then some (payload, outcome) else ledger other
+
+theorem existing_request_is_immutable (ledger : RequestLedger) (key payload outcome : Nat)
+    (bound : ledger key ≠ none) : bindRequest ledger key payload outcome = ledger := by
+  unfold bindRequest
+  cases h : ledger key with
+  | none => exact False.elim (bound h)
+  | some value => rfl
+
+theorem request_binding_preserves_other (ledger : RequestLedger) (key other payload outcome : Nat)
+    (different : other ≠ key) :
+    bindRequest ledger key payload outcome other = ledger other := by
+  unfold bindRequest
+  cases ledger key <;> simp [different]
+
+theorem first_request_records_payload_and_outcome (ledger : RequestLedger) (key payload outcome : Nat)
+    (fresh : ledger key = none) :
+    bindRequest ledger key payload outcome key = some (payload, outcome) := by
+  simp [bindRequest, fresh]
+
+inductive RequestLedgerStep : RequestLedger → RequestLedger → Prop where
+  | bind (ledger : RequestLedger) (key payload outcome : Nat) :
+      RequestLedgerStep ledger (bindRequest ledger key payload outcome)
+
+inductive RequestLedgerChain : RequestLedger → RequestLedger → Prop where
+  | refl (ledger : RequestLedger) : RequestLedgerChain ledger ledger
+  | step {a b c : RequestLedger} : RequestLedgerStep a b → RequestLedgerChain b c → RequestLedgerChain a c
+
+theorem request_step_preserves_bound {before after : RequestLedger} (key payload outcome : Nat)
+    (bound : before key = some (payload, outcome)) (step : RequestLedgerStep before after) :
+    after key = some (payload, outcome) := by
+  cases step with
+  | bind changed nextPayload nextOutcome =>
+    by_cases same : key = changed
+    · subst changed
+      rw [existing_request_is_immutable before key nextPayload nextOutcome]
+      · exact bound
+      · rw [bound]; simp
+    · rw [request_binding_preserves_other before changed key nextPayload nextOutcome same]
+      exact bound
+
+theorem request_chain_preserves_bound {before after : RequestLedger} (key payload outcome : Nat)
+    (chain : RequestLedgerChain before after) (bound : before key = some (payload, outcome)) :
+    after key = some (payload, outcome) := by
+  induction chain with
+  | refl => exact bound
+  | step transition _ induction =>
+    exact induction (request_step_preserves_bound key payload outcome bound transition)
 
 end Chronolog.Core

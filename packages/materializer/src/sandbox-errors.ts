@@ -6,7 +6,7 @@ import type { RuntimeManifest } from '@chronolog/protocol'
 export class MissingDependencyError extends Error {
   readonly code = 'MISSING_DEPENDENCY' as const
   /** `parent`: the tree node linking `hash`, when the reader knows it (its siblings are read ahead). */
-  constructor(readonly hash: string, readonly kind: 'cas' | 'module' | 'sqlite' = 'cas', readonly parent?: string) {
+  constructor(readonly hash: string, readonly kind: 'cas' | 'module' | 'sqlite' | 'op' = 'cas', readonly parent?: string, readonly source?: string) {
     super(`MISSING_DEPENDENCY:${kind}/${hash}`)
     this.name = 'MissingDependencyError'
   }
@@ -37,5 +37,14 @@ export class UnsupportedReducerRuntimeError extends Error {
   ) {
     super(`UNSUPPORTED_REDUCER_RUNTIME: ${reason}`)
     this.name = 'UnsupportedReducerRuntimeError'
+  }
+}
+
+/** The selected interpreter cannot enforce the requested ownership/visibility capability. */
+export class UnsupportedInterpretationScopeError extends Error {
+  readonly code = 'UNSUPPORTED_INTERPRETATION_SCOPE' as const
+  constructor(readonly reason: string) {
+    super(`UNSUPPORTED_INTERPRETATION_SCOPE:${reason}`)
+    this.name = 'UnsupportedInterpretationScopeError'
   }
 }

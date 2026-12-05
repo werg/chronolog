@@ -9,7 +9,7 @@ import type { ApplicationSession } from './session.js'
 
 const sessions: ApplicationSession[] = []
 afterEach(async () => { for (const session of sessions.splice(0).reverse()) await session.close() })
-const KV = `export default {reduce(state,tx){return {ok:true,state:{...state,[tx.payload.key]:tx.payload.value}}},query(state,input){return state?.[input.key]??null}}`
+const KV = `export default {reduce(state,tx){return {ok:true,state:{...state,[tx.payload.arguments.key]:tx.payload.arguments.value}}},query(state,input){return state?.[input.key]??null}}`
 
 async function fixture(privateLog: boolean) {
   const owner = await openApplicationDevice({store:new MemoryBytesStore(),create:true})

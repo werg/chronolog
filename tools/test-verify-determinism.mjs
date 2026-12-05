@@ -2,7 +2,8 @@
 /**
  * Cross-host determinism gate for Chronolog's on-log verification engines:
  *   1. `chronolog-prop-qjs` over `quickjs-inline`
- *   2. Bounded `tla-ts` (`workers: 1`, `seed: 0n`, `maxStates`, `maxDepth`)
+ *   2. Bounded `tla-ts`, including protocol signing retirement across interrupted archival
+ *   3. Production application replay, request conflicts and stable command effect identities
  *
  * Runs the EXACT same verification workload across:
  *   - Two independent Node subprocesses
@@ -26,17 +27,20 @@ const { values } = parseArgs({ options: { 'chromium-executable': { type: 'string
 
 const PROBE_FN = `
 import { utf8 } from '@chronolog/canonical';
-import { ContentAddressedStore, MemoryBytesStore, putDerivationNode, putPackageDag, putTreeDag } from '@chronolog/records';
-import { evaluateDerivation, QuickJsSandbox, verifyReducerPackage } from '@chronolog/materializer';
+import { ContentAddressedStore, MemoryBytesStore, decodeVerifyResultNode, putDerivationNode, putPackageDag, putTreeDag } from '@chronolog/records';
+import { evaluateDerivation, QuickJsSandbox, TopicKernel, verifyReducerPackage } from '@chronolog/materializer';
+import { DEFAULT_RUNTIME_MANIFEST, operationIdDigest } from '@chronolog/protocol';
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
 
 const PINNED_TLA_REF = 'cas:sha256-' + '42'.repeat(32);
+const RETIREMENT_SPEC = ${JSON.stringify(readFileSync(join(root, 'specs/tla/ProtocolRetirement.tla'), 'utf8'))};
+const RETIREMENT_CONFIG = ${JSON.stringify(readFileSync(join(root, 'specs/tla/ProtocolRetirement.cfg'), 'utf8'))};
 
 export async function runVerifyProbe(wasmModule) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() });
   const pkg = await putPackageDag(cas, {
     name: 'det-probe',
-    files: { 'index.js': utf8('export default { reduce(s, tx) { const n = typeof s === "number" ? s : 0; return { ok: true, state: n + 1 }; } };') },
+    files: { 'index.js': utf8("export default { reduce(s, tx, ctx) {   const previous = s && typeof s === 'object' && typeof s.count === 'number' ? s.count : 0;   return { ok: true, state: { count: previous + 1, effect: ctx.effectId('receipt') },     events: [{ topic: 'receipt', slot: 'receipt', payload: previous + 1 }] }; } };") },
     exports: { '.': 'index.js' },
     builtins: [],
   });
@@ -62,7 +66,44 @@ export async function runVerifyProbe(wasmModule) {
       sandbox,
       wasiRunners: { [PINNED_TLA_REF]: createTlaTsDerivationRunner({ engineRef: PINNED_TLA_REF }) },
     });
-    return { qjsDrv: qjs.drvRef, qjsOut: qjs.outputRef, tlaDrv: tla.drvRef, tlaOut: tla.outputRef };
+    const retirementTree = await putTreeDag(cas, {
+      'ProtocolRetirement.tla': RETIREMENT_SPEC, 'ProtocolRetirement.cfg': RETIREMENT_CONFIG,
+    });
+    const retirementDrv = await putDerivationNode(cas, {
+      format: 'chronolog-drv/v2', profile: 'wasi-cas-v1', fn: PINNED_TLA_REF,
+      inputs: [{ name: 'spec', ref: retirementTree.ref }],
+      params: { mode: 'check', mainModule: 'ProtocolRetirement.tla', configFile: 'ProtocolRetirement.cfg', maxStates: 250000, maxDepth: 48, obligations: ['TypeOK', 'NoRetiredSigning', 'DurableBeforeSigning', 'ArchivedIdentity', 'ArchivedFence', 'NoEquivocation'] },
+      limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1000000 }, verifiable: true,
+    });
+    const retirement = await evaluateDerivation({
+      drvRefOrHash: retirementDrv.ref, cas, sandbox,
+      wasiRunners: { [PINNED_TLA_REF]: createTlaTsDerivationRunner({ engineRef: PINNED_TLA_REF }) },
+    });
+    if (qjs.result.verdict !== 'passed-bounded') throw new Error('property_verification_failed');
+    for (const result of [tla, retirement]) {
+      const node = await cas.get(result.outputHash, 'public');
+      if (!node || decodeVerifyResultNode(node.bytes).verdict !== 'proved') throw new Error('model_verification_failed');
+    }
+    const genesis = {
+      version: 1, privateLog: false, salt: new Uint8Array(16).fill(7),
+      initialTopics: { $reducers: { runtime: { js: DEFAULT_RUNTIME_MANIFEST.js, builtins: {} }, imports: {}, topics: { app: { module: pkg.ref } } }, app: null },
+      limits: { maxFuel: 100000, maxMemoryBytes: 16 * 1024 * 1024, maxTopicStateBytes: 65536, maxUpdatesPerOp: 1 },
+    };
+    const kernel = new TopicKernel({ genesis, cas, ...(wasmModule ? { wasmModule } : {}) });
+    const facts = [2, 1, 3].map(time => {
+      const core = { version: 1, logId: kernel.logId, author: new Uint8Array(1952).fill(4),
+        operationId: time === 3 ? 'second' : 'same-request', authorTimestampMs: BigInt(time),
+        nonce: new Uint8Array(16).fill(time), visibility: 'public', updates: [{ topic: 'app', input: time }] };
+      return { core, opId: operationIdDigest(core) };
+    });
+    const computed = await kernel.materialize(facts);
+    if (computed.outcomes.map(outcome => outcome.outcome).join(',') !== 'accepted,rejected,accepted') throw new Error('application_outcomes_invalid');
+    const application = { revision: computed.revision.digest, state: kernel.topic('app'),
+      outcomes: computed.outcomes.map(outcome => ({ outcome: outcome.outcome, events: outcome.events.map(event => event.id) })) };
+    kernel.dispose();
+    return { qjsDrv: qjs.drvRef, qjsOut: qjs.outputRef, tlaDrv: tla.drvRef, tlaOut: tla.outputRef,
+      retirementDrv: retirement.drvRef, retirementOut: retirement.outputRef, application };
+
   } finally {
     sandbox.dispose();
   }

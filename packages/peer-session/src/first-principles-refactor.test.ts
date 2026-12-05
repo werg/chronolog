@@ -33,10 +33,7 @@ describe('First-principles Chronolog refactor verification', () => {
         awaitMaterialized: true,
         updates: [{
           topic: 'tasks',
-          input: {
-            action: 'migrate',
-            statements: ['CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL)'],
-          },
+          input: { command: 'migrate', arguments: { statements: ['CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL)'] } },
         }],
       })
 
@@ -46,9 +43,7 @@ describe('First-principles Chronolog refactor verification', () => {
         ops.push(await session.submit({
           updates: [{
             topic: 'tasks',
-            input: {
-              statements: [{ sql: 'INSERT INTO tasks(id, title) VALUES (?, ?)', params: [`t${i}`, `Task ${i}`] }],
-            },
+            input: { command: "exec", arguments: { statements: [{ sql: 'INSERT INTO tasks(id, title) VALUES (?, ?)', params: [`t${i}`, `Task ${i}`] }] } },
           }],
         }))
       }
@@ -60,7 +55,7 @@ describe('First-principles Chronolog refactor verification', () => {
       expect(submitElapsed).toBeLessThan(5_000)
 
       // Read-your-own-writes: query() automatically flushes coalesced materialization!
-      const rows = await session.query('tasks', { sql: 'SELECT COUNT(*) AS n FROM tasks', format: 'objects' })
+      const rows = await session.query('tasks', { query: "sql", arguments: { sql: 'SELECT COUNT(*) AS n FROM tasks', format: 'objects' } })
       expect((rows.value as { rows: { n: number }[] }).rows[0]!.n).toBe(10)
     } finally {
       await session.close()
@@ -90,15 +85,15 @@ describe('First-principles Chronolog refactor verification', () => {
     try {
       await tabA.submit({
         awaitMaterialized: true,
-        updates: [{ topic: 'notes', input: { action: 'migrate', statements: ['CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT)'] } }],
+        updates: [{ topic: 'notes', input: { command: 'migrate', arguments: { statements: ['CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT)'] } } }],
       })
       await tabA.submit({
         awaitMaterialized: true,
-        updates: [{ topic: 'notes', input: { statements: [{ sql: 'INSERT INTO notes VALUES (?, ?)', params: ['n1', 'from tab A'] }] } }],
+        updates: [{ topic: 'notes', input: { command: "exec", arguments: { statements: [{ sql: 'INSERT INTO notes VALUES (?, ?)', params: ['n1', 'from tab A'] }] } } }],
       })
       const changed = await tabB.syncFromStore()
       expect(changed).toBe(true)
-      const resB = await tabB.query('notes', { sql: 'SELECT id, body FROM notes', format: 'objects' })
+      const resB = await tabB.query('notes', { query: "sql", arguments: { sql: 'SELECT id, body FROM notes', format: 'objects' } })
       expect((resB.value as { rows: { id: string; body: string }[] }).rows).toEqual([{ id: 'n1', body: 'from tab A' }])
     } finally {
       await tabA.close()
@@ -140,12 +135,12 @@ describe('First-principles Chronolog refactor verification', () => {
       })
       await sessA.submit({
         awaitMaterialized: true,
-        updates: [{ topic: 'tasks', input: { action: 'migrate', statements: ['CREATE TABLE tasks (id TEXT PRIMARY KEY, name TEXT)'] } }],
+        updates: [{ topic: 'tasks', input: { command: 'migrate', arguments: { statements: ['CREATE TABLE tasks (id TEXT PRIMARY KEY, name TEXT)'] } } }],
       })
       for (let i = 0; i < 20; i++) {
         await sessA.submit({
           awaitMaterialized: true,
-          updates: [{ topic: 'tasks', input: { statements: [{ sql: 'INSERT INTO tasks VALUES (?, ?)', params: [`k${i}`, `Item ${i}`] }] } }],
+          updates: [{ topic: 'tasks', input: { command: "exec", arguments: { statements: [{ sql: 'INSERT INTO tasks VALUES (?, ?)', params: [`k${i}`, `Item ${i}`] }] } } }],
         })
       }
       const bundle = await sessA.exportMaterializedSnapshot()
@@ -164,18 +159,18 @@ describe('First-principles Chronolog refactor verification', () => {
         const imported = await sessB.importMaterializedSnapshot(bundle!)
         expect(imported).toBe(true)
         expect(sessB.snapshotProvisional).toBe(true)
-        await expect(sessB.query('tasks', { sql: 'SELECT COUNT(*) AS c FROM tasks', format: 'objects' })).rejects.toThrow()
+        await expect(sessB.query('tasks', { query: "sql", arguments: { sql: 'SELECT COUNT(*) AS c FROM tasks', format: 'objects' } })).rejects.toThrow()
         await sessB.mergeFacts(await sessA.exportFacts())
         await sessB.settleProvisionalSnapshot()
         expect(sessB.snapshotProvisional).toBe(false)
-        const resB = await sessB.query('tasks', { sql: 'SELECT COUNT(*) AS c FROM tasks', format: 'objects' })
+        const resB = await sessB.query('tasks', { query: "sql", arguments: { sql: 'SELECT COUNT(*) AS c FROM tasks', format: 'objects' } })
         expect((resB.value as { rows: { c: number }[] }).rows[0]!.c).toBe(20)
 
         await sessB.submit({
           awaitMaterialized: true,
-          updates: [{ topic: 'tasks', input: { statements: [{ sql: 'INSERT INTO tasks VALUES (?, ?)', params: ['k20', 'Item 20'] }] } }],
+          updates: [{ topic: 'tasks', input: { command: "exec", arguments: { statements: [{ sql: 'INSERT INTO tasks VALUES (?, ?)', params: ['k20', 'Item 20'] }] } } }],
         })
-        const resB2 = await sessB.query('tasks', { sql: 'SELECT COUNT(*) AS c FROM tasks', format: 'objects' })
+        const resB2 = await sessB.query('tasks', { query: "sql", arguments: { sql: 'SELECT COUNT(*) AS c FROM tasks', format: 'objects' } })
         expect((resB2.value as { rows: { c: number }[] }).rows[0]!.c).toBe(21)
       } finally {
         await sessB.close()

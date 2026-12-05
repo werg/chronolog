@@ -10,7 +10,7 @@
  */
 import { bytesToHex, decodeCanonicalCbor, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { check } from '@chronolog/authority'
-import { isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
+import { applicationRequestScope, commandRequestKey, isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES, type CommandRequestScope } from '@chronolog/protocol'
 
 /** Store key (below `v2/<logId>/`) of the fact-pack index. */
 export const FACT_PACKS_KEY = 'fact-packs'
@@ -86,7 +86,8 @@ export class PackedFacts {
   readonly #operationIdEnds: Uint32Array
   #byDigest: Uint32Array | null = null
   #sortedDigests: string[] | null = null
-  #ownByOperationId: Map<string, string> | null = null
+  #ownByRequestKey: Map<string, string> | null = null
+  #ownByOperationId: Map<string, Set<string>> | null = null
   #ownScope: string | null = null
 
   constructor(
@@ -176,21 +177,38 @@ export class PackedFacts {
     return this.#sortedDigests ??= Array.from(this.#digestIndex(), i => this.digestAt(i))
   }
 
-  /** Op id of an op `self` authored for `logId` with `operationId` (built on first use). */
-  ownOpId(logId: string, self: string, operationId: string): string | undefined {
-    if (!/^[0-9a-f]{64}$/u.test(logId) || !isSigningPublicKeyHex(self)) return undefined
+  #ownIndex(logId: string, self: string): boolean {
+    if (!/^[0-9a-f]{64}$/u.test(logId) || !isSigningPublicKeyHex(self)) return false
     const scope = `${logId}\0${self}`
-    if (this.#ownByOperationId === null || this.#ownScope !== scope) {
-      const own = new Map<string, string>()
-      const me = hexToBytes(self)
-      const target = hexToBytes(logId)
+    if (this.#ownByRequestKey === null || this.#ownScope !== scope) {
+      const requests = new Map<string, string>(), operationIds = new Map<string, Set<string>>()
+      const me = hexToBytes(self), target = hexToBytes(logId)
       for (let i = 0; i < this.size; i++) {
-        if (compareBytes(this.authorAt(i), 0, me, 0, MLDSA65_PUBLIC_KEY_BYTES) === 0 && compareBytes(this.logIdAt(i), 0, target, 0, 32) === 0) own.set(this.operationIdAt(i), this.opIdAt(i))
+        if (compareBytes(this.authorAt(i), 0, me, 0, MLDSA65_PUBLIC_KEY_BYTES) !== 0 || compareBytes(this.logIdAt(i), 0, target, 0, 32) !== 0) continue
+        const commandId = this.operationIdAt(i), opId = this.opIdAt(i)
+        requests.set(commandRequestKey({ logId, topic: 'application', scope: applicationRequestScope('encrypted', this.groupAt(i)), author: self, commandId }), opId)
+        const matches = operationIds.get(commandId) ?? new Set<string>()
+        matches.add(opId)
+        operationIds.set(commandId, matches)
       }
-      this.#ownByOperationId = own
+      this.#ownByRequestKey = requests
+      this.#ownByOperationId = operationIds
       this.#ownScope = scope
     }
-    return this.#ownByOperationId.get(operationId)
+    return true
+  }
+
+  /** Exact own request lookup, including its original confidentiality group. */
+  ownOpId(logId: string, self: string, scope: CommandRequestScope, operationId: string): string | undefined {
+    if (!this.#ownIndex(logId, self)) return undefined
+    return this.#ownByRequestKey!.get(commandRequestKey({ logId, topic: 'application', scope, author: self, commandId: operationId }))
+  }
+
+  /** All distinct originals for an unqualified request ID; callers must reject ambiguity. */
+  ownOpIds(logId: string, self: string, operationId?: string): readonly string[] {
+    if (!this.#ownIndex(logId, self)) return []
+    return operationId === undefined ? [...new Set([...this.#ownByOperationId!.values()].flatMap(ids => [...ids]))]
+      : [...(this.#ownByOperationId!.get(operationId) ?? [])]
   }
 
   /** Monotonic union of independently read indexes; overlapping facts must agree exactly. */

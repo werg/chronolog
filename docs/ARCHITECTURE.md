@@ -1,6 +1,6 @@
 # Chronolog architecture
 
-Chronolog is a **local-first, freely programmable deterministic CRDT runtime** for JavaScript, WebAssembly and edge runtimes. It turns any deterministic state transition function (a relational SQLite database with FTS5 and vector search, a pure WebAssembly kernel, a static web release) into a strongly eventually consistent, end-to-end encrypted, offline-capable replicated system.
+Chronolog is a **local-first, programmable interpretation and deterministic execution runtime** for JavaScript, WebAssembly and edge runtimes. It turns any deterministic state transition function (a relational SQLite database with FTS5 and vector search, a pure WebAssembly kernel, a static web release) into a strongly eventually consistent, end-to-end encrypted, offline-capable replicated system.
 
 - **Freely programmable and self-bootstrapping:** the genesis operation defines the rules by which later operations reduce state, including the rules for changing the rules: `$reducers` (code), `$admission` (membership, authorization and history admission), `$seals` (irreversible immutability), `$keys` (key groups), `$publications` (static releases), `$mounts` (cross-log dependencies) and `$builders` (build trust).
 - **One Merkle-DAG content-addressed store (CAS):** code packages, directory trees, public and encrypted blobs, 4 KiB-paged SQLite databases, TreeKEM key trees, build derivations and attestations share one hash space with exact mark-and-sweep GC, one-round-trip subgraph pulls and untrusted HTTP mirrors.
@@ -13,21 +13,66 @@ Chronolog is a **local-first, freely programmable deterministic CRDT runtime** f
 
 ### Verified cross-log sharing
 
-[Observations](SHARING.md) connect independently governed logs through strict replay exports or a fixed transparent proof-backed device predicate. Every receiver verifies the computation; source disclosure and target permissions remain separate. Evidence joins by exact source coverage and can retract maintained permissions and dependent writes. The initial profiles are bounded and single-hop; see the guide for privacy, retention and proof limits.
+[Observations](SHARING.md) connect independently governed logs through exact pinned-program replay or qualified narrow sequence proofs. Every receiver verifies the computation; source disclosure and target permissions remain separate. Evidence joins by exact source coverage and can retract maintained permissions and dependent writes. Verified dependencies form a bounded, anchored DAG. Authority and outboxes use the common replay path; see the guide for disclosure, retention and proof limits.
 
-## 1. A Flat, Timestamp-Ordered Operation Set
+## 1. Exact Inputs, Pinned Interpretation and Complete Revisions
 
-A log is an **unordered set** of standalone, ML-DSA-65-signed operations. A root log's identity is its genesis hash; a branch extends that identity with a Merkle chain of signed branch origins. Every operation signs its target `logId`, and state-defined admission decides whether a destination also accepts selected source logs. Ordinary operations carry no causal parent links.
+A log receives an unordered set of standalone ML-DSA-65-signed facts. A root log's identity is its genesis hash; a branch extends that identity with signed branch origins. Every operation signs its target `logId`, and state-defined admission decides whether the destination accepts selected source logs. Ordinary facts carry no causal parent links. Replication reconciles sets and fetches referenced CAS subgraphs; arrival order has no semantic authority.
 
-Every replica derives the same total order by sorting the operations it has seen:
+The runtime gives this fact set an explicit meaning in three steps:
 
-```text
-(authorTimestampMs ASC, authorPublicKey ASC, opId ASC)
-```
+| Object | What it commits | What does not change it |
+| --- | --- | --- |
+| `InterpretationInput` | Exact canonical fact cut, log/topic, pinned definition, imported evidence/views, baseline and proposal context. | Fact discovery order and duplicate delivery. |
+| `ExecutionPlan` | Exact command sequence, execution definition, semantic base, immutable context and limits. | Local cache layout or checkpoint frequency. |
+| `TopicRevision` | Input and plan identities, complete state, outcome and effect commitments, and visibility. | Additional equivalent evidence or where that computation is accepted. |
 
-No peer, relay, host or validator assigns order. Replication is set reconciliation (sync-v3 range fingerprints over Iroh, WebRTC, WebSocket or HTTP) plus on-demand subgraph pulls for referenced CAS hashes.
+`genesis.interpretation` pins a CAS module and export. The production QuickJS runtime executes its `derive` method with explicit facts, imported views and proposal context. The default `chronological` program orders by `(authorTimestampMs, author, opId)`. `proposalOrder` takes an explicit sequence from proposal context. Custom programs may select and order exact available facts; unknown or duplicate command references are rejected. The chronological native index is an optimization for the pinned standard program, with equivalence coverage against that program.
 
-### 2. O(changed) Rollback-and-Replay over One CAS
+The current kernel represents one application owner as topic `application`; its named state components retain their existing reducer bindings and privacy partitions. This is not a claim that independently governed topic owners or a validator network are already created automatically by `ApplicationSession`.
+
+`ctx.views` is an immutable part of the execution plan. The same production candidate pipeline serves replay, simulations and conflict alternatives, and copy-on-write storage keeps simulation effects isolated. A complete revision exists only when the exact plan has finished; missing inputs remain resumable dependencies rather than rejected commands. Checkpoints bind the exact plan, so a changed selection or context cannot silently reuse a different computation's prefix.
+
+### Authority and Messaging Are Pinned Programs
+
+The qualified `authorityChronological` interpretation derives one immutable public authority context using the same logical-request classifier as execution. Its canonical command/query component reads that context without maintaining a second authority state. Public ordinary facts remain part of the authority cut because they can consume a later endorsement's request identity. Private facts cannot alter public authority. Missing verified facts leave explicit history requirements; an unavailable interpreter blocks new reads of its stale context.
+
+The sealed outbox sender program uses ordinary admission, request binding, SQL state and named queries. A receiver verifies the source's executed `message` query and a ciphertext inclusion path. Delivery identity is the canonical logical effect ID, so a nonce alias cannot duplicate a message. The source and receiver have no native authority/outbox prepass, alternate retry ledger, contributor eligibility exception or history-filtering bypass. Genesis helpers compose the pinned programs while retaining friendly session APIs. See [verified sharing](VERIFIED_SHARING.md).
+
+### Evidence, Authority and Protocol Safety
+
+Verification produces an immutable capability; installation changes a separately fenced accepted frontier. `RevisionFrontierStore` requires explicit interpretation and execution claims, a complete continuation, and a matching predecessor/acceptance fence. Its atomic transaction installs the accepted relation and optional physical continuation pointer. Physical layout is excluded from semantic identity. Equivalent evidence and inherited assumptions join without changing the revision or accepted-relation identity. Conflicting execution roots for one plan, or different decisions for one protocol slot, are retained as conflict evidence and stop normal advancement.
+
+Portable ML-DSA-65 evidence distinguishes replay, certified closure, Raft crash-tolerant decisions and Tendermint Byzantine-tolerant decisions. The verifier checks the reader's authenticated configuration, exact claims, phase, definition, input/output bindings and distinct signers. A signature over ordering never silently becomes a signature over execution. Raft uses a strict majority and explicit crash assumptions; Tendermint uses equal-weight `n = 3f + 1`, `2f + 1` thresholds. Certified closure does not claim unique agreement.
+
+`ProtocolSafetyJournal` atomically persists protocol state and exact unsigned intents before signing. It persists each completed signature before exposing it, and records publication attempts before delivery. Identity fences and generations reject stale transitions. A verified accepted agreement can advance a monotonic `closedThrough` fence and archive finalized signing intents. New signatures at or below that fence are forbidden; exact old signatures and pending delivery obligations remain recoverable. Publication acknowledgments use fenced delivery metadata, so retirement during an in-flight delivery neither loses the retry nor recreates a malformed active intent. Active signing and transport limits bound unfinished work, rather than successful lifetime traffic.
+
+Protocol safety state is separate from application continuation state. Restoring a continuation never restores votes, locks or a signing identity. Governance handoff verifies an outgoing proposal, successor readiness and outgoing terminal activation against one predeclared target anchor, avoiding a certificate-hash cycle. The native engines currently have fixed membership and epoch; live membership replacement uses a separately verified handoff rather than editing their configuration in place.
+
+### Native Agreement Uses the Same Interpreter
+
+The [`protocols` crate](../protocols/README.md) adapts actual TiKV `raft-rs` and Informal Systems Malachite engines. Both have bounded native JSONL bridges, with parent callbacks for strict persistence, original-message authentication, application validation and checkpoint acceptance. The binary hash and pinned engine version are part of the authenticated protocol configuration. The native child has no signing keys or implicit network/storage authority.
+
+`NativeRaftReplica` and `NativeBftReplica`, available from `@chronolog/peer-session/native`, share `ProtocolRuntimeJournal` and `ProtocolInterpretationHost`. The common preparation service authenticates original operations, re-verifies observation evidence, evaluates the pinned interpreter and application through the production `TopicKernel`, and publishes a complete private CAS closure. Protocol values bind that proposal root, the resulting revision and its predecessor. Neither engine implements another application executor.
+
+| Profile | Native agreement and application validation | Safe retirement and catch-up |
+| --- | --- | --- |
+| Raft CFT | Actual elections, append/match/commit and recovery run in `raft-rs`. Committed capsule pointers are independently replayed before execution attestations or the local executed watermark advance. | `checkpoint()` creates a real Raft snapshot only at an executed, certified application position. Lagging replicas receive it through Raft's `MsgSnapshot`; an arbitrary committed index cannot synthesize an application snapshot. |
+| Tendermint BFT | Actual rounds, lock/valid-value rules and decisions run in Malachite. Each replica retrieves and executes a proposal before voting; original signed envelopes are authenticated again during recovery. | `advance()` compacts a completed height only after the application has accepted its certificate. The anchor retains the original proposal and distinct quorum precommits. `checkpoint()` and `installCheckpoint()` transfer that proof together with the portable application certificate. |
+
+A native process cannot release dependent effects until the parent acknowledges the exact strict journal commit. The parent then signs retained outbound intents and exposes stable retry bytes. BFT ingress coalesces identical semantic slots, rejects equivocation and bounds future-round admission. A `deferred` result leaves retransmission with the sender; it must not be acknowledged as accepted delivery. Unconsumed transport hints outside the documented round window can be discarded without discarding native locks or already signed obligations.
+
+Ordinary native `acceptCertificate()` corresponds to a locally executed committed or decided position. A replica that must jump protocol positions installs a qualified checkpoint instead. The common checkpoint verifier checks the same fixed configuration and epoch, distinct signer thresholds, full interpretation and execution claims, and containment of the locally accepted fact cut. Ordinary successor adoption still requires the direct predecessor. Checkpoint adoption may skip intermediate positions, but must be strictly newer and cannot erase known conflicts. The store retains each exact acceptance identity and position separately, including when several positions select the same computation.
+
+Checkpoint protocol state and application authority have separate durability steps. An incoming snapshot can be durably present while its application data is missing. In that state, native mutations and dependent output remain suspended; the accepted frontier and executed watermark do not advance. Once private dependencies become available, the host replays the full cut, publishes the complete continuation, atomically adopts its authority, and acknowledges execution to the native engine. Recovery repeats original evidence verification and resumes an interrupted acceptance. Revalidating an older retained snapshot never rewinds newer accepted state.
+
+Public native replicas expose a frozen reader for their frontier. `PreparedInterpretation`, the common host, proposal/restore helpers, and their matching verification functions are exported from the same native package owner for applications that need controlled lower-level composition. Verification receipts are process-local capabilities protected by an owner-local brand. Across independently bundled packages or processes, transfer original `DecisionCertificate`, `ProtocolCheckpoint` and proposal bytes, then call the receiving host's verifier or acceptance method. A serialized receipt or a receipt minted by another bundle is not an authority shortcut.
+
+The caller drives timers, delivers authenticated protocol messages, acknowledges accepted transport delivery, distributes certificates and replicates the authorized private CAS closure. Raft applications periodically call `checkpoint()` as accepted positions advance; BFT applications call `advance()` after accepted decisions. Active transcript, message and checkpoint byte limits are explicit backpressure/capacity boundaries. They do not silently truncate unfinished safety state. This native integration does not automatically create a validator network from `ApplicationSession`, and browser/WASI engine deployment remains a separate qualification target.
+
+The end-to-end gate starts real child-process engines with real ML-DSA signatures and SQLite journals, checks missing-data suspension and checkpoint catch-up, and reopens physical state. Stateright checks use the same production engine adapters with bounded schedules and separately documented assumptions; they are not an unbounded proof of either consensus algorithm. See [verification scope and bounds](VERIFICATION.md#production-consensus-cores-and-stateright).
+
+### 2. Shared Rollback and Replay over One CAS
 
 Convergence is a property of deterministic reduction, not of bespoke merge algorithms:
 
@@ -38,7 +83,7 @@ Kernel : (State, Operation) -> State
 
 - **Offline authoring:** devices sign and persist operations before any network I/O and materialize them locally at once.
 - **Partitioned state roots:** each topic hash is recomputed only when the topic changes. Topic hashes combine into one root per partition (the `public` partition plus one per key group), and partition roots combine into the log's `stateRoot` (`chronolog/state/v4`); history digests work the same way. A blind host and every full replica agree on the `public` partition, whatever groups they can decrypt (`session.partitionRoots()`).
-- **Late arrivals:** an earlier-timestamped operation rewinds to the preceding snapshot and replays only the suffix. A local success is therefore provisional, and replay costs more the further back a late operation lands ([measured replay costs](PERFORMANCE.md#ordered-sqlite-insertion)).
+- **Changed plans:** the kernel compares exact command sequences and reuses only a valid common prefix. For the chronological program, a late earlier-timestamped operation rewinds and replays the affected suffix. A local open-profile success is provisional until the selected authority policy establishes acceptance ([measured chronological replay costs](PERFORMANCE.md#ordered-sqlite-insertion)).
 - **One CAS object model:** every artifact is a canonical explicit-link `CasNode`, `hash = hashDomain('cas', cbor([bytes, sortedUniqueLinks]))`:
 
 | Format | Purpose | Key Properties |
@@ -56,8 +101,8 @@ Kernel : (State, Operation) -> State
 State is a map of named **topics**. The control topic `$reducers` maps specifiers to hash-pinned ES modules or `chronolog-pkg/v1` packages and binds each topic to its reducer and, on private logs, to its key group.
 
 - **Scoped resolution and attenuation:** QuickJS-NG resolves `pkg:<pkgHash>/<path>`, relative imports and per-package `dependencies` (two packages can depend on incompatible versions of a library). Each package receives only the builtins in its `builtins` allowlist (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`).
-- **Reducer context:** reducers see deep-frozen inputs and a `ctx` with `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can('writer' | 'scope:x'[, actor])`, `ctx.reject()`, `ctx.mount()` and `ctx.mountQuery()`. `Date`, `Math.random` and `Intl` are removed. `chronolog:crypto` is `crypto@4`: SHA-256, HMAC-SHA256, ML-DSA-65 and P-256 (`verifyP256(pub, msg, sig, 'der' | 'compact')`; the format is required).
-- **One deterministic fuel budget:** `GenesisLimits.maxFuel` is required and part of the signed genesis (genesis builders fill in a default). One `FuelMeter` per call covers QuickJS, nested `ctx.query()` calls, host bridges (charged per byte), metered WASM and SQLite (VDBE steps and page reads). QuickJS also has a deterministic stack limit. The outcome is `vm:fuel_exhausted` or `vm:stack_exhausted` at the same point on every replica. A wall-clock watchdog applies only to local reads (`local: true`), never to consensus calls, which run in a fresh runtime. A missing CAS node raises an uncatchable `MissingDependencyError` until it is fetched.
+- **Reducer context:** reducers see deep-frozen inputs and a `ctx` with immutable plan `ctx.views`, `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can('writer' | 'scope:x'[, actor])`, `ctx.reject()`, `ctx.effectId(slot, generation = 0)`, `ctx.mount()` and `ctx.mountQuery()`. `Date`, `Math.random` and `Intl` are removed. `chronolog:crypto` is `crypto@4`: SHA-256, HMAC-SHA256, canonical application-effect identity, ML-DSA-65 and P-256 (`verifyP256(pub, msg, sig, 'der' | 'compact')`; the format is required).
+- **One deterministic fuel budget:** `GenesisLimits.maxFuel` is required and part of the signed genesis (genesis builders fill in a default). One `FuelMeter` per call covers QuickJS, nested `ctx.query()` calls, host bridges (charged per byte), metered WASM and SQLite (VDBE steps and page reads). QuickJS also has a deterministic stack limit. The outcome is `vm:fuel_exhausted` or `vm:stack_exhausted` at the same point on every replica. A local wall-clock watchdog bounds explicitly unmetered calls; a timeout suspends progress and never becomes a deterministic command rejection. Unmetered execution requires the module hash in the signed `$reducers.unmetered` allowlist. A missing CAS node raises an uncatchable `MissingDependencyError` until it is fetched.
 - **Instrumented pure WASM:** every module is rewritten once per hash with injected fuel metering, a call-depth cap of 1024, NaN canonicalization and a required memory maximum. SIMD, threads and other non-deterministic features are rejected (`vm:module_rejected`). Modules run from JS through `chronolog:wasm` (`invoke`, `invokeJson`) or as standalone `chronolog-wasm/v1` topic reducers without entering QuickJS.
 - **Evolving or frozen rules:** binding `$reducers` to `adminOnlyReducers` or `attestedReducers` lets schemas and logic change at exact points in history, and unwinds cleanly on suffix replay. Leaving `$reducers` unbound (`frozenReducers: true`) freezes the rules permanently. Sealing any reducer in `$seals` freezes the whole import map; unsealed topics are then upgraded with direct `cas:` references in `$reducers.topics`.
 
@@ -90,7 +135,7 @@ See [Branching and merging](BRANCHING.md) for the session API, replay semantics,
 
 Rollback-and-replay works for any deterministic reducer over CAS, so a relational database is an ordinary topic reducer (`chronolog/sql`):
 
-- **Merkle-paged SQLite + FTS5 + `sqlite-vec` in WebAssembly:** stock SQLite compiled to `sqlite-cas.wasm` over a 4 KiB Merkle-paged VFS. A commit flushes only dirty pages and returns a 32-byte `dbRoot`; rewinding across `CREATE TABLE`, `ALTER TABLE`, indexes and triggers is a pointer swap.
+- **Merkle-paged SQLite + FTS5 + `sqlite-vec` in WebAssembly:** stock SQLite compiled to `sqlite-cas.wasm` over a 4 KiB Merkle-paged VFS. A commit flushes only dirty pages and returns an explicit `cas:sha256-<hash>` `dbRoot`; rewinding across `CREATE TABLE`, `ALTER TABLE`, indexes and triggers is a pointer swap.
 - **Deterministic profile and read-only introspection:** `random()` and `randomblob()` are disabled; `datetime('now')` and `localtime` resolve to the operation's UTC `op_time()`. The kernel binds `actor()`, `op_id()`, `operation_id()`, `op_time()`, `tx_visibility()`, `chronolog_can(capability[, actor])`, `chronolog_topic(name)`, `chronolog_topic_last_op(name)`, `chronolog_op(op_id)`, `chronolog_author_last_op([author])` and `chronolog_topic_query(topic, input_json)`, plus three eponymous read-only virtual tables: `chronolog_tx`, `chronolog_topics` and query-only `chronolog_history`. SQLite work is charged to the reducer's fuel budget.
 - **Guarded optimistic concurrency:** every `chronolog/sql` transaction accepts read-only `preconditions` (`based_on_row`, `row_matches`, arbitrary SQL) and `postconditions`, and every operation accepts kernel-level assumptions (`op_accepted`, `op_rejected`, `op_present`, `author_last_op`, `topic_revision`, `query_match`). `session.simulate(submission)` dry-runs with zero side effects. `createGuardedTx(session)` (`readRow`, `readSql`, `readQuery`, `requireOp`, `requireOwnHistory`, `requireTopicUnchanged`, `addSqlPrecondition`, `addSqlPostcondition`) compiles exactly the reads a write performed into signed preconditions, without phantom conflicts from UI views:
 
@@ -241,10 +286,12 @@ const migration = {
   updates: [{
     topic: 'tasks',
     input: {
-      action: 'migrate',
-      statements: ['CREATE TABLE tasks (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL)'],
-      policies: {
-        tasks: { insert: 'NEW.owner = actor()', update: 'OLD.owner = actor()', delete: 'OLD.owner = actor()' },
+      command: 'migrate',
+      arguments: {
+        statements: ['CREATE TABLE tasks (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL)'],
+        policies: {
+          tasks: { insert: 'NEW.owner = actor()', update: 'OLD.owner = actor()', delete: 'OLD.owner = actor()' },
+        },
       },
     },
   }],
@@ -252,7 +299,7 @@ const migration = {
 const dryRun = await session.simulate(migration)   // { ok, outcome, rejectionCode, changedTopics, ... }
 if (dryRun.ok) await (await session.submit(migration)).materialized()
 
-const rows = await session.query('tasks', { sql: 'SELECT id, owner, title FROM tasks ORDER BY id', format: 'objects' })
+const rows = await session.query('tasks.sql', { sql: 'SELECT id, owner, title FROM tasks ORDER BY id', format: 'objects' })
 console.log(rows.value)
 await session.close()
 ```
@@ -319,27 +366,19 @@ const bundle = await packReducers({
 
 ## Runtime Architecture and Portability
 
-```text
-Signed Operations (flat set ordered by authorTimestampMs, author, opId)
-        │
-        ▼
-  TopicKernel ($admission gate, $seals, key-group partitions, state/v4 roots)
-        ├──► QuickJS-NG Sandbox (scoped chronolog-pkg/v1, one FuelMeter, deterministic stack)
-        │        ├── chronolog/sql        (declarative SQL, preconditions, RLS)
-        │        ├── chronolog:sqlite     (SQLite + FTS5 + sqlite-vec on 4 KiB Merkle CAS)
-        │        ├── chronolog:wasm       (instrumented pure WASM modules)
-        │        ├── chronolog:crypto     (crypto@4: sha256, hmacSha256, verifyMLDSA65, verifyP256, canonicalJson)
-        │        ├── chronolog:cas        (explicit-link content-addressed put/get)
-        │        └── ctx.mountQuery()     (verified cross-log $mounts)
-        └──► WasmSandbox (standalone runtime: 'wasm-pure')
-        │
-        ▼
-  ContentAddressedStore (pkg, tree, blob, enc-blob, keytree, drv, SQLite pages)
-        ├──► BytesStore (Memory | Browser IndexedDB | Node 22+ node:sqlite)
-        ├──► Peer sync (sync-v3 + cas-want subgraphs over Iroh / WebRTC / WebSocket)
-        ├──► HTTP sync (sync-v3 over POST /sync/control and /sync/mailbox)
-        └──► WinterCG HTTP CAS & Derivation Mirror (@chronolog/peer-session/mirror)
+```mermaid
+flowchart TD
+  F["Exact signed fact cut and imports"] --> I["Pinned interpretation program"]
+  I --> P["Execution plan and immutable context"]
+  P --> K["TopicKernel candidate executor"]
+  K --> Q["QuickJS, pure WASM and SQLite"]
+  Q --> C["Complete revision and continuation"]
+  C --> V["Replay or claim-specific verification"]
+  V --> A["Atomic accepted frontier"]
+  J["Separate durable protocol journal"] --> V
 ```
+
+Code, data pages, packages, trees, encrypted blobs, derivations and continuations share the explicit-link CAS. `BytesStore` supplies memory, IndexedDB and built-in Node SQLite storage. Peer/HTTP synchronization and mirrors move facts and CAS nodes without assigning them authority.
 
 Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependencies**:
 
@@ -353,15 +392,16 @@ Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependen
 | --- | --- |
 | [`@chronolog/canonical`](../packages/canonical/README.md) | Canonical CBOR, domain-separated hashing, bytes and schema helpers. |
 | [`@chronolog/crypto`](../packages/crypto/README.md) | ML-DSA-65 and P-256 verification, HMAC, RFC 9180 HPKE with mandatory ML-KEM-768, Key-Tagged TreeKEM, the epoch AEAD suite, mailbox keys, Shamir sharing. |
-| [`@chronolog/protocol`](../packages/protocol/README.md) | Genesis, operation and encrypted-envelope formats, topic configuration, canonical order. |
+| [`@chronolog/protocol`](../packages/protocol/README.md) | Genesis and signed facts, canonical input/plan/revision formats, decision evidence and epoch handoffs. |
 | [`@chronolog/records`](../packages/records/README.md) | `BytesStore` implementations, the Merkle-DAG `ContentAddressedStore` and its codecs, framed peer channels. |
-| [`@chronolog/authority`](../packages/authority/README.md) | Signed records, application input schemas, admission evidence, host attestations. |
-| [`@chronolog/materializer`](../packages/materializer/README.md) | `TopicKernel`, `QuickJsSandbox`, `WasmSandbox`, derivations, attestations, and the 23 standard modules. |
+| [`@chronolog/authority`](../packages/authority/README.md) | Signed records, application input schemas, admission evidence, host attestations, and portable `/interpretation` contracts. |
+| [`@chronolog/materializer`](../packages/materializer/README.md) | `TopicKernel`, pinned interpretation, isolated candidate execution, `QuickJsSandbox`, `WasmSandbox`, durable protocol journals, revision adoption and standard modules. |
 | [`chronolog-db`](../packages/sqlite-cas/README.md) | Deterministic SQLite + FTS5 + `sqlite-vec` WASM over a 4 KiB Merkle-paged CAS VFS. |
 | [`@chronolog/signals`](../packages/signals/README.md) | Signed, bounded, ephemeral live messages. |
 | [`@chronolog/transport-webrtc`](../packages/transport-webrtc/README.md) | WebRTC data-channel and media transport with in-band negotiation. |
 | [`@chronolog/transport-websocket`](../packages/transport-websocket/README.md) | Two-lane WebSocket peer transport. |
 | [`@chronolog/peer-session`](../packages/peer-session/README.md) | `ApplicationSession`, genesis builders, HTTP sync, tab owners, the blind-host kernel (`/kernel`), the CAS mirror (`/mirror`), native ownership, views and tools. |
+| [`chronolog-consensus-cores`](../protocols/README.md) | Pinned Raft/Malachite adapters, both native bridges, certified checkpoint compaction/catch-up, and actual Stateright model checking. |
 | [`@chronolog/pack`](../packages/pack/README.md) | Deterministic esbuild packer, determinism linter, tarball ingester, lockfile, registry client. |
 
 ---
@@ -371,6 +411,7 @@ Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependen
 ```sh
 pnpm install --frozen-lockfile
 pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check
+pnpm test:protocols   # pinned Rust cores, Stateright/native boundary tests, real host integration
 ```
 
 Standalone tarballs:

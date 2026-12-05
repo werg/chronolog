@@ -8,6 +8,7 @@ async function hydrate(receiver:ApplicationSession,sender:ApplicationSession,pac
   let chunk=packet,verification:string|undefined
   for(let work=0;work<1000;work++){
     const result=await receiver.observations.verifyStep(chunk,{verification})
+    if(result.status==='requires-inputs')throw new Error(JSON.stringify(result))
     verification=result.verification
     if(result.status==='verified')return
     chunk={certificate:packet.certificate,casNodes:await sender.observations.readNodes(result.missing)}

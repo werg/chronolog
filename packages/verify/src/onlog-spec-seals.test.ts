@@ -1116,7 +1116,7 @@ import { defineReducer } from 'chronolog/reducer';
 export function makeCounter() {
   return defineReducer({
     initialState: 0,
-    actions: {
+    commands: {
       inc(state, payload) {
         const d = typeof payload?.d === 'number' ? Math.trunc(payload.d) : 1;
         return { ok: true, state: (typeof state === 'number' ? state : 0) + d };

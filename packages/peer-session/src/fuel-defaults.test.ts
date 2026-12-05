@@ -15,7 +15,7 @@ describe('createLogGenesis fuel defaults', () => {
     expect(Object.keys(g.genesis.initialTopics.$reducers as Record<string, JsonValue>).sort()).toEqual(['imports', 'runtime', 'topics'])
   })
 
-  it("'trusted': std native/unmetered, the page's own code allowlisted, everything else metered", async () => {
+  it("'trusted': standard and application pins explicitly allowlisted, everything else metered", async () => {
     const creator = await createSigningIdentity()
     const g = await createLogGenesis({
       creator: { publicKey: creator.publicKey },
@@ -30,8 +30,8 @@ describe('createLogGenesis fuel defaults', () => {
     const cfg = assertValidReducersConfig(g.genesis.initialTopics.$reducers)
     const own = cfg.imports['@app/x']!
     expect(cfg.fuelPolicy).toBe(1)
-    expect(cfg.unmetered).toEqual([own])
-    expect(cfg.unmetered).not.toContain(STANDARD_MODULE_IMPORTS['chronolog/admission'])
+    expect(cfg.unmetered).toEqual([...new Set([own, ...Object.values(STANDARD_MODULE_IMPORTS)])].sort())
+    expect(cfg.unmetered).toContain(STANDARD_MODULE_IMPORTS['chronolog/admission'])
     const max = g.genesis.limits.maxFuel
     for (const t of ['$admission', '$keys', '$seals', '$publications', '$reducers']) {
       expect(cfg.topics[t]!.fuel).toEqual({ mode: 'unmetered' })

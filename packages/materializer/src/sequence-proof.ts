@@ -1,8 +1,9 @@
-import type {AuthorityQuery,JsonValue} from '@chronolog/protocol'
+import type {JsonValue} from '@chronolog/protocol'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { FuelMeter } from './wasm-sandbox.js'
 import { FuelMeter as Meter } from './wasm-sandbox.js'
 import { createSequenceReceiptVerifier } from './sequence-proof-runtime.js'
+import { normalizeSequenceProgram } from './sequence-program.js'
 import { normalizeSequenceSignatures, verifySequenceSignatures, type SequenceExternalAuthentication, type SequenceSignatureRow } from './sequence-external-auth.js'
 
 export type SequenceScalar = null | boolean | number | string
@@ -16,7 +17,7 @@ export type SequenceExpression =
 export interface SequenceProgram {
   /** Optional final predicate over { value, count, total }; only its result is disclosed. */
   readonly result?: SequenceExpression
-  readonly profile: { readonly kind: 'signed-updates' | 'records' } | {readonly kind:'authority';readonly query: AuthorityQuery}
+  readonly profile: { readonly kind: 'signed-updates' | 'records' }
   readonly filter: SequenceExpression
   readonly output: { readonly kind: 'count' | 'any' | 'all' | 'snapshot' } |
     { readonly kind: 'sum' | 'min' | 'max' | 'last'; readonly value: SequenceExpression }
@@ -81,6 +82,7 @@ export async function createSequenceProofVerifier(wasm: Uint8Array | undefined, 
   const authenticated = new Map<string, { encoded: string; fuel: number }>()
   const verifyEvidence = (bundle: SequenceProofBundle, requirement: Pick<SequenceRequirement, 'source' | 'program'>, limits: SequenceProofLimits = {}): SequenceProjection => {
     if (!/^[0-9a-f]{64}$/u.test(requirement.source)) throw new Error('SEQUENCE_REQUIREMENT_INVALID')
+    const program = normalizeSequenceProgram(requirement.program)
     if (!Array.isArray(bundle.authentication) || bundle.authentication.length < 1 || bundle.authentication.length > 16) throw new Error('SEQUENCE_BATCH_LIMIT')
     const meter = limits.fuel ?? new Meter(2_000_000)
     const shared = { ...limits, fuel: meter }
@@ -91,7 +93,7 @@ export async function createSequenceProofVerifier(wasm: Uint8Array | undefined, 
     verifier.verify(projectionProof, shared)
     const p = journal(projectionProof.journal) as SequenceProjection
     if (p.format !== 'chronolog-sequence-projection/v1' || p.source !== requirement.source ||
-        canonical(p.program) !== canonical(requirement.program)) throw new Error('SEQUENCE_QUERY_MISMATCH')
+        canonical(normalizeSequenceProgram(p.program)) !== canonical(program)) throw new Error('SEQUENCE_QUERY_MISMATCH')
     if (!ids(p.coverage)) throw new Error('SEQUENCE_COVERAGE_INVALID')
     if (p.authentication.length !== bundle.authentication.length) throw new Error('SEQUENCE_AUTHENTICATION_MISSING')
     const supplied = new Set<string>()

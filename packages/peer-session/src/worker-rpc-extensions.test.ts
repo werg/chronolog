@@ -64,7 +64,7 @@ describe('Worker RPC bridge for SQL branching, time-travel, social recovery, com
       expect((await op2.materialized()).outcome).toBe('accepted')
 
       // 2. Time-travel queryAsOf, opOutcome, topicLastOpId, admissionStatus, equivocations over RPC
-      const hist = await client.queryAsOf('db', { sql: 'SELECT qty FROM items WHERE id = ?', params: ['a'] }, { opId: op1.id })
+      const hist = await client.queryAsOf('db', { query: "sql", arguments: { sql: 'SELECT qty FROM items WHERE id = ?', params: ['a'] } }, { opId: op1.id })
       expect((hist.value as { rows: unknown[][] }).rows).toEqual([[5]])
       expect(await client.opOutcome(op2.id)).toBe('accepted')
       expect(await client.topicLastOpId('db')).toBe(op2.id)
@@ -125,7 +125,7 @@ describe('Worker RPC bridge for SQL branching, time-travel, social recovery, com
         await freshClient.mergeFacts(await g1Client.exportFacts())
         const restored = await freshClient.completeSocialRecovery()
         expect(restored.restoredEpochs).toBe(1)
-        const rows = (await freshClient.query('db', { sql: 'SELECT qty FROM items WHERE id = ?', params: ['a'] })).value as { rows: unknown[][] }
+        const rows = (await freshClient.query('db', { query: "sql", arguments: { sql: 'SELECT qty FROM items WHERE id = ?', params: ['a'] } })).value as { rows: unknown[][] }
         expect(rows.rows).toEqual([[12]])
       } finally {
         await g1Client.close()

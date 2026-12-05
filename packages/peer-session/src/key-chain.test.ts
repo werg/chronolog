@@ -116,7 +116,7 @@ describe('backward key chain', () => {
     const thin = await snapshotBoot(sa, open, m)
     await expect.poll(() => thin.hasEpochKey(0)).toBe(true)
     for (let ep = 0; ep <= 10; ep++) expect(thin.groups.key('default', ep)).toEqual(sa.groups.key('default', ep))
-    expect(await readEnvelope(thin, epoch0)).toMatchObject({ key: 'n0', value: 'epoch-0 secret' })
+    expect(await readEnvelope(thin, epoch0)).toMatchObject({ command: 'set', arguments: { key: 'n0', value: 'epoch-0 secret' } })
   })
 
   it("from-join history: the same member reads from its join epoch only", async () => {
@@ -201,7 +201,7 @@ describe('backward key chain', () => {
     expect(sa.currentEpoch()).toBe(1)
     expect(sb.groups.key('default', 1)).toEqual(sa.groups.key('default', 1))
     expect(sa.partitionRoots().public).toEqual(sb.partitionRoots().public)
-    await expect.poll(async () => (await sa.query('notes', { key: 'from-b' }) as { value?: unknown } | null)?.value).toBe(2)
+    await expect.poll(async () => (await sa.query('notes', { query: "get", arguments: { key: 'from-b' } }) as { value?: unknown } | null)?.value).toBe(2)
     // One more linked rotation by B, then a member admitted at epoch 2 reads both branches' notes.
     await (await sb.rotateEpoch({ authorTimestampMs: t + 300n })).operation.materialized()
     await sa.mergeFacts(await sb.exportFacts())
@@ -214,9 +214,9 @@ describe('backward key chain', () => {
     const facts = await sa.exportFacts()
     const values = await Promise.all(facts.encryptedEnvelopes.map(env => readEnvelope(thin, env)))
     expect(values).toEqual(expect.arrayContaining([
-      expect.objectContaining({ key: 'base' }),
-      expect.objectContaining({ key: 'from-a' }),
-      expect.objectContaining({ key: 'from-b' }),
+      expect.objectContaining({ command: 'set', arguments: expect.objectContaining({ key: 'base' }) }),
+      expect.objectContaining({ command: 'set', arguments: expect.objectContaining({ key: 'from-a' }) }),
+      expect.objectContaining({ command: 'set', arguments: expect.objectContaining({ key: 'from-b' }) }),
     ]))
     expect(values.every(v => v !== null)).toBe(true)
   })

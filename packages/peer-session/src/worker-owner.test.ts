@@ -40,6 +40,19 @@ it('real MessagePort facade separates durable submission, materialized reads, na
   expect((await f.client.endpoints())[0]?.endpointId).toBe(f.client.endpoint?.endpointId)
 })
 
+it('captured topic heads stay coherent with the held view across later writes', async () => {
+  const f = await fixture(), first = await f.client.command('say', 'reviewed')
+  await first.materialized()
+  const held = await f.client.readView({ provisional: false })
+  try {
+    const next = await f.client.command('say', 'later')
+    await next.materialized()
+    expect(await held.topicLastOpId('messages')).toBe(first.id)
+    expect(await f.session.topicLastOpId('messages')).toBe(next.id)
+  } finally { await held.release() }
+  await expect(held.topicLastOpId('messages')).rejects.toThrow('READ_VIEW_RELEASED')
+})
+
 it('captured reads cannot bypass named-query allowlists or independent event capabilities', async () => {
   const f = await fixture({ capabilities: ['queries'], queries: [] }), op = await f.session.command('say', 'private')
   await op.materialized()
@@ -47,6 +60,7 @@ it('captured reads cannot bypass named-query allowlists or independent event cap
   await expect(f.client.readEvents()).rejects.toThrow('ENDPOINT_CAPABILITY_FORBIDDEN')
   const captured = await f.client.readView()
   await expect(captured.readEvents()).rejects.toThrow('ENDPOINT_CAPABILITY_FORBIDDEN')
+  await expect(captured.topicLastOpId('messages')).rejects.toThrow('ENDPOINT_QUERY_FORBIDDEN')
   await captured.release()
 })
 

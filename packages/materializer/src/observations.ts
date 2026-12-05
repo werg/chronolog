@@ -1,3 +1,4 @@
+import { sandboxOptionsOf } from './sandbox-options.js'
 import { normalizeAuthorityQuery, type AuthorityQuery } from '@chronolog/protocol'
 import type { VerifiedObservationContext } from './observation-context.js'
 import { observationVerificationBudget } from './observation-limits.js'
@@ -38,7 +39,7 @@ export interface ProvedSequenceObservationProjection {
   readonly program: SequenceProgram & {readonly profile: {readonly kind: 'signed-updates' | 'records'}}
 }
 
-export interface OutboxObservationProjection { readonly kind: 'outbox-message'; readonly operation: string; readonly index: number }
+export interface OutboxObservationProjection { readonly kind: 'outbox-message'; readonly requestKey: string; readonly index: number }
 
 export interface AuthorityObservationProjection {readonly kind: 'authority'; readonly query: AuthorityQuery}
 
@@ -49,8 +50,6 @@ export interface ReplayObservationCertificate {
   readonly format: 'chronolog-observation/v1'
   readonly source: string
   readonly replay: {readonly profile:'operation-sequence/v1'; readonly genesisRef:string; readonly historyRef:string; readonly scope:'state'|'control'; readonly observationRefs:readonly string[]}
-  /** Historical exact-operation eligibility only; never current execution authority. */
-  readonly eligibilityRefs?: readonly string[]
   readonly projection: ObservationProjection
   readonly coverage: {readonly sequence:string;readonly count:number}
   readonly result: { readonly present: boolean; readonly value: JsonValue }
@@ -68,41 +67,35 @@ export interface ProofObservationCertificate {
   readonly result: { readonly present: true; readonly value: JsonValue }
 }
 
-export interface NativeObservationCertificate {
+/** A content-opening witness over an ordinary verified source query. It asserts no separate execution semantics. */
+export interface OutboxObservationCertificate {
   readonly format: 'chronolog-observation/v1'
   readonly source: string
-  readonly native: {
-    readonly profile: 'outbox/v1'
-    readonly genesisRef: string
+  readonly outbox: {
+    readonly profile: 'outbox-opening/v2'
     readonly operationRef: string
-    readonly authorityRef: string
+    readonly executionRef: string
     readonly leafRef: string
     readonly siblings: readonly string[]
   }
   readonly projection: OutboxObservationProjection
-  readonly coverage: readonly string[]
+  readonly coverage: { readonly sequence: string; readonly count: number }
   readonly result: { readonly present: boolean; readonly value: JsonValue }
 }
 
-export interface AuthorityObservationCertificate {
-  readonly format: 'chronolog-observation/v1'
-  readonly source: string
-  readonly authority: {readonly profile: 'authority-sequence/v1'; readonly genesisRef: string; readonly historyRef: string}
+export type AuthorityObservationCertificate = ReplayObservationCertificate & {
   readonly projection: AuthorityObservationProjection
-  readonly coverage: {readonly sequence:string;readonly count:number}
-  readonly result: {readonly present: true; readonly value: JsonValue}
 }
 
-export type ObservationCertificate = AuthorityObservationCertificate | ReplayObservationCertificate | ProofObservationCertificate | NativeObservationCertificate
+export type ObservationCertificate = ReplayObservationCertificate | ProofObservationCertificate | OutboxObservationCertificate
 
 export interface VerifiedObservation {
   readonly certificate: ObservationCertificate
   readonly id: string
-  readonly assurance: 'replayed-from-genesis' | 'proved-from-genesis' | 'native-outbox' | 'native-authority'
+  readonly assurance: 'replayed-from-genesis' | 'proved-from-genesis' | 'replayed-outbox'
 }
 
 export interface ObservationVerifierOptions {
-  readonly eligibilityRefs?: readonly string[]
   readonly observationContext?: VerifiedObservationContext
   readonly cas: ContentAddressedStore
   readonly partition?: CasPartition
@@ -134,9 +127,9 @@ export function normalizeObservationProjection(raw: unknown): ObservationProject
   const p = record(raw)
   if (p.kind === 'authority') {keys(p, ['kind', 'query']); return {kind:'authority',query:normalizeAuthorityQuery(p.query)}}
   if (p.kind === 'outbox-message') {
-    keys(p, ['kind', 'operation', 'index'])
-    if (typeof p.operation !== 'string' || !HASH.test(p.operation) || typeof p.index !== 'number' || !Number.isInteger(p.index) || p.index < 0 || p.index >= 256) throw new Error('OBSERVATION_PROJECTION_INVALID')
-    return { kind: 'outbox-message', operation: p.operation, index: p.index }
+    keys(p, ['kind', 'requestKey', 'index'])
+    if (typeof p.requestKey !== 'string' || !HASH.test(p.requestKey) || typeof p.index !== 'number' || !Number.isInteger(p.index) || p.index < 0 || p.index >= 256) throw new Error('OBSERVATION_PROJECTION_INVALID')
+    return { kind: 'outbox-message', requestKey: p.requestKey, index: p.index }
   }
   if (p.kind === 'sequence') { keys(p, ['kind', 'program']); return { kind: 'sequence', program: normalizeSequenceProgram(p.program) } }
   if (p.kind === 'query') {
@@ -155,30 +148,21 @@ export function normalizeObservationProjection(raw: unknown): ObservationProject
 
 export function normalizeObservationCertificate(raw: unknown): ObservationCertificate {
   const c = record(raw)
-  if (Object.hasOwn(c, 'authority')) {
-    keys(c, ['format','source','authority','projection','coverage','result'])
-    const a=record(c.authority), result=record(c.result), projection=normalizeObservationProjection(c.projection),coverage=record(c.coverage)
-    keys(a,['profile','genesisRef','historyRef']);keys(result,['present','value'])
-    keys(coverage,['sequence','count'])
-    if (c.format!=='chronolog-observation/v1' || typeof c.source!=='string' || !HASH.test(c.source) || a.profile!=='authority-sequence/v1' ||
-        typeof a.genesisRef!=='string' || !REF.test(a.genesisRef) || typeof a.historyRef!=='string' || !REF.test(a.historyRef) ||
-        projection.kind!=='authority' || result.present!==true || coverage.sequence!==a.historyRef || typeof coverage.count!=='number' || !Number.isSafeInteger(coverage.count) || coverage.count<0 || coverage.count>MAX_COVERAGE) throw new Error('OBSERVATION_INVALID')
-    return {format:c.format,source:c.source,authority:{profile:a.profile,genesisRef:a.genesisRef,historyRef:a.historyRef},projection,coverage:{sequence:a.historyRef,count:coverage.count},result:{present:true,value:normalizeJsonValue(result.value)}}
-  }
-  if (Object.hasOwn(c, 'native')) {
-    keys(c, ['format', 'source', 'native', 'projection', 'coverage', 'result'])
-    const n = record(c.native), result = record(c.result), projection = normalizeObservationProjection(c.projection)
-    keys(n, ['profile', 'genesisRef', 'operationRef', 'authorityRef', 'leafRef', 'siblings'])
-    keys(result, ['present', 'value'])
-    if (c.format !== 'chronolog-observation/v1' || typeof c.source !== 'string' || !HASH.test(c.source) || n.profile !== 'outbox/v1' ||
-        [n.genesisRef, n.operationRef, n.authorityRef, n.leafRef].some(ref => typeof ref !== 'string' || !REF.test(ref)) ||
+  if (Object.hasOwn(c, 'outbox')) {
+    keys(c, ['format', 'source', 'outbox', 'projection', 'coverage', 'result'])
+    const n = record(c.outbox), result = record(c.result), projection = normalizeObservationProjection(c.projection), coverage = record(c.coverage)
+    keys(n, ['profile', 'operationRef', 'executionRef', 'leafRef', 'siblings'])
+    keys(result, ['present', 'value']); keys(coverage, ['sequence', 'count'])
+    if (c.format !== 'chronolog-observation/v1' || typeof c.source !== 'string' || !HASH.test(c.source) || n.profile !== 'outbox-opening/v2' ||
+        [n.operationRef, n.executionRef, n.leafRef].some(ref => typeof ref !== 'string' || !REF.test(ref)) ||
         !Array.isArray(n.siblings) || n.siblings.length > 8 || n.siblings.some(hash => typeof hash !== 'string' || !REF.test(hash)) ||
-        projection.kind !== 'outbox-message' || !Array.isArray(c.coverage) || c.coverage.length !== 1 || c.coverage[0] !== projection.operation ||
+        projection.kind !== 'outbox-message' || typeof coverage.sequence !== 'string' || !REF.test(coverage.sequence) ||
+        typeof coverage.count !== 'number' || !Number.isSafeInteger(coverage.count) || coverage.count < 0 || coverage.count > MAX_COVERAGE ||
         typeof result.present !== 'boolean') throw new Error('OBSERVATION_INVALID')
     const value = normalizeJsonValue(result.value)
     if (!result.present && value !== null) throw new Error('OBSERVATION_ABSENCE_INVALID')
-    return { format: 'chronolog-observation/v1', source: c.source, projection, coverage: [projection.operation], result: { present: result.present, value },
-      native: { profile: 'outbox/v1', genesisRef: n.genesisRef as string, operationRef: n.operationRef as string, authorityRef: n.authorityRef as string,
+    return { format: 'chronolog-observation/v1', source: c.source, projection, coverage: { sequence: coverage.sequence, count: coverage.count }, result: { present: result.present, value },
+      outbox: { profile: 'outbox-opening/v2', operationRef: n.operationRef as string, executionRef: n.executionRef as string,
         leafRef: n.leafRef as string, siblings: [...n.siblings as string[]] } }
   }
   if (Object.hasOwn(c, 'proof')) {
@@ -186,15 +170,12 @@ export function normalizeObservationCertificate(raw: unknown): ObservationCertif
     const proof = record(c.proof), result = record(c.result)
     keys(proof, ['profile', 'projection', 'authentication', 'verifierRef'])
     keys(result, ['present', 'value'])
-    const rawProjection = normalizeObservationProjection(c.projection)
-    // Historical authority receipts pin older rules. They cannot substitute
-    // for the current native fold until a matching guest is receipt-qualified.
-    if (rawProjection.kind === 'authority') {
+    const claimed = record(c.projection)
+    if (claimed.kind === 'authority')
       throw new Error('OBSERVATION_AUTHORITY_PROOF_UNQUALIFIED')
-    }
+    const rawProjection = normalizeObservationProjection(c.projection)
     if (rawProjection.kind !== 'sequence') throw new Error('OBSERVATION_INVALID')
     const profile = rawProjection.program.profile
-    if (profile.kind === 'authority') throw new Error('OBSERVATION_AUTHORITY_PROOF_UNQUALIFIED')
     const projection: ProvedSequenceObservationProjection = {kind:'sequence',program:{...rawProjection.program,profile}}
     const receipt = (raw: unknown, authentication = false) => {
       const p = record(raw)
@@ -215,10 +196,7 @@ export function normalizeObservationCertificate(raw: unknown): ObservationCertif
       proof: { profile: 'risc0-sequence/v1', projection: receipt(proof.projection), authentication: proof.authentication.map(raw => receipt(raw, true)), verifierRef: proof.verifierRef },
       result: { present: true, value: normalizeJsonValue(result.value) } }
   }
-  const hasEligibility = Object.hasOwn(c, 'eligibilityRefs')
-  keys(c, ['format', 'source', 'replay', 'projection', 'coverage', 'result', ...(hasEligibility ? ['eligibilityRefs'] : [])])
-  if (hasEligibility && (!Array.isArray(c.eligibilityRefs) || c.eligibilityRefs.length < 1 || c.eligibilityRefs.length > 16 ||
-      c.eligibilityRefs.some((ref, i) => typeof ref !== 'string' || !REF.test(ref) || (i > 0 && (c.eligibilityRefs as string[])[i - 1]! >= ref)))) throw new Error('OBSERVATION_ELIGIBILITY_REFS_INVALID')
+  keys(c, ['format', 'source', 'replay', 'projection', 'coverage', 'result'])
   const replay = record(c.replay), result = record(c.result)
   keys(replay, ['profile','genesisRef','historyRef','scope','observationRefs'])
   keys(result, ['present', 'value'])
@@ -231,12 +209,12 @@ export function normalizeObservationCertificate(raw: unknown): ObservationCertif
   const value=normalizeJsonValue(result.value)
   if (!result.present && value!==null) throw new Error('OBSERVATION_ABSENCE_INVALID')
   return {format:'chronolog-observation/v1',source:c.source,replay:{profile:replay.profile,genesisRef:replay.genesisRef,historyRef:replay.historyRef,scope:replay.scope,observationRefs:[...replay.observationRefs as string[]]},
-    ...(hasEligibility?{eligibilityRefs:[...c.eligibilityRefs as string[]]}:{}),projection:normalizeObservationProjection(c.projection),coverage:{sequence:replay.historyRef,count:coverage.count},result:{present:result.present,value}}
+    projection:normalizeObservationProjection(c.projection),coverage:{sequence:replay.historyRef,count:coverage.count},result:{present:result.present,value}}
 
 }
 
 function observationLinks(c: ObservationCertificate): string[] {
-  return ('authority' in c ? [c.authority.genesisRef,c.authority.historyRef] : 'replay' in c ? [c.replay.genesisRef,c.replay.historyRef,...c.replay.observationRefs,...c.eligibilityRefs ?? []] : 'native' in c ? [c.native.genesisRef,c.native.operationRef,c.native.authorityRef,c.native.leafRef] : [c.proof.verifierRef, ...[c.proof.projection, ...c.proof.authentication].flatMap(p => [p.receiptRef, p.journalRef]), ...c.proof.authentication.flatMap(p => p.signaturesRef === undefined ? [] : [p.signaturesRef])]).map(parseCasRef)
+  return ('replay' in c ? [c.replay.genesisRef,c.replay.historyRef,...c.replay.observationRefs] : 'outbox' in c ? [c.outbox.operationRef,c.outbox.executionRef,c.outbox.leafRef] : [c.proof.verifierRef, ...[c.proof.projection, ...c.proof.authentication].flatMap(p => [p.receiptRef, p.journalRef]), ...c.proof.authentication.flatMap(p => p.signaturesRef === undefined ? [] : [p.signaturesRef])]).map(parseCasRef)
 }
 
 export function observationId(certificate: ObservationCertificate): string {
@@ -261,8 +239,8 @@ export async function readObservationCertificate(cas: ContentAddressedStore, ref
 /** Missing and JSON null are different statements. Paths never traverse inherited properties. */
 export function projectObservation(topics: Readonly<Record<string, JsonValue>>, projection: ObservationProjection): ObservationCertificate['result'] {
   const p = normalizeObservationProjection(projection)
-  if (p.kind === 'authority') throw new Error('OBSERVATION_AUTHORITY_REQUIRES_NATIVE')
-  if (p.kind === 'outbox-message') throw new Error('OBSERVATION_OUTBOX_REQUIRES_NATIVE')
+  if (p.kind === 'authority') throw new Error('OBSERVATION_AUTHORITY_REQUIRES_KERNEL')
+  if (p.kind === 'outbox-message') throw new Error('OBSERVATION_OUTBOX_REQUIRES_WITNESS')
   if (p.kind === 'sequence') throw new Error('OBSERVATION_SEQUENCE_REQUIRES_PROFILE')
   if (p.kind === 'query') throw new Error('OBSERVATION_QUERY_REQUIRES_KERNEL')
   if (!Object.hasOwn(topics, p.topic)) return { present: false, value: null }
@@ -291,18 +269,18 @@ export async function createObservationCertificate(replay: ComputationResult, pr
   const {createSequenceObservation}=await import('./observation-sequence-verifier.js')
   const genesis=decodeLogGenesis(shape.genesisBytes)
   return createSequenceObservation({genesis,operations:(await readReplayHistory(options.cas,history,'public')).map(e=>e.signed),projection,scope:shape.scope,
-    cas:options.cas,observationRefs:shape.observationRefs,...(options.eligibilityRefs?{eligibilityRefs:options.eligibilityRefs}:{}),
+    cas:options.cas,observationRefs:shape.observationRefs,
     fuelBudget:observationVerificationBudget(genesis.limits.maxFuel),maxMemoryBytes:genesis.limits.maxMemoryBytes,...(options.sandboxOptions?{sandboxOptions:options.sandboxOptions}:{})})
 }
 
 /** Verification says nothing about disclosure permission or target-local authority. */
 export async function verifyObservationCertificate(raw: unknown, options: ObservationVerifierOptions): Promise<VerifiedObservation> {
   const candidate = normalizeObservationCertificate(raw)
-  if ('native' in candidate || 'authority' in candidate) {
+  if ('outbox' in candidate) {
     const { verifyPublicObservation } = await import('./observation-verifier.js')
     const ref = await putObservationCertificate(options.cas, candidate)
-    await verifyPublicObservation({ ref, cas: options.cas, fuelBudget: OBSERVATION_LIMITS.maxProofFuel, maxMemoryBytes: 256 * 1024 * 1024, ...options.sandboxOptions })
-    return { certificate: candidate, id: ref, assurance: 'native' in candidate ? 'native-outbox' : 'native-authority' }
+    await verifyPublicObservation({ ref, cas: options.cas, fuelBudget: OBSERVATION_LIMITS.maxProofFuel, maxMemoryBytes: 256 * 1024 * 1024, sandboxOptions: sandboxOptionsOf(options.sandboxOptions) })
+    return { certificate: candidate, id: ref, assurance: 'replayed-outbox' }
   }
   if ('proof' in candidate) {
     const { verifyProofObservation } = await import('./observation-proof-verifier.js')
@@ -333,11 +311,11 @@ export function resolveObservationCoverage(certificates: readonly ObservationCer
 } {
   if (certificates.length === 0) return { required: [], sufficient: [], status: 'pending' }
   const values = certificates.map(normalizeObservationCertificate)
-  if(values.some(c=>'authority' in c || 'replay' in c))throw new Error('OBSERVATION_VERIFIED_CONTEXT_REQUIRED')
+  if(values.some(c=>'replay' in c || 'outbox' in c))throw new Error('OBSERVATION_VERIFIED_CONTEXT_REQUIRED')
   const first = values[0]!
   if (values.some(c => c.source !== first.source || canonicalJson(c.projection as unknown as JsonValue) !== canonicalJson(first.projection as unknown as JsonValue))) throw new Error('OBSERVATION_SCOPE_MISMATCH')
-  const required = joinObservationCoverage([sourceCoverage,...values.map(c => 'authority' in c || 'replay' in c?[]:c.coverage)])
-  const sufficient = values.filter(c => !('authority' in c) && !('replay' in c) && observationCoverageRelation(c.coverage, required) === 'equal').sort((a, b) => observationId(a) < observationId(b) ? -1 : observationId(a) > observationId(b) ? 1 : 0)
+  const required = joinObservationCoverage([sourceCoverage,...values.map(c => 'replay' in c || 'outbox' in c?[]:c.coverage)])
+  const sufficient = values.filter(c => !('replay' in c) && !('outbox' in c) && observationCoverageRelation(c.coverage, required) === 'equal').sort((a, b) => observationId(a) < observationId(b) ? -1 : observationId(a) > observationId(b) ? 1 : 0)
   if (sufficient.length > 1 && sufficient.some(c => canonicalJson(c.result) !== canonicalJson(sufficient[0]!.result))) throw new Error('OBSERVATION_EQUIVALENCE_FAILURE')
   return { required, sufficient, status: sufficient.length > 0 ? 'sufficient' : 'reconciling' }
 }
@@ -359,7 +337,7 @@ export class ObservationEvidence {
     const { VerifiedObservationContext } = await import('./observation-context.js')
     const context = await VerifiedObservationContext.verify([id], { cas: this.#options.cas, fuelBudget: Number.MAX_SAFE_INTEGER,
       maxMemoryBytes: 512 * 1024 * 1024, ...(this.#options.sandboxOptions === undefined ? {} : { sandboxOptions: this.#options.sandboxOptions }) })
-    const verified: VerifiedObservation = { certificate: c, id, assurance: 'authority' in c ? 'native-authority' : 'native' in c ? 'native-outbox' : 'proof' in c ? 'proved-from-genesis' : 'replayed-from-genesis' }
+    const verified: VerifiedObservation = { certificate: c, id, assurance: 'outbox' in c ? 'replayed-outbox' : 'proof' in c ? 'proved-from-genesis' : 'replayed-from-genesis' }
     this.#entries.set(id, structuredClone(verified))
     this.#context = this.#context === undefined ? context : VerifiedObservationContext.join([this.#context, context])
     return structuredClone(verified)
@@ -389,16 +367,14 @@ export function observationKnowledgeDomain(c: ObservationCertificate): string {
   return observationProjectionDomain(c.projection)
 }
 
-/** A valid native message is also an eligible source execution input. Its own
- * predicate still requires only point coverage, independent of ordinary replay. */
+/** Opening a ciphertext inherits the independently verified execution dependency's coverage. */
 export function observationKnowledgeContributions(c: ObservationCertificate): readonly string[] {
-  if (observationKnowledgeDomain(c)==='authority') return ['authority', 'execution']
-  return 'native' in c && c.result.present ? [observationKnowledgeDomain(c), 'execution'] : [observationKnowledgeDomain(c)]
+  if (observationKnowledgeDomain(c) === 'authority') return ['authority', 'execution']
+  return [observationKnowledgeDomain(c)]
 }
 
 /** Only protocol-defined independent semantics can introduce a distinct knowledge domain. */
 export function observationProjectionDomain(projection: ObservationProjection): string {
-  if (projection.kind === 'authority' || (projection.kind==='sequence' && projection.program.profile.kind==='authority')) return 'authority'
-  if (projection.kind === 'outbox-message') return 'outbox:' + projection.operation
+  if (projection.kind === 'authority') return 'authority'
   return projection.kind === 'sequence' && projection.program.profile.kind === 'signed-updates' ? 'authored' : 'execution'
 }

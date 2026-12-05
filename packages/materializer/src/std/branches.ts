@@ -1,5 +1,6 @@
 /** Cooperative branch notices and destination-controlled import permissions. */
 export const STD_BRANCHES_SOURCE = `
+import { componentProgram } from 'chronolog/reducer';
 const HEX32 = /^[0-9a-f]{64}$/;
 const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 
@@ -13,7 +14,7 @@ function branchesOf(state) {
  * destination's administrators review the notice and separately select operation hashes or
  * include the branch. Signature/provenance validation of imports belongs to the protocol.
  */
-export const registeredBranches = {
+export const registeredBranchesComponent = {
   reduce(state, tx, ctx) {
     if (tx.logId !== ctx.logId || tx.importedFrom !== undefined) return { ok: false, code: 'branch_management_local_only' };
     const input = tx.payload;
@@ -72,10 +73,10 @@ export const registeredBranches = {
   },
   query(state, input) {
     const branches = branchesOf(state);
-    if (input && typeof input === 'object' && typeof input.logId === 'string') {
+    if (input && input.query === 'get' && typeof input.logId === 'string') {
       return own(branches, input.logId) ? branches[input.logId] : null;
     }
-    if (input && input.kind === 'list') return Object.keys(branches).sort().map(id => branches[id]);
+    if (input && input.query === 'list') return Object.keys(branches).sort().map(id => branches[id]);
     return { branches };
   },
   describe() {
@@ -100,6 +101,9 @@ export const registeredBranches = {
     };
   },
 };
+
+
+export const registeredBranches = componentProgram(registeredBranchesComponent);
 
 export default registeredBranches;
 `.trimStart()

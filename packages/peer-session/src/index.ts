@@ -34,7 +34,8 @@ export type {
   CheckpointBootstrapSnapshot,
 } from './session.js'
 export type * from './session-types.js'
-export type { SessionObservations, ObservationPacket } from './observations.js'
+export { ObservationInputsRequiredError } from './observation-errors.js'
+export type { SessionObservations, ObservationPacket, ObservationVerificationStep } from './observations.js'
 export type { ObservationCertificate, ObservationProjection, VerifiedObservation } from '@chronolog/materializer'
 export type { SnapshotDelta, SnapshotRejection, SnapshotTraceEvent } from './snapshot.js'
 export type { KeyGroupTraceEvent, GroupVisibility, VisibleMember, InvitationCapsule, PrepareInvitationInput, ReceiveBridgeCapsule, DeviceBridgeCapsule } from './key-groups.js'
@@ -250,9 +251,13 @@ export { followObservation } from './sharing.js'
 export type { SessionOutbox, OutboxMessageInput } from './outbox.js'
 export { sealOutboxBatch, openOutboxMessage } from '@chronolog/crypto'
 
-export type {SessionAuthority} from './native-authority.js'
-export {authorityCommandId,normalizeAuthorityCommand,normalizeAuthorityQuery,
-  type AuthorityCommand,type AuthorityQuery,type NativeAuthorityPolicy} from '@chronolog/protocol'
+export type {SessionAuthority} from './authority.js'
+export {
+  AUTHORITY_PROGRAM_REF, AUTHORITY_INTERPRETATION_REF, OUTBOX_PROGRAM_REF,
+  authorityCommandId, authorityPolicyOf, outboxPolicyOf,
+  normalizeAuthorityCommand, normalizeAuthorityQuery, normalizeAuthorityPolicy, normalizeOutboxPolicy,
+  type AuthorityCommand, type AuthorityQuery, type AuthorityPolicy,
+} from '@chronolog/protocol'
 export {
   createCrossLogWatcher,
   type CrossLogWatchMode,
@@ -265,3 +270,5 @@ export {
   type CrossLogWatcher,
 } from './cross-log.js'
 
+
+export * from './application-binding.js'

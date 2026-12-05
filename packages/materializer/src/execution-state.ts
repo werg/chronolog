@@ -1,12 +1,10 @@
-import { isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
+import { commandRequestKey, operationRequestIdentity, operationRequestIntent, type CommandRequestScope, isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
 import {
   assertCanonicalCbor,
   bytesToHex,
   DEFAULT_DECODE_LIMITS,
   encodeCanonicalCbor,
   hexToBytes,
-  sha256Sync,
-  utf8,
   type CborValue,
 } from '@chronolog/canonical'
 import type { ExecutionState, OperationCore } from '@chronolog/protocol'
@@ -34,6 +32,7 @@ export interface ExecutionReceipt {
   readonly topics: readonly string[]
   readonly logId: string
   readonly operationId: string
+  readonly requestKey: string
 }
 
 /** A leaf is indivisible; a history marker is retained only with its entire selected footprint. */
@@ -48,11 +47,19 @@ export interface OpExecutionEntry {
   readonly effect?: ExecutionEffect
 }
 
-/** Per-handle execution record: first claiming opId and optional applied-effect footprint. */
-export interface HandleExecutionEntry {
-  readonly opId?: string
-  readonly effect?: ExecutionEffect
-}
+/** A claimed request retains its first fact and complete intent; imported effects may stand alone. */
+export type HandleExecutionEntry =
+  | {
+    readonly opId: string
+    /** Semantic signed intent, excluding transport nonce/signature; retained for identical retries. */
+    readonly payload: string
+    readonly effect?: ExecutionEffect
+  }
+  | {
+    readonly opId?: undefined
+    readonly payload?: undefined
+    readonly effect: ExecutionEffect
+  }
 
 export interface ExecutionPartitionDescriptor {
   readonly opsRoot: string | null
@@ -111,7 +118,9 @@ export class PortableExecutionReader implements ExecutionPartitionReader {
     this.#id = id
     this.#root = portable.root
     this.#ops = new Map(portable.ops)
-    this.#handles = new Map(portable.handles)
+    this.#handles = new Map(portable.handles.map(([handle, entry]) => [
+      handle, completeHandleEntry(entry.opId, entry.payload, entry.effect),
+    ]))
     this.#topicHeads = new Map(portable.topicHeads)
     this.#authorHeads = new Map(portable.authorHeads)
   }
@@ -140,11 +149,11 @@ export class ExecutionMissingDependencyError extends Error {
   }
 }
 
-const EXEC_TAG = 'chronolog-exec/v2'
+const EXEC_TAG = 'chronolog-exec/v3'
 const OPS_ROOT_TAG = 'chronolog-exec-ops/v2'
 const OPS_BUCKET_TAG = 'chronolog-exec-ops-bucket/v2'
 const HANDLES_ROOT_TAG = 'chronolog-exec-handles/v2'
-const HANDLES_BUCKET_TAG = 'chronolog-exec-handles-bucket/v2'
+const HANDLES_BUCKET_TAG = 'chronolog-exec-handles-bucket/v3'
 const BUCKETS = 256
 const HEX = /^[0-9a-f]{64}$/u
 const DECIMAL = /^(?:0|[1-9][0-9]*)$/u
@@ -215,7 +224,7 @@ function decodeEffect(raw: unknown): ExecutionEffect {
 function encodeReceipt(opId: string, receipt: ExecutionReceipt): CborValue {
   if ((receipt.outcome !== 'accepted' && receipt.outcome !== 'rejected') ||
       (receipt.code !== null && typeof receipt.code !== 'string') ||
-      receipt.stamp.opId !== opId || !isSigningPublicKeyHex(receipt.stamp.author) || !HEX.test(receipt.logId) ||
+      receipt.stamp.opId !== opId || !isSigningPublicKeyHex(receipt.stamp.author) || !HEX.test(receipt.logId) || !HEX.test(receipt.requestKey) ||
       !Number.isSafeInteger(receipt.stamp.generation) || receipt.stamp.generation < 0 ||
       !DECIMAL.test(receipt.stamp.authorTimestampMs) || receipt.stamp.authorTimestampMs.length > 20) return invalid()
   const ts = BigInt(receipt.stamp.authorTimestampMs)
@@ -230,11 +239,12 @@ function encodeReceipt(opId: string, receipt: ExecutionReceipt): CborValue {
     [...topics],
     hexToBytes(receipt.logId),
     receipt.operationId,
+    hexToBytes(receipt.requestKey),
   ]
 }
 
 function decodeReceipt(opId: string, raw: unknown): ExecutionReceipt {
-  if (!Array.isArray(raw) || raw.length !== 8) return invalid()
+  if (!Array.isArray(raw) || raw.length !== 9) return invalid()
   const outcome = raw[0] === 0n ? 'accepted' : raw[0] === 1n ? 'rejected' : invalid()
   const code = raw[1] === null ? null : typeof raw[1] === 'string' ? raw[1] : invalid()
   const generation = assertNonNegSafeInt(raw[2])
@@ -250,6 +260,7 @@ function decodeReceipt(opId: string, raw: unknown): ExecutionReceipt {
     topics,
     logId,
     operationId: raw[7],
+    requestKey: assertBytes32(raw[8]),
   }
 }
 
@@ -286,14 +297,30 @@ function decodeOpsBucket(bytes: Uint8Array): Map<string, OpExecutionEntry> {
   return out
 }
 
+/** Keep persisted and live request bindings equally complete, including worker projections. */
+function completeHandleEntry(
+  opId: string | undefined,
+  payload: string | undefined,
+  effect: ExecutionEffect | undefined,
+): HandleExecutionEntry {
+  if (opId === undefined) {
+    if (payload !== undefined || effect === undefined) return invalid()
+    return { effect }
+  }
+  if (payload === undefined) return invalid()
+  return { opId: assertHex32(opId), payload: assertHex32(payload), ...(effect === undefined ? {} : { effect }) }
+}
+
 function encodeHandlesBucket(entries: ReadonlyMap<string, HandleExecutionEntry>): Uint8Array {
   const keys = [...entries.keys()].sort()
   const list: CborValue[] = keys.map(handle => {
-    const entry = entries.get(handle)!
+    const value = entries.get(handle)!
+    const entry = completeHandleEntry(value.opId, value.payload, value.effect)
     return [
       hexToBytes(assertHex32(handle)),
       entry.opId === undefined ? null : hexToBytes(assertHex32(entry.opId)),
       entry.effect === undefined ? null : encodeEffect(entry.effect),
+      entry.payload === undefined ? null : hexToBytes(assertHex32(entry.payload)),
     ]
   })
   return encodeCanonicalCbor([HANDLES_BUCKET_TAG, list])
@@ -305,17 +332,14 @@ function decodeHandlesBucket(bytes: Uint8Array): Map<string, HandleExecutionEntr
   const out = new Map<string, HandleExecutionEntry>()
   let prev = ''
   for (const item of raw[1]) {
-    if (!Array.isArray(item) || item.length !== 3) return invalid()
+    if (!Array.isArray(item) || item.length !== 4) return invalid()
     const handle = assertBytes32(item[0])
     if (prev.length > 0 && prev >= handle) return invalid()
     prev = handle
     const opId = item[1] === null ? undefined : assertBytes32(item[1])
     const effect = item[2] === null ? undefined : decodeEffect(item[2])
-    if (opId === undefined && effect === undefined) return invalid()
-    out.set(handle, {
-      ...(opId === undefined ? {} : { opId }),
-      ...(effect === undefined ? {} : { effect }),
-    })
+    const payload = item[3] === null ? undefined : assertBytes32(item[3])
+    out.set(handle, completeHandleEntry(opId, payload, effect))
   }
   return out
 }
@@ -783,9 +807,10 @@ export class LiveExecutionPartition {
   }
 
   setHandle(handle: string, entry: HandleExecutionEntry): void {
+    const complete = completeHandleEntry(entry.opId, entry.payload, entry.effect)
     const prev = this.#liveHandles.get(handle)
     this.#handlesUndo.push({ key: handle, prev })
-    this.#liveHandles.set(handle, entry)
+    this.#liveHandles.set(handle, complete)
     this.#touchedHandles.add(handle)
     const b = bucketOf(handle)
     this.#liveHandlesByBucket[b]!.add(handle)
@@ -1124,13 +1149,18 @@ export function executionAuthorHead(cas: ContentAddressedStore, view: ExecutionS
   return latest
 }
 
-/** Fixed-size canonical key, preserving the immutable original log namespace. */
-export function executionHandle(logId: string, visibility: 'public' | 'encrypted', author: string, operationId: string): string {
-  return bytesToHex(sha256Sync(utf8(JSON.stringify([logId, visibility, author, operationId]))))
+/** Canonical application request key shared with effect identities and retry indexes. */
+export function executionHandle(logId: string, scope: CommandRequestScope, author: string, operationId: string): string {
+  return commandRequestKey({ logId, topic: 'application', scope, author, commandId: operationId })
+}
+
+/** Re-signing/repacking a request does not change the application's logical intent. */
+export function coreExecutionIntent(core: OperationCore): string {
+  return operationRequestIntent(core)
 }
 
 export function coreExecutionHandle(core: OperationCore): string {
-  return executionHandle(bytesToHex(core.logId), core.visibility, bytesToHex(core.author), core.operationId)
+  return commandRequestKey(operationRequestIdentity(core))
 }
 
 export function executionEpochKey(logId: string, group: string, epoch: number): string {

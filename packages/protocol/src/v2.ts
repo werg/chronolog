@@ -5,6 +5,8 @@ import {
   compareBytes,
   decodeCanonicalCbor,
   DEFAULT_DECODE_LIMITS,
+  JSON_MAX_VALUES,
+  JSON_VALUE_LIMITS,
   encodeCanonicalCbor,
   equalBytes,
   hashDomainSync,
@@ -46,8 +48,8 @@ export type JsonValue = null | boolean | number | string | readonly JsonValue[] 
 export type EventPayload = JsonValue
 
 /**
- * Maximum canonical JSON byte length for one application event payload or command/query input.
- * Matches `canonicalJson`'s 64 KiB default bound so post-quantum payloads carrying multiple
+ * Maximum canonical JSON byte length for one emitted application event payload.
+ * Command/query arguments use the larger JSON_VALUE_LIMITS domain. Events carrying multiple
  * ML-DSA-65 public keys (3,904 hex chars each) and ML-KEM-768 sealed boxes fit without clipping.
  */
 export const MAX_EVENT_BYTES = 65_536
@@ -162,8 +164,8 @@ export interface TopicBinding {
    * Fuel policy of every invocation of this binding (`reduce`, `query`, `authorize`, `verify`,
    * `admit`, ...): one budget per top-level invocation, shared by its nested queries and host
    * bridges. Omitted means `'inherit'` (metered at genesis `limits.maxFuel`). `unmetered` applies
-   * only when the binding's resolved module hash is on `$reducers.unmetered` (or is a standard
-   * module); otherwise the binding runs metered at the inherited budget.
+   * only when the binding's resolved module hash is explicitly on `$reducers.unmetered`,
+   * including standard modules; otherwise the binding runs at the inherited metered budget.
    */
   readonly fuel?: FuelPolicy
   /**
@@ -299,7 +301,7 @@ export interface ReducersConfig {
   readonly fuelPolicy?: number
   /**
    * Module and package hashes (`cas:sha256-<hex>`, strictly ascending) whose bindings may run
-   * unmetered. Standard modules are on it implicitly. Edited by administrators only.
+   * unmetered. Every module, including a standard module, requires an explicit entry. Edited by administrators only.
    */
   readonly unmetered?: readonly string[]
   /**
@@ -332,9 +334,28 @@ export interface GenesisLimits {
 /** Canonical CAS roots of the execution state held for each consensus partition. */
 export type ExecutionState = Readonly<Record<string, string>>
 
+/** Immutable interpreter code, authenticated by genesis. Dependencies live in its pinned package. */
+export interface InterpretationBinding {
+  readonly module: string
+  readonly export: string
+  readonly config?: JsonValue
+}
+
+export function normalizeInterpretationBinding(raw: unknown): InterpretationBinding {
+  protocolInvariant(raw !== null && typeof raw === 'object' && !Array.isArray(raw), 'SCHEMA_INVALID', 'Invalid interpretation binding')
+  const value = raw as Record<string, unknown>
+  protocolInvariant(Object.keys(value).every(key => ['module', 'export', 'config'].includes(key)) &&
+    typeof value.module === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(value.module) &&
+    typeof value.export === 'string' && /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/u.test(value.export),
+  'SCHEMA_INVALID', 'Interpretation requires a pinned module and export')
+  return { module: value.module, export: value.export,
+    ...(value.config === undefined ? {} : { config: normalizeJsonValue(value.config) }) }
+}
+
 export interface LogGenesis {
   readonly version: 1
   readonly privateLog: boolean
+  readonly interpretation?: InterpretationBinding
   readonly initialTopics: Readonly<Record<string, JsonValue>>
   readonly limits: GenesisLimits
   readonly salt: Uint8Array
@@ -480,10 +501,12 @@ function defineOwnProp<T>(target: Record<string, T>, key: string, value: T): voi
  * below them: 16,384 used to cap a JSON state map at a few thousand entries and a SQL batch at
  * ~3,000 rows, far before any byte limit.
  */
-export const JSON_MAX_VALUES = 1_000_000
+export { JSON_MAX_VALUES, JSON_VALUE_LIMITS } from '@chronolog/canonical'
 
-export function normalizeJsonValue(value: unknown, limits: { readonly maxDepth?: number; readonly maxNodes?: number } = {}): JsonValue {
-  const maxDepth = limits.maxDepth ?? 32
+export interface JsonTraversalLimits { readonly maxDepth?: number; readonly maxNodes?: number }
+
+export function normalizeJsonValue(value: unknown, limits: JsonTraversalLimits = {}): JsonValue {
+  const maxDepth = limits.maxDepth ?? JSON_VALUE_LIMITS.maxDepth
   const maxNodes = limits.maxNodes ?? JSON_MAX_VALUES
   let nodes = 0
   const visit = (v: unknown, depth: number): JsonValue => {
@@ -523,8 +546,8 @@ export function normalizeJsonValue(value: unknown, limits: { readonly maxDepth?:
 }
 
 /** Encode a normalized JsonValue into deterministic CBOR (integers as bigint; non-integer floats as tagged canonical string map). */
-export function jsonToCbor(value: JsonValue): CborValue {
-  const normalized = normalizeJsonValue(value)
+export function jsonToCbor(value: JsonValue, limits: JsonTraversalLimits = {}): CborValue {
+  const normalized = normalizeJsonValue(value, limits)
   const convert = (v: JsonValue): CborValue => {
     if (v === null || typeof v === 'boolean' || typeof v === 'string') return v
     if (typeof v === 'number') {
@@ -539,7 +562,7 @@ export function jsonToCbor(value: JsonValue): CborValue {
   return convert(normalized)
 }
 
-export function cborToJson(value: CborValue): JsonValue {
+export function cborToJson(value: CborValue, limits: JsonTraversalLimits = {}): JsonValue {
   const convert = (v: CborValue): JsonValue => {
     if (v === null || typeof v === 'boolean' || typeof v === 'string') return v
     if (typeof v === 'bigint') {
@@ -563,7 +586,7 @@ export function cborToJson(value: CborValue): JsonValue {
     }
     throw new ProtocolError('SCHEMA_INVALID', 'Unsupported CBOR value in JSON bridge')
   }
-  return normalizeJsonValue(convert(value))
+  return normalizeJsonValue(convert(value), limits)
 }
 
 export function encodeCanonicalJsonCbor(value: JsonValue): Uint8Array {
@@ -871,6 +894,9 @@ export function encodeLogGenesis(genesis: LogGenesis): Uint8Array {
     [3n, limitsCbor],
     [4n, genesis.salt],
   ])
+  if (genesis.interpretation !== undefined) {
+    map.set(7n, jsonToCbor(normalizeInterpretationBinding(genesis.interpretation) as unknown as JsonValue))
+  }
   if (genesis.executionState !== undefined) {
     protocolInvariant(Object.keys(genesis.executionState).length === 1 &&
       typeof genesis.executionState.public === 'string' && CAS_REF_PATTERN.test(genesis.executionState.public),
@@ -886,8 +912,8 @@ export function encodeLogGenesis(genesis: LogGenesis): Uint8Array {
 
 export function decodeLogGenesis(bytes: Uint8Array): LogGenesis {
   const raw = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
-  protocolInvariant(raw instanceof Map && raw.size >= 5 && raw.size <= 7 &&
-    [0n, 1n, 2n, 3n, 4n].every(key => raw.has(key)) && [...raw.keys()].every(key => typeof key === 'bigint' && key >= 0n && key <= 6n),
+  protocolInvariant(raw instanceof Map && raw.size >= 5 && raw.size <= 8 &&
+    [0n, 1n, 2n, 3n, 4n].every(key => raw.has(key)) && [...raw.keys()].every(key => typeof key === 'bigint' && key >= 0n && key <= 7n),
   'SCHEMA_INVALID', 'Invalid genesis map')
   const map = raw as ReadonlyMap<CborMapKey, CborValue>
   protocolInvariant(map.get(0n) === 1n, 'UNSUPPORTED_VERSION', 'Unsupported genesis version')
@@ -923,6 +949,7 @@ export function decodeLogGenesis(bytes: Uint8Array): LogGenesis {
     salt: salt.slice(),
     ...(map.has(5n) ? { branch: branchLineageFromCbor(map.get(5n)!, false) } : {}),
     ...(map.has(6n) ? { executionState: { public: map.get(6n) as string } } : {}),
+    ...(map.has(7n) ? { interpretation: normalizeInterpretationBinding(cborToJson(map.get(7n)!)) } : {}),
   }
   protocolInvariant(equalBytes(encodeLogGenesis(genesis), bytes), 'CBOR_NON_CANONICAL', 'Genesis bytes not canonical')
   return genesis
@@ -1367,7 +1394,7 @@ export function assertHex32(value: string, label = 'hash'): string {
 
 export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
   // The suffix versions Chronolog's host bridge and kernel semantics independently of QuickJS.
-  js: 'quickjs-ng@0.32.0-chronolog.3',
+  js: 'quickjs-ng@0.32.0-chronolog.4',
   builtins: Object.freeze({
     'chronolog:crypto': 'crypto@4',
     'chronolog:cas': 'cas@1',
@@ -1386,7 +1413,7 @@ export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
  */
 export const DEFAULT_GENESIS_LIMITS: GenesisLimits = Object.freeze({
   maxMemoryBytes: 256 * 1024 * 1024,
-  maxTopicStateBytes: 16 * 1024 * 1024,
+  maxTopicStateBytes: JSON_VALUE_LIMITS.maxBytes,
   maxUpdatesPerOp: 64,
   maxFuel: 200_000,
 })

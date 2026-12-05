@@ -1,3 +1,5 @@
+import { STD_AUTHORITY_SOURCE } from './std/authority.js'
+import { STD_INTERPRETATION_SOURCE } from './std/interpretation.js'
 import { STD_RETENTION_SOURCE } from './std/retention.js'
 import { STD_OUTBOX_SOURCE } from './std/outbox.js'
 import { STD_EXPORTS_SOURCE } from './std/exports.js'
@@ -834,6 +836,7 @@ export function groupBoxPolicy(column, groupIdColumn, groupsTopic = 'groups', op
 `.trimStart()
 
 export const STD_SQL_SOURCE = `
+import { componentProgram } from 'chronolog/reducer';
 import { openDb } from 'chronolog:sqlite';
 import { applyRls, enableAuditLog, ensureConflictsTable, getOwnedTables, queryAuditHistory, recordConflict, recordTableOwners, stampRowOp } from 'chronolog/rls';
 
@@ -1069,7 +1072,7 @@ function mergeRlsPolicies(existing, incoming) {
  * - Admin DDL (mode:'admin') and non-admin user-owned dynamic table & view DDL (mode:'user')
  * - Multiple topics in one chain can each bind chronolog/sql for independent hash-addressed databases
  */
-export const sqlDatabase = {
+export const sqlDatabaseComponent = {
   reduce(state, tx, ctx) {
     const cur = normalizeSqlState(state, ctx.config);
     const input = tx.payload;
@@ -1316,8 +1319,8 @@ export const sqlDatabase = {
         allowUserDdl: cur.allowUserDdl,
       };
     }
-    const kind = typeof input === 'object' ? (input.query || input.kind || input.action) : null;
-    if (typeof input === 'object' && typeof input.sql === 'string') {
+    const kind = typeof input === 'object' ? (typeof input.query === 'string' ? input.query : typeof input.sql === 'string' ? 'sql' : null) : null;
+    if (kind === 'sql' && typeof input.sql === 'string') {
       const db = openDb(cur.dbRoot);
       try {
         const res = db.query(input.sql, Array.isArray(input.params) ? input.params : []);
@@ -1342,10 +1345,14 @@ export const sqlDatabase = {
         const hasTable = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_chronolog_conflicts'", []);
         if (hasTable.rows.length === 0) return { dbRoot: cur.dbRoot, conflicts: [] };
         const unresolvedOnly = input && input.unresolvedOnly !== false;
-        const sql = unresolvedOnly
-          ? 'SELECT op_id, author, author_time, code, detail, payload_json, resolved, resolution FROM _chronolog_conflicts WHERE resolved = 0 ORDER BY author_time DESC'
-          : 'SELECT op_id, author, author_time, code, detail, payload_json, resolved, resolution FROM _chronolog_conflicts ORDER BY author_time DESC';
-        const res = db.query(sql, []);
+        if (input.opId !== undefined && (typeof input.opId !== 'string' || !/^[0-9a-f]{64}$/.test(input.opId))) ctx.reject('sql:invalid_conflict_id');
+        const clauses = [];
+        const params = [];
+        if (unresolvedOnly) clauses.push('resolved = 0');
+        if (input.opId !== undefined) { clauses.push('op_id = ?'); params.push(input.opId); }
+        const sql = 'SELECT op_id, author, author_time, code, detail, payload_json, resolved, resolution FROM _chronolog_conflicts'
+          + (clauses.length ? ' WHERE ' + clauses.join(' AND ') : '') + ' ORDER BY author_time DESC';
+        const res = db.query(sql, params);
         return {
           dbRoot: cur.dbRoot,
           conflicts: res.rows.map(r => ({
@@ -1422,134 +1429,56 @@ export const sqlDatabase = {
   },
 
   describe() {
-    const scalarParam = {
-      anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }],
-    };
-    const statementSchema = {
-      anyOf: [
-        { type: 'string' },
-        {
-          type: 'object',
-          properties: {
-            sql: { type: 'string' },
-            params: { type: 'array', items: scalarParam },
-          },
-          required: ['sql'],
-        },
-      ],
-    };
+    const text = { type: 'string' };
+    const boolean = { type: 'boolean' };
+    const integer = { type: 'integer', minimum: 0 };
+    const scalar = { anyOf: [text, { type: 'number' }, boolean, { type: 'null' }] };
+    const nullableText = { anyOf: [text, { type: 'null' }] };
+    const hash = { type: 'string', pattern: '^[0-9a-f]{64}$' };
+    const object = (properties, required = []) => ({ type: 'object', properties, required });
+    const array = items => ({ type: 'array', items });
+    const row = { ...object({}), additionalProperties: scalar };
+    const params = array(scalar);
+    const statements = array({ anyOf: [text, object({ sql: text, params }, ['sql'])] });
+    const events = array(object({ topic: text, payload: true }, ['topic']));
+    const policies = { ...object({}), additionalProperties: { anyOf: [
+      object({ insert: nullableText, update: nullableText, delete: nullableText }), { type: 'null' },
+    ] } };
+    const expectation = object({ exists: boolean, rowCount: integer, minRows: integer, maxRows: integer, firstValue: scalar, equals: array(array(scalar)) });
+    const condition = { anyOf: [
+      object({ sql: text, params, code: text, expect: expectation }, ['sql']),
+      object({ kind: { type: 'string', enum: ['based_on_row'] }, table: text, where: row, lastOpId: nullableText, code: text }, ['kind', 'table', 'where', 'lastOpId']),
+      object({ kind: { type: 'string', enum: ['row_matches'] }, table: text, where: row, expect: row, code: text }, ['kind', 'table', 'where', 'expect']),
+    ] };
+    const transaction = { statements, preconditions: array(condition), postconditions: array(condition), events,
+      onPreconditionFailed: { type: 'string', enum: ['record_conflict'] } };
     return {
       commands: [
-        {
-          name: 'exec',
-          description: 'Execute a deterministic SQL transaction with optional atomic preconditions under write RLS.',
-          input: {
-            type: 'object',
-            properties: {
-              mode: { type: 'string', enum: ['user', 'admin'] },
-              preconditions: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    sql: { type: 'string' },
-                    params: { type: 'array', items: scalarParam },
-                    code: { type: 'string' },
-                  },
-                  required: ['sql'],
-                },
-              },
-              postconditions: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    sql: { type: 'string' },
-                    params: { type: 'array', items: scalarParam },
-                    code: { type: 'string' },
-                  },
-                  required: ['sql'],
-                },
-              },
-              statements: { type: 'array', items: statementSchema },
-              events: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: { topic: { type: 'string' } },
-                  required: ['topic'],
-                },
-              },
-            },
-          },
-        },
-        {
-          name: 'migrate',
-          description: 'Run administrator DDL migrations and optionally install write RLS policies atomically.',
-          input: {
-            type: 'object',
-            properties: {
-              statements: { type: 'array', items: statementSchema },
-              schemaVersion: { type: 'integer' },
-              allowUserDdl: { type: 'boolean' },
-            },
-          },
-        },
-        {
-          name: 'setRls',
-          description: 'Install or update Postgres-style write RLS policies (administrator only).',
-          input: {
-            type: 'object',
-            properties: {
-              policies: { type: 'object', properties: {} },
-            },
-            required: ['policies'],
-          },
-        },
-        {
-          name: 'setConfig',
-          description: 'Update SQL topic configuration such as allowUserDdl (administrator only).',
-          input: {
-            type: 'object',
-            properties: {
-              allowUserDdl: { type: 'boolean' },
-            },
-          },
-        },
+        { name: 'exec', description: 'Execute a deterministic SQL transaction with atomic guards and write RLS.',
+          input: object({ ...transaction, mode: { type: 'string', enum: ['user', 'admin'] }, sql: text, params, requiredScope: text }) },
+        { name: 'migrate', description: 'Run administrator DDL, RLS policy, audit and row-stamp migrations atomically.',
+          input: object({ ...transaction, policies, schemaVersion: integer, allowUserDdl: boolean, stampTables: array(text), stampUpdatedAt: boolean, auditTables: array(text) }) },
+        { name: 'setRls', description: 'Update table write policies as an administrator.', input: object({ policies, events }, ['policies']) },
+        { name: 'setConfig', description: 'Update SQL topic configuration as an administrator.', input: object({ allowUserDdl: boolean, events }) },
+        { name: 'resolveConflict', description: 'Resolve a recorded conflict as its author or an administrator.', input: object({ opId: hash, resolution: text, events }, ['opId']) },
       ],
       queries: [
-        {
-          name: 'sql',
-          description: 'Execute a read-only SQL query against the deterministic SQLite-CAS state.',
-          input: {
-            type: 'object',
-            properties: {
-              sql: { type: 'string' },
-              params: { type: 'array', items: scalarParam },
-              format: { type: 'string', enum: ['rows', 'objects'] },
-            },
-            required: ['sql'],
-          },
-        },
-        {
-          name: 'tables',
-          description: 'List user tables and views in this SQLite-CAS database.',
-          input: { type: 'object', properties: {} },
-        },
-        {
-          name: 'schema',
-          description: 'Inspect schema objects, dbRoot, and active write RLS policies.',
-          input: { type: 'object', properties: {} },
-        },
+        { name: 'sql', description: 'Execute a read-only SQL query.', input: object({ sql: text, params, format: { type: 'string', enum: ['rows', 'objects'] } }, ['sql']) },
+        { name: 'tables', description: 'List user tables and views.', input: object({}) },
+        { name: 'schema', description: 'Inspect schema objects, roots and active write policies.', input: object({}) },
+        { name: 'audit', description: 'Read the persisted SQL audit trail.', input: object({ table: text, opId: hash, limit: { type: 'integer', minimum: 1, maximum: 500 } }) },
+        { name: 'conflicts', description: 'Read recorded conflicts, optionally by exact operation identity.', input: object({ opId: hash, unresolvedOnly: boolean }) },
       ],
     };
   },
 };
 
+export const sqlDatabase = componentProgram(sqlDatabaseComponent);
 export default sqlDatabase;
 `.trimStart()
 
 export const STD_SQLITE_HELPERS_SOURCE = `
+import { componentProgram } from 'chronolog/reducer';
 import { openDb } from 'chronolog:sqlite';
 import { applyRls } from 'chronolog/rls';
 
@@ -1582,7 +1511,7 @@ export function withDb(dbRoot, fn, options) {
  * Build a concise, self-describing chronolog:sqlite ES Module reducer with automatic
  * schema/tables/read-only SQL query introspection, permission checks, and write RLS.
  */
-export function defineSqlReducer(spec) {
+export function defineSqlComponent(spec) {
   const commands = (spec && spec.commands) || {};
   const queries = (spec && spec.queries) || {};
   const setup = typeof (spec && spec.setup) === 'function' ? spec.setup : null;
@@ -1638,13 +1567,13 @@ export function defineSqlReducer(spec) {
     query(state, input, ctx) {
       const cur = state && typeof state === 'object' ? state : { dbRoot: null, initialized: false };
       const qObj = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
-      const qName = typeof qObj.query === 'string' ? qObj.query : (typeof qObj.kind === 'string' ? qObj.kind : null);
+      const qName = typeof qObj.query === 'string' ? qObj.query : (typeof qObj.sql === 'string' ? 'sql' : null);
       if (qName && Object.prototype.hasOwnProperty.call(queries, qName)) {
         const qHandler = queries[qName];
         const run = typeof qHandler === 'function' ? qHandler : qHandler.run;
         return withDb(cur.dbRoot, db => run(db, qObj, ctx));
       }
-      if (typeof qObj.sql === 'string') {
+      if (qName === 'sql' && typeof qObj.sql === 'string') {
         return withDb(cur.dbRoot, db => {
           const res = db.query(qObj.sql, Array.isArray(qObj.params) ? qObj.params : []);
           return qObj.format === 'objects' ? { columns: res.columns, rows: rowsToObjects(res) } : res;
@@ -1688,12 +1617,16 @@ export function defineSqlReducer(spec) {
             description: (entry && entry.description) || '',
             input: (entry && entry.input) || { type: 'object', properties: {} },
           })),
+          { name: 'sql', description: 'Execute a read-only SQL query.', input: { type: 'object', properties: { sql: { type: 'string' }, params: { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }] } }, format: { type: 'string', enum: ['rows', 'objects'] } }, required: ['sql'] } },
           { name: 'schema', description: 'Inspect SQLite-CAS schema tables and RLS policies.', input: { type: 'object', properties: {} } },
           { name: 'tables', description: 'List user tables and views.', input: { type: 'object', properties: {} } },
         ],
       };
     },
   };
+}
+export function defineSqlReducer(spec) {
+  return componentProgram(defineSqlComponent(spec));
 }
 `.trimStart()
 
@@ -1705,6 +1638,8 @@ export const STANDARD_MODULE_SOURCES: Readonly<Record<string, string>> = Object.
   'chronolog/keybox': STD_KEYBOX_SOURCE,
   'chronolog/publications': STD_PUBLICATIONS_SOURCE,
   'chronolog/retention': STD_RETENTION_SOURCE,
+  'chronolog/interpretation': STD_INTERPRETATION_SOURCE,
+  'chronolog/authority': STD_AUTHORITY_SOURCE,
   'chronolog/seals': STD_SEALS_SOURCE,
   'chronolog/rls': STD_RLS_SOURCE,
   'chronolog/sql': STD_SQL_SOURCE,
@@ -1731,6 +1666,9 @@ export const STANDARD_MODULE_SOURCES: Readonly<Record<string, string>> = Object.
 
 export const STANDARD_MODULE_BUILTINS: Readonly<Record<string, readonly ChronologBuiltinName[]>> = Object.freeze({
   'chronolog/admission': ['chronolog:crypto'],
+  'chronolog/authority': ['chronolog:crypto'],
+  'chronolog/interpretation': ['chronolog:crypto'],
+  'chronolog/outbox': ['chronolog:crypto', 'chronolog:cas', 'chronolog:sqlite'],
   'chronolog/branches': [],
   'chronolog/seals': [],
   'chronolog/reducer': [],

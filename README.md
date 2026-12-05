@@ -1,16 +1,19 @@
 # Chronolog
 
-Chronolog is a **local-first, freely programmable, deterministic CRDT runtime** for JS/WebAssembly. It generalizes [Martin Kleppmann](https://martin.kleppmann.com/)'s [undo-do-redo over a timestamp-ordered operation log](https://martin.kleppmann.com/papers/move-op.pdf) to **arbitrary sequential computation**: operations are ordered by timestamp and state is a fold over that ordered sequence -- late arriving operations cause a roll-back to their time-stamp and re-application of all subsequent operations. In this way, any deterministic program converges, not just a purpose-built CRDT.
+Chronolog is a **local-first runtime for programmable interpretation and deterministic applications**. A log retains signed facts. A pinned program selects their execution sequence and derives an immutable context; one application executor produces a complete revision. A separate evidence policy determines when that revision may become authoritative.
 
-From a computational perspective, Chronolog is a bit like Ethereum in that it is programmable, distributed and holds data -- *but* it is consensus-agnostic and compatible with eventual consistency (certainly not a blockchain and no built-in double-spend protection).
+The default interpretation orders facts by signed timestamp, author and operation ID. Late arrivals trigger deterministic rollback and replay, so ordinary sequential programs converge while devices work offline. Public logs can pin other interpretation programs, including a protocol-selected sequence. Native hosts integrate **raft-rs** for crash-fault agreement and **Malachite** for Tendermint-family Byzantine agreement with the same application executor, durable signing journals and portable certificates.
 
-You **can** run a real relational and transactional database on Chronolog! Any deterministic state transition function (a SQLite database with full transactions, a pure WebAssembly kernel, a shared git history) can be turned into a strongly eventually consistent, end-to-end encrypted, offline-capable replicated system.
+SQLite transactions, pure WebAssembly and JavaScript applications share this model. Code, original facts, database pages, encrypted data and continuation resources live in one content-addressed graph.
 
-- **Freely programmable and self-bootstrapping:** a log's very first operation contains its program. There is no separate configuration: the application code, who may join and what they may do, how encryption keys are handled and which other logs it depends on all live in the log itself, and change through signed operations like any other data. The log's own rules decide how and who may make those changes, **including how to change the rules**.
-- **One Merkle-DAG content-addressed store (CAS):** code packages, directory trees, public and encrypted blobs, SQLite database pages, TreeKEM key trees, build derivations and attestations share one hash space, one-round-trip subgraph pulls and untrusted HTTP mirrors.
-- **Deterministic execution across JS and WebAssembly:** reducers run in QuickJS-NG with scoped package resolution, per-package capability attenuation and one deterministic fuel budget, or as pure WebAssembly.
-- **Pluggable history admission:** applications choose which history a replica accepts as closed, and on what evidence: open local-first growth, signed frontiers, quorums, challenges, Merkle anchors or pinned checkpoints.
-- **Challengeable derivations:** larger computational results (like code builds or state checkpoints) can be signed, cached and shared. Dishonest contributors can be sanctioned. See [Derivations, claims, challenges and sanctions](docs/DERIVATIONS.md).
+- **Pinned meaning:** interpretation programs, application commands, queries and their input schemas are executable content. SDK discovery reads those descriptions and routes the same named ABI that executes inside the sandbox.
+- **Complete computation identity:** exact facts, dependencies, selected commands, immutable context, state, outcomes and effect intentions contribute to a revision. Additional acceptance evidence leaves that revision's identity unchanged.
+- **One atomic application owner:** component topics, SQL updates, request receipts and effect intentions commit together. Simulations, historical reads, replay, candidate verification and native protocols use the production kernel.
+- **Explicit trust:** local convergence, certified closure, Raft agreement and BFT agreement have distinct evidence requirements. Persisted certificates and ready local continuation state are checked before an atomic frontier adoption.
+- **One content-addressed store:** code packages, directory trees, public and encrypted blobs, SQLite pages, key trees, build derivations and attestations share Merkle-DAG transport and untrusted mirrors.
+- **Portable application execution:** QuickJS-NG and pure WebAssembly use deterministic resource limits. Private chronological logs preserve public control parity and isolation between key groups.
+
+Start with [pinned interpretation and complete revisions](docs/INTERPRETATION.md) for a runnable custom program and the current capability boundaries.
 
 ## Getting started
 
@@ -35,37 +38,31 @@ To run it from a checkout, use Node.js 22.15+ and pnpm 10.12.4: `pnpm install --
 
 ## Design overview
 
-Every replica runs the same deterministic program over the same set of signed operations, in the same order, and therefore computes the same state. Replicas reconcile their operation sets directly with one another, and the order is derived from the operations themselves (author timestamp, author key, operation id) rather than assigned by a server or by delivery. **If new, but backdated information comes in, every replica rolls back and re-applies history deterministically**.
+Chronolog separates computation from authority. An exact input cut commits to a set of original facts, named dependencies, a semantic baseline and explicit proposal data. Its pinned interpretation program returns a command sequence and immutable context. The application executor checks admission, runs those commands, and produces state, request outcomes and effect intentions. A revision identifies that complete computation; a decision statement additionally names the governing configuration, protocol position, predecessor and claims.
 
-Classic CRDTs make operations commute, which constrains applications to data types designed for it. With an agreed order, any deterministic transition converges, including ones that are not commutative: a reducer can check a balance before spending it, and a SQLite transaction can check that a seat is free before claiming it. Convergence comes from replay, not from a merge function.
+```mermaid
+flowchart TD
+    inputs["Exact facts and dependencies"] --> interpretation["Pinned interpretation"]
+    interpretation --> execution["Shared application executor"]
+    execution --> revision["Complete revision and continuation"]
+    revision --> adoption["Atomic accepted frontier"]
+    evidence["Verified agreement and execution evidence"] --> adoption
+    durable["Durable signing and delivery journal"] --> evidence
+```
 
-The trade-off is that order is settled late. A replica applies its own operations immediately, and an operation that arrives later with an earlier timestamp causes it to rewind and replay the suffix. Local results are therefore provisional (unless you plug in consensus or finality systems). Content-addressed state makes the rewind cheap, and the replay is observable, so applications can surface changed outcomes instead of diverging.
+The default chronological program derives order from signed facts. Every replica with the same admitted input cut computes the same result. A new backdated fact can change an earlier outcome, so a local success remains provisional until the selected policy closes that history. Content-addressed state and incremental checkpoints let a replica rewind and replay the affected suffix.
+
+Classic CRDTs require specially designed commutative operations. A deterministic sequence also supports ordinary transactions: a reducer can check a balance before spending it, and SQLite can check that a seat is free before claiming it. The reservation demo illustrates this default interpretation.
 
 ![Alice and Bob each book the seat offline; after exchanging operations, both replicas sort by timestamp, Alice's replica rewinds and replays, and both agree that Bob holds the seat](docs/images/ordering-and-replay.svg)
 
-Since execution is deterministic everywhere, the program itself is part of the log. Reducer code, permissions, membership, encryption keys and the rules for changing them are state, updated by signed operations and replayed like any other. An upgrade applies from an exact point in history on every replica, and a rule can be sealed permanently. A new replica needs only the genesis and the operations to reconstruct both the data and the rules.
+Applications can instead pin a public interpretation that selects a proposal's command sequence or derives context from committed dependency values. The native Raft and BFT hosts prepare and independently verify those same application computations before signing execution claims. Their protocol journals retain locks, original signatures and ownership fences independently of rewindable application state. [Production protocol models](protocols/README.md) exercise the actual Rust adapters with Stateright; [verification](docs/VERIFICATION.md) describes the bounds and assumptions.
 
-Most of the functionality described below is therefore defined **on-log** (the equivalent of on-chain), not built into the runtime. Admission and membership, key-group management, seals policy, branch registration, build trust, mounts, publications, the SQL reducer and the data structures are standard modules that a log pins at genesis like any other code. Each log can use them as shipped, configure them, replace them with its own modules, or upgrade them later under whatever governance its own on-log rules allow. The runtime itself is a small fixed core: signature verification, the canonical order, deterministic sandboxes with fuel metering, the content-addressed store, envelope encryption and partition isolation, and enforcement of the hooks and seals that a log's rules declare.
+A log's signed genesis pins its initial code and rules. Application bindings, permissions, membership, key groups, seals, branches, build trust, mounts and publications can evolve through signed operations under the log's governance. Seals can make selected rules permanent. The default chronological interpreter also has a native incremental index tied to its exact source identity; custom interpreters execute in the deterministic sandbox.
 
-```mermaid
-flowchart TB
-    ops(["Signed operations"])
-    subgraph core ["Fixed runtime core"]
-        kernel["Signature checks<br/>Canonical order<br/>Sandboxes and fuel<br/>Content-addressed store<br/>Envelope encryption<br/>Partition isolation<br/>Hook and seal enforcement"]
-    end
-    subgraph onlog ["On-log: pinned in each log, replaceable under its rules"]
-        std["Standard modules<br/>admission, key groups,<br/>seals, branches,<br/>builders, mounts,<br/>publications, SQL,<br/>data structures"]
-        app["Application reducers<br/>topics, SQL schemas,<br/>WASM modules"]
-    end
-    gov(["Governance operations<br/>under the log's own rules"])
-    ops --> kernel
-    kernel -- "executes" --> onlog
-    gov -. "configure, replace, upgrade" .-> onlog
-```
+The surrounding infrastructure can be untrusted. Private application data is encrypted per key group, while public control state is committed separately. A blind host can replay the public control plane without application decryption keys. Mirrors serve content by hash, and deterministic outputs can be recomputed by a receiver. Iroh, WebRTC, WebSocket and HTTP carry the same facts and referenced content.
 
-Because the rules travel with the log, the surrounding infrastructure can be untrusted. Application data is encrypted per key group, while control state stays public and is committed separately, so a host without decryption keys can still replay the control plane, decide which operations to accept and route, and compute the same public roots as every member. Mirrors serve content by hash, and deterministic outputs such as builds and snapshots can be recomputed by anyone. Transport is interchangeable: Iroh or WebRTC between peers, a relay, or plain HTTP.
-
-Which operations count is a policy, not a fixed property. By default the set grows as peers reconnect, and a late operation can still change outcomes. Where that is unacceptable, as with payments, a log can close its history behind a signed frontier, a quorum, a challenge window or an external anchor such as a blockchain, while Chronolog still executes the operations deterministically. Logs can also fork, merge selected operations back, mount verified snapshots of one another and share verified results, so larger systems can be composed from many logs with independent rules.
+Logs can fork, import reviewed operations, mount verified snapshots and exchange verified observations. Independent logs provide independent mutable owners; component topics within a log share one atomic application boundary.
 
 ---
 
@@ -73,23 +70,23 @@ Which operations count is a policy, not a fixed property. By default the set gro
 
 Unless a section says otherwise, the behavior it describes is the default of a standard on-log module, which a log may configure, replace or govern differently. [Chronolog architecture](docs/ARCHITECTURE.md) is the full reference: wire and storage formats, every control topic and API, the standard module table, usage examples and the package map.
 
-### 1. A flat, timestamp-ordered operation set
+### 1. Signed facts and a pinned interpretation
 
 A log is an **unordered set** of standalone signed operations. A root log is identified by the hash of its genesis; a branch extends that identity with a chain of signed branch origins. Ordinary operations carry no causal parent links.
 
-Peers merge their sets by union. Replicas that share a genesis and admission inputs sort the operations they hold into the same total order:
+Peers merge their sets by union. Under the default chronological interpretation, replicas that share a genesis and admission inputs derive this total order:
 
 ```text
 (author timestamp, author public key, operation id)
 ```
 
-No peer, relay, host or validator assigns order. Replication is set reconciliation over Iroh, WebRTC, WebSocket or HTTP, with referenced content fetched on demand by hash.
+This default does not require an ordering service. A different pinned interpretation can select an explicit proposed sequence; consensus acceptance then requires the corresponding agreement and execution evidence. Replication remains set reconciliation over Iroh, WebRTC, WebSocket or HTTP, with referenced content fetched on demand by hash.
 
 Because every replica executes in the same order, transitions need not commute: a reducer may depend on what came before it. In the reservation example, SQLite checks that the seat is free inside the same transaction that claims it. See the [CRDT contract](docs/CRDT_CONTRACT.md).
 
 ### 2. Incremental rollback and replay over one content-addressed store
 
-Convergence is a property of deterministic reduction, not of bespoke merge algorithms:
+For an exact interpretation input and plan, convergence follows from deterministic execution:
 
 ```text
 State  = Map<TopicName, StateValue>
@@ -97,7 +94,7 @@ Kernel : (State, Operation) -> State
 ```
 
 - **Offline authoring:** devices sign and persist operations before any network I/O and materialize them locally at once.
-- **Late arrivals:** authors choose their own timestamps, so an operation can arrive late yet sort before work a device has already displayed. The replica rewinds to the preceding snapshot and replays only the suffix, and the application can inspect the new outcome. A local success is therefore provisional, and replay costs more the further back a late operation lands ([measured replay costs](docs/PERFORMANCE.md#ordered-sqlite-insertion)).
+- **Late arrivals under chronological interpretation:** authors choose their own timestamps, so an operation can arrive late yet sort before work a device has already displayed. The replica rewinds to the preceding snapshot and replays only the suffix, and the application can inspect the new outcome. A local success is therefore provisional, and replay costs more the further back a late operation lands ([measured replay costs](docs/PERFORMANCE.md#ordered-sqlite-insertion)).
 - **Incremental state roots:** a topic's hash is recomputed only when the topic changes. Topic hashes roll up into one root per partition (a public partition plus one per key group) and then into the log's state root. A blind host and every full replica therefore agree on the public partition, whatever else they can decrypt.
 - **One object model:** code packages, directory trees, public and encrypted blobs, SQLite pages, key trees, build derivations and signed claims are all nodes of one Merkle DAG, addressed by hash.
 
@@ -136,7 +133,7 @@ A branch is a new log whose signed origin links it to an exact parent history an
 
 Rollback-and-replay works for any deterministic reducer, so a relational database is just another topic. Here the agreed order matters most: applications use ordinary transactions with constraints rather than conflict-free data types, and the database rejects or adapts the losing transaction as it would on a single server, only later:
 
-- **Merkle-paged SQLite:** stock SQLite with FTS5 full-text and `sqlite-vec` vector search, compiled to WebAssembly over a 4 KiB Merkle-paged store. A commit writes only dirty pages and yields a 32-byte root, so rewinding, even across schema changes, is a pointer swap.
+- **Merkle-paged SQLite:** stock SQLite with FTS5 full-text and `sqlite-vec` vector search, compiled to WebAssembly over a 4 KiB Merkle-paged store. A commit writes only dirty pages and yields an explicit `cas:sha256-…` resource reference. Rewinding, even across schema changes, restores the referenced root.
 - **Deterministic SQL:** random functions are disabled, and "now" is the operation's signed timestamp. SQL can read the current author, operation and time, check permissions and query other topics. Its work counts against the reducer's fuel budget.
 - **Guarded optimistic concurrency:** a transaction can carry read-only preconditions and postconditions, and an operation can require that other operations were accepted or that a topic is unchanged. Any write can be dry-run first. A helper turns exactly the reads a write performed into signed preconditions, so unrelated UI reads cause no phantom conflicts. A transfer that must neither act on a stale balance nor overdraw:
 
@@ -223,37 +220,27 @@ Each partition has its own root, and every party holding a partition computes th
 ### Snapshots, views and signals
 
 - **Snapshots:** a replica can boot from a snapshot, but the snapshot stays a candidate until the original operations reproduce its state. Until then it cannot serve verified reads or grant permissions. See the [CRDT contract](docs/CRDT_CONTRACT.md).
-- **Reactive views:** live views refresh when their topics or SQL tables change, event forwarding issues explicit retractions when a late operation rewinds history, and local view stores hold drafts.
+- **Reactive views:** live views refresh when their topics or SQL tables change, event forwarding preserves logical request/slot/generation identity across signed attempts and issues explicit retractions when reinterpretation removes an intention, and local view stores hold drafts.
 - **Signals:** a signed, bounded, ephemeral live channel governed by the admission rules.
 
 ---
 
 ## Standard modules
 
-Chronolog ships audited reducer modules that a log pins at genesis. They are defaults, not built-ins: once pinned they are ordinary on-log code that each log may configure, replace or upgrade under its own rules. They include the modules behind the control topics described above, SQL with row-level policies, guards, quotas, job queues, voting, schema migration and audit logs, and data structures including CRDT maps, sets and counters, collaborative text, a double-entry ledger, workflows and a file tree. See the [module table](docs/ARCHITECTURE.md#standard-modules).
+Chronolog ships pinned standard reducer modules that a log pins at genesis. They are defaults, not built-ins: once pinned they are ordinary on-log code that each log may configure, replace or upgrade under its own rules. They include the modules behind the control topics described above, SQL with row-level policies, guards, quotas, job queues, voting, schema migration and audit logs, and data structures including CRDT maps, sets and counters, collaborative text, a double-entry ledger, workflows and a file tree. See the [module table](docs/ARCHITECTURE.md#standard-modules).
 
 ## Runtime and portability
 
-```text
-Signed operations, in canonical order (timestamp, author, operation id)
-        │
-        ▼
-  Kernel: admission checks, seals, per-key-group partitions and state roots
-        ├──► JavaScript sandbox (QuickJS-NG, fuel-metered)
-        │        └── host modules: SQL, SQLite, WebAssembly, crypto, content store, mounted logs
-        └──► Pure WebAssembly sandbox
-        │
-        ▼
-  Content-addressed store (code, files, blobs, encrypted blobs, key trees, builds, SQLite pages)
-        ├──► Storage: memory, browser IndexedDB or Node's built-in SQLite
-        ├──► Peer sync over Iroh, WebRTC or WebSocket
-        ├──► HTTP sync
-        └──► Untrusted HTTP content mirrors
-```
+| Layer | Implementations and responsibility |
+| --- | --- |
+| Interpretation and application | Exact pinned chronological index or metered custom interpretation; shared QuickJS-NG, SQLite and pure WebAssembly executor. |
+| Application storage | Memory, browser IndexedDB, or Node SQLite behind one content-addressed graph. |
+| Native agreement | Rust raft-rs and Malachite processes; bounded IPC, authenticated transport, durable safety journals and verified revision adoption. |
+| Replication | Iroh, WebRTC, WebSocket, HTTP and untrusted content mirrors. |
 
-The [architecture reference](docs/ARCHITECTURE.md#runtime-architecture-and-portability) has the same diagram with module and format names.
+The [architecture reference](docs/ARCHITECTURE.md#runtime-architecture-and-portability) documents module and format names. Native agreement hosts require their separately built, hash-pinned Rust engine binaries. The application runtime remains available independently in Node, browsers and edge environments.
 
-Chronolog requires **Node.js >= 22.15** outside the browser and has **no native C/C++ build dependencies**:
+The application runtime requires **Node.js >= 22.15** outside the browser and has **no native C/C++ build dependencies**:
 
 - **Node.js:** durable storage on the built-in `node:sqlite`, with one process owning each device directory.
 - **Browsers:** each tab's dedicated Worker owns keys, storage and reducer execution over shared multi-tab IndexedDB; the page itself stays light ([browser storage](docs/browser-storage.md)).
@@ -268,6 +255,8 @@ Replicate with [Iroh](docs/IROH.md), WebRTC, WebSocket, or HTTP. The [session AP
 ```sh
 pnpm install --frozen-lockfile
 pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check
+pnpm test:protocols      # real native Raft and BFT process integration
+pnpm test:verify-determinism --require-browser
 pnpm package:session     # standalone @chronolog/peer-session tarball (zero native builds)
 ```
 
@@ -275,7 +264,8 @@ pnpm package:session     # standalone @chronolog/peer-session tarball (zero nati
 
 - [Getting started](docs/GETTING_STARTED.md): the counter, the reservation demo, restart and inspection, and the admission trace.
 - [Chronolog architecture](docs/ARCHITECTURE.md): the full reference this README summarizes.
-- [Chronolog CRDT contract](docs/CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots, reducers, SQLite-CAS, key groups, admission, seals and snapshot trust.
+- [Pinned interpretation and complete revisions](docs/INTERPRETATION.md): executable composition, named commands, identity, evidence and capability boundaries.
+- [Interpretation and state contract](docs/CRDT_CONTRACT.md): exact inputs, partitioned state roots, reducers, SQLite-CAS, key groups, admission, seals and snapshot trust.
 - [Derivations, claims, challenges and sanctions](docs/DERIVATIONS.md) and [packages and derivations](docs/PACKAGES_AND_DERIVATIONS.md).
 - [Branching and merging](docs/BRANCHING.md), [verified cross-log sharing](docs/SHARING.md) and [log templates](docs/TEMPLATES.md).
 - [Performance](docs/PERFORMANCE.md), [verification architecture](docs/VERIFICATION.md) and the [documentation index](docs/README.md).

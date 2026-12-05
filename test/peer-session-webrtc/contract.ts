@@ -1,6 +1,6 @@
 import {
   defineApplication, defineCommand, defineQuery,
-  type ApplicationReadView, type MaterializedRevision, type ApplicationEvent, type SessionStatus, type SessionCasNode,
+  type MaterializedRevision, type ApplicationEvent, type SessionStatus, type SessionCasNode,
 } from '@chronolog/peer-session'
 import type { EphemeralSignal } from '@chronolog/signals'
 
@@ -8,9 +8,10 @@ export const RTC_MESSAGES_REDUCER = `
 export default {
   reduce(state, tx) {
     const items = Array.isArray(state) ? state : [];
-    const text = typeof tx.payload === 'string' ? tx.payload : (tx.payload && tx.payload.text);
+    const text = tx.payload.arguments;
     return { ok: true, state: items.concat([{ opId: tx.opId, text }]), events: [{ topic: 'message', payload: { text } }] };
   },
+  query(state) { return { events: (state || []).map(item => ({ ...item, payload: { text: item.text } })), hasMore: false, cursor: '' }; },
 };
 `.trimStart()
 
@@ -21,14 +22,14 @@ export const definition = defineApplication({
     say: defineCommand({
       description: 'Post one message',
       input: { type: 'string', minLength: 1, maxLength: 2048 },
-      prepare: text => [{ topic: 'messages', input: { text } }],
+      topic: 'messages', command: 'say',
     }),
   },
   queries: {
     messages: defineQuery({
       description: 'Read the current materialized messages',
       input: { type: 'null' },
-      read: (view: ApplicationReadView) => view.readEvents(),
+      topic: 'messages', query: 'messages',
     }),
   },
 })

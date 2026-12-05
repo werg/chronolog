@@ -18,9 +18,9 @@ const SPECS = [
   'SequenceProofComposition',
   'ControlMirrorDelivery',
   'OwnershipFences',
-  'SharingEligibility',
+  'ObservationFullCuts',
   'InvitationCapsules',
-  'AuthoritySequencePages',
+  'ReplaySequencePages',
   'BridgeExposureClosure',
   'PartitionParity',
   'KeyGroupsAndRewrap',
@@ -114,14 +114,14 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
     expect(res.violationName).toBe(invariant)
   })
 
-  it('refutes promoting historical native eligibility into permission for unrelated operations', async () => {
-    const source=await readFile(resolve(root,'specs/tla/SharingEligibility.tla'),'utf8')
-    const config=await readFile(resolve(root,'specs/tla/SharingEligibility.cfg'),'utf8')
-    const weakened=source.replace('o \\in historical','historical # {}')
+  it('refutes certifying a full cut before authenticating every required original', async () => {
+    const source=await readFile(resolve(root,'specs/tla/ObservationFullCuts.tla'),'utf8')
+    const config=await readFile(resolve(root,'specs/tla/ObservationFullCuts.cfg'),'utf8')
+    const weakened=source.replace('required \\subseteq authenticated','TRUE')
     expect(weakened).not.toBe(source)
     const res=await runTlaCheck({source:weakened,config,maxStates:100_000,maxDepth:48})
     expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe('NoUnrelatedOperationEligibility')
+    expect(res.violationName).toBe('NoCompleteWithoutOriginals')
   })
 
   it('refutes treating a pending invitation as permission to write',async()=>{
@@ -134,9 +134,9 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
     expect(res.violationName).toBe('NoPermissionByPossession')
   })
 
-  it('refutes reusing a checked suffix after a newly discovered earlier authority operation',async()=>{
-    const source=await readFile(resolve(root,'specs/tla/AuthoritySequencePages.tla'),'utf8')
-    const config=await readFile(resolve(root,'specs/tla/AuthoritySequencePages.cfg'),'utf8')
+  it('refutes reusing a checked suffix after a newly discovered earlier signed fact',async()=>{
+    const source=await readFile(resolve(root,'specs/tla/ReplaySequencePages.tla'),'utf8')
+    const config=await readFile(resolve(root,'specs/tla/ReplaySequencePages.cfg'),'utf8')
     const weakened=source.replace("/\\ cursor' = 0 /\\ revoked' = FALSE", "/\\ cursor' = cursor /\\ revoked' = revoked")
     expect(weakened).not.toBe(source)
     const res=await runTlaCheck({source:weakened,config,maxStates:10000,maxDepth:32})
@@ -144,9 +144,9 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
     expect(res.violationName).toBe('NoStalePrefixPermission')
   })
 
-  it('refutes generic replay prefix reuse after the complete authority context changes',async()=>{
-    const source=await readFile(resolve(root,'specs/tla/AuthoritySequencePages.tla'),'utf8')
-    const config=await readFile(resolve(root,'specs/tla/AuthoritySequencePages.cfg'),'utf8')
+  it('refutes generic replay prefix reuse after the complete interpretation context changes',async()=>{
+    const source=await readFile(resolve(root,'specs/tla/ReplaySequencePages.tla'),'utf8')
+    const config=await readFile(resolve(root,'specs/tla/ReplaySequencePages.cfg'),'utf8')
     const weakened=source.replace('ReuseCachedPrefix == /\\ version = 0 /\\ context = 0','ReuseCachedPrefix == /\\ version = 0')
     expect(weakened).not.toBe(source)
     const res=await runTlaCheck({source:weakened,config,maxStates:10000,maxDepth:32})

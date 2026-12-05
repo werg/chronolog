@@ -60,15 +60,17 @@ export class RegistryClient {
       updates: [{
         topic: 'packages',
         input: {
-          action: 'publish',
-          name: options.name,
-          version: options.version,
-          pkgRef: options.pkgRef,
-          ...(options.drvRef === undefined ? {} : { drvRef: options.drvRef }),
-          runtime: options.runtime ?? 'esm-quickjs',
-          builtins: [...(options.builtins ?? [])],
-          description: options.description ?? '',
-          ...(options.describeSchema === undefined ? {} : { describeSchema: options.describeSchema }),
+          command: 'publish',
+          arguments: {
+            name: options.name,
+            version: options.version,
+            pkgRef: options.pkgRef,
+            ...(options.drvRef === undefined ? {} : { drvRef: options.drvRef }),
+            runtime: options.runtime ?? 'esm-quickjs',
+            builtins: [...(options.builtins ?? [])],
+            description: options.description ?? '',
+            ...(options.describeSchema === undefined ? {} : { describeSchema: options.describeSchema }),
+          },
         },
       }],
     })
@@ -90,7 +92,7 @@ export class RegistryClient {
       awaitMaterialized: true,
       updates: [{
         topic: 'packages',
-        input: { action: 'attest', attestation: attestation as unknown as JsonValue },
+        input: { command: 'attest', arguments: { attestation: attestation as unknown as JsonValue } },
       }],
     })
     return { attestation, operation }
@@ -119,20 +121,19 @@ export class RegistryClient {
       awaitMaterialized: true,
       updates: [{
         topic: 'packages',
-        input: { action: 'attest', attestation: attestation as unknown as JsonValue },
+        input: { command: 'attest', arguments: { attestation: attestation as unknown as JsonValue } },
       }],
     })
     return { attestation, operation }
   }
 
   async search(q: string, limit = 25): Promise<readonly RegistryPackageMatch[]> {
-    const res = await this.session.query('packages', { query: 'search', q, limit })
+    const res = await this.session.query('packages.search', { q, limit })
     return Array.isArray(res.value) ? (res.value as readonly RegistryPackageMatch[]) : []
   }
 
   async resolve(name: string, version?: string): Promise<RegistryResolvedPackage | null> {
-    const res = await this.session.query('packages', {
-      query: 'resolve',
+    const res = await this.session.query('packages.resolve', {
       name,
       ...(version === undefined ? {} : { version }),
     })
@@ -140,7 +141,7 @@ export class RegistryClient {
   }
 
   async resolveByHash(pkgRef: string): Promise<JsonValue> {
-    const res = await this.session.query('packages', { query: 'resolveByHash', pkgRef })
+    const res = await this.session.query('packages.resolveByHash', { pkgRef })
     return res.value as JsonValue
   }
 

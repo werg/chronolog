@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { commitExecutionPartition, executionView } from '../../materializer/src/execution-state.js'
+import { commitExecutionPartition, executionHandle, executionView } from '../../materializer/src/execution-state.js'
 import { QuickJsSandbox, type ReducerInvocationInput } from '../../materializer/src/quickjs-sandbox.js'
 import { createSqliteCasDriver } from './driver.js'
 
@@ -30,7 +30,7 @@ async function fixture() {
     query(state, input, ctx) { return ctx.query('notes', null); },
   };`), [], 'public')}`
   const execution = await commitExecutionPartition(cas, {}, 'default', {
-    ops: { [OP]: { receipt: { outcome: 'accepted', code: null, stamp: { generation: 0, opId: OP, author: AUTHOR, authorTimestampMs: '1' }, topics: ['notes'], logId: LOG, operationId: 'write' } } },
+    ops: { [OP]: { receipt: { outcome: 'accepted', code: null, stamp: { generation: 0, opId: OP, author: AUTHOR, authorTimestampMs: '1' }, topics: ['notes'], logId: LOG, operationId: 'write', requestKey: executionHandle(LOG, 'encrypted/default', AUTHOR, 'write') } } },
     topicHeads: { notes: OP }, authorHeads: { [AUTHOR]: { generation: 0, opId: OP, author: AUTHOR, authorTimestampMs: '1' } },
   })
   const driver = await createSqliteCasDriver()

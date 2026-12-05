@@ -1,0 +1,706 @@
+//! Native process boundary tests. Authentication below is deliberately a fixture;
+//! @chronolog/verify exercises actual ML-DSA envelopes and production interpretation replay.
+use chronolog_consensus_cores::bft_wire::{Message, ProtocolValue, WireDurable};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+struct Native {
+    child: Child,
+    input: ChildStdin,
+    output: Receiver<Value>,
+    next_id: u64,
+    durable: Value,
+    validations: Vec<Value>,
+    authentications: Vec<Value>,
+    validation: Value,
+    authenticate: bool,
+    checkpoint_validation: Value,
+    checkpoint_acceptance: Value,
+    checkpoint_calls: Vec<(String, Value)>,
+}
+impl Native {
+    fn new() -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chronolog-bft"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let reader = BufReader::new(child.stdout.take().unwrap());
+        let (send, output) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in reader.lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                let Ok(value) = serde_json::from_str(&line) else {
+                    break;
+                };
+                if send.send(value).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            input,
+            output,
+            next_id: 0,
+            durable: empty(),
+            validations: vec![],
+            authentications: vec![],
+            validation: json!({"kind":"valid"}),
+            authenticate: true,
+            checkpoint_validation: json!({"kind":"valid"}),
+            checkpoint_acceptance: json!({"kind":"valid"}),
+            checkpoint_calls: vec![],
+        }
+    }
+    fn send(&mut self, value: Value) {
+        writeln!(self.input, "{value}").unwrap();
+        self.input.flush().unwrap();
+    }
+    fn read(&self) -> Value {
+        self.output
+            .recv_timeout(Duration::from_secs(10))
+            .expect("native response")
+    }
+    fn begin(&mut self, method: &str, params: Value) -> u64 {
+        self.next_id += 1;
+        self.send(json!({"id":self.next_id,"method":method,"params":params}));
+        self.next_id
+    }
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.begin(method, params);
+        loop {
+            let response = self.read();
+            assert_eq!(response["id"], id);
+            if let Some(persist) = response.get("persist") {
+                assert_eq!(persist["format"], "chronolog-bft-persistence/v1");
+                assert_eq!(persist["expectedRevision"], self.durable["revision"]);
+                self.durable = persist["next"].clone();
+                self.send(
+                    json!({"id":id,"persisted":{"revision":self.durable["revision"],"ok":true}}),
+                );
+            } else if let Some(checkpoint) = response.get("validateCheckpoint") {
+                self.checkpoint_calls
+                    .push(("validate".into(), checkpoint.clone()));
+                self.send(json!({"id":id,"validatedCheckpoint":self.checkpoint_validation}));
+            } else if let Some(checkpoint) = response.get("acceptCheckpoint") {
+                self.checkpoint_calls
+                    .push(("accept".into(), checkpoint.clone()));
+                self.send(json!({"id":id,"acceptedCheckpoint":self.checkpoint_acceptance}));
+            } else if let Some(validate) = response.get("validate") {
+                self.validations.push(validate.clone());
+                self.send(json!({"id":id,"validated":self.validation}));
+            } else if let Some(authenticate) = response.get("authenticate") {
+                self.authentications.push(authenticate.clone());
+                let valid = self.authenticate
+                    && authenticate["body"] == authenticate["authentication"]["body"]
+                    && authenticate["sender"] == authenticate["authentication"]["sender"];
+                self.send(if valid {
+                    json!({"id":id,"authenticated":{"sender":authenticate["sender"]}})
+                } else {
+                    json!({"id":id,"authenticated":{"kind":"invalid","reason":"fixture mismatch"}})
+                });
+            } else {
+                assert!(response.get("error").is_none(), "{response}");
+                return response["result"].clone();
+            }
+        }
+    }
+    fn recover(&mut self, node: u64, durable: Value) -> Value {
+        self.durable = durable.clone();
+        self.request(
+            "recover",
+            json!({"node":node,"members":[1,2,3,4],"faults":1,"durable":durable}),
+        )
+    }
+    fn receive(&mut self, body: Value) -> Value {
+        self.request("receive", receive_params(body))
+    }
+}
+impl Drop for Native {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+fn empty() -> Value {
+    json!({"revision":0,"baseRevision":0,"effectOffset":0,"anchor":null,"events":[],"effects":[]})
+}
+fn value() -> Value {
+    json!({"id":"11".repeat(32),"proposal":"22".repeat(32),"revision":"33".repeat(32),"predecessor":null})
+}
+fn receive_params(body: Value) -> Value {
+    json!({"authenticatedSender":body["sender"],"authentication":{"body":body,"sender":body["sender"]},"body":body})
+}
+fn proposal() -> Value {
+    json!({"kind":"proposal","height":1,"round":0,"polRound":null,"value":value(),"sender":1})
+}
+fn effects(result: &Value) -> Vec<Value> {
+    result["effects"].as_array().cloned().unwrap_or_default()
+}
+fn messages(result: &Value) -> Vec<Value> {
+    effects(result)
+        .into_iter()
+        .filter_map(|e| {
+            if e["kind"] == "proposal" || e["kind"] == "vote" {
+                Some(e["body"].clone())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+fn started() -> Native {
+    let mut native = Native::new();
+    assert_eq!(native.recover(1, empty())["kind"], "ready");
+    assert_eq!(native.request("start", json!({}))["kind"], "applied");
+    native
+}
+
+#[test]
+fn exact_wire_rejects_ambiguous_values_and_unknown_fields() {
+    let mut v = value();
+    assert!(serde_json::from_value::<ProtocolValue>(v.clone()).is_ok());
+    v.as_object_mut().unwrap().remove("predecessor");
+    assert!(serde_json::from_value::<ProtocolValue>(v).is_err());
+    let mut v = value();
+    v["id"] = json!("AA".repeat(32));
+    assert!(serde_json::from_value::<ProtocolValue>(v).is_err());
+    let mut v = proposal();
+    v["verified"] = json!(true);
+    assert!(serde_json::from_value::<Message>(v).is_err());
+    let mut v = proposal();
+    v["height"] = json!(9_007_199_254_740_992_u64);
+    assert!(serde_json::from_value::<Message>(v).is_err());
+
+    let mut native = started();
+    native.request("propose", json!({"round":0,"value":value()}));
+    let wire: WireDurable = serde_json::from_value(native.durable.clone()).unwrap();
+    assert!(wire.clone().into_durable().is_ok());
+    assert_eq!(serde_json::to_value(wire).unwrap(), native.durable);
+    let mut extra = native.durable.clone();
+    extra["effects"][0]["verified"] = json!(true);
+    assert!(serde_json::from_value::<WireDurable>(extra).is_err());
+    let mut reordered = native.durable.clone();
+    reordered["effects"][0]["sequence"] = json!(2);
+    assert!(
+        serde_json::from_value::<WireDurable>(reordered)
+            .unwrap()
+            .into_durable()
+            .is_err()
+    );
+}
+
+#[test]
+fn missing_and_unsupported_suspend_exact_event_before_durability() {
+    let mut native = started();
+    let before = native.durable.clone();
+    native.validation = json!({"kind":"missing","requirements":["private:candidate-root"]});
+    assert_eq!(
+        native.request("propose", json!({"round":0,"value":value()})),
+        json!({"kind":"missing","requirements":["private:candidate-root"]})
+    );
+    assert_eq!(native.durable, before);
+    native.validation = json!({"kind":"unsupported","reason":"runtime-profile"});
+    assert_eq!(
+        native.request("propose", json!({"round":0,"value":value()}))["kind"],
+        "unsupported"
+    );
+    assert_eq!(native.durable, before);
+    native.validation = json!({"kind":"valid"});
+    let accepted = native.request("propose", json!({"round":0,"value":value()}));
+    assert_eq!(accepted["kind"], "applied");
+    assert!(messages(&accepted).iter().any(|m| m["kind"] == "proposal"));
+    assert_eq!(native.validations.len(), 3);
+    assert!(
+        native
+            .validations
+            .iter()
+            .all(|v| v["height"] == 1 && v["value"] == value())
+    );
+}
+
+#[test]
+fn authentication_is_not_a_persisted_boolean_and_recovery_rechecks_original_envelopes() {
+    let mut native = started();
+    native.request("propose", json!({"round":0,"value":value()}));
+    let before = native.durable.clone();
+    let mut wrong_sender = receive_params(proposal());
+    wrong_sender["authenticatedSender"] = json!(2);
+    assert_eq!(native.request("receive", wrong_sender)["kind"], "invalid");
+    assert!(native.authentications.is_empty());
+    assert_eq!(native.durable, before);
+    native.authenticate = false;
+    assert_eq!(native.receive(proposal())["kind"], "invalid");
+    assert_eq!(native.durable, before);
+    native.authenticate = true;
+    assert_eq!(native.receive(proposal())["kind"], "applied");
+    let durable = native.durable.clone();
+    assert_eq!(durable["events"][2]["authentication"]["body"], proposal());
+    assert!(durable["events"][2].get("authenticatedSender").is_none());
+    drop(native);
+
+    let mut recovered = Native::new();
+    recovered.authenticate = false;
+    assert_eq!(recovered.recover(1, durable.clone())["kind"], "invalid");
+    assert_eq!(recovered.authentications.len(), 1);
+    recovered.authenticate = true;
+    recovered.validation = json!({"kind":"missing","requirements":["replay-pages"]});
+    assert_eq!(recovered.recover(1, durable.clone())["kind"], "missing");
+    recovered.validation = json!({"kind":"valid"});
+    let ready = recovered.recover(1, durable.clone());
+    assert_eq!(ready["kind"], "ready");
+    assert_eq!(ready["state"]["durable"], durable);
+    assert!(
+        recovered
+            .validations
+            .iter()
+            .all(|v| v["height"] == 1 && v["value"] == value())
+    );
+    assert_eq!(recovered.authentications.len(), 2);
+
+    let mut forged = durable;
+    forged["events"][2]["authentication"]["body"]["sender"] = json!(3);
+    let mut corrupt = Native::new();
+    assert_eq!(corrupt.recover(1, forged)["kind"], "invalid");
+}
+
+#[test]
+fn publication_waits_for_exact_persistence_acknowledgement_and_lost_ack_recovers_intents() {
+    let mut native = Native::new();
+    assert_eq!(native.recover(1, empty())["kind"], "ready");
+    let id = native.begin("start", json!({}));
+    let pending = native.read();
+    assert_eq!(pending["id"], id);
+    assert_eq!(pending["persist"]["expectedRevision"], 0);
+    assert!(
+        native.output.try_recv().is_err(),
+        "dependent effects published before ACK"
+    );
+    let durable = pending["persist"]["next"].clone();
+    assert!(!durable["effects"].as_array().unwrap().is_empty());
+    // Simulate durable success followed by process death before the acknowledgement.
+    drop(native);
+    let mut reopened = Native::new();
+    let recovered = reopened.recover(1, durable.clone());
+    assert_eq!(recovered["kind"], "ready");
+    assert_eq!(recovered["state"]["durable"], durable);
+
+    let id = reopened.begin("propose", json!({"round":0,"value":value()}));
+    let validate = reopened.read();
+    assert_eq!(validate["id"], id);
+    reopened.send(json!({"id":id,"validated":{"kind":"valid"}}));
+    let pending = reopened.read();
+    assert!(pending.get("persist").is_some());
+    reopened.send(json!({"id":id,"persisted":{"revision":999,"ok":true}}));
+    let failure = reopened.read();
+    assert!(failure.get("error").is_some());
+    assert!(
+        reopened
+            .output
+            .recv_timeout(Duration::from_secs(3))
+            .is_err()
+    );
+    assert_ne!(id, 0);
+}
+
+#[test]
+fn unknown_timer_invalid_candidate_and_transcript_substitution_cannot_publish_valid_votes() {
+    let mut native = started();
+    let before = native.durable.clone();
+    assert_eq!(
+        native.request("timeout", json!({"height":1,"round":0,"kind":"precommit"}))["kind"],
+        "invalid"
+    );
+    assert_eq!(native.durable, before);
+    native.validation = json!({"kind":"invalid","reason":"revision mismatch"});
+    let invalid = native.receive(proposal());
+    assert_eq!(invalid["kind"], "applied");
+    assert!(
+        messages(&invalid)
+            .iter()
+            .all(|m| m["kind"] != "vote" || m["id"].is_null())
+    );
+    let mut corrupt = native.durable.clone();
+    corrupt["effects"].as_array_mut().unwrap().pop();
+    let mut receiver = Native::new();
+    receiver.validation = json!({"kind":"invalid"});
+    assert_eq!(receiver.recover(1, corrupt)["kind"], "invalid");
+}
+
+fn four_decided() -> Vec<Native> {
+    let mut nodes: Vec<Native> = (1..=4)
+        .map(|id| {
+            let mut node = Native::new();
+            assert_eq!(node.recover(id, empty())["kind"], "ready");
+            assert_eq!(node.request("start", json!({}))["kind"], "applied");
+            node
+        })
+        .collect();
+    let proposed = nodes[0].request("propose", json!({"round":0,"value":value()}));
+    let mut queue: VecDeque<(usize, Value)> = messages(&proposed)
+        .into_iter()
+        .flat_map(|m| (0..4).map(move |target| (target, m.clone())))
+        .collect();
+    let mut steps = 0;
+    while let Some((target, message)) = queue.pop_front() {
+        steps += 1;
+        assert!(steps < 256, "native agreement made no bounded progress");
+        let applied = nodes[target].receive(message.clone());
+        assert_eq!(applied["kind"], "applied", "{applied}");
+        for outbound in messages(&applied) {
+            for destination in 0..4 {
+                queue.push_back((destination, outbound.clone()));
+            }
+        }
+        if steps == 2 {
+            let durable = nodes[2].durable.clone();
+            nodes[2] = Native::new();
+            assert_eq!(nodes[2].recover(3, durable)["kind"], "ready");
+            queue.push_back((target, message));
+        }
+    }
+    nodes
+}
+
+#[test]
+fn four_actual_native_cores_agree_across_duplicate_delivery_and_cold_replay() {
+    let mut nodes = four_decided();
+    for node in &mut nodes {
+        let state = node.request("state", json!({}));
+        assert_eq!(state["state"]["decision"]["value"], value());
+        let durable = node.durable.clone();
+        assert_eq!(
+            node.request("advance", json!({"id":"44".repeat(32)}))["kind"],
+            "invalid"
+        );
+        assert_eq!(node.durable, durable);
+        let advanced = node.request("advance", json!({"id":value()["id"]}));
+        assert_eq!(advanced["state"]["height"], 2);
+        assert!(advanced["state"]["decision"].is_null());
+    }
+}
+
+#[test]
+fn completed_height_anchor_is_independently_authenticated_after_lost_ack() {
+    let mut nodes = four_decided();
+    let before = nodes[0].durable.clone();
+    let previous_sequence = before["effects"].as_array().unwrap().last().unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    let id = nodes[0].begin("advance", json!({"id":value()["id"]}));
+    let pending = nodes[0].read();
+    assert_eq!(pending["id"], id);
+    let durable = pending["persist"]["next"].clone();
+    assert_eq!(durable["events"], json!([{"kind":"start"}]));
+    assert_eq!(durable["baseRevision"], before["revision"]);
+    assert_eq!(durable["effectOffset"], previous_sequence);
+    assert_eq!(durable["anchor"]["height"], 1);
+    assert_eq!(durable["anchor"]["precommits"].as_array().unwrap().len(), 3);
+    assert!(
+        durable["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|effect| effect["sequence"].as_u64().unwrap() > previous_sequence)
+    );
+    assert!(nodes[0].output.try_recv().is_err());
+    drop(nodes);
+    // The host committed the anchor but the native process never received the ACK.
+    let mut reopened = Native::new();
+    reopened.validation = json!({"kind":"missing","requirements":["anchor/private-pages"]});
+    assert_eq!(reopened.recover(1, durable.clone())["kind"], "missing");
+    reopened.validation = json!({"kind":"valid"});
+    let ready = reopened.recover(1, durable.clone());
+    assert_eq!(ready["kind"], "ready");
+    assert_eq!(ready["state"]["height"], 2);
+    assert!(ready["state"]["decision"].is_null());
+    assert_eq!(ready["state"]["durable"], durable);
+    assert_eq!(reopened.authentications.len(), 8); // complete original proof authenticated before each replay
+    assert!(
+        reopened
+            .validations
+            .iter()
+            .all(|call| call["height"] == 1 && call["value"] == value())
+    );
+
+    type Mutation = Box<dyn Fn(&mut Value)>;
+    let mutations: Vec<Mutation> = vec![
+        Box::new(|d| {
+            d["anchor"]["precommits"].as_array_mut().unwrap().pop();
+        }),
+        Box::new(|d| {
+            d["anchor"]["precommits"][1] = d["anchor"]["precommits"][0].clone();
+        }),
+        Box::new(|d| {
+            d["anchor"]["height"] = json!(2);
+        }),
+        Box::new(|d| {
+            d["anchor"]["precommits"][0]["authentication"]["sender"] = json!(99);
+        }),
+        Box::new(|d| {
+            d["anchor"]["proposal"]["body"]["value"]["id"] = json!("ff".repeat(32));
+        }),
+        Box::new(|d| {
+            d["effects"][0]["sequence"] = json!(1);
+        }),
+    ];
+    for mutate in mutations {
+        let mut corrupt = durable.clone();
+        mutate(&mut corrupt);
+        assert_eq!(Native::new().recover(1, corrupt)["kind"], "invalid");
+    }
+}
+
+fn recover_single(native: &mut Native, durable: Value) -> Value {
+    native.durable = durable.clone();
+    native.request(
+        "recover",
+        json!({"node":1,"members":[1],"faults":0,"durable":durable}),
+    )
+}
+
+#[test]
+fn completed_heights_and_duplicate_flood_do_not_exhaust_the_active_transcript() {
+    let mut native = Native::new();
+    assert_eq!(recover_single(&mut native, empty())["kind"], "ready");
+    assert_eq!(native.request("start", json!({}))["kind"], "applied");
+    let mut height = 1u64;
+    let mut predecessor = Value::Null;
+    while native.durable["revision"].as_u64().unwrap() <= 4100 {
+        let mut input = value();
+        input["id"] = json!(format!("{height:064x}"));
+        input["revision"] = input["id"].clone();
+        input["predecessor"] = predecessor.clone();
+        let proposed = native.request("propose", json!({"round":0,"value":input}));
+        let mut queue: VecDeque<_> = messages(&proposed).into();
+        while let Some(body) = queue.pop_front() {
+            let applied = native.receive(body.clone());
+            assert_eq!(applied["kind"], "applied");
+            queue.extend(messages(&applied));
+            if height == 1 && body["kind"] == "proposal" {
+                let before = native.durable.clone();
+                // More duplicate inputs than the entire active-journal event budget.
+                for _ in 0..4100 {
+                    let retry = native.receive(body.clone());
+                    assert_eq!(retry["kind"], "applied");
+                    assert!(messages(&retry).is_empty());
+                }
+                assert_eq!(native.durable, before);
+            }
+        }
+        let advanced = native.request("advance", json!({"id":input["id"]}));
+        assert_eq!(advanced["kind"], "applied");
+        assert_eq!(advanced["state"]["height"], height + 1);
+        assert_eq!(native.durable["events"].as_array().unwrap().len(), 1);
+        assert!(serde_json::to_vec(&native.durable).unwrap().len() < 16_384);
+        if height == 400 {
+            let durable = native.durable.clone();
+            native = Native::new();
+            let recovered = recover_single(&mut native, durable);
+            assert_eq!(recovered["state"]["height"], height + 1);
+        }
+        predecessor = input["revision"].clone();
+        height += 1;
+    }
+    assert!(height > 800);
+}
+
+#[test]
+fn distinct_byzantine_future_round_flood_is_backpressured_without_consuming_capacity() {
+    let mut native = Native::new();
+    assert_eq!(native.recover(2, empty())["kind"], "ready");
+    native.request("start", json!({}));
+    let before = native.durable.clone();
+    for round in 100..4300 {
+        let vote = json!({"kind":"vote","height":1,"round":round,"voteType":"prevote","id":format!("{round:064x}"),"sender":4});
+        let deferred = native.receive(vote);
+        assert_eq!(
+            deferred,
+            json!({"kind":"deferred","reason":"future-round-window","height":1,"currentRound":0,"maximumRound":16})
+        );
+    }
+    assert_eq!(native.durable, before);
+    assert!(native.validations.is_empty());
+    assert_eq!(native.receive(proposal())["kind"], "applied");
+    for phase in ["prevote", "precommit"] {
+        for sender in 1..=3 {
+            let vote = json!({"kind":"vote","height":1,"round":0,"voteType":phase,"id":value()["id"],"sender":sender});
+            assert_eq!(native.receive(vote)["kind"], "applied");
+        }
+    }
+    assert_eq!(
+        native.request("state", json!({}))["state"]["decision"]["value"],
+        value()
+    );
+
+    // A quorum-supported near-future round remains usable for actual catch-up.
+    let mut catchup = Native::new();
+    catchup.recover(2, empty());
+    catchup.request("start", json!({}));
+    let held =
+        json!({"kind":"vote","height":1,"round":17,"voteType":"prevote","id":null,"sender":4});
+    assert_eq!(catchup.receive(held.clone())["kind"], "deferred");
+    for sender in 1..=2 {
+        assert_eq!(catchup.receive(json!({"kind":"vote","height":1,"round":16,"voteType":"prevote","id":null,"sender":sender}))["kind"], "applied");
+    }
+    assert_eq!(catchup.request("state", json!({}))["state"]["round"], 16);
+    assert_eq!(catchup.receive(held)["kind"], "applied");
+}
+
+#[test]
+fn imported_checkpoint_suspends_without_losing_safety_and_replays_original_proofs() {
+    let mut decided = four_decided();
+    let mut anchor = decided[0].request("checkpoint", json!({}))["anchor"].clone();
+    assert!(anchor["checkpoint"].is_null());
+    // These signed originals were addressed to a different replica. Only the explicit
+    // checkpoint authentication callback may permit a committee recipient other than self.
+    anchor["proposal"]["authentication"]["recipient"] = json!(1);
+    for precommit in anchor["precommits"].as_array_mut().unwrap() {
+        precommit["authentication"]["recipient"] = json!(1);
+    }
+    let checkpoint = vec![10_u8, 20, 30];
+    let input = json!({"anchor":anchor,"checkpoint":checkpoint});
+    let mut receiver = Native::new();
+    receiver.recover(4, empty());
+    receiver.request("start", json!({}));
+    let before = receiver.durable.clone();
+    receiver.checkpoint_validation =
+        json!({"kind":"missing","requirements":["checkpoint/private-pages"]});
+    assert_eq!(
+        receiver.request("install", input.clone())["kind"],
+        "missing"
+    );
+    assert_eq!(receiver.durable, before);
+    assert!(receiver.validations.is_empty()); // portable replay precedes ordinary value validation
+    assert!(
+        receiver
+            .authentications
+            .iter()
+            .all(|call| call["scope"] == "checkpoint")
+    );
+    receiver.checkpoint_validation = json!({"kind":"unsupported","reason":"runtime-profile"});
+    assert_eq!(
+        receiver.request("install", input.clone())["kind"],
+        "unsupported"
+    );
+    assert_eq!(receiver.durable, before);
+    receiver.checkpoint_validation = json!({"kind":"valid"});
+    let mut forged = input.clone();
+    forged["anchor"]["precommits"][0]["authentication"]["sender"] = json!(99);
+    assert_eq!(receiver.request("install", forged)["kind"], "invalid");
+    assert_eq!(receiver.durable, before);
+
+    receiver.checkpoint_acceptance =
+        json!({"kind":"missing","requirements":["frontier/accepted-state"]});
+    assert_eq!(
+        receiver.request("install", input.clone())["kind"],
+        "missing"
+    );
+    assert_eq!(
+        receiver.durable["revision"],
+        before["revision"].as_u64().unwrap() + 1
+    );
+    assert_eq!(receiver.durable["baseRevision"], before["revision"]);
+    assert_eq!(
+        receiver.durable["effectOffset"],
+        before["effects"].as_array().unwrap().last().unwrap()["sequence"]
+    );
+    assert_eq!(receiver.durable["anchor"]["checkpoint"], json!(checkpoint));
+    let pending = receiver.durable.clone();
+    assert_eq!(receiver.request("state", json!({}))["kind"], "missing");
+    assert_eq!(receiver.request("start", json!({}))["kind"], "missing");
+    assert_eq!(receiver.durable, pending);
+    receiver.checkpoint_acceptance = json!({"kind":"valid"});
+    let ready = receiver.request("resumeCheckpoint", json!({}));
+    assert_eq!(ready["state"]["height"], 2);
+    assert_eq!(receiver.durable, pending);
+    drop(receiver);
+
+    let mut recovered = Native::new();
+    recovered.checkpoint_validation =
+        json!({"kind":"invalid","reason":"forged portable certificate"});
+    assert_eq!(recovered.recover(4, pending.clone())["kind"], "invalid");
+    assert!(recovered.validations.is_empty());
+    recovered.checkpoint_validation = json!({"kind":"valid"});
+    recovered.checkpoint_acceptance =
+        json!({"kind":"missing","requirements":["frontier/accepted-state"]});
+    assert_eq!(recovered.recover(4, pending.clone())["kind"], "missing");
+    recovered.checkpoint_acceptance = json!({"kind":"valid"});
+    let ready = recovered.recover(4, pending.clone());
+    assert_eq!(ready["kind"], "ready");
+    assert_eq!(ready["state"]["height"], 2);
+    assert_eq!(ready["state"]["durable"], pending);
+    assert_eq!(recovered.authentications.len(), 12);
+    assert!(
+        recovered
+            .checkpoint_calls
+            .iter()
+            .all(|(_, call)| call["height"] == 1 && call["anchor"] == json!(checkpoint))
+    );
+    // Exact repeat is idempotent and preserves local counters.
+    assert_eq!(recovered.request("install", input)["kind"], "applied");
+    assert_eq!(recovered.durable, pending);
+    // A replay without its original portable evidence cannot impersonate an imported root.
+    let mut corrupt = pending;
+    corrupt["anchor"]
+        .as_object_mut()
+        .unwrap()
+        .remove("checkpoint");
+    assert_eq!(Native::new().recover(4, corrupt)["kind"], "invalid");
+}
+
+#[test]
+fn checkpoint_installation_lost_persistence_ack_exposes_no_next_height_effects() {
+    let mut decided = four_decided();
+    let anchor = decided[0].request("checkpoint", json!({}))["anchor"].clone();
+    let mut receiver = started();
+    let old = receiver.durable.clone();
+    let id = receiver.begin("install", json!({"anchor":anchor,"checkpoint":[3,2,1]}));
+    let pending = loop {
+        let response = receiver.read();
+        if let Some(auth) = response.get("authenticate") {
+            assert_eq!(auth["scope"], "checkpoint");
+            receiver.send(json!({"id":id,"authenticated":{"sender":auth["sender"]}}));
+        } else if response.get("validateCheckpoint").is_some() {
+            receiver.send(json!({"id":id,"validatedCheckpoint":{"kind":"valid"}}));
+        } else if response.get("validate").is_some() {
+            receiver.send(json!({"id":id,"validated":{"kind":"valid"}}));
+        } else {
+            assert_eq!(response["persist"]["expectedRevision"], old["revision"]);
+            break response["persist"]["next"].clone();
+        }
+    };
+    assert!(matches!(
+        receiver.output.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    drop(receiver);
+    let mut reopened = Native::new();
+    let ready = reopened.recover(1, pending.clone());
+    assert_eq!(ready["kind"], "ready");
+    assert_eq!(ready["state"]["height"], 2);
+    assert_eq!(ready["state"]["durable"], pending);
+    assert_eq!(
+        reopened
+            .checkpoint_calls
+            .iter()
+            .map(|(kind, _)| kind.as_str())
+            .collect::<Vec<_>>(),
+        vec!["validate", "accept"]
+    );
+    assert!(
+        reopened
+            .authentications
+            .iter()
+            .all(|call| call["scope"] == "checkpoint")
+    );
+}

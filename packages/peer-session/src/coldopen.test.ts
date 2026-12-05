@@ -14,7 +14,7 @@ const KV = `
 export default {
   reduce(state, tx) {
     const next = Object.assign({}, state || {});
-    const p = tx.payload || {};
+    const p = tx.payload.arguments;
     next[p.key] = p.value;
     return { ok: true, state: next, events: [{ topic: 'kv.set', payload: { key: p.key } }] };
   },
@@ -75,7 +75,7 @@ describe('cold open and snapshot bootstrap', () => {
         logId: 'ab'.repeat(32),
         opId: '03'.repeat(32), author: '04'.repeat(1952), operationId: 'op-1', authorTimestampMs: 9n, visibility: 'encrypted' as const,
         outcome: 'rejected' as const, rejectionCode: 'x', rejectionDetail: 'why', conflictRecorded: true,
-        events: [{ opId: '03'.repeat(32), eventOrdinal: 0, topic: 't', payload: { k: 1 }, author: '04'.repeat(1952), operationId: 'op-1', authorTimestampMs: 9n }],
+        events: [{ id: '05'.repeat(32), opId: '03'.repeat(32), eventOrdinal: 0, topic: 't', payload: { k: 1 }, author: '04'.repeat(1952), operationId: 'op-1', authorTimestampMs: 9n }],
       }],
     }
     expect(decodeMaterializedCache(encodeMaterializedCache(cache))).toEqual(cache)

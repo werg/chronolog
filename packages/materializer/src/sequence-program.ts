@@ -1,4 +1,4 @@
-import { canonicalJson, normalizeAuthorityQuery, normalizeJsonValue, type JsonValue, type AuthorityQuery } from '@chronolog/protocol'
+import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import type { SequenceProgram } from './sequence-proof.js'
 
 /** Bounded public program schema, matching the pinned guest's expression grammar. */
@@ -16,11 +16,8 @@ export function normalizeSequenceProgram(raw: unknown): SequenceProgram {
   if (new TextEncoder().encode(canonicalJson(p as JsonValue)).length > 16384) invalid()
   keys(p, ['profile', 'filter', 'output', ...(Object.hasOwn(p, 'result') ? ['result'] : [])])
   const profile = obj(p.profile)
-  if (profile.kind === 'authority') {keys(profile,['kind','query']);normalizeAuthorityQuery(profile.query)}
-  else {
-    keys(profile,['kind'])
-    if(profile.kind!=='records' && profile.kind!=='signed-updates')invalid()
-  }
+  keys(profile, ['kind'])
+  if (profile.kind !== 'records' && profile.kind !== 'signed-updates') invalid()
   let budget = 128
   const expr = (raw: unknown, depth = 0): void => {
     if (depth > 16 || --budget < 0) invalid()
@@ -46,10 +43,4 @@ export function normalizeSequenceProgram(raw: unknown): SequenceProgram {
   else invalid()
   if (p.result !== undefined) expr(p.result)
   return p as unknown as SequenceProgram
-}
-
-/** Exact program for standalone historical authority receipt checks.
- * Current authority observations use native replay until matching proofs qualify. */
-export function authorityQueryProgram(query: AuthorityQuery): SequenceProgram {
-  return normalizeSequenceProgram({profile:{kind:'authority',query:normalizeAuthorityQuery(query)},filter:{op:'literal',value:true},output:{kind:'last',value:{op:'field',path:['value']}}})
 }

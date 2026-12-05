@@ -90,6 +90,17 @@ const CHRONOLOG_CORE_THEOREMS = [
   'Chronolog.Core.removed_member_cannot_reach_future_epoch',
   'Chronolog.Core.snapshot_step_preserves_safe',
   'Chronolog.Core.snapshot_safety_invariants',
+  'Chronolog.Core.signed_provenance_cannot_authorize_pending',
+  'Chronolog.Core.evidence_enrichment_preserves_computation',
+  'Chronolog.Core.identical_cut_identical_revision',
+  'Chronolog.Core.checkpoint_fold_equivalence',
+  'Chronolog.Core.rejected_command_preserves_application',
+  'Chronolog.Core.rejected_command_has_no_effects',
+  'Chronolog.Core.existing_request_is_immutable',
+  'Chronolog.Core.request_binding_preserves_other',
+  'Chronolog.Core.first_request_records_payload_and_outcome',
+  'Chronolog.Core.request_step_preserves_bound',
+  'Chronolog.Core.request_chain_preserves_bound',
 ] as const
 
 describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & On-Log lean-cert Seals', () => {
@@ -119,23 +130,23 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     expect(e3.contractHash).not.toBe(e1.contractHash)
   })
 
-  it('runs real nanoda-lean4.wasm dependent-type kernel on chronolog-core.export (pins binary hash, proves all 16 theorems, rejects ill-typed proof terms, def-as-thm, disallowed axioms, and low fuel)', async () => {
+  it('runs real nanoda-lean4.wasm dependent-type kernel on chronolog-core.export (pins binary hash, proves all 27 theorems, rejects ill-typed proof terms, def-as-thm, disallowed axioms, and low fuel)', async () => {
     const wasmBytesOnDisk = await readFile(resolve(repoRoot, 'packages/verify/wasm/nanoda-lean4.wasm'))
     expect(bytesToHex(sha256Sync(wasmBytesOnDisk))).toBe(NANODA_WASM_SHA256)
 
     const realExport = await readFile(resolve(repoRoot, 'specs/lean/chronolog-core.export'))
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 
-    // 1. All 16 real Lean 4 theorems type-check inside fuel-metered WASI!
+    // 1. All 27 real Lean 4 theorems type-check inside fuel-metered WASI!
     const valid = await runNanodaKernelWasi({
       cas,
       leanExportBytes: realExport,
       requiredTheorems: CHRONOLOG_CORE_THEOREMS,
       allowedAxioms: ['propext'],
     })
-    expect(valid.verdict.ok).toBe(true)
+    expect(valid.verdict.ok, JSON.stringify(valid.verdict)).toBe(true)
     expect(valid.verdict.reason).toBeNull()
-    expect(valid.verdict.declCount).toBe(417)
+    expect(valid.verdict.declCount).toBe(441)
     expect(valid.verdict.axioms).toEqual(['propext'])
     expect(valid.verdict.checkedTheorems).toEqual([...CHRONOLOG_CORE_THEOREMS].sort())
 

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { commitExecutionPartition, executionView, type ExecutionStateView } from './execution-state.js'
+import { commitExecutionPartition, executionHandle, executionView, type ExecutionStateView } from './execution-state.js'
 import { QUICKJS_RUNTIME_ID, QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
 
 const PUBLIC_OP = 'a'.repeat(64), PRIVATE_OP = 'b'.repeat(64), OTHER_OP = 'c'.repeat(64)
@@ -22,6 +22,7 @@ async function fixture(source = PROBE) {
   const receipt = (opId: string, time: string, topics: string[]) => ({
     outcome: 'accepted' as const, code: null, stamp: { generation: 0, opId, author: AUTHOR, authorTimestampMs: time },
     topics, logId: LOG, operationId: opId,
+    requestKey: executionHandle(LOG, opId === PUBLIC_OP ? 'public' : opId === PRIVATE_OP ? 'encrypted/default' : `encrypted/${'3'.repeat(64)}`, AUTHOR, opId),
   })
   const publicState = await commitExecutionPartition(cas, {}, 'public', {
     ops: { [PUBLIC_OP]: { receipt: receipt(PUBLIC_OP, '10', ['$admission']) } },
@@ -80,7 +81,7 @@ describe('state-backed reducer introspection', () => {
     const changed = await commitExecutionPartition(cas, state, 'public', {
       ops: { [PUBLIC_OP]: { receipt: {
         outcome: 'rejected', code: 'changed', stamp: { generation: 0, opId: PUBLIC_OP, author: AUTHOR, authorTimestampMs: '10' },
-        topics: ['$admission'], logId: LOG, operationId: PUBLIC_OP,
+        topics: ['$admission'], logId: LOG, operationId: PUBLIC_OP, requestKey: executionHandle(LOG, 'public', AUTHOR, PUBLIC_OP),
       } } },
     })
     const imports = { ...input().imports, 'app/nested': nested, 'app/admission': admission }

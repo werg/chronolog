@@ -4,10 +4,10 @@ Status: implementation and qualification of `chronolog-sequence/v1`. Consult the
 [implementation report](../proofs/sequence/README.md) for measured results and
 exact supported profiles. A passing native execution is not a cryptographic proof.
 
-Current native authority proof observations are disabled pending receipt
-qualification of the updated guest. Use native authority replay for current
-membership and authorization. Historical authority receipts remain frozen
-computation fixtures; they cannot enter target observation policy.
+Authority uses ordinary replay of the exact pinned interpretation and command/query
+programs. The former endorsement-only proof profile has been removed. Historical
+authority receipts remain frozen negative-test fixtures; their cryptographic validity
+does not admit them as current authority evidence.
 
 ## 1. Object being proved
 
@@ -147,7 +147,7 @@ The records reducer supports `put { key, value }` and `remove { key }`. Values a
 flat scalar records. Canonical first `(author, operationId)` wins idempotency even
 when its payload is rejected. Rejections remain in coverage. Removal deletes the
 record; a later valid put may recreate it. Use explicit grant generations or the
-native authority profile when permanent revocation is required.
+pinned authority application when permanent generation revocation is required.
 
 All contributors must belong to the immutable writer set. An outsider or unsupported
 operation makes this profile unavailable rather than silently dropping evidence.
@@ -156,12 +156,11 @@ Query rows are `{ key, value }` from that reconstruction.
 
 ### Device authorization
 
-Authorization uses the native `$authority` profile. A fixed `authorized` query
-binds the generation, signing key, wrap key, recipient origin and required
-capability. It derives its boolean from the complete selected controller
-endorsement sequence. Disclosed native evidence and proof-backed evidence use
-the same typed projection and authority knowledge domain. The retired
-single-administrator device-registry profile is not accepted.
+Device authorization uses the pinned authority application's `authorized` query, binding the
+generation, signing key, wrap key, recipient origin and required capability. Its evidence is ordinary
+replay of the complete public cut under the pinned interpretation and shared logical-request rules.
+Neither the removed endorsement-only authority proof profile nor the retired single-administrator
+device-registry profile is accepted. See [verified sharing](VERIFIED_SHARING.md).
 
 ## 6. Snapshot correctness
 
@@ -180,7 +179,7 @@ arbitrary state. The snapshot can be encrypted separately for its recipient.
 This proves a complete records-TOPIC state snapshot. It is NOT a native Chronolog
 execution checkpoint: it does not include execution receipts, control state,
 idempotency maps or group partitions required for continued kernel execution.
-Do not pass it off as an independently verified `chronolog-exec/v2` root or bypass
+Do not pass it off as an independently verified `chronolog-exec/v3` root or bypass
 ordinary snapshot admission. Full arbitrary QuickJS/SQLite snapshot correctness
 is not implemented by this profile.
 
@@ -423,31 +422,21 @@ The NIST [external-representative clarification](https://csrc.nist.gov/csrc/medi
 permits this separation. Independent NIST ACVP acceptance and rejection vectors
 are retained under `test/fixtures/mldsa/`; passing them is not FIPS module certification.
 
-## Native authority profile qualification in progress
+## Authority verification uses pinned replay
 
-The new `authority` profile folds the same isolated controller-endorsement
-subsequence as the TypeScript source kernel. Its public query descriptor can
-select a generation, device/audience, exact authorization predicate or controller
-epoch. The bounded expression language can inspect that query result. Snapshot
-output commits the complete derived authority view and exact coverage, with an
-independent salt; it does not authorize a state-only kernel bootstrap.
+Authority is a composition of the production interpreter, command/query program, request ledger and
+ordinary history admission. Its input includes the complete selected public cut: an ordinary fact
+can bind the same logical request as a later endorsement. An endorsement-only fold does not establish
+that computation. The former native authority Rust profile and fixture generator have been removed,
+and `authority` is absent from the public sequence-program grammar.
 
-The frozen prover source at `62ffa16671493d72c469377b99661b229862c873`
-matched 16 independently generated source-kernel histories, including quorum, identical retry handles, scoped pre-issuance
-revocations, controller carry, replacement grants and conflicting rotations.
-Receipts for that frozen source’s pinned native-authority images were independently
-verified: authentication (3,499,882 guest cycles, 9 segments, 223,765 bytes),
-authorization (1,622,308 cycles, 10 segments, 237,545 bytes), and the salted
-snapshot commitment (1,817,478 cycles, 11 segments, 237,627 bytes). External
-authentication also verifies (973,836 cycles, 6 segments, 224,061 bytes). The linked
-authentication/authorization bundle also passed the public WASM verifier.
-These are desktop CPU runs at segment PO2 18. They establish the fixture
-statements, not general throughput or completion of the portable qualification
-matrix. The coherent fixture hashes and verifier pin are recorded in
-[`receipt-bundle.json`](../proofs/sequence/fixtures/receipt-bundle.json). Device-group
-retirement and bounded delegation were added after that frozen source. They need
-rebuilt guest images, fresh receipts and portable verification before their ZK
-qualification can be claimed. Replay qualification does not fill that gap.
-`qualification.json` retains historical benchmark measurements; it is not the
-manifest for the current fixture bundle. Earlier receipt timings describe earlier
-pinned images.
+Historical authority receipts remain in the coherent fixture manifest solely for negative tests.
+They may authenticate a correct execution of their frozen guest while being invalid evidence for
+current authority. Tests check the genuine cryptographic receipt, reject it at the typed sequence
+verification boundary, and reject it again as an observation. Neither a profile name nor a valid
+old image can authorize a different program.
+
+The supported proof profiles remain `signed-updates` and `records`. Authority and outbox queries use
+`operation-sequence/v1` and the same pinned runtime as source execution. General QuickJS/SQLite
+execution proofs would require a separately qualified guest and fresh real receipts; no current
+fixture establishes that capability.

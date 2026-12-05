@@ -1,3 +1,4 @@
+import { OverlayBytesStore } from './overlay-store.js'
 import {
   assertCanonicalCbor,
   bytesToHex,
@@ -245,6 +246,17 @@ export class ContentAddressedStore {
 
   #key(partition: CasPartition, hash: string): string {
     return `${this.#prefix}${partition === 'public' ? 'pub' : 'priv'}/${hash}`
+  }
+
+  /** Isolated candidate writes over the same immutable bytes and exact private access scope. */
+  createOverlay(): ContentAddressedStore {
+    const candidate = new ContentAddressedStore({
+      store: new OverlayBytesStore(this.#store), prefix: this.#prefix,
+      ...(this.#scope === null ? {} : { scope: this.#scope }),
+      maxCacheEntries: this.#maxCacheEntries, maxCacheBytes: this.#maxCacheBytes, maxChunkBytes: this.#maxChunkBytes,
+    })
+    candidate.markPartial()
+    return candidate
   }
 
   /** Private bytes are shared physically; a hash alone never grants a scoped reader access. */

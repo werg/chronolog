@@ -7,7 +7,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub mod native_authority;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const MAX_OPS: usize = 256;
@@ -73,8 +72,6 @@ pub struct Program {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum Profile {
-    #[serde(rename = "authority")]
-    Authority { query: native_authority::Query },
     /// Authentic authored updates, NOT claims of acceptance by the source reducers.
     #[serde(rename = "signed-updates")]
     SignedUpdates,
@@ -605,7 +602,6 @@ fn project(w: &Witness, source: &str) -> Result<Projection> {
     let coverage: Vec<_> = coverage.into_iter().collect();
     let mut state = Value::Null;
     let rows:Vec<Value>=match &program.profile {
-        Profile::Authority{query}=>{let (snapshot,value)=native_authority::project(&w.genesis,source,&ops,query)?;state=snapshot;vec![json!({"value":value})]},
         Profile::SignedUpdates=>ops.iter().flat_map(|o|o.updates.iter().enumerate().map(move |(i,(topic,input))|json!({"id":o.id,"author":o.author,"time":o.time,"handle":o.handle,"update":i,"topic":topic,"input":input}))).collect(),
         Profile::Records=>{state=records(&w.genesis,&ops)?;state.as_object().unwrap().iter().map(|(k,v)|json!({"key":k,"value":v})).collect()},
 
@@ -614,7 +610,7 @@ fn project(w: &Witness, source: &str) -> Result<Projection> {
     let output = if matches!(program.output, Output::Snapshot) {
         need(
             program.result.is_none()
-                && matches!(program.profile, Profile::Records | Profile::Authority{..})
+                && matches!(program.profile, Profile::Records)
                 && program.filter == Expr::Literal { value: json!(true) },
             "snapshot_requires_complete_state",
         )?;

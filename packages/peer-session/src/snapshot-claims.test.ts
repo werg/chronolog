@@ -75,7 +75,7 @@ describe('derivation trust: snapshot seals under the client verification policy'
   it('an administrator seal cannot change reads before independent replay; tampering flags the sealer', async () => {
     const f = await fixture()
     const client = await f.open(f.visitor)
-    expect((await client.query('notes', { key: 'note' })).value).not.toBe(666)
+    expect((await client.query('notes', { query: "get", arguments: { key: 'note' } })).value).not.toBe(666)
     expect(await client.importMaterializedSnapshot(f.tampered)).toBe(true)
     expect(client.status.snapshot).toBe('pending-verification') // no replay before serving reads
     await client.mergeFacts(f.facts)
@@ -88,14 +88,14 @@ describe('derivation trust: snapshot seals under the client verification policy'
     const cautious = await f.open(f.visitor)
     expect(await cautious.importMaterializedSnapshot(f.tampered)).toBe(true)
     // Even an administrator seal is only provisional for a `full` client: replay verifies it.
-    expect((await cautious.query('notes', { key: 'note' })).value).not.toBe(666)
+    expect((await cautious.query('notes', { query: "get", arguments: { key: 'note' } })).value).not.toBe(666)
     expect(cautious.snapshotProvisional).toBe(true)
     await cautious.mergeFacts(f.facts)
     await expect.poll(() => cautious.snapshotProvisional).toBe(false)
     expect(cautious.rejectedSnapshots).toBe(1)
     expect(cautious.snapshotRejections.at(-1)).toMatchObject({ sealer: f.sealer.identity.publicKey, reason: 'replay_mismatch' })
     expect(cautious.derivations.isDistrusted(f.sealer.identity.publicKey)).toBe(true)
-    expect((await cautious.query('notes', { key: 'note' })).value).not.toBe(666)
+    expect((await cautious.query('notes', { query: "get", arguments: { key: 'note' } })).value).not.toBe(666)
 
     // A trust client that already caught this sealer never adopts its seals on trust again.
     // A disproved bundle that carried a derivation hands its sealer's signed claim to the rejection.
@@ -110,7 +110,7 @@ describe('derivation trust: snapshot seals under the client verification policy'
     const trusting = await f.open(f.visitor)
     trusting.derivations.distrust(f.sealer.identity.publicKey, 'caught elsewhere')
     expect(await trusting.importMaterializedSnapshot(f.honestBySealer)).toBe(true)
-    expect((await trusting.query('notes', { key: 'note' })).value).not.toBe(666)
+    expect((await trusting.query('notes', { query: "get", arguments: { key: 'note' } })).value).not.toBe(666)
     expect(trusting.snapshotProvisional).toBe(true)
   })
 })
