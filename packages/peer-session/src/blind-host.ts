@@ -1,5 +1,5 @@
 import { authorityPolicyOf, isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
-import { observationVerificationBudget } from '@chronolog/materializer'
+import { MissingDependencyError, observationVerificationBudget, UnsupportedReducerRuntimeError } from '@chronolog/materializer'
 import {
   bytesToHex,
   decodeUtf8,
@@ -41,8 +41,13 @@ import {
   type OperationCore,
 } from '@chronolog/protocol'
 import { finalizedInputs, materializeControl } from './control-plane.js'
+import { sandboxOptionsOf } from '../../materializer/src/sandbox-options.js'
 
 const HEX32 = /^[0-9a-f]{64}$/u
+
+function rethrowHostInterruption(error: unknown): void {
+  if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError) throw error
+}
 
 export interface BlindHostCasNode {
   readonly hash: string
@@ -180,7 +185,7 @@ export async function extractControlAdmission(kernel: TopicKernel): Promise<Cont
     if (q !== null && typeof q === 'object' && !Array.isArray(q)) {
       summary = q as Record<string, unknown>
     }
-  } catch { /* custom $admission without roster query */ }
+  } catch (error) { rethrowHostInterruption(error) /* custom $admission without roster query */ }
 
   const rawMembers = Array.isArray(summary.members)
     ? summary.members.filter((m): m is Record<string, JsonValue> => m !== null && typeof m === 'object' && !Array.isArray(m))
@@ -215,14 +220,18 @@ export async function extractControlAdmission(kernel: TopicKernel): Promise<Cont
   }
 }
 
-export interface ReplayBlindHostOptions {
+interface BlindHostEngineOptions extends Pick<QuickJsSandboxOptions, 'observationProofModules' | 'wasmModule'> {
+  /** Caller-supplied engine, shared by every replay and kept for this control's lifetime.
+   * The control does not load or dispose the driver; its builtin identity must match the pinned runtime. */
+  readonly sqliteDriver?: NonNullable<QuickJsSandboxOptions['sqliteDriver']>
+}
+
+export interface ReplayBlindHostOptions extends BlindHostEngineOptions {
   readonly genesis: LogGenesis
   readonly publicOps: readonly KernelOperationInput[]
   readonly publicCasNodes: readonly BlindHostCasNode[]
   readonly evidence?: readonly AdmissionEvidence[]
   readonly pinnedFrontier?: PinnedFrontier | null
-  readonly observationProofModules?: QuickJsSandboxOptions['observationProofModules']
-  readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
   /** When true (default), replays finalized control topics if admission evidence closes a frontier. */
   readonly includeFinalized?: boolean
 }
@@ -267,11 +276,9 @@ export interface BlindHostScheduleEntry {
 }
 
 /** Options of a persistent blind-host control replica (`openBlindHostControl`). */
-export interface BlindHostControlOptions {
+export interface BlindHostControlOptions extends BlindHostEngineOptions {
   readonly genesis: LogGenesis
   readonly publicCasNodes?: readonly BlindHostCasNode[]
-  readonly observationProofModules?: QuickJsSandboxOptions['observationProofModules']
-  readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
   /**
    * Verify `exportState()` bytes against the original signed operations by independently replaying
    * every `publicOps` entry. `publicOps` is every held public op (as `apply` would get
@@ -387,14 +394,12 @@ export class BlindHostControl {
   #admission: AdmissionDecision | null = null
   #queue: Promise<unknown> = Promise.resolve()
   #disposed = false
-  readonly #proofModules: QuickJsSandboxOptions['observationProofModules']
-  readonly #wasmModule: QuickJsSandboxOptions['wasmModule']
+  readonly #sandboxOptions: QuickJsSandboxOptions
 
-  private constructor(genesis: LogGenesis, cas: ContentAddressedStore, wasmModule: QuickJsSandboxOptions['wasmModule'], proofModules: QuickJsSandboxOptions['observationProofModules']) {
-    this.genesis = genesis
+  private constructor(options: BlindHostControlOptions, cas: ContentAddressedStore) {
+    this.genesis = options.genesis
     this.#cas = cas
-    this.#wasmModule = wasmModule
-    this.#proofModules = proofModules
+    this.#sandboxOptions = sandboxOptionsOf(options)
     this.#probe = this.#newKernel()
     this.#control = this.#probe
   }
@@ -403,10 +408,15 @@ export class BlindHostControl {
     if (Object.hasOwn(options, 'base')) throw new Error('BLIND_HOST_STATE_BASE_UNSUPPORTED')
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     await seedStandardModules(cas)
-    const control = new BlindHostControl(options.genesis, cas, options.wasmModule, options.observationProofModules)
-    await control.addCasNodes(options.publicCasNodes ?? [])
-    if (options.restore !== undefined) await control.#restore(options.restore)
-    return control
+    const control = new BlindHostControl(options, cas)
+    try {
+      await control.addCasNodes(options.publicCasNodes ?? [])
+      if (options.restore !== undefined) await control.#restore(options.restore)
+      return control
+    } catch (error) {
+      control.dispose()
+      throw error
+    }
   }
 
   /**
@@ -489,13 +499,12 @@ export class BlindHostControl {
 
   #newKernel(): TopicKernel {
     return new TopicKernel({
+      ...this.#sandboxOptions,
       keyExposures: this.#keyExposures,
       ...(this.#observationContext === undefined ? {} : { observationContext: this.#observationContext }),
       genesis: this.genesis,
       cas: this.#cas,
       blindHostMode: true,
-      ...(this.#proofModules === undefined ? {} : {observationProofModules:this.#proofModules}),
-      ...(this.#wasmModule === undefined ? {} : { wasmModule: this.#wasmModule }),
     })
   }
 
@@ -570,7 +579,8 @@ export class BlindHostControl {
           ...(pass ? { attestation: input.attestation as unknown as JsonValue } : {}),
         })
         return q === true
-      } catch {
+      } catch (error) {
+        rethrowHostInterruption(error)
         return false
       }
     })
@@ -625,7 +635,7 @@ export class BlindHostControl {
     this.#admission = null
     const context = await this.#observations.update(observationEvidenceRefs(this.#evidence, bytesToHex(this.#probe.logId)), {
       cas: this.#cas, fuelBudget: observationVerificationBudget(this.genesis.limits.maxFuel), maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
-      sandboxOptions: {...(this.#wasmModule === undefined ? {} : {wasmModule:this.#wasmModule}),...(this.#proofModules === undefined ? {} : {observationProofModules:this.#proofModules})},
+      sandboxOptions: this.#sandboxOptions,
     })
     const exposures = verifiedKeyExposures(this.#evidence, bytesToHex(this.#probe.logId))
     if (JSON.stringify(exposures) !== JSON.stringify(this.#keyExposures) || JSON.stringify(context.refs) !== JSON.stringify(this.#observationContext?.refs ?? [])) {
@@ -718,7 +728,7 @@ export class BlindHostControl {
           }
           mailboxVerifyKeys = cleaned
         }
-      } catch { /* custom $keys without mailboxKeys query */ }
+      } catch (error) { rethrowHostInterruption(error) /* custom $keys without mailboxKeys query */ }
       let admissionSchedule: BlindHostScheduleEntry[] = []
       try {
         const q = await kernel.query('$admission', { kind: 'schedule' })
@@ -729,7 +739,7 @@ export class BlindHostControl {
             .map(e => ({ effectiveAfterMs: e.effectiveAfterMs as number, policy: e.policy ?? null }))
             .sort((a, b) => a.effectiveAfterMs - b.effectiveAfterMs)
         }
-      } catch { /* custom $admission without schedule query */ }
+      } catch (error) { rethrowHostInterruption(error) /* custom $admission without schedule query */ }
       const publicPartition = kernel.partitionRoots().public ?? { stateRoot: null, historyDigest: null }
       return {
         stateRoot: snap.stateRoot,
@@ -778,10 +788,9 @@ export function openBlindHostControl(options: BlindHostControlOptions): Promise<
  */
 export async function replayBlindHostControl(options: ReplayBlindHostOptions): Promise<BlindHostControlResult> {
   const control = await openBlindHostControl({
+    ...sandboxOptionsOf(options),
     genesis: options.genesis,
     publicCasNodes: options.publicCasNodes,
-    ...(options.observationProofModules === undefined ? {} : {observationProofModules:options.observationProofModules}),
-    ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
   })
   try {
     await control.apply({ publicOps: options.publicOps, evidence: options.evidence ?? [], pinnedFrontier: options.pinnedFrontier ?? null })
@@ -791,7 +800,7 @@ export async function replayBlindHostControl(options: ReplayBlindHostOptions): P
   }
 }
 
-export interface DryRunReducerUpgradeOptions {
+export interface DryRunReducerUpgradeOptions extends BlindHostEngineOptions {
   readonly specifier: string
   /** Either a raw UTF-8 ES module source string or a `chronolog-pkg/v1` package input. */
   readonly source?: string
@@ -802,8 +811,6 @@ export interface DryRunReducerUpgradeOptions {
   readonly initialState?: JsonValue
   readonly sampleInputs?: readonly { readonly payload: JsonValue; readonly author?: string; readonly timestampMs?: bigint }[]
   readonly sampleQuery?: JsonValue
-  readonly observationProofModules?: QuickJsSandboxOptions['observationProofModules']
-  readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
 }
 
 export interface DryRunReducerUpgradeResult {
@@ -863,10 +870,9 @@ export async function dryRunReducerUpgrade(options: DryRunReducerUpgradeOptions)
   }
 
   const kernel = new TopicKernel({
+    ...sandboxOptionsOf(options),
     genesis,
     cas,
-    ...(options.observationProofModules === undefined ? {} : {observationProofModules:options.observationProofModules}),
-    ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
   })
   const sampleOutcomes: { readonly ok: boolean; readonly code?: string; readonly state?: JsonValue }[] = []
   try {
@@ -875,7 +881,7 @@ export async function dryRunReducerUpgrade(options: DryRunReducerUpgradeOptions)
     try {
       const desc = await kernel.describe()
       if (desc !== null && desc !== undefined) description = desc
-    } catch { /* optional describe */ }
+    } catch (error) { rethrowHostInterruption(error) /* optional describe */ }
 
     const genesisBytes = encodeLogGenesis(genesis)
     const logIdBytes = kernel.logId
@@ -921,6 +927,7 @@ export async function dryRunReducerUpgrade(options: DryRunReducerUpgradeOptions)
       const q = await kernel.query(topicName, options.sampleQuery ?? {})
       if (q !== undefined) sampleQueryResult = q
     } catch (qErr) {
+      rethrowHostInterruption(qErr)
       const msg = qErr instanceof Error ? qErr.message : String(qErr)
       if (!msg.includes('query_not_implemented') && options.sampleQuery !== undefined) {
         return {

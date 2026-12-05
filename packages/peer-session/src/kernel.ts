@@ -250,10 +250,10 @@ export {
   type EphemeralHostedSessionDelta,
 } from './hosted-runner.js'
 
-/** Load a replay-capable SQLite driver with a statically supplied worker WASM module. */
-export async function createReplaySqliteDriver(wasmModule: WebAssembly.Module) {
+/** Load a replay-capable SQLite driver through the existing platform loader, or use a supplied static WASM module. */
+export async function createReplaySqliteDriver(wasmModule?: WebAssembly.Module) {
   const { createSqliteCasDriver } = await import('chronolog-db')
-  return createSqliteCasDriver({ wasmModule })
+  return createSqliteCasDriver(wasmModule === undefined ? {} : { wasmModule })
 }
 
 
