@@ -95,7 +95,7 @@ import { expectedPropHarnessEntry } from './prop-verify.js'
 import { computeFrozenTopicsPure } from './topic-constraints.js'
 import type { KernelTraceEvent } from './kernel-trace.js'
 import { jsonDigest } from './json-tree.js'
-const EMPTY_TOPIC_SCOPES: ReadonlyMap<string, ReadonlySet<string>> = new Map()
+import { filterPublicTopics, PartitionPolicy, type TopicVisibilityFilter } from './partition-policy.js'
 import { branchBootstrapGroups, verifyBranchInitialState, type BranchInitialState } from './branch-bootstrap.js'
 import {
   allExecutionView,
@@ -265,13 +265,9 @@ interface AssumptionFailure {
   readonly checkIndex: number
 }
 
-/** Everything one operation's evaluation may observe (see TopicKernel#opView). */
-interface OpView {
-  readonly visible: (topic: string) => boolean
-  readonly filter: (topics: Readonly<Record<string, JsonValue>>) => Readonly<Record<string, JsonValue>>
+/** Everything one operation's evaluation may observe. */
+interface OpView extends TopicVisibilityFilter {
   readonly executionState: ExecutionStateView
-  /** Public op on a private log (`$*` only). */
-  readonly publicOnly: boolean
 }
 
 interface OpContext {
@@ -1020,14 +1016,6 @@ function topicNamesOf(reducersRaw: JsonValue | undefined): Set<string> {
 function validDigestMap(raw: unknown): raw is Readonly<Record<string, string>> {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return false
   return Object.values(raw as Record<string, unknown>).every(v => typeof v === 'string' && /^[0-9a-f]{64}$/u.test(v))
-}
-
-function filterPublicTopics(topics: Readonly<Record<string, JsonValue>>): Record<string, JsonValue> {
-  const out: Record<string, JsonValue> = {}
-  for (const [k, v] of Object.entries(topics)) {
-    if (isControlTopic(k)) out[k] = v
-  }
-  return out
 }
 
 function extractCasHashes(value: JsonValue, out: Set<string>): void {
@@ -1782,6 +1770,7 @@ export class TopicKernel {
   readonly #missingBranchGroups: Map<string, string>
 
   readonly #interpreter: InterpreterStrategy
+  readonly #partitionPolicy: PartitionPolicy
   readonly #kernelDefinitionId: string
   readonly #interpretationEnvironment: InterpretationEnvironment
   #interpretationContext: JsonValue = {}
@@ -1912,6 +1901,12 @@ export class TopicKernel {
       opIdHexOf: input => metaOf(input).opIdHex,
       visibilityOf: input => operationOrderOf(input).visibility,
       compareChronological: compareInputOrder,
+    })
+    this.#partitionPolicy = new PartitionPolicy({
+      privateLog: this.genesis.privateLog,
+      initialAdmission: this.genesis.initialTopics.$admission,
+      groupOfTopic,
+      activeConsensusContracts: topics => this.#activeConsensusContracts(topics),
     })
     this.#onKernelTrace = options.onKernelTrace
     this.#verifierSandboxOptions = {
@@ -2362,33 +2357,6 @@ export class TopicKernel {
     collectFrom(this.genesis.initialTopics.$admission)
     collectFrom(visibleControlTopics.$admission)
     return out
-  }
-
-  /** Map from topic name -> settled topic-scope set on public logs (empty map when no topic-scoped consensus is active). */
-  #topicScopeMemo = new WeakMap<object, ReadonlyMap<string, ReadonlySet<string>>>()
-  #topicSettlementScopes(topics: Readonly<Record<string, JsonValue>>): ReadonlyMap<string, ReadonlySet<string>> {
-    if (this.genesis.privateLog) return EMPTY_TOPIC_SCOPES
-    const admission = topics.$admission
-    const initAdmission = this.genesis.initialTopics.$admission
-    const cacheObj = (admission !== null && typeof admission === 'object')
-      ? admission
-      : (initAdmission !== null && typeof initAdmission === 'object' ? initAdmission : null)
-    if (cacheObj !== null) {
-      const hit = this.#topicScopeMemo.get(cacheObj)
-      if (hit !== undefined) return hit
-    }
-    const contracts = this.#activeConsensusContracts(topics)
-    let map: Map<string, ReadonlySet<string>> | null = null
-    for (const contract of contracts.values()) {
-      if (typeof contract.scope === 'object' && contract.scope.kind === 'topics') {
-        map ??= new Map()
-        const set = new Set(contract.scope.topics)
-        for (const t of contract.scope.topics) map.set(t, set)
-      }
-    }
-    const result: ReadonlyMap<string, ReadonlySet<string>> = map ?? EMPTY_TOPIC_SCOPES
-    if (cacheObj !== null) this.#topicScopeMemo.set(cacheObj, result)
-    return result
   }
 
   /** A prospective successor may verify readiness before it becomes the active authority. */
@@ -3632,38 +3600,14 @@ export class TopicKernel {
     try { quarantine = quarantinedOf(effectiveReducersConfigOf(work.topics, group, privateLog)) } catch { /* evaluation reports it */ }
     if (quarantine?.has(opIdHex) === true) return reject(QUARANTINED_CODE)
 
-    if (privateLog) {
-      // Host passes are inert on private logs: a (blind) host must never be able to mint itself a
-      // capability, so no op carrying an attestation reaches a reducer here.
-      if (core.attestation !== undefined) return reject('attestation_private_log')
-      if (core.visibility === 'public') {
-        if (core.updates.some(u => !isControlTopic(u.topic))) return reject('partition:public_op_private_topic')
-      } else {
-        if (core.updates.some(u => isControlTopic(u.topic))) return reject('partition:encrypted_op_control_topic')
-        // Kernel-enforced key-group isolation (fail closed): every topic an encrypted op writes must be
-        // bound (`$reducers.topics[t].group`, default 'default') to the exact group of its envelope.
-        for (const u of core.updates) {
-          const bound = groupOfTopic(work.topics, u.topic)
-          if (bound !== group) return reject('group:mismatch', `Topic ${u.topic} belongs to another key group`)
-        }
-      }
-    }
-    if (!privateLog) {
-      const topicScopes = this.#topicSettlementScopes(work.topics)
-      if (topicScopes.size > 0 && core.updates.length > 1) {
-        let settledScope: ReadonlySet<string> | null = null
-        for (const u of core.updates) {
-          const scope = topicScopes.get(u.topic) ?? null
-          if (scope !== null) {
-            if (settledScope !== null && settledScope !== scope) return reject('settlement:cross_scope_write', `Operation mixes disjoint settled topic scopes`)
-            settledScope = scope
-          }
-        }
-        if (settledScope !== null && core.updates.some(u => !settledScope.has(u.topic))) {
-          return reject('settlement:cross_scope_write', `Operation targeting a settled topic scope cannot write outside that scope`)
-        }
-      }
-    }
+    const writeAccess = this.#partitionPolicy.checkWrite({
+      topics: work.topics,
+      visibility: core.visibility,
+      group,
+      updates: core.updates,
+      hasAttestation: core.attestation !== undefined,
+    })
+    if (!writeAccess.ok) return reject(writeAccess.code, writeAccess.detail)
     if (core.updates.length > this.genesis.limits.maxUpdatesPerOp) return reject('limit:max_updates_per_op')
 
     // Per-group `policy.maxOpsPerEpoch`: accepted encrypted ops per signed (log, group, epoch), counted
@@ -3683,17 +3627,10 @@ export class TopicKernel {
       }
     }
 
-    let opTopicScope: ReadonlySet<string> | null = null
-    if (!privateLog) {
-      const topicScopes = this.#topicSettlementScopes(work.topics)
-      if (topicScopes.size > 0) {
-        for (const u of core.updates) {
-          const scope = topicScopes.get(u.topic)
-          if (scope !== undefined) { opTopicScope = scope; break }
-        }
-      }
+    const view: OpView = {
+      ...writeAccess.visibility,
+      executionState: this.#executionViewOf(work.liveExecution, work.executionState, group ?? PUBLIC_PARTITION),
     }
-    const view = this.#opView(work, core.visibility, group, opTopicScope)
     const op: OpContext = {
       core,
       authoredRequest: Object.freeze({
@@ -3832,13 +3769,13 @@ export class TopicKernel {
       for (const hash of replayHistoryResourceHashes([source.core])) this.#operationInputRoots.add(hash)
       if (source.core.visibility !== op.core.visibility) return { kind: 'rejected', code: 'history:visibility_mismatch' }
       if (source.core.updates.length > this.genesis.limits.maxUpdatesPerOp) return { kind: 'rejected', code: 'limit:max_updates_per_op' }
-      if (this.genesis.privateLog) {
-        for (const update of source.core.updates) {
-          if (op.core.visibility === 'public' && !isControlTopic(update.topic)) return { kind: 'rejected', code: 'partition:public_op_private_topic' }
-          if (op.core.visibility === 'encrypted' && isControlTopic(update.topic)) return { kind: 'rejected', code: 'partition:encrypted_op_control_topic' }
-          if (group !== null && groupOfTopic(work.topics, update.topic) !== group) return { kind: 'rejected', code: 'group:mismatch' }
-        }
-      }
+      const writeAccess = this.#partitionPolicy.checkWrite({
+        topics: work.topics,
+        visibility: op.core.visibility,
+        group,
+        updates: source.core.updates,
+      })
+      if (!writeAccess.ok) return { kind: 'rejected', code: writeAccess.code }
       const sourceId = bytesToHex(source.opId)
       const effects = this.#effectUpdates(source.core, sourceId, footprint(node))
       if (this.#hasExistingEffect(op.view.executionState, effects, pendingEffects)) return null
@@ -3917,35 +3854,6 @@ export class TopicKernel {
     work.topics = candidate.topics
     for (const [name, hash] of candidate.hashes) work.topicHashes.set(name, hash)
     work.stateRoot = stateRootFromHashes(this.genesis.privateLog, work.topics, work.topicHashes, work.executionState)
-  }
-
-  /**
-   * What an operation's evaluation may observe. Public ops on private logs see `$*` only; encrypted
-   * ops see `$*` plus the topics, outcomes and last-op ids of their own key group's partition, so a
-   * replica's result never depends on which other groups it can decrypt. Non-private logs see everything.
-   */
-  #opView(work: KernelMutableState, visibility: OperationVisibility, group: string | null, topicScope: ReadonlySet<string> | null = null): OpView {
-    const executionState = this.#executionViewOf(work.liveExecution, work.executionState, group ?? PUBLIC_PARTITION)
-    if (!this.genesis.privateLog) {
-      if (topicScope === null) return { visible: () => true, filter: topics => topics, executionState, publicOnly: false }
-      const visible = (topic: string): boolean => isControlTopic(topic) || topicScope.has(topic)
-      return {
-        visible,
-        filter: topics => Object.fromEntries(Object.entries(topics).filter(([topic]) => visible(topic))),
-        executionState,
-        publicOnly: false,
-      }
-    }
-    if (visibility === 'public' || group === null) return { visible: isControlTopic, filter: filterPublicTopics, executionState, publicOnly: true }
-    const topicsAtStart = work.topics
-    const visible = (topic: string): boolean => isControlTopic(topic) || groupOfTopic(topicsAtStart, topic) === group
-    const allVisible = Object.keys(topicsAtStart).every(visible)
-    return {
-      visible,
-      filter: allVisible ? topics => topics : topics => Object.fromEntries(Object.entries(topics).filter(([topic]) => visible(topic))),
-      executionState,
-      publicOnly: false,
-    }
   }
 
   /** Shared `sandbox.invoke` plumbing for every consensus call made while applying `op`. */
@@ -4864,8 +4772,8 @@ export class TopicKernel {
   async #queryNow(topic: string, input: JsonValue, captured: { readonly state: KernelReadState; readonly outcomes: readonly KernelOperationOutcome[]; readonly eventsFrom: number }, topicsOverride?: Readonly<Record<string, JsonValue>>, executionOverride?: ExecutionState, options: {readonly consensus?:boolean} = {}): Promise<JsonValue> {
     const sourceTopics = topicsOverride ?? captured.state.topics
     const normalizedInput = normalizeJsonValue(input)
-    const queryGroup = this.genesis.privateLog && !isControlTopic(topic) ? groupOfTopic(sourceTopics, topic) : null
-    const reducersConfig = effectiveReducersConfigOf(sourceTopics, queryGroup, this.genesis.privateLog)
+    const queryView = this.#partitionPolicy.resolveQueryView(sourceTopics, topic)
+    const reducersConfig = effectiveReducersConfigOf(sourceTopics, queryView.queryGroup, this.genesis.privateLog)
     const binding = reducersConfig.topics[topic]
     const state = Object.hasOwn(sourceTopics, topic) ? sourceTopics[topic]! : null
     if (binding === undefined) return structuredClone(state)
@@ -4881,14 +4789,7 @@ export class TopicKernel {
         return structuredClone(hit)
       }
     }
-    const isPublicOnly = this.genesis.privateLog && isControlTopic(topic)
-    const casPartition: CasPartition = !this.genesis.privateLog || isPublicOnly ? 'public' : 'private'
-    const queryTopicScope = !this.genesis.privateLog && !isControlTopic(topic) ? (this.#topicSettlementScopes(sourceTopics).get(topic) ?? null) : null
-    const visibleTopics = isPublicOnly
-      ? filterPublicTopics(sourceTopics)
-      : queryTopicScope !== null
-        ? Object.fromEntries(Object.entries(sourceTopics).filter(([t]) => isControlTopic(t) || queryTopicScope.has(t)))
-        : sourceTopics
+    const { publicOnly: isPublicOnly, casPartition, visibleTopics, contextPartition } = queryView
     const executionState = executionOverride !== undefined
       ? (isPublicOnly ? executionView(executionOverride, PUBLIC_PARTITION, this.genesis.privateLog) : allExecutionView(executionOverride))
       : (isPublicOnly ? this.#executionViewOf(captured.state.liveExecution, captured.state.executionState, PUBLIC_PARTITION) : this.#allLiveExecutionView(captured.state.liveExecution, captured.state.executionState))
@@ -4907,7 +4808,7 @@ export class TopicKernel {
         }))
       : undefined
     const res = await this.sandbox.invoke({
-      interpretationContext: this.#interpreter.contextFor(captured.state.interpretationContext, queryGroup ?? 'public'),
+      interpretationContext: this.#interpreter.contextFor(captured.state.interpretationContext, contextPartition),
       publicInterpretationContext: this.#interpreter.publicContextFor(captured.state.interpretationContext),
       executionEnvironment: this.genesis.executionEnvironment,
       observationValues: this.observationContext?.values,
