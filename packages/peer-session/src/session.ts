@@ -591,7 +591,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       kernel: () => this.#kernel,
       replaceKernel: next => this.#kernels.replace(next),
       newKernel: opts => this.#kernels.newKernel(opts),
-      upgradeKernelForSqlite: reducers => this.#kernels.upgradeForSqlite(reducers as JsonValue | undefined),
+      restoreCache: (cache, inputs) => this.#kernels.restoreCache('main', cache, inputs),
       controlKernel: () => this.#kernels.control,
       onRejected: () => { this.#emitBasisChange(); this.#emitStatus() },
       onPresentationChanged: () => {
@@ -776,7 +776,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
           admission:session.#admission,roster:session.#roster,
           pullMissing:()=>session.#casApi.pullMissingFromMirrors(session.missingCasDependencies()),hasMirrors:session.#casApi.hasMirrors})
         await session.#snapshots.preparePresentation()
-        if (await session.#kernels.ensureSqlite()) await session.#kernels.rebuildMain(id => session.#facts.holdsOp(id))
+        if (await session.#kernels.ensureSqlite()) session.#kernels.rebuildMain()
         if (session.#canPresentSnapshot()) {
           void session.#scheduleMaterialize().then(() => session.#facts.settleLocalPending(pk => session.isMember(pk))).catch(() => undefined)
           return session
@@ -2201,7 +2201,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
       const held = (opId: string): boolean => this.#facts.holdsOp(opId)
       if (await this.#kernels.ensureSqlite(control.topic('$reducers'), control.topic('$mounts')) && this.#kernels.sqliteDriver !== undefined) {
-        await this.#kernels.rebuildMain(held)
+        this.#kernels.rebuildMain()
       }
       // Snapshot bundles (host-cached, peer-supplied, checkpoint) and the sealed local cache.
       await this.#snapshots.beforeMaterialize(allByOpId, eligibleLocal)
@@ -2228,8 +2228,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         let replayOptions = options
         return this.#kernels.withSupportedRuntime(
           () => this.#whileMaterializing(() => this.#kernel.materialize(eligibleLocal, replayOptions)),
-          async () => {
-            park = await this.#kernels.rebuildMain(held)
+          () => {
+            this.#kernels.rebuildMain()
+            park = false
             everyOp()
             this.#packedMode = packedFolded
             replayOptions = parkOptions()
@@ -2249,7 +2250,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
             localResult = await materialize({ ...folded, parkBeforeFrontier: true })
           } catch (again) {
             if (!rewind(again)) throw again
-            await this.#kernels.rebuildMain(held)
+            this.#kernels.rebuildMain()
             everyOp()
             localResult = await materialize({ parkBeforeFrontier: true })
           }
@@ -2267,12 +2268,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         if (await this.#casApi.pullMissingFromMirrors(this.missingCasDependencies()) > 0) localResult = await materialize({ ...foldedNow, ...parkOptions() })
       }
       if (await this.#kernels.needsRebuild(this.#kernel.topic('$reducers'))) {
-        // Rebuild with the SQLite driver: from the adopted frontier when its history is not held.
-        const rebuilt = await this.#kernels.rebuiltMain(held)
+        // Rebuild with the prepared runtime and independently replay every original fact.
+        const rebuilt = this.#kernels.newKernel()
         everyOp()
-        localResult = await this.#whileMaterializing(() => rebuilt.kernel.materialize(eligibleLocal, rebuilt.resumed ? { parkBeforeFrontier: true } : {}))
-        this.#kernels.replace(rebuilt.kernel, { keepFrontier: rebuilt.resumed })
-        park = rebuilt.resumed
+        localResult = await this.#whileMaterializing(() => rebuilt.materialize(eligibleLocal))
+        this.#kernels.replace(rebuilt)
+        park = false
       }
       this.#parkFor = park && localResult.skippedOpIds.length > 0 ? this.#kernel : null
       // Facts ingested while the kernel ran are not part of this pass.

@@ -77,10 +77,11 @@ export interface SessionSnapshotsOptions {
   readonly content: SessionContent
   readonly kernel: () => TopicKernel
   readonly replayCheckpoint: ReplayCheckpointCompiler
-  /** Swap the main kernel (disposes the previous one, drops the final kernel). */
+  /** Swap the main kernel, retaining the previous one for held read views and retiring the final kernel. */
   readonly replaceKernel: (next: TopicKernel) => void
   readonly newKernel: (options?: { readonly blind?: boolean; readonly replaySliceMs?: number }) => TopicKernel
-  readonly upgradeKernelForSqlite: (reducers: unknown) => Promise<void>
+  /** Verify a candidate by original replay through the owner's supported-runtime boundary. */
+  readonly restoreCache: (cache: KernelMaterializedCache, inputs: readonly KernelOperationInput[]) => Promise<boolean>
   /** Private full replica: the blind kernel folding every public op this replica verified. */
   readonly controlKernel: () => TopicKernel | null
   /** A forged bundle was detected and discarded. */
@@ -540,9 +541,8 @@ export class SessionSnapshots {
     await this.preparePresentation()
     if (this.#pendingCache !== null && (eligible.length > 0 || this.#pendingCache.frontierOpIds.length > 0)) {
       const cached = this.#pendingCache
-      await this.#o.upgradeKernelForSqlite(cached.topics.$reducers)
       if ([...cached.frontierOpIds, ...cached.orderOpIds].every(id => this.#o.facts.holdsOp(id)) &&
-          await this.#o.kernel().restoreMaterializedCache(cached, eligible)) {
+          await this.#o.restoreCache(cached, eligible)) {
         this.#cacheHits++
         // The stored cache already describes this revision; do not rewrite it unless it changes.
         this.#lastPersistedDigest = this.#o.kernel().revision('local').digest

@@ -12,7 +12,7 @@ import { observationVerificationBudget, UnsupportedReducerRuntimeError } from '@
  * reducers need it, and a kernel built before it loaded is swapped for one that has it.
  */
 import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
-import { verifiedKeyExposures, type KeyExposure, ObservationContextTracker, observationEvidenceRefs, type VerifiedObservationContext, createPublicEvaluationStore, TopicKernel, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
+import { verifiedKeyExposures, type KeyExposure, ObservationContextTracker, observationEvidenceRefs, type VerifiedObservationContext, createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
 import { decodeLogGenesis, isControlTopic, PRIVATE_REDUCERS_PREFIX, type JsonValue } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { admissionOpRef, finalizedInputs, materializeControl } from './control-plane.js'
@@ -192,38 +192,20 @@ export class ReplicaKernels {
     this.#control = next
   }
 
-  /**
-   * Swap the main kernel (frontier, final view and provisional snapshot state go with it).
-   * `keepFrontier`: `next` resumes from the replaced kernel's adopted snapshot frontier
-   * (`rebuiltMain`), so the snapshot's trust state stays as it was.
-   */
-  replace(next: TopicKernel, options: { readonly keepFrontier?: boolean } = {}): void {
+  /** Swap the main owner, retain the old kernel for held views, and invalidate dependent snapshot state. */
+  replace(next: TopicKernel): void {
     next.enableFolding(this.#o.fold)
     if (next !== this.#main) this.#retire(this.#main)
     this.#main = next
     this.#mainHasSqlite = this.#driver !== undefined
     if (this.#final !== null) this.#retire(this.#final)
     this.#final = null
-    if (options.keepFrontier !== true) this.#o.onReplace()
+    this.#o.onReplace()
   }
 
-  /**
-   * A fresh main kernel to rebuild into. When the current one rests on an adopted snapshot
-   * frontier whose ops this replica does not all hold (`held`), the new kernel resumes from that
-   * frontier and later ops are applied again on top of it (`resumed`): a replica that trusted a
-   * checkpoint never falls back to genesis plus the few ops it holds. Otherwise it starts from
-   * genesis and every held op replays exactly.
-   */
-  async rebuiltMain(_held: (opId: string) => boolean): Promise<{ readonly kernel: TopicKernel; readonly resumed: boolean }> {
-    const next = this.newKernel()
-    return { kernel: next, resumed: false }
-  }
-
-  /** Replace the main kernel by `rebuiltMain(held)`; true when it resumed from the adopted frontier. */
-  async rebuildMain(held: (opId: string) => boolean): Promise<boolean> {
-    const { kernel, resumed } = await this.rebuiltMain(held)
-    this.replace(kernel, { keepFrontier: resumed })
-    return resumed
+  /** Replace the main owner with a fresh kernel; callers replay its original facts. */
+  rebuildMain(): void {
+    this.replace(this.newKernel())
   }
 
   /**
@@ -292,7 +274,7 @@ export class ReplicaKernels {
    * sees the new binding. Availability is a host concern; the original facts replay
    * unchanged on a fresh owner, never as rejected commands or with a substitute pin.
    */
-  async withSupportedRuntime<T>(work: () => Promise<T>, rebuild: () => Promise<void>): Promise<T> {
+  async withSupportedRuntime<T>(work: () => Promise<T>, rebuild: () => void | Promise<void>): Promise<T> {
     try {
       return await work()
     } catch (error) {
@@ -309,6 +291,21 @@ export class ReplicaKernels {
       // Deliberately outside the catch: a second failure remains unavailable.
       return work()
     }
+  }
+
+  /**
+   * Cache verification executes original facts and can discover the same declared capabilities
+   * as ordinary replay. Resolve the current owner again after provisioning and replacement;
+   * a failed attempt's kernel is never reused or promoted from the candidate's state.
+   */
+  async restoreCache(scope: 'main' | 'control', cache: KernelMaterializedCache, inputs: readonly KernelOperationInput[]): Promise<boolean> {
+    return this.withSupportedRuntime(async () => {
+      const kernel = scope === 'main' ? this.#main : this.#control
+      return kernel !== null && await kernel.restoreMaterializedCache(cache, inputs)
+    }, () => {
+      if (scope === 'main') this.rebuildMain()
+      else this.resetControl()
+    })
   }
 
   /** Prepare the shared lazy runtime for an explicitly requested foreign replay. */
@@ -350,12 +347,6 @@ export class ReplicaKernels {
     return !this.#mainHasSqlite
   }
 
-  /** Swap in a SQLite-capable main kernel when `reducers` need chronolog:sqlite. */
-  async upgradeForSqlite(reducers: JsonValue | undefined): Promise<void> {
-    if (this.#mainHasSqlite || !await this.ensureSqlite(reducers) || this.#driver === undefined) return
-    this.replace(this.newKernel())
-  }
-
   /** True when the main kernel was built without the driver its reducers need (and now can be). */
   async needsRebuild(reducers: JsonValue | null, mounts?: JsonValue | null): Promise<boolean> {
     return !this.#mainHasSqlite && await this.ensureSqlite(reducers, mounts) && this.#driver !== undefined
@@ -389,13 +380,13 @@ export class ReplicaKernels {
     readonly all: ReadonlyMap<string, KernelOperationInput>
     readonly rewrapped: boolean
   }> {
-    return this.withSupportedRuntime(() => this.#admitHistory(d), async () => {
+    return this.withSupportedRuntime(() => this.#admitHistory(d), () => {
       d.facts.unpackAll()
       this.resetControl()
       for (const kernel of [this.#probe, this.#admittedControl]) if (kernel !== null) this.#retire(kernel)
       this.#probe = null
       this.#admittedControl = null
-      await this.rebuildMain(id => d.facts.holdsOp(id))
+      this.rebuildMain()
       d.onControlReset?.()
     })
   }
@@ -459,7 +450,7 @@ export class ReplicaKernels {
       if (Object.keys(initial.topics).some(topic => !Object.hasOwn(this.#branchInitialState.topics, topic)) ||
           Object.keys(initial.executionState).some(group => !Object.hasOwn(this.#branchInitialState.executionState, group))) {
         this.#branchInitialState = initial
-        await this.rebuildMain(opId => d.facts.holdsOp(opId))
+        this.rebuildMain()
       }
       await d.facts.decryptPending((group, epoch) => d.keyGroups.candidates(group, epoch))
       const all = d.facts.kernelInputs(this.#o.blindHostMode)
@@ -486,7 +477,7 @@ export class ReplicaKernels {
     // declared runtime before either the main evaluator or a history probe executes.
     if (await this.ensureSqlite()) {
       d.facts.unpackAll()
-      await this.rebuildMain(id => d.facts.holdsOp(id))
+      this.rebuildMain()
     }
     // With evidence or a pinned frontier, a persistent probe judges history so the
     // main kernel never transiently exposes excluded operations.

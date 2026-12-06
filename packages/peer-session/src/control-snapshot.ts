@@ -184,8 +184,11 @@ export class ControlSnapshots {
     this.#o.requireOriginalHistory([...opened.cache.frontierOpIds, ...opened.cache.orderOpIds])
     await this.#importEvidence(opened)
     control = this.#o.kernels.control
-    if (control === null || !this.#historyHeld(opened.cache) || !await control.restoreMaterializedCache(opened.cache, [...this.#o.inputs().values()])) return
-    // This device's own sealed control state: a checkpoint base without its history.
+    if (control === null || !this.#historyHeld(opened.cache) ||
+        !await this.#o.kernels.restoreCache('control', opened.cache, [...this.#o.inputs().values()])) return
+    // Provisioning may replace the owner; only its independent replay establishes this digest.
+    control = this.#o.kernels.control
+    if (control === null) return
     this.#persistedCover = new Set(opened.cache.frontierOpIds)
     this.#persistedRoot = control.revision('local').digest
   }
