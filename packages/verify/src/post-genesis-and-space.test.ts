@@ -521,6 +521,7 @@ describe('post-genesis on-log consensus activation, WorkerApplicationSession for
             try { await sup.execute({ release: rel.release }) } catch { /* injected lost-ack */ }
           }
           // Final clean reconciliation must always reach completed with EXACTLY ONE business transition (25).
+          senderStore.failNext = false
           clock += 5000
           const finalSup = createEffectDeliverySupervisor({ store: senderStore, owner: effects.owner, sink: target, now: () => clock, dispatchTimeoutMs: 500 })
           const finalRec = await finalSup.execute({ release: rel.release })
