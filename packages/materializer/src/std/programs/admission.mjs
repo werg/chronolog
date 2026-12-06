@@ -1429,15 +1429,25 @@ export function defineAdmission(model) {
     }
     return false;
   };
-  const rosterOf = (cur, members) => {
+  /**
+   * The roster a host checks without running this program: each role list holds exactly the
+   * members `canOf` grants it (the preset's own `can`, scopes and observation conditions included),
+   * ignoring expiry, and `expiresAtMs` names when each expiring member's grants lapse. A host grants
+   * a role to `key` at `nowMs` iff the list holds it and `nowMs <= expiresAtMs[key]` when present.
+   */
+  const rosterOf = (cur, members, ctx) => {
     const base = emptyRoster(model.mode);
+    const granted = role => sortedKeys(members.filter(m => canOf(cur, role, m.publicKey, { ctx })).map(m => m.publicKey));
+    const expiresAtMs = {};
+    for (const m of members) if (Number.isSafeInteger(m.expiresAtMs)) expiresAtMs[m.publicKey] = m.expiresAtMs;
     return {
       ...base,
       members,
-      readers: queryMembersList(members, 'readers'),
-      writers: queryMembersList(members, 'writers'),
-      administrators: queryMembersList(members, 'administrators'),
-      publishers: queryMembersList(members, 'publishers'),
+      readers: granted('reader'),
+      writers: granted('writer'),
+      administrators: granted('administrator'),
+      publishers: granted('publisher'),
+      expiresAtMs,
       ...(typeof model.roster === 'function' ? model.roster(cur, members) : {}),
     };
   };
@@ -1549,7 +1559,7 @@ export function defineAdmission(model) {
           return out;
         }
         if (input.kind === 'roster') {
-          const roster = rosterOf(cur, model.members(cur).map(m => observationSatisfied(m,ctx) ? m : {...m,reader:false,writer:false,administrator:false,publisher:false,scopes:[]}));
+          const roster = rosterOf(cur, model.members(cur).map(m => observationSatisfied(m,ctx) ? m : {...m,reader:false,writer:false,administrator:false,publisher:false,scopes:[]}), ctx);
           if (typeof input.role === 'string') {
             if (input.role === 'guardians') return roster.guardians && Array.isArray(roster.guardians.members) ? roster.guardians.members.map(g => g.publicKey) : [];
             const value = Object.prototype.hasOwnProperty.call(roster, input.role) ? roster[input.role] : null;
@@ -2255,10 +2265,9 @@ export const openAdmission = defineAdmission({
     const base = existing || { publicKey: author, reader: true, writer: true, administrator: isAdmin, publisher: isAdmin };
     return { ...cur, members: putMember(cur.members, normalizeMember({ ...base, ...keys },true)) };
   },
-  roster: (cur, members) => ({
-    readers: cur.openRead ? ['*'] : queryMembersList(members, 'readers'),
-    writers: cur.openWrite ? ['*'] : queryMembersList(members, 'writers'),
-    administrators: cur.admins,
+  roster: cur => ({
+    ...(cur.openRead ? { readers: ['*'] } : {}),
+    ...(cur.openWrite ? { writers: ['*'] } : {}),
     openReaders: cur.openRead,
     openWriters: cur.openWrite,
     blockedAuthors: keySetKeys(cur.blockedAuthors),

@@ -168,6 +168,8 @@ export {
 export {
   collectControlReferencedCasHashes,
   extractControlAdmission,
+  controlCan,
+  type ControlRole,
   replayBlindHostControl,
   openBlindHostControl,
   BlindHostControl,

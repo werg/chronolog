@@ -166,7 +166,43 @@ export interface ControlAdmissionSummary {
   readonly publishers: readonly string[]
   readonly blockedAuthors: readonly string[]
   readonly removedMembers: readonly string[]
+  /** When an expiring member's grants lapse (`$admission` roster `expiresAtMs`). */
+  readonly expiresAtMs: Readonly<Record<string, number>>
   readonly admission: JsonValue | null
+}
+
+/** The roles a host checks against the `$admission` roster without running the program. */
+export type ControlRole = 'reader' | 'writer' | 'administrator' | 'publisher'
+
+interface RosterIndex { readonly [role: string]: ReadonlySet<string> }
+const rosterIndexes = new WeakMap<ControlAdmissionSummary, RosterIndex>()
+function rosterIndex(summary: ControlAdmissionSummary): RosterIndex {
+  let index = rosterIndexes.get(summary)
+  if (index === undefined) {
+    index = {
+      reader: new Set(summary.readers), writer: new Set(summary.writers),
+      administrator: new Set(summary.administrators), publisher: new Set(summary.publishers),
+      blocked: new Set(summary.blockedAuthors),
+    }
+    rosterIndexes.set(summary, index)
+  }
+  return index
+}
+
+/**
+ * Does `$admission` grant `role` to `key` at `nowMs`? The roster's role lists are what the
+ * program's own `can` grants (preset rules, scopes and observation conditions included), so a host
+ * adds only what changes without an operation: expiry at `nowMs`. Blocked authors never read or
+ * write; open reading or writing admits every unblocked key. O(1) per check.
+ */
+export function controlCan(summary: ControlAdmissionSummary, role: ControlRole, key: string, nowMs: number): boolean {
+  const index = rosterIndex(summary)
+  if (role !== 'administrator' && role !== 'publisher' && index.blocked!.has(key)) return false
+  if ((role === 'reader' && summary.openRead) || (role === 'writer' && summary.openWrite)) return true
+  if (!index[role]!.has(key)) return false
+  const expiry = summary.expiresAtMs as Readonly<Record<string, number>> | undefined
+  const expiresAtMs = expiry !== undefined && Object.hasOwn(expiry, key) ? expiry[key] : undefined
+  return expiresAtMs === undefined || nowMs <= expiresAtMs
 }
 
 function stringList(v: unknown): string[] {
@@ -197,6 +233,11 @@ export async function extractControlAdmission(kernel: TopicKernel): Promise<Cont
   const publishers = stringList(summary.publishers)
   const blockedAuthors = stringList(summary.blockedAuthors)
   const removedMembers = stringList(summary.removedMembers)
+  const expiresAtMs: Record<string, number> = {}
+  const rawExpiry = summary.expiresAtMs
+  if (rawExpiry !== null && typeof rawExpiry === 'object' && !Array.isArray(rawExpiry)) {
+    for (const [key, at] of Object.entries(rawExpiry)) if (isSigningPublicKeyHex(key) && Number.isSafeInteger(at)) expiresAtMs[key] = at as number
+  }
   const admission = (summary.admission as JsonValue | undefined) ?? null
   const openRead = summary.openReaders === true || summary.openRead === true || hasWildcard(summary.readers)
   const openWrite = summary.openWriters === true || summary.openWrite === true || hasWildcard(summary.writers)
@@ -216,6 +257,7 @@ export async function extractControlAdmission(kernel: TopicKernel): Promise<Cont
     publishers,
     blockedAuthors,
     removedMembers,
+    expiresAtMs,
     admission,
   }
 }
