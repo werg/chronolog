@@ -95,4 +95,117 @@ describe('controlCan', () => {
     expect(controlCan(roster, 'writer', temp.identity.publicKey, expiresAtMs + 1)).toBe(false)
     expect(controlCan(roster, 'administrator', a.identity.publicKey, Number.MAX_SAFE_INTEGER)).toBe(true)
   })
+
+  it('matches openAdmission moderators and antiSpam.requireVouch on-log and on the host', async () => {
+    const admin = await member(), mod = await member(), vouched = await member(), stranger = await member()
+    const created = await createLogGenesis({
+      creator: { publicKey: admin.identity.publicKey, reader: true, writer: true, administrator: true },
+      privateLog: false,
+      topics: {
+        $admission: {
+          module: 'chronolog/admission',
+          export: 'openAdmission',
+          initialState: {
+            admins: [admin.identity.publicKey],
+            moderators: [mod.identity.publicKey],
+            members: {},
+            openRead: false,
+            openWrite: true,
+            antiSpam: { requireVouch: true },
+          },
+        },
+        notes: { module: 'chronolog/reducer' },
+      },
+    })
+    const session = await createApplicationSession({
+      device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: admin.identity }),
+      genesis: created.genesisBytes, casNodes: created.casNodes,
+    })
+    closes.push(() => session.close())
+    await (await session.submit({
+      updates: [{ topic: '$admission', input: { action: 'vouchAuthor', publicKey: vouched.identity.publicKey } }],
+      authorTimestampMs: 1_000n,
+    })).materialized()
+
+    const host = await openBlindHostControl({ genesis: created.genesis, publicCasNodes: created.casNodes })
+    closes.push(async () => host.dispose())
+    await host.apply({ publicOps: (await session.exportPublicControlFacts()).publicOps.map(input) })
+    const roster = (await host.summary()).roster
+
+    const checkParity = async (role: 'reader' | 'writer' | 'administrator' | 'publisher', actor: string, expected: boolean) => {
+      const programCan = (await session.query('$admission', { kind: 'can', capability: role, actor, atMs: 2_000 })).value
+      expect(programCan).toBe(expected)
+      expect(controlCan(roster, role, actor, 2_000)).toBe(expected)
+    }
+
+    await checkParity('reader', mod.identity.publicKey, true)
+    await checkParity('writer', mod.identity.publicKey, true)
+    await checkParity('administrator', mod.identity.publicKey, false)
+    await checkParity('writer', vouched.identity.publicKey, true)
+    await checkParity('writer', stranger.identity.publicKey, false)
+    await checkParity('reader', stranger.identity.publicKey, false)
+
+    // Blocking a vouched author revokes writer on both program and host.
+    await (await session.submit({
+      updates: [{ topic: '$admission', input: { action: 'blockAuthor', publicKey: vouched.identity.publicKey } }],
+      authorTimestampMs: 2_000n,
+    })).materialized()
+    await host.apply({ publicOps: (await session.exportPublicControlFacts()).publicOps.map(input) })
+    const blockedRoster = (await host.summary()).roster
+    expect((await session.query('$admission', { kind: 'can', capability: 'writer', actor: vouched.identity.publicKey, atMs: 3_000 })).value).toBe(false)
+    expect(controlCan(blockedRoster, 'writer', vouched.identity.publicKey, 3_000)).toBe(false)
+  })
+
+  it('preserves consensusScopes across subsequent ops in openAdmission and multisigAdmission', async () => {
+    const admin = await member(), other = await member()
+    for (const preset of ['openAdmission', 'multisigAdmission'] as const) {
+      const created = await createLogGenesis({
+        creator: { publicKey: admin.identity.publicKey, reader: true, writer: true, administrator: true },
+        privateLog: false,
+        topics: {
+          $admission: {
+            module: 'chronolog/admission',
+            export: preset,
+            initialState: preset === 'openAdmission'
+              ? { admins: [admin.identity.publicKey], members: {}, openRead: true, openWrite: true }
+              : { threshold: 1, signers: [admin.identity.publicKey], members: {}, proposals: {} },
+          },
+          notes: { module: 'chronolog/reducer' },
+        },
+      })
+      const session = await createApplicationSession({
+        device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: admin.identity }),
+        genesis: created.genesisBytes, casNodes: created.casNodes,
+      })
+      closes.push(() => session.close())
+      if (preset === 'openAdmission') {
+        await (await session.admission.activateConsensus({ members: [admin.identity.publicKey], threshold: 1, scope: 'log' }, { authorTimestampMs: 1_000n })).materialized()
+        await (await session.submit({
+          updates: [{ topic: '$admission', input: { action: 'vouchAuthor', publicKey: other.identity.publicKey } }],
+          authorTimestampMs: 2_000n,
+        })).materialized()
+      } else {
+        const op = await session.admission.activateConsensus({ members: [admin.identity.publicKey], threshold: 1, scope: 'log' }, { authorTimestampMs: 1_000n })
+        await op.materialized()
+        // Multisig activates via proposal; verify direct activateConsensus or proposal preserves consensusScopes.
+        const contract = {
+          format: 'chronolog-consensus-contract/v1',
+          epoch: 0,
+          scope: 'log',
+          verifier: { module: `cas:sha256-${'0'.repeat(64)}`, export: 'default' },
+          config: { members: [admin.identity.publicKey], threshold: 1 },
+        }
+        await (await session.submit({
+          updates: [{ topic: '$admission', input: { action: 'propose', id: 'act-cons', kind: 'activateConsensus', consensus: contract } }],
+          authorTimestampMs: 1_500n,
+        })).materialized()
+        await (await session.submit({
+          updates: [{ topic: '$admission', input: { action: 'propose', id: 'add-other', kind: 'setMember', member: { publicKey: other.identity.publicKey, reader: true, writer: false, administrator: false, publisher: false } } }],
+          authorTimestampMs: 2_000n,
+        })).materialized()
+      }
+      const scopes = (await session.query('$admission', { kind: 'consensusScopes' })).value as Record<string, unknown>
+      expect(Object.keys(scopes)).toEqual(['log'])
+    }
+  })
 })

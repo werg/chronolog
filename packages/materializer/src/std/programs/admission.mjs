@@ -2,6 +2,7 @@ import { SIGNING_PUBLIC_KEY_HEX as HEX_PUBLIC_KEY, SIGNATURE_HEX as HEX_SIGNATUR
 import { authorizeLogTarget, normalizeLogTargets } from './shared/log-targets.mjs';
 export { authorizeLogTarget };
 import { keyedMapGet, keyedMapKeys, keyedMapValues, keyedMapSome, keyedMapPut, keyedMapDelete, keyedMapFrom } from '../../../../protocol/src/keyed-map.ts';
+import { normalizeSettlementScopeOrNull as normalizeSettlementScope, settlementScopeKey, settlementScopesOverlap } from '../../../../protocol/src/settlement-scope.ts';
 import { reducersUpdate } from './shared/reducers-state.mjs';
 import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
 
@@ -728,40 +729,6 @@ function minClientVersionOf(cur) {
   return validClientVersion(cur.minClientVersion) ? cur.minClientVersion : null;
 }
 
-/** Canonical settlement scope helpers shared by activateConsensus and queries (sorted once at normalization). */
-function normalizeSettlementScope(raw) {
-  if (raw === 'public' || raw === 'log') return raw;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  if (raw.kind === 'group') {
-    if (Object.keys(raw).length !== 2 || typeof raw.group !== 'string' || (raw.group !== 'default' && !HEX32.test(raw.group))) return null;
-    return { kind: 'group', group: raw.group };
-  }
-  if (raw.kind === 'topics') {
-    if (Object.keys(raw).length !== 2 || !Array.isArray(raw.topics) || raw.topics.length < 1 || raw.topics.length > 16) return null;
-    const list = [];
-    for (const t of raw.topics) {
-      if (typeof t !== 'string' || t.startsWith('$') || !/^[A-Za-z0-9_./-]{1,256}$/.test(t)) return null;
-      list.push(t);
-    }
-    list.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    for (let i = 1; i < list.length; i++) if (list[i] === list[i - 1]) return null;
-    return { kind: 'topics', topics: list };
-  }
-  return null;
-}
-function settlementScopeKey(normalized) {
-  if (normalized === 'public' || normalized === 'log') return normalized;
-  if (normalized.kind === 'group') return 'group:' + normalized.group;
-  return 'topics:' + normalized.topics.join(',');
-}
-function settlementScopesOverlap(a, b) {
-  if (a === 'log' || b === 'log') return true;
-  if (a === 'public' || b === 'public') return a === b;
-  if (a.kind !== b.kind) return true;
-  if (a.kind === 'group') return a.group === b.group;
-  const set = new Set(a.topics);
-  return b.topics.some(t => set.has(t));
-}
 function collectConsensusScopes(cur) {
   const out = {};
   if (cur.consensusScopes && typeof cur.consensusScopes === 'object' && !Array.isArray(cur.consensusScopes)) {
@@ -1440,15 +1407,18 @@ export function defineAdmission(model) {
     const granted = role => sortedKeys(members.filter(m => canOf(cur, role, m.publicKey, { ctx })).map(m => m.publicKey));
     const expiresAtMs = {};
     for (const m of members) if (Number.isSafeInteger(m.expiresAtMs)) expiresAtMs[m.publicKey] = m.expiresAtMs;
-    return {
-      ...base,
-      members,
+    const computed = {
       readers: granted('reader'),
       writers: granted('writer'),
       administrators: granted('administrator'),
       publishers: granted('publisher'),
+    };
+    return {
+      ...base,
+      members,
+      ...computed,
       expiresAtMs,
-      ...(typeof model.roster === 'function' ? model.roster(cur, members) : {}),
+      ...(typeof model.roster === 'function' ? model.roster(cur, members, computed) : {}),
     };
   };
 
@@ -2187,32 +2157,40 @@ function normalizeOpen(state) {
     antiSpam: s.antiSpam && typeof s.antiSpam === 'object' ? s.antiSpam : null,
     admission: s.admission ?? null,
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
+    ...(s.consensusScopes === undefined ? {} : { consensusScopes: s.consensusScopes }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
     ...(s.logTargets === undefined ? {} : { logTargets: s.logTargets }),
   };
 }
 
-/** An explicit member, or the synthesized full-power record of an admin. */
+/** An explicit member, or the synthesized record of an admin or moderator. */
 function openMember(cur, pk) {
   const existing = memberIn(cur.members, pk);
-  if (!cur.admins.includes(pk)) return existing;
+  const isAdmin = cur.admins.includes(pk);
+  const isModerator = Array.isArray(cur.moderators) && cur.moderators.includes(pk);
+  if (!isAdmin && !isModerator) return existing;
   return {
     publicKey: pk,
     ...(existing && existing.wrapKey ? { wrapKey: existing.wrapKey } : {}),
     ...(existing && existing.membershipId ? {membershipId:existing.membershipId} : {}),
     ...(existing && existing.observation ? {observation:existing.observation} : {}),
     ...(existing && existing.admittedBy ? { admittedBy: existing.admittedBy } : {}),
+    ...(existing && typeof existing.label === 'string' ? { label: existing.label } : {}),
+    ...(existing && typeof existing.subject === 'string' ? { subject: existing.subject } : {}),
+    ...(existing && Array.isArray(existing.scopes) && existing.scopes.length > 0 ? { scopes: existing.scopes } : {}),
     reader: true,
     writer: true,
-    administrator: true,
-    publisher: true,
+    administrator: isAdmin,
+    publisher: isAdmin || Boolean(existing && existing.publisher),
   };
 }
 
-/** Explicit members plus synthesized full-power records for every admin. */
+/** Explicit members plus synthesized records for every admin and moderator. */
 function openMembers(cur) {
-  return sortedKeys(keyedMapKeys(cur.members).concat(cur.admins)).map(pk => openMember(cur, pk));
+  return sortedKeys(
+    keyedMapKeys(cur.members).concat(cur.admins, Array.isArray(cur.moderators) ? cur.moderators : []),
+  ).map(pk => openMember(cur, pk));
 }
 
 export const openAdmission = defineAdmission({
@@ -2265,14 +2243,21 @@ export const openAdmission = defineAdmission({
     const base = existing || { publicKey: author, reader: true, writer: true, administrator: isAdmin, publisher: isAdmin };
     return { ...cur, members: putMember(cur.members, normalizeMember({ ...base, ...keys },true)) };
   },
-  roster: cur => ({
-    ...(cur.openRead ? { readers: ['*'] } : {}),
-    ...(cur.openWrite ? { writers: ['*'] } : {}),
-    openReaders: cur.openRead,
-    openWriters: cur.openWrite,
-    blockedAuthors: keySetKeys(cur.blockedAuthors),
-    admission: cur.admission,
-  }),
+  roster: (cur, _members, computed) => {
+    const requireVouch = Boolean(cur.antiSpam && cur.antiSpam.requireVouch === true);
+    const openWriters = cur.openWrite && !requireVouch;
+    const vouchedWriters = cur.openWrite && requireVouch
+      ? sortedKeys(computed.writers.concat(keySetKeys(cur.vouchedAuthors).filter(pk => !keySetHas(cur.blockedAuthors, pk))))
+      : undefined;
+    return {
+      ...(cur.openRead ? { readers: ['*'] } : {}),
+      ...(openWriters ? { writers: ['*'] } : vouchedWriters !== undefined ? { writers: vouchedWriters } : {}),
+      openReaders: cur.openRead,
+      openWriters,
+      blockedAuthors: keySetKeys(cur.blockedAuthors),
+      admission: cur.admission,
+    };
+  },
   controls: env => env.can('administrator', env.tx.author),
 
   reduce(env) {
@@ -2384,6 +2369,7 @@ function normalizeMultisigState(state) {
     proposals,
     ...(s.admission === undefined ? {} : { admission: s.admission }),
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
+    ...(s.consensusScopes === undefined ? {} : { consensusScopes: s.consensusScopes }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
     ...(s.logTargets === undefined ? {} : { logTargets: s.logTargets }),
@@ -2402,6 +2388,8 @@ function multisigMemberRecord(cur, pk) {
     ...(entry.membershipId ? {membershipId:entry.membershipId} : {}),
     ...(entry.observation ? {observation:entry.observation} : {}),
     ...(entry.wrapKey ? { wrapKey: entry.wrapKey } : {}),
+    ...(typeof entry.label === 'string' && entry.label.length > 0 ? { label: entry.label } : {}),
+    ...(typeof entry.subject === 'string' && entry.subject.length > 0 ? { subject: entry.subject } : {}),
     ...(Array.isArray(entry.scopes) && entry.scopes.length > 0 ? { scopes: entry.scopes } : {}),
     // A member's grants lapse at its expiry; a signer's never do.
     ...(!signer && Number.isSafeInteger(entry.expiresAtMs) ? { expiresAtMs: entry.expiresAtMs } : {}),
@@ -2433,6 +2421,8 @@ function applyMultisigProposal(cur, prop, tx, ctx) {
       membershipId:previous ? previous.membershipId || 'genesis' : tx.opId,
       ...(m.observation ? {observation:m.observation} : {}),
       ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}),
+      ...(m.label ? { label: m.label } : {}),
+      ...(m.subject ? { subject: m.subject } : {}),
       ...(m.scopes ? { scopes: m.scopes } : {}),
       ...(m.expiresAtMs === undefined ? {} : { expiresAtMs: m.expiresAtMs }),
       reader: m.reader,

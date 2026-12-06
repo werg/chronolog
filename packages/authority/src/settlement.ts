@@ -1,12 +1,23 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { canonicalJson, signMLDSA65, type JsonValue, type SigningPrivateKey } from '@chronolog/protocol'
+import {
+  canonicalJson,
+  normalizeSettlementScope,
+  settlementScopeKey,
+  settlementScopesEqual,
+  settlementScopesOverlap,
+  signMLDSA65,
+  type JsonValue,
+  type SettlementScope,
+  type SigningPrivateKey,
+} from '@chronolog/protocol'
 
-/** Partition-scoped settlement domain: whole log, public control, one encrypted key group, or a disjoint public topic set. */
-export type SettlementScope =
-  | 'public'
-  | 'log'
-  | { readonly kind: 'group'; readonly group: string }
-  | { readonly kind: 'topics'; readonly topics: readonly string[] }
+export {
+  normalizeSettlementScope,
+  settlementScopeKey,
+  settlementScopesEqual,
+  settlementScopesOverlap,
+  type SettlementScope,
+}
 
 /** A sovereign verifier pinned by genesis or the preceding certified epoch transition. */
 export interface ConsensusContract {
@@ -62,7 +73,6 @@ export const SETTLEMENT_CANONICAL_LIMITS = Object.freeze({ maxBytes: 2 * 1024 * 
 const canonical = (value: JsonValue) => canonicalJson(value, SETTLEMENT_CANONICAL_LIMITS)
 const hash = (value: unknown) => bytesToHex(sha256Sync(utf8(canonical(value as JsonValue))))
 const ref = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value)
-const TOPIC_NAME = /^[A-Za-z0-9_./-]{1,256}$/u
 const object = (value: unknown): Record<string, unknown> => {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('SETTLEMENT_OBJECT_INVALID')
   return value as Record<string, unknown>
@@ -71,46 +81,6 @@ function keys(value: Record<string, unknown>, expected: readonly string[]): void
   if (Object.keys(value).length !== expected.length || expected.some(key => !Object.hasOwn(value, key))) throw new Error('SETTLEMENT_FIELDS_INVALID')
 }
 const integer = (value: unknown, minimum = 0): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum
-export function normalizeSettlementScope(raw: unknown): SettlementScope {
-  if (raw === 'public' || raw === 'log') return raw
-  const value = object(raw)
-  if (value.kind === 'group') {
-    keys(value, ['kind', 'group'])
-    if (typeof value.group !== 'string' || (value.group !== 'default' && !ref(value.group))) throw new Error('CONSENSUS_SCOPE_INVALID')
-    return { kind: 'group', group: value.group }
-  }
-  if (value.kind === 'topics') {
-    keys(value, ['kind', 'topics'])
-    if (!Array.isArray(value.topics) || value.topics.length < 1 || value.topics.length > 16) throw new Error('CONSENSUS_SCOPE_INVALID')
-    const topics: string[] = []
-    for (const item of value.topics) {
-      if (typeof item !== 'string' || item.startsWith('$') || !TOPIC_NAME.test(item)) throw new Error('CONSENSUS_SCOPE_INVALID')
-      topics.push(item)
-    }
-    topics.sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
-    for (let i = 1; i < topics.length; i++) if (topics[i] === topics[i - 1]) throw new Error('CONSENSUS_SCOPE_INVALID')
-    return { kind: 'topics', topics }
-  }
-  throw new Error('CONSENSUS_SCOPE_INVALID')
-}
-export function settlementScopeKey(scope: SettlementScope): string {
-  if (scope === 'public' || scope === 'log') return scope
-  return scope.kind === 'group' ? `group:${scope.group}` : `topics:${scope.topics.join(',')}`
-}
-export function settlementScopesEqual(a: SettlementScope, b: SettlementScope): boolean {
-  return settlementScopeKey(a) === settlementScopeKey(b)
-}
-export function settlementScopesOverlap(a: SettlementScope, b: SettlementScope): boolean {
-  if (a === 'log' || b === 'log') return true
-  if (a === 'public' || b === 'public') return a === b
-  if (a.kind !== b.kind) return true
-  if (a.kind === 'group' && b.kind === 'group') return a.group === b.group
-  if (a.kind === 'topics' && b.kind === 'topics') {
-    const set = new Set(a.topics)
-    return b.topics.some(topic => set.has(topic))
-  }
-  return true
-}
 export function settlementOperationInScope(scope: SettlementScope, operation: SettlementOperation): boolean {
   if (scope === 'log') return true
   if (scope === 'public') return operation.visibility === 'public'
