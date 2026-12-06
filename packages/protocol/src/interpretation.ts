@@ -83,8 +83,21 @@ export function interpretationCommitment(kind: string, value: unknown): string {
   return bytesToHex(hashDomainSync('interpretation', canonicalInterpretationBytes({ kind, value })))
 }
 
+/** Commit a value whose fields and nested JSON payloads were already validated against `INTERPRETATION_LIMITS`. */
+function commitValidated(kind: string, value: JsonValue): string {
+  return bytesToHex(hashDomainSync('interpretation', encodeCanonicalCbor(jsonToCbor({ kind, value }, INTERPRETATION_LIMITS))))
+}
+
+function dedupeSortedRefs(values: readonly string[]): string[] {
+  let ordered = true
+  for (let i = 1; i < values.length; i++) {
+    if (values[i]! <= values[i - 1]!) { ordered = false; break }
+  }
+  return ordered ? values.slice() : [...new Set(values)].sort()
+}
+
 export function normalizeInterpretationInput(input: InterpretationInput): InterpretationInput {
-  canonicalInterpretationBytes(input)
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) canonicalInterpretationBytes(input)
   exactKeys(input, ['format', 'logId', 'topic', 'definition', 'facts', 'imports', 'baseline', 'proposalContext'])
   if (input.format !== 'chronolog-interpretation-input/v1') throw new Error('INTERPRETATION_INVALID:input-format')
   assertInterpretationRef(input.logId, 'logId')
@@ -94,6 +107,7 @@ export function normalizeInterpretationInput(input: InterpretationInput): Interp
   if (input.baseline !== null) assertInterpretationRef(input.baseline, 'baseline')
   if (input.imports === null || typeof input.imports !== 'object' || Array.isArray(input.imports) ||
       Object.keys(input.imports).length > INTERPRETATION_LIMITS.maxImports) throw new Error('INTERPRETATION_INVALID:imports')
+  canonicalJson(input.proposalContext, INTERPRETATION_LIMITS)
   const imports: Record<string, string> = Object.create(null) as Record<string, string>
   for (const [name, ref] of Object.entries(input.imports).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
     if (name.length === 0 || name.length > 256) throw new Error('INTERPRETATION_INVALID:import-name')
@@ -102,29 +116,36 @@ export function normalizeInterpretationInput(input: InterpretationInput): Interp
   }
   return {
     ...input,
-    facts: [...new Set(input.facts)].sort(),
+    facts: dedupeSortedRefs(input.facts),
     imports,
     proposalContext: structuredClone(input.proposalContext),
   }
 }
 
+/** Commit an `InterpretationInput` already returned by `normalizeInterpretationInput` without re-normalizing or re-sorting. */
+export function commitNormalizedInterpretationInput(normalized: InterpretationInput): string {
+  return commitValidated('input', normalized as unknown as JsonValue)
+}
+
 export function interpretationInputId(input: InterpretationInput): string {
-  return interpretationCommitment('input', normalizeInterpretationInput(input))
+  return commitNormalizedInterpretationInput(normalizeInterpretationInput(input))
 }
 
 export function assertExecutionPlan(plan: ExecutionPlan): void {
-  canonicalInterpretationBytes(plan)
+  if (plan === null || typeof plan !== 'object' || Array.isArray(plan)) canonicalInterpretationBytes(plan)
   exactKeys(plan, ['format', 'interpretation', 'logId', 'topic', 'executionDefinition', 'semanticBase', 'commands', 'context', 'limits'])
   if (plan.format !== 'chronolog-execution-plan/v1') throw new Error('INTERPRETATION_INVALID:plan-format')
   for (const ref of [plan.interpretation, plan.logId, plan.executionDefinition, plan.semanticBase]) assertInterpretationRef(ref)
   topic(plan.topic)
   refs(plan.commands, 'commands')
   if (new Set(plan.commands).size !== plan.commands.length) throw new Error('INTERPRETATION_INVALID:duplicate-command')
+  canonicalJson(plan.context, INTERPRETATION_LIMITS)
+  canonicalJson(plan.limits, INTERPRETATION_LIMITS)
 }
 
 export function executionPlanId(plan: ExecutionPlan): string {
   assertExecutionPlan(plan)
-  return interpretationCommitment('plan', plan)
+  return commitValidated('plan', plan as unknown as JsonValue)
 }
 
 export function assertTopicRevision(revision: TopicRevision): void {

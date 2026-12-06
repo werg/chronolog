@@ -3,9 +3,9 @@ import { PRIVATE_INTERPRETATION_PROFILE } from './interpretation-context.js'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
   assertValidReducersConfig,
+  commitNormalizedInterpretationInput,
   executionPlanId,
   interpretationCommitment,
-  interpretationInputId,
   INTERPRETATION_LIMITS,
   normalizeInterpretationInput,
   type ExecutionPlan,
@@ -404,7 +404,7 @@ export function describeKernelInterpretation(options: {
     facts: options.facts, imports, baseline: options.semanticBase,
     proposalContext: options.environment.proposalContext ?? null,
   })
-  const inputId = interpretationInputId(input)
+  const inputId = commitNormalizedInterpretationInput(input)
   const plan: ExecutionPlan = {
     format: 'chronolog-execution-plan/v1', interpretation: inputId, logId: options.logId,
     topic: input.topic, executionDefinition: definition, semanticBase: options.semanticBase,

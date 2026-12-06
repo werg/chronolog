@@ -400,8 +400,9 @@ export class FactStore {
     const pending = this.#localPending.get(opId)
     if (pending !== undefined) return { coreBytes: pending.signed.coreBytes.slice(), signature: pending.signed.signature.slice() }
     if (this.#packed.holdsOp(opId)) this.#unpack(opId)
-    for (const [digest, entry] of this.#envelopes) {
-      if (entry.head.opId !== opId) continue
+    for (const digest of this.#envelopes.digestsOf(opId) ?? []) {
+      const entry = this.#envelopes.get(digest)
+      if (entry === undefined) continue
       if (entry.decrypted === undefined) {
         const keys = this.#candidates?.(entry.head.group, entry.head.epoch) ?? []
         if (keys.length > 0) await this.#decryptOne(digest, entry, entry.head.group, keys)
@@ -475,10 +476,12 @@ export class FactStore {
 
   /** Envelope digests this replica holds for each op of `opIds` (several when an op was rewrapped). */
   envelopeDigestsOf(opIds: Iterable<string>): string[] {
-    const wanted = new Set(opIds)
     const out = new Set<string>()
-    for (const [digest, entry] of this.#envelopes) if (wanted.has(entry.head.opId)) out.add(digest)
-    if (this.#packed.size > 0) for (const opId of wanted) for (const i of this.#packed.recordsOf(opId)) out.add(this.#packed.digestAt(i))
+    for (const opId of opIds) {
+      const digests = this.#envelopes.digestsOf(opId)
+      if (digests !== undefined) for (const digest of digests) out.add(digest)
+      if (this.#packed.size > 0) for (const i of this.#packed.recordsOf(opId)) out.add(this.#packed.digestAt(i))
+    }
     return [...out].sort()
   }
 
@@ -562,12 +565,8 @@ export class FactStore {
     if (entry !== undefined) {
       return entry.decrypted?.opId ?? (this.#deferred.has(digest) ? entry.head.opId : undefined)
     }
-    if (this.#packed.holdsDigest(digest)) {
-      for (let index = 0; index < this.#packed.size; index++) {
-        if (this.#packed.digestAt(index) === digest) return this.#packed.opIdAt(index)
-      }
-    }
-    return undefined
+    const index = this.#packed.recordOfDigest(digest)
+    return index >= 0 ? this.#packed.opIdAt(index) : undefined
   }
 
   /**
@@ -637,11 +636,16 @@ export class FactStore {
       const pub = this.#publicOps.get(refId)
       const pubTs = pub === undefined ? undefined : pub.body?.core.authorTimestampMs ?? pub.held?.order.authorTimestampMs
       if (pubTs !== undefined && pubTs + 1n > floor) floor = pubTs + 1n
-      for (const enc of this.#envelopes.values()) {
-        const dec = enc.decrypted
-        if (dec !== undefined && dec.opId === refId && dec.core.authorTimestampMs + 1n > floor) floor = dec.core.authorTimestampMs + 1n
-        const order = dec === undefined ? this.#deferred.get(enc.digest) : undefined
-        if (order !== undefined && enc.head.opId === refId && order.authorTimestampMs + 1n > floor) floor = order.authorTimestampMs + 1n
+      const digests = this.#envelopes.digestsOf(refId)
+      if (digests !== undefined) {
+        for (const digest of digests) {
+          const enc = this.#envelopes.get(digest)
+          if (enc === undefined) continue
+          const dec = enc.decrypted
+          if (dec !== undefined && dec.opId === refId && dec.core.authorTimestampMs + 1n > floor) floor = dec.core.authorTimestampMs + 1n
+          const order = dec === undefined ? this.#deferred.get(digest) : undefined
+          if (order !== undefined && order.authorTimestampMs + 1n > floor) floor = order.authorTimestampMs + 1n
+        }
       }
       for (const i of this.#packed.recordsOf(refId)) if (this.#packed.timestampAt(i) + 1n > floor) floor = this.#packed.timestampAt(i) + 1n
     }
@@ -876,19 +880,23 @@ export class FactStore {
       maps = { pub: this.#buildKernelInputs(true), full: this.#buildKernelInputs(false) }
       this.#touched.clear()
     } else if (this.#touched.size > 0) {
-      const pub = new Map(maps.pub)
+      let pub: Map<string, KernelOperationInput> | null = null
       const full = new Map(maps.full)
       for (const opId of this.#touched) {
         const p = this.#publicOps.get(opId)
         const pubInput = p === undefined ? undefined : this.#publicInput(opId, p)
-        if (pubInput === undefined) pub.delete(opId)
-        else pub.set(opId, pubInput)
+        const hadPub = maps.pub.has(opId)
+        if (pubInput !== undefined || hadPub) {
+          pub ??= new Map(maps.pub)
+          if (pubInput === undefined) pub.delete(opId)
+          else pub.set(opId, pubInput)
+        }
         const input = pubInput ?? this.#envelopeInput(opId)
         if (input === undefined) full.delete(opId)
         else full.set(opId, input)
       }
       this.#touched.clear()
-      maps = { pub, full }
+      maps = { pub: pub ?? maps.pub, full }
     }
     this.#inputMaps = maps
     return publicOnly ? maps.pub : maps.full

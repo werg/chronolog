@@ -55,11 +55,16 @@ const PUBLIC_ONLY_VISIBILITY: TopicVisibilityFilter = Object.freeze<TopicVisibil
   publicOnly: true,
 })
 
+const publicTopicsMemo = new WeakMap<object, Record<string, JsonValue>>()
+
 export function filterPublicTopics(topics: Readonly<Record<string, JsonValue>>): Record<string, JsonValue> {
+  const hit = publicTopicsMemo.get(topics)
+  if (hit !== undefined) return hit
   const out: Record<string, JsonValue> = {}
   for (const [k, v] of Object.entries(topics)) {
     if (isControlTopic(k)) out[k] = v
   }
+  if (Object.isFrozen(topics)) publicTopicsMemo.set(topics, out)
   return out
 }
 
@@ -110,12 +115,12 @@ export class PartitionPolicy {
   topicPartitions(topics: Readonly<Record<string, JsonValue>>): ReadonlyMap<string, TopicPartition> {
     if (this.#privateLog) return EMPTY_TOPIC_SCOPES
     const admission = topics.$admission
+    if (admission === undefined && this.#initialAdmission === undefined) return EMPTY_TOPIC_SCOPES
     const cacheObj = (admission !== null && typeof admission === 'object')
       ? admission
       : (this.#initialAdmission !== null && typeof this.#initialAdmission === 'object' ? this.#initialAdmission : null)
     if (cacheObj !== null) {
       const hit = this.#topicScopeMemo.get(cacheObj)
-    if (admission === undefined && this.#initialAdmission === undefined) return EMPTY_TOPIC_SCOPES
       if (hit !== undefined) return hit
     }
     const contracts = this.#activeConsensusContracts(topics)

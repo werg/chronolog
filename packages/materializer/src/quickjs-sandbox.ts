@@ -57,7 +57,7 @@ import {
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
-import { ensureVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
+import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 import { executionAuthorHead, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
 import type { ReducerHost } from './reducer-host.js'
 import { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
@@ -640,15 +640,25 @@ function txJson(input: ReducerInvocationInput): JsonValue {
  * `FinalizationRegistry` in `DETERMINISM_PRELUDE`.
  */
 
+const EMPTY_INTERPRETATION_CONTEXT: Readonly<Record<string, JsonValue>> = Object.freeze({})
+
 let defaultQuickJsPromise: Promise<QuickJSWASMModule> | null = null
+let defaultQuickJsResolved: QuickJSWASMModule | null = null
 /**
  * One QuickJS WASM instance per compiled module (e.g. a Cloudflare Worker's static import), shared by
  * every sandbox. Each invocation still gets a fresh context, so sharing the instance cannot leak state;
  * it removes a per-kernel instantiation and its 16 MiB initial heap.
  */
 const sharedQuickJs = new WeakMap<WebAssembly.Module, Promise<QuickJSWASMModule>>()
+const sharedQuickJsResolved = new WeakMap<WebAssembly.Module, QuickJSWASMModule>()
 /** Instances whose state a host-native stack overflow may have corrupted; never handed out again. */
 const retiredQuickJs = new WeakSet<QuickJSWASMModule>()
+
+function getLoadedQuickJsModule(wasmModule?: WebAssembly.Module): QuickJSWASMModule | null {
+  const resolved = wasmModule !== undefined ? sharedQuickJsResolved.get(wasmModule) ?? null : defaultQuickJsResolved
+  if (resolved !== null && !retiredQuickJs.has(resolved)) return resolved
+  return null
+}
 
 export async function loadQuickJsModule(wasmModule?: WebAssembly.Module): Promise<QuickJSWASMModule> {
   const syncBase = baseVariant as unknown as QuickJSSyncVariant
@@ -660,7 +670,11 @@ export async function loadQuickJsModule(wasmModule?: WebAssembly.Module): Promis
       shared.catch(() => sharedQuickJs.delete(wasmModule))
     }
     const qjs = await shared
-    if (!retiredQuickJs.has(qjs)) return qjs
+    if (!retiredQuickJs.has(qjs)) {
+      sharedQuickJsResolved.set(wasmModule, qjs)
+      return qjs
+    }
+    if (sharedQuickJsResolved.get(wasmModule) === qjs) sharedQuickJsResolved.delete(wasmModule)
     if (sharedQuickJs.get(wasmModule) === shared) sharedQuickJs.delete(wasmModule)
     return loadQuickJsModule(wasmModule)
   }
@@ -672,7 +686,11 @@ export async function loadQuickJsModule(wasmModule?: WebAssembly.Module): Promis
   }
   const current = defaultQuickJsPromise
   const qjs = await current
-  if (!retiredQuickJs.has(qjs)) return qjs
+  if (!retiredQuickJs.has(qjs)) {
+    defaultQuickJsResolved = qjs
+    return qjs
+  }
+  if (defaultQuickJsResolved === qjs) defaultQuickJsResolved = null
   if (defaultQuickJsPromise === current) defaultQuickJsPromise = null
   return loadQuickJsModule()
 }
@@ -913,8 +931,10 @@ export class QuickJsSandbox {
               return wasmResult
             }
           }
-          const qjs = await loadQuickJsModule(this.#wasmModule)
-          if (this.#vmImages) await Promise.all([ensureVmImageSlot(this.#wasmModule, 0), ensureVmImageSlot(this.#wasmModule, 1)])
+          const qjs = getLoadedQuickJsModule(this.#wasmModule) ?? await loadQuickJsModule(this.#wasmModule)
+          if (this.#vmImages && (!hasVmImageSlot(this.#wasmModule, 0) || !hasVmImageSlot(this.#wasmModule, 1))) {
+            await Promise.all([ensureVmImageSlot(this.#wasmModule, 0), ensureVmImageSlot(this.#wasmModule, 1)])
+          }
           const result = this.#invokeSync(qjs, input, 0, fuel, { exhausted: false, corrupted: false, forbiddenDependency: undefined })
           if (fuel.stuck) throw new ReducerStuckError()
           return result
@@ -1097,11 +1117,11 @@ export class QuickJsSandbox {
     const runtime = image !== undefined ? image.runtime : slot !== undefined ? slot.qjs.newRuntime() : this.#acquireRuntime(qjs, depth, local)
     const cell: { call: VmCall } = image !== undefined ? image.shell.cell : { call: UNBOUND_CALL }
     /** Module CAS nodes phase 1 resolved (an image is reused only where they are all readable). */
-    const modules = new Set<string>()
+    const modules = image === undefined ? new Set<string>() : null
     let phase1 = image === undefined
     /** A host function ran during phase 1: its effects are per call, so phase 1 is not captured. */
     let phase1Dirty = false
-    const openDbs = new Map<number, SqliteDbHandle>()
+    let openDbs: Map<number, SqliteDbHandle> | null = null
     let nextDbId = 1
     let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | null = null
     const latchInterruption = (error: unknown): void => {
@@ -1125,7 +1145,9 @@ export class QuickJsSandbox {
       throw err
     }
     const executionState = (readPartition === 'public' || input.publicOnly) && input.executionState !== null
-      ? { partitions: input.executionState.partitions.filter(partition => partition.id === 'public') }
+      ? (input.executionState.partitions.length === 1 && input.executionState.partitions[0]!.id === 'public'
+        ? input.executionState
+        : { partitions: input.executionState.partitions.filter(partition => partition.id === 'public') })
       : input.executionState
     const readExecution = <T>(read: () => T): T => {
       try { return read() } catch (error) {
@@ -1142,7 +1164,7 @@ export class QuickJsSandbox {
       return head === null ? null : Number(head.authorTimestampMs)
     })
     const inspectModule = (hash: string): DecodedCasModule => {
-      modules.add(hash)
+      modules?.add(hash)
       return this.#inspectCasModuleSync(hash, input.cas, readPartition, h => tripMissing(h, 'module'))
     }
 
@@ -1399,36 +1421,28 @@ export class QuickJsSandbox {
           return { ok: false, code: 'vm:prelude_failed' }
         }
 
-        // Builtin host bridges: registered here, installed on `__chronologHost` only when the builtin's
-        // shim module is loaded (all loading happens before any module body runs).
+        // Builtin host bridges: registered lazily per builtin (only for builtins installed by this
+        // image or loaded during phase 1), so pure reducers allocate zero builtin closures.
         type HostFn = (...args: QuickJSHandle[]) => QuickJSHandle | void
-        const hostImpls = new Map<string, HostFn>()
-        const bindFn = (name: string, fn: HostFn): void => { hostImpls.set(name, fn) }
+        let hostImpls: Map<string, HostFn> | null = null
+        const bindFn = (name: string, fn: HostFn): void => {
+          hostImpls ??= new Map()
+          hostImpls.set(name, fn)
+        }
         let hostObj: QuickJSHandle
-        const installed = new Set<HostBuiltin>(image?.shell.installed)
+        const installed = image !== undefined && image.shell.installed.length === 0 ? null : new Set<HostBuiltin>(image?.shell.installed)
+        let registeredBuiltins = 0
         const callHost = (name: string, args: QuickJSHandle[]): QuickJSHandle | void => {
           if (interruption !== null) throw interruption
           if (stack.exhausted) throw new StackExhaustedSignal()
           if (phase1) phase1Dirty = true
           fuel.charge(HOST_CALL_FUEL)
           try {
-            return hostImpls.get(name)!(...args)
+            return hostImpls!.get(name)!(...args)
           } catch (err) {
             latchInterruption(err)
             if (isHostStackOverflow(err)) stack.exhausted = true
             throw err
-          }
-        }
-        installHost = (builtin) => {
-          if (installed.has(builtin)) return
-          installed.add(builtin)
-          // chronolog:crypto is a pure function of its arguments; every other builtin reads host state.
-          if (purity !== undefined && builtin !== 'chronolog:crypto') purity.touched = true
-          for (const name of HOST_BUILTIN_FUNCTIONS[builtin]) {
-            if (!hostImpls.has(name)) continue
-            const handle = ctx.newFunction(name, (...args) => { perfCount('vm.bridge.host'); return cell.call.host(name, args) })
-            ctx.setProp(hostObj, name, handle)
-            handle.dispose()
           }
         }
 
@@ -1529,258 +1543,291 @@ export class QuickJsSandbox {
           return nestedRes.value
         }
 
-        bindFn('sha256', (dataHandle, binaryHandle) => {
-          const raw = exactDump(dataHandle)
-          const binary = binaryHandle !== undefined && exactDump(binaryHandle) === true
-          if (binary && (!Array.isArray(raw) || raw.some(v => !Number.isInteger(v) || v < 0 || v > 255))) throw new Error('CRYPTO_BYTES_INVALID')
-          const bytes = binary ? Uint8Array.from(raw as number[]) : typeof raw === 'string' ? utf8(raw) : utf8(JSON.stringify(raw))
-          chargeBytes(bytes.byteLength)
-          return ctx.newString(bytesToHex(sha256Sync(bytes)))
-        })
-
-        const requestIdentity = (handle: QuickJSHandle): CommandRequestIdentity => {
-          const request = exactDump(handle)
-          if (request === null || typeof request !== 'object' || Array.isArray(request) ||
-              Object.keys(request).length !== 5 || ['logId', 'topic', 'partition', 'author', 'commandId'].some(key =>
-                typeof (request as Record<string, unknown>)[key] !== 'string')) throw new Error('EFFECT_REQUEST_INVALID')
-          return request as CommandRequestIdentity
-        }
-        bindFn('commandRequestKey', requestH => {
-          const request = requestIdentity(requestH)
-          chargeBytes(utf8(JSON.stringify(request)).length)
-          return ctx.newString(commandRequestKey(request))
-        })
-        bindFn('applicationEffectId', (requestH, slotH, generationH) => {
-          const request = requestIdentity(requestH)
-          const slot = ctx.typeof(slotH) === 'string' ? exactString(slotH) : ''
-          const generation = generationH !== undefined && ctx.typeof(generationH) === 'number' ? ctx.getNumber(generationH) : NaN
-          chargeBytes(utf8(JSON.stringify(request)).length + utf8(slot).length)
-          return ctx.newString(applicationEffectId(request, slot, generation))
-        })
-
-        bindFn('hmacSha256', (keyH, msgH) => {
-          const keyHex = exactString(keyH)
-          if (!/^(?:[0-9a-f]{2})+$/u.test(keyHex) || keyHex.length > 2048) throw new Error('HMAC_KEY_INVALID')
-          const msgRaw = exactDump(msgH)
-          const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
-          chargeBytes(msgBytes.byteLength)
-          return ctx.newString(bytesToHex(hmacSha256Sync(hexToBytes(keyHex), msgBytes)))
-        })
-
-        bindFn('verifyMLDSA65', (pubH, msgH, sigH) => {
-          const pubHex = exactString(pubH)
-          const msgRaw = exactDump(msgH)
-          const sigHex = exactString(sigH)
-          if (!isSigningPublicKeyHex(pubHex) || !isSignatureHex(sigHex)) return ctx.false
-          const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
-          fuel.charge(SIGNATURE_VERIFY_FUEL)
-          chargeBytes(msgBytes.byteLength)
-          // The rule remembers results (and the platform pre-verifies a merge batch into them).
-          return verifyMLDSA65Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex)) ? ctx.true : ctx.false
-        })
-
-        // verifyP256(pubKeyHex, message, sigHex, format): format is 'der' (WebAuthn) or 'compact' (r||s).
-        bindFn('verifyP256', (pubH, msgH, sigH, formatH) => {
-          const pubHex = exactString(pubH)
-          const msgRaw = exactDump(msgH)
-          const sigHex = exactString(sigH)
-          const format = formatH === undefined ? '' : exactString(formatH)
-          if (format !== 'der' && format !== 'compact') return ctx.false
-          if (!/^(?:[0-9a-f]{66}|[0-9a-f]{130})$/u.test(pubHex) || !/^(?:[0-9a-f]{2}){8,72}$/u.test(sigHex)) return ctx.false
-          const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
-          fuel.charge(2 * SIGNATURE_VERIFY_FUEL)
-          chargeBytes(msgBytes.byteLength)
-          return memoVerify(`p256-${format}:${pubHex}:${sigHex}`, msgBytes, () => verifyP256Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex), format)) ? ctx.true : ctx.false
-        })
-
-        bindFn('canonicalJson', (valH, limitsH) => {
-          let text: string
-          if (limitsH === undefined || ctx.typeof(limitsH) === 'undefined') text = canonicalEventPayload(normalizeJsonValue(exactDump(valH)))
-          else {
-            const raw = exactDump(limitsH)
-            if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('CANONICAL_JSON_LIMITS_INVALID')
-            const limits = raw as Record<string, unknown>
-            const bounds = { maxBytes: 2 * 1024 * 1024, maxNodes: 65_536, maxDepth: 32 }
-            if (Object.keys(limits).length !== 3 || Object.entries(bounds).some(([key, bound]) =>
-              !Number.isSafeInteger(limits[key]) || (limits[key] as number) < 1 || (limits[key] as number) > bound)) throw new Error('CANONICAL_JSON_LIMITS_INVALID')
-            text = canonicalJson(exactDump(valH) as JsonValue, limits as unknown as typeof bounds)
-          }
-          chargeBytes(text.length)
-          return ctx.newString(text)
-        })
-
-        bindFn('casPut', (bytesH, linksH) => {
-          if (input.readOnly) throw new Error('CAS_READ_ONLY')
-          const raw = exactDump(bytesH)
-          const bytes = typeof raw === 'string' ? utf8(raw) : raw instanceof Uint8Array ? raw : Array.isArray(raw) ? Uint8Array.from(raw as number[]) : (() => { throw new Error('CAS_PUT_BYTES_INVALID') })()
-          const rawLinks = linksH === undefined ? [] : (exactDump(linksH))
-          if (!Array.isArray(rawLinks) || !rawLinks.every(l => typeof l === 'string')) throw new Error('CAS_PUT_LINKS_INVALID')
-          chargeBytes(bytes.byteLength)
-          const hash = input.cas.putSync(bytes, rawLinks, writePartition)
-          return ctx.newString(hash)
-        })
-
-        bindFn('casGet', (hashH) => {
-          const rawHash = exactString(hashH)
-          const hash = tryParseCasRef(rawHash) ?? rawHash
-          if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('CAS_HASH_INVALID')
-          const node = input.cas.getSync(hash, readPartition)
-          if (node === null) {
-            tripMissing(hash, 'cas')
-            return ctx.undefined
-          }
-          input.onCasRead?.(hash)
-          chargeBytes(node.bytes.byteLength)
-          return ctx.newString(JSON.stringify({ bytesHex: bytesToHex(node.bytes), links: node.links }))
-        })
-
-        bindFn('wasmInvoke', (refH, exportH, argsJsonH) => {
-          const rawRef = exactString(refH)
-          const hash = tryParseCasRef(rawRef) ?? rawRef
-          if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('WASM_HASH_INVALID')
-          const exportName = exactString(exportH)
-          const args = JSON.parse(exactString(argsJsonH)) as number[]
-          if (!Array.isArray(args) || !args.every(n => typeof n === 'number' && Number.isFinite(n))) {
-            throw new Error('WASM_ARGS_INVALID')
-          }
-          const result = this.#wasmSandbox.invokeNumeric(hash, exportName, args, {
-            cas: input.cas,
-            readPartition,
-            writePartition,
-            readOnly: input.readOnly,
-            maxMemoryBytes: input.maxMemoryBytes,
-            fuel,
-            onMissingCas: (h) => tripMissing(h, 'cas'),
-          })
-          return ctx.newString(JSON.stringify(result))
-        })
-
-        bindFn('wasmInvokeJson', (refH, exportH, inputJsonH) => {
-          const rawRef = exactString(refH)
-          const hash = tryParseCasRef(rawRef) ?? rawRef
-          if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('WASM_HASH_INVALID')
-          const exportName = exactString(exportH)
-          const parsedInput = normalizeJsonValue(JSON.parse(exactString(inputJsonH)) as unknown)
-          const result = this.#wasmSandbox.invokeJson(hash, exportName, parsedInput, {
-            cas: input.cas,
-            readPartition,
-            writePartition,
-            readOnly: input.readOnly,
-            maxMemoryBytes: input.maxMemoryBytes,
-            fuel,
-            onMissingCas: (h) => tripMissing(h, 'cas'),
-          })
-          return ctx.newString(JSON.stringify(result))
-        })
-
-        if (this.#sqliteDriver !== undefined) {
-          const driver = this.#sqliteDriver
-          let cachedTopicsList: readonly { readonly topic: string; readonly lastOpId: string | null; readonly stateJson: string }[] | undefined
-          const introspection: SqliteIntrospectionHooks = {
-            ...(input.tx?.operationId === undefined ? {} : { operationId: input.tx.operationId }),
-            ...(input.txVisibility === undefined ? {} : { visibility: input.txVisibility }),
-            topicJson: (name: string) => {
-              if (input.publicOnly && !isControlTopic(name)) return null
-              if (!Object.hasOwn(input.topics, name)) return null
-              return JSON.stringify(input.topics[name] ?? null)
-            },
-            topicLastOpId: (name: string) => {
-              if (input.publicOnly && !isControlTopic(name)) return null
-              return topicLastOpId(name)
-            },
-            opOutcome,
-            authorLastOpId,
-            topicQueryJson: (topic: string, inputJson: string) => {
-              try { return JSON.stringify(queryTopic(topic, inputJson)) } catch (err) {
-                if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError) throw err
-                return null
-              }
-            },
-            can: (capability: string, actor: string) => {
-              try {
-                const qInput: Record<string, JsonValue> = {
-                  kind: 'can', capability, actor, atMs: input.tx?.authorTimestampMs ?? 0,
-                  ...(input.tx?.attestation !== undefined && actor === input.tx.author && HOST_PASS_SATISFIES.includes(capability) ? { attestation: input.tx.attestation } : {}),
-                }
-                return queryTopic('$admission', JSON.stringify(qInput)) === true
-              } catch (err) {
-                if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError) throw err
-                return false
-              }
-            },
-            get topics() {
-              if (cachedTopicsList === undefined) {
-                const names = Object.keys(input.topics)
-                  .filter(name => !input.publicOnly || isControlTopic(name))
-                  .sort()
-                cachedTopicsList = names.map(name => ({
-                  topic: name,
-                  get lastOpId() { return topicLastOpId(name) },
-                  stateJson: JSON.stringify(input.topics[name] ?? null),
-                }))
-              }
-              return cachedTopicsList
-            },
-            ...(depth === 0 && input.local === true && input.method === 'query' && input.readOnly && input.historyRows !== undefined
-              ? {
-                get history() {
-                  return typeof input.historyRows === 'function' ? input.historyRows() : input.historyRows!
-                },
-              }
-              : {}),
-          }
-          bindFn('sqlOpen', (rootH) => {
-            const rawRoot = exactDump(rootH)
-            if (rawRoot !== null && rawRoot !== undefined && typeof rawRoot !== 'string') throw new Error('SQLITE_ROOT_INVALID')
-            const dbRoot = typeof rawRoot === 'string' ? parseCasRef(rawRoot) : null
-            const db = driver.openDb({
-              dbRoot,
-              cas: input.cas,
-              partition: input.casPartition,
-              actor: input.tx?.author ?? '0'.repeat(3904),
-              opId: input.tx?.opId ?? '0'.repeat(64),
-              opTimeMs: BigInt(input.tx?.authorTimestampMs ?? 0),
-              readOnly: input.readOnly,
-              onMissingCas: (hash, parent) => tripMissing(hash, 'sqlite', parent),
-              introspection,
-              fuel,
+        const registerBuiltin = (builtin: HostBuiltin): void => {
+          if (builtin === 'chronolog:crypto') {
+            if ((registeredBuiltins & 1) !== 0) return
+            registeredBuiltins |= 1
+            bindFn('sha256', (dataHandle, binaryHandle) => {
+              const raw = exactDump(dataHandle)
+              const binary = binaryHandle !== undefined && exactDump(binaryHandle) === true
+              if (binary && (!Array.isArray(raw) || raw.some(v => !Number.isInteger(v) || v < 0 || v > 255))) throw new Error('CRYPTO_BYTES_INVALID')
+              const bytes = binary ? Uint8Array.from(raw as number[]) : typeof raw === 'string' ? utf8(raw) : utf8(JSON.stringify(raw))
+              chargeBytes(bytes.byteLength)
+              return ctx.newString(bytesToHex(sha256Sync(bytes)))
             })
-            const id = nextDbId++
-            openDbs.set(id, db)
-            return ctx.newNumber(id)
-          })
-          bindFn('sqlExec', (idH, sqlH, paramsH, optsH) => {
-            const db = openDbs.get(ctx.getNumber(idH))
-            if (db === undefined) throw new Error('SQLITE_HANDLE_CLOSED')
-            const sql = exactString(sqlH)
-            const params = JSON.parse(exactString(paramsH)) as JsonValue[]
-            const opts = JSON.parse(exactString(optsH)) as SqliteExecOptions
-            const res = db.exec(sql, params, opts)
-            return ctx.newString(JSON.stringify(res))
-          })
-          bindFn('sqlQuery', (idH, sqlH, paramsH) => {
-            const db = openDbs.get(ctx.getNumber(idH))
-            if (db === undefined) throw new Error('SQLITE_HANDLE_CLOSED')
-            const sql = exactString(sqlH)
-            const params = JSON.parse(exactString(paramsH)) as JsonValue[]
-            const res = db.query(sql, params)
-            return ctx.newString(JSON.stringify(res))
-          })
-          bindFn('sqlValidateExpr', (idH, tableH, opH, exprH) => {
-            const db = openDbs.get(ctx.getNumber(idH))
-            if (db === undefined) throw new Error('SQLITE_HANDLE_CLOSED')
-            db.validateExpr(exactString(tableH), exactString(opH) as 'INSERT' | 'UPDATE' | 'DELETE', exactString(exprH))
-          })
-          bindFn('sqlCommit', (idH) => {
-            const db = openDbs.get(ctx.getNumber(idH))
-            if (db === undefined) throw new Error('SQLITE_HANDLE_CLOSED')
-            return ctx.newString(casRef(db.commit()))
-          })
-          bindFn('sqlClose', (idH) => {
-            const id = ctx.getNumber(idH)
-            const db = openDbs.get(id)
-            if (db !== undefined) { db.close(); openDbs.delete(id) }
-          })
+
+            const requestIdentity = (handle: QuickJSHandle): CommandRequestIdentity => {
+              const request = exactDump(handle)
+              if (request === null || typeof request !== 'object' || Array.isArray(request) ||
+                  Object.keys(request).length !== 5 || ['logId', 'topic', 'partition', 'author', 'commandId'].some(key =>
+                    typeof (request as Record<string, unknown>)[key] !== 'string')) throw new Error('EFFECT_REQUEST_INVALID')
+              return request as CommandRequestIdentity
+            }
+            bindFn('commandRequestKey', requestH => {
+              const request = requestIdentity(requestH)
+              chargeBytes(utf8(JSON.stringify(request)).length)
+              return ctx.newString(commandRequestKey(request))
+            })
+            bindFn('applicationEffectId', (requestH, slotH, generationH) => {
+              const request = requestIdentity(requestH)
+              const slot = ctx.typeof(slotH) === 'string' ? exactString(slotH) : ''
+              const generation = generationH !== undefined && ctx.typeof(generationH) === 'number' ? ctx.getNumber(generationH) : NaN
+              chargeBytes(utf8(JSON.stringify(request)).length + utf8(slot).length)
+              return ctx.newString(applicationEffectId(request, slot, generation))
+            })
+
+            bindFn('hmacSha256', (keyH, msgH) => {
+              const keyHex = exactString(keyH)
+              if (!/^(?:[0-9a-f]{2})+$/u.test(keyHex) || keyHex.length > 2048) throw new Error('HMAC_KEY_INVALID')
+              const msgRaw = exactDump(msgH)
+              const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
+              chargeBytes(msgBytes.byteLength)
+              return ctx.newString(bytesToHex(hmacSha256Sync(hexToBytes(keyHex), msgBytes)))
+            })
+
+            bindFn('verifyMLDSA65', (pubH, msgH, sigH) => {
+              const pubHex = exactString(pubH)
+              const msgRaw = exactDump(msgH)
+              const sigHex = exactString(sigH)
+              if (!isSigningPublicKeyHex(pubHex) || !isSignatureHex(sigHex)) return ctx.false
+              const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
+              fuel.charge(SIGNATURE_VERIFY_FUEL)
+              chargeBytes(msgBytes.byteLength)
+              // The rule remembers results (and the platform pre-verifies a merge batch into them).
+              return verifyMLDSA65Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex)) ? ctx.true : ctx.false
+            })
+
+            // verifyP256(pubKeyHex, message, sigHex, format): format is 'der' (WebAuthn) or 'compact' (r||s).
+            bindFn('verifyP256', (pubH, msgH, sigH, formatH) => {
+              const pubHex = exactString(pubH)
+              const msgRaw = exactDump(msgH)
+              const sigHex = exactString(sigH)
+              const format = formatH === undefined ? '' : exactString(formatH)
+              if (format !== 'der' && format !== 'compact') return ctx.false
+              if (!/^(?:[0-9a-f]{66}|[0-9a-f]{130})$/u.test(pubHex) || !/^(?:[0-9a-f]{2}){8,72}$/u.test(sigHex)) return ctx.false
+              const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
+              fuel.charge(2 * SIGNATURE_VERIFY_FUEL)
+              chargeBytes(msgBytes.byteLength)
+              return memoVerify(`p256-${format}:${pubHex}:${sigHex}`, msgBytes, () => verifyP256Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex), format)) ? ctx.true : ctx.false
+            })
+
+            bindFn('canonicalJson', (valH, limitsH) => {
+              let text: string
+              if (limitsH === undefined || ctx.typeof(limitsH) === 'undefined') text = canonicalEventPayload(normalizeJsonValue(exactDump(valH)))
+              else {
+                const raw = exactDump(limitsH)
+                if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('CANONICAL_JSON_LIMITS_INVALID')
+                const limits = raw as Record<string, unknown>
+                const bounds = { maxBytes: 2 * 1024 * 1024, maxNodes: 65_536, maxDepth: 32 }
+                if (Object.keys(limits).length !== 3 || Object.entries(bounds).some(([key, bound]) =>
+                  !Number.isSafeInteger(limits[key]) || (limits[key] as number) < 1 || (limits[key] as number) > bound)) throw new Error('CANONICAL_JSON_LIMITS_INVALID')
+                text = canonicalJson(exactDump(valH) as JsonValue, limits as unknown as typeof bounds)
+              }
+              chargeBytes(text.length)
+              return ctx.newString(text)
+            })
+            return
+          }
+          if (builtin === 'chronolog:cas') {
+            if ((registeredBuiltins & 2) !== 0) return
+            registeredBuiltins |= 2
+            bindFn('casPut', (bytesH, linksH) => {
+              if (input.readOnly) throw new Error('CAS_READ_ONLY')
+              const raw = exactDump(bytesH)
+              const bytes = typeof raw === 'string' ? utf8(raw) : raw instanceof Uint8Array ? raw : Array.isArray(raw) ? Uint8Array.from(raw as number[]) : (() => { throw new Error('CAS_PUT_BYTES_INVALID') })()
+              const rawLinks = linksH === undefined ? [] : (exactDump(linksH))
+              if (!Array.isArray(rawLinks) || !rawLinks.every(l => typeof l === 'string')) throw new Error('CAS_PUT_LINKS_INVALID')
+              chargeBytes(bytes.byteLength)
+              const hash = input.cas.putSync(bytes, rawLinks, writePartition)
+              return ctx.newString(hash)
+            })
+
+            bindFn('casGet', (hashH) => {
+              const rawHash = exactString(hashH)
+              const hash = tryParseCasRef(rawHash) ?? rawHash
+              if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('CAS_HASH_INVALID')
+              const node = input.cas.getSync(hash, readPartition)
+              if (node === null) {
+                tripMissing(hash, 'cas')
+                return ctx.undefined
+              }
+              input.onCasRead?.(hash)
+              chargeBytes(node.bytes.byteLength)
+              return ctx.newString(JSON.stringify({ bytesHex: bytesToHex(node.bytes), links: node.links }))
+            })
+            return
+          }
+          if (builtin === 'chronolog:wasm') {
+            if ((registeredBuiltins & 4) !== 0) return
+            registeredBuiltins |= 4
+            bindFn('wasmInvoke', (refH, exportH, argsJsonH) => {
+              const rawRef = exactString(refH)
+              const hash = tryParseCasRef(rawRef) ?? rawRef
+              if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('WASM_HASH_INVALID')
+              const exportName = exactString(exportH)
+              const args = JSON.parse(exactString(argsJsonH)) as number[]
+              if (!Array.isArray(args) || !args.every(n => typeof n === 'number' && Number.isFinite(n))) {
+                throw new Error('WASM_ARGS_INVALID')
+              }
+              const result = this.#wasmSandbox.invokeNumeric(hash, exportName, args, {
+                cas: input.cas,
+                readPartition,
+                writePartition,
+                readOnly: input.readOnly,
+                maxMemoryBytes: input.maxMemoryBytes,
+                fuel,
+                onMissingCas: (h) => tripMissing(h, 'cas'),
+              })
+              return ctx.newString(JSON.stringify(result))
+            })
+
+            bindFn('wasmInvokeJson', (refH, exportH, inputJsonH) => {
+              const rawRef = exactString(refH)
+              const hash = tryParseCasRef(rawRef) ?? rawRef
+              if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('WASM_HASH_INVALID')
+              const exportName = exactString(exportH)
+              const parsedInput = normalizeJsonValue(JSON.parse(exactString(inputJsonH)) as unknown)
+              const result = this.#wasmSandbox.invokeJson(hash, exportName, parsedInput, {
+                cas: input.cas,
+                readPartition,
+                writePartition,
+                readOnly: input.readOnly,
+                maxMemoryBytes: input.maxMemoryBytes,
+                fuel,
+                onMissingCas: (h) => tripMissing(h, 'cas'),
+              })
+              return ctx.newString(JSON.stringify(result))
+            })
+            return
+          }
+          if (builtin === 'chronolog:sqlite') {
+            if ((registeredBuiltins & 8) !== 0 || this.#sqliteDriver === undefined) return
+            registeredBuiltins |= 8
+            const driver = this.#sqliteDriver
+            let cachedTopicsList: readonly { readonly topic: string; readonly lastOpId: string | null; readonly stateJson: string }[] | undefined
+            const introspection: SqliteIntrospectionHooks = {
+              ...(input.tx?.operationId === undefined ? {} : { operationId: input.tx.operationId }),
+              ...(input.txVisibility === undefined ? {} : { visibility: input.txVisibility }),
+              topicJson: (name: string) => {
+                if (input.publicOnly && !isControlTopic(name)) return null
+                if (!Object.hasOwn(input.topics, name)) return null
+                return JSON.stringify(input.topics[name] ?? null)
+              },
+              topicLastOpId: (name: string) => {
+                if (input.publicOnly && !isControlTopic(name)) return null
+                return topicLastOpId(name)
+              },
+              opOutcome,
+              authorLastOpId,
+              topicQueryJson: (topic: string, inputJson: string) => {
+                try { return JSON.stringify(queryTopic(topic, inputJson)) } catch (err) {
+                  if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError) throw err
+                  return null
+                }
+              },
+              can: (capability: string, actor: string) => {
+                try {
+                  const qInput: Record<string, JsonValue> = {
+                    kind: 'can', capability, actor, atMs: input.tx?.authorTimestampMs ?? 0,
+                    ...(input.tx?.attestation !== undefined && actor === input.tx.author && HOST_PASS_SATISFIES.includes(capability) ? { attestation: input.tx.attestation } : {}),
+                  }
+                  return queryTopic('$admission', JSON.stringify(qInput)) === true
+                } catch (err) {
+                  if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError) throw err
+                  return false
+                }
+              },
+              get topics() {
+                if (cachedTopicsList === undefined) {
+                  const names = Object.keys(input.topics)
+                    .filter(name => !input.publicOnly || isControlTopic(name))
+                    .sort()
+                  cachedTopicsList = names.map(name => ({
+                    topic: name,
+                    get lastOpId() { return topicLastOpId(name) },
+                    stateJson: JSON.stringify(input.topics[name] ?? null),
+                  }))
+                }
+                return cachedTopicsList
+              },
+              ...(depth === 0 && input.local === true && input.method === 'query' && input.readOnly && input.historyRows !== undefined
+                ? {
+                  get history() {
+                    return typeof input.historyRows === 'function' ? input.historyRows() : input.historyRows!
+                  },
+                }
+                : {}),
+            }
+            bindFn('sqlOpen', (rootH) => {
+              const rawRoot = exactDump(rootH)
+              if (rawRoot !== null && rawRoot !== undefined && typeof rawRoot !== 'string') throw new Error('SQLITE_ROOT_INVALID')
+              const dbRoot = typeof rawRoot === 'string' ? parseCasRef(rawRoot) : null
+              const db = driver.openDb({
+                dbRoot,
+                cas: input.cas,
+                partition: input.casPartition,
+                actor: input.tx?.author ?? '0'.repeat(3904),
+                opId: input.tx?.opId ?? '0'.repeat(64),
+                opTimeMs: BigInt(input.tx?.authorTimestampMs ?? 0),
+                readOnly: input.readOnly,
+                onMissingCas: (hash, parent) => tripMissing(hash, 'sqlite', parent),
+                introspection,
+                fuel,
+              })
+              const id = nextDbId++
+              openDbs ??= new Map()
+              openDbs.set(id, db)
+              return ctx.newNumber(id)
+            })
+            bindFn('sqlExec', (idH, sqlH, paramsH, optsH) => {
+              const db = openDbs?.get(ctx.getNumber(idH))
+              if (db === undefined) throw new Error('SQLITE_HANDLE_CLOSED')
+              const sql = exactString(sqlH)
+              const params = JSON.parse(exactString(paramsH)) as JsonValue[]
+              const opts = JSON.parse(exactString(optsH)) as SqliteExecOptions
+              const res = db.exec(sql, params, opts)
+              return ctx.newString(JSON.stringify(res))
+            })
+            bindFn('sqlQuery', (idH, sqlH, paramsH) => {
+              const db = openDbs?.get(ctx.getNumber(idH))
+              if (db === undefined) throw new Error('SQLITE_HANDLE_CLOSED')
+              const sql = exactString(sqlH)
+              const params = JSON.parse(exactString(paramsH)) as JsonValue[]
+              const res = db.query(sql, params)
+              return ctx.newString(JSON.stringify(res))
+            })
+            bindFn('sqlValidateExpr', (idH, tableH, opH, exprH) => {
+              const db = openDbs?.get(ctx.getNumber(idH))
+              if (db === undefined) throw new Error('SQLITE_HANDLE_CLOSED')
+              db.validateExpr(exactString(tableH), exactString(opH) as 'INSERT' | 'UPDATE' | 'DELETE', exactString(exprH))
+            })
+            bindFn('sqlCommit', (idH) => {
+              const db = openDbs?.get(ctx.getNumber(idH))
+              if (db === undefined) throw new Error('SQLITE_HANDLE_CLOSED')
+              return ctx.newString(casRef(db.commit()))
+            })
+            bindFn('sqlClose', (idH) => {
+              const id = ctx.getNumber(idH)
+              const db = openDbs?.get(id)
+              if (db !== undefined) { db.close(); openDbs!.delete(id) }
+            })
+          }
+        }
+        installHost = (builtin) => {
+          if (installed !== null && installed.has(builtin)) return
+          installed?.add(builtin)
+          registerBuiltin(builtin)
+          // chronolog:crypto is a pure function of its arguments; every other builtin reads host state.
+          if (purity !== undefined && builtin !== 'chronolog:crypto') purity.touched = true
+          for (const name of HOST_BUILTIN_FUNCTIONS[builtin]) {
+            if (hostImpls === null || !hostImpls.has(name)) continue
+            const handle = ctx.newFunction(name, (...args) => { perfCount('vm.bridge.host'); return cell.call.host(name, args) })
+            ctx.setProp(hostObj, name, handle)
+            handle.dispose()
+          }
+        }
+        if (image !== undefined) {
+          for (let i = 0; i < image.shell.installed.length; i++) registerBuiltin(image.shell.installed[i]!)
         }
 
         // Intrinsics captured after the prelude and before any reducer module body runs (phase 1).
@@ -1827,10 +1874,115 @@ export class QuickJsSandbox {
           if (res.error) throw new VmThrow(res.error)
           try { return ctx.getString(res.value) } finally { res.value.dispose() }
         }
-        type MemberFn = (...args: QuickJSHandle[]) => QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle }
-        const memberImpls = new Map<string, MemberFn>()
-        /** Host-implemented `ctx` method: VM exceptions from coercions propagate as-is. */
-        const ctxMethod = (name: CtxMemberName, fn: MemberFn): void => { memberImpls.set(name, fn) }
+        let topicCache: Map<string, QuickJSHandle> | null = null
+        const readTopicCached = (key: string): QuickJSHandle => {
+          if (input.publicOnly && !isControlTopic(key)) return ctx.null
+          let cached = topicCache?.get(key)
+          if (cached === undefined) {
+            const res = vmView(Object.hasOwn(input.topics, key) ? input.topics[key]! : null)
+            if (res.error) throw new VmThrow(res.error)
+            cached = own(res.value)
+            topicCache ??= new Map()
+            topicCache.set(key, cached)
+          }
+          return cached
+        }
+        let mountHelperH: QuickJSHandle | null = null
+
+        // Host-implemented `ctx` methods dispatched directly without allocating a Map or per-call closures.
+        const dispatchMember = (name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle } => {
+          switch (name as CtxMemberName) {
+            case 'keyExposures': {
+              requireExternalDependency('ctx.keyExposures')
+              this.#onKeyExposureRead?.()
+              return vmView(input.keyExposureValues?.[keyExposureKey(vmString(args[0]), vmString(args[1]), vmString(args[2]))] ?? [])
+            }
+            case 'observe': {
+              requireExternalDependency('ctx.observe')
+              const source = vmString(args[0])
+              const projection = normalizeObservationProjection(JSON.parse(vmStringifyInput(args[1])) as unknown)
+              const key = observationContextKey(source, projection)
+              const value = input.observationValues?.[key] ?? { status: 'pending', required: [], result: null }
+              this.#onObservationRead?.(key, value)
+              return vmView(value)
+            }
+            case 'effectId': {
+              if (input.effectIdentity === undefined) return vmView({ code: 'effect:command_required' })
+              const slotH = args[0]
+              const generationH = args[1]
+              const slot = slotH !== undefined && ctx.typeof(slotH) === 'string' ? exactString(slotH) : null
+              const generation = generationH !== undefined && ctx.typeof(generationH) === 'number' ? ctx.getNumber(generationH) : NaN
+              fuel.charge(hostBytesFuel(utf8(slot ?? '').length))
+              try { return vmView({ id: invocationEffectId(input.effectIdentity, slot, generation) }) }
+              catch { return vmView({ code: 'effect:identity_invalid' }) }
+            }
+            case 'topic':
+              return readTopicCached(vmString(args[0])).dup()
+            case 'query': {
+              const qName = vmString(args[0])
+              return vmView(queryTopic(qName, vmStringifyInput(args[1])))
+            }
+            case 'can': {
+              const capability = vmString(args[0])
+              const actorH = args[1]
+              const actor = actorH === undefined || ctx.typeof(actorH) === 'undefined'
+                ? (input.tx?.author ?? '')
+                : vmString(actorH)
+              const qInput: Record<string, JsonValue> = {
+                kind: 'can',
+                capability,
+                actor,
+                atMs: input.tx?.authorTimestampMs ?? 0,
+                ...(input.tx?.attestation !== undefined && actor === input.tx.author && HOST_PASS_SATISFIES.includes(capability) ? { attestation: input.tx.attestation } : {}),
+              }
+              try {
+                return queryTopic('$admission', JSON.stringify(qInput)) === true ? ctx.true : ctx.false
+              } catch (err) {
+                if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError) throw err
+                return ctx.false
+              }
+            }
+            case 'mount': {
+              const mountsH = readTopicCached('$mounts')
+              if (mountHelperH === null) {
+                // Rarely used: compiled only on first call, with the exact former semantics.
+                const res = ctx.evalCode(MOUNT_HELPER_SOURCE, '__chronolog_mount__.js')
+                if (res.error) return { error: res.error }
+                mountHelperH = own(res.value)
+              }
+              return ctx.callFunction(mountHelperH, ctx.undefined, mountsH, args[0] ?? ctx.undefined)
+            }
+            case 'mountQuery': {
+              const mName = vmString(args[0])
+              const topic = vmString(args[1])
+              return vmView(queryMount(mName, topic, vmStringifyInput(args[2])))
+            }
+            case 'opOutcome': {
+              const outcome = opOutcome(vmString(args[0]))
+              return outcome === null ? ctx.null : ctx.newString(outcome)
+            }
+            case 'topicLastOpId': {
+              const opId = topicLastOpId(vmString(args[0]))
+              return opId === null ? ctx.null : ctx.newString(opId)
+            }
+            case 'authorLastOpId': {
+              const authorH = args[0]
+              const key = authorH === undefined || ctx.typeof(authorH) === 'undefined'
+                ? (input.tx?.author ?? '')
+                : vmString(authorH)
+              const opId = key.length > 0 ? authorLastOpId(key) : null
+              return opId === null ? ctx.null : ctx.newString(opId)
+            }
+            case 'authorLastOpTime': {
+              const authorH = args[0]
+              const key = authorH === undefined || ctx.typeof(authorH) === 'undefined'
+                ? (input.tx?.author ?? '')
+                : vmString(authorH)
+              const ts = key.length > 0 ? authorLastOpTime(key) : null
+              return ts === null ? ctx.null : ctx.newNumber(ts)
+            }
+          }
+        }
         const callMember = (name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle } => {
           if (interruption !== null) throw interruption
           if (stack.exhausted) throw new StackExhaustedSignal()
@@ -1839,7 +1991,7 @@ export class QuickJsSandbox {
           if (purity !== undefined) purity.touched = true
           fuel.charge(HOST_CALL_FUEL)
           try {
-            return memberImpls.get(name)!(...args)
+            return dispatchMember(name, args)
           } catch (err) {
             latchInterruption(err)
             if (err instanceof VmThrow) return { error: err.error }
@@ -1847,104 +1999,6 @@ export class QuickJsSandbox {
             throw err
           }
         }
-        const topicCache = new Map<string, QuickJSHandle>()
-        const readTopicCached = (key: string): QuickJSHandle => {
-          if (input.publicOnly && !isControlTopic(key)) return ctx.null
-          let cached = topicCache.get(key)
-          if (cached === undefined) {
-            const res = vmView(Object.hasOwn(input.topics, key) ? input.topics[key]! : null)
-            if (res.error) throw new VmThrow(res.error)
-            cached = own(res.value)
-            topicCache.set(key, cached)
-          }
-          return cached
-        }
-        let mountHelperH: QuickJSHandle | null = null
-
-        // ctx: same members, order, freezing and coercions as the former in-VM stub, built from host
-        // functions (created in phase 1) so nothing has to be compiled per invocation.
-        ctxMethod('keyExposures', (groupH, commitmentH, verifyKeyH) => {requireExternalDependency('ctx.keyExposures');this.#onKeyExposureRead?.();return vmView(input.keyExposureValues?.[keyExposureKey(vmString(groupH),vmString(commitmentH),vmString(verifyKeyH))] ?? [])})
-        ctxMethod('observe', (sourceH, projectionH) => {
-          requireExternalDependency('ctx.observe')
-          const source = vmString(sourceH)
-          const projection = normalizeObservationProjection(JSON.parse(vmStringifyInput(projectionH)) as unknown)
-          const key = observationContextKey(source, projection)
-          const value = input.observationValues?.[key] ?? { status: 'pending', required: [], result: null }
-          this.#onObservationRead?.(key, value)
-          return vmView(value)
-        })
-        ctxMethod('effectId', (slotH, generationH) => {
-          if (input.effectIdentity === undefined) return vmView({ code: 'effect:command_required' })
-          const slot = slotH !== undefined && ctx.typeof(slotH) === 'string' ? exactString(slotH) : null
-          const generation = generationH !== undefined && ctx.typeof(generationH) === 'number' ? ctx.getNumber(generationH) : NaN
-          fuel.charge(hostBytesFuel(utf8(slot ?? '').length))
-          try { return vmView({ id: invocationEffectId(input.effectIdentity, slot, generation) }) }
-          catch { return vmView({ code: 'effect:identity_invalid' }) }
-        })
-        ctxMethod('topic', (nameH) => readTopicCached(vmString(nameH)).dup())
-        ctxMethod('query', (nameH, inputH) => {
-          const name = vmString(nameH)
-          return vmView(queryTopic(name, vmStringifyInput(inputH)))
-        })
-        // ctx.can(capability, actor = tx.author): the shared capability grammar (see std/admission.ts parseCapability).
-        ctxMethod('can', (capH, actorH) => {
-          const capability = vmString(capH)
-          const actor = actorH === undefined || ctx.typeof(actorH) === 'undefined'
-            ? (input.tx?.author ?? '')
-            : vmString(actorH)
-          const qInput: Record<string, JsonValue> = {
-            kind: 'can',
-            capability,
-            actor,
-            atMs: input.tx?.authorTimestampMs ?? 0,
-            ...(input.tx?.attestation !== undefined && actor === input.tx.author && HOST_PASS_SATISFIES.includes(capability) ? { attestation: input.tx.attestation } : {}),
-          }
-          try {
-            return queryTopic('$admission', JSON.stringify(qInput)) === true ? ctx.true : ctx.false
-          } catch (err) {
-            if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError) throw err
-            return ctx.false
-          }
-        })
-        ctxMethod('mount', (nameH) => {
-          const mountsH = readTopicCached('$mounts')
-          if (mountHelperH === null) {
-            // Rarely used: compiled only on first call, with the exact former semantics.
-            const res = ctx.evalCode(MOUNT_HELPER_SOURCE, '__chronolog_mount__.js')
-            if (res.error) return { error: res.error }
-            mountHelperH = own(res.value)
-          }
-          return ctx.callFunction(mountHelperH, ctx.undefined, mountsH, nameH ?? ctx.undefined)
-        })
-        ctxMethod('mountQuery', (nameH, topicH, inputH) => {
-          const name = vmString(nameH)
-          const topic = vmString(topicH)
-          return vmView(queryMount(name, topic, vmStringifyInput(inputH)))
-        })
-        ctxMethod('opOutcome', (opIdH) => {
-          const key = vmString(opIdH)
-          const outcome = opOutcome(key)
-          return outcome === null ? ctx.null : ctx.newString(outcome)
-        })
-        ctxMethod('topicLastOpId', (nameH) => {
-          const key = vmString(nameH)
-          const opId = topicLastOpId(key)
-          return opId === null ? ctx.null : ctx.newString(opId)
-        })
-        ctxMethod('authorLastOpId', (authorH) => {
-          const key = authorH === undefined || ctx.typeof(authorH) === 'undefined'
-            ? (input.tx?.author ?? '')
-            : vmString(authorH)
-          const opId = key.length > 0 ? authorLastOpId(key) : null
-          return opId === null ? ctx.null : ctx.newString(opId)
-        })
-        ctxMethod('authorLastOpTime', (authorH) => {
-          const key = authorH === undefined || ctx.typeof(authorH) === 'undefined'
-            ? (input.tx?.author ?? '')
-            : vmString(authorH)
-          const ts = key.length > 0 ? authorLastOpTime(key) : null
-          return ts === null ? ctx.null : ctx.newNumber(ts)
-        })
         // Lazy view fills read only this invocation's arguments: neither phase-1 dirt nor impurity.
         const callView = (idH: QuickJSHandle, keyH: QuickJSHandle | undefined): QuickJSHandle => {
           if (interruption !== null) throw interruption
@@ -2008,8 +2062,8 @@ export class QuickJsSandbox {
               members,
               viewNode,
               entry,
-              installed: Object.freeze([...installed]),
-              modules: Object.freeze([...modules]),
+              installed: Object.freeze(installed === null ? [] : [...installed]),
+              modules: Object.freeze(modules === null ? [] : [...modules]),
             }
             retainVmImage(slot.capture(imageKey!, shell, fuel.used - fuelBefore, runtime, ctx))
           }
@@ -2031,7 +2085,7 @@ export class QuickJsSandbox {
         // Phase 2.
         const configRes = vmView(input.config ?? null)
         if (configRes.error) { configRes.error.dispose(); return preludeFailure() }
-        const viewsRes = vmView(input.interpretationContext ?? {})
+        const viewsRes = vmView(input.interpretationContext ?? EMPTY_INTERPRETATION_CONTEXT)
         if (viewsRes.error) { viewsRes.error.dispose(); return preludeFailure() }
         const ctxMembers: QuickJSHandle[] = [...members, own(configRes.value), input.logId === null ? ctx.null : own(ctx.newString(input.logId)), own(viewsRes.value)]
         const ctxRes = ctx.callFunction(makeCtxH, ctx.undefined, ...ctxMembers)
@@ -2144,8 +2198,11 @@ export class QuickJsSandbox {
         if (err instanceof FuelExhaustedError && fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
         throw err
       } finally {
-        for (const db of openDbs.values()) { try { db.close() } catch { /* ignore */ } }
-        openDbs.clear()
+        const dbs = openDbs as Map<number, SqliteDbHandle> | null
+        if (dbs !== null) {
+          for (const db of dbs.values()) { try { db.close() } catch { /* ignore */ } }
+          dbs.clear()
+        }
         // An image slot's memory is overwritten by the next restore; nothing in it is freed.
         if (!stack.corrupted && slot === undefined) {
           for (let i = owned.length - 1; i >= 0; i--) { const h = owned[i]!; if (h.alive) h.dispose() }

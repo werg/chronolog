@@ -391,10 +391,13 @@ export function readExecutionPartitionSync(
   partition: CasPartition | 'any' = 'any',
 ): ExecutionPartitionDescriptor {
   const hash = parseCasRef(ref)
+  const cache = descriptorCaches.get(cas)
+  if (cache !== undefined) {
+    const hit = cache.get(hash)
+    if (hit !== undefined && cas.hasLoadedSync(hash, partition)) return hit
+  }
   const node = cas.getSync(hash, partition)
   if (node === null) throw new CasMissingNodeError(hash, partition)
-  const hit = descriptorCaches.get(cas)?.get(hash)
-  if (hit !== undefined) return hit
   const decoded = decodeDescriptor(node.bytes, node.links)
   rememberDescriptor(cas, hash, decoded)
   return decoded
@@ -466,9 +469,9 @@ export class LiveExecutionPartition {
     baseOps: string | null,
     baseHandles: string | null,
     root: string | null,
-    topicHeads: Readonly<Record<string, string>>,
-    authorHeads: Readonly<Record<string, ExecutionStamp>>,
-    epochCounts: Readonly<Record<string, number>>,
+    topicHeads: Readonly<Record<string, string>> | ReadonlyMap<string, string>,
+    authorHeads: Readonly<Record<string, ExecutionStamp>> | ReadonlyMap<string, ExecutionStamp>,
+    epochCounts: Readonly<Record<string, number>> | ReadonlyMap<string, number>,
   ) {
     this.#cas = cas
     this.#readPartition = readPartition
@@ -478,9 +481,12 @@ export class LiveExecutionPartition {
     this.#handlesRoot = baseHandles
     this.#cachedRootRef = root
     this.#stagedRoot = root
-    for (const [k, v] of Object.entries(topicHeads)) this.#topicHeads.set(k, v)
-    for (const [k, v] of Object.entries(authorHeads)) this.#authorHeads.set(k, v)
-    for (const [k, v] of Object.entries(epochCounts)) this.#epochCounts.set(k, v)
+    if (topicHeads instanceof Map) for (const [k, v] of topicHeads as ReadonlyMap<string, string>) this.#topicHeads.set(k, v)
+    else for (const [k, v] of Object.entries(topicHeads as Readonly<Record<string, string>>)) this.#topicHeads.set(k, v)
+    if (authorHeads instanceof Map) for (const [k, v] of authorHeads as ReadonlyMap<string, ExecutionStamp>) this.#authorHeads.set(k, v)
+    else for (const [k, v] of Object.entries(authorHeads as Readonly<Record<string, ExecutionStamp>>)) this.#authorHeads.set(k, v)
+    if (epochCounts instanceof Map) for (const [k, v] of epochCounts as ReadonlyMap<string, number>) this.#epochCounts.set(k, v)
+    else for (const [k, v] of Object.entries(epochCounts as Readonly<Record<string, number>>)) this.#epochCounts.set(k, v)
   }
 
   static empty(cas: ContentAddressedStore, partitionId: string): LiveExecutionPartition {
@@ -498,23 +504,34 @@ export class LiveExecutionPartition {
   }
 
   clone(): LiveExecutionPartition {
+    // When every live map change is already folded into `#opsRoot`/`#handlesRoot`, rebase the
+    // clone directly on those CAS roots with empty live maps (O(registers) instead of O(history)).
+    const cleanMaps = this.#dirtyOps.size === 0 && this.#dirtyHandles.size === 0 && !this.#stageStale
     const out = new LiveExecutionPartition(
-      this.#cas, this.#readPartition, this.#baseOps, this.#baseHandles, this.#cachedRootRef,
-      Object.fromEntries(this.#topicHeads), Object.fromEntries(this.#authorHeads), Object.fromEntries(this.#epochCounts),
+      this.#cas,
+      this.#readPartition,
+      cleanMaps ? this.#opsRoot : this.#baseOps,
+      cleanMaps ? this.#handlesRoot : this.#baseHandles,
+      this.#cachedRootRef,
+      this.#topicHeads,
+      this.#authorHeads,
+      this.#epochCounts,
     )
-    for (const [k, v] of this.#liveOps) out.#liveOps.set(k, v)
-    for (const [k, v] of this.#liveHandles) out.#liveHandles.set(k, v)
-    out.#dirtyOps = new Set(this.#dirtyOps)
-    out.#dirtyHandles = new Set(this.#dirtyHandles)
-    out.#opsRoot = this.#opsRoot
-    out.#handlesRoot = this.#handlesRoot
+    if (!cleanMaps) {
+      for (const [k, v] of this.#liveOps) out.#liveOps.set(k, v)
+      for (const [k, v] of this.#liveHandles) out.#liveHandles.set(k, v)
+      out.#dirtyOps = new Set(this.#dirtyOps)
+      out.#dirtyHandles = new Set(this.#dirtyHandles)
+      out.#opsRoot = this.#opsRoot
+      out.#handlesRoot = this.#handlesRoot
+    }
     out.#pending = new Map(this.#pending)
     out.#registersDirty = this.#registersDirty
     out.#stagedRoot = this.#stagedRoot
-    out.#touchedOps = new Set(this.#touchedOps)
-    out.#touchedHandles = new Set(this.#touchedHandles)
-    out.#touchedTopics = new Set(this.#touchedTopics)
-    out.#touchedAuthors = new Set(this.#touchedAuthors)
+    if (this.#touchedOps.size > 0) out.#touchedOps = new Set(this.#touchedOps)
+    if (this.#touchedHandles.size > 0) out.#touchedHandles = new Set(this.#touchedHandles)
+    if (this.#touchedTopics.size > 0) out.#touchedTopics = new Set(this.#touchedTopics)
+    if (this.#touchedAuthors.size > 0) out.#touchedAuthors = new Set(this.#touchedAuthors)
     // The clone's undo log starts empty: it cannot rewind below its own start.
     out.#stageStale = this.#stageStale
     return out
