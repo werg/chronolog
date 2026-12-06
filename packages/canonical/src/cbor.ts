@@ -1,5 +1,5 @@
 import { JSON_VALUE_LIMITS } from './json-limits.js'
-import { bytesToHex, compareBytes, concatBytes, decodeUtf8, equalBytes, hexToBytes, utf8 } from './bytes.js'
+import { bytesToHex, compareBytes, decodeUtf8, equalBytes, hexToBytes, utf8 } from './bytes.js'
 import { CanonicalError, canonicalInvariant } from './errors.js'
 import { perfCount } from './perf.js'
 
@@ -32,103 +32,200 @@ const MAX_UINT64 = (1n << 64n) - 1n
 const POSITIVE_BIGNUM_TAG = 2n
 const NEGATIVE_BIGNUM_TAG = 3n
 
-function concatByteList(parts: readonly Uint8Array[]): Uint8Array {
-  let total = 0
-  for (let i = 0; i < parts.length; i++) total += parts[i]!.length
-  const out = new Uint8Array(total)
-  let offset = 0
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i]!
-    out.set(part, offset)
-    offset += part.length
-  }
-  return out
-}
-
-/** `encodeHead(major, BigInt(n))` for a non-negative safe integer length or count. */
-function encodeLengthHead(major: number, n: number): Uint8Array {
-  if (n < 24) return Uint8Array.of((major << 5) | n)
-  if (n <= 0xff) return Uint8Array.of((major << 5) | 24, n)
-  if (n <= 0xffff) return Uint8Array.of((major << 5) | 25, n >>> 8, n & 0xff)
-  return encodeHead(major, BigInt(n))
-}
-
-/** One CBOR head + payload item (a text or byte string) without intermediate parts. */
-function encodeStringItem(major: number, bytes: Uint8Array): Uint8Array {
-  const n = bytes.length
-  if (n > 0xffff) return concatBytes(encodeHead(major, BigInt(n)), bytes)
-  const head = n < 24 ? 1 : n <= 0xff ? 2 : 3
-  const out = new Uint8Array(head + n)
-  if (head === 1) out[0] = (major << 5) | n
-  else if (head === 2) { out[0] = (major << 5) | 24; out[1] = n }
-  else { out[0] = (major << 5) | 25; out[1] = n >>> 8; out[2] = n & 0xff }
-  out.set(bytes, head)
-  return out
-}
-
-function encodeHead(major: number, value: bigint): Uint8Array {
-  canonicalInvariant(value >= 0n && value <= MAX_UINT64, 'INTEGER_OUT_OF_RANGE', 'CBOR integer is outside uint64 range')
-  if (value < 24n) return Uint8Array.of((major << 5) | Number(value))
-  if (value <= 0xffn) return Uint8Array.of((major << 5) | 24, Number(value))
-  if (value <= 0xffffn) return Uint8Array.of((major << 5) | 25, Number(value >> 8n), Number(value & 0xffn))
-  if (value <= 0xffff_ffffn) {
-    const bytes = new Uint8Array(5); bytes[0] = (major << 5) | 26
-    new DataView(bytes.buffer).setUint32(1, Number(value), false); return bytes
-  }
-  const bytes = new Uint8Array(9); bytes[0] = (major << 5) | 27
-  new DataView(bytes.buffer).setBigUint64(1, value, false); return bytes
-}
-
 function magnitudeBytes(value: bigint): Uint8Array {
   canonicalInvariant(value > MAX_UINT64, 'INTEGER_OUT_OF_RANGE', 'CBOR bignum must exceed uint64 range')
   const hex = value.toString(16)
   return hexToBytes(hex.length % 2 === 1 ? `0${hex}` : hex)
 }
 
-function encodeBigint(value: bigint): Uint8Array {
-  const negative = value < 0n
-  const magnitude = negative ? -1n - value : value
-  if (magnitude <= MAX_UINT64) return encodeHead(negative ? 1 : 0, magnitude)
-  const bytes = magnitudeBytes(magnitude)
-  return concatBytes(
-    encodeHead(6, negative ? NEGATIVE_BIGNUM_TAG : POSITIVE_BIGNUM_TAG),
-    encodeHead(2, BigInt(bytes.length)),
-    bytes,
-  )
-}
-
 function isMap(value: CborValue): value is ReadonlyMap<CborMapKey, CborValue> { return value instanceof Map }
+
+class CborWriter {
+  #buf: Uint8Array
+  #len = 0
+  #view: DataView | null = null
+
+  constructor(initialCapacity = 256) {
+    this.#buf = new Uint8Array(initialCapacity)
+  }
+
+  #grow(extra: number): void {
+    const needed = this.#len + extra
+    if (needed <= this.#buf.length) return
+    let cap = this.#buf.length
+    while (cap < needed) cap *= 2
+    const next = new Uint8Array(cap)
+    next.set(this.#buf.subarray(0, this.#len))
+    this.#buf = next
+    this.#view = null
+  }
+
+  #dataView(): DataView {
+    if (this.#view === null) this.#view = new DataView(this.#buf.buffer, this.#buf.byteOffset, this.#buf.byteLength)
+    return this.#view
+  }
+
+  writeByte(b: number): void {
+    this.#grow(1)
+    this.#buf[this.#len++] = b
+  }
+
+  writeBytes(bytes: Uint8Array): void {
+    const n = bytes.length
+    if (n === 0) return
+    this.#grow(n)
+    this.#buf.set(bytes, this.#len)
+    this.#len += n
+  }
+
+  writeLengthHead(major: number, n: number): void {
+    const prefix = major << 5
+    if (n < 24) {
+      this.#grow(1)
+      this.#buf[this.#len++] = prefix | n
+      return
+    }
+    if (n <= 0xff) {
+      this.#grow(2)
+      this.#buf[this.#len++] = prefix | 24
+      this.#buf[this.#len++] = n
+      return
+    }
+    if (n <= 0xffff) {
+      this.#grow(3)
+      this.#buf[this.#len++] = prefix | 25
+      this.#buf[this.#len++] = n >>> 8
+      this.#buf[this.#len++] = n & 0xff
+      return
+    }
+    this.writeHeadBig(major, BigInt(n))
+  }
+
+  writeHeadBig(major: number, value: bigint): void {
+    canonicalInvariant(value >= 0n && value <= MAX_UINT64, 'INTEGER_OUT_OF_RANGE', 'CBOR integer is outside uint64 range')
+    const prefix = major << 5
+    if (value < 24n) {
+      this.#grow(1)
+      this.#buf[this.#len++] = prefix | Number(value)
+      return
+    }
+    if (value <= 0xffn) {
+      this.#grow(2)
+      this.#buf[this.#len++] = prefix | 24
+      this.#buf[this.#len++] = Number(value)
+      return
+    }
+    if (value <= 0xffffn) {
+      const v = Number(value)
+      this.#grow(3)
+      this.#buf[this.#len++] = prefix | 25
+      this.#buf[this.#len++] = v >>> 8
+      this.#buf[this.#len++] = v & 0xff
+      return
+    }
+    if (value <= 0xffff_ffffn) {
+      this.#grow(5)
+      this.#buf[this.#len] = prefix | 26
+      this.#dataView().setUint32(this.#len + 1, Number(value), false)
+      this.#len += 5
+      return
+    }
+    this.#grow(9)
+    this.#buf[this.#len] = prefix | 27
+    this.#dataView().setBigUint64(this.#len + 1, value, false)
+    this.#len += 9
+  }
+
+  writeBigint(value: bigint): void {
+    const negative = value < 0n
+    const magnitude = negative ? -1n - value : value
+    if (magnitude <= MAX_UINT64) {
+      this.writeHeadBig(negative ? 1 : 0, magnitude)
+      return
+    }
+    const bytes = magnitudeBytes(magnitude)
+    this.writeHeadBig(6, negative ? NEGATIVE_BIGNUM_TAG : POSITIVE_BIGNUM_TAG)
+    this.writeLengthHead(2, bytes.length)
+    this.writeBytes(bytes)
+  }
+
+  writeValue(value: CborValue, depth: number): void {
+    canonicalInvariant(depth <= MAX_ENCODE_DEPTH, 'CBOR_LIMIT_EXCEEDED', 'CBOR encoding nesting exceeds limit')
+    if (value === null) { this.writeByte(0xf6); return }
+    if (value === false) { this.writeByte(0xf4); return }
+    if (value === true) { this.writeByte(0xf5); return }
+    if (typeof value === 'bigint') { this.writeBigint(value); return }
+    if (typeof value === 'string') {
+      // Fast ASCII path directly into writer buffer for short strings (avoids temporary Uint8Array).
+      const len = value.length
+      if (len <= 256) {
+        let ascii = true
+        for (let i = 0; i < len; i++) {
+          if (value.charCodeAt(i) >= 0x80) { ascii = false; break }
+        }
+        if (ascii) {
+          this.writeLengthHead(3, len)
+          this.#grow(len)
+          for (let i = 0; i < len; i++) this.#buf[this.#len++] = value.charCodeAt(i)
+          return
+        }
+      }
+      const bytes = utf8(value)
+      this.writeLengthHead(3, bytes.length)
+      this.writeBytes(bytes)
+      return
+    }
+    if (value instanceof Uint8Array) {
+      this.writeLengthHead(2, value.length)
+      this.writeBytes(value)
+      return
+    }
+    if (Array.isArray(value)) {
+      const arr = value as readonly CborValue[]
+      this.writeLengthHead(4, arr.length)
+      for (let i = 0; i < arr.length; i++) this.writeValue(arr[i]!, depth + 1)
+      return
+    }
+    if (isMap(value)) {
+      const size = value.size
+      this.writeLengthHead(5, size)
+      if (size === 0) return
+      if (size === 1) {
+        for (const [k, v] of value) {
+          this.writeValue(k, depth + 1)
+          this.writeValue(v, depth + 1)
+        }
+        return
+      }
+      const entries: { readonly key: Uint8Array; readonly value: CborValue }[] = []
+      for (const [key, item] of value) {
+        const kw = new CborWriter(64)
+        kw.writeValue(key, depth + 1)
+        entries.push({ key: kw.finish(), value: item })
+      }
+      entries.sort((a, b) => a.key.length === b.key.length ? compareBytes(a.key, b.key) : a.key.length - b.key.length)
+      for (let index = 1; index < entries.length; index += 1) {
+        canonicalInvariant(!equalBytes(entries[index - 1]!.key, entries[index]!.key), 'CBOR_NON_CANONICAL', 'Duplicate canonical CBOR map key')
+      }
+      for (let i = 0; i < entries.length; i++) {
+        this.writeBytes(entries[i]!.key)
+        this.writeValue(entries[i]!.value, depth + 1)
+      }
+      return
+    }
+    throw new CanonicalError('SCHEMA_INVALID', 'Value is not supported by the deterministic CBOR profile')
+  }
+
+  finish(): Uint8Array {
+    return this.#buf.slice(0, this.#len)
+  }
+}
 
 export function encodeCanonicalCbor(value: CborValue): Uint8Array {
   perfCount('cbor.encode')
-  return encodeValue(value, 0)
-}
-
-function encodeValue(value: CborValue, depth: number): Uint8Array {
-  canonicalInvariant(depth <= MAX_ENCODE_DEPTH, 'CBOR_LIMIT_EXCEEDED', 'CBOR encoding nesting exceeds limit')
-  if (value === null) return Uint8Array.of(0xf6)
-  if (value === false) return Uint8Array.of(0xf4)
-  if (value === true) return Uint8Array.of(0xf5)
-  if (typeof value === 'bigint') return encodeBigint(value)
-  if (typeof value === 'string') return encodeStringItem(3, utf8(value))
-  if (value instanceof Uint8Array) return encodeStringItem(2, value)
-  if (Array.isArray(value)) {
-    const arr = value as readonly CborValue[]
-    const parts: Uint8Array[] = [encodeLengthHead(4, arr.length)]
-    for (let i = 0; i < arr.length; i++) parts.push(encodeValue(arr[i]!, depth + 1))
-    return concatByteList(parts)
-  }
-  if (isMap(value)) {
-    const entries = [...value].map(([key, item]) => ({ key: encodeValue(key, depth + 1), value: encodeValue(item, depth + 1) }))
-      .sort((a, b) => a.key.length === b.key.length ? compareBytes(a.key, b.key) : a.key.length - b.key.length)
-    for (let index = 1; index < entries.length; index += 1) canonicalInvariant(!equalBytes(entries[index - 1]!.key, entries[index]!.key), 'CBOR_NON_CANONICAL', 'Duplicate canonical CBOR map key')
-    const parts: Uint8Array[] = [encodeLengthHead(5, entries.length)]
-    for (let i = 0; i < entries.length; i++) {
-      parts.push(entries[i]!.key, entries[i]!.value)
-    }
-    return concatByteList(parts)
-  }
-  throw new CanonicalError('SCHEMA_INVALID', 'Value is not supported by the deterministic CBOR profile')
+  const writer = new CborWriter(256)
+  writer.writeValue(value, 0)
+  return writer.finish()
 }
 
 class Decoder {

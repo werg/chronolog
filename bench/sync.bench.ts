@@ -27,12 +27,12 @@ const KV_REDUCER = `
 export default {
   reduce(state, tx) {
     const next = Object.assign({}, state || {});
-    const p = tx.payload || {};
+    const p = (tx.payload && tx.payload.arguments) || tx.payload || {};
     next[p.key] = p.value;
     return { ok: true, state: next };
   },
   query(state, input) { return input && input.key ? (state || {})[input.key] ?? null : Object.keys(state || {}).length; },
-  describe() { return { commands: [{ name: 'set', description: 'set', input: { type: 'object' } }], queries: [{ name: 'get', description: 'get', input: { type: 'object' } }] }; },
+  describe() { return { commands: [{ name: 'set', description: 'set', input: { type: 'object', properties: { key: { type: 'string' }, value: { type: 'number' } }, required: ['key', 'value'] } }], queries: [{ name: 'get', description: 'get', input: { type: 'object', properties: { key: { type: 'string' } } } }] }; },
 };
 `
 
@@ -42,7 +42,7 @@ export default {
   reduce(state, tx) {
     const db = openDb(state);
     db.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)', [], { mode: 'admin' });
-    const p = tx.payload || {};
+    const p = (tx.payload && tx.payload.arguments) || tx.payload || {};
     db.exec('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v', [p.key, String(p.value)], { mode: 'admin' });
     return { ok: true, state: db.commit() };
   },
@@ -51,7 +51,7 @@ export default {
     if (db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='kv'").rows.length === 0) return null;
     return db.query('SELECT count(*) FROM kv').rows[0][0];
   },
-  describe() { return { commands: [{ name: 'set', description: 'set', input: { type: 'object' } }], queries: [{ name: 'get', description: 'get', input: { type: 'object' } }] }; },
+  describe() { return { commands: [{ name: 'set', description: 'set', input: { type: 'object', properties: { key: { type: 'string' }, value: { type: 'number' } }, required: ['key', 'value'] } }], queries: [{ name: 'get', description: 'get', input: { type: 'object', properties: { key: { type: 'string' } } } }] }; },
 };
 `
 

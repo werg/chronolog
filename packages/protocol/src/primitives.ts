@@ -3,7 +3,7 @@ import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
 
 import { concatBytes, utf8 } from './bytes.js'
 import { ProtocolError, protocolInvariant } from './errors.js'
-import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, SIGNING_PUBLIC_KEY_HEX as PUBLIC_KEY_HEX, SIGNATURE_HEX } from './standard-constants.js'
+import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES } from './standard-constants.js'
 export { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES } from './standard-constants.js'
 
 /** Chronolog has one signature scheme; there is no algorithm negotiation or classical fallback. */
@@ -12,11 +12,29 @@ export const SIGNING_ALGORITHM = 'ML-DSA-65' as const
 export const SIGNING_CONTEXT = 'chronolog/ML-DSA-65/v1'
 const signingContext = utf8(SIGNING_CONTEXT)
 
+const PUBLIC_KEY_HEX_LEN = MLDSA65_PUBLIC_KEY_BYTES * 2
+const SIGNATURE_HEX_LEN = MLDSA65_SIGNATURE_BYTES * 2
+const validPublicKeyHexCache = new Set<string>()
+
+function isLowerHexExact(value: string, expectedLength: number): boolean {
+  if (value.length !== expectedLength) return false
+  for (let i = 0; i < expectedLength; i++) {
+    const c = value.charCodeAt(i)
+    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false
+  }
+  return true
+}
+
 export function isSigningPublicKeyHex(value: unknown): value is string {
-  return typeof value === 'string' && PUBLIC_KEY_HEX.test(value)
+  if (typeof value !== 'string' || value.length !== PUBLIC_KEY_HEX_LEN) return false
+  if (validPublicKeyHexCache.has(value)) return true
+  if (!isLowerHexExact(value, PUBLIC_KEY_HEX_LEN)) return false
+  if (validPublicKeyHexCache.size >= 2048) validPublicKeyHexCache.clear()
+  validPublicKeyHexCache.add(value)
+  return true
 }
 export function isSignatureHex(value: unknown): value is string {
-  return typeof value === 'string' && SIGNATURE_HEX.test(value)
+  return typeof value === 'string' && isLowerHexExact(value, SIGNATURE_HEX_LEN)
 }
 
 export const DOMAINS = {

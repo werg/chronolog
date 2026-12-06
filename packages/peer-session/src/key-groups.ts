@@ -320,7 +320,7 @@ export class KeyGroups {
   // ---- registry reads ----
 
   keysStateFrom(kernel: TopicKernel): KeysTopicState {
-    const raw = kernel.topic('$keys') as KeysTopicState | null
+    const raw = kernel.topicReadonly('$keys') as KeysTopicState | null
     if (raw === null || typeof raw !== 'object' || raw.groups === null || typeof raw.groups !== 'object') return { groups: {} }
     return raw
   }
@@ -356,7 +356,7 @@ export class KeyGroups {
   /** A key group's on-log state: `$keys.groups[group]`, or `<registry>.groups[group]` for private groups. */
   keyGroupState(group: string, registry: string = KEYS_REGISTRY, kernel?: TopicKernel): KeyGroupState | undefined {
     if (registry === KEYS_REGISTRY) return this.keysStateFrom(kernel ?? this.#o.controlView()).groups[group]
-    const raw = (kernel ?? this.#o.kernel()).topic(registry) as { readonly groups?: Record<string, KeyGroupState> } | null
+    const raw = (kernel ?? this.#o.kernel()).topicReadonly(registry) as { readonly groups?: Record<string, KeyGroupState> } | null
     const g = raw !== null && typeof raw === 'object' ? raw.groups?.[group] : undefined
     return g !== null && typeof g === 'object' ? g : undefined
   }
@@ -471,7 +471,7 @@ export class KeyGroups {
   groupBindings(kernel: TopicKernel = this.#o.kernel()): ReadonlyMap<string, string> {
     const reducersHash = kernel.topicHash('$reducers') ?? ''
     if (this.#groupBindingsMemo?.reducersHash === reducersHash) return this.#groupBindingsMemo.bindings
-    const reducers = kernel.topic('$reducers') as { readonly topics?: Record<string, { readonly group?: unknown }> } | null
+    const reducers = kernel.topicReadonly('$reducers') as { readonly topics?: Record<string, { readonly group?: unknown }> } | null
     const bindings = new Map<string, string>()
     for (const [name, b] of Object.entries(reducers?.topics ?? {})) {
       if (typeof b?.group === 'string') bindings.set(name, b.group)
@@ -505,7 +505,7 @@ export class KeyGroups {
   #privateRegistries(kernel: TopicKernel): readonly string[] {
     const reducersHash = kernel.topicHash('$reducers') ?? ''
     if (this.#privateRegistriesMemo?.reducersHash === reducersHash) return this.#privateRegistriesMemo.topics
-    const reducers = kernel.topic('$reducers') as { readonly topics?: Record<string, { readonly module?: string; readonly export?: string }> } | null
+    const reducers = kernel.topicReadonly('$reducers') as { readonly topics?: Record<string, { readonly module?: string; readonly export?: string }> } | null
     const topics: string[] = []
     for (const [topicName, binding] of Object.entries(reducers?.topics ?? {})) {
       if (isControlTopic(topicName)) continue
@@ -864,7 +864,7 @@ export class KeyGroups {
       const hash = kernel.topicHash(registry) ?? ''
       if (this.#scannedKeyTopics.get(registry) === hash) continue
       this.#scannedKeyTopics.set(registry, hash)
-      const raw = kernel.topic(registry) as { readonly groups?: Record<string, KeyGroupState> } | null
+      const raw = kernel.topicReadonly(registry) as { readonly groups?: Record<string, KeyGroupState> } | null
       for (const [group, state] of Object.entries(raw?.groups ?? {})) {
         if (state !== null && typeof state === 'object' && await this.#openGroupEpochs(group, registry, state)) unlockedAny = true
       }
@@ -920,7 +920,7 @@ export class KeyGroups {
 
   /** Persist potential exposure before publishing any box/tree that can release this key. */
   async #recordExposures(group: string, key: Uint8Array, members: Iterable<GroupMemberKeys>, force = false, linkedParent?:KeyGroupEpoch): Promise<void> {
-    const admission = this.#o.kernel().topic('$admission') as {admission?:{observationSources?:unknown};members?:Record<string,{observation?:unknown}>} | null
+    const admission = this.#o.kernel().topicReadonly('$admission') as {admission?:{observationSources?:unknown};members?:Record<string,{observation?:unknown}>} | null
     if (!force && !this.#trackExposures && admission?.admission?.observationSources === undefined &&
         !Object.values(admission?.members ?? {}).some(member => member.observation !== undefined) &&
         !this.#o.facts.evidenceList().some(evidence => evidence.kind === 'key-exposure')) return
@@ -1847,7 +1847,7 @@ export class KeyGroups {
   /** A group's member policy, when this replica holds the group (null otherwise). */
   memberPolicy(group: string): MemberPolicy | null {
     if (group === DEFAULT_KEY_GROUP) return null
-    return memberPolicyOf(this.#o.kernel().topic(memberPolicyTopic(group)))
+    return memberPolicyOf(this.#o.kernel().topicReadonly(memberPolicyTopic(group)))
   }
 
   /** Non-default envelope groups this replica holds the current key of and whose policy it reads. */
@@ -1870,7 +1870,7 @@ export class KeyGroups {
    */
   async reanchorGroupMetadata(group: string, rotationId: string): Promise<void> {
     if (!this.#o.privateLog || this.#o.blindHostMode || !this.#o.isAdministrator(this.#self)) return
-    const raw = this.#o.kernel().topic(controlFamilyTopic('reducers', group))
+    const raw = this.#o.kernel().topicReadonly(controlFamilyTopic('reducers', group))
     if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
       const rec = raw as { readonly imports?: Record<string, JsonValue>; readonly topics?: Record<string, JsonValue> }
       const imports = rec.imports && typeof rec.imports === 'object' ? rec.imports : {}
@@ -2093,7 +2093,7 @@ export class KeyGroups {
     list: (options: { readonly registry?: string } = {}): string[] => {
       const registry = options.registry ?? KEYS_REGISTRY
       if (registry === KEYS_REGISTRY) return Object.keys(this.keysState().groups).sort()
-      const raw = this.#o.kernel().topic(registry) as { readonly groups?: Record<string, unknown> } | null
+      const raw = this.#o.kernel().topicReadonly(registry) as { readonly groups?: Record<string, unknown> } | null
       return Object.keys(raw?.groups ?? {}).sort()
     },
 

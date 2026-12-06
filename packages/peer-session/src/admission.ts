@@ -72,7 +72,7 @@ const EMPTY_DECISION: AdmissionDecision = {
 
 /** Normalized `$admission.schedule` of a kernel (an implicit open policy when none is set). */
 export function admissionSchedule(kernel: TopicKernel): readonly AdmissionScheduleEntry[] {
-  const raw = kernel.topic('$admission') as { readonly schedule?: unknown } | null
+  const raw = kernel.topicReadonly('$admission') as { readonly schedule?: unknown } | null
   if (raw !== null && typeof raw === 'object' && Array.isArray(raw.schedule) && raw.schedule.length > 0) {
     return raw.schedule.filter(
       (entry): entry is AdmissionScheduleEntry =>
@@ -222,7 +222,7 @@ export class AdmissionRosterView {
 
 /** `$seals` (locked reducers and frozen/append-only JSON paths) of a kernel. */
 export function readSeals(kernel: TopicKernel): SealsTopicState {
-  const raw = kernel.topic('$seals') as Partial<SealsTopicState> | null
+  const raw = kernel.topicReadonly('$seals') as Partial<SealsTopicState> | null
   const reducers: Record<string, true> = {}
   const paths: Record<string, Record<string, 'frozen' | 'append-only'>> = {}
   if (raw !== null && typeof raw === 'object') {
@@ -243,7 +243,7 @@ export function readSeals(kernel: TopicKernel): SealsTopicState {
 
 /** Private path seals of one key group (`chronolog.seals.<group>`); `{}` when none. */
 export function readPrivateSeals(kernel: TopicKernel, group: string): Readonly<Record<string, Readonly<Record<string, 'frozen' | 'append-only'>>>> {
-  const raw = kernel.topic(controlFamilyTopic('seals', group)) as { readonly paths?: Record<string, Record<string, string>> } | null
+  const raw = kernel.topicReadonly(controlFamilyTopic('seals', group)) as { readonly paths?: Record<string, Record<string, string>> } | null
   const out: Record<string, Record<string, 'frozen' | 'append-only'>> = {}
   for (const [t, rules] of Object.entries(raw?.paths ?? {})) {
     const clean: Record<string, 'frozen' | 'append-only'> = {}
@@ -267,7 +267,7 @@ export async function submitSeals(deps: {
   readonly paths?: readonly { readonly topic: string; readonly path: string; readonly mode?: 'frozen' | 'append-only'; readonly allowMutableReducer?: boolean }[]
 } & OpOptions): Promise<ApplicationOperation> {
   const at = options.authorTimestampMs === undefined ? {} : { authorTimestampMs: options.authorTimestampMs }
-  const publicBoundTopics = (deps.kernel.topic('$reducers') as { readonly topics?: Record<string, unknown> } | null)?.topics ?? {}
+  const publicBoundTopics = (deps.kernel.topicReadonly('$reducers') as { readonly topics?: Record<string, unknown> } | null)?.topics ?? {}
   const publicPaths = (options.paths ?? []).filter(p => !deps.privateLog || isControlTopic(p.topic))
   const privatePaths = (options.paths ?? []).filter(p => deps.privateLog && !isControlTopic(p.topic))
   const allReducers = [...new Set([...(options.reducers ?? []), ...privatePaths.filter(p => p.allowMutableReducer !== true).map(p => p.topic)])]
@@ -382,7 +382,7 @@ export class SessionAdmission {
   #frozenInitialMap: ReadonlyMap<string, ConsensusContract> | null = null
   #initialConsensusMap(): ReadonlyMap<string, ConsensusContract> {
     const kernel = this.#o.controlKernel?.() ?? this.#o.kernel()
-    const liveAdmission = kernel.topic('$admission')
+    const liveAdmission = kernel.topicReadonly('$admission')
     const keyObj = liveAdmission ?? kernel.genesis.initialTopics.$admission
     if (keyObj !== undefined && keyObj === this.#frozenInitialMapSource && this.#frozenInitialMap !== null) {
       return this.#frozenInitialMap

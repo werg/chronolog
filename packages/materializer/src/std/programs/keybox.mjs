@@ -13,7 +13,11 @@ export const HEX32 = /^[0-9a-f]{64}$/;
 export const HEX_PUBLIC_KEY = /^[0-9a-f]{3904}$/;
 const HEX_WRAP_KEY = /^[0-9a-f]{2368}$/;
 export const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
-const HEX_DATA = /^(?:[0-9a-f]{2})+$/;
+const LOWER_HEX = /^[0-9a-f]+$/;
+const ANY_HEX = /^[0-9a-fA-F]*$/;
+function isHexData(s) {
+  return typeof s === 'string' && s.length >= 2 && (s.length & 1) === 0 && LOWER_HEX.test(s);
+}
 
 export const SUITE_MLKEM = 'hpke-mlkem768-aes256gcm';
 export const TREE_SUITE_MLKEM = 'hpke-tree-mlkem768-aes256gcm';
@@ -48,10 +52,10 @@ export function validateBox(box, minSuite) {
   if (!box || typeof box !== 'object' || Array.isArray(box)) return { ok: false, code: 'box_invalid' };
   const suite = box.suite;
   if (!FLAT_SUITES.includes(suite)) return { ok: false, code: 'box_suite_invalid' };
-  if (typeof box.encapsulatedKey !== 'string' || box.encapsulatedKey.length !== ENC_HEX_LENGTH[suite] || !HEX_DATA.test(box.encapsulatedKey)) {
+  if (typeof box.encapsulatedKey !== 'string' || box.encapsulatedKey.length !== ENC_HEX_LENGTH[suite] || !isHexData(box.encapsulatedKey)) {
     return { ok: false, code: 'box_invalid' };
   }
-  if (typeof box.ciphertext !== 'string' || box.ciphertext.length < 32 || box.ciphertext.length > 8192 || !HEX_DATA.test(box.ciphertext)) {
+  if (typeof box.ciphertext !== 'string' || box.ciphertext.length < 32 || box.ciphertext.length > 8192 || !isHexData(box.ciphertext)) {
     return { ok: false, code: 'box_invalid' };
   }
   if (!suiteAtLeast(suite, minSuite)) return { ok: false, code: 'suite_below_minimum' };
@@ -87,15 +91,23 @@ export function validateBoxesMap(raw, options) {
 
 /** Decode hex-encoded ASCII bytes (as returned by `chronolog:cas` get) and parse them as JSON, or null. */
 export function parseHexJson(bytesHex) {
-  if (typeof bytesHex !== 'string' || bytesHex.length % 2 !== 0) return null;
+  if (typeof bytesHex !== 'string' || (bytesHex.length & 1) !== 0 || !ANY_HEX.test(bytesHex)) return null;
   let text = '';
   const CHUNK = 8192;
   for (let i = 0; i < bytesHex.length; i += CHUNK) {
     const end = Math.min(bytesHex.length, i + CHUNK);
     const codes = [];
-    for (let j = i; j < end; j += 2) {
+    let j = i;
+    const end4 = end - 7;
+    for (; j < end4; j += 8) {
+      const v = parseInt(bytesHex.substr(j, 8), 16);
+      const b0 = v >>> 24, b1 = (v >>> 16) & 255, b2 = (v >>> 8) & 255, b3 = v & 255;
+      if (b0 < 0x20 || b0 >= 0x7f || b1 < 0x20 || b1 >= 0x7f || b2 < 0x20 || b2 >= 0x7f || b3 < 0x20 || b3 >= 0x7f) return null;
+      codes.push(b0, b1, b2, b3);
+    }
+    for (; j < end; j += 2) {
       const c = parseInt(bytesHex.substr(j, 2), 16);
-      if (!(c >= 0x20 && c < 0x7f)) return null;
+      if (c < 0x20 || c >= 0x7f) return null;
       codes.push(c);
     }
     text += String.fromCharCode.apply(null, codes);

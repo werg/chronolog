@@ -43,7 +43,12 @@ const DOMAIN_PREFIXES: Readonly<Record<HashDomainKey, Uint8Array>> = Object.free
   ) as Record<HashDomainKey, Uint8Array>,
 )
 
-function bufferSource(value: Uint8Array): ArrayBuffer { return value.slice().buffer }
+function bufferSource(value: Uint8Array): ArrayBuffer {
+  if (value.byteOffset === 0 && value.byteLength === value.buffer.byteLength && value.buffer instanceof ArrayBuffer) {
+    return value.buffer
+  }
+  return new Uint8Array(value).buffer
+}
 
 export function domainSeparatedBytes(domain: HashDomainKey, payload: Uint8Array): Uint8Array {
   return concatBytes(DOMAIN_PREFIXES[domain], payload)

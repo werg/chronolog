@@ -34,7 +34,7 @@ export default {
   reduce(state, tx) {
     const db = openDb(state);
     db.exec('CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, subject TEXT NOT NULL, body TEXT NOT NULL)', [], { mode: 'admin' });
-    const p = tx.payload || {};
+    const p = (tx.payload && tx.payload.arguments) || tx.payload || {};
     db.exec('INSERT INTO notes (id, subject, body) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body', [p.id, p.subject, p.body], { mode: 'admin' });
     return { ok: true, state: db.commit() };
   },
@@ -42,6 +42,12 @@ export default {
     const db = openDb(state);
     if (db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='notes'").rows.length === 0) return 0;
     return db.query('SELECT count(*) FROM notes').rows[0][0];
+  },
+  describe() {
+    return {
+      commands: [{ name: 'set', description: 'set', input: { type: 'object', properties: { id: { type: 'string' }, subject: { type: 'string' }, body: { type: 'string' } }, required: ['id', 'subject', 'body'] } }],
+      queries: [{ name: 'count', description: 'count', input: { type: 'object', properties: {} } }],
+    };
   },
 };
 `

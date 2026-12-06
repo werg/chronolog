@@ -39,7 +39,7 @@ export default {
   reduce(state, tx) {
     const db = openDb(state);
     db.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)', [], { mode: 'admin' });
-    const p = tx.payload || {};
+    const p = (tx.payload && tx.payload.arguments) || tx.payload || {};
     db.exec('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v', [p.key, String(p.value)], { mode: 'admin' });
     return { ok: true, state: db.commit() };
   },
@@ -47,6 +47,12 @@ export default {
     const db = openDb(state);
     if (db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='kv'").rows.length === 0) return null;
     return db.query('SELECT count(*) FROM kv').rows[0][0];
+  },
+  describe() {
+    return {
+      commands: [{ name: 'set', description: 'set', input: { type: 'object', properties: { key: { type: 'string' }, value: { type: 'number' } }, required: ['key', 'value'] } }],
+      queries: [{ name: 'count', description: 'count', input: { type: 'object', properties: {} } }],
+    };
   },
 };
 `
@@ -189,7 +195,7 @@ function counted(store: BytesStore, meter: { values: number; bytes: number }): B
   const s = store as unknown as Record<string, unknown>
   const out: Record<string, unknown> = {}
   const count = (v: Uint8Array | null | undefined): void => { if (v) { meter.values++; meter.bytes += v.byteLength } }
-  for (const name of ['get', 'put', 'compareAndSwap', 'delete', 'deleteMany', 'putMany', 'getMany', 'entries', 'iterateEntries', 'iteratePrefix', 'keys', 'latestChangeSeq', 'readChangesSince', 'putStreamIfEmpty', 'putAllIfEmpty']) {
+  for (const name of ['get', 'put', 'compareAndSwap', 'conditionalBatch', 'delete', 'deleteMany', 'putMany', 'getMany', 'entries', 'iterateEntries', 'iteratePrefix', 'keys', 'latestChangeSeq', 'readChangesSince', 'putStreamIfEmpty', 'putAllIfEmpty']) {
     const fn = s[name]
     if (typeof fn !== 'function') continue
     const bound = (fn as (...a: unknown[]) => unknown).bind(store)

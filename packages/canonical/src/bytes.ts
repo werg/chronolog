@@ -61,7 +61,7 @@ export function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
 }
 
 const hexPairs = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(2, '0'))
-const hexNibbles = new Uint8Array(128)
+const hexNibbles = new Uint8Array(128).fill(0xff)
 for (let digit = 0; digit < 10; digit++) hexNibbles[48 + digit] = digit
 for (let digit = 10; digit < 16; digit++) {
   hexNibbles[55 + digit] = digit
@@ -69,16 +69,22 @@ for (let digit = 10; digit < 16; digit++) {
 }
 export function bytesToHex(value: Uint8Array): string {
   let result = ''
-  for (const byte of value) result += hexPairs[byte]!
+  for (let i = 0; i < value.length; i++) result += hexPairs[value[i]!]!
   return result
 }
 
 export function hexToBytes(value: string): Uint8Array {
-  if (!/^(?:[0-9a-fA-F]{2})*$/u.test(value)) throw new CanonicalError('SCHEMA_INVALID', 'Hex text is malformed')
-  const bytes = new Uint8Array(value.length / 2)
-  for (let index = 0; index < bytes.length; index++) {
-    const offset = index * 2
-    bytes[index] = (hexNibbles[value.charCodeAt(offset)]! << 4) | hexNibbles[value.charCodeAt(offset + 1)]!
+  const len = value.length
+  if ((len & 1) !== 0) throw new CanonicalError('SCHEMA_INVALID', 'Hex text is malformed')
+  const bytes = new Uint8Array(len >> 1)
+  for (let i = 0, j = 0; i < len; i += 2, j++) {
+    const c1 = value.charCodeAt(i)
+    const c2 = value.charCodeAt(i + 1)
+    if ((c1 | c2) >= 128) throw new CanonicalError('SCHEMA_INVALID', 'Hex text is malformed')
+    const hi = hexNibbles[c1]!
+    const lo = hexNibbles[c2]!
+    if ((hi | lo) >= 16) throw new CanonicalError('SCHEMA_INVALID', 'Hex text is malformed')
+    bytes[j] = (hi << 4) | lo
   }
   return bytes
 }

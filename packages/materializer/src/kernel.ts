@@ -1432,6 +1432,14 @@ export class TopicKernel {
     return Object.hasOwn(this.#topics, name) ? structuredClone(this.#topics[name]!) : null
   }
 
+  /**
+   * Read-only reference to a committed topic's immutable state without deep-cloning.
+   * Callers MUST NOT mutate the returned value (for internal control/session readers).
+   */
+  topicReadonly(name: string): JsonValue | null {
+    return Object.hasOwn(this.#topics, name) ? this.#topics[name]! : null
+  }
+
   /** Names of the committed topics (no state copied). */
   topicNames(): string[] {
     return Object.keys(this.#topics)
