@@ -727,15 +727,10 @@ export class BlindHostControl {
     })
     this.#control = pass.control
     this.#admission = pass.admission
-    // A folded op's receipt may live only in CAS (not in the retained outcomes).
-    const outcomes = await hydrateCasRead(this.#cas, () => {
-      const found = new Map<string, KernelOperationOutcome>()
-      for (const id of reported) {
-        const o = pass.control.outcomeOf(id)
-        if (o !== undefined) found.set(id, o)
-      }
-      return found
-    })
+    // This pass's outcomes only: an older receipt can name CAS nodes the host never held.
+    const outcomes = new Map<string, KernelOperationOutcome>()
+    const wanted = new Set(reported)
+    for (const o of pass.result.outcomes) if (wanted.has(o.opId)) outcomes.set(o.opId, o)
     const revision = pass.control.revision('local')
     return {
       fingerprint: revision.digest,
