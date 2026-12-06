@@ -1,5 +1,5 @@
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import type { InterpretationMode, JsonValue, LogGenesis } from '@chronolog/protocol'
+import { compareOperationOrder, type InterpretationMode, type JsonValue, type LogGenesis } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { MissingDependencyError } from './quickjs-sandbox.js'
 import type { VerifiedObservationContext } from './observation-context.js'
@@ -22,7 +22,14 @@ import {
   type OrderKeyTuple,
 } from './interpretation-program.js'
 import type { ReducerSandbox } from './reducer-host.js'
-import type { KernelOperationInput, KernelSettlementBatch } from './kernel.js'
+import { operationOrderOf, type KernelOperationInput, type KernelSettlementBatch } from './kernel.js'
+
+/** Boundary key stored for a folded prefix or fold checkpoint. */
+export interface FoldBoundaryKey {
+  readonly authorTimestampMs: bigint
+  readonly author: Uint8Array
+  readonly opId: Uint8Array
+}
 
 const STD_INTERPRETATION_BYTES = utf8(standardProgramSource('chronolog/interpretation'))
 
@@ -92,6 +99,15 @@ export interface InterpreterStrategy {
   resetIndex(): void
   /** Clear all strategy state when the kernel resets its logs. */
   reset(): void
+  /**
+   * Compare a live op `entry` against a folded boundary `boundary` in this strategy's canonical
+   * order. Returns `> 0` ONLY when `entry` is guaranteed to sort strictly after `boundary`
+   * (skipping an unfold/rewind); returns `<= 0` when `entry` sorts at/before `boundary` or when
+   * strict ordering cannot be proved without unfolding.
+   */
+  compareBoundary(entry: KernelOperationInput, boundary: FoldBoundaryKey): number
+  /** Populate any per-fact ordering keys needed for unfolded ops before re-ordering them. */
+  prepareKeys?(inputs: readonly KernelOperationInput[]): Promise<void>
   /** Project the executing interpretation context for an invocation in `partition` (`'public'` or group id). */
   contextFor(context: JsonValue, partition: string): JsonValue
   /** Project the public interpretation context for nested public control queries (undefined when unpartitioned). */
@@ -136,6 +152,10 @@ export class ChronologicalStrategy implements InterpreterStrategy {
   dropPrefix(k: number): void { this.#index.dropPrefix(k) }
   resetIndex(): void { this.#index.reset() }
   reset(): void { this.#index.reset() }
+  compareBoundary(entry: KernelOperationInput, boundary: FoldBoundaryKey): number {
+    const o = operationOrderOf(entry)
+    return compareOperationOrder({ authorTimestampMs: o.authorTimestampMs, author: o.author, opId: entry.opId }, boundary)
+  }
   contextFor(context: JsonValue, _partition: string): JsonValue { return context }
   publicContextFor(_context: JsonValue): JsonValue | undefined { return undefined }
 }
@@ -175,9 +195,9 @@ export class OrderKeyStrategy implements InterpreterStrategy {
 
   prepare(): Promise<void> { return Promise.resolve() }
 
-  async plan(pass: InterpreterPassInput): Promise<InterpreterPlanResult> {
+  async prepareKeys(inputs: readonly KernelOperationInput[]): Promise<void> {
     const h = this.#host
-    for (const input of pass.inputs) {
+    for (const input of inputs) {
       if (h.blindHostMode && h.genesis.privateLog && h.visibilityOf(input) !== 'public') continue
       const id = h.opIdHexOf(input)
       if (!this.#keys.has(id)) {
@@ -201,8 +221,12 @@ export class OrderKeyStrategy implements InterpreterStrategy {
         }
       }
     }
+  }
+
+  async plan(pass: InterpreterPassInput): Promise<InterpreterPlanResult> {
+    await this.prepareKeys(pass.inputs)
     return {
-      context: h.environment.views ?? {},
+      context: this.#host.environment.views ?? {},
       requirements: [],
     }
   }
@@ -216,6 +240,19 @@ export class OrderKeyStrategy implements InterpreterStrategy {
   dropPrefix(k: number): void { this.#index.dropPrefix(k) }
   resetIndex(): void { this.#index.reset() }
   reset(): void { this.#index.reset() }
+
+  compareBoundary(entry: KernelOperationInput, boundary: FoldBoundaryKey): number {
+    const entryKey = this.#keys.get(this.#host.opIdHexOf(entry))
+    const boundaryKey = this.#keys.get(bytesToHex(boundary.opId))
+    if (entryKey !== undefined && entryKey !== null && boundaryKey !== undefined && boundaryKey !== null) {
+      return compareOrderKey(entryKey, boundaryKey)
+    }
+    // Without the folded boundary's custom key in memory (e.g. an adopted/deserialized frontier),
+    // `primary: 'authorTimestampMs'` can still prove strictly-after when ts > boundary.ts; any
+    // other case conservatively triggers unfold/rewind so replicas never silently diverge.
+    if (this.stability === 'prefix' && operationOrderOf(entry).authorTimestampMs > boundary.authorTimestampMs) return 1
+    return 0
+  }
   contextFor(context: JsonValue, _partition: string): JsonValue { return context }
   publicContextFor(_context: JsonValue): JsonValue | undefined { return undefined }
 }
@@ -237,7 +274,10 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
   readonly #usesStdModule: boolean
   readonly #standardFast: boolean
   readonly #settledBatches = new Map<string, { readonly partition: string; readonly height: number; readonly ids: readonly string[] }>()
+  #orderedBatchesCache: readonly { readonly partition: string; readonly height: number; readonly ids: readonly string[] }[] | null = null
   readonly #settledSet = new Set<string>()
+  /** Settled facts omitted by a custom `orderBatch(facts)`: never fall through into the unsettled tail. */
+  readonly #settledOmitted = new Set<string>()
   readonly #settledHeights = new Map<string, number>()
   #prepared = false
 
@@ -254,12 +294,18 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
     this.#prepared = true
   }
 
-  isOmitted(_opIdHex: string): boolean { return false }
+  isOmitted(opIdHex: string): boolean { return this.#settledOmitted.has(opIdHex) }
 
   order(entries: readonly SortedInputEntry<KernelOperationInput>[], selection?: readonly string[]): KernelOperationInput[] {
     if (selection === undefined) return entries.map(e => e.item).sort(this.#host.compareChronological)
-    const pos = new Map(selection.map((id, idx) => [id, idx]))
-    return [...entries].sort((a, b) => pos.get(a.id)! - pos.get(b.id)!).map(e => e.item)
+    const byId = new Map<string, KernelOperationInput>()
+    for (let i = 0; i < entries.length; i++) byId.set(entries[i]!.id, entries[i]!.item)
+    const out: KernelOperationInput[] = []
+    for (let i = 0; i < selection.length; i++) {
+      const item = byId.get(selection[i]!)
+      if (item !== undefined) out.push(item)
+    }
+    return out
   }
 
   dropPrefix(_k: number): void { /* append-only maintains height map */ }
@@ -267,9 +313,13 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
 
   reset(): void {
     this.#settledBatches.clear()
+    this.#orderedBatchesCache = null
     this.#settledSet.clear()
+    this.#settledOmitted.clear()
     this.#settledHeights.clear()
   }
+
+  compareBoundary(_entry: KernelOperationInput, _boundary: FoldBoundaryKey): number { return 0 }
 
   contextFor(context: JsonValue, _partition: string): JsonValue { return context }
   publicContextFor(_context: JsonValue): JsonValue | undefined { return undefined }
@@ -303,7 +353,7 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
           }
           const fresh: KernelOperationInput[] = []
           for (const id of batch.opIds) {
-            if (this.#settledSet.has(id) || pass.frontierOpIds.has(id)) continue
+            if (this.#settledSet.has(id) || this.#settledOmitted.has(id) || pass.frontierOpIds.has(id)) continue
             const item = byId.get(id)
             if (item === undefined) batchMissing.push(id)
             else fresh.push(item)
@@ -342,7 +392,12 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
               committed.push(id)
             }
           }
+          for (const item of fresh) {
+            const id = h.opIdHexOf(item)
+            if (!this.#settledSet.has(id)) this.#settledOmitted.add(id)
+          }
           this.#settledBatches.set(`${partition}\0${batch.height}`, { partition, height: batch.height, ids: committed })
+          this.#orderedBatchesCache = null
           partitionHeight = batch.height
           this.#settledHeights.set(partition, partitionHeight)
         }
@@ -350,15 +405,17 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
     }
     const settledPresent: string[] = []
     const inPrefix = new Set<string>()
-    const orderedBatches = [...this.#settledBatches.values()].sort((a, b) =>
-      a.height !== b.height ? a.height - b.height : (a.partition < b.partition ? -1 : a.partition > b.partition ? 1 : 0))
-    for (const entry of orderedBatches) {
+    if (this.#orderedBatchesCache === null) {
+      this.#orderedBatchesCache = [...this.#settledBatches.values()].sort((a, b) =>
+        a.height !== b.height ? a.height - b.height : (a.partition < b.partition ? -1 : a.partition > b.partition ? 1 : 0))
+    }
+    for (const entry of this.#orderedBatchesCache) {
       for (const id of entry.ids) {
         if (byId.has(id) && !inPrefix.has(id)) { settledPresent.push(id); inPrefix.add(id) }
       }
     }
     const tail: KernelOperationInput[] = []
-    for (const [id, item] of byId) if (!inPrefix.has(id)) tail.push(item)
+    for (const [id, item] of byId) if (!inPrefix.has(id) && !this.#settledOmitted.has(id)) tail.push(item)
     tail.sort(h.compareChronological)
     return {
       selection: [...settledPresent, ...tail.map(item => h.opIdHexOf(item))],
@@ -388,13 +445,20 @@ export class DeriveStrategy implements InterpreterStrategy {
 
   order(entries: readonly SortedInputEntry<KernelOperationInput>[], selection?: readonly string[]): KernelOperationInput[] {
     if (selection === undefined) return entries.map(e => e.item).sort(this.#host.compareChronological)
-    const pos = new Map(selection.map((id, idx) => [id, idx]))
-    return [...entries].sort((a, b) => pos.get(a.id)! - pos.get(b.id)!).map(e => e.item)
+    const byId = new Map<string, KernelOperationInput>()
+    for (let i = 0; i < entries.length; i++) byId.set(entries[i]!.id, entries[i]!.item)
+    const out: KernelOperationInput[] = []
+    for (let i = 0; i < selection.length; i++) {
+      const item = byId.get(selection[i]!)
+      if (item !== undefined) out.push(item)
+    }
+    return out
   }
 
   dropPrefix(_k: number): void { /* non-foldable */ }
   resetIndex(): void { /* stateless */ }
   reset(): void { /* stateless */ }
+  compareBoundary(_entry: KernelOperationInput, _boundary: FoldBoundaryKey): number { return 0 }
 
   contextFor(context: JsonValue, partition: string): JsonValue {
     return this.#partitioned ? scopedInterpretationContext(context, partition) : context

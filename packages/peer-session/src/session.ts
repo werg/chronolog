@@ -619,7 +619,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       kernel: () => this.#kernel,
       replaceKernel: next => this.#kernels.replace(next),
       newKernel: opts => this.#kernels.newKernel(opts),
-      restoreCache: (cache, inputs) => this.#kernels.restoreCache('main', cache, inputs),
+      restoreCache: (cache, inputs, options) => this.#kernels.restoreCache('main', cache, inputs, options),
       controlKernel: () => this.#kernels.control,
       onRejected: () => { this.#emitBasisChange(); this.#emitStatus() },
       onPresentationChanged: () => {
@@ -2257,8 +2257,16 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       if (await this.#kernels.ensureSqlite(control.topic('$reducers'), control.topic('$mounts')) && this.#kernels.sqliteDriver !== undefined) {
         this.#kernels.rebuildMain()
       }
+      const settlementBatchesOpt = (): { readonly settlementBatches?: readonly KernelSettlementBatch[] } => {
+        if (interpretationMode(this.genesis) !== 'append-only') return {}
+        const active = decision.settlements
+        if (active === undefined || active.size === 0) return {}
+        const batches = this.#facts.resolveSettlementBatches(active, this.#blindHostMode)
+        return batches === undefined ? {} : { settlementBatches: batches }
+      }
+      const appendBatches = settlementBatchesOpt()
       // Snapshot bundles (host-cached, peer-supplied, checkpoint) and the sealed local cache.
-      await this.#snapshots.beforeMaterialize(allByOpId, eligibleLocal)
+      await this.#snapshots.beforeMaterialize(allByOpId, eligibleLocal, appendBatches.settlementBatches === undefined ? undefined : appendBatches)
       // Packed ops (fact packs) are not inputs while the main kernel has folded every one of them
       // or holds it again unpacked (a rewind replayed it), and every op is eligible: the kernel
       // is told they are held (`folded`) and asks for those a rewind replays. Otherwise (a history
@@ -2277,14 +2285,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       // Parking: the kernel rests on an adopted snapshot frontier whose history this replica does
       // not hold, so ops that may sort before it wait as `history/<opId>` dependencies.
       let park = this.#parkFor === this.#kernel && this.#parkFacts === this.#facts.publicOpCount + this.#facts.envelopeCount
-      const settlementBatchesOpt = (): { readonly settlementBatches?: readonly KernelSettlementBatch[] } => {
-        if (interpretationMode(this.genesis) !== 'append-only') return {}
-        const active = decision.settlements
-        if (active === undefined || active.size === 0) return {}
-        const batches = this.#facts.resolveSettlementBatches(active, this.#blindHostMode)
-        return batches === undefined ? {} : { settlementBatches: batches }
-      }
-      const appendBatches = settlementBatchesOpt()
       const parkOptions = (): { readonly parkBeforeFrontier?: true; readonly settlementBatches?: readonly KernelSettlementBatch[] } =>
         ({ ...(park ? { parkBeforeFrontier: true } : {}), ...appendBatches })
       const materialize = async (options?: Parameters<TopicKernel['materialize']>[1]): Promise<Awaited<ReturnType<TopicKernel['materialize']>>> => {

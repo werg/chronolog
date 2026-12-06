@@ -216,16 +216,43 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
     const rB = await f.drivers[1]!.beginRead()
     if (!('format' in rA) || !('format' in rB)) throw new Error('expected read requirements')
 
-    // Deliver only among honest 3 nodes (node 3 withholds completely!) with shuffled order & duplicates.
+    // Byzantine node 3 also sends signed equivocating BFT frames (two conflicting votes at height 1, round 0).
+    const equivVoteA = await signConsensusTransport({
+      format: 'chronolog-consensus-transport/v1',
+      contract: contractId,
+      epoch: 0,
+      sender: f.members[3]!,
+      recipient: null,
+      slot: 'byz/equiv-a',
+      kind: 'bft',
+      body: { kind: 'prevote', height: 1, round: 0, value: 'a'.repeat(64) },
+    }, f.identities[3]!.device.identity.privateKey)
+    const equivVoteB = await signConsensusTransport({
+      format: 'chronolog-consensus-transport/v1',
+      contract: contractId,
+      epoch: 0,
+      sender: f.members[3]!,
+      recipient: null,
+      slot: 'byz/equiv-b',
+      kind: 'bft',
+      body: { kind: 'prevote', height: 1, round: 0, value: 'b'.repeat(64) },
+    }, f.identities[3]!.device.identity.privateKey)
+    for (const honest of [0, 1, 2]) {
+      await f.drivers[honest]!.receive(equivVoteA)
+      await f.drivers[honest]!.receive(equivVoteB)
+    }
+
+    // Deliver only among honest 3 nodes (node 3 withholds completely!) with drops (first 8 rounds), ticks (view recovery), shuffled order & duplicates.
     const rng = mulberry32(0xBEEF2026)
     let readyA: Awaited<ReturnType<SessionConsensusDriver['readView']>> | null = null
     let readyB: Awaited<ReturnType<SessionConsensusDriver['readView']>> | null = null
-    for (let round = 0; round < 40; round++) {
+    for (let round = 0; round < 48; round++) {
       const honest = [0, 1, 2]
       const queue: { from: number; to: number; wire: SignedConsensusTransport }[] = []
       for (const from of honest) {
         for (const wire of await f.drivers[from]!.outbound()) {
           for (const to of honest) if (to !== from) {
+            if (round < 8 && rng() < 0.2) continue // force BFT packet-loss / timeout recovery
             queue.push({ from, to, wire })
             if (rng() < 0.2) queue.push({ from, to, wire })
           }
@@ -239,7 +266,10 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
         await f.syncCas(item.from, item.to)
         await f.drivers[item.to]!.receive(item.wire)
       }
-      for (const idx of honest) await f.drivers[idx]!.poll()
+      for (const idx of honest) {
+        if (round < 10 && round % 2 === 1) await f.drivers[idx]!.tick()
+        await f.drivers[idx]!.poll()
+      }
       if (readyA === null) {
         const res = await f.drivers[0]!.readView(rA)
         if (res.kind === 'ready') readyA = res
@@ -269,7 +299,7 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
 
   it('couples real 3-node Raft+WASI cluster + epoch rollover under packet loss + reopen directly to sealed effect release & transactional sink with exactly-once execution', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'chronolog-raft-effects-'))
-    const engines = await makeEngines('raft-cft', 3, false)
+    const engines = await makeEngines('raft-cft', 3, true)
     const nodes = await Promise.all(Array.from({ length: 3 }, async (_, i) => {
       const path = join(dir, `node-${i}.sqlite`)
       const store = await NativeBytesStore.open(path)
@@ -468,14 +498,54 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
     await (await sessions[leader]!.submit({ updates: [{ topic: 'ledger', input: 'settled-tx-1' }], authorTimestampMs: 10n })).materialized()
     await syncAll()
     expect((await drivers[leader]!.propose({ throughMs: 10 })).kind).toBe('proposed')
-    await pump()
 
-    // Author another open `notes` write on node 1 while requesting a linearizable fresh read on `ledgerScope`!
-    await (await sessions[1]!.submit({ updates: [{ topic: 'notes', input: 'open-draft-2' }], authorTimestampMs: 7n })).materialized()
-    const req = await drivers[leader]!.beginRead()
+    // Partition follower 2 out and drop 25% of frames across 4 chaos rounds, then crash & reopen follower 1 before healing!
+    const followerToReopen = leader === 1 ? 0 : 1
+    const isolatedFollower = [0, 1, 2].find(idx => idx !== leader && idx !== followerToReopen)!
+    const partRng = mulberry32(0x7091C5)
+    for (let step = 0; step < 4; step++) {
+      const online = [leader, followerToReopen]
+      for (const from of online) {
+        for (const wire of await drivers[from]!.outbound()) {
+          const targets = wire.message.recipient === null
+            ? online.filter(i => i !== from)
+            : [members.indexOf(wire.message.recipient)].filter(i => online.includes(i))
+          for (const to of targets) {
+            if (partRng() < 0.25) continue
+            const refs = await sessions[from]!.exportFacts()
+            await sessions[to]!.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: refs.casNodes, retentions: [], evidence: [] })
+            await drivers[to]!.receive(wire)
+          }
+        }
+      }
+      for (const idx of online) { await drivers[idx]!.tick(); await drivers[idx]!.poll() }
+    }
+    // Crash & cold reopen follower mid-partition, then heal isolated follower 2 and pump to quiescence!
+    drivers[followerToReopen]!.close()
+    await sessions[followerToReopen]!.close()
+    nodes[followerToReopen]!.device = await openApplicationDevice({ store: nodes[followerToReopen]!.store })
+    const reopenedSession = await createApplicationSession({ device: nodes[followerToReopen]!.device, genesis: genesis.genesisBytes, casNodes: genesis.casNodes })
+    sessions[followerToReopen] = reopenedSession
+    drivers[followerToReopen] = await attachConsensusDriver(reopenedSession, {
+      engine: engines[followerToReopen]!,
+      signingKey: nodes[followerToReopen]!.device.identity.privateKey,
+      store: nodes[followerToReopen]!.store,
+      owner: `part-${followerToReopen}-reopen`,
+      expectedFence: 1,
+      partition: ledgerScope,
+    })
+    await syncAll()
+    await pump()
+    // Ensure a leader is active after reopen, and verify settled read view + convergence on ALL 3 nodes (including previously isolated node).
+    const activeLeader = drivers.findIndex(d => d.status().leader)
+    const readNode = activeLeader >= 0 ? activeLeader : leader
+
+    // Author another open `notes` write on isolated follower while requesting a linearizable fresh read on `ledgerScope`!
+    await (await sessions[isolatedFollower]!.submit({ updates: [{ topic: 'notes', input: 'open-draft-2' }], authorTimestampMs: 7n })).materialized()
+    const req = await drivers[readNode]!.beginRead()
     if (!('format' in req)) throw new Error(`expected read requirement: ${JSON.stringify(req)}`)
     await pump()
-    const fresh = await drivers[leader]!.readView(req)
+    const fresh = await drivers[readNode]!.readView(req)
     expect(fresh.kind).toBe('ready')
     if (fresh.kind === 'ready') {
       try {
@@ -486,6 +556,9 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
       }
     }
     await syncAll()
-    expect((await sessions[0]!.query('notes', null)).value).toEqual(['open-draft-1', 'open-draft-2'])
+    for (let i = 0; i < 3; i++) {
+      expect((await sessions[i]!.query('notes', null)).value).toEqual(['open-draft-1', 'open-draft-2'])
+      expect((await sessions[i]!.query('ledger', null)).value).toEqual(['settled-tx-1'])
+    }
   })
 })

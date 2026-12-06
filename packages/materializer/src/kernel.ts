@@ -1048,35 +1048,49 @@ function changedSealedUpgradePolicy(before: JsonValue | undefined, after: JsonVa
  * Consequently a sealed reducer also freezes the import map; new topics can still be added with
  * direct `cas:sha256-...` module references in `$reducers.topics`.
  */
+const reducerBindingTagMemo = new WeakMap<ReducersConfig, Map<string, string>>()
+
 function reducerBindingTagOfConfig(cfg: ReducersConfig, topic: string): string {
+  let byTopic = reducerBindingTagMemo.get(cfg)
+  if (byTopic === undefined) {
+    byTopic = new Map()
+    reducerBindingTagMemo.set(cfg, byTopic)
+  }
+  const hit = byTopic.get(topic)
+  if (hit !== undefined) return hit
   const b = cfg.topics[topic]
-  if (b === undefined) return 'UNBOUND'
-  if (b.closedImports === true) {
-    return canonicalValueTag({
+  let tag: string
+  if (b === undefined) tag = 'UNBOUND'
+  else if (b.closedImports === true) {
+    tag = canonicalValueTag({
       module: b.module,
       export: b.export ?? 'default',
       config: b.config ?? null,
       runtime: { js: cfg.runtime.js, builtins: cfg.runtime.builtins },
       closedImports: true,
     })
+  } else {
+    const resolved = resolvedModuleRef(cfg, b)
+    if (isBuiltinOnlyStandardModule(resolved)) {
+      tag = canonicalValueTag({
+        module: resolved,
+        export: b.export ?? 'default',
+        config: b.config ?? null,
+        runtime: { js: cfg.runtime.js, builtins: cfg.runtime.builtins },
+        builtinOnlyStd: true,
+      })
+    } else {
+      tag = canonicalValueTag({
+        module: b.module,
+        export: b.export ?? 'default',
+        config: b.config ?? null,
+        runtime: { js: cfg.runtime.js, builtins: cfg.runtime.builtins },
+        imports: cfg.imports,
+      })
+    }
   }
-  const resolved = resolvedModuleRef(cfg, b)
-  if (isBuiltinOnlyStandardModule(resolved)) {
-    return canonicalValueTag({
-      module: resolved,
-      export: b.export ?? 'default',
-      config: b.config ?? null,
-      runtime: { js: cfg.runtime.js, builtins: cfg.runtime.builtins },
-      builtinOnlyStd: true,
-    })
-  }
-  return canonicalValueTag({
-    module: b.module,
-    export: b.export ?? 'default',
-    config: b.config ?? null,
-    runtime: { js: cfg.runtime.js, builtins: cfg.runtime.builtins },
-    imports: cfg.imports,
-  })
+  byTopic.set(topic, tag)
+  return tag
 }
 
 function reducerBindingTag(reducersRaw: JsonValue | undefined, topic: string): string {
@@ -2820,14 +2834,18 @@ export class TopicKernel {
    * seals and history-admission signatures authenticate bytes, never computed state.
    * The recomputed state remains authoritative even when the candidate cache is incorrect.
    */
-  restoreMaterializedCache(cache: KernelMaterializedCache, inputs: readonly KernelOperationInput[]): Promise<boolean> {
+  restoreMaterializedCache(
+    cache: KernelMaterializedCache,
+    inputs: readonly KernelOperationInput[],
+    options?: KernelMaterializeOptions,
+  ): Promise<boolean> {
     return this.#exclusive(async () => {
       if (cache.logId !== this.logIdHex || cache.blindHostMode !== this.blindHostMode) return false
       const byId = new Map(inputs.map(input => [metaOf(input).opIdHex, input]))
       const ids = [...cache.frontierOpIds, ...cache.orderOpIds]
       if (ids.some(id => !byId.has(id))) return false
       // A cache is not allowed to hide an input the caller supplied, including late earlier ops.
-      const replay = await this.#interpretNow(inputs)
+      const replay = await this.#interpretNow(inputs, options)
       if (replay.pendingDependencies.length > 0 || replay.stuck !== undefined) return false
       const matched = this.#stateRoot === cache.stateRoot && this.historyDigest === cache.historyDigest
       if (matched) this.#cacheRestores++
@@ -3103,19 +3121,15 @@ export class TopicKernel {
     let snapshotAt = this.#snapshots.get(snapIndex)
     let unfold: Unfold | null = null
     if (selected === null && this.#frontierOrderLength > 0 && (missingAt !== null || diff < eligible.length)) {
-      // Folded ops are ordered precisely (eligible is sorted, so its first changed op decides):
-      // an op that sorts before the last folded op rewinds to the nearest fold checkpoint
-      // before it (a full replay by the caller when there is none); an adopted frontier is
-      // known only by its max timestamp.
+      // Folded ops are ordered precisely by the active interpreter strategy (eligible is sorted,
+      // so its first changed op decides): an op that sorts at or before the last folded op rewinds
+      // to the nearest fold checkpoint before it (a full replay by the caller when there is none);
+      // an adopted frontier is known only by its max timestamp (or order boundary).
       const last = this.#foldedLast
-      let firstKey: OrderKey | null = null
-      if (diff < eligible.length) {
-        const first = operationOrderOf(eligible[diff]!)
-        firstKey = { authorTimestampMs: first.authorTimestampMs, author: first.author, opId: eligible[diff]!.opId }
-      }
-      const late = firstKey !== null && last !== null && compareOperationOrder(firstKey, last) <= 0
+      const firstEntry = diff < eligible.length ? eligible[diff]! : null
+      const late = firstEntry !== null && last !== null && this.#interpreter.compareBoundary(firstEntry, last) <= 0
       if (late || missingAt !== null) {
-        const cp = this.#checkpointBefore(missingAt ?? Number.POSITIVE_INFINITY, late ? firstKey : null)
+        const cp = this.#checkpointBefore(missingAt ?? Number.POSITIVE_INFINITY, late ? firstEntry : null)
         unfold = cp === null ? null : await this.#prepareUnfold(cp, inputs, entries, heldFolded)
         if (unfold === null) throw new Error('KERNEL_FRONTIER_REWIND')
         eligible = unfold.eligible
@@ -3127,8 +3141,8 @@ export class TopicKernel {
         for (let i = diff; i < eligible.length; i++) {
           const entry = eligible[i]!
           const before = this.#adoptedOrder === null
-            ? operationOrderOf(entry).authorTimestampMs <= this.#adoptedMaxTimestampMs
-            : compareOperationOrder({ ...operationOrderOf(entry), opId: entry.opId }, this.#adoptedOrder) <= 0
+            ? (this.#interpreter.stability === 'prefix' ? operationOrderOf(entry).authorTimestampMs <= this.#adoptedMaxTimestampMs : true)
+            : this.#interpreter.compareBoundary(entry, this.#adoptedOrder) <= 0
           if (before) throw new Error('KERNEL_FRONTIER_REWIND')
         }
       }
@@ -3136,8 +3150,7 @@ export class TopicKernel {
     // A rewind below the restored suffix base (its snapshots are not persisted) goes to the last
     // fold checkpoint; with none, a frontier cannot be rewound: the caller replays every op.
     if (snapshotAt === undefined && unfold === null && diff < eligible.length) {
-      const first = operationOrderOf(eligible[diff]!)
-      const cp = this.#checkpointBefore(Number.POSITIVE_INFINITY, { authorTimestampMs: first.authorTimestampMs, author: first.author, opId: eligible[diff]!.opId })
+      const cp = this.#checkpointBefore(Number.POSITIVE_INFINITY, eligible[diff]!)
       unfold = cp === null ? null : await this.#prepareUnfold(cp, inputs, entries, heldFolded)
       if (unfold !== null) {
         eligible = unfold.eligible
@@ -3312,11 +3325,11 @@ export class TopicKernel {
 
   #unfoldFailed = false
 
-  /** Latest fold checkpoint at or before archive position `pos` whose last op sorts before `key`. */
-  #checkpointBefore(pos: number, key: OrderKey | null): FoldCheckpoint | null {
+  /** Latest fold checkpoint at or before archive position `pos` whose last op sorts strictly before `entry`. */
+  #checkpointBefore(pos: number, entry: KernelOperationInput | null): FoldCheckpoint | null {
     for (let i = this.#checkpoints.length - 1; i >= 0; i--) {
       const cp = this.#checkpoints[i]!
-      if (cp.pos <= pos && (key === null || compareOperationOrder(cp.last, key) < 0)) return cp
+      if (cp.pos <= pos && (entry === null || this.#interpreter.compareBoundary(entry, cp.last) > 0)) return cp
     }
     return null
   }
@@ -3342,6 +3355,9 @@ export class TopicKernel {
         if (item === undefined || metaOf(item).opIdHex !== id) return null
         back.push({ id, item })
       }
+    }
+    if (back.length > 0 && this.#interpreter.prepareKeys !== undefined) {
+      await this.#interpreter.prepareKeys(back.map(b => b.item))
     }
     this.#interpreter.resetIndex()
     perfCount('kernel.unfold')
@@ -3393,10 +3409,15 @@ export class TopicKernel {
       topics: new Set(entry.core.updates.map(update => update.topic)),
       revisions: [],
     }
+    const meta = metaOf(entry)
+    const sourceLogId = meta.logIdHex
+    const ownHandle = coreExecutionHandle(entry.core)
+    let cachedIntent: string | undefined
+    const ownIntent = (): string => (cachedIntent ??= coreExecutionIntent(entry.core))
     let mutatedPart: LiveExecutionPartition | null = null
     let execMark: ReturnType<LiveExecutionPartition['mark']> | null = null
     try {
-      const step = await this.#applyOneInner(candidate, entry, opIdHex, authorHex, delta)
+      const step = await this.#applyOneInner(candidate, entry, opIdHex, authorHex, sourceLogId, ownHandle, ownIntent, delta)
       if (step.kind !== 'done') { work.outcomes.truncate(outcomeMark); return step }
       const core = entry.core
       const partition = this.genesis.privateLog && core.visibility === 'encrypted' ? core.encryptionContext!.group : PUBLIC_PARTITION
@@ -3404,10 +3425,9 @@ export class TopicKernel {
       mutatedPart = part
       execMark = part.mark()
       const order = { generation: this.genesis.branch?.origins.length ?? 0, opId: opIdHex, author: authorHex, authorTimestampMs: core.authorTimestampMs.toString() }
-      const ownHandle = coreExecutionHandle(core)
       const receipt: ExecutionReceipt = {
         outcome: step.outcome.outcome, code: step.outcome.rejectionCode, stamp: order,
-        topics: [...delta.topics].sort(), logId: bytesToHex(core.logId), operationId: core.operationId, requestKey: ownHandle,
+        topics: [...delta.topics].sort(), logId: sourceLogId, operationId: core.operationId, requestKey: ownHandle,
       }
       const ownOpEffect = delta.opEffects.get(opIdHex)
       part.setOp(opIdHex, { receipt, ...(ownOpEffect === undefined ? {} : { effect: ownOpEffect }) })
@@ -3419,7 +3439,7 @@ export class TopicKernel {
       if (delta.consumeHandle) {
         const prior = part.handleEntrySync(ownHandle)
         const effect = delta.handleEffects.get(ownHandle) ?? prior?.effect
-        part.setHandle(ownHandle, { opId: opIdHex, payload: coreExecutionIntent(core), ...(effect === undefined ? {} : { effect }) })
+        part.setHandle(ownHandle, { opId: opIdHex, payload: ownIntent(), ...(effect === undefined ? {} : { effect }) })
       }
       for (const [handle, effect] of delta.handleEffects) {
         if (delta.consumeHandle && handle === ownHandle) continue
@@ -3430,7 +3450,7 @@ export class TopicKernel {
       if (step.outcome.outcome === 'accepted' && step.outcome.retryOf === undefined) {
         part.setAuthorHead(authorHex, order)
         if (this.genesis.privateLog && core.visibility === 'encrypted') {
-          const epochKey = executionEpochKey(bytesToHex(core.logId), partition, core.encryptionContext!.epoch)
+          const epochKey = executionEpochKey(sourceLogId, partition, core.encryptionContext!.epoch)
           part.setEpochCount(epochKey, part.epochCount(epochKey) + 1)
         }
       }
@@ -3471,6 +3491,9 @@ export class TopicKernel {
     entry: KernelOperationInput,
     opIdHex: string,
     authorHex: string,
+    sourceLogId: string,
+    ownHandle: string,
+    ownIntent: () => string,
     delta: OperationExecutionDelta,
   ): Promise<ApplyStep> {
     const core = entry.core
@@ -3501,7 +3524,7 @@ export class TopicKernel {
         kind: 'done',
         outcome: {
           opId: opIdHex,
-          logId: bytesToHex(core.logId),
+          logId: sourceLogId,
           author: authorHex,
           operationId: core.operationId,
           authorTimestampMs: core.authorTimestampMs,
@@ -3517,11 +3540,10 @@ export class TopicKernel {
 
     // Scoped idempotency (signed log, application owner, privacy scope, author, command ID). Every outcome other than this duplicate
     // rejection consumes the key, so the consumed set is a pure function of the ordered history.
-    const sourceLogId = bytesToHex(core.logId)
     const stateView = this.#executionViewOf(work.liveExecution, work.executionState, partition)
-    const previousRequest = executionHandleEntry(this.cas, stateView, coreExecutionHandle(core))
+    const previousRequest = executionHandleEntry(this.cas, stateView, ownHandle)
     if (previousRequest?.opId !== undefined) {
-      if (classifyRequestAttempt(previousRequest, coreExecutionIntent(core)) === 'conflict') return reject('operation_conflict')
+      if (classifyRequestAttempt(previousRequest, ownIntent()) === 'conflict') return reject('operation_conflict')
       const previous = executionReceipt(this.cas, stateView, previousRequest.opId)
       if (previous === null) throw new Error('EXECUTION_REQUEST_RECEIPT_MISSING')
       work.outcomes.add(opIdHex, { outcome: previous.outcome, visibility: core.visibility, group })
@@ -3564,6 +3586,8 @@ export class TopicKernel {
       }
     }
 
+    let verifiedImport: ImportedOperation | null
+    try { verifiedImport = verifyImportedOperation(core) } catch { return reject('branch:invalid_provenance') }
     const view: OpView = {
       ...writeAccess.visibility,
       executionState: this.#executionViewOf(work.liveExecution, work.executionState, group ?? PUBLIC_PARTITION),
@@ -3572,16 +3596,15 @@ export class TopicKernel {
       core,
       authoredRequest: Object.freeze({
         identity: Object.freeze(operationRequestIdentity(core)),
-        key: coreExecutionHandle(core),
-        intent: coreExecutionIntent(core),
+        key: ownHandle,
+        intent: ownIntent(),
       }),
       opIdHex,
       authorHex,
       view,
       casPartition: !privateLog || core.visibility === 'public' ? 'public' : 'private',
+      ...(verifiedImport === null ? {} : { source: verifiedImport }),
     }
-
-    try { verifyImportedOperation(core) } catch { return reject('branch:invalid_provenance') }
     const ownEffects = this.#effectUpdates(core, opIdHex)
     if (this.#hasExistingEffect(stateView, ownEffects)) return reject('branch:already_imported')
 
@@ -3790,7 +3813,6 @@ export class TopicKernel {
     }
     work.topics = candidate.topics
     for (const [name, hash] of candidate.hashes) work.topicHashes.set(name, hash)
-    work.stateRoot = stateRootFromHashes(this.genesis.privateLog, work.topics, work.topicHashes, work.executionState)
   }
 
   /** Shared `sandbox.invoke` plumbing for every consensus call made while applying `op`. */
@@ -3811,7 +3833,7 @@ export class TopicKernel {
     },
   ): Promise<ReducerInvocationResult> {
     const core = op.core
-    const imported = op.source ?? verifyImportedOperation(core)
+    const imported = op.source ?? (core.importedFrom === undefined ? null : verifyImportedOperation(core))
     const provenance = imported === null ? {} : { importedFrom: {
       logId: bytesToHex(imported.core.logId), opId: bytesToHex(imported.opId),
       author: bytesToHex(imported.core.author), authorTimestampMs: Number(imported.core.authorTimestampMs),

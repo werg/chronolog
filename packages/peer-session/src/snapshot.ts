@@ -81,7 +81,7 @@ export interface SessionSnapshotsOptions {
   readonly replaceKernel: (next: TopicKernel) => void
   readonly newKernel: (options?: { readonly blind?: boolean; readonly replaySliceMs?: number }) => TopicKernel
   /** Verify a candidate by original replay through the owner's supported-runtime boundary. */
-  readonly restoreCache: (cache: KernelMaterializedCache, inputs: readonly KernelOperationInput[]) => Promise<boolean>
+  readonly restoreCache: (cache: KernelMaterializedCache, inputs: readonly KernelOperationInput[], options?: Parameters<TopicKernel['materialize']>[1]) => Promise<boolean>
   /** Private full replica: the blind kernel folding every public op this replica verified. */
   readonly controlKernel: () => TopicKernel | null
   /** A forged bundle was detected and discarded. */
@@ -537,12 +537,16 @@ export class SessionSnapshots {
     }
   }
 
-  async beforeMaterialize(_all: ReadonlyMap<string, KernelOperationInput>, eligible: readonly KernelOperationInput[]): Promise<void> {
+  async beforeMaterialize(
+    _all: ReadonlyMap<string, KernelOperationInput>,
+    eligible: readonly KernelOperationInput[],
+    options?: Parameters<TopicKernel['materialize']>[1],
+  ): Promise<void> {
     await this.preparePresentation()
     if (this.#pendingCache !== null && (eligible.length > 0 || this.#pendingCache.frontierOpIds.length > 0)) {
       const cached = this.#pendingCache
       if ([...cached.frontierOpIds, ...cached.orderOpIds].every(id => this.#o.facts.holdsOp(id)) &&
-          await this.#o.restoreCache(cached, eligible)) {
+          await this.#o.restoreCache(cached, eligible, options)) {
         this.#cacheHits++
         // The stored cache already describes this revision; do not rewrite it unless it changes.
         this.#lastPersistedDigest = this.#o.kernel().revision('local').digest

@@ -13,7 +13,7 @@ import { observationVerificationBudget, UnsupportedReducerRuntimeError } from '@
  * reducers need it, and a kernel built before it loaded is swapped for one that has it.
  */
 import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
-import { verifiedKeyExposures, type KeyExposure, ObservationContextTracker, observationEvidenceRefs, type VerifiedObservationContext, createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
+import { verifiedKeyExposures, type KeyExposure, ObservationContextTracker, observationEvidenceRefs, type VerifiedObservationContext, createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelMaterializeOptions, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
 import { decodeLogGenesis, isControlTopic, type JsonValue, controlFamilyGroupOf } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { admissionOpRef, finalizedInputs, materializeControl } from './control-plane.js'
@@ -313,10 +313,15 @@ export class ReplicaKernels {
    * as ordinary replay. Resolve the current owner again after provisioning and replacement;
    * a failed attempt's kernel is never reused or promoted from the candidate's state.
    */
-  async restoreCache(scope: 'main' | 'control', cache: KernelMaterializedCache, inputs: readonly KernelOperationInput[]): Promise<boolean> {
+  async restoreCache(
+    scope: 'main' | 'control',
+    cache: KernelMaterializedCache,
+    inputs: readonly KernelOperationInput[],
+    options?: KernelMaterializeOptions,
+  ): Promise<boolean> {
     return this.withSupportedRuntime(async () => {
       const kernel = scope === 'main' ? this.#main : this.#control
-      return kernel !== null && await kernel.restoreMaterializedCache(cache, inputs)
+      return kernel !== null && await kernel.restoreMaterializedCache(cache, inputs, options)
     }, () => {
       if (scope === 'main') this.rebuildMain()
       else this.resetControl()

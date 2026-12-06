@@ -2211,10 +2211,17 @@ export const openAdmission = defineAdmission({
       if (blocked) return false;
       if (admin || moderator || memberHasCapability(member(actor), 'writer', opts)) return true;
       if (!cur.openWrite) return false;
-      if (cur.antiSpam && cur.antiSpam.requireVouch === true) return keySetHas(cur.vouchedAuthors, actor);
+      if (cur.antiSpam && cur.antiSpam.requireVouch === true) {
+        const m = member(actor);
+        if (m && isMemberExpired(m, opts?.atMs)) return false;
+        return keySetHas(cur.vouchedAuthors, actor);
+      }
       return true;
     }
-    if (capability === 'reader') return cur.openRead || admin || moderator || memberHasCapability(member(actor), 'reader', opts);
+    if (capability === 'reader') {
+      if (blocked) return false;
+      return cur.openRead || admin || moderator || memberHasCapability(member(actor), 'reader', opts);
+    }
     if (capability === 'member') return cur.openWrite || cur.openRead || admin || moderator || memberHasCapability(member(actor), 'member', opts);
     return memberHasCapability(member(actor), capability, opts);
   },
