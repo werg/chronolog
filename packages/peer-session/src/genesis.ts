@@ -358,7 +358,6 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     }
   }
 
-  let consensus: ConsensusContract | undefined
   let consensusScopes: Record<string, ConsensusContract> | undefined
   if (options.consensus !== undefined) {
     const { normalizeConsensusContract, settlementScopeKey, settlementScopesOverlap } = await import('@chronolog/authority/settlement')
@@ -394,15 +393,8 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
       }
       resolved.push(contract)
     }
-    if (resolved.length === 1 && !Array.isArray(options.consensus) && (resolved[0]!.scope === 'log' || resolved[0]!.scope === 'public')) {
-      consensus = resolved[0]!
-    } else {
-      consensusScopes = {}
-      for (const c of resolved) consensusScopes[settlementScopeKey(c.scope)] = c
-      if (resolved.length === 1 && (resolved[0]!.scope === 'log' || resolved[0]!.scope === 'public')) {
-        consensus = resolved[0]!
-      }
-    }
+    consensusScopes = {}
+    for (const c of resolved) consensusScopes[settlementScopeKey(c.scope)] = c
   }
 
   const topicBindings: Record<string, TopicBinding> = {
@@ -492,7 +484,6 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     $admission: {
       members,
       admission: admissionPolicy,
-      ...(consensus === undefined ? {} : { consensus: consensus as unknown as JsonValue }),
       ...(consensusScopes === undefined ? {} : { consensusScopes: consensusScopes as unknown as JsonValue }),
       schedule,
       ...(options.logTargets !== undefined ? { logTargets: options.logTargets as unknown as JsonValue } : options.enableBranches === true ? { logTargets: { sources: [], registryTopic: '$branches' } } : {}),
@@ -593,7 +584,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
   // the host release's current or historical standard-library registry.
   if (fuel.allowOwnCode) {
     for (const ref of Object.values(imports)) unmetered.add(ref)
-    if (consensus !== undefined) unmetered.add(consensus.verifier.module)
+    for (const c of Object.values(consensusScopes ?? {})) unmetered.add(c.verifier.module)
   }
   for (const [topicName, binding] of Object.entries(topicBindings)) {
     const explicit = topicName.startsWith('$') ? undefined : options.topics?.[topicName]?.fuel
@@ -618,7 +609,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
   }
   if (interpretationFuel !== 'inherit' && interpretationFuel.mode === 'unmetered' &&
       (fuel.allowOwnCode || Object.values(STANDARD_IMPORT_REFS).includes(interpretation.module))) unmetered.add(interpretation.module)
-  const verifierFuel = consensus === undefined ? 'inherit' : fuel.control
+  const verifierFuel = consensusScopes === undefined ? 'inherit' : fuel.control
   const fuelPolicyUsed = verifierFuel !== 'inherit' || interpretationFuel !== 'inherit' || unmetered.size > 0 || Object.values(topicBindings).some(b => b.fuel !== undefined)
   initialTopics.$reducers = {
     runtime: runtime as unknown as JsonValue,

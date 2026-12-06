@@ -1,4 +1,4 @@
-import { normalizeSettlementScope, settlementScopeKey, type InputSettlement, type SettlementScope } from '@chronolog/authority/settlement'
+import { normalizeSettlementScope, settlementScopeKey, type SettlementScope } from '@chronolog/authority/settlement'
 import type { SettledReadViewResult } from './settled-view.js'
 import { interpretationMode, isPrefixStableInterpreter } from '../../materializer/src/interpretation-program.js'
 import type { CreateExecutionWitnessResult, ExecutionWitnessBudget, ExecutionWitnessQuery } from '../../materializer/src/execution-witness.js'
@@ -434,10 +434,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       ? initialAdmission as Readonly<Record<string, JsonValue>> : null
     const initialScopesRec = initialAdmRec?.consensusScopes !== null && typeof initialAdmRec?.consensusScopes === 'object' && !Array.isArray(initialAdmRec?.consensusScopes)
       ? initialAdmRec.consensusScopes as Readonly<Record<string, JsonValue>> : null
-    const requireExactEnvelopeAuthentication = privateLog && (
-      needsPrivateExactAuth(initialAdmRec?.consensus) ||
-      (initialScopesRec !== null && Object.values(initialScopesRec).some(needsPrivateExactAuth))
-    )
+    const requireExactEnvelopeAuthentication = privateLog &&
+      initialScopesRec !== null && Object.values(initialScopesRec).some(needsPrivateExactAuth)
     this.#facts = new FactStore({
       store: this.#store,
       prefix: this.#prefix,
@@ -2283,10 +2281,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       let park = this.#parkFor === this.#kernel && this.#parkFacts === this.#facts.publicOpCount + this.#facts.envelopeCount
       const settlementBatchesOpt = (): { readonly settlementBatches?: readonly KernelSettlementBatch[] } => {
         if (interpretationMode(this.genesis) !== 'append-only') return {}
-        const active = decision.settlements !== undefined && decision.settlements.size > 0
-          ? decision.settlements
-          : (decision.settlement !== undefined ? new Map([['primary', decision.settlement]]) : null)
-        if (active === null) return {}
+        const active = decision.settlements
+        if (active === undefined || active.size === 0) return {}
         const batches = this.#facts.resolveSettlementBatches(active, this.#blindHostMode)
         return batches === undefined ? {} : { settlementBatches: batches }
       }
@@ -2758,13 +2754,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     try {
       const held = await kernel.captureReadView(() => {
         const decision = this.#finalDecision
-        let settlement: InputSettlement | undefined
-        if (targetKey !== null) {
-          settlement = decision?.settlements?.get(targetKey)
-            ?? (decision?.settlement !== undefined && settlementScopeKey(decision.settlement.scope) === targetKey ? decision.settlement : undefined)
-        } else {
-          settlement = decision?.settlement
-        }
+        const settlement = targetKey === null ? undefined : decision?.settlements?.get(targetKey)
         const includedOpIds = new Set<string>()
         if (settlement !== undefined) {
           if (decision?.settlements === undefined || decision.settlements.size <= 1) {

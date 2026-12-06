@@ -2349,7 +2349,6 @@ export class TopicKernel {
     const collectFrom = (admission: unknown): void => {
       if (admission === null || admission === undefined || typeof admission !== 'object' || Array.isArray(admission)) return
       const rec = admission as Readonly<Record<string, JsonValue>>
-      if (rec.consensus !== undefined && rec.consensus !== null) add(rec.consensus)
       if (rec.consensusScopes !== undefined && rec.consensusScopes !== null && typeof rec.consensusScopes === 'object' && !Array.isArray(rec.consensusScopes)) {
         for (const item of Object.values(rec.consensusScopes as Readonly<Record<string, JsonValue>>)) add(item)
       }
@@ -5204,7 +5203,6 @@ export class TopicKernel {
         }
       }
       let combinedRaw: (Awaited<ReturnType<SettlementAdmission['evaluate']>>['raw'] & { readonly settlementIds?: Readonly<Record<string, string>> }) | undefined
-      let primarySettlement: InputSettlement | null = null
       const verifiedSettlements = new Map<string, InputSettlement>()
       if (contracts.size > 0) {
         const included = new Set<string>()
@@ -5220,9 +5218,6 @@ export class TopicKernel {
           if (evaluated.settlement !== null) {
             verifiedSettlements.set(scopeKey, evaluated.settlement)
             settlementIds[scopeKey] = evaluated.settlement.frontier.id
-            if (primarySettlement === null || scopeKey === 'log' || (scopeKey === 'public' && primarySettlement.scope !== 'log')) {
-              primarySettlement = evaluated.settlement
-            }
           }
           if (evaluated.raw.closedThroughMs !== null && evaluated.raw.closedThroughMs !== undefined) {
             const ms = Number(evaluated.raw.closedThroughMs)
@@ -5241,7 +5236,6 @@ export class TopicKernel {
           verifiedEvidenceIndices: [...verifiedIndices],
           latestCheckpointIndex: null,
           supersededEvidenceIndices: [],
-          ...(primarySettlement === null ? {} : { settlementId: primarySettlement.frontier.id }),
           ...(Object.keys(settlementIds).length === 0 ? {} : { settlementIds }),
           equivocations,
         }
@@ -5280,14 +5274,12 @@ export class TopicKernel {
       const rawIds = value.settlementIds !== null && value.settlementIds !== undefined && typeof value.settlementIds === 'object' && !Array.isArray(value.settlementIds)
         ? value.settlementIds as Readonly<Record<string, JsonValue>> : null
       for (const [scopeKey, s] of verifiedSettlements) {
-        if (rawIds?.[scopeKey] === s.frontier.id || (verifiedSettlements.size === 1 && value.settlementId === s.frontier.id)) {
+        if (rawIds?.[scopeKey] === s.frontier.id) {
           acceptedSettlements.set(scopeKey, s)
         }
       }
-      const acceptedPrimary = primarySettlement !== null && value.settlementId === primarySettlement.frontier.id ? primarySettlement : undefined
       const evaluated = {
         ...value,
-        ...(acceptedPrimary === undefined ? {} : { settlement: acceptedPrimary }),
         ...(acceptedSettlements.size === 0 ? {} : { settlements: acceptedSettlements }),
       }
       return evaluated

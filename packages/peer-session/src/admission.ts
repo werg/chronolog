@@ -369,8 +369,6 @@ export class SessionAdmission {
   readonly #o: SessionAdmissionOptions
   #decision: AdmissionDecision = EMPTY_DECISION
   #pinnedFrontier: PinnedFrontier | null = null
-  #settlementPin: { readonly id: string; readonly height: number } | null = null
-  #settlementPinBytes: Uint8Array | null = null
   readonly #settlementPins = new Map<string, { readonly pin: { readonly id: string; readonly height: number }; readonly bytes: Uint8Array }>()
 
 
@@ -401,10 +399,7 @@ export class SessionAdmission {
     return map
   }
   #settlementForKey(scopeKey: string): InputSettlement | undefined {
-    const byMap = this.#decision.settlements?.get(scopeKey)
-    if (byMap !== undefined) return byMap
-    const primary = this.#decision.settlement
-    return primary !== undefined && settlementScopeKey(primary.scope) === scopeKey ? primary : undefined
+    return this.#decision.settlements?.get(scopeKey)
   }
   #resolveScopeKey(scope?: SettlementScope): string | null {
     const map = this.#initialConsensusMap()
@@ -419,7 +414,7 @@ export class SessionAdmission {
     return map.keys().next().value!
   }
   #pinForKey(scopeKey: string): { readonly id: string; readonly height: number } | null {
-    return this.#settlementPins.get(scopeKey)?.pin ?? (this.#initialConsensusMap().size === 1 ? this.#settlementPin : null)
+    return this.#settlementPins.get(scopeKey)?.pin ?? null
   }
   consensus(scope?: SettlementScope): SessionConsensusState | null {
     const scopeKey = this.#resolveScopeKey(scope)
@@ -490,13 +485,8 @@ export class SessionAdmission {
 
   /** A monotonic local receipt of the SAME on-log admission decision, not a second authority. */
   async commitDecision(next: AdmissionDecision): Promise<void> {
-    const active = new Map<string, InputSettlement>()
-    if (next.settlements !== undefined) for (const [k, s] of next.settlements) active.set(k, s)
-    if (next.settlement !== undefined) {
-      const k = settlementScopeKey(next.settlement.scope)
-      if (!active.has(k)) active.set(k, next.settlement)
-    }
-    if (active.size === 0) { this.#decision = next; return }
+    const active = next.settlements
+    if (active === undefined || active.size === 0) { this.#decision = next; return }
     const store = this.#o.store
     for (const [scopeKey, settlement] of active) {
       const existingPin = this.#pinForKey(scopeKey)
@@ -505,14 +495,11 @@ export class SessionAdmission {
         throw new Error('SETTLEMENT_PIN_CONFLICT')
       }
       const pin = { id: settlement.frontier.id, height: settlement.frontier.statement.height }
-      const isSingleLegacy = active.size === 1 && (scopeKey === 'log' || scopeKey === 'public')
-      const key = isSingleLegacy
-        ? this.#o.prefix + '/consensus-frontier'
-        : this.#o.prefix + '/consensus-frontier/' + bytesToHex(sha256Sync(utf8(scopeKey)))
+      const key = this.#o.prefix + '/consensus-frontier/' + bytesToHex(sha256Sync(utf8(scopeKey)))
       const currentEntry = this.#settlementPins.get(scopeKey)
-      const expectedBytes = isSingleLegacy ? (currentEntry?.bytes ?? this.#settlementPinBytes) : (currentEntry?.bytes ?? null)
+      const expectedBytes = currentEntry?.bytes ?? null
       if (existingPin?.id !== pin.id) {
-        const bytes = encodeRecord(isSingleLegacy ? pin : { ...pin, scopeKey })
+        const bytes = encodeRecord({ ...pin, scopeKey })
         if (store.conditionalBatch === undefined) throw new Error('SETTLEMENT_ATOMIC_STORAGE_REQUIRED')
         if (!await store.conditionalBatch({ key, expected: expectedBytes }, [{ key, value: bytes }], { durability: 'strict' })) {
           const current = await store.get(key)
@@ -520,7 +507,6 @@ export class SessionAdmission {
           if (held?.id !== pin.id) throw new Error('SETTLEMENT_FRONTIER_STALE')
         }
         this.#settlementPins.set(scopeKey, { pin, bytes })
-        if (isSingleLegacy) { this.#settlementPin = pin; this.#settlementPinBytes = bytes }
       }
     }
     this.#decision = next
@@ -557,11 +543,6 @@ export class SessionAdmission {
    */
   /** Load a persisted `pinned-frontier` entry; true when it was one. */
   hydrate(rest: string, value: Uint8Array): boolean {
-    if (rest === 'consensus-frontier') {
-      const pin = decodeRecord<{ readonly id: string; readonly height: number }>(value)
-      if (!/^[0-9a-f]{64}$/u.test(pin.id) || !Number.isSafeInteger(pin.height) || pin.height < 1) throw new Error('SETTLEMENT_PIN_INVALID')
-      this.#settlementPin = pin; this.#settlementPinBytes = value.slice(); return true
-    }
     if (rest.startsWith('consensus-frontier/')) {
       const pin = decodeRecord<{ readonly id: string; readonly height: number; readonly scopeKey?: string }>(value)
       if (!/^[0-9a-f]{64}$/u.test(pin.id) || !Number.isSafeInteger(pin.height) || pin.height < 1) throw new Error('SETTLEMENT_PIN_INVALID')

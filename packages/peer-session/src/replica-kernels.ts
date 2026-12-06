@@ -503,16 +503,11 @@ export class ReplicaKernels {
         pinnedFrontier: d.admission.pinnedFrontier,
         admitted: () => this.#admittedControl ??= this.newKernel({ blind: true }),
       }))
-      const hasSettlement = pass.admission.settlement !== undefined || (pass.admission.settlements !== undefined && pass.admission.settlements.size > 0)
+      const hasSettlement = pass.admission.settlements !== undefined && pass.admission.settlements.size > 0
       if (!hasSettlement) d.admission.decision = pass.admission
       else {
         await d.admission.commitDecision(pass.admission)
-        const decided = d.admission.decision
-        if (decided.settlements !== undefined && decided.settlements.size > 0) {
-          for (const s of decided.settlements.values()) d.facts.bindSettlement(s)
-        } else if (decided.settlement !== undefined) {
-          d.facts.bindSettlement(decided.settlement)
-        }
+        for (const s of d.admission.decision.settlements?.values() ?? []) d.facts.bindSettlement(s)
       }
       await d.facts.supersedeEvidence(pass.admission.supersededEvidence)
       await d.roster.refresh(pass.control)
@@ -545,16 +540,11 @@ export class ReplicaKernels {
         pinnedFrontier: d.admission.pinnedFrontier,
         admitted: 'caller',
       })
-      const hasSettlement = pass.admission.settlement !== undefined || (pass.admission.settlements !== undefined && pass.admission.settlements.size > 0)
+      const hasSettlement = pass.admission.settlements !== undefined && pass.admission.settlements.size > 0
       if (!hasSettlement) d.admission.decision = pass.admission
       else {
         await d.admission.commitDecision(pass.admission)
-        const decided = d.admission.decision
-        if (decided.settlements !== undefined && decided.settlements.size > 0) {
-          for (const s of decided.settlements.values()) d.facts.bindSettlement(s)
-        } else if (decided.settlement !== undefined) {
-          d.facts.bindSettlement(decided.settlement)
-        }
+        for (const s of d.admission.decision.settlements?.values() ?? []) d.facts.bindSettlement(s)
       }
       await d.facts.supersedeEvidence(pass.admission.supersededEvidence)
       return { control: pass.control, all, rewrapped: false }
@@ -598,10 +588,10 @@ export class ReplicaKernels {
     }
     if (decision.closedThroughMs === null) return null
     this.#final ??= this.newKernel()
-    const primaryBatches = decision.settlement !== undefined
-      ? facts?.resolveSettlementBatches(new Map([['primary', decision.settlement]]), blindHost)
+    const finalBatches = settlements !== undefined && settlements.size > 0
+      ? facts?.resolveSettlementBatches(settlements, blindHost)
       : undefined
-    await this.#final.materialize(finalizedInputs(allList, decision), primaryBatches === undefined ? {} : { settlementBatches: primaryBatches })
+    await this.#final.materialize(finalizedInputs(allList, decision), finalBatches === undefined ? {} : { settlementBatches: finalBatches })
     return this.#final
   }
 

@@ -302,8 +302,9 @@ export async function openDefinedApplicationSpace(options: {
     knownGenesises.set(name, created)
     const existing = (await directory.query('space', { kind: 'owner', name })).value as SpaceOwnerRecord | null
     const initialAdmission = created.genesis.initialTopics.$admission as Readonly<Record<string, JsonValue>> | undefined
-    const initialConsensus = initialAdmission?.consensus as { readonly scope?: 'public' | 'log' } | undefined
-    const consensusScope: 'open' | 'public' | 'log' = initialConsensus?.scope ?? 'open'
+    const initialScopes = initialAdmission?.consensusScopes as Readonly<Record<string, { readonly scope?: 'public' | 'log' }>> | undefined
+    const firstScope = initialScopes === undefined ? undefined : Object.values(initialScopes)[0]?.scope
+    const consensusScope: 'open' | 'public' | 'log' = firstScope === 'public' || firstScope === 'log' ? firstScope : 'open'
     if (existing !== null && existing.logId === created.logId && existing.consensusScope === consensusScope) return
     const op = await directory.submit({
       updates: [{

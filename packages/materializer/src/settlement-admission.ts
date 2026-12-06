@@ -99,7 +99,7 @@ export class SettlementAdmission {
     this.#cas = options.cas; this.#run = options.run; this.#logId = options.logId
   }
   async evaluate(evidence: readonly unknown[], publicOps: readonly SettlementOperation[]): Promise<{
-    readonly raw: RawAdmissionEvaluation & { readonly settlementId?: string }
+    readonly raw: RawAdmissionEvaluation
     readonly settlement: InputSettlement | null
   }> {
     this.#missing.clear()
@@ -170,7 +170,6 @@ export class SettlementAdmission {
     }
     return { settlement, raw: { closedThroughMs: chosen?.frontier.statement.throughMs ?? null, includedOpIds, excludedOpIds,
       verifiedEvidenceIndices: verified.map(item => item.index), latestCheckpointIndex: null, supersededEvidenceIndices: [],
-      ...(chosen === null ? {} : { settlementId: chosen.frontier.id }),
       equivocations: equivocated ? [{ signer: 'contract:' + this.#initialId, reason: 'conflicting_settlement_successors' }] : [] } }
   }
 }

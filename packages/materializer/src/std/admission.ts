@@ -773,13 +773,6 @@ function collectConsensusScopes(cur) {
   if (cur.consensusScopes && typeof cur.consensusScopes === 'object' && !Array.isArray(cur.consensusScopes)) {
     for (const [k, v] of Object.entries(cur.consensusScopes)) out[k] = v;
   }
-  if (cur.consensus && typeof cur.consensus === 'object' && !Array.isArray(cur.consensus)) {
-    const scope = normalizeSettlementScope(cur.consensus.scope);
-    if (scope !== null) {
-      const k = settlementScopeKey(scope);
-      if (!hasOwn(out, k)) out[k] = cur.consensus;
-    }
-  }
   return out;
 }
 
@@ -851,9 +844,6 @@ function applyCommonAdminControlActions(cur, input, tx, mode, ctx) {
     };
     const nextScopes = { ...existingScopes, [nextKey]: normalized };
     const nextState = { ...cur, consensusScopes: nextScopes };
-    if ((scope === 'log' || scope === 'public') && (cur.consensus === undefined || cur.consensus === null)) {
-      nextState.consensus = normalized;
-    }
     return {
       ok: true,
       state: nextState,
@@ -1591,7 +1581,8 @@ export function defineAdmission(model) {
           }
           const values = Object.values(allScopes);
           if (values.length === 1) return values[0];
-          if (cur.consensus !== undefined && cur.consensus !== null) return cur.consensus;
+          if (hasOwn(allScopes, 'log')) return allScopes.log;
+          if (hasOwn(allScopes, 'public')) return allScopes.public;
           return null;
         }
         if (input.kind === 'minClientVersion') return minClientVersionOf(cur);
