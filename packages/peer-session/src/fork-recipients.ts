@@ -26,20 +26,20 @@ export function planForkGroupRecipients(options: {
   readonly sourceKeys?: KeysTopicState
   readonly overrides?: Readonly<Record<string, readonly string[]>>
 }): Readonly<Record<string, readonly string[]>> {
-  if (options.creator !== undefined && !isSigningPublicKeyHex(options.creator)) throw new Error('BRANCH_CREATOR_INVALID')
-  const readers = normalizedKeys(options.childReaders, 'BRANCH_READERS_INVALID')
+  if (options.creator !== undefined && !isSigningPublicKeyHex(options.creator)) throw new Error('FORK_CREATOR_INVALID')
+  const readers = normalizedKeys(options.childReaders, 'FORK_READERS_INVALID')
   const readerSet = new Set(readers)
-  if (options.creator !== undefined && !readerSet.has(options.creator)) throw new Error('BRANCH_CREATOR_READER_REQUIRED')
-  const groupIds = normalizedKeys(options.groupIds, 'BRANCH_GROUP_INVALID', true)
+  if (options.creator !== undefined && !readerSet.has(options.creator)) throw new Error('FORK_CREATOR_READER_REQUIRED')
+  const groupIds = normalizedKeys(options.groupIds, 'FORK_GROUP_INVALID', true)
   const groups = new Set(groupIds)
   const overrides = options.overrides ?? {}
-  if (typeof overrides !== 'object' || overrides === null || Array.isArray(overrides)) throw new Error('BRANCH_GROUP_RECIPIENTS_INVALID')
-  for (const group of Object.keys(overrides)) if (!groups.has(group)) throw new Error('BRANCH_GROUP_UNKNOWN')
+  if (typeof overrides !== 'object' || overrides === null || Array.isArray(overrides)) throw new Error('FORK_GROUP_RECIPIENTS_INVALID')
+  for (const group of Object.keys(overrides)) if (!groups.has(group)) throw new Error('FORK_GROUP_UNKNOWN')
   const out: Record<string, readonly string[]> = {}
   for (const group of groupIds) {
     if (Object.hasOwn(overrides, group)) {
-      const explicit = normalizedKeys(overrides[group], 'BRANCH_GROUP_RECIPIENTS_INVALID')
-      if (explicit.some(key => !readerSet.has(key))) throw new Error('BRANCH_GROUP_RECIPIENT_NOT_READER')
+      const explicit = normalizedKeys(overrides[group], 'FORK_GROUP_RECIPIENTS_INVALID')
+      if (explicit.some(key => !readerSet.has(key))) throw new Error('FORK_GROUP_RECIPIENT_NOT_READER')
       out[group] = explicit
     } else if (group === 'default') {
       out[group] = [...readers]

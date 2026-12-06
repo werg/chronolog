@@ -439,7 +439,7 @@ export class KeyGroups {
           } catch { box = null }
         }
         box ??= await this.sealBoxForMember(self, key, scope, epoch, undefined, this.keysPolicy(group).minSuite)
-        check(box !== null, 'BRANCH_RETAINED_KEY_BOX_UNAVAILABLE')
+        check(box !== null, 'FORK_RETAINED_KEY_BOX_UNAVAILABLE')
         epochs[String(epoch)] = {
           epoch, scopeLogId, keyCommitment: epochKeyCommitment(key), suite: box.suite,
           ...entry,

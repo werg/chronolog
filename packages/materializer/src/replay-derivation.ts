@@ -599,7 +599,7 @@ async function evaluateReplayStep(
   const genesis = decodeLogGenesis(genesisBytes)
   // A fork origin authenticates a genesis rewrite, but this runner does not independently
   // verify its source computation. Neither a signed origin nor its state hash supplies that proof.
-  if (genesis.fork !== undefined || named.origin !== undefined) throw new Error('REPLAY_STRICT_BRANCH_PROVENANCE_UNSUPPORTED')
+  if (genesis.fork !== undefined || named.origin !== undefined) throw new Error('REPLAY_STRICT_FORK_PROVENANCE_UNSUPPORTED')
   if (drv.limits.maxMemoryBytes !== genesis.limits.maxMemoryBytes || drv.limits.maxFuel !== genesis.limits.maxFuel) throw new Error('REPLAY_LIMITS_MISMATCH')
   const context = await readContext(cas, named.context, casPartition)
   if (genesis.privateLog && context.partition === 'log' && casPartition !== 'private') throw new Error('REPLAY_PRIVATE_PARTITION_REQUIRED')

@@ -77,7 +77,7 @@ export class ReplaySequenceVerifier {
     if(this.#done)return true
     const o=this.options,fuel=new FuelMeter(o.fuelBudget)
     if(!this.#root){this.#root=await readOperationSequenceRoot(o.cas,o.historyRef,fuel);if(this.#root.source!==o.source||this.#root.genesisRef!==o.genesisRef)throw new Error('OBSERVATION_SOURCE_MISMATCH');this.#next=this.#root.head;this.#end=this.#root.count}
-    if(!this.#genesis){this.#genesis=await readOperationSequenceGenesis(o.cas,this.#root,fuel);const g=this.#genesis;if(g.fork!==undefined)throw new Error('OBSERVATION_BRANCH_UNSUPPORTED');if(g.limits.maxFuel>o.fuelBudget||g.limits.maxMemoryBytes>o.maxMemoryBytes||!boundedBindings(g.initialTopics.$reducers,g.limits.maxFuel))throw new Error('OBSERVATION_KERNEL_BUDGET_EXCEEDED')}
+    if(!this.#genesis){this.#genesis=await readOperationSequenceGenesis(o.cas,this.#root,fuel);const g=this.#genesis;if(g.fork!==undefined)throw new Error('OBSERVATION_FORK_UNSUPPORTED');if(g.limits.maxFuel>o.fuelBudget||g.limits.maxMemoryBytes>o.maxMemoryBytes||!boundedBindings(g.initialTopics.$reducers,g.limits.maxFuel))throw new Error('OBSERVATION_KERNEL_BUDGET_EXCEEDED')}
     const genesis=this.#genesis
     if(this.#next!==null){
       for(let i=0;i<64 && this.#next!==null;i++){

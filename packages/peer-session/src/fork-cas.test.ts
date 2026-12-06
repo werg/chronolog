@@ -65,6 +65,6 @@ describe('selected fork CAS dependencies', () => {
     const topics = { data: { ref: `cas:sha256-${missing}` } }
     expect([...branchDataRoots(topics)]).toEqual([missing])
     expect(await forkDataNodes(new ContentAddressedStore({ store: new MemoryBytesStore() }), topics)).toEqual([])
-    expect(() => branchDataRoots({}, ['not-a-hash'])).toThrow('BRANCH_CAS_ROOT_INVALID')
+    expect(() => branchDataRoots({}, ['not-a-hash'])).toThrow('FORK_CAS_ROOT_INVALID')
   })
 })

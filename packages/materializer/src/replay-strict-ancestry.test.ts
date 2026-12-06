@@ -95,6 +95,6 @@ describe('independent replay ancestry', () => {
     }, f.key.privateKey)
     const genesis: LogGenesis = { ...effective, fork: { rootLogId: genesisLogId(f.genesis), origins: [origin] } }
     const branch = await createReplayCheckpoint({ genesis, cas: f.cas, inputs: [await f.op(2, genesis)], signedOperation: f.signedOperation })
-    await expect(evaluate(f.cas, branch.derivation, {})).rejects.toThrow('REPLAY_STRICT_BRANCH_PROVENANCE_UNSUPPORTED')
+    await expect(evaluate(f.cas, branch.derivation, {})).rejects.toThrow('REPLAY_STRICT_FORK_PROVENANCE_UNSUPPORTED')
   })
 })

@@ -252,6 +252,6 @@ describe('composed replay checkpoints', () => {
     const drv = decodeDerivationNode((await f.cas.get(parseCasRef(first.derivation.drvRef)))!.bytes)
     await f.cas.deleteNodes([parseCasRef(derivationInput(drv, 'origin')!)], 'private')
     await expect(createReplayCheckpoint({ genesis, cas: f.cas, inputs: [b], signedOperation: f.signedOperation, base: base(first) }))
-      .rejects.toThrow('REPLAY_STRICT_BRANCH_PROVENANCE_UNSUPPORTED')
+      .rejects.toThrow('REPLAY_STRICT_FORK_PROVENANCE_UNSUPPORTED')
   })
 })

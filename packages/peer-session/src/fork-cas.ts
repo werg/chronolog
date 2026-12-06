@@ -11,7 +11,7 @@ export function branchDataRoots(topics: Readonly<Record<string, JsonValue>>, ext
   for (const root of extraRoots) {
     if (HASH.test(root)) roots.add(root)
     else if (CAS_REF.test(root)) roots.add(root.slice(11))
-    else throw new Error('BRANCH_CAS_ROOT_INVALID')
+    else throw new Error('FORK_CAS_ROOT_INVALID')
   }
   const visit = (value: JsonValue): void => {
     if (typeof value === 'string' && CAS_REF.test(value)) roots.add(value.slice(11))

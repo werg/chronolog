@@ -182,7 +182,7 @@ describe('pending control computation', () => {
     expect(victim.controlSnapshot).toBe('pending-verification')
     expect(victim.snapshotProvisional).toBe(false)
     await expect(victim.checkpoint()).rejects.toThrow('CHECKPOINT_SOURCE_INCOMPLETE')
-    await expect(victim.fork()).rejects.toThrow('BRANCH_SOURCE_INCOMPLETE')
+    await expect(victim.fork()).rejects.toThrow('FORK_SOURCE_INCOMPLETE')
   })
 
   it('serves only original-fact reads and access while the candidate remains pending', async () => {

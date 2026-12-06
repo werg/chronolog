@@ -120,7 +120,7 @@ describe('forks with encrypted reducer registries', () => {
     const publication = vi.spyOn(ContentAddressedStore.prototype, 'beginPublication')
     const put = vi.spyOn(ContentAddressedStore.prototype, 'put')
     try {
-      await expect(parent.fork({ topics: ['kept'], mode: 'open' })).rejects.toThrow('BRANCH_PRIVATE_FOLLOW_REQUIRES_TARGET_POLICY')
+      await expect(parent.fork({ topics: ['kept'], mode: 'open' })).rejects.toThrow('FORK_PRIVATE_FOLLOW_REQUIRES_TARGET_POLICY')
       expect(publication).not.toHaveBeenCalled()
       expect(put).not.toHaveBeenCalled()
     } finally { publication.mockRestore(); put.mockRestore() }

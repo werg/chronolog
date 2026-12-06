@@ -200,7 +200,7 @@ export async function projectForkExecutionState(cas: ContentAddressedStore, opti
       for (const [handle, entry] of handles) {
         const prev = mergedHandles.get(handle)
         if (entry.opId !== undefined && prev?.opId !== undefined &&
-            (entry.opId !== prev.opId || entry.payload !== prev.payload)) throw new Error('BRANCH_REQUEST_CONFLICT')
+            (entry.opId !== prev.opId || entry.payload !== prev.payload)) throw new Error('FORK_REQUEST_CONFLICT')
         const effect = mergeEffects(prev?.effect, entry.effect)
         const retained = handleWithEffect(entry.opId === undefined ? prev : entry, effect)
         if (retained !== undefined) mergedHandles.set(handle, retained)

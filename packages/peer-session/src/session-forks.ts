@@ -92,15 +92,15 @@ export class SessionForks {
     const base = this.#d.snapshots.replayBase
     if (base !== null) {
       const node = await this.#d.cas.get(parseCasRef(base.drvRef), this.#d.genesis.privateLog ? 'private' : 'any')
-      check(node !== null, 'BRANCH_HISTORY_UNAVAILABLE')
+      check(node !== null, 'FORK_HISTORY_UNAVAILABLE')
       const drv = decodeDerivationNode(node.bytes)
       const historyRef = drv.profile === 'chronolog-replay-v1' ? derivationInput(drv, 'history') : undefined
-      check(historyRef !== undefined, 'BRANCH_HISTORY_INVALID')
+      check(historyRef !== undefined, 'FORK_HISTORY_INVALID')
       for (const input of await readReplayHistory(this.#d.cas, historyRef)) history.set(bytesToHex(input.opId), input)
     }
     for (const id of this.#d.facts.allKernelInputs(false).keys()) {
       const signed = await this.#d.facts.signedOperation(id)
-      check(signed !== null, `BRANCH_OPERATION_UNAVAILABLE:${id}`)
+      check(signed !== null, `FORK_OPERATION_UNAVAILABLE:${id}`)
       const verified = await verifySignedOperation(signed)
       history.set(id, { ...verified, signed, ...(verified.core.encryptionContext ?? {}) })
     }
@@ -129,25 +129,25 @@ export class SessionForks {
     await this.#d.flushPending()
     return this.#d.serial(async () => {
       const kernel = this.#d.kernel()
-      check(!this.#d.blindHostMode && this.#d.isReader(this.#d.device.identity.publicKey), 'BRANCH_READER_REQUIRED')
-      check(!this.#d.snapshots.provisional && !this.#d.controlSnapshots.provisional && kernel.pendingDependencies.length === 0 && this.#d.facts.undecryptedCount === 0, 'BRANCH_SOURCE_INCOMPLETE')
+      check(!this.#d.blindHostMode && this.#d.isReader(this.#d.device.identity.publicKey), 'FORK_READER_REQUIRED')
+      check(!this.#d.snapshots.provisional && !this.#d.controlSnapshots.provisional && kernel.pendingDependencies.length === 0 && this.#d.facts.undecryptedCount === 0, 'FORK_SOURCE_INCOMPLETE')
       const snapshot = kernel.snapshot()
-      check(options.expectedStateRoot === undefined || snapshot.stateRoot === options.expectedStateRoot, 'BRANCH_SOURCE_CHANGED')
+      check(options.expectedStateRoot === undefined || snapshot.stateRoot === options.expectedStateRoot, 'FORK_SOURCE_CHANGED')
       const mode = options.mode ?? 'closed'
       const sourceConfig = assertValidReducersConfig(snapshot.topics.$reducers)
       const sourceBindings = forkTopicBindings(snapshot.topics, this.#d.genesis.privateLog)
       const suppliedOrigin = options.origin === undefined ? null : options.origin instanceof Uint8Array ? decodeLogGenesis(options.origin) : options.origin
       const originBindings = suppliedOrigin === null ? {} : forkTopicBindings(suppliedOrigin.initialTopics, suppliedOrigin.privateLog)
       const selected: readonly string[] = options.topics ?? Object.keys(sourceBindings).filter(topic => isApplicationTopic(topic) && (suppliedOrigin === null || originBindings[topic] !== undefined))
-      check(selected.length === new Set(selected).size && selected.every(topic => !isControlTopic(topic) && sourceBindings[topic] !== undefined), 'BRANCH_TOPIC_SELECTION_INVALID')
+      check(selected.length === new Set(selected).size && selected.every(topic => !isControlTopic(topic) && sourceBindings[topic] !== undefined), 'FORK_TOPIC_SELECTION_INVALID')
       // The standard follow rule stores its exact topic allowlist in public admission state.
       // Hidden bindings need an explicitly designed private target policy, never that preset.
-      check(mode !== 'open' || !this.#d.genesis.privateLog || selected.every(topic => options.removeTopics?.includes(topic) || sourceConfig.topics[topic] !== undefined), 'BRANCH_PRIVATE_FOLLOW_REQUIRES_TARGET_POLICY')
+      check(mode !== 'open' || !this.#d.genesis.privateLog || selected.every(topic => options.removeTopics?.includes(topic) || sourceConfig.topics[topic] !== undefined), 'FORK_PRIVATE_FOLLOW_REQUIRES_TARGET_POLICY')
       const checkpoint = await this.#d.replayCheckpoint({
         partition: 'log', inputs: [...this.#d.facts.allKernelInputs(false).values()], materialized: kernel,
         ...this.#base(),
       })
-      check(checkpoint.snapshot.stateRoot === snapshot.stateRoot && checkpoint.snapshot.historyDigest === snapshot.historyDigest, 'BRANCH_SOURCE_REPLAY_MISMATCH')
+      check(checkpoint.snapshot.stateRoot === snapshot.stateRoot && checkpoint.snapshot.historyDigest === snapshot.historyDigest, 'FORK_SOURCE_REPLAY_MISMATCH')
       const sourceCheckpoint: ForkCheckpoint = { historyRef: checkpoint.historyRef, derivation: { ...checkpoint.derivation } }
       const publication = await this.#d.cas.beginPublication()
       try {
@@ -157,7 +157,7 @@ export class SessionForks {
         }
         const fresh = options.origin === undefined ? await createLogGenesis({ creator, privateLog: this.#d.genesis.privateLog, enableForks: true }) : null
         const origin = fresh?.genesis ?? suppliedOrigin!
-        check(mode !== 'open' || origin.privateLog === this.#d.genesis.privateLog, 'BRANCH_FOLLOW_PARTITION_MISMATCH')
+        check(mode !== 'open' || origin.privateLog === this.#d.genesis.privateLog, 'FORK_FOLLOW_PARTITION_MISMATCH')
         if (fresh !== null) await publication.cas.putManyVerified(fresh.casNodes)
         if (options.casNodes !== undefined) await publication.cas.putManyVerified(options.casNodes)
         const originConfig = assertValidReducersConfig(origin.initialTopics.$reducers)
@@ -228,7 +228,7 @@ export class SessionForks {
         }
         const admission = topics.$admission as Readonly<Record<string, JsonValue>> | undefined
         if (options.mode !== undefined) {
-          check(config.topics.$admission?.module === 'chronolog/admission', 'BRANCH_CUSTOM_ADMISSION_REQUIRES_TARGET_POLICY')
+          check(config.topics.$admission?.module === 'chronolog/admission', 'FORK_CUSTOM_ADMISSION_REQUIRES_TARGET_POLICY')
           topics.$admission = { ...admission, logTargets: {
             sources: mode === 'open' ? [{ logId: this.#d.logId, topics: selected.filter(topic => destinationBindings[topic] !== undefined) }] : [],
             ...(config.topics.$forks === undefined ? {} : { registryTopic: '$forks' }),
@@ -260,7 +260,7 @@ export class SessionForks {
           })
           topics.$keys = { ...keys, groups: Object.fromEntries(Object.entries(groups).map(([group, state]) => [group, { ...state, members: recipients[group] ?? [] }])) } as unknown as JsonValue
         }
-        check(options.execution === undefined || options.execution === 'project' || options.execution === 'reset', 'BRANCH_EXECUTION_POLICY_INVALID')
+        check(options.execution === undefined || options.execution === 'project' || options.execution === 'reset', 'FORK_EXECUTION_POLICY_INVALID')
         const copied = [...new Set([...selected, ...inheritedMetadata])].filter(topic => destinationBindings[topic] !== undefined && !options.removeTopics?.includes(topic))
         await kernel.commitExecutionState()
         const projectedExecution = await projectForkExecutionState(publication.cas, {
@@ -279,7 +279,7 @@ export class SessionForks {
         const originTimestamp = parentOrigin === undefined ? 0n : verifyForkOrigin(parentOrigin).core.authorTimestampMs
         const minimum = (originTimestamp > maxTimestamp ? originTimestamp : maxTimestamp) + 1n
         const timestamp = options.authorTimestampMs ?? (BigInt(Date.now()) > minimum ? BigInt(Date.now()) : minimum)
-        check(timestamp >= minimum, 'BRANCH_ORIGIN_PRECEDES_SOURCE')
+        check(timestamp >= minimum, 'FORK_ORIGIN_PRECEDES_SOURCE')
         const fork = await createForkGenesis({
           parent: this.#d.genesis, identity: this.#d.device.identity, initialTopics: topics, privateLog: origin.privateLog, limits: origin.limits,
           executionState,
@@ -300,14 +300,14 @@ export class SessionForks {
 
   /** Relay original signatures into this log; encrypted transport uses this log's current keys. */
   async followOperations(operations: readonly Uint8Array[]): Promise<void> {
-    check(operations.length <= 100_000, 'BRANCH_HISTORY_LIMIT')
+    check(operations.length <= 100_000, 'FORK_HISTORY_LIMIT')
     await this.#d.flushPending()
     const publicOps: Uint8Array[] = [], encryptedEnvelopes: Uint8Array[] = []
     for (const bytes of operations) {
       const signed = decodeSignedOperation(bytes)
       const { core, opId } = await verifySignedOperation(signed)
       if (core.visibility === 'public') { publicOps.push(bytes.slice()); continue }
-      check(this.#d.genesis.privateLog && this.#d.isReader(this.#d.device.identity.publicKey), 'BRANCH_READER_REQUIRED')
+      check(this.#d.genesis.privateLog && this.#d.isReader(this.#d.device.identity.publicKey), 'FORK_READER_REQUIRED')
       const group = core.encryptionContext!.group
       const epoch = this.#d.keyGroups.currentEpoch(group)
       const epochKey = this.#d.keyGroups.groupKey(group, epoch)
@@ -321,7 +321,7 @@ export class SessionForks {
 
   /** Install fresh keys and provision each group to its explicitly planned destination audience. */
   async initializeKeys(keys: Readonly<Record<string, Uint8Array>>, options: OpOptions = {}): Promise<readonly MaterializedOperation[]> {
-    check(this.#d.genesis.fork !== undefined, 'BRANCH_REQUIRED')
+    check(this.#d.genesis.fork !== undefined, 'FORK_REQUIRED')
     for (const [group, key] of Object.entries(keys)) await this.#d.installEpochKey(0, key, group)
     await this.#d.retryMaterialization()
     const results: MaterializedOperation[] = []
@@ -349,7 +349,7 @@ export class SessionForks {
     await this.#d.flushPending()
     const config = assertValidReducersConfig(this.#d.topic('$reducers'))
     const admission = config.topics.$admission
-    check(admission?.module === 'chronolog/admission' && ['attestedAdmission', 'openAdmission', 'multisigAdmission'].includes(admission.export ?? ''), 'BRANCH_CUSTOM_ADMISSION_REQUIRES_TARGET_HOOK')
+    check(admission?.module === 'chronolog/admission' && ['attestedAdmission', 'openAdmission', 'multisigAdmission'].includes(admission.export ?? ''), 'FORK_CUSTOM_ADMISSION_REQUIRES_TARGET_HOOK')
     const state = this.#d.topic('$admission') as Readonly<Record<string, JsonValue>>
     const prior = state.logTargets !== null && typeof state.logTargets === 'object' && !Array.isArray(state.logTargets)
       ? state.logTargets as Readonly<Record<string, JsonValue>> : {}
@@ -369,7 +369,7 @@ export class SessionForks {
   /** A verified child origin becomes a parent-community notice; this grants no merge permission. */
   register(input: { readonly genesisBytes: Uint8Array; readonly label?: string }, options: OpOptions = {}): Promise<ApplicationOperation> {
     const info = inspectFork(input.genesisBytes)
-    check(info.parentLogId === this.#d.logId && info.originHash !== undefined, 'BRANCH_PARENT_MISMATCH')
+    check(info.parentLogId === this.#d.logId && info.originHash !== undefined, 'FORK_PARENT_MISMATCH')
     return this.#d.submit({ visibility: 'public', awaitMaterialized: true, ...opFields(options), updates: [{ topic: '$forks', input: {
       command: 'register', arguments: { logId: info.logId, parentLogId: info.parentLogId, originHash: info.originHash,
         ...(input.label === undefined ? {} : { label: input.label }),
@@ -384,7 +384,7 @@ export class SessionForks {
   /** Export immutable signed originals, in canonical order, without shipping unrelated history. */
   async exportOperations(options: { readonly opIds?: readonly string[]; readonly includeControl?: boolean } = {}): Promise<readonly Uint8Array[]> {
     await this.#d.flushPending()
-    check(this.#d.isReader(this.#d.device.identity.publicKey) && !this.#d.blindHostMode, 'BRANCH_READER_REQUIRED')
+    check(this.#d.isReader(this.#d.device.identity.publicKey) && !this.#d.blindHostMode, 'FORK_READER_REQUIRED')
     const requested = options.opIds === undefined ? null : new Set(options.opIds)
     const out: Uint8Array[] = []
     for (const input of await this.#sourceHistory()) {
@@ -402,7 +402,7 @@ export class SessionForks {
       out.push(encodeSignedOperation(input.signed))
       requested?.delete(id)
     }
-    check(requested === null || requested.size === 0, `BRANCH_OPERATION_NOT_EXPORTABLE:${[...(requested ?? [])].join(',')}`)
+    check(requested === null || requested.size === 0, `FORK_OPERATION_NOT_EXPORTABLE:${[...(requested ?? [])].join(',')}`)
     return out
   }
 
@@ -434,7 +434,7 @@ export class SessionForks {
   async cherryPick(bytes: Uint8Array, options: OpOptions = {}): Promise<ApplicationOperation> {
     const signed = decodeSignedOperation(bytes)
     const original = await verifySignedOperation(signed)
-    check(original.core.importedFrom === undefined, 'BRANCH_NESTED_IMPORT_REQUIRES_ORIGINAL')
+    check(original.core.importedFrom === undefined, 'FORK_NESTED_IMPORT_REQUIRES_ORIGINAL')
     await this.#d.flushPending()
     return this.#d.submit({
       ...opFields(options), operationId: options.operationId ?? `cherry-pick:${bytesToHex(original.opId)}`,
@@ -450,7 +450,7 @@ export class SessionForks {
     await this.#d.flushPending()
     const inclusion = { historyRef: input.historyRef, ...(input.opIds === undefined ? {} : { opIds: [...new Set(input.opIds)].sort() }) }
     const resolved = await resolveHistoryInclusion(this.#d.cas, inclusion)
-    check(resolved.leaves.length > 0, 'BRANCH_HISTORY_EMPTY')
+    check(resolved.leaves.length > 0, 'FORK_HISTORY_EMPTY')
     const visibility = resolved.leaves[0]!.core.visibility
     check(resolved.leaves.every(entry => entry.core.visibility === visibility), 'OPERATION_CROSS_PARTITION_FORBIDDEN')
     check(this.#d.genesis.privateLog || visibility === 'public', 'PUBLIC_LOG_PRIVATE_HISTORY_FORBIDDEN')
@@ -479,7 +479,7 @@ export class SessionForks {
   }
 
   async #prepareMerge(input: { readonly operations: readonly Uint8Array[]; readonly opIds?: readonly string[] }) {
-    check(input.operations.length <= 10_000, 'BRANCH_MERGE_LIMIT')
+    check(input.operations.length <= 10_000, 'FORK_MERGE_LIMIT')
     const selected = input.opIds === undefined ? null : new Set(input.opIds)
     const unique = new Set<string>()
     const candidates = []
@@ -492,8 +492,8 @@ export class SessionForks {
       unique.add(id)
       candidates.push({ signed, ...verified, id })
     }
-    check(selected === null || [...selected].every(id => unique.has(id)), 'BRANCH_SELECTION_MISSING')
-    check(candidates.length > 0, 'BRANCH_HISTORY_EMPTY')
+    check(selected === null || [...selected].every(id => unique.has(id)), 'FORK_SELECTION_MISSING')
+    check(candidates.length > 0, 'FORK_HISTORY_EMPTY')
     candidates.sort((a, b) => compareOperationOrder({ ...a.core, opId: a.opId }, { ...b.core, opId: b.opId }))
     const partition = candidates.some(entry => entry.core.visibility === 'encrypted') ? 'private' : 'public'
     const publication = await this.#d.cas.beginPublication()

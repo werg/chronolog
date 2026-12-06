@@ -82,8 +82,8 @@ describe('private branch projection security island', () => {
             }
             // A valid commitment for one partition cannot be reused as decrypted state for
             // another, and a changed plaintext must not survive the origin commitment.
-            expect(() => verifyForkInitialState(branch.genesis, groupState, groups[1 - groupIndex])).toThrow('BRANCH_BOOTSTRAP_GROUP_MISMATCH')
-            expect(() => verifyForkInitialState(branch.genesis, { ...groupState, topics: { ...groupState.topics, [chosen[0]!]: { value: -1 } } }, group)).toThrow('BRANCH_BOOTSTRAP_STATE_MISMATCH')
+            expect(() => verifyForkInitialState(branch.genesis, groupState, groups[1 - groupIndex])).toThrow('FORK_BOOTSTRAP_GROUP_MISMATCH')
+            expect(() => verifyForkInitialState(branch.genesis, { ...groupState, topics: { ...groupState.topics, [chosen[0]!]: { value: -1 } } }, group)).toThrow('FORK_BOOTSTRAP_STATE_MISMATCH')
           }
         }
       }), { seed: 20261203, numRuns: 20, examples: [

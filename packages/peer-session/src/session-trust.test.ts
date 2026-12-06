@@ -91,7 +91,7 @@ describe('snapshot trust (S1/S2)', () => {
     // Unverified state is never re-exported or persisted.
     expect(await victim.exportMaterializedSnapshot()).toBeNull()
     await expect(victim.checkpoint()).rejects.toThrow('CHECKPOINT_SOURCE_INCOMPLETE')
-    await expect(victim.fork()).rejects.toThrow('BRANCH_SOURCE_INCOMPLETE')
+    await expect(victim.fork()).rejects.toThrow('FORK_SOURCE_INCOMPLETE')
 
     await victim.mergeFacts({ ...facts, casNodes: [], retentions: [] })
     // Verification runs in the background once every covered op is held; wait for it.

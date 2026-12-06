@@ -78,7 +78,7 @@ function failure(error: unknown): PreparationFailure | null {
     return { kind: 'unsupported', reason: 'execution-runtime-stopped' }
   if (error instanceof Error && new Set([
     'OBSERVATION_KERNEL_BUDGET_EXCEEDED', 'OBSERVATION_KERNEL_UNBOUNDED_FUEL',
-    'OBSERVATION_KERNEL_COMPOSITION_UNSUPPORTED', 'OBSERVATION_BRANCH_UNSUPPORTED',
+    'OBSERVATION_KERNEL_COMPOSITION_UNSUPPORTED', 'OBSERVATION_FORK_UNSUPPORTED',
     'OBSERVATION_EXPOSURE_DEPENDENCY_UNSUPPORTED',
   ]).has(error.message)) return { kind: 'unsupported', reason: 'observation-replay-capability' }
   if (error instanceof Error && (error.message === 'CAS_BLOB_READ_LIMIT_EXCEEDED' || error.message === 'INTERPRETATION_PROPOSAL_BUDGET'))
@@ -300,7 +300,7 @@ export class PreparedInterpretation {
       kernel?.dispose()
       const classified = failure(error)
       if (classified !== null) return classified
-      if (error instanceof Error && (error.message.startsWith('INTERPRETATION_') || error.message.startsWith('OBSERVATION_') || error.message.startsWith('BRANCH_') ||
+      if (error instanceof Error && (error.message.startsWith('INTERPRETATION_') || error.message.startsWith('OBSERVATION_') || error.message.startsWith('FORK_') ||
           error.name === 'ProtocolError' || error.name === 'CanonicalError')) return { kind: 'invalid', reason: error.message }
       throw error // Storage faults and unexpected runtime failures remain observable and retryable.
     }

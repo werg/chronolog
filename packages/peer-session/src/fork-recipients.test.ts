@@ -60,11 +60,11 @@ describe('fork envelope recipient planning', () => {
 
   it('fails closed on malformed audiences, unknown groups or recipients outside the child readership', () => {
     const base = { groupIds: ['default', FLAT_GROUP], childReaders: [CREATOR], creator: CREATOR, sourceKeys }
-    expect(() => planForkGroupRecipients({ ...base, overrides: { [FLAT_GROUP]: [NEW_READER] } })).toThrow('BRANCH_GROUP_RECIPIENT_NOT_READER')
-    expect(() => planForkGroupRecipients({ ...base, overrides: { [NEW_GROUP]: [CREATOR] } })).toThrow('BRANCH_GROUP_UNKNOWN')
-    expect(() => planForkGroupRecipients({ ...base, overrides: { [FLAT_GROUP]: ['bad'] } })).toThrow('BRANCH_GROUP_RECIPIENTS_INVALID')
-    expect(() => planForkGroupRecipients({ ...base, childReaders: [] })).toThrow('BRANCH_CREATOR_READER_REQUIRED')
-    expect(() => planForkGroupRecipients({ ...base, childReaders: ['bad', CREATOR] })).toThrow('BRANCH_READERS_INVALID')
-    expect(() => planForkGroupRecipients({ ...base, groupIds: ['all'] })).toThrow('BRANCH_GROUP_INVALID')
+    expect(() => planForkGroupRecipients({ ...base, overrides: { [FLAT_GROUP]: [NEW_READER] } })).toThrow('FORK_GROUP_RECIPIENT_NOT_READER')
+    expect(() => planForkGroupRecipients({ ...base, overrides: { [NEW_GROUP]: [CREATOR] } })).toThrow('FORK_GROUP_UNKNOWN')
+    expect(() => planForkGroupRecipients({ ...base, overrides: { [FLAT_GROUP]: ['bad'] } })).toThrow('FORK_GROUP_RECIPIENTS_INVALID')
+    expect(() => planForkGroupRecipients({ ...base, childReaders: [] })).toThrow('FORK_CREATOR_READER_REQUIRED')
+    expect(() => planForkGroupRecipients({ ...base, childReaders: ['bad', CREATOR] })).toThrow('FORK_READERS_INVALID')
+    expect(() => planForkGroupRecipients({ ...base, groupIds: ['all'] })).toThrow('FORK_GROUP_INVALID')
   })
 })

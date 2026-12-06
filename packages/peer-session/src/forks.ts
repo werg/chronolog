@@ -131,8 +131,8 @@ export async function createForkGenesis(options: CreateForkGenesisOptions): Prom
   const lineage = genesisLineage(parent)
   const parentLogId = bytesToHex(genesisLogId(parent))
   const mode = options.mode ?? 'closed'
-  check(mode === 'closed' || mode === 'open', 'BRANCH_MODE_INVALID')
-  check(options.label === undefined || (typeof options.label === 'string' && options.label.length <= 128), 'BRANCH_LABEL_INVALID')
+  check(mode === 'closed' || mode === 'open', 'FORK_MODE_INVALID')
+  check(options.label === undefined || (typeof options.label === 'string' && options.label.length <= 128), 'FORK_LABEL_INVALID')
   const topics = structuredClone(options.initialTopics) as Record<string, JsonValue>
   const privateLog = options.privateLog ?? parent.privateLog
   const bindings = forkTopicBindings(topics, privateLog)
@@ -152,12 +152,12 @@ export async function createForkGenesis(options: CreateForkGenesisOptions): Prom
   const extraCas: SessionCasNode[] = []
   const groupEpochKeys: Record<string, Uint8Array> = {}
   const executionState: Record<string, string> = { ...options.executionState }
-  check(Object.entries(executionState).every(([group, root]) => (group === 'public' || (privateLog && isKeyGroupId(group))) && /^cas:sha256-[0-9a-f]{64}$/u.test(root)), 'BRANCH_EXECUTION_STATE_INVALID')
+  check(Object.entries(executionState).every(([group, root]) => (group === 'public' || (privateLog && isKeyGroupId(group))) && /^cas:sha256-[0-9a-f]{64}$/u.test(root)), 'FORK_EXECUTION_STATE_INVALID')
   if (privateLog) {
     const byGroup: Record<string, Record<string, JsonValue>> = {}
     for (const [topic, value] of Object.entries(topics)) {
       if (isControlTopic(topic)) continue
-      check(bindings[topic] !== undefined, `BRANCH_UNBOUND_TOPIC:${topic}`)
+      check(bindings[topic] !== undefined, `FORK_UNBOUND_TOPIC:${topic}`)
       const group = bindings[topic].group ?? selfIdentifiedGroupOf(topic) ?? 'default'
       ;(byGroup[group] ??= {})[topic] = value
       delete topics[topic]
@@ -195,7 +195,7 @@ export async function createForkGenesis(options: CreateForkGenesisOptions): Prom
     topics.$keys = { ...keys, groups }
   }
   const sourceHistoryRef = options.sourceCheckpoint.historyRef
-  check(typeof sourceHistoryRef === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(sourceHistoryRef), 'BRANCH_SOURCE_HISTORY_REQUIRED')
+  check(typeof sourceHistoryRef === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(sourceHistoryRef), 'FORK_SOURCE_HISTORY_REQUIRED')
   const base: LogGenesis = { version: 1, privateLog, initialTopics: topics, limits: options.limits ?? parent.limits, salt,
     ...(executionState.public === undefined ? {} : { executionState: { public: executionState.public } }),
   }
@@ -241,17 +241,17 @@ export async function openForkInitialState(options: {
     }
     if (raw === null) { options.onMissing?.(descriptor.ref.slice(11)); continue }
     const value = decodeCanonicalCbor(raw, DEFAULT_DECODE_LIMITS)
-    check(Array.isArray(value) && value.length === 3 && value[0] === 2n && value[1] instanceof Uint8Array && value[2] instanceof Uint8Array, 'BRANCH_BOOTSTRAP_INVALID')
+    check(Array.isArray(value) && value.length === 3 && value[0] === 2n && value[1] instanceof Uint8Array && value[2] instanceof Uint8Array, 'FORK_BOOTSTRAP_INVALID')
     const plaintext = await decryptEpochPayload(key, { epoch: 0n, nonce: value[1], ciphertext: value[2] }, bootstrapAad(options.genesis.salt, group, descriptor.stateHash))
     const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext))
-    check(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length === 2, 'BRANCH_BOOTSTRAP_INVALID')
+    check(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length === 2, 'FORK_BOOTSTRAP_INVALID')
     const payload = parsed as { topics?: unknown; executionRoot?: unknown }
     check(payload.topics !== null && typeof payload.topics === 'object' && !Array.isArray(payload.topics) &&
-      (payload.executionRoot === null || typeof payload.executionRoot === 'string'), 'BRANCH_BOOTSTRAP_INVALID')
+      (payload.executionRoot === null || typeof payload.executionRoot === 'string'), 'FORK_BOOTSTRAP_INVALID')
     const clean: Record<string, JsonValue> = {}
     for (const [topic, state] of Object.entries(payload.topics)) clean[topic] = normalizeJsonValue(state)
     const root = payload.executionRoot
-    check(forkStateHash(clean, root ?? undefined) === descriptor.stateHash, 'BRANCH_BOOTSTRAP_STATE_MISMATCH')
+    check(forkStateHash(clean, root ?? undefined) === descriptor.stateHash, 'FORK_BOOTSTRAP_STATE_MISMATCH')
     const verified = verifyForkInitialState(options.genesis, { topics: clean, executionState: root === null ? {} : { [group]: root } }, group)
     Object.assign(opened, verified.topics)
     Object.assign(executionState, verified.executionState)

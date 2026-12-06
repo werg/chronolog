@@ -15,7 +15,7 @@ export interface ForkInitialState {
 }
 
 export function forkStateHash(topics: Readonly<Record<string, JsonValue>>, executionRoot?: string): string {
-  if (executionRoot !== undefined && !/^cas:sha256-[0-9a-f]{64}$/u.test(executionRoot)) throw new Error('BRANCH_BOOTSTRAP_EXECUTION_INVALID')
+  if (executionRoot !== undefined && !/^cas:sha256-[0-9a-f]{64}$/u.test(executionRoot)) throw new Error('FORK_BOOTSTRAP_EXECUTION_INVALID')
   return bytesToHex(sha256Sync(encodeCanonicalCbor(['chronolog/fork-state/v2', encodeCanonicalJsonCbor(topics), executionRoot ?? null])))
 }
 
@@ -25,14 +25,14 @@ export function forkBootstrapGroups(genesis: LogGenesis): Readonly<Record<string
   if (registry === null || registry === undefined || typeof registry !== 'object' || Array.isArray(registry)) return {}
   const raw = (registry as Readonly<Record<string, JsonValue>>).bootstrap
   if (raw === undefined) return {}
-  if (!genesis.privateLog || raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('BRANCH_BOOTSTRAP_INVALID')
+  if (!genesis.privateLog || raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('FORK_BOOTSTRAP_INVALID')
   const out: Record<string, ForkBootstrapGroup> = {}
   for (const [group, value] of Object.entries(raw)) {
-    if (!isKeyGroupId(group) || value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('BRANCH_BOOTSTRAP_INVALID')
+    if (!isKeyGroupId(group) || value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('FORK_BOOTSTRAP_INVALID')
     const v = value as Readonly<Record<string, JsonValue>>
     if (typeof v.ref !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(v.ref) ||
         typeof v.stateHash !== 'string' || !/^[0-9a-f]{64}$/u.test(v.stateHash) ||
-        typeof v.keyCommitment !== 'string' || !/^[0-9a-f]{64}$/u.test(v.keyCommitment)) throw new Error('BRANCH_BOOTSTRAP_INVALID')
+        typeof v.keyCommitment !== 'string' || !/^[0-9a-f]{64}$/u.test(v.keyCommitment)) throw new Error('FORK_BOOTSTRAP_INVALID')
     out[group] = { ref: v.ref, stateHash: v.stateHash, keyCommitment: v.keyCommitment }
   }
   return out
@@ -62,29 +62,29 @@ export function forkTopicBindings(topics: Readonly<Record<string, JsonValue>>, p
 /** Validate decrypted origin state before a kernel treats it as genesis state. */
 export function verifyForkInitialState(genesis: LogGenesis, state: ForkInitialState, expectedGroup?: string): ForkInitialState {
   const descriptors = forkBootstrapGroups(genesis)
-  if (Object.keys(state.topics).some(isControlTopic)) throw new Error('BRANCH_BOOTSTRAP_TOPIC_INVALID')
+  if (Object.keys(state.topics).some(isControlTopic)) throw new Error('FORK_BOOTSTRAP_TOPIC_INVALID')
   const bindings = forkTopicBindings({ ...genesis.initialTopics, ...state.topics }, genesis.privateLog)
   const groups: Record<string, Record<string, JsonValue>> = {}
   for (const [topic, value] of Object.entries(state.topics)) {
-    if (isControlTopic(topic) || bindings[topic] === undefined) throw new Error('BRANCH_BOOTSTRAP_TOPIC_INVALID')
+    if (isControlTopic(topic) || bindings[topic] === undefined) throw new Error('FORK_BOOTSTRAP_TOPIC_INVALID')
     const group = bindings[topic].group ?? selfIdentifiedGroupOf(topic) ?? 'default'
-    if (expectedGroup !== undefined && group !== expectedGroup) throw new Error('BRANCH_BOOTSTRAP_GROUP_MISMATCH')
-    if (descriptors[group] === undefined) throw new Error('BRANCH_BOOTSTRAP_GROUP_INVALID')
+    if (expectedGroup !== undefined && group !== expectedGroup) throw new Error('FORK_BOOTSTRAP_GROUP_MISMATCH')
+    if (descriptors[group] === undefined) throw new Error('FORK_BOOTSTRAP_GROUP_INVALID')
     const normalized = normalizeJsonValue(value)
-    if (encodeCanonicalJsonCbor(normalized).length > genesis.limits.maxTopicStateBytes) throw new Error('BRANCH_BOOTSTRAP_TOPIC_TOO_LARGE')
+    if (encodeCanonicalJsonCbor(normalized).length > genesis.limits.maxTopicStateBytes) throw new Error('FORK_BOOTSTRAP_TOPIC_TOO_LARGE')
     ;(groups[group] ??= {})[topic] = normalized
   }
   const executionState: Record<string, string> = {}
   for (const [group, root] of Object.entries(state.executionState)) {
-    if (expectedGroup !== undefined && group !== expectedGroup) throw new Error('BRANCH_BOOTSTRAP_GROUP_MISMATCH')
+    if (expectedGroup !== undefined && group !== expectedGroup) throw new Error('FORK_BOOTSTRAP_GROUP_MISMATCH')
     if (!isKeyGroupId(group) || descriptors[group] === undefined || typeof root !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(root)) {
-      throw new Error('BRANCH_BOOTSTRAP_EXECUTION_INVALID')
+      throw new Error('FORK_BOOTSTRAP_EXECUTION_INVALID')
     }
     executionState[group] = root
     groups[group] ??= {}
   }
   for (const [group, values] of Object.entries(groups)) {
-    if (forkStateHash(values, executionState[group]) !== descriptors[group]!.stateHash) throw new Error('BRANCH_BOOTSTRAP_STATE_MISMATCH')
+    if (forkStateHash(values, executionState[group]) !== descriptors[group]!.stateHash) throw new Error('FORK_BOOTSTRAP_STATE_MISMATCH')
   }
   return { topics: Object.assign({}, ...Object.values(groups)) as Readonly<Record<string, JsonValue>>, executionState }
 }
