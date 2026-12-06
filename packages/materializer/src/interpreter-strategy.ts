@@ -1,8 +1,11 @@
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, utf8 } from '@chronolog/canonical'
 import type { InterpretationMode, JsonValue, LogGenesis } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { MissingDependencyError } from './quickjs-sandbox.js'
 import type { VerifiedObservationContext } from './observation-context.js'
+import { scopedInterpretationContext } from './interpretation-context.js'
+import { STD_INTERPRETATION_SOURCE } from './std/interpretation.js'
+import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
 import {
   canUseChronologicalIndex,
   compareOrderKey,
@@ -13,33 +16,42 @@ import {
   interpretationMode,
   isPrefixStableInterpreter,
   usesStandardSettlementOrder,
+  InterpretationFailure,
   type DerivedInterpretation,
   type InterpretationEnvironment,
   type OrderKeyTuple,
 } from './interpretation-program.js'
-import { InterpretationFailure } from './interpretation-program.js'
 import type { ReducerSandbox } from './reducer-host.js'
 import type { KernelOperationInput, KernelSettlementBatch } from './kernel.js'
 
-export interface InterpreterPlanParams {
+const STD_INTERPRETATION_BYTES = utf8(STD_INTERPRETATION_SOURCE)
+
+export type InterpreterKind = 'chronological' | 'order-key' | 'append-only' | 'derive'
+
+/** Immutable host environment supplied once when instantiating an `InterpreterStrategy`. */
+export interface InterpreterHostConfig {
   readonly genesis: LogGenesis
   readonly logId: string
   readonly sandbox: ReducerSandbox
   readonly cas: ContentAddressedStore
   readonly blindHostMode: boolean
-  readonly inputs: readonly KernelOperationInput[]
-  readonly originalInputs: readonly KernelOperationInput[]
   readonly environment: InterpretationEnvironment
   readonly observations?: VerifiedObservationContext
   readonly verificationMaxFuel?: number
+  readonly opIdHexOf: (input: KernelOperationInput) => string
+  readonly visibilityOf: (input: KernelOperationInput) => 'public' | 'encrypted'
+  readonly compareChronological: (a: KernelOperationInput, b: KernelOperationInput) => number
+}
+
+/** Per-pass mutable inputs passed to `InterpreterStrategy.plan()`. */
+export interface InterpreterPassInput {
+  readonly inputs: readonly KernelOperationInput[]
+  readonly originalInputs: readonly KernelOperationInput[]
   readonly frontierOrderLength: number
   readonly frontierOpIds: ReadonlySet<string>
   readonly fixedInterpretationInputs: readonly KernelOperationInput[] | null
   readonly fixedPlan: () => Promise<DerivedInterpretation>
   readonly settlementBatches?: readonly KernelSettlementBatch[]
-  readonly opIdHexOf: (input: KernelOperationInput) => string
-  readonly visibilityOf: (input: KernelOperationInput) => 'public' | 'encrypted'
-  readonly compareChronological: (a: KernelOperationInput, b: KernelOperationInput) => number
 }
 
 export interface InterpreterPlanResult {
@@ -49,106 +61,134 @@ export interface InterpreterPlanResult {
 }
 
 /**
- * Pluggable interpretation strategy separating the 4 execution modes
- * (`chronological`, `order-key`, `append-only`, `derive`) cleanly from `TopicKernel`.
+ * Self-contained plug-in interpreter strategy owning:
+ * - CAS preparation (`prepare`),
+ * - per-pass selection/keying (`plan`),
+ * - ordered index maintenance (`order`, `dropPrefix`, `resetIndex`, `reset`), and
+ * - partition context scoping (`contextFor`, `publicContextFor`).
+ *
+ * `TopicKernel` holds inputs, delegates ordering/context to this strategy, applies ops, and folds.
  */
 export interface InterpreterStrategy {
+  readonly kind: InterpreterKind
   readonly mode: InterpretationMode
   /** True when the strategy supports suffix-only folding and incremental checkpoints. */
   readonly foldable: boolean
-  /** True when `TopicKernel` sorts eligible inputs via `SortedInputIndex(compare)`. */
-  readonly usesSortedIndex: boolean
-  /** True when `TopicKernel` evaluates public and private partitions separately. */
-  readonly partitioned: boolean
   /** Structural stability guarantee under `executionEnvironment: 'on-log'`. */
   readonly stability: 'prefix' | 'membership'
-  /** True when the standard `chronolog/interpretation` module must be ensured in CAS. */
-  readonly needsStandardModuleInCas: boolean
-  /** Strict weak ordering comparator used when `usesSortedIndex` is true. */
-  compare(a: KernelOperationInput, b: KernelOperationInput, opIdHexOf: (input: KernelOperationInput) => string, fallback: (a: KernelOperationInput, b: KernelOperationInput) => number): number
+  /** True when the empty-input interpretation description is known immediately at genesis. */
+  readonly hasEmptyInitialDescription: boolean
+  /** Ensure any required standard interpretation CAS module is stored once. */
+  prepare(): Promise<void>
+  /** Compute selection, context, and any missing-input requirements for this materialization pass. */
+  plan(pass: InterpreterPassInput): Promise<InterpreterPlanResult>
   /** True when a fact was deterministically omitted (e.g., `orderKey === null` or per-fact failure). */
   isOmitted(opIdHex: string): boolean
-  /** Clear incremental caches when the kernel resets its logs. */
+  /** Order eligible entries using the strategy's own index or explicit selection sequence. */
+  order(entries: readonly SortedInputEntry<KernelOperationInput>[], selection?: readonly string[]): KernelOperationInput[]
+  /** Drop a folded prefix of length `k` from any incremental sorted index. */
+  dropPrefix(k: number): void
+  /** Reset only the sorted index (used during unfold without discarding pure per-fact caches). */
+  resetIndex(): void
+  /** Clear all strategy state when the kernel resets its logs. */
   reset(): void
-  /** Compute selection, context, and any missing-input requirements for this materialization pass. */
-  plan(params: InterpreterPlanParams): Promise<InterpreterPlanResult>
+  /** Project the executing interpretation context for an invocation in `partition` (`'public'` or group id). */
+  contextFor(context: JsonValue, partition: string): JsonValue
+  /** Project the public interpretation context for nested public control queries (undefined when unpartitioned). */
+  publicContextFor(context: JsonValue): JsonValue | undefined
 }
 
-/** Fast native `(authorTimestampMs, author, opId)` index — zero VM overhead. */
+/** Fast native `(authorTimestampMs, author, opId)` strategy — zero VM overhead. */
 export class ChronologicalStrategy implements InterpreterStrategy {
+  readonly kind: InterpreterKind = 'chronological'
   readonly mode: InterpretationMode = 'order-key'
   readonly foldable = true
-  readonly usesSortedIndex = true
-  readonly partitioned = false
   readonly stability = 'prefix' as const
-  readonly needsStandardModuleInCas = true
+  readonly hasEmptyInitialDescription = true
+  readonly #host: InterpreterHostConfig
+  readonly #index: SortedInputIndex<KernelOperationInput>
+  #prepared = false
 
-  compare(a: KernelOperationInput, b: KernelOperationInput, _opIdHexOf: (input: KernelOperationInput) => string, fallback: (a: KernelOperationInput, b: KernelOperationInput) => number): number {
-    return fallback(a, b)
+  constructor(host: InterpreterHostConfig) {
+    this.#host = host
+    this.#index = new SortedInputIndex<KernelOperationInput>(host.compareChronological)
   }
 
-  isOmitted(_opIdHex: string): boolean { return false }
-  reset(): void { /* stateless */ }
+  async prepare(): Promise<void> {
+    if (this.#prepared) return
+    await this.#host.cas.put(STD_INTERPRETATION_BYTES, [], 'public')
+    this.#prepared = true
+  }
 
-  plan(params: InterpreterPlanParams): Promise<InterpreterPlanResult> {
+  plan(_pass: InterpreterPassInput): Promise<InterpreterPlanResult> {
     return Promise.resolve({
-      context: params.environment.views ?? {},
+      context: this.#host.environment.views ?? {},
       requirements: [],
     })
   }
+
+  isOmitted(_opIdHex: string): boolean { return false }
+
+  order(entries: readonly SortedInputEntry<KernelOperationInput>[]): KernelOperationInput[] {
+    return this.#index.update(entries)
+  }
+
+  dropPrefix(k: number): void { this.#index.dropPrefix(k) }
+  resetIndex(): void { this.#index.reset() }
+  reset(): void { this.#index.reset() }
+  contextFor(context: JsonValue, _partition: string): JsonValue { return context }
+  publicContextFor(_context: JsonValue): JsonValue | undefined { return undefined }
 }
 
 /**
  * Per-fact pure `orderKey(fact, ctx)` strategy.
- * Memoizes each fact's canonical tuple (or `null` omit) by `opId` for O(1) incremental appends.
- * Deterministic per-fact failures (`InterpretationFailure('fact')`) omit ONLY that fact so a
- * single adversarial write cannot stall the log.
+ * Memoizes each fact's canonical tuple (or `null` omit) by `opId` for O(1) incremental appends,
+ * owns its own `SortedInputIndex`, and deterministically omits ONLY poison facts on
+ * `InterpretationFailure('fact')` so a single adversarial write cannot stall the log.
  */
 export class OrderKeyStrategy implements InterpreterStrategy {
+  readonly kind: InterpreterKind = 'order-key'
   readonly mode: InterpretationMode = 'order-key'
   readonly foldable = true
-  readonly usesSortedIndex = true
-  readonly partitioned = false
   readonly stability: 'prefix' | 'membership'
-  readonly needsStandardModuleInCas = false
+  readonly hasEmptyInitialDescription = false
+  readonly #host: InterpreterHostConfig
   readonly #keys = new Map<string, OrderKeyTuple | null>()
+  readonly #index: SortedInputIndex<KernelOperationInput>
 
-  constructor(genesis: LogGenesis) {
-    this.stability = isPrefixStableInterpreter(genesis) ? 'prefix' : 'membership'
+  constructor(host: InterpreterHostConfig) {
+    this.#host = host
+    this.stability = isPrefixStableInterpreter(host.genesis) ? 'prefix' : 'membership'
+    this.#index = new SortedInputIndex<KernelOperationInput>((a, b) => this.#compare(a, b))
   }
 
-  compare(a: KernelOperationInput, b: KernelOperationInput, opIdHexOf: (input: KernelOperationInput) => string, fallback: (a: KernelOperationInput, b: KernelOperationInput) => number): number {
-    const ka = this.#keys.get(opIdHexOf(a))
-    const kb = this.#keys.get(opIdHexOf(b))
+  #compare(a: KernelOperationInput, b: KernelOperationInput): number {
+    const ka = this.#keys.get(this.#host.opIdHexOf(a))
+    const kb = this.#keys.get(this.#host.opIdHexOf(b))
     const aHas = ka !== undefined && ka !== null
     const bHas = kb !== undefined && kb !== null
     if (aHas && bHas) return compareOrderKey(ka, kb)
     // Partition keyed facts strictly before keyless facts so strict weak ordering always holds.
     if (aHas !== bHas) return aHas ? -1 : 1
-    return fallback(a, b)
+    return this.#host.compareChronological(a, b)
   }
 
-  isOmitted(opIdHex: string): boolean {
-    return this.#keys.get(opIdHex) === null
-  }
+  prepare(): Promise<void> { return Promise.resolve() }
 
-  reset(): void {
-    // Pure per-fact keys depend only on immutable fact bytes and genesis binding, so we keep the memo.
-  }
-
-  async plan(params: InterpreterPlanParams): Promise<InterpreterPlanResult> {
-    for (const input of params.inputs) {
-      if (params.blindHostMode && params.genesis.privateLog && params.visibilityOf(input) !== 'public') continue
-      const id = params.opIdHexOf(input)
+  async plan(pass: InterpreterPassInput): Promise<InterpreterPlanResult> {
+    const h = this.#host
+    for (const input of pass.inputs) {
+      if (h.blindHostMode && h.genesis.privateLog && h.visibilityOf(input) !== 'public') continue
+      const id = h.opIdHexOf(input)
       if (!this.#keys.has(id)) {
         try {
           const key = await deriveOrderKey({
-            genesis: params.genesis,
-            logId: params.logId,
-            sandbox: params.sandbox,
-            cas: params.cas,
+            genesis: h.genesis,
+            logId: h.logId,
+            sandbox: h.sandbox,
+            cas: h.cas,
             fact: input,
-            ...(params.verificationMaxFuel === undefined ? {} : { verificationMaxFuel: params.verificationMaxFuel }),
+            ...(h.verificationMaxFuel === undefined ? {} : { verificationMaxFuel: h.verificationMaxFuel }),
           })
           this.#keys.set(id, key)
         } catch (error) {
@@ -162,10 +202,22 @@ export class OrderKeyStrategy implements InterpreterStrategy {
       }
     }
     return {
-      context: params.environment.views ?? {},
+      context: h.environment.views ?? {},
       requirements: [],
     }
   }
+
+  isOmitted(opIdHex: string): boolean { return this.#keys.get(opIdHex) === null }
+
+  order(entries: readonly SortedInputEntry<KernelOperationInput>[]): KernelOperationInput[] {
+    return this.#index.update(entries)
+  }
+
+  dropPrefix(k: number): void { this.#index.dropPrefix(k) }
+  resetIndex(): void { this.#index.reset() }
+  reset(): void { this.#index.reset() }
+  contextFor(context: JsonValue, _partition: string): JsonValue { return context }
+  publicContextFor(_context: JsonValue): JsonValue | undefined { return undefined }
 }
 
 /**
@@ -176,28 +228,42 @@ export class OrderKeyStrategy implements InterpreterStrategy {
  * - Multi-scope live views merge committed batches deterministically by `(height, scope)`.
  */
 export class AppendOnlyStrategy implements InterpreterStrategy {
+  readonly kind: InterpreterKind = 'append-only'
   readonly mode: InterpretationMode = 'append-only'
   readonly foldable = true
-  readonly usesSortedIndex = false
-  readonly partitioned = false
   readonly stability = 'prefix' as const
-  readonly needsStandardModuleInCas: boolean
+  readonly hasEmptyInitialDescription = false
+  readonly #host: InterpreterHostConfig
+  readonly #usesStdModule: boolean
   readonly #standardFast: boolean
   readonly #settledBatches = new Map<string, { readonly scope: string; readonly height: number; readonly ids: readonly string[] }>()
   readonly #settledSet = new Set<string>()
   readonly #settledHeights = new Map<string, number>()
+  #prepared = false
 
-  constructor(genesis: LogGenesis) {
-    this.needsStandardModuleInCas = usesStandardSettlementOrder(genesis)
-    const fuel = interpretationBinding(genesis).fuel
-    this.#standardFast = this.needsStandardModuleInCas && (fuel === undefined || fuel === 'inherit' || fuel.mode !== 'metered')
+  constructor(host: InterpreterHostConfig) {
+    this.#host = host
+    this.#usesStdModule = usesStandardSettlementOrder(host.genesis)
+    const fuel = interpretationBinding(host.genesis).fuel
+    this.#standardFast = this.#usesStdModule && (fuel === undefined || fuel === 'inherit' || fuel.mode !== 'metered')
   }
 
-  compare(a: KernelOperationInput, b: KernelOperationInput, _opIdHexOf: (input: KernelOperationInput) => string, fallback: (a: KernelOperationInput, b: KernelOperationInput) => number): number {
-    return fallback(a, b)
+  async prepare(): Promise<void> {
+    if (this.#prepared || !this.#usesStdModule) return
+    await this.#host.cas.put(STD_INTERPRETATION_BYTES, [], 'public')
+    this.#prepared = true
   }
 
   isOmitted(_opIdHex: string): boolean { return false }
+
+  order(entries: readonly SortedInputEntry<KernelOperationInput>[], selection?: readonly string[]): KernelOperationInput[] {
+    if (selection === undefined) return entries.map(e => e.item).sort(this.#host.compareChronological)
+    const pos = new Map(selection.map((id, idx) => [id, idx]))
+    return [...entries].sort((a, b) => pos.get(a.id)! - pos.get(b.id)!).map(e => e.item)
+  }
+
+  dropPrefix(_k: number): void { /* append-only maintains height map */ }
+  resetIndex(): void { /* stateless per-pass selection */ }
 
   reset(): void {
     this.#settledBatches.clear()
@@ -205,14 +271,18 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
     this.#settledHeights.clear()
   }
 
-  async plan(params: InterpreterPlanParams): Promise<InterpreterPlanResult> {
+  contextFor(context: JsonValue, _partition: string): JsonValue { return context }
+  publicContextFor(_context: JsonValue): JsonValue | undefined { return undefined }
+
+  async plan(pass: InterpreterPassInput): Promise<InterpreterPlanResult> {
+    const h = this.#host
     const byId = new Map<string, KernelOperationInput>()
-    for (const input of params.inputs) {
-      if (params.blindHostMode && params.genesis.privateLog && params.visibilityOf(input) !== 'public') continue
-      byId.set(params.opIdHexOf(input), input)
+    for (const input of pass.inputs) {
+      if (h.blindHostMode && h.genesis.privateLog && h.visibilityOf(input) !== 'public') continue
+      byId.set(h.opIdHexOf(input), input)
     }
     const missingDeps = new Set<string>()
-    const batches = params.settlementBatches
+    const batches = pass.settlementBatches
     if (batches !== undefined && batches.length > 0) {
       const byScope = new Map<string, KernelSettlementBatch[]>()
       for (const batch of batches) {
@@ -233,7 +303,7 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
           }
           const fresh: KernelOperationInput[] = []
           for (const id of batch.opIds) {
-            if (this.#settledSet.has(id) || params.frontierOpIds.has(id)) continue
+            if (this.#settledSet.has(id) || pass.frontierOpIds.has(id)) continue
             const item = byId.get(id)
             if (item === undefined) batchMissing.push(id)
             else fresh.push(item)
@@ -244,22 +314,22 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
           }
           let orderedIds: readonly string[]
           if (this.#standardFast) {
-            orderedIds = [...fresh].sort(params.compareChronological).map(item => params.opIdHexOf(item))
+            orderedIds = [...fresh].sort(h.compareChronological).map(item => h.opIdHexOf(item))
           } else {
             try {
               orderedIds = await deriveAppendBatch({
-                genesis: params.genesis,
-                logId: params.logId,
-                sandbox: params.sandbox,
-                cas: params.cas,
+                genesis: h.genesis,
+                logId: h.logId,
+                sandbox: h.sandbox,
+                cas: h.cas,
                 height: batch.height,
                 facts: fresh,
-                ...(params.verificationMaxFuel === undefined ? {} : { verificationMaxFuel: params.verificationMaxFuel }),
+                ...(h.verificationMaxFuel === undefined ? {} : { verificationMaxFuel: h.verificationMaxFuel }),
               })
             } catch (error) {
               if (error instanceof MissingDependencyError) throw error
               if (error instanceof InterpretationFailure && error.kind === 'fact') {
-                orderedIds = [...fresh].sort(params.compareChronological).map(item => params.opIdHexOf(item))
+                orderedIds = [...fresh].sort(h.compareChronological).map(item => h.opIdHexOf(item))
               } else {
                 throw error
               }
@@ -289,58 +359,75 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
     }
     const tail: KernelOperationInput[] = []
     for (const [id, item] of byId) if (!inPrefix.has(id)) tail.push(item)
-    tail.sort(params.compareChronological)
+    tail.sort(h.compareChronological)
     return {
-      selection: [...settledPresent, ...tail.map(item => params.opIdHexOf(item))],
-      context: params.environment.views ?? {},
+      selection: [...settledPresent, ...tail.map(item => h.opIdHexOf(item))],
+      context: h.environment.views ?? {},
       requirements: [...missingDeps].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
     }
   }
 }
 
-/** Full-cut retrospective `derive(input, ctx)` strategy. */
+/** Full-cut retrospective `derive(input, ctx)` strategy (partitioned context on private logs). */
 export class DeriveStrategy implements InterpreterStrategy {
+  readonly kind: InterpreterKind = 'derive'
   readonly mode: InterpretationMode = 'derive'
   readonly foldable = false
-  readonly usesSortedIndex = false
-  readonly partitioned: boolean
   readonly stability = 'membership' as const
-  readonly needsStandardModuleInCas = false
+  readonly hasEmptyInitialDescription = false
+  readonly #host: InterpreterHostConfig
+  readonly #partitioned: boolean
 
-  constructor(genesis: LogGenesis) {
-    this.partitioned = genesis.privateLog
+  constructor(host: InterpreterHostConfig) {
+    this.#host = host
+    this.#partitioned = host.genesis.privateLog
   }
 
-  compare(a: KernelOperationInput, b: KernelOperationInput, _opIdHexOf: (input: KernelOperationInput) => string, fallback: (a: KernelOperationInput, b: KernelOperationInput) => number): number {
-    return fallback(a, b)
-  }
-
+  prepare(): Promise<void> { return Promise.resolve() }
   isOmitted(_opIdHex: string): boolean { return false }
+
+  order(entries: readonly SortedInputEntry<KernelOperationInput>[], selection?: readonly string[]): KernelOperationInput[] {
+    if (selection === undefined) return entries.map(e => e.item).sort(this.#host.compareChronological)
+    const pos = new Map(selection.map((id, idx) => [id, idx]))
+    return [...entries].sort((a, b) => pos.get(a.id)! - pos.get(b.id)!).map(e => e.item)
+  }
+
+  dropPrefix(_k: number): void { /* non-foldable */ }
+  resetIndex(): void { /* stateless */ }
   reset(): void { /* stateless */ }
 
-  async plan(params: InterpreterPlanParams): Promise<InterpreterPlanResult> {
-    if (params.frontierOrderLength > 0 && params.fixedInterpretationInputs === null) {
+  contextFor(context: JsonValue, partition: string): JsonValue {
+    return this.#partitioned ? scopedInterpretationContext(context, partition) : context
+  }
+
+  publicContextFor(context: JsonValue): JsonValue | undefined {
+    return this.#partitioned ? scopedInterpretationContext(context, 'public') : undefined
+  }
+
+  async plan(pass: InterpreterPassInput): Promise<InterpreterPlanResult> {
+    const h = this.#host
+    if (pass.frontierOrderLength > 0 && pass.fixedInterpretationInputs === null) {
       throw new Error('INTERPRETATION_COMPLETE_INPUTS_REQUIRED')
     }
-    const derived = params.fixedInterpretationInputs !== null
-      ? await params.fixedPlan()
+    const derived = pass.fixedInterpretationInputs !== null
+      ? await pass.fixedPlan()
       : await deriveInterpretation({
-        genesis: params.genesis,
-        logId: params.logId,
-        sandbox: params.sandbox,
-        cas: params.cas,
-        publicOnly: params.blindHostMode,
-        facts: params.blindHostMode && params.genesis.privateLog
-          ? params.originalInputs.filter(input => params.visibilityOf(input) === 'public')
-          : params.originalInputs,
-        environment: params.environment,
-        ...(params.verificationMaxFuel === undefined ? {} : { verificationMaxFuel: params.verificationMaxFuel }),
-        ...(params.observations === undefined ? {} : { observations: params.observations }),
+        genesis: h.genesis,
+        logId: h.logId,
+        sandbox: h.sandbox,
+        cas: h.cas,
+        publicOnly: h.blindHostMode,
+        facts: h.blindHostMode && h.genesis.privateLog
+          ? pass.originalInputs.filter(input => h.visibilityOf(input) === 'public')
+          : pass.originalInputs,
+        environment: h.environment,
+        ...(h.verificationMaxFuel === undefined ? {} : { verificationMaxFuel: h.verificationMaxFuel }),
+        ...(h.observations === undefined ? {} : { observations: h.observations }),
       })
-    if (params.fixedInterpretationInputs !== null) {
+    if (pass.fixedInterpretationInputs !== null) {
       const selected = new Set(derived.commands)
-      const held = params.frontierOpIds
-      const incoming = new Set(params.inputs.map(input => bytesToHex(input.opId)).filter(id => selected.has(id) && !held.has(id)))
+      const held = pass.frontierOpIds
+      const incoming = new Set(pass.inputs.map(input => bytesToHex(input.opId)).filter(id => selected.has(id) && !held.has(id)))
       if (derived.commands.slice(0, held.size).some(id => !held.has(id)) ||
           derived.commands.slice(held.size, held.size + incoming.size).some(id => !incoming.has(id))) {
         throw new Error('INTERPRETATION_PREFIX_REQUIRED')
@@ -355,10 +442,10 @@ export class DeriveStrategy implements InterpreterStrategy {
 }
 
 /** Instantiate the single plug-in interpreter strategy for a log's genesis binding. */
-export function createInterpreterStrategy(genesis: LogGenesis): InterpreterStrategy {
-  if (canUseChronologicalIndex(genesis)) return new ChronologicalStrategy()
-  const mode = interpretationMode(genesis)
-  if (mode === 'order-key') return new OrderKeyStrategy(genesis)
-  if (mode === 'append-only') return new AppendOnlyStrategy(genesis)
-  return new DeriveStrategy(genesis)
+export function createInterpreterStrategy(host: InterpreterHostConfig): InterpreterStrategy {
+  if (canUseChronologicalIndex(host.genesis)) return new ChronologicalStrategy(host)
+  const mode = interpretationMode(host.genesis)
+  if (mode === 'order-key') return new OrderKeyStrategy(host)
+  if (mode === 'append-only') return new AppendOnlyStrategy(host)
+  return new DeriveStrategy(host)
 }

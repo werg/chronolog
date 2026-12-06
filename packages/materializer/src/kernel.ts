@@ -1,9 +1,7 @@
 import type { SettlementAdmission } from './settlement-admission.js'
 import { consensusContractId, normalizeConsensusContract, settlementScopeKey, type ConsensusContract, type InputSettlement, type InputSettlementFrontier, type SettlementInput, type SettlementStatement } from '@chronolog/authority/settlement'
-import { scopedInterpretationContext } from './interpretation-context.js'
 import { invocationEffectIdentity, invocationEffectId } from './effect-identity.js'
 import { contentResourceHashes } from './resource-refs.js'
-import { STD_INTERPRETATION_SOURCE } from './std/interpretation.js'
 import {
   deriveInterpretation,
   describeKernelInterpretation,
@@ -121,7 +119,7 @@ import {
 } from './execution-state.js'
 import { HistoryInclusionError, readCheckpointCoverage, replayHistoryResourceHashes, resolveHistoryInclusion, type ReplayHistoryEntry, type ResolvedHistoryNode } from './history.js'
 import { invocationFuel, resolveFuel, resolvedModuleRef } from './fuel-policy.js'
-import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
+import type { SortedInputEntry } from './sorted-inputs.js'
 import { isBuiltinOnlyStandardModule, isStandardAdmissionModule, STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
 import { ReducerStuckError } from './wasm-sandbox.js'
 import { decodeOutcomePage, encodeOutcomePage, validRetainedRoots, type EmittedKernelEvent, type KernelMaterializedCache, type KernelOperationOutcome } from './materialized-cache.js'
@@ -423,7 +421,6 @@ function extractReducerCasHashes(topics: Readonly<Record<string, JsonValue>>, ou
  * `chronolog.reducers.<group>` and `chronolog.seals.<group>` so private topics never leak into
  * public `$reducers`.
  */
-const STD_INTERPRETATION_BYTES = utf8(STD_INTERPRETATION_SOURCE)
 const effectiveReducersMemo = new WeakMap<object, Map<string, { readonly priv: JsonValue | undefined; readonly config: ReducersConfig }>>()
 
 function isOpenScheduleState(admissionState: JsonValue | undefined): boolean {
@@ -1751,7 +1748,7 @@ export class TopicKernel {
   /** The pinned selection for this complete cut, never inferred from transport page order. */
   async fixedReplayCommandIds(): Promise<readonly string[]> {
     if (this.#fixedInterpretationInputs === null) throw new Error('INTERPRETATION_FIXED_INPUTS_REQUIRED')
-    if (usesChronologicalInterpretation(this.genesis)) await this.cas.put(utf8(STD_INTERPRETATION_SOURCE), [], 'public')
+    await this.#interpreter.prepare()
     return [...(await this.#fixedPlan()).commands]
   }
 
@@ -1786,7 +1783,6 @@ export class TopicKernel {
 
   readonly #interpreter: InterpreterStrategy
   readonly #kernelDefinitionId: string
-  #stdInterpretationStored = false
   readonly #interpretationEnvironment: InterpretationEnvironment
   #interpretationContext: JsonValue = {}
   #executingContext: JsonValue = {}
@@ -1796,7 +1792,6 @@ export class TopicKernel {
   #lastInputIds: readonly string[] = []
   readonly #knownInputs = new Map<string, KernelOperationInput>()
   #order: KernelOperationInput[] = []
-  readonly #sortedInputs: SortedInputIndex<KernelOperationInput>
   readonly #replaySliceMs: number
   #outcomes: KernelOperationOutcome[] = []
   #topics: Record<string, JsonValue>
@@ -1878,8 +1873,6 @@ export class TopicKernel {
     this.#interpretationContext = this.#interpretationEnvironment.views ?? {}
     this.#executingContext = this.#interpretationContext
     this.#interpretationContextId = interpretationCommitment('context', this.#interpretationContext)
-    this.#interpreter = createInterpreterStrategy(this.genesis)
-    this.#sortedInputs = new SortedInputIndex<KernelOperationInput>((a, b) => this.#interpreter.compare(a, b, input => metaOf(input).opIdHex, compareInputOrder))
     this.logId = genesisLogId(this.genesisBytes)
     this.logIdHex = bytesToHex(this.logId)
     this.#kernelDefinitionId = kernelDefinitionId(this.genesis, this.logIdHex)
@@ -1907,6 +1900,19 @@ export class TopicKernel {
     this.#reducerHost = options.reducerHost ?? inProcessReducerHost
     this.sandbox = this.#reducerHost.sandbox(options)
     this.#verificationMaxFuel = options.verificationMaxFuel
+    this.#interpreter = createInterpreterStrategy({
+      genesis: this.genesis,
+      logId: this.logIdHex,
+      sandbox: this.sandbox,
+      cas: this.cas,
+      blindHostMode: this.blindHostMode,
+      environment: this.#interpretationEnvironment,
+      ...(this.observationContext === undefined ? {} : { observations: this.observationContext }),
+      ...(this.#verificationMaxFuel === undefined ? {} : { verificationMaxFuel: this.#verificationMaxFuel }),
+      opIdHexOf: input => metaOf(input).opIdHex,
+      visibilityOf: input => operationOrderOf(input).visibility,
+      compareChronological: compareInputOrder,
+    })
     this.#onKernelTrace = options.onKernelTrace
     this.#verifierSandboxOptions = {
       ...(options.observationProofModules === undefined ? {} : { observationProofModules: options.observationProofModules }),
@@ -1949,7 +1955,7 @@ export class TopicKernel {
     extractReducerCasHashes(this.#topics, this.#historicalReducerRoots)
     this.#genesisSnapshot = this.#captureSnapshot(0)
     this.#snapshots.set(0, this.#genesisSnapshot)
-    this.#interpretation = this.#interpreter.usesSortedIndex && this.#interpreter.needsStandardModuleInCas
+    this.#interpretation = this.#interpreter.hasEmptyInitialDescription
       ? this.#describeInterpretation([], [], this.#interpretationContext) : null
   }
 
@@ -2066,7 +2072,6 @@ export class TopicKernel {
     this.#unfoldFailed = false
     this.#foldedLast = null
     this.#adoptedMaxTimestampMs = 0n
-    this.#sortedInputs.reset()
     this.#interpreter.reset()
     this.#logsDirty = false
   }
@@ -3016,32 +3021,18 @@ export class TopicKernel {
 
   /** One production interpretation entry point for replay, cache verification, and candidates. */
   async #interpretNow(inputs: readonly KernelOperationInput[], options: KernelMaterializeOptions = {}): Promise<KernelMaterializeResult> {
-    if (this.#interpreter.needsStandardModuleInCas && !this.#stdInterpretationStored) {
-      await this.cas.put(STD_INTERPRETATION_BYTES, [], 'public')
-      this.#stdInterpretationStored = true
-    }
+    await this.#interpreter.prepare()
     const originalInputs = this.#fixedInterpretationInputs ?? inputs
     let plan: { readonly selection?: readonly string[]; readonly context: JsonValue; readonly requirements: readonly string[] }
     try {
       plan = await this.#interpreter.plan({
-        genesis: this.genesis,
-        logId: this.logIdHex,
-        sandbox: this.sandbox,
-        cas: this.cas,
-        blindHostMode: this.blindHostMode,
         inputs,
         originalInputs,
-        environment: this.#interpretationEnvironment,
-        ...(this.observationContext === undefined ? {} : { observations: this.observationContext }),
-        ...(this.#verificationMaxFuel === undefined ? {} : { verificationMaxFuel: this.#verificationMaxFuel }),
         frontierOrderLength: this.#frontierOrderLength,
         frontierOpIds: this.#frontierOpIds,
         fixedInterpretationInputs: this.#fixedInterpretationInputs,
         fixedPlan: () => this.#fixedPlan(),
         ...(options.settlementBatches === undefined ? {} : { settlementBatches: options.settlementBatches }),
-        opIdHexOf: input => metaOf(input).opIdHex,
-        visibilityOf: input => operationOrderOf(input).visibility,
-        compareChronological: compareInputOrder,
       })
     } catch (error) {
       this.#interpretationFailure = error instanceof Error ? error : new Error('INTERPRETATION_FAILED', { cause: error })
@@ -3138,9 +3129,8 @@ export class TopicKernel {
       for (const item of inputs) held.add(metaOf(item).opIdHex)
       missingAt = Math.max(0, this.#archive.findIndex(o => !held.has(o.opId)))
     }
-    // Canonical order, reusing the previous pass's order (exactly a full sort; sorted-inputs.ts).
-    let eligible = selected === null ? this.#sortedInputs.update(entries)
-      : [...entries].sort((a, b) => selected.get(a.id)! - selected.get(b.id)!).map(entry => entry.item)
+    // Canonical order, owned by the active strategy (incremental sorted index or explicit selection).
+    let eligible = this.#interpreter.order(entries, selection)
     const retainedFacts = heldFolded === undefined
       ? [...this.#frontierOpIds].filter(id => seenIds.has(id) || this.#outcomeLog.positionBefore(id, this.#archive.length) === undefined)
       : [...this.#frontierOpIds]
@@ -3167,7 +3157,7 @@ export class TopicKernel {
       for (const idx of this.#snapshots.keys()) if (idx > k && idx <= bound && idx % this.#snapshotInterval === 0) k = idx
       if (k > 0) {
         this.#foldPrefix(k)
-        this.#sortedInputs.dropPrefix(k)
+        this.#interpreter.dropPrefix(k)
         folded = k
         diff -= k
         eligible = eligible.slice(k)
@@ -3448,9 +3438,9 @@ export class TopicKernel {
         back.push({ id, item })
       }
     }
-    this.#sortedInputs.reset()
+    this.#interpreter.resetIndex()
     perfCount('kernel.unfold')
-    return { cp, snapshot, moved, eligible: this.#sortedInputs.update([...back, ...entries]) }
+    return { cp, snapshot, moved, eligible: this.#interpreter.order([...back, ...entries]) }
   }
 
   /** Commit a rewind to a fold checkpoint: archived ops after it are suffix ops again. */
@@ -3989,8 +3979,8 @@ export class TopicKernel {
     const attestation = core.attestation === undefined ? {} : { attestation: core.attestation }
     try {
       return await this.sandbox.invoke({
-      interpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(this.#executingContext, call.casPartition === 'public' ? 'public' : core.encryptionContext!.group) : this.#executingContext,
-      publicInterpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(this.#executingContext, 'public') : undefined,
+      interpretationContext: this.#interpreter.contextFor(this.#executingContext, call.casPartition === 'public' ? 'public' : core.encryptionContext!.group),
+      publicInterpretationContext: this.#interpreter.publicContextFor(this.#executingContext),
       effectIdentity: invocationEffectIdentity(core, op.source?.core),
       executionEnvironment: this.genesis.executionEnvironment,
       observationValues: this.observationContext?.values,
@@ -4917,8 +4907,8 @@ export class TopicKernel {
         }))
       : undefined
     const res = await this.sandbox.invoke({
-      interpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(captured.state.interpretationContext, queryGroup ?? 'public') : captured.state.interpretationContext,
-      publicInterpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(captured.state.interpretationContext, 'public') : undefined,
+      interpretationContext: this.#interpreter.contextFor(captured.state.interpretationContext, queryGroup ?? 'public'),
+      publicInterpretationContext: this.#interpreter.publicContextFor(captured.state.interpretationContext),
       executionEnvironment: this.genesis.executionEnvironment,
       observationValues: this.observationContext?.values,
       keyExposureValues: this.#keyExposureValues,
@@ -5109,8 +5099,8 @@ export class TopicKernel {
       const publicOnly = this.genesis.privateLog && isControlTopic(topic)
       const casPartition: CasPartition = !this.genesis.privateLog || publicOnly ? 'public' : 'private'
       const res = await this.sandbox.invoke({
-        publicInterpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(captured.interpretationContext, 'public') : undefined,
-        interpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(captured.interpretationContext, publicOnly ? 'public' : groupOfTopic(sourceTopics, topic)) : captured.interpretationContext,
+        publicInterpretationContext: this.#interpreter.publicContextFor(captured.interpretationContext),
+        interpretationContext: this.#interpreter.contextFor(captured.interpretationContext, publicOnly ? 'public' : groupOfTopic(sourceTopics, topic)),
         executionEnvironment: this.genesis.executionEnvironment,
       observationValues: this.observationContext?.values,
         keyExposureValues: this.#keyExposureValues,
@@ -5358,7 +5348,7 @@ export class TopicKernel {
       const withCoverage = resolvedCoverage === undefined ? input : { ...input, resolvedCoverage }
       const payload = toJsonSafe(combinedRaw === undefined ? withCoverage : { ...withCoverage, settlement: combinedRaw })
       const res = await this.sandbox.invoke({
-      interpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(this.#executingContext, 'public') : this.#executingContext,
+      interpretationContext: this.#interpreter.contextFor(this.#executingContext, 'public'),
       executionEnvironment: this.genesis.executionEnvironment,
       observationValues: this.observationContext?.values,
       keyExposureValues: this.#keyExposureValues,
