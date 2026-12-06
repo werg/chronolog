@@ -2481,17 +2481,24 @@ export class TopicKernel {
           nextPendingDeps.add(`stuck/op:${opIdHex}`)
           break
         }
-        let step = await this.#applyOne(work, entry, opIdHex, authorHex)
-        // State paths, like reducer modules, may exist on disk but have left the synchronous LRU.
-        // Retrying the candidate after a local fault preserves atomicity and only suspends for
-        // dependencies actually absent from the permitted CAS partition.
-        const faulted = new Set<string>()
-        while (step.kind === 'missing' && step.dependency.startsWith('cas/')) {
-          if (faulted.has(step.dependency)) break
-          faulted.add(step.dependency)
-          const partition = !this.genesis.privateLog || operationOrderOf(entry).visibility === 'public' ? 'public' : 'any'
-          if (!await this.cas.ensureLoaded(step.dependency.slice(4), partition)) break
+        let step: ApplyStep
+        const releaseOpReads = this.cas.retainReads()
+        try {
           step = await this.#applyOne(work, entry, opIdHex, authorHex)
+          // State paths, like reducer modules, may exist on disk but have left the synchronous LRU.
+          // Retrying the candidate after a local fault preserves atomicity and only suspends for
+          // dependencies actually absent from the permitted CAS partition. Retain loaded reads across
+          // retries so a tight CAS LRU cannot evict an earlier faulted node before `#applyOne` finishes.
+          const faulted = new Set<string>()
+          while (step.kind === 'missing' && step.dependency.startsWith('cas/')) {
+            if (faulted.has(step.dependency)) break
+            faulted.add(step.dependency)
+            const partition = !this.genesis.privateLog || operationOrderOf(entry).visibility === 'public' ? 'public' : 'any'
+            if (!await this.cas.ensureLoaded(step.dependency.slice(4), partition)) break
+            step = await this.#applyOne(work, entry, opIdHex, authorHex)
+          }
+        } finally {
+          releaseOpReads()
         }
         if (step.kind === 'stuck') {
           stuck = step.stuck
