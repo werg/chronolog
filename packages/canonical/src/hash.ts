@@ -1,5 +1,5 @@
 import { concatBytes, utf8 } from './bytes.js'
-import { sha256Sync } from './sync-hash.js'
+import { sha256TwoSync } from './sync-hash.js'
 
 export const HASH_DOMAINS = Object.freeze({
   transaction: 'chronolog/transaction',
@@ -30,13 +30,23 @@ export const HASH_DOMAINS = Object.freeze({
 
 export type HashDomainKey = keyof typeof HASH_DOMAINS
 
-function bufferSource(value: Uint8Array): ArrayBuffer { return Uint8Array.from(value).buffer }
+const DOMAIN_PREFIXES: Readonly<Record<HashDomainKey, Uint8Array>> = Object.freeze(
+  Object.fromEntries(
+    (Object.keys(HASH_DOMAINS) as HashDomainKey[]).map(key => {
+      const name = utf8(HASH_DOMAINS[key])
+      const prefix = new Uint8Array(4 + name.length + 1)
+      new DataView(prefix.buffer).setUint32(0, name.length, false)
+      prefix.set(name, 4)
+      prefix[4 + name.length] = 0
+      return [key, prefix]
+    }),
+  ) as Record<HashDomainKey, Uint8Array>,
+)
+
+function bufferSource(value: Uint8Array): ArrayBuffer { return value.slice().buffer }
 
 export function domainSeparatedBytes(domain: HashDomainKey, payload: Uint8Array): Uint8Array {
-  const name = utf8(HASH_DOMAINS[domain])
-  const size = new Uint8Array(4)
-  new DataView(size.buffer).setUint32(0, name.length, false)
-  return concatBytes(size, name, Uint8Array.of(0), payload)
+  return concatBytes(DOMAIN_PREFIXES[domain], payload)
 }
 
 export async function sha256(payload: Uint8Array): Promise<Uint8Array> {
@@ -48,5 +58,5 @@ export async function hashDomain(domain: HashDomainKey, payload: Uint8Array): Pr
 }
 
 export function hashDomainSync(domain: HashDomainKey, payload: Uint8Array): Uint8Array {
-  return sha256Sync(domainSeparatedBytes(domain, payload))
+  return sha256TwoSync(DOMAIN_PREFIXES[domain], payload)
 }

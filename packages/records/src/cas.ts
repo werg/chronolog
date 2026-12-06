@@ -124,15 +124,29 @@ function assertHashHex(hash: string): void {
   if (!HEX32.test(hash)) throw new Error(`CAS_HASH_INVALID: ${hash}`)
 }
 
+function encodeSortedCasNode(bytes: Uint8Array, uniqueLinks: readonly string[]): Uint8Array {
+  const linkBytes: CborValue[] = new Array<CborValue>(uniqueLinks.length)
+  for (let i = 0; i < uniqueLinks.length; i++) {
+    const hash = uniqueLinks[i]!
+    assertHashHex(hash)
+    linkBytes[i] = hexToBytes(hash)
+  }
+  return encodeCanonicalCbor([bytes, linkBytes])
+}
+
 /**
  * Canonical encoding of an explicit-link CAS DAG node.
  * Node hash = hashDomainSync('cas', canonicalCbor([bytes, sortedUniqueLinkBytes])).
  */
 export function encodeCasNode(bytes: Uint8Array, links: readonly string[] = []): Uint8Array {
-  const unique = [...new Set(links)].sort()
-  for (const hash of unique) assertHashHex(hash)
-  const linkBytes: readonly CborValue[] = unique.map(h => hexToBytes(h))
-  return encodeCanonicalCbor([bytes, linkBytes])
+  const unique = links.length <= 1 ? links : [...new Set(links)].sort()
+  return encodeSortedCasNode(bytes, unique)
+}
+
+function assertStrictlyAscendingLinks(links: readonly string[]): void {
+  for (let i = 1; i < links.length; i++) {
+    if (links[i]! <= links[i - 1]!) throw new Error('CAS_NODE_NOT_CANONICAL')
+  }
 }
 
 export function decodeCasNode(encoded: Uint8Array): CasNode {
@@ -161,6 +175,13 @@ function decodeCasNodeTrusted(encoded: Uint8Array): CasNode {
   return { bytes, links }
 }
 
+/** Hash an internally created, unshared encoded CAS node buffer without copying it again. */
+function hashFreshCasNode(encoded: Uint8Array): string {
+  const hash = bytesToHex(hashDomainSync('cas', encoded))
+  if (encoded.byteLength <= MAX_VERIFIED_NODE_BYTES) rememberVerifiedBytes(hash, encoded)
+  return hash
+}
+
 export function hashCasNode(encoded: Uint8Array): string {
   // Capture before hashing so a shared caller buffer cannot change the verification evidence
   // between the digest calculation and memo publication.
@@ -171,14 +192,15 @@ export function hashCasNode(encoded: Uint8Array): string {
 }
 
 export function computeCasHash(bytes: Uint8Array, links: readonly string[] = []): string {
-  return hashCasNode(encodeCasNode(bytes, links))
+  return hashFreshCasNode(encodeCasNode(bytes, links))
 }
 
 /** Copy mutable inputs once so callers can safely reuse the same canonical node across writes. */
 export function prepareCasNode(bytes: Uint8Array, links: readonly string[] = []): PreparedCasNode {
-  const node: CasNode = { bytes: copyBytes(bytes), links: [...new Set(links)].sort() }
-  const encoded = encodeCasNode(node.bytes, node.links)
-  const prepared: PreparedCasNode = Object.freeze({ hash: hashCasNode(encoded), byteLength: node.bytes.byteLength, [PREPARED_NODE]: true as const })
+  const unique = links.length <= 1 ? (links.length === 1 ? [links[0]!] : []) : [...new Set(links)].sort()
+  const node: CasNode = { bytes: copyBytes(bytes), links: unique }
+  const encoded = encodeSortedCasNode(node.bytes, node.links)
+  const prepared: PreparedCasNode = Object.freeze({ hash: hashFreshCasNode(encoded), byteLength: node.bytes.byteLength, [PREPARED_NODE]: true as const })
   preparedNodes.set(prepared, { encoded, node })
   return prepared
 }
@@ -683,9 +705,10 @@ export class ContentAddressedStore {
   /** Synchronous put into staged RAM for deterministic reducer execution (committed on flushBatch()). */
   putSync(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private'): string {
     if (bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
-    const node: CasNode = { bytes: copyBytes(bytes), links: [...new Set(links)].sort() }
-    const encoded = encodeCasNode(node.bytes, node.links)
-    const hash = hashCasNode(encoded)
+    const unique = links.length <= 1 ? (links.length === 1 ? [links[0]!] : []) : [...new Set(links)].sort()
+    const node: CasNode = { bytes: copyBytes(bytes), links: unique }
+    const encoded = encodeSortedCasNode(node.bytes, node.links)
+    const hash = hashFreshCasNode(encoded)
     this.#stage(hash, node, encoded, partition)
     return hash
   }
@@ -704,9 +727,10 @@ export class ContentAddressedStore {
       return this.putSync(bytes, links, partition)
     }
     if (bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
-    const node: CasNode = { bytes: copyBytes(bytes), links: [...new Set(links)].sort() }
-    const encoded = encodeCasNode(node.bytes, node.links)
-    const hash = hashCasNode(encoded)
+    const unique = links.length <= 1 ? (links.length === 1 ? [links[0]!] : []) : [...new Set(links)].sort()
+    const node: CasNode = { bytes: copyBytes(bytes), links: unique }
+    const encoded = encodeSortedCasNode(node.bytes, node.links)
+    const hash = hashFreshCasNode(encoded)
     await this.#persistNodes([{ hash, encoded, node, partition }], publication)
     if (options.cache !== false) this.#touchCache(hash, encoded, node, partition, true)
     return hash
@@ -753,8 +777,9 @@ export class ContentAddressedStore {
   ): Promise<void> {
     assertHashHex(expectedHash)
     if (bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
-    const node: CasNode = { bytes: copyBytes(bytes), links: [...new Set(links)].sort() }
-    const encoded = encodeCasNode(node.bytes, node.links)
+    const unique = links.length <= 1 ? (links.length === 1 ? [links[0]!] : []) : [...new Set(links)].sort()
+    const node: CasNode = { bytes: copyBytes(bytes), links: unique }
+    const encoded = encodeSortedCasNode(node.bytes, node.links)
     if (hashAgainstExpected(expectedHash, encoded) !== expectedHash) throw new Error('CAS_HASH_MISMATCH')
     await this.#persistNodes([{ hash: expectedHash, encoded, node, partition }], publication)
     if (options.cache !== false) this.#touchCache(expectedHash, encoded, node, partition, true)
@@ -771,7 +796,7 @@ export class ContentAddressedStore {
     const actual = hashAgainstExpected(expectedHash, captured)
     if (actual !== expectedHash) throw new Error(`CAS_HASH_MISMATCH: expected ${expectedHash}, got ${actual}`)
     const node = decodeCasNode(captured)
-    if (!equalBytes(encodeCasNode(node.bytes, node.links), captured)) throw new Error('CAS_NODE_NOT_CANONICAL')
+    assertStrictlyAscendingLinks(node.links)
     await this.#persistNodes([{ hash: expectedHash, encoded: captured, node, partition, force: true }], publication)
     this.#touchCache(expectedHash, captured, node, partition, true)
   }
@@ -800,7 +825,7 @@ export class ContentAddressedStore {
       } else if (hashAgainstExpected(item.hash, captured) === item.hash) {
         if (captured.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
         node = decodeCasNode(captured)
-        if (!equalBytes(encodeCasNode(node.bytes, node.links), captured)) throw new Error('CAS_NODE_NOT_CANONICAL')
+        assertStrictlyAscendingLinks(node.links)
         encoded = captured
       } else if (computeCasHash(captured, []) === item.hash) {
         if (captured.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
@@ -822,7 +847,7 @@ export class ContentAddressedStore {
   }
 
   /** Fault a known-on-disk CAS node back into the synchronous RAM LRU (demand paging for >16 MiB DBs). */
-  async ensureLoaded(hash: string, allowedPartition: CasPartition | 'any' = 'any', options: { readonly siblingsOf?: string } = {}): Promise<boolean> {
+  async ensureLoaded(hash: string, allowedPartition: CasPartition | 'any' = 'any', options: { readonly siblingsOf?: string; readonly prefetch?: boolean } = {}): Promise<boolean> {
     if (!HEX32.test(hash)) return false
     const partitionOf = (): CasPartition => allowedPartition !== 'any' ? allowedPartition
       : this.#cache.get(hash)?.partitions.has('public') === true || this.#staged.get(hash)?.partitions.has('public') === true ? 'public' : 'private'
@@ -831,9 +856,11 @@ export class ContentAddressedStore {
     const loaded = await this.get(hash, allowedPartition)
     if (loaded === null) return false
     this.#retain(hash, loaded, partitionOf())
-    // A faulted leaf (an SQLite page) has no links; its parent's links are the pages a scan reads next.
-    const parent = options.siblingsOf === undefined || !HEX32.test(options.siblingsOf) ? null : this.getSync(options.siblingsOf, allowedPartition)
-    await this.#prefetchLinks([...loaded.links, ...(parent?.links ?? [])], allowedPartition)
+    if (options.prefetch !== false) {
+      // A faulted leaf (an SQLite page) has no links; its parent's links are the pages a scan reads next.
+      const parent = options.siblingsOf === undefined || !HEX32.test(options.siblingsOf) ? null : this.getSync(options.siblingsOf, allowedPartition)
+      await this.#prefetchLinks([...loaded.links, ...(parent?.links ?? [])], allowedPartition)
+    }
     return true
   }
 
@@ -844,13 +871,14 @@ export class ContentAddressedStore {
    */
   async #prefetchLinks(links: readonly string[], allowedPartition: CasPartition | 'any'): Promise<void> {
     const queue = [...links]
+    let head = 0
     const seen = new Set<string>()
     let budget = Math.min(FAULT_PREFETCH_NODES, Math.floor(this.#maxCacheEntries / 2))
     let bytesRead = 0
-    while (queue.length > 0 && budget > 0 && bytesRead < this.#maxCacheBytes / 2) {
+    while (head < queue.length && budget > 0 && bytesRead < this.#maxCacheBytes / 2) {
       const batch: { readonly hash: string; readonly partition: CasPartition }[] = []
-      while (queue.length > 0 && batch.length < 128 && batch.length < budget) {
-        const h = queue.shift()!
+      while (head < queue.length && batch.length < 128 && batch.length < budget) {
+        const h = queue[head++]!
         if (seen.has(h) || !HEX32.test(h)) continue
         seen.add(h)
         const staged = this.#staged.get(h), cached = this.#cache.get(h)
@@ -914,6 +942,26 @@ export class ContentAddressedStore {
     if (this.#retainedBytes + node.bytes.byteLength > this.#maxCacheBytes) return
     this.#retained.set(hash, { node, partitions: new Set([partition]) })
     this.#retainedBytes += node.bytes.byteLength
+  }
+
+  /**
+   * Zero-copy synchronous presence & partition check in staged/retained/LRU RAM tiers.
+   * Refreshes LRU recency on hit so decoded-object caches can verify partition visibility
+   * and residency without cloning the node's raw bytes.
+   */
+  hasLoadedSync(hash: string, allowedPartition: CasPartition | 'any' = 'any'): boolean {
+    assertHashHex(hash)
+    const staged = this.#staged.get(hash)
+    if (staged !== undefined && (allowedPartition === 'any' || staged.partitions.has(allowedPartition))) return true
+    const retained = this.#retained.get(hash)
+    if (retained !== undefined && (allowedPartition === 'any' || retained.partitions.has(allowedPartition))) return true
+    const cached = this.#cache.get(hash)
+    if (cached !== undefined && (allowedPartition === 'any' || cached.partitions.has(allowedPartition))) {
+      this.#cache.delete(hash)
+      this.#cache.set(hash, cached)
+      return true
+    }
+    return false
   }
 
   /** Synchronous read from staged RAM + LRU cache (respecting partition visibility). */
@@ -1096,8 +1144,9 @@ export class ContentAddressedStore {
     }
     const out: { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[] = []
     let totalBytes = 0
-    while (queue.length > 0 && out.length < maxNodes) {
-      const current = queue.shift()!
+    let head = 0
+    while (head < queue.length && out.length < maxNodes) {
+      const current = queue[head++]!
       const partitions: readonly CasPartition[] = allowed === 'any' ? ['public', 'private'] : [allowed]
       let chosenPartition: CasPartition | null = null
       let raw: Uint8Array | null = null
