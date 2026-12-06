@@ -44,7 +44,7 @@ import {
   type AdmissionEvidence,
   type SigningIdentity,
 } from '@chronolog/authority'
-import type { KernelOperationInput, KernelOperationOrder } from '@chronolog/materializer'
+import type { KernelOperationInput, KernelOperationOrder, KernelSettlementBatch } from '@chronolog/materializer'
 import { FactIdSet } from './reconcile.js'
 import { decodeFactPack, encodeFactPack, factPackHash, FACT_PACK_OPS, FACT_PACK_PREFIX, FACT_PACKS_KEY, PackedFacts, type PackedEnvelope } from './fact-packs.js'
 import { DEFAULT_KEY_GROUP } from './key-store.js'
@@ -556,6 +556,51 @@ export class FactStore {
   holdsSettlementInput(input: SettlementInput): boolean {
     return input.kind === 'operation' ? this.#publicOps.has(input.id) : this.#envelopes.has(input.id) || this.#packed.holdsDigest(input.id)
   }
+  /** O(1) authenticated opId lookup for a stored envelope digest (held or packed). */
+  opIdForEnvelopeDigest(digest: string): string | undefined {
+    const entry = this.#envelopes.get(digest)
+    if (entry !== undefined) {
+      return entry.decrypted?.opId ?? (this.#deferred.has(digest) ? entry.head.opId : undefined)
+    }
+    if (this.#packed.holdsDigest(digest)) {
+      for (let index = 0; index < this.#packed.size; index++) {
+        if (this.#packed.digestAt(index) === digest) return this.#packed.opIdAt(index)
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Single canonical resolver turning settled batches (across one or many scopes) into
+   * `KernelSettlementBatch[]` with explicit `missingIds` (`envelope/<digest>`) whenever a non-blind
+   * replica cannot yet map an encrypted envelope digest to its authenticated operation ID.
+   */
+  resolveSettlementBatches(
+    settlements: ReadonlyMap<string, InputSettlement>,
+    blindHostMode: boolean,
+  ): readonly KernelSettlementBatch[] | undefined {
+    const out: KernelSettlementBatch[] = []
+    let hasAny = false
+    for (const [scopeKey, settlement] of [...settlements.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      if (settlement.batchesSince === undefined) continue
+      hasAny = true
+      for (const batch of settlement.batchesSince()) {
+        const opIds: string[] = []
+        const missingIds: string[] = []
+        for (const item of batch.inputs) {
+          if (item.kind === 'operation') opIds.push(item.id)
+          else if (!blindHostMode) {
+            const mapped = this.opIdForEnvelopeDigest(item.id)
+            if (mapped !== undefined) opIds.push(mapped)
+            else missingIds.push(`envelope/${item.id}`)
+          }
+        }
+        out.push({ scope: scopeKey, height: batch.height, opIds, ...(missingIds.length > 0 ? { missingIds } : {}) })
+      }
+    }
+    return hasAny ? out : undefined
+  }
+
   /** One bulk association pass, used only by explicitly enabled private input settlement. */
   settlementEnvelopes(): ReadonlyMap<string, readonly string[]> {
     const result = new Map<string, string[]>()

@@ -734,7 +734,56 @@ function minClientVersionOf(cur) {
   return validClientVersion(cur.minClientVersion) ? cur.minClientVersion : null;
 }
 
-function applyCommonAdminControlActions(cur, input, tx, mode) {
+/** Canonical settlement scope helpers shared by activateConsensus and queries (sorted once at normalization). */
+function normalizeSettlementScope(raw) {
+  if (raw === 'public' || raw === 'log') return raw;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.kind === 'group') {
+    if (Object.keys(raw).length !== 2 || typeof raw.group !== 'string' || (raw.group !== 'default' && !HEX32.test(raw.group))) return null;
+    return { kind: 'group', group: raw.group };
+  }
+  if (raw.kind === 'topics') {
+    if (Object.keys(raw).length !== 2 || !Array.isArray(raw.topics) || raw.topics.length < 1 || raw.topics.length > 16) return null;
+    const list = [];
+    for (const t of raw.topics) {
+      if (typeof t !== 'string' || t.startsWith('$') || !/^[A-Za-z0-9_./-]{1,256}$/.test(t)) return null;
+      list.push(t);
+    }
+    list.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (let i = 1; i < list.length; i++) if (list[i] === list[i - 1]) return null;
+    return { kind: 'topics', topics: list };
+  }
+  return null;
+}
+function settlementScopeKey(normalized) {
+  if (normalized === 'public' || normalized === 'log') return normalized;
+  if (normalized.kind === 'group') return 'group:' + normalized.group;
+  return 'topics:' + normalized.topics.join(',');
+}
+function settlementScopesOverlap(a, b) {
+  if (a === 'log' || b === 'log') return true;
+  if (a === 'public' || b === 'public') return a === b;
+  if (a.kind !== b.kind) return true;
+  if (a.kind === 'group') return a.group === b.group;
+  const set = new Set(a.topics);
+  return b.topics.some(t => set.has(t));
+}
+function collectConsensusScopes(cur) {
+  const out = {};
+  if (cur.consensusScopes && typeof cur.consensusScopes === 'object' && !Array.isArray(cur.consensusScopes)) {
+    for (const [k, v] of Object.entries(cur.consensusScopes)) out[k] = v;
+  }
+  if (cur.consensus && typeof cur.consensus === 'object' && !Array.isArray(cur.consensus)) {
+    const scope = normalizeSettlementScope(cur.consensus.scope);
+    if (scope !== null) {
+      const k = settlementScopeKey(scope);
+      if (!hasOwn(out, k)) out[k] = cur.consensus;
+    }
+  }
+  return out;
+}
+
+function applyCommonAdminControlActions(cur, input, tx, mode, ctx) {
   if (input.action === 'setLogTargets') {
     const logTargets = normalizeLogTargets(input.policy);
     if (logTargets === null) return { ok: false, code: 'invalid_log_targets' };
@@ -761,37 +810,8 @@ function applyCommonAdminControlActions(cur, input, tx, mode) {
   }
 
   if (input.action === 'activateConsensus') {
-    const normalizeScope = (raw) => {
-      if (raw === 'public' || raw === 'log') return raw;
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-      if (raw.kind === 'group') {
-        if (Object.keys(raw).length !== 2 || typeof raw.group !== 'string' || (raw.group !== 'default' && !HEX32.test(raw.group))) return null;
-        return { kind: 'group', group: raw.group };
-      }
-      if (raw.kind === 'topics') {
-        if (Object.keys(raw).length !== 2 || !Array.isArray(raw.topics) || raw.topics.length < 1 || raw.topics.length > 16) return null;
-        const list = [];
-        for (const t of raw.topics) {
-          if (typeof t !== 'string' || t.startsWith('$') || !/^[A-Za-z0-9_./-]{1,256}$/.test(t)) return null;
-          list.push(t);
-        }
-        list.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-        for (let i = 1; i < list.length; i++) if (list[i] === list[i - 1]) return null;
-        return { kind: 'topics', topics: list };
-      }
-      return null;
-    };
-    const scopeKey = (s) => (s === 'public' || s === 'log' ? s : s.kind === 'group' ? 'group:' + s.group : 'topics:' + s.topics.join(','));
-    const scopesOverlap = (a, b) => {
-      if (a === 'log' || b === 'log') return true;
-      if (a === 'public' || b === 'public') return a === b;
-      if (a.kind !== b.kind) return true;
-      if (a.kind === 'group') return a.group === b.group;
-      const set = new Set(a.topics);
-      return b.topics.some(t => set.has(t));
-    };
     const c = input.consensus;
-    const scope = c && typeof c === 'object' ? normalizeScope(c.scope) : null;
+    const scope = c && typeof c === 'object' ? normalizeSettlementScope(c.scope) : null;
     if (!c || typeof c !== 'object' || Array.isArray(c) ||
         c.format !== 'chronolog-consensus-contract/v1' ||
         c.epoch !== 0 ||
@@ -805,21 +825,20 @@ function applyCommonAdminControlActions(cur, input, tx, mode) {
     if (Object.keys(c).length !== 5 || Object.keys(c.verifier).length !== 2) {
       return { ok: false, code: 'invalid_consensus_contract' };
     }
-    const existingScopes = {};
-    if (cur.consensusScopes && typeof cur.consensusScopes === 'object' && !Array.isArray(cur.consensusScopes)) {
-      for (const [k, v] of Object.entries(cur.consensusScopes)) existingScopes[k] = v;
+    const keysTopic = ctx && typeof ctx.topic === 'function' ? ctx.topic('$keys') : null;
+    const retentionTopic = ctx && typeof ctx.topic === 'function' ? ctx.topic('$retention') : null;
+    const isPrivateLog = (keysTopic && typeof keysTopic === 'object' && keysTopic.groups && keysTopic.groups.default && typeof keysTopic.groups.default.currentEpoch === 'number' && keysTopic.groups.default.currentEpoch >= 0) || (retentionTopic !== null && retentionTopic !== undefined);
+    if (typeof scope === 'object' && scope.kind === 'topics' && isPrivateLog) {
+      return { ok: false, code: 'consensus_private_topic_scope_forbidden' };
     }
-    if (cur.consensus && typeof cur.consensus === 'object' && !Array.isArray(cur.consensus)) {
-      const legacyScope = normalizeScope(cur.consensus.scope);
-      if (legacyScope !== null) existingScopes[scopeKey(legacyScope)] = cur.consensus;
-    }
-    const nextKey = scopeKey(scope);
+    const existingScopes = collectConsensusScopes(cur);
+    const nextKey = settlementScopeKey(scope);
     if (hasOwn(existingScopes, nextKey)) {
       return { ok: false, code: 'consensus_already_active' };
     }
     for (const prev of Object.values(existingScopes)) {
-      const prevScope = prev && typeof prev === 'object' ? normalizeScope(prev.scope) : null;
-      if (prevScope !== null && scopesOverlap(prevScope, scope)) {
+      const prevScope = prev && typeof prev === 'object' ? normalizeSettlementScope(prev.scope) : null;
+      if (prevScope !== null && settlementScopesOverlap(prevScope, scope)) {
         return { ok: false, code: 'consensus_scope_overlap' };
       }
     }
@@ -1477,7 +1496,7 @@ export function defineAdmission(model) {
         if (own) return own;
       }
       if (!model.controls(env)) return { ok: false, code: model.controlDeniedCode || 'admin_required' };
-      const common = applyCommonAdminControlActions(cur, input, tx, model.mode);
+      const common = applyCommonAdminControlActions(cur, input, tx, model.mode, ctx);
       if (common !== null) return common;
       if (typeof model.control === 'function') {
         const own = model.control(env);
@@ -1561,35 +1580,18 @@ export function defineAdmission(model) {
           return { rules: resolveSignalRules(rules, input.author, (capability, actor) => canOf(cur, capability, actor, { atMs,ctx })) };
         }
         if (input.kind === 'schedule') return normalizeSchedule(cur.schedule);
-        if (input.kind === 'consensusScopes') {
-          const out = {};
-          if (cur.consensusScopes && typeof cur.consensusScopes === 'object' && !Array.isArray(cur.consensusScopes)) {
-            for (const [k, v] of Object.entries(cur.consensusScopes)) out[k] = v;
-          }
-          if (cur.consensus && typeof cur.consensus === 'object' && !Array.isArray(cur.consensus)) {
-            const s = cur.consensus.scope;
-            const k = s === 'public' || s === 'log' ? s : s && s.kind === 'group' ? 'group:' + s.group : s && s.kind === 'topics' && Array.isArray(s.topics) ? 'topics:' + s.topics.join(',') : null;
-            if (k !== null && !hasOwn(out, k)) out[k] = cur.consensus;
-          }
-          return out;
-        }
+        if (input.kind === 'consensusScopes') return collectConsensusScopes(cur);
         if (input.kind === 'consensus') {
+          const allScopes = collectConsensusScopes(cur);
           if (input.scope !== undefined) {
-            const s = input.scope;
-            const k = s === 'public' || s === 'log' ? s : s && s.kind === 'group' ? 'group:' + s.group : s && s.kind === 'topics' && Array.isArray(s.topics) ? 'topics:' + s.topics.slice().sort().join(',') : null;
-            if (k !== null && cur.consensusScopes && typeof cur.consensusScopes === 'object' && hasOwn(cur.consensusScopes, k)) return cur.consensusScopes[k];
-            if (k !== null && cur.consensus && typeof cur.consensus === 'object') {
-              const cs = cur.consensus.scope;
-              const ck = cs === 'public' || cs === 'log' ? cs : cs && cs.kind === 'group' ? 'group:' + cs.group : cs && cs.kind === 'topics' && Array.isArray(cs.topics) ? 'topics:' + cs.topics.join(',') : null;
-              if (ck === k) return cur.consensus;
-            }
-            return null;
+            const norm = normalizeSettlementScope(input.scope);
+            if (norm === null) return null;
+            const k = settlementScopeKey(norm);
+            return hasOwn(allScopes, k) ? allScopes[k] : null;
           }
+          const values = Object.values(allScopes);
+          if (values.length === 1) return values[0];
           if (cur.consensus !== undefined && cur.consensus !== null) return cur.consensus;
-          if (cur.consensusScopes && typeof cur.consensusScopes === 'object') {
-            const values = Object.values(cur.consensusScopes);
-            if (values.length === 1) return values[0];
-          }
           return null;
         }
         if (input.kind === 'minClientVersion') return minClientVersionOf(cur);
@@ -2418,8 +2420,8 @@ function multisigMemberRecords(cur) {
   return sortedKeys(kmKeys(cur.members).concat(cur.signers)).map(pk => multisigMemberRecord(cur, pk)).filter(Boolean);
 }
 
-function viaCommon(cur, action, tx, fallbackCode) {
-  const res = applyCommonAdminControlActions(cur, action, tx);
+function viaCommon(cur, action, tx, fallbackCode, ctx) {
+  const res = applyCommonAdminControlActions(cur, action, tx, undefined, ctx);
   if (!res || !res.ok) return res || { ok: false, code: fallbackCode };
   return { ok: true, state: res.state, event: res.events[0] };
 }
@@ -2464,7 +2466,7 @@ function applyMultisigProposal(cur, prop, tx, ctx) {
     return viaCommon(cur, { action: 'schedulePolicy', effectiveAfterMs: prop.effectiveAfterMs, policy: prop.policy }, tx, 'invalid_admission_policy');
   }
   if (prop.kind === 'activateConsensus') {
-    return viaCommon(cur, { action: 'activateConsensus', consensus: prop.consensus }, tx, 'invalid_consensus_contract');
+    return viaCommon(cur, { action: 'activateConsensus', consensus: prop.consensus }, tx, 'invalid_consensus_contract', ctx);
   }
   if (prop.kind === 'pinCheckpoint') {
     return viaCommon(cur, {

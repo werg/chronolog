@@ -1,3 +1,4 @@
+export { normalizeInterpretationBinding } from '@chronolog/protocol'
 export {
   TopicKernel,
   createObservationCertificate,

@@ -68,6 +68,26 @@ export interface InterpretationEnvironment {
 }
 
 /** An unresolved original fact prevents certifying this otherwise deterministic preview. */
+export type InterpretationFailureKind = 'fact' | 'host'
+
+/**
+ * Typed interpretation failure replacing fragile error-string matching:
+ * - `'fact'`: deterministic per-fact/per-batch failure (e.g. bad output, rejection, per-fact fuel)
+ *   that incremental modes can deterministically omit or fall back on without stalling the log.
+ * - `'host'`: host capability refusal (e.g. unbounded fuel budget) that must propagate.
+ * Missing dependencies continue to throw `MissingDependencyError`.
+ */
+export class InterpretationFailure extends Error {
+  readonly kind: InterpretationFailureKind
+  readonly code: string
+  constructor(kind: InterpretationFailureKind, code: string, message = code) {
+    super(message)
+    this.name = 'InterpretationFailure'
+    this.kind = kind
+    this.code = code
+  }
+}
+
 export interface DerivedInterpretation {
   readonly commands: readonly string[]
   readonly context: JsonValue
@@ -192,22 +212,22 @@ export async function deriveOrderKey(options: {
     maxMemoryBytes: genesis.limits.maxMemoryBytes,
     ...invocationFuel(config, binding, genesis.limits.maxFuel, 'interpretation', options.verificationMaxFuel),
   })
-  if (!result.ok) throw new Error(`INTERPRETATION_REJECTED:${result.code}`)
+  if (!result.ok) throw new InterpretationFailure('fact', result.code, `INTERPRETATION_REJECTED:${result.code}`)
   if (result.value === null) return null
   if (!Array.isArray(result.value) || result.value.length === 0 || result.value.length > 8) {
-    throw new Error('INTERPRETATION_ORDER_KEY_INVALID')
+    throw new InterpretationFailure('fact', 'INTERPRETATION_ORDER_KEY_INVALID')
   }
   const tuple: SortKeyElement[] = []
   if (binding.primary === 'authorTimestampMs') tuple.push(fact.core.authorTimestampMs)
   for (const el of result.value as unknown[]) {
     if (typeof el === 'number') {
-      if (!Number.isSafeInteger(el)) throw new Error('INTERPRETATION_ORDER_KEY_INVALID')
+      if (!Number.isSafeInteger(el)) throw new InterpretationFailure('fact', 'INTERPRETATION_ORDER_KEY_INVALID')
       tuple.push(el)
     } else if (typeof el === 'string') {
-      if (el.length > 4096) throw new Error('INTERPRETATION_ORDER_KEY_INVALID')
+      if (el.length > 4096) throw new InterpretationFailure('fact', 'INTERPRETATION_ORDER_KEY_INVALID')
       tuple.push(el)
     } else {
-      throw new Error('INTERPRETATION_ORDER_KEY_INVALID')
+      throw new InterpretationFailure('fact', 'INTERPRETATION_ORDER_KEY_INVALID')
     }
   }
   tuple.push(id)
@@ -254,11 +274,15 @@ export async function deriveAppendBatch(options: {
     maxMemoryBytes: genesis.limits.maxMemoryBytes,
     ...invocationFuel(config, binding, genesis.limits.maxFuel, 'interpretation', options.verificationMaxFuel),
   })
-  if (!result.ok) throw new Error(`INTERPRETATION_REJECTED:${result.code}`)
-  if (!Array.isArray(result.value) || result.value.length > known.size) throw new Error('INTERPRETATION_RESULT_INVALID')
+  if (!result.ok) throw new InterpretationFailure('fact', result.code, `INTERPRETATION_REJECTED:${result.code}`)
+  if (!Array.isArray(result.value) || result.value.length > known.size) {
+    throw new InterpretationFailure('fact', 'INTERPRETATION_RESULT_INVALID')
+  }
   const seen = new Set<string>()
   for (const id of result.value as unknown[]) {
-    if (typeof id !== 'string' || !known.has(id) || seen.has(id)) throw new Error('INTERPRETATION_COMMAND_INVALID')
+    if (typeof id !== 'string' || !known.has(id) || seen.has(id)) {
+      throw new InterpretationFailure('fact', 'INTERPRETATION_COMMAND_INVALID')
+    }
     seen.add(id)
   }
   return result.value as string[]

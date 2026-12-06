@@ -2,6 +2,19 @@ import { bytesToHex } from '@chronolog/canonical'
 import { canonicalJson, genesisLogId, type JsonValue, type LogGenesis } from '@chronolog/protocol'
 import type { InputSettlementFrontier, SettlementScope } from '@chronolog/authority/settlement'
 import { EFFECTS_PROGRAM_REF } from '../../protocol/src/effects-artifact.generated.js'
+export { EFFECTS_PROGRAM_REF }
+
+/**
+ * True iff `seed` is the canonical closed-import `effectReleaseProgram()` binding pinned by
+ * `EFFECTS_PROGRAM_REF`. Used when partitioning private-reducer geneses so only the exact sealed
+ * effect release binding (never an arbitrary topic merely named `export: 'effects'`) is placed in
+ * public genesis `$reducers` (its operations remain encrypted on private logs).
+ */
+export function isSealedEffectTopicBinding(seed: unknown): boolean {
+  if (seed === null || typeof seed !== 'object' || Array.isArray(seed)) return false
+  const rec = seed as Record<string, unknown>
+  return rec.module === EFFECTS_PROGRAM_REF && rec.export === 'effects' && rec.closedImports === true
+}
 import { EffectReleaseError, effectReleaseId, normalizeEffectOwner, normalizeEffectProgram,
   normalizeEffectReleaseRecord, type EffectProgramConfig, type EffectReleaseRecord } from '../../protocol/src/effect-values.js'
 import { applicationCommand, defineCommand } from './definition.js'

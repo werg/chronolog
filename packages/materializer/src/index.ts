@@ -65,9 +65,12 @@ export {ReplaySequencePendingError,ReplaySequenceVerifier,type ReplaySequenceOpt
 
 export {readReplaySequenceWitness} from './observation-reconcile.js'
 
+export * from './interpreter-strategy.js'
 export {
   CHRONOLOGICAL_INTERPRETATION,
   SETTLEMENT_ORDER_INTERPRETATION,
+  InterpretationFailure,
+  type InterpretationFailureKind,
   compareOrderKey,
   interpretationBinding,
   interpretationMode,

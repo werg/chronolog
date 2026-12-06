@@ -13,7 +13,6 @@ import { observationVerificationBudget, UnsupportedReducerRuntimeError } from '@
  * reducers need it, and a kernel built before it loaded is swapped for one that has it.
  */
 import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
-import type { InputSettlement } from '@chronolog/authority/settlement'
 import { verifiedKeyExposures, type KeyExposure, ObservationContextTracker, observationEvidenceRefs, type VerifiedObservationContext, createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
 import { decodeLogGenesis, isControlTopic, PRIVATE_REDUCERS_PREFIX, type JsonValue } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
@@ -574,27 +573,7 @@ export class ReplicaKernels {
   async materializeFinal(all: Iterable<KernelOperationInput>, decision: AdmissionDecision, facts?: FactStore): Promise<TopicKernel | null> {
     const allList = [...all]
     const settlements = decision.settlements
-    const batchesFor = (settlement: InputSettlement, envIndex: ReadonlyMap<string, readonly string[]> | null): readonly { readonly height: number; readonly opIds: readonly string[] }[] | undefined => {
-      if (settlement.batchesSince === undefined) return undefined
-      let digestToOp: Map<string, string> | null = null
-      if (envIndex !== null) {
-        digestToOp = new Map()
-        for (const [opId, digests] of envIndex) for (const d of digests) digestToOp.set(d, opId)
-      }
-      const out: { readonly height: number; readonly opIds: readonly string[] }[] = []
-      for (const batch of settlement.batchesSince()) {
-        const opIds: string[] = []
-        for (const item of batch.inputs) {
-          if (item.kind === 'operation') opIds.push(item.id)
-          else {
-            const mapped = digestToOp?.get(item.id)
-            if (mapped !== undefined) opIds.push(mapped)
-          }
-        }
-        out.push({ height: batch.height, opIds })
-      }
-      return out
-    }
+    const blindHost = this.#o.blindHostMode
     if (settlements !== undefined && settlements.size > 0) {
       const needsEnvelopes = [...settlements.values()].some(s => s.scope === 'log' || (typeof s.scope === 'object' && s.scope.kind === 'group'))
       const envIndex = needsEnvelopes && facts !== undefined ? facts.settlementEnvelopes() : null
@@ -607,7 +586,7 @@ export class ReplicaKernels {
         })
         let kernel = this.#finalScopes.get(scopeKey)
         if (kernel === undefined) { kernel = this.newKernel(); this.#finalScopes.set(scopeKey, kernel) }
-        const settlementBatches = batchesFor(settlement, envIndex)
+        const settlementBatches = facts?.resolveSettlementBatches(new Map([[scopeKey, settlement]]), blindHost)
         await kernel.materialize(scoped, settlementBatches === undefined ? {} : { settlementBatches })
       }
       for (const [scopeKey, kernel] of [...this.#finalScopes.entries()]) {
@@ -620,7 +599,7 @@ export class ReplicaKernels {
     if (decision.closedThroughMs === null) return null
     this.#final ??= this.newKernel()
     const primaryBatches = decision.settlement !== undefined
-      ? batchesFor(decision.settlement, (decision.settlement.scope === 'log' || (typeof decision.settlement.scope === 'object' && decision.settlement.scope.kind === 'group')) && facts !== undefined ? facts.settlementEnvelopes() : null)
+      ? facts?.resolveSettlementBatches(new Map([['primary', decision.settlement]]), blindHost)
       : undefined
     await this.#final.materialize(finalizedInputs(allList, decision), primaryBatches === undefined ? {} : { settlementBatches: primaryBatches })
     return this.#final

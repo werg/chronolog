@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { bytesToHex, perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { normalizeJsonValue } from '@chronolog/protocol'
-import { signSettlementStatement, type SettlementScope } from '@chronolog/authority/settlement'
+import { decodeOperationCore, decodeSignedOperation, normalizeJsonValue, operationIdDigest } from '@chronolog/protocol'
+import { normalizeSettlementScope, settlementScopeKey, settlementScopesOverlap, signSettlementStatement, type SettlementScope } from '@chronolog/authority/settlement'
 import {
   createApplicationSession,
   createLogGenesis,
@@ -578,5 +578,364 @@ describe('generalized fast-path interpreters (order-key and append-only)', () =>
         }
       },
     ), { numRuns: 5 })
+  })
+
+  it('halts append-only height advancement when a settled batch member is missing and converges identically once delivered', async () => {
+    const devA = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const devB = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    let a: ApplicationSession | undefined
+    let b: ApplicationSession | undefined
+    try {
+      const genesis = await createLogGenesis({
+        privateLog: false,
+        executionEnvironment: 'on-log',
+        creator: { publicKey: devA.identity.publicKey, wrapKey: devA.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+        members: [{ publicKey: devB.identity.publicKey, wrapKey: devB.wrapKey.publicKey, writer: true, reader: true }],
+        consensus: { scope: 'log', members: [devA.identity.publicKey], threshold: 1 },
+        interpretation: { module: 'chronolog/interpretation', export: 'settlementOrder', mode: 'append-only' },
+        imports: { 'app/notes': NOTES_REDUCER },
+        topics: { notes: { module: 'app/notes' } },
+      })
+      a = await createApplicationSession({ device: devA, genesis: genesis.genesisBytes, casNodes: genesis.casNodes })
+      b = await createApplicationSession({ device: devB, genesis: genesis.genesisBytes, casNodes: genesis.casNodes })
+
+      // Height 1: op1 (authored at t=100)
+      const op1 = await a.submit({ updates: [{ topic: 'notes', input: 'h1-t100' }], authorTimestampMs: 100n })
+      await op1.materialized()
+      await settleScope(a, devA.identity.privateKey, 100)
+
+      // Height 2: op2 (t=150) & op3 (t=120) settled AFTER height 1!
+      const op2 = await a.submit({ updates: [{ topic: 'notes', input: 'h2-t150' }], authorTimestampMs: 150n })
+      const op3 = await a.submit({ updates: [{ topic: 'notes', input: 'h2-t120' }], authorTimestampMs: 120n })
+      await op2.materialized()
+      await op3.materialized()
+      await settleScope(a, devA.identity.privateKey, 200)
+
+      const exported = await a.exportFacts()
+      const opIdOfRaw = (raw: Uint8Array): string => bytesToHex(operationIdDigest(decodeOperationCore(decodeSignedOperation(raw).coreBytes)))
+      const op1Bytes = exported.publicOps.find(raw => opIdOfRaw(raw) === op1.id)!
+      expect(op1Bytes).toBeDefined()
+      const withoutOp1 = exported.publicOps.filter(raw => opIdOfRaw(raw) !== op1.id)
+      expect(withoutOp1.length).toBe(exported.publicOps.length - 1)
+
+      // Deliver height 1 & height 2 certificates + op2/op3, while WITHHOLDING op1!
+      await b.mergeFacts({ ...exported, publicOps: withoutOp1 })
+      const incomplete = await b.settledReadView()
+      expect(incomplete.kind).not.toBe('settled')
+
+      // Now deliver op1: replica B MUST advance height 1 then height 2 and match replica A byte-for-byte
+      // (without our fix, B would have advanced height 2 first and appended op1 in the tail -> [h2-t120, h2-t150, h1-t100]!).
+      await b.mergeFacts({ publicOps: [op1Bytes], encryptedEnvelopes: [], casNodes: [], retentions: [], evidence: [] })
+      const sa = await a.settledReadView()
+      const sb = await b.settledReadView()
+      expect(sa.kind).toBe('settled')
+      expect(sb.kind).toBe('settled')
+      if (sa.kind === 'settled' && sb.kind === 'settled') {
+        try {
+          const va = await sa.capture.view.query('notes', null)
+          const vb = await sb.capture.view.query('notes', null)
+          expect(va).toEqual(['h1-t100', 'h2-t120', 'h2-t150'])
+          expect(vb).toEqual(va)
+          expect(sb.capture.view.revision.stateRoot).toBe(sa.capture.view.revision.stateRoot)
+        } finally {
+          sa.capture.release()
+          sb.capture.release()
+        }
+      }
+      expect((await b.query('notes', null)).value).toEqual(['h1-t100', 'h2-t120', 'h2-t150'])
+    } finally {
+      await a?.close()
+      await b?.close()
+      await devA.close()
+      await devB.close()
+    }
+  })
+
+  it('prevents a single adversarial fact from stalling order-key or append-only logs', async () => {
+    const POISON_ORDER_KEY = `
+export const fragileOrder = {
+  orderKey(fact) {
+    const p = fact.updates[0]?.input;
+    if (p && typeof p === 'object') {
+      if (p.poison) throw new Error('boom');
+      if (p.badOutput) return { notAnArray: true };
+      if (p.spin) { let x = 0; while (true) x++; }
+      return [p.priority ?? 0, fact.author];
+    }
+    return [0, fact.author];
+  },
+  derive() { throw new Error('never called'); },
+};
+`.trim()
+    const POISON_APPEND_BATCH = `
+export const fragileBatch = {
+  orderBatch(facts) {
+    if (facts.some(f => f.updates[0]?.input?.poison)) throw new Error('batch-boom');
+    return [...facts].sort((a, b) => (b.updates[0]?.input?.fee ?? 0) - (a.updates[0]?.input?.fee ?? 0) || (a.id < b.id ? -1 : 1)).map(f => f.id);
+  },
+  derive() { throw new Error('never called'); },
+};
+`.trim()
+
+    const devA = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const devB = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const devA2 = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const devB2 = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    let a1: ApplicationSession | undefined
+    let b1: ApplicationSession | undefined
+    let a2: ApplicationSession | undefined
+    let b2: ApplicationSession | undefined
+    try {
+      // 1. order-key DoS resistance: throw, bad output, and infinite-loop fuel exhaustion omit ONLY the poison fact.
+      const g1 = await createLogGenesis({
+        privateLog: false,
+        executionEnvironment: 'on-log',
+        creator: { publicKey: devA.identity.publicKey, wrapKey: devA.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+        members: [{ publicKey: devB.identity.publicKey, wrapKey: devB.wrapKey.publicKey, writer: true, reader: true }],
+        interpretation: { module: 'app/fragile', export: 'fragileOrder', mode: 'order-key', primary: 'authorTimestampMs' },
+        imports: { 'app/fragile': POISON_ORDER_KEY, 'app/notes': NOTES_REDUCER },
+        topics: { notes: { module: 'app/notes' } },
+        limits: { maxFuel: 1_500, maxMemoryBytes: 64 * 1024 * 1024, maxTopicStateBytes: 1024 * 1024, maxUpdatesPerOp: 16 },
+      })
+      a1 = await createApplicationSession({ device: devA, genesis: g1.genesisBytes, casNodes: g1.casNodes })
+      b1 = await createApplicationSession({ device: devB, genesis: g1.genesisBytes, casNodes: g1.casNodes })
+      await a1.submit({ updates: [{ topic: 'notes', input: { poison: true } }], authorTimestampMs: 10n })
+      await a1.submit({ updates: [{ topic: 'notes', input: { badOutput: true } }], authorTimestampMs: 11n })
+      await a1.submit({ updates: [{ topic: 'notes', input: { spin: true } }], authorTimestampMs: 12n })
+      await (await a1.submit({ updates: [{ topic: 'notes', input: { ok: 'good-1', priority: 1 } }], authorTimestampMs: 20n })).materialized()
+      await (await a1.submit({ updates: [{ topic: 'notes', input: { ok: 'good-2', priority: 2 } }], authorTimestampMs: 30n })).materialized()
+      await b1.mergeFacts(await a1.exportFacts())
+      expect((await a1.query('notes', null)).value).toEqual([{ ok: 'good-1', priority: 1 }, { ok: 'good-2', priority: 2 }])
+      expect((await b1.query('notes', null)).value).toEqual((await a1.query('notes', null)).value)
+
+      // 2. append-only DoS resistance: poison batch falls back deterministically to canonical order without stalling consensus.
+      const g2 = await createLogGenesis({
+        privateLog: false,
+        executionEnvironment: 'on-log',
+        creator: { publicKey: devA2.identity.publicKey, wrapKey: devA2.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+        members: [{ publicKey: devB2.identity.publicKey, wrapKey: devB2.wrapKey.publicKey, writer: true, reader: true }],
+        consensus: { scope: 'log', members: [devA2.identity.publicKey], threshold: 1 },
+        interpretation: { module: 'app/fragilebatch', export: 'fragileBatch', mode: 'append-only' },
+        imports: { 'app/fragilebatch': POISON_APPEND_BATCH, 'app/notes': NOTES_REDUCER },
+        topics: { notes: { module: 'app/notes' } },
+      })
+      a2 = await createApplicationSession({ device: devA2, genesis: g2.genesisBytes, casNodes: g2.casNodes })
+      b2 = await createApplicationSession({ device: devB2, genesis: g2.genesisBytes, casNodes: g2.casNodes })
+      await (await a2.submit({ updates: [{ topic: 'notes', input: { id: 'first', poison: true } }], authorTimestampMs: 10n })).materialized()
+      await (await a2.submit({ updates: [{ topic: 'notes', input: { id: 'second', fee: 100 } }], authorTimestampMs: 20n })).materialized()
+      await settleScope(a2, devA2.identity.privateKey, 20)
+      await b2.mergeFacts(await a2.exportFacts())
+      const sa2 = await a2.settledReadView()
+      const sb2 = await b2.settledReadView()
+      expect(sa2.kind).toBe('settled')
+      expect(sb2.kind).toBe('settled')
+      if (sa2.kind === 'settled' && sb2.kind === 'settled') {
+        try {
+          const va2 = await sa2.capture.view.query('notes', null)
+          const vb2 = await sb2.capture.view.query('notes', null)
+          expect(va2).toEqual([{ id: 'first', poison: true }, { id: 'second', fee: 100 }])
+          expect(vb2).toEqual(va2)
+        } finally {
+          sa2.capture.release()
+          sb2.capture.release()
+        }
+      }
+    } finally {
+      await a1?.close()
+      await b1?.close()
+      await a2?.close()
+      await b2?.close()
+      await devA.close()
+      await devB.close()
+      await devA2.close()
+      await devB2.close()
+    }
+  })
+
+  it('rejects raw on-log $admission.activateConsensus with topic scope on private logs without blocking later log consensus', async () => {
+    const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    let session: ApplicationSession | undefined
+    try {
+      const genesis = await createLogGenesis({
+        privateLog: true,
+        executionEnvironment: 'on-log',
+        creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+        imports: { 'app/notes': NOTES_REDUCER },
+        topics: { notes: { module: 'app/notes' } },
+      })
+      session = await createApplicationSession({ device, genesis: genesis.genesisBytes, casNodes: genesis.casNodes, epochKeys: new Map([[0, genesis.epoch0Key!]]) })
+      const fakeVerifier = 'cas:sha256-' + 'a'.repeat(64)
+      const rawBad = await (await session.submit({
+        updates: [{
+          topic: '$admission',
+          input: {
+            action: 'activateConsensus',
+            consensus: {
+              format: 'chronolog-consensus-contract/v1',
+              epoch: 0,
+              scope: { kind: 'topics', topics: ['notes'] },
+              verifier: { module: fakeVerifier, export: 'default' },
+              config: { members: [device.identity.publicKey], threshold: 1 },
+            },
+          },
+        }],
+      })).materialized()
+      expect(rawBad.outcome).toBe('rejected')
+      expect(rawBad.rejectionCode).toBe('consensus_private_topic_scope_forbidden')
+      expect(session.admission.consensusScopes()).toEqual([])
+
+      // Activating valid 'log' consensus afterward MUST still succeed!
+      const ok = await (await session.admission.activateConsensus({
+        scope: 'log',
+        members: [device.identity.publicKey],
+        threshold: 1,
+      })).materialized()
+      expect(ok.outcome).toBe('accepted')
+      expect(session.admission.consensus('log')?.contract.scope).toBe('log')
+    } finally {
+      await session?.close()
+      await device.close()
+    }
+  })
+
+  it('applies multiple disjoint append-only scopes coherently to both live view and settled views, and keeps order-key blind-host parity on private logs', async () => {
+    const devA = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const devB = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const devFull = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const devBlind = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    let a: ApplicationSession | undefined
+    let b: ApplicationSession | undefined
+    let full: ApplicationSession | undefined
+    let blind: ApplicationSession | undefined
+    try {
+      // 1. Multi-scope append-only live view coherence (using fee-descending orderBatch so settled order DIFFERS from chronological tail!)
+      const scopeLedger: SettlementScope = { kind: 'topics', topics: ['ledger'] }
+      const scopeEscrow: SettlementScope = { kind: 'topics', topics: ['escrow'] }
+      const g = await createLogGenesis({
+        privateLog: false,
+        executionEnvironment: 'on-log',
+        creator: { publicKey: devA.identity.publicKey, wrapKey: devA.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+        members: [{ publicKey: devB.identity.publicKey, wrapKey: devB.wrapKey.publicKey, writer: true, reader: true }],
+        consensus: [
+          { scope: scopeLedger, members: [devA.identity.publicKey], threshold: 1 },
+          { scope: scopeEscrow, members: [devB.identity.publicKey], threshold: 1 },
+        ],
+        interpretation: { module: 'app/feebatch', export: 'feeBatchOrder', mode: 'append-only' },
+        imports: { 'app/feebatch': FEE_BATCH_APPEND_INTERPRETER, 'app/notes': NOTES_REDUCER },
+        topics: { ledger: { module: 'app/notes' }, escrow: { module: 'app/notes' } },
+      })
+      a = await createApplicationSession({ device: devA, genesis: g.genesisBytes, casNodes: g.casNodes })
+      b = await createApplicationSession({ device: devB, genesis: g.genesisBytes, casNodes: g.casNodes })
+
+      // Ledger (scope 1): t=100 has low fee=1, t=120 has high fee=99 -> settled batch puts fee=99 FIRST!
+      await (await a.submit({ updates: [{ topic: 'ledger', input: { id: 'L-low', fee: 1 } }], authorTimestampMs: 100n })).materialized()
+      await (await a.submit({ updates: [{ topic: 'ledger', input: { id: 'L-high', fee: 99 } }], authorTimestampMs: 120n })).materialized()
+      await settleScope(a, devA.identity.privateKey, 120, scopeLedger)
+
+      // Escrow (scope 2 — previously ignored in live view!): t=100 has low fee=1, t=120 has high fee=99 -> settled batch MUST put fee=99 FIRST in live view too!
+      await (await b.submit({ updates: [{ topic: 'escrow', input: { id: 'E-low', fee: 1 } }], authorTimestampMs: 100n })).materialized()
+      await (await b.submit({ updates: [{ topic: 'escrow', input: { id: 'E-high', fee: 99 } }], authorTimestampMs: 120n })).materialized()
+      await settleScope(b, devB.identity.privateKey, 120, scopeEscrow)
+
+      // Cross-sync in opposite orders
+      const expA = await a.exportFacts()
+      const expB = await b.exportFacts()
+      await a.mergeFacts(expB)
+      await b.mergeFacts(expA)
+
+      // BOTH scopes must reflect fee-descending settled order in BOTH live views AND settledReadView!
+      expect((await a.query('ledger', null)).value).toEqual([{ id: 'L-high', fee: 99 }, { id: 'L-low', fee: 1 }])
+      expect((await a.query('escrow', null)).value).toEqual([{ id: 'E-high', fee: 99 }, { id: 'E-low', fee: 1 }])
+      expect((await b.query('ledger', null)).value).toEqual([{ id: 'L-high', fee: 99 }, { id: 'L-low', fee: 1 }])
+      expect((await b.query('escrow', null)).value).toEqual([{ id: 'E-high', fee: 99 }, { id: 'E-low', fee: 1 }])
+      const se = await a.settledReadView({ scope: scopeEscrow })
+      expect(se.kind).toBe('settled')
+      if (se.kind === 'settled') {
+        try { expect(await se.capture.view.query('escrow', null)).toEqual([{ id: 'E-high', fee: 99 }, { id: 'E-low', fee: 1 }]) }
+        finally { se.capture.release() }
+      }
+      await a.close(); a = undefined
+      await b.close(); b = undefined
+
+      // 2. Blind host + order-key comparator consistency on a private log
+      const gp = await createLogGenesis({
+        privateLog: true,
+        executionEnvironment: 'on-log',
+        creator: { publicKey: devFull.identity.publicKey, wrapKey: devFull.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+        interpretation: { module: 'app/priority', export: 'priorityOrder', mode: 'order-key', primary: 'authorTimestampMs' },
+        imports: { 'app/priority': PRIORITY_ORDER_KEY_INTERPRETER, 'app/notes': NOTES_REDUCER },
+        topics: { notes: { module: 'app/notes' } },
+      })
+      full = await createApplicationSession({ device: devFull, genesis: gp.genesisBytes, casNodes: gp.casNodes, epochKeys: new Map([[0, gp.epoch0Key!]]) })
+      blind = await createApplicationSession({ device: devBlind, genesis: gp.genesisBytes, casNodes: gp.casNodes, blindHostMode: true })
+      await (await full.submit({ updates: [{ topic: 'notes', input: { label: 'priv-1', priority: 2 } }], authorTimestampMs: 10n })).materialized()
+      await (await full.submit({ updates: [{ topic: 'notes', input: { label: 'priv-2', priority: 1 } }], authorTimestampMs: 10n })).materialized()
+      await blind.mergeFacts(await full.exportFacts({ includePrivateCas: false }))
+      expect(blind.partitionRoots().public).toEqual(full.partitionRoots().public)
+      expect(((await full.query('notes', null)).value as Array<{ label: string }>).map(x => x.label)).toEqual(['priv-1', 'priv-2'])
+    } finally {
+      await a?.close()
+      await b?.close()
+      await full?.close()
+      await blind?.close()
+      await devA.close()
+      await devB.close()
+      await devFull.close()
+      await devBlind.close()
+    }
+  })
+
+  it('fast-check: on-log $admission scope normalization & overlap matches @chronolog/authority/settlement identically', async () => {
+    const scopeArb: fc.Arbitrary<SettlementScope> = fc.oneof(
+      fc.constant('public' as const),
+      fc.constant('log' as const),
+      fc.uniqueArray(fc.constantFrom('alpha', 'beta', 'gamma', 'delta'), { minLength: 1, maxLength: 3 })
+        .map(topics => ({ kind: 'topics' as const, topics })),
+    )
+    await fc.assert(fc.asyncProperty(scopeArb, scopeArb, async (s1, s2) => {
+      const dev = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+      try {
+        const g = await createLogGenesis({
+          privateLog: false,
+          executionEnvironment: 'on-log',
+          creator: { publicKey: dev.identity.publicKey, wrapKey: dev.wrapKey.publicKey, administrator: true, writer: true, reader: true },
+          consensus: { scope: s1, members: [dev.identity.publicKey], threshold: 1 },
+          imports: { 'app/notes': NOTES_REDUCER },
+          topics: { alpha: { module: 'app/notes' }, beta: { module: 'app/notes' }, gamma: { module: 'app/notes' }, delta: { module: 'app/notes' } },
+        })
+        const s = await createApplicationSession({ device: dev, genesis: g.genesisBytes, casNodes: g.casNodes })
+        try {
+          const n1 = normalizeSettlementScope(s1)
+          const n2 = normalizeSettlementScope(s2)
+          const sameKey = settlementScopeKey(n1) === settlementScopeKey(n2)
+          const overlaps = settlementScopesOverlap(n1, n2)
+          const res = await (await s.admission.activateConsensus({
+            scope: s2,
+            members: [dev.identity.publicKey],
+            threshold: 1,
+          })).materialized()
+          if (sameKey) {
+            expect(res.outcome).toBe('rejected')
+            expect(res.rejectionCode).toBe('consensus_already_active')
+          } else if (overlaps) {
+            expect(res.outcome).toBe('rejected')
+            expect(res.rejectionCode).toBe('consensus_scope_overlap')
+          } else {
+            expect(res.outcome).toBe('accepted')
+            // Query with reversed topic order to verify canonical normalization in $admission.query!
+            const lookup = typeof s2 === 'object' && s2.kind === 'topics'
+              ? { kind: 'topics' as const, topics: [...s2.topics].reverse() }
+              : s2
+            const queried = (await s.query('$admission', { kind: 'consensus', scope: lookup })).value as { scope: SettlementScope } | null
+            expect(queried).not.toBeNull()
+            expect(settlementScopeKey(normalizeSettlementScope(queried!.scope))).toBe(settlementScopeKey(n2))
+          }
+        } finally {
+          await s.close()
+        }
+      } finally {
+        await dev.close()
+      }
+    }), { numRuns: 12 })
   })
 })

@@ -5,23 +5,17 @@ import { invocationEffectIdentity, invocationEffectId } from './effect-identity.
 import { contentResourceHashes } from './resource-refs.js'
 import { STD_INTERPRETATION_SOURCE } from './std/interpretation.js'
 import {
-  canUseChronologicalIndex,
-  compareOrderKey,
-  deriveAppendBatch,
   deriveInterpretation,
-  deriveOrderKey,
   describeKernelInterpretation,
   interpretationBinding,
-  interpretationMode,
   isIncrementalInterpreter,
   kernelDefinitionId,
   usesChronologicalInterpretation,
-  usesStandardSettlementOrder,
   type DerivedInterpretation,
   type InterpretationEnvironment,
   type KernelInterpretation,
-  type OrderKeyTuple,
 } from './interpretation-program.js'
+import { createInterpreterStrategy, type InterpreterStrategy } from './interpreter-strategy.js'
 import { interpretationCommitment, interpretationInputId, executionPlanId, topicRevisionId, type TopicRevision } from '@chronolog/protocol'
 import { classifyRequestAttempt, operationRequestIdentity, type CommandRequestIdentity } from '@chronolog/protocol'
 import { observationVerificationBudget } from './observation-limits.js'
@@ -764,6 +758,14 @@ interface KernelReadState {
   readonly stateRoot: string
 }
 
+export interface KernelSettlementBatch {
+  readonly scope?: string
+  readonly height: number
+  readonly opIds: readonly string[]
+  /** Unresolved inputs in this settled batch (e.g. `envelope/<digest>` for unmapped/undecrypted envelopes). */
+  readonly missingIds?: readonly string[]
+}
+
 export interface KernelMaterializeOptions {
   /**
    * The caller holds every folded op it leaves out of `inputs` (they stay eligible): the kernel
@@ -780,7 +782,7 @@ export interface KernelMaterializeOptions {
    */
   readonly parkBeforeFrontier?: boolean
   /** Height-ordered committed batches for `mode: 'append-only'` SMR interpreters. */
-  readonly settlementBatches?: readonly { readonly height: number; readonly opIds: readonly string[] }[]
+  readonly settlementBatches?: readonly KernelSettlementBatch[]
 }
 
 export interface KernelMaterializeResult {
@@ -1782,7 +1784,7 @@ export class TopicKernel {
   readonly #policyContextDigest: string
   readonly #missingBranchGroups: Map<string, string>
 
-  readonly #partitionedInterpretation: boolean
+  readonly #interpreter: InterpreterStrategy
   readonly #kernelDefinitionId: string
   #stdInterpretationStored = false
   readonly #interpretationEnvironment: InterpretationEnvironment
@@ -1795,12 +1797,6 @@ export class TopicKernel {
   readonly #knownInputs = new Map<string, KernelOperationInput>()
   #order: KernelOperationInput[] = []
   readonly #sortedInputs: SortedInputIndex<KernelOperationInput>
-  readonly #orderKeyMode: boolean
-  readonly #appendOnlyMode: boolean
-  readonly #orderKeys = new Map<string, OrderKeyTuple | null>()
-  readonly #settledOrder: string[] = []
-  readonly #settledSet = new Set<string>()
-  #settledHeight = 0
   readonly #replaySliceMs: number
   #outcomes: KernelOperationOutcome[] = []
   #topics: Record<string, JsonValue>
@@ -1882,10 +1878,8 @@ export class TopicKernel {
     this.#interpretationContext = this.#interpretationEnvironment.views ?? {}
     this.#executingContext = this.#interpretationContext
     this.#interpretationContextId = interpretationCommitment('context', this.#interpretationContext)
-    this.#partitionedInterpretation = this.genesis.privateLog && interpretationMode(this.genesis) === 'derive'
-    this.#orderKeyMode = interpretationMode(this.genesis) === 'order-key' && !canUseChronologicalIndex(this.genesis)
-    this.#appendOnlyMode = interpretationMode(this.genesis) === 'append-only'
-    this.#sortedInputs = new SortedInputIndex<KernelOperationInput>((a, b) => this.#compareEligible(a, b))
+    this.#interpreter = createInterpreterStrategy(this.genesis)
+    this.#sortedInputs = new SortedInputIndex<KernelOperationInput>((a, b) => this.#interpreter.compare(a, b, input => metaOf(input).opIdHex, compareInputOrder))
     this.logId = genesisLogId(this.genesisBytes)
     this.logIdHex = bytesToHex(this.logId)
     this.#kernelDefinitionId = kernelDefinitionId(this.genesis, this.logIdHex)
@@ -1955,19 +1949,8 @@ export class TopicKernel {
     extractReducerCasHashes(this.#topics, this.#historicalReducerRoots)
     this.#genesisSnapshot = this.#captureSnapshot(0)
     this.#snapshots.set(0, this.#genesisSnapshot)
-    this.#interpretation = isIncrementalInterpreter(this.genesis) && !this.#orderKeyMode && !this.#appendOnlyMode
+    this.#interpretation = this.#interpreter.usesSortedIndex && this.#interpreter.needsStandardModuleInCas
       ? this.#describeInterpretation([], [], this.#interpretationContext) : null
-  }
-
-  #compareEligible(a: KernelOperationInput, b: KernelOperationInput): number {
-    if (this.#orderKeyMode) {
-      const ka = this.#orderKeys.get(metaOf(a).opIdHex)
-      const kb = this.#orderKeys.get(metaOf(b).opIdHex)
-      if (ka !== undefined && ka !== null && kb !== undefined && kb !== null) {
-        return compareOrderKey(ka, kb)
-      }
-    }
-    return compareInputOrder(a, b)
   }
 
   /** Ensure this build supports the log's declared `$reducers.runtime` before executing any reducer. */
@@ -2084,9 +2067,7 @@ export class TopicKernel {
     this.#foldedLast = null
     this.#adoptedMaxTimestampMs = 0n
     this.#sortedInputs.reset()
-    this.#settledOrder.length = 0
-    this.#settledSet.clear()
-    this.#settledHeight = 0
+    this.#interpreter.reset()
     this.#logsDirty = false
   }
 
@@ -3035,129 +3016,41 @@ export class TopicKernel {
 
   /** One production interpretation entry point for replay, cache verification, and candidates. */
   async #interpretNow(inputs: readonly KernelOperationInput[], options: KernelMaterializeOptions = {}): Promise<KernelMaterializeResult> {
-    const chronological = canUseChronologicalIndex(this.genesis)
-    if ((chronological || usesStandardSettlementOrder(this.genesis)) && !this.#stdInterpretationStored) {
+    if (this.#interpreter.needsStandardModuleInCas && !this.#stdInterpretationStored) {
       await this.cas.put(STD_INTERPRETATION_BYTES, [], 'public')
       this.#stdInterpretationStored = true
     }
-    let selection: readonly string[] | undefined
-    let requirements: readonly string[] = []
-    let context: JsonValue = this.#interpretationEnvironment.views ?? {}
     const originalInputs = this.#fixedInterpretationInputs ?? inputs
-    if (this.#orderKeyMode) {
-      try {
-        for (const input of inputs) {
-          if (this.blindHostMode && this.genesis.privateLog && operationOrderOf(input).visibility !== 'public') continue
-          const id = metaOf(input).opIdHex
-          if (!this.#orderKeys.has(id)) {
-            const key = await deriveOrderKey({
-              genesis: this.genesis,
-              logId: this.logIdHex,
-              sandbox: this.sandbox,
-              cas: this.cas,
-              fact: input,
-              ...(this.#verificationMaxFuel === undefined ? {} : { verificationMaxFuel: this.#verificationMaxFuel }),
-            })
-            this.#orderKeys.set(id, key)
-          }
-        }
-      } catch (error) {
-        this.#interpretationFailure = error instanceof Error ? error : new Error('INTERPRETATION_FAILED', { cause: error })
-        if (!(error instanceof MissingDependencyError)) throw error
-        this.#pendingDependencies = new Set([`${error.kind}/${error.hash}`])
-        return { revision: this.revision(), outcomes: this.#outcomes,
-          pendingDependencies: this.pendingDependencies, skippedOpIds: [] }
-      }
-    } else if (this.#appendOnlyMode) {
-      try {
-        const byId = new Map<string, KernelOperationInput>()
-        for (const input of inputs) {
-          if (this.blindHostMode && this.genesis.privateLog && operationOrderOf(input).visibility !== 'public') continue
-          byId.set(metaOf(input).opIdHex, input)
-        }
-        const batches = options.settlementBatches
-        if (batches !== undefined && batches.length > 0) {
-          const fuel = interpretationBinding(this.genesis).fuel
-          const standardFast = usesStandardSettlementOrder(this.genesis) && (fuel === undefined || fuel === 'inherit' || fuel.mode !== 'metered')
-          for (const batch of batches) {
-            if (batch.height <= this.#settledHeight) continue
-            const fresh: KernelOperationInput[] = []
-            for (const id of batch.opIds) {
-              if (this.#settledSet.has(id)) continue
-              const item = byId.get(id)
-              if (item !== undefined) fresh.push(item)
-            }
-            const orderedIds = standardFast
-              ? [...fresh].sort(compareInputOrder).map(item => metaOf(item).opIdHex)
-              : await deriveAppendBatch({
-                genesis: this.genesis,
-                logId: this.logIdHex,
-                sandbox: this.sandbox,
-                cas: this.cas,
-                height: batch.height,
-                facts: fresh,
-                ...(this.#verificationMaxFuel === undefined ? {} : { verificationMaxFuel: this.#verificationMaxFuel }),
-              })
-            for (const id of orderedIds) {
-              if (!this.#settledSet.has(id)) {
-                this.#settledSet.add(id)
-                this.#settledOrder.push(id)
-              }
-            }
-            this.#settledHeight = batch.height
-          }
-        }
-        // Build ordered selection: committed append-only prefix first (never reordered),
-        // followed by any unsettled local tail in deterministic chronological order.
-        const settledPresent: string[] = []
-        const inPrefix = new Set<string>()
-        for (const id of this.#settledOrder) {
-          if (byId.has(id)) { settledPresent.push(id); inPrefix.add(id) }
-        }
-        const tail: KernelOperationInput[] = []
-        for (const [id, item] of byId) if (!inPrefix.has(id)) tail.push(item)
-        tail.sort(compareInputOrder)
-        selection = [...settledPresent, ...tail.map(item => metaOf(item).opIdHex)]
-      } catch (error) {
-        this.#interpretationFailure = error instanceof Error ? error : new Error('INTERPRETATION_FAILED', { cause: error })
-        if (!(error instanceof MissingDependencyError)) throw error
-        this.#pendingDependencies = new Set([`${error.kind}/${error.hash}`])
-        return { revision: this.revision(), outcomes: this.#outcomes,
-          pendingDependencies: this.pendingDependencies, skippedOpIds: [] }
-      }
-    } else if (!chronological) {
-      // A conditional prefix may reuse only a plan derived from its complete original cut.
-      // General replay must retain omitted facts too; a physical fold is not that knowledge.
-      if (this.#frontierOrderLength > 0 && this.#fixedInterpretationInputs === null) {
-        throw new Error('INTERPRETATION_COMPLETE_INPUTS_REQUIRED')
-      }
-      try {
-        const derived = this.#fixedInterpretationInputs !== null ? await this.#fixedPlan()
-          : await deriveInterpretation({ genesis: this.genesis, logId: this.logIdHex,
-            sandbox: this.sandbox, cas: this.cas, publicOnly: this.blindHostMode, facts: this.blindHostMode && this.genesis.privateLog ? originalInputs.filter(input => operationOrderOf(input).visibility === 'public') : originalInputs,
-            environment: this.#interpretationEnvironment,
-            ...(this.#verificationMaxFuel === undefined ? {} : { verificationMaxFuel: this.#verificationMaxFuel }),
-            ...(this.observationContext === undefined ? {} : { observations: this.observationContext }) })
-        selection = derived.commands
-        context = derived.context
-        requirements = derived.requirements
-        if (this.#fixedInterpretationInputs !== null) {
-          const selected = new Set(selection)
-          const held = this.#frontierOpIds
-          const incoming = new Set(inputs.map(input => metaOf(input).opIdHex).filter(id => selected.has(id) && !held.has(id)))
-          if (selection.slice(0, held.size).some(id => !held.has(id)) ||
-              selection.slice(held.size, held.size + incoming.size).some(id => !incoming.has(id))) {
-            throw new Error('INTERPRETATION_PREFIX_REQUIRED')
-          }
-        }
-      } catch (error) {
-        this.#interpretationFailure = error instanceof Error ? error : new Error('INTERPRETATION_FAILED', { cause: error })
-        if (!(error instanceof MissingDependencyError)) throw error
-        this.#pendingDependencies = new Set([`${error.kind}/${error.hash}`])
-        return { revision: this.revision(), outcomes: this.#outcomes,
-          pendingDependencies: this.pendingDependencies, skippedOpIds: [] }
-      }
+    let plan: { readonly selection?: readonly string[]; readonly context: JsonValue; readonly requirements: readonly string[] }
+    try {
+      plan = await this.#interpreter.plan({
+        genesis: this.genesis,
+        logId: this.logIdHex,
+        sandbox: this.sandbox,
+        cas: this.cas,
+        blindHostMode: this.blindHostMode,
+        inputs,
+        originalInputs,
+        environment: this.#interpretationEnvironment,
+        ...(this.observationContext === undefined ? {} : { observations: this.observationContext }),
+        ...(this.#verificationMaxFuel === undefined ? {} : { verificationMaxFuel: this.#verificationMaxFuel }),
+        frontierOrderLength: this.#frontierOrderLength,
+        frontierOpIds: this.#frontierOpIds,
+        fixedInterpretationInputs: this.#fixedInterpretationInputs,
+        fixedPlan: () => this.#fixedPlan(),
+        ...(options.settlementBatches === undefined ? {} : { settlementBatches: options.settlementBatches }),
+        opIdHexOf: input => metaOf(input).opIdHex,
+        visibilityOf: input => operationOrderOf(input).visibility,
+        compareChronological: compareInputOrder,
+      })
+    } catch (error) {
+      this.#interpretationFailure = error instanceof Error ? error : new Error('INTERPRETATION_FAILED', { cause: error })
+      if (!(error instanceof MissingDependencyError)) throw error
+      this.#pendingDependencies = new Set([`${error.kind}/${error.hash}`])
+      return { revision: this.revision(), outcomes: this.#outcomes,
+        pendingDependencies: this.pendingDependencies, skippedOpIds: [] }
     }
+    const { selection, context, requirements } = plan
     for (const input of originalInputs) this.#knownInputs.set(metaOf(input).opIdHex, input)
     for (const id of this.#frontierOpIds) {
       const held = options.folded?.(id)
@@ -3234,7 +3127,7 @@ export class TopicKernel {
       }
       if (covered) continue
       if (operationOrderOf(item).authorTimestampMs <= parkAtOrBefore) { this.#parked.add(opIdHex); continue }
-      if (this.#orderKeyMode && this.#orderKeys.get(opIdHex) === null) continue
+      if (this.#interpreter.isOmitted(opIdHex)) continue
       if (selected === null || selected.has(opIdHex)) entries.push({ id: opIdHex, item })
     }
     // A folded op left the eligible set (e.g. history admission now excludes it): rewind to a
@@ -3286,7 +3179,7 @@ export class TopicKernel {
         this.#interpretation = this.#describeInterpretation(facts, commands, this.#executingContext)
       }
       this.#lastInputIds = facts
-      this.#pendingDependencies = new Set(requirements.map(id => `history/${id}`))
+      this.#pendingDependencies = new Set(requirements.map(id => id.includes('/') ? id : `history/${id}`))
       return {
         revision: this.revision('local'),
         outcomes: this.#outcomes,
@@ -3389,7 +3282,7 @@ export class TopicKernel {
 
     const nextOutcomes = unfold !== null ? [] : this.#outcomes.slice(0, snapIndex)
     const nextOrder = unfold !== null ? [] : this.#order.slice(0, snapIndex)
-    const nextPendingDeps = new Set(requirements.map(id => `history/${id}`))
+    const nextPendingDeps = new Set(requirements.map(id => id.includes('/') ? id : `history/${id}`))
     const nextSkippedOps = new Set<string>()
     let stuck: KernelStuckOp | null = null
     let stuckIndex = this.#stuckIndex
@@ -4096,8 +3989,8 @@ export class TopicKernel {
     const attestation = core.attestation === undefined ? {} : { attestation: core.attestation }
     try {
       return await this.sandbox.invoke({
-      interpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(this.#executingContext, call.casPartition === 'public' ? 'public' : core.encryptionContext!.group) : this.#executingContext,
-      publicInterpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(this.#executingContext, 'public') : undefined,
+      interpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(this.#executingContext, call.casPartition === 'public' ? 'public' : core.encryptionContext!.group) : this.#executingContext,
+      publicInterpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(this.#executingContext, 'public') : undefined,
       effectIdentity: invocationEffectIdentity(core, op.source?.core),
       executionEnvironment: this.genesis.executionEnvironment,
       observationValues: this.observationContext?.values,
@@ -4884,6 +4777,13 @@ export class TopicKernel {
       const leaked = Object.keys(normalizeSealsState(after.$seals).paths).find(t => !isControlTopic(t))
       if (leaked !== undefined) return { kind: 'rejected', code: 'seal:private_path_public', detail: leaked }
     }
+    if (after.$admission !== before.$admission) {
+      for (const contract of this.#activeConsensusContracts(after).values()) {
+        if (typeof contract.scope === 'object' && contract.scope.kind === 'topics') {
+          return { kind: 'rejected', code: 'consensus_private_topic_scope_forbidden', detail: contract.scope.topics.join(',') }
+        }
+      }
+    }
     if (after.$reducers !== before.$reducers) {
       const prior = topicNamesOf(before.$reducers)
       const next = topicNamesOf(after.$reducers)
@@ -5017,8 +4917,8 @@ export class TopicKernel {
         }))
       : undefined
     const res = await this.sandbox.invoke({
-      interpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(captured.state.interpretationContext, queryGroup ?? 'public') : captured.state.interpretationContext,
-      publicInterpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(captured.state.interpretationContext, 'public') : undefined,
+      interpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(captured.state.interpretationContext, queryGroup ?? 'public') : captured.state.interpretationContext,
+      publicInterpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(captured.state.interpretationContext, 'public') : undefined,
       executionEnvironment: this.genesis.executionEnvironment,
       observationValues: this.observationContext?.values,
       keyExposureValues: this.#keyExposureValues,
@@ -5209,8 +5109,8 @@ export class TopicKernel {
       const publicOnly = this.genesis.privateLog && isControlTopic(topic)
       const casPartition: CasPartition = !this.genesis.privateLog || publicOnly ? 'public' : 'private'
       const res = await this.sandbox.invoke({
-        publicInterpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(captured.interpretationContext, 'public') : undefined,
-        interpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(captured.interpretationContext, publicOnly ? 'public' : groupOfTopic(sourceTopics, topic)) : captured.interpretationContext,
+        publicInterpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(captured.interpretationContext, 'public') : undefined,
+        interpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(captured.interpretationContext, publicOnly ? 'public' : groupOfTopic(sourceTopics, topic)) : captured.interpretationContext,
         executionEnvironment: this.genesis.executionEnvironment,
       observationValues: this.observationContext?.values,
         keyExposureValues: this.#keyExposureValues,
@@ -5458,7 +5358,7 @@ export class TopicKernel {
       const withCoverage = resolvedCoverage === undefined ? input : { ...input, resolvedCoverage }
       const payload = toJsonSafe(combinedRaw === undefined ? withCoverage : { ...withCoverage, settlement: combinedRaw })
       const res = await this.sandbox.invoke({
-      interpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(this.#executingContext, 'public') : this.#executingContext,
+      interpretationContext: this.#interpreter.partitioned ? scopedInterpretationContext(this.#executingContext, 'public') : this.#executingContext,
       executionEnvironment: this.genesis.executionEnvironment,
       observationValues: this.observationContext?.values,
       keyExposureValues: this.#keyExposureValues,

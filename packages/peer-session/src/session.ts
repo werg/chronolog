@@ -103,7 +103,7 @@ const AUTO_GC_BYTES = 32 * 1024 * 1024
 const SETTLE_BATCH = 4096
 import { prewarmReducerSignatures } from './signature-prewarm.js'
 import { KeyGroups, opFields, type EffectiveKeysPolicy, type KeyGroupTraceEvent, type InvitationCapsule, type PrepareInvitationInput, type ReceiveBridgeCapsule, type DeviceBridgeCapsule, type ReceiveBridgeView } from './key-groups.js'
-import type { KernelTraceEvent } from '@chronolog/materializer'
+import type { KernelSettlementBatch, KernelTraceEvent } from '@chronolog/materializer'
 import { keyedMapGet } from './keyed-map.js'
 import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
@@ -2281,31 +2281,17 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       // Parking: the kernel rests on an adopted snapshot frontier whose history this replica does
       // not hold, so ops that may sort before it wait as `history/<opId>` dependencies.
       let park = this.#parkFor === this.#kernel && this.#parkFacts === this.#facts.publicOpCount + this.#facts.envelopeCount
-      const settlementBatchesOpt = (): { readonly settlementBatches?: readonly { readonly height: number; readonly opIds: readonly string[] }[] } => {
+      const settlementBatchesOpt = (): { readonly settlementBatches?: readonly KernelSettlementBatch[] } => {
         if (interpretationMode(this.genesis) !== 'append-only') return {}
-        const primary = decision.settlement ?? (decision.settlements !== undefined && decision.settlements.size > 0 ? decision.settlements.values().next().value : undefined)
-        if (primary?.batchesSince === undefined) return {}
-        let digestToOp: Map<string, string> | null = null
-        if (primary.scope === 'log' || (typeof primary.scope === 'object' && primary.scope.kind === 'group')) {
-          digestToOp = new Map()
-          for (const [opId, digests] of this.#facts.settlementEnvelopes()) for (const d of digests) digestToOp.set(d, opId)
-        }
-        const batches: { readonly height: number; readonly opIds: readonly string[] }[] = []
-        for (const batch of primary.batchesSince()) {
-          const opIds: string[] = []
-          for (const item of batch.inputs) {
-            if (item.kind === 'operation') opIds.push(item.id)
-            else {
-              const mapped = digestToOp?.get(item.id)
-              if (mapped !== undefined) opIds.push(mapped)
-            }
-          }
-          batches.push({ height: batch.height, opIds })
-        }
-        return { settlementBatches: batches }
+        const active = decision.settlements !== undefined && decision.settlements.size > 0
+          ? decision.settlements
+          : (decision.settlement !== undefined ? new Map([['primary', decision.settlement]]) : null)
+        if (active === null) return {}
+        const batches = this.#facts.resolveSettlementBatches(active, this.#blindHostMode)
+        return batches === undefined ? {} : { settlementBatches: batches }
       }
       const appendBatches = settlementBatchesOpt()
-      const parkOptions = (): { readonly parkBeforeFrontier?: true; readonly settlementBatches?: readonly { readonly height: number; readonly opIds: readonly string[] }[] } =>
+      const parkOptions = (): { readonly parkBeforeFrontier?: true; readonly settlementBatches?: readonly KernelSettlementBatch[] } =>
         ({ ...(park ? { parkBeforeFrontier: true } : {}), ...appendBatches })
       const materialize = async (options?: Parameters<TopicKernel['materialize']>[1]): Promise<Awaited<ReturnType<TopicKernel['materialize']>>> => {
         let replayOptions = options === undefined && appendBatches.settlementBatches !== undefined ? appendBatches : options
