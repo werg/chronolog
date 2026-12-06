@@ -12,7 +12,7 @@ import type { ReplicaKernels } from './replica-kernels.js'
 import type { SessionContent } from './session-content.js'
 import { compareInputs } from './session-model.js'
 import type { SnapshotRejection } from './snapshot.js'
-import { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage, type OpenedSnapshotBundle } from './snapshot-codec.js'
+import { derivationOutputNodes, encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage, type OpenedSnapshotBundle } from './snapshot-codec.js'
 
 export interface ControlSnapshotsOptions {
   readonly logId: string
@@ -224,11 +224,7 @@ export class ControlSnapshots {
     let casNodes: { readonly hash: string; readonly bytes: Uint8Array; readonly partition: 'public' }[]
     if (options.includeReachableCas === false) {
       casNodes = []
-      if (derivation !== null) {
-        const hash = parseCasRef(derivation.outputRef)
-        const bytes = await this.#o.cas.getRaw(hash, 'public')
-        if (bytes !== null) casNodes.push({ hash, bytes, partition: 'public' })
-      }
+      if (derivation !== null) casNodes.push(...await derivationOutputNodes(this.#o.cas, derivation.outputRef, 'public'))
       for (const ref of Object.values(cache.executionState)) {
         const hash = parseCasRef(ref)
         const bytes = await this.#o.cas.getRaw(hash, 'public')

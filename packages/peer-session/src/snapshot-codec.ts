@@ -290,6 +290,24 @@ const signedMessage = (logId: Uint8Array, sealing: bigint, epoch: CborValue, hea
 const bodyAad = (logId: Uint8Array, epoch: number, header: Uint8Array): Uint8Array =>
   encodeCanonicalCbor(['chronolog/snapshot-bundle/v6', logId, BigInt(epoch), sha256Sync(header)])
 
+/**
+ * The CAS nodes a bundle needs to check its derivation without carrying its reachable state: the
+ * replay output and the cut it names. Missing nodes are left out (the bundle then fails to open).
+ */
+export async function derivationOutputNodes<P extends CasPartition>(
+  cas: { getRaw(hash: string, partition: CasPartition): Promise<Uint8Array | null> }, outputRef: string, partition: P,
+): Promise<{ readonly hash: string; readonly bytes: Uint8Array; readonly partition: P }[]> {
+  const nodes: { readonly hash: string; readonly bytes: Uint8Array; readonly partition: P }[] = []
+  const output = await cas.getRaw(parseCasRef(outputRef), partition)
+  if (output === null) return nodes
+  nodes.push({ hash: parseCasRef(outputRef), bytes: output, partition })
+  const state = decodeRecord<{ readonly state?: unknown }>(decodeCasNode(output).bytes).state
+  if (typeof state !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(state)) return nodes
+  const cut = await cas.getRaw(parseCasRef(state), partition)
+  if (cut !== null) nodes.push({ hash: parseCasRef(state), bytes: cut, partition })
+  return nodes
+}
+
 export async function encodeSnapshotBundle(input: {
   readonly logId: string
   /** Default `state`. A `control` bundle is always plaintext and its cache is in blind mode. */
@@ -438,12 +456,16 @@ export async function openSnapshotBundle(
       casNodes.push({ hash: nodeHash, bytes: nodeBytes, partition: partition === 0n ? 'public' : 'private' })
     }
     if (header.derivation !== null) {
-      const rawOutput = casNodes.find(node => node.hash === parseCasRef(header.derivation!.outputRef))
-      if (rawOutput === undefined) return null
-      const output = decodeRecord<{ readonly format: string; readonly logId: string; readonly cacheRef: string; readonly stateRoot: string; readonly historyDigest: string }>(decodeCasNode(rawOutput.bytes).bytes)
-      if (output.format !== 'chronolog-replay-output/v2' || output.logId !== logId || output.stateRoot !== header.stateRoot ||
-          output.historyDigest !== header.historyDigest ||
-          parseCasRef(output.cacheRef) !== computeBlobDagHash(cacheBytes)) return null
+      // The output names its cut (`chronolog-replay-state/v2`), which names this bundle's cache.
+      const record = <T>(ref: string): T | null => {
+        const raw = casNodes.find(node => node.hash === parseCasRef(ref))
+        return raw === undefined ? null : decodeRecord<T>(decodeCasNode(raw.bytes).bytes)
+      }
+      const output = record<{ readonly format: string; readonly logId: string; readonly state: string }>(header.derivation.outputRef)
+      if (output === null || output.format !== 'chronolog-replay-output/v3' || output.logId !== logId) return null
+      const cut = record<{ readonly format: string; readonly cacheRef: string; readonly stateRoot: string; readonly historyDigest: string }>(output.state)
+      if (cut === null || cut.format !== 'chronolog-replay-state/v2' || cut.stateRoot !== header.stateRoot ||
+          cut.historyDigest !== header.historyDigest || parseCasRef(cut.cacheRef) !== computeBlobDagHash(cacheBytes)) return null
     }
     return { header, cache, casNodes, replayBase }
   } catch {

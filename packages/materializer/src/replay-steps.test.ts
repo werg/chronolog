@@ -72,8 +72,10 @@ async function forgedSteps(f: Fixture, every: number, bad: number, omit?: number
     }
     leaves.push(casRef(await f.cas.put(encodeRecord(leaf), [parseCasRef(leaf.state), parseCasRef(leaf.chunk)], 'public')))
   }
+  // The forged output names the forged final cut.
+  const finalCut = (await read(leaves[leaves.length - 1]!)).state
   const output = decodeRecord<Record<string, unknown>>((await f.cas.get(parseCasRef(f.derivation.outputRef)))!.bytes)
-  const outputRef = casRef(await f.cas.put(encodeRecord({ ...output, stateRoot: state.stateRoot }), [], 'public'))
+  const outputRef = casRef(await f.cas.put(encodeRecord({ ...output, state: finalCut }), [parseCasRef(finalCut)], 'public'))
   const hashes = leaves.map(ref => parseCasRef(ref))
   const list = casRef(await f.cas.put(encodeRecord({ format: 'chronolog-replay-step-list/v1', leaves }), hashes, 'public'))
   const stepsRef = casRef(await f.cas.put(encodeRecord({

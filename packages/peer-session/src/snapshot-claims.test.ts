@@ -61,7 +61,9 @@ async function fixture() {
   const outputNode = (await source.cas.get(parseCasRef(honestDerivation.outputRef), 'public'))!
   const cacheRef = casRef((await putBlobDag(source.cas, encodeMaterializedCache(cache), 'public')).hash)
   const outputRecord = decodeRecord<Record<string, unknown>>(outputNode.bytes)
-  const forgedOutputRef = casRef(await source.cas.put(encodeRecord({ ...outputRecord, stateRoot: cache.stateRoot, cacheRef }), [...new Set([...outputNode.links.filter(h => h !== parseCasRef(outputRecord.cacheRef as string)), parseCasRef(cacheRef)])], 'public'))
+  // The output names a cut; the forged cut names the tampered cache.
+  const forgedCut = casRef(await source.cas.put(encodeRecord({ format: 'chronolog-replay-state/v2', cacheRef, stateRoot: cache.stateRoot, historyDigest: cache.historyDigest }), [parseCasRef(cacheRef)], 'public'))
+  const forgedOutputRef = casRef(await source.cas.put(encodeRecord({ ...outputRecord, state: forgedCut }), [...new Set([...outputNode.links.filter(h => h !== parseCasRef(outputRecord.state as string)), parseCasRef(forgedCut)])], 'public'))
   const forgedNodes = await source.exportCasNodes([parseCasRef(forgedOutputRef)], false, { subgraph: true })
   const tamperedClaimed = await encodeSnapshotBundle({
     logId: source.logId, cache, casNodes: [...new Map([...withDerivation.casNodes, ...forgedNodes].map(node => [node.hash, node])).values()], partitions, envelopes: opened.header.envelopes,

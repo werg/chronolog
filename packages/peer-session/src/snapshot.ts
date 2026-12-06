@@ -21,6 +21,7 @@ import { StoredSnapshotBundle } from './snapshot-bundle-store.js'
 import type { SessionContent } from './session-content.js'
 import type { CheckpointBootstrapSnapshot, SessionCasNode } from './session-model.js'
 import {
+  derivationOutputNodes,
   encodeSnapshotBundle,
   openSnapshotBundle,
   snapshotCoverage,
@@ -791,10 +792,8 @@ export class SessionSnapshots {
         hasCheckpointCoverage(payload) ? [parseCasRef(payload.coverageRef)] : [])
       casNodes = coverage.length > 0 ? await this.#o.content.exportReachable(coverage) : []
       if (derivation !== null) {
-        const hash = parseCasRef(derivation.outputRef)
         const partition = this.#o.privateLog && !this.#o.blindHostMode ? 'private' as const : 'public' as const
-        const bytes = await this.#o.cas.getRaw(hash, partition)
-        if (bytes !== null) casNodes.push({ hash, bytes, partition })
+        casNodes.push(...await derivationOutputNodes(this.#o.cas, derivation.outputRef, partition))
       }
       for (const [id, ref] of Object.entries(cache.executionState)) {
         const hash = parseCasRef(ref)

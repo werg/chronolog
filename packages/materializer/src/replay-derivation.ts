@@ -17,7 +17,7 @@ import {
 import { TopicKernel, compareInputOrder, combineHistoryDigests, computePartitionRoots, computeStateRoot, type KernelOperationInput, type VerifiedKernelFrontier } from './kernel.js'
 import { verifyForkInitialState, type ForkInitialState } from './fork-bootstrap.js'
 import { executionCovered, executionView} from './execution-state.js'
-import { extendReplayHistory, putCoverage, putReplayHistory, readReplayHistory, readReplayHistoryHeaders, type ReplayHistoryHeader, type ReplayHistorySource } from './history.js'
+import { extendReplayHistory, putReplayHistory, readReplayHistory, readReplayHistoryHeaders, type ReplayHistoryHeader, type ReplayHistorySource } from './history.js'
 import { decodeMaterializedCache, encodeMaterializedCache, type KernelMaterializedCache } from './materialized-cache.js'
 import { MissingDependencyError, type QuickJsSandboxOptions } from './quickjs-sandbox.js'
 
@@ -36,6 +36,7 @@ const ENGINE_BYTES = utf8(canonicalJson({
 }))
 export const REPLAY_ENGINE_REF = casRef(computeCasHash(ENGINE_BYTES))
 const HASH = /^[0-9a-f]{64}$/u
+const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/u
 /** Operations one replay step verifies and replays; a state-based step counts only its suffix. */
 const MAX_OPERATIONS = 1_000_000
 const MAX_REPLAY_BASE_DEPTH = 64
@@ -265,29 +266,45 @@ async function reuseMaterialized(
   }
 }
 
+/**
+ * The one record of a replayed state (a cut): `chronolog-replay-state/v2` names the materialized
+ * cache with its state root and history digest. Replay steps commit to one per chunk, and a
+ * replay derivation's output names the one it ends in.
+ */
+async function storeCut(cas: ContentAddressedStore, cache: KernelMaterializedCache, casPartition: CasPartition): Promise<string> {
+  const cacheRef = await blob(cas, encodeMaterializedCache(cache), casPartition)
+  const links = new Set<string>([parseCasRef(cacheRef), ...Object.values(cache.executionState).map(ref => parseCasRef(ref))])
+  return casRef(await cas.put(encodeRecord({ format: 'chronolog-replay-state/v2', cacheRef, stateRoot: cache.stateRoot, historyDigest: cache.historyDigest }), [...links].sort(), casPartition))
+}
+
+interface ReplayCutRecord { readonly format: string; readonly cacheRef: string; readonly stateRoot: string; readonly historyDigest: string }
+
+async function readCutRecord(cas: ContentAddressedStore, ref: string, casPartition: CasPartition | 'any'): Promise<ReplayCutRecord> {
+  const node = decodeRecord<ReplayCutRecord>(await read(cas, ref, casPartition))
+  if (node.format !== 'chronolog-replay-state/v2' || Object.keys(node).length !== 4 || !CAS_REF.test(node.cacheRef) ||
+      !HASH.test(node.stateRoot) || !HASH.test(node.historyDigest)) throw new Error('REPLAY_STATE_INVALID')
+  return node
+}
+
 async function storeOutput(cas: ContentAddressedStore, result: ReplayResult, casPartition: CasPartition): Promise<string> {
   const { cache, policyCache, excludedOpIds } = result
-  const cacheRef = await blob(cas, encodeMaterializedCache(cache), casPartition)
+  const state = await storeCut(cas, cache, casPartition)
   const policyCacheRef = await blob(cas, encodeMaterializedCache(policyCache), 'public')
-  const links = new Set<string>([parseCasRef(cacheRef), parseCasRef(policyCacheRef)])
-  for (const state of [cache, policyCache]) {
-    for (const ref of Object.values(state.executionState)) links.add(parseCasRef(ref))
-  }
-  const ref = casRef(await cas.put(encodeRecord({
-    format: 'chronolog-replay-output/v2', logId: cache.logId, cacheRef, policyCacheRef, excludedOpIds,
-    stateRoot: cache.stateRoot, historyDigest: cache.historyDigest,
+  const links = new Set<string>([parseCasRef(state), parseCasRef(policyCacheRef), ...Object.values(policyCache.executionState).map(ref => parseCasRef(ref))])
+  return casRef(await cas.put(encodeRecord({
+    format: 'chronolog-replay-output/v3', logId: cache.logId, state, policyCacheRef, excludedOpIds,
   }), [...links].sort(), casPartition))
-  return ref
 }
 
 interface ReplayOutputRecord {
-  readonly format: string; readonly logId: string; readonly cacheRef: string; readonly policyCacheRef: string
-  readonly stateRoot: string; readonly historyDigest: string; readonly excludedOpIds: readonly string[]
+  readonly format: string; readonly logId: string; readonly state: string; readonly policyCacheRef: string
+  readonly excludedOpIds: readonly string[]
 }
 
 async function readReplayOutputRecord(cas: ContentAddressedStore, outputRef: string, casPartition: CasPartition | 'any'): Promise<ReplayOutputRecord> {
   const node = decodeRecord<ReplayOutputRecord>(await read(cas, outputRef, casPartition))
-  if (node.format !== 'chronolog-replay-output/v2' || Object.keys(node).length !== 7 || !HASH.test(node.logId) ||
+  if (node.format !== 'chronolog-replay-output/v3' || Object.keys(node).length !== 5 || !HASH.test(node.logId) ||
+      !CAS_REF.test(node.state) || !CAS_REF.test(node.policyCacheRef) ||
       !Array.isArray(node.excludedOpIds) || node.excludedOpIds.length > MAX_OPERATIONS ||
       node.excludedOpIds.some((id, index) => typeof id !== 'string' || !HASH.test(id) || (index > 0 && node.excludedOpIds[index - 1]! >= id))) {
     throw new Error('REPLAY_OUTPUT_INVALID')
@@ -297,13 +314,22 @@ async function readReplayOutputRecord(cas: ContentAddressedStore, outputRef: str
 
 async function readReplayOutput(cas: ContentAddressedStore, outputRef: string, casPartition: CasPartition | 'any'): Promise<ReplayOutput> {
   const node = await readReplayOutputRecord(cas, outputRef, casPartition)
-  const cache = decodeMaterializedCache(await read(cas, node.cacheRef, casPartition))
+  const cache = await readReplayState(cas, node.state, casPartition)
   const policyCache = decodeMaterializedCache(await read(cas, node.policyCacheRef, 'public'))
-  if (cache === null || cache.logId !== node.logId || cache.stateRoot !== node.stateRoot || cache.historyDigest !== node.historyDigest ||
+  if (cache.logId !== node.logId ||
       policyCache === null || policyCache.logId !== node.logId || Object.keys(policyCache.executionState).some(id => id !== 'public')) {
     throw new Error('REPLAY_OUTPUT_INVALID')
   }
   return { cache, policyCache, excludedOpIds: node.excludedOpIds }
+}
+
+/** A replay derivation's output cut: its `chronolog-replay-state/v2` record, state root and history digest. */
+export async function readReplayOutputCut(cas: ContentAddressedStore, outputRef: string, casPartition: CasPartition | 'any' = 'any'): Promise<{
+  readonly state: string; readonly stateRoot: string; readonly historyDigest: string
+}> {
+  const { state } = await readReplayOutputRecord(cas, outputRef, casPartition)
+  const cut = await readCutRecord(cas, state, casPartition)
+  return { state, stateRoot: cut.stateRoot, historyDigest: cut.historyDigest }
 }
 
 export async function readReplayCheckpoint(cas: ContentAddressedStore, outputRef: string, casPartition: CasPartition | 'any' = 'any'): Promise<KernelMaterializedCache> {
@@ -388,17 +414,14 @@ async function loadReplayBase(
 export async function putReplayState(cas: ContentAddressedStore, genesis: LogGenesis, cache: KernelMaterializedCache, partition: ReplayPartition, casPartition: CasPartition): Promise<string> {
   if (cache.orderOpIds.length !== 0 || cache.logId !== bytesToHex(genesisLogId(genesis)) || cache.blindHostMode !== (partition === 'public') ||
       computeStateRoot(cache.topics, genesis.privateLog, cache.executionState) !== cache.stateRoot) throw new Error('REPLAY_STATE_BASE_INVALID')
-  const cacheRef = await blob(cas, encodeMaterializedCache(cache), casPartition)
-  const coverage = await putCoverage(cas, cache.frontierOpIds, casPartition)
-  const links = new Set<string>([parseCasRef(cacheRef), parseCasRef(coverage), ...Object.values(cache.executionState).map(ref => parseCasRef(ref))])
-  return casRef(await cas.put(encodeRecord({ format: 'chronolog-replay-state/v1', cacheRef, coverage, stateRoot: cache.stateRoot, historyDigest: cache.historyDigest }), [...links].sort(), casPartition))
+  return storeCut(cas, cache, casPartition)
 }
 
-/** Read a `chronolog-replay-state/v1` record's cache (structure only; callers check its root). */
+/** Read a `chronolog-replay-state/v2` record's cache (structure only; callers check its root). */
 export async function readReplayState(cas: ContentAddressedStore, ref: string, casPartition: CasPartition | 'any' = 'any'): Promise<KernelMaterializedCache> {
-  const node = decodeRecord<{ readonly format: string; readonly cacheRef: string; readonly stateRoot: string }>(await read(cas, ref, casPartition))
-  const cache = node.format === 'chronolog-replay-state/v1' ? decodeMaterializedCache(await read(cas, node.cacheRef, casPartition)) : null
-  if (cache === null || cache.stateRoot !== node.stateRoot) throw new Error('REPLAY_STATE_BASE_INVALID')
+  const node = await readCutRecord(cas, ref, casPartition)
+  const cache = decodeMaterializedCache(await read(cas, node.cacheRef, casPartition))
+  if (cache === null || cache.stateRoot !== node.stateRoot || cache.historyDigest !== node.historyDigest) throw new Error('REPLAY_STATE_INVALID')
   return cache
 }
 

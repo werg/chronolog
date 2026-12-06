@@ -7,7 +7,7 @@ import { TopicKernel, compareInputOrder, type KernelOperationInput } from './ker
 import { putReplayHistory, readReplayHistory, readReplayHistoryIndex, replayHistoryHas, replayHistoryHeader, type ReplayHistoryEntry } from './history.js'
 import type { KernelMaterializedCache } from './materialized-cache.js'
 import { MissingDependencyError, type QuickJsSandboxOptions } from './quickjs-sandbox.js'
-import { createReplayCheckpoint, putReplayState, readReplayDerivationShape, readReplayState } from './replay-derivation.js'
+import { createReplayCheckpoint, putReplayState, readReplayDerivationShape, readReplayOutputCut, readReplayState } from './replay-derivation.js'
 
 /**
  * Step commitments for replay derivations (`chronolog-replay-steps/v1`).
@@ -15,7 +15,7 @@ import { createReplayCheckpoint, putReplayState, readReplayDerivationShape, read
  * A claimer splits the ops a replay derivation replays into chunks of `every` ops in canonical
  * order and commits to the state after each chunk: leaf `i` is a `chronolog-replay-step/v1`
  * record (cumulative op count, the order key of its last op, the state root, the state itself as
- * a `chronolog-replay-state/v1` record, and the chunk's ops as a history root). Leaf 0 is the
+ * a `chronolog-replay-state/v2` cut, and the chunk's ops as a history root). Leaf 0 is the
  * derivation's pre-state. The steps record commits to a binary Merkle root over the leaves' CAS
  * hashes and is named by the claim (`payload.steps`).
  *
@@ -36,7 +36,7 @@ export interface ReplayStepLeaf {
   /** Order key of the chunk's last op: `[authorTimestampMs (decimal), author, opId]`; null on leaf 0. */
   readonly last: readonly [string, string, string] | null
   readonly stateRoot: string
-  /** `chronolog-replay-state/v1` record of the state after this chunk. */
+  /** `chronolog-replay-state/v2` cut after this chunk (the kind a replay output names). */
   readonly state: string
   /** History root of the chunk's ops; null on leaf 0. */
   readonly chunk: string | null
@@ -218,7 +218,7 @@ export async function createReplaySteps(options: CreateReplayStepsOptions): Prom
       chunk: await putReplayHistory(cas, chunk, shape.casPartition),
     })
   }
-  const output = await getRecord<{ readonly stateRoot: string }>(cas, derivation.outputRef, 'any')
+  const output = await readReplayOutputCut(cas, derivation.outputRef)
   if (state.stateRoot !== output.stateRoot) throw new Error('REPLAY_STEPS_OUTPUT_MISMATCH')
   const hashes = leafRefs.map(ref => parseCasRef(ref))
   const leaves = casRef(await cas.put(encodeRecord({ format: 'chronolog-replay-step-list/v1', leaves: leafRefs }), hashes, shape.casPartition))
@@ -346,8 +346,8 @@ export async function verifyReplayStep(options: VerifyReplayStepOptions): Promis
   }
   if (compareKey(orderKey(chunk[chunk.length - 1]!), cur.last!) !== 0) return { status: 'step-invalid', reason: 'chunk_last_mismatch' }
   if (index === record.n - 1) {
-    const output = await getRecord<{ readonly stateRoot: string }>(cas, derivation.outputRef, 'any')
-    if (cur.stateRoot !== output.stateRoot) return { status: 'step-invalid', reason: 'last_leaf_not_output' }
+    const output = await readReplayOutputCut(cas, derivation.outputRef).catch(() => null)
+    if (output === null || cur.stateRoot !== output.stateRoot) return { status: 'step-invalid', reason: 'last_leaf_not_output' }
     if (cur.count !== (await readReplayHistoryIndex(cas, shape.operationsRef)).count) return { status: 'step-invalid', reason: 'op_count_mismatch' }
   }
   if (proof.omitted !== undefined) {
