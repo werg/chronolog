@@ -13,6 +13,7 @@ import { observationVerificationBudget, UnsupportedReducerRuntimeError } from '@
  * reducers need it, and a kernel built before it loaded is swapped for one that has it.
  */
 import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
+import type { InputSettlement } from '@chronolog/authority/settlement'
 import { verifiedKeyExposures, type KeyExposure, ObservationContextTracker, observationEvidenceRefs, type VerifiedObservationContext, createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
 import { decodeLogGenesis, isControlTopic, PRIVATE_REDUCERS_PREFIX, type JsonValue } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
@@ -92,6 +93,7 @@ export class ReplicaKernels {
   #probe: TopicKernel | null = null
   #probeHasSqlite = false
   #final: TopicKernel | null = null
+  readonly #finalScopes = new Map<string, TopicKernel>()
   /** Read views holding a kernel; a replaced kernel stays alive until its last view is released. */
   readonly #pins = new Map<TopicKernel, number>()
   /** Roots captured by read views survive rewinds that replace snapshots inside the same kernel. */
@@ -117,6 +119,7 @@ export class ReplicaKernels {
   get main(): TopicKernel { return this.#main }
   get control(): TopicKernel | null { return this.#control }
   get final(): TopicKernel | null { return this.#final }
+  finalForScope(scopeKey: string): TopicKernel | null { return this.#finalScopes.get(scopeKey) ?? null }
   get sqliteDriver(): SqliteBuiltinDriver | undefined { return this.#driver }
 
   /** Kernel whose `$*` state drives control decisions (the replica's own control replay while a snapshot is provisional). */
@@ -126,7 +129,7 @@ export class ReplicaKernels {
 
   /** Every live kernel (main first). */
   all(): TopicKernel[] {
-    return [this.#main, this.#control, this.#admittedControl, this.#probe, this.#final].filter((k): k is TopicKernel => k !== null)
+    return [this.#main, this.#control, this.#admittedControl, this.#probe, this.#final, ...this.#finalScopes.values()].filter((k): k is TopicKernel => k !== null)
   }
 
   /** Live state and every unreleased view's captured CAS graph. */
@@ -211,6 +214,8 @@ export class ReplicaKernels {
     this.#mainHasSqlite = this.#driver !== undefined
     if (this.#final !== null) this.#retire(this.#final)
     this.#final = null
+    for (const kernel of this.#finalScopes.values()) this.#retire(kernel)
+    this.#finalScopes.clear()
     this.#o.onReplace()
   }
 
@@ -472,9 +477,23 @@ export class ReplicaKernels {
       const needAll = evidence.length > 0 || d.admission.pinnedFrontier !== null || hasNonOpenSchedule(this.#control.topic('$admission'))
       const probe = this.#control
       // Read from the facts before ingestion may run (`meanwhile`).
-      const admissionOps = [...(needAll ? d.facts.allKernelInputs(this.#o.blindHostMode) : all).values()].map(admissionOpRef)
-      const envelopeIndex = d.admission.consensus()?.contract.scope === 'log' ? d.facts.settlementEnvelopes() : null
-      const scopedAdmissionOps = envelopeIndex === null ? admissionOps : admissionOps.map(op => op.visibility === 'public' ? op : { ...op, envelopeDigests: envelopeIndex.get(op.opId) ?? [] })
+      const rawInputs = [...(needAll ? d.facts.allKernelInputs(this.#o.blindHostMode) : all).values()]
+      const activeScopes = d.admission.consensusScopes()
+      const needsTopics = activeScopes.some(s => typeof s.contract.scope === 'object' && s.contract.scope.kind === 'topics')
+      const admissionOps = await Promise.all(rawInputs.map(async input => {
+        const ref = admissionOpRef(input)
+        if (!needsTopics || ref.visibility !== 'public' || ref.topics !== undefined || input.load === undefined) return ref
+        await input.load()
+        return { ...ref, topics: input.core.updates.map(u => u.topic) }
+      }))
+      const needsEnvelopes = activeScopes.some(s => s.contract.scope === 'log' || (typeof s.contract.scope === 'object' && s.contract.scope.kind === 'group'))
+      const envelopeIndex = needsEnvelopes ? d.facts.settlementEnvelopes() : null
+      const scopedAdmissionOps = envelopeIndex === null ? admissionOps : admissionOps.map(op => {
+        if (op.visibility === 'public') return op
+        const digests = envelopeIndex.get(op.opId) ?? []
+        const group = op.group ?? (digests.length > 0 ? d.facts.envelopeGroup(digests[0]!) ?? undefined : undefined)
+        return { ...op, ...(group === undefined ? {} : { group }), envelopeDigests: digests }
+      })
       const pass = await meanwhile(() => materializeControl({
         logId: d.logId,
         probe,
@@ -485,8 +504,17 @@ export class ReplicaKernels {
         pinnedFrontier: d.admission.pinnedFrontier,
         admitted: () => this.#admittedControl ??= this.newKernel({ blind: true }),
       }))
-      if (pass.admission.settlement === undefined) d.admission.decision = pass.admission
-      else { await d.admission.commitDecision(pass.admission); if (d.admission.decision.settlement !== undefined) d.facts.bindSettlement(d.admission.decision.settlement) }
+      const hasSettlement = pass.admission.settlement !== undefined || (pass.admission.settlements !== undefined && pass.admission.settlements.size > 0)
+      if (!hasSettlement) d.admission.decision = pass.admission
+      else {
+        await d.admission.commitDecision(pass.admission)
+        const decided = d.admission.decision
+        if (decided.settlements !== undefined && decided.settlements.size > 0) {
+          for (const s of decided.settlements.values()) d.facts.bindSettlement(s)
+        } else if (decided.settlement !== undefined) {
+          d.facts.bindSettlement(decided.settlement)
+        }
+      }
       await d.facts.supersedeEvidence(pass.admission.supersededEvidence)
       await d.roster.refresh(pass.control)
       return { control: pass.control, all, rewrapped: await d.keyGroups.rewrapPendingLocalOps(pass.control) }
@@ -518,8 +546,17 @@ export class ReplicaKernels {
         pinnedFrontier: d.admission.pinnedFrontier,
         admitted: 'caller',
       })
-      if (pass.admission.settlement === undefined) d.admission.decision = pass.admission
-      else { await d.admission.commitDecision(pass.admission); if (d.admission.decision.settlement !== undefined) d.facts.bindSettlement(d.admission.decision.settlement) }
+      const hasSettlement = pass.admission.settlement !== undefined || (pass.admission.settlements !== undefined && pass.admission.settlements.size > 0)
+      if (!hasSettlement) d.admission.decision = pass.admission
+      else {
+        await d.admission.commitDecision(pass.admission)
+        const decided = d.admission.decision
+        if (decided.settlements !== undefined && decided.settlements.size > 0) {
+          for (const s of decided.settlements.values()) d.facts.bindSettlement(s)
+        } else if (decided.settlement !== undefined) {
+          d.facts.bindSettlement(decided.settlement)
+        }
+      }
       await d.facts.supersedeEvidence(pass.admission.supersededEvidence)
       return { control: pass.control, all, rewrapped: false }
     }
@@ -534,10 +571,58 @@ export class ReplicaKernels {
   }
 
   /** Fold the finalized view under a closed history frontier (null clears it). */
-  async materializeFinal(all: Iterable<KernelOperationInput>, decision: AdmissionDecision): Promise<TopicKernel | null> {
+  async materializeFinal(all: Iterable<KernelOperationInput>, decision: AdmissionDecision, facts?: FactStore): Promise<TopicKernel | null> {
+    const allList = [...all]
+    const settlements = decision.settlements
+    const batchesFor = (settlement: InputSettlement, envIndex: ReadonlyMap<string, readonly string[]> | null): readonly { readonly height: number; readonly opIds: readonly string[] }[] | undefined => {
+      if (settlement.batchesSince === undefined) return undefined
+      let digestToOp: Map<string, string> | null = null
+      if (envIndex !== null) {
+        digestToOp = new Map()
+        for (const [opId, digests] of envIndex) for (const d of digests) digestToOp.set(d, opId)
+      }
+      const out: { readonly height: number; readonly opIds: readonly string[] }[] = []
+      for (const batch of settlement.batchesSince()) {
+        const opIds: string[] = []
+        for (const item of batch.inputs) {
+          if (item.kind === 'operation') opIds.push(item.id)
+          else {
+            const mapped = digestToOp?.get(item.id)
+            if (mapped !== undefined) opIds.push(mapped)
+          }
+        }
+        out.push({ height: batch.height, opIds })
+      }
+      return out
+    }
+    if (settlements !== undefined && settlements.size > 0) {
+      const needsEnvelopes = [...settlements.values()].some(s => s.scope === 'log' || (typeof s.scope === 'object' && s.scope.kind === 'group'))
+      const envIndex = needsEnvelopes && facts !== undefined ? facts.settlementEnvelopes() : null
+      for (const [scopeKey, settlement] of settlements) {
+        const scoped = allList.filter(input => {
+          const base = admissionOpRef(input)
+          const digests = envIndex !== null && base.visibility === 'encrypted' ? (envIndex.get(base.opId) ?? []) : undefined
+          const group = base.group ?? (digests !== undefined && digests.length > 0 && facts !== undefined ? facts.envelopeGroup(digests[0]!) ?? undefined : undefined)
+          return settlement.classify({ ...base, ...(group === undefined ? {} : { group }), ...(digests === undefined ? {} : { envelopeDigests: digests }) }) === 'included'
+        })
+        let kernel = this.#finalScopes.get(scopeKey)
+        if (kernel === undefined) { kernel = this.newKernel(); this.#finalScopes.set(scopeKey, kernel) }
+        const settlementBatches = batchesFor(settlement, envIndex)
+        await kernel.materialize(scoped, settlementBatches === undefined ? {} : { settlementBatches })
+      }
+      for (const [scopeKey, kernel] of [...this.#finalScopes.entries()]) {
+        if (!settlements.has(scopeKey)) { this.#retire(kernel); this.#finalScopes.delete(scopeKey) }
+      }
+    } else if (this.#finalScopes.size > 0) {
+      for (const kernel of this.#finalScopes.values()) this.#retire(kernel)
+      this.#finalScopes.clear()
+    }
     if (decision.closedThroughMs === null) return null
     this.#final ??= this.newKernel()
-    await this.#final.materialize(finalizedInputs(all, decision))
+    const primaryBatches = decision.settlement !== undefined
+      ? batchesFor(decision.settlement, (decision.settlement.scope === 'log' || (typeof decision.settlement.scope === 'object' && decision.settlement.scope.kind === 'group')) && facts !== undefined ? facts.settlementEnvelopes() : null)
+      : undefined
+    await this.#final.materialize(finalizedInputs(allList, decision), primaryBatches === undefined ? {} : { settlementBatches: primaryBatches })
     return this.#final
   }
 

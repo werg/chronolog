@@ -1,52 +1,50 @@
 # Consensus scopes and independent owners
 
-The implemented settlement boundary is one authenticated log, with either `public` or whole-`log`
-coverage. This is the contract used by `ApplicationSession.admission`, optional consensus drivers,
-settled read captures and effect release. [Input settlement](FINALITY_DESIGN.md) describes the
-current certificate and execution rules.
+Settlement is scoped to one authenticated log or a disjoint partition inside that log: `'public'`,
+`'log'`, `{ kind: 'group', group }` (on private logs), or `{ kind: 'topics', topics }` (on public
+logs). This is the contract used by `ApplicationSession.admission`, optional consensus drivers,
+`session.settledReadView({ scope })`, and `createSessionEffects(session, { scope })`. [Input
+settlement](FINALITY_DESIGN.md) describes the certificate and execution rules.
+
+One log can keep ordinary collaborative topics (`notes`, `chat`) open and eventually consistent
+while settling specific topic partitions (`ledger`, `escrow`) or encrypted key groups under one or
+more disjoint committees—configured at genesis or introduced post-genesis via
+`$admission.activateConsensus`.
 
 Independent logs are independent owners. `ApplicationSpace` shares their physical storage and
 device while retaining separate sessions, authority, execution queues and private CAS grants.
-Applications can keep one owner open and eventually consistent while another uses a committee.
-An optional common authority can atomically settle several owners through the same admission
-path. [Owner spaces](OWNER_SPACES.md) gives the API and recovery boundary.
+[Owner spaces](OWNER_SPACES.md) gives the hosting and scoped-interpretation boundary.
 
-## What the current scopes mean
+## What the scopes mean
 
-| Scope | Covered input identities | Computation claim |
+| Scope | Covered input identities | Isolation & computation claim |
 | --- | --- | --- |
-| `public` | Public original operation IDs | Public history may close. Private history remains local. |
-| `log` | Public originals and opaque encrypted envelope digests | The input cut is shared with blind validators; a private computed read requires its authenticated originals and keys. |
-| Application space transaction | One statement per participating log, signed as a joint intent | All participant evidence is published under one shared authority and storage fence; `readSettled` captures a coherent multi-owner cut. |
+| `public` | Public original operation IDs | Public history closes under consensus; private history remains local. |
+| `log` | Public originals and opaque encrypted envelope digests | Whole-log input cut is shared with blind validators; private computed reads require originals and keys. |
+| `{ kind: 'group', group }` | Public `$*` control ops + opaque encrypted envelope digests whose envelope field-7 `group` matches `group` | Private-log partition scope. Blind hosts route purely by the envelope group header without learning topic names or plaintext. Existing key-group isolation guarantees that encrypted ops in `group` read/write only `$*` and `group`'s topics. |
+| `{ kind: 'topics', topics }` | Public `$*` control ops + public ops touching `topics` | Public-log partition scope (forbidden on private logs because topic names are encrypted). `TopicKernel` enforces that an op writing any topic in `S.topics` cannot also write topics outside `S.topics` (`settlement:cross_scope_write`) and can read only `$*` plus `S.topics`. |
 
-Privacy groups control visibility. They are not independent authorities, and their names do not
-implicitly create a transaction protocol. Scoped private interpretation preserves the common
-public subsequence and isolates each group's facts and CAS inputs, but does not silently turn a
-partial group projection into a whole-log agreement certificate.
+Multiple disjoint scopes may be active in the same log simultaneously (`consensus: [scopeA, scopeB]`
+at genesis, or sequential `$admission.activateConsensus` calls). Overlapping scopes are rejected
+deterministically (`consensus_scope_overlap`), and duplicate scopes are rejected (`consensus_already_active`).
 
-## Topic-level consensus domains are a further extension
+## Partition isolation and prefix stability
 
-A committee that closes inventory while comments in the same log remain open needs more than a
-`domain` string in a signature. The kernel must enforce the domain of every mutable dependency:
-code bindings, authorization, negative/range reads, assumptions, seals, mounts, history inclusion,
-author heads, request identity and execution registers. An inventory write that reads an open
-price cannot claim a stable result when a late price update could still change it.
-
-A sound extension must bind topic routing at genesis, give every ingress path an unambiguous
-owner, and enforce reads/writes before effects. Same-domain dependencies can share a closed
-prefix; cross-domain reads require an independently verified as-of dependency frontier. Cycles
-must close together or use an explicit coordination protocol. Atomic updates cannot partially
-cross domains. Merely adding the domain to request keys would change existing uniqueness semantics.
-
-The current immutable `executionEnvironment: 'on-log'` provides a qualified whole-log prefix for
-chronological execution. It deliberately rejects external dependency evaluation. It is not a
-proof of arbitrary per-topic isolation or an implementation of external dependency vectors.
+Because `TopicKernel` enforces read/write isolation for every settled topic or group partition,
+mutations inside a settled partition `S` depend only on public `$*` control state and `S`'s own
+settled topics—never on unsettled open topics in the same log. Combined with
+`executionEnvironment: 'on-log'` and a prefix-stable interpreter (`chronological`,
+`mode: 'order-key'` with `primary: 'authorTimestampMs'`, or `mode: 'append-only'`),
+`session.settledReadView({ scope: S })` produces a qualified `stability: 'prefix'` capture for `S`,
+and `createSessionEffects(session, { topic, scope: S })` unlocks sealed external effects strictly
+for `S` (requiring the effect release topic itself to belong to `S`).
 
 ## Providers remain separate from application execution
 
-A provider selects input membership and produces evidence. A sovereign pinned verifier validates
-that evidence; the ordinary kernel executes the originals. Optional Raft/BFT step drivers read
-committee and engine configuration from the active on-log contract. Passive peers need no driver.
+A provider selects input membership for its scope and produces evidence. A sovereign pinned verifier
+validates that evidence; the ordinary kernel executes the originals. Optional Raft/BFT step drivers
+(`attachConsensusDriver(session, { ..., scope })`) read committee and engine configuration from the
+active on-log contract for that scope. Passive peers need no driver.
 
 A custom notary, external finalized chain or another consensus protocol can supply the same
 settlement statements with its own pinned verifier. Such a provider must define its trust,

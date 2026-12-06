@@ -1,6 +1,5 @@
 import { assertInterpretationRef, bytesToHex, genesisLogId } from '@chronolog/protocol'
-import { AtomicStoreDomain, type BytesStore } from '@chronolog/records'
-import type { ApplicationTransactionRequest, ApplicationTransactionResult, ApplicationSpaceReadResult } from './application-transactions.js'
+import type { BytesStore } from '@chronolog/records'
 import type { ApplicationDevice } from './device.js'
 import type { ApplicationSession, OpenApplicationSessionOptions } from './session.js'
 
@@ -26,13 +25,10 @@ export class ApplicationSpace {
   readonly #store: BytesStore
   readonly #device: ApplicationDevice
   readonly #sessions = new Map<string, HostedApplication>()
-  readonly #transactions: AtomicStoreDomain | null
   #closed = false
-  constructor(options: { readonly store: BytesStore; readonly device: ApplicationDevice; readonly transactionDomain?: string }) {
+  constructor(options: { readonly store: BytesStore; readonly device: ApplicationDevice }) {
     this.#store = options.store
     this.#device = options.device
-    if (options.transactionDomain !== undefined && (options.store.latestChangeSeq === undefined || options.store.readChangesSince === undefined)) throw new Error('APPLICATION_TRANSACTION_CHANGE_FEED_REQUIRED')
-    this.#transactions = options.transactionDomain === undefined ? null : new AtomicStoreDomain(options.store, options.transactionDomain, { keyspace: 'shared' })
   }
   async acquire(logId: string, options: SessionOptions = {}): Promise<ApplicationLease> {
     if (this.#closed) throw new Error('APPLICATION_SPACE_CLOSED')
@@ -68,42 +64,6 @@ export class ApplicationSpace {
         await captured.closing
       }
     } })
-  }
-  /** Pin this domain into every participating log's on-log quorum configuration. */
-  get transactionDomain(): string {
-    if (this.#transactions === null) throw new Error('APPLICATION_TRANSACTION_DOMAIN_REQUIRED')
-    return this.#transactions.id
-  }
-  async #withOwners<T>(owners: readonly string[], work: (host: { domain: AtomicStoreDomain; signer: ApplicationDevice['identity']; owners: readonly ApplicationSession[] }) => Promise<T>): Promise<T> {
-    if (this.#transactions === null) throw new Error('APPLICATION_TRANSACTION_DOMAIN_REQUIRED')
-    if (owners.length < 2 || owners.length > 32 || new Set(owners).size !== owners.length) throw new Error('APPLICATION_TRANSACTION_OWNERS_INVALID')
-    const leases: ApplicationLease[] = []
-    try {
-      for (const owner of [...owners].sort()) leases.push(await this.acquire(owner))
-      return await work({ domain: this.#transactions, signer: this.#device.identity, owners: leases.map(lease => lease.session) })
-    } finally { await Promise.all(leases.map(lease => lease.release())) }
-  }
-  async commitSettlement(request: ApplicationTransactionRequest): Promise<ApplicationTransactionResult> {
-    const { commitApplicationSettlement } = await import('./application-transactions.js')
-    return this.#withOwners(request.owners, host => commitApplicationSettlement(host, request))
-  }
-  async readSettled(owners: readonly string[]): Promise<ApplicationSpaceReadResult> {
-    if (this.#transactions === null) throw new Error('APPLICATION_TRANSACTION_DOMAIN_REQUIRED')
-    if (owners.length < 2 || owners.length > 32 || new Set(owners).size !== owners.length) throw new Error('APPLICATION_TRANSACTION_OWNERS_INVALID')
-    const { readApplicationSettlement } = await import('./application-transactions.js'), leases: ApplicationLease[] = []
-    let retained = false
-    try {
-      for (const owner of [...owners].sort()) leases.push(await this.acquire(owner))
-      const result = await readApplicationSettlement({ domain: this.#transactions, signer: this.#device.identity, owners: leases.map(lease => lease.session) })
-      if (result.kind !== 'settled') return result
-      retained = true
-      let released = false
-      return { kind: 'settled', capture: Object.freeze({ ...result.capture, release: async () => {
-        if (released) return
-        released = true
-        try { await result.capture.release() } finally { await Promise.all(leases.map(lease => lease.release())) }
-      } }) }
-    } finally { if (!retained) await Promise.all(leases.map(lease => lease.release())) }
   }
   get openOwners(): readonly string[] { return Object.freeze([...this.#sessions.keys()].sort()) }
   async close(): Promise<void> {

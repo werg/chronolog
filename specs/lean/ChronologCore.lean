@@ -434,8 +434,7 @@ theorem absent_required_read_is_incomplete {Key Value Result : Type}
 
 Staging is private. All authoritative readers use the committed snapshot. A successful conditional
 publication replaces the complete owner map with one new fenced snapshot; stale publications do
-nothing. These are unbounded abstraction/refinement obligations for AtomicStoreDomain, not claims
-that an arbitrary storage adapter is transactional.
+nothing. These are general fenced-snapshot monotonicity invariants for strict conditional storage.
 -/
 
 structure AtomicSnapshot (Owner Value : Type) where
@@ -673,5 +672,47 @@ theorem delivery_trace_at_most_once (mode : SinkMode) :
   | cons step rest ih =>
       intro s hs
       exact ih (applyDeliveryStep s step) (delivery_step_preserves_invariant s step hs)
+
+/-! ## 12. Partition-Scoped Consensus & Structural Fast-Path Interpreters
+
+1. **Partition scope isolation**: ops outside a settled partition's scope never change that
+   partition's filtered input history.
+2. **Order-key primary monotonicity**: when an `order-key` interpreter has kernel-prepended
+   `primary: 'authorTimestampMs'`, every settled op with `ts ≤ bound` sorts strictly before
+   every future op with `ts > bound`, regardless of secondary key values.
+3. **Append-only SMR prefix invariance**: appending a newly settled height batch onto a
+   committed prefix never alters any element of the committed prefix.
+-/
+
+def filterScope {Op : Type} (inScope : Op → Bool) : List Op → List Op
+  | [] => []
+  | op :: rest => if inScope op then op :: filterScope inScope rest else filterScope inScope rest
+
+theorem partition_scope_disjoint_isolation {Op : Type} (inScope : Op → Bool) (op : Op) (rest : List Op)
+    (hOut : inScope op = false) :
+    filterScope inScope (op :: rest) = filterScope inScope rest := by
+  simp [filterScope, hOut]
+
+structure PrimaryOrderKey where
+  authorTimestampMs : Nat
+  secondary : Nat
+  opId : Nat
+deriving DecidableEq
+
+def primaryKeyLt (a b : PrimaryOrderKey) : Prop :=
+  a.authorTimestampMs < b.authorTimestampMs ∨
+  (a.authorTimestampMs = b.authorTimestampMs ∧
+    (a.secondary < b.secondary ∨ (a.secondary = b.secondary ∧ a.opId < b.opId)))
+
+theorem order_key_primary_prefix_stable (bound : Nat) (settled future : PrimaryOrderKey)
+    (hSettled : settled.authorTimestampMs ≤ bound)
+    (hFuture : bound < future.authorTimestampMs) :
+    primaryKeyLt settled future := by
+  exact Or.inl (Nat.lt_of_le_of_lt hSettled hFuture)
+
+theorem append_only_prefix_preserved {Op : Type} (committed batch : List Op) (i : Nat)
+    (hLt : i < committed.length) :
+    (committed ++ batch)[i]? = committed[i]? := by
+  exact List.getElem?_append_left hLt
 
 end Chronolog.Core

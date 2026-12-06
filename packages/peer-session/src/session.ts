@@ -1,7 +1,9 @@
+import { normalizeSettlementScope, settlementScopeKey, type InputSettlement, type SettlementScope } from '@chronolog/authority/settlement'
 import type { SettledReadViewResult } from './settled-view.js'
-import { usesChronologicalInterpretation } from '../../materializer/src/interpretation-program.js'
+import { interpretationMode, isPrefixStableInterpreter } from '../../materializer/src/interpretation-program.js'
 import type { CreateExecutionWitnessResult, ExecutionWitnessBudget, ExecutionWitnessQuery } from '../../materializer/src/execution-witness.js'
 import type { InterpretationStorageBudget, PrepareInterpretationResult } from '../../materializer/src/interpretation-host.js'
+import { admissionOpRef } from './control-plane.js'
 import { observeOperation } from './operation-observer.js'
 import { createCasMirrorClient, type CasMirrorClient } from './cas-mirror.js'
 import { SessionAuthority } from './authority.js'
@@ -423,10 +425,19 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const submit = (input: ApplicationSubmission): Promise<ApplicationOperation> => this.submit(input)
     const flush = (): Promise<void> => this.#flushPendingMaterialization()
     const initialAdmission = this.genesis.initialTopics.$admission
-    const initialConsensus = initialAdmission !== null && typeof initialAdmission === 'object' && !Array.isArray(initialAdmission)
-      ? (initialAdmission as Readonly<Record<string, JsonValue>>).consensus : undefined
-    const requireExactEnvelopeAuthentication = privateLog && initialConsensus !== null && typeof initialConsensus === 'object' &&
-      !Array.isArray(initialConsensus) && (initialConsensus as Readonly<Record<string, JsonValue>>).scope === 'log'
+    const needsPrivateExactAuth = (raw: unknown): boolean => {
+      if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) return false
+      const s = (raw as Readonly<Record<string, JsonValue>>).scope
+      return s === 'log' || (s !== null && typeof s === 'object' && !Array.isArray(s) && (s as Readonly<Record<string, JsonValue>>).kind === 'group')
+    }
+    const initialAdmRec = initialAdmission !== null && typeof initialAdmission === 'object' && !Array.isArray(initialAdmission)
+      ? initialAdmission as Readonly<Record<string, JsonValue>> : null
+    const initialScopesRec = initialAdmRec?.consensusScopes !== null && typeof initialAdmRec?.consensusScopes === 'object' && !Array.isArray(initialAdmRec?.consensusScopes)
+      ? initialAdmRec.consensusScopes as Readonly<Record<string, JsonValue>> : null
+    const requireExactEnvelopeAuthentication = privateLog && (
+      needsPrivateExactAuth(initialAdmRec?.consensus) ||
+      (initialScopesRec !== null && Object.values(initialScopesRec).some(needsPrivateExactAuth))
+    )
     this.#facts = new FactStore({
       store: this.#store,
       prefix: this.#prefix,
@@ -2216,7 +2227,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         whileMaterializing: work => this.#whileMaterializing(work),
       })
       const decision = this.#admission.decision
-      if (this.genesis.privateLog && !this.#facts.requireExactEnvelopeAuthentication && this.#admission.consensus()?.contract.scope === 'log') {
+      if (this.genesis.privateLog && !this.#facts.requireExactEnvelopeAuthentication &&
+          this.#admission.consensusScopes().some(s => s.contract.scope === 'log' || (typeof s.contract.scope === 'object' && s.contract.scope.kind === 'group'))) {
         this.#facts.enableExactEnvelopeAuthentication()
         await this.#store.put(`${this.#prefix}/consensus-exact-auth`, new Uint8Array([1]))
       }
@@ -2269,9 +2281,34 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       // Parking: the kernel rests on an adopted snapshot frontier whose history this replica does
       // not hold, so ops that may sort before it wait as `history/<opId>` dependencies.
       let park = this.#parkFor === this.#kernel && this.#parkFacts === this.#facts.publicOpCount + this.#facts.envelopeCount
-      const parkOptions = (): { readonly parkBeforeFrontier?: true } => (park ? { parkBeforeFrontier: true } : {})
+      const settlementBatchesOpt = (): { readonly settlementBatches?: readonly { readonly height: number; readonly opIds: readonly string[] }[] } => {
+        if (interpretationMode(this.genesis) !== 'append-only') return {}
+        const primary = decision.settlement ?? (decision.settlements !== undefined && decision.settlements.size > 0 ? decision.settlements.values().next().value : undefined)
+        if (primary?.batchesSince === undefined) return {}
+        let digestToOp: Map<string, string> | null = null
+        if (primary.scope === 'log' || (typeof primary.scope === 'object' && primary.scope.kind === 'group')) {
+          digestToOp = new Map()
+          for (const [opId, digests] of this.#facts.settlementEnvelopes()) for (const d of digests) digestToOp.set(d, opId)
+        }
+        const batches: { readonly height: number; readonly opIds: readonly string[] }[] = []
+        for (const batch of primary.batchesSince()) {
+          const opIds: string[] = []
+          for (const item of batch.inputs) {
+            if (item.kind === 'operation') opIds.push(item.id)
+            else {
+              const mapped = digestToOp?.get(item.id)
+              if (mapped !== undefined) opIds.push(mapped)
+            }
+          }
+          batches.push({ height: batch.height, opIds })
+        }
+        return { settlementBatches: batches }
+      }
+      const appendBatches = settlementBatchesOpt()
+      const parkOptions = (): { readonly parkBeforeFrontier?: true; readonly settlementBatches?: readonly { readonly height: number; readonly opIds: readonly string[] }[] } =>
+        ({ ...(park ? { parkBeforeFrontier: true } : {}), ...appendBatches })
       const materialize = async (options?: Parameters<TopicKernel['materialize']>[1]): Promise<Awaited<ReturnType<TopicKernel['materialize']>>> => {
-        let replayOptions = options
+        let replayOptions = options === undefined && appendBatches.settlementBatches !== undefined ? appendBatches : options
         return this.#kernels.withSupportedRuntime(
           () => this.#whileMaterializing(() => this.#kernel.materialize(eligibleLocal, replayOptions)),
           () => {
@@ -2317,7 +2354,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         // Rebuild with the prepared runtime and independently replay every original fact.
         const rebuilt = this.#kernels.newKernel()
         everyOp()
-        localResult = await this.#whileMaterializing(() => rebuilt.materialize(eligibleLocal))
+        localResult = await this.#whileMaterializing(() => rebuilt.materialize(eligibleLocal, appendBatches))
         this.#kernels.replace(rebuilt)
         park = false
       }
@@ -2340,8 +2377,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         this.#scheduleCachePersist()
       }
 
-      const finalKernel = await this.#whileMaterializing(() => this.#kernels.materializeFinal(allByOpId.values(), decision))
-      this.#finalDecision = finalKernel === null ? null : decision
+      const finalKernel = await this.#whileMaterializing(() => this.#kernels.materializeFinal(allByOpId.values(), decision, this.#facts))
+      this.#finalDecision = finalKernel === null && (decision.settlements === undefined || decision.settlements.size === 0) ? null : decision
       this.#lastFinalRevision = finalKernel === null ? null : toMaterializedRevision(finalKernel.revision('final'), this.#basis())
       if (this.#cachedSignalPolicy !== null && this.#cachedSignalPolicy.stateRoot !== this.#lastLocalRevision.digest) {
         this.#cachedSignalPolicy = null
@@ -2716,11 +2753,18 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     } catch (error) { releaseKernel(); throw error }
   }
 
-  /** A verified common admission frontier and its exact final computation, retained together. */
-  async settledReadView(): Promise<SettledReadViewResult> {
+  /** A verified common admission frontier and its exact final computation, retained together (optionally for one partition scope). */
+  async settledReadView(options: { readonly scope?: SettlementScope } = {}): Promise<SettledReadViewResult> {
     this.#assertObservationHistory()
     await this.#flushPendingMaterialization()
-    const kernel = this.#kernels.final
+    const targetScope = options.scope === undefined ? undefined : normalizeSettlementScope(options.scope)
+    const targetKey = targetScope === undefined
+      ? (() => {
+        const active = this.#admission.consensus()
+        return active === null ? null : settlementScopeKey(active.contract.scope)
+      })()
+      : settlementScopeKey(targetScope)
+    const kernel = (targetKey !== null ? this.#kernels.finalForScope(targetKey) : null) ?? this.#kernels.final
     if (kernel === null) return { kind: this.#admission.hasActivePolicy() ? 'pending' : 'unsupported', reason: 'SETTLEMENT_FRONTIER_UNAVAILABLE' }
     const releaseKernel = this.#kernels.retain(kernel)
     let released = false, releaseView: (() => void) | undefined
@@ -2728,16 +2772,39 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     try {
       const held = await kernel.captureReadView(() => {
         const decision = this.#finalDecision
-        const settlement = decision?.settlement
+        let settlement: InputSettlement | undefined
+        if (targetKey !== null) {
+          settlement = decision?.settlements?.get(targetKey)
+            ?? (decision?.settlement !== undefined && settlementScopeKey(decision.settlement.scope) === targetKey ? decision.settlement : undefined)
+        } else {
+          settlement = decision?.settlement
+        }
+        const includedOpIds = new Set<string>()
+        if (settlement !== undefined) {
+          if (decision?.settlements === undefined || decision.settlements.size <= 1) {
+            for (const id of decision?.includedOpIds ?? []) includedOpIds.add(id)
+          } else {
+            const envIndex = settlement.scope === 'log' || (typeof settlement.scope === 'object' && settlement.scope.kind === 'group')
+              ? this.#facts.settlementEnvelopes() : null
+            for (const input of this.#facts.allKernelInputs(this.#blindHostMode).values()) {
+              const base = admissionOpRef(input)
+              const digests = envIndex !== null && base.visibility === 'encrypted' ? (envIndex.get(base.opId) ?? []) : undefined
+              const group = base.group ?? (digests !== undefined && digests.length > 0 ? this.#facts.envelopeGroup(digests[0]!) ?? undefined : undefined)
+              if (settlement.classify({ ...base, ...(group === undefined ? {} : { group }), ...(digests === undefined ? {} : { envelopeDigests: digests }) }) === 'included') {
+                includedOpIds.add(base.opId)
+              }
+            }
+          }
+        }
         return { settlement, inputsAvailable: settlement !== undefined && this.#facts.hasCompleteSettlement(settlement),
-          includedOpIds: new Set(decision?.includedOpIds ?? []), basis: this.#basis() }
+          includedOpIds, basis: this.#basis() }
       })
       releaseView = () => held.view.release()
       const settlement = held.value.settlement
       if (settlement === undefined || !held.view.revision.complete) { release(); return { kind: 'pending', reason: 'SETTLEMENT_FRONTIER_UNAVAILABLE' } }
       if (!held.value.inputsAvailable) { release(); return { kind: 'pending', reason: 'SETTLEMENT_INPUTS_UNAVAILABLE' } }
-      const stability = usesChronologicalInterpretation(kernel.genesis) && kernel.genesis.executionEnvironment === 'on-log' &&
-        (!kernel.genesis.privateLog || settlement.scope === 'log') ? 'prefix' : 'membership'
+      const privateScopeOk = !kernel.genesis.privateLog || settlement.scope === 'log' || (typeof settlement.scope === 'object' && settlement.scope.kind === 'group')
+      const stability = isPrefixStableInterpreter(kernel.genesis) && kernel.genesis.executionEnvironment === 'on-log' && privateScopeOk ? 'prefix' : 'membership'
       const view = createReadView(this.applicationId, held.view, kernel.cas,
         toMaterializedRevision({ ...held.view.revision, view: 'final' }, held.value.basis), release, { consensus: true })
       const { createSettledReadView } = await import('./settled-view.js')

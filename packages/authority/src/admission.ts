@@ -59,8 +59,10 @@ export interface AdmissionEquivocation {
 }
 
 export interface AdmissionDecision {
-  /** Optional input settlement evaluated by the same pinned admission boundary. */
+  /** Optional primary input settlement evaluated by the same pinned admission boundary. */
   readonly settlement?: InputSettlement
+  /** All active partition-scoped input settlements keyed by `settlementScopeKey(scope)`. */
+  readonly settlements?: ReadonlyMap<string, InputSettlement>
 
   readonly closedThroughMs: bigint | null
   readonly includedOpIds: ReadonlySet<string>
@@ -83,6 +85,8 @@ export interface AdmissionEvaluatorInput {
     readonly author: string
     readonly authorTimestampMs: bigint
     readonly visibility: 'public' | 'encrypted'
+    readonly group?: string
+    readonly topics?: readonly string[]
     readonly envelopeDigests?: readonly string[]
   }[]
   readonly evidence: readonly AdmissionEvidence[]
@@ -93,6 +97,8 @@ export interface RawAdmissionEvaluation {
   /** Attached by the kernel only after the on-log verifier and admit program agree. */
   readonly settlement?: InputSettlement
   readonly settlementId?: string
+  readonly settlements?: ReadonlyMap<string, InputSettlement>
+  readonly settlementIds?: Readonly<Record<string, string>>
 
   readonly closedThroughMs?: number | string | bigint | null
   readonly includedOpIds?: readonly string[]
@@ -198,6 +204,8 @@ export async function evaluateAdmission(options: {
     readonly author: string
     readonly authorTimestampMs: bigint
     readonly visibility: 'public' | 'encrypted'
+    readonly group?: string
+    readonly topics?: readonly string[]
     readonly envelopeDigests?: readonly string[]
   }[]
   /** The policy's history scope on a private log. Public control closure never closes private groups. */
@@ -266,9 +274,14 @@ export async function evaluateAdmission(options: {
   // An excluded fact cannot also enter the finalized view.
   for (const id of excludedOpIds) includedOpIds.delete(id)
 
+  const settlement = raw?.settlement
+  const settlements = raw?.settlements
+  const hasSettlement = settlement !== undefined || (settlements !== undefined && settlements.size > 0)
+
   // A policy closes only the facts in its scope. A blind-readable public checkpoint cannot
   // attest or exclude private histories its signers may not possess; explicit local pins above can.
-  if (closedThroughMs !== null) {
+  // When input settlement is active, each scope classifies only its own in-scope operations.
+  if (closedThroughMs !== null && !hasSettlement) {
     for (const op of options.policyOps ?? options.ops) {
       if (op.authorTimestampMs <= closedThroughMs && !includedOpIds.has(op.opId)) {
         excludedOpIds.add(op.opId)
@@ -276,14 +289,24 @@ export async function evaluateAdmission(options: {
     }
   }
 
-  const settlement = raw?.settlement
-  if (settlement !== undefined) for (const op of options.ops as readonly SettlementOperation[]) {
-    const status = settlement.classify(op)
-    if (status === 'included') { includedOpIds.add(op.opId); excludedOpIds.delete(op.opId) }
-    if (status === 'excluded') { excludedOpIds.add(op.opId); includedOpIds.delete(op.opId) }
+  if (settlements !== undefined && settlements.size > 0) {
+    for (const active of settlements.values()) {
+      for (const op of options.ops as readonly SettlementOperation[]) {
+        const status = active.classify(op)
+        if (status === 'included') { includedOpIds.add(op.opId); excludedOpIds.delete(op.opId) }
+        if (status === 'excluded') { excludedOpIds.add(op.opId); includedOpIds.delete(op.opId) }
+      }
+    }
+  } else if (settlement !== undefined) {
+    for (const op of options.ops as readonly SettlementOperation[]) {
+      const status = settlement.classify(op)
+      if (status === 'included') { includedOpIds.add(op.opId); excludedOpIds.delete(op.opId) }
+      if (status === 'excluded') { excludedOpIds.add(op.opId); includedOpIds.delete(op.opId) }
+    }
   }
   return {
     ...(settlement === undefined ? {} : { settlement }),
+    ...(settlements === undefined || settlements.size === 0 ? {} : { settlements }),
     closedThroughMs,
     includedOpIds,
     excludedOpIds,

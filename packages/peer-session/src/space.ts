@@ -11,4 +11,3 @@ export {
   type CreatedApplicationSpace,
   type ManagedApplicationSpace,
 } from './space-definition.js'
-export type { ApplicationTransactionRequest, ApplicationTransactionReceipt, ApplicationTransactionResult, ApplicationSpaceRead, ApplicationSpaceReadResult } from './application-transactions.js'

@@ -1,5 +1,5 @@
-import { utf8 } from '@chronolog/canonical'
-import type { ConsensusContract, SettlementInput, SettlementStatement } from '@chronolog/authority/settlement'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { consensusContractId, normalizeSettlementScope, settlementScopeKey, type ConsensusContract, type InputSettlement, type SettlementInput, type SettlementScope, type SettlementStatement } from '@chronolog/authority/settlement'
 import type { ConsensusSeed } from './genesis.js'
 import type { SessionConsensusState, PrepareSettlementResult, ValidateSettlementResult } from './session-settlement.js'
 import type { ContentAddressedStore } from '@chronolog/records'
@@ -334,7 +334,7 @@ export async function submitSeals(deps: {
 
 export interface SessionAdmissionOptions {
   readonly cas?: ContentAddressedStore
-  readonly settlementInputs?: (scope: 'public' | 'log') => readonly SettlementInput[]
+  readonly settlementInputs?: (scope: SettlementScope) => readonly SettlementInput[]
   readonly hasSettlementInput?: (input: SettlementInput) => boolean
   readonly logId: string
   /** The current admission roster (members, permissions, policy). */
@@ -371,42 +371,79 @@ export class SessionAdmission {
   #pinnedFrontier: PinnedFrontier | null = null
   #settlementPin: { readonly id: string; readonly height: number } | null = null
   #settlementPinBytes: Uint8Array | null = null
+  readonly #settlementPins = new Map<string, { readonly pin: { readonly id: string; readonly height: number }; readonly bytes: Uint8Array }>()
 
 
   constructor(options: SessionAdmissionOptions) { this.#o = options }
 
   hasConsensus(): boolean {
-    return this.#initialConsensus() !== null
+    return this.#initialConsensusMap().size > 0
   }
 
-  #frozenInitialRaw: unknown = undefined
-  #frozenInitialConsensus: ConsensusContract | null = null
-  #initialConsensus(): ConsensusContract | null {
-    const genesisRaw = (this.#o.kernel().genesis.initialTopics.$admission as { readonly consensus?: ConsensusContract } | null)?.consensus
-    const liveAdmission = genesisRaw === undefined ? (this.#o.controlKernel?.() ?? this.#o.kernel()).topic('$admission') : null
-    const raw = genesisRaw ?? (liveAdmission !== null && typeof liveAdmission === 'object' && !Array.isArray(liveAdmission)
-      ? (liveAdmission as { readonly consensus?: ConsensusContract }).consensus : undefined)
-    if (raw === undefined || raw === null) return null
-    if (raw === this.#frozenInitialRaw && this.#frozenInitialConsensus !== null) return this.#frozenInitialConsensus
+  #frozenInitialMapSource: unknown = undefined
+  #frozenInitialMap: ReadonlyMap<string, ConsensusContract> | null = null
+  #initialConsensusMap(): ReadonlyMap<string, ConsensusContract> {
+    const kernel = this.#o.controlKernel?.() ?? this.#o.kernel()
+    const liveAdmission = kernel.topic('$admission')
+    const keyObj = liveAdmission ?? kernel.genesis.initialTopics.$admission
+    if (keyObj !== undefined && keyObj === this.#frozenInitialMapSource && this.#frozenInitialMap !== null) {
+      return this.#frozenInitialMap
+    }
+    const raw = kernel.activeConsensusContracts()
     const deepFreeze = <T>(v: T): T => {
       if (v !== null && typeof v === 'object') { for (const c of Object.values(v)) deepFreeze(c); Object.freeze(v) }
       return v
     }
-    this.#frozenInitialRaw = raw
-    this.#frozenInitialConsensus = deepFreeze(structuredClone(raw))
-    return this.#frozenInitialConsensus
+    const map = new Map<string, ConsensusContract>()
+    for (const [k, c] of raw) map.set(k, deepFreeze(structuredClone(c)))
+    this.#frozenInitialMapSource = keyObj
+    this.#frozenInitialMap = map
+    return map
   }
-  consensus(): SessionConsensusState | null {
-    const initial = this.#initialConsensus()
-    if (initial === null) return null
-    const settlement = this.#decision.settlement
+  #settlementForKey(scopeKey: string): InputSettlement | undefined {
+    const byMap = this.#decision.settlements?.get(scopeKey)
+    if (byMap !== undefined) return byMap
+    const primary = this.#decision.settlement
+    return primary !== undefined && settlementScopeKey(primary.scope) === scopeKey ? primary : undefined
+  }
+  #resolveScopeKey(scope?: SettlementScope): string | null {
+    const map = this.#initialConsensusMap()
+    if (map.size === 0) return null
+    if (scope !== undefined) {
+      const k = settlementScopeKey(normalizeSettlementScope(scope))
+      return map.has(k) ? k : null
+    }
+    if (map.size === 1) return map.keys().next().value!
+    if (map.has('log')) return 'log'
+    if (map.has('public')) return 'public'
+    return map.keys().next().value!
+  }
+  #pinForKey(scopeKey: string): { readonly id: string; readonly height: number } | null {
+    return this.#settlementPins.get(scopeKey)?.pin ?? (this.#initialConsensusMap().size === 1 ? this.#settlementPin : null)
+  }
+  consensus(scope?: SettlementScope): SessionConsensusState | null {
+    const scopeKey = this.#resolveScopeKey(scope)
+    if (scopeKey === null) return null
+    const initial = this.#initialConsensusMap().get(scopeKey)
+    if (initial === undefined) return null
+    const settlement = this.#settlementForKey(scopeKey)
+    const pin = this.#pinForKey(scopeKey)
     return { contract: settlement?.frontier.activeContract ?? initial, frontier: settlement?.frontier ?? null,
-      ready: this.#decision.equivocations.length === 0 && (this.#settlementPin === null || settlement?.extends(this.#settlementPin.id) === true) }
+      ready: this.#decision.equivocations.length === 0 && (pin === null || settlement?.extends(pin.id) === true) }
+  }
+  consensusScopes(): readonly SessionConsensusState[] {
+    const out: SessionConsensusState[] = []
+    for (const initial of this.#initialConsensusMap().values()) {
+      const state = this.consensus(initial.scope)
+      if (state !== null) out.push(state)
+    }
+    return out
   }
 
   /**
    * Monotonically activate an epoch-0 on-log consensus contract after genesis via `$admission`.
-   * Write-once: once active, only certified `statement.next` transitions can roll over epochs.
+   * Supports whole-log, public control, or disjoint per-partition (`group` on private logs, `topics` on public logs) scopes.
+   * Write-once per scope: once active, only certified `statement.next` transitions can roll over epochs.
    */
   async activateConsensus(consensus: ConsensusSeed, options: OpOptions = {}): Promise<ApplicationOperation> {
     const { normalizeConsensusContract } = await import('@chronolog/authority/settlement')
@@ -417,8 +454,7 @@ export class SessionAdmission {
       const members: readonly string[] = Array.isArray(consensus.members) ? consensus.members.slice() : []
       if (members.length < 1 || members.length > 256 ||
           new Set(members).size !== members.length ||
-          !Number.isSafeInteger(consensus.threshold) || consensus.threshold < 1 || consensus.threshold > members.length ||
-          (consensus.transactionDomain !== undefined && (!/^[0-9a-f]{64}$/u.test(consensus.transactionDomain) || consensus.driver !== undefined))) {
+          !Number.isSafeInteger(consensus.threshold) || consensus.threshold < 1 || consensus.threshold > members.length) {
         throw new Error('CONSENSUS_QUORUM_CONFIG_INVALID')
       }
       const { QUORUM_SETTLEMENT_SOURCE } = await import('./settlement-program.js')
@@ -433,13 +469,17 @@ export class SessionAdmission {
           members,
           threshold: consensus.threshold,
           ...(consensus.driver === undefined ? {} : { driver: consensus.driver }),
-          ...(consensus.transactionDomain === undefined ? {} : { transactionDomain: consensus.transactionDomain }),
         },
       })
     }
     if (contract.epoch !== 0) throw new Error('CONSENSUS_INITIAL_EPOCH_INVALID')
-    if (this.#o.kernel().genesis.privateLog && contract.scope === 'log') {
-      await this.#o.onExactEnvelopeAuth?.()
+    if (this.#o.kernel().genesis.privateLog) {
+      if (typeof contract.scope === 'object' && contract.scope.kind === 'topics') {
+        throw new Error('CONSENSUS_PRIVATE_TOPIC_SCOPE_FORBIDDEN')
+      }
+      if (contract.scope === 'log' || (typeof contract.scope === 'object' && contract.scope.kind === 'group')) {
+        await this.#o.onExactEnvelopeAuth?.()
+      }
     }
     return this.#o.submit({
       updates: [{ topic: '$admission', input: { action: 'activateConsensus', consensus: contract as unknown as JsonValue } }],
@@ -450,35 +490,59 @@ export class SessionAdmission {
 
   /** A monotonic local receipt of the SAME on-log admission decision, not a second authority. */
   async commitDecision(next: AdmissionDecision): Promise<void> {
-    const settlement = next.settlement
-    if (settlement === undefined) { this.#decision = next; return }
-    if (this.#settlementPin !== null && !settlement.extends(this.#settlementPin.id)) {
-      if (next.equivocations.length > 0) { this.#decision = { ...this.#decision, equivocations: next.equivocations }; return }
-      throw new Error('SETTLEMENT_PIN_CONFLICT')
+    const active = new Map<string, InputSettlement>()
+    if (next.settlements !== undefined) for (const [k, s] of next.settlements) active.set(k, s)
+    if (next.settlement !== undefined) {
+      const k = settlementScopeKey(next.settlement.scope)
+      if (!active.has(k)) active.set(k, next.settlement)
     }
-    const pin = { id: settlement.frontier.id, height: settlement.frontier.statement.height }
-    if (this.#settlementPin?.id !== pin.id) {
-      const store = this.#o.store, key = this.#o.prefix + '/consensus-frontier', bytes = encodeRecord(pin)
-      if (store.conditionalBatch === undefined) throw new Error('SETTLEMENT_ATOMIC_STORAGE_REQUIRED')
-      if (!await store.conditionalBatch({ key, expected: this.#settlementPinBytes }, [{ key, value: bytes }], { durability: 'strict' })) {
-        const current = await store.get(key)
-        const held = current === null ? null : decodeRecord<{ readonly id: string; readonly height: number }>(current)
-        if (held?.id !== pin.id) throw new Error('SETTLEMENT_FRONTIER_STALE')
+    if (active.size === 0) { this.#decision = next; return }
+    const store = this.#o.store
+    for (const [scopeKey, settlement] of active) {
+      const existingPin = this.#pinForKey(scopeKey)
+      if (existingPin !== null && !settlement.extends(existingPin.id)) {
+        if (next.equivocations.length > 0) { this.#decision = { ...this.#decision, equivocations: next.equivocations }; return }
+        throw new Error('SETTLEMENT_PIN_CONFLICT')
       }
-      this.#settlementPin = pin; this.#settlementPinBytes = bytes
+      const pin = { id: settlement.frontier.id, height: settlement.frontier.statement.height }
+      const isSingleLegacy = active.size === 1 && (scopeKey === 'log' || scopeKey === 'public')
+      const key = isSingleLegacy
+        ? this.#o.prefix + '/consensus-frontier'
+        : this.#o.prefix + '/consensus-frontier/' + bytesToHex(sha256Sync(utf8(scopeKey)))
+      const currentEntry = this.#settlementPins.get(scopeKey)
+      const expectedBytes = isSingleLegacy ? (currentEntry?.bytes ?? this.#settlementPinBytes) : (currentEntry?.bytes ?? null)
+      if (existingPin?.id !== pin.id) {
+        const bytes = encodeRecord(isSingleLegacy ? pin : { ...pin, scopeKey })
+        if (store.conditionalBatch === undefined) throw new Error('SETTLEMENT_ATOMIC_STORAGE_REQUIRED')
+        if (!await store.conditionalBatch({ key, expected: expectedBytes }, [{ key, value: bytes }], { durability: 'strict' })) {
+          const current = await store.get(key)
+          const held = current === null ? null : decodeRecord<{ readonly id: string; readonly height: number }>(current)
+          if (held?.id !== pin.id) throw new Error('SETTLEMENT_FRONTIER_STALE')
+        }
+        this.#settlementPins.set(scopeKey, { pin, bytes })
+        if (isSingleLegacy) { this.#settlementPin = pin; this.#settlementPinBytes = bytes }
+      }
     }
     this.#decision = next
   }
 
-  #settlementOwner() {
+  #settlementOwner(scope?: SettlementScope, statementContractId?: string) {
     if (this.#o.cas === undefined || this.#o.settlementInputs === undefined || this.#o.hasSettlementInput === undefined) throw new Error('SETTLEMENT_OWNER_UNAVAILABLE')
-    return { logId: this.#o.logId, cas: this.#o.cas, current: () => this.consensus(),
-      inputs: () => this.#o.settlementInputs!(this.consensus()?.contract.scope ?? 'public'),
-      contains: (input: SettlementInput) => this.#decision.settlement?.contains(input) ?? false,
+    let resolvedScope = scope
+    if (resolvedScope === undefined && statementContractId !== undefined) {
+      for (const state of this.consensusScopes()) {
+        if (consensusContractId(state.contract) === statementContractId) { resolvedScope = state.contract.scope; break }
+      }
+    }
+    const scopeKey = this.#resolveScopeKey(resolvedScope)
+    const activeSettlement = () => scopeKey === null ? undefined : this.#settlementForKey(scopeKey)
+    return { logId: this.#o.logId, cas: this.#o.cas, current: () => this.consensus(resolvedScope),
+      inputs: () => this.#o.settlementInputs!(this.consensus(resolvedScope)?.contract.scope ?? 'public'),
+      contains: (input: SettlementInput) => activeSettlement()?.contains(input) ?? false,
       held: this.#o.hasSettlementInput,
-      accepted: (id: string) => this.#decision.settlement?.extends(id) ?? false,
+      accepted: (id: string) => activeSettlement()?.extends(id) ?? false,
       readiness: (contract: ConsensusContract, statement: SettlementStatement, proof: JsonValue, delta: readonly SettlementInput[]) =>
-        this.#o.kernel().verifySettlementReadiness(contract, statement, proof, this.#decision.settlement?.frontier ?? null, delta),
+        this.#o.kernel().verifySettlementReadiness(contract, statement, proof, activeSettlement()?.frontier ?? null, delta),
     }
   }
 
@@ -497,6 +561,14 @@ export class SessionAdmission {
       const pin = decodeRecord<{ readonly id: string; readonly height: number }>(value)
       if (!/^[0-9a-f]{64}$/u.test(pin.id) || !Number.isSafeInteger(pin.height) || pin.height < 1) throw new Error('SETTLEMENT_PIN_INVALID')
       this.#settlementPin = pin; this.#settlementPinBytes = value.slice(); return true
+    }
+    if (rest.startsWith('consensus-frontier/')) {
+      const pin = decodeRecord<{ readonly id: string; readonly height: number; readonly scopeKey?: string }>(value)
+      if (!/^[0-9a-f]{64}$/u.test(pin.id) || !Number.isSafeInteger(pin.height) || pin.height < 1) throw new Error('SETTLEMENT_PIN_INVALID')
+      if (typeof pin.scopeKey === 'string') {
+        this.#settlementPins.set(pin.scopeKey, { pin: { id: pin.id, height: pin.height }, bytes: value.slice() })
+      }
+      return true
     }
     if (rest !== 'pinned-frontier') return false
     try {
@@ -578,15 +650,16 @@ export class SessionAdmission {
   }
 
   readonly api = {
-    consensus: (): SessionConsensusState | null => this.consensus(),
+    consensus: (scope?: SettlementScope): SessionConsensusState | null => this.consensus(scope),
+    consensusScopes: (): readonly SessionConsensusState[] => this.consensusScopes(),
     activateConsensus: (consensus: ConsensusSeed, options: OpOptions = {}): Promise<ApplicationOperation> => this.activateConsensus(consensus, options),
-    prepareSettlement: (options: { readonly throughMs: number | bigint; readonly next?: ConsensusContract; readonly context?: JsonValue }): Promise<PrepareSettlementResult> => this.#o.serial(async () => {
+    prepareSettlement: (options: { readonly throughMs: number | bigint; readonly next?: ConsensusContract; readonly context?: JsonValue; readonly scope?: SettlementScope }): Promise<PrepareSettlementResult> => this.#o.serial(async () => {
       const { prepareSessionSettlement } = await import('./session-settlement.js')
-      return prepareSessionSettlement(this.#settlementOwner(), options)
+      return prepareSessionSettlement(this.#settlementOwner(options.scope), options)
     }),
-    validateSettlement: async (statement: SettlementStatement, readiness?: JsonValue): Promise<ValidateSettlementResult> => {
+    validateSettlement: async (statement: SettlementStatement, readiness?: JsonValue, options?: { readonly scope?: SettlementScope }): Promise<ValidateSettlementResult> => {
       const { validateSessionSettlement } = await import('./session-settlement.js')
-      return validateSessionSettlement(this.#settlementOwner(), statement, readiness)
+      return validateSessionSettlement(this.#settlementOwner(options?.scope, statement?.contract), statement, readiness)
     },
 
     /** The admission roster: members with their permissions, readers/writers, blocked authors, `$admission` policy. */

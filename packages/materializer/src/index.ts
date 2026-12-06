@@ -65,7 +65,24 @@ export {ReplaySequencePendingError,ReplaySequenceVerifier,type ReplaySequenceOpt
 
 export {readReplaySequenceWitness} from './observation-reconcile.js'
 
-export { CHRONOLOGICAL_INTERPRETATION, interpretationBinding, deriveInterpretation, describeKernelInterpretation, kernelDefinitionId, type InterpretationEnvironment, type KernelInterpretation } from './interpretation-program.js'
+export {
+  CHRONOLOGICAL_INTERPRETATION,
+  SETTLEMENT_ORDER_INTERPRETATION,
+  compareOrderKey,
+  interpretationBinding,
+  interpretationMode,
+  isIncrementalInterpreter,
+  isPrefixStableInterpreter,
+  deriveInterpretation,
+  deriveOrderKey,
+  deriveAppendBatch,
+  describeKernelInterpretation,
+  kernelDefinitionId,
+  type InterpretationEnvironment,
+  type KernelInterpretation,
+  type OrderKeyTuple,
+  type SortKeyElement,
+} from './interpretation-program.js'
 
 export * from './interpretation-host.js'
 

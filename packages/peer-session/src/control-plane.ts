@@ -14,6 +14,8 @@ export interface AdmissionOpRef {
   readonly author: string
   readonly authorTimestampMs: bigint
   readonly visibility: 'public' | 'encrypted'
+  readonly group?: string
+  readonly topics?: readonly string[]
   readonly envelopeDigests?: readonly string[]
 }
 
@@ -24,7 +26,16 @@ export function admissionOpRef(input: KernelOperationInput): AdmissionOpRef {
   let ref = opRefs.get(input)
   if (ref === undefined) {
     const order = inputOrder(input)
-    ref = { opId: bytesToHex(input.opId), author: bytesToHex(order.author), authorTimestampMs: order.authorTimestampMs, visibility: order.visibility }
+    const group = order.visibility === 'encrypted' ? (input.group ?? undefined) : undefined
+    const topics = order.visibility === 'public' && input.load === undefined ? input.core.updates.map(u => u.topic) : undefined
+    ref = {
+      opId: bytesToHex(input.opId),
+      author: bytesToHex(order.author),
+      authorTimestampMs: order.authorTimestampMs,
+      visibility: order.visibility,
+      ...(group === undefined ? {} : { group }),
+      ...(topics === undefined ? {} : { topics }),
+    }
     opRefs.set(input, ref)
   }
   return ref

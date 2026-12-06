@@ -4,6 +4,17 @@ const compare = (a, b) => {
   return at < bt ? -1 : at > bt ? 1 : a.author < b.author ? -1 : a.author > b.author ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 };
 export const chronological = {
+  orderKey(fact) {
+    return [fact.author, fact.id];
+  },
+  derive(input) {
+    return { commands: input.facts.slice().sort(compare).map(fact => fact.id), context: input.views };
+  },
+};
+export const settlementOrder = {
+  orderBatch(facts) {
+    return facts.slice().sort(compare).map(fact => fact.id);
+  },
   derive(input) {
     return { commands: input.facts.slice().sort(compare).map(fact => fact.id), context: input.views };
   },

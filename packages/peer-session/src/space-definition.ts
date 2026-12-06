@@ -160,7 +160,8 @@ function mergeSeals(a: CreateLogGenesisOptions['seals'], b: CreateLogGenesisOpti
 
 function consensusScopeOf(seed: ConsensusSeed | 'open' | undefined): 'open' | 'public' | 'log' {
   if (seed === undefined || seed === 'open') return 'open'
-  return seed.scope ?? 'log'
+  const s = seed.scope ?? 'log'
+  return s === 'public' || s === 'log' ? s : 'log'
 }
 
 /**
@@ -284,12 +285,10 @@ export async function openDefinedApplicationSpace(options: {
   readonly device: ApplicationDevice
   readonly directory: CreatedLogGenesis | { readonly logId: string; readonly genesis?: Uint8Array; readonly casNodes?: CreatedLogGenesis['casNodes']; readonly epoch0Key?: Uint8Array }
   readonly owners?: Readonly<Record<string, CreatedLogGenesis>>
-  readonly transactionDomain?: string
 }): Promise<ManagedApplicationSpace> {
   const space = new ApplicationSpace({
     store: options.store,
     device: options.device,
-    ...(options.transactionDomain === undefined ? {} : { transactionDomain: options.transactionDomain }),
   })
   const dirGenesisBytes = 'genesisBytes' in options.directory ? options.directory.genesisBytes : options.directory.genesis
   const dirLease = await space.acquire(options.directory.logId, {

@@ -51,6 +51,18 @@ An application query reads `ctx.views.factCount` from the exact derived plan. Th
 Their schemas execute inside the pinned program and in the SDK. There is no host-side command
 handler or query projection with independent application meaning.
 
+## Interpreter modes: fast-path incremental and full-cut derivation
+
+Every pinned interpreter declares one of three algebraic modes on `InterpretationBinding` (defaulting to `'derive'`, or `'order-key'` with `primary: 'authorTimestampMs'` for the standard `chronological` program):
+
+| Mode | Exported hook | Execution & scaling | Prefix stability (`on-log`) |
+| --- | --- | --- | --- |
+| `'order-key'` | `orderKey(fact, ctx)` → canonical sort-key tuple or `null` (omit) | Pure per-fact key cached O(1) by `opId` into `SortedInputIndex`; incremental binary insertion, suffix-only rewinds, checkpoint folding. | `'prefix'` when `primary: 'authorTimestampMs'` (first tuple element equals `fact.authorTimestampMs` decimal); `'membership'` otherwise (e.g., Lamport/priority ordering). |
+| `'append-only'` | `orderBatch(facts, ctx)` (optional; built-in `settlementOrder` uses canonical chronological order within each settled batch) | Height-monotonic SMR execution: each accepted settlement height strictly appends after earlier heights with zero rewinds of settled heights, O(1) incremental per batch, and checkpoint folding. | `'prefix'` (every settled height is an immutable prefix regardless of later timestamps). |
+| `'derive'` | `derive(input, ctx)` → `{ commands, context, requirements? }` | General full-cut retrospective program evaluated over the complete visible input cut. | `'membership'` (new inputs can retroactively revise earlier ordering or context). |
+
+The supplied programs in `chronolog/interpretation` are `chronological` (`order-key` with `primary: 'authorTimestampMs'`), `settlementOrder` (`append-only` SMR), `authorityChronological` (`derive`), and `proposalOrder` (`derive`).
+
 ## The interpretation contract
 
 `derive(input, ctx)` receives canonical, immutable input:
@@ -155,12 +167,14 @@ journals are independent of rewindable application state. See [the protocol inte
 - Private custom interpreters use explicit public and group inputs, closed CAS views and per-domain
   contexts. Every group preserves the independently computed public subsequence, including nested
   public control queries. See [scoped interpretation and owner spaces](OWNER_SPACES.md).
-- Independent logs can share a host and physical storage through `ApplicationSpace`. The optional
-  `commitSettlement()` and `readSettled()` commit and capture their normal settlement evidence
-  under one explicitly shared authority and atomic storage fence.
-  Independent committees require a separate distributed commit decision.
-- Custom continuation conservatively retains original facts. It does not claim that arbitrary
-  retrospective programs can discard their inputs.
+- Independent logs can share a host and physical storage through `ApplicationSpace`, while
+  disjoint committees inside one log can settle individual topic or encrypted key-group partitions
+  (`{ kind: 'topics', topics }` or `{ kind: 'group', group }`) with kernel-enforced isolation. See
+  [consensus scopes and independent owners](SCOPED_CONSENSUS.md).
+- General `mode: 'derive'` continuation conservatively retains original facts. It does not claim
+  that arbitrary retrospective programs can discard their inputs. Programs needing incremental
+  O(1) append, checkpoint folding, or prefix-stable effects use `mode: 'order-key'` or
+  `mode: 'append-only'`.
 - Protocol integration does not make `ApplicationSession` automatically deploy a validator
   committee. The on-log contract supplies authenticated configuration; a participating host
   supplies durable safety storage, the pinned engine artifact, delivery and timer scheduling.

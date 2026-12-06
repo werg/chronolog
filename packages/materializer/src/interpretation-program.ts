@@ -11,6 +11,7 @@ import {
   type ExecutionPlan,
   type InterpretationBinding,
   type InterpretationInput,
+  type InterpretationMode,
   type JsonValue,
   type LogGenesis,
 } from '@chronolog/protocol'
@@ -26,6 +27,36 @@ export const CHRONOLOGICAL_INTERPRETATION: InterpretationBinding = Object.freeze
   module: `cas:sha256-${computeCasHash(utf8(STD_INTERPRETATION_SOURCE))}`,
   export: 'chronological',
 })
+
+export const SETTLEMENT_ORDER_INTERPRETATION: InterpretationBinding = Object.freeze({
+  module: `cas:sha256-${computeCasHash(utf8(STD_INTERPRETATION_SOURCE))}`,
+  export: 'settlementOrder',
+  mode: 'append-only',
+})
+
+export type SortKeyElement = number | bigint | string
+export type OrderKeyTuple = readonly SortKeyElement[]
+
+/** Canonical strict total-order comparator over `OrderKeyTuple` values (always tie-broken by trailing opId). */
+export function compareOrderKey(a: OrderKeyTuple, b: OrderKeyTuple): number {
+  const len = Math.min(a.length, b.length)
+  for (let i = 0; i < len; i++) {
+    const x = a[i]!, y = b[i]!
+    if (x === y) continue
+    const tx = typeof x === 'string' ? 1 : 0
+    const ty = typeof y === 'string' ? 1 : 0
+    if (tx !== ty) return tx - ty
+    if (tx === 1) return (x as string) < (y as string) ? -1 : 1
+    if (typeof x === 'bigint' || typeof y === 'bigint') {
+      const bx = typeof x === 'bigint' ? x : BigInt(x)
+      const by = typeof y === 'bigint' ? y : BigInt(y)
+      if (bx !== by) return bx < by ? -1 : 1
+    } else if (x !== y) {
+      return x < y ? -1 : 1
+    }
+  }
+  return a.length - b.length
+}
 
 export interface InterpretationEnvironment {
   /** Immutable named dependency values. Their commitments enter the exact cut. */
@@ -57,7 +88,25 @@ export function interpretationBinding(genesis: LogGenesis): InterpretationBindin
 export function usesChronologicalInterpretation(genesis: LogGenesis): boolean {
   const binding = interpretationBinding(genesis)
   return binding.module === CHRONOLOGICAL_INTERPRETATION.module &&
-    (binding.export === 'chronological' || binding.export === 'default') && binding.config === undefined
+    (binding.export === 'chronological' || binding.export === 'default') &&
+    (binding.mode === undefined || binding.mode === 'order-key') &&
+    binding.config === undefined
+}
+
+export function usesStandardSettlementOrder(genesis: LogGenesis): boolean {
+  const binding = interpretationBinding(genesis)
+  return binding.module === SETTLEMENT_ORDER_INTERPRETATION.module &&
+    binding.export === 'settlementOrder' &&
+    binding.mode === 'append-only' &&
+    binding.config === undefined
+}
+
+/** Structural execution mode of a log's pinned interpreter. */
+export function interpretationMode(genesis: LogGenesis): InterpretationMode {
+  const binding = interpretationBinding(genesis)
+  if (binding.mode !== undefined) return binding.mode
+  if (canUseChronologicalIndex(genesis)) return 'order-key'
+  return 'derive'
 }
 
 /** Explicit metered budgets are executed by the VM; the ordinary chronological index stays fast. */
@@ -66,14 +115,153 @@ export function canUseChronologicalIndex(genesis: LogGenesis): boolean {
   return usesChronologicalInterpretation(genesis) && (fuel === undefined || fuel === 'inherit' || fuel.mode !== 'metered')
 }
 
+/** True when the interpreter is structurally incremental (`order-key` or `append-only`) and supports suffix-only replay & folding. */
+export function isIncrementalInterpreter(genesis: LogGenesis): boolean {
+  const mode = interpretationMode(genesis)
+  return mode === 'order-key' || mode === 'append-only'
+}
+
+/**
+ * True when the interpreter's structural contract guarantees settled prefixes never rewrite:
+ * - standard chronological order,
+ * - `mode: 'order-key'` with kernel-prepended `primary: 'authorTimestampMs'`, or
+ * - `mode: 'append-only'` (settlement-ordered SMR batches).
+ */
+export function isPrefixStableInterpreter(genesis: LogGenesis): boolean {
+  if (usesChronologicalInterpretation(genesis)) return true
+  const binding = interpretationBinding(genesis)
+  if (binding.mode === 'order-key' && binding.primary === 'authorTimestampMs') return true
+  if (binding.mode === 'append-only') return true
+  return false
+}
+
 /** A definition names the pinned interpreter and runtime as well as the effective genesis. */
 export function kernelDefinitionId(genesis: LogGenesis, logId: string): string {
   return interpretationCommitment('kernel-definition', {
     logId, interpreter: interpretationBinding(genesis),
-    ...(genesis.privateLog && !usesChronologicalInterpretation(genesis) ? { scope: PRIVATE_INTERPRETATION_PROFILE } : {}),
+    ...(genesis.privateLog && interpretationMode(genesis) === 'derive' ? { scope: PRIVATE_INTERPRETATION_PROFILE } : {}),
     runtime: assertValidReducersConfig(genesis.initialTopics.$reducers).runtime,
     limits: genesis.limits,
   })
+}
+
+async function canonicalFactRow(fact: KernelOperationInput, logId: string): Promise<JsonValue> {
+  const id = bytesToHex(fact.opId)
+  try { await fact.load?.() } catch { throw new MissingDependencyError(id, 'op', undefined, logId) }
+  const core = fact.core
+  return { id, version: core.version, logId: bytesToHex(core.logId), author: bytesToHex(core.author),
+    authorTimestampMs: core.authorTimestampMs.toString(), commandId: core.operationId,
+    nonce: bytesToHex(core.nonce), requestKey: coreExecutionHandle(core), intent: coreExecutionIntent(core),
+    visibility: core.visibility, updates: core.updates as unknown as JsonValue,
+    ...(core.assumptions === undefined ? {} : { assumptions: core.assumptions as unknown as JsonValue }),
+    ...(core.historyInclusion === undefined ? {} : { historyInclusion: core.historyInclusion as unknown as JsonValue }),
+    ...(core.encryptionContext === undefined ? {} : { encryptionContext: core.encryptionContext }),
+    ...(core.attestation === undefined ? {} : { attestation: core.attestation as unknown as JsonValue }),
+    ...(core.importedFrom === undefined ? {} : { importedFrom: {
+      coreBytes: bytesToHex(core.importedFrom.coreBytes), signature: bytesToHex(core.importedFrom.signature),
+    } }),
+  }
+}
+
+/**
+ * Pure per-fact key derivation for `mode: 'order-key'` interpreters.
+ * Sees ONLY the single fact (never other facts, views, or observations), making it structurally non-retrospective.
+ */
+export async function deriveOrderKey(options: {
+  readonly genesis: LogGenesis
+  readonly logId: string
+  readonly sandbox: ReducerSandbox
+  readonly cas: ContentAddressedStore
+  readonly fact: KernelOperationInput
+  readonly verificationMaxFuel?: number
+}): Promise<OrderKeyTuple | null> {
+  const { genesis, logId, sandbox, cas, fact } = options
+  const binding = interpretationBinding(genesis)
+  const config = assertValidReducersConfig(genesis.initialTopics.$reducers)
+  const id = bytesToHex(fact.opId)
+  const row = await canonicalFactRow(fact, logId)
+  const isPublic = !genesis.privateLog || fact.core.visibility === 'public'
+  const result = await sandbox.invoke({
+    executionEnvironment: genesis.executionEnvironment,
+    imports: config.imports, builtins: config.runtime.builtins,
+    moduleSpecifier: binding.module, exportName: binding.export, method: 'orderKey',
+    logId, state: null, payload: row,
+    topics: {}, executionState: null, publicOnly: isPublic,
+    ...(binding.config === undefined ? {} : { config: binding.config }),
+    cas, casPartition: isPublic ? 'public' : 'private', readOnly: true,
+    maxMemoryBytes: genesis.limits.maxMemoryBytes,
+    ...invocationFuel(config, binding, genesis.limits.maxFuel, 'interpretation', options.verificationMaxFuel),
+  })
+  if (!result.ok) throw new Error(`INTERPRETATION_REJECTED:${result.code}`)
+  if (result.value === null) return null
+  if (!Array.isArray(result.value) || result.value.length === 0 || result.value.length > 8) {
+    throw new Error('INTERPRETATION_ORDER_KEY_INVALID')
+  }
+  const tuple: SortKeyElement[] = []
+  if (binding.primary === 'authorTimestampMs') tuple.push(fact.core.authorTimestampMs)
+  for (const el of result.value as unknown[]) {
+    if (typeof el === 'number') {
+      if (!Number.isSafeInteger(el)) throw new Error('INTERPRETATION_ORDER_KEY_INVALID')
+      tuple.push(el)
+    } else if (typeof el === 'string') {
+      if (el.length > 4096) throw new Error('INTERPRETATION_ORDER_KEY_INVALID')
+      tuple.push(el)
+    } else {
+      throw new Error('INTERPRETATION_ORDER_KEY_INVALID')
+    }
+  }
+  tuple.push(id)
+  return tuple
+}
+
+/**
+ * Pure per-batch ordering for `mode: 'append-only'` SMR interpreters.
+ * Invoked ONLY on the newly committed height's batch; past heights are never re-evaluated.
+ */
+export async function deriveAppendBatch(options: {
+  readonly genesis: LogGenesis
+  readonly logId: string
+  readonly sandbox: ReducerSandbox
+  readonly cas: ContentAddressedStore
+  readonly height: number
+  readonly facts: readonly KernelOperationInput[]
+  readonly verificationMaxFuel?: number
+}): Promise<readonly string[]> {
+  const { genesis, logId, sandbox, cas, facts } = options
+  if (facts.length === 0) return []
+  const binding = interpretationBinding(genesis)
+  const config = assertValidReducersConfig(genesis.initialTopics.$reducers)
+  const rows: JsonValue[] = []
+  const known = new Set<string>()
+  let allPublic = true
+  for (const fact of facts) {
+    const id = bytesToHex(fact.opId)
+    if (known.has(id)) continue
+    known.add(id)
+    const row = await canonicalFactRow(fact, logId)
+    if (genesis.privateLog && fact.core.visibility !== 'public') allPublic = false
+    rows.push(row)
+  }
+  rows.sort((a, b) => (a as { id: string }).id < (b as { id: string }).id ? -1 : 1)
+  const result = await sandbox.invoke({
+    executionEnvironment: genesis.executionEnvironment,
+    imports: config.imports, builtins: config.runtime.builtins,
+    moduleSpecifier: binding.module, exportName: binding.export, method: 'orderBatch',
+    logId, state: null, payload: rows,
+    topics: {}, executionState: null, publicOnly: allPublic,
+    ...(binding.config === undefined ? {} : { config: binding.config }),
+    cas, casPartition: allPublic ? 'public' : 'private', readOnly: true,
+    maxMemoryBytes: genesis.limits.maxMemoryBytes,
+    ...invocationFuel(config, binding, genesis.limits.maxFuel, 'interpretation', options.verificationMaxFuel),
+  })
+  if (!result.ok) throw new Error(`INTERPRETATION_REJECTED:${result.code}`)
+  if (!Array.isArray(result.value) || result.value.length > known.size) throw new Error('INTERPRETATION_RESULT_INVALID')
+  const seen = new Set<string>()
+  for (const id of result.value as unknown[]) {
+    if (typeof id !== 'string' || !known.has(id) || seen.has(id)) throw new Error('INTERPRETATION_COMMAND_INVALID')
+    seen.add(id)
+  }
+  return result.value as string[]
 }
 
 /**

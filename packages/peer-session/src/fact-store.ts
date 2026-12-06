@@ -1,4 +1,4 @@
-import type { InputSettlement, SettlementInput } from '@chronolog/authority/settlement'
+import { settlementScopeKey, type InputSettlement, type SettlementInput, type SettlementScope } from '@chronolog/authority/settlement'
 /**
  * FactStore: the facts one replica holds for one log — public operations, encrypted envelopes,
  * admission evidence, retention receipts and own `local-pending` operations — with their
@@ -482,11 +482,20 @@ export class FactStore {
     return [...out].sort()
   }
 
-  #settlementProtection: { frontier: string; public: Set<string>; envelopes: Set<string>; missing: Map<string, SettlementInput>; unopened: Set<string> } | null = null
+  readonly #settlementProtections = new Map<string, { frontier: string; public: Set<string>; envelopes: Set<string>; missing: Map<string, SettlementInput>; unopened: Set<string> }>()
+  #isProtectedPublic(opId: string): boolean {
+    for (const p of this.#settlementProtections.values()) if (p.public.has(opId)) return true
+    return false
+  }
+  #isProtectedEnvelope(digest: string): boolean {
+    for (const p of this.#settlementProtections.values()) if (p.envelopes.has(digest)) return true
+    return false
+  }
 
-  /** Protect certified representations and incrementally track availability, only for opted-in logs. */
+  /** Protect certified representations and incrementally track availability per scope, only for opted-in logs. */
   bindSettlement(settlement: InputSettlement): void {
-    const previous = this.#settlementProtection
+    const scopeKey = settlementScopeKey(settlement.scope)
+    const previous = this.#settlementProtections.get(scopeKey) ?? null
     if (previous?.frontier === settlement.frontier.id) return
     const continuing = previous !== null && settlement.extends(previous.frontier)
     const protection = continuing ? previous : { frontier: '', public: new Set<string>(), envelopes: new Set<string>(), missing: new Map<string, SettlementInput>(), unopened: new Set<string>() }
@@ -498,7 +507,7 @@ export class FactStore {
       if (input.kind === 'envelope' && !this.#settlementEnvelopeOpened(input.id)) protection.unopened.add(input.id)
     }
     protection.frontier = settlement.frontier.id
-    this.#settlementProtection = protection
+    this.#settlementProtections.set(scopeKey, protection)
   }
   /** A certificate alone cannot make missing original inputs into a complete captured read. */
   #settlementEnvelopeOpened(digest: string): boolean {
@@ -507,20 +516,40 @@ export class FactStore {
   }
   hasCompleteSettlement(settlement: InputSettlement, mode: 'inputs' | 'execution' = 'execution'): boolean {
     this.bindSettlement(settlement)
-    const protection = this.#settlementProtection!
+    const protection = this.#settlementProtections.get(settlementScopeKey(settlement.scope))!
     for (const [key, input] of protection.missing) if (this.holdsSettlementInput(input)) protection.missing.delete(key)
     if (mode === 'inputs') return protection.missing.size === 0
     for (const digest of protection.unopened) if (this.#settlementEnvelopeOpened(digest)) protection.unopened.delete(digest)
     return protection.missing.size === 0 && protection.unopened.size === 0
   }
 
-  /** Opaque settlement intake, including packed envelopes; no decryption or history replay. */
-  settlementInputs(scope: 'public' | 'log'): readonly SettlementInput[] {
-    const inputs: SettlementInput[] = [...this.#publicOps.keys()].map(id => ({ kind: 'operation', id }))
+  /** Opaque settlement intake scoped to the active partition; no decryption or history replay. */
+  settlementInputs(scope: SettlementScope): readonly SettlementInput[] {
+    if (scope === 'public') {
+      return [...this.#publicOps.keys()].map(id => ({ kind: 'operation', id }))
+    }
     if (scope === 'log') {
+      const inputs: SettlementInput[] = [...this.#publicOps.keys()].map(id => ({ kind: 'operation', id }))
       const digests = new Set(this.#envelopes.keys())
       for (let index = 0; index < this.#packed.size; index++) digests.add(this.#packed.digestAt(index))
       for (const id of digests) inputs.push({ kind: 'envelope', id })
+      return inputs
+    }
+    if (scope.kind === 'group') {
+      const inputs: SettlementInput[] = [...this.#publicOps.keys()].map(id => ({ kind: 'operation', id }))
+      const digests = new Set<string>()
+      for (const [digest, entry] of this.#envelopes) if (entry.head.group === scope.group) digests.add(digest)
+      for (let index = 0; index < this.#packed.size; index++) if (this.#packed.groupAt(index) === scope.group) digests.add(this.#packed.digestAt(index))
+      for (const id of digests) inputs.push({ kind: 'envelope', id })
+      return inputs
+    }
+    const topicSet = new Set(scope.topics)
+    const inputs: SettlementInput[] = []
+    for (const [id, entry] of this.#publicOps) {
+      const updates = entry.body?.core.updates
+      if (updates === undefined || updates.length === 0 || updates.some(u => u.topic.startsWith('$') || topicSet.has(u.topic))) {
+        inputs.push({ kind: 'operation', id })
+      }
     }
     return inputs
   }
@@ -1271,7 +1300,7 @@ export class FactStore {
   async compactPublicOps(opIds: Iterable<string>): Promise<number> {
     const keys: string[] = []
     for (const opId of opIds) {
-      if (this.#localPending.has(opId) || this.#settlementProtection?.public.has(opId)) continue
+      if (this.#localPending.has(opId) || this.#isProtectedPublic(opId)) continue
       const entry = this.#publicOps.get(opId)
       if (entry === undefined) continue
       const operationId = entry.body?.core.operationId ?? entry.held?.operationId
@@ -1361,7 +1390,7 @@ export class FactStore {
     if (pending === undefined) return
     const oldRetentions = this.#retentions.get(opId)
     const oldRetainedRemotely = oldRetentions !== undefined && [...oldRetentions.values()].some(r => r.signer !== this.#identity.publicKey)
-    if (!oldRetainedRemotely && !this.#settlementProtection?.envelopes.has(pending.currentEnvelopeDigest) && this.#envelopes.has(pending.currentEnvelopeDigest)) {
+    if (!oldRetainedRemotely && !this.#isProtectedEnvelope(pending.currentEnvelopeDigest) && this.#envelopes.has(pending.currentEnvelopeDigest)) {
       this.#envelopes.delete(pending.currentEnvelopeDigest)
       await this.#store.delete?.(`${this.#prefix}/enc-env/${pending.currentEnvelopeDigest}`)
     }

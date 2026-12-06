@@ -122,14 +122,22 @@ describe('post-genesis on-log consensus activation, WorkerApplicationSession for
       expect(session.admission.consensus()?.contract.epoch).toBe(0)
       expect(session.admission.consensus()?.contract.scope).toBe('log')
 
-      // Write-once invariant: a second activateConsensus is deterministically rejected.
-      const act2 = await session.admission.activateConsensus(
+      // Write-once & disjointness invariants: overlapping scope and duplicate scope are rejected.
+      const actOverlap = await session.admission.activateConsensus(
         { scope: 'public', members: [device.identity.publicKey], threshold: 1 },
         { authorTimestampMs: 16n },
       )
-      const act2Outcome = await act2.materialized()
-      expect(act2Outcome.outcome).toBe('rejected')
-      expect(act2Outcome.rejectionCode).toBe('consensus_already_active')
+      const actOverlapOutcome = await actOverlap.materialized()
+      expect(actOverlapOutcome.outcome).toBe('rejected')
+      expect(actOverlapOutcome.rejectionCode).toBe('consensus_scope_overlap')
+
+      const actDup = await session.admission.activateConsensus(
+        { scope: 'log', members: [device.identity.publicKey], threshold: 1 },
+        { authorTimestampMs: 17n },
+      )
+      const actDupOutcome = await actDup.materialized()
+      expect(actDupOutcome.outcome).toBe('rejected')
+      expect(actDupOutcome.rejectionCode).toBe('consensus_already_active')
       expect(session.admission.consensus()?.contract.scope).toBe('log')
 
       // Request and settle an effect under the newly activated consensus contract.

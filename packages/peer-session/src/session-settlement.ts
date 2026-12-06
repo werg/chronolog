@@ -1,6 +1,6 @@
 import { utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { consensusContractId, normalizeConsensusContract, normalizeSettlementDelta, normalizeSettlementStatement, settlementStatementId,
+import { consensusContractId, normalizeConsensusContract, normalizeSettlementDelta, normalizeSettlementStatement, settlementScopesEqual, settlementStatementId,
   type ConsensusContract, type InputSettlementFrontier, type SettlementInput, type SettlementStatement } from '@chronolog/authority/settlement'
 import type { ContentAddressedStore } from '@chronolog/records'
 
@@ -28,7 +28,7 @@ export async function prepareSessionSettlement(owner: SettlementOwner, options: 
   const throughMs = Number(options.throughMs)
   if (!Number.isSafeInteger(throughMs) || throughMs < 0 || throughMs < (state.frontier?.statement.throughMs ?? 0)) throw new Error('SETTLEMENT_BOUNDARY_INVALID')
   const next = options.next === undefined ? null : normalizeConsensusContract(options.next)
-  if (next !== null && (next.epoch !== state.contract.epoch + 1 || next.scope !== state.contract.scope)) throw new Error('SETTLEMENT_SUCCESSOR_INVALID')
+  if (next !== null && (next.epoch !== state.contract.epoch + 1 || !settlementScopesEqual(next.scope, state.contract.scope))) throw new Error('SETTLEMENT_SUCCESSOR_INVALID')
   const inputs = owner.inputs().filter(input => !owner.contains(input)).sort((a, b) => {
     const aKey = a.kind + ':' + a.id, bKey = b.kind + ':' + b.id
     return aKey < bKey ? -1 : aKey > bKey ? 1 : 0
@@ -49,7 +49,7 @@ export async function validateSessionSettlement(owner: SettlementOwner, raw: Set
     if (owner.accepted(settlementStatementId(statement))) return { kind: 'ready' }
     if (statement.logId !== owner.logId || statement.contract !== consensusContractId(current.contract) || statement.epoch !== current.contract.epoch ||
         statement.height !== (current.frontier?.statement.height ?? 0) + 1 || statement.predecessor !== (current.frontier?.id ?? null) ||
-        statement.throughMs < (current.frontier?.statement.throughMs ?? 0) || statement.next !== null && statement.next.scope !== current.contract.scope) return { kind: 'invalid', reason: 'SETTLEMENT_FRONTIER_MISMATCH' }
+        statement.throughMs < (current.frontier?.statement.throughMs ?? 0) || statement.next !== null && !settlementScopesEqual(statement.next.scope, current.contract.scope)) return { kind: 'invalid', reason: 'SETTLEMENT_FRONTIER_MISMATCH' }
     const hash = statement.delta.slice(11), node = await owner.cas.get(hash, 'public')
     if (node === null) return { kind: 'missing', requirements: ['cas/' + hash] }
     const delta = normalizeSettlementDelta(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(node.bytes)))

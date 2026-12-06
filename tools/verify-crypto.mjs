@@ -17,7 +17,7 @@ if (flags.some(flag => !['--require-tools', '--allow-missing-tools'].includes(fl
 const required = !flags.includes('--allow-missing-tools')
 const groups = [
   { tool: 'tamarin-prover', args: ['--quit-on-warning', '--prove'], models: ['key_chain_and_groups.spthy', 'treekem_epochs.spthy', 'branch_scope_isolation.spthy'] },
-  { tool: 'proverif', args: [], models: ['anonymous_envelopes.pv', 'key_exposure.pv', 'mlkem_secrecy.pv', 'group_recipient.pv'] },
+  { tool: 'proverif', args: [], models: ['anonymous_envelopes.pv', 'key_exposure.pv', 'mlkem_secrecy.pv', 'group_recipient.pv', 'opaque_partition_settlement.pv'] },
 ]
 let ran = 0
 let skipped = 0

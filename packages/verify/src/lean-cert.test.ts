@@ -117,6 +117,9 @@ const CHRONOLOG_CORE_THEOREMS = [
   'Chronolog.Core.closed_prefix_invariant_under_late_excluded',
   'Chronolog.Core.delivery_step_preserves_invariant',
   'Chronolog.Core.delivery_trace_at_most_once',
+  'Chronolog.Core.partition_scope_disjoint_isolation',
+  'Chronolog.Core.order_key_primary_prefix_stable',
+  'Chronolog.Core.append_only_prefix_preserved',
 ] as const
 
 describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & On-Log lean-cert Seals', () => {

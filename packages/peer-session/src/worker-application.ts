@@ -1,6 +1,6 @@
 import { observeOperation } from './operation-observer.js'
 import type { EphemeralSignal, SignalSubscribeOptions, SignalSendOptions, SignalPayload } from '@chronolog/signals'
-import type { InputSettlementFrontier } from '@chronolog/authority/settlement'
+import type { InputSettlementFrontier, SettlementScope } from '@chronolog/authority/settlement'
 import type { JsonValue } from '@chronolog/protocol'
 import type { ApplicationEndpointBinding as InlineApplicationEndpointBinding, ApplicationEndpointContext as InlineApplicationEndpointContext } from './owner-types.js'
 import type { ApplicationDescription as InlineApplicationDescription } from '@chronolog/authority'
@@ -226,11 +226,11 @@ export class WorkerApplicationSession {
   }
 
   /** Capture a read-only settled view from the owning session (never mints a local effect-release token). */
-  async settledReadView(): Promise<WorkerSettledReadViewResult> {
+  async settledReadView(options?: { readonly scope?: SettlementScope }): Promise<WorkerSettledReadViewResult> {
     const res = await this.request<
       | { readonly kind: 'settled'; readonly id: string; readonly revision: MaterializedRevision; readonly settlement: InputSettlementFrontier; readonly stability: 'prefix' | 'membership' }
       | { readonly kind: 'pending' | 'unsupported'; readonly reason: string }
-    >('settledReadView', [])
+    >('settledReadView', options === undefined ? [] : [options])
     if (res.kind !== 'settled') return res
     const view = this.#wrapView(res.id, res.revision)
     return { kind: 'settled', capture: { view, settlement: res.settlement, stability: res.stability, release: () => view.release() } }

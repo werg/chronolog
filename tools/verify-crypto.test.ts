@@ -40,7 +40,7 @@ it('requires native tools by default and labels an explicitly partial run incomp
       env: { ...process.env, PATH: '' }, encoding: 'utf8',
     })
     expect(result.status).toBe(flags.includes('--allow-missing-tools') ? 0 : 1)
-    expect(result.stdout).toContain('INCOMPLETE: 0 proof files verified; 7 skipped')
+    expect(result.stdout).toContain('INCOMPLETE: 0 proof files verified; 8 skipped')
     expect(result.stdout).not.toContain('[verify:crypto] COMPLETE:')
   }
 })

@@ -1,4 +1,4 @@
-import type { ConsensusContract } from '@chronolog/authority/settlement'
+import type { ConsensusContract, SettlementScope } from '@chronolog/authority/settlement'
 import { normalizeAuthorityPolicy, type AuthorityPolicy } from '@chronolog/protocol'
 import { normalizeOutboxPolicy, type OutboxPolicy } from '@chronolog/protocol'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
@@ -190,21 +190,27 @@ export interface BuildersSeed {
 }
 
 export type ConsensusSeed = ConsensusContract | {
-  readonly scope?: 'public' | 'log'
+  readonly scope?: SettlementScope
   readonly members: readonly string[]
   readonly threshold: number
   readonly driver?: JsonValue
-  readonly transactionDomain?: string
 }
 
 export interface CreateLogGenesisOptions {
   /** Permanently restrict execution to authored on-log inputs; required for prefix-stable settled reads. */
   readonly executionEnvironment?: 'on-log'
-  /** Optional input-settlement authority; absent means the ordinary open local-first path. */
-  readonly consensus?: ConsensusSeed
+  /** Optional input-settlement contract(s) (whole log, public control, or disjoint partitions); absent means open local-first. */
+  readonly consensus?: ConsensusSeed | readonly ConsensusSeed[]
 
   /** Pinned selection/order/context program; defaults to chronological, or authorityChronological with `authority`. */
-  readonly interpretation?: { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly fuel?: FuelPolicy }
+  readonly interpretation?: {
+    readonly module: string
+    readonly export?: string
+    readonly mode?: 'derive' | 'order-key' | 'append-only'
+    readonly primary?: 'authorTimestampMs'
+    readonly config?: JsonValue
+    readonly fuel?: FuelPolicy
+  }
   readonly creator: LogMemberSeed
   readonly members?: readonly LogMemberSeed[]
   readonly privateLog?: boolean
@@ -353,23 +359,50 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
   }
 
   let consensus: ConsensusContract | undefined
+  let consensusScopes: Record<string, ConsensusContract> | undefined
   if (options.consensus !== undefined) {
-    const { normalizeConsensusContract } = await import('@chronolog/authority/settlement')
-    if (!('format' in options.consensus)) {
-      const config = options.consensus
-      if (!Array.isArray(config.members) || config.members.length < 1 || config.members.length > 256 || new Set(config.members).size !== config.members.length ||
-          !Number.isSafeInteger(config.threshold) || config.threshold < 1 || config.threshold > config.members.length ||
-          config.transactionDomain !== undefined && (!/^[0-9a-f]{64}$/u.test(config.transactionDomain) || config.driver !== undefined)) throw new Error('CONSENSUS_QUORUM_CONFIG_INVALID')
+    const { normalizeConsensusContract, settlementScopeKey, settlementScopesOverlap } = await import('@chronolog/authority/settlement')
+    const seeds: readonly ConsensusSeed[] = Array.isArray(options.consensus) ? options.consensus : [options.consensus]
+    if (seeds.length === 0) throw new Error('CONSENSUS_QUORUM_CONFIG_INVALID')
+    const resolved: ConsensusContract[] = []
+    for (const seed of seeds) {
+      let contract: ConsensusContract
+      if ('format' in seed) {
+        contract = normalizeConsensusContract(seed)
+      } else {
+        if (!Array.isArray(seed.members) || seed.members.length < 1 || seed.members.length > 256 || new Set(seed.members).size !== seed.members.length ||
+            !Number.isSafeInteger(seed.threshold) || seed.threshold < 1 || seed.threshold > seed.members.length) {
+          throw new Error('CONSENSUS_QUORUM_CONFIG_INVALID')
+        }
+        const { QUORUM_SETTLEMENT_SOURCE } = await import('./settlement-program.js')
+        pinSource('chronolog/settlement', QUORUM_SETTLEMENT_SOURCE, 'public')
+        const membersList = seed.members as readonly string[]
+        contract = normalizeConsensusContract({
+          format: 'chronolog-consensus-contract/v1',
+          epoch: 0,
+          scope: seed.scope ?? 'log',
+          verifier: { module: imports['chronolog/settlement'], export: 'default' },
+          config: { members: [...membersList], threshold: seed.threshold, ...(seed.driver === undefined ? {} : { driver: seed.driver }) },
+        })
+      }
+      if (contract.epoch !== 0) throw new Error('CONSENSUS_INITIAL_EPOCH_INVALID')
+      if (privateLog && typeof contract.scope === 'object' && contract.scope.kind === 'topics') {
+        throw new Error('CONSENSUS_PRIVATE_TOPIC_SCOPE_FORBIDDEN')
+      }
+      for (const prev of resolved) {
+        if (settlementScopesOverlap(prev.scope, contract.scope)) throw new Error('CONSENSUS_SCOPE_OVERLAP')
+      }
+      resolved.push(contract)
     }
-    if ('format' in options.consensus) consensus = normalizeConsensusContract(options.consensus)
-    else {
-      const { QUORUM_SETTLEMENT_SOURCE } = await import('./settlement-program.js')
-      pinSource('chronolog/settlement', QUORUM_SETTLEMENT_SOURCE, 'public')
-      consensus = normalizeConsensusContract({ format: 'chronolog-consensus-contract/v1', epoch: 0,
-        scope: options.consensus.scope ?? 'log', verifier: { module: imports['chronolog/settlement'], export: 'default' },
-        config: { members: [...options.consensus.members], threshold: options.consensus.threshold, ...(options.consensus.driver === undefined ? {} : { driver: options.consensus.driver }), ...(options.consensus.transactionDomain === undefined ? {} : { transactionDomain: options.consensus.transactionDomain }) } })
+    if (resolved.length === 1 && !Array.isArray(options.consensus) && (resolved[0]!.scope === 'log' || resolved[0]!.scope === 'public')) {
+      consensus = resolved[0]!
+    } else {
+      consensusScopes = {}
+      for (const c of resolved) consensusScopes[settlementScopeKey(c.scope)] = c
+      if (resolved.length === 1 && (resolved[0]!.scope === 'log' || resolved[0]!.scope === 'public')) {
+        consensus = resolved[0]!
+      }
     }
-    if (consensus.epoch !== 0) throw new Error('CONSENSUS_INITIAL_EPOCH_INVALID')
   }
 
   const topicBindings: Record<string, TopicBinding> = {
@@ -460,6 +493,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
       members,
       admission: admissionPolicy,
       ...(consensus === undefined ? {} : { consensus: consensus as unknown as JsonValue }),
+      ...(consensusScopes === undefined ? {} : { consensusScopes: consensusScopes as unknown as JsonValue }),
       schedule,
       ...(options.logTargets !== undefined ? { logTargets: options.logTargets as unknown as JsonValue } : options.enableBranches === true ? { logTargets: { sources: [], registryTopic: '$branches' } } : {}),
       ...(options.minClientVersion === undefined ? {} : { minClientVersion: options.minClientVersion }),
@@ -577,6 +611,8 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
   const interpretation = {
     module: imports[requestedInterpretation.module] ?? requestedInterpretation.module,
     export: requestedInterpretation.export ?? 'chronological',
+    ...(options.interpretation?.mode === undefined ? {} : { mode: options.interpretation.mode }),
+    ...(options.interpretation?.primary === undefined ? {} : { primary: options.interpretation.primary }),
     ...(requestedInterpretation.config === undefined ? {} : { config: requestedInterpretation.config }),
     ...(interpretationFuel === 'inherit' ? {} : { fuel: interpretationFuel }),
   }

@@ -10,6 +10,4 @@ export * from './message-channel.js'
 export * from './live-channel.js'
 
 export { OverlayBytesStore } from './overlay-store.js'
-
-export { AtomicStoreDomain, type AtomicDomainRevision, type AtomicDomainCommit } from './atomic-domain.js'
 export * from './cas-view.js'

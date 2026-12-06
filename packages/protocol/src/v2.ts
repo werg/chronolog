@@ -335,9 +335,20 @@ export interface GenesisLimits {
 export type ExecutionState = Readonly<Record<string, string>>
 
 /** Immutable interpreter code, authenticated by genesis. Dependencies live in its pinned package. */
+export type InterpretationMode = 'derive' | 'order-key' | 'append-only'
+
 export interface InterpretationBinding {
   readonly module: string
   readonly export: string
+  /**
+   * Structural execution mode (default 'derive'; built-in chronological uses 'order-key'):
+   * - 'order-key': pure per-fact `orderKey(fact, ctx)` -> canonical sort key tuple or null (O(1) cached, incremental index).
+   * - 'append-only': settlement-ordered SMR batches (height-monotonic append, optional per-batch `orderBatch(facts, ctx)`).
+   * - 'derive': general full-cut `derive(input, ctx)`.
+   */
+  readonly mode?: InterpretationMode
+  /** When `mode === 'order-key'`, prepends `fact.authorTimestampMs` as primary coordinate for prefix stability under time-bounded settlement. */
+  readonly primary?: 'authorTimestampMs'
   readonly config?: JsonValue
   /** One budget for the complete derive invocation, qualified by the initial $reducers allowlist. */
   readonly fuel?: FuelPolicy
@@ -346,11 +357,15 @@ export interface InterpretationBinding {
 export function normalizeInterpretationBinding(raw: unknown): InterpretationBinding {
   protocolInvariant(raw !== null && typeof raw === 'object' && !Array.isArray(raw), 'SCHEMA_INVALID', 'Invalid interpretation binding')
   const value = raw as Record<string, unknown>
-  protocolInvariant(Object.keys(value).every(key => ['module', 'export', 'config', 'fuel'].includes(key)) &&
+  protocolInvariant(Object.keys(value).every(key => ['module', 'export', 'mode', 'primary', 'config', 'fuel'].includes(key)) &&
     typeof value.module === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(value.module) &&
-    typeof value.export === 'string' && /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/u.test(value.export),
+    typeof value.export === 'string' && /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/u.test(value.export) &&
+    (value.mode === undefined || value.mode === 'derive' || value.mode === 'order-key' || value.mode === 'append-only') &&
+    (value.primary === undefined || (value.primary === 'authorTimestampMs' && value.mode === 'order-key')),
   'SCHEMA_INVALID', 'Interpretation requires a pinned module and export')
   return { module: value.module, export: value.export,
+    ...(value.mode === undefined ? {} : { mode: value.mode }),
+    ...(value.primary === undefined ? {} : { primary: value.primary }),
     ...(value.config === undefined ? {} : { config: normalizeJsonValue(value.config) }),
     ...(value.fuel === undefined ? {} : { fuel: parseFuelPolicy(normalizeJsonValue(value.fuel), 'interpretation') }) }
 }

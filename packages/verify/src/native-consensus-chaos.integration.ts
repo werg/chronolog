@@ -388,4 +388,104 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
     expect((await sup2.execute({ release: released.release })).status).toBe('completed')
     expect(await target.readState()).toBe(77)
   })
+
+  it('runs a real 3-node Raft + WASI consensus driver scoped strictly to one topic partition while another topic stays open and eventually consistent', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'chronolog-raft-partition-'))
+    const engines = await makeEngines('raft-cft', 3, true)
+    const nodes = await Promise.all(Array.from({ length: 3 }, async (_, i) => {
+      const store = await NativeBytesStore.open(join(dir, `p-${i}.sqlite`))
+      const device = await openApplicationDevice({ store, create: true })
+      return { store, device }
+    }))
+    nodes.sort((a, b) => a.device.identity.publicKey < b.device.identity.publicKey ? -1 : 1)
+    const members = nodes.map(n => n.device.identity.publicKey)
+    const ledgerScope = { kind: 'topics' as const, topics: ['ledger'] }
+    const SIMPLE_LIST = `export default { reduce(s, tx) { return { ok: true, state: [...(Array.isArray(s) ? s : []), tx.payload] }; }, query(s) { return Array.isArray(s) ? s : []; } };`
+    const genesis = await createLogGenesis({
+      privateLog: false,
+      executionEnvironment: 'on-log',
+      creator: { publicKey: members[0]!, administrator: true, writer: true },
+      members: members.slice(1).map(pk => ({ publicKey: pk, reader: true, writer: true })),
+      consensus: { scope: ledgerScope, members, threshold: 2, driver: { profile: 'raft-cft', engine: engines[0]!.id, faults: 1 } },
+      imports: { 'app/list': SIMPLE_LIST },
+      topics: { ledger: { module: 'app/list' }, notes: { module: 'app/list' } },
+    })
+    const sessions: ApplicationSession[] = []
+    const drivers: SessionConsensusDriver[] = []
+    cleanups.push(async () => {
+      for (const d of drivers) d.close()
+      for (const s of sessions) await s.close()
+      for (const n of nodes) { await n.device.close(); await n.store.close() }
+      await rm(dir, { recursive: true, force: true })
+    })
+    for (let i = 0; i < 3; i++) {
+      const s = await createApplicationSession({ device: nodes[i]!.device, genesis: genesis.genesisBytes, casNodes: genesis.casNodes })
+      sessions.push(s)
+      drivers.push(await attachConsensusDriver(s, {
+        engine: engines[i]!,
+        signingKey: nodes[i]!.device.identity.privateKey,
+        store: nodes[i]!.store,
+        owner: `part-${i}`,
+        expectedFence: 0,
+        create: true,
+        scope: ledgerScope,
+      }))
+    }
+    const syncAll = async () => {
+      const snaps = await Promise.all(sessions.map(s => s.exportFacts()))
+      for (const s of sessions) for (const snap of snaps) await s.mergeFacts(snap)
+      for (const d of drivers) await d.poll()
+    }
+    const pump = async () => {
+      for (let step = 0; step < 64; step++) {
+        let delivered = 0
+        for (let from = 0; from < 3; from++) {
+          for (const wire of await drivers[from]!.outbound()) {
+            const targets = wire.message.recipient === null ? [0, 1, 2].filter(i => i !== from) : [members.indexOf(wire.message.recipient)]
+            let complete = true
+            for (const to of targets) {
+              if (to < 0) continue
+              const refs = await sessions[from]!.exportFacts()
+              await sessions[to]!.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: refs.casNodes, retentions: [], evidence: [] })
+              const res = await drivers[to]!.receive(wire)
+              if (res.kind !== 'received' && res.kind !== 'retired' && res.kind !== 'invalid') complete = false
+            }
+            if (complete) { await drivers[from]!.acknowledge(wire); delivered++ }
+          }
+        }
+        for (const d of drivers) await d.poll()
+        if (delivered === 0) break
+      }
+    }
+
+    await drivers[0]!.campaign()
+    await pump()
+    const leader = drivers.findIndex(d => d.status().leader)
+    expect(leader).toBeGreaterThanOrEqual(0)
+
+    // Author both an open `notes` op and a settled `ledger` op, then settle ONLY `ledgerScope` via Raft!
+    await (await sessions[0]!.submit({ updates: [{ topic: 'notes', input: 'open-draft-1' }], authorTimestampMs: 5n })).materialized()
+    await (await sessions[leader]!.submit({ updates: [{ topic: 'ledger', input: 'settled-tx-1' }], authorTimestampMs: 10n })).materialized()
+    await syncAll()
+    expect((await drivers[leader]!.propose({ throughMs: 10 })).kind).toBe('proposed')
+    await pump()
+
+    // Author another open `notes` write on node 1 while requesting a linearizable fresh read on `ledgerScope`!
+    await (await sessions[1]!.submit({ updates: [{ topic: 'notes', input: 'open-draft-2' }], authorTimestampMs: 7n })).materialized()
+    const req = await drivers[leader]!.beginRead()
+    if (!('format' in req)) throw new Error(`expected read requirement: ${JSON.stringify(req)}`)
+    await pump()
+    const fresh = await drivers[leader]!.readView(req)
+    expect(fresh.kind).toBe('ready')
+    if (fresh.kind === 'ready') {
+      try {
+        expect(fresh.capture.stability).toBe('prefix')
+        expect(await fresh.capture.view.query('ledger', null)).toEqual(['settled-tx-1'])
+      } finally {
+        fresh.capture.release()
+      }
+    }
+    await syncAll()
+    expect((await sessions[0]!.query('notes', null)).value).toEqual(['open-draft-1', 'open-draft-2'])
+  })
 })

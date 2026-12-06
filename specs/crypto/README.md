@@ -59,6 +59,8 @@ all **three ProVerif obligations**. All Tamarin wellformedness checks passed.
 | `anonymous_envelopes.pv` | Observational equivalence | One padded envelope, two possible authors and an honest-but-curious observer without the epoch key |
 | `key_exposure.pv` | Authenticated exposure-event correspondence | Acceptance implies an issued notice with the same scope/recipient or compromise of that epoch key |
 | `mlkem_secrecy.pv` | Epoch-key secrecy under a pure ideal KEM | The recipient secret remains uncompromised |
+| `group_recipient.pv` | Group-box recipient binding & secrecy | Private group row-level boxes stay secret from non-recipients |
+| `opaque_partition_settlement.pv` | Blind-host opaque group-partition settlement secrecy & binding | Blind validators settle `{ kind: 'group', group }` using envelope field-7 group headers and opaque digests without learning plaintext payloads or topic names, while binding accepted digests to the exact scope |
 
 Selected native output:
 
