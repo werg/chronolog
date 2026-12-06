@@ -75,7 +75,7 @@ Build receipts, audit receipts and checkpoint signatures are all claims: there i
 - **`$publications`:** a release built from source carries `treeRoot` (the outputRef), `derivation` and a `publication` claim signed by the publisher or a `$builders` builder. `putPublicationDerivation()` builds the node: the input is the source commit tree, salted when the source is private. `publicationProvenance()` signs the claim.
 - **State and control snapshots:** a bundle that carries a derivation also carries the sealer's signed `state` / `control` claim in its header (`header.claim`, verified on read). When replay disproves the bundle, its rejection (`session.snapshotRejections`) includes that claim, so the client can challenge the sealer on-log. Replay derivations are incremental. Their inputs are the previous checkpoint (`base`, an exact prior computation) plus the delta (`operations`), with the cumulative `history`, `genesis`, admission `context` and pinned `resources` (the reducer packages and state pages the replay reads). Re-deriving a challenged step re-runs only that step. A bundle sealed by its `sealer` is a `state` or `control` claim.
 - **State-only assertions:** rejected as computation ancestry. A `chronolog-replay-state/v1` record can describe a conditional step input, but cannot bootstrap a live log or establish an ancestor's correctness.
-- **Coverage:** one representation end to end, used by snapshot headers, replay steps, the server archive manifest and the frontier's covered set. It is either a `chronolog-history/v3` root (ops with their signed bodies) or a `chronolog-coverage/v1` blob (sorted op ids with their `computeIncludedSetDigest`, for state held without history). `readCoverageIds(cas, ref)` reads either; `replayHistoryHas` / `replayHistoryIds` read a v3 root from its bucket headers alone.
+- **Coverage:** one representation end to end, used by snapshot headers, replay steps, the server archive manifest and the frontier's covered set. It is either a `chronolog-history/v3` root (ops with their signed bodies) or a `chronolog-coverage/v1` blob (sorted op ids with their `computeIncludedSetDigest`, for compact coverage metadata; the IDs do not replace original signed bodies for replay). `readCoverageIds(cas, ref)` reads either; `replayHistoryHas` / `replayHistoryIds` read a v3 root from its bucket headers alone.
 - **Notary checkpoints:** a `checkpoint` claim whose `context` is the checkpoint payload (`signAdmissionCheckpoint`). `$admission` verifies it as history-admission evidence.
 
 ## Verification policy
@@ -116,14 +116,14 @@ Anyone may relay these claims, because each one carries its verifier's signature
 
 A verifier who voted for a different output is sanctioned as well. Every replica folds the same ops in canonical order, so all peers agree once they hold the refutation and its evidence.
 
-**Evidence for re-derivation.** A verifier needs the derivation's inputs. For builds and publications these are CAS trees from peers or mirrors (`GET /cas/sha256-<hash>?subgraph=1`). For a snapshot step they are the step's `operations`, `history` and `base`. Recent operations come from peers over sync. Folded or old operations come from a history archive (the host's cold archive or any peer that retained them). This is the slow path, and only verifiers take it.
+**Evidence for re-derivation.** A verifier needs the derivation's inputs. For builds and publications these are CAS trees from peers or mirrors (`GET /cas/sha256-<hash>?subgraph=1`). For a snapshot step they are the step's `operations`, `history` and `base`. Recent operations come from peers over sync. Folded or old operations come from a history archive (the host's cold archive or any peer that retained them). Receivers using this independent derivation-replay profile need these original inputs; a signed state claim does not replace them.
 
 ## Sanctions
 
 The sanction policy lives in `$builders`: `sanctions.onRefuted` and `sanctions.onFalseChallenge`, each `'distrust'` (default) or `'revoke-role'`.
 
 - A sanctioned key is recorded in `$builders.distrusted` and emitted as `$builders.sanctioned`. Its future claims are ignored on the page: by `attestedReducers` (build and audit claims), by `$publications` (as publisher or claim signer), by challenges and votes, by `session.evaluateDerivation()`'s mirror shortcut, and by every client's `session.derivations`.
-- Snapshots and checkpoints sealed or signed by a distrusted key lose trust: clients adopt them only provisionally and replay them.
+- Signer sanctions affect whether its claims count under the relevant governance policy. They do not create a weaker computation-verification mode: every ordinary session snapshot candidate requires independent original-fact replay, regardless of the sealer's status.
 - `revoke-role` also removes the key from `builders`, `auditors` and `verifiers`.
 - A refuted host notary (`kind: 'checkpoint'`) is distrusted like any signer. `session.derivations.sanctions()` lists it with its kind so owner UIs can surface it.
 - Administrators can lift a sanction with `{ action: 'pardon', signer }`.

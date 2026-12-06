@@ -19,7 +19,7 @@
 
 ## Reference
 
-- [CRDT contract](CRDT_CONTRACT.md): the formal invariants every replica must uphold, covering ordering, state roots, encryption partitions, reducers, SQLite, key groups, admission, seals and snapshot trust.
+- [CRDT contract](CRDT_CONTRACT.md): the formal invariants every replica must uphold, covering ordering, state roots, encryption partitions, reducers, SQLite, key groups, admission, seals and snapshot verification.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): how builds, published sites, snapshots and checkpoints can be recomputed by anyone, and how a wrong result is challenged.
 - [Packages and the content store](PACKAGES_AND_DERIVATIONS.md): the content-addressed storage formats, reducer packages and their dependencies, cross-log mounts, content mirrors and the package registry.
 - [Sub-linear group key rotation](SUBLINEAR_GROUP_ROTATION.md): how tree key groups remove a member with O(log N) work instead of re-encrypting for everyone.

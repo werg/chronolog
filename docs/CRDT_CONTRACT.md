@@ -175,7 +175,7 @@ historical events from an O(state) snapshot; use state/SQL queries for immediate
 
 Private-log admission checkpoints close only the public control operation set. Their inclusion set cannot silently exclude encrypted application history. Full private-state replay inputs, outputs and checkpoints remain private or encrypted. Blind hosts read the header (`readSnapshotBundleHeader`) without keys and check public-control evidence against their own control replay.
 
-`bootstrapFromCheckpoint(evidence, snapshot)` requires matching derivation provenance, locally held original coverage, and an independent replay matching the claimed state, preserving last-operation indexes, import receipts and signed epoch budgets. A public control proof cannot bootstrap full private state (`CHECKPOINT_CONTROL_SCOPE_ONLY`). Transfer an encrypted materialized state snapshot for that case; its state trust follows the rules above. `session.checkpoint()` computes a full private replay derivation without broadcasting public admission evidence or closing private author time.
+`bootstrapFromCheckpoint(evidence, snapshot)` requires matching derivation provenance, locally held original coverage, and an independent replay matching the claimed state, preserving last-operation indexes, import receipts and signed epoch budgets. A public control proof cannot bootstrap full private state (`CHECKPOINT_CONTROL_SCOPE_ONLY`). Transfer an encrypted materialized state snapshot for that case; its verification follows the rules above. `session.checkpoint()` computes a full private replay derivation without broadcasting public admission evidence or closing private author time.
 
 ## 5. Key Groups, Hybrid Post-Quantum HPKE, Key-Tagged TreeKEM & Anonymous Envelopes (`chronolog/groups`)
 

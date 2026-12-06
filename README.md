@@ -114,7 +114,7 @@ State is a map of named **topics**. The `$reducers` control topic binds each top
 
 Deterministic execution has a useful side effect: any computed output can be checked by computing it again. Chronolog applies that to builds, published sites and snapshots, so expensive results can travel through untrusted infrastructure, and to other logs, so one log can depend on another without trusting whoever relays it.
 
-- **Derivations:** any replica can run a pinned derivation (a build, a site publication or a snapshot) and cache its output. A log's `$builders` policy names builders and auditors, a signing threshold, a challenge quorum and sanctions. Replicas fetch signed claims from untrusted HTTP mirrors, check them against that policy and pull the output in one request.
+- **Derivations:** any replica can run a pinned derivation (a build, a site publication or a snapshot) and cache its output. A log's `$builders` policy names builders and auditors, a signing threshold, a challenge quorum and sanctions. Replicas fetch signed claims from untrusted HTTP mirrors, check their provenance against that policy and pull the output in one request. Independently reproducing the computation establishes whether the output is correct.
 - **Content mirror:** a small WinterCG handler for Cloudflare Workers, Deno, Bun or Node serves public content, derivation claims and published sites. It never exposes private data.
 - **Mounts:** a log can pin a signed snapshot of another log (a package registry, a catalog, a team directory) and query it from its reducers.
 - **Packages:** package registries are ordinary SQLite logs with full-text search. `@chronolog/pack` bundles TypeScript or JavaScript and npm/JSR dependencies deterministically with esbuild, lints for non-determinism and emits installable packages. See [packages and derivations](docs/PACKAGES_AND_DERIVATIONS.md).
@@ -265,7 +265,7 @@ pnpm package:session     # standalone @chronolog/peer-session tarball (zero nati
 - [Getting started](docs/GETTING_STARTED.md): the counter, the reservation demo, restart and inspection, and the admission trace.
 - [Chronolog architecture](docs/ARCHITECTURE.md): the full reference this README summarizes.
 - [Pinned interpretation and complete revisions](docs/INTERPRETATION.md): executable composition, named commands, identity, evidence and capability boundaries.
-- [Interpretation and state contract](docs/CRDT_CONTRACT.md): exact inputs, partitioned state roots, reducers, SQLite-CAS, key groups, admission, seals and snapshot trust.
+- [Interpretation and state contract](docs/CRDT_CONTRACT.md): exact inputs, partitioned state roots, reducers, SQLite-CAS, key groups, admission, seals and snapshot verification.
 - [Derivations, claims, challenges and sanctions](docs/DERIVATIONS.md) and [packages and derivations](docs/PACKAGES_AND_DERIVATIONS.md).
 - [Branching and merging](docs/BRANCHING.md), [verified cross-log sharing](docs/SHARING.md) and [log templates](docs/TEMPLATES.md).
 - [Performance](docs/PERFORMANCE.md), [verification architecture](docs/VERIFICATION.md) and the [documentation index](docs/README.md).

@@ -1,6 +1,6 @@
 # Performance: sync v3, kernel cost model and benchmarks
 
-> Historical measurements below predate the ML-DSA-65 / mandatory ML-KEM-768 cutover. They are retained as a baseline, not qualification of current key sizes or signature performance. Re-run the checked-in benchmarks on the new suite before making capacity claims; see [post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md).
+> The dated measurements below describe the versions tested, including runs before the ML-DSA-65 / mandatory ML-KEM-768 cutover and before the current original-fact replay requirement for snapshot and serialized-cache restoration. Treat those runs as historical baselines, not qualification of current cryptographic performance or verified bootstrap latency. Re-run the checked-in benchmarks on the current runtime before making capacity claims; see [post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md).
 
 ## Measure
 
@@ -53,8 +53,9 @@ messages by kind. Counters are deterministic, so compare them when wall time is 
    sends `snapshot-want`; the peer answers `snapshot` with its v6 bundle or null. Private logs ask
    right after membership is verified (posted before the public-round ack), public logs before
    the public round; the server posts the reply before handling anything after the request, so
-   the snapshot is imported before the history facts arrive. Those facts still reconcile and are
-   verified as usual, but ops covered by the snapshot frontier are not replayed.
+   the candidate may arrive before its history facts. Those facts still reconcile, authenticate
+   and independently replay. Candidate application data may support explicit provisional UI
+   presentation; it never replaces the original-fact computation required for verified state.
 
 Messages use a compact binary CBOR codec (`wire-codec.ts`) with a 13-byte fragment header; there is
 no JSON or hex on the hot path.
@@ -257,7 +258,11 @@ store read, one on receipt); private 16 MiB `put` fell from ~3–4.8 s to ~0.5 s
 
 ## Cold open and snapshot bootstrap
 
-**Trust shortcuts** (accepted trade of transitory safety for speed; each is commented in code):
+**Local storage provenance and snapshot verification.** Physical storage fast paths may reuse
+locally authenticated records; they do not let a snapshot authorize computed state. Current
+cold restoration independently replays retained originals before accepting a serialized cache
+or foreign candidate. An opaque, process-local verified frontier can reuse computation already
+established in the same execution context.
 
 - *Own-store records on cold open.* Public ops are keyed by the op id verified at ingress, so
   reopen uses the key and a structural decode (`decodeTrusted*` in `@chronolog/protocol`: no
@@ -271,20 +276,23 @@ store read, one on receipt); private 16 MiB `put` fell from ~3–4.8 s to ~0.5 s
   plus a corruption check, no SHA-256 or canonical CBOR per record.
 - *Device open* batches its metadata reads into one `getMany` and runs the signer sign/verify
   self-test once per key per process instead of on every activation.
-- *Snapshot adoption.* A fresh replica adopts a snapshot bundle as its frontier without replaying
-  the history it summarizes. The seal (ML-DSA-65, domain `chronolog/snapshot-bundle/v6`) and the
-  header invariants are always checked, CAS nodes are re-hashed, and the body must match the
-  header. The bundle is *verified* when its embedded checkpoint evidence is verified and attests
-  exactly its header; otherwise it is *provisional* until replay settles it (CRDT contract §4,
-  "Snapshot trust"). Facts received afterwards are verified individually.
-- *Own local cache.* The local materialized cache is a v6 bundle sealed by this device; on reopen
-  its seal is not re-verified (the sealer must still be this device), the same shortcut as
-  own-store public ops.
+- *Snapshot candidates.* A fresh replica checks the seal (ML-DSA-65, domain
+  `chronolog/snapshot-bundle/v6`), header/body consistency and transferred CAS bytes, then stages
+  the candidate. These checks authenticate its source and bytes, not its execution. Every covered
+  original fact must be available and independently replayed before the candidate can supply
+  verified state. Embedded admission evidence selects eligible history; it cannot prove the
+  resulting computation. Explicit provisional UI presentation uses verified code and controls
+  while replay proceeds (CRDT contract §4, "Independently verified snapshots").
+- *Own local cache.* The local materialized cache is a v6 bundle sealed by this device. A local
+  provenance fast path may avoid repeating its seal check, but its computed state is still checked
+  by replaying retained originals on reopen. This differs from in-process reuse of an already
+  verified frontier; a serialized cache cannot recreate that process-local capability.
 
 **Materialized cache** (`materialized-cache` key, `encodeMaterializedCache` in
 `@chronolog/materializer`): binary header JSON (topics, execution-state roots and history digests)
-plus raw 32-byte frontier and suffix op ids and positional outcome tuples. Restore maps suffix
-ids to inputs in O(N) without re-sorting and never re-reads op updates. It is written right after
+plus raw 32-byte frontier and suffix op ids and positional outcome tuples. These structures retain
+ordering and outcomes efficiently; decoding them does not establish a verified execution. Cold
+restore checks the cache against independent replay of original facts. It is written right after
 the first materialization of a replica, debounced (1.5 s) afterwards, on close, on page hide
 (`visibilitychange`/`pagehide` where a document exists) and via `flushMaterializedCache()`; an
 unchanged cache is not rewritten after open.
@@ -297,12 +305,13 @@ count and `computeIncludedSetDigest`), its computation-result descriptor and the
 events: size includes reachable state (SQLite pages and persistent execution maps) plus 32 bytes per covered op (and per
 covered envelope). The same bytes serve the wire `snapshot` message, the host path
 (`exportMaterializedSnapshot()` / `importMaterializedSnapshot()` / `materializedSnapshot` open
-option), checkpoint bootstrap, and (with its suffix) the local cache. A snapshot-bootstrapped
-replica reports diagnostic outcome rows and events only for ops after its frontier; state-backed receipt lookups retain their committed basis. Its revisions say so with
-`eventsFrom` (the frontier length). When the history replays to the same state the digest stays
-the same and `eventsFrom` drops to 0: the session emits a change and `createLiveView` re-derives,
-since a readable revision is `(digest, eventsFrom)` (tendriller#166). Only verified state is
-exported: the exporter ships the state at its latest verified checkpoint, or nothing.
+option), checkpoint bootstrap, and (with its suffix) the local cache. A wire bundle does not supply
+historical diagnostic outcomes or events that it omits. A locally verified folded frontier may
+expose only suffix diagnostics, with `eventsFrom` recording that boundary; state-backed receipt
+lookups retain their committed basis. Replaying retained history can restore earlier diagnostics
+without changing the state digest, so views also track this metadata. Candidate presentation
+remains explicitly provisional. Exports use the live kernel's independently computed state,
+optionally with a replay derivation; a pending foreign candidate supplies no export authority.
 
 **HTTP sync, one new op = one request.** `connectHttpSync` pushes locally created facts that the
 host has not acknowledged in the first request (optimistic push), and the host replies with
@@ -316,8 +325,8 @@ range at prefix `''`. Otherwise it starts with the root summary.
 The host answers with every fact the client lacks (up to its reply limits, else `more`) and wants
 every fact it lacks, so a host superset settles in one request and a host subset in two (the
 second pushes what was wanted), with no range descent; larger sets keep the summary path
-(`http-sync-root-list.test.ts`). A fresh device reconciling its mailbox after a snapshot import
-(held plus covered envelope digests) is the case this serves.
+(`http-sync-root-list.test.ts`). A fresh device reconciling its retained mailbox envelopes during
+snapshot recovery is one case this serves; candidate coverage cannot substitute for held envelopes.
 
 **HTTP sync, bounded whole messages.** Requests count exact encoded CBOR bytes, including ids,
 ranges, fact and CAS pairs, and their container headers, against `maxRequestBytes` (8 MiB by
@@ -361,6 +370,11 @@ from a fresh replay recipe, and both must evaluate to the same committed output.
 
 ### Before / after (2026-11-28, SQL reducer, private log)
 
+These historical runs used the former snapshot/bootstrap implementation. Their first-state,
+reducer-call and cold-open figures do not qualify the current independently verified bootstrap
+path or permit skipping original-fact replay. The storage and lazy-loading mechanisms below
+remain useful distinctions, but the measured work must be reassessed under the current contract.
+
 The machine was shared with other agents (load average noted per run), so wall times are noisy;
 the deterministic counters are the comparison to trust.
 
@@ -381,10 +395,11 @@ Reopen counters per open (deterministic; identical for both stores):
 | 2000 before → after | 22,202 → 89 | 14.4 MB → 2.7 MB | 6,057 → 57 | 2,000 → 0 |
 | 5000 before → after | 49,202 → 90 | 20.3 MB → 6.6 MB | 15,057 → 58 | 5,000 → 0 |
 
-Fresh peer at N=5000: replay runs 5,003 reducer calls; snapshot bootstrap runs 0 and verifies one
-bundle signature before first state, then still verifies all 5,000 received ops by full sync. The
-bundle adds the reachable SQLite pages and execution-state maps to the history facts, so total bytes rise
-about 38%. Reopen without a cache is unchanged (full replay: ≈ 6 s at N=2000, 10–15 s at N=5000).
+In that historical N=5000 run, replay used 5,003 reducer calls; the former snapshot path used
+zero before first state and checked one bundle signature, then verified all 5,000 received ops
+by full sync. That first-state result is not current verified snapshot adoption. The bundle added
+the reachable SQLite pages and execution-state maps to the history facts, increasing total bytes
+about 38%. The recorded no-cache reopen remained full replay: ≈ 6 s at N=2000, 10–15 s at N=5000.
 Raw results: `bench/results/coldopen-before.json`, `bench/results/coldopen-after.json`.
 
 **Deferred cores (warm open).** Envelopes this device re-reads from its own store whose ops the

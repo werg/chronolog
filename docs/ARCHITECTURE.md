@@ -214,7 +214,7 @@ On `privateLog: true`, the control topics (`$reducers`, `$admission`, `$seals`, 
 
 ### Snapshots, views and signals
 
-- **Snapshots:** a replica can boot from a materialized snapshot. A candidate must reproduce the independently derived state before it can serve reads or confer permissions. See the [CRDT contract](CRDT_CONTRACT.md).
+- **Snapshots:** a replica can stage a materialized snapshot while independently replaying its original facts. The candidate must match that replay before supplying verified reads or permissions. Explicit provisional UI views may present application data using verified code and controls. See the [CRDT contract](CRDT_CONTRACT.md).
 - **Reactive views:** `createLiveView` (coherent snapshots with topic and SQL-table invalidation), `forwardSessionEvents` (explicit retractions on suffix rewind) and `createViewStore` (local drafts).
 - **Signals:** `@chronolog/signals` is a signed, bounded, ephemeral live lane governed by the `$admission` signal rules.
 
@@ -425,7 +425,7 @@ pnpm package:pack        # @chronolog/pack
 
 ## Documentation
 
-- [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots, the public/encrypted partition, reducers, SQLite-CAS, key groups, admission, seals, mounts, builders, signals and snapshot trust.
+- [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots, the public/encrypted partition, reducers, SQLite-CAS, key groups, admission, seals, mounts, builders, signals and snapshot verification.
 - [Sub-Linear Group Key Rotation](SUBLINEAR_GROUP_ROTATION.md): Key-Tagged TreeKEM over structural-sharing CAS DAGs.
 - [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md): CAS formats, fuel and WASM instrumentation, mirrors, `$mounts`, `$builders`, `@chronolog/pack` and the registry log.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): one derivation model, salted private inputs, independent computation verification, quorum-resolved challenges and sanctions.

@@ -43,11 +43,11 @@ Late earlier operations can revise SQL rows, topic states and emitted events, so
 
 ## 5. Snapshots & Checkpoint Bootstrap
 
-A replica can start from a materialized snapshot instead of replaying from genesis. A snapshot is trusted when it is local or verified by its embedded admission evidence; otherwise it is provisional (first paint only) until replay confirms it (`snapshotProvisional`, `settleProvisionalSnapshot()`).
+An ordinary session stages a materialized snapshot as a candidate while it obtains and independently replays the covered original signed facts. Neither the sealer's role nor embedded admission evidence proves the supplied state. Explicit provisional UI views may present application data using verified code and controls; verified reads, permissions and checkpoints continue to use original-fact replay. Serialized local caches are also checked against retained originals on reopen. `snapshotProvisional` reports pending verification; `auditSnapshot()` and `settleProvisionalSnapshot()` coordinate that independent replay.
 
 When `$admission.schedule` has a policy other than `open`:
 
 - authorized signers call `session.admission.createCheckpoint({ throughMs })`, which produces `AdmissionEvidence` committing to `includedSetDigest`, `stateRoot` (including execution state), `historyDigest` and the replay derivation, plus a `CheckpointBootstrapSnapshot`;
-- a new replica calls `session.admission.bootstrapFromCheckpoint(evidence, snapshot)`, which pins a non-rewinding `PinnedFrontier` and replays only operations after `closedThroughMs`, reaching the same `stateRoot` and `revision.digest` as a full replay.
+- a new replica calls `session.admission.bootstrapFromCheckpoint(evidence, snapshot)`, which requires matching derivation provenance, locally held original coverage and independent replay matching the claimed state. It can then pin the non-rewinding `PinnedFrontier` and continue from that verified computation; missing originals leave verification unavailable.
 
 Missing checkpoints never block local authoring; `session.admission.opStatus(opId)` reports `local`, `synced`, `finalized`, `excluded` or `equivocated`.
