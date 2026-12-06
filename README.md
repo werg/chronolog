@@ -72,7 +72,7 @@ Unless a section says otherwise, the behavior it describes is the default of a s
 
 ### 1. Signed facts and a pinned interpretation
 
-A log is an **unordered set** of standalone signed operations. A root log is identified by the hash of its genesis; a branch extends that identity with a chain of signed branch origins. Ordinary operations carry no causal parent links.
+A log is an **unordered set** of standalone signed operations. A root log is identified by the hash of its genesis; a fork extends that identity with a chain of signed fork origins. Ordinary operations carry no causal parent links.
 
 Peers merge their sets by union. Under the default chronological interpretation, replicas that share a genesis and admission inputs derive this total order:
 
@@ -119,9 +119,9 @@ Deterministic execution has a useful side effect: any computed output can be che
 - **Mounts:** a log can pin a signed snapshot of another log (a package registry, a catalog, a team directory) and query it from its reducers.
 - **Packages:** package registries are ordinary SQLite logs with full-text search. `@chronolog/pack` bundles TypeScript or JavaScript and npm/JSR dependencies deterministically with esbuild, lints for non-determinism and emits installable packages. See [packages and derivations](docs/PACKAGES_AND_DERIVATIONS.md).
 
-### 5. Forks, branches and reviewed imports
+### 5. Forks and reviewed imports
 
-A branch is a new log whose signed origin links it to an exact parent history and that history's replayed state. The branch author may replace application state, reducers, admission, keys and seals, and later parent operations run under the child's rules. Cherry-picks and merges are new operations signed in the destination that carry the original operation as verified provenance. They run under the destination's rules and never impersonate the original author. See [Branching and merging](docs/BRANCHING.md).
+A fork is a new log whose signed origin links it to an exact parent history and that history's replayed state. The fork author may replace application state, reducers, admission, keys and seals, and later parent operations run under the child's rules. Cherry-picks and merges are new operations signed in the destination that carry the original operation as verified provenance. They run under the destination's rules and never impersonate the original author. See [Forking and merging](docs/FORKS.md).
 
 ### 6. Verified cross-log sharing
 
@@ -267,7 +267,7 @@ pnpm package:session     # standalone @chronolog/peer-session tarball (zero nati
 - [Pinned interpretation and complete revisions](docs/INTERPRETATION.md): executable composition, named commands, identity, evidence and capability boundaries.
 - [Interpretation and state contract](docs/CRDT_CONTRACT.md): exact inputs, partitioned state roots, reducers, SQLite-CAS, key groups, admission, seals and snapshot verification.
 - [Derivations, claims, challenges and sanctions](docs/DERIVATIONS.md) and [packages and derivations](docs/PACKAGES_AND_DERIVATIONS.md).
-- [Branching and merging](docs/BRANCHING.md), [verified cross-log sharing](docs/SHARING.md) and [log templates](docs/TEMPLATES.md).
+- [Forking and merging](docs/FORKS.md), [verified cross-log sharing](docs/SHARING.md) and [log templates](docs/TEMPLATES.md).
 - [Performance](docs/PERFORMANCE.md), [verification architecture](docs/VERIFICATION.md) and the [documentation index](docs/README.md).
 
 [Tendriller](https://tendriller.dev), an application in development, is built on Chronolog. Chronolog's own code is available under the [MIT license](LICENSE).

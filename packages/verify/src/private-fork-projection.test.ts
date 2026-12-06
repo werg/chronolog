@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { branchBootstrapGroups, verifyBranchInitialState } from '@chronolog/materializer/branch-bootstrap'
+import { forkBootstrapGroups, verifyForkInitialState } from '@chronolog/materializer/fork-bootstrap'
 import { assertValidPrivateReducersConfig, assertValidReducersConfig, privateGroupTopic, controlFamilyTopic } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { createApplicationSession, createLogGenesis, openApplicationDevice } from '@chronolog/peer-session'
-import { openBranchInitialState } from '../../peer-session/src/branches.js'
+import { openForkInitialState } from '../../peer-session/src/forks.js'
 
 /**
  * Independent projection oracle: the generated selection alone determines which original
@@ -16,7 +16,7 @@ describe('private branch projection security island', () => {
   it('projects arbitrary default/subgroup selections without leaking omitted code or crossing key scopes', async () => {
     const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const creator = { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true, administrator: true }
-    const created = await createLogGenesis({ creator, privateLog: true, enableBranches: true })
+    const created = await createLogGenesis({ creator, privateLog: true, enableForks: true })
     const parent = await createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, created.epoch0Key!]]) })
     try {
       await parent.rotateEpoch()
@@ -40,7 +40,7 @@ describe('private branch projection security island', () => {
       const sourcePublic = assertValidReducersConfig(parent.topic('$reducers'))
       const configs = groups.map(group => assertValidPrivateReducersConfig(parent.topic(controlFamilyTopic('reducers', group)), sourcePublic.imports, group))
       const moduleHashes = modules.map((module, index) => parseCasRef(configs[Math.floor(index / 2)]!.imports[module]!))
-      const destination = await createLogGenesis({ creator, privateLog: true, enableBranches: true })
+      const destination = await createLogGenesis({ creator, privateLog: true, enableForks: true })
       await fc.assert(fc.asyncProperty(fc.subarray([0, 1, 2, 3]), fc.boolean(), fc.subarray(groups), async (selection, suppliedOrigin, readable) => {
         const branch = await parent.fork({ topics: selection.map(index => names[index]!),
           ...(suppliedOrigin ? { origin: destination.genesis, casNodes: destination.casNodes } : {}),
@@ -58,8 +58,8 @@ describe('private branch projection security island', () => {
         }
         const cas = new ContentAddressedStore({ store: new MemoryBytesStore(), scope: branch.logId })
         await cas.putManyVerified(branch.casNodes)
-        const all = await openBranchInitialState({ genesis: branch.genesis, cas, keys: (group, epoch) => epoch === 0 && branch.groupEpochKeys[group] !== undefined ? [branch.groupEpochKeys[group]] : [] })
-        const partial = await openBranchInitialState({ genesis: branch.genesis, cas, keys: (group, epoch) => epoch === 0 && readable.includes(group) && branch.groupEpochKeys[group] !== undefined ? [branch.groupEpochKeys[group]] : [] })
+        const all = await openForkInitialState({ genesis: branch.genesis, cas, keys: (group, epoch) => epoch === 0 && branch.groupEpochKeys[group] !== undefined ? [branch.groupEpochKeys[group]] : [] })
+        const partial = await openForkInitialState({ genesis: branch.genesis, cas, keys: (group, epoch) => epoch === 0 && readable.includes(group) && branch.groupEpochKeys[group] !== undefined ? [branch.groupEpochKeys[group]] : [] })
         for (let index = 0; index < names.length; index++) {
           const value = { value: index + 10, tag: `private-state-${index}` }, group = groups[Math.floor(index / 2)]!
           expect(all.topics[names[index]!]).toEqual(selected.has(index) ? value : undefined)
@@ -71,7 +71,7 @@ describe('private branch projection security island', () => {
           if (chosen.length === 0) {
             expect(all.topics[registry]).toBeUndefined()
             expect(all.topics[seals]).toBeUndefined()
-            expect(branchBootstrapGroups(branch.genesis)[group]).toBeUndefined()
+            expect(forkBootstrapGroups(branch.genesis)[group]).toBeUndefined()
           } else {
             const config = assertValidPrivateReducersConfig(all.topics[registry], pub.imports, group)
             expect(Object.keys(config.topics).sort()).toEqual(chosen)
@@ -82,8 +82,8 @@ describe('private branch projection security island', () => {
             }
             // A valid commitment for one partition cannot be reused as decrypted state for
             // another, and a changed plaintext must not survive the origin commitment.
-            expect(() => verifyBranchInitialState(branch.genesis, groupState, groups[1 - groupIndex])).toThrow('BRANCH_BOOTSTRAP_GROUP_MISMATCH')
-            expect(() => verifyBranchInitialState(branch.genesis, { ...groupState, topics: { ...groupState.topics, [chosen[0]!]: { value: -1 } } }, group)).toThrow('BRANCH_BOOTSTRAP_STATE_MISMATCH')
+            expect(() => verifyForkInitialState(branch.genesis, groupState, groups[1 - groupIndex])).toThrow('BRANCH_BOOTSTRAP_GROUP_MISMATCH')
+            expect(() => verifyForkInitialState(branch.genesis, { ...groupState, topics: { ...groupState.topics, [chosen[0]!]: { value: -1 } } }, group)).toThrow('BRANCH_BOOTSTRAP_STATE_MISMATCH')
           }
         }
       }), { seed: 20261203, numRuns: 20, examples: [

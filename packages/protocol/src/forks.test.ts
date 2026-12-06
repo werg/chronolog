@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hashDomainSync, type CborMapKey, type CborValue } from '@chronolog/canonical'
 import { generateSigningKeyPair, type SigningKeyPair } from './primitives.js'
 import {
-  branchLogId, decodeBranchOrigin, encodeBranchOrigin, MAX_BRANCH_DEPTH,
-  signBranchOrigin, verifyBranchOrigin, type BranchOrigin,
-} from './branches.js'
+  forkLogId, decodeForkOrigin, encodeForkOrigin, MAX_FORK_DEPTH,
+  signForkOrigin, verifyForkOrigin, type ForkOrigin,
+} from './forks.js'
 import {
   decodeLogGenesis, decodeOperationCore, effectiveGenesisHash, encodeLogGenesis, encodeOperationCore,
   genesisLineage, genesisLogId, operationIdDigest, signOperationCore, verifyImportedOperation,
@@ -24,7 +24,7 @@ const rootGenesis = (): LogGenesis => ({
 
 async function fork(parent: LogGenesis, keys: SigningKeyPair, value: number): Promise<LogGenesis> {
   const effective: LogGenesis = { ...rootGenesis(), initialTopics: { ...rootGenesis().initialTopics, counter: value } }
-  const origin = await signBranchOrigin({
+  const origin = await signForkOrigin({
     version: 1, parentLogId: genesisLogId(parent), author: keys.publicKeyBytes,
     authorTimestampMs: 100n, nonce: new Uint8Array(16).fill(value),
     sourceHistoryRef: 'cas:sha256-' + '11'.repeat(32),
@@ -32,10 +32,10 @@ async function fork(parent: LogGenesis, keys: SigningKeyPair, value: number): Pr
     genesisHash: effectiveGenesisHash(effective),
     sourceStateRoot: hash(21), sourceHistoryDigest: hash(22),
   }, keys.privateKey)
-  return { ...effective, branch: { rootLogId: genesisLineage(parent).rootLogId, origins: [...(parent.branch?.origins ?? []), origin] } }
+  return { ...effective, fork: { rootLogId: genesisLineage(parent).rootLogId, origins: [...(parent.fork?.origins ?? []), origin] } }
 }
 
-describe('signed Merkle branch origins', () => {
+describe('signed Merkle fork origins', () => {
   it('keeps root genesis as its canonical five-field content hash', () => {
     const root = rootGenesis()
     const bytes = encodeLogGenesis(root)
@@ -57,7 +57,7 @@ describe('signed Merkle branch origins', () => {
     expect(lineage.rootLogId).toEqual(genesisLogId(root))
     expect(lineage.parentLogId).toEqual(genesisLogId(first))
     expect(lineage.logIds).toEqual([genesisLogId(root), genesisLogId(first), genesisLogId(second)])
-    expect(genesisLogId(first)).toEqual(branchLogId(genesisLogId(root), first.branch!.origins[0]!))
+    expect(genesisLogId(first)).toEqual(forkLogId(genesisLogId(root), first.fork!.origins[0]!))
     expect(genesisLogId(first)).not.toEqual(genesisLogId(root))
     expect(genesisLogId(second)).not.toEqual(genesisLogId(first))
   })
@@ -67,9 +67,9 @@ describe('signed Merkle branch origins', () => {
     const child = await fork(rootGenesis(), keys, 10)
     const edited = { ...child, initialTopics: { ...child.initialTopics, $admission: { open: true }, counter: 999 } }
     expect(() => encodeLogGenesis(edited)).toThrow(/genesis commitment mismatch/)
-    const old = verifyBranchOrigin(child.branch!.origins[0]!).core
-    const signed = await signBranchOrigin({ ...old, genesisHash: effectiveGenesisHash(edited) }, keys.privateKey)
-    const rewritten = { ...edited, branch: { ...child.branch!, origins: [signed] } }
+    const old = verifyForkOrigin(child.fork!.origins[0]!).core
+    const signed = await signForkOrigin({ ...old, genesisHash: effectiveGenesisHash(edited) }, keys.privateKey)
+    const rewritten = { ...edited, fork: { ...child.fork!, origins: [signed] } }
     expect(decodeLogGenesis(encodeLogGenesis(rewritten))).toEqual(rewritten)
     expect(genesisLogId(rewritten)).not.toEqual(genesisLogId(child))
   })
@@ -78,35 +78,35 @@ describe('signed Merkle branch origins', () => {
     const keys = await generateSigningKeyPair()
     const first = await fork(rootGenesis(), keys, 10)
     const second = await fork(first, keys, 11)
-    const origin = first.branch!.origins[0]!
-    expect(() => verifyBranchOrigin({ ...origin, signature: new Uint8Array(3309) })).toThrow(/signature verification failed/)
-    expect(() => genesisLogId({ ...first, branch: { ...first.branch!, rootLogId: hash(9) } })).toThrow(/parent identity mismatch/)
-    expect(() => encodeLogGenesis({ ...second, branch: { ...second.branch!, origins: second.branch!.origins.slice(1) } })).toThrow(/parent identity mismatch/)
+    const origin = first.fork!.origins[0]!
+    expect(() => verifyForkOrigin({ ...origin, signature: new Uint8Array(3309) })).toThrow(/signature verification failed/)
+    expect(() => genesisLogId({ ...first, fork: { ...first.fork!, rootLogId: hash(9) } })).toThrow(/parent identity mismatch/)
+    expect(() => encodeLogGenesis({ ...second, fork: { ...second.fork!, origins: second.fork!.origins.slice(1) } })).toThrow(/parent identity mismatch/)
     const wrongKeys = await generateSigningKeyPair()
-    await expect(signBranchOrigin(verifyBranchOrigin(origin).core, wrongKeys.privateKey)).rejects.toThrow(/signature verification failed/)
+    await expect(signForkOrigin(verifyForkOrigin(origin).core, wrongKeys.privateKey)).rejects.toThrow(/signature verification failed/)
   })
 
-  it('validates branch origin bounds and canonical schema', async () => {
+  it('validates fork origin bounds and canonical schema', async () => {
     const keys = await generateSigningKeyPair()
     const child = await fork(rootGenesis(), keys, 10)
-    const signed = child.branch!.origins[0]!
-    const origin = verifyBranchOrigin(signed).core
-    expect(decodeBranchOrigin(encodeBranchOrigin(origin))).toEqual(origin)
-    expect(() => encodeBranchOrigin({ ...origin, authorTimestampMs: -1n })).toThrow(/timestamp/)
-    expect(() => encodeBranchOrigin({ ...origin, genesisHash: new Uint8Array(31) })).toThrow(/genesisHash/)
-    expect(() => genesisLogId({ ...child, branch: { ...child.branch!, origins: Array.from({ length: MAX_BRANCH_DEPTH + 1 }, () => signed) } })).toThrow(/1\.\.64 origins/)
-    const raw = new Map(assertCanonicalCbor(encodeBranchOrigin(origin), DEFAULT_DECODE_LIMITS) as ReadonlyMap<CborMapKey, CborValue>)
+    const signed = child.fork!.origins[0]!
+    const origin = verifyForkOrigin(signed).core
+    expect(decodeForkOrigin(encodeForkOrigin(origin))).toEqual(origin)
+    expect(() => encodeForkOrigin({ ...origin, authorTimestampMs: -1n })).toThrow(/timestamp/)
+    expect(() => encodeForkOrigin({ ...origin, genesisHash: new Uint8Array(31) })).toThrow(/genesisHash/)
+    expect(() => genesisLogId({ ...child, fork: { ...child.fork!, origins: Array.from({ length: MAX_FORK_DEPTH + 1 }, () => signed) } })).toThrow(/1\.\.64 origins/)
+    const raw = new Map(assertCanonicalCbor(encodeForkOrigin(origin), DEFAULT_DECODE_LIMITS) as ReadonlyMap<CborMapKey, CborValue>)
     raw.set(11n, true)
-    expect(() => decodeBranchOrigin(encodeCanonicalCbor(raw))).toThrow(/origin fields/)
-    const missingHistory = new Map(assertCanonicalCbor(encodeBranchOrigin(origin), DEFAULT_DECODE_LIMITS) as ReadonlyMap<CborMapKey, CborValue>)
+    expect(() => decodeForkOrigin(encodeCanonicalCbor(raw))).toThrow(/origin fields/)
+    const missingHistory = new Map(assertCanonicalCbor(encodeForkOrigin(origin), DEFAULT_DECODE_LIMITS) as ReadonlyMap<CborMapKey, CborValue>)
     missingHistory.delete(6n)
-    expect(() => decodeBranchOrigin(encodeCanonicalCbor(missingHistory))).toThrow(/source history reference/)
-    const missingDerivation = new Map(assertCanonicalCbor(encodeBranchOrigin(origin), DEFAULT_DECODE_LIMITS) as ReadonlyMap<CborMapKey, CborValue>)
+    expect(() => decodeForkOrigin(encodeCanonicalCbor(missingHistory))).toThrow(/source history reference/)
+    const missingDerivation = new Map(assertCanonicalCbor(encodeForkOrigin(origin), DEFAULT_DECODE_LIMITS) as ReadonlyMap<CborMapKey, CborValue>)
     missingDerivation.delete(7n)
-    expect(() => decodeBranchOrigin(encodeCanonicalCbor(missingDerivation))).toThrow(/source computation descriptor/)
-    const changed: BranchOrigin = { ...origin, sourceHistoryDigest: hash(23) }
-    const changedSigned = await signBranchOrigin(changed, keys.privateKey)
-    expect(branchLogId(origin.parentLogId, changedSigned)).not.toEqual(branchLogId(origin.parentLogId, signed))
+    expect(() => decodeForkOrigin(encodeCanonicalCbor(missingDerivation))).toThrow(/source computation descriptor/)
+    const changed: ForkOrigin = { ...origin, sourceHistoryDigest: hash(23) }
+    const changedSigned = await signForkOrigin(changed, keys.privateKey)
+    expect(forkLogId(origin.parentLogId, changedSigned)).not.toEqual(forkLogId(origin.parentLogId, signed))
   })
 
   it('commits explicit public execution state without putting private roots into genesis', () => {

@@ -15,7 +15,7 @@ export * from './kernel.js'
 export * from './materialized-cache.js'
 export * from './fuel-policy.js'
 
-export * from './branch-bootstrap.js'
+export * from './fork-bootstrap.js'
 export * from './reducer-imports.js'
 export * from './execution-state.js'
 export * from './prop-verify.js'

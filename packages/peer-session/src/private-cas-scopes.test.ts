@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { casRef, MemoryBytesStore, parseCasRef } from '@chronolog/records'
-import { inspectBranch } from './branches.js'
+import { inspectFork } from './forks.js'
 import { deferred } from './content-test-fixture.js'
 import { openApplicationDevice, type ApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
@@ -27,7 +27,7 @@ async function sharedBranch(aliasSource = false) {
   const data = new MemoryBytesStore(), metadata = new MemoryBytesStore()
   const owner = await device(data, metadata)
   const source = await createLogGenesis({
-    creator: { publicKey: owner.identity.publicKey, wrapKey: owner.wrapKey.publicKey }, privateLog: true, enableBranches: true,
+    creator: { publicKey: owner.identity.publicKey, wrapKey: owner.wrapKey.publicKey }, privateLog: true, enableForks: true,
     privateImports: { 'app/state': APP }, topics: {
       kept: { module: 'app/state', initialState: null }, omitted: { module: 'app/state', initialState: null },
     },
@@ -44,15 +44,15 @@ async function sharedBranch(aliasSource = false) {
   const destination = await createLogGenesis({
     creator: { publicKey: owner.identity.publicKey, wrapKey: owner.wrapKey.publicKey },
     members: [{ publicKey: peerDevice.identity.publicKey, wrapKey: peerDevice.wrapKey.publicKey, reader: true, writer: true }],
-    privateLog: true, enableBranches: true, privateImports: { 'app/state': APP },
+    privateLog: true, enableForks: true, privateImports: { 'app/state': APP },
     topics: { kept: { module: 'app/state' }, probe: { module: 'app/state', initialState: null } },
   })
   const branch = await parent.fork({ origin: destination.genesisBytes, topics: ['kept'], casNodes: destination.casNodes, authorTimestampMs: 20n })
   const child = await createApplicationSession({ device: await device(data, metadata), genesis: branch.genesisBytes,
     casNodes: branch.casNodes, groupEpochKeys: branch.groupEpochKeys, ...(aliasSource ? { applicationId: parent.applicationId } : {}) })
   sessions.push(child)
-  await child.initializeBranchKeys(branch.groupEpochKeys, { authorTimestampMs: 21n })
-  const provenance = inspectBranch(branch.genesisBytes).sourceCheckpoint!
+  await child.initializeForkKeys(branch.groupEpochKeys, { authorTimestampMs: 21n })
+  const provenance = inspectFork(branch.genesisBytes).sourceCheckpoint!
   const forbidden = [secret, parseCasRef(provenance.historyRef), parseCasRef(provenance.derivation.drvRef), parseCasRef(provenance.derivation.outputRef)]
   return { data, metadata, source, parent, child, branch, peerDevice, selected, secret, forbidden }
 }

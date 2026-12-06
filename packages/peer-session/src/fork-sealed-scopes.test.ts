@@ -6,7 +6,7 @@ import { createLogGenesis } from './genesis.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationSession } from './session.js'
 
-describe('sealed data across branch origins', () => {
+describe('sealed data across fork origins', () => {
   it('opens retained private attachments in a public destination only for their original reader', async () => {
     const owner = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const reader = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
@@ -25,15 +25,15 @@ describe('sealed data across branch origins', () => {
       const box = await source.groups.seal('default', { secret: 'original group' })
       await source.submit({ updates: [{ topic: 'refs', input: { attachment: { ...attachment }, box: { ...box } } }], awaitMaterialized: true })
       const origin = await createLogGenesis({ creator, privateLog: false, imports, topics })
-      const branch = await source.fork({ origin: origin.genesisBytes, casNodes: origin.casNodes })
+      const fork = await source.fork({ origin: origin.genesisBytes, casNodes: origin.casNodes })
       const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true,
         managedSigner: owner.identity, managedWrapKey: owner.wrapKey, })
-      child = await createApplicationSession({ device, genesis: branch.genesisBytes, casNodes: branch.casNodes })
+      child = await createApplicationSession({ device, genesis: fork.genesisBytes, casNodes: fork.casNodes })
       expect(child.genesis.privateLog).toBe(false)
       expect(child.hasEpochKey(0)).toBe(false)
       expect(await child.content.get(attachment)).toEqual(bytes)
       expect(await child.unseal(box)).toEqual({ secret: 'original group' })
-      stranger = await createApplicationSession({ device: reader, genesis: branch.genesisBytes, casNodes: branch.casNodes })
+      stranger = await createApplicationSession({ device: reader, genesis: fork.genesisBytes, casNodes: fork.casNodes })
       expect(stranger.topic('refs')).toMatchObject({ attachment: { id: attachment.id } })
       await expect(stranger.content.get(attachment)).rejects.toThrow('CONTENT_KEY_MISSING')
       await expect(stranger.unseal(box)).rejects.toThrow('GROUP_KEY_MISSING')
@@ -64,21 +64,21 @@ describe('sealed data across branch origins', () => {
       await (await source.command('db:exec', { sql: 'INSERT INTO docs VALUES (?, ?, ?, ?)',
         params: ['row', JSON.stringify(recipient), JSON.stringify(privateGroup), JSON.stringify(envelopeGroup)] })).materialized()
 
-      const branch = await source.fork({ mode: 'closed', label: 'sealed cells' })
+      const fork = await source.fork({ mode: 'closed', label: 'sealed cells' })
       // Separate store: this child can only reopen source epochs from the
-      // original recipient boxes retained by the signed branch origin.
+      // original recipient boxes retained by the signed fork origin.
       const childDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true,
         managedSigner: owner.identity, managedWrapKey: owner.wrapKey, })
-      child = await createApplicationSession({ device: childDevice, genesis: branch.genesisBytes, casNodes: branch.casNodes,
-        epochKeys: new Map([[0, branch.epoch0Key!]]) })
-      await child.initializeBranchKeys(branch.groupEpochKeys)
+      child = await createApplicationSession({ device: childDevice, genesis: fork.genesisBytes, casNodes: fork.casNodes,
+        epochKeys: new Map([[0, fork.epoch0Key!]]) })
+      await child.initializeForkKeys(fork.groupEpochKeys)
       const rows = ((await child.query('db', { query: "sql", arguments: { sql: 'SELECT recipient, private_group, envelope_group FROM docs' } })).value as { rows: JsonValue[][] }).rows
       expect(await child.groups.unsealRows(rows)).toEqual([[{ secret: 'recipient' }, { secret: 'private-group' }, { secret: 'envelope-group' }]])
-      expect(child.keysState().groups.default!.epochs['0']!.scopeLogId).toBe(branch.logId)
+      expect(child.keysState().groups.default!.epochs['0']!.scopeLogId).toBe(fork.logId)
       expect(child.keysState().groups.default!.epochs['0']!.keyCommitment).not.toBe(envelopeGroup.keyCommitment)
 
       await child.admitMember({ publicKey: newcomer.identity.publicKey, wrapKey: newcomer.wrapKey.publicKey, reader: true, writer: true })
-      guest = await createApplicationSession({ device: newcomer, genesis: branch.genesisBytes, casNodes: branch.casNodes })
+      guest = await createApplicationSession({ device: newcomer, genesis: fork.genesisBytes, casNodes: fork.casNodes })
       await guest.mergeFacts(await child.exportFacts())
       expect(guest.hasEpochKey(0)).toBe(true)
       expect(await guest.groups.unsealRows(rows)).toEqual([[null, null, null]])
@@ -92,12 +92,12 @@ describe('sealed data across branch origins', () => {
       expect(await guest.unseal(privateGroup)).toEqual({ secret: 'private-group' })
       await child.groups.rotate('vault', { registry: 'groups' })
       const fresh = await child.groups.seal('vault', { secret: 'child-epoch' }, { registry: 'groups' })
-      expect(fresh.logId).toBe(branch.logId)
+      expect(fresh.logId).toBe(fork.logId)
       expect(fresh.epoch).toBe(1)
       expect(await child.unseal(privateGroup)).toEqual({ secret: 'private-group' })
       expect(await child.unseal(fresh)).toEqual({ secret: 'child-epoch' })
-      await expect(child.unseal({ ...privateGroup, logId: branch.logId })).rejects.toThrow()
-      await expect(child.unseal({ ...recipient, logId: branch.logId })).rejects.toThrow()
+      await expect(child.unseal({ ...privateGroup, logId: fork.logId })).rejects.toThrow()
+      await expect(child.unseal({ ...recipient, logId: fork.logId })).rejects.toThrow()
     } finally {
       await guest?.close(); await child?.close(); await source.close()
     }

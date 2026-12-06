@@ -8,7 +8,7 @@ import {
   readExecutionPartitionSync,
 } from '@chronolog/materializer'
 import type { JsonValue } from '@chronolog/protocol'
-import { projectBranchExecutionState } from './branch-execution.js'
+import { projectForkExecutionState } from './fork-execution.js'
 
 const id = (n: number): string => n.toString(16).padStart(64, '0')
 const author = '07'.repeat(1952), logId = id(8)
@@ -45,19 +45,19 @@ describe('fork execution-state projection', () => {
   it('preserves atomic import protection when partitions are split, joined, then selectively forked', async () => {
     const { cas, source, sourceTopics } = await fixture()
     const groupedTopics = { ...sourceTopics, $reducers: reducers(['notes', 'secret'], { notes: id(21), secret: id(22) }) }
-    const split = await projectBranchExecutionState(cas, {
+    const split = await projectForkExecutionState(cas, {
       source, sourceTopics, sourcePrivate: true, destinationTopics: groupedTopics, destinationPrivate: true,
       topics: ['notes', 'secret'], guardTopics: ['notes', 'secret'], guards: 'project',
     })
     for (const ordered of [split, Object.fromEntries(Object.entries(split).reverse())]) {
-      const joined = await projectBranchExecutionState(cas, {
+      const joined = await projectForkExecutionState(cas, {
         source: ordered, sourceTopics: groupedTopics, sourcePrivate: true, destinationTopics: sourceTopics, destinationPrivate: true,
         topics: ['notes', 'secret'], guardTopics: ['notes', 'secret'], guards: 'project',
       })
       expect((await readAllExecutionOps(cas, joined.default!)).get(id(11))?.effect).toEqual({ kind: 'operation', topics: ['notes', 'secret'] })
       expect((await readAllExecutionHandles(cas, joined.default!)).get(executionHandle(logId, 'encrypted/default', author, 'op-1'))).toEqual({ opId: id(1), payload: id(101) })
       for (const topic of ['notes', 'secret'] as const) {
-        const selected = await projectBranchExecutionState(cas, {
+        const selected = await projectForkExecutionState(cas, {
           source: joined, sourceTopics, sourcePrivate: true,
           destinationTopics: { $reducers: reducers([topic]), [topic]: sourceTopics[topic] }, destinationPrivate: true,
           topics: [topic], guardTopics: [topic], guards: 'project',
@@ -73,11 +73,11 @@ describe('fork execution-state projection', () => {
     const first = await commitExecutionPartition(cas, {}, id(21), { handles: { [handle]: { effect: { kind: 'history', topics: ['notes'] } } } })
     const source = await commitExecutionPartition(cas, first, id(22), { handles: { [handle]: { effect: { kind: 'operation', topics: ['secret'] } } } })
     const groupedTopics = { ...sourceTopics, $reducers: reducers(['notes', 'secret'], { notes: id(21), secret: id(22) }) }
-    const joined = await projectBranchExecutionState(cas, {
+    const joined = await projectForkExecutionState(cas, {
       source, sourceTopics: groupedTopics, sourcePrivate: true, destinationTopics: sourceTopics, destinationPrivate: true,
       topics: ['notes', 'secret'], guardTopics: [], guards: 'reset',
     })
-    const selected = await projectBranchExecutionState(cas, {
+    const selected = await projectForkExecutionState(cas, {
       source: joined, sourceTopics, sourcePrivate: true, destinationTopics: sourceTopics, destinationPrivate: true,
       topics: ['notes'], guardTopics: [], guards: 'reset',
     })
@@ -86,7 +86,7 @@ describe('fork execution-state projection', () => {
 
   it('retains guards for complete copied effects and excludes omitted and partially copied receipts', async () => {
     const { cas, source, sourceTopics } = await fixture()
-    const projected = await projectBranchExecutionState(cas, {
+    const projected = await projectForkExecutionState(cas, {
       source, sourceTopics, sourcePrivate: true,
       destinationTopics: { $reducers: reducers(['notes']), notes: sourceTopics.notes }, destinationPrivate: true,
       topics: ['notes'], guardTopics: ['notes'], guards: 'project',
@@ -111,7 +111,7 @@ describe('fork execution-state projection', () => {
 
   it('shares complete application maps zero-copy and resets epoch budgets at an ordinary new origin', async () => {
     const { cas, source, sourceTopics } = await fixture()
-    const projected = await projectBranchExecutionState(cas, {
+    const projected = await projectForkExecutionState(cas, {
       source, sourceTopics, sourcePrivate: true, destinationTopics: sourceTopics, destinationPrivate: true,
       topics: ['notes', 'secret'], guardTopics: ['notes', 'secret'], guards: 'project',
     })
@@ -125,7 +125,7 @@ describe('fork execution-state projection', () => {
 
   it('resets guard context explicitly while retaining base coverage and duplicate-import protection', async () => {
     const { cas, source, sourceTopics } = await fixture()
-    const projected = await projectBranchExecutionState(cas, {
+    const projected = await projectForkExecutionState(cas, {
       source, sourceTopics, sourcePrivate: true, destinationTopics: sourceTopics, destinationPrivate: true,
       topics: ['notes'], guardTopics: [], guards: 'reset',
     })

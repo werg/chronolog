@@ -15,7 +15,7 @@ coverage, authentication/computation linking and supported claims.
 
 The bounded expression language supports filters, comparisons, arithmetic, boolean
 composition, string predicates and final predicates over aggregate results.
-Arbitrary QuickJS, SQLite, branch ancestry and encrypted source operations are
+Arbitrary QuickJS, SQLite, fork ancestry and encrypted source operations are
 outside these profiles. Snapshot commitments cannot bootstrap a native kernel
 without separately verified execution/authority history.
 

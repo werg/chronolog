@@ -3,7 +3,7 @@ import fc from 'fast-check'
 import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, utf8 } from '@chronolog/canonical'
 import {
   canonicalInterpretationBytes, cborToJson, decodeSignedOperation, DEFAULT_RUNTIME_MANIFEST,
-  effectiveGenesisHash, encodeLogGenesis, encodeSignedOperation, generateSigningKeyPair, genesisLogId, signBranchOrigin, signOperationCore,
+  effectiveGenesisHash, encodeLogGenesis, encodeSignedOperation, generateSigningKeyPair, genesisLogId, signForkOrigin, signOperationCore,
   isVerifiedRevision, verifySignedOperation, type JsonValue, type LogGenesis, type OperationCore,
   type SignedOperation, type TopicRevision,
 } from '@chronolog/protocol'
@@ -12,7 +12,7 @@ import { createSqliteCasDriver } from '../../sqlite-cas/src/driver.js'
 import { TopicKernel } from '@chronolog/materializer'
 import { PreparedInterpretation, prepareInterpretationProposal, preparePublishedInterpretationProposal, restorePreparedInterpretation, type PrepareInterpretationResult } from '../../materializer/src/interpretation-host.js'
 import { decodeMaterializedCache, encodeMaterializedCache } from '../../materializer/src/materialized-cache.js'
-import { branchStateHash } from '../../materializer/src/branch-bootstrap.js'
+import { forkStateHash } from '../../materializer/src/fork-bootstrap.js'
 import { putReplayHistory } from '../../materializer/src/history.js'
 import { createLogGenesis } from '../../peer-session/src/genesis.js'
 import { createAuthorityObservation } from '../../materializer/src/observation-authority-verifier.js'
@@ -235,21 +235,21 @@ describe('authenticated interpretation preparation and continuation', () => {
     const sourceDerivation = { drvRef: `cas:sha256-${derivation}`, outputRef: `cas:sha256-${output}`, runtime: 'chronolog/replay/v1' }
     const seed = { values: [41, { resource: `cas:sha256-${resource}` }] }
     const base: LogGenesis = { ...f.genesis, salt: new Uint8Array(16).fill(54), initialTopics: { ...f.genesis.initialTopics,
-      $branches: { bootstrap: { default: { ref: `cas:sha256-${bootstrap}`, stateHash: branchStateHash(seed), keyCommitment: ref(55) } },
+      $forks: { bootstrap: { default: { ref: `cas:sha256-${bootstrap}`, stateHash: forkStateHash(seed), keyCommitment: ref(55) } },
         origin: { mode: 'open', sourceCheckpoint: { derivation: sourceDerivation, historyRef } } },
     } }
-    const origin = await signBranchOrigin({ version: 1, parentLogId: genesisLogId(f.genesis), author: signer.publicKeyBytes,
+    const origin = await signForkOrigin({ version: 1, parentLogId: genesisLogId(f.genesis), author: signer.publicKeyBytes,
       authorTimestampMs: 1n, nonce: new Uint8Array(16).fill(2), genesisHash: effectiveGenesisHash(base),
       sourceHistoryRef: historyRef, sourceDerivation,
     }, signer.privateKey)
-    const genesis: LogGenesis = { ...base, branch: { rootLogId: genesisLogId(f.genesis), origins: [origin] } }
+    const genesis: LogGenesis = { ...base, fork: { rootLogId: genesisLogId(f.genesis), origins: [origin] } }
     const logId = bytesToHex(genesisLogId(genesis)), cas = new ContentAddressedStore({ store: f.store, scope: logId })
-    const branchInitialState = { topics: seed, executionState: {} }
+    const forkInitialState = { topics: seed, executionState: {} }
     const sign = (index: number) => signOperationCore({ version: 1, logId: genesisLogId(genesis), author: signer.publicKeyBytes,
       operationId: `branch-${index}`, authorTimestampMs: BigInt(index), nonce: new Uint8Array(16).fill(index),
       visibility: 'encrypted', encryptionContext: { group: 'default', epoch: 0 }, updates: [{ topic: 'values', input: { value: index } }],
     }, signer.privateKey)
-    const first = await sign(1), candidate = prepared(await PreparedInterpretation.prepare({ kernel: { genesis, cas, branchInitialState }, facts: [first] }))
+    const first = await sign(1), candidate = prepared(await PreparedInterpretation.prepare({ kernel: { genesis, cas, forkInitialState }, facts: [first] }))
     try {
       const head = await retain(candidate, cas), expected = candidate.revision
       candidate.dispose()
@@ -259,12 +259,12 @@ describe('authenticated interpretation preparation and continuation', () => {
       try {
         expect(await restored.query('values')).toEqual({ state: [...seed.values, 1], views: {} })
         const next = await sign(2), continued = prepared(await restored.extend({ facts: [next] }))
-        const replay = prepared(await PreparedInterpretation.prepare({ kernel: { genesis, cas: coldCas, branchInitialState }, facts: [first, next] }))
+        const replay = prepared(await PreparedInterpretation.prepare({ kernel: { genesis, cas: coldCas, forkInitialState }, facts: [first, next] }))
         try { expect(continued.revision).toEqual(replay.revision) }
         finally { continued.dispose(); replay.dispose() }
       } finally { restored.dispose() }
       const forged = await PreparedInterpretation.prepare({ kernel: { genesis, cas: coldCas,
-        branchInitialState: { topics: { values: [999] }, executionState: {} } }, facts: [first] })
+        forkInitialState: { topics: { values: [999] }, executionState: {} } }, facts: [first] })
       expect(forged.kind).toBe('invalid')
     } finally { candidate.dispose() }
   })

@@ -86,7 +86,7 @@ describe('Layer 3 — standard component programs use the canonical named ABI', 
     const programs = [
       ['chronolog/crdt', 'lwwMap'], ['chronolog/crdt', 'orSet'], ['chronolog/crdt', 'pnCounter'], ['chronolog/crdt', 'orderedList'],
       ['chronolog/text', 'collaborativeText'], ['chronolog/ledger', 'doubleEntryLedger'], ['chronolog/workflow', 'stateMachine'],
-      ['chronolog/fs', 'virtualFs'], ['chronolog/branches', 'registeredBranches'], ['chronolog/registry', 'packageRegistry'], ['chronolog/sql', 'sqlDatabase'],
+      ['chronolog/fs', 'virtualFs'], ['chronolog/forks', 'registeredForks'], ['chronolog/registry', 'packageRegistry'], ['chronolog/sql', 'sqlDatabase'],
     ] as const
     try {
       for (const [module, name] of programs) {

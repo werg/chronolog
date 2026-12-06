@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
   effectiveGenesisHash, generateSigningKeyPair, genesisLineage, genesisLogId, operationIdDigest,
-  signBranchOrigin, signOperationCore, type SigningKeyPair, type JsonValue, type LogGenesis,
+  signForkOrigin, signOperationCore, type SigningKeyPair, type JsonValue, type LogGenesis,
   type OperationCore, type SignedOperation, type TopicUpdate,
 } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -69,7 +69,7 @@ async function fixture(options: { readonly logTargets?: JsonValue; readonly seal
         imports: { ...std, '@test/counter': `cas:sha256-${counter}` },
         topics: {
           $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
-          $branches: { module: 'chronolog/branches', export: 'registeredBranches' },
+          $forks: { module: 'chronolog/forks', export: 'registeredForks' },
           $seals: { module: 'chronolog/seals', export: 'monotonicSeals' },
           counter: { module: '@test/counter' },
           $mounts: { module: '@test/counter' },
@@ -77,9 +77,9 @@ async function fixture(options: { readonly logTargets?: JsonValue; readonly seal
       },
       $admission: {
         members: { [bytesToHex(owner.publicKeyBytes)]: member(owner, true), [bytesToHex(writer.publicKeyBytes)]: member(writer, false) },
-        logTargets: options.logTargets ?? { sources: [], registryTopic: '$branches' },
+        logTargets: options.logTargets ?? { sources: [], registryTopic: '$forks' },
       },
-      $branches: { branches: {} },
+      $forks: { forks: {} },
       $seals: { reducers: {}, paths: options.sealed ? { counter: { count: 'frozen' } } : {} },
       counter: { count: 0, conflicts: 0 },
       $mounts: { count: 0, conflicts: 0 },
@@ -88,7 +88,7 @@ async function fixture(options: { readonly logTargets?: JsonValue; readonly seal
   const kernel = open({ genesis, cas })
   const manage = (id: string, time: bigint, payload: JsonValue) => {
     const { action, ...args } = payload as Readonly<Record<string, JsonValue>>
-    return input(operation(kernel.logId, owner.publicKeyBytes, id, time, [{ topic: '$branches', input: { command: action!, arguments: args } }]))
+    return input(operation(kernel.logId, owner.publicKeyBytes, id, time, [{ topic: '$forks', input: { command: action!, arguments: args } }]))
   }
   const register = (time = 10n) => manage('register', time, { action: 'register', logId: SOURCE_HEX, parentLogId: kernel.logIdHex, originHash: bytesToHex(hash(72)), label: 'Experiment' })
   async function pick(source: SignedOperation, id: string, time: bigint, sourceCore: OperationCore): Promise<KernelOperationInput> {
@@ -102,28 +102,28 @@ function codes(kernel: TopicKernel): readonly (readonly [string, string | null])
   return kernel.outcomes.map(o => [o.operationId, o.rejectionCode] as const)
 }
 
-async function branch(parent: LogGenesis, base: LogGenesis, signer: SigningKeyPair): Promise<LogGenesis> {
-  const origin = await signBranchOrigin({
+async function fork(parent: LogGenesis, base: LogGenesis, signer: SigningKeyPair): Promise<LogGenesis> {
+  const origin = await signForkOrigin({
     version: 1, parentLogId: genesisLogId(parent), author: signer.publicKeyBytes,
     authorTimestampMs: 100n, nonce: new Uint8Array(16).fill(7),
     sourceHistoryRef: 'cas:sha256-' + '11'.repeat(32),
     sourceDerivation: { drvRef: 'cas:sha256-' + '12'.repeat(32), outputRef: 'cas:sha256-' + '13'.repeat(32), runtime: 'chronolog/replay/v1' },
     genesisHash: effectiveGenesisHash(base),
   }, signer.privateKey)
-  return { ...base, branch: { rootLogId: genesisLineage(parent).rootLogId, origins: [...(parent.branch?.origins ?? []), origin] } }
+  return { ...base, fork: { rootLogId: genesisLineage(parent).rootLogId, origins: [...(parent.fork?.origins ?? []), origin] } }
 }
 
-describe('branch-aware kernel admission and replay', () => {
+describe('fork-aware kernel admission and replay', () => {
   it('keeps closed forks isolated, continues opted-in parent operations, and excludes already-copied history', async () => {
     const h = await fixture()
     const copied = increment(h.kernel.logId, h.writer.publicKeyBytes, 'copied', 50n, 5)
     const later = increment(h.kernel.logId, h.writer.publicKeyBytes, 'later', 200n, 7)
     const executionState = await commitExecutionPartition(h.cas, {}, 'public', { ops: { [bytesToHex(copied.opId)]: {} } })
     const base = { ...h.genesis, executionState, initialTopics: { ...h.genesis.initialTopics, counter: { count: 10, conflicts: 0 } } }
-    const closed = open({ genesis: await branch(h.genesis, base, h.owner), cas: h.cas })
+    const closed = open({ genesis: await fork(h.genesis, base, h.owner), cas: h.cas })
     const admission = h.genesis.initialTopics.$admission as Record<string, JsonValue>
     const continuingBase = { ...base, initialTopics: { ...base.initialTopics, $admission: { ...admission, logTargets: { sources: [{ logId: h.kernel.logIdHex, topics: ['counter'] }] } } } }
-    const continuing = open({ genesis: await branch(h.genesis, continuingBase, h.owner), cas: h.cas })
+    const continuing = open({ genesis: await fork(h.genesis, continuingBase, h.owner), cas: h.cas })
     await closed.materialize([later, copied])
     await continuing.materialize([copied, later])
     expect(closed.topic('counter')).toEqual({ count: 10, conflicts: 0 })
@@ -160,7 +160,7 @@ describe('branch-aware kernel admission and replay', () => {
       $reducers: { ...reducers, imports: { ...imports, '@test/counter': `cas:sha256-${filter}` } },
       $admission: { ...policy, logTargets: { sources: [{ logId: h.kernel.logIdHex, topics: ['counter'] }] } },
     } }
-    const child = open({ genesis: await branch(h.genesis, base, h.owner), cas: h.cas })
+    const child = open({ genesis: await fork(h.genesis, base, h.owner), cas: h.cas })
     const early = increment(h.kernel.logId, h.writer.publicKeyBytes, 'early', 1n, 2)
     const filtered = increment(h.kernel.logId, h.writer.publicKeyBytes, 'filtered', 2n, 4)
     await child.materialize([filtered, early])
@@ -178,7 +178,7 @@ describe('branch-aware kernel admission and replay', () => {
     const pick = await h.pick(signed, 'pick', 30n, sourceCore)
     const duplicate = await h.pick(signed, 'pick-again', 40n, sourceCore)
     await h.kernel.materialize([duplicate, pick, select, h.register(), original])
-    expect(codes(h.kernel)).toEqual([['source-change', 'log_target_denied'], ['register', null], ['select', null], ['pick', null], ['pick-again', 'branch:already_imported']])
+    expect(codes(h.kernel)).toEqual([['source-change', 'log_target_denied'], ['register', null], ['select', null], ['pick', null], ['pick-again', 'fork:already_imported']])
     expect(h.kernel.topic('counter')).toEqual({ count: 7, conflicts: 0 })
     const event = h.kernel.outcomes.find(o => o.operationId === 'pick')!.events[0]!
     expect(event.payload).toMatchObject({
@@ -216,7 +216,7 @@ describe('branch-aware kernel admission and replay', () => {
     expect(codes(permuted)).toEqual(codes(h.kernel))
     expect(h.kernel.topic('counter')).toEqual({ count: 13, conflicts: 0 })
     expect(codes(h.kernel)).toContainEqual(['after-close', 'log_target_denied'])
-    expect(codes(h.kernel)).toContainEqual(['stale-select', 'branch_closed'])
+    expect(codes(h.kernel)).toContainEqual(['stale-select', 'fork_closed'])
     expect(codes(h.kernel)).toContainEqual(['stale-import', 'log_target_denied'])
   })
 
@@ -242,11 +242,11 @@ describe('branch-aware kernel admission and replay', () => {
     expect(restored.snapshot().stateRoot).toBe(cold.snapshot().stateRoot)
     expect(restored.historyDigest).toBe(cold.historyDigest)
     expect(codes(restored)).toContainEqual(['same-id', 'operation_conflict'])
-    expect(codes(restored)).toContainEqual(['import-already-direct', 'branch:already_imported'])
+    expect(codes(restored)).toContainEqual(['import-already-direct', 'fork:already_imported'])
     expect(restored.topic('counter')).toEqual({ count: 7, conflicts: 0 })
   })
 
-  it('enforces destination seals on imports while allowing a branch origin to rewrite its own seals', async () => {
+  it('enforces destination seals on imports while allowing a fork origin to rewrite its own seals', async () => {
     const h = await fixture({ sealed: true, logTargets: { sources: [{ logId: SOURCE_HEX }] } })
     const sourceCore = increment(SOURCE, h.writer.publicKeyBytes, 'source', 1n, 9).core
     const signed = await signOperationCore(sourceCore, h.writer.privateKey)
@@ -254,7 +254,7 @@ describe('branch-aware kernel admission and replay', () => {
     await h.kernel.materialize([pick])
     expect(codes(h.kernel)).toEqual([['sealed-pick', 'seal:path_frozen']])
     const base = { ...h.genesis, initialTopics: { ...h.genesis.initialTopics, $seals: { reducers: {}, paths: {} }, counter: { count: 50, conflicts: 0 } } }
-    const child = open({ genesis: await branch(h.genesis, base, h.owner), cas: h.cas })
+    const child = open({ genesis: await fork(h.genesis, base, h.owner), cas: h.cas })
     await child.materialize([increment(child.logId, h.writer.publicKeyBytes, 'child-edit', 20n, 2)])
     expect(child.topic('counter')).toEqual({ count: 52, conflicts: 0 })
     expect(h.kernel.topic('counter')).toEqual({ count: 0, conflicts: 0 })

@@ -30,7 +30,7 @@ export function branchDataRoots(topics: Readonly<Record<string, JsonValue>>, ext
     }
   }
   for (const [topic, value] of Object.entries(topics)) {
-    if (topic === '$branches' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    if (topic === '$forks' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
       for (const [key, child] of Object.entries(value)) if (!['origin', 'bootstrap'].includes(key)) visit(child)
     } else if (topic === '$reducers' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
       // Permission to run a module later does not require publishing its bytes now.
@@ -42,7 +42,7 @@ export function branchDataRoots(topics: Readonly<Record<string, JsonValue>>, ext
 }
 
 /** Transfer only reachable state/code. An unavailable optional resource remains an exact hash hole. */
-export async function branchDataNodes(cas: ContentAddressedStore, topics: Readonly<Record<string, JsonValue>>, extraRoots: Iterable<string> = []): Promise<readonly SessionCasNode[]> {
+export async function forkDataNodes(cas: ContentAddressedStore, topics: Readonly<Record<string, JsonValue>>, extraRoots: Iterable<string> = []): Promise<readonly SessionCasNode[]> {
   const out: SessionCasNode[] = []
   for (const hash of await cas.reachable(branchDataRoots(topics, extraRoots))) {
     const publicBytes = await cas.getRaw(hash, 'public')

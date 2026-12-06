@@ -4,14 +4,14 @@ import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, utf8 } from '@c
 import { encodeRecord } from '@chronolog/authority'
 import {
   assertValidReducersConfig, DEFAULT_RUNTIME_MANIFEST, effectiveGenesisHash, generateSigningKeyPair, genesisLogId,
-  operationIdDigest, signBranchOrigin, signOperationCore,
+  operationIdDigest, signForkOrigin, signOperationCore,
   type ComputationResult, type LogGenesis, type OperationCore, type SignedOperation,
 } from '@chronolog/protocol'
 import {
   casRef, ContentAddressedStore, decodeDerivationNode, derivationInput, MemoryBytesStore,
   parseCasRef, putDerivationNode,
 } from '@chronolog/records'
-import { branchStateHash } from './branch-bootstrap.js'
+import { forkStateHash } from './fork-bootstrap.js'
 import { evaluateDerivation } from './derivation.js'
 import { readReplayHistoryIndex } from './history.js'
 import type { KernelOperationInput } from './kernel.js'
@@ -238,17 +238,17 @@ describe('composed replay checkpoints', () => {
     const source = await f.compile([])
     const bootstrap = await f.cas.put(utf8('opaque encrypted origin'), [], 'public')
     const { counter: _counter, ...publicTopics } = f.genesis.initialTopics
-    const origin: LogGenesis = { ...f.genesis, salt: new Uint8Array(16).fill(44), initialTopics: { ...publicTopics, $branches: {
-      bootstrap: { default: { ref: casRef(bootstrap), stateHash: branchStateHash({ counter: 7 }), keyCommitment: 'ab'.repeat(32) } },
+    const origin: LogGenesis = { ...f.genesis, salt: new Uint8Array(16).fill(44), initialTopics: { ...publicTopics, $forks: {
+      bootstrap: { default: { ref: casRef(bootstrap), stateHash: forkStateHash({ counter: 7 }), keyCommitment: 'ab'.repeat(32) } },
     } } }
-    const signedOrigin = await signBranchOrigin({
+    const signedOrigin = await signForkOrigin({
       version: 1, parentLogId: genesisLogId(f.genesis), genesisHash: effectiveGenesisHash(origin), author: f.key.publicKeyBytes,
       authorTimestampMs: 0n, nonce: new Uint8Array(16).fill(1), sourceHistoryRef: source.historyRef, sourceDerivation: source.derivation,
     }, f.key.privateKey)
-    const genesis: LogGenesis = { ...origin, branch: { rootLogId: genesisLogId(f.genesis), origins: [signedOrigin] } }
+    const genesis: LogGenesis = { ...origin, fork: { rootLogId: genesisLogId(f.genesis), origins: [signedOrigin] } }
     const a = await f.op(1, 1, 'counter', genesis), b = await f.op(2, 2, 'counter', genesis)
     const first = await createReplayCheckpoint({ genesis, cas: f.cas, inputs: [a], signedOperation: f.signedOperation,
-      branchInitialState: { topics: { counter: 7 }, executionState: {} } })
+      forkInitialState: { topics: { counter: 7 }, executionState: {} } })
     const drv = decodeDerivationNode((await f.cas.get(parseCasRef(first.derivation.drvRef)))!.bytes)
     await f.cas.deleteNodes([parseCasRef(derivationInput(drv, 'origin')!)], 'private')
     await expect(createReplayCheckpoint({ genesis, cas: f.cas, inputs: [b], signedOperation: f.signedOperation, base: base(first) }))

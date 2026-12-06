@@ -84,7 +84,7 @@ Computation verification is mandatory. `new ClaimVerifier({ recompute })` always
 
 Foreign snapshots are staged until original signed facts can be replayed. A sealer's role, a signature quorum, local serialization, or history-admission evidence cannot authorize the supplied state. Missing history leaves verification pending; admitted local operations continue to derive independently. A mismatched bundle is rejected and recorded in `session.snapshotRejections`.
 
-`evaluateDerivation()` and `runReplayDerivation()` independently replay every ancestor from the root genesis. State-only bases and caller trust declarations are not supported. Branch origin signatures do not establish the source computation; this replay profile rejects branch ancestry until an independent source-provenance verifier is available. The protocol identity pins this ancestry requirement.
+`evaluateDerivation()` and `runReplayDerivation()` independently replay every ancestor from the root genesis. State-only bases and caller trust declarations are not supported. Fork origin signatures do not establish the source computation; this replay profile rejects fork ancestry until an independent source-provenance verifier is available. The protocol identity pins this ancestry requirement.
 
 A compiler accepts `base: { computation }`, recursively verifies it, then derives the suffix. Late earlier facts, changed inclusion decisions and unusable local frontier receipts trigger full replay when originals are available. An arbitrary persisted memo cannot bypass this check. Only results independently computed in the same process and execution context qualify for memo reuse. Recursive ancestry is bounded to 64 levels; exceeding it requires complete replay, not an asserted checkpoint boundary.
 
@@ -152,7 +152,7 @@ A quorum is a fallback. A replay claim can also be proven wrong by anyone, witho
   - An `omitted` op id proves that a chunk skipped an op inside its range.
   - Verdicts: `step-invalid` (the claim is false), `step-valid` (the proof refutes nothing), or `proof-invalid` (the proof does not match the claim).
 - **Cost:** the verifier reads two leaves, the pre-state, the chunk's signed ops and one history bucket per op. It reads no other step's ops or states. It is a pure function of content-addressed inputs, so every peer reaches the same verdict.
-- Supported for replay derivations with an open admission context (no evidence, no pinned frontier, no branch origin). Other derivations fall back to the quorum.
+- Supported for replay derivations with an open admission context (no evidence, no pinned frontier, no fork origin). Other derivations fall back to the quorum.
 - **On-log:** `$builders` `{ action: 'prove', claim, verify: { kind: 'replay-step', proof, derivation } }`. The kernel's verifier binding runs `verifyReplayStep` before the reducer and passes its verdict as `verified`. Any `verified` an author supplies is discarded, so reducers can rely on it. The verdict is a pure function of content-addressed inputs, so every replica agrees, and it is memoized. A missing input suspends the op like any CAS dependency.
   - `step-invalid`: the claim is refuted and its signer sanctioned.
   - `step-valid`: the claim is upheld and the prover sanctioned (a false challenge).

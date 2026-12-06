@@ -2,10 +2,10 @@ import { expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import {
   effectiveGenesisHash, generateSigningKeyPair, genesisLogId,
-  operationIdDigest, signBranchOrigin, type LogGenesis, type OperationCore,
+  operationIdDigest, signForkOrigin, type LogGenesis, type OperationCore,
 } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { branchStateHash } from './branch-bootstrap.js'
+import { forkStateHash } from './fork-bootstrap.js'
 import { putReplayHistory } from './history.js'
 import { TopicKernel } from './kernel.js'
 import { QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
@@ -24,28 +24,28 @@ it('pins immutable private origin data and source history after registry edits a
     version: 1, privateLog: true, salt: new Uint8Array(16).fill(1),
     limits: { maxMemoryBytes: 16 * 1024 * 1024, maxTopicStateBytes: 65_536, maxUpdatesPerOp: 8, maxFuel: 200_000 },
     initialTopics: {
-      $reducers: { runtime: { js: QUICKJS_RUNTIME_ID, builtins: {} }, imports: {}, topics: { $branches: { module: casRef(reducer) }, notes: { module: casRef(reducer) } } },
-      $branches: {},
+      $reducers: { runtime: { js: QUICKJS_RUNTIME_ID, builtins: {} }, imports: {}, topics: { $forks: { module: casRef(reducer) }, notes: { module: casRef(reducer) } } },
+      $forks: {},
     },
   }
   const branchBase: LogGenesis = {
     ...root, salt: new Uint8Array(16).fill(2),
     initialTopics: {
       ...root.initialTopics,
-      $branches: {
-        bootstrap: { default: { ref: casRef(encryptedBootstrap), stateHash: branchStateHash(privateState), keyCommitment: 'ab'.repeat(32) } },
+      $forks: {
+        bootstrap: { default: { ref: casRef(encryptedBootstrap), stateHash: forkStateHash(privateState), keyCommitment: 'ab'.repeat(32) } },
         origin: { mode: 'open', sourceCheckpoint: { derivation: { drvRef: casRef(derivation), outputRef: casRef(output), runtime: 'chronolog/replay/v1' }, historyRef } },
       },
     },
   }
-  const origin = await signBranchOrigin({
+  const origin = await signForkOrigin({
     version: 1, parentLogId: genesisLogId(root), author: keys.publicKeyBytes,
     authorTimestampMs: 100n, nonce: new Uint8Array(16).fill(3), genesisHash: effectiveGenesisHash(branchBase),
     sourceHistoryRef: historyRef,
     sourceDerivation: { drvRef: casRef(derivation), outputRef: casRef(output), runtime: 'chronolog/replay/v1' },
   }, keys.privateKey)
-  const genesis: LogGenesis = { ...branchBase, branch: { rootLogId: genesisLogId(root), origins: [origin] } }
-  const options = { genesis, cas, branchInitialState: { topics: privateState, executionState: {} } }
+  const genesis: LogGenesis = { ...branchBase, fork: { rootLogId: genesisLogId(root), origins: [origin] } }
+  const options = { genesis, cas, forkInitialState: { topics: privateState, executionState: {} } }
   const kernel = new TopicKernel(options)
   const restored = new TopicKernel(options)
   try {
@@ -58,7 +58,7 @@ it('pins immutable private origin data and source history after registry edits a
     const clearRegistry: OperationCore = {
       version: 1, logId: kernel.logId, author: keys.publicKeyBytes,
       operationId: 'replace-registry', authorTimestampMs: 299n, nonce: new Uint8Array(16).fill(5),
-      visibility: 'public', updates: [{ topic: '$branches', input: {} }],
+      visibility: 'public', updates: [{ topic: '$forks', input: {} }],
     }
     const inputs = [
       { core: clearRegistry, opId: operationIdDigest(clearRegistry) },
@@ -66,7 +66,7 @@ it('pins immutable private origin data and source history after registry edits a
     ]
     const result = await kernel.materialize(inputs)
     expect(result.outcomes.at(-1)?.outcome).toBe('accepted')
-    expect(kernel.topic('$branches')).toEqual({})
+    expect(kernel.topic('$forks')).toEqual({})
     expect(kernel.topic('notes')).toBeNull()
     const cache = kernel.exportMaterializedCache({ suffix: false })
     expect(await restored.restoreMaterializedCache(cache, [])).toBe(false)

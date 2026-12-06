@@ -32,7 +32,7 @@ import {
   CHRONOLOG_VERSION,
   compareSemver,
   isValidSemver,
-  verifyBranchOrigin,
+  verifyForkOrigin,
   decodeLogGenesis,
   encodeLogGenesis,
   genesisLogId,
@@ -84,8 +84,8 @@ import {
 } from '@chronolog/materializer'
 import type { SignalChannel } from '@chronolog/signals'
 import { openSqlBranch, type SqlBranch } from './sql-extensions.js'
-import type { BranchInfo, CreatedLogBranch, ForkOptions, LogTargetPolicy } from './branches.js'
-import { SessionBranches } from './session-branches.js'
+import type { ForkInfo, CreatedLogFork, ForkOptions, LogTargetPolicy } from './forks.js'
+import { SessionForks } from './session-forks.js'
 import { ApplicationContent } from './content.js'
 import type { ApplicationDevice } from './device.js'
 import { applicationCommand, applicationQuery, describeApplication, type ApplicationDefinition } from './definition.js'
@@ -284,7 +284,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   readonly cas: ContentAddressedStore
   readonly content: ApplicationContent
   readonly signals: SignalChannel
-  readonly branches: SessionBranches
+  readonly forks: SessionForks
   readonly observations: SessionObservations
   readonly authority: SessionAuthority
   readonly outbox: SessionOutbox
@@ -452,7 +452,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       logId: this.logId,
       privateLog,
       blindHostMode: this.#blindHostMode,
-      sealedKeyScopes: ((this.genesis.initialTopics.$branches as Readonly<Record<string, JsonValue>> | undefined)?.sealedKeyScopes ?? {}) as unknown as Readonly<Record<string, KeysTopicState>>,
+      sealedKeyScopes: ((this.genesis.initialTopics.$forks as Readonly<Record<string, JsonValue>> | undefined)?.sealedKeyScopes ?? {}) as unknown as Readonly<Record<string, KeysTopicState>>,
       device: this.device,
       ...(options.onKeyGroupTrace === undefined ? {} : { onTrace: options.onKeyGroupTrace }),
       store: this.#store,
@@ -482,7 +482,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         releaseKey: (group, epoch, id) => this.#keyGroups.releaseKey(group, epoch, id),
         epochKey: (epoch, group) => this.#keyGroups.groupKey(group ?? DEFAULT_KEY_GROUP, epoch) ?? null,
         inheritedScope: applicationId => {
-          const scopes = (this.genesis.initialTopics.$branches as Readonly<Record<string, JsonValue>> | undefined)?.contentScopes as Readonly<Record<string, JsonValue>> | undefined
+          const scopes = (this.genesis.initialTopics.$forks as Readonly<Record<string, JsonValue>> | undefined)?.contentScopes as Readonly<Record<string, JsonValue>> | undefined
           const sourceLogId = scopes?.[applicationId]
           return typeof sourceLogId === 'string' && /^[0-9a-f]{64}$/u.test(sourceLogId)
             ? { epochKey: (epoch: number) => this.#keyGroups.contentKey(sourceLogId, epoch) ?? null } : null
@@ -517,7 +517,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
           ...(request.base === undefined ? {} : { base: request.base }),
           ...(request.throughMs === undefined ? {} : { throughMs: request.throughMs }),
           ...(request.materialized === undefined ? {} : { materialized: request.materialized }),
-          ...(request.partition === 'public' ? {} : { branchInitialState: this.#kernels.branchInitialState }),
+          ...(request.partition === 'public' ? {} : { forkInitialState: this.#kernels.forkInitialState }),
           sandboxOptions: await this.#kernels.replaySandboxOptions(),
         })
         await publication.finish({ owners: inputOwnership(this.logId, [checkpoint.historyRef, checkpoint.derivation.drvRef, checkpoint.derivation.outputRef]) })
@@ -575,7 +575,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     this.#author = new OperationAuthor({
       logId: this.logId, privateLog, device: this.device, facts: this.#facts, keyGroups: this.#keyGroups,
       cas: this.cas, executionState: () => this.#kernel.executionState,
-      originFloorMs: this.genesis.branch === undefined ? 0n : verifyBranchOrigin(this.genesis.branch.origins.at(-1)!).core.authorTimestampMs + 1n,
+      originFloorMs: this.genesis.fork === undefined ? 0n : verifyForkOrigin(this.genesis.fork.origins.at(-1)!).core.authorTimestampMs + 1n,
       frontierFloorMs: () => { const ts = this.#kernel.frontierMaxTimestampMs; return ts > 0n ? ts + 1n : 0n },
       authorityOpIds: () => {
         const kernel = this.#kernel
@@ -657,7 +657,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     if (options.materializedSnapshot !== undefined) this.#snapshots.stageBytes(options.materializedSnapshot)
     this.#storeFeed = new StoreChangeFeed(this.#store, `${this.#prefix}/`, initialSeq, [`${this.#prefix}/materialized-cache`, `${this.#prefix}/${FACT_HEADS_KEY}`, `${this.#prefix}/${PENDING_SNAPSHOT_KEY}`, `${this.#prefix}/${PENDING_CONTROL_SNAPSHOT_KEY}`, `${this.#prefix}/${CONTROL_CACHE_KEY}`, `${this.#prefix}/${ADOPTED_BASE_KEY}`, `${this.#prefix}/${REJECTED_SNAPSHOTS_KEY}`])
 
-    this.branches = new SessionBranches({
+    this.forks = new SessionForks({
       logId: this.logId,
       applicationId: this.applicationId,
       genesis: this.genesis,
@@ -2809,69 +2809,69 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   // ---- high-level control helpers ----
 
   /** Verified identity and origin of this log, available without disclosing private state. */
-  branchInfo(): BranchInfo { return this.branches.info() }
+  forkInfo(): ForkInfo { return this.forks.info() }
 
   /** Derive a checkpoint from exact signed history using the same computation format as builds. */
-  checkpoint(): Promise<ReplayCheckpoint> { return this.branches.checkpoint() }
+  checkpoint(): Promise<ReplayCheckpoint> { return this.forks.checkpoint() }
 
   /** Derive source state, apply the origin rewrite, and create a separately governed child. */
-  fork(options: ForkOptions = {}): Promise<CreatedLogBranch> { return this.branches.fork(options) }
+  fork(options: ForkOptions = {}): Promise<CreatedLogFork> { return this.forks.fork(options) }
 
   /** Relay original signatures into this log; encrypted transport uses this log's current keys. */
-  followOperations(operations: readonly Uint8Array[]): Promise<void> { return this.branches.followOperations(operations) }
+  followOperations(operations: readonly Uint8Array[]): Promise<void> { return this.forks.followOperations(operations) }
 
   /** Install fresh keys and provision each group to its explicitly planned destination audience. */
-  initializeBranchKeys(keys: Readonly<Record<string, Uint8Array>>, options: OpOptions = {}): Promise<readonly MaterializedOperation[]> {
-    return this.branches.initializeKeys(keys, options)
+  initializeForkKeys(keys: Readonly<Record<string, Uint8Array>>, options: OpOptions = {}): Promise<readonly MaterializedOperation[]> {
+    return this.forks.initializeKeys(keys, options)
   }
 
   /** Explicitly enable the standard cooperative registry and target policy on an existing log. */
-  enableBranches(options: OpOptions = {}): Promise<ApplicationOperation> { return this.branches.enable(options) }
+  enableForks(options: OpOptions = {}): Promise<ApplicationOperation> { return this.forks.enable(options) }
 
   setLogTargets(policy: LogTargetPolicy, options: OpOptions = {}): Promise<ApplicationOperation> {
-    return this.branches.setLogTargets(policy, options)
+    return this.forks.setLogTargets(policy, options)
   }
 
   /** A verified child origin becomes a parent-community notice; this grants no merge permission. */
-  registerBranch(input: { readonly genesisBytes: Uint8Array; readonly label?: string }, options: OpOptions = {}): Promise<ApplicationOperation> {
-    return this.branches.register(input, options)
+  registerFork(input: { readonly genesisBytes: Uint8Array; readonly label?: string }, options: OpOptions = {}): Promise<ApplicationOperation> {
+    return this.forks.register(input, options)
   }
 
-  setBranchStatus(input: { readonly logId: string; readonly action: 'include' | 'close' | 'select'; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<ApplicationOperation> {
-    return this.branches.setStatus(input, options)
+  setForkStatus(input: { readonly logId: string; readonly action: 'include' | 'close' | 'select'; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<ApplicationOperation> {
+    return this.forks.setStatus(input, options)
   }
 
   /** Export immutable signed originals, in canonical order, without shipping unrelated history. */
-  exportBranchOperations(options: { readonly opIds?: readonly string[]; readonly includeControl?: boolean } = {}): Promise<readonly Uint8Array[]> {
-    return this.branches.exportOperations(options)
+  exportForkOperations(options: { readonly opIds?: readonly string[]; readonly includeControl?: boolean } = {}): Promise<readonly Uint8Array[]> {
+    return this.forks.exportOperations(options)
   }
 
   /** A selectively shareable history root with exactly its reachable CAS dependencies. */
-  exportBranchHistory(options: { readonly opIds?: readonly string[]; readonly includeControl?: boolean } = {}): Promise<{
+  exportForkHistory(options: { readonly opIds?: readonly string[]; readonly includeControl?: boolean } = {}): Promise<{
     readonly historyRef: string; readonly opIds: readonly string[]; readonly casNodes: readonly SessionCasNode[];
   }> {
-    return this.branches.exportHistory(options)
+    return this.forks.exportHistory(options)
   }
 
   /** Apply one original operation now, preserving its proof and checking destination policy. */
   cherryPick(bytes: Uint8Array, options: OpOptions = {}): Promise<ApplicationOperation> {
-    return this.branches.cherryPick(bytes, options)
+    return this.forks.cherryPick(bytes, options)
   }
 
   includeHistory(input: { readonly historyRef: string; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<ApplicationOperation> {
-    return this.branches.includeHistory(input, options)
+    return this.forks.includeHistory(input, options)
   }
 
   /** Preview the exact atomic inclusion using the destination's real reducers and policy. */
-  previewBranchMerge(input: { readonly operations: readonly Uint8Array[]; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<{
+  previewForkMerge(input: { readonly operations: readonly Uint8Array[]; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<{
     readonly historyRef: string; readonly sourceOpIds: readonly string[]; readonly before: MaterializedRevision; readonly simulation: SimulationResult;
   }> {
-    return this.branches.previewMerge(input, options)
+    return this.forks.previewMerge(input, options)
   }
 
   /** Construct a shared history value and merge its selection in one atomic destination operation. */
-  mergeBranch(input: { readonly operations: readonly Uint8Array[]; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<readonly { readonly sourceOpId: string; readonly opId: string; readonly outcome: 'accepted' | 'rejected'; readonly rejectionCode: string | null }[]> {
-    return this.branches.merge(input, options)
+  mergeFork(input: { readonly operations: readonly Uint8Array[]; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<readonly { readonly sourceOpId: string; readonly opId: string; readonly outcome: 'accepted' | 'rejected'; readonly rejectionCode: string | null }[]> {
+    return this.forks.merge(input, options)
   }
 
   async admitMember(options: {

@@ -139,7 +139,7 @@ as proof of source membership, source acceptance or a materialized state.
 `createSequenceRecordsGenesis` creates a root with empty `records`, fixed writers,
 immutable governance and an exact hash-pinned reducer. The prover compares EVERY
 genesis field with the compiled template, allowing only salt and writer identities
-to vary. There is no branch, inherited state, execution checkpoint, policy upgrade,
+to vary. There is no fork, inherited state, execution checkpoint, policy upgrade,
 reducer upgrade or attested base. Multiple writers are supported; no writer is
 trusted to calculate the result.
 

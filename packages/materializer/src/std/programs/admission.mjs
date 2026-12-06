@@ -959,7 +959,7 @@ function defaultAuthorizeOp(canFn, state, tx) {
   for (const u of updates) {
     const topic = u.topic;
     if (topic === '$admission') continue;
-    if (topic === '$branches') {
+    if (topic === '$forks') {
       if (canFn('blocked', actor, { atMs })) return { ok: false, code: 'author_blocked' };
       if (!canFn('member', actor, { atMs }) && !canFn('administrator', actor, { atMs })) {
         return { ok: false, code: 'member_required' };

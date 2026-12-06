@@ -1,32 +1,32 @@
 import { bytesToHex, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
 import { assertValidPrivateReducersConfig, assertValidReducersConfig, encodeCanonicalJsonCbor, isControlTopic, isKeyGroupId, normalizeJsonValue, selfIdentifiedGroupOf, type ExecutionState, type JsonValue, type LogGenesis, type TopicBinding, controlFamilyGroupOf, controlFamilyOf, privateControlFamilyBinding } from '@chronolog/protocol'
 
-/** Encrypted initial state of one branch partition. The immutable genesis commits this descriptor. */
-export interface BranchBootstrapGroup {
+/** Encrypted initial state of one fork partition. The immutable genesis commits this descriptor. */
+export interface ForkBootstrapGroup {
   readonly ref: string
   readonly stateHash: string
   readonly keyCommitment: string
 }
 
-/** Decrypted ordinary origin state, authenticated by the immutable branch descriptor. */
-export interface BranchInitialState {
+/** Decrypted ordinary origin state, authenticated by the immutable fork descriptor. */
+export interface ForkInitialState {
   readonly topics: Readonly<Record<string, JsonValue>>
   readonly executionState: ExecutionState
 }
 
-export function branchStateHash(topics: Readonly<Record<string, JsonValue>>, executionRoot?: string): string {
+export function forkStateHash(topics: Readonly<Record<string, JsonValue>>, executionRoot?: string): string {
   if (executionRoot !== undefined && !/^cas:sha256-[0-9a-f]{64}$/u.test(executionRoot)) throw new Error('BRANCH_BOOTSTRAP_EXECUTION_INVALID')
-  return bytesToHex(sha256Sync(encodeCanonicalCbor(['chronolog/branch-state/v2', encodeCanonicalJsonCbor(topics), executionRoot ?? null])))
+  return bytesToHex(sha256Sync(encodeCanonicalCbor(['chronolog/fork-state/v2', encodeCanonicalJsonCbor(topics), executionRoot ?? null])))
 }
 
-export function branchBootstrapGroups(genesis: LogGenesis): Readonly<Record<string, BranchBootstrapGroup>> {
-  if (genesis.branch === undefined) return {}
-  const registry = genesis.initialTopics.$branches
+export function forkBootstrapGroups(genesis: LogGenesis): Readonly<Record<string, ForkBootstrapGroup>> {
+  if (genesis.fork === undefined) return {}
+  const registry = genesis.initialTopics.$forks
   if (registry === null || registry === undefined || typeof registry !== 'object' || Array.isArray(registry)) return {}
   const raw = (registry as Readonly<Record<string, JsonValue>>).bootstrap
   if (raw === undefined) return {}
   if (!genesis.privateLog || raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('BRANCH_BOOTSTRAP_INVALID')
-  const out: Record<string, BranchBootstrapGroup> = {}
+  const out: Record<string, ForkBootstrapGroup> = {}
   for (const [group, value] of Object.entries(raw)) {
     if (!isKeyGroupId(group) || value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('BRANCH_BOOTSTRAP_INVALID')
     const v = value as Readonly<Record<string, JsonValue>>
@@ -38,8 +38,8 @@ export function branchBootstrapGroups(genesis: LogGenesis): Readonly<Record<stri
   return out
 }
 
-/** Resolve branch bindings with the same public precedence and private namespaces as the kernel. */
-export function branchTopicBindings(topics: Readonly<Record<string, JsonValue>>, privateLog: boolean): Readonly<Record<string, TopicBinding>> {
+/** Resolve fork bindings with the same public precedence and private namespaces as the kernel. */
+export function forkTopicBindings(topics: Readonly<Record<string, JsonValue>>, privateLog: boolean): Readonly<Record<string, TopicBinding>> {
   const pub = assertValidReducersConfig(topics.$reducers)
   const bindings: Record<string, TopicBinding> = { ...pub.topics }
   if (!privateLog) return bindings
@@ -60,10 +60,10 @@ export function branchTopicBindings(topics: Readonly<Record<string, JsonValue>>,
 }
 
 /** Validate decrypted origin state before a kernel treats it as genesis state. */
-export function verifyBranchInitialState(genesis: LogGenesis, state: BranchInitialState, expectedGroup?: string): BranchInitialState {
-  const descriptors = branchBootstrapGroups(genesis)
+export function verifyForkInitialState(genesis: LogGenesis, state: ForkInitialState, expectedGroup?: string): ForkInitialState {
+  const descriptors = forkBootstrapGroups(genesis)
   if (Object.keys(state.topics).some(isControlTopic)) throw new Error('BRANCH_BOOTSTRAP_TOPIC_INVALID')
-  const bindings = branchTopicBindings({ ...genesis.initialTopics, ...state.topics }, genesis.privateLog)
+  const bindings = forkTopicBindings({ ...genesis.initialTopics, ...state.topics }, genesis.privateLog)
   const groups: Record<string, Record<string, JsonValue>> = {}
   for (const [topic, value] of Object.entries(state.topics)) {
     if (isControlTopic(topic) || bindings[topic] === undefined) throw new Error('BRANCH_BOOTSTRAP_TOPIC_INVALID')
@@ -84,7 +84,7 @@ export function verifyBranchInitialState(genesis: LogGenesis, state: BranchIniti
     groups[group] ??= {}
   }
   for (const [group, values] of Object.entries(groups)) {
-    if (branchStateHash(values, executionState[group]) !== descriptors[group]!.stateHash) throw new Error('BRANCH_BOOTSTRAP_STATE_MISMATCH')
+    if (forkStateHash(values, executionState[group]) !== descriptors[group]!.stateHash) throw new Error('BRANCH_BOOTSTRAP_STATE_MISMATCH')
   }
   return { topics: Object.assign({}, ...Object.values(groups)) as Readonly<Record<string, JsonValue>>, executionState }
 }

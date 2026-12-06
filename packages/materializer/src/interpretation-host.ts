@@ -31,13 +31,13 @@ const isHash = (value: unknown): value is string => typeof value === 'string' &&
 /** Values and signed evidence, never serialized verification receipts or verdict booleans. */
 export interface InterpretationReplayInputs {
   readonly environment: NonNullable<TopicKernelOptions['interpretationEnvironment']>
-  readonly branchInitialState: NonNullable<TopicKernelOptions['branchInitialState']> | null
+  readonly forkInitialState: NonNullable<TopicKernelOptions['forkInitialState']> | null
   readonly policyContextDigest: string | null
   readonly keyExposures: NonNullable<TopicKernelOptions['keyExposures']>
   readonly observationRefs: readonly string[] | null
   readonly blindHostMode: boolean
 }
-/** Non-authoritative transport data; it may contain decrypted originals and private branch state. */
+/** Non-authoritative transport data; it may contain decrypted originals and private fork state. */
 export interface InterpretationProposal {
   readonly format: 'chronolog-interpretation-proposal/v1'
   readonly revision: TopicRevision
@@ -146,7 +146,7 @@ async function dependencyTree(cas: ContentAddressedStore, roots: readonly string
 }
 function replayInputs(options: InterpretationKernelOptions, observationRefs: readonly string[] | undefined): InterpretationReplayInputs {
   const value: InterpretationReplayInputs = {
-    environment: options.interpretationEnvironment ?? {}, branchInitialState: options.branchInitialState ?? null,
+    environment: options.interpretationEnvironment ?? {}, forkInitialState: options.forkInitialState ?? null,
     policyContextDigest: options.policyContextDigest ?? null, keyExposures: options.keyExposures ?? [],
     observationRefs: observationRefs === undefined ? null : [...new Set(observationRefs)].sort(), blindHostMode: options.blindHostMode ?? false,
   }
@@ -154,7 +154,7 @@ function replayInputs(options: InterpretationKernelOptions, observationRefs: rea
   return structuredClone(value)
 }
 function validateReplay(value: InterpretationReplayInputs): void {
-  fields(value, ['environment', 'branchInitialState', 'policyContextDigest', 'keyExposures', 'observationRefs', 'blindHostMode'], 'continuation-replay')
+  fields(value, ['environment', 'forkInitialState', 'policyContextDigest', 'keyExposures', 'observationRefs', 'blindHostMode'], 'continuation-replay')
   if (value.observationRefs !== null && (!Array.isArray(value.observationRefs) || value.observationRefs.some((ref, index) =>
       typeof ref !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(ref) || index > 0 && value.observationRefs![index - 1]! >= ref)) ||
       !Array.isArray(value.keyExposures) || typeof value.blindHostMode !== 'boolean' ||
@@ -162,9 +162,9 @@ function validateReplay(value: InterpretationReplayInputs): void {
       value.environment === null || typeof value.environment !== 'object' || Array.isArray(value.environment) ||
       Object.keys(value.environment).some(key => key !== 'views' && key !== 'proposalContext' && key !== 'partitions') ||
       value.environment.views !== undefined && (value.environment.views === null || typeof value.environment.views !== 'object' || Array.isArray(value.environment.views))) invalid('continuation-replay')
-  if (value.branchInitialState !== null) {
-    fields(value.branchInitialState, ['topics', 'executionState'], 'continuation-replay')
-    for (const map of [value.branchInitialState.topics, value.branchInitialState.executionState])
+  if (value.forkInitialState !== null) {
+    fields(value.forkInitialState, ['topics', 'executionState'], 'continuation-replay')
+    for (const map of [value.forkInitialState.topics, value.forkInitialState.executionState])
       if (map === null || typeof map !== 'object' || Array.isArray(map)) invalid('continuation-replay')
   }
 }
@@ -268,7 +268,7 @@ export class PreparedInterpretation {
       const destination = options.kernel.cas
       if (destination.scope !== null && destination.scope !== bytesToHex(genesisLogId(genesis))) return { kind: 'invalid', reason: 'storage-scope' }
       const { onKernelTrace: _trace, publicEvaluations: _memo, onObservationRead: _read,
-        interpretationEnvironment: _environment, branchInitialState: _branch, policyContextDigest: _policy, keyExposures: _keys,
+        interpretationEnvironment: _environment, forkInitialState: _branch, policyContextDigest: _policy, keyExposures: _keys,
         ...kernelOptions } = options.kernel
       const inputs: KernelOperationInput[] = []
       const facts: { id: string; operation: SignedOperation }[] = [], seen = new Set<string>()
@@ -286,7 +286,7 @@ export class PreparedInterpretation {
         maxMemoryBytes: decodedGenesis.limits.maxMemoryBytes, sandboxOptions: sandboxOptionsOf(kernelOptions),
       })
       const nextOptions: InterpretationKernelOptions = { ...kernelOptions, genesis, interpretationEnvironment: replay.environment,
-        ...(replay.branchInitialState === null ? {} : { branchInitialState: replay.branchInitialState }),
+        ...(replay.forkInitialState === null ? {} : { forkInitialState: replay.forkInitialState }),
         ...(replay.policyContextDigest === null ? {} : { policyContextDigest: replay.policyContextDigest }),
         blindHostMode: replay.blindHostMode, keyExposures: replay.keyExposures, cas: destination, fold: false }
       kernel = new TopicKernel({ ...nextOptions, ...(observationContext === undefined ? {} : { observationContext }), cas: candidateCas })
@@ -537,10 +537,10 @@ export async function restorePreparedInterpretation(options: {
 
 function prepareReplay(kernel: InterpretationKernelOptions, replay: InterpretationReplayInputs,
   facts: readonly SignedOperation[], budget: InterpretationStorageBudget): Promise<PrepareInterpretationResult> {
-  const { branchInitialState: _branch, policyContextDigest: _policy, ...options } = kernel
+  const { forkInitialState: _branch, policyContextDigest: _policy, ...options } = kernel
   return PreparedInterpretation.prepare({ kernel: { ...options,
     interpretationEnvironment: replay.environment, keyExposures: replay.keyExposures, blindHostMode: replay.blindHostMode,
-    ...(replay.branchInitialState === null ? {} : { branchInitialState: replay.branchInitialState }),
+    ...(replay.forkInitialState === null ? {} : { forkInitialState: replay.forkInitialState }),
     ...(replay.policyContextDigest === null ? {} : { policyContextDigest: replay.policyContextDigest }),
   }, facts, ...(replay.observationRefs === null ? {} : { observationRefs: replay.observationRefs }), budget })
 }

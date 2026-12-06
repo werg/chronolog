@@ -6,7 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./std-modules": "./src/std-modules.ts",
-    "./branch-bootstrap": "./src/branch-bootstrap.ts",
+    "./fork-bootstrap": "./src/fork-bootstrap.ts",
     "./reducer-host": "./src/reducer-host.ts",
     "./protocol-engine": "./src/protocol-engine.ts",
     "./protocol-wasi": "./src/protocol-wasi.ts",

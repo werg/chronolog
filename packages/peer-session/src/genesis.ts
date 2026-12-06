@@ -34,7 +34,7 @@ import {
   type TopicUpgradePolicy,
   type ExecutionState,
 } from '@chronolog/protocol'
-import type { LogTargetPolicy } from './branches.js'
+import type { LogTargetPolicy } from './forks.js'
 import { STANDARD_MODULE_IMPORTS as STANDARD_IMPORT_REFS, STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
 
 /** One HPKE lockbox. Every box names its suite explicitly; a box never inherits an epoch's suite. */
@@ -228,8 +228,8 @@ export interface CreateLogGenesisOptions {
   readonly bundle?: PackedBundleInput
   /** Enable verified cross-log sub-state mounts (`$mounts` bound to `chronolog/mounts:verifiedMounts`). */
   readonly enableMounts?: boolean
-  /** Cooperative branch notices and state-defined cross-log/import permissions. */
-  readonly enableBranches?: boolean
+  /** Cooperative fork notices and state-defined cross-log/import permissions. */
+  readonly enableForks?: boolean
   readonly logTargets?: LogTargetPolicy
   /** Enable M-of-N attested builds/audits (`$builders` + `attestedReducers` on `$reducers`). */
   readonly builders?: BuildersSeed
@@ -404,7 +404,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     $publications: { module: 'chronolog/publications', export: 'signedReleases' },
   }
   if (privateLog) topicBindings.$retention = { module: 'chronolog/retention' }
-  if (options.enableBranches === true) topicBindings.$branches = { module: 'chronolog/branches', export: 'registeredBranches' }
+  if (options.enableForks === true) topicBindings.$forks = { module: 'chronolog/forks', export: 'registeredForks' }
   if (options.enableMounts === true || options.builders?.requireMountApproval != null) {
     topicBindings.$mounts = { module: 'chronolog/mounts', export: 'verifiedMounts' }
   }
@@ -486,12 +486,12 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
       admission: admissionPolicy,
       ...(consensusPartitions === undefined ? {} : { consensusPartitions: consensusPartitions as unknown as JsonValue }),
       schedule,
-      ...(options.logTargets !== undefined ? { logTargets: options.logTargets as unknown as JsonValue } : options.enableBranches === true ? { logTargets: { sources: [], registryTopic: '$branches' } } : {}),
+      ...(options.logTargets !== undefined ? { logTargets: options.logTargets as unknown as JsonValue } : options.enableForks === true ? { logTargets: { sources: [], registryTopic: '$forks' } } : {}),
       ...(options.minClientVersion === undefined ? {} : { minClientVersion: options.minClientVersion }),
       ...(options.signalPolicy === undefined ? {} : { signals: options.signalPolicy }),
       ...(options.topicAccess === undefined ? {} : { topicAccess: options.topicAccess as unknown as JsonValue }),
     },
-    ...(options.enableBranches === true ? { $branches: { branches: {} } } : {}),
+    ...(options.enableForks === true ? { $forks: { forks: {} } } : {}),
     $seals: {
       reducers: sealReducers,
       paths: sealPaths,

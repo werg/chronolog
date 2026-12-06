@@ -65,7 +65,7 @@ export {
 export type { DerivationVerification, DerivationSanction, DerivationVerificationOptions, PublicationDerivationInput } from './derivation-verification.js'
 export type * from './operation.js'
 export * from './genesis.js'
-export * from './branches.js'
+export * from './forks.js'
 export * from './sealed-boxes.js'
 export * from './definition.js'
 export * from './device.js'

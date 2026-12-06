@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
   DEFAULT_RUNTIME_MANIFEST, effectiveGenesisHash, generateSigningKeyPair, genesisLogId,
-  operationIdDigest, signBranchOrigin, signOperationCore,
+  operationIdDigest, signForkOrigin, signOperationCore,
   type ComputationResult, type LogGenesis, type OperationCore, type SignedOperation,
 } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, decodeDerivationNode, putDerivationNode } from '@chronolog/records'
@@ -89,11 +89,11 @@ describe('independent replay ancestry', () => {
     const f = await fixture()
     const source = await f.compile([await f.op(1)])
     const effective: LogGenesis = { ...f.genesis, salt: new Uint8Array(16).fill(48), initialTopics: { ...f.genesis.initialTopics, counter: 70 } }
-    const origin = await signBranchOrigin({
+    const origin = await signForkOrigin({
       version: 1, parentLogId: genesisLogId(f.genesis), genesisHash: effectiveGenesisHash(effective), author: f.key.publicKeyBytes,
       authorTimestampMs: 1n, nonce: new Uint8Array(16).fill(1), sourceHistoryRef: source.historyRef, sourceDerivation: source.derivation,
     }, f.key.privateKey)
-    const genesis: LogGenesis = { ...effective, branch: { rootLogId: genesisLogId(f.genesis), origins: [origin] } }
+    const genesis: LogGenesis = { ...effective, fork: { rootLogId: genesisLogId(f.genesis), origins: [origin] } }
     const branch = await createReplayCheckpoint({ genesis, cas: f.cas, inputs: [await f.op(2, genesis)], signedOperation: f.signedOperation })
     await expect(evaluate(f.cas, branch.derivation, {})).rejects.toThrow('REPLAY_STRICT_BRANCH_PROVENANCE_UNSUPPORTED')
   })

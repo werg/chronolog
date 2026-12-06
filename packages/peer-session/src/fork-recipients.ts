@@ -15,11 +15,11 @@ function normalizedKeys(value: unknown, code: string, allowDefault = false): str
 }
 
 /**
- * Plan recipients for fresh branch envelope keys without widening inherited private groups.
+ * Plan recipients for fresh fork envelope keys without widening inherited private groups.
  * The caller supplies source keys before applying its origin rewrite and commits the result in
  * the child's ordinary key state. Explicit overrides intentionally choose a new audience.
  */
-export function planBranchGroupRecipients(options: {
+export function planForkGroupRecipients(options: {
   readonly groupIds: readonly string[]
   readonly childReaders: readonly string[]
   readonly creator?: string

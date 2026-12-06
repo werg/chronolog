@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { planBranchGroupRecipients } from './branch-recipients.js'
+import { planForkGroupRecipients } from './fork-recipients.js'
 import type { KeysTopicState } from './session-model.js'
 
 const CREATOR = '10'.repeat(1952)
@@ -26,10 +26,10 @@ const sourceKeys: KeysTopicState = {
   },
 }
 
-describe('branch envelope recipient planning', () => {
+describe('fork envelope recipient planning', () => {
   it('retains current flat and tree recipients without granting private groups to every child reader', () => {
     const before = structuredClone(sourceKeys)
-    expect(planBranchGroupRecipients({
+    expect(planForkGroupRecipients({
       groupIds: [FLAT_GROUP, TREE_GROUP, NEW_GROUP, 'default'],
       childReaders: [NEW_READER, EXISTING, CREATOR, CREATOR], creator: CREATOR, sourceKeys,
     })).toEqual({
@@ -42,17 +42,17 @@ describe('branch envelope recipient planning', () => {
   })
 
   it('allows a deliberate exact audience rewrite, normalized without silently readding the creator', () => {
-    expect(planBranchGroupRecipients({
+    expect(planForkGroupRecipients({
       groupIds: ['default', FLAT_GROUP, TREE_GROUP], childReaders: [CREATOR, NEW_READER], creator: CREATOR, sourceKeys,
       overrides: { [FLAT_GROUP]: [NEW_READER, NEW_READER], [TREE_GROUP]: [], default: [CREATOR] },
     })).toEqual({ default: [CREATOR], [FLAT_GROUP]: [NEW_READER], [TREE_GROUP]: [] })
   })
 
   it('does not invent a creator grant when an explicit origin has a different readership', () => {
-    expect(planBranchGroupRecipients({
+    expect(planForkGroupRecipients({
       groupIds: ['default', FLAT_GROUP, NEW_GROUP], childReaders: [NEW_READER], sourceKeys,
     })).toEqual({ default: [NEW_READER], [FLAT_GROUP]: [], [NEW_GROUP]: [] })
-    expect(planBranchGroupRecipients({
+    expect(planForkGroupRecipients({
       groupIds: [FLAT_GROUP], childReaders: [NEW_READER], sourceKeys,
       overrides: { [FLAT_GROUP]: [NEW_READER] },
     })).toEqual({ [FLAT_GROUP]: [NEW_READER] })
@@ -60,11 +60,11 @@ describe('branch envelope recipient planning', () => {
 
   it('fails closed on malformed audiences, unknown groups or recipients outside the child readership', () => {
     const base = { groupIds: ['default', FLAT_GROUP], childReaders: [CREATOR], creator: CREATOR, sourceKeys }
-    expect(() => planBranchGroupRecipients({ ...base, overrides: { [FLAT_GROUP]: [NEW_READER] } })).toThrow('BRANCH_GROUP_RECIPIENT_NOT_READER')
-    expect(() => planBranchGroupRecipients({ ...base, overrides: { [NEW_GROUP]: [CREATOR] } })).toThrow('BRANCH_GROUP_UNKNOWN')
-    expect(() => planBranchGroupRecipients({ ...base, overrides: { [FLAT_GROUP]: ['bad'] } })).toThrow('BRANCH_GROUP_RECIPIENTS_INVALID')
-    expect(() => planBranchGroupRecipients({ ...base, childReaders: [] })).toThrow('BRANCH_CREATOR_READER_REQUIRED')
-    expect(() => planBranchGroupRecipients({ ...base, childReaders: ['bad', CREATOR] })).toThrow('BRANCH_READERS_INVALID')
-    expect(() => planBranchGroupRecipients({ ...base, groupIds: ['all'] })).toThrow('BRANCH_GROUP_INVALID')
+    expect(() => planForkGroupRecipients({ ...base, overrides: { [FLAT_GROUP]: [NEW_READER] } })).toThrow('BRANCH_GROUP_RECIPIENT_NOT_READER')
+    expect(() => planForkGroupRecipients({ ...base, overrides: { [NEW_GROUP]: [CREATOR] } })).toThrow('BRANCH_GROUP_UNKNOWN')
+    expect(() => planForkGroupRecipients({ ...base, overrides: { [FLAT_GROUP]: ['bad'] } })).toThrow('BRANCH_GROUP_RECIPIENTS_INVALID')
+    expect(() => planForkGroupRecipients({ ...base, childReaders: [] })).toThrow('BRANCH_CREATOR_READER_REQUIRED')
+    expect(() => planForkGroupRecipients({ ...base, childReaders: ['bad', CREATOR] })).toThrow('BRANCH_READERS_INVALID')
+    expect(() => planForkGroupRecipients({ ...base, groupIds: ['all'] })).toThrow('BRANCH_GROUP_INVALID')
   })
 })

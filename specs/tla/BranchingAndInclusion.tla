@@ -1,6 +1,6 @@
 ---- MODULE BranchingAndInclusion ----
 \* Formal TLA+ specification of Chronolog Branching, Source-Prefix Coverage vs. Applied-Effect Keys,
-\* and Atomic History Inclusion (docs/BRANCHING.md, CRDT_CONTRACT.md §1).
+\* and Atomic History Inclusion (docs/FORKS.md, CRDT_CONTRACT.md §1).
 
 EXTENDS Naturals, FiniteSets
 

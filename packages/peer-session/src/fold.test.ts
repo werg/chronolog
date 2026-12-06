@@ -12,7 +12,7 @@ import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
 import { createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
-import { inspectBranch } from './branches.js'
+import { inspectFork } from './forks.js'
 import { openSnapshotBundle } from './snapshot-codec.js'
 import type { ApplicationSession } from './session.js'
 import type { ApplicationEvent } from './session-types.js'
@@ -108,7 +108,7 @@ describe('folded frontier (session)', () => {
         }
       } finally { sandbox.dispose() }
       const fork = await session.fork({ topics: ['kv'] })
-      expect(inspectBranch(fork.genesis).sourceCheckpoint).toEqual({ historyRef: checkpoint.historyRef, derivation: checkpoint.derivation })
+      expect(inspectFork(fork.genesis).sourceCheckpoint).toEqual({ historyRef: checkpoint.historyRef, derivation: checkpoint.derivation })
       const child = await createApplicationSession({
         device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: a.identity, managedWrapKey: a.wrap }),
         genesis: fork.genesisBytes, casNodes: fork.casNodes,
@@ -181,7 +181,7 @@ describe('folded frontier (session)', () => {
     const child = await openChild()
     const followed = await parent.command('set', { key: 'parent', value: 2 }, { operationId: 'same-local-name', authorTimestampMs: 3000n })
     await followed.materialized()
-    await child.followOperations(await parent.exportBranchOperations({ opIds: [followed.id] }))
+    await child.followOperations(await parent.exportForkOperations({ opIds: [followed.id] }))
     expect(await child.opOutcome(followed.id)).toBe('accepted')
     expect(await child.operations.get('same-local-name')).toBeNull()
     for (let i = 0; i < 35; i++) await (await child.command('set', { key: 'child', value: i }, { authorTimestampMs: BigInt(4000 + i) })).materialized()
@@ -204,7 +204,7 @@ describe('folded frontier (session)', () => {
         expect(checkpoint.opIds).toHaveLength(36)
         expect(checkpoint.opIds).toContain(followed.id)
         const next = await warm.fork({ topics: ['kv'] })
-        expect(inspectBranch(next.genesis).sourceCheckpoint?.historyRef).toBe(checkpoint.historyRef)
+        expect(inspectFork(next.genesis).sourceCheckpoint?.historyRef).toBe(checkpoint.historyRef)
         expect(await warm.opOutcome(followed.id)).toBe('accepted')
       }
       const local = await warm.command('set', { key: 'local', value: 3 }, { operationId: 'same-local-name', authorTimestampMs: 5000n })

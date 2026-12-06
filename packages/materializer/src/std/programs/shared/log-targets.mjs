@@ -6,7 +6,7 @@ export function normalizeLogTargets(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
       Object.keys(raw).some(k => k !== 'sources' && k !== 'registryTopic') ||
       (raw.sources !== undefined && (!Array.isArray(raw.sources) || raw.sources.length > 256)) ||
-      (raw.registryTopic !== undefined && raw.registryTopic !== '$branches')) return null;
+      (raw.registryTopic !== undefined && raw.registryTopic !== '$forks')) return null;
   const sources = [];
   for (const source of raw.sources || []) {
     if (!source || typeof source !== 'object' || Array.isArray(source) ||
@@ -65,19 +65,19 @@ export function authorizeLogTarget(state, tx, ctx) {
     if (rule.throughTimestampMs !== undefined && source.authorTimestampMs > rule.throughTimestampMs) continue;
     if (rule.topics !== undefined && !source.updates.every(u => u && rule.topics.includes(u.topic))) continue;
     // An unrestricted source means application data. Sharing control changes requires an exact,
-    // explicit topic list (or a custom target hook), never an accidental whole-branch include.
+    // explicit topic list (or a custom target hook), never an accidental whole-fork include.
     if (rule.topics === undefined && source.updates.some(u => !u || typeof u.topic !== 'string' || u.topic.startsWith('$'))) continue;
     return { ok: true };
   }
   if (policy.registryTopic !== undefined) {
     if (source.updates.some(u => !u || typeof u.topic !== 'string' || u.topic.startsWith('$'))) return denied;
     const registry = ctx.topic(policy.registryTopic);
-    const branches = registry && typeof registry === 'object' && registry.branches;
-    const branch = branches && typeof branches === 'object' &&
-      Object.prototype.hasOwnProperty.call(branches, source.logId) ? branches[source.logId] : null;
-    if (branch && branch.logId === source.logId && branch.parentLogId === ctx.logId && branch.status !== 'closed') {
-      if (branch.status === 'included') return { ok: true };
-      if (branch.status === 'registered' && Array.isArray(branch.selectedOpIds) && branch.selectedOpIds.includes(source.opId)) {
+    const forks = registry && typeof registry === 'object' && registry.forks;
+    const fork = forks && typeof forks === 'object' &&
+      Object.prototype.hasOwnProperty.call(forks, source.logId) ? forks[source.logId] : null;
+    if (fork && fork.logId === source.logId && fork.parentLogId === ctx.logId && fork.status !== 'closed') {
+      if (fork.status === 'included') return { ok: true };
+      if (fork.status === 'registered' && Array.isArray(fork.selectedOpIds) && fork.selectedOpIds.includes(source.opId)) {
         return { ok: true };
       }
     }

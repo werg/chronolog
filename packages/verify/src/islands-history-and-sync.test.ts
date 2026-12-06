@@ -56,7 +56,7 @@ import {
   createSigningIdentity,
   decodeRecord,
   encodeRecord,
-  inspectBranch,
+  inspectFork,
   openApplicationDevice,
   type ApplicationDevice,
   type ApplicationSession,
@@ -236,7 +236,7 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
                   imports: { ...imports, ledger: casRef(ledgerHash) },
                   topics: {
                     $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
-                    $branches: { module: 'chronolog/branches', export: 'registeredBranches' },
+                    $forks: { module: 'chronolog/forks', export: 'registeredForks' },
                     $seals: { module: 'chronolog/seals', export: 'monotonicSeals' },
                     ledger: { module: 'ledger' },
                   },
@@ -251,7 +251,7 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
                     sources: [{ logId: sourceLogId, topics: ['ledger', '$admission'], importsOnly: true }],
                   },
                 },
-                $branches: { branches: {} },
+                $forks: { forks: {} },
                 $seals: { reducers: {}, paths: {} },
                 ledger: { entries: [] },
               },
@@ -443,7 +443,7 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
           const created = await createLogGenesis({
             creator: { publicKey: dev.identity.publicKey, wrapKey: dev.wrapKey.publicKey, reader: true, writer: true, administrator: true },
             privateLog: false,
-            enableBranches: true,
+            enableForks: true,
             imports: { 'app/counter': COUNTER_MOD },
             topics: { counter: { module: 'app/counter', initialState: { count: 0, values: [] } } },
           })
@@ -461,9 +461,9 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
           expect((await op1.materialized()).outcome).toBe('accepted')
           expect((await op2.materialized()).outcome).toBe('accepted')
 
-          const exportedOps = await child.exportBranchOperations()
+          const exportedOps = await child.exportForkOperations()
           expect(exportedOps).toHaveLength(2)
-          const flatExport = await child.exportBranchHistory()
+          const flatExport = await child.exportForkHistory()
 
           // Construct a 3-level nested historyInclusion signed by child's logId wrapping op1 & op2.
           const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -511,11 +511,11 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
               await dest.followOperations(exportedOps)
               appliedViaFollow = true
               // op1 (50n) and op2 (60n) precede all dest imports (>= 80n) in canonical order,
-              // so op1/op2 are accepted and every previously-accepted cherryPick deterministically flips to branch:already_imported!
+              // so op1/op2 are accepted and every previously-accepted cherryPick deterministically flips to fork:already_imported!
               expect(await dest.opOutcome(op1.id)).toBe('accepted')
               for (const pick of priorPicks) {
                 expect(await dest.opOutcome(pick.id)).toBe('rejected')
-                expect((await dest.inspectOperation(pick.id)).materialized?.rejectionCode).toBe('branch:already_imported')
+                expect((await dest.inspectOperation(pick.id)).materialized?.rejectionCode).toBe('fork:already_imported')
               }
             } else if (method === 'cherryPick') {
               for (let i = 0; i < exportedOps.length; i++) {
@@ -526,7 +526,7 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
                 const outcome = await picked.materialized()
                 if (appliedViaFollow || appliedViaImport) {
                   expect(outcome.outcome).toBe('rejected')
-                  expect(outcome.rejectionCode).toBe('branch:already_imported')
+                  expect(outcome.rejectionCode).toBe('fork:already_imported')
                 } else {
                   expect(outcome.outcome).toBe('accepted')
                   priorPicks.push({ id: picked.id })
@@ -553,23 +553,23 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
           }
 
           // Also verify the reverse canonical direction: an earlier includeHistory (t=500n) followed by
-          // raw followOperations of a source op stamped later (t=600n) rejects the raw follow as branch:already_imported!
+          // raw followOperations of a source op stamped later (t=600n) rejects the raw follow as fork:already_imported!
           const lateClockOp = await child.submit({
             authorTimestampMs: 600n,
             updates: [{ topic: 'counter', input: { delta: 10, tag: 'op3' } }],
             awaitMaterialized: true,
           })
           expect((await lateClockOp.materialized()).outcome).toBe('accepted')
-          const lateExport = await child.exportBranchHistory({ opIds: [lateClockOp.id] })
+          const lateExport = await child.exportForkHistory({ opIds: [lateClockOp.id] })
           await dest.mergeFacts({ casNodes: lateExport.casNodes, publicOps: [], encryptedEnvelopes: [], evidence: [], retentions: [] })
           const earlyInclude = await dest.includeHistory(
             { historyRef: lateExport.historyRef },
             { operationId: 'early-include-op3', authorTimestampMs: 500n },
           )
           expect((await earlyInclude.materialized()).outcome).toBe('accepted')
-          await dest.followOperations(await child.exportBranchOperations({ opIds: [lateClockOp.id] }))
+          await dest.followOperations(await child.exportForkOperations({ opIds: [lateClockOp.id] }))
           expect(await dest.opOutcome(lateClockOp.id)).toBe('rejected')
-          expect((await dest.inspectOperation(lateClockOp.id)).materialized?.rejectionCode).toBe('branch:already_imported')
+          expect((await dest.inspectOperation(lateClockOp.id)).materialized?.rejectionCode).toBe('fork:already_imported')
           expect(dest.topic('counter')).toEqual({ count: 18, values: ['op1', 'op2', 'op3'] })
 
           // Cold replica converges identically.
@@ -611,7 +611,7 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
         },
       ],
       privateLog: true,
-      enableBranches: true,
+      enableForks: true,
       imports: {
         'app/refs': 'export default { reduce(_state, tx) { return { ok: true, state: tx.payload }; }, query(s) { return s; } };',
       },
@@ -638,8 +638,8 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
     })).materialized()
 
     const branch = await parent.fork({ authorTimestampMs: 40n })
-    expect(inspectBranch(branch.genesisBytes).parentLogId).toBe(parent.logId)
-    const branchMeta = branch.genesis.initialTopics.$branches as {
+    expect(inspectFork(branch.genesisBytes).parentLogId).toBe(parent.logId)
+    const branchMeta = branch.genesis.initialTopics.$forks as {
       readonly contentScopes?: Readonly<Record<string, string>>
       readonly sealedKeyScopes?: Readonly<Record<string, unknown>>
     }
@@ -647,7 +647,7 @@ describe('Verification Island 6 — Nested historyInclusion & Branching', () => 
     expect(branchMeta.sealedKeyScopes?.[parent.logId]).toBeDefined()
 
     const childOwner = await openDeviceSession(branch, ownerDev)
-    await childOwner.initializeBranchKeys(branch.groupEpochKeys, { authorTimestampMs: 41n })
+    await childOwner.initializeForkKeys(branch.groupEpochKeys, { authorTimestampMs: 41n })
 
     // Original recipient reads inherited blobs with original AAD; relabeling fails authentication.
     expect(await childOwner.content.get(blobEpoch0)).toEqual(bytes0)

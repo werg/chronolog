@@ -23,7 +23,7 @@ snapshots, commit) is small, already sliced and yields every ~20 ms.
 
 Moving the kernel itself would put ~30 synchronous getters (`topic`, `outcomes`, `revision`,
 frontier sets, execution state, ...) and every consumer (`ReplicaKernels`, admission passes, key
-groups, roster, read views, snapshots, branches) behind a mirrored-state proxy. Cutting at the
+groups, roster, read views, snapshots, forks) behind a mirrored-state proxy. Cutting at the
 invocation keeps every caller unchanged and makes the worker stateless with respect to consensus:
 it holds caches only.
 

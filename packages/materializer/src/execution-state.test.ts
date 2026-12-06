@@ -2,11 +2,11 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
   DEFAULT_RUNTIME_MANIFEST, effectiveGenesisHash, generateSigningKeyPair, genesisLogId,
-  operationIdDigest, signBranchOrigin,
+  operationIdDigest, signForkOrigin,
    type LogGenesis, type OperationCore,
 } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
-import { branchStateHash } from './branch-bootstrap.js'
+import { forkStateHash } from './fork-bootstrap.js'
 import { commitExecutionPartition, executionHandle, readExecutionPartitionSync, type OpExecutionEntry } from './execution-state.js'
 import { TopicKernel, type KernelOperationInput, type TopicKernelOptions } from './kernel.js'
 
@@ -156,17 +156,17 @@ describe('committed partitioned execution state', () => {
     })
     const bootstrap = casRef(await f.cas.put(utf8('authenticated encrypted origin payload'), [], 'public'))
     const { notes: _notes, elsewhere: _elsewhere, ...control } = f.genesis.initialTopics
-    const base: LogGenesis = { ...f.genesis, initialTopics: { ...control, $branches: {
-      bootstrap: { default: { ref: bootstrap, stateHash: branchStateHash({}, executionState.default), keyCommitment: 'f'.repeat(64) } },
+    const base: LogGenesis = { ...f.genesis, initialTopics: { ...control, $forks: {
+      bootstrap: { default: { ref: bootstrap, stateHash: forkStateHash({}, executionState.default), keyCommitment: 'f'.repeat(64) } },
     } } }
-    const signed = await signBranchOrigin({
+    const signed = await signForkOrigin({
       version: 1, parentLogId: genesisLogId(f.genesis), author: f.author.publicKeyBytes,
       authorTimestampMs: 100n, nonce: new Uint8Array(16), genesisHash: effectiveGenesisHash(base),
       sourceHistoryRef: casRef('1'.repeat(64)),
       sourceDerivation: { drvRef: casRef('2'.repeat(64)), outputRef: casRef('3'.repeat(64)), runtime: 'chronolog/replay/v1' },
     }, f.author.privateKey)
-    const genesis = { ...base, branch: { rootLogId: genesisLogId(f.genesis), origins: [signed] } }
-    const kernel = open({ genesis, cas: f.cas, branchInitialState: { topics: {}, executionState } })
+    const genesis = { ...base, fork: { rootLogId: genesisLogId(f.genesis), origins: [signed] } }
+    const kernel = open({ genesis, cas: f.cas, forkInitialState: { topics: {}, executionState } })
     expect(kernel.pendingDependencies).toEqual([])
     expect(kernel.authorLastOpId(author)).toBe(inherited)
     const controlOp = f.op(kernel.logId, 'child-public', 7n, '$mounts')

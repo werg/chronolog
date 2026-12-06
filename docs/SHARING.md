@@ -138,7 +138,7 @@ Transport the capsule through an outbox message or put it in public CAS and send
 
 ## Supported verification profiles and limits
 
-Public replay supports root logs, public operations (or the public control partition of a private log), open source history admission, and a bounded DAG of independently verified source observations. The replay commits its exact observation references; every observation read contributes a maintained semantic footprint, including absent reads. Trusted state-only bases, unsupported branch provenance and nested imports/history inclusions are rejected.
+Public replay supports root logs, public operations (or the public control partition of a private log), open source history admission, and a bounded DAG of independently verified source observations. The replay commits its exact observation references; every observation read contributes a maintained semantic footprint, including absent reads. Trusted state-only bases, unsupported fork provenance and nested imports/history inclusions are rejected.
 
 The sequence container carries at most one million operations in canonical pages of 64 signed-operation references; executing one exact interpretation cut currently permits at most 262,144 facts. Each signed entry is bounded to 4 MiB; authority commands apply their narrower schema bound. Authentication and reducer execution advance in independently bounded work units. Each actual resolved invocation must be metered within the declared source maximum. Custom `$reducers` code cannot bypass that check by installing an unmetered binding. Receiver memory limits also apply. Page transport does not make cold total work constant or authorize a producer-selected state checkpoint.
 

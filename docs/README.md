@@ -11,7 +11,7 @@
 
 - [Lifecycle of an operation](authored-operation-set.md): what happens to a write, from authoring offline to replication, replay after a late arrival, key rotation, snapshots and checkpoints.
 - [Log templates](TEMPLATES.md): creating many logs of one kind from one set of reducers, and upgrading them later.
-- [Branching and merging](BRANCHING.md): forking a log, deciding whether the fork keeps accepting parent operations, and cherry-picking or merging operations back.
+- [Forking and merging](FORKS.md): forking a log, deciding whether the fork keeps accepting parent operations, and cherry-picking or merging operations back.
 - [Verified sharing between logs](SHARING.md): letting one log use a result from another without trusting whoever relays it.
 - [Replication over Iroh](IROH.md): connecting two devices directly over QUIC.
 - [Browser storage](browser-storage.md): how a browser profile keeps its data in IndexedDB, shared safely across tabs.

@@ -130,7 +130,7 @@ components within it. A transaction can inspect immutable `tx.request`, `tx.requ
 working state of earlier component updates. Rejection discards all application writes and new intentions. A
 successful conflict-recording alternative is accepted with `conflictRecorded: true`.
 
-A logical request has a signed log/owner, immutable public or encrypted-group scope, author and command ID. Receipts preserve its canonical key across branch partition projections. Equivalent retries do not duplicate
+A logical request has a signed log/owner, immutable public or encrypted-group scope, author and command ID. Receipts preserve its canonical key across fork partition projections. Equivalent retries do not duplicate
 effects; conflicting semantic input under the same key is rejected. Effect IDs use that logical
 request, a deterministic slot and an explicit generation. A fresh generation is an explicit new
 intention. A command can call `ctx.effectId(slot, generation = 0)` to store the same identity in
@@ -146,7 +146,7 @@ The runtime never silently creates a new signed request after a later authority 
 
 `prepareInterpretationProposal` authenticates original facts and evaluates the production kernel in
 an isolated CAS overlay. Published proposals retain a bounded private dependency DAG, including
-code, observation references, original history and branch seeds. Receiving code validates the
+code, observation references, original history and fork seeds. Receiving code validates the
 published closure and recomputes the plan and execution. Mere local possession of an unlinked CAS
 object cannot repair an incomplete publication.
 

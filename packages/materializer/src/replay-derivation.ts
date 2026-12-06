@@ -15,7 +15,7 @@ import {
   type CasPartition, type ChronologDerivationNode, type ContentAddressedStore, hydrateCasRead
 } from '@chronolog/records'
 import { TopicKernel, compareInputOrder, combineHistoryDigests, computePartitionRoots, computeStateRoot, type KernelOperationInput, type VerifiedKernelFrontier } from './kernel.js'
-import { verifyBranchInitialState, type BranchInitialState } from './branch-bootstrap.js'
+import { verifyForkInitialState, type ForkInitialState } from './fork-bootstrap.js'
 import { executionCovered, executionView} from './execution-state.js'
 import { extendReplayHistory, putCoverage, putReplayHistory, readReplayHistory, readReplayHistoryHeaders, type ReplayHistoryHeader, type ReplayHistorySource } from './history.js'
 import { decodeMaterializedCache, encodeMaterializedCache, type KernelMaterializedCache } from './materialized-cache.js'
@@ -90,7 +90,7 @@ export interface ReplayCheckpoint {
   readonly cache: KernelMaterializedCache
   readonly snapshot: Pick<KernelMaterializedCache, 'topics' | 'executionState' | 'historyDigest' | 'historyDigests' | 'stateRoot'>
   readonly partitions: ReturnType<TopicKernel['partitionRoots']>
-  /** Exact covered op ids; branch genesis is a separate derivation input. */
+  /** Exact covered op ids; fork genesis is a separate derivation input. */
   readonly opIds: readonly string[]
 }
 
@@ -116,7 +116,7 @@ export interface ReplayCheckpointOptions {
   readonly evidence?: readonly AdmissionEvidence[]
   readonly pinnedFrontier?: PinnedFrontier | null
   readonly partition?: ReplayPartition
-  readonly branchInitialState?: BranchInitialState
+  readonly forkInitialState?: ForkInitialState
   readonly sandboxOptions?: QuickJsSandboxOptions
   /** Resume from a computation after independently verifying its complete ancestry. */
   readonly base?: ReplayCheckpointBase
@@ -186,12 +186,12 @@ async function materialize(kernel: TopicKernel, inputs: readonly KernelOperation
 
 async function replay(
   genesis: LogGenesis, cas: ContentAddressedStore, inputs: readonly KernelOperationInput[], context: ReplayContext,
-  sandboxOptions: QuickJsSandboxOptions = {}, branchInitialState?: BranchInitialState, base?: LoadedReplayBase, verifiedContext?: VerifiedObservationContext,
+  sandboxOptions: QuickJsSandboxOptions = {}, forkInitialState?: ForkInitialState, base?: LoadedReplayBase, verifiedContext?: VerifiedObservationContext,
 ): Promise<ReplayResult> {
   const refs = observationEvidenceRefs(context.evidence, bytesToHex(genesisLogId(genesis)))
   if (verifiedContext !== undefined && JSON.stringify(verifiedContext.refs) !== JSON.stringify(refs)) throw new Error('REPLAY_OBSERVATION_CONTEXT_MISMATCH')
   const observationContext = verifiedContext ?? (refs.length === 0 ? undefined : await new ObservationContextTracker().update(refs, { cas, fuelBudget: observationVerificationBudget(genesis.limits.maxFuel), maxMemoryBytes: genesis.limits.maxMemoryBytes, sandboxOptions }, false))
-  const opts = { ...sandboxOptionsOf(sandboxOptions), keyExposures: verifiedKeyExposures(context.evidence, bytesToHex(genesisLogId(genesis))), ...(observationContext === undefined ? {} : { observationContext }), genesis, cas, ...(branchInitialState === undefined ? {} : { branchInitialState }) }
+  const opts = { ...sandboxOptionsOf(sandboxOptions), keyExposures: verifiedKeyExposures(context.evidence, bytesToHex(genesisLogId(genesis))), ...(observationContext === undefined ? {} : { observationContext }), genesis, cas, ...(forkInitialState === undefined ? {} : { forkInitialState }) }
   const probe = new TopicKernel({ ...opts, blindHostMode: genesis.privateLog || context.partition === 'public' })
   const kernel = genesis.privateLog || base !== undefined ? new TopicKernel({ ...opts, blindHostMode: context.partition === 'public' }) : probe
   try {
@@ -229,14 +229,14 @@ async function replay(
 
 async function reuseMaterialized(
   genesis: LogGenesis, inputs: readonly KernelOperationInput[], context: ReplayContext, cas: ContentAddressedStore, kernel: TopicKernel | undefined,
-  branchInitialState?: BranchInitialState,
+  forkInitialState?: ForkInitialState,
 ): Promise<ReplayResult | null> {
   if (genesis.privateLog && context.partition === 'log') return null
   if (kernel !== undefined && JSON.stringify(kernel.keyExposures) !== JSON.stringify(verifiedKeyExposures(context.evidence, bytesToHex(genesisLogId(genesis))))) return null
   if (kernel !== undefined && JSON.stringify(kernel.observationContext?.refs ?? []) !== JSON.stringify(observationEvidenceRefs(context.evidence, bytesToHex(genesisLogId(genesis))))) return null
   if (kernel === undefined || kernel.logIdHex !== bytesToHex(genesisLogId(genesis)) || kernel.blindHostMode !== (context.partition === 'public') ||
       kernel.pendingDependencies.length > 0 || kernel.stuck !== null) return null
-  const seed = context.partition === 'public' ? { topics: {}, executionState: {} } : verifyBranchInitialState(genesis, branchInitialState ?? { topics: {}, executionState: {} })
+  const seed = context.partition === 'public' ? { topics: {}, executionState: {} } : verifyForkInitialState(genesis, forkInitialState ?? { topics: {}, executionState: {} })
   const initial = genesis.privateLog && context.partition === 'public'
     ? Object.fromEntries(Object.entries(genesis.initialTopics).filter(([topic]) => isControlTopic(topic)))
     : { ...genesis.initialTopics, ...seed.topics }
@@ -419,17 +419,17 @@ async function readBase(cas: ContentAddressedStore, ref: string, casPartition: C
   return value.computation
 }
 
-async function declaredOrigin(cas: ContentAddressedStore, drv: ChronologDerivationNode, casPartition: CasPartition): Promise<BranchInitialState | undefined> {
+async function declaredOrigin(cas: ContentAddressedStore, drv: ChronologDerivationNode, casPartition: CasPartition): Promise<ForkInitialState | undefined> {
   const named = validateReplayInputs(drv)
   if (named.origin === undefined) return undefined
   if (casPartition !== 'private') throw new Error('REPLAY_PUBLIC_PRIVATE_ORIGIN')
-  const origin = decodeRecord<BranchInitialState & { readonly format: string }>(await read(cas, named.origin, casPartition))
+  const origin = decodeRecord<ForkInitialState & { readonly format: string }>(await read(cas, named.origin, casPartition))
   if (origin.format !== 'chronolog-replay-origin/v2' || origin.topics === null || typeof origin.topics !== 'object' || origin.executionState === null ||
       typeof origin.executionState !== 'object' || Object.keys(origin).length !== 3) throw new Error('REPLAY_ORIGIN_INVALID')
   return { topics: origin.topics, executionState: origin.executionState }
 }
 
-async function inheritedOrigin(cas: ContentAddressedStore, computation: ComputationResult, casPartition: CasPartition): Promise<BranchInitialState | undefined> {
+async function inheritedOrigin(cas: ContentAddressedStore, computation: ComputationResult, casPartition: CasPartition): Promise<ForkInitialState | undefined> {
   let current = computation
   for (let depth = 0; depth < MAX_REPLAY_BASE_DEPTH; depth++) {
     const drv = decodeDerivationNode(await read(cas, current.drvRef, casPartition))
@@ -479,7 +479,7 @@ export async function createReplayCheckpoint(options: ReplayCheckpointOptions): 
     }
     const ids = new Set(base.headers.map(header => header.opId))
     inputs.push(...options.inputs.filter(input => !ids.has(bytesToHex(input.opId))))
-    let origin = options.branchInitialState
+    let origin = options.forkInitialState
     if (origin === undefined) {
       try { origin = await inheritedOrigin(options.cas, base.computation, casPartition) } catch (missing) {
         if (missing instanceof MissingDependencyError) throw error
@@ -491,7 +491,7 @@ export async function createReplayCheckpoint(options: ReplayCheckpointOptions): 
       ...fullOptions, inputs,
       evidence: options.evidence ?? base.context.evidence,
       pinnedFrontier: options.pinnedFrontier === undefined ? base.context.pinnedFrontier : options.pinnedFrontier,
-      ...(origin === undefined ? {} : { branchInitialState: origin }),
+      ...(origin === undefined ? {} : { forkInitialState: origin }),
       signedOperation: async id => signed.get(id) ?? await options.signedOperation(id),
     })
   }
@@ -545,8 +545,8 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
       cache: base.cache, snapshot: base.cache, partitions, opIds: base.cache.frontierOpIds,
     }
   }
-  const result = (base === undefined ? await reuseMaterialized(genesis, verifiedInputs, context, options.cas, options.materialized, options.branchInitialState) : null)
-    ?? await replay(genesis, options.cas, verifiedInputs, context, options.sandboxOptions, base === undefined ? options.branchInitialState : undefined, base)
+  const result = (base === undefined ? await reuseMaterialized(genesis, verifiedInputs, context, options.cas, options.materialized, options.forkInitialState) : null)
+    ?? await replay(genesis, options.cas, verifiedInputs, context, options.sandboxOptions, base === undefined ? options.forkInitialState : undefined, base)
   const outputRef = await storeOutput(options.cas, result, casPartition)
   const operationsRef = await putReplayHistory(options.cas, history, casPartition)
   // A state-based step's history is its own suffix; its coverage is the state's plus that suffix.
@@ -565,9 +565,9 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
     resources: resourcesRef,
   }
   if (base !== undefined) namedInputs.base = await storeBase(options.cas, base.computation, casPartition)
-  else if (options.branchInitialState !== undefined && (Object.keys(options.branchInitialState.topics).length > 0 || Object.keys(options.branchInitialState.executionState).length > 0)) {
+  else if (options.forkInitialState !== undefined && (Object.keys(options.forkInitialState.topics).length > 0 || Object.keys(options.forkInitialState.executionState).length > 0)) {
     if (casPartition !== 'private') throw new Error('REPLAY_PUBLIC_PRIVATE_ORIGIN')
-    namedInputs.origin = await blob(options.cas, encodeRecord({ format: 'chronolog-replay-origin/v2', ...options.branchInitialState }), casPartition)
+    namedInputs.origin = await blob(options.cas, encodeRecord({ format: 'chronolog-replay-origin/v2', ...options.forkInitialState }), casPartition)
   }
   const drv = await putDerivationNode(options.cas, {
     format: 'chronolog-drv/v2', profile: 'chronolog-replay-v1', fn: REPLAY_ENGINE_REF,
@@ -597,9 +597,9 @@ async function evaluateReplayStep(
   if (!equalBytes(await read(cas, drv.fn, casPartition), ENGINE_BYTES)) throw new Error('REPLAY_ENGINE_MISMATCH')
   const genesisBytes = await read(cas, named.genesis, casPartition)
   const genesis = decodeLogGenesis(genesisBytes)
-  // A branch origin authenticates a genesis rewrite, but this runner does not independently
+  // A fork origin authenticates a genesis rewrite, but this runner does not independently
   // verify its source computation. Neither a signed origin nor its state hash supplies that proof.
-  if (genesis.branch !== undefined || named.origin !== undefined) throw new Error('REPLAY_STRICT_BRANCH_PROVENANCE_UNSUPPORTED')
+  if (genesis.fork !== undefined || named.origin !== undefined) throw new Error('REPLAY_STRICT_BRANCH_PROVENANCE_UNSUPPORTED')
   if (drv.limits.maxMemoryBytes !== genesis.limits.maxMemoryBytes || drv.limits.maxFuel !== genesis.limits.maxFuel) throw new Error('REPLAY_LIMITS_MISMATCH')
   const context = await readContext(cas, named.context, casPartition)
   if (genesis.privateLog && context.partition === 'log' && casPartition !== 'private') throw new Error('REPLAY_PRIVATE_PARTITION_REQUIRED')
@@ -624,8 +624,8 @@ async function evaluateReplayStep(
     signed: signed.get(bytesToHex(input.opId))!, ...input.core.encryptionContext,
   })), casPartition)
   if (actualHistory !== named.history) throw new Error('REPLAY_HISTORY_MISMATCH')
-  const branchInitialState = await declaredOrigin(cas, drv, casPartition)
-  const result = await replay(genesis, cas, inputs, context, sandboxOptions, branchInitialState, base, observationContext)
+  const forkInitialState = await declaredOrigin(cas, drv, casPartition)
+  const result = await replay(genesis, cas, inputs, context, sandboxOptions, forkInitialState, base, observationContext)
   return { hash: parseCasRef(await storeOutput(cas, result, casPartition)), frontiers: result.frontiers }
 }
 

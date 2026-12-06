@@ -211,7 +211,7 @@ export interface KeyGroupTraceEvent {
 export interface KeyGroupsOptions {
   readonly logId: string
   readonly privateLog: boolean
-  /** Immutable original recipient keyboxes retained by a branch, keyed by source log id. */
+  /** Immutable original recipient keyboxes retained by a fork, keyed by source log id. */
   readonly sealedKeyScopes?: Readonly<Record<string, KeysTopicState>>
   readonly blindHostMode: boolean
   readonly device: ApplicationDevice
@@ -848,7 +848,7 @@ export class KeyGroups {
         if (await this.#openGroupEpochs(group, KEYS_REGISTRY, state)) unlockedAny = true
       }
     }
-    // A branch's ancestor boxes retain only their original recipients. These
+    // A fork's ancestor boxes retain only their original recipients. These
     // scoped keys are deliberately outside `$keys` admission/grant/rotation.
     if ((kernel.blindHostMode || !this.#o.privateLog) && (!this.#sealedKeyScopesScanned || retryMissingTrees)) {
       this.#sealedKeyScopesScanned = true

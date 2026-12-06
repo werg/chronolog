@@ -29,12 +29,12 @@ async function fixture(privateLog = false) {
     initialTopics: {
       $reducers: { runtime: { ...DEFAULT_RUNTIME_MANIFEST }, imports: { ...imports, counter: casRef(counter) }, topics: {
         $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
-        $branches: { module: 'chronolog/branches', export: 'registeredBranches' },
+        $forks: { module: 'chronolog/forks', export: 'registeredForks' },
         $seals: { module: 'chronolog/seals', export: 'monotonicSeals' }, counter: { module: 'counter' },
       } },
       $admission: { members: { [bytesToHex(owner.publicKeyBytes)]: member(owner, true), [bytesToHex(other.publicKeyBytes)]: member(other, true), [bytesToHex(writer.publicKeyBytes)]: member(writer, false) },
         logTargets: { sources: [{ logId: SOURCE_ID, topics: ['counter', '$admission', '$seals'], importsOnly: true }] } },
-      $branches: { branches: {} }, $seals: { reducers: {}, paths: {} },
+      $forks: { forks: {} }, $seals: { reducers: {}, paths: {} },
       ...(privateLog ? { $keys: { groups: { default: { policy: { maxOpsPerEpoch: 1 } } } } } : {}),
       counter: { values: [] },
     },

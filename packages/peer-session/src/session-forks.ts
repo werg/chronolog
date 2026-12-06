@@ -1,11 +1,11 @@
 /**
- * State-based branching, cooperative branch registry, cherry-picking, history inclusion, and
+ * State-based forking, cooperative fork registry, cherry-picking, history inclusion, and
  * following for `ApplicationSession`. Explicit-dependency collaborator matching `SessionAdmission`,
  * `KeyGroups`, and `SessionContent`.
  */
 import { bytesToHex } from '@chronolog/canonical'
 import { check } from '@chronolog/authority'
-import { assertValidPrivateReducersConfig, assertValidReducersConfig, canonicalJson, compareOperationOrder, decodeLogGenesis, decodeSignedOperation, encodeEncryptedEnvelope, encodeSignedOperation, isApplicationTopic, isControlTopic, normalizeSealsState, selfIdentifiedGroupOf, verifyBranchOrigin, verifySignedOperation, type JsonValue, type LogGenesis, controlFamilyTopic, controlFamilyGroupOf } from '@chronolog/protocol'
+import { assertValidPrivateReducersConfig, assertValidReducersConfig, canonicalJson, compareOperationOrder, decodeLogGenesis, decodeSignedOperation, encodeEncryptedEnvelope, encodeSignedOperation, isApplicationTopic, isControlTopic, normalizeSealsState, selfIdentifiedGroupOf, verifyForkOrigin, verifySignedOperation, type JsonValue, type LogGenesis, controlFamilyTopic, controlFamilyGroupOf } from '@chronolog/protocol'
 import {
   collectReducerModuleImports,
   putReplayHistory,
@@ -19,18 +19,18 @@ import {
   type ReplayHistoryEntry,
   type TopicKernel,
 } from '@chronolog/materializer'
-import { branchTopicBindings } from '@chronolog/materializer/branch-bootstrap'
+import { forkTopicBindings } from '@chronolog/materializer/fork-bootstrap'
 import { decodeDerivationNode, derivationInput, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import type { ApplicationDevice } from './device.js'
 import type { FactStore } from './fact-store.js'
 import type { KeyGroups } from './key-groups.js'
 import { keyedMapEntries, type KeyedMap } from '@chronolog/protocol'
 import { createLogGenesis } from './genesis.js'
-import { createBranchGenesis, inspectBranch, type BranchCheckpoint, type BranchInfo, type CreatedLogBranch, type ForkOptions, type LogTargetPolicy } from './branches.js'
+import { createForkGenesis, inspectFork, type ForkCheckpoint, type ForkInfo, type CreatedLogFork, type ForkOptions, type LogTargetPolicy } from './forks.js'
 import { inputOwnership } from './cas-ownership.js'
-import { branchDataNodes } from './branch-cas.js'
-import { projectBranchExecutionState } from './branch-execution.js'
-import { planBranchGroupRecipients } from './branch-recipients.js'
+import { forkDataNodes } from './fork-cas.js'
+import { projectForkExecutionState } from './fork-execution.js'
+import { planForkGroupRecipients } from './fork-recipients.js'
 import type { ApplicationOperation, ApplicationSubmission, MaterializedOperation } from './operation.js'
 import type { KeysTopicState, MemberRecord, SessionCasNode, SessionFacts, SimulationResult } from './session-model.js'
 import type { CommandOptions as OpOptions, MaterializedRevision } from './session-types.js'
@@ -43,7 +43,7 @@ const opFields = (o: OpOptions) => ({
   ...(o.assumptions === undefined ? {} : { assumptions: o.assumptions }),
 })
 
-export interface SessionBranchesDeps {
+export interface SessionForksDeps {
   readonly logId: string
   readonly applicationId: string
   readonly genesis: LogGenesis
@@ -71,13 +71,13 @@ export interface SessionBranchesDeps {
   readonly retryMaterialization: () => Promise<void>
 }
 
-export class SessionBranches {
-  readonly #d: SessionBranchesDeps
+export class SessionForks {
+  readonly #d: SessionForksDeps
 
-  constructor(deps: SessionBranchesDeps) { this.#d = deps }
+  constructor(deps: SessionForksDeps) { this.#d = deps }
 
   /** Verified identity and origin of this log, available without disclosing private state. */
-  info(): BranchInfo { return inspectBranch(this.#d.genesis) }
+  info(): ForkInfo { return inspectFork(this.#d.genesis) }
 
   /** The base a checkpoint resumes from: an accepted derivation, else an adopted state without history. */
   #base(): { readonly base: ReplayCheckpointBase } | Record<string, never> {
@@ -125,7 +125,7 @@ export class SessionBranches {
   }
 
   /** Derive source state, apply the origin rewrite, and create a separately governed child. */
-  async fork(options: ForkOptions = {}): Promise<CreatedLogBranch> {
+  async fork(options: ForkOptions = {}): Promise<CreatedLogFork> {
     await this.#d.flushPending()
     return this.#d.serial(async () => {
       const kernel = this.#d.kernel()
@@ -135,9 +135,9 @@ export class SessionBranches {
       check(options.expectedStateRoot === undefined || snapshot.stateRoot === options.expectedStateRoot, 'BRANCH_SOURCE_CHANGED')
       const mode = options.mode ?? 'closed'
       const sourceConfig = assertValidReducersConfig(snapshot.topics.$reducers)
-      const sourceBindings = branchTopicBindings(snapshot.topics, this.#d.genesis.privateLog)
+      const sourceBindings = forkTopicBindings(snapshot.topics, this.#d.genesis.privateLog)
       const suppliedOrigin = options.origin === undefined ? null : options.origin instanceof Uint8Array ? decodeLogGenesis(options.origin) : options.origin
-      const originBindings = suppliedOrigin === null ? {} : branchTopicBindings(suppliedOrigin.initialTopics, suppliedOrigin.privateLog)
+      const originBindings = suppliedOrigin === null ? {} : forkTopicBindings(suppliedOrigin.initialTopics, suppliedOrigin.privateLog)
       const selected: readonly string[] = options.topics ?? Object.keys(sourceBindings).filter(topic => isApplicationTopic(topic) && (suppliedOrigin === null || originBindings[topic] !== undefined))
       check(selected.length === new Set(selected).size && selected.every(topic => !isControlTopic(topic) && sourceBindings[topic] !== undefined), 'BRANCH_TOPIC_SELECTION_INVALID')
       // The standard follow rule stores its exact topic allowlist in public admission state.
@@ -148,14 +148,14 @@ export class SessionBranches {
         ...this.#base(),
       })
       check(checkpoint.snapshot.stateRoot === snapshot.stateRoot && checkpoint.snapshot.historyDigest === snapshot.historyDigest, 'BRANCH_SOURCE_REPLAY_MISMATCH')
-      const sourceCheckpoint: BranchCheckpoint = { historyRef: checkpoint.historyRef, derivation: { ...checkpoint.derivation } }
+      const sourceCheckpoint: ForkCheckpoint = { historyRef: checkpoint.historyRef, derivation: { ...checkpoint.derivation } }
       const publication = await this.#d.cas.beginPublication()
       try {
         const creator = {
           publicKey: this.#d.device.identity.publicKey, wrapKey: this.#d.device.wrapKey.publicKey,
           reader: true, writer: true, administrator: true, publisher: true,
         }
-        const fresh = options.origin === undefined ? await createLogGenesis({ creator, privateLog: this.#d.genesis.privateLog, enableBranches: true }) : null
+        const fresh = options.origin === undefined ? await createLogGenesis({ creator, privateLog: this.#d.genesis.privateLog, enableForks: true }) : null
         const origin = fresh?.genesis ?? suppliedOrigin!
         check(mode !== 'open' || origin.privateLog === this.#d.genesis.privateLog, 'BRANCH_FOLLOW_PARTITION_MISMATCH')
         if (fresh !== null) await publication.cas.putManyVerified(fresh.casNodes)
@@ -196,7 +196,7 @@ export class SessionBranches {
         }
         Object.assign(topics, structuredClone(options.rewrite ?? {}))
         for (const topic of options.removeTopics ?? []) delete topics[topic]
-        const registry = this.#d.genesis.initialTopics.$branches as Readonly<Record<string, JsonValue>> | undefined
+        const registry = this.#d.genesis.initialTopics.$forks as Readonly<Record<string, JsonValue>> | undefined
         const sealedKeyScopes: JsonValue = {
           ...((registry?.sealedKeyScopes ?? {}) as Readonly<Record<string, JsonValue>>),
           ...(this.#d.genesis.privateLog ? { [this.#d.logId]: await this.#d.keyGroups.retainedReadScope() as unknown as JsonValue } : {}),
@@ -222,7 +222,7 @@ export class SessionBranches {
             ...(privateConfig.unmetered === undefined ? {} : { unmetered: privateConfig.unmetered.filter(ref => privateRoots.has(parseCasRef(ref))) }) } as unknown as JsonValue
         }
         topics.$reducers = { ...config, imports: publicImports } as unknown as JsonValue
-        const destinationBindings = branchTopicBindings(topics, origin.privateLog)
+        const destinationBindings = forkTopicBindings(topics, origin.privateLog)
         for (const topic of selected) if (!options.removeTopics?.includes(topic)) {
           check(destinationBindings[topic] !== undefined, `BRANCH_DESTINATION_REDUCER_REQUIRED:${topic}`)
         }
@@ -231,7 +231,7 @@ export class SessionBranches {
           check(config.topics.$admission?.module === 'chronolog/admission', 'BRANCH_CUSTOM_ADMISSION_REQUIRES_TARGET_POLICY')
           topics.$admission = { ...admission, logTargets: {
             sources: mode === 'open' ? [{ logId: this.#d.logId, topics: selected.filter(topic => destinationBindings[topic] !== undefined) }] : [],
-            ...(config.topics.$branches === undefined ? {} : { registryTopic: '$branches' }),
+            ...(config.topics.$forks === undefined ? {} : { registryTopic: '$forks' }),
           } }
         }
         if (origin.privateLog) {
@@ -252,7 +252,7 @@ export class SessionBranches {
             groups[group] ??= { distribution: source?.distribution ?? 'flat', policy: { ...source?.policy }, currentEpoch: -1, epochs: {} }
           }
           groups.default ??= { currentEpoch: -1, epochs: {} }
-          const recipients = planBranchGroupRecipients({
+          const recipients = planForkGroupRecipients({
             groupIds: Object.keys(groups), childReaders: readers,
             ...(readers.includes(this.#d.device.identity.publicKey) ? { creator: this.#d.device.identity.publicKey } : {}),
             sourceKeys: snapshot.topics.$keys as unknown as KeysTopicState,
@@ -263,24 +263,24 @@ export class SessionBranches {
         check(options.execution === undefined || options.execution === 'project' || options.execution === 'reset', 'BRANCH_EXECUTION_POLICY_INVALID')
         const copied = [...new Set([...selected, ...inheritedMetadata])].filter(topic => destinationBindings[topic] !== undefined && !options.removeTopics?.includes(topic))
         await kernel.commitExecutionState()
-        const projectedExecution = await projectBranchExecutionState(publication.cas, {
+        const projectedExecution = await projectForkExecutionState(publication.cas, {
           source: kernel.executionState, sourceTopics: snapshot.topics, sourcePrivate: this.#d.genesis.privateLog,
           destinationTopics: topics, destinationPrivate: origin.privateLog, topics: copied,
           guardTopics: copied.filter(topic => snapshot.topics[topic] !== undefined && topics[topic] !== undefined && canonicalJson(snapshot.topics[topic]) === canonicalJson(topics[topic])),
           guards: options.execution ?? 'project',
         })
         const executionState: Record<string, string> = { ...projectedExecution, ...origin.executionState }
-        const selectedNodes = await branchDataNodes(this.#d.cas, { ...topics, retainedKeyScopes: sealedKeyScopes }, [
+        const selectedNodes = await forkDataNodes(this.#d.cas, { ...topics, retainedKeyScopes: sealedKeyScopes }, [
           ...closure.roots, ...privateRoots, ...Object.values(executionState).map(parseCasRef), ...(options.resourceRoots ?? []).map(parseCasRef),
         ])
         const casNodes = origin.privateLog ? selectedNodes : selectedNodes.map(node => ({ ...node, partition: 'public' as const }))
         const maxTimestamp = kernel.exportMaterializedCache({ suffix: false }).frontierMaxTimestampMs
-        const parentOrigin = this.#d.genesis.branch?.origins.at(-1)
-        const originTimestamp = parentOrigin === undefined ? 0n : verifyBranchOrigin(parentOrigin).core.authorTimestampMs
+        const parentOrigin = this.#d.genesis.fork?.origins.at(-1)
+        const originTimestamp = parentOrigin === undefined ? 0n : verifyForkOrigin(parentOrigin).core.authorTimestampMs
         const minimum = (originTimestamp > maxTimestamp ? originTimestamp : maxTimestamp) + 1n
         const timestamp = options.authorTimestampMs ?? (BigInt(Date.now()) > minimum ? BigInt(Date.now()) : minimum)
         check(timestamp >= minimum, 'BRANCH_ORIGIN_PRECEDES_SOURCE')
-        const branch = await createBranchGenesis({
+        const fork = await createForkGenesis({
           parent: this.#d.genesis, identity: this.#d.device.identity, initialTopics: topics, privateLog: origin.privateLog, limits: origin.limits,
           executionState,
           sourceStateRoot: snapshot.stateRoot, sourceHistoryDigest: snapshot.historyDigest, sourceCheckpoint,
@@ -293,7 +293,7 @@ export class SessionBranches {
         })
         // The returned origin owns its serialized bytes; source audit inputs have separate owners.
         await publication.finish()
-        return branch
+        return fork
       } catch (error) { await publication.abort(); throw error }
     })
   }
@@ -321,7 +321,7 @@ export class SessionBranches {
 
   /** Install fresh keys and provision each group to its explicitly planned destination audience. */
   async initializeKeys(keys: Readonly<Record<string, Uint8Array>>, options: OpOptions = {}): Promise<readonly MaterializedOperation[]> {
-    check(this.#d.genesis.branch !== undefined, 'BRANCH_REQUIRED')
+    check(this.#d.genesis.fork !== undefined, 'BRANCH_REQUIRED')
     for (const [group, key] of Object.entries(keys)) await this.#d.installEpochKey(0, key, group)
     await this.#d.retryMaterialization()
     const results: MaterializedOperation[] = []
@@ -356,8 +356,8 @@ export class SessionBranches {
     return this.#d.submit({
       visibility: 'public', awaitMaterialized: true, ...opFields(options),
       updates: [
-        { topic: '$reducers', input: { imports: { 'chronolog/admission': STANDARD_MODULE_IMPORTS['chronolog/admission']!, 'chronolog/branches': STANDARD_MODULE_IMPORTS['chronolog/branches']! }, topics: { $branches: { module: 'chronolog/branches', export: 'registeredBranches' } } } },
-        { topic: '$admission', input: { action: 'setLogTargets', policy: { ...prior, sources: prior.sources ?? [], registryTopic: '$branches' } } },
+        { topic: '$reducers', input: { imports: { 'chronolog/admission': STANDARD_MODULE_IMPORTS['chronolog/admission']!, 'chronolog/forks': STANDARD_MODULE_IMPORTS['chronolog/forks']! }, topics: { $forks: { module: 'chronolog/forks', export: 'registeredForks' } } } },
+        { topic: '$admission', input: { action: 'setLogTargets', policy: { ...prior, sources: prior.sources ?? [], registryTopic: '$forks' } } },
       ],
     })
   }
@@ -368,9 +368,9 @@ export class SessionBranches {
 
   /** A verified child origin becomes a parent-community notice; this grants no merge permission. */
   register(input: { readonly genesisBytes: Uint8Array; readonly label?: string }, options: OpOptions = {}): Promise<ApplicationOperation> {
-    const info = inspectBranch(input.genesisBytes)
+    const info = inspectFork(input.genesisBytes)
     check(info.parentLogId === this.#d.logId && info.originHash !== undefined, 'BRANCH_PARENT_MISMATCH')
-    return this.#d.submit({ visibility: 'public', awaitMaterialized: true, ...opFields(options), updates: [{ topic: '$branches', input: {
+    return this.#d.submit({ visibility: 'public', awaitMaterialized: true, ...opFields(options), updates: [{ topic: '$forks', input: {
       command: 'register', arguments: { logId: info.logId, parentLogId: info.parentLogId, originHash: info.originHash,
         ...(input.label === undefined ? {} : { label: input.label }),
       },
@@ -378,7 +378,7 @@ export class SessionBranches {
   }
 
   setStatus(input: { readonly logId: string; readonly action: 'include' | 'close' | 'select'; readonly opIds?: readonly string[] }, options: OpOptions = {}): Promise<ApplicationOperation> {
-    return this.#d.submit({ visibility: 'public', awaitMaterialized: true, ...opFields(options), updates: [{ topic: '$branches', input: { command: input.action, arguments: { logId: input.logId, ...(input.opIds === undefined ? {} : { opIds: input.opIds }) } } }] })
+    return this.#d.submit({ visibility: 'public', awaitMaterialized: true, ...opFields(options), updates: [{ topic: '$forks', input: { command: input.action, arguments: { logId: input.logId, ...(input.opIds === undefined ? {} : { opIds: input.opIds }) } } }] })
   }
 
   /** Export immutable signed originals, in canonical order, without shipping unrelated history. */
@@ -441,7 +441,7 @@ export class SessionBranches {
       visibility: original.core.visibility, updates: original.core.updates, importedFrom: signed, awaitMaterialized: true,
       assumptions: { checks: [
         { kind: 'topic_revision', topic: '$admission', lastOpId: await this.#d.topicLastOpId('$admission') },
-        { kind: 'topic_revision', topic: '$branches', lastOpId: await this.#d.topicLastOpId('$branches') },
+        { kind: 'topic_revision', topic: '$forks', lastOpId: await this.#d.topicLastOpId('$forks') },
       ] },
     })
   }
@@ -461,7 +461,7 @@ export class SessionBranches {
       ...(visibility === 'encrypted' ? { keyGroup: [...groups][0]! } : {}),
       assumptions: { checks: [
         { kind: 'topic_revision', topic: '$admission', lastOpId: await this.#d.topicLastOpId('$admission') },
-        { kind: 'topic_revision', topic: '$branches', lastOpId: await this.#d.topicLastOpId('$branches') },
+        { kind: 'topic_revision', topic: '$forks', lastOpId: await this.#d.topicLastOpId('$forks') },
       ] },
     }
   }

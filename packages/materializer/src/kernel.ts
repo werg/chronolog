@@ -76,7 +76,7 @@ import {
   hashDomainSync,
   hexToBytes,
 } from '@chronolog/canonical'
-import { assertValidPrivateReducersConfig, assertValidReducersConfig, canonicalJson, checkRuntimeManifestCompatibility, checkSealsMonotonicity, claimId, compareOperationOrder, decodeLogGenesis, DEFAULT_RUNTIME_MANIFEST, encodeCanonicalJsonCbor, encodeLogGenesis, genesisLogId, verifyClaim, verifyImportedOperation, verifyBranchOrigin, isControlTopic, isApplicationTopic, isSigningPublicKeyHex, MAX_PRIVATE_REDUCER_CAS_NODES, MAX_PRIVATE_REDUCER_INLINE_BYTES, normalizeJsonValue, normalizeSealsState, selfIdentifiedGroupOf, operationIdDigest, ProtocolError, type ExecutionState, type LogGenesis, type JsonValue, type NormalizedSpecSeal, type OperationAssumption, type OperationCore, type OperationVisibility, type ImportedOperation, type ReducersConfig, type RuntimeManifest, type SignedClaim } from '@chronolog/protocol'
+import { assertValidPrivateReducersConfig, assertValidReducersConfig, canonicalJson, checkRuntimeManifestCompatibility, checkSealsMonotonicity, claimId, compareOperationOrder, decodeLogGenesis, DEFAULT_RUNTIME_MANIFEST, encodeCanonicalJsonCbor, encodeLogGenesis, genesisLogId, verifyClaim, verifyImportedOperation, verifyForkOrigin, isControlTopic, isApplicationTopic, isSigningPublicKeyHex, MAX_PRIVATE_REDUCER_CAS_NODES, MAX_PRIVATE_REDUCER_INLINE_BYTES, normalizeJsonValue, normalizeSealsState, selfIdentifiedGroupOf, operationIdDigest, ProtocolError, type ExecutionState, type LogGenesis, type JsonValue, type NormalizedSpecSeal, type OperationAssumption, type OperationCore, type OperationVisibility, type ImportedOperation, type ReducersConfig, type RuntimeManifest, type SignedClaim } from '@chronolog/protocol'
 import {
   computeCasHash,
   decodeCasNode,
@@ -98,7 +98,7 @@ import { computeFrozenTopicsPure } from './topic-constraints.js'
 import type { KernelTraceEvent } from './kernel-trace.js'
 import { jsonDigest } from './json-tree.js'
 import { filterPublicTopics, PartitionPolicy, type TopicVisibilityFilter } from './partition-policy.js'
-import { branchBootstrapGroups, verifyBranchInitialState, type BranchInitialState } from './branch-bootstrap.js'
+import { forkBootstrapGroups, verifyForkInitialState, type ForkInitialState } from './fork-bootstrap.js'
 import {
   allExecutionView,
   coreExecutionHandle,
@@ -690,8 +690,8 @@ export interface TopicKernelOptions extends QuickJsSandboxOptions {
   readonly cas: ContentAddressedStore
   /** When true (e.g. blind Cloudflare Worker), only public-control operations are replayed. */
   readonly blindHostMode?: boolean
-  /** Decrypted branch-origin partitions, verified against the immutable genesis commitments. */
-  readonly branchInitialState?: BranchInitialState
+  /** Decrypted fork-origin partitions, verified against the immutable genesis commitments. */
+  readonly forkInitialState?: ForkInitialState
   readonly snapshotInterval?: number
   readonly policyContextDigest?: string
   readonly observationContext?: VerifiedObservationContext
@@ -958,7 +958,7 @@ export class TopicKernel {
   readonly #keyExposureValues: Readonly<Record<string, JsonValue>>
   readonly observationContext: VerifiedObservationContext | undefined
   readonly #policyContextDigest: string
-  readonly #missingBranchGroups: Map<string, string>
+  readonly #missingForkGroups: Map<string, string>
 
   readonly #interpreter: InterpreterStrategy
   readonly #partitionPolicy: PartitionPolicy
@@ -1113,7 +1113,7 @@ export class TopicKernel {
     this.#topics = this.blindHostMode && this.genesis.privateLog
       ? filterPublicTopics(structuredClone(this.genesis.initialTopics))
       : structuredClone(this.genesis.initialTopics)
-    const seed = this.blindHostMode ? { topics: {}, executionState: {} } : verifyBranchInitialState(this.genesis, options.branchInitialState ?? { topics: {}, executionState: {} })
+    const seed = this.blindHostMode ? { topics: {}, executionState: {} } : verifyForkInitialState(this.genesis, options.forkInitialState ?? { topics: {}, executionState: {} })
     Object.assign(this.#topics, seed.topics)
     this.#assertSupportedRuntime(reducersConfigOf(this.#topics.$reducers))
     this.#executionState = { ...this.genesis.executionState, ...seed.executionState }
@@ -1122,8 +1122,8 @@ export class TopicKernel {
     const missing = new Map<string, string>()
     extractCasHashes(this.#topics, this.#immutableInputRoots)
     this.#immutableInputRoots.add(interpretationBinding(this.genesis).module.slice(11))
-    for (const signed of this.genesis.branch?.origins ?? []) {
-      const origin = verifyBranchOrigin(signed).core
+    for (const signed of this.genesis.fork?.origins ?? []) {
+      const origin = verifyForkOrigin(signed).core
       this.#immutableInputRoots.add(origin.sourceHistoryRef.slice(11))
       this.#immutableInputRoots.add(origin.sourceDerivation.drvRef.slice(11))
       this.#immutableInputRoots.add(origin.sourceDerivation.outputRef.slice(11))
@@ -1132,10 +1132,10 @@ export class TopicKernel {
       ...Object.keys(seed.topics).map(topic => groupOfTopic(this.genesis.initialTopics, topic)),
       ...Object.keys(seed.executionState),
     ])
-    for (const [group, descriptor] of Object.entries(branchBootstrapGroups(this.genesis))) {
+    for (const [group, descriptor] of Object.entries(forkBootstrapGroups(this.genesis))) {
       if (!seededGroups.has(group)) missing.set(group, descriptor.ref.slice(11))
     }
-    this.#missingBranchGroups = missing
+    this.#missingForkGroups = missing
     this.#topicHashes = computeTopicHashes(this.#topics)
     this.#stateRoot = stateRootFromHashes(this.genesis.privateLog, this.#topics, this.#topicHashes, this.#executionState)
     extractReducerCasHashes(this.#topics, this.#historicalReducerRoots)
@@ -1615,7 +1615,7 @@ export class TopicKernel {
       ...this.#pendingDependencies,
       ...this.#admissionMissing,
       ...[...this.#parked].map(opId => `history/${opId}`),
-      ...(!this.blindHostMode ? [...this.#missingBranchGroups.values()].map(hash => `cas/${hash}`) : []),
+      ...(!this.blindHostMode ? [...this.#missingForkGroups.values()].map(hash => `cas/${hash}`) : []),
     ])].sort()
   }
 
@@ -2070,12 +2070,12 @@ export class TopicKernel {
   }
 
   /** A verified complete partition resumes from its state, without its origin's plaintext seed. */
-  #restoreBranchAvailability(): void {
+  #restoreForkAvailability(): void {
     const held = new Set([
       ...Object.keys(this.#executionState),
       ...Object.keys(this.#topics).filter(topic => !isControlTopic(topic)).map(topic => groupOfTopic(this.#topics, topic)),
     ])
-    for (const group of held) this.#missingBranchGroups.delete(group)
+    for (const group of held) this.#missingForkGroups.delete(group)
   }
 
   /**
@@ -2131,7 +2131,7 @@ export class TopicKernel {
     this.#basePublicExecutionRef = this.#executionState[PUBLIC_PARTITION] ?? ''
     this.#topics = this.blindHostMode && this.genesis.privateLog ? filterPublicTopics(structuredClone(cache.topics)) : structuredClone(cache.topics)
     this.#topicHashes = computeTopicHashes(this.#topics)
-    this.#restoreBranchAvailability()
+    this.#restoreForkAvailability()
     this.#resetLogs()
     this.#historyDigests = new Map(Object.entries(cache.historyDigests))
     this.#stateRoot = cache.stateRoot
@@ -2692,7 +2692,7 @@ export class TopicKernel {
       const part = this.#livePartition(candidate.liveExecution, candidate.executionState, partition)
       mutatedPart = part
       execMark = part.mark()
-      const order = { generation: this.genesis.branch?.origins.length ?? 0, opId: opIdHex, author: authorHex, authorTimestampMs: core.authorTimestampMs.toString() }
+      const order = { generation: this.genesis.fork?.origins.length ?? 0, opId: opIdHex, author: authorHex, authorTimestampMs: core.authorTimestampMs.toString() }
       const receipt: ExecutionReceipt = {
         outcome: step.outcome.outcome, code: step.outcome.rejectionCode, stamp: order,
         topics: [...delta.topics].sort(), logId: sourceLogId, operationId: core.operationId, requestKey: ownHandle,
@@ -2772,7 +2772,7 @@ export class TopicKernel {
     }
     const group = privateLog && core.visibility === 'encrypted' ? core.encryptionContext!.group : null
     if (group !== null) {
-      const missing = this.#missingBranchGroups.get(group)
+      const missing = this.#missingForkGroups.get(group)
       if (missing !== undefined) return { kind: 'missing', dependency: `cas/${missing}` }
     }
     // Partition whose rolling history digest this op advances (CRDT contract §4).
@@ -2855,7 +2855,7 @@ export class TopicKernel {
     }
 
     let verifiedImport: ImportedOperation | null
-    try { verifiedImport = verifyImportedOperation(core) } catch { return reject('branch:invalid_provenance') }
+    try { verifiedImport = verifyImportedOperation(core) } catch { return reject('fork:invalid_provenance') }
     const view: OpView = {
       ...writeAccess.visibility,
       executionState: this.#executionViewOf(work.liveExecution, work.executionState, group ?? PUBLIC_PARTITION),
@@ -2874,7 +2874,7 @@ export class TopicKernel {
       ...(verifiedImport === null ? {} : { source: verifiedImport }),
     }
     const ownEffects = this.#effectUpdates(core, opIdHex)
-    if (this.#hasExistingEffect(stateView, ownEffects)) return reject('branch:already_imported')
+    if (this.#hasExistingEffect(stateView, ownEffects)) return reject('fork:already_imported')
 
     if (core.assumptions !== undefined && core.assumptions.checks.length > 0) {
       const failure = await this.#checkAssumptions(work, op)
@@ -3385,7 +3385,7 @@ export class TopicKernel {
    * Validate the content-addressed verification evidence (`drv`, harness/params, `VerifyResultNode`,
    * and Lean `buildDrv` source linkage) for a single active `(topic, specId)` binding.
    * Shared by BOTH `#checkSpecSealsInLoop` (on `$reducers`/`$seals` writes) AND
-   * `#checkVerificationFrozen` (pre-execution guard catching unverified genesis/branch seals!).
+   * `#checkVerificationFrozen` (pre-execution guard catching unverified genesis/fork seals!).
    */
   async #validateSpecEvidence(
     cfg: ReducersConfig,
@@ -3681,7 +3681,7 @@ export class TopicKernel {
    * 1. Reject writes to any topic whose active binding has a currently refuted sealed-spec
    *    verification (or Lean build claim) under `onRefuted: 'freeze'` or `$admission.mode === 'paranoid'`.
    * 2. Verify that any active `$seals.specs[topic]` (including seals declared directly in raw or
-   *    branch genesis!) has matching CAS verification evidence before executing the reducer
+   *    fork genesis!) has matching CAS verification evidence before executing the reducer
    *    (memoized per `(reducers, seals, topic)` so steady-state overhead is O(1)).
    */
   /**

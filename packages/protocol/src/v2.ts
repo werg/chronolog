@@ -17,7 +17,7 @@ import {
 import { ProtocolError, protocolInvariant } from './errors.js'
 import { domainSeparatedBytes, signDomain, verifyDomain, verifyMLDSA65Sync, type ProtocolDomain } from './primitives.js'
 import { bytesToHex, hexToBytes } from './bytes.js'
-import { branchLineageFromCbor, branchLineageToCbor, verifyBranchLineage, type BranchLineage, type GenesisLineage } from './branches.js'
+import { forkLineageFromCbor, forkLineageToCbor, verifyForkLineage, type ForkLineage, type GenesisLineage } from './forks.js'
 
 export const V2_OP_DOMAIN = 'chronolog/op/v1' as unknown as ProtocolDomain
 export const CONTROL_TOPICS = Object.freeze([
@@ -29,7 +29,7 @@ export const CONTROL_TOPICS = Object.freeze([
   '$retention',
   '$mounts',
   '$builders',
-  '$branches',
+  '$forks',
   '$observations',
   '$exports',
   '$authority',
@@ -365,7 +365,7 @@ export interface LogGenesis {
   /** Initial public execution state. Private roots travel inside authenticated encrypted origin state. */
   readonly executionState?: ExecutionState
   /** Authenticated Merkle lineage of ordinary, independently governed origins. */
-  readonly branch?: BranchLineage
+  readonly fork?: ForkLineage
 }
 
 export interface TopicUpdate {
@@ -910,9 +910,9 @@ export function encodeLogGenesis(genesis: LogGenesis): Uint8Array {
     'SCHEMA_INVALID', 'Genesis execution state must contain exactly the public CAS root')
     map.set(6n, genesis.executionState.public)
   }
-  if (genesis.branch !== undefined) {
-    verifyBranchLineage(genesis.branch, effectiveGenesisHash(genesis))
-    map.set(5n, branchLineageToCbor(genesis.branch, false))
+  if (genesis.fork !== undefined) {
+    verifyForkLineage(genesis.fork, effectiveGenesisHash(genesis))
+    map.set(5n, forkLineageToCbor(genesis.fork, false))
   }
   return encodeCanonicalCbor(map)
 }
@@ -954,7 +954,7 @@ export function decodeLogGenesis(bytes: Uint8Array): LogGenesis {
       maxFuel: num(limitsMap.get(3n)),
     },
     salt: salt.slice(),
-    ...(map.has(5n) ? { branch: branchLineageFromCbor(map.get(5n)!, false) } : {}),
+    ...(map.has(5n) ? { fork: forkLineageFromCbor(map.get(5n)!, false) } : {}),
     ...(map.has(6n) ? { executionState: { public: map.get(6n) as string } } : {}),
     ...(map.has(7n) ? { interpretation: normalizeInterpretationBinding(cborToJson(map.get(7n)!)) } : {}),
     ...(map.has(8n) ? { executionEnvironment: map.get(8n) as 'on-log' } : {}),
@@ -968,18 +968,18 @@ export function genesisLogId(genesis: LogGenesis | Uint8Array): Uint8Array {
   return lineage.logIds[lineage.logIds.length - 1]!.slice()
 }
 
-/** Hash the effective child genesis, before attaching its Merkle branch proof. */
+/** Hash the effective child genesis, before attaching its Merkle fork proof. */
 export function effectiveGenesisHash(genesis: LogGenesis): Uint8Array {
-  const { branch: _branch, ...base } = genesis
+  const { fork: _fork, ...base } = genesis
   return hashDomainSync('genesis', encodeLogGenesis(base))
 }
 
-/** Verify branch signatures and return the root, ancestors and current identity. */
+/** Verify fork signatures and return the root, ancestors and current identity. */
 export function genesisLineage(genesis: LogGenesis | Uint8Array): GenesisLineage {
   const decoded = genesis instanceof Uint8Array ? decodeLogGenesis(genesis) : genesis
   if (!(genesis instanceof Uint8Array)) encodeLogGenesis(decoded)
   const baseHash = effectiveGenesisHash(decoded)
-  if (decoded.branch !== undefined) return verifyBranchLineage(decoded.branch, baseHash)
+  if (decoded.fork !== undefined) return verifyForkLineage(decoded.fork, baseHash)
   return { rootLogId: baseHash, logIds: [baseHash.slice()] }
 }
 
