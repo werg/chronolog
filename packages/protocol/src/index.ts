@@ -16,11 +16,7 @@ export * from './invitation.js'
 export * from './receive-bridge.js'
 export * from './interpretation.js'
 export * from './revision-evidence.js'
-export * from './epoch-handoff.js'
 
-export * from './protocol-message.js'
 
-export * from './protocol-value.js'
 
-export * from './protocol-checkpoint.js'
 export * from './request-selection.js'

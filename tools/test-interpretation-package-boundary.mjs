@@ -18,40 +18,55 @@ const probe = `
 import assert from 'node:assert/strict';
 import { importSigningPrivateKey } from '@chronolog/authority';
 import * as authority from '@chronolog/authority/interpretation';
-import { MemoryBytesStore } from '@chronolog/peer-session';
+import { signSettlementStatement } from '@chronolog/authority/settlement';
+import { MemoryBytesStore, openApplicationDevice, createLogGenesis, createApplicationSession, decodeSignedOperation } from '@chronolog/peer-session';
 import * as native from '@chronolog/peer-session/native';
-const ref = value => value.toString(16).padStart(64, '0');
+import * as consensus from '@chronolog/peer-session/consensus';
 const key = await importSigningPrivateKey(new Uint8Array(32).fill(91));
 const signer = Buffer.from(key.publicKey()).toString('hex');
-const revision = { format: 'chronolog-topic-revision/v1', logId: ref(1), topic: 'application', definition: ref(2),
-  input: ref(3), plan: ref(4), completeState: ref(5), outcomes: ref(6), effectIntentions: ref(7), visibility: 'public' };
-const configuration = { format: 'chronolog-decision-configuration/v1', logId: ref(1), topic: 'application',
-  profile: 'raft-cft', protocol: ref(20), definition: ref(2), epoch: ref(21), members: [signer], faults: 0, closureQuorum: null,
-  claims: ['agreement', 'execution', 'interpretation'] };
-const statement = { format: 'chronolog-decision/v1', logId: ref(1), topic: 'application', profile: configuration.profile,
-  configuration: authority.decisionConfigurationId(configuration), epoch: configuration.epoch, position: 1, round: 1,
-  predecessor: null, revision: authority.topicRevisionId(revision), plan: revision.plan, completeState: revision.completeState,
-  claims: configuration.claims, context: {} };
-const certificate = { format: 'chronolog-decision-certificate/v1', statement,
-  signatures: [await authority.signDecisionStatement(statement, key)] };
-const trust = { configuration, expectedConfiguration: statement.configuration, trustAnchor: ref(100),
-  requiredClaims: configuration.claims, inheritedAssumptions: [] };
-const foreign = authority.verifyDecisionCertificate(certificate, revision, trust);
-assert.equal(foreign.kind, 'verified');
-assert.equal(authority.isVerifiedRevision(foreign.accepted), true);
-assert.equal(native.isVerifiedRevision(foreign.accepted), false);
-const frontier = new native.RevisionFrontierStore(new MemoryBytesStore(), { logId: ref(1), topic: 'application' });
-const stateReady = async () => ({ kind: 'ready' });
-await assert.rejects(frontier.adopt({ expectedFrontier: null, accepted: foreign.accepted, stateReady }), /REVISION_NOT_VERIFIED/);
-const portable = JSON.parse(JSON.stringify(certificate));
-const local = native.verifyDecisionCertificate(portable, revision, trust);
-assert.equal(local.kind, 'verified');
-assert.equal(native.isVerifiedRevision(local.accepted), true);
-assert.equal(authority.isVerifiedRevision(local.accepted), false);
-assert.equal((await frontier.adopt({ expectedFrontier: null, accepted: local.accepted, stateReady })).kind, 'advanced');
-await assert.rejects(frontier.adopt({ expectedFrontier: null, accepted: structuredClone(local.accepted), stateReady }), /REVISION_NOT_VERIFIED/);
-for (const name of ['PreparedInterpretation', 'ProtocolInterpretationHost', 'ContentAddressedStore', 'NativeRaftReplica', 'NativeBftReplica', 'prepareInterpretationProposal', 'preparePublishedInterpretationProposal']) assert.equal(typeof native[name], 'function', name);
-console.log(JSON.stringify({ passed: true, portableCertificate: true, sameOwnerAdoption: true, foreignAndSerializedTokensRejected: true, nativePipelineExports: true }));
+const store = new MemoryBytesStore();
+const device = await openApplicationDevice({ store, create: true });
+const genesis = await createLogGenesis({ privateLog: false, executionEnvironment: 'on-log', creator: { publicKey: device.identity.publicKey },
+  consensus: { scope: 'log', members: [signer], threshold: 1 },
+  imports: { app: 'import {defineReducer} from "chronolog/reducer"; export default defineReducer({initialState:[],commands:{add:{input:{type:"integer"},run(s,v){return [...s,v];}}},queries:{values:{input:{type:"null"},run(s){return s;}}}});' },
+  topics: { values: { module: 'app' } } });
+const session = await createApplicationSession({ device, genesis: genesis.genesisBytes, casNodes: genesis.casNodes });
+try {
+  const operation = await session.command('values:add', 7, { operationId: 'boundary-command', authorTimestampMs: 1n });
+  await operation.materialized();
+  const prepared = await session.admission.prepareSettlement({ throughMs: 1 });
+  assert.equal(prepared.kind, 'prepared');
+  const signature = await signSettlementStatement(prepared.statement, key);
+  assert.equal(session.admission.consensus().frontier, null);
+  const corrupt = { ...signature, signature: signature.signature.slice(2) };
+  try { await session.admission.submitEvidence([{ kind:'settlement', payload:prepared.statement, data:{commit:{signatures:[corrupt]},readiness:null} }]); } catch {}
+  assert.equal(session.admission.consensus().frontier, null);
+  await session.admission.submitEvidence([{ kind:'settlement', payload:prepared.statement, data:{commit:{signatures:[signature]},readiness:null} }]);
+  const settled = await session.settledReadView();
+  assert.equal(settled.kind, 'settled');
+  try { assert.equal(settled.capture.stability, 'prefix'); assert.deepEqual(await settled.capture.view.query('values',{query:'values',arguments:null}),[7]); }
+  finally { settled.capture.release(); }
+  const facts = await session.exportFacts({ includePrivateCas: true });
+  const cas = new native.ContentAddressedStore({ store, scope: genesis.logId });
+  const computation = await native.PreparedInterpretation.prepare({ kernel: { genesis: genesis.genesisBytes, cas }, facts: facts.publicOps.map(decodeSignedOperation) });
+  assert.equal(computation.kind, 'prepared');
+  try {
+    const verified = await computation.candidate.verify();
+    assert.equal(verified.kind, 'verified');
+    assert.equal(native.isVerifiedRevision(verified.accepted), true);
+    assert.equal(native.isVerifiedRevision(structuredClone(verified.accepted)), false);
+    assert.equal(authority.isVerifiedRevision(verified.accepted), false);
+    const published = await computation.candidate.publishProposal();
+    assert.equal(published.kind,'published');
+    const replay = await native.preparePublishedInterpretationProposal({kernel:{genesis:genesis.genesisBytes,cas},root:published.root});
+    assert.equal(replay.kind,'prepared');
+    try { assert.deepEqual(replay.candidate.revision,computation.candidate.revision); } finally { replay.candidate.dispose(); }
+  } finally { computation.candidate.dispose(); }
+  for (const name of ['attachConsensusDriver','SessionConsensusDriver','createWasiProtocolEngine']) assert.equal(typeof consensus[name],'function',name);
+  for (const name of ['RaftReplica','BftReplica','ProtocolInterpretationHost','RevisionFrontierStore','verifyDecisionCertificate']) assert.equal(native[name],undefined,name);
+  console.log(JSON.stringify({ passed:true, actualSessionSettlement:true, foreignPortableSignatureVerifiedOnLog:true, malformedProofRejected:true,
+    sameOwnerComputation:true, foreignAndSerializedTokensRejected:true, sessionConsensusExports:true, obsoleteAuthorityAPIsAbsent:true }));
+} finally { await session.close(); await device.close(); }
 `;
 await writeFile(join(consumer, 'probe.mjs'), probe);
 const output = execFileSync(process.execPath, ['probe.mjs'], { cwd: consumer, timeout: 30_000, encoding: 'utf8' });

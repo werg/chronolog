@@ -1,33 +1,58 @@
-# Proposed scoped consensus
+# Consensus scopes and independent owners
 
-A single log could let an inventory committee close the history of inventory writes while comments continue to accept offline edits. A **consensus domain** would identify the topics whose history closes together. Its first useful deployment could contain just one topic. This is a design proposal. The existing kernel offers canonical replay, partition commitments and history admission; the proposed per-domain closure and execution isolation require new protocol semantics. [Current contract](CRDT_CONTRACT.md)
+The implemented settlement boundary is one authenticated log, with either `public` or whole-`log`
+coverage. This is the contract used by `ApplicationSession.admission`, optional consensus drivers,
+settled read captures and effect release. [Input settlement](FINALITY_DESIGN.md) describes the
+current certificate and execution rules.
 
-## What a certificate would establish
+Independent logs are independent owners. `ApplicationSpace` shares their physical storage and
+device while retaining separate sessions, authority, execution queues and private CAS grants.
+Applications can keep one owner open and eventually consistent while another uses a committee.
+An optional common authority can atomically settle several owners through the same admission
+path. [Owner spaces](OWNER_SPACES.md) gives the API and recovery boundary.
 
-A committee decides on the exact signed operations admitted in the next interval of its domain. The existing comparator orders those operations. A certificate would bind the log and domain IDs, protocol and committee epoch, height, predecessor certificate, previous and new closure bounds, exact coverage manifest, and commitments to the governing controls and external inputs. The certificate chain must extend the previous bound. An omitted operation in the closed interval becomes ineligible in that domain. A later operation outside it can still execute. A verified outcome requires the signed facts, their dependencies and independent execution. A device missing inputs can report certified coverage and pending computation separately.
+## What the current scopes mean
 
-An outcome needs stronger evidence than a closed list of writes. Suppose inventory checks a price in another open topic. A late price change could reverse the inventory result while leaving every certified inventory operation untouched. The same issue arises with admission, code upgrades, author heads, idempotency registers, quotas, and cross-topic postconditions. A hash of today's price proves which bytes were read. Stability also requires a rule that makes those bytes authoritative at the operation's canonical position.
+| Scope | Covered input identities | Computation claim |
+| --- | --- | --- |
+| `public` | Public original operation IDs | Public history may close. Private history remains local. |
+| `log` | Public originals and opaque encrypted envelope digests | The input cut is shared with blind validators; a private computed read requires its authenticated originals and keys. |
+| Application space transaction | One statement per participating log, signed as a joint intent | All participant evidence is published under one shared authority and storage fence; `readSettled` captures a coherent multi-owner cut. |
 
-## Initial execution boundary
+Privacy groups control visibility. They are not independent authorities, and their names do not
+implicitly create a transaction protocol. Scoped private interpretation preserves the common
+public subsequence and isolates each group's facts and CAS inputs, but does not silently turn a
+partial group projection into a whole-log agreement certificate.
 
-- Bind a topic to one domain at genesis. Start with public topics, static committee membership and one domain per atomic transaction. Keep unrelated topics on open admission. An encryption group chooses visibility; it has a different purpose from a committee.
-- Enforce the domain at the kernel boundary for reads and writes, including nested queries, SQL helpers, assumptions and postconditions. Accept reads of immutable inputs and independently closed prefixes. For a first version, seal relevant policy and reducer bindings at genesis and reject unsupported dependencies. A public control change with an earlier timestamp must have a defined effect before the system promises permanent outcomes.
-- Preserve the scope of existing global guards. For example, two domains could accept the same author operation handle, each unaware of the other. Either a shared guard has a single certified owner, its callers share a domain, or the feature explicitly adopts a new domain-scoped guard contract. Merely adding the domain ID to existing idempotency keys would change application semantics.
-- Classify every ingress path, including history inclusions, imported facts, and governance updates. An operation that touches multiple domains must have one atomic decision. Initially reject such operations before any effects, or bind the relevant topics to a common domain. A future cross-domain commit protocol would need its own safety and recovery argument.
-- Store domain-specific coverage and execution commitments. Derive a stable read from the verified domain prefix and its pinned inputs. A status API should identify what is locally materialized, what coverage is certified, and what outcome has been independently verified. Existing log-wide and partition-wide roots continue to describe their existing scopes.
+## Topic-level consensus domains are a further extension
 
-## How a committee would run
+A committee that closes inventory while comments in the same log remain open needs more than a
+`domain` string in a signature. The kernel must enforce the domain of every mutable dependency:
+code bindings, authorization, negative/range reads, assumptions, seals, mounts, history inclusion,
+author heads, request identity and execution registers. An inventory write that reads an open
+price cannot claim a stable result when a late price update could still change it.
 
-Put networking, timers, proposal selection, locks and crash recovery in a host driver. Put deterministic certificate validation and replay rules in the runtime. Local validators and an external consensus system can then supply the same kind of admission input. Validator votes must be bound to the exact decision instance and persist independently of speculative application state. Canonical replay can change a tentative write after a validator has already sent a vote.
+A sound extension must bind topic routing at genesis, give every ingress path an unambiguous
+owner, and enforce reads/writes before effects. Same-domain dependencies can share a closed
+prefix; cross-domain reads require an independently verified as-of dependency frontier. Cycles
+must close together or use an explicit coordination protocol. Atomic updates cannot partially
+cross domains. Merely adding the domain to request keys would change existing uniqueness semantics.
 
-For Byzantine consensus, use a specified protocol with round changes and safe locking. A threshold-signature verifier alone cannot recover a split vote or tell an honest validator when it can safely change its proposal. Require validators to obtain and validate the proposal contents before voting. Specify retention and recovery for followers fetching the resulting history. Future committee rotations must be authorized by the prior certified configuration at an explicit boundary. A validator restored from a stale signing journal must recover safely or cease signing. [CometBFT consensus specification](https://github.com/cometbft/cometbft/blob/main/spec/consensus/consensus.md)
+The current immutable `executionEnvironment: 'on-log'` provides a qualified whole-log prefix for
+chronological execution. It deliberately rejects external dependency evaluation. It is not a
+proof of arbitrary per-topic isolation or an implementation of external dependency vectors.
 
-## Acceptance tests and related work
+## Providers remain separate from application execution
 
-1. **Scoped closure and external execution.** Feed one public domain a fixed signed batch and certificate. Permute delivery, omit a payload, duplicate evidence, and submit an earlier operation after closure. Compare coverage, outcomes, events and roots to an independent reference fold. Repeat while an unrelated open topic keeps accepting writes.
-2. **Isolation.** Attempt to change a certified outcome through a late policy update, nested read, reused handle, or atomic inclusion that touches another domain. Each attempt must either obey a declared dependency on certified state or fail without partial effects.
-3. **Committee safety and progress.** Model four validators with one Byzantine participant, competing proposals across rounds, message duplication, partitions, and crashes at the persist/send boundary. No two honest replicas finalize incompatible prefixes. A minority partition stalls only the affected domain. Test eventual progress after healing under the chosen protocol's timing and availability assumptions.
-4. **Offline rights.** Use a certified allocation as the starting point for device-local spends. Test conservation across partitions, transfers and restarts. A cloned signing key can issue contradictory spends. The guarantee made to a disconnected recipient needs an explicit single-writer assumption or further coordination.
-5. **Incremental replay.** Use enforced read/write dependencies to avoid replaying independent keyed state. Differentially compare receipts, events and roots to full canonical replay. Begin with explicit keys and retain full replay for unrestricted SQL and dynamic dependencies.
+A provider selects input membership and produces evidence. A sovereign pinned verifier validates
+that evidence; the ordinary kernel executes the originals. Optional Raft/BFT step drivers read
+committee and engine configuration from the active on-log contract. Passive peers need no driver.
 
-The first implementation milestone is a reference model and portable certificate fixtures for one static domain. A model showing exactly which inputs must close can serve the external host interface, the local committee and the replay optimizer before wire formats are fixed.
+A custom notary, external finalized chain or another consensus protocol can supply the same
+settlement statements with its own pinned verifier. Such a provider must define its trust,
+availability, clock and finality assumptions. A signature threshold alone does not define safe
+validator vote changes; an untrusted block header alone does not establish external finality.
+
+The [actual Rust engine integration](../protocols/README.md) and
+[verification scope](VERIFICATION.md#production-consensus-cores-and-stateright) distinguish core
+protocol execution, bounded state exploration, application replay witnesses and selected proofs.

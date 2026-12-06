@@ -4,7 +4,6 @@ import { bytesToHex, DEFAULT_RUNTIME_MANIFEST, generateSigningKeyPair, genesisLo
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox, TopicKernel, type ReducerInvocationInput } from '@chronolog/materializer'
 import { PreparedInterpretation } from '../../materializer/src/interpretation-host.js'
-import { RevisionFrontierStore } from '../../materializer/src/revision-adoption.js'
 import { MissingDependencyError, UnsupportedReducerRuntimeError } from '../../materializer/src/sandbox-errors.js'
 import { fromWireError, toWireError } from '../../materializer/src/reducer-host.js'
 import { createLogGenesis } from '../../peer-session/src/genesis.js'
@@ -36,8 +35,7 @@ async function fixture(declared: boolean) {
     operationId: 'one-sql-request', authorTimestampMs: 1n, nonce: new Uint8Array(16), visibility: 'public',
     updates: [{ topic: 'app', input: 'executed' }] }, signer.privateKey)
   const input = { ...await verifySignedOperation(signed), verified: true }
-  const frontier = new RevisionFrontierStore(store, { logId: created.logId, topic: 'application' })
-  return { kernel: { genesis: created.genesisBytes, cas }, signed, input, frontier }
+  return { kernel: { genesis: created.genesisBytes, cas }, signed, input }
 }
 
 async function workerHost(enabled: boolean) {
@@ -56,7 +54,6 @@ describe('SQLite runtime availability is not application meaning', () => {
       await expect(kernel.materialize([f.input])).rejects.toBeInstanceOf(UnsupportedReducerRuntimeError)
       expect(await PreparedInterpretation.prepare({ kernel: options, facts: [f.signed] }))
         .toEqual({ kind: 'unsupported', reason: 'execution-runtime' })
-      expect(await f.frontier.read()).toBeNull()
       // The exact same immutable genesis and signed fact succeed when local capability is supplied.
       const available = await PreparedInterpretation.prepare({ kernel: { ...options, sqliteDriver: driver }, facts: [f.signed] })
       expect(available.kind).toBe('prepared')
@@ -64,7 +61,7 @@ describe('SQLite runtime availability is not application meaning', () => {
       try {
         expect(await available.candidate.query('app', null)).toEqual([['executed']])
         expect((await available.candidate.verify()).kind).toBe('verified')
-        expect((await available.candidate.adopt({ frontier: f.frontier, expectedFrontier: null })).kind).toBe('advanced')
+        expect((await available.candidate.publishProposal()).kind).toBe('published')
       } finally { available.candidate.dispose() }
       if (host !== undefined) expect(host.workersReady).toBe(true)
     } finally { kernel.dispose(); await host?.close() }

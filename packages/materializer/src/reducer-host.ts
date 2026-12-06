@@ -567,7 +567,10 @@ class WorkerSandbox implements ReducerSandbox {
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror): WireInvocation {
   // Views first: one that throws (a missing execution node, retried) must leave the mirror intact.
-  const { cas, onCasRead: _onCasRead, topics, state, executionState, capabilityView, imports, builtins, topicBindings, ...rest } = input
+  const { cas, onCasRead: _onCasRead, topics, state, executionState, capabilityView, imports, builtins, topicBindings, historyRows, ...rest } = input
+  const wireRest: WireInvocation['rest'] = historyRows === undefined
+    ? rest
+    : { ...rest, historyRows: typeof historyRows === 'function' ? historyRows() : historyRows }
   const executionWire = wireView(cas, executionState)
   const capExecution = capabilityView === undefined ? undefined : wireView(cas, capabilityView.executionState)
   const delta = topicDelta(mirror.topics, mirror.keys, topics)
@@ -584,7 +587,7 @@ function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror):
     cap = { ...capRest, topics: capDelta.wire, executionState: capExecution ?? null }
   }
   const out: { -readonly [K in keyof WireInvocation]: WireInvocation[K] } = {
-    rest,
+    rest: wireRest,
     state: stateRef,
     topics: delta.wire,
     executionState: executionWire,

@@ -156,20 +156,19 @@ export function createNodeReducerHost(options: Omit<NodeReducerHostOptions, 'wor
   })
 }
 
-export { NativeRaftReplica, nativeRaftProtocol, type OpenNativeRaftOptions, type NativeRaftStatus, type NativeRaftAttestation, type NativeRaftDeferred } from '@chronolog/materializer/native-raft'
 
-export { NativeBftReplica, nativeBftProtocol, type OpenNativeBftOptions, type NativeBftStatus, type NativeBftAttestation, type NativeBftTimer, type NativeBftDeferred, type NativeBftCheckpoint } from '@chronolog/materializer/native-bft'
 
 // These execution capabilities and verifiers share one bundle owner. Cross-package callers
-// transfer original certificates/proposal bytes; serialized or foreign verified tokens confer no authority.
+// transfer original computation inputs; serialized or foreign verified tokens confer no authority.
 export { ContentAddressedStore } from '@chronolog/records'
 export {
   PreparedInterpretation, prepareInterpretationProposal, preparePublishedInterpretationProposal, restorePreparedInterpretation,
-  ProtocolInterpretationHost, RevisionFrontierStore,
   type InterpretationKernelOptions, type InterpretationProposal, type InterpretationStorageBudget,
-  type PreparedInterpretationAdoptionOptions, type PreparedInterpretationCheckpointOptions,
-  type ProtocolInterpretationHostOptions, type RevisionFrontierReader, type AcceptedRevisionFrontier,
 } from '@chronolog/materializer'
-export { verifyDecisionCertificate, verifyReplayedRevision, isVerifiedRevision,
-  type DecisionCertificate, type DecisionConfiguration, type ProtocolCheckpoint, type VerifiedRevision,
+export { verifyReplayedRevision, isVerifiedRevision, type VerifiedRevision,
 } from '@chronolog/protocol'
+
+export { createNativeProtocolEngine } from '@chronolog/materializer/native-protocol'
+
+export { attachConsensusDriver, SessionConsensusDriver, type AttachConsensusDriverOptions, type ConsensusDriverStatus } from './consensus-driver.js'
+export { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'

@@ -1,32 +1,65 @@
-# Consensus cores and durable host adapters
+# Consensus engines for ApplicationSession
 
-Chronolog uses established consensus implementations for protocol transitions. Application interpretation and execution remain in the common TypeScript/QuickJS runtime. A consensus acknowledgment supplies no execution claim.
+Chronolog's optional consensus driver closes an input boundary in the existing application session. The session's pinned admission program verifies that evidence, and its ordinary production executor computes application state. Neither a native process nor a WASI module supplies a second application executor.
 
-| Component | Pinned dependency | Responsibility |
+| Component | Pinned dependency or interface | Responsibility |
 | --- | --- | --- |
-| `src/raft.rs` | TiKV `raft` 0.7.0 | Fixed-epoch elections, replication, log matching, commitment and certified snapshot transfer through `RawNode`. |
-| `src/bft.rs` | Informal Systems Malachite core driver and state machine 0.5.0 | Tendermint votes, rounds, locks, valid values and decisions through the complete `Driver`. |
-| `src/bft_wire.rs` | This crate | Bounded concrete context, exact message/value types and durable transcript encoding. |
-| `src/bin/chronolog-{raft,bft}.rs` | This crate | Native JSONL processes with explicit persistence, authentication and checkpoint callbacks. |
-| `tests/*_stateright.rs` | Stateright 0.31.0 | Finite exploration of those same production adapters. |
+| `src/raft.rs` | TiKV `raft` 0.7.0 | Elections, replication, log matching, commitment, ReadIndex and snapshot transfer through `RawNode`. |
+| `src/bft.rs` | Malachite core driver and state machine 0.5.0 | Tendermint votes, rounds, locks, valid values and decisions through the complete upstream driver. |
+| `src/step/` | `chronolog-consensus-step/v1` | One synchronous production state machine with explicit host effects and exact acknowledgments. |
+| `src/bin/chronolog-{raft,bft}.rs` and `abi/` | Native JSONL and WASI reactor | Two transports for the same step machine. |
+| `tests/*_stateright.rs` | Stateright 0.31.0 | Finite exploration of production cores and the actual persistence/acknowledgment machine. |
 
-`Cargo.lock` pins the dependency graph. The repository's [rust-toolchain.toml](../rust-toolchain.toml) pins the compiler and required components. [protocol-cargo.mjs](../tools/protocol-cargo.mjs) reads that one compiler pin and explicitly invokes rustup; a system Cargo installation cannot silently select another compiler. Native runtime configuration additionally binds the actual engine artifact hash. A compiler pin alone does not assert identical binaries across operating systems or build environments.
+`Cargo.lock` pins the dependency graph. The repository's [rust-toolchain.toml](../rust-toolchain.toml) pins the compiler and components. [protocol-cargo.mjs](../tools/protocol-cargo.mjs) reads that one pin and invokes rustup explicitly. An on-log engine manifest also binds the allowed native/WASI artifact hashes. A compiler pin alone does not establish reproducible binaries across platforms. The crate forbids unsafe code in its own modules, without claiming that all dependencies do so.
 
-This crate forbids unsafe code in its own modules. It does not claim that every dependency is free of unsafe code.
+## One session and one authority contract
 
-## Shared interpretation and authority boundary
+The public workflow is described in [CONSENSUS_ENGINES.md](../docs/CONSENSUS_ENGINES.md) and [SCOPED_CONSENSUS.md](../docs/SCOPED_CONSENSUS.md):
 
-The semantic formats are defined in [interpretation.ts](../packages/protocol/src/interpretation.ts): exact `InterpretationInput`, ordered `ExecutionPlan`, computation `TopicRevision`, and claim-specific `DecisionStatement`. The portable verifier checks ML-DSA-65 signatures against reader-owned trust anchors, with separate agreement, interpretation and execution coverage.
+1. Create a log with an explicit initial consensus contract. Its pinned verifier, committee/configuration, scope and selected engine manifest are authenticated by genesis.
+2. Open the normal application session. Attach `attachConsensusDriver(session, options)` with an explicitly loaded engine, signing identity and strictly durable fenced store.
+3. Author commands through the same session API. A driver proposes exact input-settlement deltas, validates them through `session.admission`, and supplies ordinary settlement evidence when the engine reaches a decision.
+4. Read the resulting final application view through the same session. A settlement certificate proves the selected input boundary; the local executor still needs the required authenticated originals and program dependencies.
 
-[ProtocolInterpretationHost](../packages/materializer/src/protocol-interpretation-host.ts) supplies one publication, replay, attestation and adoption pipeline to [NativeRaftReplica](../packages/materializer/src/native-raft.ts) and [NativeBftReplica](../packages/materializer/src/native-bft.ts). Both invoke the real `PreparedInterpretation`/TopicKernel path. The native processes contain no application executor, signing keys, network or filesystem.
+Public settlement entries name original operation identities. Whole-log private settlement can name opaque encrypted-envelope receipts, so an input committee need not decrypt application data. A participant may vote on available opaque inputs while its local private application view remains pending. A complete private read requires every selected representation to resolve to an authenticated original or a deterministically invalid non-operation; possessing ciphertext alone does not prove complete computation.
 
-Raft entries and BFT values bind the exact published proposal, revision and predecessor. BFT values additionally carry the canonical protocol-value commitment. A committed Raft entry emits an execution request. A BFT proposal calls the receiver-owned common executor before voting; an unavailable proposal suspends without consuming the event. BFT execution evidence is persisted with the actual non-nil precommit intent, before either transport or portable evidence is signed.
+Epoch changes are themselves governed settlement statements. The old authority decides the transition and the successor supplies readiness under its pinned contract. The driver resolves an engine only from the accepted successor configuration; a local callback cannot rewrite that configuration. Retiring a driver never authorizes fresh signatures under its old contract.
 
-The fixed BFT profile requires distinct equal-weight validators and `n = 3f + 1`. Both adapters reject in-place membership changes. A different epoch requires the explicit authenticated handoff protocol.
+The removed stand-alone revision-adoption and certificate facade is not an alternate workflow. `PreparedInterpretation` remains useful for opt-in replay, continuation and witness production. Publishing a candidate makes authenticated bytes available and does not install an application frontier or grant settlement authority.
 
-[ProtocolSafetyJournal](../packages/materializer/src/protocol-host.ts) and [ProtocolRuntimeJournal](../packages/materializer/src/protocol-runtime-journal.ts) atomically persist safety state and exact unsigned intents, enforce owner fences, and retain immutable signed obligations. Accepted positions may retire active slots into archives under a monotonic signing fence. Loading an application checkpoint cannot restore an older signing slot. Missing safety storage is an identity recovery failure and is never replaced with an empty journal.
+## Stable and fresh reads
 
-The Rust persistence traits enforce the same order. `MemoryRaftJournal` and `MemoryBftJournal` are simulation stores; production adapters provide atomic strict durability and exclusive identity fencing. Previously authorized immutable messages may be delivered repeatedly, with the same identity.
+`session.settledReadView()` captures the verified input frontier with the exact final read view. It reports `membership` when the selected interpretation can revise older outcomes. Prefix-stable application meaning additionally requires immutable genesis `executionEnvironment: 'on-log'`, the exact chronological interpretation, complete certified inputs, and whole-log scope for private state.
+
+The on-log environment permanently denies external observation, key-exposure and mount-query reads throughout execution, including nested and caught calls. External interpreter views and proposal context are excluded. An owner with no external evidence today still has only membership stability unless this immutable restriction was selected.
+
+A fresh quorum read is an explicit driver operation. `beginRead()` issues a new challenge; `readView(requirement)` completes only after a Raft ReadIndex barrier or a BFT ordered read barrier, application progress through that barrier, and a qualified prefix-stable captured session view. A stale local leader or a cached old certificate cannot satisfy a new challenge. The caller releases the returned capture when finished. Ordinary local reads do not perform this network coordination.
+
+## Explicit effects and strict durability
+
+The native and WASI engines implement the same [ProtocolStepEngine](../packages/materializer/src/protocol-engine.ts). A step accepts a command or a completion and returns either a result or one explicit effect:
+
+| Effect | Host obligation before completion |
+| --- | --- |
+| `persist` | Compare the ownership fence and expected journal revision; strictly commit the exact state and dependent intent delta. |
+| `authenticate` | Verify the signed original message and its exact sender/body/configuration binding. |
+| `validate` | Validate the proposed input settlement through the session's current on-log contract and input-availability rules. |
+| `validateCheckpoint` | Authenticate the proposed settlement checkpoint and its source/configuration relationship. |
+| `acceptCheckpoint` | Supply its verified evidence through the same session admission path before application progress is acknowledged. |
+
+Every effect has an explicit identifier. Its completion must match the pending request, effect and result kind. The machine cannot resume through a persistence barrier on a stale or fabricated acknowledgment. Missing bytes and unsupported capability suspend work; an event is not silently consumed as an application rejection.
+
+[ProtocolStepController](../packages/materializer/src/protocol-step-controller.ts) handles these asynchronous effects without saving a native/WASM stack. [ProtocolStepJournal](../packages/materializer/src/protocol-step-journal.ts) supplies one fenced durable journal for the session driver. State and unsigned signing/delivery intentions are committed before signatures or dependent outputs are exposed. A lost acknowledgment requires recovery from durable state. Retried delivery keeps the same signed identity; an application cache restore cannot roll back the protocol's signing obligations.
+
+An empty journal is appropriate only for a newly created protocol identity. Missing or stale safety storage is not treated as an empty application log. Callers must provide the storage durability promised by their selected profile; in-memory stores are useful for simulation and do not provide crash durability.
+
+## Optional artifacts and bounds
+
+`createNativeProtocolEngine` loads and hashes an explicitly supplied absolute binary path, qualifies it against the engine manifest, and rechecks the artifact when opening an instance. `createWasiProtocolEngine` owns and verifies the supplied bytes, validates the allowed imports and bounded reactor ABI, and compiles only when explicitly requested. Passive imports of the ordinary session do not load a native process or WASM consensus artifact.
+
+Wire messages are bounded to 16 MiB; artifact qualification is bounded to 128 MiB. The WASI adapter checks linear-memory accesses and a 256 MiB maximum memory boundary. Individual core proposals, checkpoints and unresolved BFT transcripts have their own checked limits. A bounded unresolved height can eventually return backpressure or unsupported capacity during an indefinite partition. These limits are part of the deployed capability, not a claim of unlimited liveness.
+
+Raft and BFT preserve their real upstream state across persistence and recovery. BFT recovery replays retained current-height events through Malachite, reauthenticates original messages and checks deterministic effects. Completed-height compaction preserves a certified anchor and monotonic output identities. Raft snapshot handling preserves the applied-watermark barrier until the corresponding common session evidence has been accepted. Foreign metadata cannot replace local identity fences or rewind signing state.
 
 ## Build and verification
 
@@ -40,107 +73,17 @@ node tools/protocol-cargo.mjs clippy --locked --manifest-path protocols/Cargo.to
 pnpm test:protocols
 ```
 
-The final command also runs the TypeScript integration gate with the rebuilt native artifacts. Start the resulting binaries at `protocols/target/debug/chronolog-raft` and `protocols/target/debug/chronolog-bft`.
+The protocol gate and optional artifact build also qualify the native/WASI adapters. Current results must identify the tested source and actual artifact hashes; historical native results do not qualify a rebuilt WASI module.
 
-## Native wire and strict persistence
-
-Each input is a JSON object on one line, bounded to 16 MiB. Requests carry `{id, method, params}`; responses carry the same `id` and either `result` or `error`. A parent serializes requests and handles callbacks before submitting another request.
-
-A durability callback has this shape:
-
-```json
-{"id":5,"persist":{"format":"chronolog-raft-persistence/v1","expectedRevision":7,"next":{"revision":8}}}
-```
-
-The actual `next` contains the complete durable record. BFT uses `chronolog-bft-persistence/v1`. The parent compares both journal revision and ownership fence, atomically commits the state and exact dependent intents with strict durability, then replies:
-
-```json
-{"id":5,"persisted":{"revision":8,"ok":true}}
-```
-
-No dependent result appears before this acknowledgment. A lost, false or mismatched acknowledgment requires recovery. Restart may rediscover a commit whose acknowledgment was lost; publication repeats the existing intent identity.
-
-Serialized validity flags are never accepted as evidence. Callbacks return process-local verification results; recovery rechecks the original bytes.
-
-## Raft execution, compaction and catch-up
-
-Initialize one fixed-epoch instance per process:
-
-```json
-{"id":1,"method":"recover","params":{"node":1,"members":[1,2,3],"durable":{"revision":0,"hard_state":[],"snapshot":[],"entries":[],"applied":0,"outbound_sequence":0,"outbox":[]}}}
-```
-
-An empty record is appropriate only for a new protocol identity. A restart supplies its existing committed record.
-
-| Method | Parameters | Behavior |
+| Assurance target | Checked scope | Boundary |
 | --- | --- | --- |
-| `campaign` | Empty object | Starts an election. |
-| `tick` | `electionTimeoutTicks` in `[10,20)` | Applies explicit bounded election jitter. |
-| `receive` | `bytes`, `authenticatedSender` | Checks sender, recipient and fixed membership before a native transition. |
-| `propose` | `value`, at most 1 MiB | Proposes an exact input. |
-| `persist` | Empty object | Persists both Ready phases; returns `outbound`, `execute` and nullable `executeSnapshot`. Repeats outstanding application execution requests safely. |
-| `executed` | `index` | Durably advances execution without skipping an earlier application entry. |
-| `acknowledge` | `sequence` | Retires a delivered outbound record without reusing its sequence. |
-| `checkpoint` | `index`, `anchor` bytes | Verifies a portable accepted checkpoint, atomically retains it and the log suffix, then compacts old entries. |
-| `snapshotExecuted` | `index` | Accepts a durably received checkpoint through the common runtime before advancing native application progress. |
-| `state` | Empty object | Returns durable state, readiness, leadership, term and committed index. |
+| Raft Stateright | Real raft-rs transitions under finite delivery, duplication and crash schedules | A selected finite state space, not every possible network execution. |
+| Malachite Stateright | Real driver votes, locks, validation, decisions and recovery under finite schedules | It does not replace cryptographic verification or establish arbitrary Byzantine liveness. |
+| Step-machine Stateright | Actual `StepMachine`, committed application input, strict persistence, crash and stale acknowledgment; unsafe ACK-before-disk mutation | The host durability assumption and tested finite schedule remain explicit. |
+| Session integration | Actual signed messages, input settlement, application execution, epoch change, recovery and quorum read barriers | Each runtime/platform and storage adapter needs its own artifact qualification. |
+| Cross-host verification | Identical canonical result/artifact hashes for selected property/TLA workloads and production application execution | Determinism for those exercised workloads, not a universal equivalence theorem. |
 
-`RaftHost::persist_ready` implements both phases of the upstream Ready/LightReady contract. Entries, hard state, snapshot and outbound intents are durable before dependent effects are returned. The custom `CheckpointStorage` serves only explicit certified snapshots. It does not use MemStorage's synthesized snapshot at the committed index, because Chronolog executes applications asynchronously.
-
-Checkpoint anchor bytes contain the canonical `chronolog-protocol-checkpoint/v1` value and full portable certificate. The native anchor budget is 1 MiB. Before receiving a snapshot, the process invokes `validateCheckpoint:{index,term,anchor}`; the parent replies through `validatedCheckpoint`. Missing or unsupported inputs leave the event unconsumed.
-
-After snapshot bytes are durable, `executeSnapshot` requests application installation while `durable.applied` remains unchanged. `snapshotExecuted` invokes `acceptCheckpoint` and requires an `acceptedCheckpoint` result. Only successful atomic application adoption permits the separate strict applied-watermark commit. Other consensus mutations remain blocked during this interval.
-
-Recovery revalidates the portable checkpoint and repeats idempotent application acceptance. If a prior process persisted the snapshot but not its accepted watermark, recovery finishes that transaction before constructing RawNode: upstream Raft assumes a stored snapshot's base is applied. Snapshot metadata cannot change the fixed committee. New application entries continue from the retained suffix after acceptance.
-
-The host binds the signed transport envelope to the configured sender, recipient, epoch and engine. The IPC bridge is a trusted host endpoint, not an independent network authentication service.
-
-## BFT recovery, compaction and certified checkpoints
-
-BFT uses an exact canonical value `{id,proposal,revision,predecessor}`, where the parent recomputes `id`. Proposals and votes carry explicit height, round and sender. The authentication callback receives the original signed envelope and exact body, and must verify their equality and committee identity. Self-delivery crosses this same signed receive boundary.
-
-The normal native methods are `recover`, `start`, `propose`, `receive`, `timeout`, `advance` and `state`. Success returns `ready` or `applied` with state and stable effect sequence numbers. Missing bytes, unsupported profiles, invalid input and deferred traffic have distinct nonfatal result discriminants. Persistence and integrity failures require recovery.
-
-The active-height transcript records consumed events and their exact deterministic effects. Recovery replays it through the complete upstream driver and requires an exact effects match, reconstructing locks, valid values, decisions and timers together. Original proposal values are revalidated and original signed envelopes reauthenticated. Stale or unscheduled timers are rejected.
-
-After an accepted decision, `advance` compacts the completed transcript into an anchor containing the original signed proposal and exactly `2f + 1` distinct matching precommits. Recovery verifies that proof before starting the next height. Journal revisions and effect sequences remain globally monotonic; the shared host retains outstanding signing and delivery obligations independently.
-
-State transfer adds three methods:
-
-| Method | Parameters | Behavior |
-| --- | --- | --- |
-| `checkpoint` | Empty object | Exports the current or most recently completed original quorum anchor. |
-| `install` | `anchor`, `checkpoint` bytes | Verifies original quorum messages and portable application evidence, persists the next-height safety state using local counters, then accepts the application checkpoint before exposing effects. |
-| `resumeCheckpoint` | Empty object | Retries application acceptance after a durable installation was suspended. |
-
-The retained anchor has a mandatory nullable `checkpoint` field. Local compaction uses null; an imported anchor retains the complete portable bytes. Recovery repeats `validateCheckpoint` and `acceptCheckpoint` over those bytes. The parent verifies the portable checkpoint before ordinary value validation, allowing a qualified same-epoch jump across absent intermediate local heights.
-
-Original proof messages may name another committee recipient only under the explicit `authenticate.scope = "checkpoint"` callback. Ordinary receive authentication requires the exact local recipient. Import never copies a foreign node's journal counter, effect sequence or local signing state. It cannot rewind the active height or contradict an already decided value. No next-height effects leave the installation path before both strict native persistence and accepted application installation succeed.
-
-## Resource bounds and retry behavior
-
-BFT retains at most 4,096 consumed events and 65,536 effects for the unresolved height, within a 12 MiB durable transcript. Completed-height compaction prevents those limits from becoming lifetime counters. Repeated semantic proposals or votes authenticate again but consume no extra transcript capacity; conflicting messages in the same slot reject as equivocation.
-
-Authenticated traffic beyond the current round plus 16 returns `deferred` without consuming the event. The sender retains retry responsibility. Near-round quorum evidence still drives the actual upstream catch-up transition. Parent ingress similarly bounds unconsumed transport hints and returns deferred rather than falsely acknowledging consumption. Retiring old transport hints does not remove a native lock, validated value or signed obligation.
-
-An indefinitely unresolved height can still exhaust its configured bound. Such a result is explicit backpressure or unsupported capacity; this implementation does not claim indefinite partition liveness. Checkpoint evidence must fit the native 1 MiB anchor capacity, even when a larger committee could otherwise satisfy the abstract verifier.
-
-## Verification scope
-
-The bounded Stateright configurations exercise:
-
-| Model | Scope | Observed state space | Properties |
-| --- | --- | --- | --- |
-| Raft | Three replicas, one proposal, one crash, one duplicate, six scheduled events after election and proposal | 1,241 unique states, reported depth 7 | Committed prefixes agree; publication has its exact durable intent. |
-| Malachite | One full driver with four validators, up to five distinct vote deliveries and recovery, including a conflicting signed-vote alternative | 37,460 unique states, reported depth 7 | Only a validated candidate is decided; recovery preserves locks and decisions; a genuine decision is reachable. |
-
-Additional Rust tests exercise actual elections and replication, leader replacement, deterministic timer input, rejected execution gaps, duplicate traffic, persistence failure, exact callback acknowledgments, actual four-process BFT agreement, and more than 4,096 cumulative events across over 800 completed heights. A 4,200-message far-future flood leaves transcript capacity unchanged while ordinary agreement and quorum-driven catch-up remain usable.
-
-Checkpoint tests drive a genuinely lagging Raft follower through native MsgSnapshot after eight compacted application entries, then execute a further entry. They cover committee corruption, blocked application progress before acceptance, lost persistence acknowledgments, BFT foreign-recipient quorum proofs, unavailable private bytes, suspended installation and cold recovery from original evidence.
-
-Rust authentication fixtures represent verified sender identities; they do not prove cryptography. Separate TypeScript integration tests use actual ML-DSA-65 signatures, physical SQLite durability, both native engines, published candidate replay and portable certificate adoption through the common executor. The TypeScript safety journal also has bounded TLA+ and mutation tests.
-
-These are finite safety checks and concrete integration tests. They are not an unbounded liveness proof, a complete Byzantine-network exploration, a side-channel audit or cross-platform engine qualification. Automatic validator-fleet provisioning and browser/WASI engine artifacts remain separate work.
+Selected TLA+ and Lean contracts document abstract safety obligations such as coherent fenced publication and private projection. They are not a proof that every TypeScript/Rust path refines those definitions. The obsolete separate protocol-journal and retirement models were removed with their implementation. There is no claim of unbounded end-to-end liveness, complete Byzantine-network exploration, side-channel freedom or automatic validator-fleet provisioning.
 
 ## Primary specifications
 

@@ -1,7 +1,10 @@
+import type { SettlementAdmission } from './settlement-admission.js'
+import { consensusContractId, type ConsensusContract, type InputSettlement, type InputSettlementFrontier, type SettlementInput, type SettlementStatement } from '@chronolog/authority/settlement'
+import { scopedInterpretationContext } from './interpretation-context.js'
 import { invocationEffectIdentity, invocationEffectId } from './effect-identity.js'
 import { contentResourceHashes } from './resource-refs.js'
 import { STD_INTERPRETATION_SOURCE } from './std/interpretation.js'
-import { assertSupportedInterpretation, interpretationBinding, deriveInterpretation, describeKernelInterpretation, usesChronologicalInterpretation, type InterpretationEnvironment, type KernelInterpretation, type DerivedInterpretation } from './interpretation-program.js'
+import { canUseChronologicalIndex, interpretationBinding, deriveInterpretation, describeKernelInterpretation, kernelDefinitionId, usesChronologicalInterpretation, type InterpretationEnvironment, type KernelInterpretation, type DerivedInterpretation } from './interpretation-program.js'
 import { interpretationCommitment, interpretationInputId, executionPlanId, topicRevisionId, type TopicRevision } from '@chronolog/protocol'
 import { classifyRequestAttempt, operationRequestIdentity, type CommandRequestIdentity } from '@chronolog/protocol'
 import { observationVerificationBudget } from './observation-limits.js'
@@ -105,10 +108,10 @@ import {
   type ExecutionStateView,
 } from './execution-state.js'
 import { HistoryInclusionError, readCheckpointCoverage, replayHistoryResourceHashes, resolveHistoryInclusion, type ReplayHistoryEntry, type ResolvedHistoryNode } from './history.js'
-import { resolveFuel, resolvedModuleRef } from './fuel-policy.js'
+import { invocationFuel, resolveFuel, resolvedModuleRef } from './fuel-policy.js'
 import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
 import { isBuiltinOnlyStandardModule, isStandardAdmissionModule, STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
-import { ReducerStuckError, UNMETERED_FUEL } from './wasm-sandbox.js'
+import { ReducerStuckError } from './wasm-sandbox.js'
 import { decodeOutcomePage, encodeOutcomePage, validRetainedRoots, type EmittedKernelEvent, type KernelMaterializedCache, type KernelOperationOutcome } from './materialized-cache.js'
 export type { EmittedKernelEvent, KernelMaterializedCache, KernelOperationOutcome } from './materialized-cache.js'
 import {
@@ -174,6 +177,20 @@ export interface KernelRevision {
    * same `digest` with `eventsFrom: 0`, so readers that depend on events compare both.
    */
   readonly eventsFrom: number
+}
+
+/** One retained, coherent committed read. Results never borrow mutable live state. */
+export interface KernelReadView {
+  readonly revision: KernelRevision
+  readonly topics: Readonly<Record<string, JsonValue>>
+  readonly executionState: ExecutionState
+  readEvents(): readonly EmittedKernelEvent[]
+  query(topic: string, input?: JsonValue, options?: { readonly consensus?: boolean }): Promise<JsonValue>
+  queryRevision(topic: string): string
+  binding(topic: string): { readonly binding: TopicBindingConfig; readonly moduleRef: string;
+    readonly runtime: ReducersConfig['runtime']; readonly imports: Readonly<Record<string, string>>;
+    readonly seals: JsonValue | null; readonly group: string | null; readonly publicOnly: boolean } | null
+  release(): void
 }
 
 interface RecordedOpOutcome {
@@ -394,6 +411,23 @@ function extractReducerCasHashes(topics: Readonly<Record<string, JsonValue>>, ou
  * `chronolog.reducers.<group>` and `chronolog.seals.<group>` so private topics never leak into
  * public `$reducers`.
  */
+const STD_INTERPRETATION_BYTES = utf8(STD_INTERPRETATION_SOURCE)
+const effectiveReducersMemo = new WeakMap<object, Map<string, { readonly priv: JsonValue | undefined; readonly config: ReducersConfig }>>()
+
+function isOpenScheduleState(admissionState: JsonValue | undefined): boolean {
+  if (admissionState === null || admissionState === undefined || typeof admissionState !== 'object' || Array.isArray(admissionState)) return true
+  const schedule = (admissionState as Readonly<Record<string, JsonValue>>).schedule
+  if (schedule === undefined || schedule === null) return true
+  if (!Array.isArray(schedule)) return false
+  for (const entry of schedule) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return false
+    const policy = (entry as Readonly<Record<string, JsonValue>>).policy
+    if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) return false
+    if ((policy as Readonly<Record<string, JsonValue>>).kind !== 'open') return false
+  }
+  return true
+}
+
 function effectiveReducersConfigOf(
   topics: Readonly<Record<string, JsonValue>>,
   group: string | null,
@@ -402,9 +436,13 @@ function effectiveReducersConfigOf(
   const pub = reducersConfigOf(topics.$reducers)
   if (!privateLog || group === null) return pub
   const privTopic = privateReducersTopic(group)
+  const privRaw = Object.hasOwn(topics, privTopic) ? topics[privTopic] : undefined
+  const pubKey = topics.$reducers as object
+  let byGroup = effectiveReducersMemo.get(pubKey)
+  const cached = byGroup?.get(group)
+  if (cached !== undefined && cached.priv === privRaw) return cached.config
   const sealsTopic = privateSealsTopic(group)
   const pubsTopic = privatePublicationsTopic(group)
-  const privRaw = Object.hasOwn(topics, privTopic) ? topics[privTopic] : undefined
   const priv = privRaw !== undefined && privRaw !== null
     ? assertValidPrivateReducersConfig(privRaw, pub.imports, group)
     : null
@@ -446,7 +484,7 @@ function effectiveReducersConfigOf(
   const quarantined = priv?.quarantined !== undefined
     ? [...new Set([...(pub.quarantined ?? []), ...priv.quarantined])].sort()
     : pub.quarantined
-  return {
+  const config: ReducersConfig = {
     runtime: pub.runtime,
     imports: mergedImports,
     topics: mergedTopics,
@@ -455,6 +493,12 @@ function effectiveReducersConfigOf(
     ...(quarantined !== undefined && quarantined.length > 0 ? { quarantined } : {}),
     ...(pub.verifierFuel !== undefined ? { verifierFuel: pub.verifierFuel } : {}),
   }
+  if (byGroup === undefined) {
+    byGroup = new Map()
+    effectiveReducersMemo.set(pubKey, byGroup)
+  }
+  byGroup.set(group, { priv: privRaw, config })
+  return config
 }
 
 interface VerifiedPrivateCasNode {
@@ -1718,6 +1762,9 @@ export class TopicKernel {
   readonly #policyContextDigest: string
   readonly #missingBranchGroups: Map<string, string>
 
+  readonly #partitionedInterpretation: boolean
+  readonly #kernelDefinitionId: string
+  #stdInterpretationStored = false
   readonly #interpretationEnvironment: InterpretationEnvironment
   #interpretationContext: JsonValue = {}
   #executingContext: JsonValue = {}
@@ -1801,17 +1848,18 @@ export class TopicKernel {
   readonly #creationOptions: TopicKernelOptions
   constructor(options: TopicKernelOptions) {
     this.#creationOptions = options
-    this.#interpretationEnvironment = structuredClone(options.interpretationEnvironment ?? {})
-    this.#interpretationContext = this.#interpretationEnvironment.views ?? {}
-    this.#executingContext = this.#interpretationContext
-    this.#interpretationContextId = interpretationCommitment('context', this.#interpretationContext)
     this.genesisBytes = options.genesis instanceof Uint8Array
       ? options.genesis.slice()
       : encodeLogGenesis(options.genesis)
     this.genesis = decodeLogGenesis(this.genesisBytes)
-    assertSupportedInterpretation(this.genesis)
+    this.#interpretationEnvironment = this.genesis.executionEnvironment === 'on-log' ? {} : structuredClone(options.interpretationEnvironment ?? {})
+    this.#interpretationContext = this.#interpretationEnvironment.views ?? {}
+    this.#executingContext = this.#interpretationContext
+    this.#interpretationContextId = interpretationCommitment('context', this.#interpretationContext)
+    this.#partitionedInterpretation = this.genesis.privateLog && !usesChronologicalInterpretation(this.genesis)
     this.logId = genesisLogId(this.genesisBytes)
     this.logIdHex = bytesToHex(this.logId)
+    this.#kernelDefinitionId = kernelDefinitionId(this.genesis, this.logIdHex)
     this.cas = options.cas
     this.blindHostMode = options.blindHostMode ?? false
     this.#snapshotInterval = options.snapshotInterval ?? 16
@@ -1878,7 +1926,7 @@ export class TopicKernel {
     extractReducerCasHashes(this.#topics, this.#historicalReducerRoots)
     this.#genesisSnapshot = this.#captureSnapshot(0)
     this.#snapshots.set(0, this.#genesisSnapshot)
-    this.#interpretation = usesChronologicalInterpretation(this.genesis)
+    this.#interpretation = canUseChronologicalIndex(this.genesis)
       ? this.#describeInterpretation([], [], this.#interpretationContext) : null
   }
 
@@ -2001,7 +2049,7 @@ export class TopicKernel {
 
   /** Start folding the suffix (TopicKernelOptions.fold) from the next materialize on. */
   enableFolding(options: { readonly high: number; readonly keep: number; readonly checkpoint?: number } = { high: FOLD_HIGH, keep: FOLD_KEEP }): void {
-    if (!usesChronologicalInterpretation(this.genesis)) return
+    if (!canUseChronologicalIndex(this.genesis)) return
     this.#foldHigh = Math.max(1, Math.floor(options.high))
     this.#foldKeep = Math.max(0, Math.min(this.#foldHigh, Math.floor(options.keep)))
     this.#foldCheckpoint = Math.max(1, Math.ceil(Math.floor(options.checkpoint ?? FOLD_CHECKPOINT) / this.#snapshotInterval)) * this.#snapshotInterval
@@ -2253,6 +2301,40 @@ export class TopicKernel {
   }
 
   readonly #admissionMissing = new Set<string>()
+  #settlementAdmission: { readonly id: string; readonly verifier: Promise<SettlementAdmission> } | null = null
+
+  /** A prospective successor may verify readiness before it becomes the active authority. */
+  verifySettlementReadiness(contract: ConsensusContract, statement: SettlementStatement, proof: JsonValue,
+    previous: InputSettlementFrontier | null, delta: readonly SettlementInput[]): Promise<boolean> {
+    return this.#verifySettlementProgram(contract, statement, proof, 'readiness', previous, delta)
+  }
+  async #verifySettlementProgram(contract: ConsensusContract, statement: SettlementStatement, proof: JsonValue,
+    phase: 'commit' | 'readiness', previous: InputSettlementFrontier | null, delta: readonly SettlementInput[]): Promise<boolean> {
+    const config = assertValidReducersConfig(this.genesis.initialTopics.$reducers)
+    const result = await this.sandbox.invoke({ executionEnvironment: this.genesis.executionEnvironment, logId: this.logIdHex, imports: config.imports,
+      builtins: config.runtime.builtins, moduleSpecifier: contract.verifier.module, exportName: contract.verifier.export,
+      method: 'query', state: contract.config, payload: { phase, statement, proof, previous, delta } as unknown as JsonValue,
+      topics: {}, executionState: null, publicOnly: true, closedImports: true,
+      cas: this.cas, casPartition: 'public', readOnly: true,
+      maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
+      ...invocationFuel(config, { ...contract.verifier, fuel: config.verifierFuel ?? 'inherit' },
+        this.genesis.limits.maxFuel, 'settlement', this.#verificationMaxFuel) })
+    return result.ok && result.value !== null && typeof result.value === 'object' && !Array.isArray(result.value) &&
+      (result.value as Readonly<Record<string, JsonValue>>).valid === true
+  }
+
+
+  /** Pure certificate interpretation, loaded only when genesis or on-log `$admission` activates a consensus contract. */
+  async #settlementVerifier(initial: ConsensusContract): Promise<SettlementAdmission> {
+    const id = consensusContractId(initial)
+    if (this.#settlementAdmission !== null && this.#settlementAdmission.id === id) return this.#settlementAdmission.verifier
+    const verifier = import('./settlement-admission.js').then(({ SettlementAdmission }) =>
+      new SettlementAdmission({ initial, logId: this.logIdHex, cas: this.cas,
+        run: (contract, statement, proof, phase, previous, delta) => this.#verifySettlementProgram(contract, statement, proof, phase, previous, delta) }))
+    this.#settlementAdmission = { id, verifier }
+    return verifier
+  }
+
   /** Resolved checkpoint coverage by `coverageRef` and digest: immutable, so safe to reuse. */
   readonly #coverageMemo = new Map<string, readonly string[]>()
 
@@ -2339,6 +2421,7 @@ export class TopicKernel {
 
   #describeInterpretation(facts: readonly string[], commands: readonly string[], context: JsonValue): KernelInterpretation {
     return describeKernelInterpretation({ genesis: this.genesis, logId: this.logIdHex,
+      definition: this.#kernelDefinitionId,
       semanticBase: this.initialStateRoot, facts, commands, context,
       environment: this.#interpretationEnvironment, evidenceContext: this.#policyContextDigest,
       visibility: { privateLog: this.genesis.privateLog, blind: this.blindHostMode },
@@ -2838,8 +2921,9 @@ export class TopicKernel {
     if (this.#fixedInterpretationResult !== null) return this.#fixedInterpretationResult
     if (this.#fixedInterpretationInputs === null) throw new Error('INTERPRETATION_FIXED_INPUTS_REQUIRED')
     const result = await deriveInterpretation({ genesis: this.genesis, logId: this.logIdHex,
-      sandbox: this.sandbox, cas: this.cas, facts: this.#fixedInterpretationInputs,
+      sandbox: this.sandbox, cas: this.cas, publicOnly: this.blindHostMode, facts: this.blindHostMode && this.genesis.privateLog ? this.#fixedInterpretationInputs.filter(input => operationOrderOf(input).visibility === 'public') : this.#fixedInterpretationInputs,
       environment: this.#interpretationEnvironment,
+      ...(this.#verificationMaxFuel === undefined ? {} : { verificationMaxFuel: this.#verificationMaxFuel }),
       ...(this.observationContext === undefined ? {} : { observations: this.observationContext }) })
     this.#fixedInterpretationResult = result
     return result
@@ -2847,8 +2931,11 @@ export class TopicKernel {
 
   /** One production interpretation entry point for replay, cache verification, and candidates. */
   async #interpretNow(inputs: readonly KernelOperationInput[], options: KernelMaterializeOptions = {}): Promise<KernelMaterializeResult> {
-    const chronological = usesChronologicalInterpretation(this.genesis)
-    if (chronological) await this.cas.put(utf8(STD_INTERPRETATION_SOURCE), [], 'public')
+    const chronological = canUseChronologicalIndex(this.genesis)
+    if (chronological && !this.#stdInterpretationStored) {
+      await this.cas.put(STD_INTERPRETATION_BYTES, [], 'public')
+      this.#stdInterpretationStored = true
+    }
     let selection: readonly string[] | undefined
     let requirements: readonly string[] = []
     let context: JsonValue = this.#interpretationEnvironment.views ?? {}
@@ -2862,8 +2949,9 @@ export class TopicKernel {
       try {
         const derived = this.#fixedInterpretationInputs !== null ? await this.#fixedPlan()
           : await deriveInterpretation({ genesis: this.genesis, logId: this.logIdHex,
-            sandbox: this.sandbox, cas: this.cas, facts: originalInputs,
+            sandbox: this.sandbox, cas: this.cas, publicOnly: this.blindHostMode, facts: this.blindHostMode && this.genesis.privateLog ? originalInputs.filter(input => operationOrderOf(input).visibility === 'public') : originalInputs,
             environment: this.#interpretationEnvironment,
+            ...(this.#verificationMaxFuel === undefined ? {} : { verificationMaxFuel: this.#verificationMaxFuel }),
             ...(this.observationContext === undefined ? {} : { observations: this.observationContext }) })
         selection = derived.commands
         context = derived.context
@@ -2896,8 +2984,9 @@ export class TopicKernel {
     extractCasHashes(context, this.#operationInputRoots)
     this.#executingContext = context
     const result = await this.#materializeNow(inputs, options.folded, options.parkBeforeFrontier === true, selection, requirements)
-    if (this.#interpretationContextId === interpretationCommitment('context', context)) this.#interpretationFailure = null
-    return { ...result, revision: this.revision('local') }
+    const finalContextId = context === this.#interpretationContext ? this.#interpretationContextId : interpretationCommitment('context', context)
+    if (this.#interpretationContextId === finalContextId) this.#interpretationFailure = null
+    return result
   }
 
   /**
@@ -2920,7 +3009,9 @@ export class TopicKernel {
     // A pass that rewound into folded history failed mid-way: its live logs reach below the
     // frontier, so only a full replay by the caller is exact.
     if (this.#unfoldFailed) throw new Error('KERNEL_FRONTIER_REWIND')
-    const contextId = interpretationCommitment('context', this.#executingContext)
+    const contextId = this.#executingContext === this.#interpretationContext
+      ? this.#interpretationContextId
+      : interpretationCommitment('context', this.#executingContext)
     const contextChanged = contextId !== this.#interpretationContextId
     if (contextChanged && this.#frontierOrderLength > 0) throw new Error('KERNEL_FRONTIER_REWIND')
     // Filter for blindHostMode and logId, sort strictly by canonical comparator
@@ -2976,10 +3067,6 @@ export class TopicKernel {
       : [...this.#frontierOpIds]
     const facts = [...new Set([...retainedFacts, ...seenIds, ...(this.#fixedInterpretationInputs ?? []).map(input => metaOf(input).opIdHex)])]
     const commands = [...this.#frontierOpIds, ...eligible.map(entry => metaOf(entry).opIdHex)]
-    // Validate the complete cut before execution; reuse this immutable description when
-    // execution reaches exactly the selected sequence, including ordinary rejections.
-    const nextInterpretation = this.#describeInterpretation(facts, commands, this.#executingContext)
-
     // Find first divergence point from current materialized prefix
     let diff = 0
     while (diff < this.#order.length && diff < eligible.length) {
@@ -3009,7 +3096,9 @@ export class TopicKernel {
     }
     // Fast path: identical eligible set and no pending dependencies — nothing to re-evaluate
     if (!contextChanged && missingAt === null && diff === eligible.length && this.#order.length === eligible.length && this.#pendingDependencies.size === 0) {
-      this.#interpretation = nextInterpretation
+      if (this.#interpretation === null || this.#lastInputIds.length !== facts.length || !this.#lastInputIds.every((id, i) => id === facts[i])) {
+        this.#interpretation = this.#describeInterpretation(facts, commands, this.#executingContext)
+      }
       this.#lastInputIds = facts
       this.#pendingDependencies = new Set(requirements.map(id => `history/${id}`))
       return {
@@ -3021,6 +3110,9 @@ export class TopicKernel {
         skippedOpIds: this.#skippedList(),
       }
     }
+    // Validate the complete cut before execution; reuse this immutable description when
+    // execution reaches exactly the selected sequence, including ordinary rejections.
+    const nextInterpretation = this.#describeInterpretation(facts, commands, this.#executingContext)
     // A previous run that stopped at a missing dependency simply left #order shorter; the divergence
     // scan above already resumes from that point. Only a replay that threw mid-way (dirty logs)
     // forces a rebuild from the base snapshot.
@@ -3783,8 +3875,10 @@ export class TopicKernel {
     const attestation = core.attestation === undefined ? {} : { attestation: core.attestation }
     try {
       return await this.sandbox.invoke({
-      interpretationContext: this.#executingContext,
+      interpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(this.#executingContext, call.casPartition === 'public' ? 'public' : core.encryptionContext!.group) : this.#executingContext,
+      publicInterpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(this.#executingContext, 'public') : undefined,
       effectIdentity: invocationEffectIdentity(core, op.source?.core),
+      executionEnvironment: this.genesis.executionEnvironment,
       observationValues: this.observationContext?.values,
       keyExposureValues: this.#keyExposureValues,
       logId: this.logIdHex,
@@ -3855,11 +3949,7 @@ export class TopicKernel {
    * invocation calls, plus its `perfCounters()` label.
    */
   #fuelOf(config: ReducersConfig, binding: TopicBindingConfig, topic: string): { readonly maxFuel: number; readonly unmetered?: true; readonly perfLabel: string } {
-    const fuel = resolveFuel(config, binding, this.genesis.limits.maxFuel, topic)
-    if (this.#verificationMaxFuel !== undefined && (fuel.mode==='unmetered' || fuel.max>this.#verificationMaxFuel)) throw new Error('OBSERVATION_KERNEL_UNBOUNDED_FUEL')
-    const ref = resolvedModuleRef(config, binding)
-    const perfLabel = `${ref.startsWith('cas:sha256-') ? ref.slice(11, 19) : ref}:${binding.export ?? 'default'}`
-    return fuel.mode === 'metered' ? { maxFuel: fuel.max, perfLabel } : { maxFuel: UNMETERED_FUEL, unmetered: true, perfLabel }
+    return invocationFuel(config, binding, this.genesis.limits.maxFuel, topic, this.#verificationMaxFuel)
   }
 
   /** Evaluate signed operation-level assumptions against the op's view; null when all hold. */
@@ -4610,6 +4700,45 @@ export class TopicKernel {
   /** Revision token covering everything a query of this topic can observe. */
   queryRevision(topic: string): string { return this.#queryScope(topic, this.#captureReadState()) }
 
+  /**
+   * Capture state, interpreter context, retained history and caller metadata in one synchronous
+   * read. Later queries reuse this exact capture even if the owner commits a newer revision.
+   */
+  async captureReadView<T>(capture: () => T): Promise<{ readonly view: KernelReadView; readonly value: T }> {
+    const held = await this.pinState(() => ({
+      state: this.#captureReadState(), outcomes: this.outcomes,
+      eventsFrom: this.#frontierOrderLength - this.#archive.length,
+      revision: this.revision(), value: capture(),
+    }))
+    let released = false
+    const live = (): void => { if (released) throw new Error('READ_VIEW_RELEASED') }
+    const view: KernelReadView = {
+      revision: structuredClone(held.value.revision),
+      // Public snapshots cannot mutate the references used by the query closure.
+      topics: structuredClone(held.value.state.topics),
+      executionState: { ...held.value.state.executionState },
+      readEvents: () => { live(); return held.value.outcomes
+        .filter(outcome => outcome.outcome === 'accepted').flatMap(outcome => outcome.events.map(event => structuredClone(event))) },
+      query: (topic, input = null, options = {}) => {
+        live(); return this.#queryNow(topic, input, held.value, undefined, undefined, options)
+      },
+      queryRevision: topic => { live(); return this.#queryScope(topic, held.value.state) },
+      binding: topic => {
+        live()
+        const source = held.value.state.topics
+        const group = this.genesis.privateLog && !isControlTopic(topic) ? groupOfTopic(source, topic) : null
+        const config = effectiveReducersConfigOf(source, group, this.genesis.privateLog)
+        const binding = config.topics[topic]
+        if (binding === undefined) return null
+        return structuredClone({ binding, moduleRef: resolvedModuleRef(config, binding), runtime: config.runtime,
+          imports: config.imports, seals: source[group === null ? '$seals' : PRIVATE_SEALS_PREFIX + group] ?? null,
+          group, publicOnly: this.genesis.privateLog && isControlTopic(topic) })
+      },
+      release: () => { if (!released) { released = true; held.release() } },
+    }
+    return { view, value: held.value.value }
+  }
+
   /** Execute a pure read-only query against a topic's query() export (or return raw topic state if no query export). */
   async query(topic: string, input: JsonValue = null, topicsOverride?: Readonly<Record<string, JsonValue>>, executionOverride?: ExecutionState, options: {readonly consensus?:boolean} = {}): Promise<JsonValue> {
     const held = await this.pinState(() => ({
@@ -4624,9 +4753,15 @@ export class TopicKernel {
   async #queryNow(topic: string, input: JsonValue, captured: { readonly state: KernelReadState; readonly outcomes: readonly KernelOperationOutcome[]; readonly eventsFrom: number }, topicsOverride?: Readonly<Record<string, JsonValue>>, executionOverride?: ExecutionState, options: {readonly consensus?:boolean} = {}): Promise<JsonValue> {
     const sourceTopics = topicsOverride ?? captured.state.topics
     const normalizedInput = normalizeJsonValue(input)
+    const queryGroup = this.genesis.privateLog && !isControlTopic(topic) ? groupOfTopic(sourceTopics, topic) : null
+    const reducersConfig = effectiveReducersConfigOf(sourceTopics, queryGroup, this.genesis.privateLog)
+    const binding = reducersConfig.topics[topic]
+    const state = Object.hasOwn(sourceTopics, topic) ? sourceTopics[topic]! : null
+    if (binding === undefined) return structuredClone(state)
+    const usesSqliteHistory = options.consensus !== true && this.sandbox.sqliteBuiltinId !== null && Object.hasOwn(reducersConfig.runtime.builtins, 'chronolog:sqlite')
     let cacheKey: string | null = null
     if (topicsOverride === undefined) {
-      cacheKey = `${topic}\0${this.#queryScope(topic, captured.state)}\0${bytesToHex(encodeCanonicalJsonCbor(normalizedInput))}`
+      cacheKey = `${usesSqliteHistory ? `local:${captured.eventsFrom}:${captured.outcomes.length}` : 'consensus'}\0${topic}\0${this.#queryScope(topic, captured.state)}\0${bytesToHex(encodeCanonicalJsonCbor(normalizedInput))}`
       const hit = this.#queryCache.get(cacheKey)
       if (hit !== undefined) {
         // Refresh LRU order and return a defensive clone so callers cannot mutate cached snapshots.
@@ -4635,11 +4770,6 @@ export class TopicKernel {
         return structuredClone(hit)
       }
     }
-    const queryGroup = this.genesis.privateLog && !isControlTopic(topic) ? groupOfTopic(sourceTopics, topic) : null
-    const reducersConfig = effectiveReducersConfigOf(sourceTopics, queryGroup, this.genesis.privateLog)
-    const binding = reducersConfig.topics[topic]
-    const state = Object.hasOwn(sourceTopics, topic) ? sourceTopics[topic]! : null
-    if (binding === undefined) return structuredClone(state)
     const isPublicOnly = this.genesis.privateLog && isControlTopic(topic)
     const casPartition: CasPartition = !this.genesis.privateLog || isPublicOnly ? 'public' : 'private'
     const visibleTopics = isPublicOnly
@@ -4648,20 +4778,24 @@ export class TopicKernel {
     const executionState = executionOverride !== undefined
       ? (isPublicOnly ? executionView(executionOverride, PUBLIC_PARTITION, this.genesis.privateLog) : allExecutionView(executionOverride))
       : (isPublicOnly ? this.#executionViewOf(captured.state.liveExecution, captured.state.executionState, PUBLIC_PARTITION) : this.#allLiveExecutionView(captured.state.liveExecution, captured.state.executionState))
-    const historyRows = captured.outcomes
-      .filter(o => !isPublicOnly || o.visibility === 'public')
-      .map((o, idx) => ({
-        seq: captured.eventsFrom + idx,
-        opId: o.opId,
-        author: o.author,
-        operationId: o.operationId,
-        authorTimestampMs: Number(o.authorTimestampMs),
-        visibility: o.visibility,
-        outcome: o.outcome,
-        rejectionCode: o.rejectionCode,
-      }))
+    const historyRows = usesSqliteHistory
+      ? () => captured.outcomes
+        .filter(o => !isPublicOnly || o.visibility === 'public')
+        .map((o, idx) => ({
+          seq: captured.eventsFrom + idx,
+          opId: o.opId,
+          author: o.author,
+          operationId: o.operationId,
+          authorTimestampMs: Number(o.authorTimestampMs),
+          visibility: o.visibility,
+          outcome: o.outcome,
+          rejectionCode: o.rejectionCode,
+        }))
+      : undefined
     const res = await this.sandbox.invoke({
-      interpretationContext: captured.state.interpretationContext,
+      interpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(captured.state.interpretationContext, queryGroup ?? 'public') : captured.state.interpretationContext,
+      publicInterpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(captured.state.interpretationContext, 'public') : undefined,
+      executionEnvironment: this.genesis.executionEnvironment,
       observationValues: this.observationContext?.values,
       keyExposureValues: this.#keyExposureValues,
       logId: this.logIdHex,
@@ -4676,7 +4810,7 @@ export class TopicKernel {
       payload: normalizedInput,
       executionState,
       publicOnly: isPublicOnly,
-      ...(options.consensus ? {} : {historyRows}),
+      ...(historyRows === undefined ? {} : { historyRows }),
       topics: visibleTopics,
       ...(binding.config === undefined ? {} : { config: binding.config }),
       cas: this.cas,
@@ -4851,8 +4985,10 @@ export class TopicKernel {
       const publicOnly = this.genesis.privateLog && isControlTopic(topic)
       const casPartition: CasPartition = !this.genesis.privateLog || publicOnly ? 'public' : 'private'
       const res = await this.sandbox.invoke({
-        interpretationContext: captured.interpretationContext,
-        observationValues: this.observationContext?.values,
+        publicInterpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(captured.interpretationContext, 'public') : undefined,
+        interpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(captured.interpretationContext, publicOnly ? 'public' : groupOfTopic(sourceTopics, topic)) : captured.interpretationContext,
+        executionEnvironment: this.genesis.executionEnvironment,
+      observationValues: this.observationContext?.values,
         keyExposureValues: this.#keyExposureValues,
         logId: this.logIdHex,
         imports: reducersConfig.imports,
@@ -4893,8 +5029,17 @@ export class TopicKernel {
    * Cache scope for read-only calls on `topic`: everything such a call can observe. Control topics on
    * private logs can only observe control topics (partition rule), so app writes never invalidate them.
    */
+  #isStandardAdmissionQuery(topics: Readonly<Record<string, JsonValue>>): boolean {
+    if (this.observationContext !== undefined) return false
+    try {
+      const config = reducersConfigOf(topics.$reducers)
+      const binding = config.topics.$admission
+      return binding !== undefined && isStandardAdmissionModule(config.imports, binding.module, binding.export ?? 'default', binding.closedImports)
+    } catch { return false }
+  }
+
   #queryScope(topic: string, captured: KernelReadState): string {
-    if (this.genesis.privateLog && isControlTopic(topic)) {
+    if ((this.genesis.privateLog && isControlTopic(topic)) || (topic === '$admission' && this.#isStandardAdmissionQuery(captured.topics))) {
       let scope = ''
       for (const [name, hash] of captured.topicHashes) if (isControlTopic(name)) scope += `${name}=${hash};`
       return `${scope}execution:${captured.executionState[PUBLIC_PARTITION] ?? ''}:context:${captured.interpretationContextId}`
@@ -5023,9 +5168,39 @@ export class TopicKernel {
           if (hash !== undefined) this.#admissionMissing.add(`cas/${hash}`)
         }
       }
-      const payload = toJsonSafe(resolvedCoverage === undefined ? input : { ...input, resolvedCoverage })
+      const initialAdmission = this.genesis.initialTopics.$admission as Readonly<Record<string, JsonValue>> | undefined
+      const liveAdmission = visibleControlTopics.$admission
+      const liveConsensus = liveAdmission !== null && liveAdmission !== undefined && typeof liveAdmission === 'object' && !Array.isArray(liveAdmission)
+        ? (liveAdmission as Readonly<Record<string, JsonValue>>).consensus : undefined
+      const initialConsensus = initialAdmission?.consensus ?? liveConsensus
+      if (input.evidence.length === 0 && (input.pinnedFrontier === undefined || input.pinnedFrontier === null) &&
+          initialConsensus === undefined &&
+          isStandardAdmissionModule(reducersConfig.imports, binding.module, binding.export ?? 'default', binding.closedImports) &&
+          this.genesis.limits.maxMemoryBytes >= STANDARD_TARGET_SKIP_MIN_MEMORY &&
+          isOpenScheduleState(visibleControlTopics.$admission)) {
+        const fuel = resolveFuel(reducersConfig, binding, this.genesis.limits.maxFuel, '$admission')
+        if (fuel.mode === 'unmetered' || fuel.max >= STANDARD_TARGET_SKIP_MIN_FUEL) {
+          return {
+            closedThroughMs: null,
+            includedOpIds: [],
+            excludedOpIds: [],
+            verifiedEvidenceIndices: [],
+            latestCheckpointIndex: null,
+            equivocations: [],
+          }
+        }
+      }
+      let settlement: Awaited<ReturnType<SettlementAdmission['evaluate']>> | undefined
+      if (initialConsensus !== undefined) {
+        const verifier = await this.#settlementVerifier(initialConsensus as unknown as ConsensusContract)
+        settlement = await verifier.evaluate(input.evidence, input.ops)
+        for (const hash of verifier.missing) this.#admissionMissing.add('cas/' + hash)
+      }
+      const withCoverage = resolvedCoverage === undefined ? input : { ...input, resolvedCoverage }
+      const payload = toJsonSafe(settlement === undefined ? withCoverage : { ...withCoverage, settlement: settlement.raw })
       const res = await this.sandbox.invoke({
-      interpretationContext: this.#executingContext,
+      interpretationContext: this.#partitionedInterpretation ? scopedInterpretationContext(this.#executingContext, 'public') : this.#executingContext,
+      executionEnvironment: this.genesis.executionEnvironment,
       observationValues: this.observationContext?.values,
       keyExposureValues: this.#keyExposureValues,
         logId: this.logIdHex,
@@ -5048,7 +5223,13 @@ export class TopicKernel {
         ...this.#fuelOf(reducersConfig, binding, '$admission'),
       })
       if (!res.ok || res.value === null || typeof res.value !== 'object' || Array.isArray(res.value)) return null
-      return res.value as {
+      const value = res.value as Readonly<Record<string, JsonValue>>
+      // A sandbox cannot manufacture a verified coverage object. It must accept the exact
+      // result of the genesis/epoch-pinned verifier before the host attaches that capability.
+      const evaluated = settlement?.settlement !== null && settlement?.settlement !== undefined &&
+        value.settlementId === settlement.settlement.frontier.id ? { ...value, settlement: settlement.settlement } : value
+      return evaluated as {
+        readonly settlement?: InputSettlement
         readonly closedThroughMs?: number | string | bigint | null
         readonly includedOpIds?: readonly string[]
         readonly excludedOpIds?: readonly string[]

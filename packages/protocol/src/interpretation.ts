@@ -142,58 +142,7 @@ export function topicRevisionId(revision: TopicRevision): string {
   return interpretationCommitment('revision', revision)
 }
 
-export type DecisionProfile = 'certified-closure' | 'raft-cft' | 'tendermint-bft'
-export type RevisionClaim = 'agreement' | 'execution' | 'interpretation' | 'closure' | 'governance' | 'readiness'
-
-/**
- * A portable attestation statement. Its profile specifies the honest-signing obligations.
- * Checking these signatures alone does not implement a consensus actor or prove liveness.
- */
-export interface DecisionStatement {
-  readonly format: 'chronolog-decision/v1'
-  readonly logId: string
-  readonly topic: string
-  readonly profile: DecisionProfile
-  readonly configuration: string
-  readonly epoch: string
-  readonly position: number
-  readonly round: number
-  readonly predecessor: string | null
-  readonly revision: string
-  readonly plan: string
-  readonly completeState: string
-  readonly claims: readonly RevisionClaim[]
-  readonly context: JsonValue
-}
-
-const CLAIMS: readonly RevisionClaim[] = ['agreement', 'execution', 'interpretation', 'closure', 'governance', 'readiness']
-export function assertDecisionStatement(statement: DecisionStatement): void {
-  canonicalInterpretationBytes(statement)
-  exactKeys(statement, ['format', 'logId', 'topic', 'profile', 'configuration', 'epoch', 'position', 'round', 'predecessor', 'revision', 'plan', 'completeState', 'claims', 'context'])
-  if (statement.format !== 'chronolog-decision/v1' ||
-      !['certified-closure', 'raft-cft', 'tendermint-bft'].includes(statement.profile)) throw new Error('INTERPRETATION_INVALID:decision-format')
-  topic(statement.topic)
-  for (const ref of [statement.logId, statement.configuration, statement.epoch, statement.revision, statement.plan, statement.completeState]) assertInterpretationRef(ref)
-  if (statement.predecessor !== null) assertInterpretationRef(statement.predecessor)
-  if (!Number.isSafeInteger(statement.position) || statement.position < 0 ||
-      !Number.isSafeInteger(statement.round) || statement.round < 0) throw new Error('INTERPRETATION_INVALID:position')
-  if (!Array.isArray(statement.claims) || statement.claims.length === 0 ||
-      statement.claims.some((claim: RevisionClaim) => !CLAIMS.includes(claim)) || new Set(statement.claims).size !== statement.claims.length ||
-      statement.claims.some((claim, index) => index > 0 && statement.claims[index - 1]! >= claim)) throw new Error('INTERPRETATION_INVALID:claims')
-}
-
-export function decisionStatementId(statement: DecisionStatement): string {
-  assertDecisionStatement(statement)
-  return interpretationCommitment('decision', statement)
-}
-
-/** Consensus uniqueness deliberately does not include the cut, revision, or round. */
-export function decisionPositionId(statement: Pick<DecisionStatement, 'logId' | 'topic' | 'profile' | 'configuration' | 'epoch' | 'position'>): string {
-  return interpretationCommitment('decision-position', {
-    logId: statement.logId, topic: statement.topic, profile: statement.profile,
-    epoch: statement.epoch, position: statement.position,
-  })
-}
+export type RevisionClaim = 'execution' | 'interpretation'
 
 /** Immutable privacy domain inside an application's atomic owner. */
 export type CommandRequestScope = 'public' | `encrypted/${string}`

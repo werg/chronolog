@@ -1,76 +1,158 @@
-# Design brief: temporal closure in Chronolog
+# Input settlement and stable execution
 
-**Proposal for a breaking protocol revision.** Give an application a precise answer to “Can an operation I receive tomorrow change this result?” Keep open, offline-first replication as the default. Let a log choose a receipt authority, an external consensus system, or its own committee when a part of the application needs a cutoff. All three should use one kernel rule for admitting late facts.
+Chronolog has one application execution path. `ApplicationSession` authenticates original facts,
+feeds the log's on-log admission rule, and executes the eligible history through `TopicKernel`.
+Consensus is an optional provider of input-settlement evidence. It does not execute another copy
+of the application, replace original signatures, or certify an application state root.
 
-**Recommendation.** Define closure over an exact set of inputs within a named domain. Keep the mechanism that selects that set outside deterministic execution. Derive a stable state only when the selected inputs and everything they read can be independently verified. Start with one domain per public log, make a blind receipt authority the first useful private-log profile, and enable independent topic domains once the kernel enforces their dependencies.
+An ordinary log has no consensus contract. Its chronological input index, suffix folding, local
+queries and eventual replication continue without a consensus engine or signing journal.
 
-## What changes
+## The on-log contract
 
-Today the standard admission module interprets several evidence policies. It can close history through an inclusive author timestamp, exclude omitted operations and pin a frontier. Its checkpoint payload also binds a replay derivation and state commitments. Private-log public checkpoints cover public control operations. The current blind delivery path settles a sender’s delivery bookkeeping. The existing `scopeId` selects a policy context. These mechanisms already support useful global final reads, but a blind witness should be able to certify an intake boundary without computing application state. A topic that depends on open controls cannot inherit a permanent outcome merely by acquiring a second frontier field. [CRDT contract](CRDT_CONTRACT.md) · [Admission evaluator](../packages/authority/src/admission.ts) · [Checkpoint scope test](../packages/peer-session/src/checkpoint-scopes.test.ts) · [Delivery semantics](authored-operation-set.md)
+The optional authenticated genesis field `$admission.consensus` contains:
 
-| Question | Proposed owner | What the answer permits |
-| --- | --- | --- |
-| What arrived by this receipt boundary? | Receipt authority and its append-only intake journal | A replica can verify inclusion in the witness’s declared intake. |
-| Which signed inputs are eligible through author time T? | Domain policy and a deterministic closure verifier | Late delivery of an omitted input cannot reopen a closed interval. |
-| What happened when those inputs executed? | Replica replay over verified dependencies | An application can consume a stable outcome, including a stable rejection. |
-| Where can another replica get the bytes? | Retention and sync services | A replica can recover missing inputs and verify the computation itself. |
+```ts
+interface ConsensusContract {
+  format: 'chronolog-consensus-contract/v1'
+  epoch: number
+  scope: 'public' | 'log'
+  verifier: { module: string; export: string }
+  config: JsonValue
+}
+```
 
-Preserve signed operation identity, set union, Merkle storage, canonical order `(authorTimestampMs, author, opId)`, and atomic reducer execution. A witness never restamps an operation. Retain the separation between provisional UI presentation and verified reads. Replace the single finality decision exposed across a session with evidence and reads scoped to a domain. Keep ordinary snapshots available at any revision.
+The module is an exact public CAS reference. Its pure query receives configuration, the proposed
+statement, proof, phase, previous frontier and receipt delta in the existing sandbox. A standard
+quorum module checks distinct ML-DSA-65 signatures. A custom contract can choose a different
+verification rule. The generic settlement type contains no Raft or BFT protocol enumeration.
+Those profiles belong to the optional driver configuration.
 
-## The closure contract
+The initial contract is fixed by genesis. A successor contract takes effect only through a
+verified predecessor settlement. Editing the current `$admission` topic or supplying a static
+host object cannot replace the verifier for an already certified epoch. The standard
+`$admission.admit()` consumes the verified settlement at its existing admission boundary;
+ordinary authorization and reducer acceptance still run afterward. Existing replay checkpoints
+remain computation/retention evidence, with their own explicitly scoped admission rules. They
+are not silently promoted into an opaque-input settlement or a stable effect release.
 
-Genesis binds a domain ID to a membership rule for operations, a verifier profile, an initial authority configuration, and a dependency policy. A domain can contain one topic or several that transact together. Routing is intrinsic to the signed transaction or deterministically derived from immutable bindings. Reject ambiguous routing before any effects. A privacy partition governs who can see data; a domain governs which history can close together. Begin with domains contained in one visibility partition.
+Implementation: [contract](../packages/authority/src/settlement.ts),
+[common evaluator](../packages/materializer/src/settlement-admission.ts),
+[session API](../packages/peer-session/src/session-settlement.ts),
+[standard verifier](../packages/peer-session/src/settlement-program.ts).
 
-A closure certificate commits to the protocol version, log and domain, configuration epoch, height, predecessor certificate digest, inclusive author-time bound, and an exact selection commitment. The verifier profile specifies the interpretation of that commitment and the evidence required. One profile can name a paged manifest of signed operation IDs. A blind profile can name a committed receipt prefix plus the deterministic projection described below. Canonically encode and domain-separate the signed statement. Bind the verifier and authority configuration through genesis or the predecessor so a proposal cannot appoint its own verifier.
+## Receipt selection and authored time
 
-For successive cutoffs T₀ and T₁, the successor settles operations whose signed times are in **(T₀, T₁]**. Genesis starts with no lower bound. Require increasing bounds and chain continuity. For an operation dated t, the first valid interval containing t determines its eligibility forever under the policy’s safety assumptions. Duplicate evidence is idempotent. An old operation delivered later can fill a hole in the selected history; only an omitted operation is excluded. On chosen inputs the ordinary kernel still decides authorization and reducer acceptance. All operations at the upper timestamp belong to the same interval; their existing tie breakers determine execution order.
+Every settlement binds the log, exact contract identity, epoch, monotonically increasing height,
+predecessor, inclusive `throughMs`, public CAS receipt delta, optional successor contract and
+verifier-owned context. A delta names only newly received public operation IDs or opaque encrypted
+envelope digests. It never contains a cumulative copy of application history.
 
-**Example.** A verified cutoff through 100 includes Alice’s signed booking at 90. Bob’s signed booking at 80 first reaches the authority after that cutoff. A replica receiving Bob first may provisionally show him holding the seat. Once it verifies the cutoff and obtains Alice’s operation, it excludes Bob and replays Alice. A later cutoff through 200 cannot add Bob to the first interval. Comments in an independent open domain can still accept an edit dated 80.
+For successive boundaries T0 and T1, the first interval containing an operation's signed author
+time decides its eligibility. Receipt inclusion and author time have different jobs:
 
-## Blind receipt authority
+- A selected original received by that interval is eligible. Its ordinary authorization and
+  execution can still reject it.
+- An omitted original in the closed interval stays excluded when it arrives later.
+- A future-dated envelope received early remains a candidate for its own later interval.
+- Equal timestamp boundaries are allowed for read challenges and governance barriers. They close
+  no additional authored-time interval and cannot reopen an earlier one.
 
-Use a durable, monotonically numbered intake journal. Persist the exact envelope digest and recoverable bytes, or a verified durable storage reference, before acknowledging intake. A signed receipt binds the journal, log, sequence and envelope digest. A signed closure binds an author-time cutoff T to a cumulative journal prefix of length N and its Merkle commitment. Require extension from the previously certified prefix. Batch signatures are sufficient if an individual acknowledgment carries a verifiable inclusion proof. If senders get irrevocable acknowledgments before the batch closes, specify how those promises and conflicting journal positions can be audited after a crash.
+A rewrapped envelope can establish timely inclusion only if an authenticated representation of
+that same original was selected in the applicable prefix. Selected representations remain
+recoverable through raw facts or authenticated packs. Local rewrapping cannot discard the only
+selected representation, and public compaction cannot discard selected originals needed by this
+settlement path.
 
-**Receipt sequence and author time have different jobs.** N answers which bytes reached the witness. T determines which author timestamps are being closed. The authority explicitly promises that future receipts cannot add inputs to the interval ending at T. A receipt timestamp by itself cannot make that promise. Faithfulness, clock accuracy when claiming wall time, and availability are explicit assumptions about this provider. A signed prefix establishes what it attested; it cannot prove the server accepted every network submission or told all clients the same story.
+The evaluator keeps parent-plus-delta certificates and an incremental receipt index. Normal
+advancement processes the new delta. Captured coverage bounds its lookups by the captured height,
+so a later receipt cannot change an older view. It detects valid conflicting siblings and stops
+advancing; a durably pinned session does not rewind across the conflict. This exposes equivocation,
+not a promise that a faulty single authority can never show disconnected clients conflicting cuts.
 
-A decrypting replica derives eligible IDs from valid envelopes in the committed prefix: verify the envelope, original signature, target and domain, then apply the interval rule and deduplicate by original operation ID. A rewrap with a new digest can establish timely inclusion only if a valid representation of that same operation is already in the applicable prefix. A future-dated operation received early remains a candidate for its own later interval. Keep a recoverable index of such candidates; processing only each journal delta would lose them.
+## Availability and private execution
 
-Start with a log-wide intake journal. Encrypted envelopes hide author time, and public routing metadata can leak which objects share activity. A blind server can serve proofs for opaque bytes; an authorized replica needs complete coverage of the relevant envelopes and keys to claim a verified private result. Specify authenticated completeness for any filtered feed. Until then, a partial feed supports catch-up, not a closed private read. A per-domain journal is a later option if the signed envelope binds an opaque routing identifier and the application accepts its correlation cost. A late key, missing blob or unverifiable journal extension leaves verification pending.
+A certificate is evidence of membership, not evidence that the replica has the bytes. A settled
+read remains pending until the selected originals are available and the actual final kernel has
+completed their computation. Whole-log private computation additionally requires authenticated
+opening of the selected encrypted inputs. Possessing opaque bytes while missing an epoch key is
+insufficient: acquiring that key later must not change a result already labeled stable.
 
-## One verifier boundary, several providers
+Blind committees validate and order opaque envelopes without application keys. Authorized readers
+open the selected originals and execute them through the same kernel. A blind host can know the
+settlement chain without claiming a completed private application read. Partial private group
+holders continue to use explicitly local/scoped computation; a whole-log stable capture currently
+requires the complete selected private cut. Per-group stable reads require an explicit qualified
+scope, rather than an implicit global state claim.
 
-- **Single authority.** A designated signer seals an intake prefix or an explicit manifest. Pin the latest verified certificate durably. Conflicting siblings are evidence of equivocation. Retain both, stop advancing the domain and expose the fault. Local pinning alone cannot prevent split views on two disconnected clients. Recovery from a violated trust assumption needs an explicit governance decision and an auditable new lineage.
-- **External consensus.** An adapter supplies certificate bytes, exact coverage, and the proof required by the configured source. Bind chain identity, finalized block or decision, and the application commitment inside that decision. A Merkle inclusion proof against an untrusted header is insufficient. A probabilistic confirmation rule should expose its rollback assumptions separately from irreversible closure. The adapter can fetch or propose; every replica can independently run the same pinned verifier.
-- **Embedded committee.** Run proposal dissemination, rounds, locking and crash-safe vote persistence in a host driver. Validate the resulting commit certificate in the deterministic verifier. Votes bind the log, domain, height, round, phase, configuration and proposal. A quorum count alone does not specify when validators may safely change votes. Select a documented consensus protocol and state its fault, availability and timing assumptions before shipping this provider. A committee unable to form a quorum leaves new work provisional. Other independent domains continue. [Scoped consensus design](SCOPED_CONSENSUS.md)
+The current delta format is bounded to 65,536 inputs and 8 MiB canonical bytes. This is a declared
+capacity, not an unbounded paged receipt journal. Committee configuration/signing messages have
+explicit 2 MiB canonical limits; verifier fuel and memory still apply independently. Large data
+and long application histories stay in ordinary fact/CAS storage rather than protocol proposals.
 
-Policy changes take effect at explicit certified boundaries. The previous configuration must authorize the successor under its own rules. A transition record fixes the last old height, next configuration and activation point; committee protocols may additionally require a joint handoff. An ordinary backdated governance operation cannot rewrite an already certified configuration. Forks start a new log identity and explicitly name inherited verified inputs. Replaying a parent certificate as authority for the child must fail.
+## Stable meaning requires a closed execution environment
 
-## When part of a checkpoint is stable
+Settled membership alone cannot make arbitrary retrospective interpretation irreversible. Nor
+can an empty observation cache prove that future evidence will never change an earlier command.
 
-The unit of stable execution is a **dependency-closed prefix**. Inventory that reads a mutable price at time 90 could change when a late price update arrives at 80. Closing inventory writes alone does not fix that outcome. For each mutable dependency require either a same-domain read, or a verified dependency frontier that fixes the exact as-of state the operation is entitled to read. Immutable CAS references are simpler. A hash of an observed open state proves its identity without proving it will remain the applicable state.
+The immutable genesis option `executionEnvironment: 'on-log'` closes external execution inputs.
+Attempts to use observations, key-exposure inputs or external mount evaluation reject
+permanently, including attempts caught inside user code or reached through a nested authorization
+query. Host-provided interpreter views, proposal context and observation values cannot enter this
+mode. The ordinary dependency-capable mode remains available for applications that need it.
 
-Enforce this boundary at all execution entry points: nested JS and SQL reads, authorization and postconditions, code upgrades, membership and key epochs, seals, mounts, historical imports, included operations, outcome lookups and shared execution registers. Negative reads and range queries count. A shared idempotency handle or quota needs a common owner; changing its scope silently changes application behavior. Authority and outbox commands use the same history filtering and logical request ownership as application commands. Start with sealed rules and an allowlist of supported reads. Reject an unsupported cross-domain dependency or keep the result explicitly provisional.
+`session.settledReadView()` captures the verified admission frontier, included operation IDs,
+exact topic bindings and final kernel view together. It distinguishes:
 
-The initial kernel accepts atomic transactions within one domain. Reject a multi-domain update as a whole; applications can put topics needing joint writes in the same domain. Delay cross-domain atomic commit and live domain rebinding until there is a separate recovery protocol. Require acyclic dependencies between certified prefixes, or close a cycle jointly as one domain.
-
-A checkpoint can carry a vector of domain certificates, required dependency references, coverage and derived roots. Each component becomes usable independently once verified. A combined stable query needs a consistent cut across all domains it reads. Do not label an entire snapshot final because one component closed. Keep certified membership, verified computation and local data availability as separate dimensions. A certifying authority need not sign a state root. Replay can compare a supplied execution commitment once the replica has its inputs. Pruning original inputs needs a separate recovery and verification guarantee.
-
-## Runtime and API cutover
-
-1. **Protocol and authority packages.** Introduce versioned domain bindings, closure statements, evidence profiles and verifier results. Keep evidence verification deterministic, bounded and independent of network I/O. Return missing dependencies distinctly from invalid evidence or conflicting valid certificates.
-2. **Records and sync.** Store journals, manifests and certificates by digest. Fetch predecessors and missing pages on demand. Publish an accepted frontier atomically with its coverage index, and retain enough material to recover after a crash. Persist a validator’s signing journal before sending a vote. Application rollback cannot roll back that journal.
-3. **Materializer.** Apply domain eligibility before ordinary ordered execution. Track verified execution frontiers and their dependency vector. Use them as rollback boundaries only for the covered computation. Reuse an independently verified prefix and replay the open suffix. Differentially compare any selective replay optimization to the full fold, including receipts and events.
-4. **Session facade.** Offer domain-scoped operations for ingesting evidence, inspecting a frontier, inspecting an operation and reading a verified cut. An inspection should answer separately whether a fact is held, whether its membership is open/included/excluded, and whether its execution is pending/accepted/rejected. Surface the certificate and missing input references. Gate irreversible event forwarding on verified outcomes plus the consumer’s own delivery/idempotency contract.
-5. **Compatibility decision.** Introduce the new semantics under an explicit genesis/protocol version. Existing logs retain their current interpreter or migrate to a new log with a pinned, independently replayed origin and declared domain bindings. Preserve original bytes for audit. Never reinterpret an old retention receipt, private snapshot, policy scope name or checkpoint as a stronger closure statement. Simplify the public API at the cutover rather than maintaining two meanings for `finalized`.
-
-## Delivery order and release gates
-
-| Milestone | Required evidence before claiming the guarantee |
+| Stability | Meaning |
 | --- | --- |
-| Reference fold and public single-authority closure | Portable fixtures with exact input bytes, certificates, expected eligibility, receipts and roots. Exercise equal timestamps, late included and omitted facts, future-dated receipts, duplicate delivery, missing predecessors and missing CAS pages. Compare reordered and restarted replicas. |
-| Blind receipt provider | Two decrypting peers reach identical eligible sets from one journal; the blind host learns neither author timestamps nor plaintext. Test acknowledge/crash/recover, rewrapping, withheld entries, unavailable keys, conflicting prefixes and deliberate censorship. Document what the witness can detect versus what a client must trust. |
-| Scoped verified reads | Model closure monotonicity and atomicity. Differentially test a late policy change, an absent SQL row, a reused global handle, a nested history inclusion and a cross-domain dependency. Unrelated open traffic must continue; a partial checkpoint must never promote an unresolved read. |
-| External and internal consensus | Run the same executor fixtures with provider-specific evidence. Test wrong-chain proofs, reconfiguration, partitions, equivocation and restored validators. Model safety independently of progress; test progress after recovery under the chosen protocol assumptions. |
-| Scale and downstream features | Measure closure size, journal proof and fetch costs, verifier cost, time to recover a missing prefix and rollback work on CI. Build offline allocations atop certified grants with an explicit cloned-device model. Optimize replay behind the same full-fold equivalence tests. |
+| `membership` | The selected input set is certified; future interpretation dependencies may still affect its meaning. |
+| `prefix` | Exact chronological interpretation, immutable on-log execution environment and complete covered inputs provide a closed execution prefix. |
 
-**First engineering decision:** agree on the interval/coverage rule and the stable-read dependency rule before selecting a consensus engine. Those two rules determine whether the simple blind server and an internal committee actually give applications the same intelligible contract.
+A captured query uses the retained kernel computation. It does not rebuild the log from genesis
+on every read. The capture is a process-local verified capability; copying its fields does not
+produce another verified capture. Release it when finished.
+
+## Epoch rollover and fresh reads
+
+A transition statement contains the complete next contract. The old contract verifies the commit;
+the next contract verifies a separate readiness proof over that same statement. Both are required
+before activation. Readiness does not independently install the new committee. A backdated
+ordinary control command cannot rewrite the accepted epoch chain.
+
+The optional [Rust drivers](CONSENSUS_ENGINES.md) stage successor readiness and durably close old
+signing before publishing the terminal commit share. Restart recovery finishes the exact pending
+share/delivery rather than reopening old signing. New epochs can select a different committee,
+profile or pinned engine. Application computation and input selection continue through the session.
+
+Local reads remain explicit and available without quorum. An attached driver supplies fresh reads:
+Raft uses ReadIndex plus an applied settlement watermark; BFT orders an invocation-bound read
+challenge. Both return the session's captured prefix view only after the actual barrier has been
+satisfied. Losing quorum leaves the fresh read pending and does not change local read semantics.
+
+## Shared-authority transactions and effects
+
+[ApplicationSpace](OWNER_SPACES.md) hosts independent ordinary sessions. Its optional shared
+transaction domain signs one joint settlement intent and atomically publishes ordinary admission
+evidence for every participating owner. A fenced multi-owner read captures those exact session
+frontiers. Independent committees need a separate distributed commit protocol before claiming
+this guarantee.
+
+An irreversible effect requires an accepted release command from an exact sealed on-log release
+program within a qualified prefix capture. Delivery uses the existing stable effect identity and
+one durable supervisor. A cooperating destination commits its business mutation and deduplication
+receipt atomically after independently obtaining the source release. An arbitrary HTTP endpoint
+still needs an explicit idempotency/reconciliation contract; source consensus cannot make an
+uncooperative destination perform one business effect.
+
+## Verification scope
+
+Actual session tests cover late omitted facts, early future receipts, missing originals, epoch
+readiness, joint owner publication, lost acknowledgments and captured-view retention. Driver tests
+exercise real Rust cores, persistence barriers, partitions, restart, fresh reads and epoch changes.
+Browser qualification uses the same reactor through IndexedDB in a real browser restart.
+
+[Verification](VERIFICATION.md) records the exact model and proof boundaries. Replay witnesses
+establish computation for a selected input cut; they do not prove freshness or general succinct
+computation. Topic-level independent consensus domains and externally certified dependency vectors
+remain a separate execution-isolation extension described in [scope boundaries](SCOPED_CONSENSUS.md).

@@ -8,7 +8,9 @@
     "./codec": "./src/codec.ts",
     "./definition": "./src/definition.ts",
     "./admission": "./src/admission.ts",
-    "./interpretation": "./src/interpretation.ts"
+    "./interpretation": "./src/interpretation.ts",
+    "./effects": "./src/effects.ts",
+    "./settlement": "./src/settlement.ts"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",

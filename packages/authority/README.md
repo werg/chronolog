@@ -4,6 +4,9 @@ Portable signed records, application input schemas, and protocol-agnostic `$admi
 
 ## Exports
 
+Optional `./effects` exports portable release-policy and certificate verification. It shares the
+package verifier capability registry and imports no application executor or durable storage.
+
 - **Signed records (`codec.ts`):** `createSigningIdentity`, `exportSigningIdentity`, `importSigningIdentity`, `signRecord`, `verifyRecord`, `encodeRecord`, `decodeRecord`, `recordDigest`, `equalRecord`.
 - **Application descriptions (`definition.ts`):** `validateApplicationDescription`, `applicationDescriptionDigest`, `checkedApplicationInputSchema`, `parseApplicationInput`.
 - **History admission (`admission.ts`):** `AdmissionEvidence` (`{ kind, payload, data }`, interpreted only by the log's own `$admission.admit`), `AdmissionCheckpointPayload` (`logId`, `scopeId`, `closedThroughMs`, `includedSetDigest`, `stateRoot`, `historyDigest`, `derivation`, `coverageRef`: public CAS coverage of the exact covered op ids), `hasCheckpointCoverage`, `PinnedFrontier`, `AdmissionDecision`, `AdmissionEquivocation`, `evaluateAdmission`, `computeAdmissionScopeId`, `computeIncludedSetDigest`, `canonicalAdmissionCheckpointMessage`, `checkpointPayloadToJson`, `signAdmissionCheckpoint`, `signAdmissionMessage`, `evidenceDigest`.

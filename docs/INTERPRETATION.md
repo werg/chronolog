@@ -130,7 +130,7 @@ must be unique. For a retained feed, declare that same slot on the emitted event
 
 The runtime never silently creates a new signed request after a later authority change.
 
-## Prepared candidates and native protocols
+## Prepared candidates and protocol engines
 
 `prepareInterpretationProposal` authenticates original facts and evaluates the production kernel in
 an isolated CAS overlay. Published proposals retain a bounded private dependency DAG, including
@@ -138,30 +138,32 @@ code, observation references, original history and branch seeds. Receiving code 
 published closure and recomputes the plan and execution. Mere local possession of an unlinked CAS
 object cannot repair an incomplete publication.
 
-A complete candidate can export a continuation, be extended with additional original facts, or be
-adopted through `RevisionFrontierStore`. Adoption requires verified interpretation and execution,
-ready local state and an atomic expected-frontier comparison. Protocol disagreement and a stale
-local comparison remain distinct.
+A complete candidate can export a bounded private continuation, be extended with additional original
+facts, or produce execution/query witnesses. Publication makes authenticated bytes available and
+retains them; it does not install an application frontier or grant consensus authority. A receiver
+reconstructs the candidate through the same production executor. The application's existing session
+admits settled input through its pinned on-log contract and materializes its ordinary final view.
 
-The native Raft and Tendermint-family hosts share this preparation, certificate verification and
-adoption service. Their durable signing and transport journals are independent of rewindable
-application state. See [the protocol integration and model scope](../protocols/README.md) and
+The native and WASI hosts run the same Rust step machines. An optional driver obtains its
+configuration from the session’s on-log contract and submits ordinary input-settlement evidence.
+The session retains its single admission and application executor. Durable signing and transport
+journals are independent of rewindable application state. See [the protocol integration and model scope](../protocols/README.md) and
 [verification](VERIFICATION.md#production-consensus-cores-and-stateright).
 
 ## Supported boundaries
 
-- Custom interpretation currently runs on public logs. Private logs support the exact pinned
-  chronological program and the qualified closed authority composition. The latter derives its
-  public context only from public facts; private bytes never alter blind-host control results.
-  Other private custom interpreters return an explicit unsupported-capability result. Scoped
-  independent owners are required before general private composition can preserve this parity.
-- Separate logs provide independent mutable owners. This release does not provide several
-  independently governed application owners inside one physical log.
+- Private custom interpreters use explicit public and group inputs, closed CAS views and per-domain
+  contexts. Every group preserves the independently computed public subsequence, including nested
+  public control queries. See [scoped interpretation and owner spaces](OWNER_SPACES.md).
+- Independent logs can share a host and physical storage through `ApplicationSpace`. The optional
+  `commitSettlement()` and `readSettled()` commit and capture their normal settlement evidence
+  under one explicitly shared authority and atomic storage fence.
+  Independent committees require a separate distributed commit decision.
 - Custom continuation conservatively retains original facts. It does not claim that arbitrary
   retrospective programs can discard their inputs.
-- Native protocol integration does not make `ApplicationSession` automatically deploy a validator
-  committee. A host supplies authenticated configuration, durable storage, the pinned engine binary,
-  delivery and timer scheduling.
+- Protocol integration does not make `ApplicationSession` automatically deploy a validator
+  committee. The on-log contract supplies authenticated configuration; a participating host
+  supplies durable safety storage, the pinned engine artifact, delivery and timer scheduling.
 - Portable certificate verification states its fault-model assumptions. A certificate for ordering
   alone is insufficient to adopt computed application state.
 

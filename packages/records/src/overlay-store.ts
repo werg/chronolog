@@ -44,6 +44,11 @@ export class OverlayBytesStore implements BytesStore {
   compareAndSwap(key: string, expected: Uint8Array | null, next: Uint8Array): Promise<boolean> {
     return this.conditionalBatch({ key, expected }, [{ key, value: next }])
   }
+  /** Snapshot staged writes for a caller-owned atomic publication boundary. */
+  async mutations(): Promise<readonly BytesStoreMutation[]> {
+    await this.#tail
+    return [...this.#changes].map(([key, value]) => ({ key, value: value === null ? null : Uint8Array.from(value) }))
+  }
   async keys(prefix = ''): Promise<readonly string[]> {
     await this.#tail
     const base = this.#base.keys !== undefined ? await this.#base.keys(prefix)

@@ -1,10 +1,12 @@
+import type { ExecutionWitnessQuery, ExecutionWitnessBudget, CreateExecutionWitnessResult } from './execution-witness.js'
 import { sandboxOptionsOf } from './sandbox-options.js'
+import type { EffectIntention } from '../../protocol/src/effect-values.js'
 import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, equalBytes, hexToBytes, utf8 } from '@chronolog/canonical'
 import {
   canonicalInterpretationBytes, cborToJson, decodeLogGenesis, decodeSignedOperation, encodeLogGenesis,
-  encodeSignedOperation, executionPlanId, genesisLogId, interpretationInputId, INTERPRETATION_LIMITS, isVerifiedRevision, operationIdDigest,
+  encodeSignedOperation, executionPlanId, genesisLogId, interpretationInputId, INTERPRETATION_LIMITS, operationIdDigest,
   topicRevisionId, verifyReplayedRevision, verifySignedOperation,
-  type DecisionCertificate, type JsonValue, type SignedOperation, type TopicRevision, type VerifiedRevision, type VerifiedEpochHandoff, type RevisionVerificationResult,
+  type JsonValue, type SignedOperation, type TopicRevision, type RevisionVerificationResult,
 } from '@chronolog/protocol'
 import { decodeCasNode, putBlobDag, readBlobDag, type ContentAddressedStore, type CasPartition } from '@chronolog/records'
 import { combineHistoryDigests, computeStateRoot, TopicKernel, type TopicKernelOptions, type KernelOperationInput } from './kernel.js'
@@ -12,25 +14,10 @@ import { decodeMaterializedCache, encodeMaterializedCache } from './materialized
 import { replayHistoryResourceHashes } from './history.js'
 import { contentResourceHashes } from './resource-refs.js'
 import { VerifiedObservationContext } from './observation-context.js'
-import type { RevisionFrontierStore, RevisionAdoptionResult } from './revision-adoption.js'
 import { MissingDependencyError, OperationalTimeoutError, UnsupportedInterpretationScopeError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 
 /** Evidence is supplied as original CAS references and independently verified at preparation. */
 export type InterpretationKernelOptions = Omit<TopicKernelOptions, 'observationContext'>
-
-export interface PreparedInterpretationAdoptionOptions {
-  readonly frontier: RevisionFrontierStore
-  readonly expectedFrontier: string | null
-  readonly accepted?: VerifiedRevision
-  readonly inheritedAssumptions?: readonly string[]
-  readonly handoff?: VerifiedEpochHandoff
-}
-export interface PreparedInterpretationCheckpointOptions {
-  readonly frontier: RevisionFrontierStore
-  readonly expectedFrontier: string | null
-  readonly accepted: VerifiedRevision
-  readonly certificate: DecisionCertificate
-}
 
 export interface InterpretationStorageBudget {
   readonly maxNodes: number
@@ -173,13 +160,49 @@ function validateReplay(value: InterpretationReplayInputs): void {
       !Array.isArray(value.keyExposures) || typeof value.blindHostMode !== 'boolean' ||
       value.policyContextDigest !== null && !isHash(value.policyContextDigest) ||
       value.environment === null || typeof value.environment !== 'object' || Array.isArray(value.environment) ||
-      Object.keys(value.environment).some(key => key !== 'views' && key !== 'proposalContext') ||
+      Object.keys(value.environment).some(key => key !== 'views' && key !== 'proposalContext' && key !== 'partitions') ||
       value.environment.views !== undefined && (value.environment.views === null || typeof value.environment.views !== 'object' || Array.isArray(value.environment.views))) invalid('continuation-replay')
   if (value.branchInitialState !== null) {
     fields(value.branchInitialState, ['topics', 'executionState'], 'continuation-replay')
     for (const map of [value.branchInitialState.topics, value.branchInitialState.executionState])
       if (map === null || typeof map !== 'object' || Array.isArray(map)) invalid('continuation-replay')
   }
+}
+
+/**
+ * Serialize a captured computation as transport data. This grants no verification or adoption
+ * authority; a receiver authenticates every original and derives the complete revision again.
+ */
+export function captureInterpretationProposal(options: {
+  readonly revision: TopicRevision
+  readonly kernel: InterpretationKernelOptions
+  readonly facts: readonly SignedOperation[]
+  readonly observationRefs?: readonly string[]
+  readonly budget?: InterpretationStorageBudget
+}): InterpretationProposal {
+  return serializeProposal(options.revision, options.facts, replayInputs(options.kernel, options.observationRefs), budgetOf(options.budget))
+}
+function serializeProposal(revision: TopicRevision, originals: readonly SignedOperation[], replay: InterpretationReplayInputs, budget: InterpretationStorageBudget): InterpretationProposal {
+  validateReplay(replay)
+  if (originals.length > budget.maxNodes) throw new Error('INTERPRETATION_PROPOSAL_BUDGET')
+  const facts = new Map<string, string>()
+  let size = canonicalInterpretationBytes(replay).byteLength
+  for (const operation of originals) {
+    const bytes = encodeSignedOperation(operation)
+    size += bytes.byteLength * 2
+    if (size > budget.maxBytes) throw new Error('INTERPRETATION_PROPOSAL_BUDGET')
+    const id = bytesToHex(operationIdDigest(operation.coreBytes))
+    if (!facts.has(id)) facts.set(id, bytesToHex(bytes))
+  }
+  const proposal: InterpretationProposal = { format: 'chronolog-interpretation-proposal/v1',
+    revision: structuredClone(revision), facts: [...facts].sort(([a], [b]) => a < b ? -1 : 1).map(([, fact]) => fact),
+    replay: structuredClone(replay) }
+  if (canonicalInterpretationBytes(proposal).byteLength > budget.maxBytes) throw new Error('INTERPRETATION_PROPOSAL_BUDGET')
+  const freeze = (value: unknown): void => {
+    if (value !== null && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value) }
+  }
+  freeze(proposal)
+  return proposal
 }
 
 /**
@@ -291,7 +314,18 @@ export class PreparedInterpretation {
     this.#open()
     return Object.freeze([...new Set([...this.#kernel.exportRoots(), ...this.#resourceRoots])].sort())
   }
-  query(topic: string, input: JsonValue = null): Promise<JsonValue> { this.#open(); return this.#kernel.query(topic, input) }
+  query(topic: string, input: JsonValue = null, options: { readonly consensus?: boolean } = {}): Promise<JsonValue> { this.#open(); return this.#kernel.query(topic, input, undefined, undefined, options) }
+
+  /** Explicit effect lookup in this frozen executed cut; ordinary replay pays no extra scan. */
+  readEffect(effectId: string): EffectIntention | null {
+    this.#open()
+    if (!/^[0-9a-f]{64}$/u.test(effectId)) throw new Error('EFFECT_ID_INVALID')
+    for (const outcome of this.#kernel.outcomes) {
+      const event = outcome.events.find(item => item.id === effectId)
+      if (event !== undefined) return structuredClone({ id: event.id, topic: event.topic, payload: event.payload })
+    }
+    return null
+  }
 
   /** Reinterpret the complete retained cut with new originals and an optional replacement environment. */
   extend(options: { readonly facts: readonly SignedOperation[]; readonly interpretationEnvironment?: TopicKernelOptions['interpretationEnvironment'] }): Promise<PrepareInterpretationResult> {
@@ -310,22 +344,32 @@ export class PreparedInterpretation {
    */
   exportProposal(): InterpretationProposal {
     this.#open()
-    const facts: string[] = []
-    let size = canonicalInterpretationBytes(this.#replay).byteLength
-    for (const fact of this.#facts) {
-      const bytes = encodeSignedOperation(fact.operation)
-      size += bytes.byteLength * 2
-      if (size > this.#budget.maxBytes) throw new Error('INTERPRETATION_PROPOSAL_BUDGET')
-      facts.push(bytesToHex(bytes))
-    }
-    const proposal: InterpretationProposal = { format: 'chronolog-interpretation-proposal/v1',
-      revision: structuredClone(this.revision), facts, replay: structuredClone(this.#replay) }
-    if (canonicalInterpretationBytes(proposal).byteLength > this.#budget.maxBytes) throw new Error('INTERPRETATION_PROPOSAL_BUDGET')
-    const freeze = (value: unknown): void => {
-      if (value !== null && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value) }
-    }
-    freeze(proposal)
-    return proposal
+    return serializeProposal(this.revision, this.#facts.map(fact => fact.operation), this.#replay, this.#budget)
+  }
+
+  /** Opt-in witness capture over these immutable original inputs; ordinary preparation records no reads. */
+  async createWitness(options: {
+    readonly queries?: readonly ExecutionWitnessQuery[]
+    readonly continuation?: boolean
+    readonly budget?: ExecutionWitnessBudget
+  } = {}): Promise<CreateExecutionWitnessResult> {
+    this.#open()
+    const { captureExecutionWitness } = await import('./execution-witness.js')
+    this.#open()
+    const held = await this.#kernel.captureReadView(() => ({ proposal: this.exportProposal(), roots: this.resourceRoots }))
+    try {
+      let cas = this.#kernel.cas, continuation: string | null = null
+      if (options.continuation === true) {
+        cas = this.#kernel.cas.createOverlay()
+        const published = await this.publishProposal(cas)
+        if (published.kind !== 'published') return published
+        continuation = published.root
+      }
+      return await captureExecutionWitness({ cas, proposal: held.value.proposal, source: held.view,
+        roots: continuation === null ? held.value.roots : [continuation], continuation,
+        ...(options.queries === undefined ? {} : { queries: options.queries }),
+        ...(options.budget === undefined ? {} : { budget: options.budget }) })
+    } finally { held.view.release() }
   }
 
   /** Compare receiver-derived production output; never execute a submitted plan on trust. */
@@ -369,21 +413,22 @@ export class PreparedInterpretation {
   }
 
   /** Publish content under a durable retention owner before any caller can advertise its root. */
-  async #publish(root: string): Promise<void> {
+  async #publish(root: string, destination: ContentAddressedStore = this.#destination): Promise<void> {
+    if (destination.scope !== null && destination.scope !== this.#kernel.logIdHex) invalid('destination-scope')
     const nodes = await closure(this.#kernel.cas, [root], this.#budget)
-    const publication = await this.#destination.beginPublication()
+    const publication = await destination.beginPublication()
     await publication.cas.putManyVerified(nodes)
-    await this.#destination.pin(root)
+    await destination.pin(root)
     await publication.finish()
-    // Pins survive stale races and lost acknowledgments. A frontier-aware retention reconciler
-    // owns reclamation; candidate disposal cannot know whether another adopter references a root.
+    // Pins survive concurrent publication and lost acknowledgments. The consuming owner
+    // controls retention; disposing this temporary computation never reclaims published inputs.
   }
 
   /**
    * Publish a private proposal with its complete original-input and computed-state closure.
    * This makes bytes available; it neither installs a frontier nor creates verification evidence.
    */
-  async publishProposal(): Promise<{ readonly kind: 'published'; readonly root: string; readonly revision: TopicRevision } | PreparationFailure> {
+  async publishProposal(destination: ContentAddressedStore = this.#destination): Promise<{ readonly kind: 'published'; readonly root: string; readonly revision: TopicRevision } | PreparationFailure> {
     this.#open()
     const revision = this.revision
     try {
@@ -391,61 +436,10 @@ export class PreparedInterpretation {
       const proposal = await putBlobDag(cas, canonicalInterpretationBytes(this.exportProposal()), 'private')
       const root = await cas.put(canonicalInterpretationBytes({ format: 'chronolog-interpretation-proposal-root/v1',
         proposal: proposal.hash, continuation }), [proposal.hash, continuation], 'private')
-      await this.#publish(root)
+      await this.#publish(root, destination)
       return { kind: 'published', root, revision }
     } catch (error) {
       const classified = failure(error)
-      if (classified !== null) return classified
-      throw error
-    }
-  }
-
-  adopt(options: PreparedInterpretationAdoptionOptions): Promise<RevisionAdoptionResult | Exclude<RevisionVerificationResult, { readonly kind: 'verified' }>> {
-    return this.#adopt(options, null)
-  }
-
-  /** A qualified fixed-epoch snapshot publishes exactly the same complete continuation as a successor. */
-  adoptCheckpoint(options: PreparedInterpretationCheckpointOptions): Promise<RevisionAdoptionResult | Exclude<RevisionVerificationResult, { readonly kind: 'verified' }>> {
-    return this.#adopt(options, options.certificate)
-  }
-
-  async #adopt(options: PreparedInterpretationAdoptionOptions, certificate: DecisionCertificate | null): Promise<RevisionAdoptionResult | Exclude<RevisionVerificationResult, { readonly kind: 'verified' }>> {
-    this.#open()
-    const { frontier, expectedFrontier, accepted, handoff } = options
-    const verification = accepted === undefined
-      ? await this.verify(this.revision, [...options.inheritedAssumptions ?? []])
-      : isVerifiedRevision(accepted) && accepted.id === topicRevisionId(this.revision)
-        ? { kind: 'verified' as const, accepted }
-        : { kind: 'invalid' as const, reason: 'candidate-evidence-mismatch' }
-    if (verification.kind !== 'verified') return verification
-    try {
-      if (certificate !== null) {
-        const current = await frontier.read()
-        if ((current?.acceptance ?? null) !== expectedFrontier) return { kind: 'stale', frontier: current?.acceptance ?? null }
-        if (current !== null) {
-          if (current.continuation === undefined) return { kind: 'unavailable', requirements: ['continuation/' + current.id] }
-          const base = await restorePreparedInterpretation({ kernel: this.#options, continuation: current.continuation, expected: current.revision, budget: this.#budget })
-          if (base.kind === 'missing') return { kind: 'unavailable', requirements: base.requirements }
-          if (base.kind !== 'prepared') return base
-          try {
-            const facts = new Set(this.#facts.map(fact => fact.id))
-            if (base.candidate.#facts.some(fact => !facts.has(fact.id))) return { kind: 'invalid', reason: 'proposal-cut-regression' }
-          } finally { base.candidate.dispose() }
-        }
-      }
-      const publication = { expectedFrontier, accepted: verification.accepted,
-        stateReady: async () => {
-          const root = await this.#checkpoint()
-          await this.#publish(root)
-          return { kind: 'ready' as const, continuation: root }
-        },
-      }
-      return certificate === null
-        ? await frontier.adopt({ ...publication, ...(handoff === undefined ? {} : { handoff }) })
-        : await frontier.adoptCheckpoint({ ...publication, certificate })
-    } catch (error) {
-      const classified = failure(error)
-      if (classified?.kind === 'missing') return { kind: 'unavailable', requirements: classified.requirements }
       if (classified !== null) return classified
       throw error
     }

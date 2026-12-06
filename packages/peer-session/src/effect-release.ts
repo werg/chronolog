@@ -1,0 +1,101 @@
+import { bytesToHex } from '@chronolog/canonical'
+import { canonicalJson, genesisLogId, type JsonValue, type LogGenesis } from '@chronolog/protocol'
+import type { InputSettlementFrontier } from '@chronolog/authority/settlement'
+import { EFFECTS_PROGRAM_REF } from '../../protocol/src/effects-artifact.generated.js'
+import { EffectReleaseError, effectReleaseId, normalizeEffectOwner, normalizeEffectProgram,
+  normalizeEffectReleaseRecord, type EffectProgramConfig, type EffectReleaseRecord } from '../../protocol/src/effect-values.js'
+import { applicationCommand, defineCommand } from './definition.js'
+import { isSettledReadView, type SettledReadView } from './settled-view.js'
+import type { ApplicationSession } from './session.js'
+import type { CommandOptions } from './session-types.js'
+
+export interface VerifiedEffectRelease {
+  readonly kind: 'chronolog-verified-effect-release/v1'
+  readonly id: string
+  readonly record: EffectReleaseRecord
+  /** The source's common accepted input frontier; this is not a second effect certificate. */
+  readonly settlement: InputSettlementFrontier
+}
+export type EffectReleaseResult = { readonly kind: 'released'; readonly release: VerifiedEffectRelease } |
+  { readonly kind: 'pending' | 'unsupported'; readonly reason: string }
+const verified = new WeakSet<object>()
+export function isVerifiedEffectRelease(value: unknown): value is VerifiedEffectRelease {
+  return value !== null && typeof value === 'object' && verified.has(value)
+}
+function freeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value) }
+  return value
+}
+function object(value: unknown): Record<string, JsonValue> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new EffectReleaseError('EFFECT_PROGRAM_UNQUALIFIED')
+  return value as Record<string, JsonValue>
+}
+function sealed(seals: unknown, topic: string): boolean {
+  const value = object(seals), reducers = object(value.reducers), paths = object(value.paths), runtime = object(paths.$reducers)
+  return reducers[topic] === true && (runtime.runtime === 'frozen' || runtime['*'] === 'frozen')
+}
+/** Genesis qualification prevents earlier arbitrary bindings or seeded state forging a release row. */
+function qualifiedProgram(genesis: LogGenesis, captured: SettledReadView, topic: string): EffectProgramConfig {
+  const reducers = object(genesis.initialTopics.$reducers), topics = object(reducers.topics), binding = object(topics[topic])
+  const imports = object(reducers.imports), module = typeof binding.module === 'string' ? imports[binding.module] ?? binding.module : null
+  if (module !== EFFECTS_PROGRAM_REF || binding.export !== 'effects' || binding.closedImports !== true ||
+    !['{}', 'null'].includes(canonicalJson(genesis.initialTopics[topic] ?? null)) || !sealed(genesis.initialTopics.$seals, topic))
+    throw new EffectReleaseError('EFFECT_PROGRAM_UNQUALIFIED')
+  const config = normalizeEffectProgram(binding.config), current = captured.binding(topic)
+  if (current === null || current.moduleRef !== EFFECTS_PROGRAM_REF || current.binding.export !== 'effects' ||
+    current.binding.closedImports !== true || canonicalJson(current.binding.config ?? null) !== canonicalJson(config as unknown as JsonValue) ||
+    canonicalJson(current.runtime as unknown as JsonValue) !== canonicalJson(reducers.runtime!) ||
+    !sealed(captured.view.topic('$seals'), topic)) throw new EffectReleaseError('EFFECT_PROGRAM_UNQUALIFIED')
+  return config
+}
+
+/**
+ * Opt-in facade over an ordinary pinned command and the owner's single settled read path.
+ * Merely storing, replaying, retaining or including an operation never creates a release handle.
+ */
+export function createSessionEffects(session: ApplicationSession, options: { readonly topic?: string } = {}) {
+  const topic = options.topic ?? 'effects'
+  const owner = freeze(normalizeEffectOwner({ logId: session.logId, owner: 'application' }))
+  const genesis = structuredClone(session.genesis)
+  if (bytesToHex(genesisLogId(genesis)) !== owner.logId) throw new EffectReleaseError('EFFECT_SOURCE_MISMATCH')
+  const command = defineCommand({ topic, command: 'release', description: 'Record a reviewed effect for source-settled release.',
+    input: { type: 'object', additionalProperties: false, properties: {
+      effectId: { type: 'string', pattern: '^[0-9a-f]{64}$' }, payloadDigest: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+      destination: { type: 'string', minLength: 1, maxLength: 256 },
+    }, required: ['effectId', 'payloadDigest', 'destination'] } })
+  return Object.freeze({
+    owner,
+    request(input: { readonly effectId: string; readonly payloadDigest: string; readonly destination: string }, commandOptions: CommandOptions = {}) {
+      return session.submit({ ...commandOptions, updates: [applicationCommand(command, input)] })
+    },
+    async release(effectId: string): Promise<EffectReleaseResult> {
+      if (!/^[0-9a-f]{64}$/u.test(effectId)) throw new EffectReleaseError('EFFECT_ID_INVALID')
+      const result = await session.settledReadView()
+      if (result.kind !== 'settled') return result
+      const captured = result.capture
+      if (!isSettledReadView(captured)) throw new EffectReleaseError('EFFECT_SETTLEMENT_NOT_VERIFIED')
+      try {
+        if (captured.settlement.statement.logId !== owner.logId) throw new EffectReleaseError('EFFECT_SOURCE_MISMATCH')
+        if (captured.stability !== 'prefix') return { kind: 'unsupported', reason: 'effect-meaning-not-prefix-stable' }
+        let config: EffectProgramConfig
+        try { config = qualifiedProgram(genesis, captured, topic) }
+        catch (error) {
+          if (error instanceof EffectReleaseError) return { kind: 'unsupported', reason: error.code }
+          throw error
+        }
+        const value = await captured.view.query(topic, { query: 'release', arguments: { effectId } })
+        if (value === null) return { kind: 'pending', reason: 'release-not-in-settled-view' }
+        const record = normalizeEffectReleaseRecord(value)
+        if (record.effectId !== effectId || record.owner.logId !== owner.logId || !config.destinations.includes(record.destination))
+          throw new EffectReleaseError('EFFECT_RELEASE_MISMATCH')
+        if (!captured.covers(record.releaseOpId)) return { kind: 'pending', reason: 'release-operation-not-settled' }
+        if (await captured.view.opOutcome?.(record.releaseOpId) !== 'accepted')
+          return { kind: 'unsupported', reason: 'release-operation-not-accepted' }
+        const release = freeze(structuredClone({ kind: 'chronolog-verified-effect-release/v1' as const,
+          id: effectReleaseId(record), record, settlement: captured.settlement }))
+        verified.add(release)
+        return { kind: 'released', release }
+      } finally { captured.release() }
+    },
+  })
+}

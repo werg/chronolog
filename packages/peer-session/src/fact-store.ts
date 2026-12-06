@@ -1,3 +1,4 @@
+import type { InputSettlement, SettlementInput } from '@chronolog/authority/settlement'
 /**
  * FactStore: the facts one replica holds for one log — public operations, encrypted envelopes,
  * admission evidence, retention receipts and own `local-pending` operations — with their
@@ -9,11 +10,12 @@
  * stores its current envelope) and envelope decryption; it never touches kernels.
  * `ApplicationSession` decides when to materialize.
  */
-import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, perfCount } from '@chronolog/canonical'
+import { CanonicalError, bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, perfCount } from '@chronolog/canonical'
 import { decryptEpochPayload } from '@chronolog/crypto'
 import { writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import {
   ANONYMOUS_AUTHOR,
+  ProtocolError,
   applicationRequestScope,
   commandRequestKey,
   operationRequestIdentity,
@@ -212,6 +214,12 @@ export interface FactStoreOptions {
   readonly maxOperations: number
   /** Ops per fact pack (default `FACT_PACK_OPS`). */
   readonly packOps?: number
+  /**
+   * Immutable genesis mode for private whole-log settlement: every encrypted envelope hydrated
+   * from storage must authenticate its own original signature rather than inheriting trust from
+   * a core-ID cache or unverified header.
+   */
+  readonly requireExactEnvelopeAuthentication?: boolean
 }
 
 export interface FactPackResult {
@@ -298,9 +306,18 @@ export class FactStore {
 
   /** Ops per fact pack. */
   readonly packOps: number
+  #requireExactEnvelopeAuthentication: boolean
+  get requireExactEnvelopeAuthentication(): boolean { return this.#requireExactEnvelopeAuthentication }
+  /** Monotonically disable warm-cache op-id shortcuts (e.g. when post-genesis log-scoped consensus activates). */
+  enableExactEnvelopeAuthentication(): void {
+    if (this.#requireExactEnvelopeAuthentication) return
+    this.#requireExactEnvelopeAuthentication = true
+    this.#trustedOpIds.clear()
+  }
 
   constructor(options: FactStoreOptions) {
     this.packOps = Math.max(1, Math.min(4096, options.packOps ?? FACT_PACK_OPS))
+    this.#requireExactEnvelopeAuthentication = options.requireExactEnvelopeAuthentication === true
     this.#store = options.store
     this.#prefix = options.prefix
     this.#logId = options.logId
@@ -463,6 +480,65 @@ export class FactStore {
     for (const [digest, entry] of this.#envelopes) if (wanted.has(entry.head.opId)) out.add(digest)
     if (this.#packed.size > 0) for (const opId of wanted) for (const i of this.#packed.recordsOf(opId)) out.add(this.#packed.digestAt(i))
     return [...out].sort()
+  }
+
+  #settlementProtection: { frontier: string; public: Set<string>; envelopes: Set<string>; missing: Map<string, SettlementInput>; unopened: Set<string> } | null = null
+
+  /** Protect certified representations and incrementally track availability, only for opted-in logs. */
+  bindSettlement(settlement: InputSettlement): void {
+    const previous = this.#settlementProtection
+    if (previous?.frontier === settlement.frontier.id) return
+    const continuing = previous !== null && settlement.extends(previous.frontier)
+    const protection = continuing ? previous : { frontier: '', public: new Set<string>(), envelopes: new Set<string>(), missing: new Map<string, SettlementInput>(), unopened: new Set<string>() }
+    for (const input of settlement.inputsSince(continuing ? previous.frontier : undefined)) {
+      const selected = input.kind === 'operation' ? protection.public : protection.envelopes
+      if (selected.has(input.id)) continue
+      selected.add(input.id)
+      if (!this.holdsSettlementInput(input)) protection.missing.set(input.kind + ':' + input.id, input)
+      if (input.kind === 'envelope' && !this.#settlementEnvelopeOpened(input.id)) protection.unopened.add(input.id)
+    }
+    protection.frontier = settlement.frontier.id
+    this.#settlementProtection = protection
+  }
+  /** A certificate alone cannot make missing original inputs into a complete captured read. */
+  #settlementEnvelopeOpened(digest: string): boolean {
+    const entry = this.#envelopes.get(digest)
+    return entry?.decrypted !== undefined || entry?.authenticatedInvalid === true || this.#deferred.has(digest) || this.#packed.holdsDigest(digest)
+  }
+  hasCompleteSettlement(settlement: InputSettlement, mode: 'inputs' | 'execution' = 'execution'): boolean {
+    this.bindSettlement(settlement)
+    const protection = this.#settlementProtection!
+    for (const [key, input] of protection.missing) if (this.holdsSettlementInput(input)) protection.missing.delete(key)
+    if (mode === 'inputs') return protection.missing.size === 0
+    for (const digest of protection.unopened) if (this.#settlementEnvelopeOpened(digest)) protection.unopened.delete(digest)
+    return protection.missing.size === 0 && protection.unopened.size === 0
+  }
+
+  /** Opaque settlement intake, including packed envelopes; no decryption or history replay. */
+  settlementInputs(scope: 'public' | 'log'): readonly SettlementInput[] {
+    const inputs: SettlementInput[] = [...this.#publicOps.keys()].map(id => ({ kind: 'operation', id }))
+    if (scope === 'log') {
+      const digests = new Set(this.#envelopes.keys())
+      for (let index = 0; index < this.#packed.size; index++) digests.add(this.#packed.digestAt(index))
+      for (const id of digests) inputs.push({ kind: 'envelope', id })
+    }
+    return inputs
+  }
+  holdsSettlementInput(input: SettlementInput): boolean {
+    return input.kind === 'operation' ? this.#publicOps.has(input.id) : this.#envelopes.has(input.id) || this.#packed.holdsDigest(input.id)
+  }
+  /** One bulk association pass, used only by explicitly enabled private input settlement. */
+  settlementEnvelopes(): ReadonlyMap<string, readonly string[]> {
+    const result = new Map<string, string[]>()
+    const add = (op: string, digest: string) => { const entries = result.get(op) ?? []; entries.push(digest); result.set(op, entries) }
+    for (const [digest, entry] of this.#envelopes) {
+      // A receipt names ciphertext. Only authentication can bind that exact representation to
+      // an operation; an opaque or invalid header cannot admit a later valid nonce wrapper.
+      const opId = entry.decrypted?.opId ?? (this.#deferred.has(digest) ? entry.head.opId : undefined)
+      if (opId !== undefined) add(opId, digest)
+    }
+    for (let index = 0; index < this.#packed.size; index++) if (!this.#envelopes.has(this.#packed.digestAt(index))) add(this.#packed.opIdAt(index), this.#packed.digestAt(index))
+    return result
   }
 
   /** Accepted envelopes per `(group, epoch)` key `${group}\0${epoch}`. */
@@ -879,6 +955,7 @@ export class FactStore {
    * that hide their author are decrypted as before.
    */
   deferCovered(byOpId: ReadonlyMap<string, { readonly order: KernelOperationOrder; readonly operationId: string }>): void {
+    if (this.requireExactEnvelopeAuthentication) return
     const self = this.#identity.publicKey
     for (const digest of [...this.#undecrypted]) {
       const entry = this.#envelopes.get(digest)
@@ -1194,7 +1271,7 @@ export class FactStore {
   async compactPublicOps(opIds: Iterable<string>): Promise<number> {
     const keys: string[] = []
     for (const opId of opIds) {
-      if (this.#localPending.has(opId)) continue
+      if (this.#localPending.has(opId) || this.#settlementProtection?.public.has(opId)) continue
       const entry = this.#publicOps.get(opId)
       if (entry === undefined) continue
       const operationId = entry.body?.core.operationId ?? entry.held?.operationId
@@ -1284,7 +1361,7 @@ export class FactStore {
     if (pending === undefined) return
     const oldRetentions = this.#retentions.get(opId)
     const oldRetainedRemotely = oldRetentions !== undefined && [...oldRetentions.values()].some(r => r.signer !== this.#identity.publicKey)
-    if (!oldRetainedRemotely && this.#envelopes.has(pending.currentEnvelopeDigest)) {
+    if (!oldRetainedRemotely && !this.#settlementProtection?.envelopes.has(pending.currentEnvelopeDigest) && this.#envelopes.has(pending.currentEnvelopeDigest)) {
       this.#envelopes.delete(pending.currentEnvelopeDigest)
       await this.#store.delete?.(`${this.#prefix}/enc-env/${pending.currentEnvelopeDigest}`)
     }
@@ -1696,6 +1773,12 @@ export class FactStore {
     } catch {
       return
     }
+    let authenticated = false
+    const rejectAuthenticated = (): void => {
+      entry.authenticatedInvalid = true
+      this.#undecrypted.delete(digest)
+      this.#triedKeyCount.delete(digest)
+    }
     try {
       const aad = envelopeAad(envelope.logId, envelope.opId, envelope.author, group)
       let plaintext: Uint8Array | undefined
@@ -1710,16 +1793,19 @@ export class FactStore {
         } catch { /* next candidate */ }
       }
       if (plaintext === undefined) { this.#triedKeyCount.set(digest, keys.length); return }
+      authenticated = true
       let verified: { readonly core: OperationCore; readonly opId: Uint8Array }
       let signed: SignedOperation
-      const trustedId = entry.fromStore === true ? entry.head.opId : null
+      const trustedId = this.requireExactEnvelopeAuthentication
+        ? null
+        : entry.fromStore === true ? entry.head.opId : null
       if (trustedId !== null && this.#trustedOpIds.has(trustedId)) {
         // Trust shortcut (cold open): this envelope came from our own store and its op id was
         // verified before. Binding the plaintext to that id (op id = hash of the core bytes)
         // is enough; the ML-DSA-65 signature over identical core bytes was already checked.
         signed = decodeTrustedSignedOperation(plaintext)
         const opId = operationIdDigest(signed.coreBytes)
-        if (bytesToHex(opId) !== trustedId) { this.#triedKeyCount.set(digest, keys.length); return }
+        if (bytesToHex(opId) !== trustedId) { rejectAuthenticated(); return }
         verified = { core: decodeTrustedOperationCore(signed.coreBytes), opId }
       } else {
         signed = decodeSignedOperation(plaintext)
@@ -1729,17 +1815,21 @@ export class FactStore {
           verified.core.visibility !== 'encrypted' ||
           !sameBytes(verified.opId, envelope.opId) ||
           (!sameBytes(envelope.author, ANONYMOUS_AUTHOR) && !sameBytes(verified.core.author, envelope.author))) {
-        this.#triedKeyCount.set(digest, keys.length)
+        rejectAuthenticated()
         return
       }
       entry.decrypted = { opId: bytesToHex(verified.opId), signed, core: verified.core }
       this.#touch(entry.head.opId)
       this.#undecrypted.delete(digest)
       this.#triedKeyCount.delete(digest)
-    } catch {
-      // Cannot decrypt / forged ciphertext — record tried candidate count so it stays dormant
-      // (neither re-decrypting every tick nor sticking pendingOperations) until a new key arrives.
-      this.#triedKeyCount.set(digest, keys.length)
+    } catch (error) {
+      // Only deterministic validation of AEAD-authenticated bytes resolves a receipt as a
+      // non-operation. Missing keys, storage and unexpected host failures remain unavailable.
+      if (authenticated && (error instanceof ProtocolError || error instanceof CanonicalError)) {
+        rejectAuthenticated()
+        return
+      }
+      throw error
     }
   }
 }

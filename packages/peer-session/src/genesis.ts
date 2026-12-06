@@ -1,3 +1,4 @@
+import type { ConsensusContract } from '@chronolog/authority/settlement'
 import { normalizeAuthorityPolicy, type AuthorityPolicy } from '@chronolog/protocol'
 import { normalizeOutboxPolicy, type OutboxPolicy } from '@chronolog/protocol'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
@@ -188,9 +189,22 @@ export interface BuildersSeed {
   readonly topicPolicies?: Readonly<Record<string, TopicUpgradePolicy>>
 }
 
+export type ConsensusSeed = ConsensusContract | {
+  readonly scope?: 'public' | 'log'
+  readonly members: readonly string[]
+  readonly threshold: number
+  readonly driver?: JsonValue
+  readonly transactionDomain?: string
+}
+
 export interface CreateLogGenesisOptions {
+  /** Permanently restrict execution to authored on-log inputs; required for prefix-stable settled reads. */
+  readonly executionEnvironment?: 'on-log'
+  /** Optional input-settlement authority; absent means the ordinary open local-first path. */
+  readonly consensus?: ConsensusSeed
+
   /** Pinned selection/order/context program; defaults to chronological, or authorityChronological with `authority`. */
-  readonly interpretation?: { readonly module: string; readonly export?: string; readonly config?: JsonValue }
+  readonly interpretation?: { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly fuel?: FuelPolicy }
   readonly creator: LogMemberSeed
   readonly members?: readonly LogMemberSeed[]
   readonly privateLog?: boolean
@@ -338,6 +352,26 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     }
   }
 
+  let consensus: ConsensusContract | undefined
+  if (options.consensus !== undefined) {
+    const { normalizeConsensusContract } = await import('@chronolog/authority/settlement')
+    if (!('format' in options.consensus)) {
+      const config = options.consensus
+      if (!Array.isArray(config.members) || config.members.length < 1 || config.members.length > 256 || new Set(config.members).size !== config.members.length ||
+          !Number.isSafeInteger(config.threshold) || config.threshold < 1 || config.threshold > config.members.length ||
+          config.transactionDomain !== undefined && (!/^[0-9a-f]{64}$/u.test(config.transactionDomain) || config.driver !== undefined)) throw new Error('CONSENSUS_QUORUM_CONFIG_INVALID')
+    }
+    if ('format' in options.consensus) consensus = normalizeConsensusContract(options.consensus)
+    else {
+      const { QUORUM_SETTLEMENT_SOURCE } = await import('./settlement-program.js')
+      pinSource('chronolog/settlement', QUORUM_SETTLEMENT_SOURCE, 'public')
+      consensus = normalizeConsensusContract({ format: 'chronolog-consensus-contract/v1', epoch: 0,
+        scope: options.consensus.scope ?? 'log', verifier: { module: imports['chronolog/settlement'], export: 'default' },
+        config: { members: [...options.consensus.members], threshold: options.consensus.threshold, ...(options.consensus.driver === undefined ? {} : { driver: options.consensus.driver }), ...(options.consensus.transactionDomain === undefined ? {} : { transactionDomain: options.consensus.transactionDomain }) } })
+    }
+    if (consensus.epoch !== 0) throw new Error('CONSENSUS_INITIAL_EPOCH_INVALID')
+  }
+
   const topicBindings: Record<string, TopicBinding> = {
     $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
     $seals: { module: 'chronolog/seals', export: 'monotonicSeals' },
@@ -425,6 +459,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     $admission: {
       members,
       admission: admissionPolicy,
+      ...(consensus === undefined ? {} : { consensus: consensus as unknown as JsonValue }),
       schedule,
       ...(options.logTargets !== undefined ? { logTargets: options.logTargets as unknown as JsonValue } : options.enableBranches === true ? { logTargets: { sources: [], registryTopic: '$branches' } } : {}),
       ...(options.minClientVersion === undefined ? {} : { minClientVersion: options.minClientVersion }),
@@ -522,7 +557,10 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
   const unmetered = new Set(fuel.unmetered)
   // Compile resource policy into the signed definition. Runtime permission never depends on
   // the host release's current or historical standard-library registry.
-  if (fuel.allowOwnCode) for (const ref of Object.values(imports)) unmetered.add(ref)
+  if (fuel.allowOwnCode) {
+    for (const ref of Object.values(imports)) unmetered.add(ref)
+    if (consensus !== undefined) unmetered.add(consensus.verifier.module)
+  }
   for (const [topicName, binding] of Object.entries(topicBindings)) {
     const explicit = topicName.startsWith('$') ? undefined : options.topics?.[topicName]?.fuel
     const ref = imports[binding.module] ?? binding.module
@@ -532,23 +570,29 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
       if (policy.mode === 'unmetered' && (fuel.allowOwnCode || Object.values(STANDARD_IMPORT_REFS).includes(ref))) unmetered.add(ref)
     }
   }
-  const fuelPolicyUsed = unmetered.size > 0 || Object.values(topicBindings).some(b => b.fuel !== undefined)
+  const requestedInterpretation = options.interpretation ?? (authority === undefined
+    ? { module: 'chronolog/interpretation', export: 'chronological' }
+    : { module: 'chronolog/interpretation', export: 'authorityChronological', config: { authority } as unknown as JsonValue })
+  const interpretationFuel = options.interpretation?.fuel ?? fuel.application
+  const interpretation = {
+    module: imports[requestedInterpretation.module] ?? requestedInterpretation.module,
+    export: requestedInterpretation.export ?? 'chronological',
+    ...(requestedInterpretation.config === undefined ? {} : { config: requestedInterpretation.config }),
+    ...(interpretationFuel === 'inherit' ? {} : { fuel: interpretationFuel }),
+  }
+  if (interpretationFuel !== 'inherit' && interpretationFuel.mode === 'unmetered' &&
+      (fuel.allowOwnCode || Object.values(STANDARD_IMPORT_REFS).includes(interpretation.module))) unmetered.add(interpretation.module)
+  const verifierFuel = consensus === undefined ? 'inherit' : fuel.control
+  const fuelPolicyUsed = verifierFuel !== 'inherit' || interpretationFuel !== 'inherit' || unmetered.size > 0 || Object.values(topicBindings).some(b => b.fuel !== undefined)
   initialTopics.$reducers = {
     runtime: runtime as unknown as JsonValue,
     imports,
     topics: topicBindings as unknown as JsonValue,
     ...(fuelPolicyUsed ? { fuelPolicy: FUEL_POLICY_VERSION } : {}),
+    ...(verifierFuel === 'inherit' ? {} : { verifierFuel }),
     ...(unmetered.size > 0 ? { unmetered: [...unmetered].sort() } : {}),
   }
 
-  const requestedInterpretation = options.interpretation ?? (authority === undefined
-    ? { module: 'chronolog/interpretation', export: 'chronological' }
-    : { module: 'chronolog/interpretation', export: 'authorityChronological', config: { authority } as unknown as JsonValue })
-  const interpretation = {
-    module: imports[requestedInterpretation.module] ?? requestedInterpretation.module,
-    export: requestedInterpretation.export ?? 'chronological',
-    ...(requestedInterpretation.config === undefined ? {} : { config: requestedInterpretation.config }),
-  }
   if (authority !== undefined && (interpretation.module !== STANDARD_IMPORT_REFS['chronolog/interpretation'] ||
       interpretation.export !== 'authorityChronological' ||
       canonicalJson(interpretation.config ?? null) !== canonicalJson({ authority } as unknown as JsonValue))) {
@@ -559,6 +603,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     version: 1,
     privateLog,
     interpretation,
+    ...(options.executionEnvironment === undefined ? {} : { executionEnvironment: options.executionEnvironment }),
     initialTopics,
     limits: { ...DEFAULT_GENESIS_LIMITS, ...options.limits },
     salt,

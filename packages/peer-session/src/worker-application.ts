@@ -1,5 +1,6 @@
 import { observeOperation } from './operation-observer.js'
 import type { EphemeralSignal, SignalSubscribeOptions, SignalSendOptions, SignalPayload } from '@chronolog/signals'
+import type { InputSettlementFrontier } from '@chronolog/authority/settlement'
 import type { JsonValue } from '@chronolog/protocol'
 import type { ApplicationEndpointBinding as InlineApplicationEndpointBinding, ApplicationEndpointContext as InlineApplicationEndpointContext } from './owner-types.js'
 import type { ApplicationDescription as InlineApplicationDescription } from '@chronolog/authority'
@@ -32,6 +33,16 @@ export interface WorkerSqlBranch {
   toProposal(options?: { readonly withRowGuards?: boolean }): Promise<SqlBranchProposal>
   close(): Promise<void>
 }
+
+export interface WorkerSettledReadView {
+  readonly view: WorkerApplicationReadView
+  readonly settlement: InputSettlementFrontier
+  readonly stability: 'prefix' | 'membership'
+  release(): Promise<void>
+}
+export type WorkerSettledReadViewResult =
+  | { readonly kind: 'settled'; readonly capture: WorkerSettledReadView }
+  | { readonly kind: 'pending' | 'unsupported'; readonly reason: string }
 
 export interface WorkerApplicationReadView {
   readonly applicationId: string
@@ -211,15 +222,30 @@ export class WorkerApplicationSession {
 
   async readView(options: { readonly view?: 'local' | 'final'; readonly settled?: boolean; readonly provisional?: boolean } = {}): Promise<WorkerApplicationReadView> {
     const captured = await this.request<{ id: string; revision: MaterializedRevision }>('readView', [{provisional:true,...options}])
-    this.#ownedViews.add(captured.id); let released = false, releasing: Promise<void> | undefined
+    return this.#wrapView(captured.id, captured.revision)
+  }
+
+  /** Capture a read-only settled view from the owning session (never mints a local effect-release token). */
+  async settledReadView(): Promise<WorkerSettledReadViewResult> {
+    const res = await this.request<
+      | { readonly kind: 'settled'; readonly id: string; readonly revision: MaterializedRevision; readonly settlement: InputSettlementFrontier; readonly stability: 'prefix' | 'membership' }
+      | { readonly kind: 'pending' | 'unsupported'; readonly reason: string }
+    >('settledReadView', [])
+    if (res.kind !== 'settled') return res
+    const view = this.#wrapView(res.id, res.revision)
+    return { kind: 'settled', capture: { view, settlement: res.settlement, stability: res.stability, release: () => view.release() } }
+  }
+
+  #wrapView(id: string, revision: MaterializedRevision): WorkerApplicationReadView {
+    this.#ownedViews.add(id); let released = false, releasing: Promise<void> | undefined
     return {
       applicationId: this.applicationId,
-      revision: captured.revision,
-      topic: name => { if (released) return Promise.reject(new Error('READ_VIEW_RELEASED')); return this.request('view.topic', [captured.id, name]) },
-      topicLastOpId: topic => { if (released) return Promise.reject(new Error('READ_VIEW_RELEASED')); return this.request('view.topicLastOpId', [captured.id, topic]) },
-      query: (topic, input = null) => { if (released) return Promise.reject(new Error('READ_VIEW_RELEASED')); return this.request('view.query', [captured.id, topic, input]) },
-      readEvents: evOptions => { if (released) return Promise.reject(new Error('READ_VIEW_RELEASED')); return this.request('view.events', [captured.id, evOptions ?? {}]) },
-      release: () => { if (releasing !== undefined) return releasing; released = true; this.#ownedViews.delete(captured.id); return releasing = this.request<void>('view.release', [captured.id]) },
+      revision,
+      topic: name => { if (released) return Promise.reject(new Error('READ_VIEW_RELEASED')); return this.request('view.topic', [id, name]) },
+      topicLastOpId: topic => { if (released) return Promise.reject(new Error('READ_VIEW_RELEASED')); return this.request('view.topicLastOpId', [id, topic]) },
+      query: (topic, input = null) => { if (released) return Promise.reject(new Error('READ_VIEW_RELEASED')); return this.request('view.query', [id, topic, input]) },
+      readEvents: evOptions => { if (released) return Promise.reject(new Error('READ_VIEW_RELEASED')); return this.request('view.events', [id, evOptions ?? {}]) },
+      release: () => { if (releasing !== undefined) return releasing; released = true; this.#ownedViews.delete(id); return releasing = this.request<void>('view.release', [id]) },
     }
   }
 

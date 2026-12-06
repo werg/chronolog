@@ -50,6 +50,15 @@ pub struct PersistedEffects {
     pub outbound: Vec<OutboundIntent>,
     pub execute: Vec<CommittedInput>,
     pub execute_snapshot: Option<CheckpointInput>,
+    pub reads: Vec<ReadIndexReady>,
+}
+
+/// A quorum-confirmed ReadIndex result. The application still waits for accepted execution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadIndexReady {
+    pub index: u64,
+    pub context: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +292,7 @@ impl RaftHost {
             max_size_per_msg: 1024 * 1024,
             max_inflight_msgs: 256,
             check_quorum: true,
+            read_only_option: raft::ReadOnlyOption::Safe,
             pre_vote: true,
             ..Default::default()
         };
@@ -392,6 +402,17 @@ impl RaftHost {
         self.node
             .propose(Vec::new(), value)
             .map_err(|error| error.to_string())
+    }
+
+    /// Quorum-confirmed reads, never a clock-based leader lease. Context is caller-generated
+    /// and unique to a live invocation; restart callers issue a new request.
+    pub fn read_index(&mut self, context: Vec<u8>) -> Result<()> {
+        self.writable()?;
+        if context.len() != 32 {
+            return Err("read challenge must be 32 bytes".into());
+        }
+        self.node.read_index(context);
+        Ok(())
     }
 
     pub fn has_ready(&self) -> bool {
@@ -624,9 +645,18 @@ impl RaftHost {
                 outbound: Vec::new(),
                 execute: self.pending_execution()?,
                 execute_snapshot: self.pending_snapshot()?,
+                reads: Vec::new(),
             });
         }
         let mut ready = self.pending.take().unwrap_or_else(|| self.node.ready());
+        let reads = ready
+            .take_read_states()
+            .into_iter()
+            .map(|read| ReadIndexReady {
+                index: read.index,
+                context: read.request_ctx,
+            })
+            .collect();
         let mut next = self.durable.clone();
         let snapshot = ready.snapshot().clone();
         if !snapshot.is_empty() {
@@ -699,6 +729,7 @@ impl RaftHost {
             outbound,
             execute: self.pending_execution()?,
             execute_snapshot: self.pending_snapshot()?,
+            reads,
         };
         self.poisoned = false;
         Ok(effects)

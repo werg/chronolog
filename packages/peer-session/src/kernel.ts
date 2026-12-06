@@ -238,7 +238,6 @@ export {
   type ResolvedHistoryNode,
   collectReducerModuleImports,
   interpretationBinding,
-  assertSupportedInterpretation,
   UnsupportedReducerRuntimeError,
   type ReducerModuleImports,
 } from '@chronolog/materializer'
@@ -265,3 +264,5 @@ export {
 export { createSequenceProofVerifier, sequenceSnapshotCommitment, createSequenceRecordsGenesis, SEQUENCE_VERIFIER_SHA256, SEQUENCE_METERED_VERIFIER_SHA256, SEQUENCE_IMAGE_ID, SEQUENCE_AUTH_IMAGE_ID } from '@chronolog/materializer'
 export type { SequenceScalar, SequenceExpression, SequenceProgram, SequenceProof, SequenceProofBundle, SequenceProofLimits, SequenceAuthentication, SequenceProjection, SequenceRequirement } from '@chronolog/materializer'
 export { FuelMeter, FuelExhaustedError } from '@chronolog/materializer'
+
+export { contentResourceHashes } from '../../materializer/src/resource-refs.js'

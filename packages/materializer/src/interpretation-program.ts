@@ -1,7 +1,8 @@
+import { invocationFuel } from './fuel-policy.js'
+import { PRIVATE_INTERPRETATION_PROFILE } from './interpretation-context.js'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
   assertValidReducersConfig,
-  authorityPolicyOf,
   executionPlanId,
   interpretationCommitment,
   interpretationInputId,
@@ -18,7 +19,7 @@ import type { KernelOperationInput } from './kernel.js'
 import type { ReducerSandbox } from './reducer-host.js'
 import type { VerifiedObservationContext } from './observation-context.js'
 import { coreExecutionHandle, coreExecutionIntent } from './execution-state.js'
-import { MissingDependencyError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
+import { MissingDependencyError } from './sandbox-errors.js'
 import { STD_INTERPRETATION_SOURCE } from './std/interpretation.js'
 
 export const CHRONOLOGICAL_INTERPRETATION: InterpretationBinding = Object.freeze({
@@ -31,6 +32,8 @@ export interface InterpretationEnvironment {
   readonly views?: Readonly<Record<string, JsonValue>>
   /** Explicit proposal inputs, including a protocol-selected sequence when applicable. */
   readonly proposalContext?: JsonValue
+  /** Private domains receive only their own explicitly declared dependencies in addition to public views. */
+  readonly partitions?: Readonly<Record<string, { readonly views?: Readonly<Record<string, JsonValue>>; readonly proposalContext?: JsonValue }>>
 }
 
 /** An unresolved original fact prevents certifying this otherwise deterministic preview. */
@@ -57,21 +60,17 @@ export function usesChronologicalInterpretation(genesis: LogGenesis): boolean {
     (binding.export === 'chronological' || binding.export === 'default') && binding.config === undefined
 }
 
-/** Private control parity requires context derived independently of encrypted application facts. */
-export function assertSupportedInterpretation(genesis: LogGenesis): void {
-  if (genesis.privateLog && !usesChronologicalInterpretation(genesis)) {
-    // This exact closed standard composition derives authority solely from public facts.
-    // Its source/config qualification also rejects an arbitrary program using the same export name.
-    if (authorityPolicyOf(genesis) === undefined) {
-      throw new UnsupportedInterpretationScopeError('private-program-requires-scoped-owner')
-    }
-  }
+/** Explicit metered budgets are executed by the VM; the ordinary chronological index stays fast. */
+export function canUseChronologicalIndex(genesis: LogGenesis): boolean {
+  const fuel = interpretationBinding(genesis).fuel
+  return usesChronologicalInterpretation(genesis) && (fuel === undefined || fuel === 'inherit' || fuel.mode !== 'metered')
 }
 
 /** A definition names the pinned interpreter and runtime as well as the effective genesis. */
 export function kernelDefinitionId(genesis: LogGenesis, logId: string): string {
   return interpretationCommitment('kernel-definition', {
     logId, interpreter: interpretationBinding(genesis),
+    ...(genesis.privateLog && !usesChronologicalInterpretation(genesis) ? { scope: PRIVATE_INTERPRETATION_PROFILE } : {}),
     runtime: assertValidReducersConfig(genesis.initialTopics.$reducers).runtime,
     limits: genesis.limits,
   })
@@ -81,7 +80,7 @@ export function kernelDefinitionId(genesis: LogGenesis, logId: string): string {
  * Derive a sequence and immutable context using the same metered sandbox as application code.
  * It has no application state or mutable host capabilities. The host checks every returned ID.
  */
-export async function deriveInterpretation(options: {
+async function deriveOneInterpretation(options: {
   readonly genesis: LogGenesis
   readonly logId: string
   readonly sandbox: ReducerSandbox
@@ -89,9 +88,11 @@ export async function deriveInterpretation(options: {
   readonly facts: readonly KernelOperationInput[]
   readonly environment: InterpretationEnvironment
   readonly observations?: VerifiedObservationContext
+  readonly publicOnly?: boolean
+  readonly scope?: string
+  readonly verificationMaxFuel?: number
 }): Promise<DerivedInterpretation> {
   const { genesis, logId, sandbox, cas, facts, environment } = options
-  assertSupportedInterpretation(genesis)
   const binding = interpretationBinding(genesis)
   const config = assertValidReducersConfig(genesis.initialTopics.$reducers)
   const rows: JsonValue[] = []
@@ -118,15 +119,18 @@ export async function deriveInterpretation(options: {
   // The program cannot inspect discovery order: its fact input is a canonical set.
   rows.sort((a, b) => (a as { id: string }).id < (b as { id: string }).id ? -1 : 1)
   const result = await sandbox.invoke({
+    executionEnvironment: genesis.executionEnvironment,
     imports: config.imports, builtins: config.runtime.builtins,
     moduleSpecifier: binding.module, exportName: binding.export, method: 'derive',
     logId, state: null, payload: { facts: rows, views: environment.views ?? {},
+      ...(options.scope === undefined ? {} : { scope: { logId, owner: 'application', partition: options.scope } }),
       observations: { values: options.observations?.values ?? {}, knowledge: options.observations?.knowledgeFor(logId) ?? {} },
       proposalContext: environment.proposalContext ?? null },
-    topics: {}, executionState: null, publicOnly: false,
+    topics: {}, executionState: null, publicOnly: options.scope === 'public',
     ...(binding.config === undefined ? {} : { config: binding.config }),
-    cas, casPartition: 'public', readOnly: true,
-    maxMemoryBytes: genesis.limits.maxMemoryBytes, maxFuel: genesis.limits.maxFuel,
+    cas, casPartition: options.scope === undefined || options.scope === 'public' ? 'public' : 'private', readOnly: true,
+    maxMemoryBytes: genesis.limits.maxMemoryBytes,
+    ...invocationFuel(config, binding, genesis.limits.maxFuel, 'interpretation', options.verificationMaxFuel),
   })
   if (!result.ok) throw new Error(`INTERPRETATION_REJECTED:${result.code}`)
   const value = result.value as { commands?: unknown; context?: JsonValue; requirements?: unknown } | null
@@ -152,10 +156,23 @@ export async function deriveInterpretation(options: {
   return { commands: value.commands as string[], context: value.context!, requirements: requirements as string[] }
 }
 
+/** One interpreter with explicit domain projection for private logs; the chronological kernel fast path is unchanged. */
+export function deriveInterpretation(options: Omit<Parameters<typeof deriveOneInterpretation>[0], 'scope'>): Promise<DerivedInterpretation> {
+  if (options.genesis.executionEnvironment === 'on-log') {
+    const { observations: _observations, ...closed } = options
+    options = { ...closed, environment: {} }
+  }
+  if (!options.genesis.privateLog || usesChronologicalInterpretation(options.genesis)) return deriveOneInterpretation(options)
+  return import('./scoped-interpretation.js').then(({ deriveScopedInterpretation }) =>
+    deriveScopedInterpretation({ ...options, derive: (facts, environment, cas, scope) =>
+      deriveOneInterpretation({ ...options, facts, environment, cas, scope }) }))
+}
+
 /** Physical resumption checkpoints deliberately never enter this canonical semantic plan. */
 export function describeKernelInterpretation(options: {
   readonly genesis: LogGenesis
   readonly logId: string
+  readonly definition?: string
   readonly semanticBase: string
   readonly facts: readonly string[]
   readonly commands: readonly string[]
@@ -164,9 +181,10 @@ export function describeKernelInterpretation(options: {
   readonly evidenceContext: string
   readonly visibility: JsonValue
 }): KernelInterpretation {
-  const definition = kernelDefinitionId(options.genesis, options.logId)
+  const definition = options.definition ?? kernelDefinitionId(options.genesis, options.logId)
   const imports: Record<string, string> = Object.create(null) as Record<string, string>
   for (const [name, value] of Object.entries(options.environment.views ?? {})) imports[name] = interpretationCommitment('dependency-view', value)
+  if (options.environment.partitions !== undefined) imports['chronolog:partition-dependencies'] = interpretationCommitment('partition-dependencies', options.environment.partitions)
   imports['chronolog:evidence'] = options.evidenceContext
   imports['chronolog:visibility'] = interpretationCommitment('visibility', options.visibility)
   const input = normalizeInterpretationInput({

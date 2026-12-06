@@ -1,11 +1,11 @@
 import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS } from '@chronolog/canonical'
-import { beforeAll, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
-  applicationEffectId, canonicalInterpretationBytes, cborToJson, INTERPRETATION_LIMITS, decisionConfigurationId, decisionPositionId, executionPlanId, interpretationCommitment, interpretationInputId,
-  isVerifiedRevision, normalizeInterpretationInput, signDecisionStatement, topicRevisionId, verifyDecisionCertificate, verifyReplayedRevision,
-  type ExecutionPlan, type InterpretationInput, type SigningPrivateKey,
+  applicationEffectId, canonicalInterpretationBytes, cborToJson, INTERPRETATION_LIMITS, executionPlanId, interpretationCommitment, interpretationInputId,
+  isVerifiedRevision, normalizeInterpretationInput, topicRevisionId, verifyReplayedRevision,
+  type ExecutionPlan, type InterpretationInput,
 } from './index.js'
-import { certificate, configuration, ref, revision, statement, testSigningKeys, trust } from '../../../test/interpretation-fixtures.js'
+import { ref, revision } from '../../../test/interpretation-fixtures.js'
 
 const input: InterpretationInput = {
   format: 'chronolog-interpretation-input/v1', logId: ref(1), topic: 'application', definition: ref(2),
@@ -53,68 +53,20 @@ describe('exact interpretation identity', () => {
   })
 })
 
-describe('portable revision attestation coverage', () => {
-  let keys: readonly SigningPrivateKey[]
-  beforeAll(async () => { keys = await testSigningKeys() })
-
-  it('verifies quorum signatures over the complete result and preserves assumptions', async () => {
-    const config = configuration(keys)
-    const value = revision()
-    const result = verifyDecisionCertificate(await certificate(keys.slice(0, 3), statement(config, value)), value, trust(config))
-    expect(result.kind).toBe('verified')
-    if (result.kind !== 'verified') return
-    expect(result.accepted.assumptions).toContain('genesis-authority')
-    expect(isVerifiedRevision(result.accepted)).toBe(true)
-    expect(isVerifiedRevision(structuredClone(result.accepted))).toBe(false)
-    expect(Object.isFrozen(result.accepted.revision)).toBe(true)
-  })
-
-  it('rejects duplicate signers, insufficient quorum, and context replay', async () => {
-    const config = configuration(keys)
-    const value = revision()
-    const cert = await certificate(keys.slice(0, 3), statement(config, value))
-    expect(verifyDecisionCertificate({ ...cert, signatures: [cert.signatures[0]!, cert.signatures[0]!, cert.signatures[1]!] }, value, trust(config))).toMatchObject({ kind: 'invalid', reason: 'signer-or-phase' })
-    expect(verifyDecisionCertificate({ ...cert, signatures: cert.signatures.slice(0, 2) }, value, trust(config))).toMatchObject({ kind: 'invalid', reason: 'insufficient-quorum' })
-    expect(verifyDecisionCertificate({ ...cert, statement: { ...cert.statement, epoch: ref(90) } }, value, trust(config))).toMatchObject({ kind: 'invalid', reason: 'decision-context-mismatch' })
-    expect(verifyDecisionCertificate(cert, revision({ completeState: ref(91) }), trust(config))).toMatchObject({ kind: 'invalid', reason: 'revision-binding-mismatch' })
-    expect(verifyDecisionCertificate(cert, value, { ...trust(config), expectedConfiguration: ref(99) })).toMatchObject({ kind: 'invalid', reason: 'configuration-anchor-mismatch' })
-  })
-
-  it('cannot promote prevotes, ordering-only signatures, or a foreign phase into execution acceptance', async () => {
-    const config = configuration(keys)
-    const value = revision()
-    const full = statement(config, value)
-    const prevotes = await Promise.all(keys.slice(0, 3).map(key => signDecisionStatement(full, key, 'prevote')))
-    expect(verifyDecisionCertificate({ format: 'chronolog-decision-certificate/v1', statement: full, signatures: prevotes }, value, trust(config)).kind).toBe('invalid')
-    const ordering = await certificate(keys.slice(0, 3), { ...full, claims: ['agreement'] })
-    expect(verifyDecisionCertificate(ordering, value, trust(config))).toMatchObject({ kind: 'unsupported', reason: 'claim-coverage' })
-    const relabeled = prevotes.map(sig => ({ ...sig, phase: 'precommit' as const }))
-    expect(verifyDecisionCertificate({ format: 'chronolog-decision-certificate/v1', statement: full, signatures: relabeled }, value, trust(config))).toMatchObject({ kind: 'invalid', reason: 'signature' })
-  })
-
-  it('uses a fixed BFT budget and a crash-only majority for CFT execution attestations', async () => {
-    expect(() => decisionConfigurationId(configuration(keys, { faults: 0 }))).toThrow('bft-budget')
-    const config = configuration(keys.slice(0, 3), { profile: 'raft-cft' })
-    const value = revision()
-    const result = verifyDecisionCertificate(await certificate(keys.slice(0, 2), statement(config, value)), value, trust(config))
-    expect(result.kind).toBe('verified')
-    if (result.kind === 'verified') expect(result.accepted.assumptions).toContain('crash-only-committee')
-  })
-
-  it('keys conflicts by unique decision position regardless of cut, result, round, or conflicting config', () => {
-    const config = configuration(keys)
-    const a = statement(config, revision())
-    const b = { ...a, round: 5, revision: ref(77), plan: ref(78), configuration: ref(79) }
-    expect(decisionPositionId(a)).toBe(decisionPositionId(b))
-  })
-
-  it('mints replay authority only after complete-revision equality', async () => {
+describe('independent computation verification', () => {
+  it('mints a local computation capability only after complete-revision equality', async () => {
     const value = revision()
     expect((await verifyReplayedRevision({ revision: value, trustAnchor: ref(10), inheritedAssumptions: [],
       derive: async () => revision({ outcomes: ref(55) }) })).kind).toBe('invalid')
     const result = await verifyReplayedRevision({ revision: value, trustAnchor: ref(10), inheritedAssumptions: ['certified-base'],
       derive: async () => value })
     expect(result.kind).toBe('verified')
-    if (result.kind === 'verified') expect(result.accepted.claims).toEqual(['execution', 'interpretation'])
+    if (result.kind === 'verified') {
+      expect(result.accepted.claims).toEqual(['execution', 'interpretation'])
+      expect(isVerifiedRevision(result.accepted)).toBe(true)
+      expect(isVerifiedRevision(structuredClone(result.accepted))).toBe(false)
+      expect(Object.isFrozen(result.accepted.revision)).toBe(true)
+      expect(result.accepted.assumptions).toEqual(['certified-base'])
+    }
   })
 })

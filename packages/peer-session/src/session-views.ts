@@ -3,6 +3,8 @@
  * revision-bound cursors, named command/query routing and the reducer-described application
  * surface (`describe()`).
  */
+import type { ContentAddressedStore } from '@chronolog/records'
+import type { KernelReadView } from '../../materializer/src/kernel.js'
 import { check, checkedApplicationInputSchema, validateApplicationDescription, type ApplicationDescription } from '@chronolog/authority'
 import { allExecutionView, executionReceipt, executionTopicHead, hydrateExecutionRead, type EmittedKernelEvent, type KernelMaterializeResult, type KernelOperationInput, type SpeculativeKernelView, type TopicKernel } from '@chronolog/materializer'
 import {
@@ -65,6 +67,9 @@ export function sameReadableRevision(a: MaterializedRevision, b: MaterializedRev
 }
 
 export function toApplicationEvent(ev: EmittedKernelEvent): ApplicationEvent {
+  return ownedApplicationEvent({ ...ev, payload: structuredClone(ev.payload) })
+}
+function ownedApplicationEvent(ev: EmittedKernelEvent): ApplicationEvent {
   return Object.freeze({
     id: ev.id,
     opId: ev.opId,
@@ -72,7 +77,7 @@ export function toApplicationEvent(ev: EmittedKernelEvent): ApplicationEvent {
     author: ev.author,
     authorTimestampMs: ev.authorTimestampMs.toString(),
     topic: ev.topic,
-    payload: structuredClone(ev.payload),
+    payload: ev.payload,
   })
 }
 
@@ -123,11 +128,11 @@ export function sliceEvents(
 }
 
 /** A coherent read view of one kernel at its current revision (or of nothing). */
-export function createReadView(applicationId: string, kernel: TopicKernel | null, revision: MaterializedRevision, onRelease?: () => void): ApplicationReadView {
-  const topicsSnap = kernel === null ? {} : kernel.topics
-  const executionSnap = kernel?.executionState ?? {}
+export function createReadView(applicationId: string, captured: KernelReadView | null, cas: ContentAddressedStore | null, revision: MaterializedRevision, onRelease?: () => void, options: { readonly consensus?: boolean } = {}): ApplicationReadView {
+  const topicsSnap = captured?.topics ?? {}
+  const executionSnap = captured?.executionState ?? {}
   const executionView = allExecutionView(executionSnap)
-  const events = kernelEvents(kernel)
+  const events = (captured?.readEvents() ?? []).map(ownedApplicationEvent)
   let released = false
   const checkLive = (): void => { if (released) throw new Error('READ_VIEW_RELEASED') }
   return {
@@ -141,17 +146,17 @@ export function createReadView(applicationId: string, kernel: TopicKernel | null
     async query(plain: string, input?: JsonValue): Promise<JsonValue> {
       checkLive()
       const topic = resolveTopicName(topicsSnap, plain)
-      if (kernel === null) return Object.hasOwn(topicsSnap, topic) ? structuredClone(topicsSnap[topic]!) : null
-      return kernel.query(topic, input ?? null, topicsSnap, executionSnap)
+      if (captured === null) return Object.hasOwn(topicsSnap, topic) ? structuredClone(topicsSnap[topic]!) : null
+      return captured.query(topic, input ?? null, options)
     },
     async opOutcome(opId: string): Promise<'accepted' | 'rejected' | null> {
       checkLive()
-      return kernel === null ? null : hydrateExecutionRead(kernel.cas, () => executionReceipt(kernel.cas, executionView, opId)?.outcome ?? null)
+      return cas === null ? null : hydrateExecutionRead(cas, () => executionReceipt(cas, executionView, opId)?.outcome ?? null)
     },
     async topicLastOpId(plain: string): Promise<string | null> {
       checkLive()
       const topic = resolveTopicName(topicsSnap, plain)
-      return kernel === null ? null : hydrateExecutionRead(kernel.cas, () => executionTopicHead(kernel.cas, executionView, topic))
+      return cas === null ? null : hydrateExecutionRead(cas, () => executionTopicHead(cas, executionView, topic))
     },
     readEvents(eventOptions: ApplicationEventOptions = {}): ApplicationEventBatch {
       checkLive()

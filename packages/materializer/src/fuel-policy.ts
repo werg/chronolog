@@ -1,3 +1,4 @@
+import { UNMETERED_FUEL } from './wasm-sandbox.js'
 import type { FuelPolicy, ReducersConfig, TopicBinding } from '@chronolog/protocol'
 import { CONTROL_INHERITED_MAX_FUEL, isControlTopic } from '@chronolog/protocol'
 
@@ -45,4 +46,15 @@ export function resolveFuel(config: ReducersConfig, binding: TopicBinding, genes
   if (policy === 'inherit') return inherited
   if (policy.mode === 'metered') return { mode: 'metered', max: policy.max }
   return mayRunUnmetered(config, resolvedModuleRef(config, binding)) ? { mode: 'unmetered' } : inherited
+}
+
+/** Shared top-level invocation policy for reducers and the pinned interpretation program. */
+export function invocationFuel(config: ReducersConfig, binding: TopicBinding, genesisMaxFuel: number,
+  topic: string, verificationMaxFuel?: number): { readonly maxFuel: number; readonly unmetered?: true; readonly perfLabel: string } {
+  const fuel = resolveFuel(config, binding, genesisMaxFuel, topic)
+  if (verificationMaxFuel !== undefined && (fuel.mode === 'unmetered' || fuel.max > verificationMaxFuel))
+    throw new Error('OBSERVATION_KERNEL_UNBOUNDED_FUEL')
+  const ref = resolvedModuleRef(config, binding)
+  const perfLabel = `${ref.startsWith('cas:sha256-') ? ref.slice(11, 19) : ref}:${binding.export ?? 'default'}`
+  return fuel.mode === 'metered' ? { maxFuel: fuel.max, perfLabel } : { maxFuel: UNMETERED_FUEL, unmetered: true, perfLabel }
 }

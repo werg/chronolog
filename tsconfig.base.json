@@ -43,6 +43,24 @@
       "@chronolog/materializer/reducer-host": [
         "packages/materializer/src/reducer-host.ts"
       ],
+      "@chronolog/materializer/protocol-engine": [
+        "packages/materializer/src/protocol-engine.ts"
+      ],
+      "@chronolog/materializer/protocol-wasi": [
+        "packages/materializer/src/protocol-wasi.ts"
+      ],
+      "@chronolog/materializer/native-protocol": [
+        "packages/materializer/src/native-protocol.ts"
+      ],
+      "@chronolog/materializer/protocol-step-controller": [
+        "packages/materializer/src/protocol-step-controller.ts"
+      ],
+      "@chronolog/materializer/protocol-step-journal": [
+        "packages/materializer/src/protocol-step-journal.ts"
+      ],
+      "@chronolog/materializer/protocol-artifacts": [
+        "packages/materializer/src/protocol-artifacts.generated.ts"
+      ],
       "chronolog-db": [
         "packages/sqlite-cas/src/index.ts"
       ],
@@ -72,6 +90,24 @@
       ],
       "@chronolog/authority": [
         "packages/authority/src/index.ts"
+      ],
+      "@chronolog/authority/codec": [
+        "packages/authority/src/codec.ts"
+      ],
+      "@chronolog/authority/definition": [
+        "packages/authority/src/definition.ts"
+      ],
+      "@chronolog/authority/admission": [
+        "packages/authority/src/admission.ts"
+      ],
+      "@chronolog/authority/interpretation": [
+        "packages/authority/src/interpretation.ts"
+      ],
+      "@chronolog/authority/effects": [
+        "packages/authority/src/effects.ts"
+      ],
+      "@chronolog/authority/settlement": [
+        "packages/authority/src/settlement.ts"
       ],
       "@chronolog/peer-session": [
         "packages/peer-session/src/index.ts"
@@ -106,6 +142,21 @@
       "@chronolog/peer-session/workerd-plugin": [
         "packages/peer-session/src/workerd-plugin.ts"
       ],
+      "@chronolog/peer-session/effects": [
+        "packages/peer-session/src/effects.ts"
+      ],
+      "@chronolog/peer-session/space": [
+        "packages/peer-session/src/space.ts"
+      ],
+      "@chronolog/peer-session/consensus": [
+        "packages/peer-session/src/consensus.ts"
+      ],
+      "@chronolog/peer-session/proofs": [
+        "packages/peer-session/src/proofs.ts"
+      ],
+      "@chronolog/peer-session/settlement": [
+        "packages/peer-session/src/settlement.ts"
+      ],
       "@chronolog/pack": [
         "packages/pack/src/index.ts"
       ],
@@ -123,12 +174,6 @@
       ],
       "@chronolog/verify/lean": [
         "packages/verify/src/lean.ts"
-      ],
-      "@chronolog/materializer/native-raft": [
-        "packages/materializer/src/native-raft.ts"
-      ],
-      "@chronolog/materializer/native-bft": [
-        "packages/materializer/src/native-bft.ts"
       ]
     }
   }

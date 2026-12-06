@@ -14,6 +14,7 @@ export interface AdmissionOpRef {
   readonly author: string
   readonly authorTimestampMs: bigint
   readonly visibility: 'public' | 'encrypted'
+  readonly envelopeDigests?: readonly string[]
 }
 
 const opRefs = new WeakMap<KernelOperationInput, AdmissionOpRef>()
@@ -52,6 +53,8 @@ export interface MaterializeControlOptions {
    * cover is parked (`history/<opId>` pending dependency) instead of rewinding (`parkBeforeFrontier`).
    */
   readonly parkBeforeFrontier?: boolean
+  /** When the caller already materialized `probe` on identical `publicOps`, reuse that pass. */
+  readonly probeResult?: KernelMaterializeResult
 }
 
 export interface ControlPlaneResult {
@@ -81,7 +84,9 @@ export async function materializeControl(options: MaterializeControlOptions): Pr
     })
   }
   const park = options.parkBeforeFrontier === true ? { parkBeforeFrontier: true } : {}
-  const probeResult = await options.probe.materialize(probeOps, park)
+  const probeResult = options.probeResult !== undefined && probeOps === options.publicOps
+    ? options.probeResult
+    : await options.probe.materialize(probeOps, park)
   const publicRefs = options.publicOps.map(admissionOpRef)
   const admission = await evaluateAdmission({
     logId: options.logId,

@@ -8,8 +8,12 @@
     "./std-modules": "./src/std-modules.ts",
     "./branch-bootstrap": "./src/branch-bootstrap.ts",
     "./reducer-host": "./src/reducer-host.ts",
-    "./native-raft": "./src/native-raft.ts",
-    "./native-bft": "./src/native-bft.ts"
+    "./protocol-engine": "./src/protocol-engine.ts",
+    "./protocol-wasi": "./src/protocol-wasi.ts",
+    "./native-protocol": "./src/native-protocol.ts",
+    "./protocol-step-controller": "./src/protocol-step-controller.ts",
+    "./protocol-step-journal": "./src/protocol-step-journal.ts",
+    "./protocol-artifacts": "./src/protocol-artifacts.generated.ts"
   },
   "dependencies": {
     "@chronolog/authority": "workspace:*",

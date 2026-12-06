@@ -760,6 +760,38 @@ function applyCommonAdminControlActions(cur, input, tx, mode) {
     };
   }
 
+  if (input.action === 'activateConsensus') {
+    if (cur.consensus !== undefined && cur.consensus !== null) {
+      return { ok: false, code: 'consensus_already_active' };
+    }
+    const c = input.consensus;
+    if (!c || typeof c !== 'object' || Array.isArray(c) ||
+        c.format !== 'chronolog-consensus-contract/v1' ||
+        c.epoch !== 0 ||
+        (c.scope !== 'public' && c.scope !== 'log') ||
+        !c.verifier || typeof c.verifier !== 'object' || Array.isArray(c.verifier) ||
+        typeof c.verifier.module !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/.test(c.verifier.module) ||
+        typeof c.verifier.export !== 'string' || !/^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/.test(c.verifier.export) ||
+        !Object.prototype.hasOwnProperty.call(c, 'config')) {
+      return { ok: false, code: 'invalid_consensus_contract' };
+    }
+    if (Object.keys(c).length !== 5 || Object.keys(c.verifier).length !== 2) {
+      return { ok: false, code: 'invalid_consensus_contract' };
+    }
+    const normalized = {
+      format: c.format,
+      epoch: 0,
+      scope: c.scope,
+      verifier: { module: c.verifier.module, export: c.verifier.export },
+      config: c.config,
+    };
+    return {
+      ok: true,
+      state: { ...cur, consensus: normalized },
+      events: [{ topic: '$admission.consensus_activated', payload: { epoch: 0, scope: c.scope } }],
+    };
+  }
+
   if (input.action === 'schedulePolicy') {
     if (!validHistoryPolicy(input.policy)) return { ok: false, code: 'invalid_admission_policy' };
     const schedule = normalizeSchedule(cur.schedule);
@@ -1426,6 +1458,9 @@ export function defineAdmission(model) {
 
     admit(state, input) {
       const cur = model.normalize(state);
+      // A genesis-pinned sovereign verifier uses the same admission/result boundary.
+      // Custom admission compositions may further restrict this verified input decision.
+      if (input && input.settlement) return input.settlement;
       return evaluateHistoryAdmission(cur.schedule, () => model.members(cur), input);
     },
 
@@ -1476,6 +1511,7 @@ export function defineAdmission(model) {
           return { rules: resolveSignalRules(rules, input.author, (capability, actor) => canOf(cur, capability, actor, { atMs,ctx })) };
         }
         if (input.kind === 'schedule') return normalizeSchedule(cur.schedule);
+        if (input.kind === 'consensus') return cur.consensus ?? null;
         if (input.kind === 'minClientVersion') return minClientVersionOf(cur);
         if (input.kind === 'logTargets') return normalizeLogTargets(cur.logTargets === undefined ? { sources: [] } : cur.logTargets);
         if (input.kind === 'guardians') return { guardians: cur.guardians ?? null, recoveryRequests: cur.recoveryRequests ?? {} };
@@ -2346,6 +2382,9 @@ function applyMultisigProposal(cur, prop, tx, ctx) {
   }
   if (prop.kind === 'schedulePolicy') {
     return viaCommon(cur, { action: 'schedulePolicy', effectiveAfterMs: prop.effectiveAfterMs, policy: prop.policy }, tx, 'invalid_admission_policy');
+  }
+  if (prop.kind === 'activateConsensus') {
+    return viaCommon(cur, { action: 'activateConsensus', consensus: prop.consensus }, tx, 'invalid_consensus_contract');
   }
   if (prop.kind === 'pinCheckpoint') {
     return viaCommon(cur, {

@@ -387,4 +387,291 @@ theorem request_chain_preserves_bound {before after : RequestLedger} (key payloa
   | step transition _ induction =>
     exact induction (request_step_preserves_bound key payload outcome bound transition)
 
+
+/-! ## 7. Authenticated read witnesses and complete queries
+
+The oracle relation is the explicit authentication assumption (content hashes and scope checks in
+production). The theorem covers arbitrary finite data-dependent read programs, not a particular
+key lookup or fixed query language. It does not assert collision resistance or a verified compiler.
+-/
+
+inductive ReadProgram (Key Value Result : Type) where
+  | pure (result : Result)
+  | read (key : Key) (next : Value → ReadProgram Key Value Result)
+
+def runReads {Key Value Result : Type} (oracle : Key → Option Value) :
+    ReadProgram Key Value Result → Option Result
+  | .pure result => some result
+  | .read key next => match oracle key with
+    | none => none
+    | some value => runReads oracle (next value)
+
+def AuthenticatedSubmap {Key Value : Type} (witness source : Key → Option Value) : Prop :=
+  ∀ key value, witness key = some value → source key = some value
+
+theorem completed_witness_refines_full_execution {Key Value Result : Type}
+    (program : ReadProgram Key Value Result) (witness source : Key → Option Value)
+    (authenticated : AuthenticatedSubmap witness source) (result : Result)
+    (complete : runReads witness program = some result) :
+    runReads source program = some result := by
+  induction program with
+  | pure value => exact complete
+  | read key next induction =>
+    cases found : witness key with
+    | none => simp [runReads, found] at complete
+    | some value =>
+      have sourceFound := authenticated key value found
+      simp only [runReads, sourceFound]
+      apply induction value
+      simpa only [runReads, found] using complete
+
+theorem absent_required_read_is_incomplete {Key Value Result : Type}
+    (oracle : Key → Option Value) (key : Key) (next : Value → ReadProgram Key Value Result)
+    (missing : oracle key = none) : runReads oracle (.read key next) = none := by
+  simp [runReads, missing]
+
+/-! ## 8. One-fence atomic owner publication
+
+Staging is private. All authoritative readers use the committed snapshot. A successful conditional
+publication replaces the complete owner map with one new fenced snapshot; stale publications do
+nothing. These are unbounded abstraction/refinement obligations for AtomicStoreDomain, not claims
+that an arbitrary storage adapter is transactional.
+-/
+
+structure AtomicSnapshot (Owner Value : Type) where
+  fence : Nat
+  values : Owner → Value
+
+structure AtomicUpdate (Owner Value : Type) where
+  expectedFence : Nat
+  values : Owner → Option Value
+
+def atomicPublish {Owner Value : Type} (before : AtomicSnapshot Owner Value)
+    (update : AtomicUpdate Owner Value) : AtomicSnapshot Owner Value :=
+  if update.expectedFence = before.fence then
+    ⟨before.fence + 1, fun owner => (update.values owner).getD (before.values owner)⟩
+  else before
+
+theorem stale_atomic_publication_preserves_snapshot {Owner Value : Type}
+    (before : AtomicSnapshot Owner Value) (update : AtomicUpdate Owner Value)
+    (stale : update.expectedFence ≠ before.fence) : atomicPublish before update = before := by
+  simp [atomicPublish, stale]
+
+theorem successful_atomic_publication_changes_every_participant {Owner Value : Type}
+    (before : AtomicSnapshot Owner Value) (update : AtomicUpdate Owner Value)
+    (current : update.expectedFence = before.fence) (owner : Owner) (value : Value)
+    (included : update.values owner = some value) :
+    (atomicPublish before update).values owner = value := by
+  simp [atomicPublish, current, included]
+
+theorem atomic_publication_preserves_nonparticipants {Owner Value : Type}
+    (before : AtomicSnapshot Owner Value) (update : AtomicUpdate Owner Value) (owner : Owner)
+    (excluded : update.values owner = none) :
+    (atomicPublish before update).values owner = before.values owner := by
+  by_cases current : update.expectedFence = before.fence <;> simp [atomicPublish, current, excluded]
+
+theorem successful_atomic_publication_fences_stale_writer {Owner Value : Type}
+    (before : AtomicSnapshot Owner Value) (first stale : AtomicUpdate Owner Value)
+    (firstCurrent : first.expectedFence = before.fence)
+    (staleCurrent : stale.expectedFence = before.fence) :
+    atomicPublish (atomicPublish before first) stale = atomicPublish before first := by
+  apply stale_atomic_publication_preserves_snapshot
+  intro same
+  have impossible : before.fence = before.fence + 1 := by
+    simpa only [atomicPublish, if_pos firstCurrent, staleCurrent] using same
+  have never : ∀ n : Nat, n ≠ n + 1 := by
+    intro n
+    induction n with
+    | zero => intro equality; cases equality
+    | succ n induction => intro equality; exact induction (Nat.succ.inj equality)
+  exact never before.fence impossible
+
+theorem atomic_publication_fence_monotone {Owner Value : Type}
+    (before : AtomicSnapshot Owner Value) (update : AtomicUpdate Owner Value) :
+    before.fence ≤ (atomicPublish before update).fence := by
+  unfold atomicPublish
+  split
+  · exact Nat.le.step Nat.le.refl
+  · exact Nat.le.refl
+
+inductive AtomicPublicationChain {Owner Value : Type} :
+    AtomicSnapshot Owner Value → AtomicSnapshot Owner Value → Prop where
+  | refl (snapshot : AtomicSnapshot Owner Value) : AtomicPublicationChain snapshot snapshot
+  | step {before middle after : AtomicSnapshot Owner Value} (update : AtomicUpdate Owner Value) :
+      middle = atomicPublish before update → AtomicPublicationChain middle after → AtomicPublicationChain before after
+
+theorem atomic_publication_chain_fence_monotone {Owner Value : Type}
+    {before after : AtomicSnapshot Owner Value} (chain : AtomicPublicationChain before after) :
+    before.fence ≤ after.fence := by
+  induction chain with
+  | refl => exact Nat.le_refl _
+  | step update published _ induction =>
+    subst published
+    exact Nat.le_trans (atomic_publication_fence_monotone _ update) induction
+
+/-! ## 9. Public interpretation cannot depend on private inputs
+
+The public program receives an independently projected public cut/context. Private group inputs
+are arguments only to their own derivation. This property applies to arbitrary deterministic
+programs and arbitrary private values, rather than relying on a program's claimed access policy.
+-/
+
+structure ScopedInterpretationInput (Public Private : Type) where
+  publicInput : Public
+  privateInput : Private
+
+def derivePublic {Public Private Plan : Type} (derive : Public → Plan)
+    (input : ScopedInterpretationInput Public Private) : Plan := derive input.publicInput
+
+theorem public_plan_independent_of_private_input {Public Private Plan : Type}
+    (derive : Public → Plan) (publicInput : Public) (left right : Private) :
+    derivePublic derive (ScopedInterpretationInput.mk publicInput left) =
+      derivePublic derive (ScopedInterpretationInput.mk publicInput right) := rfl
+
+theorem public_execution_independent_of_private_input {Public Private Plan State : Type}
+    (derive : Public → Plan) (execute : Plan → State) (publicInput : Public) (left right : Private) :
+    execute (derivePublic derive (ScopedInterpretationInput.mk publicInput left)) =
+      execute (derivePublic derive (ScopedInterpretationInput.mk publicInput right)) := rfl
+
+/-! ## 10. Monotonic post-genesis consensus activation, epoch handover, and closed-prefix stability
+
+Activating on-log consensus post-genesis is write-once: once active, a second activation
+cannot replace or downgrade the active epoch-0 contract. Epoch handovers strictly advance
+the active epoch so retired signers cannot extend the frontier. Any closed settled prefix
+excludes late backdated operations absent from the settled cut, leaving the prefix invariant.
+-/
+
+structure ActivationState (Contract : Type) where
+  active : Option Contract
+
+def activateConsensus {Contract : Type} (s : ActivationState Contract) (c : Contract) :
+    ActivationState Contract :=
+  match s.active with
+  | none => { active := some c }
+  | some existing => { active := some existing }
+
+theorem consensus_activation_write_once {Contract : Type} (existing replacement : Contract) :
+    activateConsensus { active := some existing } replacement = { active := some existing } := rfl
+
+theorem consensus_activation_monotone_trace {Contract : Type} (existing : Contract) :
+    ∀ (attempts : List Contract),
+      (attempts.foldl activateConsensus { active := some existing }).active = some existing
+  | [] => rfl
+  | _ :: rest => consensus_activation_monotone_trace existing rest
+
+theorem epoch_handover_excludes_retired (retired active : Nat) (h : retired < active) :
+    retired ≠ active := Nat.ne_of_lt h
+
+def selectSettled {Op : Type} (throughMs : Nat) (ts : Op → Nat) (included : Op → Bool)
+    (ops : List Op) : List Op :=
+  ops.filter (fun op => decide (ts op ≤ throughMs) && included op)
+
+theorem closed_prefix_invariant_under_late_excluded {Op : Type}
+    (throughMs : Nat) (ts : Op → Nat) (included : Op → Bool)
+    (ops : List Op) (late : Op) (hLate : included late = false) :
+    selectSettled throughMs ts included (ops ++ [late]) =
+      selectSettled throughMs ts included ops := by
+  unfold selectSettled
+  induction ops with
+  | nil =>
+      simp only [List.nil_append, List.filter_cons, List.filter_nil, hLate, Bool.and_false]
+      rfl
+  | cons head tail ih =>
+      simp only [List.cons_append, List.filter_cons]
+      cases (decide (ts head ≤ throughMs) && included head) with
+      | true => exact congrArg (List.cons head) ih
+      | false => exact ih
+
+/-! ## 11. Effect release & delivery at-most-once safety over unbounded traces
+
+A durable delivery supervisor tracks whether a release has been attempted and whether a
+cooperative receiver holds a durable deduplication receipt. Across arbitrary interleavings
+of dispatch, lost replies, lease expiry, and reconciliation, at most one side effect occurs.
+-/
+
+inductive SinkMode where
+  | cooperative
+  | uncooperative
+
+structure DeliveryState where
+  mode : SinkMode
+  attempts : Nat
+  sideEffects : Nat
+  sinkReceipt : Bool
+  completed : Bool
+
+def DeliveryInvariant (s : DeliveryState) : Prop :=
+  (s.sideEffects = 0 ∧ s.sinkReceipt = false) ∨
+  (s.sideEffects = 1 ∧ s.sinkReceipt = true ∧ s.attempts ≥ 1)
+
+inductive DeliveryStep where
+  | dispatch (replyDelivered : Bool)
+  | reconcile
+
+def applyDeliveryStep (s : DeliveryState) : DeliveryStep → DeliveryState
+  | DeliveryStep.dispatch replyDelivered =>
+      match s.completed, s.mode, s.attempts, s.sinkReceipt with
+      | true, _, _, _ => s
+      | false, SinkMode.uncooperative, Nat.succ _, _ => s
+      | false, SinkMode.cooperative, _, true =>
+          { s with attempts := s.attempts + 1, completed := replyDelivered }
+      | false, SinkMode.cooperative, _, false =>
+          { s with attempts := s.attempts + 1, sideEffects := s.sideEffects + 1, sinkReceipt := true, completed := replyDelivered }
+      | false, SinkMode.uncooperative, 0, _ =>
+          { s with attempts := 1, sideEffects := s.sideEffects + 1, sinkReceipt := true, completed := replyDelivered }
+  | DeliveryStep.reconcile =>
+      match s.sinkReceipt with
+      | true => { s with completed := true }
+      | false => s
+
+theorem delivery_step_preserves_invariant (s : DeliveryState) (step : DeliveryStep)
+    (hInv : DeliveryInvariant s) :
+    DeliveryInvariant (applyDeliveryStep s step) := by
+  cases step with
+  | reconcile =>
+      rcases s with ⟨mode, attempts, sideEffects, sinkReceipt, completed⟩
+      cases sinkReceipt with
+      | true => exact hInv
+      | false => exact hInv
+  | dispatch replyDelivered =>
+      rcases s with ⟨mode, attempts, sideEffects, sinkReceipt, completed⟩
+      cases completed with
+      | true => exact hInv
+      | false =>
+          cases mode with
+          | cooperative =>
+              cases sinkReceipt with
+              | true =>
+                  rcases hInv with ⟨_, hFalse⟩ | ⟨hOne, _, _⟩
+                  · cases hFalse
+                  · exact Or.inr ⟨hOne, rfl, Nat.succ_le_succ (Nat.zero_le attempts)⟩
+              | false =>
+                  rcases hInv with ⟨hZero, _⟩ | ⟨_, hTrue, _⟩
+                  · exact Or.inr ⟨congrArg Nat.succ hZero, rfl, Nat.succ_le_succ (Nat.zero_le attempts)⟩
+                  · cases hTrue
+          | uncooperative =>
+              cases attempts with
+              | zero =>
+                  rcases hInv with ⟨hZero, _⟩ | ⟨_, _, hGe⟩
+                  · exact Or.inr ⟨congrArg Nat.succ hZero, rfl, Nat.le_refl 1⟩
+                  · cases hGe
+              | succ a => exact hInv
+
+theorem delivery_trace_at_most_once (mode : SinkMode) :
+    ∀ (steps : List DeliveryStep),
+      (steps.foldl applyDeliveryStep
+        { mode := mode, attempts := 0, sideEffects := 0, sinkReceipt := false, completed := false }).sideEffects ≤ 1 := by
+  intro steps
+  suffices h : ∀ (s : DeliveryState), DeliveryInvariant s →
+      DeliveryInvariant (steps.foldl applyDeliveryStep s) by
+    have hFinal := h { mode := mode, attempts := 0, sideEffects := 0, sinkReceipt := false, completed := false } (Or.inl ⟨rfl, rfl⟩)
+    rcases hFinal with ⟨hZero, _⟩ | ⟨hOne, _, _⟩
+    · rw [hZero]; exact Nat.zero_le 1
+    · rw [hOne]; exact Nat.le_refl 1
+  induction steps with
+  | nil => intro s hs; exact hs
+  | cons step rest ih =>
+      intro s hs
+      exact ih (applyDeliveryStep s step) (delivery_step_preserves_invariant s step hs)
+
 end Chronolog.Core

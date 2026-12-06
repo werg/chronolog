@@ -5,7 +5,7 @@
 export const nativeWorkerSource = String.raw`
 (async () => {
 const { parentPort } = await import('node:worker_threads')
-const { mkdirSync } = await import('node:fs')
+const { chmodSync, mkdirSync } = await import('node:fs')
 const { dirname } = await import('node:path')
 const { DatabaseSync } = await import('node:sqlite')
 const stores = new Map()
@@ -26,6 +26,11 @@ function open(handle, { path, options }) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true })
     db = new DatabaseSync(path)
     db.exec('PRAGMA busy_timeout=0; PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS stored_bytes (key TEXT PRIMARY KEY, value BLOB NOT NULL); COMMIT')
+    if (path !== ':memory:' && process.platform !== 'win32') {
+      for (const file of [path, path + '-wal', path + '-shm']) {
+        try { chmodSync(file, 0o600) } catch {}
+      }
+    }
   } catch (cause) {
     try { db?.close() } catch {}
     if (/locked|busy/i.test(cause.message)) throw Object.assign(new Error('BYTES_STORE_IN_USE', { cause }), { code: 'BYTES_STORE_IN_USE' })

@@ -339,22 +339,27 @@ export interface InterpretationBinding {
   readonly module: string
   readonly export: string
   readonly config?: JsonValue
+  /** One budget for the complete derive invocation, qualified by the initial $reducers allowlist. */
+  readonly fuel?: FuelPolicy
 }
 
 export function normalizeInterpretationBinding(raw: unknown): InterpretationBinding {
   protocolInvariant(raw !== null && typeof raw === 'object' && !Array.isArray(raw), 'SCHEMA_INVALID', 'Invalid interpretation binding')
   const value = raw as Record<string, unknown>
-  protocolInvariant(Object.keys(value).every(key => ['module', 'export', 'config'].includes(key)) &&
+  protocolInvariant(Object.keys(value).every(key => ['module', 'export', 'config', 'fuel'].includes(key)) &&
     typeof value.module === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(value.module) &&
     typeof value.export === 'string' && /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/u.test(value.export),
   'SCHEMA_INVALID', 'Interpretation requires a pinned module and export')
   return { module: value.module, export: value.export,
-    ...(value.config === undefined ? {} : { config: normalizeJsonValue(value.config) }) }
+    ...(value.config === undefined ? {} : { config: normalizeJsonValue(value.config) }),
+    ...(value.fuel === undefined ? {} : { fuel: parseFuelPolicy(normalizeJsonValue(value.fuel), 'interpretation') }) }
 }
 
 export interface LogGenesis {
   readonly version: 1
   readonly privateLog: boolean
+  /** Immutable dependency contract. On-log programs cannot read external evidence or host views. */
+  readonly executionEnvironment?: 'on-log'
   readonly interpretation?: InterpretationBinding
   readonly initialTopics: Readonly<Record<string, JsonValue>>
   readonly limits: GenesisLimits
@@ -894,6 +899,10 @@ export function encodeLogGenesis(genesis: LogGenesis): Uint8Array {
     [3n, limitsCbor],
     [4n, genesis.salt],
   ])
+  if (genesis.executionEnvironment !== undefined) {
+    protocolInvariant(genesis.executionEnvironment === 'on-log', 'SCHEMA_INVALID', 'Invalid execution environment')
+    map.set(8n, genesis.executionEnvironment)
+  }
   if (genesis.interpretation !== undefined) {
     map.set(7n, jsonToCbor(normalizeInterpretationBinding(genesis.interpretation) as unknown as JsonValue))
   }
@@ -912,8 +921,8 @@ export function encodeLogGenesis(genesis: LogGenesis): Uint8Array {
 
 export function decodeLogGenesis(bytes: Uint8Array): LogGenesis {
   const raw = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
-  protocolInvariant(raw instanceof Map && raw.size >= 5 && raw.size <= 8 &&
-    [0n, 1n, 2n, 3n, 4n].every(key => raw.has(key)) && [...raw.keys()].every(key => typeof key === 'bigint' && key >= 0n && key <= 7n),
+  protocolInvariant(raw instanceof Map && raw.size >= 5 && raw.size <= 9 &&
+    [0n, 1n, 2n, 3n, 4n].every(key => raw.has(key)) && [...raw.keys()].every(key => typeof key === 'bigint' && key >= 0n && key <= 8n),
   'SCHEMA_INVALID', 'Invalid genesis map')
   const map = raw as ReadonlyMap<CborMapKey, CborValue>
   protocolInvariant(map.get(0n) === 1n, 'UNSUPPORTED_VERSION', 'Unsupported genesis version')
@@ -950,6 +959,7 @@ export function decodeLogGenesis(bytes: Uint8Array): LogGenesis {
     ...(map.has(5n) ? { branch: branchLineageFromCbor(map.get(5n)!, false) } : {}),
     ...(map.has(6n) ? { executionState: { public: map.get(6n) as string } } : {}),
     ...(map.has(7n) ? { interpretation: normalizeInterpretationBinding(cborToJson(map.get(7n)!)) } : {}),
+    ...(map.has(8n) ? { executionEnvironment: map.get(8n) as 'on-log' } : {}),
   }
   protocolInvariant(equalBytes(encodeLogGenesis(genesis), bytes), 'CBOR_NON_CANONICAL', 'Genesis bytes not canonical')
   return genesis
@@ -1396,7 +1406,7 @@ export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
   // The suffix versions Chronolog's host bridge and kernel semantics independently of QuickJS.
   js: 'quickjs-ng@0.32.0-chronolog.4',
   builtins: Object.freeze({
-    'chronolog:crypto': 'crypto@4',
+    'chronolog:crypto': 'crypto@5',
     'chronolog:cas': 'cas@1',
     'chronolog:sqlite': 'sqlite-cas@1#sha256-4efd11cfeee830f3775b7010d10022325644d6499daa663bcfa1c5505a12e3c1',
     'chronolog:wasm': 'wasm@1',

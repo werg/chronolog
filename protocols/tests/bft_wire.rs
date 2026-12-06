@@ -1,7 +1,11 @@
 //! Native process boundary tests. Authentication below is deliberately a fixture;
 //! @chronolog/verify exercises actual ML-DSA envelopes and production interpretation replay.
-use chronolog_consensus_cores::bft_wire::{Message, ProtocolValue, WireDurable};
+use chronolog_consensus_cores::{
+    bft_wire::{Message, ProtocolValue, WireDurable},
+    step::delta,
+};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -13,6 +17,7 @@ struct Native {
     input: ChildStdin,
     output: Receiver<Value>,
     next_id: u64,
+    effect: Cell<u64>,
     durable: Value,
     validations: Vec<Value>,
     authentications: Vec<Value>,
@@ -24,7 +29,8 @@ struct Native {
 }
 impl Native {
     fn new() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_chronolog-bft"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chronolog-consensus-step"))
+            .arg("tendermint-bft")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -51,6 +57,7 @@ impl Native {
             input,
             output,
             next_id: 0,
+            effect: Cell::new(0),
             durable: empty(),
             validations: vec![],
             authentications: vec![],
@@ -61,14 +68,22 @@ impl Native {
             checkpoint_calls: vec![],
         }
     }
-    fn send(&mut self, value: Value) {
+    fn send(&mut self, mut value: Value) {
+        if value.get("method").is_none() && value.get("effect").is_none() {
+            value["effect"] = json!(self.effect.get());
+        }
         writeln!(self.input, "{value}").unwrap();
         self.input.flush().unwrap();
     }
     fn read(&self) -> Value {
-        self.output
+        let value = self
+            .output
             .recv_timeout(Duration::from_secs(10))
-            .expect("native response")
+            .expect("native response");
+        if let Some(effect) = value["effect"].as_u64() {
+            self.effect.set(effect);
+        }
+        value
     }
     fn begin(&mut self, method: &str, params: Value) -> u64 {
         self.next_id += 1;
@@ -81,9 +96,13 @@ impl Native {
             let response = self.read();
             assert_eq!(response["id"], id);
             if let Some(persist) = response.get("persist") {
-                assert_eq!(persist["format"], "chronolog-bft-persistence/v1");
+                assert_eq!(persist["format"], "chronolog-consensus-persistence/v2");
                 assert_eq!(persist["expectedRevision"], self.durable["revision"]);
-                self.durable = persist["next"].clone();
+                self.durable = delta::apply(
+                    &self.durable,
+                    &serde_json::from_value(persist["delta"].clone()).unwrap(),
+                )
+                .unwrap();
                 self.send(
                     json!({"id":id,"persisted":{"revision":self.durable["revision"],"ok":true}}),
                 );
@@ -135,7 +154,7 @@ fn empty() -> Value {
     json!({"revision":0,"baseRevision":0,"effectOffset":0,"anchor":null,"events":[],"effects":[]})
 }
 fn value() -> Value {
-    json!({"id":"11".repeat(32),"proposal":"22".repeat(32),"revision":"33".repeat(32),"predecessor":null})
+    json!({"id":"11".repeat(32),"proposal":"22".repeat(32),"revision":"33".repeat(32),"predecessor":null,"purpose":{"kind":"application"}})
 }
 fn receive_params(body: Value) -> Value {
     json!({"authenticatedSender":body["sender"],"authentication":{"body":body,"sender":body["sender"]},"body":body})
@@ -170,7 +189,7 @@ fn exact_wire_rejects_ambiguous_values_and_unknown_fields() {
     let mut v = value();
     assert!(serde_json::from_value::<ProtocolValue>(v.clone()).is_ok());
     v.as_object_mut().unwrap().remove("predecessor");
-    assert!(serde_json::from_value::<ProtocolValue>(v).is_err());
+    assert!(serde_json::from_value::<ProtocolValue>(v).is_ok()); // payload fields belong to the on-log application contract
     let mut v = value();
     v["id"] = json!("AA".repeat(32));
     assert!(serde_json::from_value::<ProtocolValue>(v).is_err());
@@ -258,14 +277,14 @@ fn authentication_is_not_a_persisted_boolean_and_recovery_rechecks_original_enve
     recovered.validation = json!({"kind":"valid"});
     let ready = recovered.recover(1, durable.clone());
     assert_eq!(ready["kind"], "ready");
-    assert_eq!(ready["state"]["durable"], durable);
+    assert_eq!(recovered.durable, durable);
     assert!(
         recovered
             .validations
             .iter()
             .all(|v| v["height"] == 1 && v["value"] == value())
     );
-    assert_eq!(recovered.authentications.len(), 2);
+    assert_eq!(recovered.authentications.len(), 3);
 
     let mut forged = durable;
     forged["events"][2]["authentication"]["body"]["sender"] = json!(3);
@@ -285,14 +304,18 @@ fn publication_waits_for_exact_persistence_acknowledgement_and_lost_ack_recovers
         native.output.try_recv().is_err(),
         "dependent effects published before ACK"
     );
-    let durable = pending["persist"]["next"].clone();
+    let durable = delta::apply(
+        &native.durable,
+        &serde_json::from_value(pending["persist"]["delta"].clone()).unwrap(),
+    )
+    .unwrap();
     assert!(!durable["effects"].as_array().unwrap().is_empty());
     // Simulate durable success followed by process death before the acknowledgement.
     drop(native);
     let mut reopened = Native::new();
     let recovered = reopened.recover(1, durable.clone());
     assert_eq!(recovered["kind"], "ready");
-    assert_eq!(recovered["state"]["durable"], durable);
+    assert_eq!(reopened.durable, durable);
 
     let id = reopened.begin("propose", json!({"round":0,"value":value()}));
     let validate = reopened.read();
@@ -399,7 +422,11 @@ fn completed_height_anchor_is_independently_authenticated_after_lost_ack() {
     let id = nodes[0].begin("advance", json!({"id":value()["id"]}));
     let pending = nodes[0].read();
     assert_eq!(pending["id"], id);
-    let durable = pending["persist"]["next"].clone();
+    let durable = delta::apply(
+        &before,
+        &serde_json::from_value(pending["persist"]["delta"].clone()).unwrap(),
+    )
+    .unwrap();
     assert_eq!(durable["events"], json!([{"kind":"start"}]));
     assert_eq!(durable["baseRevision"], before["revision"]);
     assert_eq!(durable["effectOffset"], previous_sequence);
@@ -423,7 +450,7 @@ fn completed_height_anchor_is_independently_authenticated_after_lost_ack() {
     assert_eq!(ready["kind"], "ready");
     assert_eq!(ready["state"]["height"], 2);
     assert!(ready["state"]["decision"].is_null());
-    assert_eq!(ready["state"]["durable"], durable);
+    assert_eq!(reopened.durable, durable);
     assert_eq!(reopened.authentications.len(), 8); // complete original proof authenticated before each replay
     assert!(
         reopened
@@ -638,7 +665,7 @@ fn imported_checkpoint_suspends_without_losing_safety_and_replays_original_proof
     let ready = recovered.recover(4, pending.clone());
     assert_eq!(ready["kind"], "ready");
     assert_eq!(ready["state"]["height"], 2);
-    assert_eq!(ready["state"]["durable"], pending);
+    assert_eq!(recovered.durable, pending);
     assert_eq!(recovered.authentications.len(), 12);
     assert!(
         recovered
@@ -676,7 +703,11 @@ fn checkpoint_installation_lost_persistence_ack_exposes_no_next_height_effects()
             receiver.send(json!({"id":id,"validated":{"kind":"valid"}}));
         } else {
             assert_eq!(response["persist"]["expectedRevision"], old["revision"]);
-            break response["persist"]["next"].clone();
+            break delta::apply(
+                &old,
+                &serde_json::from_value(response["persist"]["delta"].clone()).unwrap(),
+            )
+            .unwrap();
         }
     };
     assert!(matches!(
@@ -688,7 +719,7 @@ fn checkpoint_installation_lost_persistence_ack_exposes_no_next_height_effects()
     let ready = reopened.recover(1, pending.clone());
     assert_eq!(ready["kind"], "ready");
     assert_eq!(ready["state"]["height"], 2);
-    assert_eq!(ready["state"]["durable"], pending);
+    assert_eq!(reopened.durable, pending);
     assert_eq!(
         reopened
             .checkpoint_calls

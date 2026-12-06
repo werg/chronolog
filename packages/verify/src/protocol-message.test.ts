@@ -1,31 +1,33 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { bytesToHex, protocolInterpretationValue, assertProtocolInterpretationValue, signProtocolMessage, verifyProtocolMessage, type ProtocolMessage } from '@chronolog/protocol'
+import { bytesToHex } from '@chronolog/protocol'
+import { consensusContractId, settlementStatementId, signSettlementStatement, type ConsensusContract, type SettlementStatement } from '@chronolog/authority/settlement'
+import { signConsensusTransport, verifyConsensusTransport, verifySettlementSignature, type ConsensusTransport } from '../../peer-session/src/consensus-config.js'
 import { ref, testSigningKeys } from '../../../test/interpretation-fixtures.js'
 
-describe('Layer 3 — authenticated protocol messages and exact consensus values', () => {
-  it('binds real ML-DSA traffic to configuration, epoch, sender, recipient, durable sequence and bytes', async () => {
-    const keys = await testSigningKeys(3), members = keys.map(key => bytesToHex(key.publicKey()))
-    const message: ProtocolMessage = { format: 'chronolog-protocol-message/v1', configuration: ref(1), epoch: ref(2), sender: members[0]!, recipient: members[1]!, sequence: 1, body: '010203' }
-    const signed = await signProtocolMessage(message, keys[0]!), context = { configuration: message.configuration, epoch: message.epoch, recipient: message.recipient, members }
-    expect(verifyProtocolMessage(signed, context)).toBe(true)
-    await fc.assert(fc.asyncProperty(fc.constantFrom('configuration', 'epoch', 'sender', 'recipient', 'sequence', 'body'), async field => {
-      const changes: Record<string, unknown> = { configuration: ref(4), epoch: ref(5), sender: members[2], recipient: members[2], sequence: 2, body: '010204' }
-      expect(verifyProtocolMessage({ ...signed, message: { ...message, [field]: changes[field] } }, context)).toBe(false)
-    }), { numRuns: 24 })
-    expect(verifyProtocolMessage(signed, { ...context, recipient: members[2]! })).toBe(false)
-    expect(verifyProtocolMessage(signed, { ...context, members: members.slice(1) })).toBe(false)
-    await expect(signProtocolMessage(message, keys[2]!)).rejects.toThrow('PROTOCOL_MESSAGE_SIGNER')
-    expect(verifyProtocolMessage({ ...signed, signature: signed.signature.slice(2) }, context)).toBe(false)
-  })
-  it('makes a predecessor part of the value identity and refuses extra fields or substituted commitments', () => {
-    fc.assert(fc.property(fc.integer({ min: 1, max: 100_000 }), number => {
-      const original = protocolInterpretationValue(ref(number), ref(number + 1), null)
-      const successor = protocolInterpretationValue(original.proposal, original.revision, ref(number + 2))
-      expect(successor.id).not.toBe(original.id)
-      expect(() => assertProtocolInterpretationValue(original)).not.toThrow()
-      expect(() => assertProtocolInterpretationValue({ ...successor, id: original.id })).toThrow('PROTOCOL_VALUE_INVALID')
-      expect(() => assertProtocolInterpretationValue({ ...original, verified: true } as typeof original)).toThrow('PROTOCOL_VALUE_INVALID')
-    }), { numRuns: 40 })
+describe('authenticated session consensus traffic', () => {
+  it('binds real ML-DSA traffic to the on-log contract, epoch, sender, recipient, durable slot and bytes', async () => {
+    const keys = await testSigningKeys(3), signers = keys.map(key => bytesToHex(key.publicKey())), members = [...signers].sort()
+    const contract: ConsensusContract = { format: 'chronolog-consensus-contract/v1', epoch: 0, scope: 'log',
+      verifier: { module: 'cas:sha256-' + ref(2), export: 'verify' },
+      config: { members, threshold: 2, driver: { profile: 'raft-cft', faults: 1, engine: ref(3) } } }
+    const message: ConsensusTransport = { format: 'chronolog-consensus-transport/v1', contract: consensusContractId(contract), epoch: 0,
+      sender: signers[0]!, recipient: signers[1]!, slot: 'native/1', kind: 'raft', body: '010203' }
+    const signed = await signConsensusTransport(message, keys[0]!)
+    expect(verifyConsensusTransport(signed, contract, signers[1]!)).toBe(true)
+    await fc.assert(fc.asyncProperty(fc.constantFrom('contract', 'epoch', 'sender', 'recipient', 'slot', 'kind', 'body'), async field => {
+      const changes = { contract: ref(4), epoch: 1, sender: signers[2], recipient: signers[2], slot: 'native/2', kind: 'bft', body: '010204' }
+      expect(verifyConsensusTransport({ ...signed, message: { ...message, [field]: changes[field] } }, contract, signers[1]!)).toBe(false)
+    }), { numRuns: 28 })
+    expect(verifyConsensusTransport(signed, contract, signers[2]!)).toBe(false)
+    await expect(signConsensusTransport(message, keys[2]!)).rejects.toThrow('CONSENSUS_TRANSPORT_SIGNER')
+    expect(verifyConsensusTransport({ ...signed, signature: signed.signature.slice(2) }, contract, signers[1]!)).toBe(false)
+    const statement: SettlementStatement = { format: 'chronolog-input-settlement/v1', logId: ref(5), contract: message.contract, epoch: 0, height: 1,
+      predecessor: null, throughMs: 1, delta: 'cas:sha256-' + ref(6), next: null, context: {} }
+    const signature = await signSettlementStatement(statement, keys[0]!)
+    expect(verifySettlementSignature(statement, signature, contract)).toBe(true)
+    expect(verifySettlementSignature(statement, signature, contract, 'readiness')).toBe(false)
+    expect(verifySettlementSignature({ ...statement, predecessor: ref(7) }, signature, contract)).toBe(false)
+    expect(settlementStatementId({ ...statement, predecessor: ref(7) })).not.toBe(settlementStatementId(statement))
   })
 })

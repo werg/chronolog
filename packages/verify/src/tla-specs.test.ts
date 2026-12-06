@@ -29,6 +29,9 @@ const SPECS = [
   'BranchingAndInclusion',
   'BuildersAndSpecSeals',
   'UpgradeGovernance',
+  'PrivateProjectionCoverage',
+  'SettlementAndFreshReads',
+  'EffectReleaseAndDelivery',
 ] as const
 
 describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {
@@ -152,6 +155,30 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
     const res=await runTlaCheck({source:weakened,config,maxStates:10000,maxDepth:32})
     expect(res.verdict).toBe('refuted')
     expect(res.violationName).toBe('NoStaleContextPermission')
+  })
+
+  it.each([
+    ['completing fresh read before certificate installation', '/\\ installed >= readBarrier', '/\\ TRUE', 'FreshReadLinearizability'],
+    ['completing fresh read with unresolved private envelope', '/\\ installed >= readBarrier\n  /\\ opaqueReady = TRUE', '/\\ installed >= readBarrier', 'PrivateCompleteness'],
+  ])('refutes settlement fresh-read mutation: %s', async (_name, guarded, weakened, invariant) => {
+    const source = await readFile(resolve(root, 'specs/tla/SettlementAndFreshReads.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/SettlementAndFreshReads.cfg'), 'utf8')
+    expect(source).toContain(guarded)
+    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
+    expect(res.verdict).toBe('refuted')
+    expect(res.violationName).toBe(invariant)
+  })
+
+  it.each([
+    ['retrying uncooperative sink after unknown outcome', '/\\ ~(mode = "uncooperative" /\\ attempts > 0)', '/\\ TRUE', 'UncooperativeSingleAttempt'],
+    ['releasing effect without prefix stability', '/\\ prefixStable = TRUE', '/\\ TRUE', 'ReleaseRequiresPrefixStability'],
+  ])('refutes effect release/delivery mutation: %s', async (_name, guarded, weakened, invariant) => {
+    const source = await readFile(resolve(root, 'specs/tla/EffectReleaseAndDelivery.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/EffectReleaseAndDelivery.cfg'), 'utf8')
+    expect(source).toContain(guarded)
+    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
+    expect(res.verdict).toBe('refuted')
+    expect(res.violationName).toBe(invariant)
   })
 
   it('marks unchecked obligations as inconclusive (never proved) and records livenessCheck in scope', async () => {

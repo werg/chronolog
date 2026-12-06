@@ -1,3 +1,8 @@
+import { utf8 } from '@chronolog/canonical'
+import type { ConsensusContract, SettlementInput, SettlementStatement } from '@chronolog/authority/settlement'
+import type { ConsensusSeed } from './genesis.js'
+import type { SessionConsensusState, PrepareSettlementResult, ValidateSettlementResult } from './session-settlement.js'
+import type { ContentAddressedStore } from '@chronolog/records'
 /**
  * Admission surface of an `ApplicationSession`: the evaluated `$admission` roster (who reads,
  * writes, administers), the history-admission decision and locally pinned frontier, the
@@ -328,6 +333,9 @@ export async function submitSeals(deps: {
 }
 
 export interface SessionAdmissionOptions {
+  readonly cas?: ContentAddressedStore
+  readonly settlementInputs?: (scope: 'public' | 'log') => readonly SettlementInput[]
+  readonly hasSettlementInput?: (input: SettlementInput) => boolean
   readonly logId: string
   /** The current admission roster (members, permissions, policy). */
   readonly roster: () => AdmissionRoster
@@ -336,6 +344,8 @@ export interface SessionAdmissionOptions {
   /** Store key prefix of the log (`v2/<logId>`). */
   readonly prefix: string
   readonly kernel: () => TopicKernel
+  readonly controlKernel?: () => TopicKernel
+  readonly onExactEnvelopeAuth?: () => Promise<void>
   readonly replayCheckpoint: ReplayCheckpointCompiler
   /** Exact history retained by an adopted checkpoint, including after fact compaction. */
   readonly replayBase: () => ReplayCheckpointBase | null
@@ -359,8 +369,118 @@ export class SessionAdmission {
   readonly #o: SessionAdmissionOptions
   #decision: AdmissionDecision = EMPTY_DECISION
   #pinnedFrontier: PinnedFrontier | null = null
+  #settlementPin: { readonly id: string; readonly height: number } | null = null
+  #settlementPinBytes: Uint8Array | null = null
+
 
   constructor(options: SessionAdmissionOptions) { this.#o = options }
+
+  hasConsensus(): boolean {
+    return this.#initialConsensus() !== null
+  }
+
+  #frozenInitialRaw: unknown = undefined
+  #frozenInitialConsensus: ConsensusContract | null = null
+  #initialConsensus(): ConsensusContract | null {
+    const genesisRaw = (this.#o.kernel().genesis.initialTopics.$admission as { readonly consensus?: ConsensusContract } | null)?.consensus
+    const liveAdmission = genesisRaw === undefined ? (this.#o.controlKernel?.() ?? this.#o.kernel()).topic('$admission') : null
+    const raw = genesisRaw ?? (liveAdmission !== null && typeof liveAdmission === 'object' && !Array.isArray(liveAdmission)
+      ? (liveAdmission as { readonly consensus?: ConsensusContract }).consensus : undefined)
+    if (raw === undefined || raw === null) return null
+    if (raw === this.#frozenInitialRaw && this.#frozenInitialConsensus !== null) return this.#frozenInitialConsensus
+    const deepFreeze = <T>(v: T): T => {
+      if (v !== null && typeof v === 'object') { for (const c of Object.values(v)) deepFreeze(c); Object.freeze(v) }
+      return v
+    }
+    this.#frozenInitialRaw = raw
+    this.#frozenInitialConsensus = deepFreeze(structuredClone(raw))
+    return this.#frozenInitialConsensus
+  }
+  consensus(): SessionConsensusState | null {
+    const initial = this.#initialConsensus()
+    if (initial === null) return null
+    const settlement = this.#decision.settlement
+    return { contract: settlement?.frontier.activeContract ?? initial, frontier: settlement?.frontier ?? null,
+      ready: this.#decision.equivocations.length === 0 && (this.#settlementPin === null || settlement?.extends(this.#settlementPin.id) === true) }
+  }
+
+  /**
+   * Monotonically activate an epoch-0 on-log consensus contract after genesis via `$admission`.
+   * Write-once: once active, only certified `statement.next` transitions can roll over epochs.
+   */
+  async activateConsensus(consensus: ConsensusSeed, options: OpOptions = {}): Promise<ApplicationOperation> {
+    const { normalizeConsensusContract } = await import('@chronolog/authority/settlement')
+    let contract: ConsensusContract
+    if ('format' in consensus) {
+      contract = normalizeConsensusContract(consensus)
+    } else {
+      const members: readonly string[] = Array.isArray(consensus.members) ? consensus.members.slice() : []
+      if (members.length < 1 || members.length > 256 ||
+          new Set(members).size !== members.length ||
+          !Number.isSafeInteger(consensus.threshold) || consensus.threshold < 1 || consensus.threshold > members.length ||
+          (consensus.transactionDomain !== undefined && (!/^[0-9a-f]{64}$/u.test(consensus.transactionDomain) || consensus.driver !== undefined))) {
+        throw new Error('CONSENSUS_QUORUM_CONFIG_INVALID')
+      }
+      const { QUORUM_SETTLEMENT_SOURCE } = await import('./settlement-program.js')
+      const cas = this.#o.cas ?? this.#o.kernel().cas
+      const hash = await cas.put(utf8(QUORUM_SETTLEMENT_SOURCE), [], 'public')
+      contract = normalizeConsensusContract({
+        format: 'chronolog-consensus-contract/v1',
+        epoch: 0,
+        scope: consensus.scope ?? 'log',
+        verifier: { module: `cas:sha256-${hash}`, export: 'default' },
+        config: {
+          members,
+          threshold: consensus.threshold,
+          ...(consensus.driver === undefined ? {} : { driver: consensus.driver }),
+          ...(consensus.transactionDomain === undefined ? {} : { transactionDomain: consensus.transactionDomain }),
+        },
+      })
+    }
+    if (contract.epoch !== 0) throw new Error('CONSENSUS_INITIAL_EPOCH_INVALID')
+    if (this.#o.kernel().genesis.privateLog && contract.scope === 'log') {
+      await this.#o.onExactEnvelopeAuth?.()
+    }
+    return this.#o.submit({
+      updates: [{ topic: '$admission', input: { action: 'activateConsensus', consensus: contract as unknown as JsonValue } }],
+      ...(options.operationId === undefined ? {} : { operationId: options.operationId }),
+      ...(options.authorTimestampMs === undefined ? {} : { authorTimestampMs: options.authorTimestampMs }),
+    })
+  }
+
+  /** A monotonic local receipt of the SAME on-log admission decision, not a second authority. */
+  async commitDecision(next: AdmissionDecision): Promise<void> {
+    const settlement = next.settlement
+    if (settlement === undefined) { this.#decision = next; return }
+    if (this.#settlementPin !== null && !settlement.extends(this.#settlementPin.id)) {
+      if (next.equivocations.length > 0) { this.#decision = { ...this.#decision, equivocations: next.equivocations }; return }
+      throw new Error('SETTLEMENT_PIN_CONFLICT')
+    }
+    const pin = { id: settlement.frontier.id, height: settlement.frontier.statement.height }
+    if (this.#settlementPin?.id !== pin.id) {
+      const store = this.#o.store, key = this.#o.prefix + '/consensus-frontier', bytes = encodeRecord(pin)
+      if (store.conditionalBatch === undefined) throw new Error('SETTLEMENT_ATOMIC_STORAGE_REQUIRED')
+      if (!await store.conditionalBatch({ key, expected: this.#settlementPinBytes }, [{ key, value: bytes }], { durability: 'strict' })) {
+        const current = await store.get(key)
+        const held = current === null ? null : decodeRecord<{ readonly id: string; readonly height: number }>(current)
+        if (held?.id !== pin.id) throw new Error('SETTLEMENT_FRONTIER_STALE')
+      }
+      this.#settlementPin = pin; this.#settlementPinBytes = bytes
+    }
+    this.#decision = next
+  }
+
+  #settlementOwner() {
+    if (this.#o.cas === undefined || this.#o.settlementInputs === undefined || this.#o.hasSettlementInput === undefined) throw new Error('SETTLEMENT_OWNER_UNAVAILABLE')
+    return { logId: this.#o.logId, cas: this.#o.cas, current: () => this.consensus(),
+      inputs: () => this.#o.settlementInputs!(this.consensus()?.contract.scope ?? 'public'),
+      contains: (input: SettlementInput) => this.#decision.settlement?.contains(input) ?? false,
+      held: this.#o.hasSettlementInput,
+      accepted: (id: string) => this.#decision.settlement?.extends(id) ?? false,
+      readiness: (contract: ConsensusContract, statement: SettlementStatement, proof: JsonValue, delta: readonly SettlementInput[]) =>
+        this.#o.kernel().verifySettlementReadiness(contract, statement, proof, this.#decision.settlement?.frontier ?? null, delta),
+    }
+  }
 
   get decision(): AdmissionDecision { return this.#decision }
   set decision(next: AdmissionDecision) { this.#decision = next }
@@ -373,6 +493,11 @@ export class SessionAdmission {
    */
   /** Load a persisted `pinned-frontier` entry; true when it was one. */
   hydrate(rest: string, value: Uint8Array): boolean {
+    if (rest === 'consensus-frontier') {
+      const pin = decodeRecord<{ readonly id: string; readonly height: number }>(value)
+      if (!/^[0-9a-f]{64}$/u.test(pin.id) || !Number.isSafeInteger(pin.height) || pin.height < 1) throw new Error('SETTLEMENT_PIN_INVALID')
+      this.#settlementPin = pin; this.#settlementPinBytes = value.slice(); return true
+    }
     if (rest !== 'pinned-frontier') return false
     try {
       const pf = decodeRecord<PinnedFrontier>(value)
@@ -387,7 +512,7 @@ export class SessionAdmission {
 
   /** True when a non-open history policy (or a pinned frontier) is active: a final view exists. */
   hasActivePolicy(): boolean {
-    if (this.#pinnedFrontier !== null) return true
+    if (this.#pinnedFrontier !== null || this.hasConsensus()) return true
     return this.schedule().some(entry => {
       const p = entry.policy as { readonly kind?: unknown } | null
       return p !== null && typeof p === 'object' && p.kind !== 'open'
@@ -453,6 +578,17 @@ export class SessionAdmission {
   }
 
   readonly api = {
+    consensus: (): SessionConsensusState | null => this.consensus(),
+    activateConsensus: (consensus: ConsensusSeed, options: OpOptions = {}): Promise<ApplicationOperation> => this.activateConsensus(consensus, options),
+    prepareSettlement: (options: { readonly throughMs: number | bigint; readonly next?: ConsensusContract; readonly context?: JsonValue }): Promise<PrepareSettlementResult> => this.#o.serial(async () => {
+      const { prepareSessionSettlement } = await import('./session-settlement.js')
+      return prepareSessionSettlement(this.#settlementOwner(), options)
+    }),
+    validateSettlement: async (statement: SettlementStatement, readiness?: JsonValue): Promise<ValidateSettlementResult> => {
+      const { validateSessionSettlement } = await import('./session-settlement.js')
+      return validateSessionSettlement(this.#settlementOwner(), statement, readiness)
+    },
+
     /** The admission roster: members with their permissions, readers/writers, blocked authors, `$admission` policy. */
     roster: (): AdmissionRoster => this.#o.roster(),
 

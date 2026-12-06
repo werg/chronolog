@@ -13,7 +13,7 @@ const root = resolve(import.meta.dirname, '..');
 const args = process.argv.slice(2);
 const outputFlag = args.indexOf('--output');
 const output = resolve(outputFlag >= 0 ? args[outputFlag + 1] : args.find(value => !value.startsWith('--')) ?? join(root, 'artifacts/authority'));
-const names = ['index', 'codec', 'definition', 'admission', 'interpretation'];
+const names = ['index', 'codec', 'definition', 'admission', 'interpretation', 'effects', 'settlement'];
 const authorityRoot = join(root, 'packages/authority');
 const workspace = JSON.parse(await readFile(join(authorityRoot, 'package.json'), 'utf8'));
 const entries = Object.fromEntries(names.map(name => {
@@ -26,7 +26,7 @@ await mkdir(output, { recursive: true });
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
 const source = git('rev-parse', 'HEAD'), sourceTree = git('rev-parse', 'HEAD^{tree}');
 const result = await build({
-  entryPoints: entries, outdir: output, outExtension: { '.js': '.mjs' }, bundle: true,
+  entryPoints: entries, outdir: output, outExtension: { '.js': '.mjs' }, bundle: true, splitting: true, chunkNames: 'chunks/[name]-[hash]',
   platform: 'browser', format: 'esm', target: 'es2022', metafile: true, logLevel: 'warning', absWorkingDir: root,
 });
 for (const module of Object.values(result.metafile.outputs)) {
@@ -65,7 +65,9 @@ const exports = Object.fromEntries(names.map(name => [name === 'index' ? '.' : `
 await writeFile(join(output, 'README.md'), await readFile(join(authorityRoot, 'README.md')));
 await writeFile(join(output, 'THIRD_PARTY_NOTICES.txt'), await bundledNpmNotices(root, Object.keys(result.metafile.inputs)));
 await writeFile(join(output, 'LICENSE'), await readFile(join(root, 'LICENSE')));
-const files = [...names.flatMap(name => [`${name}.mjs`, `${name}.d.ts`]), 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt'];
+// Shared chunks preserve a single verifier capability registry across public subpaths.
+const modules = Object.keys(result.metafile.outputs).map(path => relative(output, resolve(root, path)).replaceAll('\\', '/')).sort();
+const files = [...modules, ...names.map(name => `${name}.d.ts`), 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt'];
 await writeFile(join(output, 'package.json'), JSON.stringify({
   name: '@chronolog/authority', version, license: 'MIT', type: 'module',
   description: 'Portable Chronolog signed records, application descriptions, and admission-evidence verification',

@@ -17,3 +17,14 @@ malachite-driver = { package = "informalsystems-malachitebft-core-driver", versi
 
 [dev-dependencies]
 stateright = "=0.31.0"
+
+[workspace]
+members = ["abi"]
+resolver = "3"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -187,7 +187,7 @@ describe('QuickJsSandbox ctx', () => {
     expect(await sandbox.invoke(input({ exportName: 'badMap' }))).toMatchObject({ ok: false, code: 'vm:invalid_output', detail: expect.stringContaining('$.state.items') })
   })
 
-  it('exposes deterministic hmacSha256 and verifyP256 on chronolog:crypto (crypto@4)', async () => {
+  it('exposes deterministic hmacSha256 and verifyP256 on chronolog:crypto (crypto@5)', async () => {
     const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
     const pubHex = bytesToHex(new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey)))
     const msg = 'passkey-assertion-v1'

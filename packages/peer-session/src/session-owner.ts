@@ -173,6 +173,7 @@ export function createApplicationOwner(session: ApplicationSession, options: App
         if (isForwardedOwnerMethod(method)) {
           const spec: OwnerMethodSpec = OWNER_FORWARDED_METHODS[method]
           allow(spec.capability); if (spec.raw === true) raw()
+          if (method === 'createWitness') { allow('queries'); rawQuery() }
           if (method === 'topic' || method === 'queryAsOf' || method === 'simulate') rawQuery()
           check(args.length <= OWNER_FORWARDED_MAX_ARGS, 'ENDPOINT_REQUEST_INVALID')
           active(request)
@@ -214,6 +215,39 @@ export function createApplicationOwner(session: ApplicationSession, options: App
           if (method === 'sqlBranch.commit') return br.commitBranch()
           if (method === 'sqlBranch.diff') return br.diff()
           return br.toProposal(args[1] as Parameters<SqlBranch['toProposal']>[0])
+        }
+        if (method === 'settledReadView') {
+          check(has('queries') || has('events'), 'ENDPOINT_CAPABILITY_FORBIDDEN')
+          check(views.size + viewReservations < (effective.maxViews ?? 8), 'ENDPOINT_VIEW_LIMIT')
+          viewReservations++
+          let capturedView: ApplicationReadView | undefined, deferred = false
+          const opening = session.settledReadView()
+          try {
+            const settled = await awaitOwnedTask(request.signal, () => opening)
+            active(request)
+            if (settled.kind !== 'settled') return settled
+            capturedView = settled.capture.view
+            const id = crypto.randomUUID()
+            views.set(id, capturedView)
+            const result = {
+              kind: 'settled' as const,
+              id,
+              revision: capturedView.revision,
+              settlement: settled.capture.settlement,
+              stability: settled.capture.stability,
+            }
+            capturedView = undefined
+            return result
+          } catch (error) {
+            if (request.signal.aborted && capturedView === undefined) {
+              deferred = true
+              void opening.then(late => { if (late.kind === 'settled') late.capture.release() }).catch(() => undefined).finally(() => { viewReservations-- })
+            }
+            throw error
+          } finally {
+            if (!deferred) viewReservations--
+            capturedView?.release()
+          }
         }
         if (method === 'readView') {
           check(has('queries') || has('events'), 'ENDPOINT_CAPABILITY_FORBIDDEN')

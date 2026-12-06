@@ -238,6 +238,8 @@ export interface StoredEncryptedEnvelope {
   /** Bytes and decoded envelope; null while a warm open has not read the envelope from the store yet. */
   body: { readonly raw: Uint8Array; readonly envelope: EncryptedOperationEnvelope } | null
   decrypted?: { readonly opId: string; readonly signed: SignedOperation; readonly core: OperationCore }
+  /** Process-local result of authenticated plaintext validation; never restored from a peer flag. */
+  authenticatedInvalid?: true
   /** Re-read from this device's own store (written by this replica), not received from a peer. */
   readonly fromStore?: true
 }

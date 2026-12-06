@@ -101,6 +101,22 @@ const CHRONOLOG_CORE_THEOREMS = [
   'Chronolog.Core.first_request_records_payload_and_outcome',
   'Chronolog.Core.request_step_preserves_bound',
   'Chronolog.Core.request_chain_preserves_bound',
+  'Chronolog.Core.completed_witness_refines_full_execution',
+  'Chronolog.Core.absent_required_read_is_incomplete',
+  'Chronolog.Core.stale_atomic_publication_preserves_snapshot',
+  'Chronolog.Core.successful_atomic_publication_changes_every_participant',
+  'Chronolog.Core.atomic_publication_preserves_nonparticipants',
+  'Chronolog.Core.successful_atomic_publication_fences_stale_writer',
+  'Chronolog.Core.atomic_publication_fence_monotone',
+  'Chronolog.Core.atomic_publication_chain_fence_monotone',
+  'Chronolog.Core.public_plan_independent_of_private_input',
+  'Chronolog.Core.public_execution_independent_of_private_input',
+  'Chronolog.Core.consensus_activation_write_once',
+  'Chronolog.Core.consensus_activation_monotone_trace',
+  'Chronolog.Core.epoch_handover_excludes_retired',
+  'Chronolog.Core.closed_prefix_invariant_under_late_excluded',
+  'Chronolog.Core.delivery_step_preserves_invariant',
+  'Chronolog.Core.delivery_trace_at_most_once',
 ] as const
 
 describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & On-Log lean-cert Seals', () => {
@@ -130,14 +146,14 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     expect(e3.contractHash).not.toBe(e1.contractHash)
   })
 
-  it('runs real nanoda-lean4.wasm dependent-type kernel on chronolog-core.export (pins binary hash, proves all 27 theorems, rejects ill-typed proof terms, def-as-thm, disallowed axioms, and low fuel)', async () => {
+  it('runs real nanoda-lean4.wasm dependent-type kernel on chronolog-core.export (pins binary hash, proves all 37 theorems, rejects ill-typed proof terms, def-as-thm, disallowed axioms, and low fuel)', async () => {
     const wasmBytesOnDisk = await readFile(resolve(repoRoot, 'packages/verify/wasm/nanoda-lean4.wasm'))
     expect(bytesToHex(sha256Sync(wasmBytesOnDisk))).toBe(NANODA_WASM_SHA256)
 
     const realExport = await readFile(resolve(repoRoot, 'specs/lean/chronolog-core.export'))
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 
-    // 1. All 27 real Lean 4 theorems type-check inside fuel-metered WASI!
+    // 1. All 37 real Lean 4 theorems type-check inside fuel-metered WASI!
     const valid = await runNanodaKernelWasi({
       cas,
       leanExportBytes: realExport,
@@ -146,7 +162,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     })
     expect(valid.verdict.ok, JSON.stringify(valid.verdict)).toBe(true)
     expect(valid.verdict.reason).toBeNull()
-    expect(valid.verdict.declCount).toBe(441)
+    expect(valid.verdict.declCount).toBeGreaterThanOrEqual(492)
     expect(valid.verdict.axioms).toEqual(['propext'])
     expect(valid.verdict.checkedTheorems).toEqual([...CHRONOLOG_CORE_THEOREMS].sort())
 

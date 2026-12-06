@@ -1,35 +1,27 @@
-import { createHash } from 'node:crypto'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
-import { interpretationCommitment, type DecisionConfiguration, type SigningPrivateKey } from '@chronolog/protocol'
-import type { BytesStore } from '@chronolog/records'
-import type { InterpretationKernelOptions, InterpretationStorageBudget } from './interpretation-host.js'
+import { arch, platform } from 'node:process'
+import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { immutableProtocolEngineManifest, protocolEngineId, qualifyProtocolEngineArtifact, singleProtocolEngineManifest,
+  type ProtocolEngineFactory, type ProtocolEngineManifest, type ProtocolEngineProfile } from './protocol-engine.js'
+import { NativeProtocolProcess } from './native-protocol-process.js'
 
-export interface OpenNativeProtocolOptions {
-  readonly binary: string
-  readonly configuration: DecisionConfiguration
-  readonly signingKey: SigningPrivateKey
-  readonly trustAnchor: string
-  readonly inheritedAssumptions?: readonly string[]
-  /** Physical deployment uses NativeBytesStore; memory storage makes no crash-durability claim. */
-  readonly store: BytesStore
-  readonly kernel: InterpretationKernelOptions
-  readonly owner: string
-  /** Explicit ownership compare-and-swap, including recovery; never silently steal an identity. */
-  readonly expectedFence: number
-  /** New identity only. Missing safety storage during recovery is fatal. */
-  readonly create?: true
-  readonly budget?: InterpretationStorageBudget
-  readonly processTimeoutMs?: number
-}
-/** Local deployment pins the exact native executable, not a mutable PATH lookup. */
-export async function nativeProtocolArtifact(binary: string, profile: 'raft' | 'bft', core: string): Promise<{ readonly path: string; readonly binaryHash: string; readonly id: string }> {
-  if (!isAbsolute(binary)) throw new Error('NATIVE_PROTOCOL_ABSOLUTE_BINARY_REQUIRED')
-  const path = await realpath(binary), metadata = await stat(path)
-  if (!metadata.isFile() || metadata.size < 1 || metadata.size > 128 * 1024 * 1024) throw new Error('NATIVE_PROTOCOL_BINARY_INVALID')
-  const binaryHash = createHash('sha256').update(await readFile(path)).digest('hex')
-  return { path, binaryHash, id: interpretationCommitment('native-' + profile + '-protocol', {
-    format: 'chronolog-native-' + profile + '/v1', core, binary: binaryHash,
-    wire: 'chronolog-protocol-message/v1', proposal: 'chronolog-protocol-value/v1',
-  }) }
+/** Explicit native capability. Passive browser/session imports never load this module. */
+export async function createNativeProtocolEngine(options: {
+  readonly path: string
+  readonly profile: ProtocolEngineProfile
+  readonly manifest?: ProtocolEngineManifest
+  readonly timeoutMs?: number
+}): Promise<ProtocolEngineFactory> {
+  if (!isAbsolute(options.path)) throw new Error('PROTOCOL_ENGINE_ABSOLUTE_BINARY_REQUIRED')
+  const path = await realpath(options.path), metadata = await stat(path), target = 'native-' + platform + '-' + arch
+  if (!metadata.isFile() || metadata.size < 1 || metadata.size > 128 * 1024 * 1024) throw new Error('PROTOCOL_ENGINE_BINARY_INVALID')
+  const bytes = await readFile(path)
+  const manifest = immutableProtocolEngineManifest(options.manifest ?? singleProtocolEngineManifest(options.profile, target, bytesToHex(sha256Sync(bytes))))
+  if (manifest.profile !== options.profile) throw new Error('PROTOCOL_ENGINE_PROFILE')
+  const artifact = qualifyProtocolEngineArtifact(manifest, target, bytes), id = protocolEngineId(manifest)
+  return Object.freeze({ manifest, artifact, id, async open() {
+    qualifyProtocolEngineArtifact(manifest, target, await readFile(path))
+    return new NativeProtocolProcess(path, manifest.profile, options.timeoutMs)
+  } } satisfies ProtocolEngineFactory)
 }

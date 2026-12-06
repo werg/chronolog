@@ -4,7 +4,7 @@ import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, utf8 } from '@c
 import {
   canonicalInterpretationBytes, cborToJson, decodeSignedOperation, DEFAULT_RUNTIME_MANIFEST,
   effectiveGenesisHash, encodeLogGenesis, encodeSignedOperation, generateSigningKeyPair, genesisLogId, signBranchOrigin, signOperationCore,
-  protocolInterpretationValue, topicRevisionId, verifyDecisionCertificate, verifySignedOperation, type JsonValue, type LogGenesis, type OperationCore,
+  isVerifiedRevision, verifySignedOperation, type JsonValue, type LogGenesis, type OperationCore,
   type SignedOperation, type TopicRevision,
 } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
@@ -14,9 +14,6 @@ import { PreparedInterpretation, prepareInterpretationProposal, preparePublished
 import { decodeMaterializedCache, encodeMaterializedCache } from '../../materializer/src/materialized-cache.js'
 import { branchStateHash } from '../../materializer/src/branch-bootstrap.js'
 import { putReplayHistory } from '../../materializer/src/history.js'
-import { RevisionFrontierStore } from '../../materializer/src/revision-adoption.js'
-import { ProtocolInterpretationHost } from '../../materializer/src/protocol-interpretation-host.js'
-import { certificate, configuration, testSigningKeys } from '../../../test/interpretation-fixtures.js'
 import { createLogGenesis } from '../../peer-session/src/genesis.js'
 import { createAuthorityObservation } from '../../materializer/src/observation-authority-verifier.js'
 import { putObservationCertificate } from '../../materializer/src/observations.js'
@@ -56,21 +53,25 @@ async function fixture(options: { interpreter?: string; store?: MemoryBytesStore
       ...(options.privateGroup === undefined ? {} : { encryptionContext: { group: options.privateGroup, epoch: 0 } }), updates: [{ topic: 'values', input: { value: index, extra } }] }
     return signOperationCore(core, signer.privateKey)
   }
-  const frontier = new RevisionFrontierStore(store, { logId, topic: 'application' })
-  return { store, cas, publicCas, app, program, genesis, logId, kernel, operation, frontier }
+  return { store, cas, publicCas, app, program, genesis, logId, kernel, operation }
 }
 function prepared(result: PrepareInterpretationResult): PreparedInterpretation {
   expect(result.kind, JSON.stringify(result)).toBe('prepared')
   if (result.kind !== 'prepared') throw new Error(JSON.stringify(result))
   return result.candidate
 }
+async function retain(candidate: PreparedInterpretation, cas: ContentAddressedStore) {
+  const publication = await candidate.publishProposal(cas)
+  expect(publication.kind, JSON.stringify(publication)).toBe('published')
+  if (publication.kind !== 'published') throw new Error(JSON.stringify(publication))
+  const envelope = decode<{ continuation: string }>((await cas.get(publication.root))!.bytes)
+  return { continuation: envelope.continuation, revision: candidate.revision }
+}
 async function install(f: Awaited<ReturnType<typeof fixture>>, facts: readonly SignedOperation[]) {
   const candidate = prepared(await PreparedInterpretation.prepare({ kernel: f.kernel, facts }))
-  const adoption = await candidate.adopt({ frontier: f.frontier, expectedFrontier: null })
-  expect(adoption.kind, JSON.stringify(adoption)).toBe('advanced')
-  const head = (await f.frontier.read())!
+  const head = await retain(candidate, f.cas)
   expect(head.continuation).toMatch(/^[a-f0-9]{64}$/u)
-  return { candidate, head, root: head.continuation! }
+  return { candidate, root: head.continuation }
 }
 interface Manifest {
   format: string
@@ -95,32 +96,8 @@ async function changedManifest(cas: ContentAddressedStore, rootHash: string,
   return cas.put(canonicalInterpretationBytes({ ...root, manifest: blob.hash, dependencies }), [blob.hash, dependencies], 'private')
 }
 
-class LostAcknowledgmentStore extends MemoryBytesStore {
-  armed = false
-  override async conditionalBatch(...args: Parameters<MemoryBytesStore['conditionalBatch']>): Promise<boolean> {
-    const result = await super.conditionalBatch(...args)
-    if (result && this.armed && args[0].key.startsWith('chronolog-revisions:') && args[0].key.endsWith(':head')) {
-      this.armed = false
-      throw new Error('test:lost-acknowledgment')
-    }
-    return result
-  }
-}
-class RacingStore extends MemoryBytesStore {
-  #arrived = 0
-  #release!: () => void
-  readonly #barrier = new Promise<void>(resolve => { this.#release = resolve })
-  override async conditionalBatch(...args: Parameters<MemoryBytesStore['conditionalBatch']>): Promise<boolean> {
-    if (args[0].key.startsWith('chronolog-revisions:') && args[0].key.endsWith(':head') && args[0].expected === null) {
-      if (++this.#arrived === 2) this.#release()
-      await this.#barrier
-    }
-    return super.conditionalBatch(...args)
-  }
-}
-
 describe('authenticated interpretation preparation and continuation', () => {
-  it('prepares in isolation, refuses serialized evidence, adopts durably, and replays after GC', async () => {
+  it('prepares in isolation, refuses serialized evidence, retains originals, and replays after GC', async () => {
     const f = await fixture(), facts = await Promise.all([f.operation(2), f.operation(1)])
     const before = await f.store.entries()
     const candidate = prepared(await PreparedInterpretation.prepare({ kernel: f.kernel, facts }))
@@ -130,19 +107,17 @@ describe('authenticated interpretation preparation and continuation', () => {
       const verified = await candidate.verify()
       expect(verified.kind).toBe('verified')
       if (verified.kind !== 'verified') return
-      expect((await candidate.adopt({ frontier: f.frontier, expectedFrontier: null, accepted: structuredClone(verified.accepted) })).kind).toBe('invalid')
-      expect(await f.frontier.read()).toBeNull()
+      expect(isVerifiedRevision(structuredClone(verified.accepted))).toBe(false)
       expect((await candidate.verify({ ...candidate.revision, completeState: ref(91) })).kind).toBe('invalid')
-      expect((await candidate.adopt({ frontier: f.frontier, expectedFrontier: null, accepted: verified.accepted })).kind).toBe('advanced')
-      const head = (await f.frontier.read())!, expected = candidate.revision
+      const head = await retain(candidate, f.cas), expected = candidate.revision
       candidate.dispose()
       await new ContentAddressedStore({ store: f.store }).collectGarbage([])
       const cas = new ContentAddressedStore({ store: f.store, scope: f.logId })
-      const restored = prepared(await restorePreparedInterpretation({ kernel: { genesis: f.genesis, cas }, continuation: head.continuation!, expected }))
+      const restored = prepared(await restorePreparedInterpretation({ kernel: { genesis: f.genesis, cas }, continuation: head.continuation, expected }))
       try {
         expect(restored.revision).toEqual(expected)
         expect(await restored.query('values')).toEqual({ state: [1, 2], views: {} })
-        expect((await restored.adopt({ frontier: f.frontier, expectedFrontier: head.acceptance })).kind).toBe('known')
+        expect((await restored.verify()).kind).toBe('verified')
       } finally { restored.dispose() }
     } finally { candidate.dispose() }
   })
@@ -186,9 +161,8 @@ describe('authenticated interpretation preparation and continuation', () => {
         if (!admission) expect(result.outcomes[0]?.rejectionCode).toBe('log_target_mismatch')
         expect(await candidate.query('values')).toEqual({ state: admission ? [5] : [], views: {} })
         expect(candidate.revision).toEqual(kernel.revision().computation)
-        expect((await candidate.adopt({ frontier: f.frontier, expectedFrontier: null })).kind).toBe('advanced')
-        const head = (await f.frontier.read())!
-        const reopened = prepared(await restorePreparedInterpretation({ kernel: f.kernel, continuation: head.continuation!, expected: candidate.revision }))
+        const head = await retain(candidate, f.cas)
+        const reopened = prepared(await restorePreparedInterpretation({ kernel: f.kernel, continuation: head.continuation, expected: candidate.revision }))
         reopened.dispose()
       } finally { kernel.dispose(); candidate.dispose() }
     }
@@ -208,13 +182,12 @@ describe('authenticated interpretation preparation and continuation', () => {
     try {
       expect(candidate.interpretation.input.facts).toHaveLength(2)
       expect(candidate.interpretation.plan.commands).toHaveLength(1)
-      expect((await candidate.adopt({ frontier: f.frontier, expectedFrontier: null })).kind).toBe('advanced')
-      const head = (await f.frontier.read())!, expected = candidate.revision
+      const head = await retain(candidate, f.cas), expected = candidate.revision
       candidate.dispose()
       await new ContentAddressedStore({ store: f.store }).collectGarbage([])
       const cas = new ContentAddressedStore({ store: f.store, scope: f.logId })
       for (const hash of [skippedResource, proposalResource, unusedViewResource]) expect(await cas.get(hash)).not.toBeNull()
-      const reopened = prepared(await restorePreparedInterpretation({ kernel: { genesis: f.genesis, cas }, continuation: head.continuation!, expected }))
+      const reopened = prepared(await restorePreparedInterpretation({ kernel: { genesis: f.genesis, cas }, continuation: head.continuation, expected }))
       try {
         expect(reopened.interpretation.input.facts).toHaveLength(2)
         expect(await reopened.query('values')).toEqual({ state: [1], views: { label: 'retained' } })
@@ -224,7 +197,7 @@ describe('authenticated interpretation preparation and continuation', () => {
         try {
           expect(extended.revision).toEqual(fresh.revision)
           expect(await extended.query('values')).toEqual({ state: [1, 2, 3], views: { label: 'next' } })
-          expect((await extended.adopt({ frontier: f.frontier, expectedFrontier: head.acceptance })).kind).toBe('advanced')
+          expect((await extended.publishProposal()).kind).toBe('published')
         } finally { extended.dispose(); fresh.dispose() }
       } finally { reopened.dispose() }
     } finally { candidate.dispose() }
@@ -232,7 +205,7 @@ describe('authenticated interpretation preparation and continuation', () => {
 
   it('replays signed named-group epoch limits after GC and extension', async () => {
     const group = ref(700), f = await fixture({ privateGroup: group, maxOpsPerEpoch: 1 })
-    const first = await f.operation(1), { candidate, head, root } = await install(f, [first])
+    const first = await f.operation(1), { candidate, root } = await install(f, [first])
     const expected = candidate.revision
     candidate.dispose()
     await new ContentAddressedStore({ store: f.store }).collectGarbage([])
@@ -247,7 +220,7 @@ describe('authenticated interpretation preparation and continuation', () => {
         expect(extended.revision).toEqual(fresh.revision)
         expect(await extended.query('values')).toEqual({ state: [1], views: {} })
         expect(extended.interpretation.input.facts).toHaveLength(2)
-        expect((await extended.adopt({ frontier: f.frontier, expectedFrontier: head.acceptance })).kind).toBe('advanced')
+        expect((await extended.publishProposal()).kind).toBe('published')
       } finally { extended.dispose(); fresh.dispose() }
     } finally { restored.dispose() }
   })
@@ -277,14 +250,12 @@ describe('authenticated interpretation preparation and continuation', () => {
       visibility: 'encrypted', encryptionContext: { group: 'default', epoch: 0 }, updates: [{ topic: 'values', input: { value: index } }],
     }, signer.privateKey)
     const first = await sign(1), candidate = prepared(await PreparedInterpretation.prepare({ kernel: { genesis, cas, branchInitialState }, facts: [first] }))
-    const frontier = new RevisionFrontierStore(f.store, { logId, topic: 'application' })
     try {
-      expect((await candidate.adopt({ frontier, expectedFrontier: null })).kind).toBe('advanced')
-      const head = (await frontier.read())!, expected = candidate.revision
+      const head = await retain(candidate, cas), expected = candidate.revision
       candidate.dispose()
       await new ContentAddressedStore({ store: f.store }).collectGarbage([])
       const coldCas = new ContentAddressedStore({ store: f.store, scope: logId })
-      const restored = prepared(await restorePreparedInterpretation({ kernel: { genesis, cas: coldCas }, continuation: head.continuation!, expected }))
+      const restored = prepared(await restorePreparedInterpretation({ kernel: { genesis, cas: coldCas }, continuation: head.continuation, expected }))
       try {
         expect(await restored.query('values')).toEqual({ state: [...seed.values, 1], views: {} })
         const next = await sign(2), continued = prepared(await restored.extend({ facts: [next] }))
@@ -313,7 +284,7 @@ describe('authenticated interpretation preparation and continuation', () => {
           finally { db.close(); }
         }
       };` })
-    const first = await f.operation(1), { candidate, head, root } = await install(f, [first])
+    const first = await f.operation(1), { candidate, root } = await install(f, [first])
     const expected = candidate.revision
     try {
       const value = await candidate.query('values') as { root: string; rows: JsonValue }
@@ -328,7 +299,7 @@ describe('authenticated interpretation preparation and continuation', () => {
         const next = await f.operation(2), continued = prepared(await restored.extend({ facts: [next] }))
         try {
           expect(await continued.query('values')).toMatchObject({ rows: [[1], [2]] })
-          expect((await continued.adopt({ frontier: f.frontier, expectedFrontier: head.acceptance })).kind).toBe('advanced')
+          expect((await continued.publishProposal()).kind).toBe('published')
         } finally { continued.dispose() }
       } finally { restored.dispose() }
     } finally { candidate.dispose() }
@@ -345,13 +316,11 @@ describe('authenticated interpretation preparation and continuation', () => {
       try {
         expect(receiver.revision).toEqual(original.revision)
         expect(await receiver.query('values')).toEqual({ state: [1, 2], views: {} })
-        expect(await f.frontier.read()).toBeNull()
         expect(await f.store.entries()).toEqual(before)
       } finally { receiver.dispose() }
       const publication = await original.publishProposal()
       expect(publication.kind).toBe('published')
       if (publication.kind !== 'published') throw new Error(publication.kind)
-      expect(await f.frontier.read()).toBeNull()
       expect(await f.cas.getRaw(publication.root, 'public')).toBeNull()
       await new ContentAddressedStore({ store: f.store }).collectGarbage([])
       const coldCas = new ContentAddressedStore({ store: f.store, scope: f.logId })
@@ -359,7 +328,6 @@ describe('authenticated interpretation preparation and continuation', () => {
       try {
         expect(published.exportProposal()).toEqual(proposal)
         expect(published.revision).toEqual(original.revision)
-        expect(await f.frontier.read()).toBeNull()
       } finally { published.dispose() }
       const physical = decode<{ format: string; proposal: string; continuation: string }>((await f.cas.get(publication.root))!.bytes)
       const mismatched = await putBlobDag(f.cas, canonicalInterpretationBytes({ ...proposal,
@@ -397,7 +365,6 @@ describe('authenticated interpretation preparation and continuation', () => {
     const observation = await putObservationCertificate(f.cas, certificate)
     expect(await PreparedInterpretation.prepare({ kernel: f.kernel, facts, observationRefs: [observation] }))
       .toEqual({ kind: 'unsupported', reason: 'observation-replay-capability' })
-    expect(await f.frontier.read()).toBeNull()
   })
 
   it('accepts only independently verified observation references, including on restart', async () => {
@@ -418,12 +385,11 @@ describe('authenticated interpretation preparation and continuation', () => {
     const changedEvidenceKeys = afterEvidenceReplay.filter(entry => JSON.stringify(entry) !== JSON.stringify(beforeEvidenceReplay.find(before => before.key === entry.key))).map(entry => entry.key)
     expect(afterEvidenceReplay, JSON.stringify(changedEvidenceKeys)).toEqual(beforeEvidenceReplay)
     try {
-      expect((await candidate.adopt({ frontier: f.frontier, expectedFrontier: null })).kind).toBe('advanced')
-      const head = (await f.frontier.read())!, expected = candidate.revision
+      const head = await retain(candidate, f.cas), expected = candidate.revision
       candidate.dispose()
       await new ContentAddressedStore({ store: f.store }).collectGarbage([])
       const cas = new ContentAddressedStore({ store: f.store, scope: f.logId })
-      const restored = prepared(await restorePreparedInterpretation({ kernel: { genesis: f.genesis, cas }, continuation: head.continuation!, expected }))
+      const restored = prepared(await restorePreparedInterpretation({ kernel: { genesis: f.genesis, cas }, continuation: head.continuation, expected }))
       restored.dispose()
       const forged = await putObservationCertificate(cas, { ...certificate, result: { present: true, value: true } })
       const failure = await PreparedInterpretation.prepare({ kernel: { genesis: f.genesis, cas }, facts, observationRefs: [forged] })
@@ -433,10 +399,10 @@ describe('authenticated interpretation preparation and continuation', () => {
     } finally { candidate.dispose() }
   })
 
-  it('reports unsupported private custom interpretation as a capability limit', async () => {
+  it('prepares private custom interpretation through scoped inputs', async () => {
     const f = await fixture({ privateGroup: ref(800), interpreter: 'export default { derive(input) { return { commands: [], context: {} }; } };' })
-    expect(await PreparedInterpretation.prepare({ kernel: f.kernel, facts: [await f.operation(1)] }))
-      .toEqual({ kind: 'unsupported', reason: 'private-program-requires-scoped-owner' })
+    const candidate = prepared(await PreparedInterpretation.prepare({ kernel: f.kernel, facts: [await f.operation(1)] }))
+    try { expect((await candidate.query('values'))).toEqual({ state: [], views: {} }) } finally { candidate.dispose() }
   })
 
   it('rejects invalid signatures before execution and differentiates missing and exhausted inputs', async () => {
@@ -458,9 +424,7 @@ describe('authenticated interpretation preparation and continuation', () => {
     const f = await fixture(), facts = [await f.operation(1)], before = await f.store.entries()
     const candidate = prepared(await PreparedInterpretation.prepare({ kernel: f.kernel, facts, budget: { maxNodes: 2, maxBytes: 1024 * 1024 } }))
     try {
-      expect(await candidate.adopt({ frontier: f.frontier, expectedFrontier: null })).toEqual({ kind: 'unsupported', reason: 'storage-budget' })
       expect(await candidate.publishProposal()).toEqual({ kind: 'unsupported', reason: 'storage-budget' })
-      expect(await f.frontier.read()).toBeNull()
       expect(await f.store.entries()).toEqual(before)
     } finally { candidate.dispose() }
   })
@@ -510,35 +474,20 @@ describe('authenticated interpretation preparation and continuation', () => {
     } finally { candidate.dispose() }
   })
 
-  it('preserves the winning continuation when identical prepared candidates race', async () => {
-    const f = await fixture({ store: new RacingStore() }), facts = [await f.operation(1)]
+  it('retains the same immutable proposal across concurrent publication', async () => {
+    const f = await fixture(), facts = [await f.operation(1)]
     const candidates = await Promise.all([0, 1].map(async () => prepared(await PreparedInterpretation.prepare({ kernel: f.kernel, facts }))))
     try {
-      const results = await Promise.all(candidates.map(candidate => candidate.adopt({ frontier: f.frontier, expectedFrontier: null })))
-      expect(results.map(result => result.kind).sort()).toEqual(['advanced', 'stale'])
-      const head = (await f.frontier.read())!
+      const results = await Promise.all(candidates.map(candidate => candidate.publishProposal()))
+      expect(results[0]).toEqual(results[1])
+      const published = results[0]!
+      if (published.kind !== 'published') throw new Error(JSON.stringify(published))
       candidates.forEach(candidate => candidate.dispose())
       await new ContentAddressedStore({ store: f.store }).collectGarbage([])
       const cas = new ContentAddressedStore({ store: f.store, scope: f.logId })
-      const reopened = prepared(await restorePreparedInterpretation({ kernel: { genesis: f.genesis, cas }, continuation: head.continuation!, expected: head.revision }))
-      reopened.dispose()
+      const reopened = prepared(await preparePublishedInterpretationProposal({ kernel: { genesis: f.genesis, cas }, root: published.root }))
+      try { expect(reopened.revision).toEqual(published.revision) } finally { reopened.dispose() }
     } finally { candidates.forEach(candidate => candidate.dispose()) }
-  })
-
-  it('recovers the committed frontier after a lost acknowledgment without releasing its roots', async () => {
-    const store = new LostAcknowledgmentStore(), f = await fixture({ store })
-    const candidate = prepared(await PreparedInterpretation.prepare({ kernel: f.kernel, facts: [await f.operation(1)] }))
-    try {
-      store.armed = true
-      await expect(candidate.adopt({ frontier: f.frontier, expectedFrontier: null })).rejects.toThrow('test:lost-acknowledgment')
-      const head = (await f.frontier.read())!
-      expect(head.id).toBe(topicRevisionId(candidate.revision))
-      candidate.dispose()
-      await new ContentAddressedStore({ store }).collectGarbage([])
-      const cas = new ContentAddressedStore({ store, scope: f.logId })
-      const reopened = prepared(await restorePreparedInterpretation({ kernel: { genesis: f.genesis, cas }, continuation: head.continuation!, expected: head.revision }))
-      reopened.dispose()
-    } finally { candidate.dispose() }
   })
 
   it('converges on one semantic result for duplicate and permuted authenticated input delivery', async () => {
@@ -555,46 +504,4 @@ describe('authenticated interpretation preparation and continuation', () => {
       }), { numRuns: 6 })
     } finally { baseline.dispose() }
   })
-  it('requires accepted-cut containment for certificates and direct checkpoint adoption, with immutable configuration', async () => {
-    const f = await fixture(), keys = await testSigningKeys(), fact = await f.operation(1)
-    const initial = prepared(await PreparedInterpretation.prepare({ kernel: f.kernel, facts: [fact] }))
-    const empty = prepared(await PreparedInterpretation.prepare({ kernel: f.kernel, facts: [] }))
-    try {
-      const config = configuration(keys, { logId: f.logId, definition: initial.revision.definition })
-      const host = new ProtocolInterpretationHost({ store: f.store, kernel: f.kernel, configuration: config, trustAnchor: f.logId })
-      expect(Object.isFrozen(host.configuration)).toBe(true)
-      expect(Object.isFrozen(host.configuration.members)).toBe(true)
-      expect(Object.isFrozen(host.configuration.claims)).toBe(true)
-      const publish = await initial.publishProposal(), publishEmpty = await empty.publishProposal()
-      if (publish.kind !== 'published' || publishEmpty.kind !== 'published') throw new Error('test:publication')
-      const value = protocolInterpretationValue(publish.root, topicRevisionId(initial.revision), null)
-      const firstProof = await certificate(keys.slice(0, 3), host.statement(value, initial.revision, 1, 0))
-      expect((await host.acceptCertificate(firstProof, null)).kind).toBe('advanced')
-      const head = (await host.frontier.read())!
-      const regressed = protocolInterpretationValue(publishEmpty.root, topicRevisionId(empty.revision), value.revision)
-      const proof = await certificate(keys.slice(0, 3), host.statement(regressed, empty.revision, 8, 0))
-      expect(await host.acceptCertificate(proof, head.acceptance)).toEqual({ kind: 'invalid', reason: 'proposal-cut-regression' })
-      expect(await host.verifyCheckpoint({ format: 'chronolog-protocol-checkpoint/v1', value: regressed, certificate: proof }))
-        .toEqual({ kind: 'invalid', reason: 'proposal-cut-regression' })
-      const verified = verifyDecisionCertificate(proof, empty.revision, { configuration: config, expectedConfiguration: host.configurationId,
-        trustAnchor: f.logId, requiredClaims: ['agreement', 'execution', 'interpretation'], inheritedAssumptions: [] })
-      if (verified.kind !== 'verified') throw new Error(verified.kind)
-      expect(await empty.adoptCheckpoint({ frontier: host.frontier, expectedFrontier: head.acceptance, accepted: verified.accepted, certificate: proof }))
-        .toEqual({ kind: 'invalid', reason: 'proposal-cut-regression' })
-      expect((await host.frontier.read())!.acceptance).toBe(head.acceptance)
-      const complete = prepared(await initial.extend({ facts: [await f.operation(2)] }))
-      try {
-        const nextPublication = await complete.publishProposal()
-        if (nextPublication.kind !== 'published') throw new Error('test:publication')
-        const nextValue = protocolInterpretationValue(nextPublication.root, topicRevisionId(complete.revision), value.revision)
-        const nextProof = await certificate(keys.slice(0, 3), host.statement(nextValue, complete.revision, 2, 0))
-        const get = f.cas.get.bind(f.cas)
-        f.cas.get = async (hash, partition, options) => hash === head.continuation ? null : get(hash, partition, options)
-        expect((await host.acceptCertificate(nextProof, head.acceptance)).kind).toBe('missing')
-        f.cas.get = get
-        expect((await host.acceptCertificate(nextProof, head.acceptance)).kind).toBe('advanced')
-      } finally { complete.dispose() }
-    } finally { initial.dispose(); empty.dispose() }
-  })
-
 })

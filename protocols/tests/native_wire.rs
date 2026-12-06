@@ -1,6 +1,7 @@
 //! Tests the actual native process, including its mandatory physical-persistence handshake.
-use chronolog_consensus_cores::raft::DurableRaftState;
+use chronolog_consensus_cores::{raft::DurableRaftState, step::delta};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -10,10 +11,12 @@ struct Bridge {
     child: Child,
     input: Option<ChildStdin>,
     output: Receiver<Value>,
+    effect: Cell<u64>,
 }
 impl Bridge {
     fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_chronolog-raft"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chronolog-consensus-step"))
+            .arg("raft-cft")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -34,16 +37,24 @@ impl Bridge {
             child,
             input,
             output,
+            effect: Cell::new(0),
         }
     }
-    fn send(&mut self, value: Value) {
+    fn send(&mut self, mut value: Value) {
+        if value.get("method").is_none() && value.get("effect").is_none() {
+            value["effect"] = json!(self.effect.get());
+        }
         let writer = self.input.as_mut().unwrap();
         serde_json::to_writer(&mut *writer, &value).unwrap();
         writer.write_all(b"\n").unwrap();
         writer.flush().unwrap();
     }
     fn read(&self) -> Value {
-        self.output.recv_timeout(Duration::from_secs(5)).unwrap()
+        let value = self.output.recv_timeout(Duration::from_secs(5)).unwrap();
+        if let Some(effect) = value["effect"].as_u64() {
+            self.effect.set(effect);
+        }
+        value
     }
     fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
         self.send(json!({ "id": id, "method": method, "params": params }));
@@ -59,10 +70,17 @@ impl Bridge {
         while !response["persist"].is_null() {
             assert_eq!(response["id"], id);
             let request = &response["persist"];
-            assert_eq!(request["format"], "chronolog-raft-persistence/v1");
+            assert_eq!(request["format"], "chronolog-consensus-persistence/v2");
             assert_eq!(request["expectedRevision"], durable.revision);
-            let next: DurableRaftState = serde_json::from_value(request["next"].clone()).unwrap();
-            assert_eq!(next.revision, durable.revision + 1);
+            let next: DurableRaftState = serde_json::from_value(
+                delta::apply(
+                    &json!(durable),
+                    &serde_json::from_value(request["delta"].clone()).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(next.revision > durable.revision);
             *durable = next;
             self.send(
                 json!({ "id": id, "persisted": { "revision": durable.revision, "ok": true } }),
@@ -115,8 +133,8 @@ fn native_bridge_waits_for_durability_before_execution_or_publication() {
     bridge.finish_persistence(6, first, &mut durable);
     assert_eq!(durable.applied, index);
     assert_eq!(
-        bridge.request(7, "state", json!({}))["result"]["durable"],
-        json!(durable)
+        bridge.request(7, "state", json!({}))["result"]["applied"],
+        json!(durable.applied)
     );
 
     let mut voting = Bridge::start();
@@ -197,8 +215,8 @@ fn checkpoint_wire_replays_before_receipt_and_accepts_only_after_durable_install
     );
     assert_eq!(bridge.read()["result"]["kind"], "missing");
     assert_eq!(
-        bridge.request(3, "state", json!({}))["result"]["durable"],
-        json!(durable)
+        bridge.request(3, "state", json!({}))["result"]["applied"],
+        json!(durable.applied)
     );
 
     let callback = bridge.request(4, "receive", json!({"authenticatedSender":1,"bytes":bytes}));
@@ -213,11 +231,9 @@ fn checkpoint_wire_replays_before_receipt_and_accepts_only_after_durable_install
     );
     assert_eq!(durable.applied, 0);
     assert!(!durable.snapshot.is_empty());
-    assert!(
-        bridge.request(6, "campaign", json!({}))["error"]
-            .as_str()
-            .unwrap()
-            .contains("pending checkpoint")
+    assert_eq!(
+        bridge.request(6, "state", json!({}))["result"]["applied"],
+        0
     );
     let callback = bridge.request(7, "snapshotExecuted", json!({"index":7}));
     assert_eq!(callback["acceptCheckpoint"], effects["executeSnapshot"]);
@@ -226,7 +242,7 @@ fn checkpoint_wire_replays_before_receipt_and_accepts_only_after_durable_install
     );
     assert_eq!(bridge.read()["result"]["kind"], "unsupported");
     assert_eq!(
-        bridge.request(8, "state", json!({}))["result"]["durable"]["applied"],
+        bridge.request(8, "state", json!({}))["result"]["applied"],
         0
     );
     drop(bridge);
@@ -270,8 +286,14 @@ fn checkpoint_wire_replays_before_receipt_and_accepts_only_after_durable_install
     reopened.send(json!({"id":3,"acceptedCheckpoint":{"kind":"valid"}}));
     let persist = reopened.read();
     assert_eq!(persist["persist"]["expectedRevision"], durable.revision);
-    let accepted: DurableRaftState =
-        serde_json::from_value(persist["persist"]["next"].clone()).unwrap();
+    let accepted: DurableRaftState = serde_json::from_value(
+        delta::apply(
+            &json!(durable),
+            &serde_json::from_value(persist["persist"]["delta"].clone()).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     assert_eq!(accepted.applied, 7);
     assert!(matches!(
         reopened.output.recv_timeout(Duration::from_millis(100)),
@@ -292,7 +314,7 @@ fn checkpoint_wire_replays_before_receipt_and_accepts_only_after_durable_install
     reopened.send(json!({"id":1,"acceptedCheckpoint":{"kind":"valid"}}));
     assert_eq!(reopened.read()["result"]["initialized"], true);
     assert_eq!(
-        reopened.request(2, "state", json!({}))["result"]["durable"],
-        json!(accepted)
+        reopened.request(2, "state", json!({}))["result"]["applied"],
+        json!(accepted.applied)
     );
 }

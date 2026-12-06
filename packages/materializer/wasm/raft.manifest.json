@@ -1,0 +1,10 @@
+{
+  "format": "chronolog-protocol-engine/v1",
+  "profile": "raft-cft",
+  "core": "raft-rs@0.7.0",
+  "wire": "chronolog-consensus-step/v1",
+  "artifacts": {
+    "native-linux-x64": "43e62cfa75a5dff3dac77f935a1d192700266a5da9480e452e8cad9f2a7e3c0c",
+    "wasm32-wasip1-step": "bb8f37a4b540eb80a4da73f3a025062fb7dd79d26d1944ecf153fbf0cb191d48"
+  }
+}

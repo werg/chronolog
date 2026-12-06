@@ -1,3 +1,4 @@
+import type { InputSettlement, SettlementOperation } from './settlement.js'
 import { MLDSA65_PUBLIC_KEY_BYTES, isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
 import { signMLDSA65 } from '@chronolog/protocol'
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
@@ -58,6 +59,9 @@ export interface AdmissionEquivocation {
 }
 
 export interface AdmissionDecision {
+  /** Optional input settlement evaluated by the same pinned admission boundary. */
+  readonly settlement?: InputSettlement
+
   readonly closedThroughMs: bigint | null
   readonly includedOpIds: ReadonlySet<string>
   readonly excludedOpIds: ReadonlySet<string>
@@ -79,12 +83,17 @@ export interface AdmissionEvaluatorInput {
     readonly author: string
     readonly authorTimestampMs: bigint
     readonly visibility: 'public' | 'encrypted'
+    readonly envelopeDigests?: readonly string[]
   }[]
   readonly evidence: readonly AdmissionEvidence[]
   readonly pinnedFrontier?: PinnedFrontier | null
 }
 
 export interface RawAdmissionEvaluation {
+  /** Attached by the kernel only after the on-log verifier and admit program agree. */
+  readonly settlement?: InputSettlement
+  readonly settlementId?: string
+
   readonly closedThroughMs?: number | string | bigint | null
   readonly includedOpIds?: readonly string[]
   readonly excludedOpIds?: readonly string[]
@@ -189,6 +198,7 @@ export async function evaluateAdmission(options: {
     readonly author: string
     readonly authorTimestampMs: bigint
     readonly visibility: 'public' | 'encrypted'
+    readonly envelopeDigests?: readonly string[]
   }[]
   /** The policy's history scope on a private log. Public control closure never closes private groups. */
   readonly policyOps?: AdmissionEvaluatorInput['ops']
@@ -232,7 +242,7 @@ export async function evaluateAdmission(options: {
     typeof raw?.latestCheckpointIndex === 'number' &&
     verifiedIndices.has(raw.latestCheckpointIndex)
       ? options.evidence[raw.latestCheckpointIndex]!
-      : (verifiedEvidence.length > 0 ? verifiedEvidence[verifiedEvidence.length - 1]! : null)
+      : raw?.latestCheckpointIndex === null ? null : (verifiedEvidence.length > 0 ? verifiedEvidence[verifiedEvidence.length - 1]! : null)
 
   // Always honor a locally pinned frontier (surgical descent / non-rewinding checkpoint)
   if (options.pinnedFrontier !== undefined && options.pinnedFrontier !== null) {
@@ -266,7 +276,14 @@ export async function evaluateAdmission(options: {
     }
   }
 
+  const settlement = raw?.settlement
+  if (settlement !== undefined) for (const op of options.ops as readonly SettlementOperation[]) {
+    const status = settlement.classify(op)
+    if (status === 'included') { includedOpIds.add(op.opId); excludedOpIds.delete(op.opId) }
+    if (status === 'excluded') { excludedOpIds.add(op.opId); includedOpIds.delete(op.opId) }
+  }
   return {
+    ...(settlement === undefined ? {} : { settlement }),
     closedThroughMs,
     includedOpIds,
     excludedOpIds,

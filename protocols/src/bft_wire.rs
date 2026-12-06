@@ -111,14 +111,39 @@ impl<'de> Deserialize<'de> for Digest {
         Ok(Self(value))
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Agreement values are opaque to the engine. A session-owned validator binds the digest
+/// to its exact public-input/opaque-envelope settlement descriptor before a non-nil vote.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProtocolValue {
     pub id: Digest,
-    pub proposal: Digest,
-    pub revision: Digest,
-    #[serde(deserialize_with = "required_option")]
-    pub predecessor: Option<Digest>,
+    descriptor: String,
+}
+impl Serialize for ProtocolValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value: Json =
+            serde_json::from_str(&self.descriptor).map_err(serde::ser::Error::custom)?;
+        value.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for ProtocolValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Json::deserialize(deserializer)?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| D::Error::custom("opaque value object required"))?;
+        let id: Digest = serde_json::from_value(
+            object
+                .get("id")
+                .cloned()
+                .ok_or_else(|| D::Error::custom("value id required"))?,
+        )
+        .map_err(D::Error::custom)?;
+        let descriptor = serde_json::to_string(&value).map_err(D::Error::custom)?;
+        if descriptor.len() > 1024 * 1024 {
+            return Err(D::Error::custom("opaque value capacity"));
+        }
+        Ok(Self { id, descriptor })
+    }
 }
 impl Value for ProtocolValue {
     type Id = Digest;

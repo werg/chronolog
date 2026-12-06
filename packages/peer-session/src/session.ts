@@ -1,3 +1,7 @@
+import type { SettledReadViewResult } from './settled-view.js'
+import { usesChronologicalInterpretation } from '../../materializer/src/interpretation-program.js'
+import type { CreateExecutionWitnessResult, ExecutionWitnessBudget, ExecutionWitnessQuery } from '../../materializer/src/execution-witness.js'
+import type { InterpretationStorageBudget, PrepareInterpretationResult } from '../../materializer/src/interpretation-host.js'
 import { observeOperation } from './operation-observer.js'
 import { createCasMirrorClient, type CasMirrorClient } from './cas-mirror.js'
 import { SessionAuthority } from './authority.js'
@@ -39,6 +43,7 @@ import {
   type ExecutionState,
   type LogGenesis,
   type SignedClaim,
+  type SignedOperation,
   type TopicUpdate,
 } from '@chronolog/protocol'
 import {
@@ -341,6 +346,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   #parkFor: TopicKernel | null = null
   #parkFacts = -1
   #lastFinalRevision: MaterializedRevision | null = null
+  #finalDecision: AdmissionDecision | null = null
   /** Signal rules resolved per author, valid for one stateRoot and at most SIGNAL_POLICY_CACHE_MS (member expiry). */
   #cachedSignalPolicy: { stateRoot: string; byAuthor: Map<string, { readonly atMs: number; readonly rules: readonly AuthorSignalRule[] }> } | null = null
   #cachedDescription: { stateRoot: string; value: ApplicationDescription } | null = null
@@ -416,6 +422,11 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const privateLog = this.genesis.privateLog
     const submit = (input: ApplicationSubmission): Promise<ApplicationOperation> => this.submit(input)
     const flush = (): Promise<void> => this.#flushPendingMaterialization()
+    const initialAdmission = this.genesis.initialTopics.$admission
+    const initialConsensus = initialAdmission !== null && typeof initialAdmission === 'object' && !Array.isArray(initialAdmission)
+      ? (initialAdmission as Readonly<Record<string, JsonValue>>).consensus : undefined
+    const requireExactEnvelopeAuthentication = privateLog && initialConsensus !== null && typeof initialConsensus === 'object' &&
+      !Array.isArray(initialConsensus) && (initialConsensus as Readonly<Record<string, JsonValue>>).scope === 'log'
     this.#facts = new FactStore({
       store: this.#store,
       prefix: this.#prefix,
@@ -427,6 +438,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       // Private full replicas compact only settled encrypted envelopes; public facts remain
       // individual control inputs. FactStore requires the store's atomic publication capability.
       packOps: options.fold?.pack ?? FACT_PACK_OPS,
+      requireExactEnvelopeAuthentication,
     })
     this.#roster = new AdmissionRosterView(privateLog)
     this.#keyGroups = new KeyGroups({
@@ -523,12 +535,21 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       sandboxOptions: () => this.#kernels.replaySandboxOptions(),
       signedOperation: id => this.#facts.signedOperation(id), context: () => this.#kernel.observationContext, flush })
     this.#admission = new SessionAdmission({
+      cas: this.cas,
+      settlementInputs: scope => this.#facts.settlementInputs(scope),
+      hasSettlementInput: input => this.#facts.holdsSettlementInput(input),
       logId: this.logId,
       roster: () => this.#roster.roster(),
       identity: this.device.identity,
       store: this.#store,
       prefix: this.#prefix,
       kernel: () => this.#kernel,
+      controlKernel: () => this.#kernels.control ?? this.#kernel,
+      onExactEnvelopeAuth: async () => {
+        if (!this.genesis.privateLog) return
+        this.#facts.enableExactEnvelopeAuthentication()
+        await this.#store.put(`${this.#prefix}/consensus-exact-auth`, new Uint8Array([1]))
+      },
       replayCheckpoint: this.#replayCheckpoint,
       replayBase: () => this.genesis.privateLog ? this.#controlSnapshots.checkpointBase : this.#snapshots.checkpointBase,
       inputs: () => this.#facts.allKernelInputs(this.#blindHostMode),
@@ -1232,7 +1253,21 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   /** Key groups (`chronolog/groups`): the one model for every key this log distributes (see key-groups.ts). */
-  get groups(): KeyGroups['api'] { return this.#keyGroups.api }
+  #publicGroups: KeyGroups['api'] | undefined
+  get groups(): KeyGroups['api'] {
+    return this.#publicGroups ??= {
+      ...this.#keyGroups.api,
+      installKey: (group, epoch, key, options) => {
+        const ownedKey = new Uint8Array(key), registry = options?.registry
+        return this.#serial(async () => {
+          try {
+            await this.#keyGroups.installEpochKey(epoch, ownedKey, group, registry)
+            await this.#rematerialize()
+          } finally { ownedKey.fill(0) }
+        })
+      },
+    }
+  }
 
   // ---- social recovery ----
 
@@ -1312,6 +1347,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const cacheKey = `${prefix}materialized-cache`
     const headsKey = `${prefix}${FACT_HEADS_KEY}`
     const logKeys = items.filter(i => i.key.startsWith(prefix)).map(i => i.key)
+    if (this.genesis.privateLog && logKeys.includes(`${prefix}consensus-exact-auth`)) {
+      this.#facts.enableExactEnvelopeAuthentication()
+    }
     if (!logKeys.includes(cacheKey)) {
       // No sealed local cache (a never-opened device, or a cache-less store): nothing can be held
       // unread, so there is no warm-open probe; read whatever this log has (nothing, when cold).
@@ -1361,7 +1399,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         const digest = rest.slice('enc-env/'.length)
         const head = heads.get(digest)
         const held = head === undefined ? undefined : covered.get(head.opId)
-        if (head !== undefined && held !== undefined && held.order.visibility === 'encrypted') { this.#facts.holdStoredEnvelope(digest, head, held); continue }
+        if (!this.#facts.requireExactEnvelopeAuthentication && head !== undefined && held !== undefined && held.order.visibility === 'encrypted') {
+          this.#facts.holdStoredEnvelope(digest, head, held)
+          continue
+        }
         if (head === undefined) headless++
       }
       eager.push(key)
@@ -2157,6 +2198,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         this.#materializationError = 'REPLAY_HISTORY_UNAVAILABLE'
         this.#lastLocalRevision = toMaterializedRevision(this.#kernel.revision('local'), this.#basis())
         this.#lastFinalRevision = null
+        this.#finalDecision = null
         this.#emitChange({ kind: 'dependency', revision: this.#lastLocalRevision, revisedOpIds: [] })
         this.#emitStatus()
         return
@@ -2174,6 +2216,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         whileMaterializing: work => this.#whileMaterializing(work),
       })
       const decision = this.#admission.decision
+      if (this.genesis.privateLog && !this.#facts.requireExactEnvelopeAuthentication && this.#admission.consensus()?.contract.scope === 'log') {
+        this.#facts.enableExactEnvelopeAuthentication()
+        await this.#store.put(`${this.#prefix}/consensus-exact-auth`, new Uint8Array([1]))
+      }
       // A newer checkpoint excludes ops the adopted frontier covers. With their history held the
       // exact replay drops them; otherwise the frontier waits for a bundle without them.
       const excludedAdopted = this.#excludedFrontierOps(decision)
@@ -2295,6 +2341,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       }
 
       const finalKernel = await this.#whileMaterializing(() => this.#kernels.materializeFinal(allByOpId.values(), decision))
+      this.#finalDecision = finalKernel === null ? null : decision
       this.#lastFinalRevision = finalKernel === null ? null : toMaterializedRevision(finalKernel.revision('final'), this.#basis())
       if (this.#cachedSignalPolicy !== null && this.#cachedSignalPolicy.stateRoot !== this.#lastLocalRevision.digest) {
         this.#cachedSignalPolicy = null
@@ -2494,6 +2541,73 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   /**
+   * Explicit owner-only replay capture for witnesses and irreversible-effect approval. It resolves
+   * original signed facts, including private/packed originals, and may expose decrypted data to
+   * the caller. It neither adopts a revision nor releases an effect. Ordinary reads do no work here.
+   */
+  async prepareInterpretation(options: { readonly budget?: InterpretationStorageBudget } = {}): Promise<PrepareInterpretationResult> {
+    const captured = await this.#captureInterpretationInputs(true)
+    if (captured.kind !== 'captured') return captured
+    try {
+      const { PreparedInterpretation } = await import('../../materializer/src/interpretation-host.js')
+      return await PreparedInterpretation.prepare({ ...captured.capture, facts: captured.facts, ...options })
+    } finally { captured.release() }
+  }
+
+  /**
+   * Produce complete-query evidence from one verified live view without replaying the source.
+   * This explicit export can disclose private originals and resources. A receiver must verify
+   * it against its intended revision and query; possession alone grants no authority.
+   */
+  async createWitness(options: { readonly queries?: readonly ExecutionWitnessQuery[]; readonly budget?: ExecutionWitnessBudget } = {}): Promise<CreateExecutionWitnessResult> {
+    // Own caller data before asynchronous capture, just as a submitted command owns its input.
+    const requests = structuredClone(options)
+    const captured = await this.#captureInterpretationInputs()
+    if (captured.kind !== 'captured') return captured
+    try {
+      const [{ captureInterpretationProposal }, { captureExecutionWitness }] = await Promise.all([
+        import('../../materializer/src/interpretation-host.js'), import('../../materializer/src/execution-witness.js'),
+      ])
+      const revision = captured.view.revision.computation
+      if (revision === undefined) return { kind: 'invalid', reason: 'incomplete-interpretation' }
+      const proposal = captureInterpretationProposal({ ...captured.capture, revision, facts: captured.facts, ...(requests.budget === undefined ? {} : { budget: requests.budget }) })
+      return await captureExecutionWitness({ source: captured.view, cas: this.cas, proposal,
+        roots: captured.roots, ...requests })
+    } catch (error) {
+      if (error instanceof Error && error.message === 'INTERPRETATION_PROPOSAL_BUDGET')
+        return { kind: 'unsupported', reason: 'witness-budget' }
+      throw error
+    } finally { captured.release() }
+  }
+
+  /** Exact authored cut and replay configuration shared by explicit owner exports. */
+  async #captureInterpretationInputs(prepareReplayRuntime = false) {
+    await this.#flushPendingMaterialization()
+    this.#assertObservationHistory()
+    if (prepareReplayRuntime) await this.#kernels.replaySandboxOptions()
+    const kernel = this.#kernel, releaseKernel = this.#kernels.retain(kernel)
+    let releaseView: (() => void) | undefined
+    let released = false
+    const release = (): void => { if (!released) { released = true; releaseView?.(); releaseKernel() } }
+    try {
+      const held = await kernel.captureReadView(() => ({
+        // The committed interpreter input, not a possibly newer pending fact-store cut.
+        ids: kernel.interpretation?.input.facts ?? [],
+        capture: this.#kernels.captureInterpretationOptions(), roots: [...kernel.exportRoots()],
+      }))
+      releaseView = () => held.view.release()
+      if (!held.view.revision.complete) { release(); return { kind: 'invalid' as const, reason: 'incomplete-interpretation' } }
+      const facts: SignedOperation[] = []
+      for (const id of held.value.ids) {
+        const fact = await this.#facts.signedOperation(id)
+        if (fact === null) { release(); return { kind: 'missing' as const, requirements: ['history/' + id] } }
+        facts.push(fact)
+      }
+      return { kind: 'captured' as const, ...held.value, facts, view: held.view, release }
+    } catch (error) { release(); throw error }
+  }
+
+  /**
    * Time-travel query: run any topic query against a historical opId or timestamp
    * without mutating live session state.
    */
@@ -2592,15 +2706,46 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const kernel = viewKind === 'final' ? this.#kernels.final : this.#kernel
     // The view pins its kernel: a swap while the view is held (snapshot settlement, SQLite upgrade)
     // must not dispose the kernel its queries run on.
-    if (kernel === null) return createReadView(this.applicationId, null, this.revision(viewKind))
+    if (kernel === null) return createReadView(this.applicationId, null, null, this.revision(viewKind))
     const releaseKernel = this.#kernels.retain(kernel)
-    let releaseGraph: (() => void) | undefined
     try {
-      const held = await kernel.pinState(() => createReadView(this.applicationId, kernel,
-        toMaterializedRevision(kernel.revision(viewKind), this.#basis()), () => { releaseGraph?.(); releaseKernel() }))
-      releaseGraph = held.release
-      return held.value
+      const held = await kernel.captureReadView(() => this.#basis())
+      return createReadView(this.applicationId, held.view, kernel.cas,
+        toMaterializedRevision({ ...held.view.revision, view: viewKind }, held.value),
+        () => { held.view.release(); releaseKernel() })
     } catch (error) { releaseKernel(); throw error }
+  }
+
+  /** A verified common admission frontier and its exact final computation, retained together. */
+  async settledReadView(): Promise<SettledReadViewResult> {
+    this.#assertObservationHistory()
+    await this.#flushPendingMaterialization()
+    const kernel = this.#kernels.final
+    if (kernel === null) return { kind: this.#admission.hasActivePolicy() ? 'pending' : 'unsupported', reason: 'SETTLEMENT_FRONTIER_UNAVAILABLE' }
+    const releaseKernel = this.#kernels.retain(kernel)
+    let released = false, releaseView: (() => void) | undefined
+    const release = (): void => { if (!released) { released = true; releaseView?.(); releaseKernel() } }
+    try {
+      const held = await kernel.captureReadView(() => {
+        const decision = this.#finalDecision
+        const settlement = decision?.settlement
+        return { settlement, inputsAvailable: settlement !== undefined && this.#facts.hasCompleteSettlement(settlement),
+          includedOpIds: new Set(decision?.includedOpIds ?? []), basis: this.#basis() }
+      })
+      releaseView = () => held.view.release()
+      const settlement = held.value.settlement
+      if (settlement === undefined || !held.view.revision.complete) { release(); return { kind: 'pending', reason: 'SETTLEMENT_FRONTIER_UNAVAILABLE' } }
+      if (!held.value.inputsAvailable) { release(); return { kind: 'pending', reason: 'SETTLEMENT_INPUTS_UNAVAILABLE' } }
+      const stability = usesChronologicalInterpretation(kernel.genesis) && kernel.genesis.executionEnvironment === 'on-log' &&
+        (!kernel.genesis.privateLog || settlement.scope === 'log') ? 'prefix' : 'membership'
+      const view = createReadView(this.applicationId, held.view, kernel.cas,
+        toMaterializedRevision({ ...held.view.revision, view: 'final' }, held.value.basis), release, { consensus: true })
+      const { createSettledReadView } = await import('./settled-view.js')
+      return { kind: 'settled', capture: createSettledReadView({ view, settlement: settlement.frontier, stability,
+        includedOpIds: held.value.includedOpIds,
+        binding: topic => held.view.binding(resolveTopicName(held.view.topics, topic)),
+      }) }
+    } catch (error) { release(); throw error }
   }
 
   /** Capture a coherent read view, run `fn`, and release retained GC pins automatically. */

@@ -65,14 +65,9 @@ export {ReplaySequencePendingError,ReplaySequenceVerifier,type ReplaySequenceOpt
 
 export {readReplaySequenceWitness} from './observation-reconcile.js'
 
-export { CHRONOLOGICAL_INTERPRETATION, interpretationBinding, assertSupportedInterpretation, deriveInterpretation, describeKernelInterpretation, kernelDefinitionId, type InterpretationEnvironment, type KernelInterpretation } from './interpretation-program.js'
-export * from './protocol-host.js'
-export * from './revision-adoption.js'
+export { CHRONOLOGICAL_INTERPRETATION, interpretationBinding, deriveInterpretation, describeKernelInterpretation, kernelDefinitionId, type InterpretationEnvironment, type KernelInterpretation } from './interpretation-program.js'
 
 export * from './interpretation-host.js'
 
-export * from './protocol-interpretation-host.js'
 
-export * from './protocol-runtime-journal.js'
 
-export * from './decision-evidence-store.js'

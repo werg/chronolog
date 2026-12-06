@@ -55,12 +55,13 @@ it.each([
     }
   }
   const query = vi.spyOn(TopicKernel.prototype, 'query')
+  const captures = vi.spyOn(TopicKernel.prototype, 'captureReadView')
   const captured = await session.readView()
   const secondHolder = await session.readView()
   const sqlBranch = await session.forkSql('slot')
   try {
     expect(await captured.query('slot')).toEqual([['first']])
-    const kernel = query.mock.contexts.at(-1) as TopicKernel
+    const kernel = captures.mock.contexts.at(-1) as TopicKernel
     expect(kernel.archivedCount > 0).toBe(folded)
     const executionHash = parseCasRef(kernel.executionState[privateLog ? 'default' : 'public']!)
     const sqlRoot = parseCasRef((captured.topic('slot') as { readonly dbRoot: string }).dbRoot)

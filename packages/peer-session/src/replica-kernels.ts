@@ -1,3 +1,4 @@
+import type { TopicKernelOptions } from '@chronolog/materializer'
 import { observationVerificationBudget, UnsupportedReducerRuntimeError } from '@chronolog/materializer'
 /**
  * The kernel set of one replica and the history-admission (control) pass that feeds it:
@@ -136,8 +137,8 @@ export class ReplicaKernels {
   }
 
   /** A fresh kernel for this log (session blind mode unless `blind` is set; SQLite once loaded). */
-  newKernel(options: { readonly blind?: boolean; readonly replaySliceMs?: number } = {}): TopicKernel {
-    return new TopicKernel({
+  #kernelOptions(options: { readonly blind?: boolean; readonly replaySliceMs?: number } = {}): TopicKernelOptions {
+    return {
       keyExposures: this.#keyExposures,
       ...(this.#observationContext === undefined ? {} : { observationContext: this.#observationContext }),
       genesis: this.#o.genesisBytes,
@@ -149,7 +150,17 @@ export class ReplicaKernels {
       publicEvaluations: this.#publicEvaluations,
       ...this.#o.sandboxOptions,
       ...(this.#driver === undefined ? {} : { sqliteDriver: this.#driver }),
-    })
+    }
+  }
+  newKernel(options: { readonly blind?: boolean; readonly replaySliceMs?: number } = {}): TopicKernel {
+    return new TopicKernel(this.#kernelOptions(options))
+  }
+
+  /** Explicit replay capture shares exactly the live owner's configuration, without live memo tables. */
+  captureInterpretationOptions() {
+    const { observationContext: _context, publicEvaluations: _memo, onKernelTrace: _trace, ...kernel } = this.#kernelOptions()
+    return { kernel: { ...kernel, keyExposures: structuredClone(this.#keyExposures),
+      branchInitialState: structuredClone(this.#branchInitialState) }, observationRefs: [...this.#observationContext?.refs ?? []] }
   }
 
   readonly observationHistoryMissing = new Set<string>()
@@ -414,17 +425,19 @@ export class ReplicaKernels {
       }
       const meanwhile = d.whileMaterializing ?? (<T>(work: () => Promise<T>): Promise<T> => work())
       const control = this.#control
+      let controlPass: Awaited<ReturnType<TopicKernel['materialize']>>
       try {
-        await meanwhile(() => control.materialize(controlOps))
+        controlPass = await meanwhile(() => control.materialize(controlOps))
       } catch (error) {
         if (!(error instanceof Error) || error.message !== 'KERNEL_FRONTIER_REWIND') throw error
         // An op sorts before a restored control frontier. Without that frontier's public ops the
         // control kernel keeps it and parks the op (`history/<opId>`) until they or a newer
         // checkpoint arrive; with them it replays every public op held.
         let parked = false
+        let recovered: Awaited<ReturnType<TopicKernel['materialize']>> | undefined
         if (this.#control.hasAdoptedFrontier && !this.#control.frontierHeld(opId => d.facts.holdsOp(opId))) {
           try {
-            await meanwhile(() => control.materialize(controlOps, { parkBeforeFrontier: true }))
+            recovered = await meanwhile(() => control.materialize(controlOps, { parkBeforeFrontier: true }))
             parked = true
           } catch (again) {
             if (!(again instanceof Error) || again.message !== 'KERNEL_FRONTIER_REWIND') throw again
@@ -434,8 +447,9 @@ export class ReplicaKernels {
           this.#retire(this.#control)
           const fresh = this.#control = this.newKernel({ blind: true })
           d.onControlReset?.()
-          await meanwhile(() => fresh.materialize(controlOps))
+          recovered = await meanwhile(() => fresh.materialize(controlOps))
         }
+        controlPass = recovered!
       }
       // A reducer installation in this pass can introduce SQLite. This restart happens
       // at most once: the replacement control kernel keeps the one loaded driver.
@@ -459,16 +473,20 @@ export class ReplicaKernels {
       const probe = this.#control
       // Read from the facts before ingestion may run (`meanwhile`).
       const admissionOps = [...(needAll ? d.facts.allKernelInputs(this.#o.blindHostMode) : all).values()].map(admissionOpRef)
+      const envelopeIndex = d.admission.consensus()?.contract.scope === 'log' ? d.facts.settlementEnvelopes() : null
+      const scopedAdmissionOps = envelopeIndex === null ? admissionOps : admissionOps.map(op => op.visibility === 'public' ? op : { ...op, envelopeDigests: envelopeIndex.get(op.opId) ?? [] })
       const pass = await meanwhile(() => materializeControl({
         logId: d.logId,
         probe,
         publicOps: controlOps,
-        admissionOps,
+        probeResult: controlPass,
+        admissionOps: scopedAdmissionOps,
         evidence,
         pinnedFrontier: d.admission.pinnedFrontier,
         admitted: () => this.#admittedControl ??= this.newKernel({ blind: true }),
       }))
-      d.admission.decision = pass.admission
+      if (pass.admission.settlement === undefined) d.admission.decision = pass.admission
+      else { await d.admission.commitDecision(pass.admission); if (d.admission.decision.settlement !== undefined) d.facts.bindSettlement(d.admission.decision.settlement) }
       await d.facts.supersedeEvidence(pass.admission.supersededEvidence)
       await d.roster.refresh(pass.control)
       return { control: pass.control, all, rewrapped: await d.keyGroups.rewrapPendingLocalOps(pass.control) }
@@ -500,7 +518,8 @@ export class ReplicaKernels {
         pinnedFrontier: d.admission.pinnedFrontier,
         admitted: 'caller',
       })
-      d.admission.decision = pass.admission
+      if (pass.admission.settlement === undefined) d.admission.decision = pass.admission
+      else { await d.admission.commitDecision(pass.admission); if (d.admission.decision.settlement !== undefined) d.facts.bindSettlement(d.admission.decision.settlement) }
       await d.facts.supersedeEvidence(pass.admission.supersededEvidence)
       return { control: pass.control, all, rewrapped: false }
     }

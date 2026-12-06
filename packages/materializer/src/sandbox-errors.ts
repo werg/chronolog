@@ -43,8 +43,8 @@ export class UnsupportedReducerRuntimeError extends Error {
 /** The selected interpreter cannot enforce the requested ownership/visibility capability. */
 export class UnsupportedInterpretationScopeError extends Error {
   readonly code = 'UNSUPPORTED_INTERPRETATION_SCOPE' as const
-  constructor(readonly reason: string) {
-    super(`UNSUPPORTED_INTERPRETATION_SCOPE:${reason}`)
+  constructor(readonly reason: string, options?: ErrorOptions) {
+    super(`UNSUPPORTED_INTERPRETATION_SCOPE:${reason}`, options)
     this.name = 'UnsupportedInterpretationScopeError'
   }
 }

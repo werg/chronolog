@@ -47,11 +47,10 @@ Defined in `@chronolog/records` (`verification-objects.ts`):
 `@chronolog/verify` shares the same verification engines between Chronolog's own repository and downstream applications:
 
 1. **Layer 1 — TLA+ Protocol Models (`specs/tla/`, checked via bounded `tla-ts` in `pnpm test`):**
-   - `SnapshotTrust.tla`, `SpeculativePresentation.tla`, `StrictReplayAncestry.tla`, `PrivateProjectionCoverage.tla`, `PartitionParity.tla`, `KeyGroupsAndRewrap.tla`, `BranchingAndInclusion.tla`, `BuildersAndSpecSeals.tla`, `UpgradeGovernance.tla`.
+   - `SnapshotTrust.tla`, `SpeculativePresentation.tla`, `StrictReplayAncestry.tla`, `PrivateProjectionCoverage.tla`, `SettlementAndFreshReads.tla`, `EffectReleaseAndDelivery.tla`, `PartitionParity.tla`, `KeyGroupsAndRewrap.tla`, `BranchingAndInclusion.tla`, `BuildersAndSpecSeals.tla`, `UpgradeGovernance.tla`.
    - `createTlaTsDerivationRunner()` parses the checked `.cfg` (`INVARIANT`/`PROPERTY`) so any declared obligation not checked by the `.cfg` (or disabled by `livenessCheck: 'off'`) is reported `'inconclusive'` (never `'proved'`).
    - `OwnershipFences.tla` checks both stale-read rejection through A→B→A changes and non-interference from unrelated cache maintenance. Mutations refute value-only guards and guards tied to cache identity. Tendriller checks the corresponding metadata transitions and real admission notifications against DO storage.
    - `ControlMirrorDelivery.tla` checks durable intent, revision-fenced remote writes and revision-bound acknowledgments through arbitrary completion order, duplication, failure and crash (three committed revisions, including an A→B→A value cycle). Mutation checks refute unfenced writes, stale acknowledgments and non-durable intent. Tendriller exercises the corresponding SQL and transaction boundaries against real D1/DO storage; the model is a bounded protocol abstraction, not a proof of its adapter implementation.
-   - `ProtocolSafetyJournal.tla` models durable state and signing intent before publication, fencing, restart and application rollback; mutation checks expose the unsafe orderings. `ProtocolRetirement.tla` separately checks two positions, two candidate values and owner takeover across independently committed retirement fences and archive chunks. Its acceptance input assumes an already verified certificate. Mutations refute new signing below the fence, a decreasing fence and archival before fencing; application restore never alters signing history.
    - `SequenceProofComposition.tla` requires local qualification of the current program semantics in addition to cryptographic validity and source coverage. A frozen historical receipt does not qualify changed native authorization semantics; the mutation suite requires that shortcut to be refuted.
 
 2. **Layer 2 — Off-Log Cryptographic Protocol Models (`specs/crypto/`, run via `pnpm verify:crypto`):**
@@ -65,7 +64,7 @@ Defined in `@chronolog/records` (`verification-objects.ts`):
    - Real Rust Stateright adapters execute the production `RaftHost` (raft-rs) and `BftHost` (Malachite), not independent toy consensus implementations. The bounded Raft run explores 1,241 unique states through depth 7 after an elected-leader/proposal seed, with reordering, loss, duplication and one crash. The BFT run explores 37,460 states through depth 7 with authenticated vote scheduling and crash/recovery; adversarial tests also cover equivocation, withholding, invalid signatures and unavailable candidates. These are bounded safety/reachability checks, not unbounded liveness proofs; see [precise bounds and commands](../protocols/README.md).
    - Reusable discrete-event `DstCluster` (virtual clock skew, partitionable/lossy/reordering network, sudden crash & cold store reopen, blind-host parity, Byzantine removed-admin forged snapshots, mid-replay CAS GC with late backdated ops, offline epoch rotation + reconnect rewrap) with closed-loop TLA+ trace validation.
 4. **Layer 4 — Real Dependent-Type Lean 4 WASI Kernel (`@chronolog/verify/lean`, `specs/lean/`):**
-   - Unbounded Lean 4 core theorems (`specs/lean/ChronologCore.lean`, 27 theorems verified zero-`sorry` under Lean 4 v4.36.0) exported to `specs/lean/chronolog-core.export` (441 declarations, Lean export 3.1.0), including computation/evidence identity separation, deterministic cuts, checkpoint continuation, rejection atomicity and request-ledger preservation. These prove the stated abstract contracts, not source-level equivalence of the complete TypeScript/Rust implementation. The generated export is checked byte-for-byte by `pnpm verify:lean-export`, alongside reducer proof fixtures (`specs/lean/LedgerProofV1.lean` / `LedgerProofV2.lean` → `ledger-v1.export` / `ledger-v2.export`).
+   - Unbounded Lean 4 core theorems (`specs/lean/ChronologCore.lean`, 43 theorems verified zero-`sorry` under Lean 4 v4.36.0) exported to `specs/lean/chronolog-core.export` (Lean export 3.1.0), including computation/evidence identity separation, deterministic cuts, checkpoint continuation, rejection atomicity, request-ledger preservation, monotonic post-genesis consensus activation, epoch handover, closed-prefix stability, and unbounded effect-delivery at-most-once safety. These prove the stated abstract contracts, not source-level equivalence of the complete TypeScript/Rust implementation. The generated export is checked byte-for-byte by `pnpm verify:lean-export`, alongside reducer proof fixtures (`specs/lean/LedgerProofV1.lean` / `LedgerProofV2.lean` → `ledger-v1.export` / `ledger-v2.export`).
    - Real upstream Rust `nanoda_lib` v0.4.33 dependent-type Lean 4 kernel compiled to `wasm32-wasip1` (`specs/lean/wasi-checker/` → `packages/verify/wasm/nanoda-lean4.wasm`, SHA-256 pinned in `NANODA_VERIFIER_DESCRIPTOR.files`) and executed by `verifyLeanCertificate()` / `createLeanCertDerivationRunner()` inside fuel-metered `wasi-cas-v1` (both dynamic and zero-`fs` static precompiled `WebAssembly.Module` paths).
    - For reducer `lean-cert` proofs, `nanoda-lean4.wasm` checks both theorem namespace (`Chronolog.Verified.<exportName>.*`) and `BIND_CONST` string definitions (`Chronolog.Verified.<exportName>.contractHash` and `bodyHash`) inside the type-checked export. Note on scope: Stage A currently checks `//@` contract + normalized body hash linkage to the Lean export rather than performing a verified TypeScript-to-Lean AST translation; semantic equivalence between JS body and Lean model remains under reviewer/quorum audit unless a future verified translator is pinned as `translatorRef`.
 
@@ -75,7 +74,7 @@ Defined in `@chronolog/records` (`verification-objects.ts`):
 pnpm test:fast                        # Serial full suite, including scale histories with unchanged limits
 pnpm test                             # Runs Layer 1 TLA+ specs, fast-check equivalence, islands, DST, and on-log seal suites
 pnpm test:verify-determinism --require-browser # Node x2 + Chromium: verifier hashes, retirement model, production revision and effect IDs
-pnpm verify:lean-export               # Checks all 27 exported core theorems against the checked Lean source
+pnpm verify:lean-export               # Checks all 43 exported core theorems against the checked Lean source
 pnpm test:protocols                   # Native protocol integration (requires the pinned Rust toolchain)
 pnpm verify:lean                      # Machine-checks all unbounded theorems in specs/lean/ChronologCore.lean (Lean 4)
 pnpm verify:crypto                    # Requires all native tools and successful proof verdicts
@@ -83,7 +82,7 @@ pnpm verify:crypto --require-tools    # Requires all native proofs; counterexamp
 pnpm verify:crypto --allow-missing-tools # Partial diagnostic only; missing tools report INCOMPLETE
 ```
 
-The package/browser workflow installs Chromium and runs the required-browser determinism gate. It compares exact verification artifact hashes for property verification and bounded TLA+ (including signing retirement), plus a production application revision, request-conflict outcomes and stable effect identities. Every verifier result must have the expected successful verdict before its hash is compared. A missing browser fails that gate; the optional local invocation without `--require-browser` reports an explicit skip. Shared-store isolation and ownership checks exercise generated private DAGs, independent log grants, interrupted publication, and competing garbage collection. Peer-round verification delays fact export and background materialization to check that completion cannot overtake required processing. Key-publication checks collect during generated rotations, admissions, and removals, including tree and bucketed flat grants. Read-lane checks suspend replay while queries and multi-topic descriptions capture one committed revision, advance the state, and collect old graphs only after every captured reader releases them.
+The package/browser workflow installs Chromium and runs the required-browser determinism gate. It compares exact verification artifact hashes for property verification and bounded TLA+ (including shared-fence atomic publication), plus a production application revision, request-conflict outcomes and stable effect identities. Every verifier result must have the expected successful verdict before its hash is compared. A missing browser fails that gate; the optional local invocation without `--require-browser` reports an explicit skip. Shared-store isolation and ownership checks exercise generated private DAGs, independent log grants, interrupted publication, and competing garbage collection. Peer-round verification delays fact export and background materialization to check that completion cannot overtake required processing. Key-publication checks collect during generated rotations, admissions, and removals, including tree and bucketed flat grants. Read-lane checks suspend replay while queries and multi-topic descriptions capture one committed revision, advance the state, and collect old graphs only after every captured reader releases them.
 
 ### Provisional presentation boundary
 
@@ -106,8 +105,15 @@ message scheduling, timers and recovery; they do not replace either consensus al
 a separate TypeScript model. The checked state counts and bounded schedules are listed in
 Layer 3 above and in [the protocol README](../protocols/README.md).
 
-Native integration exercises the same candidate preparation and execution used by ordinary
-materialization, verifies executed-revision attestations, and installs accepted frontiers through
-the durable adoption API. A passing engine model alone does not qualify transport, data serving,
-execution certification or a deployment's authority configuration. Runtime integration gates
-therefore remain distinct from model exploration and from the portable certificate verifier.
+The optional session driver supplies ordinary input-settlement evidence to the same admission and
+application executor used without consensus. Native and WASI transports wrap one production Rust
+`StepMachine`; a yielded persistence effect must be acknowledged after strict journal storage before
+any dependent transition can run. `step_stateright.rs` explores that actual machine under bounded
+crash, durability and acknowledgment schedules, including an unsafe publication-order mutation.
+Runtime integration tests separately exercise signed transport, source authorization, input
+availability, epoch changes, fresh quorum read barriers and captured application views. An engine
+model alone does not qualify those surrounding interfaces or a deployment's authority configuration.
+
+The retired certificate/adoption facade and its `ProtocolSafetyJournal`/`ProtocolRetirement` models
+are no longer part of the assurance inventory. Selected TLA+ and Lean contracts remain explicit
+abstractions; passing their checks does not prove refinement of all TypeScript or Rust code.

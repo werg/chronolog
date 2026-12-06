@@ -100,17 +100,13 @@ describe('exact-cut production interpretation', () => {
     } finally { sandbox.dispose(); f.kernel.dispose() }
   })
 
-  it('refuses private custom interpretation until each owner has scoped inputs and context', async () => {
+  it('opens private custom interpretation with domain-scoped execution', async () => {
     const f = await fixture('export default { derive(input) { return { commands: input.facts.map(f => f.id), context: {} }; } }')
     try {
       for (const blindHostMode of [false, true]) {
-        expect(() => new TopicKernel({ genesis: { ...f.genesis, privateLog: true }, cas: f.cas, blindHostMode }))
-          .toThrow('UNSUPPORTED_INTERPRETATION_SCOPE:private-program-requires-scoped-owner')
+        const kernel = new TopicKernel({ genesis: { ...f.genesis, privateLog: true }, cas: f.cas, blindHostMode })
+        try { await kernel.materialize([]); expect(kernel.revision().complete).toBe(true) } finally { kernel.dispose() }
       }
-      // A caller-controlled export name cannot masquerade as the pinned standard program.
-      expect(() => new TopicKernel({ genesis: { ...f.genesis, privateLog: true,
-        interpretation: { ...f.genesis.interpretation!, export: 'chronological' } }, cas: f.cas }))
-        .toThrow('UNSUPPORTED_INTERPRETATION_SCOPE')
     } finally { f.kernel.dispose() }
   })
 

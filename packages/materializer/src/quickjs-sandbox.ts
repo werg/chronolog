@@ -24,6 +24,7 @@ import {
   checkRuntimeManifestCompatibility,
   assertValidReducersConfig,
   canonicalEventPayload,
+  canonicalJson,
   DEFAULT_RUNTIME_MANIFEST,
   isControlTopic,
   normalizeJsonValue,
@@ -63,7 +64,7 @@ import { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRunt
 export { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
 
 export const QUICKJS_RUNTIME_ID = DEFAULT_RUNTIME_MANIFEST.js
-export const CRYPTO_BUILTIN_ID = 'crypto@4'
+export const CRYPTO_BUILTIN_ID = 'crypto@5'
 
 /** Verified P-256 results the `chronolog:crypto` builtin remembers (ML-DSA-65 results live in `verifyMLDSA65Sync`). */
 const VERIFY_MEMO_ENTRIES = 8192
@@ -295,8 +296,12 @@ export interface AssumptionFailureInfo {
 }
 
 export interface ReducerInvocationInput {
+  /** Immutable genesis dependency restriction, inherited by every nested invocation. */
+  readonly executionEnvironment?: 'on-log' | undefined
   /** Exact immutable context produced by the interpretation program; never ambient host state. */
   readonly interpretationContext?: JsonValue | undefined
+  /** Public context for a nested control query originating in a private interpreter domain. */
+  readonly publicInterpretationContext?: JsonValue | undefined
   /** Logical request identity for pure stable effect IDs; never a release authorization. */
   readonly effectIdentity?: InvocationEffectIdentity | undefined
   readonly keyExposureValues?: Readonly<Record<string, JsonValue>> | undefined
@@ -357,7 +362,16 @@ export interface ReducerInvocationInput {
     readonly visibility: 'public' | 'encrypted'
     readonly outcome: 'accepted' | 'rejected'
     readonly rejectionCode: string | null
-  }[]
+  }[] | (() => readonly {
+    readonly seq: number
+    readonly opId: string
+    readonly author: string
+    readonly operationId: string
+    readonly authorTimestampMs: number
+    readonly visibility: 'public' | 'encrypted'
+    readonly outcome: 'accepted' | 'rejected'
+    readonly rejectionCode: string | null
+  }[])
   /** Visible topic states; read lazily by `ctx.topic()` / `ctx.query()` through host calls. */
   readonly topics: Readonly<Record<string, JsonValue>>
   /** The topic binding's `config`, exposed deep-frozen as `ctx.config`. */
@@ -399,7 +413,7 @@ export function sha256(input) { return input instanceof Uint8Array ? _sha256(Arr
 export function hmacSha256(keyHex, message) { return _hmacSha256(keyHex, message); }
 export function verifyMLDSA65(pubKeyHex, message, sigHex) { return _verifyMLDSA65(pubKeyHex, message, sigHex); }
 export function verifyP256(pubKeyHex, message, sigHex, format) { return _verifyP256(pubKeyHex, message, sigHex, _Str(format)); }
-export function canonicalJson(value) { return _canonicalJson(value); }
+export function canonicalJson(value, limits) { return limits === undefined ? _canonicalJson(value) : _canonicalJson(value, limits); }
 export function applicationEffectId(request, slot, generation = 0) { return _applicationEffectId(request, slot, generation); }
 export function commandRequestKey(request) { return _commandRequestKey(request); }
 `
@@ -537,8 +551,8 @@ function configJson(value: unknown): string {
 function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string): string {
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   return JSON.stringify([
-    depth, input.local === true, input.closedImports === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
-    input.maxMemoryBytes, input.maxFuel, jsonDigest(input.state).hash, configJson(input.observationValues), configJson(input.keyExposureValues), configJson(input.interpretationContext),
+    depth, input.local === true, input.closedImports === true, input.executionEnvironment, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
+    input.maxMemoryBytes, input.maxFuel, jsonDigest(input.state).hash, configJson(input.observationValues), configJson(input.keyExposureValues), configJson(input.publicInterpretationContext === undefined ? input.interpretationContext : [input.interpretationContext ?? null, input.publicInterpretationContext]),
   ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) + '\u0000' + payloadJson
 }
 
@@ -671,6 +685,8 @@ export async function loadQuickJsModule(wasmModule?: WebAssembly.Module): Promis
 interface StackLatch {
   exhausted: boolean
   corrupted: boolean
+  /** Shared with nested queries: catching a forbidden dependency cannot turn it into a result. */
+  forbiddenDependency: string | undefined
 }
 
 /** Uncatchable host-level signal that the invocation's stack is exhausted (see `QUICKJS_STACK_BYTES`). */
@@ -899,7 +915,7 @@ export class QuickJsSandbox {
           }
           const qjs = await loadQuickJsModule(this.#wasmModule)
           if (this.#vmImages) await Promise.all([ensureVmImageSlot(this.#wasmModule, 0), ensureVmImageSlot(this.#wasmModule, 1)])
-          const result = this.#invokeSync(qjs, input, 0, fuel, { exhausted: false, corrupted: false })
+          const result = this.#invokeSync(qjs, input, 0, fuel, { exhausted: false, corrupted: false, forbiddenDependency: undefined })
           if (fuel.stuck) throw new ReducerStuckError()
           return result
         } catch (err) {
@@ -947,6 +963,7 @@ export class QuickJsSandbox {
     const nestedPartition: CasPartition = (readPartition === 'public' || isControlTopic(topicName)) ? 'public' : input.casPartition
     const nestedPublicOnly = input.publicOnly || (input.casPartition !== 'public' && nestedPartition === 'public')
     const nestedInput: ReducerInvocationInput = {
+      executionEnvironment: input.executionEnvironment,
       imports: input.imports,
       builtins: input.builtins,
       ...(input.topicBindings === undefined ? {} : { topicBindings: input.topicBindings }),
@@ -955,7 +972,8 @@ export class QuickJsSandbox {
       exportName: binding.export ?? 'default',
       method: 'query',
       logId: input.logId,
-      interpretationContext: input.interpretationContext,
+      interpretationContext: nestedPublicOnly ? input.publicInterpretationContext ?? input.interpretationContext : input.interpretationContext,
+      publicInterpretationContext: input.publicInterpretationContext,
       effectIdentity: input.effectIdentity,
       observationValues: input.observationValues,
       keyExposureValues: input.keyExposureValues,
@@ -1032,7 +1050,7 @@ export class QuickJsSandbox {
     input: ReducerInvocationInput,
     depth: number,
     fuel: FuelMeter,
-    stack: StackLatch = { exhausted: false, corrupted: false },
+    stack: StackLatch = { exhausted: false, corrupted: false, forbiddenDependency: undefined },
     purity?: PurityProbe,
   ): ReducerInvocationResult {
     try {
@@ -1155,29 +1173,40 @@ export class QuickJsSandbox {
     try {
       // Deterministic fuel metering: one unit per interrupt tick (the tick counter lives in the fresh
       // context, so tick positions are identical on every replica). Wall clock only for local reads.
-      const interrupt = (): boolean => {
-        if (interruption !== null || fuel.exhausted || stack.exhausted || memoryExceeded) return true
-        try { fuel.charge(1) } catch { return true }
-        // QuickJS's own limit cannot see most bytes in this build (see `heapUsedBytes`), so the heap
-        // is measured here, at deterministic fuel positions: every power of two up to 64, then every
-        // 64 ticks. A run whose live heap outgrows the limit stops at the next measurement instead
-        // of growing the wasm heap to gigabytes first. The limit binds the live heap at those
-        // positions: memory freed again between two of them (QuickJS frees by reference count) is
-        // not seen.
-        // Over the limit, a full GC first: only live data decides.
-        const used = fuel.used
-        if ((used <= MEMORY_CHECK_TICKS ? (used & (used - 1)) === 0 : used % MEMORY_CHECK_TICKS === 0) &&
-            heapUsedBytes(runtime) > input.maxMemoryBytes &&
-            !(collectGarbage(runtime, ctx, input.maxMemoryBytes) && heapUsedBytes(runtime) <= input.maxMemoryBytes)) {
-          memoryExceeded = true
-          return true
+      const onLogOnly = input.executionEnvironment === 'on-log'
+      const interrupt = onLogOnly
+        ? (): boolean => {
+          if (interruption !== null || fuel.exhausted || stack.exhausted || memoryExceeded || stack.forbiddenDependency !== undefined) return true
+          try { fuel.charge(1) } catch { return true }
+          const used = fuel.used
+          if ((used <= MEMORY_CHECK_TICKS ? (used & (used - 1)) === 0 : used % MEMORY_CHECK_TICKS === 0) &&
+              heapUsedBytes(runtime) > input.maxMemoryBytes &&
+              !(collectGarbage(runtime, ctx, input.maxMemoryBytes) && heapUsedBytes(runtime) <= input.maxMemoryBytes)) {
+            memoryExceeded = true
+            return true
+          }
+          if (local && Date.now() > deadline) {
+            timedOut = true
+            return true
+          }
+          return false
         }
-        if (local && Date.now() > deadline) {
-          timedOut = true
-          return true
+        : (): boolean => {
+          if (interruption !== null || fuel.exhausted || stack.exhausted || memoryExceeded) return true
+          try { fuel.charge(1) } catch { return true }
+          const used = fuel.used
+          if ((used <= MEMORY_CHECK_TICKS ? (used & (used - 1)) === 0 : used % MEMORY_CHECK_TICKS === 0) &&
+              heapUsedBytes(runtime) > input.maxMemoryBytes &&
+              !(collectGarbage(runtime, ctx, input.maxMemoryBytes) && heapUsedBytes(runtime) <= input.maxMemoryBytes)) {
+            memoryExceeded = true
+            return true
+          }
+          if (local && Date.now() > deadline) {
+            timedOut = true
+            return true
+          }
+          return false
         }
-        return false
-      }
 
       // Scoped 2-argument Module Normalizer + Hash-Pinned Package/Module Loader
       const [load, normalize] = [
@@ -1413,8 +1442,15 @@ export class QuickJsSandbox {
           }
         }
 
-        // Verified cross-log sub-state query against a pinned snapshot inside $mounts!
+        const requireExternalDependency = (capability: string): void => {
+          if (input.executionEnvironment === 'on-log') {
+            stack.forbiddenDependency ??= capability
+            throw new Error('EXECUTION_EXTERNAL_DEPENDENCY_FORBIDDEN')
+          }
+        }
+        // Explicit foreign snapshot queries are unavailable in an on-log execution environment.
         const queryMount = (mountName: string, topicName: string, inputJson: string): JsonValue => {
+          requireExternalDependency('ctx.mountQuery')
           if (depth >= 4) throw new Error('TOPIC_QUERY_DEPTH_EXCEEDED')
           const rawQueryInput = JSON.parse(inputJson) as unknown
           const mountsTopic = input.topics.$mounts
@@ -1457,6 +1493,7 @@ export class QuickJsSandbox {
           let nestedRes: ReducerInvocationResult
           try {
             nestedRes = this.#invokeSync(qjs, {
+              executionEnvironment: input.executionEnvironment,
               imports: mountedReducers.imports,
               builtins: mountedReducers.runtime.builtins,
               topicBindings: mountedReducers.topics,
@@ -1556,9 +1593,18 @@ export class QuickJsSandbox {
           return memoVerify(`p256-${format}:${pubHex}:${sigHex}`, msgBytes, () => verifyP256Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex), format)) ? ctx.true : ctx.false
         })
 
-        bindFn('canonicalJson', (valH) => {
-          const val = normalizeJsonValue(exactDump(valH))
-          const text = canonicalEventPayload(val)
+        bindFn('canonicalJson', (valH, limitsH) => {
+          let text: string
+          if (limitsH === undefined || ctx.typeof(limitsH) === 'undefined') text = canonicalEventPayload(normalizeJsonValue(exactDump(valH)))
+          else {
+            const raw = exactDump(limitsH)
+            if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('CANONICAL_JSON_LIMITS_INVALID')
+            const limits = raw as Record<string, unknown>
+            const bounds = { maxBytes: 2 * 1024 * 1024, maxNodes: 65_536, maxDepth: 32 }
+            if (Object.keys(limits).length !== 3 || Object.entries(bounds).some(([key, bound]) =>
+              !Number.isSafeInteger(limits[key]) || (limits[key] as number) < 1 || (limits[key] as number) > bound)) throw new Error('CANONICAL_JSON_LIMITS_INVALID')
+            text = canonicalJson(exactDump(valH) as JsonValue, limits as unknown as typeof bounds)
+          }
           chargeBytes(text.length)
           return ctx.newString(text)
         })
@@ -1675,7 +1721,13 @@ export class QuickJsSandbox {
               }
               return cachedTopicsList
             },
-            ...(depth === 0 && input.local === true && input.method === 'query' && input.readOnly && input.historyRows !== undefined ? { history: input.historyRows } : {}),
+            ...(depth === 0 && input.local === true && input.method === 'query' && input.readOnly && input.historyRows !== undefined
+              ? {
+                get history() {
+                  return typeof input.historyRows === 'function' ? input.historyRows() : input.historyRows!
+                },
+              }
+              : {}),
           }
           bindFn('sqlOpen', (rootH) => {
             const rawRoot = exactDump(rootH)
@@ -1811,8 +1863,9 @@ export class QuickJsSandbox {
 
         // ctx: same members, order, freezing and coercions as the former in-VM stub, built from host
         // functions (created in phase 1) so nothing has to be compiled per invocation.
-        ctxMethod('keyExposures', (groupH, commitmentH, verifyKeyH) => {this.#onKeyExposureRead?.();return vmView(input.keyExposureValues?.[keyExposureKey(vmString(groupH),vmString(commitmentH),vmString(verifyKeyH))] ?? [])})
+        ctxMethod('keyExposures', (groupH, commitmentH, verifyKeyH) => {requireExternalDependency('ctx.keyExposures');this.#onKeyExposureRead?.();return vmView(input.keyExposureValues?.[keyExposureKey(vmString(groupH),vmString(commitmentH),vmString(verifyKeyH))] ?? [])})
         ctxMethod('observe', (sourceH, projectionH) => {
+          requireExternalDependency('ctx.observe')
           const source = vmString(sourceH)
           const projection = normalizeObservationProjection(JSON.parse(vmStringifyInput(projectionH)) as unknown)
           const key = observationContextKey(source, projection)
@@ -2031,6 +2084,10 @@ export class QuickJsSandbox {
           strRes.value.dispose()
           return { kind: 'ok', json }
         })()
+        if (stack.forbiddenDependency !== undefined) {
+          if (runResult.kind === 'error') runResult.error.dispose()
+          return { ok: false, code: 'execution:external_dependency', detail: `${stack.forbiddenDependency} is unavailable in the on-log execution environment` }
+        }
         if (runResult.kind === 'error') {
           const dumped = ctx.dump(runResult.error) as unknown
           runResult.error.dispose()
@@ -2100,7 +2157,7 @@ export class QuickJsSandbox {
       throw err
     } finally {
       cell.call = UNBOUND_CALL
-      if (timedOut || fuel.exhausted || interruption !== null || stack.exhausted || memoryExceeded) healthy = false
+      if (timedOut || fuel.exhausted || interruption !== null || stack.exhausted || stack.forbiddenDependency !== undefined || memoryExceeded) healthy = false
       if (slot !== undefined) {
         slot.busy = false
         if (stack.corrupted) retireVmImageSlot(slot)

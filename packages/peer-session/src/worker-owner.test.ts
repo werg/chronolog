@@ -308,3 +308,20 @@ it('named-command attachments cannot author raw operations through forwarded met
   const queriesOnly = await fixture({ capabilities: ['queries'] })
   await expect(queriesOnly.client.groups.create({ members: [] })).rejects.toThrow('ENDPOINT_CAPABILITY_FORBIDDEN')
 })
+
+
+it('forwards opt-in live witnesses only to attachments allowed to export and read complete owner data', async () => {
+  const allowed = await fixture(), operation = await allowed.client.command('say', 'shared witness')
+  await operation.materialized()
+  const witness = await allowed.client.createWitness({ queries: [] })
+  expect(witness.kind).toBe('created')
+  if (witness.kind === 'created') expect(witness.witness.proposal.facts).toHaveLength(1)
+  for (const policy of [
+    { capabilities: ['queries'] as const },
+    { capabilities: ['replication'] as const },
+    { capabilities: ['replication','queries'] as const, queries: [] },
+  ]) {
+    const restricted = await fixture(policy)
+    await expect(restricted.client.createWitness({ queries: [] })).rejects.toThrow(/ENDPOINT_(CAPABILITY|QUERY)_FORBIDDEN/)
+  }
+})
