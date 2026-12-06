@@ -100,7 +100,7 @@ describe('snapshot computation requires original facts', () => {
     const f=await fixture(true), member=await openApplicationDevice({store:new MemoryBytesStore(),create:true})
     await (await f.source.admitMember({publicKey:member.identity.publicKey,wrapKey:member.wrapKey.publicKey,reader:true,writer:true})).materialized()
     const opened=(await openSnapshotBundle((await f.source.exportControlSnapshot())!,f.source.logId,true,()=>undefined))!
-    const pending=await encodeSnapshotBundle({logId:f.source.logId,scope:'control',cache:{...opened.cache,frontierOpIds:[...opened.cache.frontierOpIds,'ab'.repeat(32)]},casNodes:opened.casNodes,partitions:opened.header.partitions,envelopes:opened.header.envelopes,evidence:opened.header.evidence,sealer:f.owner.identity})
+    const pending=await encodeSnapshotBundle({logId:f.source.logId,partition:'public',cache:{...opened.cache,frontierOpIds:[...opened.cache.frontierOpIds,'ab'.repeat(32)]},casNodes:opened.casNodes,partitions:opened.header.partitions,envelopes:opened.header.envelopes,evidence:opened.header.evidence,sealer:f.owner.identity})
     const recipient=await f.open()
     expect(await recipient.importControlSnapshot(pending)).toBe(true)
     await recipient.mergeFacts(await f.source.exportFacts())

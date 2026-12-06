@@ -1,4 +1,4 @@
-import type { EventPayload, JsonValue, OperationAssumptionsConfig, OperationAttestation } from '@chronolog/protocol'
+import type { ReplayPartition, EventPayload, JsonValue, OperationAssumptionsConfig, OperationAttestation } from '@chronolog/protocol'
 import type { RefutedTopicBindingInfo, SqliteQueryResult } from '@chronolog/materializer'
 
 export interface MaterializedRevision {
@@ -155,7 +155,7 @@ export interface SessionStatus {
   readonly snapshotRejections?: readonly {
     readonly kind: 'snapshot_rejected'
     /** `state` (an application snapshot) or `control` (a control bundle). */
-    readonly scope: 'state' | 'control'
+    readonly partition: ReplayPartition
     readonly sealer: string
     readonly frontier: { readonly opCount: number; readonly maxTimestampMs: string; readonly stateRoot: string; readonly historyDigest: string }
     readonly reason: 'replay_mismatch'

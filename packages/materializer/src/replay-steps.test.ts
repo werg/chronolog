@@ -67,7 +67,7 @@ async function forgedSteps(f: Fixture, every: number, bad: number, omit?: number
     const last = chunk[chunk.length - 1]!
     const leaf = {
       format: REPLAY_STEP_FORMAT, index: i, count, last: [last.core.authorTimestampMs.toString(), bytesToHex(last.core.author), bytesToHex(last.opId)],
-      stateRoot: state.stateRoot, state: await putReplayState(f.cas, f.genesis, state, 'state', 'public'),
+      stateRoot: state.stateRoot, state: await putReplayState(f.cas, f.genesis, state, 'log', 'public'),
       chunk: await putReplayHistory(f.cas, chunk.map(entry => ({ signed: f.signed.get(bytesToHex(entry.opId))! })), 'public'),
     }
     leaves.push(casRef(await f.cas.put(encodeRecord(leaf), [parseCasRef(leaf.state), parseCasRef(leaf.chunk)], 'public')))

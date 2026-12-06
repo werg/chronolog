@@ -1,4 +1,5 @@
-import type { ApplicationSession, FactScope, FactsDelta, SessionCasNode } from './session.js'
+import type { CasPartition } from '@chronolog/records'
+import type { ApplicationSession, FactsDelta, SessionCasNode } from './session.js'
 import type { FramedPeerConnection } from '@chronolog/records'
 import type {
   InBandSignalingHandle, InBandSignalingOptions, PeerMediaController,
@@ -127,12 +128,12 @@ type Message =
   | { readonly kind: 'hello'; readonly value: Signed<Hello> }
   | { readonly kind: 'proof'; readonly value: Signed<Proof> }
   /** Reconciliation step of round `round` (owned by the side that started it). */
-  | { readonly kind: 'recon'; readonly round: string; readonly scope: FactScope; readonly owner: boolean; readonly ranges: readonly ReconcileRange[] }
+  | { readonly kind: 'recon'; readonly round: string; readonly partition: CasPartition; readonly owner: boolean; readonly ranges: readonly ReconcileRange[] }
   /** Owner finished round `round`; the peer acks once everything sent before it is merged. */
-  | { readonly kind: 'recon-end'; readonly round: string; readonly scope: FactScope }
+  | { readonly kind: 'recon-end'; readonly round: string; readonly partition: CasPartition }
   /** Initial reconciliation done (sent by the initiator). */
   | { readonly kind: 'ready' }
-  | { readonly kind: 'want'; readonly requestId: string; readonly scope: FactScope; readonly ids: readonly string[] }
+  | { readonly kind: 'want'; readonly requestId: string; readonly partition: CasPartition; readonly ids: readonly string[] }
   /** Facts batch; a non-empty requestId answers a `want` (sent once, on the final batch). */
   | { readonly kind: 'facts'; readonly requestId: string; readonly facts: WireFacts }
   | { readonly kind: 'cas-want'; readonly requestId: string; readonly hashes: readonly string[]; readonly subgraph?: boolean }
@@ -397,28 +398,28 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       }
       await sent
     }
-    const pushIds = (scope: FactScope, ids: readonly string[]): Promise<void> => {
-      if (ids.length === 0 || (scope === 'private' && !privateAllowed())) return Promise.resolve()
-      return session.exportFactsById(scope, ids).then(sendFactBatches)
+    const pushIds = (partition: CasPartition, ids: readonly string[]): Promise<void> => {
+      if (ids.length === 0 || (partition === 'private' && !privateAllowed())) return Promise.resolve()
+      return session.exportFactsById(partition, ids).then(sendFactBatches)
     }
     // Preparing local bytes may yield, but every selected fact must enter the ordered outbox
     // before the reconciliation reply that accounts for it. Do not wait for wire drain here:
     // the receive pump must remain available while the peer is sending its own fact batches.
-    const queueFactIds = async (scope: FactScope, ids: readonly string[], requestId = ''): Promise<void> => {
-      const allowed = scope === 'public' || privateAllowed()
-      const facts = allowed ? await session.exportFactsById(scope, ids) : { publicOps: [], encryptedEnvelopes: [], evidence: [] }
+    const queueFactIds = async (partition: CasPartition, ids: readonly string[], requestId = ''): Promise<void> => {
+      const allowed = partition === 'public' || privateAllowed()
+      const facts = allowed ? await session.exportFactsById(partition, ids) : { publicOps: [], encryptedEnvelopes: [], evidence: [] }
       void sendFactBatches(facts, requestId).catch(error => { lifetime.abort(error) })
     }
 
     // ---- live push of new facts (never echo facts back to the link that delivered them) ----
-    const livePending: { scope: FactScope; id: string }[] = []
+    const livePending: { partition: CasPartition; id: string }[] = []
     let liveFlush: Promise<void> | undefined
     const flushLive = (): Promise<void> => liveFlush ??= (async () => {
       try {
         while (livePending.length > 0 && !signal.aborted) {
           const items = livePending.splice(0)
-          await pushIds('public', items.filter(item => item.scope === 'public').map(item => item.id))
-          await pushIds('private', items.filter(item => item.scope === 'private').map(item => item.id))
+          await pushIds('public', items.filter(item => item.partition === 'public').map(item => item.id))
+          await pushIds('private', items.filter(item => item.partition === 'private').map(item => item.id))
         }
       } finally { liveFlush = undefined }
     })()
@@ -427,8 +428,8 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       for (const item of delta.items) {
         if (item.source === connectionId) continue
         if (item.source === undefined) hasOutOfBand = true
-        if (item.scope === 'private' && !privateAllowed()) continue
-        livePending.push({ scope: item.scope, id: item.id })
+        if (item.partition === 'private' && !privateAllowed()) continue
+        livePending.push({ partition: item.partition, id: item.id })
       }
       if (livePending.length > 0) void flushLive().catch(() => close())
       if (hasOutOfBand && memberVerified) queueOutOfBandReceipts()
@@ -544,20 +545,20 @@ export async function connectApplicationPeer(session: ApplicationSession, option
     }
 
     // ---- reconciliation rounds ----
-    interface Round { readonly scope: FactScope; outstanding: number; readonly wants: Set<string>; finishing: boolean; ended: boolean; resolve(): void; reject(error: unknown): void }
+    interface Round { readonly partition: CasPartition; outstanding: number; readonly wants: Set<string>; finishing: boolean; ended: boolean; resolve(): void; reject(error: unknown): void }
     const rounds = new Map<string, Round>()
     const wantRequests = new Map<string, string>() // want requestId -> round id
-    const acknowledgements = new Map<string, FactScope>()
-    const acknowledgeRound = (id: string, scope: FactScope): void => {
+    const acknowledgements = new Map<string, CasPartition>()
+    const acknowledgeRound = (id: string, partition: CasPartition): void => {
       const pending = acknowledgements.get(id)
-      if (pending !== undefined) { check(pending === scope, 'PEER_REQUEST_INVALID'); return }
+      if (pending !== undefined) { check(pending === partition, 'PEER_REQUEST_INVALID'); return }
       check(acknowledgements.size < 8, 'PEER_REQUEST_LIMIT')
-      acknowledgements.set(id, scope)
+      acknowledgements.set(id, partition)
       // The responder must also finish processing dependency replies before acknowledging.
       // Keeping this continuation outside the receive pump lets those replies be consumed.
       void settleReceived().then(async () => {
         if (signal.aborted) return
-        if (scope === 'public') {
+        if (partition === 'public') {
           verifyMember()
           // Posted before the ack, so the peer serves it before starting the private round.
           if (session.genesis.privateLog) void requestSnapshot()
@@ -574,18 +575,18 @@ export async function connectApplicationPeer(session: ApplicationSession, option
       void settleReceived().then(async () => {
         if (signal.aborted || rounds.get(id) !== round) return
         round.ended = true
-        await post({ kind: 'recon-end', round: id, scope: round.scope })
+        await post({ kind: 'recon-end', round: id, partition: round.partition })
       }).catch(error => { round.reject(error); lifetime.abort(error) })
     }
-    const applyStep = async (roundId: string, scope: FactScope, ranges: readonly ReconcileRange[], owner: boolean): Promise<void> => {
-      const allowed = scope === 'public' || privateAllowed()
-      const local = allowed ? session.syncFactIds(scope) : undefined
+    const applyStep = async (roundId: string, partition: CasPartition, ranges: readonly ReconcileRange[], owner: boolean): Promise<void> => {
+      const allowed = partition === 'public' || privateAllowed()
+      const local = allowed ? session.syncFactIds(partition) : undefined
       const step = local === undefined ? { reply: ranges.filter(r => !('ids' in r)).map(r => ({ prefix: r.prefix, ids: [] })), push: [], want: [] } : reconcileRanges(local, ranges)
-      if (allowed && step.push.length > 0) await queueFactIds(scope, step.push)
+      if (allowed && step.push.length > 0) await queueFactIds(partition, step.push)
       if (allowed && step.want.length > 0) {
         const requestId = crypto.randomUUID()
         if (owner) { wantRequests.set(requestId, roundId); rounds.get(roundId)?.wants.add(requestId) }
-        void post({ kind: 'want', requestId, scope, ids: step.want })
+        void post({ kind: 'want', requestId, partition, ids: step.want })
       }
       if (owner) {
         // Our round: continue while summaries need answers; id lists still get one (empty) reply.
@@ -593,27 +594,27 @@ export async function connectApplicationPeer(session: ApplicationSession, option
         if (round === undefined) return
         if (step.reply.length > 0) {
           round.outstanding++
-          void post({ kind: 'recon', round: roundId, scope, owner: true, ranges: step.reply })
+          void post({ kind: 'recon', round: roundId, partition, owner: true, ranges: step.reply })
         }
         maybeFinishRound(roundId)
       } else {
         // Peer's round: always answer so the owner can count outstanding exchanges.
-        void post({ kind: 'recon', round: roundId, scope, owner: false, ranges: step.reply })
+        void post({ kind: 'recon', round: roundId, partition, owner: false, ranges: step.reply })
       }
     }
-    const runRound = (scope: FactScope): Promise<void> => {
+    const runRound = (partition: CasPartition): Promise<void> => {
       check(!signal.aborted && rounds.size < 8, 'PEER_REQUEST_LIMIT')
       const id = crypto.randomUUID()
       return new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => { rounds.delete(id); reject(new Error('PEER_SYNC_TIMEOUT')); void close() }, 60_000)
         rounds.set(id, {
-          scope, outstanding: 1, wants: new Set(), finishing: false, ended: false,
+          partition, outstanding: 1, wants: new Set(), finishing: false, ended: false,
           resolve: () => { clearTimeout(timer); rounds.delete(id); resolve() },
           reject: (error) => { clearTimeout(timer); rounds.delete(id); reject(error) },
         })
-        const local = scope === 'private' && !privateAllowed() ? undefined : session.syncFactIds(scope)
+        const local = partition === 'private' && !privateAllowed() ? undefined : session.syncFactIds(partition)
         const root: ReconcileRange = local === undefined ? { prefix: '', count: 0, fp: new Uint8Array(16) } : local.summary('')
-        void post({ kind: 'recon', round: id, scope, owner: false, ranges: [root] })
+        void post({ kind: 'recon', round: id, partition, owner: false, ranges: [root] })
           .catch(error => { rounds.get(id)?.reject(error) })
       })
     }
@@ -680,29 +681,29 @@ export async function connectApplicationPeer(session: ApplicationSession, option
           switch (message.kind) {
             case 'recon': {
               check(typeof message.round === 'string' && message.round.length <= 64 && Array.isArray(message.ranges) && message.ranges.length <= 4096, 'PEER_REQUEST_INVALID')
-              check(message.scope === 'public' || message.scope === 'private', 'PEER_REQUEST_INVALID')
-              if (message.scope === 'private') markPeerVerified()
+              check(message.partition === 'public' || message.partition === 'private', 'PEER_REQUEST_INVALID')
+              if (message.partition === 'private') markPeerVerified()
               const round = rounds.get(message.round)
               // A message flagged owner:false addressed to one of OUR rounds is the peer's reply.
               if (round !== undefined && !message.owner) {
                 round.outstanding--
-                await applyStep(message.round, message.scope, message.ranges, true)
+                await applyStep(message.round, message.partition, message.ranges, true)
               } else {
-                await applyStep(message.round, message.scope, message.ranges, false)
+                await applyStep(message.round, message.partition, message.ranges, false)
               }
               break
             }
             case 'recon-end': {
-              check(typeof message.round === 'string' && message.round.length <= 64 && (message.scope === 'public' || message.scope === 'private'), 'PEER_REQUEST_INVALID')
-              if (message.scope === 'private') markPeerVerified()
-              acknowledgeRound(message.round, message.scope)
+              check(typeof message.round === 'string' && message.round.length <= 64 && (message.partition === 'public' || message.partition === 'private'), 'PEER_REQUEST_INVALID')
+              if (message.partition === 'private') markPeerVerified()
+              acknowledgeRound(message.round, message.partition)
               break
             }
             case 'ready': markPeerVerified(); markReady(); break
             case 'want': {
               check(Array.isArray(message.ids) && message.ids.length <= 100_000, 'PEER_REQUEST_INVALID')
-              check(message.scope === 'public' || message.scope === 'private', 'PEER_REQUEST_INVALID')
-              await queueFactIds(message.scope, message.ids, message.requestId)
+              check(message.partition === 'public' || message.partition === 'private', 'PEER_REQUEST_INVALID')
+              await queueFactIds(message.partition, message.ids, message.requestId)
               break
             }
             case 'facts': {

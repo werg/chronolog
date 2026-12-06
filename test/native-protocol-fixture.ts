@@ -25,7 +25,7 @@ export async function nativeProtocolFixture(setup: { readonly members: number; r
   const genesis = await createLogGenesis({ privateLog: setup.privateLog ?? false, executionEnvironment: 'on-log',
     creator: { publicKey: members[0]!, wrapKey: identities[0]!.device.wrapKey.publicKey, administrator: true, writer: true, reader: true },
     members: identities.slice(1).map((row, index) => ({ publicKey: row.device.identity.publicKey, wrapKey: row.device.wrapKey.publicKey, reader: !setup.blind?.includes(index + 1), writer: false })),
-    consensus: { scope: 'log', members: committee, threshold, driver: { profile: setup.profile, engine: engine.id, faults } },
+    consensus: { partition: 'log', members: committee, threshold, driver: { profile: setup.profile, engine: engine.id, faults } },
     imports: { 'app/value': source }, topics: { values: { module: 'app/value' } } })
   const sessions: ApplicationSession[] = [], drivers: SessionConsensusDriver[] = []
   setup.cleanup(async () => { for (const driver of drivers) driver.close(); for (const session of sessions) await session.close(); for (const row of identities) { await row.device.close(); await row.store.close() } await rm(directory, { recursive: true, force: true }) })

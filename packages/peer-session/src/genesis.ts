@@ -1,4 +1,4 @@
-import type { ConsensusContract, SettlementScope } from '@chronolog/authority/settlement'
+import type { ConsensusContract, Partition } from '@chronolog/authority/settlement'
 import { normalizeAuthorityPolicy, type AuthorityPolicy } from '@chronolog/protocol'
 import { normalizeOutboxPolicy, type OutboxPolicy } from '@chronolog/protocol'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
@@ -190,7 +190,7 @@ export interface BuildersSeed {
 }
 
 export type ConsensusSeed = ConsensusContract | {
-  readonly scope?: SettlementScope
+  readonly partition?: Partition
   readonly members: readonly string[]
   readonly threshold: number
   readonly driver?: JsonValue
@@ -358,9 +358,9 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     }
   }
 
-  let consensusScopes: Record<string, ConsensusContract> | undefined
+  let consensusPartitions: Record<string, ConsensusContract> | undefined
   if (options.consensus !== undefined) {
-    const { normalizeConsensusContract, settlementScopeKey, settlementScopesOverlap } = await import('@chronolog/authority/settlement')
+    const { normalizeConsensusContract, partitionKey, partitionsOverlap } = await import('@chronolog/authority/settlement')
     const seeds: readonly ConsensusSeed[] = Array.isArray(options.consensus) ? options.consensus : [options.consensus]
     if (seeds.length === 0) throw new Error('CONSENSUS_QUORUM_CONFIG_INVALID')
     const resolved: ConsensusContract[] = []
@@ -379,22 +379,22 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
         contract = normalizeConsensusContract({
           format: 'chronolog-consensus-contract/v1',
           epoch: 0,
-          scope: seed.scope ?? 'log',
+          partition: seed.partition ?? 'log',
           verifier: { module: imports['chronolog/settlement'], export: 'default' },
           config: { members: [...membersList], threshold: seed.threshold, ...(seed.driver === undefined ? {} : { driver: seed.driver }) },
         })
       }
       if (contract.epoch !== 0) throw new Error('CONSENSUS_INITIAL_EPOCH_INVALID')
-      if (privateLog && typeof contract.scope === 'object' && contract.scope.kind === 'topics') {
+      if (privateLog && typeof contract.partition === 'object' && contract.partition.kind === 'topics') {
         throw new Error('CONSENSUS_PRIVATE_TOPIC_SCOPE_FORBIDDEN')
       }
       for (const prev of resolved) {
-        if (settlementScopesOverlap(prev.scope, contract.scope)) throw new Error('CONSENSUS_SCOPE_OVERLAP')
+        if (partitionsOverlap(prev.partition, contract.partition)) throw new Error('CONSENSUS_PARTITION_OVERLAP')
       }
       resolved.push(contract)
     }
-    consensusScopes = {}
-    for (const c of resolved) consensusScopes[settlementScopeKey(c.scope)] = c
+    consensusPartitions = {}
+    for (const c of resolved) consensusPartitions[partitionKey(c.partition)] = c
   }
 
   const topicBindings: Record<string, TopicBinding> = {
@@ -484,7 +484,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
     $admission: {
       members,
       admission: admissionPolicy,
-      ...(consensusScopes === undefined ? {} : { consensusScopes: consensusScopes as unknown as JsonValue }),
+      ...(consensusPartitions === undefined ? {} : { consensusPartitions: consensusPartitions as unknown as JsonValue }),
       schedule,
       ...(options.logTargets !== undefined ? { logTargets: options.logTargets as unknown as JsonValue } : options.enableBranches === true ? { logTargets: { sources: [], registryTopic: '$branches' } } : {}),
       ...(options.minClientVersion === undefined ? {} : { minClientVersion: options.minClientVersion }),
@@ -584,7 +584,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
   // the host release's current or historical standard-library registry.
   if (fuel.allowOwnCode) {
     for (const ref of Object.values(imports)) unmetered.add(ref)
-    for (const c of Object.values(consensusScopes ?? {})) unmetered.add(c.verifier.module)
+    for (const c of Object.values(consensusPartitions ?? {})) unmetered.add(c.verifier.module)
   }
   for (const [topicName, binding] of Object.entries(topicBindings)) {
     const explicit = topicName.startsWith('$') ? undefined : options.topics?.[topicName]?.fuel
@@ -609,7 +609,7 @@ export async function createLogGenesis(options: CreateLogGenesisOptions): Promis
   }
   if (interpretationFuel !== 'inherit' && interpretationFuel.mode === 'unmetered' &&
       (fuel.allowOwnCode || Object.values(STANDARD_IMPORT_REFS).includes(interpretation.module))) unmetered.add(interpretation.module)
-  const verifierFuel = consensusScopes === undefined ? 'inherit' : fuel.control
+  const verifierFuel = consensusPartitions === undefined ? 'inherit' : fuel.control
   const fuelPolicyUsed = verifierFuel !== 'inherit' || interpretationFuel !== 'inherit' || unmetered.size > 0 || Object.values(topicBindings).some(b => b.fuel !== undefined)
   initialTopics.$reducers = {
     runtime: runtime as unknown as JsonValue,

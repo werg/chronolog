@@ -1,3 +1,4 @@
+import type { ReplayPartition } from '@chronolog/protocol'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createSigningIdentity, decodeRecord, encodeRecord } from '@chronolog/authority'
 import type { ComputationResult } from '@chronolog/protocol'
@@ -20,9 +21,9 @@ async function member() {
 }
 type Member = Awaited<ReturnType<typeof member>>
 
-async function fixture(scope: 'state' | 'control') {
+async function fixture(scope: ReplayPartition) {
   const [author, writer, visitor, otherAdmin] = await Promise.all([member(), member(), member(), member()])
-  const privateLog = scope === 'control'
+  const privateLog = scope === 'public'
   const created = await createLogGenesis({
     creator: { publicKey: author.identity.publicKey, wrapKey: author.wrap.publicKey, reader: true, writer: true, administrator: true },
     members: [writer, visitor, otherAdmin].map(m => ({ publicKey: m.identity.publicKey, wrapKey: m.wrap.publicKey, reader: true, writer: true, administrator: m === otherAdmin })),
@@ -43,10 +44,10 @@ async function fixture(scope: 'state' | 'control') {
     await (await source.admitMember({ publicKey: added.identity.publicKey, wrapKey: added.wrap.publicKey, reader: true, writer: false, authorTimestampMs: 1000n })).materialized()
   }
   await (await source.command('set', { key: 'note', value: 7 }, { authorTimestampMs: 2000n })).materialized()
-  const bundle = (scope === 'state'
+  const bundle = (scope === 'log'
     ? await source.exportMaterializedSnapshot({ includeDerivation: true })
     : await source.exportControlSnapshot({ includeDerivation: true }))!
-  const facts = scope === 'state' ? await source.exportFacts() : await source.exportPublicControlFacts()
+  const facts = scope === 'log' ? await source.exportFacts() : await source.exportPublicControlFacts()
   const mergedFacts = { publicOps: facts.publicOps, encryptedEnvelopes: [], casNodes: facts.casNodes, retentions: [], evidence: [] }
   return { scope, privateLog, created, author, writer, visitor, otherAdmin, source, open, bundle, facts: mergedFacts }
 }
@@ -67,7 +68,7 @@ async function forgedPolicyBundle(f: Awaited<ReturnType<typeof fixture>>): Promi
   const newNodes = await f.source.exportCasNodes([parseCasRef(outputRef)], false, { subgraph: true })
   const nodes = new Map([...opened.casNodes, ...newNodes].map(node => [node.hash, node]))
   return encodeSnapshotBundle({
-    logId: f.source.logId, scope: f.scope, cache: opened.cache, casNodes: [...nodes.values()], partitions: opened.header.partitions,
+    logId: f.source.logId, partition: f.scope, cache: opened.cache, casNodes: [...nodes.values()], partitions: opened.header.partitions,
     envelopes: opened.header.envelopes, evidence: [], derivation: { ...derivation, outputRef }, sealer: f.writer.identity,
   })
 }
@@ -80,17 +81,17 @@ async function verifyComputation(session: ApplicationSession, computation: Compu
 }
 
 describe('snapshot computation trust boundaries', () => {
-  it.each(['state', 'control'] as const)('does not promote unchecked %s policy metadata after state-only settlement or reload', async scope => {
+  it.each(['log', 'public'] as const)('does not promote unchecked %s policy metadata after state-only settlement or reload', async scope => {
     const f = await fixture(scope)
     const store = new MemoryBytesStore()
     const victim = await f.open(f.visitor, store)
     const forged = await forgedPolicyBundle(f)
-    expect(scope === 'state' ? await victim.importMaterializedSnapshot(forged) : await victim.importControlSnapshot(forged)).toBe(true)
-    expect(scope === 'state' ? victim.snapshotProvisional : victim.controlSnapshot === 'pending-verification').toBe(true)
+    expect(scope === 'log' ? await victim.importMaterializedSnapshot(forged) : await victim.importControlSnapshot(forged)).toBe(true)
+    expect(scope === 'log' ? victim.snapshotProvisional : victim.controlSnapshot === 'pending-verification').toBe(true)
     await victim.mergeFacts(f.facts)
-    await expect.poll(() => scope === 'state' ? victim.snapshotProvisional : victim.controlSnapshot !== null).toBe(false)
+    await expect.poll(() => scope === 'log' ? victim.snapshotProvisional : victim.controlSnapshot !== null).toBe(false)
     expect(victim.rejectedSnapshots).toBe(0) // Its application state was correct; only its computation metadata was forged.
-    if (scope === 'control') {
+    if (scope === 'public') {
       const fresh = (await victim.exportControlSnapshot({ includeDerivation: true }))!
       const derivation = (await readSnapshotBundleHeader(fresh, victim.logId))!.derivation!
       await verifyComputation(victim, derivation)
@@ -102,7 +103,7 @@ describe('snapshot computation trust boundaries', () => {
     const local = await openSnapshotBundle(cached!, victim.logId, f.privateLog, () => undefined, { ownStore: true })
     expect(local?.replayBase).toBeNull()
     const reopened = await f.open(f.visitor, store)
-    if (scope === 'state') {
+    if (scope === 'log') {
       const checkpoint = await reopened.checkpoint()
       await verifyComputation(reopened, checkpoint.derivation)
       expect(derivationInput(decodeDerivationNode((await reopened.cas.get(parseCasRef(checkpoint.derivation.drvRef)))!.bytes), 'base')).toBeUndefined()

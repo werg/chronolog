@@ -44,7 +44,7 @@ describe('bounded property verification of the named ABI', () => {
           run(state, args, tx, ctx) {
             const slot = 'update/' + tx.updateIndex + '/event/0';
             const id = ctx.effectId(slot);
-            const expected = applicationEffectId({ logId: ctx.logId, topic: 'application', scope: 'public', author: tx.author, commandId: tx.operationId }, slot);
+            const expected = applicationEffectId({ logId: ctx.logId, topic: 'application', partition: 'public', author: tx.author, commandId: tx.operationId }, slot);
             if (id !== expected || !/^[0-9a-f]{64}$/.test(id)) throw new Error('effect_identity_mismatch');
             return id;
           } },

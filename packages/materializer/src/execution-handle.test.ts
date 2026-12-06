@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { hexToBytes } from '@chronolog/canonical'
-import { commandRequestKey, operationRequestIdentity, type CommandRequestScope, type OperationCore } from '@chronolog/protocol'
+import { commandRequestKey, operationRequestIdentity, type RequestPartition, type OperationCore } from '@chronolog/protocol'
 import { coreExecutionHandle, executionHandle } from './execution-state.js'
 
 const LOG = 'ab'.repeat(32)
@@ -8,7 +8,7 @@ const AUTHOR = 'cd'.repeat(1952)
 
 describe('canonical application request keys', () => {
   it('uses the same identity for receipts and effects and separates private groups', () => {
-    const cases: readonly (readonly [string, CommandRequestScope, string, string])[] = [
+    const cases: readonly (readonly [string, RequestPartition, string, string])[] = [
       [LOG, 'public', AUTHOR, 'basic'], [LOG, 'encrypted/default', AUTHOR, 'basic'],
       [LOG, `encrypted/${'12'.repeat(32)}`, AUTHOR, 'basic'],
       ['ef'.repeat(32), 'public', AUTHOR, 'basic'], [LOG, 'public', '21'.repeat(1952), 'basic'],
@@ -18,7 +18,7 @@ describe('canonical application request keys', () => {
     const actual = cases.map(args => executionHandle(...args))
     expect(new Set(actual).size).toBe(cases.length)
     cases.forEach(([logId, scope, author, commandId], i) => {
-      expect(actual[i]).toBe(commandRequestKey({ logId, topic: 'application', scope, author, commandId }))
+      expect(actual[i]).toBe(commandRequestKey({ logId, topic: 'application', partition: scope, author, commandId }))
     })
   })
 
@@ -39,6 +39,6 @@ describe('canonical application request keys', () => {
     expect(coreExecutionHandle(core)).toBe(commandRequestKey(operationRequestIdentity(core)))
     const invalid = { ...core }
     delete (invalid as { encryptionContext?: unknown }).encryptionContext
-    expect(() => coreExecutionHandle(invalid)).toThrow('request-scope')
+    expect(() => coreExecutionHandle(invalid)).toThrow('request-partition')
   })
 })

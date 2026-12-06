@@ -477,15 +477,15 @@ export class ReplicaKernels {
       const probe = this.#control
       // Read from the facts before ingestion may run (`meanwhile`).
       const rawInputs = [...(needAll ? d.facts.allKernelInputs(this.#o.blindHostMode) : all).values()]
-      const activeScopes = d.admission.consensusScopes()
-      const needsTopics = activeScopes.some(s => typeof s.contract.scope === 'object' && s.contract.scope.kind === 'topics')
+      const activeScopes = d.admission.consensusPartitions()
+      const needsTopics = activeScopes.some(s => typeof s.contract.partition === 'object' && s.contract.partition.kind === 'topics')
       const admissionOps = await Promise.all(rawInputs.map(async input => {
         const ref = admissionOpRef(input)
         if (!needsTopics || ref.visibility !== 'public' || ref.topics !== undefined || input.load === undefined) return ref
         await input.load()
         return { ...ref, topics: input.core.updates.map(u => u.topic) }
       }))
-      const needsEnvelopes = activeScopes.some(s => s.contract.scope === 'log' || (typeof s.contract.scope === 'object' && s.contract.scope.kind === 'group'))
+      const needsEnvelopes = activeScopes.some(s => s.contract.partition === 'log' || (typeof s.contract.partition === 'object' && s.contract.partition.kind === 'group'))
       const envelopeIndex = needsEnvelopes ? d.facts.settlementEnvelopes() : null
       const scopedAdmissionOps = envelopeIndex === null ? admissionOps : admissionOps.map(op => {
         if (op.visibility === 'public') return op
@@ -565,7 +565,7 @@ export class ReplicaKernels {
     const settlements = decision.settlements
     const blindHost = this.#o.blindHostMode
     if (settlements !== undefined && settlements.size > 0) {
-      const needsEnvelopes = [...settlements.values()].some(s => s.scope === 'log' || (typeof s.scope === 'object' && s.scope.kind === 'group'))
+      const needsEnvelopes = [...settlements.values()].some(s => s.partition === 'log' || (typeof s.partition === 'object' && s.partition.kind === 'group'))
       const envIndex = needsEnvelopes && facts !== undefined ? facts.settlementEnvelopes() : null
       for (const [scopeKey, settlement] of settlements) {
         const scoped = allList.filter(input => {

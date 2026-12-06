@@ -7,7 +7,7 @@
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import {
-  applicationRequestScope,
+  requestPartition,
   decodeTrustedOperationCore,
   encodeEncryptedEnvelope,
   encodeOperationCore,
@@ -186,7 +186,7 @@ export class OperationAuthor {
     const prepared = this.#prepare(input)
     const operationId = input.operationId ?? (simulation ? `sim:${crypto.randomUUID()}` : crypto.randomUUID())
     // Retries bind the original confidentiality group, including cold settled operations.
-    const scope = applicationRequestScope(prepared.visibility, prepared.group)
+    const scope = requestPartition(prepared.visibility, prepared.group)
     const handle = executionHandle(this.#logId, scope, this.#device.identity.publicKey, operationId)
     const settled = await readExecutionHandle(this.#cas, executionView(this.#executionState(), prepared.group ?? 'public', this.#privateLog), handle)
     const existing = settled?.opId ?? this.#facts.ownOpId(scope, operationId)

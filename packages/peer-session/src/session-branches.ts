@@ -116,7 +116,7 @@ export class SessionBranches {
       check(!this.#d.snapshots.provisional && !this.#d.controlSnapshots.provisional && kernel.pendingDependencies.length === 0 && this.#d.facts.undecryptedCount === 0, 'CHECKPOINT_SOURCE_INCOMPLETE')
       const current = kernel.snapshot()
       const checkpoint = await this.#d.replayCheckpoint({
-        scope: 'state', inputs: [...this.#d.facts.allKernelInputs(false).values()], materialized: kernel,
+        partition: 'log', inputs: [...this.#d.facts.allKernelInputs(false).values()], materialized: kernel,
         ...this.#base(),
       })
       check(checkpoint.snapshot.stateRoot === current.stateRoot && checkpoint.snapshot.historyDigest === current.historyDigest, 'CHECKPOINT_SOURCE_REPLAY_MISMATCH')
@@ -144,7 +144,7 @@ export class SessionBranches {
       // Hidden bindings need an explicitly designed private target policy, never that preset.
       check(mode !== 'open' || !this.#d.genesis.privateLog || selected.every(topic => options.removeTopics?.includes(topic) || sourceConfig.topics[topic] !== undefined), 'BRANCH_PRIVATE_FOLLOW_REQUIRES_TARGET_POLICY')
       const checkpoint = await this.#d.replayCheckpoint({
-        scope: 'state', inputs: [...this.#d.facts.allKernelInputs(false).values()], materialized: kernel,
+        partition: 'log', inputs: [...this.#d.facts.allKernelInputs(false).values()], materialized: kernel,
         ...this.#base(),
       })
       check(checkpoint.snapshot.stateRoot === snapshot.stateRoot && checkpoint.snapshot.historyDigest === snapshot.historyDigest, 'BRANCH_SOURCE_REPLAY_MISMATCH')

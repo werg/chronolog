@@ -73,7 +73,7 @@ export async function probe({ name, profile, phase }: { name: string; profile: P
     if (phase === 'run') {
       const created = await createLogGenesis({ privateLog: false, executionEnvironment: 'on-log', creator: { publicKey: device.identity.publicKey,
         wrapKey: device.wrapKey.publicKey, administrator: true, writer: true, reader: true },
-        consensus: { scope: 'log', members: [device.identity.publicKey], threshold: 1, driver: { profile, engine: engine.id, faults: 0 } },
+        consensus: { partition: 'log', members: [device.identity.publicKey], threshold: 1, driver: { profile, engine: engine.id, faults: 0 } },
         imports: { 'app/value': source }, topics: { values: { module: 'app/value' } } })
       genesisBytes = created.genesisBytes
       await store.put('test:consensus:genesis', genesisBytes, { durability: 'strict' })

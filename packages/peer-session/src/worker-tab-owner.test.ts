@@ -58,16 +58,16 @@ it('announces local facts written while a store sync is running, but not facts i
   await tick()
   expect(fake.syncCalls).toBe(1)
   // A local write lands while the sync is still in flight: siblings must hear about it.
-  fake.emit({ items: [{ scope: 'public', id: 'local-1' }] })
+  fake.emit({ items: [{ partition: 'public', id: 'local-1' }] })
   await tick()
   expect(heard).toHaveLength(1)
   // The sync's own delta is tagged as store-sourced and is not echoed back.
-  fake.emit({ items: [{ scope: 'public', id: 'from-store', source: FACTS_SOURCE_STORE }] })
+  fake.emit({ items: [{ partition: 'public', id: 'from-store', source: FACTS_SOURCE_STORE }] })
   fake.finishSync()
   await tick()
   expect(heard).toHaveLength(1)
   // Network deliveries are announced (siblings read them from the shared store).
-  fake.emit({ items: [{ scope: 'private', id: 'net', source: 'link-1' }] })
+  fake.emit({ items: [{ partition: 'private', id: 'net', source: 'link-1' }] })
   await tick()
   expect(heard).toHaveLength(2)
 })

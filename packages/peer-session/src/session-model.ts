@@ -19,12 +19,11 @@ export interface SessionCasNode {
   readonly partition: CasPartition
 }
 
-/** Sync-v3 fact scopes: public = public ops + admission evidence; private = encrypted envelopes. */
-export type FactScope = 'public' | 'private'
+/** Sync-v3 fact partitions: public = public ops + admission evidence; private = encrypted envelopes. */
 
 /** Facts added since the last `onFacts` notification, tagged with the link that delivered them. */
 export interface FactsDelta {
-  readonly items: readonly { readonly scope: FactScope; readonly id: string; readonly source?: string }[]
+  readonly items: readonly { readonly partition: CasPartition; readonly id: string; readonly source?: string }[]
 }
 
 export interface SessionFacts {
@@ -65,7 +64,7 @@ export interface MemberRecord {
   readonly publicKey: string
   readonly wrapKey?: string
   readonly label?: string
-  readonly scopes?: readonly string[]
+  readonly partitions?: readonly string[]
   readonly expiresAtMs?: number
   /** Author of the operation that admitted this member (may grant it lockboxes). */
   readonly admittedBy?: string
@@ -122,12 +121,12 @@ export interface AdmissionRoster {
 /** One epoch of a key group (flat lockboxes or a Key-Tagged TreeKEM `treeRef`). */
 export interface KeyGroupEpoch {
   readonly epoch: number
-  /** Log identity whose HPKE/TreeKEM scope created this epoch, retained across forks. */
+  /** Log identity whose HPKE/TreeKEM partition created this epoch, retained across forks. */
   readonly scopeLogId: string
   readonly suite?: KeyBoxSuite | KeyTreeSuite
   readonly keyCommitment: string
   readonly mailboxVerifyKey?: string
-  /** Shared ML-KEM inbox key derived from this group's epoch secret and scope. */
+  /** Shared ML-KEM inbox key derived from this group's epoch secret and partition. */
   readonly recipientKey?: string
   readonly treeRef?: string
   readonly leafCount?: number
@@ -176,7 +175,7 @@ export interface GroupMemberKeys {
 
 export interface SealedRecipientBox {
   readonly format: 'chronolog-sealed/v1'
-  /** Original cryptographic scope. Copying or importing this box never retargets its recipients. */
+  /** Original cryptographic partition. Copying or importing this box never retargets its recipients. */
   readonly logId: string
   readonly encoding: 'json' | 'bytes'
   readonly nonce: string
@@ -187,7 +186,7 @@ export interface SealedRecipientBox {
 /** A payload sealed under a key group's epoch key (`session.groups.seal`). */
 export interface GroupSealedBox {
   readonly format: 'chronolog-group-box/v1'
-  /** Original cryptographic scope, independent of the log currently storing the row. */
+  /** Original cryptographic partition, independent of the log currently storing the row. */
   readonly logId: string
   /** Registry topic of the group: `$keys` for envelope groups, else the private registry topic. */
   readonly registry: string

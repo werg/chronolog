@@ -1,5 +1,5 @@
 import { sandboxOptionsOf } from './sandbox-options.js'
-import { normalizeAuthorityQuery, type AuthorityQuery } from '@chronolog/protocol'
+import { type ReplayPartition, normalizeAuthorityQuery, type AuthorityQuery } from '@chronolog/protocol'
 import type { VerifiedObservationContext } from './observation-context.js'
 import { observationVerificationBudget } from './observation-limits.js'
 import { normalizeSequenceProgram } from './sequence-program.js'
@@ -49,7 +49,7 @@ export type ObservationProjection = AuthorityObservationProjection | JsonPathObs
 export interface ReplayObservationCertificate {
   readonly format: 'chronolog-observation/v1'
   readonly source: string
-  readonly replay: {readonly profile:'operation-sequence/v1'; readonly genesisRef:string; readonly historyRef:string; readonly scope:'state'|'control'; readonly observationRefs:readonly string[]}
+  readonly replay: {readonly profile:'operation-sequence/v1'; readonly genesisRef:string; readonly historyRef:string; readonly partition:ReplayPartition; readonly observationRefs:readonly string[]}
   readonly projection: ObservationProjection
   readonly coverage: {readonly sequence:string;readonly count:number}
   readonly result: { readonly present: boolean; readonly value: JsonValue }
@@ -198,17 +198,17 @@ export function normalizeObservationCertificate(raw: unknown): ObservationCertif
   }
   keys(c, ['format', 'source', 'replay', 'projection', 'coverage', 'result'])
   const replay = record(c.replay), result = record(c.result)
-  keys(replay, ['profile','genesisRef','historyRef','scope','observationRefs'])
+  keys(replay, ['profile','genesisRef','historyRef','partition','observationRefs'])
   keys(result, ['present', 'value'])
   const coverage=record(c.coverage);keys(coverage,['sequence','count'])
   if (c.format!=='chronolog-observation/v1' || typeof c.source!=='string' || !HASH.test(c.source) || replay.profile!=='operation-sequence/v1' ||
       typeof replay.genesisRef!=='string' || !REF.test(replay.genesisRef) || typeof replay.historyRef!=='string' || !REF.test(replay.historyRef) ||
-      (replay.scope!=='state' && replay.scope!=='control') || !Array.isArray(replay.observationRefs) || replay.observationRefs.length>32 ||
+      (replay.partition!=='log' && replay.partition!=='public') || !Array.isArray(replay.observationRefs) || replay.observationRefs.length>32 ||
       replay.observationRefs.some((ref,i)=>typeof ref!=='string' || !REF.test(ref) || (i>0 && (replay.observationRefs as string[])[i-1]!>=ref)) ||
       typeof result.present!=='boolean' || coverage.sequence!==replay.historyRef || typeof coverage.count!=='number' || !Number.isSafeInteger(coverage.count) || coverage.count<0 || coverage.count>MAX_COVERAGE) throw new Error('OBSERVATION_INVALID')
   const value=normalizeJsonValue(result.value)
   if (!result.present && value!==null) throw new Error('OBSERVATION_ABSENCE_INVALID')
-  return {format:'chronolog-observation/v1',source:c.source,replay:{profile:replay.profile,genesisRef:replay.genesisRef,historyRef:replay.historyRef,scope:replay.scope,observationRefs:[...replay.observationRefs as string[]]},
+  return {format:'chronolog-observation/v1',source:c.source,replay:{profile:replay.profile,genesisRef:replay.genesisRef,historyRef:replay.historyRef,partition:replay.partition,observationRefs:[...replay.observationRefs as string[]]},
     projection:normalizeObservationProjection(c.projection),coverage:{sequence:replay.historyRef,count:coverage.count},result:{present:result.present,value}}
 
 }
@@ -258,7 +258,7 @@ export function projectObservation(topics: Readonly<Record<string, JsonValue>>, 
  * then exports the same canonical signed-operation sequence as the direct factory. */
 export async function createObservationCertificate(replay: ComputationResult, projection: ObservationProjection, options: ObservationVerifierOptions): Promise<ReplayObservationCertificate> {
   const shape=await readReplayDerivationShape(options.cas,replay.drvRef)
-  if (!shape.observationOnlyContext || shape.preState!==null || shape.partition!=='public') throw new Error('OBSERVATION_KERNEL_COMPOSITION_UNSUPPORTED')
+  if (!shape.observationOnlyContext || shape.preState!==null || shape.casPartition!=='public') throw new Error('OBSERVATION_KERNEL_COMPOSITION_UNSUPPORTED')
   const node=await options.cas.get(parseCasRef(replay.drvRef),'public')
   if(!node)throw new MissingDependencyError(parseCasRef(replay.drvRef),'cas')
   const drv=decodeDerivationNode(node.bytes)
@@ -268,7 +268,7 @@ export async function createObservationCertificate(replay: ComputationResult, pr
   const {readReplayHistory}=await import('./history.js')
   const {createSequenceObservation}=await import('./observation-sequence-verifier.js')
   const genesis=decodeLogGenesis(shape.genesisBytes)
-  return createSequenceObservation({genesis,operations:(await readReplayHistory(options.cas,history,'public')).map(e=>e.signed),projection,scope:shape.scope,
+  return createSequenceObservation({genesis,operations:(await readReplayHistory(options.cas,history,'public')).map(e=>e.signed),projection,partition:shape.partition,
     cas:options.cas,observationRefs:shape.observationRefs,
     fuelBudget:observationVerificationBudget(genesis.limits.maxFuel),maxMemoryBytes:genesis.limits.maxMemoryBytes,...(options.sandboxOptions?{sandboxOptions:options.sandboxOptions}:{})})
 }
@@ -313,7 +313,7 @@ export function resolveObservationCoverage(certificates: readonly ObservationCer
   const values = certificates.map(normalizeObservationCertificate)
   if(values.some(c=>'replay' in c || 'outbox' in c))throw new Error('OBSERVATION_VERIFIED_CONTEXT_REQUIRED')
   const first = values[0]!
-  if (values.some(c => c.source !== first.source || canonicalJson(c.projection as unknown as JsonValue) !== canonicalJson(first.projection as unknown as JsonValue))) throw new Error('OBSERVATION_SCOPE_MISMATCH')
+  if (values.some(c => c.source !== first.source || canonicalJson(c.projection as unknown as JsonValue) !== canonicalJson(first.projection as unknown as JsonValue))) throw new Error('OBSERVATION_PARTITION_MISMATCH')
   const required = joinObservationCoverage([sourceCoverage,...values.map(c => 'replay' in c || 'outbox' in c?[]:c.coverage)])
   const sufficient = values.filter(c => !('replay' in c) && !('outbox' in c) && observationCoverageRelation(c.coverage, required) === 'equal').sort((a, b) => observationId(a) < observationId(b) ? -1 : observationId(a) > observationId(b) ? 1 : 0)
   if (sufficient.length > 1 && sufficient.some(c => canonicalJson(c.result) !== canonicalJson(sufficient[0]!.result))) throw new Error('OBSERVATION_EQUIVALENCE_FAILURE')

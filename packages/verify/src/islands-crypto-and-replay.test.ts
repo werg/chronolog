@@ -258,7 +258,7 @@ describe('Verification Islands 3, 4, 5 — Key-Tagged TreeKEM, Replay-Steps Prov
       genesis,
       cas,
       inputs: entries,
-      scope: 'state',
+      partition: 'log',
       signedOperation: id => Promise.resolve(entries.find(e => bytesToHex(e.opId) === id)?.signed ?? null),
     })
 

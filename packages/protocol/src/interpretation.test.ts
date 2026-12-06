@@ -44,12 +44,12 @@ describe('exact interpretation identity', () => {
     expect(() => interpretationInputId({ ...input, proposalContext: { clock: NaN } })).toThrow()
   })
   it('keeps effect identity stable independently of materializations and separates explicit generations', () => {
-    const request = { logId: ref(1), topic: 'application', scope: 'public' as const, author: 'alice', commandId: 'request-1' }
+    const request = { logId: ref(1), topic: 'application', partition: 'public' as const, author: 'alice', commandId: 'request-1' }
     expect(applicationEffectId(request, 'email')).toBe(applicationEffectId(request, 'email', 0))
     expect(applicationEffectId(request, 'email', 1)).not.toBe(applicationEffectId(request, 'email'))
     expect(applicationEffectId({ ...request, topic: 'other' }, 'email')).not.toBe(applicationEffectId(request, 'email'))
-    expect(applicationEffectId({ ...request, scope: 'encrypted/default' }, 'email')).not.toBe(applicationEffectId(request, 'email'))
-    expect(() => applicationEffectId({ ...request, scope: 'encrypted/' }, 'email')).toThrow('request-scope')
+    expect(applicationEffectId({ ...request, partition: 'encrypted/default' }, 'email')).not.toBe(applicationEffectId(request, 'email'))
+    expect(() => applicationEffectId({ ...request, partition: 'encrypted/' }, 'email')).toThrow('request-partition')
   })
 })
 

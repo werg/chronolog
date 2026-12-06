@@ -1,6 +1,6 @@
 import { observeOperation } from './operation-observer.js'
 import type { EphemeralSignal, SignalSubscribeOptions, SignalSendOptions, SignalPayload } from '@chronolog/signals'
-import type { InputSettlementFrontier, SettlementScope } from '@chronolog/authority/settlement'
+import type { InputSettlementFrontier, Partition } from '@chronolog/authority/settlement'
 import type { JsonValue } from '@chronolog/protocol'
 import type { ApplicationEndpointBinding as InlineApplicationEndpointBinding, ApplicationEndpointContext as InlineApplicationEndpointContext } from './owner-types.js'
 import type { ApplicationDescription as InlineApplicationDescription } from '@chronolog/authority'
@@ -226,7 +226,7 @@ export class WorkerApplicationSession {
   }
 
   /** Capture a read-only settled view from the owning session (never mints a local effect-release token). */
-  async settledReadView(options?: { readonly scope?: SettlementScope }): Promise<WorkerSettledReadViewResult> {
+  async settledReadView(options?: { readonly partition?: Partition }): Promise<WorkerSettledReadViewResult> {
     const res = await this.request<
       | { readonly kind: 'settled'; readonly id: string; readonly revision: MaterializedRevision; readonly settlement: InputSettlementFrontier; readonly stability: 'prefix' | 'membership' }
       | { readonly kind: 'pending' | 'unsupported'; readonly reason: string }

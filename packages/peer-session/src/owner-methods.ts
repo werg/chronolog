@@ -142,7 +142,7 @@ export const OWNER_FORWARDED_METHODS = {
   admissionStatus: { capability: 'admission' },
   'admission.roster': { capability: 'queries' },
   'admission.consensus': { capability: 'queries' },
-  'admission.consensusScopes': { capability: 'queries' },
+  'admission.consensusPartitions': { capability: 'queries' },
   'admission.activateConsensus': { capability: 'admission', raw: true },
   'admission.prepareSettlement': { capability: 'admission' },
   'admission.validateSettlement': { capability: 'admission' },

@@ -1,7 +1,7 @@
 import { sandboxOptionsOf } from './sandbox-options.js'
 import { bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import { decodeRecord, encodeRecord } from '@chronolog/authority'
-import { compareOperationOrder, decodeLogGenesis, isSigningPublicKeyHex, type ComputationResult } from '@chronolog/protocol'
+import { type ReplayPartition, compareOperationOrder, decodeLogGenesis, isSigningPublicKeyHex, type ComputationResult } from '@chronolog/protocol'
 import { casRef, parseCasRef, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { TopicKernel, compareInputOrder, type KernelOperationInput } from './kernel.js'
 import { putReplayHistory, readReplayHistory, readReplayHistoryIndex, replayHistoryHas, replayHistoryHeader, type ReplayHistoryEntry } from './history.js'
@@ -135,9 +135,9 @@ export function verifyStepsMerklePath(leaf: string, index: number, n: number, pa
   return depth === path.length && hash === root
 }
 
-async function getRecord<T>(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any'): Promise<T> {
+async function getRecord<T>(cas: ContentAddressedStore, ref: string, casPartition: CasPartition | 'any'): Promise<T> {
   const hash = parseCasRef(ref)
-  const stored = await cas.get(hash, partition)
+  const stored = await cas.get(hash, casPartition)
   if (stored === null) throw new MissingDependencyError(hash, 'cas')
   return decodeRecord<T>(stored.bytes)
 }
@@ -171,9 +171,9 @@ function changesHistoryAdmission(inputs: readonly KernelOperationInput[]): boole
 }
 
 /** The genesis state of a log (leaf 0 of a derivation without base), by replaying nothing. */
-async function genesisState(cas: ContentAddressedStore, genesisBytes: Uint8Array, scope: 'state' | 'control', sandboxOptions?: QuickJsSandboxOptions): Promise<KernelMaterializedCache> {
+async function genesisState(cas: ContentAddressedStore, genesisBytes: Uint8Array, partition: ReplayPartition, sandboxOptions?: QuickJsSandboxOptions): Promise<KernelMaterializedCache> {
   const empty = await createReplayCheckpoint({
-    genesis: genesisBytes, cas, inputs: [], signedOperation: () => Promise.resolve(null), scope,
+    genesis: genesisBytes, cas, inputs: [], signedOperation: () => Promise.resolve(null), partition,
     ...(sandboxOptions === undefined ? {} : { sandboxOptions }),
   })
   return empty.cache
@@ -181,11 +181,11 @@ async function genesisState(cas: ContentAddressedStore, genesisBytes: Uint8Array
 
 /** Step a state through one chunk of ops; the state after it. */
 async function step(
-  cas: ContentAddressedStore, genesisBytes: Uint8Array, scope: 'state' | 'control', pre: KernelMaterializedCache,
+  cas: ContentAddressedStore, genesisBytes: Uint8Array, partition: ReplayPartition, pre: KernelMaterializedCache,
   chunk: readonly ReplayHistoryEntry[], sandboxOptions?: QuickJsSandboxOptions,
 ): Promise<KernelMaterializedCache> {
   const genesis = decodeLogGenesis(genesisBytes)
-  return TopicKernel.evaluateTransition({ ...sandboxOptionsOf(sandboxOptions), genesis, cas, blindHostMode: scope === 'control' }, pre, chunk)
+  return TopicKernel.evaluateTransition({ ...sandboxOptionsOf(sandboxOptions), genesis, cas, blindHostMode: partition === 'public' }, pre, chunk)
 
 }
 
@@ -203,30 +203,30 @@ export async function createReplaySteps(options: CreateReplayStepsOptions): Prom
   const genesis = decodeLogGenesis(shape.genesisBytes)
   const ops = [...await readReplayHistory(cas, shape.operationsRef)].sort(compareInputOrder)
   if (changesHistoryAdmission(ops)) throw new Error('REPLAY_STEPS_CONTEXT_UNSUPPORTED')
-  let state = shape.preState ?? await genesisState(cas, shape.genesisBytes, shape.scope, sandboxOptions)
+  let state = shape.preState ?? await genesisState(cas, shape.genesisBytes, shape.partition, sandboxOptions)
   const leafRefs: string[] = []
   const putLeaf = async (leaf: Omit<ReplayStepLeaf, 'format'>): Promise<void> => {
-    leafRefs.push(casRef(await cas.put(encodeRecord({ format: REPLAY_STEP_FORMAT, ...leaf }), [parseCasRef(leaf.state), ...(leaf.chunk === null ? [] : [parseCasRef(leaf.chunk)])], shape.partition)))
+    leafRefs.push(casRef(await cas.put(encodeRecord({ format: REPLAY_STEP_FORMAT, ...leaf }), [parseCasRef(leaf.state), ...(leaf.chunk === null ? [] : [parseCasRef(leaf.chunk)])], shape.casPartition)))
   }
-  await putLeaf({ index: 0, count: 0, last: null, stateRoot: state.stateRoot, state: await putReplayState(cas, genesis, state, shape.scope, shape.partition), chunk: null })
+  await putLeaf({ index: 0, count: 0, last: null, stateRoot: state.stateRoot, state: await putReplayState(cas, genesis, state, shape.partition, shape.casPartition), chunk: null })
   for (let start = 0; start < ops.length; start += every) {
     const chunk = ops.slice(start, start + every)
-    state = await step(cas, shape.genesisBytes, shape.scope, state, chunk, sandboxOptions)
+    state = await step(cas, shape.genesisBytes, shape.partition, state, chunk, sandboxOptions)
     await putLeaf({
       index: leafRefs.length, count: start + chunk.length, last: orderKey(chunk[chunk.length - 1]!), stateRoot: state.stateRoot,
-      state: await putReplayState(cas, genesis, state, shape.scope, shape.partition),
-      chunk: await putReplayHistory(cas, chunk, shape.partition),
+      state: await putReplayState(cas, genesis, state, shape.partition, shape.casPartition),
+      chunk: await putReplayHistory(cas, chunk, shape.casPartition),
     })
   }
   const output = await getRecord<{ readonly stateRoot: string }>(cas, derivation.outputRef, 'any')
   if (state.stateRoot !== output.stateRoot) throw new Error('REPLAY_STEPS_OUTPUT_MISMATCH')
   const hashes = leafRefs.map(ref => parseCasRef(ref))
-  const leaves = casRef(await cas.put(encodeRecord({ format: 'chronolog-replay-step-list/v1', leaves: leafRefs }), hashes, shape.partition))
+  const leaves = casRef(await cas.put(encodeRecord({ format: 'chronolog-replay-step-list/v1', leaves: leafRefs }), hashes, shape.casPartition))
   const record: ReplayStepsRecord = {
     format: REPLAY_STEPS_FORMAT, drvRef: derivation.drvRef, outputRef: derivation.outputRef, every, n: leafRefs.length,
     root: stepsMerkleRoot(hashes), leaves,
   }
-  const stepsRef = casRef(await cas.put(encodeRecord(record), [parseCasRef(derivation.drvRef), parseCasRef(leaves)], shape.partition))
+  const stepsRef = casRef(await cas.put(encodeRecord(record), [parseCasRef(derivation.drvRef), parseCasRef(leaves)], shape.casPartition))
   return { stepsRef, leaves: leafRefs }
 }
 
@@ -330,7 +330,7 @@ export async function verifyReplayStep(options: VerifyReplayStepOptions): Promis
   if (!supportsKernelTransition(pre.topics)) return { status: 'proof-invalid', reason: 'context_unsupported' }
   if (pre.stateRoot !== prev.stateRoot) return { status: 'step-invalid', reason: 'pre_state_root_mismatch' }
   if (index === 1) {
-    const expected = shape.preState ?? await genesisState(cas, shape.genesisBytes, shape.scope, sandboxOptions)
+    const expected = shape.preState ?? await genesisState(cas, shape.genesisBytes, shape.partition, sandboxOptions)
     if (expected.stateRoot !== prev.stateRoot) return { status: 'step-invalid', reason: 'first_leaf_not_pre_state' }
   }
   const chunk = [...await readReplayHistory(cas, cur.chunk!)]
@@ -360,7 +360,7 @@ export async function verifyReplayStep(options: VerifyReplayStepOptions): Promis
       ? { status: 'proof-invalid', reason: 'omitted_is_present' }
       : { status: 'step-invalid', reason: 'chunk_omits_op' }
   }
-  const post = await step(cas, shape.genesisBytes, shape.scope, pre, chunk, sandboxOptions)
+  const post = await step(cas, shape.genesisBytes, shape.partition, pre, chunk, sandboxOptions)
   return post.stateRoot === cur.stateRoot
     ? { status: 'step-valid', computedRoot: post.stateRoot }
     : { status: 'step-invalid', reason: 'state_root_mismatch', computedRoot: post.stateRoot }

@@ -1,3 +1,4 @@
+import type { ReplayPartition } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, utf8 } from '@chronolog/canonical'
 import { encodeRecord } from '@chronolog/authority'
@@ -49,8 +50,8 @@ async function fixture(privateLog = false, policy = false) {
     return { core, opId, ...core.encryptionContext }
   }
   const signedOperation = async (id: string) => signed.get(id) ?? null
-  const compile = (inputs: readonly KernelOperationInput[], base?: ReplayCheckpointBase, scope: 'state' | 'control' = 'state') =>
-    createReplayCheckpoint({ genesis, cas, inputs, signedOperation, scope, ...(base === undefined ? {} : { base }) })
+  const compile = (inputs: readonly KernelOperationInput[], base?: ReplayCheckpointBase, scope: ReplayPartition = 'log') =>
+    createReplayCheckpoint({ genesis, cas, inputs, signedOperation, partition: scope, ...(base === undefined ? {} : { base }) })
   return { cas, genesis, key, op, signed, signedOperation, compile }
 }
 
@@ -217,14 +218,14 @@ describe('composed replay checkpoints', () => {
     const f = await fixture(true)
     const secret = await f.op(1), publicOp = await f.op(2, 2, '$mounts')
     const first = await f.compile([secret, publicOp])
-    const control = await f.compile([publicOp], undefined, 'control')
+    const control = await f.compile([publicOp], undefined, 'public')
     const suffix = await f.op(3), publicSuffix = await f.op(4, 4, '$mounts')
     const expected = await f.compile([secret, publicOp, suffix])
     const composed = await f.compile([suffix], base(first))
     expect(composed.cache).toEqual(expected.cache)
     expect(f.cas.hasSync(parseCasRef(composed.historyRef), 'public')).toBe(false)
     expect((await evaluate(f.cas, composed.derivation, 'private')).outputRef).toBe(composed.derivation.outputRef)
-    const publicComposed = await f.compile([publicSuffix], base(control), 'control')
+    const publicComposed = await f.compile([publicSuffix], base(control), 'public')
     expect((await evaluate(f.cas, publicComposed.derivation)).outputRef).toBe(publicComposed.derivation.outputRef)
     const nodes = await f.cas.collectSubgraph([parseCasRef(publicComposed.derivation.drvRef), parseCasRef(publicComposed.derivation.outputRef)], { allowedPartition: 'public' })
     const text = nodes.map(node => new TextDecoder().decode(node.bytes)).join('')

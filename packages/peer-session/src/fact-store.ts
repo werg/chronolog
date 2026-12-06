@@ -1,4 +1,5 @@
-import { settlementScopeKey, type InputSettlement, type SettlementInput, type SettlementScope } from '@chronolog/authority/settlement'
+import type { CasPartition } from '@chronolog/records'
+import { partitionKey, type InputSettlement, type SettlementInput, type Partition } from '@chronolog/authority/settlement'
 /**
  * FactStore: the facts one replica holds for one log — public operations, encrypted envelopes,
  * admission evidence, retention receipts and own `local-pending` operations — with their
@@ -16,10 +17,10 @@ import { writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolo
 import {
   ANONYMOUS_AUTHOR,
   ProtocolError,
-  applicationRequestScope,
+  requestPartition,
   commandRequestKey,
   operationRequestIdentity,
-  type CommandRequestScope,
+  type RequestPartition,
   decodeEncryptedEnvelope,
   decodeSignedOperation,
   decodeTrustedEncryptedEnvelope,
@@ -52,7 +53,6 @@ import { FACTS_SOURCE_STORE } from './session-types.js'
 import type { RetentionEvidence } from './operation.js'
 import type {
   EnvelopeHead,
-  FactScope,
   FactsDelta,
   LocalPendingOp,
   PublicOpBody,
@@ -250,7 +250,7 @@ export class FactStore {
 
   readonly #publicIds = new FactIdSet()
   readonly #privateIds = new FactIdSet()
-  #pendingDelta: { scope: FactScope; id: string; source?: string }[] = []
+  #pendingDelta: { partition: CasPartition; id: string; source?: string }[] = []
   readonly #publicOps = new FactMap<StoredPublicOp>(this.#publicIds, (id, source) => this.#recordDelta('public', id, source), opId => { this.#touch(opId) })
   readonly #envelopes = new EnvelopeFactMap(this.#privateIds, (id, source) => this.#recordDelta('private', id, source), (_digest, entry) => { if (entry !== undefined) this.#touch(entry.head.opId) })
   readonly #evidence = new FactMap<AdmissionEvidence>(this.#publicIds, (id, source) => this.#recordDelta('public', id, source))
@@ -286,7 +286,7 @@ export class FactStore {
   /** Stable kernel input objects per op (lets the kernel memoize id/validation work by identity). */
   readonly #kernelInputs = new Map<string, KernelOperationInput>()
   /** All own originals for an unqualified request ID; no group may silently win inspection. */
-  readonly #ownOperationIds = new Map<string, Map<CommandRequestScope, Set<string>>>()
+  readonly #ownOperationIds = new Map<string, Map<RequestPartition, Set<string>>>()
   /** Canonical complete request key -> own fact ID (scoped submit idempotency). */
   readonly #ownOpsByIdempotencyKey = new Map<string, string>()
   readonly #listeners = new Set<(delta: FactsDelta) => void>()
@@ -329,8 +329,8 @@ export class FactStore {
 
   // ---- delta feed ----
 
-  #recordDelta(scope: FactScope, id: string, source: string | undefined): void {
-    this.#pendingDelta.push(source === undefined ? { scope, id } : { scope, id, source })
+  #recordDelta(partition: CasPartition, id: string, source: string | undefined): void {
+    this.#pendingDelta.push(source === undefined ? { partition, id } : { partition, id, source })
   }
 
   /** Forget additions recorded so far (facts loaded from local storage are not news to any peer). */
@@ -352,9 +352,9 @@ export class FactStore {
 
   // ---- reads ----
 
-  /** Reconciliation id set for a sync-v3 scope (live view; do not mutate). */
-  ids(scope: FactScope): FactIdSet {
-    return scope === 'public' ? this.#publicIds : this.#privateIds
+  /** Reconciliation id set for a sync-v3 partition (live view; do not mutate). */
+  ids(partition: CasPartition): FactIdSet {
+    return partition === 'public' ? this.#publicIds : this.#privateIds
   }
 
   get publicOpCount(): number { return this.#publicOps.size }
@@ -492,9 +492,9 @@ export class FactStore {
     return false
   }
 
-  /** Protect certified representations and incrementally track availability per scope, only for opted-in logs. */
+  /** Protect certified representations and incrementally track availability per partition, only for opted-in logs. */
   bindSettlement(settlement: InputSettlement): void {
-    const scopeKey = settlementScopeKey(settlement.scope)
+    const scopeKey = partitionKey(settlement.partition)
     const previous = this.#settlementProtections.get(scopeKey) ?? null
     if (previous?.frontier === settlement.frontier.id) return
     const continuing = previous !== null && settlement.extends(previous.frontier)
@@ -516,7 +516,7 @@ export class FactStore {
   }
   hasCompleteSettlement(settlement: InputSettlement, mode: 'inputs' | 'execution' = 'execution'): boolean {
     this.bindSettlement(settlement)
-    const protection = this.#settlementProtections.get(settlementScopeKey(settlement.scope))!
+    const protection = this.#settlementProtections.get(partitionKey(settlement.partition))!
     for (const [key, input] of protection.missing) if (this.holdsSettlementInput(input)) protection.missing.delete(key)
     if (mode === 'inputs') return protection.missing.size === 0
     for (const digest of protection.unopened) if (this.#settlementEnvelopeOpened(digest)) protection.unopened.delete(digest)
@@ -524,26 +524,26 @@ export class FactStore {
   }
 
   /** Opaque settlement intake scoped to the active partition; no decryption or history replay. */
-  settlementInputs(scope: SettlementScope): readonly SettlementInput[] {
-    if (scope === 'public') {
+  settlementInputs(partition: Partition): readonly SettlementInput[] {
+    if (partition === 'public') {
       return [...this.#publicOps.keys()].map(id => ({ kind: 'operation', id }))
     }
-    if (scope === 'log') {
+    if (partition === 'log') {
       const inputs: SettlementInput[] = [...this.#publicOps.keys()].map(id => ({ kind: 'operation', id }))
       const digests = new Set(this.#envelopes.keys())
       for (let index = 0; index < this.#packed.size; index++) digests.add(this.#packed.digestAt(index))
       for (const id of digests) inputs.push({ kind: 'envelope', id })
       return inputs
     }
-    if (scope.kind === 'group') {
+    if (partition.kind === 'group') {
       const inputs: SettlementInput[] = [...this.#publicOps.keys()].map(id => ({ kind: 'operation', id }))
       const digests = new Set<string>()
-      for (const [digest, entry] of this.#envelopes) if (entry.head.group === scope.group) digests.add(digest)
-      for (let index = 0; index < this.#packed.size; index++) if (this.#packed.groupAt(index) === scope.group) digests.add(this.#packed.digestAt(index))
+      for (const [digest, entry] of this.#envelopes) if (entry.head.group === partition.group) digests.add(digest)
+      for (let index = 0; index < this.#packed.size; index++) if (this.#packed.groupAt(index) === partition.group) digests.add(this.#packed.digestAt(index))
       for (const id of digests) inputs.push({ kind: 'envelope', id })
       return inputs
     }
-    const topicSet = new Set(scope.topics)
+    const topicSet = new Set(partition.topics)
     const inputs: SettlementInput[] = []
     for (const [id, entry] of this.#publicOps) {
       const updates = entry.body?.core.updates
@@ -595,7 +595,7 @@ export class FactStore {
             else missingIds.push(`envelope/${item.id}`)
           }
         }
-        out.push({ scope: scopeKey, height: batch.height, opIds, ...(missingIds.length > 0 ? { missingIds } : {}) })
+        out.push({ partition: scopeKey, height: batch.height, opIds, ...(missingIds.length > 0 ? { missingIds } : {}) })
       }
     }
     return hasAny ? out : undefined
@@ -648,33 +648,33 @@ export class FactStore {
     return floor
   }
 
-  #requestKey(scope: CommandRequestScope, operationId: string): string {
-    return commandRequestKey({ logId: this.#logId, topic: 'application', scope, author: this.#identity.publicKey, commandId: operationId })
+  #requestKey(partition: RequestPartition, operationId: string): string {
+    return commandRequestKey({ logId: this.#logId, topic: 'application', partition: partition, author: this.#identity.publicKey, commandId: operationId })
   }
 
-  #rememberOwn(scope: CommandRequestScope, operationId: string, opId: string): void {
-    this.#ownOpsByIdempotencyKey.set(this.#requestKey(scope, operationId), opId)
-    const scopes = this.#ownOperationIds.get(operationId) ?? new Map<CommandRequestScope, Set<string>>()
-    const matches = scopes.get(scope) ?? new Set<string>()
+  #rememberOwn(partition: RequestPartition, operationId: string, opId: string): void {
+    this.#ownOpsByIdempotencyKey.set(this.#requestKey(partition, operationId), opId)
+    const scopes = this.#ownOperationIds.get(operationId) ?? new Map<RequestPartition, Set<string>>()
+    const matches = scopes.get(partition) ?? new Set<string>()
     matches.add(opId)
-    scopes.set(scope, matches)
+    scopes.set(partition, matches)
     this.#ownOperationIds.set(operationId, scopes)
   }
 
-  #forgetOwn(scope: CommandRequestScope, operationId: string, opId: string): void {
-    const key = this.#requestKey(scope, operationId)
+  #forgetOwn(partition: RequestPartition, operationId: string, opId: string): void {
+    const key = this.#requestKey(partition, operationId)
     if (this.#ownOpsByIdempotencyKey.get(key) === opId) this.#ownOpsByIdempotencyKey.delete(key)
     const scopes = this.#ownOperationIds.get(operationId)
-    const matches = scopes?.get(scope)
+    const matches = scopes?.get(partition)
     matches?.delete(opId)
-    if (matches?.size === 0) scopes?.delete(scope)
+    if (matches?.size === 0) scopes?.delete(partition)
     if (scopes?.size === 0) this.#ownOperationIds.delete(operationId)
   }
 
   /** Own original for one exact request, including the authored encryption group. */
-  ownOpId(scope: CommandRequestScope, operationId: string): string | undefined {
-    return this.#ownOpsByIdempotencyKey.get(this.#requestKey(scope, operationId)) ??
-      (scope !== 'public' && this.#packed.size > 0 ? this.#packed.ownOpId(this.#logId, this.#identity.publicKey, scope, operationId) : undefined)
+  ownOpId(partition: RequestPartition, operationId: string): string | undefined {
+    return this.#ownOpsByIdempotencyKey.get(this.#requestKey(partition, operationId)) ??
+      (partition !== 'public' && this.#packed.size > 0 ? this.#packed.ownOpId(this.#logId, this.#identity.publicKey, partition, operationId) : undefined)
   }
 
   ownOpIds(): readonly string[] {
@@ -705,20 +705,20 @@ export class FactStore {
     return this.#lookupPacked(id)
   }
 
-  /** Original attempts grouped by authored scope; the session resolves each settled request handle. */
-  ownRequests(operationId: string): Map<CommandRequestScope, Set<string>> {
-    const requests = new Map<CommandRequestScope, Set<string>>()
-    const add = (scope: CommandRequestScope, opId: string): void => {
-      const attempts = requests.get(scope) ?? new Set<string>()
+  /** Original attempts grouped by authored partition; the session resolves each settled request handle. */
+  ownRequests(operationId: string): Map<RequestPartition, Set<string>> {
+    const requests = new Map<RequestPartition, Set<string>>()
+    const add = (partition: RequestPartition, opId: string): void => {
+      const attempts = requests.get(partition) ?? new Set<string>()
       attempts.add(opId)
-      requests.set(scope, attempts)
+      requests.set(partition, attempts)
     }
-    for (const [scope, attempts] of this.#ownOperationIds.get(operationId) ?? []) {
-      for (const opId of attempts) add(scope, opId)
+    for (const [partition, attempts] of this.#ownOperationIds.get(operationId) ?? []) {
+      for (const opId of attempts) add(partition, opId)
     }
     for (const id of this.#packed.ownOpIds(this.#logId, this.#identity.publicKey, operationId)) {
       const index = this.#packed.recordsOf(id)[0]!
-      add(applicationRequestScope('encrypted', this.#packed.groupAt(index)), id)
+      add(requestPartition('encrypted', this.#packed.groupAt(index)), id)
     }
     // Facts may arrive before materialization populates the own-operation index. Retain the
     // original author and signed-target checks, including unread public checkpoint bodies.
@@ -731,10 +731,10 @@ export class FactStore {
     }
     for (const entry of this.#envelopes.values()) {
       const core = entry.decrypted?.core
-      if (core?.operationId === operationId && bytesToHex(core.author) === self && bytesToHex(core.logId) === this.#logId) add(operationRequestIdentity(core).scope, entry.head.opId)
+      if (core?.operationId === operationId && bytesToHex(core.author) === self && bytesToHex(core.logId) === this.#logId) add(operationRequestIdentity(core).partition, entry.head.opId)
     }
     for (const [opId, entry] of this.#localPending) {
-      if (entry.core.operationId === operationId && bytesToHex(entry.core.author) === self && bytesToHex(entry.core.logId) === this.#logId) add(operationRequestIdentity(entry.core).scope, opId)
+      if (entry.core.operationId === operationId && bytesToHex(entry.core.author) === self && bytesToHex(entry.core.logId) === this.#logId) add(operationRequestIdentity(entry.core).partition, opId)
     }
     return requests
   }
@@ -767,14 +767,14 @@ export class FactStore {
     return ret !== undefined && ret.size > 0
   }
 
-  /** Raw facts for the given ids of one scope (unknown ids are skipped), in canonical order. */
-  async exportById(scope: FactScope, ids: readonly string[]): Promise<SessionFacts> {
+  /** Raw facts for the given ids of one partition (unknown ids are skipped), in canonical order. */
+  async exportById(partition: CasPartition, ids: readonly string[]): Promise<SessionFacts> {
     // Emit in canonical order (author timestamp first) so a receiver merging batch by batch appends
     // at its tip instead of replaying a suffix per batch. Undecryptable envelopes go last.
     const ops: { ts: bigint; raw: Uint8Array }[] = [], evidence: AdmissionEvidence[] = []
     const LAST = 1n << 62n
     for (const id of ids) {
-      if (scope === 'private') {
+      if (partition === 'private') {
         const env = this.#envelopes.get(id)
         const body = env === undefined ? null : await this.#stored(() => this.#envelopeBody(env))
         if (env !== undefined && body !== null) ops.push({ ts: env.decrypted?.core.authorTimestampMs ?? this.#deferred.get(id)?.authorTimestampMs ?? LAST, raw: body.raw })
@@ -794,7 +794,7 @@ export class FactStore {
     }
     ops.sort((a, b) => a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0)
     const raws = ops.map(op => op.raw)
-    return { publicOps: scope === 'public' ? raws : [], encryptedEnvelopes: scope === 'private' ? raws : [], casNodes: [], retentions: [], evidence }
+    return { publicOps: partition === 'public' ? raws : [], encryptedEnvelopes: partition === 'private' ? raws : [], casNodes: [], retentions: [], evidence }
   }
 
   /**
@@ -835,7 +835,7 @@ export class FactStore {
       input = { opId: hexToBytes(opId), core, verified: true, ...(core.encryptionContext === undefined ? {} : { ...core.encryptionContext }) }
       this.#kernelInputs.set(opId, input)
       if (bytesToHex(core.author) === this.#identity.publicKey && bytesToHex(core.logId) === this.#logId) {
-        this.#rememberOwn(operationRequestIdentity(core).scope, core.operationId, opId)
+        this.#rememberOwn(operationRequestIdentity(core).partition, core.operationId, opId)
       }
     }
     return input
@@ -1018,7 +1018,7 @@ export class FactStore {
     this.#deferredOperationIds.set(head.opId, held.operationId)
     this.#deferredByOp.set(head.opId, digest)
     if (bytesToHex(held.order.author) === this.#identity.publicKey && bytesToHex(held.order.logId) === this.#logId) {
-      this.#rememberOwn(applicationRequestScope('encrypted', head.group), held.operationId, head.opId)
+      this.#rememberOwn(requestPartition('encrypted', head.group), held.operationId, head.opId)
     }
   }
 
@@ -1044,7 +1044,7 @@ export class FactStore {
       this.#deferredOperationIds.set(opId, known.operationId)
       this.#deferredByOp.set(opId, digest)
       if (bytesToHex(known.order.author) === self && bytesToHex(known.order.logId) === this.#logId) {
-        this.#rememberOwn(applicationRequestScope('encrypted', entry.head.group), known.operationId, opId)
+        this.#rememberOwn(requestPartition('encrypted', entry.head.group), known.operationId, opId)
       }
     }
   }
@@ -1334,7 +1334,7 @@ export class FactStore {
     this.#deferredInputs.delete(opId)
     this.#kernelInputs.delete(opId)
     this.#deferredOperationIds.delete(opId)
-    if (operationId !== undefined) this.#forgetOwn(applicationRequestScope('encrypted', entry.head.group), operationId, opId)
+    if (operationId !== undefined) this.#forgetOwn(requestPartition('encrypted', entry.head.group), operationId, opId)
   }
 
   /**
@@ -1370,7 +1370,7 @@ export class FactStore {
   async addOwnPublicOp(opId: string, raw: Uint8Array, signed: SignedOperation, core: OperationCore): Promise<void> {
     await this.#store.put(`${this.#prefix}/public-op/${opId}`, raw, { durability: 'strict' })
     this.#publicOps.set(opId, { body: { raw, signed, core } })
-    this.#rememberOwn(operationRequestIdentity(core).scope, core.operationId, opId)
+    this.#rememberOwn(operationRequestIdentity(core).partition, core.operationId, opId)
   }
 
   /** Durably store an encrypted op this identity authored: its envelope plus its `local-pending` record. */
@@ -1390,7 +1390,7 @@ export class FactStore {
       { key: `${this.#prefix}/enc-env/${input.envelopeDigest}`, value: input.envelopeBytes },
       { key: `${this.#prefix}/local-pending/${input.opId}`, value: encodeLocalPending(input.raw, input.envelopeDigest, input.epoch, input.commitment) },
     ], { durability: 'strict' })
-    this.#rememberOwn(operationRequestIdentity(input.core).scope, input.core.operationId, input.opId)
+    this.#rememberOwn(operationRequestIdentity(input.core).partition, input.core.operationId, input.opId)
     this.#envelopes.set(input.envelopeDigest, {
       digest: input.envelopeDigest,
       head: envelopeHead(input.envelope),

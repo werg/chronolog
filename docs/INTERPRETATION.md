@@ -170,7 +170,7 @@ journals are independent of rewindable application state. See [the protocol inte
 - Independent logs can share a host and physical storage through `ApplicationSpace`, while
   disjoint committees inside one log can settle individual topic or encrypted key-group partitions
   (`{ kind: 'topics', topics }` or `{ kind: 'group', group }`) with kernel-enforced isolation. See
-  [consensus scopes and independent owners](SCOPED_CONSENSUS.md).
+  [partition consensus and independent owners](PARTITION_CONSENSUS.md).
 - General `mode: 'derive'` continuation conservatively retains original facts. It does not claim
   that arbitrary retrospective programs can discard their inputs. Programs needing incremental
   O(1) append, checkpoint folding, or prefix-stable effects use `mode: 'order-key'` or

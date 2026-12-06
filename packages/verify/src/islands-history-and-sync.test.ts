@@ -1278,7 +1278,7 @@ describe('Verification Island 8 — Bridge Descriptors, Omitted-Op Replay Proofs
                 count,
                 last: [last.core.authorTimestampMs.toString(), bytesToHex(last.core.author), bytesToHex(last.opId)],
                 stateRoot: state.stateRoot,
-                state: await putReplayState(cas, genesis, state, 'state', 'public'),
+                state: await putReplayState(cas, genesis, state, 'log', 'public'),
                 chunk: await putReplayHistory(cas, chunk.map(e => ({ signed: signed.get(bytesToHex(e.opId))! })), 'public'),
               }
               leaves.push(casRef(await cas.put(encodeRecord(leaf), [parseCasRef(leaf.state), parseCasRef(leaf.chunk)], 'public')))

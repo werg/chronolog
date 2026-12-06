@@ -144,7 +144,7 @@ async function verifyBody(options: PublicObservationOptions, graph: Verification
   const observationContext=VerifiedObservationContext.fromVerifiedVerdicts(certificate.replay.observationRefs,dependencies)
   const {computeSequenceProjection}=await import('./observation-sequence-verifier.js')
   const computed=await computeSequenceProjection({...options,historyRef:certificate.replay.historyRef,genesisRef:certificate.replay.genesisRef,source:certificate.source,
-    scope:certificate.replay.scope,observationContext,projection:certificate.projection,...(options.replayWorkUnits===undefined?{}:{maxWorkUnits:options.replayWorkUnits})})
+    partition:certificate.replay.partition,observationContext,projection:certificate.projection,...(options.replayWorkUnits===undefined?{}:{maxWorkUnits:options.replayWorkUnits})})
   if(computed.coverage.length!==certificate.coverage.count || canonicalJson(computed.result)!==canonicalJson(certificate.result))throw new Error('OBSERVATION_STATEMENT_MISMATCH')
   for(const key of Object.keys(computed.footprint)){
     const [source,projection]=JSON.parse(key) as [string,ObservationProjection]

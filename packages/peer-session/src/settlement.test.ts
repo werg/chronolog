@@ -14,7 +14,7 @@ async function owner(privateLog = false) {
   const store = new MemoryBytesStore(), device = await openApplicationDevice({ store, create: true })
   const genesis = await createLogGenesis({ privateLog, executionEnvironment: 'on-log',
     creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, administrator: true, writer: true, reader: true },
-    consensus: { scope: 'log', members: [device.identity.publicKey], threshold: 1 },
+    consensus: { partition: 'log', members: [device.identity.publicKey], threshold: 1 },
     imports: { 'app/value': source }, topics: { value: { module: 'app/value' } } })
   const session = await createApplicationSession({ device, genesis: genesis.genesisBytes, casNodes: genesis.casNodes,
     ...(privateLog ? { epochKeys: new Map([[0, genesis.epoch0Key!]]) } : {}) })

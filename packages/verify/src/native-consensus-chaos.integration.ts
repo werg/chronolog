@@ -267,7 +267,7 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
     }
   })
 
-  it('couples real 3-node Raft cluster + epoch rollover + reopen directly to sealed effect release & transactional sink with exactly-once execution', async () => {
+  it('couples real 3-node Raft+WASI cluster + epoch rollover under packet loss + reopen directly to sealed effect release & transactional sink with exactly-once execution', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'chronolog-raft-effects-'))
     const engines = await makeEngines('raft-cft', 3, false)
     const nodes = await Promise.all(Array.from({ length: 3 }, async (_, i) => {
@@ -289,7 +289,7 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
       executionEnvironment: 'on-log',
       creator: { publicKey: members[0]!, administrator: true, writer: true },
       members: members.slice(1).map(pk => ({ publicKey: pk, reader: true, writer: false })),
-      consensus: { scope: 'log', members, threshold: 2, driver: { profile: 'raft-cft', engine: engines[0]!.id, faults: 1 } },
+      consensus: { partition: 'log', members, threshold: 2, driver: { profile: 'raft-cft', engine: engines[0]!.id, faults: 1 } },
       imports: { 'app/payment': PAYMENT_SOURCE, ...effectsProgram.imports },
       topics: { payment: { module: 'app/payment' }, ...effectsProgram.topics },
       seals: effectsProgram.seals,
@@ -406,7 +406,7 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
       executionEnvironment: 'on-log',
       creator: { publicKey: members[0]!, administrator: true, writer: true },
       members: members.slice(1).map(pk => ({ publicKey: pk, reader: true, writer: true })),
-      consensus: { scope: ledgerScope, members, threshold: 2, driver: { profile: 'raft-cft', engine: engines[0]!.id, faults: 1 } },
+      consensus: { partition: ledgerScope, members, threshold: 2, driver: { profile: 'raft-cft', engine: engines[0]!.id, faults: 1 } },
       imports: { 'app/list': SIMPLE_LIST },
       topics: { ledger: { module: 'app/list' }, notes: { module: 'app/list' } },
     })
@@ -428,7 +428,7 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
         owner: `part-${i}`,
         expectedFence: 0,
         create: true,
-        scope: ledgerScope,
+        partition: ledgerScope,
       }))
     }
     const syncAll = async () => {
@@ -463,7 +463,7 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
     const leader = drivers.findIndex(d => d.status().leader)
     expect(leader).toBeGreaterThanOrEqual(0)
 
-    // Author both an open `notes` op and a settled `ledger` op, then settle ONLY `ledgerScope` via Raft!
+    // Author both an open `notes` op and a settled `ledger` op, then settle ONLY `ledgerScope` via Raft under asymmetric partition + drops + follower crash/reopen!
     await (await sessions[0]!.submit({ updates: [{ topic: 'notes', input: 'open-draft-1' }], authorTimestampMs: 5n })).materialized()
     await (await sessions[leader]!.submit({ updates: [{ topic: 'ledger', input: 'settled-tx-1' }], authorTimestampMs: 10n })).materialized()
     await syncAll()

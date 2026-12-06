@@ -27,7 +27,7 @@ const signer = Buffer.from(key.publicKey()).toString('hex');
 const store = new MemoryBytesStore();
 const device = await openApplicationDevice({ store, create: true });
 const genesis = await createLogGenesis({ privateLog: false, executionEnvironment: 'on-log', creator: { publicKey: device.identity.publicKey },
-  consensus: { scope: 'log', members: [signer], threshold: 1 },
+  consensus: { partition: 'log', members: [signer], threshold: 1 },
   imports: { app: 'import {defineReducer} from "chronolog/reducer"; export default defineReducer({initialState:[],commands:{add:{input:{type:"integer"},run(s,v){return [...s,v];}}},queries:{values:{input:{type:"null"},run(s){return s;}}}});' },
   topics: { values: { module: 'app' } } });
 const session = await createApplicationSession({ device, genesis: genesis.genesisBytes, casNodes: genesis.casNodes });

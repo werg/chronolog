@@ -60,7 +60,7 @@ describe('effects through the common source settlement', () => {
     const f = await effectFixture({ privateLog: true })
     try {
       expect(f.release.record.owner.logId).toBe(f.session.logId)
-      expect(f.release.settlement.activeContract.scope).toBe('log')
+      expect(f.release.settlement.activeContract.partition).toBe('log')
       const target = recipient(f.session)
       expect((await createEffectDeliverySupervisor({ store: new MemoryBytesStore(), owner: f.owner, sink: target }).execute({ release: f.release })).status).toBe('completed')
       expect(await target.readState()).toBe(17)

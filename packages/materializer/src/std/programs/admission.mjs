@@ -2,7 +2,7 @@ import { SIGNING_PUBLIC_KEY_HEX as HEX_PUBLIC_KEY, SIGNATURE_HEX as HEX_SIGNATUR
 import { authorizeLogTarget, normalizeLogTargets } from './shared/log-targets.mjs';
 export { authorizeLogTarget };
 import { keyedMapGet, keyedMapKeys, keyedMapValues, keyedMapSome, keyedMapPut, keyedMapDelete, keyedMapFrom } from '../../../../protocol/src/keyed-map.ts';
-import { normalizeSettlementScopeOrNull as normalizeSettlementScope, settlementScopeKey, settlementScopesOverlap } from '../../../../protocol/src/settlement-scope.ts';
+import { normalizePartitionOrNull as normalizePartition, partitionKey, partitionsOverlap } from '../../../../protocol/src/partition.ts';
 import { reducersUpdate } from './shared/reducers-state.mjs';
 import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
 
@@ -407,7 +407,7 @@ function validHistoryPolicy(policy) {
 }
 
 function scopeIdForEntry(logId, entry) {
-  return sha256(canonicalJson(['chronolog/admission-scope/v1', logId, entry.effectiveAfterMs, entry.policy]));
+  return sha256(canonicalJson(['chronolog/admission-epoch/v1', logId, entry.effectiveAfterMs, entry.policy]));
 }
 
 function canonicalCheckpointMessage(payload) {
@@ -498,7 +498,7 @@ function verifyEvidenceForRule(rule, ev, membersOf) {
       if (!ch || !challengers.includes(ch.signer) || !HEX_SIGNATURE.test(ch.signature || '')) continue;
       const chMsg = canonicalJson(['chronolog/admission-challenge/v1', {
         logId: payload.logId,
-        scopeId: payload.scopeId || null,
+        epochId: payload.epochId || null,
         closedThroughMs: payload.closedThroughMs,
         reason: ch.reason || 'fraud',
       }]);
@@ -553,9 +553,9 @@ function evaluateHistoryAdmission(schedule, membersOf, input) {
   const entries = normalizeSchedule(schedule).map((entry, index) => ({
     index,
     entry,
-    scopeId: scopeIdForEntry(logId, entry),
+    epochId: scopeIdForEntry(logId, entry),
   }));
-  const byScope = new Map(entries.map(e => [e.scopeId, e]));
+  const byScope = new Map(entries.map(e => [e.epochId, e]));
 
   const includedSet = new Set();
   const verifiedIndices = [];
@@ -584,9 +584,9 @@ function evaluateHistoryAdmission(schedule, membersOf, input) {
   for (const item of indexed) {
     const ev = item.ev;
     const p = ev.payload;
-    let scope = typeof p.scopeId === 'string' ? byScope.get(p.scopeId) : undefined;
+    let scope = typeof p.epochId === 'string' ? byScope.get(p.epochId) : undefined;
     if (!scope) {
-      // If scopeId omitted, match the latest active schedule entry <= closedThroughMs
+      // If epochId omitted, match the latest active schedule entry <= closedThroughMs
       for (const cand of entries) {
         if (cand.entry.effectiveAfterMs <= item.closedMs) scope = cand;
       }
@@ -618,7 +618,7 @@ function evaluateHistoryAdmission(schedule, membersOf, input) {
       latestCheckpointIndex = item.origIdx;
     }
     verifiedIndices.push(item.origIdx);
-    verifiedRecords.push({ ev, index: item.origIdx, opIds, scopeId: scope.scopeId, signers: res.signers, closedMs: item.closedMs });
+    verifiedRecords.push({ ev, index: item.origIdx, opIds, epochId: scope.epochId, signers: res.signers, closedMs: item.closedMs });
   }
 
   // Honor locally pinned frontier (descent anchor)
@@ -644,7 +644,7 @@ function evaluateHistoryAdmission(schedule, membersOf, input) {
   const bySignerScope = new Map();
   for (const rec of verifiedRecords) {
     for (const signer of rec.signers) {
-      const key = signer + ':' + rec.scopeId;
+      const key = signer + ':' + rec.epochId;
       let list = bySignerScope.get(key);
       if (!list) { list = []; bySignerScope.set(key, list); }
       list.push(rec);
@@ -654,7 +654,7 @@ function evaluateHistoryAdmission(schedule, membersOf, input) {
   for (const [key, list] of bySignerScope) {
     const sep = key.indexOf(':');
     const signer = key.slice(0, sep);
-    const scopeId = key.slice(sep + 1);
+    const epochId = key.slice(sep + 1);
     // Records are in closedThroughMs order. Equality and inclusion are transitive, so comparing
     // neighbours finds every signer/scope that equivocates in O(total coverage), not O(K^2 N).
     const before = equivocations.length;
@@ -664,7 +664,7 @@ function evaluateHistoryAdmission(schedule, membersOf, input) {
       const b = list[i + 1].ev.payload;
       if (a.closedThroughMs === b.closedThroughMs) {
         if (a.includedSetDigest !== b.includedSetDigest || a.stateRoot !== b.stateRoot || a.historyDigest !== b.historyDigest) {
-          equivocations.push({ signer, scopeId, reason: 'conflicting_checkpoint_at_frontier' });
+          equivocations.push({ signer, epochId, reason: 'conflicting_checkpoint_at_frontier' });
         }
         continue;
       }
@@ -673,7 +673,7 @@ function evaluateHistoryAdmission(schedule, membersOf, input) {
         const bOps = new Set(list[i + 1].opIds);
         for (const opId of list[i].opIds) {
           if (!bOps.has(opId)) {
-            equivocations.push({ signer, scopeId, reason: 'dropped_prior_inclusion', detail: opId });
+            equivocations.push({ signer, epochId, reason: 'dropped_prior_inclusion', detail: opId });
             dropped = true;
             break;
           }
@@ -691,7 +691,7 @@ function evaluateHistoryAdmission(schedule, membersOf, input) {
     }
   }
   for (const [key, list] of bySignerScope) {
-    if (equivocations.some(e => e.signer + ':' + e.scopeId === key)) for (const rec of list) supersededSet.delete(rec.index);
+    if (equivocations.some(e => e.signer + ':' + e.epochId === key)) for (const rec of list) supersededSet.delete(rec.index);
   }
 
   return {
@@ -729,10 +729,10 @@ function minClientVersionOf(cur) {
   return validClientVersion(cur.minClientVersion) ? cur.minClientVersion : null;
 }
 
-function collectConsensusScopes(cur) {
+function collectConsensusPartitions(cur) {
   const out = {};
-  if (cur.consensusScopes && typeof cur.consensusScopes === 'object' && !Array.isArray(cur.consensusScopes)) {
-    for (const [k, v] of Object.entries(cur.consensusScopes)) out[k] = v;
+  if (cur.consensusPartitions && typeof cur.consensusPartitions === 'object' && !Array.isArray(cur.consensusPartitions)) {
+    for (const [k, v] of Object.entries(cur.consensusPartitions)) out[k] = v;
   }
   return out;
 }
@@ -765,7 +765,7 @@ function applyCommonAdminControlActions(cur, input, tx, mode, ctx) {
 
   if (input.action === 'activateConsensus') {
     const c = input.consensus;
-    const scope = c && typeof c === 'object' ? normalizeSettlementScope(c.scope) : null;
+    const scope = c && typeof c === 'object' ? normalizePartition(c.partition) : null;
     if (!c || typeof c !== 'object' || Array.isArray(c) ||
         c.format !== 'chronolog-consensus-contract/v1' ||
         c.epoch !== 0 ||
@@ -783,32 +783,32 @@ function applyCommonAdminControlActions(cur, input, tx, mode, ctx) {
     const retentionTopic = ctx && typeof ctx.topic === 'function' ? ctx.topic('$retention') : null;
     const isPrivateLog = (keysTopic && typeof keysTopic === 'object' && keysTopic.groups && keysTopic.groups.default && typeof keysTopic.groups.default.currentEpoch === 'number' && keysTopic.groups.default.currentEpoch >= 0) || (retentionTopic !== null && retentionTopic !== undefined);
     if (typeof scope === 'object' && scope.kind === 'topics' && isPrivateLog) {
-      return { ok: false, code: 'consensus_private_topic_scope_forbidden' };
+      return { ok: false, code: 'consensus_private_topic_partition_forbidden' };
     }
-    const existingScopes = collectConsensusScopes(cur);
-    const nextKey = settlementScopeKey(scope);
+    const existingScopes = collectConsensusPartitions(cur);
+    const nextKey = partitionKey(scope);
     if (hasOwn(existingScopes, nextKey)) {
       return { ok: false, code: 'consensus_already_active' };
     }
     for (const prev of Object.values(existingScopes)) {
-      const prevScope = prev && typeof prev === 'object' ? normalizeSettlementScope(prev.scope) : null;
-      if (prevScope !== null && settlementScopesOverlap(prevScope, scope)) {
-        return { ok: false, code: 'consensus_scope_overlap' };
+      const prevScope = prev && typeof prev === 'object' ? normalizePartition(prev.partition) : null;
+      if (prevScope !== null && partitionsOverlap(prevScope, scope)) {
+        return { ok: false, code: 'consensus_partition_overlap' };
       }
     }
     const normalized = {
       format: c.format,
       epoch: 0,
-      scope,
+      partition: scope,
       verifier: { module: c.verifier.module, export: c.verifier.export },
       config: c.config,
     };
     const nextScopes = { ...existingScopes, [nextKey]: normalized };
-    const nextState = { ...cur, consensusScopes: nextScopes };
+    const nextState = { ...cur, consensusPartitions: nextScopes };
     return {
       ok: true,
       state: nextState,
-      events: [{ topic: '$admission.consensus_activated', payload: { epoch: 0, scope } }],
+      events: [{ topic: '$admission.consensus_activated', payload: { epoch: 0, partition: scope } }],
     };
   }
 
@@ -1544,13 +1544,13 @@ export function defineAdmission(model) {
           return { rules: resolveSignalRules(rules, input.author, (capability, actor) => canOf(cur, capability, actor, { atMs,ctx })) };
         }
         if (input.kind === 'schedule') return normalizeSchedule(cur.schedule);
-        if (input.kind === 'consensusScopes') return collectConsensusScopes(cur);
+        if (input.kind === 'consensusPartitions') return collectConsensusPartitions(cur);
         if (input.kind === 'consensus') {
-          const allScopes = collectConsensusScopes(cur);
-          if (input.scope !== undefined) {
-            const norm = normalizeSettlementScope(input.scope);
+          const allScopes = collectConsensusPartitions(cur);
+          if (input.partition !== undefined) {
+            const norm = normalizePartition(input.partition);
             if (norm === null) return null;
-            const k = settlementScopeKey(norm);
+            const k = partitionKey(norm);
             return hasOwn(allScopes, k) ? allScopes[k] : null;
           }
           const values = Object.values(allScopes);
@@ -2157,7 +2157,7 @@ function normalizeOpen(state) {
     antiSpam: s.antiSpam && typeof s.antiSpam === 'object' ? s.antiSpam : null,
     admission: s.admission ?? null,
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
-    ...(s.consensusScopes === undefined ? {} : { consensusScopes: s.consensusScopes }),
+    ...(s.consensusPartitions === undefined ? {} : { consensusPartitions: s.consensusPartitions }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
     ...(s.logTargets === undefined ? {} : { logTargets: s.logTargets }),
@@ -2369,7 +2369,7 @@ function normalizeMultisigState(state) {
     proposals,
     ...(s.admission === undefined ? {} : { admission: s.admission }),
     ...(s.schedule === undefined ? {} : { schedule: s.schedule }),
-    ...(s.consensusScopes === undefined ? {} : { consensusScopes: s.consensusScopes }),
+    ...(s.consensusPartitions === undefined ? {} : { consensusPartitions: s.consensusPartitions }),
     ...(s.signals === undefined ? {} : { signals: s.signals }),
     ...(s.topicAccess === undefined ? {} : { topicAccess: s.topicAccess }),
     ...(s.logTargets === undefined ? {} : { logTargets: s.logTargets }),

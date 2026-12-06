@@ -222,10 +222,10 @@ export class OrderKeyStrategy implements InterpreterStrategy {
 
 /**
  * Height-monotonic SMR `append-only` strategy (`settlementOrder` or custom `orderBatch(facts, ctx)`).
- * - Never advances a scope's settled height while any batch member (op or envelope) is missing.
+ * - Never advances a partition's settled height while any batch member (op or envelope) is missing.
  * - Deterministic per-batch failures (`InterpretationFailure('fact')`) fall back to canonical
  *   chronological order for that batch so one poison fact cannot stall consensus.
- * - Multi-scope live views merge committed batches deterministically by `(height, scope)`.
+ * - Multi-partition live views merge committed batches deterministically by `(height, partition)`.
  */
 export class AppendOnlyStrategy implements InterpreterStrategy {
   readonly kind: InterpreterKind = 'append-only'
@@ -236,7 +236,7 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
   readonly #host: InterpreterHostConfig
   readonly #usesStdModule: boolean
   readonly #standardFast: boolean
-  readonly #settledBatches = new Map<string, { readonly scope: string; readonly height: number; readonly ids: readonly string[] }>()
+  readonly #settledBatches = new Map<string, { readonly partition: string; readonly height: number; readonly ids: readonly string[] }>()
   readonly #settledSet = new Set<string>()
   readonly #settledHeights = new Map<string, number>()
   #prepared = false
@@ -284,19 +284,19 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
     const missingDeps = new Set<string>()
     const batches = pass.settlementBatches
     if (batches !== undefined && batches.length > 0) {
-      const byScope = new Map<string, KernelSettlementBatch[]>()
+      const byPartition = new Map<string, KernelSettlementBatch[]>()
       for (const batch of batches) {
-        const scope = batch.scope ?? 'default'
-        let list = byScope.get(scope)
-        if (list === undefined) { list = []; byScope.set(scope, list) }
+        const partition = batch.partition ?? 'default'
+        let list = byPartition.get(partition)
+        if (list === undefined) { list = []; byPartition.set(partition, list) }
         list.push(batch)
       }
-      for (const scope of [...byScope.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
-        const list = byScope.get(scope)!
+      for (const partition of [...byPartition.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+        const list = byPartition.get(partition)!
         list.sort((a, b) => a.height - b.height)
-        let scopeHeight = this.#settledHeights.get(scope) ?? 0
+        let partitionHeight = this.#settledHeights.get(partition) ?? 0
         for (const batch of list) {
-          if (batch.height <= scopeHeight) continue
+          if (batch.height <= partitionHeight) continue
           const batchMissing: string[] = []
           if (batch.missingIds !== undefined) {
             for (const m of batch.missingIds) batchMissing.push(m)
@@ -342,16 +342,16 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
               committed.push(id)
             }
           }
-          this.#settledBatches.set(`${scope}\0${batch.height}`, { scope, height: batch.height, ids: committed })
-          scopeHeight = batch.height
-          this.#settledHeights.set(scope, scopeHeight)
+          this.#settledBatches.set(`${partition}\0${batch.height}`, { partition, height: batch.height, ids: committed })
+          partitionHeight = batch.height
+          this.#settledHeights.set(partition, partitionHeight)
         }
       }
     }
     const settledPresent: string[] = []
     const inPrefix = new Set<string>()
     const orderedBatches = [...this.#settledBatches.values()].sort((a, b) =>
-      a.height !== b.height ? a.height - b.height : (a.scope < b.scope ? -1 : a.scope > b.scope ? 1 : 0))
+      a.height !== b.height ? a.height - b.height : (a.partition < b.partition ? -1 : a.partition > b.partition ? 1 : 0))
     for (const entry of orderedBatches) {
       for (const id of entry.ids) {
         if (byId.has(id) && !inPrefix.has(id)) { settledPresent.push(id); inPrefix.add(id) }

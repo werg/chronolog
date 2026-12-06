@@ -23,7 +23,7 @@ export async function reconcileReplayObservations(raw:readonly ObservationCertif
   const certificates=raw.map(normalizeObservationCertificate),support=[...certificates,...(options.support??[]).map(normalizeObservationCertificate)]
   const firstCertificate=certificates[0]!,domain=observationKnowledgeDomain(firstCertificate)
   if(support.some(c=>c.source!==firstCertificate.source))throw new Error('OBSERVATION_SOURCE_MISMATCH')
-  if(certificates.some(c=>canonicalJson(c.projection as unknown as JsonValue)!==canonicalJson(firstCertificate.projection as unknown as JsonValue)))throw new Error('OBSERVATION_SCOPE_MISMATCH')
+  if(certificates.some(c=>canonicalJson(c.projection as unknown as JsonValue)!==canonicalJson(firstCertificate.projection as unknown as JsonValue)))throw new Error('OBSERVATION_PARTITION_MISMATCH')
   if(support.some(c=>!observationKnowledgeContributions(c).includes(domain)))throw new Error('OBSERVATION_DOMAIN_MISMATCH')
   const coverages=new Map<string,readonly string[]>(),verdicts:JsonValue[]=[]
   for(const c of support){const verdict=await verifyPublicObservation({...options,ref:await putObservationCertificate(options.cas,c)});coverages.set(observationId(c),verifiedObservationCoverage(verdict));verdicts.push(verdict)}
@@ -41,11 +41,11 @@ export async function reconcileReplayObservations(raw:readonly ObservationCertif
   if(context.resolve(firstCertificate.source,firstCertificate.projection).status==='sufficient' && canonicalJson(observationRefs)===canonicalJson(first.replay.observationRefs))return null
   const entries=new Map<string,OperationSequenceEntry>();let genesis:Awaited<ReturnType<typeof readReplaySequenceWitness>>['genesis']|undefined
   for(const c of replayable){
-    if(c.replay.genesisRef!==first.replay.genesisRef || c.replay.scope!==first.replay.scope)throw new Error('OBSERVATION_UNION_PROFILE_UNSUPPORTED')
+    if(c.replay.genesisRef!==first.replay.genesisRef || c.replay.partition!==first.replay.partition)throw new Error('OBSERVATION_UNION_PROFILE_UNSUPPORTED')
     const read=await readReplaySequenceWitness(c,options);genesis=read.genesis
     for(const entry of read.entries){const id=bytesToHex(entry.opId),previous=entries.get(id);if(!previous || bytesToHex(entry.signed.signature)<bytesToHex(previous.signed.signature))entries.set(id,entry)}
   }
   if(required.some(id=>!entries.has(id)))throw new Error('OBSERVATION_UNION_WITNESS_UNAVAILABLE')
   const operations:SignedOperation[]=[...entries.values()].map(e=>e.signed)
-  return createSequenceObservation({...options,genesis:genesis!,operations,scope:first.replay.scope,projection:firstCertificate.projection,observationRefs})
+  return createSequenceObservation({...options,genesis:genesis!,operations,partition:first.replay.partition,projection:firstCertificate.projection,observationRefs})
 }

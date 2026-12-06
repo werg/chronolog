@@ -1,29 +1,29 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   canonicalJson,
-  normalizeSettlementScope,
-  settlementScopeKey,
-  settlementScopesEqual,
-  settlementScopesOverlap,
+  normalizePartition,
+  partitionKey,
+  partitionsEqual,
+  partitionsOverlap,
   signMLDSA65,
   type JsonValue,
-  type SettlementScope,
+  type Partition,
   type SigningPrivateKey,
 } from '@chronolog/protocol'
 
 export {
-  normalizeSettlementScope,
-  settlementScopeKey,
-  settlementScopesEqual,
-  settlementScopesOverlap,
-  type SettlementScope,
+  normalizePartition,
+  partitionKey,
+  partitionsEqual,
+  partitionsOverlap,
+  type Partition,
 }
 
 /** A sovereign verifier pinned by genesis or the preceding certified epoch transition. */
 export interface ConsensusContract {
   readonly format: 'chronolog-consensus-contract/v1'
   readonly epoch: number
-  readonly scope: SettlementScope
+  readonly partition: Partition
   readonly verifier: { readonly module: string; readonly export: string }
   readonly config: JsonValue
 }
@@ -60,7 +60,7 @@ export interface SettlementOperation {
 /** An immutable evaluated input cut. Its methods contain no application computation claim. */
 export interface InputSettlement {
   readonly frontier: InputSettlementFrontier
-  readonly scope: SettlementScope
+  readonly partition: Partition
   classify(operation: SettlementOperation): 'included' | 'excluded' | 'open'
   contains(input: SettlementInput): boolean
   extends(frontierId: string): boolean
@@ -81,26 +81,26 @@ function keys(value: Record<string, unknown>, expected: readonly string[]): void
   if (Object.keys(value).length !== expected.length || expected.some(key => !Object.hasOwn(value, key))) throw new Error('SETTLEMENT_FIELDS_INVALID')
 }
 const integer = (value: unknown, minimum = 0): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum
-export function settlementOperationInScope(scope: SettlementScope, operation: SettlementOperation): boolean {
-  if (scope === 'log') return true
-  if (scope === 'public') return operation.visibility === 'public'
-  if (scope.kind === 'group') return operation.visibility === 'public' || operation.group === scope.group
+export function operationInPartition(partition: Partition, operation: SettlementOperation): boolean {
+  if (partition === 'log') return true
+  if (partition === 'public') return operation.visibility === 'public'
+  if (partition.kind === 'group') return operation.visibility === 'public' || operation.group === partition.group
   if (operation.visibility !== 'public') return false
   if (operation.topics === undefined || operation.topics.length === 0) return true
-  return operation.topics.some(topic => topic.startsWith('$') || scope.topics.includes(topic))
+  return operation.topics.some(topic => topic.startsWith('$') || partition.topics.includes(topic))
 }
 export function normalizeConsensusContract(raw: unknown): ConsensusContract {
-  const value = object(raw); keys(value, ['format', 'epoch', 'scope', 'verifier', 'config'])
+  const value = object(raw); keys(value, ['format', 'epoch', 'partition', 'verifier', 'config'])
   const verifier = object(value.verifier); keys(verifier, ['module', 'export'])
   if (value.format !== 'chronolog-consensus-contract/v1' || !integer(value.epoch) ||
       typeof verifier.module !== 'string' ||
       !/^cas:sha256-[0-9a-f]{64}$/u.test(verifier.module) || typeof verifier.export !== 'string' ||
       !/^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/u.test(verifier.export)) throw new Error('CONSENSUS_CONTRACT_INVALID')
-  let scope: SettlementScope
-  try { scope = normalizeSettlementScope(value.scope) } catch { throw new Error('CONSENSUS_CONTRACT_INVALID') }
+  let partition: Partition
+  try { partition = normalizePartition(value.partition) } catch { throw new Error('CONSENSUS_CONTRACT_INVALID') }
   // Own the canonical data; the configuration cannot mutate after its identity is checked.
   const config = JSON.parse(canonical(value.config as JsonValue)) as JsonValue
-  return { format: value.format, epoch: value.epoch, scope, verifier: { module: verifier.module, export: verifier.export }, config }
+  return { format: value.format, epoch: value.epoch, partition, verifier: { module: verifier.module, export: verifier.export }, config }
 }
 const contractIdMemo = new WeakMap<ConsensusContract, string>()
 export function consensusContractId(value: ConsensusContract): string {

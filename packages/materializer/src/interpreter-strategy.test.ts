@@ -153,8 +153,8 @@ describe('InterpreterStrategy encapsulation', () => {
       fixedInterpretationInputs: null,
       fixedPlan: () => Promise.reject(new Error('unused')),
       settlementBatches: [
-        { scope: 'log', height: 1, opIds: [id1] },
-        { scope: 'log', height: 2, opIds: [id2], missingIds: ['envelope/deadbeef'] },
+        { partition: 'log', height: 1, opIds: [id1] },
+        { partition: 'log', height: 2, opIds: [id2], missingIds: ['envelope/deadbeef'] },
       ],
     })
     expect(p1.requirements).toEqual([id1])
@@ -168,8 +168,8 @@ describe('InterpreterStrategy encapsulation', () => {
       fixedInterpretationInputs: null,
       fixedPlan: () => Promise.reject(new Error('unused')),
       settlementBatches: [
-        { scope: 'log', height: 1, opIds: [id1] },
-        { scope: 'log', height: 2, opIds: [id2] },
+        { partition: 'log', height: 1, opIds: [id1] },
+        { partition: 'log', height: 2, opIds: [id2] },
       ],
     })
     expect(p2.requirements).toEqual([])

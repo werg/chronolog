@@ -191,7 +191,7 @@ export async function runEphemeralHostedSession<T>(
       throw new Error('HOSTED_PUBLIC_REPLAY_INCOMPLETE')
     }
     stopTracking = session.onFacts(delta => {
-      for (const item of delta.items) touched[item.scope].add(item.id)
+      for (const item of delta.items) touched[item.partition].add(item.id)
     })
     value = await work(session)
     // Flush pending background materialization so SQLite pages and execution-state nodes appear in the CAS delta!

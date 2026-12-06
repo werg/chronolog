@@ -1,4 +1,4 @@
-import {bytesToHex,canonicalJson,genesisLogId,type LogGenesis,type SignedOperation} from '@chronolog/protocol'
+import { type ReplayPartition,bytesToHex,canonicalJson,genesisLogId,type LogGenesis,type SignedOperation} from '@chronolog/protocol'
 import type {ContentAddressedStore} from '@chronolog/records'
 import {ReplaySequenceVerifier,ReplaySequencePendingError,type ReplaySequenceOptions} from './replay-sequence.js'
 import {VerifiedObservationContext} from './observation-context.js'
@@ -22,7 +22,7 @@ export async function computeSequenceProjection(options:ProjectionOptions){
 async function computeSequenceProjectionNow(options:ProjectionOptions) {
   const units=options.maxWorkUnits??Number.MAX_SAFE_INTEGER
   if(!Number.isSafeInteger(units)||units<1)throw new Error('REPLAY_SEQUENCE_WORK_LIMIT_INVALID')
-  const key=canonicalJson({history:options.historyRef,genesis:options.genesisRef,source:options.source,scope:options.scope,context:options.observationContext.digest,
+  const key=canonicalJson({history:options.historyRef,genesis:options.genesisRef,source:options.source,partition:options.partition,context:options.observationContext.digest,
     fuel:options.fuelBudget,memory:options.maxMemoryBytes})
   let map=cursors.get(options.cas);if(!map){map=new Map();cursors.set(options.cas,map)}
   let cursor=map.get(key)
@@ -44,7 +44,7 @@ export interface CreateSequenceObservationOptions {
   readonly genesis:LogGenesis
   readonly operations:readonly SignedOperation[]
   readonly projection:ObservationProjection
-  readonly scope?:'state'|'control'
+  readonly partition?:ReplayPartition
   readonly observationRefs?:readonly string[]
   readonly cas:ContentAddressedStore
   readonly verificationCas?:ContentAddressedStore
@@ -58,8 +58,8 @@ export async function createSequenceObservation(options:CreateSequenceObservatio
   const cas=options.verificationCas??options.cas,source=bytesToHex(genesisLogId(options.genesis)),projection=normalizeObservationProjection(options.projection)
   const observationRefs=[...new Set(options.observationRefs??[])].sort()
   const context=await VerifiedObservationContext.verify(observationRefs,{...options,cas})
-  const computed=await computeSequenceProjection({...options,cas,...sequence,source,scope:options.scope??'state',observationContext:context,projection})
-  const certificate=normalizeObservationCertificate({format:'chronolog-observation/v1',source,replay:{profile:'operation-sequence/v1',genesisRef:sequence.genesisRef,historyRef:sequence.historyRef,scope:options.scope??'state',observationRefs},projection,
+  const computed=await computeSequenceProjection({...options,cas,...sequence,source,partition:options.partition??'log',observationContext:context,projection})
+  const certificate=normalizeObservationCertificate({format:'chronolog-observation/v1',source,replay:{profile:'operation-sequence/v1',genesisRef:sequence.genesisRef,historyRef:sequence.historyRef,partition:options.partition??'log',observationRefs},projection,
     coverage:{sequence:sequence.historyRef,count:sequence.count},result:computed.result}) as ReplayObservationCertificate
   observationId(certificate)
   return certificate

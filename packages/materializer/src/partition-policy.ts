@@ -29,7 +29,7 @@ export interface QueryPartitionView {
   readonly visibleTopics: Readonly<Record<string, JsonValue>>
 }
 
-export interface TopicSettlementScope {
+export interface TopicPartition {
   readonly key: string
   readonly topics: ReadonlySet<string>
 }
@@ -41,7 +41,7 @@ export interface PartitionPolicyConfig {
   readonly activeConsensusContracts: (topics: Readonly<Record<string, JsonValue>>) => ReadonlyMap<string, ConsensusContract>
 }
 
-const EMPTY_TOPIC_SCOPES: ReadonlyMap<string, TopicSettlementScope> = new Map()
+const EMPTY_TOPIC_SCOPES: ReadonlyMap<string, TopicPartition> = new Map()
 
 const OPEN_VISIBILITY: TopicVisibilityFilter = Object.freeze<TopicVisibilityFilter>({
   visible: () => true,
@@ -90,7 +90,7 @@ export class PartitionPolicy {
   readonly #initialAdmission: JsonValue | undefined
   readonly #groupOfTopic: PartitionPolicyConfig['groupOfTopic']
   readonly #activeConsensusContracts: PartitionPolicyConfig['activeConsensusContracts']
-  readonly #topicScopeMemo = new WeakMap<object, ReadonlyMap<string, TopicSettlementScope>>()
+  readonly #topicScopeMemo = new WeakMap<object, ReadonlyMap<string, TopicPartition>>()
 
   constructor(config: PartitionPolicyConfig) {
     this.#privateLog = config.privateLog
@@ -103,11 +103,11 @@ export class PartitionPolicy {
   partitionOf(topics: Readonly<Record<string, JsonValue>>, topic: string): string {
     if (isControlTopic(topic)) return 'public'
     if (this.#privateLog) return this.#groupOfTopic(topics, topic)
-    return this.topicSettlementScopes(topics).get(topic)?.key ?? 'public'
+    return this.topicPartitions(topics).get(topic)?.key ?? 'public'
   }
 
   /** Map from topic name -> active settled topic-scope descriptor on public logs. */
-  topicSettlementScopes(topics: Readonly<Record<string, JsonValue>>): ReadonlyMap<string, TopicSettlementScope> {
+  topicPartitions(topics: Readonly<Record<string, JsonValue>>): ReadonlyMap<string, TopicPartition> {
     if (this.#privateLog) return EMPTY_TOPIC_SCOPES
     const admission = topics.$admission
     const cacheObj = (admission !== null && typeof admission === 'object')
@@ -115,18 +115,19 @@ export class PartitionPolicy {
       : (this.#initialAdmission !== null && typeof this.#initialAdmission === 'object' ? this.#initialAdmission : null)
     if (cacheObj !== null) {
       const hit = this.#topicScopeMemo.get(cacheObj)
+    if (admission === undefined && this.#initialAdmission === undefined) return EMPTY_TOPIC_SCOPES
       if (hit !== undefined) return hit
     }
     const contracts = this.#activeConsensusContracts(topics)
-    let map: Map<string, TopicSettlementScope> | null = null
+    let map: Map<string, TopicPartition> | null = null
     for (const [key, contract] of contracts.entries()) {
-      if (typeof contract.scope === 'object' && contract.scope.kind === 'topics') {
+      if (typeof contract.partition === 'object' && contract.partition.kind === 'topics') {
         map ??= new Map()
-        const entry: TopicSettlementScope = { key, topics: new Set(contract.scope.topics) }
-        for (const t of contract.scope.topics) map.set(t, entry)
+        const entry: TopicPartition = { key, topics: new Set(contract.partition.topics) }
+        for (const t of contract.partition.topics) map.set(t, entry)
       }
     }
-    const result: ReadonlyMap<string, TopicSettlementScope> = map ?? EMPTY_TOPIC_SCOPES
+    const result: ReadonlyMap<string, TopicPartition> = map ?? EMPTY_TOPIC_SCOPES
     if (cacheObj !== null) this.#topicScopeMemo.set(cacheObj, result)
     return result
   }
@@ -171,20 +172,20 @@ export class PartitionPolicy {
       }
     }
 
-    const topicScopes = this.topicSettlementScopes(topics)
+    const topicScopes = this.topicPartitions(topics)
     if (topicScopes.size === 0) return { ok: true, visibility: OPEN_VISIBILITY }
-    let settledScope: TopicSettlementScope | null = null
+    let settledScope: TopicPartition | null = null
     for (const u of updates) {
       const scope = topicScopes.get(u.topic) ?? null
       if (scope !== null) {
         if (settledScope !== null && settledScope !== scope) {
-          return { ok: false, code: 'settlement:cross_scope_write', detail: 'Operation mixes disjoint settled topic scopes' }
+          return { ok: false, code: 'settlement:cross_partition_write', detail: 'Operation mixes disjoint settled topic scopes' }
         }
         settledScope = scope
       }
     }
     if (settledScope !== null && updates.length > 1 && updates.some(u => !settledScope.topics.has(u.topic))) {
-      return { ok: false, code: 'settlement:cross_scope_write', detail: 'Operation targeting a settled topic scope cannot write outside that scope' }
+      return { ok: false, code: 'settlement:cross_partition_write', detail: 'Operation targeting a settled topic scope cannot write outside that scope' }
     }
     if (settledScope === null) return { ok: true, visibility: OPEN_VISIBILITY }
     const allowed = settledScope.topics
@@ -223,7 +224,7 @@ export class PartitionPolicy {
         visibleTopics: sourceTopics,
       }
     }
-    const scope = isControlTopic(topic) ? null : (this.topicSettlementScopes(sourceTopics).get(topic) ?? null)
+    const scope = isControlTopic(topic) ? null : (this.topicPartitions(sourceTopics).get(topic) ?? null)
     return {
       publicOnly: false,
       casPartition: 'public',

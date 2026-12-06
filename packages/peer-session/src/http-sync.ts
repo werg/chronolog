@@ -19,7 +19,7 @@ const HEX32 = /^[0-9a-f]{64}$/u
 
 export const HTTP_SYNC_V3_MEDIA_TYPE = 'application/vnd.chronolog.sync-v3+cbor'
 
-export type HttpSyncScope = 'control' | 'mailbox'
+export type HttpSyncEndpoint = 'control' | 'mailbox'
 
 export interface HttpSyncFactItem {
   readonly id: string
@@ -354,24 +354,24 @@ function decodeRejections(raw: CborValue | undefined, max: number): [string, str
  * the handler then fills the reply with servable facts past them and reports them `unavailable`.
  */
 export interface BlindSyncStore {
-  listIds(scope: HttpSyncScope): Promise<FactIdSet | readonly string[]>
+  listIds(endpoint: HttpSyncEndpoint): Promise<FactIdSet | readonly string[]>
   /** The facts of `ids` the store can serve; an id it leaves out is reported `unavailable`. */
-  getFacts(scope: HttpSyncScope, ids: readonly string[]): Promise<readonly HttpSyncFactItem[]>
+  getFacts(endpoint: HttpSyncEndpoint, ids: readonly string[]): Promise<readonly HttpSyncFactItem[]>
   /**
    * Order the ids one reply owes the client (all of them, deduplicated, in digest order) before
    * the handler takes the first reply-limit's worth: oldest first (for example by store sequence)
    * lets the client materialize in near author-time order across replies. Ids left out are
    * reported `unavailable` (known unservable without reading them); ids not owed are ignored.
    */
-  orderOwed?(scope: HttpSyncScope, ids: readonly string[]): readonly string[] | Promise<readonly string[]>
+  orderOwed?(endpoint: HttpSyncEndpoint, ids: readonly string[]): readonly string[] | Promise<readonly string[]>
   putFacts(
-    scope: HttpSyncScope,
+    endpoint: HttpSyncEndpoint,
     items: readonly HttpSyncFactItem[],
     casPush: readonly MirrorCasNode[],
   ): Promise<BlindSyncPutResult>
   /** Requested nodes, optionally followed by authorized descendants for bounded subgraph prefetch. */
-  getCasNodes?(scope: HttpSyncScope, hashes: readonly string[]): Promise<readonly MirrorCasNode[]>
-  getMeta?(scope: HttpSyncScope): Promise<Readonly<Record<string, unknown>> | undefined>
+  getCasNodes?(endpoint: HttpSyncEndpoint, hashes: readonly string[]): Promise<readonly MirrorCasNode[]>
+  getMeta?(endpoint: HttpSyncEndpoint): Promise<Readonly<Record<string, unknown>> | undefined>
 }
 
 export interface HttpSyncHandlerOptions {
@@ -417,7 +417,7 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
     if (match === null) return new Response('Not found', { status: 404, headers: extraHeaders })
     if (request.method !== 'POST') return new Response('Method not allowed', { status: 405, headers: extraHeaders })
 
-    const scope = match[1] as HttpSyncScope
+    const endpoint = match[1] as HttpSyncEndpoint
     const rawBody = new Uint8Array(await request.arrayBuffer())
     if (rawBody.byteLength > maxRequestBytes) {
       return new Response('Payload too large', { status: 413, headers: extraHeaders })
@@ -448,7 +448,7 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
     let putMeta: Readonly<Record<string, unknown>> | undefined, accepted = 0
     let rejected: readonly HttpSyncRejection[] = [], casRejected: readonly HttpSyncCasRejection[] = []
     if (incoming.push.length > 0 || verifiedCas.length > 0) {
-      const putRes = await options.store.putFacts(scope, incoming.push, verifiedCas)
+      const putRes = await options.store.putFacts(endpoint, incoming.push, verifiedCas)
       putMeta = putRes.meta
       accepted = Math.max(0, Math.min(incoming.push.length, putRes.accepted))
       const pushedIds = new Set(incoming.push.map(item => item.id))
@@ -457,7 +457,7 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
       casRejected = (putRes.casRejected ?? []).filter(r => pushedHashes.has(r.hash))
     }
 
-    const localIds = toFactIdSet(await options.store.listIds(scope))
+    const localIds = toFactIdSet(await options.store.listIds(endpoint))
     const step = reconcileRanges(localIds, incoming.ranges)
     // Nothing is dropped silently: whatever does not fit this reply sets `more`, and the client
     // reconciles again from the root, rediscovering exactly what it still lacks.
@@ -471,7 +471,7 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
     const unavailable: string[] = []
     if (options.store.orderOwed !== undefined && owed.length > 0) {
       const ordered: string[] = []
-      for (const id of await options.store.orderOwed(scope, owed)) if (owedSet.delete(id)) ordered.push(id)
+      for (const id of await options.store.orderOwed(endpoint, owed)) if (owedSet.delete(id)) ordered.push(id)
       // Owed ids the store's order left out are known unservable.
       unavailable.push(...owedSet)
       owed = ordered
@@ -483,7 +483,7 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
     let pushBytes = 0, scanned = 0, full = false
     while (!full && scanned < owed.length && scanned < MAX_OWED_SCAN && unavailable.length < HTTP_SYNC_MAX_ITEMS) {
       const chunk = owed.slice(scanned, scanned + Math.min(maxItems - boundedPush.length, HTTP_SYNC_MAX_ITEMS - unavailable.length))
-      const byId = new Map((await options.store.getFacts(scope, chunk)).map(item => [item.id, item]))
+      const byId = new Map((await options.store.getFacts(endpoint, chunk)).map(item => [item.id, item]))
       let used = 0
       for (const id of chunk) {
         const item = byId.get(id)
@@ -501,7 +501,7 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
     if (replyUnavailable.length < unavailable.length) more = true
 
     const offeredCas = incoming.casWant !== undefined && incoming.casWant.length > 0 && options.store.getCasNodes !== undefined
-      ? await options.store.getCasNodes(scope, incoming.casWant)
+      ? await options.store.getCasNodes(endpoint, incoming.casWant)
       : []
     const casByHash = new Map(offeredCas.map(node => [node.hash, node]))
     const requestedCas = new Set(incoming.casWant ?? [])
@@ -510,7 +510,7 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
       return node === undefined ? [] : [node]
     })
 
-    const meta = putMeta ?? (options.store.getMeta !== undefined ? await options.store.getMeta(scope) : undefined)
+    const meta = putMeta ?? (options.store.getMeta !== undefined ? await options.store.getMeta(endpoint) : undefined)
     const candidate: HttpSyncPayload = {
       format: 'chronolog-http-sync/v3',
       ranges: replyRanges,
@@ -665,23 +665,23 @@ export interface HttpSyncReconcileResult {
 
 export interface HttpSyncClient {
   readonly baseUrl: string
-  reconcile(scope: HttpSyncScope, local: HttpSyncLocalFacts): Promise<HttpSyncReconcileResult>
-  /** Facts the server refused for good on this client (`HttpSyncReconcileResult.refused`), per scope. */
-  refused(scope: HttpSyncScope): readonly HttpSyncRejection[]
+  reconcile(endpoint: HttpSyncEndpoint, local: HttpSyncLocalFacts): Promise<HttpSyncReconcileResult>
+  /** Facts the server refused for good on this client (`HttpSyncReconcileResult.refused`), per endpoint. */
+  refused(endpoint: HttpSyncEndpoint): readonly HttpSyncRejection[]
   /**
-   * Forget the facts the server refused for good (one scope, or both), so the next `reconcile`
+   * Forget the facts the server refused for good (one endpoint, or both), so the next `reconcile`
    * compares and offers them again. Call it when the author's standing may have changed (its
    * membership or roles): a fact refused for `auth` may be accepted now.
    */
-  resetRefused(scope?: HttpSyncScope): void
-  /** Ids the server reported it cannot serve on this client (`HttpSyncReconcileResult.unavailable`), per scope. */
-  unavailable(scope: HttpSyncScope): readonly string[]
+  resetRefused(endpoint?: HttpSyncEndpoint): void
+  /** Ids the server reported it cannot serve on this client (`HttpSyncReconcileResult.unavailable`), per endpoint. */
+  unavailable(endpoint: HttpSyncEndpoint): readonly string[]
   /**
-   * Forget the ids the server reported unavailable (one scope, or both), so the next `reconcile`
+   * Forget the ids the server reported unavailable (one endpoint, or both), so the next `reconcile`
    * asks for them again. Call it when what the server serves this side may have changed (its
    * membership or roles).
    */
-  resetUnavailable(scope?: HttpSyncScope): void
+  resetUnavailable(endpoint?: HttpSyncEndpoint): void
 }
 
 /**
@@ -702,7 +702,7 @@ export interface HttpSyncClient {
  * can name from the fingerprints (`soleSurplus`), and every reply carries the server's root so
  * matching roots end the call without a confirming request.
  *
- * The client remembers, per scope, the facts the server refused for good (non-retryable
+ * The client remembers, per endpoint, the facts the server refused for good (non-retryable
  * refusals) and leaves them out of every later comparison and offer until `resetRefused`, so a
  * fact the server never stores neither fails `converged` nor is pushed again every round. Likewise
  * it remembers the ids the server lists but cannot serve (`unavailable`) and counts them as held
@@ -722,29 +722,29 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
   const retryDelayMs = options.retryDelayMs ?? 100
   const headersFor = async (): Promise<Readonly<Record<string, string>>> =>
     typeof options.headers === 'function' ? await options.headers() : options.headers ?? {}
-  const refusedByScope: Record<HttpSyncScope, Map<string, HttpSyncRejection>> = { control: new Map(), mailbox: new Map() }
+  const refusedByEndpoint: Record<HttpSyncEndpoint, Map<string, HttpSyncRejection>> = { control: new Map(), mailbox: new Map() }
   // Ids `local.ids` lists that `getFacts` cannot produce (held in name only, such as superseded
   // admission evidence whose body was dropped) and the server lacks: left out of the comparison,
   // like a refusal for good, until this side delivers the body or stops listing the id.
-  const withheldByScope: Record<HttpSyncScope, Set<string>> = { control: new Set(), mailbox: new Set() }
-  const unavailableByScope: Record<HttpSyncScope, Set<string>> = { control: new Set(), mailbox: new Set() }
+  const withheldByEndpoint: Record<HttpSyncEndpoint, Set<string>> = { control: new Set(), mailbox: new Set() }
+  const unavailableByEndpoint: Record<HttpSyncEndpoint, Set<string>> = { control: new Set(), mailbox: new Set() }
 
   return {
     baseUrl: base,
-    refused: scope => [...refusedByScope[scope].values()],
-    resetRefused(scope) {
-      if (scope === undefined) { refusedByScope.control.clear(); refusedByScope.mailbox.clear() }
-      else refusedByScope[scope].clear()
+    refused: endpoint => [...refusedByEndpoint[endpoint].values()],
+    resetRefused(endpoint) {
+      if (endpoint === undefined) { refusedByEndpoint.control.clear(); refusedByEndpoint.mailbox.clear() }
+      else refusedByEndpoint[endpoint].clear()
     },
-    unavailable: scope => [...unavailableByScope[scope]],
-    resetUnavailable(scope) {
-      if (scope === undefined) { unavailableByScope.control.clear(); unavailableByScope.mailbox.clear() }
-      else unavailableByScope[scope].clear()
+    unavailable: endpoint => [...unavailableByEndpoint[endpoint]],
+    resetUnavailable(endpoint) {
+      if (endpoint === undefined) { unavailableByEndpoint.control.clear(); unavailableByEndpoint.mailbox.clear() }
+      else unavailableByEndpoint[endpoint].clear()
     },
-    async reconcile(scope, local) {
+    async reconcile(endpoint, local) {
       let result: HttpSyncReconcileResult
       try {
-        result = await reconcileOnce(scope, local)
+        result = await reconcileOnce(endpoint, local)
       } catch (error) {
         await local.flush?.().catch(() => undefined)
         throw error
@@ -754,7 +754,7 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
     },
   }
 
-  async function reconcileOnce(scope: HttpSyncScope, local: HttpSyncLocalFacts): Promise<HttpSyncReconcileResult> {
+  async function reconcileOnce(endpoint: HttpSyncEndpoint, local: HttpSyncLocalFacts): Promise<HttpSyncReconcileResult> {
     let rounds = 0, pushed = 0, pulled = 0
     let lastMeta: Readonly<Record<string, unknown>> | undefined
     let pendingCasPush: readonly MirrorCasNode[] = local.casPush ?? [], pendingCasWant = local.casWant ?? []
@@ -764,7 +764,7 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
     // The comparison view `ids` is `local.ids`, or a copy while it differs: without the facts the
     // server refused for good, with the ids it cannot serve and the ids this side counts as
     // settled (both held in name only: never offered).
-    const refused = refusedByScope[scope], unavailable = unavailableByScope[scope], withheld = withheldByScope[scope]
+    const refused = refusedByEndpoint[endpoint], unavailable = unavailableByEndpoint[endpoint], withheld = withheldByEndpoint[endpoint]
     for (const id of withheld) if (!local.ids.has(id)) withheld.delete(id)
     const settled = new Set<string>()
     for (const id of local.settled ?? []) if (!local.ids.has(id)) settled.add(id)
@@ -864,7 +864,7 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
         const body = encodeHttpSyncPayload(page)
         if (body.byteLength > maxRequestBytes) throw new Error('HTTP_SYNC_REQUEST_TOO_LARGE')
 
-        const resp = await doFetch(`${base}/sync/${scope}`, {
+        const resp = await doFetch(`${base}/sync/${endpoint}`, {
           method: 'POST',
           headers: { ...await headersFor(), 'Content-Type': HTTP_SYNC_V3_MEDIA_TYPE },
           body: body.slice(),

@@ -14,7 +14,7 @@ import { hex, recordDigest, signRecord, verifyRecord, type Signed, type SigningI
  */
 export interface AdmissionCheckpointPayload {
   readonly logId: string
-  readonly scopeId?: string
+  readonly epochId?: string
   readonly closedThroughMs: bigint
   readonly includedSetDigest: string
   readonly historyDigest: string
@@ -53,13 +53,13 @@ export interface PinnedFrontier {
 
 export interface AdmissionEquivocation {
   readonly signer: string
-  readonly scopeId?: string
+  readonly epochId?: string
   readonly reason: string
   readonly detail?: string
 }
 
 export interface AdmissionDecision {
-  /** All active partition-scoped input settlements keyed by `settlementScopeKey(scope)`. */
+  /** All active partition-scoped input settlements keyed by `partitionKey(scope)`. */
   readonly settlements?: ReadonlyMap<string, InputSettlement>
 
   readonly closedThroughMs: bigint | null
@@ -114,15 +114,15 @@ export function computeIncludedSetDigest(opIds: readonly string[]): string {
   return bytesToHex(sha256Sync(utf8(JSON.stringify(sorted))))
 }
 
-/** Deterministic scope ID for a scheduled `$admission` history policy entry. */
-export function computeAdmissionScopeId(
+/** Deterministic epoch ID for a scheduled `$admission` history policy entry. */
+export function computeAdmissionEpochId(
   logId: string,
   effectiveAfterMs: number | bigint,
   policy: JsonValue,
 ): string {
   hex(logId)
   return bytesToHex(sha256Sync(utf8(canonicalJson([
-    'chronolog/admission-scope/v1',
+    'chronolog/admission-epoch/v1',
     logId,
     typeof effectiveAfterMs === 'bigint' ? Number(effectiveAfterMs) : effectiveAfterMs,
     policy,
@@ -133,7 +133,7 @@ export function checkpointPayloadToJson(payload: AdmissionCheckpointPayload): Js
   if (!hasCheckpointCoverage(payload)) throw new Error('CHECKPOINT_COVERAGE_REF_INVALID')
   return {
     logId: payload.logId,
-    ...(payload.scopeId === undefined ? {} : { scopeId: payload.scopeId }),
+    ...(payload.epochId === undefined ? {} : { epochId: payload.epochId }),
     closedThroughMs: Number(payload.closedThroughMs),
     includedSetDigest: payload.includedSetDigest,
     historyDigest: payload.historyDigest,

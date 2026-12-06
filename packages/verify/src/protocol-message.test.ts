@@ -8,7 +8,7 @@ import { ref, testSigningKeys } from '../../../test/interpretation-fixtures.js'
 describe('authenticated session consensus traffic', () => {
   it('binds real ML-DSA traffic to the on-log contract, epoch, sender, recipient, durable slot and bytes', async () => {
     const keys = await testSigningKeys(3), signers = keys.map(key => bytesToHex(key.publicKey())), members = [...signers].sort()
-    const contract: ConsensusContract = { format: 'chronolog-consensus-contract/v1', epoch: 0, scope: 'log',
+    const contract: ConsensusContract = { format: 'chronolog-consensus-contract/v1', epoch: 0, partition: 'log',
       verifier: { module: 'cas:sha256-' + ref(2), export: 'verify' },
       config: { members, threshold: 2, driver: { profile: 'raft-cft', faults: 1, engine: ref(3) } } }
     const message: ConsensusTransport = { format: 'chronolog-consensus-transport/v1', contract: consensusContractId(contract), epoch: 0,

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { bytesToHex } from '@chronolog/canonical'
-import { applicationRequestScope, decodeSignedOperation, decodeOperationCore, encodeSignedOperation, operationIdDigest, signOperationCore } from '@chronolog/protocol'
+import { requestPartition, decodeSignedOperation, decodeOperationCore, encodeSignedOperation, operationIdDigest, signOperationCore } from '@chronolog/protocol'
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
 import { createApplicationSession } from './runtime.js'
@@ -93,8 +93,8 @@ describe('scoped authored request identity', () => {
     const packed = PackedFacts.decode(raw!)
     expect(packed.holdsOp(first.id)).toBe(true)
     expect(packed.holdsOp(second.id)).toBe(true)
-    expect(packed.ownOpId(source.logId, source.identity.publicKey, applicationRequestScope('encrypted', alpha.groupId), 'shared-id')).toBe(first.id)
-    expect(packed.ownOpId(source.logId, source.identity.publicKey, applicationRequestScope('encrypted', beta.groupId), 'shared-id')).toBe(second.id)
+    expect(packed.ownOpId(source.logId, source.identity.publicKey, requestPartition('encrypted', alpha.groupId), 'shared-id')).toBe(first.id)
+    expect(packed.ownOpId(source.logId, source.identity.publicKey, requestPartition('encrypted', beta.groupId), 'shared-id')).toBe(second.id)
     expect(new Set(packed.ownOpIds(source.logId, source.identity.publicKey, 'shared-id'))).toEqual(new Set([first.id, second.id]))
 
     const before = source.revision().digest

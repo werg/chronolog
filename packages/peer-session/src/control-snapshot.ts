@@ -100,7 +100,7 @@ export class ControlSnapshots {
     try {
       const { bytes, opened } = held.value
       if (bytes === null) return
-      if (opened === null || opened.header.scope !== 'control' || !await this.#adoptOpened(bytes, opened)) this.#storedBundle.save(null)
+      if (opened === null || opened.header.partition !== 'public' || !await this.#adoptOpened(bytes, opened)) this.#storedBundle.save(null)
     } finally { await held.release() }
   }
 
@@ -153,7 +153,7 @@ export class ControlSnapshots {
     const cache = control.exportMaterializedCache({ suffix: false })
     const bytes = await encodeSnapshotBundle({
       logId: this.#o.logId,
-      scope: 'control',
+      partition: 'public',
       cache,
       casNodes: [],
       partitions: control.partitionRoots(),
@@ -180,7 +180,7 @@ export class ControlSnapshots {
     if (control === null || bytes.length === 0) return
     if (control.frontierOrderLength > 0 || control.materializedOutcomes.length > 0) return
     const opened = await openSnapshotBundle(bytes, this.#o.logId, true, () => undefined, { ownStore: true })
-    if (opened === null || opened.header.scope !== 'control' || opened.header.sealer !== this.#o.identity.publicKey) return
+    if (opened === null || opened.header.partition !== 'public' || opened.header.sealer !== this.#o.identity.publicKey) return
     this.#o.requireOriginalHistory([...opened.cache.frontierOpIds, ...opened.cache.orderOpIds])
     await this.#importEvidence(opened)
     control = this.#o.kernels.control
@@ -211,7 +211,7 @@ export class ControlSnapshots {
       const base = this.checkpointBase
       const checkpoint = await this.#o.replayCheckpoint({
         inputs: [...this.#o.inputs().values()],
-        scope: 'control',
+        partition: 'public',
         materialized: control,
         ...(base !== null ? { base } : {}),
       })
@@ -244,7 +244,7 @@ export class ControlSnapshots {
     }
     return encodeSnapshotBundle({
       logId: this.#o.logId,
-      scope: 'control',
+      partition: 'public',
       cache,
       ...(derivation === null ? {} : { derivation }),
       casNodes,
@@ -259,7 +259,7 @@ export class ControlSnapshots {
   async adopt(bytes: Uint8Array): Promise<boolean> {
     if (this.#o.kernels.control === null) return false
     const opened = await openSnapshotBundle(bytes, this.#o.logId, true, () => undefined)
-    if (opened === null || opened.header.scope !== 'control') return false
+    if (opened === null || opened.header.partition !== 'public') return false
     return this.#adoptOpened(bytes, opened)
   }
 
@@ -340,7 +340,7 @@ export class ControlSnapshots {
       this.#mainAnchor = null
       this.#o.reject({
         kind: 'snapshot_rejected',
-        scope: 'control',
+        partition: 'public',
         sealer: job.pending.sealer,
         frontier: {
           opCount: job.pending.opIds.length,

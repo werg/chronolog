@@ -171,7 +171,7 @@ export function verifyMessage(ctx, input) {
   if (batch?.target !== ctx.logId || claim.index !== input.index || claim.requestKey !== input.requestKey)
     return { ok: false, code: 'message_target_mismatch' };
   const expected = applicationEffectId(claim.request, 'outbox/' + input.index);
-  if (claim.effectId !== expected || claim.request.logId !== input.source || claim.request.scope !== 'public')
+  if (claim.effectId !== expected || claim.request.logId !== input.source || claim.request.partition !== 'public')
     return { ok: false, code: 'message_identity_mismatch' };
   const bytes = utf8(canonicalJson(input.value));
   if (bytes.length > MAX_MESSAGE_BYTES) return { ok: false, code: 'message_size_limit' };

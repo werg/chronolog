@@ -1,4 +1,4 @@
-import { commandRequestKey, operationRequestIdentity, operationRequestIntent, type CommandRequestScope, isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
+import { commandRequestKey, operationRequestIdentity, operationRequestIntent, type RequestPartition, isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
 import {
   assertCanonicalCbor,
   bytesToHex,
@@ -845,8 +845,8 @@ export function executionAuthorHead(cas: ContentAddressedStore, view: ExecutionS
 }
 
 /** Canonical application request key shared with effect identities and retry indexes. */
-export function executionHandle(logId: string, scope: CommandRequestScope, author: string, operationId: string): string {
-  return commandRequestKey({ logId, topic: 'application', scope, author, commandId: operationId })
+export function executionHandle(logId: string, scope: RequestPartition, author: string, operationId: string): string {
+  return commandRequestKey({ logId, topic: 'application', partition: scope, author, commandId: operationId })
 }
 
 /** Re-signing/repacking a request does not change the application's logical intent. */

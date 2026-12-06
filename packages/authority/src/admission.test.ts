@@ -26,7 +26,7 @@ describe('@chronolog/authority admission', () => {
 
     const payload: AdmissionCheckpointPayload = {
       logId: LOG_ID,
-      scopeId: 'e'.repeat(64),
+      epochId: 'e'.repeat(64),
       closedThroughMs: 100n,
       includedSetDigest: computeIncludedSetDigest([opIncluded]),
       historyDigest: HIST_A,

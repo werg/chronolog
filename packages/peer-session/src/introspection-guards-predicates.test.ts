@@ -412,7 +412,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
       data: async (payload: AdmissionCheckpointPayload) => {
         const chSig = await signAdmissionMessage('chronolog/admission-challenge/v1', {
           logId: payload.logId,
-          scopeId: payload.scopeId ?? null,
+          epochId: payload.epochId ?? null,
           closedThroughMs: Number(payload.closedThroughMs),
           reason: 'invalid_state',
         }, devChallenger.identity)

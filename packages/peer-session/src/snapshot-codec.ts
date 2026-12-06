@@ -1,3 +1,4 @@
+import type { ReplayPartition } from '@chronolog/protocol'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES } from '@chronolog/protocol'
 /**
  * Snapshot bundle v6: the one self-verifying format a replica adopts as its starting state (the
@@ -12,14 +13,14 @@ import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES } from '@chronolog/pr
  *   signature = bstr(3309) ML-DSA-65 over domain `chronolog/snapshot-bundle/v6` of
  *               CBOR [logId, sealing, epoch, header, SHA-256(body)]
  *   header    = bstr: canonical CBOR map, plaintext on every log (blind-readable):
- *     "scope":     0 (state: every partition this replica holds) | 1 (control: the public `$*`
+ *     "partition":     0 (state: every partition this replica holds) | 1 (control: the public `$*`
  *                  partition of a private log only, as a blind control replay holds it; always
  *                  sealing 0, no envelopes, cache in blind mode)
  *     "stateRoot" / "historyDigest": bstr(32)
  *     "partitions": { partition: [stateRoot bstr(32) | null, historyDigest bstr(32) | null] }
  *     "derivation": null | [drvRef, outputRef, runtime]  exact computation claim
  *     "claim":     null | bstr(3309)  the sealer's ML-DSA-65 signature of the derivation claim
- *                  `{ kind: scope, drvRef, outputRef, runtime }` (`chronolog-attestation/v1`),
+ *                  `{ kind: 'control' | 'state', drvRef, outputRef, runtime }` (`chronolog-attestation/v1`),
  *                  present exactly when "derivation" is: the seal as a claim anyone can
  *                  challenge in `$builders`
  *     "ops":       [count, digest bstr(32), ids bstr(32·count)]   covered op ids, sorted ascending
@@ -39,7 +40,7 @@ import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES } from '@chronolog/pr
  * what the header claims. Trust is decided from the bundle alone (`snapshotEvidence`): verified
  * when the embedded checkpoint evidence is verified by the log's `$admission` policy and attests
  * exactly this header, otherwise provisional until replay settles it. The local cache is the same
- * bundle sealed by this device. A control bundle (scope 1) lets a never-opened device skip the
+ * bundle sealed by this device. A control bundle (partition 1) lets a never-opened device skip the
  * replay of the public control log; `control-snapshot.ts` decides its trust.
  */
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, sha256Sync, type CborMapKey, type CborValue } from '@chronolog/canonical'
@@ -75,12 +76,12 @@ export interface SnapshotCoverage {
  * What a bundle covers: `state` (the replica's whole materialized state) or `control` (only the
  * public control partition of a private log: `$*` topics folded by the public ops).
  */
-export type SnapshotScope = 'state' | 'control'
+export type SnapshotPartition = ReplayPartition
 
 /** The blind-readable part of a bundle (no key needed). */
 export interface SnapshotBundleHeader {
   readonly logId: string
-  readonly scope: SnapshotScope
+  readonly partition: SnapshotPartition
   readonly sealing: 'plain' | 'epoch'
   /** Epoch of the default key group the body is sealed under; -1 for a plaintext body. */
   readonly epoch: number
@@ -184,7 +185,7 @@ function encodeHeader(h: HeaderFields): Uint8Array {
     ['historyDigest', hexToBytes(h.historyDigest)],
     ['ops', coverage(h.ops)],
     ['partitions', new Map<CborMapKey, CborValue>(Object.entries(h.partitions).map(([p, r]) => [p, [nullableHex(r.stateRoot), nullableHex(r.historyDigest)]]))],
-    ['scope', h.scope === 'control' ? 1n : 0n],
+    ['partition', h.partition === 'public' ? 1n : 0n],
     ['stateRoot', hexToBytes(h.stateRoot)],
   ]))
 }
@@ -242,8 +243,8 @@ function decodeHeaderBody(raw: Uint8Array, verify = true): HeaderFields | null {
   const stateRoot = hex32(m.get('stateRoot')), historyDigest = hex32(m.get('historyDigest'))
   const ops = decodeCoverage(m.get('ops'), verify), envelopes = decodeCoverage(m.get('envelopes'), verify)
   const derivation = decodeComputation(m.get('derivation'))
-  const partsRaw = m.get('partitions'), evRaw = m.get('evidence'), scopeRaw = m.get('scope'), claimRaw = m.get('claim')
-  if (scopeRaw !== 0n && scopeRaw !== 1n) return null
+  const partsRaw = m.get('partitions'), evRaw = m.get('evidence'), partitionRaw = m.get('partition'), claimRaw = m.get('claim')
+  if (partitionRaw !== 0n && partitionRaw !== 1n) return null
   if (m.size !== 9 || (claimRaw !== null && !(claimRaw instanceof Uint8Array && claimRaw.length === MLDSA65_SIGNATURE_BYTES))) return null
   const claimSignature = claimRaw instanceof Uint8Array ? bytesToHex(claimRaw) : null
   if (stateRoot === null || historyDigest === null || ops === null || envelopes === null || derivation === undefined) return null
@@ -261,16 +262,16 @@ function decodeHeaderBody(raw: Uint8Array, verify = true): HeaderFields | null {
     if (!(item instanceof Uint8Array)) return null
     evidence.push(decodeRecord<AdmissionEvidence>(item))
   }
-  const scope: SnapshotScope = scopeRaw === 1n ? 'control' : 'state'
+  const partition: SnapshotPartition = partitionRaw === 1n ? 'public' : 'log'
   // A control bundle holds the public partition only, with no envelopes.
-  if (scope === 'control' && (envelopes.count !== 0 || Object.keys(partitions).some(p => p !== 'public'))) return null
+  if (partition === 'public' && (envelopes.count !== 0 || Object.keys(partitions).some(p => p !== 'public'))) return null
   if ((derivation === null) !== (claimSignature === null)) return null
-  return { scope, stateRoot, historyDigest, partitions, ops, derivation, envelopes, evidence, claimSignature }
+  return { partition, stateRoot, historyDigest, partitions, ops, derivation, envelopes, evidence, claimSignature }
 }
 
-/** The derivation claim a seal makes (`kind` = the bundle scope). */
-function sealClaimPayload(scope: SnapshotScope, derivation: ComputationResult): Omit<SignedClaim<'state' | 'control'>['payload'], 'format'> {
-  return { kind: scope, drvRef: derivation.drvRef, outputRef: derivation.outputRef, runtime: derivation.runtime }
+/** The derivation claim a seal makes: a `control` claim for a public-partition bundle, else a `state` claim. */
+function sealClaimPayload(partition: SnapshotPartition, derivation: ComputationResult): Omit<SignedClaim<'state' | 'control'>['payload'], 'format'> {
+  return { kind: partition === 'public' ? 'control' : 'state', drvRef: derivation.drvRef, outputRef: derivation.outputRef, runtime: derivation.runtime }
 }
 
 /** The partition roots must combine to the header's combined commitments (CRDT contract §4). */
@@ -292,7 +293,7 @@ const bodyAad = (logId: Uint8Array, epoch: number, header: Uint8Array): Uint8Arr
 export async function encodeSnapshotBundle(input: {
   readonly logId: string
   /** Default `state`. A `control` bundle is always plaintext and its cache is in blind mode. */
-  readonly scope?: SnapshotScope
+  readonly partition?: SnapshotPartition
   readonly cache: KernelMaterializedCache
   readonly derivation?: ComputationResult | null
   readonly replayBase?: ComputationResult | null
@@ -306,12 +307,12 @@ export async function encodeSnapshotBundle(input: {
   readonly encryption?: { readonly epoch: number; readonly key: Uint8Array }
 }): Promise<Uint8Array> {
   const logIdBytes = hexToBytes(input.logId)
-  const scope = input.scope ?? 'state'
-  if (scope === 'control' && (input.encryption !== undefined || !input.cache.blindHostMode)) throw new Error('SNAPSHOT_CONTROL_BUNDLE_INVALID')
+  const partition = input.partition ?? 'log'
+  if (partition === 'public' && (input.encryption !== undefined || !input.cache.blindHostMode)) throw new Error('SNAPSHOT_CONTROL_BUNDLE_INVALID')
   const derivation = input.derivation ?? null
-  const claim = derivation === null ? null : await signClaim(sealClaimPayload(scope, derivation), input.sealer.publicKey, input.sealer.privateKey)
+  const claim = derivation === null ? null : await signClaim(sealClaimPayload(partition, derivation), input.sealer.publicKey, input.sealer.privateKey)
   const header = encodeHeader({
-    scope,
+    partition,
     claimSignature: claim?.signature ?? null,
     stateRoot: input.cache.stateRoot,
     historyDigest: input.cache.historyDigest,
@@ -353,12 +354,12 @@ async function parseOuter(bytes: Uint8Array, logId: string, verifySeal = true): 
   if (!(headerBytes instanceof Uint8Array) || !(body instanceof Uint8Array)) return null
   if (verifySeal && !await verifyDomain(DOMAINS.snapshotBundle, signedMessage(logIdRaw, sealing, epochRaw ?? null, headerBytes, body), signature, sealer)) return null
   const decoded = decodeHeaderBody(headerBytes, verifySeal)
-  if (decoded === null || !partitionsCombine(decoded) || (decoded.scope === 'control' && sealing !== 0n)) return null
+  if (decoded === null || !partitionsCombine(decoded) || (decoded.partition === 'public' && sealing !== 0n)) return null
   const { claimSignature, ...fields } = decoded
   const sealerHex = bytesToHex(sealer)
   let claim: SignedClaim<'state' | 'control'> | null = null
   if (fields.derivation !== null && claimSignature !== null) {
-    claim = { payload: { format: CLAIM_FORMAT, ...sealClaimPayload(fields.scope, fields.derivation) }, signer: sealerHex, signature: claimSignature }
+    claim = { payload: { format: CLAIM_FORMAT, ...sealClaimPayload(fields.partition, fields.derivation) }, signer: sealerHex, signature: claimSignature }
     if (verifySeal && !verifyClaim(claim)) return null
   }
   return {
@@ -426,7 +427,7 @@ export async function openSnapshotBundle(
     if (!(cacheBytes instanceof Uint8Array) || !Array.isArray(rawNodes)) return null
     const cache = decodeMaterializedCache(cacheBytes)
     if (cache === null || cache.logId !== logId || !bodyMatchesHeader(cache, header, privateLog, options.ownStore !== true)) return null
-    if (header.scope === 'control' && (!privateLog || !cache.blindHostMode)) return null
+    if (header.partition === 'public' && (!privateLog || !cache.blindHostMode)) return null
     const casNodes: SnapshotCasNode[] = []
     for (const item of rawNodes) {
       if (!Array.isArray(item) || item.length !== 3) return null

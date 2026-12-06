@@ -42,7 +42,7 @@ export default {
           typeof o.logId !== 'string' || !HEX64.test(o.logId) ||
           typeof o.privateLog !== 'boolean' ||
           !(o.executionEnvironment === null || o.executionEnvironment === 'on-log') ||
-          !SCOPES.includes(o.consensusScope)) {
+          !SCOPES.includes(o.consensusPartition)) {
         return { ok: false, code: 'invalid_space_owner' };
       }
       const existing = Object.prototype.hasOwnProperty.call(cur.owners, o.name) ? cur.owners[o.name] : null;
@@ -52,7 +52,7 @@ export default {
           return { ok: false, code: 'space_owner_immutable' };
         }
         // Consensus scope can upgrade monotonically from 'open' -> 'public' | 'log', never downgrade.
-        if (existing.consensusScope !== 'open' && o.consensusScope !== existing.consensusScope) {
+        if (existing.consensusPartition !== 'open' && o.consensusPartition !== existing.consensusPartition) {
           return { ok: false, code: 'space_owner_consensus_downgrade' };
         }
       }
@@ -61,7 +61,7 @@ export default {
         logId: o.logId,
         privateLog: o.privateLog,
         executionEnvironment: o.executionEnvironment,
-        consensusScope: o.consensusScope,
+        consensusPartition: o.consensusPartition,
         retired: existing ? existing.retired === true : false,
       };
       return {
@@ -107,7 +107,7 @@ export interface SpaceOwnerRecord {
   readonly logId: string
   readonly privateLog: boolean
   readonly executionEnvironment: 'on-log' | null
-  readonly consensusScope: 'open' | 'public' | 'log'
+  readonly consensusPartition: 'open' | 'public' | 'log'
   readonly retired: boolean
 }
 
@@ -158,9 +158,9 @@ function mergeSeals(a: CreateLogGenesisOptions['seals'], b: CreateLogGenesisOpti
   return { reducers, paths }
 }
 
-function consensusScopeOf(seed: ConsensusSeed | 'open' | undefined): 'open' | 'public' | 'log' {
+function consensusPartitionOf(seed: ConsensusSeed | 'open' | undefined): 'open' | 'public' | 'log' {
   if (seed === undefined || seed === 'open') return 'open'
-  const s = seed.scope ?? 'log'
+  const s = seed.partition ?? 'log'
   return s === 'public' || s === 'log' ? s : 'log'
 }
 
@@ -189,7 +189,7 @@ export function defineApplicationSpace(input: ApplicationSpaceDefinitionInput): 
     summary[name] = {
       privateLog: normalized.privateLog ?? true,
       executionEnvironment: normalized.executionEnvironment ?? null,
-      consensusScope: consensusScopeOf(normalized.consensus),
+      consensusPartition: consensusPartitionOf(normalized.consensus),
       topics: Object.keys(normalized.topics ?? {}).sort(),
       effectsTopic: normalized.effects ? (normalized.effects.topic ?? 'effects') : null,
     }
@@ -203,7 +203,7 @@ export function defineApplicationSpace(input: ApplicationSpaceDefinitionInput): 
   })
   const definitionId = interpretationCommitment('application-space-definition', {
     format: 'chronolog-application-space/v1',
-    directory: { privateLog: directory.privateLog, executionEnvironment: directory.executionEnvironment ?? null, consensusScope: consensusScopeOf(directory.consensus) },
+    directory: { privateLog: directory.privateLog, executionEnvironment: directory.executionEnvironment ?? null, consensusPartition: consensusPartitionOf(directory.consensus) },
     owners: summary,
   })
   return Object.freeze({ format: 'chronolog-application-space/v1', definitionId, owners: Object.freeze(owners), directory })
@@ -302,10 +302,10 @@ export async function openDefinedApplicationSpace(options: {
     knownGenesises.set(name, created)
     const existing = (await directory.query('space', { kind: 'owner', name })).value as SpaceOwnerRecord | null
     const initialAdmission = created.genesis.initialTopics.$admission as Readonly<Record<string, JsonValue>> | undefined
-    const initialScopes = initialAdmission?.consensusScopes as Readonly<Record<string, { readonly scope?: 'public' | 'log' }>> | undefined
-    const firstScope = initialScopes === undefined ? undefined : Object.values(initialScopes)[0]?.scope
-    const consensusScope: 'open' | 'public' | 'log' = firstScope === 'public' || firstScope === 'log' ? firstScope : 'open'
-    if (existing !== null && existing.logId === created.logId && existing.consensusScope === consensusScope) return
+    const initialScopes = initialAdmission?.consensusPartitions as Readonly<Record<string, { readonly partition?: 'public' | 'log' }>> | undefined
+    const firstScope = initialScopes === undefined ? undefined : Object.values(initialScopes)[0]?.partition
+    const consensusPartition: 'open' | 'public' | 'log' = firstScope === 'public' || firstScope === 'log' ? firstScope : 'open'
+    if (existing !== null && existing.logId === created.logId && existing.consensusPartition === consensusPartition) return
     const op = await directory.submit({
       updates: [{
         topic: 'space',
@@ -316,7 +316,7 @@ export async function openDefinedApplicationSpace(options: {
             logId: created.logId,
             privateLog: created.genesis.privateLog,
             executionEnvironment: created.genesis.executionEnvironment ?? null,
-            consensusScope,
+            consensusPartition,
           },
         },
       }],

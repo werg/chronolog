@@ -206,7 +206,7 @@ export {
   SNAPSHOT_BUNDLE_VERSION,
   type SnapshotBundleHeader,
   type SnapshotCoverage,
-  type SnapshotScope,
+  type SnapshotPartition,
 } from './snapshot-codec.js'
 export {
   createReplayCheckpoint,

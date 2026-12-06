@@ -55,7 +55,7 @@ describe('Complete-cut observation interpretation', () => {
     const sequence = await putOperationSequence(f.cas, f.genesis, [first])
     const inner: ReplayObservationCertificate = { format: 'chronolog-observation/v1', source: f.logId,
       replay: { profile: 'operation-sequence/v1', genesisRef: sequence.genesisRef,
-        historyRef: sequence.historyRef, scope: 'state', observationRefs: [] }, projection: f.projection,
+        historyRef: sequence.historyRef, partition: 'log', observationRefs: [] }, projection: f.projection,
       coverage: { sequence: sequence.historyRef, count: sequence.count }, result: { present: true, value: null } }
     const innerRef = await putObservationCertificate(f.cas, inner)
     const outer = await fixture('export default {derive(input){return {commands:input.facts.map(f=>f.id),context:{}}}}')
@@ -63,7 +63,7 @@ describe('Complete-cut observation interpretation', () => {
     const outerSequence = await putOperationSequence(f.cas, outer.genesis, [])
     const certificate: ReplayObservationCertificate = { format: 'chronolog-observation/v1', source: outer.logId,
       replay: { profile: 'operation-sequence/v1', genesisRef: outerSequence.genesisRef, historyRef: outerSequence.historyRef,
-        scope: 'state', observationRefs: [innerRef] }, projection: outer.projection,
+        partition: 'log', observationRefs: [innerRef] }, projection: outer.projection,
       coverage: { sequence: outerSequence.historyRef, count: 0 }, result: { present: true, value: { state: [], count: null } } }
     const ref = await putObservationCertificate(f.cas, certificate)
     const tracker = new ObservationContextTracker()

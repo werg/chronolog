@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { consensusContractId, normalizeSettlementScope, settlementScopeKey, type ConsensusContract, type InputSettlement, type SettlementInput, type SettlementScope, type SettlementStatement } from '@chronolog/authority/settlement'
+import { consensusContractId, normalizePartition, partitionKey, type ConsensusContract, type InputSettlement, type SettlementInput, type Partition, type SettlementStatement } from '@chronolog/authority/settlement'
 import type { ConsensusSeed } from './genesis.js'
 import type { SessionConsensusState, PrepareSettlementResult, ValidateSettlementResult } from './session-settlement.js'
 import type { ContentAddressedStore } from '@chronolog/records'
@@ -12,7 +12,7 @@ import type { ContentAddressedStore } from '@chronolog/records'
 import { isControlTopic, isSigningPublicKeyHex, type JsonValue, type TopicUpdate, controlFamilyTopic } from '@chronolog/protocol'
 import {
   check,
-  computeAdmissionScopeId,
+  computeAdmissionEpochId,
   computeIncludedSetDigest,
   decodeRecord,
   encodeRecord,
@@ -334,7 +334,7 @@ export async function submitSeals(deps: {
 
 export interface SessionAdmissionOptions {
   readonly cas?: ContentAddressedStore
-  readonly settlementInputs?: (scope: SettlementScope) => readonly SettlementInput[]
+  readonly settlementInputs?: (scope: Partition) => readonly SettlementInput[]
   readonly hasSettlementInput?: (input: SettlementInput) => boolean
   readonly logId: string
   /** The current admission roster (members, permissions, policy). */
@@ -401,11 +401,11 @@ export class SessionAdmission {
   #settlementForKey(scopeKey: string): InputSettlement | undefined {
     return this.#decision.settlements?.get(scopeKey)
   }
-  #resolveScopeKey(scope?: SettlementScope): string | null {
+  #resolveScopeKey(scope?: Partition): string | null {
     const map = this.#initialConsensusMap()
     if (map.size === 0) return null
     if (scope !== undefined) {
-      const k = settlementScopeKey(normalizeSettlementScope(scope))
+      const k = partitionKey(normalizePartition(scope))
       return map.has(k) ? k : null
     }
     if (map.size === 1) return map.keys().next().value!
@@ -416,7 +416,7 @@ export class SessionAdmission {
   #pinForKey(scopeKey: string): { readonly id: string; readonly height: number } | null {
     return this.#settlementPins.get(scopeKey)?.pin ?? null
   }
-  consensus(scope?: SettlementScope): SessionConsensusState | null {
+  consensus(scope?: Partition): SessionConsensusState | null {
     const scopeKey = this.#resolveScopeKey(scope)
     if (scopeKey === null) return null
     const initial = this.#initialConsensusMap().get(scopeKey)
@@ -426,10 +426,10 @@ export class SessionAdmission {
     return { contract: settlement?.frontier.activeContract ?? initial, frontier: settlement?.frontier ?? null,
       ready: this.#decision.equivocations.length === 0 && (pin === null || settlement?.extends(pin.id) === true) }
   }
-  consensusScopes(): readonly SessionConsensusState[] {
+  consensusPartitions(): readonly SessionConsensusState[] {
     const out: SessionConsensusState[] = []
     for (const initial of this.#initialConsensusMap().values()) {
-      const state = this.consensus(initial.scope)
+      const state = this.consensus(initial.partition)
       if (state !== null) out.push(state)
     }
     return out
@@ -458,7 +458,7 @@ export class SessionAdmission {
       contract = normalizeConsensusContract({
         format: 'chronolog-consensus-contract/v1',
         epoch: 0,
-        scope: consensus.scope ?? 'log',
+        partition: consensus.partition ?? 'log',
         verifier: { module: `cas:sha256-${hash}`, export: 'default' },
         config: {
           members,
@@ -469,10 +469,10 @@ export class SessionAdmission {
     }
     if (contract.epoch !== 0) throw new Error('CONSENSUS_INITIAL_EPOCH_INVALID')
     if (this.#o.kernel().genesis.privateLog) {
-      if (typeof contract.scope === 'object' && contract.scope.kind === 'topics') {
+      if (typeof contract.partition === 'object' && contract.partition.kind === 'topics') {
         throw new Error('CONSENSUS_PRIVATE_TOPIC_SCOPE_FORBIDDEN')
       }
-      if (contract.scope === 'log' || (typeof contract.scope === 'object' && contract.scope.kind === 'group')) {
+      if (contract.partition === 'log' || (typeof contract.partition === 'object' && contract.partition.kind === 'group')) {
         await this.#o.onExactEnvelopeAuth?.()
       }
     }
@@ -512,18 +512,18 @@ export class SessionAdmission {
     this.#decision = next
   }
 
-  #settlementOwner(scope?: SettlementScope, statementContractId?: string) {
+  #settlementOwner(scope?: Partition, statementContractId?: string) {
     if (this.#o.cas === undefined || this.#o.settlementInputs === undefined || this.#o.hasSettlementInput === undefined) throw new Error('SETTLEMENT_OWNER_UNAVAILABLE')
     let resolvedScope = scope
     if (resolvedScope === undefined && statementContractId !== undefined) {
-      for (const state of this.consensusScopes()) {
-        if (consensusContractId(state.contract) === statementContractId) { resolvedScope = state.contract.scope; break }
+      for (const state of this.consensusPartitions()) {
+        if (consensusContractId(state.contract) === statementContractId) { resolvedScope = state.contract.partition; break }
       }
     }
     const scopeKey = this.#resolveScopeKey(resolvedScope)
     const activeSettlement = () => scopeKey === null ? undefined : this.#settlementForKey(scopeKey)
     return { logId: this.#o.logId, cas: this.#o.cas, current: () => this.consensus(resolvedScope),
-      inputs: () => this.#o.settlementInputs!(this.consensus(resolvedScope)?.contract.scope ?? 'public'),
+      inputs: () => this.#o.settlementInputs!(this.consensus(resolvedScope)?.contract.partition ?? 'public'),
       contains: (input: SettlementInput) => activeSettlement()?.contains(input) ?? false,
       held: this.#o.hasSettlementInput,
       accepted: (id: string) => activeSettlement()?.extends(id) ?? false,
@@ -591,16 +591,16 @@ export class SessionAdmission {
   }
 
   /** The checkpoint scope that is active at `throughMs` (respecting monotonic policy handoff). */
-  #activeScope(throughMs: bigint): { readonly scopeId: string; readonly kind: string | undefined } {
+  #activeScope(throughMs: bigint): { readonly epochId: string; readonly kind: string | undefined } {
     const logId = this.#o.logId
-    const scopeEntries = this.schedule().map(entry => ({ entry, scopeId: computeAdmissionScopeId(logId, entry.effectiveAfterMs, entry.policy) }))
+    const scopeEntries = this.schedule().map(entry => ({ entry, epochId: computeAdmissionEpochId(logId, entry.effectiveAfterMs, entry.policy) }))
     const closedByScope = new Map<string, bigint>()
     for (const ev of this.#decision.verifiedEvidence) {
       const p = ev.payload as Partial<AdmissionCheckpointPayload> | null
-      if (!p || typeof p !== 'object' || typeof p.scopeId !== 'string') continue
+      if (!p || typeof p !== 'object' || typeof p.epochId !== 'string') continue
       const closed = typeof p.closedThroughMs === 'bigint' ? p.closedThroughMs : BigInt(Number(p.closedThroughMs ?? 0))
-      const prev = closedByScope.get(p.scopeId)
-      if (prev === undefined || closed > prev) closedByScope.set(p.scopeId, closed)
+      const prev = closedByScope.get(p.epochId)
+      if (prev === undefined || closed > prev) closedByScope.set(p.epochId, closed)
     }
     let activeIdx = 0
     for (let i = 0; i < scopeEntries.length; i++) {
@@ -610,14 +610,14 @@ export class SessionAdmission {
         const prev = scopeEntries[i - 1]!
         const prevKind = (prev.entry.policy as { readonly kind?: string } | null)?.kind
         if (prevKind !== 'open') {
-          const prevClosed = closedByScope.get(prev.scopeId)
+          const prevClosed = closedByScope.get(prev.epochId)
           if (prevClosed === undefined || prevClosed < BigInt(cur.entry.effectiveAfterMs)) break
         }
       }
       activeIdx = i
     }
     const active = scopeEntries[activeIdx]!
-    return { scopeId: active.scopeId, kind: (active.entry.policy as { readonly kind?: string } | null)?.kind }
+    return { epochId: active.epochId, kind: (active.entry.policy as { readonly kind?: string } | null)?.kind }
   }
 
   /** Admitted held ops with `authorTimestampMs <= throughMs`, in canonical order. */
@@ -631,16 +631,16 @@ export class SessionAdmission {
   }
 
   readonly api = {
-    consensus: (scope?: SettlementScope): SessionConsensusState | null => this.consensus(scope),
-    consensusScopes: (): readonly SessionConsensusState[] => this.consensusScopes(),
+    consensus: (scope?: Partition): SessionConsensusState | null => this.consensus(scope),
+    consensusPartitions: (): readonly SessionConsensusState[] => this.consensusPartitions(),
     activateConsensus: (consensus: ConsensusSeed, options: OpOptions = {}): Promise<ApplicationOperation> => this.activateConsensus(consensus, options),
-    prepareSettlement: (options: { readonly throughMs: number | bigint; readonly next?: ConsensusContract; readonly context?: JsonValue; readonly scope?: SettlementScope }): Promise<PrepareSettlementResult> => this.#o.serial(async () => {
+    prepareSettlement: (options: { readonly throughMs: number | bigint; readonly next?: ConsensusContract; readonly context?: JsonValue; readonly partition?: Partition }): Promise<PrepareSettlementResult> => this.#o.serial(async () => {
       const { prepareSessionSettlement } = await import('./session-settlement.js')
-      return prepareSessionSettlement(this.#settlementOwner(options.scope), options)
+      return prepareSessionSettlement(this.#settlementOwner(options.partition), options)
     }),
-    validateSettlement: async (statement: SettlementStatement, readiness?: JsonValue, options?: { readonly scope?: SettlementScope }): Promise<ValidateSettlementResult> => {
+    validateSettlement: async (statement: SettlementStatement, readiness?: JsonValue, options?: { readonly partition?: Partition }): Promise<ValidateSettlementResult> => {
       const { validateSessionSettlement } = await import('./session-settlement.js')
-      return validateSessionSettlement(this.#settlementOwner(options?.scope, statement?.contract), statement, readiness)
+      return validateSessionSettlement(this.#settlementOwner(options?.partition, statement?.contract), statement, readiness)
     },
 
     /** The admission roster: members with their permissions, readers/writers, blocked authors, `$admission` policy. */
@@ -696,11 +696,11 @@ export class SessionAdmission {
     createCheckpoint: (options: {
       readonly throughMs: bigint
       readonly kind?: string
-      readonly scopeId?: string
+      readonly epochId?: string
       readonly data?: JsonValue | ((payload: AdmissionCheckpointPayload) => JsonValue | Promise<JsonValue>)
     }): Promise<{ readonly evidence: AdmissionEvidence; readonly snapshot: CheckpointBootstrapSnapshot }> => this.#o.serial(async () => {
       const active = this.#activeScope(options.throughMs)
-      check(options.scopeId !== undefined || active.kind !== 'open', 'ADMISSION_CHECKPOINT_POLICY_NOT_ACTIVE')
+      check(options.epochId !== undefined || active.kind !== 'open', 'ADMISSION_CHECKPOINT_POLICY_NOT_ACTIVE')
       const privateLog = this.#o.kernel().genesis.privateLog
       // Admission evidence is blind-readable. Its checkpoint is the public control partition;
       // full private state checkpoints are separate private CAS computations, never public evidence.
@@ -710,7 +710,7 @@ export class SessionAdmission {
       const advancing = prior !== null && options.throughMs >= prior
       // Admission selects signed operations; it never certifies the resulting state.
       const checkpoint = await this.#o.replayCheckpoint({
-        inputs: included, scope: privateLog ? 'control' : 'state',
+        inputs: included, partition: privateLog ? 'public' : 'log',
         evidence: this.#decision.verifiedEvidence, pinnedFrontier: this.#pinnedFrontier,
         throughMs: options.throughMs, ...(base === null ? {} : { base }),
       })
@@ -722,7 +722,7 @@ export class SessionAdmission {
       }
       const payload: AdmissionCheckpointPayload = {
         logId: this.#o.logId,
-        scopeId: options.scopeId ?? active.scopeId,
+        epochId: options.epochId ?? active.epochId,
         closedThroughMs: options.throughMs,
         includedSetDigest: computeIncludedSetDigest(opIds),
         historyDigest: snapshot.historyDigest,

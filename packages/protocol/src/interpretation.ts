@@ -145,18 +145,18 @@ export function topicRevisionId(revision: TopicRevision): string {
 export type RevisionClaim = 'execution' | 'interpretation'
 
 /** Immutable privacy domain inside an application's atomic owner. */
-export type CommandRequestScope = 'public' | `encrypted/${string}`
+export type RequestPartition = 'public' | `encrypted/${string}`
 
-export function applicationRequestScope(visibility: OperationVisibility, group?: string): CommandRequestScope {
+export function requestPartition(visibility: OperationVisibility, group?: string): RequestPartition {
   if (visibility === 'public' && group === undefined) return 'public'
-  if (visibility !== 'encrypted' || !isKeyGroupId(group)) throw new Error('INTERPRETATION_INVALID:request-scope')
+  if (visibility !== 'encrypted' || !isKeyGroupId(group)) throw new Error('INTERPRETATION_INVALID:request-partition')
   return `encrypted/${group}`
 }
 
 export interface CommandRequestIdentity {
   readonly logId: string
   readonly topic: string
-  readonly scope: CommandRequestScope
+  readonly partition: RequestPartition
   readonly author: string
   readonly commandId: string
 }
@@ -164,7 +164,7 @@ export interface CommandRequestIdentity {
 /** Request identity is shared by receipts, retry lookup and application effect IDs. */
 export function operationRequestIdentity(core: OperationCore): CommandRequestIdentity {
   return { logId: bytesToHex(core.logId), topic: 'application',
-    scope: applicationRequestScope(core.visibility, core.encryptionContext?.group),
+    partition: requestPartition(core.visibility, core.encryptionContext?.group),
     author: bytesToHex(core.author), commandId: core.operationId }
 }
 
@@ -175,12 +175,12 @@ export function operationRequestIntent(core: OperationCore): string {
 
 export function commandRequestKey(request: CommandRequestIdentity): string {
   if (request === null || typeof request !== 'object' || Array.isArray(request) || Object.keys(request).length !== 5 ||
-      ['logId', 'topic', 'scope', 'author', 'commandId'].some(key =>
+      ['logId', 'topic', 'partition', 'author', 'commandId'].some(key =>
         typeof (request as unknown as Record<string, unknown>)[key] !== 'string')) throw new Error('INTERPRETATION_INVALID:request')
   assertInterpretationRef(request.logId)
   topic(request.topic)
-  if (request.scope !== 'public' && (request.scope.slice(0, 10) !== 'encrypted/' ||
-      applicationRequestScope('encrypted', request.scope.slice(10)) !== request.scope)) throw new Error('INTERPRETATION_INVALID:request-scope')
+  if (request.partition !== 'public' && (request.partition.slice(0, 10) !== 'encrypted/' ||
+      requestPartition('encrypted', request.partition.slice(10)) !== request.partition)) throw new Error('INTERPRETATION_INVALID:request-partition')
   if (request.author.length === 0 || request.author.length > 8192 || request.commandId.length === 0 || request.commandId.length > 512) throw new Error('INTERPRETATION_INVALID:request')
   return interpretationCommitment('request', request)
 }

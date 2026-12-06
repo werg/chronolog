@@ -10,7 +10,7 @@ import {
   type SigningIdentity,
 } from '@chronolog/authority'
 import { encodeMaterializedCache, readCoverageIds, readReplayCheckpoint, type KernelMaterializedCache, type KernelOperationInput, type ReplayCheckpointBase, type ReplayCheckpointCompiler, type TopicKernel } from '@chronolog/materializer'
-import { DEFAULT_KEY_GROUP, selfIdentifiedGroupOf, type ComputationResult, type SignedClaim } from '@chronolog/protocol'
+import { type ReplayPartition, DEFAULT_KEY_GROUP, selfIdentifiedGroupOf, type ComputationResult, type SignedClaim } from '@chronolog/protocol'
 import { snapshotIndependentEvidence } from './snapshot-evidence.js'
 import type { DerivationVerification } from './derivation-verification.js'
 import { parseCasRef, type BytesStore, type ContentAddressedStore } from '@chronolog/records'
@@ -130,7 +130,7 @@ const VERIFY_SLICE_MS = 4
 export interface SnapshotRejection {
   readonly kind: 'snapshot_rejected'
   /** `state` (an application snapshot) or `control` (a control bundle, control-snapshot.ts). */
-  readonly scope: 'state' | 'control'
+  readonly partition: ReplayPartition
   /** Device that sealed the bundle (its header's `sealer`). */
   readonly sealer: string
   readonly frontier: { readonly opCount: number; readonly maxTimestampMs: string; readonly stateRoot: string; readonly historyDigest: string }
@@ -382,7 +382,7 @@ export class SessionSnapshots {
   async #open(bytes: Uint8Array, ownStore = false): Promise<OpenedSnapshotBundle | null> {
     if (this.#o.privateLog && this.#o.blindHostMode && !ownStore) return null
     const opened = await openSnapshotBundle(bytes, this.#o.logId, this.#o.privateLog, epoch => this.#o.defaultKey(epoch), { ownStore })
-    if (opened === null || opened.header.scope !== 'state' || opened.cache.blindHostMode !== this.#o.blindHostMode) return null
+    if (opened === null || opened.header.partition !== 'log' || opened.cache.blindHostMode !== this.#o.blindHostMode) return null
     // A plaintext private-log bundle is only ever this device's own local cache.
     if (this.#o.privateLog && opened.header.sealing === 'plain' && opened.header.sealer !== this.#o.identity.publicKey) return null
     return opened
@@ -627,7 +627,7 @@ export class SessionSnapshots {
     this.#persistRejectedBundles()
     this.record({
       kind: 'snapshot_rejected',
-      scope: 'state',
+      partition: 'log',
       sealer: pending.sealer,
       frontier: { opCount: pending.opIds.length, maxTimestampMs: pending.frontierMaxTimestampMs.toString(), stateRoot: pending.stateRoot, historyDigest: pending.historyDigest },
       reason: 'replay_mismatch',
@@ -639,7 +639,7 @@ export class SessionSnapshots {
   /** Report a disproved bundle (state or control) in `rejections` and to the observer. */
   record(rejection: SnapshotRejection): void {
     // The sealer signed state that replay disproved: never trust its seals or claims again here.
-    this.#o.derivations?.distrust(rejection.sealer, `snapshot_${rejection.reason}:${rejection.scope}`)
+    this.#o.derivations?.distrust(rejection.sealer, `snapshot_${rejection.reason}:${rejection.partition}`)
     this.#rejected++
     this.#rejections.push(rejection)
     if (this.#rejections.length > 8) this.#rejections.shift()
@@ -697,7 +697,7 @@ export class SessionSnapshots {
       const base = this.checkpointBase
       const checkpoint = await this.#o.replayCheckpoint({
         inputs: [...this.#o.facts.allKernelInputs(this.#o.blindHostMode).values()],
-        scope: 'state',
+        partition: 'log',
         materialized: kernel,
         ...(base !== null ? { base } : {}),
       })

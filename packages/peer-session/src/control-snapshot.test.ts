@@ -73,7 +73,7 @@ async function forgedBundle(source: ApplicationSession, sealer: ApplicationDevic
   const roots = computePartitionRoots(topics, true, opened.cache.executionState)
   return encodeSnapshotBundle({
     logId: source.logId,
-    scope: 'control',
+    partition: 'public',
     cache: { ...opened.cache, topics, stateRoot: computeStateRoot(topics, true, opened.cache.executionState) },
     casNodes: opened.casNodes,
     partitions: { public: { stateRoot: roots.public!, historyDigest: opened.header.partitions.public!.historyDigest } },
@@ -88,7 +88,7 @@ describe('control snapshot bundles', () => {
     const { source } = await fixture()
     const bytes = (await source.exportControlSnapshot())!
     const header = (await readSnapshotBundleHeader(bytes, source.logId))!
-    expect(header.scope).toBe('control')
+    expect(header.partition).toBe('public')
     expect(header.sealing).toBe('plain')
     expect(Object.keys(header.partitions)).toEqual(['public'])
     expect(header.envelopes.count).toBe(0)
@@ -164,7 +164,7 @@ describe('sealed candidates and independent replay', () => {
     await second.auditSnapshot()
     await expect.poll(() => second.snapshotRejections.length).toBe(1)
     expect(second.controlSnapshot).toBeNull()
-    expect(second.snapshotRejections[0]).toMatchObject({ kind: 'snapshot_rejected', scope: 'control', sealer: a.identity.publicKey, trusted: false })
+    expect(second.snapshotRejections[0]).toMatchObject({ kind: 'snapshot_rejected', partition: 'public', sealer: a.identity.publicKey, trusted: false })
     expectSameState(second, await replayed(open, source))
   })
 })
@@ -250,7 +250,7 @@ describe('pending control computation', () => {
     expect(victim.controlSnapshot).toBe('pending-verification')
     await victim.mergeFacts(publicFacts(all))
     await expect.poll(() => victim.snapshotRejections.length, { timeout: 10_000 }).toBe(1)
-    expect(victim.status.snapshotRejections?.[0]).toMatchObject({ kind: 'snapshot_rejected', scope: 'control', sealer: b.identity.publicKey, reason: 'replay_mismatch', trusted: false })
+    expect(victim.status.snapshotRejections?.[0]).toMatchObject({ kind: 'snapshot_rejected', partition: 'public', sealer: b.identity.publicKey, reason: 'replay_mismatch', trusted: false })
     expect(victim.controlSnapshot).toBeNull()
     await victim.mergeFacts(publicFacts([]))
     expectSameState(victim, await replayed(open, source))

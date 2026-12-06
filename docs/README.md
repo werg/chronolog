@@ -34,7 +34,7 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [Verified sharing: one protocol, several verification costs](VERIFIED_SHARING.md) (in progress): a breaking redesign of cross-log sharing in which every shared result is checked against the exact signed operations it came from, by replay or by proof.
 - [Sequence-based private proofs](SEQUENCE_PROOFS.md) (in progress): proofs that a result was computed correctly from an exact set of signed operations, checked without replaying them.
 - [Temporal closure](FINALITY_DESIGN.md) (proposal): one rule for deciding when a result can no longer change, whether a receipt authority, external consensus or the log's own committee closes history.
-- [Scoped consensus](SCOPED_CONSENSUS.md) (proposal): closing the history of some topics while others keep accepting offline edits.
+- [Partition consensus](PARTITION_CONSENSUS.md) (proposal): closing the history of some topics while others keep accepting offline edits.
 
 ## Package guides
 

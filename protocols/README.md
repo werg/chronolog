@@ -14,7 +14,7 @@ Chronolog's optional consensus driver closes an input boundary in the existing a
 
 ## One session and one authority contract
 
-The public workflow is described in [CONSENSUS_ENGINES.md](../docs/CONSENSUS_ENGINES.md) and [SCOPED_CONSENSUS.md](../docs/SCOPED_CONSENSUS.md):
+The public workflow is described in [CONSENSUS_ENGINES.md](../docs/CONSENSUS_ENGINES.md) and [PARTITION_CONSENSUS.md](../docs/PARTITION_CONSENSUS.md):
 
 1. Create a log with an explicit initial consensus contract. Its pinned verifier, committee/configuration, scope and selected engine manifest are authenticated by genesis.
 2. Open the normal application session. Attach `attachConsensusDriver(session, options)` with an explicitly loaded engine, signing identity and strictly durable fenced store.

@@ -12,7 +12,7 @@ export async function createAuthorityObservation(options: Omit<CreateSequenceObs
   if (authorityPolicyOf(options.genesis) === undefined) throw new Error('AUTHORITY_PROFILE_REQUIRED')
   const certificate = await createSequenceObservation({ ...options,
     maxMemoryBytes: options.maxMemoryBytes ?? options.genesis.limits.maxMemoryBytes,
-    scope: options.scope ?? (options.genesis.privateLog ? 'control' : 'state'),
+    partition: options.partition ?? (options.genesis.privateLog ? 'public' : 'log'),
     projection: { kind: 'authority', query: options.query } })
   return { ...certificate, projection: { kind: 'authority', query: options.query } }
 }

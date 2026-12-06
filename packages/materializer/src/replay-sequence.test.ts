@@ -19,7 +19,7 @@ it('segmented execution matches complete cold replay and authenticates late earl
   const signed=await Promise.all([2,4,6].map(sign))
   const verify=async(ops:typeof signed)=>{
     const sequence=await putOperationSequence(cas,created.genesis,ops)
-    const cursor=new ReplaySequenceVerifier({cas,...sequence,source,scope:'state',observationContext:VerifiedObservationContext.fromVerifiedVerdicts([],[]),fuelBudget:1_000_000_000,maxMemoryBytes:256*1024*1024})
+    const cursor=new ReplaySequenceVerifier({cas,...sequence,source,partition:'log',observationContext:VerifiedObservationContext.fromVerifiedVerdicts([],[]),fuelBudget:1_000_000_000,maxMemoryBytes:256*1024*1024})
     let steps=0;while(!await cursor.step()){if(++steps>100)throw new Error('test cursor failed to complete')}
     return cursor
   }
@@ -75,7 +75,7 @@ it('reconstructs collected local prefix execution pages from retained originals'
   const source=bytesToHex(genesisLogId(created.genesis)),signed:SignedOperation[]=[]
   for(let n=1;n<=65;n++)signed.push(await signOperationCore({version:1,logId:hexToBytes(source),author:hexToBytes(key.publicKey),authorTimestampMs:BigInt(n),operationId:'op'+n,nonce:new Uint8Array(16),visibility:'public',updates:[{topic:'counter',input:null}]},key.privateKey))
   const verify=async(operations:typeof signed)=>{
-    const sequence=await putOperationSequence(cas,created.genesis,operations),cursor=new ReplaySequenceVerifier({cas,...sequence,source,scope:'state',observationContext:VerifiedObservationContext.fromVerifiedVerdicts([],[]),fuelBudget:1_000_000_000,maxMemoryBytes:256*1024*1024})
+    const sequence=await putOperationSequence(cas,created.genesis,operations),cursor=new ReplaySequenceVerifier({cas,...sequence,source,partition:'log',observationContext:VerifiedObservationContext.fromVerifiedVerdicts([],[]),fuelBudget:1_000_000_000,maxMemoryBytes:256*1024*1024})
     let steps=0;while(!await cursor.step())if(++steps>1000)throw new Error('test progress failure')
     return cursor
   }

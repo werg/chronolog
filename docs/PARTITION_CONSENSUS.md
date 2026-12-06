@@ -1,9 +1,9 @@
-# Consensus scopes and independent owners
+# Partition consensus and independent owners
 
 Settlement is scoped to one authenticated log or a disjoint partition inside that log: `'public'`,
 `'log'`, `{ kind: 'group', group }` (on private logs), or `{ kind: 'topics', topics }` (on public
 logs). This is the contract used by `ApplicationSession.admission`, optional consensus drivers,
-`session.settledReadView({ scope })`, and `createSessionEffects(session, { scope })`. [Input
+`session.settledReadView({ partition })`, and `createSessionEffects(session, { partition })`. [Input
 settlement](FINALITY_DESIGN.md) describes the certificate and execution rules.
 
 One log can keep ordinary collaborative topics (`notes`, `chat`) open and eventually consistent
@@ -15,18 +15,18 @@ Independent logs are independent owners. `ApplicationSpace` shares their physica
 device while retaining separate sessions, authority, execution queues and private CAS grants.
 [Owner spaces](OWNER_SPACES.md) gives the hosting and scoped-interpretation boundary.
 
-## What the scopes mean
+## What the partitions mean
 
-| Scope | Covered input identities | Isolation & computation claim |
+| Partition | Covered input identities | Isolation & computation claim |
 | --- | --- | --- |
 | `public` | Public original operation IDs | Public history closes under consensus; private history remains local. |
 | `log` | Public originals and opaque encrypted envelope digests | Whole-log input cut is shared with blind validators; private computed reads require originals and keys. |
 | `{ kind: 'group', group }` | Public `$*` control ops + opaque encrypted envelope digests whose envelope field-7 `group` matches `group` | Private-log partition scope. Blind hosts route purely by the envelope group header without learning topic names or plaintext. Existing key-group isolation guarantees that encrypted ops in `group` read/write only `$*` and `group`'s topics. |
-| `{ kind: 'topics', topics }` | Public `$*` control ops + public ops touching `topics` | Public-log partition scope (forbidden on private logs because topic names are encrypted). `TopicKernel` enforces that an op writing any topic in `S.topics` cannot also write topics outside `S.topics` (`settlement:cross_scope_write`) and can read only `$*` plus `S.topics`. |
+| `{ kind: 'topics', topics }` | Public `$*` control ops + public ops touching `topics` | Public-log partition scope (forbidden on private logs because topic names are encrypted). `TopicKernel` enforces that an op writing any topic in `S.topics` cannot also write topics outside `S.topics` (`settlement:cross_partition_write`) and can read only `$*` plus `S.topics`. |
 
 Multiple disjoint scopes may be active in the same log simultaneously (`consensus: [scopeA, scopeB]`
 at genesis, or sequential `$admission.activateConsensus` calls). Overlapping scopes are rejected
-deterministically (`consensus_scope_overlap`), and duplicate scopes are rejected (`consensus_already_active`).
+deterministically (`consensus_partition_overlap`), and duplicate scopes are rejected (`consensus_already_active`).
 
 ## Partition isolation and prefix stability
 
@@ -35,7 +35,7 @@ mutations inside a settled partition `S` depend only on public `$*` control stat
 settled topics—never on unsettled open topics in the same log. Combined with
 `executionEnvironment: 'on-log'` and a prefix-stable interpreter (`chronological`,
 `mode: 'order-key'` with `primary: 'authorTimestampMs'`, or `mode: 'append-only'`),
-`session.settledReadView({ scope: S })` produces a qualified `stability: 'prefix'` capture for `S`,
+`session.settledReadView({ partition: S })` produces a qualified `stability: 'prefix'` capture for `S`,
 and `createSessionEffects(session, { topic, scope: S })` unlocks sealed external effects strictly
 for `S` (requiring the effect release topic itself to belong to `S`).
 

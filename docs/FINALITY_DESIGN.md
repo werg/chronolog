@@ -16,7 +16,7 @@ The optional authenticated genesis field `$admission.consensus` contains:
 interface ConsensusContract {
   format: 'chronolog-consensus-contract/v1'
   epoch: number
-  scope: 'public' | 'log'
+  partition: 'public' | 'log'
   verifier: { module: string; export: string }
   config: JsonValue
 }
@@ -155,4 +155,4 @@ Browser qualification uses the same reactor through IndexedDB in a real browser 
 [Verification](VERIFICATION.md) records the exact model and proof boundaries. Replay witnesses
 establish computation for a selected input cut; they do not prove freshness or general succinct
 computation. Topic-level independent consensus domains and externally certified dependency vectors
-remain a separate execution-isolation extension described in [scope boundaries](SCOPED_CONSENSUS.md).
+remain a separate execution-isolation extension described in [partition boundaries](PARTITION_CONSENSUS.md).

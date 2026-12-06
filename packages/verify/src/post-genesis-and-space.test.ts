@@ -115,30 +115,30 @@ describe('post-genesis on-log consensus activation, WorkerApplicationSession for
 
       // Activate epoch-0 consensus on-log post-genesis via $admission.
       const act1 = await session.admission.activateConsensus(
-        { scope: 'log', members: [device.identity.publicKey], threshold: 1 },
+        { partition: 'log', members: [device.identity.publicKey], threshold: 1 },
         { authorTimestampMs: 15n },
       )
       expect((await act1.materialized()).outcome).toBe('accepted')
       expect(session.admission.consensus()?.contract.epoch).toBe(0)
-      expect(session.admission.consensus()?.contract.scope).toBe('log')
+      expect(session.admission.consensus()?.contract.partition).toBe('log')
 
       // Write-once & disjointness invariants: overlapping scope and duplicate scope are rejected.
       const actOverlap = await session.admission.activateConsensus(
-        { scope: 'public', members: [device.identity.publicKey], threshold: 1 },
+        { partition: 'public', members: [device.identity.publicKey], threshold: 1 },
         { authorTimestampMs: 16n },
       )
       const actOverlapOutcome = await actOverlap.materialized()
       expect(actOverlapOutcome.outcome).toBe('rejected')
-      expect(actOverlapOutcome.rejectionCode).toBe('consensus_scope_overlap')
+      expect(actOverlapOutcome.rejectionCode).toBe('consensus_partition_overlap')
 
       const actDup = await session.admission.activateConsensus(
-        { scope: 'log', members: [device.identity.publicKey], threshold: 1 },
+        { partition: 'log', members: [device.identity.publicKey], threshold: 1 },
         { authorTimestampMs: 17n },
       )
       const actDupOutcome = await actDup.materialized()
       expect(actDupOutcome.outcome).toBe('rejected')
       expect(actDupOutcome.rejectionCode).toBe('consensus_already_active')
-      expect(session.admission.consensus()?.contract.scope).toBe('log')
+      expect(session.admission.consensus()?.contract.partition).toBe('log')
 
       // Request and settle an effect under the newly activated consensus contract.
       const ev = session.readEvents({ topics: ['payment'] }).events.at(-1)!
@@ -208,7 +208,7 @@ describe('post-genesis on-log consensus activation, WorkerApplicationSession for
 
       // Activate log-scoped consensus post-genesis on the private log.
       const activate = await session.admission.activateConsensus(
-        { scope: 'log', members: [device.identity.publicKey], threshold: 1 },
+        { partition: 'log', members: [device.identity.publicKey], threshold: 1 },
         { authorTimestampMs: 12n },
       )
       expect((await activate.materialized()).outcome).toBe('accepted')
@@ -320,13 +320,13 @@ describe('post-genesis on-log consensus activation, WorkerApplicationSession for
       expect((await full.settledReadView()).kind).toBe('unsupported')
 
       // Restricted endpoint cannot activateConsensus or prepareSettlement.
-      await expect(restricted.admission.activateConsensus({ scope: 'log', members: [device.identity.publicKey], threshold: 1 }))
+      await expect(restricted.admission.activateConsensus({ partition: 'log', members: [device.identity.publicKey], threshold: 1 }))
         .rejects.toThrow('ENDPOINT_CAPABILITY_FORBIDDEN')
       await expect(restricted.admission.prepareSettlement({ throughMs: 10 }))
         .rejects.toThrow('ENDPOINT_CAPABILITY_FORBIDDEN')
 
       // Full endpoint activates consensus on-log, authors a command, settles, and reads via WorkerSettledReadView.
-      const act = await full.admission.activateConsensus({ scope: 'log', members: [device.identity.publicKey], threshold: 1 }, { authorTimestampMs: 5n })
+      const act = await full.admission.activateConsensus({ partition: 'log', members: [device.identity.publicKey], threshold: 1 }, { authorTimestampMs: 5n })
       expect((await act.materialized()).outcome).toBe('accepted')
       expect((await full.admission.consensus())?.contract.epoch).toBe(0)
 
@@ -370,7 +370,7 @@ describe('post-genesis on-log consensus activation, WorkerApplicationSession for
         },
         payouts: {
           privateLog: false,
-          consensus: { scope: 'log', members: [device.identity.publicKey], threshold: 1 },
+          consensus: { partition: 'log', members: [device.identity.publicKey], threshold: 1 },
           imports: { 'app/payment': PAYMENT_SOURCE },
           topics: { payment: { module: 'app/payment' } },
           effects: {
@@ -395,7 +395,7 @@ describe('post-genesis on-log consensus activation, WorkerApplicationSession for
     })
     try {
       const list = await managed.owners()
-      expect(list.map(o => [o.name, o.consensusScope])).toEqual([
+      expect(list.map(o => [o.name, o.consensusPartition])).toEqual([
         ['documents', 'open'],
         ['payouts', 'log'],
       ])
@@ -404,7 +404,7 @@ describe('post-genesis on-log consensus activation, WorkerApplicationSession for
       const payouts = await managed.owner('payouts')
       try {
         expect(docs.session.admission.consensus()).toBeNull()
-        expect(payouts.session.admission.consensus()?.contract.scope).toBe('log')
+        expect(payouts.session.admission.consensus()?.contract.partition).toBe('log')
         expect(payouts.session.genesis.executionEnvironment).toBe('on-log')
 
         await (await docs.session.command('counter:add', 3)).materialized()
@@ -414,7 +414,7 @@ describe('post-genesis on-log consensus activation, WorkerApplicationSession for
         const added = await managed.addOwner('bookings', {
           privateLog: false,
           executionEnvironment: 'on-log',
-          consensus: { scope: 'log', members: [device.identity.publicKey], threshold: 1 },
+          consensus: { partition: 'log', members: [device.identity.publicKey], threshold: 1 },
           imports: { 'app/counter': COUNTER_SOURCE },
           topics: { counter: { module: 'app/counter' } },
         })
@@ -473,7 +473,7 @@ describe('post-genesis on-log consensus activation, WorkerApplicationSession for
       privateLog: false,
       executionEnvironment: 'on-log',
       creator: { publicKey: device.identity.publicKey, administrator: true, writer: true },
-      consensus: { scope: 'log', members: [device.identity.publicKey], threshold: 1 },
+      consensus: { partition: 'log', members: [device.identity.publicKey], threshold: 1 },
       imports: { 'app/payment': PAYMENT_SOURCE, ...effectsProgram.imports },
       topics: { payment: { module: 'app/payment' }, ...effectsProgram.topics },
       seals: effectsProgram.seals,

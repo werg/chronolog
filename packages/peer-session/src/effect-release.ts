@@ -1,6 +1,6 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { canonicalJson, genesisLogId, type JsonValue, type LogGenesis } from '@chronolog/protocol'
-import type { InputSettlementFrontier, SettlementScope } from '@chronolog/authority/settlement'
+import type { InputSettlementFrontier, Partition } from '@chronolog/authority/settlement'
 import { EFFECTS_PROGRAM_REF } from '@chronolog/protocol'
 export { EFFECTS_PROGRAM_REF }
 
@@ -66,9 +66,9 @@ function qualifiedProgram(genesis: LogGenesis, captured: SettledReadView, topic:
  * Opt-in facade over an ordinary pinned command and the owner's single settled read path.
  * Merely storing, replaying, retaining or including an operation never creates a release handle.
  */
-export function createSessionEffects(session: ApplicationSession, options: { readonly topic?: string; readonly scope?: SettlementScope } = {}) {
+export function createSessionEffects(session: ApplicationSession, options: { readonly topic?: string; readonly partition?: Partition } = {}) {
   const topic = options.topic ?? 'effects'
-  const scope = options.scope
+  const scope = options.partition
   const owner = freeze(normalizeEffectOwner({ logId: session.logId, owner: 'application' }))
   const genesis = structuredClone(session.genesis)
   if (bytesToHex(genesisLogId(genesis)) !== owner.logId) throw new EffectReleaseError('EFFECT_SOURCE_MISMATCH')
@@ -84,7 +84,7 @@ export function createSessionEffects(session: ApplicationSession, options: { rea
     },
     async release(effectId: string): Promise<EffectReleaseResult> {
       if (!/^[0-9a-f]{64}$/u.test(effectId)) throw new EffectReleaseError('EFFECT_ID_INVALID')
-      const result = await session.settledReadView(scope === undefined ? {} : { scope })
+      const result = await session.settledReadView(scope === undefined ? {} : { partition: scope })
       if (result.kind !== 'settled') return result
       const captured = result.capture
       if (!isSettledReadView(captured)) throw new EffectReleaseError('EFFECT_SETTLEMENT_NOT_VERIFIED')
@@ -97,16 +97,16 @@ export function createSessionEffects(session: ApplicationSession, options: { rea
           if (error instanceof EffectReleaseError) return { kind: 'unsupported', reason: error.code }
           throw error
         }
-        const activeScope = captured.settlement.activeContract.scope
+        const activeScope = captured.settlement.activeContract.partition
         if (typeof activeScope === 'object' && activeScope.kind === 'topics') {
           if (!activeScope.topics.includes(topic) || !activeScope.topics.includes(config.source.topic)) {
-            return { kind: 'unsupported', reason: 'effect-scope-mismatch' }
+            return { kind: 'unsupported', reason: 'effect-partition-mismatch' }
           }
         } else if (typeof activeScope === 'object' && activeScope.kind === 'group') {
           const fxGroup = captured.binding(topic)?.binding.group ?? 'default'
           const srcGroup = captured.binding(config.source.topic)?.binding.group ?? 'default'
           if (fxGroup !== activeScope.group || srcGroup !== activeScope.group) {
-            return { kind: 'unsupported', reason: 'effect-scope-mismatch' }
+            return { kind: 'unsupported', reason: 'effect-partition-mismatch' }
           }
         }
         const value = await captured.view.query(topic, { query: 'release', arguments: { effectId } })

@@ -24,7 +24,7 @@ import { createLogGenesis } from '../packages/peer-session/src/genesis.js'
 import { openApplicationDevice } from '../packages/peer-session/src/device.js'
 import { createApplicationSession } from '../packages/peer-session/src/runtime.js'
 import { createWrapKeyPair, importWrapPrivateKey } from '../packages/peer-session/src/wrap-keys.js'
-import { createHttpSyncHandler, type BlindSyncStore, type HttpSyncScope } from '../packages/peer-session/src/http-sync.js'
+import { createHttpSyncHandler, type BlindSyncStore, type HttpSyncEndpoint } from '../packages/peer-session/src/http-sync.js'
 import { connectHttpSync, httpSyncFactId } from '../packages/peer-session/src/http-sync-link.js'
 import { perfCounters, resetPerfCounters } from '../packages/canonical/src/perf.js'
 
@@ -80,7 +80,7 @@ for (const n of sizes) {
   })
 
   // The host: memory maps, served in digest order.
-  const facts: Record<HttpSyncScope, Map<string, Uint8Array>> = { control: new Map(), mailbox: new Map() }
+  const facts: Record<HttpSyncEndpoint, Map<string, Uint8Array>> = { control: new Map(), mailbox: new Map() }
   const unservable = new Set<string>()
   const cas = new Map<string, Uint8Array>()
   let requests = 0

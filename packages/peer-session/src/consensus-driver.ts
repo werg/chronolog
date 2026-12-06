@@ -1,6 +1,6 @@
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { consensusContractId, normalizeConsensusContract, normalizeSettlementStatement, settlementStatementId, signSettlementStatement,
-  type ConsensusContract, type SettlementScope, type SettlementStatement } from '@chronolog/authority/settlement'
+  type ConsensusContract, type Partition, type SettlementStatement } from '@chronolog/authority/settlement'
 import { canonicalJson, interpretationCommitment, type JsonValue, type SigningPrivateKey } from '@chronolog/protocol'
 import type { BytesStore } from '@chronolog/records'
 import { ProtocolStepController } from '@chronolog/materializer/protocol-step-controller'
@@ -49,7 +49,7 @@ export interface AttachConsensusDriverOptions {
   readonly expectedFence: number
   readonly create?: true
   /** Target partition scope when the log runs multiple independent consensus scopes. */
-  readonly scope?: SettlementScope
+  readonly partition?: Partition
 }
 const textEncoder = new TextEncoder(), textDecoder = new TextDecoder('utf-8', { fatal: true })
 const bytes = (value: unknown) => textEncoder.encode(canonicalJson(value as JsonValue, { maxBytes: 2 * 1024 * 1024, maxNodes: 300_000, maxDepth: 64 }))
@@ -91,7 +91,7 @@ export class SessionConsensusDriver {
   readonly #options: AttachConsensusDriverOptions
   readonly #journal: ProtocolStepJournal
   readonly #signer: string
-  readonly #scope: SettlementScope
+  readonly #partition: Partition
   #contract: ConsensusContract
   #configuration: ConsensusDriverConfiguration
   #contractId: string
@@ -112,12 +112,12 @@ export class SessionConsensusDriver {
   readonly #abort: () => void
   private constructor(session: ApplicationSession, options: AttachConsensusDriverOptions, journal: ProtocolStepJournal, contract: ConsensusContract) {
     this.#session = session; this.#options = options; this.#journal = journal; this.#signer = bytesToHex(options.signingKey.publicKey())
-    this.#contract = Object.freeze(normalizeConsensusContract(contract)); this.#scope = this.#contract.scope; this.#contractId = consensusContractId(this.#contract); this.#configuration = consensusDriverConfiguration(this.#contract)
+    this.#contract = Object.freeze(normalizeConsensusContract(contract)); this.#partition = this.#contract.partition; this.#contractId = consensusContractId(this.#contract); this.#configuration = consensusDriverConfiguration(this.#contract)
     this.#factories.set(options.engine.id, options.engine)
     this.#abort = () => this.close(); session.signal.addEventListener('abort', this.#abort, { once: true })
   }
   static async attach(session: ApplicationSession, options: AttachConsensusDriverOptions): Promise<SessionConsensusDriver> {
-    const authority = session.admission.consensus(options.scope)
+    const authority = session.admission.consensus(options.partition)
     if (authority === null) throw new Error('CONSENSUS_NOT_CONFIGURED_ON_LOG')
     consensusDriverConfiguration(authority.contract)
     const journal = await ProtocolStepJournal.open({ store: options.store, logId: session.logId, signer: bytesToHex(options.signingKey.publicKey()),
@@ -146,7 +146,7 @@ export class SessionConsensusDriver {
     return factory
   }
   async #resume(): Promise<void> {
-    const authority = this.#session.admission.consensus(this.#scope)
+    const authority = this.#session.admission.consensus(this.#partition)
     if (authority === null) throw new Error('CONSENSUS_CONTRACT_DISAPPEARED')
     const current = consensusContractId(authority.contract)
     if (current !== this.#contractId) {
@@ -168,7 +168,7 @@ export class SessionConsensusDriver {
       const intent = await this.#journal.get<SignatureIntent>(outstanding.key)
       if (intent === null) throw new Error('CONSENSUS_COMMIT_INTENT_MISSING')
       await this.#completeCommitIntent(outstanding.key, intent)
-      if (consensusContractId(this.#session.admission.consensus(this.#scope)!.contract) !== this.#contractId) { await this.#resume(); return }
+      if (consensusContractId(this.#session.admission.consensus(this.#partition)!.contract) !== this.#contractId) { await this.#resume(); return }
     }
     const node = this.#configuration.members.indexOf(this.#signer) + 1
     if (node === 0) return
@@ -347,7 +347,7 @@ export class SessionConsensusDriver {
           await this.#journal.write([{ key: this.#contractId + '/position', value: { index: height, term: decision.round, proposal: decision.value } satisfies Position }])
           if (decision.value.statement.next !== null) return
           // A completed height is compacted only after ordinary admission has accepted its evidence.
-          const accepted = this.#session.admission.consensus(this.#scope)?.frontier?.id === settlementStatementId(decision.value.statement)
+          const accepted = this.#session.admission.consensus(this.#partition)?.frontier?.id === settlementStatementId(decision.value.statement)
           if (accepted) { await this.#command('advance', { id: decision.value.id }); progress = true }
         } else if (this.#pendingChallenges.size > 0 && await this.#journal.get(this.#contractId + '/closed') === null) {
           if (this.status().leader) {
@@ -415,15 +415,15 @@ export class SessionConsensusDriver {
     const shares = await this.#journal.entries<SettlementSignature>(prefix), config = consensusDriverConfiguration(contract)
     if (shares.length < config.threshold) return
     const barrier = { height: statement.height, id }
-    const currentAuthority = this.#session.admission.consensus(this.#scope)
+    const currentAuthority = this.#session.admission.consensus(this.#partition)
     if (this.#certifiedStatements.has(id) && currentAuthority !== null && currentAuthority.ready && this.#frontierCovers(currentAuthority, barrier)) return
     const proof: SettlementSignatures = { signatures: shares.map(row => row.value).sort((a, b) => a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : 0) }
-    const valid = await this.#session.admission.validateSettlement(statement, candidate.readiness as unknown as JsonValue, { scope: this.#scope })
+    const valid = await this.#session.admission.validateSettlement(statement, candidate.readiness as unknown as JsonValue, { partition: this.#partition })
     if (valid.kind !== 'ready') { if (valid.kind === 'missing') this.#pending = valid; else if (valid.kind === 'unsupported') this.#pending = { kind: 'unsupported', reason: valid.reason }; return }
     await this.#session.admission.submitEvidence([{ kind: 'settlement', payload: statement as unknown as JsonValue,
       data: { commit: proof, readiness: candidate.readiness } as unknown as JsonValue }])
     await this.#journal.write([{ key: statement.contract + '/certificate/' + id, value: proof }])
-    const authority = this.#session.admission.consensus(this.#scope)
+    const authority = this.#session.admission.consensus(this.#partition)
     if (authority !== null && authority.ready && this.#frontierCovers(authority, barrier)) {
       this.#certifiedStatements.add(id)
       const challenges = typeof statement.context === 'object' && statement.context !== null && !Array.isArray(statement.context)
@@ -452,13 +452,13 @@ export class SessionConsensusDriver {
   }
   async #proposeReadBarriers(): Promise<boolean> {
     if (this.#pendingChallenges.size === 0 || !this.status().leader) return false
-    const nextHeight = (this.#session.admission.consensus(this.#scope)?.frontier?.statement.height ?? 0) + 1
+    const nextHeight = (this.#session.admission.consensus(this.#partition)?.frontier?.statement.height ?? 0) + 1
     if (await this.#journal.get(this.#contractId + '/proposed/' + nextHeight) !== null) return false
     const challenges = [...this.#pendingChallenges].sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
     const prepared = await this.#session.admission.prepareSettlement({
-      throughMs: this.#session.admission.consensus(this.#scope)?.frontier?.statement.throughMs ?? 0,
+      throughMs: this.#session.admission.consensus(this.#partition)?.frontier?.statement.throughMs ?? 0,
       context: { readChallenges: challenges },
-      scope: this.#scope,
+      partition: this.#partition,
     })
     if (prepared.kind !== 'prepared') return false
     const proposed = await this.#propose(proposal(prepared.statement, null))
@@ -516,7 +516,7 @@ export class SessionConsensusDriver {
     return this.#serial(async () => {
       await this.#resume()
       if (this.#pending !== null) return this.#pending
-      const prepared = await this.#session.admission.prepareSettlement({ ...captured, scope: this.#scope })
+      const prepared = await this.#session.admission.prepareSettlement({ ...captured, partition: this.#partition })
       if (prepared.kind !== 'prepared') return prepared
       return this.#propose(proposal(prepared.statement, captured.readiness ?? null))
     })
@@ -667,14 +667,14 @@ export class SessionConsensusDriver {
     if (issued?.request !== request || request.contract !== this.#contractId) throw new Error('CONSENSUS_READ_INVOCATION_REQUIRED')
     if (this.#pending !== null) return this.#pending
     if (issued.position === null || this.#configuration.driver.profile === 'raft-cft' && Number(this.#core.applied) < issued.position) return { kind: 'pending', reason: 'fresh-quorum-barrier' }
-    const authority = this.#session.admission.consensus(this.#scope)
+    const authority = this.#session.admission.consensus(this.#partition)
     if (authority === null || !authority.ready || consensusContractId(authority.contract) !== request.contract) return { kind: 'pending', reason: 'settled-session-view' }
     const requiredBarrier = this.#configuration.driver.profile === 'raft-cft'
       ? this.#requiredRaftBarrier(issued.position)
       : issued.settlement
     if (this.#configuration.driver.profile === 'tendermint-bft' && requiredBarrier === null) return { kind: 'pending', reason: 'fresh-certificate-pending' }
     if (requiredBarrier !== null && !this.#frontierCovers(authority, requiredBarrier)) return { kind: 'pending', reason: 'fresh-certificate-pending' }
-    const captured = await this.#session.settledReadView({ scope: this.#scope })
+    const captured = await this.#session.settledReadView({ partition: this.#partition })
     if (captured.kind !== 'settled') return { kind: 'pending', reason: 'settled-session-view' }
     const capture = captured.capture
     if (capture.stability !== 'prefix') { capture.release(); return { kind: 'unsupported', reason: 'linearizable-read-requires-on-log-execution' } }
@@ -682,7 +682,7 @@ export class SessionConsensusDriver {
         (requiredBarrier !== null && capture.settlement.statement.height === requiredBarrier.height && capture.settlement.id !== requiredBarrier.id)) {
       capture.release(); return { kind: 'pending', reason: 'fresh-certificate-pending' }
     }
-    const after = this.#session.admission.consensus(this.#scope)
+    const after = this.#session.admission.consensus(this.#partition)
     if (after === null || !after.ready || consensusContractId(after.contract) !== request.contract || after.frontier?.id !== authority.frontier?.id || capture.settlement.id !== after.frontier?.id) {
       capture.release(); return { kind: 'pending', reason: 'settled-view-changed' }
     }

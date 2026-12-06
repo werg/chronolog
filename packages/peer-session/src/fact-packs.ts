@@ -10,7 +10,7 @@
  */
 import { bytesToHex, decodeCanonicalCbor, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { check } from '@chronolog/authority'
-import { applicationRequestScope, commandRequestKey, isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES, type CommandRequestScope } from '@chronolog/protocol'
+import { requestPartition, commandRequestKey, isSigningPublicKeyHex, MLDSA65_PUBLIC_KEY_BYTES, type RequestPartition } from '@chronolog/protocol'
 
 /** Store key (below `v2/<logId>/`) of the fact-pack index. */
 export const FACT_PACKS_KEY = 'fact-packs'
@@ -186,7 +186,7 @@ export class PackedFacts {
       for (let i = 0; i < this.size; i++) {
         if (compareBytes(this.authorAt(i), 0, me, 0, MLDSA65_PUBLIC_KEY_BYTES) !== 0 || compareBytes(this.logIdAt(i), 0, target, 0, 32) !== 0) continue
         const commandId = this.operationIdAt(i), opId = this.opIdAt(i)
-        requests.set(commandRequestKey({ logId, topic: 'application', scope: applicationRequestScope('encrypted', this.groupAt(i)), author: self, commandId }), opId)
+        requests.set(commandRequestKey({ logId, topic: 'application', partition: requestPartition('encrypted', this.groupAt(i)), author: self, commandId }), opId)
         const matches = operationIds.get(commandId) ?? new Set<string>()
         matches.add(opId)
         operationIds.set(commandId, matches)
@@ -199,9 +199,9 @@ export class PackedFacts {
   }
 
   /** Exact own request lookup, including its original confidentiality group. */
-  ownOpId(logId: string, self: string, scope: CommandRequestScope, operationId: string): string | undefined {
+  ownOpId(logId: string, self: string, scope: RequestPartition, operationId: string): string | undefined {
     if (!this.#ownIndex(logId, self)) return undefined
-    return this.#ownByRequestKey!.get(commandRequestKey({ logId, topic: 'application', scope, author: self, commandId: operationId }))
+    return this.#ownByRequestKey!.get(commandRequestKey({ logId, topic: 'application', partition: scope, author: self, commandId: operationId }))
   }
 
   /** All distinct originals for an unqualified request ID; callers must reject ambiguity. */

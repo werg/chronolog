@@ -156,7 +156,7 @@ describe('controlCan', () => {
     expect(controlCan(blockedRoster, 'writer', vouched.identity.publicKey, 3_000)).toBe(false)
   })
 
-  it('preserves consensusScopes across subsequent ops in openAdmission and multisigAdmission', async () => {
+  it('preserves consensusPartitions across subsequent ops in openAdmission and multisigAdmission', async () => {
     const admin = await member(), other = await member()
     for (const preset of ['openAdmission', 'multisigAdmission'] as const) {
       const created = await createLogGenesis({
@@ -179,19 +179,19 @@ describe('controlCan', () => {
       })
       closes.push(() => session.close())
       if (preset === 'openAdmission') {
-        await (await session.admission.activateConsensus({ members: [admin.identity.publicKey], threshold: 1, scope: 'log' }, { authorTimestampMs: 1_000n })).materialized()
+        await (await session.admission.activateConsensus({ members: [admin.identity.publicKey], threshold: 1, partition: 'log' }, { authorTimestampMs: 1_000n })).materialized()
         await (await session.submit({
           updates: [{ topic: '$admission', input: { action: 'vouchAuthor', publicKey: other.identity.publicKey } }],
           authorTimestampMs: 2_000n,
         })).materialized()
       } else {
-        const op = await session.admission.activateConsensus({ members: [admin.identity.publicKey], threshold: 1, scope: 'log' }, { authorTimestampMs: 1_000n })
+        const op = await session.admission.activateConsensus({ members: [admin.identity.publicKey], threshold: 1, partition: 'log' }, { authorTimestampMs: 1_000n })
         await op.materialized()
-        // Multisig activates via proposal; verify direct activateConsensus or proposal preserves consensusScopes.
+        // Multisig activates via proposal; verify direct activateConsensus or proposal preserves consensusPartitions.
         const contract = {
           format: 'chronolog-consensus-contract/v1',
           epoch: 0,
-          scope: 'log',
+          partition: 'log',
           verifier: { module: `cas:sha256-${'0'.repeat(64)}`, export: 'default' },
           config: { members: [admin.identity.publicKey], threshold: 1 },
         }
@@ -204,7 +204,7 @@ describe('controlCan', () => {
           authorTimestampMs: 2_000n,
         })).materialized()
       }
-      const scopes = (await session.query('$admission', { kind: 'consensusScopes' })).value as Record<string, unknown>
+      const scopes = (await session.query('$admission', { kind: 'consensusPartitions' })).value as Record<string, unknown>
       expect(Object.keys(scopes)).toEqual(['log'])
     }
   })

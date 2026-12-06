@@ -6,7 +6,7 @@
 import { HASH_HEX } from './standard-constants.js'
 
 /** Partition-scoped settlement domain: whole log, public control, one encrypted key group, or a disjoint public topic set. */
-export type SettlementScope =
+export type Partition =
   | 'public'
   | 'log'
   | { readonly kind: 'group'; readonly group: string }
@@ -15,7 +15,7 @@ export type SettlementScope =
 const TOPIC_NAME = /^[A-Za-z0-9_./-]{1,256}$/u
 
 /** Validate and canonically normalize a settlement scope (topics sorted once), or return null. */
-export function normalizeSettlementScopeOrNull(raw: unknown): SettlementScope | null {
+export function normalizePartitionOrNull(raw: unknown): Partition | null {
   if (raw === 'public' || raw === 'log') return raw
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const value = raw as Readonly<Record<string, unknown>>
@@ -41,28 +41,28 @@ export function normalizeSettlementScopeOrNull(raw: unknown): SettlementScope | 
 }
 
 /** Validate and canonically normalize a settlement scope, throwing on invalid input. */
-export function normalizeSettlementScope(raw: unknown): SettlementScope {
+export function normalizePartition(raw: unknown): Partition {
   if (raw !== 'public' && raw !== 'log' && (raw === null || typeof raw !== 'object' || Array.isArray(raw))) {
     throw new Error('SETTLEMENT_OBJECT_INVALID')
   }
-  const normalized = normalizeSettlementScopeOrNull(raw)
-  if (normalized === null) throw new Error('CONSENSUS_SCOPE_INVALID')
+  const normalized = normalizePartitionOrNull(raw)
+  if (normalized === null) throw new Error('CONSENSUS_PARTITION_INVALID')
   return normalized
 }
 
 /** Canonical map key for an already-normalized settlement scope. */
-export function settlementScopeKey(scope: SettlementScope): string {
+export function partitionKey(scope: Partition): string {
   if (scope === 'public' || scope === 'log') return scope
   return scope.kind === 'group' ? `group:${scope.group}` : `topics:${scope.topics.join(',')}`
 }
 
 /** True when two normalized settlement scopes represent the exact same domain. */
-export function settlementScopesEqual(a: SettlementScope, b: SettlementScope): boolean {
-  return settlementScopeKey(a) === settlementScopeKey(b)
+export function partitionsEqual(a: Partition, b: Partition): boolean {
+  return partitionKey(a) === partitionKey(b)
 }
 
 /** True when two normalized settlement scopes overlap and therefore cannot co-exist in one log. */
-export function settlementScopesOverlap(a: SettlementScope, b: SettlementScope): boolean {
+export function partitionsOverlap(a: Partition, b: Partition): boolean {
   if (a === 'log' || b === 'log') return true
   if (a === 'public' || b === 'public') return a === b
   if (a.kind !== b.kind) return true
@@ -73,3 +73,6 @@ export function settlementScopesOverlap(a: SettlementScope, b: SettlementScope):
   }
   return true
 }
+
+/** A replay or snapshot's partition: the whole log, or only its public control partition. */
+export type ReplayPartition = Extract<Partition, 'log' | 'public'>

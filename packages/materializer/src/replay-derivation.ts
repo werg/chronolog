@@ -4,7 +4,7 @@ import { verifiedKeyExposures } from './key-exposure.js'
 import { ObservationContextTracker, type VerifiedObservationContext, observationEvidenceRefs } from './observation-context.js'
 import { bytesToHex, equalBytes, utf8 } from '@chronolog/canonical'
 import { decodeRecord, encodeRecord, evaluateAdmission, hasCheckpointCoverage, type AdmissionEvidence, type PinnedFrontier } from '@chronolog/authority'
-import {
+import { type ReplayPartition,
   canonicalJson, decodeLogGenesis, DEFAULT_RUNTIME_MANIFEST,
   encodeLogGenesis, genesisLogId, isControlTopic, verifySignedOperation,
   type ComputationResult, type JsonValue, type LogGenesis, type SignedOperation,
@@ -51,7 +51,7 @@ export interface ReplayDerivationOptions extends QuickJsSandboxOptions {
 
 interface ReplayContext {
   readonly format: 'chronolog-replay-context/v1'
-  readonly scope: 'state' | 'control'
+  readonly partition: ReplayPartition
   readonly evidence: readonly AdmissionEvidence[]
   readonly pinnedFrontier: PinnedFrontier | null
 }
@@ -97,7 +97,7 @@ export interface ReplayCheckpoint {
 /** Session-bound compiler input; the owner supplies genesis, CAS, signed facts and runtime. */
 export interface ReplayCheckpointRequest {
   readonly inputs: readonly KernelOperationInput[]
-  readonly scope: 'state' | 'control'
+  readonly partition: ReplayPartition
   readonly base?: ReplayCheckpointBase
   readonly evidence?: readonly AdmissionEvidence[]
   readonly pinnedFrontier?: PinnedFrontier | null
@@ -115,7 +115,7 @@ export interface ReplayCheckpointOptions {
   readonly signedOperation: (opId: string) => Promise<SignedOperation | null>
   readonly evidence?: readonly AdmissionEvidence[]
   readonly pinnedFrontier?: PinnedFrontier | null
-  readonly scope?: 'state' | 'control'
+  readonly partition?: ReplayPartition
   readonly branchInitialState?: BranchInitialState
   readonly sandboxOptions?: QuickJsSandboxOptions
   /** Resume from a computation after independently verifying its complete ancestry. */
@@ -162,14 +162,14 @@ function publicCache(genesis: LogGenesis, cache: KernelMaterializedCache, header
   }
 }
 
-async function read(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any', maxBytes = 256 * 1024 * 1024): Promise<Uint8Array> {
-  const bytes = await readBlobDag(cas, parseCasRef(ref), partition === 'private' ? 'any' : partition, { maxBytes })
+async function read(cas: ContentAddressedStore, ref: string, casPartition: CasPartition | 'any', maxBytes = 256 * 1024 * 1024): Promise<Uint8Array> {
+  const bytes = await readBlobDag(cas, parseCasRef(ref), casPartition === 'private' ? 'any' : casPartition, { maxBytes })
   if (bytes === null) throw new MissingDependencyError(parseCasRef(ref), 'cas')
   return bytes
 }
 
-async function blob(cas: ContentAddressedStore, bytes: Uint8Array, partition: CasPartition): Promise<string> {
-  return casRef((await putBlobDag(cas, bytes, partition)).hash)
+async function blob(cas: ContentAddressedStore, bytes: Uint8Array, casPartition: CasPartition): Promise<string> {
+  return casRef((await putBlobDag(cas, bytes, casPartition)).hash)
 }
 
 async function materialize(kernel: TopicKernel, inputs: readonly KernelOperationInput[], cas: ContentAddressedStore): Promise<void> {
@@ -192,8 +192,8 @@ async function replay(
   if (verifiedContext !== undefined && JSON.stringify(verifiedContext.refs) !== JSON.stringify(refs)) throw new Error('REPLAY_OBSERVATION_CONTEXT_MISMATCH')
   const observationContext = verifiedContext ?? (refs.length === 0 ? undefined : await new ObservationContextTracker().update(refs, { cas, fuelBudget: observationVerificationBudget(genesis.limits.maxFuel), maxMemoryBytes: genesis.limits.maxMemoryBytes, sandboxOptions }, false))
   const opts = { ...sandboxOptionsOf(sandboxOptions), keyExposures: verifiedKeyExposures(context.evidence, bytesToHex(genesisLogId(genesis))), ...(observationContext === undefined ? {} : { observationContext }), genesis, cas, ...(branchInitialState === undefined ? {} : { branchInitialState }) }
-  const probe = new TopicKernel({ ...opts, blindHostMode: genesis.privateLog || context.scope === 'control' })
-  const kernel = genesis.privateLog || base !== undefined ? new TopicKernel({ ...opts, blindHostMode: context.scope === 'control' }) : probe
+  const probe = new TopicKernel({ ...opts, blindHostMode: genesis.privateLog || context.partition === 'public' })
+  const kernel = genesis.privateLog || base !== undefined ? new TopicKernel({ ...opts, blindHostMode: context.partition === 'public' }) : probe
   try {
     if (base !== undefined) {
       if (base.frontiers === undefined || !await probe.restoreVerifiedFrontier(base.frontiers.policy) || !await kernel.restoreVerifiedFrontier(base.frontiers.state)) {
@@ -231,21 +231,21 @@ async function reuseMaterialized(
   genesis: LogGenesis, inputs: readonly KernelOperationInput[], context: ReplayContext, cas: ContentAddressedStore, kernel: TopicKernel | undefined,
   branchInitialState?: BranchInitialState,
 ): Promise<ReplayResult | null> {
-  if (genesis.privateLog && context.scope === 'state') return null
+  if (genesis.privateLog && context.partition === 'log') return null
   if (kernel !== undefined && JSON.stringify(kernel.keyExposures) !== JSON.stringify(verifiedKeyExposures(context.evidence, bytesToHex(genesisLogId(genesis))))) return null
   if (kernel !== undefined && JSON.stringify(kernel.observationContext?.refs ?? []) !== JSON.stringify(observationEvidenceRefs(context.evidence, bytesToHex(genesisLogId(genesis))))) return null
-  if (kernel === undefined || kernel.logIdHex !== bytesToHex(genesisLogId(genesis)) || kernel.blindHostMode !== (context.scope === 'control') ||
+  if (kernel === undefined || kernel.logIdHex !== bytesToHex(genesisLogId(genesis)) || kernel.blindHostMode !== (context.partition === 'public') ||
       kernel.pendingDependencies.length > 0 || kernel.stuck !== null) return null
-  const seed = context.scope === 'control' ? { topics: {}, executionState: {} } : verifyBranchInitialState(genesis, branchInitialState ?? { topics: {}, executionState: {} })
-  const initial = genesis.privateLog && context.scope === 'control'
+  const seed = context.partition === 'public' ? { topics: {}, executionState: {} } : verifyBranchInitialState(genesis, branchInitialState ?? { topics: {}, executionState: {} })
+  const initial = genesis.privateLog && context.partition === 'public'
     ? Object.fromEntries(Object.entries(genesis.initialTopics).filter(([topic]) => isControlTopic(topic)))
     : { ...genesis.initialTopics, ...seed.topics }
   const initialExecution = { ...genesis.executionState, ...seed.executionState }
   if (kernel.initialStateRoot !== computeStateRoot(initial, genesis.privateLog, initialExecution)) return null
   const expected: string[] = []
   for (const input of inputs) {
-    const partition = genesis.privateLog && input.core.visibility === 'encrypted' ? input.core.encryptionContext!.group : 'public'
-    const view = executionView(initialExecution, partition, genesis.privateLog)
+    const executionPartition = genesis.privateLog && input.core.visibility === 'encrypted' ? input.core.encryptionContext!.group : 'public'
+    const view = executionView(initialExecution, executionPartition, genesis.privateLog)
     if (!await hydrateCasRead(cas, () => executionCovered(cas, view, bytesToHex(input.opId)))) expected.push(bytesToHex(input.opId))
   }
   await kernel.commitExecutionState()
@@ -265,9 +265,9 @@ async function reuseMaterialized(
   }
 }
 
-async function storeOutput(cas: ContentAddressedStore, result: ReplayResult, partition: CasPartition): Promise<string> {
+async function storeOutput(cas: ContentAddressedStore, result: ReplayResult, casPartition: CasPartition): Promise<string> {
   const { cache, policyCache, excludedOpIds } = result
-  const cacheRef = await blob(cas, encodeMaterializedCache(cache), partition)
+  const cacheRef = await blob(cas, encodeMaterializedCache(cache), casPartition)
   const policyCacheRef = await blob(cas, encodeMaterializedCache(policyCache), 'public')
   const links = new Set<string>([parseCasRef(cacheRef), parseCasRef(policyCacheRef)])
   for (const state of [cache, policyCache]) {
@@ -276,7 +276,7 @@ async function storeOutput(cas: ContentAddressedStore, result: ReplayResult, par
   const ref = casRef(await cas.put(encodeRecord({
     format: 'chronolog-replay-output/v2', logId: cache.logId, cacheRef, policyCacheRef, excludedOpIds,
     stateRoot: cache.stateRoot, historyDigest: cache.historyDigest,
-  }), [...links].sort(), partition))
+  }), [...links].sort(), casPartition))
   return ref
 }
 
@@ -285,8 +285,8 @@ interface ReplayOutputRecord {
   readonly stateRoot: string; readonly historyDigest: string; readonly excludedOpIds: readonly string[]
 }
 
-async function readReplayOutputRecord(cas: ContentAddressedStore, outputRef: string, partition: CasPartition | 'any'): Promise<ReplayOutputRecord> {
-  const node = decodeRecord<ReplayOutputRecord>(await read(cas, outputRef, partition))
+async function readReplayOutputRecord(cas: ContentAddressedStore, outputRef: string, casPartition: CasPartition | 'any'): Promise<ReplayOutputRecord> {
+  const node = decodeRecord<ReplayOutputRecord>(await read(cas, outputRef, casPartition))
   if (node.format !== 'chronolog-replay-output/v2' || Object.keys(node).length !== 7 || !HASH.test(node.logId) ||
       !Array.isArray(node.excludedOpIds) || node.excludedOpIds.length > MAX_OPERATIONS ||
       node.excludedOpIds.some((id, index) => typeof id !== 'string' || !HASH.test(id) || (index > 0 && node.excludedOpIds[index - 1]! >= id))) {
@@ -295,9 +295,9 @@ async function readReplayOutputRecord(cas: ContentAddressedStore, outputRef: str
   return node
 }
 
-async function readReplayOutput(cas: ContentAddressedStore, outputRef: string, partition: CasPartition | 'any'): Promise<ReplayOutput> {
-  const node = await readReplayOutputRecord(cas, outputRef, partition)
-  const cache = decodeMaterializedCache(await read(cas, node.cacheRef, partition))
+async function readReplayOutput(cas: ContentAddressedStore, outputRef: string, casPartition: CasPartition | 'any'): Promise<ReplayOutput> {
+  const node = await readReplayOutputRecord(cas, outputRef, casPartition)
+  const cache = decodeMaterializedCache(await read(cas, node.cacheRef, casPartition))
   const policyCache = decodeMaterializedCache(await read(cas, node.policyCacheRef, 'public'))
   if (cache === null || cache.logId !== node.logId || cache.stateRoot !== node.stateRoot || cache.historyDigest !== node.historyDigest ||
       policyCache === null || policyCache.logId !== node.logId || Object.keys(policyCache.executionState).some(id => id !== 'public')) {
@@ -306,8 +306,8 @@ async function readReplayOutput(cas: ContentAddressedStore, outputRef: string, p
   return { cache, policyCache, excludedOpIds: node.excludedOpIds }
 }
 
-export async function readReplayCheckpoint(cas: ContentAddressedStore, outputRef: string, partition: CasPartition | 'any' = 'any'): Promise<KernelMaterializedCache> {
-  return (await readReplayOutput(cas, outputRef, partition)).cache
+export async function readReplayCheckpoint(cas: ContentAddressedStore, outputRef: string, casPartition: CasPartition | 'any' = 'any'): Promise<KernelMaterializedCache> {
+  return (await readReplayOutput(cas, outputRef, casPartition)).cache
 }
 
 /** Raw public policy replay at the checkpoint, before its history-admission exclusions. */
@@ -315,17 +315,17 @@ export async function readReplayPolicyCheckpoint(cas: ContentAddressedStore, out
   return (await readReplayOutput(cas, outputRef, 'public')).policyCache
 }
 
-async function loadHistory(cas: ContentAddressedStore, historyRef: string, scope: ReplayContext['scope'], partition: CasPartition): Promise<{
+async function loadHistory(cas: ContentAddressedStore, historyRef: string, partition: ReplayContext['partition'], casPartition: CasPartition): Promise<{
   readonly inputs: readonly KernelOperationInput[]; readonly signed: ReadonlyMap<string, SignedOperation>
 }> {
-  const history = await readReplayHistory(cas, historyRef, partition === 'private' ? 'any' : partition)
-  if (scope === 'control' && history.some(item => item.core.visibility !== 'public')) throw new Error('REPLAY_CONTROL_PRIVATE_OPERATION')
+  const history = await readReplayHistory(cas, historyRef, casPartition === 'private' ? 'any' : casPartition)
+  if (partition === 'public' && history.some(item => item.core.visibility !== 'public')) throw new Error('REPLAY_CONTROL_PRIVATE_OPERATION')
   return { inputs: history, signed: new Map(history.map(item => [bytesToHex(item.opId), item.signed])) }
 }
 
-async function readContext(cas: ContentAddressedStore, ref: string, partition: CasPartition, maxBytes?: number): Promise<ReplayContext> {
-  const context = decodeRecord<ReplayContext>(await read(cas, ref, partition, maxBytes))
-  if (context.format !== 'chronolog-replay-context/v1' || (context.scope !== 'state' && context.scope !== 'control') ||
+async function readContext(cas: ContentAddressedStore, ref: string, casPartition: CasPartition, maxBytes?: number): Promise<ReplayContext> {
+  const context = decodeRecord<ReplayContext>(await read(cas, ref, casPartition, maxBytes))
+  if (context.format !== 'chronolog-replay-context/v1' || (context.partition !== 'log' && context.partition !== 'public') ||
       !Array.isArray(context.evidence) || !Object.hasOwn(context, 'pinnedFrontier') || Object.keys(context).length !== 4) {
     throw new Error('REPLAY_CONTEXT_INVALID')
   }
@@ -335,8 +335,8 @@ async function readContext(cas: ContentAddressedStore, ref: string, partition: C
 type ReplayInputs = Readonly<Record<'genesis' | 'operations' | 'history' | 'context' | 'resources', string>> & { readonly origin?: string; readonly base?: string; readonly state?: string }
 
 /**
- * A replay derivation's named inputs. Replay nodes live in the partition of their inputs (the
- * encrypted partition for private state), so they never carry salted inputs.
+ * A replay derivation's named inputs. Replay nodes live in the CAS partition of their inputs (the
+ * encrypted CAS partition for private state), so they never carry salted inputs.
  */
 function validateReplayInputs(drv: ChronologDerivationNode): ReplayInputs {
   let inputs: Readonly<Record<string, string>>
@@ -353,19 +353,19 @@ function validateReplayInputs(drv: ChronologDerivationNode): ReplayInputs {
 }
 
 async function loadReplayBase(
-  cas: ContentAddressedStore, computation: ComputationResult, genesisBytes: Uint8Array, scope: ReplayContext['scope'], partition: CasPartition, frontiers?: VerifiedReplayFrontiers,
+  cas: ContentAddressedStore, computation: ComputationResult, genesisBytes: Uint8Array, partition: ReplayContext['partition'], casPartition: CasPartition, frontiers?: VerifiedReplayFrontiers,
 ): Promise<LoadedReplayBase> {
   computationKey(computation)
-  const drv = decodeDerivationNode(await read(cas, computation.drvRef, partition))
+  const drv = decodeDerivationNode(await read(cas, computation.drvRef, casPartition))
   const named = validateReplayInputs(drv)
-  if (!equalBytes(await read(cas, named.genesis, partition), genesisBytes)) throw new Error('REPLAY_BASE_MISMATCH')
-  const context = await readContext(cas, named.context, partition)
-  if (context.scope !== scope) throw new Error('REPLAY_BASE_SCOPE_MISMATCH')
-  const result = await readReplayOutput(cas, computation.outputRef, partition)
+  if (!equalBytes(await read(cas, named.genesis, casPartition), genesisBytes)) throw new Error('REPLAY_BASE_MISMATCH')
+  const context = await readContext(cas, named.context, casPartition)
+  if (context.partition !== partition) throw new Error('REPLAY_BASE_PARTITION_MISMATCH')
+  const result = await readReplayOutput(cas, computation.outputRef, casPartition)
   const genesis = decodeLogGenesis(genesisBytes)
   const logId = bytesToHex(genesisLogId(genesis))
-  if (result.cache.logId !== logId || result.cache.blindHostMode !== (scope === 'control') ||
-      result.policyCache.logId !== logId || result.policyCache.blindHostMode !== (genesis.privateLog || scope === 'control') ||
+  if (result.cache.logId !== logId || result.cache.blindHostMode !== (partition === 'public') ||
+      result.policyCache.logId !== logId || result.policyCache.blindHostMode !== (genesis.privateLog || partition === 'public') ||
       result.cache.orderOpIds.length !== 0 || result.policyCache.orderOpIds.length !== 0 ||
       computeStateRoot(result.cache.topics, genesis.privateLog, result.cache.executionState) !== result.cache.stateRoot ||
       computeStateRoot(result.policyCache.topics, genesis.privateLog, result.policyCache.executionState) !== result.policyCache.stateRoot ||
@@ -373,9 +373,9 @@ async function loadReplayBase(
     throw new Error('REPLAY_BASE_STATE_INVALID')
   }
   const historyRef = named.history
-  const headers = await readReplayHistoryHeaders(cas, historyRef, partition === 'private' ? 'any' : partition)
+  const headers = await readReplayHistoryHeaders(cas, historyRef, casPartition === 'private' ? 'any' : casPartition)
   const byId = new Map(headers.map(header => [header.opId, header]))
-  if (scope === 'control' && headers.some(header => header.visibility !== 'public')) throw new Error('REPLAY_CONTROL_PRIVATE_OPERATION')
+  if (partition === 'public' && headers.some(header => header.visibility !== 'public')) throw new Error('REPLAY_CONTROL_PRIVATE_OPERATION')
   if (result.excludedOpIds.some(id => !byId.has(id)) ||
       result.cache.frontierOpIds.some(id => !byId.has(id)) ||
       result.policyCache.frontierOpIds.some(id => byId.get(id)?.visibility !== 'public')) {
@@ -385,31 +385,31 @@ async function loadReplayBase(
 }
 
 /** Serialize an intermediate state for step comparison; this does not authenticate it. */
-export async function putReplayState(cas: ContentAddressedStore, genesis: LogGenesis, cache: KernelMaterializedCache, scope: 'state' | 'control', partition: CasPartition): Promise<string> {
-  if (cache.orderOpIds.length !== 0 || cache.logId !== bytesToHex(genesisLogId(genesis)) || cache.blindHostMode !== (scope === 'control') ||
+export async function putReplayState(cas: ContentAddressedStore, genesis: LogGenesis, cache: KernelMaterializedCache, partition: ReplayPartition, casPartition: CasPartition): Promise<string> {
+  if (cache.orderOpIds.length !== 0 || cache.logId !== bytesToHex(genesisLogId(genesis)) || cache.blindHostMode !== (partition === 'public') ||
       computeStateRoot(cache.topics, genesis.privateLog, cache.executionState) !== cache.stateRoot) throw new Error('REPLAY_STATE_BASE_INVALID')
-  const cacheRef = await blob(cas, encodeMaterializedCache(cache), partition)
-  const coverage = await putCoverage(cas, cache.frontierOpIds, partition)
+  const cacheRef = await blob(cas, encodeMaterializedCache(cache), casPartition)
+  const coverage = await putCoverage(cas, cache.frontierOpIds, casPartition)
   const links = new Set<string>([parseCasRef(cacheRef), parseCasRef(coverage), ...Object.values(cache.executionState).map(ref => parseCasRef(ref))])
-  return casRef(await cas.put(encodeRecord({ format: 'chronolog-replay-state/v1', cacheRef, coverage, stateRoot: cache.stateRoot, historyDigest: cache.historyDigest }), [...links].sort(), partition))
+  return casRef(await cas.put(encodeRecord({ format: 'chronolog-replay-state/v1', cacheRef, coverage, stateRoot: cache.stateRoot, historyDigest: cache.historyDigest }), [...links].sort(), casPartition))
 }
 
 /** Read a `chronolog-replay-state/v1` record's cache (structure only; callers check its root). */
-export async function readReplayState(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any' = 'any'): Promise<KernelMaterializedCache> {
-  const node = decodeRecord<{ readonly format: string; readonly cacheRef: string; readonly stateRoot: string }>(await read(cas, ref, partition))
-  const cache = node.format === 'chronolog-replay-state/v1' ? decodeMaterializedCache(await read(cas, node.cacheRef, partition)) : null
+export async function readReplayState(cas: ContentAddressedStore, ref: string, casPartition: CasPartition | 'any' = 'any'): Promise<KernelMaterializedCache> {
+  const node = decodeRecord<{ readonly format: string; readonly cacheRef: string; readonly stateRoot: string }>(await read(cas, ref, casPartition))
+  const cache = node.format === 'chronolog-replay-state/v1' ? decodeMaterializedCache(await read(cas, node.cacheRef, casPartition)) : null
   if (cache === null || cache.stateRoot !== node.stateRoot) throw new Error('REPLAY_STATE_BASE_INVALID')
   return cache
 }
 
-async function storeBase(cas: ContentAddressedStore, computation: ComputationResult, partition: CasPartition): Promise<string> {
+async function storeBase(cas: ContentAddressedStore, computation: ComputationResult, casPartition: CasPartition): Promise<string> {
   computationKey(computation)
-  return casRef(await cas.put(encodeRecord({ format: 'chronolog-replay-base/v1', computation }), [parseCasRef(computation.drvRef), parseCasRef(computation.outputRef)], partition))
+  return casRef(await cas.put(encodeRecord({ format: 'chronolog-replay-base/v1', computation }), [parseCasRef(computation.drvRef), parseCasRef(computation.outputRef)], casPartition))
 }
 
-async function readBase(cas: ContentAddressedStore, ref: string, partition: CasPartition): Promise<ComputationResult> {
+async function readBase(cas: ContentAddressedStore, ref: string, casPartition: CasPartition): Promise<ComputationResult> {
   const hash = parseCasRef(ref)
-  const node = await cas.get(hash, partition === 'private' ? 'any' : partition)
+  const node = await cas.get(hash, casPartition === 'private' ? 'any' : casPartition)
   if (node === null) throw new MissingDependencyError(hash, 'cas')
   const value = decodeRecord<{ readonly format: string; readonly computation: ComputationResult }>(node.bytes)
   if (value.format !== 'chronolog-replay-base/v1' || Object.keys(value).length !== 2) throw new Error('REPLAY_BASE_INVALID')
@@ -419,24 +419,24 @@ async function readBase(cas: ContentAddressedStore, ref: string, partition: CasP
   return value.computation
 }
 
-async function declaredOrigin(cas: ContentAddressedStore, drv: ChronologDerivationNode, partition: CasPartition): Promise<BranchInitialState | undefined> {
+async function declaredOrigin(cas: ContentAddressedStore, drv: ChronologDerivationNode, casPartition: CasPartition): Promise<BranchInitialState | undefined> {
   const named = validateReplayInputs(drv)
   if (named.origin === undefined) return undefined
-  if (partition !== 'private') throw new Error('REPLAY_PUBLIC_PRIVATE_ORIGIN')
-  const origin = decodeRecord<BranchInitialState & { readonly format: string }>(await read(cas, named.origin, partition))
+  if (casPartition !== 'private') throw new Error('REPLAY_PUBLIC_PRIVATE_ORIGIN')
+  const origin = decodeRecord<BranchInitialState & { readonly format: string }>(await read(cas, named.origin, casPartition))
   if (origin.format !== 'chronolog-replay-origin/v2' || origin.topics === null || typeof origin.topics !== 'object' || origin.executionState === null ||
       typeof origin.executionState !== 'object' || Object.keys(origin).length !== 3) throw new Error('REPLAY_ORIGIN_INVALID')
   return { topics: origin.topics, executionState: origin.executionState }
 }
 
-async function inheritedOrigin(cas: ContentAddressedStore, computation: ComputationResult, partition: CasPartition): Promise<BranchInitialState | undefined> {
+async function inheritedOrigin(cas: ContentAddressedStore, computation: ComputationResult, casPartition: CasPartition): Promise<BranchInitialState | undefined> {
   let current = computation
   for (let depth = 0; depth < MAX_REPLAY_BASE_DEPTH; depth++) {
-    const drv = decodeDerivationNode(await read(cas, current.drvRef, partition))
-    const origin = await declaredOrigin(cas, drv, partition)
+    const drv = decodeDerivationNode(await read(cas, current.drvRef, casPartition))
+    const origin = await declaredOrigin(cas, drv, casPartition)
     const base = validateReplayInputs(drv).base
     if (origin !== undefined || base === undefined) return origin
-    current = await readBase(cas, base, partition)
+    current = await readBase(cas, base, casPartition)
   }
   throw new Error('REPLAY_BASE_DEPTH_LIMIT')
 }
@@ -453,9 +453,9 @@ export async function createReplayCheckpoint(options: ReplayCheckpointOptions): 
         (!(error instanceof MissingDependencyError) && !['KERNEL_FRONTIER_REWIND', 'REPLAY_BASE_ADMISSION_CHANGED', 'REPLAY_BASE_THROUGH_REWIND', 'REPLAY_BASE_STATE_INVALID', 'REPLAY_BASE_DEPTH_LIMIT'].includes(error.message))) throw error
     const genesisBytes = options.genesis instanceof Uint8Array ? options.genesis : encodeLogGenesis(options.genesis)
     const genesis = decodeLogGenesis(genesisBytes)
-    const scope = options.scope ?? 'state'
-    const partition = genesis.privateLog && scope === 'state' ? 'private' : 'public'
-    const base = await loadReplayBase(options.cas, options.base.computation, genesisBytes, scope, partition)
+    const partition = options.partition ?? 'log'
+    const casPartition = genesis.privateLog && partition === 'log' ? 'private' : 'public'
+    const base = await loadReplayBase(options.cas, options.base.computation, genesisBytes, partition, casPartition)
     const signed = new Map<string, SignedOperation>()
     const inputs: KernelOperationInput[] = []
     let prior: Awaited<ReturnType<typeof loadHistory>> | undefined
@@ -464,7 +464,7 @@ export async function createReplayCheckpoint(options: ReplayCheckpointOptions): 
         if (options.throughMs !== undefined && header.authorTimestampMs > options.throughMs) continue
         let source = await options.signedOperation(header.opId)
         if (source === null) {
-          prior ??= await loadHistory(options.cas, base.historyRef, scope, partition)
+          prior ??= await loadHistory(options.cas, base.historyRef, partition, casPartition)
           source = prior.signed.get(header.opId) ?? null
         }
         if (source === null) throw error
@@ -481,7 +481,7 @@ export async function createReplayCheckpoint(options: ReplayCheckpointOptions): 
     inputs.push(...options.inputs.filter(input => !ids.has(bytesToHex(input.opId))))
     let origin = options.branchInitialState
     if (origin === undefined) {
-      try { origin = await inheritedOrigin(options.cas, base.computation, partition) } catch (missing) {
+      try { origin = await inheritedOrigin(options.cas, base.computation, casPartition) } catch (missing) {
         if (missing instanceof MissingDependencyError) throw error
         throw missing
       }
@@ -500,15 +500,15 @@ export async function createReplayCheckpoint(options: ReplayCheckpointOptions): 
 async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promise<ReplayCheckpoint> {
   const genesisBytes = options.genesis instanceof Uint8Array ? options.genesis : encodeLogGenesis(options.genesis)
   const genesis = decodeLogGenesis(genesisBytes)
-  const scope = options.scope ?? 'state'
-  const partition: CasPartition = genesis.privateLog && scope === 'state' ? 'private' : 'public'
+  const partition = options.partition ?? 'log'
+  const casPartition: CasPartition = genesis.privateLog && partition === 'log' ? 'private' : 'public'
   let base: LoadedReplayBase | undefined
   if (options.base !== undefined) {
     if (options.base === null || typeof options.base !== 'object' || Object.keys(options.base).length !== 1) throw new Error('REPLAY_BASE_INVALID')
-    const prior = decodeDerivationNode(await read(options.cas, options.base.computation.drvRef, partition))
-    const actual = await evaluateReplayStep(prior, options.cas, partition, options.sandboxOptions ?? {}, new Set())
+    const prior = decodeDerivationNode(await read(options.cas, options.base.computation.drvRef, casPartition))
+    const actual = await evaluateReplayStep(prior, options.cas, casPartition, options.sandboxOptions ?? {}, new Set())
     if (actual.hash !== parseCasRef(options.base.computation.outputRef)) throw new Error('REPLAY_BASE_OUTPUT_MISMATCH')
-    base = await loadReplayBase(options.cas, options.base.computation, genesisBytes, scope, partition, actual.frontiers)
+    base = await loadReplayBase(options.cas, options.base.computation, genesisBytes, partition, casPartition, actual.frontiers)
     if (options.throughMs !== undefined && base.headers.some(header => header.authorTimestampMs > options.throughMs!)) throw new Error('REPLAY_BASE_THROUGH_REWIND')
   }
   const priorIds = new Set(base?.headers.map(header => header.opId) ?? [])
@@ -522,7 +522,7 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
     if (signed === null) throw new Error(`REPLAY_SIGNED_OPERATION_MISSING:${opId}`)
     const verified = await verifySignedOperation(signed)
     if (!equalBytes(verified.opId, original.opId)) throw new Error('REPLAY_OPERATION_ID_MISMATCH')
-    if (scope === 'control' && verified.core.visibility !== 'public') throw new Error('REPLAY_CONTROL_PRIVATE_OPERATION')
+    if (partition === 'public' && verified.core.visibility !== 'public') throw new Error('REPLAY_CONTROL_PRIVATE_OPERATION')
     if (options.throughMs !== undefined && verified.core.authorTimestampMs > options.throughMs) continue
     const entry: ReplayHistorySource = { signed, ...verified.core.encryptionContext }
     history.push(entry)
@@ -531,7 +531,7 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
   if (verifiedInputs.length > MAX_OPERATIONS) throw new Error('REPLAY_OPERATION_LIMIT')
   verifiedInputs.sort(compareInputOrder)
   const context: ReplayContext = {
-    format: 'chronolog-replay-context/v1', scope,
+    format: 'chronolog-replay-context/v1', partition,
     evidence: options.evidence ?? base?.context.evidence ?? [],
     pinnedFrontier: options.pinnedFrontier === undefined ? base?.context.pinnedFrontier ?? null : options.pinnedFrontier,
   }
@@ -547,33 +547,33 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
   }
   const result = (base === undefined ? await reuseMaterialized(genesis, verifiedInputs, context, options.cas, options.materialized, options.branchInitialState) : null)
     ?? await replay(genesis, options.cas, verifiedInputs, context, options.sandboxOptions, base === undefined ? options.branchInitialState : undefined, base)
-  const outputRef = await storeOutput(options.cas, result, partition)
-  const operationsRef = await putReplayHistory(options.cas, history, partition)
+  const outputRef = await storeOutput(options.cas, result, casPartition)
+  const operationsRef = await putReplayHistory(options.cas, history, casPartition)
   // A state-based step's history is its own suffix; its coverage is the state's plus that suffix.
-  const historyRef = base === undefined ? operationsRef : await extendReplayHistory(options.cas, base.historyRef, history, partition)
-  await options.cas.put(ENGINE_BYTES, [], partition)
+  const historyRef = base === undefined ? operationsRef : await extendReplayHistory(options.cas, base.historyRef, history, casPartition)
+  await options.cas.put(ENGINE_BYTES, [], casPartition)
   const resourceRoots = new Set(result.roots)
   for (const ref of observationEvidenceRefs(context.evidence, bytesToHex(genesisLogId(genesis)))) resourceRoots.add(parseCasRef(ref))
   for (const { payload } of context.evidence) if (hasCheckpointCoverage(payload)) resourceRoots.add(parseCasRef(payload.coverageRef))
-  const resourceLinks = [...resourceRoots].filter(hash => options.cas.hasSync(hash, partition === 'public' ? 'public' : 'any')).sort()
-  const resourcesRef = casRef(await options.cas.put(encodeRecord({ format: 'chronolog-replay-resources/v1', hashes: resourceLinks }), resourceLinks, partition))
+  const resourceLinks = [...resourceRoots].filter(hash => options.cas.hasSync(hash, casPartition === 'public' ? 'public' : 'any')).sort()
+  const resourcesRef = casRef(await options.cas.put(encodeRecord({ format: 'chronolog-replay-resources/v1', hashes: resourceLinks }), resourceLinks, casPartition))
   const namedInputs: Record<string, string> = {
-    genesis: await blob(options.cas, genesisBytes, partition),
+    genesis: await blob(options.cas, genesisBytes, casPartition),
     operations: operationsRef,
     history: historyRef,
-    context: await blob(options.cas, encodeRecord(context), partition),
+    context: await blob(options.cas, encodeRecord(context), casPartition),
     resources: resourcesRef,
   }
-  if (base !== undefined) namedInputs.base = await storeBase(options.cas, base.computation, partition)
+  if (base !== undefined) namedInputs.base = await storeBase(options.cas, base.computation, casPartition)
   else if (options.branchInitialState !== undefined && (Object.keys(options.branchInitialState.topics).length > 0 || Object.keys(options.branchInitialState.executionState).length > 0)) {
-    if (partition !== 'private') throw new Error('REPLAY_PUBLIC_PRIVATE_ORIGIN')
-    namedInputs.origin = await blob(options.cas, encodeRecord({ format: 'chronolog-replay-origin/v2', ...options.branchInitialState }), partition)
+    if (casPartition !== 'private') throw new Error('REPLAY_PUBLIC_PRIVATE_ORIGIN')
+    namedInputs.origin = await blob(options.cas, encodeRecord({ format: 'chronolog-replay-origin/v2', ...options.branchInitialState }), casPartition)
   }
   const drv = await putDerivationNode(options.cas, {
     format: 'chronolog-drv/v2', profile: 'chronolog-replay-v1', fn: REPLAY_ENGINE_REF,
     inputs: Object.entries(namedInputs).map(([name, ref]) => ({ name, ref })), params: {},
     limits: { maxMemoryBytes: genesis.limits.maxMemoryBytes, maxFuel: genesis.limits.maxFuel }, verifiable: true,
-  }, partition)
+  }, casPartition)
   return {
     derivation: { drvRef: drv.ref, outputRef, runtime: REPLAY_RUNTIME }, historyRef,
     cache: result.cache, snapshot: result.cache, partitions: result.partitions,
@@ -583,57 +583,57 @@ async function compileReplayCheckpoint(options: ReplayCheckpointOptions): Promis
 }
 
 /** The registered deterministic runner; ancestor computations are recursively checked by default. */
-export function runReplayDerivation(drv: ChronologDerivationNode, cas: ContentAddressedStore, partition: CasPartition, options: ReplayDerivationOptions = {}): Promise<string> {
+export function runReplayDerivation(drv: ChronologDerivationNode, cas: ContentAddressedStore, casPartition: CasPartition, options: ReplayDerivationOptions = {}): Promise<string> {
   const { observationContext, ...sandboxOptions } = options
-  return evaluateReplayStep(drv, cas, partition, sandboxOptions, new Set(), observationContext).then(result => result.hash)
+  return evaluateReplayStep(drv, cas, casPartition, sandboxOptions, new Set(), observationContext).then(result => result.hash)
 }
 
 async function evaluateReplayStep(
-  drv: ChronologDerivationNode, cas: ContentAddressedStore, partition: CasPartition, sandboxOptions: QuickJsSandboxOptions,
+  drv: ChronologDerivationNode, cas: ContentAddressedStore, casPartition: CasPartition, sandboxOptions: QuickJsSandboxOptions,
   active: Set<string>, observationContext?: VerifiedObservationContext,
 ): Promise<VerifiedReplayOutput> {
   const named = validateReplayInputs(drv)
   if (named.state !== undefined) throw new Error('REPLAY_STRICT_STATE_BASE_FORBIDDEN')
-  if (!equalBytes(await read(cas, drv.fn, partition), ENGINE_BYTES)) throw new Error('REPLAY_ENGINE_MISMATCH')
-  const genesisBytes = await read(cas, named.genesis, partition)
+  if (!equalBytes(await read(cas, drv.fn, casPartition), ENGINE_BYTES)) throw new Error('REPLAY_ENGINE_MISMATCH')
+  const genesisBytes = await read(cas, named.genesis, casPartition)
   const genesis = decodeLogGenesis(genesisBytes)
   // A branch origin authenticates a genesis rewrite, but this runner does not independently
   // verify its source computation. Neither a signed origin nor its state hash supplies that proof.
   if (genesis.branch !== undefined || named.origin !== undefined) throw new Error('REPLAY_STRICT_BRANCH_PROVENANCE_UNSUPPORTED')
   if (drv.limits.maxMemoryBytes !== genesis.limits.maxMemoryBytes || drv.limits.maxFuel !== genesis.limits.maxFuel) throw new Error('REPLAY_LIMITS_MISMATCH')
-  const context = await readContext(cas, named.context, partition)
-  if (genesis.privateLog && context.scope === 'state' && partition !== 'private') throw new Error('REPLAY_PRIVATE_PARTITION_REQUIRED')
+  const context = await readContext(cas, named.context, casPartition)
+  if (genesis.privateLog && context.partition === 'log' && casPartition !== 'private') throw new Error('REPLAY_PRIVATE_PARTITION_REQUIRED')
   let base: LoadedReplayBase | undefined
   if (named.base !== undefined) {
-    const computation = await readBase(cas, named.base, partition)
+    const computation = await readBase(cas, named.base, casPartition)
     const key = computationKey(computation)
     if (active.has(key)) throw new Error('REPLAY_BASE_CYCLE')
     if (active.size >= MAX_REPLAY_BASE_DEPTH) throw new Error('REPLAY_BASE_DEPTH_LIMIT')
     active.add(key)
     try {
-      const prior = decodeDerivationNode(await read(cas, computation.drvRef, partition))
-      const actual = await evaluateReplayStep(prior, cas, partition, sandboxOptions, active)
+      const prior = decodeDerivationNode(await read(cas, computation.drvRef, casPartition))
+      const actual = await evaluateReplayStep(prior, cas, casPartition, sandboxOptions, active)
       if (actual.hash !== parseCasRef(computation.outputRef)) throw new Error('REPLAY_BASE_OUTPUT_MISMATCH')
-      base = await loadReplayBase(cas, computation, genesisBytes, context.scope, partition, actual.frontiers)
+      base = await loadReplayBase(cas, computation, genesisBytes, context.partition, casPartition, actual.frontiers)
     } finally { active.delete(key) }
   }
-  const { inputs, signed } = await loadHistory(cas, named.operations, context.scope, partition)
+  const { inputs, signed } = await loadHistory(cas, named.operations, context.partition, casPartition)
   const priorIds = new Set(base?.headers.map(header => header.opId) ?? [])
   if (inputs.some(input => priorIds.has(bytesToHex(input.opId)))) throw new Error('REPLAY_BASE_DUPLICATE_INPUT')
   const actualHistory = named.base === undefined ? named.operations : await extendReplayHistory(cas, base!.historyRef, inputs.map(input => ({
     signed: signed.get(bytesToHex(input.opId))!, ...input.core.encryptionContext,
-  })), partition)
+  })), casPartition)
   if (actualHistory !== named.history) throw new Error('REPLAY_HISTORY_MISMATCH')
-  const branchInitialState = await declaredOrigin(cas, drv, partition)
+  const branchInitialState = await declaredOrigin(cas, drv, casPartition)
   const result = await replay(genesis, cas, inputs, context, sandboxOptions, branchInitialState, base, observationContext)
-  return { hash: parseCasRef(await storeOutput(cas, result, partition)), frontiers: result.frontiers }
+  return { hash: parseCasRef(await storeOutput(cas, result, casPartition)), frontiers: result.frontiers }
 }
 
 /** What a replay derivation starts from and replays (for step commitments and one-step proofs). */
 export interface ReplayDerivationShape {
   readonly genesisBytes: Uint8Array
-  readonly scope: 'state' | 'control'
-  readonly partition: CasPartition
+  readonly partition: ReplayPartition
+  readonly casPartition: CasPartition
   /** `operations`: the ops this derivation replays (a v3 history root). */
   readonly operationsRef: string
   readonly base?: ComputationResult
@@ -654,14 +654,14 @@ export async function readReplayDerivationShape(cas: ContentAddressedStore, drvR
   const genesisBytes = await read(cas, named.genesis, metadataPartition, options.publicMetadataLimit)
   const genesis = decodeLogGenesis(genesisBytes)
   const context = await readContext(cas, named.context, options.publicMetadataLimit === undefined ? 'private' : 'public', options.publicMetadataLimit)
-  const partition: CasPartition = genesis.privateLog && context.scope === 'state' ? 'private' : 'public'
+  const casPartition: CasPartition = genesis.privateLog && context.partition === 'log' ? 'private' : 'public'
   let preState: KernelMaterializedCache | null = null
-  const base = named.base === undefined ? undefined : await readBase(cas, named.base, partition)
+  const base = named.base === undefined ? undefined : await readBase(cas, named.base, casPartition)
   if (base !== undefined) {
-    preState = (await readReplayOutput(cas, base.outputRef, partition)).cache
+    preState = (await readReplayOutput(cas, base.outputRef, casPartition)).cache
   }
   return {
-    genesisBytes, scope: context.scope, partition, operationsRef: named.operations, preState, ...(base === undefined ? {} : { base }),
+    genesisBytes, partition: context.partition, casPartition, operationsRef: named.operations, preState, ...(base === undefined ? {} : { base }),
     observationRefs: observationEvidenceRefs(context.evidence, bytesToHex(genesisLogId(genesis))),
     observationOnlyContext: context.pinnedFrontier === null && named.origin === undefined && context.evidence.every(e => observationEvidenceRefs([e], bytesToHex(genesisLogId(genesis))).length === 1),
     openContext: context.evidence.length === 0 && context.pinnedFrontier === null && named.origin === undefined,

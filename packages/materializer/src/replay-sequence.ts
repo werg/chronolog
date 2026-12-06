@@ -1,6 +1,6 @@
 import {evaluateAdmission} from '@chronolog/authority'
 import {projectObservation,type ObservationProjection} from './observations.js'
-import {bytesToHex,canonicalJson,authorityPolicyOf,type JsonValue,type LogGenesis} from '@chronolog/protocol'
+import { type ReplayPartition,bytesToHex,canonicalJson,authorityPolicyOf,type JsonValue,type LogGenesis} from '@chronolog/protocol'
 import type {ContentAddressedStore} from '@chronolog/records'
 import {TopicKernel,type VerifiedKernelFrontier} from './kernel.js'
 import {FuelMeter} from './wasm-sandbox.js'
@@ -17,7 +17,7 @@ export interface ReplaySequenceOptions {
   readonly historyRef:string
   readonly genesisRef:string
   readonly source:string
-  readonly scope:'state'|'control'
+  readonly partition:ReplayPartition
   readonly observationContext:VerifiedObservationContext
   readonly sandboxOptions?:QuickJsSandboxOptions
   readonly fuelBudget:number
@@ -60,7 +60,7 @@ export class ReplaySequenceVerifier {
   get authorityCoverage():readonly string[]{if(!this.#done)throw new ReplaySequencePendingError(this.options.historyRef);return [...this.#authorityCoverage]}
   async project(projection:ObservationProjection){
     const kernel=this.kernel
-    if(this.options.scope==='control' && projection.kind!=='authority' && ((projection.kind!=='query'&&projection.kind!=='json-path') || !projection.topic.startsWith('$')))throw new Error('OBSERVATION_SCOPE_MISMATCH')
+    if(this.options.partition==='public' && projection.kind!=='authority' && ((projection.kind!=='query'&&projection.kind!=='json-path') || !projection.topic.startsWith('$')))throw new Error('OBSERVATION_PARTITION_MISMATCH')
     if(projection.kind==='authority') {
       if(authorityPolicyOf(this.#genesis!)===undefined)throw new Error('AUTHORITY_PROFILE_REQUIRED')
       const {kind,...arguments_}=projection.query
@@ -108,7 +108,7 @@ export class ReplaySequenceVerifier {
     if(!this.#kernel){
       this.#authorityCoverage=authorityPolicyOf(genesis)===undefined?[]:this.#entries.map(entry=>bytesToHex(entry.opId)).sort()
       this.#footprint={...o.observationContext.values}
-      this.#key=canonicalJson({source:o.source,genesisRef:o.genesisRef,scope:o.scope,context:o.observationContext.digest,input:jsonDigest(this.#entries.map(entry=>bytesToHex(entry.opId))).hash})
+      this.#key=canonicalJson({source:o.source,genesisRef:o.genesisRef,partition:o.partition,context:o.observationContext.digest,input:jsonDigest(this.#entries.map(entry=>bytesToHex(entry.opId))).hash})
       const initial=this.#newKernel()
       try { await this.#materialize(initial,[]) }
       catch(error) { initial.dispose();throw error }
@@ -172,7 +172,7 @@ export class ReplaySequenceVerifier {
   }
   #newKernel():TopicKernel {
     const o=this.options
-    return TopicKernel.forFixedReplay({...sandboxOptionsOf(o.sandboxOptions??{}),genesis:this.#genesis!,cas:o.cas,observationContext:o.observationContext,blindHostMode:o.scope==='control',verificationMaxFuel:this.#genesis!.limits.maxFuel,nestedQueryMemo:false,
+    return TopicKernel.forFixedReplay({...sandboxOptionsOf(o.sandboxOptions??{}),genesis:this.#genesis!,cas:o.cas,observationContext:o.observationContext,blindHostMode:o.partition==='public',verificationMaxFuel:this.#genesis!.limits.maxFuel,nestedQueryMemo:false,
       onKeyExposureRead:()=>{this.#exposureRead=true},onObservationRead:(key,value)=>{this.#footprint[key]=structuredClone(value)}},this.#entries)
   }
   recoverMissingCache(error:unknown):boolean {

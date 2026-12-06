@@ -3,7 +3,7 @@ import fc from 'fast-check'
 import { bytesToHex, perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { decodeOperationCore, decodeSignedOperation, normalizeJsonValue, operationIdDigest } from '@chronolog/protocol'
-import { normalizeSettlementScope, settlementScopeKey, settlementScopesOverlap, signSettlementStatement, type SettlementScope } from '@chronolog/authority/settlement'
+import { normalizePartition, partitionKey, partitionsOverlap, signSettlementStatement, type Partition } from '@chronolog/authority/settlement'
 import {
   createApplicationSession,
   createLogGenesis,
@@ -101,9 +101,9 @@ async function settleScope(
   session: ApplicationSession,
   signerKey: Parameters<typeof signSettlementStatement>[1],
   throughMs: number,
-  scope?: SettlementScope,
+  scope?: Partition,
 ) {
-  const prepared = await session.admission.prepareSettlement({ throughMs, ...(scope === undefined ? {} : { scope }) })
+  const prepared = await session.admission.prepareSettlement({ throughMs, ...(scope === undefined ? {} : { partition: scope }) })
   if (prepared.kind !== 'prepared') throw new Error(`prepareSettlement failed: ${JSON.stringify(prepared)}`)
   const sig = await signSettlementStatement(prepared.statement, signerKey)
   await session.admission.submitEvidence([{
@@ -121,13 +121,13 @@ describe('partition-scoped consensus inside one log', () => {
     const deviceB = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     let session: ApplicationSession | undefined
     try {
-      const ledgerScope: SettlementScope = { kind: 'topics', topics: ['ledger'] }
-      const escrowScope: SettlementScope = { kind: 'topics', topics: ['escrow'] }
+      const ledgerScope: Partition = { kind: 'topics', topics: ['ledger'] }
+      const escrowScope: Partition = { kind: 'topics', topics: ['escrow'] }
       const genesis = await createLogGenesis({
         privateLog: false,
         executionEnvironment: 'on-log',
         creator: { publicKey: deviceA.identity.publicKey, wrapKey: deviceA.wrapKey.publicKey, administrator: true, writer: true, reader: true },
-        consensus: { scope: ledgerScope, members: [deviceA.identity.publicKey], threshold: 1 },
+        consensus: { partition: ledgerScope, members: [deviceA.identity.publicKey], threshold: 1 },
         imports: { 'app/notes': NOTES_REDUCER, 'app/ledger': LEDGER_REDUCER },
         topics: {
           notes: { module: 'app/notes' },
@@ -148,7 +148,7 @@ describe('partition-scoped consensus inside one log', () => {
       })
       const crossOut = await cross.materialized()
       expect(crossOut.outcome).toBe('rejected')
-      expect(crossOut.rejectionCode).toBe('settlement:cross_scope_write')
+      expect(crossOut.rejectionCode).toBe('settlement:cross_partition_write')
 
       // 3. Single-scope write to `ledger` succeeds and CANNOT read open `notes` (strict read isolation!).
       const l1 = await session.submit({ updates: [{ topic: 'ledger', input: 'tx-1' }], authorTimestampMs: 10n })
@@ -163,7 +163,7 @@ describe('partition-scoped consensus inside one log', () => {
       const n2 = await session.submit({ updates: [{ topic: 'notes', input: 'draft-2' }], authorTimestampMs: 7n })
       expect((await n2.materialized()).outcome).toBe('accepted')
 
-      const settledLedger = await session.settledReadView({ scope: ledgerScope })
+      const settledLedger = await session.settledReadView({ partition: ledgerScope })
       expect(settledLedger.kind).toBe('settled')
       if (settledLedger.kind === 'settled') {
         try {
@@ -178,23 +178,23 @@ describe('partition-scoped consensus inside one log', () => {
 
       // 5. Post-genesis activation of a SECOND disjoint committee on `escrow` in the exact same log!
       const overlap = await session.admission.activateConsensus(
-        { scope: { kind: 'topics', topics: ['escrow', 'ledger'] }, members: [deviceB.identity.publicKey], threshold: 1 },
+        { partition: { kind: 'topics', topics: ['escrow', 'ledger'] }, members: [deviceB.identity.publicKey], threshold: 1 },
         { authorTimestampMs: 12n },
       )
-      expect((await overlap.materialized()).rejectionCode).toBe('consensus_scope_overlap')
+      expect((await overlap.materialized()).rejectionCode).toBe('consensus_partition_overlap')
 
       const actEscrow = await session.admission.activateConsensus(
-        { scope: escrowScope, members: [deviceB.identity.publicKey], threshold: 1 },
+        { partition: escrowScope, members: [deviceB.identity.publicKey], threshold: 1 },
         { authorTimestampMs: 14n },
       )
       expect((await actEscrow.materialized()).outcome).toBe('accepted')
-      expect(session.admission.consensusScopes()).toHaveLength(2)
+      expect(session.admission.consensusPartitions()).toHaveLength(2)
 
       const e1 = await session.submit({ updates: [{ topic: 'escrow', input: 'hold-1' }], authorTimestampMs: 18n })
       expect((await e1.materialized()).outcome).toBe('accepted')
       await settleScope(session, deviceB.identity.privateKey, 20, escrowScope)
 
-      const settledEscrow = await session.settledReadView({ scope: escrowScope })
+      const settledEscrow = await session.settledReadView({ partition: escrowScope })
       expect(settledEscrow.kind).toBe('settled')
       if (settledEscrow.kind === 'settled') {
         try {
@@ -223,12 +223,12 @@ describe('partition-scoped consensus inside one log', () => {
         capability: 'administrator',
         destinations: ['bank'],
       })
-      const payScope: SettlementScope = { kind: 'topics', topics: ['effects', 'payment'] }
+      const payScope: Partition = { kind: 'topics', topics: ['effects', 'payment'] }
       const genesis = await createLogGenesis({
         privateLog: false,
         executionEnvironment: 'on-log',
         creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, administrator: true, writer: true, reader: true },
-        consensus: { scope: payScope, members: [device.identity.publicKey], threshold: 1 },
+        consensus: { partition: payScope, members: [device.identity.publicKey], threshold: 1 },
         imports: { 'app/payment': PAYMENT_REDUCER, 'app/notes': NOTES_REDUCER, ...fx.imports },
         topics: { payment: { module: 'app/payment' }, notes: { module: 'app/notes' }, ...fx.topics },
         seals: fx.seals,
@@ -237,7 +237,7 @@ describe('partition-scoped consensus inside one log', () => {
       await (await session.submit({ updates: [{ topic: 'notes', input: 'unsettled-note' }], authorTimestampMs: 5n })).materialized()
       await (await session.command('payment:pay', { amount: 99 }, { authorTimestampMs: 10n })).materialized()
       const ev = session.readEvents({ topics: ['payment'] }).events.at(-1)!
-      const effects = createSessionEffects(session, { scope: payScope })
+      const effects = createSessionEffects(session, { partition: payScope })
       await (await effects.request({ effectId: ev.id, payloadDigest: effectPayloadDigest(ev.payload), destination: 'bank' }, { authorTimestampMs: 15n })).materialized()
       await settleScope(session, device.identity.privateKey, 15, payScope)
 
@@ -261,7 +261,7 @@ describe('partition-scoped consensus inside one log', () => {
         privateLog: true,
         executionEnvironment: 'on-log',
         creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, administrator: true, writer: true, reader: true },
-        consensus: { scope: { kind: 'topics', topics: ['secret'] }, members: [device.identity.publicKey], threshold: 1 },
+        consensus: { partition: { kind: 'topics', topics: ['secret'] }, members: [device.identity.publicKey], threshold: 1 },
         imports: { 'app/notes': NOTES_REDUCER },
         topics: { secret: { module: 'app/notes' } },
       })).rejects.toThrow('CONSENSUS_PRIVATE_TOPIC_SCOPE_FORBIDDEN')
@@ -283,11 +283,11 @@ describe('partition-scoped consensus inside one log', () => {
         members: [device.identity.publicKey],
         topics: { ledger: { module: 'app/notes' } },
       })
-      const groupScope: SettlementScope = { kind: 'group', group: ledgerGroup }
+      const groupScope: Partition = { kind: 'group', group: ledgerGroup }
 
       // Post-genesis activation of consensus strictly for `ledgerGroup`!
       const act = await session.admission.activateConsensus({
-        scope: groupScope,
+        partition: groupScope,
         members: [device.identity.publicKey],
         threshold: 1,
       })
@@ -300,7 +300,7 @@ describe('partition-scoped consensus inside one log', () => {
 
       await settleScope(session, device.identity.privateKey, Number(base + 10n), groupScope)
 
-      const settled = await session.settledReadView({ scope: groupScope })
+      const settled = await session.settledReadView({ partition: groupScope })
       expect(settled.kind).toBe('settled')
       if (settled.kind === 'settled') {
         try {
@@ -337,7 +337,7 @@ describe('generalized fast-path interpreters (order-key and append-only)', () =>
         privateLog: false,
         executionEnvironment: 'on-log',
         creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, administrator: true, writer: true, reader: true },
-        consensus: { scope: 'log', members: [device.identity.publicKey], threshold: 1 },
+        consensus: { partition: 'log', members: [device.identity.publicKey], threshold: 1 },
         interpretation: { module: 'app/interp', export: 'priorityOrder', mode: 'order-key', primary: 'authorTimestampMs' },
         imports: { 'app/interp': PRIORITY_ORDER_KEY_INTERPRETER, 'app/notes': NOTES_REDUCER, 'app/payment': PAYMENT_REDUCER, ...fx.imports },
         topics: { notes: { module: 'app/notes' }, payment: { module: 'app/payment' }, ...fx.topics },
@@ -400,7 +400,7 @@ describe('generalized fast-path interpreters (order-key and append-only)', () =>
         privateLog: false,
         executionEnvironment: 'on-log',
         creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, administrator: true, writer: true, reader: true },
-        consensus: { scope: 'log', members: [device.identity.publicKey], threshold: 1 },
+        consensus: { partition: 'log', members: [device.identity.publicKey], threshold: 1 },
         interpretation: { module: 'app/lamport', export: 'lamportOrder', mode: 'order-key' },
         imports: { 'app/lamport': LAMPORT_ORDER_KEY_INTERPRETER, 'app/notes': NOTES_REDUCER },
         topics: { notes: { module: 'app/notes' } },
@@ -442,7 +442,7 @@ describe('generalized fast-path interpreters (order-key and append-only)', () =>
         privateLog: false,
         executionEnvironment: 'on-log',
         creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, administrator: true, writer: true, reader: true },
-        consensus: { scope: 'log', members: [device.identity.publicKey], threshold: 1 },
+        consensus: { partition: 'log', members: [device.identity.publicKey], threshold: 1 },
         interpretation: { module: 'chronolog/interpretation', export: 'settlementOrder', mode: 'append-only' },
         imports: { 'app/notes': NOTES_REDUCER, 'app/payment': PAYMENT_REDUCER, ...fx.imports },
         topics: { notes: { module: 'app/notes' }, payment: { module: 'app/payment' }, ...fx.topics },
@@ -523,7 +523,7 @@ describe('generalized fast-path interpreters (order-key and append-only)', () =>
             executionEnvironment: 'on-log',
             creator: { publicKey: devA.identity.publicKey, wrapKey: devA.wrapKey.publicKey, administrator: true, writer: true, reader: true },
             members: [{ publicKey: devB.identity.publicKey, wrapKey: devB.wrapKey.publicKey, writer: true, reader: true }],
-            consensus: { scope: 'log', members: [devA.identity.publicKey], threshold: 1 },
+            consensus: { partition: 'log', members: [devA.identity.publicKey], threshold: 1 },
             interpretation: { module: 'app/feebatch', export: 'feeBatchOrder', mode: 'append-only' },
             imports: { 'app/feebatch': FEE_BATCH_APPEND_INTERPRETER, 'app/notes': NOTES_REDUCER },
             topics: { notes: { module: 'app/notes' } },
@@ -591,7 +591,7 @@ describe('generalized fast-path interpreters (order-key and append-only)', () =>
         executionEnvironment: 'on-log',
         creator: { publicKey: devA.identity.publicKey, wrapKey: devA.wrapKey.publicKey, administrator: true, writer: true, reader: true },
         members: [{ publicKey: devB.identity.publicKey, wrapKey: devB.wrapKey.publicKey, writer: true, reader: true }],
-        consensus: { scope: 'log', members: [devA.identity.publicKey], threshold: 1 },
+        consensus: { partition: 'log', members: [devA.identity.publicKey], threshold: 1 },
         interpretation: { module: 'chronolog/interpretation', export: 'settlementOrder', mode: 'append-only' },
         imports: { 'app/notes': NOTES_REDUCER },
         topics: { notes: { module: 'app/notes' } },
@@ -714,7 +714,7 @@ export const fragileBatch = {
         executionEnvironment: 'on-log',
         creator: { publicKey: devA2.identity.publicKey, wrapKey: devA2.wrapKey.publicKey, administrator: true, writer: true, reader: true },
         members: [{ publicKey: devB2.identity.publicKey, wrapKey: devB2.wrapKey.publicKey, writer: true, reader: true }],
-        consensus: { scope: 'log', members: [devA2.identity.publicKey], threshold: 1 },
+        consensus: { partition: 'log', members: [devA2.identity.publicKey], threshold: 1 },
         interpretation: { module: 'app/fragilebatch', export: 'fragileBatch', mode: 'append-only' },
         imports: { 'app/fragilebatch': POISON_APPEND_BATCH, 'app/notes': NOTES_REDUCER },
         topics: { notes: { module: 'app/notes' } },
@@ -773,7 +773,7 @@ export const fragileBatch = {
             consensus: {
               format: 'chronolog-consensus-contract/v1',
               epoch: 0,
-              scope: { kind: 'topics', topics: ['notes'] },
+              partition: { kind: 'topics', topics: ['notes'] },
               verifier: { module: fakeVerifier, export: 'default' },
               config: { members: [device.identity.publicKey], threshold: 1 },
             },
@@ -781,17 +781,17 @@ export const fragileBatch = {
         }],
       })).materialized()
       expect(rawBad.outcome).toBe('rejected')
-      expect(rawBad.rejectionCode).toBe('consensus_private_topic_scope_forbidden')
-      expect(session.admission.consensusScopes()).toEqual([])
+      expect(rawBad.rejectionCode).toBe('consensus_private_topic_partition_forbidden')
+      expect(session.admission.consensusPartitions()).toEqual([])
 
       // Activating valid 'log' consensus afterward MUST still succeed!
       const ok = await (await session.admission.activateConsensus({
-        scope: 'log',
+        partition: 'log',
         members: [device.identity.publicKey],
         threshold: 1,
       })).materialized()
       expect(ok.outcome).toBe('accepted')
-      expect(session.admission.consensus('log')?.contract.scope).toBe('log')
+      expect(session.admission.consensus('log')?.contract.partition).toBe('log')
     } finally {
       await session?.close()
       await device.close()
@@ -809,16 +809,16 @@ export const fragileBatch = {
     let blind: ApplicationSession | undefined
     try {
       // 1. Multi-scope append-only live view coherence (using fee-descending orderBatch so settled order DIFFERS from chronological tail!)
-      const scopeLedger: SettlementScope = { kind: 'topics', topics: ['ledger'] }
-      const scopeEscrow: SettlementScope = { kind: 'topics', topics: ['escrow'] }
+      const scopeLedger: Partition = { kind: 'topics', topics: ['ledger'] }
+      const scopeEscrow: Partition = { kind: 'topics', topics: ['escrow'] }
       const g = await createLogGenesis({
         privateLog: false,
         executionEnvironment: 'on-log',
         creator: { publicKey: devA.identity.publicKey, wrapKey: devA.wrapKey.publicKey, administrator: true, writer: true, reader: true },
         members: [{ publicKey: devB.identity.publicKey, wrapKey: devB.wrapKey.publicKey, writer: true, reader: true }],
         consensus: [
-          { scope: scopeLedger, members: [devA.identity.publicKey], threshold: 1 },
-          { scope: scopeEscrow, members: [devB.identity.publicKey], threshold: 1 },
+          { partition: scopeLedger, members: [devA.identity.publicKey], threshold: 1 },
+          { partition: scopeEscrow, members: [devB.identity.publicKey], threshold: 1 },
         ],
         interpretation: { module: 'app/feebatch', export: 'feeBatchOrder', mode: 'append-only' },
         imports: { 'app/feebatch': FEE_BATCH_APPEND_INTERPRETER, 'app/notes': NOTES_REDUCER },
@@ -848,7 +848,7 @@ export const fragileBatch = {
       expect((await a.query('escrow', null)).value).toEqual([{ id: 'E-high', fee: 99 }, { id: 'E-low', fee: 1 }])
       expect((await b.query('ledger', null)).value).toEqual([{ id: 'L-high', fee: 99 }, { id: 'L-low', fee: 1 }])
       expect((await b.query('escrow', null)).value).toEqual([{ id: 'E-high', fee: 99 }, { id: 'E-low', fee: 1 }])
-      const se = await a.settledReadView({ scope: scopeEscrow })
+      const se = await a.settledReadView({ partition: scopeEscrow })
       expect(se.kind).toBe('settled')
       if (se.kind === 'settled') {
         try { expect(await se.capture.view.query('escrow', null)).toEqual([{ id: 'E-high', fee: 99 }, { id: 'E-low', fee: 1 }]) }
@@ -885,32 +885,32 @@ export const fragileBatch = {
     }
   })
 
-  it('fast-check: on-log $admission scope normalization & overlap matches @chronolog/authority/settlement identically', async () => {
-    const scopeArb: fc.Arbitrary<SettlementScope> = fc.oneof(
+  it('fast-check: on-log $admission partition normalization & overlap matches @chronolog/authority/settlement identically', async () => {
+    const partitionArb: fc.Arbitrary<Partition> = fc.oneof(
       fc.constant('public' as const),
       fc.constant('log' as const),
       fc.uniqueArray(fc.constantFrom('alpha', 'beta', 'gamma', 'delta'), { minLength: 1, maxLength: 3 })
         .map(topics => ({ kind: 'topics' as const, topics })),
     )
-    await fc.assert(fc.asyncProperty(scopeArb, scopeArb, async (s1, s2) => {
+    await fc.assert(fc.asyncProperty(partitionArb, partitionArb, async (s1, s2) => {
       const dev = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
       try {
         const g = await createLogGenesis({
           privateLog: false,
           executionEnvironment: 'on-log',
           creator: { publicKey: dev.identity.publicKey, wrapKey: dev.wrapKey.publicKey, administrator: true, writer: true, reader: true },
-          consensus: { scope: s1, members: [dev.identity.publicKey], threshold: 1 },
+          consensus: { partition: s1, members: [dev.identity.publicKey], threshold: 1 },
           imports: { 'app/notes': NOTES_REDUCER },
           topics: { alpha: { module: 'app/notes' }, beta: { module: 'app/notes' }, gamma: { module: 'app/notes' }, delta: { module: 'app/notes' } },
         })
         const s = await createApplicationSession({ device: dev, genesis: g.genesisBytes, casNodes: g.casNodes })
         try {
-          const n1 = normalizeSettlementScope(s1)
-          const n2 = normalizeSettlementScope(s2)
-          const sameKey = settlementScopeKey(n1) === settlementScopeKey(n2)
-          const overlaps = settlementScopesOverlap(n1, n2)
+          const n1 = normalizePartition(s1)
+          const n2 = normalizePartition(s2)
+          const sameKey = partitionKey(n1) === partitionKey(n2)
+          const overlaps = partitionsOverlap(n1, n2)
           const res = await (await s.admission.activateConsensus({
-            scope: s2,
+            partition: s2,
             members: [dev.identity.publicKey],
             threshold: 1,
           })).materialized()
@@ -919,16 +919,16 @@ export const fragileBatch = {
             expect(res.rejectionCode).toBe('consensus_already_active')
           } else if (overlaps) {
             expect(res.outcome).toBe('rejected')
-            expect(res.rejectionCode).toBe('consensus_scope_overlap')
+            expect(res.rejectionCode).toBe('consensus_partition_overlap')
           } else {
             expect(res.outcome).toBe('accepted')
             // Query with reversed topic order to verify canonical normalization in $admission.query!
             const lookup = typeof s2 === 'object' && s2.kind === 'topics'
               ? { kind: 'topics' as const, topics: [...s2.topics].reverse() }
               : s2
-            const queried = (await s.query('$admission', { kind: 'consensus', scope: lookup })).value as { scope: SettlementScope } | null
+            const queried = (await s.query('$admission', { kind: 'consensus', partition: lookup })).value as { partition: Partition } | null
             expect(queried).not.toBeNull()
-            expect(settlementScopeKey(normalizeSettlementScope(queried!.scope))).toBe(settlementScopeKey(n2))
+            expect(partitionKey(normalizePartition(queried!.partition))).toBe(partitionKey(n2))
           }
         } finally {
           await s.close()

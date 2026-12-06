@@ -26,7 +26,7 @@ export async function effectOwner(options: { readonly consensus?: boolean; reado
     capability: 'administrator', destinations: ['ledger', 'other'] })
   const created = await createLogGenesis({ creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey,
     reader: true, writer: true, administrator: true }, privateLog: options.privateLog ?? false,
-    ...(options.consensus === false ? {} : { consensus: { scope: 'log' as const, members: [device.identity.publicKey], threshold: 1 } }),
+    ...(options.consensus === false ? {} : { consensus: { partition: 'log' as const, members: [device.identity.publicKey], threshold: 1 } }),
     ...(options.interpretation === undefined ? {} : { interpretation: options.interpretation }),
     ...(options.onLog === false ? {} : { executionEnvironment: 'on-log' as const }), fuel: options.fuel ?? 'trusted', imports: { 'app/payment': PAYMENT_SOURCE, ...program.imports, ...options.imports },
     topics: { payment: { module: 'app/payment' }, ...program.topics }, seals: program.seals })

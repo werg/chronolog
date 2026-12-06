@@ -87,7 +87,7 @@ async function fixture(privateLog: boolean, availability: 'available' | 'unavail
   const [a, b] = createFramedPeerConnectionPair()
   const links = await Promise.all([receiver.connectPeer({ connection: a }), source.connectPeer({ connection: b })])
   closes.push(async () => { release.resolve(); releaseFacts.resolve(); releaseMerge.resolve(); await Promise.all(links.map(link => link.close())) })
-  const messages = () => sends.mock.calls.map(([value]) => value as { kind: string; scope?: string; requestId?: string; round?: string })
+  const messages = () => sends.mock.calls.map(([value]) => value as { kind: string; partition?: string; requestId?: string; round?: string })
   return { receiver, source, operation, payload, hash, links, requested, release, messages, factRead, releaseFacts, casMerge, releaseMerge }
 }
 
@@ -101,13 +101,13 @@ describe('initial reconciliation with missing CAS', () => {
     void syncing.catch(() => undefined)
     await f.requested.promise
     const scope = privateLog ? 'private' : 'public'
-    expect(f.messages().filter(message => message.kind === 'recon-end' && message.scope === scope)).toEqual([])
+    expect(f.messages().filter(message => message.kind === 'recon-end' && message.partition === scope)).toEqual([])
     expect(completed).toBe(false)
     f.release.resolve()
     await vi.waitFor(() => expect(completed).toBe(true), { timeout: 3000 })
     await syncing
     const messages = f.messages()
-    expect(messages.findIndex(message => message.kind === 'recon-end' && message.scope === scope))
+    expect(messages.findIndex(message => message.kind === 'recon-end' && message.partition === scope))
       .toBeGreaterThan(messages.findIndex(message => message.kind === 'cas'))
     if (availability === 'available') {
       expect(f.receiver.topic('value')).toBe(bytesToHex(f.payload))
@@ -130,7 +130,7 @@ describe('initial reconciliation with missing CAS', () => {
     await rejected
     f.release.resolve()
     await Promise.all(f.links.map(link => link.completion))
-    expect(f.messages().filter(message => message.kind === 'recon-end' && message.scope === 'public')).toEqual([])
+    expect(f.messages().filter(message => message.kind === 'recon-end' && message.partition === 'public')).toEqual([])
   })
 
   it.each([false, true])('waits for a sole-surplus fact read and its CAS reply (private=%s)', async privateLog => {
@@ -143,12 +143,12 @@ describe('initial reconciliation with missing CAS', () => {
     // Let the in-memory transport drain everything except the deliberately held local read.
     await new Promise(resolve => setImmediate(resolve))
     expect(completed).toBe(false)
-    expect(f.messages().filter(message => message.kind === 'recon-end' && message.scope === scope)).toEqual([])
+    expect(f.messages().filter(message => message.kind === 'recon-end' && message.partition === scope)).toEqual([])
     expect(f.receiver.topic('value')).toBeNull()
     f.releaseFacts.resolve()
     await f.requested.promise
     expect(completed).toBe(false)
-    expect(f.messages().filter(message => message.kind === 'recon-end' && message.scope === scope)).toEqual([])
+    expect(f.messages().filter(message => message.kind === 'recon-end' && message.partition === scope)).toEqual([])
     f.release.resolve()
     await vi.waitFor(() => expect(completed).toBe(true), { timeout: 3000 })
     await syncing
@@ -166,7 +166,7 @@ describe('initial reconciliation with missing CAS', () => {
     f.release.resolve()
     await f.casMerge.promise
     const scope = privateLog ? 'private' : 'public'
-    const end = f.messages().find(message => message.kind === 'recon-end' && message.scope === scope)
+    const end = f.messages().find(message => message.kind === 'recon-end' && message.partition === scope)
     expect(end).toBeDefined()
     expect(f.messages().filter(message => message.kind === 'ack' && message.requestId === end?.round)).toEqual([])
     expect(completed).toBe(false)

@@ -1,4 +1,4 @@
-import { normalizeSettlementScope, settlementScopeKey, type SettlementScope } from '@chronolog/authority/settlement'
+import { normalizePartition, partitionKey, type Partition } from '@chronolog/authority/settlement'
 import type { SettledReadViewResult } from './settled-view.js'
 import { interpretationMode, isPrefixStableInterpreter } from '../../materializer/src/interpretation-program.js'
 import type { CreateExecutionWitnessResult, ExecutionWitnessBudget, ExecutionWitnessQuery } from '../../materializer/src/execution-witness.js'
@@ -27,7 +27,7 @@ import {
   hydrateCasRead,
 } from '@chronolog/records'
 import {
-  applicationRequestScope,
+  requestPartition,
   canonicalJson,
   CHRONOLOG_VERSION,
   compareSemver,
@@ -152,7 +152,6 @@ import { resolveTopicName } from './topic-names.js'
 import type { PolicyMember } from './group-policy.js'
 import type {
   EnvelopeHead,
-  FactScope,
   FactsDelta,
   GroupMemberKeys,
   GroupSealedBox,
@@ -171,7 +170,6 @@ export type {
   AdmissionRoster,
   AdmissionScheduleEntry,
   CheckpointBootstrapSnapshot,
-  FactScope,
   FactsDelta,
   GroupMemberKeys,
   GroupSealedBox,
@@ -432,8 +430,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     }
     const initialAdmRec = initialAdmission !== null && typeof initialAdmission === 'object' && !Array.isArray(initialAdmission)
       ? initialAdmission as Readonly<Record<string, JsonValue>> : null
-    const initialScopesRec = initialAdmRec?.consensusScopes !== null && typeof initialAdmRec?.consensusScopes === 'object' && !Array.isArray(initialAdmRec?.consensusScopes)
-      ? initialAdmRec.consensusScopes as Readonly<Record<string, JsonValue>> : null
+    const initialScopesRec = initialAdmRec?.consensusPartitions !== null && typeof initialAdmRec?.consensusPartitions === 'object' && !Array.isArray(initialAdmRec?.consensusPartitions)
+      ? initialAdmRec.consensusPartitions as Readonly<Record<string, JsonValue>> : null
     const requireExactEnvelopeAuthentication = privateLog &&
       initialScopesRec !== null && Object.values(initialScopesRec).some(needsPrivateExactAuth)
     this.#facts = new FactStore({
@@ -513,13 +511,13 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       try {
         const checkpoint = await createReplayCheckpoint({
           genesis: this.genesisBytes, cas: publication.cas, inputs: request.inputs,
-          signedOperation: opId => this.#facts.signedOperation(opId), scope: request.scope,
+          signedOperation: opId => this.#facts.signedOperation(opId), partition: request.partition,
           evidence: request.evidence ?? this.#facts.evidenceList(),
           pinnedFrontier: request.pinnedFrontier === undefined ? this.#admission.pinnedFrontier : request.pinnedFrontier,
           ...(request.base === undefined ? {} : { base: request.base }),
           ...(request.throughMs === undefined ? {} : { throughMs: request.throughMs }),
           ...(request.materialized === undefined ? {} : { materialized: request.materialized }),
-          ...(request.scope === 'control' ? {} : { branchInitialState: this.#kernels.branchInitialState }),
+          ...(request.partition === 'public' ? {} : { branchInitialState: this.#kernels.branchInitialState }),
           sandboxOptions: await this.#kernels.replaySandboxOptions(),
         })
         await publication.finish({ owners: inputOwnership(this.logId, [checkpoint.historyRef, checkpoint.derivation.drvRef, checkpoint.derivation.outputRef]) })
@@ -2226,7 +2224,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       })
       const decision = this.#admission.decision
       if (this.genesis.privateLog && !this.#facts.requireExactEnvelopeAuthentication &&
-          this.#admission.consensusScopes().some(s => s.contract.scope === 'log' || (typeof s.contract.scope === 'object' && s.contract.scope.kind === 'group'))) {
+          this.#admission.consensusPartitions().some(s => s.contract.partition === 'log' || (typeof s.contract.partition === 'object' && s.contract.partition.kind === 'group'))) {
         this.#facts.enableExactEnvelopeAuthentication()
         await this.#store.put(`${this.#prefix}/consensus-exact-auth`, new Uint8Array([1]))
       }
@@ -2736,16 +2734,16 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   /** A verified common admission frontier and its exact final computation, retained together (optionally for one partition scope). */
-  async settledReadView(options: { readonly scope?: SettlementScope } = {}): Promise<SettledReadViewResult> {
+  async settledReadView(options: { readonly partition?: Partition } = {}): Promise<SettledReadViewResult> {
     this.#assertObservationHistory()
     await this.#flushPendingMaterialization()
-    const targetScope = options.scope === undefined ? undefined : normalizeSettlementScope(options.scope)
+    const targetScope = options.partition === undefined ? undefined : normalizePartition(options.partition)
     const targetKey = targetScope === undefined
       ? (() => {
         const active = this.#admission.consensus()
-        return active === null ? null : settlementScopeKey(active.contract.scope)
+        return active === null ? null : partitionKey(active.contract.partition)
       })()
-      : settlementScopeKey(targetScope)
+      : partitionKey(targetScope)
     const kernel = (targetKey !== null ? this.#kernels.finalForScope(targetKey) : null) ?? this.#kernels.final
     if (kernel === null) return { kind: this.#admission.hasActivePolicy() ? 'pending' : 'unsupported', reason: 'SETTLEMENT_FRONTIER_UNAVAILABLE' }
     const releaseKernel = this.#kernels.retain(kernel)
@@ -2760,7 +2758,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
           if (decision?.settlements === undefined || decision.settlements.size <= 1) {
             for (const id of decision?.includedOpIds ?? []) includedOpIds.add(id)
           } else {
-            const envIndex = settlement.scope === 'log' || (typeof settlement.scope === 'object' && settlement.scope.kind === 'group')
+            const envIndex = settlement.partition === 'log' || (typeof settlement.partition === 'object' && settlement.partition.kind === 'group')
               ? this.#facts.settlementEnvelopes() : null
             for (const input of this.#facts.allKernelInputs(this.#blindHostMode).values()) {
               const base = admissionOpRef(input)
@@ -2779,7 +2777,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       const settlement = held.value.settlement
       if (settlement === undefined || !held.view.revision.complete) { release(); return { kind: 'pending', reason: 'SETTLEMENT_FRONTIER_UNAVAILABLE' } }
       if (!held.value.inputsAvailable) { release(); return { kind: 'pending', reason: 'SETTLEMENT_INPUTS_UNAVAILABLE' } }
-      const privateScopeOk = !kernel.genesis.privateLog || settlement.scope === 'log' || (typeof settlement.scope === 'object' && settlement.scope.kind === 'group')
+      const privateScopeOk = !kernel.genesis.privateLog || settlement.partition === 'log' || (typeof settlement.partition === 'object' && settlement.partition.kind === 'group')
       const stability = isPrefixStableInterpreter(kernel.genesis) && kernel.genesis.executionEnvironment === 'on-log' && privateScopeOk ? 'prefix' : 'membership'
       const view = createReadView(this.applicationId, held.view, kernel.cas,
         toMaterializedRevision({ ...held.view.revision, view: 'final' }, held.value.basis), release, { consensus: true })
@@ -3031,7 +3029,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
         const requests = this.#facts.ownRequests(idOrOperationId)
         const view = allExecutionView(kernel.executionState)
         const scopes = new Set(requests.keys())
-        for (const partition of view.partitions) scopes.add(partition.id === 'public' ? 'public' : applicationRequestScope('encrypted', partition.id))
+        for (const partition of view.partitions) scopes.add(partition.id === 'public' ? 'public' : requestPartition('encrypted', partition.id))
         for (const scope of scopes) {
           const handle = executionHandle(this.logId, scope, this.identity.publicKey, idOrOperationId)
           const settled = executionHandleEntry(this.cas, view, handle)?.opId
@@ -3187,17 +3185,17 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     }
   }
 
-  /** Reconciliation id set for a sync-v3 scope (live view; do not mutate). */
-  factIds(scope: FactScope): FactIdSet {
-    return this.#facts.ids(scope)
+  /** Reconciliation id set for a sync-v3 partition (live view; do not mutate). */
+  factIds(partition: CasPartition): FactIdSet {
+    return this.#facts.ids(partition)
   }
 
   /**
-   * Fact ids of `scope` an adopted snapshot that has not settled yet covers and this replica does
-   * not hold (private scope: envelope digests; public scope: none). Sync links count them as held.
+   * Fact ids of `partition` an adopted snapshot that has not settled yet covers and this replica does
+   * not hold (private partition: envelope digests; public partition: none). Sync links count them as held.
    */
-  snapshotCoveredFactIds(scope: FactScope): readonly string[] {
-    if (scope !== 'private') return []
+  snapshotCoveredFactIds(partition: CasPartition): readonly string[] {
+    if (partition !== 'private') return []
     const held = this.#facts.ids('private')
     return this.#snapshots.coveredEnvelopeDigests.filter(id => !held.has(id))
   }
@@ -3210,12 +3208,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   get adoptedCoverageRef(): string | null { return this.#snapshots.adoptedCoverageRef }
 
   /**
-   * Fact ids of `scope` a settled adopted frontier covers and this replica does not hold. Sync
+   * Fact ids of `partition` a settled adopted frontier covers and this replica does not hold. Sync
    * links count them as held and never ask for them: the state already includes them. Public
-   * scope only (op ids): the main kernel's frontier, or on a private log the control kernel's.
+   * partition only (op ids): the main kernel's frontier, or on a private log the control kernel's.
    */
-  coveredFactIds(scope: FactScope): ReadonlySet<string> {
-    if (scope !== 'public') return EMPTY_IDS
+  coveredFactIds(partition: CasPartition): ReadonlySet<string> {
+    if (partition !== 'public') return EMPTY_IDS
     if (!this.genesis.privateLog || this.#blindHostMode) return this.#snapshots.coveredOps()
     const control = this.#kernels.control
     if (control === null || !control.hasAdoptedFrontier || this.#controlSnapshots.provisional) return EMPTY_IDS
@@ -3227,28 +3225,28 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   #controlCoveredMemo: { readonly kernel: TopicKernel; readonly restores: number; readonly ids: ReadonlySet<string> } | null = null
-  #syncView: { readonly scope: FactScope; readonly base: FactIdSet; readonly size: number; readonly covered: ReadonlySet<string>; readonly view: FactIdSet } | null = null
+  #syncView: { readonly partition: CasPartition; readonly base: FactIdSet; readonly size: number; readonly covered: ReadonlySet<string>; readonly view: FactIdSet } | null = null
 
   /**
    * The ids a peer reconciliation compares: held facts plus the ones a settled adopted frontier
    * covers (`coveredFactIds`), so peers never send this replica history its state already has.
    */
-  syncFactIds(scope: FactScope): FactIdSet {
-    const base = this.#facts.ids(scope)
-    const covered = this.coveredFactIds(scope)
+  syncFactIds(partition: CasPartition): FactIdSet {
+    const base = this.#facts.ids(partition)
+    const covered = this.coveredFactIds(partition)
     if (covered.size === 0) return base
     const memo = this.#syncView
-    if (memo !== null && memo.scope === scope && memo.base === base && memo.size === base.size && memo.covered === covered) return memo.view
+    if (memo !== null && memo.partition === partition && memo.base === base && memo.size === base.size && memo.covered === covered) return memo.view
     const view = new FactIdSet()
     for (const id of base.ids('')) view.add(id)
     for (const id of covered) view.add(id)
-    this.#syncView = { scope, base, size: base.size, covered, view }
+    this.#syncView = { partition, base, size: base.size, covered, view }
     return view
   }
 
-  /** Raw facts for the given ids of one scope (unknown ids are skipped). */
-  exportFactsById(scope: FactScope, ids: readonly string[]): Promise<SessionFacts> {
-    return this.#facts.exportById(scope, ids)
+  /** Raw facts for the given ids of one partition (unknown ids are skipped). */
+  exportFactsById(partition: CasPartition, ids: readonly string[]): Promise<SessionFacts> {
+    return this.#facts.exportById(partition, ids)
   }
 
   /** CAS nodes by hash for an on-demand peer pull; walks explicit CasNode.links when subgraph=true. */

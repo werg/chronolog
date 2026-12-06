@@ -76,7 +76,7 @@ function makeFakeCtx(author, logId, config, commandId) {
     reject: __reject,
     effectId(slot, generation = 0) {
       if (typeof slot !== 'string' || slot.length === 0 || slot.length > 128 || !Number.isSafeInteger(generation) || generation < 0) __reject('effect:identity_invalid');
-      return applicationEffectId({ logId: logId || '0'.repeat(64), topic: 'application', scope: 'public', author, commandId }, slot, generation);
+      return applicationEffectId({ logId: logId || '0'.repeat(64), topic: 'application', partition: 'public', author, commandId }, slot, generation);
     },
     topic() { return null; },
     query() { return null; },

@@ -9,7 +9,7 @@ Within one log, consensus can be scoped to `'public'`, `'log'`, an encrypted key
 (`{ kind: 'group', group }`), or a public topic subset (`{ kind: 'topics', topics }`), so an
 application can keep collaborative topics open and eventually consistent while settling financial
 or governance partitions under one or more disjoint committees without splitting into multiple logs.
-See [consensus scopes and independent owners](SCOPED_CONSENSUS.md).
+See [partition consensus and independent owners](PARTITION_CONSENSUS.md).
 
 ## Shared hosting
 

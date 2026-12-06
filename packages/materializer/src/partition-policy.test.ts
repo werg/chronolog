@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { settlementScopeKey, type ConsensusContract } from '@chronolog/authority/settlement'
+import { partitionKey, type ConsensusContract } from '@chronolog/authority/settlement'
 import type { JsonValue } from '@chronolog/protocol'
 import { PartitionPolicy } from './partition-policy.js'
 
 function makeTopicContract(topics: readonly string[]): ConsensusContract {
   return {
     version: 1,
-    scope: { kind: 'topics', topics },
+    partition: { kind: 'topics', topics },
     engineId: 'test-raft',
     config: {},
     verifier: { module: 'chronolog/test', export: 'verify' },
@@ -101,8 +101,8 @@ describe('PartitionPolicy', () => {
   it('enforces public-log settled topic-scope write and query isolation and updates across $admission transitions', () => {
     const scopeA = makeTopicContract(['ledger', 'escrow'])
     const scopeB = makeTopicContract(['votes'])
-    const keyA = settlementScopeKey(scopeA.scope)
-    const keyB = settlementScopeKey(scopeB.scope)
+    const keyA = partitionKey(scopeA.partition)
+    const keyB = partitionKey(scopeB.partition)
 
     const policy = new PartitionPolicy({
       privateLog: false,
@@ -149,7 +149,7 @@ describe('PartitionPolicy', () => {
       updates: [{ topic: 'ledger' }, { topic: 'chat' }],
     })
     expect(mixedOpen.ok).toBe(false)
-    if (!mixedOpen.ok) expect(mixedOpen.code).toBe('settlement:cross_scope_write')
+    if (!mixedOpen.ok) expect(mixedOpen.code).toBe('settlement:cross_partition_write')
 
     // Open topic write keeps full visibility
     const openOk = policy.checkWrite({
@@ -171,7 +171,7 @@ describe('PartitionPolicy', () => {
       updates: [{ topic: 'ledger' }, { topic: 'votes' }],
     })
     expect(crossScope.ok).toBe(false)
-    if (!crossScope.ok) expect(crossScope.code).toBe('settlement:cross_scope_write')
+    if (!crossScope.ok) expect(crossScope.code).toBe('settlement:cross_partition_write')
 
     // Querying a settled topic sees only $* + its scope; querying open topic sees all
     const settledQuery = policy.resolveQueryView(topicsV2, 'votes')

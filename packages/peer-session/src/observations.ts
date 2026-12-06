@@ -95,8 +95,8 @@ export class SessionObservations {
     const publication=await this.options.cas.beginPublication()
     let transfer:ObservationTransfer|undefined
     try{
-    const scope = this.options.genesis.privateLog ? 'control' : 'state'
-    const certificate = await createSequenceObservation({genesis:this.options.genesis,operations:[...signed.values()],projection,scope,
+    const scope = this.options.genesis.privateLog ? 'public' : 'log'
+    const certificate = await createSequenceObservation({genesis:this.options.genesis,operations:[...signed.values()],projection,partition: scope,
       observationRefs:observationEvidenceRefs(this.options.evidence(),this.options.logId),cas:publication.cas,verificationCas:this.options.cas,
       sandboxOptions:await this.options.sandboxOptions(),fuelBudget:observationVerificationBudget(this.options.genesis.limits.maxFuel),maxMemoryBytes:this.options.genesis.limits.maxMemoryBytes})
     const ref = await putObservationCertificate(publication.cas, certificate)

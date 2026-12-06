@@ -221,8 +221,8 @@ export function createApplicationOwner(session: ApplicationSession, options: App
           check(views.size + viewReservations < (effective.maxViews ?? 8), 'ENDPOINT_VIEW_LIMIT')
           viewReservations++
           let capturedView: ApplicationReadView | undefined, deferred = false
-          const rawOpts = args[0] as { readonly scope?: Parameters<ApplicationSession['settledReadView']>[0] extends infer O ? O extends { readonly scope?: infer S } ? S : never : never } | undefined
-          const opening = session.settledReadView(rawOpts?.scope === undefined ? {} : { scope: rawOpts.scope })
+          const rawOpts = args[0] as { readonly partition?: Parameters<ApplicationSession['settledReadView']>[0] extends infer O ? O extends { readonly partition?: infer S } ? S : never : never } | undefined
+          const opening = session.settledReadView(rawOpts?.partition === undefined ? {} : { partition: rawOpts.partition })
           try {
             const settled = await awaitOwnedTask(request.signal, () => opening)
             active(request)

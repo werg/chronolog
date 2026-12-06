@@ -1,5 +1,5 @@
 import type { SettlementAdmission } from './settlement-admission.js'
-import { consensusContractId, normalizeConsensusContract, settlementScopeKey, type ConsensusContract, type InputSettlement, type InputSettlementFrontier, type SettlementInput, type SettlementStatement } from '@chronolog/authority/settlement'
+import { consensusContractId, normalizeConsensusContract, partitionKey, type ConsensusContract, type InputSettlement, type InputSettlementFrontier, type SettlementInput, type SettlementStatement } from '@chronolog/authority/settlement'
 import { invocationEffectIdentity, invocationEffectId } from './effect-identity.js'
 import { contentResourceHashes } from './resource-refs.js'
 import {
@@ -689,7 +689,8 @@ interface KernelReadState {
 }
 
 export interface KernelSettlementBatch {
-  readonly scope?: string
+  /** The settled partition's key (`partitionKey`). */
+  readonly partition?: string
   readonly height: number
   readonly opIds: readonly string[]
   /** Unresolved inputs in this settled batch (e.g. `envelope/<digest>` for unmapped/undecrypted envelopes). */
@@ -2264,7 +2265,7 @@ export class TopicKernel {
   readonly #admissionMissing = new Set<string>()
   readonly #settlementAdmissions = new Map<string, { readonly id: string; readonly verifier: Promise<SettlementAdmission> }>()
 
-  /** Active epoch-0 consensus contracts keyed by `settlementScopeKey(scope)` from genesis and `$admission`. */
+  /** Active epoch-0 consensus contracts keyed by `partitionKey(scope)` from genesis and `$admission`. */
   activeConsensusContracts(): ReadonlyMap<string, ConsensusContract> {
     const visibleControlTopics = this.genesis.privateLog ? filterPublicTopics(this.#topics) : this.#topics
     return this.#activeConsensusContracts(visibleControlTopics)
@@ -2278,16 +2279,16 @@ export class TopicKernel {
       try {
         const contract = normalizeConsensusContract(raw)
         if (contract.epoch !== 0) return
-        if (this.genesis.privateLog && typeof contract.scope === 'object' && contract.scope.kind === 'topics') return
-        const key = settlementScopeKey(contract.scope)
+        if (this.genesis.privateLog && typeof contract.partition === 'object' && contract.partition.kind === 'topics') return
+        const key = partitionKey(contract.partition)
         if (!out.has(key)) out.set(key, contract)
       } catch { /* ignore malformed entry */ }
     }
     const collectFrom = (admission: unknown): void => {
       if (admission === null || admission === undefined || typeof admission !== 'object' || Array.isArray(admission)) return
       const rec = admission as Readonly<Record<string, JsonValue>>
-      if (rec.consensusScopes !== undefined && rec.consensusScopes !== null && typeof rec.consensusScopes === 'object' && !Array.isArray(rec.consensusScopes)) {
-        for (const item of Object.values(rec.consensusScopes as Readonly<Record<string, JsonValue>>)) add(item)
+      if (rec.consensusPartitions !== undefined && rec.consensusPartitions !== null && typeof rec.consensusPartitions === 'object' && !Array.isArray(rec.consensusPartitions)) {
+        for (const item of Object.values(rec.consensusPartitions as Readonly<Record<string, JsonValue>>)) add(item)
       }
     }
     collectFrom(this.genesis.initialTopics.$admission)
@@ -2318,7 +2319,7 @@ export class TopicKernel {
 
   /** Pure certificate interpretation per active scope, loaded only when genesis or `$admission` activates consensus. */
   async #settlementVerifier(initial: ConsensusContract): Promise<SettlementAdmission> {
-    const scopeKey = settlementScopeKey(initial.scope)
+    const scopeKey = partitionKey(initial.partition)
     const id = consensusContractId(initial)
     const existing = this.#settlementAdmissions.get(scopeKey)
     if (existing !== undefined && existing.id === id) return existing.verifier
@@ -4613,8 +4614,8 @@ export class TopicKernel {
     }
     if (after.$admission !== before.$admission) {
       for (const contract of this.#activeConsensusContracts(after).values()) {
-        if (typeof contract.scope === 'object' && contract.scope.kind === 'topics') {
-          return { kind: 'rejected', code: 'consensus_private_topic_scope_forbidden', detail: contract.scope.topics.join(',') }
+        if (typeof contract.partition === 'object' && contract.partition.kind === 'topics') {
+          return { kind: 'rejected', code: 'consensus_private_topic_partition_forbidden', detail: contract.partition.topics.join(',') }
         }
       }
     }
@@ -5080,7 +5081,7 @@ export class TopicKernel {
     readonly excludedOpIds?: readonly string[]
     readonly verifiedEvidenceIndices?: readonly number[]
     readonly latestCheckpointIndex?: number | null
-    readonly equivocations?: readonly { readonly signer: string; readonly scopeId?: string; readonly reason: string; readonly detail?: string }[]
+    readonly equivocations?: readonly { readonly signer: string; readonly epochId?: string; readonly reason: string; readonly detail?: string }[]
   } | null> {
     const toJsonSafe = (value: unknown, depth = 0): JsonValue => {
       if (depth > 16 || value === null || value === undefined) return null
@@ -5145,7 +5146,7 @@ export class TopicKernel {
         const included = new Set<string>()
         const excluded = new Set<string>()
         const verifiedIndices = new Set<number>()
-        const equivocations: { readonly signer: string; readonly scopeId?: string; readonly reason: string; readonly detail?: string }[] = []
+        const equivocations: { readonly signer: string; readonly epochId?: string; readonly reason: string; readonly detail?: string }[] = []
         const settlementIds: Record<string, string> = {}
         let closedThroughMs: number | null = null
         for (const [scopeKey, contract] of contracts) {

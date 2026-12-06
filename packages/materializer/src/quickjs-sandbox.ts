@@ -1541,7 +1541,7 @@ export class QuickJsSandbox {
         const requestIdentity = (handle: QuickJSHandle): CommandRequestIdentity => {
           const request = exactDump(handle)
           if (request === null || typeof request !== 'object' || Array.isArray(request) ||
-              Object.keys(request).length !== 5 || ['logId', 'topic', 'scope', 'author', 'commandId'].some(key =>
+              Object.keys(request).length !== 5 || ['logId', 'topic', 'partition', 'author', 'commandId'].some(key =>
                 typeof (request as Record<string, unknown>)[key] !== 'string')) throw new Error('EFFECT_REQUEST_INVALID')
           return request as CommandRequestIdentity
         }

@@ -1,7 +1,7 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { consensusContractId, normalizeConsensusContract, normalizeSettlementDelta, normalizeSettlementStatement, settlementOperationInScope, settlementScopesEqual, settlementStatementId,
-  SETTLEMENT_CANONICAL_LIMITS, type ConsensusContract, type InputSettlement, type InputSettlementFrontier, type SettlementInput, type SettlementOperation, type SettlementScope, type SettlementStatement } from '@chronolog/authority/settlement'
+import { consensusContractId, normalizeConsensusContract, normalizeSettlementDelta, normalizeSettlementStatement, operationInPartition, partitionsEqual, settlementStatementId,
+  SETTLEMENT_CANONICAL_LIMITS, type ConsensusContract, type InputSettlement, type InputSettlementFrontier, type SettlementInput, type SettlementOperation, type Partition, type SettlementStatement } from '@chronolog/authority/settlement'
 import type { RawAdmissionEvaluation } from '@chronolog/authority'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -21,9 +21,9 @@ function freeze<T>(value: T): T {
 }
 const decoder = new TextDecoder('utf-8', { fatal: true })
 
-function coverage(accepted: Accepted, scope: SettlementScope, inputs: ReadonlyMap<string, number>, intervals: readonly { readonly height: number; readonly through: bigint }[], ancestors: ReadonlySet<string>): InputSettlement {
+function coverage(accepted: Accepted, scope: Partition, inputs: ReadonlyMap<string, number>, intervals: readonly { readonly height: number; readonly through: bigint }[], ancestors: ReadonlySet<string>): InputSettlement {
   const intervalCount = intervals.length, height = accepted.frontier.statement.height
-  return Object.freeze({ frontier: accepted.frontier, scope,
+  return Object.freeze({ frontier: accepted.frontier, partition: scope,
     *inputsSince(ancestorId?: string): Iterable<SettlementInput> {
       const suffix: Accepted[] = []
       let cursor: Accepted | null = accepted
@@ -44,7 +44,7 @@ function coverage(accepted: Accepted, scope: SettlementScope, inputs: ReadonlyMa
     contains: (input: SettlementInput) => (inputs.get(keyOf(input)) ?? Infinity) <= height,
     extends: (id: string) => ancestors.has(id),
     classify(operation: SettlementOperation): 'included' | 'excluded' | 'open' {
-      if (!settlementOperationInScope(scope, operation)) return 'open'
+      if (!operationInPartition(scope, operation)) return 'open'
       let low = 0, high = intervalCount
       while (low < high) { const mid = (low + high) >>> 1; if (intervals[mid]!.through < operation.authorTimestampMs) low = mid + 1; else high = mid }
       if (low === intervalCount) return 'open'
@@ -90,7 +90,7 @@ export class SettlementAdmission {
     }
     projection.head = accepted; this.#projection = projection
     // Later append-only entries cannot change a captured prefix: lookups are bounded by height.
-    return coverage(accepted, this.#initial.scope, projection.inputs, projection.intervals, new Set(projection.ancestors))
+    return coverage(accepted, this.#initial.partition, projection.inputs, projection.intervals, new Set(projection.ancestors))
   }
   constructor(options: { readonly initial: ConsensusContract; readonly logId: string; readonly cas: ContentAddressedStore; readonly run: SettlementProgram }) {
     this.#initial = freeze(normalizeConsensusContract(options.initial))
@@ -128,7 +128,7 @@ export class SettlementAdmission {
       if (statement.contract !== consensusContractId(contract) || statement.epoch !== contract.epoch ||
           statement.height !== (parent?.frontier.statement.height ?? 0) + 1 ||
           statement.throughMs < (parent?.frontier.statement.throughMs ?? 0) ||
-          (statement.next !== null && !settlementScopesEqual(statement.next.scope, contract.scope)) ||
+          (statement.next !== null && !partitionsEqual(statement.next.partition, contract.partition)) ||
           (statement.next === null && proof.readiness !== null)) continue
       let accepted = this.#checked.has(identity) ? this.#accepted.get(id) : undefined
       if (accepted === undefined) {

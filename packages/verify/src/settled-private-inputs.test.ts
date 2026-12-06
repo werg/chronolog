@@ -19,7 +19,7 @@ describe('settled private computation availability', () => {
     const key0 = new Uint8Array(32).fill(17), key1 = new Uint8Array(32).fill(91)
     const created = await createLogGenesis({ creator: { publicKey: owner.identity.publicKey, wrapKey: owner.wrapKey.publicKey },
       privateLog: true, epoch0Key: key0, executionEnvironment: 'on-log', fuel: 'trusted',
-      consensus: { members: [owner.identity.publicKey], threshold: 1, scope: 'log' },
+      consensus: { members: [owner.identity.publicKey], threshold: 1, partition: 'log' },
       imports: { source }, topics: { value: { module: 'source', initialState: 0 } } })
     const writer = await createApplicationSession({ device: owner, genesis: created.genesisBytes, casNodes: created.casNodes,
       epochKeys: new Map([[0, key0]]) })
@@ -79,7 +79,7 @@ describe('settled private computation availability', () => {
     const key = new Uint8Array(32).fill(41)
     const created = await createLogGenesis({ creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey },
       privateLog: true, epoch0Key: key, executionEnvironment: 'on-log', fuel: 'trusted',
-      consensus: { members: [device.identity.publicKey], threshold: 1, scope: 'log' },
+      consensus: { members: [device.identity.publicKey], threshold: 1, partition: 'log' },
       imports: { source }, topics: { value: { module: 'source', initialState: 0 } } })
     const session = await createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes,
       epochKeys: new Map([[0, key]]) })
@@ -138,7 +138,7 @@ describe('settled private computation availability', () => {
     const key = new Uint8Array(32).fill(73)
     const created = await createLogGenesis({ creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey },
       privateLog: true, epoch0Key: key, executionEnvironment: 'on-log', fuel: 'trusted',
-      consensus: { members: [device.identity.publicKey], threshold: 1, scope: 'log' },
+      consensus: { members: [device.identity.publicKey], threshold: 1, partition: 'log' },
       imports: { source }, topics: { value: { module: 'source', initialState: 0 } } })
     const logId = genesisLogId(decodeLogGenesis(created.genesisBytes))
     const session = await createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes,
@@ -263,7 +263,7 @@ describe('settled private computation availability', () => {
     const posKey = new Uint8Array(32).fill(89)
     const posCreated = await createLogGenesis({ creator: { publicKey: posDevice.identity.publicKey, wrapKey: posDevice.wrapKey.publicKey },
       privateLog: true, epoch0Key: posKey, executionEnvironment: 'on-log', fuel: 'trusted',
-      consensus: { members: [posDevice.identity.publicKey], threshold: 1, scope: 'log' },
+      consensus: { members: [posDevice.identity.publicKey], threshold: 1, partition: 'log' },
       imports: { source }, topics: { value: { module: 'source', initialState: 0 } } })
     const posLogId = genesisLogId(decodeLogGenesis(posCreated.genesisBytes))
     const posSession = await createApplicationSession({ device: posDevice, genesis: posCreated.genesisBytes, casNodes: posCreated.casNodes,

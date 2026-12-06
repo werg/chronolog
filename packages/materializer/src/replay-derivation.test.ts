@@ -1,3 +1,4 @@
+import type { ReplayPartition } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST, generateSigningKeyPair, genesisLogId, operationIdDigest, signOperationCore, type LogGenesis, type OperationCore, type SignedOperation } from '@chronolog/protocol'
@@ -32,7 +33,7 @@ async function fixture(privateLog = false) {
     return { core, opId, ...(visibility === 'encrypted' ? { group: 'default', epoch: 0 } : {}) }
   }
   const signedOperation = async (id: string) => signed.get(id) ?? null
-  const compile = (inputs: readonly KernelOperationInput[], scope: 'state' | 'control' = 'state') => createReplayCheckpoint({ genesis, cas, inputs, signedOperation, scope })
+  const compile = (inputs: readonly KernelOperationInput[], scope: ReplayPartition = 'log') => createReplayCheckpoint({ genesis, cas, inputs, signedOperation, partition: scope })
   return { cas, genesis, op, compile, signed, signedOperation, key }
 }
 
@@ -177,7 +178,7 @@ describe('checkpoint replay derivations', () => {
       expect(restored.opOutcome(bytesToHex(secret.opId))).toBe('accepted')
       expect(full.snapshot).toMatchObject(restored.snapshot())
     } finally { fullSandbox.dispose(); restored.dispose() }
-    const control = await f.compile([publicOp], 'control')
+    const control = await f.compile([publicOp], 'public')
     expect(control.snapshot.topics.counter).toBeUndefined()
     expect(control.snapshot.topics.$mounts).toBe(2)
     const nodes = await f.cas.collectSubgraph([parseCasRef(control.derivation.drvRef)], { allowedPartition: 'public' })
@@ -188,6 +189,6 @@ describe('checkpoint replay derivations', () => {
     try {
       expect((await evaluateDerivation({ drvRefOrHash: control.derivation.drvRef, cas: isolated, sandbox })).outputRef).toBe(control.derivation.outputRef)
     } finally { sandbox.dispose() }
-    await expect(f.compile([secret], 'control')).rejects.toThrow('REPLAY_CONTROL_PRIVATE_OPERATION')
+    await expect(f.compile([secret], 'public')).rejects.toThrow('REPLAY_CONTROL_PRIVATE_OPERATION')
   })
 })

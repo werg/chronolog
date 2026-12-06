@@ -50,7 +50,7 @@ it('materializes newly indexed sibling facts after their individual keys disappe
     await sibling.collectGarbage()
     for (const key of packKeys) expect(await store.get(key)).not.toBeNull()
     const delivered = new Set<string>()
-    sibling.onFacts(delta => { for (const item of delta.items) if (item.scope === 'private') { expect(item.source).toBe('store'); delivered.add(item.id) } })
+    sibling.onFacts(delta => { for (const item of delta.items) if (item.partition === 'private') { expect(item.source).toBe('store'); delivered.add(item.id) } })
     expect(await sibling.syncFromStore()).toBe(true)
     expect(sibling.topic('messages')).toEqual(source.topic('messages'))
     expect(sibling.revision().stateRoot).toBe(source.revision().stateRoot)
