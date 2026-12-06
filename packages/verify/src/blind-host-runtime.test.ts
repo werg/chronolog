@@ -51,7 +51,7 @@ describe('Blind-host supplied runtime capabilities', () => {
     closes.push(() => unavailable.dispose())
     await expect(unavailable.apply({ publicOps: f.publicOps })).rejects.toBeInstanceOf(UnsupportedReducerRuntimeError)
     expect(unavailable.admission).toBeNull()
-    expect(unavailable.outcome(f.sent.operation.id)).toBeNull()
+    expect(await unavailable.outcome(f.sent.operation.id)).toBeNull()
     await expect(unavailable.summary()).rejects.toBeInstanceOf(UnsupportedReducerRuntimeError)
     await expect(unavailable.roster()).rejects.toBeInstanceOf(UnsupportedReducerRuntimeError)
     await expect(unavailable.canAct({ actor: f.session.identity.publicKey, capability: 'writer', atMs: 1 })).rejects.toBeInstanceOf(UnsupportedReducerRuntimeError)

@@ -25,6 +25,7 @@ import {
   putPackageDag,
   parseCasRef,
   tryParseCasRef,
+  hydrateCasRead,
   type CasPartition,
   type PutPackageInput,
 } from '@chronolog/records'
@@ -654,9 +655,13 @@ export class BlindHostControl {
   /** Current fingerprint (see `BlindHostApplyResult.fingerprint`). */
   get fingerprint(): string { return this.#control.revision('local').digest }
 
-  /** The outcome of a held op, or null when it is not folded (unknown, excluded or pending). */
-  outcome(opId: string): KernelOperationOutcome | null {
-    return this.#control.outcomeOf(opId) ?? null
+  /**
+   * The outcome of a held op, or null when it is not folded (unknown, excluded or pending). A
+   * folded op's receipt may live only in CAS, so this loads the nodes it needs.
+   */
+  outcome(opId: string): Promise<KernelOperationOutcome | null> {
+    const control = this.#control
+    return hydrateCasRead(this.#cas, () => control.outcomeOf(opId) ?? null)
   }
 
   /**
@@ -722,11 +727,15 @@ export class BlindHostControl {
     })
     this.#control = pass.control
     this.#admission = pass.admission
-    const outcomes = new Map<string, KernelOperationOutcome>()
-    for (const id of reported) {
-      const o = pass.control.outcomeOf(id)
-      if (o !== undefined) outcomes.set(id, o)
-    }
+    // A folded op's receipt may live only in CAS (not in the retained outcomes).
+    const outcomes = await hydrateCasRead(this.#cas, () => {
+      const found = new Map<string, KernelOperationOutcome>()
+      for (const id of reported) {
+        const o = pass.control.outcomeOf(id)
+        if (o !== undefined) found.set(id, o)
+      }
+      return found
+    })
     const revision = pass.control.revision('local')
     return {
       fingerprint: revision.digest,
