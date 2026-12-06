@@ -1,4 +1,5 @@
-import { SIGNING_PUBLIC_KEY_HEX as HEX_PUBLIC_KEY, SIGNATURE_HEX as HEX_SIGNATURE, WRAP_KEY_HEX as HEX_MLKEM, HOST_ATTESTATION_DOMAIN, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, HOST_PASS_CAPABILITIES, HOST_PASS_DEFAULT_MAX_AGE_MS, HOST_PASS_MAX_MAX_AGE_MS, HOST_PASS_SATISFIES } from '../../../../protocol/src/standard-constants.ts';
+import { HASH_HEX as HEX32, MAX_DELEGATION_DEPTH, SIGNING_PUBLIC_KEY_HEX as HEX_PUBLIC_KEY, SIGNATURE_HEX as HEX_SIGNATURE, WRAP_KEY_HEX as HEX_MLKEM, HOST_ATTESTATION_DOMAIN, HOST_ATTESTATION_MAX_AGE_MS, HOST_ATTESTATION_SKEW_MS, HOST_PASS_CAPABILITIES, HOST_PASS_DEFAULT_MAX_AGE_MS, HOST_PASS_MAX_MAX_AGE_MS, HOST_PASS_SATISFIES } from '../../../../protocol/src/standard-constants.ts';
+import { isAuthorityRecoveryActive, normalizeAuthorityProjectionQuery } from '../../../../protocol/src/authority-model.ts';
 import { authorizeLogTarget, normalizeLogTargets } from './shared/log-targets.mjs';
 export { authorizeLogTarget };
 import { keyedMapGet, keyedMapKeys, keyedMapValues, keyedMapSome, keyedMapPut, keyedMapDelete, keyedMapFrom } from '../../../../protocol/src/keyed-map.ts';
@@ -76,11 +77,6 @@ import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
  *   is rejected unless an earlier update of the same operation already rotated every `$keys` key
  *   group whose latest epoch the member holds (`rotation_required`).
  */
-
-const HEX32 = /^[0-9a-f]{64}$/;
-
-
-
 
 function sortedKeys(list) {
   return Array.from(new Set(list)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -234,8 +230,7 @@ function normalizeMember(m, keepAttested) {
   };
 }
 
-// A maintained condition (1-hop or bounded N-hop via 'require', up to 4 delegation links) is independently verified by the kernel on every replay.
-const MAX_DELEGATION_DEPTH = 4;
+// A maintained condition (1-hop or bounded N-hop via 'require', up to MAX_DELEGATION_DEPTH links) is independently verified by the kernel on every replay.
 function singleObservationSatisfied(c, ctx) {
   if (!c || !ctx) return false;
   if (c.source === ctx.logId && c.projection?.kind === 'authority') {
@@ -257,7 +252,7 @@ function observationSatisfied(member, ctx) {
     if (!ctx || typeof ctx.query !== 'function') return false;
     const authority = ctx.query('$authority', { query: 'view', arguments: {} });
     const policy = ctx.query('$authority', { query: 'controllers', arguments: {} });
-    if (!authority?.available || !authority.recovery || authority.recovery.key !== member.publicKey || authority.recovery.epoch !== policy?.epoch) return false;
+    if (!isAuthorityRecoveryActive(authority, policy?.epoch, member.publicKey)) return false;
   }
   const c = member && member.observation;
   if (!c) return true;
@@ -274,23 +269,11 @@ function normalizeSingleObservation(c) {
   if (!c || !HEX32.test(c.source || '') || !p || c.expected === undefined ||
       (c.exportName !== undefined && !/^[a-z][a-z0-9_-]{0,63}$/.test(c.exportName))) throw new Error('INVALID_MEMBER_OBSERVATION');
   let projection;
-  if (p.kind === 'authority' && p.query?.kind === 'authorized' && HEX32.test(p.query.generation || '') && HEX_PUBLIC_KEY.test(p.query.publicKey || '') && HEX_MLKEM.test(p.query.wrapKey || '') && HEX32.test(p.query.target || '') && /^[a-z][a-z0-9:_-]{0,63}$/.test(p.query.capability || ''))
-    projection = { kind: 'authority', query: { kind: 'authorized', generation: p.query.generation, publicKey: p.query.publicKey, wrapKey: p.query.wrapKey, target: p.query.target, capability: p.query.capability } };
-  else if (p.kind === 'authority' && p.query?.kind === 'delegated' && HEX32.test(p.query.generation || '') && HEX32.test(p.query.delegateLogId || '') && HEX32.test(p.query.target || '') && /^[a-z][a-z0-9:_-]{0,63}$/.test(p.query.capability || '') &&
-      (p.query.delegateCapability === undefined || /^[a-z][a-z0-9:_-]{0,63}$/.test(p.query.delegateCapability)) &&
-      (p.query.minMaxDepth === undefined || (typeof p.query.minMaxDepth === 'number' && Number.isInteger(p.query.minMaxDepth) && p.query.minMaxDepth >= 1 && p.query.minMaxDepth <= MAX_DELEGATION_DEPTH)))
-    projection = {
-      kind: 'authority',
-      query: {
-        kind: 'delegated',
-        generation: p.query.generation,
-        delegateLogId: p.query.delegateLogId,
-        target: p.query.target,
-        capability: p.query.capability,
-        ...(p.query.delegateCapability === undefined ? {} : { delegateCapability: p.query.delegateCapability }),
-        ...(p.query.minMaxDepth === undefined ? {} : { minMaxDepth: p.query.minMaxDepth }),
-      },
-    };
+  if (p.kind === 'authority') {
+    const query = normalizeAuthorityProjectionQuery(p.query);
+    if (!query) throw new Error('INVALID_MEMBER_OBSERVATION');
+    projection = { kind: 'authority', query };
+  }
   else if (typeof p.topic === 'string' && p.kind === 'json-path' && Array.isArray(p.path) && p.path.length <= 32 && p.path.every(k => typeof k === 'string' && k.length <= 256))
     projection = { kind: p.kind, topic: p.topic, path: p.path };
   else if (typeof p.topic === 'string' && p.kind === 'query' && p.input !== undefined && JSON.stringify(p.input).length <= 16384)

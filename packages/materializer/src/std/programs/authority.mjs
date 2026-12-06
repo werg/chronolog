@@ -1,4 +1,5 @@
 import { AUTHORITY_COMMAND_SCHEMA } from '../../../../protocol/src/authority-command-schema.ts';
+import { MAX_DELEGATION_DEPTH } from '../../../../protocol/src/standard-constants.ts';
 import { canonicalJson } from 'chronolog:crypto';
 import { componentProgram } from 'chronolog/reducer';
 import { attestedAdmission } from 'chronolog/admission';
@@ -29,7 +30,7 @@ const namedQueries = [
   { name: 'devices', input: schema({ publicKey: signer, target: hash }) },
   { name: 'authorized', input: schema({ generation: hash, publicKey: signer, wrapKey: wrap, target: hash, capability: string }) },
   { name: 'delegated', input: schema({ generation: hash, delegateLogId: hash, target: hash, capability: string,
-    delegateCapability: string, minMaxDepth: { type: 'integer', minimum: 1, maximum: 4 } },
+    delegateCapability: string, minMaxDepth: { type: 'integer', minimum: 1, maximum: MAX_DELEGATION_DEPTH } },
     ['generation', 'delegateLogId', 'target', 'capability']) },
   { name: 'controllers', input: schema({}) },
 ];

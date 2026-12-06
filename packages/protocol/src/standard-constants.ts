@@ -44,3 +44,10 @@ export const SIGNING_PUBLIC_KEY_HEX = new RegExp(`^[0-9a-f]{${MLDSA65_PUBLIC_KEY
 export const SIGNATURE_HEX = new RegExp(`^[0-9a-f]{${MLDSA65_SIGNATURE_BYTES * 2}}$`, 'u')
 export const WRAP_KEY_HEX = new RegExp(`^[0-9a-f]{${MLKEM768_PUBLIC_KEY_BYTES * 2}}$`, 'u')
 export const HASH_HEX = /^[0-9a-f]{64}$/u
+
+/** Maximum bounded delegation depth shared by `$authority` and `$admission` observations. */
+export const MAX_DELEGATION_DEPTH = 4
+/** Shared identifier shapes for authority capabilities, nonces, and outbox channels. */
+export const CAPABILITY_NAME_RE = /^[a-z][a-z0-9:_-]{0,63}$/u
+export const AUTHORITY_NONCE_HEX = /^[0-9a-f]{32}$/u
+export const AUTHORITY_CHANNEL_RE = /^[a-z][a-z0-9_-]{0,63}$/u

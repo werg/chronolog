@@ -1,11 +1,20 @@
 import { authorityHash, utf8, canonicalJson } from './authority-primitives.js'
 import type { JsonValue } from './v2.js'
 import { selectRequestAttempts } from './request-selection.js'
+import {
+  AUTHORITY_CHANNEL_RE,
+  AUTHORITY_NONCE_HEX,
+  CAPABILITY_NAME_RE,
+  HASH_HEX,
+  MAX_DELEGATION_DEPTH,
+  SIGNING_PUBLIC_KEY_HEX,
+  WRAP_KEY_HEX,
+} from './standard-constants.js'
 
 export const AUTHORITY_TOPIC = '$authority'
-export const MAX_AUTHORITY_DELEGATION_DEPTH = 4
-const HASH = /^[0-9a-f]{64}$/u, SIGNER = /^[0-9a-f]{3904}$/u, WRAP = /^[0-9a-f]{2368}$/u
-const NAME = /^[a-z][a-z0-9:_-]{0,63}$/u, NONCE = /^[0-9a-f]{32}$/u
+export const MAX_AUTHORITY_DELEGATION_DEPTH = MAX_DELEGATION_DEPTH
+const HASH = HASH_HEX, SIGNER = SIGNING_PUBLIC_KEY_HEX, WRAP = WRAP_KEY_HEX
+const NAME = CAPABILITY_NAME_RE, NONCE = AUTHORITY_NONCE_HEX
 const invalid = (): never => { throw new Error('AUTHORITY_INVALID') }
 function record(v: unknown): Record<string, unknown> {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return invalid()
@@ -75,7 +84,7 @@ function deviceGrant(raw: unknown): AuthorityDeviceGrant {
       typeof g.wrapKey !== 'string' || !WRAP.test(g.wrapKey) || !Array.isArray(g.outbox) || g.outbox.length > 32) return invalid()
   const outbox = g.outbox.map(raw => {
     const r = record(raw); fields(r, ['channel', 'sources', 'destinations'])
-    if (typeof r.channel !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/u.test(r.channel)) return invalid()
+    if (typeof r.channel !== 'string' || !AUTHORITY_CHANNEL_RE.test(r.channel)) return invalid()
     return { channel: r.channel, sources: audience(r.sources), destinations: audience(r.destinations) }
   })
   if (g.device !== undefined && (typeof g.device !== 'string' || !SIGNER.test(g.device))) return invalid()
@@ -262,20 +271,23 @@ export function authorityEpochChain(state: AuthorityState): readonly string[] | 
 export function authorityAudienceMatches(rule: AuthorityAudience, authority: string, target: string): boolean {
   return rule === 'any' || (rule === 'self' ? authority === target : rule.includes(target))
 }
+function isGenerationLiveAtEpoch(state: AuthorityState, generation: string, originEpoch: string, epoch: string): boolean {
+  const revocations = state.revoked[generation] ?? []
+  const seen = new Set<string>()
+  while (epoch !== originEpoch) {
+    if (revocations.includes(epoch) || seen.has(epoch)) return false
+    seen.add(epoch)
+    const node = state.epochs[epoch]
+    if (!node?.parent || !node.carry.includes(generation)) return false
+    epoch = node.parent
+  }
+  return !revocations.includes(originEpoch)
+}
 function grantAtEpoch(state: AuthorityState, generation: string, epoch: string): AuthorityDeviceGrant | null {
   const row = state.grants[generation]
   if (!row || state.retiredDevices?.[row.grant.device ?? row.grant.publicKey]) return null
   if (row.parent && !grantAtEpoch(state, row.parent, epoch)) return null
-  const revocations = state.revoked[generation] ?? []
-  const seen = new Set<string>()
-  while (epoch !== row.epoch) {
-    if (revocations.includes(epoch) || seen.has(epoch)) return null
-    seen.add(epoch)
-    const node = state.epochs[epoch]
-    if (!node?.parent || !node.carry.includes(generation)) return null
-    epoch = node.parent
-  }
-  return revocations.includes(row.epoch) ? null : row.grant
+  return isGenerationLiveAtEpoch(state, generation, row.epoch, epoch) ? row.grant : null
 }
 export function authorityGrant(state: AuthorityState, generation: string): AuthorityDeviceGrant | null {
   const chain = authorityEpochChain(state)
@@ -284,20 +296,23 @@ export function authorityGrant(state: AuthorityState, generation: string): Autho
 function delegationAtEpoch(state: AuthorityState, generation: string, epoch: string): AuthorityDelegateGrant | null {
   const row = state.delegations?.[generation]
   if (!row) return null
-  const revocations = state.revoked[generation] ?? []
-  const seen = new Set<string>()
-  while (epoch !== row.epoch) {
-    if (revocations.includes(epoch) || seen.has(epoch)) return null
-    seen.add(epoch)
-    const node = state.epochs[epoch]
-    if (!node?.parent || !node.carry.includes(generation)) return null
-    epoch = node.parent
-  }
-  return revocations.includes(row.epoch) ? null : row.delegation
+  return isGenerationLiveAtEpoch(state, generation, row.epoch, epoch) ? row.delegation : null
 }
 export function authorityDelegation(state: AuthorityState, generation: string): AuthorityDelegateGrant | null {
   const chain = authorityEpochChain(state)
   return chain ? delegationAtEpoch(state, generation, chain.at(-1)!) : null
+}
+/**
+ * Shared predicate for whether a recovery credential key is active in the current controller epoch.
+ * Used by both `$authority` recovery checks and `$admission` keyring-recovery key-distribution gates.
+ */
+export function isAuthorityRecoveryActive(
+  authority: { readonly available?: boolean; readonly recovery?: AuthorityState['recovery'] } | null | undefined,
+  activeEpoch: string | null | undefined,
+  publicKey: string,
+): boolean {
+  if (!authority?.available || !authority.recovery || typeof activeEpoch !== 'string') return false
+  return authority.recovery.key === publicKey && authority.recovery.epoch === activeEpoch
 }
 export function authorityDevices(state: AuthorityState, authority: string, publicKey: string, target: string) {
   if (!HASH.test(authority) || !HASH.test(target) || !SIGNER.test(publicKey)) return invalid()
@@ -357,6 +372,20 @@ export function normalizeAuthorityQuery(raw: unknown): AuthorityQuery {
   }
   if (q.kind === 'controllers' || q.kind === 'view') {fields(q, ['kind']); return {kind:q.kind}}
   return invalid()
+}
+/** Normalize an `$authority` observation projection query (`authorized` or `delegated`) via the single authority validator. */
+export function normalizeAuthorityProjectionQuery(
+  raw: unknown,
+): Extract<AuthorityQuery, { readonly kind: 'authorized' | 'delegated' }> | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const kind = (raw as { readonly kind?: unknown }).kind
+  if (kind !== 'authorized' && kind !== 'delegated') return null
+  try {
+    const q = normalizeAuthorityQuery(raw)
+    return q.kind === 'authorized' || q.kind === 'delegated' ? q : null
+  } catch {
+    return null
+  }
 }
 /** Query of a view derived by the pinned authority interpretation. */
 export function queryAuthority(view: AuthorityView, source: string, raw: unknown): JsonValue {

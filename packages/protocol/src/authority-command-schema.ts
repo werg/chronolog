@@ -1,4 +1,5 @@
 import type { JsonValue } from './v2.js'
+import { MAX_DELEGATION_DEPTH } from './standard-constants.js'
 
 const text = (pattern: string): JsonValue => ({ type: 'string', pattern })
 const object = (properties: Record<string, JsonValue>, required = Object.keys(properties)): JsonValue =>
@@ -16,7 +17,7 @@ const grant = object({
 }, ['nonce', 'publicKey', 'wrapKey', 'capabilities', 'audiences', 'outbox'])
 const delegation = object({
   nonce, delegateLogId: hash, delegateCapability: capability, capabilities: array(capability, 32, 1),
-  audiences: audience, maxDepth: { type: 'integer', minimum: 1, maximum: 4 },
+  audiences: audience, maxDepth: { type: 'integer', minimum: 1, maximum: MAX_DELEGATION_DEPTH },
 }, ['nonce', 'delegateLogId', 'delegateCapability', 'capabilities', 'audiences'])
 const command = (action: string, fields: Record<string, JsonValue>): JsonValue => object({ action: { type: 'string', enum: [action] }, epoch, ...fields })
 
