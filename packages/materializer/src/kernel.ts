@@ -90,6 +90,8 @@ import {
   type CasPartition,
   type ContentAddressedStore,
   type VerifyResultNode,
+  CasMissingNodeError,
+  hydrateCasRead,
 } from '@chronolog/records'
 import { expectedPropHarnessEntry } from './prop-verify.js'
 import { computeFrozenTopicsPure } from './topic-constraints.js'
@@ -106,12 +108,10 @@ import {
   executionEpochKey,
   executionHandleEffect,
   executionHandleEntry,
-  ExecutionMissingDependencyError,
   executionOpEffect,
   executionReceipt,
   executionTopicHead,
   executionView,
-  hydrateExecutionRead,
   LiveExecutionPartition,
   type ExecutionEffect,
   type ExecutionReceipt,
@@ -1995,7 +1995,7 @@ export class TopicKernel {
     for (const [id, part] of work.liveExecution) {
       if (part.isEmpty) { delete next[id]; continue }
       const wp: CasPartition = id === PUBLIC_PARTITION ? 'public' : 'private'
-      next[id] = await hydrateExecutionRead(this.cas, () => part.stageSync(this.cas, wp))
+      next[id] = await hydrateCasRead(this.cas, () => part.stageSync(this.cas, wp))
     }
     work.executionState = next
     work.stateRoot = stateRootFromHashes(this.genesis.privateLog, work.topics, work.topicHashes, work.executionState)
@@ -3075,9 +3075,9 @@ export class TopicKernel {
       if (baseline.executionState[PUBLIC_PARTITION] !== undefined || baseline.executionState[partition] !== undefined) {
         try {
           const baseView = executionView(baseline.executionState, partition, this.genesis.privateLog)
-          covered = await hydrateExecutionRead(this.cas, () => executionCovered(this.cas, baseView, opIdHex))
+          covered = await hydrateCasRead(this.cas, () => executionCovered(this.cas, baseView, opIdHex))
         } catch (error) {
-          if (!(error instanceof ExecutionMissingDependencyError)) throw error
+          if (!(error instanceof CasMissingNodeError)) throw error
           this.#pendingDependencies = new Set([`cas/${error.hash}`])
           this.#skippedOpIds = new Set([opIdHex])
           return { revision: this.revision('local'), outcomes: this.#outcomes, replayedFrom: this.#outcomes.length, pendingDependencies: this.pendingDependencies, skippedOpIds: this.#skippedList() }
@@ -3521,7 +3521,7 @@ export class TopicKernel {
     } catch (err) {
       if (mutatedPart !== null && execMark !== null) mutatedPart.rewind(execMark)
       work.outcomes.truncate(outcomeMark)
-      if (err instanceof ExecutionMissingDependencyError) return { kind: 'missing', dependency: `cas/${err.hash}` }
+      if (err instanceof CasMissingNodeError) return { kind: 'missing', dependency: `cas/${err.hash}` }
       if (err instanceof MissingDependencyError) return { kind: 'missing', dependency: `${err.kind}/${err.hash}` }
       if (err instanceof KernelStuckError) return { kind: 'stuck', stuck: { opId: err.opId, topic: err.topic, method: err.method, authorTimestampMs: err.authorTimestampMs } }
       throw err
@@ -4127,7 +4127,7 @@ export class TopicKernel {
         if (this.#verdicts.size > 256) this.#verdicts.delete(this.#verdicts.keys().next().value!)
         return verdict
       } catch (error) {
-        if (error instanceof MissingDependencyError || error instanceof ExecutionMissingDependencyError || error instanceof OperationalTimeoutError || error instanceof UnsupportedReducerRuntimeError || error instanceof ReducerStuckError) throw error
+        if (error instanceof MissingDependencyError || error instanceof CasMissingNodeError || error instanceof OperationalTimeoutError || error instanceof UnsupportedReducerRuntimeError || error instanceof ReducerStuckError) throw error
         return invalid(error instanceof Error ? error.message : 'observation_invalid')
       }
     }
@@ -4145,7 +4145,7 @@ export class TopicKernel {
     try {
       verdict = await this.#reducerHost.verifyReplayStep({ cas: this.cas, proof, derivation, fuelBudget: budget, sandboxOptions: this.#verifierSandboxOptions })
     } catch (error) {
-      if (error instanceof MissingDependencyError || error instanceof ExecutionMissingDependencyError) throw error
+      if (error instanceof MissingDependencyError || error instanceof CasMissingNodeError) throw error
       verdict = invalid('proof_malformed')
     }
     this.#verdicts.set(key, verdict)

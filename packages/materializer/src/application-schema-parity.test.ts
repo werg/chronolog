@@ -1,13 +1,10 @@
 import { expect, it } from 'vitest'
-import { fileURLToPath } from 'node:url'
-import { build } from 'esbuild'
 import { utf8, JSON_VALUE_LIMITS } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { checkedApplicationInputSchema, parseApplicationInput } from '../../authority/src/definition.js'
 import { validateInput, type ApplicationInputSchema } from '../../authority/src/input-schema.js'
-import { APPLICATION_INPUT_SCHEMA_SOURCE } from './input-schema.generated.js'
-import { STD_SCHEMA_SOURCE } from './std-stdlib-extra.js'
+import { standardProgramSource } from './std-modules.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 
 const vectors: readonly { readonly schema: JsonValue; readonly value: JsonValue }[] = [
@@ -35,15 +32,9 @@ const vectors: readonly { readonly schema: JsonValue; readonly value: JsonValue 
   { schema: { type: 'object', properties: {}, required: ['missing'] }, value: {} },
 ]
 
-it('pins the exact ordinary authority validator source without reflection', async () => {
-  const source = new URL('../../authority/src/input-schema.ts', import.meta.url)
-  const result = await build({ absWorkingDir: fileURLToPath(new URL('../../../', import.meta.url)), entryPoints: [fileURLToPath(source)], bundle: true, write: false, format: 'esm', platform: 'neutral', target: 'es2022', legalComments: 'none' })
-  expect(APPLICATION_INPUT_SCHEMA_SOURCE).toBe(result.outputFiles[0]!.text)
-})
-
 it('accepts and rejects the same bounded schema language in tools and actual pinned QuickJS execution', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const schema = await cas.put(utf8(STD_SCHEMA_SOURCE), [], 'public')
+  const schema = await cas.put(utf8(standardProgramSource('chronolog/schema')), [], 'public')
   const program = await cas.put(utf8("import { validate } from 'chronolog/schema'; export default { query(_state, input) { return input.map(item => validate(item.schema, item.value)); } };"), [], 'public')
   const sandbox = new QuickJsSandbox()
   try {
@@ -79,7 +70,7 @@ it('normalizes closed defaults without mutating input schemas and rejects non-JS
 
 it('applies the same full input byte boundary inside pinned execution', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const schema = await cas.put(utf8(STD_SCHEMA_SOURCE), [], 'public')
+  const schema = await cas.put(utf8(standardProgramSource('chronolog/schema')), [], 'public')
   const program = await cas.put(utf8(`import { validate } from 'chronolog/schema';
     export default { query() { const n = ${JSON_VALUE_LIMITS.maxBytes};
       return [validate(true, 'x'.repeat(n - 2)).ok, validate(true, 'x'.repeat(n - 1)).ok]; } };`), [], 'public')

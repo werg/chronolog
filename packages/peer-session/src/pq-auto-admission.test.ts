@@ -4,7 +4,7 @@ import { signHostAttestationV2 } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
-import { keyedMapGet } from './keyed-map.js'
+import { keyedMapGet } from '@chronolog/protocol'
 import { createApplicationSession } from './runtime.js'
 
 const ACCOUNT = 'acct:team'

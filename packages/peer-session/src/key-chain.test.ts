@@ -12,7 +12,7 @@ import { decodeEncryptedEnvelope, decodeOperationCore, decodeSignedOperation, en
 import { createLogGenesis, hpkeSealEpochKey, type KeysPolicy } from './genesis.js'
 import { openApplicationDevice, type ApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
-import { keyedMapKeys } from './keyed-map.js'
+import { keyedMapKeys } from '@chronolog/protocol'
 import { memberUpdate } from './admission.js'
 import type { ApplicationSession } from './session.js'
 import type { KeyGroupEpoch, KeysTopicState } from './session-model.js'

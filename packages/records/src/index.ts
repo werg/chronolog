@@ -11,3 +11,4 @@ export * from './live-channel.js'
 
 export { OverlayBytesStore } from './overlay-store.js'
 export * from './cas-view.js'
+export * from './cas-map.js'

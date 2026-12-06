@@ -1,9 +1,9 @@
 import { expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { operationIdDigest, type LogGenesis, type OperationCore } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, hydrateCasRead } from '@chronolog/records'
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
-import { hydrateExecutionRead } from './execution-state.js'
+import {} from './execution-state.js'
 import { QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
 
 it.each([false, true])('rejects incomplete serialized history and safely rewinds an independently replayed fold (private=%s)', async privateLog => {
@@ -63,6 +63,6 @@ it.each([false, true])('rejects incomplete serialized history and safely rewinds
     await reference.materialize([...ops, late])
     expect(restored.snapshot()).toEqual(reference.snapshot())
     expect(restored.outcomes).toEqual(reference.outcomes)
-    expect(await hydrateExecutionRead(coldCas, () => restored.opOutcome(bytesToHex(first.opId)))).toBe('accepted')
+    expect(await hydrateCasRead(coldCas, () => restored.opOutcome(bytesToHex(first.opId)))).toBe('accepted')
   } finally { source.dispose(); restored.dispose(); reference.dispose() }
 })

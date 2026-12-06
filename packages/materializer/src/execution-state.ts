@@ -9,9 +9,16 @@ import {
 } from '@chronolog/canonical'
 import type { ExecutionState, OperationCore } from '@chronolog/protocol'
 import {
+  CasMap,
+  CasMissingNodeError,
   casRef,
-  computeCasHash,
+  collectingWriter,
+  hydrateCasRead,
   parseCasRef,
+  persistCasMapNodes,
+  stagedWriter,
+  type CasMapPendingNode,
+  type CasMapWriter,
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
@@ -141,20 +148,7 @@ export interface ExecutionStateView {
   readonly partitions: readonly ExecutionViewPartition[]
 }
 
-export class ExecutionMissingDependencyError extends Error {
-  readonly code = 'EXECUTION_MISSING_DEPENDENCY'
-  constructor(readonly hash: string, readonly partition: CasPartition | 'any') {
-    super(`EXECUTION_MISSING_DEPENDENCY: ${hash}`)
-    this.name = 'ExecutionMissingDependencyError'
-  }
-}
-
-const EXEC_TAG = 'chronolog-exec/v3'
-const OPS_ROOT_TAG = 'chronolog-exec-ops/v2'
-const OPS_BUCKET_TAG = 'chronolog-exec-ops-bucket/v2'
-const HANDLES_ROOT_TAG = 'chronolog-exec-handles/v2'
-const HANDLES_BUCKET_TAG = 'chronolog-exec-handles-bucket/v3'
-const BUCKETS = 256
+const EXEC_TAG = 'chronolog-exec/v4'
 const HEX = /^[0-9a-f]{64}$/u
 const DECIMAL = /^(?:0|[1-9][0-9]*)$/u
 const MAX_INT64 = (1n << 63n) - 1n
@@ -162,12 +156,6 @@ const MAX_INT64 = (1n << 63n) - 1n
 const readPartitionOf = (id: string): CasPartition | 'any' => id === 'public' ? 'public' : 'any'
 const writePartitionOf = (id: string): CasPartition => id === 'public' ? 'public' : 'private'
 const invalid = (): never => { throw new Error('EXECUTION_STATE_INVALID') }
-
-function bucketOf(key: string): number {
-  let h = 0x811c9dc5
-  for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 0x01000193) }
-  return (h >>> 0) % BUCKETS
-}
 
 function assertHex32(value: unknown): string {
   if (typeof value !== 'string' || !HEX.test(value)) return invalid()
@@ -264,39 +252,6 @@ function decodeReceipt(opId: string, raw: unknown): ExecutionReceipt {
   }
 }
 
-function encodeOpsBucket(entries: ReadonlyMap<string, OpExecutionEntry>): Uint8Array {
-  const keys = [...entries.keys()].sort()
-  const list: CborValue[] = keys.map(opId => {
-    const entry = entries.get(opId)!
-    return [
-      hexToBytes(assertHex32(opId)),
-      entry.receipt === undefined ? null : encodeReceipt(opId, entry.receipt),
-      entry.effect === undefined ? null : encodeEffect(entry.effect),
-    ]
-  })
-  return encodeCanonicalCbor([OPS_BUCKET_TAG, list])
-}
-
-function decodeOpsBucket(bytes: Uint8Array): Map<string, OpExecutionEntry> {
-  const raw = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
-  if (!Array.isArray(raw) || raw.length !== 2 || raw[0] !== OPS_BUCKET_TAG || !Array.isArray(raw[1])) return invalid()
-  const out = new Map<string, OpExecutionEntry>()
-  let prev = ''
-  for (const item of raw[1]) {
-    if (!Array.isArray(item) || item.length !== 3) return invalid()
-    const opId = assertBytes32(item[0])
-    if (prev.length > 0 && prev >= opId) return invalid()
-    prev = opId
-    const receipt = item[1] === null ? undefined : decodeReceipt(opId, item[1])
-    const effect = item[2] === null ? undefined : decodeEffect(item[2])
-    out.set(opId, {
-      ...(receipt === undefined ? {} : { receipt }),
-      ...(effect === undefined ? {} : { effect }),
-    })
-  }
-  return out
-}
-
 /** Keep persisted and live request bindings equally complete, including worker projections. */
 function completeHandleEntry(
   opId: string | undefined,
@@ -311,71 +266,40 @@ function completeHandleEntry(
   return { opId: assertHex32(opId), payload: assertHex32(payload), ...(effect === undefined ? {} : { effect }) }
 }
 
-function encodeHandlesBucket(entries: ReadonlyMap<string, HandleExecutionEntry>): Uint8Array {
-  const keys = [...entries.keys()].sort()
-  const list: CborValue[] = keys.map(handle => {
-    const value = entries.get(handle)!
+/** Op id -> receipt/effect (`chronolog-cas-map/v1`, kind `exec-op`). */
+const OPS = new CasMap<OpExecutionEntry>({
+  kind: 'exec-op',
+  encode: (opId, entry) => [
+    entry.receipt === undefined ? null : encodeReceipt(opId, entry.receipt),
+    entry.effect === undefined ? null : encodeEffect(entry.effect),
+  ],
+  decode: (opId, item) => {
+    if (!Array.isArray(item) || item.length !== 2) return invalid()
+    const receipt = item[0] === null ? undefined : decodeReceipt(opId, item[0])
+    const effect = item[1] === null ? undefined : decodeEffect(item[1])
+    return { ...(receipt === undefined ? {} : { receipt }), ...(effect === undefined ? {} : { effect }) }
+  },
+})
+
+/** Request handle -> binding/effect (`chronolog-cas-map/v1`, kind `exec-handle`). */
+const HANDLES = new CasMap<HandleExecutionEntry>({
+  kind: 'exec-handle',
+  encode: (_handle, value) => {
     const entry = completeHandleEntry(value.opId, value.payload, value.effect)
     return [
-      hexToBytes(assertHex32(handle)),
       entry.opId === undefined ? null : hexToBytes(assertHex32(entry.opId)),
       entry.effect === undefined ? null : encodeEffect(entry.effect),
       entry.payload === undefined ? null : hexToBytes(assertHex32(entry.payload)),
     ]
-  })
-  return encodeCanonicalCbor([HANDLES_BUCKET_TAG, list])
-}
-
-function decodeHandlesBucket(bytes: Uint8Array): Map<string, HandleExecutionEntry> {
-  const raw = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
-  if (!Array.isArray(raw) || raw.length !== 2 || raw[0] !== HANDLES_BUCKET_TAG || !Array.isArray(raw[1])) return invalid()
-  const out = new Map<string, HandleExecutionEntry>()
-  let prev = ''
-  for (const item of raw[1]) {
-    if (!Array.isArray(item) || item.length !== 4) return invalid()
-    const handle = assertBytes32(item[0])
-    if (prev.length > 0 && prev >= handle) return invalid()
-    prev = handle
-    const opId = item[1] === null ? undefined : assertBytes32(item[1])
-    const effect = item[2] === null ? undefined : decodeEffect(item[2])
-    const payload = item[3] === null ? undefined : assertBytes32(item[3])
-    out.set(handle, completeHandleEntry(opId, payload, effect))
-  }
-  return out
-}
-
-function encodeBucketRoot(tag: string, hashes: readonly (string | null)[]): { readonly bytes: Uint8Array; readonly links: readonly string[] } {
-  const pairs: CborValue[] = []
-  const links: string[] = []
-  for (let b = 0; b < BUCKETS; b++) {
-    const hash = hashes[b]
-    if (hash === null || hash === undefined) continue
-    pairs.push([BigInt(b), hexToBytes(hash)])
-    links.push(hash)
-  }
-  const sortedLinks = [...new Set(links)].sort()
-  return { bytes: encodeCanonicalCbor([tag, pairs]), links: sortedLinks }
-}
-
-function decodeBucketRoot(tag: string, bytes: Uint8Array, nodeLinks: readonly string[]): (string | null)[] {
-  const raw = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
-  if (!Array.isArray(raw) || raw.length !== 2 || raw[0] !== tag || !Array.isArray(raw[1])) return invalid()
-  const hashes = new Array<string | null>(BUCKETS).fill(null)
-  const expected: string[] = []
-  let prev = -1
-  for (const item of raw[1]) {
-    if (!Array.isArray(item) || item.length !== 2) return invalid()
-    const index = assertNonNegSafeInt(item[0])
-    if (index >= BUCKETS || index <= prev) return invalid()
-    prev = index
-    const hash = assertBytes32(item[1])
-    hashes[index] = hash
-    expected.push(hash)
-  }
-  const sortedLinks = [...new Set(expected)].sort()
-  if (nodeLinks.length !== sortedLinks.length || nodeLinks.some((l, i) => l !== sortedLinks[i])) return invalid()
-  return hashes
-}
+  },
+  decode: (_handle, item) => {
+    if (!Array.isArray(item) || item.length !== 3) return invalid()
+    const opId = item[0] === null ? undefined : assertBytes32(item[0])
+    const effect = item[1] === null ? undefined : decodeEffect(item[1])
+    const payload = item[2] === null ? undefined : assertBytes32(item[2])
+    return completeHandleEntry(opId, payload, effect)
+  },
+})
 
 function encodeDescriptor(desc: ExecutionPartitionDescriptor): { readonly bytes: Uint8Array; readonly links: readonly string[] } {
   const opsHash = desc.opsRoot === null ? null : parseCasRef(desc.opsRoot)
@@ -449,35 +373,16 @@ function decodeDescriptor(bytes: Uint8Array, nodeLinks: readonly string[]): Exec
   }
 }
 
-// Per-CAS WeakMap caches: automatically garbage-collected when the CAS closes; never process-global.
-interface PerCasCache {
-  readonly descriptors: Map<string, ExecutionPartitionDescriptor>
-  readonly bucketRoots: Map<string, readonly (string | null)[]>
-  readonly opsBuckets: Map<string, ReadonlyMap<string, OpExecutionEntry>>
-  readonly handlesBuckets: Map<string, ReadonlyMap<string, HandleExecutionEntry>>
-}
-const casCaches = new WeakMap<ContentAddressedStore, PerCasCache>()
+// Decoded descriptors per CAS (collected with it, never process-global). Map nodes have their own cache in `CasMap`.
+const descriptorCaches = new WeakMap<ContentAddressedStore, Map<string, ExecutionPartitionDescriptor>>()
 const MAX_CACHE = 1024
 
-function cacheFor(cas: ContentAddressedStore): PerCasCache {
-  let c = casCaches.get(cas)
-  if (c === undefined) {
-    c = { descriptors: new Map(), bucketRoots: new Map(), opsBuckets: new Map(), handlesBuckets: new Map() }
-    casCaches.set(cas, c)
-  }
-  return c
-}
-
-function lruSet<V>(map: Map<string, V>, key: string, value: V): void {
-  map.delete(key)
-  map.set(key, value)
-  if (map.size > MAX_CACHE) map.delete(map.keys().next().value!)
-}
-
-function readNodeSync(cas: ContentAddressedStore, hash: string, partition: CasPartition | 'any') {
-  const node = cas.getSync(hash, partition)
-  if (node === null) throw new ExecutionMissingDependencyError(hash, partition)
-  return node
+function rememberDescriptor(cas: ContentAddressedStore, hash: string, desc: ExecutionPartitionDescriptor): void {
+  let cache = descriptorCaches.get(cas)
+  if (cache === undefined) { cache = new Map(); descriptorCaches.set(cas, cache) }
+  cache.delete(hash)
+  cache.set(hash, desc)
+  if (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value!)
 }
 
 export function readExecutionPartitionSync(
@@ -486,59 +391,17 @@ export function readExecutionPartitionSync(
   partition: CasPartition | 'any' = 'any',
 ): ExecutionPartitionDescriptor {
   const hash = parseCasRef(ref)
-  const node = readNodeSync(cas, hash, partition)
-  const cache = cacheFor(cas).descriptors
-  const hit = cache.get(hash)
+  const node = cas.getSync(hash, partition)
+  if (node === null) throw new CasMissingNodeError(hash, partition)
+  const hit = descriptorCaches.get(cas)?.get(hash)
   if (hit !== undefined) return hit
   const decoded = decodeDescriptor(node.bytes, node.links)
-  lruSet(cache, hash, decoded)
+  rememberDescriptor(cas, hash, decoded)
   return decoded
 }
 
-function readBucketRootSync(
-  cas: ContentAddressedStore,
-  ref: string,
-  tag: string,
-  partition: CasPartition | 'any',
-): readonly (string | null)[] {
-  const hash = parseCasRef(ref)
-  const node = readNodeSync(cas, hash, partition)
-  const cache = cacheFor(cas).bucketRoots
-  const key = `${tag}:${hash}`
-  const hit = cache.get(key)
-  if (hit !== undefined) return hit
-  const decoded = decodeBucketRoot(tag, node.bytes, node.links)
-  lruSet(cache, key, decoded)
-  return decoded
-}
-
-function readOpsBucketSync(
-  cas: ContentAddressedStore,
-  hash: string,
-  partition: CasPartition | 'any',
-): ReadonlyMap<string, OpExecutionEntry> {
-  const node = readNodeSync(cas, hash, partition)
-  const cache = cacheFor(cas).opsBuckets
-  const hit = cache.get(hash)
-  if (hit !== undefined) return hit
-  const decoded = decodeOpsBucket(node.bytes)
-  lruSet(cache, hash, decoded)
-  return decoded
-}
-
-function readHandlesBucketSync(
-  cas: ContentAddressedStore,
-  hash: string,
-  partition: CasPartition | 'any',
-): ReadonlyMap<string, HandleExecutionEntry> {
-  const node = readNodeSync(cas, hash, partition)
-  const cache = cacheFor(cas).handlesBuckets
-  const hit = cache.get(hash)
-  if (hit !== undefined) return hit
-  const decoded = decodeHandlesBucket(node.bytes)
-  lruSet(cache, hash, decoded)
-  return decoded
-}
+const rootHash = (ref: string | null): string | null => ref === null ? null : parseCasRef(ref)
+const rootRef = (hash: string | null): string | null => hash === null ? null : casRef(hash)
 
 export interface ExecutionMark {
   readonly opsUndo: number
@@ -548,25 +411,25 @@ export interface ExecutionMark {
   readonly epochUndo: number
 }
 
+/** A map node staged (`putSync`) but not yet known durable. */
+type PendingNodes = Map<string, CasMapPendingNode>
+
 /**
- * In-memory live execution partition over lazy 256-bucket CAS bases.
+ * In-memory live execution partition over lazy `chronolog-cas-map/v1` bases.
  * - Zero CAS writes, CBOR encodes, or SHA-256 calls during op replay.
  * - O(1) synchronous reads for topicHeads, authorHeads, epochCounts, and recent ops/handles.
- * - At most 1 single CAS bucket read on cold historical op/handle lookup.
+ * - A cold historical op/handle lookup reads one map path (no sibling prefetch).
  * - O(changed) mark/rewind for rejected or suspended ops.
- * - Commits ONLY dirty buckets once per batch / snapshot / checkpoint.
+ * - Staging rewrites only the map paths of keys changed since the last stage.
  */
 export class LiveExecutionPartition {
   readonly #cas: ContentAddressedStore
   readonly #readPartition: CasPartition | 'any'
-  readonly #opsBaseHashes: readonly (string | null)[]
-  readonly #handlesBaseHashes: readonly (string | null)[]
-  readonly #opsBase: (ReadonlyMap<string, OpExecutionEntry> | null)[]
-  readonly #handlesBase: (ReadonlyMap<string, HandleExecutionEntry> | null)[]
+  /** Map roots at load: every key without a live entry reads its value here. */
+  readonly #baseOps: string | null
+  readonly #baseHandles: string | null
   readonly #liveOps = new Map<string, OpExecutionEntry>()
-  readonly #liveOpsByBucket: Set<string>[] = Array.from({ length: BUCKETS }, () => new Set<string>())
   readonly #liveHandles = new Map<string, HandleExecutionEntry>()
-  readonly #liveHandlesByBucket: Set<string>[] = Array.from({ length: BUCKETS }, () => new Set<string>())
   readonly #topicHeads = new Map<string, string>()
   readonly #authorHeads = new Map<string, ExecutionStamp>()
   readonly #epochCounts = new Map<string, number>()
@@ -577,14 +440,13 @@ export class LiveExecutionPartition {
   readonly #authorUndo: { readonly key: string; readonly prev: ExecutionStamp | undefined }[] = []
   readonly #epochUndo: { readonly key: string; readonly prev: number | undefined }[] = []
 
-  readonly #dirtyOps = new Set<number>()
-  readonly #dirtyHandles = new Set<number>()
-  #opsHashes: (string | null)[]
-  #handlesHashes: (string | null)[]
-  #durableOps: (string | null)[]
-  #durableHandles: (string | null)[]
-  #opsRootHash: string | null
-  #handlesRootHash: string | null
+  /** Keys whose value changed since the map roots below were written. */
+  #dirtyOps = new Set<string>()
+  #dirtyHandles = new Set<string>()
+  /** Map roots of the content as of the last stage (or load). */
+  #opsRoot: string | null
+  #handlesRoot: string | null
+  #pending: PendingNodes = new Map()
   #cachedRootRef: string | null
   #registersDirty = false
   /** Root of the last stage (or of the load): its content is base plus live entries at that time. */
@@ -601,82 +463,53 @@ export class LiveExecutionPartition {
   private constructor(
     cas: ContentAddressedStore,
     readPartition: CasPartition | 'any',
-    opsBaseHashes: readonly (string | null)[],
-    handlesBaseHashes: readonly (string | null)[],
-    opsBase: (ReadonlyMap<string, OpExecutionEntry> | null)[],
-    handlesBase: (ReadonlyMap<string, HandleExecutionEntry> | null)[],
-    opsRootHash: string | null,
-    handlesRootHash: string | null,
-    rootRef: string | null,
+    baseOps: string | null,
+    baseHandles: string | null,
+    root: string | null,
     topicHeads: Readonly<Record<string, string>>,
     authorHeads: Readonly<Record<string, ExecutionStamp>>,
     epochCounts: Readonly<Record<string, number>>,
   ) {
     this.#cas = cas
     this.#readPartition = readPartition
-    this.#opsBaseHashes = opsBaseHashes
-    this.#handlesBaseHashes = handlesBaseHashes
-    this.#opsBase = opsBase
-    this.#handlesBase = handlesBase
-    this.#opsHashes = opsBaseHashes.slice()
-    this.#handlesHashes = handlesBaseHashes.slice()
-    this.#durableOps = opsBaseHashes.slice()
-    this.#durableHandles = handlesBaseHashes.slice()
-    this.#opsRootHash = opsRootHash
-    this.#handlesRootHash = handlesRootHash
-    this.#cachedRootRef = rootRef
-    this.#stagedRoot = rootRef
+    this.#baseOps = baseOps
+    this.#baseHandles = baseHandles
+    this.#opsRoot = baseOps
+    this.#handlesRoot = baseHandles
+    this.#cachedRootRef = root
+    this.#stagedRoot = root
     for (const [k, v] of Object.entries(topicHeads)) this.#topicHeads.set(k, v)
     for (const [k, v] of Object.entries(authorHeads)) this.#authorHeads.set(k, v)
     for (const [k, v] of Object.entries(epochCounts)) this.#epochCounts.set(k, v)
   }
 
   static empty(cas: ContentAddressedStore, partitionId: string): LiveExecutionPartition {
-    const emptyHashes = new Array<string | null>(BUCKETS).fill(null)
-    const emptyBase = new Array<null>(BUCKETS).fill(null)
-    return new LiveExecutionPartition(cas, readPartitionOf(partitionId), emptyHashes, emptyHashes, emptyBase.slice(), emptyBase.slice(), null, null, null, {}, {}, {})
+    return new LiveExecutionPartition(cas, readPartitionOf(partitionId), null, null, null, {}, {}, {})
   }
 
-  static loadSync(cas: ContentAddressedStore, rootRef: string, partitionId: string): LiveExecutionPartition {
+  static loadSync(cas: ContentAddressedStore, root: string, partitionId: string): LiveExecutionPartition {
     const rp = readPartitionOf(partitionId)
-    const desc = readExecutionPartitionSync(cas, rootRef, rp)
-    const opsBaseHashes = desc.opsRoot === null ? new Array<string | null>(BUCKETS).fill(null) : readBucketRootSync(cas, desc.opsRoot, OPS_ROOT_TAG, rp)
-    const handlesBaseHashes = desc.handlesRoot === null ? new Array<string | null>(BUCKETS).fill(null) : readBucketRootSync(cas, desc.handlesRoot, HANDLES_ROOT_TAG, rp)
-    return new LiveExecutionPartition(
-      cas, rp, opsBaseHashes, handlesBaseHashes,
-      new Array<ReadonlyMap<string, OpExecutionEntry> | null>(BUCKETS).fill(null),
-      new Array<ReadonlyMap<string, HandleExecutionEntry> | null>(BUCKETS).fill(null),
-      desc.opsRoot === null ? null : parseCasRef(desc.opsRoot),
-      desc.handlesRoot === null ? null : parseCasRef(desc.handlesRoot),
-      rootRef,
-      desc.topicHeads, desc.authorHeads, desc.epochCounts,
-    )
+    const desc = readExecutionPartitionSync(cas, root, rp)
+    return new LiveExecutionPartition(cas, rp, rootHash(desc.opsRoot), rootHash(desc.handlesRoot), root, desc.topicHeads, desc.authorHeads, desc.epochCounts)
   }
 
-  static async load(cas: ContentAddressedStore, rootRef: string, partitionId: string): Promise<LiveExecutionPartition> {
-    return hydrateExecutionRead(cas, () => LiveExecutionPartition.loadSync(cas, rootRef, partitionId))
+  static async load(cas: ContentAddressedStore, root: string, partitionId: string): Promise<LiveExecutionPartition> {
+    return hydrateCasRead(cas, () => LiveExecutionPartition.loadSync(cas, root, partitionId))
   }
 
   clone(): LiveExecutionPartition {
     const out = new LiveExecutionPartition(
-      this.#cas, this.#readPartition,
-      this.#opsBaseHashes, this.#handlesBaseHashes,
-      this.#opsBase, this.#handlesBase,
-      this.#opsRootHash, this.#handlesRootHash,
-      this.#cachedRootRef,
-      Object.fromEntries(this.#topicHeads),
-      Object.fromEntries(this.#authorHeads),
-      Object.fromEntries(this.#epochCounts),
+      this.#cas, this.#readPartition, this.#baseOps, this.#baseHandles, this.#cachedRootRef,
+      Object.fromEntries(this.#topicHeads), Object.fromEntries(this.#authorHeads), Object.fromEntries(this.#epochCounts),
     )
-    out.#opsHashes = this.#opsHashes.slice()
-    out.#handlesHashes = this.#handlesHashes.slice()
-    out.#durableOps = this.#durableOps.slice()
-    out.#durableHandles = this.#durableHandles.slice()
+    for (const [k, v] of this.#liveOps) out.#liveOps.set(k, v)
+    for (const [k, v] of this.#liveHandles) out.#liveHandles.set(k, v)
+    out.#dirtyOps = new Set(this.#dirtyOps)
+    out.#dirtyHandles = new Set(this.#dirtyHandles)
+    out.#opsRoot = this.#opsRoot
+    out.#handlesRoot = this.#handlesRoot
+    out.#pending = new Map(this.#pending)
     out.#registersDirty = this.#registersDirty
-    for (const [k, v] of this.#liveOps) { out.#liveOps.set(k, v); out.#liveOpsByBucket[bucketOf(k)]!.add(k) }
-    for (const [k, v] of this.#liveHandles) { out.#liveHandles.set(k, v); out.#liveHandlesByBucket[bucketOf(k)]!.add(k) }
-    for (const b of this.#dirtyOps) out.#dirtyOps.add(b)
-    for (const b of this.#dirtyHandles) out.#dirtyHandles.add(b)
     out.#stagedRoot = this.#stagedRoot
     out.#touchedOps = new Set(this.#touchedOps)
     out.#touchedHandles = new Set(this.#touchedHandles)
@@ -706,18 +539,16 @@ export class LiveExecutionPartition {
     for (let i = m.authorUndo; i < this.#authorUndo.length; i++) this.#touchedAuthors.add(this.#authorUndo[i]!.key)
     while (this.#opsUndo.length > m.opsUndo) {
       const { key, prev } = this.#opsUndo.pop()!
-      const b = bucketOf(key)
-      if (prev === undefined) { this.#liveOps.delete(key); this.#liveOpsByBucket[b]!.delete(key) }
+      if (prev === undefined) this.#liveOps.delete(key)
       else this.#liveOps.set(key, prev)
-      this.#dirtyOps.add(b)
+      this.#dirtyOps.add(key)
       this.#cachedRootRef = null
     }
     while (this.#handlesUndo.length > m.handlesUndo) {
       const { key, prev } = this.#handlesUndo.pop()!
-      const b = bucketOf(key)
-      if (prev === undefined) { this.#liveHandles.delete(key); this.#liveHandlesByBucket[b]!.delete(key) }
+      if (prev === undefined) this.#liveHandles.delete(key)
       else this.#liveHandles.set(key, prev)
-      this.#dirtyHandles.add(b)
+      this.#dirtyHandles.add(key)
       this.#cachedRootRef = null
     }
     while (this.#topicUndo.length > m.topicUndo) {
@@ -744,7 +575,7 @@ export class LiveExecutionPartition {
   }
 
   get isEmpty(): boolean {
-    return this.#opsRootHash === null && this.#handlesRootHash === null &&
+    return this.#opsRoot === null && this.#handlesRoot === null && this.#baseOps === null && this.#baseHandles === null &&
       this.#liveOps.size === 0 && this.#liveHandles.size === 0 &&
       this.#topicHeads.size === 0 && this.#authorHeads.size === 0 && this.#epochCounts.size === 0
   }
@@ -753,68 +584,36 @@ export class LiveExecutionPartition {
   authorHead(author: string): ExecutionStamp | null { return this.#authorHeads.get(author) ?? null }
   epochCount(key: string): number { return this.#epochCounts.get(key) ?? 0 }
 
-  #baseOpsBucketSync(b: number): ReadonlyMap<string, OpExecutionEntry> | null {
-    const hash = this.#opsBaseHashes[b]
-    if (hash === null || hash === undefined) return null
-    let bucket = this.#opsBase[b]
-    if (bucket === null || bucket === undefined) {
-      bucket = readOpsBucketSync(this.#cas, hash, this.#readPartition)
-      this.#opsBase[b] = bucket
-    }
-    return bucket
-  }
-
-  #baseHandlesBucketSync(b: number): ReadonlyMap<string, HandleExecutionEntry> | null {
-    const hash = this.#handlesBaseHashes[b]
-    if (hash === null || hash === undefined) return null
-    let bucket = this.#handlesBase[b]
-    if (bucket === null || bucket === undefined) {
-      bucket = readHandlesBucketSync(this.#cas, hash, this.#readPartition)
-      this.#handlesBase[b] = bucket
-    }
-    return bucket
-  }
-
   opEntrySync(opId: string): OpExecutionEntry | undefined {
-    const live = this.#liveOps.get(opId)
-    if (live !== undefined) return live
-    return this.#baseOpsBucketSync(bucketOf(opId))?.get(opId)
+    return this.#liveOps.get(opId) ?? OPS.getSync(this.#cas, this.#baseOps, opId, this.#readPartition)
   }
 
   handleEntrySync(handle: string): HandleExecutionEntry | undefined {
-    const live = this.#liveHandles.get(handle)
-    if (live !== undefined) return live
-    return this.#baseHandlesBucketSync(bucketOf(handle))?.get(handle)
+    return this.#liveHandles.get(handle) ?? HANDLES.getSync(this.#cas, this.#baseHandles, handle, this.#readPartition)
   }
 
   ensureOp(opId: string): Promise<OpExecutionEntry | undefined> {
-    return hydrateExecutionRead(this.#cas, () => this.opEntrySync(opId))
+    return hydrateCasRead(this.#cas, () => this.opEntrySync(opId))
   }
 
   ensureHandle(handle: string): Promise<HandleExecutionEntry | undefined> {
-    return hydrateExecutionRead(this.#cas, () => this.handleEntrySync(handle))
+    return hydrateCasRead(this.#cas, () => this.handleEntrySync(handle))
   }
 
   setOp(opId: string, entry: OpExecutionEntry): void {
-    const prev = this.#liveOps.get(opId)
-    this.#opsUndo.push({ key: opId, prev })
+    this.#opsUndo.push({ key: opId, prev: this.#liveOps.get(opId) })
     this.#liveOps.set(opId, entry)
     this.#touchedOps.add(opId)
-    const b = bucketOf(opId)
-    this.#liveOpsByBucket[b]!.add(opId)
-    this.#dirtyOps.add(b)
+    this.#dirtyOps.add(opId)
     this.#cachedRootRef = null
   }
 
   setHandle(handle: string, entry: HandleExecutionEntry): void {
     const complete = completeHandleEntry(entry.opId, entry.payload, entry.effect)
-    const prev = this.#liveHandles.get(handle)
-    this.#handlesUndo.push({ key: handle, prev })
+    this.#handlesUndo.push({ key: handle, prev: this.#liveHandles.get(handle) })
     this.#liveHandles.set(handle, complete)
     this.#touchedHandles.add(handle)
-    const b = bucketOf(handle)
-    this.#liveHandlesByBucket[b]!.add(handle)
-    this.#dirtyHandles.add(b)
+    this.#dirtyHandles.add(handle)
     this.#cachedRootRef = null
   }
 
@@ -841,90 +640,64 @@ export class LiveExecutionPartition {
     this.#cachedRootRef = null
   }
 
-  #mergedOpsBucketSync(b: number): Map<string, OpExecutionEntry> {
-    const merged = new Map<string, OpExecutionEntry>(this.#baseOpsBucketSync(b) ?? undefined)
-    for (const key of this.#liveOpsByBucket[b]!) merged.set(key, this.#liveOps.get(key)!)
-    return merged
-  }
-
-  #mergedHandlesBucketSync(b: number): Map<string, HandleExecutionEntry> {
-    const merged = new Map<string, HandleExecutionEntry>(this.#baseHandlesBucketSync(b) ?? undefined)
-    for (const key of this.#liveHandlesByBucket[b]!) merged.set(key, this.#liveHandles.get(key)!)
-    return merged
-  }
-
-  /** Stage only changed buckets + roots + descriptor into CAS (sync, inside replay batch). */
-  stageSync(cas: ContentAddressedStore, writePartition: CasPartition): string {
-    if (this.#cachedRootRef !== null && this.#dirtyOps.size === 0 && this.#dirtyHandles.size === 0 && !this.#registersDirty) {
-      return this.#staged(this.#cachedRootRef)
-    }
-    const opsDirty = this.#dirtyOps.size > 0
-    for (const b of this.#dirtyOps) {
-      const merged = this.#mergedOpsBucketSync(b)
-      if (merged.size === 0) { this.#opsHashes[b] = null; continue }
-      const bytes = encodeOpsBucket(merged)
-      const hash = cas.putSync(bytes, [], writePartition)
-      this.#opsHashes[b] = hash
-      lruSet(cacheFor(cas).opsBuckets, hash, merged)
-    }
-    this.#dirtyOps.clear()
-    if (opsDirty) {
-      const hasAny = this.#opsHashes.some(h => h !== null)
-      if (!hasAny) {
-        this.#opsRootHash = null
-      } else {
-        const { bytes, links } = encodeBucketRoot(OPS_ROOT_TAG, this.#opsHashes)
-        this.#opsRootHash = cas.putSync(bytes, links, writePartition)
-        lruSet(cacheFor(cas).bucketRoots, `${OPS_ROOT_TAG}:${this.#opsRootHash}`, this.#opsHashes.slice())
-      }
-    }
-
-    const handlesDirty = this.#dirtyHandles.size > 0
-    for (const b of this.#dirtyHandles) {
-      const merged = this.#mergedHandlesBucketSync(b)
-      if (merged.size === 0) { this.#handlesHashes[b] = null; continue }
-      const bytes = encodeHandlesBucket(merged)
-      const hash = cas.putSync(bytes, [], writePartition)
-      this.#handlesHashes[b] = hash
-      lruSet(cacheFor(cas).handlesBuckets, hash, merged)
-    }
-    this.#dirtyHandles.clear()
-    if (handlesDirty) {
-      const hasAny = this.#handlesHashes.some(h => h !== null)
-      if (!hasAny) {
-        this.#handlesRootHash = null
-      } else {
-        const { bytes, links } = encodeBucketRoot(HANDLES_ROOT_TAG, this.#handlesHashes)
-        this.#handlesRootHash = cas.putSync(bytes, links, writePartition)
-        lruSet(cacheFor(cas).bucketRoots, `${HANDLES_ROOT_TAG}:${this.#handlesRootHash}`, this.#handlesHashes.slice())
-      }
-    }
-
+  /**
+   * Fold the keys changed since the last stage into both maps and encode the descriptor, writing
+   * every new node through `writer`. Pure until it returns: a missing base node throws before any
+   * field changes, so a hydrating retry starts over cleanly.
+   */
+  #writeSync(writer: CasMapWriter): { readonly ops: string | null; readonly handles: string | null; readonly desc: ExecutionPartitionDescriptor; readonly bytes: Uint8Array; readonly links: readonly string[] } {
+    const rp = this.#readPartition
+    const opChanges = [...this.#dirtyOps].map(key => [key, this.#liveOps.get(key) ?? OPS.getSync(this.#cas, this.#baseOps, key, rp)] as const)
+    const handleChanges = [...this.#dirtyHandles].map(key => [key, this.#liveHandles.get(key) ?? HANDLES.getSync(this.#cas, this.#baseHandles, key, rp)] as const)
+    const ops = OPS.updateSync(this.#cas, this.#opsRoot, opChanges, writer, rp)
+    const handles = HANDLES.updateSync(this.#cas, this.#handlesRoot, handleChanges, writer, rp)
     const desc: ExecutionPartitionDescriptor = {
-      opsRoot: this.#opsRootHash === null ? null : casRef(this.#opsRootHash),
-      handlesRoot: this.#handlesRootHash === null ? null : casRef(this.#handlesRootHash),
+      opsRoot: rootRef(ops),
+      handlesRoot: rootRef(handles),
       topicHeads: Object.fromEntries(this.#topicHeads),
       authorHeads: Object.fromEntries(this.#authorHeads),
       epochCounts: Object.fromEntries(this.#epochCounts),
     }
-    const { bytes, links } = encodeDescriptor(desc)
-    const hash = cas.putSync(bytes, links, writePartition)
-    lruSet(cacheFor(cas).descriptors, hash, desc)
+    return { ops, handles, desc, ...encodeDescriptor(desc) }
+  }
+
+  #adopt(ops: string | null, handles: string | null, descHash: string, desc: ExecutionPartitionDescriptor, cas: ContentAddressedStore): string {
+    this.#opsRoot = ops
+    this.#handlesRoot = handles
+    this.#dirtyOps.clear()
+    this.#dirtyHandles.clear()
     this.#registersDirty = false
-    this.#cachedRootRef = casRef(hash)
+    rememberDescriptor(cas, descHash, desc)
+    this.#cachedRootRef = casRef(descHash)
     return this.#staged(this.#cachedRootRef)
   }
 
-  /** Record `rootRef` as the stage describing the current content. */
-  #staged(rootRef: string): string {
-    this.#stagedRoot = rootRef
+  /** Stage only changed map paths + the descriptor into CAS RAM (sync, inside a replay batch). */
+  stageSync(cas: ContentAddressedStore, writePartition: CasPartition): string {
+    if (this.#cachedRootRef !== null && this.#dirtyOps.size === 0 && this.#dirtyHandles.size === 0 && !this.#registersDirty) {
+      return this.#staged(this.#cachedRootRef)
+    }
+    const written: CasMapPendingNode[] = []
+    const staged = stagedWriter(cas, writePartition)
+    const writer: CasMapWriter = {
+      put: (bytes, links) => { const hash = staged.put(bytes, links); written.push({ hash, bytes, links: [...new Set(links)].sort() }); return hash },
+    }
+    const out = this.#writeSync(writer)
+    for (const node of written) this.#pending.set(node.hash, node)
+    const hash = cas.putSync(out.bytes, out.links, writePartition)
+    return this.#adopt(out.ops, out.handles, hash, out.desc, cas)
+  }
+
+  /** Record `root` as the stage describing the current content. */
+  #staged(root: string): string {
+    this.#stagedRoot = root
     this.#touchedOps.clear()
     this.#touchedHandles.clear()
     this.#touchedTopics.clear()
     this.#touchedAuthors.clear()
     this.#stageMark = this.mark()
     this.#stageStale = false
-    return rootRef
+    return root
   }
 
   /**
@@ -946,87 +719,30 @@ export class LiveExecutionPartition {
     return { root: this.#stagedRoot, ops, handles, topicHeads, authorHeads }
   }
 
-  /** Persist every dirty/non-durable bucket, root, and descriptor durably into CAS. */
+  /**
+   * Persist the current content durably: new map paths, every earlier staged node the current
+   * roots still reach, and the descriptor, all through `cas` (a publication scope owns them).
+   */
   async commitDurable(cas: ContentAddressedStore, writePartition: CasPartition): Promise<string> {
-    const opsChanged = this.#dirtyOps.size > 0
-    for (const b of this.#dirtyOps) {
-      const merged = await hydrateExecutionRead(cas, () => this.#mergedOpsBucketSync(b))
-      if (merged.size === 0) { this.#opsHashes[b] = null; continue }
-      const bytes = encodeOpsBucket(merged)
-      const hash = computeCasHash(bytes, [])
-      this.#opsHashes[b] = hash
-      if (this.#durableOps[b] !== hash) {
-        await cas.put(bytes, [], writePartition)
-        this.#durableOps[b] = hash
-        lruSet(cacheFor(cas).opsBuckets, hash, merged)
-      }
+    const writer = collectingWriter()
+    const out = await hydrateCasRead(this.#cas, () => this.#writeSync(writer))
+    await persistCasMapNodes(cas, writer.nodes.values(), writePartition)
+    // Staged-only nodes the new roots still reach (children before parents).
+    const reached: CasMapPendingNode[] = []
+    const visit = (hash: string | null): void => {
+      if (hash === null) return
+      const node = this.#pending.get(hash)
+      if (node === undefined) return
+      this.#pending.delete(hash)
+      for (const link of node.links) visit(link)
+      reached.push(node)
     }
-    this.#dirtyOps.clear()
-    for (let b = 0; b < BUCKETS; b++) {
-      const h = this.#opsHashes[b]
-      if (h !== null && h !== undefined && this.#durableOps[b] !== h) {
-        const merged = await hydrateExecutionRead(cas, () => this.#mergedOpsBucketSync(b))
-        await cas.put(encodeOpsBucket(merged), [], writePartition)
-        this.#durableOps[b] = h
-      }
-    }
-    if (opsChanged || (this.#opsRootHash !== null && !cas.hasSync(this.#opsRootHash, writePartition))) {
-      const hasAny = this.#opsHashes.some(h => h !== null)
-      if (!hasAny) {
-        this.#opsRootHash = null
-      } else {
-        const { bytes, links } = encodeBucketRoot(OPS_ROOT_TAG, this.#opsHashes)
-        this.#opsRootHash = await cas.put(bytes, links, writePartition)
-        lruSet(cacheFor(cas).bucketRoots, `${OPS_ROOT_TAG}:${this.#opsRootHash}`, this.#opsHashes.slice())
-      }
-    }
-
-    const handlesChanged = this.#dirtyHandles.size > 0
-    for (const b of this.#dirtyHandles) {
-      const merged = await hydrateExecutionRead(cas, () => this.#mergedHandlesBucketSync(b))
-      if (merged.size === 0) { this.#handlesHashes[b] = null; continue }
-      const bytes = encodeHandlesBucket(merged)
-      const hash = computeCasHash(bytes, [])
-      this.#handlesHashes[b] = hash
-      if (this.#durableHandles[b] !== hash) {
-        await cas.put(bytes, [], writePartition)
-        this.#durableHandles[b] = hash
-        lruSet(cacheFor(cas).handlesBuckets, hash, merged)
-      }
-    }
-    this.#dirtyHandles.clear()
-    for (let b = 0; b < BUCKETS; b++) {
-      const h = this.#handlesHashes[b]
-      if (h !== null && h !== undefined && this.#durableHandles[b] !== h) {
-        const merged = await hydrateExecutionRead(cas, () => this.#mergedHandlesBucketSync(b))
-        await cas.put(encodeHandlesBucket(merged), [], writePartition)
-        this.#durableHandles[b] = h
-      }
-    }
-    if (handlesChanged || (this.#handlesRootHash !== null && !cas.hasSync(this.#handlesRootHash, writePartition))) {
-      const hasAny = this.#handlesHashes.some(h => h !== null)
-      if (!hasAny) {
-        this.#handlesRootHash = null
-      } else {
-        const { bytes, links } = encodeBucketRoot(HANDLES_ROOT_TAG, this.#handlesHashes)
-        this.#handlesRootHash = await cas.put(bytes, links, writePartition)
-        lruSet(cacheFor(cas).bucketRoots, `${HANDLES_ROOT_TAG}:${this.#handlesRootHash}`, this.#handlesHashes.slice())
-      }
-    }
-
-    const desc: ExecutionPartitionDescriptor = {
-      opsRoot: this.#opsRootHash === null ? null : casRef(this.#opsRootHash),
-      handlesRoot: this.#handlesRootHash === null ? null : casRef(this.#handlesRootHash),
-      topicHeads: Object.fromEntries(this.#topicHeads),
-      authorHeads: Object.fromEntries(this.#authorHeads),
-      epochCounts: Object.fromEntries(this.#epochCounts),
-    }
-    const { bytes, links } = encodeDescriptor(desc)
-    const hash = await cas.put(bytes, links, writePartition)
-    lruSet(cacheFor(cas).descriptors, hash, desc)
-    this.#registersDirty = false
-    this.#cachedRootRef = casRef(hash)
-    return this.#staged(this.#cachedRootRef)
+    visit(out.ops)
+    visit(out.handles)
+    await persistCasMapNodes(cas, reached, writePartition)
+    this.#pending.clear()
+    const hash = await cas.put(out.bytes, out.links, writePartition)
+    return this.#adopt(out.ops, out.handles, hash, out.desc, cas)
   }
 }
 
@@ -1058,23 +774,13 @@ export function allExecutionView(state: ExecutionState): ExecutionStateView {
 function readOpEntryFromPartitionSync(cas: ContentAddressedStore, item: ExecutionViewPartition, opId: string): OpExecutionEntry | undefined {
   if ('live' in item) return item.live.opEntrySync(opId)
   const rp = readPartitionOf(item.id)
-  const desc = readExecutionPartitionSync(cas, item.root, rp)
-  if (desc.opsRoot === null) return undefined
-  const hashes = readBucketRootSync(cas, desc.opsRoot, OPS_ROOT_TAG, rp)
-  const bucketHash = hashes[bucketOf(opId)]
-  if (bucketHash === null || bucketHash === undefined) return undefined
-  return readOpsBucketSync(cas, bucketHash, rp).get(opId)
+  return OPS.getSync(cas, rootHash(readExecutionPartitionSync(cas, item.root, rp).opsRoot), opId, rp)
 }
 
 function readHandleEntryFromPartitionSync(cas: ContentAddressedStore, item: ExecutionViewPartition, handle: string): HandleExecutionEntry | undefined {
   if ('live' in item) return item.live.handleEntrySync(handle)
   const rp = readPartitionOf(item.id)
-  const desc = readExecutionPartitionSync(cas, item.root, rp)
-  if (desc.handlesRoot === null) return undefined
-  const hashes = readBucketRootSync(cas, desc.handlesRoot, HANDLES_ROOT_TAG, rp)
-  const bucketHash = hashes[bucketOf(handle)]
-  if (bucketHash === null || bucketHash === undefined) return undefined
-  return readHandlesBucketSync(cas, bucketHash, rp).get(handle)
+  return HANDLES.getSync(cas, rootHash(readExecutionPartitionSync(cas, item.root, rp).handlesRoot), handle, rp)
 }
 
 export function executionOpEntry(cas: ContentAddressedStore, view: ExecutionStateView | null, opId: string): OpExecutionEntry | undefined {
@@ -1095,23 +801,12 @@ export function executionHandleEntry(cas: ContentAddressedStore, view: Execution
   return undefined
 }
 
-/** Hydrate just the CAS bucket/descriptor a synchronous execution-state read requests (no bucket-tree prefetch). */
-export async function hydrateExecutionRead<T>(cas: ContentAddressedStore, read: () => T): Promise<T> {
-  const seen = new Set<string>()
-  for (;;) {
-    try { return read() } catch (error) {
-      if (!(error instanceof ExecutionMissingDependencyError) || seen.has(error.hash) || (await cas.get(error.hash, error.partition)) === null) throw error
-      seen.add(error.hash)
-    }
-  }
-}
-
 export function readExecutionReceipt(cas: ContentAddressedStore, view: ExecutionStateView | null, opId: string): Promise<ExecutionReceipt | null> {
-  return hydrateExecutionRead(cas, () => executionReceipt(cas, view, opId))
+  return hydrateCasRead(cas, () => executionReceipt(cas, view, opId))
 }
 
 export function readExecutionHandle(cas: ContentAddressedStore, view: ExecutionStateView | null, handle: string): Promise<HandleExecutionEntry | undefined> {
-  return hydrateExecutionRead(cas, () => executionHandleEntry(cas, view, handle))
+  return hydrateCasRead(cas, () => executionHandleEntry(cas, view, handle))
 }
 
 export function compareExecutionStamps(a: ExecutionStamp, b: ExecutionStamp): number {
@@ -1185,7 +880,7 @@ export function executionHandleEffect(cas: ContentAddressedStore, view: Executio
   return executionHandleEntry(cas, view, handle)?.effect ?? null
 }
 
-/** Write a complete execution partition descriptor (reusing existing bucket roots if supplied). */
+/** Write a complete execution partition descriptor. */
 export async function putExecutionPartition(
   cas: ContentAddressedStore,
   descriptor: ExecutionPartitionDescriptor,
@@ -1194,62 +889,35 @@ export async function putExecutionPartition(
 ): Promise<string> {
   const { bytes, links } = encodeDescriptor(descriptor)
   const hash = await cas.put(bytes, links, partition, options)
-  lruSet(cacheFor(cas).descriptors, hash, descriptor)
+  rememberDescriptor(cas, hash, descriptor)
   return casRef(hash)
 }
 
-/** Write a bucketed `ops` map into CAS; returns null if empty. */
-export async function putExecutionOpsMap(
+async function putMap<V>(map: CasMap<V>, cas: ContentAddressedStore, entries: ReadonlyMap<string, V>, partition: CasPartition, options: { readonly staged?: boolean }): Promise<string | null> {
+  const writer = collectingWriter()
+  const root = map.buildSync(entries, writer)
+  await persistCasMapNodes(cas, writer.nodes.values(), partition, options)
+  return rootRef(root)
+}
+
+/** Write an `ops` map into CAS; returns null if empty. */
+export function putExecutionOpsMap(
   cas: ContentAddressedStore,
   entries: ReadonlyMap<string, OpExecutionEntry>,
   partition: CasPartition,
   options: { readonly staged?: boolean } = {},
 ): Promise<string | null> {
-  if (entries.size === 0) return null
-  const byBucket = new Map<number, Map<string, OpExecutionEntry>>()
-  for (const [opId, entry] of entries) {
-    const b = bucketOf(opId)
-    let bucket = byBucket.get(b)
-    if (bucket === undefined) { bucket = new Map(); byBucket.set(b, bucket) }
-    bucket.set(opId, entry)
-  }
-  const hashes = new Array<string | null>(BUCKETS).fill(null)
-  for (const [b, bucket] of byBucket) {
-    const hash = await cas.put(encodeOpsBucket(bucket), [], partition, options)
-    hashes[b] = hash
-    lruSet(cacheFor(cas).opsBuckets, hash, bucket)
-  }
-  const { bytes, links } = encodeBucketRoot(OPS_ROOT_TAG, hashes)
-  const rootHash = await cas.put(bytes, links, partition, options)
-  lruSet(cacheFor(cas).bucketRoots, `${OPS_ROOT_TAG}:${rootHash}`, hashes)
-  return casRef(rootHash)
+  return putMap(OPS, cas, entries, partition, options)
 }
 
-/** Write a bucketed `handles` map into CAS; returns null if empty. */
-export async function putExecutionHandlesMap(
+/** Write a `handles` map into CAS; returns null if empty. */
+export function putExecutionHandlesMap(
   cas: ContentAddressedStore,
   entries: ReadonlyMap<string, HandleExecutionEntry>,
   partition: CasPartition,
   options: { readonly staged?: boolean } = {},
 ): Promise<string | null> {
-  if (entries.size === 0) return null
-  const byBucket = new Map<number, Map<string, HandleExecutionEntry>>()
-  for (const [handle, entry] of entries) {
-    const b = bucketOf(handle)
-    let bucket = byBucket.get(b)
-    if (bucket === undefined) { bucket = new Map(); byBucket.set(b, bucket) }
-    bucket.set(handle, entry)
-  }
-  const hashes = new Array<string | null>(BUCKETS).fill(null)
-  for (const [b, bucket] of byBucket) {
-    const hash = await cas.put(encodeHandlesBucket(bucket), [], partition, options)
-    hashes[b] = hash
-    lruSet(cacheFor(cas).handlesBuckets, hash, bucket)
-  }
-  const { bytes, links } = encodeBucketRoot(HANDLES_ROOT_TAG, hashes)
-  const rootHash = await cas.put(bytes, links, partition, options)
-  lruSet(cacheFor(cas).bucketRoots, `${HANDLES_ROOT_TAG}:${rootHash}`, hashes)
-  return casRef(rootHash)
+  return putMap(HANDLES, cas, entries, partition, options)
 }
 
 /** Apply execution-state changes to a persisted partition (for tests and branch tooling). */
@@ -1281,7 +949,7 @@ export async function commitExecutionPartition(
   }
   const partition = writePartitionOf(id)
   const nextRoot = options.staged === true
-    ? await hydrateExecutionRead(cas, () => live.stageSync(cas, partition))
+    ? await hydrateCasRead(cas, () => live.stageSync(cas, partition))
     : await live.commitDurable(cas, partition)
   return { ...state, [id]: nextRoot }
 }
@@ -1292,16 +960,7 @@ export async function readAllExecutionOps(
   root: string,
   partition: CasPartition | 'any' = 'any',
 ): Promise<Map<string, OpExecutionEntry>> {
-  const desc = await hydrateExecutionRead(cas, () => readExecutionPartitionSync(cas, root, partition))
-  const out = new Map<string, OpExecutionEntry>()
-  if (desc.opsRoot === null) return out
-  const hashes = await hydrateExecutionRead(cas, () => readBucketRootSync(cas, desc.opsRoot!, OPS_ROOT_TAG, partition))
-  for (const hash of hashes) {
-    if (hash === null) continue
-    const bucket = await hydrateExecutionRead(cas, () => readOpsBucketSync(cas, hash, partition))
-    for (const [k, v] of bucket) out.set(k, v)
-  }
-  return out
+  return hydrateCasRead(cas, () => new Map(OPS.entriesSync(cas, rootHash(readExecutionPartitionSync(cas, root, partition).opsRoot), partition)))
 }
 
 /** Enumerate all `handles` entries for tooling and selective branch projection. */
@@ -1310,14 +969,5 @@ export async function readAllExecutionHandles(
   root: string,
   partition: CasPartition | 'any' = 'any',
 ): Promise<Map<string, HandleExecutionEntry>> {
-  const desc = await hydrateExecutionRead(cas, () => readExecutionPartitionSync(cas, root, partition))
-  const out = new Map<string, HandleExecutionEntry>()
-  if (desc.handlesRoot === null) return out
-  const hashes = await hydrateExecutionRead(cas, () => readBucketRootSync(cas, desc.handlesRoot!, HANDLES_ROOT_TAG, partition))
-  for (const hash of hashes) {
-    if (hash === null) continue
-    const bucket = await hydrateExecutionRead(cas, () => readHandlesBucketSync(cas, hash, partition))
-    for (const [k, v] of bucket) out.set(k, v)
-  }
-  return out
+  return hydrateCasRead(cas, () => new Map(HANDLES.entriesSync(cas, rootHash(readExecutionPartitionSync(cas, root, partition).handlesRoot), partition)))
 }

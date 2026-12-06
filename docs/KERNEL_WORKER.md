@@ -69,7 +69,7 @@ starts its reducer workers shortly after its session opens, so their module load
 evaluates the page Worker's module graph again) never compete with the page's boot.
 
 Each lane runs one invocation at a time, in arrival order. Errors cross by kind:
-`MissingDependencyError` (hash, kind, parent), `ExecutionMissingDependencyError`,
+`MissingDependencyError` (hash, kind, parent), `CasMissingNodeError`,
 `ReducerStuckError`, `OperationalTimeoutError`, otherwise `Error` with its message and name.
 
 ## CAS, missing data and writes

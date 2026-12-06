@@ -36,19 +36,14 @@ import {
   createReplayCheckpoint,
   readReplayHistory,
   createWorkerReducerHost,
-  evaluateBranchRead,
   inProcessReducerHost,
   replayStepProof,
-  resolveBranchForPrincipal,
   serveReducerWorker,
   TopicKernel,
-  type BranchAdmissionMemberLike,
-  type BranchPolicyLike,
-  type BranchReadPrincipal,
-  type BranchStateLike,
   type ReducerWorkerEndpoint,
   type WorkerReducerHost,
 } from '@chronolog/materializer'
+import { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchPolicyLike, type BranchReadPrincipal, type BranchStateLike } from '@chronolog/protocol'
 import {
   createApplicationSession,
   createLogGenesis,
@@ -648,11 +643,11 @@ describe('Upstream Verification 3 — Branch ACL TS↔QuickJS differential fuzzi
     const protoNames = ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']
     const tsState: BranchStateLike = { defaultBranch: 'main', branches: {}, routes: { 'account:evil': 'toString' } }
     for (const bad of protoNames) {
-      expect(evaluateBranchRead(tsState, bad, {})).toEqual({ allowed: false, hidden: true })
+      expect(evaluateBranchRead(tsState, bad, {}, branchAdmissionFromMembers([]))).toEqual({ allowed: false, hidden: true })
       expect((await session.query('$publications', { kind: 'canRead', branch: bad, principal: {} })).value).toEqual({ allowed: false, hidden: true })
       expect((await session.query('$publications', { branch: bad })).value).toMatchObject({ revision: 0, current: null })
     }
-    expect(resolveBranchForPrincipal(tsState, { accountId: 'evil' }).branch).toBe('main')
+    expect(resolveBranchForPrincipal(tsState, { accountId: 'evil' }, branchAdmissionFromMembers([])).branch).toBe('main')
   })
 
   it('fast-check: TS evaluateBranchRead & resolveBranchForPrincipal match QuickJS chronolog/publications 1-to-1 across randomized policies, bucketed/flat $admission.members, and principals', async () => {
@@ -822,7 +817,7 @@ describe('Upstream Verification 3 — Branch ACL TS↔QuickJS differential fuzzi
             branches: tsBranches,
             routes: routesObj,
           }
-          const tsCanRead = evaluateBranchRead(tsState, scenario.queryBranch, scenario.principal, uniqueMembers)
+          const tsCanRead = evaluateBranchRead(tsState, scenario.queryBranch, scenario.principal, branchAdmissionFromMembers(uniqueMembers))
           const vmCanRead = await kernel.query('$publications', {
             kind: 'canRead',
             branch: scenario.queryBranch,
@@ -830,10 +825,7 @@ describe('Upstream Verification 3 — Branch ACL TS↔QuickJS differential fuzzi
           })
           expect(vmCanRead).toEqual(tsCanRead)
 
-          const tsResolve = resolveBranchForPrincipal(tsState, scenario.principal, {
-            members: uniqueMembers,
-            ...(scenario.availableBranches === undefined ? {} : { availableBranches: scenario.availableBranches }),
-          })
+          const tsResolve = resolveBranchForPrincipal(tsState, scenario.principal, branchAdmissionFromMembers(uniqueMembers), scenario.availableBranches)
           const vmResolve = await kernel.query('$publications', {
             kind: 'resolveBranch',
             principal: scenario.principal as unknown as JsonValue,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, utf8 } from '@chronolog/canonical'
 import { encodeRecord } from '@chronolog/authority'
 import {
   assertValidReducersConfig, DEFAULT_RUNTIME_MANIFEST, effectiveGenesisHash, generateSigningKeyPair, genesisLogId,
@@ -60,15 +60,23 @@ function base(checkpoint: ReplayCheckpoint): ReplayCheckpointBase {
 
 async function removeSignedBody(cas: ContentAddressedStore, checkpoint: ReplayCheckpoint, opId: string): Promise<void> {
   const index = await readReplayHistoryIndex(cas, checkpoint.historyRef)
-  let h = 0x811c9dc5
-  for (let i = 0; i < opId.length; i++) { h ^= opId.charCodeAt(i); h = Math.imul(h, 0x01000193) }
-  const bucketHash = index.buckets[(h >>> 0) % 256]
-  expect(bucketHash).not.toBeNull()
-  const bucketNode = await cas.get(bucketHash!)
-  expect(bucketNode).not.toBeNull()
-  // Delete every signed-op body node linked by this bucket so readReplayHistory fails while headers remain readable.
-  await cas.deleteNodes(bucketNode!.links, 'public')
-  await cas.deleteNodes(bucketNode!.links, 'private')
+  expect(index.ops).not.toBeNull()
+  // Walk the op map down to the leaf holding `opId`; its links are the signed-op body nodes.
+  let hash = index.ops!
+  for (let depth = 0; ; depth++) {
+    const node = await cas.get(hash)
+    expect(node).not.toBeNull()
+    const raw = assertCanonicalCbor(node!.bytes, DEFAULT_DECODE_LIMITS) as unknown[]
+    if (raw[2] === 0n) {
+      // Delete every body this leaf links so readReplayHistory fails while headers remain readable.
+      await cas.deleteNodes(node!.links, 'public')
+      await cas.deleteNodes(node!.links, 'private')
+      return
+    }
+    const child = (raw[3] as [bigint, Uint8Array, bigint][]).find(([nibble]) => nibble === BigInt(parseInt(opId[depth]!, 16)))
+    expect(child).toBeDefined()
+    hash = bytesToHex(child![1])
+  }
 }
 
 async function evaluate(cas: ContentAddressedStore, computation: ComputationResult, partition: 'public' | 'private' = 'public') {

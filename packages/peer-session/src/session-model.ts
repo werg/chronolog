@@ -10,7 +10,7 @@ import type { KernelOperationInput, KernelOperationOrder } from '@chronolog/mate
 import type { CasPartition } from '@chronolog/records'
 import type { EpochKeyBox, KeysPolicy } from './genesis.js'
 import type { RetentionEvidence } from './operation.js'
-import type { KeyedMap } from './keyed-map.js'
+import type { KeyedMap } from '@chronolog/protocol'
 import type { ApplicationEvent } from './session-types.js'
 
 export interface SessionCasNode {

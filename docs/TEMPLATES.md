@@ -98,7 +98,7 @@ For the **outer shell** (the Chronolog runtime itself), inspect `CHRONOLOG_RUNTI
 `TopicKernel` rejects unsupported JS or builtin versions with
 `UnsupportedReducerRuntimeError`. The current profile is
 `quickjs-ng@0.32.0-chronolog.4`, with named application commands/queries, explicit SQLite CAS
-references and `chronolog-exec/v3` continuation state. This pre-public transition provides no
+references and `chronolog-exec/v4` continuation state. This pre-public transition provides no
 legacy decoder or automatic rewrite of old application intent. Create fresh definitions with
 the current pins, or declare an explicit reviewed state migration when preserving application
 state is required. Ordinary template sync updates module pins within a log's existing runtime.

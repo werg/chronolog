@@ -6,7 +6,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { TopicKernel, type KernelOperationInput } from '@chronolog/materializer'
 import { CHRONOLOGICAL_INTERPRETATION, deriveInterpretation } from '../../materializer/src/interpretation-program.js'
 import { QuickJsSandbox } from '../../materializer/src/quickjs-sandbox.js'
-import { STD_INTERPRETATION_SOURCE } from '../../materializer/src/std/interpretation.js'
+import { standardProgramSource } from '../../materializer/src/std-modules.js'
 
 async function fixture(interpreter?: string) {
   const store = new MemoryBytesStore()
@@ -22,7 +22,7 @@ async function fixture(interpreter?: string) {
       return { state, allowed: ctx.views.allowed ?? null };
     }
   }`), [], 'public')
-  const program = await cas.put(utf8(interpreter ?? STD_INTERPRETATION_SOURCE), [], 'public')
+  const program = await cas.put(utf8(interpreter ?? standardProgramSource('chronolog/interpretation')), [], 'public')
   const genesis: LogGenesis = {
     version: 1, privateLog: false,
     interpretation: { module: `cas:sha256-${program}`, export: interpreter === undefined ? 'chronological' : 'default' },

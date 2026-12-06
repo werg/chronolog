@@ -5,7 +5,7 @@ import { ContentAddressedStore, decodeCasNode, MemoryBytesStore, parseCasRef, ty
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
 import { createApplicationSession } from './runtime.js'
-import { keyedMapGet } from './keyed-map.js'
+import { keyedMapGet } from '@chronolog/protocol'
 import { readLockboxFromSet, resolveGrantedBox } from './lockbox-set.js'
 
 function treeMutation(change: BytesStoreMutation): boolean {

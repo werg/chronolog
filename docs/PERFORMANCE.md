@@ -116,9 +116,9 @@ removed most of that term (below).
 **Signature verification after the PQ cutover.** The current verifier is the portable FIPS 204 ML-DSA-65 implementation, with a bounded digest-keyed memo shared by asynchronous entrypoints and synchronous reducers. `pnpm test:mldsa65-differential` checks it against native OpenSSL; the old curve-specific benchmark and differential harness have been removed. Re-measure signing, verification, cold merge and large-group costs with full-size PQ keys.
 
 **Bucketed keyed maps.** `$admission.members` and each flat epoch's `boxes` are stored as
-`{ [pk.slice(0, 2)]: { [pk]: record } }` (CRDT contract, "Member and lockbox maps"; helpers in
-`std/keyed-map.ts`, spliced into `chronolog/admission` and `chronolog/groups` so no extra module
-loads). A one-member change copies and re-hashes one bucket (about N/256 entries) plus the bucket
+`{ [pk.slice(0, 2)]: { [pk]: record } }` (CRDT contract, "Member and lockbox maps"; one
+implementation, `protocol/src/keyed-map.ts`, used by host code and bundled into `chronolog/admission`
+and `chronolog/groups` so no extra module loads). A one-member change copies and re-hashes one bucket (about N/256 entries) plus the bucket
 index (at most 256 entries) instead of the N-entry map. Lookups try the bucket and then the flat
 key, both O(1). The write path reads only the bucket index's keys to decide whether a map still
 holds flat keys. `admission.bench.ts --pq` (fresh device merging N admissions, each with its

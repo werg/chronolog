@@ -43,7 +43,7 @@ import { decodeDerivationNode, derivationInput, parseCasRef, type ContentAddress
 import type { ApplicationDevice } from './device.js'
 import type { FactStore } from './fact-store.js'
 import type { KeyGroups } from './key-groups.js'
-import { keyedMapEntries, type KeyedMap } from './keyed-map.js'
+import { keyedMapEntries, type KeyedMap } from '@chronolog/protocol'
 import { createLogGenesis } from './genesis.js'
 import { createBranchGenesis, inspectBranch, type BranchCheckpoint, type BranchInfo, type CreatedLogBranch, type ForkOptions, type LogTargetPolicy } from './branches.js'
 import { inputOwnership } from './cas-ownership.js'

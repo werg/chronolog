@@ -15,15 +15,11 @@ import {
 } from '@chronolog/protocol'
 import { computeCasHash, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
-  evaluateBranchRead,
   QuickJsSandbox,
   REPLAY_ENGINE_REF,
-  resolveBranchForPrincipal,
   TopicKernel,
-  type BranchAdmissionMemberLike,
-  type BranchReadPrincipal,
-  type BranchStateLike,
 } from '@chronolog/materializer'
+import { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchReadPrincipal, type BranchStateLike } from '@chronolog/protocol'
 import {
   createLogGenesis,
   createApplicationSession,
@@ -592,8 +588,8 @@ describe('Layer 3 — Upgrade Primitives & Recent Invariant Properties (fast-che
           const stranger: BranchReadPrincipal = isAnonymous
             ? { isAnonymous: true }
             : { accountId: 'acc-stranger', keys: [pkStranger], isAnonymous: false }
-          const canRead = evaluateBranchRead(state, 'main', stranger, members)
-          const resolved = resolveBranchForPrincipal(state, stranger, { members })
+          const canRead = evaluateBranchRead(state, 'main', stranger, branchAdmissionFromMembers(members))
+          const resolved = resolveBranchForPrincipal(state, stranger, branchAdmissionFromMembers(members))
 
           const shouldAllow = mode === 'members' && !isAnonymous
           expect(canRead.allowed).toBe(shouldAllow)
@@ -606,7 +602,7 @@ describe('Layer 3 — Upgrade Primitives & Recent Invariant Properties (fast-che
           }
 
           // Unknown branch always fails closed and hidden.
-          expect(evaluateBranchRead(state, 'nonexistent', { isOwner: true }, members)).toEqual({ allowed: false, hidden: true })
+          expect(evaluateBranchRead(state, 'nonexistent', { isOwner: true }, branchAdmissionFromMembers(members))).toEqual({ allowed: false, hidden: true })
         },
       ),
       { numRuns: 30 },

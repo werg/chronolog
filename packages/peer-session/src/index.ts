@@ -76,7 +76,7 @@ export * from '@chronolog/authority'
  * Read them in the realm that runs the session (its Worker).
  */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-export { keyedMapEntries, keyedMapGet, keyedMapKeys, type KeyedMap } from './keyed-map.js'
+export { keyedMapEntries, keyedMapGet, keyedMapKeys, keyedMapPut, keyedMapDelete, keyedMapFrom, type KeyedMap } from '@chronolog/protocol'
 export { CAS_GRANT_MIN_HOLDERS, INLINE_LOCKBOX_BYTES, LOCKBOX_BUCKET_FORMAT, LOCKBOX_GRANT_FORMAT, LOCKBOX_SET_FORMAT, readLockboxFromSet, resolveGrantedBox, writeLockboxGrant, writeLockboxSet } from './lockbox-set.js'
 export {
   bytesToHex,

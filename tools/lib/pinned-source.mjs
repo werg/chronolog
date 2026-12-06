@@ -6,8 +6,11 @@ import { fileURLToPath, URL } from 'node:url';
 
 export const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
 
-/** Bundle auditable ordinary sources into one pinned ESM module. Only declared builtins remain. */
-export async function bundlePinnedSource({ entryPoint, source, modules = {}, overrides = {} }) {
+/**
+ * Bundle auditable ordinary sources into one pinned ESM module. Only `chronolog:*` builtins remain
+ * imports; `chronolog/*` programs are inlined from `modules`, or with `external` stay runtime imports.
+ */
+export async function bundlePinnedSource({ entryPoint, source, modules = {}, overrides = {}, external = false }) {
   const absoluteOverrides = new Map(Object.entries(overrides).map(([name, text]) => [resolve(repositoryRoot, name), text]));
   const compiled = await build({
     absWorkingDir: repositoryRoot, bundle: true, write: false, format: 'esm', platform: 'neutral',
@@ -20,6 +23,7 @@ export async function bundlePinnedSource({ entryPoint, source, modules = {}, ove
       setup(builder) {
         builder.onResolve({ filter: /^chronolog:/ }, args => ({ path: args.path, external: true }));
         builder.onResolve({ filter: /^chronolog\// }, args => {
+          if (external) return { path: args.path, external: true };
           if (!Object.hasOwn(modules, args.path)) throw Error('PINNED_MODULE_UNDECLARED:' + args.path);
           return { path: args.path, namespace: 'pinned' };
         });

@@ -1,11 +1,10 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { canonicalJson, compareOperationOrder, genesisLogId, type JsonValue, type LogGenesis, type OperationCore } from './v2.js'
 import { commandRequestKey, operationRequestIdentity, operationRequestIntent } from './interpretation.js'
-import { AUTHORITY_PROGRAM_REF, AUTHORITY_INTERPRETATION_REF } from './authority-artifact.generated.js'
+import { AUTHORITY_PROGRAM_REF, AUTHORITY_INTERPRETATION_REF } from './std-program-refs.generated.js'
 import { AUTHORITY_TOPIC, deriveAuthorityContext, normalizeAuthorityPolicy, validateAuthorityFact,
   type AuthorityCommand, type AuthorityInterpretationFact, type AuthorityView, type AuthorityPolicy } from './authority-model.js'
 export * from './authority-model.js'
-export { AUTHORITY_PROGRAM_REF, AUTHORITY_INTERPRETATION_REF } from './authority-artifact.generated.js'
 
 const invalid = (): never => { throw new Error('AUTHORITY_PROFILE_INVALID') }
 const object = (value: unknown): Record<string, unknown> | null =>

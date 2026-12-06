@@ -17,7 +17,7 @@ import {
   type OpExecutionEntry,
 } from '@chronolog/materializer'
 import { jsonDigest } from '../../materializer/src/json-tree.js'
-import { keyedMapEntries, keyedMapGet } from '../../peer-session/src/keyed-map.js'
+import { keyedMapEntries, keyedMapGet } from '@chronolog/protocol'
 import { runTlaCheck, runTlaTraceValidation, TraceRecorder } from './tla.js'
 import { verifyReducerPackage, verifyReducerInvariants } from './reducer.js'
 

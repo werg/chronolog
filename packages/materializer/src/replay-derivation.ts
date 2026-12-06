@@ -12,11 +12,11 @@ import {
 import {
   casRef, computeCasHash, decodeDerivationNode, derivationInputRefs, parseCasRef, putBlobDag,
   putDerivationNode, readBlobDag,
-  type CasPartition, type ChronologDerivationNode, type ContentAddressedStore,
+  type CasPartition, type ChronologDerivationNode, type ContentAddressedStore, hydrateCasRead
 } from '@chronolog/records'
 import { TopicKernel, compareInputOrder, combineHistoryDigests, computePartitionRoots, computeStateRoot, type KernelOperationInput, type VerifiedKernelFrontier } from './kernel.js'
 import { verifyBranchInitialState, type BranchInitialState } from './branch-bootstrap.js'
-import { executionCovered, executionView, hydrateExecutionRead } from './execution-state.js'
+import { executionCovered, executionView} from './execution-state.js'
 import { extendReplayHistory, putCoverage, putReplayHistory, readReplayHistory, readReplayHistoryHeaders, type ReplayHistoryHeader, type ReplayHistorySource } from './history.js'
 import { decodeMaterializedCache, encodeMaterializedCache, type KernelMaterializedCache } from './materialized-cache.js'
 import { MissingDependencyError, type QuickJsSandboxOptions } from './quickjs-sandbox.js'
@@ -28,7 +28,8 @@ const ENGINE_BYTES = utf8(canonicalJson({
   operationOrder: ['authorTimestampMs', 'author', 'opId'],
   protocol: 'chronolog-op/v1',
   state: 'chronolog-state/v2',
-  execution: 'chronolog-exec/v3',
+  execution: 'chronolog-exec/v4',
+  history: 'chronolog-history/v4',
   observations: 'chronolog-observation-context/v1',
   ancestry: 'independent-root-replay/v1',
   reducerRuntime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue,
@@ -245,7 +246,7 @@ async function reuseMaterialized(
   for (const input of inputs) {
     const partition = genesis.privateLog && input.core.visibility === 'encrypted' ? input.core.encryptionContext!.group : 'public'
     const view = executionView(initialExecution, partition, genesis.privateLog)
-    if (!await hydrateExecutionRead(cas, () => executionCovered(cas, view, bytesToHex(input.opId)))) expected.push(bytesToHex(input.opId))
+    if (!await hydrateCasRead(cas, () => executionCovered(cas, view, bytesToHex(input.opId)))) expected.push(bytesToHex(input.opId))
   }
   await kernel.commitExecutionState()
   const cache = kernel.exportMaterializedCache({ suffix: false })

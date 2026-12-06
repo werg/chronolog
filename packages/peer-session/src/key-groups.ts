@@ -37,7 +37,7 @@ import {
   type KeyTreeEpochPayload,
   type KeyTreeSuite,
 } from '@chronolog/crypto'
-import { casRef, decodeCasNode, tryParseCasRef, type BytesStore, type CasPublication, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, decodeCasNode, hydrateCasRead, tryParseCasRef, type BytesStore, type CasPublication, type ContentAddressedStore } from '@chronolog/records'
 import { bytesToBase64 } from './reducer-sync.js'
 import {
   ANONYMOUS_AUTHOR,
@@ -63,12 +63,12 @@ import {
   type TopicUpdate,
 } from '@chronolog/protocol'
 import { check } from '@chronolog/authority'
-import { executionEpochCount, executionEpochKey, hydrateExecutionRead, PUBLIC_PARTITION, signKeyExposure, type KeyExposure, type TopicKernel } from '@chronolog/materializer'
+import { executionEpochCount, executionEpochKey, PUBLIC_PARTITION, signKeyExposure, type KeyExposure, type TopicKernel } from '@chronolog/materializer'
 import type { AdmissionEvidence } from '@chronolog/authority'
 import type { ApplicationDevice } from './device.js'
 import { hpkeOpenEpochKey, hpkeSealEpochKey, type EpochKeyBox, type KeysPolicy } from './genesis.js'
 import { DEFAULT_KEY_GROUP, KEYS_REGISTRY, KeyStore, keyGroupSlot, TREE_SEED_GROUP } from './key-store.js'
-import { keyedMapEntries, keyedMapGet, keyedMapKeys } from './keyed-map.js'
+import { keyedMapEntries, keyedMapGet, keyedMapKeys } from '@chronolog/protocol'
 import { unsealRecipientBox } from './sealed-boxes.js'
 import { CAS_GRANT_MIN_HOLDERS, INLINE_LOCKBOX_BYTES, readLockboxFromSet, resolveGrantedBox, writeLockboxGrant, writeLockboxSet } from './lockbox-set.js'
 import type { FactStore } from './fact-store.js'
@@ -1696,7 +1696,7 @@ export class KeyGroups {
       const groups: Record<string, { readonly needsRotation: boolean; readonly epochOpsCount: number; readonly maxOpsPerEpoch: number | null }> = {}
       for (const { group, maxOpsPerEpoch, current } of held.value.groups) {
         const epochOpsCount = current >= 0
-          ? await hydrateExecutionRead(this.#o.cas, () => executionEpochCount(this.#o.cas, held.value.execution,
+          ? await hydrateCasRead(this.#o.cas, () => executionEpochCount(this.#o.cas, held.value.execution,
             this.#o.privateLog ? group : PUBLIC_PARTITION, executionEpochKey(this.#o.logId, group, current)))
           : 0
         groups[group] = {

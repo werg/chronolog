@@ -11,7 +11,7 @@ import {
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
 import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
-import { seedStandardModules, STD_ADMISSION_SOURCE } from './std-modules.js'
+import { seedStandardModules, standardProgramSource } from './std-modules.js'
 
 /**
  * The kernel skips the standard `$admission.authorizeLogTarget` VM call for local operations (it
@@ -38,7 +38,7 @@ async function outcomes(copy: boolean, admissionFuel: JsonValue | undefined, par
     ...std,
     'app/counter': `cas:sha256-${await cas.put(utf8(COUNTER), [], 'public')}`,
     // The same source plus a comment: identical behaviour, not the standard hash.
-    'app/admission-copy': `cas:sha256-${await cas.put(utf8(`${STD_ADMISSION_SOURCE}\n// copy\n`), [], 'public')}`,
+    'app/admission-copy': `cas:sha256-${await cas.put(utf8(`${standardProgramSource('chronolog/admission')}\n// copy\n`), [], 'public')}`,
   }
   const { admin, bob, eve, carol } = parties
   const genesis: LogGenesis = {

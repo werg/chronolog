@@ -1,7 +1,7 @@
+import { hydrateCasRead } from '@chronolog/records'
 import { isControlTopic, selfIdentifiedGroupOf, type ExecutionState, type JsonValue } from '@chronolog/protocol'
 import {
   compareExecutionStamps,
-  hydrateExecutionRead,
   putExecutionHandlesMap,
   putExecutionOpsMap,
   putExecutionPartition,
@@ -89,7 +89,7 @@ export async function projectBranchExecutionState(cas: ContentAddressedStore, op
 
   for (const [sourceId, root] of Object.entries(options.source)) {
     const readPartition: CasPartition | 'any' = sourceId === 'public' ? 'public' : 'any'
-    const descriptor = await hydrateExecutionRead(cas, () => readExecutionPartitionSync(cas, root, readPartition))
+    const descriptor = await hydrateCasRead(cas, () => readExecutionPartitionSync(cas, root, readPartition))
     const sourceSelection = [...selected].filter(topic => sourcePartition(topic) === sourceId)
     const targetIds = new Set(sourceSelection.map(destinationPartition))
     // Public prefix IDs never carry private metadata, even when all application topics are omitted.

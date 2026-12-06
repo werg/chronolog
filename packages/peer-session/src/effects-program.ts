@@ -1,9 +1,9 @@
 import { normalizeEffectProgram, type EffectProgramConfig } from '../../protocol/src/effect-values.js'
-import { EFFECTS_PROGRAM_REF } from '../../protocol/src/effects-artifact.generated.js'
-import { EFFECTS_PROGRAM_SOURCE } from '../../materializer/src/effects-program.generated.js'
+import { EFFECTS_PROGRAM_REF } from '@chronolog/protocol'
+import { EFFECTS_PROGRAM_SOURCE } from '@chronolog/materializer'
 import type { LogTopicSeed } from './genesis.js'
 import type { JsonValue } from '@chronolog/protocol'
-export { EFFECTS_PROGRAM_SOURCE, EFFECTS_PROGRAM_REF }
+export { EFFECTS_PROGRAM_SOURCE }
 export interface EffectReleaseProgramSeed {
   readonly topic: string
   readonly imports: Readonly<Record<string, string>>

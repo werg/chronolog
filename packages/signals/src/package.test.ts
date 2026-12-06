@@ -14,6 +14,7 @@ describe('standalone signal package boundary', () => {
       'packages/protocol/src/bytes.ts',
       'packages/protocol/src/errors.ts',
       'packages/protocol/src/primitives.ts',
+      'packages/protocol/src/standard-constants.ts',
     ])
     expect(inputs).not.toEqual(expect.arrayContaining([expect.stringMatching(/packages\/(?:materializer|materializer-doltlite|records|peer-generation|peer-session)\//u)]))
     expect(inputs).not.toEqual(expect.arrayContaining([expect.stringMatching(/(?:node:|doltlite|sqlite|\.node$|\.wasm$)/u)]))

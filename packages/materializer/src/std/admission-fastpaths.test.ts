@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import type { SigningPrivateKey } from '@chronolog/protocol'
 import { signMLDSA65 } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
@@ -15,7 +16,7 @@ import {
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { TopicKernel, type KernelOperationInput } from '../kernel.js'
 import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID, QuickJsSandbox } from '../quickjs-sandbox.js'
-import { seedStandardModules, STD_ADMISSION_SOURCE } from '../std-modules.js'
+import { seedStandardModules } from '../std-modules.js'
 
 /**
  * The admission module's local fast paths: each must give exactly the answer of the path it
@@ -84,12 +85,13 @@ describe('chronolog/admission local fast paths', () => {
   it('encodes canonical JSON locally exactly as the chronolog:crypto builtin does, falling back to it otherwise', async () => {
     // The module's own canonicalText, run in QuickJS next to the builtin, over values received
     // from the host (frozen views) and values the module builds itself.
-    const start = STD_ADMISSION_SOURCE.indexOf('const CANONICAL_PRINTABLE')
-    const end = STD_ADMISSION_SOURCE.indexOf('/** The signed message of')
+    const program = readFileSync(new URL('./programs/admission.mjs', import.meta.url), 'utf8')
+    const start = program.indexOf('const CANONICAL_PRINTABLE')
+    const end = program.indexOf('/** The signed message of')
     expect(start).toBeGreaterThan(0)
     expect(end).toBeGreaterThan(start)
     const source = `import { canonicalJson } from 'chronolog:crypto';
-${STD_ADMISSION_SOURCE.slice(start, end)}
+${program.slice(start, end)}
 const own = () => [
   -0, 0.5, 1e21, 2 ** 53, -(2 ** 53) + 1, Number.MAX_SAFE_INTEGER, Object.assign(Object.create(null), { b: 1, a: [true, null] }),
   { z: { y: { x: 'q"uo\\\\te' } }, '': 'empty key', ' ~': '~ ' },

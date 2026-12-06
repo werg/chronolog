@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { operationIdDigest, type ExecutionState, type LogGenesis, type OperationCore } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { hydrateExecutionRead } from './execution-state.js'
+import { ContentAddressedStore, MemoryBytesStore, hydrateCasRead } from '@chronolog/records'
+import {} from './execution-state.js'
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
 import { decodeMaterializedCache, decodeOutcomePage, encodeMaterializedCache, encodeOutcomePage, type KernelMaterializedCache } from './materialized-cache.js'
 import { MissingDependencyError, QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
@@ -111,9 +111,9 @@ describe('folded explicit execution state', () => {
       expect(restored.outcomes).toEqual(reference.outcomes)
       expect(restored.topics.y).toMatchObject({ prior: null })
       expect(restored.topics.x).toMatchObject({ prior: 'accepted' })
-      expect(await hydrateExecutionRead(coldCas, () => restored.opOutcome(bytesToHex(first.opId)))).toBe('accepted')
+      expect(await hydrateCasRead(coldCas, () => restored.opOutcome(bytesToHex(first.opId)))).toBe('accepted')
       for (const group of ['default', GROUP]) {
-        expect(await hydrateExecutionRead(coldCas, () => restored.epochOperationCount(restored.logIdHex, group, 0))).toBe(25)
+        expect(await hydrateCasRead(coldCas, () => restored.epochOperationCount(restored.logIdHex, group, 0))).toBe(25)
       }
     } finally {
       source.dispose(); restored.dispose(); reference.dispose()

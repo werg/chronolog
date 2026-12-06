@@ -6,7 +6,6 @@ import {
   DEFAULT_DECODE_LIMITS,
   encodeCanonicalCbor,
   hexToBytes,
-  type CborValue,
 } from '@chronolog/canonical'
 import { computeIncludedSetDigest, hasCheckpointCoverage, type AdmissionCheckpointPayload } from '@chronolog/authority'
 import {
@@ -21,8 +20,14 @@ import {
   type SignedOperation,
 } from '@chronolog/protocol'
 import {
+  CasMap,
+  CasMissingNodeError,
   casRef,
+  collectingWriter,
+  computeCasHash,
+  hydrateCasRead,
   parseCasRef,
+  persistCasMapNodes,
   putBlobDag,
   readBlobDag,
   type CasPartition,
@@ -32,12 +37,10 @@ import type { KernelOperationInput } from './kernel.js'
 import { MissingDependencyError } from './quickjs-sandbox.js'
 
 const HASH = /^[0-9a-f]{64}$/u
-const BUCKETS = 256
 const MAX_INT64 = (1n << 63n) - 1n
-const HISTORY_ROOT_TAG = 'chronolog-history/v3'
-const HISTORY_BUCKET_TAG = 'chronolog-history-bucket/v3'
+const HISTORY_ROOT_TAG = 'chronolog-history/v4'
 const HISTORY_BODY_TAG = 'chronolog-history-op/v3'
-/** Operations in one `chronolog-history/v3` structure: one replay step's suffix (state-based chains). */
+/** Operations in one `chronolog-history/v4` structure: one replay step's suffix (state-based chains). */
 export const MAX_REPLAY_HISTORY_OPERATIONS = 1_000_000
 
 export interface ReplayHistorySource {
@@ -59,7 +62,8 @@ export class HistoryInclusionError extends Error {
 
 export interface ReplayHistoryIndex {
   readonly count: number
-  readonly buckets: readonly (string | null)[]
+  /** `chronolog-cas-map/v1` root of the op headers (kind `history-op`), or null for an empty history. */
+  readonly ops: string | null
   readonly resources: readonly string[]
 }
 
@@ -73,14 +77,73 @@ export interface ReplayHistoryHeader {
   readonly epoch?: number
 }
 
-interface BucketHeaderEntry extends ReplayHistoryHeader {
+interface HeaderEntry extends ReplayHistoryHeader {
   readonly bodyHash: string
 }
 
-function bucketOf(opId: string): number {
-  let h = 0x811c9dc5
-  for (let i = 0; i < opId.length; i++) { h ^= opId.charCodeAt(i); h = Math.imul(h, 0x01000193) }
-  return (h >>> 0) % BUCKETS
+const invalidHistory = (): never => { throw new Error('REPLAY_HISTORY_INVALID') }
+
+/** Op id -> header + signed-body hash, in the shared CAS map. */
+const HISTORY_OPS = new CasMap<HeaderEntry>({
+  kind: 'history-op',
+  encode: (_opId, e) => [
+    hexToBytes(e.sourceLogId),
+    hexToBytes(e.author),
+    e.authorTimestampMs,
+    e.visibility === 'public' ? 0n : 1n,
+    e.group ?? null,
+    e.epoch === undefined ? null : BigInt(e.epoch),
+    hexToBytes(e.bodyHash),
+  ],
+  decode: (opId, item) => {
+    if (!Array.isArray(item) || item.length !== 7 ||
+        !(item[0] instanceof Uint8Array) || item[0].byteLength !== 32 ||
+        !(item[1] instanceof Uint8Array) || item[1].byteLength !== MLDSA65_PUBLIC_KEY_BYTES ||
+        typeof item[2] !== 'bigint' || item[2] < 0n || item[2] > MAX_INT64 ||
+        (item[3] !== 0n && item[3] !== 1n) ||
+        !(item[6] instanceof Uint8Array) || item[6].byteLength !== 32) return invalidHistory()
+    const visibility = item[3] === 0n ? 'public' as const : 'encrypted' as const
+    const group = item[4] === null ? undefined : typeof item[4] === 'string' ? item[4] : invalidHistory()
+    let epoch: number | undefined
+    if (item[5] !== null) {
+      if (typeof item[5] !== 'bigint' || item[5] < 0n || item[5] > BigInt(Number.MAX_SAFE_INTEGER)) return invalidHistory()
+      epoch = Number(item[5])
+    }
+    if (!validContext({ group, epoch }) ||
+        (visibility === 'public' ? group !== undefined || epoch !== undefined : group === undefined || epoch === undefined)) return invalidHistory()
+    return {
+      opId,
+      sourceLogId: bytesToHex(item[0]),
+      author: bytesToHex(item[1]),
+      authorTimestampMs: item[2],
+      visibility,
+      ...(group === undefined ? {} : { group }),
+      ...(epoch === undefined ? {} : { epoch }),
+      bodyHash: bytesToHex(item[6]),
+    }
+  },
+  links: e => [e.bodyHash],
+})
+
+/** Run a synchronous map read, loading faulted nodes; a node nobody holds is a missing dependency. */
+async function readOps<T>(cas: ContentAddressedStore, read: () => T): Promise<T> {
+  try { return await hydrateCasRead(cas, read) } catch (error) {
+    if (error instanceof CasMissingNodeError) throw new MissingDependencyError(error.hash, 'cas')
+    throw error
+  }
+}
+
+/** A public read never yields an encrypted operation's header. */
+function visibleIn(partition: CasPartition | 'any', entry: HeaderEntry): HeaderEntry {
+  if (partition === 'public' && entry.visibility !== 'public') return invalidHistory()
+  return entry
+}
+
+function headerOf(item: HeaderEntry): ReplayHistoryHeader {
+  return {
+    opId: item.opId, sourceLogId: item.sourceLogId, author: item.author, authorTimestampMs: item.authorTimestampMs, visibility: item.visibility,
+    ...(item.group === undefined ? {} : { group: item.group }), ...(item.epoch === undefined ? {} : { epoch: item.epoch }),
+  }
 }
 
 function validContext(value: { readonly group?: unknown; readonly epoch?: unknown }): boolean {
@@ -140,88 +203,7 @@ export function replayHistoryResourceHashes(cores: readonly OperationCore[]): re
   return contentResourceHashes(values)
 }
 
-function encodeBucket(entries: ReadonlyMap<string, BucketHeaderEntry>): { readonly bytes: Uint8Array; readonly links: readonly string[] } {
-  const keys = [...entries.keys()].sort()
-  const rows: CborValue[] = []
-  const links: string[] = []
-  for (const opId of keys) {
-    const e = entries.get(opId)!
-    rows.push([
-      hexToBytes(e.opId),
-      hexToBytes(e.sourceLogId),
-      hexToBytes(e.author),
-      e.authorTimestampMs,
-      e.visibility === 'public' ? 0n : 1n,
-      e.group ?? null,
-      e.epoch === undefined ? null : BigInt(e.epoch),
-      hexToBytes(e.bodyHash),
-    ])
-    links.push(e.bodyHash)
-  }
-  return { bytes: encodeCanonicalCbor([HISTORY_BUCKET_TAG, rows]), links: [...new Set(links)].sort() }
-}
-
-async function readBucket(
-  cas: ContentAddressedStore,
-  hash: string,
-  partition: CasPartition | 'any',
-): Promise<Map<string, BucketHeaderEntry>> {
-  const node = await cas.get(hash, partition)
-  if (node === null) throw new MissingDependencyError(hash, 'cas')
-  const raw = assertCanonicalCbor(node.bytes, DEFAULT_DECODE_LIMITS)
-  if (!Array.isArray(raw) || raw.length !== 2 || raw[0] !== HISTORY_BUCKET_TAG || !Array.isArray(raw[1])) {
-    throw new Error('REPLAY_HISTORY_INVALID')
-  }
-  const out = new Map<string, BucketHeaderEntry>()
-  const bodyHashes: string[] = []
-  let prev = ''
-  for (const item of raw[1]) {
-    if (!Array.isArray(item) || item.length !== 8 ||
-        !(item[0] instanceof Uint8Array) || item[0].byteLength !== 32 ||
-        !(item[1] instanceof Uint8Array) || item[1].byteLength !== 32 ||
-        !(item[2] instanceof Uint8Array) || item[2].byteLength !== MLDSA65_PUBLIC_KEY_BYTES ||
-        typeof item[3] !== 'bigint' || item[3] < 0n || item[3] > MAX_INT64 ||
-        (item[4] !== 0n && item[4] !== 1n) ||
-        !(item[7] instanceof Uint8Array) || item[7].byteLength !== 32) {
-      throw new Error('REPLAY_HISTORY_INVALID')
-    }
-    const opId = bytesToHex(item[0])
-    if (prev.length > 0 && prev >= opId) throw new Error('REPLAY_HISTORY_INVALID')
-    prev = opId
-    const visibility = item[4] === 0n ? 'public' as const : 'encrypted' as const
-    if (partition === 'public' && visibility !== 'public') throw new Error('REPLAY_HISTORY_INVALID')
-    const group = item[5] === null ? undefined : typeof item[5] === 'string' ? item[5] : undefined
-    if (item[5] !== null && group === undefined) throw new Error('REPLAY_HISTORY_INVALID')
-    let epoch: number | undefined
-    if (item[6] !== null) {
-      if (typeof item[6] !== 'bigint' || item[6] < 0n || item[6] > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('REPLAY_HISTORY_INVALID')
-      epoch = Number(item[6])
-    }
-    if (!validContext({ group, epoch }) ||
-        (visibility === 'public' ? group !== undefined || epoch !== undefined : group === undefined || epoch === undefined)) {
-      throw new Error('REPLAY_HISTORY_INVALID')
-    }
-    const bodyHash = bytesToHex(item[7])
-    bodyHashes.push(bodyHash)
-    out.set(opId, {
-      opId,
-      sourceLogId: bytesToHex(item[1]),
-      author: bytesToHex(item[2]),
-      authorTimestampMs: item[3],
-      visibility,
-      ...(group === undefined ? {} : { group }),
-      ...(epoch === undefined ? {} : { epoch }),
-      bodyHash,
-    })
-  }
-  const expectedLinks = [...new Set(bodyHashes)].sort()
-  if (node.links.length !== expectedLinks.length || node.links.some((l, i) => l !== expectedLinks[i])) {
-    throw new Error('REPLAY_HISTORY_INVALID')
-  }
-  return out
-}
-
-/** Read just the typed history root; bucket pages and signed operation bodies remain lazy. */
+/** Read just the typed history root; op headers and signed bodies remain lazy. */
 export async function readReplayHistoryIndex(
   cas: ContentAddressedStore,
   historyRef: string,
@@ -231,37 +213,27 @@ export async function readReplayHistoryIndex(
   const root = await cas.get(rootHash, partition)
   if (root === null) throw new MissingDependencyError(rootHash, 'cas')
   const descriptor = assertCanonicalCbor(root.bytes, DEFAULT_DECODE_LIMITS)
-  if (!Array.isArray(descriptor) || descriptor.length !== 4 || descriptor[0] !== HISTORY_ROOT_TAG ||
-      typeof descriptor[1] !== 'bigint' || descriptor[1] < 0n || descriptor[1] > BigInt(MAX_REPLAY_HISTORY_OPERATIONS) ||
-      !Array.isArray(descriptor[2]) || !Array.isArray(descriptor[3])) {
-    throw new Error('REPLAY_HISTORY_INVALID')
-  }
-  const buckets = new Array<string | null>(BUCKETS).fill(null)
-  const bucketHashes: string[] = []
-  let prevBucket = -1
-  for (const pair of descriptor[2]) {
-    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'bigint' ||
-        pair[0] < 0n || pair[0] >= BigInt(BUCKETS) || Number(pair[0]) <= prevBucket ||
-        !(pair[1] instanceof Uint8Array) || pair[1].byteLength !== 32) {
-      throw new Error('REPLAY_HISTORY_INVALID')
-    }
-    prevBucket = Number(pair[0])
-    const hash = bytesToHex(pair[1])
-    buckets[prevBucket] = hash
-    bucketHashes.push(hash)
-  }
-  const resources = descriptor[3].map(hash => {
-    if (!(hash instanceof Uint8Array) || hash.byteLength !== 32) throw new Error('REPLAY_HISTORY_INVALID')
+  if (!Array.isArray(descriptor) || descriptor.length !== 3 || descriptor[0] !== HISTORY_ROOT_TAG ||
+      !(descriptor[1] === null || (descriptor[1] instanceof Uint8Array && descriptor[1].byteLength === 32)) ||
+      !Array.isArray(descriptor[2])) return invalidHistory()
+  const opsRoot: unknown = descriptor[1]
+  const ops = opsRoot instanceof Uint8Array ? bytesToHex(opsRoot) : null
+  const resources = (descriptor[2] as readonly unknown[]).map(hash => {
+    if (!(hash instanceof Uint8Array) || hash.byteLength !== 32) return invalidHistory()
     return bytesToHex(hash)
   })
-  if (resources.some((hash, index) => index > 0 && resources[index - 1]! >= hash)) {
-    throw new Error('REPLAY_HISTORY_INVALID')
-  }
-  const links = [...new Set([...bucketHashes, ...resources])].sort()
-  if (root.links.length !== links.length || root.links.some((hash, index) => hash !== links[index])) {
-    throw new Error('REPLAY_HISTORY_INVALID')
-  }
-  return { count: Number(descriptor[1]), buckets, resources }
+  if (resources.some((hash, index) => index > 0 && resources[index - 1]! >= hash)) return invalidHistory()
+  const links = [...new Set([...(ops === null ? [] : [ops]), ...resources])].sort()
+  if (root.links.length !== links.length || root.links.some((hash, index) => hash !== links[index])) return invalidHistory()
+  const count = await readOps(cas, () => HISTORY_OPS.countSync(cas, ops, partition))
+  if (count > MAX_REPLAY_HISTORY_OPERATIONS) return invalidHistory()
+  return { count, ops, resources }
+}
+
+async function readHeaderEntries(cas: ContentAddressedStore, index: ReplayHistoryIndex, partition: CasPartition | 'any'): Promise<readonly HeaderEntry[]> {
+  const entries = await readOps(cas, () => HISTORY_OPS.entriesSync(cas, index.ops, partition))
+  if (entries.length !== index.count) throw new Error('REPLAY_HISTORY_COUNT_MISMATCH')
+  return entries.map(([, entry]) => visibleIn(partition, entry))
 }
 
 /** Metadata from a verified history, without fetching signed operation bodies. */
@@ -271,58 +243,34 @@ export async function readReplayHistoryHeaders(
   partition: CasPartition | 'any' = 'any',
 ): Promise<readonly ReplayHistoryHeader[]> {
   const index = await readReplayHistoryIndex(cas, historyRef, partition)
-  const headers: ReplayHistoryHeader[] = []
-  for (const hash of index.buckets) {
-    if (hash === null) continue
-    const bucket = await readBucket(cas, hash, partition)
-    for (const item of bucket.values()) {
-      headers.push({
-        opId: item.opId,
-        sourceLogId: item.sourceLogId,
-        author: item.author,
-        authorTimestampMs: item.authorTimestampMs,
-        visibility: item.visibility,
-        ...(item.group === undefined ? {} : { group: item.group }),
-        ...(item.epoch === undefined ? {} : { epoch: item.epoch }),
-      })
-    }
-  }
-  if (headers.length !== index.count) throw new Error('REPLAY_HISTORY_COUNT_MISMATCH')
-  return headers.sort(compareHeaders)
+  return (await readHeaderEntries(cas, index, partition)).map(headerOf).sort(compareHeaders)
 }
 
 /**
- * Coverage membership: is `opId` in the history at `historyRef`? Reads the root and the one
- * bucket page the id hashes to; never a signed body. A history ref is the coverage of a replay
- * derivation (its cumulative `history` input) and of the snapshot that carries it.
+ * Coverage membership: is `opId` in the history at `historyRef`? Reads the root and the map path
+ * the id hashes to; never a signed body. A history ref is the coverage of a replay derivation
+ * (its cumulative `history` input) and of the snapshot that carries it.
  */
 export async function replayHistoryHas(
   cas: ContentAddressedStore, historyRef: string, opId: string, partition: CasPartition | 'any' = 'any',
 ): Promise<boolean> {
-  if (!HASH.test(opId)) return false
-  const index = await readReplayHistoryIndex(cas, historyRef, partition)
-  const hash = index.buckets[bucketOf(opId)]
-  return hash !== null && hash !== undefined && (await readBucket(cas, hash, partition)).has(opId)
+  return (await replayHistoryHeader(cas, historyRef, opId, partition)) !== null
 }
 
-/** One op's header in a history (root + one bucket page), or null when it is not covered. */
+/** One op's header in a history (root + one map path), or null when it is not covered. */
 export async function replayHistoryHeader(
   cas: ContentAddressedStore, historyRef: string, opId: string, partition: CasPartition | 'any' = 'any',
 ): Promise<ReplayHistoryHeader | null> {
   if (!HASH.test(opId)) return null
   const index = await readReplayHistoryIndex(cas, historyRef, partition)
-  const hash = index.buckets[bucketOf(opId)]
-  if (hash === null || hash === undefined) return null
-  const item = (await readBucket(cas, hash, partition)).get(opId)
-  return item === undefined ? null : {
-    opId: item.opId, sourceLogId: item.sourceLogId, author: item.author, authorTimestampMs: item.authorTimestampMs, visibility: item.visibility,
-    ...(item.group === undefined ? {} : { group: item.group }), ...(item.epoch === undefined ? {} : { epoch: item.epoch }),
-  }
+  const item = await readOps(cas, () => HISTORY_OPS.getSync(cas, index.ops, opId, partition))
+  return item === undefined ? null : headerOf(visibleIn(partition, item))
 }
 
-/** Every covered op id (sorted), from bucket headers only. */
+/** Every covered op id (sorted), from map headers only. */
 export async function replayHistoryIds(cas: ContentAddressedStore, historyRef: string, partition: CasPartition | 'any' = 'any'): Promise<readonly string[]> {
-  return (await readReplayHistoryHeaders(cas, historyRef, partition)).map(header => header.opId).sort()
+  const index = await readReplayHistoryIndex(cas, historyRef, partition)
+  return (await readHeaderEntries(cas, index, partition)).map(entry => entry.opId)
 }
 
 /**
@@ -384,7 +332,7 @@ export function putReplayHistory(cas: ContentAddressedStore, entries: readonly R
   return extendReplayHistory(cas, null, entries, partition)
 }
 
-/** Extend a history by updating only touched buckets, without reading untouched base buckets or old bodies. */
+/** Extend a history by rewriting only the touched map paths, without reading old signed bodies. */
 export async function extendReplayHistory(
   cas: ContentAddressedStore,
   baseHistoryRef: string | null,
@@ -394,13 +342,12 @@ export async function extendReplayHistory(
   if (entries.length > MAX_REPLAY_HISTORY_OPERATIONS) throw new Error('REPLAY_OPERATION_LIMIT')
   const allowed = partition === 'private' ? 'any' : 'public'
   const base = baseHistoryRef === null ? null : await readReplayHistoryIndex(cas, baseHistoryRef, allowed)
-  const buckets = base === null ? new Array<string | null>(BUCKETS).fill(null) : base.buckets.slice()
-  const loadedBuckets = new Map<number, Map<string, BucketHeaderEntry>>()
   const cores: OperationCore[] = []
-  let added = 0
+  const records = new Map<string, HeaderEntry>()
+  const bodies = new Map<string, Uint8Array>()
 
   for (const entry of entries) {
-    if (!validContext(entry)) throw new Error('REPLAY_HISTORY_INVALID')
+    if (!validContext(entry)) return invalidHistory()
     const { core, opId } = await verifySignedOperation(entry.signed)
     if (partition === 'public' && core.visibility === 'encrypted') throw new Error('REPLAY_HISTORY_PRIVATE_OPERATION')
     const context = core.encryptionContext
@@ -409,52 +356,37 @@ export async function extendReplayHistory(
     }
     cores.push(core)
     const id = bytesToHex(opId)
-    const bodyHash = await cas.put(encodeCanonicalCbor([HISTORY_BODY_TAG, entry.signed.coreBytes, entry.signed.signature]), [], partition)
-    const record: BucketHeaderEntry = {
+    const body = encodeCanonicalCbor([HISTORY_BODY_TAG, entry.signed.coreBytes, entry.signed.signature])
+    const record: HeaderEntry = {
       opId: id,
       sourceLogId: bytesToHex(core.logId),
       author: bytesToHex(core.author),
       authorTimestampMs: core.authorTimestampMs,
       visibility: core.visibility,
       ...(context === undefined ? {} : { group: context.group, epoch: context.epoch }),
-      bodyHash,
+      bodyHash: computeCasHash(body, []),
     }
-    const b = bucketOf(id)
-    let bucket = loadedBuckets.get(b)
-    if (bucket === undefined) {
-      bucket = buckets[b] === null ? new Map<string, BucketHeaderEntry>() : await readBucket(cas, buckets[b]!, allowed)
-      loadedBuckets.set(b, bucket)
-    }
-    const existing = bucket.get(id)
+    const existing = records.get(id) ?? await readOps(cas, () => HISTORY_OPS.getSync(cas, base?.ops ?? null, id, allowed))
     if (existing !== undefined) {
       if (existing.bodyHash !== record.bodyHash || existing.group !== record.group || existing.epoch !== record.epoch) {
         throw new Error('REPLAY_HISTORY_CONTEXT_CONFLICT')
       }
       continue
     }
-    bucket.set(id, record)
-    added++
+    records.set(id, record)
+    bodies.set(record.bodyHash, body)
   }
 
-  const count = (base?.count ?? 0) + added
+  const count = (base?.count ?? 0) + records.size
   if (count > MAX_REPLAY_HISTORY_OPERATIONS) throw new Error('REPLAY_OPERATION_LIMIT')
-  for (const [b, bucket] of loadedBuckets) {
-    const { bytes, links } = encodeBucket(bucket)
-    buckets[b] = await cas.put(bytes, links, partition)
-  }
-
-  const bucketPairs: CborValue[] = []
-  const bucketLinks: string[] = []
-  for (let b = 0; b < BUCKETS; b++) {
-    const h = buckets[b]
-    if (h === null || h === undefined) continue
-    bucketPairs.push([BigInt(b), hexToBytes(h)])
-    bucketLinks.push(h)
-  }
+  for (const [hash, body] of bodies) if (await cas.put(body, [], partition) !== hash) return invalidHistory()
+  const writer = collectingWriter()
+  const ops = await readOps(cas, () => HISTORY_OPS.updateSync(cas, base?.ops ?? null, records, writer, allowed))
+  await persistCasMapNodes(cas, writer.nodes.values(), partition)
   const resources = [...new Set([...(base?.resources ?? []), ...replayHistoryResourceHashes(cores)])].sort()
   const rootHash = await cas.put(
-    encodeCanonicalCbor([HISTORY_ROOT_TAG, BigInt(count), bucketPairs, resources.map(hexToBytes)]),
-    [...bucketLinks, ...resources],
+    encodeCanonicalCbor([HISTORY_ROOT_TAG, ops === null ? null : hexToBytes(ops), resources.map(hexToBytes)]),
+    [...(ops === null ? [] : [ops]), ...resources],
     partition,
   )
   return casRef(rootHash)
@@ -470,38 +402,32 @@ export async function readReplayHistory(
   const index = await readReplayHistoryIndex(cas, historyRef, partition)
   const entries: ReplayHistoryEntry[] = []
   let bytesRead = 0
-  for (const hash of index.buckets) {
-    if (hash === null) continue
-    const bucket = await readBucket(cas, hash, partition)
-    for (const item of bucket.values()) {
-      // A dishonest index cannot buy uncharged signature verifications with an understated count.
-      if (entries.length >= index.count) throw new Error('REPLAY_HISTORY_COUNT_MISMATCH')
-      const bodyNode = await cas.get(item.bodyHash, partition)
-      if (bodyNode === null) throw new MissingDependencyError(item.bodyHash, 'cas')
-      bytesRead += bodyNode.bytes.byteLength
-      if (options.maxBytes !== undefined && bytesRead > options.maxBytes) throw new Error('REPLAY_HISTORY_BYTE_LIMIT')
-      const raw = assertCanonicalCbor(bodyNode.bytes, DEFAULT_DECODE_LIMITS)
-      if (!Array.isArray(raw) || raw.length !== 3 || raw[0] !== HISTORY_BODY_TAG ||
-          !(raw[1] instanceof Uint8Array) || !(raw[2] instanceof Uint8Array) || raw[2].byteLength !== MLDSA65_SIGNATURE_BYTES) {
-        throw new Error('REPLAY_HISTORY_INVALID')
-      }
-      const signed: SignedOperation = { coreBytes: raw[1].slice(), signature: raw[2].slice() }
-      const { core, opId } = await verifySignedOperation(signed)
-      if (partition === 'public' && core.visibility !== 'public') throw new Error('REPLAY_HISTORY_PRIVATE_OPERATION')
-      if (bytesToHex(opId) !== item.opId || bytesToHex(core.logId) !== item.sourceLogId ||
-          bytesToHex(core.author) !== item.author || core.authorTimestampMs !== item.authorTimestampMs ||
-          core.visibility !== item.visibility || item.group !== core.encryptionContext?.group ||
-          item.epoch !== core.encryptionContext?.epoch) {
-        throw new Error('REPLAY_HISTORY_INVALID')
-      }
-      entries.push({
-        core,
-        opId,
-        signed,
-        ...(item.group === undefined ? {} : { group: item.group }),
-        ...(item.epoch === undefined ? {} : { epoch: item.epoch }),
-      })
+  for (const item of await readHeaderEntries(cas, index, partition)) {
+    const bodyNode = await cas.get(item.bodyHash, partition)
+    if (bodyNode === null) throw new MissingDependencyError(item.bodyHash, 'cas')
+    bytesRead += bodyNode.bytes.byteLength
+    if (options.maxBytes !== undefined && bytesRead > options.maxBytes) throw new Error('REPLAY_HISTORY_BYTE_LIMIT')
+    const raw = assertCanonicalCbor(bodyNode.bytes, DEFAULT_DECODE_LIMITS)
+    if (!Array.isArray(raw) || raw.length !== 3 || raw[0] !== HISTORY_BODY_TAG ||
+        !(raw[1] instanceof Uint8Array) || !(raw[2] instanceof Uint8Array) || raw[2].byteLength !== MLDSA65_SIGNATURE_BYTES) {
+      return invalidHistory()
     }
+    const signed: SignedOperation = { coreBytes: raw[1].slice(), signature: raw[2].slice() }
+    const { core, opId } = await verifySignedOperation(signed)
+    if (partition === 'public' && core.visibility !== 'public') throw new Error('REPLAY_HISTORY_PRIVATE_OPERATION')
+    if (bytesToHex(opId) !== item.opId || bytesToHex(core.logId) !== item.sourceLogId ||
+        bytesToHex(core.author) !== item.author || core.authorTimestampMs !== item.authorTimestampMs ||
+        core.visibility !== item.visibility || item.group !== core.encryptionContext?.group ||
+        item.epoch !== core.encryptionContext?.epoch) {
+      return invalidHistory()
+    }
+    entries.push({
+      core,
+      opId,
+      signed,
+      ...(item.group === undefined ? {} : { group: item.group }),
+      ...(item.epoch === undefined ? {} : { epoch: item.epoch }),
+    })
   }
   if (entries.length !== index.count) throw new Error('REPLAY_HISTORY_COUNT_MISMATCH')
   entries.sort((a, b) => compareOperationOrder({ ...a.core, opId: a.opId }, { ...b.core, opId: b.opId }))

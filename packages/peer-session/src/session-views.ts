@@ -3,10 +3,11 @@
  * revision-bound cursors, named command/query routing and the reducer-described application
  * surface (`describe()`).
  */
+import { hydrateCasRead } from '@chronolog/records'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { KernelReadView } from '../../materializer/src/kernel.js'
 import { check, checkedApplicationInputSchema, validateApplicationDescription, type ApplicationDescription } from '@chronolog/authority'
-import { allExecutionView, executionReceipt, executionTopicHead, hydrateExecutionRead, type EmittedKernelEvent, type KernelMaterializeResult, type KernelOperationInput, type SpeculativeKernelView, type TopicKernel } from '@chronolog/materializer'
+import { allExecutionView, executionReceipt, executionTopicHead, type EmittedKernelEvent, type KernelMaterializeResult, type KernelOperationInput, type SpeculativeKernelView, type TopicKernel } from '@chronolog/materializer'
 import {
   isApplicationTopic,
   isControlTopic,
@@ -151,12 +152,12 @@ export function createReadView(applicationId: string, captured: KernelReadView |
     },
     async opOutcome(opId: string): Promise<'accepted' | 'rejected' | null> {
       checkLive()
-      return cas === null ? null : hydrateExecutionRead(cas, () => executionReceipt(cas, executionView, opId)?.outcome ?? null)
+      return cas === null ? null : hydrateCasRead(cas, () => executionReceipt(cas, executionView, opId)?.outcome ?? null)
     },
     async topicLastOpId(plain: string): Promise<string | null> {
       checkLive()
       const topic = resolveTopicName(topicsSnap, plain)
-      return cas === null ? null : hydrateExecutionRead(cas, () => executionTopicHead(cas, executionView, topic))
+      return cas === null ? null : hydrateCasRead(cas, () => executionTopicHead(cas, executionView, topic))
     },
     readEvents(eventOptions: ApplicationEventOptions = {}): ApplicationEventBatch {
       checkLive()

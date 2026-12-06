@@ -17,7 +17,7 @@ import { putReplayHistory } from '../../materializer/src/history.js'
 import { createLogGenesis } from '../../peer-session/src/genesis.js'
 import { createAuthorityObservation } from '../../materializer/src/observation-authority-verifier.js'
 import { putObservationCertificate } from '../../materializer/src/observations.js'
-import { STD_INTERPRETATION_SOURCE } from '../../materializer/src/std/interpretation.js'
+import { standardProgramSource } from '../../materializer/src/std-modules.js'
 
 let signer: Awaited<ReturnType<typeof generateSigningKeyPair>>
 beforeAll(async () => { signer = await generateSigningKeyPair() })
@@ -30,7 +30,7 @@ const appSource = `export default {
 async function fixture(options: { interpreter?: string; store?: MemoryBytesStore; admission?: boolean; privateGroup?: string; maxOpsPerEpoch?: number; application?: string; initialValue?: JsonValue; sqlite?: boolean } = {}) {
   const store = options.store ?? new MemoryBytesStore(), publicCas = new ContentAddressedStore({ store })
   const app = await publicCas.put(utf8(options.application ?? appSource), [], 'public')
-  const program = await publicCas.put(utf8(options.interpreter ?? STD_INTERPRETATION_SOURCE), [], 'public')
+  const program = await publicCas.put(utf8(options.interpreter ?? standardProgramSource('chronolog/interpretation')), [], 'public')
   const admission = options.admission ? await publicCas.put(utf8(`export default {
     authorizeLogTarget() { return { ok: true }; }, authorize() { return { ok: true }; }
   }`), [], 'public') : null

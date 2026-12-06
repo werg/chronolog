@@ -1,7 +1,7 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { canonicalJson, genesisLogId, type JsonValue, type LogGenesis } from '@chronolog/protocol'
 import type { InputSettlementFrontier, SettlementScope } from '@chronolog/authority/settlement'
-import { EFFECTS_PROGRAM_REF } from '../../protocol/src/effects-artifact.generated.js'
+import { EFFECTS_PROGRAM_REF } from '@chronolog/protocol'
 export { EFFECTS_PROGRAM_REF }
 
 /**

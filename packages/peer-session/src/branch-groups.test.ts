@@ -4,7 +4,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
-import { evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchStateLike } from './kernel.js'
+import { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchStateLike } from './kernel.js'
 import { createApplicationSession } from './runtime.js'
 
 const ACME = 'github-org:acme'
@@ -71,11 +71,13 @@ describe('branch reads restricted to host-attested org groups', () => {
     for (const principal of [{ keys: [keys.grouped] }, { keys: [keys.plain] }, { accountId: 'acct-g' }]) {
       const viaReplica = await canRead(replica, principal)
       expect(viaReplica).toEqual(await canRead(sAdmin, principal))
-      expect(evaluateBranchRead(state, 'team', principal, roster.members)).toEqual(viaReplica)
+      expect(evaluateBranchRead(state, 'team', principal, branchAdmissionFromMembers(roster.members))).toEqual(viaReplica)
     }
-    expect(evaluateBranchRead(state, 'team', { keys: [keys.plain], groups: [ACME] } as never, roster.members).allowed).toBe(false)
-    expect(resolveBranchForPrincipal(state, { keys: [keys.grouped] }, { members: roster.members }).readable).toContain('team')
-    expect(resolveBranchForPrincipal(state, { keys: [keys.plain] }, { members: roster.members }).readable).not.toContain('team')
+    // A principal cannot name its own groups.
+    const selfNamed = { keys: [keys.plain], groups: [ACME] }
+    expect(evaluateBranchRead(state, 'team', selfNamed, branchAdmissionFromMembers(roster.members)).allowed).toBe(false)
+    expect(resolveBranchForPrincipal(state, { keys: [keys.grouped] }, branchAdmissionFromMembers(roster.members)).readable).toContain('team')
+    expect(resolveBranchForPrincipal(state, { keys: [keys.plain] }, branchAdmissionFromMembers(roster.members)).readable).not.toContain('team')
     await Promise.all([sAdmin.close(), replica.close()])
   })
 

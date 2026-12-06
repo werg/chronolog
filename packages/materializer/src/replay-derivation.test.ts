@@ -136,19 +136,19 @@ describe('checkpoint replay derivations', () => {
     const result = await f.compile([await f.op(1)])
     const drv = decodeDerivationNode((await f.cas.get(parseCasRef(result.derivation.drvRef)))!.bytes)
     const historyNode = (await f.cas.get(parseCasRef(derivationInput(drv, 'history')!)))!
-    // Coverage membership reads only the root and one bucket page.
+    // Coverage membership reads only the root and one map path.
     expect(await replayHistoryIds(f.cas, derivationInput(drv, 'history')!)).toEqual(result.opIds)
     expect(await replayHistoryHas(f.cas, derivationInput(drv, 'history')!, result.opIds[0]!)).toBe(true)
     expect(await replayHistoryHas(f.cas, derivationInput(drv, 'history')!, 'ab'.repeat(32))).toBe(false)
-    const descriptor = decodeCanonicalCbor(historyNode.bytes, DEFAULT_DECODE_LIMITS) as [string, bigint, [bigint, Uint8Array][], readonly Uint8Array[]]
-    const [bucketIndex, bucketHashBytes] = descriptor[2][0]!
-    const bucketNode = (await f.cas.get(bytesToHex(bucketHashBytes), 'public'))!
-    const bucketRaw = decodeCanonicalCbor(bucketNode.bytes, DEFAULT_DECODE_LIMITS) as [string, [Uint8Array, Uint8Array, bigint, Uint8Array, Uint8Array][]]
-    bucketRaw[1][0]![1] = hexToBytes('f'.repeat(64))
-    const tamperedBucket = await f.cas.put(encodeCanonicalCbor(bucketRaw), bucketNode.links, 'public')
+    const descriptor = decodeCanonicalCbor(historyNode.bytes, DEFAULT_DECODE_LIMITS) as [string, Uint8Array, readonly Uint8Array[]]
+    // One op: the op map is a single leaf; alter its first header's source log id.
+    const leafNode = (await f.cas.get(bytesToHex(descriptor[1]), 'public'))!
+    const leafRaw = decodeCanonicalCbor(leafNode.bytes, DEFAULT_DECODE_LIMITS) as [string, string, bigint, [Uint8Array, Uint8Array[]][]]
+    leafRaw[3][0]![1][0] = hexToBytes('f'.repeat(64))
+    const tamperedLeaf = await f.cas.put(encodeCanonicalCbor(leafRaw), leafNode.links, 'public')
     const history = casRef(await f.cas.put(
-      encodeCanonicalCbor([descriptor[0], descriptor[1], [[bucketIndex, hexToBytes(tamperedBucket)]], descriptor[3]]),
-      [tamperedBucket, ...descriptor[3].map(bytesToHex)],
+      encodeCanonicalCbor([descriptor[0], hexToBytes(tamperedLeaf), descriptor[2]]),
+      [tamperedLeaf, ...descriptor[2].map(bytesToHex)],
       'public',
     ))
     const altered = await putDerivationNode(f.cas, { ...drv, inputs: drv.inputs.map(i => i.name === 'history' || i.name === 'operations' ? { name: i.name, ref: history } : i) }, 'public')

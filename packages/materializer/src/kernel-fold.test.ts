@@ -7,9 +7,9 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { operationIdDigest, type LogGenesis, type OperationCore } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, hydrateCasRead } from '@chronolog/records'
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
-import { hydrateExecutionRead } from './execution-state.js'
+import {} from './execution-state.js'
 import { decodeMaterializedCache, encodeMaterializedCache } from './materialized-cache.js'
 import { CAS_BUILTIN_ID, QUICKJS_RUNTIME_ID } from './quickjs-sandbox.js'
 
@@ -108,7 +108,7 @@ describe('TopicKernel suffix folding', () => {
       for (const op of held.slice(-6)) {
         const id = bytesToHex(op.opId)
         expect(folded.outcomeOf(id)).toEqual(unfolded.outcomeOf(id))
-        expect(await hydrateExecutionRead(cas, () => folded.opOutcome(id))).toBe(await hydrateExecutionRead(cas, () => unfolded.opOutcome(id)))
+        expect(await hydrateCasRead(cas, () => folded.opOutcome(id))).toBe(await hydrateCasRead(cas, () => unfolded.opOutcome(id)))
       }
       if (rand() < 0.2 && folded.archivedCount > 0) {
         // Persist and reopen mid-stream: serialized state must match original-operation replay.
@@ -200,7 +200,7 @@ describe('TopicKernel suffix folding', () => {
       expect(observe(kernel)).toEqual(observe(reference))
       for (const op of held.slice(-4)) {
         const id = bytesToHex(op.opId)
-        expect(await hydrateExecutionRead(cas, () => kernel.opOutcome(id))).toBe(await hydrateExecutionRead(cas, () => reference.opOutcome(id)))
+        expect(await hydrateCasRead(cas, () => kernel.opOutcome(id))).toBe(await hydrateCasRead(cas, () => reference.opOutcome(id)))
       }
       if (rand() < 0.25 && kernel.archivedCount > 0) {
         // Persisted checkpoints are candidates; reopening independently replays the originals.

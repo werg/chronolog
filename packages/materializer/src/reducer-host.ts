@@ -7,11 +7,11 @@
  *   (`consensus` and `local` queries), reached by plain structured-clone messages, so a long
  *   reducer call never stalls the thread that runs sync, network, storage and signing.
  */
+import { CasMissingNodeError } from '@chronolog/records'
 import { perfCount } from '@chronolog/canonical'
 import type { ComputationResult, JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import {
-  ExecutionMissingDependencyError,
   LiveExecutionPartition,
   type ExecutionStateView,
   type PortableExecutionPartition,
@@ -87,7 +87,7 @@ export type WireError =
 
 export function toWireError(error: unknown): WireError {
   if (error instanceof MissingDependencyError) return { kind: 'missing', hash: error.hash, dep: error.kind, ...(error.parent === undefined ? {} : { parent: error.parent }), ...(error.source === undefined ? {} : { source: error.source }) }
-  if (error instanceof ExecutionMissingDependencyError) return { kind: 'exec-missing', hash: error.hash, partition: error.partition }
+  if (error instanceof CasMissingNodeError) return { kind: 'exec-missing', hash: error.hash, partition: error.partition }
   if (error instanceof UnsupportedReducerRuntimeError) return { kind: 'unsupported-runtime', reason: error.reason, required: error.required, supported: error.supported }
   if (error instanceof ReducerStuckError) return { kind: 'stuck' }
   if (error instanceof OperationalTimeoutError) return { kind: 'timeout', message: error.message }
@@ -101,7 +101,7 @@ export function toWireError(error: unknown): WireError {
 export function fromWireError(wire: WireError): Error {
   switch (wire.kind) {
     case 'missing': return new MissingDependencyError(wire.hash, wire.dep, wire.parent, wire.source)
-    case 'exec-missing': return new ExecutionMissingDependencyError(wire.hash, wire.partition)
+    case 'exec-missing': return new CasMissingNodeError(wire.hash, wire.partition)
     case 'unsupported-runtime': return new UnsupportedReducerRuntimeError(wire.reason, wire.required, wire.supported)
     case 'stuck': return new ReducerStuckError()
     case 'timeout': return new OperationalTimeoutError(wire.message)
@@ -542,7 +542,7 @@ class WorkerSandbox implements ReducerSandbox {
         wire = encodeInvocation(input, lane.open(this.#sid, this.#options))
         break
       } catch (error) {
-        if (!(error instanceof ExecutionMissingDependencyError) || seen.has(error.hash) || await input.cas.get(error.hash, error.partition) === null) throw error
+        if (!(error instanceof CasMissingNodeError) || seen.has(error.hash) || await input.cas.get(error.hash, error.partition) === null) throw error
         seen.add(error.hash)
       }
     }

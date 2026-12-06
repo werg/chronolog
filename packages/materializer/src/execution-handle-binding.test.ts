@@ -52,13 +52,14 @@ describe('complete execution request bindings', () => {
 
   it.each(incomplete)('rejects a persisted $name instead of restoring a partial claim', async ({ entry }) => {
     const cas = store()
-    const bucket = await cas.put(encodeCanonicalCbor(['chronolog-exec-handles-bucket/v3', [[
+    const handles = await cas.put(encodeCanonicalCbor(['chronolog-cas-map/v1', 'exec-handle', 0n, [[
       hexToBytes(handle),
-      entry.opId === undefined ? null : hexToBytes(entry.opId),
-      entry.effect === undefined ? null : [0n, ['notes']],
-      entry.payload === undefined ? null : hexToBytes(entry.payload),
+      [
+        entry.opId === undefined ? null : hexToBytes(entry.opId),
+        entry.effect === undefined ? null : [0n, ['notes']],
+        entry.payload === undefined ? null : hexToBytes(entry.payload),
+      ],
     ]]]), [], 'public')
-    const handles = await cas.put(encodeCanonicalCbor(['chronolog-exec-handles/v2', [[0n, hexToBytes(bucket)]]]), [bucket], 'public')
     const root = await putExecutionPartition(cas, {
       opsRoot: null, handlesRoot: casRef(handles), topicHeads: {}, authorHeads: {}, epochCounts: {},
     }, 'public')

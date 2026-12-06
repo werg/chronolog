@@ -17,7 +17,7 @@ import { createLogGenesis, hpkeOpenEpochKey } from '../packages/peer-session/src
 import { openApplicationDevice } from '../packages/peer-session/src/device.js'
 import { createApplicationSession } from '../packages/peer-session/src/runtime.js'
 import { createWrapKeyPair, importWrapPrivateKey } from '../packages/peer-session/src/wrap-keys.js'
-import { keyedMapGet } from '../packages/peer-session/src/keyed-map.js'
+import { keyedMapGet } from '@chronolog/protocol'
 import { readLockboxFromSet, resolveGrantedBox } from '../packages/peer-session/src/lockbox-set.js'
 
 function arg(name: string, fallback: string): string {

@@ -13,7 +13,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { TopicKernel, type KernelOperationInput } from '../kernel.js'
 import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from '../quickjs-sandbox.js'
 import { admissionActorIsTimeIndependent, seedStandardModules } from '../std-modules.js'
-import { KEYED_MAP_JS } from './keyed-map.js'
+import { keyedMapDelete, keyedMapFrom, keyedMapGet, keyedMapKeys, keyedMapPut } from '@chronolog/protocol'
 
 // These are topic states with hundreds of full public keys, not 16 KiB event payloads.
 const canonicalJson = (value: JsonValue) => canonicalJsonProtocol(value, { maxBytes: 4 * 1024 * 1024, maxNodes: 1_000_000, maxDepth: 64 })
@@ -26,9 +26,8 @@ interface Km {
   kmDelete(map: unknown, pk: string): Map_
   kmFrom(pairs: Array<[string, unknown]>): Map_
 }
-// The std modules splice this source in; evaluate the very same text here.
-// eslint-disable-next-line @typescript-eslint/no-implied-eval
-const km = new Function(`${KEYED_MAP_JS}; return { kmGet, kmKeys, kmPut, kmDelete, kmFrom };`)() as Km
+// The std programs bundle this very module.
+const km = { kmGet: keyedMapGet, kmKeys: keyedMapKeys, kmPut: keyedMapPut, kmDelete: keyedMapDelete, kmFrom: keyedMapFrom } as unknown as Km
 
 /** Deterministic PRNG (mulberry32). */
 function rng(seed: number): () => number {

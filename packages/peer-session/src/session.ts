@@ -24,6 +24,7 @@ import {
   type CasPartition,
   type CasPublication,
   type PutPackageInput,
+  hydrateCasRead,
 } from '@chronolog/records'
 import {
   applicationRequestScope,
@@ -66,7 +67,6 @@ import {
   executionReceipt,
   executionTopicHead,
   executionView,
-  hydrateExecutionRead,
   computeStateRoot,
   createReplayCheckpoint,
   verifiedKeyExposures,
@@ -104,7 +104,7 @@ const SETTLE_BATCH = 4096
 import { prewarmReducerSignatures } from './signature-prewarm.js'
 import { KeyGroups, opFields, type EffectiveKeysPolicy, type KeyGroupTraceEvent, type InvitationCapsule, type PrepareInvitationInput, type ReceiveBridgeCapsule, type DeviceBridgeCapsule, type ReceiveBridgeView } from './key-groups.js'
 import type { KernelSettlementBatch, KernelTraceEvent } from '@chronolog/materializer'
-import { keyedMapGet } from './keyed-map.js'
+import { keyedMapGet } from '@chronolog/protocol'
 import { SocialRecovery } from './social-recovery.js'
 import { OperationAuthor } from './authoring.js'
 import { AdmissionRosterView, memberUpdate, readPrivateSeals, readSeals, SessionAdmission, submitSeals } from './admission.js'
@@ -581,7 +581,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       frontierFloorMs: () => { const ts = this.#kernel.frontierMaxTimestampMs; return ts > 0n ? ts + 1n : 0n },
       authorityOpIds: () => {
         const kernel = this.#kernel
-        return hydrateExecutionRead(this.cas, () => AUTHORITY_TOPICS.map(topic => kernel.topicLastOpId(topic)).filter((id): id is string => id !== null))
+        return hydrateCasRead(this.cas, () => AUTHORITY_TOPICS.map(topic => kernel.topicLastOpId(topic)).filter((id): id is string => id !== null))
       },
     })
     this.#recovery = new SocialRecovery({
@@ -2528,12 +2528,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
 
   opOutcome(opId: string): Promise<'accepted' | 'rejected' | null> {
     const view = allExecutionView(this.#kernel.executionState)
-    return hydrateExecutionRead(this.cas, () => executionReceipt(this.cas, view, opId)?.outcome ?? null)
+    return hydrateCasRead(this.cas, () => executionReceipt(this.cas, view, opId)?.outcome ?? null)
   }
 
   topicLastOpId(topic: string): Promise<string | null> {
     const view = allExecutionView(this.#kernel.executionState)
-    return hydrateExecutionRead(this.cas, () => executionTopicHead(this.cas, view, topic))
+    return hydrateCasRead(this.cas, () => executionTopicHead(this.cas, view, topic))
   }
 
   /**
@@ -2544,7 +2544,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   authorLastOpId(author?: string, options: { readonly publicOnly?: boolean; readonly group?: string } = {}): Promise<string | null> {
     const partition = options.publicOnly === true || !this.genesis.privateLog ? 'public' : options.group ?? DEFAULT_KEY_GROUP
     const view = executionView(this.#kernel.executionState, partition, this.genesis.privateLog)
-    return hydrateExecutionRead(this.cas, () => executionAuthorHead(this.cas, view, author ?? this.identity.publicKey)?.opId ?? null)
+    return hydrateCasRead(this.cas, () => executionAuthorHead(this.cas, view, author ?? this.identity.publicKey)?.opId ?? null)
   }
 
   /**
@@ -3023,7 +3023,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     do {
       revision = this.#lastLocalRevision
       const kernel = this.#kernel
-      outcome = await hydrateExecutionRead(this.cas, () => {
+      outcome = await hydrateCasRead(this.cas, () => {
         found = exact
         opIdHex = exact?.opId ?? idOrOperationId
         const direct = kernel.outcomeOf(opIdHex)

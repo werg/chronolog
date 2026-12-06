@@ -67,30 +67,6 @@ export const MAX_CONTROL_OP_BYTES = 256 * 1024
 export const MAX_PRIVATE_REDUCER_CAS_NODES = 512
 export const MAX_PRIVATE_REDUCER_INLINE_BYTES = 4 * 1024 * 1024
 
-/**
- * Time window of a host attestation (`chronolog/host-attestation/v2`), checked by
- * `chronolog/admission` against the admitting operation's `authorTimestampMs` only (never a wall
- * clock): `issuedAt - HOST_ATTESTATION_SKEW_MS <= authorTimestampMs < expiresAtMs` and
- * `authorTimestampMs <= issuedAt + HOST_ATTESTATION_MAX_AGE_MS`. The skew bounds how far an
- * admission can be dated before the host issued the attestation; the age bounds how long after.
- */
-export const HOST_ATTESTATION_SKEW_MS = 120_000
-export const HOST_ATTESTATION_MAX_AGE_MS = 3_600_000
-
-/**
- * Host passes: a `chronolog/host-attestation/v2` record with `grant: 'pass'`, `capabilities` and
- * `expiresAtMs`, carried in `OperationCore.attestation` and honoured per operation by
- * `chronolog/admission` under the policy's `passes` (never on a private log: the kernel rejects
- * any op with an attestation there, `attestation_private_log`). A pass may carry only
- * `HOST_PASS_CAPABILITIES` and satisfies only `HOST_PASS_SATISFIES` checks (a writer pass also
- * satisfies `member` and `reader`); it never grants `administrator`, `publisher`, `guardian` or
- * any `scope:*`, and a pass record never admits a member.
- */
-export const HOST_PASS_CAPABILITIES: readonly string[] = Object.freeze(['writer'])
-export const HOST_PASS_SATISFIES: readonly string[] = Object.freeze(['writer', 'member', 'reader'])
-/** Default and largest `passes.maxAgeMs` (how long after `issuedAt` a pass still acts). */
-export const HOST_PASS_DEFAULT_MAX_AGE_MS = 24 * 3_600_000
-export const HOST_PASS_MAX_MAX_AGE_MS = 30 * 24 * 3_600_000
 
 /** Bounded canonical JSON, shared by event bodies, attestations, and public application metadata. */
 export function canonicalJson(

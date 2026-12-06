@@ -105,8 +105,9 @@ describe('snapshot export size', () => {
     expect(late).toBeLessThanOrEqual(Math.ceil(restarted * 1.01))
     // The same 64 rows remain. Each additional execution receipt contains the
     // full 1952-byte author plus hashes/index metadata, never the 8 KB payload
-    // or the 3309-byte operation signature. Bound that measured per-op cost.
-    expect((late - early) / 2_700).toBeLessThan(MLDSA65_PUBLIC_KEY_BYTES + 512)
+    // or the 3309-byte operation signature. Bound that measured per-op cost
+    // (about 530 bytes: two chronolog-cas-map/v1 entries, their share of leaf and branch nodes).
+    expect((late - early) / 2_700).toBeLessThan(MLDSA65_PUBLIC_KEY_BYTES + 560)
     // This exercises 3000 actual writes, including post-quantum signatures.
   }, 600_000)
 

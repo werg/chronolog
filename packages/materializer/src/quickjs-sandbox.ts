@@ -41,7 +41,7 @@ import {
   type CasPartition,
   type ChronologBuiltinName,
   type ChronologPackageNode,
-  type ContentAddressedStore,
+  type ContentAddressedStore, CasMissingNodeError
 } from '@chronolog/records'
 import {
   FuelExhaustedError,
@@ -58,7 +58,7 @@ import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
 import { ensureVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
-import { executionAuthorHead, ExecutionMissingDependencyError, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
+import { executionAuthorHead, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
 import type { ReducerHost } from './reducer-host.js'
 import { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 export { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
@@ -1129,7 +1129,7 @@ export class QuickJsSandbox {
       : input.executionState
     const readExecution = <T>(read: () => T): T => {
       try { return read() } catch (error) {
-        if (error instanceof ExecutionMissingDependencyError) return tripMissing(error.hash, 'cas')
+        if (error instanceof CasMissingNodeError) return tripMissing(error.hash, 'cas')
         throw error
       }
     }

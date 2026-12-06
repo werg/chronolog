@@ -4,7 +4,7 @@ import type { ContentAddressedStore } from '@chronolog/records'
 import { MissingDependencyError } from './quickjs-sandbox.js'
 import type { VerifiedObservationContext } from './observation-context.js'
 import { scopedInterpretationContext } from './interpretation-context.js'
-import { STD_INTERPRETATION_SOURCE } from './std/interpretation.js'
+import { standardProgramSource } from './std-modules.js'
 import { SortedInputIndex, type SortedInputEntry } from './sorted-inputs.js'
 import {
   canUseChronologicalIndex,
@@ -24,7 +24,7 @@ import {
 import type { ReducerSandbox } from './reducer-host.js'
 import type { KernelOperationInput, KernelSettlementBatch } from './kernel.js'
 
-const STD_INTERPRETATION_BYTES = utf8(STD_INTERPRETATION_SOURCE)
+const STD_INTERPRETATION_BYTES = utf8(standardProgramSource('chronolog/interpretation'))
 
 export type InterpreterKind = 'chronological' | 'order-key' | 'append-only' | 'derive'
 

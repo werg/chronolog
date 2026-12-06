@@ -4,15 +4,15 @@ import { DEFAULT_RUNTIME_MANIFEST, generateSigningKeyPair, MLDSA65_PUBLIC_KEY_BY
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { TopicKernel, type KernelOperationInput } from '../kernel.js'
 import { seedStandardModules } from '../std-modules.js'
-import { attestedBranchGroups, BRANCH_POLICY_JS, BRANCH_READ_AND_ROUTING_JS, type BranchAdmissionMemberLike } from './branch-policy.js'
+import { branchAdmissionFromMembers, branchAdmissionOf, branchAttestedAccount, branchAttestedGroups, type BranchAdmissionMemberLike } from '@chronolog/protocol'
 
 interface Context { topic(name: string): unknown; can(role: string, key: string): boolean }
-// Exercise the exact reducer source that is spliced into the QuickJS modules.
-// eslint-disable-next-line @typescript-eslint/no-implied-eval
-const rules = new Function(`${BRANCH_POLICY_JS}\n${BRANCH_READ_AND_ROUTING_JS}\nreturn { branchAttestedAccount, branchAttestedGroups };`)() as {
-  branchAttestedAccount(ctx: Context, key: string): string | null
-  branchAttestedGroups(ctx: Context, principal: { keys: string[] }): Set<string>
+// The std programs bundle this very module; a reducer reads admission through branchAdmissionOf(ctx).
+const rules = {
+  branchAttestedAccount: (ctx: Context, key: string) => branchAttestedAccount(branchAdmissionOf(ctx), key),
+  branchAttestedGroups: (ctx: Context, principal: { keys: string[] }) => branchAttestedGroups(branchAdmissionOf(ctx), principal),
 }
+const attestedBranchGroups = (principal: { keys: string[] }, members: readonly BranchAdmissionMemberLike[]) => branchAttestedGroups(branchAdmissionFromMembers(members), principal)
 
 describe('ML-DSA-65 branch identities', () => {
   it('uses the full admitted key in flat, bucketed and nested account/group policies', () => {

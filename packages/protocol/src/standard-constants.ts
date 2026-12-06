@@ -1,0 +1,46 @@
+/**
+ * Protocol constants with no dependencies, shared verbatim by host code and the standard
+ * programs that run on the log (`std/programs/*`, bundled by `tools/compile-std-programs.mjs`).
+ * Import nothing here: every reducer that names one of these bundles this file as is.
+ */
+
+/** ML-DSA-65 (the one signature scheme): public key and signature sizes in bytes. */
+export const MLDSA65_PUBLIC_KEY_BYTES = 1952
+export const MLDSA65_SIGNATURE_BYTES = 3309
+export const MLDSA65_SEED_BYTES = 32
+
+/** ML-KEM-768 (the one key-wrap scheme): encapsulation key and ciphertext sizes in bytes. */
+export const MLKEM768_PUBLIC_KEY_BYTES = 1184
+export const MLKEM768_ENCAPSULATED_KEY_BYTES = 1088
+
+/**
+ * Time window of a host attestation (`chronolog/host-attestation/v2`), checked by
+ * `chronolog/admission` against the admitting operation's `authorTimestampMs` only (never a wall
+ * clock): `issuedAt - HOST_ATTESTATION_SKEW_MS <= authorTimestampMs < expiresAtMs` and
+ * `authorTimestampMs <= issuedAt + HOST_ATTESTATION_MAX_AGE_MS`. The skew bounds how far an
+ * admission can be dated before the host issued the attestation; the age bounds how long after.
+ */
+export const HOST_ATTESTATION_DOMAIN = 'chronolog/host-attestation/v2'
+export const HOST_ATTESTATION_SKEW_MS = 120_000
+export const HOST_ATTESTATION_MAX_AGE_MS = 3_600_000
+
+/**
+ * Host passes: a `chronolog/host-attestation/v2` record with `grant: 'pass'`, `capabilities` and
+ * `expiresAtMs`, carried in `OperationCore.attestation` and honoured per operation by
+ * `chronolog/admission` under the policy's `passes` (never on a private log: the kernel rejects
+ * any op with an attestation there, `attestation_private_log`). A pass may carry only
+ * `HOST_PASS_CAPABILITIES` and satisfies only `HOST_PASS_SATISFIES` checks (a writer pass also
+ * satisfies `member` and `reader`); it never grants `administrator`, `publisher`, `guardian` or
+ * any `scope:*`, and a pass record never admits a member.
+ */
+export const HOST_PASS_CAPABILITIES: readonly string[] = Object.freeze(['writer'])
+export const HOST_PASS_SATISFIES: readonly string[] = Object.freeze(['writer', 'member', 'reader'])
+/** Default and largest `passes.maxAgeMs` (how long after `issuedAt` a pass still acts). */
+export const HOST_PASS_DEFAULT_MAX_AGE_MS = 24 * 3_600_000
+export const HOST_PASS_MAX_MAX_AGE_MS = 30 * 24 * 3_600_000
+
+/** Hex shapes of the keys above, for validators on both sides of the log. */
+export const SIGNING_PUBLIC_KEY_HEX = new RegExp(`^[0-9a-f]{${MLDSA65_PUBLIC_KEY_BYTES * 2}}$`, 'u')
+export const SIGNATURE_HEX = new RegExp(`^[0-9a-f]{${MLDSA65_SIGNATURE_BYTES * 2}}$`, 'u')
+export const WRAP_KEY_HEX = new RegExp(`^[0-9a-f]{${MLKEM768_PUBLIC_KEY_BYTES * 2}}$`, 'u')
+export const HASH_HEX = /^[0-9a-f]{64}$/u

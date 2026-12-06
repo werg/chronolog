@@ -21,15 +21,15 @@ import type { ReducerSandbox } from './reducer-host.js'
 import type { VerifiedObservationContext } from './observation-context.js'
 import { coreExecutionHandle, coreExecutionIntent } from './execution-state.js'
 import { MissingDependencyError } from './sandbox-errors.js'
-import { STD_INTERPRETATION_SOURCE } from './std/interpretation.js'
+import { standardProgramSource } from './std-modules.js'
 
 export const CHRONOLOGICAL_INTERPRETATION: InterpretationBinding = Object.freeze({
-  module: `cas:sha256-${computeCasHash(utf8(STD_INTERPRETATION_SOURCE))}`,
+  module: `cas:sha256-${computeCasHash(utf8(standardProgramSource('chronolog/interpretation')))}`,
   export: 'chronological',
 })
 
 export const SETTLEMENT_ORDER_INTERPRETATION: InterpretationBinding = Object.freeze({
-  module: `cas:sha256-${computeCasHash(utf8(STD_INTERPRETATION_SOURCE))}`,
+  module: `cas:sha256-${computeCasHash(utf8(standardProgramSource('chronolog/interpretation')))}`,
   export: 'settlementOrder',
   mode: 'append-only',
 })

@@ -11,7 +11,7 @@ import {
   type CreateExecutionWitnessResult, type ExecutionWitness, type ExecutionWitnessQuery,
 } from '../../materializer/src/execution-witness.js'
 import { PreparedInterpretation, preparePublishedInterpretationProposal } from '../../materializer/src/interpretation-host.js'
-import { STD_INTERPRETATION_SOURCE } from '../../materializer/src/std/interpretation.js'
+import { standardProgramSource } from '../../materializer/src/std-modules.js'
 
 let signer: Awaited<ReturnType<typeof generateSigningKeyPair>>
 beforeAll(async () => { signer = await generateSigningKeyPair() })
@@ -42,7 +42,7 @@ async function fixture(options: { private?: boolean; sqlite?: boolean; interpret
       return db.query('SELECT id, value FROM items WHERE value >= ? ORDER BY id',[request.arguments.minimum]).rows;
     } finally {db.close();} }
   };` : application
-  const app = await setup.put(utf8(source), [], 'public'), program = await setup.put(utf8(options.interpreter ?? STD_INTERPRETATION_SOURCE), [], 'public')
+  const app = await setup.put(utf8(source), [], 'public'), program = await setup.put(utf8(options.interpreter ?? standardProgramSource('chronolog/interpretation')), [], 'public')
   const group = ref(932)
   const genesis: LogGenesis = {
     version: 1, privateLog: options.private === true,

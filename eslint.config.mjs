@@ -62,4 +62,13 @@ export default tseslint.config(
       "require-yield": "off",
     },
   },
+  {
+    // Standard programs: plain ES modules run on the log by every replica (see std/programs/manifest.mjs).
+    files: ["packages/materializer/src/std/programs/**/*.mjs"],
+    languageOptions: { sourceType: "module", globals: {} },
+    rules: {
+      "no-unused-vars": ["error", { argsIgnorePattern: "^_", varsIgnorePattern: "^_", caughtErrorsIgnorePattern: "^_", ignoreRestSiblings: true }],
+      eqeqeq: ["error", "always", { null: "ignore" }],
+    },
+  },
 );

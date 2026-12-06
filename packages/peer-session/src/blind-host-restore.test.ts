@@ -70,7 +70,8 @@ describe('BlindHostControl exportState / restore', () => {
       expect(hashCasNode(bytes)).toBe(hash)
       pending.push(...decodeCasNode(bytes).links)
     }
-    expect(visited.size).toBeGreaterThan(7)
+    // The descriptor and its op and handle maps (each one leaf at this size, chronolog-cas-map/v1).
+    expect(visited.size).toBeGreaterThanOrEqual(3)
     expect(await host.readPublicCas('00'.repeat(32))).toBeNull()
     await expect(host.readPublicCas('../private')).rejects.toThrow('CAS_HASH_INVALID')
 

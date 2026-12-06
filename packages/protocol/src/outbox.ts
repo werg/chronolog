@@ -1,6 +1,5 @@
 import { authorityPolicyOf } from './authority.js'
-import { OUTBOX_PROGRAM_REF } from './outbox-artifact.generated.js'
-export { OUTBOX_PROGRAM_REF } from './outbox-artifact.generated.js'
+import { OUTBOX_PROGRAM_REF } from './std-program-refs.generated.js'
 import { bytesToHex } from './bytes.js'
 import { hashDomainSync, encodeCanonicalCbor, hexToBytes } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue, genesisLogId, type LogGenesis, type OperationCore } from './v2.js'

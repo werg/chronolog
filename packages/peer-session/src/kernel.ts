@@ -48,13 +48,6 @@ export {
   setVmImageBudget,
   vmImageBudget,
   DEFAULT_VM_IMAGE_BUDGET_BYTES,
-  evaluateBranchRead,
-  resolveBranchForPrincipal,
-  type BranchReadPrincipal,
-  type BranchPolicyRead,
-  type BranchPolicyLike,
-  type BranchStateLike,
-  type BranchAdmissionMemberLike,
   type TopicKernelOptions,
   type KernelOperationInput,
   type KernelOperationOutcome,
@@ -72,9 +65,10 @@ export {
   type DerivationSaltKeys,
   type DerivationInputSpec,
 } from '@chronolog/materializer'
+export { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchReadPrincipal, type BranchPolicyRead, type BranchPolicyLike, type BranchStateLike, type BranchAdmissionMemberLike } from '@chronolog/protocol'
 // Keyed control maps ($admission members, $keys epoch boxes) in every stored form: flat, one
 // bucket level, or two levels beyond 128 buckets. Hosts read control state with these.
-export { keyedMapEntries, keyedMapGet, keyedMapKeys, type KeyedMap } from './keyed-map.js'
+export { keyedMapEntries, keyedMapGet, keyedMapKeys, keyedMapPut, keyedMapDelete, keyedMapFrom, type KeyedMap } from '@chronolog/protocol'
 export { DerivationVerification, putPublicationDerivation, publicationProvenance, type DerivationSanction, type DerivationVerificationOptions, type PublicationDerivationInput } from './derivation-verification.js'
 export { authorityPolicyOf, outboxPolicyOf } from '@chronolog/protocol'
 export {
