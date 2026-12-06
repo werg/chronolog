@@ -2403,6 +2403,8 @@ function multisigMemberRecord(cur, pk) {
     ...(entry.observation ? {observation:entry.observation} : {}),
     ...(entry.wrapKey ? { wrapKey: entry.wrapKey } : {}),
     ...(Array.isArray(entry.scopes) && entry.scopes.length > 0 ? { scopes: entry.scopes } : {}),
+    // A member's grants lapse at its expiry; a signer's never do.
+    ...(!signer && Number.isSafeInteger(entry.expiresAtMs) ? { expiresAtMs: entry.expiresAtMs } : {}),
     reader: Boolean(entry.reader),
     writer: Boolean(entry.writer),
     administrator: signer,
@@ -2432,6 +2434,7 @@ function applyMultisigProposal(cur, prop, tx, ctx) {
       ...(m.observation ? {observation:m.observation} : {}),
       ...(m.wrapKey ? { wrapKey: m.wrapKey } : {}),
       ...(m.scopes ? { scopes: m.scopes } : {}),
+      ...(m.expiresAtMs === undefined ? {} : { expiresAtMs: m.expiresAtMs }),
       reader: m.reader,
       writer: m.writer,
       publisher: m.publisher,

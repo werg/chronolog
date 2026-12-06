@@ -65,4 +65,34 @@ describe('controlCan', () => {
     expect(await can('writer', t, expiresAtMs)).toBe(true)
     expect(await can('writer', t, expiresAtMs + 1)).toBe(false)
   })
+
+  it('expires multisig members (not signers) on-log and on the host', async () => {
+    const a = await member(), temp = await member()
+    const created = await createLogGenesis({
+      creator: { publicKey: a.identity.publicKey, wrapKey: a.wrap.publicKey, reader: true, writer: true, administrator: true },
+      privateLog: true,
+      topics: { $admission: { module: 'chronolog/admission', export: 'multisigAdmission',
+        initialState: { threshold: 1, signers: [a.identity.publicKey], members: {}, proposals: {} } } },
+    })
+    const session = await createApplicationSession({
+      device: await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: a.identity, managedWrapKey: a.wrap }),
+      genesis: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, created.epoch0Key!]]),
+    })
+    closes.push(() => session.close())
+    const expiresAtMs = 5_000_000
+    await (await session.submit({ updates: [{ topic: '$admission', input: { action: 'propose', id: 'add', kind: 'setMember',
+      member: { publicKey: temp.identity.publicKey, wrapKey: temp.wrap.publicKey, reader: true, writer: true, administrator: false, publisher: false, expiresAtMs } } }],
+      authorTimestampMs: 1_000n })).materialized()
+    const can = async (capability: string, actor: string, atMs: number) =>
+      (await session.query('$admission', { kind: 'can', capability, actor, atMs })).value
+    expect(await can('writer', temp.identity.publicKey, expiresAtMs)).toBe(true)
+    expect(await can('writer', temp.identity.publicKey, expiresAtMs + 1)).toBe(false)
+    expect(await can('administrator', a.identity.publicKey, Number.MAX_SAFE_INTEGER)).toBe(true)
+    const host = await openBlindHostControl({ genesis: created.genesis, publicCasNodes: created.casNodes })
+    closes.push(async () => host.dispose())
+    await host.apply({ publicOps: (await session.exportPublicControlFacts()).publicOps.map(input) })
+    const roster = (await host.summary()).roster
+    expect(controlCan(roster, 'writer', temp.identity.publicKey, expiresAtMs + 1)).toBe(false)
+    expect(controlCan(roster, 'administrator', a.identity.publicKey, Number.MAX_SAFE_INTEGER)).toBe(true)
+  })
 })
