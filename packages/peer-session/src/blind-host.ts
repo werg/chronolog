@@ -437,6 +437,8 @@ export class BlindHostControl {
   #queue: Promise<unknown> = Promise.resolve()
   #disposed = false
   readonly #sandboxOptions: QuickJsSandboxOptions
+  readonly #logIdHex: string
+  #initialRoster: ControlAdmissionSummary | null = null
 
   private constructor(options: BlindHostControlOptions, cas: ContentAddressedStore) {
     this.genesis = options.genesis
@@ -444,6 +446,7 @@ export class BlindHostControl {
     this.#sandboxOptions = sandboxOptionsOf(options)
     this.#probe = this.#newKernel()
     this.#control = this.#probe
+    this.#logIdHex = bytesToHex(this.#probe.logId)
   }
 
   static async open(options: BlindHostControlOptions): Promise<BlindHostControl> {
@@ -476,8 +479,22 @@ export class BlindHostControl {
     }
     this.#evidence = input.evidence ?? []
     this.#pinnedFrontier = input.pinnedFrontier ?? null
+    // Resolve observation and key-exposure context BEFORE validating serialized caches so caches
+    // exported with evidence resume cleanly instead of being discarded in `#fold`.
+    const initialContext = await this.#observations.update(observationEvidenceRefs(this.#evidence, this.#logIdHex), {
+      cas: this.#cas, fuelBudget: observationVerificationBudget(this.genesis.limits.maxFuel), maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
+      sandboxOptions: this.#sandboxOptions,
+    })
+    const initialExposures = verifiedKeyExposures(this.#evidence, this.#logIdHex)
+    if (initialContext.refs.length > 0 || initialExposures.length > 0) {
+      this.#observationContext = initialContext
+      this.#keyExposures = initialExposures
+      this.#probe.dispose()
+      this.#probe = this.#newKernel()
+      this.#control = this.#probe
+    }
     const framed = unframeParts(input.state)
-    if (framed !== null && framed.header.logId === bytesToHex(this.#probe.logId)) {
+    if (framed !== null && framed.header.logId === this.#logIdHex) {
       const [probePart, ...rest] = framed.parts
       const admittedPart = framed.header.admitted ? rest.shift() : undefined
       try {
@@ -525,14 +542,14 @@ export class BlindHostControl {
       }
       const nodes: Uint8Array[] = []
       for (const hash of await this.#cas.reachable(roots)) {
-        const node = await this.#cas.get(hash, 'public')
-        if (node === null) throw new Error('BLIND_HOST_EXECUTION_STATE_MISSING')
-        nodes.push(encodeCasNode(node.bytes, node.links))
+        const raw = await this.#cas.getRaw(hash, 'public')
+        if (raw === null) throw new Error('BLIND_HOST_EXECUTION_STATE_MISSING')
+        nodes.push(raw)
       }
       const parts = [...caches, ...nodes]
       return frameParts({
         format: BLIND_HOST_STATE_FORMAT,
-        logId: bytesToHex(this.#probe.logId),
+        logId: this.#logIdHex,
         parts: parts.map(p => p.length),
         admitted: kernels.length === 2,
       }, parts)
@@ -639,7 +656,7 @@ export class BlindHostControl {
 
   /** The outcome of a held op, or null when it is not folded (unknown, excluded or pending). */
   outcome(opId: string): KernelOperationOutcome | null {
-    return this.#control.materializedOutcomes.find(o => o.opId === opId) ?? null
+    return this.#control.outcomeOf(opId) ?? null
   }
 
   /**
@@ -675,12 +692,15 @@ export class BlindHostControl {
   async #fold(reported: readonly string[]): Promise<BlindHostApplyResult> {
     // A failed refresh must not leave an old permission summary available.
     this.#admission = null
-    const context = await this.#observations.update(observationEvidenceRefs(this.#evidence, bytesToHex(this.#probe.logId)), {
+    const context = await this.#observations.update(observationEvidenceRefs(this.#evidence, this.#logIdHex), {
       cas: this.#cas, fuelBudget: observationVerificationBudget(this.genesis.limits.maxFuel), maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
       sandboxOptions: this.#sandboxOptions,
     })
-    const exposures = verifiedKeyExposures(this.#evidence, bytesToHex(this.#probe.logId))
-    if (JSON.stringify(exposures) !== JSON.stringify(this.#keyExposures) || JSON.stringify(context.refs) !== JSON.stringify(this.#observationContext?.refs ?? [])) {
+    const exposures = verifiedKeyExposures(this.#evidence, this.#logIdHex)
+    const prevRefs = this.#observationContext?.refs ?? []
+    const exposuresChanged = (exposures.length > 0 || this.#keyExposures.length > 0) && JSON.stringify(exposures) !== JSON.stringify(this.#keyExposures)
+    const refsChanged = (context.refs.length > 0 || prevRefs.length > 0) && JSON.stringify(context.refs) !== JSON.stringify(prevRefs)
+    if (exposuresChanged || refsChanged) {
       this.#observationContext = context
       this.#keyExposures = exposures
       this.#probe.dispose()
@@ -691,7 +711,7 @@ export class BlindHostControl {
     }
     const publicOps = [...this.#ops.values()]
     const pass = await materializeControl({
-      logId: bytesToHex(this.#probe.logId),
+      logId: this.#logIdHex,
       probe: this.#probe,
       publicOps,
       evidence: this.#evidence,
@@ -702,9 +722,11 @@ export class BlindHostControl {
     })
     this.#control = pass.control
     this.#admission = pass.admission
-    const byId = new Map(pass.result.outcomes.map(o => [o.opId, o]))
     const outcomes = new Map<string, KernelOperationOutcome>()
-    for (const id of reported) { const o = byId.get(id); if (o !== undefined) outcomes.set(id, o) }
+    for (const id of reported) {
+      const o = pass.control.outcomeOf(id)
+      if (o !== undefined) outcomes.set(id, o)
+    }
     const revision = pass.control.revision('local')
     return {
       fingerprint: revision.digest,
@@ -728,9 +750,12 @@ export class BlindHostControl {
       const admission = this.#admission ?? (await this.#fold([])).admission
       const kernel = this.#control
       const publicOps = [...this.#ops.values()]
-      const genesisKernel = this.#newKernel()
-      let initialRoster: ControlAdmissionSummary
-      try { initialRoster = await extractControlAdmission(genesisKernel) } finally { genesisKernel.dispose() }
+      let initialRoster = this.#initialRoster
+      if (initialRoster === null) {
+        const genesisKernel = this.#newKernel()
+        try { initialRoster = await extractControlAdmission(genesisKernel) } finally { genesisKernel.dispose() }
+        this.#initialRoster = initialRoster
+      }
       const snap = kernel.snapshot()
       const roster = await extractControlAdmission(kernel)
       const authority = authorityPolicyOf(this.genesis) === undefined ? null

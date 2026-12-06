@@ -3,13 +3,13 @@ import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES } from '@chronolog/pr
 import {
   assertCanonicalCbor,
   bytesToHex,
+  compareBytes,
   DEFAULT_DECODE_LIMITS,
   encodeCanonicalCbor,
   hexToBytes,
 } from '@chronolog/canonical'
 import { computeIncludedSetDigest, hasCheckpointCoverage, type AdmissionCheckpointPayload } from '@chronolog/authority'
 import {
-  compareOperationOrder,
   MAX_HISTORY_INCLUSION_DEPTH,
   MAX_HISTORY_INCLUSION_OPERATIONS,
   normalizeHistoryInclusion,
@@ -24,14 +24,15 @@ import {
   CasMissingNodeError,
   casRef,
   collectingWriter,
-  computeCasHash,
   hydrateCasRead,
   parseCasRef,
   persistCasMapNodes,
+  prepareCasNode,
   putBlobDag,
   readBlobDag,
   type CasPartition,
   type ContentAddressedStore,
+  type PreparedCasNode,
 } from '@chronolog/records'
 import type { KernelOperationInput } from './kernel.js'
 import { MissingDependencyError } from './quickjs-sandbox.js'
@@ -293,8 +294,11 @@ export async function putCoverage(cas: ContentAddressedStore, opIds: readonly st
   return casRef((await putBlobDag(cas, encodeCanonicalCbor([COVERAGE_FORMAT, BigInt(ids.length), hexToBytes(computeIncludedSetDigest(ids)), packed]), partition)).hash)
 }
 
-/** Covered op ids (sorted) of a coverage ref: a `chronolog-coverage/v1` blob or a history root. */
-export async function readCoverageIds(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any' = 'any'): Promise<readonly string[]> {
+async function readCoverageWithDigest(
+  cas: ContentAddressedStore,
+  ref: string,
+  partition: CasPartition | 'any' = 'any',
+): Promise<{ readonly ids: readonly string[]; readonly digest: string | null }> {
   const hash = parseCasRef(ref)
   const bytes = await readBlobDag(cas, hash, partition, { maxBytes: COVERAGE_DECODE_LIMITS.maxBytes }).catch((error: unknown) => {
     const missing = error instanceof Error ? /^CAS_BLOB_MISSING_NODE:([0-9a-f]{64})$/u.exec(error.message)?.[1] : undefined
@@ -308,12 +312,23 @@ export async function readCoverageIds(cas: ContentAddressedStore, ref: string, p
     const count = items[1], digest = items[2], packed = items[3]
     if (raw.length !== 4 || typeof count !== 'bigint' || !(digest instanceof Uint8Array) || !(packed instanceof Uint8Array) ||
         packed.byteLength !== Number(count) * 32) throw new Error('COVERAGE_INVALID')
-    const ids: string[] = []
-    for (let i = 0; i < Number(count); i++) ids.push(bytesToHex(packed.subarray(i * 32, i * 32 + 32)))
-    if (ids.some((id, index) => index > 0 && ids[index - 1]! >= id) || computeIncludedSetDigest(ids) !== bytesToHex(digest)) throw new Error('COVERAGE_INVALID')
-    return ids
+    const n = Number(count)
+    const ids = new Array<string>(n)
+    for (let i = 0; i < n; i++) {
+      const id = bytesToHex(packed.subarray(i * 32, i * 32 + 32))
+      if (i > 0 && ids[i - 1]! >= id) throw new Error('COVERAGE_INVALID')
+      ids[i] = id
+    }
+    const computed = computeIncludedSetDigest(ids)
+    if (computed !== bytesToHex(digest)) throw new Error('COVERAGE_INVALID')
+    return { ids, digest: computed }
   }
-  return replayHistoryIds(cas, ref, partition)
+  return { ids: await replayHistoryIds(cas, ref, partition), digest: null }
+}
+
+/** Covered op ids (sorted) of a coverage ref: a `chronolog-coverage/v1` blob or a history root. */
+export async function readCoverageIds(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any' = 'any'): Promise<readonly string[]> {
+  return (await readCoverageWithDigest(cas, ref, partition)).ids
 }
 
 /**
@@ -322,8 +337,8 @@ export async function readCoverageIds(cas: ContentAddressedStore, ref: string, p
  */
 export async function readCheckpointCoverage(cas: ContentAddressedStore, payload: AdmissionCheckpointPayload, logId: string): Promise<readonly string[]> {
   if (!hasCheckpointCoverage(payload) || payload.logId !== logId) throw new Error('CHECKPOINT_COVERAGE_INVALID')
-  const ids = await readCoverageIds(cas, payload.coverageRef, 'public')
-  if (computeIncludedSetDigest(ids) !== payload.includedSetDigest) throw new Error('CHECKPOINT_COVERAGE_INVALID')
+  const { ids, digest } = await readCoverageWithDigest(cas, payload.coverageRef, 'public')
+  if ((digest ?? computeIncludedSetDigest(ids)) !== payload.includedSetDigest) throw new Error('CHECKPOINT_COVERAGE_INVALID')
   return ids
 }
 
@@ -344,7 +359,7 @@ export async function extendReplayHistory(
   const base = baseHistoryRef === null ? null : await readReplayHistoryIndex(cas, baseHistoryRef, allowed)
   const cores: OperationCore[] = []
   const records = new Map<string, HeaderEntry>()
-  const bodies = new Map<string, Uint8Array>()
+  const bodies = new Map<string, PreparedCasNode>()
 
   for (const entry of entries) {
     if (!validContext(entry)) return invalidHistory()
@@ -356,7 +371,7 @@ export async function extendReplayHistory(
     }
     cores.push(core)
     const id = bytesToHex(opId)
-    const body = encodeCanonicalCbor([HISTORY_BODY_TAG, entry.signed.coreBytes, entry.signed.signature])
+    const prepared = prepareCasNode(encodeCanonicalCbor([HISTORY_BODY_TAG, entry.signed.coreBytes, entry.signed.signature]), [])
     const record: HeaderEntry = {
       opId: id,
       sourceLogId: bytesToHex(core.logId),
@@ -364,7 +379,7 @@ export async function extendReplayHistory(
       authorTimestampMs: core.authorTimestampMs,
       visibility: core.visibility,
       ...(context === undefined ? {} : { group: context.group, epoch: context.epoch }),
-      bodyHash: computeCasHash(body, []),
+      bodyHash: prepared.hash,
     }
     const existing = records.get(id) ?? await readOps(cas, () => HISTORY_OPS.getSync(cas, base?.ops ?? null, id, allowed))
     if (existing !== undefined) {
@@ -374,12 +389,12 @@ export async function extendReplayHistory(
       continue
     }
     records.set(id, record)
-    bodies.set(record.bodyHash, body)
+    bodies.set(record.bodyHash, prepared)
   }
 
   const count = (base?.count ?? 0) + records.size
   if (count > MAX_REPLAY_HISTORY_OPERATIONS) throw new Error('REPLAY_OPERATION_LIMIT')
-  for (const [hash, body] of bodies) if (await cas.put(body, [], partition) !== hash) return invalidHistory()
+  for (const [hash, prepared] of bodies) if (await cas.putPrepared(prepared, partition) !== hash) return invalidHistory()
   const writer = collectingWriter()
   const ops = await readOps(cas, () => HISTORY_OPS.updateSync(cas, base?.ops ?? null, records, writer, allowed))
   await persistCasMapNodes(cas, writer.nodes.values(), partition)
@@ -430,7 +445,10 @@ export async function readReplayHistory(
     })
   }
   if (entries.length !== index.count) throw new Error('REPLAY_HISTORY_COUNT_MISMATCH')
-  entries.sort((a, b) => compareOperationOrder({ ...a.core, opId: a.opId }, { ...b.core, opId: b.opId }))
+  entries.sort((a, b) => {
+    if (a.core.authorTimestampMs !== b.core.authorTimestampMs) return a.core.authorTimestampMs < b.core.authorTimestampMs ? -1 : 1
+    return compareBytes(a.core.author, b.core.author) || compareBytes(a.opId, b.opId)
+  })
   if (JSON.stringify(replayHistoryResourceHashes(entries.map(entry => entry.core))) !== JSON.stringify(index.resources)) {
     throw new Error('REPLAY_HISTORY_RESOURCE_MISMATCH')
   }

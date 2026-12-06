@@ -64,43 +64,55 @@ export function normalizeSpecSeal(raw: JsonValue | undefined): NormalizedSpecSea
   }
 }
 
+const EMPTY_NORMALIZED_SEALS: NormalizedSeals = Object.freeze({
+  reducers: Object.freeze({}),
+  paths: Object.freeze({}),
+  specs: Object.freeze({}),
+})
+const normalizedSealsMemo = new WeakMap<object, NormalizedSeals>()
+
 //@ requires true
 //@ ensures Object.keys(res.reducers).every(k => res.reducers[k] === true)
 export function normalizeSealsState(raw: JsonValue | undefined): NormalizedSeals {
+  if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) {
+    return EMPTY_NORMALIZED_SEALS
+  }
+  const hit = normalizedSealsMemo.get(raw)
+  if (hit !== undefined) return hit
   const reducers: Record<string, true> = {}
   const paths: Record<string, Record<string, 'frozen' | 'append-only'>> = {}
   const specs: Record<string, Record<string, NormalizedSpecSeal>> = {}
-  if (raw !== null && raw !== undefined && typeof raw === 'object' && !Array.isArray(raw)) {
-    const obj = raw as Readonly<Record<string, JsonValue>>
-    if (obj.reducers && typeof obj.reducers === 'object' && !Array.isArray(obj.reducers)) {
-      for (const [k, v] of Object.entries(obj.reducers)) {
-        if (v === true && k.length > 0) reducers[k] = true
-      }
-    }
-    if (obj.paths && typeof obj.paths === 'object' && !Array.isArray(obj.paths)) {
-      for (const [topic, rules] of Object.entries(obj.paths)) {
-        if (!rules || typeof rules !== 'object' || Array.isArray(rules)) continue
-        const clean: Record<string, 'frozen' | 'append-only'> = {}
-        for (const [p, mode] of Object.entries(rules)) {
-          if (p.length > 0 && (mode === 'frozen' || mode === 'append-only')) clean[p] = mode
-        }
-        if (Object.keys(clean).length > 0) paths[topic] = clean
-      }
-    }
-    if (obj.specs && typeof obj.specs === 'object' && !Array.isArray(obj.specs)) {
-      for (const [topic, topicSpecs] of Object.entries(obj.specs)) {
-        if (!topicSpecs || typeof topicSpecs !== 'object' || Array.isArray(topicSpecs)) continue
-        const clean: Record<string, NormalizedSpecSeal> = {}
-        for (const [specId, rawSpec] of Object.entries(topicSpecs)) {
-          if (specId.length === 0 || specId.length > 128) continue
-          const norm = normalizeSpecSeal(rawSpec)
-          if (norm !== null) clean[specId] = norm
-        }
-        if (Object.keys(clean).length > 0) specs[topic] = clean
-      }
+  const obj = raw as Readonly<Record<string, JsonValue>>
+  if (obj.reducers && typeof obj.reducers === 'object' && !Array.isArray(obj.reducers)) {
+    for (const [k, v] of Object.entries(obj.reducers)) {
+      if (v === true && k.length > 0) reducers[k] = true
     }
   }
-  return { reducers, paths, specs }
+  if (obj.paths && typeof obj.paths === 'object' && !Array.isArray(obj.paths)) {
+    for (const [topic, rules] of Object.entries(obj.paths)) {
+      if (!rules || typeof rules !== 'object' || Array.isArray(rules)) continue
+      const clean: Record<string, 'frozen' | 'append-only'> = {}
+      for (const [p, mode] of Object.entries(rules)) {
+        if (p.length > 0 && (mode === 'frozen' || mode === 'append-only')) clean[p] = mode
+      }
+      if (Object.keys(clean).length > 0) paths[topic] = clean
+    }
+  }
+  if (obj.specs && typeof obj.specs === 'object' && !Array.isArray(obj.specs)) {
+    for (const [topic, topicSpecs] of Object.entries(obj.specs)) {
+      if (!topicSpecs || typeof topicSpecs !== 'object' || Array.isArray(topicSpecs)) continue
+      const clean: Record<string, NormalizedSpecSeal> = {}
+      for (const [specId, rawSpec] of Object.entries(topicSpecs)) {
+        if (specId.length === 0 || specId.length > 128) continue
+        const norm = normalizeSpecSeal(rawSpec)
+        if (norm !== null) clean[specId] = norm
+      }
+      if (Object.keys(clean).length > 0) specs[topic] = clean
+    }
+  }
+  const result: NormalizedSeals = { reducers, paths, specs }
+  if (Object.isFrozen(raw)) normalizedSealsMemo.set(raw, result)
+  return result
 }
 
 //@ requires true

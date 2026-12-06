@@ -48,11 +48,21 @@ interface MemoryLayout {
 }
 
 interface MemoryImage {
-  /** Page index -> bytes of the non-zero pages of the image's live memory (zero elsewhere). */
-  readonly pages: ReadonlyMap<number, Uint8Array>
+  /** Page index -> bytes of the non-zero pages of the image's live memory (undefined = zero page). */
+  readonly pages: readonly (Uint8Array | undefined)[]
   /** Pages restored exactly: `[0, endPage)` without a layout, the live ranges with one. */
   readonly endPage: number
   readonly bytes: number
+}
+
+const heapWordsCache = new WeakMap<ArrayBufferLike, Int32Array>()
+function wordsOf(heap: Uint8Array): Int32Array {
+  let words = heapWordsCache.get(heap.buffer)
+  if (words === undefined) {
+    words = new Int32Array(heap.buffer)
+    heapWordsCache.set(heap.buffer, words)
+  }
+  return words
 }
 
 const STATIC_PROBE_BYTES = 4 * PAGE
@@ -93,31 +103,38 @@ function probeLayout(qjs: QuickJSWASMModule): MemoryLayout | null {
   return { staticPages, heapBasePage, sbrkAddr }
 }
 
+const WORDS_PER_PAGE = PAGE >>> 2
+
 function pageIsZero(heap: Uint8Array, page: number): boolean {
-  const words = new Int32Array(heap.buffer, page * PAGE, PAGE >>> 2)
-  for (let w = 0; w < words.length; w++) if (words[w] !== 0) return false
+  const words = wordsOf(heap)
+  const start = page * WORDS_PER_PAGE
+  const end = start + WORDS_PER_PAGE
+  for (let w = start; w < end; w++) if (words[w] !== 0) return false
   return true
 }
 
 function breakPage(heap: Uint8Array, layout: MemoryLayout): number {
-  const brk = new Int32Array(heap.buffer, layout.sbrkAddr, 1)[0]!
+  const brk = wordsOf(heap)[layout.sbrkAddr >>> 2]!
   return Math.min(Math.ceil(brk / PAGE), heap.byteLength / PAGE)
 }
 
 function captureMemory(heap: Uint8Array, layout: MemoryLayout | null): MemoryImage {
   const endPage = layout === null ? heap.byteLength / PAGE : breakPage(heap, layout)
-  const pages = new Map<number, Uint8Array>()
+  const pages = new Array<Uint8Array | undefined>(endPage)
+  let nonZero = 0
   for (let p = 0; p < endPage; p++) {
     if (layout !== null && p >= layout.staticPages && p < layout.heapBasePage) continue
     if (pageIsZero(heap, p)) continue
-    pages.set(p, heap.slice(p * PAGE, (p + 1) * PAGE))
+    pages[p] = heap.slice(p * PAGE, (p + 1) * PAGE)
+    nonZero++
   }
-  return { pages, endPage, bytes: pages.size * PAGE }
+  return { pages, endPage, bytes: nonZero * PAGE }
 }
 
 function restorePages(heap: Uint8Array, image: MemoryImage, from: number, to: number): void {
+  const pages = image.pages
   for (let p = from; p < to; p++) {
-    const data = image.pages.get(p)
+    const data = pages[p]
     if (data !== undefined) heap.set(data, p * PAGE)
     else heap.fill(0, p * PAGE, (p + 1) * PAGE)
   }
@@ -156,11 +173,17 @@ interface ModuleCallbacks {
 /** Lazily created context handles; any created after the capture point into restored memory. */
 const CONTEXT_CACHE_FIELDS = ['_global', '_BigInt', '_Symbol', '_SymbolIterator', '_SymbolAsyncIterator'] as const
 
+function cloneHostRefGroups(source: Map<number, Map<number, unknown>>): Map<number, Map<number, unknown>> {
+  const groups = new Map<number, Map<number, unknown>>()
+  for (const [id, group] of source) groups.set(id, new Map(group))
+  return groups
+}
+
 function copyHostRefs(table: HostRefTable): HostRefTable {
   return {
     nextId: table.nextId,
-    freelist: [...table.freelist],
-    groups: new Map([...table.groups].map(([id, group]) => [id, new Map(group)])),
+    freelist: table.freelist.slice(),
+    groups: cloneHostRefGroups(table.groups),
   }
 }
 
@@ -222,10 +245,10 @@ export class VmImageSlot {
     const rt = image.runtime as unknown as RuntimeInternals
     const ctx = image.context as unknown as ContextInternals
     rt.hostRefs.nextId = image.hostRefs.nextId
-    rt.hostRefs.freelist = [...image.hostRefs.freelist]
-    rt.hostRefs.groups = new Map([...image.hostRefs.groups].map(([id, group]) => [id, new Map(group)]))
+    rt.hostRefs.freelist = image.hostRefs.freelist.slice()
+    rt.hostRefs.groups = cloneHostRefGroups(image.hostRefs.groups)
     const fields = image.context as unknown as Record<string, unknown>
-    CONTEXT_CACHE_FIELDS.forEach((f, i) => { fields[f] = image.contextFields[i] })
+    for (let i = 0; i < CONTEXT_CACHE_FIELDS.length; i++) fields[CONTEXT_CACHE_FIELDS[i]!] = image.contextFields[i]
     // Images built from the same pristine state share runtime/context addresses: re-register.
     const callbacks = (this.qjs as unknown as { readonly callbacks: ModuleCallbacks }).callbacks
     callbacks.setRuntimeCallbacks(rt.rt.value, rt.cToHostCallbacks)
@@ -317,6 +340,13 @@ export function vmImageSlot(wasmModule: WebAssembly.Module | undefined, depth: n
   if (slot !== undefined && !slot.retired) return slot.busy ? undefined : slot
   void ensureVmImageSlot(wasmModule, depth)
   return undefined
+}
+
+/** Whether the image slot for `depth` is already instantiated (sync fast-path check). */
+export function hasVmImageSlot(wasmModule: WebAssembly.Module | undefined, depth: number): boolean {
+  if (budgetBytes === 0 || depth >= MAX_DEPTH) return true
+  const existing = slotSet(wasmModule).slots[depth]
+  return existing !== undefined && !existing.retired
 }
 
 /** Instantiate the image slot for `depth` (idempotent). */

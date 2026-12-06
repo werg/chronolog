@@ -401,9 +401,22 @@ export class JsonBridge {
       }
       return { nodes: count, height, size }
     }
-    for (const [isArray, vals, links, keys] of nodes) {
-      if (isArray !== 1 && (!Array.isArray(keys) || keys.length !== vals.length || !keys.every(k => typeof k === 'string') || new Set(keys).size !== keys.length)) {
-        throw new BridgeOutputError('VIEW_EXPORT_INVALID')
+    for (let n = 0; n < nodes.length; n++) {
+      const [isArray, vals, links, keys] = nodes[n]!
+      let sorted = true
+      if (isArray !== 1) {
+        if (!Array.isArray(keys) || keys.length !== vals.length) throw new BridgeOutputError('VIEW_EXPORT_INVALID')
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i]
+          if (typeof k !== 'string') throw new BridgeOutputError('VIEW_EXPORT_INVALID')
+          if (i > 0) {
+            const prev = keys[i - 1]!
+            if (k <= prev) {
+              if (k === prev) throw new BridgeOutputError('VIEW_EXPORT_INVALID')
+              sorted = false
+            }
+          }
+        }
       }
       const shape = resolve(vals, links, isArray === 1 ? undefined : keys)
       let out: Container
@@ -411,9 +424,25 @@ export class JsonBridge {
         out = vals
       } else {
         const names = keys!
-        const order = names.map((_, i) => i).sort((a, b) => (names[a]! < names[b]! ? -1 : names[a]! > names[b]! ? 1 : 0))
         const rec: Record<string, JsonValue> = {}
-        for (const i of order) defineOwnProp(rec, names[i]!, vals[i]!)
+        if (sorted) {
+          for (let i = 0; i < names.length; i++) {
+            const k = names[i]!
+            if (k === '__proto__') defineOwnProp(rec, k, vals[i]!)
+            else rec[k] = vals[i]!
+          }
+        } else {
+          const order = new Array<number>(names.length)
+          for (let i = 0; i < names.length; i++) order[i] = i
+          order.sort((a, b) => (names[a]! < names[b]! ? -1 : names[a]! > names[b]! ? 1 : 0))
+          for (let i = 0; i < order.length; i++) {
+            const idx = order[i]!
+            const k = names[idx]!
+            if (i > 0 && k === names[order[i - 1]!]!) throw new BridgeOutputError('VIEW_EXPORT_INVALID')
+            if (k === '__proto__') defineOwnProp(rec, k, vals[idx]!)
+            else rec[k] = vals[idx]!
+          }
+        }
         out = rec
       }
       adoptJsonShape(out, shape.nodes, shape.height, shape.size)
